@@ -260,7 +260,12 @@ public final class Phase9ForceActivities {
     Phase9Endgame.require(roll >= 0 && roll < BPS_SCALE);
     boolean upgraded = (pity + 1 >= threshold) || (roll < enhanceSuccessRateBps(lvl));
     if (upgraded) {
-      exec(connection, "UPDATE p9_tolerance SET lvl=lvl+1 WHERE owner=? AND k=?", owner, type);
+      int updated = exec(connection,
+          "UPDATE p9_tolerance SET lvl=? WHERE owner=? AND k=? AND lvl=?", lvl + 1, owner, type, lvl);
+      if (updated != 1 || one(connection,
+          "SELECT lvl FROM p9_tolerance WHERE owner=? AND k=?", owner, type) != lvl + 1) {
+        throw new SQLException("Resistance enhancement did not persist");
+      }
       if (pity > 0) {
         writePity(connection, owner, pityKey, 0);
       }
@@ -287,10 +292,12 @@ public final class Phase9ForceActivities {
                 + "owner INTEGER,k TEXT,v INTEGER NOT NULL CHECK(v>=0),PRIMARY KEY(owner,k))");
       }
     }
-    exec(connection,
-        "INSERT INTO p9_traits(owner,k,v) VALUES(?,?,?) ON CONFLICT(owner,k) DO UPDATE SET"
-            + " v=excluded.v",
+    int written = exec(connection,
+        "INSERT INTO p9_traits(owner,k,v) VALUES(?,?,?) ON CONFLICT(owner,k) DO UPDATE SET v=excluded.v",
         owner, pityKey, value);
+    if (written != 1 || readPity(connection, owner, pityKey) != value) {
+      throw new SQLException("Resistance pity did not persist");
+    }
   }
 
   public static int dispatchOp(Phase9Endgame ctx, int opcode, int arg0, int arg1) throws Exception {

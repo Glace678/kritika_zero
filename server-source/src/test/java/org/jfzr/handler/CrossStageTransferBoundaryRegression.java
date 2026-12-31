@@ -635,6 +635,7 @@ public final class CrossStageTransferBoundaryRegression {
   }
 
   private static void seedTempResources(Path root) throws Exception {
+    StageSameStageReentryRegression.copyFormulaFixtures(root);
     Path formulaDir = root.resolve("Common/Script/Formula");
     Path stageDir = root.resolve("Common/Database/Stage");
     Files.createDirectories(formulaDir);

@@ -66,15 +66,7 @@ final class GuildInvitations {
               >= currentGuild.capacity()) {
             return new GuildDao.Change(8, currentGuild, identifier, false);
           }
-          try (PreparedStatement insertGuildInvitation =
-              connection.prepareStatement(
-                  "INSERT INTO guild_invitation VALUES(?,?,?,?) ON CONFLICT(guild_id,character_id) DO UPDATE SET inviter_id=excluded.inviter_id,created_at=excluded.created_at")) {
-            insertGuildInvitation.setLong(1, currentGuild.oid());
-            insertGuildInvitation.setLong(2, identifier);
-            insertGuildInvitation.setLong(3, inviteId);
-            insertGuildInvitation.setLong(4, GuildMembership.now());
-            insertGuildInvitation.executeUpdate();
-          }
+          recordInvitation(connection, currentGuild.oid(), identifier, inviteId);
 
           return new GuildDao.Change(0, currentGuild, identifier, true);
         });
@@ -186,14 +178,53 @@ final class GuildInvitations {
     }
   }
 
-  private static void deleteInvitation(Connection connection, long guildId, long characterId)
+  private static void recordInvitation(Connection connection, long guild, long target, long inviter)
       throws SQLException {
-    try (PreparedStatement deleteGuildInvitation =
-        connection.prepareStatement(
-            "DELETE FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
-      deleteGuildInvitation.setLong(1, guildId);
-      deleteGuildInvitation.setLong(2, characterId);
-      deleteGuildInvitation.executeUpdate();
+    long created = GuildMembership.now();
+    String sql = """
+        INSERT INTO guild_invitation(guild_id,character_id,inviter_id,created_at) VALUES(?,?,?,?)
+        ON CONFLICT(guild_id,character_id) DO UPDATE
+        SET inviter_id=excluded.inviter_id,created_at=excluded.created_at
+        """;
+    try (var insert = connection.prepareStatement(sql)) {
+      insert.setLong(1, guild);
+      insert.setLong(2, target);
+      insert.setLong(3, inviter);
+      insert.setLong(4, created);
+      if (insert.executeUpdate() != 1) {
+        throw new SQLException("Guild invitation was not stored");
+      }
+    }
+    try (var read = connection.prepareStatement(
+        "SELECT inviter_id,created_at FROM guild_invitation WHERE guild_id=? AND character_id=?")) {
+      read.setLong(1, guild);
+      read.setLong(2, target);
+      try (var rows = read.executeQuery()) {
+        if (!rows.next() || rows.getLong(1) != inviter || rows.getLong(2) != created) {
+          throw new SQLException("Guild invitation was not stored");
+        }
+      }
+    }
+  }
+
+  private static void deleteInvitation(Connection connection, long guild, long character)
+      throws SQLException {
+    String condition = " WHERE guild_id=? AND character_id=?";
+    try (var remove = connection.prepareStatement("DELETE FROM guild_invitation" + condition)) {
+      remove.setLong(1, guild);
+      remove.setLong(2, character);
+      if (remove.executeUpdate() != 1) {
+        throw new SQLException("Guild invitation was not declined");
+      }
+    }
+    try (var read = connection.prepareStatement("SELECT 1 FROM guild_invitation" + condition)) {
+      read.setLong(1, guild);
+      read.setLong(2, character);
+      try (var rows = read.executeQuery()) {
+        if (rows.next()) {
+          throw new SQLException("Guild invitation was not declined");
+        }
+      }
     }
   }
 

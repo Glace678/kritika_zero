@@ -223,6 +223,43 @@ public final class L033GhostStoreIntegrityTest {
     throw new AssertionError("load() 必须拒收 (" + reason + "): " + label);
   }
 
+  private static void verifyDurableWrite(Path root, String mode) throws Exception {
+    Path dir = Files.createDirectory(root.resolve(mode));
+    var box = new PracticeTimebox();
+    box.step(0, 0);
+    var tape = box.save(1);
+    boolean meta = mode.startsWith("meta");
+    String table = meta ? "p18_ghost_meta" : "p18_ghost_tapes";
+    String changed = meta ? "row_sha256='changed'" : "projection=X'00'";
+    String trigger = mode.endsWith("ignore")
+        ? "BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(IGNORE); END"
+        : "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET " + changed
+            + " WHERE label=NEW.label; END";
+    try (var store = new StoreHandle(dir); var stmt = store.db().createStatement()) {
+      store.save("control", tape);
+      stmt.execute("CREATE TRIGGER tape_fault " + trigger);
+      try {
+        store.save("experience", tape);
+        throw new AssertionError("Accepted failed practice save: " + mode);
+      } catch (SQLException expected) {
+        if (!expected.getMessage().contains("not persisted")) throw expected;
+      }
+      String query = "SELECT (SELECT count(*) FROM p18_ghost_tapes),"
+          + "(SELECT count(*) FROM p18_ghost_meta)";
+      try (var counts = stmt.executeQuery(query)) {
+        if (!counts.next() || counts.getInt(1) != 1 || counts.getInt(2) != 1) {
+          throw new AssertionError("Partial tape or metadata after rollback: " + mode);
+        }
+      }
+      stmt.execute("DROP TRIGGER tape_fault");
+      store.save("experience", tape);
+      if (!Arrays.equals(store.load("experience").dlr(), tape.dlr())) {
+        throw new AssertionError("Normal practice retry did not persist the tape");
+      }
+    }
+    System.out.println("PRACTICE_DURABLE_OK " + mode);
+  }
+
   private static void verifyValidRoundTrips(Path root) throws Exception {
     Path dir = Files.createDirectory(root.resolve("valid"));
     var box = new PracticeTimebox();
@@ -549,7 +586,18 @@ public final class L033GhostStoreIntegrityTest {
   public static void main(String[] args) throws Exception {
     Path root = Files.createTempDirectory("l033-ghost-integrity-");
     try {
+      if (args.length == 2 && args[0].equals("--ordinary-receipt")) {
+        verifyDurableWrite(root, args[1]);
+        return;
+      }
       verifyValidRoundTrips(root);
+      if (args.length == 1 && args[0].equals("--ordinary-round-trips")) {
+        System.out.println("PRACTICE_NORMAL_ROUND_TRIPS_OK");
+        return;
+      }
+      for (String mode : List.of("tape-ignore", "tape-rewrite", "meta-ignore", "meta-rewrite")) {
+        verifyDurableWrite(root, mode);
+      }
       verifyProjectionForgeries(root);
       verifyDlrTimelineAndPayloadForgeries(root);
       verifyMetadataTamperingAndLegacyCompat(root);

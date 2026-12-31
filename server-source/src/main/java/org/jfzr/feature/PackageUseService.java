@@ -60,16 +60,16 @@ public final class PackageUseService {
     int currentTab = currentRequest.tab();
     int currentSlot = currentRequest.slot();
     if (currentTab < 0 || currentSlot == 65535) {
-      List entries =
-          gameContext.features().db().inventory((long) clientSession.characterId()).stream()
+      List<FeatureDb.InvRow> entries =
+          gameContext.features().db().inventory(clientSession.characterId()).stream()
               .filter(invRow -> !invRow.equipped() && invRow.itemId().equals(requestedItem))
               .toList();
       if (entries.size() != 1) {
         throw new IllegalArgumentException("Package source is not unique");
       }
 
-      currentTab = ((FeatureDb.InvRow) entries.getFirst()).tab();
-      currentSlot = ((FeatureDb.InvRow) entries.getFirst()).slot();
+      currentTab = entries.getFirst().tab();
+      currentSlot = entries.getFirst().slot();
     }
     return new PackageSource(currentTab, currentSlot);
   }
@@ -80,45 +80,30 @@ public final class PackageUseService {
     ConsumableUseDao.Outcome outcome;
     try {
       currentRequest = PackageUseCodec.request(packet.body());
-      if (clientSession.characterId() <= 0
-          || currentRequest.cash()
-          || !currentRequest.require().isBlank()) {
-        throw new IllegalArgumentException("Unverified cash/key package request");
-      }
-
-      var source =
-          resolvePackageSource(gameContext, clientSession, currentRequest.item(), currentRequest);
-      int currentTab = source.tab(), currentSlot = source.slot();
-      outcome =
-          new ConsumableUseDao(gameContext.database())
-              .open(
-                  (long) clientSession.characterId(),
-                  currentTab,
-                  currentSlot,
-                  clientSession.villageEntry(),
-                  clientSession.combatPlayerHp() == 0.0,
-                  currentRequest.item(),
-                  currentRequest.count(),
-                  currentRequest.selected());
-      log.info(
-          "[package-use] char={} item={} tab={} slot={} count={} selected={} code={} selectionReason={} detail={}",
-          new Object[] {
-            clientSession.characterId(),
-            currentRequest.item(),
-            currentTab,
-            currentSlot,
-            currentRequest.count(),
-            currentRequest.selected(),
-            outcome.code(),
-            outcome.selectionIssue(),
-            outcome.detail()
-          });
+      outcome = openResolved(gameContext, clientSession, currentRequest);
     } catch (RuntimeException runtimeException) {
       log.warn("[package-use] rejected: {}", runtimeException.getMessage());
       outcome = new ConsumableUseDao.Outcome("INVALID_DATA", "", null, 0, List.of(), "");
     }
 
     publishOutcome(gameContext, clientSession, currentRequest, outcome);
+  }
+
+  private static ConsumableUseDao.Outcome openResolved(GameContext context, Session session,
+      PackageUseCodec.Request request) {
+    if (session.characterId() <= 0 || request.cash() || !request.require().isBlank()) {
+      throw new IllegalArgumentException("Unverified cash/key package request");
+    }
+    var source = resolvePackageSource(context, session, request.item(), request);
+    int tab = source.tab(), slot = source.slot();
+    var outcome = new ConsumableUseDao(context.database()).open(session.characterId(), tab, slot,
+        session.villageEntry(), session.combatPlayerHp() == 0.0, request.item(), request.count(),
+        request.selected());
+    log.info(
+        "[package-use] char={} item={} tab={} slot={} count={} selected={} code={} selectionReason={} detail={}",
+        session.characterId(), request.item(), tab, slot, request.count(), request.selected(),
+        outcome.code(), outcome.selectionIssue(), outcome.detail());
+    return outcome;
   }
 
   private static void publishOutcome(

@@ -1223,19 +1223,16 @@ public final class StageSameStageReentryRegression {
         dbDir.resolve("NpcList/TestMob.xml"),
         "<allm><Npc><item><Id value=\"TestMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/>"
             + "</item></Npc></allm>");
-    Path formulaSrc = Path.of("resource-minimal/Common/Script/Formula");
-    if (!Files.isDirectory(formulaSrc)) {
-      formulaSrc = Path.of("../resource-minimal/Common/Script/Formula");
-    }
-    if (Files.isDirectory(formulaSrc)) {
-      Path formulaDst = resources.resolve("Common/Script/Formula");
-      Files.createDirectories(formulaDst);
-      try (var files = Files.list(formulaSrc)) {
-        for (Path src : files.toList()) {
-          if (Files.isRegularFile(src)) {
-            Files.copy(src, formulaDst.resolve(src.getFileName()));
-          }
-        }
+    copyFormulaFixtures(resources);
+  }
+
+  static void copyFormulaFixtures(Path resources) throws java.io.IOException {
+    Path source = Path.of("resource-minimal/Common/Script/Formula");
+    if (!Files.isDirectory(source)) source = Path.of("../resource-minimal/Common/Script/Formula");
+    Path destination = Files.createDirectories(resources.resolve("Common/Script/Formula"));
+    try (var files = Files.list(source)) {
+      for (Path file : files.filter(Files::isRegularFile).toList()) {
+        Files.copy(file, destination.resolve(file.getFileName()));
       }
     }
   }

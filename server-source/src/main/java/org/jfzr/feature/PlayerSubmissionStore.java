@@ -57,7 +57,8 @@ final class PlayerSubmissionStore {
       recordFailure(state, nowSec);
       return new ActionResult(false, "invalid_report", Map.of());
     }
-    String sql = "INSERT OR IGNORE INTO e2_user_reports"
+    ReportReceipt expected = new ReportReceipt(boundedReason(reason), "OPEN", now);
+    String sql = "INSERT INTO e2_user_reports"
         + "(reporter_id,target_name,category,reason,status,created_at) VALUES(?,?,?,?,'OPEN',?)";
     try (var conn = db.open(); var tx = WriteTxn.withFiveSecondWait(conn)) {
       ContractAndLuckySchema.ensure(conn);
@@ -66,14 +67,46 @@ final class PlayerSubmissionStore {
         return new ActionResult(false, "duplicate_report", Map.of());
       }
       int inserted = ContractAndLuckyService.exec(
-          conn, sql, reporter, name, category, boundedReason(reason), now);
-      tx.commit();
-      if (inserted == 0) {
-        recordFailure(state, nowSec);
-        return new ActionResult(false, "duplicate_report", Map.of());
+          conn, sql, reporter, name, category, expected.reason(), now);
+      if (inserted != 1 || !expected.equals(reportReceipt(conn, reporter, name, category))) {
+        throw new SQLException("User report was not recorded exactly");
       }
+      tx.commit();
       recordSuccess(state);
       return new ActionResult(true, "submitted", Map.of("TargetName", name, "Category", category));
+    }
+  }
+
+  private record ReportReceipt(String reason, String status, long createdAt) {}
+
+  private record CashReceipt(String product, int quantity, String status, long createdAt) {}
+
+  private static ReportReceipt reportReceipt(Connection conn, long reporter, String target, int category)
+      throws SQLException {
+    String sql = "SELECT reason,status,created_at FROM e2_user_reports "
+        + "WHERE reporter_id=? AND target_name=? AND category=?";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, reporter);
+      query.setString(2, target);
+      query.setInt(3, category);
+      try (var row = query.executeQuery()) {
+        return row.next() ? new ReportReceipt(row.getString(1), row.getString(2), row.getLong(3)) : null;
+      }
+    }
+  }
+
+  private static CashReceipt cashReceipt(Connection conn, long character, String code) throws SQLException {
+    String sql = "SELECT product_key,quantity,status,created_at FROM e2_cash_item_inputs "
+        + "WHERE character_id=? AND input_code=?";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, character);
+      query.setString(2, code);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
+          return null;
+        }
+        return new CashReceipt(row.getString(1), row.getInt(2), row.getString(3), row.getLong(4));
+      }
     }
   }
 
@@ -119,17 +152,21 @@ final class PlayerSubmissionStore {
       recordFailure(state, nowSec);
       return new ActionResult(false, "invalid_input", Map.of());
     }
-    String sql = "INSERT OR IGNORE INTO e2_cash_item_inputs"
+    CashReceipt expected = new CashReceipt(key, quantity, "RECORDED", now);
+    String sql = "INSERT INTO e2_cash_item_inputs"
         + "(character_id,product_key,input_code,quantity,status,created_at) VALUES(?,?,?,?,'RECORDED',?)";
     try (var conn = db.open(); var tx = WriteTxn.withFiveSecondWait(conn)) {
       ContractAndLuckySchema.ensure(conn);
-      int inserted = ContractAndLuckyService.exec(
-          conn, sql, character, key, normalizedCode, quantity, now);
-      tx.commit();
-      if (inserted == 0) {
+      if (cashReceipt(conn, character, normalizedCode) != null) {
         recordFailure(state, nowSec);
         return new ActionResult(false, "duplicate_code", Map.of());
       }
+      int inserted = ContractAndLuckyService.exec(
+          conn, sql, character, key, normalizedCode, quantity, now);
+      if (inserted != 1 || !expected.equals(cashReceipt(conn, character, normalizedCode))) {
+        throw new SQLException("Cash item input was not recorded exactly");
+      }
+      tx.commit();
       recordSuccess(state);
       return new ActionResult(true, "recorded", Map.of("ProductKey", key, "Quantity", quantity));
     }

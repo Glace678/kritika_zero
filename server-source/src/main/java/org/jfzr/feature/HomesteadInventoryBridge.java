@@ -80,7 +80,9 @@ final class HomesteadInventoryBridge {
       throws Exception {
     execSavepoint(connection, "SAVEPOINT " + SINGLE_SOURCE_SAVEPOINT);
     try {
+      long expected = Math.addExact(inventoryCount(connection, owner, itemId), count);
       RewardInventory.give(connection, owner, itemId, count);
+      requireInventoryCount(connection, owner, itemId, expected);
       execSavepoint(connection, "RELEASE SAVEPOINT " + SINGLE_SOURCE_SAVEPOINT);
     } catch (RewardInventory.Full full) {
       rollbackSavepoint(connection, SINGLE_SOURCE_SAVEPOINT);
@@ -238,11 +240,27 @@ final class HomesteadInventoryBridge {
     ItemMeta meta = resolveItemMeta(connection, itemId);
     int tab = resolveTabForCode(connection, meta.inventoryTab(), tabCode);
     int capacity = resolveCapacity(connection, owner, tab);
+    long expected = Math.addExact(inventoryCount(connection, owner, itemId), count);
     if (!cols.contains("slot_index") || !cols.contains("tab")) {
       grantMinimal(connection, cols, owner, itemId, tabCode, count, capacity, meta.maxStack());
-      return;
+    } else {
+      grantSlotted(connection, cols, owner, itemId, tab, tabCode, grade, count, capacity, meta);
     }
-    grantSlotted(connection, cols, owner, itemId, tab, tabCode, grade, count, capacity, meta);
+    requireInventoryCount(connection, owner, itemId, expected);
+  }
+
+  private static long inventoryCount(Connection connection, long owner, String itemId)
+      throws SQLException {
+    return Phase9Endgame.one(connection,
+        "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id=?",
+        owner, itemId);
+  }
+
+  private static void requireInventoryCount(Connection connection, long owner, String itemId,
+      long expected) throws SQLException {
+    if (inventoryCount(connection, owner, itemId) != expected) {
+      throw new SQLException("Ordinary homestead inventory reward was not persisted");
+    }
   }
 
   static boolean consumeItemById(Connection connection, long owner, String itemId, int count)
@@ -554,13 +572,14 @@ final class HomesteadInventoryBridge {
       if (add <= 0) {
         continue;
       }
-      Phase9Endgame.require(
-          Phase9Endgame.exec(
-                  connection,
-                  "UPDATE character_inventory SET stack_count=stack_count+? WHERE rowid=?",
-                  add,
-                  row.rowId())
-              == 1);
+      int written = Phase9Endgame.exec(connection,
+          "UPDATE character_inventory SET stack_count=stack_count+? WHERE rowid=? AND stack_count=?",
+          add, row.rowId(), row.stackCount());
+      if (written != 1 || Phase9Endgame.one(connection,
+          "SELECT stack_count FROM character_inventory WHERE rowid=?", row.rowId())
+          != (long) row.stackCount() + add) {
+        throw new SQLException("Ordinary homestead stack increase was not persisted");
+      }
       remaining -= add;
     }
     return remaining;

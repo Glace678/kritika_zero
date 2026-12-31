@@ -322,6 +322,7 @@ public final class CrossStageTransferRegression {
   }
 
   private static void prepareResources(Path resRoot) throws Exception {
+    StageSameStageReentryRegression.copyFormulaFixtures(resRoot);
     Path dbDir = Files.createDirectories(resRoot.resolve("Common/Database"));
     Path stageDir = Files.createDirectories(dbDir.resolve("Stage"));
     Path formulaDir = Files.createDirectories(resRoot.resolve("Common/Script/Formula"));
@@ -389,6 +390,8 @@ public final class CrossStageTransferRegression {
   }
 
   static void installArrivalFixture(Statement sql) throws Exception {
+    sql.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY,Key TEXT,StatusType TEXT,Range TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS class_actor_status_default(class_id TEXT,status_key TEXT,status_type TEXT,value TEXT)");
     sql.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER,"
         + "slot TEXT,equip_id INTEGER,instance_id INTEGER,PRIMARY KEY(character_id,slot))");
     sql.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY,character_id INTEGER,"

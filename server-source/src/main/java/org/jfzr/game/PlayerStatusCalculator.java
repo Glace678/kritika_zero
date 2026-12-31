@@ -20,7 +20,6 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -173,20 +172,20 @@ public final class PlayerStatusCalculator {
       catalogMetadata = java.util.Collections.unmodifiableMap(this.readMetadata());
     }
 
-    Map lookup = catalogMetadata;
+    Map<String, Metadata> lookup = catalogMetadata;
     TreeMap<String, Double> sortedLookup = new TreeMap<>();
-    Map currentLookup = resolveClassGrowth(currentFormula, calculateKey);
+    Map<String, Growth> currentLookup = resolveClassGrowth(currentFormula, calculateKey);
 
     if (currentLookup == null) {
       throw new IllegalStateException("PlayerStatus.lua has no DEFAULT class");
     }
     applyClassGrowth(sortedLookup, currentLookup, calculateIndex);
 
-    HashMap localLookup = new HashMap<>(currentFormula.types());
+    var localLookup = new HashMap<String, String>(currentFormula.types());
     VipEffectsDao vipEffectsDao = new VipEffectsDao(this.db);
     var p12 = gear.loadP12Context(equipmentSnapshot.characterId());
 
-    Set members =
+    Set<String> members =
         gear.initializeStatusKeys(sortedLookup, lookup, localLookup, vipEffectsDao, equipmentSnapshot, p12);
 
     applyFormulaDefaults(sortedLookup, currentFormula);
@@ -206,7 +205,7 @@ public final class PlayerStatusCalculator {
 
     applyCharacterBonuses(sortedLookup, lookup, localLookup, members, equipmentSnapshot,
         vipEffectsDao, available, activeTitles);
-    TreeMap currentSortedLookup = convertStatusWireTypes(sortedLookup, lookup, localLookup);
+    var currentSortedLookup = convertStatusWireTypes(sortedLookup, lookup, localLookup);
     applyHonorBand(currentSortedLookup, honorSteps);
 
     String text5 =
@@ -276,9 +275,9 @@ public final class PlayerStatusCalculator {
     stats.put("DamagePlusRate", percentage.convert("DamagePlusRate", projection.correctedRate(prior)));
   }
 
-  private Map resolveClassGrowth(
+  private Map<String, Growth> resolveClassGrowth(
       Formula currentFormula, String calculateKey) {
-    Map currentLookup = currentFormula.classes().get(calculateKey);
+    Map<String, Growth> currentLookup = currentFormula.classes().get(calculateKey);
     if (currentLookup == null) {
       String text = new CharacterPromotionDao(this.db).templateClass(calculateKey);
       currentLookup =
@@ -292,20 +291,18 @@ public final class PlayerStatusCalculator {
   }
 
   private static void applyClassGrowth(
-      Map<String, Double> sortedLookup, Map currentLookup, int calculateIndex) {
-    for (Entry entry :
-        (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (currentLookup.entrySet())) {
-      Growth currentGrowth =
-          (Growth) entry.getValue();
+      Map<String, Double> sortedLookup, Map<String, Growth> currentLookup, int calculateIndex) {
+    for (var entry : currentLookup.entrySet()) {
+      Growth currentGrowth = entry.getValue();
       sortedLookup.put(
-          (String) entry.getKey(),
+          entry.getKey(),
           currentGrowth.basis() + currentGrowth.increment() * (double) (calculateIndex - 1));
     }
   }
 
   private static void applyFormulaDefaults(
       Map<String, Double> sortedLookup, Formula currentFormula) {
-    HashSet currentMembers = new HashSet(sortedLookup.keySet());
+    var currentMembers = new HashSet<>(sortedLookup.keySet());
     currentMembers.addAll(COMBAT_DEFAULTS);
     currentFormula
         .commonDefaults()
@@ -325,8 +322,8 @@ public final class PlayerStatusCalculator {
             });
   }
 
-  private void applyCharacterBonuses(Map<String, Double> sortedLookup, Map lookup,
-      Map localLookup, Set members, EquipmentSnapshot equipmentSnapshot,
+  private void applyCharacterBonuses(Map<String, Double> sortedLookup, Map<String, Metadata> lookup,
+      Map<String, String> localLookup, Set<String> members, EquipmentSnapshot equipmentSnapshot,
       VipEffectsDao vipEffectsDao, boolean available,
       List<org.jfzr.feature.TitleSelection.SelectedDetail> activeTitles) {
     if (available || db.solo().enabled()) {
@@ -345,7 +342,7 @@ public final class PlayerStatusCalculator {
               db, resourceRoot, equipmentSnapshot.characterId())
           .forEach((calculateKey4, v) -> extra.merge(calculateKey4, v, Double::sum));
       for (var entry2 : extra.entrySet()) {
-        var meta = (Metadata) lookup.get(entry2.getKey());
+        var meta = lookup.get(entry2.getKey());
         if ((meta != null && meta.numeric()) || localLookup.containsKey(entry2.getKey())) {
           members.add(entry2.getKey());
           sortedLookup.merge(entry2.getKey(), entry2.getValue(), Double::sum);
@@ -365,58 +362,51 @@ public final class PlayerStatusCalculator {
                 sortedLookup.merge(calculateKey6, localDoubleValue, Double::sum));
   }
 
-  private static TreeMap convertStatusWireTypes(
-      Map<String, Double> sortedLookup, Map lookup, Map localLookup) {
-    TreeMap currentSortedLookup = new TreeMap();
-
-    for (Entry entry3 :
-        (java.lang.Iterable<Entry>) (java.lang.Iterable<?>) (sortedLookup.entrySet())) {
-      PlayerStatusCalculator.Metadata metadata2 =
-          (PlayerStatusCalculator.Metadata) lookup.get(entry3.getKey());
-      if (metadata2 == null) {
-        String text4 = (String) localLookup.get(entry3.getKey());
-        if (text4 == null) {
-          throw new IllegalStateException("No actor status type: " + (String) entry3.getKey());
-        }
-
-        metadata2 = new PlayerStatusCalculator.Metadata(text4, null, null);
+  private static TreeMap<String, Double> convertStatusWireTypes(
+      Map<String, Double> stats, Map<String, Metadata> metadata, Map<String, String> localTypes) {
+    var converted = new TreeMap<String, Double>();
+    for (var entry : stats.entrySet()) {
+      Metadata field = metadata.get(entry.getKey());
+      if (field == null) {
+        field = typeOnly(entry.getKey(), localTypes);
       }
-
-      if (metadata2.numeric()) {
-        String statKey = (String) entry3.getKey();
-        currentSortedLookup.put(statKey, metadata2.convert(statKey, (Double) entry3.getValue()));
+      if (field.numeric()) {
+        converted.put(entry.getKey(), field.convert(entry.getKey(), entry.getValue()));
       }
     }
-    return currentSortedLookup;
+    return converted;
+  }
+
+  private static Metadata typeOnly(String key, Map<String, String> localTypes) {
+    String type = localTypes.get(key);
+    if (type == null) {
+      throw new IllegalStateException("No actor status type: " + key);
+    }
+    return new Metadata(type, null, null);
+  }
+
+  private static Metadata metadata(String key, String type, String range) {
+    if (range == null || range.isBlank()) {
+      return new Metadata(type, null, null);
+    }
+    Matcher matcher = RANGE.matcher(range);
+    if (!matcher.matches()) {
+      throw new IllegalStateException("Invalid actor status range: " + key + "=" + range);
+    }
+    return new Metadata(type, Double.parseDouble(matcher.group(1)), Double.parseDouble(matcher.group(2)));
   }
 
   private Map<String, PlayerStatusCalculator.Metadata> readMetadata() throws Exception {
-    TreeMap sortedLookup = new TreeMap();
+    var sortedLookup = new TreeMap<String, Metadata>();
 
     try (Connection connection = this.db.open();
         PreparedStatement findDefaultStatusData =
             connection.prepareStatement(
                 "SELECT Key,StatusType,Range FROM DefaultStatusData ORDER BY row_id");
-        ResultSet rows = findDefaultStatusData.executeQuery(); ) {
+        ResultSet rows = findDefaultStatusData.executeQuery()) {
       while (rows.next()) {
-        String text = rows.getString(3);
-        Double doubleValue = null;
-        Double currentDoubleValue = null;
-        if (text != null && !text.isBlank()) {
-          Matcher matcher = RANGE.matcher(text);
-          if (!matcher.matches()) {
-            throw new IllegalStateException(
-                "Invalid actor status range: " + rows.getString(1) + "=" + text);
-          }
-
-          doubleValue = Double.parseDouble(matcher.group(1));
-          currentDoubleValue = Double.parseDouble(matcher.group(2));
-        }
-
-        sortedLookup.put(
-            rows.getString(1),
-            new PlayerStatusCalculator.Metadata(
-                rows.getString(2), doubleValue, currentDoubleValue));
+        sortedLookup.put(rows.getString(1),
+            metadata(rows.getString(1), rows.getString(2), rows.getString(3)));
       }
     }
 
@@ -446,7 +436,7 @@ public final class PlayerStatusCalculator {
 
   public static record Result(Map<String, Double> values, String revision) {
     public Result(Map<String, Double> values, String revision) {
-      values = Collections.unmodifiableMap(new LinkedHashMap(values));
+      values = Collections.unmodifiableMap(new LinkedHashMap<>(values));
       this.values = values;
       this.revision = revision;
     }

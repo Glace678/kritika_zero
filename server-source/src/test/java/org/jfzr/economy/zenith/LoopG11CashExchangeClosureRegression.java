@@ -1053,6 +1053,11 @@ public final class LoopG11CashExchangeClosureRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
       verifyMultiPartialFillsToCompletion(db, dao);
       verifyPartialThenCancelAndExpirySafety(db, dao);
+      if (args.length == 1 && args[0].equals("--ordinary-cash-lifecycle")) {
+        assertLedgerBalanced(db, "ordinary partial fills, cancel and expiry");
+        System.out.println("ORDINARY_CASH_LIFECYCLE " + assertions + " PASS");
+        return;
+      }
       verifyFallbackUnregisterRejectsMissingOrder();
       verifyListDateBoundsAndClamping();
       verifyUnregisterOverflowFallsBackToMail();

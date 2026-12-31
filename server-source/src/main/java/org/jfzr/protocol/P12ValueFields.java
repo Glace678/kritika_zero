@@ -25,6 +25,7 @@ import static org.jfzr.protocol.P12BinaryWireCodec.s2cSchema;
 final class P12ValueFields {
   private static final int MAX_CONTAINER_ELEMENTS = 65535;
   private static final int MAX_WIRE_STRING_LENGTH = 65534;
+  private static final int WORLD_NOTICE = 0x2DBC;
   private static final int S2C_REFORGE_DICE = 0x6768;
   private static final int TAG_CHANGE_EVENT_OPTIONS = 55673;
   private static final int MIN_U32_WSTRING_ENTRY_BYTES = 8;
@@ -150,11 +151,29 @@ final class P12ValueFields {
       case "vec3f" -> readVec(reader, 3, fieldSpec.name());
       case "vec4f" -> readVec(reader, 4, fieldSpec.name());
       case "date_time" -> readDateTime(reader, fieldSpec.tag16());
-      case "array" -> readContainerHeader(reader, fieldSpec.tag16(), ARRAY_TYPE_TAG);
+      case "array" -> readArrayField(s2cOpcode, reader, fieldSpec);
       case "map" -> readMapField(s2cOpcode, reader, fieldSpec);
       case "struct_hdr" -> readStructHeader(reader, fieldSpec.tag16(), fieldSpec.type16());
       default -> throw new IllegalArgumentException("Unsupported P12 wire type: " + fieldSpec.type());
     };
+  }
+
+  private static Object readArrayField(int opcode, PacketReader reader, FieldSpec spec) {
+    if (opcode != WORLD_NOTICE || !spec.name().equals("ResultItemNames")) {
+      return readContainerHeader(reader, spec.tag16(), ARRAY_TYPE_TAG);
+    }
+    if (reader.u16() != spec.tag16() || reader.u16() != ARRAY_TYPE_TAG) {
+      throw new IllegalArgumentException("Unexpected result item name array");
+    }
+    int count = validateElementCount(reader.u32(), reader.remaining(), 4);
+    if (count == 0) {
+      return 0L; // Preserve the catalog's published empty-container value.
+    }
+    List<String> names = new ArrayList<>(count);
+    for (int index = 0; index < count; index++) {
+      names.add(readWideString(reader));
+    }
+    return List.copyOf(names);
   }
 
   private static Object readMapField(int s2cOpcode, PacketReader reader, FieldSpec fieldSpec) {

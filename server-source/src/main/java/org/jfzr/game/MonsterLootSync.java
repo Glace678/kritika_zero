@@ -185,7 +185,7 @@ public final class MonsterLootSync {
     try {
       String intrusionDropId =
           resolveAndConsumeIntrusionDrop(gameContext.database(), clientSession, questNpcId);
-      List currentEntries = monsterLootDao.death((long) clientSession.characterId(),
+      List<MonsterLootDao.Ground> currentEntries = monsterLootDao.death(clientSession.characterId(),
           clientSession.dungeonRunId(), clientSession.currentStage(),
           gameContext.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
           clientSession.combatSector(), number, questNpcId,
@@ -521,17 +521,9 @@ public final class MonsterLootSync {
   }
 
   private static float height(GameContext context, Session session) throws java.sql.SQLException {
-    try (var db = context.database().open();
-        var find = db.prepareStatement("SELECT SectorCenterPosition FROM Sector WHERE row_id=?")) {
-      find.setLong(1, SdbSectorReader.sectorRowId(db, session.currentStage(), session.combatSector()));
-      try (var rows = find.executeQuery()) {
-        if (rows.next()) {
-          var center = SdbSectorReader.parseVec(rows.getString(1));
-          if (center != null && center.length == 3 && Float.isFinite((float) center[1])) {
-            return (float) center[1];
-          }
-        }
-      }
+    float centerHeight = sectorHeight(context, session);
+    if (Float.isFinite(centerHeight)) {
+      return centerHeight;
     }
     // Only the cosmetic vertical drop location falls back, never loot, owner, or pickup permission.
     float[] position = session.scenePosition();
@@ -539,5 +531,22 @@ public final class MonsterLootSync {
       return position[1];
     }
     return 0.0F;
+  }
+
+  private static float sectorHeight(GameContext context, Session session) throws java.sql.SQLException {
+    try (var db = context.database().open();
+        var find = db.prepareStatement("SELECT SectorCenterPosition FROM Sector WHERE row_id=?")) {
+      find.setLong(1, SdbSectorReader.sectorRowId(db, session.currentStage(), session.combatSector()));
+      try (var rows = find.executeQuery()) {
+        if (!rows.next()) {
+          return Float.NaN;
+        }
+        var center = SdbSectorReader.parseVec(rows.getString(1));
+        if (center == null || center.length != 3 || !Float.isFinite((float) center[1])) {
+          return Float.NaN;
+        }
+        return (float) center[1];
+      }
+    }
   }
 }
