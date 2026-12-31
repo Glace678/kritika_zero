@@ -72,11 +72,12 @@ public final class L035CrossLevelPartyRecalcTest {
       testMultiMemberGradientDepartureAndGapThreshold(engine);
       testDuplicateDepartureIdempotencyAndImmutability(engine);
       testInvalidInputsRejected(engine);
+      testExtremeBaseStatsClampedAfterDepartureAndDisconnect(engine);
       testConcurrentRecalculationNoDataRace(engine);
 
       System.out.println(
           "PASS L035CrossLevelPartyRecalcTest: revoke=OK gradient=OK idempotent=OK"
-              + " validation=OK concurrency=OK");
+              + " validation=OK extremeClamp=OK concurrency=OK");
     } finally {
       try (var stream = Files.walk(tmpDir)) {
         stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
@@ -230,6 +231,67 @@ public final class L035CrossLevelPartyRecalcTest {
     checkThrowsIae(() -> engine.recalculateAfterDeparture(null, 5002L), "null snapshot must throw IAE");
     checkThrowsIae(() -> engine.recalculateAfterDeparture(snap, 0L), "zero departedCharacterId must throw IAE");
     checkThrowsIae(() -> engine.recalculateAfterDeparture(snap, -9L), "negative departedCharacterId must throw IAE");
+  }
+
+  private static void assertClampedExtreme(
+      ScaledCombatStats actual, ScaledCombatStats before, int expectedAnchor, String label) {
+    double statCap = CrossLevelBalanceEngine.MAX_SCALED_COMBAT_STAT;
+    double speedCap = CrossLevelBalanceEngine.MAX_SCALED_SPEED;
+    check(actual != null, label + ": stats must not be null");
+    check(actual.anchorLevel() == expectedAnchor, label + ": anchorLevel mismatch");
+    check(!actual.dropProtected(), label + ": dropProtected must be false");
+    checkNear(actual.contributionWeight(), 1.0, label + ": contributionWeight must be 1.0");
+    check(Double.isFinite(actual.attackPower())
+        && actual.attackPower() <= statCap && actual.attackPower() <= before.attackPower(),
+        label + ": attackPower must stay <= cap and never spike");
+    check(Double.isFinite(actual.armor())
+        && actual.armor() <= statCap && actual.armor() <= before.armor(),
+        label + ": armor must stay <= cap and never spike");
+    check(Double.isFinite(actual.maxHp())
+        && actual.maxHp() <= statCap && actual.maxHp() <= before.maxHp(),
+        label + ": maxHp must stay <= cap and never spike");
+    check(Double.isFinite(actual.maxMp())
+        && actual.maxMp() <= statCap && actual.maxMp() <= before.maxMp(),
+        label + ": maxMp must stay <= cap and never spike");
+    check(Double.isFinite(actual.criticalRating())
+        && actual.criticalRating() <= statCap && actual.criticalRating() <= before.criticalRating(),
+        label + ": criticalRating must stay <= cap and never spike");
+    check(Double.isFinite(actual.attackSpeed())
+        && actual.attackSpeed() <= speedCap && actual.attackSpeed() <= before.attackSpeed(),
+        label + ": attackSpeed must stay <= cap and never spike");
+    check(Double.isFinite(actual.moveSpeed())
+        && actual.moveSpeed() <= speedCap && actual.moveSpeed() <= before.moveSpeed(),
+        label + ": moveSpeed must stay <= cap and never spike");
+  }
+
+  private static void testExtremeBaseStatsClampedAfterDepartureAndDisconnect(
+      CrossLevelBalanceEngine engine) {
+    PartyMemberInput carry = member(6001L, 75);
+    PartyMemberInput extremeLowbie =
+        new PartyMemberInput(6002L, 15, 1e308, 1e308, 1e308, 1e308, 1e308, 1e308, 1e308);
+
+    PartyBalanceSnapshot initial = engine.evaluateParty(List.of(carry, extremeLowbie));
+    check(initial.crossLevelActive() && initial.anchorLevel() == 75,
+        "Lv75+Lv15 extreme member activates cross-level");
+    ScaledCombatStats boosted = initial.statsFor(6002L);
+    check(boosted.attackPower() == CrossLevelBalanceEngine.MAX_SCALED_COMBAT_STAT,
+        "Boosted extreme attackPower clamped to MAX_SCALED_COMBAT_STAT");
+    check(boosted.attackSpeed() == CrossLevelBalanceEngine.MAX_SCALED_SPEED,
+        "Boosted extreme attackSpeed clamped to MAX_SCALED_SPEED");
+
+    PartyBalanceSnapshot afterDeparture = engine.recalculateAfterDeparture(initial, 6001L);
+    check(!afterDeparture.crossLevelActive() && afterDeparture.anchorLevel() == 15,
+        "Carry departure revokes cross-level for extreme member");
+    assertClampedExtreme(afterDeparture.statsFor(6002L), boosted, 15, "recalculateAfterDeparture");
+
+    PartyBalanceSnapshot afterDisconnect = engine.onMemberDisconnected(initial, 6001L);
+    check(!afterDisconnect.crossLevelActive() && afterDisconnect.anchorLevel() == 15,
+        "Carry disconnect revokes cross-level for extreme member");
+    assertClampedExtreme(afterDisconnect.statsFor(6002L), boosted, 15, "onMemberDisconnected");
+
+    PartyBalanceSnapshot solo = engine.evaluateParty(List.of(extremeLowbie));
+    check(!solo.crossLevelActive() && solo.anchorLevel() == 15, "Solo extreme member unscaled");
+    assertClampedExtreme(solo.statsFor(6002L), boosted, 15, "solo evaluateParty");
   }
 
   private static void testConcurrentRecalculationNoDataRace(CrossLevelBalanceEngine engine)
