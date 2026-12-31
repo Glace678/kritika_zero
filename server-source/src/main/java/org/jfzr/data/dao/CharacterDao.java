@@ -207,6 +207,26 @@ public final class CharacterDao {
     }
   }
 
+  public boolean isActiveOwned(String login, long characterId) {
+    if (login == null || login.isBlank() || characterId <= 0) {
+      return false;
+    }
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement currentStatement =
+            currentConnection.prepareStatement(
+                "SELECT 1 FROM game_character ch JOIN account a ON a.id = ch.account_id"
+                    + " WHERE a.login = ? AND ch.id = ? AND ch.delete_at IS NULL LIMIT 1")) {
+      currentStatement.setString(1, login);
+      currentStatement.setLong(2, characterId);
+      try (ResultSet currentRows = currentStatement.executeQuery()) {
+        return currentRows.next();
+      }
+    } catch (Exception currentFailure) {
+      throw new IllegalStateException(
+          "按账号校验活跃角色失败: " + login + "/" + characterId, currentFailure);
+    }
+  }
+
   public CharacterDao.Character findByName(String inputName, String localName) {
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement =

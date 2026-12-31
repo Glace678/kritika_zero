@@ -120,10 +120,11 @@ public final class AvatarDyes {
     long id;
     try (var localRows = findP.executeQuery()) {
       if (!localRows.next()
-          || !"true".equals(localRows.getString(4))
-          || rules.items.contains(localRows.getString(2))
-          || rules.grades.contains(localRows.getString(3))
-          || rules.parts.contains(localRows.getString(5))) {
+          || !rules.isDyeable(
+              localRows.getString(2),
+              localRows.getString(3),
+              localRows.getString(5),
+              "true".equals(localRows.getString(4)))) {
         throw new IllegalArgumentException("Item cannot be dyed");
       }
       id = localRows.getLong(1);
@@ -250,7 +251,7 @@ public final class AvatarDyes {
 
   private static DyeAccount walletOwner(Connection connection, long character) throws SQLException {
     String query = "SELECT ch.account_id,coalesce(a.points,0) FROM game_character ch LEFT JOIN"
-        + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=?";
+        + " account_dye_point a ON a.account_id=ch.account_id WHERE ch.id=? AND ch.delete_at IS NULL";
     try (var owner = connection.prepareStatement(query)) {
       owner.setLong(1, character);
       try (var row = owner.executeQuery()) {
