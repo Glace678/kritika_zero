@@ -148,7 +148,7 @@ org.jfzr.expansion.l008.L008RebirthTokenRegistry.issueToken(session);
   new org.jfzr.expansion.l008.L008RaidSettlementCoordinator(game.p12WaveStateDao, game.ctx)
       .guardStageSettlementClaim(game.stageSettlement, clientSession, packet.body(), activeRaidSerial);
   ```
-- **非团本兼容**：当 `activeRaidSerial <= 0`（单人/普通副本）时，`guardStageSettlementOpen/Claim` 自动透传至原 `StageSettlementSync.open/claim`，零影响。
+- **非团本兼容与存活门禁**：当 `activeRaidSerial <= 0`（单人/普通副本）时，`guardStageSettlementOpen/Claim` 自动透传至原 `StageSettlementSync.open/claim`，零影响；当 `activeRaidSerial > 0` 时，先经 `L008AliveStateGate.isSessionAlive(clientSession)` 校验会话存活态（阵亡会话直接发送 `OP_SYSTEM_NOTICE (3695)` 提示并拦截），再执行三维贡献校验。
 
 ### 1.2 `PartyAndRankActivity.java`（`OP_UPDATE_MEMBER_INFO / 0x57F0` 战力核验前置网关）
 - **文件**：`server-source/src/main/java/org/jfzr/feature/PartyAndRankActivity.java`
@@ -158,7 +158,7 @@ org.jfzr.expansion.l008.L008RebirthTokenRegistry.issueToken(session);
       stateDao, new org.jfzr.data.dao.CharacterDao(stateDao.database()),
       characterId, clientSession, packet, overrides);
   ```
-- **行为**：非 `0x57F0` 报文零开销透传；`0x57F0` 更新报文通过 `CharacterDao.findById` 与服务端权威战力快照覆写 `level`、`villageDps`、`overPower` 后再进入 `RaidInstanceService`，完整保留 `isReady` / `inWaiting` 标志位。
+- **行为**：非 `0x57F0` 报文零开销透传；`0x57F0` 更新报文通过 `CharacterDao.findById` 与生产权威榜单表（`rank_dps_record.dps`、`TownCombatPowerSync` / `rank_combat_power.combat_power`）覆写 `level`、`villageDps`、`overPower` 后再进入 `RaidInstanceService`，原样透传 16 字节头部之后的尾部字节，同时由主干 `RaidInstanceService.handleUpdateMemberInfo` 保持 `is_ready` / `in_waiting_village` 不可经 `0x57F0` 篡改。
 
 ## 2. 战斗三维贡献回调挂接点
 
@@ -183,33 +183,49 @@ org.jfzr.expansion.l008.L008RebirthTokenRegistry.issueToken(session);
 
 ## 3. 团本通关结算与满包待领仓提取入口
 
-- **团本通关结算（含满包自动兜底落盘）**：
+- **团本通关结算（含反套利分账上限、满包兜底落盘与 `CLEARED` 事件自动派发）**：
   ```java
   L008RaidSettlementCoordinator.SettlementOutcome outcome =
       L008RaidSettlementCoordinator.settleRaidClearWithFallback(
           stateDao, raidSerial, weekKey, goldPool, diaPool, bossItemId, bossItemQty);
   ```
+  - 事务内自动调用 `L008RaidGuardStore.computeAntiArbitrageLootCapInTx` 与 `cappedMemberShare`，若存在有效贡献托管记录（`l008_raid_contrib_escrow`），按反套利有效分母封顶留队成员单人份额；
   - 正常成员直接发奖并写入 `raid_weekly_lockout` / `raid_loot_log`；
-  - 触发 `RewardInventory.Full` 的达标成员在同一 `BEGIN IMMEDIATE` 事务内回滚单人 savepoint，记录周锁定并 `INSERT OR IGNORE` 落盘至 `l008_raid_pending_loot(status='PENDING')`，默认 14 天过期。
+  - 触发 `RewardInventory.Full` 的达标成员在同一 `BEGIN IMMEDIATE` 事务内回滚单人 savepoint，记录周锁定并 `INSERT OR IGNORE` 落盘至 `l008_raid_pending_loot(status='PENDING')`，默认 14 天过期；
+  - `dao.runAtomic` 提交成功后，自动在事务外通过 `RaidInstanceService.eventListener()` 派发 `RaidEventType.CLEARED` 事件，联动已挂载的 `L008RaidS2cBroadcaster`（推送 `0x0474`/`0x0432`）与 `L008TimeoutAndVoteCoordinator`（清理 `raid_kick_vote`）。
 - **查询待领列表（只读，不建表）**：
   ```java
   List<L008PendingLootVault.PendingLootEntry> pending =
       L008PendingLootVault.listPending(stateDao, characterId);
   ```
-- **玩家清理背包后幂等补领**：
+- **玩家清理背包后幂等补领（含 `raid_loot_log` 审计与在线会话钱包同步回调）**：
   ```java
   L008PendingLootVault.ClaimOutcome claim =
-      L008PendingLootVault.claimPendingLoot(stateDao, characterId, pendingId);
+      L008PendingLootVault.claimPendingLoot(
+          stateDao,
+          characterId,
+          pendingId,
+          (charId, goldDelta, diaDelta, entry) -> {
+            // 事务提交后执行：同步在线 Session 钱包缓存并推送 GoldSender 增量包
+            if (onlineSession != null) {
+              onlineSession.addGold(goldDelta);
+              onlineSession.addDia(diaDelta);
+              org.jfzr.protocol.GoldSender.sendDelta(game.ctx, onlineSession, goldDelta, diaDelta);
+            }
+          });
   ```
-  - 事务内先条件更新 `status='CLAIMED'` 再发物与入账；若仍满包则整事务回滚保持 `PENDING`；重复/并发补领返回 `ALREADY_CLAIMED` 且零双发。
+  - 事务内先条件更新 `status='CLAIMED'`，确认 `RewardInventory.give` 成功后同事务入账 `game_character` 并调用 `L008RaidLockoutBridge.insertLootLogIfPresent` 写入 `raid_loot_log` 审计流水；
+  - 若仍满包则整事务回滚保持 `PENDING`，`game_character` 与 `raid_loot_log` 均无残留写入且不触发回调；重复/并发补领返回 `ALREADY_CLAIMED` 且零双发；
+  - 原 3 参/4 参 `claimPendingLoot` 重载保持向后兼容。
 - **过期清理任务（定时调用）**：
   ```java
   int expiredCount = L008PendingLootVault.purgeExpired(stateDao, System.currentTimeMillis());
   ```
 
-## 4. 回滚方案
+## 4. 回滚方案与 `_PR1007` 副本收敛记录
 
-如需回滚，仅需撤销第 1 节中的 2 处路由注册行即可 100% 恢复原基线逻辑；`l008_raid_contrib` 与 `l008_raid_pending_loot` 为独立扩展表，不修改任何存量表结构与读写契约。
+- 如需回滚，仅需撤销第 1 节中的 2 处路由注册行即可 100% 恢复原基线逻辑；`l008_raid_contrib` 与 `l008_raid_pending_loot` 为独立扩展表，不修改任何存量表结构与读写契约。
+- **副本收敛记录**：原 7 个 `_PR1007` 冗余副本（`L008ContributionPolicy_PR1007`、`L008MemberPowerSanitizer_PR1007`、`L008PendingLootVault_PR1007`、`L008RaidContributionLedger_PR1007`、`L008RaidSettlementCoordinator_PR1007`、`L008RaidSettlementStore` 与 `L008ContributionAndPendingLootTest_PR1007`）已清理收敛至唯一权威实现与唯一测试入口 `L008ContributionAndPendingLootTest`。
 
 ---
 

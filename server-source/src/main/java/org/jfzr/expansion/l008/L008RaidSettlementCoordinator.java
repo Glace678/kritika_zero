@@ -18,11 +18,18 @@ import org.jfzr.game.GameContext;
 import org.jfzr.game.StageSettlementSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.pvp.RaidInstanceService.RaidClearOutcome;
+import org.jfzr.pvp.RaidInstanceService.RaidEvent;
+import org.jfzr.pvp.RaidInstanceService.RaidEventListener;
+import org.jfzr.pvp.RaidInstanceService.RaidEventType;
 import org.jfzr.pvp.RaidInstanceService.RaidLootGrant;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class L008RaidSettlementCoordinator {
+  private static final Logger log = LoggerFactory.getLogger(L008RaidSettlementCoordinator.class);
   public static final int OP_SYSTEM_NOTICE = 3695;
   private static final String MEMBER_LOOT_SAVEPOINT = "l008_member_loot";
 
@@ -71,6 +78,10 @@ public final class L008RaidSettlementCoordinator {
       }
       return true;
     }
+    if (!L008AliveStateGate.isSessionAlive(session)) {
+      sendNotice(session, "角色已阵亡，请复活后再开启翻牌结算");
+      return false;
+    }
     var evaluation =
         L008RaidContributionLedger.evaluateMember(dao, raidSerial, session.characterId(), policy);
     if (!evaluation.eligible()) {
@@ -93,6 +104,10 @@ public final class L008RaidSettlementCoordinator {
         sync.claim(session, payload);
       }
       return true;
+    }
+    if (!L008AliveStateGate.isSessionAlive(session)) {
+      sendNotice(session, "角色已阵亡，请复活后再领取翻牌奖励");
+      return false;
     }
     var evaluation =
         L008RaidContributionLedger.evaluateMember(dao, raidSerial, session.characterId(), policy);
@@ -146,18 +161,21 @@ public final class L008RaidSettlementCoordinator {
       throw new BusinessRejectionException("Invalid raid clear parameters");
     }
     L008ContributionPolicy effectivePolicy = policy == null ? L008ContributionPolicy.DEFAULT : policy;
-    return dao.runAtomic(
-        true,
-        conn ->
-            settleAtomic(
-                conn,
-                raidSerial,
-                normalizedWeek,
-                goldPool,
-                diaPool,
-                itemId,
-                bossItemQty,
-                effectivePolicy));
+    SettlementOutcome outcome =
+        dao.runAtomic(
+            true,
+            conn ->
+                settleAtomic(
+                    conn,
+                    raidSerial,
+                    normalizedWeek,
+                    goldPool,
+                    diaPool,
+                    itemId,
+                    bossItemQty,
+                    effectivePolicy));
+    notifyRaidCleared(outcome);
+    return outcome;
   }
 
   public static List<L008PendingLootVault.PendingLootEntry> fallbackInventoryFullMembers(
@@ -256,11 +274,19 @@ public final class L008RaidSettlementCoordinator {
     List<RaidLootGrant> grants = new ArrayList<>();
     List<Integer> inventoryFull = new ArrayList<>();
     List<L008PendingLootVault.PendingLootEntry> pendingEntries = new ArrayList<>();
+    L008RaidGuardStore.LootCapQuote cap =
+        L008RaidGuardStore.computeAntiArbitrageLootCapInTx(
+            conn,
+            raidSerial,
+            goldPool,
+            diaPool,
+            L008RaidGuardStore.configuredMinContribDamage());
     int count = eligible.size();
+    int effectiveDenom = Math.max(count, cap.effectiveDenominator());
     for (int i = 0; i < count; i++) {
       int memberId = eligible.get(i);
-      long gold = (goldPool / count) + (i < (goldPool % count) ? 1L : 0L);
-      long dia = (diaPool / count) + (i < (diaPool % count) ? 1L : 0L);
+      long gold = L008RaidGuardStore.cappedMemberShare(goldPool, effectiveDenom, i);
+      long dia = L008RaidGuardStore.cappedMemberShare(diaPool, effectiveDenom, i);
       if (grantDirectWithSavepoint(
           conn, raidSerial, region, weekKey, memberId, gold, dia, bossItemId, bossItemQty, now)) {
         grants.add(new RaidLootGrant(memberId, gold, dia, bossItemId));
@@ -318,6 +344,28 @@ public final class L008RaidSettlementCoordinator {
     } catch (Exception failure) {
       cleanupSavepointOnError(conn, failure);
       throw new SQLException("Raid reward inventory grant failed", failure);
+    }
+  }
+
+  private static void notifyRaidCleared(SettlementOutcome outcome) {
+    if (outcome == null) {
+      return;
+    }
+    RaidEventListener listener = RaidInstanceService.eventListener();
+    if (listener == null) {
+      return;
+    }
+    try {
+      listener.onEvent(
+          new RaidEvent(
+              RaidEventType.CLEARED,
+              outcome.raidSerial(),
+              0,
+              0,
+              outcome.regionId() == null ? "" : outcome.regionId(),
+              System.currentTimeMillis()));
+    } catch (RuntimeException failure) {
+      log.warn("[l008] CLEARED event listener failed for raid={}", outcome.raidSerial(), failure);
     }
   }
 
