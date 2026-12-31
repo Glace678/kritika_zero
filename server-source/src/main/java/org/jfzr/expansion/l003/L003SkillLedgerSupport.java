@@ -10,13 +10,32 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import org.jfzr.data.dao.AwakeningProgressionDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Reason;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Rejected;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Request;
+import org.jfzr.redteam.guards.L089_AwakeningPointConservationGuard;
 
 final class L003SkillLedgerSupport {
+  static final String L003_AP_RESET_MARK_TABLE = "l003_skill_ap_reset_mark";
+
+  private static final String NON_ROLE_SKILL_PREDICATE =
+      "sp.skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'";
+  private static final String CREATE_L089_AP_CURSOR_DDL =
+      "CREATE TABLE IF NOT EXISTS "
+          + L089_AwakeningPointConservationGuard.AP_CURSOR_TABLE
+          + " (character_id INTEGER PRIMARY KEY,"
+          + "last_refunded_id INTEGER NOT NULL,"
+          + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)";
+  private static final String CREATE_L003_AP_MARK_DDL =
+      "CREATE TABLE IF NOT EXISTS "
+          + L003_AP_RESET_MARK_TABLE
+          + " (character_id INTEGER PRIMARY KEY,"
+          + "last_id INTEGER NOT NULL,"
+          + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)";
+
   private L003SkillLedgerSupport() {}
 
   record ClassTransition(
@@ -38,7 +57,7 @@ final class L003SkillLedgerSupport {
 
   private record ClassRow(String code, String defaultSkills, String initialSkills) {}
 
-  private record LedgerTotals(int spRefund, int apRefund, long highId) {}
+  private record RefundDelta(int refund, long highId) {}
 
   static ClassTransition validateAndLoadTransition(Connection conn, Request request)
       throws SQLException {
@@ -113,18 +132,20 @@ final class L003SkillLedgerSupport {
   }
 
   static RefundSummary refundLedgerSpAndAp(Connection conn, long characterId) throws Exception {
-    long lastId = readResetMarkLastId(conn, characterId);
+    long spLastId = readResetMarkLastId(conn, characterId);
     int spBefore = CharacterProgressionDao.state(conn, characterId).skillPoints();
     int apBefore = AwakeningProgressionDao.read(conn, characterId).awakeningPoints();
-    LedgerTotals totals = sumSpendingAfterWatermark(conn, characterId, lastId);
-    int spAfter = Math.addExact(spBefore, totals.spRefund());
+    RefundDelta spDelta = sumSpSpendingAfterWatermark(conn, characterId, spLastId);
+    RefundDelta apDelta = refundApLedgerAndAdvanceWatermark(conn, characterId);
+    int spAfter = Math.addExact(spBefore, spDelta.refund());
     persistSkillPoints(conn, characterId, spAfter);
-    if (totals.apRefund() > 0) {
-      AwakeningProgressionDao.addAwakeningPoints(conn, characterId, totals.apRefund());
+    if (apDelta.refund() > 0) {
+      AwakeningProgressionDao.addAwakeningPoints(conn, characterId, apDelta.refund());
     }
-    int apAfter = Math.addExact(apBefore, totals.apRefund());
+    int apAfter = Math.addExact(apBefore, apDelta.refund());
+    long highestSpendingId = Math.max(spDelta.highId(), apDelta.highId());
     return new RefundSummary(
-        spBefore, totals.spRefund(), spAfter, apBefore, totals.apRefund(), apAfter, totals.highId());
+        spBefore, spDelta.refund(), spAfter, apBefore, apDelta.refund(), apAfter, highestSpendingId);
   }
 
   static long readResetMarkLastId(Connection conn, long characterId) throws SQLException {
@@ -227,22 +248,15 @@ final class L003SkillLedgerSupport {
     }
   }
 
-  private static LedgerTotals sumSpendingAfterWatermark(
+  private static RefundDelta sumSpSpendingAfterWatermark(
       Connection conn, long characterId, long lastId) throws SQLException {
-    boolean hasApColumn = hasColumn(conn, "Skill", "SkillDetailInfo_AwakeningPointToLearn");
-    String apExpr =
-        hasApColumn
-            ? "COALESCE((SELECT s.SkillDetailInfo_AwakeningPointToLearn FROM Skill s"
-                + " WHERE s.Id=sp.skill_id ORDER BY s.row_id LIMIT 1), 0)"
-            : "0";
     String sql =
-        "SELECT sp.id, sp.old_level, sp.new_level, sp.sp_cost, "
-            + apExpr
+        "SELECT sp.id, sp.old_level, sp.new_level, sp.sp_cost"
             + " FROM character_skill_spending sp"
-            + " WHERE sp.character_id=? AND sp.id>? AND sp.skill_id NOT LIKE 'RoleSkill_%'"
+            + " WHERE sp.character_id=? AND sp.id>? AND "
+            + NON_ROLE_SKILL_PREDICATE
             + " ORDER BY sp.id";
     int spRefund = 0;
-    int apRefund = 0;
     long highId = lastId;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
@@ -253,16 +267,204 @@ final class L003SkillLedgerSupport {
           int oldLevel = rows.getInt(2);
           int newLevel = rows.getInt(3);
           int spCost = rows.getInt(4);
-          int apPerLevel = rows.getInt(5);
-          if (oldLevel < 0 || newLevel < oldLevel || spCost < 0 || apPerLevel < 0) {
+          if (oldLevel < 0 || newLevel < oldLevel || spCost < 0) {
             throw new IllegalStateException("Corrupt character_skill_spending row");
           }
           spRefund = Math.addExact(spRefund, spCost);
+        }
+      }
+    }
+    return new RefundDelta(spRefund, highId);
+  }
+
+  private static RefundDelta refundApLedgerAndAdvanceWatermark(Connection conn, long characterId)
+      throws SQLException {
+    boolean hasL089Ledger =
+        tableExists(conn, L089_AwakeningPointConservationGuard.AP_SPENDING_TABLE);
+    long apWatermark =
+        hasL089Ledger
+            ? Math.max(readL089ApCursor(conn, characterId), readL003ApWatermark(conn, characterId))
+            : readL003ApWatermark(conn, characterId);
+    RefundDelta apDelta =
+        hasL089Ledger
+            ? sumApFromL089Ledger(conn, characterId, apWatermark)
+            : sumApFromStaticSkillTable(conn, characterId, apWatermark);
+    long maxSpendingId = Math.max(apDelta.highId(), readMaxSpendingId(conn, characterId));
+    long nextWatermark = Math.max(apWatermark, maxSpendingId);
+    if (nextWatermark > apWatermark) {
+      if (hasL089Ledger) {
+        upsertWatermark(
+            conn,
+            CREATE_L089_AP_CURSOR_DDL,
+            L089_AwakeningPointConservationGuard.AP_CURSOR_TABLE,
+            "last_refunded_id",
+            characterId,
+            nextWatermark);
+      } else {
+        upsertWatermark(
+            conn,
+            CREATE_L003_AP_MARK_DDL,
+            L003_AP_RESET_MARK_TABLE,
+            "last_id",
+            characterId,
+            nextWatermark);
+      }
+    }
+    return new RefundDelta(apDelta.refund(), nextWatermark);
+  }
+
+  private static RefundDelta sumApFromL089Ledger(
+      Connection conn, long characterId, long apWatermark) throws SQLException {
+    String apExpr = staticApCostExpr(conn);
+    String sql =
+        "SELECT sp.id, sp.skill_id, sp.old_level, sp.new_level, "
+            + apExpr
+            + ", a.ap_cost, a.skill_id, a.old_level, a.new_level"
+            + " FROM character_skill_spending sp"
+            + " LEFT JOIN "
+            + L089_AwakeningPointConservationGuard.AP_SPENDING_TABLE
+            + " a ON a.spending_id=sp.id"
+            + " WHERE sp.character_id=? AND sp.id>? AND "
+            + NON_ROLE_SKILL_PREDICATE
+            + " ORDER BY sp.id";
+    int apRefund = 0;
+    long highId = apWatermark;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, apWatermark);
+      try (ResultSet rows = ps.executeQuery()) {
+        while (rows.next()) {
+          highId = Math.max(highId, rows.getLong(1));
+          apRefund = Math.addExact(apRefund, resolveL089RowApCost(rows));
+        }
+      }
+    }
+    return new RefundDelta(apRefund, highId);
+  }
+
+  private static int resolveL089RowApCost(ResultSet rows) throws SQLException {
+    String skillId = rows.getString(2);
+    int oldLevel = rows.getInt(3);
+    int newLevel = rows.getInt(4);
+    int apPerLevel = rows.getInt(5);
+    if (skillId == null || oldLevel < 0 || newLevel < oldLevel || apPerLevel < 0) {
+      throw new IllegalStateException("Corrupt character_skill_spending row");
+    }
+    int recordedAp = rows.getInt(6);
+    if (!rows.wasNull()) {
+      String ledgerSkill = rows.getString(7);
+      int ledgerOld = rows.getInt(8);
+      int ledgerNew = rows.getInt(9);
+      if (recordedAp < 0
+          || !skillId.equals(ledgerSkill)
+          || ledgerOld != oldLevel
+          || ledgerNew != newLevel) {
+        throw new IllegalStateException("Tampered l089_skill_ap_spending row for " + skillId);
+      }
+      return recordedAp;
+    }
+    return Math.multiplyExact(newLevel - oldLevel, apPerLevel);
+  }
+
+  private static RefundDelta sumApFromStaticSkillTable(
+      Connection conn, long characterId, long apWatermark) throws SQLException {
+    String apExpr = staticApCostExpr(conn);
+    String sql =
+        "SELECT sp.id, sp.old_level, sp.new_level, "
+            + apExpr
+            + " FROM character_skill_spending sp"
+            + " WHERE sp.character_id=? AND sp.id>? AND "
+            + NON_ROLE_SKILL_PREDICATE
+            + " ORDER BY sp.id";
+    int apRefund = 0;
+    long highId = apWatermark;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, apWatermark);
+      try (ResultSet rows = ps.executeQuery()) {
+        while (rows.next()) {
+          highId = Math.max(highId, rows.getLong(1));
+          int oldLevel = rows.getInt(2);
+          int newLevel = rows.getInt(3);
+          int apPerLevel = rows.getInt(4);
+          if (oldLevel < 0 || newLevel < oldLevel || apPerLevel < 0) {
+            throw new IllegalStateException("Corrupt character_skill_spending row");
+          }
           apRefund = Math.addExact(apRefund, Math.multiplyExact(newLevel - oldLevel, apPerLevel));
         }
       }
     }
-    return new LedgerTotals(spRefund, apRefund, highId);
+    return new RefundDelta(apRefund, highId);
+  }
+
+  private static String staticApCostExpr(Connection conn) throws SQLException {
+    if (!hasColumn(conn, "Skill", "SkillDetailInfo_AwakeningPointToLearn")) {
+      return "0";
+    }
+    return "COALESCE((SELECT s.SkillDetailInfo_AwakeningPointToLearn FROM Skill s"
+        + " WHERE s.Id=sp.skill_id ORDER BY s.row_id LIMIT 1), 0)";
+  }
+
+  private static long readL089ApCursor(Connection conn, long characterId) throws SQLException {
+    return readWatermarkColumn(
+        conn, L089_AwakeningPointConservationGuard.AP_CURSOR_TABLE, "last_refunded_id", characterId);
+  }
+
+  private static long readL003ApWatermark(Connection conn, long characterId) throws SQLException {
+    return readWatermarkColumn(conn, L003_AP_RESET_MARK_TABLE, "last_id", characterId);
+  }
+
+  private static long readWatermarkColumn(
+      Connection conn, String table, String column, long characterId) throws SQLException {
+    if (!tableExists(conn, table)) {
+      return 0L;
+    }
+    String sql = "SELECT " + column + " FROM " + table + " WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next() ? Math.max(0L, rows.getLong(1)) : 0L;
+      }
+    }
+  }
+
+  private static void upsertWatermark(
+      Connection conn, String ddl, String table, String column, long characterId, long lastId)
+      throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(ddl);
+    }
+    String sql =
+        "INSERT INTO "
+            + table
+            + "(character_id,"
+            + column
+            + ",updated_at) VALUES(?,?,CURRENT_TIMESTAMP)"
+            + " ON CONFLICT(character_id) DO UPDATE SET "
+            + column
+            + "=MAX("
+            + column
+            + ",excluded."
+            + column
+            + "), updated_at=CURRENT_TIMESTAMP";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, lastId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long readMaxSpendingId(Connection conn, long characterId) throws SQLException {
+    if (!tableExists(conn, "character_skill_spending")) {
+      return 0L;
+    }
+    String sql = "SELECT COALESCE(MAX(id), 0) FROM character_skill_spending WHERE character_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next() ? Math.max(0L, rows.getLong(1)) : 0L;
+      }
+    }
   }
 
   private static void persistSkillPoints(Connection conn, long characterId, int skillPoints)

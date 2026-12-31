@@ -103,6 +103,7 @@ public final class L003SkillMigrationEngine {
           resetMarkLastId,
           stripped.removedSkills(),
           initialized.grantedSkills(),
+          initialized.grantedSkillLevels(),
           initialized.protocolSkillOids(),
           stripped.clearedItemQuickSlots());
     } catch (Rejected rejected) {
@@ -143,6 +144,7 @@ public final class L003SkillMigrationEngine {
       long resetMarkLastId,
       List<String> removedSkills,
       List<String> grantedSkills,
+      Map<String, Integer> grantedSkillLevels,
       Map<String, Long> protocolSkillOids,
       int clearedItemQuickSlots) {}
 

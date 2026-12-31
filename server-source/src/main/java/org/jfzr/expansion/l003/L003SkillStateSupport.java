@@ -14,7 +14,7 @@ import java.sql.Types;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -25,16 +25,22 @@ import org.jfzr.data.dao.SkillInstanceDao;
 import org.jfzr.expansion.l003.L003SkillLedgerSupport.ClassTransition;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Reason;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Rejected;
+import org.jfzr.feature.SkillTabSnapshotStore;
 
 final class L003SkillStateSupport {
   private static final DateTimeFormatter SQLITE_UTC =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneOffset.UTC);
+  private static final String NON_ROLE_SKILL_PREDICATE =
+      "skill_id NOT LIKE 'RoleSkill\\_%' ESCAPE '\\'";
 
   private L003SkillStateSupport() {}
 
   record StripSummary(List<String> removedSkills, int clearedItemQuickSlots) {}
 
-  record InitSummary(List<String> grantedSkills, Map<String, Long> protocolSkillOids) {}
+  record InitSummary(
+      List<String> grantedSkills,
+      Map<String, Integer> grantedSkillLevels,
+      Map<String, Long> protocolSkillOids) {}
 
   static StripSummary stripOldSkillsAndInvalidQuickSlots(
       Connection conn, long characterId, String newClassCode) throws SQLException {
@@ -46,6 +52,7 @@ final class L003SkillStateSupport {
     if (L003SkillLedgerSupport.tableExists(conn, "character_skill_event")) {
       deleteFromSkillTable(conn, "character_skill_event", characterId);
     }
+    SkillTabSnapshotStore.clearSnapshots(conn, characterId);
     int clearedQuickSlots = cleanInvalidItemQuickSlots(conn, characterId, newClassCode);
     return new StripSummary(List.copyOf(removed), clearedQuickSlots);
   }
@@ -74,10 +81,14 @@ final class L003SkillStateSupport {
       throws Exception {
     Map<String, Integer> defaultSlots = readDefaultQuickSlots(conn, transition.newClassCode());
     Set<String> defaults = collectNewClassDefaultSkills(conn, transition, defaultSlots);
-    List<String> granted = upsertDefaultSkills(conn, characterId, defaults, defaultSlots, changeKey);
+    upsertDefaultSkills(conn, characterId, defaults, defaultSlots, changeKey);
     SkillGrowthDao.synchronize(conn, characterId);
+    Map<String, Integer> grantedLevels = readGrantedSkillLevels(conn, characterId);
     Map<String, Long> protocolOids = syncProtocolSkillInstances(conn, characterId);
-    return new InitSummary(List.copyOf(granted), Map.copyOf(protocolOids));
+    return new InitSummary(
+        List.copyOf(grantedLevels.keySet()),
+        Collections.unmodifiableMap(grantedLevels),
+        Map.copyOf(protocolOids));
   }
 
   private static Set<String> collectNonSystemSkills(Connection conn, long characterId)
@@ -98,7 +109,9 @@ final class L003SkillStateSupport {
     String sql =
         "SELECT DISTINCT skill_id FROM "
             + table
-            + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%' ORDER BY skill_id";
+            + " WHERE character_id=? AND "
+            + NON_ROLE_SKILL_PREDICATE
+            + " ORDER BY skill_id";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rows = ps.executeQuery()) {
@@ -112,7 +125,7 @@ final class L003SkillStateSupport {
   private static void deleteFromSkillTable(Connection conn, String table, long characterId)
       throws SQLException {
     String sql =
-        "DELETE FROM " + table + " WHERE character_id=? AND skill_id NOT LIKE 'RoleSkill_%'";
+        "DELETE FROM " + table + " WHERE character_id=? AND " + NON_ROLE_SKILL_PREDICATE;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.executeUpdate();
@@ -127,7 +140,7 @@ final class L003SkillStateSupport {
     int deleted = 0;
     if (L003SkillLedgerSupport.tableExists(conn, "promotion_default_quick_slot")) {
       String conflictSql =
-          "DELETE FROM character_item_quick_slot WHERE character_id=? AND skill_tab=0"
+          "DELETE FROM character_item_quick_slot WHERE character_id=?"
               + " AND slot IN (SELECT slot FROM promotion_default_quick_slot WHERE class_id=?)";
       try (PreparedStatement ps = conn.prepareStatement(conflictSql)) {
         ps.setLong(1, characterId);
@@ -232,16 +245,15 @@ final class L003SkillStateSupport {
     return defaults;
   }
 
-  private static List<String> upsertDefaultSkills(
+  private static void upsertDefaultSkills(
       Connection conn,
       long characterId,
       Set<String> defaults,
       Map<String, Integer> defaultSlots,
       String changeKey)
       throws SQLException {
-    var granted = new ArrayList<String>();
     if (defaults.isEmpty()) {
-      return granted;
+      return;
     }
     String upsert =
         "INSERT INTO character_skill"
@@ -260,10 +272,8 @@ final class L003SkillStateSupport {
         save.setString(3, "l003:" + changeKey);
         bindSlotOrder(save, 4, defaultSlots.get(skillId));
         save.executeUpdate();
-        granted.add(skillId);
       }
     }
-    return granted;
   }
 
   private static void bindSlotOrder(PreparedStatement ps, int index, Integer slot)
@@ -273,6 +283,25 @@ final class L003SkillStateSupport {
     } else {
       ps.setInt(index, slot);
     }
+  }
+
+  private static Map<String, Integer> readGrantedSkillLevels(Connection conn, long characterId)
+      throws SQLException {
+    var levels = new LinkedHashMap<String, Integer>();
+    String sql =
+        "SELECT skill_id, level FROM character_skill"
+            + " WHERE character_id=? AND level>0 AND "
+            + NON_ROLE_SKILL_PREDICATE
+            + " ORDER BY skill_id";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rows = ps.executeQuery()) {
+        while (rows.next()) {
+          levels.put(rows.getString(1), rows.getInt(2));
+        }
+      }
+    }
+    return levels;
   }
 
   private static Map<String, Long> syncProtocolSkillInstances(Connection conn, long characterId)
