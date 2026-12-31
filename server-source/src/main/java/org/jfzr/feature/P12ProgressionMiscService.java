@@ -513,8 +513,15 @@ public final class P12ProgressionMiscService {
       Packet packet,
       Map<String, Object> overrides) {
     int opcode = packet.opcode();
+    if (opcode == OP_REWARD_BATTLE_PASS || opcode == OP_SELECT_BP_ROYAL) {
+      packet = SocialBody.businessPacket(clientSession, packet);
+      SocialBody.require(
+          clientSession != null && characterId > 0 && characterId == clientSession.characterId(),
+          "unbound battle pass actor");
+    }
     if (opcode == OP_REWARD_BATTLE_PASS) {
-      BattlePassRewardService.handleRewardRequest(stateDao, characterId, packet, overrides);
+      BattlePassRewardService.handleRewardRequest(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (opcode == OP_SELECT_BP_ROYAL) {

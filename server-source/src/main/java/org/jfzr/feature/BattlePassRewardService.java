@@ -24,8 +24,9 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
-import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.jfzr.redteam.guards.L069_BattlePassGuard;
+import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 /** Server-authoritative battle-pass progress, tier entitlement, and 0x9ECF reward claim service. */
 public final class BattlePassRewardService {
@@ -222,12 +223,12 @@ public final class BattlePassRewardService {
         "SELECT 1 FROM p12_cashshop_entitlement "
             + "WHERE character_id = ? "
             + "AND (product_key LIKE ? ESCAPE '\\' OR product_key = 'battle_pass:' || ?) "
-            + "AND quantity > 0 AND (expires_at = 0 OR expires_at > ?) LIMIT 1";
+            + "AND quantity > 0 AND expires_at > ? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setString(2, "battle_pass:" + escapedSeason + ":%");
       ps.setString(3, cleanSeason);
-      ps.setLong(4, nowMillis);
+      ps.setLong(4, Math.max(0L, nowMillis));
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
@@ -338,11 +339,21 @@ public final class BattlePassRewardService {
     overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(pushPacket));
   }
   static void handleRewardRequest(
-      P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides) {
     int[] parsed = parseGradeAndStep(packet.body());
     int grade = parsed[0];
     int step = parsed[1];
-    if (characterId <= 0 || grade < FREE_GRADE || grade > MAX_GRADE || step < 1 || step > MAX_STEP) {
+    if (clientSession == null
+        || characterId <= 0
+        || characterId != clientSession.characterId()
+        || grade < FREE_GRADE
+        || grade > MAX_GRADE
+        || step < 1
+        || step > MAX_STEP) {
       markRejected(overrides, Math.max(0, grade), Math.max(0, step), RESULT_INVALID_REQUEST);
       return;
     }
@@ -530,8 +541,40 @@ public final class BattlePassRewardService {
   }
 
   static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
-    return org.jfzr.redteam.guards.L069_BattlePassGuard.resolveActiveUnexpiredSeason(
-        conn, System.currentTimeMillis() / 1000L);
+    SeasonConfig active =
+        L069_BattlePassGuard.resolveActiveUnexpiredSeason(
+            conn, System.currentTimeMillis() / 1000L);
+    if (active == null) {
+      return null;
+    }
+    return hydrateSeasonWindow(conn, active);
+  }
+
+  private static SeasonConfig hydrateSeasonWindow(Connection conn, SeasonConfig active)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "battle_pass_season")) {
+      return active;
+    }
+    boolean hasWindowCols = hasSeasonWindowColumns(conn);
+    String sql =
+        hasWindowCols
+            ? "SELECT started_at, ends_at, updated_at FROM battle_pass_season WHERE season_id = ?"
+            : "SELECT updated_at FROM battle_pass_season WHERE season_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, active.seasonId());
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return active;
+        }
+        long startedAt = hasWindowCols ? rs.getLong(1) : 0L;
+        long endsAt = hasWindowCols ? rs.getLong(2) : 0L;
+        long updatedAt = hasWindowCols ? rs.getLong(3) : rs.getLong(1);
+        long startEpoch = resolveWindowStart(startedAt, updatedAt, 1L);
+        long endEpoch = resolveWindowEnd(endsAt, startEpoch);
+        return new SeasonConfig(
+            active.seasonId(), active.maxStep(), active.maxGrade(), startEpoch, endEpoch);
+      }
+    }
   }
 
   private static int readClaimedDailyPoints(
@@ -689,7 +732,11 @@ public final class BattlePassRewardService {
     if (!TradeModels.tableExists(conn, "game_character")) {
       return false;
     }
-    try (PreparedStatement ps = conn.prepareStatement("SELECT 1 FROM game_character WHERE id = ?")) {
+    String sql =
+        TradeModels.columnExists(conn, "game_character", "delete_at")
+            ? "SELECT 1 FROM game_character WHERE id = ? AND delete_at IS NULL"
+            : "SELECT 1 FROM game_character WHERE id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
