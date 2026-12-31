@@ -204,8 +204,8 @@ public final class PhaseDEconomyRegression {
     expectFail(() -> Phase9Auction.buyout(db, 3, id, 1004), "completed buyout cannot repeat");
     check(gold(db, 3) == 0 && gold(db, 1) == 9750, "repeat moves no gold");
     thirdPartyAuction(db);
-    check(Phase9Auction.calculateFee(Long.MAX_VALUE, 5000) == Long.MAX_VALUE / 2,
-        "fee utility rounds down without overflowing before division");
+    check(Phase9Auction.calculateFee(Long.MAX_VALUE, 5000) == Long.MAX_VALUE / 2 + 1,
+        "fee utility rounds up without overflowing before division");
   }
 
   private static void thirdPartyAuction(Database db) throws Exception {

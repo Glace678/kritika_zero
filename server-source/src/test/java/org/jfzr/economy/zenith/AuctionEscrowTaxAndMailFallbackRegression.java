@@ -74,20 +74,20 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
           WHERE sink_account='system:auction_fee' AND asset_type='GOLD' AND delta_amount=50 AND side=1
           """) == 1L, "复式账本应记录 +50 手续费贷方分录");
 
-      // 低额取整验证：19 金币 -> floor(19 * 5%) = 0；39 金币 -> floor(39 * 5%) = 1
+      // 低额取整验证：19 金币 -> ceil(19 * 5%) = 1；39 金币 -> ceil(39 * 5%) = 2
       fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 19L, 0, 1) == 0, "挂牌 19 金币材料成功");
       long oidLow = fx.value("SELECT oid FROM p9_trades");
-      fx.check(fx.market(fx.marketB, 0x3356, -oidLow, 1) == 0, "19 金币零税边界成交成功");
-      fx.wallet(1, 1_000_969L, 10_000L);
+      fx.check(fx.market(fx.marketB, 0x3356, -oidLow, 1) == 0, "19 金币最低 1 金币税边界成交成功");
+      fx.wallet(1, 1_000_968L, 10_000L);
       fx.wallet(2, 998_981L, 10_000L);
-      fx.check(fx.value(FEE_SQL) == 50L, "19 金币按 floor 取整手续费为 0");
+      fx.check(fx.value(FEE_SQL) == 51L, "19 金币按 ceil 取整手续费为 1");
 
       fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 39L, 0, 1) == 0, "挂牌 39 金币材料成功");
-      long oidFloor = fx.value("SELECT oid FROM p9_trades");
-      fx.check(fx.market(fx.marketB, 0x3356, -oidFloor, 1) == 0, "39 金币成交成功");
-      fx.wallet(1, 1_001_007L, 10_000L);
+      long oidCeil = fx.value("SELECT oid FROM p9_trades");
+      fx.check(fx.market(fx.marketB, 0x3356, -oidCeil, 1) == 0, "39 金币成交成功");
+      fx.wallet(1, 1_001_005L, 10_000L);
       fx.wallet(2, 998_942L, 10_000L);
-      fx.check(fx.value(FEE_SQL) == 51L, "39 金币按 floor 取整手续费应为 1");
+      fx.check(fx.value(FEE_SQL) == 53L, "39 金币按 ceil 取整手续费应为 2");
       fx.audit();
       return fx.checks();
     }
