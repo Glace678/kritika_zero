@@ -1585,12 +1585,23 @@ final class PvpMatchStore {
 
   private static SiegeEntryRow findActiveSiegeEntry(
       Connection conn, int zoneIndexOrNegative, int characterId) throws SQLException {
+    return findActiveSiegeEntry(conn, zoneIndexOrNegative, characterId, false);
+  }
+
+  private static SiegeEntryRow findActiveSiegeEntry(
+      Connection conn, int zoneIndexOrNegative, int characterId, boolean excludeWatchers)
+      throws SQLException {
+    String watchClause =
+        excludeWatchers && hasColumn(conn, "pvp_guild_siege_entry", "is_watch")
+            ? " AND is_watch=0"
+            : "";
     String sql = zoneIndexOrNegative >= 0
         ? "SELECT zone_index, guild_id, character_id, player_name, state, room_serial "
-            + "FROM pvp_guild_siege_entry WHERE zone_index=? AND character_id=? AND state='JOINED' LIMIT 1"
+            + "FROM pvp_guild_siege_entry WHERE zone_index=? AND character_id=? AND state='JOINED'"
+            + watchClause + " LIMIT 1"
         : "SELECT zone_index, guild_id, character_id, player_name, state, room_serial "
-            + "FROM pvp_guild_siege_entry WHERE character_id=? AND state='JOINED' "
-            + "ORDER BY updated_at DESC LIMIT 1";
+            + "FROM pvp_guild_siege_entry WHERE character_id=? AND state='JOINED'"
+            + watchClause + " ORDER BY updated_at DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       if (zoneIndexOrNegative >= 0) {
         ps.setInt(1, zoneIndexOrNegative);
@@ -1651,30 +1662,16 @@ final class PvpMatchStore {
   }
 
   static boolean refreshSiegeState(
-      Connection conn, int zoneIndexOrNeg, long guildIdOrZero, int scoreDelta,
-      int stepOverride, int characterId, long now) throws SQLException {
-    int zone = zoneIndexOrNeg;
-    long guild = guildIdOrZero;
-    if (zone < 0 || guild <= 0L) {
-      SiegeEntryRow active = findActiveSiegeEntry(conn, zoneIndexOrNeg, characterId);
-      if (active == null) {
-        return false;
-      }
-      zone = active.zoneIndex();
-      guild = active.guildId();
+      Connection conn, int zoneIndexOrNeg, int characterId) throws SQLException {
+    if (conn == null || characterId <= 0
+        || !PvpMatchService.hasTable(conn, "pvp_guild_siege_entry")) {
+      return false;
     }
-    ensureSiegeResultRow(conn, zone, guild, now);
-    int nextStep = stepOverride > 0 ? stepOverride : (int) loadSiegeStep(conn, zone, guild)[0];
-    String sql = "UPDATE pvp_guild_siege_result SET score=MAX(0, score + ?), step=?, updated_at=? "
-        + "WHERE zone_index=? AND guild_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, scoreDelta);
-      ps.setInt(2, nextStep);
-      ps.setLong(3, now);
-      ps.setInt(4, zone);
-      ps.setLong(5, guild);
-      return ps.executeUpdate() > 0;
+    SiegeEntryRow active = findActiveSiegeEntry(conn, zoneIndexOrNeg, characterId, true);
+    if (active == null) {
+      return false;
     }
+    return zoneIndexOrNeg < 0 || active.zoneIndex() == zoneIndexOrNeg;
   }
 
   static boolean joinWatchRoom(

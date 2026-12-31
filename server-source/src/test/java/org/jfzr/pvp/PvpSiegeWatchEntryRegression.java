@@ -11,6 +11,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -56,6 +57,17 @@ public final class PvpSiegeWatchEntryRegression {
       try (Connection conn = db.open()) {
         check(!PvpMatchService.hasTable(conn, "pvp_guild_siege_result"),
             "read-only OP_SIEGE_RESULT must not create tables on empty db");
+      }
+      byte[] forgedEmptyRefresh =
+          new PacketWriter().u32(2).u64(5001L).u32(1000000).u32(99).toByteArray();
+      dispatchStateful(db, s, PvpMatchService.OP_REFRESH_SIEGE, forgedEmptyRefresh);
+      check(handleRefreshSiegeResult(new P12WaveStateDao(db), s, forgedEmptyRefresh) == 1,
+          "empty db OP_REFRESH_SIEGE must return Result=1");
+      try (Connection conn = db.open()) {
+        check(!PvpMatchService.hasTable(conn, "pvp_guild_siege_entry"),
+            "read-only OP_REFRESH_SIEGE must not create pvp_guild_siege_entry on empty db");
+        check(!PvpMatchService.hasTable(conn, "pvp_guild_siege_result"),
+            "read-only OP_REFRESH_SIEGE must not create pvp_guild_siege_result on empty db");
       }
       Map<String, Object> watchEmpty = dispatchDecoded(db, s, PvpMatchService.OP_WATCH_ROOM_INFO, EMPTY);
       check(Long.valueOf(1L).equals(watchEmpty.get("Result")),
@@ -176,15 +188,73 @@ public final class PvpSiegeWatchEntryRegression {
 
       check(PvpMatchService.recordGuildSiegeResult(dao, 2, 5001L, 1200, true, "VICTORY"),
           "record guild siege result");
-      dispatchStateful(db, s303, PvpMatchService.OP_REFRESH_SIEGE,
-          new PacketWriter().u32(2).u64(5001L).u32(300).u32(2).toByteArray());
+      verifySiegeRefreshReadOnlySecurity(db, dao, s301, s303, s305);
       Packet resultPacket = dispatchSingle(db, s301, PvpMatchService.OP_SIEGE_RESULT,
           new PacketWriter().u32(2).toByteArray());
-      verifySiegeResultMapWire(resultPacket.body(), 2, 5001L, 1500, true, "VICTORY");
+      verifySiegeResultMapWire(resultPacket.body(), 2, 5001L, 1200, true, "VICTORY");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       db.close();
     }
+  }
+
+  private static void verifySiegeRefreshReadOnlySecurity(
+      Database db, P12WaveStateDao dao, Session left301, Session rival303, Session watcher305)
+      throws Exception {
+    Session outsider = sessionFor(306, "Outsider306");
+    byte[] inflatePayload = new PacketWriter().u32(2).u64(5001L).u32(1000000).u32(99).toByteArray();
+    byte[] wipePayload = new PacketWriter().u32(2).u64(5001L).u32(-2000000000).u32(0).toByteArray();
+    byte[] fakeRowPayload = new PacketWriter().u32(9).u64(9999L).u32(500).u32(3).toByteArray();
+
+    // 1. 无公会/未参战角色篡改 5001 积分、清零积分或伪造不存在战区/公会行均须拒绝且零落库变更
+    dispatchStateful(db, outsider, PvpMatchService.OP_REFRESH_SIEGE, inflatePayload);
+    dispatchStateful(db, outsider, PvpMatchService.OP_REFRESH_SIEGE, wipePayload);
+    dispatchStateful(db, outsider, PvpMatchService.OP_REFRESH_SIEGE, fakeRowPayload);
+    check(handleRefreshSiegeResult(dao, outsider, inflatePayload) == 1,
+        "outsider refresh must return Result=1");
+    check(handleRefreshSiegeResult(dao, left301, inflatePayload) == 1,
+        "already-left participant refresh must return Result=1");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_result WHERE zone_index=9 AND guild_id=9999") == 0,
+        "forged refresh must not create new siege result row");
+
+    // 2. 敌对公会参战者 s303 向 5001 发送 +300/step=2 不得修改 5001 积分与阶段
+    byte[] rivalTamper = new PacketWriter().u32(2).u64(5001L).u32(300).u32(2).toByteArray();
+    dispatchStateful(db, rival303, PvpMatchService.OP_REFRESH_SIEGE, rivalTamper);
+    check(handleRefreshSiegeResult(dao, rival303, rivalTamper) == 0,
+        "active zone-2 participant refresh returns Result=0 without writing score/step");
+    check(handleRefreshSiegeResult(dao, rival303, new PacketWriter().u32(3).toByteArray()) == 1,
+        "mismatched zone refresh must return Result=1");
+
+    // 3. 5001 公会活跃参战者发送 +500/step=5 仅做只读校验，不改变积分与阶段
+    Session active5001 = sessionFor(307, "GuildActive307");
+    check(Long.valueOf(0L).equals(
+        dispatchDecoded(db, active5001, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 0))
+            .get("Result")), "307 joined guild 5001 zone 2");
+    byte[] memberTamper = new PacketWriter().u32(2).u64(5001L).u32(500).u32(5).toByteArray();
+    dispatchStateful(db, active5001, PvpMatchService.OP_REFRESH_SIEGE, memberTamper);
+    check(handleRefreshSiegeResult(dao, active5001, memberTamper) == 0,
+        "5001 active participant refresh with zone=2 returns Result=0");
+    check(handleRefreshSiegeResult(dao, active5001, EMPTY) == 0,
+        "5001 active participant empty-body refresh returns Result=0");
+
+    // 4. 观战者 s305 发送刷新不被识别为参战者且无写库副作用
+    dispatchStateful(db, watcher305, PvpMatchService.OP_REFRESH_SIEGE, memberTamper);
+    check(handleRefreshSiegeResult(dao, watcher305, memberTamper) == 1,
+        "watcher refresh with zone=2 must return Result=1");
+    check(handleRefreshSiegeResult(dao, watcher305, EMPTY) == 1,
+        "watcher empty-body refresh must return Result=1");
+
+    check(queryInt(db, "SELECT score FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=5001") == 1200,
+        "5001 guild siege score must remain 1200 after all refresh attempts");
+    check(queryInt(db, "SELECT step FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=5001") == 1,
+        "5001 guild siege step must remain 1 after all refresh attempts");
+  }
+
+  private static int handleRefreshSiegeResult(P12WaveStateDao dao, Session session, byte[] body) {
+    Map<String, Object> overrides = new HashMap<>();
+    PvpPacketHandler.handle(dao, session.characterId(), session,
+        new Packet(PvpMatchService.OP_REFRESH_SIEGE, body), overrides);
+    return ((Number) overrides.get("Result")).intValue();
   }
 
   private static void verifyEntryOrderAndWatchRoomInfo(Path dir) throws Exception {

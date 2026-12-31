@@ -645,33 +645,15 @@ final class PvpPacketHandler {
 
   private static void handleRefreshSiege(
       P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
-    byte[] body = packet.body();
-    int zoneIndex = -1;
-    long guildId = 0L;
-    int scoreDelta = 0;
-    int stepOverride = 0;
-    if (body != null && body.length >= 4) {
-      PacketReader reader = new PacketReader(body);
-      zoneIndex = (int) reader.u32();
-      if (reader.remaining() >= 8) {
-        guildId = reader.u64();
-      }
-      if (reader.remaining() >= 4) {
-        scoreDelta = (int) reader.u32();
-      }
-      if (reader.remaining() >= 4) {
-        stepOverride = (int) reader.u32();
+    int zoneIndex = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : -1;
+    boolean ok = false;
+    if (characterId > 0) {
+      try (Connection conn = dao.database().open()) {
+        ok = PvpMatchStore.refreshSiegeState(conn, zoneIndex, characterId);
+      } catch (SQLException failure) {
+        throw new IllegalStateException("Failed to refresh guild siege state", failure);
       }
     }
-    int finalZone = zoneIndex;
-    long finalGuild = guildId;
-    int finalDelta = scoreDelta;
-    int finalStep = stepOverride;
-    boolean ok = dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      return PvpMatchStore.refreshSiegeState(
-          conn, finalZone, finalGuild, finalDelta, finalStep, characterId, System.currentTimeMillis());
-    });
     overrides.put("Result", ok ? 0 : 1);
   }
 
