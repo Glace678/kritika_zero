@@ -1,7 +1,7 @@
-/* 【模块职责】封装师徒和平解约发起、拒绝冷却与和平解绑重绑冷却闸门，保留既有强解与越权校验。
- * 【上游入口与下游输出】供 P12FriendMentorService 挂载调用；单事务更新 p12_mentor_binding 与冷却表并触发 S2C 推送。
- * 【线程模型与不变量】全流程运行于 P12WaveStateDao.runAtomic 单事务；和平同意不写违约惩罚，拒绝与过期边界严格生效。
- * 【安全修改指南（供人类与轻量 AI 阅读）】修改状态机、冷却参数或推送时序后运行 L009MentorBreakGuardTest。
+/* 【模块职责】统一承载 L009 师徒解约单一原子事务状态机，覆盖发起(0x1A76)、同意/拒绝(0x394F/0xA7D6)、防刷冷却与三推送闭环。
+ * 【上游入口与下游输出】供 L009MentorBreakRouter 与 P12FriendMentorService 共同委托调用；单事务更新师徒表与冷却表并触发 0xDEE7/0xBCA0/0xEBEA。
+ * 【线程模型与不变量】全流程运行于 P12WaveStateDao.runAtomic 单事务；建表幂等在事务外预提交，失败回滚零推送，和平同意零违约惩罚。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改状态机、冷却参数或推送时序后运行 L009MentorBreakGuardTest 与 L009ExtensionAssemblyTest。
  */
 
 package org.jfzr.expansion.l009;
@@ -11,30 +11,28 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
-import java.time.Instant;
-import java.time.LocalDateTime;
-import java.time.ZoneOffset;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12FriendMentorService.MentorPushHook;
-import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
 
 /**
- * Peaceful-break guard for mentor bindings: enforces deny cooldowns on {@code 0x1A76}, writes
- * mutual re-bind cooldowns (without penalty) on peaceful agreement ({@code 0xA7D6}/{@code 0x394F}),
- * and preserves force-break and expiry/ownership invariants.
+ * Single authoritative transactional state machine for L009 mentor break operations: enforces deny
+ * cooldowns and daily deny cap on {@code 0x1A76}, writes mutual 24h re-bind cooldowns (without
+ * penalty) on peaceful agreement ({@code 0xA7D6}/{@code 0x394F}), preserves force-break and
+ * expiry/ownership invariants, and emits post-commit {@code 0xDEE7}/{@code 0xBCA0}/{@code 0xEBEA}
+ * pushes.
  */
 public final class L009MentorPeacefulBreakGuard {
   public static final int OP_BREAK_MENTOR = P12FriendMentorService.OP_BREAK_MENTOR;
   public static final int OP_BREAK_MENTOR_AGREE = P12FriendMentorService.OP_BREAK_MENTOR_AGREE;
   public static final int OP_BREAK_MENTOR_AGREE_ALT = 0x394F;
 
-  public static final String PROP_ENABLED = "jfzr.l009.enabled";
+  public static final String PROP_ENABLED = L009ExtensionRegistrar.PROP_ENABLED;
   public static final String PROP_DENY_COOLDOWN_SECONDS = "jfzr.l009.mentorDenyCooldownSeconds";
   public static final String PROP_PEACEFUL_COOLDOWN_SECONDS =
       "jfzr.l009.mentorPeacefulCooldownSeconds";
@@ -55,13 +53,28 @@ public final class L009MentorPeacefulBreakGuard {
       long breakRequesterId,
       long breakExpiresAt) {}
 
-  private record AgreeOutcome(long mentorId, long apprenticeId, long deniedRequesterId) {}
+  record BreakRequestOutcome(
+      long bindingId,
+      long mentorId,
+      long apprenticeId,
+      int requestType,
+      long penaltyMicros,
+      Map<String, Object> mentorSnapshot,
+      Map<String, Object> apprenticeSnapshot) {}
+
+  record BreakAgreeOutcome(
+      long bindingId,
+      long mentorId,
+      long apprenticeId,
+      long requesterId,
+      boolean agree,
+      Map<String, Object> mentorSnapshot,
+      Map<String, Object> apprenticeSnapshot) {}
 
   private L009MentorPeacefulBreakGuard() {}
 
   public static boolean isEnabled() {
-    String raw = System.getProperty(PROP_ENABLED);
-    return raw == null || Boolean.parseBoolean(raw.trim());
+    return L009ExtensionRegistrar.isEnabled();
   }
 
   public static long peacefulDenyCooldownSeconds() {
@@ -127,12 +140,11 @@ public final class L009MentorPeacefulBreakGuard {
             || requestType == P12FriendMentorService.BREAK_REQUEST_FORCE,
         "invalid_break_request_type");
 
-    long penaltyMicros =
-        stateDao.runAtomic(
-            true,
-            conn -> executeBreakInTxn(conn, characterId, clientSession, requestType, targetId));
-    overrides.put("RequestType", requestType);
-    overrides.put("PenaltyExpireTime", penaltyMicros);
+    BreakRequestOutcome outcome =
+        executeBreakRequest(stateDao, Integer.valueOf(characterId), clientSession, requestType, targetId);
+    overrides.put("RequestType", outcome.requestType());
+    overrides.put("PenaltyExpireTime", outcome.penaltyMicros());
+    emitPostRequestPushes(outcome);
   }
 
   public static void handleMentorBreakAgree(
@@ -147,26 +159,117 @@ public final class L009MentorPeacefulBreakGuard {
     boolean agree = body.bit();
     body.done();
 
-    AgreeOutcome outcome =
-        stateDao.runAtomic(
-            true,
-            conn -> executeBreakAgreeInTxn(conn, characterId, clientSession, bindingId, agree));
-    emitPostAgreePushes(outcome, agree);
+    BreakAgreeOutcome outcome =
+        executeBreakAgree(stateDao, Integer.valueOf(characterId), clientSession, bindingId, agree);
+    emitPostAgreePushes(outcome);
   }
 
-  private static long executeBreakInTxn(
-      Connection conn, int characterId, Session clientSession, int requestType, long targetId)
+  static BreakRequestOutcome executeBreakRequest(
+      P12WaveStateDao stateDao,
+      Integer expectedCharacterId,
+      Session clientSession,
+      int requestType,
+      long targetId) {
+    ensureSchemasCommitted(stateDao);
+    return stateDao.runAtomic(
+        true,
+        conn ->
+            executeBreakInTxn(conn, expectedCharacterId, clientSession, requestType, targetId));
+  }
+
+  static BreakAgreeOutcome executeBreakAgree(
+      P12WaveStateDao stateDao,
+      Integer expectedCharacterId,
+      Session clientSession,
+      long bindingId,
+      boolean agree) {
+    ensureSchemasCommitted(stateDao);
+    return stateDao.runAtomic(
+        true,
+        conn -> executeBreakAgreeInTxn(conn, expectedCharacterId, clientSession, bindingId, agree));
+  }
+
+  static void emitPostRequestPushes(BreakRequestOutcome outcome) {
+    boolean negotiate =
+        outcome.requestType() == P12FriendMentorService.BREAK_REQUEST_NEGOTIATE;
+    int changeType =
+        negotiate
+            ? L009MentorSnapshotEncoder.CHANGE_TYPE_BREAK_REQUESTED
+            : L009MentorSnapshotEncoder.CHANGE_TYPE_BREAK_FORCED;
+    String value = (negotiate ? "NEGOTIATE:" : "FORCE_BREAK:") + outcome.bindingId();
+    Map<String, Object> changeFields =
+        L009MentorSnapshotEncoder.buildMentoringInfoChangeFields(changeType, value);
+    emitPairSync(outcome.mentorId(), outcome.mentorSnapshot(), changeFields);
+    if (outcome.apprenticeId() != outcome.mentorId()) {
+      emitPairSync(outcome.apprenticeId(), outcome.apprenticeSnapshot(), changeFields);
+    }
+  }
+
+  static void emitPostAgreePushes(BreakAgreeOutcome outcome) {
+    if (outcome.agree()) {
+      Map<String, Object> changeFields =
+          L009MentorSnapshotEncoder.buildMentoringInfoChangeFields(
+              L009MentorSnapshotEncoder.CHANGE_TYPE_BREAK_AGREED,
+              "BROKEN:" + outcome.bindingId());
+      emitPairSync(outcome.mentorId(), outcome.mentorSnapshot(), changeFields);
+      if (outcome.apprenticeId() != outcome.mentorId()) {
+        emitPairSync(outcome.apprenticeId(), outcome.apprenticeSnapshot(), changeFields);
+      }
+      return;
+    }
+    if (outcome.requesterId() > 0L) {
+      emitPush(
+          outcome.requesterId(),
+          L009MentorSnapshotEncoder.OP_S2C_OPPONENT_MENTORING_BREAK_DENIED,
+          Map.of());
+    }
+    emitPush(
+        outcome.mentorId(),
+        L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE,
+        outcome.mentorSnapshot());
+    if (outcome.apprenticeId() != outcome.mentorId()) {
+      emitPush(
+          outcome.apprenticeId(),
+          L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE,
+          outcome.apprenticeSnapshot());
+    }
+  }
+
+  private static void ensureSchemasCommitted(P12WaveStateDao stateDao) {
+    stateDao.runAtomic(
+        true,
+        conn -> {
+          P12FriendMentorService.ensureMentorSchema(conn);
+          L009MentorBreakGuardStore.ensureSchema(conn);
+          return null;
+        });
+  }
+
+  private static BreakRequestOutcome executeBreakInTxn(
+      Connection conn,
+      Integer expectedCharacterId,
+      Session clientSession,
+      int requestType,
+      long targetId)
       throws SQLException {
-    long oid = verifyActor(conn, characterId, clientSession);
-    P12FriendMentorService.ensureMentorSchema(conn);
-    L009MentorBreakGuardStore.ensureSchema(conn);
+    long oid = verifyActor(conn, expectedCharacterId, clientSession);
     long now = nowEpochSecond();
     ActiveBreakTarget target = findActiveBreakTarget(conn, oid, targetId);
     SocialBody.require(target != null, "active_binding_not_found");
-    if (requestType == P12FriendMentorService.BREAK_REQUEST_NEGOTIATE) {
-      return applyNegotiateBreak(conn, oid, target, now);
-    }
-    return applyForceBreak(conn, oid, target, now);
+    long penaltyMicros =
+        requestType == P12FriendMentorService.BREAK_REQUEST_NEGOTIATE
+            ? applyNegotiateBreak(conn, oid, target, now)
+            : applyForceBreak(conn, oid, target, now);
+    Map<String, Object> mentorSnap = snapshotFields(conn, target.mentorId(), now);
+    Map<String, Object> apprenticeSnap = snapshotFields(conn, target.apprenticeId(), now);
+    return new BreakRequestOutcome(
+        target.bindingId(),
+        target.mentorId(),
+        target.apprenticeId(),
+        requestType,
+        penaltyMicros,
+        mentorSnap,
+        apprenticeSnap);
   }
 
   private static long applyNegotiateBreak(
@@ -217,15 +320,17 @@ public final class L009MentorPeacefulBreakGuard {
     long cooldownUntil = now + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS;
     L009MentorBreakGuardStore.recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
     L009MentorBreakGuardStore.recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
-    return toAppleMicros(penaltyExpireAt);
+    return L009MentorSnapshotEncoder.toAppleMicros(penaltyExpireAt);
   }
 
-  private static AgreeOutcome executeBreakAgreeInTxn(
-      Connection conn, int characterId, Session clientSession, long bindingId, boolean agree)
+  private static BreakAgreeOutcome executeBreakAgreeInTxn(
+      Connection conn,
+      Integer expectedCharacterId,
+      Session clientSession,
+      long bindingId,
+      boolean agree)
       throws SQLException {
-    long oid = verifyActor(conn, characterId, clientSession);
-    P12FriendMentorService.ensureMentorSchema(conn);
-    L009MentorBreakGuardStore.ensureSchema(conn);
+    long oid = verifyActor(conn, expectedCharacterId, clientSession);
     long now = nowEpochSecond();
     ActiveBreakTarget target = findActiveBindingById(conn, oid, bindingId);
     SocialBody.require(target != null, "active_binding_not_found");
@@ -235,12 +340,23 @@ public final class L009MentorPeacefulBreakGuard {
             && target.breakExpiresAt() > now,
         "break_request_not_pending");
     if (agree) {
-      return applyPeacefulAgree(conn, target, now);
+      applyPeacefulAgree(conn, target, now);
+    } else {
+      applyPeacefulDeny(conn, target, now);
     }
-    return applyPeacefulDeny(conn, target, now);
+    Map<String, Object> mentorSnap = snapshotFields(conn, target.mentorId(), now);
+    Map<String, Object> apprenticeSnap = snapshotFields(conn, target.apprenticeId(), now);
+    return new BreakAgreeOutcome(
+        bindingId,
+        target.mentorId(),
+        target.apprenticeId(),
+        target.breakRequesterId(),
+        agree,
+        mentorSnap,
+        apprenticeSnap);
   }
 
-  private static AgreeOutcome applyPeacefulAgree(
+  private static void applyPeacefulAgree(
       Connection conn, ActiveBreakTarget target, long now) throws SQLException {
     int updated =
         exec(
@@ -254,10 +370,9 @@ public final class L009MentorPeacefulBreakGuard {
     long cooldownUntil = now + peacefulUnbindCooldownSeconds();
     L009MentorBreakGuardStore.recordUnbindCooldown(conn, target.mentorId(), cooldownUntil);
     L009MentorBreakGuardStore.recordUnbindCooldown(conn, target.apprenticeId(), cooldownUntil);
-    return new AgreeOutcome(target.mentorId(), target.apprenticeId(), 0L);
   }
 
-  private static AgreeOutcome applyPeacefulDeny(
+  private static void applyPeacefulDeny(
       Connection conn, ActiveBreakTarget target, long now) throws SQLException {
     int updated =
         exec(
@@ -270,30 +385,51 @@ public final class L009MentorPeacefulBreakGuard {
     SocialBody.require(updated == 1, "active_binding_not_found");
     L009MentorBreakGuardStore.recordBreakDeny(
         conn, target.bindingId(), target.breakRequesterId(), now, peacefulDenyCooldownSeconds());
-    return new AgreeOutcome(target.mentorId(), target.apprenticeId(), target.breakRequesterId());
   }
 
-  private static void emitPostAgreePushes(AgreeOutcome outcome, boolean agree) {
-    if (!agree && outcome.deniedRequesterId() > 0L) {
-      emitPush(
-          outcome.deniedRequesterId(),
-          P12FriendMentorService.S2C_OPPONENT_MENTORING_BREAK_DENIED,
-          Map.of());
-    }
-    emitPush(
-        outcome.mentorId(),
-        P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
-        Map.of("OidPlayer", outcome.apprenticeId()));
-    emitPush(
-        outcome.apprenticeId(),
-        P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
-        Map.of("OidPlayer", outcome.mentorId()));
-  }
-
-  private static long verifyActor(Connection conn, int characterId, Session clientSession)
+  private static Map<String, Object> snapshotFields(Connection conn, long characterId, long now)
       throws SQLException {
+    boolean online = L009MentorPushBootstrap.isCharacterOnline(characterId);
+    var snapshot = L009MentorSnapshotEncoder.querySnapshot(conn, characterId, now, online);
+    return L009MentorSnapshotEncoder.buildTotalMentoringFields(snapshot);
+  }
+
+  private static void emitPairSync(
+      long characterId, Map<String, Object> totalFields, Map<String, Object> changeFields) {
+    if (characterId <= 0L) {
+      return;
+    }
+    if (totalFields != null) {
+      emitPush(
+          characterId,
+          L009MentorSnapshotEncoder.OP_S2C_TOTAL_MENTORING_INFO_CHANGE,
+          totalFields);
+    }
+    emitPush(characterId, L009MentorSnapshotEncoder.OP_S2C_MENTORING_INFO_CHANGE, changeFields);
+  }
+
+  private static void emitPush(
+      long targetCharacterId, int s2cOpcode, Map<String, Object> fields) {
+    if (targetCharacterId <= 0L) {
+      return;
+    }
+    Map<String, Object> payload = fields == null ? Map.of() : fields;
+    MentorPushHook custom = pushHook;
+    if (custom != null) {
+      custom.push(targetCharacterId, s2cOpcode, payload);
+      return;
+    }
+    L009MentorPushBootstrap.emitPush(targetCharacterId, s2cOpcode, payload);
+  }
+
+  private static long verifyActor(
+      Connection conn, Integer expectedCharacterId, Session clientSession) throws SQLException {
     CommunityIdentity actor = CommunityIdentity.owner(conn, clientSession);
-    SocialBody.require(characterId == actor.characterId(), "character changed during operation");
+    if (expectedCharacterId != null) {
+      SocialBody.require(
+          expectedCharacterId.intValue() == actor.characterId(),
+          "character changed during operation");
+    }
     return actor.characterId();
   }
 
@@ -343,25 +479,8 @@ public final class L009MentorPeacefulBreakGuard {
     }
   }
 
-  private static void emitPush(
-      long targetCharacterId, int s2cOpcode, Map<String, Object> fields) {
-    MentorPushHook hook = pushHook;
-    if (hook != null && targetCharacterId > 0L) {
-      hook.push(targetCharacterId, s2cOpcode, fields == null ? Map.of() : fields);
-    }
-  }
-
   private static long nowEpochSecond() {
     return clock.instant().getEpochSecond();
-  }
-
-  private static long toAppleMicros(long epochSeconds) {
-    if (epochSeconds <= 0L) {
-      return 0L;
-    }
-    LocalDateTime utc =
-        LocalDateTime.ofInstant(Instant.ofEpochSecond(epochSeconds), ZoneOffset.UTC);
-    return LoginProtocolCodec.appleMicroseconds(utc);
   }
 
   private static long readNonNegativeLongProperty(String key, long fallback) {

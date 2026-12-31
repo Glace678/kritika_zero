@@ -35,7 +35,8 @@ public final class L009FriendQuotaAndFrameGuard {
   private L009FriendQuotaAndFrameGuard() {}
 
   public static boolean isEnabled() {
-    return Boolean.parseBoolean(System.getProperty(FEATURE_SWITCH_PROP, "true"));
+    return L009ExtensionRegistrar.isEnabled()
+        && Boolean.parseBoolean(System.getProperty(FEATURE_SWITCH_PROP, "true").trim());
   }
 
   public static int countIncomingPending(Connection conn, String targetName) throws SQLException {

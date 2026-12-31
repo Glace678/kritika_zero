@@ -99,11 +99,16 @@ public final class L009MentorBreakProtocolTest {
         "expansion.l009.mentorBreak".equals(dispatcher.resolve(0x394F, false, false).name()),
         "0x394F 已注册到 L009 扩展路由");
     check(
-        "expansion.l009.mentorBreak".equals(dispatcher.resolve(0xA7D6, false, false).name()),
-        "0xA7D6 兼容路由已注册到 L009 扩展路由");
+        "binary".equals(dispatcher.resolve(0xA7D6, false, false).name()),
+        "0xA7D6 保留存量 binary 路由避免与 P12FriendMentorService 冲突");
     check(
-        "expansion.l009.mentorBreak".equals(dispatcher.resolve(0x1A76, false, false).name()),
-        "0x1A76 解约发起路由已注册到 L009 扩展路由");
+        "binary".equals(dispatcher.resolve(0x1A76, false, false).name()),
+        "0x1A76 保留存量 binary 路由避免与 P12FriendMentorService 冲突");
+    check(
+        L009MentorBreakRouter.supports(0x394F)
+            && L009MentorBreakRouter.supports(0xA7D6)
+            && L009MentorBreakRouter.supports(0x1A76),
+        "L009MentorBreakRouter 仍支持三条师徒解约协议号");
   }
 
   private static void verifyNegotiateAndDenyVia0x394F(
@@ -191,7 +196,7 @@ public final class L009MentorBreakProtocolTest {
 
   private static void verifyOfflineHydrationWithPendingBreak(
       P12WaveStateDao dao, Session mentor, Session apprentice, long bindingId) {
-    // 徒弟再次发起和平解约，模拟师父离线后重登
+    // 刚被 0x394F 拒绝后立即重发 0x1A76，必须被单一状态机的 600s 拒绝冷却拦截
     Packet negotiatePkt =
         new Packet(
             L009MentorBreakRouter.OP_C2S_BREAK_MENTOR,
@@ -199,7 +204,26 @@ public final class L009MentorBreakProtocolTest {
                 .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
                 .u64(bindingId)
                 .toByteArray());
-    L009MentorBreakRouter.handlePacket(dao, apprentice, negotiatePkt, pkt -> {});
+    List<Packet> blockedReplies = new ArrayList<>();
+    L009MentorBreakRouter.handlePacket(dao, apprentice, negotiatePkt, blockedReplies::add);
+    Map<String, Object> blockedDecoded =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(L009MentorBreakRouter.OP_C2S_BREAK_MENTOR),
+            blockedReplies.get(0).body());
+    check(((Number) blockedDecoded.get("Result")).intValue() == 1, "拒绝后 600s 内重发和平解约被冷却拦截");
+
+    // 推进时钟越过 600s 拒绝冷却后，徒弟再次发起和平解约，模拟师父离线后重登
+    long postCooldownEpoch = BASE_EPOCH + 601L;
+    Clock postCooldownClock = Clock.fixed(Instant.ofEpochSecond(postCooldownEpoch), ZoneOffset.UTC);
+    L009MentorBreakRouter.setClockForTest(postCooldownClock);
+    L009MentorLoginHydrator.setClockForTest(postCooldownClock);
+    List<Packet> retryReplies = new ArrayList<>();
+    L009MentorBreakRouter.handlePacket(dao, apprentice, negotiatePkt, retryReplies::add);
+    Map<String, Object> retryDecoded =
+        P12BinaryWireCodec.decodeReply(
+            P12BinaryWireCodec.route(L009MentorBreakRouter.OP_C2S_BREAK_MENTOR),
+            retryReplies.get(0).body());
+    check(((Number) retryDecoded.get("Result")).intValue() == 0, "超过 600s 冷却后重发和平解约成功");
 
     List<Packet> hydrated = new ArrayList<>();
     boolean sent = L009MentorLoginHydrator.onCharacterOnline(dao, mentor, hydrated::add);
@@ -214,7 +238,7 @@ public final class L009MentorBreakProtocolTest {
     check(((Number) decoded.get("OidPlayer_35")).longValue() == 202L, "BreakRequest.OidPlayer 等于发起人 ID");
     long expectedExpireMicros =
         L009MentorSnapshotEncoder.toAppleMicros(
-            BASE_EPOCH + P12FriendMentorService.BREAK_NEGOTIATE_WINDOW_SECONDS);
+            postCooldownEpoch + P12FriendMentorService.BREAK_NEGOTIATE_WINDOW_SECONDS);
     check(
         ((Number) decoded.get("ExpireDate")).longValue() == expectedExpireMicros,
         "BreakRequest.ExpireDate 为准确的 Apple 微秒");
@@ -228,10 +252,11 @@ public final class L009MentorBreakProtocolTest {
       List<CapturedPush> pushes,
       Clock baseClock)
       throws Exception {
-    // 将时钟推进超过 24 小时窗口，确认超时请求被拒且零推送
+    // 将时钟推进超过 24 小时窗口（含此前推进的 601s），确认超时请求被拒且零推送
     Clock expiredClock =
         Clock.fixed(
-            Instant.ofEpochSecond(BASE_EPOCH + P12FriendMentorService.BREAK_NEGOTIATE_WINDOW_SECONDS + 10L),
+            Instant.ofEpochSecond(
+                BASE_EPOCH + 601L + P12FriendMentorService.BREAK_NEGOTIATE_WINDOW_SECONDS + 10L),
             ZoneOffset.UTC);
     L009MentorBreakRouter.setClockForTest(expiredClock);
     try {
@@ -246,6 +271,7 @@ public final class L009MentorBreakProtocolTest {
           "过期拒绝后数据库状态仍为 ACTIVE");
     } finally {
       L009MentorBreakRouter.setClockForTest(baseClock);
+      L009MentorLoginHydrator.setClockForTest(baseClock);
     }
   }
 

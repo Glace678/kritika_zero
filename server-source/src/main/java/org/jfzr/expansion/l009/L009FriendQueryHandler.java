@@ -47,7 +47,7 @@ public final class L009FriendQueryHandler {
   private L009FriendQueryHandler() {}
 
   public static boolean isEnabled() {
-    return Boolean.parseBoolean(System.getProperty("jfzr.l009.enabled", "true"));
+    return L009ExtensionRegistrar.isEnabled();
   }
 
   public static boolean supports(int opcode) {
