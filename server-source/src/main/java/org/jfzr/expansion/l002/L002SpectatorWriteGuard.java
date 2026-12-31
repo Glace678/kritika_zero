@@ -1,5 +1,5 @@
 // 【模块职责】观战态只读写操作隔离闸门，拦截攻击/施法/拾取/开箱/移动/传送门/复活/结算等写报文。
-// 【上游入口与下游输出】GameHandler 分派前置钩子调用；命中观战态写包时硬拒并上报 L002FairPlayBridge_PR997。
+// 【上游入口与下游输出】GameHandler 分派前置钩子调用；命中观战态写包时硬拒并上报 L002FairPlayBridge。
 // 【线程模型与不变量】无锁 O(1) 位图查询（65536 槽位）；仅拦截处于观战态的会话，不影响正常玩家写路径。
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增副本或战斗写操作码时同步加入 BLOCKED_WRITE_OPCODES 并复跑 L002WatchModeIsolationTest。
 
@@ -101,7 +101,7 @@ public final class L002SpectatorWriteGuard {
     if (!registry.isSpectating(session)) {
       return false;
     }
-    L002FairPlayBridge_PR997.recordSpectatorWriteViolation(db, session, opcode);
+    L002FairPlayBridge.recordSpectatorWriteViolation(db, session, opcode);
     return true;
   }
 

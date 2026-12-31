@@ -1,5 +1,5 @@
 // 【模块职责】严格按 p12_s2c_catalog.tsv 原版布局编解码 DevEnvSystem 回执报文，并安全提取受控命令名。
-// 【上游入口与下游输出】DevEnvGuardRouter_PR975 仅在合法 GM 且显式开启调试开关时调用编码；禁止构造 0x3BCE 等修改类报文。
+// 【上游入口与下游输出】DevEnvGuardRouter 仅在合法 GM 且显式开启调试开关时调用编码；禁止构造 0x3BCE 等修改类报文。
 // 【线程模型与不变量】全静态无状态；输出字节严格匹配 p12_s2c_catalog.tsv:257-261 的字段顺序、类型与数组标签。
 // 【安全修改指南（供人类与轻量 AI 阅读）】保持与 p12_s2c_catalog.tsv 一致，禁止引入 0x3BCE 编码器，改后跑 L002DevEnvCheatGuardTest。
 

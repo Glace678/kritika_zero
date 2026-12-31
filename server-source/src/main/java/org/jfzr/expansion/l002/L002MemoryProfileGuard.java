@@ -140,7 +140,7 @@ public final class L002MemoryProfileGuard {
     }
 
     // Stage 2: Zero-trust GM role & session/ban verification.
-    L002GmRoleLookup.CheckResult auth = L002GmRoleLookup.check(db, session);
+    L002GmRoleLookup.AuthDecision auth = L002GmRoleLookup.authorize(db, session);
     if (!auth.isAuthorizedOperator()) {
       return rejectUnauthorized(db, sessions, session, opcode, bodyLen, auth, nowMs);
     }
@@ -179,12 +179,12 @@ public final class L002MemoryProfileGuard {
       Session session,
       int opcode,
       int bodyLen,
-      L002GmRoleLookup.CheckResult auth,
+      L002GmRoleLookup.AuthDecision auth,
       long nowMs) {
     RejectReason reason = mapAuthRejectReason(auth);
     Signal signal = new Signal(Signal.Kind.SEQUENCE, WEIGHT_NON_GM, opcode, 0.0, false);
-    String meta = "role=" + auth.role() + " why=" + auth.rejectReason();
-    var receipt = fairPlay.reportViolation(db, sessions, session, opcode, bodyLen, signal, auth.rejectReason(), meta, nowMs);
+    String meta = "role=" + auth.role() + " why=" + auth.reason();
+    var receipt = fairPlay.reportViolation(db, sessions, session, opcode, bodyLen, signal, auth.reason(), meta, nowMs);
     return new GuardOutcome(false, reason, L002LogSanitizer.sanitizeMetadata(meta), receipt);
   }
 
@@ -258,7 +258,7 @@ public final class L002MemoryProfileGuard {
     return "unknown";
   }
 
-  private static RejectReason mapAuthRejectReason(L002GmRoleLookup.CheckResult auth) {
+  private static RejectReason mapAuthRejectReason(L002GmRoleLookup.AuthDecision auth) {
     if (!auth.sessionValid()) {
       return RejectReason.SESSION_INVALID;
     }
