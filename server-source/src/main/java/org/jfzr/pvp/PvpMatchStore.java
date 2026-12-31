@@ -2027,7 +2027,7 @@ final class PvpMatchStore {
     String sql = "SELECT match_id,season_id,round_number,slot_index,red_character_id,red_player_name,"
         + "blue_character_id,blue_player_name,winner_character_id,winner_player_name,"
         + "red_wins,blue_wins,room_serial,state,started_at,updated_at "
-        + "FROM pvp_tournament_match WHERE season_id=? AND state IN ('SCHEDULED','IN_ROOM') "
+        + "FROM pvp_tournament_match WHERE season_id=? AND state IN ('SCHEDULED','PENDING','IN_ROOM') "
         + "AND (red_character_id=? OR blue_character_id=?) "
         + "ORDER BY round_number DESC, match_id DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {

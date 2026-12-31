@@ -1066,8 +1066,8 @@ public final class P12AllWavesRegression {
         check(emitted.isEmpty(), "no reply emitted for stateful op=" + routeSchema.c2sOpcode());
       }
     }
-    check(replyCount == 369, "expected 369 reply routes, got " + replyCount);
-    check(statefulCount == 113, "expected 113 stateful ack routes, got " + statefulCount);
+    check(replyCount == 372, "expected 372 reply routes, got " + replyCount);
+    check(statefulCount == 114, "expected 114 stateful ack routes, got " + statefulCount);
     SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(database);
     check(shared != null, "P12WaveRouter wired live shared SqliteWriteBatchEngine");
     check(shared.commits() >= 1L && shared.errors() == 0L, "shared batch engine 0 errors");
@@ -1928,7 +1928,7 @@ public final class P12AllWavesRegression {
       totalDispatched += future.get();
     }
     pool.shutdown();
-    check(totalDispatched == 482 * 4, "all 1928 concurrent fuzz cases passed cleanly");
+    check(totalDispatched == 486 * 4, "all 1944 concurrent fuzz cases passed cleanly");
     SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(database);
     check(shared != null && shared.errors() == 0L, "shared WAL engine 0 errors under 8-thread fuzz");
   }

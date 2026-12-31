@@ -28,7 +28,6 @@ import org.jfzr.pvp.PvpMatchService.FinalsRoomJoinResult;
 import org.jfzr.pvp.PvpMatchService.MatchHistoryRow;
 import org.jfzr.pvp.PvpMatchService.PvpRankRow;
 import org.jfzr.pvp.PvpMatchService.SeasonRatingSnapshot;
-import org.jfzr.pvp.PvpMatchStore.RoomMemberRow;
 import org.jfzr.pvp.PvpMatchStore.TournamentEntry;
 import org.jfzr.pvp.PvpMatchStore.TournamentMatch;
 import org.jfzr.pvp.PvpMatchStore.TournamentSchedule;
@@ -611,29 +610,21 @@ final class PvpMatchViews {
       overrides.put("RoomSerial", 0);
       overrides.put("RoomNumber", 0L);
       overrides.put("RoomName", "");
-      overrides.put("PlayerList", ContainerPayload.arrayOf(List.of(), 0));
+      overrides.put("PlayerList", ContainerPayload.arrayOf(List.of(), PLAYER_INFO_TYPE16));
       overrides.put("StaticEntryList", ContainerPayload.mapOf(List.of()));
       overrides.put("IsCreate", false);
       return;
     }
-    PvpMatchStore.RoomSnapshot room = result.room();
+    RoomSnapshot room = result.room();
     TournamentMatch match = result.match();
-    List<byte[]> memberBytes = new ArrayList<>(room.members().size());
-    for (RoomMemberRow m : room.members()) {
-      memberBytes.add(new PacketWriter()
-          .u64(m.characterId())
-          .bytes(RoleListBuilder.wstr(m.playerName()))
-          .u32(m.team())
-          .u32(m.slotIndex())
-          .u8(m.ready() ? 1 : 0)
-          .toByteArray());
-    }
+    String realMap = room.realMapId() == null || room.realMapId().isBlank()
+        ? room.mapId() : room.realMapId();
     overrides.put("Result", 0);
     overrides.put("RoomSerial", room.roomSerial());
     overrides.put("RoomNumber", (long) room.roomSerial());
     overrides.put("RoomName", room.roomName());
-    overrides.put("IsSecret", false);
-    overrides.put("IsPlaying", room.playing());
+    overrides.put("IsSecret", room.isSecret());
+    overrides.put("IsPlaying", room.isPlaying());
     overrides.put("RequestEntry", false);
     overrides.put("RedTeamScore", (long) room.redScore());
     overrides.put("BlueTeamScore", (long) room.blueScore());
@@ -643,10 +634,10 @@ final class PvpMatchViews {
     overrides.put("RoomMaxTeamPlayerCount", (long) Math.max(1, room.maxPlayers() / 2));
     overrides.put("JoinPlayerCount", (long) room.members().size());
     overrides.put("TotalPlayerCount", (long) room.members().size());
-    overrides.put("IsRankGame", room.ranked());
+    overrides.put("IsRankGame", room.isRanked());
     overrides.put("MapId", room.mapId());
-    overrides.put("RealMapId", room.mapId());
-    overrides.put("PlayerList", ContainerPayload.arrayOf(memberBytes, 0));
+    overrides.put("RealMapId", realMap);
+    overrides.put("PlayerList", encodePlayerList(room));
     overrides.put("PlayerId", fallbackName == null ? "" : fallbackName);
     overrides.put("WinCount", (long) Math.max(0, result.playerWinCount()));
     overrides.put("Type", 0);

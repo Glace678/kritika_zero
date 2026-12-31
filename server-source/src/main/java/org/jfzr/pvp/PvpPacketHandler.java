@@ -421,6 +421,9 @@ final class PvpPacketHandler {
     if (op == PvpMatchService.OP_CANCEL_APPLY_TOURN || op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
       var res = PvpMatchService.cancelApplyTournament(dao, season, characterId);
       overrides.put("Result", res.resultCode());
+      if (op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
+        overrides.put("IsCancel", res.success());
+      }
       return true;
     }
     if (op == PvpMatchService.OP_JOIN_PRELIM) {
