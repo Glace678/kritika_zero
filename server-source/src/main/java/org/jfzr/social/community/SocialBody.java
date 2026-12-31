@@ -137,8 +137,18 @@ public final class SocialBody {
     }
   }
 
-  private static String escapeMarkup(String value) {
+  public static String escapeMarkup(String value) {
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+  }
+
+  public static String escapeRawTags(String value) {
+    if (value == null) {
+      return "";
+    }
+    if (value.indexOf('<') < 0 && value.indexOf('>') < 0) {
+      return value;
+    }
+    return value.replace("<", "&lt;").replace(">", "&gt;");
   }
 
   public static void reject(Packet packet, Map<String, Object> reply) {

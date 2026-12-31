@@ -21,6 +21,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.social.community.SocialBody;
 import static org.jfzr.feature.P12FriendMentorService.ensureMentorSchema;
 import static org.jfzr.feature.P12FriendMentorService.scalar;
 
@@ -32,6 +33,9 @@ final class MentorReadModel {
   // 客户端 0x01b9f7f0 暂未在无客户端二进制的沙箱内反编译确认，集中定义常量以便后续单点对齐。
   static final int MENTOR_BOARD_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::MentorBoardInfo");
   static final int BOARD_CREATED_TIME_TAG16 = OpcodeHash.hash16("CreateTime");
+  static final int MAX_LIST_CONTAINER_BYTES = 56_000;
+  private static final int ARRAY_HEADER_BYTES = 8;
+  private static final int ARRAY_ITEM_HEADER_BYTES = 4;
 
   record MentorEnrollmentRow(
       long registId,
@@ -601,8 +605,9 @@ final class MentorReadModel {
       return ContainerPayload.arrayOf(List.of(), ENROLLMENT_INFO_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(rows.size());
+    int usedBytes = ARRAY_HEADER_BYTES;
     for (MentorApplyRow row : rows) {
-      items.add(
+      byte[] entry =
           encodeEnrollmentEntry(
               row.applyId(),
               row.playerId(),
@@ -614,7 +619,13 @@ final class MentorReadModel {
               row.timeType(),
               row.villageDps(),
               row.overCome(),
-              row.expiredTime()));
+              row.expiredTime());
+      int nextBytes = usedBytes + ARRAY_ITEM_HEADER_BYTES + entry.length;
+      if (nextBytes > MAX_LIST_CONTAINER_BYTES) {
+        break;
+      }
+      items.add(entry);
+      usedBytes = nextBytes;
     }
     return ContainerPayload.arrayOf(items, ENROLLMENT_INFO_TYPE16);
   }
@@ -624,20 +635,30 @@ final class MentorReadModel {
       return ContainerPayload.arrayOf(List.of(), MENTOR_BOARD_ENTRY_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(rows.size());
+    int usedBytes = ARRAY_HEADER_BYTES;
     for (MentorBoardRow row : rows) {
-      items.add(
-          new PacketWriter()
-              .u64(row.postId())
-              .u64(row.authorId())
-              .bytes(RoleListBuilder.wstr(safeText(row.authorName())))
-              .bytes(RoleListBuilder.wstr(safeText(row.title())))
-              .bytes(RoleListBuilder.wstr(safeText(row.content())))
-              .u16(BOARD_CREATED_TIME_TAG16)
-              .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
-              .u64(P12FriendMentorService.toAppleMicros(row.createdAt()))
-              .toByteArray());
+      byte[] entry = encodeBoardEntry(row);
+      int nextBytes = usedBytes + ARRAY_ITEM_HEADER_BYTES + entry.length;
+      if (nextBytes > MAX_LIST_CONTAINER_BYTES) {
+        break;
+      }
+      items.add(entry);
+      usedBytes = nextBytes;
     }
     return ContainerPayload.arrayOf(items, MENTOR_BOARD_ENTRY_TYPE16);
+  }
+
+  private static byte[] encodeBoardEntry(MentorBoardRow row) {
+    return new PacketWriter()
+        .u64(row.postId())
+        .u64(row.authorId())
+        .bytes(RoleListBuilder.wstr(safeDisplayText(row.authorName())))
+        .bytes(RoleListBuilder.wstr(safeDisplayText(row.title())))
+        .bytes(RoleListBuilder.wstr(safeDisplayText(row.content())))
+        .u16(BOARD_CREATED_TIME_TAG16)
+        .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+        .u64(P12FriendMentorService.toAppleMicros(row.createdAt()))
+        .toByteArray();
   }
 
   private static ContainerPayload encodeEnrollmentList(List<MentorEnrollmentRow> rows) {
@@ -645,8 +666,9 @@ final class MentorReadModel {
       return ContainerPayload.arrayOf(List.of(), ENROLLMENT_INFO_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(rows.size());
+    int usedBytes = ARRAY_HEADER_BYTES;
     for (MentorEnrollmentRow row : rows) {
-      items.add(
+      byte[] entry =
           encodeEnrollmentEntry(
               row.registId(),
               row.playerId(),
@@ -658,7 +680,13 @@ final class MentorReadModel {
               row.timeType(),
               row.villageDps(),
               row.overCome(),
-              row.expiredTime()));
+              row.expiredTime());
+      int nextBytes = usedBytes + ARRAY_ITEM_HEADER_BYTES + entry.length;
+      if (nextBytes > MAX_LIST_CONTAINER_BYTES) {
+        break;
+      }
+      items.add(entry);
+      usedBytes = nextBytes;
     }
     return ContainerPayload.arrayOf(items, ENROLLMENT_INFO_TYPE16);
   }
@@ -679,9 +707,9 @@ final class MentorReadModel {
         .u64(primaryId)
         .u64(playerId)
         .bytes(RoleListBuilder.wstr(safeText(classType)))
-        .bytes(RoleListBuilder.wstr(safeText(characterName)))
-        .bytes(RoleListBuilder.wstr(safeText(title)))
-        .bytes(RoleListBuilder.wstr(safeText(message)))
+        .bytes(RoleListBuilder.wstr(safeDisplayText(characterName)))
+        .bytes(RoleListBuilder.wstr(safeDisplayText(title)))
+        .bytes(RoleListBuilder.wstr(safeDisplayText(message)))
         .u32(level)
         .u16(timeType)
         .u64(villageDps)
@@ -830,5 +858,9 @@ final class MentorReadModel {
 
   private static String safeText(String value) {
     return value == null ? "" : value;
+  }
+
+  private static String safeDisplayText(String value) {
+    return SocialBody.escapeRawTags(value);
   }
 }

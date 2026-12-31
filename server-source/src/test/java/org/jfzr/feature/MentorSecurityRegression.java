@@ -22,6 +22,7 @@ import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -102,6 +103,18 @@ public final class MentorSecurityRegression {
       }
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static String scalarString(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
       }
     }
   }
@@ -742,6 +755,290 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private static void assertFrameWithinBudget(int c2sOpcode, byte[] rawBody, String label) {
+    int s2cOpcode = P12BinaryWireCodec.route(c2sOpcode).s2cOpcode();
+    byte[] packetBuf = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, s2cOpcode, rawBody);
+    check(packetBuf.length <= 65535, label + " packetBuffer <= 65535, actual=" + packetBuf.length);
+    byte[] tail = new byte[2 + rawBody.length];
+    tail[0] = (byte) (s2cOpcode & 0xFF);
+    tail[1] = (byte) ((s2cOpcode >>> 8) & 0xFF);
+    System.arraycopy(rawBody, 0, tail, 2, rawBody.length);
+    byte[] assembled = FrameCodec.assemble(FrameCodec.HASH_NETSTREAM, s2cOpcode, tail);
+    check(assembled.length <= 65535, label + " assemble <= 65535, actual=" + assembled.length);
+  }
+
+  private static void testBoardGfxSanitizationAndInvisibleChars(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    Session mentor = makeSession(20, 20L, "list_mentor_acc");
+    clock.epochSec += P12FriendMentorService.MENTOR_BOARD_POST_COOLDOWN_SECONDS;
+
+    // 1. Invisible format/line-separator/surrogate characters rejected in title, content, and regist
+    for (String bad : List.of("Hi\u200BZeroWidth", "Line\u2028Sep", "Para\u2029Sep")) {
+      expectRejectCode(
+          () -> P12FriendMentorService.postBoard(dao, 20L, 0L, bad, "Valid content"),
+          "invalid_mentor_board_title",
+          "postBoard rejects invisible char in title");
+      expectRejectCode(
+          () -> P12FriendMentorService.postBoard(dao, 20L, 0L, "ValidTitle", bad),
+          "invalid_mentor_board_content",
+          "postBoard rejects invisible char in content");
+      byte[] badRegist =
+          new PacketWriter()
+              .u16(0)
+              .bytes(RoleListBuilder.wstr(bad))
+              .bytes(RoleListBuilder.wstr("OkMsg"))
+              .toByteArray();
+      check(
+          !accepted(dispatch(db, mentor, P12FriendMentorService.OP_REGIST_MENTOR, badRegist)),
+          "OP_REGIST_MENTOR rejects invisible char in title");
+    }
+    expectRejectCode(
+        () -> P12FriendMentorService.postBoard(dao, 20L, 0L, "Bad\uD800Surr", "Valid content"),
+        "invalid_mentor_board_title",
+        "postBoard rejects lone surrogate in title");
+    expectRejectCode(
+        () -> P12FriendMentorService.postBoard(dao, 20L, 0L, "ValidTitle", "Bad\uD800Surr"),
+        "invalid_mentor_board_content",
+        "postBoard rejects lone surrogate in content");
+
+    // 2. Post-escape entity expansion exceeding maxLen rejected
+    expectRejectCode(
+        () -> P12FriendMentorService.postBoard(dao, 20L, 0L, "&".repeat(21), "Ok"),
+        "invalid_mentor_board_title",
+        "postBoard rejects & expansion > 100 in title");
+    expectRejectCode(
+        () -> P12FriendMentorService.postBoard(dao, 20L, 0L, "OkTitle", "&".repeat(201)),
+        "invalid_mentor_board_content",
+        "postBoard rejects & expansion > 1000 in content");
+
+    // 3. GFx markup escaped identically via OP_MENTOR_BOARD_POST and direct postBoard (no double-escape)
+    String gfxPayload = "<font color='#ff0000'><b>FAKE_GM</b></font>";
+    String expectedEscaped = "&lt;font color='#ff0000'&gt;&lt;b&gt;FAKE_GM&lt;/b&gt;&lt;/font&gt;";
+    byte[] gfxPostBody =
+        new PacketWriter()
+            .bytes(RoleListBuilder.wstr(gfxPayload))
+            .bytes(RoleListBuilder.wstr(gfxPayload))
+            .toByteArray();
+    check(
+        accepted(dispatch(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_POST, gfxPostBody)),
+        "OP_MENTOR_BOARD_POST accepts escaped GFx text");
+    long wirePostId =
+        scalar(db, "SELECT id FROM p12_mentor_board WHERE author_id=20 ORDER BY id DESC LIMIT 1");
+    String wireStoredTitle =
+        scalarString(db, "SELECT title FROM p12_mentor_board WHERE id=?", wirePostId);
+    String wireStoredContent =
+        scalarString(db, "SELECT content FROM p12_mentor_board WHERE id=?", wirePostId);
+    check(
+        expectedEscaped.equals(wireStoredTitle) && expectedEscaped.equals(wireStoredContent),
+        "OP_MENTOR_BOARD_POST stores single-escaped GFx entities");
+    check(
+        !wireStoredTitle.contains("<") && !wireStoredTitle.contains(">"),
+        "OP_MENTOR_BOARD_POST stored title has no raw angle brackets");
+
+    clock.epochSec += P12FriendMentorService.MENTOR_BOARD_POST_COOLDOWN_SECONDS;
+    long directPostId =
+        P12FriendMentorService.postBoard(dao, 21L, 0L, gfxPayload, gfxPayload);
+    String directStoredTitle =
+        scalarString(db, "SELECT title FROM p12_mentor_board WHERE id=?", directPostId);
+    String directStoredContent =
+        scalarString(db, "SELECT content FROM p12_mentor_board WHERE id=?", directPostId);
+    check(
+        expectedEscaped.equals(directStoredTitle) && expectedEscaped.equals(directStoredContent),
+        "direct postBoard stores single-escaped GFx entities");
+
+    // 4. Legacy raw GFx row directly in SQLite is escaped on read without double-escaping new rows
+    exec(
+        db,
+        "INSERT INTO p12_mentor_board(author_id,parent_id,title,content,created_at) "
+            + "VALUES(21,0,'<img src=\"x\">','<b>LEGACY</b>'," + clock.epochSec + ")");
+    byte[] listRaw =
+        dispatchRaw(
+            db,
+            mentor,
+            P12FriendMentorService.OP_MENTOR_BOARD_LIST,
+            new PacketWriter().u16(1).u16(10).toByteArray());
+    PacketReader br = new PacketReader(listRaw);
+    check(br.u32() == 0L && br.u16() == 34631 && br.u16() == 14652, "legacy read list header");
+    long count = br.u32();
+    check(count >= 3L, "legacy read list has >=3 rows");
+    boolean sawLegacyEscaped = false;
+    boolean sawDirectSingleEscaped = false;
+    for (int i = 0; i < count; i++) {
+      br.u16();
+      br.u16();
+      br.u64();
+      br.u64();
+      readWireWstring(br); // author
+      String t = readWireWstring(br);
+      String c = readWireWstring(br);
+      br.u16();
+      br.u16();
+      br.u64();
+      check(!t.contains("<") && !t.contains(">"), "board list title has no raw tags");
+      check(!c.contains("<") && !c.contains(">"), "board list content has no raw tags");
+      if ("&lt;img src=\"x\"&gt;".equals(t) && "&lt;b&gt;LEGACY&lt;/b&gt;".equals(c)) {
+        sawLegacyEscaped = true;
+      }
+      if (expectedEscaped.equals(t) && expectedEscaped.equals(c)) {
+        sawDirectSingleEscaped = true;
+      }
+    }
+    check(sawLegacyEscaped, "legacy dirty row escaped on read");
+    check(sawDirectSingleEscaped, "already-escaped row not double-escaped on read");
+  }
+
+  private static void testBoardCooldownAndQuotas(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(db, "DELETE FROM p12_mentor_board");
+    long authorId = 24L;
+    P12FriendMentorService.postBoard(dao, authorId, 0L, "Post-1", "Body-1");
+
+    // Immediate second post rejected by cooldown
+    expectRejectCode(
+        () -> P12FriendMentorService.postBoard(dao, authorId, 0L, "Post-2", "Body-2"),
+        "mentor_board_rate_limited",
+        "immediate second post rejected by cooldown");
+
+    // 1 second before cooldown expires still rejected
+    clock.epochSec += P12FriendMentorService.MENTOR_BOARD_POST_COOLDOWN_SECONDS - 1;
+    expectRejectCode(
+        () -> P12FriendMentorService.postBoard(dao, authorId, 0L, "Post-2", "Body-2"),
+        "mentor_board_rate_limited",
+        "post 1s before cooldown expiry rejected");
+
+    // Exactly at cooldown boundary succeeds
+    clock.epochSec += 1;
+    P12FriendMentorService.postBoard(dao, authorId, 0L, "Post-2", "Body-2");
+
+    // Fill up to MAX_BOARD_POSTS_PER_AUTHOR (20)
+    for (int i = 3; i <= P12FriendMentorService.MAX_BOARD_POSTS_PER_AUTHOR; i++) {
+      clock.epochSec += P12FriendMentorService.MENTOR_BOARD_POST_COOLDOWN_SECONDS;
+      P12FriendMentorService.postBoard(dao, authorId, 0L, "Post-" + i, "Body-" + i);
+    }
+
+    // 21st post after cooldown rejected by per-author quota
+    clock.epochSec += P12FriendMentorService.MENTOR_BOARD_POST_COOLDOWN_SECONDS;
+    expectRejectCode(
+        () -> P12FriendMentorService.postBoard(dao, authorId, 0L, "Post-Over", "Body-Over"),
+        "mentor_board_quota_exceeded",
+        "exceeding MAX_BOARD_POSTS_PER_AUTHOR rejected");
+
+    // Global topic quota check
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO p12_mentor_board(author_id,parent_id,title,content,created_at) "
+                    + "VALUES(?,0,'GTitle','GBody',?)")) {
+      long existing = scalar(db, "SELECT COUNT(*) FROM p12_mentor_board WHERE parent_id=0");
+      for (long i = existing; i < P12FriendMentorService.MAX_BOARD_TOPICS_GLOBAL; i++) {
+        ps.setLong(1, 1000L + i);
+        ps.setLong(2, clock.epochSec);
+        ps.addBatch();
+      }
+      ps.executeBatch();
+    }
+    expectRejectCode(
+        () -> P12FriendMentorService.postBoard(dao, 23L, 0L, "GlobalOver", "Body"),
+        "mentor_board_quota_exceeded",
+        "exceeding MAX_BOARD_TOPICS_GLOBAL rejected");
+  }
+
+  private static void testDualPathFrameBudget(
+      Database db, MutableClock clock) throws Exception {
+    Session mentor = makeSession(20, 20L, "list_mentor_acc");
+    String maxTitle = "T".repeat(P12FriendMentorService.MAX_MENTOR_TITLE_LENGTH);
+    String maxContent = "C".repeat(P12FriendMentorService.MAX_BOARD_CONTENT_LENGTH);
+    String maxMessage = "M".repeat(P12FriendMentorService.MAX_MENTOR_MESSAGE_LENGTH);
+
+    // 1. 35 max-length board posts -> OP_MENTOR_BOARD_LIST(page=1, pageSize=50) fits <= 65535
+    exec(db, "DELETE FROM p12_mentor_board");
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO p12_mentor_board(author_id,parent_id,title,content,created_at) "
+                    + "VALUES(20,0,?,?,?)")) {
+      for (int i = 0; i < 35; i++) {
+        ps.setString(1, maxTitle);
+        ps.setString(2, maxContent);
+        ps.setLong(3, clock.epochSec + i);
+        ps.addBatch();
+      }
+      ps.executeBatch();
+    }
+    byte[] page50Req = new PacketWriter().u16(1).u16(50).toByteArray();
+    byte[] boardListRaw =
+        dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_BOARD_LIST, page50Req);
+    assertFrameWithinBudget(
+        P12FriendMentorService.OP_MENTOR_BOARD_LIST, boardListRaw, "OP_MENTOR_BOARD_LIST 35 max posts");
+    PacketReader br = new PacketReader(boardListRaw);
+    check(br.u32() == 0L && br.u16() == 34631 && br.u16() == 14652, "budgeted board list header");
+    long boardReturned = br.u32();
+    check(
+        boardReturned > 0L && boardReturned < 35L,
+        "budgeted board list truncated cleanly, returned=" + boardReturned);
+    for (int i = 0; i < boardReturned; i++) {
+      check(
+          br.u16() == P12BinaryWireCodec.itemTag16(i)
+              && br.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
+          "budgeted board item header " + i);
+      br.u64();
+      br.u64();
+      readWireWstring(br);
+      check(maxTitle.equals(readWireWstring(br)), "budgeted board item title intact " + i);
+      check(maxContent.equals(readWireWstring(br)), "budgeted board item content intact " + i);
+      br.u16();
+      br.u16();
+      br.u64();
+    }
+    check(br.u16() == 1 && br.u16() == 50 && br.u32() == 1L && br.remaining() == 0, "budgeted board tail");
+
+    // 2. 50 max-length mentor registrations -> OP_MENTOR_REGIST_LIST(page=1, pageSize=50) fits <= 65535
+    exec(db, "DELETE FROM p12_mentor_registration");
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO p12_mentor_registration(character_id,actor_name,time_type,title,message,active,updated_at) "
+                    + "VALUES(20,'ListMentor',1,?,?,1,?)")) {
+      for (int i = 0; i < 50; i++) {
+        ps.setString(1, maxTitle);
+        ps.setString(2, maxMessage);
+        ps.setLong(3, clock.epochSec + i);
+        ps.addBatch();
+      }
+      ps.executeBatch();
+    }
+    byte[] registListRaw =
+        dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_REGIST_LIST, page50Req);
+    assertFrameWithinBudget(
+        P12FriendMentorService.OP_MENTOR_REGIST_LIST, registListRaw, "OP_MENTOR_REGIST_LIST 50 max regs");
+    PacketReader rr = new PacketReader(registListRaw);
+    check(rr.u32() == 0L && rr.u16() == 61792 && rr.u16() == 14652, "budgeted regist list header");
+    long registReturned = rr.u32();
+    check(
+        registReturned > 0L && registReturned < 50L,
+        "budgeted regist list truncated cleanly, returned=" + registReturned);
+    for (int i = 0; i < registReturned; i++) {
+      check(
+          rr.u16() == P12BinaryWireCodec.itemTag16(i)
+              && rr.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+          "budgeted regist item header " + i);
+      rr.u64();
+      rr.u64();
+      readWireWstring(rr);
+      readWireWstring(rr);
+      check(maxTitle.equals(readWireWstring(rr)), "budgeted regist item title intact " + i);
+      check(maxMessage.equals(readWireWstring(rr)), "budgeted regist item message intact " + i);
+      rr.u32();
+      rr.u16();
+      rr.u64();
+      rr.u8();
+      rr.u16();
+      rr.u16();
+      rr.u64();
+    }
+    check(rr.u16() == 1 && rr.u16() == 50 && rr.u32() == 1L && rr.remaining() == 0, "budgeted regist tail");
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +1053,9 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testBoardGfxSanitizationAndInvisibleChars(db, dao, clock);
+        testBoardCooldownAndQuotas(db, dao, clock);
+        testDualPathFrameBudget(db, clock);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
