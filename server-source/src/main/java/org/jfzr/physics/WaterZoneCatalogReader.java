@@ -185,6 +185,7 @@ final class WaterZoneCatalogReader {
       }
 
       if (vertexCount == 0) {
+        validateEmptyZoneFields();
         return null;
       }
 
@@ -217,6 +218,24 @@ final class WaterZoneCatalogReader {
       }
 
       return new Zone(map, points, surfaceY, limit, drag);
+    }
+
+    private void validateEmptyZoneFields() {
+      if (depthCount > 0) {
+        throw new IllegalArgumentException("excess depth entries");
+      }
+      if (map != null && map.isBlank()) {
+        throw new IllegalArgumentException("invalid navigation zone");
+      }
+      if (hasSurface && !Double.isFinite(surfaceY)) {
+        throw new IllegalArgumentException("invalid navigation zone");
+      }
+      if (hasLimit && (!Double.isFinite(limit) || limit < 0.0 || limit > 1.2)) {
+        throw new IllegalArgumentException("invalid navigation zone");
+      }
+      if (hasDrag && (!Double.isFinite(drag) || drag < 0.0 || drag > 12.0)) {
+        throw new IllegalArgumentException("invalid navigation zone");
+      }
     }
   }
 

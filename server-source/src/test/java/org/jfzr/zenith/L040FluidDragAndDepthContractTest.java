@@ -140,10 +140,103 @@ public final class L040FluidDragAndDepthContractTest {
         "interior triangle IDW depth must be finite and within convex hull");
   }
 
+  private static void verifyExtremeCoordinateAndDepthOverflowProtection() {
+    Zone extremeRect =
+        new Zone(
+            "extreme_rect",
+            List.of(
+                new Vec(-1e308, 0.2, -1e308),
+                new Vec(1e308, 0.8, -1e308),
+                new Vec(1e308, 1.0, 1e308),
+                new Vec(-1e308, 0.4, 1e308)),
+            1.0,
+            1.2,
+            0.5);
+
+    double rectCenter = extremeRect.depth(new Vec(0.0, 0.0, 0.0));
+    check(
+        Double.isFinite(rectCenter) && Math.abs(rectCenter - 0.6) <= 1e-12,
+        "extreme span rectangle center must interpolate without Infinity/Infinity NaN");
+    double rectCorner = extremeRect.depth(new Vec(1e308, 0.0, 1e308));
+    check(
+        Double.isFinite(rectCorner) && Math.abs(rectCorner - 1.0) <= 1e-12,
+        "extreme span rectangle corner must return finite corner depth");
+    double rectOutside = extremeRect.depth(new Vec(-1e308, 0.0, -1e308));
+    check(
+        Double.isFinite(rectOutside) && Math.abs(rectOutside - 0.2) <= 1e-12,
+        "extreme span rectangle SW corner must return finite SW depth");
+
+    Zone hugeDepthRect =
+        new Zone(
+            "huge_depth_rect",
+            List.of(
+                new Vec(0, Double.MAX_VALUE, 0),
+                new Vec(4, Double.MAX_VALUE, 0),
+                new Vec(4, Double.MAX_VALUE, 4),
+                new Vec(0, Double.MAX_VALUE, 4)),
+            1.0,
+            1.2,
+            0.5);
+    double hugeRectDepth = hugeDepthRect.depth(new Vec(1.2, 0.0, 2.8));
+    check(
+        Double.isFinite(hugeRectDepth) && hugeRectDepth >= 0.0,
+        "rectangular depth with Double.MAX_VALUE vertices must remain finite");
+
+    Zone extremeIdw =
+        new Zone(
+            "extreme_idw",
+            List.of(
+                new Vec(-1e308, 1e308, -1e308),
+                new Vec(1e308, 1e308, -1e308),
+                new Vec(-1e308, 1e308, 1e308)),
+            1.0,
+            1.2,
+            0.5);
+    double extremeIdwDepth = extremeIdw.depth(new Vec(1e308, 0.0, 1e308));
+    check(
+        Double.isFinite(extremeIdwDepth) && extremeIdwDepth > 0.0,
+        "IDW with extreme coordinates and 1e308 vertex depths must be finite (no NaN or Infinity)");
+
+    Zone hugeDepthTri =
+        new Zone(
+            "huge_depth_tri",
+            List.of(
+                new Vec(0, 1e308, 0),
+                new Vec(4, 1e308, 0),
+                new Vec(0, 1e308, 4)),
+            1.0,
+            1.2,
+            0.5);
+    double nearOrigin = hugeDepthTri.depth(new Vec(0.01, 0.0, 0.01));
+    check(
+        Double.isFinite(nearOrigin) && nearOrigin > 0.0,
+        "IDW near vertex with 1e308 depth must not overflow vertex.y * weight to Infinity");
+    double exactCoincide = hugeDepthTri.depth(new Vec(0.0, 0.0, 0.0));
+    check(
+        exactCoincide == 1e308,
+        "IDW exact vertex coincidence must still return exact vertex depth");
+
+    Zone maxDepthTri =
+        new Zone(
+            "max_depth_tri",
+            List.of(
+                new Vec(0, Double.MAX_VALUE, 0),
+                new Vec(4, Double.MAX_VALUE, 0),
+                new Vec(2, Double.MAX_VALUE, 3)),
+            1.0,
+            1.2,
+            0.5);
+    double maxTriCenter = maxDepthTri.depth(new Vec(2.0, 0.0, 1.0));
+    check(
+        Double.isFinite(maxTriCenter) && maxTriCenter > 0.0,
+        "IDW with Double.MAX_VALUE vertex depths must remain finite");
+  }
+
   public static void main(String[] args) {
     verifyFluidDragValidation();
     verifyRectangularDepthClamping();
     verifyTriangleIdwOverflowResistance();
+    verifyExtremeCoordinateAndDepthOverflowProtection();
     System.out.println("L040FluidDragAndDepthContractTest PASS (" + assertions + " assertions)");
   }
 }
