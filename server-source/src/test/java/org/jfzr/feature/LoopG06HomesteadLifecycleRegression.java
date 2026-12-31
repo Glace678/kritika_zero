@@ -260,7 +260,16 @@ public final class LoopG06HomesteadLifecycleRegression {
     game.harvest(0);
     rejects(() -> game.harvest(0), "duplicate harvest rejected");
     check(game.activeGardenSlots().isEmpty(), "slot cleared after harvest");
-    check(game.count("Plant_Harvest_Plant_Low_Herb") == 1, "harvest reward in p9_goods");
+    check(
+        game.count("Plant_Harvest_Plant_Low_Herb") == 0,
+        "harvest reward not double-written to p9_goods");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+            == 1,
+        "harvest reward persisted once in character_inventory");
     check(
         "LOW".equals(textScalar(db, "SELECT grade FROM character_inventory WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")),
         "harvest reward grade mapped accurately");
@@ -695,7 +704,9 @@ public final class LoopG06HomesteadLifecycleRegression {
         check(
             capWithoutExp == Math.max(1, FeatureConfig.INVENTORY_CAP),
             "resolveCapacity falls back when character_inventory_expansion is missing");
-        HomesteadInventoryBridge.grantItem(conn, 1, "Herb_NoExp", "MATERIAL_TAB", "LOW", 2);
+        check(
+            HomesteadInventoryBridge.grantItem(conn, 1, "Herb_NoExp", "MATERIAL_TAB", "LOW", 2),
+            "grantItem returns true when slotted inventory written");
         check(
             scalar(db, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND item_id='Herb_NoExp'")
                 == 2,
@@ -814,8 +825,10 @@ public final class LoopG06HomesteadLifecycleRegression {
         new Database(subDir.resolve("broken-inv.db").toString(), SoloBalance.from(props))) {
       try (Connection conn = brokenDb.open();
           Statement st = conn.createStatement()) {
-        // Absent character_inventory table (e.g. Phase18PlantDisplayProof) returns cleanly
-        HomesteadInventoryBridge.grantItem(conn, 1, "Herb_NoTable", "MATERIAL_TAB", "LOW", 1);
+        // Absent character_inventory table (e.g. Phase18PlantDisplayProof) returns false for fallback
+        check(
+            !HomesteadInventoryBridge.grantItem(conn, 1, "Herb_NoTable", "MATERIAL_TAB", "LOW", 1),
+            "grantItem returns false when character_inventory is absent");
 
         st.execute("CREATE TABLE character_inventory(character_id INTEGER NOT NULL)");
         boolean failedFast = false;
@@ -839,7 +852,9 @@ public final class LoopG06HomesteadLifecycleRegression {
         st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INTEGER)");
         st.execute("INSERT INTO ItemInfo VALUES(1,'Min_Stack5',5)");
         st.execute("INSERT INTO character_inventory VALUES(1,'Min_Stack5',2,1)");
-        HomesteadInventoryBridge.grantItem(conn, 1, "Min_Stack5", "MATERIAL_TAB", "LOW", 8);
+        check(
+            HomesteadInventoryBridge.grantItem(conn, 1, "Min_Stack5", "MATERIAL_TAB", "LOW", 8),
+            "grantItem returns true when minimal inventory written");
         check(
             scalar(minDb, "SELECT stack_count FROM character_inventory WHERE character_id=1 AND equipped=1")
                 == 2,
@@ -874,6 +889,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testBridgeCapacityTabAndMultiStack(dir);
       testSlotUnlockAccelerationAndMultiSlot(dir, db);
       testOnlinePlantRouterLifecycle(dir, db);
+      testHomesteadSingleLedgerAndReconnectNoDupe(dir);
     }
     testOfflineMaturityReopen(dir, dbFile, props);
     try (Database _noop = null) {
@@ -1010,7 +1026,11 @@ public final class LoopG06HomesteadLifecycleRegression {
     // 5. Concurrent multi-threaded harvest: strictly idempotent (1 of 8 succeeds)
     long goldBeforeConc = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     long essenceBeforeConc = game.count("P9_Essence");
-    long rewardBeforeConc = game.count("Plant_Harvest_Plant_Low_Herb");
+    long rewardBeforeConc =
+        scalar(
+            db,
+            "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'");
     long traitsBeforeConc =
         scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'");
     int threads = 8;
@@ -1041,7 +1061,14 @@ public final class LoopG06HomesteadLifecycleRegression {
     check(okCount.get() == 1 && rejectCount.get() == threads - 1, "concurrent harvest strictly idempotent");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeConc + 20, "concurrent harvest gold once");
     check(game.count("P9_Essence") == essenceBeforeConc + 1, "concurrent harvest essence once");
-    check(game.count("Plant_Harvest_Plant_Low_Herb") == rewardBeforeConc + 1, "concurrent harvest reward once");
+    check(game.count("Plant_Harvest_Plant_Low_Herb") == 0, "concurrent harvest does not write p9_goods");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+            == rewardBeforeConc + 1,
+        "concurrent harvest reward once in character_inventory");
     check(
         scalar(db, "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='harvests'")
             == traitsBeforeConc + 1,
@@ -1072,12 +1099,23 @@ public final class LoopG06HomesteadLifecycleRegression {
               && statuses.getFirst().stage() == Phase9Plants.GrowthStage.MATURE
               && statuses.getFirst().remainingSeconds() == 0L,
           "plant matured offline across DB reopen");
-      long rewardBefore = game.count("Plant_Harvest_Plant_Low_Herb");
+      long rewardBefore =
+          scalar(
+              reopened,
+              "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                  + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'");
       game.harvest(1);
       rejects(() -> game.harvest(1), "offline mature plant cannot be harvested twice");
       check(
-          game.count("Plant_Harvest_Plant_Low_Herb") == rewardBefore + 1,
-          "offline harvest granted reward once");
+          game.count("Plant_Harvest_Plant_Low_Herb") == 0,
+          "offline harvest does not double-write p9_goods");
+      check(
+          scalar(
+                  reopened,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+              == rewardBefore + 1,
+          "offline harvest granted reward once in character_inventory");
       check(game.activeGardenSlots().isEmpty(), "garden empty after offline harvest");
     }
   }
@@ -1291,6 +1329,187 @@ public final class LoopG06HomesteadLifecycleRegression {
       clock.sec += 125;
       Phase9Offline.dispatch(game, new String[] {"1", "harvest", "0"});
       check(game.activeGardenSlots().isEmpty(), "Phase9Offline sow/harvest CLI compatibility preserved");
+    }
+  }
+
+  private static void testHomesteadSingleLedgerAndReconnectNoDupe(Path dir) throws Exception {
+    Path subDir = Files.createDirectories(dir.resolve("single-ledger-reconnect"));
+    Path xmlDir = Files.createDirectories(subDir.resolve("Common/Database"));
+    Files.writeString(
+        xmlDir.resolve("PlantInfo_CN.xml"),
+        """
+        <allm><Objects>
+          <item><Id value="Plant_Low_Herb"/><Grade value="LOW"/></item>
+        </Objects></allm>""");
+    Files.writeString(
+        xmlDir.resolve("FishingDropRules_CN.xml"),
+        """
+        <allm><DropRules>
+          <item><ItemId value="Fish_Common_Carp"/><Grade value="LOW"/><Weight value="100"/><InventoryTab value="MATERIAL_TAB"/></item>
+        </DropRules></allm>""");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db =
+        new Database(subDir.resolve("online.db").toString(), SoloBalance.from(props))) {
+      db.applySchema();
+      Phase9Endgame.install(db);
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'relog_user','')");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+                + " VALUES(1,1,0,'RelogHero',1,70,5000)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+                + "tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,code TEXT NOT NULL,"
+                + "name_cn TEXT NOT NULL,evidence TEXT)");
+        st.execute(
+            "INSERT OR REPLACE INTO inventory_tab_map VALUES"
+                + "(2,'ROLE','CONSUME_TAB','消耗品','test'),"
+                + "(3,'ROLE','MATERIAL_TAB','材料','test')");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+                + "src_file TEXT NOT NULL,ExpandLevel INTEGER NOT NULL,"
+                + "SlotSize INTEGER NOT NULL,CashInventoryNumber INTEGER NOT NULL)");
+        st.execute("INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml',1,40,0)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+                + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0,"
+                + "updated_at TEXT)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS ItemInfo("
+                + "row_id INTEGER PRIMARY KEY,Id TEXT NOT NULL,InventoryTab TEXT NOT NULL,"
+                + "MaxStackCount INTEGER NOT NULL,MaxPossessionLimit INTEGER NOT NULL DEFAULT 0,"
+                + "Grade TEXT NOT NULL DEFAULT 'LOW',EquipInfo_MaxDurability REAL NOT NULL DEFAULT 100)");
+        st.execute(
+            "INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,MaxPossessionLimit,Grade,EquipInfo_MaxDurability) VALUES"
+                + "(1,'Fish_Common_Carp','MATERIAL_TAB',999,0,'LOW',100),"
+                + "(2,'Plant_Harvest_Plant_Low_Herb','MATERIAL_TAB',999,0,'LOW',100),"
+                + "(3,'Legacy_Homestead_Item','MATERIAL_TAB',999,0,'LOW',100)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS character_inventory("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+                + "slot_key INTEGER DEFAULT 0,slot_index INTEGER NOT NULL,"
+                + "item_serial INTEGER DEFAULT 0,item_serial_hi INTEGER DEFAULT 0,"
+                + "item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+                + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,"
+                + "stack_count INTEGER DEFAULT 1,equipped INTEGER DEFAULT 0,"
+                + "tab INTEGER DEFAULT 0,option_choice TEXT DEFAULT '')");
+      }
+      TestClock clock = new TestClock();
+      Phase9Endgame game = new Phase9Endgame(db, 1, subDir.toString(), clock);
+      ServerPhysicsWorld world = createWaterWorld(subDir);
+      world.observe(7, "town", new Vec(3, 1, 3), 1L);
+      insertInv(db, 1, 2, 0, "Consume_Fishing_Bait_01", 2);
+
+      // 1. 钓鱼结算（0x1893）仅写入 character_inventory，不双写 p9_goods
+      game.prepareWithAutoBait(world, 7, 2L);
+      clock.sec += 5;
+      world.observe(7, "town", new Vec(3, 1, 3), 5_000_000_000L);
+      Packet fishReply =
+          Phase9GameplayRouter.dispatch(game, wireEnvelope(0x1893), world, 7, 5_000_000_001L);
+      check(fishReply.opcode() == 0x92AD && fishReply.body()[0] == 0, "0x1893 fishing settle succeeds");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Fish_Common_Carp'")
+              == 1,
+          "fishing reward written once to character_inventory");
+      check(game.count("Fish_Common_Carp") == 0, "fishing reward not written to p9_goods");
+      check(game.count("P9_Essence") == 1, "fishing P9_Essence credited once");
+
+      // 2. 作物收获（0x4C03）仅写入 character_inventory，不双写 p9_goods
+      game.sow("Plant_Low_Herb", 0);
+      clock.sec += 125;
+      List<Packet> harvestFrames =
+          Phase9GameplayRouter.dispatchFrames(game, wireEnvelope(0x4C03, 0), null, 1, 6_000_000_000L);
+      check(
+          harvestFrames.size() == 2
+              && harvestFrames.get(0).opcode() == 0x044B
+              && harvestFrames.get(0).body()[0] == 0,
+          "0x4C03 harvest succeeds");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+              == 1,
+          "harvest reward written once to character_inventory");
+      check(
+          game.count("Plant_Harvest_Plant_Low_Herb") == 0,
+          "harvest reward not written to p9_goods");
+      check(game.count("P9_Essence") == 2, "harvest P9_Essence credited once");
+
+      // 3. 模拟断线重连触发 Phase9Offline.touchAndSettleOnSessionActive：背包严格为 1 且 p9_goods 为 0
+      clock.sec += 60;
+      Phase9Offline.SessionActiveSummary relog = Phase9Offline.touchAndSettleOnSessionActive(game);
+      check(relog.redeemedGoodsCount() == 0, "reconnect redeems 0 goods for online homestead rewards");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Fish_Common_Carp'")
+              == 1,
+          "fishing reward stays strictly 1 in character_inventory after reconnect");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+              == 1,
+          "harvest reward stays strictly 1 in character_inventory after reconnect");
+      check(
+          game.count("Fish_Common_Carp") == 0 && game.count("Plant_Harvest_Plant_Low_Herb") == 0,
+          "p9_goods remains 0 after reconnect");
+
+      // 4. 验证同一库中历史 p9_goods 仍会被 redeemLegacyGoods 正常兑现（排除测试库缺表假阳性）
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO p9_goods(owner,item,n) VALUES(1,'Legacy_Homestead_Item',1)");
+      }
+      Phase9Offline.SessionActiveSummary legacyRelog =
+          Phase9Offline.touchAndSettleOnSessionActive(game);
+      check(legacyRelog.redeemedGoodsCount() == 1, "legacy p9_goods still redeemed on reconnect");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Legacy_Homestead_Item'")
+              == 1,
+          "legacy p9_goods redeemed into character_inventory");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=1 AND item_id='Fish_Common_Carp'")
+              == 1
+              && scalar(
+                      db,
+                      "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                          + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+                  == 1,
+          "homestead rewards unaffected by legacy redemption");
+    }
+
+    // 5. 无 character_inventory 表的极简测试库仍自动回退写入 p9_goods
+    try (Database minDb =
+        new Database(subDir.resolve("minimal-no-inv.db").toString(), SoloBalance.from(props))) {
+      Phase9Endgame.install(minDb);
+      try (Connection conn = minDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,gold INTEGER)");
+        st.execute("INSERT INTO game_character VALUES(1,5000)");
+      }
+      TestClock minClock = new TestClock();
+      Phase9Endgame minGame = new Phase9Endgame(minDb, 1, subDir.toString(), minClock);
+      minGame.sow("Plant_Low_Herb", 0);
+      minClock.sec += 125;
+      minGame.harvest(0);
+      check(
+          minGame.count("Plant_Harvest_Plant_Low_Herb") == 1,
+          "minimal DB without character_inventory falls back to p9_goods on harvest");
+      check(minGame.count("P9_Essence") == 1, "minimal DB credits P9_Essence on harvest");
     }
   }
 }

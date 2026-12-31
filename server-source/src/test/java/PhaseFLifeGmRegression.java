@@ -146,7 +146,7 @@ public final class PhaseFLifeGmRegression {
         "0x92AD valid");
     var caught = game.lastFishCatch();
     check(caught != null && !caught.itemId().isBlank() && caught.gold() > 0, "real fish item caught");
-    check(game.count(caught.itemId()) == 1, "fish item in p9_goods");
+    check(game.count(caught.itemId()) == 0, "fish item not double-written to p9_goods");
     check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id=?", caught.itemId()) == 1,
         "fish item in character_inventory");
     PacketReader fishReader = new PacketReader(reply.body());
@@ -167,7 +167,33 @@ public final class PhaseFLifeGmRegression {
     clock.sec += 121;
     game.harvest(0);
     rejects(() -> game.harvest(1), "rare plant still growing at 121s");
-    check(game.count("Plant_Harvest_Plant_Low_Herb") == 1, "low harvest item persisted");
+    check(
+        game.count("Plant_Harvest_Plant_Low_Herb") == 0,
+        "low harvest item not double-written to p9_goods");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+            == 1,
+        "low harvest item persisted once in character_inventory");
+    Phase9Offline.SessionActiveSummary relog = Phase9Offline.touchAndSettleOnSessionActive(game);
+    check(relog.redeemedGoodsCount() == 0, "homestead rewards trigger 0 legacy redemptions on reconnect");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=1 AND item_id=?",
+                caught.itemId())
+            == 1,
+        "fish item remains 1 after reconnect");
+    check(
+        scalar(
+                db,
+                "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                    + " WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+            == 1,
+        "harvest item remains 1 after reconnect");
     clock.sec += 500;
     game.harvest(1);
     game.harvest(2);
