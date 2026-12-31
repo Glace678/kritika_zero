@@ -295,28 +295,7 @@ public final class EconomyPacketRouter {
   private static void handleDisassembly(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
     var req = Phase8EconomyCodec.readDisassembly(packet);
-    var targetIds = collectDisassemblyInstanceIds(ctx, owner, req);
     DisassembleSync.applyNative(ctx, clientSession, req);
-    if (!targetIds.isEmpty()) {
-      RepairAndOptionService.clearPendingIfExists(ctx.database(), owner, targetIds);
-    }
-  }
-
-  private static List<Long> collectDisassemblyInstanceIds(
-      GameContext ctx, int owner, Phase8EconomyCodec.DisassemblyRequest req) {
-    var inventory = new FeatureDb(ctx.database()).inventory(owner);
-    var ids = new ArrayList<Long>(req.items().size());
-    for (var entry : req.items()) {
-      inventory.stream()
-          .filter(
-              row ->
-                  !row.equipped()
-                      && row.tab() == entry.tabCategory()
-                      && row.slot() == entry.slotIndex())
-          .findFirst()
-          .ifPresent(row -> ids.add(row.id()));
-    }
-    return ids;
   }
 
   private static void handleReassign(

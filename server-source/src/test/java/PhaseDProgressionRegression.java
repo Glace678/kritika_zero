@@ -1309,6 +1309,7 @@ public final class PhaseDProgressionRegression {
       exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
       exec(db, "CREATE TABLE character_item_enchants(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT, inventory_id INT, slot_index INT, enchant_id TEXT)");
       exec(db, "CREATE TABLE p12_item_jewel_sockets(character_id INT, item_row_id INT, socket_count INT, PRIMARY KEY(character_id, item_row_id))");
+      exec(db, "CREATE TABLE pending_reidentify_options(character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, candidate_options_json TEXT NOT NULL, locked_indices_json TEXT NOT NULL, protector_item_id TEXT NOT NULL DEFAULT '', evaluation_item_id TEXT NOT NULL DEFAULT '', catalyst_item_id TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id))");
       exec(db, "CREATE TABLE ItemDisassemblyInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
       exec(db, "CREATE TABLE DisassemblyOutput(row_id INTEGER PRIMARY KEY, _parent_row_id INT, _parent_table TEXT, _ordinal INT, ItemId TEXT, QuantityRange TEXT)");
       exec(db, "INSERT INTO game_character VALUES(1, 40, 50000)");
@@ -1329,6 +1330,7 @@ public final class PhaseDProgressionRegression {
       exec(db, "INSERT INTO p3_worn VALUES(1, 0, 1, 103)");
       exec(db, "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id) VALUES(1,104,0,'Enchant_Attack_Rare')");
       exec(db, "INSERT INTO p12_item_jewel_sockets VALUES(1,104,2)");
+      exec(db, "INSERT INTO pending_reidentify_options VALUES(1,104,'{\"AttackPower\":250.0}','[]','','','',1700000100),(1,103,'{\"AttackPower\":180.0}','[]','','','',1700000101)");
       var svc = new DisassembleService(db, new SalvageFormulas(res), new Random(1));
       long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
       expectIllegalArg(() -> {
@@ -1353,8 +1355,10 @@ public final class PhaseDProgressionRegression {
       check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id IN (104,105)") == 0
           && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=104") == 0
           && queryLong(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=104") == 0
+          && queryLong(db, "SELECT count(*) FROM pending_reidentify_options WHERE character_id=1 AND instance_id=104") == 0
+          && queryLong(db, "SELECT count(*) FROM pending_reidentify_options WHERE character_id=1 AND instance_id=103") == 1
           && queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE item_id='Material_Ore'") == 4,
-          "normal and unexpired disassemble must grant outputs and delete enchant/jewel orphans");
+          "normal and unexpired disassemble must grant outputs, delete enchant/jewel/pending orphans, and keep unconsumed pending rows");
     } finally {
       Files.deleteIfExists(dbPath);
     }
@@ -1402,6 +1406,7 @@ public final class PhaseDProgressionRegression {
       exec(db, "CREATE TABLE p12_item_star_engrave_pieces(character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, piece_slot INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id, piece_slot))");
       exec(db, "CREATE TABLE p12_base_status_state(character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, base_status_id TEXT NOT NULL, current_value REAL NOT NULL DEFAULT 0, increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0, block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id))");
       exec(db, "CREATE TABLE p12_dice_reforge_state(character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id, option_slot))");
+      exec(db, "CREATE TABLE pending_reidentify_options(character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, candidate_options_json TEXT NOT NULL, locked_indices_json TEXT NOT NULL, protector_item_id TEXT NOT NULL DEFAULT '', evaluation_item_id TEXT NOT NULL DEFAULT '', catalyst_item_id TEXT NOT NULL DEFAULT '', created_at_ms INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id))");
       exec(db, "INSERT INTO game_character VALUES(1, 40, 50000)");
       exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
       exec(db, "INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
@@ -1421,6 +1426,7 @@ public final class PhaseDProgressionRegression {
       exec(db, "INSERT INTO p12_item_star_engrave_pieces VALUES(1,202,0,1,3,1700000201),(1,204,0,1,2,1700000201)");
       exec(db, "INSERT INTO p12_base_status_state VALUES(1,202,'BASE_ATK',88.5,2,1,0,1700000202),(1,204,'BASE_ATK',99.0,3,1,0,1700000202)");
       exec(db, "INSERT INTO p12_dice_reforge_state VALUES(1,202,0,'DICE_OPT_1',2,1700000203),(1,204,0,'DICE_OPT_2',1,1700000203)");
+      exec(db, "INSERT INTO pending_reidentify_options VALUES(1,202,'{\"AttackPower\":320.0}','[]','','','',1700000204),(1,204,'{\"AttackPower\":410.0}','[]','','','',1700000205)");
       CraftingService crafting = new CraftingService(db, res);
       long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
       expectIllegalArg(() -> {
@@ -1444,16 +1450,18 @@ public final class PhaseDProgressionRegression {
           && queryLong(db, "SELECT count(*) FROM p12_item_star_engrave WHERE character_id=1 AND item_row_id=202") == 0
           && queryLong(db, "SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=1 AND item_row_id=202") == 0
           && queryLong(db, "SELECT count(*) FROM p12_base_status_state WHERE character_id=1 AND instance_id=202") == 0
-          && queryLong(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=202") == 0,
-          "合成消耗装备后必须清理附魔及全部五张 P12 扩展表孤儿记录");
+          && queryLong(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=202") == 0
+          && queryLong(db, "SELECT count(*) FROM pending_reidentify_options WHERE character_id=1 AND instance_id=202") == 0,
+          "合成消耗装备后必须清理附魔、暂存重鉴定及全部五张 P12 扩展表孤儿记录");
       check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=204") == 1
           && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=204") == 1
           && queryLong(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=204") == 1
           && queryLong(db, "SELECT count(*) FROM p12_item_star_engrave WHERE character_id=1 AND item_row_id=204") == 1
           && queryLong(db, "SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=1 AND item_row_id=204") == 1
           && queryLong(db, "SELECT count(*) FROM p12_base_status_state WHERE character_id=1 AND instance_id=204") == 1
-          && queryLong(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=204") == 1,
-          "合成清理不得误删同角色未消耗伴生装备的附魔及 P12 扩展表记录");
+          && queryLong(db, "SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=204") == 1
+          && queryLong(db, "SELECT count(*) FROM pending_reidentify_options WHERE character_id=1 AND instance_id=204") == 1,
+          "合成清理不得误删同角色未消耗伴生装备的附魔、暂存重鉴定及 P12 扩展表记录");
     } finally {
       Files.deleteIfExists(dbPath);
     }

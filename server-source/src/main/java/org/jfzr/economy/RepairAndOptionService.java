@@ -468,25 +468,6 @@ public final class RepairAndOptionService {
     }
   }
 
-  public void clearPendingIfExists(long owner, long instanceId) throws Exception {
-    clearPendingIfExists(db, owner, List.of(instanceId));
-  }
-
-  static void clearPendingIfExists(Database db, long owner, Collection<Long> instanceIds)
-      throws Exception {
-    if (instanceIds == null || instanceIds.isEmpty()) {
-      return;
-    }
-    EconomyTransaction.write(
-        db,
-        connection -> {
-          for (long instanceId : instanceIds) {
-            EquipmentIdentificationValues.deletePending(connection, owner, instanceId);
-          }
-          return null;
-        });
-  }
-
   public Identification reidentifyBag(
       long owner, int targetTab, int targetSlot, Integer catalystSlot,
       String catalystItemId, long seed) throws Exception {
