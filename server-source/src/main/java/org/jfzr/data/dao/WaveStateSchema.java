@@ -221,6 +221,22 @@ final class WaveStateSchema {
         + "items_summary TEXT NOT NULL DEFAULT '',"
         + "gold_granted INTEGER NOT NULL DEFAULT 0,"
         + "claimed_at INTEGER NOT NULL,"
-        + "PRIMARY KEY (character_id, reward_scope, reward_key))"
+        + "PRIMARY KEY (character_id, reward_scope, reward_key))",
+    "CREATE INDEX IF NOT EXISTS idx_p12_cash_exchange_status_order"
+        + " ON p12_cash_exchange_order (status, order_id)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_cash_exchange_char_status"
+        + " ON p12_cash_exchange_order (character_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_betting_ticket_round_status"
+        + " ON p12_betting_ticket (round_id, status, character_id)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_betting_ticket_char_status"
+        + " ON p12_betting_ticket (character_id, status)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_lucky_numbers_char_round"
+        + " ON p12_lucky_numbers (character_id, round_id)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_trade_escrow_initiator_state"
+        + " ON p12_trade_escrow (initiator_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_trade_escrow_partner_state"
+        + " ON p12_trade_escrow (partner_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_p12_party_roster_leader"
+        + " ON p12_party_roster (leader_id)"
   };
 }
