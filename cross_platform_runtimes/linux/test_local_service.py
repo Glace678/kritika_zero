@@ -9,13 +9,17 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import stat
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 import zipfile
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 import local_service as service
 
 
@@ -213,6 +217,144 @@ class PlanTests(unittest.TestCase):
                     {"start_limit_interval_sec": 3601}):
             with self.assertRaises(ValueError):
                 service.unit(SimpleNamespace(**base, restart_on_failure=True, **bad))
+
+    def test_unit_restart_on_failure_appends_reuse_managed_work_root(self):
+        base = dict(bundle="/distribution", java_home="/jdk", work_root="/local/work",
+                    worldstatus_port=21200, gateway_port=21201, game_port=21202,
+                    jar="/fixture/build/server.jar", jar_sha256="a" * 64,
+                    seed="/fixture/static-only.db", resources="/fixture/Resource")
+        disabled = service.unit(SimpleNamespace(**base, restart_on_failure=False))
+        self.assertNotIn("--reuse-managed-work-root", disabled)
+        enabled = service.unit(SimpleNamespace(**base, restart_on_failure=True))
+        self.assertIn("Restart=on-failure", enabled)
+        self.assertIn(" --reuse-managed-work-root", enabled)
+
+    def test_restart_on_failure_reuses_managed_work_root_across_two_launches(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            parent = Path(scratch).resolve() / "parent"
+            parent.mkdir(mode=0o700)
+            parent.chmod(0o700)
+            work = parent / "work-run"
+            plan_first = (
+                Path("/jdk/bin/java"), Path("/dist"), Path("/artifact/build/server.jar"),
+                work, (21200, 21201, 21202), Path("/fixture/static-only.db"), Path("/fixture/Resource"),
+            )
+            plan_second = (
+                Path("/jdk/bin/java"), Path("/dist"), Path("/artifact/build/server.jar"),
+                work, (21210, 21211, 21212), Path("/fixture/static-only.db"), Path("/fixture/Resource"),
+            )
+            seeded = []
+            exec_calls = []
+
+            def fake_seed(_seed, destination):
+                seeded.append(destination)
+                destination.write_bytes(b"sqlite-payload")
+
+            self.addCleanup(os.chdir, os.getcwd())
+            with mock.patch.object(service, "install_seed", side_effect=fake_seed), \
+                    mock.patch.object(service.os, "execve", side_effect=lambda *a: exec_calls.append(a)):
+                self.assertFalse(service.validate_workspace(work, Path("/dist"), Path("/jdk"), reuse_managed=True))
+                service.launch("serve", plan_first, reuse_managed=True)
+                marker = work / service.MANAGED_MARKER
+                self.assertEqual(stat.S_IMODE(marker.lstat().st_mode), 0o400)
+                self.assertEqual(len(seeded), 1)
+                self.assertEqual(len(exec_calls), 1)
+                with self.assertRaisesRegex(ValueError, "must be new"):
+                    service.validate_workspace(work, Path("/dist"), Path("/jdk"))
+                self.assertTrue(service.validate_workspace(work, Path("/dist"), Path("/jdk"), reuse_managed=True))
+                service.launch("serve", plan_second, reuse_managed=True)
+                self.assertEqual(len(seeded), 1)
+                self.assertEqual(len(exec_calls), 2)
+                refreshed = (work / "local.properties").read_text(encoding="utf-8")
+                self.assertIn("port.game=21212\n", refreshed)
+
+    def test_reuse_managed_rejects_unmanaged_symlink_and_bad_permissions(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch).resolve()
+            parent = base / "parent"
+            parent.mkdir(mode=0o700)
+            parent.chmod(0o700)
+
+            unmanaged = parent / "unmanaged"
+            unmanaged.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ValueError, "marker missing"):
+                service.validate_workspace(unmanaged, Path("/dist"), Path("/jdk"), reuse_managed=True)
+
+            managed = parent / "managed"
+            managed.mkdir(mode=0o700)
+            marker = managed / service.MANAGED_MARKER
+            marker.write_text(service.MARKER_CONTENT, encoding="utf-8")
+            marker.chmod(0o400)
+            self.assertTrue(service.validate_workspace(managed, Path("/dist"), Path("/jdk"), reuse_managed=True))
+
+            managed.chmod(0o777)
+            with self.assertRaisesRegex(ValueError, "private"):
+                service.validate_workspace(managed, Path("/dist"), Path("/jdk"), reuse_managed=True)
+            managed.chmod(0o700)
+
+            work_link = parent / "work-link"
+            work_link.symlink_to(managed)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                service.validate_workspace(work_link, Path("/dist"), Path("/jdk"), reuse_managed=True)
+
+            parent_link = base / "parent-link"
+            parent_link.symlink_to(parent)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                service.validate_workspace(parent_link / "managed", Path("/dist"), Path("/jdk"), reuse_managed=True)
+
+            marker.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                service.validate_workspace(managed, Path("/dist"), Path("/jdk"), reuse_managed=True)
+            marker.write_text("tampered\n", encoding="utf-8")
+            marker.chmod(0o400)
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                service.validate_workspace(managed, Path("/dist"), Path("/jdk"), reuse_managed=True)
+            marker.unlink()
+            outside = base / "outside-marker"
+            outside.write_text(service.MARKER_CONTENT, encoding="utf-8")
+            outside.chmod(0o400)
+            marker.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "marker missing"):
+                service.validate_workspace(managed, Path("/dist"), Path("/jdk"), reuse_managed=True)
+
+    def test_launch_execve_oserror_rolls_back_new_dir_but_preserves_reused_dir(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            parent = Path(scratch).resolve() / "parent"
+            parent.mkdir(mode=0o700)
+            parent.chmod(0o700)
+            new_work = parent / "new-run"
+            new_plan = (
+                Path("/jdk/bin/java"), Path("/dist"), Path("/artifact/build/server.jar"),
+                new_work, (21200, 21201, 21202), Path("/fixture/static-only.db"), Path("/fixture/Resource"),
+            )
+
+            def fake_seed(_seed, destination):
+                destination.write_bytes(b"sqlite-payload")
+
+            with mock.patch.object(service, "install_seed", side_effect=fake_seed), \
+                    mock.patch.object(service.os, "execve", side_effect=OSError("exec failed")):
+                with self.assertRaisesRegex(OSError, "exec failed"):
+                    service.launch("serve", new_plan)
+            self.assertFalse(new_work.exists())
+
+            reused_work = parent / "reused-run"
+            reused_plan = (
+                Path("/jdk/bin/java"), Path("/dist"), Path("/artifact/build/server.jar"),
+                reused_work, (21200, 21201, 21202), Path("/fixture/static-only.db"), Path("/fixture/Resource"),
+            )
+            saved_cwd = os.getcwd()
+            try:
+                with mock.patch.object(service, "install_seed", side_effect=fake_seed), \
+                        mock.patch.object(service.os, "execve", return_value=None):
+                    service.launch("serve", reused_plan, reuse_managed=True)
+            finally:
+                os.chdir(saved_cwd)
+            with mock.patch.object(service.os, "execve", side_effect=OSError("exec failed again")):
+                with self.assertRaisesRegex(OSError, "exec failed again"):
+                    service.launch("serve", reused_plan, reuse_managed=True)
+            self.assertTrue(reused_work.exists())
+            self.assertTrue((reused_work / "state/local.sqlite").is_file())
+            self.assertTrue((reused_work / service.MANAGED_MARKER).is_file())
 
 
 class KritikaCtlTests(unittest.TestCase):

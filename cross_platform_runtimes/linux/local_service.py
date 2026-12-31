@@ -1,7 +1,7 @@
 # 【模块职责】为已锁定的本地 Java 包生成独立的 Linux 启动计划。
 # 【上游入口与下游输出】显式输入 OpenJDK 21、同版包、全新专用目录和三端口，输出预检或启动。
 # 【线程模型与不变量】单进程、仅回环；不接受外部配置、存档、JVM 选项或网络控制接口。
-# 【安全修改指南】不得跳过 Java 预检、导入/播种或复用旧目录；拒绝未知发行文件。
+# 【安全修改指南】不得跳过 Java 预检、导入/播种或默认目录全新校验；受控复用须验标记与权限，拒绝未知发行文件。
 
 import argparse
 import hashlib
@@ -85,6 +85,11 @@ BUNDLE_SHA256 = {
     "resource-minimal/Common/Script/Formula/VerifyHit.lua":
         "b280a2f529ca46d73b93a04b61246940cca56187198d2234fea5ac768b7211b4",
 }
+MANAGED_MARKER = ".kritika-managed-work-root"
+BUNDLE_DIGEST = hashlib.sha256(
+    "".join(f"{name}:{digest}\n" for name, digest in sorted(BUNDLE_SHA256.items())).encode("utf-8")
+).hexdigest()
+MARKER_CONTENT = f"version=1\nbundle_sha256={BUNDLE_DIGEST}\ncatalog_sha256={CATALOG_SHA256}\n"
 
 
 def clean_path(text):
@@ -168,20 +173,43 @@ def reject_game_tree(parent):
             raise ValueError("work location is inside a game or server tree")
 
 
-def validate_workspace(work, bundle, java_home):
+def verify_private_dir(path, label):
+    if path.is_symlink():
+        raise ValueError(f"{label} cannot be a symlink")
+    existing(path)
+    meta = path.lstat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid():
+        raise ValueError(f"{label} must be a user-owned directory")
+    if stat.S_IMODE(meta.st_mode) != 0o700:
+        raise ValueError(f"{label} must be private (0700)")
+    return path
+
+
+def verify_managed_workspace(work):
+    verify_private_dir(work, "managed working directory")
+    marker = work / MANAGED_MARKER
+    if marker.is_symlink() or not marker.exists():
+        raise ValueError("managed workspace marker missing")
+    existing(marker)
+    meta = marker.lstat()
+    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or stat.S_IMODE(meta.st_mode) != 0o400:
+        raise ValueError("managed workspace marker must be a user-owned read-only (0400) file")
+    if marker.read_text(encoding="utf-8") != MARKER_CONTENT:
+        raise ValueError("managed workspace marker digest mismatch")
+
+
+def validate_workspace(work, bundle, java_home, reuse_managed=False):
     if work == bundle or work.is_relative_to(bundle) or bundle.is_relative_to(work):
         raise ValueError("work directory must be independent of the bundle")
     if work == java_home or work.is_relative_to(java_home) or java_home.is_relative_to(work):
         raise ValueError("work directory must be independent of the JDK")
-    if work.exists() or work.is_symlink():
-        raise ValueError("working directory must be new")
-    parent = existing(work.parent)
-    reject_game_tree(parent)
-    metadata = parent.stat()
-    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid():
-        raise ValueError("working parent must be a user-owned directory")
-    if stat.S_IMODE(metadata.st_mode) != 0o700:
-        raise ValueError("working parent must be private (0700)")
+    reusing = work.exists() or work.is_symlink()
+    if reusing:
+        if not reuse_managed:
+            raise ValueError("working directory must be new")
+        verify_managed_workspace(work)
+    reject_game_tree(verify_private_dir(work.parent, "working parent"))
+    return reusing
 
 
 def port_values(values):
@@ -317,7 +345,8 @@ def make_plan(args):
     home = clean_path(args.java_home)
     work = clean_path(args.work_root)
     ports = port_values((args.worldstatus_port, args.gateway_port, args.game_port))
-    validate_workspace(work, root, home)
+    reuse_managed = getattr(args, "reuse_managed_work_root", False)
+    reusing = validate_workspace(work, root, home, reuse_managed=reuse_managed)
     java = verify_jdk(home)
     verify_bundle(root)
     jar = root / SOURCE_JAR
@@ -327,7 +356,8 @@ def make_plan(args):
         raise ValueError("source artifact cannot be placed in the new work directory")
     verify_source_jar(jar, args.jar_sha256)
     seed = read_seed(clean_path(args.seed))
-    staging_capacity(work.parent)
+    if not reusing:
+        staging_capacity(work.parent)
     resources = verify_resources(clean_path(args.resources), work)
     return java, root, jar, work, ports, seed, resources
 
@@ -363,6 +393,8 @@ def unit(args):
     command.extend(("--resources", args.resources))
     if args.jar is not None:
         command.extend(("--jar", args.jar))
+    if getattr(args, "restart_on_failure", False) or getattr(args, "reuse_managed_work_root", False):
+        command.append("--reuse-managed-work-root")
     unit_extra, service_restart = restart_policy(args)
     lines = ("[Unit]", "Description=Isolated loopback Java practice service", *unit_extra, "",
              "[Service]", "Type=exec", *service_restart, "UMask=0077", "KillSignal=SIGTERM",
@@ -384,23 +416,70 @@ def jvm_plan(mode, java, root, jar, work):
     return command, environment
 
 
-def launch(mode, plan):
+def write_properties(work, ports, resources, overwrite=False):
+    config = work / "local.properties"
+    if not overwrite and (config.exists() or config.is_symlink()):
+        raise ValueError("config file already exists")
+    if config.is_symlink() or (config.exists() and not config.is_file()):
+        raise ValueError("managed config cannot be a symlink or directory")
+    temp = work / ".local.properties.tmp"
+    if temp.is_symlink():
+        raise ValueError("managed temp config cannot be a symlink")
+    temp.unlink(missing_ok=True)
+    with temp.open("x", encoding="utf-8") as output:
+        output.write(properties(ports, resources))
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temp, config)
+
+
+def init_work_dir(work, seed, ports, resources):
+    for name in ("state", "home", "tmp", "logs"):
+        (work / name).mkdir(mode=0o700)
+    install_seed(seed, work / "state/local.sqlite")
+    write_properties(work, ports, resources, overwrite=False)
+    marker = work / MANAGED_MARKER
+    with marker.open("x", encoding="utf-8") as output:
+        output.write(MARKER_CONTENT)
+    marker.chmod(0o400)
+
+
+def reuse_work_dir(work, ports, resources):
+    for name in ("state", "home", "tmp", "logs"):
+        folder = work / name
+        if not folder.exists() and not folder.is_symlink():
+            folder.mkdir(mode=0o700)
+        else:
+            verify_private_dir(folder, "managed subdirectory")
+    db_path = work / "state/local.sqlite"
+    if db_path.is_symlink() or not db_path.is_file():
+        raise ValueError("managed database missing or invalid")
+    existing(db_path)
+    write_properties(work, ports, resources, overwrite=True)
+
+
+def launch(mode, plan, reuse_managed=False):
     java, root, jar, work, ports, seed, resources = plan
     os.umask(0o077)
-    work.mkdir(mode=0o700)
+    previous_cwd = os.getcwd()
+    created = not (reuse_managed and (work.exists() or work.is_symlink()))
+    if created:
+        work.mkdir(mode=0o700)
+    else:
+        verify_managed_workspace(work)
     try:
-        for name in ("state", "home", "tmp", "logs"):
-            (work / name).mkdir(mode=0o700)
-        install_seed(seed, work / "state/local.sqlite")
-        config = work / "local.properties"
-        with config.open("x", encoding="utf-8") as output:
-            output.write(properties(ports, resources))
+        if created:
+            init_work_dir(work, seed, ports, resources)
+        else:
+            reuse_work_dir(work, ports, resources)
         command, environment = jvm_plan(mode, java, root, jar, work)
         os.chdir(work)
+        os.execve(java, command, environment)
     except BaseException:
-        shutil.rmtree(work, ignore_errors=True)
+        os.chdir(previous_cwd)
+        if created:
+            shutil.rmtree(work, ignore_errors=True)
         raise
-    os.execve(java, command, environment)
 
 
 def main(argv):
@@ -413,6 +492,7 @@ def main(argv):
     parser.add_argument("--jar")
     parser.add_argument("--jar-sha256", required=True)
     parser.add_argument("--restart-on-failure", action="store_true")
+    parser.add_argument("--reuse-managed-work-root", action="store_true")
     parser.add_argument("--restart-sec", type=int, default=5)
     parser.add_argument("--start-limit-burst", type=int, default=5)
     parser.add_argument("--start-limit-interval-sec", type=int, default=300)
@@ -426,7 +506,7 @@ def main(argv):
         elif args.mode == "check":
             print("Local preflight passed (no Java process or socket started).")
         else:
-            launch(args.mode, plan)
+            launch(args.mode, plan, reuse_managed=args.reuse_managed_work_root)
     except (OSError, ValueError) as error:
         parser.exit(2, f"Local preflight failed: {error}\n")
 
