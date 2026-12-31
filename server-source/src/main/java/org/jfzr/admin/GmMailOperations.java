@@ -449,6 +449,8 @@ final class GmMailOperations {
 
   Map<String, Object> sendMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
+    String rawOwner = args.get("owner");
+    check(rawOwner != null && !rawOwner.isBlank(), "owner");
     long owner = number(args, "owner", 0, Integer.MAX_VALUE); // 0 = all active characters
     final String title = mailField(args, "title", "GM 发放奖励", 80, false);
     final String message = mailField(args, "message", "来自自建服管理员发放", 300, true);
