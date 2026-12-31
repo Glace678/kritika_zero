@@ -321,14 +321,28 @@ public final class LoopG12StageRankingEventRegression {
 
     Map<String, Object> searchBeta = dispatchAndDecode(
         db, s103, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("Beta"));
-    check(asLong(searchBeta, "RankNumber") == 1L && "Beta".equals(searchBeta.get("PlayerId")), "search Beta tie rank=1");
-    check(Boolean.FALSE.equals(searchBeta.get("IsMyRank")), "searching other player IsMyRank=false");
-    List<Map<String, Object>> searchArenaEntries = asRankList(searchBeta, "Top100RankList");
-    check(searchArenaEntries.size() == 4
-        && "Alpha".equals(searchArenaEntries.get(0).get("PlayerId"))
-        && "Beta".equals(searchArenaEntries.get(1).get("PlayerId"))
-        && Boolean.TRUE.equals(searchArenaEntries.get(1).get("IsOvercome")),
-        "0x17F1 Top100RankList contains full matched page");
+    check(asInt(searchBeta, "Result") == 0
+        && asLong(searchBeta, "RankNumber") == 1L
+        && asLong(searchBeta, "OidPlayer") == 102L
+        && "Beta".equals(searchBeta.get("PlayerId"))
+        && asLong(searchBeta, "Level") == 70L
+        && asLong(searchBeta, "AttackPowerForSecond") == 50000L
+        && asLong(searchBeta, "Point") == 9000L
+        && asLong(searchBeta, "ClearSectorCount") == 12L
+        && asLong(searchBeta, "TotalCount") == 4L
+        && Boolean.TRUE.equals(searchBeta.get("IsOvercome"))
+        && asInt(searchBeta, "ClassType") == 2,
+        "0x17F1 S2C 2884 search Beta single Rank fields match");
+    check(!searchBeta.containsKey("Top100RankList")
+        && !searchBeta.containsKey("IsMyRank")
+        && !searchBeta.containsKey("UpdateDateTime"),
+        "0x17F1 S2C 2884 omits Top100RankList, IsMyRank, UpdateDateTime");
+    StageRankingStore.StageRankPage betaSearchPage = StageRankingStore.searchPlayer(
+        dao, StageRankingStore.BOARD_ARENA, 103, "Beta", StageRankingStore.DEFAULT_PAGE_SIZE);
+    check(!betaSearchPage.targetIsSelf() && betaSearchPage.entries().size() == 4
+        && "Alpha".equals(betaSearchPage.entries().get(0).playerName())
+        && "Beta".equals(betaSearchPage.entries().get(1).playerName()),
+        "StageRankingStore.searchPlayer keeps full page and IsMyRank=false");
 
     Map<String, Object> unrankedArena =
         dispatchAndDecode(db, unranked, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
@@ -338,9 +352,13 @@ public final class LoopG12StageRankingEventRegression {
         "unranked player still receives populated Top100RankList");
     Map<String, Object> missingSearch = dispatchAndDecode(
         db, unranked, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr("GhostPlayer"));
-    check(asLong(missingSearch, "RankNumber") == 0L && asInt(missingSearch, "Result") == 1,
+    check(asLong(missingSearch, "RankNumber") == 0L && asInt(missingSearch, "Result") == 1
+        && "".equals(missingSearch.get("PlayerId")),
         "missing player search returns RankNumber=0 Result=1");
-    check(asRankList(missingSearch, "Top100RankList").isEmpty(), "missing search Top100RankList empty");
+    check(!missingSearch.containsKey("Top100RankList")
+        && !missingSearch.containsKey("IsMyRank")
+        && !missingSearch.containsKey("UpdateDateTime"),
+        "0x17F1 S2C 2884 missing search omits list/IsMyRank/UpdateDateTime");
 
     // Monster Wave board (isolated from Arena)
     check(StageRankingStore.recordMonsterWaveClear(dao, 201, "WaveA", 5, 70, 20, 15000, 90000L, 40000L, true), "mw 201");
@@ -360,10 +378,20 @@ public final class LoopG12StageRankingEventRegression {
         "0xC215 MonsterWave Top100RankList decodes WaveB then WaveA");
     Map<String, Object> mwSearch = dispatchAndDecode(
         db, s201, P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK, RoleListBuilder.wstr("WaveB"));
-    check(asLong(mwSearch, "RankNumber") == 1L && "WaveB".equals(mwSearch.get("PlayerId")), "mw search WaveB rank=1");
-    List<Map<String, Object>> mwSearchEntries = asRankList(mwSearch, "Top100RankList");
-    check(mwSearchEntries.size() == 2 && "WaveB".equals(mwSearchEntries.get(0).get("PlayerId")),
-        "0xE252 MonsterWave search Top100RankList populated");
+    check(asInt(mwSearch, "Result") == 0
+        && asLong(mwSearch, "RankNumber") == 1L
+        && asLong(mwSearch, "OidPlayer") == 202L
+        && "WaveB".equals(mwSearch.get("PlayerId"))
+        && asLong(mwSearch, "Level") == 70L
+        && asLong(mwSearch, "AttackPowerForSecond") == 38000L
+        && asLong(mwSearch, "Point") == 15000L
+        && Boolean.TRUE.equals(mwSearch.get("IsOvercome"))
+        && asInt(mwSearch, "ClassType") == 6,
+        "0xE252 S2C 12051 mw search WaveB single Rank fields match");
+    check(!mwSearch.containsKey("Top100RankList")
+        && !mwSearch.containsKey("IsMyRank")
+        && !mwSearch.containsKey("UpdateDateTime"),
+        "0xE252 S2C 12051 omits Top100RankList, IsMyRank, UpdateDateTime");
     Map<String, Object> mwUnranked =
         dispatchAndDecode(db, unranked, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
     check(asLong(mwUnranked, "RankNumber") == 0L, "unranked monster wave returns 0");

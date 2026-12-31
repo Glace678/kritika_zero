@@ -291,11 +291,10 @@ public final class StageRankingHardeningRegression {
         db, caller, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr(mixedCase));
     check(asInt(wireHit, "Result") == 0 && asLong(wireHit, "RankNumber") == target.rank()
         && target.playerName().equals(wireHit.get("PlayerId"))
-        && !wireHit.containsKey("Top100RankList"),
-        "0x17F1 S2C 2884 wire search case-insensitive hit");
-    long arenaTicks = asLong(wireHit, "UpdateDateTime");
-    check(isDotNetTicksRange(arenaTicks),
-        "0x17F1 UpdateDateTime uses .NET 100ns ticks magnitude: " + arenaTicks);
+        && !wireHit.containsKey("Top100RankList")
+        && !wireHit.containsKey("IsMyRank")
+        && !wireHit.containsKey("UpdateDateTime"),
+        "0x17F1 S2C 2884 wire search case-insensitive hit omits list/IsMyRank/UpdateDateTime");
 
     StageRankingStore.StageRankPage miss = StageRankingStore.searchPlayer(
         dao, StageRankingStore.BOARD_ARENA, 10_001, "NoSuchHero_XYZ", 20);
@@ -306,9 +305,17 @@ public final class StageRankingHardeningRegression {
         db, caller, P12CombatStageService.OP_SEARCH_ARENA_RANK,
         RoleListBuilder.wstr("NoSuchHero_XYZ"));
     check(asInt(wireMiss, "Result") == 1 && asLong(wireMiss, "RankNumber") == 0L
-        && asLong(wireMiss, "UpdateDateTime") == 0L
-        && !wireMiss.containsKey("Top100RankList"),
-        "0x17F1 S2C 2884 missing player returns Result=1 RankNumber=0 UpdateDateTime=0");
+        && !wireMiss.containsKey("Top100RankList")
+        && !wireMiss.containsKey("IsMyRank")
+        && !wireMiss.containsKey("UpdateDateTime"),
+        "0x17F1 S2C 2884 missing player returns Result=1 RankNumber=0 without UpdateDateTime");
+
+    Map<String, Object> arenaList = dispatchAndDecode(
+        db, caller, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+    long arenaListTicks = asLong(arenaList, "UpdateDateTime");
+    check(isDotNetTicksRange(arenaListTicks) && Boolean.TRUE.equals(arenaList.get("IsMyRank"))
+        && arenaList.containsKey("Top100RankList"),
+        "0xF27F S2C 53940 list UpdateDateTime uses .NET 100ns ticks magnitude: " + arenaListTicks);
 
     // Monster wave search via 0xE252
     check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK).s2cOpcode() == 12051,
@@ -320,11 +327,18 @@ public final class StageRankingHardeningRegression {
         RoleListBuilder.wstr("wavemaster"));
     check(asInt(waveHit, "Result") == 0 && asLong(waveHit, "RankNumber") == 1L
         && "WaveMaster".equals(waveHit.get("PlayerId"))
-        && !waveHit.containsKey("Top100RankList"),
-        "0xE252 S2C 12051 wire search case-insensitive hit");
-    long waveTicks = asLong(waveHit, "UpdateDateTime");
-    check(isDotNetTicksRange(waveTicks),
-        "0xE252 UpdateDateTime uses .NET 100ns ticks magnitude: " + waveTicks);
+        && !waveHit.containsKey("Top100RankList")
+        && !waveHit.containsKey("IsMyRank")
+        && !waveHit.containsKey("UpdateDateTime"),
+        "0xE252 S2C 12051 wire search case-insensitive hit omits list/IsMyRank/UpdateDateTime");
+
+    Session waveCaller = makeSession(20_001, "WaveMaster");
+    Map<String, Object> waveList = dispatchAndDecode(
+        db, waveCaller, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+    long waveListTicks = asLong(waveList, "UpdateDateTime");
+    check(isDotNetTicksRange(waveListTicks) && Boolean.TRUE.equals(waveList.get("IsMyRank"))
+        && waveList.containsKey("Top100RankList"),
+        "0xC215 S2C 32883 list UpdateDateTime uses .NET 100ns ticks magnitude: " + waveListTicks);
   }
 
   private static void verifyRecordClearBoundsAndClearTimeSemantics(P12WaveStateDao dao) {

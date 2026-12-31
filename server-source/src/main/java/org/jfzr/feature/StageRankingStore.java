@@ -459,6 +459,8 @@ public final class StageRankingStore {
     overrides.put("PageIndex", (long) page.pageIndex());
     overrides.put("PageCount", (long) page.pageCount());
     writeRankEntryFields(overrides, target, page.totalRankCount(), isMonsterWave);
+    overrides.put("UpdateDateTime",
+        target == null ? 0L : RankingPersistenceService.toDateTimeTicks(target.updatedAt()));
     overrides.put("IsMyRank", page.targetIsSelf());
     if (!page.entries().isEmpty()) {
       overrides.put("Top100RankList", encodeRankList(page, isMonsterWave));
@@ -473,8 +475,6 @@ public final class StageRankingStore {
     overrides.put("Level", target == null ? 0L : (long) target.level());
     overrides.put("AttackPowerForSecond", target == null ? 0L : target.dps());
     overrides.put("Point", target == null ? 0L : (long) target.scorePoint());
-    overrides.put("UpdateDateTime",
-        target == null ? 0L : RankingPersistenceService.toDateTimeTicks(target.updatedAt()));
     if (!isMonsterWave) {
       overrides.put("ClearSectorCount", target == null ? 0L : (long) target.clearSectorCount());
       overrides.put("TotalCount", (long) totalRankCount);
