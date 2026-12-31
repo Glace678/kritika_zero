@@ -134,14 +134,16 @@ final class WaveCharacterState {
   static int grantEntitlement(
       P12WaveStateDao storage,
       int characterId, String productKey, int quantityDelta, long expiresAt) {
+    if (quantityDelta <= 0) {
+      throw new IllegalArgumentException("quantityDelta must be positive: " + quantityDelta);
+    }
     long nowMillis = System.currentTimeMillis();
-    int safeDelta = Math.max(1, quantityDelta);
     String upsertSql =
         "INSERT INTO p12_cashshop_entitlement "
             + "(character_id, product_key, quantity, expires_at, updated_at) "
             + "VALUES (?, ?, ?, ?, ?) "
             + "ON CONFLICT(character_id, product_key) DO UPDATE SET "
-            + "quantity = quantity + excluded.quantity, "
+            + "quantity = MIN(2147483647, MAX(0, quantity) + excluded.quantity), "
             + "expires_at = MAX(expires_at, excluded.expires_at), "
             + "updated_at = excluded.updated_at RETURNING quantity";
     return storage.runWrite(
@@ -150,7 +152,7 @@ final class WaveCharacterState {
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
             statement.setString(2, productKey);
-            statement.setInt(3, safeDelta);
+            statement.setInt(3, quantityDelta);
             statement.setLong(4, Math.max(0L, expiresAt));
             statement.setLong(5, nowMillis);
             return updatedCount(statement);
@@ -163,7 +165,7 @@ final class WaveCharacterState {
       if (!changed.next()) {
         throw new SQLException("state change did not return its new count");
       }
-      return changed.getInt(1);
+      return Math.toIntExact(changed.getLong(1));
     }
   }
 
@@ -196,6 +198,9 @@ final class WaveCharacterState {
   static int incrementProgressionLevel(
       P12WaveStateDao storage,
       int characterId, String stateKey, String stateValue, int delta) {
+    if (delta < 0) {
+      throw new IllegalArgumentException("delta must not be negative: " + delta);
+    }
     long nowMillis = System.currentTimeMillis();
     String safeValue = stateValue == null ? "" : stateValue;
     String upsertSql =
@@ -204,7 +209,7 @@ final class WaveCharacterState {
             + "VALUES (?, ?, ?, ?, ?) "
             + "ON CONFLICT(character_id, state_key) DO UPDATE SET "
             + "state_value = excluded.state_value, "
-            + "level_value = level_value + excluded.level_value, "
+            + "level_value = MIN(2147483647, MAX(0, level_value) + excluded.level_value), "
             + "updated_at = excluded.updated_at RETURNING level_value";
     return storage.runWrite(
         true,
@@ -272,12 +277,15 @@ final class WaveCharacterState {
   static int incrementEventProgress(
       P12WaveStateDao storage,
       int characterId, String eventKey, int delta) {
+    if (delta < 0) {
+      throw new IllegalArgumentException("delta must not be negative: " + delta);
+    }
     long nowMillis = System.currentTimeMillis();
     String upsertSql =
         "INSERT INTO p12_event_progress (character_id, event_key, progress_value, updated_at) "
             + "VALUES (?, ?, ?, ?) "
             + "ON CONFLICT(character_id, event_key) DO UPDATE SET "
-            + "progress_value = progress_value + excluded.progress_value, "
+            + "progress_value = MIN(2147483647, MAX(0, progress_value) + excluded.progress_value), "
             + "updated_at = excluded.updated_at RETURNING progress_value";
     return storage.runWrite(
         true,
