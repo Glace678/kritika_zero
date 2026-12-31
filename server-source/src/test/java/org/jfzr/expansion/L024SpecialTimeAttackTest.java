@@ -14,6 +14,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -30,9 +32,14 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate.AppliedBuff;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate.BuffPolicy;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackCodec;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackCodec.ChangeEvent;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator.EvaluationResult;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackConditionEvaluator.MissionEvent;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackService;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackService.ClaimOutcome;
+import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.Status;
 import org.jfzr.expansion.l024.L024SpecialTimeAttackStore.TimeAttackRow;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -511,6 +518,179 @@ public final class L024SpecialTimeAttackTest {
     }
   }
 
+  private static void verifyRewardPushAndFiveTierRotation(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("l024-reward-rotation.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, 10, 6001, 6002, 6003);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Map<String, Rule> rules = new LinkedHashMap<>();
+      rules.put("ROT_1", new Rule("ROT_1", "R1", "D1", "G1", List.of("ROT_2"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 1, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 1))));
+      rules.put("ROT_2", new Rule("ROT_2", "R2", "D2", "G1", List.of("ROT_3"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 2, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 1))));
+      rules.put("ROT_3", new Rule("ROT_3", "R3", "D3", "G1", List.of("ROT_4"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 3, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 1))));
+      rules.put("ROT_4", new Rule("ROT_4", "R4", "D4", "G1", List.of("ROT_5"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 4, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 1))));
+      rules.put("ROT_5", new Rule("ROT_5", "R5", "D5", "G1", List.of("ROT_6"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 5, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 1))));
+      rules.put("ROT_6", new Rule("ROT_6", "R6", "D6", "G1", List.of(),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 6, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 1))));
+      rules.put("CYC_A", new Rule("CYC_A", "CA", "DA", "GC", List.of("CYC_B"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 1, 1, 70),
+          List.of(), List.of(new Award(ITEM_POTION, 1))));
+      rules.put("CYC_B", new Rule("CYC_B", "CB", "DB", "GC", List.of("CYC_A"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 2, 1, 70),
+          List.of(), List.of(new Award(ITEM_POTION, 1))));
+      rules.put("FULL_1", new Rule("FULL_1", "F1", "DF", "GF", List.of("ROT_2"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 1, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 20))));
+
+      List<Packet> pushed = new ArrayList<>();
+      L024SpecialTimeAttackService service =
+          new L024SpecialTimeAttackService(rules, null, (cid, pkt) -> pushed.add(pkt), cid -> 50);
+      long t0 = ZonedDateTime.of(2026, 12, 30, 10, 0, 0, 0, ZoneId.of("Asia/Shanghai"))
+          .toInstant().toEpochMilli();
+
+      // 5-tier rotation chain: ROT_1 -> ... -> ROT_5 (stops before ROT_6)
+      service.activateMission(dao, 6001, 50, "ROT_1", t0);
+      String[] chain = {"ROT_1", "ROT_2", "ROT_3", "ROT_4", "ROT_5"};
+      for (int i = 0; i < chain.length; i++) {
+        long stepNow = t0 + (i + 1) * 10_000L;
+        service.recordMissionEvent(dao, 6001, chain[i], MissionEvent.enhance(50, stepNow));
+        pushed.clear();
+        ClaimOutcome out = service.claimLatestReward(dao, 6001, stepNow + 1_000L);
+        check(out.succeeded() && decodeReplyResult(out.replyPacket()) == 0, chain[i] + " claim ok");
+        if (i < chain.length - 1) {
+          check(pushed.size() == 2, chain[i] + " emits CHANGE_REWARD + CHANGE_START");
+          ChangeEvent e0 = L024SpecialTimeAttackCodec.decodeOnChange(pushed.get(0));
+          ChangeEvent e1 = L024SpecialTimeAttackCodec.decodeOnChange(pushed.get(1));
+          check(e0.changeType() == L024SpecialTimeAttackCodec.CHANGE_REWARD && e0.reward(),
+              chain[i] + " first push CHANGE_REWARD");
+          check(e1.changeType() == L024SpecialTimeAttackCodec.CHANGE_START
+              && chain[i + 1].equals(e1.timeAttackId()),
+              chain[i] + " rotates to " + chain[i + 1]);
+        } else {
+          check(pushed.size() == 1, "tier 5 emits only CHANGE_REWARD without tier 6");
+          check(service.loadRow(dao, 6001, "ROT_6") == null, "tier 6 never activated");
+        }
+      }
+
+      // Cycle protection: CYC_A -> CYC_B -> stops
+      service.activateMission(dao, 6002, 50, "CYC_A", t0);
+      service.recordMissionEvent(dao, 6002, "CYC_A", MissionEvent.enhance(50, t0 + 1_000L));
+      pushed.clear();
+      check(service.claimLatestReward(dao, 6002, t0 + 2_000L).succeeded(), "CYC_A claim ok");
+      check(pushed.size() == 2 && "CYC_B".equals(L024SpecialTimeAttackCodec.decodeOnChange(pushed.get(1)).timeAttackId()),
+          "CYC_A rotates to CYC_B");
+      service.recordMissionEvent(dao, 6002, "CYC_B", MissionEvent.enhance(50, t0 + 3_000L));
+      pushed.clear();
+      check(service.claimLatestReward(dao, 6002, t0 + 4_000L).succeeded(), "CYC_B claim ok");
+      check(pushed.size() == 1, "cycle guard prevents CYC_B -> CYC_A loop");
+
+      // Inventory full rollback: zero pushes, zero rotation, row unchanged
+      service.activateMission(dao, 6003, 50, "FULL_1", t0);
+      service.recordMissionEvent(dao, 6003, "FULL_1", MissionEvent.enhance(50, t0 + 1_000L));
+      pushed.clear();
+      ClaimOutcome fullOut = service.claimLatestReward(dao, 6003, t0 + 2_000L);
+      check(!fullOut.succeeded() && pushed.isEmpty(), "inventory full emits 0 0x2EB7 pushes");
+      check(!service.loadRow(dao, 6003, "FULL_1").isReward(), "inventory full keeps row unrewarded");
+      check(service.loadRow(dao, 6003, "ROT_2") == null, "inventory full does not rotate to ROT_2");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyExpireAuthoritativeClockAndRotation(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("l024-expire-clock.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, 99, 7001);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Map<String, Rule> rules = new LinkedHashMap<>();
+      rules.put("EXP_1", new Rule("EXP_1", "E1", "D1", "GE", List.of("EXP_2"),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 1, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 1))));
+      rules.put("EXP_2", new Rule("EXP_2", "E2", "D2", "GE", List.of(),
+          new Condition(Mission.ENHANCE, List.of(), List.of(), 0, 1, 2, 1, 70),
+          List.of(), List.of(new Award(ITEM_STONE, 1))));
+
+      List<Packet> pushed = new ArrayList<>();
+      L024SpecialTimeAttackService service =
+          new L024SpecialTimeAttackService(rules, null, (cid, pkt) -> pushed.add(pkt), cid -> 50);
+      long t0 = ZonedDateTime.of(2026, 12, 30, 10, 0, 0, 0, ZoneId.of("Asia/Shanghai"))
+          .toInstant().toEpochMilli();
+      long endMs = t0 + TimeUnit.HOURS.toMillis(1);
+      service.activateMission(dao, 7001, 50, "EXP_1", t0);
+
+      // Premature 0xE2DB at endMs - 1 rejected by authoritative clock
+      boolean premature = service.expireLatestMission(dao, 7001, endMs - 1L);
+      check(!premature && pushed.isEmpty(), "premature 0xE2DB rejected with 0 pushes");
+      TimeAttackRow stillActive = service.loadRow(dao, 7001, "EXP_1");
+      check(!stillActive.isExpired() && stillActive.status() == Status.ACTIVE, "EXP_1 stays ACTIVE");
+
+      // Authoritative 0xE2DB at endMs expires EXP_1 and rotates to EXP_2
+      boolean expired = service.expireLatestMission(dao, 7001, endMs);
+      check(expired && pushed.size() == 2, "0xE2DB at endMs expires and rotates");
+      check(L024SpecialTimeAttackCodec.decodeOnChange(pushed.get(0)).changeType()
+          == L024SpecialTimeAttackCodec.CHANGE_EXPIRE, "first push is CHANGE_EXPIRE");
+      ChangeEvent started = L024SpecialTimeAttackCodec.decodeOnChange(pushed.get(1));
+      check(started.changeType() == L024SpecialTimeAttackCodec.CHANGE_START
+          && "EXP_2".equals(started.timeAttackId()), "second push starts EXP_2");
+
+      // Cross-day 0xE2DB after 06:00 CST triggers daily reset
+      pushed.clear();
+      long nextDayMs = ZonedDateTime.of(2026, 12, 31, 6, 0, 1, 0, ZoneId.of("Asia/Shanghai"))
+          .toInstant().toEpochMilli();
+      boolean reset = service.expireLatestMission(dao, 7001, nextDayMs);
+      check(reset && pushed.size() == 1, "cross-day 0xE2DB triggers daily reset");
+      ChangeEvent resetEvt = L024SpecialTimeAttackCodec.decodeOnChange(pushed.get(0));
+      check(resetEvt.changeType() == L024SpecialTimeAttackCodec.CHANGE_DAILY_RESET
+          && "EXP_1".equals(resetEvt.timeAttackId()), "daily reset restores root EXP_1");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void verifyConditionEvaluatorBoundaryAlignment() {
+    long t0 = 1_700_000_000_000L;
+    long endMs = t0 + TimeUnit.HOURS.toMillis(1);
+
+    // 1. START_STAGE / CLEAR_STAGE with empty stages AND empty tabs must be rejected
+    Rule emptyStageRule = new Rule(
+        "TA_EMPTY_STAGE", "Empty", "No filter", "G", List.of(),
+        new Condition(Mission.START_STAGE, List.of(), List.of(), 0, 1, 1, 1, 70),
+        List.of(), List.of());
+    EvaluationResult startRes = L024SpecialTimeAttackConditionEvaluator.evaluate(
+        emptyStageRule, 0, t0, endMs, MissionEvent.startStage(50, "STG_01", "NORMAL", t0 + 1_000L));
+    check(!startRes.matched() && !startRes.completed() && !startRes.rejectReason().isEmpty(),
+        "START_STAGE with empty stages and tabs rejected");
+
+    Rule emptyClearRule = new Rule(
+        "TA_EMPTY_CLEAR", "Empty", "No filter", "G", List.of(),
+        new Condition(Mission.CLEAR_STAGE, List.of(), List.of(), 0, 1, 1, 1, 70),
+        List.of(), List.of());
+    EvaluationResult clearRes = L024SpecialTimeAttackConditionEvaluator.evaluate(
+        emptyClearRule, 0, t0, endMs, MissionEvent.clearStage(50, "STG_01", "NORMAL", 5, t0 + 1_000L));
+    check(!clearRes.matched() && !clearRes.completed() && !clearRes.rejectReason().isEmpty(),
+        "CLEAR_STAGE with empty stages and tabs rejected");
+
+    // 2. FATIGUE with spentFatigue == 0 must be rejected
+    Rule zeroFatigueRule = new Rule(
+        "TA_ZERO_FATIGUE", "ZeroFatigue", "Threshold 0", "G", List.of(),
+        new Condition(Mission.FATIGUE, List.of(), List.of(), 0, 1, 1, 1, 70),
+        List.of(), List.of());
+    EvaluationResult fatRes = L024SpecialTimeAttackConditionEvaluator.evaluate(
+        zeroFatigueRule, 0, t0, endMs, MissionEvent.fatigue(50, 10, t0 + 1_000L));
+    check(!fatRes.matched() && !fatRes.completed() && !fatRes.rejectReason().isEmpty(),
+        "FATIGUE with spentFatigue=0 rejected");
+  }
+
   private static void deleteDbFiles(Path dbPath) throws Exception {
     Files.deleteIfExists(dbPath);
     Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -525,6 +705,9 @@ public final class L024SpecialTimeAttackTest {
       verifyExpirationBoundaries(tempDir);
       verifyConcurrentEightThreadClaim(tempDir);
       verifyBuffGuardrailAndRollback(tempDir);
+      verifyRewardPushAndFiveTierRotation(tempDir);
+      verifyExpireAuthoritativeClockAndRotation(tempDir);
+      verifyConditionEvaluatorBoundaryAlignment();
       System.out.println("{\"l024SpecialTimeAttackAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(tempDir);

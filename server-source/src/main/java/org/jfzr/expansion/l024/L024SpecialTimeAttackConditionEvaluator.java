@@ -150,6 +150,10 @@ public final class L024SpecialTimeAttackConditionEvaluator {
 
   private static EvaluationResult evaluateStageMission(
       Condition condition, int currentSpentFatigue, MissionEvent event) {
+    if (condition.stages().isEmpty() && condition.tabs().isEmpty()) {
+      return EvaluationResult.rejected(
+          currentSpentFatigue, "stage and tab filters cannot both be empty");
+    }
     if (event.stageId().isEmpty()) {
       return EvaluationResult.rejected(currentSpentFatigue, "missing stage id");
     }
@@ -166,12 +170,15 @@ public final class L024SpecialTimeAttackConditionEvaluator {
 
   private static EvaluationResult evaluateFatigueMission(
       Condition condition, int currentSpentFatigue, MissionEvent event) {
+    if (condition.spentFatigue() <= 0) {
+      return EvaluationResult.rejected(
+          currentSpentFatigue, "fatigue condition threshold must be positive");
+    }
     if (event.fatigueDelta() <= 0) {
       return EvaluationResult.rejected(currentSpentFatigue, "fatigue delta must be positive");
     }
     int nextFatigue = saturatingAdd(currentSpentFatigue, event.fatigueDelta());
-    int requiredFatigue = Math.max(1, condition.spentFatigue());
-    return EvaluationResult.accepted(nextFatigue, nextFatigue >= requiredFatigue);
+    return EvaluationResult.accepted(nextFatigue, nextFatigue >= condition.spentFatigue());
   }
 
   private static EvaluationResult evaluateActivityMission(

@@ -1,99 +1,120 @@
-/* 【模块职责】管理独占表 l024_special_time_attack_state 的幂等建表、进度读写、条件 CAS 领奖与过期清算。
- * 【上游入口与下游输出】供 L024SpecialTimeAttackService 在单事务内调用；不触碰存量 P12PreventLeavingTimeAttackStore。
- * 【线程模型与不变量】ensureSchemaCommitted 在业务事务外按 Database 幂等建表；领奖更新严格执行 CAS 防并发双领。
- * 【安全修改指南（供人类与轻量 AI 阅读）】修改列定义或 CAS 条件后运行 L024SpecialTimeAttackTest 并发与过期用例。
+/* 【模块职责】统一管理独占表 l024_special_time_attack_state 的建表、事务 CAS 读写与角色状态快照缓存。
+ * 【上游入口与下游输出】供 L024SpecialTimeAttackService、L024TimeAttackExpiryScheduler 与 L024RoleMissionSnapshotBuilder 共用。
+ * 【线程模型与不变量】单一复合主键 (character_id, time_attack_id)；SQLite 模式以数据库为唯一事实源，领奖严格 CAS 防双领。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更列定义或查询排序后运行 L024SpecialTimeAttackTest 与 L024TimeAttackLifecycleTest。
  */
 
 package org.jfzr.expansion.l024;
+
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.CLAIM_REWARD_CAS_SQL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.DELETE_BY_CHAR_SQL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.INSERT_ROW_SQL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.MARK_EXPIRED_SQL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.SCHEMA_DDL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.SELECT_LATEST_SQL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.SELECT_ROW_SQL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.UPDATE_PROGRESS_SQL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.UPSERT_RECORD_SQL;
+import static org.jfzr.expansion.l024.L024SpecialTimeAttackSql.mapRow;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.UnaryOperator;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
-import org.jfzr.economy.TradeModels;
 import org.jfzr.social.community.SocialBody;
 
-/** Exclusive SQLite persistence store for {@code l024_special_time_attack_state}. */
+/** Unified single-table SQLite & in-memory store for {@code l024_special_time_attack_state}. */
 public final class L024SpecialTimeAttackStore {
 
-  /** Persisted row snapshot from {@code l024_special_time_attack_state}. */
+  /** Lifecycle status for a character's special time attack slot. */
+  public enum Status {
+    IDLE,
+    ACTIVE,
+    COMPLETED,
+    REWARDED,
+    EXPIRED
+  }
+
+  /** Immutable lifecycle snapshot consumed by expiry scheduler and login snapshot builder. */
+  public record MissionRecord(
+      int characterId,
+      String businessDayCst,
+      String timeAttackId,
+      int spentFatigue,
+      boolean complete,
+      boolean rewarded,
+      Status status,
+      long startedAtMs,
+      long endTimeMs,
+      long completedTimeMs,
+      int tierDepth,
+      List<String> visitedRuleIds) {
+    public MissionRecord {
+      if (characterId <= 0) {
+        throw new IllegalArgumentException("characterId must be positive: " + characterId);
+      }
+      Objects.requireNonNull(businessDayCst, "businessDayCst must not be null");
+      Objects.requireNonNull(timeAttackId, "timeAttackId must not be null");
+      Objects.requireNonNull(status, "status must not be null");
+      if (spentFatigue < 0) {
+        throw new IllegalArgumentException("spentFatigue must be non-negative: " + spentFatigue);
+      }
+      if (tierDepth < 0) {
+        throw new IllegalArgumentException("tierDepth must be non-negative: " + tierDepth);
+      }
+      visitedRuleIds = visitedRuleIds == null ? List.of() : List.copyOf(visitedRuleIds);
+    }
+  }
+
+  /** Persisted row snapshot from {@code l024_special_time_attack_state} including CAS version. */
   public record TimeAttackRow(
       int characterId,
+      String businessDayCst,
       String timeAttackId,
       int spentFatigue,
       boolean isComplete,
       boolean isReward,
+      Status status,
       long startedTimeMs,
       long endTimeMs,
       long completedTimeMs,
-      int tierIndex,
+      int tierDepth,
+      List<String> visitedRuleIds,
       long version,
-      boolean isExpired) {}
+      boolean isExpired) {
+    public TimeAttackRow {
+      businessDayCst = businessDayCst == null ? "" : businessDayCst;
+      timeAttackId = timeAttackId == null ? "" : timeAttackId;
+      status = status == null ? Status.ACTIVE : status;
+      visitedRuleIds = visitedRuleIds == null ? List.of() : List.copyOf(visitedRuleIds);
+    }
 
-  private static final String SCHEMA_DDL = """
-      CREATE TABLE IF NOT EXISTS l024_special_time_attack_state (
-        character_id INTEGER NOT NULL,
-        time_attack_id TEXT NOT NULL,
-        spent_fatigue INTEGER NOT NULL DEFAULT 0,
-        is_complete INTEGER NOT NULL DEFAULT 0 CHECK(is_complete IN (0, 1)),
-        is_reward INTEGER NOT NULL DEFAULT 0 CHECK(is_reward IN (0, 1)),
-        started_time_ms INTEGER NOT NULL DEFAULT 0,
-        end_time_ms INTEGER NOT NULL DEFAULT 0,
-        completed_time_ms INTEGER NOT NULL DEFAULT 0,
-        tier_index INTEGER NOT NULL DEFAULT 1,
-        version INTEGER NOT NULL DEFAULT 0,
-        is_expired INTEGER NOT NULL DEFAULT 0 CHECK(is_expired IN (0, 1)),
-        PRIMARY KEY (character_id, time_attack_id))
-      """;
-
-  private static final String SELECT_ROW_SQL = """
-      SELECT character_id, time_attack_id, spent_fatigue, is_complete, is_reward,
-             started_time_ms, end_time_ms, completed_time_ms, tier_index, version, is_expired
-      FROM l024_special_time_attack_state
-      WHERE character_id = ? AND time_attack_id = ?
-      """;
-
-  private static final String SELECT_LATEST_SQL = """
-      SELECT character_id, time_attack_id, spent_fatigue, is_complete, is_reward,
-             started_time_ms, end_time_ms, completed_time_ms, tier_index, version, is_expired
-      FROM l024_special_time_attack_state
-      WHERE character_id = ?
-      ORDER BY is_reward ASC, is_expired ASC, tier_index DESC, started_time_ms DESC
-      LIMIT 1
-      """;
-
-  private static final String INSERT_ROW_SQL = """
-      INSERT INTO l024_special_time_attack_state (
-        character_id, time_attack_id, spent_fatigue, is_complete, is_reward,
-        started_time_ms, end_time_ms, completed_time_ms, tier_index, version, is_expired)
-      VALUES (?, ?, 0, 0, 0, ?, ?, 0, ?, 0, 0)
-      """;
-
-  private static final String UPDATE_PROGRESS_SQL = """
-      UPDATE l024_special_time_attack_state
-      SET spent_fatigue = ?, is_complete = ?, completed_time_ms = ?, version = version + 1
-      WHERE character_id = ? AND time_attack_id = ?
-        AND is_reward = 0 AND is_expired = 0 AND version = ?
-      """;
-
-  private static final String CLAIM_REWARD_CAS_SQL = """
-      UPDATE l024_special_time_attack_state
-      SET is_reward = 1, version = version + 1
-      WHERE character_id = ? AND time_attack_id = ?
-        AND is_complete = 1 AND is_reward = 0 AND is_expired = 0
-        AND end_time_ms > ? AND version = ?
-      """;
-
-  private static final String MARK_EXPIRED_SQL = """
-      UPDATE l024_special_time_attack_state
-      SET is_expired = 1, version = version + 1
-      WHERE character_id = ? AND time_attack_id = ?
-        AND is_reward = 0 AND is_expired = 0 AND version = ?
-      """;
+    public MissionRecord toMissionRecord() {
+      return new MissionRecord(
+          characterId,
+          businessDayCst,
+          timeAttackId,
+          spentFatigue,
+          isComplete,
+          isReward,
+          status,
+          startedTimeMs,
+          endTimeMs,
+          completedTimeMs,
+          tierDepth,
+          visitedRuleIds);
+    }
+  }
 
   private static final WeakHashMap<Database, SchemaGate> SCHEMA_GATES = new WeakHashMap<>();
 
@@ -118,9 +139,47 @@ public final class L024SpecialTimeAttackStore {
         committed = true;
       }
     }
+
+    void ensure(Database database) {
+      if (committed) {
+        return;
+      }
+      synchronized (this) {
+        if (committed) {
+          return;
+        }
+        try (Connection connection = database.open()) {
+          ensureSchema(connection);
+          L024ExplorationBuffGate.ensureSchema(connection);
+        } catch (SQLException failure) {
+          throw new IllegalStateException(
+              "Failed to initialize l024_special_time_attack_state", failure);
+        }
+        committed = true;
+      }
+    }
   }
 
-  private L024SpecialTimeAttackStore() {}
+  private final ConcurrentHashMap<Integer, MissionRecord> cache = new ConcurrentHashMap<>();
+  private final Database database;
+
+  private L024SpecialTimeAttackStore(Database database) {
+    this.database = database;
+    if (database != null) {
+      ensureSchemaCommitted(database);
+    }
+  }
+
+  /** Creates a pure in-memory store suitable for unit tests. */
+  public static L024SpecialTimeAttackStore inMemory() {
+    return new L024SpecialTimeAttackStore(null);
+  }
+
+  /** Creates a store backed by the unified SQLite table in the given Database. */
+  public static L024SpecialTimeAttackStore sqlite(Database database) {
+    Objects.requireNonNull(database, "database must not be null");
+    return new L024SpecialTimeAttackStore(database);
+  }
 
   public static void ensureSchema(Connection connection) throws SQLException {
     try (Statement statement = connection.createStatement()) {
@@ -130,11 +189,18 @@ public final class L024SpecialTimeAttackStore {
 
   public static void ensureSchemaCommitted(P12WaveStateDao stateDao) {
     SocialBody.require(stateDao != null && stateDao.database() != null, "missing state dao");
-    SchemaGate gate;
+    schemaGateFor(stateDao.database()).ensure(stateDao);
+  }
+
+  public static void ensureSchemaCommitted(Database database) {
+    Objects.requireNonNull(database, "database must not be null");
+    schemaGateFor(database).ensure(database);
+  }
+
+  private static SchemaGate schemaGateFor(Database database) {
     synchronized (SCHEMA_GATES) {
-      gate = SCHEMA_GATES.computeIfAbsent(stateDao.database(), ignored -> new SchemaGate());
+      return SCHEMA_GATES.computeIfAbsent(database, ignored -> new SchemaGate());
     }
-    gate.ensure(stateDao);
   }
 
   public static TimeAttackRow selectRow(
@@ -161,23 +227,48 @@ public final class L024SpecialTimeAttackStore {
   public static TimeAttackRow insertMission(
       Connection connection,
       int characterId,
+      String businessDayCst,
       String timeAttackId,
       long startedTimeMs,
       long endTimeMs,
-      int tierIndex)
+      int tierDepth,
+      List<String> visitedRuleIds)
       throws SQLException {
+    List<String> safeVisited = visitedRuleIds == null ? List.of(timeAttackId) : List.copyOf(visitedRuleIds);
     try (PreparedStatement statement = connection.prepareStatement(INSERT_ROW_SQL)) {
       statement.setInt(1, characterId);
-      statement.setString(2, timeAttackId);
-      statement.setLong(3, startedTimeMs);
-      statement.setLong(4, endTimeMs);
-      statement.setInt(5, tierIndex);
+      statement.setString(2, businessDayCst);
+      statement.setString(3, timeAttackId);
+      statement.setLong(4, startedTimeMs);
+      statement.setLong(5, endTimeMs);
+      statement.setInt(6, tierDepth);
+      statement.setString(7, String.join(",", safeVisited));
       if (statement.executeUpdate() != 1) {
         throw new SQLException("Failed to insert l024_special_time_attack_state row");
       }
     }
     return new TimeAttackRow(
-        characterId, timeAttackId, 0, false, false, startedTimeMs, endTimeMs, 0L, tierIndex, 0L, false);
+        characterId, businessDayCst, timeAttackId, 0, false, false, Status.ACTIVE,
+        startedTimeMs, endTimeMs, 0L, tierDepth, safeVisited, 0L, false);
+  }
+
+  public static void upsertMission(Connection connection, MissionRecord record) throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement(UPSERT_RECORD_SQL)) {
+      ps.setInt(1, record.characterId());
+      ps.setString(2, record.businessDayCst());
+      ps.setString(3, record.timeAttackId());
+      ps.setInt(4, record.spentFatigue());
+      ps.setInt(5, record.complete() ? 1 : 0);
+      ps.setInt(6, record.rewarded() ? 1 : 0);
+      ps.setString(7, record.status().name());
+      ps.setLong(8, record.startedAtMs());
+      ps.setLong(9, record.endTimeMs());
+      ps.setLong(10, record.completedTimeMs());
+      ps.setInt(11, record.tierDepth());
+      ps.setString(12, String.join(",", record.visitedRuleIds()));
+      ps.setInt(13, record.status() == Status.EXPIRED ? 1 : 0);
+      ps.executeUpdate();
+    }
   }
 
   public static boolean updateProgressCas(
@@ -192,10 +283,11 @@ public final class L024SpecialTimeAttackStore {
     try (PreparedStatement statement = connection.prepareStatement(UPDATE_PROGRESS_SQL)) {
       statement.setInt(1, spentFatigue);
       statement.setInt(2, isComplete ? 1 : 0);
-      statement.setLong(3, completedTimeMs);
-      statement.setInt(4, characterId);
-      statement.setString(5, timeAttackId);
-      statement.setLong(6, expectedVersion);
+      statement.setString(3, isComplete ? Status.COMPLETED.name() : Status.ACTIVE.name());
+      statement.setLong(4, completedTimeMs);
+      statement.setInt(5, characterId);
+      statement.setString(6, timeAttackId);
+      statement.setLong(7, expectedVersion);
       return statement.executeUpdate() == 1;
     }
   }
@@ -230,41 +322,109 @@ public final class L024SpecialTimeAttackStore {
   }
 
   static boolean canGrantStockItem(Connection connection, String itemId) throws SQLException {
-    if (itemId == null || itemId.isBlank()) {
-      return false;
+    return L024SpecialTimeAttackSql.canGrantStockItem(connection, itemId);
+  }
+
+  /** Finds a character's latest mission record, reading directly from SQLite when backed. */
+  public Optional<MissionRecord> find(int characterId) {
+    requireCharacterId(characterId);
+    if (database == null) {
+      return Optional.ofNullable(cache.get(characterId));
     }
-    if (!TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "character_inventory_expansion")
-        || !TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "inventory_tab_map")) {
-      return false;
+    MissionRecord loaded = loadLatestFromDb(characterId);
+    if (loaded == null) {
+      cache.remove(characterId);
+      return Optional.empty();
     }
-    String sql = """
-        SELECT 1 FROM ItemInfo i
-        JOIN inventory_tab_map m ON m.code = i.InventoryTab AND m.code <> 'PENDING'
-        WHERE i.Id = ? LIMIT 1
-        """;
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setString(1, itemId);
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next();
-      }
+    cache.put(characterId, loaded);
+    return Optional.of(loaded);
+  }
+
+  /** Returns a point-in-time snapshot of all cached records. */
+  public List<MissionRecord> listCached() {
+    return new ArrayList<>(cache.values());
+  }
+
+  /** Persists and caches the given mission record. */
+  public void save(MissionRecord record) {
+    Objects.requireNonNull(record, "record must not be null");
+    cache.compute(
+        record.characterId(),
+        (ignored, previous) -> {
+          persistIfBacked(record);
+          return record;
+        });
+  }
+
+  /** Atomically computes and persists a character's next state under per-key lock. */
+  public MissionRecord updateAtomically(int characterId, UnaryOperator<MissionRecord> updater) {
+    requireCharacterId(characterId);
+    Objects.requireNonNull(updater, "updater must not be null");
+    return cache.compute(
+        characterId,
+        (key, existing) -> {
+          MissionRecord current = database != null ? loadLatestFromDb(key) : existing;
+          MissionRecord updated = updater.apply(current);
+          if (updated != null && !updated.equals(current)) {
+            persistIfBacked(updated);
+          }
+          return updated;
+        });
+  }
+
+  /** Removes a character's records from cache and SQLite backing store. */
+  public void remove(int characterId) {
+    requireCharacterId(characterId);
+    cache.compute(
+        characterId,
+        (key, existing) -> {
+          deleteFromDbIfBacked(key);
+          return null;
+        });
+  }
+
+  private MissionRecord loadLatestFromDb(int characterId) {
+    if (database == null) {
+      return null;
+    }
+    try (Connection conn = database.open()) {
+      TimeAttackRow row = selectLatestForCharacter(conn, characterId);
+      return row == null ? null : row.toMissionRecord();
+    } catch (SQLException failure) {
+      throw new IllegalStateException(
+          "Failed to load l024 mission record for character " + characterId, failure);
     }
   }
 
-  private static TimeAttackRow mapRow(ResultSet rows) throws SQLException {
-    return new TimeAttackRow(
-        rows.getInt(1),
-        rows.getString(2),
-        rows.getInt(3),
-        rows.getInt(4) == 1,
-        rows.getInt(5) == 1,
-        rows.getLong(6),
-        rows.getLong(7),
-        rows.getLong(8),
-        rows.getInt(9),
-        rows.getLong(10),
-        rows.getInt(11) == 1);
+  private void persistIfBacked(MissionRecord record) {
+    if (database == null) {
+      return;
+    }
+    try (Connection conn = database.open()) {
+      upsertMission(conn, record);
+    } catch (SQLException failure) {
+      throw new IllegalStateException(
+          "Failed to save l024 mission record for character " + record.characterId(), failure);
+    }
+  }
+
+  private void deleteFromDbIfBacked(int characterId) {
+    if (database == null) {
+      return;
+    }
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(DELETE_BY_CHAR_SQL)) {
+      ps.setInt(1, characterId);
+      ps.executeUpdate();
+    } catch (SQLException failure) {
+      throw new IllegalStateException(
+          "Failed to delete l024 mission record for character " + characterId, failure);
+    }
+  }
+
+  private static void requireCharacterId(int characterId) {
+    if (characterId <= 0) {
+      throw new IllegalArgumentException("characterId must be positive: " + characterId);
+    }
   }
 }
