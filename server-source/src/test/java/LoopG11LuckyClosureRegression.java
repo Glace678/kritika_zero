@@ -194,6 +194,7 @@ public final class LoopG11LuckyClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -476,6 +477,9 @@ public final class LoopG11LuckyClosureRegression {
       // 6. Online EmbeddedChannel EconomyEnvelope & replay checks for Lucky Numbers write operations
       verifyOnlineLuckyEnvelopeAndReplay(db);
 
+      // 7. PROBE-3 hard gates: zero-draw admission, 0x1D57 single-row upsert, seed injection, fix_cost_gold=0 fallback, reroll cap
+      verifyProbe3AffixHardGates(tempDir);
+
       System.out.println("{\"loopG11LuckyClosureAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       try (var walk = Files.walk(tempDir)) {
@@ -548,6 +552,74 @@ public final class LoopG11LuckyClosureRegression {
       verifyJournalBalanced(db, 11L, 1400L);
     } finally {
       ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyProbe3AffixHardGates(Path tempDir) throws Exception {
+    Path gateDbPath = tempDir.resolve("probe3-gates.db");
+    try (Database gdb = new Database(gateDbPath.toString())) {
+      seedSchema(gdb);
+      exec(gdb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,active)"
+          + " VALUES(70, 1, 100, 100, 0, 1)");
+      Session charlie = makeSession(103, 3L, "Charlie");
+      exec(gdb, "INSERT INTO account VALUES(3,'Charlie',1000,0)");
+      exec(gdb, "INSERT INTO game_character VALUES(103,3,'Charlie',50000,0,NULL,'now')");
+
+      // Repeated 0x1D57 updates single CHANGE: row and validates 1..99
+      for (int n = 11; n <= 15; n++) {
+        Map<String, Object> chg = dispatchDecoded(gdb, charlie, P12EconomyService.OP_LUCKY_CHANGE_NUMBER,
+            new PacketWriter().u32(n).toByteArray());
+        check(((Number) chg.get("Result")).intValue() == 0, "0x1D57 accepts valid number " + n);
+      }
+      check(queryLong(gdb, "SELECT COUNT(*) FROM p12_lucky_numbers WHERE character_id=103 AND round_id=70") == 1L,
+          "repeated 0x1D57 keeps single CHANGE: row in p12_lucky_numbers");
+      check(((Number) dispatchDecoded(gdb, charlie, P12EconomyService.OP_LUCKY_CHANGE_NUMBER,
+          new PacketWriter().u32(100).toByteArray()).get("Result")).intValue() == 1,
+          "0x1D57 rejects number=100 outside 1..99");
+
+      // Zero-draw char cannot call 0xC15E or 0xCD42 even after 0x1D57
+      long goldBefore = queryLong(gdb, "SELECT gold FROM game_character WHERE id=103");
+      check(((Number) dispatchDecoded(gdb, charlie, P12EconomyService.OP_LUCKY_FIX_AFFIX, new byte[0])
+          .get("Result")).intValue() == 1, "zero-draw 0xC15E rejected");
+      check(((Number) dispatchDecoded(gdb, charlie, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0])
+          .get("Result")).intValue() == 1, "zero-draw 0xCD42 rejected");
+      check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=103") == goldBefore,
+          "zero-draw affix rejections deduct 0 gold");
+
+      // Real draw enables affix board; 0xC15E with 0x12345678 rejected and never writes affix_seed
+      check(((Number) dispatchDecoded(gdb, charlie, P12EconomyService.OP_LUCKY_DRAW, new byte[0])
+          .get("Result")).intValue() == 0, "real draw succeeds");
+      long goldAfterDraw = queryLong(gdb, "SELECT gold FROM game_character WHERE id=103");
+      check(((Number) dispatchDecoded(gdb, charlie, P12EconomyService.OP_LUCKY_FIX_AFFIX,
+          new PacketWriter().u32(0x12345678).toByteArray()).get("Result")).intValue() == 1,
+          "forged 0x12345678 0xC15E rejected");
+      check(queryLong(gdb, "SELECT affix_seed FROM e2_lucky_state WHERE character_id=103") != 0x12345678L,
+          "forged 0x12345678 never written to affix_seed");
+      check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=103") == goldAfterDraw,
+          "forged 0xC15E deducts 0 gold");
+
+      // fix_cost_gold=0 falls back to draw_cost_gold=100 for 0-byte 0xC15E
+      Map<String, Object> fallbackFix = dispatchDecoded(
+          gdb, charlie, P12EconomyService.OP_LUCKY_FIX_AFFIX, new byte[0]);
+      check(((Number) fallbackFix.get("Result")).intValue() == 0
+          && Boolean.TRUE.equals(fallbackFix.get("IsFixed")),
+          "0-byte 0xC15E locks board when player can pay fallback draw_cost_gold");
+      check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=103") == goldAfterDraw - 100L,
+          "fix_cost_gold=0 charges fallback draw_cost_gold=100");
+      long seedAfterFix = queryLong(gdb, "SELECT affix_seed FROM e2_lucky_state WHERE character_id=103");
+      check(seedAfterFix > 0L && seedAfterFix != 0x12345678L, "server-generated affix_seed is positive");
+
+      // Reroll preserves affix_board_fixed and enforces MAX_AFFIX_REROLLS=100
+      Map<String, Object> rr1 = dispatchDecoded(gdb, charlie, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
+      check(((Number) rr1.get("Result")).intValue() == 0 && Boolean.TRUE.equals(rr1.get("IsFixed")),
+          "0xCD42 preserves IsFixed=true");
+      exec(gdb, "UPDATE e2_lucky_affix_state SET reroll_count=100 WHERE character_id=103");
+      long goldAtCap = queryLong(gdb, "SELECT gold FROM game_character WHERE id=103");
+      Map<String, Object> overCap = dispatchDecoded(gdb, charlie, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0]);
+      check(((Number) overCap.get("Result")).intValue() == 1, "101st 0xCD42 rejected at MAX_AFFIX_REROLLS");
+      check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=103") == goldAtCap,
+          "over-cap 0xCD42 deducts 0 gold");
+      P12WaveRouter.shutdownBatchEngine(gdb);
     }
   }
 }

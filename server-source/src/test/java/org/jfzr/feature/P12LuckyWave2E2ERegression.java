@@ -427,6 +427,7 @@ public final class P12LuckyWave2E2ERegression {
         verifyEmptyDbSchemaAndFailClosed(tempDir);
         verifyZeroByteFixNotFreeAndDailyReset(tempDir);
         verifySingleEngineParity(db, alice);
+        verifyAffixHardGatesAndRerollCap(tempDir);
 
         System.out.println("{\"p12LuckyWave2E2EAssertions\":" + assertions + ",\"status\":\"PASS\"}");
       } finally {
@@ -528,5 +529,98 @@ public final class P12LuckyWave2E2ERegression {
     int[][] board = readAffixBoardMap(rr, TAG_BOARD_DATA);
     check(board.length == 4 && board[0][2] == 1 && board[1][2] == 1 && board[2][2] == 0 && board[3][2] == 0,
         "P12WaveRouter 0xCD42 shares exact affix_lock_mask=0b0011 with handleLuckyOp");
+  }
+
+  private static void verifyAffixHardGatesAndRerollCap(Path tempDir) throws Exception {
+    Path gateDbPath = tempDir.resolve("affix-hard-gates.db");
+    try (Database gdb = new Database(gateDbPath.toString())) {
+      seedFullStockSchema(gdb);
+      exec(gdb, "UPDATE p12_lucky_config SET fix_cost_gold=0 WHERE round_id=50");
+      long now = 1_780_010_000L;
+
+      // 1. Repeated 0x1D57 updates a single CHANGE: row and enforces 1..99 range
+      for (int num = 21; num <= 25; num++) {
+        var chg = ContractAndLuckyService.handleLuckyOp(
+            gdb, 101L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, num, now + num);
+        check(chg.accepted(), "0x1D57 accepts valid number " + num);
+      }
+      check(queryLong(gdb, "SELECT COUNT(*) FROM p12_lucky_numbers"
+          + " WHERE character_id=101 AND round_id=50 AND numbers_csv LIKE 'CHANGE:%'") == 1L,
+          "repeated 0x1D57 keeps single CHANGE: row in p12_lucky_numbers");
+      check(!ContractAndLuckyService.handleLuckyOp(
+          gdb, 101L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 0, now + 30).accepted(),
+          "0x1D57 rejects 0");
+      check(!ContractAndLuckyService.handleLuckyOp(
+          gdb, 101L, ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, 100, now + 31).accepted(),
+          "0x1D57 rejects 100 (aligned with 1..99 schema CHECK)");
+
+      // 2. Zero-draw character sending 0x1D57 still rejected on 0xC15E and 0xCD42
+      long goldBefore = queryLong(gdb, "SELECT gold FROM game_character WHERE id=101");
+      var zeroDrawFix = ContractAndLuckyService.handlePacket(
+          gdb, 101L, new Packet(ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new byte[0]), now + 32);
+      check(!zeroDrawFix.accepted() && "no_lucky_board".equals(zeroDrawFix.reason()),
+          "zero-draw 0xC15E rejected with no_lucky_board");
+      var zeroDrawReroll = ContractAndLuckyService.handlePacket(
+          gdb, 101L, new Packet(ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]), now + 33);
+      check(!zeroDrawReroll.accepted() && "no_lucky_board".equals(zeroDrawReroll.reason()),
+          "zero-draw 0xCD42 rejected with no_lucky_board");
+      check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=101") == goldBefore,
+          "zero-draw rejections deduct 0 gold");
+
+      // 3. After real draw, forged 0x12345678 on 0xC15E is rejected and never mutates affix_seed
+      check(ContractAndLuckyService.handleLuckyOp(
+          gdb, 101L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 40).accepted(),
+          "real draw enables affix board");
+      long goldAfterDraw = queryLong(gdb, "SELECT gold FROM game_character WHERE id=101");
+      var forgedFix = ContractAndLuckyService.handlePacket(
+          gdb, 101L,
+          new Packet(ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new PacketWriter().u32(0x12345678).toByteArray()),
+          now + 41);
+      check(!forgedFix.accepted() && "invalid_affix_mask".equals(forgedFix.reason()),
+          "0xC15E rejects forged 0x12345678 payload");
+      check(queryLong(gdb, "SELECT affix_seed FROM e2_lucky_state WHERE character_id=101") != 0x12345678L,
+          "0xC15E never writes forged 0x12345678 to affix_seed");
+      check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=101") == goldAfterDraw,
+          "forged 0xC15E deducts 0 gold");
+
+      // 4. fix_cost_gold=0 falls back to positive draw_cost_gold=100 for 0-byte 0xC15E
+      var fallbackFix = ContractAndLuckyService.handlePacket(
+          gdb, 101L, new Packet(ContractAndLuckyService.OP_LUCKY_FIX_AFFIX, new byte[0]), now + 42);
+      check(fallbackFix.accepted() && Boolean.TRUE.equals(fallbackFix.fields().get("IsFixed")),
+          "0-byte 0xC15E succeeds when paying fallback draw_cost_gold");
+      check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=101") == goldAfterDraw - 100L,
+          "fix_cost_gold=0 deducts fallback draw_cost_gold=100");
+      long seedAfterFix = queryLong(gdb, "SELECT affix_seed FROM e2_lucky_state WHERE character_id=101");
+      check(seedAfterFix > 0L, "server-generated affix_seed is strictly positive");
+
+      // 5. Locked board stays fixed across 0xCD42 and does not guarantee even-reroll jackpot boxes
+      int jackpotBoxes = 0;
+      for (int i = 1; i <= 6; i++) {
+        var rr = ContractAndLuckyService.handlePacket(
+            gdb, 101L, new Packet(ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]), now + 50 + i);
+        check(rr.accepted() && Boolean.TRUE.equals(rr.fields().get("IsFixed")),
+            "0xCD42 #" + i + " preserves IsFixed=true");
+        check(((Number) rr.fields().get("AffixSeed")).intValue() > 0,
+            "0xCD42 #" + i + " keeps positive AffixSeed");
+        if ("Lucky_Affix_Jackpot_Box".equals(rr.fields().get("RewardItemId"))) {
+          jackpotBoxes++;
+        }
+      }
+      check(jackpotBoxes < 3, "0xCD42 does not unconditionally grant Lucky_Affix_Jackpot_Box every even reroll");
+      check(queryLong(gdb, "SELECT level_value FROM p12_progression_state"
+          + " WHERE character_id=101 AND state_key='affix_board_fixed'") == 1L,
+          "affix_board_fixed remains 1 after rerolls");
+
+      // 6. Per-round MAX_AFFIX_REROLLS cap rejects 101st reroll with 0 gold deducted
+      exec(gdb, "UPDATE e2_lucky_affix_state SET reroll_count=" + ContractAndLuckyService.MAX_AFFIX_REROLLS
+          + " WHERE character_id=101");
+      long goldAtCap = queryLong(gdb, "SELECT gold FROM game_character WHERE id=101");
+      var overCap = ContractAndLuckyService.handlePacket(
+          gdb, 101L, new Packet(ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, new byte[0]), now + 80);
+      check(!overCap.accepted() && "reroll_limit_reached".equals(overCap.reason()),
+          "101st 0xCD42 rejected with reroll_limit_reached");
+      check(queryLong(gdb, "SELECT gold FROM game_character WHERE id=101") == goldAtCap,
+          "over-cap 0xCD42 deducts 0 gold");
+    }
   }
 }
