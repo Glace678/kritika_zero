@@ -469,7 +469,8 @@ public final class P12ProgressionMiscService {
       return;
     }
     if (opcode == OP_EXPIRE_RETURN) {
-      BattlePassRoyalAndReturnService.handleExpireReturn(stateDao, characterId, packet, overrides);
+      BattlePassRoyalAndReturnService.handleExpireReturn(
+          stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     handleActorExtendedRoutes(stateDao, characterId, clientSession, opcode, packet, overrides);

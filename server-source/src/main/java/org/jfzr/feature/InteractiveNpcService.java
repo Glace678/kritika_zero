@@ -304,7 +304,7 @@ public final class InteractiveNpcService {
   }
 
   private static StageRoom resolveBoundRoom(int characterId, Session clientSession) {
-    if (characterId <= 0 || clientSession == null) {
+    if (characterId <= 0 || clientSession == null || characterId != clientSession.characterId()) {
       return null;
     }
     int playerSerial = clientSession.playerSerial();

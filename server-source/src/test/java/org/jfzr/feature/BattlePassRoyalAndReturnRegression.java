@@ -116,6 +116,7 @@ public final class BattlePassRoyalAndReturnRegression {
     testExpireReturnAbsentAndNotDueRejected();
     testExpireReturnDueTransitionAndIdempotency();
     testExpireReturnMalformedAndMismatchRejected();
+    testExpireReturnSoftDeletedAndCrossSessionRejected();
     testEmptyProbeNoSideEffects();
     testMissingDailyMissionTableGracefulDegradation();
     testDailyPointsAutoAdvanceAndSyncPush();
@@ -598,6 +599,72 @@ public final class BattlePassRoyalAndReturnRegression {
       check(
           "EXPIRED".equals(dao.loadProgressionValue(104, "return_benefit", "")),
           "online enveloped empty 0x2DAA marks EXPIRED");
+    } finally {
+      live.finishAndReleaseAll();
+    }
+  }
+
+  private void testExpireReturnSoftDeletedAndCrossSessionRejected() throws Exception {
+    int pastExpiry = (int) (System.currentTimeMillis() / 1000L - 180L);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login,cash_point) VALUES(126,'bp_user_126',0),(127,'bp_user_127',0)");
+      st.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,level,gold,delete_at) "
+              + "VALUES(126,126,0,'Hero126',50,10000,'2026-12-30T00:00:00Z'),"
+              + "(127,127,0,'Hero127',50,10000,NULL)");
+    }
+    dao.upsertProgressionState(126, "return_benefit", "RETURN_VIP", pastExpiry);
+    dao.upsertProgressionState(127, "return_benefit", "RETURN_VIP", pastExpiry);
+
+    EmbeddedChannel live = new EmbeddedChannel();
+    try {
+      Session deletedOnline = onlineSession(126, 1126, live);
+      List<Packet> deletedOnlineReplies =
+          dispatch(deletedOnline, OP_EXPIRE, wrapNativeEnvelope(OP_EXPIRE, EMPTY, 8));
+      check(deletedOnlineReplies.isEmpty(), "软删角色线上 0x2DAA 必须被拒绝并抑制回包");
+      check(
+          "RETURN_VIP".equals(dao.loadProgressionValue(126, "return_benefit", ""))
+              && dao.loadProgressionLevel(126, "return_benefit", 0) == pastExpiry,
+          "软删角色线上 0x2DAA 不得改写 return_benefit");
+
+      Session deletedOffline = offlineSession(126, 1126);
+      Map<String, Object> deletedOfflineReply = decodeSingleReply(deletedOffline, OP_EXPIRE, EMPTY);
+      check("".equals(deletedOfflineReply.get("BenefitType")), "软删角色离线 0x2DAA 必须返回空 BenefitType");
+      check(
+          "RETURN_VIP".equals(dao.loadProgressionValue(126, "return_benefit", ""))
+              && dao.loadProgressionLevel(126, "return_benefit", 0) == pastExpiry,
+          "软删角色离线 0x2DAA 不得改写 return_benefit");
+
+      Session wrongSession = offlineSession(101, 1101);
+      Map<String, Object> crossSessionOverrides = new LinkedHashMap<>();
+      P12ProgressionMiscService.handleWave4(
+          dao, 127, wrongSession, "ActorSystem", new Packet(OP_EXPIRE, EMPTY), crossSessionOverrides);
+      check(
+          intVal(crossSessionOverrides, "Result") == 1
+              && "".equals(crossSessionOverrides.get("BenefitType"))
+              && Boolean.TRUE.equals(crossSessionOverrides.get("zenith.suppressUnresolvedReply")),
+          "跨会话 characterId != session.characterId 调用 0x2DAA 必须被拒绝");
+      check(
+          "RETURN_VIP".equals(dao.loadProgressionValue(127, "return_benefit", ""))
+              && dao.loadProgressionLevel(127, "return_benefit", 0) == pastExpiry,
+          "跨会话 0x2DAA 被拒后不得改写目标角色 return_benefit");
+
+      Map<String, Object> nullSessionOverrides = new LinkedHashMap<>();
+      BattlePassRoyalAndReturnService.handleExpireReturn(
+          dao, 127, null, new Packet(OP_EXPIRE, EMPTY), nullSessionOverrides);
+      check(
+          intVal(nullSessionOverrides, "Result") == 1
+              && "".equals(nullSessionOverrides.get("BenefitType")),
+          "空会话调用 handleExpireReturn 必须被拒绝");
+
+      Session validOwner = offlineSession(127, 1127);
+      Map<String, Object> validReply = decodeSingleReply(validOwner, OP_EXPIRE, EMPTY);
+      check("RETURN_VIP".equals(validReply.get("BenefitType")), "正常未删且会话一致角色 0x2DAA 仍应成功");
+      check(
+          "EXPIRED".equals(dao.loadProgressionValue(127, "return_benefit", ""))
+              && dao.loadProgressionLevel(127, "return_benefit", -1) == 0,
+          "正常角色 0x2DAA 结算为 EXPIRED/0");
     } finally {
       live.finishAndReleaseAll();
     }
