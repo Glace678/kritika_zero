@@ -53,13 +53,26 @@ if (org.jfzr.expansion.l001.SecurityTelemetryOpcodes.supports(opcode)) {
 
 > **注意**：`DevEnvSystem`（`0x0019`、`0x764E`、`0xA528`）仍保留在 `P12WaveRouter.REDLINE_LIST` 且 `SecurityTelemetryOpcodes.supports(...)` 恒返回 `false`，不会被放行或注册。
 
+### 挂载点 C（推荐加速回收）：会话断连时调用 L001 统一清理入口
+
+L001 内部三大状态表（`DebuggerLatchAndReplayGuard`、`PacketDriftCrossValidator`、`SecurityEnforcementCoordinator` 与 `TelemetryFloodGuard`）均已内置硬容量上限与空闲 TTL 自动淘汰，即使未接入断连回调也不会发生无界内存增长。为加速正常断线会话的即时内存释放，次日主干合入时建议在会话关闭/移除回调（如 `SessionManager` 断连清理路径）补充调用：
+
+```java
+packetDriftCrossValidator.clearSession(session);
+securityEnforcementCoordinator.clearSession(session.id());
+```
+
+> **安全边界**：`DebuggerLatchAndReplayGuard` 的 `latchedIdentities` 与 `TelemetryFloodGuard` 的压制态会话不会因客户端主动断连而清零，防止攻击者通过短连接断线重连洗白锁存或限流状态。
+
 ## 3. 伴随回归调整与验证命令
 
 次日执行挂载后，同步将 `server-source/src/test/java/P12AllWavesRegression.java` L57-59 的 `REDLINE_OPCODES` 更新为 `{0x0019, 0x764E, 0xA528}`，并运行：
 
 ```bash
 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
-# 编译并运行 L001SecurityTelemetryEnforcementTest、P12AllWavesRegression、LiveGmAndBanRegression
+# 编译并运行 L001SecurityTelemetryEnforcementTest、L001RedTeamDefenseTest、
+# L001DriftAndWhitelistTest、L001ConcurrentEnforcementTest、L001StateBoundednessTest、
+# P12AllWavesRegression、LiveGmAndBanRegression
 ```
 
 ## 4. 一键回滚
