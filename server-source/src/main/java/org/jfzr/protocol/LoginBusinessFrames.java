@@ -531,10 +531,6 @@ public final class LoginBusinessFrames {
     }
   }
 
-  public int revokeSwitchTickets(String account) {
-    return this.tickets.revokeByAccount(account);
-  }
-
   /** Native SwitchChannel echoes the channel, account and issued transfer key. */
   public boolean claimSwitch(Session session, byte[] body) {
     if (session == null || session.isRevoked() || !session.account().isEmpty() || body == null) {

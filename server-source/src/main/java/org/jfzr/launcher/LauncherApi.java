@@ -674,7 +674,7 @@ public final class LauncherApi implements AutoCloseable {
             httpExchange,
             200,
             "session",
-            this.issue(this.sessions, canonicalAccount, 86400000L),
+            this.issueSession(canonicalAccount),
             "account",
             canonicalAccount);
         return;
@@ -807,13 +807,7 @@ public final class LauncherApi implements AutoCloseable {
       reply(httpExchange, 403, "error", "账号已停用或被封禁");
       return;
     }
-    String currentIssue = this.issue(this.tickets, credential.account(), 300000L);
-    this.localLaunches.entrySet().removeIf(entry -> !this.tickets.containsKey(entry.getValue()));
-    String launchKey = credential.account().toLowerCase(Locale.ROOT);
-    String currentText = this.localLaunches.put(launchKey, currentIssue);
-    if (currentText != null) {
-      this.tickets.remove(currentText);
-    }
+    String currentIssue = this.issueTicket(credential.account());
     reply(httpExchange, 200, "ticket", currentIssue);
   }
 
@@ -830,15 +824,6 @@ public final class LauncherApi implements AutoCloseable {
         return rows.next() ? rows.getString(1) : null;
       }
     }
-  }
-
-  private void revokeAccountCredentials(String account) {
-    if (account == null || account.isBlank()) {
-      return;
-    }
-    this.sessions.entrySet().removeIf(entry -> entry.getValue().account().equalsIgnoreCase(account));
-    this.tickets.entrySet().removeIf(entry -> entry.getValue().account().equalsIgnoreCase(account));
-    this.localLaunches.keySet().removeIf(key -> key.equalsIgnoreCase(account));
   }
 
   private boolean accountsEnabled(String accountsEnabledKey) throws Exception {

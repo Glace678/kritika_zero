@@ -194,7 +194,6 @@ public final class MovementConsistencyValidator {
     }
 
     boolean wrapped = false;
-    long effectiveClient = client;
     if (client < lastClient) {
       if (isU32Wrap(lastClient, client)) {
         wrapped = true;

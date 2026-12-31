@@ -407,9 +407,9 @@ public final class GatewayHandler
 
   private long resolveAuthenticatedAccountId(String account, String loginKey) {
     if (Boolean.getBoolean("jfzr.launcher.enabled")) {
-      return lookupExistingAccount(this.ctx.database(), account);
+      return lookupExistingAccountId(this.ctx.database(), account);
     }
-    return authenticateOrCreateAccountRecord(this.ctx.database(), account, loginKey);
+    return authenticateOrCreateAccount(this.ctx.database(), account, loginKey);
   }
 
   private void publishLoginMembership(Session clientSession, String accountName) {
@@ -557,6 +557,8 @@ public final class GatewayHandler
     }
     return fallback;
   }
+
+  private record AuthenticatedAccount(long id, String login) {}
 
   public static long lookupExistingAccountId(Database database, String account) {
     AuthenticatedAccount found = lookupExistingAccount(database, account);

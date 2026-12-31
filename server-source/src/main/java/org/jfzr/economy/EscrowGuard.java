@@ -43,7 +43,7 @@ public final class EscrowGuard {
     return List.copyOf(sources);
   }
 
-  private static ArrayList<String> collectActiveNonMailEscrowSources(
+  private static List<String> collectActiveNonMailEscrowSources(
       Connection conn, long characterId) throws SQLException {
     Objects.requireNonNull(conn, "connection");
     if (characterId <= 0L) {

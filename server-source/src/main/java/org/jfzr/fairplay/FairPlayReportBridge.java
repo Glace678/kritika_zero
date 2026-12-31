@@ -165,8 +165,6 @@ public final class FairPlayReportBridge {
     volatile Signal lastSignal = Signal.OK;
   }
 
-  private record ResourceSample(long atMs, long delta) {}
-
   private static final class SessionState {
     MovementConsistencyValidator movement;
     ServerPhysicsWorld physicsWorld;
@@ -618,9 +616,9 @@ public final class FairPlayReportBridge {
     if (session == null || serial != (session.playerSerial() & 0xFFFFFFFFL)) {
       return Signal.OK;
     }
+    Signal signal = null;
     try {
       SessionState state = stateOf(session);
-      Signal signal;
       synchronized (state) {
         long nowMs = nextServerMs(state);
         signal = evaluateHeal(session, state, nowMs, deltaHp, dead);
@@ -640,9 +638,9 @@ public final class FairPlayReportBridge {
     if (session == null || serial != session.playerSerial() || deltaMp <= 0) {
       return Signal.OK;
     }
+    Signal signal = null;
     try {
       SessionState state = stateOf(session);
-      Signal signal;
       synchronized (state) {
         long nowMs = nextServerMs(state);
         signal = evaluateMp(session, state, nowMs, deltaMp);

@@ -5988,6 +5988,10 @@ public final class LiveGmAndBanRegression {
         engine.close();
         sessions.remove(bossSession);
         bossChannel.finishAndReleaseAll();
+      }
+    }
+  }
+
   private static void verifyConcurrentSameTargetBanDedupAndUpgrade(Path dir) throws Exception {
     Path dbPath = dir.resolve("ban-dedup-inv9.db");
     try (Database isolatedDb = new Database(dbPath.toString())) {
@@ -6202,6 +6206,10 @@ public final class LiveGmAndBanRegression {
       } finally {
         gm.close();
         engine.close();
+      }
+    }
+  }
+
   private static void verifyUnbanResetsRiskRegistryIsolated(Path dir) throws Exception {
     Path dbAPath = dir.resolve("fp4-reset-a.db");
     Path dbBPath = dir.resolve("fp4-reset-b.db");
@@ -6266,7 +6274,6 @@ public final class LiveGmAndBanRegression {
       ok(
           FairPlayRiskRegistry.size(dbA) == 1,
           "FP-4 char unban resets char:<id> entry while preserving other account entry");
-      }
     }
   }
 

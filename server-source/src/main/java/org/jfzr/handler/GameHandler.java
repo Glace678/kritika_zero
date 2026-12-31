@@ -1233,7 +1233,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
       boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();
       if ((removedActive || owned) && !session.switchPending()) {
-        this.ctx.loginFrames().revokeSwitchTickets(account);
+        this.ctx.loginFrames().revokeSwitchTickets(session.account());
       }
       if (shouldCleanSharedState) {
         cleanupOnlineModesOnDisconnect(session);

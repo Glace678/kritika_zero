@@ -4616,6 +4616,7 @@ public final class P12CombatReportRegression {
 
   private static void verifyNpcFacingStabilityAndFeedbackContracts() throws Exception {
     Path formulaRoot = writeMinimalFormulaFixture();
+    String prevAllowLegacy = System.getProperty("jfzr.combat.allowLegacy22bProjectileHit");
     try {
       var tables = org.jfzr.combat.FormulaTables.load(formulaRoot);
       var engine = new org.jfzr.combat.DamageFormulaEngine(tables);

@@ -101,7 +101,7 @@ public final class LiveGmOperator {
 
   public LiveGmOperator(Database db, SessionManager sessions, SqliteWriteBatchEngine sql)
       throws Exception {
-    this(db, sessions, sql, null, null, null);
+    this(db, sessions, sql, null, null, (AdminAuth) null);
   }
 
   public LiveGmOperator(

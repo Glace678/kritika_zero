@@ -506,7 +506,7 @@ public final class FairPlayBanStore {
       return false;
     }
     deactivateDuplicateActiveBans(connection, targetType, targetValue, unbannedAt, who);
-    Database db = databaseFor(connection);
+    db = databaseFor(connection);
     if (db != null) {
       FairPlayRiskRegistry.resetByTarget(db, targetType, targetValue);
       FairPlayRiskRegistry.resetTarget(db, targetType, targetValue);
@@ -1086,7 +1086,6 @@ public final class FairPlayBanStore {
         if (shouldBan) {
           long duration =
               decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND ? 0L : 1800L;
-          String normalizedIp = normalizeIp(ip);
           String reason =
               "fairplay:"
                   + decision.signal().kind().name()

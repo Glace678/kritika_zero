@@ -354,17 +354,6 @@ public final class FairPlayRiskRegistry {
     }
   }
 
-  public static int size(Database db) {
-    Objects.requireNonNull(db, "db");
-    Bucket bucket = existingBucket(db);
-    if (bucket == null) {
-      return 0;
-    }
-    synchronized (bucket) {
-      return bucket.entries.size();
-    }
-  }
-
   private static Bucket existingBucket(Database db) {
     synchronized (TABLE) {
       return TABLE.get(db);

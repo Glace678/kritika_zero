@@ -1384,4 +1384,15 @@ public final class AdminControlPlaneRegression {
       base = savedBase;
     }
   }
+
+  private static void deleteTree(Path dir) throws Exception {
+    if (dir == null || !Files.exists(dir)) {
+      return;
+    }
+    try (var walk = Files.walk(dir)) {
+      for (Path path : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+        Files.deleteIfExists(path);
+      }
+    }
+  }
 }
