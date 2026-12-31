@@ -132,6 +132,9 @@ public final class DamageFormulaEngine {
     };
   }
 
+  private static final double MAX_ATTRIBUTE_DELTA = 1_000_000.0;
+  private static final double MAX_ATTRIBUTE_BONUS_MULTIPLIER = 100.0;
+
   private static double attributes(
       double damage, Actor actor, Actor inputActor, String names, boolean elemental) {
     if (names == null || names.isBlank()) {
@@ -150,16 +153,27 @@ public final class DamageFormulaEngine {
         } else {
           key = "ElementalEnchantLevel";
         }
-
       } else {
         key = "PhysicalEnchant" + attr + "Level";
       }
 
-      long enchantLevel = !elemental && inputActor.player ? 0 : (long) actor.get(key, 0);
+      double enchantLevel = !elemental && inputActor.player ? 0.0 : actor.get(key, 0);
+      double resist = inputActor.get("Resist_" + attr, 0);
+      double delta = enchantLevel - resist;
+      if (delta <= 0.0) {
+        continue;
+      }
+      if (!Double.isFinite(delta) || delta > MAX_ATTRIBUTE_DELTA) {
+        delta = MAX_ATTRIBUTE_DELTA;
+      }
+
       double rate =
           elemental ? Math.clamp(actor.get("ElementalEnchantDamageBonus", .003), 0.0, .1) : .003;
-      damage +=
-          Math.max(0, damage * (enchantLevel - (long) inputActor.get("Resist_" + attr, 0)) * rate);
+      double bonusMultiplier = Math.clamp(delta * rate, 0.0, MAX_ATTRIBUTE_BONUS_MULTIPLIER);
+      damage += Math.max(0.0, damage * bonusMultiplier);
+      if (!Double.isFinite(damage)) {
+        throw new ArithmeticException("Damage out of range");
+      }
     }
     return damage;
   }
