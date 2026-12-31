@@ -111,6 +111,10 @@ public final class L043OutboxZeroBacklogTest {
     List<MonsterAiBrain.AiEvent> received = new ArrayList<>();
 
     try (var scheduler = new MonsterAiScheduler(
+        100L,
+        1,
+        totalBurst + 16,
+        MonsterAiScheduler.DEFAULT_TICK_BUDGET_NS,
         () -> new MonsterAiScheduler.TargetSnapshot(1, 80, 0, true),
         event -> {
           received.add(event);
@@ -154,6 +158,10 @@ public final class L043OutboxZeroBacklogTest {
   private static void verifyThousandMonsterDispatchZeroBacklog() {
     var delivered = new AtomicInteger(0);
     try (var scheduler = new MonsterAiScheduler(
+        100L,
+        1,
+        THOUSAND_MONSTERS,
+        0L,
         () -> new MonsterAiScheduler.TargetSnapshot(7, 80, 0, true),
         event -> delivered.incrementAndGet(),
         null)) {
