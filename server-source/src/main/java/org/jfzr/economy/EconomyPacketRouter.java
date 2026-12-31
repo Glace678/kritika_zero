@@ -334,9 +334,10 @@ public final class EconomyPacketRouter {
         optionService(ctx)
             .reidentifyWithModifiers(
                 owner, req.inventoryTabIndex(), req.inventorySlotIndex(),
-                req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong());
+                req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong(),
+                packet.opcode());
     if (EconomySession.same(clientSession, owner)) {
-      if (staged.staged()) {
+      if (staged.pending()) {
         publishConsumedRows(ctx, clientSession, staged.consumed());
         GoldSender.send(ctx, clientSession, staged.wallet());
         var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
@@ -351,7 +352,7 @@ public final class EconomyPacketRouter {
         var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
         ctx.sendPacket(clientSession, reidentifyAllInOneReply(0, itemMap));
       } else {
-        publishReidentifyResult(
+        publishAppliedReidentify(
             ctx, clientSession, owner, staged.instance(), staged.wallet(), staged.consumed());
       }
     }
@@ -368,6 +369,18 @@ public final class EconomyPacketRouter {
   }
 
   private static void publishReidentifyResult(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      long instanceId,
+      long wallet,
+      List<RewardInventory.Removed> consumed)
+      throws Exception {
+    publishAppliedReidentify(
+        ctx, clientSession, owner, result.instance(), result.wallet(), result.consumed());
+  }
+
+  private static void publishAppliedReidentify(
       GameContext ctx,
       Session clientSession,
       int owner,

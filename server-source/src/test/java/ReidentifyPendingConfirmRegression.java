@@ -709,7 +709,10 @@ public final class ReidentifyPendingConfirmRegression {
       st.execute(
           "INSERT INTO equipment_instance_status VALUES"
               + "(5101,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
-              + "(5101,'STATUS','CriticalRating',45.0,'p3:SDB-identify')");
+              + "(5101,'STATUS','CriticalRating',45.0,'p3:SDB-identify'),"
+              + "(5110,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
+              + "(5111,'STATUS','AttackPower',123.5,'p3:SDB-identify'),"
+              + "(5112,'STATUS','AttackPower',123.5,'p3:SDB-identify')");
     }
   }
 
