@@ -437,10 +437,17 @@ final class ConsoleData {
     if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
       throw new IllegalArgumentException("file_unavailable");
     }
+    Path realBefore = file.toRealPath();
+    if (!realBefore.equals(file)) {
+      throw new IllegalArgumentException("file_unavailable");
+    }
     MessageDigest digest = MessageDigest.getInstance("SHA-256");
     byte[] buffer = new byte[8192];
     long totalBytes = 0L;
     try (var in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+      if (!file.toRealPath().equals(realBefore)) {
+        throw new IllegalArgumentException("file_unavailable");
+      }
       int read;
       while ((read = in.read(buffer)) != -1) {
         totalBytes += read;
@@ -451,6 +458,75 @@ final class ConsoleData {
       }
     }
     return new HashedFile(HexFormat.of().formatHex(digest.digest()), totalBytes);
+  }
+
+  private Path resolveNoSymlinkPath(Path rawFile) throws java.io.IOException {
+    for (Path segment : rawFile) {
+      if ("..".equals(segment.toString())) {
+        throw new IllegalArgumentException("file_unavailable");
+      }
+    }
+    Path normalized = rawFile.toAbsolutePath().normalize();
+    Path walkBase = resolveWalkBase(normalized);
+    Path realBase = walkBase.toRealPath();
+    Path relative = normalized.startsWith(realBase)
+        ? realBase.relativize(normalized)
+        : walkBase.relativize(normalized);
+    if (relative.getNameCount() == 0) {
+      throw new IllegalArgumentException("file_unavailable");
+    }
+    Path current = realBase;
+    for (Path segment : relative) {
+      current = current.resolve(segment);
+      if (Files.isSymbolicLink(current) || !Files.exists(current, LinkOption.NOFOLLOW_LINKS)) {
+        throw new IllegalArgumentException("file_unavailable");
+      }
+    }
+    if (!current.toRealPath().equals(current)) {
+      throw new IllegalArgumentException("file_unavailable");
+    }
+    return current;
+  }
+
+  private Path resolveWalkBase(Path normalized) {
+    List<Path> candidates = new ArrayList<>(3);
+    if (db != null && db.file() != null && db.file().toAbsolutePath().normalize().getParent() != null) {
+      candidates.add(db.file().toAbsolutePath().normalize().getParent());
+    }
+    candidates.add(Path.of("").toAbsolutePath().normalize());
+    String tmpProp = System.getProperty("java.io.tmpdir", "");
+    if (!tmpProp.isBlank()) {
+      candidates.add(Path.of(tmpProp).toAbsolutePath().normalize());
+    }
+    Path best = null;
+    for (Path candidate : candidates) {
+      if (candidate.getNameCount() == 0 || !Files.isDirectory(candidate)) {
+        continue;
+      }
+      if (!matchesPrefix(normalized, candidate)) {
+        continue;
+      }
+      if (best == null || candidate.getNameCount() < best.getNameCount()) {
+        best = candidate;
+      }
+    }
+    if (best != null) {
+      return best;
+    }
+    Path root = normalized.getRoot();
+    check(root != null, "file_unavailable");
+    return root;
+  }
+
+  private static boolean matchesPrefix(Path target, Path base) {
+    if (target.startsWith(base)) {
+      return true;
+    }
+    try {
+      return target.startsWith(base.toRealPath());
+    } catch (java.io.IOException ignored) {
+      return false;
+    }
   }
 
   private List<?> patchSummary() throws Exception {
@@ -470,7 +546,7 @@ final class ConsoleData {
       if (cached != null && cached.ref().equals(ref) && now - cached.atNanos() < PATCH_TTL_NANOS) {
         return cached.rows();
       }
-      Path file = Path.of(ref);
+      Path file = parsePatchPath(ref);
       HashedFile hashed = hashPatchManifest(file);
       Path fileName = file.getFileName();
       check(fileName != null, "manifest_unavailable");
@@ -488,9 +564,19 @@ final class ConsoleData {
     }
   }
 
+  private Path parsePatchPath(String ref) {
+    try {
+      return Path.of(ref);
+    } catch (InvalidPathException invalid) {
+      patchCache = null;
+      throw new IllegalArgumentException("manifest_unavailable", invalid);
+    }
+  }
+
   private HashedFile hashPatchManifest(Path file) throws Exception {
     try {
-      return hashBoundedRegularFile(file, MAX_HASH_BYTES);
+      Path verified = resolveNoSymlinkPath(file);
+      return hashBoundedRegularFile(verified, MAX_HASH_BYTES);
     } catch (java.io.IOException unavailable) {
       patchCache = null;
       throw new IllegalArgumentException("manifest_unavailable", unavailable);

@@ -35,9 +35,12 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 import org.jfzr.data.SaveGuardianService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.sqlite.SQLiteConnection;
 
 final class GmManualBackupStore {
+  private static final Logger LOG = LoggerFactory.getLogger(GmManualBackupStore.class);
   private static final int CHUNK = 262144;
   private static final int MAX_INDEX_BYTES = 16_777_216;
   private static final int MAX_LIST_ROWS = 256;
@@ -230,6 +233,8 @@ final class GmManualBackupStore {
               .sorted(Comparator.reverseOrder())
               .limit(MAX_LIST_ROWS)
               .toList();
+    } catch (NoSuchFileException vanished) {
+      return;
     }
     for (Path path : candidates) {
       ScannedBackup entry = readManifestEntry(path, channel);
@@ -240,24 +245,29 @@ final class GmManualBackupStore {
   }
 
   private static ScannedBackup readManifestEntry(Path path, String channel) throws Exception {
-    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-      return null;
-    }
-    long size = Files.size(path);
-    if (size > MAX_INDEX_BYTES) {
-      return null;
-    }
     String name = path.getFileName().toString();
     if (!MANIFEST_PATTERN.matcher(name).matches()) {
       return null;
     }
-    String digest = hash(Files.readAllBytes(path));
-    long modified = Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis();
+    byte[] bytes;
+    long modified;
+    try {
+      bytes = checkedRead(path, MAX_INDEX_BYTES);
+      modified = Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis();
+    } catch (NoSuchFileException | IllegalArgumentException skipped) {
+      return null;
+    } catch (IOException ex) {
+      if (Files.isSymbolicLink(path)) {
+        return null;
+      }
+      throw ex;
+    }
+    String digest = hash(bytes);
     Map<String, Object> row =
         Map.of(
             "manifest", name,
             "indexVerified", name.endsWith(digest + ".idx"),
-            "size", size,
+            "size", (long) bytes.length,
             "channel", channel);
     return new ScannedBackup(modified, name, row);
   }
@@ -324,7 +334,11 @@ final class GmManualBackupStore {
             : Long.parseLong(prior.getFirst().getFileName().toString().substring(0, 16)) + 1;
     Path manifest = dir.resolve(String.format(Locale.ROOT, "%016d-%s.idx", next, hash(body)));
     store(manifest, body);
-    rotate(dir, retain);
+    try {
+      rotate(dir, retain);
+    } catch (Exception ex) {
+      LOG.warn("Manual backup rotation failed after publishing {}", manifest.getFileName(), ex);
+    }
     return manifest;
   }
 
@@ -365,12 +379,17 @@ final class GmManualBackupStore {
   }
 
   private static List<String> verifyIndex(Path manifest) throws Exception {
-    if (Files.isSymbolicLink(manifest)
-        || Files.size(manifest) > MAX_INDEX_BYTES
-        || !manifest.toString().endsWith(hash(Files.readAllBytes(manifest)) + ".idx")) {
+    byte[] bytes;
+    try {
+      bytes = checkedRead(manifest, MAX_INDEX_BYTES);
+    } catch (IllegalArgumentException ex) {
+      throw new IOException("Snapshot index mismatch", ex);
+    }
+    String name = manifest.getFileName().toString();
+    if (!name.endsWith(hash(bytes) + ".idx")) {
       throw new IOException("Snapshot index mismatch");
     }
-    List<String> ids = Files.readAllLines(manifest);
+    List<String> ids = List.of(new String(bytes, StandardCharsets.US_ASCII).split("\n", -1));
     if (ids.isEmpty() || ids.stream().anyMatch(id -> !HASH_PATTERN.matcher(id).matches())) {
       throw new IOException("Bad snapshot index");
     }

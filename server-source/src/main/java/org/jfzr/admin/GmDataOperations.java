@@ -620,7 +620,7 @@ final class GmDataOperations {
   }
 
   Map<String, Object> triggerBackup(AdminAuth.Login user) throws Exception {
-    int keep = Integer.getInteger("jfzr.p9.keep", 5);
+    int keep = GmManualBackupStore.clampedKeep();
     SaveGuardianService shared = services.sharedGuardian();
     String mode = shared != null ? "shared" : "ephemeral";
     String requestId = UUID.randomUUID().toString();
