@@ -1,5 +1,5 @@
-/* 【模块职责】执行骰子词条洗练（0xC844）的归属校验、原子扣费、权重抽词条、持久化与回包编码。
- * 【上游入口与下游输出】由 P12InventoryTransformService 委托；读写 character_inventory、game_character 与 p12_dice_reforge_state。
+/* 【模块职责】执行骰子词条洗练（主入口 0xC843，兼容别名 0xC844）的归属校验、原子扣费、权重抽词条、持久化与回包编码。
+ * 【上游入口与下游输出】由 P12WaveRouter 载荷判别并经 P12InventoryTransformService 委托；读写 character_inventory、game_character 与 p12_dice_reforge_state。
  * 【线程模型与不变量】先独立提交 DDL，再在单次 runAtomic 内完成扣费与落盘；缺配置或异常一律 fail-closed。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改动扣费、锁定或编码后运行 ReforgeDiceRegression 与 P12AllWavesRegression。
  */
@@ -50,6 +50,14 @@ public final class ReforgeDiceService {
 
   private record ReforgeOutcome(
       Map<Integer, String> optionsBySlot, boolean goldDeducted, List<InventorySlotSync> syncedSlots) {}
+
+  public static boolean matchesReforgePayload(Session clientSession, Packet packet) {
+    if (clientSession == null || packet == null) {
+      return false;
+    }
+    byte[] payload = EconomyEnvelope.body(clientSession, packet, MIN_BODY_BYTES, MAX_BODY_BYTES);
+    return decodeRequest(payload) != null;
+  }
 
   public static void handleReforgeDice(
       P12WaveStateDao stateDao,

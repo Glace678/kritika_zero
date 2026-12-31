@@ -9,6 +9,7 @@ import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.jfzr.physics.Vec;
@@ -124,12 +125,14 @@ public final class BilinearWaterTile {
         if (divisions < 1 || divisions > 64) {
             throw new IllegalArgumentException("Use one through 64 conforming subdivisions per axis");
         }
-        double[] axisX = axis(bounds.minimum().x(), bounds.maximum().x(), divisions);
-        double[] axisZ = axis(bounds.minimum().y(), bounds.maximum().y(), divisions);
+        double[] axisX = axis(bounds.minimum().x(), bounds.maximum().x(), minX, maxX, divisions);
+        double[] axisZ = axis(bounds.minimum().y(), bounds.maximum().y(), minZ, maxZ, divisions);
         double[][] depth = sampleGrid(axisX, axisZ);
-        List<Cell> cells = new ArrayList<>(divisions * divisions);
-        for (int z = 0; z < divisions; z++) {
-            for (int x = 0; x < divisions; x++) {
+        int countX = axisX.length - 1;
+        int countZ = axisZ.length - 1;
+        List<Cell> cells = new ArrayList<>(countX * countZ);
+        for (int z = 0; z < countZ; z++) {
+            for (int x = 0; x < countX; x++) {
                 Tile subcell = new Tile(new Point2(axisX[x], axisZ[z]), new Point2(axisX[x + 1], axisZ[z + 1]));
                 double upper = maxCorners(depth, x, z);
                 cells.add(new Cell(subcell, new Surface(upper, drag, limit)));
@@ -138,29 +141,24 @@ public final class BilinearWaterTile {
         return List.copyOf(cells);
     }
 
-    private static double[] axis(double minimum, double maximum, int divisions) {
-        double[] coordinates = new double[divisions + 1];
-        coordinates[0] = minimum;
-        BigDecimal min = new BigDecimal(minimum);
-        BigDecimal max = new BigDecimal(maximum);
+    private static double[] axis(double minimum, double maximum, BigDecimal min, BigDecimal max, int divisions) {
+        double[] buffer = new double[divisions + 1];
+        int count = 0;
+        buffer[count++] = minimum;
         BigDecimal divisor = BigDecimal.valueOf(divisions);
         for (int index = 1; index < divisions; index++) {
             BigDecimal weighted = min.multiply(BigDecimal.valueOf(divisions - index))
                 .add(max.multiply(BigDecimal.valueOf(index)));
             double coordinate = weighted.divide(divisor, AXIS).doubleValue();
-            if (!Double.isFinite(coordinate)) {
-                throw new IllegalArgumentException("Subdivision coordinate is outside finite binary64 range");
+            if (coordinate == 0.0) {
+                coordinate = 0.0;
             }
-            coordinates[index] = coordinate;
-        }
-        coordinates[divisions] = maximum;
-        for (int index = 0; index < divisions; index++) {
-            if (!(coordinates[index] < coordinates[index + 1])) {
-                throw new IllegalArgumentException(
-                    "Subdivision granularity exceeds binary64 precision for axis [" + minimum + ", " + maximum + "]");
+            if (coordinate > buffer[count - 1] && coordinate < maximum) {
+                buffer[count++] = coordinate;
             }
         }
-        return coordinates;
+        buffer[count++] = maximum;
+        return Arrays.copyOf(buffer, count);
     }
 
     private double[][] sampleGrid(double[] axisX, double[] axisZ) {

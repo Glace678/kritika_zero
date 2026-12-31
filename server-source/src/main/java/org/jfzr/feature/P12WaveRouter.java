@@ -52,6 +52,11 @@ public final class P12WaveRouter {
     0x0019, 0x764E, 0xA528, 0x35DF, 0x38F0, 0xA14C, 0xD9D9, 0xDCE6
   };
   private static final boolean[] REDLINE_TABLE = buildRedlineTable();
+  private static final Set<Integer> DIRECT_OWNED_OVERLAP =
+      Set.of(
+          0x082F, 0x22E3, 0x327F, 0x4063, 0x4247, 0x4350, 0x6ED8, 0x6FCB,
+          0x77D2, 0x8192, 0x8674, 0x8712, 0xA12B, 0xC01A, 0xC3A1, 0xEA01,
+          0xF0B6, 0x67B6, 0xA84E, 0xFE79);
 
   private static final Object BATCH_LOCK = new Object();
   private static final ConcurrentHashMap<Database, SqliteWriteBatchEngine> FAST_ENGINES =
@@ -70,6 +75,10 @@ public final class P12WaveRouter {
 
   public static boolean isRedlineOpcode(int opcode) {
     return opcode >= 0 && opcode < MAX_OPCODE_SLOTS && REDLINE_TABLE[opcode];
+  }
+
+  public static boolean isDirectOwnedOverlap(int opcode) {
+    return DIRECT_OWNED_OVERLAP.contains(opcode);
   }
 
   public static SqliteWriteBatchEngine batchEngineFor(Database database) {
@@ -136,12 +145,19 @@ public final class P12WaveRouter {
   }
 
   public static boolean tryHandle(GameContext context, Session clientSession, Packet packet) {
-    if (!isEnabled() || context == null || clientSession == null || packet == null) {
+    if (!isEnabled()
+        || context == null
+        || clientSession == null
+        || packet == null
+        || clientSession.isRevoked()
+        || !context.sessions().isActiveAccountOwner(clientSession)
+        || (clientSession.gate() != null && clientSession.gate().isOpen())
+        || clientSession.characterId() <= 0) {
       return false;
     }
     int opcode = packet.opcode();
     P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
-    if (isRedlineOpcode(opcode) || routeSchema == null) {
+    if (isRedlineOpcode(opcode) || isDirectOwnedOverlap(opcode) || routeSchema == null) {
       return false;
     }
     if (!isSceneAllowed(routeSchema, clientSession)) {
@@ -174,6 +190,7 @@ public final class P12WaveRouter {
       Packet packet,
       P12StockSyncSender.PostCommitSync postSync) {
     AtomicReference<AutoBattleRooms.OpponentEndPush> opponentPush = new AtomicReference<>();
+    List<Packet> pendingReplies = new ArrayList<>();
     boolean handled =
         dispatchInternal(
             context,
@@ -181,10 +198,13 @@ public final class P12WaveRouter {
             batchEngine,
             clientSession,
             packet,
-            reply -> context.sendPacket(clientSession, reply),
+            pendingReplies::add,
             postSync,
             opponentPush);
     postSync.flush(context, clientSession);
+    for (Packet reply : pendingReplies) {
+      context.sendPacket(clientSession, reply);
+    }
     AutoBattleRooms.OpponentEndPush push = opponentPush.get();
     if (push != null) {
       pushAutoBattleEndToOpponent(context, batchEngine, clientSession, packet.opcode(), push);
@@ -220,11 +240,11 @@ public final class P12WaveRouter {
       return false;
     }
     int opcode = packet.opcode();
-    if (isRedlineOpcode(opcode)) {
+    if (isRedlineOpcode(opcode) || isDirectOwnedOverlap(opcode)) {
       return false;
     }
-    P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
-    if (routeSchema == null) {
+    P12BinaryWireCodec.RouteSchema routeSchema = resolveRouteSchema(clientSession, packet);
+    if (routeSchema == null || clientSession.characterId() <= 0) {
       return false;
     }
     if (clientSession.channel() != null && !isSceneAllowed(routeSchema, clientSession)) {
@@ -237,7 +257,7 @@ public final class P12WaveRouter {
     }
     P12WaveStateDao stateDao =
         resolveStateDao(database, explicitBatchEngine, clientSession.channel());
-    int characterId = Math.max(0, clientSession.characterId());
+    int characterId = clientSession.characterId();
     Map<String, Object> overrides =
         P12WaveHandlers.applyBusinessLogic(context, stateDao, clientSession, routeSchema, packet);
     Object rawPush = overrides.remove(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
@@ -336,10 +356,29 @@ public final class P12WaveRouter {
     }
     return null;
   }
+  private static final String[] TOWN_PUSH_KEYS = {
+    P12TownParcelSupportService.SUMMON_NPC_PUSH_KEY,
+    P12TownParcelSupportService.EXP_SUPPORT_COUNT_PUSH_KEY,
+    P12TownParcelSupportService.EXP_SUPPORT_SYNC_PUSH_KEY
+  };
+
+  private static P12BinaryWireCodec.RouteSchema resolveRouteSchema(
+      Session clientSession, Packet packet) {
+    int opcode = packet.opcode();
+    if (opcode == P12EconomyService.OP_CASH_EXCHANGE_BUY_INFO
+        && ReforgeDiceService.matchesReforgePayload(clientSession, packet)) {
+      P12BinaryWireCodec.RouteSchema reforgeSchema =
+          P12BinaryWireCodec.route(P12InventoryTransformService.OP_REFORGE_DICE);
+      if (reforgeSchema != null) {
+        return reforgeSchema;
+      }
+    }
+    return P12BinaryWireCodec.route(opcode);
+  }
 
   private static void emitPushPackets(
       Session clientSession, Map<String, Object> overrides, Consumer<Packet> replySink) {
-    if (replySink == null || clientSession.channel() == null) {
+    if (replySink == null || clientSession.channel() == null || overrides == null) {
       return;
     }
     Object raw = overrides.get(org.jfzr.world.zenithboss.WorldBossQueries.PUSH_PACKETS_KEY);
@@ -348,6 +387,11 @@ public final class P12WaveRouter {
         if (item instanceof Packet pushPacket) {
           replySink.accept(pushPacket);
         }
+      }
+    }
+    for (String key : TOWN_PUSH_KEYS) {
+      if (overrides.get(key) instanceof Packet pushPacket) {
+        replySink.accept(pushPacket);
       }
     }
   }

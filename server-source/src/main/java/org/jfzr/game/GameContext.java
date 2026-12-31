@@ -116,47 +116,47 @@ public final class GameContext implements AutoCloseable {
   GameContext(ServerConfig serverConfig, Database inputDatabase, WaveSpawner.View stages) {
     this.config = serverConfig;
     this.database = inputDatabase;
-    NpcClassifier.bindSources(serverConfig.effectiveResourceRoot(), inputDatabase);
-    WaveSpawner.publish(stages);
-    this.accounts = new AccountDao(inputDatabase);
-    this.characters = new CharacterDao(inputDatabase);
-    this.progression = new CharacterProgressionDao(inputDatabase);
-    this.progressDao = new CharacterProgressDao(inputDatabase);
-    this.tutorialDao = new CharacterTutorialDao(inputDatabase);
-    this.stageLicenseDao = new StageLicenseDao(inputDatabase);
-    this.opcodes = OpcodeRegistry.load();
-    this.frameUids = new FrameUidDao(inputDatabase);
-    this.inventories = new InventoryDao(inputDatabase);
-    this.features = new FeatureHandler(this);
-    this.classSkills = new ClassSkillDao(inputDatabase);
-    this.weaponUids = new WeaponUidDao(inputDatabase);
-    this.stageInfos = new StageInfoDao(inputDatabase);
-
-    GameStartupData.registerQuestNpcs(inputDatabase);
-
-    this.questDao = new QuestDao(inputDatabase);
-    this.popStageDao = new PopStageDao(inputDatabase);
-    this.equipmentDao = new EquipmentDao(inputDatabase, serverConfig.resourceRoot());
-    InventoryItemBusiness.bind(inputDatabase, this.equipmentDao);
-    this.playerStatuses = new PlayerStatusCalculator(inputDatabase, serverConfig.resourceRoot());
-    var resourcePath = java.nio.file.Path.of(serverConfig.effectiveResourceRoot());
-    this.skillBlessings = org.jfzr.combat.SkillBlessingBook.load(inputDatabase, resourcePath);
-    this.nativeLaunches = org.jfzr.combat.NativeLaunchBook.load(inputDatabase, resourcePath);
-    this.frameUids.ensureSchema();
-    RoleTemplates.bindDatabase(inputDatabase);
-    CreateReplyBuilder.bind(this);
-    log.info("角色资料使用独立编码器与持久化业务数据");
-    this.frameCodec =
-        new FrameCodec(
-            serverConfig.frameMode() == ServerConfig.FrameMode.DUMP
-                ? FrameCodec.Mode.DUMP
-                : FrameCodec.Mode.FRAMED,
-            serverConfig.frameDumpLimit());
-    this.loginFrames = new LoginBusinessFrames(this);
-    players.beginReturneeTracking(serverConfig, inputDatabase);
-    this.authoredPractice = org.jfzr.physics.authored.PracticeSceneBackend.configured(
-        nativeLaunches.verifiedPracticeTimeline());
-    this.zenithPillars = org.jfzr.feature.zenith.ZenithPillarHub.create(resourcePath);
+    try {
+      NpcClassifier.bindSources(serverConfig.effectiveResourceRoot(), inputDatabase);
+      WaveSpawner.publish(stages);
+      this.accounts = new AccountDao(inputDatabase);
+      this.characters = new CharacterDao(inputDatabase);
+      this.progression = new CharacterProgressionDao(inputDatabase);
+      this.progressDao = new CharacterProgressDao(inputDatabase);
+      this.tutorialDao = new CharacterTutorialDao(inputDatabase);
+      this.stageLicenseDao = new StageLicenseDao(inputDatabase);
+      this.opcodes = OpcodeRegistry.load();
+      this.frameUids = new FrameUidDao(inputDatabase);
+      this.inventories = new InventoryDao(inputDatabase);
+      this.classSkills = new ClassSkillDao(inputDatabase);
+      this.weaponUids = new WeaponUidDao(inputDatabase);
+      this.stageInfos = new StageInfoDao(inputDatabase);
+      GameStartupData.registerQuestNpcs(inputDatabase);
+      this.questDao = new QuestDao(inputDatabase);
+      this.popStageDao = new PopStageDao(inputDatabase);
+      this.equipmentDao = new EquipmentDao(inputDatabase, serverConfig.resourceRoot());
+      InventoryItemBusiness.bind(inputDatabase, this.equipmentDao);
+      this.playerStatuses = new PlayerStatusCalculator(inputDatabase, serverConfig.resourceRoot());
+      var resourcePath = Path.of(serverConfig.effectiveResourceRoot());
+      this.skillBlessings = org.jfzr.combat.SkillBlessingBook.load(inputDatabase, resourcePath);
+      this.nativeLaunches = org.jfzr.combat.NativeLaunchBook.load(inputDatabase, resourcePath);
+      this.frameUids.ensureSchema();
+      RoleTemplates.bindDatabase(inputDatabase);
+      FrameCodec.Mode codecMode = serverConfig.frameMode() == ServerConfig.FrameMode.DUMP
+          ? FrameCodec.Mode.DUMP : FrameCodec.Mode.FRAMED;
+      this.frameCodec = new FrameCodec(codecMode, serverConfig.frameDumpLimit());
+      this.authoredPractice = org.jfzr.physics.authored.PracticeSceneBackend.configured(
+          nativeLaunches.verifiedPracticeTimeline());
+      this.zenithPillars = org.jfzr.feature.zenith.ZenithPillarHub.create(resourcePath);
+      this.loginFrames = new LoginBusinessFrames(this);
+      this.features = new FeatureHandler(this);
+      players.beginReturneeTracking(serverConfig, inputDatabase);
+      log.info("角色资料使用独立编码器与持久化业务数据");
+      CreateReplyBuilder.bind(this);
+    } catch (RuntimeException | Error failure) {
+      closeOwnedResources(failure);
+      throw failure;
+    }
   }
 
   void usePreloadedQuests(QuestRuntimeDao ready) { catalogs.accept(ready); }
@@ -206,14 +206,15 @@ public final class GameContext implements AutoCloseable {
 
   public org.jfzr.feature.zenith.ZenithPillarHub zenithPillars() { return this.zenithPillars; }
   public static GameContext create(ServerConfig serverConfig) {
-    Locale.preloadAsync(serverConfig.resourceRoot());
-    GameContext gameContext = openGameData(serverConfig);
     WhoAreYou.selfCheck();
     WorldStatusPush.selfCheck();
     SboxCryptorGenerator.verify();
     if (!StreamHash.selfCheck()) {
       throw new IllegalStateException("StreamHash \u81ea\u68c0\u5931\u8d25");
-    } else {
+    }
+    Locale.preloadAsync(serverConfig.resourceRoot());
+    GameContext gameContext = openGameData(serverConfig);
+    try {
       log.info(
           "\u4e0a\u4e0b\u6587\u5c31\u7eea | \u5e27\u6a21\u5f0f={} | opcode \u8868={} \u6761 |"
               + " WhoAreYou={}",
@@ -223,6 +224,9 @@ public final class GameContext implements AutoCloseable {
             WhoAreYou.describe(WhoAreYou.buildBody(1))
           });
       return gameContext;
+    } catch (RuntimeException | Error failure) {
+      gameContext.closeOwnedResources(failure);
+      throw failure;
     }
   }
 
@@ -435,24 +439,34 @@ public final class GameContext implements AutoCloseable {
   @Override
   public void close() {
     log.info("\u5173\u95ed\u4e0a\u4e0b\u6587");
-    closeQuietly("features", () -> this.features.close());
-    closeQuietly("character-guides", () -> players.guides.close());
-    closeQuietly("returnee-tracking", () -> players.closeReturneeTracking());
-    closeQuietly("authored-practice", this::closeAuthoredPractice);
-    closeQuietly("zenith-pillars", this::detachZenithPillars);
-    closeQuietly("frame-journal", () -> journal.close());
-    closeQuietly("database", () -> this.database.close());
+    closeOwnedResources(null);
   }
 
-  private void closeAuthoredPractice() {
+  private void closeOwnedResources(Throwable primaryFailure) {
+    runCleanupStep(() -> this.features.close(), primaryFailure);
+    runCleanupStep(() -> players.guides.close(), primaryFailure);
+    runCleanupStep(() -> players.closeReturneeTracking(), primaryFailure);
+    runCleanupStep(journal::close, primaryFailure);
     if (authoredPractice != null) {
-      authoredPractice.close();
+      runCleanupStep(authoredPractice::close, primaryFailure);
+    }
+    if (zenithPillars != null) {
+      runCleanupStep(zenithPillars::detachIfActive, primaryFailure);
+    }
+    if (database != null) {
+      runCleanupStep(database::close, primaryFailure);
     }
   }
 
-  private void detachZenithPillars() {
-    if (zenithPillars != null) {
-      zenithPillars.detachIfActive();
+  private static void runCleanupStep(Runnable action, Throwable primaryFailure) {
+    try {
+      action.run();
+    } catch (RuntimeException | Error closeFailure) {
+      if (primaryFailure != null) {
+        primaryFailure.addSuppressed(closeFailure);
+      } else {
+        log.warn("关闭上下文子资源失败", closeFailure);
+      }
     }
   }
 

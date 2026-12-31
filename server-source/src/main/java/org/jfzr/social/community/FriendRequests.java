@@ -21,6 +21,8 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -113,13 +115,13 @@ public final class FriendRequests {
       }
     }
     body.done();
+    if (opcode == OP_CANCEL_BEST_FRIEND) {
+      cancelBestFriend(target);
+      return;
+    }
     long accountId = accountFields(target);
     require(claimed == 0 || claimed == accountId, "account identity mismatch");
     if (opcode == OP_SEARCH_ACCOUNT) {
-      return;
-    }
-    if (opcode == OP_CANCEL_BEST_FRIEND) {
-      ledger.removeBestFriend(target, accountId);
       return;
     }
     if (opcode == OP_RESP_ADD_BEST_FRIEND) {
@@ -132,7 +134,19 @@ public final class FriendRequests {
     } else if (opcode == OP_ADD_BEST_FRIEND) {
       ledger.requireInvitationsAllowed(accountId, 0);
     }
-    ledger.save(target, BEST);
+    ledger.insertOnce(target, BEST);
+  }
+
+  private void cancelBestFriend(String target) throws SQLException {
+    OptionalLong targetAccountId = CommunityIdentity.findAccountAnyStatus(connection, target);
+    if (targetAccountId.isPresent()) {
+      require(targetAccountId.getAsLong() != actor.accountId(), "self relationship");
+    }
+    fields.put("TargetAccountId", target);
+    fields.put("TargetOidAccount", targetAccountId.orElse(0L));
+    fields.put("RequesterAccountId", actor.login());
+    fields.put("RequesterOidAccount", actor.accountId());
+    ledger.removeBestFriendAnyStatus(target, targetAccountId);
   }
 
   private long accountFields(String target) throws SQLException {
@@ -430,6 +444,10 @@ public final class FriendRequests {
       require(actor.name().equals(body.id()), "not the requesting character");
     }
     body.done();
+    if (opcode == OP_DELETE_FRIEND || opcode == OP_CANCEL_ADD_FRIEND || opcode == OP_DELETE_BLOCKING) {
+      cleanupPlayerRelation(opcode, name);
+      return;
+    }
     CommunityIdentity target = CommunityIdentity.player(connection, name);
     require(target.accountId() != actor.accountId(), "self relationship");
     fields.put("TargetPlayerId", target.name());
@@ -442,6 +460,28 @@ public final class FriendRequests {
     applyPlayer(opcode, response, target);
   }
 
+  private void cleanupPlayerRelation(int opcode, String name) throws SQLException {
+    require(!actor.name().equals(name), "self relationship");
+    fields.put("TargetPlayerId", name);
+    fields.put("RequesterPlayerId", actor.name());
+    fields.put("CharacterName", name);
+    switch (opcode) {
+      case OP_DELETE_FRIEND -> {
+        OptionalInt activePeer = ledger.findActivePeerCharacterId(name);
+        ledger.removeFriendByName(name);
+        if (activePeer.isPresent()) {
+          int peerCharId = activePeer.getAsInt();
+          String actorName = actor.name();
+          postCommitPushes.add(() -> FriendPushBridge.pushChangeFriendInfo(
+              peerCharId, actorName, "Delete", "", false, 0L));
+        }
+      }
+      case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriendByName(name);
+      case OP_DELETE_BLOCKING -> ledger.remove(name, BLOCKED);
+      default -> throw new BusinessRejectionException("unrecognised friend operation");
+    }
+  }
+
   private void applyPlayer(int opcode, int response, CommunityIdentity target) throws SQLException {
     String name = target.name();
     String actorName = actor.name();
@@ -449,7 +489,7 @@ public final class FriendRequests {
     switch (opcode) {
       case OP_ADD_FRIEND -> {
         ledger.requireInvitationsAllowed(target.accountId(), targetCharId);
-        long oidApply = ledger.save(name, FRIEND);
+        long oidApply = ledger.insertOnce(name, FRIEND);
         fields.put("OidFriend_Apply", oidApply);
         postCommitPushes.add(
             () -> FriendPushBridge.pushChangeFriendApplyInfo(targetCharId, oidApply, 1, actorName));
@@ -462,7 +502,7 @@ public final class FriendRequests {
         } else {
           ledger.requireIncomingInvite(FRIEND, target.accountId(), targetCharId);
           ledger.requireNotMutuallyBlocked(target.accountId());
-          ledger.save(name, FRIEND);
+          ledger.insertOnce(name, FRIEND);
           populateAcceptedFriendInfo(target);
           postCommitPushes.add(() -> FriendPushBridge.pushChangeFriendInfo(
               targetCharId, actorName, "Add", "", true, 0L));
@@ -473,13 +513,6 @@ public final class FriendRequests {
         ledger.clearFriendlyRelationsOnBlock(target);
         ledger.breakMentorBindings(target.accountId());
       }
-      case OP_DELETE_FRIEND -> {
-        ledger.removeFriend(target);
-        postCommitPushes.add(() -> FriendPushBridge.pushChangeFriendInfo(
-            targetCharId, actorName, "Delete", "", false, 0L));
-      }
-      case OP_CANCEL_ADD_FRIEND -> ledger.cancelPendingFriend(target);
-      case OP_DELETE_BLOCKING -> ledger.remove(name, BLOCKED);
       case OP_CHANGE_MEMO -> ledger.memo(name, FRIEND, (String) fields.get("Memo"));
       case OP_CHANGE_BLOCKING ->
           fields.put("OidFriend_Block", ledger.memo(name, BLOCKED, (String) fields.get("Memo")));

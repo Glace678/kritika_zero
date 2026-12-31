@@ -183,20 +183,20 @@ public final class ExpandedExplorationNav {
   }
 
   public int cellAt(double xMm, double zMm) {
-    if (!Double.isFinite(xMm) || !Double.isFinite(zMm)
-        || xMm < grid.originX || zMm < grid.originZ) {
+    if (!Double.isFinite(xMm) || !Double.isFinite(zMm)) {
       return -1;
     }
-    double x = (xMm - grid.originX) / grid.step;
-    double z = (zMm - grid.originZ) / grid.step;
-    if (!(x >= 0 && x < grid.width && z >= 0 && z < grid.height)) {
+    long minX = grid.originX;
+    long maxX = minX + (long) grid.width * grid.step;
+    long minZ = grid.originZ;
+    long maxZ = minZ + (long) grid.height * grid.step;
+    if (!(xMm >= (double) minX && xMm < (double) maxX && zMm >= (double) minZ && zMm < (double) maxZ)) {
       return -1;
     }
-    int col = (int) Math.floor(x);
-    int row = (int) Math.floor(z);
-    if (col < 0 || col >= grid.width || row < 0 || row >= grid.height) {
-      return -1;
-    }
+    long fx = (long) Math.floor(xMm);
+    long fz = (long) Math.floor(zMm);
+    int col = (int) Math.floorDiv(fx - minX, grid.step);
+    int row = (int) Math.floorDiv(fz - minZ, grid.step);
     int id = row * grid.width + col;
     return floors.containsKey(id) ? id : -1;
   }

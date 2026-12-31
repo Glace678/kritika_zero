@@ -13,6 +13,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Optional;
+import java.util.OptionalLong;
 import org.jfzr.session.Session;
 
 public record CommunityIdentity(
@@ -82,6 +83,21 @@ public record CommunityIdentity(
     }
   }
 
+  static OptionalLong findAccountAnyStatus(Connection connection, String login) throws SQLException {
+    try (PreparedStatement statement = connection.prepareStatement(
+        "SELECT id FROM account WHERE login=?")) {
+      statement.setString(1, login);
+      try (ResultSet rows = statement.executeQuery()) {
+        if (!rows.next()) {
+          return OptionalLong.empty();
+        }
+        long oid = rows.getLong(1);
+        require(oid > 0 && !rows.next(), "ambiguous account");
+        return OptionalLong.of(oid);
+      }
+    }
+  }
+
   static boolean hasTables(Connection connection, String... names) throws SQLException {
     StringBuilder sql = new StringBuilder(
         "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN (");
@@ -143,7 +159,6 @@ public record CommunityIdentity(
         + " FROM game_character ch JOIN account a ON a.id=ch.account_id"
         + " WHERE ch.delete_at IS NULL AND a.banned=0 AND " + filter;
   }
-
   private static CommunityIdentity unique(Connection connection, String sql, Object parameter)
       throws SQLException {
     try (PreparedStatement statement = connection.prepareStatement(sql)) {

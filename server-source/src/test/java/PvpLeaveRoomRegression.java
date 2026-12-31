@@ -31,6 +31,7 @@ public final class PvpLeaveRoomRegression {
       testLeaveRoomDoesNotDeleteMatchQueue(dao);
       testWaitingHostTransferAutoBalancesNewJoinerAndCanStart(dao);
       testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(dao);
+      testSpectatorDoesNotBlockCountdownOrForfeit(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -252,6 +253,84 @@ public final class PvpLeaveRoomRegression {
         "new host playerB started party room without new joiner");
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
         "party room transitioned to PLAYING");
+  }
+
+  private static void testSpectatorDoesNotBlockCountdownOrForfeit(P12WaveStateDao dao) throws Exception {
+    // 1. Custom PLAYING room with spectator: countdown completes for combatants, spectator leave is isolated.
+    int host = 9601;
+    int guest = 9602;
+    int watcher = 9603;
+    int customRoom = PvpMatchService.createRoom(dao, host, "CHost", "WatchCustom", "1V1", "Arena01", 2, 3, false);
+    check(customRoom > 0, "custom room created");
+    check(PvpMatchService.joinRoom(dao, customRoom, guest, "CGuest", 2), "guest joined custom room");
+    check(Integer.valueOf(0).equals(send(dao, guest, "CGuest", PvpMatchService.OP_READY, new byte[0])),
+        "custom guest ready");
+    check(Integer.valueOf(0).equals(send(dao, host, "CHost", PvpMatchService.OP_START_PVP, new byte[0])),
+        "custom room started");
+
+    byte[] watchBody = new PacketWriter().u32(customRoom).u16(0).u8(1).toByteArray();
+    check("OK".equals(send(dao, watcher, "CWatcher", PvpMatchService.OP_JOIN_ROOM, watchBody)),
+        "spectator joined custom playing room");
+    check(queryInt(dao, "SELECT list_type FROM pvp_room_member WHERE room_serial=" + customRoom
+        + " AND character_id=" + watcher) == 1, "spectator stored with list_type=1");
+
+    check(Integer.valueOf(0).equals(send(dao, host, "CHost", PvpMatchService.OP_COUNTDOWN_END, new byte[0])),
+        "host countdown end");
+    check(Integer.valueOf(0).equals(send(dao, guest, "CGuest", PvpMatchService.OP_COUNTDOWN_END, new byte[0])),
+        "guest countdown end");
+    check(queryInt(dao, "SELECT countdown_completed FROM pvp_room_round_state WHERE room_serial="
+        + customRoom) == 1, "countdown_completed=1 despite spectator not reporting");
+
+    check(Integer.valueOf(0).equals(send(dao, watcher, "CWatcher", PvpMatchService.OP_LEAVE_ROOM, new byte[0])),
+        "spectator leave returns Result=0");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=" + customRoom
+        + " AND character_id=" + watcher) == 0, "spectator removed on leave");
+    check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + customRoom)),
+        "spectator leave did not settle room");
+    check(queryInt(dao, "SELECT host_id FROM pvp_room WHERE room_serial=" + customRoom) == host,
+        "spectator leave did not change host");
+    check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + customRoom) == 0,
+        "spectator leave did not write match history");
+
+    // 2. Ranked PLAYING room with spectator row: combatant leave must still forfeit via recordResult.
+    int rLeaver = 9611;
+    int rOpponent = 9612;
+    int rWatcher = 9613;
+    int rankedRoom = PvpMatchService.createRoom(dao, rLeaver, "RLeaver", "WatchRanked", "1V1", "Arena01", 2, 3, true);
+    check(rankedRoom > 0, "ranked watch room created");
+    check(PvpMatchService.joinRoom(dao, rankedRoom, rOpponent, "ROpp", 2), "ranked opp joined");
+    check(Integer.valueOf(0).equals(send(dao, rOpponent, "ROpp", PvpMatchService.OP_READY, new byte[0])),
+        "ranked opp ready");
+    check(Integer.valueOf(0).equals(send(dao, rLeaver, "RLeaver", PvpMatchService.OP_START_PVP, new byte[0])),
+        "ranked watch room started");
+    try (Connection conn = dao.database().open();
+        PreparedStatement ps = conn.prepareStatement(
+            "INSERT INTO pvp_room_member(room_serial,character_id,player_name,team,slot_index,"
+                + "is_ready,list_type,joined_at) VALUES(?,?,?,0,-1,0,1,?)")) {
+      ps.setInt(1, rankedRoom);
+      ps.setInt(2, rWatcher);
+      ps.setString(3, "RWatcher");
+      ps.setLong(4, System.currentTimeMillis());
+      ps.executeUpdate();
+    }
+
+    check(Integer.valueOf(0).equals(send(dao, rLeaver, "RLeaver", PvpMatchService.OP_COUNTDOWN_END, new byte[0])),
+        "ranked leaver countdown end");
+    check(Integer.valueOf(0).equals(send(dao, rOpponent, "ROpp", PvpMatchService.OP_COUNTDOWN_END, new byte[0])),
+        "ranked opp countdown end");
+    check(queryInt(dao, "SELECT countdown_completed FROM pvp_room_round_state WHERE room_serial="
+        + rankedRoom) == 1, "ranked countdown_completed=1 with spectator present");
+
+    check(Integer.valueOf(0).equals(send(dao, rLeaver, "RLeaver", PvpMatchService.OP_LEAVE_ROOM, new byte[0])),
+        "ranked combatant leave returns Result=0");
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + rankedRoom)),
+        "ranked room settled on combatant leave despite spectator");
+    check(queryInt(dao, "SELECT winner_id FROM pvp_match_history WHERE room_serial=" + rankedRoom) == rOpponent,
+        "ranked opponent awarded win despite spectator");
+    check(queryInt(dao, "SELECT loser_id FROM pvp_match_history WHERE room_serial=" + rankedRoom) == rLeaver,
+        "ranked leaver recorded as loser despite spectator");
+    check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + rLeaver) < 1500,
+        "ranked leaver rating penalized despite spectator");
   }
 
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {

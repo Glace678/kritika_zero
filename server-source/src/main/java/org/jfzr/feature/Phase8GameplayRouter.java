@@ -72,6 +72,15 @@ public final class Phase8GameplayRouter {
   private Phase8GameplayRouter() {}
 
   static boolean handle(GameContext ctx, Session clientSession, Packet packet) {
+    if (ctx == null
+        || clientSession == null
+        || packet == null
+        || clientSession.isRevoked()
+        || !ctx.sessions().isActiveAccountOwner(clientSession)
+        || (clientSession.gate() != null && clientSession.gate().isOpen())
+        || clientSession.characterId() <= 0) {
+      return false;
+    }
     int op = packet.opcode();
     if (op != OP_RIDE_VEHICLE
         && op != OP_DEADLY_SKILL_MODE
@@ -153,6 +162,7 @@ public final class Phase8GameplayRouter {
     for (Session peer : ctx.sessions().byStage(org.jfzr.session.Stage.GAME)) {
       if (peer.channel() != null
           && peer.channel().isActive()
+          && !peer.isRevoked()
           && shouldReceiveVehicleBroadcast(sender, peer)) {
         ctx.sendPacket(peer, reply);
         if (peer == sender) {
@@ -160,13 +170,16 @@ public final class Phase8GameplayRouter {
         }
       }
     }
-    if (!deliveredToSender && sender.channel() != null && sender.channel().isActive()) {
+    if (!deliveredToSender
+        && !sender.isRevoked()
+        && sender.channel() != null
+        && sender.channel().isActive()) {
       ctx.sendPacket(sender, reply);
     }
   }
 
   public static boolean shouldReceiveVehicleBroadcast(Session sender, Session peer) {
-    if (sender == null || peer == null) {
+    if (sender == null || peer == null || peer.isRevoked()) {
       return false;
     }
     if (peer == sender) {
@@ -183,7 +196,14 @@ public final class Phase8GameplayRouter {
       return true;
     }
     String runId = sender.dungeonRunId();
-    return runId != null && !runId.isBlank() && runId.equals(peer.dungeonRunId());
+    if (runId != null && !runId.isBlank()) {
+      return runId.equals(peer.dungeonRunId());
+    }
+    String peerRunId = peer.dungeonRunId();
+    if (peerRunId != null && !peerRunId.isBlank()) {
+      return false;
+    }
+    return sender.stageRoom() != null && peer.stageRoom() == sender.stageRoom();
   }
 
   public static Packet rideVehicleReply(int result, int playerSerial, int vehicleHash) {

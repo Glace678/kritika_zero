@@ -64,8 +64,9 @@ public final class Funnel {
         if (previous.equals(next) || faceKey(previous).equals(faceKey(next))) {
             throw new IllegalArgumentException("Corridor faces must be distinct");
         }
+        List<Edge> nextEdges = next.edges();
         for (Edge edge : previous.edges()) {
-            if (!next.edges().contains(edge)) {
+            if (!nextEdges.contains(edge)) {
                 continue;
             }
             int side = ExactPredicates.orient2d(edge.first(), edge.second(), previous.opposite(edge));

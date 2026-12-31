@@ -697,6 +697,7 @@ public final class PhaseCCombatAiRegression {
     }
     verifyBuffTickSchedulerHardening();
     verifyBuffTickSchedulerFloorGuards();
+    verifyBuffSchedulerStopSyncAndPermanentBuff();
   }
 
   private static void verifyBuffTickSchedulerFloorGuards() {
@@ -757,6 +758,122 @@ public final class PhaseCCombatAiRegression {
           "owner can add new floor after previous floors expire");
       check(buffs.activeFloors(25_000L).isEmpty(),
           "all floors pruned once real clock reaches expiry");
+    }
+  }
+
+  private static void verifyBuffSchedulerStopSyncAndPermanentBuff() throws Exception {
+    verifyBuffSchedulerConcurrentStopNoDeadlock();
+    verifyBuffSchedulerDeathIrreversibleUnderConcurrentHot();
+    verifyBuffSchedulerPermanentBuffAndClockSentinel();
+  }
+
+  private static void verifyBuffSchedulerConcurrentStopNoDeadlock() throws Exception {
+    var enteredCallback = new java.util.concurrent.CountDownLatch(1);
+    var stopStarted = new java.util.concurrent.CountDownLatch(1);
+    var packetCount = new java.util.concurrent.atomic.AtomicInteger();
+    var schedulerRef = new AtomicReference<BuffTickScheduler>();
+    try (BuffTickScheduler buffs = new BuffTickScheduler(
+        10L,
+        packet -> {
+          packetCount.incrementAndGet();
+          if (Thread.currentThread().getName().startsWith("jfzr-buff-tick-")
+              && enteredCallback.getCount() > 0) {
+            enteredCallback.countDown();
+            try {
+              stopStarted.await(500L, java.util.concurrent.TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+              Thread.currentThread().interrupt();
+            }
+            BuffTickScheduler s = schedulerRef.get();
+            if (s != null) {
+              s.activeBuffs(800, System.currentTimeMillis());
+            }
+          }
+        },
+        null)) {
+      schedulerRef.set(buffs);
+      buffs.setActorHp(800, 50.0, 100.0);
+      BuffTickScheduler.BuffSpec hot = new BuffTickScheduler.BuffSpec(
+          "StopRace_Hot", "HOT", 1, 1, 60_000L, 10L, 0.0, 1.0, Map.of(), true, false);
+      buffs.applyBuff(800, 1, hot, System.currentTimeMillis());
+      buffs.start();
+      check(enteredCallback.await(2L, java.util.concurrent.TimeUnit.SECONDS),
+          "background buff tick entered callback before stop");
+      long startNs = System.nanoTime();
+      stopStarted.countDown();
+      buffs.stop();
+      long stopMs = (System.nanoTime() - startNs) / 1_000_000L;
+      check(stopMs < 200L && !buffs.isRunning(),
+          "concurrent stop() completes in < 200ms without 2s deadlock (stopMs=" + stopMs + ")");
+      int countAfterStop = packetCount.get();
+      Thread.sleep(40L);
+      check(packetCount.get() == countAfterStop,
+          "no leaked scheduled ticks emitted after stop()");
+    }
+  }
+
+  private static void verifyBuffSchedulerDeathIrreversibleUnderConcurrentHot() throws Exception {
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, null, null)) {
+      BuffTickScheduler.BuffSpec hot = new BuffTickScheduler.BuffSpec(
+          "DeathRace_Hot", "HOT", 1, 1, 600_000L, 1L, 0.0, 25.0, Map.of(), true, false);
+      buffs.setActorHp(801, 50.0, 100.0);
+      buffs.applyBuff(801, 1, hot, 0L);
+      long clock = 10L;
+      for (int round = 0; round < 100; round++) {
+        buffs.setActorHp(801, 50.0, 100.0);
+        long baseClock = clock;
+        var startGate = new java.util.concurrent.CountDownLatch(1);
+        var ticker = java.util.concurrent.CompletableFuture.runAsync(() -> {
+          try {
+            startGate.await();
+          } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+          }
+          for (int step = 0; step < 30; step++) {
+            buffs.tickOnce(baseClock + step * 5L);
+          }
+        });
+        startGate.countDown();
+        Thread.yield();
+        buffs.setActorHp(801, 0.0, 100.0);
+        ticker.get(4L, java.util.concurrent.TimeUnit.SECONDS);
+        clock = baseClock + 200L;
+        buffs.tickOnce(clock);
+        check(buffs.actorHp(801) == 0.0,
+            "dead actor HP stays 0 under concurrent HoT tickOnce (round=" + round + ")");
+      }
+    }
+  }
+
+  private static void verifyBuffSchedulerPermanentBuffAndClockSentinel() {
+    try (BuffTickScheduler buffs = new BuffTickScheduler(50L, null, null)) {
+      BuffTickScheduler.BuffSpec perm = new BuffTickScheduler.BuffSpec(
+          "Perm_Aura", "AURA", 1, 3, 0L, 0L, 0.0, 0.0, Map.of("AttackPower", 120.0), true, true);
+      BuffTickScheduler.BuffSpec finite = new BuffTickScheduler.BuffSpec(
+          "Temp_Shield", "DEF", 1, 1, 5_000L, 0L, 0.0, 0.0, Map.of("Defense", 30.0), true, false);
+      buffs.applyBuff(802, 1, perm, 1_000L);
+      buffs.applyBuff(802, 1, finite, 1_000L);
+
+      List<BuffTickScheduler.BuffSnapshot> atMax = buffs.activeBuffs(802, Long.MAX_VALUE);
+      check(atMax.size() == 1 && "Perm_Aura".equals(atMax.get(0).buffId()),
+          "activeBuffs(Long.MAX_VALUE) preserves permanent buff");
+      Map<String, Double> deltasAtMax = buffs.activeStatDeltas(802, Long.MAX_VALUE);
+      check(!deltasAtMax.isEmpty() && deltasAtMax.get("AttackPower") == 120.0,
+          "activeStatDeltas(Long.MAX_VALUE) retains permanent buff stats");
+
+      buffs.tickOnce(Long.MAX_VALUE);
+      List<BuffTickScheduler.BuffSnapshot> afterTick = buffs.activeBuffs(802, 2_000L);
+      check(afterTick.size() == 1 && "Perm_Aura".equals(afterTick.get(0).buffId()),
+          "tickOnce(Long.MAX_VALUE) does not remove permanent buff");
+
+      BuffTickScheduler.BuffSnapshot stackedPerm = buffs.applyBuff(802, 1, perm, Long.MAX_VALUE);
+      check(stackedPerm.stacks() == 2,
+          "reapplying permanent buff at Long.MAX_VALUE stacks instead of expiring");
+
+      buffs.applyBuff(802, 1, finite, 2_000L);
+      Map<String, Double> effectiveDeltas = buffs.activeStatDeltas(802);
+      check(effectiveDeltas.get("AttackPower") == 240.0 && effectiveDeltas.get("Defense") == 30.0,
+          "observeNow(Long.MAX_VALUE) does not lock lastObservedNowMs");
     }
   }
 

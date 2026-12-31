@@ -1,0 +1,2250 @@
+{
+  "schema_version": 1,
+  "baseline_commit": "7762519c",
+  "mitigation_note": "当前 SQLite 单库 `BEGIN IMMEDIATE` 串行化缓解，但存在锁序不一致/分库死锁风险",
+  "inversion_count": 43,
+  "cycles_3plus_count": 64,
+  "inversions": [
+    {
+      "pair": [
+        "account",
+        "cash_product"
+      ],
+      "risk": "CRITICAL",
+      "domain": "cash_shop",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/CashShopStore.java",
+          "class": "CashShopStore",
+          "method": "cancelPurchase",
+          "line": 237,
+          "tx_kind": "runAtomic",
+          "from_line": 396,
+          "to_line": 416
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/CashShopStore.java",
+          "class": "CashShopStore",
+          "method": "soloPurchase",
+          "line": 221,
+          "tx_kind": "inTransaction",
+          "from_line": 353,
+          "to_line": 153
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/FeatureSchema.java",
+          "class": "FeatureSchema",
+          "method": "apply",
+          "line": 24,
+          "tx_kind": "WriteTxn",
+          "from_line": 199,
+          "to_line": 179
+        }
+      ]
+    },
+    {
+      "pair": [
+        "account",
+        "character_cash_storage"
+      ],
+      "risk": "CRITICAL",
+      "domain": "cash_shop",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/FeatureLedger.java",
+          "class": "FeatureLedger",
+          "method": "purchase",
+          "line": 182,
+          "tx_kind": "WriteTxn",
+          "from_line": 195,
+          "to_line": 128
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/CashShopStore.java",
+          "class": "CashShopStore",
+          "method": "deliverAndDebit",
+          "line": 124,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 139,
+          "to_line": 153
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/CashShopStore.java",
+          "class": "CashShopStore",
+          "method": "soloPurchase",
+          "line": 221,
+          "tx_kind": "inTransaction",
+          "from_line": 139,
+          "to_line": 153
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/CashShopStore.java",
+          "class": "CashShopStore",
+          "method": "cancelPurchase",
+          "line": 237,
+          "tx_kind": "runAtomic",
+          "from_line": 383,
+          "to_line": 396
+        }
+      ]
+    },
+    {
+      "pair": [
+        "account",
+        "feature_state"
+      ],
+      "risk": "CRITICAL",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/FeatureSchema.java",
+          "class": "FeatureSchema",
+          "method": "resetCashPoint",
+          "line": 159,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 179,
+          "to_line": 180
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/FeatureSchema.java",
+          "class": "FeatureSchema",
+          "method": "apply",
+          "line": 24,
+          "tx_kind": "WriteTxn",
+          "from_line": 216,
+          "to_line": 179
+        }
+      ]
+    },
+    {
+      "pair": [
+        "account",
+        "game_character"
+      ],
+      "risk": "CRITICAL",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/ContractLuckyEngine.java",
+          "class": "ContractLuckyEngine",
+          "method": "handleWave2Packet",
+          "line": 71,
+          "tx_kind": "WriteTxn",
+          "from_line": 1534,
+          "to_line": 1535
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12EntitlementTransactions.java",
+          "class": "P12EntitlementTransactions",
+          "method": "deductCurrency",
+          "line": 1529,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 1534,
+          "to_line": 1535
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12EntitlementTransactions.java",
+          "class": "P12EntitlementTransactions",
+          "method": "resetGachaBoardAtomic",
+          "line": 2424,
+          "tx_kind": "runAtomic",
+          "from_line": 1534,
+          "to_line": 1535
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/admin/GmCharacterOperations.java",
+          "class": "GmCharacterOperations",
+          "method": "applyCharacterUpdates",
+          "line": 250,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 261,
+          "to_line": 268
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/admin/LiveGmOperator.java",
+          "class": "LiveGmOperator",
+          "method": "applyEditCharacterRollback",
+          "line": 712,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 719,
+          "to_line": 728
+        }
+      ]
+    },
+    {
+      "pair": [
+        "auction_bids",
+        "auction_listings"
+      ],
+      "risk": "CRITICAL",
+      "domain": "auction",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/Phase9Auction.java",
+          "class": "Phase9Auction",
+          "method": "placeBid",
+          "line": 225,
+          "tx_kind": "runImmediate",
+          "from_line": 261,
+          "to_line": 267
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/Phase9Auction.java",
+          "class": "Phase9Auction",
+          "method": "executeBid",
+          "line": 243,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 261,
+          "to_line": 267
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/Phase9Auction.java",
+          "class": "Phase9Auction",
+          "method": "buyout",
+          "line": 307,
+          "tx_kind": "runImmediate",
+          "from_line": 350,
+          "to_line": 361
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/Phase9Auction.java",
+          "class": "Phase9Auction",
+          "method": "executeBuyout",
+          "line": 334,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 350,
+          "to_line": 361
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/Phase9Auction.java",
+          "class": "Phase9Auction",
+          "method": "settleCandidateSafely",
+          "line": 473,
+          "tx_kind": "runImmediate",
+          "from_line": 498,
+          "to_line": 526
+        }
+      ]
+    },
+    {
+      "pair": [
+        "cash_point_reset",
+        "feature_state"
+      ],
+      "risk": "CRITICAL",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/FeatureSchema.java",
+          "class": "FeatureSchema",
+          "method": "resetCashPoint",
+          "line": 159,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 166,
+          "to_line": 180
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/FeatureSchema.java",
+          "class": "FeatureSchema",
+          "method": "apply",
+          "line": 24,
+          "tx_kind": "WriteTxn",
+          "from_line": 216,
+          "to_line": 166
+        }
+      ]
+    },
+    {
+      "pair": [
+        "cash_product",
+        "character_cash_storage"
+      ],
+      "risk": "CRITICAL",
+      "domain": "cash_shop",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/CashShopStore.java",
+          "class": "CashShopStore",
+          "method": "soloPurchase",
+          "line": 221,
+          "tx_kind": "inTransaction",
+          "from_line": 353,
+          "to_line": 139
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/CashShopStore.java",
+          "class": "CashShopStore",
+          "method": "cancelPurchase",
+          "line": 237,
+          "tx_kind": "runAtomic",
+          "from_line": 383,
+          "to_line": 416
+        }
+      ]
+    },
+    {
+      "pair": [
+        "cash_purchase_log",
+        "p12_progression_state"
+      ],
+      "risk": "CRITICAL",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12EntitlementTransactions.java",
+          "class": "P12EntitlementTransactions",
+          "method": "resetGachaBoardAtomic",
+          "line": 2424,
+          "tx_kind": "runAtomic",
+          "from_line": 1836,
+          "to_line": 1599
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12EntitlementTransactions.java",
+          "class": "P12EntitlementTransactions",
+          "method": "renewIntrusionShopAtomic",
+          "line": 358,
+          "tx_kind": "runAtomic",
+          "from_line": 496,
+          "to_line": 1836
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_item_enchants",
+        "economy_escrow_enchants"
+      ],
+      "risk": "CRITICAL",
+      "domain": "escrow",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/EnchantWireQueries.java",
+          "class": "EnchantWireQueries",
+          "method": "bindMarketProductEnchants",
+          "line": 136,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 145,
+          "to_line": 155
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/EscrowMetadataSnapshot.java",
+          "class": "EscrowMetadataSnapshot",
+          "method": "restoreEnchants",
+          "line": 211,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 224,
+          "to_line": 233
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/EscrowMetadataSnapshot.java",
+          "class": "EscrowMetadataSnapshot",
+          "method": "captureEnchants",
+          "line": 123,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 128,
+          "to_line": 138
+        }
+      ]
+    },
+    {
+      "pair": [
+        "economy_cash_escrow",
+        "p12_cash_exchange_order"
+      ],
+      "risk": "CRITICAL",
+      "domain": "escrow",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12CashExchange.java",
+          "class": "P12CashExchange",
+          "method": "tryPartialBuyAtomic",
+          "line": 655,
+          "tx_kind": "runAtomic",
+          "from_line": 818,
+          "to_line": 832
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12CashExchange.java",
+          "class": "P12CashExchange",
+          "method": "applyPartialEscrowUpdate",
+          "line": 807,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 818,
+          "to_line": 832
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12CashExchange.java",
+          "class": "P12CashExchange",
+          "method": "unregisterOrderAtomic",
+          "line": 300,
+          "tx_kind": "runAtomic",
+          "from_line": 106,
+          "to_line": 43
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12CashExchange.java",
+          "class": "P12CashExchange",
+          "method": "buyFullOrderAtomic",
+          "line": 499,
+          "tx_kind": "runAtomic",
+          "from_line": 136,
+          "to_line": 43
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java",
+          "class": "P12StockSaveBridge",
+          "method": "unregisterCashExchangeGoldAtomic",
+          "line": 196,
+          "tx_kind": "runAtomic",
+          "from_line": 106,
+          "to_line": 43
+        }
+      ]
+    },
+    {
+      "pair": [
+        "game_character",
+        "p12_betting_ticket"
+      ],
+      "risk": "CRITICAL",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12EconomyService.java",
+          "class": "P12EconomyService",
+          "method": "placeBettingStakeAtomic",
+          "line": 683,
+          "tx_kind": "runAtomic",
+          "from_line": 54,
+          "to_line": 209
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java",
+          "class": "P12StockSaveBridge",
+          "method": "placeBettingStakeAtomic",
+          "line": 277,
+          "tx_kind": "runAtomic",
+          "from_line": 54,
+          "to_line": 209
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12EconomyService.java",
+          "class": "P12EconomyService",
+          "method": "claimSettledBettingPayoutAtomic",
+          "line": 816,
+          "tx_kind": "runAtomic",
+          "from_line": 987,
+          "to_line": 54
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java",
+          "class": "P12StockSaveBridge",
+          "method": "claimBettingRewardAtomic",
+          "line": 319,
+          "tx_kind": "runAtomic",
+          "from_line": 246,
+          "to_line": 54
+        }
+      ]
+    },
+    {
+      "pair": [
+        "game_character",
+        "p12_cash_exchange_order"
+      ],
+      "risk": "CRITICAL",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12CashExchange.java",
+          "class": "P12CashExchange",
+          "method": "registerOrderAtomic",
+          "line": 397,
+          "tx_kind": "runAtomic",
+          "from_line": 54,
+          "to_line": 73
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java",
+          "class": "P12StockSaveBridge",
+          "method": "registerQuotedGoldAtomic",
+          "line": 148,
+          "tx_kind": "runAtomic",
+          "from_line": 54,
+          "to_line": 73
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12CashExchange.java",
+          "class": "P12CashExchange",
+          "method": "buyFullOrderAtomic",
+          "line": 499,
+          "tx_kind": "runAtomic",
+          "from_line": 136,
+          "to_line": 54
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12CashExchange.java",
+          "class": "P12CashExchange",
+          "method": "tryPartialBuyAtomic",
+          "line": 655,
+          "tx_kind": "runAtomic",
+          "from_line": 832,
+          "to_line": 54
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12StockSaveBridge.java",
+          "class": "P12StockSaveBridge",
+          "method": "unregisterCashExchangeGoldAtomic",
+          "line": 196,
+          "tx_kind": "runAtomic",
+          "from_line": 106,
+          "to_line": 54
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_equipment",
+        "character_inventory"
+      ],
+      "risk": "HIGH",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/EquipmentSlots.java",
+          "class": "EquipmentSlots",
+          "method": "ensureDefaults",
+          "line": 132,
+          "tx_kind": "WriteTxn",
+          "from_line": 138,
+          "to_line": 165
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/EquipmentActionDao.java",
+          "class": "EquipmentActionDao",
+          "method": "equipFromBag",
+          "line": 178,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 192,
+          "to_line": 202
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/EquipmentInstances.java",
+          "class": "EquipmentInstances",
+          "method": "prepareEquipmentInstance",
+          "line": 132,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 165,
+          "to_line": 192
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/EquipmentLoadoutSnapshot.java",
+          "class": "EquipmentLoadoutSnapshot",
+          "method": "normalizeIfNeeded",
+          "line": 85,
+          "tx_kind": "WriteTxn",
+          "from_line": 165,
+          "to_line": 192
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_inventory",
+        "equipment_instance_status"
+      ],
+      "risk": "HIGH",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/InventoryActionDao.java",
+          "class": "InventoryActionDao",
+          "method": "applyCashOptionStatusInTx",
+          "line": 422,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 439,
+          "to_line": 444
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/StageSettlementClaims.java",
+          "class": "StageSettlementClaims",
+          "method": "applyRewardMetadata",
+          "line": 173,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 176,
+          "to_line": 187
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BankItemTransfers.java",
+          "class": "BankItemTransfers",
+          "method": "debitBag",
+          "line": 377,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 385,
+          "to_line": 392
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/RepairAndOptionService.java",
+          "class": "RepairAndOptionService",
+          "method": "confirmPendingReidentify",
+          "line": 352,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 636,
+          "to_line": 366
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "tradeInConnection",
+          "line": 69,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 327,
+          "to_line": 342
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "updateSoldInventory",
+          "line": 322,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 327,
+          "to_line": 342
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_inventory",
+        "game_character"
+      ],
+      "risk": "HIGH",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/RepairAndOptionService.java",
+          "class": "RepairAndOptionService",
+          "method": "identify",
+          "line": 397,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 570,
+          "to_line": 61
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12TownRenameGivenNameService.java",
+          "class": "P12TownRenameGivenNameService",
+          "method": "handleCharacterRename",
+          "line": 75,
+          "tx_kind": "runAtomic",
+          "from_line": 288,
+          "to_line": 310
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "tradeInConnection",
+          "line": 69,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 342,
+          "to_line": 129
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/balance/EnhanceService.java",
+          "class": "EnhanceService",
+          "method": "apply",
+          "line": 191,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 467,
+          "to_line": 474
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/balance/Phase3QuestAudit.java",
+          "class": "Phase3QuestAudit",
+          "method": "catalogDraws",
+          "line": 22,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 27,
+          "to_line": 52
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 61,
+          "to_line": 313
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_inventory",
+        "p14_salvage_recovery"
+      ],
+      "risk": "HIGH",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/MerchantRecoveryVault.java",
+          "class": "MerchantRecoveryVault",
+          "method": "restore",
+          "line": 138,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 312,
+          "to_line": 229
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/SalvageRecoveryVault.java",
+          "class": "SalvageRecoveryVault",
+          "method": "restore",
+          "line": 90,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 312,
+          "to_line": 128
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 229,
+          "to_line": 313
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_inventory",
+        "p3_worn"
+      ],
+      "risk": "HIGH",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/Phase3Gear.java",
+          "class": "Phase3Gear",
+          "method": "change",
+          "line": 312,
+          "tx_kind": "WriteTxn",
+          "from_line": 284,
+          "to_line": 221
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12TownAvatarQuickSlotService.java",
+          "class": "P12TownAvatarQuickSlotService",
+          "method": "swapSingleAvatar",
+          "line": 511,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 531,
+          "to_line": 537
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12TownAvatarQuickSlotService.java",
+          "class": "P12TownAvatarQuickSlotService",
+          "method": "returnDisplacedWorn",
+          "line": 553,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 564,
+          "to_line": 574
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/Phase3Gear.java",
+          "class": "Phase3Gear",
+          "method": "returnWornItem",
+          "line": 216,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 221,
+          "to_line": 232
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_inventory",
+        "solo_enhance_blessing"
+      ],
+      "risk": "HIGH",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/balance/EnhanceService.java",
+          "class": "EnhanceService",
+          "method": "apply",
+          "line": 191,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 474,
+          "to_line": 491
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 313,
+          "to_line": 422
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/CraftingService.java",
+          "class": "CraftingService",
+          "method": "craft",
+          "line": 259,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 423,
+          "to_line": 360
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "tradeInConnection",
+          "line": 69,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 333,
+          "to_line": 342
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "updateSoldInventory",
+          "line": 322,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 333,
+          "to_line": 342
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_progression",
+        "game_character"
+      ],
+      "risk": "HIGH",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/CharacterPromotionDao.java",
+          "class": "CharacterPromotionDao",
+          "method": "commitPromotionState",
+          "line": 320,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 342,
+          "to_line": 350
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/CharacterProgressionDao.java",
+          "class": "CharacterProgressionDao",
+          "method": "persistExperienceGrant",
+          "line": 208,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 213,
+          "to_line": 226
+        }
+      ]
+    },
+    {
+      "pair": [
+        "equipment_instance_status",
+        "game_character"
+      ],
+      "risk": "HIGH",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "tradeInConnection",
+          "line": 69,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 327,
+          "to_line": 129
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 61,
+          "to_line": 414
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/CraftingService.java",
+          "class": "CraftingService",
+          "method": "craft",
+          "line": 259,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 61,
+          "to_line": 359
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/MerchantRecoveryVault.java",
+          "class": "MerchantRecoveryVault",
+          "method": "restore",
+          "line": 138,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 61,
+          "to_line": 315
+        }
+      ]
+    },
+    {
+      "pair": [
+        "equipment_instance_status",
+        "p14_salvage_recovery"
+      ],
+      "risk": "HIGH",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/MerchantRecoveryVault.java",
+          "class": "MerchantRecoveryVault",
+          "method": "restore",
+          "line": 138,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 315,
+          "to_line": 229
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/SalvageRecoveryVault.java",
+          "class": "SalvageRecoveryVault",
+          "method": "restore",
+          "line": 90,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 315,
+          "to_line": 128
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 229,
+          "to_line": 414
+        }
+      ]
+    },
+    {
+      "pair": [
+        "equipment_instance_status",
+        "track2_merchant_sale"
+      ],
+      "risk": "HIGH",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "finalizeSale",
+          "line": 407,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 414,
+          "to_line": 433
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 217,
+          "to_line": 414
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/MerchantRecoveryVault.java",
+          "class": "MerchantRecoveryVault",
+          "method": "restore",
+          "line": 138,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 217,
+          "to_line": 315
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "tradeInConnection",
+          "line": 69,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 77,
+          "to_line": 327
+        }
+      ]
+    },
+    {
+      "pair": [
+        "game_character",
+        "p14_salvage_recovery"
+      ],
+      "risk": "HIGH",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/MerchantRecoveryVault.java",
+          "class": "MerchantRecoveryVault",
+          "method": "restore",
+          "line": 138,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 61,
+          "to_line": 229
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/SalvageRecoveryVault.java",
+          "class": "SalvageRecoveryVault",
+          "method": "restore",
+          "line": 90,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 61,
+          "to_line": 128
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 229,
+          "to_line": 61
+        }
+      ]
+    },
+    {
+      "pair": [
+        "game_character",
+        "solo_enhance_blessing"
+      ],
+      "risk": "HIGH",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/balance/EnhanceService.java",
+          "class": "EnhanceService",
+          "method": "apply",
+          "line": 191,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 467,
+          "to_line": 491
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 61,
+          "to_line": 422
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/CraftingService.java",
+          "class": "CraftingService",
+          "method": "craft",
+          "line": 259,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 61,
+          "to_line": 360
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "tradeInConnection",
+          "line": 69,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 333,
+          "to_line": 129
+        }
+      ]
+    },
+    {
+      "pair": [
+        "solo_enhance_blessing",
+        "track2_merchant_sale"
+      ],
+      "risk": "HIGH",
+      "domain": "economy",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "finalizeSale",
+          "line": 407,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 422,
+          "to_line": 433
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/economy/BuyBackService.java",
+          "class": "BuyBackService",
+          "method": "restore",
+          "line": 120,
+          "tx_kind": "EconomyTransaction.write",
+          "from_line": 217,
+          "to_line": 422
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/game/TownShopSync.java",
+          "class": "TownShopSync",
+          "method": "tradeInConnection",
+          "line": 69,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 77,
+          "to_line": 333
+        }
+      ]
+    },
+    {
+      "pair": [
+        "e2_lucky_affix_state",
+        "p12_progression_state"
+      ],
+      "risk": "MEDIUM",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/ContractLuckyEngine.java",
+          "class": "ContractLuckyEngine",
+          "method": "handleWave2Packet",
+          "line": 71,
+          "tx_kind": "WriteTxn",
+          "from_line": 154,
+          "to_line": 1599
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/ContractLuckyEngine.java",
+          "class": "ContractLuckyEngine",
+          "method": "applyAffixUpdateInTx",
+          "line": 246,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 306,
+          "to_line": 322
+        }
+      ]
+    },
+    {
+      "pair": [
+        "e2_lucky_state",
+        "p12_progression_state"
+      ],
+      "risk": "MEDIUM",
+      "domain": "feature",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/ContractLuckyEngine.java",
+          "class": "ContractLuckyEngine",
+          "method": "handleWave2Packet",
+          "line": 71,
+          "tx_kind": "WriteTxn",
+          "from_line": 658,
+          "to_line": 1599
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/ContractLuckyEngine.java",
+          "class": "ContractLuckyEngine",
+          "method": "applyAffixUpdateInTx",
+          "line": 246,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 306,
+          "to_line": 315
+        }
+      ]
+    },
+    {
+      "pair": [
+        "minigame_match",
+        "minigame_player"
+      ],
+      "risk": "MEDIUM",
+      "domain": "pvp",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java",
+          "class": "PartyMiniGameService",
+          "method": "autoMatch",
+          "line": 295,
+          "tx_kind": "runAtomic",
+          "from_line": 378,
+          "to_line": 1760
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java",
+          "class": "PartyMiniGameService",
+          "method": "advanceTimedOutTurn",
+          "line": 1579,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 1585,
+          "to_line": 1603
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java",
+          "class": "PartyMiniGameService",
+          "method": "performAction",
+          "line": 486,
+          "tx_kind": "runAtomic",
+          "from_line": 1776,
+          "to_line": 1788
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java",
+          "class": "PartyMiniGameService",
+          "method": "endEventStage",
+          "line": 703,
+          "tx_kind": "runAtomic",
+          "from_line": 947,
+          "to_line": 1718
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java",
+          "class": "PartyMiniGameService",
+          "method": "endActiveEventStage",
+          "line": 713,
+          "tx_kind": "runAtomic",
+          "from_line": 947,
+          "to_line": 1718
+        }
+      ]
+    },
+    {
+      "pair": [
+        "monster_ground_loot",
+        "monster_ground_status"
+      ],
+      "risk": "MEDIUM",
+      "domain": "loot",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/MonsterDropGeneration.java",
+          "class": "MonsterDropGeneration",
+          "method": "death",
+          "line": 27,
+          "tx_kind": "WriteTxn",
+          "from_line": 147,
+          "to_line": 92
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeRun",
+          "line": 239,
+          "tx_kind": "WriteTxn",
+          "from_line": 245,
+          "to_line": 249
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeCharacter",
+          "line": 262,
+          "tx_kind": "WriteTxn",
+          "from_line": 307,
+          "to_line": 311
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeStaleCharacters",
+          "line": 276,
+          "tx_kind": "WriteTxn",
+          "from_line": 307,
+          "to_line": 311
+        }
+      ]
+    },
+    {
+      "pair": [
+        "monster_ground_loot",
+        "monster_loot_death"
+      ],
+      "risk": "MEDIUM",
+      "domain": "loot",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeRun",
+          "line": 239,
+          "tx_kind": "WriteTxn",
+          "from_line": 249,
+          "to_line": 252
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeCharacter",
+          "line": 262,
+          "tx_kind": "WriteTxn",
+          "from_line": 311,
+          "to_line": 313
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeStaleCharacters",
+          "line": 276,
+          "tx_kind": "WriteTxn",
+          "from_line": 311,
+          "to_line": 313
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/MonsterDropGeneration.java",
+          "class": "MonsterDropGeneration",
+          "method": "death",
+          "line": 27,
+          "tx_kind": "WriteTxn",
+          "from_line": 205,
+          "to_line": 147
+        }
+      ]
+    },
+    {
+      "pair": [
+        "monster_ground_status",
+        "monster_loot_death"
+      ],
+      "risk": "MEDIUM",
+      "domain": "loot",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeRun",
+          "line": 239,
+          "tx_kind": "WriteTxn",
+          "from_line": 245,
+          "to_line": 252
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeCharacter",
+          "line": 262,
+          "tx_kind": "WriteTxn",
+          "from_line": 307,
+          "to_line": 313
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GroundLootPersistence.java",
+          "class": "GroundLootPersistence",
+          "method": "purgeStaleCharacters",
+          "line": 276,
+          "tx_kind": "WriteTxn",
+          "from_line": 307,
+          "to_line": 313
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/MonsterDropGeneration.java",
+          "class": "MonsterDropGeneration",
+          "method": "death",
+          "line": 27,
+          "tx_kind": "WriteTxn",
+          "from_line": 205,
+          "to_line": 92
+        }
+      ]
+    },
+    {
+      "pair": [
+        "p12_event_progress",
+        "p12_minigame_state"
+      ],
+      "risk": "MEDIUM",
+      "domain": "minigame",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12MinigameEventService.java",
+          "class": "P12MinigameEventService",
+          "method": "handlePaperAirplane",
+          "line": 197,
+          "tx_kind": "runAtomic",
+          "from_line": 718,
+          "to_line": 789
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12MinigameEventService.java",
+          "class": "P12MinigameEventService",
+          "method": "handleKeypushStart",
+          "line": 225,
+          "tx_kind": "runAtomic",
+          "from_line": 718,
+          "to_line": 789
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12MinigameEventService.java",
+          "class": "P12MinigameEventService",
+          "method": "handleBuilding",
+          "line": 281,
+          "tx_kind": "runAtomic",
+          "from_line": 718,
+          "to_line": 789
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/P12MinigameEventService.java",
+          "class": "P12MinigameEventService",
+          "method": "handleMiniGameReward",
+          "line": 321,
+          "tx_kind": "runAtomic",
+          "from_line": 531,
+          "to_line": 738
+        }
+      ]
+    },
+    {
+      "pair": [
+        "p14_auto_room",
+        "p14_auto_seat"
+      ],
+      "risk": "MEDIUM",
+      "domain": "pvp",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/arena/autobattle/AutoBattleRooms.java",
+          "class": "AutoBattleRooms",
+          "method": "apply",
+          "line": 69,
+          "tx_kind": "runAtomic",
+          "from_line": 364,
+          "to_line": 444
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/arena/autobattle/AutoBattleRooms.java",
+          "class": "AutoBattleRooms",
+          "method": "onDisconnect",
+          "line": 262,
+          "tx_kind": "runAtomic",
+          "from_line": 283,
+          "to_line": 299
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/arena/autobattle/AutoBattleRooms.java",
+          "class": "AutoBattleRooms",
+          "method": "onDisconnectAtomic",
+          "line": 272,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 283,
+          "to_line": 299
+        }
+      ]
+    },
+    {
+      "pair": [
+        "p9_solo_raid_weekly_lock",
+        "raid_weekly_lockout"
+      ],
+      "risk": "MEDIUM",
+      "domain": "pvp",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/SoloRaidDirector.java",
+          "class": "SoloRaidDirector",
+          "method": "advancePhase",
+          "line": 479,
+          "tx_kind": "runAtomic",
+          "from_line": 709,
+          "to_line": 719
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/feature/SoloRaidDirector.java",
+          "class": "SoloRaidDirector",
+          "method": "writeWeeklyLock",
+          "line": 705,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 709,
+          "to_line": 719
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceStore.java",
+          "class": "RaidInstanceStore",
+          "method": "upsertLockout",
+          "line": 569,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 572,
+          "to_line": 590
+        }
+      ]
+    },
+    {
+      "pair": [
+        "pvp_room",
+        "pvp_room_member"
+      ],
+      "risk": "MEDIUM",
+      "domain": "pvp",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PvpMatchStore.java",
+          "class": "PvpMatchStore",
+          "method": "returnSettledRoom",
+          "line": 2336,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 2358,
+          "to_line": 2367
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PvpPacketHandler.java",
+          "class": "PvpPacketHandler",
+          "method": "returnToRoom",
+          "line": 335,
+          "tx_kind": "runAtomic",
+          "from_line": 2358,
+          "to_line": 2367
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java",
+          "class": "PvpMatchService",
+          "method": "recordCombatKill",
+          "line": 539,
+          "tx_kind": "runAtomic",
+          "from_line": 165,
+          "to_line": 238
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java",
+          "class": "PvpMatchService",
+          "method": "recordAuthoritativeSubstageWin",
+          "line": 579,
+          "tx_kind": "runAtomic",
+          "from_line": 228,
+          "to_line": 238
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java",
+          "class": "PvpMatchService",
+          "method": "leaveRoom",
+          "line": 846,
+          "tx_kind": "runAtomic",
+          "from_line": 1184,
+          "to_line": 1204
+        }
+      ]
+    },
+    {
+      "pair": [
+        "pvp_room",
+        "pvp_tournament_match"
+      ],
+      "risk": "MEDIUM",
+      "domain": "pvp",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PvpPacketHandler.java",
+          "class": "PvpPacketHandler",
+          "method": "settleForfeit",
+          "line": 868,
+          "tx_kind": "runAtomic",
+          "from_line": 1126,
+          "to_line": 1299
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/PvpMatchService.java",
+          "class": "PvpMatchService",
+          "method": "joinTournamentFinalsRoom",
+          "line": 1107,
+          "tx_kind": "runAtomic",
+          "from_line": 1156,
+          "to_line": 1183
+        }
+      ]
+    },
+    {
+      "pair": [
+        "raid_instance",
+        "raid_member"
+      ],
+      "risk": "MEDIUM",
+      "domain": "pvp",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "retryFailedRaid",
+          "line": 567,
+          "tx_kind": "runAtomic",
+          "from_line": 524,
+          "to_line": 534
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "failRaid",
+          "line": 897,
+          "tx_kind": "runAtomic",
+          "from_line": 484,
+          "to_line": 514
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "failRaid",
+          "line": 916,
+          "tx_kind": "runAtomic",
+          "from_line": 499,
+          "to_line": 514
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "handleRemoveTimeoutMembers",
+          "line": 1584,
+          "tx_kind": "runAtomic",
+          "from_line": 1295,
+          "to_line": 1236
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "handleLeaveRaidOpcode",
+          "line": 2077,
+          "tx_kind": "runAtomic",
+          "from_line": 1189,
+          "to_line": 1236
+        }
+      ]
+    },
+    {
+      "pair": [
+        "raid_kick_vote",
+        "raid_member"
+      ],
+      "risk": "MEDIUM",
+      "domain": "pvp",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "handleAnswerKick",
+          "line": 1490,
+          "tx_kind": "runAtomic",
+          "from_line": 1520,
+          "to_line": 1295
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "handleKickMember",
+          "line": 1430,
+          "tx_kind": "runAtomic",
+          "from_line": 1295,
+          "to_line": 1520
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "handleRemoveTimeoutMembers",
+          "line": 1584,
+          "tx_kind": "runAtomic",
+          "from_line": 1295,
+          "to_line": 406
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/pvp/RaidInstanceService.java",
+          "class": "RaidInstanceService",
+          "method": "handleLifecycleOpcode",
+          "line": 1918,
+          "tx_kind": "runAtomic",
+          "from_line": 534,
+          "to_line": 406
+        }
+      ]
+    },
+    {
+      "pair": [
+        "character_quest",
+        "character_quest_history"
+      ],
+      "risk": "LOW",
+      "domain": "migration",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/GameplayMigration.java",
+          "class": "GameplayMigration",
+          "method": "commitGameplayDefaults",
+          "line": 79,
+          "tx_kind": "setAutoCommit(false)",
+          "from_line": 277,
+          "to_line": 281
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/GameplayMigration.java",
+          "class": "GameplayMigration",
+          "method": "reconcileQuestTypeLabels",
+          "line": 244,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 277,
+          "to_line": 281
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/QuestProgressStore.java",
+          "class": "QuestProgressStore",
+          "method": "archiveCompleted",
+          "line": 106,
+          "tx_kind": "BEGIN IMMEDIATE",
+          "from_line": 118,
+          "to_line": 137
+        }
+      ]
+    },
+    {
+      "pair": [
+        "game_guild",
+        "guild_member"
+      ],
+      "risk": "LOW",
+      "domain": "migration",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/GuildMigration.java",
+          "class": "GuildMigration",
+          "method": "apply",
+          "line": 29,
+          "tx_kind": "setAutoCommit(false)",
+          "from_line": 161,
+          "to_line": 184
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GuildDao.java",
+          "class": "GuildDao",
+          "method": "promoteSuccessor",
+          "line": 91,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 94,
+          "to_line": 102
+        }
+      ]
+    },
+    {
+      "pair": [
+        "gameplay_import_state",
+        "gameplay_setting"
+      ],
+      "risk": "LOW",
+      "domain": "migration",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/QuestRulesMigration.java",
+          "class": "QuestRulesMigration",
+          "method": "apply",
+          "line": 30,
+          "tx_kind": "setAutoCommit(false)",
+          "from_line": 77,
+          "to_line": 101
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/ConsumableMigration.java",
+          "class": "ConsumableMigration",
+          "method": "apply",
+          "line": 73,
+          "tx_kind": "setAutoCommit(false)",
+          "from_line": 128,
+          "to_line": 143
+        }
+      ]
+    },
+    {
+      "pair": [
+        "guild_application",
+        "guild_member"
+      ],
+      "risk": "LOW",
+      "domain": "migration",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/GuildMigration.java",
+          "class": "GuildMigration",
+          "method": "apply",
+          "line": 29,
+          "tx_kind": "setAutoCommit(false)",
+          "from_line": 174,
+          "to_line": 184
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GuildMembership.java",
+          "class": "GuildMembership",
+          "method": "pruneOrphanRows",
+          "line": 93,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 100,
+          "to_line": 104
+        }
+      ]
+    },
+    {
+      "pair": [
+        "guild_invitation",
+        "guild_member"
+      ],
+      "risk": "LOW",
+      "domain": "migration",
+      "forward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/GuildMigration.java",
+          "class": "GuildMigration",
+          "method": "apply",
+          "line": 29,
+          "tx_kind": "setAutoCommit(false)",
+          "from_line": 177,
+          "to_line": 184
+        }
+      ],
+      "backward": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/data/dao/GuildMembership.java",
+          "class": "GuildMembership",
+          "method": "pruneOrphanRows",
+          "line": 93,
+          "tx_kind": "Connection-in-tx",
+          "from_line": 100,
+          "to_line": 108
+        }
+      ]
+    }
+  ],
+  "cycles_3plus": [
+    [
+      "account",
+      "cash_product",
+      "cash_point_reset"
+    ],
+    [
+      "account",
+      "cash_product",
+      "cash_shop_category"
+    ],
+    [
+      "account",
+      "cash_product",
+      "character_cash_storage"
+    ],
+    [
+      "account",
+      "cash_product",
+      "vip_level_rule"
+    ],
+    [
+      "account",
+      "cash_purchase_log",
+      "p12_cashshop_point_ledger"
+    ],
+    [
+      "account",
+      "character_cash_storage",
+      "cash_product"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_point_reset"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_product"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_shop_category"
+    ],
+    [
+      "account",
+      "feature_state",
+      "vip_level_rule"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "e2_lucky_affix_state"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "e2_lucky_state"
+    ],
+    [
+      "cash_point_reset",
+      "feature_state",
+      "cash_product"
+    ],
+    [
+      "cash_point_reset",
+      "feature_state",
+      "cash_shop_category"
+    ],
+    [
+      "cash_point_reset",
+      "feature_state",
+      "vip_level_rule"
+    ],
+    [
+      "cash_purchase_log",
+      "p12_progression_state",
+      "p12_intrusion_shop_shelf"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "game_character"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "track2_merchant_sale"
+    ],
+    [
+      "monster_ground_loot",
+      "monster_ground_status",
+      "monster_loot_death"
+    ],
+    [
+      "monster_ground_loot",
+      "monster_loot_death",
+      "monster_ground_status"
+    ],
+    [
+      "account",
+      "cash_product",
+      "cash_point_reset",
+      "feature_state"
+    ],
+    [
+      "account",
+      "cash_product",
+      "cash_purchase_log",
+      "p12_cashshop_point_ledger"
+    ],
+    [
+      "account",
+      "cash_product",
+      "cash_shop_category",
+      "cash_point_reset"
+    ],
+    [
+      "account",
+      "cash_product",
+      "cash_shop_category",
+      "vip_level_rule"
+    ],
+    [
+      "account",
+      "cash_product",
+      "vip_level_rule",
+      "cash_point_reset"
+    ],
+    [
+      "account",
+      "cash_purchase_log",
+      "p12_progression_state",
+      "e2_lucky_affix_state"
+    ],
+    [
+      "account",
+      "cash_purchase_log",
+      "p12_progression_state",
+      "e2_lucky_state"
+    ],
+    [
+      "account",
+      "character_cash_storage",
+      "cash_product",
+      "cash_point_reset"
+    ],
+    [
+      "account",
+      "character_cash_storage",
+      "cash_product",
+      "cash_shop_category"
+    ],
+    [
+      "account",
+      "character_cash_storage",
+      "cash_product",
+      "vip_level_rule"
+    ],
+    [
+      "account",
+      "character_cash_storage",
+      "cash_purchase_log",
+      "p12_cashshop_point_ledger"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_product",
+      "cash_point_reset"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_product",
+      "cash_shop_category"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_product",
+      "character_cash_storage"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_product",
+      "vip_level_rule"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_shop_category",
+      "cash_point_reset"
+    ],
+    [
+      "account",
+      "feature_state",
+      "cash_shop_category",
+      "vip_level_rule"
+    ],
+    [
+      "account",
+      "feature_state",
+      "vip_level_rule",
+      "cash_point_reset"
+    ],
+    [
+      "account",
+      "game_character",
+      "cash_purchase_log",
+      "p12_cashshop_point_ledger"
+    ],
+    [
+      "account",
+      "game_character",
+      "p12_progression_state",
+      "e2_lucky_affix_state"
+    ],
+    [
+      "account",
+      "game_character",
+      "p12_progression_state",
+      "e2_lucky_state"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "cash_purchase_log",
+      "p12_cashshop_point_ledger"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "character_inventory",
+      "game_character"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "e2_lucky_affix_state",
+      "game_character"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "e2_lucky_affix_state",
+      "p12_lucky_numbers"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "e2_lucky_state",
+      "e2_lucky_affix_state"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "e2_lucky_state",
+      "game_character"
+    ],
+    [
+      "account",
+      "p12_progression_state",
+      "e2_lucky_state",
+      "p12_lucky_numbers"
+    ],
+    [
+      "cash_point_reset",
+      "feature_state",
+      "cash_product",
+      "cash_shop_category"
+    ],
+    [
+      "cash_point_reset",
+      "feature_state",
+      "cash_product",
+      "vip_level_rule"
+    ],
+    [
+      "cash_point_reset",
+      "feature_state",
+      "cash_shop_category",
+      "vip_level_rule"
+    ],
+    [
+      "cash_purchase_log",
+      "p12_progression_state",
+      "character_inventory",
+      "game_character"
+    ],
+    [
+      "cash_purchase_log",
+      "p12_progression_state",
+      "e2_lucky_affix_state",
+      "game_character"
+    ],
+    [
+      "cash_purchase_log",
+      "p12_progression_state",
+      "e2_lucky_state",
+      "game_character"
+    ],
+    [
+      "character_inventory",
+      "p3_dye",
+      "p12_base_status_state",
+      "equipment_instance_status"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "game_character",
+      "character_progression"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "game_character",
+      "equipment_instance_status"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "game_character",
+      "p12_progression_state"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "game_character",
+      "p14_salvage_recovery"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "p14_merchant_recovery",
+      "game_character"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "track2_merchant_sale",
+      "equipment_instance_status"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "track2_merchant_sale",
+      "game_character"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "track2_merchant_sale",
+      "p14_salvage_recovery"
+    ],
+    [
+      "character_inventory",
+      "solo_enhance_blessing",
+      "track2_merchant_sale",
+      "track2_merchant_preview"
+    ]
+  ]
+}

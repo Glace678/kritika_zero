@@ -12,7 +12,9 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Set;
+import java.util.TreeMap;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Element;
@@ -22,6 +24,8 @@ public final class CrossLevelBalanceEngine {
   public static final int MIN_LEVEL = 15;
   public static final int MAX_LEVEL = 75;
   public static final int DROP_PROTECTION_LEVEL_GAP = 5;
+  public static final double MAX_SCALED_COMBAT_STAT = 1_000_000_000.0;
+  public static final double MAX_SCALED_SPEED = 10.0;
 
   public record LevelCurve(
       int level,
@@ -107,17 +111,24 @@ public final class CrossLevelBalanceEngine {
     }
   }
 
-  private final Map<Integer, LevelCurve> curves;
+  private final NavigableMap<Integer, LevelCurve> curves;
 
   private CrossLevelBalanceEngine(Map<Integer, LevelCurve> curves) {
-    this.curves = Collections.unmodifiableMap(curves);
+    this.curves = Collections.unmodifiableNavigableMap(new TreeMap<>(curves));
   }
 
-  static CrossLevelBalanceEngine fromCurves(Map<Integer, LevelCurve> curves) {
+  public static CrossLevelBalanceEngine fromCurves(Map<Integer, LevelCurve> curves) {
     if (curves == null || curves.isEmpty()) {
       throw new IllegalArgumentException("Curves map must not be empty");
     }
-    return new CrossLevelBalanceEngine(new LinkedHashMap<>(curves));
+    NavigableMap<Integer, LevelCurve> sorted = new TreeMap<>();
+    for (Map.Entry<Integer, LevelCurve> entry : curves.entrySet()) {
+      if (entry.getKey() == null || entry.getValue() == null) {
+        throw new IllegalArgumentException("Curves map must not contain null keys or values");
+      }
+      sorted.put(entry.getKey(), entry.getValue());
+    }
+    return new CrossLevelBalanceEngine(sorted);
   }
 
   public static CrossLevelBalanceEngine loadFromResourceRoot(Path resourceRoot) throws Exception {
@@ -205,7 +216,17 @@ public final class CrossLevelBalanceEngine {
     if (direct != null) {
       return direct;
     }
-    return curves.values().iterator().next();
+    Map.Entry<Integer, LevelCurve> floor = curves.floorEntry(clamped);
+    Map.Entry<Integer, LevelCurve> ceiling = curves.ceilingEntry(clamped);
+    if (floor == null) {
+      return ceiling.getValue();
+    }
+    if (ceiling == null) {
+      return floor.getValue();
+    }
+    long distFloor = (long) clamped - (long) floor.getKey();
+    long distCeiling = (long) ceiling.getKey() - (long) clamped;
+    return distFloor <= distCeiling ? floor.getValue() : ceiling.getValue();
   }
 
   /** Scales one party member from originalLevel to anchorLevel using bounded XML curve ratios. */
@@ -237,13 +258,13 @@ public final class CrossLevelBalanceEngine {
         characterId,
         originalLevel,
         clampedAnchor,
-        sanitizeNonNegative(baseAtk) * atkRatio,
-        sanitizeNonNegative(baseArmor) * armRatio,
-        sanitizeNonNegative(baseHp) * hpRatio,
-        sanitizeNonNegative(baseMp) * mpRatio,
-        sanitizeNonNegative(baseCrit) * critRatio,
-        sanitizeNonNegative(baseAtkSpd) * atkSpdRatio,
-        sanitizeNonNegative(baseMoveSpd) * moveSpdRatio,
+        safeScaleProduct(baseAtk, atkRatio, MAX_SCALED_COMBAT_STAT),
+        safeScaleProduct(baseArmor, armRatio, MAX_SCALED_COMBAT_STAT),
+        safeScaleProduct(baseHp, hpRatio, MAX_SCALED_COMBAT_STAT),
+        safeScaleProduct(baseMp, mpRatio, MAX_SCALED_COMBAT_STAT),
+        safeScaleProduct(baseCrit, critRatio, MAX_SCALED_COMBAT_STAT),
+        safeScaleProduct(baseAtkSpd, atkSpdRatio, MAX_SCALED_SPEED),
+        safeScaleProduct(baseMoveSpd, moveSpdRatio, MAX_SCALED_SPEED),
         weight,
         dropProtected);
   }
@@ -379,6 +400,13 @@ public final class CrossLevelBalanceEngine {
   }
 
   public static double safeRatio(double dst, double src, double minRatio, double maxRatio) {
+    if (!Double.isFinite(minRatio)
+        || !Double.isFinite(maxRatio)
+        || minRatio <= 0.0
+        || minRatio > maxRatio) {
+      throw new IllegalArgumentException(
+          "Invalid ratio bounds: minRatio=" + minRatio + ", maxRatio=" + maxRatio);
+    }
     if (!Double.isFinite(dst) || !Double.isFinite(src) || src <= 1e-9 || dst <= 0.0) {
       return Math.clamp(1.0, minRatio, maxRatio);
     }
@@ -387,6 +415,22 @@ public final class CrossLevelBalanceEngine {
       return Math.clamp(1.0, minRatio, maxRatio);
     }
     return Math.clamp(ratio, minRatio, maxRatio);
+  }
+
+  private static double safeScaleProduct(double base, double ratio, double maxCap) {
+    double sanitizedBase = sanitizeNonNegative(base);
+    if (sanitizedBase == 0.0
+        || !Double.isFinite(ratio)
+        || ratio <= 0.0
+        || !Double.isFinite(maxCap)
+        || maxCap <= 0.0) {
+      return 0.0;
+    }
+    double product = sanitizedBase * ratio;
+    if (!Double.isFinite(product) || product > maxCap) {
+      return maxCap;
+    }
+    return Math.max(0.0, product);
   }
 
   private static double sanitizeNonNegative(double value) {

@@ -8,6 +8,7 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.util.ReferenceCountUtil;
+import io.netty.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import org.jfzr.game.GameContext;
@@ -24,6 +25,9 @@ import org.slf4j.LoggerFactory;
 
 public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private static final Logger log = LoggerFactory.getLogger(ConnectionHandler.class);
+  public static final int PRE_AUTH_MAX_ACC_BYTES = 4096;
+  static final String PROP_WORLD_STATUS_MAX_LIFETIME_SEC = "jfzr.net.worldStatusMaxLifetimeSec";
+  static final int DEFAULT_WORLD_STATUS_MAX_LIFETIME_SEC = 45;
   private static final int MIN_ACC_CAPACITY = 4096;
   private static final int SHRINK_THRESHOLD_BYTES = 64 * 1024;
   private final GameContext ctx;
@@ -34,16 +38,19 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private final StageHandler handler;
   private final LongSupplier nanoClock;
   private final InboundRateLimiter rateLimiter;
+  private final long maxLifetimeMillis;
   private Session session;
   private byte[] acc;
   private int defaultAccCapacity;
   private int accPos;
   private int accLen;
   private long lastRxAtNanos;
+  private ScheduledFuture<?> maxLifetimeFuture;
   private boolean idleWarned;
   private boolean additionalHeaderWarned;
   private boolean unknownContainerOpcodeWarned;
   private boolean unwritableLogged;
+  private boolean authenticated;
   private boolean closed;
   private boolean disconnectDelivered;
   private boolean pumpScheduled;
@@ -56,7 +63,8 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         gameContext != null ? gameContext.opcodes() : null,
         inputStage,
         stageHandler,
-        System::nanoTime);
+        System::nanoTime,
+        -1L);
   }
 
   ConnectionHandler(
@@ -65,7 +73,15 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       OpcodeRegistry inputOpcodes,
       Stage inputStage,
       StageHandler stageHandler) {
-    this(null, inputSessions, inputFrameCodec, inputOpcodes, inputStage, stageHandler, System::nanoTime);
+    this(
+        null,
+        inputSessions,
+        inputFrameCodec,
+        inputOpcodes,
+        inputStage,
+        stageHandler,
+        System::nanoTime,
+        -1L);
   }
 
   public ConnectionHandler(
@@ -75,7 +91,26 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       Stage inputStage,
       StageHandler stageHandler,
       LongSupplier clock) {
-    this(null, sessionManager, codec, opcodeRegistry, inputStage, stageHandler, clock);
+    this(null, sessionManager, codec, opcodeRegistry, inputStage, stageHandler, clock, -1L);
+  }
+
+  ConnectionHandler(
+      SessionManager sessionManager,
+      FrameCodec codec,
+      OpcodeRegistry opcodeRegistry,
+      Stage inputStage,
+      StageHandler stageHandler,
+      LongSupplier clock,
+      long worldStatusMaxLifetimeMillis) {
+    this(
+        null,
+        sessionManager,
+        codec,
+        opcodeRegistry,
+        inputStage,
+        stageHandler,
+        clock,
+        worldStatusMaxLifetimeMillis);
   }
 
   private ConnectionHandler(
@@ -85,7 +120,8 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       OpcodeRegistry opcodeRegistry,
       Stage inputStage,
       StageHandler stageHandler,
-      LongSupplier clock) {
+      LongSupplier clock,
+      long worldStatusMaxLifetimeMillis) {
     this.ctx = gameContext;
     this.sessions = sessionManager;
     this.frameCodec = codec;
@@ -94,10 +130,41 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.handler = stageHandler;
     this.nanoClock = clock;
     this.rateLimiter = new InboundRateLimiter(inputStage);
+    this.maxLifetimeMillis = resolveMaxLifetimeMillis(inputStage, worldStatusMaxLifetimeMillis);
+  }
+
+  private static long resolveMaxLifetimeMillis(Stage inputStage, long overrideMillis) {
+    if (inputStage != Stage.WORLD_STATUS) {
+      return 0L;
+    }
+    if (overrideMillis > 0L) {
+      return overrideMillis;
+    }
+    return resolveWorldStatusMaxLifetimeMillis();
+  }
+
+  static long resolveWorldStatusMaxLifetimeMillis() {
+    String raw = System.getProperty(PROP_WORLD_STATUS_MAX_LIFETIME_SEC);
+    if (raw != null && !raw.isBlank()) {
+      try {
+        int parsed = Integer.parseInt(raw.trim());
+        if (parsed > 0) {
+          return TimeUnit.SECONDS.toMillis(parsed);
+        }
+      } catch (NumberFormatException ignored) {
+        log.warn(
+            "Invalid integer property {}='{}', using default {}s",
+            PROP_WORLD_STATUS_MAX_LIFETIME_SEC,
+            raw,
+            DEFAULT_WORLD_STATUS_MAX_LIFETIME_SEC);
+      }
+    }
+    return TimeUnit.SECONDS.toMillis(DEFAULT_WORLD_STATUS_MAX_LIFETIME_SEC);
   }
 
   public void channelActive(ChannelHandlerContext channelContext) {
     this.closed = false;
+    this.authenticated = false;
     this.disconnectDelivered = false;
     this.pumpScheduled = false;
     this.unwritableLogged = false;
@@ -111,16 +178,61 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         Math.min(
             this.rateLimiter.maxAccBytes(),
             Math.max(MIN_ACC_CAPACITY, this.frameCodec.dumpLimit() * 4));
-    this.acc = new byte[this.defaultAccCapacity];
+    this.acc = null;
     this.accPos = 0;
     this.accLen = 0;
     this.lastRxAtNanos = this.nanoClock.getAsLong();
     log.info("[{}] 客户端接入 {}", this.stage.label(), this.session.remote());
     this.handler.onConnect(this.session);
+    this.syncAuthenticationState();
+    if (!this.closed) {
+      this.acc = new byte[Math.min(this.defaultAccCapacity, this.effectiveMaxAccBytes())];
+    }
+    this.scheduleMaxLifetime(channelContext);
     if (this.ctx != null
         && this.stage != Stage.WORLD_STATUS
         && this.frameCodec.mode() == FrameCodec.Mode.FRAMED) {
       this.ctx.startKeepAlive(this.session);
+    }
+  }
+
+  private void scheduleMaxLifetime(ChannelHandlerContext channelContext) {
+    this.cancelMaxLifetime();
+    if (this.stage != Stage.WORLD_STATUS || this.maxLifetimeMillis <= 0L) {
+      return;
+    }
+    if (this.closed || !channelContext.channel().isOpen()) {
+      return;
+    }
+    this.maxLifetimeFuture =
+        channelContext
+            .executor()
+            .schedule(
+                () -> this.onMaxLifetimeExpired(channelContext),
+                this.maxLifetimeMillis,
+                TimeUnit.MILLISECONDS);
+  }
+
+  private void onMaxLifetimeExpired(ChannelHandlerContext channelContext) {
+    this.maxLifetimeFuture = null;
+    if (this.closed || !channelContext.channel().isOpen()) {
+      return;
+    }
+    log.warn(
+        "[{}] WORLD_STATUS 连接达到最大存活时长 ({}ms) —— 主动断开 | {}",
+        new Object[] {
+          this.session,
+          this.maxLifetimeMillis,
+          this.session == null ? "-" : this.session.stats()
+        });
+    this.c_close(channelContext, "WORLD_STATUS 最大存活超时");
+  }
+
+  private void cancelMaxLifetime() {
+    ScheduledFuture<?> future = this.maxLifetimeFuture;
+    if (future != null) {
+      this.maxLifetimeFuture = null;
+      future.cancel(false);
     }
   }
 
@@ -158,7 +270,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         return;
       }
 
-      ReadIdleHandler.recordReadProgress(this.session.channel());
+      if (this.stage != Stage.WORLD_STATUS) {
+        ReadIdleHandler.recordReadProgress(this.session.channel());
+      }
       log.info("[{}] 原始 {} 字节: [omitted]", this.session, readableBytes);
       if (this.handler instanceof StageHandler.RawObserver observer) {
         byte[] rawBytes = new byte[readableBytes];
@@ -313,6 +427,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     FrameCodec.Decoded decoded = this.frameCodec.tryDecode(frameBytes, frameLength);
     Packet outerPacket = decoded.frame();
     if (outerPacket == null) {
+      if (this.stage == Stage.WORLD_STATUS) {
+        this.c_close("世界状态畸形帧");
+      }
       return false;
     }
     this.session.countRxFrame();
@@ -323,16 +440,35 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       return this.handleHeartbeat(frameLength);
     }
     this.dispatchDecoded(frameBytes, outerPacket);
+    this.syncAuthenticationState();
+    if (this.stage == Stage.WORLD_STATUS) {
+      return false;
+    }
     return this.isDispatchOpen();
   }
 
-  private boolean isUnauthenticatedAccountStage() {
+  private boolean isPreAuthStage() {
+    if (this.stage == Stage.WORLD_STATUS) {
+      return true;
+    }
     return (this.stage == Stage.GAME || this.stage == Stage.GATEWAY)
-        && this.session.account().isEmpty();
+        && (this.session == null || this.session.account().isEmpty());
+  }
+
+  private void syncAuthenticationState() {
+    if (!this.authenticated && !this.isPreAuthStage()) {
+      this.authenticated = true;
+      ReadIdleHandler.markAuthenticated(this.session.channel());
+    }
+  }
+
+  private int effectiveMaxAccBytes() {
+    int configuredMax = this.rateLimiter.maxAccBytes();
+    return this.isPreAuthStage() ? Math.min(PRE_AUTH_MAX_ACC_BYTES, configuredMax) : configuredMax;
   }
 
   private boolean handleHeartbeat(int frameLength) {
-    if (this.isUnauthenticatedAccountStage()) {
+    if (this.isPreAuthStage()) {
       return false;
     }
     if (WireDiagnostics.frames()) {
@@ -342,7 +478,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private boolean handleAdditionalHeader(int frameLength) {
-    if (this.isUnauthenticatedAccountStage()) {
+    if (this.isPreAuthStage()) {
       log.warn(
           "[{}] 未认证会话收到 0xFCAA AdditionalHeaderNetStream len={} —— 断开连接",
           this.session,
@@ -439,26 +575,25 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private boolean appendFromBuf(ByteBuf src, int len) {
+    int maxAcc = this.effectiveMaxAccBytes();
     int rem = this.accLen - this.accPos;
     long projected = (long) rem + len;
-    if (projected > this.rateLimiter.maxAccBytes()) {
+    if (projected > maxAcc) {
       log.warn(
-          "[{}] 入站累计缓冲超限 ({} > {} B) —— 断开连接",
-          this.session,
-          projected,
-          this.rateLimiter.maxAccBytes());
+          "[{}] 入站累计缓冲超限 ({} > {} B, preAuth={}) —— 断开连接",
+          new Object[] {this.session, projected, maxAcc, this.isPreAuthStage()});
       this.c_close("累计缓冲超限");
       return false;
     }
     if (this.acc == null) {
-      this.acc = new byte[Math.max(1, this.defaultAccCapacity)];
+      this.acc = new byte[Math.max(1, Math.min(this.defaultAccCapacity, maxAcc))];
     }
     if (this.accPos > 0 && this.accLen + len > this.acc.length) {
       this.compactIfNeeded();
     }
     if (this.accLen + len > this.acc.length) {
       int needed = this.accLen + len;
-      int nextCap = Math.min(this.rateLimiter.maxAccBytes(), Math.max(this.acc.length * 2, needed));
+      int nextCap = Math.min(maxAcc, Math.max(this.acc.length * 2, needed));
       byte[] grown = new byte[nextCap];
       rem = this.accLen - this.accPos;
       if (rem > 0) {
@@ -487,7 +622,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.accLen = 0;
   }
 
-  int accCapacity() {
+  public int accCapacity() {
     return this.acc == null ? 0 : this.acc.length;
   }
 
@@ -547,7 +682,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private void c_close(ChannelHandlerContext channelContext, String reason) {
     this.closed = true;
     this.pumpScheduled = false;
+    this.cancelMaxLifetime();
     this.discardBuffered();
+    this.clearAcc();
     if (this.session != null) {
       log.warn("[{}] 主动断开（{}）| {}", new Object[] {this.session, reason, this.session.stats()});
       this.session.channel().close();
@@ -561,6 +698,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   public void channelInactive(ChannelHandlerContext channelContext) {
     this.closed = true;
     this.pumpScheduled = false;
+    this.cancelMaxLifetime();
     this.discardBuffered();
     this.acc = null;
     if (this.session != null && !this.disconnectDelivered) {
@@ -609,9 +747,15 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     channelContext.fireChannelWritabilityChanged();
   }
 
+  @Override
+  public void handlerRemoved(ChannelHandlerContext channelContext) {
+    this.cancelMaxLifetime();
+  }
+
   public void exceptionCaught(ChannelHandlerContext channelContext, Throwable error) {
     log.warn("[{}] 连接异常: {}", this.session, error.toString());
     this.closed = true;
+    this.cancelMaxLifetime();
     this.discardBuffered();
     channelContext.close();
   }

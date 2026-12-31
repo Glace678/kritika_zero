@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
+import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -57,6 +58,10 @@ public final class LiveGmOperator {
   private final GmDataOperations.DeniedAuditThrottle enforcementDeniedThrottle =
       new GmDataOperations.DeniedAuditThrottle();
   private volatile BiConsumer<Session, Packet> noticeBroadcaster;
+  private volatile boolean lastEvidenceChainOk = true;
+  private volatile boolean lastAuditChainOk = true;
+
+  private record IntegrityStatus(boolean evidenceChainOk, boolean auditChainOk, String error) {}
 
   // Player fields, normal rate configuration and catalog reads.
   List<Map<String, Object>> searchCatalog(String query) throws Exception { return characters.searchCatalog(query); }
@@ -121,6 +126,7 @@ public final class LiveGmOperator {
     this.community = new GmCommunityOperations(services);
     this.records = new GmDataOperations(services);
     records.initSchemaAndLoadRates();
+    runStartupIntegrityCheck();
     ServerTuning.bind(db, tuning);
     this.previousActive = activeInstance;
     activeInstance = this;
@@ -143,6 +149,54 @@ public final class LiveGmOperator {
 
   public static void setGlobalNoticeBroadcaster(BiConsumer<Session, Packet> broadcaster) {
     globalNoticeBroadcaster = broadcaster;
+  }
+
+  boolean lastEvidenceChainOk() {
+    return lastEvidenceChainOk;
+  }
+
+  boolean lastAuditChainOk() {
+    return lastAuditChainOk;
+  }
+
+  private IntegrityStatus checkIntegrityChains() {
+    try {
+      IntegrityStatus status =
+          sql.read(
+              connection -> {
+                boolean evidenceOk = FairPlayEnforcementEngine.verifyJournal(connection);
+                boolean auditOk = verifyAuditChain(connection);
+                return new IntegrityStatus(evidenceOk, auditOk, null);
+              });
+      lastEvidenceChainOk = status.evidenceChainOk();
+      lastAuditChainOk = status.auditChainOk();
+      return status;
+    } catch (Exception err) {
+      lastEvidenceChainOk = false;
+      lastAuditChainOk = false;
+      String msg = err.getMessage() == null ? err.getClass().getSimpleName() : err.getMessage();
+      log.error("[FairPlay/Audit] integrity chain check failed: {}", msg, err);
+      return new IntegrityStatus(false, false, msg);
+    }
+  }
+
+  private void runStartupIntegrityCheck() {
+    IntegrityStatus status = checkIntegrityChains();
+    if (status.evidenceChainOk() && status.auditChainOk()) {
+      return;
+    }
+    log.error(
+        "[FairPlay/Audit] startup integrity check failed evidenceChainOk={} auditChainOk={} error={}",
+        status.evidenceChainOk(),
+        status.auditChainOk(),
+        status.error() == null ? "" : status.error());
+    if (Boolean.getBoolean("jfzr.p9.integrityFailFast")) {
+      throw new IllegalStateException(
+          "integrity_chain_check_failed:evidence="
+              + status.evidenceChainOk()
+              + ",audit="
+              + status.auditChainOk());
+    }
   }
 
   public static LiveGmOperator activeInstance() {
@@ -206,9 +260,12 @@ public final class LiveGmOperator {
       Object afterObj,
       String rollbackToken)
       throws Exception {
-    var last = rows(connection, "SELECT digest FROM p9_admin_audit_log ORDER BY id DESC LIMIT 1");
+    var last =
+        rows(connection, "SELECT at, digest FROM p9_admin_audit_log ORDER BY id DESC LIMIT 1");
     String prev = last.isEmpty() ? "0".repeat(64) : String.valueOf(last.getFirst().get("digest"));
-    long at = now();
+    long lastAt =
+        last.isEmpty() ? Long.MIN_VALUE : ((Number) last.getFirst().get("at")).longValue();
+    long at = Math.max(now(), lastAt);
     String bJson = json(beforeObj);
     String aJson = json(afterObj);
     String dig =
@@ -232,10 +289,23 @@ public final class LiveGmOperator {
   }
 
   public static boolean verifyAuditChain(Connection connection) throws Exception {
-    ensureSchema(connection);
+    if (scalar(
+            connection,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_admin_audit_log'")
+        == 0) {
+      return true;
+    }
     String prev = "0".repeat(64);
+    long prevId = 0L;
+    long prevAt = Long.MIN_VALUE;
     for (var lookup : rows(connection, AUDIT_SELECT + " ORDER BY id")) {
-      if (!prev.equals(lookup.get("previous"))) {
+      if (!(lookup.get("id") instanceof Number idNum)
+          || !(lookup.get("at") instanceof Number atNum)) {
+        return false;
+      }
+      long rowId = idNum.longValue();
+      long rowAt = atNum.longValue();
+      if (rowId <= prevId || rowAt < prevAt || !prev.equals(lookup.get("previous"))) {
         return false;
       }
 
@@ -243,7 +313,7 @@ public final class LiveGmOperator {
           lookup.get("rollback_token") == null ? "" : String.valueOf(lookup.get("rollback_token"));
       String expected =
           auditDigest(
-              ((Number) lookup.get("at")).longValue(),
+              rowAt,
               String.valueOf(lookup.get("actor")),
               String.valueOf(lookup.get("role")),
               String.valueOf(lookup.get("action")),
@@ -257,6 +327,8 @@ public final class LiveGmOperator {
       }
 
       prev = expected;
+      prevId = rowId;
+      prevAt = rowAt;
     }
     return true;
   }
@@ -759,13 +831,18 @@ public final class LiveGmOperator {
                       "telemetryReviewStreams", telemetry.reviewStreams()),
                   null);
             });
-    return Map.of(
-        "ok", true,
-        "action", "audit",
-        "duplicateOids", collisions.size(),
-        "telemetryStreams", telemetry.streams(),
-        "telemetryReviewStreams", telemetry.reviewStreams(),
-        "auditId", auditId);
+    IntegrityStatus integrity = checkIntegrityChains();
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("ok", true);
+    out.put("action", "audit");
+    out.put("duplicateOids", collisions.size());
+    out.put("telemetryStreams", telemetry.streams());
+    out.put("telemetryReviewStreams", telemetry.reviewStreams());
+    out.put("auditId", auditId);
+    out.put("evidenceChainOk", integrity.evidenceChainOk());
+    out.put("auditChainOk", integrity.auditChainOk());
+    if (integrity.error() != null) { out.put("integrityError", integrity.error()); }
+    return out;
   }
 
   private static boolean isGmCommandPrefix(String trimmed) {

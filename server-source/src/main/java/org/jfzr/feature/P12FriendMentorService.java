@@ -797,6 +797,7 @@ public final class P12FriendMentorService {
           ActiveCharacter mentor = activeCharacter(conn, mentorId);
           ActiveCharacter apprentice = activeCharacter(conn, apprenticeId);
           SocialBody.require(mentor.accountId() != apprentice.accountId(), "same_account_mentor_apply");
+          requireApprenticeNotGraduated(conn, apprenticeId);
           requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
           requireActiveMentorRegistration(conn, registId, mentorId);
           long effectiveRegistId =
@@ -925,12 +926,12 @@ public final class P12FriendMentorService {
                 ActiveCharacter apprentice = activeCharacter(conn, apprenticeId);
                 SocialBody.require(
                     mentor.accountId() != apprentice.accountId(), "same_account_mentor_apply");
+                requireApprenticeNotGraduated(conn, apprenticeId);
                 requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
                 if (FriendLedger.isBlockedBetweenAccounts(
                     conn, mentor.accountId(), apprentice.accountId())) {
                   return -1L;
                 }
-                requireApprenticeNotGraduated(conn, apprenticeId);
                 requireNotOnUnbindCooldown(conn, mentorId, apprenticeId, now);
                 if (MentorReadModel.queryPenaltyExpireAt(conn, mentorId) > now
                     || MentorReadModel.queryPenaltyExpireAt(conn, apprenticeId) > now) {
@@ -965,8 +966,8 @@ public final class P12FriendMentorService {
     if (mentor.accountId() == apprentice.accountId()) {
       throw new BusinessRejectionException("same_account_mentor_forbidden");
     }
-    requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
     requireApprenticeNotGraduated(conn, apprenticeId);
+    requireMentorAndApprenticeLevels(mentor.level(), apprentice.level());
     requireNotOnUnbindCooldown(conn, mentorId, apprenticeId, nowEpochSecond());
     long existingPair =
         scalar(

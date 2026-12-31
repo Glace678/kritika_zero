@@ -57,12 +57,19 @@ public final class SingleplayerBalanceProfile {
       if (bps == 10_000) {
         return nativeFee;
       }
-      long quotient = nativeFee / 10_000L;
-      long remainder = nativeFee % 10_000L;
-      long scaled =
-          Math.addExact(
-              Math.multiplyExact(quotient, (long) bps), (remainder * (long) bps) / 10_000L);
-      return Math.max(1L, scaled);
+
+      long q = nativeFee / 10_000L;
+      if (q > Long.MAX_VALUE / bps) {
+        return Long.MAX_VALUE;
+      }
+
+      long major = q * bps;
+      long minor = ((nativeFee % 10_000L) * bps) / 10_000L;
+      if (major > Long.MAX_VALUE - minor) {
+        return Long.MAX_VALUE;
+      }
+
+      return Math.max(1L, major + minor);
     }
   }
 
@@ -378,17 +385,18 @@ public final class SingleplayerBalanceProfile {
         Math.min(clamped, critKnee) + critTailSlope * Math.max(0.0, clamped - critKnee));
   }
 
-  /** Bounded back-attack damage multiplier in Phase 4 mode. */
+  /** Bounded back-attack damage multiplier after native [1, 25] clamp. */
   public double effectiveBackAttackRate(double rawBackRate) {
     if (!Double.isFinite(rawBackRate)) {
       return backAttackMin;
     }
 
+    double clamped = Math.clamp(rawBackRate, 1.0, 25.0);
     if (!active) {
-      return rawBackRate;
+      return clamped;
     }
 
-    return Math.clamp(rawBackRate, backAttackMin, backAttackMax);
+    return Math.clamp(clamped, backAttackMin, backAttackMax);
   }
 
   /** Computes Phase 4 auto-gold drop with +-20% floor variance (exact integer). */

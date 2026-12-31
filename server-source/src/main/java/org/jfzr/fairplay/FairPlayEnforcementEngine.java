@@ -201,7 +201,10 @@ public final class FairPlayEnforcementEngine {
         inputConnection,
         "CREATE TABLE IF NOT EXISTS p9_fairplay_evidence(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,"
             + "owner INTEGER NOT NULL,category TEXT NOT NULL,score REAL NOT NULL,verdict TEXT NOT NULL,"
-            + "detail TEXT NOT NULL,previous TEXT NOT NULL,digest TEXT UNIQUE NOT NULL)");
+            + "detail TEXT NOT NULL,previous TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,"
+            + "account TEXT NOT NULL DEFAULT '',ip TEXT NOT NULL DEFAULT '',"
+            + "ban_id INTEGER NOT NULL DEFAULT 0,digest_ver INTEGER NOT NULL DEFAULT 1)");
+    migrateEvidenceColumns(inputConnection);
     for (String operation : List.of("UPDATE", "DELETE")) {
       update(
           inputConnection,
@@ -211,6 +214,41 @@ public final class FairPlayEnforcementEngine {
               + operation
               + " ON p9_fairplay_evidence BEGIN SELECT RAISE(ABORT,'append-only evidence');END");
     }
+  }
+
+  private static void migrateEvidenceColumns(Connection inputConnection) throws SQLException {
+    Set<String> existing = evidenceColumns(inputConnection);
+    if (!existing.contains("account")) {
+      update(
+          inputConnection,
+          "ALTER TABLE p9_fairplay_evidence ADD COLUMN account TEXT NOT NULL DEFAULT ''");
+    }
+    if (!existing.contains("ip")) {
+      update(
+          inputConnection,
+          "ALTER TABLE p9_fairplay_evidence ADD COLUMN ip TEXT NOT NULL DEFAULT ''");
+    }
+    if (!existing.contains("ban_id")) {
+      update(
+          inputConnection,
+          "ALTER TABLE p9_fairplay_evidence ADD COLUMN ban_id INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!existing.contains("digest_ver")) {
+      update(
+          inputConnection,
+          "ALTER TABLE p9_fairplay_evidence ADD COLUMN digest_ver INTEGER NOT NULL DEFAULT 1");
+    }
+  }
+
+  private static Set<String> evidenceColumns(Connection inputConnection) throws SQLException {
+    Set<String> cols = new HashSet<>();
+    for (var col : rows(inputConnection, "PRAGMA table_info(p9_fairplay_evidence)")) {
+      Object name = col.get("name");
+      if (name != null) {
+        cols.add(String.valueOf(name).toLowerCase(Locale.ROOT));
+      }
+    }
+    return cols;
   }
 
   public static void journal(Connection inputConnection, Decision decision) throws Exception {
@@ -230,67 +268,173 @@ public final class FairPlayEnforcementEngine {
 
   /** Appends an evidence record assuming the caller already holds an active transaction. */
   static void journalInTxn(Connection inputConnection, Decision decision) throws Exception {
+    journalInTxn(inputConnection, decision, "", "", 0L);
+  }
+
+  static void journalInTxn(
+      Connection inputConnection, Decision decision, String account, String ip, long banId)
+      throws Exception {
     if (decision.signal.allowedEvent()) {
       return;
     }
 
     var prev =
-        rows(inputConnection, "SELECT digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
-    String previous =
-        prev.isEmpty() ? "0".repeat(64) : String.valueOf(prev.getFirst().get("digest"));
+        rows(
+            inputConnection,
+            "SELECT at, digest FROM p9_fairplay_evidence ORDER BY id DESC LIMIT 1");
+    String previous = "0".repeat(64);
+    long persistedAt = decision.at;
+    if (!prev.isEmpty()) {
+      previous = String.valueOf(prev.getFirst().get("digest"));
+      long lastAt = ((Number) prev.getFirst().get("at")).longValue();
+      persistedAt = Math.max(decision.at, lastAt);
+    }
+    String safeAccount = account == null ? "" : account.trim();
+    String safeIp = ip == null ? "" : ip.trim();
     String detail =
         json(
             List.of(decision.signal.observed(), decision.signal.allowed(), decision.signal.hard()));
+    String category = decision.signal.kind().name();
+    String verdict = decision.grade.name();
     String digest =
-        sha(
-            json(
-                List.of(
-                    decision.at,
-                    decision.owner,
-                    decision.signal.kind().name(),
-                    decision.score,
-                    decision.grade.name(),
-                    detail,
-                    previous)));
+        evidenceDigestV2(
+            persistedAt,
+            decision.owner,
+            category,
+            decision.score,
+            verdict,
+            detail,
+            safeAccount,
+            safeIp,
+            banId,
+            previous);
     update(
         inputConnection,
-        "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
-            + " VALUES(?,?,?,?,?,?,?,?)",
-        decision.at,
+        "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest,"
+            + "account,ip,ban_id,digest_ver) VALUES(?,?,?,?,?,?,?,?,?,?,?,2)",
+        persistedAt,
         decision.owner,
-        decision.signal.kind().name(),
+        category,
         decision.score,
-        decision.grade.name(),
+        verdict,
         detail,
         previous,
-        digest);
+        digest,
+        safeAccount,
+        safeIp,
+        banId);
+  }
+
+  private static String evidenceDigestV1(
+      long at,
+      long owner,
+      String category,
+      double score,
+      String verdict,
+      String detail,
+      String previous)
+      throws Exception {
+    return sha(json(List.of(at, owner, category, score, verdict, detail, previous)));
+  }
+
+  private static String evidenceDigestV2(
+      long at,
+      long owner,
+      String category,
+      double score,
+      String verdict,
+      String detail,
+      String account,
+      String ip,
+      long banId,
+      String previous)
+      throws Exception {
+    return sha(
+        json(
+            List.of(
+                2, at, owner, category, score, verdict, detail, account, ip, banId, previous)));
   }
 
   public static boolean verifyJournal(Connection inputConnection) throws Exception {
-    String prev = "0".repeat(64);
+    if (scalar(
+            inputConnection,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_evidence'")
+        == 0) {
+      return true;
+    }
+    Set<String> cols = evidenceColumns(inputConnection);
+    boolean hasAnyV2 =
+        cols.contains("account")
+            || cols.contains("ip")
+            || cols.contains("ban_id")
+            || cols.contains("digest_ver");
+    boolean hasAllV2 =
+        cols.contains("account")
+            && cols.contains("ip")
+            && cols.contains("ban_id")
+            && cols.contains("digest_ver");
+    if (hasAnyV2 && !hasAllV2) {
+      return false;
+    }
+    return verifyJournalRows(inputConnection, hasAllV2);
+  }
+
+  private static boolean verifyJournalRows(Connection inputConnection, boolean hasV2)
+      throws Exception {
+    String prevDigest = "0".repeat(64);
+    long prevId = 0L;
+    long prevAt = Long.MIN_VALUE;
     try (var statement = inputConnection.createStatement();
         var rows = statement.executeQuery("SELECT * FROM p9_fairplay_evidence ORDER BY id")) {
       while (rows.next()) {
-        if (!prev.equals(rows.getString("previous"))) {
+        long rowId = rows.getLong("id");
+        long rowAt = rows.getLong("at");
+        if (rowId != prevId + 1 || rowAt < prevAt || !prevDigest.equals(rows.getString("previous"))) {
           return false;
         }
-
-        prev =
-            sha(
-                json(
-                    List.of(
-                        rows.getLong("at"),
-                        rows.getLong("owner"),
-                        rows.getString("category"),
-                        rows.getDouble("score"),
-                        rows.getString("verdict"),
-                        rows.getString("detail"),
-                        prev)));
-        if (!prev.equals(rows.getString("digest"))) {
+        String expected = computeExpectedDigest(rows, hasV2, prevDigest);
+        if (expected == null || !expected.equals(rows.getString("digest"))) {
           return false;
         }
+        prevDigest = expected;
+        prevId = rowId;
+        prevAt = rowAt;
       }
     }
     return true;
+  }
+
+  private static String computeExpectedDigest(ResultSet rows, boolean hasV2, String prevDigest)
+      throws Exception {
+    long rowAt = rows.getLong("at");
+    long owner = rows.getLong("owner");
+    String category = rows.getString("category");
+    double score = rows.getDouble("score");
+    String verdict = rows.getString("verdict");
+    String detail = rows.getString("detail");
+    if (!hasV2) {
+      return evidenceDigestV1(rowAt, owner, category, score, verdict, detail, prevDigest);
+    }
+    int ver = rows.getInt("digest_ver");
+    if (rows.wasNull()) {
+      return null;
+    }
+    String account = rows.getString("account");
+    String ip = rows.getString("ip");
+    long banId = rows.getLong("ban_id");
+    if (rows.wasNull() || account == null || ip == null) {
+      return null;
+    }
+    if (ver == 1) {
+      if (!account.isEmpty() || !ip.isEmpty() || banId != 0L) {
+        return null;
+      }
+      return evidenceDigestV1(rowAt, owner, category, score, verdict, detail, prevDigest);
+    }
+    if (ver == 2) {
+      return evidenceDigestV2(
+          rowAt, owner, category, score, verdict, detail, account, ip, banId, prevDigest);
+    }
+    return null;
   }
 }

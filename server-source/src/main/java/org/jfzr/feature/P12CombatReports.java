@@ -6,6 +6,7 @@
 package org.jfzr.feature;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -20,6 +21,7 @@ import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -81,6 +83,7 @@ public final class P12CombatReports {
           OP_DETACH_BY_CAT, OP_REMOVE_FLOOR, OP_ADD_FLOOR, OP_CHANGE_FLOOR, OP_DEADLY_GAUGE,
           OP_DAMAGE, OP_HEAL, OP_CHANGE_HP_RESULTS, OP_CHANGE_MP_RESULTS);
   public static final String REBIRTH_REQUIRE_TOKEN_PROP = "jfzr.p12.rebirthRequireToken";
+  public static final String RANKING_DPS_WRITE_PROP = "jfzr.ranking.combatDpsWrite";
   private static final int DAMAGE_PREFIX_BYTES = 18;
   private static final int HEAL_PREFIX_BYTES = 13;
   private static final int MAX_GAUGE_STEP = 100;
@@ -116,6 +119,7 @@ public final class P12CombatReports {
     public volatile boolean airActive;
     public volatile boolean airReserved;
     public volatile boolean stageFailed;
+    public volatile String activeDungeonRunId;
     public volatile boolean popupScoreActive = true;
     public volatile boolean popupSwitchOn;
     public volatile int sectorRenewals;
@@ -358,7 +362,7 @@ public final class P12CombatReports {
     if (handleActionUplink(db, opcode, body, session, state)) {
       return true;
     }
-    if (handleStageUplink(db, opcode, session, state, buffs, nowMs)) {
+    if (handleStageUplink(db, opcode, body, session, state, buffs, nowMs)) {
       return true;
     }
     if (handleBuffUplink(opcode, body, session, state, buffs, nowMs)) {
@@ -394,6 +398,7 @@ public final class P12CombatReports {
   private static boolean handleStageUplink(
       Database db,
       int opcode,
+      byte[] body,
       Session session,
       ActorReportState state,
       BuffTickScheduler buffs,
@@ -439,6 +444,7 @@ public final class P12CombatReports {
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_UPDATE_DPS -> state.dpsUpdates++;
+
       case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
       case OP_SWITCH_POPUP -> state.popupSwitchOn = true;
       default -> {
@@ -462,6 +468,139 @@ public final class P12CombatReports {
 
   private static boolean isOwnedBySession(Session session, int targetSerial) {
     return session != null && session.playerSerial() > 0 && targetSerial == session.playerSerial();
+  private static boolean isInActiveDungeon(Session session) {
+    return session != null
+        && !session.villageEntry()
+        && session.dungeonRunId() != null
+        && !session.dungeonRunId().isBlank();
+  }
+
+  private static boolean isAuthoritativelyDead(Session session) {
+    return session != null && !session.villageEntry() && session.combatPlayerHp() == 0.0;
+  }
+
+  private static void syncDungeonRunState(Session session, ActorReportState state) {
+    String runId = session.dungeonRunId();
+    if (state.activeDungeonRunId != null && !state.activeDungeonRunId.equals(runId)) {
+      state.stageFailed = false;
+    }
+    state.activeDungeonRunId = runId;
+  }
+
+  private static void applyRenewSector(
+      Database db, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
+    if (!isInActiveDungeon(session)) {
+      return;
+    }
+    syncDungeonRunState(session, state);
+    if (isAuthoritativelyDead(session) || state.stageFailed) {
+      return;
+    }
+    state.sectorRenewals++;
+    state.activeProjectiles.clear();
+    clearOwnerFloors(session, buffs, nowMs);
+    if (db != null) {
+      StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
+    }
+    clearAwakeningAndSpecialAttack(db, session, nowMs);
+  }
+
+  private static void applyStageFail(
+      Database db, Session session, ActorReportState state, long nowMs) {
+    if (!isInActiveDungeon(session)) {
+      return;
+    }
+    syncDungeonRunState(session, state);
+    if (state.stageFailed) {
+      return;
+    }
+    state.stageFailed = true;
+    if (db != null) {
+      StageG12LifecycleBridge.onStageEnded(db, session);
+    }
+    clearAwakeningAndSpecialAttack(db, session, nowMs);
+  }
+
+  private static void recordDpsRankingFromUplink(
+      Database db, byte[] body, Session session, long nowMs) {
+    if (!Boolean.parseBoolean(System.getProperty(RANKING_DPS_WRITE_PROP, "true"))
+        || db == null
+        || session == null
+        || session.characterId() <= 0
+        || body == null
+        || body.length < 4) {
+      return;
+    }
+    long[] parsed = parseDpsPayload(body);
+    long dps = parsed[0];
+    long clearTimeMs = parsed[1];
+    if (dps <= 0L) {
+      return;
+    }
+    String rawStage = session.currentStage() == null ? "" : session.currentStage().trim();
+    boolean overcome = session.dungeonDifficulty() >= 4;
+    try {
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      if (isKirenosStage(rawStage)) {
+        RankingPersistenceService.recordDpsFromCombatReport(
+            dao, session, session.characterId(), RankingPersistenceService.STAGE_GROUP_KIRENOS,
+            dps, clearTimeMs, overcome, nowMs,
+            RankingPersistenceService.DEFAULT_COMBAT_REPORT_THROTTLE_MS);
+        return;
+      }
+      RankingPersistenceService.recordDpsFromCombatReport(
+          dao, session, session.characterId(), RankingPersistenceService.STAGE_GROUP_GLOBAL,
+          dps, clearTimeMs, overcome, nowMs,
+          RankingPersistenceService.DEFAULT_COMBAT_REPORT_THROTTLE_MS);
+      if (isSingleStageRankingTarget(rawStage)) {
+        RankingPersistenceService.recordDpsFromCombatReport(
+            dao, session, session.characterId(), rawStage, dps, clearTimeMs, overcome, nowMs,
+            RankingPersistenceService.DEFAULT_COMBAT_REPORT_THROTTLE_MS);
+      }
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[combat] OP_UPDATE_DPS ranking write failed char={}: {}",
+          session.characterId(),
+          failure.getMessage());
+    }
+  }
+
+  private static long[] parseDpsPayload(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    if (body.length >= 12) {
+      long totalDamage = reader.u64();
+      float seconds = Float.intBitsToFloat((int) reader.u32());
+      if (Float.isFinite(seconds) && seconds > 0.0F) {
+        long dps = Math.round(totalDamage / (double) seconds);
+        long clearTimeMs = Math.max(1L, Math.round(seconds * 1000.0));
+        return new long[] {dps, clearTimeMs};
+      }
+      return new long[] {totalDamage, 0L};
+    }
+    if (body.length >= 8) {
+      return new long[] {reader.u64(), 0L};
+    }
+    return new long[] {reader.u32(), 0L};
+  }
+
+  private static boolean isKirenosStage(String stageId) {
+    if (stageId == null || stageId.isEmpty()) {
+      return false;
+    }
+    String upper = stageId.toUpperCase(Locale.ROOT);
+    return upper.contains("KIRENOS") || upper.contains("KNIGHT");
+  }
+
+  private static boolean isSingleStageRankingTarget(String stageId) {
+    if (stageId == null || stageId.isEmpty()) {
+      return false;
+    }
+    String upper = stageId.toUpperCase(Locale.ROOT);
+    return !upper.equals(RankingPersistenceService.STAGE_GROUP_GLOBAL)
+        && !upper.equals(RankingPersistenceService.STAGE_GROUP_KIRENOS)
+        && !upper.contains("VILLAGE")
+        && !upper.contains("TOWN");
+
   }
 
   private static void clearOwnerFloors(Session session, BuffTickScheduler buffs, long nowMs) {

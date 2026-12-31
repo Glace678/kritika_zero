@@ -44,6 +44,14 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   public record TargetSnapshot(int serial, double x, double z, boolean alive) {
     public static final TargetSnapshot NONE = new TargetSnapshot(0, 0.0, 0.0, false);
+
+    public boolean isValid() {
+      return alive && serial > 0 && Double.isFinite(x) && Double.isFinite(z);
+    }
+
+    public static boolean isValid(TargetSnapshot target) {
+      return target != null && target.isValid();
+    }
   }
 
   public record AttackWindowSnapshot(
@@ -75,6 +83,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private final int maxActors;
   private final long tickBudgetNanos;
   private final Supplier<TargetSnapshot> targetSupplier;
+  private volatile Supplier<List<TargetSnapshot>> targetsSupplier;
   private final MonsterAiOutbox outbox;
   private final AtomicLong lastSupplierWarnNanos = new AtomicLong(Long.MIN_VALUE);
   private final AtomicLong lastActorWarnNanos = new AtomicLong(Long.MIN_VALUE);
@@ -149,6 +158,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     this.maxActors = maxActors;
     this.tickBudgetNanos = tickBudgetNanos;
     this.targetSupplier = targetSupplier != null ? targetSupplier : () -> TargetSnapshot.NONE;
+    this.targetsSupplier = wrapSingleTargetSupplier(targetSupplier);
     this.outbox = new MonsterAiOutbox(eventListener, packetEmitter);
   }
 
@@ -158,6 +168,40 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   public long tickBudgetNanos() {
     return tickBudgetNanos;
+  }
+
+  public static MonsterAiScheduler withMultiTargets(
+      Supplier<List<TargetSnapshot>> targetsSupplier,
+      Consumer<MonsterAiBrain.AiEvent> eventListener,
+      Consumer<Packet> packetEmitter) {
+    return withMultiTargets(DEFAULT_TICK_MS, 1, targetsSupplier, eventListener, packetEmitter);
+  }
+
+  public static MonsterAiScheduler withMultiTargets(
+      long tickIntervalMs,
+      int threadCount,
+      Supplier<List<TargetSnapshot>> targetsSupplier,
+      Consumer<MonsterAiBrain.AiEvent> eventListener,
+      Consumer<Packet> packetEmitter) {
+    MonsterAiScheduler scheduler =
+        new MonsterAiScheduler(tickIntervalMs, threadCount, null, eventListener, packetEmitter);
+    return scheduler.setTargetsSupplier(targetsSupplier);
+  }
+
+  public MonsterAiScheduler setTargetsSupplier(Supplier<List<TargetSnapshot>> targetsSupplier) {
+    this.targetsSupplier = targetsSupplier != null ? targetsSupplier : List::of;
+    return this;
+  }
+
+  private static Supplier<List<TargetSnapshot>> wrapSingleTargetSupplier(
+      Supplier<TargetSnapshot> singleSupplier) {
+    if (singleSupplier == null) {
+      return List::of;
+    }
+    return () -> {
+      TargetSnapshot provided = singleSupplier.get();
+      return TargetSnapshot.isValid(provided) ? List.of(provided) : List.of();
+    };
   }
 
   public synchronized void start() {
@@ -434,13 +478,14 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   private List<MonsterAiBrain.AiEvent> tickLivingRoom(long nowMs) {
     recordMonotonicNowMs(nowMs);
-    TargetSnapshot target = resolveTargetSnapshot();
+    List<TargetSnapshot> candidates = filterValidTargets(targetsSupplier.get());
+    TargetSnapshot target = candidates.isEmpty() ? TargetSnapshot.NONE : candidates.getFirst();
     List<MonsterAiBrain.AiEvent> events = new ArrayList<>();
     int cursor = resumeFromCursor ? tickCursor : lastGranted;
     TickFrame frame = new TickFrame();
-    tickGroup(brains.tailMap(cursor, false).values(), nowMs, target, events, frame);
+    tickGroup(brains.tailMap(cursor, false).values(), nowMs, candidates, events, frame);
     if (!frame.budgetExceeded) {
-      tickGroup(brains.headMap(cursor, true).values(), nowMs, target, events, frame);
+      tickGroup(brains.headMap(cursor, true).values(), nowMs, candidates, events, frame);
     }
     if (frame.budgetExceeded) {
       tickCursor = frame.lastSerial;
@@ -452,6 +497,13 @@ public final class MonsterAiScheduler implements AutoCloseable {
       throw frame.deferredError;
     }
     return List.copyOf(events);
+  }
+
+  private static List<TargetSnapshot> filterValidTargets(List<TargetSnapshot> provided) {
+    if (provided == null || provided.isEmpty()) { return List.of(); }
+    List<TargetSnapshot> valid = new ArrayList<>(provided.size());
+    for (TargetSnapshot c : provided) { if (TargetSnapshot.isValid(c)) { valid.add(c); } }
+    return valid;
   }
 
   private TargetSnapshot resolveTargetSnapshot() {
@@ -467,9 +519,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   private void tickGroup(Collection<Registration> group, long nowMs,
-      TargetSnapshot target, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
+      List<TargetSnapshot> candidates, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
     for (var registration : group) {
-      tickSingleActor(registration, nowMs, target, events, frame);
+      tickSingleActor(registration, nowMs, candidates, events, frame);
       frame.processed++;
       frame.lastSerial = registration.brain.serial();
       if (isBudgetExceeded(frame)) {
@@ -480,10 +532,10 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   private void tickSingleActor(Registration registration, long nowMs,
-      TargetSnapshot target, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
+      List<TargetSnapshot> candidates, List<MonsterAiBrain.AiEvent> events, TickFrame frame) {
     try {
-      var event = change(registration, nowMs, target, brain -> brain.tick(
-          nowMs, target.x(), target.z(), target.alive(), ignored -> reserveWindup(registration)));
+      var event = change(registration, true, brain -> brain.tick(
+          nowMs, candidates, ignored -> reserveWindup(registration)));
       if (event != null) {
         events.add(event);
       }
@@ -548,7 +600,21 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
     long normalizedNowMs = normalizeExternalNowMs(nowMs, false);
     recordMonotonicNowMs(normalizedNowMs);
-    return change(registration, normalizedNowMs, null, brain -> brain.applyDamage(amount, normalizedNowMs));
+    return change(registration, false, brain -> brain.applyDamage(amount, normalizedNowMs));
+  }
+
+  public MonsterAiBrain.AiEvent applyDamage(
+      int serial, int attackerSerial, double amount, long nowMs) {
+    var registration = brains.get(serial);
+    if (registration == null) {
+      return null;
+    }
+    long normalizedNowMs = normalizeExternalNowMs(nowMs, false);
+    recordMonotonicNowMs(normalizedNowMs);
+    return change(
+        registration,
+        false,
+        brain -> brain.applyDamage(attackerSerial, amount, normalizedNowMs));
   }
 
   public MonsterAiBrain.AiEvent tryInterrupt(int serial, long nowMs) {
@@ -558,15 +624,15 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
     long normalizedNowMs = normalizeExternalNowMs(nowMs, false);
     recordMonotonicNowMs(normalizedNowMs);
-    return change(registration, normalizedNowMs, null, brain -> brain.tryInterrupt(normalizedNowMs));
+    return change(registration, false, brain -> brain.tryInterrupt(normalizedNowMs));
   }
 
-  private MonsterAiBrain.AiEvent change(Registration registration, long nowMs,
-      TargetSnapshot target, Function<MonsterAiBrain, MonsterAiBrain.AiEvent> action) {
+  private MonsterAiBrain.AiEvent change(Registration registration,
+      boolean trackAttackWindow, Function<MonsterAiBrain, MonsterAiBrain.AiEvent> action) {
     var brain = registration.brain;
     MonsterAiBrain.AiEvent event;
     boolean deliver;
-    boolean hitWindow = false;
+    int hitTargetSerial = 0;
     synchronized (brain) {
       if (!current(registration)) {
         return null;
@@ -578,15 +644,15 @@ public final class MonsterAiScheduler implements AutoCloseable {
       if (event == null || !current(registration)) {
         return null;
       }
-      hitWindow = target != null
-          && target.alive()
-          && target.serial() > 0
+      if (trackAttackWindow
           && event.toState() == MonsterAiBrain.State.ATTACK
-          && brain.isLastAttackInHitWindow();
+          && brain.isLastAttackInHitWindow()) {
+        hitTargetSerial = brain.currentTargetSerial();
+      }
       deliver = outbox.capture(brain, event, event.timestampMs(), () -> current(registration));
     }
-    if (hitWindow) {
-      recordAttackWindow(target.serial(), event.timestampMs());
+    if (hitTargetSerial > 0) {
+      recordAttackWindow(hitTargetSerial, event.timestampMs());
     }
     if (deliver) {
       outbox.drain();

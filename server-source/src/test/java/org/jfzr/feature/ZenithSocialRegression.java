@@ -255,7 +255,7 @@ public final class ZenithSocialRegression {
     expect(alt, 0xD2A3, target("Bob", SECOND), false);
     expect(alt, 0xD2A3, target("Casey", 1030L), false);
     String bestCountSql = "SELECT count(*) FROM p12_best_friend_relation rel "
-        + "JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL "
+        + "JOIN game_character ch ON ch.id=rel.character_id "
         + "WHERE ch.account_id=" + FIRST;
     check("1".equals(scalar(bestCountSql)), "account best friend quota exceeded");
     check(dao.loadFriendRelations(104).isEmpty() && bestFriendCount(104) == 0, "alt character created best friend row");
@@ -265,15 +265,23 @@ public final class ZenithSocialRegression {
       statement.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=101");
     }
     try {
-      expect(alt, 0xD2A3, target("Casey", 1030L), true);
-      expect(alt, 0x65EF, EMPTY, true);
+      expect(alt, 0xD2A3, target("Casey", 1030L), false);
+      expect(casey, 0xD2A3, target("Alice", FIRST), true);
+      expect(alt, 0xA682, bestResp(2, 1030L, "Casey"), false);
+      expect(casey, 0x65EF, EMPTY, true);
+      check("1".equals(scalar(bestCountSql)), "soft-deleted best friend must still hold account quota");
+      check(dao.loadFriendRelations(104).isEmpty() && bestFriendCount(104) == 0,
+          "alt character bypassed quota during soft delete");
     } finally {
       try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
         statement.execute("UPDATE game_character SET delete_at=NULL WHERE id=101");
       }
+      check("1".equals(scalar(bestCountSql)), "restored character must hold single best friend");
       expect(alice, 0x65EF, EMPTY, true);
       expect(bob, 0x65EF, EMPTY, false);
     }
+    expect(alt, 0xD2A3, target("Casey", 1030L), true);
+    expect(alt, 0x65EF, EMPTY, true);
     check(dao.loadFriendRelations(102).isEmpty() && dao.loadFriendRelations(104).isEmpty()
             && bestFriendCount(102) == 0 && bestFriendCount(104) == 0,
         "account quota test left residual rows");
@@ -495,6 +503,111 @@ public final class ZenithSocialRegression {
     expect(bob, 0xED55, friendResp(1, "Wind", "Snow"), false);
     check(dao.loadFriendRelations(101).isEmpty() && dao.loadFriendRelations(102).isEmpty(),
         "bidirectional cleanup guard left residual rows");
+  }
+
+  private void cleanupBannedAndSoftDeletedTargets() throws Exception {
+    // 1. Banned best friend + soft-deleted peer character: cancel succeeds and clears both sides
+    expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    expect(bob, 0xA682, bestResp(2, FIRST, "Alice"), true);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE account SET banned=1 WHERE id=" + SECOND);
+      st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
+    }
+    try {
+      var cancel = expect(alice, 0x65EF, EMPTY, true);
+      check("Bob".equals(cancel.get("TargetAccountId")) && number(cancel, "TargetOidAccount") == SECOND,
+          "banned best friend cancel target fields");
+      check("Alice".equals(cancel.get("RequesterAccountId")) && number(cancel, "RequesterOidAccount") == FIRST,
+          "banned best friend cancel requester fields");
+      check(bestFriendCount(101) == 0 && bestFriendCount(102) == 0,
+          "banned best friend rows not cleared on both sides");
+      expect(alice, 0xD2A3, target("Casey", 1030L), true);
+      expect(alice, 0x65EF, EMPTY, true);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE account SET banned=0 WHERE id=" + SECOND);
+        st.execute("UPDATE game_character SET delete_at=NULL WHERE id=102");
+      }
+    }
+
+    // 1b. Physically missing target account: cancel succeeds with TargetOidAccount=0L
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO p12_best_friend_relation(character_id,target_login,memo,updated_at)"
+          + " VALUES(101,'GhostAccount','',1)");
+    }
+    var missingCancel = expect(alice, 0x65EF, EMPTY, true);
+    check("GhostAccount".equals(missingCancel.get("TargetAccountId"))
+        && number(missingCancel, "TargetOidAccount") == 0L, "missing account cancel fallback oid");
+    expect(alice, 0x65EF, EMPTY, false);
+
+    // 2. Soft-deleted friend: OP_DELETE_FRIEND clears both sides and rejects repeat delete
+    expect(alice, 0x0E4C, pair("Snow", "Wind"), true);
+    expect(bob, 0xED55, friendResp(1, "Wind", "Snow"), true);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
+    }
+    try {
+      var del = expect(alice, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Wind"), true);
+      check("Snow".equals(del.get("TargetPlayerId")) && "Wind".equals(del.get("RequesterPlayerId")),
+          "soft-deleted friend delete reply fields");
+      check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation WHERE character_id IN (101,102)"
+          + " AND relation_type='FRIEND'")), "soft-deleted friend rows not cleared on both sides");
+      expect(alice, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Wind"), false);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at=NULL WHERE id=102");
+      }
+    }
+
+    // 3. Soft-deleted target cancel add friend: pending succeeds, established mutual friend rejected
+    expect(alice, 0x0E4C, pair("Snow", "Wind"), true);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
+    }
+    try {
+      var cancelled = expect(alice, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Snow", "Wind"), true);
+      check("Snow".equals(cancelled.get("TargetPlayerId")) && "Wind".equals(cancelled.get("RequesterPlayerId")),
+          "soft-deleted pending cancel reply fields");
+      check(dao.loadFriendRelations(101).isEmpty(), "soft-deleted pending friend row not cleared");
+      expect(alice, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Snow", "Wind"), false);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at=NULL WHERE id=102");
+      }
+    }
+
+    expect(alice, 0x0E4C, pair("Snow", "Wind"), true);
+    expect(bob, 0xED55, friendResp(1, "Wind", "Snow"), true);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
+    }
+    try {
+      expect(alice, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Snow", "Wind"), false);
+      expect(alice, P12FriendMentorService.OP_DELETE_FRIEND, pair("Snow", "Wind"), true);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at=NULL WHERE id=102");
+      }
+    }
+
+    // 4. Soft-deleted target delete blocking: succeeds and rejects repeat delete
+    expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
+    }
+    try {
+      var unblocked = expect(alice, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Snow"), true);
+      check("Snow".equals(unblocked.get("CharacterName")), "soft-deleted delete blocking reply field");
+      check(dao.loadFriendRelations(101).isEmpty(), "soft-deleted blocking row not cleared");
+      expect(alice, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Snow"), false);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at=NULL WHERE id=102");
+      }
+    }
+    check(dao.loadFriendRelations(101).isEmpty() && dao.loadFriendRelations(102).isEmpty()
+            && bestFriendCount(101) == 0 && bestFriendCount(102) == 0,
+        "banned/soft-deleted cleanup left residual rows");
   }
 
   private void softDeletedSenderGuard() throws Exception {
@@ -1435,6 +1548,7 @@ public final class ZenithSocialRegression {
     bestFriendAccountQuota();
     friendResponseGuards();
     bidirectionalCleanupAndBlockAcceptGuards();
+    cleanupBannedAndSoftDeletedTargets();
     bestFriendBlockNamespaceIsolation();
     mentors();
 

@@ -145,7 +145,15 @@ public final class CombatActionRouter {
     return org.jfzr.combat.SkillCast.mpCost(java.nio.file.Path.of(root), skillHash, maxMp);
   }
 
+  private static boolean isBlockedByDeath(Session clientSession) {
+    return clientSession == null
+        || (!clientSession.villageEntry() && clientSession.combatPlayerHp() == 0.0);
+  }
+
   static void onStageReward(GameHandler game, Session clientSession, Packet packet) {
+    if (isBlockedByDeath(clientSession)) {
+      return;
+    }
     var tower = clientSession.stageRoom().combat().tower();
     if (tower != null) {
       tower.reserveServiceSlot(clientSession);
@@ -158,6 +166,9 @@ public final class CombatActionRouter {
   }
 
   static void onRequestAdditionalNpcPop(GameHandler game, Session clientSession, Packet packet) {
+    if (isBlockedByDeath(clientSession)) {
+      return;
+    }
     clientSession.stageRoom().waves().handle(game.ctx, clientSession, packet);
   }
 

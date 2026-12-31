@@ -110,6 +110,41 @@ public final class CashPointJournal {
     }
   }
 
+  public static void refund(
+      Connection connection,
+      int opcode,
+      String requestKey,
+      long accountId,
+      String sourceName,
+      long cashRefund,
+      long boundRefund,
+      long cashAfter,
+      long boundAfter)
+      throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled()) {
+      return;
+    }
+    validateArgs(opcode, accountId, sourceName, cashRefund, boundRefund, cashAfter, boundAfter);
+    if ((cashRefund > 0 && cashAfter > Integer.MAX_VALUE)
+        || (boundRefund > 0 && boundAfter > Integer.MAX_VALUE)) {
+      throw new BusinessRejectionException("Refund exceeds account currency cap");
+    }
+    assertAccountBalances(connection, accountId, cashRefund, boundRefund, cashAfter, boundAfter);
+    install(connection);
+    long timestamp = System.currentTimeMillis();
+    long txId = openTx(connection, timestamp, opcode, requestKey);
+    String source = "system:" + sourceName;
+    String target = "account:" + accountId;
+    int pair = 0;
+    if (cashRefund > 0) {
+      postRefundLeg(connection, txId, timestamp, opcode, source, target, "CASH", cashRefund, cashAfter, ++pair);
+    }
+    if (boundRefund > 0) {
+      postRefundLeg(
+          connection, txId, timestamp, opcode, source, target, "BOUND_CASH", boundRefund, boundAfter, ++pair);
+    }
+  }
+
   private static void validateArgs(
       int opcode, long accountId, String sink, long cashCost, long boundCost, long cashAfter, long boundAfter) {
     if (opcode < 1 || opcode > 65535 || accountId <= 0 || sink == null || sink.isBlank()) {
@@ -167,6 +202,26 @@ public final class CashPointJournal {
       int pair)
       throws SQLException {
     long sinkAfter = scalar(connection, SYSTEM_BALANCE, sink, asset, amount);
+    int written = update(connection, INSERT_PAIR,
+        txId, timestamp, source, sink, asset, amount, opcode, sourceAfter, pair, sinkAfter);
+    if (written != 2) {
+      throw new SQLException("Incomplete cash credit/debit pair");
+    }
+  }
+
+  private static void postRefundLeg(
+      Connection connection,
+      long txId,
+      long timestamp,
+      int opcode,
+      String source,
+      String sink,
+      String asset,
+      long amount,
+      long sinkAfter,
+      int pair)
+      throws SQLException {
+    long sourceAfter = scalar(connection, SYSTEM_BALANCE, source, asset, -amount);
     int written = update(connection, INSERT_PAIR,
         txId, timestamp, source, sink, asset, amount, opcode, sourceAfter, pair, sinkAfter);
     if (written != 2) {

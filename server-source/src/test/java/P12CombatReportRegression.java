@@ -1463,6 +1463,8 @@ public final class P12CombatReportRegression {
     verifyVerifiedHitDropAuditAndFairPlayEnforcement();
     verifyBuffFloorLifecycleCleanup();
     verifyBuffUplinkOwnershipAndFloorOverflowGuards();
+    verifyDeathAndActiveDungeonGuards();
+
     verifyHitRateLimitEvictionAndRangeFailClosed();
     verifyProjectileHitEntityWhitelistPreFilter();
     verifyDeathRebirthOwnershipAndRadiusHardening();
@@ -2507,6 +2509,33 @@ public final class P12CombatReportRegression {
       P12CombatReports.clearState(attacker);
       P12CombatReports.clearState(victim);
       P12CombatReports.clearState(unbound);
+  private static String watchableRoomState(Database db, long roomNumber) throws Exception {
+    try (var conn = db.open();
+        var st = conn.createStatement();
+        var exists = st.executeQuery(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='g12_watchable_stage_room'")) {
+      if (!exists.next()) {
+        return null;
+      }
+      try (var ps = conn.prepareStatement(
+          "SELECT state FROM g12_watchable_stage_room WHERE room_number = ?")) {
+        ps.setLong(1, roomNumber);
+        try (var rs = ps.executeQuery()) {
+          return rs.next() ? rs.getString(1) : null;
+        }
+      }
+    }
+  }
+
+  private static boolean throwsNpeOnNullHandler(
+      UnifiedOpcodeDispatcher.Target<GameHandler> target, Session session, int opcode)
+      throws Exception {
+    try {
+      target.action().run(null, session, new Packet(opcode, new byte[0]));
+      return false;
+    } catch (NullPointerException expected) {
+      return true;
+
     }
   }
 
@@ -3027,8 +3056,12 @@ public final class P12CombatReportRegression {
 
   private static void verifySectorRenewAndCrossPlayerBuffFloorIsolation() {
     Session playerA = new Session("p12-iso-a", null, Stage.GAME);
+    playerA.villageEntry(false);
+    playerA.dungeonRunId("p12-iso-run");
     playerA.playerSerial(2001);
     Session playerB = new Session("p12-iso-b", null, Stage.GAME);
+    playerB.villageEntry(false);
+    playerB.dungeonRunId("p12-iso-run");
     playerB.playerSerial(2002);
     try (BuffTickScheduler buffs = new BuffTickScheduler(null, null)) {
       long now = System.currentTimeMillis();
@@ -3175,6 +3208,8 @@ public final class P12CombatReportRegression {
       check(P12CombatReports.supports(op), "supports declared opcode " + op);
     }
     Session session = new Session("p12-all29-session", null, Stage.GAME);
+    session.villageEntry(false);
+    session.dungeonRunId("p12-all29-run");
     session.playerSerial(777);
     session.scenePosition(new float[] {12.5F, 1.0F, -8.5F});
     session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
@@ -3420,6 +3455,7 @@ public final class P12CombatReportRegression {
       check(session.combatPlayerHp() == 0.0 && state.healReportCount == 0, "dead actor heal ignored");
 
       // OP_RENEW_SECTOR clears activeProjectiles, increments sectorRenewals, and prunes expired floors
+      session.combatPlayerHp(500.0);
       check(!state.activeProjectiles.isEmpty(), "projectiles present before OP_RENEW_SECTOR");
       buffs.addFloor(
           new BuffTickScheduler.FloorEffect(
@@ -4347,6 +4383,148 @@ public final class P12CombatReportRegression {
   }
 
   @SuppressWarnings("unchecked")
+  private static void verifyDeathAndActiveDungeonGuards() throws Exception {
+    // 1. CombatActionRouter: stage.reward (0x1B1D) & stage.wave (0x59CB) death-state guard
+    Method buildRoutes = GameHandler.class.getDeclaredMethod("buildRoutes");
+    buildRoutes.setAccessible(true);
+    UnifiedOpcodeDispatcher<GameHandler> routes =
+        (UnifiedOpcodeDispatcher<GameHandler>) buildRoutes.invoke(null);
+    var rewardTarget = routes.resolve(0x1B1D, false, false);
+    var waveTarget = routes.resolve(0x59CB, false, false);
+    check(rewardTarget != null && "stage.reward".equals(rewardTarget.name()), "0x1B1D routes to stage.reward");
+    check(waveTarget != null && "stage.wave".equals(waveTarget.name()), "0x59CB routes to stage.wave");
+
+    // Null session and non-town dead session (HP == 0.0) are blocked before touching GameHandler
+    rewardTarget.action().run(null, null, new Packet(0x1B1D, new byte[0]));
+    waveTarget.action().run(null, null, new Packet(0x59CB, new byte[0]));
+
+    Session deadDungeon = new Session("p12-dead-router", null, Stage.GAME);
+    deadDungeon.villageEntry(false);
+    deadDungeon.dungeonRunId("guard-router-run");
+    deadDungeon.combatPlayerHp(0.0);
+    rewardTarget.action().run(null, deadDungeon, new Packet(0x1B1D, new byte[0]));
+    waveTarget.action().run(null, deadDungeon, new Packet(0x59CB, new byte[0]));
+
+    // Uninitialized sentinel HP (-1.0) and alive HP (> 0.0) are NOT blocked by death guard
+    Session uninitDungeon = new Session("p12-uninit-router", null, Stage.GAME);
+    uninitDungeon.villageEntry(false);
+    uninitDungeon.dungeonRunId("guard-router-run");
+    check(uninitDungeon.combatPlayerHp() == -1.0, "fresh session defaults combatPlayerHp to -1.0");
+    check(
+        throwsNpeOnNullHandler(rewardTarget, uninitDungeon, 0x1B1D),
+        "stage.reward allows uninitialized HP (-1.0) past death guard");
+    check(
+        throwsNpeOnNullHandler(waveTarget, uninitDungeon, 0x59CB),
+        "stage.wave allows uninitialized HP (-1.0) past death guard");
+
+    uninitDungeon.combatPlayerHp(250.0);
+    check(
+        throwsNpeOnNullHandler(rewardTarget, uninitDungeon, 0x1B1D),
+        "stage.reward allows alive HP (> 0.0) past death guard");
+    check(
+        throwsNpeOnNullHandler(waveTarget, uninitDungeon, 0x59CB),
+        "stage.wave allows alive HP (> 0.0) past death guard");
+
+    // 2. P12CombatReports: OP_RENEW_SECTOR & OP_STAGE_FAIL active-dungeon, death, and idempotency guards
+    Path dir = Files.createTempDirectory("p12-stage-guards-");
+    Path dbPath = dir.resolve("stage-guards.sqlite");
+    Session session = new Session("p12-stage-guard-session", null, Stage.GAME);
+    session.characterId(808);
+    session.playerSerial(8080);
+    session.currentStage("Ep03Stage02");
+    session.combatSector("Sector02");
+    session.dungeonDifficulty(3);
+    long roomNumber = 8080L;
+    Database db = new Database(dbPath.toString());
+    try {
+      P12CombatReports.clearState(session);
+      var state = P12CombatReports.stateOf(session);
+      state.activeProjectiles.add(777);
+
+      // Town session: OP_RENEW_SECTOR and OP_STAGE_FAIL ignored with no DB write
+      session.villageEntry(true);
+      session.dungeonRunId("guard-run-town");
+      session.combatPlayerHp(500.0);
+      check(
+          P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null),
+          "town OP_RENEW_SECTOR consumed");
+      check(state.sectorRenewals == 0, "town OP_RENEW_SECTOR does not increment sectorRenewals");
+      check(state.activeProjectiles.contains(777), "town OP_RENEW_SECTOR does not clear activeProjectiles");
+      check(watchableRoomState(db, roomNumber) == null, "town OP_RENEW_SECTOR does not write watchable room");
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+      check(!state.stageFailed, "town OP_STAGE_FAIL does not set stageFailed");
+
+      // Non-town without dungeonRunId: OP_RENEW_SECTOR and OP_STAGE_FAIL ignored
+      session.villageEntry(false);
+      session.dungeonRunId(null);
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
+      check(state.sectorRenewals == 0, "null dungeonRunId OP_RENEW_SECTOR ignored");
+      check(watchableRoomState(db, roomNumber) == null, "null dungeonRunId OP_RENEW_SECTOR does not write DB");
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+      check(!state.stageFailed, "null dungeonRunId OP_STAGE_FAIL ignored");
+
+      // Active dungeon while dead (combatPlayerHp == 0.0): OP_RENEW_SECTOR ignored
+      session.dungeonRunId("guard-run-1");
+      session.combatPlayerHp(0.0);
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
+      check(state.sectorRenewals == 0, "dead OP_RENEW_SECTOR does not increment sectorRenewals");
+      check(state.activeProjectiles.contains(777), "dead OP_RENEW_SECTOR preserves activeProjectiles");
+      check(watchableRoomState(db, roomNumber) == null, "dead OP_RENEW_SECTOR does not write DB");
+
+      // Active dungeon with uninitialized HP (-1.0): OP_RENEW_SECTOR accepted
+      session.combatPlayerHp(-1.0);
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
+      check(state.sectorRenewals == 1, "uninitialized HP (-1.0) OP_RENEW_SECTOR accepted");
+      check(state.activeProjectiles.isEmpty(), "accepted OP_RENEW_SECTOR clears activeProjectiles");
+      check("ACTIVE".equals(watchableRoomState(db, roomNumber)), "accepted OP_RENEW_SECTOR registers watchable room");
+
+      // Town / null-run OP_STAGE_FAIL must not close an existing active watchable room
+      session.villageEntry(true);
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+      check(!state.stageFailed && "ACTIVE".equals(watchableRoomState(db, roomNumber)),
+          "town OP_STAGE_FAIL does not close active watchable room");
+      session.villageEntry(false);
+
+      // First OP_STAGE_FAIL in active dungeon (even while dead) succeeds once and closes room
+      session.combatPlayerHp(0.0);
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+      check(state.stageFailed, "first OP_STAGE_FAIL marks stageFailed");
+      check("CLOSED".equals(watchableRoomState(db, roomNumber)), "first OP_STAGE_FAIL closes watchable room");
+
+      // Duplicate OP_STAGE_FAIL in same run is idempotent and does not trigger another DB write
+      try (var conn = db.open();
+          var ps = conn.prepareStatement("UPDATE g12_watchable_stage_room SET state = 'ACTIVE' WHERE room_number = ?")) {
+        ps.setLong(1, roomNumber);
+        ps.executeUpdate();
+      }
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+      check("ACTIVE".equals(watchableRoomState(db, roomNumber)),
+          "duplicate OP_STAGE_FAIL in same run does not re-trigger onStageEnded DB write");
+
+      // OP_RENEW_SECTOR after stageFailed in same run (even after revive) is rejected
+      session.combatPlayerHp(500.0);
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
+      check(state.sectorRenewals == 1, "OP_RENEW_SECTOR after stageFailed in same run is ignored");
+
+      // New dungeon run resets stageFailed and allows OP_RENEW_SECTOR + OP_STAGE_FAIL again
+      session.dungeonRunId("guard-run-2");
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), null, null);
+      check(!state.stageFailed && state.sectorRenewals == 2,
+          "new dungeonRunId resets stageFailed and accepts OP_RENEW_SECTOR");
+      P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), null, null);
+      check(state.stageFailed && "CLOSED".equals(watchableRoomState(db, roomNumber)),
+          "new dungeonRunId accepts OP_STAGE_FAIL and closes watchable room");
+    } finally {
+      P12CombatReports.clearState(session);
+      org.jfzr.feature.P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
   private static void verifyAuthoritativeCriticalAndLiveNpcBackAttack() throws Exception {
     String prevAllowLegacy = System.getProperty("jfzr.combat.allowLegacy22bProjectileHit");
     System.setProperty("jfzr.combat.allowLegacy22bProjectileHit", "true");

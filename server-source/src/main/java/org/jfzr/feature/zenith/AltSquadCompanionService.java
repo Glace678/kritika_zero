@@ -20,6 +20,7 @@ public final class AltSquadCompanionService {
   public static final int MAX_COMPANIONS = 3;
   public static final int MAX_COMPANION_LEVEL = 70;
   public static final long DEFAULT_ASSIST_COOLDOWN_MS = 15_000L;
+  public static final long MIN_ASSIST_COOLDOWN_MS = 5_000L;
   private static final String ACTIVE_DELETE_AT_CLAUSE =
       " AND (delete_at IS NULL OR trim(delete_at) = '')";
   private static final String ACTIVE_BANNED_CLAUSE = " AND COALESCE(banned, 0) = 0";
@@ -63,7 +64,18 @@ public final class AltSquadCompanionService {
 
   public record MagnetResult(List<Long> collectedDropIds, int totalItems) {}
 
-  private record CharacterSchema(String classColumn, boolean hasDeleteAt, boolean hasBanned) {}
+  private record CharacterSchema(String classColumn, boolean hasDeleteAt, boolean hasBanned) {
+    String activeClause() {
+      StringBuilder clause = new StringBuilder();
+      if (hasDeleteAt) {
+        clause.append(ACTIVE_DELETE_AT_CLAUSE);
+      }
+      if (hasBanned) {
+        clause.append(ACTIVE_BANNED_CLAUSE);
+      }
+      return clause.toString();
+    }
+  }
 
   @FunctionalInterface
   private interface SqlAction<T> {
@@ -89,7 +101,8 @@ public final class AltSquadCompanionService {
               + "slot INTEGER NOT NULL, "
               + "companion_character_id INTEGER NOT NULL, "
               + "tactical_role TEXT NOT NULL, "
-              + "PRIMARY KEY(leader_character_id, slot))");
+              + "PRIMARY KEY(leader_character_id, slot), "
+              + "UNIQUE(leader_character_id, companion_character_id))");
       st.execute(
           "CREATE TABLE IF NOT EXISTS p14_alt_squad_cooldown ("
               + "leader_character_id INTEGER NOT NULL, "
@@ -97,6 +110,15 @@ public final class AltSquadCompanionService {
               + "last_triggered_ms INTEGER NOT NULL, "
               + "ready_at_ms INTEGER NOT NULL, "
               + "PRIMARY KEY(leader_character_id, companion_character_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_alt_squad_assist_ledger ("
+              + "request_id TEXT PRIMARY KEY, "
+              + "account_id INTEGER NOT NULL, "
+              + "leader_character_id INTEGER NOT NULL, "
+              + "companion_character_id INTEGER NOT NULL, "
+              + "decision TEXT NOT NULL, "
+              + "triggered_at_ms INTEGER NOT NULL, "
+              + "next_ready_at_ms INTEGER NOT NULL)");
     }
   }
 
@@ -105,14 +127,16 @@ public final class AltSquadCompanionService {
       throws SQLException {
     validateSaveInputs(accountId, leaderId, companionIds, roles);
     ensureSchema(conn);
-    CharacterSchema schema = inspectCharacterSchema(conn);
-    requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
-    List<CompanionMember> resolved = new ArrayList<>(companionIds.size());
-    for (int i = 0; i < companionIds.size(); i++) {
-      resolved.add(loadSameAccountCharacter(conn, schema, accountId, companionIds.get(i), roles.get(i)));
-    }
-    persistSquadAtomic(conn, leaderId, resolved);
-    return List.copyOf(resolved);
+    return inWriteTxn(conn, () -> {
+      CharacterSchema schema = inspectCharacterSchema(conn);
+      requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
+      List<CompanionMember> resolved = new ArrayList<>(companionIds.size());
+      for (int i = 0; i < companionIds.size(); i++) {
+        resolved.add(loadSameAccountCharacter(conn, schema, accountId, companionIds.get(i), roles.get(i)));
+      }
+      persistSquadRows(conn, leaderId, resolved);
+      return List.copyOf(resolved);
+    });
   }
 
   public void clearSquad(Connection conn, long accountId, long leaderId) throws SQLException {
@@ -134,7 +158,7 @@ public final class AltSquadCompanionService {
     CharacterSchema schema = inspectCharacterSchema(conn);
     requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
     String sql = "SELECT id, name, level, " + schema.classColumn()
-        + " FROM game_character WHERE account_id = ? AND id <> ?"
+        + " FROM game_character WHERE account_id = ? AND id <> ? AND level > 0"
         + activeFilterClause(schema)
         + " ORDER BY id ASC";
     List<CompanionMember> out = new ArrayList<>();
@@ -143,8 +167,11 @@ public final class AltSquadCompanionService {
       ps.setLong(2, leaderId);
       try (var rs = ps.executeQuery()) {
         while (rs.next()) {
-          out.add(new CompanionMember(
-              rs.getLong(1), rs.getString(2), rs.getInt(3), rs.getInt(4), TacticalRole.ROLE_ATTACKER_NEAR));
+          long companionId = rs.getLong(1);
+          if (!isCharacterBanned(conn, companionId)) {
+            out.add(new CompanionMember(
+                companionId, rs.getString(2), rs.getInt(3), rs.getInt(4), TacticalRole.ROLE_ATTACKER_NEAR));
+          }
         }
       }
     }
@@ -169,21 +196,47 @@ public final class AltSquadCompanionService {
         "SELECT companion_character_id, tactical_role FROM p14_alt_squad_preset "
             + "WHERE leader_character_id = ? ORDER BY slot ASC")) {
       ps.setLong(1, leaderId);
-      try (var rs = ps.executeQuery()) {
-        while (rs.next()) {
-          long companionId = rs.getLong(1);
-          if (companionId == leaderId) {
-            throw new IllegalStateException("Corrupted self companion in squad: " + companionId);
-          }
-          CompanionMember member = findSameAccountCharacter(
-              conn, schema, accountId, companionId, TacticalRole.valueOf(rs.getString(2)));
-          if (member != null) {
-            out.add(member);
-          }
+      return readSquadRows(conn, schema, accountId, leaderId, ps);
+    }
+  }
+
+  private List<CompanionMember> readSquadRows(
+      Connection conn, CharacterSchema schema, long accountId, long leaderId, java.sql.PreparedStatement ps)
+      throws SQLException {
+    List<CompanionMember> out = new ArrayList<>();
+    Set<Long> seenCompanions = new LinkedHashSet<>();
+    try (var rs = ps.executeQuery()) {
+      while (rs.next()) {
+        long companionId = rs.getLong(1);
+        if (companionId == leaderId) {
+          throw new IllegalStateException("Corrupted self companion in squad: " + companionId);
+        }
+        if (out.size() >= MAX_COMPANIONS || seenCompanions.contains(companionId)) {
+          continue;
+        }
+        TacticalRole role = parseTacticalRoleOrNull(rs.getString(2));
+        if (role == null) {
+          continue;
+        }
+        CompanionMember member = findSameAccountCharacter(conn, schema, accountId, companionId, role);
+        if (member != null && seenCompanions.add(companionId)) {
+          out.add(member);
         }
       }
     }
     return List.copyOf(out);
+  }
+
+  private static TacticalRole parseTacticalRoleOrNull(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    for (TacticalRole role : TacticalRole.values()) {
+      if (role.name().equals(raw)) {
+        return role;
+      }
+    }
+    return null;
   }
 
   public AssistTriggerResult triggerAssist(
@@ -201,27 +254,70 @@ public final class AltSquadCompanionService {
       Connection conn, long accountId, long leaderId, long companionId,
       ActionDecision decision, long nowMs, long cooldownMs)
       throws SQLException {
+    return triggerAssistInternal(
+        conn, accountId, leaderId, companionId, decision, nowMs, cooldownMs, null);
+  }
+
+  public AssistTriggerResult triggerAssist(
+      Connection conn, long accountId, long leaderId, long companionId,
+      ActionDecision decision, long nowMs, long cooldownMs, String requestId)
+      throws SQLException {
+    if (requestId == null || requestId.isBlank()) {
+      throw new IllegalArgumentException("Non-blank requestId required");
+    }
+    return triggerAssistInternal(
+        conn, accountId, leaderId, companionId, decision, nowMs, cooldownMs, requestId.trim());
+  }
+
+  private AssistTriggerResult triggerAssistInternal(
+      Connection conn, long accountId, long leaderId, long companionId,
+      ActionDecision decision, long nowMs, long cooldownMs, String requestId)
+      throws SQLException {
     validateAccountAndLeader(accountId, leaderId);
-    if (decision == null || nowMs < 0 || cooldownMs <= 0 || companionId <= 0 || companionId == leaderId) {
+    if (decision == null || nowMs < 0 || cooldownMs < MIN_ASSIST_COOLDOWN_MS
+        || companionId <= 0 || companionId == leaderId) {
       throw new IllegalArgumentException("Invalid assist trigger parameters");
     }
     long readyAtMs = Math.addExact(nowMs, cooldownMs);
-    if (!tableExists(conn, "p14_alt_squad_preset") || !tableExists(conn, "p14_alt_squad_cooldown")) {
+    if (!tableExists(conn, "p14_alt_squad_preset")
+        || !tableExists(conn, "p14_alt_squad_cooldown")
+        || (requestId != null && !tableExists(conn, "p14_alt_squad_assist_ledger"))) {
       ensureSchema(conn);
     }
     return inWriteTxn(conn, () ->
-        executeAssistTrigger(conn, accountId, leaderId, companionId, decision, nowMs, readyAtMs));
+        executeAssistTrigger(conn, accountId, leaderId, companionId, decision, nowMs, readyAtMs, requestId));
   }
 
   private AssistTriggerResult executeAssistTrigger(
       Connection conn, long accountId, long leaderId, long companionId,
-      ActionDecision decision, long nowMs, long readyAtMs)
+      ActionDecision decision, long nowMs, long readyAtMs, String requestId)
       throws SQLException {
+    if (requestId != null) {
+      AssistTriggerResult replayed = lookupLedgerReplay(conn, requestId, accountId, leaderId, companionId);
+      if (replayed != null) {
+        return replayed;
+      }
+    }
+    requireActiveAccount(conn, accountId);
     List<CompanionMember> squad = loadSquad(conn, accountId, leaderId);
     boolean inSquad = squad.stream().anyMatch(m -> m.characterId() == companionId);
     if (!inSquad) {
       throw new IllegalArgumentException("Companion is not assigned to leader squad: " + companionId);
     }
+    long maxReadyAtMs = queryCompanionReadyAtMs(conn, companionId);
+    if (maxReadyAtMs > nowMs) {
+      throw new IllegalStateException("Companion assist on cooldown, remainingMs=" + (maxReadyAtMs - nowMs));
+    }
+    upsertCooldown(conn, leaderId, companionId, nowMs, readyAtMs);
+    if (requestId != null) {
+      insertAssistLedger(conn, requestId, accountId, leaderId, companionId, decision, nowMs, readyAtMs);
+    }
+    return new AssistTriggerResult(leaderId, companionId, decision, nowMs, readyAtMs);
+  }
+
+  private void upsertCooldown(
+      Connection conn, long leaderId, long companionId, long nowMs, long readyAtMs)
+      throws SQLException {
     try (var ps = conn.prepareStatement(
         "INSERT INTO p14_alt_squad_cooldown("
             + "leader_character_id, companion_character_id, last_triggered_ms, ready_at_ms) "
@@ -234,11 +330,51 @@ public final class AltSquadCompanionService {
       ps.setLong(3, nowMs);
       ps.setLong(4, readyAtMs);
       if (ps.executeUpdate() == 0) {
-        long remaining = Math.max(1L, queryReadyAtMs(conn, leaderId, companionId) - nowMs);
+        long remaining = Math.max(1L, queryCompanionReadyAtMs(conn, companionId) - nowMs);
         throw new IllegalStateException("Companion assist on cooldown, remainingMs=" + remaining);
       }
     }
-    return new AssistTriggerResult(leaderId, companionId, decision, nowMs, readyAtMs);
+  }
+
+  private AssistTriggerResult lookupLedgerReplay(
+      Connection conn, String requestId, long accountId, long leaderId, long companionId)
+      throws SQLException {
+    String sql = "SELECT account_id, leader_character_id, companion_character_id, "
+        + "decision, triggered_at_ms, next_ready_at_ms "
+        + "FROM p14_alt_squad_assist_ledger WHERE request_id = ?";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, requestId);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        if (rs.getLong(1) != accountId || rs.getLong(2) != leaderId || rs.getLong(3) != companionId) {
+          throw new IllegalArgumentException("Replay requestId ownership mismatch: " + requestId);
+        }
+        return new AssistTriggerResult(
+            rs.getLong(2), rs.getLong(3), ActionDecision.valueOf(rs.getString(4)),
+            rs.getLong(5), rs.getLong(6));
+      }
+    }
+  }
+
+  private void insertAssistLedger(
+      Connection conn, String requestId, long accountId, long leaderId, long companionId,
+      ActionDecision decision, long triggeredAtMs, long nextReadyAtMs)
+      throws SQLException {
+    String sql = "INSERT INTO p14_alt_squad_assist_ledger("
+        + "request_id, account_id, leader_character_id, companion_character_id, "
+        + "decision, triggered_at_ms, next_ready_at_ms) VALUES(?, ?, ?, ?, ?, ?, ?)";
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setString(1, requestId);
+      ps.setLong(2, accountId);
+      ps.setLong(3, leaderId);
+      ps.setLong(4, companionId);
+      ps.setString(5, decision.name());
+      ps.setLong(6, triggeredAtMs);
+      ps.setLong(7, nextReadyAtMs);
+      ps.executeUpdate();
+    }
   }
 
   public long remainingCooldownMs(
@@ -249,20 +385,41 @@ public final class AltSquadCompanionService {
       throw new IllegalArgumentException("Invalid cooldown query parameters");
     }
     if (tableExists(conn, "game_character")) {
-      requireOwnedCharacter(conn, inspectCharacterSchema(conn), accountId, leaderId, "Leader");
+      CharacterSchema schema = inspectCharacterSchema(conn);
+      requireActiveAccount(conn, accountId);
+      requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
+      requireOwnedCharacter(conn, schema, accountId, companionId, "Companion");
     }
-    return remainingCooldownMs(conn, leaderId, companionId, nowMs);
+    return queryRemainingCooldownMs(conn, companionId, nowMs);
   }
 
+  /**
+   * 仅用于历史无账号上下文调用；新调用方应改用带 {@code accountId} 的 5 参重载。
+   */
+  @Deprecated
   public long remainingCooldownMs(Connection conn, long leaderId, long companionId, long nowMs)
       throws SQLException {
     if (leaderId <= 0 || companionId <= 0 || companionId == leaderId || nowMs < 0) {
       throw new IllegalArgumentException("Invalid cooldown query parameters");
     }
+    if (tableExists(conn, "game_character")) {
+      CharacterSchema schema = inspectCharacterSchema(conn);
+      long leaderAccountId = requireActiveCharacterAccountId(conn, schema, leaderId, "Leader");
+      long companionAccountId = requireActiveCharacterAccountId(conn, schema, companionId, "Companion");
+      if (leaderAccountId != companionAccountId) {
+        throw new IllegalArgumentException("Leader and companion do not belong to same account");
+      }
+      requireActiveAccount(conn, leaderAccountId);
+    }
+    return queryRemainingCooldownMs(conn, companionId, nowMs);
+  }
+
+  private long queryRemainingCooldownMs(Connection conn, long companionId, long nowMs)
+      throws SQLException {
     if (!tableExists(conn, "p14_alt_squad_cooldown")) {
       return 0L;
     }
-    long readyAtMs = queryReadyAtMs(conn, leaderId, companionId);
+    long readyAtMs = queryCompanionReadyAtMs(conn, companionId);
     return Math.max(0L, readyAtMs - nowMs);
   }
 
@@ -363,26 +520,23 @@ public final class AltSquadCompanionService {
     }
   }
 
-  private void persistSquadAtomic(Connection conn, long leaderId, List<CompanionMember> resolved)
+  private void persistSquadRows(Connection conn, long leaderId, List<CompanionMember> resolved)
       throws SQLException {
-    inWriteTxn(conn, () -> {
-      try (var del = conn.prepareStatement("DELETE FROM p14_alt_squad_preset WHERE leader_character_id = ?")) {
-        del.setLong(1, leaderId);
-        del.executeUpdate();
+    try (var del = conn.prepareStatement("DELETE FROM p14_alt_squad_preset WHERE leader_character_id = ?")) {
+      del.setLong(1, leaderId);
+      del.executeUpdate();
+    }
+    try (var ins = conn.prepareStatement(
+        "INSERT INTO p14_alt_squad_preset(leader_character_id,slot,companion_character_id,tactical_role) VALUES(?,?,?,?)")) {
+      for (int i = 0; i < resolved.size(); i++) {
+        CompanionMember m = resolved.get(i);
+        ins.setLong(1, leaderId);
+        ins.setInt(2, i);
+        ins.setLong(3, m.characterId());
+        ins.setString(4, m.role().name());
+        ins.executeUpdate();
       }
-      try (var ins = conn.prepareStatement(
-          "INSERT INTO p14_alt_squad_preset(leader_character_id,slot,companion_character_id,tactical_role) VALUES(?,?,?,?)")) {
-        for (int i = 0; i < resolved.size(); i++) {
-          CompanionMember m = resolved.get(i);
-          ins.setLong(1, leaderId);
-          ins.setInt(2, i);
-          ins.setLong(3, m.characterId());
-          ins.setString(4, m.role().name());
-          ins.executeUpdate();
-        }
-      }
-      return null;
-    });
+    }
   }
 
   private boolean tableExists(Connection conn, String tableName) throws SQLException {
@@ -395,12 +549,11 @@ public final class AltSquadCompanionService {
     }
   }
 
-  private long queryReadyAtMs(Connection conn, long leaderId, long companionId) throws SQLException {
+  private long queryCompanionReadyAtMs(Connection conn, long companionId) throws SQLException {
     try (var ps = conn.prepareStatement(
-        "SELECT ready_at_ms FROM p14_alt_squad_cooldown "
-            + "WHERE leader_character_id = ? AND companion_character_id = ?")) {
-      ps.setLong(1, leaderId);
-      ps.setLong(2, companionId);
+        "SELECT COALESCE(MAX(ready_at_ms), 0) FROM p14_alt_squad_cooldown "
+            + "WHERE companion_character_id = ?")) {
+      ps.setLong(1, companionId);
       try (var rs = ps.executeQuery()) {
         return rs.next() ? rs.getLong(1) : 0L;
       }
@@ -448,13 +601,29 @@ public final class AltSquadCompanionService {
   }
 
   private boolean isAccountBanned(Connection conn, long accountId) throws SQLException {
-    if (!tableExists(conn, "account") || !tableHasColumn(conn, "account", "banned")) {
-      return false;
+    if (tableExists(conn, "account") && tableHasColumn(conn, "account", "banned")) {
+      try (var ps = conn.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
+        ps.setLong(1, accountId);
+        try (var rs = ps.executeQuery()) {
+          if (rs.next() && rs.getInt(1) != 0) {
+            return true;
+          }
+        }
+      }
     }
-    try (var ps = conn.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
+    return hasActiveFairPlayBan(conn, "ACCOUNT", String.valueOf(accountId));
+  }
+
+  private void requireActiveAccount(Connection conn, long accountId) throws SQLException {
+    if (!tableExists(conn, "account") || !accountHasBannedColumn(conn)) {
+      return;
+    }
+    try (var ps = conn.prepareStatement("SELECT COALESCE(banned, 0) FROM account WHERE id = ?")) {
       ps.setLong(1, accountId);
       try (var rs = ps.executeQuery()) {
-        return rs.next() && rs.getInt(1) != 0;
+        if (rs.next() && rs.getInt(1) != 0) {
+          throw new IllegalArgumentException("Account is banned: " + accountId);
+        }
       }
     }
   }
@@ -474,9 +643,65 @@ public final class AltSquadCompanionService {
     }
   }
 
+  private boolean accountHasBannedColumn(Connection conn) throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT name FROM pragma_table_info('account')");
+        var rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if ("banned".equalsIgnoreCase(rs.getString(1))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private long requireActiveCharacterAccountId(
+      Connection conn, CharacterSchema schema, long characterId, String label)
+      throws SQLException {
+    String sql = "SELECT account_id FROM game_character WHERE id = ?" + schema.activeClause();
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalArgumentException(label + " does not exist or is inactive: " + characterId);
+        }
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private boolean isCharacterBanned(Connection conn, long characterId) throws SQLException {
+    return hasActiveFairPlayBan(conn, "CHARACTER", String.valueOf(characterId));
+  }
+
+  private boolean hasActiveFairPlayBan(Connection conn, String targetType, String targetValue)
+      throws SQLException {
+    if (!tableExists(conn, "p9_fairplay_bans")) {
+      return false;
+    }
+    long nowEpochSec = System.currentTimeMillis() / 1000L;
+    try (var ps = conn.prepareStatement(
+        "SELECT 1 FROM p9_fairplay_bans "
+            + "WHERE active = 1 AND target_type = ? AND target_value = ? "
+            + "AND (expires_at = 0 OR expires_at > ?) LIMIT 1")) {
+      ps.setString(1, targetType);
+      ps.setString(2, targetValue);
+      ps.setLong(3, nowEpochSec);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   private void requireOwnedCharacter(
       Connection conn, CharacterSchema schema, long accountId, long characterId, String label)
       throws SQLException {
+    if (isAccountBanned(conn, accountId)) {
+      throw new IllegalArgumentException("Account is banned: " + accountId);
+    }
+    if (isCharacterBanned(conn, characterId)) {
+      throw new IllegalArgumentException(label + " is banned: " + characterId);
+    }
     String sql = "SELECT 1 FROM game_character WHERE id = ? AND account_id = ?"
         + activeFilterClause(schema);
     try (var ps = conn.prepareStatement(sql)) {
@@ -503,8 +728,11 @@ public final class AltSquadCompanionService {
   private CompanionMember findSameAccountCharacter(
       Connection conn, CharacterSchema schema, long accountId, long characterId, TacticalRole role)
       throws SQLException {
+    if (isAccountBanned(conn, accountId) || isCharacterBanned(conn, characterId)) {
+      return null;
+    }
     String sql = "SELECT id, name, level, " + schema.classColumn()
-        + " FROM game_character WHERE id = ? AND account_id = ?"
+        + " FROM game_character WHERE id = ? AND account_id = ? AND level > 0"
         + activeFilterClause(schema);
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
