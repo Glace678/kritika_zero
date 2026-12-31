@@ -383,7 +383,7 @@ public final class AuctionEscrow {
     require(cost > 0 && cost <= Integer.MAX_VALUE);
     long fee = Phase9Auction.calculateFee(cost, Phase9Auction.feeBps());
     long net = Math.subtractExact(cost, fee);
-    require(net > 0);
+    require(net >= 0);
     long buyerBalance = scalar(connection, GOLD_DELTA_SQL, -cost, buyer);
     String posted = "SELECT gold FROM game_character WHERE id=?";
     require(scalar(connection, posted, buyer) == buyerBalance);
@@ -391,19 +391,21 @@ public final class AuctionEscrow {
     String readGoldSql = TradeModels.columnExists(connection, "game_character", "delete_at")
         ? READ_GOLD_ACTIVE_SQL : READ_GOLD_SQL;
     long sellerCurrent = scalar(connection, readGoldSql, seller);
-    if (net <= (long) Integer.MAX_VALUE - sellerCurrent) {
-      long sellerBalance = scalar(connection, GOLD_DELTA_SQL, net, seller);
-      require(scalar(connection, posted, seller) == sellerBalance);
-      ledger.transfer(player(buyer), player(seller), "GOLD", 0, net, buyerBalance + fee, sellerBalance);
-    } else {
-      String mailKey = "auction:escrow-proceeds:" + lot.oid() + ":" + lot.stock().qty();
-      long mailId = MailService.deliverCurrencyMail(
-          connection, seller, mailKey, "拍卖售出结算",
-          "您的材料挂单已成交，因钱包余额已达上限，扣除手续费后收益已随信寄出。",
-          Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
-      require(mailId > 0);
-      ledger.transfer(player(buyer), "escrow:mail:" + seller + ":" + mailId, "GOLD", 0, net,
-          buyerBalance + fee, net);
+    if (net > 0L) {
+      if (net <= (long) Integer.MAX_VALUE - sellerCurrent) {
+        long sellerBalance = scalar(connection, GOLD_DELTA_SQL, net, seller);
+        require(scalar(connection, posted, seller) == sellerBalance);
+        ledger.transfer(player(buyer), player(seller), "GOLD", 0, net, buyerBalance + fee, sellerBalance);
+      } else {
+        String mailKey = "auction:escrow-proceeds:" + lot.oid() + ":" + lot.stock().qty();
+        long mailId = MailService.deliverCurrencyMail(
+            connection, seller, mailKey, "拍卖售出结算",
+            "您的材料挂单已成交，因钱包余额已达上限，扣除手续费后收益已随信寄出。",
+            Math.toIntExact(net), 0L, 0L, AUCTION_SENDER, "AUCTION");
+        require(mailId > 0);
+        ledger.transfer(player(buyer), "escrow:mail:" + seller + ":" + mailId, "GOLD", 0, net,
+            buyerBalance + fee, net);
+      }
     }
     if (fee > 0) {
       ledger.consume(buyer, AUCTION_FEE_SINK, "GOLD", 0, fee, buyerBalance);
