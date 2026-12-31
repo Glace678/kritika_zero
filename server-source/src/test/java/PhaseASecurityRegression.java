@@ -487,7 +487,7 @@ public final class PhaseASecurityRegression {
     check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 250L) == 250L, "charge accumulates");
     check(Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 900L) == 1000L, "charge caps at 1000");
 
-    // 2) applyAuthoritativeDeadlyGaugeReport rejects forged oldGauge and > 1000L
+    // 2) applyAuthoritativeDeadlyGaugeReport rejects zero-hit stepping, forged old/new, and only allows downward reconciliation
     Phase8GameplayRouter.clearAwakeningState(charId);
     check(
         Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 900L, 950L, 100L) == -1L,
@@ -496,27 +496,66 @@ public final class PhaseASecurityRegression {
         Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 1050L, 2000L) == -1L,
         "deadly gauge above 1000 rejected");
     check(
-        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 80L, 100L) == 80L,
-        "valid authoritative deadly gauge step accepted");
-    check(Phase8GameplayRouter.serverAwakeningGauge(charId) == 80L, "server gauge updated to 80");
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, -1L, 0L, 100L) == -1L,
+        "negative reportedOld rejected");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 1001L, 0L, 100L) == -1L,
+        "reportedOld above max rejected");
 
-    // P12CombatReports 0x7F54 delegates to authoritative check and counts spikes
+    // Zero-hit 10-step 0x7F54 flood (0->100->...->1000) all rejected
+    for (int step = 0; step < 10; step++) {
+      long oldVal = step * 100L;
+      long newVal = (step + 1) * 100L;
+      check(
+          Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, oldVal, newVal, 100L)
+              == -1L,
+          "zero-hit stepping report rejected step=" + step);
+    }
+    check(
+        Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+        "server gauge stays 0 after 10 stepping reports without combat hits");
+
+    // P12CombatReports 0x7F54 delegates to authoritative check and counts all 10 stepping spikes
     Session reportSess = new Session("awk-report-" + charId, null, null);
     reportSess.characterId(charId);
     reportSess.playerSerial(8801);
-    P12CombatReports.handle(
-        reportSess,
-        new Packet(
-            P12CombatReports.OP_DEADLY_GAUGE,
-            new PacketWriter().u32(8801).u32(900).u32(950).toByteArray()),
-        null,
-        null);
+    for (int step = 0; step < 10; step++) {
+      int oldVal = step * 100;
+      int newVal = (step + 1) * 100;
+      P12CombatReports.handle(
+          reportSess,
+          new Packet(
+              P12CombatReports.OP_DEADLY_GAUGE,
+              new PacketWriter().u32(8801).u32(oldVal).u32(newVal).toByteArray()),
+          null,
+          null);
+    }
     check(
-        P12CombatReports.stateOf(reportSess).rejectedGaugeSpikes == 1,
-        "P12CombatReports 0x7F54 rejects forged oldGauge");
+        P12CombatReports.stateOf(reportSess).rejectedGaugeSpikes == 10,
+        "P12CombatReports 0x7F54 rejects all 10 zero-hit stepping packets");
+    check(
+        Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+        "server gauge remains 0 after P12CombatReports 10-packet flood");
     P12CombatReports.clearState(reportSess);
 
-    // 3) handleDeadlySkillMode room guard, broadcast to same-stage peer, deactivation, expiry
+    // Server combat charge -> downward reconcile accepted, upward forge rejected
+    check(
+        Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 200L) == 200L,
+        "server combat charge raises gauge to 200");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 200L, 250L, 100L) == -1L,
+        "upward 0x7F54 report above server gauge rejected");
+    check(
+        Phase8GameplayRouter.serverAwakeningGauge(charId) == 200L,
+        "server gauge unchanged after upward report rejection");
+    check(
+        Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 200L, 150L, 100L) == 150L,
+        "downward 0x7F54 reconciliation accepted");
+    check(
+        Phase8GameplayRouter.serverAwakeningGauge(charId) == 150L,
+        "server gauge reconciled downward to 150");
+
+    // 3) handleDeadlySkillMode room/village guard, broadcast to same-stage peer, active-mode guard, concurrency, deactivation, expiry
     EmbeddedChannel senderCh = new EmbeddedChannel();
     EmbeddedChannel samePeerCh = new EmbeddedChannel();
     EmbeddedChannel otherPeerCh = new EmbeddedChannel();
@@ -553,6 +592,38 @@ public final class PhaseASecurityRegression {
                       ctx, townSess, buildDeadlyModePacket(0, 1, 1000L, 0L, 1000L, 1000L), 1000L),
               "town activation without bound combat room rejected");
 
+          // Village session with positive playerSerial and default stageRoom must still be rejected
+          Session villageBypassSess = new Session("awk-village-bypass", senderCh, Stage.GAME);
+          villageBypassSess.characterId(charId);
+          villageBypassSess.villageEntry(true);
+          villageBypassSess.playerSerial(8801);
+          villageBypassSess.currentStage("Village_01");
+          villageBypassSess.stageRoom();
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx,
+                      villageBypassSess,
+                      buildDeadlyModePacket(8801, 1, 1000L, 0L, 1000L, 1000L),
+                      1000L),
+              "village session with playerSerial and default stageRoom rejected");
+          check(
+              Phase8GameplayRouter.serverAwakeningGauge(charId) == 1000L,
+              "gauge not consumed on rejected village activation");
+
+          // Non-village session without dungeonRunId must be rejected
+          Session noRunSess = new Session("awk-no-run", senderCh, Stage.GAME);
+          noRunSess.characterId(charId);
+          noRunSess.villageEntry(false);
+          noRunSess.playerSerial(8801);
+          noRunSess.currentStage("Dungeon_A");
+          noRunSess.stageRoom();
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx, noRunSess, buildDeadlyModePacket(8801, 1, 1000L, 0L, 1000L, 1000L), 1000L),
+              "activation without dungeonRunId rejected");
+
           Session combatSess = new Session("awk-combat", senderCh, Stage.GAME);
           combatSess.characterId(charId);
           combatSess.playerSerial(8801);
@@ -574,7 +645,7 @@ public final class PhaseASecurityRegression {
           ctx.sessions().add(samePeer);
           ctx.sessions().add(otherPeer);
 
-          long t0 = 10_000L;
+          long t0 = System.currentTimeMillis();
           Phase8GameplayRouter.handleDeadlySkillMode(
               ctx, combatSess, buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L), t0);
           check(
@@ -584,6 +655,23 @@ public final class PhaseASecurityRegression {
           check(drainOpcodes(senderCh).contains(0x4DF6), "sender received 0x4DF6 activate");
           check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received 0x4DF6 broadcast");
           check(drainOpcodes(otherPeerCh).isEmpty(), "different-stage peer did not receive broadcast");
+
+          // While active: chargeServerAwakeningGauge and applyAuthoritativeDeadlyGaugeReport refuse to raise gauge
+          check(
+              Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 100L) == 0L,
+              "chargeServerAwakeningGauge blocked during active awakening mode");
+          check(
+              Phase8GameplayRouter.applyAuthoritativeDeadlyGaugeReport(charId, 0L, 0L, 100L) == -1L,
+              "applyAuthoritativeDeadlyGaugeReport rejected during active awakening mode");
+          // Re-entrant activation while active rejected
+          expectThrows(
+              () ->
+                  Phase8GameplayRouter.handleDeadlySkillMode(
+                      ctx,
+                      combatSess,
+                      buildDeadlyModePacket(8801, 1, 1000L, 1L, 0L, 1000L),
+                      t0 + 1000L),
+              "re-entrant activation rejected while awakening mode active");
 
           // Valid manual deactivation broadcasts close
           Phase8GameplayRouter.handleDeadlySkillMode(
@@ -617,6 +705,54 @@ public final class PhaseASecurityRegression {
               "mode inactive after expiry");
           check(drainOpcodes(senderCh).contains(0x4DF6), "sender received expiry close 0x4DF6");
           check(drainOpcodes(samePeerCh).contains(0x4DF6), "same-stage peer received expiry close");
+
+          // 8-thread concurrent activation on full gauge must allow exactly 1 success and 7 rejections
+          Phase8GameplayRouter.clearAwakeningState(charId);
+          Phase8GameplayRouter.setServerAwakeningGauge(charId, 1000L);
+          int threads = 8;
+          CountDownLatch ready = new CountDownLatch(threads);
+          CountDownLatch start = new CountDownLatch(1);
+          CountDownLatch done = new CountDownLatch(threads);
+          AtomicInteger successCount = new AtomicInteger();
+          AtomicInteger failureCount = new AtomicInteger();
+          long tConcurrent = tExpired + 1000L;
+          for (int i = 0; i < threads; i++) {
+            Thread worker =
+                new Thread(
+                    () -> {
+                      ready.countDown();
+                      try {
+                        start.await();
+                        Phase8GameplayRouter.handleDeadlySkillMode(
+                            ctx,
+                            combatSess,
+                            buildDeadlyModePacket(8801, 1, 1000L, 1L, 1000L, 1000L),
+                            tConcurrent);
+                        successCount.incrementAndGet();
+                      } catch (IllegalArgumentException expected) {
+                        failureCount.incrementAndGet();
+                      } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                      } finally {
+                        done.countDown();
+                      }
+                    });
+            worker.start();
+          }
+          ready.await();
+          start.countDown();
+          done.await();
+          check(
+              successCount.get() == 1 && failureCount.get() == threads - 1,
+              "concurrent 8-thread awakening activation allows exactly 1 success (got "
+                  + successCount.get()
+                  + " ok, "
+                  + failureCount.get()
+                  + " rejected)");
+          check(
+              Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L
+                  && Phase8GameplayRouter.isAwakeningModeActive(charId, tConcurrent + 100L),
+              "post-concurrency gauge consumed to 0 and mode active");
 
           // 4) clearAwakeningState removes state cleanly
           Phase8GameplayRouter.setServerAwakeningGauge(charId, 777L);
