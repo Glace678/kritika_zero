@@ -876,8 +876,11 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     // Petition boundary checks via router (wire-valid, business-invalid)
     Packet badCatPetition = wirePacket(0xC50F, "Title", "Body text", 101);
     Packet badReply = Phase9GameplayRouter.dispatch(game, badCatPetition, null, 1, 100L);
-    check(badReply != null && badReply.opcode() == 0x48CE && badReply.body()[0] == 1,
-        "out-of-range petition category rejected with status=1");
+    check(badReply != null && badReply.opcode() == 0x48CE && badReply.bodyLength() == 8,
+        "out-of-range petition category returns 8-byte 0x48CE");
+    PacketReader badReader = new PacketReader(badReply.body());
+    check(badReader.u32() == 1L && badReader.u32() == 0L && badReader.remaining() == 0,
+        "out-of-range petition category without cooldown returns Result=1 and RemainTime(i32)=0");
     // Direct Phase9WireTown boundary check for content > 2000 chars
     var petShape =
         Phase9Wire.shapes().stream().filter(s -> s.opcode() == 0xC50F).findFirst().orElseThrow();
@@ -895,13 +898,36 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         throw new RuntimeException(e);
       }
     }, "overlong petition content (>2000) rejected by Phase9WireTown");
+    long ticketCreated = clock.epochSec;
     Packet validPetition = wirePacket(0xC50F, "Help", "Stuck in town", 1);
     Packet okReply = Phase9GameplayRouter.dispatch(game, validPetition, null, 1, 101L);
-    check(okReply != null && okReply.opcode() == 0x48CE && okReply.body()[0] == 0,
-        "valid petition accepted with status=0");
+    check(okReply != null && okReply.opcode() == 0x48CE && okReply.bodyLength() == 8,
+        "valid petition returns 8-byte 0x48CE");
+    PacketReader okReader = new PacketReader(okReply.body());
+    long okResult = okReader.u32();
+    long okRemain = okReader.u32();
+    check(
+        okResult == 0L
+            && okRemain == 60L
+            && okRemain != 0x42700000L
+            && okReader.remaining() == 0,
+        "valid petition returns Result=0 and RemainTime(i32)=60 (not f32 0x42700000)");
+    clock.epochSec += 17L;
     Packet rapidPetition = wirePacket(0xC50F, "Help2", "Again", 1);
     Packet cdReply = Phase9GameplayRouter.dispatch(game, rapidPetition, null, 1, 102L);
-    check(cdReply != null && cdReply.body()[0] == 1, "petition cooldown enforced");
+    check(cdReply != null && cdReply.opcode() == 0x48CE && cdReply.bodyLength() == 8,
+        "petition cooldown rejection returns 8-byte 0x48CE");
+    PacketReader cdReader = new PacketReader(cdReply.body());
+    long cdResult = cdReader.u32();
+    long cdRemain = cdReader.u32();
+    long expectedRemain = 60L - (clock.epochSec - ticketCreated);
+    check(
+        cdResult == 1L
+            && cdRemain == expectedRemain
+            && cdRemain >= 1L
+            && cdRemain <= 60L
+            && cdReader.remaining() == 0,
+        "petition cooldown rejection returns Result=1 and real RemainTime(i32)=60-(now-lastCreated)");
     check(
         scalar(db, "SELECT accepted FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 1
             && scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 2,
