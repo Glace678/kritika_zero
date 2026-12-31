@@ -8,7 +8,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.*;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -18,19 +20,49 @@ final class ReplayCompression {
   static final int MIN_COMPRESSED_BLOCK_BYTES = 4;
   static final int DEFAULT_MAX_EXPANSION_RATIO = 32;
   static final int MIN_EXPANSION_FLOOR_BYTES = 4096;
+  static final long PROCESS_TIMEOUT_SECONDS = 6;
+  static final long MAX_ARCHIVE_DECODE_TIMEOUT_SECONDS = 30;
+  static final String DECOMPRESS_MEMORY_LIMIT_ARG = "--memory=16MB";
   private static final int STREAM_BUFFER_BYTES = 8192;
-  private static final long PROCESS_TIMEOUT_SECONDS = 6;
+  private static final long PROCESS_TIMEOUT_MILLIS = PROCESS_TIMEOUT_SECONDS * 1000L;
+  private static final long DEFAULT_ARCHIVE_TIMEOUT_MILLIS =
+      MAX_ARCHIVE_DECODE_TIMEOUT_SECONDS * 1000L;
+  private static final ScheduledExecutorService WATCHDOG_EXECUTOR = createWatchdogExecutor();
 
-  private final Path program, scratch, input, output;
+  private final Path program, input, output, decodeInput;
+  private final long archiveTimeoutMillis;
+  private boolean decodeDeadlineInitialized;
+  private long decodeDeadlineNanos;
 
   ReplayCompression(Path executable, Path scratch) throws IOException {
+    this(executable, scratch, DEFAULT_ARCHIVE_TIMEOUT_MILLIS);
+  }
+
+  ReplayCompression(Path executable, Path scratch, long archiveTimeoutMillis) throws IOException {
+    if (archiveTimeoutMillis < 1L) {
+      throw new IllegalArgumentException("positive archive decode timeout required");
+    }
     program = executable.toRealPath();
     if (!Files.isRegularFile(program) || !Files.isExecutable(program)) {
       throw new IOException("standard zstd required");
     }
-    this.scratch = scratch;
     input = scratch.resolve("block.raw");
     output = scratch.resolve("block.zst");
+    decodeInput = scratch.resolve("dec-block.zst");
+    this.archiveTimeoutMillis = archiveTimeoutMillis;
+  }
+
+  private static ScheduledExecutorService createWatchdogExecutor() {
+    var executor =
+        new ScheduledThreadPoolExecutor(
+            1,
+            runnable -> {
+              Thread thread = new Thread(runnable, "p18-zstd-watchdog");
+              thread.setDaemon(true);
+              return thread;
+            });
+    executor.setRemoveOnCancelPolicy(true);
+    return executor;
   }
 
   static boolean hasZstdMagic(byte[] data) {
@@ -53,7 +85,7 @@ final class ReplayCompression {
             .redirectOutput(output.toFile())
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start();
-    waitProcess(process);
+    waitProcess(process, PROCESS_TIMEOUT_MILLIS);
     long size = Files.size(output);
     if (size < MIN_COMPRESSED_BLOCK_BYTES || size > MAX_COMPRESSED_BLOCK_BYTES) {
       throw new IOException("invalid compressed replay block");
@@ -67,19 +99,38 @@ final class ReplayCompression {
 
   byte[] decompress(byte[] compressed, int expectedRawBytes) throws IOException {
     validateDecompressArgs(compressed, expectedRawBytes);
+    long remainingMillis = remainingDecodeTimeoutMillis();
+    if (remainingMillis <= 0L) {
+      throw new IOException("Zstd archive decompression timed out");
+    }
+    long blockTimeoutMillis = Math.min(PROCESS_TIMEOUT_MILLIS, remainingMillis);
     long ratioLimit =
         Math.max(
             (long) MIN_EXPANSION_FLOOR_BYTES,
             (long) compressed.length * DEFAULT_MAX_EXPANSION_RATIO);
     int rawLimit = Math.min(expectedRawBytes, MAX_RAW_BLOCK_BYTES);
     int hardLimit = (int) Math.min((long) rawLimit, ratioLimit);
-    Path decInput = Files.createTempFile(scratch, "dec-", ".zst");
     try {
-      Files.write(decInput, compressed);
-      return runBoundedDecompress(decInput, expectedRawBytes, hardLimit, ratioLimit);
+      Files.write(decodeInput, compressed);
+      return runBoundedDecompress(
+          decodeInput, expectedRawBytes, hardLimit, ratioLimit, blockTimeoutMillis);
     } finally {
-      Files.deleteIfExists(decInput);
+      Files.deleteIfExists(decodeInput);
     }
+  }
+
+  private long remainingDecodeTimeoutMillis() {
+    long now = System.nanoTime();
+    if (!decodeDeadlineInitialized) {
+      decodeDeadlineInitialized = true;
+      decodeDeadlineNanos = now + TimeUnit.MILLISECONDS.toNanos(archiveTimeoutMillis);
+      return archiveTimeoutMillis;
+    }
+    long remainingNanos = decodeDeadlineNanos - now;
+    if (remainingNanos <= 0L) {
+      return 0L;
+    }
+    return Math.max(1L, TimeUnit.NANOSECONDS.toMillis(remainingNanos));
   }
 
   private static void validateDecompressArgs(byte[] compressed, int expectedRawBytes)
@@ -98,26 +149,38 @@ final class ReplayCompression {
   }
 
   private byte[] runBoundedDecompress(
-      Path decInput, int expectedRawBytes, int hardLimit, long ratioLimit) throws IOException {
+      Path decInput,
+      int expectedRawBytes,
+      int hardLimit,
+      long ratioLimit,
+      long blockTimeoutMillis)
+      throws IOException {
     var process =
-        new ProcessBuilder(program.toString(), "-q", "-d", "-c", "--", decInput.toString())
+        new ProcessBuilder(
+                program.toString(),
+                "-q",
+                "-d",
+                "-c",
+                DECOMPRESS_MEMORY_LIMIT_ARG,
+                "--",
+                decInput.toString())
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start();
-    var done = new CountDownLatch(1);
     var timedOut = new AtomicBoolean(false);
-    startWatchdog(process, done, timedOut);
+    ScheduledFuture<?> watchdog = scheduleWatchdog(process, timedOut, blockTimeoutMillis);
     try {
       byte[] raw = readBoundedStream(process, hardLimit, ratioLimit, timedOut);
-      if (timedOut.get()) {
+      long remainingWaitMillis = remainingDecodeTimeoutMillis();
+      if (timedOut.get() || remainingWaitMillis <= 0L) {
         throw new IOException("Zstd decompression timed out");
       }
-      waitProcess(process);
+      waitProcess(process, Math.min(blockTimeoutMillis, remainingWaitMillis));
       if (raw.length != expectedRawBytes) {
         throw new IOException("zstd decompressed length mismatch");
       }
       return raw;
     } finally {
-      done.countDown();
+      watchdog.cancel(false);
       killProcessTree(process);
     }
   }
@@ -150,28 +213,20 @@ final class ReplayCompression {
     return out.toByteArray();
   }
 
-  private static void startWatchdog(
-      Process process, CountDownLatch done, AtomicBoolean timedOut) {
-    Thread watchdog =
-        new Thread(
-            () -> {
-              try {
-                if (!done.await(PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
-                  timedOut.set(true);
-                  killProcessTree(process);
-                }
-              } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-              }
-            },
-            "p18-zstd-watchdog");
-    watchdog.setDaemon(true);
-    watchdog.start();
+  private static ScheduledFuture<?> scheduleWatchdog(
+      Process process, AtomicBoolean timedOut, long timeoutMillis) {
+    return WATCHDOG_EXECUTOR.schedule(
+        () -> {
+          timedOut.set(true);
+          killProcessTree(process);
+        },
+        timeoutMillis,
+        TimeUnit.MILLISECONDS);
   }
 
-  private static void waitProcess(Process process) throws IOException {
+  private static void waitProcess(Process process, long timeoutMillis) throws IOException {
     try {
-      if (!process.waitFor(PROCESS_TIMEOUT_SECONDS, TimeUnit.SECONDS) || process.exitValue() != 0) {
+      if (!process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS) || process.exitValue() != 0) {
         throw new IOException("Zstd did not finish");
       }
     } catch (InterruptedException e) {

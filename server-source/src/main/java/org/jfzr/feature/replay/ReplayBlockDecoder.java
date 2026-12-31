@@ -7,6 +7,7 @@ package org.jfzr.feature.replay;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -21,8 +22,11 @@ public final class ReplayBlockDecoder {
   static final int INDEX_ENTRY_BYTES = 24;
   static final int MAX_RATE = 120;
   static final int MAX_FRAMES = 432000;
-  static final int MAX_BLOCKS = 432000;
+  static final int MAX_BLOCKS = 4096;
   static final long MAX_ARCHIVE_BYTES = 144L * 1024 * 1024;
+  static final long MAX_DECODED_HEAP_BYTES = 64L * 1024 * 1024;
+  static final long MIN_HEAP_EXPANSION_FLOOR_BYTES = 1L * 1024 * 1024;
+  static final int MAX_ARCHIVE_HEAP_EXPANSION_RATIO = 256;
 
   public record Header(
       MatchReplayArchiveService.Source source,
@@ -41,22 +45,50 @@ public final class ReplayBlockDecoder {
   private ReplayBlockDecoder() {}
 
   public static DecodedReplay decode(Path archive, Path compressor) throws IOException {
+    return decode(
+        archive, compressor, ReplayCompression.MAX_ARCHIVE_DECODE_TIMEOUT_SECONDS * 1000L);
+  }
+
+  static DecodedReplay decode(Path archive, Path compressor, long archiveTimeoutMillis)
+      throws IOException {
     Objects.requireNonNull(archive, "archive path required");
     Objects.requireNonNull(compressor, "compressor path required");
-    if (!Files.isRegularFile(archive)) {
-      throw new IOException("kd2 archive file not found");
-    }
-    long fileSize = Files.size(archive);
+    Path validatedArchive = validateReadableArchive(archive);
+    long fileSize = Files.size(validatedArchive);
     if (fileSize < HEADER_BYTES + 4L || fileSize > MAX_ARCHIVE_BYTES) {
       throw new IOException("kd2 archive size out of bounds");
     }
     Path scratch = Files.createTempDirectory("p18-decode-");
     try {
-      var zstd = new ReplayCompression(compressor, scratch);
-      return decodeWithCompression(archive, fileSize, zstd);
+      var zstd = new ReplayCompression(compressor, scratch, archiveTimeoutMillis);
+      return decodeWithCompression(validatedArchive, fileSize, zstd);
     } finally {
       cleanupScratch(scratch);
     }
+  }
+
+  private static Path validateReadableArchive(Path archive) throws IOException {
+    Path normalized = archive.toAbsolutePath().normalize();
+    Path parent = normalized.getParent();
+    Path fileName = normalized.getFileName();
+    if (parent == null || fileName == null) {
+      throw new IOException("kd2 archive path invalid");
+    }
+    if (Files.isSymbolicLink(parent) || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("kd2 archive parent directory invalid");
+    }
+    if (Files.isSymbolicLink(normalized)
+        || !Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("kd2 archive file not found");
+    }
+    Path realParent = parent.toRealPath();
+    Path resolved = realParent.resolve(fileName).normalize();
+    if (!realParent.equals(resolved.getParent())
+        || Files.isSymbolicLink(resolved)
+        || !Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException("kd2 archive file not found");
+    }
+    return resolved;
   }
 
   private static DecodedReplay decodeWithCompression(
@@ -126,13 +158,40 @@ public final class ReplayBlockDecoder {
     if (totalFrames < 1 || totalFrames > MAX_FRAMES) {
       throw new IOException("kd2 frame count out of range");
     }
-    if (blockCount < 1 || blockCount > MAX_BLOCKS || blockCount > totalFrames) {
+    long expectedBlocks = ((long) totalFrames + span - 1L) / span;
+    if (blockCount < 1 || blockCount > MAX_BLOCKS || blockCount != expectedBlocks) {
       throw new IOException("kd2 block count out of range");
     }
     long expectedSize = indexOffset + 4L + (long) blockCount * INDEX_ENTRY_BYTES;
     if (indexOffset < HEADER_BYTES || indexOffset >= fileSize || expectedSize != fileSize) {
       throw new IOException("kd2 index offset or trailing bytes mismatch");
     }
+    validateArchiveHeapBudget(tracks, totalFrames, fileSize);
+  }
+
+  private static void validateArchiveHeapBudget(int tracks, int totalFrames, long fileSize)
+      throws IOException {
+    long estimatedHeap = estimateDecodedHeapBytes(tracks, totalFrames);
+    if (estimatedHeap > MAX_DECODED_HEAP_BYTES) {
+      throw new IOException("kd2 decoded heap budget exceeded");
+    }
+    long heapExpansionLimit =
+        Math.max(MIN_HEAP_EXPANSION_FLOOR_BYTES, fileSize * MAX_ARCHIVE_HEAP_EXPANSION_RATIO);
+    if (estimatedHeap > heapExpansionLimit) {
+      throw new IOException("kd2 archive heap expansion ratio exceeded");
+    }
+  }
+
+  static long estimateDecodedHeapBytes(int tracks, int totalFrames) {
+    long outerArray = align8(16L + (long) totalFrames * 4L);
+    long frameArray = align8(16L + (long) tracks * 4L);
+    long trackArray = align8(16L + (long) ReplayBlockEncoder.CHANNELS * 4L);
+    long perFrame = frameArray + (long) tracks * trackArray;
+    return outerArray + (long) totalFrames * perFrame;
+  }
+
+  private static long align8(long bytes) {
+    return (bytes + 7L) & ~7L;
   }
 
   private static List<BlockEntry> parseIndex(RandomAccessFile raf, Header header)
@@ -144,23 +203,34 @@ public final class ReplayBlockDecoder {
     var entries = new ArrayList<BlockEntry>(header.blockCount());
     long minOffset = HEADER_BYTES;
     long totalFrames = 0;
+    long totalCompressed = 0;
+    long totalRaw = 0;
     for (int i = 0; i < header.blockCount(); i++) {
-      BlockEntry entry = readIndexEntry(raf, header, minOffset);
+      BlockEntry entry = readIndexEntry(raf, header, minOffset, i);
       entries.add(entry);
       minOffset = entry.offset() + entry.compressed();
       totalFrames += entry.frames();
-      if (totalFrames > header.frames()) {
-        throw new IOException("kd2 block frames exceed header total");
+      totalCompressed += entry.compressed();
+      totalRaw += entry.raw();
+      if (totalFrames > header.frames() || totalRaw > MAX_DECODED_HEAP_BYTES) {
+        throw new IOException("kd2 index totals exceed allowed bounds");
       }
     }
     if (totalFrames != header.frames()) {
       throw new IOException("kd2 block frames do not match header total");
     }
+    long rawExpansionLimit =
+        Math.max(
+            (long) ReplayCompression.MIN_EXPANSION_FLOOR_BYTES,
+            totalCompressed * ReplayCompression.DEFAULT_MAX_EXPANSION_RATIO);
+    if (totalRaw > rawExpansionLimit) {
+      throw new IOException("kd2 archive raw expansion ratio exceeded");
+    }
     return entries;
   }
 
-  private static BlockEntry readIndexEntry(RandomAccessFile raf, Header header, long minOffset)
-      throws IOException {
+  private static BlockEntry readIndexEntry(
+      RandomAccessFile raf, Header header, long minOffset, int blockIndex) throws IOException {
     long offset = raf.readLong();
     int compressed = raf.readInt();
     int raw = raf.readInt();
@@ -177,7 +247,8 @@ public final class ReplayBlockDecoder {
     if (raw < 1 || raw > ReplayCompression.MAX_RAW_BLOCK_BYTES) {
       throw new IOException("kd2 block raw length out of range");
     }
-    if (frames < 1 || frames > header.span()) {
+    boolean isLastBlock = blockIndex == header.blockCount() - 1;
+    if ((!isLastBlock && frames != header.span()) || frames < 1 || frames > header.span()) {
       throw new IOException("kd2 block frame count out of range");
     }
     if (offset < minOffset || offset > header.indexOffset() - compressed) {
@@ -211,6 +282,9 @@ public final class ReplayBlockDecoder {
     }
     if (expectedFrames < 1 || expectedFrames > 0xFFFF) {
       throw new IOException("kd2 expected frame count out of range");
+    }
+    if (estimateDecodedHeapBytes(tracks, expectedFrames) > MAX_DECODED_HEAP_BYTES) {
+      throw new IOException("kd2 decoded heap budget exceeded");
     }
     int[][] state = new int[tracks][ReplayBlockEncoder.CHANNELS];
     int[][][] result = new int[expectedFrames][][];
