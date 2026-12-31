@@ -24,6 +24,7 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.feature.Phase3Gear;
+import org.jfzr.feature.TitleLifecycle;
 import org.jfzr.feature.TitleSelection;
 import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.protocol.OpcodeHash;
@@ -220,7 +221,9 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       //    (e) Overflow clamp on huge duration.
       long clamped =
           TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, timedExpiry + 600L);
-      check(clamped == Long.MAX_VALUE, "renewal addition must clamp instead of overflowing");
+      check(
+          clamped == TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC,
+          "renewal addition must clamp to MAX_SAFE_EXPIRES_AT_SEC instead of overflowing");
       //    (f) Upgrading timed title to permanent with duration=0.
       long upgraded = TitleSelection.renewAt(db, 1L, "Title_Timed", 0L, timedExpiry + 600L);
       check(upgraded == 0L, "duration=0 renewal must upgrade timed title to permanent");
@@ -815,7 +818,9 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + (now + 3600L)
               + ")");
       long saturated = TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, now);
-      check(saturated == Long.MAX_VALUE, "renewAt must saturate to Long.MAX_VALUE");
+      check(
+          saturated == TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC,
+          "renewAt must saturate to TitleLifecycle.MAX_SAFE_EXPIRES_AT_SEC");
       TitleSelection.setAt(db, 1L, 0, "Title_Timed", now);
 
       var selectedWire = RoleSnapshotProjector.selectedTitleValuesAt(db, 1L, now);
@@ -856,6 +861,80 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
           "single-connection activeOwnedTitles must expire missing-meta timed titles while retaining permanent titles");
     }
     System.out.println("PASS expiry clamp, 0x23b5 wire decode, and missing meta table fallback");
+  }
+
+  private static void testPermanentizedTimedTitlePeriodExpiration(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("permanentized-timed-title-period.db");
+    long now = 1_760_000_000L;
+    long permMicros = RoleSnapshotProjector.PERMANENT_TITLE_EXPIRATION_MICROS;
+    try (Database db = openSoloDb(dbPath)) {
+      seedTitleSchema(db);
+      exec(
+          db,
+          "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
+              + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
+              + (now + 3600L)
+              + ")");
+      long upgraded = TitleSelection.renewAt(db, 1L, "Title_Timed", 0L, now);
+      check(upgraded == 0L, "限时称号 duration=0 续期应升级为永久");
+      TitleSelection.setAt(db, 1L, 0, "Title_Perm", now);
+      TitleSelection.setAt(db, 1L, 1, "Title_Timed", now);
+
+      var selectedWire = RoleSnapshotProjector.selectedTitleValuesAt(db, 1L, now);
+      @SuppressWarnings("unchecked")
+      Map<String, Object> slot0 = (Map<String, Object>) selectedWire.get(0).get("Value");
+      @SuppressWarnings("unchecked")
+      Map<String, Object> slot0Period = (Map<String, Object>) slot0.get("PeriodOption");
+      check(
+          "Title_Perm".equals(slot0.get("TitleId"))
+              && Long.valueOf(permMicros).equals(slot0.get("ExpirationTime"))
+              && Long.valueOf(0L).equals(slot0Period.get("ExpirationTime")),
+          "普通无周期属性永久称号在 selectedTitleValuesAt 中 PeriodOption.ExpirationTime 必须保持 0L");
+
+      @SuppressWarnings("unchecked")
+      Map<String, Object> slot1 = (Map<String, Object>) selectedWire.get(1).get("Value");
+      @SuppressWarnings("unchecked")
+      Map<String, Object> slot1Period = (Map<String, Object>) slot1.get("PeriodOption");
+      @SuppressWarnings("unchecked")
+      List<Map<String, Object>> slot1PeriodStatus =
+          (List<Map<String, Object>>) slot1Period.get("Status");
+      check(
+          "Title_Timed".equals(slot1.get("TitleId"))
+              && slot1PeriodStatus.size() == 2
+              && Long.valueOf(permMicros).equals(slot1.get("ExpirationTime"))
+              && Long.valueOf(permMicros).equals(slot1Period.get("ExpirationTime")),
+          "带周期属性的永久化限时称号在 selectedTitleValuesAt 中必须同时输出永久 ExpirationTime 与 PeriodOption.ExpirationTime");
+
+      byte[] encoded8002 =
+          RolePartialNativeCodec.encode(
+              8002,
+              RoleProtocolDefaults.map(
+                  "AccountId", "acc1", "PlayerId", "hero1", "SelectedTitles", selectedWire));
+      check(
+          RolePartialNativeCodec.decode(8002, encoded8002).opcode() == 8002,
+          "永久化限时称号 8002 帧必须正常编解码往返");
+
+      var views = RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now);
+      var permView =
+          views.stream().filter(v -> "Title_Perm".equals(v.id())).findFirst().orElseThrow();
+      var timedView =
+          views.stream().filter(v -> "Title_Timed".equals(v.id())).findFirst().orElseThrow();
+      DecodedActiveTitle permWire =
+          decodeActiveTitlePayload(RoleSnapshotProjector.activeTitlePayload(permView));
+      check(
+          permWire.expirationMicros() == permMicros
+              && permWire.periodExpirationMicros() == 0L
+              && permWire.periodStatus().isEmpty(),
+          "普通无周期属性永久称号在 0x23b5 中 PeriodOption.ExpirationTime 必须保持 0L");
+      DecodedActiveTitle timedWire =
+          decodeActiveTitlePayload(RoleSnapshotProjector.activeTitlePayload(timedView));
+      check(
+          timedWire.expirationMicros() == permMicros
+              && timedWire.periodExpirationMicros() == permMicros
+              && timedWire.periodStatus().size() == 2,
+          "带周期属性的永久化限时称号在 0x23b5 中必须同时输出永久 ExpirationTime 与 PeriodOption.ExpirationTime");
+    }
+    System.out.println("PASS permanentized timed title period expiration: 8002 & 0x23b5 parity");
   }
 
   private static void testDailyTodoBusinessDayAndWeeklyRewardsProjection(Path tempDir)
@@ -1274,6 +1353,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       testCombatPowerPrecisionAndBounds(tempDir);
       testSnapshotProjectionAndReloginParity(tempDir);
       testExpiryClampAndMissingMetaFallback(tempDir);
+      testPermanentizedTimedTitlePeriodExpiration(tempDir);
       testDailyTodoBusinessDayAndWeeklyRewardsProjection(tempDir);
       System.out.println("ALL LOOP G09 REGRESSION CHECKS PASSED");
     } finally {
