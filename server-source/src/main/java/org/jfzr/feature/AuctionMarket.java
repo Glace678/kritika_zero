@@ -155,21 +155,17 @@ final class AuctionMarket {
   private int settleLegacyBuy(Connection connection, long oid, long seller, String item, int n)
       throws Exception {
     require(n > 0 && n <= 12);
-    if (AuctionListingStore.isSameAccount(connection, seller, owner)) {
-      P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY_BUY", seller, owner, oid);
-      throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY_BUY", oid, seller, owner);
-    }
     require(seller != owner);
     long unitPrice = one(connection, "SELECT price FROM p9_trades WHERE oid=?", oid);
     require(unitPrice > 0 && unitPrice <= Integer.MAX_VALUE / n);
     long cost = Math.multiplyExact(unitPrice, (long) n);
     try {
       if (P12MarketAudit.isSameAccount(connection, seller, owner)) {
-        P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY", seller, owner, oid);
-        throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY", oid, seller, owner);
+        P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY_BUY", seller, owner, oid);
+        throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY_BUY", oid, seller, owner);
       }
       P12MarketAudit.auditAuctionDealPrice(
-          connection, "AUCTION_LEGACY", oid, seller, owner, item, cost, n, now, true);
+          connection, "AUCTION_LEGACY_BUY", oid, seller, owner, item, cost, n, now, true);
     } catch (P12MarketAudit.SameAccountTradeException
         | P12MarketAudit.AbnormalPriceBlockedException
         | BusinessRejectionException blocked) {
