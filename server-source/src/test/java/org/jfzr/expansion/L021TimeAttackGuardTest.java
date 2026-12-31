@@ -1,5 +1,5 @@
 /* 【模块职责】验证 L021 五项 S2C 协议逐字节编解码、单调时钟竞速节点推帧与超时 0xDF84 强关守卫。
- * 【上游入口与下游输出】直接调用 StageDynamicEventPushCodec_PR858、AuthoritativeTimeAttackController 与 P12BinaryWireCodec 校验。
+ * 【上游入口与下游输出】直接调用 StageDynamicEventPushCodec、AuthoritativeTimeAttackController 与 P12BinaryWireCodec 校验。
  * 【线程模型与不变量】纯内存确定性单测，使用可注入单调时钟与墙钟验证 100% 拒收迟到通关与仅发一次 0xDF84。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改 L021 编解码或状态机后，运行 build.py 并编译运行本测试类。
  */
@@ -13,10 +13,10 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.expansion.l021.AuthoritativeTimeAttackController;
 import org.jfzr.expansion.l021.AuthoritativeTimeAttackController.TimeAttackTimeoutException;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR858;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR858.DpsStageInfo;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR858.PopStageClose;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR858.SpecialTimeAttackChange;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.DpsStageInfo;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.PopStageClose;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.SpecialTimeAttackChange;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 
@@ -35,14 +35,14 @@ public final class L021TimeAttackGuardTest {
 
   private static void verifyCatalogAndWireCodecExactBytes() {
     // 1. 0x2EB7 OnSpecialTimeAttackChange
-    long endMicros = StageDynamicEventPushCodec_PR858.toAppleDateTimeMicros(1_760_000_000_000L);
-    long doneMicros = StageDynamicEventPushCodec_PR858.toAppleDateTimeMicros(1_760_000_045_000L);
+    long endMicros = StageDynamicEventPushCodec.toAppleDateTimeMicros(1_760_000_000_000L);
+    long doneMicros = StageDynamicEventPushCodec.toAppleDateTimeMicros(1_760_000_045_000L);
     SpecialTimeAttackChange expectedChange =
         new SpecialTimeAttackChange("TA_L021_BOSS", 2, 18L, true, false, endMicros, doneMicros);
-    Packet p2eb7 = StageDynamicEventPushCodec_PR858.encodeSpecialTimeAttackChange(expectedChange);
+    Packet p2eb7 = StageDynamicEventPushCodec.encodeSpecialTimeAttackChange(expectedChange);
     require(p2eb7.opcode() == 0x2EB7, "0x2EB7 opcode mismatch");
     SpecialTimeAttackChange decodedChange =
-        StageDynamicEventPushCodec_PR858.decodeSpecialTimeAttackChange(p2eb7.body());
+        StageDynamicEventPushCodec.decodeSpecialTimeAttackChange(p2eb7.body());
     require(expectedChange.equals(decodedChange), "0x2EB7 roundtrip mismatch");
     Map<String, Object> catalog2eb7 = P12BinaryWireCodec.decodeS2c(0x2EB7, p2eb7.body());
     require("TA_L021_BOSS".equals(catalog2eb7.get("TimeAttackId")), "0x2EB7 TimeAttackId");
@@ -54,20 +54,20 @@ public final class L021TimeAttackGuardTest {
     require(Long.valueOf(doneMicros).equals(catalog2eb7.get("CompletedTime")), "0x2EB7 CompletedTime");
 
     // 2. 0xE25C StartGuildTimeRecord (EMPTY)
-    Packet pe25c = StageDynamicEventPushCodec_PR858.encodeStartGuildTimeRecord();
+    Packet pe25c = StageDynamicEventPushCodec.encodeStartGuildTimeRecord();
     require(pe25c.opcode() == 0xE25C && pe25c.bodyLength() == 0, "0xE25C must be empty");
-    StageDynamicEventPushCodec_PR858.decodeStartGuildTimeRecord(pe25c.body());
+    StageDynamicEventPushCodec.decodeStartGuildTimeRecord(pe25c.body());
     require(P12BinaryWireCodec.decodeS2c(0xE25C, pe25c.body()).isEmpty(), "0xE25C catalog decode");
 
     // 3. 0xF51E ResetGuildTimeRecord (EMPTY)
-    Packet pf51e = StageDynamicEventPushCodec_PR858.encodeResetGuildTimeRecord();
+    Packet pf51e = StageDynamicEventPushCodec.encodeResetGuildTimeRecord();
     require(pf51e.opcode() == 0xF51E && pf51e.bodyLength() == 0, "0xF51E must be empty");
-    StageDynamicEventPushCodec_PR858.decodeResetGuildTimeRecord(pf51e.body());
+    StageDynamicEventPushCodec.decodeResetGuildTimeRecord(pf51e.body());
     require(P12BinaryWireCodec.decodeS2c(0xF51E, pf51e.body()).isEmpty(), "0xF51E catalog decode");
 
     // 4. 0xDF84 PopStageClose (empty -> catalog decode; populated -> typed roundtrip)
     Packet emptyClose =
-        StageDynamicEventPushCodec_PR858.encodePopStageClose(new PopStageClose(Map.of(), List.of()));
+        StageDynamicEventPushCodec.encodePopStageClose(new PopStageClose(Map.of(), List.of()));
     require(emptyClose.opcode() == 0xDF84, "0xDF84 opcode mismatch");
     Map<String, Object> catalogDf84 = P12BinaryWireCodec.decodeS2c(0xDF84, emptyClose.body());
     require(Long.valueOf(0L).equals(catalogDf84.get("CurrentPopStageList")), "0xDF84 empty map");
@@ -77,18 +77,18 @@ public final class L021TimeAttackGuardTest {
     currentPop.put("Stage_Active_A", "OPEN");
     List<String> closedPop = List.of("Stage_TimeAttack_01", "Stage_TimeAttack_02");
     Packet populatedClose =
-        StageDynamicEventPushCodec_PR858.encodePopStageClose(new PopStageClose(currentPop, closedPop));
+        StageDynamicEventPushCodec.encodePopStageClose(new PopStageClose(currentPop, closedPop));
     PopStageClose decodedClose =
-        StageDynamicEventPushCodec_PR858.decodePopStageClose(populatedClose.body());
+        StageDynamicEventPushCodec.decodePopStageClose(populatedClose.body());
     require(currentPop.equals(decodedClose.currentPopStages()), "0xDF84 current map mismatch");
     require(closedPop.equals(decodedClose.closedPopStages()), "0xDF84 closed list mismatch");
 
     // 5. 0x4719 DpsStageInfosChange
     DpsStageInfo expectedDps = new DpsStageInfo("Stage_TimeAttack_01", 987_654_321_012L);
-    Packet p4719 = StageDynamicEventPushCodec_PR858.encodeDpsStageInfosChange(expectedDps);
+    Packet p4719 = StageDynamicEventPushCodec.encodeDpsStageInfosChange(expectedDps);
     require(p4719.opcode() == 0x4719, "0x4719 opcode mismatch");
     require(
-        expectedDps.equals(StageDynamicEventPushCodec_PR858.decodeDpsStageInfosChange(p4719.body())),
+        expectedDps.equals(StageDynamicEventPushCodec.decodeDpsStageInfosChange(p4719.body())),
         "0x4719 roundtrip mismatch");
     Map<String, Object> catalog4719 = P12BinaryWireCodec.decodeS2c(0x4719, p4719.body());
     require("Stage_TimeAttack_01".equals(catalog4719.get("StageId")), "0x4719 StageId");
@@ -127,7 +127,7 @@ public final class L021TimeAttackGuardTest {
       require(tickPackets.size() == 1, "expected 1 milestone packet at " + targetRemaining + "s");
       require(tickPackets.get(0).opcode() == 0x2EB7, "milestone packet must be 0x2EB7");
       SpecialTimeAttackChange decoded =
-          StageDynamicEventPushCodec_PR858.decodeSpecialTimeAttackChange(tickPackets.get(0).body());
+          StageDynamicEventPushCodec.decodeSpecialTimeAttackChange(tickPackets.get(0).body());
       require(
           decoded.changeType() == AuthoritativeTimeAttackController.CHANGE_TYPE_MILESTONE,
           "milestone changeType mismatch");
@@ -144,7 +144,7 @@ public final class L021TimeAttackGuardTest {
     List<Packet> dps2 = controller.recordDps(250_000L);
     require(dps2.size() == 1, "updated DPS must emit 0x4719");
     require(
-        StageDynamicEventPushCodec_PR858.decodeDpsStageInfosChange(dps2.get(0).body()).dpsPoint()
+        StageDynamicEventPushCodec.decodeDpsStageInfosChange(dps2.get(0).body()).dpsPoint()
             == 250_000L,
         "DPS value mismatch");
 
@@ -178,7 +178,7 @@ public final class L021TimeAttackGuardTest {
     require(timeoutPackets.size() == 1, "timeout must emit 1 packet");
     require(timeoutPackets.get(0).opcode() == 0xDF84, "timeout packet must be 0xDF84");
     PopStageClose close =
-        StageDynamicEventPushCodec_PR858.decodePopStageClose(timeoutPackets.get(0).body());
+        StageDynamicEventPushCodec.decodePopStageClose(timeoutPackets.get(0).body());
     require(
         List.of("Stage_Boss_Timeout").equals(close.closedPopStages()),
         "closedPopStages must contain timed-out stageId");
@@ -243,7 +243,7 @@ public final class L021TimeAttackGuardTest {
     List<Packet> clearPackets = controller.completeClear();
     require(clearPackets.size() == 1 && clearPackets.get(0).opcode() == 0x2EB7, "clear emits 0x2EB7");
     SpecialTimeAttackChange done =
-        StageDynamicEventPushCodec_PR858.decodeSpecialTimeAttackChange(clearPackets.get(0).body());
+        StageDynamicEventPushCodec.decodeSpecialTimeAttackChange(clearPackets.get(0).body());
     require(done.complete() && done.completedTimeMicros() > 0L, "completion fields must be set");
     require(controller.isCleared() && !controller.isClosedByTimeout(), "cleared flag mismatch");
 

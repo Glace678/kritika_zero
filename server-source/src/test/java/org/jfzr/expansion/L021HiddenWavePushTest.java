@@ -1,5 +1,5 @@
 /* 【模块职责】验证 L021 隐藏波次 6 项 S2C 逐字节回环编解码、提前 3 秒预警时序与多段命中幂等防重入。
- * 【上游入口与下游输出】独立运行于 JVM 命令行，直接调用 StageDynamicEventPushCodec_PR861、HiddenWaveWarningScheduler 与 P12BinaryWireCodec。
+ * 【上游入口与下游输出】独立运行于 JVM 命令行，直接调用 StageDynamicEventPushCodec、HiddenWaveWarningScheduler 与 P12BinaryWireCodec。
  * 【线程模型与不变量】使用可控虚拟单调时钟与 10 线程并发压测，不写数据库、不触碰存量共享模块。
  * 【安全修改指南（供人类与轻量 AI 阅读）】运行前先用 server-source/build.py 编译主包，再用 javac/java 执行本类 main。
  */
@@ -23,13 +23,13 @@ import org.jfzr.expansion.l021.HiddenWaveWarningScheduler;
 import org.jfzr.expansion.l021.HiddenWaveWarningScheduler.CancelHandle;
 import org.jfzr.expansion.l021.HiddenWaveWarningScheduler.ScheduleResult;
 import org.jfzr.expansion.l021.HiddenWaveWarningScheduler.WaveSlotKey;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR861;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR861.CompressedPopStageInfos;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR861.CreateNpcSpec;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR861.IntrusionNotice;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR861.MonsterWaveInfo;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR861.PopStageSchedule;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR861.SummonNpcByItem;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.CompressedPopStageInfos;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.CreateNpcSpec;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.IntrusionNotice;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.MonsterWaveInfo;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.PopStageSchedule;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.SummonNpcByItem;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
@@ -57,9 +57,9 @@ public final class L021HiddenWavePushTest {
 
   private static void verifyWaveAndPopCodecs() {
     Packet wavePacket =
-        StageDynamicEventPushCodec_PR861.encodeSyncMonsterWaveInfo(
+        StageDynamicEventPushCodec.encodeSyncMonsterWaveInfo(
             new MonsterWaveInfo(9800L, 4200L, 133800000000000000L));
-    assertEq(StageDynamicEventPushCodec_PR861.OP_SYNC_MONSTER_WAVE_INFO, wavePacket.opcode(), "0x08F3 op");
+    assertEq(StageDynamicEventPushCodec.OP_SYNC_MONSTER_WAVE_INFO, wavePacket.opcode(), "0x08F3 op");
     Map<String, Object> waveDecoded =
         P12BinaryWireCodec.decodeS2c(wavePacket.opcode(), wavePacket.body());
     assertEq(9800L, waveDecoded.get("TopPoint"), "0x08F3 TopPoint");
@@ -67,8 +67,8 @@ public final class L021HiddenWavePushTest {
     assertEq(133800000000000000L, waveDecoded.get("LastPlayedDate"), "0x08F3 LastPlayedDate");
 
     Packet schedulePacket =
-        StageDynamicEventPushCodec_PR861.encodePopStageSchedule(PopStageSchedule.empty());
-    assertEq(StageDynamicEventPushCodec_PR861.OP_POP_STAGE_SCHEDULE, schedulePacket.opcode(), "0x761C op");
+        StageDynamicEventPushCodec.encodePopStageSchedule(PopStageSchedule.empty());
+    assertEq(StageDynamicEventPushCodec.OP_POP_STAGE_SCHEDULE, schedulePacket.opcode(), "0x761C op");
     Map<String, Object> scheduleDecoded =
         P12BinaryWireCodec.decodeS2c(schedulePacket.opcode(), schedulePacket.body());
     assertEq(0L, scheduleDecoded.get("StartPopStageList"), "0x761C StartPopStageList");
@@ -76,9 +76,9 @@ public final class L021HiddenWavePushTest {
 
     byte[] props = new byte[] {0x5D, 0x00, 0x40, 0x00, 0x00};
     Packet popInfosPacket =
-        StageDynamicEventPushCodec_PR861.encodeSetPopStageInfos(
+        StageDynamicEventPushCodec.encodeSetPopStageInfos(
             new CompressedPopStageInfos(new byte[0], 0, 128, props));
-    assertEq(StageDynamicEventPushCodec_PR861.OP_SET_POP_STAGE_INFOS, popInfosPacket.opcode(), "0x7EAE op");
+    assertEq(StageDynamicEventPushCodec.OP_SET_POP_STAGE_INFOS, popInfosPacket.opcode(), "0x7EAE op");
     Map<String, Object> popDecoded =
         P12BinaryWireCodec.decodeS2c(popInfosPacket.opcode(), popInfosPacket.body());
     assertEq("53112:39913", popDecoded.get("CompressedSetPopStageInfos"), "0x7EAE struct_hdr");
@@ -91,9 +91,9 @@ public final class L021HiddenWavePushTest {
 
   private static void verifySummonIntrusionAndNpcCodecs() {
     Packet summonPacket =
-        StageDynamicEventPushCodec_PR861.encodeSummonNpcByItem(
+        StageDynamicEventPushCodec.encodeSummonNpcByItem(
             new SummonNpcByItem(0, 3L, 2L, "HeroAlice", "HiddenBoss_L021"));
-    assertEq(StageDynamicEventPushCodec_PR861.OP_SUMMON_NPC_BY_ITEM, summonPacket.opcode(), "0xD66C op");
+    assertEq(StageDynamicEventPushCodec.OP_SUMMON_NPC_BY_ITEM, summonPacket.opcode(), "0xD66C op");
     Map<String, Object> summonDecoded =
         P12BinaryWireCodec.decodeS2c(summonPacket.opcode(), summonPacket.body());
     assertEq(0L, summonDecoded.get("Result"), "0xD66C Result");
@@ -103,18 +103,18 @@ public final class L021HiddenWavePushTest {
     assertEq("HiddenBoss_L021", summonDecoded.get("NpcId"), "0xD66C NpcId");
 
     Packet intrusionPacket =
-        StageDynamicEventPushCodec_PR861.encodeNotifyIntrusion(new IntrusionNotice(0x20260417));
-    assertEq(StageDynamicEventPushCodec_PR861.OP_NOTIFY_INTRUSION, intrusionPacket.opcode(), "0x1DFB op");
+        StageDynamicEventPushCodec.encodeNotifyIntrusion(new IntrusionNotice(0x20260417));
+    assertEq(StageDynamicEventPushCodec.OP_NOTIFY_INTRUSION, intrusionPacket.opcode(), "0x1DFB op");
     Map<String, Object> intrusionDecoded =
         P12BinaryWireCodec.decodeS2c(intrusionPacket.opcode(), intrusionPacket.body());
     assertEq(0x20260417L, intrusionDecoded.get("IntrusionIdHash"), "0x1DFB IntrusionIdHash");
 
     Packet npcPacket =
-        StageDynamicEventPushCodec_PR861.encodeCreateNpc(
+        StageDynamicEventPushCodec.encodeCreateNpc(
             new CreateNpcSpec(
                 "HiddenBoss_L021", "TEAM_MONSTER", "Idle", "LOC_HIDDEN_01",
                 7001, 1001, 50000L, 50000L, 65, 12.5F, -8.25F, true));
-    assertEq(StageDynamicEventPushCodec_PR861.OP_CREATE_NPC, npcPacket.opcode(), "0x6D54 op");
+    assertEq(StageDynamicEventPushCodec.OP_CREATE_NPC, npcPacket.opcode(), "0x6D54 op");
     Map<String, Object> npcDecoded =
         P12BinaryWireCodec.decodeS2c(npcPacket.opcode(), npcPacket.body());
     assertEq("HiddenBoss_L021", npcDecoded.get("NpcId"), "0x6D54 NpcId");
@@ -129,11 +129,11 @@ public final class L021HiddenWavePushTest {
     List<Map.Entry<byte[], byte[]>> ends =
         List.of(Map.entry(new byte[] {2, 0, 0, 0}, new byte[] {20, 0, 0, 0}));
     Packet schedulePacket =
-        StageDynamicEventPushCodec_PR861.encodePopStageSchedule(
+        StageDynamicEventPushCodec.encodePopStageSchedule(
             new PopStageSchedule(
                 ContainerPayload.mapOf(starts), ContainerPayload.mapOf(ends)));
     PopStageSchedule decodedSchedule =
-        StageDynamicEventPushCodec_PR861.decodePopStageSchedule(
+        StageDynamicEventPushCodec.decodePopStageSchedule(
             schedulePacket.body(), 4, 4, false, false);
     assertEq(1, decodedSchedule.startPopStageList().mapEntries().size(), "0x761C start size");
     assertTrue(
@@ -146,10 +146,10 @@ public final class L021HiddenWavePushTest {
     byte[] compressed = new byte[] {0x00, 0x1A, (byte) 0xFE, 0x7F, 0x42};
     byte[] props = new byte[] {0x5D, 0x00, 0x40, 0x00, 0x01};
     Packet popPacket =
-        StageDynamicEventPushCodec_PR861.encodeSetPopStageInfos(
+        StageDynamicEventPushCodec.encodeSetPopStageInfos(
             new CompressedPopStageInfos(compressed, compressed.length, 512, props));
     CompressedPopStageInfos decodedPop =
-        StageDynamicEventPushCodec_PR861.decodeSetPopStageInfos(popPacket.body());
+        StageDynamicEventPushCodec.decodeSetPopStageInfos(popPacket.body());
     assertTrue(Arrays.equals(compressed, decodedPop.buffer()), "0x7EAE buffer bytes");
     assertEq(compressed.length, decodedPop.compressSize(), "0x7EAE compressSize");
     assertEq(512, decodedPop.uncompressSize(), "0x7EAE uncompressSize");
@@ -201,17 +201,17 @@ public final class L021HiddenWavePushTest {
         scheduler.scheduleHiddenWave(
             slot,
             1_200_000_000L,
-            () -> emittedOpcodes.add(StageDynamicEventPushCodec_PR861.OP_NOTIFY_INTRUSION),
-            () -> emittedOpcodes.add(StageDynamicEventPushCodec_PR861.OP_CREATE_NPC));
+            () -> emittedOpcodes.add(StageDynamicEventPushCodec.OP_NOTIFY_INTRUSION),
+            () -> emittedOpcodes.add(StageDynamicEventPushCodec.OP_CREATE_NPC));
 
     assertTrue(result.accepted(), "short-delay wave accepted");
     assertEq(20_000L * SEC, result.handle().warningAtNanos(), "delay < 3s warns immediately");
     assertEq(1, emittedOpcodes.size(), "immediate warning emitted at t=0");
-    assertEq(StageDynamicEventPushCodec_PR861.OP_NOTIFY_INTRUSION, emittedOpcodes.get(0), "warn opcode");
+    assertEq(StageDynamicEventPushCodec.OP_NOTIFY_INTRUSION, emittedOpcodes.get(0), "warn opcode");
 
     clock.advanceTo(20_001L * SEC + 200_000_000L);
     assertEq(2, emittedOpcodes.size(), "spawn emitted after 1.2s");
-    assertEq(StageDynamicEventPushCodec_PR861.OP_CREATE_NPC, emittedOpcodes.get(1), "spawn opcode");
+    assertEq(StageDynamicEventPushCodec.OP_CREATE_NPC, emittedOpcodes.get(1), "spawn opcode");
   }
 
   private static void verifyZeroDelayWarningBeforeSpawn() {
@@ -224,14 +224,14 @@ public final class L021HiddenWavePushTest {
         scheduler.scheduleHiddenWave(
             new WaveSlotKey("room-303", 1L, "zero_delay_slot"),
             0L,
-            () -> order.add(StageDynamicEventPushCodec_PR861.OP_POP_STAGE_SCHEDULE),
-            () -> order.add(StageDynamicEventPushCodec_PR861.OP_CREATE_NPC));
+            () -> order.add(StageDynamicEventPushCodec.OP_POP_STAGE_SCHEDULE),
+            () -> order.add(StageDynamicEventPushCodec.OP_CREATE_NPC));
 
     assertTrue(result.accepted(), "zero-delay wave accepted");
     assertEq(
         List.of(
-            StageDynamicEventPushCodec_PR861.OP_POP_STAGE_SCHEDULE,
-            StageDynamicEventPushCodec_PR861.OP_CREATE_NPC),
+            StageDynamicEventPushCodec.OP_POP_STAGE_SCHEDULE,
+            StageDynamicEventPushCodec.OP_CREATE_NPC),
         order,
         "warning strictly precedes 0x6D54 even at delay=0");
   }

@@ -14,9 +14,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR858.DpsStageInfo;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR858.PopStageClose;
-import org.jfzr.expansion.l021.StageDynamicEventPushCodec_PR858.SpecialTimeAttackChange;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.DpsStageInfo;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.PopStageClose;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.SpecialTimeAttackChange;
 import org.jfzr.protocol.Packet;
 
 /**
@@ -143,7 +143,7 @@ public final class AuthoritativeTimeAttackController {
       startedAtNanos = nowNanos;
       deadlineNanos = nowNanos + durationNanos;
       long endEpochMillis = wallClockMillis.getAsLong() + (durationNanos / NANOS_PER_MILLI);
-      endTimeMicros = StageDynamicEventPushCodec_PR858.toAppleDateTimeMicros(endEpochMillis);
+      endTimeMicros = StageDynamicEventPushCodec.toAppleDateTimeMicros(endEpochMillis);
       completedTimeMicros = 0L;
       spentFatigue = initialSpentFatigue;
       lastDpsPoint = -1L;
@@ -153,7 +153,7 @@ public final class AuthoritativeTimeAttackController {
       cleared = false;
 
       emitted = new ArrayList<>(2);
-      emitted.add(StageDynamicEventPushCodec_PR858.encodeStartGuildTimeRecord());
+      emitted.add(StageDynamicEventPushCodec.encodeStartGuildTimeRecord());
       emitted.add(buildSpecialChangePacket(CHANGE_TYPE_START, false, false));
     }
     return dispatch(emitted);
@@ -201,7 +201,7 @@ public final class AuthoritativeTimeAttackController {
         return Collections.emptyList();
       } else {
         lastDpsPoint = dpsPoint;
-        emitted = List.of(StageDynamicEventPushCodec_PR858.encodeDpsStageInfosChange(
+        emitted = List.of(StageDynamicEventPushCodec.encodeDpsStageInfosChange(
             new DpsStageInfo(stageId, dpsPoint)));
       }
     }
@@ -274,7 +274,7 @@ public final class AuthoritativeTimeAttackController {
         } else {
           cleared = true;
           completedTimeMicros =
-              StageDynamicEventPushCodec_PR858.toAppleDateTimeMicros(wallClockMillis.getAsLong());
+              StageDynamicEventPushCodec.toAppleDateTimeMicros(wallClockMillis.getAsLong());
           clearPackets = List.of(buildSpecialChangePacket(CHANGE_TYPE_COMPLETE, true, false));
           accepted = true;
         }
@@ -306,7 +306,7 @@ public final class AuthoritativeTimeAttackController {
       closePacketEmitted = false;
       cleared = false;
     }
-    return dispatch(List.of(StageDynamicEventPushCodec_PR858.encodeResetGuildTimeRecord()));
+    return dispatch(List.of(StageDynamicEventPushCodec.encodeResetGuildTimeRecord()));
   }
 
   public synchronized long startedAtNanos() {
@@ -356,7 +356,7 @@ public final class AuthoritativeTimeAttackController {
     }
     closePacketEmitted = true;
     Packet closePacket =
-        StageDynamicEventPushCodec_PR858.encodePopStageClose(
+        StageDynamicEventPushCodec.encodePopStageClose(
             new PopStageClose(Map.of(), List.of(stageId)));
     return List.of(closePacket);
   }
@@ -379,7 +379,7 @@ public final class AuthoritativeTimeAttackController {
   }
 
   private Packet buildSpecialChangePacket(int changeType, boolean complete, boolean reward) {
-    return StageDynamicEventPushCodec_PR858.encodeSpecialTimeAttackChange(
+    return StageDynamicEventPushCodec.encodeSpecialTimeAttackChange(
         new SpecialTimeAttackChange(
             timeAttackId, changeType, spentFatigue, complete, reward, endTimeMicros, completedTimeMicros));
   }

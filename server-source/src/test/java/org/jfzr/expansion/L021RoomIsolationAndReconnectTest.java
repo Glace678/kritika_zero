@@ -25,6 +25,10 @@ import org.jfzr.expansion.l021.RoomReconnectSnapshot;
 import org.jfzr.expansion.l021.RoomReconnectSnapshot.BossPhaseView;
 import org.jfzr.expansion.l021.RoomReconnectSnapshot.HiddenWaveWarningView;
 import org.jfzr.expansion.l021.RoomReconnectSnapshot.TimeAttackView;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.MonsterWaveInfo;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.RaidPatternBuffEntry;
+import org.jfzr.expansion.l021.StageDynamicEventPushCodec.SpecialTimeAttackChange;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
 import org.jfzr.protocol.Packet;
@@ -149,8 +153,9 @@ public final class L021RoomIsolationAndReconnectTest {
     check(bus.currentRoomOf("player-1") == null, "player-1 in village must have null room");
 
     Packet waveWarn =
-        RoomReconnectSnapshot.encodeHiddenWaveWarningFrame(
-            new HiddenWaveWarningView(true, 1L, 1L, 10_000L));
+        StageDynamicEventPushCodec.encodeSyncMonsterWaveInfo(
+            new MonsterWaveInfo(
+                1L, 1L, StageDynamicEventPushCodec.toAppleDateTimeMicros(10_000L)));
     Packet spawnNpc = new Packet(RoomReconnectSnapshot.OP_CREATE_NPC, new byte[] {1, 2, 3, 4});
     Packet stageClose =
         P12BinaryWireCodec.encodeS2c(RoomReconnectSnapshot.OP_POP_STAGE_CLOSE, Map.of());
@@ -261,18 +266,19 @@ public final class L021RoomIsolationAndReconnectTest {
     bus.broadcastToRoom(room, liveBefore);
     check(m2Inbox.isEmpty(), "disconnected member-2 must not receive events while offline");
 
-    long snapshotNowMs = nowMs + 5_000L;
+    long snapshotNowMs = 1_760_000_005_000L;
     int customPatternHash = 0x55AA1234;
+    RaidPatternBuffEntry patternEntry = new RaidPatternBuffEntry(4001, customPatternHash, 1, 5.0F);
     RoomReconnectSnapshot.StateProvider provider =
         rid ->
             new RoomReconnectSnapshot(
                 rid,
                 new BossPhaseView(
                     "Raid_BlackDragon", 2, snapshotNowMs - 10_000L, true, false,
-                    List.of(customPatternHash)),
-                new TimeAttackView("TA_BlackDragon", 1, 10L, 45L, snapshotNowMs + 45_000L,
-                    false, false),
-                bridge.collectActiveBuffFrames(scheduler, rid, snapshotNowMs),
+                    List.of(patternEntry)),
+                new TimeAttackView(
+                    "TA_BlackDragon", 1, 10L, snapshotNowMs + 45_000L, 0L, false, false),
+                bridge.collectActiveBuffFrames(scheduler, rid, nowMs + 5_000L),
                 new HiddenWaveWarningView(true, 3L, 2L, snapshotNowMs));
 
     // Fire concurrent live events while member-2 rejoins to prove zero interleaving.
@@ -311,39 +317,46 @@ public final class L021RoomIsolationAndReconnectTest {
     check(snapEvents.get(4).opcode() == RoomReconnectSnapshot.OP_SYNC_MONSTER_WAVE_INFO,
         "frame 4 must be 0x08F3");
 
-    // Wire-decode and verify Boss phase 2, invincible pattern buff, 45s countdown, buff & warning.
-    Map<String, Object> phaseDecoded =
-        P12BinaryWireCodec.decodeS2c(
-            RoomReconnectSnapshot.OP_UPDATE_RAID_STAGE_STATE, snapEvents.get(0).packet().body());
-    check("Raid_BlackDragon".equals(phaseDecoded.get("StageId")), "0x3105 StageId mismatch");
-    check(Long.valueOf(2L).equals(phaseDecoded.get("ChangeStageState")), "0x3105 phase must be 2");
+    // Wire-decode and verify Boss phase 2, 0x7E6B pattern buff, 0x2EB7 Apple::DateTime, buff & warning.
+    StageDynamicEventPushCodec.RaidStageStateData phaseDecoded =
+        StageDynamicEventPushCodec.decodeUpdateRaidStageState(snapEvents.get(0).packet().body());
+    check("Raid_BlackDragon".equals(phaseDecoded.stageId()), "0x3105 StageId mismatch");
+    check(phaseDecoded.changeStageState() == 2, "0x3105 phase must be 2");
+    check(
+        phaseDecoded.stageStateStartTime()
+            == StageDynamicEventPushCodec.toAppleDateTimeMicros(snapshotNowMs - 10_000L),
+        "0x3105 StageStateStartTime must be Apple::DateTime micros");
 
-    List<Integer> patternHashes =
-        RoomReconnectSnapshot.decodePatternBuffHashes(snapEvents.get(1).packet().body());
-    check(patternHashes.contains(RoomReconnectSnapshot.invincibleMarkerHash()),
-        "0x7E6B must include invincible marker");
-    check(patternHashes.contains(customPatternHash), "0x7E6B must include custom pattern hash");
+    List<RaidPatternBuffEntry> patternEntries =
+        StageDynamicEventPushCodec.decodeAddRaidPatternBuffs(snapEvents.get(1).packet().body());
+    check(patternEntries.size() == 1, "0x7E6B must contain 1 typed pattern buff entry");
+    check(patternEntry.equals(patternEntries.get(0)), "0x7E6B entry must match RaidPatternBuffEntry");
 
-    Map<String, Object> taDecoded =
-        P12BinaryWireCodec.decodeS2c(
-            RoomReconnectSnapshot.OP_SPECIAL_TIME_ATTACK_CHANGE, snapEvents.get(2).packet().body());
-    check("TA_BlackDragon".equals(taDecoded.get("TimeAttackId")), "0x2EB7 TimeAttackId mismatch");
-    check(Long.valueOf(45L).equals(taDecoded.get("CompletedTime")),
-        "0x2EB7 remaining countdown must be 45s");
-    check(Boolean.FALSE.equals(taDecoded.get("IsComplete")), "0x2EB7 must not be complete");
+    SpecialTimeAttackChange taDecoded =
+        StageDynamicEventPushCodec.decodeSpecialTimeAttackChange(snapEvents.get(2).packet().body());
+    check("TA_BlackDragon".equals(taDecoded.timeAttackId()), "0x2EB7 TimeAttackId mismatch");
+    check(
+        taDecoded.endTimeMicros()
+            == StageDynamicEventPushCodec.toAppleDateTimeMicros(snapshotNowMs + 45_000L),
+        "0x2EB7 EndTime must be Apple::DateTime micros");
+    check(taDecoded.completedTimeMicros() == 0L, "0x2EB7 incomplete CompletedTime must be 0L");
+    check(!taDecoded.complete(), "0x2EB7 must not be complete");
 
     P12ConditionalS2cCodec.ChangeBuffDurationData buffDecoded =
-        P12ConditionalS2cCodec.decodeChangeBuffDuration(snapEvents.get(3).packet().body());
+        StageDynamicEventPushCodec.decodeChangeBuffDuration(snapEvents.get(3).packet().body());
     check(buffDecoded.actorSerial() == 4001 && buffDecoded.entries().size() == 1,
         "0x7E42 must contain boss actor 4001 active buff");
     check(buffDecoded.entries().get(0).remainingSec() > 19.0F,
         "0x7E42 remaining duration must reflect ~20s");
 
-    Map<String, Object> waveDecoded =
-        P12BinaryWireCodec.decodeS2c(
-            RoomReconnectSnapshot.OP_SYNC_MONSTER_WAVE_INFO, snapEvents.get(4).packet().body());
-    check(Long.valueOf(3L).equals(waveDecoded.get("TopPoint")), "0x08F3 TopPoint must be 3");
-    check(Long.valueOf(2L).equals(waveDecoded.get("LastPoint")), "0x08F3 LastPoint must be 2");
+    MonsterWaveInfo waveDecoded =
+        StageDynamicEventPushCodec.decodeSyncMonsterWaveInfo(snapEvents.get(4).packet().body());
+    check(waveDecoded.topPoint() == 3L, "0x08F3 TopPoint must be 3");
+    check(waveDecoded.lastPoint() == 2L, "0x08F3 LastPoint must be 2");
+    check(
+        waveDecoded.lastPlayedDate()
+            == StageDynamicEventPushCodec.toAppleDateTimeMicros(snapshotNowMs),
+        "0x08F3 LastPlayedDate must be Apple::DateTime micros");
 
     // Verify contiguous snapshot seqs and zero interleaving with concurrent live events.
     check(receipt.endSeq() - receipt.startSeq() == 4L, "snapshot seqs must be contiguous");

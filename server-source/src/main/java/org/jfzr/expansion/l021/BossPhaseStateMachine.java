@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 import org.jfzr.expansion.l021.StageDynamicEventPushCodec.RaidPatternBuffEntry;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12ConditionalS2cCodec.BuffDurationEntry;
@@ -143,19 +144,26 @@ public final class BossPhaseStateMachine {
 
   private final long defaultRoomInstanceId;
   private final PhaseConfig config;
+  private final LongSupplier wallClockMillis;
   private final Map<BossKey, BossState> states = new HashMap<>();
 
   public BossPhaseStateMachine() {
-    this(0L, PhaseConfig.defaults());
+    this(0L, PhaseConfig.defaults(), System::currentTimeMillis);
   }
 
   public BossPhaseStateMachine(long roomInstanceId) {
-    this(roomInstanceId, PhaseConfig.defaults());
+    this(roomInstanceId, PhaseConfig.defaults(), System::currentTimeMillis);
   }
 
   public BossPhaseStateMachine(long roomInstanceId, PhaseConfig config) {
+    this(roomInstanceId, config, System::currentTimeMillis);
+  }
+
+  public BossPhaseStateMachine(
+      long roomInstanceId, PhaseConfig config, LongSupplier wallClockMillis) {
     this.defaultRoomInstanceId = roomInstanceId;
     this.config = Objects.requireNonNull(config, "config");
+    this.wallClockMillis = Objects.requireNonNull(wallClockMillis, "wallClockMillis");
   }
 
   public synchronized DamageDecision evaluateIncomingDamage(
@@ -230,9 +238,11 @@ public final class BossPhaseStateMachine {
         StageDynamicEventPushCodec.encodeChangeBuffDuration(
             bossSerial,
             List.of(new BuffDurationEntry(buffSerial, buffIdHash, 1, durationSec, durationSec)));
+    long startTimeMicros =
+        StageDynamicEventPushCodec.toAppleDateTimeMicros(wallClockMillis.getAsLong());
     Packet stageStateFrame =
         StageDynamicEventPushCodec.encodeUpdateRaidStageState(
-            config.stageId, STAGE_STATE_TOUGHNESS_BROKEN, nowNanos);
+            config.stageId, STAGE_STATE_TOUGHNESS_BROKEN, startTimeMicros);
     return new BreakWindowDecision(
         bossSerial,
         state.currentPhaseIndex,
@@ -329,9 +339,11 @@ public final class BossPhaseStateMachine {
             List.of(
                 new RaidPatternBuffEntry(
                     bossSerial, config.phaseBuffHashes[phaseIndex], 1, invincibleSec)));
+    long startTimeMicros =
+        StageDynamicEventPushCodec.toAppleDateTimeMicros(wallClockMillis.getAsLong());
     Packet raidStageState =
         StageDynamicEventPushCodec.encodeUpdateRaidStageState(
-            config.stageId, STAGE_STATE_PHASE_INVINCIBLE, nowNanos);
+            config.stageId, STAGE_STATE_PHASE_INVINCIBLE, startTimeMicros);
     Packet stepLevelStage =
         StageDynamicEventPushCodec.encodeOnSetStepLevelStage(
             config.stepLevelPrefix + (phaseIndex + 1));
