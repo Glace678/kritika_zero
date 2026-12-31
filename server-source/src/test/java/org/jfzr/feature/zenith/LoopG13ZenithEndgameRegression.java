@@ -40,6 +40,15 @@ public final class LoopG13ZenithEndgameRegression {
     throw new AssertionError("FAIL: " + msg);
   }
 
+  private static void checkThrowsIse(Runnable action, String msg) {
+    try {
+      action.run();
+    } catch (IllegalStateException expected) {
+      return;
+    }
+    throw new AssertionError("FAIL: " + msg);
+  }
+
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("loop-g13-reg-");
     try {
@@ -432,6 +441,51 @@ public final class LoopG13ZenithEndgameRegression {
       quotaBlocked = true;
     }
     check(quotaBlocked, "4th daily attempt must be rejected");
+
+    // Ownership, encounterId consistency, and null/blank validation on endEncounter
+    verifyBossAvatarEndEncounterOwnership(svc, s);
+  }
+
+  private static void verifyBossAvatarEndEncounterOwnership(
+      BossAvatarEncounterService svc, BossAvatarEncounterService.AvatarSession defeatedSession) {
+    var owned = svc.startEncounter("sess-own-1", "Boss_Test", 101L, 1, 1000.0);
+
+    checkThrowsIae(() -> svc.endEncounter(null), "endEncounter(null) must throw IAE");
+    var blankId = new BossAvatarEncounterService.AvatarSession(
+        "   ", "Boss_Test", 101L, 1, 1000.0, 1000.0, 250.0, false, true, Map.of(),
+        BossAvatarEncounterService.BossPhase.PHASE_1_NORMAL,
+        BossAvatarEncounterService.PhaseMechanic.STANDARD_ASSAULT);
+    checkThrowsIae(() -> svc.endEncounter(blankId), "endEncounter with blank sessionId must throw IAE");
+
+    var foreignCaller = new BossAvatarEncounterService.AvatarSession(
+        owned.sessionId(), owned.encounterId(), 999L, 1,
+        owned.maxHp(), owned.currentHp(), owned.superArmor(), false, true, Map.of(),
+        owned.phase(), owned.mechanic());
+    checkThrowsIse(() -> svc.endEncounter(foreignCaller),
+        "Non-owner player 999 must not terminate player 101's session");
+
+    var tamperedEncounter = new BossAvatarEncounterService.AvatarSession(
+        owned.sessionId(), "Boss_Tampered", 101L, 1,
+        owned.maxHp(), owned.currentHp(), owned.superArmor(), false, true, Map.of(),
+        owned.phase(), owned.mechanic());
+    checkThrowsIse(() -> svc.endEncounter(tamperedEncounter),
+        "Mismatched encounterId must be rejected by endEncounter");
+
+    var afterVictimHit = svc.applyDamage(owned, 100.0, 0.0);
+    check(afterVictimHit.active() && afterVictimHit.currentHp() < owned.currentHp(),
+        "Victim player 101 must still apply damage after rejected cross-player endEncounter");
+
+    var closedOwned = svc.endEncounter(afterVictimHit);
+    check(!closedOwned.active()
+        && closedOwned.phase() == BossAvatarEncounterService.BossPhase.ABANDONED
+        && closedOwned.mechanic() == BossAvatarEncounterService.PhaseMechanic.TERMINATED,
+        "Legitimate owner endEncounter must mark session ABANDONED and TERMINATED");
+
+    var closedDefeated = svc.endEncounter(defeatedSession);
+    check(!closedDefeated.active()
+        && closedDefeated.phase() == BossAvatarEncounterService.BossPhase.DEFEATED
+        && closedDefeated.mechanic() == BossAvatarEncounterService.PhaseMechanic.TERMINATED,
+        "endEncounter on DEFEATED session must preserve DEFEATED phase");
   }
 
   private static void testBossAvatarPersistenceAndGuards(String dbPath) throws Exception {

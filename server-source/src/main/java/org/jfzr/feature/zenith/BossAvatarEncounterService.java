@@ -20,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -682,10 +683,16 @@ public final class BossAvatarEncounterService {
   }
 
   public AvatarSession endEncounter(AvatarSession session) {
-    AuthoritativeSession auth =
-        session.sessionId() == null ? null : authoritativeSessions.get(session.sessionId());
+    if (session == null || session.sessionId() == null || session.sessionId().isBlank()) {
+      throw new IllegalArgumentException("Boss avatar session and sessionId are required");
+    }
+    AuthoritativeSession auth = authoritativeSessions.get(session.sessionId());
     if (auth != null) {
       synchronized (auth) {
+        if (auth.avatarPlayerId != session.avatarPlayerId()
+            || !auth.encounterId.equals(session.encounterId())) {
+          throw new IllegalStateException("Boss avatar session identity mismatch");
+        }
         BossPhase finalPhase =
             auth.phase == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
         auth.phase = finalPhase;
@@ -698,9 +705,17 @@ public final class BossAvatarEncounterService {
             finalPhase, PhaseMechanic.TERMINATED);
       }
     }
+    AvatarSession active = activeSessions.get(session.sessionId());
+    if (active != null
+        && (active.avatarPlayerId() != session.avatarPlayerId()
+            || !Objects.equals(active.encounterId(), session.encounterId()))) {
+      throw new IllegalStateException("Boss avatar session identity mismatch");
+    }
     BossPhase finalPhase =
         session.phase() == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
-    activeSessions.remove(session.sessionId());
+    if (active != null) {
+      activeSessions.remove(session.sessionId(), active);
+    }
     resetAvatarCharge(session.avatarPlayerId());
     return new AvatarSession(
         session.sessionId(), session.encounterId(), session.avatarPlayerId(),
