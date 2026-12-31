@@ -62,6 +62,7 @@ final class StageWaveRegression {
     negativeDefinitions();
     failClosedClearGate();
     locationWaveClearGate();
+    untriggerableAndMixedLocationClearGate();
     System.out.println("WAVE_REGRESSION standalone fail-closed and location-wave checks passed");
   }
 
@@ -74,6 +75,7 @@ final class StageWaveRegression {
     negativeDefinitions();
     failClosedClearGate();
     locationWaveClearGate();
+    untriggerableAndMixedLocationClearGate();
     transfers(catalog, dao);
     StageTransferRegression.run(catalog);
     System.out.println("WAVE_REGRESSION conditions, timing, ownership, transfer and replay passed");
@@ -595,6 +597,295 @@ final class StageWaveRegression {
         db.close();
       }
       deleteRecursively(root);
+    }
+  }
+
+  private static void untriggerableAndMixedLocationClearGate() throws Exception {
+    Path root = Files.createTempDirectory("wave-location-filter-");
+    Path resources = root.resolve("res");
+    Path dbPath = root.resolve("test.db");
+    GameContext context = null;
+    Database db = null;
+    try {
+      writeLocationFilterFixtureXml(resources);
+      db = buildLocationFilterFixtureDb(dbPath);
+      NpcClassifier.bindSources(resources.toString(), db);
+      WaveSpawner.bindResourceRoot(resources.toString());
+      var config = new ServerConfig(
+          "127.0.0.1", 23333, 23332, 23331,
+          dbPath.toString(), resources.toString(), ServerConfig.FrameMode.FRAMED, 4096,
+          "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+          false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+          SoloBalance.VANILLA);
+      Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+      ctor.setAccessible(true);
+      context = ctor.newInstance(config, db);
+
+      verifyUntriggerableOnlySector(context);
+      verifyMixedLocationSector(context);
+    } finally {
+      if (context != null) {
+        context.close();
+      } else if (db != null) {
+        db.close();
+      }
+      deleteRecursively(root);
+    }
+  }
+
+  private static void writeLocationFilterFixtureXml(Path resources) throws Exception {
+    Path dbDir = resources.resolve("Common/Database");
+    Files.createDirectories(dbDir.resolve("Stage"));
+    Files.createDirectories(dbDir.resolve("NpcList"));
+    Files.writeString(dbDir.resolve("Stage/LocFilterStage.xml"),
+        """
+        <allm><Stage><item type="Apple::Sdb::StageInfo">
+        <Id value="LocFilterStage"/><StageType value="Normal"/><StartingSectorId value="SectorUntriggable"/>
+        <StartingPosition value="(0,0)"/><Level value="1"/>
+        <Sectors>
+          <item type="Apple::Sdb::Sector">
+            <Id value="SectorUntriggable"/><SectorPath value="/Test/LocFilter1"/><SectorCenterPosition value="(0,0,0)"/>
+            <PopInfos>
+              <item type="Apple::Sdb::SectorInfo::PopInfo">
+                <NpcId value="TestMob"/><Position value="(2,0)"/><Direction value="(0,0,1)"/>
+              </item>
+            </PopInfos>
+            <SectorSpecificEvents>
+              <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                <Id value="MultiUserEvt"/>
+                <Condition>
+                  <SpecificConditionType value="ENTER_LOCATION"/>
+                  <MonsterCount value="0"/>
+                  <LocationConditions>
+                    <item><Position value="(10,10)"/><Range value="(4,4)"/><UserCount value="2"/></item>
+                  </LocationConditions>
+                </Condition>
+                <Achieve>
+                  <CreateMonsterInfos>
+                    <item><NpcId value="LocMob"/><Position value="(10,10)"/><Direction value="(0,0,1)"/></item>
+                  </CreateMonsterInfos>
+                </Achieve>
+              </item>
+              <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                <Id value="MonsterCondEvt"/>
+                <Condition>
+                  <SpecificConditionType value="ENTER_LOCATION"/>
+                  <MonsterCount value="1"/>
+                  <LocationConditions>
+                    <item><Position value="(20,20)"/><Range value="(4,4)"/><UserCount value="1"/></item>
+                  </LocationConditions>
+                </Condition>
+                <Achieve>
+                  <CreateMonsterInfos>
+                    <item><NpcId value="LocMob"/><Position value="(20,20)"/><Direction value="(0,0,1)"/></item>
+                  </CreateMonsterInfos>
+                </Achieve>
+              </item>
+            </SectorSpecificEvents>
+          </item>
+          <item type="Apple::Sdb::Sector">
+            <Id value="SectorMixed"/><SectorPath value="/Test/LocFilter2"/><SectorCenterPosition value="(0,0,0)"/>
+            <PopInfos>
+              <item type="Apple::Sdb::SectorInfo::PopInfo">
+                <NpcId value="TestMob"/><Position value="(2,0)"/><Direction value="(0,0,1)"/>
+              </item>
+            </PopInfos>
+            <SectorSpecificEvents>
+              <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                <Id value="TriggerableEvt"/>
+                <Condition>
+                  <SpecificConditionType value="ENTER_LOCATION"/>
+                  <MonsterCount value="0"/>
+                  <LocationConditions>
+                    <item><Position value="(10,10)"/><Range value="(4,4)"/><UserCount value="1"/></item>
+                  </LocationConditions>
+                </Condition>
+                <Achieve>
+                  <CreateMonsterInfos>
+                    <item><NpcId value="LocMob"/><Position value="(10,10)"/><Direction value="(0,0,1)"/></item>
+                  </CreateMonsterInfos>
+                </Achieve>
+              </item>
+              <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                <Id value="MixedMultiUserEvt"/>
+                <Condition>
+                  <SpecificConditionType value="ENTER_LOCATION"/>
+                  <MonsterCount value="0"/>
+                  <LocationConditions>
+                    <item><Position value="(15,15)"/><Range value="(4,4)"/><UserCount value="2"/></item>
+                  </LocationConditions>
+                </Condition>
+                <Achieve>
+                  <CreateMonsterInfos>
+                    <item><NpcId value="LocMob"/><Position value="(15,15)"/><Direction value="(0,0,1)"/></item>
+                  </CreateMonsterInfos>
+                </Achieve>
+              </item>
+              <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                <Id value="MixedMonsterCondEvt"/>
+                <Condition>
+                  <SpecificConditionType value="ENTER_LOCATION"/>
+                  <MonsterCount value="1"/>
+                  <LocationConditions>
+                    <item><Position value="(20,20)"/><Range value="(4,4)"/><UserCount value="1"/></item>
+                  </LocationConditions>
+                </Condition>
+                <Achieve>
+                  <CreateMonsterInfos>
+                    <item><NpcId value="LocMob"/><Position value="(20,20)"/><Direction value="(0,0,1)"/></item>
+                  </CreateMonsterInfos>
+                </Achieve>
+              </item>
+            </SectorSpecificEvents>
+          </item>
+        </Sectors></item></Stage></allm>
+        """);
+    Files.writeString(dbDir.resolve("StageList.xml"),
+        "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/LocFilterStage.xml\"/></StageList></allm>");
+    Files.writeString(dbDir.resolve("NpcList/TestMob.xml"),
+        "<allm><Npc>"
+            + "<item><Id value=\"TestMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/></item>"
+            + "<item><Id value=\"LocMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/></item>"
+            + "</Npc></allm>");
+  }
+
+  private static Database buildLocationFilterFixtureDb(Path dbPath) throws Exception {
+    var db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+    db.applySchema();
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, StartingSectorId TEXT, StartingPosition TEXT, StartingRectangle TEXT, ClearExp TEXT, ClearGold TEXT, Level TEXT, IsStageLevelByPlayer TEXT, RandomSector_Enable TEXT, MaxDailyPlayCount TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT, EnterLevelRange TEXT, StageClearRewardRule_Id TEXT, LinkedStageId TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, SectorCenterPosition TEXT, SectorPath TEXT, IsBossSector TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS SectorSpecificEventInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, Condition_SpecificConditionType TEXT, Condition_MonsterCount TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS LocationConditionInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Position TEXT, Range TEXT, UserCount TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS CreateMonsterInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT, DefaultActionId TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY, _parent_type TEXT, Id TEXT, RaceId TEXT, ClassType TEXT, Rank TEXT, Ignorable TEXT, DeltaLevel TEXT, Level TEXT, AiScript TEXT, HpGaugeLine TEXT, src_file TEXT, Unhitable TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS NamedNpc(Id TEXT, BaseNpcId TEXT, Rank TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS RaceInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS npc_vital_race(race_id TEXT PRIMARY KEY, hp_rate REAL)");
+      s.execute("CREATE TABLE IF NOT EXISTS npc_vital_default(npc_id TEXT PRIMARY KEY, hit_counter INTEGER, absolute_hp INTEGER, hp_rate REAL, little_hp REAL)");
+      s.execute("INSERT INTO StageInfo(row_id,Id,StageType,StartingSectorId,StartingPosition,Level) VALUES(1,'LocFilterStage','STAGE','SectorUntriggable','(0,0)','1')");
+      s.execute("INSERT INTO Sector(row_id,_parent_table,_parent_row_id,_ordinal,Id,SectorCenterPosition,SectorPath,IsBossSector) VALUES(1,'StageInfo','1','0','SectorUntriggable','(0,0,0)','/Test/LocFilter1','false')");
+      s.execute("INSERT INTO Sector(row_id,_parent_table,_parent_row_id,_ordinal,Id,SectorCenterPosition,SectorPath,IsBossSector) VALUES(2,'StageInfo','1','1','SectorMixed','(0,0,0)','/Test/LocFilter2','false')");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(1,'Sector','1','0','MultiUserEvt','ENTER_LOCATION','0')");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(1,'SectorSpecificEventInfo','1','0','(10,10)','(4,4)','2')");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(1,'SectorSpecificEventInfo','1','0','LocMob','(10,10)','(0,0,1)','')");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(2,'Sector','1','1','MonsterCondEvt','ENTER_LOCATION','1')");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(2,'SectorSpecificEventInfo','2','0','(20,20)','(4,4)','1')");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(2,'SectorSpecificEventInfo','2','0','LocMob','(20,20)','(0,0,1)','')");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(3,'Sector','2','0','TriggerableEvt','ENTER_LOCATION','0')");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(3,'SectorSpecificEventInfo','3','0','(10,10)','(4,4)','1')");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(3,'SectorSpecificEventInfo','3','0','LocMob','(10,10)','(0,0,1)','')");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(4,'Sector','2','1','MixedMultiUserEvt','ENTER_LOCATION','0')");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(4,'SectorSpecificEventInfo','4','0','(15,15)','(4,4)','2')");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(4,'SectorSpecificEventInfo','4','0','LocMob','(15,15)','(0,0,1)','')");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(5,'Sector','2','2','MixedMonsterCondEvt','ENTER_LOCATION','1')");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(5,'SectorSpecificEventInfo','5','0','(20,20)','(4,4)','1')");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(5,'SectorSpecificEventInfo','5','0','LocMob','(20,20)','(0,0,1)','')");
+      s.execute("INSERT INTO Npc VALUES(1,'','TestMob','MONSTER','WARRIOR','NORMAL','false','0','1','AI_Mob','','','false')");
+      s.execute("INSERT INTO Npc VALUES(2,'','LocMob','MONSTER','WARRIOR','NORMAL','false','0','1','AI_Mob','','','false')");
+      s.execute("INSERT INTO npc_vital_default VALUES('TestMob',0,100,1.0,0.0),('LocMob',0,120,1.0,0.0)");
+    }
+    return db;
+  }
+
+  private static void verifyUntriggerableOnlySector(GameContext context) {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = session(channel, "LocFilterStage", "SectorUntriggable");
+      var room = session.stageRoom();
+      var combat = room.combat();
+      var waves = room.waves();
+      waves.bind(session, context.stageInfos().catalog(), System.nanoTime());
+
+      // 仅含不可触发区域事件时不得阻断清场，且踩入 UserCount=1, MonsterCount=1 区域不会触发或增加计数。
+      require(waves.isBound(session), "untriggerable sector must be bound");
+      require(!waves.needsClearCheck(session) && !waves.blocksClear(session, Map.of()),
+          "untriggerable-only location events must not block clear");
+      require(waves.authoritativeLocation(context, session, 20.0, 20.0) == 0,
+          "monsters>0 location event must not trigger");
+      require(waves.onValidatedPosition(context, session, 20.0, 20.0) == 0,
+          "onValidatedPosition must short-circuit when no triggerable location remains");
+      require(waves.authoritativeLocation(context, session, 10.0, 10.0) == 0,
+          "users>1 location event must not trigger");
+      require(waves.confirmedLocationCount(session) == 0,
+          "untriggerable location events must not increment confirmedLocationCount");
+
+      int initialSerial = combat.baseSerial(0);
+      session.questNpc(initialSerial, "TestMob");
+      combat.noteFrame(session, 0, 0xF704,
+          StageCombatState.buildCreatePopInfoNpc(0, initialSerial, session.playerSerial(), 100, 100));
+      session.combatMonsterHp(initialSerial, 0);
+      require(combat.onMonsterDeath(session, initialSerial),
+          "defeating initial mob in untriggable-only sector must clear sector");
+      require(session.clearedSectors().contains("LocFilterStage/SectorUntriggable"),
+          "untriggerable-only sector must be recorded as cleared");
+      require(waves.passage(session, combat, "LocFilterStage", "SectorUntriggable")
+          == StageWaveRuntime.Passage.READY,
+          "untriggerable-only sector passage must become READY after initial mob dies");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyMixedLocationSector(GameContext context) {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = session(channel, "LocFilterStage", "SectorMixed");
+      var room = session.stageRoom();
+      var combat = room.combat();
+      var waves = room.waves();
+      waves.bind(session, context.stageInfos().catalog(), System.nanoTime());
+
+      // 混合扇区在可触发事件未触发前仍须阻断清场与开门。
+      require(waves.isBound(session), "mixed sector must be bound");
+      require(waves.needsClearCheck(session) && waves.blocksClear(session, Map.of()),
+          "mixed sector must block clear before triggerable location event fires");
+      require(waves.passage(session, combat, "LocFilterStage", "SectorMixed")
+          == StageWaveRuntime.Passage.WAVE_OR_OBJECT,
+          "mixed sector must report Passage.WAVE_OR_OBJECT before triggerable event fires");
+
+      int initialSerial = combat.baseSerial(0);
+      session.questNpc(initialSerial, "TestMob");
+      combat.noteFrame(session, 0, 0xF704,
+          StageCombatState.buildCreatePopInfoNpc(0, initialSerial, session.playerSerial(), 100, 100));
+      session.combatMonsterHp(initialSerial, 0);
+      require(!combat.onMonsterDeath(session, initialSerial),
+          "defeating initial mob before triggerable event must not clear mixed sector");
+      require(waves.authoritativeLocation(context, session, 20.0, 20.0) == 0
+          && waves.confirmedLocationCount(session) == 0,
+          "stepping into untriggable rectangle must not trigger or advance location count");
+      require(waves.blocksClear(session, Map.of())
+          && waves.passage(session, combat, "LocFilterStage", "SectorMixed")
+              == StageWaveRuntime.Passage.WAVE_OR_OBJECT,
+          "mixed sector must stay blocked until triggerable event fires");
+
+      // 触发唯一可触发事件并击杀刷出怪物后立即清场，不被不可触发事件拖死。
+      require(waves.authoritativeLocation(context, session, 10.0, 10.0) == 1,
+          "triggerable location event in mixed sector must spawn 1 actor");
+      require(waves.confirmedLocationCount(session) == 1,
+          "confirmedLocationCount must record only the triggerable event");
+      require(!waves.blocksClear(session, Map.of()),
+          "blocksClear must clear once the only triggerable location event fires");
+      require(waves.onValidatedPosition(context, session, 20.0, 20.0) == 0,
+          "onValidatedPosition must short-circuit after all triggerable events fired");
+      require(waves.passage(session, combat, "LocFilterStage", "SectorMixed")
+          == StageWaveRuntime.Passage.LIVING_ACTORS,
+          "alive location actor in mixed sector must report Passage.LIVING_ACTORS");
+
+      int locSerial = combat.monsterSerials().keySet().stream()
+          .filter(serial -> serial != initialSerial && "LocMob".equals(session.questNpcId(serial)))
+          .findFirst()
+          .orElseThrow(() -> new AssertionError("spawned LocMob serial missing in mixed sector"));
+      session.combatMonsterHp(locSerial, 0);
+      require(combat.onMonsterDeath(session, locSerial),
+          "defeating triggerable location actor must clear mixed sector immediately");
+      require(session.clearedSectors().contains("LocFilterStage/SectorMixed"),
+          "mixed sector must be recorded as cleared");
+      require(waves.passage(session, combat, "LocFilterStage", "SectorMixed")
+          == StageWaveRuntime.Passage.READY,
+          "mixed sector passage must become READY without waiting for untriggable events");
+    } finally {
+      channel.finishAndReleaseAll();
     }
   }
 

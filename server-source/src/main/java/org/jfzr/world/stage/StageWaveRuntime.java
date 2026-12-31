@@ -164,12 +164,16 @@ public final class StageWaveRuntime {
     return timeline != null && objects == timeline;
   }
 
+  private static boolean isTriggerableLocation(StageGraph.LocationEffect event) {
+    return event.users() == 1 && event.monsters() == 0;
+  }
+
   private void refresh(Binding bound) {
     Set<String> retired = objects == null ? Set.of() : objects.scripted();
     var fronts = engine.fronts();
     int remaining = 0;
     for (var event : bound.definition().sectors().get(bound.sector()).locations()) {
-      if (event.users() == 1 && event.monsters() == 0 && !emittedLocations.contains(event.id())) {
+      if (isTriggerableLocation(event) && !emittedLocations.contains(event.id())) {
         remaining++;
       }
     }
@@ -259,8 +263,7 @@ public final class StageWaveRuntime {
       return 0;
     }
     var bound = state.binding();
-    var locations = bound.definition().sectors().get(bound.sector()).locations();
-    if (locations.isEmpty() || emittedLocations.size() == locations.size()) {
+    if (state.remainingLocations() == 0) {
       return 0;
     }
     var target = session.stageRoom().transfers().confirmedTarget(session);
@@ -290,8 +293,7 @@ public final class StageWaveRuntime {
     if (state == null || state.binding().owner() != session || !current(state.binding())) {
       return 0;
     }
-    var locations = state.binding().definition().sectors().get(state.binding().sector()).locations();
-    if (locations.isEmpty() || emittedLocations.size() == locations.size()) {
+    if (state.remainingLocations() == 0) {
       return 0;
     }
     return authoritativeLocation(context, session, x, z);
@@ -322,7 +324,7 @@ public final class StageWaveRuntime {
     }
     int delivered = 0;
     for (var event : bound.definition().sectors().get(bound.sector()).locations()) {
-      if (event.contains(x, z) && !emittedLocations.contains(event.id())) {
+      if (isTriggerableLocation(event) && event.contains(x, z) && !emittedLocations.contains(event.id())) {
         delivered += location(context, bound, event, x, z);
       }
     }
