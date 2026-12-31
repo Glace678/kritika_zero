@@ -177,6 +177,15 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
   }
 
   public EnforcementResult recordAndEnforce(Session session, Signal signal, boolean enforceActive) {
+    return recordAndEnforce(sessions, session, signal, System.currentTimeMillis(), enforceActive);
+  }
+
+  public EnforcementResult recordAndEnforce(
+      SessionManager sessionsOverride,
+      Session session,
+      Signal signal,
+      long nowMs,
+      boolean enforceActive) {
     Objects.requireNonNull(signal, "signal");
     String acc = session == null ? "" : session.account();
     long charId = session == null ? 0L : session.characterId();
@@ -184,7 +193,9 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     if (!id.account().isEmpty()) {
       mergePreLoginRisk(id);
     }
-    return enforceWithIdentity(session, assessSignal(id, signal), id, enforceActive);
+    SessionManager activeSessions = sessionsOverride != null ? sessionsOverride : this.sessions;
+    Decision decision = assessSignal(id, signal, Math.max(0L, nowMs));
+    return enforceWithIdentity(activeSessions, session, decision, id, enforceActive);
   }
 
   public void mergePreLoginRisk(Session session) {
@@ -224,8 +235,7 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     }
   }
 
-  private Decision assessSignal(Identity id, Signal signal) {
-    long nowMs = System.currentTimeMillis();
+  private Decision assessSignal(Identity id, Signal signal, long nowMs) {
     long owner = id.characterId() > 0L ? id.characterId() : 1L;
     if (!id.account().isEmpty() || id.characterId() > 0L) {
       return FairPlayRiskRegistry.engineFor(db, id.account(), id.characterId(), policy)
@@ -274,11 +284,15 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
       Session session, Decision decision, String account, long characterId, String remoteIp,
       boolean enforceActive) {
     return enforceWithIdentity(
-        session, decision, buildIdentity(session, account, characterId, remoteIp), enforceActive);
+        sessions, session, decision, buildIdentity(session, account, characterId, remoteIp), enforceActive);
   }
 
   private EnforcementResult enforceWithIdentity(
-      Session session, Decision decision, Identity id, boolean enforceActive) {
+      SessionManager activeSessions,
+      Session session,
+      Decision decision,
+      Identity id,
+      boolean enforceActive) {
     if (decision == null || decision.signal().allowedEvent()) {
       return new EnforcementResult(id.canonical(), decision, 0L, false, false, false, 0);
     }
@@ -287,17 +301,18 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
             && (decision.grade() == Grade.QUARANTINE || decision.grade() == Grade.AUTO_SUSPEND);
     if (!shouldBlock) {
       try {
-        FairPlayBanStore.enforceDecision(db, sessions, decision, id.account(), id.ip(), false);
+        FairPlayBanStore.enforceDecision(db, activeSessions, decision, id.account(), id.ip(), false);
       } catch (Exception failure) {
         log.warn("[l001] observation write failed, fallback to memory: {}", failure.getMessage());
         SessionObservations.add(db, decision);
       }
       return new EnforcementResult(id.canonical(), decision, 0L, false, false, false, 0);
     }
-    return enforceBlockingDecision(session, decision, id);
+    return enforceBlockingDecision(activeSessions, session, decision, id);
   }
 
-  private EnforcementResult enforceBlockingDecision(Session session, Decision decision, Identity id) {
+  private EnforcementResult enforceBlockingDecision(
+      SessionManager activeSessions, Session session, Decision decision, Identity id) {
     long banId = 0L;
     boolean deduplicated = false;
     boolean fallbackBlocked = false;
@@ -309,7 +324,7 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
           deduplicated = true;
           log.info("[l001] deduplicated active ban id={} identity={}", banId, id.canonical());
         } else {
-          banId = persistNewBan(decision, id);
+          banId = persistNewBan(activeSessions, decision, id);
         }
       } catch (Exception failure) {
         fallbackBlocked = true;
@@ -319,7 +334,7 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
         scheduleRetry(decision, id, 1);
       }
     }
-    int kicked = kickAllDimensions(session, id);
+    int kicked = kickAllDimensions(activeSessions, session, id);
     return new EnforcementResult(
         id.canonical(), decision, banId, deduplicated, true, fallbackBlocked, kicked);
   }
@@ -338,9 +353,11 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     return banId;
   }
 
-  private long persistNewBan(Decision decision, Identity id) throws Exception {
+  private long persistNewBan(SessionManager activeSessions, Decision decision, Identity id)
+      throws Exception {
     if (!id.account().isEmpty() || id.characterId() > 0L) {
-      return FairPlayBanStore.enforceDecision(db, sessions, decision, id.account(), id.ip(), true);
+      return FairPlayBanStore.enforceDecision(
+          db, activeSessions, decision, id.account(), id.ip(), true);
     }
     if (id.ip().isEmpty()) {
       SessionObservations.add(db, decision);
@@ -362,7 +379,7 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     return banId;
   }
 
-  private int kickAllDimensions(Session session, Identity id) {
+  private int kickAllDimensions(SessionManager activeSessions, Session session, Identity id) {
     int kicked = 0;
     if (session != null) {
       session.revoke();
@@ -371,17 +388,17 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
       }
       kicked++;
     }
-    if (sessions == null) {
+    if (activeSessions == null) {
       return kicked;
     }
     if (!id.account().isEmpty()) {
-      kicked += FairPlayBanStore.kickMatching(sessions, "ACCOUNT", id.account());
+      kicked += FairPlayBanStore.kickMatching(activeSessions, "ACCOUNT", id.account());
     }
     if (id.characterId() > 0L) {
-      kicked += FairPlayBanStore.kickMatching(sessions, "CHARACTER", Long.toString(id.characterId()));
+      kicked += FairPlayBanStore.kickMatching(activeSessions, "CHARACTER", Long.toString(id.characterId()));
     }
     if (!id.ip().isEmpty()) {
-      kicked += FairPlayBanStore.kickMatching(sessions, "IP", id.ip());
+      kicked += FairPlayBanStore.kickMatching(activeSessions, "IP", id.ip());
     }
     return kicked;
   }
@@ -469,7 +486,7 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
     synchronized (stripes[id.canonical().hashCode() & (STRIPE_COUNT - 1)]) {
       try {
         if (findRealActiveBanId(id) == 0L) {
-          persistNewBan(decision, id);
+          persistNewBan(sessions, decision, id);
         }
         return;
       } catch (Exception failure) {

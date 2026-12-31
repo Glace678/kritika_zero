@@ -6,9 +6,7 @@
 package org.jfzr.expansion.l001;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -16,6 +14,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.Signal;
 import org.slf4j.Logger;
@@ -122,6 +121,33 @@ public final class TelemetryFloodGuard {
     return true;
   }
 
+  /** Returns {@code true} if {@code hex} is not a valid non-zero 32- or 64-char hex hash. */
+  public static boolean isSpoofedHexHash(String hex) {
+    byte[] decoded = decodeHexHashOrEmpty(hex);
+    return isSpoofedHash(decoded);
+  }
+
+  /** Decodes a 32- or 64-char hex string into bytes, or returns an empty array if invalid. */
+  public static byte[] decodeHexHashOrEmpty(String hex) {
+    if (hex == null) {
+      return new byte[0];
+    }
+    int len = hex.length();
+    if (len != 32 && len != 64) {
+      return new byte[0];
+    }
+    byte[] bytes = new byte[len >>> 1];
+    for (int i = 0; i < len; i += 2) {
+      int hi = Character.digit(hex.charAt(i), 16);
+      int lo = Character.digit(hex.charAt(i + 1), 16);
+      if (hi < 0 || lo < 0) {
+        return new byte[0];
+      }
+      bytes[i >>> 1] = (byte) ((hi << 4) | lo);
+    }
+    return bytes;
+  }
+
   public static String normalizeTarget(String targetPath) {
     if (targetPath == null) {
       return "";
@@ -136,21 +162,14 @@ public final class TelemetryFloodGuard {
     return HEX.formatHex(hashBytes);
   }
 
-  /** Idempotent schema bootstrap; call outside an active write transaction. */
+  /** Delegates to the canonical 16-column schema in {@link SecurityTelemetryAuditStore}. */
   public static void ensureAuditSchema(Connection connection) throws SQLException {
-    Objects.requireNonNull(connection, "connection");
-    try (Statement stmt = connection.createStatement()) {
-      stmt.executeUpdate(
-          "CREATE TABLE IF NOT EXISTS l001_security_telemetry_audit("
-              + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
-              + "at INTEGER NOT NULL,"
-              + "session_id TEXT NOT NULL,"
-              + "opcode INTEGER NOT NULL,"
-              + "target TEXT NOT NULL,"
-              + "hash_hex TEXT NOT NULL,"
-              + "spoofed INTEGER NOT NULL,"
-              + "weight INTEGER NOT NULL)");
-    }
+    SecurityTelemetryAuditStore.ensureSchema(connection);
+  }
+
+  /** Delegates to the canonical 16-column schema in {@link SecurityTelemetryAuditStore}. */
+  public static void ensureAuditSchema(Database db) throws SQLException {
+    SecurityTelemetryAuditStore.ensureSchema(db);
   }
 
   public GuardVerdict evaluate(
@@ -210,6 +229,41 @@ public final class TelemetryFloodGuard {
     }
   }
 
+  /** Acquires audit write quota for non-hash telemetry opcodes or decode errors. */
+  public boolean tryAcquireAuditQuota(
+      String sessionId, int opcode, String dedupTag, long nowMs) {
+    if (sessionId == null || sessionId.isBlank()) {
+      return false;
+    }
+    String normalizedTag = normalizeTarget(dedupTag);
+    String dedupKey = opcode + "|audit|" + normalizedTag;
+    SessionState state = sessionStateFor(sessionId);
+    synchronized (state) {
+      pruneExpiredDedup(state, nowMs);
+      DedupEntry existing = state.dedupMap.get(dedupKey);
+      if (existing != null && nowMs - existing.firstSeenMs < dedupWindowMs) {
+        existing.suppressedCount++;
+        state.totalSuppressed++;
+        maybeLogSummary(sessionId, opcode, state, nowMs);
+        return false;
+      }
+      if (!consumeBucketToken(state, opcode, nowMs)) {
+        state.totalSuppressed++;
+        maybeLogSummary(sessionId, opcode, state, nowMs);
+        return false;
+      }
+      recordDedupEntry(state, dedupKey, nowMs);
+      return true;
+    }
+  }
+
+  /** Removes per-session flood and dedup tracking state upon disconnect. */
+  public void clearSession(String sessionId) {
+    if (sessionId != null) {
+      sessions.remove(sessionId);
+    }
+  }
+
   public FairPlayEnforcementEngine.Decision recordIfPermitted(
       Connection connection,
       FairPlayEnforcementEngine engine,
@@ -224,13 +278,14 @@ public final class TelemetryFloodGuard {
     if (!verdict.shouldPersist()) {
       return null;
     }
-    insertAuditRow(connection, sessionId, opcode, verdict, nowMs);
-    if (engine == null || verdict.signal().allowedEvent()) {
-      return null;
+    FairPlayEnforcementEngine.Decision decision = null;
+    if (engine != null && !verdict.signal().allowedEvent()) {
+      decision = engine.assessMonotonic(ownerId, nowMs, verdict.signal());
+      FairPlayEnforcementEngine.journal(connection, decision);
     }
-    FairPlayEnforcementEngine.Decision decision =
-        engine.assessMonotonic(ownerId, nowMs, verdict.signal());
-    FairPlayEnforcementEngine.journal(connection, decision);
+    SecurityTelemetryAuditStore.AuditEntry entry =
+        toCanonicalAuditEntry(sessionId, opcode, verdict, decision, nowMs);
+    SecurityTelemetryAuditStore.record(connection, entry);
     return decision;
   }
 
@@ -313,21 +368,38 @@ public final class TelemetryFloodGuard {
     return Signal.OK;
   }
 
-  private static void insertAuditRow(
-      Connection connection, String sessionId, int opcode, GuardVerdict verdict, long nowMs)
-      throws SQLException {
-    String sql =
-        "INSERT INTO l001_security_telemetry_audit"
-            + "(at,session_id,opcode,target,hash_hex,spoofed,weight) VALUES(?,?,?,?,?,?,?)";
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, nowMs);
-      ps.setString(2, sessionId);
-      ps.setInt(3, opcode);
-      ps.setString(4, verdict.normalizedTarget());
-      ps.setString(5, verdict.hashHex());
-      ps.setInt(6, verdict.spoofedHash() ? 1 : 0);
-      ps.setInt(7, verdict.signal().weight());
-      ps.executeUpdate();
-    }
+  private static SecurityTelemetryAuditStore.AuditEntry toCanonicalAuditEntry(
+      String sessionId,
+      int opcode,
+      GuardVerdict verdict,
+      FairPlayEnforcementEngine.Decision decision,
+      long nowMs) {
+    String summary =
+        "target="
+            + verdict.normalizedTarget()
+            + " hash="
+            + verdict.hashHex()
+            + " spoofed="
+            + verdict.spoofedHash();
+    double score = decision == null ? 0.0 : decision.score();
+    String grade =
+        decision == null ? FairPlayEnforcementEngine.Grade.PASS.name() : decision.grade().name();
+    return new SecurityTelemetryAuditStore.AuditEntry(
+        0L,
+        nowMs,
+        sessionId,
+        "",
+        0L,
+        "",
+        opcode,
+        SecurityTelemetryOpcodes.nameOf(opcode),
+        true,
+        summary,
+        verdict.signal().kind().name(),
+        verdict.signal().weight(),
+        verdict.signal().hard(),
+        score,
+        grade,
+        0L);
   }
 }

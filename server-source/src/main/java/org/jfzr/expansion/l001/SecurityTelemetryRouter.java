@@ -1,12 +1,13 @@
-// 【模块职责】路由五条 SecuritySystem C2S 报文，完成解码、FairPlay 分层风控处置与独立审计落库。
-// 【上游入口与下游输出】统一入口 dispatch 供主路由挂载，下游联动 FairPlayRiskRegistry、FairPlayBanStore 与 AuditStore。
-// 【线程模型与不变量】支持选角前/加载期/游戏态无角色依赖；DevEnvSystem 恒返回 false，不修改 Signal.java。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整权重或阈值后运行 L001SecurityTelemetryEnforcementTest 复核分层处置。
+// 【模块职责】路由五条 SecuritySystem C2S 报文，作为统一流水线门面编排解码、六大防御组件与 16 列审计落库。
+// 【上游入口与下游输出】统一入口 dispatch/dispatchDetailed 供主路由挂载与单测注入，下游委托 SecurityTelemetryPipeline 执行。
+// 【线程模型与不变量】按 Database 隔离持有默认流水线，支持选角前/加载期/游戏态；DevEnvSystem 恒返回 false，Signal.OK 默认零写库。
+// 【安全修改指南（供人类与轻量 AI 阅读）】保持公开静态签名兼容，变更后运行 L001PipelineIntegrationTest 与 L001SecurityTelemetryEnforcementTest。
 
 package org.jfzr.expansion.l001;
 
-import java.net.InetSocketAddress;
+import java.util.Map;
 import java.util.Objects;
+import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l001.SecurityTelemetryCodec.BeingDebuggedReport;
 import org.jfzr.expansion.l001.SecurityTelemetryCodec.DiscardedPacketsReport;
@@ -14,23 +15,18 @@ import org.jfzr.expansion.l001.SecurityTelemetryCodec.DllHashReport;
 import org.jfzr.expansion.l001.SecurityTelemetryCodec.PacketSendStatsReport;
 import org.jfzr.expansion.l001.SecurityTelemetryCodec.ResourceHashReport;
 import org.jfzr.expansion.l001.SecurityTelemetryCodec.TelemetryReport;
-import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
-import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.fairplay.Signal;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /**
- * Tiered enforcement router for the 5 {@code SecuritySystem} C2S opcodes. Operates across
- * pre-character, loading-gate, and in-game states without requiring a selected character.
+ * Unified production facade for the 5 {@code SecuritySystem} C2S opcodes. Delegates to a
+ * per-{@link Database} or explicitly injected {@link SecurityTelemetryPipeline} across
+ * pre-character, loading-gate, and in-game states.
  */
 public final class SecurityTelemetryRouter {
-  private static final Logger log = LoggerFactory.getLogger(SecurityTelemetryRouter.class);
-  private static final int MALFORMED_PAYLOAD_WEIGHT = 45;
   private static final int BEING_DEBUGGED_WEIGHT = 100;
   private static final int DLL_TAMPER_WEIGHT = 90;
   private static final int DLL_CRITICAL_WEIGHT = 100;
@@ -47,6 +43,8 @@ public final class SecurityTelemetryRouter {
   private static final long DISCARD_WARN_COUNT = 20L;
   private static final long DISCARD_SEVERE_COUNT = 100L;
 
+  private static final Map<Database, SecurityTelemetryPipeline> PIPELINES = new WeakHashMap<>();
+
   private SecurityTelemetryRouter() {}
 
   public record DispatchOutcome(
@@ -59,8 +57,8 @@ public final class SecurityTelemetryRouter {
       long auditRowId) {}
 
   /**
-   * Dispatches a SecuritySystem C2S telemetry packet. Returns {@code false} immediately for any
-   * unsupported opcode (including {@code DevEnvSystem} opcodes).
+   * Dispatches a SecuritySystem C2S telemetry packet using the default pipeline for {@code db}.
+   * Returns {@code false} immediately for any unsupported opcode (including {@code DevEnvSystem}).
    */
   public static boolean dispatch(
       Database db, SessionManager sessions, Session session, Packet packet) {
@@ -68,7 +66,19 @@ public final class SecurityTelemetryRouter {
         .handled();
   }
 
-  /** Detailed dispatch entry supporting deterministic timestamps and test inspection. */
+  /** Dispatches a SecuritySystem C2S telemetry packet using an explicitly supplied pipeline. */
+  public static boolean dispatch(
+      SecurityTelemetryPipeline pipeline,
+      Database db,
+      SessionManager sessions,
+      Session session,
+      Packet packet) {
+    return dispatchDetailed(
+            pipeline, db, sessions, session, packet, System.currentTimeMillis(), true)
+        .handled();
+  }
+
+  /** Detailed dispatch entry using the per-{@link Database} default pipeline. */
   public static DispatchOutcome dispatchDetailed(
       Database db,
       SessionManager sessions,
@@ -80,128 +90,70 @@ public final class SecurityTelemetryRouter {
       return new DispatchOutcome(false, false, null, Signal.OK, null, 0L, 0L);
     }
     Objects.requireNonNull(db, "db");
-    Objects.requireNonNull(session, "session");
-
-    TelemetryReport report = null;
-    boolean decodeOk = true;
-    String summary;
-    Signal signal;
-    try {
-      report = SecurityTelemetryCodec.decode(packet);
-      summary = report.summary();
-      signal = evaluateReport(report);
-    } catch (IllegalArgumentException decodeFailure) {
-      decodeOk = false;
-      summary = "decode_error: " + decodeFailure.getMessage();
-      signal = new Signal(Signal.Kind.SEQUENCE, MALFORMED_PAYLOAD_WEIGHT, packet.bodyLength(), 0, false);
-    }
-
-    return assessAndPersist(
-        db, sessions, session, packet, nowMs, enforceActive, decodeOk, report, summary, signal);
+    SecurityTelemetryPipeline pipeline = pipelineFor(db, sessions);
+    return pipeline.dispatchDetailed(db, sessions, session, packet, nowMs, enforceActive);
   }
 
-  private static DispatchOutcome assessAndPersist(
+  /** Detailed dispatch entry supporting explicit custom pipeline injection. */
+  public static DispatchOutcome dispatchDetailed(
+      SecurityTelemetryPipeline pipeline,
       Database db,
       SessionManager sessions,
       Session session,
       Packet packet,
       long nowMs,
-      boolean enforceActive,
-      boolean decodeOk,
-      TelemetryReport report,
-      String summary,
-      Signal signal) {
-    String account = safeString(session.account());
-    long ownerId = resolveOwnerId(session, account);
-    String remoteIp = resolveRemoteIp(session);
-    long effectiveNow = Math.max(0L, nowMs);
-
-    FairPlayEnforcementEngine engine =
-        FairPlayRiskRegistry.engineFor(
-            db, account, ownerId, FairPlayEnforcementEngine.Policy.standard());
-    FairPlayEnforcementEngine.Decision decision =
-        engine.assessMonotonic(ownerId, effectiveNow, signal);
-
-    long banId = enforceIfNeeded(db, sessions, decision, account, remoteIp, enforceActive);
-    long auditRowId =
-        writeAuditRow(
-            db,
-            session,
-            account,
-            remoteIp,
-            packet.opcode(),
-            decodeOk,
-            summary,
-            signal,
-            decision,
-            banId,
-            effectiveNow);
-    return new DispatchOutcome(true, decodeOk, report, signal, decision, banId, auditRowId);
-  }
-
-  private static long enforceIfNeeded(
-      Database db,
-      SessionManager sessions,
-      FairPlayEnforcementEngine.Decision decision,
-      String account,
-      String remoteIp,
       boolean enforceActive) {
-    if (decision.signal().allowedEvent()) {
-      return 0L;
-    }
-    try {
-      return FairPlayBanStore.enforceDecision(
-          db, sessions, decision, account, remoteIp, enforceActive);
-    } catch (Exception failure) {
-      log.error(
-          "[L001Security] FairPlay enforcement failed account={} owner={} grade={}",
-          account,
-          decision.owner(),
-          decision.grade(),
-          failure);
-      return 0L;
+    Objects.requireNonNull(pipeline, "pipeline");
+    return pipeline.dispatchDetailed(db, sessions, session, packet, nowMs, enforceActive);
+  }
+
+  /** Returns or lazily creates the default {@link SecurityTelemetryPipeline} for {@code db}. */
+  public static SecurityTelemetryPipeline pipelineFor(Database db, SessionManager sessions) {
+    Objects.requireNonNull(db, "db");
+    synchronized (PIPELINES) {
+      return PIPELINES.computeIfAbsent(
+          db, key -> SecurityTelemetryPipeline.createDefault(key, sessions));
     }
   }
 
-  private static long writeAuditRow(
-      Database db,
-      Session session,
-      String account,
-      String remoteIp,
-      int opcode,
-      boolean decodeOk,
-      String summary,
-      Signal signal,
-      FairPlayEnforcementEngine.Decision decision,
-      long banId,
-      long createdAtMs) {
-    SecurityTelemetryAuditStore.AuditEntry entry =
-        new SecurityTelemetryAuditStore.AuditEntry(
-            0L,
-            createdAtMs,
-            safeString(session.id()),
-            account,
-            session.characterId(),
-            remoteIp,
-            opcode,
-            SecurityTelemetryOpcodes.nameOf(opcode),
-            decodeOk,
-            summary,
-            signal.kind().name(),
-            signal.weight(),
-            signal.hard(),
-            decision.score(),
-            decision.grade().name(),
-            banId);
-    try {
-      return SecurityTelemetryAuditStore.record(db, entry);
-    } catch (Exception failure) {
-      log.error(
-          "[L001Security] audit record failed account={} op={}",
-          account,
-          String.format("0x%04X", opcode),
-          failure);
-      return 0L;
+  /** Registers a custom configured pipeline for {@code db} and closes any previous owned instance. */
+  public static void registerPipeline(Database db, SecurityTelemetryPipeline pipeline) {
+    Objects.requireNonNull(db, "db");
+    Objects.requireNonNull(pipeline, "pipeline");
+    SecurityTelemetryPipeline previous;
+    synchronized (PIPELINES) {
+      previous = PIPELINES.put(db, pipeline);
+    }
+    if (previous != null && previous != pipeline) {
+      previous.close();
+    }
+  }
+
+  /** Removes and closes the registered pipeline for {@code db}, if any. */
+  public static void clearPipeline(Database db) {
+    if (db == null) {
+      return;
+    }
+    SecurityTelemetryPipeline previous;
+    synchronized (PIPELINES) {
+      previous = PIPELINES.remove(db);
+    }
+    if (previous != null) {
+      previous.close();
+    }
+  }
+
+  /** Disconnect cleanup hook releasing per-session drift and flood guard state. */
+  public static void onSessionDisconnected(Database db, Session session) {
+    if (db == null || session == null) {
+      return;
+    }
+    SecurityTelemetryPipeline pipeline;
+    synchronized (PIPELINES) {
+      pipeline = PIPELINES.get(db);
+    }
+    if (pipeline != null) {
+      pipeline.clearSession(session);
     }
   }
 
@@ -224,7 +176,7 @@ public final class SecurityTelemetryRouter {
     return Signal.OK;
   }
 
-  private static Signal evaluateBeingDebugged(BeingDebuggedReport report) {
+  static Signal evaluateBeingDebugged(BeingDebuggedReport report) {
     if (report.debuggerFlags() != 0) {
       return new Signal(
           Signal.Kind.PHASE,
@@ -236,7 +188,7 @@ public final class SecurityTelemetryRouter {
     return Signal.OK;
   }
 
-  private static Signal evaluateDllHash(DllHashReport report) {
+  static Signal evaluateDllHash(DllHashReport report) {
     boolean invalidHash = !isValidHexHash(report.reportedHash());
     boolean mismatch =
         !report.expectedHash().isEmpty()
@@ -252,7 +204,7 @@ public final class SecurityTelemetryRouter {
     return new Signal(Signal.Kind.RESOURCE, weight, observed, 0, criticalInjection);
   }
 
-  private static Signal evaluateResourceHash(ResourceHashReport report) {
+  static Signal evaluateResourceHash(ResourceHashReport report) {
     boolean invalidHash = !isValidHexHash(report.reportedHash());
     boolean mismatch =
         !report.expectedHash().isEmpty()
@@ -266,7 +218,7 @@ public final class SecurityTelemetryRouter {
     return new Signal(Signal.Kind.RESOURCE, RESOURCE_TAMPER_WEIGHT, observed, 0, false);
   }
 
-  private static Signal evaluatePacketSendStats(PacketSendStatsReport report) {
+  static Signal evaluatePacketSendStats(PacketSendStatsReport report) {
     long absDrift = Math.abs((long) report.clientClockDriftMs());
     if (absDrift > CLOCK_DRIFT_SEVERE_MS) {
       return new Signal(Signal.Kind.CLOCK, SEVERE_STATS_WEIGHT, absDrift, CLOCK_DRIFT_WARN_MS, false);
@@ -291,7 +243,7 @@ public final class SecurityTelemetryRouter {
     return Signal.OK;
   }
 
-  private static Signal evaluateDiscardedPackets(DiscardedPacketsReport report) {
+  static Signal evaluateDiscardedPackets(DiscardedPacketsReport report) {
     if (report.discardedCount() >= DISCARD_SEVERE_COUNT) {
       return new Signal(
           Signal.Kind.SEQUENCE,
@@ -311,48 +263,8 @@ public final class SecurityTelemetryRouter {
     return Signal.OK;
   }
 
+  /** Rejects null, non-32/64-char hex, and all-zero 32/64-char hex hashes. */
   static boolean isValidHexHash(String text) {
-    if (text == null) {
-      return false;
-    }
-    int len = text.length();
-    if (len != 32 && len != 64) {
-      return false;
-    }
-    for (int i = 0; i < len; i++) {
-      char ch = text.charAt(i);
-      boolean hex =
-          (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
-      if (!hex) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  private static long resolveOwnerId(Session session, String account) {
-    if (session.characterId() > 0) {
-      return session.characterId();
-    }
-    if (session.accountId() > 0L) {
-      return session.accountId();
-    }
-    String seed = account.isBlank() ? safeString(session.id()) : account;
-    long hash = Integer.toUnsignedLong(seed.hashCode());
-    return hash == 0L ? 1L : hash;
-  }
-
-  private static String resolveRemoteIp(Session session) {
-    if (session.channel() == null) {
-      return "";
-    }
-    if (session.channel().remoteAddress() instanceof InetSocketAddress isa) {
-      return isa.getAddress() != null ? isa.getAddress().getHostAddress() : safeString(isa.getHostString());
-    }
-    return "";
-  }
-
-  private static String safeString(String value) {
-    return value == null ? "" : value;
+    return !TelemetryFloodGuard.isSpoofedHexHash(text);
   }
 }

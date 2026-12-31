@@ -47,6 +47,10 @@ public final class L001RedTeamDefenseTest {
     try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + tmpDb.toAbsolutePath())) {
       FairPlayEnforcementEngine.createJournal(conn);
       TelemetryFloodGuard.ensureAuditSchema(conn);
+      assertEquals(
+          16L,
+          countTableColumns(conn, "l001_security_telemetry_audit"),
+          "unified audit table must have 16 columns");
 
       TelemetryFloodGuard guard = new TelemetryFloodGuard();
       FairPlayEnforcementEngine engine =
@@ -266,6 +270,17 @@ public final class L001RedTeamDefenseTest {
         ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + table)) {
       return rs.next() ? rs.getInt(1) : 0;
     }
+  }
+
+  private static int countTableColumns(Connection conn, String table) throws Exception {
+    int count = 0;
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(" + table + ")")) {
+      while (rs.next()) {
+        count++;
+      }
+    }
+    return count;
   }
 
   private static byte[] buildBatchHeader(long seq, int count) {
