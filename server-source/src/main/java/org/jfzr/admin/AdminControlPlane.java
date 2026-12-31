@@ -26,6 +26,10 @@ public final class AdminControlPlane implements AutoCloseable {
   private static final int MAX_STATIC_PER_IP = 4;
   private static final int MAX_STATIC_TOTAL = 8;
   private static final long BODY_READ_TIMEOUT_MS = 2000L;
+  private static final String HTTP_MAX_REQ_TIME_PROP = "sun.net.httpserver.maxReqTime";
+  private static final String HTTP_MAX_RSP_TIME_PROP = "sun.net.httpserver.maxRspTime";
+  private static final String DEFAULT_HTTP_MAX_REQ_TIME = "5";
+  private static final String DEFAULT_HTTP_MAX_RSP_TIME = "600";
   private static final org.slf4j.Logger log =
       org.slf4j.LoggerFactory.getLogger(AdminControlPlane.class);
   private static final Map<String, String> CONTENT =
@@ -104,12 +108,38 @@ public final class AdminControlPlane implements AutoCloseable {
     return pool;
   }
 
-  private static void configureHttpTimeouts() {
-    if (System.getProperty("sun.net.httpserver.maxReqTime") == null) {
-      System.setProperty("sun.net.httpserver.maxReqTime", "5");
+  public static void ensureHttpTimeoutsConfigured() {
+    if (System.getProperty(HTTP_MAX_REQ_TIME_PROP) == null) {
+      System.setProperty(HTTP_MAX_REQ_TIME_PROP, DEFAULT_HTTP_MAX_REQ_TIME);
     }
-    if (System.getProperty("sun.net.httpserver.maxRspTime") == null) {
-      System.setProperty("sun.net.httpserver.maxRspTime", "600");
+    if (System.getProperty(HTTP_MAX_RSP_TIME_PROP) == null) {
+      System.setProperty(HTTP_MAX_RSP_TIME_PROP, DEFAULT_HTTP_MAX_RSP_TIME);
+    }
+  }
+
+  private static void verifyHttpTimeoutProperty(String propertyName) {
+    String raw = System.getProperty(propertyName);
+    if (raw == null || raw.isBlank()) {
+      log.warn(
+          "Admin HTTP timeout protection disabled: {}={} (expected positive integer seconds)",
+          propertyName,
+          raw);
+      return;
+    }
+    try {
+      long value = Long.parseLong(raw.strip());
+      if (value <= 0L) {
+        log.warn(
+            "Admin HTTP timeout protection disabled: {}={} (expected positive integer seconds)",
+            propertyName,
+            raw);
+      }
+    } catch (NumberFormatException ex) {
+      log.warn(
+          "Admin HTTP timeout protection disabled: {}={} (invalid integer: {})",
+          propertyName,
+          raw,
+          ex.getMessage());
     }
   }
 
@@ -223,7 +253,9 @@ public final class AdminControlPlane implements AutoCloseable {
     data = new ConsoleData(db, sessions, engine, observed, gm);
     try {
       staticAssets = loadStaticAssets();
-      configureHttpTimeouts();
+      ensureHttpTimeoutsConfigured();
+      verifyHttpTimeoutProperty(HTTP_MAX_REQ_TIME_PROP);
+      verifyHttpTimeoutProperty(HTTP_MAX_RSP_TIME_PROP);
       server = HttpServer.create(new InetSocketAddress(bind, port), 128);
       server.setExecutor(tasks);
       server.createContext("/", this::handle);

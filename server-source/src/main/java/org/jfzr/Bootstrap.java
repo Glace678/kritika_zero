@@ -9,6 +9,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import org.jfzr.admin.AdminControlPlane;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Locale;
 import org.jfzr.data.dao.AccountDao;
@@ -92,6 +93,7 @@ public final class Bootstrap {
   }
 
   public static void main(String[] arguments) throws Exception {
+    AdminControlPlane.ensureHttpTimeoutsConfigured();
     Mode mode = parseMode(arguments);
     List<String> options = Arrays.asList(arguments);
     if (mode == Mode.SEED_CHARACTERS) {

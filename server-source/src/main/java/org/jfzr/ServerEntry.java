@@ -7,6 +7,7 @@ package org.jfzr;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import org.jfzr.admin.AdminControlPlane;
 import org.jfzr.combat.FloorCatalog;
 import org.jfzr.combat.PetFloorActions;
 import org.jfzr.config.ServerConfig;
@@ -24,6 +25,7 @@ public final class ServerEntry {
   private ServerEntry() {}
 
   public static void main(String[] args) throws Exception {
+    AdminControlPlane.ensureHttpTimeoutsConfigured();
     if (Arrays.asList(args).contains("--preview-coop-correction")) {
       CoopCorrectionPreview.run(args, System.out);
       return;

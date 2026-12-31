@@ -14,6 +14,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.admin.AdminControlPlane;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.ai.MonsterAiScheduler;
@@ -100,6 +101,7 @@ public final class ServerListenerRun implements AutoCloseable {
 
   void start(boolean endgame, boolean buff, boolean ai,
       boolean auctionExpiry, long auctionExpiryIntervalSec) throws Exception {
+    AdminControlPlane.ensureHttpTimeoutsConfigured();
     context.preloadStages();
     boss = TcpService.createSharedBoss();
     worker = TcpService.createSharedWorker();
