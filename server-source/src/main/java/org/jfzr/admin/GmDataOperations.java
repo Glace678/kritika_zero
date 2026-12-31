@@ -109,7 +109,18 @@ final class GmDataOperations {
   }
 
   static String normalizeGmAccount(String raw) {
-    return raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+    return normalizeAccountKey(raw);
+  }
+
+  private static boolean hasNonCanonicalGmRoleAccount(Connection connection) throws SQLException {
+    for (var row : rows(connection, "SELECT account FROM p9_gm_roles")) {
+      Object rawAccount = row.get("account");
+      String raw = rawAccount == null ? "" : String.valueOf(rawAccount);
+      if (raw.isEmpty() || !raw.equals(normalizeAccountKey(raw))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void migrateGmRolesCaseInsensitive(Connection connection) throws SQLException {
@@ -122,11 +133,7 @@ final class GmDataOperations {
     }
     String ddl = String.valueOf(tableRows.getFirst().get("sql"));
     boolean hasNocase = ddl.toUpperCase(Locale.ROOT).contains("COLLATE NOCASE");
-    long nonCanonical =
-        scalar(
-            connection,
-            "SELECT COUNT(*) FROM p9_gm_roles WHERE account COLLATE BINARY != LOWER(TRIM(account))");
-    if (hasNocase && nonCanonical == 0) {
+    if (hasNocase && !hasNonCanonicalGmRoleAccount(connection)) {
       return;
     }
     update(connection, "DROP TABLE IF EXISTS p9_gm_roles_v2");
@@ -251,8 +258,8 @@ final class GmDataOperations {
     if (canonicalIp == null) {
       return;
     }
-    String safeAccount =
-        (account == null || account.isBlank()) ? "admin" : account.trim().toLowerCase(Locale.ROOT);
+    String normalizedAccount = normalizeAccountKey(account);
+    String safeAccount = normalizedAccount.isEmpty() ? "admin" : normalizedAccount;
     update(
         connection,
         "INSERT INTO p9_super_admin_ips(ip,account,last_seen_at) VALUES(?,?,?) "
@@ -261,75 +268,6 @@ final class GmDataOperations {
         canonicalIp,
         safeAccount,
         now());
-  }
-
-  private static int legacyRoleOrder(String role) {
-    return switch (role) {
-      case "VIEWER" -> 0;
-      case "GM_OPERATOR" -> 1;
-      case "SUPER_ADMIN" -> 2;
-      default -> 3;
-    };
-  }
-
-  private static int compareLegacyRoleRow(Map<String, Object> left, Map<String, Object> right) {
-    int grantedCmp =
-        Long.compare(
-            ((Number) right.get("granted_at")).longValue(),
-            ((Number) left.get("granted_at")).longValue());
-    if (grantedCmp != 0) {
-      return grantedCmp;
-    }
-    int roleCmp =
-        Integer.compare(
-            legacyRoleOrder(String.valueOf(left.get("role"))),
-            legacyRoleOrder(String.valueOf(right.get("role"))));
-    if (roleCmp != 0) {
-      return roleCmp;
-    }
-    return Long.compare(
-        ((Number) right.get("rowid")).longValue(),
-        ((Number) left.get("rowid")).longValue());
-  }
-
-  private static void normalizeLegacyGmRoles(Connection connection) throws SQLException {
-    var allRows =
-        rows(connection, "SELECT rowid, account, role, granted_at, granted_by FROM p9_gm_roles");
-    if (allRows.isEmpty()) {
-      return;
-    }
-    Map<String, List<Map<String, Object>>> grouped = new LinkedHashMap<>();
-    for (var row : allRows) {
-      Object rawAccount = row.get("account");
-      String key = rawAccount == null ? "" : normalizeAccountKey(String.valueOf(rawAccount));
-      if (!key.isEmpty()) {
-        grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(row);
-      }
-    }
-    for (var entry : grouped.entrySet()) {
-      String normalizedAccount = entry.getKey();
-      List<Map<String, Object>> group = entry.getValue();
-      if (group.size() == 1 && normalizedAccount.equals(String.valueOf(group.getFirst().get("account")))) {
-        continue;
-      }
-      group.sort(GmDataOperations::compareLegacyRoleRow);
-      var winner = group.getFirst();
-      for (var row : group) {
-        String rawAccount = String.valueOf(row.get("account"));
-        if (!normalizedAccount.equals(rawAccount)) {
-          update(connection, "DELETE FROM p9_gm_roles WHERE account = ?", rawAccount);
-        }
-      }
-      update(
-          connection,
-          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
-              + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,"
-              + "granted_at=excluded.granted_at,granted_by=excluded.granted_by",
-          normalizedAccount,
-          String.valueOf(winner.get("role")),
-          ((Number) winner.get("granted_at")).longValue(),
-          String.valueOf(winner.get("granted_by")));
-    }
   }
 
   private static void normalizeLegacyMailDispatchActors(Connection connection) throws SQLException {

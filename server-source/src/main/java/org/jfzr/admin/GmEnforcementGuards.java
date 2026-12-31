@@ -12,7 +12,6 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.Locale;
 import java.util.Set;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
@@ -23,33 +22,6 @@ final class GmEnforcementGuards {
       "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?";
 
   private GmEnforcementGuards() {}
-
-  private static String normalizeAccount(String account) {
-    return account.strip().toLowerCase(Locale.ROOT);
-  }
-
-  private static boolean hasGmRole(Connection connection, String normalizedAccount, String role)
-      throws SQLException {
-    if (!tableExists(connection, "p9_gm_roles")) {
-      return false;
-    }
-    if (scalar(
-            connection,
-            "SELECT COUNT(*) FROM p9_gm_roles WHERE account=? AND role=?",
-            normalizedAccount,
-            role)
-        > 0) {
-      return true;
-    }
-    var candidates = rows(connection, "SELECT account FROM p9_gm_roles WHERE role=?", role);
-    for (var row : candidates) {
-      Object raw = row.get("account");
-      if (raw != null && normalizeAccount(String.valueOf(raw)).equals(normalizedAccount)) {
-        return true;
-      }
-    }
-    return false;
-  }
 
   static boolean isProtectedAccount(Connection connection, String account) throws SQLException {
     String normalized = normalizeAccountKey(account);
@@ -139,12 +111,10 @@ final class GmEnforcementGuards {
       return Set.copyOf(accounts);
     }
     for (var row :
-        rows(
-            connection,
-            "SELECT LOWER(account) AS account FROM p9_gm_roles WHERE role='SUPER_ADMIN'")) {
+        rows(connection, "SELECT account FROM p9_gm_roles WHERE role='SUPER_ADMIN'")) {
       Object acc = row.get("account");
       if (acc != null) {
-        String normalized = String.valueOf(acc).trim().toLowerCase(Locale.ROOT);
+        String normalized = normalizeAccountKey(String.valueOf(acc));
         if (!normalized.isEmpty()) {
           accounts.add(normalized);
         }
@@ -178,10 +148,10 @@ final class GmEnforcementGuards {
   }
 
   private static boolean isProtectedSessionAccount(String account, Set<String> protectedAccounts) {
-    if (account == null || account.isBlank()) {
+    String normalized = normalizeAccountKey(account);
+    if (normalized.isEmpty()) {
       return false;
     }
-    String normalized = account.trim().toLowerCase(Locale.ROOT);
     return "admin".equals(normalized)
         || (protectedAccounts != null && protectedAccounts.contains(normalized));
   }

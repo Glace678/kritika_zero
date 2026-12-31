@@ -6254,6 +6254,7 @@ public final class LiveGmAndBanRegression {
     verifyUnicodeSuperAdminProtectionAndUnban(dir, sessions);
     verifyUnicodeMailQuotaWindow(dir, sessions);
     verifyUnicodeLegacyDataMigration(dir);
+    verifyFullWidthAndUnicodeNocaseMigrationAndSessionGuards(dir);
   }
 
   private static void verifyUnicodeSuperAdminProtectionAndUnban(
@@ -7269,6 +7270,173 @@ public final class LiveGmAndBanRegression {
                       + "AND name='idx_p9_gm_mail_dispatches_actor_sent_exact'")
               == 1L,
           "应创建精确索引 idx_p9_gm_mail_dispatches_actor_sent_exact");
+    }
+  }
+
+  private static EmbeddedChannel channelWithRemoteIp(String ip, int port) {
+    SocketAddress remote = new InetSocketAddress(ip, port);
+    return new EmbeddedChannel() {
+      @Override
+      public SocketAddress remoteAddress() {
+        return remote;
+      }
+    };
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyFullWidthAndUnicodeNocaseMigrationAndSessionGuards(Path dir)
+      throws Exception {
+    Class<?> dataOpsClass = Class.forName("org.jfzr.admin.GmDataOperations");
+    var ensureSchemaMethod =
+        dataOpsClass.getDeclaredMethod("ensureSchema", java.sql.Connection.class);
+    ensureSchemaMethod.setAccessible(true);
+    var normalizeGmMethod = dataOpsClass.getDeclaredMethod("normalizeGmAccount", String.class);
+    normalizeGmMethod.setAccessible(true);
+
+    Class<?> guardsClass = Class.forName("org.jfzr.admin.GmEnforcementGuards");
+    var loadProtectedMethod =
+        guardsClass.getDeclaredMethod(
+            "loadProtectedSuperAdminAccounts", java.sql.Connection.class);
+    loadProtectedMethod.setAccessible(true);
+    var isProtectedMethod =
+        guardsClass.getDeclaredMethod("isProtectedAccount", java.sql.Connection.class, String.class);
+    isProtectedMethod.setAccessible(true);
+    var kickMethod =
+        guardsClass.getDeclaredMethod(
+            "kickNonProtectedIpSessions", SessionManager.class, String.class, Set.class);
+    kickMethod.setAccessible(true);
+
+    ok(
+        "root_gm".equals(normalizeGmMethod.invoke(null, "\u3000Root_GM\u3000")),
+        "GmDataOperations.normalizeGmAccount 应去除全角空白 \\u3000 并小写化");
+    ok(
+        "üsuper".equals(normalizeGmMethod.invoke(null, "\u3000ÜSuper\u3000")),
+        "GmDataOperations.normalizeGmAccount 应规范化非 ASCII 大小写与全角空白");
+
+    Path nocaseDbPath = dir.resolve("unicode-nocase-migration-and-guards.db");
+    try (Database nocaseDb = new Database(nocaseDbPath.toString());
+        var conn = nocaseDb.open()) {
+      // 模拟已带 COLLATE NOCASE 的表但含全角空白与非 ASCII 大小写脏数据（R07 复现口径）
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE p9_gm_roles("
+              + "account TEXT PRIMARY KEY COLLATE NOCASE, "
+              + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+              + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+          "\u3000root_gm\u3000",
+          "SUPER_ADMIN",
+          2000L,
+          "admin");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+          "  Root_Gm  ",
+          "VIEWER",
+          1000L,
+          "admin");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+          "Üsuper",
+          "SUPER_ADMIN",
+          1500L,
+          "admin");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+          "Émerge",
+          "VIEWER",
+          1000L,
+          "admin");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?)",
+          "émerge",
+          "SUPER_ADMIN",
+          2000L,
+          "admin");
+
+      // 迁移前守卫即可通过统一 normalizeAccountKey 识别全角空白与非 ASCII 超管
+      Set<String> protectedBefore = (Set<String>) loadProtectedMethod.invoke(null, conn);
+      ok(
+          protectedBefore.contains("root_gm") && protectedBefore.contains("üsuper"),
+          "loadProtectedSuperAdminAccounts 应规范化 \\u3000root_gm\\u3000 与 Üsuper");
+      ok(
+          Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "\u3000ROOT_GM\u3000"))
+              && Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "ÜSUPER")),
+          "isProtectedAccount 应保护全角空白与非 ASCII 大小写变体超管");
+
+      SessionManager guardSessions = new SessionManager();
+      var fullWidthCh = channelWithRemoteIp("203.0.113.55", 45001);
+      var unicodeCh = channelWithRemoteIp("203.0.113.55", 45002);
+      var normalCh = channelWithRemoteIp("203.0.113.55", 45003);
+      var fullWidthSession = new Session(guardSessions.nextId(), fullWidthCh, Stage.GAME);
+      fullWidthSession.account("\u3000ROOT_GM\u3000");
+      var unicodeSession = new Session(guardSessions.nextId(), unicodeCh, Stage.GAME);
+      unicodeSession.account("ÜSUPER");
+      var normalSession = new Session(guardSessions.nextId(), normalCh, Stage.GAME);
+      normalSession.account("normal_victim");
+      guardSessions.add(fullWidthSession);
+      guardSessions.add(unicodeSession);
+      guardSessions.add(normalSession);
+      try {
+        int kicked =
+            (Integer) kickMethod.invoke(null, guardSessions, "203.0.113.55", protectedBefore);
+        ok(kicked == 1, "同 IP 踢人应仅踢出普通玩家，跳过全角空白与非 ASCII 超管会话");
+        ok(!fullWidthSession.isRevoked(), "含全角空白的 \\u3000ROOT_GM\\u3000 会话必须受保护");
+        ok(!unicodeSession.isRevoked(), "含非 ASCII 大写的 ÜSUPER 会话必须受保护");
+        ok(normalSession.isRevoked(), "同 IP 普通玩家会话应被踢出");
+      } finally {
+        guardSessions.remove(fullWidthSession);
+        guardSessions.remove(unicodeSession);
+        guardSessions.remove(normalSession);
+        fullWidthCh.finishAndReleaseAll();
+        unicodeCh.finishAndReleaseAll();
+        normalCh.finishAndReleaseAll();
+      }
+
+      // 执行迁移并验证幂等性：含 COLLATE NOCASE 的表也必须迁移全角空白与非 ASCII 行
+      ensureSchemaMethod.invoke(null, conn);
+      ensureSchemaMethod.invoke(null, conn);
+
+      var rootRows =
+          AdminSupport.rows(conn, "SELECT account, role FROM p9_gm_roles WHERE account='root_gm'");
+      ok(
+          rootRows.size() == 1
+              && "root_gm".equals(rootRows.getFirst().get("account"))
+              && "SUPER_ADMIN".equals(rootRows.getFirst().get("role")),
+          "\\u3000root_gm\\u3000 必须迁移为 length=7 的 root_gm 并保留最新 SUPER_ADMIN");
+      ok(
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_gm_roles WHERE account='\u3000root_gm\u3000'")
+              == 0L,
+          "迁移后不应残留未规范化的 \\u3000root_gm\\u3000");
+
+      var unicodeRows =
+          AdminSupport.rows(conn, "SELECT account, role FROM p9_gm_roles WHERE account='üsuper'");
+      ok(
+          unicodeRows.size() == 1 && "SUPER_ADMIN".equals(unicodeRows.getFirst().get("role")),
+          "COLLATE NOCASE 表中的 Üsuper 必须迁移为 üsuper");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_roles WHERE account='Üsuper'")
+              == 0L,
+          "迁移后不应残留未规范化的 Üsuper");
+
+      var mergeRows =
+          AdminSupport.rows(conn, "SELECT account, role FROM p9_gm_roles WHERE account='émerge'");
+      ok(
+          mergeRows.size() == 1 && "SUPER_ADMIN".equals(mergeRows.getFirst().get("role")),
+          "非 ASCII 变体 Émerge/émerge 合并后不应主键冲突并保留最新记录");
+
+      Set<String> protectedAfter = (Set<String>) loadProtectedMethod.invoke(null, conn);
+      ok(
+          protectedAfter.contains("root_gm")
+              && protectedAfter.contains("üsuper")
+              && protectedAfter.contains("émerge"),
+          "迁移后 loadProtectedSuperAdminAccounts 应包含全部规范化超管账号");
     }
   }
 
