@@ -414,16 +414,33 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_PLAY_MINI_SLOT_GAME) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("ValidateResult", 1);
+        overrides.put("Result", 1);
+        return true;
+      }
       P12TownConvenienceService.handlePlayMiniSlotGame(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_OPEN_QUIZ_BOX) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("QuizId", "");
+        overrides.put("IsJackpot", Boolean.FALSE);
+        return true;
+      }
       P12TownConvenienceService.handleOpenQuizBox(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_ANSWER_QUIZ) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("QuizId", "");
+        overrides.put("IsJackpot", Boolean.FALSE);
+        return true;
+      }
       P12TownConvenienceService.handleAnswerQuiz(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
