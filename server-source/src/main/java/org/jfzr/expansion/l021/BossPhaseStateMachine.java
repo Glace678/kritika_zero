@@ -6,11 +6,13 @@
 
 package org.jfzr.expansion.l021;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.jfzr.expansion.l021.RoomReconnectSnapshot.BossPhaseView;
 import org.jfzr.expansion.l021.StageDynamicEventPushCodec.RaidPatternBuffEntry;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12ConditionalS2cCodec.BuffDurationEntry;
@@ -131,6 +133,7 @@ public final class BossPhaseStateMachine {
     long invincibleUntilNanos;
     boolean breakActive;
     long toughnessBrokenUntilNanos;
+    long lastStateStartNanos;
 
     boolean isInvincible(long nowNanos) {
       return invincibleActive && (invincibleUntilNanos - nowNanos) > 0L;
@@ -144,6 +147,19 @@ public final class BossPhaseStateMachine {
   private final long defaultRoomInstanceId;
   private final PhaseConfig config;
   private final Map<BossKey, BossState> states = new HashMap<>();
+  private final Map<Long, Integer> lastBossByRoom = new HashMap<>();
+
+  public static long roomKeyFor(String roomInstanceId) {
+    if (roomInstanceId == null || roomInstanceId.isBlank()) {
+      throw new IllegalArgumentException("roomInstanceId must not be null or blank");
+    }
+    long hash = 0xCBF29CE484222325L;
+    for (int i = 0; i < roomInstanceId.length(); i++) {
+      hash ^= roomInstanceId.charAt(i);
+      hash *= 0x100000001B3L;
+    }
+    return hash;
+  }
 
   public BossPhaseStateMachine() {
     this(0L, PhaseConfig.defaults());
@@ -165,6 +181,13 @@ public final class BossPhaseStateMachine {
   }
 
   public synchronized DamageDecision evaluateIncomingDamage(
+      String roomInstanceId, int bossSerial, double currentHp, double maxHp,
+      double incomingDamage, long nowNanos) {
+    return evaluateIncomingDamage(
+        roomKeyFor(roomInstanceId), bossSerial, currentHp, maxHp, incomingDamage, nowNanos);
+  }
+
+  public synchronized DamageDecision evaluateIncomingDamage(
       long roomInstanceId,
       int bossSerial,
       double currentHp,
@@ -172,6 +195,7 @@ public final class BossPhaseStateMachine {
       double incomingDamage,
       long nowNanos) {
     BossState state = stateFor(roomInstanceId, bossSerial);
+    lastBossByRoom.put(roomInstanceId, bossSerial);
     if (state.isInvincible(nowNanos)) {
       return buildInvincibleIgnored(state, currentHp);
     }
@@ -212,6 +236,13 @@ public final class BossPhaseStateMachine {
   }
 
   public synchronized BreakWindowDecision onToughnessBroken(
+      String roomInstanceId, int bossSerial, long durationNanos, long nowNanos) {
+    return onToughnessBroken(
+        roomKeyFor(roomInstanceId), bossSerial, durationNanos, nowNanos,
+        DEFAULT_BREAK_BUFF_SERIAL, DEFAULT_BREAK_BUFF_HASH);
+  }
+
+  public synchronized BreakWindowDecision onToughnessBroken(
       long roomInstanceId,
       int bossSerial,
       long durationNanos,
@@ -220,11 +251,13 @@ public final class BossPhaseStateMachine {
       int buffIdHash) {
     long effectiveDuration = durationNanos > 0L ? durationNanos : DEFAULT_BREAK_WINDOW_NANOS;
     BossState state = stateFor(roomInstanceId, bossSerial);
+    lastBossByRoom.put(roomInstanceId, bossSerial);
     long candidateUntil = nowNanos + effectiveDuration;
     if (!state.breakActive || (candidateUntil - state.toughnessBrokenUntilNanos) > 0L) {
       state.toughnessBrokenUntilNanos = candidateUntil;
     }
     state.breakActive = true;
+    state.lastStateStartNanos = nowNanos;
     float durationSec = effectiveDuration / 1_000_000_000.0F;
     Packet buffDurationFrame =
         StageDynamicEventPushCodec.encodeChangeBuffDuration(
@@ -263,8 +296,49 @@ public final class BossPhaseStateMachine {
         state.isToughnessBroken(nowNanos));
   }
 
+  public synchronized BossPhaseSnapshot snapshot(
+      String roomInstanceId, int bossSerial, long nowNanos) {
+    return snapshot(roomKeyFor(roomInstanceId), bossSerial, nowNanos);
+  }
+
+  public synchronized BossPhaseView snapshotView(String roomInstanceId, long nowNanos) {
+    return snapshotView(roomKeyFor(roomInstanceId), nowNanos);
+  }
+
+  public synchronized BossPhaseView snapshotView(long roomInstanceId, long nowNanos) {
+    Integer bossSerial = lastBossByRoom.get(roomInstanceId);
+    BossState state = bossSerial == null ? null : states.get(new BossKey(roomInstanceId, bossSerial));
+    if (state == null) {
+      return null;
+    }
+    boolean invincible = state.isInvincible(nowNanos);
+    boolean broken = state.isToughnessBroken(nowNanos);
+    int phaseState = invincible ? STAGE_STATE_PHASE_INVINCIBLE : state.currentPhaseIndex;
+    if (!invincible && broken) {
+      phaseState = STAGE_STATE_TOUGHNESS_BROKEN;
+    }
+    long startTimeMs = Math.max(0L, state.lastStateStartNanos / 1_000_000L);
+    return new BossPhaseView(
+        config.stageId(), phaseState, startTimeMs, invincible, broken, triggeredBuffHashes(state));
+  }
+
+  public synchronized void clearRoom(String roomInstanceId) {
+    clearRoom(roomKeyFor(roomInstanceId));
+  }
+
   public synchronized void clearRoom(long roomInstanceId) {
     states.keySet().removeIf(key -> key.roomInstanceId() == roomInstanceId);
+    lastBossByRoom.remove(roomInstanceId);
+  }
+
+  private List<Integer> triggeredBuffHashes(BossState state) {
+    List<Integer> hashes = new ArrayList<>(config.phaseBuffHashes.length);
+    for (int index = 0; index < config.phaseBuffHashes.length; index++) {
+      if ((state.triggeredPhaseMask & (1 << index)) != 0) {
+        hashes.add(config.phaseBuffHashes[index]);
+      }
+    }
+    return List.copyOf(hashes);
   }
 
   private BossState stateFor(long roomInstanceId, int bossSerial) {
@@ -300,6 +374,7 @@ public final class BossPhaseStateMachine {
       long nowNanos) {
     state.invincibleActive = true;
     state.invincibleUntilNanos = nowNanos + config.invincibleDurationNanos;
+    state.lastStateStartNanos = nowNanos;
     state.triggeredPhaseMask |= (1 << phaseIndex);
     int nextPhaseNumber = phaseIndex + 1;
     if (nextPhaseNumber > state.currentPhaseIndex) {
