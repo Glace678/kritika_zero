@@ -19,7 +19,9 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 
 /** Package-private transactional SQL store for L007 betting rounds, tickets, and gold wallet. */
 final class L007BettingStore {
@@ -234,7 +236,8 @@ final class L007BettingStore {
     long nextGold = currentGold - amount;
     String sql =
         "UPDATE game_character SET gold = gold - ?, updated_at = datetime('now')"
-            + " WHERE id = ? AND gold = ? AND gold >= ?";
+            + " WHERE id = ? AND gold = ? AND gold >= ?"
+            + deleteAtFilter(conn);
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, amount);
       ps.setInt(2, characterId);
@@ -260,7 +263,8 @@ final class L007BettingStore {
     long nextGold = currentGold + amount;
     String sql =
         "UPDATE game_character SET gold = gold + ?, updated_at = datetime('now')"
-            + " WHERE id = ? AND gold = ? AND gold <= ?";
+            + " WHERE id = ? AND gold = ? AND gold <= ?"
+            + deleteAtFilter(conn);
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, amount);
       ps.setInt(2, characterId);
@@ -273,17 +277,47 @@ final class L007BettingStore {
     return nextGold;
   }
 
+  static long disbursePayoutOrMailInTx(
+      Connection conn, UnifiedGameLedgerRepository ledger, String poolAccount,
+      int roundId, int characterId, long payout, long poolBalance) throws SQLException {
+    long currentGold = readActiveCharacterGold(conn, characterId);
+    if (payout <= (long) Integer.MAX_VALUE - currentGold) {
+      long nextGold = creditGoldInTx(conn, characterId, payout);
+      ledger.transfer(
+          poolAccount, UnifiedGameLedgerRepository.player(characterId),
+          "GOLD", 0L, payout, poolBalance - payout, nextGold);
+      return nextGold;
+    }
+    long remaining = payout;
+    long currentPool = poolBalance;
+    int part = 0;
+    while (remaining > 0L) {
+      int chunk = (int) Math.min(remaining, Integer.MAX_VALUE);
+      part++;
+      String sourceKey = "l007:gw:payout:" + roundId + ":" + characterId + ":" + part;
+      long mailId = MailService.deliverCurrencyMail(
+          conn, characterId, sourceKey, "竞猜奖金发放", "钱包满额邮件回退发放。", chunk, 0L, 0L, "竞猜系统", "BETTING");
+      if (mailId <= 0L) {
+        throw new BusinessRejectionException("Invalid betting payout mail id");
+      }
+      currentPool = Math.subtractExact(currentPool, chunk);
+      ledger.transfer(poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, currentPool, chunk);
+      remaining -= chunk;
+    }
+    return currentGold;
+  }
+
+  private static String deleteAtFilter(Connection conn) throws SQLException {
+    return TradeModels.columnExists(conn, "game_character", "delete_at") ? " AND delete_at IS NULL" : "";
+  }
+
   static long readActiveCharacterGold(Connection conn, int characterId) throws SQLException {
     if (!TradeModels.tableExists(conn, "game_character")) {
       throw new BusinessRejectionException("Character table missing");
     }
-    boolean hasDeleteAt = TradeModels.columnExists(conn, "game_character", "delete_at");
     String sql =
-        hasDeleteAt
-            ? "SELECT gold FROM game_character WHERE id = ? AND delete_at IS NULL"
-                + " AND typeof(gold) = 'integer' AND gold BETWEEN 0 AND 2147483647"
-            : "SELECT gold FROM game_character WHERE id = ?"
-                + " AND typeof(gold) = 'integer' AND gold BETWEEN 0 AND 2147483647";
+        "SELECT gold FROM game_character WHERE id = ?" + deleteAtFilter(conn)
+            + " AND typeof(gold) = 'integer' AND gold BETWEEN 0 AND 2147483647";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -408,13 +442,7 @@ final class L007BettingStore {
 
   private static BettingRoundRow mapRound(ResultSet rs) throws SQLException {
     return new BettingRoundRow(
-        rs.getInt(1),
-        rs.getString(2),
-        rs.getInt(3),
-        rs.getString(4),
-        rs.getInt(5),
-        rs.getLong(6),
-        rs.getLong(7),
-        rs.getLong(8));
+        rs.getInt(1), rs.getString(2), rs.getInt(3), rs.getString(4),
+        rs.getInt(5), rs.getLong(6), rs.getLong(7), rs.getLong(8));
   }
 }

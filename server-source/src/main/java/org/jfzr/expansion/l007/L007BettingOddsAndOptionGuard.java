@@ -15,8 +15,11 @@ import java.sql.Statement;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -28,7 +31,9 @@ public final class L007BettingOddsAndOptionGuard {
   public static final long U32_MAX_VALUE = 0xFFFFFFFFL;
 
   private static final BigInteger BIG_BPS_SCALE = BigInteger.valueOf(ODDS_BPS_SCALE);
-  private static final ConcurrentHashMap<Integer, Set<Integer>> ROUND_OPTIONS =
+  private static final Map<Database, ConcurrentHashMap<Integer, Set<Integer>>> DB_ROUND_OPTIONS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+  private static final ConcurrentHashMap<Integer, Set<Integer>> STANDALONE_OPTIONS =
       new ConcurrentHashMap<>();
 
   public record DisplayOddsQuote(
@@ -64,7 +69,7 @@ public final class L007BettingOddsAndOptionGuard {
 
   public static Set<Integer> registerRoundOptions(int roundId, Collection<Integer> options) {
     Set<Integer> normalized = validateAndFreezeOptions(roundId, options);
-    ROUND_OPTIONS.put(roundId, normalized);
+    STANDALONE_OPTIONS.put(roundId, normalized);
     return normalized;
   }
 
@@ -80,7 +85,7 @@ public final class L007BettingOddsAndOptionGuard {
           registerRoundOptionsInTx(conn, roundId, normalized);
           return null;
         });
-    ROUND_OPTIONS.put(roundId, normalized);
+    cacheCommittedRoundOptions(stateDao.database(), roundId, normalized);
     return normalized;
   }
 
@@ -103,29 +108,85 @@ public final class L007BettingOddsAndOptionGuard {
       }
       ins.executeBatch();
     }
-    ROUND_OPTIONS.put(roundId, normalized);
     return normalized;
   }
 
+  static void cacheCommittedRoundOptions(Database db, int roundId, Set<Integer> normalized) {
+    if (db == null || roundId <= 0 || normalized == null || normalized.isEmpty()) {
+      return;
+    }
+    synchronized (DB_ROUND_OPTIONS) {
+      DB_ROUND_OPTIONS
+          .computeIfAbsent(db, ignored -> new ConcurrentHashMap<>())
+          .put(roundId, normalized);
+    }
+  }
+
   public static void clearRoundOptions(int roundId) {
-    ROUND_OPTIONS.remove(roundId);
+    STANDALONE_OPTIONS.remove(roundId);
+    synchronized (DB_ROUND_OPTIONS) {
+      for (ConcurrentHashMap<Integer, Set<Integer>> map : DB_ROUND_OPTIONS.values()) {
+        map.remove(roundId);
+      }
+    }
+  }
+
+  public static void clearRoundOptions(Database db, int roundId) {
+    if (db == null) {
+      return;
+    }
+    synchronized (DB_ROUND_OPTIONS) {
+      ConcurrentHashMap<Integer, Set<Integer>> map = DB_ROUND_OPTIONS.get(db);
+      if (map != null) {
+        map.remove(roundId);
+      }
+    }
   }
 
   public static void clearAllInMemoryOptions() {
-    ROUND_OPTIONS.clear();
+    STANDALONE_OPTIONS.clear();
+    synchronized (DB_ROUND_OPTIONS) {
+      DB_ROUND_OPTIONS.clear();
+    }
   }
 
   public static Set<Integer> allowedOptions(int roundId) {
-    Set<Integer> options = ROUND_OPTIONS.get(roundId);
-    return options == null ? Set.of() : options;
+    Set<Integer> standalone = STANDALONE_OPTIONS.get(roundId);
+    if (standalone != null) {
+      return standalone;
+    }
+    synchronized (DB_ROUND_OPTIONS) {
+      if (DB_ROUND_OPTIONS.size() == 1) {
+        Set<Integer> single = DB_ROUND_OPTIONS.values().iterator().next().get(roundId);
+        return single == null ? Set.of() : single;
+      }
+    }
+    return Set.of();
+  }
+
+  public static Set<Integer> allowedOptions(Database db, int roundId) {
+    if (db == null) {
+      return Set.of();
+    }
+    synchronized (DB_ROUND_OPTIONS) {
+      ConcurrentHashMap<Integer, Set<Integer>> map = DB_ROUND_OPTIONS.get(db);
+      Set<Integer> options = map == null ? null : map.get(roundId);
+      return options == null ? Set.of() : options;
+    }
   }
 
   public static boolean isOptionAllowed(int roundId, int optionId) {
     if (roundId <= 0 || optionId <= 0) {
       return false;
     }
-    Set<Integer> allowed = ROUND_OPTIONS.get(roundId);
-    return allowed != null && allowed.contains(optionId);
+    return allowedOptions(roundId).contains(optionId);
+  }
+
+  public static boolean isOptionAllowed(Database db, int roundId, int optionId) {
+    if (db == null || roundId <= 0 || optionId <= 0) {
+      return false;
+    }
+    return allowedOptions(db, roundId).contains(optionId);
   }
 
   public static boolean isOptionAllowed(Connection conn, int roundId, int optionId)
@@ -133,10 +194,20 @@ public final class L007BettingOddsAndOptionGuard {
     if (roundId <= 0 || optionId <= 0) {
       return false;
     }
-    if (conn != null && TradeModels.tableExists(conn, "l007_betting_round_option")) {
-      return queryDbWhitelistContains(conn, roundId, optionId);
+    if (conn == null) {
+      return isOptionAllowed(roundId, optionId);
     }
-    return isOptionAllowed(roundId, optionId);
+    if (!TradeModels.tableExists(conn, "l007_betting_round_option")) {
+      return false;
+    }
+    return queryDbWhitelistContains(conn, roundId, optionId);
+  }
+
+  public static boolean hasRoundWhitelistInTx(Connection conn, int roundId) throws SQLException {
+    if (conn == null || roundId <= 0 || !TradeModels.tableExists(conn, "l007_betting_round_option")) {
+      return false;
+    }
+    return hasDbWhitelistForRound(conn, roundId);
   }
 
   public static int requireAllowedOption(int roundId, int optionId) {
@@ -270,15 +341,9 @@ public final class L007BettingOddsAndOptionGuard {
       ps.setInt(1, roundId);
       ps.setInt(2, optionId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          return true;
-        }
+        return rs.next();
       }
     }
-    if (hasDbWhitelistForRound(conn, roundId)) {
-      return false;
-    }
-    return isOptionAllowed(roundId, optionId);
   }
 
   private static boolean hasDbWhitelistForRound(Connection conn, int roundId) throws SQLException {

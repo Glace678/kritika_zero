@@ -84,24 +84,23 @@ public final class L007BettingConservationEngine {
     int safeFee = Math.max(0, Math.min(L007BettingOddsAndOptionGuard.MAX_FEE_BPS, feeBps));
     L007BettingOddsAndOptionGuard.normalizeMaxOddsBps(maxOddsBps);
     long now = System.currentTimeMillis();
-    stateDao.runAtomic(
-        true,
-        conn -> {
-          L007BettingLedgerStore.ensureSchemaInTx(conn);
-          L007BettingOddsAndOptionGuard.registerRoundOptionsInTx(conn, roundId, allowedOptions);
-          String sql =
-              "INSERT INTO p12_betting_round("
-                  + "round_id, state, winning_option, win_player_name, fee_bps, close_at, updated_at)"
-                  + " VALUES (?, 'OPEN', -1, '', ?, ?, ?)";
-          try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setInt(1, roundId);
-            ps.setInt(2, safeFee);
-            ps.setLong(3, Math.max(0L, closeAtMillis));
-            ps.setLong(4, now);
-            ps.executeUpdate();
-          }
-          return null;
-        });
+    var registered = stateDao.runAtomic(true, conn -> {
+      L007BettingLedgerStore.ensureSchemaInTx(conn);
+      var opts = L007BettingOddsAndOptionGuard.registerRoundOptionsInTx(conn, roundId, allowedOptions);
+      String sql =
+          "INSERT INTO p12_betting_round("
+              + "round_id, state, winning_option, win_player_name, fee_bps, close_at, updated_at)"
+              + " VALUES (?, 'OPEN', -1, '', ?, ?, ?)";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, roundId);
+        ps.setInt(2, safeFee);
+        ps.setLong(3, Math.max(0L, closeAtMillis));
+        ps.setLong(4, now);
+        ps.executeUpdate();
+      }
+      return opts;
+    });
+    L007BettingOddsAndOptionGuard.cacheCommittedRoundOptions(stateDao.database(), roundId, registered);
   }
 
   public static long placeBet(

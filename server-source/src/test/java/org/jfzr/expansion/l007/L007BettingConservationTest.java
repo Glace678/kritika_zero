@@ -37,6 +37,8 @@ public final class L007BettingConservationTest {
     testOddsCapWithoutOverflowAndReserveConservation();
     testVoidRoundAndInvalidTicketFiltering();
     testLegacySystemBettingBypassDetectedByPatrol();
+    testRollbackAndCrossDbWhitelistIsolation();
+    testSoftDeletedCharacterRejected();
     System.out.println("PASS L007BettingConservationTest assertions=" + assertions);
   }
 
@@ -213,18 +215,117 @@ public final class L007BettingConservationTest {
       var bypass = P12StockSaveBridge.claimBettingRewardAtomic(fx.dao, 1);
       check(bypass.applied(), "legacy P12StockSaveBridge.claimBettingRewardAtomic injected unsettled refund");
 
+      // Also inject a historical system:betting bypass journal row and an orphan claimed ticket
+      fx.exec(
+          "INSERT INTO economy_ledger_tx(timestamp_ms, reason_opcode, request_key)"
+              + " VALUES (1700000000000, 43863, 'legacy:system:betting:1')");
+      long legacyTxId = fx.scalar("SELECT MAX(tx_id) FROM economy_ledger_tx");
+      fx.exec(
+          "INSERT INTO economy_double_entry_journal"
+              + "(tx_id, timestamp_ms, source_account, sink_account, asset_type, item_uid,"
+              + " delta_amount, reason_opcode, balance_after, pair_no, side) VALUES "
+              + "(" + legacyTxId + ", 1700000000000, 'system:betting', 'character:2', 'GOLD', 0, -250, 43863, -250, 1, -1),"
+              + "(" + legacyTxId + ", 1700000000000, 'system:betting', 'character:2', 'GOLD', 0, 250, 43863, 1000250, 1, 1)");
+      fx.exec(
+          "INSERT INTO p12_betting_ticket(character_id, round_id, option_id, stake, status, updated_at)"
+              + " VALUES (3, 9999, 1, 300, 'CLAIMED', 1700000000000)");
+
       AuditPatrolReport report = L007BettingAuditPatrol.runPatrol(fx.dao);
-      check(!report.passed(), "audit patrol MUST fail when system:betting bypass occurs");
-      check(report.legacyBypassAlerts().size() >= 1, "legacy bypass alert recorded");
-      check(report.violations() >= 1, "violation count incremented for legacy bypass");
-      var journalAlert =
+      check(!report.passed(), "audit patrol MUST fail when legacy bypasses or orphan tickets occur");
+      check(report.legacyBypassAlerts().size() >= 3, "all bypass and orphan alerts recorded");
+      check(report.violations() >= 3, "violation count incremented for all alerts");
+
+      var ticketKeyAlert =
+          report.legacyBypassAlerts().stream()
+              .filter(a -> a.reason().contains("bet:payout:ticket:"))
+              .findFirst()
+              .orElse(null);
+      check(ticketKeyAlert != null, "alert flags request_key LIKE 'bet:payout:ticket:%'");
+      check(
+          "betting:round:5001".equals(ticketKeyAlert.sourceAccount())
+              && "character:1".equals(ticketKeyAlert.sinkAccount())
+              && ticketKeyAlert.amount() == 500L,
+          "request_key alert captures betting:round source, sink character, and exact 500 gold");
+
+      var legacyAccountAlert =
           report.legacyBypassAlerts().stream()
               .filter(a -> "system:betting".equals(a.sourceAccount()))
               .findFirst()
               .orElse(null);
-      check(journalAlert != null, "alert flags source_account=system:betting");
-      check("character:1".equals(journalAlert.sinkAccount()) && journalAlert.amount() == 500L,
-          "alert captures sink character and exact 500 gold amount");
+      check(legacyAccountAlert != null, "alert flags historical source_account=system:betting");
+      check(
+          "character:2".equals(legacyAccountAlert.sinkAccount())
+              && legacyAccountAlert.amount() == 250L,
+          "historical alert captures sink character:2 and exact 250 gold");
+
+      var orphanAlert =
+          report.legacyBypassAlerts().stream()
+              .filter(a -> a.reason().contains("Orphan") && "character:3".equals(a.sinkAccount()))
+              .findFirst()
+              .orElse(null);
+      check(orphanAlert != null && orphanAlert.amount() == 300L,
+          "LEFT JOIN catches orphan claimed ticket with missing round_id=9999");
+    }
+  }
+
+  private static void testRollbackAndCrossDbWhitelistIsolation() throws Exception {
+    try (TestFixture fx1 = new TestFixture("l007-iso1-");
+        TestFixture fx2 = new TestFixture("l007-iso2-")) {
+      // Rolled-back transaction must NOT pollute option whitelist cache or DB
+      boolean rolledBack = false;
+      try {
+        fx1.dao.runAtomic(
+            true,
+            conn -> {
+              L007BettingOddsAndOptionGuard.registerRoundOptionsInTx(conn, 6001, List.of(1, 2));
+              throw new BusinessRejectionException("FORCE_ROLLBACK");
+            });
+      } catch (BusinessRejectionException expected) {
+        rolledBack = true;
+      }
+      check(rolledBack, "forced rollback triggered");
+      check(!L007BettingOddsAndOptionGuard.isOptionAllowed(fx1.db, 6001, 1),
+          "rolled-back options must not appear in DB cache");
+      try (Connection conn1 = fx1.db.open()) {
+        check(!L007BettingOddsAndOptionGuard.isOptionAllowed(conn1, 6001, 1),
+            "rolled-back options must not appear in SQLite");
+      }
+
+      // Cross-DB isolation: round 6002 registered on fx1 must NOT leak into fx2
+      L007BettingConservationEngine.openRound(
+          fx1.dao, 6002, System.currentTimeMillis() + 60_000L, 0, 1_000_000L, List.of(1, 2));
+      check(L007BettingOddsAndOptionGuard.isOptionAllowed(fx1.db, 6002, 1),
+          "fx1 sees its own committed options");
+      check(!L007BettingOddsAndOptionGuard.isOptionAllowed(fx2.db, 6002, 1),
+          "fx2 DB cache must not see fx1 options");
+      try (Connection conn2 = fx2.db.open()) {
+        check(!L007BettingOddsAndOptionGuard.isOptionAllowed(conn2, 6002, 1),
+            "fx2 SQLite connection must not see fx1 options");
+      }
+    }
+  }
+
+  private static void testSoftDeletedCharacterRejected() throws Exception {
+    try (TestFixture fx = new TestFixture("l007-softdel-")) {
+      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      fx.exec("UPDATE game_character SET delete_at = datetime('now') WHERE id = 4");
+      int roundId = 7001;
+      L007BettingConservationEngine.openRound(
+          fx.dao, roundId, System.currentTimeMillis() + 60_000L, 0, 1_000_000L, List.of(1, 2));
+
+      // Soft-deleted character 4 cannot place bet
+      expectRejection(
+          () -> L007BettingConservationEngine.placeBet(fx.dao, 4, roundId, 1, 500L),
+          "soft-deleted character rejected on placeBet");
+
+      // Active character 1 places bet, wins, then gets soft-deleted before claim -> claim rejected
+      L007BettingConservationEngine.placeBet(fx.dao, 1, roundId, 1, 500L);
+      L007BettingConservationEngine.placeBet(fx.dao, 2, roundId, 2, 500L);
+      L007BettingConservationEngine.settleRound(fx.dao, roundId, 1, "Hero1", 1_000_000L);
+      fx.exec("UPDATE game_character SET delete_at = datetime('now') WHERE id = 1");
+      expectRejection(
+          () -> L007BettingConservationEngine.claimRoundOutcome(fx.dao, roundId, 1),
+          "soft-deleted character rejected on claimRoundOutcome");
     }
   }
 

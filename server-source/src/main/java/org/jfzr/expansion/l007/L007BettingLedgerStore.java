@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.expansion.l007.L007BettingConservationEngine.SettlementSnapshot;
 
 final class L007BettingLedgerStore {
@@ -219,25 +220,46 @@ final class L007BettingLedgerStore {
   }
 
   static long readCharacterGold(Connection conn, int characterId) throws SQLException {
-    String sql = "SELECT gold FROM game_character WHERE id = ?";
+    return readActiveCharacterWallet(conn, characterId)[0];
+  }
+
+  private static long[] readActiveCharacterWallet(Connection conn, int characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "game_character")) {
+      throw new BusinessRejectionException("Character table missing");
+    }
+    boolean hasDeleteAt = TradeModels.columnExists(conn, "game_character", "delete_at");
+    String sql =
+        "SELECT gold, dia FROM game_character WHERE id = ?"
+            + (hasDeleteAt ? " AND delete_at IS NULL" : "")
+            + " AND typeof(gold) = 'integer' AND gold BETWEEN 0 AND 2147483647"
+            + " AND typeof(dia) = 'integer' AND dia BETWEEN 0 AND 2147483647";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
-          throw new BusinessRejectionException("Unknown character: " + characterId);
+          throw new BusinessRejectionException("Active character not found: " + characterId);
         }
-        return rs.getLong(1);
+        return new long[] {rs.getLong(1), rs.getLong(2)};
       }
     }
   }
 
   static long adjustCharacterGold(Connection conn, int characterId, long delta) throws SQLException {
-    long current = readCharacterGold(conn, characterId);
+    long[] wallet = readActiveCharacterWallet(conn, characterId);
+    long current = wallet[0];
+    long dia = wallet[1];
     long next = Math.addExact(current, delta);
     if (next < 0L || next > Integer.MAX_VALUE) {
       throw new BusinessRejectionException("Character gold out of bounds");
     }
-    String sql = "UPDATE game_character SET gold = ? WHERE id = ? AND gold = ?";
+    boolean hasDeleteAt = TradeModels.columnExists(conn, "game_character", "delete_at");
+    boolean hasUpdatedAt = TradeModels.columnExists(conn, "game_character", "updated_at");
+    String sql =
+        "UPDATE game_character SET gold = ?"
+            + (hasUpdatedAt ? ", updated_at = datetime('now')" : "")
+            + " WHERE id = ? AND gold = ? AND typeof(gold) = 'integer'"
+            + (hasDeleteAt ? " AND delete_at IS NULL" : "");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, next);
       ps.setInt(2, characterId);
@@ -246,6 +268,7 @@ final class L007BettingLedgerStore {
         throw new BusinessRejectionException("Concurrent wallet modification");
       }
     }
+    StockIdentity.assertWallet(conn, characterId, next, dia);
     return next;
   }
 

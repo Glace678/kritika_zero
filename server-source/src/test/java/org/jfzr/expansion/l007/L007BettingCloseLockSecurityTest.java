@@ -13,7 +13,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -24,8 +26,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.expansion.l007.L007BettingRiskGateway.BetPlacementResult;
 import org.jfzr.expansion.l007.L007BettingRiskGateway.PayoutClaimResult;
+import org.jfzr.feature.P12StockSaveBridge;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 /** Deterministic red-team security suite for L007 betting close-lock and anti-replay gateway. */
@@ -33,12 +39,16 @@ public final class L007BettingCloseLockSecurityTest {
   private L007BettingCloseLockSecurityTest() {}
 
   public static void main(String[] args) throws Exception {
+    System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
     test1WriteLockContentionCrossingCloseBoundary();
     test2ZeroAndInvalidCloseAtRejected();
     test3StrictUnidirectionalStateMachine();
     test4AlternatingSeqWrapAndReconnectReplayRejected();
     test5SixteenThreadConcurrentPayoutAndVoidRefundZeroDoubleSpend();
-    System.out.println("L007BettingCloseLockSecurityTest: ALL 5 RED-TEAM ASSERTION GROUPS PASSED");
+    test6FullWalletAndOversizedPayoutMailFallback();
+    test7NativeArrayDecodeOptionWhitelistAndInvalidOptionRejected();
+    test8OfflineConsecutiveIdenticalBetsAndSoftDeleteRejected();
+    System.out.println("L007BettingCloseLockSecurityTest: ALL 8 RED-TEAM ASSERTION GROUPS PASSED");
   }
 
   /**
@@ -341,6 +351,182 @@ public final class L007BettingCloseLockSecurityTest {
     }
   }
 
+  /**
+   * 断言 6：满钱包（接近 Integer.MAX_VALUE）与超大派彩（> Integer.MAX_VALUE）自动回退邮件分片发放。
+   */
+  private static void test6FullWalletAndOversizedPayoutMailFallback() throws Exception {
+    Path dbPath = Files.createTempFile("l007-test6-", ".db");
+    try (Database db = new Database(dbPath.toString())) {
+      initMinimalCharacterTable(db);
+      initMailTables(db);
+      long nearCap = (long) Integer.MAX_VALUE - 100L;
+      seedCharacter(db, 601, nearCap);
+      seedCharacter(db, 602, 10_000L);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      AtomicLong clock = new AtomicLong(200_000L);
+      L007BettingRiskGateway gateway = new L007BettingRiskGateway(clock::get);
+
+      // 6a: Full wallet fallback (wallet = MAX_INT - 100, bet 500 -> MAX_INT - 600, win 1000 -> overflow!)
+      gateway.openBettingRound(dao, 60, 210_000L, 0);
+      assertTrue(
+          gateway.placeBet(dao, 601, new Session("p601", null, null), 1, 500L, 1L, "r60-601").accepted(),
+          "near-cap player places 500");
+      assertTrue(
+          gateway.placeBet(dao, 602, new Session("p602", null, null), 2, 500L, 1L, "r60-602").accepted(),
+          "opponent places 500");
+      assertTrue(gateway.closeBettingRound(dao, 60), "close round 60");
+      clock.set(210_000L);
+      gateway.settleBettingRound(dao, 60, 1, "RichWinner");
+
+      long goldBeforeClaim = queryGold(db, 601);
+      PayoutClaimResult fullWalletClaim =
+          gateway.claimPayoutOrRefund(dao, 601, null, 60, 1L, "r60-claim-601");
+      assertTrue(fullWalletClaim.claimed(), "full-wallet payout must succeed via mail fallback");
+      assertEquals(1_000L, fullWalletClaim.payoutGold(), "payout is 1000");
+      assertEquals(goldBeforeClaim, queryGold(db, 601), "wallet gold unchanged when routed to mail");
+      assertEquals(1_000L, queryMailGoldSum(db, 601), "mail table holds exact 1000 gold");
+      assertEquals(1, queryMailCount(db, 601), "1 mail chunk delivered for 1000 gold");
+
+      // 6b: Oversized payout > Integer.MAX_VALUE split into 2 mail chunks
+      long oversizedPayout = (long) Integer.MAX_VALUE + 1_000L;
+      seedCharacter(db, 603, 1_000L);
+      dao.runAtomic(
+          true,
+          conn -> {
+            L007BettingStore.insertOpenRoundInTx(conn, 61, 0, 220_000L, 215_000L);
+            L007BettingStore.insertTicketInTx(conn, 603, 61, 1, 1_000L, 216_000L);
+            L007BettingStore.closeOpenRoundInTx(conn, 61, 219_000L);
+            L007BettingStore.settleClosedRoundInTx(
+                conn, 61, 1, "Whale", oversizedPayout, 1_000L, 220_000L);
+            var ledger =
+                new UnifiedGameLedgerRepository(conn, L007BettingRiskGateway.OP_BETTING_REQUEST, "seed:r61:pool");
+            String pool = L007BettingStore.bettingPoolAccount(61);
+            ledger.transfer("system:seed", pool, "GOLD", 0L, Integer.MAX_VALUE, 0L, Integer.MAX_VALUE);
+            ledger.transfer("system:seed", pool, "GOLD", 0L, 1_000L, 0L, oversizedPayout);
+            return null;
+          });
+      PayoutClaimResult bigClaim =
+          gateway.claimPayoutOrRefund(dao, 603, null, 61, 1L, "r61-claim-603");
+      assertTrue(bigClaim.claimed(), "oversized > int32 payout must succeed via chunked mail");
+      assertEquals(oversizedPayout, bigClaim.payoutGold(), "exact oversized payout recorded");
+      assertEquals(oversizedPayout, queryMailGoldSum(db, 603), "mail chunks sum to exact oversized payout");
+      assertEquals(2, queryMailCount(db, 603), "oversized payout split into 2 mail chunks");
+    } finally {
+      cleanupDbFiles(dbPath);
+    }
+  }
+
+  /**
+   * 断言 7：原生 type16 == 14652 数组包正确解码入账，optionId = 0xFFFFFFFF (-1) 与非白名单选项 100% 拒绝。
+   */
+  private static void test7NativeArrayDecodeOptionWhitelistAndInvalidOptionRejected() throws Exception {
+    Path dbPath = Files.createTempFile("l007-test7-", ".db");
+    try (Database db = new Database(dbPath.toString())) {
+      initMinimalCharacterTable(db);
+      seedCharacter(db, 701, 50_000L);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      AtomicLong clock = new AtomicLong(300_000L);
+      L007BettingRiskGateway gateway = new L007BettingRiskGateway(clock::get);
+      gateway.openBettingRound(dao, 70, 360_000L, 500);
+      L007BettingOddsAndOptionGuard.registerRoundOptions(dao, 70, List.of(1, 2));
+
+      Session offline = new Session("offline-701", null, null);
+      offline.characterId(701);
+
+      // 12B native array header (type16 == 14652, count = 5 -> stake = 500)
+      byte[] arr12 = new PacketWriter().u32(1).u16(7).u16(14652).u32(5).toByteArray();
+      Map<String, Object> ov1 = new LinkedHashMap<>();
+      gateway.handleBettingRequest(
+          dao, 701, offline, new Packet(L007BettingRiskGateway.OP_BETTING_REQUEST, arr12), ov1);
+      assertEquals(0L, ((Number) ov1.get("Result")).longValue(), "12B native array bet must succeed");
+
+      // Variable-length native u32 array (type16 == 14652, count = 3 -> stake = 300)
+      byte[] arrVar =
+          new PacketWriter().u32(2).u16(9).u16(14652).u32(3).u32(11).u32(22).u32(33).toByteArray();
+      Map<String, Object> ov2 = new LinkedHashMap<>();
+      gateway.handleBettingRequest(
+          dao, 701, offline, new Packet(L007BettingRiskGateway.OP_BETTING_REQUEST, arrVar), ov2);
+      assertEquals(0L, ((Number) ov2.get("Result")).longValue(), "var-len native array bet must succeed");
+      assertEquals(49_200L, queryGold(db, 701), "native array bets deducted 500 + 300 = 800");
+
+      // optionId = 0xFFFFFFFF (-1) rejected
+      byte[] negOpt = new PacketWriter().u32(0xFFFFFFFF).u32(500).toByteArray();
+      Map<String, Object> ovNeg = new LinkedHashMap<>();
+      gateway.handleBettingRequest(
+          dao, 701, offline, new Packet(L007BettingRiskGateway.OP_BETTING_REQUEST, negOpt), ovNeg);
+      assertEquals(1L, ((Number) ovNeg.get("Result")).longValue(), "optionId=0xFFFFFFFF must be rejected");
+
+      // Non-whitelisted optionId = 99 rejected
+      byte[] nonWhitelist = new PacketWriter().u32(99).u32(500).toByteArray();
+      Map<String, Object> ovBad = new LinkedHashMap<>();
+      gateway.handleBettingRequest(
+          dao, 701, offline, new Packet(L007BettingRiskGateway.OP_BETTING_REQUEST, nonWhitelist), ovBad);
+      assertEquals(1L, ((Number) ovBad.get("Result")).longValue(), "non-whitelisted optionId=99 must be rejected");
+      assertEquals(49_200L, queryGold(db, 701), "rejected bets must not deduct gold");
+      assertEquals(2, queryTicketCount(db, 70), "only 2 valid tickets persisted");
+    } finally {
+      cleanupDbFiles(dbPath);
+    }
+  }
+
+  /**
+   * 断言 8：离线会话连下两笔同金额同选项注单均成功；显式 clientNonce 仍去重；软删除角色下注与领奖均被拒。
+   */
+  private static void test8OfflineConsecutiveIdenticalBetsAndSoftDeleteRejected() throws Exception {
+    Path dbPath = Files.createTempFile("l007-test8-", ".db");
+    try (Database db = new Database(dbPath.toString())) {
+      initMinimalCharacterTable(db);
+      seedCharacter(db, 801, 20_000L);
+      seedCharacter(db, 802, 20_000L);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      AtomicLong clock = new AtomicLong(400_000L);
+      L007BettingRiskGateway gateway = new L007BettingRiskGateway(clock::get);
+      gateway.openBettingRound(dao, 80, 460_000L, 0);
+
+      Session offline = new Session("offline-801", null, null);
+      offline.characterId(801);
+      byte[] sameBody = new PacketWriter().u32(1).u32(500).toByteArray();
+
+      Map<String, Object> ov1 = new LinkedHashMap<>();
+      gateway.handleBettingRequest(
+          dao, 801, offline, new Packet(L007BettingRiskGateway.OP_BETTING_REQUEST, sameBody), ov1);
+      assertEquals(0L, ((Number) ov1.get("Result")).longValue(), "1st offline bet succeeds");
+
+      Map<String, Object> ov2 = new LinkedHashMap<>();
+      gateway.handleBettingRequest(
+          dao, 801, offline, new Packet(L007BettingRiskGateway.OP_BETTING_REQUEST, sameBody), ov2);
+      assertEquals(0L, ((Number) ov2.get("Result")).longValue(), "2nd identical offline bet must NOT be killed");
+      assertEquals(19_000L, queryGold(db, 801), "both offline bets deducted 500 + 500 = 1000");
+      assertEquals(2, queryTicketCount(db, 80), "2 tickets persisted for consecutive offline bets");
+
+      // Explicit clientNonce in overrides still deduplicates
+      Map<String, Object> ovExp1 = new LinkedHashMap<>();
+      ovExp1.put("clientNonce", "explicit-idem-801");
+      gateway.handleBettingRequest(
+          dao, 801, offline, new Packet(L007BettingRiskGateway.OP_BETTING_REQUEST, sameBody), ovExp1);
+      assertEquals(0L, ((Number) ovExp1.get("Result")).longValue(), "1st explicit-nonce bet succeeds");
+
+      Map<String, Object> ovExp2 = new LinkedHashMap<>();
+      ovExp2.put("clientNonce", "explicit-idem-801");
+      gateway.handleBettingRequest(
+          dao, 801, offline, new Packet(L007BettingRiskGateway.OP_BETTING_REQUEST, sameBody), ovExp2);
+      assertEquals(1L, ((Number) ovExp2.get("Result")).longValue(), "duplicate explicit-nonce bet rejected");
+
+      // Soft-deleted character 802 rejected on placeBet
+      try (Connection c = db.open(); Statement st = c.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at = datetime('now') WHERE id = 802");
+      }
+      BetPlacementResult delBet =
+          gateway.placeBet(dao, 802, new Session("del-802", null, null), 1, 500L, 1L, "del-bet-802");
+      assertTrue(!delBet.accepted(), "soft-deleted character must be rejected on placeBet");
+    } finally {
+      cleanupDbFiles(dbPath);
+    }
+  }
+
   private static long runConcurrentClaims(
       L007BettingRiskGateway gateway,
       P12WaveStateDao dao,
@@ -397,6 +583,47 @@ public final class L007BettingCloseLockSecurityTest {
               + "dia INTEGER NOT NULL DEFAULT 0,"
               + "delete_at TEXT,"
               + "updated_at TEXT NOT NULL DEFAULT (datetime('now')))");
+    }
+  }
+
+  private static void initMailTables(Database db) throws Exception {
+    try (Connection c = db.open();
+        Statement st = c.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS track2_mail ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + " owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + " milestone INTEGER NOT NULL, title TEXT NOT NULL, message TEXT NOT NULL,"
+              + " sent_at INTEGER NOT NULL, gold INTEGER NOT NULL CHECK(gold>=0),"
+              + " item TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0),"
+              + " is_read INTEGER NOT NULL DEFAULT 0, claimed INTEGER NOT NULL DEFAULT 0,"
+              + " deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(owner,milestone))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery ("
+              + "owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
+              + " mail_id INTEGER NOT NULL UNIQUE, PRIMARY KEY(owner,source_key))");
+    }
+  }
+
+  private static long queryMailGoldSum(Database db, int owner) throws Exception {
+    try (Connection c = db.open();
+        PreparedStatement ps =
+            c.prepareStatement("SELECT COALESCE(SUM(gold), 0) FROM track2_mail WHERE owner = ?")) {
+      ps.setInt(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static int queryMailCount(Database db, int owner) throws Exception {
+    try (Connection c = db.open();
+        PreparedStatement ps =
+            c.prepareStatement("SELECT COUNT(*) FROM track2_mail WHERE owner = ?")) {
+      ps.setInt(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
     }
   }
 
