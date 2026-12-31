@@ -51,7 +51,7 @@ def my_products(peer):
 
 def run(args):
     os.environ["JAVA_TOOL_OPTIONS"] = os.environ.get("JAVA_TOOL_OPTIONS", "") + " -Djfzr.p9.endgame=true"
-    with LocalServer(args.jar, args.db, args.resource_root, args.work_dir) as server:
+    with LocalServer(args.jar, args.db, args.resource_root, args.work_dir, register_fixtures=True) as server:
         assert server.query("SELECT count(*) FROM account")[0][0] == 0, (
             "use a static catalog with empty accounts"
         )

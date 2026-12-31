@@ -1,36 +1,43 @@
 {
   "phase": 23,
-  "checkpoint": "CP024",
+  "checkpoint": "CP025",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2026-12-31T17:45:12.324346+00:00",
+  "utc": "2026-12-31T18:04:19.239683+00:00",
   "parents": {
-    "kritika_zero": "36015818456f7d040194f714fb68035eb6d40af0",
-    "kritika123": "9fe4e3b1076ad76417f5a36b9c412c468261a2e1"
+    "kritika_zero": "4cdd63540dc0498f0c0f1cedd70a3523c3644465",
+    "kritika123": "642d5eff9ccfe6b08612588e4e0828fde1d85932"
   },
   "previous_index": {
-    "server_commit": "36015818456f7d040194f714fb68035eb6d40af0",
+    "server_commit": "4cdd63540dc0498f0c0f1cedd70a3523c3644465",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "95443bb4b41b335404c777bf7f7a8f731d8baf1d91d216efab5d70f409bcd89c"
+    "sha256": "1b74411cbc22cfe04e2be64882049e336c6d9af01460fbc93325ef9578c66149"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Incremental receipts only. Prior gates still use their frozen definitions and independent refs. No final acceptance or original game launch.",
+  "scope": "Incremental acceptance evidence. Historical gates retain their frozen denominators; no original third-party client or new main commit. No M01–M24 completion claim.",
   "current": {
-    "M04_M05_M08_M09": {
-      "canonical_jdk_sources": 1886,
-      "canonical_classes": 5669,
-      "character_storage_physical_before": 903,
-      "character_storage_after": {
-        "CharacterDao": 417,
-        "CharacterCreationStore": 186,
-        "CharacterDeletion": 314,
-        "CharacterRestoration": 91
+    "equipment_recovery": {
+      "before": "Both unchanged original suites reject the first ordinary transfer. Two retained physical representations (exact normal merchant sale projection and recovery snapshot) were incorrectly expected to have zero references.",
+      "after": "Validate each complete expected representation and continued global custody checks; return bag, attachments and store ticket in one SQL transaction.",
+      "scenarios": {
+        "original_clis": [
+          4,
+          5
+        ],
+        "deduplicated_clis": [
+          4,
+          5
+        ],
+        "cutover_SQLite_error_rollback_and_normal_retry": 2
       },
-      "frozen_counter_now": {
+      "build": "0f7629dca5fd2f69fcef53f13875b3e3afb5ce1b72cd2720d07a296c4b912a3c"
+    },
+    "M04_M05": {
+      "frozen_counter_before": {
         "main": {
           "files": 1886,
           "sloc": 479012,
@@ -46,220 +53,180 @@
           "ordered_count_list_sha256": "2d07dea36475f1ad14fe77572750565b2a457c016db4d5e8baa4ce8a9a66dc9c"
         }
       },
-      "status": "partial: production SLOC +62 and tests +49 vs CP023 after correcting contracts; oversize production files 143 to 142, not zero. New code and map document invariants."
+      "working_tree_after": {
+        "main": {
+          "files": 1886,
+          "sloc": 479032,
+          "physical_lines": 540585,
+          "over_450_sloc": 142,
+          "ordered_count_list_sha256": "4e5d48f17c08f438716c2b9dd03f8d31816137a30ec1a6838741f13d7270d85e"
+        },
+        "test": {
+          "files": 1429,
+          "sloc": 513870,
+          "physical_lines": 576987,
+          "over_450_sloc": 255,
+          "ordered_count_list_sha256": "edec71f834fe749f78edb62b7bbec3ba1e7f92d2d27c5b44ea0da634e0f47d63"
+        }
+      },
+      "main_SLOC_delta": 20,
+      "test_SLOC_delta": -71,
+      "status": "partial, no finish claim; nine byte-for-byte shared domain fixture methods consolidated, nine business scenarios retained."
     },
-    "M14_role_slot_component": {
-      "rounds": 3,
-      "workload": "32 paid capacity reads + 2 creation attempts + 32 first-free-slot queries per run, independent actual SQLite connections and records. Stock and candidate retain ten slots; slot 9 allowed, 10 refused.",
-      "metadata_prepares": [
-        66,
+    "M18": {
+      "queue_arch": "real PE32 i386/WOW64 (0x14c,0x10b)",
+      "stock_port": "POSIX-only heap meter failed to link on Windows. No valid stock queue speed to compare.",
+      "frames_each_run": [
+        1000,
+        1000,
+        1000
+      ],
+      "rays_per_frame": 2048,
+      "visible_heap_calls": [
+        0,
+        0,
         0
       ],
-      "physical_connects": [
-        98,
-        66
+      "controls_ordinary_aligned_C": [
+        2,
+        2,
+        5
       ],
-      "projected_roster_columns": [
-        23,
-        1
+      "queue_RSS_bytes": [
+        5402624,
+        5001216,
+        5009408
       ],
-      "paid_quantity_2147483648_limit": [
-        8,
-        16
+      "queue_largest_free_bytes": [
+        1916272640,
+        1919746048,
+        1914896384
       ],
-      "broken_migrated_table": [
-        "silent basic eight",
-        "SQL cause surfaced"
-      ],
-      "standalone_unmigrated_projection": "still correctly defaults to eight if optional table absent",
-      "global_status": "not verified"
-    },
-    "role_recovery": {
-      "contrast_failed_assertions": [
-        5,
-        0
-      ],
-      "fixed": "Malformed future-looking dates, differently formatted equality at the deadline, and case-folded blank-active collision. Primary SQLite reason on whole-transaction rollback preserved; repeat cleanup succeeds. No change to legitimate 72h grace period.",
-      "historic_fixture": "Two distinct normal guard assertions then a private stored-time compatibility scenario; no gameplay or login guard bypass."
+      "address_probe_each": "separate Windows x86 probe reserved 256 MiB, committed/touched/read 16 MiB (4096 pages), released",
+      "background_window": "three alternating pairs: old launcher remained BelowNormal after its minimized window was destroyed; repaired port returns to hot loading AboveNormal, initial loading and physically minimized BelowNormal still correct",
+      "policy": "3 complete genuine C# process runs, 60/60 authored hardware cases and 17 temperature inputs; original shorthand labels (missing manufacturer) were a rejected input comparison, 21/60 mismatches, not canonical",
+      "scope": "Native authored queue/own-process addressing, loading foreground branch, genuinely minimized background and thermal policy. Not foreground gameplay FPS, watts, or physical mobile hardware; no fabricated null-to-zero in unmetered mode."
     },
     "M12": {
-      "cp021_default_vs_opt_in_trained_CDS_idle": {
-        "idle_rss_300_330_MiB": {
-          "stock": 168.01171875,
-          "candidate": 139.78515625
+      "progress": "One of three ten-session pairs finished; the other two are still outstanding at the checkpoint. A-prime versus CP022 image, not CP025.",
+      "first_pair": [
+        {
+          "pair": 1,
+          "side": "baseline",
+          "natural_steady_rss_MiB": 192.171875,
+          "natural_steady_private_MiB": 169.88671875,
+          "verified_clock_rounds": 33,
+          "post_collection_live_object_KiB_per_min": -130.40994727626023,
+          "same_ten_connections_still_open": true,
+          "stop_rc": 0,
+          "closed_utc": "2026-12-31T17:50:12.882442+00:00",
+          "persisted_roles_and_owners": [
+            10,
+            10
+          ]
         },
-        "idle_private_300_330_MiB": {
-          "stock": 149.94921875,
-          "candidate": 147.35546875
+        {
+          "pair": 1,
+          "side": "candidate",
+          "natural_steady_rss_MiB": 109.53515625,
+          "natural_steady_private_MiB": 169.83203125,
+          "verified_clock_rounds": 33,
+          "post_collection_live_object_KiB_per_min": -128.8229848054139,
+          "same_ten_connections_still_open": true,
+          "stop_rc": 0,
+          "closed_utc": "2026-12-31T18:01:10.015491+00:00",
+          "persisted_roles_and_owners": [
+            10,
+            10
+          ]
         }
-      },
-      "n_per_side": 3,
-      "seconds_per_run": 331,
-      "previous_loaded_Aprime_331s_rss_MiB": 187.4609375,
-      "prior_retention": "No old-gen result: non-generational ZGC jstat FGC is dash. Normal process and all ten roles were closed cleanly.",
-      "replacement_run": {
-        "refs": {
-          "baseline": "c76e293b + single previously attested XML Stage prerequisite A-prime; not pristine main",
-          "candidate": "CP022 96b67d21a6566820b9ee3e04f161707897f53509; default startup, no opt-in CDS"
-        },
-        "state": "three paired ten-session normal workloads in progress",
-        "state_utc": "2026-12-31T17:39:09.159457+00:00",
-        "error": null,
-        "done": null,
-        "runs": [
-          {
-            "pair": 1,
-            "side": "baseline",
-            "ten_selected_at": "2026-12-31T17:39:40.284939+00:00",
-            "verified_clock_rounds": 13,
-            "natural_steady_rss_MiB": 192.171875,
-            "post_collection_live_object_KiB_per_min": null
-          }
-        ],
-        "snapshot_utc": "2026-12-31T17:45:12.315800+00:00"
-      },
-      "status": "partial; no accepted 10-session three-pair median or unlimited leak claim"
-    },
-    "M17": {
-      "full": {
-        "scope": "Full 4,653 physical XML; independently persisted complete row identity including source/output hashes and all strict reasons, compared with prior fresh CP017 census. No complete overlay published when any item fails. Elapsed full batch is not a same-machine paired NTFS speed claim.",
-        "same_paths": true,
-        "exact_per_file_rows": 4653,
-        "different_row_paths": [],
-        "counts": {
-          "keep_plain_xml": 6,
-          "persisted_readback": 4125,
-          "failed": 522
-        },
-        "same_consumed_tree": true,
-        "old_complete": false,
-        "new_complete": false,
-        "source_bytes": 2186356632,
-        "positive_binary_bytes": 586726280,
-        "manifest_SHA": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
-        "elapsed_s": 256.893924
-      },
-      "compiler_phase_heap_medians": {
-        "Item/Equipment_Coredis.xml": [
-          37384037,
-          35957711,
-          -3.815
-        ],
-        "Projectile/PetProjectile.xml": [
-          33707694,
-          30751458,
-          -8.77
-        ],
-        "Item/ItemExchangeInfo.xml": [
-          25745227,
-          20481695,
-          -20.445
-        ]
-      },
-      "three_file_end_to_end_peak_Python_heap_B": {
-        "stock": 56308245,
-        "candidate": 56401681
-      },
-      "three_file_end_to_end_seconds": {
-        "stock": 2.450974400002451,
-        "candidate": 2.3933637000009185
-      },
-      "mixed25": {
-        "stock": {
-          "seconds": 1.224388,
-          "sampled_peak_group_private_B": 73023488,
-          "sampled_peak_group_working_set_B": 93007872
-        },
-        "candidate": {
-          "seconds": 1.255169,
-          "sampled_peak_group_private_B": 70533120,
-          "sampled_peak_group_working_set_B": 91729920
-        }
-      },
-      "scope": "21 successes+3 strict rejects+1 plaintext controls match in six ordinary CLI runs. Three larger files avoid full payload copies; compiler-phase peak falls 3.8/8.8/20.4%, whole verify+compile Python traced peak does not improve. Mixed 25 wall +2.5%; sampled process-group private -3.4%. No NTFS loading improvement claimed. Full strict output still withheld."
-    },
-    "M23": {
-      "owned_final_jar_sha": "05f66cd640dd1f04ed901b4f1e56c64f0c3a43f3904016f5bc338d244e60f91b",
-      "registered_selected_roles": 10,
-      "fresh_server_clock_twice_all": true,
-      "persisted_accounts_roles": [
-        10,
-        10
       ],
-      "clean_shutdown": true,
-      "status": "partial; no seven-domain or 3D claim"
+      "old_generation": null
     },
-    "M24": "CP024 bundle, normal SSH ref and unchanged main recorded in external paired receipt after commit."
+    "W23_real_journey": {
+      "fresh_owner_registration": "Official localhost /register, /login, /ticket then normal three gameplay service ports; explicit/supplied-credential path unchanged.",
+      "positive_final_jar": "Two different fresh accounts created roles, selected and reconnected to the same opening level/SQLite owner through normal entry. Private secret removed and child stopped normally.",
+      "next_obstacle": {
+        "official_registration_and_ticket": true,
+        "authored_tutorial": "Ep01Stage01",
+        "spawn_count": 8,
+        "authoritative_hostile_troll_count": 6,
+        "combat_first_report": 1,
+        "authoritative_hp_events_from_report": 0,
+        "stopped_at": "normal hit did not reduce HP",
+        "complete": false,
+        "sha256": "9c277daeeb57873f59825eb0cb3c8e4c8a22fc9b3138ca5c1440807d08bde5ca"
+      },
+      "status": "partial, neither main town nor full dungeon chain nor settlement has passed."
+    },
+    "M23": "feature code in progress, CP025 refs/bundles recorded by the subsequent immutable paired receipt",
+    "M24": "not completed; keep original honest red/unknown gates."
   },
   "raw_artifact_root": "D:/KritikaWork/p23-validation",
   "receipts": {
-    "cp024-published-build/results.json": {
-      "sha256": "0a1a2113d4db28a6f972b916102f8751b699b3562b8a75fe847cb217b5cf83a0",
-      "bytes": 4461
+    "cp025-merchant-salvage/pairs.json": {
+      "sha256": "02b4f07cb9fa465590cb14d9be28c9f7ee6952ce83f6c7830f97078d8ddcc747",
+      "bytes": 2908
     },
-    "cp024-published-build/purge-contrast.json": {
-      "sha256": "d1f8b5eb5ee9a98de0d12b29b8639f9bdbedc5803a2c5cec9c988d35a9954b10",
-      "bytes": 577
+    "cp025-merchant-salvage/production-pairs.json": {
+      "sha256": "35b74837c4a43cb12f365c41a5dc246d5d2688a46dfe3999b1830c357b9c037e",
+      "bytes": 1661
     },
-    "cp024-published-build/native-build.json": {
-      "sha256": "5143731840c3b417ca83934bed5774d6145fa67a82535d5d42aaa0409d79a30e",
-      "bytes": 497
+    "cp025-merchant-salvage/cutover-results.json": {
+      "sha256": "e08e05a53fb4e2f34fc9dc7b0ad22e8a2eb186fc4ee8c619a7ffb77b281b016e",
+      "bytes": 3052
     },
-    "cp024-slot-final/trace/counts.json": {
-      "sha256": "a13681d2628428242ff4a51c2eef1b2edfce8a738db151ead52919b3a5da33cd",
-      "bytes": 1522
+    "cp025-published-build/build-receipt.json": {
+      "sha256": "6e5b19c253814d8acee14972df181813a98485483674f84b7641ebcea6ce63d9",
+      "bytes": 526
     },
-    "cp024-owned-sloc/current.json": {
-      "sha256": "23a1ab413f59611d5ba0d76e654bfb73eb590fe81e45cc3147d076b7550d353f",
+    "cp025-gameplay-journey/journey-result.json": {
+      "sha256": "9439ebeba237721d62604d031179845b714cb3fd91f7801f858b49966a0c8919",
+      "bytes": 1124
+    },
+    "cp025-gameplay-journey/lobby-result.json": {
+      "sha256": "3a7266f3075bee37eb8f3f4cf74f46af39abea15537a0f67e8c3b48ee67fd4b7",
+      "bytes": 1091
+    },
+    "cp025-job-queue-pe32/stock-build.log": {
+      "sha256": "0b976e9742510c99984ffd9f90fe45ecc0b192b7728f11e535e1c0c495dbfd12",
+      "bytes": 758
+    },
+    "cp025-job-queue-pe32/registered-result.json": {
+      "sha256": "80ca72fbd93fb39a5094ec7da23750bbb68c4e113460ff01c457a47228347342",
+      "bytes": 14128
+    },
+    "cp025-job-queue-pe32/normal-make/entrypoint.json": {
+      "sha256": "fa868f4a8cb78d8fc9f0f1d6ec823f5a94288193e970ba966d3939aa803a1dc2",
+      "bytes": 947
+    },
+    "cp025-pacing/alternating-native.json": {
+      "sha256": "ff78ca3acb64795da229b670281614425872b43aaa39117d7b781398002fd66f",
+      "bytes": 2831
+    },
+    "cp025-pacing/thermal-policy.json": {
+      "sha256": "c30a6a570ce3f6dc6b8fbaad20f48697316efdd47c0536587c54221dcb1d2c10",
+      "bytes": 752
+    },
+    "cp025-pacing/canonical-thermal.json": {
+      "sha256": "2aec461b6fd4b29b6faaadfe200ed6d1ad9a308ce59eff0ea06a0a7e8a66c823",
+      "bytes": 633
+    },
+    "cp025-pacing/retained-contract.json": {
+      "sha256": "6403f3704f08063b4f1f572eed8c440be7dab59291ca4fcb28baf672491ccb58",
+      "bytes": 742
+    },
+    "cp025-owned-sloc/current.json": {
+      "sha256": "bdbee46a2146373e5f4a8b3f6b8e6a8437580b5e749b8e3c47b7505472a30dee",
       "bytes": 863
     },
-    "cp024-published-full-tcp/result.json": {
-      "sha256": "71eb804c45597034c95564d688046ee68682c42f1f288d05a84d41114312bd02",
-      "bytes": 3045
+    "cp024-owned-sloc/after-immutable.json": {
+      "sha256": "c8fc772ac562f5f282af88857e0f4e03bed10dbb90cd927a87d697e4236d19e4",
+      "bytes": 767
     },
-    "cp022-cds-idle-rss/run.json": {
-      "sha256": "1e92b9d4f38c1d836fd75159586e81f52dfa5c510392289a0ed24961e26b0757",
-      "bytes": 437741
-    },
-    "cp023-ten-session-rss-retry/run.json": {
-      "sha256": "e8ae6fcb6804a8c013becab601a53b65ad896888f7dd85efde4611cb4f552898",
-      "bytes": 63244
-    },
-    "cp024-published-build/loaded-snapshot.json": {
-      "sha256": "b288f34d346bcacf137fb863000b859d4730dfab326a77b102be3eda5d79a599",
-      "bytes": 716
-    },
-    "cp024-sbf4-progressive-index/selected-summary.json": {
-      "sha256": "648b3b9bf81ddc110899f13da16e6980bc2df3252f6c5db70caf4149c22a0338",
-      "bytes": 1236
-    },
-    "cp024-sbf4-progressive-index/run.json": {
-      "sha256": "c174dc8bdfdd08d8927f97d39ce70a96a316d66c855fbad73b141f6607641518",
-      "bytes": 7065
-    },
-    "cp024-sbf4-progressive-index/single-runs.json": {
-      "sha256": "a544f063dbfe8d4796184229dbb25077b0cfb638809868c4c2c936ba5382531c",
-      "bytes": 13761
-    },
-    "cp024-sbf4-progressive-index/compile-phase.json": {
-      "sha256": "af8994c76017407360f3796eab7b3bb182297c5c3db0099581a668579bf6639d",
-      "bytes": 4517
-    },
-    "cp024-sbf4-all-real/full-parity.json": {
-      "sha256": "c591503c90955580f299377da2735b4605c46b1672e7c2bba953027f37b15347",
-      "bytes": 753
-    },
-    "cp024-sbf4-all-real/run.json": {
-      "sha256": "4a405432d3e79dba527b2426ffcc1e4782e67030fdf2835b958a4e73d63aee5b",
-      "bytes": 2080
-    },
-    "cp024-sbf4-all-real/file-receipt.json": {
-      "sha256": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add",
-      "bytes": 1916764
-    },
-    "cp024-sbf4-all-real/suites.json": {
-      "sha256": "2ca47ffec4b3a9b513dd92aa9ec9fd14d5cf9fa5f464b83f74594b4c7905489b",
-      "bytes": 1103
+    "cp025-ten-session-snapshot/first-pair.json": {
+      "sha256": "cfcb851c946ad2a6564afa457e14928f9400812ee2ab443645942110da4c522e",
+      "bytes": 1235
     }
   }
 }

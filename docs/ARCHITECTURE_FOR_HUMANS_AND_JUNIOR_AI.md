@@ -14,6 +14,7 @@
 | 创角名、外观表单和可读回执 | [角色事务入口](../server-source/src/main/java/org/jfzr/handler/CharacterLifecycle.java) → [创角输入规则](../server-source/src/main/java/org/jfzr/handler/CharacterCreationInput.java)；[自有 TCP 客户端](../server-source/tools/local_qa.py) | 正常凭据注册后选择自己的角色；数据库已有同名角色不等同于本次创角成功。 |
 | 角色槽位、删除冷静期与恢复 | [角色 DAO](../server-source/src/main/java/org/jfzr/data/dao/CharacterDao.java) → [槽位与落盘](../server-source/src/main/java/org/jfzr/data/dao/CharacterCreationStore.java)、[软删与到期清理](../server-source/src/main/java/org/jfzr/data/dao/CharacterDeletion.java)、[恢复](../server-source/src/main/java/org/jfzr/data/dao/CharacterRestoration.java) | 截止时刻本身不能恢复；按 ID 和按名同一规则。已购槽位来自实际权益，不因数据库读错而冒充免费档。 |
 | 师徒申请、解除、通关加分 | [对外入口](../server-source/src/main/java/org/jfzr/feature/P12FriendMentorService.java) → [请求分发](../server-source/src/main/java/org/jfzr/feature/MentorRequests.java)、[登记与申请](../server-source/src/main/java/org/jfzr/feature/MentorApplications.java)、[解除](../server-source/src/main/java/org/jfzr/feature/MentorBreaks.java)、[通关回执](../server-source/src/main/java/org/jfzr/feature/MentorPartyProgress.java) | 首次表结构成功提交后才复用。每名师徒每次通关的积分与回执同进同退；重复通知不能再发。 |
+| 商店赎回 / 分解找回 | `MerchantRecoveryVault`、`SalvageVaultSnapshot` → `StockIdentity`；共同夹具 `GearRecoveryFixture` | 售出可能同时有一个合法商店窗口投影和一个保险箱快照。还原背包后，在同一事务移除快照，再校验背包唯一身份；失败须整笔回滚。 |
 
 ## 怎么验证
 

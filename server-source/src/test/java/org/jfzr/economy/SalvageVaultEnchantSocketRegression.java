@@ -6,12 +6,13 @@
 
 package org.jfzr.economy;
 
+import static org.jfzr.economy.GearRecoveryFixture.*;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Properties;
@@ -20,13 +21,10 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentMigration;
 import org.jfzr.data.dao.EquipmentDao;
-import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.InventoryItemBusiness;
-import org.jfzr.protocol.NativeItemCodec;
 
 public final class SalvageVaultEnchantSocketRegression {
   private static final long OWNER = 1L;
-  private static final String GEAR = "EQ_BlueSpring_75_01_Sword_00";
   private static final String SHARD = "material_Lapisium_Shard";
   private static final String STONE = "Event_Bind_EnhanceStone";
   private static final long START_GOLD = 500_000L;
@@ -76,6 +74,7 @@ public final class SalvageVaultEnchantSocketRegression {
 
       var vault = new SalvageRecoveryVault(db);
       long ticket = vault.offers(OWNER).getFirst().ticket();
+      requireRestoreRollback(db, targetId, () -> vault.restore(OWNER, ticket));
       var recovered = vault.restore(OWNER, ticket);
       require(recovered.item().id() == targetId, "restored row id mismatch");
       require(Arrays.equals(wireBefore, encodeGearAt(db, 0, 5)), "wire bytes changed after restore");
@@ -313,26 +312,6 @@ public final class SalvageVaultEnchantSocketRegression {
     }
   }
 
-  private static void seedEnchantsAndSocket(Database db, long targetId, long siblingId) throws SQLException {
-    exec(db, """
-        INSERT INTO character_item_enchants(
-          character_id,inventory_id,slot_index,enchant_id,scroll_item_id,grade,stat_key,
-          increase_type,stat_value,relative_rate,market_product_id,applied_at)
-        VALUES
-          (1,%d,0,'ENC_ATK_01','Scroll_Atk_01','RARE','AttackPower','PLUS',42.5,0.0,0,1700000001),
-          (1,%d,1,'ENC_CRIT_02','Scroll_Crit_02','LEGENDARY','Critical','RATE',0.0,3.25,77,1700000002),
-          (1,%d,0,'ENC_SIB_01','Scroll_Atk_01','RARE','AttackPower','PLUS',10.0,0.0,0,1700000003)
-        """.formatted(targetId, targetId, siblingId));
-    exec(db, """
-        INSERT INTO p12_item_jewel_sockets(
-          character_id,item_row_id,socket_count,primary_socket_shape_id,
-          secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at)
-        VALUES
-          (1,%d,2,'SHAPE_RED','SHAPE_BLUE','','',1700000100),
-          (1,%d,1,'SHAPE_GREEN','','','',1700000101)
-        """.formatted(targetId, siblingId));
-  }
-
   private static void seedAllP12Extensions(Database db, long itemId) throws SQLException {
     exec(db, "INSERT INTO p12_item_star_engrave VALUES(1,%d,4,1700000200)".formatted(itemId));
     exec(db, "INSERT INTO p12_item_star_engrave_pieces VALUES(1,%d,0,1,3,1700000201)".formatted(itemId));
@@ -340,94 +319,4 @@ public final class SalvageVaultEnchantSocketRegression {
     exec(db, "INSERT INTO p12_dice_reforge_state VALUES(1,%d,0,'DICE_OPT_1',2,1700000203)".formatted(itemId));
   }
 
-  private static List<String> readEnchants(Database db, long inventoryId) throws SQLException {
-    var rows = new ArrayList<String>();
-    try (Connection conn = db.open();
-        var ps = conn.prepareStatement("""
-            SELECT slot_index,enchant_id,scroll_item_id,grade,stat_key,increase_type,
-              stat_value,relative_rate,market_product_id,applied_at
-            FROM character_item_enchants WHERE character_id=1 AND inventory_id=? ORDER BY slot_index
-            """)) {
-      ps.setLong(1, inventoryId);
-      try (var rs = ps.executeQuery()) {
-        while (rs.next()) {
-          rows.add(rs.getInt(1) + "|" + rs.getString(2) + "|" + rs.getString(3) + "|"
-              + rs.getString(4) + "|" + rs.getString(5) + "|" + rs.getString(6) + "|"
-              + rs.getDouble(7) + "|" + rs.getDouble(8) + "|" + rs.getLong(9) + "|" + rs.getLong(10));
-        }
-      }
-    }
-    return rows;
-  }
-
-  private static String readSocket(Database db, long itemRowId) throws SQLException {
-    try (Connection conn = db.open();
-        var ps = conn.prepareStatement("""
-            SELECT socket_count,primary_socket_shape_id,secondary_socket_shape_id,
-              primary_jewel_id,secondary_jewel_id,updated_at
-            FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=?
-            """)) {
-      ps.setLong(1, itemRowId);
-      try (var rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return "";
-        }
-        return rs.getInt(1) + "|" + rs.getString(2) + "|" + rs.getString(3) + "|"
-            + rs.getString(4) + "|" + rs.getString(5) + "|" + rs.getLong(6);
-      }
-    }
-  }
-
-  private static byte[] encodeGearAt(Database db, int tab, int slot) throws Exception {
-    try (Connection conn = db.open();
-        var ps = conn.prepareStatement(
-            "SELECT id,item_row_id,option_choice FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=?")) {
-      ps.setInt(1, tab);
-      ps.setInt(2, slot);
-      try (var rs = ps.executeQuery()) {
-        require(rs.next(), "missing gear at tab=" + tab + " slot=" + slot);
-        var row = new FeatureDb.InvRow(rs.getLong(1), slot, tab, rs.getLong(2), GEAR, 1, false, rs.getString(3));
-        return NativeItemCodec.encode(InventoryItemBusiness.inventory(conn, row, 1));
-      }
-    }
-  }
-
-  private static long itemIdAt(Database db, int tab, int slot) throws SQLException {
-    return scalar(db,
-        "SELECT id FROM character_inventory WHERE character_id=1 AND tab=? AND slot_index=?", tab, slot);
-  }
-
-  private static void exec(Database db, String sql) throws SQLException {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
-  private static long scalar(Database db, String sql, Object... args) throws SQLException {
-    try (Connection conn = db.open()) {
-      return SalvageVaultSnapshot.count(conn, sql, args);
-    }
-  }
-
-  @FunctionalInterface
-  private interface ThrowingRun {
-    void run() throws Exception;
-  }
-
-  private static void expectRejected(ThrowingRun action, String expectedSubstring) throws Exception {
-    try {
-      action.run();
-    } catch (IllegalArgumentException expected) {
-      require(expected.getMessage() != null && expected.getMessage().contains(expectedSubstring),
-          "unexpected rejection message: " + expected.getMessage());
-      return;
-    }
-    throw new AssertionError("expected IllegalArgumentException containing: " + expectedSubstring);
-  }
-
-  private static void require(boolean ok, String message) {
-    if (!ok) {
-      throw new AssertionError(message);
-    }
-  }
 }

@@ -23,13 +23,15 @@ public final class DisassemblyJournal {
 
   private final Connection connection;
   private final long owner;
+  private final boolean recoverable;
   private final UnifiedGameLedgerRepository ledger;
   private final List<Removed> removed = new ArrayList<>();
   private final Map<String, Long> held = new HashMap<>();
 
-  public DisassemblyJournal(Connection connection, long owner) throws SQLException {
+  public DisassemblyJournal(Connection connection, long owner, boolean recoverable) throws SQLException {
     this.connection = connection;
     this.owner = owner;
+    this.recoverable = recoverable;
     this.ledger = new UnifiedGameLedgerRepository(connection, 0x6F6B, null);
   }
 
@@ -55,7 +57,11 @@ public final class DisassemblyJournal {
     }
     ledger.consume(owner, "salvage", "GOLD", 0, fee, wallet);
     for (var input : removed) {
-      StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0);
+      if (recoverable) {
+        StockIdentity.assertRecovery(connection, owner, input.uid(), input.key(), 1);
+      } else {
+        StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0);
+      }
       ledger.consume(owner, "salvage", item(input.key()), input.uid(), 1, 0);
     }
     var totals = new HashMap<String, Integer>();

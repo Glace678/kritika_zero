@@ -91,6 +91,20 @@ public final class StockIdentity {
     return existing;
   }
 
+  /** A recovery ticket is live custody. A verified merchant window also has one sale projection. */
+  public static void assertRecovery(
+      Connection connection, long owner, long uid, String item, int physicalReferences) throws SQLException {
+    long matches = scalar(connection, """
+        SELECT count(*) FROM p14_salvage_recovery
+        WHERE character_id=? AND uid=? AND item_id=? AND stack_count=1
+          AND ((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))=?
+        """, owner, uid, item, uid);
+    if (matches != 1) {
+      throw new BusinessRejectionException("Recovery record does not match the owned item");
+    }
+    verify(connection, uid, physicalReferences);
+  }
+
   public static void assertStack(
       Connection connection, long owner, long uid, String item, int remaining) throws SQLException {
     int expected = remaining > 0 ? 1 : 0;

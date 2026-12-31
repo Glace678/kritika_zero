@@ -105,7 +105,7 @@ public final class DisassembleService {
 
     DisassemblyJournal journal = null;
     if (UnifiedGameLedgerRepository.enabled()) {
-      journal = new DisassemblyJournal(connection, owner);
+      journal = new DisassemblyJournal(connection, owner, vault);
       for (var input : inputs) {
         journal.capture(input.id(), input.definition());
       }

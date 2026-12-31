@@ -95,7 +95,8 @@ public final class MerchantRecoveryVault {
         || Math.addExact(EconomyTransaction.wallet(connection, sale.owner()), sale.price()) != wallet) {
       throw new SQLException("Merchant recovery sale projection or balance diverged");
     }
-    StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0);
+    // The exact sale projection above and its full recovery snapshot are the only two references.
+    StockIdentity.assertRecovery(connection, sale.owner(), saved.uid(), saved.item().itemId(), 2);
     cleanupSoldCompanionRows(connection, sale.owner(), saved.item().id());
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
         INSERT INTO p14_merchant_recovery(ticket,legacy_sale,vendor,price) VALUES(?,?,?,?)
@@ -250,8 +251,6 @@ public final class MerchantRecoveryVault {
     var ledger = new UnifiedGameLedgerRepository(connection, REBUY, key);
     ledger.consume(owner, ACCOUNT, "GOLD", 0, entry.price(), wallet);
     ledger.grant(owner, ACCOUNT, itemAsset, item.uid(), 1, 1);
-    SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
-        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", entry.ticket(), owner));
     return new BuyBackService.Restored(item.item().id(), item.item().tab(), item.item().slot(), wallet);
   }
 

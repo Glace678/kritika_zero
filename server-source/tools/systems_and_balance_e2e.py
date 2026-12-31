@@ -159,7 +159,7 @@ def main():
         parser.add_argument("--" + k, required=True)
     options = parser.parse_args()
     report = {"matching_actual_client_formulas": verify(Path(options.jar).resolve(), options.client_overlay)}
-    with LocalServer(options.jar, options.db, options.resource_root, options.work_dir) as local_server:
+    with LocalServer(options.jar, options.db, options.resource_root, options.work_dir, register_fixtures=True) as local_server:
         active_role = Runner(local_server, 12)
 
         def wallet():

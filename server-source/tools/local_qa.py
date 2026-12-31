@@ -1,8 +1,12 @@
 """Local-only QA harness. Clones the supplied DB; never opens a game host off loopback."""
 
 from __future__ import annotations
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import urlencode
+import json
+import secrets
 import os, socket, sqlite3, struct, subprocess, time, uuid, zipfile
 from gameplay_e2e import (
     ROOT,
@@ -19,13 +23,14 @@ from gameplay_e2e import (
 
 
 class LocalServer:
-    def __init__(self, jar, db, resource_root, work, *, clone=True, credentials=()):
+    def __init__(self, jar, db, resource_root, work, *, clone=True, credentials=(), register_fixtures=False):
         self.jar, self.seed, self.root, self.work = (
             Path(jar).resolve(),
             Path(db).resolve(),
             resolve_resource_root(resource_root),
             Path(work).resolve(),
         )
+        self.register_fixtures = register_fixtures
         self.credentials = dict(credentials)
         self.clone = clone
         self.db = self.work / "test-only.db"
@@ -36,8 +41,14 @@ class LocalServer:
     def __enter__(self):
         self.prepare_workspace()
         config_path = self.configure_loopback()
-        self.start_jvm(config_path)
-        return self.await_ready()
+        with ExitStack() as startup:
+            launcher_options = self.prepare_launcher(startup) if self.register_fixtures else []
+            output = startup.enter_context((self.logs / "console.log").open("wb"))
+            self.start_jvm(config_path, launcher_options, output)
+            startup.callback(self.stop_jvm)
+            self.await_ready()
+            self.cleanup = startup.pop_all()
+        return self
 
     def prepare_workspace(self):
         if not self.jar.is_file() or not self.seed.is_file():
@@ -57,10 +68,12 @@ class LocalServer:
 
     def configure_loopback(self):
         with ExitStack() as ports:
-            socks = [ports.enter_context(socket.socket()) for _ in range(3)]
+            socks = [ports.enter_context(socket.socket()) for _ in range(4 if self.register_fixtures else 3)]
             for listener in socks:
                 listener.bind(("127.0.0.1", 0))
-            self.ports = tuple(listener.getsockname()[1] for listener in socks)
+            self.ports = tuple(listener.getsockname()[1] for listener in socks[:3])
+            if self.register_fixtures:
+                self.launcher_port = socks[3].getsockname()[1]
         cfg = (SER / "config.properties").read_text(encoding="utf-8")
         overrides = dict(zip(("port.worldstatus", "port.gateway", "port.game"), map(str, self.ports)))
         overrides.update(
@@ -77,12 +90,23 @@ class LocalServer:
         )
         return cfg_path
 
-    def start_jvm(self, cfg_path):
+    def prepare_launcher(self, startup):
+        key_path = self.logs / "private-fixture-launcher.key"
+        self.launcher_key = secrets.token_hex(32)
+        with key_path.open("x", encoding="ascii") as key:
+            startup.callback(key_path.unlink)
+            key.write(self.launcher_key)
+        return [
+            "-Djfzr.launcher.enabled=true",
+            "-Djfzr.launcher.port=" + str(self.launcher_port),
+            "-Djfzr.launcher.key=" + str(key_path),
+        ]
+
+    def start_jvm(self, cfg_path, launcher_options, output):
         with zipfile.ZipFile(self.jar) as z:
             self.ciphers = (z.read("sbox_encode.bin"), z.read("sbox_decode.bin"))
         cp = os.pathsep.join(map(str, [self.jar, *sorted((SER / "app/lib").glob("*.jar"))]))
         self.t0 = time.perf_counter()
-        self.out = self.logs.joinpath("console.log").open("wb")
         self.proc = subprocess.Popen(
             [
                 find_java(),
@@ -93,44 +117,63 @@ class LocalServer:
                 "-Djfzr.config=" + str(cfg_path),
                 "-Djfzr.log.dir=" + str(self.logs),
                 "-Djfzr.control.file=" + str(self.ctrl),
+                *launcher_options,
                 "-cp",
                 cp,
                 "org.jfzr.Bootstrap",
             ],
             cwd=self.work,
-            stdout=self.out,
+            stdout=output,
             stderr=subprocess.STDOUT,
         )
 
     def await_ready(self):
-        try:
-            while not send_control(self.ctrl, "PING"):
-                if self.proc.poll() is not None:
-                    raise RuntimeError("local JVM stopped before readiness")
-                if time.perf_counter() - self.t0 > 120:
-                    raise TimeoutError("local JVM readiness timed out")
-                time.sleep(0.08)
-            self.ready_ms = (time.perf_counter() - self.t0) * 1000
-            return self
-        except BaseException:
-            self.__exit__(None, None, None)
-            raise
+        while not send_control(self.ctrl, "PING"):
+            if self.proc.poll() is not None:
+                raise RuntimeError("local JVM stopped before readiness")
+            if time.perf_counter() - self.t0 > 120:
+                raise TimeoutError("local JVM readiness timed out")
+            time.sleep(0.08)
+        self.ready_ms = (time.perf_counter() - self.t0) * 1000
+
+    def launcher_post(self, action, **fields):
+        headers = {"X-JFZR-Control": self.launcher_key, "Content-Type": "application/x-www-form-urlencoded"}
+        with closing(HTTPConnection("127.0.0.1", self.launcher_port, timeout=10)) as connection:
+            connection.request("POST", "/api/" + action, urlencode(fields), headers)
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError(f"local fixture launcher {action}: HTTP {response.status}")
+            return json.loads(response.read())
+
+    def register_new_fixture(self, account):
+        if not self.register_fixtures or account in self.credentials:
+            return
+        prefix, _, ordinal = account.rpartition("_")
+        if prefix != "qa_session" or not ordinal.isdecimal():
+            raise ValueError("expected a synthetic journey account")
+        password = secrets.token_hex(16)
+        self.launcher_post("register", account=account, password=password)
+        self.credentials[account] = password
 
     def login(self, account):
         credential = self.credentials.get(account, "")
+        if self.register_fixtures:
+            session = self.launcher_post("login", account=account, password=self.credentials[account])["session"]
+            credential = self.launcher_post("ticket", session=session)["ticket"]
         return login_game(*self.ciphers, account, *self.ports, credential=credential)
 
-    def __exit__(self, typ, value, tb):
+    def stop_jvm(self):
+        if self.proc.poll() is not None:
+            return
+        send_control(self.ctrl, "STOP")
         try:
-            if self.proc.poll() is None:
-                send_control(self.ctrl, "STOP")
-                try:
-                    self.proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    self.proc.terminate()
-                    self.proc.wait(timeout=10)
-        finally:
-            self.out.close()
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            self.proc.wait(timeout=10)
+
+    def __exit__(self, typ, value, tb):
+        self.cleanup.close()
         if typ is None and self.proc.returncode != 0:
             raise RuntimeError("unclean JVM shutdown")
 

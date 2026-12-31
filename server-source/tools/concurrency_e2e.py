@@ -20,6 +20,7 @@ class Runner:
         self.s = s
         self.acct = "qa_session_" + str(i)
         self.name = fixture_name(i)
+        s.register_new_fixture(self.acct)
         self.cid = new_role(s, self.acct, self.name)
         self.g = None
         self.serial = None
@@ -310,7 +311,7 @@ def main():
     for k in ("jar", "db", "resource-root", "work-dir"):
         parser.add_argument("--" + k, required=True)
     options = parser.parse_args()
-    with LocalServer(options.jar, options.db, options.resource_root, options.work_dir) as local_server:
+    with LocalServer(options.jar, options.db, options.resource_root, options.work_dir, register_fixtures=True) as local_server:
         roles = []
         try:
             roles = [Runner(local_server, i) for i in range(3)]

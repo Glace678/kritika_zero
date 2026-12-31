@@ -302,7 +302,7 @@ final class SalvageVaultSnapshot {
 
   static void checkDestination(Connection connection, Ticket stored) throws Exception {
     var item = stored.item();
-    StockIdentity.verify(connection, stored.uid(), 0);
+    StockIdentity.assertRecovery(connection, stored.owner(), stored.uid(), item.itemId(), 1);
     rejectReferenced(connection, item.id(), stored.uid());
     if (item.slot() < 0 || item.slot() >= InventoryCapacityDao.capacity(connection, stored.owner(), item.tab())
         || count(connection, "SELECT count(*) FROM character_inventory WHERE id=?", item.id()) != 0
@@ -334,6 +334,9 @@ final class SalvageVaultSnapshot {
     restorePity(connection, stored);
     restoreEnchants(connection, stored);
     restoreSockets(connection, stored);
+    // Transfer custody only after every child row has been restored; the outer transaction owns rollback.
+    requireOne(EconomyTransaction.change(connection,
+        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", stored.id(), stored.owner()));
     StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1);
     if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item(), hasExpireTime))) {
       throw new IllegalArgumentException("Native inventory encoding changed; restore rolled back");

@@ -126,8 +126,6 @@ public final class SalvageRecoveryVault {
     SalvageVaultSnapshot.restore(connection, ticket);
     String asset = UnifiedGameLedgerRepository.item(ticket.item().itemId());
     ledger.grant(owner, LEDGER_ACCOUNT, asset, ticket.uid(), 1, 1);
-    SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
-        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", id, owner));
     return new Recovered(ticket.item(), gold, changed);
   }
 

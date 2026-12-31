@@ -88,7 +88,7 @@ def main():
         parser.add_argument("--" + name, required=True)
     options = parser.parse_args()
     out = {}
-    with LocalServer(options.jar, options.db, options.resource_root, options.work_dir) as local_server:
+    with LocalServer(options.jar, options.db, options.resource_root, options.work_dir, register_fixtures=True) as local_server:
         active_role = Runner(local_server, 417)
         active_role.visible_loot = set()
         drops = []
