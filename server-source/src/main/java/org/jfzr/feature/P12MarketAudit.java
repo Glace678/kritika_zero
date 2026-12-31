@@ -35,7 +35,10 @@ public final class P12MarketAudit {
       "jfzr.p12.marketAudit.abnormalPriceRatio";
   public static final String HARD_BLOCK_PRICE_RATIO_PROP =
       "jfzr.p12.marketAudit.hardBlockPriceRatio";
+  public static final String CONSERVATION_PATROL_INTERVAL_MS_PROP =
+      "jfzr.p12.marketAudit.conservationPatrolIntervalMs";
   private static final long DEFAULT_ARBITRAGE_CACHE_TTL_MS = 60_000L;
+  private static final long DEFAULT_CONSERVATION_PATROL_INTERVAL_MS = 10L * 60_000L;
   private static final double DEFAULT_ABNORMAL_PRICE_RATIO = 5.0;
   private static final int PRICE_HISTORY_WINDOW = 20;
 
@@ -106,6 +109,10 @@ public final class P12MarketAudit {
 
   private static final Map<Database, CachedArbitrageAudit> ARBITRAGE_CACHE =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final Map<Database, Long> LAST_CONSERVATION_PATROL_MS = new WeakHashMap<>();
+
+  private record PatrolViolation(
+      String channel, long refId, long sellerId, long unitPrice, long referencePrice, String detail) {}
 
   public static void clearArbitrageCache(Database database) {
     if (database != null) {
@@ -379,6 +386,62 @@ public final class P12MarketAudit {
     }
   }
 
+  static long conservationPatrolIntervalMs() {
+    String raw = System.getProperty(CONSERVATION_PATROL_INTERVAL_MS_PROP);
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_CONSERVATION_PATROL_INTERVAL_MS;
+    }
+    try {
+      return Math.max(0L, Long.parseLong(raw.trim()));
+    } catch (NumberFormatException ignored) {
+      return DEFAULT_CONSERVATION_PATROL_INTERVAL_MS;
+    }
+  }
+
+  static void resetConservationPatrolSchedule(Database database) {
+    if (database == null) {
+      return;
+    }
+    synchronized (LAST_CONSERVATION_PATROL_MS) {
+      LAST_CONSERVATION_PATROL_MS.remove(database);
+    }
+  }
+
+  public static ConservationPatrolReport runConservationPatrolIfDue(Database db, long nowMillis) {
+    if (db == null || !tryAcquireConservationPatrolSlot(db, nowMillis) || !hasConservationTables(db)) {
+      return null;
+    }
+    P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    return runConservationPatrol(dao);
+  }
+
+  private static boolean tryAcquireConservationPatrolSlot(Database db, long nowMillis) {
+    long intervalMs = conservationPatrolIntervalMs();
+    synchronized (LAST_CONSERVATION_PATROL_MS) {
+      Long last = LAST_CONSERVATION_PATROL_MS.get(db);
+      if (last != null && nowMillis >= last && nowMillis - last < intervalMs) {
+        return false;
+      }
+      LAST_CONSERVATION_PATROL_MS.put(db, nowMillis);
+      return true;
+    }
+  }
+
+  private static boolean hasConservationTables(Database db) {
+    try (Connection conn = db.open()) {
+      boolean hasCash =
+          TradeModels.tableExists(conn, "p12_cash_exchange_order")
+              && TradeModels.tableExists(conn, "economy_cash_escrow");
+      boolean hasBetting =
+          TradeModels.tableExists(conn, "p12_betting_round")
+              && TradeModels.tableExists(conn, "p12_betting_ticket");
+      return hasCash || hasBetting;
+    } catch (SQLException failure) {
+      LOG.warn("[market-audit] Conservation patrol schema check failed: {}", failure.getMessage(), failure);
+      return false;
+    }
+  }
+
   public static ConservationPatrolReport runConservationPatrol(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
       LOG.warn("[market-audit] Conservation patrol fail-closed: stateDao or database is null");
@@ -414,7 +477,7 @@ public final class P12MarketAudit {
 
   private static int[] inspectCashExchangeConservation(Connection conn) throws SQLException {
     int checked = 0;
-    int violations = 0;
+    List<PatrolViolation> violations = new ArrayList<>();
     String sql =
         "SELECT o.order_id, o.gold_amount, COALESCE(e.gold, 0)"
             + " FROM p12_cash_exchange_order o"
@@ -423,21 +486,66 @@ public final class P12MarketAudit {
     try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
       while (rs.next()) {
         checked++;
+        long orderId = rs.getLong(1);
         long listedGold = rs.getLong(2);
         long escrowedGold = rs.getLong(3);
         if (!verifyCashExchangeConservation(listedGold, 0L, 0L, 0L, 0L, 0L, 0L, 0L, escrowedGold, 0L)) {
-          violations++;
           LOG.warn("[market-audit] Cash exchange conservation mismatch: orderId={} listed={} escrow={}",
-              rs.getLong(1), listedGold, escrowedGold);
+              orderId, listedGold, escrowedGold);
+          violations.add(new PatrolViolation(
+              "CASH_EXCHANGE_ESCROW", orderId, 0L, escrowedGold, listedGold,
+              "cash exchange listed gold does not match escrow"));
         }
       }
     }
-    return new int[] {checked, violations};
+    checked += inspectOrphanCashEscrows(conn, violations);
+    recordPatrolViolations(conn, violations);
+    return new int[] {checked, violations.size()};
+  }
+
+  private static int inspectOrphanCashEscrows(Connection conn, List<PatrolViolation> violations)
+      throws SQLException {
+    int orphanCount = 0;
+    String sql = buildOrphanCashEscrowSql(conn);
+    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        orphanCount++;
+        long orderId = rs.getLong(1);
+        long sellerId = rs.getLong(2);
+        long escrowGold = rs.getLong(3);
+        String orderStatus = rs.getObject(4) == null ? "MISSING" : rs.getString(5);
+        LOG.warn(
+            "[market-audit] Orphan locked cash escrow detected: orderId={} sellerId={} gold={} orderStatus={}",
+            orderId, sellerId, escrowGold, orderStatus);
+        violations.add(new PatrolViolation(
+            "CASH_EXCHANGE_ORPHAN_ESCROW", orderId, sellerId, escrowGold, 0L,
+            "orphan LOCKED cash escrow with orderStatus=" + orderStatus));
+      }
+    }
+    return orphanCount;
+  }
+
+  private static String buildOrphanCashEscrowSql(Connection conn) throws SQLException {
+    boolean hasStatus = TradeModels.columnExists(conn, "economy_cash_escrow", "status");
+    boolean hasSeller = TradeModels.columnExists(conn, "economy_cash_escrow", "seller");
+    boolean hasDia = TradeModels.columnExists(conn, "economy_cash_escrow", "dia");
+    String sellerCol = hasSeller ? "e.seller" : "0";
+    String escrowFilter = "e.gold > 0";
+    if (hasStatus) {
+      escrowFilter = "e.status = 'LOCKED'";
+    } else if (hasDia) {
+      escrowFilter = "(e.gold > 0 OR e.dia > 0)";
+    }
+    return "SELECT e.order_id, " + sellerCol + ", e.gold, o.order_id, o.status"
+        + " FROM economy_cash_escrow e"
+        + " LEFT JOIN p12_cash_exchange_order o ON o.order_id = e.order_id"
+        + " WHERE " + escrowFilter
+        + " AND (o.order_id IS NULL OR o.status <> 'LISTED')";
   }
 
   private static int[] inspectBettingConservation(Connection conn) throws SQLException {
     int checked = 0;
-    int violations = 0;
+    List<PatrolViolation> violations = new ArrayList<>();
     boolean hasJournal = TradeModels.tableExists(conn, "economy_double_entry_journal");
     String sql = "SELECT round_id, winning_option, fee_bps FROM p12_betting_round WHERE state = 'SETTLED'";
     try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
@@ -451,15 +559,40 @@ public final class P12MarketAudit {
         long winPool = pools[1];
         long distributable = P12EconomyService.computeDistributablePool(totalPool, feeBps);
         long feeCollected = winPool == 0L ? 0L : Math.subtractExact(totalPool, distributable);
-        long actualPayout = hasJournal ? queryRoundJournalPayout(conn, roundId) : 0L;
+        if (!hasJournal) {
+          LOG.warn(
+              "[market-audit] event=JOURNAL_MISSING betting conservation skipped payout check: roundId={} pool={} fee={}",
+              roundId, totalPool, feeCollected);
+          violations.add(new PatrolViolation(
+              "BETTING_JOURNAL_MISSING", roundId, 0L, totalPool, feeCollected,
+              "JOURNAL_MISSING: economy_double_entry_journal missing for settled betting round"));
+          continue;
+        }
+        long actualPayout = queryRoundJournalPayout(conn, roundId);
         if (!verifyBettingPoolConservation(totalPool, actualPayout, feeCollected)) {
-          violations++;
           LOG.warn("[market-audit] Betting pool conservation mismatch: roundId={} pool={} payout={} fee={}",
               roundId, totalPool, actualPayout, feeCollected);
+          violations.add(new PatrolViolation(
+              "BETTING_POOL", roundId, 0L, actualPayout, totalPool,
+              "betting pool conservation mismatch (fee=" + feeCollected + ")"));
         }
       }
     }
-    return new int[] {checked, violations};
+    recordPatrolViolations(conn, violations);
+    return new int[] {checked, violations.size()};
+  }
+
+  private static void recordPatrolViolations(Connection conn, List<PatrolViolation> violations)
+      throws SQLException {
+    if (violations.isEmpty()) {
+      return;
+    }
+    long now = System.currentTimeMillis();
+    for (PatrolViolation v : violations) {
+      recordAuditEventInTx(
+          conn, "CONSERVATION_VIOLATION", v.channel(), v.refId(), v.sellerId(), 0L, "GOLD",
+          v.unitPrice(), v.referencePrice(), 0.0, false, v.detail(), now);
+    }
   }
 
   private static long[] queryRoundPools(Connection conn, int roundId, int winOpt) throws SQLException {
