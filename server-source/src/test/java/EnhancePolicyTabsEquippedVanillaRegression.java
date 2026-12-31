@@ -72,6 +72,7 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
       testCrossTabSameSlotResolution(tempDir);
       testEquippedEnhancePushes4BE3(tempDir);
       testVanillaModeNonSilent18AE(tempDir);
+      testHighTierMonotonicCurveAndForecast(tempDir);
       System.out.println("ALL ENHANCE POLICY/TABS/EQUIPPED/VANILLA REGRESSION CHECKS PASSED");
     } finally {
       try (var walk = Files.walk(tempDir)) {
@@ -309,7 +310,85 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
         ch.finishAndReleaseAll();
       }
     }
-    System.out.println("PASS [5/5]: vanilla mode Enhance.lua fee + non-silent 0x18AE response");
+    System.out.println("PASS [5/6]: vanilla mode Enhance.lua fee + non-silent 0x18AE response");
+  }
+
+  private static void testHighTierMonotonicCurveAndForecast(Path tempDir) throws Exception {
+    // 6a. +10..+19 在 misses=0 下单调不增，且 +15..+19 首抽严格不高于 +14 且不高于原版 300 bps
+    for (boolean usePrd : new boolean[] {true, false}) {
+      int prev = Integer.MAX_VALUE;
+      for (int level = 10; level <= 19; level++) {
+        int chance = EnhanceService.resolveSoloEnhanceChanceBps(level, 0, 0, usePrd);
+        check(chance >= 1 && chance <= 10000,
+            "chance out of [1,10000] at level=" + level + " usePrd=" + usePrd + " got=" + chance);
+        check(chance <= prev,
+            "non-monotonic curve at level=" + level + " usePrd=" + usePrd
+                + " prev=" + prev + " cur=" + chance);
+        if (level >= 15) {
+          check(chance <= 300,
+              "high-tier first-attempt chance must not exceed vanilla 300 bps at level=" + level
+                  + " got=" + chance);
+        }
+        prev = chance;
+      }
+      int c14 = EnhanceService.resolveSoloEnhanceChanceBps(14, 0, 0, usePrd);
+      int c15 = EnhanceService.resolveSoloEnhanceChanceBps(15, 0, 0, usePrd);
+      int c19 = EnhanceService.resolveSoloEnhanceChanceBps(19, 0, 0, usePrd);
+      check(c15 <= c14 && c19 <= c15,
+          "expected chance(19,0) <= chance(15,0) <= chance(14,0) for usePrd=" + usePrd
+              + " got c14=" + c14 + " c15=" + c15 + " c19=" + c19);
+    }
+
+    // 6b. 幸运符文加成与保底递增严格钳制在 [1, 10000] bps，且防止整型溢出
+    int base15 = EnhanceService.resolveSoloEnhanceChanceBps(15, 0, 0, true);
+    int miss15 = EnhanceService.resolveSoloEnhanceChanceBps(15, 5, 0, true);
+    int rune15 = EnhanceService.resolveSoloEnhanceChanceBps(15, 0, 2500, true);
+    int maxClamp = EnhanceService.resolveSoloEnhanceChanceBps(15, 0, Integer.MAX_VALUE, true);
+    check(miss15 > base15, "pity must smoothly increase chance at +15: base=" + base15 + " miss5=" + miss15);
+    check(rune15 == Math.min(10000, base15 + 2500),
+        "lucky rune bonus must add cleanly at +15: base=" + base15 + " rune=" + rune15);
+    check(maxClamp == 10000, "extreme rune bonus must clamp to 10000 bps without overflow");
+
+    // 6c. 单人模式 +15 裸强化与带符文失败均返回一致且有效的连续保底预报，且 +20 仍受上限拦截
+    Path solo15Path = tempDir.resolve("solo-plus15-forecast.db");
+    try (Database soloDb = new Database(solo15Path.toString(), SoloBalance.from(new Properties()))) {
+      seedMinimalDb(soloDb, 15, "LEGENDARY", 70);
+      var bare = new EnhanceService(soloDb, new FixedRng(9999))
+          .apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+      var rune = EnhanceSync.applyWithRunes(
+          soloDb, 1, 0, 1, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(9999), List.of());
+      check(!bare.improved() && !bare.downgraded() && bare.level() == 15 && bare.losses() == 1,
+          "solo +15 bare fail keeps +15 and advances pity to 1");
+      check(!rune.attempt().improved() && !rune.downgraded()
+          && rune.attempt().level() == 15 && rune.attempt().losses() == 1,
+          "solo +15 rune fail keeps +15 and advances pity to 1");
+      check(bare.forecast() != null && rune.attempt().forecast() != null,
+          "solo +15 bare & rune failures must both emit non-null forecast");
+      check(bare.forecast().equals(rune.attempt().forecast()),
+          "solo +15 bare & rune failures must produce identical forecast: bare="
+              + bare.forecast() + " rune=" + rune.attempt().forecast());
+      check(bare.forecast().chanceBps() > base15 && bare.forecast().chargeBps() > 0,
+          "solo +15 forecast must advance next chance and charge: " + bare.forecast());
+      check(rune.chanceBps() == rune15,
+          "solo +15 rune chanceBps must match unified resolver: expected=" + rune15
+              + " actual=" + rune.chanceBps());
+      String bareNotice = EnhanceSync.failureNotice(bare, false);
+      String runeNotice = EnhanceSync.failureNotice(rune.attempt(), rune.downgraded());
+      check(bareNotice.contains("匠神充能") && bareNotice.equals(runeNotice),
+          "solo +15 failure notices must include continuous forecast and match across bare/rune");
+
+      // +20 上限守卫校验
+      exec(soloDb, "UPDATE character_inventory SET enhance_level=20 WHERE id=10");
+      boolean capRejected = false;
+      try {
+        new EnhanceService(soloDb, new FixedRng(0)).apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+      } catch (IllegalArgumentException expected) {
+        capRejected = true;
+      }
+      check(capRejected, "+20 equipment must still be rejected by cap guard");
+    }
+    System.out.println("PASS [6/6]: +15..+20 monotonic curve, rune clamping, and continuous forecast");
   }
 
   private static byte[] buildEnhancePacket(

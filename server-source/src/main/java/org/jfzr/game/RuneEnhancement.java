@@ -79,16 +79,22 @@ final class RuneEnhancement {
     if (journal != null) {
       misses = journal.prior(curEnh, misses);
     }
-    Roll roll = rollOutcome(conn, soloEnabled, journal != null, curEnh, misses, selection.bonusBps(), rng);
+    EnhanceService.RollResult roll =
+        EnhanceService.rollEnhanceOutcome(
+            conn, soloEnabled, journal != null, curEnh, misses, selection.bonusBps(), rng);
     var outcome = EnhanceService.settleOutcome(
         soloEnabled, curEnh, misses, roll.improved(), selection.hasProtection());
     commitWrites(
         conn, owner, target, stone, selection.runes(), fee,
         outcome.nextLevel(), outcome.blessing(), outcome.legacyBlessing(), journal);
     EnhancementPrd.Forecast forecast =
-        soloEnabled && journal != null && !roll.improved() && !outcome.downgraded() && outcome.nextLevel() < 15
-            ? EnhancementPrd.profile(outcome.nextLevel()).forecast(outcome.blessing())
-            : null;
+        EnhanceService.resolveSoloForecast(
+            soloEnabled,
+            journal != null,
+            outcome.nextLevel(),
+            outcome.blessing(),
+            roll.improved(),
+            outcome.downgraded());
     var changed = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
         conn, owner, target.id(), curEnh, outcome.nextLevel(), grades == null ? List.of() : grades);
     int reportedLosses = journal != null ? outcome.blessing() : outcome.legacyBlessing();
@@ -102,7 +108,6 @@ final class RuneEnhancement {
   private record Target(
       long id, int level, int itemLevel, String grade, long gold, String wornSlot, String equipPart) {}
   private record Stone(long id, int count, int tab) {}
-  private record Roll(boolean improved, int chanceBps) {}
   private record RuneSelection(List<ConsumedRune> runes, int bonusBps, boolean hasProtection) {}
   private record ResolvedRune(ConsumedRune consumed, int bonusBps, boolean protection) {}
 
@@ -118,23 +123,6 @@ final class RuneEnhancement {
           rune.inventoryId(), rune.itemId(), rune.usedCount(), rune.remaining()));
     }
     return new EnhancementJournal(conn, owner, targetId, stone.id(), stoneId, stone.count(), items);
-  }
-
-  private static Roll rollOutcome(
-      Connection conn, boolean soloEnabled, boolean usePrd, int curEnh, int misses, int bonusBps, RandomGenerator rng)
-      throws SQLException {
-    if (!soloEnabled) {
-      int chanceBps = Math.min(10000, EnhanceService.vanillaChanceBps(conn, curEnh) + bonusBps);
-      return new Roll(rng.nextInt(10000) < chanceBps, chanceBps);
-    }
-    if (usePrd && curEnh < 15) {
-      double baseChance = EnhancementPrd.profile(curEnh).chance(misses);
-      double chance = Math.min(1.0, baseChance + bonusBps / 10000.0);
-      int chanceBps = (int) Math.min(10000L, Math.round(chance * 10000.0));
-      return new Roll(rng.nextDouble() < chance, chanceBps);
-    }
-    int chanceBps = Math.min(10000, SoloEconomy.enhanceChance(curEnh, misses) + bonusBps);
-    return new Roll(rng.nextInt(10000) < chanceBps, chanceBps);
   }
 
   private static void commitWrites(

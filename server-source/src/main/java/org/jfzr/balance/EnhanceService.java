@@ -1,7 +1,7 @@
-/* 【模块职责】处理普通装备安全强化；目标 +1 至 +15 采用按期望求根的线性 PRD 与硬保底。
+/* 【模块职责】处理普通装备安全强化；+1 至 +15 与 +15 至 +20 均采用单调递减线性 PRD 与连续硬保底预报。
  * 【上游入口与下游输出】EnhanceSync 接收 0xE61E，主表、强化进度及双录提交后才发布 0x18AE。
- * 【线程模型与不变量】同一 IMMEDIATE 事务先核对所有权再扣费；失败不掉级、不销毁装备，已超 +15 的旧装备保持旧规则。
- * 【安全修改指南（供人类与轻量 AI 阅读）】变更综合成功率须调整 EnhancementPrd，执行 ZenithPrdOracle 及主库回滚测试。
+ * 【线程模型与不变量】同一 IMMEDIATE 事务先核对所有权再扣费；失败不掉级、不销毁装备，+15~+20 首抽不高于 +14 且不超原版上限。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更综合成功率须同步校验 EnhancementPrd、ZenithPrdOracle 及高阶单调性回归测试。
  */
 
 package org.jfzr.balance;
@@ -37,9 +37,87 @@ public final class EnhanceService {
       10000, 9500, 9000, 8500, 8000, 7000, 6000, 5000, 4000, 3000,
       2000, 1500, 1000, 800, 500, 300, 300, 300, 300, 300
   };
+  private static final EnhancementPrd.Profile[] HIGH_TIER_PROFILES = buildHighTierProfiles();
 
   public record Outcome(
       int nextLevel, int blessing, int legacyBlessing, boolean downgraded, boolean protectedApplied) {}
+
+  public record RollResult(boolean improved, int chanceBps) {}
+
+  private static EnhancementPrd.Profile[] buildHighTierProfiles() {
+    double[] targets = {0.030, 0.025, 0.020, 0.017, 0.015};
+    int[] caps = {48, 58, 72, 85, 96};
+    EnhancementPrd.Profile[] profiles = new EnhancementPrd.Profile[targets.length];
+    for (int i = 0; i < targets.length; i++) {
+      double vanillaCap = VANILLA_CHANCE_BPS[15 + i] / 10000.0;
+      double target = Math.min(vanillaCap, targets[i]);
+      profiles[i] = new EnhancementPrd.Profile(target, caps[i], EnhancementPrd.solve(target, caps[i]));
+    }
+    return profiles;
+  }
+
+  private static EnhancementPrd.Profile soloProfile(int curEnh) {
+    return curEnh < 15 ? EnhancementPrd.profile(curEnh) : HIGH_TIER_PROFILES[curEnh - 15];
+  }
+
+  /** Unified solo enhance success chance in basis points for +0..+19 (shared by bare and rune paths). */
+  public static int resolveSoloEnhanceChanceBps(
+      int curEnh, int misses, int runeBonusBps, boolean usePrd) {
+    if (curEnh < 0 || curEnh >= VANILLA_CHANCE_BPS.length) {
+      throw new IllegalArgumentException("Unsupported enhance level: " + curEnh);
+    }
+    if (misses < 0) {
+      throw new IllegalArgumentException("Negative miss count");
+    }
+    int bonus = Math.max(0, runeBonusBps);
+    if (!usePrd && curEnh < 15) {
+      return (int) Math.clamp((long) SoloEconomy.enhanceChance(curEnh, misses) + bonus, 1L, 10000L);
+    }
+    double chance = Math.min(1.0, soloProfile(curEnh).chance(misses) + bonus / 10000.0);
+    return (int) Math.clamp(Math.round(chance * 10000.0), 1L, 10000L);
+  }
+
+  /** Unified solo pity forecast for +0..+19 failures when unified ledger PRD is active. */
+  public static EnhancementPrd.Forecast resolveSoloForecast(
+      boolean soloEnabled,
+      boolean usePrd,
+      int nextLevel,
+      int blessing,
+      boolean improved,
+      boolean downgraded) {
+    if (!soloEnabled
+        || !usePrd
+        || improved
+        || downgraded
+        || nextLevel < 0
+        || nextLevel >= VANILLA_CHANCE_BPS.length) {
+      return null;
+    }
+    return soloProfile(nextLevel).forecast(blessing);
+  }
+
+  /** Unified enhancement roll for solo and vanilla modes, with optional lucky rune bonus. */
+  public static RollResult rollEnhanceOutcome(
+      Connection connection,
+      boolean soloEnabled,
+      boolean usePrd,
+      int curEnh,
+      int misses,
+      int runeBonusBps,
+      RandomGenerator rng)
+      throws SQLException {
+    int bonus = Math.max(0, runeBonusBps);
+    if (!soloEnabled) {
+      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 1L, 10000L);
+      return new RollResult(rng.nextInt(10000) < chanceBps, chanceBps);
+    }
+    int chanceBps = resolveSoloEnhanceChanceBps(curEnh, misses, bonus, usePrd);
+    if (usePrd || curEnh >= 15) {
+      double chance = Math.min(1.0, soloProfile(curEnh).chance(misses) + bonus / 10000.0);
+      return new RollResult(rng.nextDouble() < chance, chanceBps);
+    }
+    return new RollResult(rng.nextInt(10000) < chanceBps, chanceBps);
+  }
 
   /** Shared settlement policy for bare and rune enhancement in solo and vanilla modes. */
   public static Outcome settleOutcome(
@@ -250,7 +328,9 @@ public final class EnhanceService {
               java.util.List.of());
       misses = journal.prior(target.enhancement(), misses);
     }
-    boolean improved = rollAttempt(connection, soloEnabled, journal != null, target.enhancement(), misses);
+    boolean improved =
+        rollEnhanceOutcome(connection, soloEnabled, journal != null, target.enhancement(), misses, 0, random)
+            .improved();
     Outcome outcome = settleOutcome(soloEnabled, target.enhancement(), misses, improved, false);
     debitGold(connection, id, fee);
     consumeMaterial(connection, id, material.item(), material.quantity());
@@ -259,28 +339,15 @@ public final class EnhanceService {
     if (journal != null) {
       journal.apply(outcome.nextLevel(), outcome.blessing(), fee, target.gold() - fee);
     }
-    EnhancementPrd.Forecast forecast = null;
-    if (soloEnabled && journal != null && !improved && outcome.nextLevel() < 15) {
-      forecast = EnhancementPrd.profile(outcome.nextLevel()).forecast(outcome.blessing());
-    }
+    EnhancementPrd.Forecast forecast =
+        resolveSoloForecast(
+            soloEnabled, journal != null, outcome.nextLevel(), outcome.blessing(), improved, outcome.downgraded());
     var changedQuests = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
         connection, id, target.item(), target.enhancement(), outcome.nextLevel(), questGrades);
     tx.execute("COMMIT");
     return new Attempt(
         target.item(), outcome.nextLevel(), outcome.blessing(), improved, fee, target.gold() - fee,
         material.tab(), stoneSlot, target.wornSlot(), forecast, changedQuests, outcome.downgraded());
-  }
-
-  private boolean rollAttempt(
-      Connection connection, boolean soloEnabled, boolean usePrd, int curEnh, int misses)
-      throws SQLException {
-    if (!soloEnabled) {
-      return random.nextInt(10000) < vanillaChanceBps(connection, curEnh);
-    }
-    if (usePrd && curEnh < 15) {
-      return random.nextDouble() < EnhancementPrd.profile(curEnh).chance(misses);
-    }
-    return random.nextInt(10000) < SoloEconomy.enhanceChance(curEnh, misses);
   }
 
   private record UpgradeTarget(
