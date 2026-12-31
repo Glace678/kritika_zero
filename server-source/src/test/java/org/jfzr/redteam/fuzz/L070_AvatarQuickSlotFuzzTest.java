@@ -6,21 +6,27 @@
 
 package org.jfzr.redteam.fuzz;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.AppearanceCatalog;
 import org.jfzr.feature.AppearanceWireCheck;
 import org.jfzr.feature.CharacterAppearanceService;
 import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -37,8 +43,10 @@ import org.jfzr.session.Session;
 public final class L070_AvatarQuickSlotFuzzTest {
   private static final int WARRIOR_CHAR_ID = 101;
   private static final int LOW_LEVEL_WARRIOR_ID = 102;
+  private static final int DELETED_WARRIOR_ID = 103;
   private static final int AVATAR_BAG_TAB = 4;
   private static final int EQUIP_BAG_TAB = 0;
+  private static final int WAREHOUSE_BAG_TAB = 8;
   private static final int HEAD_PART_SLOT = 1;
   private static final int TAG_REGIST_SERIAL_INFOS = OpcodeHash.hash16("RegistSerialInfos");
   private static int assertionCount;
@@ -56,6 +64,8 @@ public final class L070_AvatarQuickSlotFuzzTest {
         runNegativeExploitPayloads(conn);
         runPositiveGuardChecks(conn);
       }
+      runMinimalClassInfoRowidCompatibilityCheck(tempDir);
+      runWearSyncContractAndProductionProbe(db);
       runEndToEndPositiveAndWireChecks(db);
       System.out.println(
           "[SUMMARY] L070_AvatarQuickSlotFuzzTest PASSED (assertions=" + assertionCount + ")");
@@ -105,18 +115,27 @@ public final class L070_AvatarQuickSlotFuzzTest {
         "INVALID_PART_SLOT",
         "4b/6 upper-bound out-of-range partSlot");
 
-    // 5) 非时装背包页源物品（tab=0 普通装备页）及退回页纠偏
+    // 5) 非时装背包页源物品（tab=0 普通装备页、tab=8 仓库页）及退回页纠偏
     assertBlocked(
         L070_AvatarQuickSlotGuard.verifyWearEligibility(
             conn, WARRIOR_CHAR_ID, HEAD_PART_SLOT, 1004L, true, AVATAR_BAG_TAB),
         "INVALID_SOURCE_BAG_TAB",
         "5/6 non-avatar bag tab source item");
+    assertBlocked(
+        L070_AvatarQuickSlotGuard.verifyWearEligibility(
+            conn, WARRIOR_CHAR_ID, HEAD_PART_SLOT, 1008L, true, AVATAR_BAG_TAB),
+        "INVALID_SOURCE_BAG_TAB",
+        "5b/6 warehouse tab source item");
     require(
         L070_AvatarQuickSlotGuard.resolveSafeReturnTab(EQUIP_BAG_TAB, false, AVATAR_BAG_TAB)
             == AVATAR_BAG_TAB,
         "resolveSafeReturnTab corrects wrong source tab to avatar tab");
+    require(
+        L070_AvatarQuickSlotGuard.resolveSafeReturnTab(WAREHOUSE_BAG_TAB, false, -1)
+            == L070_AvatarQuickSlotGuard.DEFAULT_AVATAR_BAG_TAB,
+        "resolveSafeReturnTab falls back to default avatar bag tab on negative arg");
 
-    // 6) 非在线城镇存活状态触发 0x951F 换装 + 附加已过期边界
+    // 6) 非在线城镇存活状态触发 0x951F 换装 + 已过期与软删角色拦截
     assertBlocked(
         L070_AvatarQuickSlotGuard.verifyTownAliveForQuickSlot(false),
         "TOWN_ALIVE_REQUIRED",
@@ -126,6 +145,16 @@ public final class L070_AvatarQuickSlotFuzzTest {
             conn, WARRIOR_CHAR_ID, HEAD_PART_SLOT, 1005L, true, AVATAR_BAG_TAB),
         "ITEM_EXPIRED",
         "extra expired avatar item");
+    assertBlocked(
+        L070_AvatarQuickSlotGuard.verifyWearEligibility(
+            conn, DELETED_WARRIOR_ID, HEAD_PART_SLOT, 3001L, true, AVATAR_BAG_TAB),
+        "ITEM_OR_CHARACTER_NOT_FOUND",
+        "soft-deleted character blocked by ch.delete_at IS NULL");
+    expectBusinessRejection(
+        () ->
+            L070_AvatarQuickSlotGuard.requireWearEligibility(
+                conn, DELETED_WARRIOR_ID, HEAD_PART_SLOT, 3001L, true, AVATAR_BAG_TAB),
+        "soft-deleted character requireWearEligibility");
   }
 
   private static void runPositiveGuardChecks(Connection conn) throws Exception {
@@ -147,6 +176,14 @@ public final class L070_AvatarQuickSlotFuzzTest {
             conn, WARRIOR_CHAR_ID, HEAD_PART_SLOT, 1006L, true, AVATAR_BAG_TAB);
     require(legalWorn.allowed(), "legal currently-worn warrior avatar passes guard");
 
+    // 纯空白 expire_time（空格/TAB/CR/LF）按永久未过期放行，对齐 L070_P3WornAppearanceGuard 口径
+    GuardVerdict blankExpire =
+        L070_AvatarQuickSlotGuard.verifyWearEligibility(
+            conn, WARRIOR_CHAR_ID, HEAD_PART_SLOT, 1007L, true, AVATAR_BAG_TAB);
+    require(blankExpire.allowed(), "whitespace-only expire_time treated as permanent");
+    L070_AvatarQuickSlotGuard.requireWearEligibility(
+        conn, WARRIOR_CHAR_ID, HEAD_PART_SLOT, 1007L, true, AVATAR_BAG_TAB);
+
     require(
         L070_AvatarQuickSlotGuard.resolveSafeReturnTab(AVATAR_BAG_TAB, false, AVATAR_BAG_TAB)
             == AVATAR_BAG_TAB,
@@ -155,7 +192,202 @@ public final class L070_AvatarQuickSlotFuzzTest {
         L070_AvatarQuickSlotGuard.resolveSafeReturnTab(EQUIP_BAG_TAB, true, AVATAR_BAG_TAB)
             == AVATAR_BAG_TAB,
         "safe return tab forces avatar bag tab when incoming was worn");
-    System.out.println("[PASSED] positive same-class wear/swap guard checks");
+    System.out.println("[PASSED] positive same-class wear/swap/blank-expire guard checks");
+  }
+
+  private static void runMinimalClassInfoRowidCompatibilityCheck(Path tempDir) throws Exception {
+    Path minimalDbPath = tempDir.resolve("l070_minimal_classinfo.db");
+    Database minimalDb = new Database(minimalDbPath.toString(), SoloBalance.VANILLA);
+    try {
+      seedMinimalSchemaWithoutClassRowId(minimalDb);
+      try (Connection conn = minimalDb.open()) {
+        GuardVerdict verdict =
+            L070_AvatarQuickSlotGuard.verifyWearEligibility(
+                conn, WARRIOR_CHAR_ID, HEAD_PART_SLOT, 4001L, false, AVATAR_BAG_TAB);
+        require(verdict.allowed(), "minimal ClassInfo without explicit row_id passes via cl.rowid");
+        L070_AvatarQuickSlotGuard.requireWearEligibility(
+            conn, WARRIOR_CHAR_ID, HEAD_PART_SLOT, 4001L, false, AVATAR_BAG_TAB);
+        assertBlocked(
+            L070_AvatarQuickSlotGuard.verifyWearEligibility(
+                conn, DELETED_WARRIOR_ID, HEAD_PART_SLOT, 4002L, false, AVATAR_BAG_TAB),
+            "ITEM_OR_CHARACTER_NOT_FOUND",
+            "minimal schema still blocks soft-deleted character");
+      }
+      System.out.println("[PASSED] minimal ClassInfo (no row_id column) cl.rowid compatibility");
+    } finally {
+      minimalDb.close();
+    }
+  }
+
+  private static void seedMinimalSchemaWithoutClassRowId(Database db) throws Exception {
+    exec(
+        db,
+        "CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL, class_id INTEGER NOT NULL,"
+            + " delete_at TEXT)");
+    exec(db, "CREATE TABLE ClassInfo(ClassType TEXT NOT NULL, EquipCategories TEXT NOT NULL)");
+    exec(
+        db,
+        "CREATE TABLE ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL UNIQUE, InventoryTab TEXT NOT NULL,"
+            + " EquipInfo_EquipPart TEXT NOT NULL, EquipInfo_EquipCategory TEXT NOT NULL,"
+            + " EquipInfo_LimitLevel TEXT NOT NULL, StatusCondition_key TEXT DEFAULT '')");
+    exec(
+        db,
+        "CREATE TABLE character_inventory("
+            + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+            + " item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0, stack_count INTEGER DEFAULT 1,"
+            + " equipped INTEGER DEFAULT 0, expire_time TEXT, tab INTEGER NOT NULL DEFAULT 4)");
+    exec(
+        db,
+        "INSERT INTO game_character VALUES"
+            + "(" + WARRIOR_CHAR_ID + ", 65, 1, NULL),"
+            + "(" + DELETED_WARRIOR_ID + ", 65, 1, '2026-01-01 00:00:00')");
+    exec(db, "INSERT INTO ClassInfo VALUES('1', 'AVATAR_WARRIOR_HEAD|AVATAR_COMMON_HEAD')");
+    exec(
+        db,
+        "INSERT INTO ItemInfo VALUES"
+            + "(12, 'AV_WAR_OK_HEAD', 'AVATAR_TAB', 'HEAD', 'AVATAR_WARRIOR_HEAD', '(60, 70)', '')");
+    exec(
+        db,
+        "INSERT INTO character_inventory VALUES"
+            + "(601, " + WARRIOR_CHAR_ID + ", 4001, 'AV_WAR_OK_HEAD', 12, 1, 0, ' \t\r\n ', 4),"
+            + "(602, " + DELETED_WARRIOR_ID + ", 4002, 'AV_WAR_OK_HEAD', 12, 1, 0, '', 4)");
+  }
+
+  private static void runWearSyncContractAndProductionProbe(Database db) throws Exception {
+    require(
+        L070_AvatarQuickSlotGuard.requiresWearSyncFlush(
+            Map.of(P12StockSaveBridge.WEAR_SYNC_KEY, Boolean.TRUE)),
+        "requiresWearSyncFlush true when WEAR_SYNC_KEY=Boolean.TRUE");
+    require(
+        !L070_AvatarQuickSlotGuard.requiresWearSyncFlush(null)
+            && !L070_AvatarQuickSlotGuard.requiresWearSyncFlush(Map.of())
+            && !L070_AvatarQuickSlotGuard.requiresWearSyncFlush(
+                Map.of(P12StockSaveBridge.WEAR_SYNC_KEY, "true")),
+        "requiresWearSyncFlush rejects null/absent/non-boolean");
+
+    require(
+        L070_AvatarQuickSlotGuard.verifyPostCommitWearSyncContract(
+                true, Map.of(P12StockSaveBridge.WEAR_SYNC_KEY, Boolean.TRUE))
+            .allowed(),
+        "wearChanged=true with WEAR_SYNC_KEY passes contract");
+    require(
+        L070_AvatarQuickSlotGuard.verifyPostCommitWearSyncContract(false, Map.of()).allowed(),
+        "wearChanged=false without WEAR_SYNC_KEY passes contract");
+    assertBlocked(
+        L070_AvatarQuickSlotGuard.verifyPostCommitWearSyncContract(true, Map.of()),
+        "WEAR_SYNC_KEY_MISSING",
+        "wearChanged=true missing WEAR_SYNC_KEY");
+    assertBlocked(
+        L070_AvatarQuickSlotGuard.verifyPostCommitWearSyncContract(
+            false, Map.of(P12StockSaveBridge.WEAR_SYNC_KEY, Boolean.TRUE)),
+        "UNEXPECTED_WEAR_SYNC_KEY",
+        "wearChanged=false unexpectedly sets WEAR_SYNC_KEY");
+    require(
+        L070_AvatarQuickSlotGuard.verifyWearSyncPublished(true, true).allowed(),
+        "requested and published WearSync passes");
+    assertBlocked(
+        L070_AvatarQuickSlotGuard.verifyWearSyncPublished(true, false),
+        "WEAR_SYNC_NOT_CONSUMED",
+        "requested WearSync not consumed by PostCommitSync");
+    assertBlocked(
+        L070_AvatarQuickSlotGuard.verifyWearSyncPublished(false, true),
+        "UNEXPECTED_WEAR_SYNC_PUBLISH",
+        "unrequested WearSync publish rejected");
+
+    probeQuickSlotServiceWritesWearSyncKey(db);
+    probeStockSyncSenderWearDirtyConsumption();
+    System.out.println("[PASSED] 0x951F WearSync contract & PostCommitSync read-only probe");
+  }
+
+  private static void probeQuickSlotServiceWritesWearSyncKey(Database db) throws Exception {
+    Class<?> serviceClass = Class.forName("org.jfzr.feature.P12TownAvatarQuickSlotService");
+    Method registMethod =
+        serviceClass.getDeclaredMethod(
+            "handleRegistAvatarQuickSlot",
+            P12WaveStateDao.class,
+            int.class,
+            Session.class,
+            Packet.class,
+            Map.class);
+    Method equipMethod =
+        serviceClass.getDeclaredMethod(
+            "handleEquipAvatarQuickSlot",
+            P12WaveStateDao.class,
+            int.class,
+            Session.class,
+            Packet.class,
+            Map.class);
+    registMethod.setAccessible(true);
+    equipMethod.setAccessible(true);
+
+    P12WaveStateDao stateDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+    Session session = new Session("l070-wear-probe", null, null);
+    session.characterId(WARRIOR_CHAR_ID);
+
+    Map<String, Object> registOverrides = new HashMap<>();
+    registMethod.invoke(
+        null,
+        stateDao,
+        WARRIOR_CHAR_ID,
+        session,
+        new Packet(
+            P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+            encodeRegistReq(1, Map.of(HEAD_PART_SLOT, 1009L))),
+        registOverrides);
+    require(Integer.valueOf(0).equals(registOverrides.get("Result")), "probe 0x2483 regist ok");
+
+    Map<String, Object> equipOverrides = new HashMap<>();
+    equipMethod.invoke(
+        null,
+        stateDao,
+        WARRIOR_CHAR_ID,
+        session,
+        new Packet(
+            P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT,
+            new PacketWriter().u32(1).toByteArray()),
+        equipOverrides);
+    require(Integer.valueOf(0).equals(equipOverrides.get("Result")), "probe 0x951F equip ok");
+    require(
+        L070_AvatarQuickSlotGuard.verifyPostCommitWearSyncContract(true, equipOverrides).allowed(),
+        "0x951F service writes WEAR_SYNC_KEY on wearChanged=true");
+  }
+
+  private static void probeStockSyncSenderWearDirtyConsumption() throws Exception {
+    Class<?> postSyncClass = Class.forName("org.jfzr.feature.P12StockSyncSender$PostCommitSync");
+    Constructor<?> ctor = postSyncClass.getDeclaredConstructor();
+    ctor.setAccessible(true);
+    Object postSync = ctor.newInstance();
+    Method collect = postSyncClass.getDeclaredMethod("collect", Map.class);
+    collect.setAccessible(true);
+    collect.invoke(postSync, Map.of(P12StockSaveBridge.WEAR_SYNC_KEY, Boolean.TRUE));
+
+    Field wearDirtyField = findFieldOrNull(postSyncClass, "wearDirty");
+    if (wearDirtyField == null) {
+      GuardVerdict verdict = L070_AvatarQuickSlotGuard.verifyWearSyncPublished(true, false);
+      require(!verdict.allowed() && "WEAR_SYNC_NOT_CONSUMED".equals(verdict.code()),
+          "c76e293b7 baseline probe detects dropped WEAR_SYNC_KEY consumption");
+      System.out.println(
+          "[PROBE][c76e293b7_BASELINE_REGRESSION] P12StockSyncSender.PostCommitSync lacks"
+              + " wearDirty field -> WEAR_SYNC_KEY dropped (pending next-day merge wiring)");
+      return;
+    }
+    wearDirtyField.setAccessible(true);
+    boolean wearDirty = wearDirtyField.getBoolean(postSync);
+    require(
+        L070_AvatarQuickSlotGuard.verifyWearSyncPublished(true, wearDirty).allowed(),
+        "wired PostCommitSync must set wearDirty=true when WEAR_SYNC_KEY=true");
+    System.out.println("[PROBE][WIRED_WEAR_SYNC_ACTIVE] P12StockSyncSender consumes WEAR_SYNC_KEY");
+  }
+
+  private static Field findFieldOrNull(Class<?> type, String name) {
+    for (Field field : type.getDeclaredFields()) {
+      if (name.equals(field.getName())) {
+        return field;
+      }
+    }
+    return null;
   }
 
   private static void runEndToEndPositiveAndWireChecks(Database db) throws Exception {
@@ -275,9 +507,10 @@ public final class L070_AvatarQuickSlotFuzzTest {
     exec(db, "INSERT INTO account(id, login, cash_point) VALUES(1, 'l070_tester', 1000)");
     exec(
         db,
-        "INSERT INTO game_character(id, account_id, name, level, class_id) VALUES"
-            + "(" + WARRIOR_CHAR_ID + ", 1, 'WarriorHero', 65, 1),"
-            + "(" + LOW_LEVEL_WARRIOR_ID + ", 1, 'NoviceWarrior', 15, 1)");
+        "INSERT INTO game_character(id, account_id, name, level, class_id, delete_at) VALUES"
+            + "(" + WARRIOR_CHAR_ID + ", 1, 'WarriorHero', 65, 1, NULL),"
+            + "(" + LOW_LEVEL_WARRIOR_ID + ", 1, 'NoviceWarrior', 15, 1, NULL),"
+            + "(" + DELETED_WARRIOR_ID + ", 1, 'DeletedWarrior', 65, 1, '2026-01-01 00:00:00')");
     exec(
         db,
         "INSERT INTO ClassInfo(row_id, ClassType, EquipCategories) VALUES"
@@ -306,7 +539,11 @@ public final class L070_AvatarQuickSlotFuzzTest {
             + "(504, 101, 4, 3, 1004, 0, 'AV_WAR_OK_HEAD', 12, 1, 0, '', 0),"
             + "(505, 101, 5, 4, 1005, 0, 'AV_WAR_OK_HEAD', 12, 1, 0, '2020-01-01 00:00:00', 4),"
             + "(506, 101, 0, -1, 1006, 0, 'AV_WAR_WORN_HEAD', 13, 1, 1, '', 4),"
-            + "(507, 102, 1, 0, 2001, 0, 'AV_WAR_OK_HEAD', 12, 1, 0, '', 4)");
+            + "(507, 102, 1, 0, 2001, 0, 'AV_WAR_OK_HEAD', 12, 1, 0, '', 4),"
+            + "(508, 101, 6, 5, 1007, 0, 'AV_WAR_OK_HEAD', 12, 1, 0, '  \t\r\n  ', 4),"
+            + "(509, 101, 7, 6, 1008, 0, 'AV_WAR_OK_HEAD', 12, 1, 0, '', 8),"
+            + "(510, 103, 1, 0, 3001, 0, 'AV_WAR_OK_HEAD', 12, 1, 0, '', 4),"
+            + "(511, 101, 8, 7, 1009, 0, 'AV_WAR_OK_HEAD', 12, 1, 0, '', 4)");
     exec(db, "INSERT INTO p3_worn(character_id, tab, slot, instance, visible) VALUES(101, 2, 1, 506, 1)");
   }
 

@@ -11,11 +11,13 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.AppearanceCatalog;
+import org.jfzr.feature.P12StockSaveBridge;
 
 /**
  * 零冲突独立防御胶囊：封堵时装快捷栏（0x2483 / 0x951F）的跨职业、超等级、附加状态条件、非时装背包页源物品与非城镇存活换装绕过。
@@ -24,6 +26,8 @@ public final class L070_AvatarQuickSlotGuard {
   public static final int AVATAR_LOOK_TAB = 2;
   public static final int DEFAULT_AVATAR_BAG_TAB = 4;
   private static final String EXPECTED_INVENTORY_TAB = "AVATAR_TAB";
+  private static final String BLANK_EXPIRE_EXPR =
+      "trim(coalesce(v.expire_time, ''), ' ' || char(9) || char(10) || char(13))";
   private static final Pattern LEVEL_RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
 
   private L070_AvatarQuickSlotGuard() {}
@@ -111,7 +115,7 @@ public final class L070_AvatarQuickSlotGuard {
   }
 
   /**
-   * 对照 P12TownAvatarQuickSlotService.java:L567，确保被替换的原时装始终退回合法时装背包页。
+   * 对照 P12TownAvatarQuickSlotService.java:L647-L651，确保被替换的原时装始终退回合法时装背包页。
    */
   public static int resolveSafeReturnTab(
       int incomingTab, boolean incomingWasWorn, int avatarBagTab) {
@@ -120,6 +124,51 @@ public final class L070_AvatarQuickSlotGuard {
       return safeAvatarTab;
     }
     return incomingTab;
+  }
+
+  /**
+   * 判定提交后同步覆盖表是否请求触发 WearSync 推送（对齐 P12StockSaveBridge.WEAR_SYNC_KEY）。
+   */
+  public static boolean requiresWearSyncFlush(Map<String, Object> overrides) {
+    return overrides != null
+        && Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.WEAR_SYNC_KEY));
+  }
+
+  /**
+   * 校验 0x951F 换装提交后的 WearSync 契约：wearChanged 为真时必须写入 WEAR_SYNC_KEY，否则不得误触发。
+   */
+  public static GuardVerdict verifyPostCommitWearSyncContract(
+      boolean wearChanged, Map<String, Object> overrides) {
+    boolean signaled = requiresWearSyncFlush(overrides);
+    if (wearChanged && !signaled) {
+      return GuardVerdict.reject(
+          "WEAR_SYNC_KEY_MISSING",
+          "wearChanged=true requires P12StockSaveBridge.WEAR_SYNC_KEY=true in overrides");
+    }
+    if (!wearChanged && signaled) {
+      return GuardVerdict.reject(
+          "UNEXPECTED_WEAR_SYNC_KEY",
+          "wearChanged=false must not set P12StockSaveBridge.WEAR_SYNC_KEY");
+    }
+    return GuardVerdict.allow();
+  }
+
+  /**
+   * 校验下游 PostCommitSync 是否按 WEAR_SYNC_KEY 契约消费并调用 WearSync.publish。
+   */
+  public static GuardVerdict verifyWearSyncPublished(
+      boolean wearSyncRequested, boolean wearSyncPublished) {
+    if (wearSyncRequested && !wearSyncPublished) {
+      return GuardVerdict.reject(
+          "WEAR_SYNC_NOT_CONSUMED",
+          "WEAR_SYNC_KEY was signaled but downstream PostCommitSync did not invoke WearSync.publish");
+    }
+    if (!wearSyncRequested && wearSyncPublished) {
+      return GuardVerdict.reject(
+          "UNEXPECTED_WEAR_SYNC_PUBLISH",
+          "WearSync.publish was invoked without WEAR_SYNC_KEY signal");
+    }
+    return GuardVerdict.allow();
   }
 
   private static CandidateRow queryCandidate(
@@ -131,19 +180,21 @@ public final class L070_AvatarQuickSlotGuard {
             : "v.item_serial";
     String sql =
         "SELECT v.tab, v.equipped, v.stack_count,"
-            + " CASE WHEN COALESCE(v.expire_time, '') = ''"
+            + " CASE WHEN "
+            + BLANK_EXPIRE_EXPR
+            + " = ''"
             + " OR julianday(v.expire_time) > julianday('now') THEN 1 ELSE 0 END,"
             + " i.InventoryTab, i.EquipInfo_EquipPart, i.EquipInfo_EquipCategory,"
             + " i.EquipInfo_LimitLevel, i.StatusCondition_key, ch.level, cl.EquipCategories"
             + " FROM character_inventory v"
             + " JOIN ItemInfo i ON (v.item_row_id > 0 AND i.row_id = v.item_row_id AND i.Id = v.item_id)"
             + " OR (v.item_row_id <= 0 AND i.Id = v.item_id)"
-            + " JOIN game_character ch ON ch.id = v.character_id"
+            + " JOIN game_character ch ON ch.id = v.character_id AND ch.delete_at IS NULL"
             + " JOIN ClassInfo cl ON CAST(cl.ClassType AS INTEGER) = ch.class_id"
             + " WHERE v.character_id = ? AND "
             + serialExpr
             + " = ?"
-            + " ORDER BY cl.row_id LIMIT 1";
+            + " ORDER BY cl.rowid LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setLong(2, itemSerial);
