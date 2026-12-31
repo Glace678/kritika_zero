@@ -50,6 +50,7 @@ public final class LoopG13ZenithEndgameRegression {
         testEndlessRiftBlessingsAndResume(db);
         testEndlessRiftAtomicRewardAndLeaderboard(db);
         testEndlessRiftSessionHardening(db);
+        testEndlessRiftOnlineTimeout(db);
       }
       testBossAvatarPhasesMechanicsAndQuota();
       testBossAvatarPersistenceAndGuards(dbPath);
@@ -664,6 +665,294 @@ public final class LoopG13ZenithEndgameRegression {
 
     bb.record("s2", new TimeTravelBlackboxService.TickFrame(2L, -12.5, -3.25, 0, 0, 0, 0L));
     check(bb.frameCount("s2") == 2, "record allows 0 HP and valid negative coordinates");
+  }
+
+  private static void testEndlessRiftOnlineTimeout(Database db) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,name,level,gold) VALUES"
+          + " (601,601,'TimeoutMoveHero',70,10000),(602,602,'TimeoutProgressHero',70,10000),"
+          + " (603,603,'TimeoutRewardHero',70,10000),(604,604,'TimeoutReenterHero',70,10000),"
+          + " (605,605,'TimeoutDbFailHero',70,10000)");
+    }
+    EndlessRiftSessionService rift = new EndlessRiftSessionService();
+    verifyOnlineTimeoutMoveAndProgressDb(db, rift);
+    verifyOnlineTimeoutBlessingDeathRewardDb(db, rift);
+    verifyOnlineTimeoutReenterSeedLockAndStatusDb(db, rift);
+    verifyOnlineTimeoutDbFailureStillEvictsMemory(db, rift);
+    verifyOnlineTimeoutInMemoryDirectCalls(rift);
+  }
+
+  private static void verifyOnlineTimeoutMoveAndProgressDb(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    // 1) OP_RIFT_MOVE blocked and closed in DB when remainingMs == 0
+    Packet enterMove = rift.handleEnter(db, 601L, 71001L, 5001L);
+    check(new PacketReader(enterMove.body()).u32() == 0L, "Char 601 enter succeeded");
+    var stMove = rift.resumeRun(db, 601L).orElseThrow();
+    int openDir = Integer.numberOfTrailingZeros(stMove.doorMasks()[0] & 0x0F);
+    expireInMemorySession(rift, 601L, true);
+    check(rift.remainingMs(601L) == 0L, "remainingMs snapshot reports 0 without mutating DB");
+    check(queryLong(db, "SELECT active FROM rift_sessions WHERE character_id=601") == 1L,
+        "remainingMs must stay read-only and not write DB");
+
+    Packet moveResp = rift.handleMove(db, 601L, openDir);
+    check(new PacketReader(moveResp.body()).u32() == 1L, "Timed-out OP_RIFT_MOVE must return status 1");
+    assertClosedInDbAndMemory(db, rift, 601L);
+
+    // 2) OP_RIFT_PROGRESS blocked when lastUpdatedAt exceeded DEFAULT_RUN_DURATION_MS
+    Packet enterProg = rift.handleEnter(db, 602L, 71002L, 5001L);
+    check(new PacketReader(enterProg.body()).u32() == 0L, "Char 602 enter succeeded");
+    walkToBossForTimeoutTest(rift, db, 602L);
+    expireInMemorySession(rift, 602L, false);
+
+    Packet progResp = rift.handleProgressFloor(db, 602L, 0, true);
+    check(new PacketReader(progResp.body()).u32() == 1L, "Timed-out OP_RIFT_PROGRESS must return status 1");
+    check(queryLong(db, "SELECT current_floor FROM rift_sessions WHERE character_id=602") == 1L
+        && queryLong(db, "SELECT max_cleared_floor FROM rift_sessions WHERE character_id=602") == 0L,
+        "Timed-out OP_RIFT_PROGRESS must not advance floor");
+    check(queryText(db, "SELECT pending_blessings FROM rift_sessions WHERE character_id=602").isEmpty(),
+        "Timed-out OP_RIFT_PROGRESS must not grant pending blessings");
+    assertClosedInDbAndMemory(db, rift, 602L);
+  }
+
+  private static void verifyOnlineTimeoutBlessingDeathRewardDb(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    // Clear floor 1 legally so pendingBlessings & maxClearedFloor=1 exist, then expire online.
+    Packet enter = rift.handleEnter(db, 603L, 71003L, 5001L);
+    check(new PacketReader(enter.body()).u32() == 0L, "Char 603 enter succeeded");
+    walkToBossForTimeoutTest(rift, db, 603L);
+    Packet clear1 = rift.handleProgressFloor(db, 603L, 1, true);
+    check(new PacketReader(clear1.body()).u32() == 0L, "Char 603 floor 1 clear succeeded");
+    String pendingPick = rift.pendingBlessingChoices(603L).getFirst();
+
+    // Expire and verify chooseBlessing throws IllegalStateException and closes session
+    expireInMemorySession(rift, 603L, false);
+    checkThrowsIse(() -> rift.chooseBlessing(db, 603L, pendingPick),
+        "Timed-out chooseBlessing must throw IllegalStateException");
+    check(queryLong(db, "SELECT count(*) FROM rift_session_blessings WHERE character_id=603") == 0L,
+        "Timed-out chooseBlessing must not persist blessing");
+    assertClosedInDbAndMemory(db, rift, 603L);
+
+    // Start another run, clear floor 1, expire, and verify claimReward & handleClaimReward reject
+    Packet enter2 = rift.handleEnter(db, 603L, 71004L, 5001L);
+    check(new PacketReader(enter2.body()).u32() == 0L, "Char 603 re-enter succeeded");
+    walkToBossForTimeoutTest(rift, db, 603L);
+    check(new PacketReader(rift.handleProgressFloor(db, 603L, 0, true).body()).u32() == 0L,
+        "Char 603 second run floor 1 clear succeeded");
+    long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=603");
+    expireInMemorySession(rift, 603L, true);
+
+    Packet claimPkt = rift.handleClaimReward(db, 603L, 1);
+    check(new PacketReader(claimPkt.body()).u32() == 1L, "Timed-out OP_RIFT_CLAIM_REWARD must return status 1");
+    var directClaim = rift.claimReward(db, 603L, 1);
+    check(!directClaim.claimed() && !directClaim.alreadyClaimed(),
+        "Timed-out claimReward must return claimed=false");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=603") == goldBefore,
+        "Timed-out claimReward must not credit gold");
+    check(queryLong(db, "SELECT count(*) FROM rift_reward_claims WHERE character_id=603") == 0L,
+        "Timed-out claimReward must not write rift_reward_claims");
+    check(queryLong(db, "SELECT count(*) FROM rift_leaderboard WHERE character_id=603") == 0L,
+        "Timed-out claimReward must not write rift_leaderboard");
+    assertClosedInDbAndMemory(db, rift, 603L);
+
+    // Verify recordDeath throws IllegalStateException and closes session on timeout
+    check(new PacketReader(rift.handleEnter(db, 603L, 71005L, 5001L).body()).u32() == 0L,
+        "Char 603 third run enter succeeded");
+    expireInMemorySession(rift, 603L, false);
+    checkThrowsIse(() -> rift.recordDeath(db, 603L),
+        "Timed-out recordDeath must throw IllegalStateException");
+    assertClosedInDbAndMemory(db, rift, 603L);
+  }
+
+  private static void verifyOnlineTimeoutReenterSeedLockAndStatusDb(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    // Uncleared run (maxClearedFloor==0) times out online -> OP_RIFT_ENTER same week locks seed
+    Packet enter1 = rift.handleEnter(db, 604L, 88001L, 5002L);
+    check(new PacketReader(enter1.body()).u32() == 0L, "Char 604 enter succeeded");
+    long initialSeed = queryLong(db, "SELECT seed FROM rift_sessions WHERE character_id=604");
+    expireInMemorySession(rift, 604L, false);
+
+    // Direct re-enter without prior move/status must expire old session and open new run with locked seed
+    Packet reenterSameWeek = rift.handleEnter(db, 604L, 99002L, 5002L);
+    check(new PacketReader(reenterSameWeek.body()).u32() == 0L, "Char 604 re-enter after timeout succeeded");
+    check(queryLong(db, "SELECT seed FROM rift_sessions WHERE character_id=604") == initialSeed,
+        "Uncleared timed-out run must keep locked seed on same-week re-enter");
+    check(rift.remainingMs(604L) > EndlessRiftSessionService.DEFAULT_RUN_DURATION_MS - 30_000L,
+        "Re-entered run after timeout must have fresh remainingMs");
+
+    // Verify OP_RIFT_STATUS directly expires timed-out in-memory session and updates DB
+    expireInMemorySession(rift, 604L, true);
+    Packet status = rift.handleQueryStatus(db, 604L);
+    check(new PacketReader(status.body()).u32() == 1L, "Timed-out OP_RIFT_STATUS must return status 1");
+    assertClosedInDbAndMemory(db, rift, 604L);
+  }
+
+  private static void verifyOnlineTimeoutDbFailureStillEvictsMemory(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    check(new PacketReader(rift.handleEnter(db, 605L, 71006L, 5001L).body()).u32() == 0L,
+        "Char 605 enter succeeded");
+    var st = rift.resumeRun(db, 605L).orElseThrow();
+    int openDir = Integer.numberOfTrailingZeros(st.doorMasks()[0] & 0x0F);
+    expireInMemorySession(rift, 605L, true);
+
+    try (Connection conn = db.open(); Statement s = conn.createStatement()) {
+      s.execute("CREATE TRIGGER rift_fail_timeout_update BEFORE UPDATE ON rift_sessions"
+          + " BEGIN SELECT RAISE(ABORT,'timeout db write offline'); END");
+    }
+    Packet moveWhileDbDown;
+    try {
+      moveWhileDbDown = rift.handleMove(db, 605L, openDir);
+    } finally {
+      try (Connection conn = db.open(); Statement s = conn.createStatement()) {
+        s.execute("DROP TRIGGER IF EXISTS rift_fail_timeout_update");
+      }
+    }
+    check(new PacketReader(moveWhileDbDown.body()).u32() == 1L,
+        "Timeout DB failure in handleMove must still return status 1");
+    checkThrowsIse(() -> rift.floorPhase(605L),
+        "Expired session must be evicted from memory even when DB timeout write fails");
+  }
+
+  private static void verifyOnlineTimeoutInMemoryDirectCalls(EndlessRiftSessionService rift) throws Exception {
+    // 1) moveDirection throws ISE & evicts
+    var s1 = rift.startRun(9601L, 12345L, 5003L);
+    int openDir = Integer.numberOfTrailingZeros(s1.doorMasks()[0] & 0x0F);
+    expireInMemorySession(rift, 9601L, true);
+    checkThrowsIse(() -> rift.moveDirection(9601L, openDir),
+        "In-memory timed-out moveDirection must throw IllegalStateException");
+    check(rift.resumeRun(null, 9601L).isEmpty(), "In-memory timed-out session must not resume");
+
+    // 2) observePlayerDodgeAndAdvance throws ISE & does not advance
+    var s2 = rift.startRun(9602L, 12346L, 5003L);
+    for (int dir : shortestPathForTimeoutTest(s2.doorMasks(), s2.currentCell(), s2.bossCell())) {
+      rift.moveDirection(9602L, dir);
+    }
+    expireInMemorySession(rift, 9602L, false);
+    checkThrowsIse(() -> rift.observePlayerDodgeAndAdvance(9602L, 0, true),
+        "In-memory timed-out observePlayerDodgeAndAdvance must throw IllegalStateException");
+    check(new PacketReader(rift.handleQueryStatus(9602L).body()).u32() == 1L,
+        "In-memory timed-out status must return 1");
+
+    // 3) recordDeath, chooseBlessing, claimReward in pure memory mode
+    var s3 = rift.startRun(9603L, 12347L, 5003L);
+    for (int dir : shortestPathForTimeoutTest(s3.doorMasks(), s3.currentCell(), s3.bossCell())) {
+      rift.moveDirection(9603L, dir);
+    }
+    rift.observePlayerDodgeAndAdvance(9603L, 0, true);
+    String pick = rift.pendingBlessingChoices(9603L).getFirst();
+    expireInMemorySession(rift, 9603L, true);
+    checkThrowsIse(() -> rift.chooseBlessing(null, 9603L, pick),
+        "In-memory timed-out chooseBlessing must throw IllegalStateException");
+
+    rift.startRun(9604L, 12348L, 5003L);
+    expireInMemorySession(rift, 9604L, false);
+    checkThrowsIse(() -> rift.recordDeath(9604L),
+        "In-memory timed-out recordDeath must throw IllegalStateException");
+
+    var s5 = rift.startRun(9605L, 12349L, 5003L);
+    for (int dir : shortestPathForTimeoutTest(s5.doorMasks(), s5.currentCell(), s5.bossCell())) {
+      rift.moveDirection(9605L, dir);
+    }
+    rift.observePlayerDodgeAndAdvance(9605L, 0, true);
+    expireInMemorySession(rift, 9605L, true);
+    var memClaim = rift.claimReward(null, 9605L, 1);
+    check(!memClaim.claimed() && !memClaim.alreadyClaimed(),
+        "In-memory timed-out claimReward must return claimed=false");
+  }
+
+  private static void assertClosedInDbAndMemory(
+      Database db, EndlessRiftSessionService rift, long characterId) throws Exception {
+    check(new PacketReader(rift.handleQueryStatus(db, characterId).body()).u32() == 1L,
+        "OP_RIFT_STATUS after timeout must return status 1 for char " + characterId);
+    check(rift.resumeRun(db, characterId).isEmpty(),
+        "resumeRun after timeout must return empty for char " + characterId);
+    check(queryLong(db, "SELECT active FROM rift_sessions WHERE character_id=" + characterId) == 0L,
+        "DB active must be 0 after timeout for char " + characterId);
+    check("EXITED".equals(queryText(db, "SELECT floor_phase FROM rift_sessions WHERE character_id=" + characterId)),
+        "DB floor_phase must be EXITED after timeout for char " + characterId);
+    check(queryLong(db, "SELECT remaining_ms FROM rift_sessions WHERE character_id=" + characterId) == 0L,
+        "DB remaining_ms must be 0 after timeout for char " + characterId);
+  }
+
+  private static void expireInMemorySession(
+      EndlessRiftSessionService rift, long characterId, boolean zeroRemainingDirectly) throws Exception {
+    java.lang.reflect.Field sessionsField = EndlessRiftSessionService.class.getDeclaredField("sessions");
+    sessionsField.setAccessible(true);
+    Map<?, ?> sessionsMap = (Map<?, ?>) sessionsField.get(rift);
+    Object session = sessionsMap.get(characterId);
+    check(session != null, "Expected active in-memory session for char " + characterId);
+    if (zeroRemainingDirectly) {
+      java.lang.reflect.Field remField = session.getClass().getDeclaredField("remainingMs");
+      remField.setAccessible(true);
+      remField.setLong(session, 0L);
+    } else {
+      java.lang.reflect.Field updatedField = session.getClass().getDeclaredField("lastUpdatedAt");
+      updatedField.setAccessible(true);
+      updatedField.setLong(session,
+          System.currentTimeMillis() - EndlessRiftSessionService.DEFAULT_RUN_DURATION_MS - 1_000L);
+    }
+  }
+
+  private static void walkToBossForTimeoutTest(
+      EndlessRiftSessionService rift, Database db, long characterId) {
+    var st = rift.resumeRun(db, characterId).orElseThrow();
+    for (int dir : shortestPathForTimeoutTest(st.doorMasks(), st.currentCell(), st.bossCell())) {
+      Packet step = rift.handleMove(db, characterId, dir);
+      check(new PacketReader(step.body()).u32() == 0L, "Timeout test BFS move must succeed");
+    }
+  }
+
+  private static List<Integer> shortestPathForTimeoutTest(byte[] doorMasks, int start, int target) {
+    int[] dr = {-1, 0, 1, 0};
+    int[] dc = {0, 1, 0, -1};
+    int[] prevCell = new int[doorMasks.length];
+    int[] prevDir = new int[doorMasks.length];
+    Arrays.fill(prevCell, -1);
+    Arrays.fill(prevDir, -1);
+    java.util.ArrayDeque<Integer> queue = new java.util.ArrayDeque<>();
+    prevCell[start] = start;
+    queue.add(start);
+    while (!queue.isEmpty()) {
+      int cur = queue.removeFirst();
+      if (cur == target) {
+        break;
+      }
+      int r = cur / 6;
+      int c = cur % 6;
+      for (int dir = 0; dir < 4; dir++) {
+        if ((doorMasks[cur] & (1 << dir)) == 0) {
+          continue;
+        }
+        int next = (r + dr[dir]) * 6 + (c + dc[dir]);
+        if (prevCell[next] == -1) {
+          prevCell[next] = cur;
+          prevDir[next] = dir;
+          queue.addLast(next);
+        }
+      }
+    }
+    check(prevCell[target] != -1, "Boss cell must be reachable via WFC doors");
+    List<Integer> path = new java.util.ArrayList<>();
+    for (int cur = target; cur != start; cur = prevCell[cur]) {
+      path.add(prevDir[cur]);
+    }
+    java.util.Collections.reverse(path);
+    return path;
+  }
+
+  private static void checkThrowsIse(Runnable action, String msg) {
+    try {
+      action.run();
+    } catch (IllegalStateException expected) {
+      return;
+    }
+    throw new AssertionError("FAIL: " + msg);
+  }
+
+  private static String queryText(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
+      check(rs.next(), "Expected row for " + sql);
+      return rs.getString(1);
+    }
   }
 
   private static long queryLong(Database db, String sql) throws Exception {
