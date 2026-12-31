@@ -55,7 +55,8 @@ final class BankItemTransfers {
       String expireTime,
       String bindType,
       String inventoryTab,
-      boolean metadataMissing) {}
+      boolean metadataMissing,
+      int isBound) {}
 
   record ItemMetadata(long rowId, String bindType, String inventoryTab) {}
 
@@ -123,11 +124,13 @@ final class BankItemTransfers {
   private static DepositSource readBagSlot(
       Connection connection, long characterId, int tab, int slot) throws SQLException {
     boolean hasExpire = hasTableColumn(connection, "character_inventory", "expire_time");
+    boolean hasIsBound = hasTableColumn(connection, "character_inventory", "is_bound");
     String expireCol = hasExpire ? "expire_time" : "NULL";
+    String isBoundCol = hasIsBound ? "COALESCE(is_bound,0)" : "0";
     String sql =
         "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,"
             + "COALESCE(option_choice,''),COALESCE(enhance_level,0),COALESCE(grade,''),"
-            + "COALESCE(durability,0)," + expireCol + " "
+            + "COALESCE(durability,0)," + expireCol + "," + isBoundCol + " "
             + "FROM character_inventory WHERE character_id=? AND equipped=0 AND tab=? AND slot_index=?";
     try (var findCharacterInventory = connection.prepareStatement(sql)) {
       findCharacterInventory.setLong(1, characterId);
@@ -155,7 +158,8 @@ final class BankItemTransfers {
             rows.getInt(9),
             rows.getString(10),
             rows.getDouble(11),
-            rows.getString(12));
+            rows.getString(12),
+            rows.getInt(13));
       }
     }
   }
@@ -166,17 +170,18 @@ final class BankItemTransfers {
       int enhancement,
       String grade,
       double durability,
-      String expireTime)
+      String expireTime,
+      int isBound)
       throws SQLException {
     long resolvedRowId = bag.itemRowId();
     if (!hasItemInfoMetadataColumns(connection)) {
       return new DepositSource(
-          bag, resolvedRowId, enhancement, grade, durability, expireTime, null, null, false);
+          bag, resolvedRowId, enhancement, grade, durability, expireTime, null, null, false, isBound);
     }
     ItemMetadata metadata = resolveItemMetadata(connection, bag.itemRowId(), bag.itemId());
     if (metadata == null) {
       return new DepositSource(
-          bag, resolvedRowId, enhancement, grade, durability, expireTime, null, null, true);
+          bag, resolvedRowId, enhancement, grade, durability, expireTime, null, null, true, isBound);
     }
     if (bag.itemRowId() <= 0 && metadata.rowId() > 0) {
       resolvedRowId = metadata.rowId();
@@ -190,7 +195,8 @@ final class BankItemTransfers {
         expireTime,
         metadata.bindType(),
         metadata.inventoryTab(),
-        false);
+        false,
+        isBound);
   }
 
   static void requireBankableItem(int toCategory, DepositSource deposit) {
@@ -206,14 +212,25 @@ final class BankItemTransfers {
     if ("QUEST_TAB".equals(tab) || "PENDING".equals(tab)) {
       throw new IllegalArgumentException("Quest or pending items cannot be stored in bank");
     }
-    if (toCategory >= 1 && !TradeModels.isTradable(deposit.bindType(), rawTab)) {
-      throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
+    if (toCategory >= 1) {
+      boolean instanceBound =
+          TradeModels.isInstanceBoundForTrade(
+              deposit.bindType(), deposit.isBound(), deposit.enhancement());
+      if (!TradeModels.isTradable(deposit.bindType(), rawTab, instanceBound)) {
+        throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
+      }
     }
   }
 
   static void requireSharedBankable(Connection connection, BankItem item) throws SQLException {
     ItemMetadata metadata = resolveItemMetadata(connection, item.itemRowId(), item.itemId());
-    if (metadata == null || !TradeModels.isTradable(metadata.bindType(), metadata.inventoryTab())) {
+    if (metadata == null) {
+      throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
+    }
+    boolean instanceBound =
+        TradeModels.isInstanceBoundForTrade(
+            metadata.bindType(), item.isBound(), item.enhanceLevel());
+    if (!TradeModels.isTradable(metadata.bindType(), metadata.inventoryTab(), instanceBound)) {
       throw new IllegalArgumentException("Bound or non-tradable item cannot enter shared bank");
     }
   }
@@ -251,7 +268,8 @@ final class BankItemTransfers {
       int enhanceLevel,
       String grade,
       double durability,
-      String optionChoice) {
+      String optionChoice,
+      int isBound) {
     static MergeItem from(BankItem item) {
       return from(item, item.itemRowId());
     }
@@ -264,7 +282,8 @@ final class BankItemTransfers {
           item.enhanceLevel(),
           item.grade(),
           item.durability(),
-          item.optionChoice());
+          item.optionChoice(),
+          item.isBound());
     }
 
     static MergeItem from(DepositSource source) {
@@ -276,7 +295,8 @@ final class BankItemTransfers {
           source.enhancement(),
           source.grade(),
           source.durability(),
-          bag.optionChoice());
+          bag.optionChoice(),
+          source.isBound());
     }
   }
 
@@ -294,7 +314,8 @@ final class BankItemTransfers {
             && incoming.enhanceLevel() == 0
             && Objects.equals(existing.grade(), incoming.grade())
             && Double.compare(existing.durability(), incoming.durability()) == 0
-            && Objects.equals(existing.optionChoice(), incoming.optionChoice());
+            && Objects.equals(existing.optionChoice(), incoming.optionChoice())
+            && existing.isBound() == incoming.isBound();
     if (!sameAttributes) {
       throw new IllegalArgumentException(occupiedMessage);
     }
@@ -331,8 +352,8 @@ final class BankItemTransfers {
       requireAffected(
           EconomyTransaction.change(
               connection,
-              "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice) "
-                  + "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+              "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,enhance_level,grade,durability,option_choice,is_bound) "
+                  + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
               owner,
               toCategory,
               toPage,
@@ -343,7 +364,8 @@ final class BankItemTransfers {
               enh,
               deposit.grade(),
               deposit.durability(),
-              bagBefore.optionChoice()),
+              bagBefore.optionChoice(),
+              deposit.isBound()),
           1);
       BankItem stored = findSlot(connection, owner, toCategory, toPage, toSlot);
       if (hasStatus) {
@@ -544,46 +566,9 @@ final class BankItemTransfers {
     boolean hasSerialCols =
         TradeModels.columnExists(connection, "character_inventory", "item_serial")
             && TradeModels.columnExists(connection, "character_inventory", "slot_key");
-    if (hasSerialCols) {
-      long serial = InventorySerialAllocator.nextLowSerial(connection);
-      requireAffected(
-          EconomyTransaction.change(
-              connection,
-              "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
-                  + "item_serial_hi,item_row_id,item_id,tab,stack_count,equipped,enhance_level,"
-                  + "grade,durability,option_choice) VALUES(?,?,?,?,0,?,?,?,?,0,?,?,?,?)",
-              characterId,
-              SlotKey.of(toSlot),
-              toSlot,
-              serial,
-              resolvedItemRowId,
-              src.itemId(),
-              toTab,
-              count,
-              src.enhanceLevel(),
-              src.grade(),
-              src.durability(),
-              src.optionChoice()),
-          1);
-    } else {
-      requireAffected(
-          EconomyTransaction.change(
-              connection,
-              "INSERT INTO character_inventory(character_id,slot_index,item_row_id,item_id,tab,"
-                  + "stack_count,equipped,enhance_level,grade,durability,option_choice) "
-                  + "VALUES(?,?,?,?,?,?,0,?,?,?,?)",
-              characterId,
-              toSlot,
-              resolvedItemRowId,
-              src.itemId(),
-              toTab,
-              count,
-              src.enhanceLevel(),
-              src.grade(),
-              src.durability(),
-              src.optionChoice()),
-          1);
-    }
+    boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
+    insertWithdrawnRow(
+        connection, characterId, src, resolvedItemRowId, toTab, toSlot, count, hasSerialCols, hasIsBound);
     long insertedId = EconomyTransaction.lastId(connection);
     restoreBankStatusToEquipment(connection, src.id(), insertedId);
     restoreBankExtAttrsToEquipment(connection, src.id(), characterId, insertedId);
@@ -598,6 +583,66 @@ final class BankItemTransfers {
         src.optionChoice());
   }
 
+  private static void insertWithdrawnRow(
+      Connection connection,
+      long characterId,
+      BankItem src,
+      long resolvedItemRowId,
+      int toTab,
+      int toSlot,
+      int count,
+      boolean hasSerialCols,
+      boolean hasIsBound)
+      throws SQLException {
+    if (hasSerialCols) {
+      long serial = InventorySerialAllocator.nextLowSerial(connection);
+      if (hasIsBound) {
+        requireAffected(
+            EconomyTransaction.change(
+                connection,
+                "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                    + "item_serial_hi,item_row_id,item_id,tab,stack_count,equipped,enhance_level,"
+                    + "grade,durability,option_choice,is_bound) VALUES(?,?,?,?,0,?,?,?,?,0,?,?,?,?,?)",
+                characterId, SlotKey.of(toSlot), toSlot, serial, resolvedItemRowId, src.itemId(),
+                toTab, count, src.enhanceLevel(), src.grade(), src.durability(), src.optionChoice(),
+                src.isBound()),
+            1);
+      } else {
+        requireAffected(
+            EconomyTransaction.change(
+                connection,
+                "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+                    + "item_serial_hi,item_row_id,item_id,tab,stack_count,equipped,enhance_level,"
+                    + "grade,durability,option_choice) VALUES(?,?,?,?,0,?,?,?,?,0,?,?,?,?)",
+                characterId, SlotKey.of(toSlot), toSlot, serial, resolvedItemRowId, src.itemId(),
+                toTab, count, src.enhanceLevel(), src.grade(), src.durability(), src.optionChoice()),
+            1);
+      }
+      return;
+    }
+    if (hasIsBound) {
+      requireAffected(
+          EconomyTransaction.change(
+              connection,
+              "INSERT INTO character_inventory(character_id,slot_index,item_row_id,item_id,tab,"
+                  + "stack_count,equipped,enhance_level,grade,durability,option_choice,is_bound) "
+                  + "VALUES(?,?,?,?,?,?,0,?,?,?,?,?)",
+              characterId, toSlot, resolvedItemRowId, src.itemId(), toTab, count,
+              src.enhanceLevel(), src.grade(), src.durability(), src.optionChoice(), src.isBound()),
+          1);
+      return;
+    }
+    requireAffected(
+        EconomyTransaction.change(
+            connection,
+            "INSERT INTO character_inventory(character_id,slot_index,item_row_id,item_id,tab,"
+                + "stack_count,equipped,enhance_level,grade,durability,option_choice) "
+                + "VALUES(?,?,?,?,?,?,0,?,?,?,?)",
+            characterId, toSlot, resolvedItemRowId, src.itemId(), toTab, count,
+            src.enhanceLevel(), src.grade(), src.durability(), src.optionChoice()),
+        1);
+  }
+
   record Address(long owner, int category, int page, int slot) {
     BankItem read(Connection connection) throws SQLException {
       return findSlot(connection, owner, category, page, slot);
@@ -606,11 +651,11 @@ final class BankItemTransfers {
     void insert(Connection connection, BankItem item, int count) throws SQLException {
       String insert = """
           INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,
-            enhance_level,grade,durability,option_choice) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+            enhance_level,grade,durability,option_choice,is_bound) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
           """;
       requireAffected(EconomyTransaction.change(connection, insert, owner, category, page, slot,
           item.itemRowId(), item.itemId(), count, item.enhanceLevel(), item.grade(),
-          item.durability(), item.optionChoice()), 1);
+          item.durability(), item.optionChoice(), item.isBound()), 1);
     }
   }
 

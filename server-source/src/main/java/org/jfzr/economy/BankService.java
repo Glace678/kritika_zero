@@ -54,7 +54,33 @@ public final class BankService {
       int enhanceLevel,
       String grade,
       double durability,
-      String optionChoice) {}
+      String optionChoice,
+      int isBound) {
+    public BankItem(
+        long id,
+        int page,
+        int slot,
+        long itemRowId,
+        String itemId,
+        int stackCount,
+        int enhanceLevel,
+        String grade,
+        double durability,
+        String optionChoice) {
+      this(
+          id,
+          page,
+          slot,
+          itemRowId,
+          itemId,
+          stackCount,
+          enhanceLevel,
+          grade,
+          durability,
+          optionChoice,
+          0);
+    }
+  }
 
   public record BankState(int category, long gold, int capacity, int totalItems) {}
 
