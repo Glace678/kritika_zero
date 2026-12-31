@@ -8,6 +8,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
@@ -148,6 +149,7 @@ final class CashShopStore {
       insertStorage.setInt(6, offer.units());
       insertStorage.executeUpdate();
     }
+    long storageId = P12EntitlementTransactions.lastInsertRowId(connection);
     try (var updateAccount =
         connection.prepareStatement(
             "UPDATE account SET cash_point=cash_point-?,bound_cash_point=bound_cash_point-? WHERE"
@@ -174,6 +176,11 @@ final class CashShopStore {
       insertLog.executeUpdate();
     }
     long purchaseLogId = P12EntitlementTransactions.lastInsertRowId(connection);
+    long now = System.currentTimeMillis();
+    if (storageId > 0L && purchaseLogId > 0L) {
+      insertOrderMetaInTx(
+          connection, storageId, purchaseLogId, account, character, id, price, cashCost, boundCost, now);
+    }
     if (purchaseLogId > 0L && cashCost > 0) {
       long oidProduct = P12EntitlementTransactions.resolveOidProduct(connection, id);
       P12EntitlementTransactions.recordPointRebateInTx(
@@ -183,7 +190,7 @@ final class CashShopStore {
           (int) character,
           oidProduct,
           cashCost,
-          System.currentTimeMillis());
+          now);
     }
     org.jfzr.economy.zenith.CashPointJournal.consume(
         connection, 0xC30D, null, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);
@@ -260,19 +267,231 @@ final class CashShopStore {
     if (meta.itemCount() > 1 && row.stackCount() > 0 && row.stackCount() < meta.itemCount()) {
       throw new BusinessRejectionException("Partially split storage item cannot be refunded");
     }
-    int refundAmount = loadRefundablePaidAmount(connection, resolvedAccount, characterId, row.productId());
+    int refundableCash =
+        loadRefundablePaidAmount(connection, resolvedAccount, characterId, row.productId());
     markStorageRefunded(connection, row.storageId(), characterId);
-    int cashAfter = creditRefundCash(connection, resolvedAccount, refundAmount);
+    int netCashRefund =
+        settlePurchaseRebateOnCancelInTx(
+            connection,
+            resolvedAccount,
+            characterId,
+            row.storageId(),
+            row.productId(),
+            refundableCash);
+    int cashAfter =
+        netCashRefund > 0
+            ? creditRefundCash(connection, resolvedAccount, netCashRefund)
+            : readAccountCashPoint(connection, resolvedAccount);
     if (meta.hasSoldCount()) {
       decrementSoldCount(connection, row.productId());
     }
-    insertRefundLog(connection, resolvedAccount, characterId, row.productId(), refundAmount, cashAfter);
+    insertRefundLog(
+        connection, resolvedAccount, characterId, row.productId(), netCashRefund, cashAfter);
     return true;
   }
 
   private record StorageCancelRow(long storageId, String productId, int stackCount) {}
 
   private record ProductRefundMeta(int itemCount, boolean hasSoldCount) {}
+
+  private record RebateLedgerRow(long ledgerId, long rebatePoints, String status) {}
+
+  private static void ensureOrderMetaTableInTx(Connection connection) throws SQLException {
+    if (TradeModels.tableExists(connection, "cash_purchase_order_meta")) {
+      return;
+    }
+    try (Statement st = connection.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS cash_purchase_order_meta ("
+              + "storage_id INTEGER PRIMARY KEY,"
+              + "purchase_log_id INTEGER NOT NULL UNIQUE,"
+              + "account_id INTEGER NOT NULL,"
+              + "character_id INTEGER NOT NULL,"
+              + "product_id TEXT NOT NULL,"
+              + "price_point INTEGER NOT NULL,"
+              + "cash_cost INTEGER NOT NULL,"
+              + "bound_cost INTEGER NOT NULL DEFAULT 0,"
+              + "rebate_settled_points INTEGER NOT NULL DEFAULT 0,"
+              + "created_at INTEGER NOT NULL)");
+    }
+  }
+
+  private static void insertOrderMetaInTx(
+      Connection connection,
+      long storageId,
+      long purchaseLogId,
+      long accountId,
+      long characterId,
+      String productId,
+      int pricePoint,
+      int cashCost,
+      int boundCost,
+      long createdAt)
+      throws SQLException {
+    ensureOrderMetaTableInTx(connection);
+    String sql =
+        "INSERT INTO cash_purchase_order_meta("
+            + "storage_id, purchase_log_id, account_id, character_id, product_id,"
+            + " price_point, cash_cost, bound_cost, rebate_settled_points, created_at)"
+            + " VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?)";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, storageId);
+      stmt.setLong(2, purchaseLogId);
+      stmt.setLong(3, accountId);
+      stmt.setLong(4, characterId);
+      stmt.setString(5, productId);
+      stmt.setInt(6, pricePoint);
+      stmt.setInt(7, cashCost);
+      stmt.setInt(8, boundCost);
+      stmt.setLong(9, createdAt);
+      stmt.executeUpdate();
+    }
+  }
+
+  private static int settlePurchaseRebateOnCancelInTx(
+      Connection connection,
+      long accountId,
+      int characterId,
+      long storageId,
+      String productId,
+      int refundableCash)
+      throws SQLException {
+    ensureOrderMetaTableInTx(connection);
+    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
+      return refundableCash;
+    }
+    long mappedPurchaseLogId = loadOrderMetaPurchaseLogId(connection, storageId, accountId, characterId);
+    boolean hasOrderMeta = mappedPurchaseLogId > 0L;
+    RebateLedgerRow ledger =
+        hasOrderMeta
+            ? loadRebateLedgerByPurchaseLogId(connection, mappedPurchaseLogId, accountId)
+            : loadLegacyUnsettledRebateLedger(connection, accountId, characterId, productId);
+    if (ledger == null) {
+      return refundableCash;
+    }
+    String status = ledger.status() == null ? "" : ledger.status().trim().toUpperCase(Locale.ROOT);
+    if ("PENDING".equals(status)) {
+      revokePendingRebateInTx(connection, ledger.ledgerId(), accountId, System.currentTimeMillis());
+      return refundableCash;
+    }
+    if ("CLAIMED".equals(status)) {
+      return clawbackClaimedRebateInTx(
+          connection, ledger, accountId, storageId, hasOrderMeta, refundableCash);
+    }
+    throw new BusinessRejectionException("Rebate ledger already settled: " + status);
+  }
+
+  private static long loadOrderMetaPurchaseLogId(
+      Connection connection, long storageId, long accountId, int characterId) throws SQLException {
+    String sql =
+        "SELECT purchase_log_id FROM cash_purchase_order_meta"
+            + " WHERE storage_id = ? AND account_id = ? AND character_id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, storageId);
+      stmt.setLong(2, accountId);
+      stmt.setInt(3, characterId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static RebateLedgerRow loadRebateLedgerByPurchaseLogId(
+      Connection connection, long purchaseLogId, long accountId) throws SQLException {
+    String sql =
+        "SELECT ledger_id, rebate_points, status FROM p12_cashshop_point_ledger"
+            + " WHERE purchase_log_id = ? AND account_id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, purchaseLogId);
+      stmt.setLong(2, accountId);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new RebateLedgerRow(rows.getLong(1), rows.getLong(2), rows.getString(3));
+      }
+    }
+  }
+
+  private static RebateLedgerRow loadLegacyUnsettledRebateLedger(
+      Connection connection, long accountId, int characterId, String productId)
+      throws SQLException {
+    long oidProduct = P12EntitlementTransactions.resolveOidProduct(connection, productId);
+    String sql =
+        "SELECT ledger_id, rebate_points, status FROM p12_cashshop_point_ledger"
+            + " WHERE account_id = ? AND character_id = ? AND oid_product = ?"
+            + " AND status IN ('PENDING', 'CLAIMED')"
+            + " ORDER BY ledger_id DESC LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, accountId);
+      stmt.setInt(2, characterId);
+      stmt.setLong(3, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        return new RebateLedgerRow(rows.getLong(1), rows.getLong(2), rows.getString(3));
+      }
+    }
+  }
+
+  private static void revokePendingRebateInTx(
+      Connection connection, long ledgerId, long accountId, long now) throws SQLException {
+    String sql =
+        "UPDATE p12_cashshop_point_ledger"
+            + " SET status = 'REVOKED', rebate_points = 0, claimed_at = ?"
+            + " WHERE ledger_id = ? AND account_id = ? AND status = 'PENDING'";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, now);
+      stmt.setLong(2, ledgerId);
+      stmt.setLong(3, accountId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Pending rebate ledger status changed concurrently");
+      }
+    }
+  }
+
+  private static int clawbackClaimedRebateInTx(
+      Connection connection,
+      RebateLedgerRow ledger,
+      long accountId,
+      long storageId,
+      boolean hasOrderMeta,
+      int refundableCash)
+      throws SQLException {
+    long rebatePoints = ledger.rebatePoints();
+    if (rebatePoints < 0L || rebatePoints > refundableCash) {
+      throw new BusinessRejectionException("Claimed rebate exceeds refundable cash");
+    }
+    String sql =
+        "UPDATE p12_cashshop_point_ledger SET status = 'CLAWBACK'"
+            + " WHERE ledger_id = ? AND account_id = ? AND status = 'CLAIMED'";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, ledger.ledgerId());
+      stmt.setLong(2, accountId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Claimed rebate ledger status changed concurrently");
+      }
+    }
+    if (hasOrderMeta) {
+      recordOrderMetaRebateSettledInTx(connection, storageId, accountId, rebatePoints);
+    }
+    return refundableCash - (int) rebatePoints;
+  }
+
+  private static void recordOrderMetaRebateSettledInTx(
+      Connection connection, long storageId, long accountId, long rebatePoints)
+      throws SQLException {
+    String sql =
+        "UPDATE cash_purchase_order_meta SET rebate_settled_points = ?"
+            + " WHERE storage_id = ? AND account_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, rebatePoints);
+      stmt.setLong(2, storageId);
+      stmt.setLong(3, accountId);
+      stmt.executeUpdate();
+    }
+  }
 
   private static boolean hasCancelTables(Connection connection) throws SQLException {
     return TradeModels.tableExists(connection, "character_cash_storage")
@@ -401,11 +620,19 @@ final class CashShopStore {
         throw new BusinessRejectionException("Account refund update failed");
       }
     }
+    return readAccountCashPoint(connection, accountId);
+  }
+
+  private static int readAccountCashPoint(Connection connection, long accountId)
+      throws SQLException {
     try (PreparedStatement read =
         connection.prepareStatement("SELECT cash_point FROM account WHERE id = ?")) {
       read.setLong(1, accountId);
       try (ResultSet rows = read.executeQuery()) {
-        return rows.next() ? rows.getInt(1) : refundAmount;
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Account not found for refund");
+        }
+        return rows.getInt(1);
       }
     }
   }
