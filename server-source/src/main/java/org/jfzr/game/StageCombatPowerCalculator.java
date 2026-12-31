@@ -43,6 +43,9 @@ public final class StageCombatPowerCalculator {
           "critical_Min", 0.0,
           "critical_Max", 6.0);
 
+  private static final Set<String> POSITIVE_REQUIRED_KEYS =
+      Set.of("percent", "primary_step", "attack_factor");
+
   private final Database db;
 
   public StageCombatPowerCalculator(Database inputDb) {
@@ -60,13 +63,17 @@ public final class StageCombatPowerCalculator {
       boolean usedFallback,
       boolean clamped) {}
 
-  private record LookupValue<T>(T value, boolean fallback, String reason) {
+  private record LookupValue<T>(T value, boolean fallback, List<String> reasons) {
     static <T> LookupValue<T> exact(T value) {
-      return new LookupValue<>(value, false, null);
+      return new LookupValue<>(value, false, List.of());
     }
 
     static <T> LookupValue<T> fallback(T value, String reason) {
-      return new LookupValue<>(value, true, reason);
+      return new LookupValue<>(value, true, List.of(reason));
+    }
+
+    static <T> LookupValue<T> fallback(T value, List<String> reasons) {
+      return new LookupValue<>(value, true, List.copyOf(reasons));
     }
   }
 
@@ -140,15 +147,15 @@ public final class StageCombatPowerCalculator {
 
   private static List<String> collectFallbackReasons(
       LookupValue<?> settings, LookupValue<?> primaryStatusId, LookupValue<?> requiredCritical) {
-    List<String> reasons = new ArrayList<>(3);
-    if (settings.fallback() && settings.reason() != null) {
-      reasons.add(settings.reason());
+    List<String> reasons = new ArrayList<>(4);
+    if (settings.fallback()) {
+      reasons.addAll(settings.reasons());
     }
-    if (primaryStatusId.fallback() && primaryStatusId.reason() != null) {
-      reasons.add(primaryStatusId.reason());
+    if (primaryStatusId.fallback()) {
+      reasons.addAll(primaryStatusId.reasons());
     }
-    if (requiredCritical.fallback() && requiredCritical.reason() != null) {
-      reasons.add(requiredCritical.reason());
+    if (requiredCritical.fallback()) {
+      reasons.addAll(requiredCritical.reasons());
     }
     return List.copyOf(reasons);
   }
@@ -185,28 +192,74 @@ public final class StageCombatPowerCalculator {
       return LookupValue.fallback(settings, "missing_table:stage_combat_power_setting");
     }
     Set<String> matchedRequiredKeys = new HashSet<>();
+    Set<String> invalidReasons = new TreeSet<>();
     try (Statement statement = connection.createStatement();
         ResultSet rows =
             statement.executeQuery("SELECT key,value FROM stage_combat_power_setting")) {
       while (rows.next()) {
-        String key = rows.getString(1);
-        double value = rows.getDouble(2);
-        if (key == null || rows.wasNull() || !Double.isFinite(value)) {
-          continue;
-        }
-        settings.put(key, value);
-        if (NATIVE_DEFAULTS.containsKey(key)) {
-          matchedRequiredKeys.add(key);
-        }
+        applySettingRow(
+            rows.getString(1), rows.getObject(2), settings, matchedRequiredKeys, invalidReasons);
       }
+    }
+    List<String> fallbackReasons = new ArrayList<>(invalidReasons);
+    if (settings.get("critical_Min") > settings.get("critical_Max")) {
+      settings.put("critical_Min", NATIVE_DEFAULTS.get("critical_Min"));
+      settings.put("critical_Max", NATIVE_DEFAULTS.get("critical_Max"));
+      fallbackReasons.add("invalid_setting_range:critical_Min>critical_Max");
     }
     if (matchedRequiredKeys.size() < NATIVE_DEFAULTS.size()) {
       Set<String> missingKeys = new TreeSet<>(NATIVE_DEFAULTS.keySet());
       missingKeys.removeAll(matchedRequiredKeys);
-      return LookupValue.fallback(
-          settings, "missing_setting_keys:" + String.join(",", missingKeys));
+      fallbackReasons.add("missing_setting_keys:" + String.join(",", missingKeys));
     }
-    return LookupValue.exact(settings);
+    return fallbackReasons.isEmpty()
+        ? LookupValue.exact(settings)
+        : LookupValue.fallback(settings, fallbackReasons);
+  }
+
+  private static void applySettingRow(
+      String key,
+      Object rawValue,
+      Map<String, Double> settings,
+      Set<String> matchedRequiredKeys,
+      Set<String> invalidReasons) {
+    if (key == null) {
+      return;
+    }
+    boolean required = NATIVE_DEFAULTS.containsKey(key);
+    Double parsed = parseFiniteSettingValue(rawValue);
+    if (parsed == null || (POSITIVE_REQUIRED_KEYS.contains(key) && parsed <= 0.0)) {
+      if (required) {
+        settings.put(key, NATIVE_DEFAULTS.get(key));
+        matchedRequiredKeys.remove(key);
+        invalidReasons.add("invalid_setting:" + key);
+      }
+      return;
+    }
+    settings.put(key, parsed);
+    if (required) {
+      matchedRequiredKeys.add(key);
+    }
+  }
+
+  private static Double parseFiniteSettingValue(Object raw) {
+    double parsed;
+    if (raw instanceof Number number) {
+      parsed = number.doubleValue();
+    } else if (raw instanceof String text) {
+      String trimmed = text.trim();
+      if (trimmed.isEmpty()) {
+        return null;
+      }
+      try {
+        parsed = Double.parseDouble(trimmed);
+      } catch (NumberFormatException ex) {
+        return null;
+      }
+    } else {
+      return null;
+    }
+    return Double.isFinite(parsed) ? parsed : null;
   }
 
   private static LookupValue<String> loadPrimaryStatusId(Connection connection, String classId)
