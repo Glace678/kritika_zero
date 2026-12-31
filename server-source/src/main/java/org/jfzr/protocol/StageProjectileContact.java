@@ -242,7 +242,7 @@ final class StageProjectileContact {
     }
     String skillId = skill == null ? null : skill.skillId();
     if (!projectileContactAllowed(
-            room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId)
+            room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId, now)
         || !verifyProjectileAuthority(
             room, clientSession, fromPlayer, targetSerial, npcSerial, skill, now)) {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
@@ -286,42 +286,36 @@ final class StageProjectileContact {
       int npcSerial,
       double authoritativeDamage,
       long now) {
-    if (!Double.isFinite(authoritativeDamage) || authoritativeDamage < 0.0) {
-      return false;
-    }
-    if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
-      return true;
-    }
-    Vec origin = room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
-    Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
-    if (origin == null || targetPos == null) {
-      return false;
-    }
-    var rangeSignal =
-        CombatConsistencyValidator.range(
-            origin, targetPos, 0, 0, MAX_PROJECTILE_RANGE, 1200.0, 300L);
-    if (!rangeSignal.allowedEvent()) {
-      recordIntegrityViolation(room, clientSession, rangeSignal);
-      return false;
-    }
-    return true;
+    return projectileContactAllowed(
+        room, clientSession, fromPlayer, npcSerial, authoritativeDamage, null, now);
   }
 
   static boolean projectileContactAllowed(
       StageCombatState room, Session clientSession, boolean fromPlayer, int npcSerial, double authoritativeDamage) {
-    return projectileContactAllowed(room, clientSession, fromPlayer, npcSerial, authoritativeDamage, (String) null);
+    return projectileContactAllowed(
+        room, clientSession, fromPlayer, npcSerial, authoritativeDamage, null, System.nanoTime());
   }
 
   static boolean projectileContactAllowed(
       StageCombatState room, Session clientSession, boolean fromPlayer, int npcSerial,
       double authoritativeDamage, String skillId) {
+    return projectileContactAllowed(
+        room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId, System.nanoTime());
+  }
+
+  static boolean projectileContactAllowed(
+      StageCombatState room, Session clientSession, boolean fromPlayer, int npcSerial,
+      double authoritativeDamage, String skillId, long now) {
     if (!Double.isFinite(authoritativeDamage) || authoritativeDamage < 0.0) {
       return false;
     }
     if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
       return true;
     }
-    Vec origin = finitePosition(clientSession.scenePosition());
+    Vec origin =
+        room == null
+            ? null
+            : room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
     if (origin == null) {
       return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
     }
@@ -366,7 +360,13 @@ final class StageProjectileContact {
     if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null || !projectileAuthorityEnabled()) {
       return true;
     }
-    Vec origin = rawPosition(clientSession.scenePosition());
+    Vec origin =
+        room == null
+            ? null
+            : room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
+    if (origin == null) {
+      return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
+    }
     Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
     ContactLedger ledger = ledgerFor(room);
     synchronized (ledger) {

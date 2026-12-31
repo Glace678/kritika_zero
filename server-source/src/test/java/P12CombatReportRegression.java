@@ -215,20 +215,34 @@ public final class P12CombatReportRegression {
 
       // Baseline position sync -> OK
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(100f, 0f, 100f, 1000)),
+          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(700, 100f, 0f, 100f, 1000)),
           null, null);
       check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "baseline position ok");
       check(session.scenePosition()[0] == 100f, "baseline position written");
 
-      // Teleport under observe-only mode -> DISCONTINUITY recorded, write still allowed
+      // Wrong serial / non-finite / out-of-bounds under observe-only mode -> rejected without polluting state
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(8000f, 0f, 100f, 1050)),
+          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(999, 250f, 0f, 100f, 1010)),
+          null, null);
+      check(session.scenePosition()[0] == 100f, "wrong-serial position sync does not overwrite scenePosition");
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(700, Float.NaN, 0f, 100f, 1020)),
+          null, null);
+      check(session.scenePosition()[0] == 100f, "NaN position sync does not overwrite scenePosition");
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(700, 200_000f, 0f, 100f, 1030)),
+          null, null);
+      check(session.scenePosition()[0] == 100f, "out-of-bounds position sync does not overwrite scenePosition");
+
+      // Teleport under observe-only mode -> DISCONTINUITY recorded, scenePosition overwrite blocked
+      P12CombatReports.handle(
+          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(700, 8000f, 0f, 100f, 1050)),
           null, null);
       check(
           FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
           "teleport triggers DISCONTINUITY");
       check(hasCategory(db, Signal.Kind.DISCONTINUITY), "DISCONTINUITY recorded in SessionObservations");
-      check(session.scenePosition()[0] == 8000f, "observe-only mode preserves scenePosition write");
+      check(session.scenePosition()[0] == 100f, "observe-only mode blocks teleport scenePosition overwrite");
 
       // Enable enforcement gate
       System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
@@ -241,14 +255,14 @@ public final class P12CombatReportRegression {
           null, null);
       check(session.scenePosition()[0] == 500f, "rebirth warp updated scenePosition");
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(550f, 0f, 500f, 1200)),
+          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(700, 550f, 0f, 500f, 1200)),
           null, null);
       check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "post-rebirth movement ok");
       check(session.scenePosition()[0] == 550f, "post-rebirth position written");
 
       // Teleport under enforceReports=true -> blocked, scenePosition unchanged
       P12CombatReports.handle(
-          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(9500f, 0f, 500f, 1250)),
+          db, session, new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(700, 9500f, 0f, 500f, 1250)),
           null, null);
       check(
           FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.DISCONTINUITY,
@@ -1541,11 +1555,15 @@ public final class P12CombatReportRegression {
           geometry.latestAcceptedPosition(t1, 2_000_000_000L) != null,
           "player anchored at world origin (0, 0, 0)");
 
-      // Target at world origin (0, 0, 0) is valid (not treated as null)
+      // Target at (0, 0, 0) fails closed via unified resolveTargetPosition; non-zero in-range target allowed
       session.lootPosition(9001, new float[] {0f, 0f, 0f});
       check(
+          !(boolean) contactAllowed.invoke(null, room, session, true, 9001, 100.0, t1),
+          "zero (0, 0, 0) target fails closed in unified projectileContactAllowed");
+      session.lootPosition(9001, new float[] {50f, 0f, 0f});
+      check(
           (boolean) contactAllowed.invoke(null, room, session, true, 9001, 100.0, t1),
-          "world origin (0, 0, 0) target allowed in range");
+          "in-range target from world origin (0, 0, 0) allowed");
 
       // Out-of-range target from world origin (0, 0, 0) blocked even when enforceReports=false
       session.lootPosition(9002, new float[] {5000f, 0f, 0f});

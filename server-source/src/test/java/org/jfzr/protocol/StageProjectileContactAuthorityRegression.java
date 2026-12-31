@@ -19,6 +19,7 @@ import org.jfzr.combat.NativeShotProfile;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.RegisteredProjectileCatalog;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.session.Session;
 
 public final class StageProjectileContactAuthorityRegression {
@@ -48,7 +49,7 @@ public final class StageProjectileContactAuthorityRegression {
 
   private static void testProbe03UnregisteredMultiHit(Path root, DamageFormulaEngine engine) {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {0.0f, 0.0f, 0.0f});
+    Session session = createSession(room, new float[] {0.0f, 0.0f, 0.0f});
     int[] targets = {2001, 2002, 2003};
     registerMonster(room, session, 2001, new float[] {1500.0f, 0.0f, 0.0f});
     registerMonster(room, session, 2002, new float[] {1500.0f, 50.0f, 0.0f});
@@ -70,7 +71,7 @@ public final class StageProjectileContactAuthorityRegression {
 
   private static void testPierceBudgetEnforcement(Path root, DamageFormulaEngine engine) throws Exception {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
     int[] targets = {3001, 3002, 3003, 3004};
     for (int i = 0; i < targets.length; i++) {
       registerMonster(room, session, targets[i], new float[] {300.0f + i * 20.0f, 0.0f, 0.0f});
@@ -93,12 +94,12 @@ public final class StageProjectileContactAuthorityRegression {
   private static void testMovingProjectileMinFlightTime(Path root, DamageFormulaEngine engine)
       throws Exception {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    long t0 = System.nanoTime();
+    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f}, t0);
     registerMonster(room, session, 4001, new float[] {150.0f, 0.0f, 0.0f});
     registerMonster(room, session, 4002, new float[] {1650.0f, 0.0f, 0.0f});
     installCastWindow(room.casts, "MOVING_SHOT", 202L, 4);
 
-    long t0 = System.nanoTime();
     long minFlight =
         NativeShotProfile.minFlightTimeNanos(
             1500.0, 1000.0, StageProjectileContact.FLIGHT_LATENCY_TOLERANCE_NANOS);
@@ -125,7 +126,7 @@ public final class StageProjectileContactAuthorityRegression {
   private static void testLegitimateMeleeAndMonsterCounterAttack(
       Path root, DamageFormulaEngine engine) {
     StageCombatState room = createRoom(root, engine);
-    Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
     registerMonster(room, session, 5001, new float[] {200.0f, 0.0f, 0.0f});
 
     List<Integer> opcodes = new ArrayList<>();
@@ -213,15 +214,35 @@ public final class StageProjectileContactAuthorityRegression {
     return room;
   }
 
-  private static Session createSession(float[] pos) {
+  private static Session createSession(StageCombatState room, float[] pos) {
+    return createSession(room, pos, System.nanoTime());
+  }
+
+  private static Session createSession(StageCombatState room, float[] pos, long now) {
     Session session = new Session("test-authority", null, null);
     session.playerSerial(PLAYER_SERIAL);
     session.villageEntry(false);
+    session.identityFrameSent(true);
     session.combatPlayerHp(1000.0);
     session.scenePosition(pos);
+    session.sceneDirection(new float[] {1.0f, 0.0f, 0.0f});
     session.actorStatusValues(
         Map.of("MaxHp", 1000.0, "AttackPower", 250.0, "Armor", 10.0, "HitRating", 100.0));
+    Packet p1 = new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, pos, 1000));
+    Packet p2 = new Packet(P12CombatReports.OP_POSITION_SYNC, positionSyncBody(PLAYER_SERIAL, pos, 1050));
+    room.geometry.observe(session, p1, now - 50_000_000L);
+    room.geometry.observe(session, p2, now);
     return session;
+  }
+
+  private static byte[] positionSyncBody(int serial, float[] pos, int ts) {
+    ByteBuffer buf = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(serial);
+    buf.putFloat(pos[0]);
+    buf.putFloat(pos[1]);
+    buf.putFloat(pos[2]);
+    buf.putInt(ts);
+    return buf.array();
   }
 
   private static void registerMonster(
