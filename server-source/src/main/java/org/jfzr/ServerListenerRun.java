@@ -32,6 +32,7 @@ import org.jfzr.handler.WorldStatusHandler;
 import org.jfzr.launcher.LauncherApi;
 import org.jfzr.net.TcpService;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L060_BuffDetachAndScopeGuard;
 import org.jfzr.session.Stage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -163,7 +164,11 @@ public final class ServerListenerRun implements AutoCloseable {
   private void startSchedulers(
       boolean buff, boolean ai, boolean auctionExpiry, long auctionExpiryIntervalSec) {
     if (buff) {
-      buffScheduler = new BuffTickScheduler(this::broadcast, null);
+      buffScheduler =
+          new BuffTickScheduler(
+              L060_BuffDetachAndScopeGuard.createScopedEmitter(
+                  context.sessions(), context::sendPacket),
+              null);
       org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(buffScheduler);
       buffScheduler.start();
     }
