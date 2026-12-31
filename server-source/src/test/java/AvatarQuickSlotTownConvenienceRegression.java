@@ -4,6 +4,9 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更 P12TownConvenienceService 或 P12InventoryTransformService 后运行 java -ea AvatarQuickSlotTownConvenienceRegression。
  */
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -11,22 +14,37 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.TreeMap;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.EquipmentMigration;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12TownConvenienceService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.protocol.RoleCreatedProjection;
+import org.jfzr.protocol.RolePartialNativeCodec;
+import org.jfzr.protocol.RolePlayerInfoNativeCodec;
+import org.jfzr.protocol.RoleProtocolDefaults;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.jfzr.util.SlotKey;
 
 public final class AvatarQuickSlotTownConvenienceRegression {
@@ -535,6 +553,612 @@ public final class AvatarQuickSlotTownConvenienceRegression {
         "adjacent pet stat pct branch routes to P12PetTransformBridge unaffected");
   }
 
+  private static Path resolveResourceRoot() {
+    for (Path candidate :
+        List.of(
+            Path.of("../resource-minimal"),
+            Path.of("resource-minimal"),
+            Path.of("../Resource"),
+            Path.of("Resource"))) {
+      if (Files.isDirectory(candidate.resolve("Common/Script/Formula"))) {
+        return candidate.toAbsolutePath().normalize();
+      }
+    }
+    throw new IllegalStateException("Cannot locate resource-minimal/Common/Script/Formula");
+  }
+
+  private static GameContext createTestContext(Database db) throws Exception {
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(ServerConfig.load(), db);
+  }
+
+  private static List<Packet> tryHandleAndDrain(
+      GameContext ctx, Session session, EmbeddedChannel channel, int opcode, byte[] body) {
+    boolean handled = P12WaveRouter.tryHandle(ctx, session, new Packet(opcode, body));
+    check(handled, "tryHandle handled 0x" + Integer.toHexString(opcode));
+    List<Packet> out = new ArrayList<>();
+    for (ByteBuf buf = channel.readOutbound(); buf != null; buf = channel.readOutbound()) {
+      try {
+        int len = buf.readUnsignedShortLE();
+        buf.readUnsignedShortLE();
+        int op = buf.readUnsignedShortLE();
+        byte[] payload = new byte[len - FrameCodec.HEADER_LEN];
+        buf.readBytes(payload);
+        out.add(new Packet(op, payload));
+      } finally {
+        buf.release();
+      }
+    }
+    return out;
+  }
+
+  private static boolean hasOpcode(List<Packet> packets, int opcode) {
+    for (Packet p : packets) {
+      if (p.opcode() == opcode) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static Packet findOpcode(List<Packet> packets, int opcode) {
+    for (Packet p : packets) {
+      if (p.opcode() == opcode) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  private static Database openFullGameDb(Path dbPath) throws Exception {
+    Properties props = new Properties();
+    props.setProperty("solo.balance.enabled", "true");
+    Database db = new Database(dbPath.toString(), SoloBalance.from(props));
+    db.applySchema();
+    EquipmentMigration.apply(db);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      if (!org.jfzr.economy.TradeModels.columnExists(conn, "character_inventory", "expire_time")) {
+        st.execute("ALTER TABLE character_inventory ADD COLUMN expire_time TEXT DEFAULT ''");
+      }
+      for (String colDef :
+          List.of(
+              "gender INTEGER DEFAULT 0",
+              "revive_stone INTEGER DEFAULT 0",
+              "revive_stone_daily INTEGER DEFAULT 0",
+              "revive_stone_pccafe INTEGER DEFAULT 0",
+              "daily_time TEXT DEFAULT ''")) {
+        String colName = colDef.split(" ")[0];
+        if (!org.jfzr.economy.TradeModels.columnExists(conn, "game_character", colName)) {
+          st.execute("ALTER TABLE game_character ADD COLUMN " + colDef);
+        }
+      }
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_fatigue(character_id INTEGER PRIMARY KEY,"
+              + " business_day TEXT NOT NULL, base_spent INTEGER NOT NULL DEFAULT 0,"
+              + " membership_spent INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS fatigue_rule(id INTEGER PRIMARY KEY CHECK(id=1),"
+              + " base_max INTEGER NOT NULL DEFAULT 70, source TEXT NOT NULL DEFAULT 'test')");
+      st.execute("INSERT OR REPLACE INTO fatigue_rule VALUES(1, 70, 'test')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS vip_fatigue_rule(vip_step TEXT NOT NULL, step_level INTEGER"
+              + " NOT NULL, bonus INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'test',"
+              + " PRIMARY KEY(vip_step, step_level))");
+      st.execute(
+          "INSERT OR REPLACE INTO vip_fatigue_rule VALUES"
+              + "('NONE',0,0,'test'),('BRONZE',1,20,'test')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+              + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute(
+          "INSERT OR REPLACE INTO InventoryExtendLevelInfo VALUES(1, 48, 0, 'GeneralInfo_CN.xml')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_progression("
+              + "character_id INTEGER PRIMARY KEY, skill_points INTEGER DEFAULT 0)");
+      if (!org.jfzr.economy.TradeModels.columnExists(conn, "character_progress", "tutorial_end_at")) {
+        st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT DEFAULT ''");
+      }
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT NOT NULL DEFAULT '')");
+      st.execute(
+          "INSERT OR REPLACE INTO guild_rule(key, value) VALUES"
+              + "('novice_leave_level', '50'),"
+              + "('novice_join_level', '1'),"
+              + "('novice_id', 'novice_guild'),"
+              + "('novice_name', 'Novice')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id"
+              + " TEXT NOT NULL UNIQUE,promotion TEXT NOT NULL DEFAULT '',master_character_id"
+              + " INTEGER,level INTEGER NOT NULL DEFAULT 1,capacity INTEGER NOT NULL,novice"
+              + " INTEGER NOT NULL DEFAULT 0,hidden INTEGER NOT NULL DEFAULT 0,notice_title TEXT"
+              + " NOT NULL DEFAULT '',notice_content TEXT NOT NULL DEFAULT '',notice_writer TEXT"
+              + " NOT NULL DEFAULT '',notice_time INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT"
+              + " NULL DEFAULT CURRENT_TIMESTAMP)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY,guild_id"
+              + " INTEGER NOT NULL,grade TEXT NOT NULL,memo TEXT NOT NULL DEFAULT '',title TEXT"
+              + " NOT NULL DEFAULT '',contribution INTEGER NOT NULL DEFAULT 0,coin INTEGER NOT"
+              + " NULL DEFAULT 0,joined_at INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_novice_guild(character_id INTEGER PRIMARY"
+              + " KEY,state TEXT NOT NULL CHECK(state IN ('JOINED','LEAVED')),updated_at INTEGER"
+              + " NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS guild_application(guild_id INTEGER NOT NULL,character_id"
+              + " INTEGER NOT NULL,memo TEXT NOT NULL DEFAULT '',created_at INTEGER NOT"
+              + " NULL,PRIMARY KEY(guild_id,character_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS guild_invitation(guild_id INTEGER NOT NULL,character_id"
+              + " INTEGER NOT NULL,inviter_id INTEGER NOT NULL,created_at INTEGER NOT"
+              + " NULL,PRIMARY KEY(guild_id,character_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS Skill("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, IsCatalapisSkill TEXT DEFAULT 'false',"
+              + " OwnerClassType TEXT DEFAULT '', UsableClassTypeList TEXT DEFAULT '',"
+              + " SkillDetailInfo_MinLevelToLearn INTEGER DEFAULT 99)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS equipment_slot_map("
+              + "slot TEXT, equip_tab TEXT, tab_index INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+              + " inventory_tab TEXT, enabled INTEGER NOT NULL DEFAULT 1,"
+              + " required_unlock TEXT DEFAULT '', PRIMARY KEY(tab_index, slot_index))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS inventory_tab_map("
+              + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL,"
+              + " name_cn TEXT NOT NULL, evidence TEXT)");
+      st.execute(
+          "INSERT OR REPLACE INTO inventory_tab_map VALUES"
+              + "(0,'ROLE','EQUIPMENT_TAB','Equip','test'),"
+              + "(4,'AVATAR','AVATAR_TAB','Avatar','test')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p3_worn("
+              + "character_id INTEGER NOT NULL, tab INTEGER NOT NULL, slot INTEGER NOT NULL,"
+              + " instance INTEGER NOT NULL UNIQUE, visible INTEGER NOT NULL DEFAULT 1,"
+              + " PRIMARY KEY(character_id, tab, slot))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p3_dye("
+              + "instance INTEGER NOT NULL, channel INTEGER NOT NULL, color INTEGER NOT NULL,"
+              + " PRIMARY KEY(instance, channel))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p3_status_revision("
+              + "character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p3_guild_rule("
+              + "id INTEGER PRIMARY KEY CHECK(id=1), fatigue INTEGER NOT NULL,"
+              + " sp INTEGER NOT NULL, skill TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p3_guild_level("
+              + "level INTEGER PRIMARY KEY, threshold INTEGER NOT NULL UNIQUE)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p3_guild_skill("
+              + "gid INTEGER NOT NULL, skill TEXT NOT NULL, level INTEGER NOT NULL,"
+              + " expire_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(gid, skill))");
+      for (String op : List.of("INSERT", "UPDATE", "DELETE")) {
+        String ref = op.equals("DELETE") ? "OLD" : "NEW";
+        st.execute(
+            "CREATE TRIGGER IF NOT EXISTS p3_rev_p3_worn_" + op
+                + " AFTER " + op + " ON p3_worn BEGIN"
+                + " INSERT INTO p3_status_revision VALUES(" + ref + ".character_id, 1)"
+                + " ON CONFLICT(character_id) DO UPDATE SET revision=revision+1; END");
+      }
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS DefaultStatusData("
+              + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+      st.execute(
+          "INSERT OR REPLACE INTO DefaultStatusData VALUES"
+              + "(1,'AttackPower','Float',''),"
+              + "(2,'CriticalRating','Float',''),"
+              + "(3,'Strength','Float',''),"
+              + "(4,'MaxHp','Float',''),"
+              + "(5,'Defense','Float','')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS account_vip("
+              + "account_id INTEGER PRIMARY KEY, vip_point INTEGER DEFAULT 0, membership_expire TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS vip_level_rule("
+              + "level INTEGER PRIMARY KEY, min_point INTEGER, tier TEXT, sub INTEGER)");
+      st.execute(
+          "INSERT OR REPLACE INTO vip_level_rule VALUES(0,0,'NONE',0),(1,100,'BRONZE',1)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS vip_effect_status("
+              + "vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_avatar_visibility("
+              + "character_id INTEGER, tab INTEGER, slot INTEGER, visible INTEGER,"
+              + " PRIMARY KEY(character_id, tab, slot))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_hidden_equipment("
+              + "character_id INTEGER, selector INTEGER, hidden INTEGER,"
+              + " PRIMARY KEY(character_id, selector))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS tutorial_progress_marker("
+              + "tutorial_id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_tutorial_state("
+              + "character_id INTEGER, tutorial_id TEXT, PRIMARY KEY(character_id, tutorial_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ui_tutorial_notice_policy("
+              + "tutorial_id TEXT PRIMARY KEY, suppress_notice INTEGER DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_combat_power_setting("
+              + "key TEXT PRIMARY KEY, value REAL NOT NULL)");
+      st.execute(
+          "INSERT OR REPLACE INTO stage_combat_power_setting VALUES"
+              + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
+              + "('primary_step_bonus',0.03),('attack_factor',1.0),"
+              + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
+              + "('critical_Min',0.0),('critical_Max',6.0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement("
+              + "level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
+      st.execute(
+          "INSERT OR REPLACE INTO stage_combat_power_critical_requirement VALUES(60, 1800.0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS Quest("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, Category TEXT, src_file TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest("
+              + "character_id INTEGER, quest_id TEXT, state TEXT, on_notice INTEGER DEFAULT 0,"
+              + " notice_order INTEGER, PRIMARY KEY(character_id, quest_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS quest_rule_definition("
+              + "quest_id TEXT PRIMARY KEY, category TEXT DEFAULT '')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_history("
+              + "character_id INTEGER, quest_id TEXT, completed_at TEXT, submitted_at TEXT,"
+              + " archived_at TEXT, completed_count INTEGER DEFAULT 1,"
+              + " PRIMARY KEY(character_id, quest_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_item_quick_slot("
+              + "character_id INTEGER NOT NULL, skill_tab INTEGER NOT NULL DEFAULT 0,"
+              + " slot INTEGER NOT NULL, item_id TEXT NOT NULL,"
+              + " PRIMARY KEY(character_id, skill_tab, slot))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quick_slot_state("
+              + "character_id INTEGER PRIMARY KEY, initialized INTEGER NOT NULL DEFAULT 1,"
+              + " manually_changed INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS role_protocol_inventory_group("
+              + "tab_index INTEGER PRIMARY KEY, slot_count INTEGER NOT NULL DEFAULT 0)");
+      for (int t = 0; t < 13; t++) {
+        st.execute("INSERT OR REPLACE INTO role_protocol_inventory_group VALUES(" + t + ", 0)");
+      }
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_selected_title("
+              + "character_id INTEGER NOT NULL, slot INTEGER NOT NULL, title_id TEXT NOT NULL,"
+              + " oid INTEGER NOT NULL, PRIMARY KEY(character_id, slot))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_title("
+              + "character_id INTEGER NOT NULL, oid INTEGER NOT NULL, title_id TEXT NOT NULL,"
+              + " PRIMARY KEY(character_id, title_id))");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS quest_title_definition("
+              + "title_id TEXT PRIMARY KEY, definition_xml TEXT)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat("
+              + "character_id INTEGER, status_key TEXT, value REAL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ClassInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT,"
+              + " ActionListId TEXT, StageDefaultActionId TEXT, VillageDefaultActionId TEXT,"
+              + " DefaultCustomizing_SelectedSkinColorIndex INTEGER DEFAULT 0,"
+              + " BaseStatusId TEXT DEFAULT '', DefaultQuest TEXT DEFAULT '')");
+      st.execute(
+          "INSERT OR REPLACE INTO ClassInfo VALUES"
+              + "(1,'WARRIOR','1','WarriorAction','Idle','VillageIdle',0,'','')");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT,"
+              + " ItemLevel TEXT DEFAULT '1', EquipInfo_MaxDurability REAL DEFAULT 100.0,"
+              + " EquipInfo_Identified TEXT DEFAULT 'true', EquipInfo_Status_key TEXT,"
+              + " EquipInfo_Status_value TEXT, EquipInfo_SpecificIdentifyTableId TEXT DEFAULT '',"
+              + " Grade TEXT DEFAULT 'RARE', MaxStackCount INTEGER DEFAULT 1,"
+              + " MaxPossessionLimit INTEGER DEFAULT 0, src_file TEXT DEFAULT '',"
+              + " EquipInfo_BaseStatusId TEXT DEFAULT '',"
+              + " EquipInfo_PetInfoId TEXT DEFAULT '',"
+              + " EquipInfo_EquipmentSetInfoId TEXT DEFAULT '')");
+      st.execute(
+          "INSERT OR REPLACE INTO ItemInfo(row_id,Id,InventoryTab,EquipInfo_EquipPart,"
+              + "EquipInfo_Status_key,EquipInfo_Status_value) VALUES"
+              + "(1,'AVATAR_FACE_A','AVATAR_TAB','FACE','AttackPower','50.0'),"
+              + "(2,'AVATAR_HEAD_A','AVATAR_TAB','HEAD','AttackPower','120.0'),"
+              + "(3,'AVATAR_BACK_LOCKED','AVATAR_TAB','BACK','AttackPower','80.0')");
+      st.execute("INSERT OR REPLACE INTO account(id,login,password_hash) VALUES(10,'SyncAcc','')");
+      st.execute(
+          "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+              + " VALUES(201,10,0,'SyncHero',1,60,50000)");
+      st.execute(
+          "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+              + " VALUES(202,10,1,'EmptyHero',1,60,50000)");
+      st.execute(
+          "INSERT OR REPLACE INTO character_fatigue VALUES(201,'2026-01-01',0,0),(202,'2026-01-01',0,0)");
+      st.execute("INSERT OR REPLACE INTO character_progression VALUES(201,0),(202,0)");
+    }
+    String resRoot = resolveResourceRoot().toString();
+    org.jfzr.data.RoleProtocolMigration.apply(db, resRoot);
+    return db;
+  }
+
+  private static Map<Integer, Map<Integer, Long>> wireListToQuickSlots(Object rawList) {
+    Map<Integer, Map<Integer, Long>> out = new TreeMap<>();
+    if (!(rawList instanceof List<?> outer)) {
+      return out;
+    }
+    for (Object slotObj : outer) {
+      @SuppressWarnings("unchecked")
+      Map<String, Object> slotMap = (Map<String, Object>) slotObj;
+      int slotIdx = ((Number) slotMap.get("Key")).intValue();
+      Map<Integer, Long> inner = new TreeMap<>();
+      for (Object partObj : (List<?>) slotMap.get("Value")) {
+        @SuppressWarnings("unchecked")
+        Map<String, Object> partMap = (Map<String, Object>) partObj;
+        inner.put(
+            ((Number) partMap.get("Key")).intValue(),
+            ((Number) partMap.get("Value")).longValue());
+      }
+      out.put(slotIdx, inner);
+    }
+    return out;
+  }
+
+  private static void scenario6OnlineTownAliveGateAndWearSync(Path dir) throws Exception {
+    String prevResourceRoot = System.getProperty("jfzr.resourceRoot");
+    Path realRes = resolveResourceRoot();
+    Path testRes = dir.resolve("test-res");
+    Path formulaDir = testRes.resolve("Common/Script/Formula");
+    Files.createDirectories(formulaDir);
+    try (var stream = Files.list(realRes.resolve("Common/Script/Formula"))) {
+      for (Path p : stream.toList()) {
+        if (Files.isRegularFile(p)) {
+          Files.copy(p, formulaDir.resolve(p.getFileName()),
+              java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+      }
+    }
+    Path dbResDir = testRes.resolve("Common/Database");
+    Files.createDirectories(dbResDir.resolve("Item"));
+    Files.writeString(
+        dbResDir.resolve("Item/AvatarDyeColorInfo.xml"),
+        "<Root><AvatarDyeColorInfo><ColorInfoList>"
+            + "<item><key value=\"0\"/><value value=\"(1.0,1.0,1.0,1.0)\"/></item>"
+            + "</ColorInfoList></AvatarDyeColorInfo></Root>");
+    Files.writeString(
+        dbResDir.resolve("GuildInfo.xml"),
+        "<Root><GuildInfo>"
+            + "<MaxLevel value=\"1\"/>"
+            + "<ConnectionGainGuildXp value=\"1\"/>"
+            + "<SpentFatigueGainGuildXp value=\"1\"/>"
+            + "<SpGainPerLevelUp value=\"1\"/>"
+            + "<XpTable><item value=\"0\"/></XpTable>"
+            + "<Skills><item><Id value=\"GUILD_PASSIVE_0\"/></item></Skills>"
+            + "</GuildInfo></Root>");
+    System.setProperty("jfzr.resourceRoot", testRes.toString());
+    Database db = openFullGameDb(dir.resolve("sync-wear.db"));
+    try (GameContext ctx = createTestContext(db)) {
+      long serialFace = (3L << 32) | 3001L;
+      long serialHead = (3L << 32) | 3002L;
+      long serialLocked = (3L << 32) | 3003L;
+      insertInv(db, 201, 4, 0, serialFace, "AVATAR_FACE_A", 1, 0);
+      insertInv(db, 201, 4, -1, serialHead, "AVATAR_HEAD_A", 2, 1);
+      insertInv(db, 201, 4, 2, serialLocked, "AVATAR_BACK_LOCKED", 3, 0);
+      long headInst =
+          queryLong(db, "SELECT id FROM character_inventory WHERE character_id=201 AND item_id='AVATAR_HEAD_A'");
+      // Place AVATAR_HEAD_A in attribute avatar slot (tab=1, slot=1) with tab=2 slot=1 empty
+      exec(db, "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(201,1,1," + headInst + ",1)");
+
+      EmbeddedChannel ch = new EmbeddedChannel();
+      Session hero = new Session("sync-hero", ch, Stage.GAME);
+      hero.account("SyncAcc");
+      hero.accountId(10L);
+      hero.selectCharacter(ctx.characters().findById(201));
+      hero.playerSerial(20101);
+      hero.villageEntry(true);
+      hero.combatPlayerHp(1000.0);
+
+      // Register slot 0 -> FACE (in bag), slot 1 -> HEAD (currently in p3_worn tab=1)
+      List<Packet> reg0 =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+              encodeRegistReq(0, Map.of(0, serialFace)));
+      check(decodeRegistReply(findOpcode(reg0, 0x9031)).result() == 0, "register slot 0 in town succeeds");
+      List<Packet> reg1 =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+              encodeRegistReq(1, Map.of(1, serialHead)));
+      check(decodeRegistReply(findOpcode(reg1, 0x9031)).result() == 0, "register slot 1 (tab=1 attr avatar) succeeds");
+
+      // PR1-A: Non-town online session rejected with zero DB changes & zero WearSync
+      List<String> wornBeforeGate =
+          dumpTable(db, "SELECT character_id,tab,slot,instance FROM p3_worn ORDER BY 1,2,3");
+      List<String> invBeforeGate =
+          dumpTable(db, "SELECT id,tab,slot_index,equipped FROM character_inventory ORDER BY 1");
+      hero.villageEntry(false);
+      List<Packet> nonTownOut =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(0));
+      check(decodeEquipResult(findOpcode(nonTownOut, 0x1E1F)) != 0, "non-town 0x951F rejected by gate");
+      check(!hasOpcode(nonTownOut, 56648) && !hasOpcode(nonTownOut, 8730), "non-town 0x951F emits no WearSync");
+
+      // Dead town online session rejected too
+      hero.villageEntry(true);
+      hero.combatPlayerHp(0.0);
+      List<Packet> deadOut =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(0));
+      check(decodeEquipResult(findOpcode(deadOut, 0x1E1F)) != 0, "dead town 0x951F rejected by gate");
+      check(!hasOpcode(deadOut, 56648) && !hasOpcode(deadOut, 8730), "dead town 0x951F emits no WearSync");
+      check(
+          wornBeforeGate.equals(
+              dumpTable(db, "SELECT character_id,tab,slot,instance FROM p3_worn ORDER BY 1,2,3")),
+          "p3_worn unchanged after gated 0x951F");
+      check(
+          invBeforeGate.equals(
+              dumpTable(db, "SELECT id,tab,slot_index,equipped FROM character_inventory ORDER BY 1")),
+          "character_inventory unchanged after gated 0x951F");
+
+      // PR1-B: Valid alive town 0x951F equip from bag triggers 60812 + WearSync (56648/48117/16326) + 8730
+      hero.combatPlayerHp(1000.0);
+      List<Packet> equipBagOut =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(0));
+      check(decodeEquipResult(findOpcode(equipBagOut, 0x1E1F)) == 0, "alive town 0x951F succeeds");
+      check(hasOpcode(equipBagOut, 60812), "valid 0x951F emits 60812 inventory sync");
+      check(hasOpcode(equipBagOut, 56648), "valid 0x951F WearSync emits 56648");
+      check(hasOpcode(equipBagOut, 48117), "valid 0x951F WearSync emits 48117");
+      check(hasOpcode(equipBagOut, 16326), "valid 0x951F WearSync emits 16326");
+      check(hasOpcode(equipBagOut, 8730), "valid 0x951F WearSync emits 0x221A (8730) status bundle");
+      String revAfterBagEquip = hero.actorStatusPublishedRevision();
+      check(revAfterBagEquip != null && !revAfterBagEquip.isEmpty(), "actorStatusPublishedRevision set after equip");
+
+      // PR1-C: Move attribute avatar from p3_worn tab=1 -> empty tab=2 (syncedSlots empty, wearChanged=true!)
+      List<Packet> moveTabOut =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(1));
+      check(decodeEquipResult(findOpcode(moveTabOut, 0x1E1F)) == 0, "tab=1->tab=2 0x951F succeeds");
+      check(
+          queryLong(db, "SELECT tab FROM p3_worn WHERE character_id=201 AND instance=" + headInst) == 2L,
+          "AVATAR_HEAD_A moved from p3_worn tab=1 to tab=2");
+      check(hasOpcode(moveTabOut, 56648) && hasOpcode(moveTabOut, 48117) && hasOpcode(moveTabOut, 16326),
+          "tab=1->tab=2 triggers WearSync 56648/48117/16326 even when syncedSlots is empty");
+      check(hasOpcode(moveTabOut, 8730), "tab=1->tab=2 triggers ActorEquipmentStatusSync 8730");
+      String revAfterTabMove = hero.actorStatusPublishedRevision();
+      check(revAfterTabMove != null && !revAfterTabMove.equals(revAfterBagEquip),
+          "actorStatusPublishedRevision updated after moving attribute avatar tab=1->tab=2");
+
+      // PR1-D: Empty slot & locked slot 0x951F failure emits NO WearSync
+      List<Packet> emptySlotOut =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(3));
+      check(decodeEquipResult(findOpcode(emptySlotOut, 0x1E1F)) != 0, "empty quickslot 0x951F rejected");
+      check(!hasOpcode(emptySlotOut, 56648) && !hasOpcode(emptySlotOut, 48117)
+              && !hasOpcode(emptySlotOut, 16326) && !hasOpcode(emptySlotOut, 8730),
+          "empty quickslot failure emits zero WearSync frames");
+
+      exec(db, "INSERT OR REPLACE INTO equipment_slot_map(tab_index,slot_index,enabled,required_unlock) VALUES(2,5,1,'BACK_UNLOCK')");
+      tryHandleAndDrain(
+          ctx, hero, ch, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
+          encodeRegistReq(2, Map.of(5, serialLocked)));
+      List<Packet> lockedSlotOut =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(2));
+      check(decodeEquipResult(findOpcode(lockedSlotOut, 0x1E1F)) != 0, "locked slot 0x951F rejected");
+      check(!hasOpcode(lockedSlotOut, 56648) && !hasOpcode(lockedSlotOut, 48117)
+              && !hasOpcode(lockedSlotOut, 16326) && !hasOpcode(lockedSlotOut, 8730),
+          "locked slot failure emits zero WearSync frames");
+      check(P12StockSaveBridge.WEAR_SYNC_KEY.equals("__wear_sync"), "WEAR_SYNC_KEY constant matches contract");
+      ch.finishAndReleaseAll();
+
+      // PR2-A: Login full frame (1230) & 58553 & AvatarQuickSlotPremiumCount
+      P12WaveStateDao stateDao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      stateDao.incrementProgressionLevel(201, "avatar_quickslot_capacity", "EXPAND", 16);
+      P12WaveRouter.flushBatchEngine(db);
+
+      RoleBusinessFrames frames = new RoleBusinessFrames(ctx);
+      RoleBusinessFrames.Snapshot heroSnap =
+          frames.snapshot("SyncAcc", ctx.characters().findById(201), true);
+      check(
+          Long.valueOf(16L).equals(heroSnap.dynamicInfo().get("AvatarQuickSlotPremiumCount")),
+          "RoleSaveProjection populates AvatarQuickSlotPremiumCount=16");
+      check(
+          Long.valueOf(16L)
+              .equals(RoleProtocolDefaults.dynamic(stateDao, 201).get("AvatarQuickSlotPremiumCount")),
+          "RoleProtocolDefaults.dynamic(stateDao, 201) populates AvatarQuickSlotPremiumCount=16");
+      check(
+          Long.valueOf(0L).equals(RoleProtocolDefaults.dynamic().get("AvatarQuickSlotPremiumCount")),
+          "RoleProtocolDefaults.dynamic() default remains 0L");
+
+      Map<Integer, Map<Integer, Long>> dbQuickSlots =
+          P12TownConvenienceService.loadAvatarQuickSlots(db, 201L);
+      check(dbQuickSlots.size() == 3, "dbQuickSlots contains 3 registered slots");
+
+      Packet pkt1230 = frames.created(heroSnap);
+      NativeWireCodec.Decoded dec1230 = RolePlayerInfoNativeCodec.decode(pkt1230.body());
+      @SuppressWarnings("unchecked")
+      Map<String, Object> decPlayer = (Map<String, Object>) dec1230.values().get("Player");
+      @SuppressWarnings("unchecked")
+      Map<String, Object> decDynamic = (Map<String, Object>) decPlayer.get("DynamicInfo");
+      check(
+          Long.valueOf(16L).equals(decDynamic.get("AvatarQuickSlotPremiumCount")),
+          "1230 login frame decodes AvatarQuickSlotPremiumCount=16");
+      check(
+          dbQuickSlots.equals(wireListToQuickSlots(decPlayer.get("AvatarQuickSlots"))),
+          "1230 login frame AvatarQuickSlots matches p12_avatar_quickslot exactly");
+
+      Packet pkt58553 = frames.byOpcode(heroSnap, 58553);
+      NativeWireCodec.Decoded dec58553 = RolePartialNativeCodec.decode(58553, pkt58553.body());
+      check(
+          dbQuickSlots.equals(wireListToQuickSlots(dec58553.values().get("AvatarQuickSlots"))),
+          "58553 partial frame AvatarQuickSlots matches p12_avatar_quickslot exactly");
+
+      // Verify premium count clamps at MAX_CAPACITY - DEFAULT_CAPACITY = 32
+      stateDao.incrementProgressionLevel(201, "avatar_quickslot_capacity", "EXPAND", 80);
+      P12WaveRouter.flushBatchEngine(db);
+      check(
+          RoleProtocolDefaults.avatarQuickSlotPremiumCount(db, 201L) == 32L,
+          "AvatarQuickSlotPremiumCount clamps at 32 (MAX_CAPACITY - DEFAULT_CAPACITY)");
+
+      // PR2-B: Empty role byte-compatibility & minimal DB missing-table degradation
+      RoleBusinessFrames.Snapshot emptySnap =
+          frames.snapshot("SyncAcc", ctx.characters().findById(202), true);
+      Packet empty58553 = frames.byOpcode(emptySnap, 58553);
+      NativeWireCodec.Decoded decEmpty58553 = RolePartialNativeCodec.decode(58553, empty58553.body());
+      check(wireListToQuickSlots(decEmpty58553.values().get("AvatarQuickSlots")).isEmpty(),
+          "empty character 58553 decodes empty AvatarQuickSlots");
+      byte[] expectedEmptyAvatarBytes =
+          new PacketWriter()
+              .u16(TAG_AVATAR_QUICKSLOTS)
+              .u16(P12BinaryWireCodec.MAP_TYPE_TAG)
+              .u32(0)
+              .toByteArray();
+      int foundOffset = -1;
+      byte[] emptyBody = empty58553.body();
+      for (int i = 0; i <= emptyBody.length - expectedEmptyAvatarBytes.length; i++) {
+        if (Arrays.equals(
+            emptyBody, i, i + expectedEmptyAvatarBytes.length,
+            expectedEmptyAvatarBytes, 0, expectedEmptyAvatarBytes.length)) {
+          foundOffset = i;
+          break;
+        }
+      }
+      check(foundOffset >= 0, "empty character 58553 preserves exact 8-byte empty AvatarQuickSlots wire header");
+
+      Packet empty1230 = frames.created(emptySnap);
+      NativeWireCodec.Decoded decEmpty1230 = RolePlayerInfoNativeCodec.decode(empty1230.body());
+      @SuppressWarnings("unchecked")
+      Map<String, Object> decEmptyPlayer = (Map<String, Object>) decEmpty1230.values().get("Player");
+      @SuppressWarnings("unchecked")
+      Map<String, Object> decEmptyDynamic = (Map<String, Object>) decEmptyPlayer.get("DynamicInfo");
+      check(wireListToQuickSlots(decEmptyPlayer.get("AvatarQuickSlots")).isEmpty(),
+          "empty character 1230 decodes empty AvatarQuickSlots");
+      check(Long.valueOf(0L).equals(decEmptyDynamic.get("AvatarQuickSlotPremiumCount")),
+          "empty character 1230 decodes AvatarQuickSlotPremiumCount=0");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      if (prevResourceRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", prevResourceRoot);
+      }
+    }
+
+    // Minimal DB missing both p12_avatar_quickslot and p12_progression_state degrades cleanly
+    Database minimalDb = new Database(dir.resolve("minimal-empty.db").toString());
+    try {
+      check(RoleCreatedProjection.avatarQuickSlots(minimalDb, 999L).isEmpty(),
+          "missing p12_avatar_quickslot table degrades to empty list without SQLException");
+      check(RoleProtocolDefaults.avatarQuickSlotPremiumCount(minimalDb, 999L) == 0L,
+          "missing p12_progression_state table degrades to 0L without SQLException");
+    } finally {
+      minimalDb.close();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-avatar-qs-reg-");
     Database db = new Database(dir.resolve("avatar-qs.db").toString());
@@ -547,6 +1171,7 @@ public final class AvatarQuickSlotTownConvenienceRegression {
       scenario3EquipAndStaleCleanup(db, alice);
       scenario4InvalidRequestsAndAtomicRollback(db, alice, bob);
       scenario5PetBranchesUntouched(db, alice);
+      scenario6OnlineTownAliveGateAndWearSync(dir);
       System.out.println("{\"avatarQuickSlotTownConvenienceAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

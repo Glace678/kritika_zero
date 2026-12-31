@@ -39,6 +39,7 @@ import org.jfzr.util.SlotKey;
 final class P12TownAvatarQuickSlotService {
   public static final int DEFAULT_CAPACITY = 8;
   public static final int MAX_CAPACITY = 40;
+  public static final int MAX_PREMIUM_COUNT = MAX_CAPACITY - DEFAULT_CAPACITY;
   private static final int AVATAR_LOOK_TAB = 2;
   private static final int AVATAR_PART_COUNT = 15;
   private static final int DEFAULT_AVATAR_BAG_TAB = 4;
@@ -69,6 +70,9 @@ final class P12TownAvatarQuickSlotService {
 
   private record ValidEquipEntry(int partSlot, long itemSerial) {}
 
+  private record EquipOutcome(
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots, boolean wearChanged) {}
+
   /** Public read-only entry for login/character-sync frames to load persisted avatar quickslots. */
   public static Map<Integer, Map<Integer, Long>> loadAvatarQuickSlots(
       Database database, long characterId) {
@@ -79,6 +83,18 @@ final class P12TownAvatarQuickSlotService {
       return queryQuickSlots(connection, characterId);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to load avatar quickslots", failure);
+    }
+  }
+
+  /** Public read-only entry for login/character-sync frames to load expanded quickslot count. */
+  public static long loadAvatarQuickSlotPremiumCount(Database database, long characterId) {
+    if (database == null || characterId <= 0L) {
+      return 0L;
+    }
+    try (Connection connection = database.open()) {
+      return resolveExpandedCapacity(connection, (int) characterId);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to load avatar quickslot capacity", failure);
     }
   }
 
@@ -165,12 +181,15 @@ final class P12TownAvatarQuickSlotService {
     }
     ensureSchema(stateDao);
     try {
-      List<P12StockSaveBridge.InventorySlotSync> synced =
+      EquipOutcome outcome =
           stateDao.runAtomic(
               true, connection -> equipInTransaction(connection, characterId, slotIndex));
       overrides.put("Result", 0);
-      if (!synced.isEmpty()) {
-        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, synced);
+      if (!outcome.syncedSlots().isEmpty()) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, outcome.syncedSlots());
+      }
+      if (outcome.wearChanged()) {
+        overrides.put(P12StockSaveBridge.WEAR_SYNC_KEY, Boolean.TRUE);
       }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
@@ -195,8 +214,13 @@ final class P12TownAvatarQuickSlotService {
 
   private static int resolveEffectiveCapacity(Connection connection, int characterId)
       throws SQLException {
+    return DEFAULT_CAPACITY + resolveExpandedCapacity(connection, characterId);
+  }
+
+  private static int resolveExpandedCapacity(Connection connection, int characterId)
+      throws SQLException {
     if (!TradeModels.tableExists(connection, "p12_progression_state")) {
-      return DEFAULT_CAPACITY;
+      return 0;
     }
     String sql =
         "SELECT level_value FROM p12_progression_state "
@@ -206,7 +230,7 @@ final class P12TownAvatarQuickSlotService {
       ps.setString(2, CAPACITY_KEY);
       try (ResultSet rs = ps.executeQuery()) {
         int expanded = rs.next() ? Math.max(0, rs.getInt(1)) : 0;
-        return Math.min(MAX_CAPACITY, DEFAULT_CAPACITY + expanded);
+        return Math.min(MAX_PREMIUM_COUNT, expanded);
       }
     }
   }
@@ -370,7 +394,7 @@ final class P12TownAvatarQuickSlotService {
     }
   }
 
-  private static List<P12StockSaveBridge.InventorySlotSync> equipInTransaction(
+  private static EquipOutcome equipInTransaction(
       Connection connection, int characterId, int slotIndex) throws SQLException {
     if (slotIndex < 0 || slotIndex >= resolveEffectiveCapacity(connection, characterId)) {
       throw new BusinessRejectionException("Quickslot index out of bounds: " + slotIndex);
@@ -492,10 +516,11 @@ final class P12TownAvatarQuickSlotService {
     }
   }
 
-  private static List<P12StockSaveBridge.InventorySlotSync> applyAvatarSwaps(
+  private static EquipOutcome applyAvatarSwaps(
       Connection connection, int characterId, List<ValidEquipEntry> entries, boolean hasSerialHi)
       throws SQLException {
     List<P12StockSaveBridge.InventorySlotSync> synced = new ArrayList<>();
+    boolean wearChanged = false;
     for (ValidEquipEntry entry : entries) {
       AvatarItemRow current =
           findValidAvatarItem(
@@ -503,12 +528,14 @@ final class P12TownAvatarQuickSlotService {
       if (current == null) {
         throw new BusinessRejectionException("Avatar item changed during equip");
       }
-      swapSingleAvatar(connection, characterId, entry.partSlot(), current, synced);
+      if (swapSingleAvatar(connection, characterId, entry.partSlot(), current, synced)) {
+        wearChanged = true;
+      }
     }
-    return synced;
+    return new EquipOutcome(synced, wearChanged);
   }
 
-  private static void swapSingleAvatar(
+  private static boolean swapSingleAvatar(
       Connection connection,
       int characterId,
       int partSlot,
@@ -519,7 +546,7 @@ final class P12TownAvatarQuickSlotService {
     if (incomingWorn != null
         && incomingWorn.tab() == AVATAR_LOOK_TAB
         && incomingWorn.slot() == partSlot) {
-      return;
+      return false;
     }
     if (incoming.equipped() && incomingWorn == null) {
       throw new BusinessRejectionException("Item marked equipped outside p3_worn");
@@ -548,6 +575,7 @@ final class P12TownAvatarQuickSlotService {
         "INSERT INTO p3_worn(character_id,tab,slot,instance) VALUES(?,?,?,?)",
         "Failed to save worn avatar",
         characterId, AVATAR_LOOK_TAB, partSlot, incoming.id());
+    return true;
   }
 
   private static void returnDisplacedWorn(

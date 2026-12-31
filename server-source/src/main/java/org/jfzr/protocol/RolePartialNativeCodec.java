@@ -77,7 +77,7 @@ public final class RolePartialNativeCodec {
       RolePlayerInfoNativeCodec.skills(wire);
     } else if (schemaIndex == 58553) {
       RolePlayerInfoNativeCodec.quickSlots(wire);
-      NativeItemCodec.empty(wire, "AvatarQuickSlots", 52878);
+      RolePlayerInfoNativeCodec.avatarQuickSlots(wire);
       NativeItemCodec.empty(wire, "DamageFontInfo", 52878);
     } else if (schemaIndex == 62307) {
       NativeItemCodec.empty(wire, "Friends", 14652);

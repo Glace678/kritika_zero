@@ -20,6 +20,7 @@ final class P12StockSyncSender {
 
   static final class PostCommitSync {
     private boolean walletDirty;
+    private boolean wearDirty;
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
@@ -30,6 +31,9 @@ final class P12StockSyncSender {
       }
       if (Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY))) {
         walletDirty = true;
+      }
+      if (Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.WEAR_SYNC_KEY))) {
+        wearDirty = true;
       }
       if (overrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY) instanceof List<?> slots) {
         for (Object entry : slots) {
@@ -56,6 +60,12 @@ final class P12StockSyncSender {
       syncAfterCommit(context, clientSession, walletDirty, syncedSlots);
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
+      }
+      if (wearDirty
+          && context != null
+          && clientSession != null
+          && WearSync.selected(context, clientSession)) {
+        WearSync.publish(context, clientSession);
       }
       if (progressionChange != null && clientSession.characterId() > 0) {
         ProgressionSync.publish(context, clientSession, progressionChange);
