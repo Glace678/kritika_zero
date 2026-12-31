@@ -6,14 +6,30 @@
 // Updated on the owning game session event loop; field visibility semantics are unchanged.
 package org.jfzr.session;
 
+import java.lang.ref.WeakReference;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.jfzr.game.DungeonEntry;
 import org.jfzr.protocol.LoadingGate;
 
-final class SessionDungeonProgress {
+public final class SessionDungeonProgress {
+  private static final Map<LoadingGate, WeakReference<SessionDungeonProgress>> BY_GATE =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  private record RunStartNanos(String runId, long startedAtNanos) {}
+
+  public record LoadedMark(
+      int characterId, String runId, String stage, String sector, long sectorEntryGeneration) {}
+
+  private record EntryReceipt(
+      int characterId, String stageId, DungeonEntry.Consumption consumption) {}
+
   private final SessionEncounterActors actors;
   private volatile boolean tutorialASent;
   private volatile String currentStage;
@@ -41,9 +57,102 @@ final class SessionDungeonProgress {
   private volatile boolean monsterDeathOpenedDoor;
   private volatile String combatSector;
   private volatile boolean combatBossSector;
+  private final AtomicBoolean entryInProgress = new AtomicBoolean(false);
+  private volatile RunStartNanos runStartNanos;
+  private volatile LoadedMark loadedMark;
+  private volatile EntryReceipt entryReceipt;
 
   SessionDungeonProgress(SessionEncounterActors actors) {
     this.actors = actors;
+    BY_GATE.put(this.gate, new WeakReference<>(this));
+  }
+
+  public static SessionDungeonProgress of(Session session) {
+    if (session == null || session.gate() == null) {
+      return null;
+    }
+    WeakReference<SessionDungeonProgress> ref = BY_GATE.get(session.gate());
+    return ref == null ? null : ref.get();
+  }
+
+  public boolean tryAcquireEntryInProgress() {
+    return this.entryInProgress.compareAndSet(false, true);
+  }
+
+  public void clearEntryInProgress() {
+    this.entryInProgress.set(false);
+  }
+
+  public boolean isEntryInProgress() {
+    return this.entryInProgress.get();
+  }
+
+  public Long runStartNanos(String runId) {
+    if (runId == null || runId.isBlank()) {
+      return null;
+    }
+    RunStartNanos entry = this.runStartNanos;
+    if (entry == null || !runId.equals(entry.runId())) {
+      return null;
+    }
+    return entry.startedAtNanos();
+  }
+
+  public void recordRunStartNanos(String runId, long startedAtNanos) {
+    if (runId == null || runId.isBlank()) {
+      this.runStartNanos = null;
+      return;
+    }
+    this.runStartNanos = new RunStartNanos(runId, startedAtNanos);
+  }
+
+  public synchronized boolean recordLoadedMarkIfNew(
+      int characterId, String runId, String stage, String sector, long sectorEntryGeneration) {
+    LoadedMark current =
+        new LoadedMark(characterId, runId, stage, sector, sectorEntryGeneration);
+    if (current.equals(this.loadedMark)) {
+      return false;
+    }
+    this.loadedMark = current;
+    return true;
+  }
+
+  public synchronized void clearLoadedMark() {
+    this.loadedMark = null;
+  }
+
+  public LoadedMark loadedMark() {
+    return this.loadedMark;
+  }
+
+  public void recordEntryReceipt(
+      int characterId, String stageId, DungeonEntry.Consumption consumption) {
+    if (stageId == null || consumption == null) {
+      this.entryReceipt = null;
+      return;
+    }
+    this.entryReceipt = new EntryReceipt(characterId, stageId, consumption);
+  }
+
+  public DungeonEntry.Consumption latestEntryConsumption(int characterId, String stageId) {
+    if (characterId <= 0 || stageId == null) {
+      return null;
+    }
+    EntryReceipt receipt = this.entryReceipt;
+    if (receipt == null
+        || receipt.characterId() != characterId
+        || !stageId.equals(receipt.stageId())) {
+      return null;
+    }
+    return receipt.consumption();
+  }
+
+  public boolean hasEntryReceipt() {
+    return this.entryReceipt != null;
+  }
+
+  public void clearEntryReceipt() {
+    this.entryReceipt = null;
   }
 
   boolean nextStageEntry() {
@@ -311,5 +420,9 @@ final class SessionDungeonProgress {
     this.monsterDeathOpenedDoor = false;
     this.changeSectorLoadEndSent = false;
     this.combatBossSector = false;
+    this.entryInProgress.set(false);
+    this.runStartNanos = null;
+    this.clearLoadedMark();
+    this.entryReceipt = null;
   }
 }

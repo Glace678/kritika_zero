@@ -4,27 +4,20 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改行为前用 ZenithDispatchRegression 与对应玩家场景核对。
 package org.jfzr.handler;
 
-import java.util.Collections;
-import java.util.Map;
-import java.util.WeakHashMap;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.protocol.EquipmentBuilder;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionDungeonProgress;
 import static org.jfzr.handler.GameHandler.log;
 
 final class StageLoadRouter {
-  private record LoadedMark(
-      int characterId, String runId, String stage, String sector, long sectorEntryGeneration) {}
-
-  private static final Map<Session, LoadedMark> LOADED_MARKS =
-      Collections.synchronizedMap(new WeakHashMap<>());
-
   static void clearLoadedMark(Session clientSession) {
-    if (clientSession != null) {
-      LOADED_MARKS.remove(clientSession);
+    SessionDungeonProgress progress = SessionDungeonProgress.of(clientSession);
+    if (progress != null) {
+      progress.clearLoadedMark();
     }
   }
 
@@ -45,27 +38,26 @@ final class StageLoadRouter {
   }
 
   private static boolean recordDungeonLoadIfNew(Session clientSession, int opcode) {
+    SessionDungeonProgress progress = SessionDungeonProgress.of(clientSession);
+    if (progress == null) {
+      return true;
+    }
     long generation =
         clientSession.stageRoom() != null && clientSession.stageRoom().combat() != null
             ? clientSession.stageRoom().combat().sectorEntryGeneration()
             : 0L;
-    LoadedMark currentMark =
-        new LoadedMark(
-            clientSession.characterId(),
-            clientSession.dungeonRunId(),
-            clientSession.currentStage(),
-            clientSession.combatSector(),
-            generation);
-    if (currentMark.equals(LOADED_MARKS.get(clientSession))) {
+    String stage = clientSession.currentStage();
+    String sector = clientSession.combatSector();
+    if (!progress.recordLoadedMarkIfNew(
+        clientSession.characterId(), clientSession.dungeonRunId(), stage, sector, generation)) {
       log.info(
           "[Game]   忽略重复 StageLoaded(0x{})：同扇区代次已完成加载 stage={} sector={} gen={}",
           Integer.toHexString(opcode).toUpperCase(),
-          currentMark.stage(),
-          currentMark.sector(),
-          currentMark.sectorEntryGeneration());
+          stage,
+          sector,
+          generation);
       return false;
     }
-    LOADED_MARKS.put(clientSession, currentMark);
     return true;
   }
 

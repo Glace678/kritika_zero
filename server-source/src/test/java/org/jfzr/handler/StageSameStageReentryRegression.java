@@ -26,6 +26,7 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.SessionSelectionSync;
 import org.jfzr.game.VerifiedPracticeEntry;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.FrameCodec;
@@ -37,6 +38,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionDungeonProgress;
 import org.jfzr.session.Stage;
 import org.jfzr.session.StageRoom;
 import org.jfzr.world.stage.StageWaveRuntime;
@@ -86,7 +88,8 @@ public final class StageSameStageReentryRegression {
       verifyOutOfOrderFirstRoundLoadGated(ctx, handler, session, channel);
       verifyOutOfOrderSectorChangeLoadGated(ctx, handler, session, channel);
       verifyVillageStageLoadedIdempotency(handler, session, channel);
-      System.out.println("PASS StageSameStageReentryRegression all 18 scenarios verified");
+      verifyCharacterSwitchClearsAllFourEntryStatesAndUnblocksReentry(ctx, handler, session, channel);
+      System.out.println("PASS StageSameStageReentryRegression all 19 scenarios verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -773,11 +776,9 @@ public final class StageSameStageReentryRegression {
         "new sector generation 0x9033 must emit 0x15F7 once, got " + nextSectorOps);
   }
 
-  private static boolean hasReceipt(Session session) throws Exception {
-    Field receiptsField = DungeonEntry.class.getDeclaredField("RECEIPTS");
-    receiptsField.setAccessible(true);
-    Map<?, ?> receipts = (Map<?, ?>) receiptsField.get(null);
-    return receipts.containsKey(session);
+  private static boolean hasReceipt(Session session) {
+    SessionDungeonProgress progress = SessionDungeonProgress.of(session);
+    return progress != null && progress.hasEntryReceipt();
   }
 
   private static long countWarpPresenceRows(Database db, long charId) throws Exception {
@@ -1057,22 +1058,93 @@ public final class StageSameStageReentryRegression {
     require(session.villageCSent(), "0x9033 after ReturnVillage must set villageCSent=true");
   }
 
-  private static boolean hasLoadedMark(Session session) throws Exception {
+  private static void verifyCharacterSwitchClearsAllFourEntryStatesAndUnblocksReentry(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel)
+      throws Exception {
+    // 场景 19：角色 A 0xD20F 进本成功后未发 0xFE97/0x9033 即返回选角（SessionSelectionSync.reset）
+    // 或同连接直接切角，验证四项入场状态全量清空，且重选角色 B 与切回角色 A 后 0x67EE -> 0xD20F 均正常放行。
+    var charA = ctx.characters().findById(1L);
+    var charB = ctx.characters().findById(2L);
+    require(charA != null && charB != null, "precondition: charA and charB must exist");
+
+    session.selectCharacter(charA);
+    session.playerSerial(1001);
+    session.villageEntry(true);
+    session.currentStage(VILLAGE);
+    List<Integer> charAEnterOps =
+        dispatchAndCollectOpcodes(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!charAEnterOps.contains(1293), "charA initial 0xD20F must succeed: " + charAEnterOps);
+    String runA = session.dungeonRunId();
+    require(runA != null && !runA.isBlank(), "precondition: charA dungeonRunId assigned");
+
+    SessionDungeonProgress progress = SessionDungeonProgress.of(session);
+    require(progress != null, "precondition: SessionDungeonProgress.of(session) must resolve");
+    progress.recordLoadedMarkIfNew(session.characterId(), runA, STAGE, START_SECTOR, 1L);
+    require(isEntryInProgress(session), "precondition: entryInProgress held after charA 0xD20F");
+    require(hasReceipt(session), "precondition: entryReceipt populated after charA 0xD20F");
+    require(StageLifecycleRouter.runStartNanos(session, runA) != null,
+        "precondition: runStartNanos populated after charA 0xD20F");
+    require(hasLoadedMark(session), "precondition: loadedMark populated before reset");
+
+    // 路径 1：返回选角（0xD102 / SessionSelectionSync.reset）清空四项状态。
+    SessionSelectionSync.reset(session);
+    require(!isEntryInProgress(session), "return-to-select must clear entryInProgress");
+    require(!hasReceipt(session), "return-to-select must clear entryReceipt");
+    require(StageLifecycleRouter.runStartNanos(session, runA) == null,
+        "return-to-select must clear runStartNanos");
+    require(!hasLoadedMark(session), "return-to-select must clear loadedMark");
+
+    // 绑定角色 B，依次发送 0x67EE 与 0xD20F，断言不再返回 0x050D (1293)。
+    session.selectCharacter(charB);
+    session.playerSerial(1002);
+    dispatch(handler, session, channel, new Packet(0x67EE, new byte[0]));
+    require(session.villageEntry() && VILLAGE.equals(session.currentStage()),
+        "charB 0x67EE must enter village cleanly");
+    List<Integer> charBEnterOps =
+        dispatchAndCollectOpcodes(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!charBEnterOps.contains(1293),
+        "charB 0xD20F after return-to-select must not be blocked with 1293: " + charBEnterOps);
+    String runB = session.dungeonRunId();
+    require(runB != null && !runB.isBlank() && !runA.equals(runB),
+        "charB 0xD20F must allocate fresh dungeonRunId");
+    require(STAGE.equals(session.currentStage()) && !session.villageEntry(),
+        "charB 0xD20F must enter target stage");
+    progress.recordLoadedMarkIfNew(session.characterId(), runB, STAGE, START_SECTOR, 2L);
+    require(isEntryInProgress(session) && hasReceipt(session)
+        && StageLifecycleRouter.runStartNanos(session, runB) != null && hasLoadedMark(session),
+        "precondition: all four entry states populated for charB before direct switch");
+
+    // 路径 2：同连接直接切回角色 A（经 Session.characterId 触发 resetForCharacterSwitch），验证四项状态清零并放行。
+    session.selectCharacter(charA);
+    session.playerSerial(1001);
+    require(!isEntryInProgress(session), "direct character switch must clear entryInProgress");
+    require(!hasReceipt(session), "direct character switch must clear entryReceipt");
+    require(StageLifecycleRouter.runStartNanos(session, runB) == null,
+        "direct character switch must clear runStartNanos");
+    require(!hasLoadedMark(session), "direct character switch must clear loadedMark");
+
+    dispatch(handler, session, channel, new Packet(0x67EE, new byte[0]));
+    List<Integer> charAReenterOps =
+        dispatchAndCollectOpcodes(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    require(!charAReenterOps.contains(1293),
+        "charA 0xD20F after direct switch must not be blocked with 1293: " + charAReenterOps);
+    require(STAGE.equals(session.currentStage()) && !session.villageEntry(),
+        "charA 0xD20F after direct switch must enter target stage");
+    completeStageLoad(handler, session, channel);
+    require(!isEntryInProgress(session), "completeStageLoad must release charA entryInProgress");
+  }
+
+  private static boolean hasLoadedMark(Session session) {
     return readLoadedMark(session) != null;
   }
 
-  private static Object readLoadedMark(Session session) throws Exception {
-    Field marksField = StageLoadRouter.class.getDeclaredField("LOADED_MARKS");
-    marksField.setAccessible(true);
-    Map<?, ?> marks = (Map<?, ?>) marksField.get(null);
-    return marks.get(session);
+  private static Object readLoadedMark(Session session) {
+    SessionDungeonProgress progress = SessionDungeonProgress.of(session);
+    return progress == null ? null : progress.loadedMark();
   }
 
-  private static boolean isEntryInProgress(Session session) throws Exception {
-    Field entryField = StageLifecycleRouter.class.getDeclaredField("ENTRY_IN_PROGRESS");
-    entryField.setAccessible(true);
-    java.util.Set<?> inProgress = (java.util.Set<?>) entryField.get(null);
-    return inProgress.contains(session);
+  private static boolean isEntryInProgress(Session session) {
+    return StageLifecycleRouter.isEntryInProgress(session);
   }
 
   private static void completeStageLoad(
@@ -1392,9 +1464,9 @@ public final class StageSameStageReentryRegression {
     s.execute("INSERT OR IGNORE INTO npc_vital_default VALUES('TestMob',0,100,1.0,0.0)");
     s.execute("INSERT OR IGNORE INTO stage_difficulty_rule VALUES('ReentryStage01','NORMAL'),('ReentryStage01','CHALLENGE')");
     s.execute("INSERT OR IGNORE INTO account(id,login,password_hash,cash_point,bound_cash_point) VALUES(1,'reentryUser','x',0,0)");
-    s.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES(1,1,0,'HeroReentry',1,10,0,100)");
-    s.execute("INSERT OR IGNORE INTO character_progress(character_id,tutorial_done,current_village) VALUES(1,1,'Ep01Village01')");
-    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'ReentryStage01','NORMAL',1,0,'TEST'),(1,'ReentryStage01','CHALLENGE',2,0,'TEST')");
+    s.execute("INSERT OR IGNORE INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold) VALUES(1,1,0,'HeroReentry',1,10,0,100),(2,1,1,'HeroSwitch',1,10,0,100)");
+    s.execute("INSERT OR IGNORE INTO character_progress(character_id,tutorial_done,current_village) VALUES(1,1,'Ep01Village01'),(2,1,'Ep01Village01')");
+    s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'ReentryStage01','NORMAL',1,0,'TEST'),(1,'ReentryStage01','CHALLENGE',2,0,'TEST'),(2,'ReentryStage01','NORMAL',1,0,'TEST'),(2,'ReentryStage01','CHALLENGE',2,0,'TEST')");
   }
 
   private static ServerConfig buildConfig(Path dbPath, String resourceRoot) {
