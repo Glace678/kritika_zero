@@ -10,6 +10,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -26,6 +29,10 @@ final class CashStorageStacks {
 
   private record PartialStack(long id, int slot, int count, long serial) {}
 
+  static boolean hasInventoryExpireColumn(Connection db) throws SQLException {
+    return hasInventoryColumn(db, "expire_time");
+  }
+
   private static boolean hasInventoryColumn(Connection db, String columnName) throws SQLException {
     try (PreparedStatement query = db.prepareStatement("PRAGMA table_info(character_inventory)");
         ResultSet rows = query.executeQuery()) {
@@ -39,10 +46,15 @@ final class CashStorageStacks {
   }
 
   private static List<PartialStack> partialStacks(
-      Connection db, long characterId, int tab, long itemRow, String itemId, int capacity, int cap)
+      Connection db, long characterId, int tab, long itemRow, String itemId, int capacity, int cap,
+      String expireTime, boolean hasExpireCol)
       throws Exception {
-    String expireFilter =
-        hasInventoryColumn(db, "expire_time") ? " AND COALESCE(expire_time,'')=''" : "";
+    String expireFilter = "";
+    if (expireTime != null) {
+      expireFilter = " AND expire_time=?";
+    } else if (hasExpireCol) {
+      expireFilter = " AND COALESCE(expire_time,'')=''";
+    }
     String sql = "SELECT id,slot_index,stack_count,"
         + " ((coalesce(item_serial_hi,0)<<32)|(item_serial&4294967295))"
         + " FROM character_inventory WHERE character_id=?"
@@ -58,6 +70,9 @@ final class CashStorageStacks {
       query.setString(4, itemId);
       query.setInt(5, capacity);
       query.setInt(6, cap);
+      if (expireTime != null) {
+        query.setString(7, expireTime);
+      }
       List<PartialStack> stacks = new ArrayList<>();
       try (var rows = query.executeQuery()) {
         while (rows.next()) {
@@ -70,11 +85,13 @@ final class CashStorageStacks {
 
   static int mergeCashStorageStacks(
       Connection db, long characterId, int tab, long itemRow, String itemId, int capacity,
-      int cap, int remaining, List<StorageGrant> grants) throws Exception {
+      int cap, int remaining, List<StorageGrant> grants, String expireTime, boolean hasExpireCol)
+      throws Exception {
     if (remaining <= 0) {
       return remaining;
     }
-    var partial = partialStacks(db, characterId, tab, itemRow, itemId, capacity, cap);
+    var partial =
+        partialStacks(db, characterId, tab, itemRow, itemId, capacity, cap, expireTime, hasExpireCol);
     if (partial.isEmpty()) {
       return remaining;
     }
@@ -127,27 +144,37 @@ final class CashStorageStacks {
       long identifier,
       String text,
       int number2,
-      int number3)
+      int number3,
+      String expireTime)
       throws Exception {
     long serial = InventoryBagStore.nextSerial(connection);
-    try (PreparedStatement insertCharacterInventory =
-        connection.prepareStatement(
-            "INSERT INTO"
-                + " character_inventory(character_id,slot_key,slot_index,item_serial,"
-                + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,"
-                + "equipped,tab)"
-                + " SELECT"
-                + " ?,?,?,?,0,i.Id,i.row_id,coalesce(nullif(i.Grade,''),'LOW'),"
-                + "coalesce(CAST(i.EquipInfo_MaxDurability"
-                + " AS REAL),100),?,0,? FROM ItemInfo i WHERE i.row_id=? AND i.Id=?")) {
+    String sql = expireTime == null
+        ? "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab)"
+            + " SELECT ?,?,?,?,0,i.Id,i.row_id,coalesce(nullif(i.Grade,''),'LOW'),"
+            + "coalesce(CAST(i.EquipInfo_MaxDurability AS REAL),100),?,0,?"
+            + " FROM ItemInfo i WHERE i.row_id=? AND i.Id=?"
+        : "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
+            + "expire_time)"
+            + " SELECT ?,?,?,?,0,i.Id,i.row_id,coalesce(nullif(i.Grade,''),'LOW'),"
+            + "coalesce(CAST(i.EquipInfo_MaxDurability AS REAL),100),?,0,?,?"
+            + " FROM ItemInfo i WHERE i.row_id=? AND i.Id=?";
+    try (PreparedStatement insertCharacterInventory = connection.prepareStatement(sql)) {
       insertCharacterInventory.setLong(1, claimToInventoryId);
       insertCharacterInventory.setInt(2, SlotKey.of(number2));
       insertCharacterInventory.setInt(3, number2);
       insertCharacterInventory.setLong(4, serial);
       insertCharacterInventory.setInt(5, number3);
       insertCharacterInventory.setInt(6, currentItemInventoryTab);
-      insertCharacterInventory.setLong(7, identifier);
-      insertCharacterInventory.setString(8, text);
+      if (expireTime != null) {
+        insertCharacterInventory.setString(7, expireTime);
+        insertCharacterInventory.setLong(8, identifier);
+        insertCharacterInventory.setString(9, text);
+      } else {
+        insertCharacterInventory.setLong(7, identifier);
+        insertCharacterInventory.setString(8, text);
+      }
       if (insertCharacterInventory.executeUpdate() != 1) {
         throw new IllegalStateException("Unresolved cash item definition");
       }
@@ -167,14 +194,16 @@ final class CashStorageStacks {
 
   static boolean insertRemainingCashStorage(
       Connection db, long characterId, int tab, long itemRow, String itemId,
-      int capacity, int cap, int remaining, List<StorageGrant> grants) throws Exception {
+      int capacity, int cap, int remaining, List<StorageGrant> grants, String expireTime)
+      throws Exception {
     while (remaining > 0) {
       int slot = firstEmptyStorageSlot(db, characterId, tab, capacity);
       if (slot < 0) {
         return false;
       }
       int added = Math.min(remaining, cap);
-      long serial = insertCashStorageStack(db, characterId, tab, itemRow, itemId, slot, added);
+      long serial =
+          insertCashStorageStack(db, characterId, tab, itemRow, itemId, slot, added, expireTime);
       var current = InventoryBagStore.inventoryAt(db, characterId, tab, slot);
       grants.add(new StorageGrant(new FeatureDb.InventoryChange(current, added), serial));
       remaining -= added;
@@ -185,15 +214,32 @@ final class CashStorageStacks {
   static List<StorageGrant> transferStorageStacksWithSerials(FeatureDb owner,
       Connection connection, long claimToInventoryId, long identifier, String text, int number)
       throws Exception {
+    return transferStorageStacksWithSerials(
+        owner, connection, claimToInventoryId, identifier, text, number, null);
+  }
+
+  static List<StorageGrant> transferStorageStacksWithSerials(FeatureDb owner,
+      Connection connection, long claimToInventoryId, long identifier, String text, int number,
+      String expireTime)
+      throws Exception {
+    String normalizedExpire =
+        (expireTime == null || expireTime.isBlank()) ? null : expireTime.trim();
+    boolean hasExpireCol = hasInventoryColumn(connection, "expire_time");
+    if (normalizedExpire != null && !hasExpireCol) {
+      throw new IllegalStateException(
+          "Legacy character_inventory schema missing expire_time for timed cash item");
+    }
     var item = InventoryBagStore.itemForCredit(connection, identifier);
     int tab = item.tab();
     int capacity = InventoryCapacityDao.capacity(connection, claimToInventoryId, tab);
     int cap = item.stackCap();
     var grants = new ArrayList<StorageGrant>();
     int remaining = mergeCashStorageStacks(
-        connection, claimToInventoryId, tab, identifier, text, capacity, cap, number, grants);
+        connection, claimToInventoryId, tab, identifier, text, capacity, cap, number, grants,
+        normalizedExpire, hasExpireCol);
     if (!insertRemainingCashStorage(
-        connection, claimToInventoryId, tab, identifier, text, capacity, cap, remaining, grants)) {
+        connection, claimToInventoryId, tab, identifier, text, capacity, cap, remaining, grants,
+        normalizedExpire)) {
       return null;
     }
     return grants;
@@ -320,22 +366,87 @@ final class CashStorageStacks {
     return false;
   }
 
-  private static boolean isTimestampExpired(String raw, long nowMillis, LocalDateTime nowTime) {
-    try {
-      long numeric = Long.parseLong(raw);
-      long millis = numeric < 10_000_000_000L ? numeric * 1000L : numeric;
-      return millis > 0L && millis < nowMillis;
-    } catch (NumberFormatException notNumeric) {
-      try {
-        LocalDateTime parsed = FeaturePackets.parseExpire(raw);
-        return parsed != null && parsed.isBefore(nowTime);
-      } catch (DateTimeParseException invalid) {
-        return false;
+  private static final DateTimeFormatter SQLITE_TS =
+      DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+  record ExpiryResolution(boolean expired, String expireTime) {
+    static final ExpiryResolution PERMANENT = new ExpiryResolution(false, null);
+    static final ExpiryResolution EXPIRED = new ExpiryResolution(true, null);
+  }
+
+  static ExpiryResolution resolveTimestamp(String raw, long nowMillis, LocalDateTime nowTime) {
+    Long numeric = parseOptionalLong(raw);
+    if (numeric != null) {
+      if (numeric <= 0L) {
+        return ExpiryResolution.EXPIRED;
       }
+      long millis = numeric < 10_000_000_000L ? numeric * 1000L : numeric;
+      if (millis <= nowMillis) {
+        return ExpiryResolution.EXPIRED;
+      }
+      LocalDateTime dt =
+          LocalDateTime.ofInstant(Instant.ofEpochMilli(millis), ZoneId.systemDefault());
+      return new ExpiryResolution(false, dt.format(SQLITE_TS));
+    }
+    LocalDateTime parsed = parseTextTimestamp(raw);
+    if (parsed == null || !parsed.isAfter(nowTime)) {
+      return ExpiryResolution.EXPIRED;
+    }
+    return new ExpiryResolution(false, parsed.format(SQLITE_TS));
+  }
+
+  static ExpiryResolution resolvePurchasedWindow(
+      String purchasedRaw, int expireDays, LocalDateTime nowTime) {
+    LocalDateTime bought = parseTextTimestamp(purchasedRaw);
+    if (bought == null) {
+      return ExpiryResolution.EXPIRED;
+    }
+    LocalDateTime deadline = bought.plusDays(expireDays);
+    if (!deadline.isAfter(nowTime)) {
+      return ExpiryResolution.EXPIRED;
+    }
+    return new ExpiryResolution(false, deadline.format(SQLITE_TS));
+  }
+
+  private static LocalDateTime parseTextTimestamp(String raw) {
+    try {
+      if (hasZoneDesignator(raw)) {
+        Instant instant = OffsetDateTime.parse(raw.replace(' ', 'T')).toInstant();
+        return LocalDateTime.ofInstant(instant, ZoneId.systemDefault());
+      }
+      return FeaturePackets.parseExpire(raw);
+    } catch (DateTimeParseException invalid) {
+      return null;
     }
   }
 
-  private static Set<String> loadColumns(Connection connection, String table) throws SQLException {
+  private static boolean hasZoneDesignator(String raw) {
+    if (raw.endsWith("Z") || raw.endsWith("z")) {
+      return true;
+    }
+    int tIdx = Math.max(raw.indexOf('T'), raw.indexOf('t'));
+    return tIdx > 0 && (raw.indexOf('+', tIdx) > 0 || raw.indexOf('-', tIdx) > 0);
+  }
+
+  private static Long parseOptionalLong(String raw) {
+    try {
+      return Long.parseLong(raw);
+    } catch (NumberFormatException notNumeric) {
+      return null;
+    }
+  }
+
+  private static boolean isTimestampExpired(String raw, long nowMillis, LocalDateTime nowTime) {
+    Long numeric = parseOptionalLong(raw);
+    if (numeric != null) {
+      long millis = numeric < 10_000_000_000L ? numeric * 1000L : numeric;
+      return millis > 0L && millis < nowMillis;
+    }
+    LocalDateTime parsed = parseTextTimestamp(raw);
+    return parsed != null && parsed.isBefore(nowTime);
+  }
+
+  static Set<String> loadColumns(Connection connection, String table) throws SQLException {
     Set<String> cols = new HashSet<>();
     try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(" + table + ")");
         ResultSet rows = stmt.executeQuery()) {

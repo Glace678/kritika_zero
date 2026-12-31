@@ -29,7 +29,7 @@ public final class L148CashStorageExpiryTest {
 
   private static void verifyExpireAtCases(Path dbPath) throws Exception {
     try (var db = new Database(dbPath.toString())) {
-      seedBaseSchema(db, ",expire_at TEXT");
+      seedBaseSchema(db, ",expire_at TEXT", true);
       var featureDb = new FeatureDb(db);
       long characterId = 301L;
       try (var conn = db.open(); var sql = conn.createStatement()) {
@@ -76,7 +76,7 @@ public final class L148CashStorageExpiryTest {
 
   private static void verifyExpiredAtAndProductWindowCases(Path dbPath) throws Exception {
     try (var db = new Database(dbPath.toString())) {
-      seedBaseSchema(db, ",expired_at TEXT");
+      seedBaseSchema(db, ",expired_at TEXT", true);
       var featureDb = new FeatureDb(db);
       long characterId = 302L;
       try (var conn = db.open(); var sql = conn.createStatement()) {
@@ -116,7 +116,7 @@ public final class L148CashStorageExpiryTest {
 
   private static void verifyLegacySchemaWithoutExpireColumns(Path dbPath) throws Exception {
     try (var db = new Database(dbPath.toString())) {
-      seedBaseSchema(db, "");
+      seedBaseSchema(db, "", false);
       var featureDb = new FeatureDb(db);
       long characterId = 303L;
       try (var conn = db.open(); var sql = conn.createStatement()) {
@@ -159,7 +159,8 @@ public final class L148CashStorageExpiryTest {
     return rows.stream().map(FeatureDb.StorageRow::id).toList();
   }
 
-  private static void seedBaseSchema(Database db, String extraStorageCols) throws SQLException {
+  private static void seedBaseSchema(
+      Database db, String extraStorageCols, boolean withInventoryExpireTime) throws SQLException {
     try (var conn = db.open(); var sql = conn.createStatement()) {
       sql.execute("PRAGMA journal_mode=WAL");
       sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INT,"
@@ -171,13 +172,13 @@ public final class L148CashStorageExpiryTest {
       sql.execute("CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY,paid_expand_level INT)");
       sql.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INT,SlotSize INT,CashInventoryNumber INT,src_file TEXT)");
       sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,2,0,'GeneralInfo_CN.xml'),(2,8,0,'GeneralInfo_CN.xml')");
-      sql.execute("""
-          CREATE TABLE character_inventory(
-            id INTEGER PRIMARY KEY,character_id INT,slot_key INT,slot_index INT,
-            item_serial INT,item_serial_hi INT,item_id TEXT,item_row_id INT,grade TEXT,
-            durability REAL,stack_count INT,equipped INT,tab INT,option_choice TEXT,
-            UNIQUE(character_id,tab,slot_index))
-          """);
+      String invExpireCol = withInventoryExpireTime ? ",expire_time TEXT" : "";
+      sql.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY,character_id INT,slot_key INT,slot_index INT,"
+          + "item_serial INT,item_serial_hi INT,item_id TEXT,item_row_id INT,grade TEXT,"
+          + "durability REAL,stack_count INT,equipped INT,tab INT,option_choice TEXT"
+          + invExpireCol
+          + ",UNIQUE(character_id,tab,slot_index))");
       sql.execute("CREATE TABLE character_cash_storage("
           + "id INTEGER PRIMARY KEY,character_id INT,item_row_id INT,item_id TEXT,product_id TEXT,"
           + "status TEXT,purchased_at TEXT,claimed_at TEXT,tab TEXT,slot_index INT,stack_count INT"

@@ -14,6 +14,7 @@ import org.jfzr.data.Database;
 public final class CashStorageStacksMergeRegression {
   private static final int TAB_BAG = 1;
   private static final int CATEGORY_ACCOUNT = 1;
+  private static final int CATEGORY_EVENT = 3;
 
   private record SlotSnapshot(int slot, int count, String expireTime, String optionChoice) {}
 
@@ -23,8 +24,10 @@ public final class CashStorageStacksMergeRegression {
     Path root = Files.createDirectories(Path.of(args[0]));
     verifyModernSchemaCases(root.resolve("modern.sqlite"));
     verifyLegacySchemaWithoutExpireTime(root.resolve("legacy.sqlite"));
+    verifyEventExpiryAndNoLaundering(root.resolve("event-expiry.sqlite"));
+    verifyLegacyDbRejectsTimedItemFailClosed(root.resolve("legacy-timed-reject.sqlite"));
     System.out.println(
-        "PASS CashStorageStacksMergeRegression (timed/option/zero-count exclusion, full-bag, legacy DB, DML rollback)");
+        "PASS CashStorageStacksMergeRegression (timed/option/zero-count exclusion, full-bag, legacy DB, DML rollback, event expiry & no laundering)");
   }
 
   private static void verifyModernSchemaCases(Path dbPath) throws Exception {
@@ -222,7 +225,118 @@ public final class CashStorageStacksMergeRegression {
     }
   }
 
+  private static void verifyEventExpiryAndNoLaundering(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedBaseSchema(db, true, ",expire_at TEXT");
+      var featureDb = new FeatureDb(db);
+      long characterId = 301L;
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        sql.execute("INSERT INTO game_character VALUES(301,2)");
+        sql.execute("""
+            INSERT INTO character_inventory(
+              id,character_id,slot_key,slot_index,item_serial,item_serial_hi,
+              item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,expire_time)
+            VALUES
+              (6001,301,0,0,9501,0,'Potion',1,'LOW',100,2,0,1,NULL,NULL),
+              (6002,301,1,1,9502,0,'Potion',1,'LOW',100,3,0,1,NULL,'2099-06-01 00:00:00')
+            """);
+        sql.execute("""
+            INSERT INTO character_cash_storage(
+              id,character_id,item_row_id,item_id,product_id,status,purchased_at,claimed_at,tab,slot_index,stack_count,expire_at)
+            VALUES
+              (9201,301,1,'Potion','P_EXP_SQL','STORED','',NULL,'EVENT',0,5,'2020-01-01 00:00:00'),
+              (9202,301,1,'Potion','P_EXP_ISO','STORED','',NULL,'EVENT',1,5,'2020-01-01T00:00:00Z'),
+              (9203,301,1,'Potion','P_EXP_MS','STORED','',NULL,'EVENT',2,5,'1577836800000'),
+              (9204,301,1,'Potion','P_BAD_TXT','STORED','',NULL,'EVENT',3,5,'not-a-valid-ts'),
+              (9205,301,1,'Potion','P_BAD_ZERO','STORED','',NULL,'EVENT',4,5,'0'),
+              (9206,301,1,'Potion','P_OK_SQL','STORED','',NULL,'EVENT',5,4,'2099-01-01 00:00:00'),
+              (9207,301,1,'Potion','P_OK_SAME','STORED','',NULL,'EVENT',6,3,'2099-01-01 00:00:00'),
+              (9208,301,1,'Potion','P_OK_MS','STORED','',NULL,'EVENT',7,2,'4102444800000'),
+              (9209,301,1,'Potion','P_OK_ISO','STORED','',NULL,'EVENT',8,2,'2099-12-31T23:59:59Z')
+            """);
+      }
+
+      for (long rejectedId : List.of(9201L, 9202L, 9203L, 9204L, 9205L)) {
+        var rejected = featureDb.claimToInventory(characterId, rejectedId, CATEGORY_EVENT);
+        require("NO_ITEM".equals(rejected.code()) && rejected.changes().isEmpty(),
+            "expired/malformed order " + rejectedId + " must fail-closed with NO_ITEM, got " + rejected);
+        require("STORED".equals(storageStatus(db, rejectedId)),
+            "rejected order " + rejectedId + " must remain STORED");
+      }
+      var beforeValid = snapshotSlots(db, characterId, true);
+      require(beforeValid.size() == 2 && beforeValid.get(0).count() == 2 && beforeValid.get(1).count() == 3,
+          "rejected claims must leave inventory unchanged: " + beforeValid);
+
+      var okSql = featureDb.claimToInventory(characterId, 9206L, CATEGORY_EVENT);
+      require("OK".equals(okSql.code()), "unexpired SQLite EVENT item must claim OK, got " + okSql);
+      var okSame = featureDb.claimToInventory(characterId, 9207L, CATEGORY_EVENT);
+      require("OK".equals(okSame.code()), "same-expiry EVENT item must claim OK, got " + okSame);
+      var okMs = featureDb.claimToInventory(characterId, 9208L, CATEGORY_EVENT);
+      require("OK".equals(okMs.code()), "unexpired epoch-ms EVENT item must claim OK, got " + okMs);
+      var okIso = featureDb.claimToInventory(characterId, 9209L, CATEGORY_EVENT);
+      require("OK".equals(okIso.code()), "unexpired ISO-8601 EVENT item must claim OK, got " + okIso);
+
+      var afterValid = snapshotSlots(db, characterId, true);
+      require(afterValid.size() == 5, "expected 5 inventory slots after valid timed claims, got " + afterValid);
+      require(afterValid.get(0).slot() == 0 && afterValid.get(0).count() == 2
+          && afterValid.get(0).expireTime() == null,
+          "permanent stack in slot 0 must not absorb timed items: " + afterValid.get(0));
+      require(afterValid.get(1).slot() == 1 && afterValid.get(1).count() == 3
+          && "2099-06-01 00:00:00".equals(afterValid.get(1).expireTime()),
+          "different-expiry stack in slot 1 must remain untouched: " + afterValid.get(1));
+      require(afterValid.get(2).slot() == 2 && afterValid.get(2).count() == 7
+          && "2099-01-01 00:00:00".equals(afterValid.get(2).expireTime()),
+          "same-expiry timed items must preserve expire_time in slot 2: " + afterValid.get(2));
+      require(afterValid.get(3).slot() == 3 && afterValid.get(3).count() == 2
+          && afterValid.get(3).expireTime() != null && !afterValid.get(3).expireTime().isBlank(),
+          "epoch-ms timed item must preserve non-null expire_time in slot 3: " + afterValid.get(3));
+      require(afterValid.get(4).slot() == 4 && afterValid.get(4).count() == 2
+          && afterValid.get(4).expireTime() != null && !afterValid.get(4).expireTime().isBlank(),
+          "ISO-8601 timed item must preserve non-null expire_time in slot 4: " + afterValid.get(4));
+    }
+  }
+
+  private static void verifyLegacyDbRejectsTimedItemFailClosed(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedBaseSchema(db, false, ",expire_at TEXT");
+      var featureDb = new FeatureDb(db);
+      long characterId = 302L;
+      try (var conn = db.open(); var sql = conn.createStatement()) {
+        sql.execute("INSERT INTO game_character VALUES(302,2)");
+        sql.execute("""
+            INSERT INTO character_cash_storage(
+              id,character_id,item_row_id,item_id,product_id,status,purchased_at,claimed_at,tab,slot_index,stack_count,expire_at)
+            VALUES
+              (9301,302,1,'Potion','P_TIMED_LEG','STORED','',NULL,'EVENT',0,5,'2099-01-01 00:00:00'),
+              (9302,302,1,'Potion','P_PERM_LEG','STORED','',NULL,'PURCHASE',0,5,NULL)
+            """);
+      }
+
+      var timedReject = featureDb.claimToInventory(characterId, 9301L, CATEGORY_EVENT);
+      require("NO_ITEM".equals(timedReject.code()) && timedReject.changes().isEmpty(),
+          "legacy DB without character_inventory.expire_time must fail-closed for timed item, got " + timedReject);
+      require(snapshotSlots(db, characterId, false).isEmpty(),
+          "failed timed claim on legacy DB must not write inventory");
+      require("STORED".equals(storageStatus(db, 9301L)),
+          "failed timed claim on legacy DB must keep storage STORED");
+
+      var permClaim = featureDb.claimToInventory(characterId, 9302L, CATEGORY_ACCOUNT);
+      require("OK".equals(permClaim.code()),
+          "permanent item on legacy DB without expire_time must still claim OK, got " + permClaim);
+      var rows = snapshotSlots(db, characterId, false);
+      require(rows.size() == 1 && rows.get(0).count() == 5,
+          "permanent item on legacy DB must be granted: " + rows);
+      require("CLAIMED".equals(storageStatus(db, 9302L)),
+          "permanent item on legacy DB must be marked CLAIMED");
+    }
+  }
+
   private static void seedBaseSchema(Database db, boolean withExpireTime) throws SQLException {
+    seedBaseSchema(db, withExpireTime, "");
+  }
+
+  private static void seedBaseSchema(
+      Database db, boolean withExpireTime, String extraStorageCols) throws SQLException {
     try (var conn = db.open(); var sql = conn.createStatement()) {
       sql.execute("PRAGMA journal_mode=WAL");
       sql.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INT,"
@@ -241,11 +355,10 @@ public final class CashStorageStacksMergeRegression {
           + "durability REAL,stack_count INT,equipped INT,tab INT,option_choice TEXT"
           + expireColumn
           + ",UNIQUE(character_id,tab,slot_index))");
-      sql.execute("""
-          CREATE TABLE character_cash_storage(
-            id INTEGER PRIMARY KEY,character_id INT,item_row_id INT,item_id TEXT,product_id TEXT,
-            status TEXT,purchased_at TEXT,claimed_at TEXT,tab TEXT,slot_index INT,stack_count INT)
-          """);
+      sql.execute("CREATE TABLE character_cash_storage("
+          + "id INTEGER PRIMARY KEY,character_id INT,item_row_id INT,item_id TEXT,product_id TEXT,"
+          + "status TEXT,purchased_at TEXT,claimed_at TEXT,tab TEXT,slot_index INT,stack_count INT"
+          + extraStorageCols + ")");
     }
   }
 
