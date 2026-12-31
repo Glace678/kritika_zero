@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "simulatorId": "l112_career_sim",
+  "sources": {
+    "routeTsv": "docs/phase10/economy/economy_route.tsv",
+    "benchmarkJson": "docs/phase10/economy/economy_benchmark.json",
+    "playerStatusLua": "resource-minimal/Common/Script/Formula/PlayerStatus.lua"
+  },
+  "profiles": {
+    "ci": {
+      "careers": 50000,
+      "workers": 4,
+      "logicalShards": 32
+    },
+    "full": {
+      "careers": 1000000,
+      "workers": 4,
+      "logicalShards": 32
+    }
+  },
+  "defaults": {
+    "seed": 93375703,
+    "defaultClass": "WARRIOR",
+    "terminalLevel": 70,
+    "milestones": [15, 35, 55, 70],
+    "parityTolerance": 0.01,
+    "maxRssMb": 256.0
+  },
+  "fatigue": {
+    "baseMax": 70,
+    "vipBonus": 0,
+    "bandStageCosts": [4, 5, 6, 8],
+    "maxDays": 60
+  },
+  "histograms": {
+    "inflowBinWidth": 250.0,
+    "inflowMaxValue": 250000.0,
+    "sinkBinWidth": 250.0,
+    "sinkMaxValue": 250000.0,
+    "netBalanceBinWidth": 100.0,
+    "netBalanceMinValue": -10000.0,
+    "netBalanceMaxValue": 50000.0
+  },
+  "combatPower": {
+    "bandThresholds": [240.0, 620.0, 1180.0, 1950.0],
+    "enhancePowerPerLevel": 32.0,
+    "attackPowerWeight": 4.2,
+    "maxHpWeight": 0.12,
+    "maxMpWeight": 0.08,
+    "armorWeight": 2.5,
+    "hitRatingWeight": 1.2,
+    "evadeRatingWeight": 1.0,
+    "maxApBonusScale": 0.05
+  },
+  "classes": [
+    "WARRIOR",
+    "GLADIBERSERKER",
+    "GIGONGSA",
+    "DOOMBLADE",
+    "MAGICGUNNER",
+    "DARKSTALKER",
+    "ARCHITECT",
+    "ICEMAGICIAN",
+    "THIEF",
+    "RIPPER",
+    "ASSASSIN",
+    "MISTRESSOFFENRIR",
+    "F_SCYTHE_00",
+    "F_SCYTHE_01",
+    "F_SCYTHE_02",
+    "F_SCYTHE_03"
+  ]
+}
