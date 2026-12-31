@@ -1308,6 +1308,7 @@ public final class P12CombatReportRegression {
     verifyProjectileHitDropAudit();
     verifyVerifiedHitDropAuditAndFairPlayEnforcement();
     verifyHitRateLimitEvictionAndRangeFailClosed();
+    verifyProjectileHitEntityWhitelistPreFilter();
     verifyDeathRebirthOwnershipAndRadiusHardening();
     verifySectorRenewAndCrossPlayerBuffFloorIsolation();
     verifyDeadlyGaugeAndCombatReportValuesHardening();
@@ -3980,5 +3981,123 @@ public final class P12CombatReportRegression {
     } finally {
       deleteTree(formulaRoot);
     }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyProjectileHitEntityWhitelistPreFilter() throws Exception {
+    // 1. Direct HitFeedbackValidator.claimPair 8192-noise flood check
+    var validator = new HitFeedbackValidator();
+    long t0 = 30_000_000_000L;
+    long withinWindow = t0 + 10_000_000L;
+    int playerSerial = 1001;
+    int bossSerial = 2001;
+    check(validator.claimPair(playerSerial, bossSerial, t0), "initial (player, boss) claim succeeds");
+    int acceptedNoise = 0;
+    for (int i = 0; i < 8192; i++) {
+      if (validator.claimPair(6000 + i, 70000 + i, withinWindow)) {
+        acceptedNoise++;
+      }
+    }
+    check(acceptedNoise == 8191, "exactly 8191 noise pairs fill remaining capacity; 8192nd rejected fail-closed");
+    check(
+        !validator.claimPair(playerSerial, bossSerial, withinWindow),
+        "(player, boss) remains rate-limited within 100ms after 8192-noise flood");
+    check(
+        !validator.claimPair(99991, 99992, withinWindow),
+        "over-capacity noise continues to be rejected fail-closed");
+
+    // 2. Offline fallback (no room entities registered, playerSerial > 0):
+    //    only non-zero pairs involving playerSerial pass; fabricated pairs consume 0 validator slots.
+    Session offlineSession = new Session("p12-whitelist-offline", null, Stage.GAME);
+    offlineSession.playerSerial(playerSerial);
+    byte[] playerToBoss = projectileHitBodyWithEntries(playerSerial, new int[] {bossSerial});
+    byte[] bossToPlayer = projectileHitBodyWithEntries(bossSerial, new int[] {playerSerial});
+    byte[] playerToMob2 = projectileHitBodyWithEntries(playerSerial, new int[] {2002});
+    byte[] zeroPair = projectileHitBodyWithEntries(0, new int[] {0});
+    byte[] selfHit = projectileHitBodyWithEntries(playerSerial, new int[] {playerSerial});
+    byte[] fakePair = projectileHitBodyWithEntries(5001, new int[] {6001});
+
+    check(
+        CombatActionRouter.filterProjectileHitRate(offlineSession, playerToBoss, t0) == playerToBoss,
+        "offline fallback allows (player, boss)");
+    check(
+        CombatActionRouter.filterProjectileHitRate(offlineSession, bossToPlayer, t0) == bossToPlayer,
+        "offline fallback allows (boss, player)");
+    check(
+        StageCombatState.readU32Static(
+            CombatActionRouter.filterProjectileHitRate(offlineSession, zeroPair, withinWindow), 4) == 0,
+        "offline fallback drops (0, 0)");
+    check(
+        StageCombatState.readU32Static(
+            CombatActionRouter.filterProjectileHitRate(offlineSession, selfHit, withinWindow), 4) == 0,
+        "offline fallback drops self-hit");
+    check(
+        StageCombatState.readU32Static(
+            CombatActionRouter.filterProjectileHitRate(offlineSession, fakePair, withinWindow), 4) == 0,
+        "offline fallback drops fabricated pair unrelated to playerSerial");
+    for (int i = 0; i < 8200; i++) {
+      byte[] noise = projectileHitBodyWithEntries(5000 + i, new int[] {80000 + i});
+      byte[] filtered = CombatActionRouter.filterProjectileHitRate(offlineSession, noise, withinWindow);
+      check(StageCombatState.readU32Static(filtered, 4) == 0, "fabricated noise packet dropped at " + i);
+    }
+    check(
+        StageCombatState.readU32Static(
+            CombatActionRouter.filterProjectileHitRate(offlineSession, playerToBoss, withinWindow), 4) == 0,
+        "(player, boss) stays blocked within 100ms after 8200 fabricated noise packets");
+    check(
+        CombatActionRouter.filterProjectileHitRate(offlineSession, playerToMob2, withinWindow) == playerToMob2,
+        "legitimate new target still passes because fabricated noise consumed 0 validator slots");
+
+    // 3. Populated room (known entities registered in StageCombatState, playerSerial > 0):
+    //    unknown peer serials are dropped before HitFeedbackValidator.claimPair.
+    Session roomSession = new Session("p12-whitelist-room", null, Stage.GAME);
+    roomSession.playerSerial(playerSerial);
+    StageCombatState combat = roomSession.stageRoom().combat();
+    Field rosterField = StageCombatState.class.getDeclaredField("roster");
+    rosterField.setAccessible(true);
+    Object roster = rosterField.get(combat);
+    Field namesField = roster.getClass().getDeclaredField("namesBySerial");
+    namesField.setAccessible(true);
+    Map<Integer, String> namesBySerial = (Map<Integer, String>) namesField.get(roster);
+    int knownBoss = 3001;
+    int knownMob2 = 3002;
+    namesBySerial.put(knownBoss, "KnownBoss");
+    namesBySerial.put(knownMob2, "KnownMob2");
+    check(combat.hasAnyKnownCombatEntity(), "room reports known combat entities present");
+    check(combat.hasKnownCombatEntity(knownBoss), "room recognizes knownBoss");
+    check(!combat.hasKnownCombatEntity(9999), "room rejects unknown serial 9999");
+
+    byte[] hitKnownBoss = projectileHitBodyWithEntries(playerSerial, new int[] {knownBoss});
+    byte[] knownBossHitsPlayer = projectileHitBodyWithEntries(knownBoss, new int[] {playerSerial});
+    byte[] hitKnownMob2 = projectileHitBodyWithEntries(playerSerial, new int[] {knownMob2});
+    byte[] hitUnknown = projectileHitBodyWithEntries(playerSerial, new int[] {9999});
+    byte[] unknownHitsPlayer = projectileHitBodyWithEntries(9999, new int[] {playerSerial});
+
+    check(
+        CombatActionRouter.filterProjectileHitRate(roomSession, hitKnownBoss, t0) == hitKnownBoss,
+        "populated room allows (player, knownBoss)");
+    check(
+        CombatActionRouter.filterProjectileHitRate(roomSession, knownBossHitsPlayer, t0) == knownBossHitsPlayer,
+        "populated room allows (knownBoss, player)");
+    check(
+        StageCombatState.readU32Static(
+            CombatActionRouter.filterProjectileHitRate(roomSession, hitUnknown, withinWindow), 4) == 0,
+        "populated room drops (player, unknown)");
+    check(
+        StageCombatState.readU32Static(
+            CombatActionRouter.filterProjectileHitRate(roomSession, unknownHitsPlayer, withinWindow), 4) == 0,
+        "populated room drops (unknown, player)");
+    for (int i = 0; i < 8200; i++) {
+      byte[] unknownNoise = projectileHitBodyWithEntries(playerSerial, new int[] {90000 + i});
+      byte[] filtered = CombatActionRouter.filterProjectileHitRate(roomSession, unknownNoise, withinWindow);
+      check(StageCombatState.readU32Static(filtered, 4) == 0, "unknown-peer noise dropped at " + i);
+    }
+    check(
+        StageCombatState.readU32Static(
+            CombatActionRouter.filterProjectileHitRate(roomSession, hitKnownBoss, withinWindow), 4) == 0,
+        "(player, knownBoss) stays blocked within 100ms after 8200 unknown-peer packets");
+    check(
+        CombatActionRouter.filterProjectileHitRate(roomSession, hitKnownMob2, withinWindow) == hitKnownMob2,
+        "knownMob2 still passes because unknown-peer noise consumed 0 validator slots");
   }
 }
