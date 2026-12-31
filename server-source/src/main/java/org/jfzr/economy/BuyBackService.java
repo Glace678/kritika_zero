@@ -11,6 +11,8 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
 import org.jfzr.util.SlotKey;
@@ -118,10 +120,16 @@ public final class BuyBackService {
   }
 
   public Restored restore(long owner, String vendor, long ticket) throws Exception {
-    return restore(owner, vendor, ticket, (connection, item) -> item);
+    return restore(owner, vendor, ticket, null, (connection, item) -> item);
   }
 
   <T> T restore(long owner, String vendor, long ticket, Snapshot<T> snapshot) throws Exception {
+    return restore(owner, vendor, ticket, null, snapshot);
+  }
+
+  <T> T restore(
+      long owner, String vendor, long ticket, VerifiedEnvelope envelope, Snapshot<T> snapshot)
+      throws Exception {
     if (owner <= 0 || vendor == null || vendor.isBlank() || ticket <= 0) {
       throw new IllegalArgumentException("Invalid repurchase");
     }
@@ -129,6 +137,9 @@ public final class BuyBackService {
     return EconomyTransaction.write(
         db,
         connection -> {
+          if (!EconomyWriteReplayGuard.claimPersistentInTx(connection, owner, envelope)) {
+            throw new IllegalArgumentException("Duplicate repurchase replay");
+          }
           Sale sale = readSale(connection, owner, vendor, ticket);
           var linked = MerchantRecoveryVault.restoreAdvertised(connection, db, owner, vendor, ticket);
           if (linked != null) {

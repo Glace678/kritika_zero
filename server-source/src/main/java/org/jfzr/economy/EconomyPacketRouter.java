@@ -9,6 +9,8 @@ import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.GoldSender;
@@ -214,12 +216,17 @@ public final class EconomyPacketRouter {
       case 0xDAFF, 0xD73C -> handleReidentify(ctx, clientSession, owner, packet);
       case 0x9F4C, 0x328C -> handleReidentifyConfirm(ctx, clientSession, owner, packet);
       case 0xBF00 -> {
-        var packetReader = envelopeReader(packet, 8, 8);
+        VerifiedEnvelope envelope =
+            EconomyWriteReplayGuard.verifyEnvelope(clientSession, packet, 8, 8);
+        if (envelope == null) {
+          throw new IllegalArgumentException("Invalid or replayed repurchase envelope");
+        }
+        var packetReader = new PacketReader(envelope.payload());
         long index = packetReader.u32(), result = packetReader.u32();
         if (packetReader.remaining() != 0) {
           throw new IllegalArgumentException("Unexpected trailing bytes");
         }
-        RebuyWire.restore(ctx, clientSession, index, result);
+        RebuyWire.restore(ctx, clientSession, index, result, envelope);
       }
       case REPAIR -> handleRepair(ctx, clientSession, owner, envelopeReader(packet, 1, 1));
       case ENCHANT -> handleEnchant(ctx, clientSession, owner, packet);

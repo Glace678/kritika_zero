@@ -11,7 +11,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Predicate;
 import org.jfzr.data.dao.P12WaveStateDao;
-import org.jfzr.economy.zenith.EconomyEnvelope;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -128,11 +129,14 @@ public final class P12InventoryTransformService {
       overrides.put("Result", 1);
       return;
     }
-    byte[] payload = EconomyEnvelope.body(clientSession, packet, 4, 8);
-    if (payload == null || (payload.length != 4 && payload.length != 8)) {
+    VerifiedEnvelope envelope =
+        EconomyWriteReplayGuard.verifyEnvelope(clientSession, packet, 4, 8);
+    if (envelope == null
+        || (envelope.payload().length != 4 && envelope.payload().length != 8)) {
       overrides.put("Result", 1);
       return;
     }
+    byte[] payload = envelope.payload();
     boolean online = clientSession.channel() != null;
     PacketReader reader = new PacketReader(payload);
     String visibleNpc = null;
@@ -155,7 +159,14 @@ public final class P12InventoryTransformService {
         (long) clientSession.actorStatusValues().getOrDefault("TierAttackPower", 0.0).doubleValue();
     P12StockSaveBridge.StockActionResult stock =
         P12StockSaveBridge.adoptPetFromShopAtomic(
-            stateDao, characterId, itemHash, visibleNpc, npcVisible, tierAttackPower, online);
+            stateDao,
+            characterId,
+            itemHash,
+            visibleNpc,
+            npcVisible,
+            tierAttackPower,
+            online,
+            envelope);
     if (!stock.applied()) {
       overrides.put("Result", 1);
       return;
@@ -181,8 +192,14 @@ public final class P12InventoryTransformService {
       return;
     }
     int minimum = online ? 28 : 4;
-    byte[] payload = EconomyEnvelope.body(clientSession, packet, minimum, 12 + MAX_SELL_BATCH * 16);
-    DecodedSellItems decoded = decodeSellItemsRequests(payload);
+    VerifiedEnvelope envelope =
+        EconomyWriteReplayGuard.verifyEnvelope(
+            clientSession, packet, minimum, 12 + MAX_SELL_BATCH * 16);
+    if (envelope == null) {
+      overrides.put("Result", 1);
+      return;
+    }
+    DecodedSellItems decoded = decodeSellItemsRequests(envelope.payload());
     String visibleNpc = null;
     if (online) {
       visibleNpc = clientSession.visibleNpc(decoded.fixedNpcHash());
@@ -193,7 +210,7 @@ public final class P12InventoryTransformService {
     }
     P12StockSaveBridge.StockActionResult stock =
         P12TownConvenienceService.sellInventoryItemsAtomic(
-            stateDao, characterId, decoded.items(), visibleNpc, online);
+            stateDao, characterId, decoded.items(), visibleNpc, online, envelope);
     if (!stock.applied()) {
       overrides.put("Result", 1);
       return;

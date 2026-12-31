@@ -61,7 +61,34 @@ final class LedgerSchema {
       ) STRICT
       """;
 
+  private static final String CREATE_REPLAY_GUARD = """
+      CREATE TABLE IF NOT EXISTS economy_write_replay_guard (
+        character_id INTEGER NOT NULL,
+        opcode INTEGER NOT NULL CHECK(opcode BETWEEN 1 AND 65535),
+        seq INTEGER NOT NULL CHECK(seq BETWEEN 0 AND 255),
+        payload_sha256 TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        PRIMARY KEY(character_id, opcode, seq, payload_sha256)
+      ) STRICT, WITHOUT ROWID
+      """;
+
+  private static final String CREATE_REPLAY_GUARD_EXPIRES_INDEX =
+      "CREATE INDEX IF NOT EXISTS idx_economy_write_replay_guard_expires"
+          + " ON economy_write_replay_guard(expires_at_ms)";
+
   private LedgerSchema() {}
+
+  static void ensureReplayGuard(Connection connection) throws SQLException {
+    try (var statement = connection.createStatement()) {
+      ensureReplayGuard(statement);
+    }
+  }
+
+  private static void ensureReplayGuard(Statement statement) throws SQLException {
+    statement.execute(CREATE_REPLAY_GUARD);
+    statement.execute(CREATE_REPLAY_GUARD_EXPIRES_INDEX);
+  }
 
   static void install(Connection connection) throws SQLException {
     try (var statement = connection.createStatement()) {
@@ -79,10 +106,12 @@ final class LedgerSchema {
         if (rows.next()) {
           int version = rows.getInt(1);
           if (version == CURRENT_VERSION) {
+            ensureReplayGuard(statement);
             return;
           }
           if (version == 1) {
             migrateV1ToV2(statement);
+            ensureReplayGuard(statement);
             return;
           }
           throw new SQLException("Unsupported ledger version");
@@ -91,6 +120,7 @@ final class LedgerSchema {
       statement.execute(CREATE_TRANSACTION);
       statement.execute(createJournalSql("economy_double_entry_journal"));
       installCustody(statement);
+      ensureReplayGuard(statement);
       immutable(statement, "economy_double_entry_journal",
           "tx_id=NEW.tx_id AND pair_no=NEW.pair_no AND side=NEW.side");
       immutable(statement, "economy_ledger_tx",

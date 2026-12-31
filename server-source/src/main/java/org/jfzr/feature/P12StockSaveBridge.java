@@ -16,6 +16,8 @@ import java.util.Map;
 import java.util.function.Predicate;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.CashEscrow;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -370,6 +372,19 @@ public final class P12StockSaveBridge {
       Predicate<String> visibleNpcPredicate,
       long tierAttackPower,
       boolean online) {
+    return adoptPetFromShopAtomic(
+        stateDao, characterId, itemHash, visibleNpcId, visibleNpcPredicate, tierAttackPower, online, null);
+  }
+
+  static StockActionResult adoptPetFromShopAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      int itemHash,
+      String visibleNpcId,
+      Predicate<String> visibleNpcPredicate,
+      long tierAttackPower,
+      boolean online,
+      VerifiedEnvelope envelope) {
     if (!isEnabled() || stateDao == null || characterId <= 0) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }
@@ -389,7 +404,8 @@ public final class P12StockSaveBridge {
                   visibleNpcId,
                   visibleNpcPredicate,
                   tierAttackPower,
-                  online));
+                  online,
+                  envelope));
     } catch (BusinessRejectionException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
@@ -403,8 +419,12 @@ public final class P12StockSaveBridge {
       String visibleNpcId,
       Predicate<String> visibleNpcPredicate,
       long tierAttackPower,
-      boolean online)
+      boolean online,
+      VerifiedEnvelope envelope)
       throws SQLException {
+    if (!EconomyWriteReplayGuard.claimPersistentInTx(connection, character, envelope)) {
+      throw new BusinessRejectionException("Duplicate adopt pet replay");
+    }
     if (!hasInventoryOwner(connection, character)) {
       return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
     }

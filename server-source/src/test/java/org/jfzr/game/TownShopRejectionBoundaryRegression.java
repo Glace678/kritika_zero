@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -24,6 +25,7 @@ import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12WaveRouter;
@@ -47,6 +49,7 @@ public final class TownShopRejectionBoundaryRegression {
   private static final int OFFER_NORMAL = 9002;
   private static final int OFFER_FALLBACK_ARB = 9003;
   private static final long OVERFLOW_UNIT_PRICE = (Long.MAX_VALUE / 2L) + 17L;
+  private static final AtomicInteger NEXT_SEQ = new AtomicInteger(1);
 
   private TownShopRejectionBoundaryRegression() {}
 
@@ -79,6 +82,7 @@ public final class TownShopRejectionBoundaryRegression {
           verifyConcurrentSellAndRepurchase(db);
           verifyLedgerInsertFailureRollsBack(ctx, db, session, channel);
           verifyContentShopPetNpcOwnershipAndEligibility(ctx, db, session, channel);
+          verifyOnlineEnvelopeAndReplayGuard(ctx, db, handler, session, channel);
         } finally {
           P12WaveRouter.shutdownBatchEngine(db);
           channel.finishAndReleaseAll();
@@ -822,9 +826,15 @@ public final class TownShopRejectionBoundaryRegression {
   }
 
   private static Packet signedPacket(int opcode, byte[] body) {
+    return signedPacket(opcode, body, NEXT_SEQ.getAndIncrement() & 0xFF);
+  }
+
+  private static Packet signedPacket(int opcode, byte[] body, int seq) {
+    int seqByte = seq & 0xFF;
     byte[] wire = Arrays.copyOf(body, body.length + 3);
+    wire[body.length] = (byte) seqByte;
     byte[] frame = new PacketWriter().u16(FrameCodec.HEADER_LEN + wire.length)
-        .u16(FrameCodec.HASH_NETSTREAM).u16(opcode).bytes(body).u8(0).toByteArray();
+        .u16(FrameCodec.HASH_NETSTREAM).u16(opcode).bytes(body).u8(seqByte).toByteArray();
     int crc = 0;
     for (byte part : frame) {
       crc ^= (part & 255) << 8;
@@ -835,6 +845,129 @@ public final class TownShopRejectionBoundaryRegression {
     wire[wire.length - 2] = (byte) (crc >>> 8);
     wire[wire.length - 1] = (byte) crc;
     return new Packet(opcode, wire);
+  }
+
+  private static void verifyOnlineEnvelopeAndReplayGuard(
+      GameContext ctx, Database db, GameHandler handler, Session session, EmbeddedChannel channel)
+      throws Exception {
+    updateGold(db, INITIAL_GOLD);
+    drain(channel);
+
+    // 1. 在线 0x2878 / 0xBE87 裸包、非法长度与篡改 CRC16 必须拒绝且零变更
+    byte[] rawBuy =
+        new PacketWriter().u32(ItemHash.of(VENDOR)).u16(OFFER_NORMAL).u16(1).u32(0).toByteArray();
+    byte[] rawSell =
+        new PacketWriter().u32(ItemHash.of(VENDOR)).u32(3).u32(3).u32(1).toByteArray();
+    String snapBefore = snapshot(db);
+    long journalBefore = journalCount(db);
+
+    handler.onPacket(session, new Packet(0x2878, rawBuy));
+    assertSingleRejection(drain(channel), "online bare 0x2878 rejected");
+    handler.onPacket(session, new Packet(0xBE87, rawSell));
+    assertSingleRejection(drain(channel), "online bare 0xBE87 rejected");
+
+    Packet tamperedBuy = signedPacket(0x2878, rawBuy, 10);
+    tamperedBuy.body()[tamperedBuy.body().length - 1] ^= 0x5A;
+    handler.onPacket(session, tamperedBuy);
+    assertSingleRejection(drain(channel), "online tampered CRC16 0x2878 rejected");
+
+    Packet tamperedSell = signedPacket(0xBE87, rawSell, 11);
+    tamperedSell.body()[tamperedSell.body().length - 2] ^= 0x33;
+    handler.onPacket(session, tamperedSell);
+    assertSingleRejection(drain(channel), "online tampered CRC16 0xBE87 rejected");
+
+    byte[] badLenBuy = Arrays.copyOf(rawBuy, rawBuy.length + 1);
+    handler.onPacket(session, new Packet(0x2878, badLenBuy));
+    assertSingleRejection(drain(channel), "online invalid length 0x2878 rejected");
+    need(snapBefore.equals(snapshot(db)) && journalCount(db) == journalBefore,
+        "invalid online town shop envelopes must not mutate state or ledger");
+
+    // 2. 同会话交替序号重放 1 -> 2 -> 1 拦截，255 -> 0 -> 1 回绕放行
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("DELETE FROM character_inventory WHERE id=3");
+    }
+    session.questNpc(1, VENDOR);
+    EconomyWriteReplayGuard.resetSession(session);
+    long buyTx0 = txCount(db, 0x2878);
+    Packet buySeq1 = signedPacket(0x2878, rawBuy, 1);
+    Packet buySeq2 = signedPacket(0x2878, rawBuy, 2);
+    handler.onPacket(session, buySeq1);
+    List<Packet> seq1Frames = drain(channel);
+    need(seq1Frames.stream().anyMatch(p -> p.opcode() == 0x40DF),
+        "valid online 0x2878 seq=1 succeeds, frames="
+            + seq1Frames.stream().map(p -> "0x" + Integer.toHexString(p.opcode())).toList());
+    handler.onPacket(session, buySeq2);
+    need(drain(channel).stream().anyMatch(p -> p.opcode() == 0x40DF), "valid online 0x2878 seq=2 succeeds");
+    need(txCount(db, 0x2878) == buyTx0 + 2, "seq=1 and seq=2 recorded two purchases");
+
+    String beforeAltReplay = snapshot(db);
+    handler.onPacket(session, buySeq1);
+    assertSingleRejection(drain(channel), "alternating replay 0x2878 seq 1->2->1 rejected");
+    need(beforeAltReplay.equals(snapshot(db)) && txCount(db, 0x2878) == buyTx0 + 2,
+        "alternating replay must leave wallet, inventory and ledger unchanged");
+
+    // 255 -> 0 -> 1 跨边界递进放行
+    EconomyWriteReplayGuard.resetSession(session);
+    for (int wrapSeq : new int[] {255, 0, 1}) {
+      byte[] buyWrap =
+          new PacketWriter().u32(ItemHash.of(VENDOR)).u16(OFFER_NORMAL).u16(2).u32(0).toByteArray();
+      handler.onPacket(session, signedPacket(0x2878, buyWrap, wrapSeq));
+      need(drain(channel).stream().anyMatch(p -> p.opcode() == 0x40DF),
+          "wraparound 0x2878 seq=" + wrapSeq + " must succeed");
+    }
+    need(txCount(db, 0x2878) == buyTx0 + 5, "wraparound 255->0->1 recorded 3 purchases");
+
+    // 3. 断线重连新建 Session 在短窗 TTL 内重放相同 (opcode, seq, payload) 必须被持久化护栏拦截
+    var reconnectChannel = new EmbeddedChannel();
+    String prevTtl = System.getProperty(EconomyWriteReplayGuard.TTL_PROPERTY);
+    try {
+      System.setProperty(EconomyWriteReplayGuard.TTL_PROPERTY, "80");
+      Session reconnected = prepareSession(ctx, reconnectChannel);
+      Packet freshBuy = signedPacket(0x2878, rawBuy, 77);
+      handler.onPacket(reconnected, freshBuy);
+      need(drain(reconnectChannel).stream().anyMatch(p -> p.opcode() == 0x40DF),
+          "fresh online 0x2878 seq=77 succeeds");
+      long txAfterFresh = txCount(db, 0x2878);
+      String snapAfterFresh = snapshot(db);
+
+      // 模拟断线重连新建 Session，重放完全相同的 (0x2878, seq=77, rawBuy)
+      var reconnectChannel2 = new EmbeddedChannel();
+      try {
+        Session reconnected2 = prepareSession(ctx, reconnectChannel2);
+        handler.onPacket(reconnected2, freshBuy);
+        assertSingleRejection(drain(reconnectChannel2), "reconnect short-window replay 0x2878 rejected");
+        need(snapAfterFresh.equals(snapshot(db)) && txCount(db, 0x2878) == txAfterFresh,
+            "reconnect replay must leave wallet, inventory and ledger unchanged");
+
+        // 使用新 seq=78 立即成功
+        handler.onPacket(reconnected2, signedPacket(0x2878, rawBuy, 78));
+        need(drain(reconnectChannel2).stream().anyMatch(p -> p.opcode() == 0x40DF),
+            "reconnect with new seq=78 succeeds");
+        need(txCount(db, 0x2878) == txAfterFresh + 1, "new seq=78 recorded purchase");
+
+        // 等待超过短窗 TTL (80ms) 后，新建 Session 重放 seq=77 放行
+        Thread.sleep(110L);
+        var reconnectChannel3 = new EmbeddedChannel();
+        try {
+          Session reconnected3 = prepareSession(ctx, reconnectChannel3);
+          handler.onPacket(reconnected3, freshBuy);
+          need(drain(reconnectChannel3).stream().anyMatch(p -> p.opcode() == 0x40DF),
+              "post-TTL 0x2878 seq=77 must succeed");
+          need(txCount(db, 0x2878) == txAfterFresh + 2, "post-TTL purchase recorded");
+        } finally {
+          reconnectChannel3.finishAndReleaseAll();
+        }
+      } finally {
+        reconnectChannel2.finishAndReleaseAll();
+      }
+    } finally {
+      if (prevTtl == null) {
+        System.clearProperty(EconomyWriteReplayGuard.TTL_PROPERTY);
+      } else {
+        System.setProperty(EconomyWriteReplayGuard.TTL_PROPERTY, prevTtl);
+      }
+      reconnectChannel.finishAndReleaseAll();
+    }
   }
 
   private static long journalCount(Database db) throws SQLException {
@@ -873,12 +1006,12 @@ public final class TownShopRejectionBoundaryRegression {
   }
 
   private static Packet sellPacket(int tab, int slot, int count) {
-    return new Packet(0xBE87,
+    return signedPacket(0xBE87,
         new PacketWriter().u32(ItemHash.of(VENDOR)).u32(tab).u32(slot).u32(count).toByteArray());
   }
 
   private static Packet buyPacket(int offerId, int quantity) {
-    return new Packet(0x2878,
+    return signedPacket(0x2878,
         new PacketWriter().u32(ItemHash.of(VENDOR)).u16(offerId).u16(quantity).u32(0).toByteArray());
   }
 

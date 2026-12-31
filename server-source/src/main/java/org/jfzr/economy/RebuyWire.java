@@ -7,6 +7,7 @@ package org.jfzr.economy;
 
 import java.sql.*;
 import java.util.*;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
@@ -144,6 +145,16 @@ public final class RebuyWire {
 
   static void restore(GameContext gameContext, Session clientSession, long index, long result)
       throws Exception {
+    restore(gameContext, clientSession, index, result, null);
+  }
+
+  static void restore(
+      GameContext gameContext,
+      Session clientSession,
+      long index,
+      long result,
+      VerifiedEnvelope envelope)
+      throws Exception {
     int owner = EconomySession.owner(gameContext, clientSession, true);
     var shown = VIEW.get(clientSession);
     if (result != 0
@@ -156,7 +167,11 @@ public final class RebuyWire {
     }
 
     BuyBackSync.restore(
-        gameContext, clientSession, ItemHash.of(shown.vendor), shown.tickets.get((int) index));
+        gameContext,
+        clientSession,
+        ItemHash.of(shown.vendor),
+        shown.tickets.get((int) index),
+        envelope);
     if (EconomySession.same(clientSession, owner)) {
       VIEW.remove(clientSession);
       gameContext.sendPacket(

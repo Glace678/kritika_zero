@@ -195,10 +195,19 @@ final class LedgerFixture implements AutoCloseable {
     return writer.toByteArray();
   }
 
+  private static final java.util.concurrent.atomic.AtomicInteger NEXT_SEQ =
+      new java.util.concurrent.atomic.AtomicInteger(1);
+
   static Packet signed(int opcode, byte[] body) {
+    return signed(opcode, body, NEXT_SEQ.getAndIncrement() & 0xFF);
+  }
+
+  static Packet signed(int opcode, byte[] body, int seq) {
+    int seqByte = seq & 0xFF;
     byte[] wire = Arrays.copyOf(body, body.length + 3);
+    wire[body.length] = (byte) seqByte;
     byte[] frame = new PacketWriter().u16(FrameCodec.HEADER_LEN + wire.length)
-        .u16(FrameCodec.HASH_NETSTREAM).u16(opcode).bytes(body).u8(0).toByteArray();
+        .u16(FrameCodec.HASH_NETSTREAM).u16(opcode).bytes(body).u8(seqByte).toByteArray();
     int crc = 0;
     for (byte part : frame) {
       crc ^= (part & 255) << 8;

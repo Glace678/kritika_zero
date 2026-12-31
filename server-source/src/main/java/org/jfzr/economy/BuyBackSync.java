@@ -7,6 +7,7 @@ package org.jfzr.economy;
 
 import java.sql.SQLException;
 import java.util.List;
+import org.jfzr.economy.zenith.EconomyWriteReplayGuard.VerifiedEnvelope;
 import org.jfzr.feature.*;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
@@ -31,6 +32,16 @@ public final class BuyBackSync {
 
   public static BuyBackService.Restored restore(
       GameContext ctx, Session clientSession, int npcSerial, long ticket) throws Exception {
+    return restore(ctx, clientSession, npcSerial, ticket, null);
+  }
+
+  static BuyBackService.Restored restore(
+      GameContext ctx,
+      Session clientSession,
+      int npcSerial,
+      long ticket,
+      VerifiedEnvelope envelope)
+      throws Exception {
     int owner = EconomySession.owner(ctx, clientSession, true);
     var receipt =
         new BuyBackService(ctx.database())
@@ -38,6 +49,7 @@ public final class BuyBackSync {
                 owner,
                 vendor(clientSession, npcSerial),
                 ticket,
+                envelope,
                 (connection, item) -> {
                   try (var findCharacterInventory =
                       connection.prepareStatement(
