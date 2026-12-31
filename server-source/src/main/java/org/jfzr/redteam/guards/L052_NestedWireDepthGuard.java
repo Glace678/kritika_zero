@@ -185,6 +185,14 @@ public final class L052_NestedWireDepthGuard {
     return (int) count;
   }
 
+  public static int validateSchemaDomDepth(Node root) {
+    return validateSchemaTreeDepth(root, MAX_DEPTH);
+  }
+
+  public static int validateSchemaDomDepth(Node root, int maxDepth) {
+    return validateSchemaTreeDepth(root, maxDepth);
+  }
+
   public static int validateSchemaTreeDepth(Node root) {
     return validateSchemaTreeDepth(root, MAX_DEPTH);
   }
