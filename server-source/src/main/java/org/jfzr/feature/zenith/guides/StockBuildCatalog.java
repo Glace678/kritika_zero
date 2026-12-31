@@ -99,13 +99,6 @@ public final class StockBuildCatalog implements AutoCloseable {
     return id != null && id.matches("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
   }
 
-  private void requireValidRole(String role) throws SQLException {
-    GuideDocument.safeId(role);
-    GuideDocument.require(
-        AdminSupport.scalar(db, "SELECT count(*) FROM native_class WHERE id=?", role) == 1,
-        "unknown or ambiguous original class");
-  }
-
   public boolean isClassRegistered(String role) throws SQLException {
     if (!isValidId(role)) {
       return false;
@@ -114,8 +107,8 @@ public final class StockBuildCatalog implements AutoCloseable {
   }
 
   public boolean isSkillUsableByClass(String role, String skillId) throws SQLException {
-    requireValidRole(role);
-    return isSkillUsableVerified(role, skillId);
+    String cleanRole = requireNativeRole(role);
+    return isSkillUsableVerified(cleanRole, skillId);
   }
 
   private boolean isSkillUsableVerified(String role, String skillId) throws SQLException {
@@ -137,9 +130,9 @@ public final class StockBuildCatalog implements AutoCloseable {
 
   public Optional<String> resolveEquipSlotForClass(String role, String itemId, int level)
       throws SQLException {
-    requireValidRole(role);
+    String cleanRole = requireNativeRole(role);
     GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
-    return resolveEquipSlotVerified(role, itemId, level);
+    return resolveEquipSlotVerified(cleanRole, itemId, level);
   }
 
   private Optional<String> resolveEquipSlotVerified(String role, String itemId, int level)
@@ -175,7 +168,7 @@ public final class StockBuildCatalog implements AutoCloseable {
 
   public Set<String> filterAuthoritativeItemsForClass(String role, int level, Set<String> itemIds)
       throws SQLException {
-    requireValidRole(role);
+    String cleanRole = requireNativeRole(role);
     GuideDocument.require(level >= 1 && level <= 150, "invalid character level");
     List<String> candidates = normalizedSortedIds(itemIds);
     if (candidates.isEmpty()) {
@@ -184,7 +177,7 @@ public final class StockBuildCatalog implements AutoCloseable {
     Set<String> occupiedSlots = new HashSet<>();
     Set<String> accepted = new LinkedHashSet<>();
     for (String id : candidates) {
-      Optional<String> slot = resolveEquipSlotVerified(role, id, level);
+      Optional<String> slot = resolveEquipSlotVerified(cleanRole, id, level);
       if (slot.isPresent() && occupiedSlots.add(slot.get())) {
         accepted.add(id);
       }
@@ -194,14 +187,14 @@ public final class StockBuildCatalog implements AutoCloseable {
 
   public Set<String> filterAuthoritativeSkillsForClass(String role, Set<String> skillIds)
       throws SQLException {
-    requireValidRole(role);
+    String cleanRole = requireNativeRole(role);
     List<String> candidates = normalizedSortedIds(skillIds);
     if (candidates.isEmpty()) {
       return Set.of();
     }
     Set<String> accepted = new LinkedHashSet<>();
     for (String id : candidates) {
-      if (isSkillUsableVerified(role, id)) {
+      if (isSkillUsableVerified(cleanRole, id)) {
         accepted.add(id);
       }
     }
