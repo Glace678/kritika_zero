@@ -152,6 +152,18 @@ public final class P12CombatReports {
     return STATES.computeIfAbsent(key, ignored -> new ActorReportState());
   }
 
+  public static boolean isStageFailedForCurrentRun(Session session) {
+    if (session == null) {
+      return false;
+    }
+    String runId = session.dungeonRunId();
+    if (runId == null || runId.isBlank()) {
+      return false;
+    }
+    ActorReportState state = STATES.get(sessionKey(session));
+    return state != null && state.stageFailed && runId.equals(state.activeDungeonRunId);
+  }
+
   public static void authorizeRebirth(Session session) {
     ActorReportState state = stateOf(session);
     state.rebirthAuthorized = true;
@@ -434,6 +446,9 @@ public final class P12CombatReports {
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_STAGE_FAIL -> {
+        if (session != null && session.dungeonRunId() != null && !session.dungeonRunId().isBlank()) {
+          state.activeDungeonRunId = session.dungeonRunId();
+        }
         state.stageFailed = true;
         if (session != null && session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);

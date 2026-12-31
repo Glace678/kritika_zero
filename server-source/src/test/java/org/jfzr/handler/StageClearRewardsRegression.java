@@ -50,6 +50,8 @@ public final class StageClearRewardsRegression {
       }
     }
     verifyAuthorityGate();
+    verifyModeDeathAndStageFailAuthority();
+    verifyG12ModeIsolationAndClearedSectors();
     verifyServerAuthoritativeClearTime();
     verifyServerAuthoritativeClearTimeEdgeCases();
     if (args.length == 1) {
@@ -1344,6 +1346,276 @@ public final class StageClearRewardsRegression {
           throw new AssertionError("body_hash mismatch for " + runId + ": db=" + dbHash + " expected=" + expectedHash);
         }
         return dbSec;
+      }
+    }
+  }
+
+  private static void verifyModeDeathAndStageFailAuthority() throws Exception {
+    var root = java.nio.file.Files.createTempDirectory("stage-clear-authority-guard-");
+    var dbPath = root.resolve("fixture.sqlite");
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.game.GameContext ctx = null;
+    org.jfzr.data.Database db = null;
+    org.jfzr.session.Session session = null;
+    try {
+      db = new org.jfzr.data.Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+      seedAuthoritativeClearDb(db);
+      var config = new org.jfzr.config.ServerConfig(
+          "127.0.0.1", 23333, 23332, 23331,
+          dbPath.toString(), root.toString(), org.jfzr.config.ServerConfig.FrameMode.FRAMED, 4096,
+          "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+          false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+          org.jfzr.balance.SoloBalance.VANILLA);
+      var ctor = org.jfzr.game.GameContext.class.getDeclaredConstructor(
+          org.jfzr.config.ServerConfig.class, org.jfzr.data.Database.class);
+      ctor.setAccessible(true);
+      ctx = ctor.newInstance(config, db);
+      var handler = new GameHandler(ctx);
+      session = new org.jfzr.session.Session("authority-guard-test", channel, org.jfzr.session.Stage.GAME);
+      session.account("guardUser");
+      session.accountId(1L);
+      session.selectCharacter(ctx.characters().findById(7L));
+      session.villageEntry(false);
+      session.dungeonDifficulty(1);
+      byte[] clearBody = buildClearBody(10.0F, 0x10203040);
+
+      // 1. ChaosTower_Rank stageId must be rejected by hasClearAuthority and 0x3BBF
+      session.currentStage(org.jfzr.combat.ChaosTower.ID);
+      prepareClearedBossRun(session, "run-ct-stage", 8101);
+      if (StageClearRewards.hasClearAuthority(session, org.jfzr.combat.ChaosTower.ID)) {
+        throw new AssertionError("ChaosTower_Rank must be rejected by hasClearAuthority");
+      }
+      StageClearRewards.handle(handler, session, new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, clearBody));
+      assertNoClearAckOrCommit(channel, db, "ChaosTower_Rank");
+
+      // 2. Normal stage with active ChaosTower instance on combat room must be rejected
+      session.currentStage("Ep01Stage01");
+      prepareClearedBossRun(session, "run-ct-room", 8102);
+      var towerCtor = org.jfzr.combat.ChaosTower.class.getDeclaredConstructors()[0];
+      towerCtor.setAccessible(true);
+      var plan = new org.jfzr.combat.ChaosTower.Plan(
+          1, java.util.List.of(), java.util.Map.of(), null, java.util.Map.of());
+      var dummyTower = (org.jfzr.combat.ChaosTower) towerCtor.newInstance(
+          java.util.List.of(), java.util.List.of(), 1, plan);
+      session.stageRoom().combat().tower(dummyTower);
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Session with combat.hasTower()==true must be rejected");
+      }
+      StageClearRewards.handle(handler, session, new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, clearBody));
+      assertNoClearAckOrCommit(channel, db, "combat.hasTower()==true");
+      session.stageRoom().combat().tower(null);
+
+      // 3. Authoritative dead state (!villageEntry && combatPlayerHp() == 0.0) must be rejected;
+      //    uninitialized (-1.0) and positive HP must pass
+      prepareClearedBossRun(session, "run-dead-check", 8103);
+      session.combatPlayerHp(0.0);
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Dead player (combatPlayerHp==0.0) must be rejected");
+      }
+      StageClearRewards.handle(handler, session, new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, clearBody));
+      assertNoClearAckOrCommit(channel, db, "combatPlayerHp==0.0");
+
+      session.combatPlayerHp(-1.0);
+      if (!StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Uninitialized HP (-1.0) must still pass hasClearAuthority");
+      }
+      session.combatPlayerHp(250.0);
+      if (!StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Positive HP (>0.0) must pass hasClearAuthority");
+      }
+
+      // 4. Current-run OP_STAGE_FAIL must reject 0x3BBF; switching to a new dungeonRunId must allow clear
+      org.jfzr.feature.P12CombatReports.handle(
+          db, session, new org.jfzr.protocol.Packet(org.jfzr.feature.P12CombatReports.OP_STAGE_FAIL, new byte[0]),
+          null, null);
+      if (StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("Current-run stageFailed must be rejected");
+      }
+      StageClearRewards.handle(handler, session, new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, clearBody));
+      assertNoClearAckOrCommit(channel, db, "stageFailed current run");
+
+      prepareClearedBossRun(session, "run-new-after-fail", 8104);
+      if (!StageClearRewards.hasClearAuthority(session, "Ep01Stage01")) {
+        throw new AssertionError("New dungeonRunId after prior run stageFailed must pass");
+      }
+      dispatchClearAndReadAck(handler, session, channel, clearBody);
+      try (var conn = db.open()) {
+        if (tableRowCount(conn, "stage_clear_commit") != 1L) {
+          throw new AssertionError("Expected exactly 1 committed clear for new run after prior fail");
+        }
+      }
+    } finally {
+      if (session != null) {
+        org.jfzr.feature.P12CombatReports.clearState(session);
+      }
+      if (ctx != null) {
+        ctx.close();
+      } else if (db != null) {
+        db.close();
+      }
+      channel.finishAndReleaseAll();
+      try (var walk = java.nio.file.Files.walk(root)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
+      }
+    }
+  }
+
+  private static void assertNoClearAckOrCommit(
+      io.netty.channel.embedded.EmbeddedChannel channel,
+      org.jfzr.data.Database db,
+      String label) throws Exception {
+    while (true) {
+      Object outbound = channel.readOutbound();
+      if (outbound == null) {
+        break;
+      }
+      if (outbound instanceof io.netty.buffer.ByteBuf buf) {
+        try {
+          byte[] bytes = new byte[buf.readableBytes()];
+          buf.readBytes(bytes);
+          for (int offset = 0; offset + 6 <= bytes.length; ) {
+            int length = (bytes[offset] & 255) | ((bytes[offset + 1] & 255) << 8);
+            if (length < 6 || length > bytes.length - offset) {
+              break;
+            }
+            int opcode = (bytes[offset + 4] & 255) | ((bytes[offset + 5] & 255) << 8);
+            if (opcode == OpcodeCatalog.F_STAGE_CLEAR) {
+              throw new AssertionError(label + ": must not emit 0x2245 ack");
+            }
+            offset += length;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    try (var conn = db.open()) {
+      if (tableRowCount(conn, "stage_clear_commit") != 0L) {
+        throw new AssertionError(label + ": stage_clear_commit must stay empty");
+      }
+      if (tableRowCount(conn, "character_stage_clear") != 0L) {
+        throw new AssertionError(label + ": character_stage_clear must stay empty");
+      }
+    }
+  }
+
+  private static void verifyG12ModeIsolationAndClearedSectors() throws Exception {
+    var root = java.nio.file.Files.createTempDirectory("stage-g12-mode-isolation-");
+    var dbPath = root.resolve("g12.sqlite");
+    var channel = new io.netty.channel.embedded.EmbeddedChannel();
+    org.jfzr.data.Database db = null;
+    try {
+      db = new org.jfzr.data.Database(dbPath.toString(), org.jfzr.balance.SoloBalance.VANILLA);
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS game_character("
+                + "id INTEGER PRIMARY KEY, name TEXT, class_id INTEGER, level INTEGER)");
+        st.execute(
+            "INSERT INTO game_character(id,name,class_id,level) VALUES "
+                + "(701,'ChaosTester',2,80),(702,'ChaosNumeric',2,80),"
+                + "(703,'WaveTester',1,70),(704,'ArenaTester',3,80)");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS stage_clear_commit("
+                + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, "
+                + "difficulty TEXT NOT NULL, clear_time_sec REAL NOT NULL, clear_exp INTEGER NOT NULL, "
+                + "clear_gold INTEGER NOT NULL, body_hash TEXT NOT NULL, "
+                + "committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, "
+                + "PRIMARY KEY(character_id, run_id))");
+        st.execute(
+            "INSERT INTO stage_clear_commit"
+                + "(character_id,run_id,stage_id,difficulty,clear_time_sec,clear_exp,clear_gold,body_hash) VALUES "
+                + "(701,'ct-hero','ChaosTower_Rank','HERO',30.0,1000,500,'h1'),"
+                + "(701,'ct-uber','ChaosTower_Rank','UBERHELL',28.0,1000,500,'h2'),"
+                + "(702,'ct-num-1','ChaosTower_Stage01','INFINITE_6',32.0,5000,3000,'n1'),"
+                + "(702,'ct-num-2','ChaosTower_Stage01','INFINITE_6',25.0,5000,3000,'n2'),"
+                + "(703,'mw-hero','MONSTERWAVE_STAGE01','HERO',40.0,2000,1000,'w1'),"
+                + "(704,'ar-hero','ARENA_GRADED','HERO',35.0,2000,1000,'a1')");
+      }
+      var dao = new org.jfzr.data.dao.P12WaveStateDao(db, null);
+
+      // 1. ChaosTower_Rank + HERO/UBERHELL: no StageGradedRewardStore write, no 9/8 sector inflation
+      int ctSynced = org.jfzr.feature.StageG12LifecycleBridge.syncPendingClearsForCharacter(dao, 701, null);
+      if (ctSynced != 2) {
+        throw new AssertionError("Expected 2 synced ChaosTower_Rank rows, got " + ctSynced);
+      }
+      var ctPage = org.jfzr.feature.StageRankingStore.queryPage(
+          dao, org.jfzr.feature.StageRankingStore.BOARD_CHAOS_TOWER, 701, 1, 10);
+      if (ctPage.targetEntry() == null || ctPage.targetEntry().clearSectorCount() != 1) {
+        throw new AssertionError("HERO/UBERHELL must not inflate ChaosTower clearSectorCount above 1");
+      }
+      try (var conn = db.open()) {
+        if (tableRowCount(conn, "g12_graded_stage_progress") != 0L) {
+          throw new AssertionError("ChaosTower_Rank must never write to StageGradedRewardStore");
+        }
+      }
+
+      // 2. Legacy numeric tier ChaosTower_Stage01 + INFINITE_6 keeps clearedSectors=6 & 25000ms
+      int numSynced = org.jfzr.feature.StageG12LifecycleBridge.syncPendingClearsForCharacter(dao, 702, null);
+      if (numSynced != 2) {
+        throw new AssertionError("Expected 2 synced ChaosTower_Stage01 rows, got " + numSynced);
+      }
+      var numPage = org.jfzr.feature.StageRankingStore.queryPage(
+          dao, org.jfzr.feature.StageRankingStore.BOARD_CHAOS_TOWER, 702, 1, 10);
+      if (numPage.targetEntry() == null
+          || numPage.targetEntry().clearSectorCount() != 6
+          || numPage.targetEntry().clearTimeMs() != 25_000L) {
+        throw new AssertionError("ChaosTower_Stage01 INFINITE_6 must preserve 6 sectors and 25000ms");
+      }
+
+      // 3. MONSTER_WAVE + HERO writes only BOARD_MONSTER_WAVE with 1 sector, not ARENA_GRADED
+      int mwSynced = org.jfzr.feature.StageG12LifecycleBridge.syncPendingClearsForCharacter(dao, 703, null);
+      if (mwSynced != 1) {
+        throw new AssertionError("Expected 1 synced MonsterWave row, got " + mwSynced);
+      }
+      var mwPage = org.jfzr.feature.StageRankingStore.queryPage(
+          dao, org.jfzr.feature.StageRankingStore.BOARD_MONSTER_WAVE, 703, 1, 10);
+      if (mwPage.targetEntry() == null || mwPage.targetEntry().clearSectorCount() != 1) {
+        throw new AssertionError("MONSTERWAVE HERO must not inflate clearedSectors above 1");
+      }
+      try (var conn = db.open()) {
+        if (tableRowCount(conn, "g12_graded_stage_progress") != 0L) {
+          throw new AssertionError("MONSTER_WAVE must not cross-write ARENA_GRADED");
+        }
+      }
+
+      // 4. Online session clearedSectors() for ARENA_GRADED takes precedence over difficulty name
+      var arenaSession = new org.jfzr.session.Session("g12-arena-test", channel, org.jfzr.session.Stage.GAME);
+      arenaSession.characterId(704);
+      arenaSession.clearedSectors().add("ARENA_GRADED/Sector01");
+      arenaSession.clearedSectors().add("ARENA_GRADED/Sector02");
+      arenaSession.clearedSectors().add("ARENA_GRADED/Sector03");
+      arenaSession.clearedSectors().add("OtherStage/Sector99");
+      int arSynced = org.jfzr.feature.StageG12LifecycleBridge.syncPendingClearsForCharacter(dao, 704, arenaSession);
+      if (arSynced != 1) {
+        throw new AssertionError("Expected 1 synced Arena row, got " + arSynced);
+      }
+      var arPage = org.jfzr.feature.StageRankingStore.queryPage(
+          dao, org.jfzr.feature.StageRankingStore.BOARD_ARENA, 704, 1, 10);
+      if (arPage.targetEntry() == null || arPage.targetEntry().clearSectorCount() != 3) {
+        throw new AssertionError("ARENA_GRADED must use authoritative session clearedSectors (3), not HERO (9)");
+      }
+      try (var conn = db.open()) {
+        if (scalar(conn, "SELECT cleared_sectors FROM g12_graded_stage_progress WHERE character_id=704 AND stage_id='ARENA_GRADED'") != 3L) {
+          throw new AssertionError("ARENA_GRADED graded progress must equal 3");
+        }
+      }
+    } finally {
+      if (db != null) {
+        db.close();
+      }
+      channel.finishAndReleaseAll();
+      try (var walk = java.nio.file.Files.walk(root)) {
+        walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+          try {
+            java.nio.file.Files.deleteIfExists(path);
+          } catch (Exception ignored) {
+          }
+        });
       }
     }
   }

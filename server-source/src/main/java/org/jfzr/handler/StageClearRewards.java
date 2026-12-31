@@ -26,6 +26,7 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.DailyMissionSync;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
 
@@ -33,6 +34,7 @@ import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
+import org.jfzr.redteam.guards.L061_StageSettlementModeGuard;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
 import static org.jfzr.handler.GameHandler.log;
@@ -91,19 +93,28 @@ final class StageClearRewards {
 
   static boolean hasClearAuthority(Session session, String stageId) {
     var combat = session.stageRoom().combat();
+    boolean standardEligible = L061_StageSettlementModeGuard.isStandardClearEligible(stageId);
+    boolean hasTower = combat.hasTower();
     boolean bossSector = combat.isBossSector(session);
     boolean settlementDone = combat.settlementDone();
     String runId = session.dungeonRunId();
     boolean hasRunId = runId != null && !runId.isBlank();
-    if (!bossSector || !settlementDone || !hasRunId) {
+    boolean dead = !session.villageEntry() && session.combatPlayerHp() == 0.0;
+    boolean stageFailed = hasRunId && P12CombatReports.isStageFailedForCurrentRun(session);
+    if (!standardEligible || hasTower || !bossSector || !settlementDone || !hasRunId || dead || stageFailed) {
       log.warn(
-          "[Game] StageClear rejected char={} stage={} sector={} isBossSector={} settlementDone={} hasRunId={}",
+          "[Game] StageClear rejected char={} stage={} sector={} standardEligible={} hasTower={}"
+              + " isBossSector={} settlementDone={} hasRunId={} dead={} stageFailed={}",
           session.characterId(),
           stageId,
           session.combatSector(),
+          standardEligible,
+          hasTower,
           bossSector,
           settlementDone,
-          hasRunId);
+          hasRunId,
+          dead,
+          stageFailed);
       return false;
     }
     return true;
