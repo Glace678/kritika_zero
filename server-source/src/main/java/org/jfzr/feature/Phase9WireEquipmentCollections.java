@@ -194,6 +194,14 @@ public final class Phase9WireEquipmentCollections {
     if (accountId <= 0) {
       return;
     }
+    long present =
+        one(
+            connection,
+            "SELECT count(*) FROM p4_account_collection WHERE account_id=?"
+                + " AND category='CREST' AND collection_id=?",
+            accountId,
+            crest);
+    require(present == 0);
     String insertSql =
         "INSERT OR IGNORE INTO p4_account_collection(account_id,category,collection_id)"
             + " VALUES(?,'CREST',?)";

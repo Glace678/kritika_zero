@@ -112,6 +112,7 @@ public final class LoopG07CollectionSoulRegression {
         testSoulInventoryCapacitySlotsAndRollback(db, resRoot.toString());
       }
       testFallbackCrestSyncValidationAndAppearanceBounds(tmpDir);
+      testCrossCharacterFallbackCrestDedupAndMinimalInventorySchema(tmpDir);
       System.out.println("PASS LoopG07CollectionSoulRegression assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmpDir)) {
@@ -834,6 +835,119 @@ public final class LoopG07CollectionSoulRegression {
       check(okSlot.body()[0] == 0, "0xE9F1 accepts valid slot 0");
       check(scalar(db, "SELECT kind FROM p9_selection WHERE owner=101") == 0,
           "0xE9F1 persisted valid slot 0");
+    }
+  }
+
+  private static void testCrossCharacterFallbackCrestDedupAndMinimalInventorySchema(Path tmpDir)
+      throws Exception {
+    String extRoot = prepareExtendedResources(tmpDir.resolve("res-dedup")).toString();
+
+    // (a) Non-authoritative 0x5B01 cross-character duplicate crest registration on same account
+    String dedupDbPath = tmpDir.resolve("g07-dedup.db").toString();
+    try (Database db = new Database(dedupDbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedExtendedSchema(db);
+      execSql(db, "INSERT INTO game_character VALUES (102,1,'HeroA2',60,50000)");
+      execSql(
+          db,
+          "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab,equipped,expire_time)"
+              + " VALUES (102,'Crest_Item_A',1,1,1,0,NULL)");
+
+      var clock = Clock.fixed(Instant.ofEpochSecond(1_720_000_000L), ZoneOffset.UTC);
+      var charA = new Phase9Endgame(db, 101L, extRoot, clock);
+      var charB = new Phase9Endgame(db, 102L, extRoot, clock);
+
+      Packet first = Phase9GameplayRouter.dispatch(charA, wirePacket(0x5B01, 1), null, 1, 20L);
+      check(first.body()[0] == 0, "CharA fallback 0x5B01 crest registration accepted");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='CREST' AND collection_id='Crest_A'")
+              == 1,
+          "CharA wrote Crest_A to p4_account_collection");
+
+      Packet dupCharB = Phase9GameplayRouter.dispatch(charB, wirePacket(0x5B01, 1), null, 1, 21L);
+      check(dupCharB.body()[0] == 1, "CharB duplicate same-account fallback 0x5B01 rejected");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                      + " WHERE character_id=102 AND item_id='Crest_Item_A'")
+              == 1,
+          "CharB crest item conserved (ctx.take rolled back)");
+      check(
+          scalar(
+                  db,
+                  "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=102 AND k='crest:Crest_A'")
+              == 0,
+          "CharB p9_traits untouched after account-level rejection");
+      check(
+          scalar(
+                  db,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='CREST' AND collection_id='Crest_A'")
+              == 1,
+          "p4_account_collection retains single Crest_A row");
+    }
+
+    // (b) Minimal character_inventory without equipped column + full table with equipped=1
+    String minDbPath = tmpDir.resolve("g07-min-inv.db").toString();
+    try (Database minDb = new Database(minDbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(minDb, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+      execSql(
+          minDb,
+          "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+              + " name TEXT UNIQUE NOT NULL)");
+      execSql(
+          minDb,
+          "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + " character_id INTEGER NOT NULL, item_id TEXT NOT NULL,"
+              + " stack_count INTEGER NOT NULL DEFAULT 1)");
+      execSql(
+          minDb,
+          "CREATE TABLE p4_account_collection (account_id INTEGER NOT NULL,"
+              + " category TEXT NOT NULL, collection_id TEXT NOT NULL,"
+              + " PRIMARY KEY(account_id,category,collection_id))");
+      execSql(minDb, "INSERT INTO account VALUES (1,'min_alice')");
+      execSql(minDb, "INSERT INTO game_character VALUES (301,1,'MinHero')");
+      execSql(
+          minDb,
+          "INSERT INTO character_inventory(character_id,item_id,stack_count)"
+              + " VALUES (301,'Item_Pet_Ok',1)");
+
+      Phase9WireEquipmentCollections.registerEntry(minDb, extRoot, 301L, Category.PET, "PetValid");
+      check(
+          scalar(
+                  minDb,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='PET' AND collection_id='PetValid'")
+              == 1,
+          "minimal character_inventory without equipped column registers entry without SQLiteException");
+    }
+
+    String fullDbPath = tmpDir.resolve("g07-full-inv.db").toString();
+    try (Database fullDb = new Database(fullDbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedExtendedSchema(fullDb);
+      rejects(
+          () ->
+              Phase9WireEquipmentCollections.registerEntry(
+                  fullDb, extRoot, 101L, Category.PET, "PetEquipped"),
+          "full character_inventory with equipped=1 still rejects equipped item");
+      check(
+          scalar(
+                  fullDb,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='PET' AND collection_id='PetEquipped'")
+              == 0,
+          "equipped item not registered in full schema");
+      Phase9WireEquipmentCollections.registerEntry(fullDb, extRoot, 101L, Category.PET, "PetValid");
+      check(
+          scalar(
+                  fullDb,
+                  "SELECT count(*) FROM p4_account_collection WHERE account_id=1"
+                      + " AND category='PET' AND collection_id='PetValid'")
+              == 1,
+          "unequipped item registered in full schema");
     }
   }
 

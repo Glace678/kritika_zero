@@ -169,7 +169,10 @@ public final class EquipmentCollectionSupport {
     StringBuilder sql =
         new StringBuilder(
             "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
-                + " AND stack_count>0 AND equipped=0");
+                + " AND stack_count>0");
+    if (hasInventoryColumn(connection, "equipped")) {
+      sql.append(" AND equipped=0");
+    }
     if (hasInventoryColumn(connection, "slot_index")) {
       sql.append(" AND coalesce(slot_index, 0) >= 0");
     }
