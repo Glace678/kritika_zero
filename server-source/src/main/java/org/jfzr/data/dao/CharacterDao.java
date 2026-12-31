@@ -16,6 +16,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.jfzr.data.Database;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +36,13 @@ public final class CharacterDao {
     this.db = inputDb;
   }
 
+  private static String normalizeLogin(String login) {
+    if (login == null) {
+      return null;
+    }
+    return login.trim().toLowerCase(Locale.ROOT);
+  }
+
   public List<CharacterDao.Character> listByLogin(String listByLoginKey) {
     ArrayList entries = new ArrayList();
 
@@ -43,7 +51,7 @@ public final class CharacterDao {
           PreparedStatement currentStatement =
               currentConnection.prepareStatement(
                   "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = LOWER(?) ORDER BY ch.slot_index"); ) {
-        currentStatement.setString(1, listByLoginKey);
+        currentStatement.setString(1, normalizeLogin(listByLoginKey));
 
         try (ResultSet currentRows = currentStatement.executeQuery()) {
           while (currentRows.next()) {
@@ -208,7 +216,7 @@ public final class CharacterDao {
         PreparedStatement findGameCharacter =
             currentConnection.prepareStatement(
                 "SELECT COUNT(*) FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = LOWER(?) AND ch.delete_at IS NULL"); ) {
-      findGameCharacter.setString(1, countVisibleKey);
+      findGameCharacter.setString(1, normalizeLogin(countVisibleKey));
 
       try (ResultSet currentRows = findGameCharacter.executeQuery()) {
         return currentRows.next() ? currentRows.getInt(1) : 0;
@@ -229,7 +237,7 @@ public final class CharacterDao {
             + " ch.slot_index ASC, ch.id ASC LIMIT 1";
     try (Connection currentConnection = this.db.open();
         PreparedStatement currentStatement = currentConnection.prepareStatement(sql)) {
-      currentStatement.setString(1, inputName);
+      currentStatement.setString(1, normalizeLogin(inputName));
       currentStatement.setString(2, localName);
 
       try (ResultSet currentRows = currentStatement.executeQuery()) {
@@ -273,7 +281,7 @@ public final class CharacterDao {
           ch.id ASC
         LIMIT 1""";
     try (var connection = db.open(); var query = connection.prepareStatement(sql)) {
-      query.setString(1, login);
+      query.setString(1, normalizeLogin(login));
       query.setString(2, characterName);
       try (var rows = query.executeQuery()) {
         if (!rows.next()) {
@@ -362,7 +370,7 @@ public final class CharacterDao {
       updateGameCharacter.setString(
           1, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now.plusHours(DELETE_GRACE_HOURS)));
       updateGameCharacter.setString(2, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now));
-      updateGameCharacter.setString(3, markDeletedKey);
+      updateGameCharacter.setString(3, normalizeLogin(markDeletedKey));
       updateGameCharacter.setString(4, inputMarkDeletedKey);
       return updateGameCharacter.executeUpdate() > 0;
     } catch (Exception currentFailure) {
@@ -527,7 +535,7 @@ public final class CharacterDao {
             + "WHERE LOWER(a.login) = LOWER(?) AND ch.delete_at IS NOT NULL AND trim(ch.delete_at) != ''";
     List<ExpiredRow> expired = new ArrayList<>();
     try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setString(1, login);
+      query.setString(1, normalizeLogin(login));
       try (ResultSet rows = query.executeQuery()) {
         while (rows.next()) {
           String rawDeleteAt = rows.getString(3);
@@ -684,7 +692,7 @@ public final class CharacterDao {
     try (Connection currentConnection = db.open();
         PreparedStatement lookup =
             currentConnection.prepareStatement("SELECT id FROM account WHERE LOWER(login) = LOWER(?)")) {
-      lookup.setString(1, login);
+      lookup.setString(1, normalizeLogin(login));
       long owner;
       try (ResultSet currentRows = lookup.executeQuery()) {
         if (!currentRows.next()) {
