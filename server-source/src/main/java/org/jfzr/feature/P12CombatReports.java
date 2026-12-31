@@ -91,6 +91,7 @@ public final class P12CombatReports {
   private static final double MAX_REBIRTH_HORIZONTAL_RADIUS = 500.0;
   private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
+  private static final int MAX_FLOOR_ID_LENGTH = 128;
   public static final int MAX_ACTIVE_FLOORS_PER_PLAYER = 8;
   private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
   private static final float MAX_LOCAL_REBIRTH_RADIUS = 150.0F;
@@ -673,9 +674,9 @@ public final class P12CombatReports {
       return;
     }
     int targetSerial = (int) reader.u32();
-    boolean detachGlobal = reader.u8() != 0;
+    reader.u8();
     if (isOwnedBySession(session, targetSerial)) {
-      state.buffDetachCount += buffs.detachAll(targetSerial, detachGlobal, nowMs);
+      state.buffDetachCount += buffs.detachAll(targetSerial, false, nowMs);
     } else {
       warnOwnershipMismatch(OP_DETACH_ALL, session.playerSerial(), targetSerial);
     }
@@ -784,7 +785,8 @@ public final class P12CombatReports {
     }
     reader.u32();
     String infoId = CombatReportValues.readWstrStrict(reader);
-    if (infoId == null || reader.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
+    if (infoId == null || infoId.isEmpty() || infoId.length() > MAX_FLOOR_ID_LENGTH
+        || reader.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
       return;
     }
     reader.u32();
@@ -799,11 +801,10 @@ public final class P12CombatReports {
     reader.bytes(13);
     float dur = CombatReportValues.readFiniteF32(reader);
     if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)
-        || !Float.isFinite(dur) || dur <= 0.0F) {
+        || !Float.isFinite(dur) || dur <= 0.0F || dur > MAX_FLOOR_DURATION_SEC) {
       return;
     }
-    float clampedDur = Math.min(dur, MAX_FLOOR_DURATION_SEC);
-    long durMs = Math.max(1L, Math.round(clampedDur * 1000.0D));
+    long durMs = Math.max(1L, Math.round(dur * 1000.0D));
     long endMs = nowMs > Long.MAX_VALUE - durMs ? Long.MAX_VALUE - 1L : nowMs + durMs;
     if (buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
         creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true))) {
