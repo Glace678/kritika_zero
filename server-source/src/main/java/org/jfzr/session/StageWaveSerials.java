@@ -6,14 +6,15 @@
 
 package org.jfzr.session;
 
-import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class StageWaveSerials {
   private final Runnable requireOwner;
-  private final Set<Integer> spawned = new HashSet<>();
+  private final Set<Integer> spawned = ConcurrentHashMap.newKeySet();
   private int last = Integer.getInteger("jfzr.waveSerialStart", 505800);
   private volatile int publishedCount;
+  private volatile boolean retired;
 
   StageWaveSerials(Runnable requireOwner) {
     this.requireOwner = requireOwner;
@@ -28,20 +29,51 @@ public final class StageWaveSerials {
     });
   }
 
+  public boolean isRetired() {
+    return retired;
+  }
+
+  void retire() {
+    retired = true;
+    spawned.clear();
+    publishedCount = 0;
+  }
+
   public int next() {
+    if (retired) {
+      throw new IllegalStateException("Wave serials retired");
+    }
     requireOwner.run();
+    if (retired) {
+      throw new IllegalStateException("Wave serials retired");
+    }
+    if (last == Integer.MAX_VALUE) {
+      throw new IllegalStateException("Wave serial space exhausted");
+    }
     return ++last;
   }
 
   public void emitted(int serial) {
+    if (retired) {
+      return;
+    }
     requireOwner.run();
+    if (retired) {
+      return;
+    }
     if (spawned.add(serial)) {
       publishedCount = spawned.size();
     }
   }
 
   public boolean contains(int serial) {
+    if (retired) {
+      return false;
+    }
     requireOwner.run();
+    if (retired) {
+      return false;
+    }
     return spawned.contains(serial);
   }
 
@@ -50,6 +82,9 @@ public final class StageWaveSerials {
   }
 
   public void clearSector() {
+    if (retired) {
+      return;
+    }
     requireOwner.run();
     spawned.clear();
     publishedCount = 0;
