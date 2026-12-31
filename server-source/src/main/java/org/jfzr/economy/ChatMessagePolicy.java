@@ -6,14 +6,14 @@
 package org.jfzr.economy;
 
 import static org.jfzr.economy.ChatSync.*;
+import java.text.Normalizer;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -32,10 +32,6 @@ final class ChatMessagePolicy {
   static final int MAX_SENDER_NAME_CODE_POINTS = 32;
   static final int MAX_SENDER_NAME_UTF8_BYTES = 128;
   private static final int MAX_SENDER_NAME_RAW_LENGTH = 256;
-  private static final Set<String> RESERVED_SENDER_TITLES =
-      Set.of("system", "guide", "perf", "room", "gm", "admin", "notice");
-  private static final String DECORATIVE_PREFIX_CHARS =
-      " \t[]【】()（）{}<>《》「」『』〈〉［］:：-_—·•*|/!！";
   private static final long NORMAL_WINDOW = Duration.ofSeconds(5).toNanos();
   private static final long MEGAPHONE_WINDOW = Duration.ofSeconds(10).toNanos();
   private static final long MEGAPHONE_REJECT_WINDOW = Duration.ofSeconds(5).toNanos();
@@ -123,7 +119,10 @@ final class ChatMessagePolicy {
     Set<String> unique = new LinkedHashSet<>();
     for (String term : terms) {
       if (term != null && !term.isBlank()) {
-        unique.add(term.strip());
+        String normalized = Normalizer.normalize(term.strip(), Normalizer.Form.NFKC);
+        if (!normalized.isBlank()) {
+          unique.add(normalized);
+        }
       }
     }
     List<Pattern> compiled = new ArrayList<>(unique.size());
@@ -144,7 +143,10 @@ final class ChatMessagePolicy {
       throw new IllegalArgumentException("Invalid chat text");
     }
     TextSanitizer.validateText(value, MAX_CODE_POINTS, MAX_UTF8_BYTES);
-    String escaped = escapeMarkup(maskProfanity(value));
+    if (ChatTextNormalizer.hasDisallowedChatCodePoint(value)) {
+      throw new IllegalArgumentException("Invalid chat text");
+    }
+    String escaped = escapeMarkup(ChatTextNormalizer.maskProfanity(value, profanityPatterns));
     if (TextSanitizer.utf8Length(escaped) > MAX_UTF8_BYTES) {
       throw new IllegalArgumentException("Chat exceeds UTF-8 byte limit");
     }
@@ -158,7 +160,7 @@ final class ChatMessagePolicy {
     if (designType.length() > MAX_RAW_LENGTH) {
       throw new IllegalArgumentException("Design type is too long");
     }
-    if (TextSanitizer.hasDisallowedCodePoint(designType)) {
+    if (ChatTextNormalizer.hasDisallowedChatCodePoint(designType)) {
       throw new IllegalArgumentException("Invalid design type");
     }
     String normalized = designType.strip().toLowerCase(Locale.ROOT);
@@ -174,7 +176,7 @@ final class ChatMessagePolicy {
     if (stripped.isEmpty()) {
       return fallbackSenderName(characterId);
     }
-    boolean reserved = isReservedSenderTitle(stripped);
+    boolean reserved = ChatTextNormalizer.isReservedSenderTitle(stripped);
     String prefix = reserved ? "Player:" : "";
     String bounded = escapeWithinLimits(prefix, stripped);
     if (bounded.isEmpty()) {
@@ -220,7 +222,7 @@ final class ChatMessagePolicy {
     for (int i = 0; i < limit; ) {
       int cp = rawName.codePointAt(i);
       i += Character.charCount(cp);
-      if (!TextSanitizer.isDisallowedCodePoint(cp)) {
+      if (!ChatTextNormalizer.isDisallowedChatCodePoint(cp)) {
         out.appendCodePoint(cp);
       }
     }
@@ -262,38 +264,8 @@ final class ChatMessagePolicy {
     return new String(Character.toChars(cp));
   }
 
-  private static boolean isReservedSenderTitle(String value) {
-    String folded = value.toLowerCase(Locale.ROOT);
-    int start = 0;
-    while (start < folded.length() && DECORATIVE_PREFIX_CHARS.indexOf(folded.charAt(start)) >= 0) {
-      start++;
-    }
-    String core = folded.substring(start);
-    for (String reserved : RESERVED_SENDER_TITLES) {
-      if (core.startsWith(reserved)) {
-        int nextIdx = reserved.length();
-        if (nextIdx == core.length()) {
-          return true;
-        }
-        char next = core.charAt(nextIdx);
-        if (next < 'a' || next > 'z') {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
   static String escapeMarkup(String value) {
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-  }
-
-  private static String maskProfanity(String value) {
-    String result = value;
-    for (Pattern pattern : profanityPatterns) {
-      result = pattern.matcher(result).replaceAll("***");
-    }
-    return result;
   }
 
   private static long windowFor(Channel channel) {

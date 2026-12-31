@@ -73,7 +73,7 @@ public final class ChatSenderSanitizationRegression {
       st.execute(
           "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, slot_index INTEGER, name TEXT, class_id INTEGER, level INTEGER, exp INTEGER, gold INTEGER, dia INTEGER,"
               + "part_head INTEGER, part_upper INTEGER, part_lower INTEGER, part_hand INTEGER, part_foot INTEGER, part_face INTEGER, part_eye INTEGER,"
-              + "color_head INTEGER, color_upper INTEGER, color_lower INTEGER, color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER)");
+              + "color_head INTEGER, color_upper INTEGER, color_lower INTEGER, color_hand INTEGER, color_foot INTEGER, color_face INTEGER, color_eye INTEGER, delete_at TEXT DEFAULT NULL)");
     }
   }
 
@@ -85,7 +85,7 @@ public final class ChatSenderSanitizationRegression {
                 "INSERT INTO account(id,login,password_hash,publisher) VALUES(?,?,'h','t')");
         PreparedStatement ch =
             conn.prepareStatement(
-                "INSERT INTO game_character VALUES(?,?,0,?,1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0)")) {
+                "INSERT INTO game_character VALUES(?,?,0,?,1,20,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,NULL)")) {
       acc.setInt(1, id);
       acc.setString(2, login);
       acc.executeUpdate();
@@ -121,7 +121,19 @@ public final class ChatSenderSanitizationRegression {
                     || Character.getType(cp) == Character.FORMAT
                     || Character.getType(cp) == Character.SURROGATE
                     || cp == 0x2028
-                    || cp == 0x2029);
+                    || cp == 0x2029
+                    || cp == 0x034F
+                    || cp == 0x115F
+                    || cp == 0x1160
+                    || cp == 0x17B4
+                    || cp == 0x17B5
+                    || (cp >= 0x180B && cp <= 0x180D)
+                    || cp == 0x180F
+                    || cp == 0x2800
+                    || cp == 0x3164
+                    || (cp >= 0xFE00 && cp <= 0xFE0F)
+                    || cp == 0xFFA0
+                    || (cp >= 0xE0100 && cp <= 0xE01EF));
   }
 
   private static void testReservedTitlesIsolated(Database db) throws Exception {
@@ -140,7 +152,18 @@ public final class ChatSenderSanitizationRegression {
             "【GM】",
             "SYSTEM:",
             "\u202ESYSTEM",
-            "SYS\u200BTEM");
+            "SYS\u200BTEM",
+            "\uFF27\uFF2D", // 全角 ＧＭ
+            "\uFF33\uFF39\uFF33\uFF34\uFF25\uFF2D", // 全角 ＳＹＳＴＥＭ
+            "G\u034FM", // 嵌入 CGJ U+034F
+            "S\u034Fystem", // 嵌入 CGJ U+034F
+            "\u2605GM", // ★GM
+            "[\u2605GM]", // [★GM]
+            "\u3014GM\u3015", // 〔GM〕
+            "@Admin",
+            "\u3000GM", // 全角空格前缀
+            "G\u041C", // 西里尔同形字 М (U+041C)
+            "G\u039C"); // 希腊同形字 Μ (U+039C)
     Set<String> bareTitles = Set.of("system", "guide", "perf", "room", "gm", "admin", "notice");
 
     int nextId = 10;
@@ -231,6 +254,9 @@ public final class ChatSenderSanitizationRegression {
             new Case("Ctrl\nName", "CtrlName"),
             new Case("<b>Tag</b>", "&lt;b&gt;Tag&lt;/b&gt;"),
             new Case("\u202E\u200B", null), // 动态断言 Player#<id>
+            new Case("\u3164\u034F", null), // 纯不可见填充与 CGJ 回退 Player#<id>
+            new Case("\u2800\uFE0F\uFFA0", null), // 盲文空白/变体选择符/半角填充回退 Player#<id>
+            new Case("\u2605\u2605\u2605", "\u2605\u2605\u2605"), // 纯符号不误判为保留词
             new Case("Line\u2028Sep\u2029End", "LineSepEnd"),
             new Case(longWithEmoji, expectedEmojiTruncated),
             new Case(longAfter32, expectedAfter32));
@@ -439,6 +465,115 @@ public final class ChatSenderSanitizationRegression {
     }
   }
 
+  private static void testInvisibleAndFullwidthProfanityGuard(Database db) throws Exception {
+    SessionManager sm = new SessionManager();
+    Session alice = makeSession(sm, 100, "alice_acc");
+    Session listener = makeSession(sm, 1, "listener_acc");
+    try {
+      // 1. 含不可见绕过符的文本在 ChatSync.plain、GLOBAL 与喇叭入口必须被拒且零消费、零审计
+      List<String> invisiblePayloads =
+          List.of(
+              "spam\u034Fword",
+              "spam\u3164word",
+              "spam\uFE0Fword",
+              "hello\u2800world",
+              "hello\uFFA0world",
+              "hello\uDB40\uDD00world"); // U+E0100
+      int globalAuditBefore = ChatSync.recentHistory(db, Channel.GLOBAL, 100).size();
+      int megaAuditBefore = ChatSync.recentHistory(db, Channel.MEGAPHONE, 100).size();
+      int[] consumeCount = {0};
+      for (String payload : invisiblePayloads) {
+        boolean plainRejected = false;
+        try {
+          ChatSync.plain(payload);
+        } catch (IllegalArgumentException expected) {
+          plainRejected = true;
+        }
+        check(plainRejected, "ChatSync.plain 必须拒绝不可见绕过符: " + payload);
+
+        var chatRes =
+            ChatSync.sendChat(
+                db, sm, alice, new ChatRequest(Channel.GLOBAL, "", payload, ""), (p, c, s, t, d) -> {});
+        check(
+            chatRes.status() == Status.INVALID_TEXT && chatRes.delivered() == 0,
+            "GLOBAL 必须拒绝不可见绕过符并返回 INVALID_TEXT");
+
+        Packet megaPkt = ChatSync.encodeUseMegaphone(1, 0, payload, "standard");
+        var megaRes =
+            ChatSync.handleUseMegaphone(
+                db,
+                sm,
+                alice,
+                megaPkt,
+                (s, t, sl) -> {
+                  consumeCount[0]++;
+                  return true;
+                },
+                (p, pk) -> {});
+        check(
+            megaRes.status() == Status.INVALID_TEXT && megaRes.delivered() == 0,
+            "喇叭消息含不可见绕过符必须返回 INVALID_TEXT");
+      }
+      // 喇叭样式含不可见绕过符同样在扣费前拦截
+      for (String badDesign : List.of("standard\u034F", "standard\u3164", "standard\uFE0F")) {
+        Packet badDesignPkt = ChatSync.encodeUseMegaphone(1, 0, "ok msg", badDesign);
+        var badRes =
+            ChatSync.handleUseMegaphone(
+                db,
+                sm,
+                alice,
+                badDesignPkt,
+                (s, t, sl) -> {
+                  consumeCount[0]++;
+                  return true;
+                },
+                (p, pk) -> {});
+        check(
+            badRes.status() == Status.INVALID_TEXT && badRes.delivered() == 0,
+            "喇叭样式含不可见绕过符必须返回 INVALID_TEXT");
+      }
+      drain(alice, listener);
+      check(consumeCount[0] == 0, "不可见绕过符被拒时不得消耗喇叭道具");
+      check(
+          ChatSync.recentHistory(db, Channel.GLOBAL, 100).size() == globalAuditBefore,
+          "不可见绕过符被拒时不得写入 GLOBAL 审计");
+      check(
+          ChatSync.recentHistory(db, Channel.MEGAPHONE, 100).size() == megaAuditBefore,
+          "不可见绕过符被拒时不得写入喇叭审计");
+
+      // 2. 全角敏感词必须经 NFKC 遮蔽为 ***，同时保持土耳其点号 I 与合法 emoji 契约
+      check(
+          "***".equals(ChatSync.plain("\uFF53\uFF50\uFF41\uFF4D\uFF57\uFF4F\uFF52\uFF44")),
+          "全角 ｓｐａｍｗｏｒｄ 必须被遮蔽为 ***");
+      check(
+          "hi ***!".equals(ChatSync.plain("hi \uFF33\uFF30\uFF21\uFF2D\uFF37\uFF2F\uFF32\uFF24!")),
+          "全角大写 ＳＰＡＭＷＯＲＤ 必须被遮蔽且保留前后文本");
+      check(
+          "\u0130***".equals(ChatSync.plain("\u0130spamword")),
+          "土耳其大写带点 I 前缀敏感词契约不得回归");
+      check(
+          "\u0130***\uD83D\uDE00".equals(ChatSync.plain("\u0130spamword\uD83D\uDE00")),
+          "土耳其大写带点 I 加 emoji 敏感词遮蔽不得破坏代理对");
+      check(
+          "******".equals(ChatSync.plain("spamwordcheatgold")),
+          "相邻敏感词应各自遮蔽");
+
+      ChatSync.setProfanityTerms(Set.of("a+b", "[vip]", "fispam"));
+      try {
+        check(
+            "*** and ***".equals(ChatSync.plain("A+B and [VIP]")),
+            "正则元字符敏感词应按字面匹配遮蔽");
+        check(
+            "***".equals(ChatSync.plain("\uFB01spam")),
+            "多字符合字 NFKC 展开后命中敏感词应安全回写且不越界");
+      } finally {
+        ChatSync.setProfanityTerms(Set.of("spamword", "cheatgold", "hacktool"));
+      }
+    } finally {
+      closeSessions(alice, listener);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tmpDir = Files.createTempDirectory("chat-sender-sanitization-");
     Path dbPath = tmpDir.resolve("chat-sec.db");
@@ -447,6 +582,7 @@ public final class ChatSenderSanitizationRegression {
       testReservedTitlesIsolated(db);
       testMalformedNamesSanitizedWithoutCrash(db);
       testRuntimeExceptionIsolationAndVerifierContract(db);
+      testInvisibleAndFullwidthProfanityGuard(db);
       testNormalNamesAndBuiltinSlashReplies(tmpDir);
     } finally {
       Files.deleteIfExists(dbPath);
