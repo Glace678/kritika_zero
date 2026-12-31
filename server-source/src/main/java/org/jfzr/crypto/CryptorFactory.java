@@ -17,6 +17,10 @@ public final class CryptorFactory {
     return clientUplink(clientUplinkIndex, SboxCryptor::forClientUplink);
   }
 
+  public static ICryptor clientUplinkWithReplayWindow(int clientUplinkIndex) {
+    return create("上行解密", clientUplinkIndex, SboxCryptor::forClientUplinkWithReplayWindow);
+  }
+
   public static ICryptor serverDownlink(int serverDownlinkIndex) {
     return serverDownlink(serverDownlinkIndex, SboxCryptor::forServerDownlink);
   }

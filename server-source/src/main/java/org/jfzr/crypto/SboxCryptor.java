@@ -170,7 +170,7 @@ public final class SboxCryptor implements ICryptor {
   @Override
   public byte[] decode(byte[] payload, int decodeIndex, int inputDecodeIndex) {
     requireDirection(Direction.DECODE_UPLINK);
-    return this.crypt(payload, decodeIndex, inputDecodeIndex);
+    return decodeCopy(payload, decodeIndex, inputDecodeIndex, false);
   }
 
   private static void checkBounds(byte[] data, int offset, int length) {
@@ -223,32 +223,42 @@ public final class SboxCryptor implements ICryptor {
     this.frameCount++;
   }
 
-  public byte[] decodeFrameChecked(byte[] payload, int offset, int length) {
-    requireDecodeDirection("decodeFrameChecked");
+  private byte[] decodeCopy(
+      byte[] payload, int offset, int length, boolean createWindowIfAbsent) {
     checkBounds(payload, offset, length);
     byte[] result = Arrays.copyOfRange(payload, offset, offset + length);
-    synchronized (this.stateLock) {
-      ReplayWindow window = ensureReplayWindow();
-      int startRow = rowOf(this.counter);
-      if (!window.checkAndRecord(startRow, payload, offset, length)) {
-        throw new ReplayDetectedException(startRow, length, this.counter);
-      }
-      transformLocked(result, 0, length);
-    }
+    decodeBufferLocked(result, 0, length, createWindowIfAbsent);
     return result;
+  }
+
+  private void decodeInPlaceInternal(
+      byte[] frame, int offset, int length, boolean createWindowIfAbsent) {
+    checkBounds(frame, offset, length);
+    decodeBufferLocked(frame, offset, length, createWindowIfAbsent);
+  }
+
+  private void decodeBufferLocked(
+      byte[] data, int offset, int length, boolean createWindowIfAbsent) {
+    synchronized (this.stateLock) {
+      ReplayWindow window = createWindowIfAbsent ? ensureReplayWindow() : this.replayWindow;
+      if (window != null) {
+        int startRow = rowOf(this.counter);
+        if (!window.checkAndRecord(startRow, data, offset, length)) {
+          throw new ReplayDetectedException(startRow, length, this.counter);
+        }
+      }
+      transformLocked(data, offset, length);
+    }
+  }
+
+  public byte[] decodeFrameChecked(byte[] payload, int offset, int length) {
+    requireDecodeDirection("decodeFrameChecked");
+    return decodeCopy(payload, offset, length, true);
   }
 
   public void decodeFrameCheckedInPlace(byte[] frame, int offset, int length) {
     requireDecodeDirection("decodeFrameCheckedInPlace");
-    checkBounds(frame, offset, length);
-    synchronized (this.stateLock) {
-      ReplayWindow window = ensureReplayWindow();
-      int startRow = rowOf(this.counter);
-      if (!window.checkAndRecord(startRow, frame, offset, length)) {
-        throw new ReplayDetectedException(startRow, length, this.counter);
-      }
-      transformLocked(frame, offset, length);
-    }
+    decodeInPlaceInternal(frame, offset, length, true);
   }
 
   @Override
@@ -260,7 +270,7 @@ public final class SboxCryptor implements ICryptor {
   @Override
   public void decodeInPlace(byte[] frame, int offset, int length) {
     requireDirection(Direction.DECODE_UPLINK);
-    transform(frame, offset, length);
+    decodeInPlaceInternal(frame, offset, length, false);
   }
 
   @Override
