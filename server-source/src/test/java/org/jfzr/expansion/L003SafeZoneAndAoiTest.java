@@ -31,6 +31,7 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.expansion.l003.L003EquipmentCompatibilityService;
 import org.jfzr.expansion.l003.L003PostCommitSync;
 import org.jfzr.expansion.l003.L003SafeZoneGate;
 import org.jfzr.expansion.l003.L003SafeZoneGate.GuardedOutcome;
@@ -72,6 +73,7 @@ public final class L003SafeZoneAndAoiTest {
         verifySafeZoneTradeMutexAndToctou(db);
         verifySafeZoneAllCrossSystemTables(db);
         verifyPostCommitCombatCleanupSelfSyncAndTownAoi(ctx);
+        verifyNoUnequipClassChangeBumpsRevisionAndRefreshesStatus(ctx);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -429,7 +431,10 @@ public final class L003SafeZoneAndAoiTest {
       VillagePositionStream positionStream =
           new VillagePositionStream(ctx.sessions(), ctx::sendPacket, System::nanoTime, 10.0);
 
-      // Execute L003PostCommitSync
+      // Execute L003PostCommitSync with 1 consumed voucher frame + 2 unequipped equipment frames
+      byte[] voucherFrame = new byte[] {1, 2, 3, 4};
+      byte[] unequipFrame1 = new byte[] {0x11, 0x22, 0x33};
+      byte[] unequipFrame2 = new byte[] {0x44, 0x55, 0x66, 0x77};
       L003PostCommitSync.SyncRequest req =
           new L003PostCommitSync.SyncRequest(
               "WARRIOR",
@@ -441,7 +446,8 @@ public final class L003SafeZoneAndAoiTest {
               List.of(1),
               Map.of(1, "SK_NEW_RAGE"),
               0,
-              new byte[] {1, 2, 3, 4},
+              voucherFrame,
+              List.of(unequipFrame1, unequipFrame2),
               true,
               oldActorPayload,
               buffScheduler,
@@ -479,9 +485,18 @@ public final class L003SafeZoneAndAoiTest {
       check(selfOpcodes.contains(0xFE35), "本机应收到 0xFE35 技能重置帧");
       check(selfOpcodes.contains(0x1AA5), "本机应收到 0x1AA5 技能等级帧");
       check(selfOpcodes.contains(0x187B), "本机应收到 0x187B 快捷栏帧");
-      check(selfOpcodes.contains(0xED8C), "本机应收到 0xED8C 扣券帧");
-      check(selfOpcodes.contains(56648), "卸装后本机应收到 WearSync 外观帧");
-      check(selfOpcodes.contains(0x221A), "本机必须收到全量面板重推 0x221A");
+      List<Packet> invPackets =
+          selfPackets.stream().filter(p -> p.opcode() == 0xED8C).toList();
+      check(
+          invPackets.size() == 3,
+          "本机应收到准确 3 帧 0xED8C（1 扣券 + 2 卸装），实际=" + invPackets.size());
+      check(java.util.Arrays.equals(invPackets.get(0).body(), voucherFrame), "第 1 帧 0xED8C 应为扣券帧");
+      check(java.util.Arrays.equals(invPackets.get(1).body(), unequipFrame1), "第 2 帧 0xED8C 应为卸装装备帧 1");
+      check(java.util.Arrays.equals(invPackets.get(2).body(), unequipFrame2), "第 3 帧 0xED8C 应为卸装装备帧 2");
+      long wearCount = selfOpcodes.stream().filter(op -> op == 56648).count();
+      check(wearCount == 1L, "卸装后本机应收到 1 次 WearSync 外观帧，实际=" + wearCount);
+      long statusCount = selfOpcodes.stream().filter(op -> op == 0x221A).count();
+      check(statusCount == 1L, "卸装后本机仅允许推送 1 次 0x221A 状态包（禁止双发），实际=" + statusCount);
 
       // 4. Assert AOI broadcast to same-town peer, filtering, and broken-peer isolation
       check(result.aoiNotifiedPeers() == 1, "同村同分线正常邻近玩家通知数应为 1，实际=" + result.aoiNotifiedPeers());
@@ -512,6 +527,81 @@ public final class L003SafeZoneAndAoiTest {
       peerOtherSectorCh.finishAndReleaseAll();
       peerClosedCh.finishAndReleaseAll();
       peerBrokenCh.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyNoUnequipClassChangeBumpsRevisionAndRefreshesStatus(GameContext ctx)
+      throws Exception {
+    Database db = ctx.database();
+    long acc = ctx.accounts().findOrCreate("l003_no_unequip", "").id();
+    CharacterDao.Character ch = ctx.characters().create(acc, 0, "BareHero", 1);
+    int cid = Math.toIntExact(ch.id());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session =
+          buildTownSession(ctx, channel, "no-unequip-1", "l003_no_unequip", acc, ch, 5101, "TownA", "Square", 5f, 5f);
+      EquipmentSnapshot initialEquip = ctx.equipment().snapshot(cid);
+      session.equipmentSnapshot(initialEquip);
+      var revBefore = org.jfzr.feature.Phase3Gear.revision(db, cid);
+      var beforeCalc = ctx.playerStatuses().calculate("WARRIOR", 1, initialEquip);
+      session.actorStatusPublishedRevision(beforeCalc.revision());
+
+      // 无卸装切职写事务：仅改 class_id 并调用 L003EquipmentCompatibilityService（零卸装）
+      try (Connection conn = db.open();
+          org.jfzr.feature.WriteTxn tx = org.jfzr.feature.WriteTxn.withFiveSecondWait(conn)) {
+        try (PreparedStatement ps =
+            conn.prepareStatement("UPDATE game_character SET class_id=2 WHERE id=?")) {
+          ps.setInt(1, cid);
+          ps.executeUpdate();
+        }
+        var unequipRes = L003EquipmentCompatibilityService.unequipIncompatibleInTxn(conn, cid, 2);
+        check(unequipRes.unequippedItems().isEmpty(), "无卸装切职应返回 0 件卸下装备");
+        tx.commit();
+      }
+      check(
+          readInt(db, "SELECT revision FROM p3_status_revision WHERE character_id=" + cid) == 1,
+          "无卸装切职事务提交后 p3_status_revision 必须递增为 1");
+      var revAfter = org.jfzr.feature.Phase3Gear.revision(db, cid);
+      check(!revBefore.equals(revAfter), "无卸装切职后 Phase3Gear.revision 必须变化以失效旧属性缓存");
+
+      byte[] voucherFrame = new byte[] {0x0A, 0x0B};
+      L003PostCommitSync.SyncRequest req =
+          new L003PostCommitSync.SyncRequest(
+              "WARRIOR",
+              "BERSERKER",
+              10,
+              10,
+              List.of(),
+              List.of(),
+              List.of(),
+              Map.of(),
+              0,
+              voucherFrame,
+              List.of(),
+              false,
+              null,
+              null,
+              null,
+              null,
+              1_700_000_001_000L);
+      L003PostCommitSync.afterCommit(ctx, session, req);
+
+      List<Packet> packets = drain(channel);
+      long invCount = packets.stream().filter(p -> p.opcode() == 0xED8C).count();
+      long wearCount = packets.stream().filter(p -> p.opcode() == 56648).count();
+      List<Packet> statusPackets = packets.stream().filter(p -> p.opcode() == 0x221A).toList();
+      check(invCount == 1L, "无卸装切职仅应发送 1 帧 0xED8C 扣券帧，实际=" + invCount);
+      check(wearCount == 0L, "无卸装切职不应发送 WearSync 56648 帧，实际=" + wearCount);
+      check(statusPackets.size() == 1, "无卸装切职必须推送 1 次 0x221A 状态包，实际=" + statusPackets.size());
+      check(
+          session.actorStatusPublishedRevision() != null
+              && !beforeCalc.revision().equals(session.actorStatusPublishedRevision()),
+          "无卸装切职后发布的属性修订号必须变化");
+      check(
+          !session.actorStatusValues().isEmpty(),
+          "无卸装切职后客户端应收到新职业完整属性面板");
+    } finally {
+      channel.finishAndReleaseAll();
     }
   }
 

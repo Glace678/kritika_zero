@@ -60,6 +60,7 @@ final class L003SkillStateSupport {
     casUpdateGameCharacterClass(conn, characterId, transition.oldClassId(), transition.newClassId());
     insertClassChangeRecord(
         conn, characterId, changeKey, transition.oldClassCode(), transition.newClassCode());
+    L003StatusRevisionSupport.bumpStatusRevisionInTxn(conn, characterId);
     long newLastId = L003SkillLedgerSupport.readResetMarkLastId(conn, characterId);
     if (newLastId < minLastId) {
       throw new SQLException(

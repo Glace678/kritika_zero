@@ -7,6 +7,7 @@
 package org.jfzr.expansion.l003;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -69,12 +70,26 @@ public final class L003PostCommitSync {
       Map<Integer, String> newQuickSlots,
       int skillTabIndex,
       byte[] consumedItemFrame,
+      List<byte[]> unequippedItemFrames,
       boolean unequippedEquipment,
       byte[] actorPayload,
       BuffTickScheduler buffScheduler,
       SpatialAoiGrid.Scenes aoi,
       VillagePositionStream villagePositions,
       long nowMs) {
+    public SyncRequest(
+        String oldClass, String newClass, int oldSp, int newSp,
+        List<String> removedSkills, List<String> grantedSkills,
+        List<Integer> clearedQuickSlots, Map<Integer, String> newQuickSlots,
+        int skillTabIndex, byte[] consumedItemFrame, boolean unequippedEquipment,
+        byte[] actorPayload, BuffTickScheduler buffScheduler,
+        SpatialAoiGrid.Scenes aoi, VillagePositionStream villagePositions, long nowMs) {
+      this(
+          oldClass, newClass, oldSp, newSp, removedSkills, grantedSkills, clearedQuickSlots,
+          newQuickSlots, skillTabIndex, consumedItemFrame, List.of(), unequippedEquipment,
+          actorPayload, buffScheduler, aoi, villagePositions, nowMs);
+    }
+
     public SyncRequest {
       Objects.requireNonNull(oldClass, "oldClass");
       Objects.requireNonNull(newClass, "newClass");
@@ -83,6 +98,7 @@ public final class L003PostCommitSync {
       clearedQuickSlots = clearedQuickSlots == null ? List.of() : List.copyOf(clearedQuickSlots);
       newQuickSlots = newQuickSlots == null ? Map.of() : Map.copyOf(newQuickSlots);
       consumedItemFrame = consumedItemFrame == null ? null : consumedItemFrame.clone();
+      unequippedItemFrames = copyItemFrames(unequippedItemFrames);
       actorPayload = actorPayload == null ? null : actorPayload.clone();
       nowMs = nowMs > 0L ? nowMs : System.currentTimeMillis();
     }
@@ -118,7 +134,7 @@ public final class L003PostCommitSync {
         clearCombatState(ctx, clientSession, cid, request.buffScheduler(), request.nowMs());
     byte[] promotedPayload = updateActorPayload(request);
     publishSelfFrames(ctx, clientSession, cid, request);
-    refreshSelfEquipmentAndStatus(ctx, clientSession, cid);
+    refreshSelfEquipmentAndStatus(ctx, clientSession, cid, request.unequippedEquipment());
     AoiBroadcastSummary aoiSummary =
         broadcastTownAoi(ctx, clientSession, cid, request.aoi(), request.villagePositions());
 
@@ -228,8 +244,8 @@ public final class L003PostCommitSync {
     if (request.consumedItemFrame() != null) {
       ctx.sendPacket(clientSession, new Packet(OP_INVENTORY_UPDATE, request.consumedItemFrame()));
     }
-    if (request.unequippedEquipment()) {
-      WearSync.publish(ctx, clientSession);
+    for (byte[] unequippedFrame : request.unequippedItemFrames()) {
+      ctx.sendPacket(clientSession, new Packet(OP_INVENTORY_UPDATE, unequippedFrame));
     }
   }
 
@@ -272,10 +288,27 @@ public final class L003PostCommitSync {
   }
 
   private static void refreshSelfEquipmentAndStatus(
-      GameContext ctx, Session clientSession, int cid) {
-    clientSession.equipmentSnapshot(ctx.equipment().snapshot(cid));
+      GameContext ctx, Session clientSession, int cid, boolean unequippedEquipment) {
     clientSession.actorStatusPublishedRevision(null);
+    if (unequippedEquipment) {
+      WearSync.publish(ctx, clientSession);
+      return;
+    }
+    clientSession.equipmentSnapshot(ctx.equipment().snapshot(cid));
     ActorEquipmentStatusSync.publish(ctx, clientSession);
+  }
+
+  private static List<byte[]> copyItemFrames(List<byte[]> frames) {
+    if (frames == null || frames.isEmpty()) {
+      return List.of();
+    }
+    List<byte[]> copied = new ArrayList<>(frames.size());
+    for (byte[] frame : frames) {
+      if (frame != null) {
+        copied.add(frame.clone());
+      }
+    }
+    return List.copyOf(copied);
   }
 
   private static AoiBroadcastSummary broadcastTownAoi(
