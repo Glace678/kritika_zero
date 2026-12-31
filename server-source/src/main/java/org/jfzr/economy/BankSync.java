@@ -176,13 +176,7 @@ public final class BankSync {
     var snap = bank.putItemWithSnapshot(owner, fromTab, fromSlot, count, toCat, toPage, toSlot);
     var res = snap.result();
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(
-          clientSession,
-          new Packet(
-              60812,
-              res.bagAfter() == null
-                  ? BackpackSender.buildEmpty(fromTab, fromSlot)
-                  : res.bagDefinition()));
+      sendBagUpdateAfterDeposit(ctx, clientSession, owner, fromTab, fromSlot, res);
       ctx.sendPacket(
           clientSession,
           setBankItem(
@@ -198,6 +192,29 @@ public final class BankSync {
     }
   }
 
+  private static void sendBagUpdateAfterDeposit(
+      GameContext ctx,
+      Session clientSession,
+      int owner,
+      int fromTab,
+      int fromSlot,
+      BankService.DepositResult res) {
+    if (res.bagAfter() == null) {
+      ctx.sendPacket(
+          clientSession, new Packet(60812, BackpackSender.buildEmpty(fromTab, fromSlot)));
+      return;
+    }
+    if (res.bagDefinition() != null) {
+      ctx.sendPacket(clientSession, new Packet(60812, res.bagDefinition()));
+      return;
+    }
+    log.warn(
+        "Bank deposit committed without single-slot bag snapshot (legacy blank grade): characterId={}, tab={}, slot={}",
+        owner,
+        fromTab,
+        fromSlot);
+  }
+
   private static void withdrawItem(
       GameContext ctx, Session clientSession, Packet packet, int owner, BankService bank)
       throws Exception {
@@ -210,7 +227,15 @@ public final class BankSync {
     var snap = bank.takeItemWithSnapshot(owner, fromCat, fromPage, fromSlot, count, toTab, toSlot);
     var res = snap.result();
     if (EconomySession.same(clientSession, owner)) {
-      ctx.sendPacket(clientSession, new Packet(60812, res.bagDefinition()));
+      if (res.bagDefinition() != null) {
+        ctx.sendPacket(clientSession, new Packet(60812, res.bagDefinition()));
+      } else {
+        log.warn(
+            "Bank withdraw committed without single-slot bag snapshot (legacy blank grade): characterId={}, tab={}, slot={}",
+            owner,
+            toTab,
+            toSlot);
+      }
       ctx.sendPacket(
           clientSession,
           setBankItem(

@@ -17,6 +17,8 @@ import org.jfzr.economy.BankLedgerRows.BankItemStatusPreview;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import static org.jfzr.economy.BankItemTransfers.creditBag;
 import static org.jfzr.economy.BankItemTransfers.debitBag;
 import static org.jfzr.economy.BankItemTransfers.depositIntoSlot;
@@ -44,6 +46,8 @@ import static org.jfzr.economy.BankLedgerRows.readPage;
  * seamlessly.
  */
 public final class BankService {
+  private static final Logger log = LoggerFactory.getLogger(BankService.class);
+  private static final String MISSING_GRADE_PREFIX = "Missing persisted inventory grade:";
   public static final int SLOTS_PER_PAGE = 48;
   public static final int DEFAULT_CAPACITY = 48;
   public static final int MAX_CAPACITY = 288; // 6 pages * 48 slots
@@ -290,12 +294,22 @@ public final class BankService {
       int toPage,
       int toSlot)
       throws Exception {
-    return putItemWithSnapshot(characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot)
+    return putItemSnapshot(
+            characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot, false)
         .result();
   }
 
-  public DepositResult putItemForSync(long characterId, int fromTab, int fromSlot, int count, int toCategory, int toPage, int toSlot) throws Exception {
-    return putItem(characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot);
+  public DepositResult putItemForSync(
+      long characterId,
+      int fromTab,
+      int fromSlot,
+      int count,
+      int toCategory,
+      int toPage,
+      int toSlot)
+      throws Exception {
+    return putItemWithSnapshot(characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot)
+        .result();
   }
 
   DepositSnapshot putItemWithSnapshot(
@@ -306,6 +320,20 @@ public final class BankService {
       int toCategory,
       int toPage,
       int toSlot)
+      throws Exception {
+    return putItemSnapshot(
+        characterId, fromTab, fromSlot, count, toCategory, toPage, toSlot, true);
+  }
+
+  private DepositSnapshot putItemSnapshot(
+      long characterId,
+      int fromTab,
+      int fromSlot,
+      int count,
+      int toCategory,
+      int toPage,
+      int toSlot,
+      boolean includeBagDefinition)
       throws Exception {
     if (fromTab < 0
         || fromSlot < 0
@@ -347,7 +375,8 @@ public final class BankService {
                   existing,
                   deposit);
           FeatureDb.InvRow bagAfter = debitBag(connection, characterId, count, bagBefore);
-          byte[] bagDefinition = bagAfter != null ? BackpackSender.buildCommittedDefinition(connection, bagAfter) : null;
+          byte[] bagDefinition =
+              buildBagDefinitionSafely(connection, bagAfter, includeBagDefinition);
           BankItemStatusPreview afterStatus = readItemStatus(connection, afterBank);
           var result = new DepositResult(bagBefore, bagAfter, existing, afterBank, bagDefinition);
           return new DepositSnapshot(result, beforeStatus, afterStatus);
@@ -363,12 +392,22 @@ public final class BankService {
       int toTab,
       int toSlot)
       throws Exception {
-    return takeItemWithSnapshot(characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot)
+    return takeItemSnapshot(
+            characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot, false)
         .result();
   }
 
-  public WithdrawResult takeItemForSync(long characterId, int fromCategory, int fromPage, int fromSlot, int count, int toTab, int toSlot) throws Exception {
-    return takeItem(characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot);
+  public WithdrawResult takeItemForSync(
+      long characterId,
+      int fromCategory,
+      int fromPage,
+      int fromSlot,
+      int count,
+      int toTab,
+      int toSlot)
+      throws Exception {
+    return takeItemWithSnapshot(characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot)
+        .result();
   }
 
   WithdrawSnapshot takeItemWithSnapshot(
@@ -379,6 +418,20 @@ public final class BankService {
       int count,
       int toTab,
       int toSlot)
+      throws Exception {
+    return takeItemSnapshot(
+        characterId, fromCategory, fromPage, fromSlot, count, toTab, toSlot, true);
+  }
+
+  private WithdrawSnapshot takeItemSnapshot(
+      long characterId,
+      int fromCategory,
+      int fromPage,
+      int fromSlot,
+      int count,
+      int toTab,
+      int toSlot,
+      boolean includeBagDefinition)
       throws Exception {
     if (fromPage < 0
         || fromSlot < 0
@@ -425,11 +478,34 @@ public final class BankService {
                 1);
             bankAfter = findSlot(connection, owner, fromCategory, fromPage, fromSlot);
           }
-          byte[] bagDefinition = bagAfter != null ? BackpackSender.buildCommittedDefinition(connection, bagAfter) : null;
+          byte[] bagDefinition =
+              buildBagDefinitionSafely(connection, bagAfter, includeBagDefinition);
           BankItemStatusPreview afterStatus = readItemStatus(connection, bankAfter);
           var result = new WithdrawResult(src, bankAfter, bagAfter, toTab, toSlot, bagDefinition);
           return new WithdrawSnapshot(result, beforeStatus, afterStatus);
         });
+  }
+
+  private static byte[] buildBagDefinitionSafely(
+      Connection connection, FeatureDb.InvRow bagAfter, boolean includeBagDefinition) {
+    if (!includeBagDefinition || bagAfter == null) {
+      return null;
+    }
+    try {
+      return BackpackSender.buildCommittedDefinition(connection, bagAfter);
+    } catch (IllegalStateException ex) {
+      if (ex.getCause() == null
+          && ex.getMessage() != null
+          && ex.getMessage().startsWith(MISSING_GRADE_PREFIX)) {
+        log.warn(
+            "Skipping bag snapshot for legacy blank-grade inventory row: id={}, tab={}, slot={}",
+            bagAfter.id(),
+            bagAfter.tab(),
+            bagAfter.slot());
+        return null;
+      }
+      throw ex;
+    }
   }
 
   private static long validateWithdrawDestination(
