@@ -654,3 +654,104 @@ lookup2.putAll(l025Store.buildRoleDynamicOverrides(connection, (int) inputCharac
 ```
 
 输出结构严格对齐 `RoleDynamicNativeCodec.java:L233-L237`（`NightmareStageSpecificInfo`）与 `L324-L334`（`ParallelMazeInfos`）。
+
+---
+
+# L025 Wave 1 细粒度场景白名单最小接线指南
+
+## 1. 模块位置与职责
+
+- **独占实现**：`server-source/src/main/java/org/jfzr/expansion/l025/L025Wave1ScenePolicyRegistry.java`
+- **单元测试**：`server-source/src/test/java/org/jfzr/expansion/L025Wave1ScenePolicyRegistryTest.java`
+- **核心策略**：
+  - 将 `p12_wire_schemas.tsv` 中全部 39 个 `wave == 1` 操作码拆分为 **17 个 `ANY`（城镇/大厅/全场景放行）** 与 **22 个 `DUNGEON_ONLY`（仅副本放行）**，未列入白名单的任何操作码默认 **Fail-Closed（`DUNGEON_ONLY`）**。
+  - 城镇/全场景白名单（17 个）：`0x2438`（`SelectChaosTowerDifficulty`）、`0x140C`（`ChangeVillageDps`）、`0x1825`、`0x282D`、`0x8212`、`0x7408`、`0x17F1`、`0xF27F`、`0xC215`、`0xE252`、`0xD9DC`、`0x81A0`、`0xB88A`、`0x4D2F`、`0x6516`、`0x1B9D`、`0x749E`。
+  - 严禁放宽 `0x3BCE`（`ChangeParallelMazePointByCheat`）或任何纯战斗内 Wave 1 操作码。
+- **零冲突声明**：本次交付未修改 `P12WaveRouter.java`、`OpcodeCatalog.java` 或任何存量共享文件。
+
+## 2. 两处最小 1 行委派接线
+
+### 接线点 A：`P12WaveRouter.isSceneAllowed`（`server-source/src/main/java/org/jfzr/feature/P12WaveRouter.java:556-565`）
+
+引入：
+
+```java
+import org.jfzr.expansion.l025.L025Wave1ScenePolicyRegistry;
+```
+
+原代码（`P12WaveRouter.java:556-565`）：
+
+```java
+  private static boolean isSceneAllowed(
+      P12BinaryWireCodec.RouteSchema schema, Session clientSession) {
+    if (schema.wave() == 1) {
+      return !clientSession.villageEntry();
+    }
+    if (schema.wave() == 2 && isTownOnlyWave2System(schema.systemName())) {
+      return clientSession.villageEntry();
+    }
+    return true;
+  }
+```
+
+将 `L559` 替换为单行委派：
+
+```java
+      return L025Wave1ScenePolicyRegistry.isWave1SceneAllowed(
+          schema.c2sOpcode(), clientSession.villageEntry());
+```
+
+### 接线点 B：`OpcodeCatalog.scenePolicyForP12Binary`（`server-source/src/main/java/org/jfzr/handler/OpcodeCatalog.java:281-293`）
+
+引入：
+
+```java
+import org.jfzr.expansion.l025.L025Wave1ScenePolicyRegistry;
+```
+
+原代码（`OpcodeCatalog.java:281-293`）：
+
+```java
+  private static ScenePolicy scenePolicyForP12Binary(int opcode) {
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(opcode);
+    if (schema == null) {
+      return ScenePolicy.ANY;
+    }
+    if (schema.wave() == 1) {
+      return ScenePolicy.DUNGEON_ONLY;
+    }
+    if (schema.wave() == 2 && isTownOnlyP12Wave2System(schema.systemName())) {
+      return ScenePolicy.TOWN_ONLY;
+    }
+    return ScenePolicy.ANY;
+  }
+```
+
+将 `L287` 替换为单行委派：
+
+```java
+      return L025Wave1ScenePolicyRegistry.selectWave1Policy(
+          opcode, ScenePolicy.ANY, ScenePolicy.DUNGEON_ONLY);
+```
+
+## 3. 验证命令
+
+```bash
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+mkdir -p /tmp/l025-wave1-test-classes
+javac --release 21 -encoding UTF-8 \
+  -cp "server-source/build/server.jar:app/lib/*" \
+  -d /tmp/l025-wave1-test-classes \
+  server-source/src/test/java/org/jfzr/expansion/L025Wave1ScenePolicyRegistryTest.java
+java -Xmx512m \
+  -cp "/tmp/l025-wave1-test-classes:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.L025Wave1ScenePolicyRegistryTest
+```
+
+完成上述两处 1 行接线后，同步运行 `org.jfzr.combat.ChaosTowerDifficultyBuffSyncRegression` 验证城镇态 `0x2438` 选档恢复通过。
+
+## 4. 瞬时回滚
+
+- 恢复 `P12WaveRouter.java:559` 为 `return !clientSession.villageEntry();`。
+- 恢复 `OpcodeCatalog.java:287` 为 `return ScenePolicy.DUNGEON_ONLY;`。
+
