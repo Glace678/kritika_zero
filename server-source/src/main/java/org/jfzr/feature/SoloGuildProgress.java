@@ -54,15 +54,18 @@ public final class SoloGuildProgress {
           "CREATE TABLE IF NOT EXISTS p3_guild_attendance(cid INTEGER NOT NULL REFERENCES"
               + " game_character(id) ON DELETE CASCADE, day TEXT NOT NULL,PRIMARY KEY(cid,day))");
       String body =
-          " INSERT INTO p3_guild_xp(gid,xp) SELECT g.id, (@DELTA@)*r.fatigue FROM guild_member m"
-              + " JOIN game_guild g ON g.id=m.guild_id CROSS JOIN p3_guild_rule r WHERE"
-              + " m.character_id=NEW.character_id AND g.novice=0 AND (@DELTA@)>0 ON CONFLICT(gid)"
-              + " DO UPDATE SET xp=min(2147483647,xp+excluded.xp); END";
+          " INSERT INTO p3_guild_xp(gid,xp) SELECT g.id, min(2147483647,(@DELTA@)*r.fatigue)"
+              + " FROM guild_member m JOIN game_guild g ON g.id=m.guild_id CROSS JOIN p3_guild_rule"
+              + " r WHERE m.character_id=NEW.character_id AND g.novice=0 AND r.fatigue>0 AND"
+              + " (@DELTA@)>0 ON CONFLICT(gid) DO UPDATE SET xp=min(2147483647,xp+excluded.xp);"
+              + " END";
+      statement.execute("DROP TRIGGER IF EXISTS p3_guild_fatigue_i");
       statement.execute(
-          "CREATE TRIGGER IF NOT EXISTS p3_guild_fatigue_i AFTER INSERT ON character_fatigue BEGIN"
+          "CREATE TRIGGER p3_guild_fatigue_i AFTER INSERT ON character_fatigue BEGIN"
               + body.replace("@DELTA@", "NEW.base_spent+NEW.membership_spent"));
+      statement.execute("DROP TRIGGER IF EXISTS p3_guild_fatigue_u");
       statement.execute(
-          "CREATE TRIGGER IF NOT EXISTS p3_guild_fatigue_u AFTER UPDATE OF"
+          "CREATE TRIGGER p3_guild_fatigue_u AFTER UPDATE OF"
               + " business_day,base_spent,membership_spent ON character_fatigue BEGIN"
               + body.replace(
                   "@DELTA@",
@@ -166,9 +169,12 @@ public final class SoloGuildProgress {
   }
 
   private static void addAttendanceXp(Connection connection, long character, int xp) throws SQLException {
+    if (xp <= 0) {
+      return;
+    }
     try (var insert = connection.prepareStatement(
-        "INSERT INTO p3_guild_xp SELECT guild_id,? FROM guild_member WHERE character_id=?"
-            + " ON CONFLICT(gid) DO UPDATE SET xp=min(2147483647,xp+excluded.xp)")) {
+        "INSERT INTO p3_guild_xp SELECT guild_id,min(2147483647,?) FROM guild_member WHERE"
+            + " character_id=? ON CONFLICT(gid) DO UPDATE SET xp=min(2147483647,xp+excluded.xp)")) {
       insert.setInt(1, xp);
       insert.setLong(2, character);
       if (insert.executeUpdate() != 1) {
@@ -202,14 +208,12 @@ public final class SoloGuildProgress {
         if (!rs.next()) {
           return new Progress(0, "", 0, 0);
         }
-        int cost = rs.getInt(6),
-            rank =
-                cost > 0
-                    ? Math.min(
-                        rs.getInt(5),
-                        Math.multiplyExact(Math.max(0, rs.getInt(3) - 1), rs.getInt(4)) / cost)
-                    : 0;
-        return new Progress(rs.getInt(1), rs.getString(2), rank, rank * cost);
+        int cost = rs.getInt(6);
+        int maxLevel = Math.max(0, rs.getInt(5));
+        int totalSp = saturatingMulInt(clampPositiveInt((long) rs.getInt(3) - 1L), rs.getInt(4));
+        int rank = cost > 0 ? Math.min(maxLevel, totalSp / cost) : 0;
+        int spent = saturatingMulInt(rank, cost);
+        return new Progress(clampPositiveInt(rs.getLong(1)), rs.getString(2), rank, spent);
       }
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Guild progress", sqlFailure);
@@ -307,7 +311,7 @@ public final class SoloGuildProgress {
         continue;
       }
       skills.add(Map.of("Value", Map.of("Id", row.skillId(), "Level", row.level())));
-      usedSp += Math.max(0, row.spCost());
+      usedSp = saturatingAddInt(usedSp, Math.max(0, row.spCost()));
       if (row.buffActive() && row.expirationTimeMs() > nowMs) {
         maxExpMs = Math.max(maxExpMs, row.expirationTimeMs());
         long appleMicros = toAppleMicros(row.expirationTimeMs());
@@ -340,19 +344,24 @@ public final class SoloGuildProgress {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(2, actor.id(), actor.playerName(), 0L);
     }
     var current = loadSingleSkill(conn, actor.oid(), skillId);
-    int nextLevel = (current == null ? 0 : current.level()) + 1;
-    int reqGuildLv = Math.max(1, spec.minGuildLevel()) + (nextLevel - 1) * Math.max(0, spec.learnInterval());
-    if (nextLevel > spec.maxLevel() || actor.level() < reqGuildLv) {
+    int currentLevel = current == null ? 0 : Math.max(0, current.level());
+    long nextLevelLong = (long) currentLevel + 1L;
+    long minGuildLv = Math.max(1, spec.minGuildLevel());
+    long learnInterval = Math.max(0, spec.learnInterval());
+    long reqGuildLv = minGuildLv + (nextLevelLong - 1L) * learnInterval;
+    if (nextLevelLong > spec.maxLevel() || actor.level() < reqGuildLv) {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(3, actor.id(), actor.playerName(), 0L);
     }
     int stepCost = Math.max(1, spec.spToLearn());
-    if (sumUsedSp(conn, actor.oid()) + stepCost > totalGuildSp(conn, actor.level())) {
+    long projectedUsedSp = (long) sumUsedSp(conn, actor.oid()) + (long) stepCost;
+    if (projectedUsedSp > (long) totalGuildSp(conn, actor.level())) {
       return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(4, actor.id(), actor.playerName(), 0L);
     }
     long baseExp = current == null ? 0L : current.expirationTimeMs();
     long nextExp = baseExp > nowMs ? baseExp : nowMs + org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
-    int nextSpCost = (current == null ? 0 : current.spCost()) + stepCost;
-    upsertSkillState(conn, actor.oid(), skillId, nextLevel, nextSpCost, nextExp, 1, nowMs);
+    int currentSpCost = current == null ? 0 : Math.max(0, current.spCost());
+    int nextSpCost = saturatingAddInt(currentSpCost, stepCost);
+    upsertSkillState(conn, actor.oid(), skillId, (int) nextLevelLong, nextSpCost, nextExp, 1, nowMs);
     return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), nextExp);
   }
 
@@ -418,8 +427,8 @@ public final class SoloGuildProgress {
   public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult resetGuildSkills(
       Connection conn, long characterId, String requestedGuildId, long nowMs) throws SQLException {
     var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
-    if (actor == null) {
-      return failLifecycle(null);
+    if (actor == null || actor.master() != characterId || !"MASTER".equals(actor.grade())) {
+      return failLifecycle(actor);
     }
     String sql = "UPDATE guild_skill_state SET level=0, sp_cost=0, expiration_time_ms=0, "
         + "buff_active=0, updated_at=? WHERE guild_id=?";
@@ -514,11 +523,13 @@ public final class SoloGuildProgress {
   }
 
   private static int sumUsedSp(Connection conn, long guildId) throws SQLException {
-    String sql = "SELECT COALESCE(SUM(sp_cost),0) FROM guild_skill_state WHERE guild_id=? AND level>0";
+    String sql =
+        "SELECT COALESCE(SUM(CASE WHEN sp_cost>0 THEN sp_cost ELSE 0 END),0)"
+            + " FROM guild_skill_state WHERE guild_id=? AND level>0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, guildId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
+        return rs.next() ? clampPositiveInt(rs.getLong(1)) : 0;
       }
     }
   }
@@ -533,7 +544,25 @@ public final class SoloGuildProgress {
         }
       }
     }
-    return Math.multiplyExact(Math.max(0, guildLevel - 1), spPerLevel);
+    return saturatingMulInt(clampPositiveInt((long) guildLevel - 1L), spPerLevel);
+  }
+
+  private static int saturatingAddInt(int a, int b) {
+    return clampPositiveInt((long) a + (long) b);
+  }
+
+  private static int saturatingMulInt(int a, int b) {
+    if (a <= 0 || b <= 0) {
+      return 0;
+    }
+    return clampPositiveInt((long) a * (long) b);
+  }
+
+  private static int clampPositiveInt(long v) {
+    if (v <= 0L) {
+      return 0;
+    }
+    return v >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) v;
   }
 
   private static void upsertSkillState(
