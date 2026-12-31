@@ -229,20 +229,117 @@ final class GmDataOperations {
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_gm_mail_idempotency("
-            + "idempotency_key TEXT PRIMARY KEY, "
             + "actor TEXT NOT NULL, "
+            + "idempotency_key TEXT NOT NULL, "
             + "payload_hash TEXT NOT NULL, "
             + "batch_id TEXT NOT NULL, "
             + "batch_milestone INTEGER NOT NULL, "
             + "audit_id INTEGER NOT NULL, "
             + "sent_count INTEGER NOT NULL, "
-            + "created_at INTEGER NOT NULL)");
+            + "created_at INTEGER NOT NULL, "
+            + "PRIMARY KEY (actor, idempotency_key))");
+    migrateMailIdempotencyCompositePrimaryKey(connection);
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_super_admin_ips("
             + "ip TEXT PRIMARY KEY, "
             + "account TEXT NOT NULL, "
             + "last_seen_at INTEGER NOT NULL)");
+  }
+
+  private static boolean hasCompositeMailIdempotencyPk(Connection connection) throws SQLException {
+    int actorPk = 0;
+    int keyPk = 0;
+    int pkColumns = 0;
+    for (var col : rows(connection, "PRAGMA table_info(p9_gm_mail_idempotency)")) {
+      int pk = ((Number) col.get("pk")).intValue();
+      if (pk <= 0) {
+        continue;
+      }
+      pkColumns++;
+      String name = String.valueOf(col.get("name"));
+      if ("actor".equalsIgnoreCase(name)) {
+        actorPk = pk;
+      } else if ("idempotency_key".equalsIgnoreCase(name)) {
+        keyPk = pk;
+      }
+    }
+    return pkColumns == 2 && actorPk == 1 && keyPk == 2;
+  }
+
+  private static void rebuildMailIdempotencyTable(Connection connection) throws SQLException {
+    update(connection, "DROP TABLE IF EXISTS p9_gm_mail_idempotency_v2");
+    update(
+        connection,
+        "CREATE TABLE p9_gm_mail_idempotency_v2("
+            + "actor TEXT NOT NULL, "
+            + "idempotency_key TEXT NOT NULL, "
+            + "payload_hash TEXT NOT NULL, "
+            + "batch_id TEXT NOT NULL, "
+            + "batch_milestone INTEGER NOT NULL, "
+            + "audit_id INTEGER NOT NULL, "
+            + "sent_count INTEGER NOT NULL, "
+            + "created_at INTEGER NOT NULL, "
+            + "PRIMARY KEY (actor, idempotency_key))");
+    Set<String> seen = new HashSet<>();
+    for (var row :
+        rows(
+            connection,
+            "SELECT actor, idempotency_key, payload_hash, batch_id, batch_milestone, "
+                + "audit_id, sent_count, created_at FROM p9_gm_mail_idempotency "
+                + "ORDER BY created_at DESC, rowid DESC")) {
+      String rawActor = row.get("actor") == null ? "" : String.valueOf(row.get("actor"));
+      String normalizedActor = normalizeAccountKey(rawActor);
+      if (normalizedActor.isEmpty()) {
+        normalizedActor = "unknown";
+      }
+      String key =
+          row.get("idempotency_key") == null ? "" : String.valueOf(row.get("idempotency_key"));
+      if (key.isEmpty() || !seen.add(normalizedActor + "\0" + key)) {
+        continue;
+      }
+      update(
+          connection,
+          "INSERT INTO p9_gm_mail_idempotency_v2("
+              + "actor, idempotency_key, payload_hash, batch_id, batch_milestone, "
+              + "audit_id, sent_count, created_at) VALUES(?,?,?,?,?,?,?,?)",
+          normalizedActor,
+          key,
+          row.get("payload_hash"),
+          row.get("batch_id"),
+          row.get("batch_milestone"),
+          row.get("audit_id"),
+          row.get("sent_count"),
+          row.get("created_at"));
+    }
+    update(connection, "DROP TABLE p9_gm_mail_idempotency");
+    update(connection, "ALTER TABLE p9_gm_mail_idempotency_v2 RENAME TO p9_gm_mail_idempotency");
+  }
+
+  private static void migrateMailIdempotencyCompositePrimaryKey(Connection connection)
+      throws SQLException {
+    boolean hasCompositePk = hasCompositeMailIdempotencyPk(connection);
+    long nonCanonical =
+        scalar(
+            connection,
+            "SELECT COUNT(*) FROM p9_gm_mail_idempotency "
+                + "WHERE actor COLLATE BINARY != LOWER(TRIM(actor))");
+    if (hasCompositePk && nonCanonical == 0) {
+      return;
+    }
+    update(connection, "SAVEPOINT p9_mail_idem_migrate");
+    try {
+      rebuildMailIdempotencyTable(connection);
+      update(connection, "RELEASE SAVEPOINT p9_mail_idem_migrate");
+    } catch (SQLException ex) {
+      try {
+        update(connection, "ROLLBACK TO SAVEPOINT p9_mail_idem_migrate");
+        update(connection, "RELEASE SAVEPOINT p9_mail_idem_migrate");
+      } catch (SQLException rollbackEx) {
+        ex.addSuppressed(rollbackEx);
+      }
+      throw ex;
+    }
   }
 
   static void recordSuperAdminIp(Connection connection, String ip, String account)
