@@ -5,12 +5,9 @@
 
 package org.jfzr.fairplay;
 
-<<<<<<< HEAD
-import java.nio.file.Path;
-=======
 import static org.jfzr.admin.AdminSupport.*;
 
->>>>>>> refs/remotes/pr/1573
+import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.*;
