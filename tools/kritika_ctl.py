@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -27,7 +28,8 @@ def git(root, *args):
 
 def checked_entry(root, expected):
     if git(root, "branch", "--show-current") != expected:
-        raise ValueError("paired client is not on " + expected)
+        raise ValueError("paired client is not on " + expected if expected
+                         else "paired client must be detached")
     if git(root, "remote", "get-url", "origin").removesuffix(".git") not in CLIENT_ORIGINS:
         raise ValueError("the configured client origin is not the registered Kritika repository")
     entry = root / "tools" / "kritika_ctl.py"
@@ -46,18 +48,46 @@ def paired_root(server):
     return (server.parent / "client").resolve(strict=True)
 
 
+def explicit_detached_heads(words):
+    flag = "--phase22-detached-heads"
+    if not words or words[0] not in ("lint-all", "verify-all") or words.count(flag) != 1:
+        raise ValueError("detached Phase 22 requires lint-all or verify-all and explicit paired SHAs")
+    offset = words.index(flag)
+    frozen = words[offset + 1:offset + 3]
+    if len(frozen) != 2 or any(not re.fullmatch("[0-9a-f]{40}", sha) for sha in frozen):
+        raise ValueError("invalid explicit Phase 22 commit pair")
+    return frozen
+
+
+def paired_entry(server, words):
+    branch = git(server, "branch", "--show-current")
+    if branch in PAIR:
+        return checked_entry(paired_root(server), PAIR[branch])
+    if branch:
+        raise ValueError("not a registered paired server feature branch")
+    server_sha, client_sha = explicit_detached_heads(words)
+    client = paired_root(server)
+    server_origins = {origin.replace("kritika123", "kritika_zero") for origin in CLIENT_ORIGINS}
+    if git(server, "remote", "get-url", "origin").removesuffix(".git") not in server_origins:
+        raise ValueError("the configured server origin is not the registered Kritika repository")
+    entry = checked_entry(client, "")
+    if git(server, "rev-parse", "HEAD") != server_sha or git(client, "rev-parse", "HEAD") != client_sha:
+        raise ValueError("explicit detached pair does not match the actual HEADs")
+    # The paired client controller remains authoritative for Phase 21 ancestry,
+    # published Phase 22 feature refs and clean native verification.
+    return entry
+
+
 def main():
     server = Path(__file__).resolve().parents[1]
+    words = sys.argv[1:]
     try:
-        server_branch = git(server, "branch", "--show-current")
-        if server_branch not in PAIR:
-            raise ValueError("not a registered paired server feature branch")
-        entry = checked_entry(paired_root(server), PAIR[server_branch])
+        entry = paired_entry(server, words)
     except (OSError, ValueError, subprocess.CalledProcessError) as problem:
         print(str(problem), file=sys.stderr)
         return 1
     # On Windows execv starts another process and exits before its output/status arrives.
-    return subprocess.run([sys.executable, str(entry), *sys.argv[1:]], check=False).returncode
+    return subprocess.run([sys.executable, str(entry), *words], check=False).returncode
 
 if __name__ == "__main__":
     raise SystemExit(main())
