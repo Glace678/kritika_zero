@@ -317,15 +317,40 @@ final class Phase9Expansion {
       case 0x38E8:
         return claimNpcSummonReward(request);
     }
+    if ("Market".equals(request.shape().system())) {
+      return executeMarketTrade(request);
+    }
     return game.write(
         connection2 ->
             switch (request.shape().system()) {
               case "Collection" -> collection(connection2, request);
-              case "Market" -> Phase9WireTown.trade(this, connection2, request);
               case "Plant" -> Phase9WirePetGarden.garden(this, connection2, request);
               case "Petition" -> Phase9WireTown.petition(this, connection2, request);
               default -> throw new IllegalArgumentException("unsupported endgame operation");
             });
+  }
+
+  private int executeMarketTrade(Phase9Wire.Request request) throws Exception {
+    try {
+      int result = game.write(connection2 -> Phase9WireTown.trade(this, connection2, request));
+      if (request.shape().opcode() == 0x3356) {
+        P12MarketAudit.clearArbitrageCache(game.db);
+      }
+      return result;
+    } catch (P12MarketAudit.SameAccountTradeException blocked) {
+      P12MarketAudit.recordAuditEvent(
+          game.db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
+          blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
+          "same-account auction buyout blocked");
+      throw blocked;
+    } catch (P12MarketAudit.AbnormalPriceBlockedException blocked) {
+      P12MarketAudit.recordAuditEvent(
+          game.db, "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
+          blocked.sellerId(), blocked.buyerId(), blocked.itemId(),
+          blocked.unitPrice(), blocked.referencePrice(), blocked.deviationRatio(), true,
+          "hard-blocked by price deviation threshold");
+      throw blocked;
+    }
   }
 
   private static void validateActiveCubeRequest(
