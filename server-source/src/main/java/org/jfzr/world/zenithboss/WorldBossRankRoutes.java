@@ -215,7 +215,7 @@ public final class WorldBossRankRoutes {
       long hpPercent = inst.maxHp() > 0L
           ? Math.min(100L, Math.max(0L, (inst.currentHp() * 100L) / inst.maxHp()))
           : 0L;
-      long updateEpoch = inst.killedAtEpoch() > 0L ? inst.killedAtEpoch() : now.getEpochSecond();
+      long updateEpoch = inst.killedAtEpoch() > 0L ? inst.killedAtEpoch() : inst.windowEndEpoch();
       overrides.put("Index", (long) inst.bossIndex());
       overrides.put("Level", (long) inst.bossLevel());
       overrides.put("HpPercent", hpPercent);

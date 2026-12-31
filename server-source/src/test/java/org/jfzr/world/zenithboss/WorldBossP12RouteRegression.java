@@ -176,8 +176,8 @@ public final class WorldBossP12RouteRegression {
         "active 0xB010 HeroB Guild rank=2 dmg=600");
 
     Map<String, Object> earlyClaim = sendAndDecode(context, sA, RankingPersistenceService.OP_WB_DMG_REWARD, new byte[0]);
-    check(Long.valueOf(3L).equals(earlyClaim.get("Result")) && Long.valueOf(500L).equals(earlyClaim.get("Hp")),
-        "active 0x7C2B rejected with Result=3 and Hp=500");
+    check(Long.valueOf(3L).equals(earlyClaim.get("Result")) && Long.valueOf(2500L).equals(earlyClaim.get("Hp")),
+        "active 0x7C2B rejected with Result=3 and basis-point Hp=2500");
     System.out.println("Case 2 (active window ranks, Individual vs Guild 0xB010, early 0x7C2B reject): PASS");
   }
 

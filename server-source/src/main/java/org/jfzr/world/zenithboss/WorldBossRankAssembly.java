@@ -126,8 +126,8 @@ final class WorldBossRankAssembly {
     WorldBossService.RewardClaimResult res =
         WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
     if (res.claimed()) {
-      long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
-      putClaimResult(overrides, WorldBossQueries.RESULT_OK, clampedHp);
+      long encodedHp = WorldBossQueries.encodeBossHpU32(inst.currentHp(), inst.maxHp());
+      putClaimResult(overrides, WorldBossQueries.RESULT_OK, encodedHp);
       return;
     }
     if ("no_contribution".equals(res.reason()) && superseded) {

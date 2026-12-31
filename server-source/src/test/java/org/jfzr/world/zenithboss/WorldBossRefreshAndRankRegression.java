@@ -39,7 +39,9 @@ public final class WorldBossRefreshAndRankRegression {
     verifyRefreshWorldBossEncryptedAndNullChannel();
     verifyRankSystemPaginationAndResultIsolation();
     verifyDamageRewardAntiFakeSuccessAndAuthoritativeClaim();
-    System.out.println("PASS WorldBossRefreshAndRankRegression: all 4 suites passed");
+    verifyPureFutureScheduledRefresh();
+    verifyExpiredUpdateTimeAndHighHpBasisPoints();
+    System.out.println("PASS WorldBossRefreshAndRankRegression: all 6 suites passed");
   }
 
   private static void verifyRefreshWorldBossEmptyActiveAndOverdue() throws Exception {
@@ -319,6 +321,118 @@ public final class WorldBossRefreshAndRankRegression {
       WorldBossService.spawnInstance(db, 0, 1, "S2", "N2", 1000L, t2, t2.plusSeconds(300), t2);
       assertClaimCode(dao, 102, claimReq, catalog, t2.plusSeconds(10), WorldBossQueries.ERR_WINDOW_SUPERSEDED);
       System.out.println("Suite 4 (0x7C2B anti-fake-success & authoritative claim): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyPureFutureScheduledRefresh() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-refresh-scheduled-");
+    try (Database db = openDb(tmpDir)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      EmbeddedChannel channel = new EmbeddedChannel();
+      Session session = new Session("wb-sched", channel, Stage.GAME);
+      Instant t0 = Instant.parse("2026-12-25T10:00:00Z");
+      Instant bStart = t0.plusSeconds(1800);
+      Instant bEnd = bStart.plusSeconds(600);
+      WorldBossService.spawnInstance(db, 1, 50, "StageFut", "NpcFut", 20_000L, bStart, bEnd, t0);
+
+      // Before B.windowStart: WindowStatus="SCHEDULED", RemainingSeconds=0, 0x9ED3 IsReceivable=0.
+      Map<String, Object> schedOv = new LinkedHashMap<>();
+      WorldBossQueries.refreshWorldBoss(dao, 101, session, schedOv, t0.plusSeconds(60));
+      check(Integer.valueOf(WorldBossQueries.RESULT_OK).equals(schedOv.get("Result")),
+          "scheduled 0x1ABF Result=0");
+      check("SCHEDULED".equals(schedOv.get("WindowStatus")),
+          "scheduled 0x1ABF WindowStatus=SCHEDULED, got " + schedOv.get("WindowStatus"));
+      check(Long.valueOf(0L).equals(schedOv.get("RemainingSeconds")),
+          "scheduled 0x1ABF RemainingSeconds=0, got " + schedOv.get("RemainingSeconds"));
+      Packet[] schedFrames = readTwoFrames(channel);
+      var schedRew = NativeStructuredCodec.decode(0x9ED3, schedFrames[1].body());
+      check(Long.valueOf(0L).equals(schedRew.values().get("IsReceivable")),
+          "scheduled 0x9ED3 IsReceivable=0");
+
+      // Inside [B.windowStart, B.windowEnd): WindowStatus="ACTIVE", RemainingSeconds == B.windowEnd - now.
+      Instant inWindow = bStart.plusSeconds(120);
+      Map<String, Object> activeOv = new LinkedHashMap<>();
+      WorldBossQueries.refreshWorldBoss(dao, 101, session, activeOv, inWindow);
+      check("ACTIVE".equals(activeOv.get("WindowStatus")),
+          "in-window 0x1ABF WindowStatus=ACTIVE, got " + activeOv.get("WindowStatus"));
+      check(Long.valueOf(bEnd.getEpochSecond() - inWindow.getEpochSecond())
+          .equals(activeOv.get("RemainingSeconds")),
+          "in-window 0x1ABF RemainingSeconds must equal windowEnd - now");
+      readTwoFrames(channel);
+      channel.close();
+      System.out.println("Suite 5 (pure future scheduled 0x1ABF SCHEDULED -> ACTIVE): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyExpiredUpdateTimeAndHighHpBasisPoints() throws Exception {
+    WorldBossCatalog catalog = singleItemCatalog("Item_WB_HiHp", 1);
+    Path tmpDir = Files.createTempDirectory("wb-time-hp-");
+    try (Database db = openDb(tmpDir)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      seedInventory(db, 101L, 8);
+      seedItem(db, 5201L, "Item_WB_HiHp", "CONSUME_TAB", 99);
+
+      Instant nowWall = Instant.now();
+      Instant start = nowWall.minusSeconds(900);
+      Instant end = nowWall.minusSeconds(300);
+      long maxHp = 1_000_000_000_000_000L;
+      long damage = 500_000_000_000_000L;
+      var inst = WorldBossService.spawnInstance(
+          db, 0, 1, "StageHi", "NpcHi", maxHp, start, end, start.plusSeconds(5));
+      WorldBossService.recordDamage(
+          db, inst.instanceId(), 101L, "Hero101", 0L, 1, damage, start.plusSeconds(10));
+      WorldBossService.expireOverdue(db, end.plusSeconds(1));
+
+      long expectedTicks = WorldBossQueries.toDotNetTicks(end.getEpochSecond());
+      Packet resReq = new Packet(WorldBossQueries.OP_WB_RESULT, new byte[0]);
+
+      // Assembly path at windowEnd + 10s and windowEnd + 300s.
+      Map<String, Object> ov10 = new LinkedHashMap<>();
+      WorldBossQueries.handleRankSystemPacket(dao, 101, null, resReq, ov10, catalog, end.plusSeconds(10));
+      var dec10 = roundTrip(WorldBossQueries.OP_WB_RESULT, ov10);
+      check(Long.valueOf(expectedTicks).equals(dec10.get("UpdateTime")),
+          "0xB010 at windowEnd+10s UpdateTime must equal toDotNetTicks(windowEndEpoch)");
+
+      Map<String, Object> ov300 = new LinkedHashMap<>();
+      WorldBossQueries.handleRankSystemPacket(dao, 101, null, resReq, ov300, catalog, end.plusSeconds(300));
+      var dec300 = roundTrip(WorldBossQueries.OP_WB_RESULT, ov300);
+      check(Long.valueOf(expectedTicks).equals(dec300.get("UpdateTime")),
+          "0xB010 at windowEnd+300s UpdateTime must equal toDotNetTicks(windowEndEpoch)");
+
+      // WorldBossRankRoutes path (uses wall clock, which is > end) must also anchor to windowEndEpoch.
+      Map<String, Object> routeResOv = new LinkedHashMap<>();
+      WorldBossRankRoutes.handleRankSystemPacket(dao, 101, null, resReq, routeResOv);
+      var routeResDec = roundTrip(WorldBossQueries.OP_WB_RESULT, routeResOv);
+      check(Long.valueOf(expectedTicks).equals(routeResDec.get("UpdateTime")),
+          "WorldBossRankRoutes 0xB010 unkilled UpdateTime must equal toDotNetTicks(windowEndEpoch)");
+
+      // 0x9ED3 BossHp basis-point encoding for 5e14 / 1e15 == 5000.
+      Packet rewPkt = WorldBossQueries.rewardPacket(db, 101L, end.plusSeconds(10));
+      var rewDec = NativeStructuredCodec.decode(0x9ED3, rewPkt.body());
+      check(Long.valueOf(5_000L).equals(rewDec.values().get("BossHp")),
+          "0x9ED3 BossHp for 5e14/1e15 must be 5000, got " + rewDec.values().get("BossHp"));
+
+      // 0x7C2B Assembly path returns Hp=5000 on successful claim.
+      Packet claimReq = new Packet(WorldBossQueries.OP_WB_DMG_REWARD, new byte[0]);
+      Map<String, Object> claimOv = new LinkedHashMap<>();
+      WorldBossQueries.handleRankSystemPacket(dao, 101, null, claimReq, claimOv, catalog, end.plusSeconds(10));
+      var claimDec = roundTrip(WorldBossQueries.OP_WB_DMG_REWARD, claimOv);
+      check(Long.valueOf(0L).equals(claimDec.get("Result"))
+          && Long.valueOf(5_000L).equals(claimDec.get("Hp")),
+          "0x7C2B assembly must return Result=0 and Hp=5000, got " + claimDec);
+
+      // 0x7C2B WorldBossRankRoutes path also encodes Hp=5000 (Result=2 already claimed).
+      Map<String, Object> routeClaimOv = new LinkedHashMap<>();
+      WorldBossRankRoutes.handleRankSystemPacket(dao, 101, null, claimReq, routeClaimOv);
+      var routeClaimDec = roundTrip(WorldBossQueries.OP_WB_DMG_REWARD, routeClaimOv);
+      check(Long.valueOf(5_000L).equals(routeClaimDec.get("Hp")),
+          "0x7C2B WorldBossRankRoutes must encode Hp=5000, got " + routeClaimDec);
+
+      System.out.println("Suite 6 (0xB010 stable UpdateTime & 1e15 HP basis-point 0x7C2B/0x9ED3): PASS");
     } finally {
       deleteTree(tmpDir);
     }
