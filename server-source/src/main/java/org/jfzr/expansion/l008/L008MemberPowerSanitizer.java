@@ -13,6 +13,7 @@ import java.util.OptionalLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -174,25 +175,20 @@ public final class L008MemberPowerSanitizer {
       return 0L;
     }
     try (Connection conn = database.open()) {
-      if (!L008RaidContributionLedger.tableExists(conn, "p12_character_kv")) {
+      if (!L008RaidContributionLedger.tableExists(conn, "rank_dps_record")
+          || !TradeModels.columnExists(conn, "rank_dps_record", "dps")) {
         return 0L;
       }
-      String sql =
-          "SELECT value FROM p12_character_kv "
-              + "WHERE character_id = ? AND key IN ('village_dps_peak', 'village_dps_session') "
-              + "ORDER BY CASE key WHEN 'village_dps_peak' THEN 0 ELSE 1 END LIMIT 1";
+      String sql = "SELECT COALESCE(MAX(dps), 0) FROM rank_dps_record WHERE character_id = ?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, characterId);
         try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            return Math.max(0L, parseLongSafe(rs.getString(1)));
-          }
+          return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
         }
       }
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query authoritative villageDps", failure);
     }
-    return 0L;
   }
 
   private static int queryAuthoritativeOverPower(
@@ -203,37 +199,51 @@ public final class L008MemberPowerSanitizer {
     OptionalLong combatPower =
         TownCombatPowerSync.computeAuthoritativeCombatPower(database, session, characterId);
     if (combatPower.isPresent()) {
-      return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, combatPower.getAsLong()));
+      return clampOverPower(combatPower.getAsLong());
     }
     try (Connection conn = database.open()) {
-      if (!L008RaidContributionLedger.tableExists(conn, "character_quest_permanent_stat")) {
-        return 0;
+      OptionalLong rankPower = queryRankCombatPower(conn, characterId);
+      if (rankPower.isPresent()) {
+        return clampOverPower(rankPower.getAsLong());
       }
-      String sql =
-          "SELECT COALESCE(SUM(value), 0) FROM character_quest_permanent_stat "
-              + "WHERE character_id = ? AND stat_name = 'OverPower'";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setInt(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          if (rs.next()) {
-            return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, Math.round(rs.getDouble(1))));
-          }
-        }
-      }
+      return queryQuestPermanentOverPower(conn, characterId);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query authoritative overPower", failure);
     }
-    return 0;
   }
 
-  private static long parseLongSafe(String raw) {
-    if (raw == null || raw.isBlank()) {
-      return 0L;
+  private static OptionalLong queryRankCombatPower(Connection conn, int characterId)
+      throws SQLException {
+    if (!L008RaidContributionLedger.tableExists(conn, "rank_combat_power")
+        || !TradeModels.columnExists(conn, "rank_combat_power", "combat_power")) {
+      return OptionalLong.empty();
     }
-    try {
-      return Long.parseLong(raw.trim());
-    } catch (NumberFormatException ignored) {
-      return 0L;
+    String sql = "SELECT combat_power FROM rank_combat_power WHERE character_id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? OptionalLong.of(rs.getLong(1)) : OptionalLong.empty();
+      }
     }
+  }
+
+  private static int queryQuestPermanentOverPower(Connection conn, int characterId)
+      throws SQLException {
+    if (!L008RaidContributionLedger.tableExists(conn, "character_quest_permanent_stat")) {
+      return 0;
+    }
+    String sql =
+        "SELECT COALESCE(SUM(value), 0) FROM character_quest_permanent_stat "
+            + "WHERE character_id = ? AND stat_name = 'OverPower'";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? clampOverPower(Math.round(rs.getDouble(1))) : 0;
+      }
+    }
+  }
+
+  private static int clampOverPower(long raw) {
+    return (int) Math.min(Integer.MAX_VALUE, Math.max(0L, raw));
   }
 }

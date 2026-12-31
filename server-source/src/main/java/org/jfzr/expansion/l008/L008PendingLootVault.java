@@ -14,8 +14,11 @@ import java.util.List;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class L008PendingLootVault {
+  private static final Logger log = LoggerFactory.getLogger(L008PendingLootVault.class);
   public static final String TABLE_PENDING_LOOT = "l008_raid_pending_loot";
   public static final String STATUS_PENDING = "PENDING";
   public static final String STATUS_CLAIMED = "CLAIMED";
@@ -63,6 +66,11 @@ public final class L008PendingLootVault {
       long expiresAt) {}
 
   public record ClaimOutcome(boolean claimed, String code, PendingLootEntry entry) {}
+
+  @FunctionalInterface
+  public interface WalletSyncCallback {
+    void onWalletCredited(int characterId, long goldDelta, long diaDelta, PendingLootEntry entry);
+  }
 
   public static void ensureSchema(Connection conn) throws SQLException {
     try (Statement stmt = conn.createStatement()) {
@@ -144,22 +152,58 @@ public final class L008PendingLootVault {
 
   public static ClaimOutcome claimPendingLoot(
       P12WaveStateDao dao, int characterId, long pendingId) {
-    return claimPendingLoot(dao, characterId, pendingId, System.currentTimeMillis());
+    return claimPendingLoot(dao, characterId, pendingId, System.currentTimeMillis(), null);
   }
 
   public static ClaimOutcome claimPendingLoot(
       P12WaveStateDao dao, int characterId, long pendingId, long nowMs) {
+    return claimPendingLoot(dao, characterId, pendingId, nowMs, null);
+  }
+
+  public static ClaimOutcome claimPendingLoot(
+      P12WaveStateDao dao,
+      int characterId,
+      long pendingId,
+      WalletSyncCallback walletSyncCallback) {
+    return claimPendingLoot(
+        dao, characterId, pendingId, System.currentTimeMillis(), walletSyncCallback);
+  }
+
+  public static ClaimOutcome claimPendingLoot(
+      P12WaveStateDao dao,
+      int characterId,
+      long pendingId,
+      long nowMs,
+      WalletSyncCallback walletSyncCallback) {
     if (dao == null || characterId <= 0 || pendingId <= 0L) {
       return new ClaimOutcome(false, "INVALID_PARAMS", null);
     }
+    ClaimOutcome outcome;
     try {
-      return dao.runAtomic(true, conn -> claimInTransaction(conn, characterId, pendingId, nowMs));
+      outcome = dao.runAtomic(true, conn -> claimInTransaction(conn, characterId, pendingId, nowMs));
     } catch (BusinessRejectionException rejected) {
       if (ROLLBACK_INVENTORY_FULL.equals(rejected.getMessage())) {
         PendingLootEntry current = findById(dao, characterId, pendingId);
         return new ClaimOutcome(false, "INVENTORY_FULL", current);
       }
       throw rejected;
+    }
+    if (outcome != null && outcome.claimed() && outcome.entry() != null && walletSyncCallback != null) {
+      notifyWalletSynced(walletSyncCallback, characterId, outcome.entry());
+    }
+    return outcome;
+  }
+
+  private static void notifyWalletSynced(
+      WalletSyncCallback callback, int characterId, PendingLootEntry entry) {
+    try {
+      callback.onWalletCredited(characterId, entry.goldReward(), entry.diaReward(), entry);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[l008] WalletSyncCallback failed after pending loot claim char={} pendingId={}",
+          characterId,
+          entry.pendingId(),
+          failure);
     }
   }
 
@@ -183,7 +227,7 @@ public final class L008PendingLootVault {
     if (!markClaimedIfPending(conn, pendingId, characterId, nowMs)) {
       return new ClaimOutcome(false, "ALREADY_CLAIMED", findById(conn, characterId, pendingId));
     }
-    deliverRewardOrRollback(conn, characterId, entry);
+    deliverRewardOrRollback(conn, characterId, entry, nowMs);
     return new ClaimOutcome(true, "CLAIMED", findById(conn, characterId, pendingId));
   }
 
@@ -213,7 +257,7 @@ public final class L008PendingLootVault {
   }
 
   private static void deliverRewardOrRollback(
-      Connection conn, int characterId, PendingLootEntry entry) throws SQLException {
+      Connection conn, int characterId, PendingLootEntry entry, long nowMs) throws SQLException {
     if (!entry.itemId().isEmpty() && entry.itemQty() > 0) {
       try {
         RewardInventory.give(conn, characterId, entry.itemId(), entry.itemQty());
@@ -228,6 +272,16 @@ public final class L008PendingLootVault {
       }
     }
     creditWalletIfPresent(conn, characterId, entry.goldReward(), entry.diaReward());
+    L008RaidLockoutBridge.insertLootLogIfPresent(
+        conn,
+        entry.raidSerial(),
+        entry.regionId(),
+        entry.weekKey(),
+        characterId,
+        entry.goldReward(),
+        entry.diaReward(),
+        entry.itemId(),
+        nowMs);
   }
 
   static void creditWalletIfPresent(Connection conn, int characterId, long gold, long dia)
