@@ -152,6 +152,43 @@ public final class WaterPhysicsBoundaryRegressionTest {
     check(Double.isFinite(zeroDepthEnergy) && zeroDepthEnergy >= 0.0, "energy zero depth valid");
   }
 
+  private static void fluidEffectAndAttenuateValidation() {
+    Vec plunge = new Vec(0.0, -4.0, 0.0);
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(plunge, Double.NaN), "fluid input", "effect NaN depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(plunge, Double.POSITIVE_INFINITY),
+        "fluid input",
+        "effect +Infinity depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(plunge, Double.NEGATIVE_INFINITY),
+        "fluid input",
+        "effect -Infinity depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(plunge, -1.0), "fluid input", "effect negative depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(null, 0.5), "fluid input", "effect null velocity");
+    expectIllegalArgument(
+        () -> FluidDragModel.attenuate(null, 0.5, 1.0, 0.1),
+        "fluid input",
+        "attenuate null velocity");
+
+    check(
+        "water_impact_heavy".equals(FluidDragModel.effect(plunge, 0.0)),
+        "effect plunge at zero depth stays heavy impact");
+    check(
+        "water_impact_heavy".equals(FluidDragModel.effect(plunge, 0.5)),
+        "effect plunge in water stays heavy impact");
+    check(
+        "water_step_walk".equals(FluidDragModel.effect(new Vec(1.0, 0.0, 0.0), 0.5)),
+        "effect slow wading stays walk");
+    check(
+        "water_step_sprint".equals(FluidDragModel.effect(new Vec(4.0, 0.0, 0.0), 0.5)),
+        "effect fast wading stays sprint");
+    Vec damped = FluidDragModel.attenuate(new Vec(4.0, -2.0, 0.0), 0.5, 1.0, 0.1);
+    check(damped.x() > 0.0 && damped.x() < 4.0, "attenuate valid velocity damps horizontal speed");
+  }
+
   private static void zoneDepthValidation() {
     expectIllegalArgument(
         () -> rectZone("bad", -5.0), "invalid navigation zone", "zone rejects negative depth");
@@ -290,6 +327,7 @@ public final class WaterPhysicsBoundaryRegressionTest {
     monotonicTimestampWraparound();
     extremeDisplacementAtOneNanosecond();
     fluidEnergyValidation();
+    fluidEffectAndAttenuateValidation();
     zoneDepthValidation();
     deepJsonNestingValidation();
     degenerateGridSpacingValidation();
