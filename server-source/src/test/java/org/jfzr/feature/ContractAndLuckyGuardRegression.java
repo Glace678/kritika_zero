@@ -34,6 +34,7 @@ public final class ContractAndLuckyGuardRegression {
       testLuckyExpiryGateAndReadonlyRank(db);
       testLuckyDrawLimitsAndOverflow(db);
       testLuckyAffixFixAndReroll(db);
+      testUnregisteredRewardRollbackAndRerollGold(db);
       testServantGates(db);
       testSchemaCheckConstraints(db);
       System.out.println("ContractAndLuckyGuardRegression PASS: lucky_expiry=OK draw_limits=OK"
@@ -51,10 +52,33 @@ public final class ContractAndLuckyGuardRegression {
           + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60, gold INTEGER NOT NULL DEFAULT 10000)");
       st.execute("CREATE TABLE IF NOT EXISTS character_inventory ("
           + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
-          + " tab INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0,"
-          + " equipped INTEGER NOT NULL DEFAULT 0, item_serial INTEGER NOT NULL DEFAULT 0,"
+          + " slot_key INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0,"
+          + " slot_index INTEGER NOT NULL DEFAULT 0, equipped INTEGER NOT NULL DEFAULT 0,"
+          + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
           + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+          + " grade TEXT DEFAULT 'HIGH', durability REAL NOT NULL DEFAULT 0,"
           + " stack_count INTEGER NOT NULL DEFAULT 1, option_choice TEXT NOT NULL DEFAULT '')");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion ("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo ("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES (1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map (code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES ('CONSUME_TAB', 1, 'ROLE'), ('MATERIAL_TAB', 3, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+      String[] catalogItems = {
+        ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID,
+        ContractAndLuckyService.DEFAULT_LANTERN_TOKEN_ID,
+        ContractAndLuckyService.DEFAULT_FIX_AFFIX_TOKEN_ID,
+        ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID,
+        ContractAndLuckyService.DEFAULT_DRAW_REWARD_ITEM_ID,
+        ContractAndLuckyService.DEFAULT_LANTERN_REWARD_ITEM_ID
+      };
+      for (int i = 0; i < catalogItems.length; i++) {
+        st.execute("INSERT INTO ItemInfo VALUES (" + (9001 + i) + ",'" + catalogItems[i]
+            + "','CONSUME_TAB',99,0,'HIGH',0.0)");
+      }
       st.execute("INSERT INTO account(id,login,banned) VALUES (1,'alice',0),(2,'bob',0)");
       st.execute("INSERT INTO game_character(id,account_id,name) VALUES"
           + " (101,1,'HeroA'),(102,2,'HeroB'),(103,1,'HeroC'),(104,1,'HeroD'),(105,1,'HeroE')");
@@ -199,6 +223,52 @@ public final class ContractAndLuckyGuardRegression {
     require(reroll.accepted(), "reroll unlocked affix slots succeeds");
     int rerolledSeed = (Integer) reroll.fields().get("AffixSeed");
     require(rerolledSeed == lockedSeed, "locked slot 0 preserved across reroll");
+  }
+
+  private static void testUnregisteredRewardRollbackAndRerollGold(Database db) throws SQLException {
+    long now = 1_700_001_000L;
+    long charAffix = 105L;
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO e2_lucky_config VALUES('REROLL_AFFIX','"
+          + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "',1,'Missing_Lucky_Item',1,500)");
+    }
+    int tokensBefore = readSingleInt(db,
+        "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id='"
+            + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "'", charAffix);
+    int goldBefore = readSingleInt(db, "SELECT gold FROM game_character WHERE id=?", charAffix);
+    int rerollsBefore = readSingleInt(db, "SELECT reroll_count FROM e2_lucky_state WHERE character_id=?", charAffix);
+
+    var rejected = ContractAndLuckyService.handleLuckyOp(db, charAffix,
+        ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, 0, now);
+    require(!rejected.accepted() && "unregistered_reward_item".equals(rejected.reason()),
+        "unregistered reward item must fail-closed");
+    require(readSingleInt(db,
+        "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE character_id=? AND item_id='"
+            + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "'", charAffix) == tokensBefore,
+        "unregistered reward rollback preserves reroll tokens");
+    require(readSingleInt(db, "SELECT gold FROM game_character WHERE id=?", charAffix) == goldBefore,
+        "unregistered reward rollback preserves gold");
+    require(readSingleInt(db, "SELECT reroll_count FROM e2_lucky_state WHERE character_id=?", charAffix)
+        == rerollsBefore, "unregistered reward rollback preserves reroll_count");
+    require(readSingleInt(db,
+        "SELECT COUNT(*) FROM e2_lucky_reward_ledger WHERE character_id=? AND grant_mode='LEDGER_ONLY'",
+        charAffix) == 0, "unregistered reward writes zero LEDGER_ONLY rows");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE e2_lucky_config SET reward_item_id='', reward_qty=0, reward_gold=500"
+          + " WHERE config_key='REROLL_AFFIX'");
+    }
+    var goldReroll = ContractAndLuckyService.handleLuckyOp(db, charAffix,
+        ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, 0, now + 1);
+    require(goldReroll.accepted(), "pure gold reroll reward succeeds");
+    require(readSingleInt(db, "SELECT gold FROM game_character WHERE id=?", charAffix) == goldBefore + 500,
+        "reroll reward_gold credited");
+    require(Boolean.TRUE.equals(goldReroll.fields().get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "reroll reward_gold marks STOCK_GOLD_SYNC_KEY");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM e2_lucky_config WHERE config_key='REROLL_AFFIX'");
+    }
   }
 
   private static void testServantGates(Database db) throws SQLException {

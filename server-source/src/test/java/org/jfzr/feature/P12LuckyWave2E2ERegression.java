@@ -480,6 +480,25 @@ public final class P12LuckyWave2E2ERegression {
       exec(rdb, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
           + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
           + " delete_at TEXT, updated_at TEXT)");
+      exec(rdb, "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, scope TEXT,"
+          + " code TEXT UNIQUE, name_cn TEXT, evidence TEXT)");
+      exec(rdb, "INSERT INTO inventory_tab_map VALUES(1, 'CHAR', 'CONSUME_TAB', '消耗品', 'test')");
+      exec(rdb, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL,"
+          + " InventoryTab TEXT NOT NULL, MaxStackCount INTEGER NOT NULL DEFAULT 99,"
+          + " MaxPossessionLimit INTEGER NOT NULL DEFAULT 0, Grade TEXT NOT NULL DEFAULT 'RARE',"
+          + " EquipInfo_MaxDurability REAL NOT NULL DEFAULT 0)");
+      exec(rdb, "INSERT INTO ItemInfo VALUES"
+          + "(9001, 'Lucky_Draw_Coin', 'CONSUME_TAB', 99, 0, 'NORMAL', 0),"
+          + "(9002, 'Lucky_Draw_Rare_Stone', 'CONSUME_TAB', 99, 0, 'RARE', 0),"
+          + "(9003, 'Lucky_Draw_Jackpot_Box', 'CONSUME_TAB', 99, 0, 'EPIC', 0)");
+      exec(rdb, "CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+          + " item_serial INTEGER NOT NULL, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+          + " grade TEXT NOT NULL DEFAULT 'RARE', durability REAL NOT NULL DEFAULT 0,"
+          + " stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0,"
+          + " tab INTEGER NOT NULL DEFAULT 1, option_choice TEXT)");
       exec(rdb, "INSERT INTO game_character VALUES(301, 1, 'PoorHero', 0, 0, NULL, 'now'),"
           + "(302, 2, 'DailyHero', 10000, 0, NULL, 'now')");
       exec(rdb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"

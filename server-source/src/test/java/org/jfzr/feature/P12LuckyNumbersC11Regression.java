@@ -58,6 +58,8 @@ public final class P12LuckyNumbersC11Regression {
       verifyAffixLockAndReroll(db, now);
       verifyMultiCharacterRanks(db, now);
       verifyCustomConfigAndInventoryFullRollback(db, now);
+      verifyUnregisteredRewardFailClosedRollback(db, now);
+      verifyRerollGoldRewardAndSync(db, now);
       verifyEventExpiredBlocking(db, now);
       verifyUnsupportedAndPacketDispatch(db, now);
       verifyWindowDeactivationGuard(db, dao, now);
@@ -319,6 +321,126 @@ public final class P12LuckyNumbersC11Regression {
     }
   }
 
+  private static void verifyUnregisteredRewardFailClosedRollback(Database db, long now) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO inventory_tab_map VALUES ('PENDING', 99, 'ROLE')");
+      st.execute("INSERT INTO ItemInfo VALUES (9199,'Pending_Lucky_Item','PENDING',99,0,'RARE',0.0)");
+      st.execute("INSERT OR REPLACE INTO e2_lucky_config VALUES('DRAW','"
+          + ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID + "',1,'Missing_Lucky_Item',1,500)");
+    }
+    assertDrawUnregisteredRejected(db, 102L, now + 37, "missing DRAW item");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE e2_lucky_config SET reward_item_id='Pending_Lucky_Item' WHERE config_key='DRAW'");
+    }
+    assertDrawUnregisteredRejected(db, 102L, now + 38, "PENDING DRAW item");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM e2_lucky_config WHERE config_key='DRAW'");
+      st.execute("INSERT OR REPLACE INTO e2_lucky_config VALUES('REROLL_AFFIX','"
+          + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "',1,'Missing_Lucky_Item',1,500)");
+    }
+    assertRerollUnregisteredRejected(db, 102L, now + 39, "missing REROLL_AFFIX item");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE e2_lucky_config SET reward_item_id='Pending_Lucky_Item' WHERE config_key='REROLL_AFFIX'");
+    }
+    assertRerollUnregisteredRejected(db, 102L, now + 40, "PENDING REROLL_AFFIX item");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM e2_lucky_config WHERE config_key='REROLL_AFFIX'");
+    }
+  }
+
+  private static void assertDrawUnregisteredRejected(Database db, long charId, long now, String label)
+      throws Exception {
+    long tokensBefore = countItem(db, charId, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID);
+    long goldBefore = readGold(db, charId);
+    long scoreBefore = readLong(db, "SELECT score FROM e2_lucky_state WHERE character_id=?", charId);
+    long drawsBefore = readLong(db, "SELECT draw_count FROM e2_lucky_state WHERE character_id=?", charId);
+    long quotaBefore = readQuotaUsed(db, charId, "lucky_numbers:draw");
+
+    ActionResult rejected = ContractAndLuckyService.handleLuckyOp(
+        db, charId, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now);
+    check(!rejected.accepted() && "unregistered_reward_item".equals(rejected.reason()),
+        label + " rejected with unregistered_reward_item");
+    check(Integer.valueOf(1).equals(rejected.fields().get("Result")), label + " Result=1");
+    check(countItem(db, charId, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID) == tokensBefore,
+        label + " rolls back draw tokens");
+    check(readGold(db, charId) == goldBefore, label + " rolls back gold");
+    check(readLong(db, "SELECT score FROM e2_lucky_state WHERE character_id=?", charId) == scoreBefore,
+        label + " rolls back score");
+    check(readLong(db, "SELECT draw_count FROM e2_lucky_state WHERE character_id=?", charId) == drawsBefore,
+        label + " rolls back draw_count");
+    check(readQuotaUsed(db, charId, "lucky_numbers:draw") == quotaBefore,
+        label + " rolls back daily draw quota");
+    check(readLong(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger WHERE grant_mode='LEDGER_ONLY'") == 0L,
+        label + " writes zero LEDGER_ONLY rows");
+  }
+
+  private static void assertRerollUnregisteredRejected(Database db, long charId, long now, String label)
+      throws Exception {
+    long tokensBefore = countItem(db, charId, ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID);
+    long goldBefore = readGold(db, charId);
+    long scoreBefore = readLong(db, "SELECT score FROM e2_lucky_state WHERE character_id=?", charId);
+    long rerollsBefore = readLong(db, "SELECT reroll_count FROM e2_lucky_state WHERE character_id=?", charId);
+    long quotaBefore = readQuotaUsed(db, charId, "lucky_numbers:reroll");
+
+    ActionResult rejected = ContractAndLuckyService.handleLuckyOp(
+        db, charId, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, 1, now);
+    check(!rejected.accepted() && "unregistered_reward_item".equals(rejected.reason()),
+        label + " rejected with unregistered_reward_item");
+    check(Integer.valueOf(1).equals(rejected.fields().get("Result")), label + " Result=1");
+    check(countItem(db, charId, ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID) == tokensBefore,
+        label + " rolls back reroll tokens");
+    check(readGold(db, charId) == goldBefore, label + " rolls back gold");
+    check(readLong(db, "SELECT score FROM e2_lucky_state WHERE character_id=?", charId) == scoreBefore,
+        label + " preserves score");
+    check(readLong(db, "SELECT reroll_count FROM e2_lucky_state WHERE character_id=?", charId) == rerollsBefore,
+        label + " rolls back reroll_count");
+    check(readQuotaUsed(db, charId, "lucky_numbers:reroll") == quotaBefore,
+        label + " rolls back daily reroll quota");
+    check(readLong(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger WHERE grant_mode='LEDGER_ONLY'") == 0L,
+        label + " writes zero LEDGER_ONLY rows");
+  }
+
+  private static void verifyRerollGoldRewardAndSync(Database db, long now) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO e2_lucky_config VALUES('REROLL_AFFIX','"
+          + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "',1,'',0,500)");
+    }
+    long goldBefore = readGold(db, 102L);
+    long tokensBefore = countItem(db, 102L, ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID);
+    ActionResult pureGoldReroll = ContractAndLuckyService.handleLuckyOp(
+        db, 102L, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, 1, now + 41);
+    check(pureGoldReroll.accepted(), "pure gold REROLL_AFFIX accepted");
+    check(countItem(db, 102L, ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID) == tokensBefore - 1L,
+        "pure gold REROLL_AFFIX deducts 1 token");
+    check(readGold(db, 102L) == goldBefore + 500L, "pure gold REROLL_AFFIX credits exact 500 gold");
+    check(Boolean.TRUE.equals(pureGoldReroll.fields().get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "pure gold REROLL_AFFIX sets STOCK_GOLD_SYNC_KEY=true");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE e2_lucky_config SET reward_item_id='"
+          + ContractAndLuckyService.DEFAULT_DRAW_REWARD_ITEM_ID
+          + "', reward_qty=1, reward_gold=500 WHERE config_key='REROLL_AFFIX'");
+    }
+    long goldBeforeCombo = readGold(db, 102L);
+    long boxBefore = countItem(db, 102L, ContractAndLuckyService.DEFAULT_DRAW_REWARD_ITEM_ID);
+    ActionResult comboReroll = ContractAndLuckyService.handleLuckyOp(
+        db, 102L, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, 1, now + 42);
+    check(comboReroll.accepted(), "item+gold REROLL_AFFIX accepted");
+    check(readGold(db, 102L) == goldBeforeCombo + 500L, "item+gold REROLL_AFFIX credits exact 500 gold");
+    check(countItem(db, 102L, ContractAndLuckyService.DEFAULT_DRAW_REWARD_ITEM_ID) == boxBefore + 1L,
+        "item+gold REROLL_AFFIX grants reward item");
+    check(Boolean.TRUE.equals(comboReroll.fields().get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "item+gold REROLL_AFFIX sets STOCK_GOLD_SYNC_KEY=true");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM e2_lucky_config WHERE config_key='REROLL_AFFIX'");
+    }
+  }
+
   private static void verifyWindowDeactivationGuard(Database db, P12WaveStateDao dao, long now)
       throws Exception {
     P12EventConfigStore.configureWindow(
@@ -403,5 +525,22 @@ public final class P12LuckyNumbersC11Regression {
         return rs.next() ? rs.getInt(1) : -1;
       }
     }
+  }
+
+  private static long readLong(Database db, String sql, Object... args) throws Exception {
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long readQuotaUsed(Database db, long charId, String quotaKey) throws Exception {
+    return readLong(db,
+        "SELECT COALESCE(SUM(play_count),0) FROM p12_event_daily_participation WHERE character_id=? AND event_key=?",
+        charId, quotaKey);
   }
 }
