@@ -32,15 +32,52 @@ final class TradeEscrowStore {
   }
 
   static void requireNoActiveTrade(Connection conn, long charId) throws SQLException {
+    requireNoActiveTrade(conn, charId, null);
+  }
+
+  static void requireNoActiveTrade(Connection conn, long charId, String excludeTradeId)
+      throws SQLException {
+    if (hasActiveParticipantTrade(conn, charId, excludeTradeId)
+        || hasActivePendingTargetTrade(conn, charId, excludeTradeId)) {
+      throw new IllegalArgumentException("Character already in active trade: " + charId);
+    }
+  }
+
+  private static boolean hasActiveParticipantTrade(
+      Connection conn, long charId, String excludeTradeId) throws SQLException {
     String sql = "SELECT 1 FROM trade_sessions WHERE (initiator_id=? OR partner_id=?) "
-        + "AND status IN ('PENDING','OPEN','FIRST_CONFIRMED') LIMIT 1";
+        + "AND status IN ('PENDING','OPEN','FIRST_CONFIRMED')"
+        + (excludeTradeId != null ? " AND trade_id<>?" : "")
+        + " LIMIT 1";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setLong(1, charId);
       stmt.setLong(2, charId);
+      if (excludeTradeId != null) {
+        stmt.setString(3, excludeTradeId);
+      }
       try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          throw new IllegalArgumentException("Character already in active trade: " + charId);
-        }
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean hasActivePendingTargetTrade(
+      Connection conn, long charId, String excludeTradeId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "game_character")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM trade_sessions t "
+        + "JOIN game_character c ON c.id=? AND c.delete_at IS NULL "
+        + "WHERE t.status='PENDING' AND TRIM(t.target_name)=TRIM(c.name)"
+        + (excludeTradeId != null ? " AND t.trade_id<>?" : "")
+        + " LIMIT 1";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, charId);
+      if (excludeTradeId != null) {
+        stmt.setString(2, excludeTradeId);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
       }
     }
   }
