@@ -32,6 +32,7 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.CashCatalogQueries.CatalogProductRow;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
+import org.jfzr.feature.P12EntitlementCatalogGuard.CouponProductOffer;
 import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
 
 final class P12EntitlementTransactions {
@@ -2723,6 +2724,15 @@ final class P12EntitlementTransactions {
 
   static boolean useDiscountCouponAtomic(
       P12WaveStateDao stateDao, int characterId, long couponId, long targetOidProduct) {
+    return useDiscountCouponAtomic(stateDao, characterId, couponId, targetOidProduct, null);
+  }
+
+  static boolean useDiscountCouponAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      long couponId,
+      long targetOidProduct,
+      String expectedAccount) {
     if (stateDao == null
         || characterId <= 0
         || couponId <= 0L
@@ -2736,7 +2746,8 @@ final class P12EntitlementTransactions {
       return stateDao.runAtomic(
           true,
           connection ->
-              useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
+              useDiscountCouponInTx(
+                  connection, characterId, couponId, targetOidProduct, now, expectedAccount));
     } catch (BusinessRejectionException rejected) {
       return false;
     }
@@ -2763,7 +2774,12 @@ final class P12EntitlementTransactions {
   }
 
   private static boolean useDiscountCouponInTx(
-      Connection connection, int characterId, long couponId, long targetOidProduct, long now)
+      Connection connection,
+      int characterId,
+      long couponId,
+      long targetOidProduct,
+      long now,
+      String expectedAccount)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "account")
         || !TradeModels.tableExists(connection, "game_character")
@@ -2788,20 +2804,40 @@ final class P12EntitlementTransactions {
       throw new BusinessRejectionException("Discount coupon requires target product");
     }
     BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
-    FeatureDb.Product product =
-        CashCatalogQueries.queryProductDetail(
-            connection, buyer.accountId(), buyer.classId(), effectiveOid);
-    if (product == null || product.isCashUsable() == 0) {
+    verifySessionAccountOwnershipInTx(connection, buyer.accountId(), expectedAccount);
+    CouponProductOffer couponOffer =
+        P12EntitlementCatalogGuard.lookupCouponProductOffer(connection, effectiveOid);
+    if (couponOffer == null || couponOffer.onShelf() != 1 || couponOffer.isCashUsable() != 1) {
       throw new BusinessRejectionException("Discount coupon target product unavailable");
     }
-    long catalogPrice =
-        CashShopCatalogPolicy.resolveEffectivePrice(product.price(), product.discountPrice());
+    CatalogOffer offer = couponOffer.offer();
+    long catalogPrice = offer.base().price();
     if (catalogPrice <= 0L) {
       throw new BusinessRejectionException("Invalid discount coupon target price");
     }
+    if ("MEMBERSHIP".equalsIgnoreCase(offer.category())
+        || couponOffer.productType() != 1
+        || couponOffer.itemCount() < 1) {
+      throw new BusinessRejectionException("Discount coupon target product not deliverable to storage");
+    }
+    P12EntitlementCatalogGuard.validateOfferConstraints(
+        connection,
+        buyer,
+        characterId,
+        P12EconomyService.OP_CASHSHOP_USE_COUPON,
+        offer.base().productId(),
+        offer);
+    P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long discountedPrice = Math.max(1L, (catalogPrice * (100L - coupon.discountRate())) / 100L);
     settleAndDeliverDiscountCouponInTx(
-        connection, buyer.accountId(), characterId, couponId, effectiveOid, product, discountedPrice, now);
+        connection,
+        buyer.accountId(),
+        characterId,
+        couponId,
+        effectiveOid,
+        couponOffer,
+        discountedPrice,
+        now);
     return true;
   }
 
@@ -2811,11 +2847,12 @@ final class P12EntitlementTransactions {
       int characterId,
       long couponId,
       long effectiveOid,
-      FeatureDb.Product product,
+      CouponProductOffer couponOffer,
       long discountedPrice,
       long now)
       throws SQLException {
-    EntitlementOffer debitOffer = new EntitlementOffer(product.productId(), discountedPrice, true);
+    String productId = couponOffer.offer().base().productId();
+    EntitlementOffer debitOffer = new EntitlementOffer(productId, discountedPrice, true);
     long balanceAfter = deductCurrency(connection, accountId, characterId, debitOffer);
     recordGoldLedgerInTx(
         connection,
@@ -2826,20 +2863,20 @@ final class P12EntitlementTransactions {
         balanceAfter);
     markCouponUsedInTx(connection, characterId, couponId, effectiveOid, now);
     String rewardItemId =
-        product.itemId() != null && !product.itemId().isBlank()
-            ? product.itemId()
-            : product.productId();
-    long fallbackItemRowId = product.itemRowId() > 0L ? product.itemRowId() : effectiveOid;
+        couponOffer.itemId() != null && !couponOffer.itemId().isBlank()
+            ? couponOffer.itemId()
+            : productId;
+    long fallbackItemRowId = couponOffer.itemRowId() > 0L ? couponOffer.itemRowId() : effectiveOid;
     CashShopStore.grantStorageRewardInTx(
         connection,
         characterId,
         fallbackItemRowId,
         rewardItemId,
-        product.productId(),
-        Math.max(1, product.itemCount()));
+        productId,
+        Math.max(1, couponOffer.itemCount()));
     long purchaseLogId =
         logCashPurchaseInTx(
-            connection, accountId, characterId, product.productId(), discountedPrice, balanceAfter);
+            connection, accountId, characterId, productId, discountedPrice, balanceAfter);
     if (purchaseLogId > 0L && discountedPrice > 0L) {
       recordPointRebateInTx(
           connection, purchaseLogId, accountId, characterId, effectiveOid, discountedPrice, now);

@@ -583,7 +583,7 @@ final class P12CashShop {
       }
       boolean consumed =
           P12EntitlementTransactions.useDiscountCouponAtomic(
-              stateDao, characterId, couponId, targetOid);
+              stateDao, characterId, couponId, targetOid, expectedAccount);
       overrides.put("Result", consumed ? 0 : 1);
       return true;
     }

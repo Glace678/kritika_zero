@@ -131,6 +131,15 @@ final class P12EntitlementCatalogGuard {
     }
   }
 
+  record CouponProductOffer(
+      CatalogOffer offer,
+      long itemRowId,
+      String itemId,
+      int itemCount,
+      int productType,
+      int onShelf,
+      int isCashUsable) {}
+
   private record DirectLookupResult(boolean rowFound, CatalogOffer offer) {}
 
   static boolean isDirectPurchaseRequest(int opcode, long oidProduct) {
@@ -677,6 +686,81 @@ final class P12EntitlementCatalogGuard {
         cols.contains("sold_count"), cols.contains("limit_product_count"), true, stockOid);
   }
 
+  static CouponProductOffer lookupCouponProductOffer(Connection connection, long oidProduct)
+      throws SQLException {
+    if (oidProduct <= 0L || !TradeModels.tableExists(connection, "cash_product")) {
+      return null;
+    }
+    Set<String> cols = loadColumns(connection, "cash_product");
+    if (!cols.contains("oid_product") || !cols.contains("product_id")) {
+      return null;
+    }
+    String sql =
+        "SELECT product_id, "
+            + colOrDefault(cols, "price_point", "0") + ", "
+            + colOrDefault(cols, "discount_price", "0") + ", "
+            + colOrDefault(cols, "is_cash_usable", "0") + ", "
+            + colOrDefault(cols, "on_shelf", "0") + ", "
+            + colOrDefault(cols, "category", "''") + ", "
+            + colOrDefault(cols, "usable_class", "0") + ", "
+            + colOrDefault(cols, "min_level", "0") + ", "
+            + colOrDefault(cols, "max_level", "0") + ", "
+            + colOrDefault(cols, "is_buyable_vip", "0") + ", "
+            + colOrDefault(cols, "sale_period_start", "''") + ", "
+            + colOrDefault(cols, "sale_period_end", "''") + ", "
+            + colOrDefault(cols, "limit_week", "''") + ", "
+            + colOrDefault(cols, "limit_time", "''") + ", "
+            + colOrDefault(cols, "purchase_limit", "0") + ", "
+            + colOrDefault(cols, "account_max_quantity", "0") + ", "
+            + colOrDefault(cols, "purchase_interval", "0") + ", "
+            + colOrDefault(cols, "limit_product_count", "0") + ", "
+            + colOrDefault(cols, "item_row_id", "0") + ", "
+            + colOrDefault(cols, "item_id", "''") + ", "
+            + colOrDefault(cols, "item_count", "1") + ", "
+            + colOrDefault(cols, "product_type", "1")
+            + " FROM cash_product WHERE oid_product = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, oidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next() ? parseCouponProductOffer(rows, cols, oidProduct) : null;
+      }
+    }
+  }
+
+  private static CouponProductOffer parseCouponProductOffer(
+      ResultSet rows, Set<String> cols, long oidProduct) throws SQLException {
+    String productId = rows.getString(1);
+    if (productId == null || productId.isBlank()) {
+      return null;
+    }
+    long effectivePrice = CashShopCatalogPolicy.resolveEffectivePrice(rows.getLong(2), rows.getLong(3));
+    int isCashUsable = rows.getInt(4);
+    int onShelf = rows.getInt(5);
+    CatalogOffer offer =
+        new CatalogOffer(
+            new EntitlementOffer(productId, effectivePrice, isCashUsable == 1),
+            rows.getString(6),
+            rows.getInt(7),
+            rows.getInt(8),
+            rows.getInt(9),
+            rows.getInt(10),
+            rows.getString(11),
+            rows.getString(12),
+            0L,
+            rows.getString(13),
+            rows.getString(14),
+            rows.getInt(15),
+            rows.getInt(16),
+            rows.getInt(17),
+            rows.getInt(18),
+            cols.contains("sold_count"),
+            cols.contains("limit_product_count"),
+            false,
+            oidProduct);
+    return new CouponProductOffer(
+        offer, rows.getLong(19), rows.getString(20), rows.getInt(21), rows.getInt(22), onShelf, isCashUsable);
+  }
+
   private static CatalogOffer lookupCashProductOffer(
       Connection connection, int opcode, long oidProduct) throws SQLException {
     Set<String> cols = loadColumns(connection, "cash_product");
@@ -793,8 +877,14 @@ final class P12EntitlementCatalogGuard {
       Connection connection, long accountId, int characterId,
       int opcode, String entitlementKey, CatalogOffer offer) throws SQLException {
     int charLimit = defaultCharLimitForOpcode(opcode, offer.purchaseLimit());
+    if (charLimit < 0 || offer.accountMaxQuantity() < 0) {
+      throw new BusinessRejectionException("Invalid purchase limit");
+    }
     boolean hasLog = TradeModels.tableExists(connection, "cash_purchase_log");
     if (charLimit > 0) {
+      if (!hasLog && opcode == P12EconomyService.OP_CASHSHOP_USE_COUPON) {
+        throw new BusinessRejectionException("Purchase log unavailable for character limit");
+      }
       int bought = hasLog
           ? readIntByOwnerAndKey(connection,
               "SELECT COUNT(*) FROM cash_purchase_log WHERE character_id = ? AND product_id = ? AND result = 'OK'",
