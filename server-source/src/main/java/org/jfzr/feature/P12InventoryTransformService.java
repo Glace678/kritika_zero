@@ -434,6 +434,12 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_CHANGE_EQUIP_NAME) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("Serial", 0);
+        overrides.put("GivenName", "");
+        return true;
+      }
       P12TownConvenienceService.handleChangeEquipGivenName(
           stateDao, characterId, clientSession, packet, overrides);
       return true;

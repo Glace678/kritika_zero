@@ -171,6 +171,9 @@ public final class InventoryActionDao {
 
   private static void updateDiscardedStack(Connection connection, int remaining, long rowId,
       long characterId, int tab) throws SQLException {
+    if (remaining == 0) {
+      deleteItemAuxRowsInTx(connection, characterId, rowId);
+    }
     String sql = remaining == 0
         ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0"
         : "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=? AND tab=? AND equipped=0";
@@ -230,6 +233,40 @@ public final class InventoryActionDao {
         rowId);
     deleteAuxRowByKey(
         connection, "p3_dye", "DELETE FROM p3_dye WHERE instance = ?", rowId);
+    deleteEquipGivenNameRow(connection, characterId, rowId);
+  }
+
+  private static void deleteEquipGivenNameRow(
+      Connection connection, long characterId, long rowId) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
+        || !TradeModels.tableExists(connection, "character_inventory")
+        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
+      return;
+    }
+    boolean hasSerialHi =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+    String selectSql =
+        "SELECT item_serial, "
+            + (hasSerialHi ? "COALESCE(item_serial_hi, 0)" : "0")
+            + " FROM character_inventory WHERE id = ? AND character_id = ? LIMIT 1";
+    long fullSerial;
+    try (PreparedStatement query = connection.prepareStatement(selectSql)) {
+      query.setLong(1, rowId);
+      query.setLong(2, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return;
+        }
+        fullSerial = (rows.getLong(1) & 0xFFFFFFFFL) | (rows.getLong(2) << 32);
+      }
+    }
+    String deleteSql =
+        "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND item_serial = ?";
+    try (PreparedStatement clean = connection.prepareStatement(deleteSql)) {
+      clean.setLong(1, characterId);
+      clean.setLong(2, fullSerial);
+      clean.executeUpdate();
+    }
   }
 
   private static void deleteAuxRowByKey(
@@ -417,6 +454,31 @@ public final class InventoryActionDao {
         execUpdate(connection, spec[1], characterId, rowId);
       }
     }
+    deleteEquipGivenNameRow(connection, characterId, rowId);
+    cleanupOrphanEquipGivenNamesInTx(connection, characterId);
+  }
+
+  private static void cleanupOrphanEquipGivenNamesInTx(Connection connection, int characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_equipment_given_name")
+        || !TradeModels.tableExists(connection, "character_inventory")
+        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
+      return;
+    }
+    boolean hasSerialHi =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+    String serialExpr =
+        hasSerialHi
+            ? "((v.item_serial & 4294967295) | (COALESCE(v.item_serial_hi, 0) << 32))"
+            : "(v.item_serial & 4294967295)";
+    String sql =
+        "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND NOT EXISTS ("
+            + "SELECT 1 FROM character_inventory v "
+            + "WHERE v.character_id = p12_equipment_given_name.character_id "
+            + "AND "
+            + serialExpr
+            + " = p12_equipment_given_name.item_serial)";
+    execUpdate(connection, sql, characterId);
   }
 
   public static CashOptionTarget applyCashOptionStatusInTx(
