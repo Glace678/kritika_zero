@@ -428,6 +428,114 @@ public final class Loop15EquipmentAuthorityRegression {
     System.out.println("PASS: minimal schema graceful degradation");
   }
 
+  private static void verifyP3WornTimedExpiry(Path tempDir, Path resourceRoot) throws Exception {
+    Path dbPath = tempDir.resolve("p3-worn-expiry.db");
+    try (Database db = openSoloDb(dbPath)) {
+      seedFullSchema(db);
+      attachDummyCatalog(db);
+
+      EquipmentDao eqDao = new EquipmentDao(db, resourceRoot.toString());
+      PlayerStatusCalculator calc = new PlayerStatusCalculator(db, resourceRoot.toString());
+      EquipmentSnapshot emptySnap = eqDao.snapshot(1L);
+      double baseCrit = calc.calculate("DEFAULT", 30, emptySnap)
+          .values().getOrDefault("CriticalRating", 0.0);
+
+      String soon = SQLITE_UTC.format(Instant.now().plusSeconds(2));
+      exec(
+          db,
+          "INSERT INTO ItemInfo(row_id,Id,src_file,EquipInfo_Status_key,EquipInfo_Status_value,"
+              + "EquipInfo_BaseStatusId,EquipInfo_MaxDurability,EquipInfo_EquipCategory,"
+              + "EquipInfo_LimitLevel) VALUES"
+              + "(201,'TIMED_AVATAR_HEAD',NULL,'CriticalRating','28.0',NULL,100.0,'HELM','(1,70)')",
+          "INSERT INTO character_inventory VALUES"
+              + "(201,1,4,-1,0,9201,0,'TIMED_AVATAR_HEAD',201,'RARE',100.0,1,1,0,'" + soon + "')",
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible,pet) VALUES(1,1,1,201,1,'')",
+          "UPDATE p3_status_revision SET revision=2 WHERE character_id=1");
+
+      Class<?> projClass = Class.forName("org.jfzr.game.StatusItemProjection");
+      var nextExpiryMethod = projClass.getDeclaredMethod(
+          "nextExpiryEpochMs",
+          Database.class,
+          long.class,
+          org.jfzr.feature.Phase3Gear.Revision.class,
+          List.class);
+      nextExpiryMethod.setAccessible(true);
+      var rev = org.jfzr.feature.Phase3Gear.revision(db, 1L);
+      long nextExpiry = (Long) nextExpiryMethod.invoke(null, db, 1L, rev, List.of());
+      check(nextExpiry < Long.MAX_VALUE,
+          "p3_worn timed avatar must produce nextExpiryEpochMs < Long.MAX_VALUE, got " + nextExpiry);
+
+      double critActive = calc.calculate("DEFAULT", 30, emptySnap)
+          .values().getOrDefault("CriticalRating", 0.0);
+      check(Math.abs((critActive - baseCrit) - 28.0) < 1e-6,
+          "p3_worn active timed avatar should add +28 CriticalRating, got " + (critActive - baseCrit));
+
+      Thread.sleep(2500L);
+
+      // Keep p3_status_revision unchanged; cache must auto-expire and remove expired avatar stats.
+      double critExpired = calc.calculate("DEFAULT", 30, emptySnap)
+          .values().getOrDefault("CriticalRating", 0.0);
+      check(Math.abs(critExpired - baseCrit) < 1e-6,
+          "p3_worn expired timed avatar must contribute 0.0 after cache expiry, got "
+              + (critExpired - baseCrit));
+    }
+    System.out.println("PASS: p3_worn timed avatar expiry invalidates PlayerStatusCalculator cache");
+  }
+
+  private static void verifyContextFingerprintCacheInvalidation(
+      Path tempDir, Path resourceRoot) throws Exception {
+    Path dbPath = tempDir.resolve("context-fingerprint.db");
+    try (Database db = openSoloDb(dbPath)) {
+      seedFullSchema(db);
+      attachDummyCatalog(db);
+      exec(
+          db,
+          "DELETE FROM equipment_slot_map",
+          "INSERT INTO equipment_slot_map VALUES"
+              + "('RING','BASIC',0,8,'EQUIPMENT_TAB',1,NULL),"
+              + "('BELT','BASIC',0,20,'EQUIPMENT_TAB',1,'BELT_UNLOCK')",
+          "INSERT INTO item_detail VALUES"
+              + "(301,'NOVICE_RING',30,'RARE',NULL,NULL),"
+              + "(302,'UNLOCKED_BELT',30,'RARE',NULL,NULL)",
+          "INSERT INTO ItemInfo(row_id,Id,src_file,EquipInfo_Status_key,EquipInfo_Status_value,"
+              + "EquipInfo_BaseStatusId,EquipInfo_MaxDurability,EquipInfo_EquipCategory,"
+              + "EquipInfo_LimitLevel) VALUES"
+              + "(301,'NOVICE_RING',NULL,'CriticalRating','18.0',NULL,100.0,'RING_CAT','(1,30)'),"
+              + "(302,'UNLOCKED_BELT',NULL,'Strength','25.0',NULL,100.0,'BELT_CAT','(1,70)')",
+          "INSERT INTO character_inventory VALUES"
+              + "(301,1,4,-1,0,9301,0,'NOVICE_RING',301,'RARE',100.0,1,1,0,NULL),"
+              + "(302,1,4,-1,0,9302,0,'UNLOCKED_BELT',302,'RARE',100.0,1,1,0,NULL)",
+          "INSERT INTO character_equipment VALUES"
+              + "(1,'RING',301,301,'test'),"
+              + "(1,'BELT',302,302,'test')");
+
+      EquipmentDao eqDao = new EquipmentDao(db, resourceRoot.toString());
+      List<String> slotsBefore = eqDao.snapshot(1L).items().stream()
+          .map(EquipmentSnapshot.Item::slot).toList();
+      check(List.of("RING").equals(slotsBefore),
+          "Context fingerprint before update must return [RING], got " + slotsBefore);
+
+      // Update level past (1,30) and insert BELT_UNLOCK WITHOUT changing p3_status_revision.
+      exec(
+          db,
+          "UPDATE game_character SET level=35 WHERE id=1",
+          "INSERT INTO character_quest_equip_unlock VALUES(1,'BELT_UNLOCK')");
+
+      List<String> slotsAfter = eqDao.snapshot(1L).items().stream()
+          .map(EquipmentSnapshot.Item::slot).toList();
+      check(List.of("BELT").equals(slotsAfter),
+          "Context fingerprint after level/unlock update must return [BELT], got " + slotsAfter);
+
+      // Also verify class_id change invalidates cache without changing p3_status_revision.
+      exec(db, "UPDATE game_character SET class_id=2 WHERE id=1");
+      List<String> slotsClassChanged = eqDao.snapshot(1L).items().stream()
+          .map(EquipmentSnapshot.Item::slot).toList();
+      check(slotsClassChanged.isEmpty(),
+          "Context fingerprint after class_id update must return [], got " + slotsClassChanged);
+    }
+    System.out.println("PASS: EquipmentLoadoutSnapshot context fingerprint cache invalidation");
+  }
+
   private static void deleteRecursively(Path root) throws Exception {
     if (!Files.exists(root)) {
       return;
@@ -450,6 +558,8 @@ public final class Loop15EquipmentAuthorityRegression {
       verifyInv3DuplicateUidAndSerial(tempDir, resourceRoot);
       verifyInv4SlotAndClassAdmission(tempDir, resourceRoot);
       verifyMinimalSchemaDegradation(tempDir, resourceRoot);
+      verifyP3WornTimedExpiry(tempDir, resourceRoot);
+      verifyContextFingerprintCacheInvalidation(tempDir, resourceRoot);
       System.out.println("ALL PASS: Loop15EquipmentAuthorityRegression");
     } finally {
       deleteRecursively(tempDir);

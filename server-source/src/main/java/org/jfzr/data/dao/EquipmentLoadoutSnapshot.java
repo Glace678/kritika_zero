@@ -10,20 +10,27 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.WeakHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.ItemHash;
 
 final class EquipmentLoadoutSnapshot {
   private static final Pattern LEVEL_RANGE = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
   private static final Pattern LEVEL_MIN = Pattern.compile("\\d+");
+  private static final Map<EquipmentDao, Map<Long, String>> CONTEXT_FINGERPRINTS =
+      Collections.synchronizedMap(new WeakHashMap<>());
 
   private record CharacterClassInfo(int level, Set<String> allowedCategories) {}
 
@@ -35,13 +42,17 @@ final class EquipmentLoadoutSnapshot {
           ? null
           : org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId);
       var cached = owner.snapshots.get(snapshotId);
+      var fingerprints = CONTEXT_FINGERPRINTS.computeIfAbsent(owner, ignored -> new HashMap<>());
+      String currentFingerprint = stamp == null ? null : readContextFingerprint(owner.db, snapshotId);
       if (stamp != null
           && cached != null
           && cached.revision() == stamp.sequence()
-          && System.currentTimeMillis() < cached.nextExpireEpochMs()) {
+          && System.currentTimeMillis() < cached.nextExpireEpochMs()
+          && Objects.equals(fingerprints.get(snapshotId), currentFingerprint)) {
         return cached.snapshot();
       }
 
+      String rebuiltFingerprint = null;
       try (Connection connection = owner.db.open()) {
         normalizeIfNeeded(owner, connection, snapshotId);
         // This is a read-only WAL snapshot. No mutation follows setAutoCommit(false).
@@ -55,6 +66,7 @@ final class EquipmentLoadoutSnapshot {
           return emptySnapshot;
         }
 
+        rebuiltFingerprint = stamp == null ? null : readContextFingerprint(connection, snapshotId);
         ArrayList currentEntries = new ArrayList();
         Map lookup = EquipmentSlots.readSlotIndices(connection);
         StringBuilder textBuilder = new StringBuilder().append(snapshotId);
@@ -68,17 +80,75 @@ final class EquipmentLoadoutSnapshot {
             snapshotId, currentEntries, HexFormat.of().formatHex(digest), lookup);
       }
 
-      if (stamp != null && stamp.equals(org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId))) {
-        owner.snapshots.put(
-            snapshotId,
-            new EquipmentDao.CachedGear(stamp.sequence(), equipmentSnapshot, nextExpireEpochMs));
-        if (owner.snapshots.size() > 256) {
-          owner.snapshots.remove(owner.snapshots.keySet().iterator().next());
-        }
-      }
+      storeCachedSnapshot(
+          owner, fingerprints, snapshotId, stamp, equipmentSnapshot, nextExpireEpochMs, rebuiltFingerprint);
       return equipmentSnapshot;
     } catch (Exception failure) {
       throw new IllegalStateException("Read equipment snapshot failed: " + snapshotId, failure);
+    }
+  }
+
+  private static void storeCachedSnapshot(
+      EquipmentDao owner,
+      Map<Long, String> fingerprints,
+      long snapshotId,
+      org.jfzr.feature.Phase3Gear.Revision stamp,
+      EquipmentSnapshot equipmentSnapshot,
+      long nextExpireEpochMs,
+      String fingerprint) throws Exception {
+    if (stamp == null || !stamp.equals(org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId))) {
+      return;
+    }
+    owner.snapshots.put(
+        snapshotId,
+        new EquipmentDao.CachedGear(stamp.sequence(), equipmentSnapshot, nextExpireEpochMs));
+    fingerprints.put(snapshotId, fingerprint);
+    if (owner.snapshots.size() > 256) {
+      Long evicted = owner.snapshots.keySet().iterator().next();
+      owner.snapshots.remove(evicted);
+      fingerprints.remove(evicted);
+    }
+  }
+
+  private static String readContextFingerprint(Database db, long characterId) throws Exception {
+    try (Connection connection = db.open()) {
+      return readContextFingerprint(connection, characterId);
+    }
+  }
+
+  private static String readContextFingerprint(Connection connection, long characterId)
+      throws Exception {
+    boolean hasChar = EquipmentDefinitionStatus.hasTable(connection, "game_character")
+        && TradeModels.columnExists(connection, "game_character", "level")
+        && TradeModels.columnExists(connection, "game_character", "class_id");
+    boolean hasUnlock = EquipmentDefinitionStatus.hasTable(connection, "character_quest_equip_unlock")
+        && TradeModels.columnExists(connection, "character_quest_equip_unlock", "equip_part");
+    if (!hasChar && !hasUnlock) {
+      return "none|";
+    }
+    String charExpr = hasChar
+        ? "COALESCE((SELECT COALESCE(level,-1)||':'||COALESCE(class_id,-1)"
+            + " FROM game_character WHERE id=?),'none')"
+        : "'none'";
+    String unlockExpr = hasUnlock
+        ? "COALESCE((SELECT GROUP_CONCAT(equip_part,'|') FROM"
+            + " (SELECT DISTINCT equip_part FROM character_quest_equip_unlock"
+            + " WHERE character_id=? ORDER BY equip_part)),'')"
+        : "''";
+    try (PreparedStatement ps = connection.prepareStatement("SELECT " + charExpr + "," + unlockExpr)) {
+      int idx = 1;
+      if (hasChar) {
+        ps.setLong(idx++, characterId);
+      }
+      if (hasUnlock) {
+        ps.setLong(idx, characterId);
+      }
+      try (ResultSet rows = ps.executeQuery()) {
+        if (!rows.next()) {
+          return "none|";
+        }
+        return rows.getString(1) + "|" + rows.getString(2);
+      }
     }
   }
 
