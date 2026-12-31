@@ -44,7 +44,9 @@ public final class DisconnectCleanupLifecycleRegression {
   public static void main(String[] args) throws Exception {
     System.setProperty("jfzr.replay.legacyFallback", "false");
     Path dir = Files.createTempDirectory("disconnect-cleanup-lifecycle-");
-    var config = buildConfig(dir.resolve("test.db"), dir.toString());
+    Path minimalResources = Path.of("resource-minimal").toAbsolutePath().normalize();
+    String resourceRoot = Files.isDirectory(minimalResources) ? minimalResources.toString() : dir.toString();
+    var config = buildConfig(dir.resolve("test.db"), resourceRoot);
     var db = new Database(config.databasePath(), SoloBalance.VANILLA);
     GameContext ctx = null;
     try {
@@ -59,6 +61,10 @@ public final class DisconnectCleanupLifecycleRegression {
       testConcurrentDisconnectVsTakeoverRace(ctx, handler, dao);
       testMiniGameThreePlayerDisconnectBroadcasts(dao);
       testThreePlayerMiniGameHostDisconnectHandover(ctx, handler, dao);
+      testLogOffWithChannelCleansVillageAndAllModes(ctx, handler, dao);
+      testLogOffWithoutChannelDrainsExperienceAndCleansModes(ctx, handler, dao);
+      testPreRevokeKickCleansExperienceAndAllModes(ctx, handler, dao);
+      testRevokeAccountSessionsKickCleansVillageAndAllModes(ctx, handler, dao);
       System.out.println("PASS DisconnectCleanupLifecycleRegression checks=" + checks);
     } finally {
       if (ctx != null) {
@@ -159,6 +165,7 @@ public final class DisconnectCleanupLifecycleRegression {
       handler.onPacket(s2, issueSwitchPacket(ctx, account));
 
       check(s1.isRevoked() && !ch1.isOpen(), "s1 revoked and closed on takeover");
+      check(s1.isSharedStateCleaned(), "s1 shared state marked cleaned on takeover");
       check(s1.characterId() == -1, "s1 characterId reset during takeover");
       check(!s2.isRevoked() && ch2.isOpen(), "s2 active after takeover");
       check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + pvpRoom)),
@@ -255,12 +262,21 @@ public final class DisconnectCleanupLifecycleRegression {
       if (failure.get() != null) {
         throw new AssertionError("race threw exception round=" + round, failure.get());
       }
-      check(!s2.isRevoked() && ch2.isOpen(), "s2 active after concurrent race round=" + round);
+      boolean s2TookOver = !s2.isRevoked() && ch2.isOpen();
+      if (s2TookOver) {
+        check(ctx.sessions().isActiveAccountOwner(s2), "s2 owns account when takeover wins round=" + round);
+      } else {
+        check(!ch2.isOpen() && ctx.sessions().activeAccountOwner(account) == null,
+            "s2 closed when disconnect revokes switch ticket first round=" + round);
+      }
+      check(s1.isSharedStateCleaned(), "s1 shared state cleaned in concurrent race round=" + round);
       check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + pvpRoom)),
           "PvP room settled once in concurrent race round=" + round);
       check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + pvpRoom) == 1,
           "PvP match history has single row in concurrent race round=" + round);
-      handler.onDisconnect(s2);
+      if (s2TookOver) {
+        handler.onDisconnect(s2);
+      }
     } finally {
       ctx.sessions().remove(s1);
       ctx.sessions().remove(s2);
@@ -316,6 +332,191 @@ public final class DisconnectCleanupLifecycleRegression {
       ctx.sessions().remove(hostSession);
       ch.finishAndReleaseAll();
     }
+  }
+
+  private static void testLogOffWithChannelCleansVillageAndAllModes(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String account = "acct_logoff_channel";
+    var ch = new EmbeddedChannel();
+    Session s = registerGameSession(ctx, "logoff-ch", ch);
+    try {
+      handler.onPacket(s, issueSwitchPacket(ctx, account));
+      int charId = 1701;
+      int oppId = 1702;
+      seedCharacterAndVillage(dao, account, charId, "LogOffCh", "TownBefore");
+      s.characterId(charId);
+      s.villageEntry(true);
+      s.currentStage("TownLogOff");
+      int pvpRoom = startRankedPvpMatch(dao, charId, oppId);
+      int raidSerial = startInProgressRaid(dao, charId, 17010L, "R_LOGOFF_CH");
+      long miniGameId = startTwoPlayerMiniGame(dao, charId, oppId, 23);
+      seedAutoBattleRoom(dao, 603, oppId, 17020L, charId, 17010L);
+
+      handler.onPacket(s, new Packet(OpcodeCatalog.OP_LOGOFF, new byte[0]));
+      check(s.isRevoked(), "OP_LOGOFF revokes session immediately");
+      check(!ctx.sessions().isActiveAccountOwner(s), "OP_LOGOFF releases SessionManager ownership immediately");
+      check(!ch.isOpen(), "OP_LOGOFF closes channel");
+
+      handler.onDisconnect(s);
+      check(s.isSharedStateCleaned(), "OP_LOGOFF disconnect marks shared state cleaned");
+      check("TownLogOff".equals(queryStr(dao, "SELECT current_village FROM character_progress WHERE character_id=" + charId)),
+          "OP_LOGOFF disconnect persists exit village");
+      assertAllFourModesCleaned(dao, pvpRoom, charId, oppId, raidSerial, miniGameId, 603);
+
+      int oppRating = queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + oppId);
+      handler.onDisconnect(s);
+      check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + pvpRoom) == 1,
+          "duplicate disconnect after OP_LOGOFF does not double-settle PvP");
+      check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + oppId) == oppRating,
+          "duplicate disconnect after OP_LOGOFF preserves PvP rating");
+    } finally {
+      ctx.sessions().remove(s);
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void testLogOffWithoutChannelDrainsExperienceAndCleansModes(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String account = "acct_logoff_noch";
+    Session s = registerGameSession(ctx, "logoff-noch", null);
+    try {
+      handler.onPacket(s, issueSwitchPacket(ctx, account));
+      int charId = 1711;
+      int oppId = 1712;
+      seedCharacterAndVillage(dao, account, charId, "LogOffNoCh", "TownInit");
+      bindDungeonPendingExperience(s, charId, "run-logoff-noch", 9001);
+      int pvpRoom = startRankedPvpMatch(dao, charId, oppId);
+      int raidSerial = startInProgressRaid(dao, charId, 17110L, "R_LOGOFF_NOCH");
+      long miniGameId = startTwoPlayerMiniGame(dao, charId, oppId, 24);
+      seedAutoBattleRoom(dao, 604, oppId, 17120L, charId, 17110L);
+
+      handler.onPacket(s, new Packet(OpcodeCatalog.OP_LOGOFF, new byte[0]));
+      check(s.isRevoked(), "channel-less OP_LOGOFF revokes session");
+      check(!ctx.sessions().isActiveAccountOwner(s), "channel-less OP_LOGOFF releases ownership");
+      check(s.isSharedStateCleaned(), "channel-less OP_LOGOFF cleans shared state directly");
+      check(s.takeExperienceDeaths().isEmpty(), "channel-less OP_LOGOFF drains pending XP queue");
+      check(queryInt(dao, "SELECT exp FROM game_character WHERE id=" + charId) == 100,
+          "channel-less OP_LOGOFF flushes pending monster XP to DB");
+      check(queryInt(dao, "SELECT count(*) FROM monster_exp_death WHERE character_id=" + charId) == 1,
+          "channel-less OP_LOGOFF records single monster_exp_death");
+      assertAllFourModesCleaned(dao, pvpRoom, charId, oppId, raidSerial, miniGameId, 604);
+
+      handler.onDisconnect(s);
+      check(queryInt(dao, "SELECT exp FROM game_character WHERE id=" + charId) == 100,
+          "duplicate disconnect after channel-less OP_LOGOFF does not double-grant XP");
+      check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + pvpRoom) == 1,
+          "duplicate disconnect after channel-less OP_LOGOFF does not double-settle PvP");
+    } finally {
+      ctx.sessions().remove(s);
+    }
+  }
+
+  private static void testPreRevokeKickCleansExperienceAndAllModes(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String account = "acct_prerevoke_kick";
+    var ch = new EmbeddedChannel();
+    Session s = registerGameSession(ctx, "kick-revoke", ch);
+    try {
+      handler.onPacket(s, issueSwitchPacket(ctx, account));
+      int charId = 1721;
+      int oppId = 1722;
+      seedCharacterAndVillage(dao, account, charId, "RevokeKick", "TownInit");
+      bindDungeonPendingExperience(s, charId, "run-prerevoke-kick", 9002);
+      int pvpRoom = startRankedPvpMatch(dao, charId, oppId);
+      int raidSerial = startInProgressRaid(dao, charId, 17210L, "R_REVOKE_KICK");
+      long miniGameId = startTwoPlayerMiniGame(dao, charId, oppId, 25);
+      seedAutoBattleRoom(dao, 605, oppId, 17220L, charId, 17210L);
+
+      s.revoke();
+      ch.close();
+      check(s.isRevoked(), "pre-revoke kick marks session revoked immediately");
+      check(!ctx.sessions().isActiveAccountOwner(s), "pre-revoke kick releases ownership immediately");
+
+      handler.onDisconnect(s);
+      check(s.isSharedStateCleaned(), "pre-revoke kick disconnect cleans shared state");
+      check(s.takeExperienceDeaths().isEmpty(), "pre-revoke kick disconnect drains pending XP queue");
+      check(queryInt(dao, "SELECT exp FROM game_character WHERE id=" + charId) == 100,
+          "pre-revoke kick disconnect flushes pending monster XP");
+      check(queryInt(dao, "SELECT count(*) FROM monster_exp_death WHERE character_id=" + charId) == 1,
+          "pre-revoke kick disconnect records single monster_exp_death");
+      assertAllFourModesCleaned(dao, pvpRoom, charId, oppId, raidSerial, miniGameId, 605);
+
+      handler.onDisconnect(s);
+      check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + pvpRoom) == 1,
+          "duplicate disconnect after pre-revoke kick does not double-settle PvP");
+    } finally {
+      ctx.sessions().remove(s);
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void testRevokeAccountSessionsKickCleansVillageAndAllModes(
+      GameContext ctx, GameHandler handler, P12WaveStateDao dao) throws Exception {
+    String account = "acct_revoke_sessions_kick";
+    var ch = new EmbeddedChannel();
+    Session s = registerGameSession(ctx, "kick-mgr", ch);
+    try {
+      handler.onPacket(s, issueSwitchPacket(ctx, account));
+      int charId = 1731;
+      int oppId = 1732;
+      seedCharacterAndVillage(dao, account, charId, "MgrKick", "TownOld");
+      s.characterId(charId);
+      s.villageEntry(true);
+      s.currentStage("TownMgrKick");
+      int pvpRoom = startRankedPvpMatch(dao, charId, oppId);
+      int raidSerial = startInProgressRaid(dao, charId, 17310L, "R_MGR_KICK");
+      long miniGameId = startTwoPlayerMiniGame(dao, charId, oppId, 26);
+      seedAutoBattleRoom(dao, 606, oppId, 17320L, charId, 17310L);
+
+      int revoked = ctx.sessions().revokeAccountSessions(account);
+      check(revoked >= 1, "revokeAccountSessions revokes active game session");
+      check(s.isRevoked() && !ch.isOpen(), "revokeAccountSessions revokes and closes channel");
+      check(!ctx.sessions().isActiveAccountOwner(s), "revokeAccountSessions releases ownership");
+
+      handler.onDisconnect(s);
+      check(s.isSharedStateCleaned(), "revokeAccountSessions disconnect cleans shared state");
+      check("TownMgrKick".equals(queryStr(dao, "SELECT current_village FROM character_progress WHERE character_id=" + charId)),
+          "revokeAccountSessions disconnect persists exit village");
+      assertAllFourModesCleaned(dao, pvpRoom, charId, oppId, raidSerial, miniGameId, 606);
+
+      handler.onDisconnect(s);
+      check(queryInt(dao, "SELECT count(*) FROM pvp_match_history WHERE room_serial=" + pvpRoom) == 1,
+          "duplicate disconnect after revokeAccountSessions does not double-settle PvP");
+    } finally {
+      ctx.sessions().remove(s);
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void bindDungeonPendingExperience(
+      Session s, int charId, String runId, int npcSerial) {
+    s.characterId(charId);
+    s.villageEntry(false);
+    s.dungeonRunId(runId);
+    s.currentStage("stage_ok");
+    s.combatSector("sec1");
+    s.combatPlayerHp(100.0);
+    s.questNpc(npcSerial, "poc2_mob");
+    s.noteQuestDeath(npcSerial);
+  }
+
+  private static void seedCharacterAndVillage(
+      P12WaveStateDao dao, String account, int charId, String name, String village) {
+    dao.runAtomic(true, conn -> {
+      try (Statement st = conn.createStatement()) {
+        long accountId = 1L;
+        try (ResultSet rs = st.executeQuery("SELECT id FROM account WHERE login='" + account + "'")) {
+          if (rs.next()) {
+            accountId = rs.getLong(1);
+          }
+        }
+        st.execute("INSERT OR REPLACE INTO game_character(id, account_id, slot_index, name, class_id, level, exp) "
+            + "VALUES(" + charId + "," + accountId + ",0,'" + name + "',1,1,0)");
+        st.execute("INSERT OR REPLACE INTO character_progress(character_id, enter_count, current_village, tutorial_done) "
+            + "VALUES(" + charId + ",1,'" + village + "',1)");
+      }
+      return null;
+    });
   }
 
   private static Thread runAtBarrier(
@@ -484,8 +685,13 @@ public final class DisconnectCleanupLifecycleRegression {
     check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + opponentId) > 1500
             && queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + charId) < 1500,
         "PvP ranked rating settled");
-    check("FAILED".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raidSerial)),
-        "in-progress raid marked FAILED");
+    check("IN_PROGRESS".equals(queryStr(dao, "SELECT state FROM raid_instance WHERE raid_serial=" + raidSerial)),
+        "in-progress raid stays IN_PROGRESS during disconnect grace period");
+    check(queryInt(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raidSerial
+            + " AND character_id=" + charId) == 1
+            && queryInt(dao, "SELECT member_state FROM raid_member WHERE raid_serial=" + raidSerial
+            + " AND character_id=" + charId) == 0,
+        "in-progress raid member marked delayed on disconnect");
     check("ENDED".equals(queryStr(dao, "SELECT state FROM minigame_match WHERE match_id=" + miniGameId)),
         "minigame ended");
     check(queryInt(dao, "SELECT reward_granted FROM minigame_match WHERE match_id=" + miniGameId) == 1,
@@ -586,7 +792,55 @@ public final class DisconnectCleanupLifecycleRegression {
       s.execute("CREATE TABLE IF NOT EXISTS account_item_package_fever(account_id INTEGER NOT NULL, package_id INTEGER NOT NULL, point INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,package_id))");
       s.execute("INSERT OR IGNORE INTO login_channel VALUES(1,'local-game','LocalGame',1,1000,0,0,'prop',100,800)");
       s.execute("INSERT OR IGNORE INTO login_protocol_config VALUES('default.channel.id','local-game','test'),('world.id','local-world','test'),('payments.url','','test'),('portal.id','','test'),('gateway.channel.id','local-login','test'),('period.event.elapsed.day','0','test')");
+      seedExperienceFixtureTables(s);
     }
+  }
+
+  private static void seedExperienceFixtureTables(Statement st) throws Exception {
+    st.execute("CREATE TABLE IF NOT EXISTS character_quest_title(oid INTEGER PRIMARY KEY, character_id INTEGER, title_id TEXT, expires_at INTEGER)");
+    st.execute("CREATE TABLE IF NOT EXISTS quest_title_definition(title_id TEXT PRIMARY KEY, definition_xml TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS p4_selected_title(character_id INTEGER NOT NULL, slot INTEGER NOT NULL, oid INTEGER NOT NULL, PRIMARY KEY(character_id, slot))");
+    st.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT, ActionListId TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, Level INTEGER, IsStageLevelByPlayer TEXT, EnableGiveExpWhenNpcDie TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY, Id TEXT, RaceId TEXT, Ignorable TEXT, AiScript TEXT, HpGaugeLine TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS NamedNpc(row_id INTEGER PRIMARY KEY, Id TEXT, BaseNpcId TEXT, Rank TEXT, Ignorable TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS monster_loot_npc_definition(npc_id TEXT PRIMARY KEY, definition_xml TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS monster_exp_setting(key TEXT PRIMARY KEY, value TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS monster_exp_curve(level INTEGER PRIMARY KEY, base_exp INTEGER)");
+    st.execute("CREATE TABLE IF NOT EXISTS monster_exp_multiplier(kind TEXT, name TEXT, multiplier REAL)");
+    st.execute("CREATE TABLE IF NOT EXISTS monster_exp_level_diff(min_difference INTEGER, max_difference INTEGER, slope REAL, intercept REAL)");
+    st.execute("CREATE TABLE IF NOT EXISTS monster_exp_death(character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, sector_id TEXT NOT NULL, npc_serial INTEGER NOT NULL, npc_id TEXT NOT NULL, npc_level INTEGER NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(character_id, run_id, stage_id, npc_serial))");
+    st.execute("CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY, skill_points INTEGER, updated_at TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS character_exp_event(character_id INTEGER, event_key TEXT, amount INTEGER, source TEXT, old_level INTEGER, new_level INTEGER, old_exp INTEGER, new_exp INTEGER, old_sp INTEGER, new_sp INTEGER, base_amount INTEGER, multiplier REAL, UNIQUE(character_id, event_key))");
+    st.execute("CREATE TABLE IF NOT EXISTS gameplay_setting(key TEXT PRIMARY KEY, value TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS character_exp_curve(level INTEGER PRIMARY KEY, required_exp INTEGER)");
+    st.execute("CREATE TABLE IF NOT EXISTS skill_level_growth_rule(skill_id TEXT, enabled INTEGER)");
+    st.execute("CREATE TABLE IF NOT EXISTS Skill(Id TEXT, OwnerClassType TEXT, UsableClassTypeList TEXT, SkillType TEXT, SkillDetailInfo_MinLevelToLearn INTEGER, SkillDetailInfo_LearnInterval INTEGER, SkillDetailInfo_MaxLevel INTEGER, SkillDetailInfo_AutoLearnSkillLevel INTEGER, SkillDetailInfo_LimitedLevel INTEGER, SkillDetailInfo_SpToLearn INTEGER)");
+    st.execute("CREATE TABLE IF NOT EXISTS SkillPointInfo(row_id INTEGER, Id TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS SkillPointPerLevelInfo(row_id INTEGER, LevelRange TEXT, GainSkillPoint INTEGER, _parent_table TEXT, _parent_row_id TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER, item_row_id INTEGER, item_id TEXT, tab INTEGER DEFAULT 0, slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, stack_count INTEGER, grade TEXT, durability REAL, enhance_level INTEGER DEFAULT 0, equipped INTEGER DEFAULT 0, option_choice TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER NOT NULL, slot TEXT NOT NULL, equip_id INTEGER NOT NULL, source TEXT, note TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, instance_id INTEGER, PRIMARY KEY(character_id, slot))");
+    st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS class_actor_status_default(class_code TEXT, status_key TEXT, value REAL, source TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT, value TEXT)");
+    st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER, required_rating REAL)");
+    st.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat(character_id INTEGER, status_key TEXT, value INTEGER)");
+    st.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(status_key TEXT, status_value REAL, vip_step TEXT, step_level INTEGER)");
+    st.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+    st.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER, membership_expire INTEGER, vip_point INTEGER)");
+    st.execute("INSERT OR IGNORE INTO stage_combat_power_critical_requirement VALUES(1, 100.0)");
+    st.execute("INSERT OR IGNORE INTO stage_combat_power_setting VALUES('percent','100'),('attack_factor','1'),('primary_step','1'),('primary_step_bonus','0'),('primary_linear','0'),('critical_BaseProbability','0'),('critical_DeltaPerValueDiff','0'),('critical_Min','0'),('critical_Max','1')");
+    st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, ClassType, Id, ActionListId) VALUES(1, 1, 'F_WARRIOR', '')");
+    st.execute("INSERT OR IGNORE INTO StageInfo VALUES(1, 'stage_ok', 'STAGE', 1, 'true', 'true')");
+    st.execute("INSERT OR IGNORE INTO Npc(row_id, Id, RaceId, Ignorable, AiScript) VALUES(1, 'poc2_mob','actor','false','walk')");
+    st.execute("INSERT OR IGNORE INTO monster_loot_npc_definition VALUES('poc2_mob','<item><Level value=\"1\"/><ClassType value=\"basic\"/><DefaultStatus><item type=\"pair\"><key value=\"Exp\"/><value value=\"100\"/></item></DefaultStatus></item>')");
+    st.execute("INSERT OR IGNORE INTO monster_exp_setting VALUES('stage_default_give_exp','true'),('npc_default_give_exp','true'),('rate_min','0'),('rate_max','2'),('grant_min','1'),('grant_max','10000'),('dead_player_rate','0.5')");
+    st.execute("INSERT OR IGNORE INTO monster_exp_curve VALUES(1, 100)");
+    st.execute("INSERT OR IGNORE INTO monster_exp_multiplier VALUES('CLASS','basic',1.0),('RANK','NORMAL',1.0)");
+    st.execute("INSERT OR IGNORE INTO monster_exp_level_diff VALUES(-200, 200, 0, 1)");
+    st.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('progression.max_level','70'),('progression.experience_multiplier','1')");
+    st.execute("INSERT OR IGNORE INTO character_exp_curve VALUES(1, 1000),(2, 2000)");
   }
 
   private static void deleteTempDb(Path dir) throws Exception {
