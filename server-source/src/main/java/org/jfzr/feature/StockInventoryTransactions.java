@@ -463,7 +463,7 @@ final class StockInventoryTransactions {
     }
   }
 
-  private static int resolveTabCapacityInTx(Connection connection, int characterId, int tab)
+  static int resolveTabCapacityInTx(Connection connection, int characterId, int tab)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "inventory_tab_map")) {
       return InventoryDao.SLOT_COUNT;

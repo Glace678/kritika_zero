@@ -19,6 +19,7 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TradeJournal;
 import org.jfzr.util.SlotKey;
+import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12StockSaveBridge.Outcome;
@@ -243,6 +244,7 @@ final class StockTradeSettlement {
       vacatedIds.add(out.rowId());
     }
     Map<Integer, Set<Integer>> usedByTab = new HashMap<>();
+    Map<Integer, Integer> capacityByTab = new HashMap<>();
     Map<Integer, Integer> assignments = new HashMap<>(incoming.size() * 2);
     for (int index = 0; index < incoming.size(); index++) {
       int tabKey = hasTab ? incoming.get(index).tab() : 0;
@@ -252,8 +254,13 @@ final class StockTradeSettlement {
             StockInventoryTransactions.loadUsedSlots(
                 connection, recipientId, tabKey, hasTab, vacatedIds);
         usedByTab.put(tabKey, used);
+        int tabCapacity =
+            hasTab
+                ? StockInventoryTransactions.resolveTabCapacityInTx(connection, recipientId, tabKey)
+                : InventoryDao.SLOT_COUNT;
+        capacityByTab.put(tabKey, tabCapacity);
       }
-      int freeSlot = StockInventoryTransactions.nextUnusedSlot(used);
+      int freeSlot = StockInventoryTransactions.nextUnusedSlot(used, capacityByTab.get(tabKey));
       if (freeSlot < 0) {
         throw new BusinessRejectionException("Recipient inventory full: " + recipientId);
       }
