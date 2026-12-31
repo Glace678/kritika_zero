@@ -100,6 +100,10 @@ public final class ContractAndLuckyGuardRegression {
     var badChar = ContractAndLuckyService.handleLuckyOp(db, 0L,
         ContractAndLuckyService.OP_LUCKY_DRAW, 0, now);
     require(!badChar.accepted() && "invalid_character".equals(badChar.reason()), "invalid lucky character");
+    var overflowChar = ContractAndLuckyService.handleLuckyOp(db, (1L << 32) + CHAR_A,
+        ContractAndLuckyService.OP_LUCKY_DRAW, 0, now);
+    require(!overflowChar.accepted() && "invalid_character".equals(overflowChar.reason()),
+        "characterId > Integer.MAX_VALUE must be rejected");
 
     int scoreBefore = readSingleInt(db, "SELECT score FROM e2_lucky_state WHERE character_id=?", CHAR_A);
     int drawsBefore = readSingleInt(db, "SELECT draw_count FROM e2_lucky_state WHERE character_id=?", CHAR_A);
@@ -176,6 +180,19 @@ public final class ContractAndLuckyGuardRegression {
         ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 1);
     require(!overflowRes.accepted() && "score_overflow".equals(overflowRes.reason()),
         "score near Integer.MAX_VALUE must trigger score_overflow");
+    try (Connection conn = db.open();
+         PreparedStatement ps = conn.prepareStatement(
+             "UPDATE e2_lucky_state SET score=? WHERE character_id=?")) {
+      ps.setInt(1, ContractAndLuckyService.MAX_SCORE_HEADROOM);
+      ps.setLong(2, charOverflow);
+      ps.executeUpdate();
+    }
+    var exactHeadroomRes = ContractAndLuckyService.handleLuckyOp(db, charOverflow,
+        ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 2);
+    require(!exactHeadroomRes.accepted() && "score_overflow".equals(exactHeadroomRes.reason()),
+        "score at MAX_SCORE_HEADROOM must trigger score_overflow");
+    require(readSingleInt(db, "SELECT score FROM e2_lucky_state WHERE character_id=?", charOverflow)
+        == ContractAndLuckyService.MAX_SCORE_HEADROOM, "score must stay at MAX_SCORE_HEADROOM");
   }
 
   private static void testLuckyAffixFixAndReroll(Database db) throws SQLException {

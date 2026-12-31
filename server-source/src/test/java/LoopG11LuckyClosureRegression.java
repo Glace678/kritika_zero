@@ -17,7 +17,9 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.ContractAndLuckyService;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12EventConfigStore;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -194,6 +196,7 @@ public final class LoopG11LuckyClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -355,6 +358,8 @@ public final class LoopG11LuckyClosureRegression {
 
       // Configure active round: draw=100 gold, fix=200 gold
       exec(db, "INSERT INTO p12_lucky_config VALUES(30, 1, 100, 100, 200, 1)");
+      P12EventConfigStore.configureWindow(
+          dao, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, 0L);
 
       // 1. Normal draw (0x244C) + Lantern draw (0x42CB) deduct gold and record double-entry journal
       Map<String, Object> draw1 = dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_DRAW, new byte[0]);
@@ -476,12 +481,55 @@ public final class LoopG11LuckyClosureRegression {
       // 6. Online EmbeddedChannel EconomyEnvelope & replay checks for Lucky Numbers write operations
       verifyOnlineLuckyEnvelopeAndReplay(db);
 
+      // 7. Window fail-closed, 0x57F3 round-scoped expiry + recovery, and 101st draw cap
+      verifyWindowExpiryAndRoundCap(db, dao, alice);
+
       System.out.println("{\"loopG11LuckyClosureAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       try (var walk = Files.walk(tempDir)) {
         walk.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
       }
     }
+  }
+
+  private static void verifyWindowExpiryAndRoundCap(Database db, P12WaveStateDao dao, Session alice)
+      throws Exception {
+    long goldBeforeDisabled = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+    P12EventConfigStore.configureWindow(
+        dao, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, false, 0L, 0L);
+    check(((Number) dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_DRAW, new byte[0])
+        .get("Result")).intValue() == 1, "disabled window rejects 0x244C");
+    check(((Number) dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0])
+        .get("Result")).intValue() == 1, "disabled window rejects 0x42CB");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldBeforeDisabled,
+        "disabled window deducts 0 gold");
+
+    P12EventConfigStore.configureWindow(
+        dao, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, true, 0L, 0L);
+    List<Packet> expSink = new ArrayList<>();
+    check(P12WaveRouter.dispatch(
+        db, alice, new Packet(ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED, new byte[0]), expSink::add),
+        "0x57F3 handled");
+    check(((Number) dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_DRAW, new byte[0])
+        .get("Result")).intValue() == 1, "0x57F3 blocks round 30 draw");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldBeforeDisabled,
+        "blocked round 30 draw deducts 0 gold");
+
+    // Switch to round 31 with daily_limit=200 -> Alice recovers and hits 100-draw round cap on 101st attempt
+    exec(db, "UPDATE p12_lucky_config SET active=0 WHERE round_id=30");
+    exec(db, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+        + " VALUES(31, 1, 100, 100, 200, 200, 1)");
+    for (int i = 0; i < ContractAndLuckyService.MAX_LUCKY_DRAWS; i++) {
+      check(((Number) dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_DRAW, new byte[0])
+          .get("Result")).intValue() == 0, "round 31 draw #" + (i + 1) + " succeeds");
+    }
+    check(queryLong(db, "SELECT event_active FROM e2_lucky_state WHERE character_id=101") == 1L,
+        "round 31 draw resets event_active=1");
+    long goldAtRoundCap = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+    check(((Number) dispatchDecoded(db, alice, P12EconomyService.OP_LUCKY_DRAW, new byte[0])
+        .get("Result")).intValue() == 1, "round 31 101st draw rejected");
+    check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldAtRoundCap,
+        "round 31 101st draw deducts 0 gold");
   }
 
   private static void verifyOnlineLuckyEnvelopeAndReplay(Database db) throws Exception {
