@@ -11,8 +11,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
-import java.time.LocalDateTime;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -26,7 +24,6 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12FriendMentorService.MentorRankEntry;
 import org.jfzr.feature.StageRankingStore;
-import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
@@ -1202,7 +1199,7 @@ public final class RankingPersistenceService {
     return Math.clamp(normalized, 1, MAX_PAGE_SIZE);
   }
 
-  private static long toDateTimeTicks(long epochMillis) {
+  public static long toDateTimeTicks(long epochMillis) {
     return epochMillis <= 0L ? 0L : (epochMillis + DOTNET_EPOCH_OFFSET_MILLIS) * TICKS_PER_MILLI;
   }
 
@@ -1376,7 +1373,7 @@ public final class RankingPersistenceService {
     for (VipRankEntry entry : topEntries) {
       topItems.add(encodeVipRankEntry(entry));
     }
-    long requestTime = LoginProtocolCodec.appleMicroseconds(LocalDateTime.now(ZoneOffset.UTC));
+    long requestTime = toDateTimeTicks(System.currentTimeMillis());
     overrides.put("Result", 0);
     overrides.put("TopRanks", ContainerPayload.arrayOf(topItems, VIP_RANK_ELEM_TYPE16));
     overrides.put("RankNumber", mine == null ? 0L : (long) mine.rank());
@@ -1635,7 +1632,7 @@ public final class RankingPersistenceService {
         return;
       }
       long pageCount = (total + pageSize - 1L) / pageSize;
-      long pageIndex = requestedPage;
+      long pageIndex = Math.min((long) requestedPage, pageCount);
       if (selfPage) {
         int myRank = queryWbIndividualRank(conn, inst.instanceId(), characterId);
         if (myRank <= 0) {
@@ -1643,7 +1640,7 @@ public final class RankingPersistenceService {
           overrides.put("TotalCount", total);
           return;
         }
-        pageIndex = ((myRank - 1L) / pageSize) + 1L;
+        pageIndex = Math.min(((myRank - 1L) / pageSize) + 1L, pageCount);
       }
       long offset = (pageIndex - 1L) * pageSize;
       List<WbIndivRankRow> rows = queryWbIndividualPage(conn, inst.instanceId(), pageSize, offset);
@@ -1659,7 +1656,7 @@ public final class RankingPersistenceService {
   private static void fillWorldBossGuildRank(
       P12WaveStateDao dao, byte[] body, Map<String, Object> overrides) {
     putEmptyWbPage(overrides);
-    int pageIndex = Math.max(1, readOptionalU32(body, 0, 1));
+    int requestedPage = Math.max(1, readOptionalU32(body, 0, 1));
     int pageSize = clampWbPageSize(readOptionalU32(body, 4, DEFAULT_WB_PAGE_SIZE));
     try (Connection conn = dao.database().open()) {
       WbInstanceRow inst = queryLatestWbInstance(conn, Instant.now());
@@ -1672,6 +1669,7 @@ public final class RankingPersistenceService {
       }
       long total = all.size();
       long pageCount = (total + pageSize - 1L) / pageSize;
+      int pageIndex = (int) Math.min((long) requestedPage, pageCount);
       int start = (int) Math.min((long) all.size(), (long) (pageIndex - 1) * pageSize);
       int end = Math.min(all.size(), start + pageSize);
       List<WbGuildRankRow> slice = start < end ? all.subList(start, end) : List.of();
@@ -2012,7 +2010,7 @@ public final class RankingPersistenceService {
         + "FROM wb_damage_log d " + joinClause + " "
         + "WHERE d.instance_id=? AND d.total_damage>0 AND " + guildExpr + ">0 "
         + "GROUP BY gid, " + nameExpr + ", " + levelExpr + " "
-        + "ORDER BY total_damage DESC, " + levelExpr + " DESC, gid ASC";
+        + "ORDER BY total_damage DESC, MIN(d.updated_at) ASC, gid ASC";
     List<WbGuildRankRow> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
