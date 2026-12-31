@@ -71,6 +71,7 @@ public final class LoopG11CashShopClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -81,6 +82,7 @@ public final class LoopG11CashShopClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -2215,12 +2217,18 @@ public final class LoopG11CashShopClosureRegression {
           "0x8A88 正常重置扣除 500 点券");
       check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=501") == 1L,
           "0x8A88 正常重置刷新扭蛋盘 reset_count=1");
+      check(queryLong(db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=501") == 3L,
+          "0x8A88 正常重置保持 max_reset_count=3");
       check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
           "0x8A88 正常重置递增 direct_purchase_product.sold_count=1");
       check(queryLong(db, "SELECT COUNT(*) FROM cash_purchase_log WHERE account_id=1"
               + " AND character_id=501 AND product_id='direct_104100901'"
               + " AND price_point=500 AND result='OK'") == 1L,
           "0x8A88 购买流水写入归一化 product_id=direct_104100901");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=1"
+              + " AND character_id=501 AND oid_product=104100901"
+              + " AND spent_points=500 AND status='PENDING'") == 1L,
+          "0x8A88 写入 p12_cashshop_point_ledger PENDING 返利记录");
       if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
         check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal"
                 + " WHERE reason_opcode=? AND source_account='account:1'"
@@ -2234,6 +2242,10 @@ public final class LoopG11CashShopClosureRegression {
                 + " AND delta_amount=500 AND side=1",
                 P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 1L,
             "0x8A88 写入 CashPointJournal 点券消耗贷方分录(+500)");
+        check(queryLong(db, "SELECT COALESCE(SUM(delta_amount), -1) FROM economy_cash_double_entry_journal"
+                + " WHERE reason_opcode=?",
+                P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD) == 0L,
+            "0x8A88 CashPointJournal 借贷配平 SUM(delta_amount)==0");
       }
 
       // 6. 账号限购键一致性反例：account_max_quantity=1 已购 1 次，再次重置必须被拦截
@@ -2243,6 +2255,54 @@ public final class LoopG11CashShopClosureRegression {
           "0x8A88 账号限购拦截不扣点券");
       check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
           "0x8A88 账号限购拦截不递增 sold_count");
+
+      // 7. 职业/sale_period_end/VIP 约束反例：均拒绝且经济/账本/返利/棋盘零变更
+      long journalCountBefore = org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()
+          ? queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal") : 0L;
+      exec(db, "UPDATE direct_purchase_product SET account_max_quantity=0, limit_product_count=10,"
+          + " usable_class=99 WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝职业不符(usable_class=99)扭蛋重置");
+      exec(db, "UPDATE direct_purchase_product SET usable_class=0,"
+          + " sale_period_end='2020-01-01 00:00:00' WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝过期售卖截止时间(sale_period_end)扭蛋重置");
+      exec(db, "UPDATE direct_purchase_product SET sale_period_end='',"
+          + " is_buyable_vip=1 WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 拒绝无VIP购买VIP限定(is_buyable_vip=1)扭蛋重置");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
+          "0x8A88 职业/档期/VIP拦截不扣点券");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
+          "0x8A88 职业/档期/VIP拦截不递增 sold_count");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=1") == 1L,
+          "0x8A88 职业/档期/VIP拦截不新增返利行");
+      check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=501") == 1L,
+          "0x8A88 职业/档期/VIP拦截不递增 reset_count");
+      if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal") == journalCountBefore,
+            "0x8A88 职业/档期/VIP拦截不新增双录账本行");
+      }
+
+      // 8. 棋盘重置次数上限反例：reset_count == max_reset_count (3/3) 时拒绝且不抬高 max_reset_count
+      exec(db, "UPDATE direct_purchase_product SET is_buyable_vip=0 WHERE oid_product=104100901");
+      exec(db, "UPDATE p12_gacha_board SET reset_count=3, max_reset_count=3 WHERE character_id=501");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 达到棋盘重置上限(3/3)时拒绝");
+      check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=501") == 3L,
+          "0x8A88 重置上限拦截保持 reset_count=3");
+      check(queryLong(db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=501") == 3L,
+          "0x8A88 重置上限拦截不抬高 max_reset_count=3");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 1500L,
+          "0x8A88 重置上限拦截不扣点券");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
+          "0x8A88 重置上限拦截不递增 sold_count");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_cashshop_point_ledger WHERE account_id=1") == 1L,
+          "0x8A88 重置上限拦截不新增返利行");
+      if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
+        check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_double_entry_journal") == journalCountBefore,
+            "0x8A88 重置上限拦截不新增双录账本行");
+      }
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
