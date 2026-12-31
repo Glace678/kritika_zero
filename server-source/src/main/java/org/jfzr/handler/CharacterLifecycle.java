@@ -7,6 +7,7 @@ package org.jfzr.handler;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.feature.AppearanceWireCheck;
 import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -31,8 +32,8 @@ final class CharacterLifecycle {
     int[] appearanceColors = PlayerManagement.parseAppearanceColors(creationBytes, requestedName);
     PlayerManagement.Customizing customizing =
         PlayerManagement.parseCustomizing(creationBytes, requestedName);
-    if (customizing == null) {
-      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+    if (!validateCreateGenderAndCustomizing(
+        game, clientSession, loginName, requestedName, playerGender, customizing)) {
       return;
     }
     String classCode = classType > 0 ? game.ctx.classCodeOf(classType) : null;
@@ -60,6 +61,40 @@ final class CharacterLifecycle {
         appearance,
         appearanceColors,
         customizing);
+  }
+
+  private static boolean validateCreateGenderAndCustomizing(
+      GameHandler game,
+      Session clientSession,
+      String loginName,
+      String requestedName,
+      int playerGender,
+      PlayerManagement.Customizing customizing) {
+    if (!AppearanceWireCheck.isValidCreateGender(playerGender)) {
+      log.warn(
+          "[Game]   创建被拒：非法性别 账号='{}' 角色名='{}' playerGender={}",
+          loginName,
+          requestedName,
+          playerGender);
+      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return false;
+    }
+    if (!AppearanceWireCheck.isValidCreateCustomizing(customizing)) {
+      if (customizing == null) {
+        log.warn(
+            "[Game]   创建被拒：自定义外观解析失败 账号='{}' 角色名='{}'",
+            loginName,
+            requestedName);
+      } else {
+        int partCount = customizing.parts() == null ? -1 : customizing.parts().size();
+        log.warn(
+            "[Game]   创建被拒：非法自定义外观值域 账号='{}' 角色名='{}' parts={} skinIndex={}",
+            new Object[] {loginName, requestedName, partCount, customizing.skinIndex()});
+      }
+      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return false;
+    }
+    return true;
   }
 
   static void logCreationRequest(
