@@ -31,6 +31,7 @@ public final class WorldBossLifecycleRegression {
     verifySoloAndSmallSamplePercentiles();
     verifyPrecreateDoesNotShadowUnclaimedReward();
     verifyFinishedClaimableWithFuturePrecreate();
+    verifyConflictingSameStartWindowRejected();
     System.out.println("PASS WorldBossLifecycleRegression: all 5 cases verified");
   }
 
@@ -364,6 +365,58 @@ public final class WorldBossLifecycleRegression {
         deleteTree(futureOnlyDir);
       }
       System.out.println("Case 5 (finished A claimable before future B, superseded at B.windowStart): PASS");
+  private static void verifyConflictingSameStartWindowRejected() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-lifecycle-conflict-end-");
+    try (Database db = openTempDb(tmpDir)) {
+      Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
+      Instant tEnd = t0.plusSeconds(30 * 60L);
+      Instant tExtended = tEnd.plusSeconds(900L);
+      Instant tNow = t0.plusSeconds(5 * 60L);
+
+      var inst1 = WorldBossService.spawnInstance(
+          db, 0, 1, "StageA", "NpcA", 1000L, t0, tEnd, t0);
+      expectIllegalState(() -> WorldBossService.spawnInstance(
+          db, 0, 1, "StageA", "NpcA", 1000L, t0, tExtended, tNow),
+          "same start with different windowEnd on ACTIVE instance must fail");
+
+      var kill = WorldBossService.recordDamage(
+          db, inst1.instanceId(), 101L, "Killer", 0L, 1, 1000L, tNow);
+      check(kill.applied() && kill.killedNow() && "KILLED".equals(kill.status()),
+          "instance 1 must transition to KILLED");
+
+      expectIllegalState(() -> WorldBossService.spawnInstance(
+          db, 0, 1, "StageA", "NpcA", 1000L, t0, tExtended, tNow),
+          "same start with different windowEnd after KILLED must fail");
+      var idemKilled = WorldBossService.spawnInstance(
+          db, 0, 1, "StageA", "NpcA", 1000L, t0, tEnd, tNow);
+      check(idemKilled.instanceId() == inst1.instanceId() && "KILLED".equals(idemKilled.status()),
+          "same (bossIndex, t0, tEnd) idempotent re-entry after KILLED must return inst1");
+
+      Instant t2 = t0.plusSeconds(3 * 3600L);
+      Instant t2End = t2.plusSeconds(30 * 60L);
+      Instant t2Ext = t2End.plusSeconds(900L);
+      var inst2 = WorldBossService.spawnInstance(
+          db, 0, 1, "StageB", "NpcB", 1000L, t2, t2End, t2);
+      expectIllegalState(() -> WorldBossService.spawnInstance(
+          db, 0, 1, "StageB", "NpcB", 1000L, t2, t2Ext, t2End.plusSeconds(60L)),
+          "same start with extended windowEnd when overdue in same txn must fail");
+      WorldBossService.expireOverdue(db, t2End.plusSeconds(60L));
+      expectIllegalState(() -> WorldBossService.spawnInstance(
+          db, 0, 1, "StageB", "NpcB", 1000L, t2, t2Ext, t2End.plusSeconds(120L)),
+          "same start with different windowEnd after EXPIRED must fail");
+
+      try (Connection conn = db.open();
+          var st = conn.createStatement();
+          var rs = st.executeQuery("SELECT count(*) FROM wb_instances")) {
+        check(rs.next() && rs.getInt(1) == 2, "only original 2 instances must exist");
+        var r1 = WorldBossService.findById(conn, inst1.instanceId()).orElseThrow();
+        var r2 = WorldBossService.findById(conn, inst2.instanceId()).orElseThrow();
+        check(r1.windowEndEpoch() == tEnd.getEpochSecond() && "KILLED".equals(r1.status()),
+            "inst1 window_end and KILLED status must remain unchanged");
+        check(r2.windowEndEpoch() == t2End.getEpochSecond() && "EXPIRED".equals(r2.status()),
+            "inst2 window_end and EXPIRED status must remain unchanged");
+      }
+      System.out.println("Case 5 (conflicting same-start windowEnd rejected): PASS");
     } finally {
       deleteTree(tmpDir);
     }
