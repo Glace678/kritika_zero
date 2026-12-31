@@ -241,7 +241,7 @@ public final class SpatialAoiGrid<T> {
       return grid.size();
     }
 
-    private boolean isLiveVillageSession(Session session, SessionManager manager) {
+    private static boolean isLiveVillageSession(Session session, SessionManager manager) {
       return session != null
           && session.channel().isActive()
           && manager.get(session.id()) == session
@@ -249,8 +249,7 @@ public final class SpatialAoiGrid<T> {
           && session.villageEntry()
           && session.characterId() > 0
           && session.currentStage() != null
-          && !session.currentStage().isBlank()
-          && grid.matchesSpace(session, session.currentStage(), session.combatSector());
+          && !session.currentStage().isBlank();
     }
 
     private static boolean sameVillageSpace(Session first, Session second) {
@@ -269,7 +268,8 @@ public final class SpatialAoiGrid<T> {
       for (Session peer : nearby) {
         if (!isLiveVillageSession(peer, manager)) {
           grid.remove(peer);
-        } else if (!sameVillageSpace(peer, clientSession)) {
+        } else if (!sameVillageSpace(peer, clientSession)
+            || !grid.matchesSpace(peer, peer.currentStage(), peer.combatSector())) {
           update(peer);
         } else {
           live.add(peer);

@@ -305,8 +305,8 @@ public final class AoiStaleCleanupRegression {
           first.size() == 1 && first.contains(stayPeer),
           "candidates must exclude peers whose town or combatSector changed, got " + first.size());
       require(
-          scenes.size() == 3,
-          "same-cell cross-town and cross-sector peers must be evicted immediately (size=3), got "
+          scenes.size() == 5,
+          "same-cell live cross-town and cross-sector peers must be migrated instead of dropped (size=5), got "
               + scenes.size());
 
       for (int call = 2; call <= 64; call++) {
@@ -314,8 +314,9 @@ public final class AoiStaleCleanupRegression {
         require(peers.size() == 1 && peers.contains(stayPeer), "expected only stayPeer on call " + call);
       }
       require(
-          scenes.size() == 2,
-          "periodic sweep must evict far-cell cross-town peer (size=2), got " + scenes.size());
+          scenes.size() == 4,
+          "periodic sweep must evict far-cell cross-town peer while retaining migrated live peers (size=4), got "
+              + scenes.size());
     } finally {
       closeChannels(all);
     }
