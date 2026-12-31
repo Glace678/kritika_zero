@@ -5,11 +5,15 @@
 
 package org.jfzr.feature;
 
+import java.lang.ref.WeakReference;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Clock;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
@@ -41,6 +45,15 @@ public final class VehicleValidationService {
       boolean allowed, int result, int playerSerial, int vehicleHash, Packet replyPacket) {}
 
   private record RideExecution(RideOutcome outcome, boolean stateChanged) {}
+
+  private record CachedRideEntry(
+      WeakReference<Database> dbRef,
+      boolean mounted,
+      String vehicleId,
+      long expireAtEpochSeconds) {}
+
+  private static final ConcurrentHashMap<Long, CachedRideEntry> MOVE_SPEED_CACHE =
+      new ConcurrentHashMap<>();
 
   private VehicleValidationService() {}
 
@@ -136,6 +149,7 @@ public final class VehicleValidationService {
       boolean changed =
           dismountIfMounted(
               db, characterId, now, "Failed to validate and persist vehicle ride state");
+      cacheUnmounted(db, characterId);
       return new RideExecution(dismountedOutcome(playerSerial), changed);
     }
     if (!townScene) {
@@ -156,9 +170,11 @@ public final class VehicleValidationService {
           txn.rollback();
           return new RideExecution(rejected(RESULT_NOT_OWNED, playerSerial, vehicleHash), false);
         }
-        VehicleRideStore.saveRideState(
-            connection, characterId, vehicleHash, ownedVehicleId.get(), true, now);
+        String vehicleId = ownedVehicleId.get();
+        long expireAt = resolveExpireAtEpochSeconds(connection, characterId, vehicleId);
+        VehicleRideStore.saveRideState(connection, characterId, vehicleHash, vehicleId, true, now);
         txn.commit();
+        cacheMounted(db, characterId, vehicleId, expireAt);
         return new RideExecution(mountedOutcome(playerSerial, vehicleHash), true);
       }
     } catch (SQLException ex) {
@@ -182,22 +198,28 @@ public final class VehicleValidationService {
       VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
       if (state == null || !state.mounted() || state.vehicleHash() == 0) {
         txn.commit();
+        cacheUnmounted(db, characterId);
         return dismountedOutcome(playerSerial);
       }
       if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
         VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
         txn.commit();
+        cacheUnmounted(db, characterId);
         return dismountedOutcome(playerSerial);
       }
       Optional<String> owned =
           VehicleRideStore.resolveOwnedVehicleId(
               connection, characterId, state.vehicleHash(), now, true);
       if (owned.isPresent()) {
+        String vehicleId = owned.get();
+        long expireAt = resolveExpireAtEpochSeconds(connection, characterId, vehicleId);
         txn.commit();
+        cacheMounted(db, characterId, vehicleId, expireAt);
         return mountedOutcome(playerSerial, state.vehicleHash());
       }
       VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
       txn.commit();
+      cacheUnmounted(db, characterId);
       return dismountedOutcome(playerSerial);
     } catch (SQLException ex) {
       throw new IllegalStateException("Failed to restore vehicle ride state", ex);
@@ -214,11 +236,133 @@ public final class VehicleValidationService {
     if (townScene || db == null || characterId <= 0) {
       return false;
     }
-    return dismountIfMounted(
-        db,
-        characterId,
-        nowEpochSeconds(clock),
-        "Failed to clear vehicle ride state on scene change");
+    boolean cleared =
+        dismountIfMounted(
+            db,
+            characterId,
+            nowEpochSeconds(clock),
+            "Failed to clear vehicle ride state on scene change");
+    cacheUnmounted(db, characterId);
+    return cleared;
+  }
+
+  public static int queryActiveTownVehicleHash(
+      Database db, long characterId, boolean townScene) {
+    return queryActiveTownVehicleHash(db, characterId, townScene, Clock.systemUTC());
+  }
+
+  public static int queryActiveTownVehicleHash(
+      Database db, long characterId, boolean townScene, Clock clock) {
+    if (!townScene || db == null || characterId <= 0) {
+      return 0;
+    }
+    long now = nowEpochSeconds(clock);
+    try (Connection connection = db.open()) {
+      if (!VehicleRideStore.hasTable(connection, "p14_vehicle_ride_state")
+          || VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
+        return 0;
+      }
+      VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
+      if (state == null || !state.mounted() || state.vehicleHash() == 0) {
+        return 0;
+      }
+      Optional<String> owned =
+          VehicleRideStore.resolveOwnedVehicleId(connection, characterId, state.vehicleHash(), now);
+      return owned.isPresent() ? state.vehicleHash() : 0;
+    } catch (SQLException ex) {
+      throw new IllegalStateException("Failed to query active town vehicle hash", ex);
+    }
+  }
+
+  public static RideOutcome restoreAndSyncTownRide(
+      GameContext ctx, Session session, BiConsumer<Session, Packet> townBroadcaster) {
+    return restoreAndSyncTownRide(ctx, session, townBroadcaster, Clock.systemUTC());
+  }
+
+  public static RideOutcome restoreAndSyncTownRide(
+      GameContext ctx, Session session, BiConsumer<Session, Packet> townBroadcaster, Clock clock) {
+    if (ctx == null || session == null || !session.villageEntry()) {
+      return dismountedOutcome(session == null ? 0 : session.playerSerial());
+    }
+    int serial = session.playerSerial();
+    if (session.characterId() <= 0 || serial <= 0) {
+      return dismountedOutcome(serial);
+    }
+    RideOutcome outcome =
+        restoreRideState(ctx.database(), session.characterId(), serial, clock);
+    if (outcome.allowed() && outcome.vehicleHash() != 0) {
+      if (townBroadcaster != null) {
+        townBroadcaster.accept(session, outcome.replyPacket());
+      } else {
+        ctx.sendPacket(session, outcome.replyPacket());
+      }
+    }
+    return outcome;
+  }
+
+  public static Optional<Packet> buildVisiblePeerRidePacket(
+      Database db, Session peerSession, Clock clock) {
+    if (db == null
+        || peerSession == null
+        || !peerSession.villageEntry()
+        || peerSession.characterId() <= 0
+        || peerSession.playerSerial() <= 0) {
+      return Optional.empty();
+    }
+    int activeHash = queryActiveTownVehicleHash(db, peerSession.characterId(), true, clock);
+    if (activeHash == 0) {
+      return Optional.empty();
+    }
+    return Optional.of(buildRidePacket(RESULT_OK, peerSession.playerSerial(), activeHash));
+  }
+
+  public static void invalidateMoveSpeedCache(long characterId) {
+    MOVE_SPEED_CACHE.remove(characterId);
+  }
+
+  public static float cachedTownMoveSpeedMultiplier(
+      Database db, Session session, Map<String, Float> staticSpeedMultipliers) {
+    return cachedTownMoveSpeedMultiplier(db, session, staticSpeedMultipliers, Clock.systemUTC());
+  }
+
+  public static float cachedTownMoveSpeedMultiplier(
+      Database db, Session session, Map<String, Float> staticSpeedMultipliers, Clock clock) {
+    if (db == null
+        || session == null
+        || !session.villageEntry()
+        || session.characterId() <= 0
+        || !isSessionAlive(session)) {
+      return DEFAULT_MOVE_SPEED_MULTIPLIER;
+    }
+    String dungeonRunId = session.dungeonRunId();
+    if (dungeonRunId != null && !dungeonRunId.isBlank()) {
+      return DEFAULT_MOVE_SPEED_MULTIPLIER;
+    }
+    if (staticSpeedMultipliers == null || staticSpeedMultipliers.isEmpty()) {
+      return DEFAULT_MOVE_SPEED_MULTIPLIER;
+    }
+    long characterId = session.characterId();
+    CachedRideEntry entry = MOVE_SPEED_CACHE.get(characterId);
+    if (entry == null || entry.dbRef().get() != db) {
+      if (!isAuthorizedTownSession(db, session)) {
+        return DEFAULT_MOVE_SPEED_MULTIPLIER;
+      }
+      entry = loadMoveSpeedCacheEntry(db, characterId, clock);
+      MOVE_SPEED_CACHE.put(characterId, entry);
+    }
+    if (!entry.mounted() || entry.vehicleId().isEmpty()) {
+      return DEFAULT_MOVE_SPEED_MULTIPLIER;
+    }
+    if (entry.expireAtEpochSeconds() > 0L
+        && nowEpochSeconds(clock) >= entry.expireAtEpochSeconds()) {
+      cacheUnmounted(db, characterId);
+      return DEFAULT_MOVE_SPEED_MULTIPLIER;
+    }
+    Float configured = staticSpeedMultipliers.get(entry.vehicleId());
+    if (configured != null && Float.isFinite(configured) && configured > 0.0f) {
+      return configured;
+    }
+    return DEFAULT_MOVE_SPEED_MULTIPLIER;
   }
 
   private static boolean dismountIfMounted(
@@ -421,16 +565,111 @@ public final class VehicleValidationService {
         connection, characterId, vehicleHash, nowEpochSeconds);
   }
 
-  private static RideOutcome dismountInTxn(
-      Connection connection, WriteTxn txn, long characterId, int playerSerial, long now)
-      throws SQLException {
-    VehicleRideStore.RideStateRow current =
-        VehicleRideStore.loadRideState(connection, characterId);
-    if (current != null && current.mounted()) {
-      VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
+  private static void cacheMounted(
+      Database db, long characterId, String vehicleId, long expireAtEpochSeconds) {
+    if (db != null && characterId > 0) {
+      MOVE_SPEED_CACHE.put(
+          characterId,
+          new CachedRideEntry(
+              new WeakReference<>(db), true, vehicleId == null ? "" : vehicleId, expireAtEpochSeconds));
     }
-    txn.commit();
-    return dismountedOutcome(playerSerial);
+  }
+
+  private static void cacheUnmounted(Database db, long characterId) {
+    if (db != null && characterId > 0) {
+      MOVE_SPEED_CACHE.put(
+          characterId, new CachedRideEntry(new WeakReference<>(db), false, "", 0L));
+    }
+  }
+
+  private static CachedRideEntry loadMoveSpeedCacheEntry(
+      Database db, long characterId, Clock clock) {
+    long now = nowEpochSeconds(clock);
+    try (Connection connection = db.open()) {
+      if (!VehicleRideStore.hasTable(connection, "p14_vehicle_ride_state")
+          || VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
+        return new CachedRideEntry(new WeakReference<>(db), false, "", 0L);
+      }
+      VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
+      if (state == null || !state.mounted() || state.vehicleHash() == 0) {
+        return new CachedRideEntry(new WeakReference<>(db), false, "", 0L);
+      }
+      Optional<String> owned =
+          VehicleRideStore.resolveOwnedVehicleId(connection, characterId, state.vehicleHash(), now);
+      if (owned.isEmpty()) {
+        return new CachedRideEntry(new WeakReference<>(db), false, "", 0L);
+      }
+      String vehicleId = owned.get();
+      long expireAt = resolveExpireAtEpochSeconds(connection, characterId, vehicleId);
+      return new CachedRideEntry(new WeakReference<>(db), true, vehicleId, expireAt);
+    } catch (SQLException ex) {
+      throw new IllegalStateException("Failed to load vehicle move speed cache entry", ex);
+    }
+  }
+
+  private static long resolveExpireAtEpochSeconds(
+      Connection connection, long characterId, String vehicleId) throws SQLException {
+    if (vehicleId == null || vehicleId.isEmpty() || isAccountPermanentVehicle(connection, characterId, vehicleId)) {
+      return 0L;
+    }
+    if (!VehicleRideStore.hasTable(connection, "p14_character_vehicle")) {
+      return 0L;
+    }
+    String sql =
+        "SELECT expire_at FROM p14_character_vehicle WHERE character_id=? AND vehicle_id=? LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, vehicleId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+      }
+    }
+  }
+
+  private static boolean isAccountPermanentVehicle(
+      Connection connection, long characterId, String vehicleId) throws SQLException {
+    if (!VehicleRideStore.hasTable(connection, "game_character")) {
+      return false;
+    }
+    long accountId = -1L;
+    try (PreparedStatement ps =
+        connection.prepareStatement(
+            "SELECT account_id FROM game_character WHERE id=? AND delete_at IS NULL")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          accountId = rs.getLong(1);
+        }
+      }
+    }
+    if (accountId <= 0) {
+      return false;
+    }
+    if (VehicleRideStore.hasTable(connection, "p14_permanent_vehicle")
+        && existsByOwnerAndId(
+            connection,
+            "SELECT 1 FROM p14_permanent_vehicle WHERE account_id=? AND vehicle_id=? LIMIT 1",
+            accountId,
+            vehicleId)) {
+      return true;
+    }
+    return VehicleRideStore.hasTable(connection, "p4_account_collection")
+        && existsByOwnerAndId(
+            connection,
+            "SELECT 1 FROM p4_account_collection WHERE account_id=? AND category='VEHICLE' AND collection_id=? LIMIT 1",
+            accountId,
+            vehicleId);
+  }
+
+  private static boolean existsByOwnerAndId(
+      Connection connection, String sql, long ownerId, String id) throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, ownerId);
+      ps.setString(2, id);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static long nowEpochSeconds(Clock clock) {

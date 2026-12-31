@@ -15,7 +15,9 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
+import java.util.function.ToDoubleFunction;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.GameContext;
 import org.jfzr.net.aoi.VillageMotionFields.MotionLimits;
 import org.jfzr.net.aoi.VillageMotionFields.MotionState;
@@ -52,6 +54,7 @@ public final class VillagePositionStream {
   private final SessionManager sessions;
   private final BiConsumer<Session, Packet> send;
   private final LongSupplier clock;
+  private final ToDoubleFunction<Session> moveSpeedMultiplier;
   private final double unitsPerMetre;
   private final MotionLimits limits;
   private final long origin;
@@ -163,17 +166,29 @@ public final class VillagePositionStream {
       return null;
     }
     return new VillagePositionStream(
-        context.sessions(), context::sendPacket, System::nanoTime, configuredUnitsPerMetre());
+        context.sessions(),
+        context::sendPacket,
+        System::nanoTime,
+        configuredUnitsPerMetre(),
+        session ->
+            VehicleValidationService.cachedTownMoveSpeedMultiplier(
+                context.database(), session, Map.of()));
   }
 
   public VillagePositionStream(SessionManager registry, BiConsumer<Session, Packet> sink,
       LongSupplier clock, double scale) {
+    this(registry, sink, clock, scale, session -> 1.0);
+  }
+
+  public VillagePositionStream(SessionManager registry, BiConsumer<Session, Packet> sink,
+      LongSupplier clock, double scale, ToDoubleFunction<Session> moveSpeedMultiplier) {
     if (!Double.isFinite(scale) || scale <= 0) {
       throw new IllegalArgumentException("a positive world-units-per-metre scale is required");
     }
     sessions = registry;
     send = sink;
     this.clock = clock;
+    this.moveSpeedMultiplier = moveSpeedMultiplier == null ? session -> 1.0 : moveSpeedMultiplier;
     unitsPerMetre = scale;
     int seatCapacity = configuredSeatCapacity();
     this.grid = new TieredInterestGrid(seatCapacity);
@@ -805,7 +820,10 @@ public final class VillagePositionStream {
       }
       elapsedSeconds = 0.0;
     }
-    double maxHoriz = (sameCtx ? state.horizBudget : limits.burstMetres()) + limits.maxSpeedMps() * elapsedSeconds;
+    double speedMult = resolveMoveSpeedMultiplier(session);
+    double maxHoriz =
+        (sameCtx ? state.horizBudget : limits.burstMetres())
+            + limits.maxSpeedMps() * speedMult * elapsedSeconds;
     double maxClimb = (sameCtx ? state.climbBudget : limits.climbBurstMetres()) + limits.maxClimbSpeedMps() * elapsedSeconds;
     double maxFall = (sameCtx ? state.fallBudget : limits.fallBurstMetres()) + limits.maxFallSpeedMps() * elapsedSeconds;
     double horiz = Math.hypot(position[0] - anchor[0], position[2] - anchor[2]) / unitsPerMetre;
@@ -817,6 +835,11 @@ public final class VillagePositionStream {
 
   private static float[] copyPoint(float[] pos) {
     return new float[] {pos[0], pos[1], pos[2]};
+  }
+
+  private double resolveMoveSpeedMultiplier(Session session) {
+    double value = moveSpeedMultiplier.applyAsDouble(session);
+    return Double.isFinite(value) && value > 1.0 ? value : 1.0;
   }
 
   private synchronized boolean acceptMotion(Session sender, float[] pos, StampKind kind, int stamp) {
@@ -838,7 +861,10 @@ public final class VillagePositionStream {
     }
     if (prev != null && prev.length >= 3) {
       double clamped = MotionLimits.clampElapsed(sameCtx ? (now - state.lastAcceptedNanos) / 1e9 : 0.0);
-      double availHoriz = (sameCtx ? state.horizBudget : limits.burstMetres()) + limits.maxSpeedMps() * clamped;
+      double speedMult = resolveMoveSpeedMultiplier(sender);
+      double availHoriz =
+          (sameCtx ? state.horizBudget : limits.burstMetres())
+              + limits.maxSpeedMps() * speedMult * clamped;
       double availClimb = (sameCtx ? state.climbBudget : limits.climbBurstMetres()) + limits.maxClimbSpeedMps() * clamped;
       double availFall = (sameCtx ? state.fallBudget : limits.fallBurstMetres()) + limits.maxFallSpeedMps() * clamped;
       double horiz = Math.hypot(pos[0] - prev[0], pos[2] - prev[2]) / unitsPerMetre;

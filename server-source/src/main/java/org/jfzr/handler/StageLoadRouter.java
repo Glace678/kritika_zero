@@ -8,6 +8,8 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.MonsterLootSync;
 import org.jfzr.game.StageBusinessFrames;
 import org.jfzr.protocol.EquipmentBuilder;
@@ -141,6 +143,10 @@ final class StageLoadRouter {
                   clientSession.equipmentSnapshot())));
     }
 
+    VehicleValidationService.restoreAndSyncTownRide(
+        game.ctx,
+        clientSession,
+        (sender, reply) -> Phase8GameplayRouter.broadcastToSameStage(game.ctx, sender, reply));
     TownServiceRouter.sendActualOtherPlayers(game, clientSession);
     log.info("[Game] village actor business state created");
   }
