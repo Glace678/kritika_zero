@@ -53,8 +53,8 @@ public final class BuildCoachService {
       Set<String> equippedSkills,
       BuildcraftSynergyService.ArchetypeRule rule) {
     GuideDocument.require(rule != null, "valid archetype rule required");
-    Set<String> items = BuildcraftSynergyService.normalizeIds(equippedItems);
-    Set<String> skills = BuildcraftSynergyService.normalizeIds(equippedSkills);
+    Set<String> items = BuildcraftSynergyService.normalizeIds(equippedItems, BuildcraftSynergyService.MAX_EQUIPPED_ITEMS, "equippedItems");
+    Set<String> skills = BuildcraftSynergyService.normalizeIds(equippedSkills, BuildcraftSynergyService.MAX_EQUIPPED_SKILLS, "equippedSkills");
     return buildDiagnosis(rule, items, skills, true);
   }
 
@@ -99,15 +99,22 @@ public final class BuildCoachService {
         rule.archetypeId(), activated, matchedItems, missingItems, matchedSkills, missingSkills);
   }
 
-  private static List<String> partition(Set<String> required, Set<String> owned, boolean present) {
-    Set<String> normalized = BuildcraftSynergyService.normalizeIds(required);
-    if (normalized.isEmpty()) {
+  private static List<String> partition(
+      Set<String> normalizedRequired, Set<String> owned, boolean present) {
+    if (normalizedRequired == null || normalizedRequired.isEmpty()) {
       return List.of();
     }
-    return normalized.stream()
-        .filter(id -> owned.contains(id) == present)
-        .sorted()
-        .toList();
+    List<String> out = new ArrayList<>();
+    for (String id : normalizedRequired) {
+      if (owned.contains(id) == present) {
+        out.add(id);
+      }
+    }
+    if (out.isEmpty()) {
+      return List.of();
+    }
+    Collections.sort(out);
+    return List.copyOf(out);
   }
 
   private static DamageFormulaEngine.Actor increased(

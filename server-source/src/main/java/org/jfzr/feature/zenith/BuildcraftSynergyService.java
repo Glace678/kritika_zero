@@ -9,6 +9,7 @@ package org.jfzr.feature.zenith;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -35,6 +36,12 @@ public final class BuildcraftSynergyService {
   public static final double MAX_TOTAL_HP = 1_000_000_000.0;
   public static final double MAX_CRIT_RATE = 1.0;
 
+  public static final int MAX_EQUIPPED_ITEMS = 64;
+  public static final int MAX_EQUIPPED_SKILLS = 128;
+  public static final int MAX_RULE_REQUIRED_IDS = 64;
+  public static final int MAX_RULES = 64;
+  public static final int MAX_ACTIVATIONS = 64;
+  public static final int MAX_ID_LENGTH = 128;
   public enum Dimension {
     EQUIPMENT(true),
     ENHANCE(true),
@@ -111,6 +118,10 @@ public final class BuildcraftSynergyService {
           throw new IllegalArgumentException("ArchetypeRule requiredClassId has invalid format");
         }
       }
+      if (archetypeId.strip().length() > MAX_ID_LENGTH) {
+        throw new IllegalArgumentException(
+            "ArchetypeRule archetypeId exceeds max length " + MAX_ID_LENGTH);
+      }
       if (minRequiredItems < 0 || minRequiredSkills < 0) {
         throw new IllegalArgumentException("ArchetypeRule minRequiredItems and minRequiredSkills must be >= 0");
       }
@@ -118,6 +129,8 @@ public final class BuildcraftSynergyService {
       requiredSkills = normalizeAndValidateIds(requiredSkills, "requiredSkills");
       requiredItems = normalizeValidatedIds(requiredItems, "requiredItems");
       requiredSkills = normalizeValidatedIds(requiredSkills, "requiredSkills");
+      requiredItems = normalizeIds(requiredItems, MAX_RULE_REQUIRED_IDS, "requiredItems");
+      requiredSkills = normalizeIds(requiredSkills, MAX_RULE_REQUIRED_IDS, "requiredSkills");
       if (minRequiredItems > requiredItems.size()) {
         throw new IllegalArgumentException("minRequiredItems exceeds deduplicated requiredItems size");
       }
@@ -188,6 +201,12 @@ public final class BuildcraftSynergyService {
 
   public List<ArchetypeActivation> evaluateArchetypes(
       Set<String> equippedItemIds, Set<String> equippedSkillIds, List<ArchetypeRule> rules) {
+    if (equippedItemIds != null && equippedItemIds.size() > MAX_EQUIPPED_ITEMS) {
+      throw new IllegalArgumentException("equippedItemIds exceeds max size " + MAX_EQUIPPED_ITEMS);
+    }
+    if (equippedSkillIds != null && equippedSkillIds.size() > MAX_EQUIPPED_SKILLS) {
+      throw new IllegalArgumentException("equippedSkillIds exceeds max size " + MAX_EQUIPPED_SKILLS);
+    }
     if (rules == null || rules.isEmpty()) {
       return List.of();
     }
@@ -242,10 +261,20 @@ public final class BuildcraftSynergyService {
 
   private List<ArchetypeActivation> evaluateNormalized(
       String role, Set<String> items, Set<String> skills, List<ArchetypeRule> rules) {
+    if (rules.size() > MAX_RULES) {
+      throw new IllegalArgumentException("rules exceeds max size " + MAX_RULES);
+    }
+    Set<String> items = normalizeIds(equippedItemIds, MAX_EQUIPPED_ITEMS, "equippedItemIds");
+    Set<String> skills = normalizeIds(equippedSkillIds, MAX_EQUIPPED_SKILLS, "equippedSkillIds");
+    Set<String> seenRuleIds = new HashSet<>(rules.size());
     List<ArchetypeActivation> out = new ArrayList<>(rules.size());
     for (ArchetypeRule rule : rules) {
       if (rule == null) {
         throw new IllegalArgumentException("ArchetypeRule must not be null");
+      }
+      String canonicalRuleId = rule.archetypeId().strip().toUpperCase(Locale.ROOT);
+      if (!seenRuleIds.add(canonicalRuleId)) {
+        throw new IllegalArgumentException("Duplicate archetypeId in rules: " + rule.archetypeId());
       }
       int reqItems = rule.minRequiredItems();
       int reqSkills = rule.minRequiredSkills();
@@ -286,6 +315,9 @@ public final class BuildcraftSynergyService {
       Map<Dimension, StatDelta> inputs,
       AppearanceSpec appearance,
       List<ArchetypeActivation> activations) {
+    if (activations != null && activations.size() > MAX_ACTIVATIONS) {
+      throw new IllegalArgumentException("activations exceeds max size " + MAX_ACTIVATIONS);
+    }
     double atk = 0.0;
     double crit = 0.0;
     double critDmg = 1.5;
@@ -363,14 +395,24 @@ public final class BuildcraftSynergyService {
   }
 
   static Set<String> normalizeIds(Set<String> raw) {
+  static Set<String> normalizeIds(Set<String> raw, int maxSize, String label) {
     if (raw == null || raw.isEmpty()) {
       return Set.of();
     }
-    Set<String> out = new LinkedHashSet<>();
+    if (raw.size() > maxSize) {
+      throw new IllegalArgumentException(label + " exceeds max size " + maxSize);
+    }
+    Set<String> out = new LinkedHashSet<>(raw.size());
     for (String id : raw) {
-      if (id != null && !id.isBlank()) {
-        out.add(id.strip());
+      if (id == null || id.isBlank()) {
+        continue;
       }
+      String stripped = id.strip();
+      if (stripped.length() > MAX_ID_LENGTH) {
+        throw new IllegalArgumentException(
+            label + " contains id exceeding max length " + MAX_ID_LENGTH);
+      }
+      out.add(stripped);
     }
     return out.isEmpty() ? Set.of() : Collections.unmodifiableSet(out);
   }
@@ -391,6 +433,9 @@ public final class BuildcraftSynergyService {
     }
     Set<String> normalizedRequired = normalizeIds(required);
     if (normalizedRequired.isEmpty()) {
+  private static int countOverlap(Set<String> equipped, Set<String> normalizedRequired) {
+    if (equipped == null || equipped.isEmpty()
+        || normalizedRequired == null || normalizedRequired.isEmpty()) {
       return 0;
     }
     int count = 0;
