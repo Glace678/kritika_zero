@@ -490,6 +490,11 @@ public final class StageClearRewardsRegression {
         || scalar(conn, "SELECT clear_exp FROM stage_clear_commit WHERE character_id=7 AND run_id='" + run + "'") != 0L) {
       throw new AssertionError("stage_clear_commit after 0x1B1D must record zero clear_gold and clear_exp");
     }
+    if (scalar(conn, "SELECT base_clear_gold FROM stage_clear_commit WHERE character_id=7 AND run_id='" + run + "'") != 120L
+        || scalar(conn, "SELECT base_clear_exp FROM stage_clear_commit WHERE character_id=7 AND run_id='" + run + "'") != 60L
+        || scalar(conn, "SELECT cleared_sectors FROM stage_clear_commit WHERE character_id=7 AND run_id='" + run + "'") != 0L) {
+      throw new AssertionError("stage_clear_commit after 0x1B1D must persist base_clear_gold=120, base_clear_exp=60, cleared_sectors=0");
+    }
     assertCrossPathState(conn, run, goldBefore + 145L + soloGold, xpBefore + 60L, gemsBefore + 1L,
         100L, 20L, 40L, 20L);
     assertUnifiedJournal(conn, run, 0L, 145L + soloGold);

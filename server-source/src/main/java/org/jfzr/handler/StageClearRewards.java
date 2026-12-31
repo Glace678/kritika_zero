@@ -13,8 +13,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import org.jfzr.balance.StageLedger;
 import org.jfzr.data.dao.CharacterDao;
@@ -28,11 +30,11 @@ import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
-
 import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
+import org.jfzr.redteam.guards.L061_StageSettlementModeGuard;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
 import static org.jfzr.handler.GameHandler.log;
@@ -49,7 +51,10 @@ final class StageClearRewards {
       long goldAfter,
       long expGranted,
       CharacterProgressionDao.Change progression,
-      String difficulty) {}
+      String difficulty,
+      int clearedSectors,
+      long baseClearExp,
+      long baseClearGold) {}
 
   static void handle(GameHandler game, Session clientSession, Packet packet) {
     byte[] currentBody = packet.body() == null ? new byte[0] : packet.body();
@@ -79,9 +84,13 @@ final class StageClearRewards {
     }
     String runId = session.dungeonRunId();
     float clearTimeSec = resolveAuthoritativeClearTimeSec(session, runId);
+    int clearedSectors =
+        L061_StageSettlementModeGuard.resolveAuthoritativeClearedSectors(
+            session.clearedSectors(), stageId);
     byte[] ackBody = rewriteClearPlayTime(body, clearTimeSec);
     var result = commitStageClear(game, character.id(), runId, stageId,
-        resolveDifficultyName(game, session.dungeonDifficulty()), clearTimeSec, ackBody);
+        resolveDifficultyName(game, session.dungeonDifficulty()), clearTimeSec, ackBody,
+        clearedSectors);
     if (result.committed()) {
       publishClearUpdates(game, session, character, stageId, runId, result);
       return ackBody;
@@ -143,17 +152,18 @@ final class StageClearRewards {
   }
 
   private static ClearCommitResult commitStageClear(GameHandler game, long charId, String runId,
-      String stageId, String difficulty, float clearTimeSec, byte[] body) {
+      String stageId, String difficulty, float clearTimeSec, byte[] body, int clearedSectors) {
     try (Connection conn = game.ctx.database().open()) {
       var daily = DailyMissionSync.forStageSettlement(game.ctx);
-      return commit(conn, charId, runId, stageId, difficulty, clearTimeSec, body, daily);
+      return commit(conn, charId, runId, stageId, difficulty, clearTimeSec, body, daily,
+          clearedSectors);
     } catch (Exception failure) {
       log.warn(
           "[Game] StageClear settlement failed char={} run={}: {}",
           charId,
           runId,
           failure.getMessage());
-      return new ClearCommitResult(false, false, false, 0L, 0L, 0L, null, difficulty);
+      return new ClearCommitResult(false, false, false, 0L, 0L, 0L, null, difficulty, 0, 0L, 0L);
     }
   }
 
@@ -166,7 +176,7 @@ final class StageClearRewards {
       float seconds,
       byte[] body)
       throws Exception {
-    return commit(conn, charId, runId, stageId, difficulty, seconds, body, null);
+    return commit(conn, charId, runId, stageId, difficulty, seconds, body, null, 0);
   }
 
   static ClearCommitResult commit(
@@ -179,12 +189,32 @@ final class StageClearRewards {
       byte[] body,
       DailyMissionService daily)
       throws Exception {
+    return commit(conn, charId, runId, stageId, difficulty, seconds, body, daily, 0);
+  }
+
+  static ClearCommitResult commit(
+      Connection conn,
+      long charId,
+      String runId,
+      String stageId,
+      String difficulty,
+      float seconds,
+      byte[] body,
+      DailyMissionService daily,
+      int clearedSectors)
+      throws Exception {
+    int normalizedSectors =
+        clearedSectors > 0
+            ? L061_StageSettlementModeGuard.resolveAuthoritativeClearedSectors(clearedSectors)
+            : 0;
     try (Statement setup = conn.createStatement()) {
       setup.execute("PRAGMA busy_timeout=5000");
       ensureClearCommitTable(setup);
     }
     try (var tx = new org.jfzr.feature.WriteTxn(conn)) {
-      var result = executeClearTxn(conn, charId, runId, stageId, difficulty, seconds, body);
+      var result =
+          executeClearTxn(
+              conn, charId, runId, stageId, difficulty, seconds, body, normalizedSectors);
       if (result.committed()) {
         if (daily != null) {
           daily.record(conn, charId, "clear:" + runId, DailyMissionRules.Event.STAGE_CLEAR, stageId);
@@ -202,8 +232,30 @@ final class StageClearRewards {
             + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL,"
             + "difficulty TEXT NOT NULL, clear_time_sec REAL NOT NULL, clear_exp INTEGER NOT NULL,"
             + "clear_gold INTEGER NOT NULL, body_hash TEXT NOT NULL,"
+            + "cleared_sectors INTEGER NOT NULL DEFAULT 0,"
+            + "base_clear_exp INTEGER NOT NULL DEFAULT 0,"
+            + "base_clear_gold INTEGER NOT NULL DEFAULT 0,"
             + "committed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,"
             + "PRIMARY KEY(character_id, run_id))");
+    ensureClearCommitColumns(stmt);
+  }
+
+  private static void ensureClearCommitColumns(Statement stmt) throws SQLException {
+    Set<String> columns = new HashSet<>();
+    try (ResultSet rs = stmt.executeQuery("PRAGMA table_info(stage_clear_commit)")) {
+      while (rs.next()) {
+        String name = rs.getString(2);
+        if (name != null) {
+          columns.add(name.toLowerCase(Locale.ROOT));
+        }
+      }
+    }
+    String[] required = {"cleared_sectors", "base_clear_exp", "base_clear_gold"};
+    for (String col : required) {
+      if (!columns.contains(col)) {
+        stmt.execute("ALTER TABLE stage_clear_commit ADD COLUMN " + col + " INTEGER NOT NULL DEFAULT 0");
+      }
+    }
   }
 
   private static ClearCommitResult executeClearTxn(
@@ -213,20 +265,22 @@ final class StageClearRewards {
       String stageId,
       String difficulty,
       float clearTimeSec,
-      byte[] body)
+      byte[] body,
+      int clearedSectors)
       throws Exception {
     if (rowExists(
         conn,
         "SELECT 1 FROM stage_clear_commit WHERE character_id=? AND run_id=?",
         charId,
         runId)) {
-      return new ClearCommitResult(false, true, false, 0L, 0L, 0L, null, difficulty);
+      return new ClearCommitResult(false, true, false, 0L, 0L, 0L, null, difficulty, 0, 0L, 0L);
     }
     boolean settledByCard = alreadySettledByCard(conn, charId, runId);
-    long[] rewards =
-        settledByCard ? new long[] {0L, 0L} : readStageClearRewards(conn, stageId, difficulty);
-    long expAward = rewards[0];
-    long goldAward = rewards[1];
+    long[] baseRewards = readStageClearRewards(conn, stageId, difficulty);
+    long baseExp = baseRewards[0];
+    long baseGold = baseRewards[1];
+    long expAward = settledByCard ? 0L : baseExp;
+    long goldAward = settledByCard ? 0L : baseGold;
     long goldBefore = readCharacterGold(conn, charId);
     long goldAfter =
         goldAward > 0L ? applyCharacterGold(conn, charId, goldBefore, goldAward) : goldBefore;
@@ -241,20 +295,24 @@ final class StageClearRewards {
             == StageLicenseClear.Result.RECORDED;
     long goldDelta = goldAfter - goldBefore;
     insertClearCommit(
-        conn, charId, runId, stageId, difficulty, clearTimeSec, appliedExp, goldDelta, body);
+        conn, charId, runId, stageId, difficulty, clearTimeSec, appliedExp, goldDelta, body,
+        clearedSectors, baseExp, baseGold);
     if (UnifiedGameLedgerRepository.enabled() && goldDelta > 0L) {
       StageGoldJournal.recordClear(conn, charId, runId, goldBefore, goldAfter, goldDelta);
     }
     return new ClearCommitResult(
-        true, false, licenseRecorded, goldBefore, goldAfter, appliedExp, prog, difficulty);
+        true, false, licenseRecorded, goldBefore, goldAfter, appliedExp, prog, difficulty,
+        clearedSectors, baseExp, baseGold);
   }
 
   private static void insertClearCommit(Connection conn, long charId, String runId, String stageId,
-      String difficulty, float clearTimeSec, long exp, long gold, byte[] body) throws SQLException {
+      String difficulty, float clearTimeSec, long exp, long gold, byte[] body,
+      int clearedSectors, long baseExp, long baseGold) throws SQLException {
     String sql =
         "INSERT OR IGNORE INTO stage_clear_commit"
-            + "(character_id,run_id,stage_id,difficulty,clear_time_sec,clear_exp,clear_gold,body_hash)"
-            + " VALUES(?,?,?,?,?,?,?,?)";
+            + "(character_id,run_id,stage_id,difficulty,clear_time_sec,clear_exp,clear_gold,"
+            + "body_hash,cleared_sectors,base_clear_exp,base_clear_gold)"
+            + " VALUES(?,?,?,?,?,?,?,?,?,?,?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, charId);
       ps.setString(2, runId);
@@ -264,6 +322,9 @@ final class StageClearRewards {
       ps.setLong(6, exp);
       ps.setLong(7, gold);
       ps.setString(8, sha256Short(body));
+      ps.setInt(9, clearedSectors);
+      ps.setLong(10, baseExp);
+      ps.setLong(11, baseGold);
       if (ps.executeUpdate() != 1) {
         throw new SQLException("Stage-clear receipt was not persisted");
       }
@@ -274,7 +335,8 @@ final class StageClearRewards {
   private static void verifyClearCommit(Connection conn, long charId, String runId,
       String stageId, float seconds, byte[] body, ClearCommitResult result) throws SQLException {
     String sql = """
-        SELECT stage_id,difficulty,clear_time_sec,clear_exp,clear_gold,body_hash
+        SELECT stage_id,difficulty,clear_time_sec,clear_exp,clear_gold,body_hash,
+               cleared_sectors,base_clear_exp,base_clear_gold
         FROM stage_clear_commit WHERE character_id=? AND run_id=?
         """;
     try (var query = conn.prepareStatement(sql)) {
@@ -298,7 +360,10 @@ final class StageClearRewards {
         && row.getFloat(3) == seconds
         && row.getLong(4) == result.expGranted()
         && row.getLong(5) == result.goldAfter() - result.goldBefore()
-        && sha256Short(body).equals(row.getString(6));
+        && sha256Short(body).equals(row.getString(6))
+        && row.getInt(7) == result.clearedSectors()
+        && row.getLong(8) == result.baseClearExp()
+        && row.getLong(9) == result.baseClearGold();
   }
 
   private static boolean alreadySettledByCard(Connection conn, long charId, String runId)
