@@ -2763,7 +2763,9 @@ public final class P12CombatReportRegression {
       check(
           FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.HP,
           "SEC-01 3C second 50% heal within 2s triggers HP");
-      check(session.combatPlayerHp() == 6_000.0, "SEC-01 3C second 50% heal blocked");
+      check(
+          session.combatPlayerHp() == 1_000.0,
+          "SEC-01 3C heal reports preserve authoritative HP");
 
       int[] serials = new int[20];
       int[] deltas = new int[20];
