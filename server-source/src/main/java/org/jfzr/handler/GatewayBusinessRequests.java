@@ -115,13 +115,25 @@ final class GatewayBusinessRequests {
   }
 
   private void onRequestSwitchChannel(Session clientSession, Packet packet) {
+    if (clientSession == null
+        || clientSession.isRevoked()
+        || clientSession.shutdownRequested()
+        || clientSession.switchChannelRequested()) {
+      if (clientSession != null && clientSession.channel() != null) {
+        clientSession.channel().close();
+      }
+      return;
+    }
     log.info(
         "[Gateway] RequestSwitchChannel \u6536\u5230 body={} \u2192 \u56de AllowSwitchChannel",
         Hex.toHex(packet.body()));
     try {
       Packet reply = this.loginFrames.byOpcode(clientSession, 28780);
       clientSession.switchChannelRequested(true);
-      this.ctx.sendPacket(clientSession, reply);
+      clientSession.revoke();
+      if (clientSession.channel() != null) {
+        this.ctx.sendPacketAndClose(clientSession, reply);
+      }
     } catch (IllegalArgumentException rejected) {
       handleRejectedRequest(clientSession, "4761", rejected, true);
     }
