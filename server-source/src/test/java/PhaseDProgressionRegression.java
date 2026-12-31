@@ -1346,15 +1346,21 @@ public final class PhaseDProgressionRegression {
         catch (IllegalArgumentException ex) { throw ex; }
         catch (Exception ex) { throw new AssertionError(ex); }
       }, "p3_worn referenced equipment must be rejected by DisassembleService");
+      expectIllegalArg(() -> {
+        try { svc.execute(1L, List.of(new DisassembleService.Slot(0, 4))); }
+        catch (IllegalArgumentException ex) { throw ex; }
+        catch (Exception ex) { throw new AssertionError(ex); }
+      }, "unexpired timed equipment must be rejected by DisassembleService");
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
-          && queryLong(db, "SELECT count(*) FROM character_inventory WHERE id IN (101,102,103)") == 3,
+          && queryLong(db, "SELECT count(*) FROM character_inventory WHERE id IN (101,102,103,105)") == 4,
           "rejected disassemble calls must preserve gold and equipment");
-      svc.execute(1L, List.of(new DisassembleService.Slot(0, 3), new DisassembleService.Slot(0, 4)));
-      check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id IN (104,105)") == 0
+      svc.execute(1L, List.of(new DisassembleService.Slot(0, 3)));
+      check(queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=104") == 0
+          && queryLong(db, "SELECT count(*) FROM character_inventory WHERE id=105") == 1
           && queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=104") == 0
           && queryLong(db, "SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=104") == 0
-          && queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE item_id='Material_Ore'") == 4,
-          "normal and unexpired disassemble must grant outputs and delete enchant/jewel orphans");
+          && queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory WHERE item_id='Material_Ore'") == 2,
+          "permanent disassemble must grant outputs and delete enchant/jewel orphans while keeping timed gear");
     } finally {
       Files.deleteIfExists(dbPath);
     }

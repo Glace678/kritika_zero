@@ -287,7 +287,7 @@ public final class DisassembleService {
         JOIN inventory_tab_map m ON m.code=i.InventoryTab AND m.tab_value=v.tab AND m.code='EQUIPMENT_TAB' AND m.scope='ROLE'
         WHERE v.character_id=? AND v.equipped=0 AND v.stack_count=1 AND v.tab=? AND v.slot_index=?""");
     if (TradeModels.columnExists(connection, "character_inventory", "expire_time")) {
-      sql.append(" AND (COALESCE(v.expire_time,'')='' OR julianday(v.expire_time)>julianday('now'))");
+      sql.append(" AND COALESCE(v.expire_time,'')=''");
     }
     if (TradeModels.tableExists(connection, "character_equipment")) {
       sql.append(" AND NOT EXISTS(SELECT 1 FROM character_equipment e WHERE e.instance_id=v.id)");
