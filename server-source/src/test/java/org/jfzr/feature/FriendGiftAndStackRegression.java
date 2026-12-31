@@ -36,6 +36,7 @@ public final class FriendGiftAndStackRegression {
   private final Database db;
   private final P12WaveStateDao dao;
   private final Session alice = actor(101, ACCT_A, "Alice");
+  private final Session aliceAlt = actor(104, ACCT_A, "Alice");
   private final Session bob = actor(102, ACCT_B, "Bob");
   private final Session casey = actor(103, ACCT_C, "Casey");
 
@@ -66,6 +67,7 @@ public final class FriendGiftAndStackRegression {
           + "(" + ACCT_A + ",'Alice'),(" + ACCT_B + ",'Bob'),(" + ACCT_C + ",'Casey')");
       st.execute("INSERT INTO game_character(id,account_id,slot_index,name,level,gold) VALUES "
           + "(101," + ACCT_A + ",0,'Wind',50,1000),"
+          + "(104," + ACCT_A + ",1,'Breeze',40,1000),"
           + "(102," + ACCT_B + ",0,'Snow',45,1000),"
           + "(103," + ACCT_C + ",0,'Rain',60,1000)");
     }
@@ -184,13 +186,17 @@ public final class FriendGiftAndStackRegression {
     expect(alice, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
     check(dao.loadEventProgress(102, "best_friend_pending_acct:" + ACCT_A) == 5,
         "6th send mutated best_friend_pending_acct");
-    check(dao.loadEventProgress(101, "best_friend_stack:default") == 5, "6th send mutated best_friend_stack");
+    check(accountProgress(ACCT_A, "best_friend_stack:default") == 5,
+        "6th send mutated best_friend_stack");
+    verifyStackInfo(alice, "default", 5, List.of());
 
     // 2. Receive up to daily cap (5) succeeds and advances Bob's stack count
     for (int i = 1; i <= 5; i++) {
       expect(bob, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Alice"), true);
     }
-    check(dao.loadEventProgress(102, "best_friend_stack:default") == 5, "bob stack count not incremented");
+    check(accountProgress(ACCT_B, "best_friend_stack:default") == 5,
+        "bob stack count not incremented");
+    verifyStackInfo(bob, "default", 5, List.of());
 
     // 3. Query RequestBestFriendStackEventInfo (0x9BEC): BestFriendStackCount == 5, RewardStackList == []
     verifyStackInfo(alice, "default", 5, List.of());
@@ -255,20 +261,128 @@ public final class FriendGiftAndStackRegression {
     reader.done();
   }
 
-  private void run() throws Exception {
-    testFriendDailyLimitAndCanSend();
-    testBestFriendDailyLimitAndStackClosure();
-    P12WaveRouter.flushBatchEngine(db);
-    check(P12WaveRouter.batchEngineFor(db).errors() == 0, "unexpected SQL error");
-    System.out.println("{\"assertions\":" + checks.get() + ",\"result\":\"PASS\"}");
+  private long accountProgress(long accountId, String key) throws Exception {
+    return scalarLong("SELECT COALESCE((SELECT progress_value FROM p12_best_friend_account_progress "
+        + "WHERE account_id=" + accountId + " AND progress_key='" + key + "'), 0)");
   }
 
-  public static void main(String[] args) throws Exception {
-    Path dir = Files.createTempDirectory("friend-gift-stack-");
+  private void bindBestFriends(
+      Session requester, String targetLogin, long targetAcct,
+      Session responder, String requesterLogin, long requesterAcct) {
+    expect(requester, P12FriendMentorService.OP_ADD_BEST_FRIEND, target(targetLogin, targetAcct), true);
+    expect(responder, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND,
+        bestResp(2, requesterAcct, requesterLogin), true);
+  }
+
+  private void testAltRebindKeepsDailySendAndRecvLimits() throws Exception {
+    // 场景 1：A1 与 Bob 完成 5 次发送和 5 次接收后解绑，切换同账号小号 A2 重绑，第 6 次发送/接收均被拒绝
+    bindBestFriends(alice, "Bob", ACCT_B, bob, "Alice", ACCT_A);
+    for (int i = 1; i <= 5; i++) {
+      expect(alice, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+      expect(bob, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+      expect(alice, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Bob"), true);
+    }
+    expect(alice, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
+
+    bindBestFriends(aliceAlt, "Bob", ACCT_B, bob, "Alice", ACCT_A);
+    long pendingBefore = dao.loadEventProgress(102, "best_friend_pending_acct:" + ACCT_A);
+    expect(aliceAlt, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
+    check(dao.loadEventProgress(102, "best_friend_pending_acct:" + ACCT_A) == pendingBefore,
+        "alt 6th send mutated pending");
+
+    // 预置 1 份来自 Bob 的待领礼盒，确保拒绝原因来自 daily_present_recv_limit 且事务回滚不吞待领
+    exec("INSERT OR REPLACE INTO p12_event_progress(character_id,event_key,progress_value,updated_at) "
+        + "VALUES (104,'best_friend_pending_acct:" + ACCT_B + "',1,1700000000000)");
+    expect(aliceAlt, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Bob"), false);
+    check(dao.loadEventProgress(104, "best_friend_pending_acct:" + ACCT_B) == 1,
+        "alt 6th recv consumed pending on rejection");
+
+    // 改绑 Casey 由 Casey 实际发 1 份礼盒，验证 A2 跨挚友第 6 次接收同样被拒绝
+    expect(aliceAlt, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
+    bindBestFriends(aliceAlt, "Casey", ACCT_C, casey, "Alice", ACCT_A);
+    expect(casey, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+    expect(aliceAlt, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Casey"), false);
+    check(dao.loadEventProgress(104, "best_friend_pending_acct:" + ACCT_C) == 1,
+        "cross-partner 6th recv consumed pending on rejection");
+  }
+
+  private void testSwitchPartnerKeepsDailySendLimit() throws Exception {
+    // 场景 2：A1 当日向 Bob 发送 5 次后解绑并改绑 Casey，向 Casey 第 6 次发送被 daily_present_send_limit 拒绝
+    bindBestFriends(alice, "Bob", ACCT_B, bob, "Alice", ACCT_A);
+    for (int i = 1; i <= 5; i++) {
+      expect(alice, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+    }
+    expect(alice, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
+    bindBestFriends(alice, "Casey", ACCT_C, casey, "Alice", ACCT_A);
+    expect(alice, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, false);
+    check(dao.loadEventProgress(103, "best_friend_pending_acct:" + ACCT_A) == 0,
+        "switch-partner 6th send mutated Casey pending");
+  }
+
+  private void testCrossCharacterStackShareAndClaimDedup() throws Exception {
+    // 场景 3：A1 推进叠层至 3，切换 A2 可见同一计数与已领档位，且重复领取档位 1 被拒绝无重复发放
+    exec("INSERT INTO gameplay_setting VALUES "
+        + "('best_friend_stack_reward:default:1','gold:5000,points:100,item:Event_BestFriend_Box:1','test')");
+    bindBestFriends(alice, "Bob", ACCT_B, bob, "Alice", ACCT_A);
+    for (int i = 1; i <= 3; i++) {
+      expect(alice, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+    }
+    verifyStackInfo(aliceAlt, "default", 3, List.of());
+
+    byte[] claimTier1 = new PacketWriter().bytes(wide("default")).u32(1).toByteArray();
+    expect(alice, P12FriendMentorService.OP_BEST_STACK_COMPLETE, claimTier1, true);
+    check(scalarLong("SELECT gold FROM game_character WHERE id=101") == 6000L, "A1 tier 1 gold missing");
+    check(dao.loadEventProgress(101, "friendship_points") == 100, "A1 tier 1 points missing");
+    check(scalarLong("SELECT stack_count FROM character_inventory WHERE character_id=101 "
+        + "AND item_id='Event_BestFriend_Box'") == 1L, "A1 tier 1 item missing");
+
+    expect(aliceAlt, P12FriendMentorService.OP_BEST_STACK_COMPLETE, claimTier1, false);
+    check(scalarLong("SELECT gold FROM game_character WHERE id=104") == 1000L, "A2 duplicate claim granted gold");
+    check(dao.loadEventProgress(104, "friendship_points") == 0, "A2 duplicate claim granted points");
+    check(scalarLong("SELECT COUNT(*) FROM character_inventory WHERE character_id=104") == 0L,
+        "A2 duplicate claim granted item");
+    verifyStackInfo(aliceAlt, "default", 3, List.of(1));
+  }
+
+  private void testLegacyProgressBackfillOnFirstInit() throws Exception {
+    // 场景 4：首次初始化 p12_best_friend_account_progress 时幂等回填旧表（叠层取 MAX，已领取并集，不删旧行）
+    dao.loadEventProgress(101, "init");
+    exec("INSERT INTO gameplay_setting VALUES "
+        + "('best_friend_stack_reward:default:1','gold:5000','test'),"
+        + "('best_friend_stack_reward:default:2','gold:7000','test')");
+    exec("INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at) VALUES "
+        + "(101,'best_friend_stack:default',4,1700000000100),"
+        + "(104,'best_friend_stack:default',2,1700000000200),"
+        + "(101,'best_friend_stack_claimed:default:1',1,1700000000100),"
+        + "(104,'best_friend_stack_claimed:default:2',1,1700000000200)");
+    verifyStackInfo(aliceAlt, "default", 4, List.of(1, 2));
+    expect(aliceAlt, P12FriendMentorService.OP_BEST_STACK_COMPLETE,
+        new PacketWriter().bytes(wide("default")).u32(1).toByteArray(), false);
+    expect(alice, P12FriendMentorService.OP_BEST_STACK_COMPLETE,
+        new PacketWriter().bytes(wide("default")).u32(2).toByteArray(), false);
+    check(dao.loadEventProgress(101, "best_friend_stack:default") == 4,
+        "legacy p12_event_progress row unexpectedly deleted");
+  }
+
+  private int finishAndCount() throws Exception {
+    P12WaveRouter.flushBatchEngine(db);
+    check(P12WaveRouter.batchEngineFor(db).errors() == 0, "unexpected SQL error");
+    return checks.get();
+  }
+
+  @FunctionalInterface
+  private interface ScenarioRunner {
+    void run(FriendGiftAndStackRegression suite) throws Exception;
+  }
+
+  private static int runIsolated(String prefix, ScenarioRunner runner) throws Exception {
+    Path dir = Files.createTempDirectory(prefix);
     Path dbPath = dir.resolve("synthetic.db");
     try (Database db = new Database(dbPath.toString())) {
       try {
-        new FriendGiftAndStackRegression(db).run();
+        FriendGiftAndStackRegression suite = new FriendGiftAndStackRegression(db);
+        runner.run(suite);
+        return suite.finishAndCount();
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -278,5 +392,22 @@ public final class FriendGiftAndStackRegression {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
+  }
+
+  public static void main(String[] args) throws Exception {
+    int totalAssertions = 0;
+    totalAssertions += runIsolated("friend-gift-stack-", suite -> {
+      suite.testFriendDailyLimitAndCanSend();
+      suite.testBestFriendDailyLimitAndStackClosure();
+    });
+    totalAssertions += runIsolated("friend-alt-rebind-",
+        FriendGiftAndStackRegression::testAltRebindKeepsDailySendAndRecvLimits);
+    totalAssertions += runIsolated("friend-switch-partner-",
+        FriendGiftAndStackRegression::testSwitchPartnerKeepsDailySendLimit);
+    totalAssertions += runIsolated("friend-stack-share-",
+        FriendGiftAndStackRegression::testCrossCharacterStackShareAndClaimDedup);
+    totalAssertions += runIsolated("friend-legacy-backfill-",
+        FriendGiftAndStackRegression::testLegacyProgressBackfillOnFirstInit);
+    System.out.println("{\"assertions\":" + totalAssertions + ",\"result\":\"PASS\"}");
   }
 }

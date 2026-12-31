@@ -1,5 +1,5 @@
 /* 【模块职责】在同一事务中核验好友、挚友独立表、拒绝申请选项与双向赠礼计数。
- * 【上游入口与下游输出】FriendRequests 读写 p12_friend_relation、p12_best_friend_relation、p12_player_preferences 与 p12_event_progress。
+ * 【上游入口与下游输出】FriendRequests 读写 p12_friend_relation、p12_best_friend_relation、p12_best_friend_account_progress、p12_player_preferences 与 p12_event_progress。
  * 【线程模型与不变量】仅使用上层 DAO 的事务连接。账号挚友与角色好友/黑名单分表隔离，一次领取必须对应一条尚未领取的发送记录，不生成物品。
  * 【安全修改指南（供人类与轻量 AI 阅读）】改关系类型或收件规则后运行 ZenithSocialRegression。
  */
@@ -17,10 +17,9 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
-import java.util.TreeSet;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 
@@ -40,6 +39,7 @@ public final class FriendLedger {
   private final Connection connection;
   private final CommunityIdentity actor;
   private boolean bestFriendSchemaReady;
+  private boolean accountProgressSchemaReady;
 
   FriendLedger(Connection connection, CommunityIdentity actor) {
     this.connection = connection;
@@ -71,6 +71,53 @@ public final class FriendLedger {
       statement.execute("DELETE FROM p12_friend_relation WHERE relation_type='BEST_FRIEND'");
     }
     bestFriendSchemaReady = true;
+  }
+
+  private void ensureBestFriendAccountProgressSchema() throws SQLException {
+    if (accountProgressSchemaReady) {
+      return;
+    }
+    try (Statement statement = connection.createStatement()) {
+      statement.execute(
+          """
+          CREATE TABLE IF NOT EXISTS p12_best_friend_account_progress (
+            account_id INTEGER NOT NULL,
+            progress_key TEXT NOT NULL,
+            progress_value INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (account_id, progress_key)
+          )
+          """);
+      if (CommunityIdentity.hasTables(connection, "p12_event_progress")) {
+        backfillLegacyAccountProgress(statement);
+      }
+    }
+    accountProgressSchemaReady = true;
+  }
+
+  private void backfillLegacyAccountProgress(Statement statement) throws SQLException {
+    statement.execute(
+        """
+        INSERT INTO p12_best_friend_account_progress(account_id,progress_key,progress_value,updated_at)
+        SELECT ch.account_id, p.event_key, MAX(p.progress_value), MAX(p.updated_at)
+        FROM p12_event_progress p
+        JOIN game_character ch ON ch.id=p.character_id
+        WHERE substr(p.event_key,1,18)='best_friend_stack:' AND p.progress_value>0
+        GROUP BY ch.account_id, p.event_key
+        ON CONFLICT(account_id,progress_key) DO UPDATE SET
+          progress_value=MAX(p12_best_friend_account_progress.progress_value,excluded.progress_value),
+          updated_at=MAX(p12_best_friend_account_progress.updated_at,excluded.updated_at)
+        WHERE excluded.progress_value>p12_best_friend_account_progress.progress_value
+        """);
+    statement.execute(
+        """
+        INSERT OR IGNORE INTO p12_best_friend_account_progress(account_id,progress_key,progress_value,updated_at)
+        SELECT ch.account_id, p.event_key, 1, MAX(p.updated_at)
+        FROM p12_event_progress p
+        JOIN game_character ch ON ch.id=p.character_id
+        WHERE substr(p.event_key,1,26)='best_friend_stack_claimed:' AND p.progress_value>0
+        GROUP BY ch.account_id, p.event_key
+        """);
   }
 
   void denyInvites(boolean deny) throws SQLException {
@@ -549,10 +596,11 @@ public final class FriendLedger {
     int actorAnchor = ownBestAnchor(target);
     if (receive) {
       consumeBestPending(actorAnchor, account, peer);
-      incrementCapped(actorAnchor, "best_recv_day:" + day, MAX_BEST_RECV_DAILY, "daily_present_recv_limit");
+      incrementAccountCapped(
+          actor.accountId(), "best_recv_day:" + day, MAX_BEST_RECV_DAILY, "daily_present_recv_limit");
     } else {
-      incrementCapped(actorAnchor, "best_sent_day:" + day + ":" + account,
-          MAX_BEST_SEND_DAILY, "daily_present_send_limit");
+      incrementAccountCapped(
+          actor.accountId(), "best_sent_day:" + day, MAX_BEST_SEND_DAILY, "daily_present_send_limit");
       increment(peer, "best_friend_pending_acct:" + actor.accountId());
     }
     increment(actorAnchor, "best_friend_gifts");
@@ -638,100 +686,54 @@ public final class FriendLedger {
     return FriendQueries.findRelationMeta(connection, actor.characterId(), targetName, kind);
   }
 
-  int accountStackAnchor() throws SQLException {
-    if (CommunityIdentity.hasTables(connection, "p12_best_friend_relation")) {
-      String bestSql = """
-          SELECT MIN(rel.character_id) FROM p12_best_friend_relation rel
-          JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
-          WHERE ch.account_id=?
-          """;
-      int bestAnchor = queryInt(bestSql, actor.accountId());
-      if (bestAnchor > 0) {
-        return bestAnchor;
-      }
-    }
-    String charSql = "SELECT MIN(id) FROM game_character WHERE account_id=? AND delete_at IS NULL";
-    int minChar = queryInt(charSql, actor.accountId());
-    return minChar > 0 ? minChar : actor.characterId();
-  }
-
-  int readAccountStackProgress(int scopeId, String accountKey, String legacyKey)
+  int incrementAccountCapped(long accountId, String key, int maxInclusive, String reason)
       throws SQLException {
-    int accountValue = readProgress(scopeId, accountKey);
-    String legacySql = """
-        SELECT COALESCE(MAX(p.progress_value), 0) FROM p12_event_progress p
-        JOIN game_character ch ON ch.id=p.character_id
-        WHERE ch.account_id=? AND p.event_key=?
+    ensureBestFriendAccountProgressSchema();
+    String sql = """
+        INSERT INTO p12_best_friend_account_progress(account_id,progress_key,progress_value,updated_at)
+        VALUES(?,?,1,?)
+        ON CONFLICT(account_id,progress_key) DO UPDATE SET
+          progress_value=progress_value+1,updated_at=excluded.updated_at
+        WHERE progress_value>=0 AND progress_value<?
+        RETURNING progress_value
         """;
-    int legacyValue = queryInt(legacySql, actor.accountId(), legacyKey);
-    return Math.max(accountValue, legacyValue);
+    return (int) returningRowId(
+        sql, reason, accountId, key, System.currentTimeMillis(), maxInclusive);
   }
 
-  void writeProgress(int characterId, String key, int value) throws SQLException {
+  int readAccountProgress(long accountId, String key) throws SQLException {
+    ensureBestFriendAccountProgressSchema();
     String sql = """
-        INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
-        VALUES(?,?,?,?)
-        ON CONFLICT(character_id,event_key) DO UPDATE SET
-          progress_value=excluded.progress_value,updated_at=excluded.updated_at
+        SELECT progress_value FROM p12_best_friend_account_progress
+        WHERE account_id=? AND progress_key=?
         """;
-    executeUpdate(sql, characterId, key, value, System.currentTimeMillis());
+    return queryInt(sql, accountId, key);
   }
 
-  boolean hasAccountProgress(String legacyKey) throws SQLException {
+  boolean claimAccountKeyOnce(long accountId, String key) throws SQLException {
+    ensureBestFriendAccountProgressSchema();
     String sql = """
-        SELECT 1 FROM p12_event_progress p
-        JOIN game_character ch ON ch.id=p.character_id
-        WHERE ch.account_id=? AND p.event_key=? AND p.progress_value>0
-        LIMIT 1
-        """;
-    return exists(sql, actor.accountId(), legacyKey);
-  }
-
-  boolean claimProgressOnce(int characterId, String key) throws SQLException {
-    String sql = """
-        INSERT OR IGNORE INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
+        INSERT OR IGNORE INTO p12_best_friend_account_progress(account_id,progress_key,progress_value,updated_at)
         VALUES(?,?,1,?)
         """;
-    return executeUpdate(sql, characterId, key, System.currentTimeMillis()) == 1;
+    return executeUpdate(sql, accountId, key, System.currentTimeMillis()) == 1;
   }
 
-  Set<Integer> listAccountClaimedStackTiers(
-      int scopeId, String accountPrefix, String legacyPrefix) throws SQLException {
-    Set<Integer> tiers = new TreeSet<>();
-    String acctSql = """
-        SELECT event_key FROM p12_event_progress
-        WHERE character_id=? AND progress_value>0 AND substr(event_key,1,?)=?
+  List<String> listAccountClaimedKeys(long accountId, String prefix) throws SQLException {
+    ensureBestFriendAccountProgressSchema();
+    String sql = """
+        SELECT progress_key FROM p12_best_friend_account_progress
+        WHERE account_id=? AND progress_value>0 AND substr(progress_key,1,?)=?
+        ORDER BY progress_key ASC
         """;
-    collectPositiveTiers(acctSql, accountPrefix, tiers, scopeId, accountPrefix.length(), accountPrefix);
-    String legacySql = """
-        SELECT p.event_key FROM p12_event_progress p
-        JOIN game_character ch ON ch.id=p.character_id
-        WHERE ch.account_id=? AND p.progress_value>0 AND substr(p.event_key,1,?)=?
-        """;
-    collectPositiveTiers(
-        legacySql, legacyPrefix, tiers, actor.accountId(), legacyPrefix.length(), legacyPrefix);
-    return tiers;
-  }
-
-  private void collectPositiveTiers(
-      String sql, String prefix, Set<Integer> tiers, Object... arguments) throws SQLException {
-    try (PreparedStatement statement = prepare(sql, arguments);
+    List<String> keys = new ArrayList<>();
+    try (PreparedStatement statement = prepare(sql, accountId, prefix.length(), prefix);
         ResultSet rows = statement.executeQuery()) {
       while (rows.next()) {
-        parsePositiveTier(rows.getString(1).substring(prefix.length()), tiers);
+        keys.add(rows.getString(1));
       }
     }
-  }
-
-  private static void parsePositiveTier(String suffix, Set<Integer> tiers) {
-    try {
-      int tier = Integer.parseInt(suffix);
-      if (tier > 0) {
-        tiers.add(tier);
-      }
-    } catch (NumberFormatException ignored) {
-      // 忽略旧数据中非数字档位后缀的键。
-    }
+    return keys;
   }
 
   int readProgress(int characterId, String key) throws SQLException {

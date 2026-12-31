@@ -24,6 +24,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeSet;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
@@ -38,11 +39,8 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 
 public final class FriendRequests {
-  private static final int ACCOUNT_PROGRESS_SCOPE_ID = 0;
   private static final String STACK_PREFIX = "best_friend_stack:";
-  private static final String STACK_ACCT_PREFIX = "best_friend_stack_acct:";
   private static final String STACK_CLAIMED_PREFIX = "best_friend_stack_claimed:";
-  private static final String STACK_CLAIMED_ACCT_PREFIX = "best_friend_stack_claimed_acct:";
   private static final String DEFAULT_STACK_EVENT_ID = "default";
   private static final int MAX_FRIENDSHIP_POINTS = 30_000;
 
@@ -193,16 +191,14 @@ public final class FriendRequests {
     body.done();
     fields.put(
         "BestFriendStackCount",
-        ledger.readAccountStackProgress(
-            ACCOUNT_PROGRESS_SCOPE_ID, accountStackKey(eventId), STACK_PREFIX + eventId));
+        ledger.readAccountProgress(actor.accountId(), STACK_PREFIX + eventId));
     fields.put("RewardStackList", encodeClaimedStackTiers(eventId));
   }
 
   private void claimBestFriendStack(String eventId, int targetTier) throws SQLException {
     RewardSpec reward = resolveStackReward(eventId, targetTier);
     require(reward != null, "missing_stack_reward_config");
-    int stackCount = ledger.readAccountStackProgress(
-        ACCOUNT_PROGRESS_SCOPE_ID, accountStackKey(eventId), STACK_PREFIX + eventId);
+    int stackCount = ledger.readAccountProgress(actor.accountId(), STACK_PREFIX + eventId);
     require(stackCount >= targetTier, "stack_count_insufficient");
     claimTierOnce(eventId, targetTier);
     settleReward(reward);
@@ -210,19 +206,16 @@ public final class FriendRequests {
   }
 
   private void claimTierOnce(String eventId, int targetTier) throws SQLException {
-    String legacyKey = STACK_CLAIMED_PREFIX + eventId + ":" + targetTier;
-    require(!ledger.hasAccountProgress(legacyKey), "stack_reward_already_claimed");
-    String accountKey = accountClaimedPrefix(eventId) + targetTier;
-    require(
-        ledger.claimProgressOnce(ACCOUNT_PROGRESS_SCOPE_ID, accountKey),
-        "stack_reward_already_claimed");
-    int anchor = ledger.accountStackAnchor();
-    require(ledger.claimProgressOnce(anchor, legacyKey), "stack_reward_already_claimed");
+    String key = STACK_CLAIMED_PREFIX + eventId + ":" + targetTier;
+    require(ledger.claimAccountKeyOnce(actor.accountId(), key), "stack_reward_already_claimed");
   }
 
   private ContainerPayload encodeClaimedStackTiers(String eventId) throws SQLException {
-    Set<Integer> tiers = ledger.listAccountClaimedStackTiers(
-        ACCOUNT_PROGRESS_SCOPE_ID, accountClaimedPrefix(eventId), STACK_CLAIMED_PREFIX + eventId + ":");
+    String prefix = STACK_CLAIMED_PREFIX + eventId + ":";
+    Set<Integer> tiers = new TreeSet<>();
+    for (String key : ledger.listAccountClaimedKeys(actor.accountId(), prefix)) {
+      parsePositiveTier(key.substring(prefix.length()), tiers);
+    }
     List<byte[]> items = new ArrayList<>(tiers.size());
     for (int tier : tiers) {
       items.add(new PacketWriter().u32(tier).toByteArray());
@@ -230,26 +223,22 @@ public final class FriendRequests {
     return ContainerPayload.arrayOf(items, 0);
   }
 
-  private void advanceBestFriendStack() throws SQLException {
-    int anchor = ledger.accountStackAnchor();
-    Set<String> eventIds = resolveActiveStackEventIds();
-    for (String eventId : eventIds) {
-      String accountKey = accountStackKey(eventId);
-      String legacyKey = STACK_PREFIX + eventId;
-      int current = ledger.readAccountStackProgress(ACCOUNT_PROGRESS_SCOPE_ID, accountKey, legacyKey);
-      require(current < Integer.MAX_VALUE, "gift count overflow");
-      int next = current + 1;
-      ledger.writeProgress(ACCOUNT_PROGRESS_SCOPE_ID, accountKey, next);
-      ledger.writeProgress(anchor, legacyKey, next);
+  private static void parsePositiveTier(String suffix, Set<Integer> tiers) {
+    try {
+      int tier = Integer.parseInt(suffix);
+      if (tier > 0) {
+        tiers.add(tier);
+      }
+    } catch (NumberFormatException ignored) {
+      // 忽略历史键中非正整数档位后缀。
     }
   }
 
-  private String accountStackKey(String eventId) {
-    return STACK_ACCT_PREFIX + actor.accountId() + ":" + eventId;
-  }
-
-  private String accountClaimedPrefix(String eventId) {
-    return STACK_CLAIMED_ACCT_PREFIX + actor.accountId() + ":" + eventId + ":";
+  private void advanceBestFriendStack() throws SQLException {
+    for (String eventId : resolveActiveStackEventIds()) {
+      ledger.incrementAccountCapped(
+          actor.accountId(), STACK_PREFIX + eventId, Integer.MAX_VALUE, "gift count overflow");
+    }
   }
 
   private Set<String> resolveActiveStackEventIds() throws SQLException {
