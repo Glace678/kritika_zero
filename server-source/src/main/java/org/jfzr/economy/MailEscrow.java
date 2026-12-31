@@ -33,14 +33,17 @@ import static org.jfzr.economy.MailService.ensureSchema;
 final class MailEscrow {
   private MailEscrow() {}
 
+  record RestoreResult(List<FeatureDb.InventoryChange> grants, Map<Long, Long> uidRemaps) {}
+
   static List<FeatureDb.InventoryChange> grantLegacyItem(
       Connection conn, long owner, Message mail) throws Exception {
     return mail.count() == 0 ? List.of() : RewardInventory.give(conn, owner, mail.item(), mail.count());
   }
 
-  static List<FeatureDb.InventoryChange> restoreEscrowedItems(
+  static RestoreResult restoreEscrowedItems(
       Connection conn, long owner, long mailId, List<EscrowedItemSpec> held) throws Exception {
     var grants = new ArrayList<FeatureDb.InventoryChange>(held.size());
+    var uidRemaps = new HashMap<Long, Long>();
     for (EscrowedItemSpec spec : held) {
       EscrowedItemSpec resolved = TradeModels.reallocateUidIfColliding(conn, spec);
       if (resolved.itemUid() != spec.itemUid()) {
@@ -53,6 +56,7 @@ final class MailEscrow {
               "Failed to reallocate colliding mail attachment UID: mailId=" + mailId
                   + " oldUid=" + spec.itemUid());
         }
+        uidRemaps.put(spec.itemUid(), resolved.itemUid());
       }
       TradeModels.insertRestoredItem(conn, owner, resolved);
       long rowId = findRestoredRowId(conn, owner, resolved.itemUid());
@@ -64,20 +68,20 @@ final class MailEscrow {
     }
     EconomyTransaction.change(
         conn, "UPDATE mail_attachments SET state='CLAIMED' WHERE mail_id=? AND state='HELD'", mailId);
-    return grants;
+    return new RestoreResult(grants, uidRemaps.isEmpty() ? Map.of() : Map.copyOf(uidRemaps));
   }
 
   static void recordClaimJournals(
       Connection conn, long owner, Message mail, long before, long goldAfter, long diaAfter,
       long heldCount, boolean milestone, OrdinaryMailJournal.BookedEscrow escrow,
-      List<FeatureDb.InventoryChange> grants) throws Exception {
+      List<FeatureDb.InventoryChange> grants, Map<Long, Long> uidRemaps) throws Exception {
     if (milestone) {
       var receipt = new MilestoneMailJournal.Receipt(
           owner, mail.id(), mail.gold(), before, goldAfter, mail.item(), mail.count(), heldCount);
       MilestoneMailJournal.record(conn, receipt, grants);
     }
     if (escrow != null) {
-      OrdinaryMailJournal.claimed(conn, owner, mail, escrow, goldAfter, diaAfter);
+      OrdinaryMailJournal.claimed(conn, owner, mail, escrow, goldAfter, diaAfter, uidRemaps);
     }
   }
 

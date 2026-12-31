@@ -141,6 +141,28 @@ public final class UnifiedGameLedgerRepository {
     transfer(escrow, account, asset, itemUid, units, 0, total);
   }
 
+  public void remapEscrowUid(
+      String escrowAccount, String ownerAccount, String asset, long oldUid, long newUid, int units)
+      throws SQLException {
+    validateAccounts(escrowAccount, ownerAccount);
+    validateAsset(asset);
+    validateUnits(units);
+    if (oldUid == 0L || newUid == 0L || oldUid == newUid) {
+      throw new BusinessRejectionException("Invalid UID remap");
+    }
+    String transit = "system:uid_remap";
+    long transitAfter = systemDelta(transit, asset, units);
+    transfer(escrowAccount, transit, asset, oldUid, units, 0L, transitAfter);
+    int written = update(connection,
+        "INSERT INTO economy_uid_split(child_uid,parent_uid,tx_id,units) VALUES(?,?,?,?)",
+        newUid, oldUid, txId, units);
+    if (written != 1) {
+      throw new SQLException("Incomplete UID remap lineage");
+    }
+    long settledTransit = systemDelta(transit, asset, Math.negateExact((long) units));
+    transfer(transit, ownerAccount, asset, newUid, units, settledTransit, units);
+  }
+
   private static void validateUnits(long units) {
     if (units <= 0L || units > Integer.MAX_VALUE) {
       throw new BusinessRejectionException("Invalid posting");
