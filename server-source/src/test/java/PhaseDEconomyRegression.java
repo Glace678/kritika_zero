@@ -994,9 +994,15 @@ public final class PhaseDEconomyRegression {
       try {
         initSchema(db);
         exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "ALTER TABLE character_inventory ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+            + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
         exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,expire_time) "
             + "VALUES (1,20,5,1099,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,'2027-01-01 00:00:00')");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,is_bound) "
+            + "VALUES (1,21,6,1100,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,3,1)");
         Session alice = fallbackSession(1, "Alice");
         Session bob = fallbackSession(2, "Bob");
         var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
@@ -1004,7 +1010,7 @@ public final class PhaseDEconomyRegression {
         long gB0 = gold(db, 2L);
         long dA0 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
         long dB0 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
-        int[][] prohibited = {{0, 1, 1002}, {2, 0, 1007}, {0, 5, 1099}};
+        int[][] prohibited = {{0, 1, 1002}, {2, 0, 1007}, {0, 5, 1099}, {0, 6, 1100}};
         for (int[] item : prohibited) {
           check(P12StockSaveBridge.resolveStockItemUidBySlot(dao, 1, item[0], item[1]) == -1L,
               "findSlotUid rejects prohibited uid=" + item[2]);
@@ -1031,6 +1037,7 @@ public final class PhaseDEconomyRegression {
         check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1002") == 1L, "Bound_Sword_01 owner=1");
         check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1007") == 1L, "Quest_Key_01 owner=1");
         check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1099") == 1L, "timed Equip_Blade_01 owner=1");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1100") == 1L, "instance-bound Boe_Blade_01 owner=1");
         check(gold(db, 1L) == gA0 && gold(db, 2L) == gB0 && gold(db, 1L) + gold(db, 2L) == gA0 + gB0, "gold conserved");
         long dA1 = scalar(db, "SELECT dia FROM game_character WHERE id=1");
         long dB1 = scalar(db, "SELECT dia FROM game_character WHERE id=2");
@@ -3691,6 +3698,12 @@ public final class PhaseDEconomyRegression {
               () -> svc.putItem(1L, tid, 0, 10, 1, 4001L),
               "Bound or non-tradable item",
               "rejectModifiedBoe=true blocks enhanced BOE in putItem");
+          check(P12StockSaveBridge.resolveStockItemUidBySlot(dao, 1, 0, 10) == -1L,
+              "rejectModifiedBoe=true blocks enhanced BOE in findSlotUid");
+          check(P12StockSaveBridge.resolveStockItemUidBySlot(dao, 1, 0, 11) == 4002L,
+              "rejectModifiedBoe=true allows unenhanced BOE in findSlotUid");
+          check(P12StockSaveBridge.resolveStockItemUidBySlot(dao, 1, 0, 12) == 4003L,
+              "rejectModifiedBoe=true allows enhanced NONE in findSlotUid");
           check(commitSingleStockTrade(dao, "mod-boe-reject", 4001L, 100L, 50L)
               == P12StockSaveBridge.Outcome.REJECTED,
               "rejectModifiedBoe=true blocks enhanced BOE in StockTradeSettlement");
@@ -3711,6 +3724,8 @@ public final class PhaseDEconomyRegression {
         var confirmedAfter = svc.firstConfirm(1L, tidAfter, svc.getSession(tidAfter).version());
         check("COMMITTED".equals(svc.secondConfirmAndSettle(2L, tidAfter, confirmedAfter.version()).status()),
             "clearing rejectModifiedBoe settles enhanced BOE");
+        check(P12StockSaveBridge.resolveStockItemUidBySlot(dao, 1, 0, 13) == 4004L,
+            "clearing rejectModifiedBoe allows enhanced BOE in findSlotUid");
         check(commitSingleStockTrade(dao, "mod-boe-allow", 4004L, 100L, 50L)
             == P12StockSaveBridge.Outcome.COMMITTED,
             "clearing rejectModifiedBoe allows enhanced BOE in StockTradeSettlement");
