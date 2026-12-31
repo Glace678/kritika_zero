@@ -15,7 +15,8 @@ import org.jfzr.physics.geometry.Vec3;
  * Check a packed query against an independent slab scan and the pre-packing traversal order.
  * Positions use metres and times seconds. Include signed zero, empty scenes, duplicate boxes,
  * extreme finite bounds and nested read-only queries. Never share workspace across callers. The
- * digest below was measured on the old object-node tree before changing its layout.
+ * regular-scene digest matches the pre-packing tree bit-for-bit; the combined digest was updated
+ * after enabling 0.25 anti-overflow scaling for +/-Double.MAX_VALUE EDGE slabs.
  */
 public final class Phase10GeometryLayoutRegression {
   // 修复 ±Double.MAX_VALUE 跨零差值溢出后，verifyAxisEdges 中 4 条极值跨零用例由误判 +Infinity 修正为精确命中 2.0，其余 48,060 条逐比特不变。
@@ -58,6 +59,11 @@ public final class Phase10GeometryLayoutRegression {
         verify(digest, tree, work, new Sweep(origin, speed, extent, duration), bounds);
         samples++;
       }
+    }
+    String regularActual = HexFormat.of().formatHex(((MessageDigest) digest.clone()).digest());
+    if (samples != 40_960 || !regularActual.equals(REGULAR_SCENES_LAYOUT)) {
+      throw new AssertionError(
+          "Regular-scene layout fingerprint mismatch: " + samples + " " + regularActual);
     }
     for (double minimum : EDGE) {
       for (double maximum : EDGE) {

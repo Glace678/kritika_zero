@@ -81,15 +81,14 @@ public record Bounds3(Vec3 min, Vec3 max) {
         // Test the stationary slabs first: a parallel miss needs no divisions.
         double xLow = min.x() - sweep.halfExtent.x() - sweep.origin.x();
         double xHigh = max.x() + sweep.halfExtent.x() - sweep.origin.x();
-        double yLow = min.y() - sweep.halfExtent.y() - sweep.origin.y();
-        double yHigh = max.y() + sweep.halfExtent.y() - sweep.origin.y();
-        double zLow = min.z() - sweep.halfExtent.z() - sweep.origin.z();
-        double zHigh = max.z() + sweep.halfExtent.z() - sweep.origin.z();
-        double vx = sweep.velocity.x();
-        double vy = sweep.velocity.y();
-        double vz = sweep.velocity.z();
-        if (outsideStationary(xLow, xHigh, vx) || outsideStationary(yLow, yHigh, vy)
-                || outsideStationary(zLow, zHigh, vz)) {
+        double rawVx = sweep.velocity.x();
+        double vx = rawVx;
+        if (!Double.isFinite(xLow) || !Double.isFinite(xHigh)) {
+            xLow = min.x() * 0.25 - sweep.halfExtent.x() * 0.25 - sweep.origin.x() * 0.25;
+            xHigh = max.x() * 0.25 + sweep.halfExtent.x() * 0.25 - sweep.origin.x() * 0.25;
+            vx = rawVx * 0.25;
+        }
+        if (outsideStationary(xLow, xHigh, rawVx)) {
             return Double.POSITIVE_INFINITY;
         }
         double entry = Math.max(0, Math.max(
