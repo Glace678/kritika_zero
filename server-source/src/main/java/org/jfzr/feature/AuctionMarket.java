@@ -157,7 +157,10 @@ final class AuctionMarket {
     require(n > 0 && n <= 12);
     if (AuctionListingStore.isSameAccount(connection, seller, owner)) {
       P12MarketAudit.logSameAccountBlocked(connection, "AUCTION_LEGACY_BUY", seller, owner, oid);
-      throw new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY_BUY", oid, seller, owner);
+      var blocked =
+          new P12MarketAudit.SameAccountTradeException("AUCTION_LEGACY_BUY", oid, seller, owner);
+      registerHardBlockAuditIfPresent(blocked);
+      throw blocked;
     }
     require(seller != owner);
     long unitPrice = one(connection, "SELECT price FROM p9_trades WHERE oid=?", oid);
@@ -215,38 +218,42 @@ final class AuctionMarket {
     Throwable root = unwrapAuditBlock(failure);
     if (root instanceof P12MarketAudit.SameAccountTradeException blocked) {
       WriteTxn.onRollback(
-          conn ->
-              P12MarketAudit.recordAuditEventInTx(
-                  conn,
-                  "SAME_ACCOUNT_BLOCK",
-                  blocked.channel(),
-                  blocked.refId(),
-                  blocked.sellerId(),
-                  blocked.buyerId(),
-                  "",
-                  0L,
-                  0L,
-                  0.0,
-                  true,
-                  "same-account online auction blocked",
-                  System.currentTimeMillis()));
+          conn -> {
+            P12MarketAudit.recordAuditEventInTx(
+                conn,
+                "SAME_ACCOUNT_BLOCK",
+                blocked.channel(),
+                blocked.refId(),
+                blocked.sellerId(),
+                blocked.buyerId(),
+                "",
+                0L,
+                0L,
+                0.0,
+                true,
+                "same-account online auction blocked",
+                System.currentTimeMillis());
+            blocked.markAuditRecorded();
+          });
     } else if (root instanceof P12MarketAudit.AbnormalPriceBlockedException blocked) {
       WriteTxn.onRollback(
-          conn ->
-              P12MarketAudit.recordAuditEventInTx(
-                  conn,
-                  "ABNORMAL_PRICE",
-                  blocked.channel(),
-                  blocked.refId(),
-                  blocked.sellerId(),
-                  blocked.buyerId(),
-                  blocked.itemId(),
-                  blocked.unitPrice(),
-                  blocked.referencePrice(),
-                  blocked.deviationRatio(),
-                  true,
-                  "hard-blocked by price deviation threshold",
-                  now));
+          conn -> {
+            P12MarketAudit.recordAuditEventInTx(
+                conn,
+                "ABNORMAL_PRICE",
+                blocked.channel(),
+                blocked.refId(),
+                blocked.sellerId(),
+                blocked.buyerId(),
+                blocked.itemId(),
+                blocked.unitPrice(),
+                blocked.referencePrice(),
+                blocked.deviationRatio(),
+                true,
+                "hard-blocked by price deviation threshold",
+                now);
+            blocked.markAuditRecorded();
+          });
     }
   }
 

@@ -52,6 +52,7 @@ public final class P12MarketAudit {
     private final long refId;
     private final long sellerId;
     private final long buyerId;
+    private volatile boolean auditRecorded;
 
     public SameAccountTradeException(
         String channel, long refId, long sellerId, long buyerId) {
@@ -66,6 +67,8 @@ public final class P12MarketAudit {
     public long refId() { return refId; }
     public long sellerId() { return sellerId; }
     public long buyerId() { return buyerId; }
+    boolean isAuditRecorded() { return auditRecorded; }
+    void markAuditRecorded() { this.auditRecorded = true; }
   }
 
   public static final class AbnormalPriceBlockedException extends IllegalArgumentException {
@@ -77,6 +80,7 @@ public final class P12MarketAudit {
     private final long unitPrice;
     private final long referencePrice;
     private final double deviationRatio;
+    private volatile boolean auditRecorded;
 
     public AbnormalPriceBlockedException(
         String channel, long refId, long sellerId, long buyerId, String itemId,
@@ -100,6 +104,8 @@ public final class P12MarketAudit {
     public long unitPrice() { return unitPrice; }
     public long referencePrice() { return referencePrice; }
     public double deviationRatio() { return deviationRatio; }
+    boolean isAuditRecorded() { return auditRecorded; }
+    void markAuditRecorded() { this.auditRecorded = true; }
   }
 
   private P12MarketAudit() {}
