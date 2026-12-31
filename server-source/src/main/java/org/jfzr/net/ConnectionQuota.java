@@ -19,31 +19,67 @@ import org.jfzr.session.Stage;
 public final class ConnectionQuota {
   public static final String PROP_MAX_GLOBAL = "jfzr.net.maxConnections";
   public static final String PROP_MAX_PER_IP = "jfzr.net.maxConnectionsPerIp";
+  public static final String PROP_WORLD_STATUS_MAX_GLOBAL = "jfzr.net.worldStatusMaxConnections";
+  public static final String PROP_WORLD_STATUS_MAX_PER_IP = "jfzr.net.worldStatusMaxConnectionsPerIp";
   public static final int DEFAULT_MAX_GLOBAL = 2048;
   public static final int DEFAULT_MAX_PER_IP = 32;
+  public static final int DEFAULT_WORLD_STATUS_MAX_GLOBAL = 512;
+  public static final int DEFAULT_WORLD_STATUS_MAX_PER_IP = 8;
   public static final int ENTRY_STAGE_SHARE_PERCENT = 35;
 
-  private static final ConnectionQuota SHARED = new ConnectionQuota(true, DEFAULT_MAX_GLOBAL, DEFAULT_MAX_PER_IP);
+  private static final ConnectionQuota SHARED =
+      new ConnectionQuota(PROP_MAX_GLOBAL, DEFAULT_MAX_GLOBAL, PROP_MAX_PER_IP, DEFAULT_MAX_PER_IP);
+  private static final ConnectionQuota WORLD_STATUS_SHARED =
+      new ConnectionQuota(PROP_WORLD_STATUS_MAX_GLOBAL, DEFAULT_WORLD_STATUS_MAX_GLOBAL,
+          PROP_WORLD_STATUS_MAX_PER_IP, DEFAULT_WORLD_STATUS_MAX_PER_IP);
 
   private final boolean dynamicLimits;
   private final int fixedMaxGlobal;
   private final int fixedMaxPerIp;
+  private final String maxGlobalProp;
+  private final int defaultMaxGlobal;
+  private final String maxPerIpProp;
+  private final int defaultMaxPerIp;
   private final Map<String, Integer> activeByIp = new HashMap<>();
   private final AtomicInteger activeGlobal = new AtomicInteger();
   private final AtomicInteger activeEntry = new AtomicInteger();
 
   public ConnectionQuota(int maxGlobal, int maxPerIp) {
-    this(false, sanitizeLimit(maxGlobal, DEFAULT_MAX_GLOBAL), sanitizeLimit(maxPerIp, DEFAULT_MAX_PER_IP));
+    this(false, sanitizeLimit(maxGlobal, DEFAULT_MAX_GLOBAL), sanitizeLimit(maxPerIp, DEFAULT_MAX_PER_IP), null, 0, null, 0);
   }
 
-  private ConnectionQuota(boolean dynamicLimits, int fixedMaxGlobal, int fixedMaxPerIp) {
+  private ConnectionQuota(
+      String maxGlobalProp, int defaultMaxGlobal, String maxPerIpProp, int defaultMaxPerIp) {
+    this(true, 0, 0, maxGlobalProp, defaultMaxGlobal, maxPerIpProp, defaultMaxPerIp);
+  }
+
+  private ConnectionQuota(
+      boolean dynamicLimits,
+      int fixedMaxGlobal,
+      int fixedMaxPerIp,
+      String maxGlobalProp,
+      int defaultMaxGlobal,
+      String maxPerIpProp,
+      int defaultMaxPerIp) {
     this.dynamicLimits = dynamicLimits;
     this.fixedMaxGlobal = sanitizeLimit(fixedMaxGlobal, DEFAULT_MAX_GLOBAL);
     this.fixedMaxPerIp = sanitizeLimit(fixedMaxPerIp, DEFAULT_MAX_PER_IP);
+    this.maxGlobalProp = maxGlobalProp;
+    this.defaultMaxGlobal = defaultMaxGlobal;
+    this.maxPerIpProp = maxPerIpProp;
+    this.defaultMaxPerIp = defaultMaxPerIp;
   }
 
   public static ConnectionQuota shared() {
     return SHARED;
+  }
+
+  public static ConnectionQuota worldStatus() {
+    return WORLD_STATUS_SHARED;
+  }
+
+  public static ConnectionQuota defaultFor(Stage stage) {
+    return stage == Stage.WORLD_STATUS ? WORLD_STATUS_SHARED : SHARED;
   }
 
   public AcquireResult tryAcquire(Channel channel) {
@@ -133,14 +169,30 @@ public final class ConnectionQuota {
     if (!dynamicLimits) {
       return fixedMaxGlobal;
     }
-    return readPositiveProperty(PROP_MAX_GLOBAL, DEFAULT_MAX_GLOBAL);
+    return readPositiveInt(maxGlobalProp, defaultMaxGlobal);
   }
 
   private int currentMaxPerIp() {
     if (!dynamicLimits) {
       return fixedMaxPerIp;
     }
-    return readPositiveProperty(PROP_MAX_PER_IP, DEFAULT_MAX_PER_IP);
+    return readPositiveInt(maxPerIpProp, defaultMaxPerIp);
+  }
+
+  private static int readPositiveInt(String property, int fallback) {
+    String raw = System.getProperty(property);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      int parsed = Integer.parseInt(raw.trim());
+      if (parsed > 0) {
+        return parsed;
+      }
+    } catch (NumberFormatException ignored) {
+      return fallback;
+    }
+    return fallback;
   }
 
   private static int entryStageCap(int maxGlobal) {

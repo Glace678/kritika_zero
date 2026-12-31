@@ -77,7 +77,7 @@ public final class TcpService implements AutoCloseable {
         inputCtx,
         sharedBoss,
         sharedWorker,
-        ConnectionQuota.shared(),
+        null,
         -1L,
         null);
   }
@@ -146,7 +146,7 @@ public final class TcpService implements AutoCloseable {
     this.stage = inputStage;
     this.handler = inputHandler;
     this.ctx = inputCtx;
-    this.quota = inputQuota == null ? ConnectionQuota.shared() : inputQuota;
+    this.quota = inputQuota == null ? ConnectionQuota.defaultFor(inputStage) : inputQuota;
     this.readerIdleMillis = inputReaderIdleMillis;
     this.handlerFactory = inputHandlerFactory;
     this.nanoClock = inputNanoClock == null ? System::nanoTime : inputNanoClock;
@@ -158,6 +158,10 @@ public final class TcpService implements AutoCloseable {
     this.worker = sharedWorker;
     this.ownsBoss = sharedBoss == null;
     this.ownsWorker = sharedWorker == null;
+  }
+
+  ConnectionQuota quota() {
+    return this.quota;
   }
 
   public static EventLoopGroup createSharedBoss() {

@@ -1106,6 +1106,146 @@ public final class Phase4TransportRegression {
     require(sessions.size() == 0, "未知容器测试结束后会话未释放");
   }
 
+  private static void worldStatusQuotaIsolationAndNonPositiveFallback() {
+    ConnectionQuota wsQuota = ConnectionQuota.defaultFor(Stage.WORLD_STATUS);
+    ConnectionQuota gwQuota = ConnectionQuota.defaultFor(Stage.GATEWAY);
+    ConnectionQuota gameQuota = ConnectionQuota.defaultFor(Stage.GAME);
+    require(wsQuota == ConnectionQuota.worldStatus(), "WORLD_STATUS must use dedicated quota pool");
+    require(gwQuota == ConnectionQuota.shared(), "GATEWAY must use shared core quota pool");
+    require(gameQuota == ConnectionQuota.shared(), "GAME must use shared core quota pool");
+    require(wsQuota != gwQuota, "WORLD_STATUS quota pool must be isolated from core pool");
+
+    String prevWsGlobal = System.getProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL);
+    String prevWsPerIp = System.getProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP);
+    String prevCoreGlobal = System.getProperty(ConnectionQuota.PROP_MAX_GLOBAL);
+    String prevCorePerIp = System.getProperty(ConnectionQuota.PROP_MAX_PER_IP);
+    try {
+      for (String invalid : new String[] {"0", "-1", "-512", "not-a-number"}) {
+        System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, invalid);
+        System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP, invalid);
+        System.setProperty(ConnectionQuota.PROP_MAX_GLOBAL, invalid);
+        System.setProperty(ConnectionQuota.PROP_MAX_PER_IP, invalid);
+
+        var wsAcquire = wsQuota.tryAcquire("198.51.100.1");
+        try {
+          require(wsAcquire.allowed(), "WORLD_STATUS acquire failed for invalid prop=" + invalid);
+          require(
+              wsAcquire.maxGlobal() == ConnectionQuota.DEFAULT_WORLD_STATUS_MAX_GLOBAL,
+              "WORLD_STATUS global limit did not fall back for " + invalid + ": " + wsAcquire.maxGlobal());
+          require(
+              wsAcquire.maxPerIp() == ConnectionQuota.DEFAULT_WORLD_STATUS_MAX_PER_IP,
+              "WORLD_STATUS per-IP limit did not fall back for " + invalid + ": " + wsAcquire.maxPerIp());
+        } finally {
+          if (wsAcquire.permit() != null) {
+            wsAcquire.permit().release();
+          }
+        }
+
+        var coreAcquire = gwQuota.tryAcquire("198.51.100.1");
+        try {
+          require(coreAcquire.allowed(), "core acquire failed for invalid prop=" + invalid);
+          require(
+              coreAcquire.maxGlobal() == ConnectionQuota.DEFAULT_MAX_GLOBAL,
+              "core global limit did not fall back for " + invalid + ": " + coreAcquire.maxGlobal());
+          require(
+              coreAcquire.maxPerIp() == ConnectionQuota.DEFAULT_MAX_PER_IP,
+              "core per-IP limit did not fall back for " + invalid + ": " + coreAcquire.maxPerIp());
+        } finally {
+          if (coreAcquire.permit() != null) {
+            coreAcquire.permit().release();
+          }
+        }
+      }
+      require(wsQuota.activeGlobal() == 0 && gwQuota.activeGlobal() == 0, "default quota pools leaked permits");
+      System.out.println("world_status_quota_isolated=true non_positive_fallback=true");
+    } finally {
+      restoreProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, prevWsGlobal);
+      restoreProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP, prevWsPerIp);
+      restoreProperty(ConnectionQuota.PROP_MAX_GLOBAL, prevCoreGlobal);
+      restoreProperty(ConnectionQuota.PROP_MAX_PER_IP, prevCorePerIp);
+    }
+  }
+
+  private static void worldStatusMaxLifetimeDisconnectsDespiteHeartbeatsAndFrames() {
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    byte[] validFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6101, new byte[0]);
+    verifyWorldStatusMaxLifetimeWithFrame(hb, "heartbeat");
+    verifyWorldStatusMaxLifetimeWithFrame(validFrame, "valid_frame");
+
+    String prevLifetime = System.getProperty(ConnectionHandler.PROP_WORLD_STATUS_MAX_LIFETIME_SEC);
+    try {
+      for (String invalid : new String[] {"0", "-10", "invalid"}) {
+        System.setProperty(ConnectionHandler.PROP_WORLD_STATUS_MAX_LIFETIME_SEC, invalid);
+        require(
+            ConnectionHandler.resolveWorldStatusMaxLifetimeMillis()
+                == TimeUnit.SECONDS.toMillis(ConnectionHandler.DEFAULT_WORLD_STATUS_MAX_LIFETIME_SEC),
+            "invalid maxLifetime prop did not fall back to 45s: " + invalid);
+      }
+      System.setProperty(ConnectionHandler.PROP_WORLD_STATUS_MAX_LIFETIME_SEC, "20");
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var probe = new CountingStageHandler(Stage.WORLD_STATUS);
+      var now = new AtomicLong();
+      var conn = new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, probe, now::get);
+      var pipe = openFrozen(15, now, conn);
+      try {
+        advance(pipe, now, 10);
+        ByteBuf buf = Unpooled.wrappedBuffer(hb);
+        pipe.writeInbound(buf);
+        require(buf.refCnt() == 0 && pipe.isActive(), "custom 20s maxLifetime closed prematurely at 10s");
+        advance(pipe, now, 10);
+        pipe.runPendingTasks();
+        require(!pipe.isActive(), "custom 20s maxLifetime did not close at 20s");
+        require(
+            sessions.size() == 0 && conn.accCapacity() == 0 && probe.disconnects.get() == 1,
+            "custom maxLifetime close leaked session or acc buffer");
+      } finally {
+        pipe.finishAndReleaseAll();
+      }
+      System.out.println("world_status_max_lifetime_45s=true prop_override=20s fallback=45s");
+    } finally {
+      restoreProperty(ConnectionHandler.PROP_WORLD_STATUS_MAX_LIFETIME_SEC, prevLifetime);
+    }
+  }
+
+  private static void verifyWorldStatusMaxLifetimeWithFrame(byte[] frame, String label) {
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var probe = new CountingStageHandler(Stage.WORLD_STATUS);
+    var now = new AtomicLong();
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, probe, now::get);
+    var pipe = openFrozen(15, now, conn);
+    try {
+      for (int i = 1; i <= 4; i++) {
+        advance(pipe, now, 10);
+        ByteBuf buf = Unpooled.wrappedBuffer(frame);
+        pipe.writeInbound(buf);
+        require(buf.refCnt() == 0, label + " ByteBuf leaked at step " + i);
+        require(
+            pipe.isActive() && sessions.size() == 1,
+            "WORLD_STATUS " + label + " closed before 45s at " + (i * 10) + "s");
+      }
+      advance(pipe, now, 4);
+      require(pipe.isActive() && sessions.size() == 1, "WORLD_STATUS " + label + " closed at 44s");
+      advance(pipe, now, 1);
+      pipe.runPendingTasks();
+      require(!pipe.isActive(), "WORLD_STATUS " + label + " stayed open past 45s max lifetime");
+      require(
+          sessions.size() == 0 && conn.accCapacity() == 0 && probe.disconnects.get() == 1,
+          "WORLD_STATUS " + label + " max-lifetime close leaked state");
+    } finally {
+      pipe.finishAndReleaseAll();
+    }
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
+    }
+  }
+
   private static final class CountingStageHandler implements StageHandler.DisconnectObserver {
     private final Stage stage;
     private final String autoAccount;
@@ -1267,5 +1407,7 @@ public final class Phase4TransportRegression {
     additionalHeaderDisconnectsUnauthAndSuppressesAuthKeepalive();
     connectionQuotaLimitsAndIdempotency();
     unknownContainerOpcodeWarnsOncePerSession();
+    worldStatusQuotaIsolationAndNonPositiveFallback();
+    worldStatusMaxLifetimeDisconnectsDespiteHeartbeatsAndFrames();
   }
 }
