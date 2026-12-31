@@ -370,7 +370,7 @@ org.jfzr.expansion.l015.L015AppearanceSyncCodec.encodeLoginSyncBundle(l015Snap, 
 
 ## 2. 次日 2 行委托接入点
 
-建议在 `GameContext` 或共享扩展持有者中维护一个单例 `L015VisibilityCommitPipeline` 实例（可按需注入城镇 AOI 广播器作为 `L015AppearanceBroadcastCoordinator`），并在以下两处入口委托：
+建议在 `GameContext` 或共享扩展持有者中维护一个单例 `L015VisibilityCommitPipeline` 实例（可直接注入 `new L015AoiAppearanceBroadcaster(aoiScenes)` 作为 `L015AppearanceBroadcastCoordinator` 回调，自动按 `0x3F91` / `0x78A0` 分派正确下行广播帧），并在以下两处入口委托：
 
 ### 2.1 `0x78A0` 装备显隐（`server-source/src/main/java/org/jfzr/feature/P4FeatureRouter.java`）
 
@@ -428,28 +428,41 @@ visibilityPipeline.onSessionDisconnect(session);
 | --- | --- |
 | `server-source/src/main/java/org/jfzr/expansion/l015/L015AppearanceBroadcastCodec.java` | 编码原版 `0x58AE`（`SetOtherPlayerVisibleAvatar`）与 `0xA68F`（`SetOtherPlayerEquipment`） |
 | `server-source/src/main/java/org/jfzr/expansion/l015/L015SafeAoiNeighborFilter.java` | 前置村庄/坐标/场景守卫，阻断 `SpatialAoiGrid.Scenes.candidates` 的全服 `Stage.GAME` 回退 |
-| `server-source/src/main/java/org/jfzr/expansion/l015/L015AppearanceBroadcastCoordinator.java` | 外观变更后置协调器，封装异常隔离与邻域扇出 |
+| `server-source/src/main/java/org/jfzr/expansion/l015/L015AppearanceBroadcastCoordinator.java` | `@FunctionalInterface` 回调接口（供 `L015VisibilityCommitPipeline` 注入广播器） |
+| `server-source/src/main/java/org/jfzr/expansion/l015/L015AoiAppearanceBroadcaster.java` | 统一外观广播门面（实现 `L015AppearanceBroadcastCoordinator`，内部委托 `L015AppearanceBroadcastCoordinator_PR1028` 与 `L015AppearanceProjectionAdapter`） |
+| `server-source/src/main/java/org/jfzr/expansion/l015/L015AppearanceBroadcastCoordinator_PR1028.java` | AOI 邻域枚举、过期 `p3_worn` 过滤与异常隔离扇出实现 |
 | `server-source/src/test/java/org/jfzr/expansion/L015AppearanceAoiBroadcastTest.java` | 协议字节往返、AOI 边界隔离与端到端协调验证 |
+| `server-source/src/test/java/org/jfzr/expansion/L015AppearanceBroadcastCoordinatorTest.java` | 接线签名反射校验、`0x78A0`/`0x3F91` 语义分离与过期穿戴过滤回归测试 |
 
 ## 2. 挂载前置条件
 
-确认各外观处理器可访问 `GameHandler` 持有的 `SpatialAoiGrid.Scenes aoi` 实例（例如由 `GameHandler` 通过只读 getter 或构造注入暴露给下游路由；若 `aoi == null`，协调器内部将安全返回 `0` 且不抛异常）。
+确认各外观处理器可访问 `GameHandler` 持有的 `SpatialAoiGrid.Scenes aoi` 实例（例如由 `GameHandler` 通过只读 getter 或构造注入暴露给下游路由；若 `aoi == null`，广播器内部将安全返回 `0` 且不抛异常）。
+
+若同时接入 `L015VisibilityCommitPipeline`，可直接构造统一门面实例注入管线，自动按 `0x3F91` / `0x78A0` 分派：
+
+```java
+var broadcaster = new org.jfzr.expansion.l015.L015AoiAppearanceBroadcaster(aoiScenes);
+var visibilityPipeline = new org.jfzr.expansion.l015.L015VisibilityCommitPipeline(
+    new org.jfzr.expansion.l015.L015VisibilityRateLimiter(), broadcaster);
+```
 
 ## 3. 四类外观提交路径挂载代码（每处 2 行）
 
-### 3.1 `0x78A0` 装备显隐 — `P4FeatureRouter.visibility`
+### 3.1 `0x78A0` 装备显隐 / 城镇藏武 — `P4FeatureRouter.visibility`
 挂载位置：`server-source/src/main/java/org/jfzr/feature/P4FeatureRouter.java`（紧接 `WearSync.publish(context, session);` 之后）
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastVisibility(
+org.jfzr.expansion.l015.L015AoiAppearanceBroadcaster.broadcastHiddenEquipments(
     context, aoiScenes, session);
 ```
+
+> 说明：`broadcastHiddenEquipments` 结合 `L015AppearanceProjectionAdapter` 同步 `HiddenEquipments` / `DisableWeaponInVillage`（`0x5EEB`）及过滤过期条目后的穿戴帧 `0xA68F`，绝不误发仅承载 `p4_avatar_visibility` 的 `0x58AE`。
 
 ### 3.2 `0x3F91` 时装显隐 — `FeatureHandler.acceptWardrobeVisibility`
 挂载位置：`server-source/src/main/java/org/jfzr/feature/FeatureHandler.java`（紧接 `WearSync.publish(ctx, clientSession);` 之后）
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastVisibility(
+org.jfzr.expansion.l015.L015AoiAppearanceBroadcaster.broadcastAvatarVisibility(
     ctx, aoiScenes, clientSession);
 ```
 
@@ -457,7 +470,7 @@ org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastVisibility(
 挂载位置：`server-source/src/main/java/org/jfzr/feature/DyePointService.java`（紧接 `WearSync.publish(ctx, clientSession);` 之后，位于 `reply(ctx, clientSession, 0);` 之前）
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastEquipment(
+org.jfzr.expansion.l015.L015AoiAppearanceBroadcaster.broadcastEquipment(
     ctx, aoiScenes, clientSession);
 ```
 
@@ -465,11 +478,11 @@ org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastEquipment(
 挂载位置：`server-source/src/main/java/org/jfzr/feature/P12TownAvatarQuickSlotService.java`（事务提交成功、`overrides.put("Result", 0);` 之后）
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.onQuickSlotEquipped(
+org.jfzr.expansion.l015.L015AoiAppearanceBroadcaster.onQuickSlotEquipped(
     ctx, aoiScenes, clientSession);
 ```
 
-> 说明：`onQuickSlotEquipped` 会先在异常隔离块内补齐本人 `WearSync.publish(ctx, clientSession)`，再向同场景 3x3 AOI 有效邻居广播 `0xA68F`；操作者自身不会收到自身的 `0x58AE`/`0xA68F`。
+> 说明：`onQuickSlotEquipped` 会先在异常隔离块内补齐本人 `WearSync.publish(ctx, clientSession)`，再经 `L015AppearanceValidator.filterActiveWornVisuals` 过滤已过期限时时装/武器时装/宠物后向同场景 3x3 AOI 有效邻居广播 `0xA68F`；操作者自身不会收到自身的 `0x58AE`/`0xA68F`/`0x5EEB`。
 
 ## 4. 一键回滚说明
 
