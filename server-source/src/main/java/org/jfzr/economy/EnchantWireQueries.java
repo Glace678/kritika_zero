@@ -162,6 +162,21 @@ final class EnchantWireQueries {
     return bound;
   }
 
+  static int unbindEscrowedMarketProductEnchants(Connection conn, long escrowedItemUid)
+      throws SQLException {
+    if (conn == null || escrowedItemUid <= 0L
+        || !TradeModels.tableExists(conn, "economy_escrow_enchants")) {
+      return 0;
+    }
+    String sql =
+        "UPDATE economy_escrow_enchants SET market_product_id=0 "
+            + "WHERE item_uid=? AND market_product_id<>0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, escrowedItemUid);
+      return ps.executeUpdate();
+    }
+  }
+
   static List<Map<String, Object>> toWireEnchants(List<EnchantService.EnchantEntry> entries) {
     if (entries == null || entries.isEmpty()) {
       return List.of();
