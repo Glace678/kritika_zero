@@ -26,6 +26,7 @@ import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
+import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.session.StageRoom;
@@ -58,6 +59,8 @@ public final class CrossStageTransferBoundaryRegression {
       testChaosTowerTemplateTargetRejected(handler, ctx, channel, db);
       testMissingTargetWarpGateRejected(handler, ctx, channel, db);
       testMissingSpawnAndStartingPositionFailClosed(handler, ctx, channel, db);
+      testCrossStageDrainsPendingMonsterExperienceOnCommitOnly(handler, ctx, channel, db);
+      testInvalidDifficultyFallsBackToNormalWireOnCommitOnly(handler, ctx, channel, db);
       System.out.println("PASS CrossStageTransferBoundaryRegression checks=" + checks);
     } finally {
       channel.finishAndReleaseAll();
@@ -391,6 +394,100 @@ public final class CrossStageTransferBoundaryRegression {
     check(entryCount(db, 1L) == entriesBefore, "missing spawn writes no dungeon entry");
   }
 
+  private static void testCrossStageDrainsPendingMonsterExperienceOnCommitOnly(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    clearWarpTransitions(db);
+    long expBefore = queryLong(db, "SELECT exp FROM game_character WHERE id=1");
+    Session session = newSelectedSession(ctx, channel, 1L);
+    session.currentStage("StageA");
+    session.combatSector("Sector01");
+    session.villageEntry(false);
+    session.dungeonRunId("run-xp-stage-a");
+    session.combatPlayerHp(100.0);
+    session.questNpc(9001, "TestGoblin");
+    session.noteQuestDeath(9001);
+
+    var deniedDest = new StageInfoDao.Destination("StageUnlicensed", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", deniedDest);
+    check(drainOpcodes(channel).isEmpty(), "denied cross-stage emits no packets");
+    check(queryLong(db, "SELECT exp FROM game_character WHERE id=1") == expBefore,
+        "denied cross-stage does not grant pending monster exp");
+    check(queryInt(db, "SELECT COUNT(*) FROM monster_exp_death WHERE npc_serial=9001") == 0,
+        "denied cross-stage does not persist monster_exp_death");
+
+    var stageBDest = new StageInfoDao.Destination("StageB", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageA", "Sector01", "WarpGate01", stageBDest);
+    List<Integer> toStageOps = drainOpcodes(channel);
+    check("StageB".equals(session.currentStage()), "cross-stage dungeon transfer committed to StageB");
+    check(toStageOps.contains(36249), "cross-stage dungeon transfer emitted StartStage: " + toStageOps);
+    check(queryInt(db, "SELECT COUNT(*) FROM monster_exp_death WHERE npc_serial=9001 AND stage_id='StageA' AND run_id='run-xp-stage-a'") == 1,
+        "committed cross-stage dungeon transfer drained and persisted StageA monster kill exp");
+    long expAfterStageB = queryLong(db, "SELECT exp FROM game_character WHERE id=1");
+    check(expAfterStageB == expBefore + 100L,
+        "committed cross-stage dungeon transfer increased character exp by 100, got=" + (expAfterStageB - expBefore));
+    check(session.takeExperienceDeaths().isEmpty(),
+        "experienceDeaths cleared after cross-stage dungeon commit and reset");
+
+    StageLifecycleRouter.clearEntryInProgress(session);
+    session.combatPlayerHp(100.0);
+    session.questNpc(9002, "TestGoblin");
+    session.noteQuestDeath(9002);
+    var villageDest = new StageInfoDao.Destination("VillageUnlocked", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, session, "StageB", "Sector01", "WarpGate01", villageDest);
+    List<Integer> toVillageOps = drainOpcodes(channel);
+    check("VillageUnlocked".equals(session.currentStage()) && session.villageEntry(),
+        "cross-stage return village committed to VillageUnlocked");
+    check(toVillageOps.contains(42021), "cross-stage return village emitted JoinVillage: " + toVillageOps);
+    check(queryInt(db, "SELECT COUNT(*) FROM monster_exp_death WHERE npc_serial=9002 AND stage_id='StageB'") == 1,
+        "committed cross-stage return village drained and persisted StageB monster kill exp");
+    long expAfterVillage = queryLong(db, "SELECT exp FROM game_character WHERE id=1");
+    check(expAfterVillage == expAfterStageB + 100L,
+        "committed cross-stage return village increased character exp by 100, got=" + (expAfterVillage - expAfterStageB));
+    check(session.takeExperienceDeaths().isEmpty(),
+        "experienceDeaths cleared after cross-stage village commit and reset");
+  }
+
+  private static void testInvalidDifficultyFallsBackToNormalWireOnCommitOnly(
+      GameHandler handler, GameContext ctx, EmbeddedChannel channel, Database db) throws Exception {
+    clearWarpTransitions(db);
+    Session deniedSession = newSelectedSession(ctx, channel, 1L);
+    deniedSession.currentStage("StageA");
+    deniedSession.combatSector("Sector01");
+    deniedSession.villageEntry(false);
+    deniedSession.dungeonDifficulty(-1);
+
+    var unlicensed = new StageInfoDao.Destination("StageUnlicensed", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, deniedSession, "StageA", "Sector01", "WarpGate01", unlicensed);
+    check(drainOpcodes(channel).isEmpty(), "denied cross-stage with invalid difficulty emits no packets");
+    check(deniedSession.dungeonDifficulty() == -1,
+        "denied cross-stage preserves original dungeonDifficulty without mutation");
+
+    Session noneSession = newSelectedSession(ctx, channel, 1L);
+    noneSession.currentStage("StageA");
+    noneSession.combatSector("Sector01");
+    noneSession.villageEntry(false);
+    noneSession.dungeonDifficulty(0);
+    var stageBDest = new StageInfoDao.Destination("StageB", "Sector01", "WarpGate01");
+    CrossStageTransfer.useCrossStageLink(handler, noneSession, "StageA", "Sector01", "WarpGate01", stageBDest);
+    check(drainOpcodes(channel).isEmpty(), "explicit NONE difficulty (0) fails closed without NORMAL fallback");
+    check("StageA".equals(noneSession.currentStage()), "explicit NONE difficulty keeps currentStage");
+    check(noneSession.dungeonDifficulty() == 0, "explicit NONE difficulty preserves dungeonDifficulty=0");
+
+    Session fallbackSession = newSelectedSession(ctx, channel, 1L);
+    fallbackSession.currentStage("StageA");
+    fallbackSession.combatSector("Sector01");
+    fallbackSession.villageEntry(false);
+    fallbackSession.dungeonDifficulty(999);
+    CrossStageTransfer.useCrossStageLink(handler, fallbackSession, "StageA", "Sector01", "WarpGate01", stageBDest);
+    List<Packet> frames = drainFrames(channel);
+    check("StageB".equals(fallbackSession.currentStage()), "unmapped difficulty falls back to NORMAL and enters StageB");
+    check(fallbackSession.dungeonDifficulty() == 1,
+        "committed fallback writes back authoritative NORMAL wire value 1, got=" + fallbackSession.dungeonDifficulty());
+    Integer wireDifficulty = extractStartStageDifficulty(frames);
+    check(wireDifficulty != null && wireDifficulty == 1,
+        "StartStage(36249) carries fallback NORMAL difficulty=1, got=" + wireDifficulty);
+  }
+
   private static void clearWarpTransitions(Database db) throws Exception {
     try (Connection conn = db.open()) {
       if (StageSectorRouter.tableExists(conn, "character_warp_transition")) {
@@ -472,6 +569,7 @@ public final class CrossStageTransferBoundaryRegression {
     try (Connection c = db.open(); Statement s = c.createStatement()) {
       createStaticTables(s);
       seedWorldRows(s);
+      seedMonsterExperienceFixtures(s);
     }
   }
 
@@ -511,7 +609,7 @@ public final class CrossStageTransferBoundaryRegression {
 
   private static void seedWorldRows(Statement s) throws Exception {
     s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('default_village','VillageUnlocked'),('warp_spawn_margin','1.0'),('stage_license.level_unlock','false')");
-    s.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NORMAL',1,'test'),('CHALLENGE',2,'test')");
+    s.execute("INSERT OR IGNORE INTO stage_difficulty_enum VALUES('NONE',0,'test'),('NORMAL',1,'test'),('CHALLENGE',2,'test')");
     s.execute("INSERT OR IGNORE INTO ClassInfo VALUES(1,'WARRIOR','1','')");
     s.execute("INSERT OR IGNORE INTO StageInfo VALUES(1,'StageA','STAGE','Sector01','(0,0)','(0,0,4,4)','100','100','5','false','false','0','1','false','(1,60)','','')");
     s.execute("INSERT OR IGNORE INTO StageInfo VALUES(2,'StageB','STAGE','Sector01','(1,2)','(0,0,4,4)','100','100','5','false','false','0','1','false','(1,60)','','')");
@@ -561,6 +659,53 @@ public final class CrossStageTransferBoundaryRegression {
     s.execute("INSERT OR IGNORE INTO character_stage_license VALUES(1,'" + ChaosTower.ID + "','NORMAL',6,0,'TEST')");
   }
 
+  private static void seedMonsterExperienceFixtures(Statement s) throws Exception {
+    s.execute("ALTER TABLE StageInfo ADD COLUMN EnableGiveExpWhenNpcDie TEXT DEFAULT 'true'");
+    s.execute("ALTER TABLE ClassInfo ADD COLUMN ActionListId TEXT DEFAULT ''");
+    s.execute("ALTER TABLE character_equipment ADD COLUMN equip_id INTEGER NOT NULL DEFAULT 0");
+    s.execute("ALTER TABLE character_equipment ADD COLUMN source TEXT");
+    s.execute("ALTER TABLE character_equipment ADD COLUMN note TEXT");
+    s.execute("ALTER TABLE character_equipment ADD COLUMN updated_at TEXT");
+    s.execute("ALTER TABLE character_equipment ADD COLUMN instance_id INTEGER");
+    s.execute("CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY, Id TEXT, RaceId TEXT, Ignorable TEXT, AiScript TEXT, HpGaugeLine TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS NamedNpc(row_id INTEGER PRIMARY KEY, Id TEXT, BaseNpcId TEXT, Rank TEXT, Ignorable TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS monster_loot_npc_definition(npc_id TEXT PRIMARY KEY, definition_xml TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS monster_exp_setting(key TEXT PRIMARY KEY, value TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS monster_exp_curve(level INTEGER PRIMARY KEY, base_exp INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS monster_exp_multiplier(kind TEXT, name TEXT, multiplier REAL)");
+    s.execute("CREATE TABLE IF NOT EXISTS monster_exp_level_diff(min_difference INTEGER, max_difference INTEGER, slope REAL, intercept REAL)");
+    s.execute("CREATE TABLE IF NOT EXISTS monster_exp_death(character_id INTEGER NOT NULL, run_id TEXT NOT NULL, stage_id TEXT NOT NULL, sector_id TEXT NOT NULL, npc_serial INTEGER NOT NULL, npc_id TEXT NOT NULL, npc_level INTEGER NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(character_id, run_id, stage_id, npc_serial))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_progression(character_id INTEGER PRIMARY KEY, skill_points INTEGER, updated_at TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_exp_event(character_id INTEGER, event_key TEXT, amount INTEGER, source TEXT, old_level INTEGER, new_level INTEGER, old_exp INTEGER, new_exp INTEGER, old_sp INTEGER, new_sp INTEGER, base_amount INTEGER, multiplier REAL, UNIQUE(character_id, event_key))");
+    s.execute("CREATE TABLE IF NOT EXISTS character_exp_curve(level INTEGER PRIMARY KEY, required_exp INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS skill_level_growth_rule(skill_id TEXT, enabled INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS Skill(Id TEXT, OwnerClassType TEXT, UsableClassTypeList TEXT, SkillType TEXT, SkillDetailInfo_MinLevelToLearn INTEGER, SkillDetailInfo_LearnInterval INTEGER, SkillDetailInfo_MaxLevel INTEGER, SkillDetailInfo_AutoLearnSkillLevel INTEGER, SkillDetailInfo_LimitedLevel INTEGER, SkillDetailInfo_SpToLearn INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS SkillPointInfo(row_id INTEGER, Id TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS SkillPointPerLevelInfo(row_id INTEGER, LevelRange TEXT, GainSkillPoint INTEGER, _parent_table TEXT, _parent_row_id TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY, character_id INTEGER, item_row_id INTEGER, item_id TEXT, tab INTEGER DEFAULT 0, slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, stack_count INTEGER, grade TEXT, durability REAL, enhance_level INTEGER DEFAULT 0, equipped INTEGER DEFAULT 0, option_choice TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData(row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS class_actor_status_default(class_code TEXT, status_key TEXT, value REAL, source TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT, value TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement(level INTEGER, required_rating REAL)");
+    s.execute("CREATE TABLE IF NOT EXISTS quest_title_definition(title_id TEXT PRIMARY KEY, definition_xml TEXT)");
+    s.execute("CREATE TABLE IF NOT EXISTS p4_selected_title(character_id INTEGER NOT NULL, slot INTEGER NOT NULL, oid INTEGER NOT NULL, PRIMARY KEY(character_id, slot))");
+    s.execute("CREATE TABLE IF NOT EXISTS vip_effect_status(status_key TEXT, status_value REAL, vip_step TEXT, step_level INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS vip_level_rule(level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+    s.execute("CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER, membership_expire INTEGER, vip_point INTEGER)");
+    s.execute("INSERT OR IGNORE INTO stage_combat_power_critical_requirement VALUES(5, 100.0)");
+    s.execute("INSERT OR IGNORE INTO stage_combat_power_setting VALUES('percent','100'),('attack_factor','1'),('primary_step','1'),('primary_step_bonus','0'),('primary_linear','0'),('critical_BaseProbability','0'),('critical_DeltaPerValueDiff','0'),('critical_Min','0'),('critical_Max','1')");
+    s.execute("INSERT OR IGNORE INTO Npc(Id, RaceId, Ignorable, AiScript) VALUES('TestGoblin','actor','false','walk')");
+    s.execute("INSERT OR IGNORE INTO monster_loot_npc_definition VALUES('TestGoblin','<item><Level value=\"5\"/><ClassType value=\"basic\"/><DefaultStatus><item type=\"pair\"><key value=\"Exp\"/><value value=\"100\"/></item></DefaultStatus></item>')");
+    s.execute("INSERT OR IGNORE INTO monster_exp_setting VALUES('stage_default_give_exp','true'),('npc_default_give_exp','true'),('rate_min','0'),('rate_max','2'),('grant_min','1'),('grant_max','10000'),('dead_player_rate','0.5')");
+    s.execute("INSERT OR IGNORE INTO monster_exp_curve VALUES(5, 100)");
+    s.execute("INSERT OR IGNORE INTO monster_exp_multiplier VALUES('CLASS','basic',1.0),('RANK','NORMAL',1.0)");
+    s.execute("INSERT OR IGNORE INTO monster_exp_level_diff VALUES(-200, 200, 0, 1)");
+    s.execute("INSERT OR IGNORE INTO gameplay_setting VALUES('progression.max_level','70'),('progression.experience_multiplier','1')");
+    s.execute("INSERT OR IGNORE INTO character_exp_curve VALUES(5, 10000),(6, 20000)");
+    s.execute("INSERT OR IGNORE INTO character_progression(character_id, skill_points) VALUES(1, 0)");
+  }
+
   private static ServerConfig buildConfig(Path dbPath, String resourceRoot) {
     return new ServerConfig(
         "127.0.0.1", 23333, 23332, 23331,
@@ -574,6 +719,47 @@ public final class CrossStageTransferBoundaryRegression {
     Constructor<GameContext> ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
     ctor.setAccessible(true);
     return ctor.newInstance(config, db);
+  }
+
+  private static List<Packet> drainFrames(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    List<Packet> frames = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (!(msg instanceof ByteBuf buf)) {
+        continue;
+      }
+      try {
+        byte[] bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        for (int offset = 0; offset + 6 <= bytes.length; ) {
+          int length = (bytes[offset] & 255) | ((bytes[offset + 1] & 255) << 8);
+          if (length < 6 || length > bytes.length - offset) {
+            break;
+          }
+          int opcode = (bytes[offset + 4] & 255) | ((bytes[offset + 5] & 255) << 8);
+          byte[] body = new byte[length - 6];
+          System.arraycopy(bytes, offset + 6, body, 0, body.length);
+          frames.add(new Packet(opcode, body));
+          offset += length;
+        }
+      } finally {
+        buf.release();
+      }
+    }
+    return frames;
+  }
+
+  private static Integer extractStartStageDifficulty(List<Packet> frames) {
+    for (Packet frame : frames) {
+      if (frame.opcode() == 36249) {
+        var decoded = StageLifecycleNativeCodec.decode(36249, frame.body());
+        Object value = decoded.values().get("Difficulty");
+        if (value instanceof Number number) {
+          return number.intValue();
+        }
+      }
+    }
+    return null;
   }
 
   private static List<Integer> drainOpcodes(EmbeddedChannel channel) {
@@ -629,12 +815,32 @@ public final class CrossStageTransferBoundaryRegression {
     }
   }
 
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
   private static void seedTempResources(Path root) throws Exception {
     Path formulaDir = root.resolve("Common/Script/Formula");
     Path stageDir = root.resolve("Common/Database/Stage");
     Files.createDirectories(formulaDir);
     Files.createDirectories(stageDir);
     Files.writeString(formulaDir.resolve("NpcStatus.lua"), "NpcStatus[\"MaxHp\"][1].Basis = 100;\n");
+    Files.writeString(
+        formulaDir.resolve("PlayerStatus.lua"),
+        "PlayerStatus = {};\n"
+            + "PlayerStatus[\"DEFAULT\"] = {};\n"
+            + "PlayerStatus[\"DEFAULT\"][\"MaxHp\"] = {}; PlayerStatus[\"DEFAULT\"][\"MaxHp\"].Basis = 100; PlayerStatus[\"DEFAULT\"][\"MaxHp\"].Increment = 50;\n");
+    Files.writeString(
+        formulaDir.resolve("UpdateStatus.lua"),
+        "local hasFloatStatusList = { \"MoveSpeed\" }\n"
+            + "function CommonStatusInit(actor)\n"
+            + "  actor:SetFloat(\"MoveSpeed\", 1.0)\n"
+            + "end\n"
+            + "function CalculatePlayerStatus(actor)\n"
+            + "  actor:SetFloat(\"MonsterKillExpBonusRate\", 0.0)\n"
+            + "end\n");
     Files.writeString(formulaDir.resolve("RequiredValueTable.lua"), "RequiredArmorList[1] = 10;\n");
     Files.writeString(
         stageDir.resolve("StageDifficultySettings.xml"),
