@@ -1340,16 +1340,19 @@ public final class RaidInstanceService {
     long now = System.currentTimeMillis();
     String wk = weekKey(Instant.now());
     int[] statusOut = {0}; // 0=fail, 1=declined, 2=accepted
+    RaidActionResult[] failOut = new RaidActionResult[1];
     RaidInstanceStore.MemberRow[] addedOut = new RaidInstanceStore.MemberRow[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
     dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
       RaidInstanceStore.InviteRecord found = RaidInstanceStore.loadJoinInvite(conn, raidSerial, characterId);
       if (found == null || !"PENDING".equals(found.status())) {
+        failOut[0] = RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Pending invite not found");
         return null;
       }
       if (found.expiresAt() < now) {
         RaidInstanceStore.deleteJoinInvite(conn, raidSerial, characterId);
+        failOut[0] = RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Invite expired");
         return null;
       }
       if (!accept) {
@@ -1360,15 +1363,23 @@ public final class RaidInstanceService {
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, raidSerial);
       String region = detail != null ? SoloRaidDirector.normalizeRegionId(detail.regionId()) : null;
       if (detail == null || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || region == null) {
+        failOut[0] = RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Raid is not recruiting");
         return null;
       }
-      if (RaidInstanceStore.isLockedOut(conn, characterId, region, wk)
-          || RaidInstanceStore.findActiveRaid(conn, characterId) > 0
+      if (RaidInstanceStore.isLockedOut(conn, characterId, region, wk)) {
+        failOut[0] = RaidActionResult.fail(
+            raidSerial, COND_MEMBER_LOCKED_OUT, "Character already locked out this week");
+        return null;
+      }
+      if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0
           || RaidInstanceStore.countMembers(conn, raidSerial) >= resolveMaxMembers(region)) {
+        failOut[0] = RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Cannot join raid");
         return null;
       }
-      if (!RaidInstanceStore.validateEntryRequirements(
-          conn, characterId, region, EntryPolicy.STRICT).success()) {
+      RaidActionResult reqCheck = RaidInstanceStore.validateEntryRequirements(
+          conn, characterId, region, EntryPolicy.STRICT);
+      if (!reqCheck.success()) {
+        failOut[0] = RaidActionResult.fail(raidSerial, reqCheck.conditionResult(), reqCheck.message());
         return null;
       }
       RaidInstanceStore.RequesterRecord seeker = RaidInstanceStore.loadJoinRequester(conn, 0, characterId);
@@ -1384,8 +1395,16 @@ public final class RaidInstanceService {
       return null;
     });
     if (statusOut[0] == 0) {
+      RaidActionResult fail = failOut[0] != null
+          ? failOut[0] : RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Invite acceptance rejected");
       overrides.put("Result", 1);
       overrides.put("RaidSerial", raidSerial);
+      overrides.put("ConditionResult", fail.conditionResult());
+      if (!fail.message().isEmpty()) {
+        overrides.put("BlockReason", fail.message());
+        overrides.put("Message", fail.message());
+        overrides.put("RaidSystemMessage", fail.message());
+      }
       return;
     }
     if (statusOut[0] == 1) {
@@ -1981,22 +2000,16 @@ public final class RaidInstanceService {
       overrides.put("MemberCount", 0);
       return;
     }
-    int level = -1;
     long villageDps = -1L;
-    int overPower = -1;
-    if (body.length >= 16) {
-      PacketReader r = new PacketReader(body);
-      long rawLevel = r.u32();
-      long rawDps = r.u64();
-      long rawOverPower = r.u32();
-      level = rawLevel <= 0L ? -1 : (int) Math.min(rawLevel, MAX_MEMBER_LEVEL);
-      villageDps = rawDps < 0L ? 0L : Math.min(rawDps, MAX_VILLAGE_DPS);
-      overPower = rawOverPower < 0L ? 0 : (int) Math.min(rawOverPower, MAX_OVER_POWER);
-    }
-    final int fLevel = level;
-    final long fDps = villageDps;
-    final int fOverPower = overPower;
     final boolean hasUpdate = body.length >= 16;
+    if (hasUpdate) {
+      PacketReader r = new PacketReader(body);
+      r.u32(); // 忽略客户端上报的 level，改由服务端权威读取
+      long rawDps = r.u64();
+      r.u32(); // 忽略客户端上报的 overPower，改由服务端权威读取
+      villageDps = rawDps < 0L ? 0L : Math.min(rawDps, MAX_VILLAGE_DPS);
+    }
+    final long fDps = villageDps;
     int[] raidHolder = {0};
     List<RaidInstanceStore.MemberRow> members = dao.runAtomic(hasUpdate, conn -> {
       if (!hasUpdate && !hasRaidTable(conn)) {
@@ -2011,10 +2024,11 @@ public final class RaidInstanceService {
       }
       raidHolder[0] = active;
       if (hasUpdate) {
-        int resolvedLevel = fLevel > 0 ? fLevel : RaidInstanceStore.loadMemberLevel(conn, characterId);
-        // 禁止经 UpdateRaidMemberInfo 绕过 ChangeRaidReadyState / JoinWaitingVillage 直接改写准备态与等待区标志
+        int authLevel = RaidInstanceStore.loadAuthoritativeLevel(conn, characterId);
+        int authOverPower = RaidInstanceStore.loadAuthoritativeOverPower(conn, characterId);
+        // 禁止经 UpdateRaidMemberInfo 采信客户端等级、战力或改写准备态与等待区标志
         RaidInstanceStore.updateMemberProfile(
-            conn, active, characterId, resolvedLevel, fDps, fOverPower, null, null);
+            conn, active, characterId, authLevel, fDps, authOverPower, null, null);
       }
       return RaidInstanceStore.loadMembers(conn, active);
     });

@@ -520,7 +520,7 @@ public final class RaidManagementRegression {
         "0xF20B raw wire members decoded without 4-byte LogoutTime shift");
 
     PacketWriter prof = new PacketWriter();
-    prof.u32(70).u64(123456L).u32(9999).u8(1).u8(1);
+    prof.u32(99).u64(123456L).u32(9999).u8(1).u8(1);
     Map<String, Object> updOv = dispatch(
         dao, 7502, RaidInstanceService.OP_UPDATE_MEMBER_INFO, prof.toByteArray());
     check(Integer.valueOf(0).equals(updOv.get("Result"))
@@ -529,8 +529,10 @@ public final class RaidManagementRegression {
     encodeReplyMustSucceed(RaidInstanceService.OP_UPDATE_MEMBER_INFO, updOv);
     check(scalarLong(dao, "SELECT village_dps FROM raid_member WHERE raid_serial=" + raid
         + " AND character_id=7502") == 123456L, "village_dps persisted");
+    check(scalarLong(dao, "SELECT level FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=7502") == 70L, "0x57F0 wrote authoritative game_character.level=70 instead of spoofed 99");
     check(scalarLong(dao, "SELECT over_power FROM raid_member WHERE raid_serial=" + raid
-        + " AND character_id=7502") == 9999L, "over_power persisted");
+        + " AND character_id=7502") == 0L, "0x57F0 must not trust client-spoofed over_power");
     check(scalarLong(dao, "SELECT is_ready FROM raid_member WHERE raid_serial=" + raid
         + " AND character_id=7502") == 0L, "0x57F0 must not tamper is_ready");
     check(scalarLong(dao, "SELECT in_waiting_village FROM raid_member WHERE raid_serial=" + raid
@@ -539,17 +541,17 @@ public final class RaidManagementRegression {
     List<DecodedMember> updatedMembers = decodeMemberElements((ContainerPayload) updOv.get("UpdateMemberInfos"));
     DecodedMember m7502 = updatedMembers.stream()
         .filter(m -> m.characterId() == 7502L).findFirst().orElseThrow();
-    check(m7502.level() == 70 && m7502.villageDps() == 123456L && m7502.overPower() == 9999
+    check(m7502.level() == 70 && m7502.villageDps() == 123456L && m7502.overPower() == 0
         && m7502.inWaiting() == 0,
-        "0x57F0 wire payload returns persisted level/villageDps/overPower with 12-byte LogoutTime");
+        "0x57F0 wire payload returns authoritative level/overPower and persisted villageDps");
 
     Map<String, Object> afterInfoOv = dispatch(
         dao, 7502, RaidInstanceService.OP_REQ_SIMPLE_INFO, intBytes(raid));
     List<DecodedMember> afterMembers = decodeMemberElements((ContainerPayload) afterInfoOv.get("Members"));
     DecodedMember simple7502 = afterMembers.stream()
         .filter(m -> m.characterId() == 7502L).findFirst().orElseThrow();
-    check(simple7502.villageDps() == 123456L && simple7502.overPower() == 9999,
-        "0xF20B wire payload returns persisted villageDps and overPower");
+    check(simple7502.villageDps() == 123456L && simple7502.overPower() == 0,
+        "0xF20B wire payload returns persisted villageDps and authoritative overPower");
 
     verifyP12RaidQueriesFourArgPagination(dao);
 

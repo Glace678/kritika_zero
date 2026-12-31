@@ -232,6 +232,27 @@ final class RaidInstanceStore {
     return RaidInstanceService.RaidActionResult.ok(0);
   }
 
+  static int loadAuthoritativeLevel(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0 || !tableExists(conn, "game_character")
+        || !org.jfzr.economy.TradeModels.columnExists(conn, "game_character", "level")) {
+      return -1;
+    }
+    int actual = queryCharacterLevel(conn, characterId);
+    return actual > 0 ? actual : -1;
+  }
+
+  static int loadAuthoritativeOverPower(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0 || !tableExists(conn, "rank_combat_power")
+        || !org.jfzr.economy.TradeModels.columnExists(conn, "rank_combat_power", "combat_power")) {
+      return -1;
+    }
+    long actual = queryCharacterOverPower(conn, characterId);
+    if (actual <= 0L) {
+      return 0;
+    }
+    return (int) Math.min(actual, Integer.MAX_VALUE);
+  }
+
   private static int queryCharacterLevel(Connection conn, int characterId) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT level FROM game_character WHERE id=? LIMIT 1")) {
