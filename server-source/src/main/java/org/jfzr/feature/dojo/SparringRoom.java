@@ -106,7 +106,8 @@ public final class SparringRoom {
     if (mode != Mode.AUTHORED_PRACTICE
         || tick < player.readyCounter
         || tick < player.stunUntil
-        || player.hp <= 0) {
+        || player.hp <= 0
+        || player.side != 0) {
       return false;
     }
     if (serial < 1 || serial > mobs.size()) {
