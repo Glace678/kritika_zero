@@ -19,6 +19,8 @@ import org.jfzr.data.dao.CharacterProgressDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.VillageReturnCodec;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -53,6 +55,7 @@ public final class ReturnVillageTutorialGateRegression {
       verifyNewbieRejectedUntilCleared(ctx, handler);
       verifyAlreadyCompletedAllowed(ctx, handler);
       verifyLegacyNonTutorialAllowed(ctx, handler);
+      verifyGateStaysClosedOnCodecFailure(ctx, handler);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -176,9 +179,12 @@ public final class ReturnVillageTutorialGateRegression {
 
       // Record authoritative tutorial stage clear in DB, then 0x943F must succeed and set tutorial_done=1.
       recordClear(ctx, newbie.id(), "run-tutorial-1", TUTORIAL_STAGE);
+      long beforeSec = System.currentTimeMillis() / 1000L;
       TownServiceRouter.onReturnVillage(handler, session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
+      long afterSec = System.currentTimeMillis() / 1000L;
       List<Packet> accepted = drain(channel);
       need(hasOpcode(accepted, VillageReturnCodec.RESULT), "cleared tutorial must allow 0x2B67 return");
+      verifyReturnVillagePacket(accepted, DEFAULT_VILLAGE, "Sector01", beforeSec, afterSec);
       need(hasOpcode(accepted, OP_TUTORIAL_COMPLETE), "cleared tutorial must publish completion marker");
       CharacterProgressDao.Progress completed = ctx.progress().find(newbie.id());
       need(completed.tutorialDone() && completed.tutorialEndAt() != null,
@@ -198,9 +204,12 @@ public final class ReturnVillageTutorialGateRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = bindSession(skipped, channel, NORMAL_STAGE, false);
+      long beforeSec = System.currentTimeMillis() / 1000L;
       TownServiceRouter.onReturnVillage(handler, session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
+      long afterSec = System.currentTimeMillis() / 1000L;
       List<Packet> packets = drain(channel);
       need(hasOpcode(packets, VillageReturnCodec.RESULT), "tutorial_done=1 must allow 0x2B67");
+      verifyReturnVillagePacket(packets, DEFAULT_VILLAGE, "Sector01", beforeSec, afterSec);
       need(!hasOpcode(packets, OP_TUTORIAL_COMPLETE), "already completed role must not re-broadcast 0xF5F6");
       need(ctx.progress().find(skipped.id()).tutorialDone(), "tutorial_done must remain 1");
     } finally {
@@ -227,14 +236,39 @@ public final class ReturnVillageTutorialGateRegression {
 
       // Legacy character with historical village entry (enter_count=1, tutorial_done=0) is allowed.
       ctx.progress().recordVillageEnter(legacy.id(), DEFAULT_VILLAGE, false);
+      long beforeSec = System.currentTimeMillis() / 1000L;
       TownServiceRouter.onReturnVillage(handler, session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
+      long afterSec = System.currentTimeMillis() / 1000L;
       List<Packet> packets = drain(channel);
       need(hasOpcode(packets, VillageReturnCodec.RESULT),
           "legacy level>1 character outside tutorial stage must not be blocked");
+      verifyReturnVillagePacket(packets, DEFAULT_VILLAGE, "Sector01", beforeSec, afterSec);
       need(!hasOpcode(packets, OP_TUTORIAL_COMPLETE),
           "legacy non-tutorial return must not broadcast tutorial completion");
       need(!ctx.progress().find(legacy.id()).tutorialDone(),
           "legacy non-tutorial return must not prematurely flip tutorial_done=1");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyGateStaysClosedOnCodecFailure(GameContext ctx, GameHandler handler) {
+    var account = ctx.accounts().findOrCreate("gate_codec_fail_acc", "");
+    CharacterDao.Character role = ctx.characters().create(account.id(), 0, "GateCodecFail", 1);
+    ctx.progress().upsert(role.id(), "Bad\nVillage", TUTORIAL_STAGE, true);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = bindSession(role, channel, NORMAL_STAGE, false);
+      boolean threw = false;
+      try {
+        TownServiceRouter.onReturnVillage(handler, session, new Packet(OP_RETURN_VILLAGE, new byte[0]));
+      } catch (IllegalArgumentException expected) {
+        threw = true;
+      }
+      need(threw, "invalid destination village must trigger IllegalArgumentException from VillageReturnCodec");
+      need(!session.gate().isOpen(), "LoadingGate must remain closed when 0x2B67 encoding fails");
+      need(drain(channel).isEmpty(), "must not emit 0x2B67 when encoding fails");
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -270,6 +304,32 @@ public final class ReturnVillageTutorialGateRegression {
 
   private static boolean hasOpcode(List<Packet> packets, int opcode) {
     return packets.stream().anyMatch(packet -> packet.opcode() == opcode);
+  }
+
+  private static void verifyReturnVillagePacket(
+      List<Packet> packets,
+      String expectedVillage,
+      String expectedSector,
+      long beforeEpochSec,
+      long afterEpochSec) {
+    Packet response =
+        packets.stream()
+            .filter(packet -> packet.opcode() == VillageReturnCodec.RESULT)
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("missing 0x2B67 ReturnVillage packet"));
+    PacketReader reader = new PacketReader(response.body());
+    String village = QuestCodec.readString(reader);
+    String sector = QuestCodec.readString(reader);
+    long timestamp = reader.u32();
+    need(expectedVillage.equals(village), "0x2B67 village mismatch: " + village);
+    need(expectedSector.equals(sector), "0x2B67 sector mismatch: " + sector);
+    need(
+        timestamp > 0L
+            && timestamp <= VillageReturnCodec.MAX_TIMESTAMP_U32
+            && timestamp >= beforeEpochSec
+            && timestamp <= afterEpochSec,
+        "0x2B67 trailing u32 timestamp must be valid epoch seconds: " + timestamp);
+    need(reader.remaining() == 0, "0x2B67 unexpected trailing bytes: " + reader.remaining());
   }
 
   private static List<Packet> drain(EmbeddedChannel channel) {
