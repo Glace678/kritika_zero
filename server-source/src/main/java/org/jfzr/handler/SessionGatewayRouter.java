@@ -12,6 +12,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.RejectedExecutionException;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
@@ -64,6 +65,7 @@ final class SessionGatewayRouter {
       return;
     }
     clientSession.shutdownRequested(true);
+    clientSession.revoke();
     clientSession.secondPasswordAuthenticated(false);
     P12WaveRouter.flushBatchEngine(game.ctx.database());
     Packet reply = P12BinaryWireCodec.encodeS2c(F_LOGOFF, Map.of("Result", 0));
@@ -215,14 +217,41 @@ final class SessionGatewayRouter {
     sendRoleListPreamble(game, clientSession, loginId);
 
     RoleBusinessFrames roleBusinessFrames = new RoleBusinessFrames(game.ctx);
-    for (CharacterDao.Character currentCharacter : visibleCharacters) {
-      sendCharacterListFrames(
-          game, clientSession, roleBusinessFrames, loginId, currentCharacter);
-    }
+    EquipmentSnapshot previousSnapshot = clientSession.equipmentSnapshot();
+    boolean completed = false;
+    try {
+      for (CharacterDao.Character currentCharacter : visibleCharacters) {
+        sendCharacterListFrames(
+            game, clientSession, roleBusinessFrames, loginId, currentCharacter);
+      }
 
-    sendRoleListTail(game, clientSession, loginId, visibleCharacters.isEmpty());
-    log.info("[Game] role list constructed dynamically ({} chars)", visibleCharacters.size());
-    finishRoleList(game, clientSession);
+      sendRoleListTail(game, clientSession, loginId, visibleCharacters.isEmpty());
+      log.info("[Game] role list constructed dynamically ({} chars)", visibleCharacters.size());
+      finishRoleList(game, clientSession);
+      completed = true;
+    } finally {
+      if (!completed) {
+        restoreEquipmentSnapshot(game, clientSession, previousSnapshot);
+      }
+    }
+  }
+
+  private static void restoreEquipmentSnapshot(
+      GameHandler game, Session clientSession, EquipmentSnapshot previousSnapshot) {
+    if (clientSession.characterId() <= 0) {
+      clientSession.equipmentSnapshot(null);
+      return;
+    }
+    try {
+      CharacterDao.Character localCharacter = CombatActionRouter.charOf(game, clientSession);
+      clientSession.equipmentSnapshot(
+          localCharacter == null ? null : game.ctx.equipment().snapshot(localCharacter.id()));
+    } catch (RuntimeException restoreFailure) {
+      log.warn("[Game] pushRoleList 异常后回读当前角色装备快照失败: {}", restoreFailure.getMessage());
+      boolean sameOwner =
+          previousSnapshot != null && previousSnapshot.characterId() == clientSession.characterId();
+      clientSession.equipmentSnapshot(sameOwner ? previousSnapshot : null);
+    }
   }
 
   private static void sendRoleListPreamble(

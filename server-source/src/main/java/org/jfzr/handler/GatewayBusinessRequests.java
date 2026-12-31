@@ -53,7 +53,11 @@ final class GatewayBusinessRequests {
         }
         break;
       case 38875:
-        this.loginFrames.clearInputCommandReset(clientSession, packet);
+        try {
+          this.loginFrames.clearInputCommandReset(clientSession, packet);
+        } catch (IllegalArgumentException rejected) {
+          log.debug("[Gateway] Invalid input reset acknowledgement len={}", packet.bodyLength());
+        }
         break;
       case 58185:
         log.info("[Gateway] 客户端请求关闭（0xE349 ShutDown）—— 会话正常收尾");
