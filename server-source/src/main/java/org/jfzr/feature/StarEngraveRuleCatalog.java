@@ -30,8 +30,7 @@ import org.xml.sax.InputSource;
 /** External XML rule loader for {@code Item/StarEngraveInfo.xml} with fail-closed semantics. */
 public final class StarEngraveRuleCatalog {
   private static final Logger log = LoggerFactory.getLogger(StarEngraveRuleCatalog.class);
-  private static final String RESOURCE_ROOT_PROP = "jfzr.resource.root";
-  private static final String RESOURCE_ROOT_ENV = "JFZR_RESOURCE_ROOT";
+  private static final String STAR_ENGRAVE_XML = "Item/StarEngraveInfo.xml";
   private static final long MAX_XML_BYTES = 8L * 1024L * 1024L;
   private static final Object CACHE_LOCK = new Object();
 
@@ -147,6 +146,13 @@ public final class StarEngraveRuleCatalog {
     testOverride = null;
   }
 
+  public static void clearCache() {
+    synchronized (CACHE_LOCK) {
+      cachedCatalog = null;
+    }
+    RuleCatalogResourceRoot.clearCache();
+  }
+
   public static Optional<RuleSet> current() {
     RuleSet override = testOverride;
     if (override != null) {
@@ -197,23 +203,8 @@ public final class StarEngraveRuleCatalog {
   }
 
   private static Path resolveConfiguredXmlPath() {
-    String rootProp = System.getProperty(RESOURCE_ROOT_PROP);
-    if (rootProp == null || rootProp.isBlank()) {
-      rootProp = System.getenv(RESOURCE_ROOT_ENV);
-    }
-    if (rootProp == null || rootProp.isBlank()) {
-      return null;
-    }
-    Path base = Path.of(rootProp).toAbsolutePath().normalize();
-    Path commonPath = base.resolve("Common/Database/Item/StarEngraveInfo.xml").normalize();
-    if (commonPath.startsWith(base) && Files.isRegularFile(commonPath)) {
-      return commonPath;
-    }
-    Path directPath = base.resolve("Database/Item/StarEngraveInfo.xml").normalize();
-    if (directPath.startsWith(base) && Files.isRegularFile(directPath)) {
-      return directPath;
-    }
-    return null;
+    return RuleCatalogResourceRoot.resolveXmlFile(
+        RuleCatalogResourceRoot.resolveResourceRoot(), STAR_ENGRAVE_XML);
   }
 
   private static Element parseDocumentRoot(byte[] bytes) throws Exception {

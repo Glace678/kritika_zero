@@ -58,6 +58,7 @@ public final class JewelSocketServiceRegression {
       verifyPermanentCombineUidAndTabCapacity();
       verifyItemInfoEquipmentCatalogGuard();
       verifyTimeLimitedJewelRejectedForCombineAndInsert();
+      verifyServerConfigAndLegacyResourceRootFallback();
       System.out.println("PASS JewelSocketServiceRegression assertions=" + assertions);
     } finally {
       JewelRuleCatalog.clearTestOverride();
@@ -1762,6 +1763,198 @@ public final class JewelSocketServiceRegression {
       check(((Number) itemInfo.get("ItemHash")).longValue() == 0L, "60812 empty slot ItemHash=0");
     } else {
       check(((Number) itemInfo.get("StackCount")).intValue() == expectedStack, "60812 StackCount=" + expectedStack);
+    }
+  }
+
+  private static void verifyServerConfigAndLegacyResourceRootFallback() throws Exception {
+    String prevConfig = System.getProperty("jfzr.config");
+    String prevDbDir = System.getProperty(JewelRuleCatalog.DATABASE_DIR_PROP);
+    String prevRoot = System.getProperty(JewelRuleCatalog.RESOURCE_ROOT_PROP);
+    String prevLegacy = System.getProperty(JewelRuleCatalog.LEGACY_RESOURCE_ROOT_PROP);
+
+    Path dir = Files.createTempDirectory("jfzr-jewel-cfg-fallback-");
+    Path dbPath = dir.resolve("cfg-fallback.db");
+    Path commonResourceRoot = dir.resolve("res-common");
+    Path commonDbDir = writeXmlFixture(commonResourceRoot.resolve("Common"));
+    Path directResourceRoot = dir.resolve("res-direct");
+    writeXmlFixture(directResourceRoot);
+    Path emptyResourceRoot = dir.resolve("res-empty");
+    Files.createDirectories(emptyResourceRoot);
+
+    Path commonCfg = dir.resolve("common.properties");
+    Files.writeString(
+        commonCfg,
+        "resource.root=" + commonResourceRoot.toString().replace("\\", "\\\\") + "\n");
+    Path directCfg = dir.resolve("direct.properties");
+    Files.writeString(
+        directCfg,
+        "resource.root=" + directResourceRoot.toString().replace("\\", "\\\\") + "\n");
+    Path emptyCfg = dir.resolve("empty.properties");
+    Files.writeString(
+        emptyCfg,
+        "resource.root=" + emptyResourceRoot.toString().replace("\\", "\\\\") + "\n");
+
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 901, "CfgHero", 10_000L);
+      long equipRowId = insertItem(db, 901, EQUIP_TAB, 0, "Weapon_Test_01", 1, 1);
+      insertItem(db, 901, MATERIAL_TAB, 0, "Mat_Drill_01", 1, 0);
+      insertItem(db, 901, MATERIAL_TAB, 1, "Mat_Polish_01", 1, 0);
+      insertItem(db, 901, MATERIAL_TAB, 2, "Mat_Catalyst_01", 1, 0);
+      insertItem(db, 901, JEWEL_TAB, 0, "Jewel_Ruby_Lv1", 2, 0);
+
+      JewelRuleCatalog.clearTestOverride();
+      System.clearProperty(JewelRuleCatalog.DATABASE_DIR_PROP);
+      System.clearProperty(JewelRuleCatalog.RESOURCE_ROOT_PROP);
+      System.clearProperty(JewelRuleCatalog.LEGACY_RESOURCE_ROOT_PROP);
+
+      // 1. Only -Djfzr.config=<commonCfg> -> all 4 jewel opcodes load XML and commit atomically.
+      System.setProperty("jfzr.config", commonCfg.toString());
+      JewelRuleCatalog.clearCache();
+      Session hero = makeSession(901, "CfgHero");
+      check(
+          intVal(
+                  dispatchReply(
+                      db,
+                      hero,
+                      P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+                      JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0)),
+                  "Result")
+              == 0,
+          "ServerConfig fallback enables 0x0459");
+      check(
+          intVal(
+                  dispatchReply(
+                      db,
+                      hero,
+                      P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+                      JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1)),
+                  "Result")
+              == 0,
+          "ServerConfig fallback enables 0x8CA4");
+      Map<String, Object> combineReply =
+          dispatchReply(
+              db,
+              hero,
+              P12InventoryTransformService.OP_UPGRADE_JEWEL_ITEM,
+              JewelSocketService.encodeCombineRequest(JEWEL_TAB, 0, MATERIAL_TAB, 2));
+      check(
+          intVal(combineReply, "Result") == 0
+              && "Jewel_Ruby_Lv2".equals(combineReply.get("OutputJewelId")),
+          "ServerConfig fallback enables 0xCC18");
+      int lv2Slot = findSlot(db, 901, JEWEL_TAB, "Jewel_Ruby_Lv2");
+      check(lv2Slot >= 0, "ServerConfig fallback placed combined jewel in JEWEL_TAB");
+      check(
+          intVal(
+                  dispatchReply(
+                      db,
+                      hero,
+                      P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+                      JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, lv2Slot)),
+                  "Result")
+              == 0,
+          "ServerConfig fallback enables 0xF1D8");
+      check(queryGold(db, 901) == 6_000L, "ServerConfig fallback deducted exact 4000 gold");
+      P12WaveRouter.flushBatchEngine(db);
+      JewelSocketService.ItemSocketState persisted =
+          JewelSocketService.loadItemSocketState(new P12WaveStateDao(db), 901, equipRowId)
+              .orElseThrow();
+      check(
+          "Shape_Circle_Lv2".equals(persisted.primarySocketShapeId())
+              && "Jewel_Ruby_Lv2".equals(persisted.primaryJewelId()),
+          "ServerConfig fallback persisted upgraded socket and inserted jewel");
+
+      // 1b. Hot-path cache avoids re-reading config.properties until clearCache().
+      Files.writeString(
+          commonCfg,
+          "resource.root=" + emptyResourceRoot.toString().replace("\\", "\\\\") + "\n");
+      check(
+          JewelRuleCatalog.current().findSocketRule("Weapon_Test_01", 0) != null,
+          "hot-path ServerConfig cache avoids re-reading config.properties before clearCache");
+      JewelRuleCatalog.clearCache();
+      check(
+          JewelRuleCatalog.current().findSocketRule("Weapon_Test_01", 0) == null,
+          "clearCache refreshes updated config.properties");
+
+      // 2. Direct <root>/Database fallback without Common/ prefix.
+      System.setProperty("jfzr.config", directCfg.toString());
+      JewelRuleCatalog.clearCache();
+      check(
+          JewelRuleCatalog.current().findSocketRule("Weapon_Test_01", 0) != null,
+          "ServerConfig fallback supports direct Database/ layout");
+
+      // 3. Legacy jfzr.resourceRoot takes precedence over empty ServerConfig.
+      System.setProperty("jfzr.config", emptyCfg.toString());
+      System.setProperty(JewelRuleCatalog.LEGACY_RESOURCE_ROOT_PROP, commonResourceRoot.toString());
+      JewelRuleCatalog.clearCache();
+      check(
+          JewelRuleCatalog.current().findSocketRule("Weapon_Test_01", 0) != null,
+          "legacy jfzr.resourceRoot loads jewel XML over empty ServerConfig");
+
+      // 4. Priority: jfzr.resource.root overrides legacy; jfzr.jewel.databaseDir overrides resource.root.
+      System.setProperty(JewelRuleCatalog.RESOURCE_ROOT_PROP, emptyResourceRoot.toString());
+      JewelRuleCatalog.clearCache();
+      check(
+          JewelRuleCatalog.current().findSocketRule("Weapon_Test_01", 0) == null,
+          "jfzr.resource.root overrides legacy jfzr.resourceRoot");
+      System.setProperty(JewelRuleCatalog.DATABASE_DIR_PROP, commonDbDir.toString());
+      JewelRuleCatalog.clearCache();
+      check(
+          JewelRuleCatalog.current().findSocketRule("Weapon_Test_01", 0) != null,
+          "jfzr.jewel.databaseDir overrides jfzr.resource.root");
+
+      // 5. Empty resource.root or missing config file strictly fails closed with Result=1.
+      System.clearProperty(JewelRuleCatalog.DATABASE_DIR_PROP);
+      System.clearProperty(JewelRuleCatalog.RESOURCE_ROOT_PROP);
+      System.clearProperty(JewelRuleCatalog.LEGACY_RESOURCE_ROOT_PROP);
+      System.setProperty("jfzr.config", emptyCfg.toString());
+      JewelRuleCatalog.clearCache();
+      check(
+          JewelRuleCatalog.current().findSocketRule("Weapon_Test_01", 0) == null,
+          "empty ServerConfig resource.root returns empty rules");
+      check(
+          intVal(
+                  dispatchReply(
+                      db,
+                      hero,
+                      P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+                      JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 1, MATERIAL_TAB, 0)),
+                  "Result")
+              == 1,
+          "empty ServerConfig resource.root fails closed with Result=1");
+
+      System.setProperty("jfzr.config", dir.resolve("missing.properties").toString());
+      JewelRuleCatalog.clearCache();
+      check(
+          JewelRuleCatalog.current().findSocketRule("Weapon_Test_01", 0) == null,
+          "missing ServerConfig file degrades safely to empty rules");
+      check(
+          intVal(
+                  dispatchReply(
+                      db,
+                      hero,
+                      P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+                      JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 1, MATERIAL_TAB, 0)),
+                  "Result")
+              == 1,
+          "missing ServerConfig file fails closed with Result=1");
+      P12WaveRouter.shutdownBatchEngine(db);
+    } finally {
+      restoreSysProp("jfzr.config", prevConfig);
+      restoreSysProp(JewelRuleCatalog.DATABASE_DIR_PROP, prevDbDir);
+      restoreSysProp(JewelRuleCatalog.RESOURCE_ROOT_PROP, prevRoot);
+      restoreSysProp(JewelRuleCatalog.LEGACY_RESOURCE_ROOT_PROP, prevLegacy);
+      JewelRuleCatalog.clearTestOverride();
+      JewelRuleCatalog.clearCache();
+      cleanupDir(dir);
+    }
+  }
+
+  private static void restoreSysProp(String key, String prev) {
+    if (prev == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, prev);
     }
   }
 

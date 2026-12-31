@@ -59,9 +59,11 @@ public final class StarEngraveServiceRegression {
       verifyExpiredMaterialsAndMixedStacks();
       verifyTargetEquipmentAndExpiryGuards();
       verifyCircuitBreakerSessionMismatchAndZeroGoldUnknownChar();
+      verifyServerConfigAndLegacyResourceRootFallback();
       System.out.println("{\"starEngraveAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       StarEngraveRuleCatalog.clearTestOverride();
+      StarEngraveRuleCatalog.clearCache();
       StarEngraveService.resetRandomRollSupplierForTest();
     }
   }
@@ -963,6 +965,188 @@ public final class StarEngraveServiceRegression {
     } finally {
       restoreSystemProp(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
       StarEngraveRuleCatalog.clearTestOverride();
+      StarEngraveService.resetRandomRollSupplierForTest();
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyServerConfigAndLegacyResourceRootFallback() throws Exception {
+    String prevConfig = System.getProperty("jfzr.config");
+    String prevRoot = System.getProperty("jfzr.resource.root");
+    String prevLegacy = System.getProperty("jfzr.resourceRoot");
+
+    Path dir = Files.createTempDirectory("jfzr-star-cfg-fallback-");
+    Path dbFile = dir.resolve("star-cfg-fallback.db");
+    Path commonResourceRoot = dir.resolve("res-common");
+    Path commonXmlDir = commonResourceRoot.resolve("Common/Database/Item");
+    Files.createDirectories(commonXmlDir);
+    Path directResourceRoot = dir.resolve("res-direct");
+    Path directXmlDir = directResourceRoot.resolve("Database/Item");
+    Files.createDirectories(directXmlDir);
+    Path emptyResourceRoot = dir.resolve("res-empty");
+    Files.createDirectories(emptyResourceRoot);
+
+    String validXml =
+        """
+        <allm version="(0,0)">
+          <StarEngraveInfo>
+            <MaxLevel value="1" />
+            <Level>
+              <StarLevel value="0" />
+              <RequiredPieces value="1" />
+              <PieceGoldCost value="1000" />
+              <BaseSuccessRate value="1.0" />
+              <PityIncrement value="0.0" />
+              <GuaranteedAttempt value="1" />
+              <PieceMaterials>
+                <Material ItemId="TEST_STAR_PIECE_MAT" Count="2" />
+              </PieceMaterials>
+              <LevelUpGoldCost value="2500" />
+              <LevelUpMaterials>
+                <Material ItemId="TEST_STAR_UP_MAT" Count="3" />
+              </LevelUpMaterials>
+            </Level>
+          </StarEngraveInfo>
+        </allm>
+        """;
+    Files.writeString(commonXmlDir.resolve("StarEngraveInfo.xml"), validXml, StandardCharsets.UTF_8);
+    Files.writeString(directXmlDir.resolve("StarEngraveInfo.xml"), validXml, StandardCharsets.UTF_8);
+
+    Path commonCfg = dir.resolve("common.properties");
+    Files.writeString(
+        commonCfg,
+        "resource.root=" + commonResourceRoot.toString().replace("\\", "\\\\") + "\n",
+        StandardCharsets.UTF_8);
+    Path directCfg = dir.resolve("direct.properties");
+    Files.writeString(
+        directCfg,
+        "resource.root=" + directResourceRoot.toString().replace("\\", "\\\\") + "\n",
+        StandardCharsets.UTF_8);
+    Path emptyCfg = dir.resolve("empty.properties");
+    Files.writeString(
+        emptyCfg,
+        "resource.root=" + emptyResourceRoot.toString().replace("\\", "\\\\") + "\n",
+        StandardCharsets.UTF_8);
+
+    StarEngraveRuleCatalog.clearTestOverride();
+    StarEngraveService.setRandomRollSupplierForTest(() -> 0.0);
+    System.clearProperty("jfzr.resource.root");
+    System.clearProperty("jfzr.resourceRoot");
+
+    try (Database db = new Database(dbFile.toString())) {
+      seedStockTables(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session session = makeSession(CHAR_A, "CfgStarTester");
+
+      // 1. Only -Djfzr.config=<commonCfg> -> both 0x1BF1 and 0xD7DA load XML and commit atomically.
+      System.setProperty("jfzr.config", commonCfg.toString());
+      StarEngraveRuleCatalog.clearCache();
+      check(StarEngraveRuleCatalog.current().isPresent(), "ServerConfig fallback loads StarEngraveInfo.xml");
+
+      Map<String, Object> pieceOut = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao,
+          CHAR_A,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(GEAR_A_ID, 0)),
+          pieceOut);
+      check(Integer.valueOf(0).equals(pieceOut.get("Result")), "ServerConfig fallback 0x1BF1 Result=0");
+      check(Boolean.TRUE.equals(pieceOut.get("IsMakeSuccess")), "ServerConfig fallback 0x1BF1 IsMakeSuccess=true");
+      check(queryGold(db, CHAR_A) == 9000L, "ServerConfig fallback 0x1BF1 deducted 1000 gold");
+      check(queryMaterialCount(db, CHAR_A, MAT_PIECE) == 5, "ServerConfig fallback 0x1BF1 deducted 2 piece mats");
+
+      Map<String, Object> upOut = new LinkedHashMap<>();
+      StarEngraveService.levelUp(
+          dao,
+          CHAR_A,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(GEAR_A_ID)),
+          upOut);
+      check(Integer.valueOf(0).equals(upOut.get("Result")), "ServerConfig fallback 0xD7DA Result=0");
+      check(queryGold(db, CHAR_A) == 6500L, "ServerConfig fallback 0xD7DA deducted 2500 gold");
+      check(queryMaterialCount(db, CHAR_A, MAT_LEVELUP) == 2, "ServerConfig fallback 0xD7DA deducted 3 up mats");
+      check(
+          StarEngraveService.loadStarEngraveData(dao, CHAR_A, GEAR_A_ID).level() == 1,
+          "ServerConfig fallback persisted star level 1");
+
+      // 1b. Hot-path cache avoids re-reading config.properties until clearCache().
+      Files.writeString(
+          commonCfg,
+          "resource.root=" + emptyResourceRoot.toString().replace("\\", "\\\\") + "\n",
+          StandardCharsets.UTF_8);
+      check(
+          StarEngraveRuleCatalog.current().isPresent(),
+          "hot-path ServerConfig cache avoids re-reading config.properties before clearCache");
+      StarEngraveRuleCatalog.clearCache();
+      check(
+          StarEngraveRuleCatalog.current().isEmpty(),
+          "clearCache refreshes updated config.properties");
+
+      // 2. Direct <root>/Database/Item/StarEngraveInfo.xml compatibility.
+      System.setProperty("jfzr.config", directCfg.toString());
+      StarEngraveRuleCatalog.clearCache();
+      check(
+          StarEngraveRuleCatalog.current().isPresent(),
+          "ServerConfig fallback supports direct Database/ layout");
+
+      // 3. Legacy jfzr.resourceRoot overrides empty ServerConfig.
+      System.setProperty("jfzr.config", emptyCfg.toString());
+      System.setProperty("jfzr.resourceRoot", commonResourceRoot.toString());
+      StarEngraveRuleCatalog.clearCache();
+      check(
+          StarEngraveRuleCatalog.current().isPresent(),
+          "legacy jfzr.resourceRoot loads StarEngraveInfo.xml over empty ServerConfig");
+
+      // 4. Priority: jfzr.resource.root overrides legacy jfzr.resourceRoot.
+      System.setProperty("jfzr.resource.root", emptyResourceRoot.toString());
+      StarEngraveRuleCatalog.clearCache();
+      check(
+          StarEngraveRuleCatalog.current().isEmpty(),
+          "jfzr.resource.root overrides legacy jfzr.resourceRoot");
+
+      // 5. Empty ServerConfig resource.root or missing config file fails closed with Result=1.
+      System.clearProperty("jfzr.resource.root");
+      System.clearProperty("jfzr.resourceRoot");
+      System.setProperty("jfzr.config", emptyCfg.toString());
+      StarEngraveRuleCatalog.clearCache();
+      check(StarEngraveRuleCatalog.current().isEmpty(), "empty ServerConfig resource.root returns empty");
+      Map<String, Object> failPiece = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao,
+          CHAR_A,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(GEAR_A_ID, 0)),
+          failPiece);
+      check(Integer.valueOf(1).equals(failPiece.get("Result")), "empty ServerConfig 0x1BF1 Result=1");
+      Map<String, Object> failUp = new LinkedHashMap<>();
+      StarEngraveService.levelUp(
+          dao,
+          CHAR_A,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_STAR_ENGRAVE_LEVELUP,
+              StarEngraveService.encodeLevelUpRequest(GEAR_A_ID)),
+          failUp);
+      check(Integer.valueOf(1).equals(failUp.get("Result")), "empty ServerConfig 0xD7DA Result=1");
+
+      System.setProperty("jfzr.config", dir.resolve("missing.properties").toString());
+      StarEngraveRuleCatalog.clearCache();
+      check(
+          StarEngraveRuleCatalog.current().isEmpty(),
+          "missing ServerConfig file degrades safely to Optional.empty");
+      check(queryGold(db, CHAR_A) == 6500L, "fail-closed rejections did not touch gold");
+    } finally {
+      restoreSystemProp("jfzr.config", prevConfig);
+      restoreSystemProp("jfzr.resource.root", prevRoot);
+      restoreSystemProp("jfzr.resourceRoot", prevLegacy);
+      StarEngraveRuleCatalog.clearTestOverride();
+      StarEngraveRuleCatalog.clearCache();
       StarEngraveService.resetRandomRollSupplierForTest();
       deleteTree(dir);
     }
