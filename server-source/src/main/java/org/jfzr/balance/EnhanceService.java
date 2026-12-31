@@ -37,6 +37,11 @@ public final class EnhanceService {
       10000, 9500, 9000, 8500, 8000, 7000, 6000, 5000, 4000, 3000,
       2000, 1500, 1000, 800, 500, 300, 300, 300, 300, 300
   };
+  private static final double[] ARTIFACT_ENHANCE_RATES = {
+      1.0, 1.2, 1.4, 1.5, 1.7, 1.9, 2.0, 2.1, 2.2, 2.4, 2.6, 2.7,
+      3.7, 4.9, 6.1, 7.3, 9.5, 11.7, 13.9, 16.1, 18.3, 20.5, 22.7, 24.9, 27.0
+  };
+  private static final long VANILLA_LIGHT_ENHANCE_FEE = 400L;
 
   public record Outcome(
       int nextLevel, int blessing, int legacyBlessing, boolean downgraded, boolean protectedApplied) {}
@@ -48,7 +53,8 @@ public final class EnhanceService {
       return new Outcome(curEnh + 1, 0, 0, false, false);
     }
     if (soloEnabled) {
-      int nextMisses = misses + 1;
+      int baseMisses = Math.max(0, misses);
+      int nextMisses = baseMisses == Integer.MAX_VALUE ? Integer.MAX_VALUE : baseMisses + 1;
       return new Outcome(curEnh, nextMisses, Math.min(10, nextMisses), false, hasProtection);
     }
     boolean downgraded = !hasProtection && curEnh >= 10;
@@ -58,9 +64,25 @@ public final class EnhanceService {
 
   /** Matches resource-minimal/Common/Script/Formula/Enhance.lua + GetPrice.lua + PriceTable.lua. */
   public static int vanillaEnhanceFee(int itemLevel, String grade, int enhanceLevel) {
-    int lv = Math.clamp(itemLevel, 1, 150);
-    int e = Math.clamp(enhanceLevel, 0, 20);
+    return vanillaEnhanceFee(itemLevel, grade, enhanceLevel, 0);
+  }
+
+  /** 原版 Enhance.lua 费用公式：覆盖神器/卡塔拉皮斯(15/17/21 且 lv>69)、宠物装备(27..32)与普通装备。 */
+  public static int vanillaEnhanceFee(int itemLevel, String grade, int enhanceLevel, int equipPart) {
     String gradeKey = grade == null ? "" : grade.trim().toUpperCase(Locale.ROOT);
+    if ((equipPart == 15 || equipPart == 17 || equipPart == 21) && itemLevel > 69) {
+      double enhFactor =
+          (enhanceLevel >= 1 && enhanceLevel < ARTIFACT_ENHANCE_RATES.length)
+              ? ARTIFACT_ENHANCE_RATES[enhanceLevel]
+              : 1.0;
+      return Math.max(1, (int) Math.floor(16000.0 * vanillaArtifactGrade(gradeKey) * enhFactor));
+    }
+    int e = Math.clamp(enhanceLevel, 0, 20);
+    if (equipPart >= 27 && equipPart <= 32) {
+      double petFee = (8000.0 + 2000.0 * (e + 1)) * vanillaPetGrade(gradeKey);
+      return Math.max(1, (int) Math.floor(petFee));
+    }
+    int lv = Math.clamp(itemLevel, 1, 150);
     double gradeRate = vanillaGradeRate(gradeKey);
     double sellPrice = 1.0;
     if (lv >= 65 && !"RARE".equals(gradeKey)) {
@@ -69,6 +91,59 @@ public final class EnhanceService {
     double poly = ((double) e * e * e) / 5.0 + 10.0;
     double result = sellPrice / 1.2 * gradeRate / 2.5 * poly * 0.8 * 0.95 * 0.8 * 0.5;
     return Math.max(1, (int) Math.floor(result));
+  }
+
+  /** 对齐 Enhance.lua GetLightEnhanceFee 固定返回 400 金币。 */
+  public static long vanillaLightEnhanceFee() {
+    return VANILLA_LIGHT_ENHANCE_FEE;
+  }
+
+  private static double vanillaArtifactGrade(String gradeKey) {
+    return switch (gradeKey) {
+      case "LOW", "MIDDLE" -> 1.0;
+      case "HIGH" -> 1.5;
+      case "RARE", "RARE1", "RARE2", "RARE3" -> 2.0;
+      case "LEGENDARY" -> 2.5;
+      default -> 5.0;
+    };
+  }
+
+  private static double vanillaPetGrade(String gradeKey) {
+    return switch (gradeKey) {
+      case "LOW", "MIDDLE", "HIGH" -> 1.0;
+      case "RARE", "RARE1", "RARE2", "RARE3" -> 2.0;
+      case "LEGENDARY" -> 4.0;
+      default -> 8.0;
+    };
+  }
+
+  private static int equipPartCode(String equipPart) {
+    if (equipPart == null || equipPart.isBlank()) {
+      return 0;
+    }
+    String key = equipPart.trim().toUpperCase(Locale.ROOT);
+    return switch (key) {
+      case "AETHERARTIFACT", "ARTIFACT" -> 15;
+      case "CATALAPIS" -> 17;
+      case "TALISMAN" -> 21;
+      default -> parseNumericEquipPart(key);
+    };
+  }
+
+  private static int parseNumericEquipPart(String key) {
+    if (key.startsWith("PET_")) {
+      return 27;
+    }
+    for (int i = 0; i < key.length(); i++) {
+      if (!Character.isDigit(key.charAt(i))) {
+        return 0;
+      }
+    }
+    try {
+      return Integer.parseInt(key);
+    } catch (NumberFormatException ignored) {
+      return 0;
+    }
   }
 
   private static double vanillaGradeRate(String gradeKey) {
@@ -233,7 +308,8 @@ public final class EnhanceService {
     int misses = misses(connection, target.item(), id);
     int fee = soloEnabled
         ? SoloEconomy.enhanceFee(target.level(), target.enhancement())
-        : vanillaEnhanceFee(target.level(), target.grade(), target.enhancement());
+        : vanillaEnhanceFee(
+            target.level(), target.grade(), target.enhancement(), equipPartCode(target.equipPart()));
     if (target.gold() < fee) {
       throw new IllegalArgumentException("Insufficient gold");
     }
