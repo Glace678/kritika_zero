@@ -44,6 +44,8 @@ td button{padding:4px 9px;color:var(--accent)}footer{margin-top:32px;justify-con
 .signal span:last-child,.signal span:nth-child(3){color:#ffc690}
 #lab:not(:empty),#signals:not(:empty){margin-top:20px}
 #lab input{display:block;width:128px}
+#lab label.broadcast-confirm{display:inline-flex;align-items:center;gap:8px;margin:0;color:#ffcf99;cursor:pointer}
+#lab input[type=checkbox]{display:inline-block;width:auto;margin:0;accent-color:var(--accent)}
 #lab select{background:#1b262b;color:#f7fffa;border:1px solid #415559;border-radius:8px;padding:11px;max-width:100%}
 #lab small{overflow-wrap:anywhere}
 

@@ -99,9 +99,10 @@ public final class L126AdminHardeningTest {
     } catch (InvocationTargetException ex) {
       Throwable cause = ex.getCause();
       threwExpected =
-          cause instanceof IllegalArgumentException && "owner".equals(cause.getMessage());
+          cause instanceof IllegalArgumentException
+              && "missing:owner".equals(cause.getMessage());
     }
-    check(threwExpected, caseName + " 必须抛出 IllegalArgumentException(\"owner\")");
+    check(threwExpected, caseName + " 必须抛出 IllegalArgumentException(\"missing:owner\")");
     check(mailRowCount(db) == 0L, caseName + " 不得写入 track2_mail");
   }
 
@@ -142,16 +143,42 @@ public final class L126AdminHardeningTest {
         "显式 owner=101 应返回 200 且 sentCount=1, body=" + singleRes.body());
     check(mailRowCount(db) == 1L, "显式 owner=101 后 track2_mail 行数应为 1");
 
+    HttpResponse<String> unconfirmedBroadcastRes =
+        post(
+            client,
+            base + "/api/gm",
+            cookie,
+            csrf,
+            form("action", "send_mail", "owner", "0", "gold", "50", "title", "未确认全服补偿"));
+    check(
+        unconfirmedBroadcastRes.statusCode() == 400,
+        "owner=0 缺少 confirm_broadcast 应返回 HTTP 400, got="
+            + unconfirmedBroadcastRes.statusCode()
+            + " body="
+            + unconfirmedBroadcastRes.body());
+    check(mailRowCount(db) == 1L, "owner=0 未确认被拒后 track2_mail 行数仍应为 1");
+
     HttpResponse<String> broadcastRes =
         post(
             client,
             base + "/api/gm",
             cookie,
             csrf,
-            form("action", "send_mail", "owner", "0", "gold", "50", "title", "显式全服补偿"));
+            form(
+                "action",
+                "send_mail",
+                "owner",
+                "0",
+                "confirm_broadcast",
+                "true",
+                "gold",
+                "50",
+                "title",
+                "显式全服补偿"));
     check(
         broadcastRes.statusCode() == 200 && broadcastRes.body().contains("\"sentCount\":2"),
-        "显式 owner=0 应返回 200 且 sentCount=2, body=" + broadcastRes.body());
+        "显式 owner=0 且 confirm_broadcast=true 应返回 200 且 sentCount=2, body="
+            + broadcastRes.body());
     check(mailRowCount(db) == 3L, "显式 owner=0 广播后 track2_mail 行数应为 3");
   }
 

@@ -296,7 +296,49 @@ function appendLiveGmField(box, name, label, val, type = 'text', opts = null) {
   box.append(l);
 }
 
-function bindLiveGmCharacterFields(action, r0, addField) {
+function appendBroadcastConfirmField(box) {
+  const ownerInput = box.querySelector('input[name="owner"]');
+  const label = el('label', '', 'broadcast-confirm');
+  const checkbox = el('input');
+  checkbox.type = 'checkbox';
+  checkbox.name = 'confirm_broadcast';
+  checkbox.value = 'true';
+  checkbox.checked = false;
+  label.append(checkbox, document.createTextNode('确认向全服所有活跃角色发放邮件'));
+  box.append(label);
+  const sync = () => {
+    const isBroadcast = String(ownerInput?.value ?? '').trim() === '0';
+    label.hidden = !isBroadcast;
+    if (!isBroadcast) {
+      checkbox.checked = false;
+    }
+  };
+  if (ownerInput) {
+    ownerInput.oninput = sync;
+  }
+  sync();
+}
+
+function prepareLiveGmPayload(form, action, status) {
+  const fd = new FormData(form);
+  fd.set('action', action);
+  if (action !== 'send_mail') {
+    return fd;
+  }
+  const isBroadcast = String(fd.get('owner') ?? '').trim() === '0';
+  if (!isBroadcast) {
+    fd.delete('confirm_broadcast');
+    return fd;
+  }
+  if (form.elements.confirm_broadcast?.checked !== true) {
+    status.textContent = '全服发信（角色 ID = 0）需先勾选“确认向全服所有活跃角色发放邮件”。';
+    return null;
+  }
+  fd.set('confirm_broadcast', 'true');
+  return fd;
+}
+
+function bindLiveGmCharacterFields(action, r0, addField, box) {
   switch (action) {
     case 'edit_character':
       addField('id', '角色 ID', r0.id || 1, 'number');
@@ -312,6 +354,7 @@ function bindLiveGmCharacterFields(action, r0, addField) {
       addField('gold', '金币', 0, 'number');
       addField('item', '物品 ID', '');
       addField('qty', '数量', 1, 'number');
+      appendBroadcastConfirmField(box);
       return true;
     case 'recall_mail':
       addField('mail_id', '邮件 ID', '', 'number');
@@ -406,7 +449,7 @@ function renderLiveGmPanel(key, id) {
     const r0 = dataRows[0] || {};
     const addField = (...params) => appendLiveGmField(box, ...params);
     const action = act.value;
-    if (!bindLiveGmCharacterFields(action, r0, addField)) {
+    if (!bindLiveGmCharacterFields(action, r0, addField, box)) {
       bindLiveGmOtherFields(action, r0, addField, box);
     }
   }
@@ -419,10 +462,12 @@ function renderLiveGmPanel(key, id) {
     if (id !== epoch) {
       return;
     }
+    const fd = prepareLiveGmPayload(form, act.value, status);
+    if (!fd) {
+      return;
+    }
     btn.disabled = true;
     try {
-      const fd = new FormData(form);
-      fd.set('action', act.value);
       const res = await api('gm', fd);
       status.textContent = '执行成功：' + JSON.stringify(res);
       if (id === epoch) {
