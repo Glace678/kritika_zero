@@ -536,10 +536,12 @@ public final class PhaseBStageReplayRegression {
     session.currentStage("Ep01Village01");
     session.combatSector("Sector01");
 
-    // Enter dungeon Ep01Stage01, complete stage load (0x9033), and simulate death.
+    // Enter dungeon Ep01Stage01, complete stage load (0xFE97 -> 0x9033), and simulate death.
     dispatch(handler, session, 0xD20F, buildStartStageBody("Ep01Stage01", 1, true, false));
     drainOpcodes(channel);
     check(!session.villageEntry(), "entered dungeon sets villageEntry=false");
+    dispatch(handler, session, 0xFE97, new byte[0]);
+    drainOpcodes(channel);
     dispatch(handler, session, 0x9033, new byte[0]);
     drainOpcodes(channel);
     session.combatPlayerHp(0.0);
@@ -558,6 +560,8 @@ public final class PhaseBStageReplayRegression {
     drainOpcodes(channel);
     check(session.combatPlayerHp() == -1.0, "death restart resets combatPlayerHp to -1.0");
     check(session.combatHits() == 0, "death restart resets combatHits to 0");
+    dispatch(handler, session, 0xFE97, new byte[0]);
+    drainOpcodes(channel);
     dispatch(handler, session, 0x9033, new byte[0]);
     drainOpcodes(channel);
     session.actorStatusPublishedRevision(null);

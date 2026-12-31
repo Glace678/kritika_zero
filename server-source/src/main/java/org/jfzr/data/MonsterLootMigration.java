@@ -107,7 +107,7 @@ public final class MonsterLootMigration {
     statement.execute(
         "CREATE TABLE IF NOT EXISTS monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
             + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,value REAL NOT"
-            + " NULL,PRIMARY KEY(loot_id,status_key))");
+            + " NULL,source TEXT NOT NULL DEFAULT 'monster-loot',PRIMARY KEY(loot_id,status_key))");
     ensureRuntimeLootSchema(statement);
   }
 
@@ -133,6 +133,11 @@ public final class MonsterLootMigration {
       statement.execute(
           "CREATE INDEX IF NOT EXISTS idx_monster_loot_death_char_run"
               + " ON monster_loot_death(character_id,run_id)");
+    }
+    var statusCols = tableColumns(statement, "monster_ground_status");
+    if (!statusCols.isEmpty() && !statusCols.contains("source")) {
+      statement.execute(
+          "ALTER TABLE monster_ground_status ADD COLUMN source TEXT NOT NULL DEFAULT 'monster-loot'");
     }
   }
 

@@ -17,6 +17,7 @@ final class GameCatalogIndexes {
   private static final Logger log = LoggerFactory.getLogger(GameCatalogIndexes.class);
   private volatile QuestRuntimeDao stageQuestRuntime;
   private volatile StageEntryIndex stageEntryIndex;
+  private volatile Throwable preloadFailure;
   private final GameContext context;
   GameCatalogIndexes(GameContext context) { this.context = context; }
 
@@ -38,17 +39,20 @@ final class GameCatalogIndexes {
 
   /** Static SDB only. Run after import/migrations and before accepting the first session. */
   void preloadStages() throws SQLException {
+    Throwable priorFailure = preloadFailure;
+    if (priorFailure != null) {
+      throw new IllegalStateException("Stage catalog preload previously failed", priorFailure);
+    }
     if (stageEntryIndex != null || Boolean.getBoolean("jfzr.p14.stageSqlFallback")) {
       return;
     }
 
     StageEntryIndex snapshot;
-    try (var connection = context.database().open()) {
-      snapshot = preloadStageProjection(connection, context.stageInfos());
-    }
-
-    if (snapshot != null && Boolean.getBoolean("jfzr.p9.physics")) {
-      org.jfzr.physics.StagePreloadCache.get(context.database());
+    try {
+      snapshot = loadStageSnapshot();
+    } catch (SQLException | RuntimeException | Error failure) {
+      preloadFailure = failure;
+      throw failure;
     }
     stageEntryIndex = snapshot;
     if (snapshot == null) {
@@ -56,6 +60,17 @@ final class GameCatalogIndexes {
     } else {
       log.info("[stage-entry] Ready before listeners: {} distinct stages", snapshot.stageCount());
     }
+  }
+
+  private StageEntryIndex loadStageSnapshot() throws SQLException {
+    StageEntryIndex snapshot;
+    try (var connection = context.database().open()) {
+      snapshot = preloadStageProjection(connection, context.stageInfos());
+    }
+    if (snapshot != null && Boolean.getBoolean("jfzr.p9.physics")) {
+      org.jfzr.physics.StagePreloadCache.get(context.database());
+    }
+    return snapshot;
   }
 
   // This is a fresh dedicated startup connection. Headers and spawn positions must describe one catalog.

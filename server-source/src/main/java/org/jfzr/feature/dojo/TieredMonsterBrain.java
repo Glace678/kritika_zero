@@ -5,6 +5,7 @@
 package org.jfzr.feature.dojo;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import org.jfzr.feature.dojo.DojoSpace.Point;
@@ -65,6 +66,7 @@ final class TieredMonsterBrain {
       for (var entry : grouped.entrySet()) {
         bands.add(new Band(distances.get(entry.getKey()), List.copyOf(entry.getValue())));
       }
+      bands.sort(Comparator.comparingDouble(Band::distance));
       return new Profile(
           actor.id(),
           actor.source(),
@@ -95,22 +97,38 @@ final class TieredMonsterBrain {
     }
 
     private static String selected(List<Choice> options, int serial, long tick) {
-      double total = 0;
+      double maxWeight = 0;
       for (var o : options) {
-        total += o.weight();
+        if (o.weight() > maxWeight) {
+          maxWeight = o.weight();
+        }
       }
-      if (total <= 0) {
+      if (maxWeight <= 0) {
         return null;
+      }
+      double total = 0;
+      String lastPositive = null;
+      for (var o : options) {
+        double normalized = o.weight() / maxWeight;
+        if (normalized <= 0) {
+          continue;
+        }
+        total += normalized;
+        lastPositive = o.id();
       }
       long sample = Math.floorMod(tick * 73 + serial * 313L, 997L);
       double value = total * (sample + .5) / 997.;
       for (var o : options) {
-        value -= o.weight();
+        double normalized = o.weight() / maxWeight;
+        if (normalized <= 0) {
+          continue;
+        }
+        value -= normalized;
         if (value < 0) {
           return o.id();
         }
       }
-      return null;
+      return lastPositive;
     }
   }
 

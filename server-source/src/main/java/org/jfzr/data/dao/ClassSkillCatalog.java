@@ -114,11 +114,17 @@ final class ClassSkillCatalog {
     if (value == null || value.isBlank()) {
       return 0;
     }
-    value = value.trim();
+    String trimmed = value.trim();
     try {
-      return value.startsWith("0x") || value.startsWith("0X")
-          ? Integer.parseInt(value.substring(2), 16) : Integer.parseInt(value);
+      if (trimmed.startsWith("0x") || trimmed.startsWith("0X")) {
+        return Integer.parseUnsignedInt(trimmed.substring(2), 16);
+      }
+      if (trimmed.startsWith("-")) {
+        return Integer.parseInt(trimmed);
+      }
+      return Integer.parseUnsignedInt(trimmed);
     } catch (NumberFormatException malformed) {
+      LOG.warn("Invalid skill_hash '{}' in class_skill: {}; defaulting to 0", value, malformed.getMessage());
       return 0;
     }
   }
@@ -133,8 +139,9 @@ final class ClassSkillCatalog {
     try (Connection connection = this.db.open();
         PreparedStatement findSkill =
             connection.prepareStatement(
-                "SELECT DISTINCT Id FROM Skill WHERE ( OwnerClassType = ? OR ('|' ||"
-                    + " UsableClassTypeList || '|' LIKE '%|' || ? || '|%') ) AND"
+                "SELECT DISTINCT Id FROM Skill WHERE ( OwnerClassType = ? OR"
+                    + " instr(lower('|' || COALESCE(UsableClassTypeList, '') || '|'),"
+                    + " lower('|' || ? || '|')) > 0 ) AND"
                     + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER) <= ? ORDER BY"
                     + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER), Id"); ) {
       findSkill.setString(1, initialSkillIdsKey);
@@ -189,8 +196,9 @@ final class ClassSkillCatalog {
     try (Connection connection = this.db.open();
         PreparedStatement findSkill =
             connection.prepareStatement(
-                "SELECT DISTINCT Id FROM Skill WHERE OwnerClassType IS NOT NULL AND ( '|' ||"
-                    + " UsableClassTypeList || '|' LIKE '%|' || ? || '|%' ) AND"
+                "SELECT DISTINCT Id FROM Skill WHERE OwnerClassType IS NOT NULL AND"
+                    + " instr(lower('|' || COALESCE(UsableClassTypeList, '') || '|'),"
+                    + " lower('|' || ? || '|')) > 0 AND"
                     + " CAST(SkillDetailInfo_MinLevelToLearn AS INTEGER) <= ? AND"
                     + " lower(IsCatalapisSkill) = 'true' ORDER BY OwnerClassType, Id"); ) {
       findSkill.setString(1, slotSkillIdsKey);
@@ -240,7 +248,7 @@ final class ClassSkillCatalog {
             connection.prepareStatement(
                 "SELECT cs.skill_id, s.OwnerClassType FROM character_skill cs LEFT JOIN Skill s"
                     + " ON s.Id = cs.skill_id WHERE cs.character_id = ? AND cs.skill_id NOT"
-                    + " LIKE 'RoleSkill_%' ORDER BY cs.skill_id"); ) {
+                    + " LIKE 'RoleSkill\\_%' ESCAPE '\\' ORDER BY cs.skill_id"); ) {
 
       findCharacterSkill.setLong(1, transferSkillIdsId);
 

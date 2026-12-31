@@ -11,7 +11,9 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -23,9 +25,12 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.WaveSpawner;
@@ -73,7 +78,9 @@ public final class TownShopRejectionBoundaryRegression {
           verifyMultiSourceArbitragePenetrationAndHotReload(db, handler, session, channel);
           verifyConcurrentSellAndRepurchase(db);
           verifyLedgerInsertFailureRollsBack(ctx, db, session, channel);
+          verifyContentShopPetNpcOwnershipAndEligibility(ctx, db, session, channel);
         } finally {
+          P12WaveRouter.shutdownBatchEngine(db);
           channel.finishAndReleaseAll();
         }
       }
@@ -95,7 +102,7 @@ public final class TownShopRejectionBoundaryRegression {
     db.applySchema();
     try (var connection = db.open(); var sql = connection.createStatement()) {
       sql.execute("CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType INTEGER, Id TEXT)");
-      sql.execute("CREATE TABLE IF NOT EXISTS ShopInfo(row_id INTEGER PRIMARY KEY, IsCanonical INTEGER)");
+      sql.execute("CREATE TABLE IF NOT EXISTS ShopInfo(row_id INTEGER PRIMARY KEY, Id TEXT DEFAULT '', IsCanonical INTEGER)");
       sql.execute("CREATE TABLE IF NOT EXISTS FixedNpcInfo("
           + "row_id INTEGER PRIMARY KEY, Id TEXT, Shop_table TEXT, Shop_row_id INTEGER)");
       sql.execute("CREATE TABLE IF NOT EXISTS SellItem("
@@ -142,7 +149,7 @@ public final class TownShopRejectionBoundaryRegression {
           + "(3,'ROLE','MATERIAL','材料','')");
       sql.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,24,0,'GeneralInfo_CN.xml')");
       sql.execute("INSERT INTO ClassInfo(row_id, ClassType, Id) VALUES(1, 1, 'F_WARRIOR')");
-      sql.execute("INSERT INTO ShopInfo(row_id, IsCanonical) VALUES(10, 1)");
+      sql.execute("INSERT INTO ShopInfo(row_id, Id, IsCanonical) VALUES(10, 'TownGeneralShop', 1)");
       sql.execute("INSERT INTO FixedNpcInfo(row_id, Id, Shop_table, Shop_row_id) "
           + "VALUES(1, '" + VENDOR + "', 'ShopInfo', 10)");
       sql.execute("INSERT INTO ItemInfo(row_id, Id, SellPrice, PriceCategory, Grade, ItemLevel, "
@@ -693,6 +700,141 @@ public final class TownShopRejectionBoundaryRegression {
       }
       P12EconomyService.clearArbitrageCache(db);
     }
+  }
+
+  private static void verifyContentShopPetNpcOwnershipAndEligibility(
+      GameContext ctx, Database db, Session session, EmbeddedChannel channel) throws Exception {
+    String petVendor = "PetVendor_Boundary";
+    String petShopId = "CanonPetShop_Boundary";
+    String petEligible = "Pet_Content_Eligible";
+    String petEmptyShop = "Pet_Content_EmptyShop";
+    String petWrongTab = "Pet_Content_WrongTab";
+    String petHighLevel = "Pet_Content_HighLevel";
+    String petWrongClass = "Pet_Content_WrongClass";
+    P12ContentCatalogDao.applyContentSchema(db);
+    try (var connection = db.open(); var sql = connection.createStatement()) {
+      sql.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES(6,'PET','PET_TAB','宠物','')");
+      sql.execute("INSERT OR REPLACE INTO ShopInfo(row_id, Id, IsCanonical) VALUES(20, '" + petShopId + "', 1)");
+      sql.execute("INSERT OR REPLACE INTO FixedNpcInfo(row_id, Id, Shop_table, Shop_row_id) "
+          + "VALUES(2, '" + petVendor + "', 'ShopInfo', 20)");
+      sql.execute("INSERT OR REPLACE INTO ItemInfo(row_id, Id, SellPrice, PriceCategory, Grade, ItemLevel, "
+          + "CanSellTotheShop, MaxStackCount, InventoryTab) VALUES"
+          + "(201, '" + petEligible + "', 0, 'NORMAL', 'RARE', 1, 'false', 1, 'PET_TAB'),"
+          + "(202, '" + petEmptyShop + "', 0, 'NORMAL', 'RARE', 1, 'false', 1, 'PET_TAB'),"
+          + "(203, '" + petWrongTab + "', 0, 'NORMAL', 'RARE', 1, 'false', 1, 'MATERIAL'),"
+          + "(204, '" + petHighLevel + "', 0, 'NORMAL', 'RARE', 1, 'false', 1, 'PET_TAB'),"
+          + "(205, '" + petWrongClass + "', 0, 'NORMAL', 'RARE', 1, 'false', 1, 'PET_TAB')");
+      sql.execute("INSERT OR REPLACE INTO SellItem(row_id, RowKind, Shop_row_id, Id, OutputItemId, "
+          + "Price_Gold, OutputItemStackCount, RequiredLevelRange, RequiredTierAttackPowerRange, VisibleClassType) VALUES"
+          + "(201, 'GOODS', 20, '9201', '" + petEligible + "', 800, 1, '(65,80)', '(5000,99999)', 'F_WARRIOR'),"
+          + "(204, 'GOODS', 20, '9204', '" + petHighLevel + "', 500, 1, '(75,80)', '', 'F_WARRIOR'),"
+          + "(205, 'GOODS', 20, '9205', '" + petWrongClass + "', 500, 1, '(1,80)', '', 'M_WARRIOR|ROGUE')");
+      sql.execute("INSERT OR REPLACE INTO p12_content_shop_item"
+          + "(shop_entry_id, shop_id, output_item_id, category, price, stack_count, source_xml) VALUES"
+          + "('pet:eligible', '" + petShopId + "', '" + petEligible + "', 'PET', 800, 1, 'test.xml'),"
+          + "('pet:empty_shop', '', '" + petEmptyShop + "', 'PET', 500, 1, 'test.xml'),"
+          + "('pet:wrong_tab', '" + petShopId + "', '" + petWrongTab + "', 'PET', 500, 1, 'test.xml'),"
+          + "('pet:high_level', '" + petShopId + "', '" + petHighLevel + "', 'PET', 500, 1, 'test.xml'),"
+          + "('pet:wrong_class', '" + petShopId + "', '" + petWrongClass + "', 'PET', 500, 1, 'test.xml')");
+    }
+    P12EconomyService.clearArbitrageCache(db);
+    var priorStatus = session.actorStatusValues();
+    try {
+      session.actorStatusValues(Map.of("TierAttackPower", 6000.0));
+      String before = snapshot(db);
+      long journalBefore = journalCount(db);
+
+      // 1. Facing non-pet NPC (8-byte payload) and 4-byte payload with only non-pet NPC visible -> rejected
+      assertAdoptPetRejected(ctx, session, channel,
+          adoptPetPacket(ItemHash.of(VENDOR), ItemHash.of(petEligible)), "non-pet NPC 8-byte 0xAFE6");
+      assertAdoptPetRejected(ctx, session, channel,
+          adoptPetPacket(ItemHash.of(petEligible)), "no visible pet NPC 4-byte 0xAFE6");
+
+      // 2. Make pet NPC visible -> empty shop_id, wrong tab, high level, wrong class, low TierAttackPower rejected
+      session.questNpc(2, petVendor);
+      assertAdoptPetRejected(ctx, session, channel,
+          adoptPetPacket(ItemHash.of(petVendor), ItemHash.of(petEmptyShop)), "empty shop_id 0xAFE6");
+      assertAdoptPetRejected(ctx, session, channel,
+          adoptPetPacket(ItemHash.of(petVendor), ItemHash.of(petWrongTab)), "non-PET_TAB 0xAFE6");
+      assertAdoptPetRejected(ctx, session, channel,
+          adoptPetPacket(ItemHash.of(petVendor), ItemHash.of(petHighLevel)), "level gate 0xAFE6");
+      assertAdoptPetRejected(ctx, session, channel,
+          adoptPetPacket(ItemHash.of(petVendor), ItemHash.of(petWrongClass)), "class gate 0xAFE6");
+      session.actorStatusValues(Map.of("TierAttackPower", 1000.0));
+      assertAdoptPetRejected(ctx, session, channel,
+          adoptPetPacket(ItemHash.of(petVendor), ItemHash.of(petEligible)), "tier attack power gate 0xAFE6");
+      need(before.equals(snapshot(db)), "rejected content shop pet adoptions mutated wallet or inventory");
+      need(journalCount(db) == journalBefore, "rejected content shop pet adoptions wrote journal rows");
+
+      // 3. Facing pet NPC and meeting level/class/TierAttackPower -> succeeds, deducts gold, records balanced ledger
+      session.actorStatusValues(Map.of("TierAttackPower", 6000.0));
+      long adoptJournalBefore = scalar(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xAFE6");
+      drain(channel);
+      need(P12WaveRouter.tryHandle(ctx, session, adoptPetPacket(ItemHash.of(petVendor), ItemHash.of(petEligible))),
+          "eligible content shop pet 0xAFE6 must be handled");
+      List<Packet> okFrames = drain(channel);
+      var route = P12BinaryWireCodec.route(P12InventoryTransformService.OP_SHOP_ADOPT_PET);
+      Packet reply = okFrames.stream().filter(p -> p.opcode() == route.s2cOpcode()).findFirst().orElse(null);
+      need(reply != null, "eligible content shop pet 0xAFE6 must emit reply packet");
+      Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(route, reply.body());
+      need(((Number) decoded.get("Result")).intValue() == 0, "eligible content shop pet 0xAFE6 must return Result=0");
+      need(scalar(db, "SELECT gold FROM game_character WHERE id=1") == INITIAL_GOLD - 800L,
+          "eligible content shop pet 0xAFE6 must deduct 800 gold");
+      need(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='" + petEligible + "' AND tab=6") == 1L,
+          "eligible content shop pet 0xAFE6 must grant pet into PET_TAB=6");
+      need(scalar(db, "SELECT count(*) FROM economy_double_entry_journal WHERE reason_opcode=0xAFE6") == adoptJournalBefore + 4L,
+          "eligible content shop pet 0xAFE6 must write 4 balanced ledger rows");
+      assertBalancedJournal(db);
+    } finally {
+      session.actorStatusValues(priorStatus);
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("DELETE FROM character_inventory WHERE character_id=1 AND item_id='" + petEligible + "'");
+        sql.execute("DELETE FROM p12_content_shop_item WHERE shop_entry_id IN "
+            + "('pet:eligible','pet:empty_shop','pet:wrong_tab','pet:high_level','pet:wrong_class')");
+        sql.execute("DELETE FROM SellItem WHERE row_id IN (201, 204, 205)");
+        sql.execute("DELETE FROM ItemInfo WHERE row_id IN (201, 202, 203, 204, 205)");
+        sql.execute("DELETE FROM FixedNpcInfo WHERE row_id=2");
+        sql.execute("DELETE FROM ShopInfo WHERE row_id=20");
+      }
+      updateGold(db, INITIAL_GOLD);
+      P12EconomyService.clearArbitrageCache(db);
+    }
+  }
+
+  private static void assertAdoptPetRejected(
+      GameContext ctx, Session session, EmbeddedChannel channel, Packet packet, String label) {
+    drain(channel);
+    need(P12WaveRouter.tryHandle(ctx, session, packet), label + ": route must handle 0xAFE6");
+    List<Packet> frames = drain(channel);
+    var route = P12BinaryWireCodec.route(P12InventoryTransformService.OP_SHOP_ADOPT_PET);
+    need(frames.size() == 1 && frames.get(0).opcode() == route.s2cOpcode(),
+        label + ": expected single 0xAFE6 reply frame, got " + frames.size());
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeReply(route, frames.get(0).body());
+    need(((Number) decoded.get("Result")).intValue() == 1, label + ": expected Result=1");
+  }
+
+  private static Packet adoptPetPacket(int... words) {
+    var writer = new PacketWriter();
+    for (int word : words) {
+      writer.u32(Integer.toUnsignedLong(word));
+    }
+    return signedPacket(P12InventoryTransformService.OP_SHOP_ADOPT_PET, writer.toByteArray());
+  }
+
+  private static Packet signedPacket(int opcode, byte[] body) {
+    byte[] wire = Arrays.copyOf(body, body.length + 3);
+    byte[] frame = new PacketWriter().u16(FrameCodec.HEADER_LEN + wire.length)
+        .u16(FrameCodec.HASH_NETSTREAM).u16(opcode).bytes(body).u8(0).toByteArray();
+    int crc = 0;
+    for (byte part : frame) {
+      crc ^= (part & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = (crc << 1 ^ ((crc & 32768) == 0 ? 0 : 0x8005)) & 65535;
+      }
+    }
+    wire[wire.length - 2] = (byte) (crc >>> 8);
+    wire[wire.length - 1] = (byte) crc;
+    return new Packet(opcode, wire);
   }
 
   private static long journalCount(Database db) throws SQLException {

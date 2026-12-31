@@ -27,6 +27,7 @@ public final class WaterZoneInteractionService {
   private static final double MIN_VELOCITY_DT_SECONDS = 0.016;
   private static final double MAX_OBSERVED_SPEED = 64.0;
   private static final long MIN_PATCH_RESIDENCY_NANOS = 250_000_000L;
+  private static final long AREA_CONTACT_COOLDOWN_NANOS = 175_000_000L;
 
   public record Zone(String map, List<Vec> vertices, double y, double limit, double drag) {
     public Zone {
@@ -70,15 +71,29 @@ public final class WaterZoneInteractionService {
             && d.x() == a.x()
             && c.x() > a.x()
             && c.z() > a.z()) {
-          double u = (p.x() - a.x()) / (c.x() - a.x()), v = (p.z() - a.z()) / (c.z() - a.z());
+          double u = Math.clamp((p.x() - a.x()) / (c.x() - a.x()), 0.0, 1.0);
+          double v = Math.clamp((p.z() - a.z()) / (c.z() - a.z()), 0.0, 1.0);
           return (1 - v) * ((1 - u) * a.y() + u * b.y()) + v * ((1 - u) * d.y() + u * c.y());
         }
       }
-      double numerator = 0, denominator = 0;
-      for (Vec v : vertices) {
-        double d = Math.max(1e-10, Math.pow(v.x() - p.x(), 2) + Math.pow(v.z() - p.z(), 2));
-        numerator += v.y() / d;
-        denominator += 1 / d;
+      int count = vertices.size();
+      double[] dists = new double[count];
+      double maxDist = 0.0;
+      for (int i = 0; i < count; i++) {
+        Vec v = vertices.get(i);
+        double dist = Math.hypot(v.x() - p.x(), v.z() - p.z());
+        if (dist <= 1e-5) {
+          return v.y();
+        }
+        dists[i] = dist;
+        maxDist = Math.max(maxDist, dist);
+      }
+      double numerator = 0.0, denominator = 0.0;
+      for (int i = 0; i < count; i++) {
+        double norm = dists[i] / maxDist;
+        double weight = 1.0 / Math.max(1e-10, norm * norm);
+        numerator += vertices.get(i).y() * weight;
+        denominator += weight;
       }
       return numerator / denominator;
     }
@@ -177,6 +192,7 @@ public final class WaterZoneInteractionService {
   private final Grid grid;
   private final Map<Integer, Sample> observations = new HashMap<>();
   private final Map<Integer, Long> lastFluidContactNanos = new HashMap<>();
+  private final Map<Integer, Long> lastAreaContactNanos = new HashMap<>();
   private final Consumer<Event> publish;
   private final boolean drag;
   private final LiveWaterPatches waves;
@@ -218,11 +234,18 @@ public final class WaterZoneInteractionService {
     if (elapsed < 0L || elapsed > 500_000_000L) {
       return Optional.empty();
     }
+    Long lastArea = lastAreaContactNanos.get(actor);
+    if (lastArea != null && now - lastArea < AREA_CONTACT_COOLDOWN_NANOS) {
+      return Optional.empty();
+    }
     waves.advance(now);
     var result =
         waves.contact(
             current.zone, current.point, impulseVelocity, WaterInteraction.Action.AREA_SKILL, now);
-    result.ifPresent(contact -> remember(actor, contact));
+    if (result.isPresent()) {
+      lastAreaContactNanos.put(actor, now);
+      remember(actor, result.get());
+    }
     return result;
   }
 
@@ -364,12 +387,14 @@ public final class WaterZoneInteractionService {
   public void forget(int actor) {
     observations.remove(actor);
     lastFluidContactNanos.remove(actor);
+    lastAreaContactNanos.remove(actor);
     contacts.removeIf(contact -> contact.actor() == actor);
   }
 
   public void clear() {
     observations.clear();
     lastFluidContactNanos.clear();
+    lastAreaContactNanos.clear();
     contacts.clear();
     if (waves != null) {
       waves.clear();

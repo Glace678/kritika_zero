@@ -166,15 +166,20 @@ public final class EquipmentCollectionSupport {
     if (entry.targetItems().isEmpty()) {
       return;
     }
-    boolean hasExpireTime = hasInventoryColumn(connection, "expire_time");
-    String sql =
-        "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
-            + " AND stack_count>0 AND equipped=0"
-            + (hasExpireTime
-                ? " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
-                : "");
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?"
+                + " AND stack_count>0 AND equipped=0");
+    if (hasInventoryColumn(connection, "slot_index")) {
+      sql.append(" AND coalesce(slot_index, 0) >= 0");
+    }
+    if (hasInventoryColumn(connection, "expire_time")) {
+      sql.append(
+          " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))");
+    }
+    String query = sql.toString();
     for (String itemId : entry.targetItems()) {
-      long owned = one(connection, sql, characterId, itemId);
+      long owned = one(connection, query, characterId, itemId);
       require(owned > 0);
     }
   }

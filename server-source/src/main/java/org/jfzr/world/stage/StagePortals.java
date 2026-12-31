@@ -15,7 +15,44 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.world.stage.StageGraph.Endpoint;
 
 public final class StagePortals {
+  public static final double DEFAULT_GATE_RADIUS = 2.0;
+
   private StagePortals() {}
+
+  /** 校验坐标是否位于指定传送门的可达二维半径（门半径与容差之和）内；缺省或零半径按安全正容差兜底。 */
+  public static boolean withinGateReach(
+      StageGraph stage, String sectorId, String gateId, double x, double z, double tolerance) {
+    if (stage == null || sectorId == null || gateId == null) {
+      return false;
+    }
+    if (!Double.isFinite(x) || !Double.isFinite(z) || !Double.isFinite(tolerance) || tolerance < 0.0) {
+      return false;
+    }
+    var sector = stage.sectors().get(sectorId);
+    if (sector == null) {
+      return false;
+    }
+    var gate = sector.gates().get(gateId);
+    if (gate == null || gate.position() == null) {
+      return false;
+    }
+    double gx = gate.position().x();
+    double gz = gate.position().z();
+    if (!Double.isFinite(gx) || !Double.isFinite(gz)) {
+      return false;
+    }
+    Double rawRadius = gate.radius();
+    if (rawRadius != null && (!Double.isFinite(rawRadius) || rawRadius < 0.0)) {
+      return false;
+    }
+    double effectiveRadius = (rawRadius == null || rawRadius == 0.0) ? DEFAULT_GATE_RADIUS : rawRadius;
+    double limit = effectiveRadius + tolerance;
+    if (!Double.isFinite(limit)) {
+      return false;
+    }
+    double distance = Math.hypot(x - gx, z - gz);
+    return Double.isFinite(distance) && distance <= limit;
+  }
 
   /** 只接受单个已终止的原生门名，不折叠嵌入的 NUL，也不忽略额外参数。 */
   public static String requestedGate(Packet request) {

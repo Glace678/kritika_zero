@@ -8,6 +8,7 @@ package org.jfzr.game;
 import org.jfzr.data.dao.ConsumableUseDao$Resources;
 import org.jfzr.data.dao.ReviveDao;
 import org.jfzr.feature.GoldSender;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
 
@@ -19,7 +20,9 @@ public final class ReviveSync {
         || clientSession.villageEntry()
         || clientSession.dungeonRunId() == null
         || clientSession.playerSerial() == 0
-        || clientSession.combatPlayerHp() != 0) {
+        || clientSession.combatPlayerHp() != 0
+        || clientSession.stageRoom().combat().settlementDone()
+        || P12CombatReports.stateOf(clientSession).stageFailed) {
       return;
     }
 
@@ -47,13 +50,24 @@ public final class ReviveSync {
       ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr("当前没有可用的复活次数或复活石。")));
       return;
     }
+    publishReviveSuccess(ctx, clientSession, role.name(), resources, receipt);
+  }
+
+  private static void publishReviveSuccess(
+      GameContext ctx,
+      Session clientSession,
+      String roleName,
+      ConsumableUseDao$Resources resources,
+      ReviveDao.Receipt receipt) {
+    P12CombatReports.authorizeRebirth(clientSession);
     long remaining = (long) receipt.freeLeft() + receipt.daily() + receipt.owned();
+    P12CombatReports.authorizeRebirth(clientSession);
     ctx.sendRaw(
         clientSession,
         new Packet(
             ReviveCodec.RESULT,
             ReviveCodec.success(
-                role.name(), role.name(), (int) Math.min(Integer.MAX_VALUE, remaining))));
+                roleName, roleName, (int) Math.min(Integer.MAX_VALUE, remaining))));
     ConsumableResourceSync.publish(
         ctx,
         clientSession,

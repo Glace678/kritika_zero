@@ -33,6 +33,8 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -267,12 +269,16 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
         "re-bound case-variant attempts do not grant extra essence");
 
-    // 2. Graduation rollback on gold cap, then success, then anti-rebind graduation prevention
+    // 2. Graduation requires apprentice level >= 60, then rollback on gold cap, then success
+    check(
+        !MentorGraduation.claim(dao, b2),
+        "apprentice below level 60 cannot bypass graduation level gate");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=2");
     long mGoldBeforeGrad = scalar(db, "SELECT gold FROM game_character WHERE id=1");
     long pGoldBeforeGrad = scalar(db, "SELECT gold FROM game_character WHERE id=2");
     exec(
         db,
-        "UPDATE game_character SET gold="
+        "UPDATE game_character SET level=60, gold="
             + (Integer.MAX_VALUE - P12FriendMentorService.GRADUATION_GOLD + 1)
             + " WHERE id=2");
     expectReject(() -> MentorGraduation.claim(dao, b2), "gold cap rolls back graduation");
@@ -284,6 +290,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(!MentorGraduation.claim(dao, b2), "double graduation on same binding rejected");
 
     // Re-bind with another mentor after graduating -> permanently blocked at applyMentor
+    exec(db, "UPDATE game_character SET level=30 WHERE id=2");
     long r2 = P12FriendMentorService.registerMentor(dao, 8, "mentor2", 0, "Carry2", "Hi");
     expectRejectCode(
         () -> P12FriendMentorService.applyMentor(dao, r2, 8, 2),
@@ -875,8 +882,11 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     // Petition boundary checks via router (wire-valid, business-invalid)
     Packet badCatPetition = wirePacket(0xC50F, "Title", "Body text", 101);
     Packet badReply = Phase9GameplayRouter.dispatch(game, badCatPetition, null, 1, 100L);
-    check(badReply != null && badReply.opcode() == 0x48CE && badReply.body()[0] == 1,
-        "out-of-range petition category rejected with status=1");
+    check(badReply != null && badReply.opcode() == 0x48CE && badReply.bodyLength() == 8,
+        "out-of-range petition category returns 8-byte 0x48CE");
+    PacketReader badReader = new PacketReader(badReply.body());
+    check(badReader.u32() == 1L && badReader.u32() == 0L && badReader.remaining() == 0,
+        "out-of-range petition category without cooldown returns Result=1 and RemainTime(i32)=0");
     // Direct Phase9WireTown boundary check for content > 2000 chars
     var petShape =
         Phase9Wire.shapes().stream().filter(s -> s.opcode() == 0xC50F).findFirst().orElseThrow();
@@ -894,19 +904,44 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         throw new RuntimeException(e);
       }
     }, "overlong petition content (>2000) rejected by Phase9WireTown");
+    long ticketCreated = clock.epochSec;
     Packet validPetition = wirePacket(0xC50F, "Help", "Stuck in town", 1);
     Packet okReply = Phase9GameplayRouter.dispatch(game, validPetition, null, 1, 101L);
-    check(okReply != null && okReply.opcode() == 0x48CE && okReply.body()[0] == 0,
-        "valid petition accepted with status=0");
+    check(okReply != null && okReply.opcode() == 0x48CE && okReply.bodyLength() == 8,
+        "valid petition returns 8-byte 0x48CE");
+    PacketReader okReader = new PacketReader(okReply.body());
+    long okResult = okReader.u32();
+    long okRemain = okReader.u32();
+    check(
+        okResult == 0L
+            && okRemain == 60L
+            && okRemain != 0x42700000L
+            && okReader.remaining() == 0,
+        "valid petition returns Result=0 and RemainTime(i32)=60 (not f32 0x42700000)");
+    clock.epochSec += 17L;
     Packet rapidPetition = wirePacket(0xC50F, "Help2", "Again", 1);
     Packet cdReply = Phase9GameplayRouter.dispatch(game, rapidPetition, null, 1, 102L);
-    check(cdReply != null && cdReply.body()[0] == 1, "petition cooldown enforced");
+    check(cdReply != null && cdReply.opcode() == 0x48CE && cdReply.bodyLength() == 8,
+        "petition cooldown rejection returns 8-byte 0x48CE");
+    PacketReader cdReader = new PacketReader(cdReply.body());
+    long cdResult = cdReader.u32();
+    long cdRemain = cdReader.u32();
+    long expectedRemain = 60L - (clock.epochSec - ticketCreated);
+    check(
+        cdResult == 1L
+            && cdRemain == expectedRemain
+            && cdRemain >= 1L
+            && cdRemain <= 60L
+            && cdReader.remaining() == 0,
+        "petition cooldown rejection returns Result=1 and real RemainTime(i32)=60-(now-lastCreated)");
     check(
         scalar(db, "SELECT accepted FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 1
             && scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 2,
         "router statistics match accepted/denied counts");
 
     // RegisterItemCollection (0xE990) wire-valid negative tab/slot returns 0x39E2 status=1
+    long expectedPet1Hash = Integer.toUnsignedLong(ItemHash.of("Pet1"));
+    long wrongPet1OpcodeHash = OpcodeHash.hash("Pet1");
     Packet negTabCollect = wirePacket(0xE990, "Pet1", "Pup", "", "Pup", -1, 0);
     Packet negTabReply = Phase9GameplayRouter.dispatch(game, negTabCollect, null, 1, 105L);
     check(
@@ -915,6 +950,14 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && negTabReply.bodyLength() == 12
             && negTabReply.body()[0] == 1,
         "0xE990 negative tab returns typed 0x39E2 status=1");
+    {
+      PacketReader r = new PacketReader(negTabReply.body());
+      check(r.u32() == 1 && r.u32() == 0, "0xE990 negative tab 0x39E2 status=1, category=0");
+      long hash = r.u32();
+      check(
+          hash == expectedPet1Hash && hash != wrongPet1OpcodeHash,
+          "0xE990 negative tab 0x39E2 CollectionIdHash equals ItemHash.of(\"Pet1\")");
+    }
     check(
         scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 1,
         "0xE990 negative tab increments denied");
@@ -927,9 +970,65 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && negSlotReply.bodyLength() == 12
             && negSlotReply.body()[0] == 1,
         "0xE990 negative slot returns typed 0x39E2 status=1");
+    {
+      PacketReader r = new PacketReader(negSlotReply.body());
+      check(r.u32() == 1 && r.u32() == 0, "0xE990 negative slot 0x39E2 status=1, category=0");
+      long hash = r.u32();
+      check(
+          hash == expectedPet1Hash && hash != wrongPet1OpcodeHash,
+          "0xE990 negative slot 0x39E2 CollectionIdHash equals ItemHash.of(\"Pet1\")");
+    }
     check(
         scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 2,
         "0xE990 negative slot increments denied");
+
+    // Empty collectionId on 0xE990 and 0x12A6 falls back to CollectionIdHash=0 without throwing
+    Packet emptyCollectReply =
+        Phase9GameplayRouter.dispatch(
+            game, wirePacket(0xE990, "", "Pup", "", "Pup", 0, 0), null, 1, 106L);
+    check(
+        emptyCollectReply != null
+            && emptyCollectReply.opcode() == 0x39E2
+            && emptyCollectReply.bodyLength() == 12,
+        "0xE990 empty collectionId returns typed 0x39E2");
+    {
+      PacketReader r = new PacketReader(emptyCollectReply.body());
+      check(
+          r.u32() == 1 && r.u32() == 0 && r.u32() == 0L,
+          "0xE990 empty collectionId returns status=1 and CollectionIdHash=0");
+    }
+    Packet emptyBookmarkReply =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x12A6, "", 1), null, 1, 106L);
+    check(
+        emptyBookmarkReply != null
+            && emptyBookmarkReply.opcode() == 0x16D2
+            && emptyBookmarkReply.bodyLength() == 9,
+        "0x12A6 empty collectionId returns typed 0x16D2");
+    {
+      PacketReader r = new PacketReader(emptyBookmarkReply.body());
+      check(
+          r.u32() == 1 && r.u8() == 1 && r.u32() == 0L,
+          "0x12A6 empty collectionId returns status=1 and CollectionIdHash=0");
+    }
+    Packet unknownBookmarkReply =
+        Phase9GameplayRouter.dispatch(game, wirePacket(0x12A6, "Pet1", 1), null, 1, 106L);
+    check(
+        unknownBookmarkReply != null
+            && unknownBookmarkReply.opcode() == 0x16D2
+            && unknownBookmarkReply.bodyLength() == 9,
+        "0x12A6 Pet1 returns typed 0x16D2");
+    {
+      PacketReader r = new PacketReader(unknownBookmarkReply.body());
+      long status = r.u32();
+      int enabled = r.u8();
+      long hash = r.u32();
+      check(
+          (status == 0 || status == 1)
+              && enabled == 1
+              && hash == expectedPet1Hash
+              && hash != wrongPet1OpcodeHash,
+          "0x12A6 0x16D2 CollectionIdHash equals ItemHash.of(\"Pet1\")");
+    }
 
     // Malformed 0xE990 with trailing byte is still rejected at wire decode
     var collectShape =
@@ -1266,6 +1365,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s1.account("pupil5");
         s1.characterId(6);
         s1.playerSerial(601);
+        ctx.sessions().claimAccountOwnership(s1);
         check(
             Phase9GameplayRouter.handle(ctx, s1, wirePacket(0x402B), null, clock),
             "first session handle accepted");
@@ -1312,6 +1412,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s2.account("pupil5");
         s2.characterId(6);
         s2.playerSerial(602);
+        ctx.sessions().claimAccountOwnership(s2);
         check(
             Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
             "relog session handle accepted");
@@ -1385,6 +1486,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         s3.account("pupil6");
         s3.characterId(7);
         s3.playerSerial(701);
+        ctx.sessions().claimAccountOwnership(s3);
         check(
             Phase9GameplayRouter.handle(ctx, s3, wirePacket(0x402B), null, clock),
             "full-bag session handle accepted");
@@ -1506,6 +1608,28 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id IN (101,104)") == bindingsBefore,
         "blocked applyMentor inserted no binding");
+
+    // 1b. Soft-deleting blocked(102) or blocker(101) keeps applyMentor & replyMentor blocked
+    for (int deletedId : new int[] {102, 101}) {
+      exec(db, "UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=" + deletedId);
+      try {
+        expectBlockedByMentor(
+            () -> P12FriendMentorService.applyMentor(dao, aliceAltReg, 104, 105),
+            "BobAlt applyMentor to AliceAlt rejected after soft-delete id=" + deletedId);
+        exec(
+            db,
+            "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
+                + "VALUES(" + aliceAltReg + ",104,105,'PENDING',0,0,1)");
+        long softDelPendingId =
+            scalar(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=104 AND apprentice_id=105 AND status='PENDING'");
+        check(
+            !P12FriendMentorService.replyMentor(dao, 104, softDelPendingId, true),
+            "replyMentor rejected while blocked after soft-delete id=" + deletedId);
+        exec(db, "UPDATE p12_mentor_binding SET status='BROKEN' WHERE id=" + softDelPendingId);
+      } finally {
+        exec(db, "UPDATE game_character SET delete_at=NULL WHERE id=" + deletedId);
+      }
+    }
 
     // Unblock Alice -> Bob so Bob can submit a PENDING application
     callFriendSystem(dao, alice, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Bob"), true);
@@ -1635,6 +1759,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "single-member party returns 0");
     long stageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 202);
     check(P12FriendMentorService.replyMentor(dao, 201, stageBind, true), "bind StagePupil");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=202");
     long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
     long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=202");
     check(
@@ -1646,9 +1771,17 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(
         scalar(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", stageBind) == 50L,
         "milestone_points incremented once to 50");
+    // Level < 60 apprentice reaches 100 milestone points on stage clear -> points saved, NOT graduated
     check(
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-2") == 1,
-        "second stage-inst-2 advances pair to 100 and auto-graduates");
+        "second stage-inst-2 advances pair to 100");
+    check(
+        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", stageBind) == 1,
+        "low-level apprentice cannot bypass GRADUATION_LEVEL on party stage clear");
+    exec(db, "UPDATE game_character SET level=60 WHERE id=202");
+    check(
+        P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 10, "stage-inst-3") == 1,
+        "stage clear after apprentice reaches level 60 auto-graduates");
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", stageBind) == 1,
         "stage clear auto-graduation transitioned binding to GRADUATED");
@@ -1665,7 +1798,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     long capStageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 206);
     check(P12FriendMentorService.replyMentor(dao, 201, capStageBind, true), "bind CapStagePupil");
     long mGoldCap0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
-    exec(db, "UPDATE game_character SET gold=" + Integer.MAX_VALUE + " WHERE id=206");
+    exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=206");
     check(
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 206L), 100, "stage-cap-1") == 1,
         "stage clear with full wallet does not throw and still records milestone");
@@ -1927,7 +2060,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         P12FriendMentorService.applyMentor(dao, reg1, 1, 2);
         P12FriendMentorService.applyMentor(dao, reg1, 1, 3);
         long post1 = P12FriendMentorService.postBoard(dao, 1, 0, "BoardT1", "BoardBody1");
-        P12FriendMentorService.postBoard(dao, 2, post1, "", "ReplyShouldBeExcluded");
+        P12FriendMentorService.postBoard(dao, 2, post1, "", "ReplyIncluded");
         P12FriendMentorService.postBoard(dao, 8, 0, "BoardT2", "BoardBody2");
         check(reg1 > 0 && reg2 > reg1, "seeded 2 active mentor registrations");
 
@@ -1940,7 +2073,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             16407, 2, 1, 10, 1, "", "PupilTwo", "T1", "Msg1", 25);
         verifyBoardWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
-            2, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
+            3, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
 
         // 4. 存在 ClassInfo 表时正确联表解析 ClassType
         exec(wireDb, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");

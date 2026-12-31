@@ -100,35 +100,57 @@ public final class WearPreferences {
     }
   }
 
+  private static String buildAvatarQuery(WardrobeStatusBonuses.InventorySchema schema) {
+    if (!schema.exists()) {
+      return """
+          SELECT tab,slot,visible FROM p4_avatar_visibility WHERE character_id=?
+          UNION ALL
+          SELECT w.tab,w.slot,w.visible FROM p3_worn w
+              WHERE w.character_id=? AND w.tab IN(1,2)
+              AND NOT EXISTS(SELECT 1 FROM p4_avatar_visibility p
+                  WHERE p.character_id=w.character_id AND p.tab=w.tab AND p.slot=w.slot)
+          ORDER BY 1,2
+          """;
+    }
+    String expireCondition =
+        WardrobeStatusBonuses.activeExpireCondition(schema.hasExpireTime(), "v");
+    return """
+        SELECT tab,slot,visible FROM p4_avatar_visibility WHERE character_id=?
+        UNION ALL
+        SELECT w.tab,w.slot,w.visible FROM p3_worn w
+            JOIN character_inventory v
+                ON v.id=w.instance AND v.character_id=w.character_id AND v.equipped=1
+            WHERE w.character_id=? AND w.tab IN(1,2)
+        """
+        + expireCondition
+        + """
+            AND NOT EXISTS(SELECT 1 FROM p4_avatar_visibility p
+                WHERE p.character_id=w.character_id AND p.tab=w.tab AND p.slot=w.slot)
+        ORDER BY 1,2
+        """;
+  }
+
   public static List<Map<String, Object>> avatar(Database db, long character) {
-    try (var connection = db.open();
-        var statement =
-            connection.prepareStatement(
-                """
-            SELECT tab,slot,visible FROM p4_avatar_visibility WHERE character_id=?
-            UNION ALL
-            SELECT w.tab,w.slot,w.visible FROM p3_worn w
-                WHERE w.character_id=? AND w.tab IN(1,2)
-                AND NOT EXISTS(SELECT 1 FROM p4_avatar_visibility p
-                    WHERE p.character_id=w.character_id AND p.tab=w.tab AND p.slot=w.slot)
-            ORDER BY 1,2
-            """)) {
-      statement.setLong(1, character);
-      statement.setLong(2, character);
-      var byTab = new TreeMap<Integer, List<Map<String, Object>>>();
-      try (var rows = statement.executeQuery()) {
-        while (rows.next()) {
-          byTab
-              .computeIfAbsent(rows.getInt(1), ignored -> new ArrayList<>())
-              .add(Map.of("Key", rows.getInt(2), "Value", rows.getInt(3)));
+    try (var connection = db.open()) {
+      var schema = WardrobeStatusBonuses.inspectInventorySchema(connection);
+      try (var statement = connection.prepareStatement(buildAvatarQuery(schema))) {
+        statement.setLong(1, character);
+        statement.setLong(2, character);
+        var byTab = new TreeMap<Integer, List<Map<String, Object>>>();
+        try (var rows = statement.executeQuery()) {
+          while (rows.next()) {
+            byTab
+                .computeIfAbsent(rows.getInt(1), ignored -> new ArrayList<>())
+                .add(Map.of("Key", rows.getInt(2), "Value", rows.getInt(3)));
+          }
         }
+        return byTab.entrySet().stream()
+            .map(
+                inputEntry ->
+                    Map.<String, Object>of(
+                        "Key", inputEntry.getKey(), "Value", List.copyOf(inputEntry.getValue())))
+            .toList();
       }
-      return byTab.entrySet().stream()
-          .map(
-              inputEntry ->
-                  Map.<String, Object>of(
-                      "Key", inputEntry.getKey(), "Value", List.copyOf(inputEntry.getValue())))
-          .toList();
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot read avatar preferences", failure);
     }

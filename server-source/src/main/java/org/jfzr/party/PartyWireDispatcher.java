@@ -5,7 +5,6 @@
 
 package org.jfzr.party;
 
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.function.BiConsumer;
 import org.jfzr.party.PartyModels.PartySnapshot;
@@ -53,15 +52,11 @@ final class PartyWireDispatcher {
     if (r.remaining() < 2) {
       return null;
     }
-    int count = r.u16();
-    if (count == 0 || r.remaining() < count * 2) {
+    try {
+      return PartyModels.readWString(r);
+    } catch (IllegalArgumentException ignored) {
       return null;
     }
-    byte[] raw = r.bytes(count * 2);
-    if (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) {
-      return null;
-    }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
   }
 
   private static String readOptStr(PacketReader r) {

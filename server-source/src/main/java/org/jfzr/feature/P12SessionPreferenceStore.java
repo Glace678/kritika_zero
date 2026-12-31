@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import java.util.Arrays;
 import java.util.Base64;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.slf4j.Logger;
@@ -23,6 +24,24 @@ public final class P12SessionPreferenceStore {
 
   public static String preferenceKey(int opcode) {
     return "session_pref_" + Integer.toHexString(opcode);
+  }
+
+  /**
+   * Unwraps a single narrow-string wire frame ({@code u16(len + 1) + bytes + u8(0)}) when present;
+   * otherwise returns the raw bytes unchanged for backward compatibility with legacy records.
+   */
+  public static byte[] unwrapNarrowStringPayload(byte[] payload) {
+    if (payload == null) {
+      return new byte[0];
+    }
+    if (payload.length < 3) {
+      return payload;
+    }
+    int declaredLen = (payload[0] & 0xFF) | ((payload[1] & 0xFF) << 8);
+    if (declaredLen == payload.length - 2 && payload[payload.length - 1] == 0) {
+      return Arrays.copyOfRange(payload, 2, payload.length - 1);
+    }
+    return payload;
   }
 
   /**

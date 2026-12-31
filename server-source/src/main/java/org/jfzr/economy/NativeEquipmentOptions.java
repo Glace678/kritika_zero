@@ -9,8 +9,8 @@ import java.nio.file.Path;
 import java.util.*;
 import org.w3c.dom.Element;
 
-final class NativeEquipmentOptions {
-  record RolledOption(String id, String increaseType, double value) {}
+public final class NativeEquipmentOptions {
+  public record RolledOption(String id, String increaseType, double value) {}
 
   private record Stat(String id, String increaseType, double lo, double hi, double weight) {}
 
@@ -22,13 +22,26 @@ final class NativeEquipmentOptions {
   private final Map<String, List<Pool>> categoryPools = new HashMap<>();
   private final Map<String, List<Pool>> specificPools = new HashMap<>();
   private final Map<String, List<Cost>> costs = new HashMap<>();
+  private final Set<Path> optionSourceFiles = new LinkedHashSet<>();
+
+  private NativeEquipmentOptions() {}
 
   NativeEquipmentOptions(Path root) throws Exception {
     loadOptionPools(root);
     loadIdentifyCosts(root);
   }
 
-  List<RolledOption> roll(
+  public static NativeEquipmentOptions loadOptionPoolsOnly(Path root) throws Exception {
+    var options = new NativeEquipmentOptions();
+    options.loadOptionPools(root);
+    return options;
+  }
+
+  public List<Path> optionSourceFiles() {
+    return List.copyOf(optionSourceFiles);
+  }
+
+  public List<RolledOption> roll(
       String part,
       String grade,
       int level,
@@ -100,10 +113,14 @@ final class NativeEquipmentOptions {
   }
 
   private void loadOptionPools(Path root) throws Exception {
-    for (var element : kids(only(read(root, "IdentifyOptionList.xml")), "item")) {
-      for (var part : kids(only(read(root, file(element))), "item")) {
+    Path realRoot = root.toRealPath();
+    optionSourceFiles.add(realRoot.resolve("IdentifyOptionList.xml").toRealPath());
+    for (var element : kids(only(read(realRoot, "IdentifyOptionList.xml")), "item")) {
+      String childFile = file(element);
+      for (var part : kids(only(read(realRoot, childFile)), "item")) {
         addOptionFamilies(part);
       }
+      optionSourceFiles.add(realRoot.resolve(childFile).normalize().toRealPath());
     }
   }
 

@@ -1,0 +1,5 @@
+{
+  "schema_version": "1.0.0",
+  "description": "L109 Java 反外挂静态扫描基线豁免清单。每条记录必须包含非空 reason、owner 与合法 YYYY-MM-DD 格式的 expires_at。",
+  "entries": []
+}

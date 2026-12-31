@@ -129,6 +129,26 @@ final class Phase9Replies {
         .u8(0);
   }
 
+  private static int petitionRemainSeconds(Phase9Endgame phase9Endgame, int status)
+      throws Exception {
+    if (status == 0) {
+      return 60;
+    }
+    long now = phase9Endgame.now();
+    long lastCreated =
+        phase9Endgame.read(
+            connection ->
+                Phase9Endgame.one(
+                    connection,
+                    "SELECT coalesce(max(created), 0) FROM p9_tickets WHERE owner=? AND created>?",
+                    phase9Endgame.who,
+                    now - 60));
+    if (lastCreated <= 0) {
+      return 0;
+    }
+    return (int) Math.max(0L, Math.min(60L, 60L - (now - lastCreated)));
+  }
+
   static Packet encode(
       Phase9Endgame phase9Endgame,
       Phase9Wire.Request request,
@@ -146,11 +166,11 @@ final class Phase9Replies {
 
     switch (op) {
       case 0x3C1B -> startFishingReply(packetWriter, status, value);
-      case 0x0C24, 0xFCA0 -> packetWriter.u32(request.i(0));
+      case 0xFCA0 -> packetWriter.u32(request.i(0));
       case 0xB4D4 -> packetWriter.u8(0).u8(0);
       case 0xF077, 0x9E6C -> {}
       case 0xDF8A -> packetWriter.u8(request.i(1)).u64(request.oid(0));
-      case 0xC50F -> packetWriter.f32(status == 0 ? 60 : 0);
+      case 0xC50F -> packetWriter.u32(petitionRemainSeconds(phase9Endgame, status));
       case 0x70F6 -> packetWriter.u8(value > 0 ? 1 : 0);
       case 0x38E8 -> wide(packetWriter, request.text(1)).u32(status);
       case 0x544F, 0x1CDC, 0x9077, 0x9510, 0xF3B8, 0x7151, 0x135B, 0x4FBB -> {

@@ -34,9 +34,15 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 public final class P12StockSaveBridge {
   public static final String STOCK_SYNC_FLAG = "jfzr.p12.stockSync";
   public static final String STOCK_GOLD_SYNC_KEY = "_p12StockGoldSync";
+  public static final String STOCK_CASH_SYNC_KEY = "_p12StockCashSync";
   public static final String STOCK_INVENTORY_SYNC_KEY = "_p12StockInventorySync";
   public static final String STOCK_ITEMS_SYNC_KEY = "_p12StockItemsSync";
+  public static final String STOCK_REBUY_VENDOR_SYNC_KEY = "_p12StockRebuyVendorSync";
   public static final String PROGRESSION_SYNC_KEY = "_p12ProgressionSync";
+  public static final String WEAR_SYNC_KEY = "__wear_sync";
+  public static final String TELEPORT_VILLAGE_SYNC_KEY = "_p12TeleportVillageSync";
+  public static final String STOCK_EQUIP_STATUS_REFRESH_KEY = "_p12StockEquipStatusRefresh";
+
   static final long PET_ADOPT_GOLD_COST = 500L;
   static final long JEWEL_UPGRADE_GOLD_COST = 250L;
 
@@ -49,6 +55,8 @@ public final class P12StockSaveBridge {
   }
 
   public record InventorySlotSync(int tab, int slot, int acquiredDelta) {}
+
+  public record VillageTravelSync(String targetVillage, String startingSector) {}
 
   public record StockActionResult(
       Outcome outcome, long primaryId, long secondaryValue, List<InventorySlotSync> syncedSlots) {
@@ -300,14 +308,11 @@ public final class P12StockSaveBridge {
             long ticketId =
                 StockLedgerRows.insertBettingTicketInTx(
                     connection, characterId, activeRoundId, optionId, stake, nowMillis);
-            if (UnifiedGameLedgerRepository.enabled()
-                && StockIdentity.hasIdentityColumns(connection)) {
-              var journal =
-                  new UnifiedGameLedgerRepository(
-                      connection, P12EconomyService.OP_BETTING_REQUEST, null);
-              StockIdentity.assertWallet(connection, characterId, after[0], after[1]);
-              journal.consume(characterId, "betting", "GOLD", 0, stake, after[0]);
+            if (ticketId <= 0L) {
+              throw new BusinessRejectionException("Failed to persist betting ticket");
             }
+            P12EconomyService.recordBettingStakeLedgerInTx(
+                connection, activeRoundId, ticketId, characterId, stake, after);
             return new StockActionResult(Outcome.COMMITTED, ticketId, after[0]);
           });
     } catch (BusinessRejectionException rejected) {
@@ -334,16 +339,16 @@ public final class P12StockSaveBridge {
             if (ticket == null || ticket[1] <= 0L || ticket[1] > Integer.MAX_VALUE) {
               throw new BusinessRejectionException("No claimable betting ticket");
             }
+            int roundId = (int) ticket[2];
             long[] after =
                 StockLedgerRows.adjustCharacterWallet(connection, characterId, ticket[1], 0L);
-            if (UnifiedGameLedgerRepository.enabled()
-                && StockIdentity.hasIdentityColumns(connection)) {
-              var journal =
-                  new UnifiedGameLedgerRepository(
-                      connection, P12EconomyService.OP_BETTING_REWARD, null);
-              StockIdentity.assertWallet(connection, characterId, after[0], after[1]);
-              journal.grant(characterId, "betting", "GOLD", 0, ticket[1], after[0]);
-            }
+            P12EconomyService.recordBettingPayoutLedgerInTx(
+                connection,
+                roundId,
+                "bet:payout:ticket:" + ticket[0],
+                characterId,
+                ticket[1],
+                after);
             return new StockActionResult(Outcome.COMMITTED, ticket[0], after[0]);
           });
     } catch (BusinessRejectionException rejected) {

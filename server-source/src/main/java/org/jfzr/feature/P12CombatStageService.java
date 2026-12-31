@@ -192,7 +192,7 @@ public final class P12CombatStageService {
       handleStatus(context, stateDao, characterId, clientSession, packet, overrides);
       return;
     }
-    handleStage(stateDao, characterId, clientSession, packet, overrides);
+    handleStage(context, stateDao, characterId, clientSession, packet, overrides);
   }
 
   private static void practiceReset(P12WaveStateDao state, Session session, Packet packet) {
@@ -408,6 +408,7 @@ public final class P12CombatStageService {
   }
 
   private static void handleStage(
+      GameContext context,
       P12WaveStateDao stateDao,
       int characterId,
       Session clientSession,
@@ -421,7 +422,8 @@ public final class P12CombatStageService {
     if (StageVisitRequests.handleStageRoleAndReady(stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
     }
-    StageVisitRequests.handleStageMisc(stateDao, characterId, clientSession, opcode, packet, overrides);
+    StageVisitRequests.handleStageMisc(
+        context, stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
   public static Packet buildSectorEventPush(int eventHash, int state) {

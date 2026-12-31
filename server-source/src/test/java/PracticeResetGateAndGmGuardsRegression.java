@@ -29,6 +29,7 @@ import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageG12LifecycleBridge;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -62,6 +63,7 @@ public final class PracticeResetGateAndGmGuardsRegression {
     try {
       db.applySchema();
       seedSchemaAndAccounts(db);
+      NpcClassifier.bindSources(resRoot.toString(), db);
 
       LocalAddress addr = new LocalAddress("practice-guards-" + UUID.randomUUID());
       Channel server =
@@ -98,9 +100,11 @@ public final class PracticeResetGateAndGmGuardsRegression {
                 () -> bindCombatSession(db, resRoot, chGm, 103, 20L, 41003, "gm_admin", "Ep01Stage01"));
 
         verifyPracticeRoomLoop(db, dao, practiceUser);
+        verifyPracticeDummyDeathRenewAndHitLoop(db, practiceUser);
         verifyNonPracticeAndVillageIsolation(db, dao, dungeonUser, practiceUser);
         verifyBuffImmuneGuards(db, dao, dungeonUser);
         verifyEventOptionVerification(db, dao, practiceUser);
+        verifyEventOptionReforgeStateAndNativeTrailer(db, practiceUser);
         verifyTestMapGmGuardsAndValidation(db, dao, dungeonUser, gmUser);
         verifyGmOverridesInDungeon(db, dao, gmUser);
         verifyZeroFakeProgressionRows(db);
@@ -113,6 +117,7 @@ public final class PracticeResetGateAndGmGuardsRegression {
         server.close().sync();
       }
     } finally {
+      NpcClassifier.bindDatabase(null);
       P12WaveRouter.shutdownBatchEngine(db);
       loop.shutdownGracefully(0, 100, TimeUnit.MILLISECONDS).sync();
       db.close();
@@ -215,6 +220,73 @@ public final class PracticeResetGateAndGmGuardsRegression {
           check(
               Math.abs(clearedPanel.getOrDefault("AttackPower", 0.0) - 1000.0) < 0.001,
               "practice 0xDBCD clears practice status modifiers");
+          return null;
+        });
+  }
+
+  private static void verifyPracticeDummyDeathRenewAndHitLoop(Database db, Session practiceUser)
+      throws Exception {
+    onLoop(
+        practiceUser.channel(),
+        () -> {
+          StageCombatState room = practiceUser.stageRoom().combat();
+          int dummySerial = 900555;
+          practiceUser.scenePosition(new float[] {100f, 0f, 100f});
+          practiceUser.lootPosition(dummySerial, new float[] {110f, 0f, 100f});
+          practiceUser.questNpc(dummySerial, "Practice_Dummy_01");
+          byte[] spawnFrame =
+              StageCombatState.buildCreatePopInfoNpc(
+                  0, dummySerial, practiceUser.playerSerial(), 5000L, 5000L);
+          room.noteFrame(practiceUser, 1, 0xF704, spawnFrame);
+
+          StageCombatState.EntryActor spawned =
+              room.captureEntryRoster(practiceUser, room.sectorEntryGeneration())
+                  .actors()
+                  .get(dummySerial);
+          check(spawned != null && spawned.alive() && !spawned.destroyed(), "dummy spawned alive");
+          check(Math.abs(room.monsterMaxHp(dummySerial) - 5000.0) < 0.001, "dummy max HP is 5000");
+
+          byte[] hitPayload = buildSingleHitPayload(dummySerial, practiceUser.playerSerial());
+          int initialHits = room.onHitReport(practiceUser, hitPayload, (op, body) -> {});
+          check(initialHits == 1, "initial hit lands on live practice dummy");
+          check(room.monsterHp(dummySerial) < 5000.0, "initial hit reduces dummy HP");
+
+          // Kill dummy and trigger onMonsterDeath
+          room.monsterHp(dummySerial, 0.0);
+          room.onMonsterDeath(practiceUser, dummySerial);
+          StageCombatState.EntryActor dead =
+              room.captureEntryRoster(practiceUser, room.sectorEntryGeneration())
+                  .actors()
+                  .get(dummySerial);
+          check(dead != null && dead.destroyed() && !dead.alive(), "dead dummy marked destroyed and removed from alive");
+          check(!containsSerial(room.aliveSerials(), dummySerial), "aliveSerials excludes killed dummy");
+          check(
+              room.onHitReport(practiceUser, hitPayload, (op, body) -> {}) == 0,
+              "StageProjectileContact blocks hits against destroyed dummy");
+
+          // Drain player HP/MP, then reset practice room via 0xDBCD
+          practiceUser.combatPlayerHp(1200.0);
+          practiceUser.combatPlayerMp(200.0);
+          List<Packet> renewReplies =
+              dispatch(db, practiceUser, P12CombatStageService.OP_RENEW_PRACTICE, new byte[0]);
+          check(renewReplies.size() == 1 && renewReplies.get(0).opcode() == 0x6DF5, "0xDBCD renew succeeds");
+
+          StageCombatState.EntryActor revived =
+              room.captureEntryRoster(practiceUser, room.sectorEntryGeneration())
+                  .actors()
+                  .get(dummySerial);
+          check(revived != null && !revived.destroyed() && revived.alive(), "renew clears destroyed and restores alive");
+          check(containsSerial(room.aliveSerials(), dummySerial), "aliveSerials contains revived dummy");
+          check(Math.abs(room.monsterHp(dummySerial) - 5000.0) < 0.001, "renew restores dummy HP to 5000");
+          check(
+              Math.abs(practiceUser.combatMonsterHp(dummySerial) - 5000.0) < 0.001,
+              "renew syncs session combatMonsterHp to 5000");
+          check(Math.abs(practiceUser.combatPlayerHp() - 5000.0) < 0.001, "renew restores player HP to MaxHp");
+          check(Math.abs(practiceUser.combatPlayerMp() - 1000.0) < 0.001, "renew restores player MP to MaxMp");
+
+          int postRenewHits = room.onHitReport(practiceUser, hitPayload, (op, body) -> {});
+          check(postRenewHits == 1, "hit lands again on practice dummy after 0xDBCD renew");
+          check(room.monsterHp(dummySerial) < 5000.0, "post-renew hit reduces dummy HP");
           return null;
         });
   }
@@ -354,6 +426,128 @@ public final class PracticeResetGateAndGmGuardsRegression {
         });
   }
 
+  private static void verifyEventOptionReforgeStateAndNativeTrailer(Database db, Session practiceUser)
+      throws Exception {
+    try (var conn = db.open();
+        var stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS p12_dice_reforge_state ("
+              + "character_id INTEGER NOT NULL,"
+              + "instance_id INTEGER NOT NULL,"
+              + "option_slot INTEGER NOT NULL,"
+              + "event_option_id TEXT NOT NULL,"
+              + "reforge_count INTEGER NOT NULL DEFAULT 1,"
+              + "updated_at INTEGER NOT NULL,"
+              + "PRIMARY KEY (character_id, instance_id, option_slot))");
+      stmt.execute(
+          "INSERT OR REPLACE INTO p12_dice_reforge_state(character_id, instance_id, option_slot, event_option_id, reforge_count, updated_at) "
+              + "VALUES (101, 5001, 0, '1001', 1, 1700000000), "
+              + "(102, 5002, 0, '2002', 1, 1700000000)");
+    }
+
+    // Minimal test DB without character_inventory falls back to p12_dice_reforge_state only
+    onLoop(
+        practiceUser.channel(),
+        () -> {
+          byte[] fallbackQuery = appendNativeTrailer(new PacketWriter().u32(1001).u32(9999).toByteArray());
+          assertVerifyEventOptionResult(
+              db, practiceUser, fallbackQuery, new byte[] {1, 0}, "0x2765 minimal DB fallback without character_inventory");
+          return null;
+        });
+
+    try (var conn = db.open();
+        var stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "character_id INTEGER NOT NULL,"
+              + "slot_key INTEGER NOT NULL,"
+              + "slot_index INTEGER NOT NULL,"
+              + "item_serial INTEGER NOT NULL,"
+              + "item_id TEXT NOT NULL,"
+              + "stack_count INTEGER DEFAULT 1,"
+              + "equipped INTEGER DEFAULT 0,"
+              + "tab INTEGER NOT NULL DEFAULT 0)");
+      stmt.execute(
+          "INSERT OR REPLACE INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+              + "VALUES (5001, 101, 0, 0, 5001, 'TestSword', 1, 1, 0), "
+              + "(5002, 102, 0, 0, 5002, 'OtherSword', 1, 1, 0)");
+    }
+
+    onLoop(
+        practiceUser.channel(),
+        () -> {
+          byte[] arrayBody =
+              new PacketWriter()
+                  .u16(32568)
+                  .u16(P12BinaryWireCodec.ARRAY_TYPE_TAG)
+                  .u32(2)
+                  .u32(1001)
+                  .u32(9999)
+                  .toByteArray();
+          byte[] prefixedBody = new PacketWriter().u32(2).u32(1001).u32(9999).toByteArray();
+          byte[] compactBody = new PacketWriter().u32(1001).u32(9999).toByteArray();
+
+          assertVerifyEventOptionResult(db, practiceUser, arrayBody, new byte[] {1, 0}, "0x2765 synthetic array");
+          assertVerifyEventOptionResult(
+              db, practiceUser, appendNativeTrailer(arrayBody), new byte[] {1, 0}, "0x2765 native array + 3B trailer");
+          assertVerifyEventOptionResult(db, practiceUser, prefixedBody, new byte[] {1, 0}, "0x2765 synthetic count+ids");
+          assertVerifyEventOptionResult(
+              db,
+              practiceUser,
+              appendNativeTrailer(prefixedBody),
+              new byte[] {1, 0},
+              "0x2765 native count+ids + 3B trailer");
+          assertVerifyEventOptionResult(db, practiceUser, compactBody, new byte[] {1, 0}, "0x2765 synthetic compact u32[]");
+          assertVerifyEventOptionResult(
+              db,
+              practiceUser,
+              appendNativeTrailer(compactBody),
+              new byte[] {1, 0},
+              "0x2765 native compact u32[] + 3B trailer");
+
+          // Cross-character isolation: option 2002 belongs to char 102, not 101
+          byte[] otherOption = appendNativeTrailer(new PacketWriter().u32(2002).toByteArray());
+          assertVerifyEventOptionResult(
+              db, practiceUser, otherOption, new byte[] {0}, "0x2765 rejects other character reforge option");
+
+          // Native 3-byte trailer compatibility on 0x92D2 and 0x961B
+          byte[] nativeStatusBody =
+              appendNativeTrailer(
+                  buildStatusMapBody(Map.of(StatusBundleCodec.statusKey("CriticalRate"), 10.0)));
+          List<Packet> nativeStatusReplies =
+              dispatch(db, practiceUser, P12CombatStageService.OP_APPLY_PRACTICE_STATUS, nativeStatusBody);
+          check(nativeStatusReplies.size() == 1, "0x92D2 accepts native payload with 3B trailer");
+          dispatch(db, practiceUser, P12CombatStageService.OP_RENEW_PRACTICE, new byte[0]);
+          return null;
+        });
+
+    // Remove item 5001 from character_inventory and verify 1001 now returns 0
+    try (var conn = db.open();
+        var stmt = conn.createStatement()) {
+      stmt.execute("DELETE FROM character_inventory WHERE id = 5001 AND character_id = 101");
+    }
+    onLoop(
+        practiceUser.channel(),
+        () -> {
+          byte[] removedQuery = appendNativeTrailer(new PacketWriter().u32(1001).toByteArray());
+          assertVerifyEventOptionResult(
+              db, practiceUser, removedQuery, new byte[] {0}, "0x2765 returns 0 after inventory item removed");
+          return null;
+        });
+  }
+
+  private static void assertVerifyEventOptionResult(
+      Database db, Session session, byte[] body, byte[] expected, String label) {
+    List<Packet> replies = dispatch(db, session, P12CombatStageService.OP_VERIFY_EVENT_OPTION, body);
+    check(replies.size() == 1, label + " emits reply");
+    var items = P12BinaryWireCodec.decodeFixedArrayS2c(16922, replies.get(0).body(), 1, false);
+    check(items.size() == expected.length, label + " result count=" + expected.length);
+    for (int i = 0; i < expected.length; i++) {
+      check(items.get(i)[0] == expected[i], label + " item[" + i + "]==" + expected[i]);
+    }
+  }
+
   private static void verifyTestMapGmGuardsAndValidation(
       Database db, P12WaveStateDao dao, Session regularUser, Session gmUser) throws Exception {
     // Register watchable room for regularUser
@@ -388,10 +582,8 @@ public final class PracticeResetGateAndGmGuardsRegression {
             spectator,
             P12CombatStageService.OP_WATCH_STAGE,
             new PacketWriter().u32((int) roomNo).toByteArray());
-    Map<String, Object> watchDec =
-        P12BinaryWireCodec.decodeReply(
-            P12BinaryWireCodec.route(P12CombatStageService.OP_WATCH_STAGE), watchReplies.get(0).body());
-    check(((Number) watchDec.get("RoomNumber")).longValue() == roomNo, "regular 0x584E does not close watchable room");
+    long watchedRoomNo = decodeWatchStageRoomNumber(watchReplies.get(0).body());
+    check(watchedRoomNo == roomNo, "regular 0x584E does not close watchable room");
 
     // GM account allowed with valid args, rejected with bad args
     onLoop(
@@ -491,6 +683,52 @@ public final class PracticeResetGateAndGmGuardsRegression {
         && r.remaining() == 0;
   }
 
+  private static long decodeWatchStageRoomNumber(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    r.u32(); // StageHash
+    int sectorLen = r.u16();
+    r.bytes(sectorLen * 2); // SectorId wstring
+    r.u32(); // Difficulty
+    r.u16(); // SelectedRouteIndex
+    r.u16(); // Classes tag
+    r.u16(); // Classes type (ARRAY_TYPE_TAG)
+    long classCount = r.u32();
+    for (long i = 0; i < classCount; i++) {
+      r.u32();
+    }
+    r.u8(); // IsPvp
+    long roomNumber = r.u32();
+    check(r.remaining() == 0, "OP_WATCH_STAGE reply decoded completely");
+    return roomNumber;
+  }
+
+  private static byte[] appendNativeTrailer(byte[] body) {
+    byte[] out = new byte[body.length + 3];
+    System.arraycopy(body, 0, out, 0, body.length);
+    out[body.length] = 0x07;
+    out[body.length + 1] = (byte) 0xAA;
+    out[body.length + 2] = 0x55;
+    return out;
+  }
+
+  private static byte[] buildSingleHitPayload(int targetSerial, int attackerSerial) {
+    byte[] payload = new byte[8 + 109 + 3];
+    byte[] hdrBytes = new PacketWriter().u32(StageCombatState.HIT_MAGIC).u32(1).toByteArray();
+    System.arraycopy(hdrBytes, 0, payload, 0, hdrBytes.length);
+    byte[] serials = new PacketWriter().u32(targetSerial).u32(attackerSerial).toByteArray();
+    System.arraycopy(serials, 0, payload, 8 + 8, serials.length);
+    return payload;
+  }
+
+  private static boolean containsSerial(int[] serials, int target) {
+    for (int serial : serials) {
+      if (serial == target) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static List<Packet> dispatch(Database db, Session session, int opcode, byte[] body) {
     List<Packet> replies = new ArrayList<>();
     P12WaveRouter.dispatch(db, session, new Packet(opcode, body), replies::add);
@@ -586,11 +824,18 @@ public final class PracticeResetGateAndGmGuardsRegression {
         var s = c.createStatement()) {
       s.execute("CREATE TABLE IF NOT EXISTS StageInfo(Id TEXT PRIMARY KEY, StageType TEXT, src_file TEXT, Practice_Enable TEXT, IsPractice TEXT)");
       s.execute("CREATE TABLE IF NOT EXISTS p12_gm_privilege(account_login TEXT PRIMARY KEY, gm_level INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, ClassType TEXT, Rank TEXT, Level INTEGER, DeltaLevel INTEGER, RaceId TEXT, src_file TEXT, _parent_type TEXT, Unhitable TEXT, Ignorable TEXT, AiScript TEXT, HpGaugeLine TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS NamedNpc(row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, BaseNpcId TEXT, Rank TEXT, Ignorable TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS RaceInfo(row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, src_file TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS npc_vital_default(npc_id TEXT PRIMARY KEY, absolute_hp REAL, hp_rate REAL, little_hp INTEGER)");
+      s.execute("CREATE TABLE IF NOT EXISTS npc_vital_race(race_id TEXT PRIMARY KEY, hp_rate REAL)");
       s.execute("INSERT OR REPLACE INTO account(id, login, banned) VALUES (10, 'normal_user', 0), (20, 'gm_admin', 0)");
       s.execute("INSERT OR REPLACE INTO game_character(id, account_id, slot_index, name, class_id, level, gold) VALUES (101, 10, 0, 'PracHero', 10, 70, 0), (102, 10, 1, 'DungHero', 10, 70, 0), (103, 20, 0, 'GmHero', 10, 70, 0)");
       s.execute("INSERT OR REPLACE INTO StageInfo(Id, StageType, src_file, Practice_Enable, IsPractice) VALUES ('RgEvent_Training01', 'STAGE', 'Stage/EpEvent/RgEvent_Training01.xml', 'true', 'false')");
       s.execute("INSERT OR REPLACE INTO StageInfo(Id, StageType, src_file, Practice_Enable, IsPractice) VALUES ('Ep01Stage01', 'STAGE', 'Stage/EpEvent/Ep01Stage01.xml', 'false', 'false')");
       s.execute("INSERT OR REPLACE INTO p12_gm_privilege(account_login, gm_level) VALUES ('gm_admin', 1)");
+      s.execute("INSERT INTO Npc(Id, ClassType, Rank, Level, DeltaLevel, RaceId, src_file, _parent_type, Unhitable, Ignorable, AiScript, HpGaugeLine) VALUES ('Practice_Dummy_01', 'WARRIOR', 'NORMAL', 70, 0, 'MONSTER', '', '', 'false', 'false', 'DummyAI', '1')");
+      s.execute("INSERT OR REPLACE INTO npc_vital_default(npc_id, absolute_hp, hp_rate, little_hp) VALUES ('Practice_Dummy_01', 5000.0, 1.0, 0)");
     }
   }
 

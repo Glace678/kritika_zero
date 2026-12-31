@@ -31,6 +31,7 @@ public final class Gjk {
     }
 
     private static final int MAX_ITERATIONS = 64;
+    private static final double RELATIVE_ULP_GUARD = 16.0 * Math.ulp(1.0);
 
     private Gjk() {
     }
@@ -62,11 +63,15 @@ public final class Gjk {
             SimplexProjection.Result projected = SimplexProjection.closest(candidates);
             Vec3 point = projected.point();
             double upper = point.norm();
+            if (!Double.isFinite(upper)) {
+                return new Result(State.UNRESOLVED, upper, bestLower,
+                        bestNormal, projected.feature(), iteration);
+            }
             if (upper <= tolerance) {
                 return new Result(State.NEAR_OR_INTERSECTING, upper, 0,
                         Vec3.ZERO, projected.feature(), iteration);
             }
-            Vec3 normal = point.times(1 / upper);
+            Vec3 normal = point.normalized();
             Vec3 next = support.sample(normal.times(-1));
             double gap = normal.dot(next);
             if (gap > bestLower) {
@@ -74,7 +79,9 @@ public final class Gjk {
                 bestNormal = normal;
             }
             double lower = Math.min(bestLower, upper);
-            if (lower > 0 && upper - lower <= tolerance) {
+            double effectiveTolerance = Math.max(tolerance,
+                    Math.max(1.0, upper) * RELATIVE_ULP_GUARD);
+            if (Double.isFinite(upper) && lower > 0 && upper - lower <= effectiveTolerance) {
                 return new Result(State.SEPARATED, upper, lower,
                         bestNormal, projected.feature(), iteration);
             }

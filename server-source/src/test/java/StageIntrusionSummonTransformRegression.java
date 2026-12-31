@@ -11,11 +11,13 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.StageLobbyStateStore;
+import org.jfzr.game.MonsterLootSync;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -168,14 +170,72 @@ public final class StageIntrusionSummonTransformRegression {
         ((Number) dupTrigger.get("Result")).intValue() != 0,
         "0x2997 rejects duplicate trigger in same dungeon run");
 
-    // 换新副本 runId 后允许再次触发
-    hero.dungeonRunId("run-intrusion-002");
-    Map<String, Object> nextRunTrigger =
-        dispatchAndDecode(db, hero, P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]);
-    check(
-        ((Number) nextRunTrigger.get("Result")).intValue() == 0
-            && StageLobbyStateStore.loadRunIntrusionRecord(dao, 8102, hero) != null,
-        "0x2997 allows trigger in a new dungeon run");
+    // 换新副本 runId 后允许再次触发，并验证乱入防重掷（单趟未命中落库占位，后续 49 次均被拒）
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE IntrusionInfo SET Probability = 0.01 WHERE Id = 'INT_ZERO'");
+    }
+    hero.dungeonRunId("run-intrusion-miss-001");
+    AtomicInteger rollCalls = new AtomicInteger(0);
+    StageLobbyStateStore.setIntrusionRollSupplierForTest(() -> {
+      rollCalls.incrementAndGet();
+      return 0.50;
+    });
+    try {
+      for (int attempt = 0; attempt < 50; attempt++) {
+        Map<String, Object> missReply =
+            dispatchAndDecode(db, hero, P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]);
+        check(
+            ((Number) missReply.get("Result")).intValue() == 1,
+            "0x2997 miss attempt #" + (attempt + 1) + " returns Result=1");
+      }
+      StageLobbyStateStore.IntrusionRunRecord missRec =
+          StageLobbyStateStore.loadRunIntrusionRecord(dao, 8102, hero);
+      check(
+          rollCalls.get() == 1
+              && missRec != null
+              && missRec.npcId().isEmpty()
+              && StageLobbyStateStore.INTRUSION_MISSED_DROP_ID.equals(missRec.dropId())
+              && !missRec.triggered(),
+          "0x2997 rolls at most once per run and persists miss placeholder row");
+
+      // 另建新 runKey 令首次命中：注册乱入 NPC，消费掉落闭环，且二次触发仍返回 Result=1
+      hero.dungeonRunId("run-intrusion-hit-002");
+      StageLobbyStateStore.setIntrusionRollSupplierForTest(() -> 0.001);
+      Map<String, Object> hitReply =
+          dispatchAndDecode(db, hero, P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]);
+      StageCombatState combat = hero.stageRoom().combat();
+      check(
+          ((Number) hitReply.get("Result")).intValue() == 0
+              && combat.intrusionNpcs().containsValue("Boss_Intruder_01"),
+          "0x2997 hit registers intrusion NPC in StageCombatState");
+      int intrusionSerial =
+          combat.intrusionNpcs().entrySet().stream()
+              .filter(entry -> "Boss_Intruder_01".equals(entry.getValue()))
+              .map(Map.Entry::getKey)
+              .findFirst()
+              .orElse(0);
+      check(
+          intrusionSerial > 0
+              && "Boss_Intruder_01".equals(hero.questNpcId(intrusionSerial))
+              && combat.monsterHp(intrusionSerial) > 0.0,
+          "0x2997 hit spawns alive intrusion NPC with positive HP");
+
+      Map<String, Object> hitDupReply =
+          dispatchAndDecode(db, hero, P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]);
+      check(
+          ((Number) hitDupReply.get("Result")).intValue() == 1,
+          "0x2997 rejects second request in same run after hit");
+
+      String consumedDrop =
+          MonsterLootSync.resolveAndConsumeIntrusionDrop(db, hero, "Boss_Intruder_01");
+      String secondConsume =
+          MonsterLootSync.resolveAndConsumeIntrusionDrop(db, hero, "Boss_Intruder_01");
+      check(
+          "Drop_Intrusion_Ep01".equals(consumedDrop) && secondConsume.isEmpty(),
+          "MonsterLootSync consumes intrusion drop_id once via loadRunIntrusionRecord");
+    } finally {
+      StageLobbyStateStore.setIntrusionRollSupplierForTest(null);
+    }
   }
 
   private static void verifyEventConfigXmlIntrusion(Path xmlDbPath) throws Exception {
@@ -237,47 +297,66 @@ public final class StageIntrusionSummonTransformRegression {
     hero.currentStage("Ep01Stage02");
     hero.dungeonRunId("run-summon-001");
 
-    // 活跃副本但无存活目标 -> 返回空数组且不写假计数
+    // 活跃副本但无已死亡召唤物 -> 返回空数组且不写假计数
     Packet emptyReply =
         dispatchSingle(db, hero, P12CombatStageService.OP_RENEW_NPC_SUMMON, new byte[0]);
     check(
         decodeReviveActorIds(emptyReply).isEmpty()
             && dao.loadProgressionLevel(8103, "stage_event_3b4c", 0) == 0,
-        "0x3B4C returns empty ReviveActorIds when no alive combat actors exist");
+        "0x3B4C returns empty ReviveActorIds when no dead summoned actors exist");
 
-    // 生成两只存活怪/召唤物 -> 返回非空 ReviveActorIds
-    spawnAliveMonster(hero, 0, 900101, "Summon_Golem01");
-    spawnAliveMonster(hero, 1, 900102, "Mob_Goblin01");
-    Packet activeReply =
-        dispatchSingle(db, hero, P12CombatStageService.OP_RENEW_NPC_SUMMON, new byte[0]);
-    List<Integer> reviveIds = decodeReviveActorIds(activeReply);
-    check(
-        reviveIds.size() == 2
-            && reviveIds.contains(900101)
-            && reviveIds.contains(900102)
-            && !reviveIds.contains(51003)
-            && dao.loadProgressionLevel(8103, "stage_event_3b4c", 0) == 0,
-        "0x3B4C returns non-empty ReviveActorIds from StageCombatState without fake counter");
-
-    // 击杀其中一只后，仅返回剩余存活目标
+    // 房间内同时存在存活普通敌怪(2001)、存活召唤物(3001)与已死亡召唤物(3002)
     StageCombatState combat = hero.stageRoom().combat();
-    combat.markDestroyed(new int[] {900101});
-    combat.monsterHp(900101, 0.0);
-    Packet afterKillReply =
+    spawnAliveMonster(hero, 0, 2001, "Mob_Goblin01");
+    spawnAliveMonster(hero, 1, 3001, "Summon_Golem01");
+    spawnAliveMonster(hero, 2, 3002, "Summon_Golem02");
+    combat.registerSummonedNpc(3001, "Ep01Stage02");
+    combat.registerSummonedNpc(3002, "Ep01Stage02");
+    combat.monsterHp(3002, 0.0);
+    combat.noteSummonedDeath(3002);
+
+    Packet reviveReply =
         dispatchSingle(db, hero, P12CombatStageService.OP_RENEW_NPC_SUMMON, new byte[0]);
-    List<Integer> remainingIds = decodeReviveActorIds(afterKillReply);
+    List<Integer> reviveIds = decodeReviveActorIds(reviveReply);
     check(
-        remainingIds.size() == 1 && remainingIds.contains(900102),
-        "0x3B4C excludes destroyed actors from ReviveActorIds");
+        reviveIds.equals(List.of(3002))
+            && !reviveIds.contains(2001)
+            && !reviveIds.contains(3001)
+            && !reviveIds.contains(51003)
+            && combat.monsterHp(3002) > 0.0
+            && combat.isSummonedNpc(3002)
+            && dao.loadProgressionLevel(8103, "stage_event_3b4c", 0) == 0,
+        "0x3B4C revives only dead summoned NPC [3002] and excludes alive normal/summon actors");
+
+    // 已复活处于存活态时再次发送 -> 返回空数组
+    Packet alreadyAliveReply =
+        dispatchSingle(db, hero, P12CombatStageService.OP_RENEW_NPC_SUMMON, new byte[0]);
+    check(
+        decodeReviveActorIds(alreadyAliveReply).isEmpty(),
+        "0x3B4C returns empty when previously revived summon is still alive");
+
+    // 再次死亡并超出复活上限后发送 -> 返回空数组
+    combat.monsterHp(3002, 0.0);
+    combat.noteSummonedDeath(3002);
+    Packet overLimitReply =
+        dispatchSingle(db, hero, P12CombatStageService.OP_RENEW_NPC_SUMMON, new byte[0]);
+    check(
+        decodeReviveActorIds(overLimitReply).isEmpty(),
+        "0x3B4C returns empty after summon exceeds max revive count");
   }
 
   private static void verifyTransformMonsterWithNpcCatalog(Database db, P12WaveStateDao dao)
       throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute("CREATE TABLE NpcInfo (Id TEXT, Rank TEXT, Level INTEGER)");
-      st.execute("CREATE TABLE NamedNpc (Id TEXT, BaseNpcId TEXT, Rank TEXT)");
-      st.execute("INSERT INTO NpcInfo VALUES ('Boss_Goblin01', 'BOSS', 45)");
-      st.execute("INSERT INTO NamedNpc VALUES ('Named_Shadow01', 'Boss_Goblin01', 'NAMED')");
+      st.execute("CREATE TABLE NpcInfo (Id TEXT, Rank TEXT, Level INTEGER, MaxHp REAL)");
+      st.execute("CREATE TABLE NamedNpc (Id TEXT, BaseNpcId TEXT, Rank TEXT, MaxHp REAL)");
+      st.execute("CREATE TABLE NpcTransformInfo (source_npc_id TEXT, target_npc_id TEXT)");
+      st.execute("INSERT INTO NpcInfo VALUES ('Boss_Goblin01', 'BOSS', 45, 4500.0)");
+      st.execute("INSERT INTO NpcInfo VALUES ('Mob_Slime01', 'NORMAL', 10, 1200.0)");
+      st.execute("INSERT INTO NpcInfo VALUES ('Mob_Slime02', 'NORMAL', 15, 3000.0)");
+      st.execute("INSERT INTO NpcInfo VALUES ('QuestBoss_999', 'BOSS', 60, 99999.0)");
+      st.execute("INSERT INTO NamedNpc VALUES ('Named_Shadow01', 'Boss_Goblin01', 'NAMED', 6000.0)");
+      st.execute("INSERT INTO NpcTransformInfo VALUES ('Mob_Slime01', 'Mob_Slime02')");
     }
 
     Session hero = makeOfflineSession(8104, 51004, "TransformHero");
@@ -293,8 +372,8 @@ public final class StageIntrusionSummonTransformRegression {
         Boolean.FALSE.equals(noMonsterReply.get("IsValiationPass")),
         "0xD509 rejects valid NpcInfo target when room has no alive monster");
 
-    // 生成存活怪后：不存在的 Fake_Boss_999 仍被拒绝
-    spawnAliveMonster(hero, 0, 900201, "Mob_GoblinBase");
+    // 生成普通小怪 Mob_Slime01 后：不存在目标与非白名单任务目标均被拒绝
+    spawnAliveMonster(hero, 0, 900201, "Mob_Slime01");
     byte[] fakeBossBody =
         new PacketWriter().bytes(RoleListBuilder.wstr("Fake_Boss_999")).u8(1).toByteArray();
     Map<String, Object> fakeReply =
@@ -304,25 +383,47 @@ public final class StageIntrusionSummonTransformRegression {
             && StageLobbyStateStore.loadActiveTransform(dao, 8104, hero) == null,
         "0xD509 rejects non-existent Fake_Boss_999 against NpcInfo");
 
-    // 合法 NpcInfo 目标 + 房间存活怪 -> 放行并同步更新运行期变身状态与属性引用
-    Map<String, Object> okBoss =
-        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, validBossBody);
-    StageLobbyStateStore.TransformState state =
+    byte[] spoofQuestBossBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("QuestBoss_999")).u8(1).toByteArray();
+    Map<String, Object> spoofReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, spoofQuestBossBody);
+    check(
+        Boolean.FALSE.equals(spoofReply.get("IsValiationPass"))
+            && "Mob_Slime01".equals(hero.questNpcId(900201)),
+        "0xD509 rejects non-whitelisted QuestBoss_999 spoof and preserves questNpc");
+
+    // 合法白名单变身 Mob_Slime01 -> Mob_Slime02：保留原 questNpc，刷新血量并记录当前形态
+    StageCombatState combat = hero.stageRoom().combat();
+    combat.monsterHp(900201, 600.0); // 50% HP
+    byte[] slime2Body =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(1).toByteArray();
+    Map<String, Object> okSlime2 =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2Body);
+    StageLobbyStateStore.TransformState slimeState =
         StageLobbyStateStore.loadActiveTransform(dao, 8104, hero);
     check(
-        Boolean.TRUE.equals(okBoss.get("IsValiationPass"))
-            && Boolean.TRUE.equals(okBoss.get("IsMovePosition"))
-            && "Boss_Goblin01".equals(okBoss.get("NpcId"))
-            && state != null
-            && state.targetSerial() == 900201
-            && "Boss_Goblin01".equals(state.npcId())
-            && "NpcInfo".equals(state.sourceTable())
-            && "BOSS".equals(state.npcRank())
-            && state.npcLevel() == 45
-            && "Boss_Goblin01".equals(hero.questNpcId(900201)),
-        "0xD509 accepts valid NpcInfo target and updates run transform state + questNpc");
+        Boolean.TRUE.equals(okSlime2.get("IsValiationPass"))
+            && Boolean.TRUE.equals(okSlime2.get("IsMovePosition"))
+            && "Mob_Slime02".equals(okSlime2.get("NpcId"))
+            && slimeState != null
+            && slimeState.targetSerial() == 900201
+            && "Mob_Slime02".equals(slimeState.npcId())
+            && "Mob_Slime01".equals(hero.questNpcId(900201))
+            && Math.abs(combat.monsterMaxHp(900201) - 3000.0) < 0.01
+            && Math.abs(combat.monsterHp(900201) - 1500.0) < 0.01
+            && "Mob_Slime02".equals(
+                StageLobbyStateStore.resolveCombatTransformNpcId(dao, 8104, hero, 900201)),
+        "0xD509 whitelisted transform refreshes HP proportionally without overwriting questNpc");
 
-    // NamedNpc 目标也应被识别并写入 BaseNpcId 引用
+    // 击杀变身后小怪：任务死亡归属仍为原始 Mob_Slime01，不计入变身目标 Mob_Slime02
+    hero.noteQuestDeath(900201);
+    List<String> questDeaths = hero.takeQuestDeaths();
+    check(
+        questDeaths.equals(List.of("Mob_Slime01")),
+        "killing transformed monster credits original questNpcId rather than spoofed/target form");
+
+    // NamedNpc BaseNpcId 映射：Boss_Goblin01 -> Named_Shadow01 放行并保留原 questNpc
+    spawnAliveMonster(hero, 1, 900202, "Boss_Goblin01");
     byte[] namedBody =
         new PacketWriter().bytes(RoleListBuilder.wstr("Named_Shadow01")).u8(0).toByteArray();
     Map<String, Object> okNamed =
@@ -332,20 +433,57 @@ public final class StageIntrusionSummonTransformRegression {
     check(
         Boolean.TRUE.equals(okNamed.get("IsValiationPass"))
             && namedState != null
+            && namedState.targetSerial() == 900202
             && "NamedNpc".equals(namedState.sourceTable())
             && "Boss_Goblin01".equals(namedState.baseNpcId())
-            && "NAMED".equals(namedState.npcRank()),
-        "0xD509 accepts NamedNpc target with BaseNpcId metadata");
+            && "NAMED".equals(namedState.npcRank())
+            && "Boss_Goblin01".equals(hero.questNpcId(900202))
+            && Math.abs(combat.monsterMaxHp(900202) - 6000.0) < 0.01,
+        "0xD509 accepts NamedNpc BaseNpcId mapping, refreshes HP, and preserves questNpc");
 
     // 房间怪物全部死亡后再次变身应被拒绝
-    StageCombatState combat = hero.stageRoom().combat();
-    combat.markDestroyed(new int[] {900201});
+    combat.markDestroyed(new int[] {900201, 900202});
     combat.monsterHp(900201, 0.0);
+    combat.monsterHp(900202, 0.0);
     Map<String, Object> deadRoomReply =
-        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, validBossBody);
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, namedBody);
     check(
         Boolean.FALSE.equals(deadRoomReply.get("IsValiationPass")),
-        "0xD509 rejects transform after room monster is destroyed");
+        "0xD509 rejects transform after room monsters are destroyed");
+  }
+
+  private static void verifyLiveSessionTransformSpoofBlocked(Database db, P12WaveStateDao dao) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session liveHero = new Session("c09-live-8107", channel, null);
+      liveHero.characterId(8107);
+      liveHero.playerSerial(51007);
+      liveHero.account("LiveTransformHero");
+      liveHero.currentStage("Ep01Stage05");
+      liveHero.dungeonRunId("run-live-transform-001");
+      spawnAliveMonster(liveHero, 0, 900301, "Mob_Slime01");
+
+      byte[] spoofBody =
+          new PacketWriter().bytes(RoleListBuilder.wstr("QuestBoss_999")).u8(1).toByteArray();
+      Map<String, Object> spoofReply =
+          dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, spoofBody);
+      check(
+          Boolean.FALSE.equals(spoofReply.get("IsValiationPass"))
+              && "Mob_Slime01".equals(liveHero.questNpcId(900301)),
+          "online 0xD509 rejects non-whitelisted QuestBoss_999 spoof");
+
+      byte[] validBody =
+          new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(0).toByteArray();
+      Map<String, Object> validReply =
+          dispatchAndDecode(db, liveHero, P12CombatStageService.OP_TRANSFORM_MONSTER, validBody);
+      check(
+          Boolean.TRUE.equals(validReply.get("IsValiationPass"))
+              && "Mob_Slime01".equals(liveHero.questNpcId(900301))
+              && Math.abs(liveHero.stageRoom().combat().monsterMaxHp(900301) - 3000.0) < 0.01,
+          "online 0xD509 accepts whitelisted transform without overwriting questNpc");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
   }
 
   private static void verifyLiveSessionFailClosedWithoutNpcTable(Path liveDbPath) throws Exception {
@@ -391,6 +529,7 @@ public final class StageIntrusionSummonTransformRegression {
         verifyConfigDrivenIntrusion(db, dao);
         verifyRenewNpcSummon(db, dao);
         verifyTransformMonsterWithNpcCatalog(db, dao);
+        verifyLiveSessionTransformSpoofBlocked(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }

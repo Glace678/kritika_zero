@@ -43,6 +43,11 @@ import java.util.ArrayList;
 import java.util.concurrent.Future;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12InventoryTransformService;
+import org.jfzr.feature.P12PetTransformBridge;
+import org.jfzr.feature.PetAndServantLifecycleService;
+import org.jfzr.feature.PetAndServantLifecycleService.EvolveRule;
+import org.jfzr.feature.PetAndServantLifecycleService.LifecycleRules;
+import org.jfzr.feature.PetAndServantLifecycleService.TransformRules;
 
 public final class ZenithLedgerRegression {
   private static final String JOURNAL = "SELECT count(*) FROM economy_double_entry_journal";
@@ -77,13 +82,16 @@ public final class ZenithLedgerRegression {
       tradeWireConfirmVersion(fx);
       immutable(fx);
       bettingAndJewelLedger(fx);
+      petTransformLedger(fx);
       fx.audit();
       int metadataChecks = fallbackMetadataMigration();
       int exchangeChecks = cashExchangePartialExpiryAndAtomicity();
       int hardeningChecks = P12ShopHardeningRegression.verifyAll();
       int cashStorageChecks = cashShopAndStorageLedger();
-      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}%n",
-          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks,
+      int nonSoloChecks = nonSoloFourModulesAndLedgerGaps();
+      int luckyLedgerChecks = luckyRewardLedgerAndShopSaleClosure();
+      System.out.printf("{\"assertions\":%d,\"journalRows\":%d,\"source\":\"isolated_p9_p12\"}\n",
+          fx.checks() + metadataChecks + exchangeChecks + hardeningChecks + cashStorageChecks + nonSoloChecks + luckyLedgerChecks,
           fx.value(JOURNAL));
     }
   }
@@ -218,17 +226,16 @@ public final class ZenithLedgerRegression {
     fx.dispatch(fx.bob, 0x7FAB, ints(1, 1, 0, 2));
     fx.dispatch(fx.alice, 0x410E, ints(90, 100));
     fx.dispatch(fx.bob, 0x410E, ints(40, 20));
-    System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-    try {
-      fx.dispatch(fx.alice, 0xD57C, ints());
-    } finally {
-      System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-    }
+    String tradeId = P12SocialService.currentTrade(1).tradeId();
+    int ver = fallbackOfferVersion(tradeId);
+    rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+    fx.dispatch(fx.alice, 0xD57C, ints(ver));
     var before = P12SocialService.currentTrade(1);
+    int lockedVer = fallbackOfferVersion(before.tradeId());
     fx.check(fx.value("SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='LOCKED' "
         + "AND dia_a=100 AND dia_b=20", before.tradeId()) == 1, "locked dia persisted");
-    fx.check(fx.result(fx.alice, 0x5005, ints()) != 0, "same-party approval");
-    fx.check(fx.result(fx.bob, 0x5005, ints()) == 0, "valid second approval");
+    fx.check(fx.result(fx.alice, 0x5005, ints(lockedVer)) != 0, "same-party approval");
+    fx.check(fx.result(fx.bob, 0x5005, ints(lockedVer)) == 0, "valid second approval");
     fx.check(fx.value("SELECT count(*) FROM p12_trade_escrow WHERE trade_id=? AND state='COMMITTED' "
         + "AND dia_a=20 AND dia_b=100", before.tradeId()) == 1, "committed dia persisted");
     fx.wallet(1, 999950, 9919);
@@ -304,7 +311,14 @@ public final class ZenithLedgerRegression {
             reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL,
             PRIMARY KEY (character_id, instance_id, option_slot))
           """);
+      fx.exec("""
+          CREATE TABLE IF NOT EXISTS p12_equipment_given_name (
+            character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL,
+            given_name TEXT NOT NULL, updated_at INTEGER NOT NULL,
+            PRIMARY KEY (character_id, item_serial))
+          """);
       long gearRow = fx.insert(1, 5, 2, 9201L, 3, 1);
+      fx.check(gearRow != 9201L, "fallback metadata test requires gearRow != item_serial");
       fx.exec("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES (?,1,4)", gearRow);
       fx.exec("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,applied_at) "
           + "VALUES (1,?,0,'ENCH_ATK_1','SCROLL_1',1000)", gearRow);
@@ -321,6 +335,8 @@ public final class ZenithLedgerRegression {
       fx.exec("INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,event_option_id,"
           + "reforge_count,updated_at) VALUES (1,?,0,'EVT_OPT_CRIT_DMG',3,1001),(1,?,1,'EVT_OPT_ATK_SPEED',5,1002)",
           gearRow, gearRow);
+      fx.exec("INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) "
+          + "VALUES (1,9201,'Excalibur',1003)");
       long goldA0 = fx.value("SELECT gold FROM game_character WHERE id=1");
       long goldB0 = fx.value("SELECT gold FROM game_character WHERE id=2");
       long invCount0 = fx.value("SELECT count(*) FROM character_inventory");
@@ -328,13 +344,12 @@ public final class ZenithLedgerRegression {
       fx.dispatch(fx.bob, 0xA631, ints(0));
       fx.dispatch(fx.alice, 0x7FAB, ints(0, 5, 2, 1));
       fx.dispatch(fx.bob, 0x410E, ints(250, 0));
-      System.setProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
-      try {
-        fx.dispatch(fx.alice, 0xD57C, ints());
-      } finally {
-        System.clearProperty(org.jfzr.economy.TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
-      }
-      fx.check(fx.result(fx.bob, 0x5005, ints()) == 0, "fallback metadata trade committed");
+      String metaTid = P12SocialService.currentTrade(1).tradeId();
+      int metaVer = fallbackOfferVersion(metaTid);
+      rewindFallbackOfferUpdatedMs(metaTid, 5000L);
+      fx.dispatch(fx.alice, 0xD57C, ints(metaVer));
+      int metaLockedVer = fallbackOfferVersion(metaTid);
+      fx.check(fx.result(fx.bob, 0x5005, ints(metaLockedVer)) == 0, "fallback metadata trade committed");
       fx.check(fx.value("SELECT character_id FROM character_inventory WHERE id=?", gearRow) == 2L,
           "gear row moved to buyer");
       fx.check(fx.value("SELECT count(*) FROM character_inventory") == invCount0, "inventory count conserved");
@@ -359,6 +374,11 @@ public final class ZenithLedgerRegression {
           + "AND ((option_slot=0 AND event_option_id='EVT_OPT_CRIT_DMG' AND reforge_count=3 AND updated_at=1001) "
           + "OR (option_slot=1 AND event_option_id='EVT_OPT_ATK_SPEED' AND reforge_count=5 AND updated_at=1002))",
           gearRow) == 2L, "p12_dice_reforge_state exact values preserved on fallback transfer");
+      fx.check(fx.value("SELECT count(*) FROM p12_equipment_given_name WHERE character_id=2 "
+          + "AND item_serial=9201 AND given_name='Excalibur' AND updated_at=1003") == 1L
+          && fx.value("SELECT count(*) FROM p12_equipment_given_name WHERE character_id=1 "
+          + "AND item_serial=9201") == 0L,
+          "p12_equipment_given_name migrated by item_serial with zero seller orphan");
       fx.audit();
       return fx.checks();
     }
@@ -389,8 +409,11 @@ public final class ZenithLedgerRegression {
       fx.dispatch(fx.alice, 0x7FAB, ints(0, spec[0], spec[1], 1));
       fx.check(P12SocialService.currentTrade(1).itemsA().isEmpty(),
           "fallback putItem did not escrow prohibited uid=" + spec[2]);
-      fx.dispatch(fx.alice, 0xD57C, ints());
-      fx.check(fx.result(fx.bob, 0x5005, ints()) != 0,
+      String blockedTid = P12SocialService.currentTrade(1).tradeId();
+      int blockedVer = fallbackOfferVersion(blockedTid);
+      fx.dispatch(fx.alice, 0xD57C, ints(blockedVer));
+      int blockedLockedVer = fallbackOfferVersion(blockedTid);
+      fx.check(fx.result(fx.bob, 0x5005, ints(blockedLockedVer)) != 0,
           "fallback commit rejected empty trade after blocked uid=" + spec[2]);
       String directId = "direct-blocked-" + spec[2];
       var before = new P12SocialService.TradeEscrowState(directId, 1, 2, "LedgerBob",
@@ -425,6 +448,20 @@ public final class ZenithLedgerRegression {
     fx.wallet(1, goldA0, diaA0);
     fx.wallet(2, goldB0, diaB0);
     verifyLegacyEscrowMigration(fx);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void rewindFallbackOfferUpdatedMs(String tradeId, long ageMs) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_UPDATED_MS");
+    field.setAccessible(true);
+    ((java.util.Map<String, Long>) field.get(null)).put(tradeId, System.currentTimeMillis() - ageMs);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int fallbackOfferVersion(String tradeId) throws Exception {
+    var field = Class.forName("org.jfzr.feature.TradeEscrowBook").getDeclaredField("OFFER_VERSION");
+    field.setAccessible(true);
+    return ((java.util.Map<String, Integer>) field.get(null)).getOrDefault(tradeId, 0);
   }
 
   private static void verifyLegacyEscrowMigration(LedgerFixture fx) throws Exception {
@@ -1209,6 +1246,7 @@ public final class ZenithLedgerRegression {
       bettingCloseAndSettleRace(fx);
       bettingBigIntegerPayoutBoundaries(fx);
       bettingPartialFailureRollback(fx);
+      bettingCrossPathOverdraftFallbackAndIdempotency(fx);
     } finally {
       if (prevStockSync == null) {
         System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
@@ -1261,6 +1299,96 @@ public final class ZenithLedgerRegression {
           "legacy bet ledger pair");
       parent.check(fx.value(JOURNAL + " WHERE reason_opcode=?", P12EconomyService.OP_BETTING_REWARD) == 2,
           "legacy claim ledger pair");
+      parent.check(fx.value(JOURNAL + " WHERE sink_account='betting:round:1' AND side=1") == 1,
+          "bridge stake credited betting:round:1");
+      parent.check(fx.value(JOURNAL + " WHERE source_account='betting:round:1' AND side=-1") == 1,
+          "bridge claim debited betting:round:1");
+      parent.check(fx.value(JOURNAL + " WHERE source_account='system:betting' OR sink_account='system:betting'") == 0,
+          "bridge betting no longer writes system:betting");
+      parent.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key=?",
+          "bet:stake:1:" + placed.primaryId()) == 1,
+          "bridge stake recorded deterministic request_key");
+      parent.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE request_key=?",
+          "bet:payout:ticket:" + claimed.primaryId()) == 1,
+          "bridge claim recorded deterministic request_key");
+      fx.audit();
+    }
+  }
+
+  private static void bettingCrossPathOverdraftFallbackAndIdempotency(LedgerFixture parent) throws Exception {
+    try (var fx = new LedgerFixture()) {
+      var dao = new P12WaveStateDao(fx.db);
+      long aliceGold0 = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long bobGold0 = fx.value("SELECT gold FROM game_character WHERE id=2");
+
+      // 1. Bridge stake + Service payout cross-path double-entry conservation on betting:round:751
+      P12EconomyService.openBettingRound(dao, 751, System.currentTimeMillis() + 60_000L, 0);
+      var aliceBridge = P12StockSaveBridge.placeBettingStakeAtomic(dao, 1, 751, 1, 1000L);
+      var bobBridge = P12StockSaveBridge.placeBettingStakeAtomic(dao, 2, 751, 2, 2000L);
+      parent.check(aliceBridge.applied() && bobBridge.applied(), "bridge stakes committed for round 751");
+      P12EconomyService.settleBettingRound(dao, 751, 1, "CrossPathAlice");
+      var reward = fx.dispatch(fx.alice, P12EconomyService.OP_BETTING_REWARD, new byte[0]);
+      parent.check(Boolean.TRUE.equals(reward.get("IsSucceeded")), "service payout succeeded after bridge stakes");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceGold0 - 1000L + 3000L,
+          "cross-path winner received full 3000 payout");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=2") == bobGold0 - 2000L,
+          "cross-path loser reflects 2000 stake");
+      parent.check(fx.value(JOURNAL + " WHERE source_account='system:betting' OR sink_account='system:betting'") == 0,
+          "cross-path settlement wrote 0 system:betting rows");
+      long round751Net = fx.value(
+          "SELECT coalesce(sum(case when sink_account='betting:round:751' and side=1 then delta_amount"
+              + " when source_account='betting:round:751' and side=-1 then delta_amount else 0 end),0)"
+              + " FROM economy_double_entry_journal");
+      parent.check(round751Net == 0L, "betting:round:751 net balance conserved at 0");
+
+      // 2. Bridge claim overdraft hard-rejected with full wallet and ticket rollback
+      long aliceBeforeOverdraft = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long journalBeforeOverdraft = fx.value(JOURNAL);
+      fx.exec("INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+          + " VALUES(1, 752, 1, 900, 'PLACED', 1)");
+      var overdraftClaim = P12StockSaveBridge.claimBettingRewardAtomic(dao, 1);
+      parent.check(overdraftClaim.rejected(), "bridge claim rejected when round pool balance is insufficient");
+      parent.check(fx.value("SELECT gold FROM game_character WHERE id=1") == aliceBeforeOverdraft,
+          "overdraft rejection rolled back wallet");
+      parent.check(fx.value("SELECT count(*) FROM p12_betting_ticket WHERE round_id=752 AND status='PLACED'") == 1,
+          "overdraft rejection rolled back ticket status to PLACED");
+      parent.check(fx.value(JOURNAL) == journalBeforeOverdraft,
+          "overdraft rejection wrote 0 ledger rows (no clamped 0 balance_after)");
+      fx.exec("DELETE FROM p12_betting_ticket WHERE round_id=752");
+
+      // 3. Duplicate request_key triggers idempotency rejection
+      boolean duplicateStakeRejected = false;
+      try {
+        dao.runAtomic(true, conn -> {
+          new UnifiedGameLedgerRepository(
+              conn, P12EconomyService.OP_BETTING_REQUEST, "bet:stake:751:" + aliceBridge.primaryId());
+          return null;
+        });
+      } catch (P12WaveStateDao.BusinessRejectionException expected) {
+        duplicateStakeRejected = true;
+      }
+      parent.check(duplicateStakeRejected, "duplicate betting stake request_key rejected idempotently");
+
+      // 4. -Djfzr.ledger.legacyFallback=true writes 0 ledger rows
+      String prevFallback = System.getProperty("jfzr.ledger.legacyFallback");
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        long journalBeforeFallback = fx.value(JOURNAL);
+        P12EconomyService.openBettingRound(dao, 753, System.currentTimeMillis() + 60_000L, 0);
+        parent.check(fx.result(fx.alice, P12EconomyService.OP_BETTING_REQUEST, ints(1, 100)) == 1,
+            "legacyFallback=true blocks service betting request");
+        parent.check(P12StockSaveBridge.placeBettingStakeAtomic(dao, 1, 753, 1, 100L).outcome()
+            == P12StockSaveBridge.Outcome.NOT_APPLICABLE,
+            "legacyFallback=true disables bridge betting stake");
+        parent.check(fx.value(JOURNAL) == journalBeforeFallback,
+            "legacyFallback=true writes 0 ledger rows");
+      } finally {
+        if (prevFallback == null) {
+          System.clearProperty("jfzr.ledger.legacyFallback");
+        } else {
+          System.setProperty("jfzr.ledger.legacyFallback", prevFallback);
+        }
+      }
       fx.audit();
     }
   }
@@ -1958,5 +2086,452 @@ public final class ZenithLedgerRegression {
             "clean foreign keys after cash journal checks");
       }
     }
+  }
+
+  private static int nonSoloFourModulesAndLedgerGaps() throws Exception {
+    int checks = 0;
+    Path dir = Files.createTempDirectory("zenith-nonsolo-ledger-");
+    try {
+      Path resource = writeNonSoloEconomyResources(dir.resolve("res"));
+      checks += runNonSoloLedgerSuite(dir.resolve("nonsolo-enabled.db"), resource, false);
+      System.setProperty("jfzr.ledger.legacyFallback", "true");
+      try {
+        checks += runNonSoloLedgerSuite(dir.resolve("nonsolo-fallback.db"), resource, true);
+      } finally {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      }
+      return checks;
+    } finally {
+      try (var stream = Files.walk(dir)) {
+        for (Path p : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+          Files.deleteIfExists(p);
+        }
+      }
+    }
+  }
+
+  private static Path writeNonSoloEconomyResources(Path res) throws Exception {
+    Path formulaDir = res.resolve("Common/Script/Formula");
+    Path dbDir = res.resolve("Common/Database");
+    Path itemDir = dbDir.resolve("Item");
+    Files.createDirectories(formulaDir);
+    Files.createDirectories(itemDir);
+    Files.writeString(formulaDir.resolve("PriceTable.lua"), "-- empty\n");
+    Files.writeString(formulaDir.resolve("GetPrice.lua"), "function GetSellPrice(l, g) return 1000 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleFee.lua"), "function GetDisassembleFee(l, g) return 0 end\n");
+    Files.writeString(formulaDir.resolve("GetDisassembleOutputId.lua"), "function GetDisassembleOutputId(l, g) return '' end\n");
+    Files.writeString(dbDir.resolve("GeneralInfo_CN.xml"),
+        "<root><item><MaxCraftAndBuyCount value=\"10\"/>"
+            + "<RepairFeeRateOfEquipmentPrice value=\"0.1\"/>"
+            + "<WeaponDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<ArmorDurabilityDecreasePerHit value=\"0.1\"/>"
+            + "<AccessoryDurabilityDecreasePerHit value=\"0.1\"/></item></root>");
+    Files.writeString(dbDir.resolve("ShopInfoList.xml"),
+        "<root><list><item value=\"/Database/ShopTest.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("ShopTest.xml"),
+        "<root><list><item><Id type=\"wstring\" value=\"SHOP_NONSOLO\"/><CraftItems type=\"array\">"
+            + "<item><key type=\"int\" value=\"1\"/><value type=\"Apple::Sdb::ShopInfo::CraftItem\">"
+            + "<OutputItemId value=\"Craft_Result_01\"/><OutputItemStackCount value=\"1\"/>"
+            + "<RequiredGold value=\"500\"/><RequiredLevelRange value=\"(0, 100)\"/>"
+            + "<RequiredTierAttackPowerRange value=\"(0, 1000)\"/>"
+            + "<RequiredItems type=\"associative_array\"><item>"
+            + "<key value=\"Material_Ore\"/><value value=\"2\"/></item></RequiredItems>"
+            + "</value></item></CraftItems></item></list></root>");
+    Files.writeString(dbDir.resolve("IdentifyOptionList.xml"),
+        "<root><list><item value=\"/Database/IdentifyOptionTest.xml\"/></list></root>");
+    Files.writeString(dbDir.resolve("IdentifyOptionTest.xml"),
+        "<root><list><item><EquipPart value=\"MAIN_WEAPON\"/><Grade value=\"RARE\"/>"
+            + "<EquipCategory value=\"\"/><Id value=\"\"/>"
+            + "<OptionDetails type=\"array\"><item><LevelRange value=\"(1, 100)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>"
+            + "<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(10, 50)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></OptionDetails>"
+            + "<GoodOptionDetails type=\"array\"><item><LevelRange value=\"(1, 100)\"/>"
+            + "<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>"
+            + "<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">"
+            + "<item><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/>"
+            + "<ValueRange value=\"(20, 80)\"/><Probability value=\"1.0\"/></item>"
+            + "</Statuses></item></GoodOptionDetails></item></list></root>");
+    Files.writeString(itemDir.resolve("IdentifyUnsealCostInfo.xml"),
+        "<root><item><IdentifyCost type=\"array\"><item><CostType value=\"IDENTIFY\"/>"
+            + "<Grade value=\"RARE\"/><LevelRange value=\"(1, 100)\"/><Gold value=\"100\"/>"
+            + "<Materials type=\"associative_array\"/></item></IdentifyCost></item></root>");
+    return res;
+  }
+
+  private static int runNonSoloLedgerSuite(Path dbPath, Path resource, boolean legacyFallback) throws Exception {
+    int checks = 0;
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      if (db.solo().enabled()) {
+        throw new AssertionError("expected solo=false");
+      }
+      checks++;
+      db.applySchema();
+      try (var conn = db.open(); var st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,password_hash) VALUES(1,'nonsolo','x')");
+        st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,exp,gold)"
+            + " VALUES(1,1,0,'NonSoloHero',1,60,0,6000000000)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id TEXT NOT NULL UNIQUE,"
+            + "promotion TEXT NOT NULL DEFAULT '',master_character_id INTEGER,level INTEGER NOT NULL DEFAULT 1,"
+            + "capacity INTEGER NOT NULL,novice INTEGER NOT NULL DEFAULT 0,hidden INTEGER NOT NULL DEFAULT 0,"
+            + "notice_title TEXT NOT NULL DEFAULT '',notice_content TEXT NOT NULL DEFAULT '',"
+            + "notice_writer TEXT NOT NULL DEFAULT '',notice_time INTEGER NOT NULL DEFAULT 0,"
+            + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,"
+            + "grade TEXT NOT NULL,memo TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',"
+            + "contribution INTEGER NOT NULL DEFAULT 0,coin INTEGER NOT NULL DEFAULT 0,joined_at INTEGER NOT NULL)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_application(guild_id INTEGER NOT NULL,character_id INTEGER NOT NULL,"
+            + "memo TEXT NOT NULL DEFAULT '',created_at INTEGER NOT NULL,PRIMARY KEY(guild_id,character_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_invitation(guild_id INTEGER NOT NULL,character_id INTEGER NOT NULL,"
+            + "inviter_id INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,PRIMARY KEY(guild_id,character_id))");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL,"
+            + "kind TEXT NOT NULL CHECK(kind IN ('STATUS','BASE','ENHANCE')),status_key TEXT NOT NULL,"
+            + "value REAL NOT NULL,source TEXT NOT NULL,PRIMARY KEY(instance_id,kind,status_key))");
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL,"
+            + "slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+            + "item_id TEXT NOT NULL,item_row_id INTEGER,grade TEXT NOT NULL DEFAULT 'MIDDLE',"
+            + "durability REAL NOT NULL DEFAULT 100,stack_count INTEGER NOT NULL,equipped INTEGER NOT NULL DEFAULT 0,"
+            + "tab INTEGER NOT NULL,enhance_level INTEGER NOT NULL DEFAULT 0,expire_time TEXT,option_choice TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_equipment("
+            + "character_id INTEGER NOT NULL,slot TEXT NOT NULL,instance_id INTEGER NOT NULL,"
+            + "PRIMARY KEY(character_id,slot))");
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+            + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT OR REPLACE INTO guild_rule(key,value,source) VALUES"
+            + "('GuildCreatableLevel','10','test'),('CostToCreateGuild','10000','test'),"
+            + "('MaxGuildIdLength','20','test'),('MaxPromotion','60','test'),('DefaultMaxGuildMember','20','test')");
+        st.execute("CREATE TABLE FixedNpcInfo(Id TEXT, Shop_table TEXT, Shop_row_id INT)");
+        st.execute("CREATE TABLE ShopInfo(row_id INT, Id TEXT, IsCanonical INT)");
+        st.execute("INSERT INTO FixedNpcInfo VALUES('NPC_Smith','ShopInfo',1)");
+        st.execute("INSERT INTO ShopInfo VALUES(1,'SHOP_NONSOLO',1)");
+        st.execute("CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+        st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1,32,0,'GeneralInfo_CN.xml')");
+        st.execute("CREATE TABLE inventory_tab_map(code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+        st.execute("INSERT INTO inventory_tab_map VALUES('EQUIPMENT_TAB',0,'ROLE'),('CONSUME_TAB',1,'ROLE'),('MATERIAL_TAB',3,'ROLE')");
+        st.execute("CREATE TABLE item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+        st.execute("CREATE TABLE equipment_level_status(level INTEGER NOT NULL, status_key TEXT NOT NULL, factor REAL NOT NULL, PRIMARY KEY(level, status_key))");
+        st.execute("CREATE TABLE item_status_by_level(level INTEGER PRIMARY KEY, attack_power REAL NOT NULL)");
+        st.execute("CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, BindType TEXT DEFAULT 'NONE',"
+            + " MaxStackCount INTEGER DEFAULT 999, MaxPossessionLimit INTEGER DEFAULT 9999, Grade TEXT DEFAULT 'RARE',"
+            + " ItemLevel INTEGER DEFAULT 50, EquipInfo_EquipPart TEXT, EquipInfo_MaxDurability REAL DEFAULT 100,"
+            + " EquipInfo_InitialEnhanceLevel TEXT DEFAULT '0', EnhanceInfo_InitialEnhanceLevel TEXT DEFAULT '0',"
+            + " EquipInfo_Identified TEXT DEFAULT 'false', EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT,"
+            + " EquipInfo_SpecificIdentifyTableId TEXT,"
+            + " UsableInfo_UseEffect TEXT, UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT,"
+            + " UsableInfo_TargetLimitGrade TEXT, UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT)");
+        st.execute("INSERT INTO ItemInfo(row_id,Id,InventoryTab,Grade,ItemLevel,EquipInfo_EquipPart,EquipInfo_MaxDurability) VALUES"
+            + "(1,'Material_Ore','MATERIAL_TAB','COMMON',1,'',0),"
+            + "(2,'Craft_Result_01','CONSUME_TAB','COMMON',1,'',0),"
+            + "(3,'Rare_Blade_01','EQUIPMENT_TAB','RARE',50,'MAIN_WEAPON',100)");
+        st.execute("INSERT INTO ItemInfo(row_id,Id,InventoryTab,UsableInfo_UseEffect,UsableInfo_Params_key,"
+            + "UsableInfo_Params_value,UsableInfo_TargetLimitGrade,UsableInfo_TargetLimitItemLevel,UsableInfo_LimitLevel) VALUES"
+            + "(4,'Reforge_Stone_01','CONSUME_TAB','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)')");
+        st.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+            + "(10,1,0,0,70001,0,'Material_Ore',1,'COMMON',0,10,0,3),"
+            + "(11,1,0,0,70002,0,'Rare_Blade_01',3,'RARE',50,1,0,0),"
+            + "(12,1,1,1,70003,0,'Rare_Blade_01',3,'RARE',40,1,0,0),"
+            + "(13,1,2,2,70004,0,'Rare_Blade_01',3,'RARE',60,1,0,0),"
+            + "(14,1,0,0,70005,0,'Reforge_Stone_01',4,'COMMON',0,2,0,1)");
+      }
+
+      // 1. Guild creation (solo=false)
+      var guildChange = new org.jfzr.data.dao.GuildDao(db).create(1L, "NonSoloGuild", "Hello");
+      if (guildChange.result() != 0 || !guildChange.changed()) {
+        throw new AssertionError("non-solo guild creation failed: " + guildChange.result());
+      }
+      checks++;
+
+      // 2. Bank deposit (> 0xFFFFFFFFL), withdraw, and expand (solo=false)
+      var bank = new org.jfzr.economy.BankService(db);
+      long bigTransfer = 5_000_000_000L;
+      long withdrawAmount = 1_000_000_000L;
+      var deposited = bank.putGold(1L, 0, bigTransfer);
+      var withdrawn = bank.takeGold(1L, 0, withdrawAmount);
+      var expanded = bank.expand(1L, 0);
+      if (deposited.bankGold() != bigTransfer || withdrawn.bankGold() != bigTransfer - withdrawAmount
+          || expanded.capacity() <= 0) {
+        throw new AssertionError("non-solo bank operations failed");
+      }
+      checks++;
+
+      // 3. Crafting (solo=false)
+      var crafted = new org.jfzr.economy.CraftingService(db, resource).craft(1L, "NPC_Smith", 1, 1, 0.0);
+      if (crafted.fee() != 500) {
+        throw new AssertionError("non-solo craft fee mismatch: " + crafted.fee());
+      }
+      checks++;
+
+      // 4. Repair (single-item repairOne, full-durability zero-fee repair, batch repairAll) and Identify (direct instance + bag + catalyst)
+      var repairAndOption = new org.jfzr.economy.RepairAndOptionService(db, resource);
+      var singleRepair = repairAndOption.repair(1L, 11L);
+      var zeroRepair = repairAndOption.repair(1L, 11L);
+      var allRepair = repairAndOption.repairAll(1L);
+      if (singleRepair.fee() <= 0 || zeroRepair.fee() != 0 || allRepair.fee() <= 0) {
+        throw new AssertionError("non-solo repair fees unexpected");
+      }
+      checks++;
+
+      var directIdentify = repairAndOption.identify(1L, 11L, (Long) null, 11L);
+      var bagIdentify = repairAndOption.identifyBag(1L, 0, 1, 12L);
+      var catalystReforge = repairAndOption.identify(1L, 11L, 14L, 13L);
+      if (directIdentify.rolls().isEmpty() || bagIdentify.rolls().isEmpty() || catalystReforge.rolls().isEmpty()) {
+        throw new AssertionError("non-solo identify results empty");
+      }
+      checks++;
+
+      try (var obs = db.open()) {
+        long finalGold = UnifiedGameLedgerRepository.scalar(obs, "SELECT gold FROM game_character WHERE id=1");
+        if (legacyFallback) {
+          if (StockIdentity.table(obs, "economy_double_entry_journal")) {
+            throw new AssertionError("legacyFallback=true must skip creating/writing ledger journal");
+          }
+          checks++;
+          return checks;
+        }
+        // Verify all pairs balanced and no empty settlements
+        long unbalanced = UnifiedGameLedgerRepository.scalar(obs, """
+            SELECT count(*) FROM (
+              SELECT tx_id,pair_no FROM economy_double_entry_journal GROUP BY tx_id,pair_no
+              HAVING count(*)<>2 OR sum(delta_amount)<>0 OR sum(side)<>0
+            )
+            """);
+        if (unbalanced != 0) {
+          throw new AssertionError("unbalanced non-solo double-entry journal: " + unbalanced);
+        }
+        checks++;
+        // Verify each opcode row count
+        long guildRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0x1080 AND sink_account='system:guild_creation'");
+        long bankDepRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xA1F5");
+        long bankDepTotal = UnifiedGameLedgerRepository.scalar(obs, "SELECT coalesce(sum(delta_amount),0) FROM economy_double_entry_journal WHERE reason_opcode=0xA1F5 AND side=1");
+        long bankWdrRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xBD4D");
+        long bankWdrTotal = UnifiedGameLedgerRepository.scalar(obs, "SELECT coalesce(sum(delta_amount),0) FROM economy_double_entry_journal WHERE reason_opcode=0xBD4D AND side=1");
+        long bankExpRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xE060 AND sink_account='system:bank_expansion'");
+        long craftRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xE4E4 AND sink_account='system:craft'");
+        long repairRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xD1E1 AND sink_account='system:repair'");
+        long identifyRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0x2845 AND sink_account='system:identify'");
+        long catalystRows = UnifiedGameLedgerRepository.scalar(obs, JOURNAL + " WHERE reason_opcode=0xDAFF AND sink_account='system:reforge'");
+        if (guildRows != 2 || bankDepRows != 6 || bankDepTotal != bigTransfer
+            || bankWdrRows != 2 || bankWdrTotal != withdrawAmount || bankExpRows != 2
+            || craftRows != 2 || repairRows != 4 || identifyRows != 4 || catalystRows != 2) {
+          throw new AssertionError("non-solo ledger row counts mismatch: guild=" + guildRows
+              + " dep=" + bankDepRows + "(" + bankDepTotal + ") wdr=" + bankWdrRows + "(" + bankWdrTotal + ")"
+              + " exp=" + bankExpRows + " craft=" + craftRows + " repair=" + repairRows
+              + " identify=" + identifyRows + " catalyst=" + catalystRows);
+        }
+        checks++;
+        // Verify last GOLD balance_after on character:1 matches game_character.gold
+        long lastLedgerGold = UnifiedGameLedgerRepository.scalar(obs, """
+            SELECT balance_after FROM economy_double_entry_journal
+            WHERE asset_type='GOLD' AND ((source_account='character:1' AND side=-1) OR (sink_account='character:1' AND side=1))
+            ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+            """);
+        if (lastLedgerGold != finalGold) {
+          throw new AssertionError("ledger gold mismatch: ledger=" + lastLedgerGold + " wallet=" + finalGold);
+        }
+        checks++;
+      }
+    }
+    return checks;
+  }
+
+  private static void petTransformLedger(LedgerFixture fx) throws Exception {
+    long petSerial = 990001L;
+    String mat = "Pet_Ledger_Stone";
+    fx.exec("INSERT OR IGNORE INTO ItemInfo(row_id,Id,InventoryTab) VALUES (99,'Pet_Ledger_Stone','MATERIAL_TAB')");
+    LifecycleRules rules =
+        new LifecycleRules(
+            5,
+            List.of(100L, 200L, 300L, 400L),
+            100,
+            80,
+            2,
+            java.util.Map.of(1, new EvolveRule(1, 2, mat, 2, 1000L)),
+            new TransformRules(
+                mat, 1, 600L,
+                mat, 1, 400L,
+                mat, 1, 200L,
+                mat, 1, 500L,
+                50, 150));
+    PetAndServantLifecycleService.ensureSchema(fx.db);
+    PetAndServantLifecycleService lifecycle = new PetAndServantLifecycleService(fx.db, rules);
+    lifecycle.hatchOrAdoptPet(1, petSerial, "Pet_Ledger_Wolf", 80, 100, "Shape_Ledger_Orig");
+    lifecycle.addExperience(1, petSerial, 150L);
+
+    P12PetTransformBridge.setRulesForTest(rules);
+    P12PetTransformBridge.setPercentageRollerForTest((min, max) -> 125);
+    try {
+      long goldStart = fx.value("SELECT gold FROM game_character WHERE id=1");
+      long expiredRow = fx.insert(1, 8, 25, 990101L, 99, 5);
+      fx.exec("UPDATE character_inventory SET expire_time='2000-01-01 00:00:00' WHERE id=?", expiredRow);
+
+      // Expired material must be rejected with 0 ledger rows written
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_EVOLVE_PET,
+                  P12PetTransformBridge.encodeEvolvePetRequest(petSerial, "Shape_Ledger_Stage1"))
+              == 1,
+          "expired material rejected on pet evolve");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xF6D6") == 0,
+          "rejected pet evolve wrote 0 journal rows");
+      fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart, "gold intact on evolve reject");
+
+      // Valid non-expired material stacks
+      long stack1 = fx.insert(1, 8, 26, 990102L, 99, 2);
+      long stack2 = fx.insert(1, 8, 27, 990103L, 99, 3);
+      fx.check(stack1 > 0 && stack2 > 0, "seeded valid pet transform material stacks");
+
+      // 0xF6D6 evolve: 1000 gold + 2 material (deletes stack1) -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_EVOLVE_PET,
+                  P12PetTransformBridge.encodeEvolvePetRequest(petSerial, "Shape_Ledger_Stage1"))
+              == 0,
+          "valid pet evolve committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xF6D6") == 4,
+          "pet evolve wrote 4 balanced double-entry journal rows (gold + material)");
+      fx.check(
+          fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart - 1000L,
+          "pet evolve deducted 1000 gold");
+
+      // 0x27CF change shape: 400 gold + 1 material -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_CHANGE_PET_SHAPE,
+                  P12PetTransformBridge.encodeChangePetShapeRequest(petSerial, "Shape_Ledger_Aura"))
+              == 0,
+          "valid pet shape change committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0x27CF") == 4,
+          "pet shape change wrote 4 balanced double-entry journal rows");
+
+      // 0xB1D5 stat reroll: 500 gold + 1 material -> 4 journal rows
+      fx.check(
+          fx.result(
+                  fx.alice,
+                  P12InventoryTransformService.OP_CHANGE_PET_STAT_PCT,
+                  P12PetTransformBridge.encodeChangePetStatPctRequest(petSerial))
+              == 0,
+          "valid pet stat reroll committed");
+      fx.check(
+          fx.value(JOURNAL + " WHERE reason_opcode=0xB1D5") == 4,
+          "pet stat reroll wrote 4 balanced double-entry journal rows");
+      fx.check(
+          fx.value("SELECT gold FROM game_character WHERE id=1") == goldStart - 1900L,
+          "total 1900 gold deducted across pet evolve + shape + reroll");
+      fx.check(
+          fx.value("SELECT stack_count FROM character_inventory WHERE id=?", expiredRow) == 5,
+          "expired stack untouched across all pet transforms");
+      fx.check(
+          fx.value("SELECT stack_count FROM character_inventory WHERE id=?", stack2) == 1,
+          "valid stack2 reduced from 3 to 1");
+      fx.check(
+          fx.value(
+                  "SELECT balance FROM economy_system_account WHERE account='system:pet_transform' AND asset='GOLD'")
+              == 1900L,
+          "system:pet_transform GOLD sink balanced at 1900");
+      fx.check(
+          fx.value(
+                  "SELECT balance FROM economy_system_account WHERE account='system:pet_transform' AND asset=?",
+                  UnifiedGameLedgerRepository.item(mat))
+              == 4L,
+          "system:pet_transform material sink balanced at 4");
+    } finally {
+      P12PetTransformBridge.resetRulesForTest();
+      P12PetTransformBridge.resetPercentageRollerForTest();
+    }
+  }
+
+  private static int luckyRewardLedgerAndShopSaleClosure() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL NOT NULL DEFAULT 0");
+      fx.exec("CREATE TABLE IF NOT EXISTS inventory_tab_map("
+          + "tab_value INTEGER PRIMARY KEY, scope TEXT, code TEXT UNIQUE, name_cn TEXT, evidence TEXT)");
+      fx.exec("INSERT OR IGNORE INTO inventory_tab_map VALUES(1,'CHAR','CONSUME_TAB','消耗品','test')");
+      fx.exec("INSERT INTO ItemInfo(row_id,Id,InventoryTab,MaxStackCount,SellPrice,CanSellTotheShop)"
+          + " VALUES(20,'Lucky_Split_Potion','CONSUME_TAB',2,150,'true')");
+      fx.exec("INSERT INTO p12_content_item_price(item_id,source_xml,grade,item_level,sell_price,buy_price,can_sell)"
+          + " VALUES('Lucky_Split_Potion','fixture.xml','RARE',1,150,500,1)");
+      fx.exec("CREATE TABLE IF NOT EXISTS p12_lucky_config("
+          + "round_id INTEGER PRIMARY KEY, min_number INTEGER, max_number INTEGER,"
+          + " draw_cost_gold INTEGER, fix_cost_gold INTEGER, active INTEGER)");
+      fx.exec("CREATE TABLE IF NOT EXISTS p12_lucky_reward_pool("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, round_id INTEGER NOT NULL, opcode INTEGER NOT NULL,"
+          + " item_id TEXT NOT NULL, quantity INTEGER NOT NULL, tier_code INTEGER NOT NULL, active INTEGER NOT NULL)");
+      fx.exec("INSERT INTO p12_lucky_config VALUES(10,1,100,100,200,1)");
+      fx.exec("INSERT INTO p12_lucky_reward_pool(round_id,opcode,item_id,quantity,tier_code,active) VALUES"
+          + "(10,?, 'Lucky_Split_Potion', 3, 2, 1),"
+          + "(10,?, 'Potion', 2, 2, 1),"
+          + "(10,?, 'Lucky_Fallback_Relic', 1, 3, 1)",
+          P12EconomyService.OP_LUCKY_DRAW,
+          P12EconomyService.OP_LUCKY_DRAW_LANTERN,
+          P12EconomyService.OP_LUCKY_REROLL_AFFIX);
+
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_CHANGE_NUMBER, ints(7)) == 0L,
+          "lucky change number succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_DRAW, new byte[0]) == 0L,
+          "lucky draw succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_DRAW_LANTERN, new byte[0]) == 0L,
+          "lucky lantern draw succeeds");
+      fx.check(dispatchLuckyResult(fx, P12EconomyService.OP_LUCKY_REROLL_AFFIX, new byte[0]) == 0L,
+          "lucky affix reroll succeeds");
+
+      // 校验跨堆叠拆分(2+1)的 RewardInventory 奖励双录分录
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Lucky_Split_Potion' AND side=1 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_DRAW) == 2L,
+          "split lucky draw reward booked across 2 stacks");
+      fx.check(fx.value("SELECT sum(delta_amount) FROM economy_double_entry_journal"
+          + " WHERE reason_opcode=? AND asset_type='ITEM:Lucky_Split_Potion' AND side=1",
+          P12EconomyService.OP_LUCKY_DRAW) == 3L,
+          "split lucky draw total granted units == 3");
+
+      // 校验灯笼抽奖与词缀重掷(STOCK_INVENTORY 回退路径)的 ITEM 双录分录
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Potion' AND side=1 AND delta_amount=2 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_DRAW_LANTERN) == 1L,
+          "lantern draw Potion grant booked in double-entry journal");
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=? AND source_account='system:sink:lucky' AND sink_account='character:1'"
+          + " AND asset_type='ITEM:Lucky_Fallback_Relic' AND side=1 AND delta_amount=1 AND item_uid<>0",
+          P12EconomyService.OP_LUCKY_REROLL_AFFIX) == 1L,
+          "reroll fallback stock grant booked in double-entry journal");
+
+      // 将灯笼抽奖发出的 Potion 出售给商店，验证发物->售卖双录闭环
+      int potionSlot = (int) fx.value(
+          "SELECT slot_index FROM character_inventory WHERE character_id=1 AND tab=1 AND item_id='Potion'");
+      long goldBeforeSale = fx.value("SELECT gold FROM game_character WHERE id=1");
+      fx.dispatch(fx.alice, 0xFA1F, sale(1, potionSlot, 2, 1));
+      fx.check(fx.value("SELECT gold FROM game_character WHERE id=1") == goldBeforeSale + 500L,
+          "selling lucky reward Potion credited 500 gold");
+      fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE character_id=1 AND item_id='Potion'") == 0L,
+          "sold lucky reward Potion removed from inventory");
+      fx.check(fx.value(JOURNAL
+          + " WHERE reason_opcode=0xFA1F AND source_account='character:1' AND sink_account='system:shop'"
+          + " AND asset_type='ITEM:Potion' AND side=-1 AND delta_amount=-2 AND item_uid<>0") == 1L,
+          "shop sale consumed lucky reward Potion with matching double-entry ledger");
+
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static long dispatchLuckyResult(LedgerFixture fx, int opcode, byte[] body) {
+    List<Packet> responses = new ArrayList<>();
+    fx.check(P12WaveRouter.dispatch(fx.db, fx.alice, new Packet(opcode, body), responses::add),
+        "lucky route handled op=0x" + Integer.toHexString(opcode));
+    fx.check(responses.size() == 1, "lucky route single reply op=0x" + Integer.toHexString(opcode));
+    return new org.jfzr.protocol.PacketReader(responses.getFirst().body()).u32();
   }
 }

@@ -5,6 +5,7 @@
  */
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.List;
 import java.util.Random;
@@ -39,6 +40,9 @@ final class EnchantWriteReceiptCases {
     int scroll = replace ? 12 : 11;
     long initial = quantity(db, scroll);
     String event = replace ? "UPDATE" : "INSERT";
+    try (Connection conn = db.open()) {
+      EnchantService.ensureSchema(conn);
+    }
     PhaseDProgressionRegression.exec(db, "CREATE TRIGGER defer_slot BEFORE " + event
         + " ON character_item_enchants BEGIN SELECT RAISE(IGNORE); END");
     SQLException failure = null;

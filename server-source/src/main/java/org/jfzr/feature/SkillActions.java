@@ -16,6 +16,7 @@ import org.jfzr.data.dao.QuickSlotDao;
 import org.jfzr.data.dao.SkillInstanceDao;
 import org.jfzr.data.dao.SkillLearningDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.ActorEquipmentStatusSync;
 import org.jfzr.protocol.ActorInventoryNativeCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -84,6 +85,7 @@ public final class SkillActions {
         SkillActionCodec.Request request = SkillActionCodec.read(packet.opcode(), packet.body());
         number = request.tab();
         request.targets().forEach(target -> entries.add(target.hash()));
+        requireLearnAllowed(clientSession);
         CharacterDao.Character currentCharacter =
             this.ctx.characters().findById((long) clientSession.characterId());
         if (currentCharacter == null) {
@@ -101,6 +103,8 @@ public final class SkillActions {
                     currentCharacter.name(), 2, (long) change.newSp(), (long) change.oldSp(), 0)));
         this.ctx.sendPacket(
             clientSession, new Packet(16799, SkillActionCodec.result(0, entries, number)));
+        clientSession.actorStatusPublishedRevision(null);
+        ActorEquipmentStatusSync.publish(this.ctx, clientSession);
         log.info(
             "[skill-learn] char={} levels={} SP {} -> {}",
             new Object[] {currentCharacter.id(), change.levels(), change.oldSp(), change.newSp()});
@@ -122,6 +126,18 @@ public final class SkillActions {
       }
 
       return true;
+    }
+  }
+
+  private void requireLearnAllowed(Session clientSession) {
+    if (!WearSync.selected(this.ctx, clientSession)) {
+      throw new IllegalArgumentException("No owned character");
+    }
+    if (!clientSession.villageEntry()) {
+      throw new IllegalArgumentException("Skill learning requires village state");
+    }
+    if (!SkillResetSync.hasLivingHp(clientSession.combatPlayerHp())) {
+      throw new IllegalArgumentException("Skill learning requires living state");
     }
   }
 
@@ -171,12 +187,18 @@ public final class SkillActions {
         }
       }
     } catch (RuntimeException runtimeException) {
-      if (!(runtimeException instanceof IllegalArgumentException)
-          && !(runtimeException instanceof IndexOutOfBoundsException)) {
+      if (!isRejectedQuickSlot(runtimeException)) {
         throw runtimeException;
       }
 
       log.debug("[quick-slot] Rejected selector for an authenticated character");
     }
+  }
+
+  private static boolean isRejectedQuickSlot(RuntimeException failure) {
+    return failure instanceof IllegalArgumentException
+        || failure instanceof IndexOutOfBoundsException
+        || (failure instanceof IllegalStateException
+            && failure.getCause() instanceof IllegalArgumentException);
   }
 }

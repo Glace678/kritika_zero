@@ -132,6 +132,9 @@ public final class DamageFormulaEngine {
     };
   }
 
+  private static final double MAX_ATTRIBUTE_DELTA = 1_000_000.0;
+  private static final double MAX_ATTRIBUTE_BONUS_MULTIPLIER = 100.0;
+
   private static double attributes(
       double damage, Actor actor, Actor inputActor, String names, boolean elemental) {
     if (names == null || names.isBlank()) {
@@ -150,16 +153,27 @@ public final class DamageFormulaEngine {
         } else {
           key = "ElementalEnchantLevel";
         }
-
       } else {
         key = "PhysicalEnchant" + attr + "Level";
       }
 
-      long enchantLevel = !elemental && inputActor.player ? 0 : (long) actor.get(key, 0);
+      double enchantLevel = !elemental && inputActor.player ? 0.0 : actor.get(key, 0);
+      double resist = inputActor.get("Resist_" + attr, 0);
+      double delta = enchantLevel - resist;
+      if (delta <= 0.0) {
+        continue;
+      }
+      if (!Double.isFinite(delta) || delta > MAX_ATTRIBUTE_DELTA) {
+        delta = MAX_ATTRIBUTE_DELTA;
+      }
+
       double rate =
           elemental ? Math.clamp(actor.get("ElementalEnchantDamageBonus", .003), 0.0, .1) : .003;
-      damage +=
-          Math.max(0, damage * (enchantLevel - (long) inputActor.get("Resist_" + attr, 0)) * rate);
+      double bonusMultiplier = Math.clamp(delta * rate, 0.0, MAX_ATTRIBUTE_BONUS_MULTIPLIER);
+      damage += Math.max(0.0, damage * bonusMultiplier);
+      if (!Double.isFinite(damage)) {
+        throw new ArithmeticException("Damage out of range");
+      }
     }
     return damage;
   }
@@ -168,25 +182,26 @@ public final class DamageFormulaEngine {
 
   private static AdjustedDamage adjustPlayerDamage(
       Actor actor, Actor inputActor, Attack attack, double amount) {
-    amount *= 1 + actor.get("DamagePlusRate", 0);
-    if (Math.abs(inputActor.get("DamageMinusRate", 0)) > 1e-10) {
-      amount *= 1 - inputActor.get("DamageMinusRate", 0);
+    amount *= Math.max(0.0, 1.0 + actor.get("DamagePlusRate", 0));
+    double minusRate = inputActor.get("DamageMinusRate", 0);
+    if (minusRate > 1e-10) {
+      amount *= Math.max(0.0, 1.0 - minusRate);
     }
 
     String target = monsterRankSuffix(inputActor.rank);
 
     if (!target.isEmpty()) {
-      amount = amount * (1 + actor.get("DamagePlusRateTo" + target, 0))
+      amount = amount * Math.max(0.0, 1.0 + actor.get("DamagePlusRateTo" + target, 0))
           + actor.get("DamagePlusTo" + target, 0);
     }
 
-    amount += (long) actor.get("DamagePlus", 0);
+    amount = Math.max(0.0, amount + (long) actor.get("DamagePlus", 0));
     if (attack.superArmor) {
-      amount *= 1 + actor.get("DamagePlusRateToSuperArmor", 0);
+      amount *= Math.max(0.0, 1.0 + actor.get("DamagePlusRateToSuperArmor", 0));
     }
 
     if (attack.counter) {
-      amount *= 1 + actor.get("DamagePlusRateForCounter", 0);
+      amount *= Math.max(0.0, 1.0 + actor.get("DamagePlusRateForCounter", 0));
     }
 
     double criticalRate = actor.get("CriticalDamageRate", 1.5)
@@ -197,12 +212,12 @@ public final class DamageFormulaEngine {
 
   private static AdjustedDamage adjustNpcDamage(
       Actor actor, Actor inputActor, double armor, boolean doom, double amount) {
-    amount *= 1 - inputActor.get("DamageMinusRate", 0)
-        - (actor.rank.equals("NORMAL") ? inputActor.get("OverPowerPenaltyRate", 0) : 0);
+    double penalty = actor.rank.equals("NORMAL") ? inputActor.get("OverPowerPenaltyRate", 0) : 0;
+    amount *= Math.max(0.0, 1.0 - inputActor.get("DamageMinusRate", 0) - penalty);
     String src = monsterRankSuffix(actor.rank);
 
     if (!src.isEmpty()) {
-      amount = amount * (1 - inputActor.get("DamageMinusRateFrom" + src, 0))
+      amount = amount * Math.max(0.0, 1.0 - inputActor.get("DamageMinusRateFrom" + src, 0))
           - inputActor.get("DamageMinusFrom" + src, 0);
     }
 
@@ -213,14 +228,37 @@ public final class DamageFormulaEngine {
   }
 
   private static double applyIceShield(Actor inputActor, double amount) {
+    long remain = (long) inputActor.get("IceShield_RemainArmor", 0);
     if (Math.floor(amount) < 1) {
-      amount = 1;
-    } else {
-      if ((long) inputActor.get("IceShield_RemainArmor", 0) >= Math.floor(amount) - 1) {
-        amount = 1;
-      } else {
-        amount = amount - (long) inputActor.get("IceShield_RemainArmor", 0);
-      }
+      return 1;
+    }
+    if (remain <= 0L) {
+      return amount;
+    }
+    if (remain >= Math.floor(amount) - 1) {
+      return 1;
+    }
+    return amount - remain;
+  }
+
+  private static double baseDamage(
+      Actor actor, Attack attack, double power, double reduction, double spreadDraw) {
+    double minimumDamageFactor = Math.clamp(
+        .7 + .0002 * actor.get("HitRating", 0) - actor.get("DamageFloatingRange", 0), .1, .95);
+    double tierPower = actor.get("TierAttackPower", 0) * actor.get("TierAdjustmentRate", 1);
+    double totalPower = power + tierPower;
+    if (!Double.isFinite(tierPower) || !Double.isFinite(totalPower)) {
+      throw new ArithmeticException("Damage out of range");
+    }
+    double effectivePower = Math.max(0.0, totalPower);
+    double base = Math.max(0.0, 1.0 - reduction) * attack.powerRate * effectivePower;
+    if (!Double.isFinite(base)) {
+      throw new ArithmeticException("Damage out of range");
+    }
+    double min = base * minimumDamageFactor;
+    double amount = Math.max(0.0, min + (base - min) * draw(spreadDraw));
+    if (!Double.isFinite(amount)) {
+      throw new ArithmeticException("Damage out of range");
     }
     return amount;
   }
@@ -252,11 +290,7 @@ public final class DamageFormulaEngine {
           profile.armorReduction(actor.level, armor, tables.armorBasis(actor.level), reduction);
     }
 
-    double minimumDamageFactor = Math.clamp(
-        .7 + .0002 * actor.get("HitRating", 0) - actor.get("DamageFloatingRange", 0), .1, .95);
-    double base = (1 - reduction) * attack.powerRate
-        * (power + actor.get("TierAttackPower", 0) * actor.get("TierAdjustmentRate", 1));
-    double min = base * minimumDamageFactor, amount = min + (base - min) * draw(spreadDraw);
+    double amount = baseDamage(actor, attack, power, reduction, spreadDraw);
     amount = attributes(attributes(amount, actor, inputActor, attack.elemental, true), actor,
         inputActor, attack.physical, false);
     AdjustedDamage adjusted = actor.player ? adjustPlayerDamage(actor, inputActor, attack, amount)
@@ -293,11 +327,19 @@ public final class DamageFormulaEngine {
     // Native GetDamage adds the extra portions, not the product of the full bonuses.
     double effCrit = profile.effectiveCriticalRate(criticalRate);
     double effBack = profile.effectiveBackAttackRate(actor.get("BackAtkDmgRate", 1.5));
+    if (!Double.isFinite(effBack)) {
+      throw new ArithmeticException("Back attack rate out of range");
+    }
+    effBack = Math.clamp(effBack, 1.0, 25.0);
     double criticalExtra = critical ? effCrit - 1 : 0;
     double backExtra = attack.backAttack ? effBack - 1 : 0;
     double multiplier = 1 + criticalExtra + backExtra;
     double reductionFactor = attack.reduce ? .1 : 1;
-    double preGuard = Math.max(1, amount * multiplier * reductionFactor);
+    double raw = amount * multiplier * reductionFactor;
+    if (!Double.isFinite(raw)) {
+      throw new ArithmeticException("Damage out of range");
+    }
+    double preGuard = Math.max(1.0, raw);
     double guardFactor = attack.guard ? .01 : 1;
     double result = preGuard * guardFactor;
     if (!Double.isFinite(result) || result >= 0x1p63) {

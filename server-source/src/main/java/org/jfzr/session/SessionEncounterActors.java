@@ -15,11 +15,12 @@ import java.util.Set;
 
 final class SessionEncounterActors {
   private final Session owner;
+  private final Object actorLock = new Object();
   private volatile double combatPlayerHp = -1.0;
   private final Map<Integer, String> questNpcs = new HashMap<>();
   private final Set<Integer> trialMentors = new HashSet<>();
   private final Map<String, Integer> trialSummons = new HashMap<>();
-  private List<String> baseNpcIds = List.of();
+  private volatile List<String> baseNpcIds = List.of();
   private final Set<Integer> questDeadSerials = new HashSet<>();
   private final List<String> questDeaths = new ArrayList<>();
   private final List<Integer> lootDeaths = new ArrayList<>();
@@ -37,19 +38,27 @@ final class SessionEncounterActors {
   }
 
   void trialMentor(int mentorSerial) {
-    this.trialMentors.add(mentorSerial);
+    synchronized (actorLock) {
+      this.trialMentors.add(mentorSerial);
+    }
   }
 
   boolean isTrialMentor(int mentorSerial) {
-    return this.trialMentors.contains(mentorSerial);
+    synchronized (actorLock) {
+      return this.trialMentors.contains(mentorSerial);
+    }
   }
 
   Integer trialSummon(String mentorId) {
-    return this.trialSummons.get(mentorId);
+    synchronized (actorLock) {
+      return this.trialSummons.get(mentorId);
+    }
   }
 
   void trialSummon(String mentorId, int summonSerial) {
-    this.trialSummons.put(mentorId, summonSerial);
+    synchronized (actorLock) {
+      this.trialSummons.put(mentorId, summonSerial);
+    }
   }
 
   List<String> baseNpcIds() {
@@ -61,11 +70,15 @@ final class SessionEncounterActors {
   }
 
   String questNpcId(int npcSerial) {
-    return this.questNpcs.get(npcSerial);
+    synchronized (actorLock) {
+      return this.questNpcs.get(npcSerial);
+    }
   }
 
   List<Integer> takeExperienceDeaths() {
-    return drain(experienceDeaths);
+    synchronized (actorLock) {
+      return drain(experienceDeaths);
+    }
   }
 
   private static <T> List<T> drain(List<T> queued) {
@@ -75,35 +88,49 @@ final class SessionEncounterActors {
   }
 
   void retryExperienceDeath(int defeatedSerial) {
-    if (!this.experienceDeaths.contains(defeatedSerial)) {
-      this.experienceDeaths.add(defeatedSerial);
+    synchronized (actorLock) {
+      if (!this.experienceDeaths.contains(defeatedSerial)) {
+        this.experienceDeaths.add(defeatedSerial);
+      }
     }
   }
 
   boolean lootActorSent(int actorSerial) {
-    return this.lootActorsSent.contains(actorSerial);
+    synchronized (actorLock) {
+      return this.lootActorsSent.contains(actorSerial);
+    }
   }
 
   void markLootActorSent(int actorSerial) {
-    this.lootActorsSent.add(actorSerial);
+    synchronized (actorLock) {
+      this.lootActorsSent.add(actorSerial);
+    }
   }
 
   void lootPosition(int actorSerial, float[] coordinates) {
-    this.lootPositions.put(actorSerial, coordinates.clone());
+    synchronized (actorLock) {
+      this.lootPositions.put(actorSerial, coordinates.clone());
+    }
   }
 
   float[] lootPosition(int actorSerial) {
-    float[] storedPosition = this.lootPositions.get(actorSerial);
-    return storedPosition == null ? null : storedPosition.clone();
+    synchronized (actorLock) {
+      float[] storedPosition = this.lootPositions.get(actorSerial);
+      return storedPosition == null ? null : storedPosition.clone();
+    }
   }
 
   List<Integer> takeLootDeaths() {
-    return drain(lootDeaths);
+    synchronized (actorLock) {
+      return drain(lootDeaths);
+    }
   }
 
   void questNpc(int npcSerial, String npcId) {
     if (npcSerial != 0 && npcId != null && !npcId.isBlank()) {
-      this.questNpcs.put(npcSerial, npcId);
+      synchronized (actorLock) {
+        this.questNpcs.put(npcSerial, npcId);
+      }
     }
   }
 
@@ -111,51 +138,72 @@ final class SessionEncounterActors {
   boolean expireScriptObject(org.jfzr.world.stage.StageObjectPermit permit) {
     var room = stageRoom;
     if (permit == null || owner.channel() == null || !owner.channel().eventLoop().inEventLoop()
-        || !permit.authorizes(owner) || room != stageRoom || questDeadSerials.contains(permit.serial())
-        || !room.combat().consumeScriptedRetirement(owner, permit)) {
+        || !permit.authorizes(owner) || room != stageRoom) {
       return false;
     }
-    return questNpcs.remove(permit.serial(), permit.npc());
+    synchronized (actorLock) {
+      if (questDeadSerials.contains(permit.serial())) {
+        return false;
+      }
+    }
+    if (!room.combat().consumeScriptedRetirement(owner, permit)) {
+      return false;
+    }
+    synchronized (actorLock) {
+      return questNpcs.remove(permit.serial(), permit.npc());
+    }
   }
 
   String visibleNpc(int hash) {
-    String found = null;
-    for (String id : questNpcs.values()) {
-      if (id != null && org.jfzr.protocol.ItemHash.of(id) == hash) {
-        if (found != null && !found.equals(id)) {
-          return null;
-        }
-        found = id;
-      }
+    List<String> ids;
+    synchronized (actorLock) {
+      ids = List.copyOf(questNpcs.values());
     }
-
+    String found = null;
+    for (String id : ids) {
+      if (id == null || org.jfzr.protocol.ItemHash.of(id) != hash) {
+        continue;
+      }
+      if (found != null && !found.equals(id)) {
+        return null;
+      }
+      found = id;
+    }
     return found;
   }
 
   boolean hasQuestNpc(String npcId) {
-    return this.questNpcs.containsValue(npcId);
+    synchronized (actorLock) {
+      return this.questNpcs.containsValue(npcId);
+    }
   }
 
   void noteQuestDeath(int defeatedSerial) {
-    String npcId = questNpcs.get(defeatedSerial);
-    if (npcId == null || !questDeadSerials.add(defeatedSerial)) {
-      return;
+    String npcId;
+    boolean trialMentor;
+    synchronized (actorLock) {
+      npcId = questNpcs.get(defeatedSerial);
+      if (npcId == null || !questDeadSerials.add(defeatedSerial)) {
+        return;
+      }
+      trialMentor = trialMentors.contains(defeatedSerial);
+      questDeaths.add(npcId);
+      lootDeaths.add(defeatedSerial);
+      experienceDeaths.add(defeatedSerial);
     }
-    if (!isTrialMentor(defeatedSerial) && org.jfzr.protocol.NpcClassifier.kindOf(npcId)
+    if (!trialMentor && org.jfzr.protocol.NpcClassifier.kindOf(npcId)
         == org.jfzr.protocol.NpcClassifier.Kind.HOSTILE) {
       stageRoom.metrics().kill(System.nanoTime());
     }
-    questDeaths.add(npcId);
-    lootDeaths.add(defeatedSerial);
-    experienceDeaths.add(defeatedSerial);
   }
 
   List<String> takeQuestDeaths() {
-    return drain(questDeaths);
+    synchronized (actorLock) {
+      return drain(questDeaths);
+    }
   }
 
-  void resetQuestActors() {
-    stageRoom.clearMonsterHpOnOwner();
+  private void clearEncounterCollectionsLocked() {
     this.questNpcs.clear();
     this.trialMentors.clear();
     this.trialSummons.clear();
@@ -168,16 +216,28 @@ final class SessionEncounterActors {
     this.lootActorsSent.clear();
   }
 
+  void resetQuestActors() {
+    stageRoom.clearMonsterHpOnOwner();
+    synchronized (actorLock) {
+      clearEncounterCollectionsLocked();
+    }
+  }
+
   StageRoom stageRoom() {
     return stageRoom;
   }
 
-  /** Drop our reference; never clear state that a different room/member owns. */
+  /** Drop our reference; retire departing room unconditionally and clear encounter queues. */
   void leaveStageRoom() {
     var departing = stageRoom;
-    departing.retireWavesOnOwner();
-    this.stageRoom = new StageRoom(owner);
-    this.lastServiceNpcKey = null;
+    departing.retireDeparting();
+    synchronized (actorLock) {
+      if (this.stageRoom == departing) {
+        this.stageRoom = new StageRoom(owner);
+      }
+      clearEncounterCollectionsLocked();
+      this.lastServiceNpcKey = null;
+    }
   }
 
   String lastServiceNpcKey() {

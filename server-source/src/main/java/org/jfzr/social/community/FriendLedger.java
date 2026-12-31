@@ -19,6 +19,10 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 
 public final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
@@ -97,7 +101,20 @@ public final class FriendLedger {
 
   public static boolean isAccountBlockedBy(
       Connection connection, long blockerAccountId, long blockedAccountId) throws SQLException {
-    return isBlocked(connection, blockerAccountId, 0, blockedAccountId, 0);
+    String sql = """
+        SELECT 1 FROM game_character blocker
+        JOIN p12_friend_relation rel ON rel.character_id=blocker.id AND rel.relation_type='BLOCKED'
+        JOIN game_character blocked ON blocked.account_id=? AND rel.target_name=blocked.name
+        WHERE blocker.account_id=?
+        LIMIT 1
+        """;
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, blockedAccountId);
+      statement.setLong(2, blockerAccountId);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
   }
 
   public static boolean isBlockedBetweenAccounts(
@@ -128,6 +145,28 @@ public final class FriendLedger {
         ResultSet rows = statement.executeQuery()) {
       return rows.next();
     }
+  }
+
+  long insertOnce(String name, String kind) throws SQLException {
+    ensureBestFriendSchema();
+    require(!hasOwnRelation(kind, name), "relationship already exists");
+    int limit = quotaLimit(kind);
+    require(countByKind(kind) < limit, "relation_limit_reached");
+    long now = System.currentTimeMillis();
+    if (BEST.equals(kind)) {
+      String sql = """
+          INSERT OR IGNORE INTO p12_best_friend_relation(character_id,target_login,memo,updated_at)
+          VALUES(?,?,'',?)
+          RETURNING rowid
+          """;
+      return returningRowId(sql, "relationship already exists", actor.characterId(), name, now);
+    }
+    String sql = """
+        INSERT OR IGNORE INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at)
+        VALUES(?,?,?,'',?)
+        RETURNING rowid
+        """;
+    return returningRowId(sql, "relationship already exists", actor.characterId(), name, kind, now);
   }
 
   long save(String name, String kind) throws SQLException {
@@ -189,7 +228,7 @@ public final class FriendLedger {
       ensureBestFriendSchema();
       String sql = """
           SELECT COUNT(*) FROM p12_best_friend_relation rel
-          JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+          JOIN game_character ch ON ch.id=rel.character_id
           WHERE ch.account_id=?
           """;
       return queryInt(sql, actor.accountId());
@@ -210,29 +249,63 @@ public final class FriendLedger {
         actor.characterId(), name, kind);
   }
 
-  void removeFriend(CommunityIdentity target) throws SQLException {
-    remove(target.name(), FRIEND);
-    removeCharacterRelationIfPresent(target.characterId(), actor.name(), FRIEND);
+  OptionalInt findActivePeerCharacterId(String targetName) throws SQLException {
+    String sql = """
+        SELECT id FROM game_character
+        WHERE name=? AND account_id!=? AND delete_at IS NULL
+        LIMIT 2
+        """;
+    try (PreparedStatement statement = prepare(sql, targetName, actor.accountId());
+        ResultSet rows = statement.executeQuery()) {
+      if (!rows.next()) {
+        return OptionalInt.empty();
+      }
+      int id = rows.getInt(1);
+      if (rows.next() || id <= 0) {
+        return OptionalInt.empty();
+      }
+      return OptionalInt.of(id);
+    }
   }
 
-  void cancelPendingFriend(CommunityIdentity target) throws SQLException {
-    require(!hasPeerRelation(FRIEND, target.accountId(), target.characterId()),
+  void removeFriendByName(String targetName) throws SQLException {
+    remove(targetName, FRIEND);
+    String sql = """
+        DELETE FROM p12_friend_relation
+        WHERE target_name=? AND relation_type='FRIEND'
+          AND character_id IN (SELECT id FROM game_character WHERE name=? AND account_id!=?)
+        """;
+    executeUpdate(sql, actor.name(), targetName, actor.accountId());
+  }
+
+  void cancelPendingFriendByName(String targetName) throws SQLException {
+    String sql = """
+        SELECT 1 FROM p12_friend_relation peer
+        JOIN game_character ch ON ch.id=peer.character_id
+        WHERE peer.target_name=? AND peer.relation_type='FRIEND'
+          AND ch.name=? AND ch.account_id!=?
+        LIMIT 1
+        """;
+    require(!exists(sql, actor.name(), targetName, actor.accountId()),
         "relationship already established");
-    remove(target.name(), FRIEND);
+    remove(targetName, FRIEND);
   }
 
-  void removeBestFriend(String targetLogin, long targetAccountId) throws SQLException {
+  void removeBestFriendAnyStatus(String targetLogin, OptionalLong targetAccountId) throws SQLException {
     ensureBestFriendSchema();
     require(removeAccountRelations(actor.accountId(), targetLogin) >= 1,
         "unmatched social operation");
-    removeAccountRelations(targetAccountId, actor.login());
+    if (targetAccountId.isPresent()) {
+      removeAccountRelations(targetAccountId.getAsLong(), actor.login());
+    }
   }
 
   void clearFriendlyRelationsOnBlock(CommunityIdentity target) throws SQLException {
     ensureBestFriendSchema();
     removeAccountRelations(actor.accountId(), target.login());
     removeAccountRelations(target.accountId(), actor.login());
-    removeCharacterRelationIfPresent(target.characterId(), actor.name(), FRIEND);
+    removeAccountFriends(actor.accountId(), target.accountId());
+    removeAccountFriends(target.accountId(), actor.accountId());
   }
 
   void requireIncomingInvite(String kind, long senderAccountId, int senderCharacterId)
@@ -326,11 +399,20 @@ public final class FriendLedger {
         DELETE FROM p12_best_friend_relation
         WHERE target_login=?
           AND character_id IN (
-            SELECT ch.id FROM game_character ch
-            WHERE ch.account_id=? AND ch.delete_at IS NULL
+            SELECT ch.id FROM game_character ch WHERE ch.account_id=?
           )
         """;
     return executeUpdate(sql, targetLogin, accountId);
+  }
+
+  private void removeAccountFriends(long ownerAccountId, long targetAccountId) throws SQLException {
+    String sql = """
+        DELETE FROM p12_friend_relation
+        WHERE relation_type='FRIEND'
+          AND character_id IN (SELECT id FROM game_character WHERE account_id=?)
+          AND target_name IN (SELECT name FROM game_character WHERE account_id=?)
+        """;
+    executeUpdate(sql, ownerAccountId, targetAccountId);
   }
 
   void breakMentorBindings(long targetAccountId) throws SQLException {
@@ -554,6 +636,102 @@ public final class FriendLedger {
   Optional<FriendQueries.RelationMeta> findRelationMeta(String targetName, String kind)
       throws SQLException {
     return FriendQueries.findRelationMeta(connection, actor.characterId(), targetName, kind);
+  }
+
+  int accountStackAnchor() throws SQLException {
+    if (CommunityIdentity.hasTables(connection, "p12_best_friend_relation")) {
+      String bestSql = """
+          SELECT MIN(rel.character_id) FROM p12_best_friend_relation rel
+          JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+          WHERE ch.account_id=?
+          """;
+      int bestAnchor = queryInt(bestSql, actor.accountId());
+      if (bestAnchor > 0) {
+        return bestAnchor;
+      }
+    }
+    String charSql = "SELECT MIN(id) FROM game_character WHERE account_id=? AND delete_at IS NULL";
+    int minChar = queryInt(charSql, actor.accountId());
+    return minChar > 0 ? minChar : actor.characterId();
+  }
+
+  int readAccountStackProgress(int scopeId, String accountKey, String legacyKey)
+      throws SQLException {
+    int accountValue = readProgress(scopeId, accountKey);
+    String legacySql = """
+        SELECT COALESCE(MAX(p.progress_value), 0) FROM p12_event_progress p
+        JOIN game_character ch ON ch.id=p.character_id
+        WHERE ch.account_id=? AND p.event_key=?
+        """;
+    int legacyValue = queryInt(legacySql, actor.accountId(), legacyKey);
+    return Math.max(accountValue, legacyValue);
+  }
+
+  void writeProgress(int characterId, String key, int value) throws SQLException {
+    String sql = """
+        INSERT INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
+        VALUES(?,?,?,?)
+        ON CONFLICT(character_id,event_key) DO UPDATE SET
+          progress_value=excluded.progress_value,updated_at=excluded.updated_at
+        """;
+    executeUpdate(sql, characterId, key, value, System.currentTimeMillis());
+  }
+
+  boolean hasAccountProgress(String legacyKey) throws SQLException {
+    String sql = """
+        SELECT 1 FROM p12_event_progress p
+        JOIN game_character ch ON ch.id=p.character_id
+        WHERE ch.account_id=? AND p.event_key=? AND p.progress_value>0
+        LIMIT 1
+        """;
+    return exists(sql, actor.accountId(), legacyKey);
+  }
+
+  boolean claimProgressOnce(int characterId, String key) throws SQLException {
+    String sql = """
+        INSERT OR IGNORE INTO p12_event_progress(character_id,event_key,progress_value,updated_at)
+        VALUES(?,?,1,?)
+        """;
+    return executeUpdate(sql, characterId, key, System.currentTimeMillis()) == 1;
+  }
+
+  Set<Integer> listAccountClaimedStackTiers(
+      int scopeId, String accountPrefix, String legacyPrefix) throws SQLException {
+    Set<Integer> tiers = new TreeSet<>();
+    String acctSql = """
+        SELECT event_key FROM p12_event_progress
+        WHERE character_id=? AND progress_value>0 AND substr(event_key,1,?)=?
+        """;
+    collectPositiveTiers(acctSql, accountPrefix, tiers, scopeId, accountPrefix.length(), accountPrefix);
+    String legacySql = """
+        SELECT p.event_key FROM p12_event_progress p
+        JOIN game_character ch ON ch.id=p.character_id
+        WHERE ch.account_id=? AND p.progress_value>0 AND substr(p.event_key,1,?)=?
+        """;
+    collectPositiveTiers(
+        legacySql, legacyPrefix, tiers, actor.accountId(), legacyPrefix.length(), legacyPrefix);
+    return tiers;
+  }
+
+  private void collectPositiveTiers(
+      String sql, String prefix, Set<Integer> tiers, Object... arguments) throws SQLException {
+    try (PreparedStatement statement = prepare(sql, arguments);
+        ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        parsePositiveTier(rows.getString(1).substring(prefix.length()), tiers);
+      }
+    }
+  }
+
+  private static void parsePositiveTier(String suffix, Set<Integer> tiers) {
+    try {
+      int tier = Integer.parseInt(suffix);
+      if (tier > 0) {
+        tiers.add(tier);
+      }
+    } catch (NumberFormatException ignored) {
+      // 忽略旧数据中非数字档位后缀的键。
+    }
   }
 
   int readProgress(int characterId, String key) throws SQLException {

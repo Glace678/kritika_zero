@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整默认值时验证两个相互隔离的合法配置实例。
 package org.jfzr.admin;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.*;
 import java.util.concurrent.*;
 import org.jfzr.data.Database;
@@ -63,11 +65,13 @@ public final class ServerTuning {
     mutes.keySet().removeIf(id -> !activeMutes.containsKey(id));
   }
 
-  public static double factor(Database db, String name) {
+  public static Map<String, Double> snapshot(Database db) {
     var serverTuning = ACTIVE.get(db);
-    return serverTuning == null
-        ? DEFAULT.getOrDefault(name, 1.)
-        : serverTuning.values.getOrDefault(name, 1.);
+    return serverTuning == null ? DEFAULT : serverTuning.values;
+  }
+
+  public static double factor(Database db, String name) {
+    return snapshot(db).getOrDefault(name, 1.);
   }
 
   static void bind(Database db, ServerTuning tuning) {
@@ -82,9 +86,46 @@ public final class ServerTuning {
     return values;
   }
 
-  void replaceSnapshot(Map<String, Double> candidate) {
+  static Map<String, Double> snapshotInTx(Connection connection) throws SQLException {
+    Map<String, Double> merged = new LinkedHashMap<>(DEFAULT);
+    for (var row : AdminSupport.rows(connection, "SELECT key,value FROM p9_server_live_config")) {
+      String key = String.valueOf(row.get("key"));
+      if (!DEFAULT.containsKey(key)) {
+        continue;
+      }
+      if (!(row.get("value") instanceof Number number)) {
+        throw new SQLException("Persisted server setting must be numeric: " + key);
+      }
+      double value = number.doubleValue();
+      if (isValidSingleValue(key, value)) {
+        merged.put(key, value);
+      }
+    }
+    return Map.copyOf(merged);
+  }
+
+  private static boolean isValidSingleValue(String key, double value) {
+    if (!DEFAULT.containsKey(key) || !Double.isFinite(value)) {
+      return false;
+    }
+    if (TOGGLE_KEYS.contains(key)) {
+      return value == 0 || value == 1;
+    }
+    if (THRESHOLD_KEYS.contains(key)) {
+      return value > 0 && value <= 1000;
+    }
+    return value >= .1 && value <= 100;
+  }
+
+  synchronized void replaceSnapshot(Map<String, Double> candidate) {
     Map<String, Double> merged = validatedCandidate(candidate);
     this.values = Map.copyOf(merged);
+  }
+
+  synchronized void applyCommittedKey(String key, double value) {
+    Map<String, Double> merged = new LinkedHashMap<>(this.values);
+    merged.put(key, value);
+    this.values = Map.copyOf(validatedCandidate(merged));
   }
 
   public static void validateSnapshot(Map<String, Double> snapshot) {

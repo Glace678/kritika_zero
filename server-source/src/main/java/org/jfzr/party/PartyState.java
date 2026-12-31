@@ -158,6 +158,7 @@ final class PartyState {
   final LongSupplier clockNs;
   final LongSupplier clockMs;
   final long disconnectGraceMs;
+  long offlineLeaderHandoverMs;
   final Map<Integer, String> stageHashToId;
   final Map<String, Integer> stageIdToHash;
   final StageReferences.Maze maze;
@@ -200,6 +201,8 @@ final class PartyState {
         : (clockNs != null ? () -> this.clockNs.getAsLong() / 1_000_000L : System::currentTimeMillis);
     this.disconnectGraceMs = disconnectGraceMs >= 0L
         ? disconnectGraceMs : PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS;
+    this.offlineLeaderHandoverMs = Math.min(
+        PartyRuntimeService.DEFAULT_OFFLINE_LEADER_HANDOVER_MS, this.disconnectGraceMs);
     this.stageHashToId = stageHashToId == null ? Map.of() : Map.copyOf(stageHashToId);
     Map<String, Integer> reverse = new LinkedHashMap<>();
     for (var entry : this.stageHashToId.entrySet()) {
@@ -449,6 +452,10 @@ final class PartyState {
     LeaderReconcile(PartySnapshot after, List<MemberSnapshot> pruned, boolean leaderChanged) {
       this(after, pruned, leaderChanged, null);
     }
+
+    boolean hasChanges() {
+      return !pruned.isEmpty() || leaderChanged || abortedRun != null;
+    }
   }
 
   void broadcastLeaderReconcile(LeaderReconcile reconcile) {
@@ -544,6 +551,11 @@ final class PartyState {
   }
 
   LeaderReconcile purgeExpiredDisconnectedLocked(MutableParty p, long nowMs) {
+    return purgeExpiredDisconnectedLocked(p, nowMs, -1);
+  }
+
+  LeaderReconcile purgeExpiredDisconnectedLocked(
+      MutableParty p, long nowMs, int skipAutoReconcileCharId) {
     if (p == null || p.disconnectedMembers.isEmpty()) {
       return LeaderReconcile.NONE;
     }
@@ -552,10 +564,23 @@ final class PartyState {
     var it = p.disconnectedMembers.entrySet().iterator();
     while (it.hasNext()) {
       var entry = it.next();
-      if (!runEnded && nowMs < entry.getValue()) {
+      int charId = entry.getKey();
+      Session active = findSessionByCharId(charId);
+      if (charId != skipAutoReconcileCharId && active != null) {
+        it.remove();
+        dungeonSync.markMemberReconnected(p.serial, charId);
+        MutableMember member = p.members.get(charId);
+        if (member != null) {
+          member.actorSerial = active.playerSerial();
+          if (active.currentStage() != null && !active.currentStage().isBlank()) {
+            member.villageId = active.currentStage();
+          }
+        }
         continue;
       }
-      int charId = entry.getKey();
+      if (active != null || (!runEnded && nowMs < entry.getValue())) {
+        continue;
+      }
       it.remove();
       dungeonSync.removeDisconnectedMember(p.serial, charId);
       MutableMember removed = p.members.remove(charId);
@@ -600,10 +625,20 @@ final class PartyState {
   }
 
   int pickNextLeaderLocked(MutableParty p) {
+    int firstConnected = -1;
     for (int charId : p.members.keySet()) {
-      if (!p.disconnectedMembers.containsKey(charId)) {
+      if (p.disconnectedMembers.containsKey(charId)) {
+        continue;
+      }
+      if (findSessionByCharId(charId) != null) {
         return charId;
       }
+      if (firstConnected < 0) {
+        firstConnected = charId;
+      }
+    }
+    if (firstConnected >= 0) {
+      return firstConnected;
     }
     return p.members.keySet().iterator().next();
   }

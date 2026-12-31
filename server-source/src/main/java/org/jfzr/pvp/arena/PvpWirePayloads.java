@@ -20,6 +20,7 @@ import org.jfzr.pvp.PvpMatchService.PvpRankRow;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries.ScoreBoardEntry;
 
 public final class PvpWirePayloads {
+  public static final int OP_S2C_ALL_COUNTDOWN_END = 0x24C5;
   public static final int OP_S2C_SCORE_CHANGED = 0xE131;
   public static final int SCORE_BOARD_PLAYER_TYPE16 = OpcodeHash.hash16("PvpScoreBoardPlayerInfo");
   public static final int PVP_RANK_INFO_TYPE16 = OpcodeHash.hash16("PvpRankInfo");
@@ -29,6 +30,10 @@ public final class PvpWirePayloads {
       String mode, int wins, int losses, int draws, int rating, int maxStreak) {}
 
   private PvpWirePayloads() {}
+
+  public static Packet encodeAllCountdownEnd() {
+    return P12BinaryWireCodec.encodeS2c(OP_S2C_ALL_COUNTDOWN_END, Map.of());
+  }
 
   public static Packet encodeScoreChanged(int redTeamScore, int blueTeamScore) {
     return P12BinaryWireCodec.encodeS2c(

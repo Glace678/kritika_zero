@@ -7,6 +7,7 @@ package org.jfzr.handler;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.feature.AppearanceWireCheck;
 import org.jfzr.protocol.CreateReplyBuilder;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -14,11 +15,29 @@ import org.jfzr.protocol.PlayerManagement;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.util.Hex;
+import org.jfzr.util.TextSanitizer;
 import static org.jfzr.handler.GameHandler.log;
 
 final class CharacterLifecycle {
+  private static final int MAX_CHARACTER_NAME_CODE_POINTS = 32;
+  private static final int MAX_CHARACTER_NAME_UTF8_BYTES = 96;
+  static final int MIN_CHARACTER_NAME_LENGTH = 2;
+  static final int MAX_CHARACTER_NAME_LENGTH = 16;
   static void onCreatePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_CREATE_PLAYER, packet)) {
+      return;
+    }
+    if (clientSession.characterId() > 0) {
+      log.warn(
+          "[Game]   创建被拒：会话已绑定活跃角色 characterId={} account='{}'",
+          clientSession.characterId(),
+          clientSession.account());
+      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return;
+    }
     String loginName = clientSession.account();
     byte[] creationBytes = packet.body();
     String requestedName = PlayerManagement.readLeadingWString(creationBytes);
@@ -28,8 +47,8 @@ final class CharacterLifecycle {
     int[] appearanceColors = PlayerManagement.parseAppearanceColors(creationBytes, requestedName);
     PlayerManagement.Customizing customizing =
         PlayerManagement.parseCustomizing(creationBytes, requestedName);
-    if (customizing == null) {
-      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+    if (!validateCreateGenderAndCustomizing(
+        game, clientSession, loginName, requestedName, playerGender, customizing)) {
       return;
     }
     String classCode = classType > 0 ? game.ctx.classCodeOf(classType) : null;
@@ -59,6 +78,40 @@ final class CharacterLifecycle {
         customizing);
   }
 
+  private static boolean validateCreateGenderAndCustomizing(
+      GameHandler game,
+      Session clientSession,
+      String loginName,
+      String requestedName,
+      int playerGender,
+      PlayerManagement.Customizing customizing) {
+    if (!AppearanceWireCheck.isValidCreateGender(playerGender)) {
+      log.warn(
+          "[Game]   创建被拒：非法性别 账号='{}' 角色名='{}' playerGender={}",
+          loginName,
+          requestedName,
+          playerGender);
+      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return false;
+    }
+    if (!AppearanceWireCheck.isValidCreateCustomizing(customizing)) {
+      if (customizing == null) {
+        log.warn(
+            "[Game]   创建被拒：自定义外观解析失败 账号='{}' 角色名='{}'",
+            loginName,
+            requestedName);
+      } else {
+        int partCount = customizing.parts() == null ? -1 : customizing.parts().size();
+        log.warn(
+            "[Game]   创建被拒：非法自定义外观值域 账号='{}' 角色名='{}' parts={} skinIndex={}",
+            new Object[] {loginName, requestedName, partCount, customizing.skinIndex()});
+      }
+      game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
+      return false;
+    }
+    return true;
+  }
+
   static void logCreationRequest(
       String loginName,
       String requestedName,
@@ -82,7 +135,7 @@ final class CharacterLifecycle {
         "[Game] ★CreatePlayer 账号='{}' 角色名='{}' ClassType={} ({}) 性别={} bodyLen={} body={}",
         new Object[] {
           loginName,
-          requestedName,
+          sanitizeForLog(requestedName),
           classType,
           classCode,
           genderLabel,
@@ -147,22 +200,26 @@ final class CharacterLifecycle {
 
   static int availableCreationSlot(GameHandler game,
       Session clientSession, String loginName, String requestedName, int classType) {
-    if (requestedName == null || requestedName.isBlank()) {
+    if (requestedName == null
+        || requestedName.isBlank()
+        || !TextSanitizer.isValidText(
+            requestedName, MAX_CHARACTER_NAME_CODE_POINTS, MAX_CHARACTER_NAME_UTF8_BYTES)
+        || !isValidCharacterName(requestedName)) {
       log.warn(
-          "[Game]  "
-              + " \u521b\u5efa\u88ab\u62d2\uff1a\u8bf7\u6c42\u91cc\u89e3\u6790\u4e0d\u51fa\u89d2\u8272\u540d");
+          "[Game]   创建被拒：角色名非法 '{}'",
+          sanitizeForLog(requestedName));
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
     game.ctx.characters().purgeExpiredByLogin(loginName);
-    if (game.ctx.characters().nameExists(requestedName)) {
+    if (game.ctx.characters().nameExists(loginName, requestedName)) {
       log.warn(
           "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u540d '{}' \u5df2\u5b58\u5728",
-          requestedName);
+          sanitizeForLog(requestedName));
       game.ctx.sendPacket(clientSession, new Packet(1230, CreateReplyBuilder.buildNg(6)));
       return -1;
     }
-    byte maxCharacters = 8;
+    int maxCharacters = game.ctx.characters().maxCharacterSlots(loginName);
     if (maxCharacters > 0 && game.ctx.characters().countVisible(loginName) >= maxCharacters) {
       log.warn(
           "[Game]   \u521b\u5efa\u88ab\u62d2\uff1a\u89d2\u8272\u6570\u5df2\u8fbe\u4e0a\u9650"
@@ -194,6 +251,58 @@ final class CharacterLifecycle {
     return nextFreeSlot;
   }
 
+  public static boolean isValidCharacterName(String name) {
+    if (name == null || name.isEmpty() || !name.equals(name.trim())) {
+      return false;
+    }
+    int codePoints = name.codePointCount(0, name.length());
+    if (codePoints < MIN_CHARACTER_NAME_LENGTH || codePoints > MAX_CHARACTER_NAME_LENGTH) {
+      return false;
+    }
+    for (int i = 0; i < name.length(); ) {
+      int cp = name.codePointAt(i);
+      if (!isAllowedCharacterNameCodePoint(cp)) {
+        return false;
+      }
+      i += Character.charCount(cp);
+    }
+    return true;
+  }
+
+  private static boolean isAllowedCharacterNameCodePoint(int cp) {
+    if (Character.isISOControl(cp)) {
+      return false;
+    }
+    if (cp == '_' || cp == '-') {
+      return true;
+    }
+    int type = Character.getType(cp);
+    if (type == Character.FORMAT
+        || type == Character.SURROGATE
+        || type == Character.PRIVATE_USE
+        || type == Character.UNASSIGNED) {
+      return false;
+    }
+    return Character.isLetter(cp) || type == Character.DECIMAL_DIGIT_NUMBER;
+  }
+
+  static String sanitizeForLog(String value) {
+    if (value == null) {
+      return null;
+    }
+    StringBuilder out = new StringBuilder(value.length());
+    for (int i = 0; i < value.length(); ) {
+      int cp = value.codePointAt(i);
+      if (Character.isISOControl(cp) || Character.getType(cp) == Character.FORMAT) {
+        out.append(String.format("\\u%04X", cp));
+      } else {
+        out.appendCodePoint(cp);
+      }
+      i += Character.charCount(cp);
+    }
+    return out.toString();
+  }
+
   private static boolean isCreatableBaseClass(
       GameHandler game, int classType, String classCode) {
     if (classCode == null || classCode.isBlank() || "UNKNOWN".equals(classCode)) {
@@ -220,6 +329,10 @@ final class CharacterLifecycle {
   }
 
   static void onDeletePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_DELETE_PLAYER, packet)) {
+      return;
+    }
     String currentAccount = clientSession.account();
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     log.info(
@@ -238,7 +351,17 @@ final class CharacterLifecycle {
       replyDelete(game, clientSession, false, (CharacterDao.Character) null);
       return;
     }
-    if (game.ctx.characters().isDeleteExpired(currentAccount, leadingWString)) {
+    if (clientSession.characterId() > 0 && clientSession.characterId() != currentCharacter.id()) {
+      log.warn(
+          "[Game]   删除失败：会话已绑定其他活跃角色 activeCharacterId={} targetId={} target='{}' account='{}'",
+          clientSession.characterId(),
+          currentCharacter.id(),
+          leadingWString,
+          currentAccount);
+      replyDelete(game, clientSession, false, (CharacterDao.Character) null);
+      return;
+    }
+    if (game.ctx.characters().isDeleteExpiredById(currentCharacter.id())) {
       log.warn(
           "[Game]   删除失败：角色 '{}'（账号={}）已超过删除冷静期",
           leadingWString,
@@ -247,15 +370,22 @@ final class CharacterLifecycle {
       return;
     }
     boolean isDeletePending =
-        game.ctx.characters().isDeletePending(currentAccount, leadingWString);
+        game.ctx.characters().isDeletePendingById(currentCharacter.id());
     boolean enabled =
-        isDeletePending || game.ctx.characters().markDeleted(currentAccount, leadingWString);
-    log.info(
-        "[Game] \u2714 \u89d2\u8272 '{}' {}",
-        leadingWString,
-        isDeletePending
-            ? "已在删除冷静期内（幂等，不刷新截止时刻）"
-            : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h");
+        isDeletePending || game.ctx.characters().markDeletedById(currentCharacter.id());
+    if (enabled) {
+      log.info(
+          "[Game] \u2714 \u89d2\u8272 '{}' {}",
+          leadingWString,
+          isDeletePending
+              ? "已在删除冷静期内（幂等，不刷新截止时刻）"
+              : "\u8fdb\u5165\u5220\u9664\u51b7\u9759\u671f 72h");
+    } else {
+      log.warn(
+          "[Game]   删除被拒：角色 '{}'（账号={}）存在在途托管或未满足软删条件",
+          leadingWString,
+          currentAccount);
+    }
     replyDelete(game, clientSession, enabled, currentCharacter);
     if (enabled) {
       cleanupDeletedCharacterSessions(game, clientSession, currentAccount, currentCharacter.id());
@@ -268,9 +398,11 @@ final class CharacterLifecycle {
     if (clientSession.characterId() == deletedCharacterId) {
       SessionGatewayRouter.unbindActiveCharacter(game, clientSession);
     }
+    String accountKey = SessionManager.accountKey(currentAccount);
     for (Session other : game.ctx.sessions().all()) {
       if (other != clientSession
-          && currentAccount.equals(other.account())
+          && !accountKey.isEmpty()
+          && accountKey.equals(SessionManager.accountKey(other.account()))
           && other.characterId() == deletedCharacterId) {
         evictDeletedCharacterSession(game, other, deletedCharacterId);
       }
@@ -327,23 +459,38 @@ final class CharacterLifecycle {
   }
 
   static void onRestorePlayer(GameHandler game, Session clientSession, Packet packet) {
+    if (GameHandler.rejectIfSecondPasswordRequired(
+        game, clientSession, OpcodeCatalog.OP_RESTORE_PLAYER, packet)) {
+      return;
+    }
     String currentAccount = clientSession.account();
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
+    if (clientSession.characterId() > 0) {
+      log.warn(
+          "[Game]   撤销失败：会话已绑定活跃角色 characterId={} account='{}' target='{}'",
+          clientSession.characterId(),
+          currentAccount,
+          leadingWString);
+      replyRestore(game, clientSession, false, leadingWString);
+      return;
+    }
     log.info(
         "[Game] \u2605RestorePlayer(\u64a4\u9500\u5220\u9664) \u8d26\u53f7='{}'"
             + " \u89d2\u8272\u540d='{}'",
         currentAccount,
         leadingWString);
-    CharacterDao.Character currentCharacter =
-        leadingWString != null && !leadingWString.isBlank()
-            ? game.ctx.characters().findByName(currentAccount, leadingWString)
-            : null;
-    if (currentCharacter == null) {
+    if (leadingWString == null || leadingWString.isBlank()) {
       log.warn("[Game]   \u64a4\u9500\u5931\u8d25\uff1a\u89d2\u8272\u4e0d\u5b58\u5728");
       replyRestore(game, clientSession, false, leadingWString);
       return;
     }
-    if (game.ctx.characters().isDeleteExpired(currentAccount, leadingWString)) {
+    CharacterDao.Character pendingCharacter =
+        game.ctx.characters().findPendingDeletedByLoginAndName(currentAccount, leadingWString);
+    if (pendingCharacter == null) {
+      handleRestoreWithoutPending(game, clientSession, currentAccount, leadingWString);
+      return;
+    }
+    if (game.ctx.characters().isDeleteExpiredById(pendingCharacter.id())) {
       log.warn(
           "[Game]   撤销失败：角色 '{}'（账号={}）已超过删除冷静期",
           leadingWString,
@@ -351,7 +498,7 @@ final class CharacterLifecycle {
       replyRestore(game, clientSession, false, leadingWString);
       return;
     }
-    if (!game.ctx.characters().isDeletePending(currentAccount, leadingWString)) {
+    if (!game.ctx.characters().isDeletePendingById(pendingCharacter.id())) {
       log.info(
           "[Game] \u2714 \u64a4\u9500\u5220\u9664 '{}' \uff08\u672c\u5c31\u4e0d\u5728\u51b7\u9759\u671f\uff0c\u5e42\u7b49 OK\uff09",
           leadingWString);
@@ -359,7 +506,7 @@ final class CharacterLifecycle {
       SessionGatewayRouter.pushRoleList(game, clientSession, currentAccount);
       return;
     }
-    boolean restored = game.ctx.characters().restore(currentAccount, leadingWString);
+    boolean restored = game.ctx.characters().restoreById(pendingCharacter.id());
     if (!restored) {
       log.warn(
           "[Game]   撤销失败：角色 '{}'（账号={}）已超过删除冷静期或角色名已被占用",
@@ -370,6 +517,22 @@ final class CharacterLifecycle {
     }
     log.info("[Game] \u2714 \u64a4\u9500\u5220\u9664 '{}' \u6210\u529f\uff0c\u89d2\u8272\u6062\u590d\u6b63\u5e38", leadingWString);
     replyRestore(game, clientSession, true, leadingWString);
+    SessionGatewayRouter.pushRoleList(game, clientSession, currentAccount);
+  }
+
+  private static void handleRestoreWithoutPending(
+      GameHandler game, Session clientSession, String currentAccount, String characterName) {
+    CharacterDao.Character activeCharacter =
+        game.ctx.characters().findByName(currentAccount, characterName);
+    if (activeCharacter == null) {
+      log.warn("[Game]   \u64a4\u9500\u5931\u8d25\uff1a\u89d2\u8272\u4e0d\u5b58\u5728");
+      replyRestore(game, clientSession, false, characterName);
+      return;
+    }
+    log.info(
+        "[Game] \u2714 \u64a4\u9500\u5220\u9664 '{}' \uff08\u672c\u5c31\u4e0d\u5728\u51b7\u9759\u671f\uff0c\u5e42\u7b49 OK\uff09",
+        characterName);
+    replyRestore(game, clientSession, true, characterName);
     SessionGatewayRouter.pushRoleList(game, clientSession, currentAccount);
   }
 

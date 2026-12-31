@@ -103,6 +103,9 @@ public final class ShortestPath {
                     continue;
                 }
                 double nextCost = current.cost + current.point.distance(next);
+                if (!Double.isFinite(nextCost) && PathSafety.segmentInDomain(mesh, current.point, next)) {
+                    throw new IllegalArgumentException("Route cost outside finite binary64 range");
+                }
                 if (nextCost < costs.getOrDefault(next, Double.POSITIVE_INFINITY)
                     && PathSafety.segmentInDomain(mesh, current.point, next)) {
                     costs.put(next, nextCost);

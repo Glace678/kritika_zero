@@ -10,6 +10,7 @@ import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelOutboundBuffer;
 import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 import org.slf4j.Logger;
@@ -64,8 +65,7 @@ public final class WriteBatchScope implements AutoCloseable {
 
     if (channel.isWritable()) {
       if (state.unwritable) {
-        state.unwritable = false;
-        state.unwritableSinceNanos = 0L;
+        clearUnwritable(state);
       }
     } else if (enforceBackpressure(channel, state, bytes.length, state.clock.getAsLong())) {
       return;
@@ -104,14 +104,14 @@ public final class WriteBatchScope implements AutoCloseable {
       }
       state.unwritable = true;
       state.unwritableSinceNanos = state.clock.getAsLong();
+      scheduleUnwritableGraceCheck(channel, state, UNWRITABLE_GRACE_NANOS);
       return true;
     }
 
     if (!state.unwritable) {
       return false;
     }
-    state.unwritable = false;
-    state.unwritableSinceNanos = 0L;
+    clearUnwritable(state);
     return true;
   }
 
@@ -147,9 +147,14 @@ public final class WriteBatchScope implements AutoCloseable {
     boolean overLimit = pendingBytes + incomingBytes > MAX_PENDING_WRITE_BYTES;
     boolean graceExpired = stalledNanos >= UNWRITABLE_GRACE_NANOS;
     if (!overLimit && !graceExpired) {
+      if (state.unwritableGraceCheck == null) {
+        long remainingNanos = Math.max(1L, UNWRITABLE_GRACE_NANOS - Math.max(0L, stalledNanos));
+        scheduleUnwritableGraceCheck(channel, state, remainingNanos);
+      }
       return false;
     }
 
+    cancelUnwritableGraceCheck(state);
     state.backpressureClosed = true;
     state.pendingFrames = 0;
     state.pendingBytes = 0;
@@ -162,6 +167,46 @@ public final class WriteBatchScope implements AutoCloseable {
         TimeUnit.NANOSECONDS.toMillis(Math.max(0L, stalledNanos)));
     channel.close();
     return true;
+  }
+
+  private static void clearUnwritable(State state) {
+    state.unwritable = false;
+    state.unwritableSinceNanos = 0L;
+    cancelUnwritableGraceCheck(state);
+  }
+
+  private static void cancelUnwritableGraceCheck(State state) {
+    if (state.unwritableGraceCheck != null) {
+      state.unwritableGraceCheck.cancel(false);
+      state.unwritableGraceCheck = null;
+    }
+  }
+
+  private static void scheduleUnwritableGraceCheck(Channel channel, State state, long delayNanos) {
+    if (!channel.isActive() || state.backpressureClosed || state.unwritableGraceCheck != null) {
+      return;
+    }
+    if (!state.closeCleanupRegistered) {
+      state.closeCleanupRegistered = true;
+      channel.closeFuture().addListener(ignored -> cancelUnwritableGraceCheck(state));
+    }
+    state.unwritableGraceCheck =
+        channel
+            .eventLoop()
+            .schedule(
+                () -> onUnwritableGraceTimeout(channel, state), delayNanos, TimeUnit.NANOSECONDS);
+  }
+
+  private static void onUnwritableGraceTimeout(Channel channel, State state) {
+    state.unwritableGraceCheck = null;
+    if (!channel.isActive() || state.backpressureClosed || !state.unwritable) {
+      return;
+    }
+    if (channel.isWritable()) {
+      clearUnwritable(state);
+      return;
+    }
+    enforceBackpressure(channel, state, 0, state.clock.getAsLong());
   }
 
   private static long pendingOutboundBytes(Channel channel, State state) {
@@ -244,6 +289,8 @@ public final class WriteBatchScope implements AutoCloseable {
     private long unwritableSinceNanos;
     private boolean unwritable;
     private boolean backpressureClosed;
+    private ScheduledFuture<?> unwritableGraceCheck;
+    private boolean closeCleanupRegistered;
     private LongSupplier clock = System::nanoTime;
   }
 

@@ -28,7 +28,49 @@ public record Bounds3(Vec3 min, Vec3 max) {
         double x = max.x() - min.x();
         double y = max.y() - min.y();
         double z = max.z() - min.z();
-        return 2 * ((x * y + y * z) + z * x);
+        double area = 2 * ((x * y + y * z) + z * x);
+        if (Double.isFinite(area)) {
+            return area;
+        }
+        return overflowSafeArea();
+    }
+
+    private double overflowSafeArea() {
+        double hx = max.x() * 0.5 - min.x() * 0.5;
+        double hy = max.y() * 0.5 - min.y() * 0.5;
+        double hz = max.z() * 0.5 - min.z() * 0.5;
+        int positiveAxes = 0;
+        if (hx > 0) {
+            positiveAxes++;
+        }
+        if (hy > 0) {
+            positiveAxes++;
+        }
+        if (hz > 0) {
+            positiveAxes++;
+        }
+        if (positiveAxes < 2) {
+            return 0.0;
+        }
+        double quarterArea = 2 * ((hx * hy + hy * hz) + hz * hx);
+        if (Double.isFinite(quarterArea)) {
+            return quarterArea * 4.0;
+        }
+        return Double.POSITIVE_INFINITY;
+    }
+
+    double maxHalfExtent() {
+        double hx = max.x() * 0.5 - min.x() * 0.5;
+        double hy = max.y() * 0.5 - min.y() * 0.5;
+        double hz = max.z() * 0.5 - min.z() * 0.5;
+        return Math.max(hx, Math.max(hy, hz));
+    }
+
+    double normalizedArea(double halfScale) {
+        double nx = (max.x() * 0.5 - min.x() * 0.5) / halfScale;
+        double ny = (max.y() * 0.5 - min.y() * 0.5) / halfScale;
+        double nz = (max.z() * 0.5 - min.z() * 0.5) / halfScale;
+        return 2 * ((nx * ny + ny * nz) + nz * nx);
     }
 
     public double centroid(int axis) {
@@ -39,21 +81,50 @@ public record Bounds3(Vec3 min, Vec3 max) {
         // Test the stationary slabs first: a parallel miss needs no divisions.
         double xLow = min.x() - sweep.halfExtent.x() - sweep.origin.x();
         double xHigh = max.x() + sweep.halfExtent.x() - sweep.origin.x();
-        double yLow = min.y() - sweep.halfExtent.y() - sweep.origin.y();
-        double yHigh = max.y() + sweep.halfExtent.y() - sweep.origin.y();
-        double zLow = min.z() - sweep.halfExtent.z() - sweep.origin.z();
-        double zHigh = max.z() + sweep.halfExtent.z() - sweep.origin.z();
-        double vx = sweep.velocity.x();
-        double vy = sweep.velocity.y();
-        double vz = sweep.velocity.z();
-        if (outsideStationary(xLow, xHigh, vx) || outsideStationary(yLow, yHigh, vy)
-                || outsideStationary(zLow, zHigh, vz)) {
+        double rawVx = sweep.velocity.x();
+        double vx = rawVx;
+        if (!Double.isFinite(xLow) || !Double.isFinite(xHigh)) {
+            xLow = min.x() * 0.25 - sweep.halfExtent.x() * 0.25 - sweep.origin.x() * 0.25;
+            xHigh = max.x() * 0.25 + sweep.halfExtent.x() * 0.25 - sweep.origin.x() * 0.25;
+            vx = rawVx * 0.25;
+        }
+        if (outsideStationary(xLow, xHigh, rawVx)) {
             return Double.POSITIVE_INFINITY;
         }
-        double entry = Math.max(0, Math.max(entryAxis(xLow, xHigh, vx),
-                Math.max(entryAxis(yLow, yHigh, vy), entryAxis(zLow, zHigh, vz))));
-        double exit = Math.min(limit, Math.min(exitAxis(xLow, xHigh, vx),
-                Math.min(exitAxis(yLow, yHigh, vy), exitAxis(zLow, zHigh, vz))));
+        double yLow = min.y() - sweep.halfExtent.y() - sweep.origin.y();
+        double yHigh = max.y() + sweep.halfExtent.y() - sweep.origin.y();
+        double rawVy = sweep.velocity.y();
+        double vy = rawVy;
+        if (!Double.isFinite(yLow) || !Double.isFinite(yHigh)) {
+            yLow = min.y() * 0.25 - sweep.halfExtent.y() * 0.25 - sweep.origin.y() * 0.25;
+            yHigh = max.y() * 0.25 + sweep.halfExtent.y() * 0.25 - sweep.origin.y() * 0.25;
+            vy = rawVy * 0.25;
+        }
+        if (outsideStationary(yLow, yHigh, rawVy)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double zLow = min.z() - sweep.halfExtent.z() - sweep.origin.z();
+        double zHigh = max.z() + sweep.halfExtent.z() - sweep.origin.z();
+        double rawVz = sweep.velocity.z();
+        double vz = rawVz;
+        if (!Double.isFinite(zLow) || !Double.isFinite(zHigh)) {
+            zLow = min.z() * 0.25 - sweep.halfExtent.z() * 0.25 - sweep.origin.z() * 0.25;
+            zHigh = max.z() * 0.25 + sweep.halfExtent.z() * 0.25 - sweep.origin.z() * 0.25;
+            vz = rawVz * 0.25;
+        }
+        if (outsideStationary(zLow, zHigh, rawVz)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double entry = Math.max(0, Math.max(
+                entryAxis(xLow, xHigh, min.x(), max.x(), sweep.halfExtent.x(), sweep.origin.x(), vx),
+                Math.max(
+                        entryAxis(yLow, yHigh, min.y(), max.y(), sweep.halfExtent.y(), sweep.origin.y(), vy),
+                        entryAxis(zLow, zHigh, min.z(), max.z(), sweep.halfExtent.z(), sweep.origin.z(), vz))));
+        double exit = Math.min(limit, Math.min(
+                exitAxis(xLow, xHigh, min.x(), max.x(), sweep.halfExtent.x(), sweep.origin.x(), vx),
+                Math.min(
+                        exitAxis(yLow, yHigh, min.y(), max.y(), sweep.halfExtent.y(), sweep.origin.y(), vy),
+                        exitAxis(zLow, zHigh, min.z(), max.z(), sweep.halfExtent.z(), sweep.origin.z(), vz))));
         if (entry > exit) {
             return Double.POSITIVE_INFINITY;
         }
@@ -64,24 +135,55 @@ public record Bounds3(Vec3 min, Vec3 max) {
         return speed == 0 && (low > 0 || high < 0);
     }
 
-    private static double entryAxis(double low, double high, double speed) {
+    private static double entryAxis(double low, double high, double minBound, double maxBound,
+                                    double half, double origin, double speed) {
         if (speed > 0) {
-            return low / speed;
+            return slabTime(low, minBound, -half, origin, speed);
         }
         if (speed < 0) {
-            return high / speed;
+            return slabTime(high, maxBound, half, origin, speed);
         }
         return Double.NEGATIVE_INFINITY;
     }
 
-    private static double exitAxis(double low, double high, double speed) {
+    private static double exitAxis(double low, double high, double minBound, double maxBound,
+                                   double half, double origin, double speed) {
         if (speed > 0) {
-            return high / speed;
+            return slabTime(high, maxBound, half, origin, speed);
         }
         if (speed < 0) {
-            return low / speed;
+            return slabTime(low, minBound, -half, origin, speed);
         }
         return Double.POSITIVE_INFINITY;
+    }
+
+    static double slabTime(double diff, double bound, double signedHalf, double origin, double speed) {
+        if (Double.isFinite(diff)) {
+            return diff / speed;
+        }
+        // 三个有限操作数按精确 2 的幂 0.25 缩放，确保 |scaledDiff| <= 0.75 * Double.MAX_VALUE 不溢出。
+        double scaledDiff = bound * 0.25 + signedHalf * 0.25 - origin * 0.25;
+        double scaledSpeed = speed * 0.25;
+        if (scaledSpeed != 0.0) {
+            return scaledDiff / scaledSpeed;
+        }
+        if (scaledDiff == 0.0) {
+            return 0.0;
+        }
+        return (scaledDiff > 0.0) == (speed > 0.0)
+                ? Double.POSITIVE_INFINITY
+                : Double.NEGATIVE_INFINITY;
+    }
+
+    static double safeDivide(double numerator, double denominator, double rawDenominator) {
+        if (denominator != 0.0) {
+            return numerator / denominator;
+        }
+        if (numerator == 0.0) {
+            return 0.0;
+        }
+        return (numerator > 0.0) == (rawDenominator > 0.0)
+                ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY;
     }
 
     public record Sweep(Vec3 origin, Vec3 velocity, Vec3 halfExtent, double duration) {

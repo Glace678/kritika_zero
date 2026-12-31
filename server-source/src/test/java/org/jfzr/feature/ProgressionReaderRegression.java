@@ -144,17 +144,22 @@ public final class ProgressionReaderRegression {
           "SELECT expire_time FROM character_inventory WHERE id=" + splitEquippedId)),
           "timed multi-stack equip split must preserve expire_time on equipped instance");
       sql.execute("DELETE FROM p8_imprinting_slot WHERE character_id=11");
-      ImprintingStore.disassembleImprinting(db, 11, "TimedImp", 0, 1);
-      require(number(connection, "SELECT stack_count FROM character_inventory WHERE id=3") == 2
+      long coinsBeforeTimedDisasm = number(connection,
+          "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11");
+      expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "TimedImp", 0, 1),
+          "未过期限时刻印不得被分解为永久刻印币");
+      require(number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11")
+              == coinsBeforeTimedDisasm
+          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=3") == 3
           && number(connection, "SELECT stack_count FROM character_inventory WHERE id=1") == 4,
-          "disassemble must consume unexpired stack and leave expired stack untouched");
+          "拒绝限时刻印分解后钱包与库存堆叠必须保持不变");
       long coinsBeforeTimedCompose = number(connection,
           "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11");
       expectIllegalArgument(() -> ImprintingStore.composeImprinting(db, 11, "TimedImp", 1, 1),
           "timed-only grade-0 imprinting must not compose into permanent grade-1");
       require(number(connection, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11")
               == coinsBeforeTimedCompose
-          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=3") == 2
+          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=3") == 3
           && number(connection, "SELECT count(*) FROM character_inventory WHERE character_id=11"
               + " AND enhance_level=1 AND COALESCE(expire_time,'')=''") == 0,
           "rejected timed compose must not mutate wallet or inventory");
@@ -163,14 +168,60 @@ public final class ProgressionReaderRegression {
           + "(10,11," + SlotKey.of(3) + ",3,10,0,'TimedImp',0,'LOW',100,2,0,0,NULL,3)");
       ImprintingStore.composeImprinting(db, 11, "TimedImp", 1, 1);
       require(number(connection, "SELECT count(*) FROM character_inventory WHERE id=10") == 0
-          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=3") == 2
+          && number(connection, "SELECT stack_count FROM character_inventory WHERE id=3") == 3
           && number(connection, "SELECT stack_count FROM character_inventory WHERE id=1") == 4
           && number(connection, "SELECT stack_count FROM character_inventory WHERE id=2") == 1
           && number(connection, "SELECT count(*) FROM character_inventory WHERE character_id=11 AND enhance_level=1 AND COALESCE(expire_time,'')=''") == 1,
           "compose must consume permanent grade-0 and allocate permanent grade-1 without touching timed/expired stacks");
     }
+    verifyTimedDisassemblePermanentOnlyGuards(folder);
     verifyTimedLifecycleAndCoinGuards(folder);
     System.out.println("PASS imprinting expire_time enforcement across equip, compose, and disassemble");
+  }
+
+  private static void verifyTimedDisassemblePermanentOnlyGuards(Path folder) throws Exception {
+    try (var db = new Database(folder.resolve("imprint-timed-disasm.db").toString());
+        var conn = db.open();
+        var sql = conn.createStatement()) {
+      ProgressionSchema.ensureSchema(conn);
+      sql.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY,delete_at INTEGER)");
+      sql.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT,character_id INTEGER NOT NULL,"
+          + "slot_key INTEGER NOT NULL,slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL,"
+          + "item_serial_hi INTEGER DEFAULT 0,item_id TEXT NOT NULL,item_row_id INTEGER DEFAULT 0,"
+          + "grade TEXT DEFAULT 'LOW',durability REAL DEFAULT 100,stack_count INTEGER DEFAULT 1,"
+          + "equipped INTEGER DEFAULT 0,enhance_level INTEGER NOT NULL DEFAULT 0,"
+          + "expire_time TEXT,tab INTEGER NOT NULL DEFAULT 0)");
+      sql.execute("CREATE TABLE ImprintingInfo(Id TEXT PRIMARY KEY,BigImprintingTag TEXT)");
+      sql.execute("INSERT INTO ImprintingInfo VALUES('TimedImp','')");
+      sql.execute("INSERT INTO game_character VALUES(11,NULL)");
+      sql.execute("INSERT INTO p8_imprinting_wallet VALUES(11,50)");
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab) VALUES"
+          + "(1,11," + SlotKey.of(0) + ",0,1,0,'TimedImp',0,'LOW',100,3,0,0,'2099-12-31 23:59:59',3)");
+      expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "TimedImp", 0, 1),
+          "仅持有未过期限时刻印时分解必须抛出 IllegalArgumentException");
+      require(number(conn, "SELECT stack_count FROM character_inventory WHERE id=1") == 3
+          && number(conn, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11") == 50,
+          "未过期限时刻印分解被拒后库存与钱包必须完全不变");
+      sql.execute("INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
+          + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab) VALUES"
+          + "(2,11," + SlotKey.of(1) + ",1,2,0,'TimedImp',0,'LOW',100,1,0,0,NULL,3),"
+          + "(3,11," + SlotKey.of(2) + ",2,3,0,'TimedImp',0,'LOW',100,1,0,0,'',3)");
+      expectIllegalArgument(() -> ImprintingStore.disassembleImprinting(db, 11, "TimedImp", 0, 3),
+          "永久堆叠不足 count 时不得混扣限时堆叠");
+      require(number(conn, "SELECT stack_count FROM character_inventory WHERE id=1") == 3
+          && number(conn, "SELECT stack_count FROM character_inventory WHERE id=2") == 1
+          && number(conn, "SELECT stack_count FROM character_inventory WHERE id=3") == 1
+          && number(conn, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11") == 50,
+          "永久堆叠不足分解回滚后永久堆叠、限时堆叠与钱包均应保持不变");
+      int coinsAfter = ImprintingStore.disassembleImprinting(db, 11, "TimedImp", 0, 2);
+      require(coinsAfter == 52
+          && number(conn, "SELECT coin_count FROM p8_imprinting_wallet WHERE character_id=11") == 52
+          && number(conn, "SELECT count(*) FROM character_inventory WHERE id IN (2,3)") == 0
+          && number(conn, "SELECT stack_count FROM character_inventory WHERE id=1") == 3,
+          "永久刻印分解应仅消耗永久堆叠并正常发放刻印币，限时堆叠保持不变");
+    }
   }
 
   private static void verifyTimedLifecycleAndCoinGuards(Path folder) throws Exception {

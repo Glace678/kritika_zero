@@ -33,11 +33,25 @@ final class RegisteredSkillCatalog {
   }
 
   static long mpCost(Path root, int skillHash) {
+    return mpCost(root, skillHash, 0d);
+  }
+
+  static long mpCost(Path root, int skillHash, double maxMp) {
     if (root == null) {
       return 0L;
     }
     Definition definition = load(root).get(skillHash);
-    return definition == null ? 0L : Math.max(0L, Math.round(definition.mp()));
+    if (definition == null || definition.mp() <= 0.0) {
+      return 0L;
+    }
+    double mp = definition.mp();
+    if (mp <= 1.0) {
+      if (!Double.isFinite(maxMp) || maxMp <= 0.0) {
+        return 0L;
+      }
+      return (long) Math.ceil(mp * maxMp);
+    }
+    return (long) Math.ceil(mp);
   }
 
   private static Map<Integer, Definition> readSkillCatalog(Path root) {

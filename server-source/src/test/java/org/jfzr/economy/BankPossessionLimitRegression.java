@@ -30,6 +30,12 @@ public final class BankPossessionLimitRegression {
       verifyWithdrawPossessionLimitAndFallback(tmpDir.resolve("case2_withdraw_limit.sqlite"));
       verifyConcurrentGiveAndPutConservation(tmpDir.resolve("case3_concurrent_give.sqlite"));
       verifyConcurrentTakeAndReplayConservation(tmpDir.resolve("case4_concurrent_take.sqlite"));
+      verifySharedBankMoveToEmptySlot(tmpDir.resolve("case5_shared_move_empty.sqlite"));
+      verifySharedBankSwapWithPersonalBank(tmpDir.resolve("case6_shared_swap.sqlite"));
+      verifySharedBankTakeCountsPersonalBank(tmpDir.resolve("case7_shared_take.sqlite"));
+      verifyConcurrentSharedMoveAndMove(tmpDir.resolve("case8a_concurrent_move_move.sqlite"));
+      verifyConcurrentSharedMoveAndTake(tmpDir.resolve("case8b_concurrent_move_take.sqlite"));
+      verifyConcurrentSharedMoveAndGive(tmpDir.resolve("case8c_concurrent_move_give.sqlite"));
       System.out.println("PASS BankPossessionLimitRegression all checks passed");
     } finally {
       deleteRecursively(tmpDir);
@@ -235,6 +241,317 @@ public final class BankPossessionLimitRegression {
       require(scalar(db, "SELECT gold FROM game_character WHERE id=101") == goldBefore,
           "gold must remain unchanged after concurrent take and replays");
       System.out.println("  [OK] Case 4: concurrent takeItem & replay conserve total=2 and bag<=1");
+    }
+  }
+
+  private static void verifySharedBankMoveToEmptySlot(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      bank.initialize(102, 0);
+
+      giveInTxn(db, 101, "LimitedRelic", 1);
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count)"
+              + " VALUES"
+              + "(1,1,0,0,200,'LimitedRelic',2),"
+              + "(1,1,0,1,0,'FallbackUnique',2),"
+              + "(1,1,0,2,203,'UnlimitedGem',5)");
+
+      List<String> beforeFullMove = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 1, 0, 0, 2, 0, 0, 0),
+          "Bank move exceeds max possession limit",
+          "full shared->personal move exceeding bag+personal limit=2 must reject");
+      require(snapshot(db).equals(beforeFullMove), "rejected full shared move must not mutate");
+
+      var partialOk = bank.moveItem(101, 1, 0, 0, 1, 0, 0, 0);
+      require(partialOk.fromAfter().stackCount() == 1 && partialOk.toAfter().stackCount() == 1,
+          "partial shared->personal move within limit=2 must succeed");
+
+      List<String> atCap = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 1, 0, 0, 1, 0, 0, 1),
+          "Bank move exceeds max possession limit",
+          "shared->personal move at bag+personal cap=2 must reject");
+      require(snapshot(db).equals(atCap), "rejected move at cap must not mutate");
+
+      // Fallback lookup by Id when item_row_id <= 0.
+      List<String> beforeFallback = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 1, 0, 1, 2, 0, 0, 2),
+          "Bank move exceeds max possession limit",
+          "itemRowId<=0 fallback move exceeding limit=1 must reject");
+      require(snapshot(db).equals(beforeFallback), "rejected fallback move must not mutate");
+      var fbOk = bank.moveItem(101, 1, 0, 1, 1, 0, 0, 2);
+      require(fbOk.toAfter().stackCount() == 1, "fallback partial move=1 must succeed");
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 1, 0, 1, 1, 0, 0, 3),
+          "Bank move exceeds max possession limit",
+          "second fallback move exceeding limit=1 must reject");
+
+      var unlimited = bank.moveItem(101, 1, 0, 2, 5, 0, 0, 4);
+      require(unlimited.toAfter().stackCount() == 5, "unlimited shared move must succeed");
+      var altMove = bank.moveItem(102, 1, 0, 0, 1, 0, 0, 0);
+      require(altMove.toAfter().stackCount() == 1, "alt character shared move must succeed");
+      System.out.println("  [OK] Case 5: shared->personal empty slot move, fallback & alt flow pass");
+    }
+  }
+
+  private static void verifySharedBankSwapWithPersonalBank(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      bank.initialize(102, 0);
+
+      giveInTxn(db, 101, "LimitedRelic", 1);
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,"
+              + "enhance_level,grade,durability,option_choice) VALUES"
+              + "(101,0,0,0,200,'LimitedRelic',1,0,'EPIC',100,''),"
+              + "(101,0,0,1,203,'UnlimitedGem',1,0,'RARE',100,''),"
+              + "(101,0,0,2,201,'UniqueCrest',1,3,'LEGEND',80,'OPT_A'),"
+              + "(102,0,0,0,200,'LimitedRelic',2,0,'EPIC',100,''),"
+              + "(1,1,0,0,200,'LimitedRelic',1,0,'EPIC',100,''),"
+              + "(1,1,0,1,201,'UniqueCrest',1,5,'MYTHIC',95,'OPT_B'),"
+              + "(1,1,0,2,201,'UniqueCrest',2,0,'EPIC',100,'')");
+
+      // Different-item swap at cap=2 must reject.
+      List<String> beforeDiffSwap = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 1, 0, 0, 1, 0, 0, 1),
+          "Bank move exceeds max possession limit",
+          "different-item swap exceeding cap=2 must reject");
+      require(snapshot(db).equals(beforeDiffSwap), "rejected different-item swap must not mutate");
+
+      // Same-item equal swap (1 - 1 + 1 <= 1) must succeed and preserve attributes.
+      var equalSwap = bank.moveItem(101, 1, 0, 1, 1, 0, 0, 2);
+      require(equalSwap.toAfter().enhanceLevel() == 5
+              && "MYTHIC".equals(equalSwap.toAfter().grade())
+              && "OPT_B".equals(equalSwap.toAfter().optionChoice()),
+          "equal swap must preserve incoming attributes in personal bank");
+      require(equalSwap.fromAfter().enhanceLevel() == 3
+              && "LEGEND".equals(equalSwap.fromAfter().grade())
+              && "OPT_A".equals(equalSwap.fromAfter().optionChoice()),
+          "equal swap must preserve outgoing attributes in shared bank");
+
+      // Same-item reducing swap (2 - 2 + 1 = 1 <= 2) must succeed.
+      var reduceSwap = bank.moveItem(102, 1, 0, 0, 1, 0, 0, 0);
+      require(reduceSwap.toAfter().stackCount() == 1 && reduceSwap.fromAfter().stackCount() == 2,
+          "reducing same-item swap must succeed");
+
+      // Same-item increasing swap (1 - 1 + 2 = 2 > 1) and partial swap must reject.
+      List<String> beforeBadSwaps = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 1, 0, 2, 2, 0, 0, 2),
+          "Bank move exceeds max possession limit",
+          "increasing same-item swap exceeding limit=1 must reject");
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 1, 0, 2, 1, 0, 0, 2),
+          "Partial swap unsupported",
+          "partial swap must reject before possession deduction");
+      require(snapshot(db).equals(beforeBadSwaps), "rejected swaps must not mutate state");
+      System.out.println("  [OK] Case 6: shared<->personal swaps (diff/equal/reduce/increase/partial) pass");
+    }
+  }
+
+  private static void verifySharedBankTakeCountsPersonalBank(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      bank.initialize(102, 0);
+
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count)"
+              + " VALUES"
+              + "(101,0,0,0,200,'LimitedRelic',2),"
+              + "(101,0,0,1,201,'UniqueCrest',1),"
+              + "(102,0,0,0,200,'LimitedRelic',1),"
+              + "(1,1,0,0,200,'LimitedRelic',2),"
+              + "(1,1,0,1,201,'UniqueCrest',1)");
+
+      // Character 101 has empty bag but personal bank is full (2/2): shared take must reject.
+      List<String> beforeFullTake = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.takeItem(101, 1, 0, 0, 1, 3, 0),
+          "Withdrawal exceeds max possession limit",
+          "shared bank take must count personal bank even when bag is empty");
+      require(snapshot(db).equals(beforeFullTake), "rejected shared take must not mutate");
+
+      // Personal bank retrieval to empty bag still succeeds (does not increase bag + personal).
+      var personalTake = bank.takeItem(101, 0, 0, 1, 1, 3, 0);
+      require(personalTake.bagAfter().count() == 1 && personalTake.bankAfter() == null,
+          "personal bank retrieval to bag must remain allowed");
+
+      // Character 102 has 1/2 in personal bank: partial shared take(1) succeeds, second rejects.
+      var altPartial = bank.takeItem(102, 1, 0, 0, 1, 3, 0);
+      require(altPartial.bagAfter().count() == 1, "shared take bringing total to 2/2 must succeed");
+      List<String> altAtCap = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.takeItem(102, 1, 0, 0, 1, 3, 1),
+          "Withdrawal exceeds max possession limit",
+          "second shared take exceeding bag(1)+personal(1) limit=2 must reject");
+      require(snapshot(db).equals(altAtCap), "rejected second shared take must not mutate");
+
+      // Character 102 has 0 UniqueCrest: shared take succeeds.
+      var altCrest = bank.takeItem(102, 1, 0, 1, 1, 3, 2);
+      require(altCrest.bagAfter().count() == 1, "alt take of UniqueCrest from shared bank must succeed");
+      System.out.println("  [OK] Case 7: shared bank takeItem counts personal bank & keeps personal retrieval");
+    }
+  }
+
+  private static void verifyConcurrentSharedMoveAndMove(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count)"
+              + " VALUES(1,1,0,0,201,'UniqueCrest',1),(1,1,0,1,201,'UniqueCrest',1)");
+
+      List<String> outcomes =
+          runTwoConcurrent(
+              (ready, go) -> runConcurrentSharedMove(bank, 101, 0, 0, ready, go),
+              (ready, go) -> runConcurrentSharedMove(bank, 101, 1, 1, ready, go));
+      require(countOutcome(outcomes, "OK") == 1 && countOutcome(outcomes, "LIMIT") == 1,
+          "expected 1 OK + 1 LIMIT for move+move, got " + outcomes);
+      require(totalHeld(db, 101, "UniqueCrest") == 1L, "move+move must conserve totalHeld == 1");
+
+      List<String> stable = snapshot(db);
+      int remainingSlot = scalar(db,
+          "SELECT slot FROM p8_bank_item WHERE owner_id=1 AND category=1 AND item_id='UniqueCrest'")
+          == 0L ? 0 : 1;
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 1, 0, remainingSlot, 1, 0, 0, 2),
+          "Bank move exceeds max possession limit",
+          "replayed shared move must reject");
+      require(snapshot(db).equals(stable), "replayed shared move must not mutate state");
+      System.out.println("  [OK] Case 8a: concurrent shared moveItem + moveItem conserves limit <= 1");
+    }
+  }
+
+  private static void verifyConcurrentSharedMoveAndTake(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count)"
+              + " VALUES(1,1,0,0,201,'UniqueCrest',1),(1,1,0,1,201,'UniqueCrest',1)");
+
+      List<String> outcomes =
+          runTwoConcurrent(
+              (ready, go) -> runConcurrentSharedMove(bank, 101, 0, 0, ready, go),
+              (ready, go) -> runConcurrentSharedTake(bank, 101, 1, 0, ready, go));
+      require(countOutcome(outcomes, "OK") == 1 && countOutcome(outcomes, "LIMIT") == 1,
+          "expected 1 OK + 1 LIMIT for move+take, got " + outcomes);
+      require(totalHeld(db, 101, "UniqueCrest") == 1L, "move+take must conserve totalHeld == 1");
+
+      List<String> stable = snapshot(db);
+      int remainingSlot = (int) scalar(db,
+          "SELECT slot FROM p8_bank_item WHERE owner_id=1 AND category=1 AND item_id='UniqueCrest'");
+      expectIllegalArgument(
+          () -> bank.takeItem(101, 1, 0, remainingSlot, 1, 3, 1),
+          "Withdrawal exceeds max possession limit",
+          "replayed shared take after move+take must reject");
+      require(snapshot(db).equals(stable), "replayed shared take must not mutate state");
+      System.out.println("  [OK] Case 8b: concurrent shared moveItem + takeItem conserves limit <= 1");
+    }
+  }
+
+  private static void verifyConcurrentSharedMoveAndGive(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=101");
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count)"
+              + " VALUES(1,1,0,0,201,'UniqueCrest',1)");
+
+      List<String> outcomes =
+          runTwoConcurrent(
+              (ready, go) -> runConcurrentSharedMove(bank, 101, 0, 0, ready, go),
+              (ready, go) -> runConcurrentGive(db, 101, "UniqueCrest", ready, go));
+      long ok = countOutcome(outcomes, "OK");
+      long rejected = countOutcome(outcomes, "LIMIT") + countOutcome(outcomes, "FULL");
+      require(ok == 1 && rejected == 1, "expected 1 OK + 1 rejected for move+give, got " + outcomes);
+      require(totalHeld(db, 101, "UniqueCrest") == 1L, "move+give must conserve totalHeld == 1");
+      require(scalar(db, "SELECT gold FROM game_character WHERE id=101") == goldBefore,
+          "gold must remain unchanged after concurrent move+give");
+      System.out.println("  [OK] Case 8c: concurrent shared moveItem + RewardInventory.give conserves limit <= 1");
+    }
+  }
+
+  @FunctionalInterface
+  private interface ConcurrentTask {
+    String run(CountDownLatch ready, CountDownLatch go) throws Exception;
+  }
+
+  private static List<String> runTwoConcurrent(ConcurrentTask task1, ConcurrentTask task2)
+      throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      CountDownLatch ready = new CountDownLatch(2);
+      CountDownLatch go = new CountDownLatch(1);
+      Future<String> f1 = pool.submit(() -> task1.run(ready, go));
+      Future<String> f2 = pool.submit(() -> task2.run(ready, go));
+      ready.await();
+      go.countDown();
+      return List.of(f1.get(), f2.get());
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static long countOutcome(List<String> outcomes, String target) {
+    return outcomes.stream().filter(target::equals).count();
+  }
+
+  private static String runConcurrentSharedMove(
+      BankService bank, long charId, int fromSlot, int toSlot,
+      CountDownLatch ready, CountDownLatch go) throws Exception {
+    ready.countDown();
+    go.await();
+    try {
+      bank.moveItem(charId, 1, 0, fromSlot, 1, 0, 0, toSlot);
+      return "OK";
+    } catch (IllegalArgumentException ex) {
+      if ("Bank move exceeds max possession limit".equals(ex.getMessage())) {
+        return "LIMIT";
+      }
+      throw ex;
+    }
+  }
+
+  private static String runConcurrentSharedTake(
+      BankService bank, long charId, int fromSlot, int toSlot,
+      CountDownLatch ready, CountDownLatch go) throws Exception {
+    ready.countDown();
+    go.await();
+    try {
+      bank.takeItem(charId, 1, 0, fromSlot, 1, 3, toSlot);
+      return "OK";
+    } catch (IllegalArgumentException ex) {
+      if ("Withdrawal exceeds max possession limit".equals(ex.getMessage())) {
+        return "LIMIT";
+      }
+      throw ex;
     }
   }
 

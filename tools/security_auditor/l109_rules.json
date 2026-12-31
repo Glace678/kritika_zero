@@ -1,0 +1,193 @@
+{
+  "schema_version": "1.0.0",
+  "ruleset": "L109-auth-combat",
+  "rules": {
+    "AC-002": {
+      "rule_id": "AC-002",
+      "name": "MissingAuthOrStateGuard",
+      "default_severity": "HIGH",
+      "sarif": {
+        "ruleId": "L109/AC-002",
+        "shortDescription": "Route or privileged entry bypasses centralized session, role, or loading state guard",
+        "fullDescription": "Detects public handler/admin entrypoints bypassing GameHandler.dispatchTarget or AdminControlPlane.auth.validate, pre-dispatch Preparation.UNREGISTERED execution, non-CLI calls to LiveGmOperator.grantGmRole, unaudited GM actions, and unnamed hex literals in OpcodeCatalog.isPreCharacterAllowed.",
+        "helpUri": "https://github.com/Glace678/kritika_zero/blob/main/tools/security_auditor/l109_rules.json"
+      },
+      "sub_rules": {
+        "AC-002a": {
+          "severity": "HIGH",
+          "description": "Public Session/HttpExchange entry bypasses central auth/ownership guard"
+        },
+        "AC-002b": {
+          "severity": "HIGH",
+          "description": "Pre-dispatch branch (e.g. Preparation.UNREGISTERED) executes target.action().run outside dispatchTarget"
+        },
+        "AC-002c": {
+          "severity": "HIGH",
+          "description": "Direct non-CLI call to LiveGmOperator.grantGmRole or unaudited /gm / /api/gm privileged branch"
+        },
+        "AC-002d": {
+          "severity": "MEDIUM",
+          "description": "Unnamed hexadecimal literal in OpcodeCatalog.isPreCharacterAllowed"
+        }
+      }
+    },
+    "AC-003": {
+      "rule_id": "AC-003",
+      "name": "ClientTrustBoundaryViolation",
+      "default_severity": "HIGH",
+      "sarif": {
+        "ruleId": "L109/AC-003",
+        "shortDescription": "Authoritative combat, resource, or position state trusts unvalidated or soft-gated client uplink values",
+        "fullDescription": "Tracks C2S packet decode taint sources to authoritative state sinks, detecting enforceReportsEnabled() soft-gate bypasses, ignored onMovementUplink return values, and unguarded client combat/resource/position writes while exempting S2C observers and authoritative DamageFormulaEngine/HitFeedbackValidator pipelines.",
+        "helpUri": "https://github.com/Glace678/kritika_zero/blob/main/tools/security_auditor/l109_rules.json"
+      },
+      "sub_rules": {
+        "AC-003a": {
+          "severity": "HIGH",
+          "description": "FairPlayReportBridge signal rejection gated on enforceReportsEnabled() soft switch before authoritative state write"
+        },
+        "AC-003b": {
+          "severity": "HIGH",
+          "description": "Ignored onMovementUplink return value followed by authoritative position overwrite"
+        },
+        "AC-003c": {
+          "severity": "HIGH",
+          "description": "Client-decoded combat, resource, cooldown, crit, or position value flows to authoritative state without authoritative settlement or hard guard"
+        },
+        "AC-003-mitigated": {
+          "severity": "INFO",
+          "description": "Combat report wrapper restores authoritative HP/MP in try/finally"
+        }
+      }
+    }
+  },
+  "ac002": {
+    "target_path_segments": [
+      "/handler/",
+      "/admin/"
+    ],
+    "central_guard_methods": [
+      "GatewayHandler.handlePacket",
+      "GatewayHandler.onPacket",
+      "GameHandler.onPacket",
+      "GameHandler.dispatchTarget",
+      "AdminControlPlane.dispatch"
+    ],
+    "allowlisted_classes": [
+      "WorldStatusHandler",
+      "StageHandler",
+      "AdminAuth",
+      "SqliteWriteBatchEngine",
+      "ServerTuning"
+    ],
+    "allowlisted_methods": [
+      "onConnect",
+      "onDisconnect",
+      "onRawData",
+      "stage",
+      "megaphoneVerifier",
+      "buildRoutes",
+      "clearHitDropAudit",
+      "setCombatReportListener",
+      "getCombatReportListener",
+      "clearCombatReportListener"
+    ],
+    "session_guard_tokens": [
+      "dispatchTarget(",
+      "isActiveAccountOwner(",
+      "claimSwitch(",
+      "OP_LOGON"
+    ],
+    "http_guard_tokens": [
+      "auth.validate(",
+      "AdminAuth.Role",
+      "CONTENT.containsKey(",
+      "/api/login"
+    ],
+    "prechar_allowlist_methods": [
+      "isPreCharacterAllowed",
+      "isAllowedDuringLoading"
+    ],
+    "admin_audit_classes": [
+      "AdminControlPlane",
+      "LiveGmOperator",
+      "ConsoleData"
+    ],
+    "admin_audit_markers": [
+      "appendAudit(",
+      "recordConsoleEvent(",
+      "recordSecurityDenial(",
+      "recordDeniedGmAttempt(",
+      "data.record("
+    ],
+    "cli_or_test_path_markers": [
+      "/cli/",
+      "Main.java",
+      "Test.java",
+      "Tests.java",
+      "Lab.java"
+    ]
+  },
+  "ac003": {
+    "taint_sources": [
+      "PacketReader",
+      ".u32(",
+      ".u64(",
+      "CombatReportValues.readF32(",
+      "SocialBody.number(",
+      "SocialBody.bit(",
+      "SocialBody.positive(",
+      "P12WireDecoders.readIntAt(",
+      "StageCombatWire.readU32(",
+      "StageCombatState.readU32Static("
+    ],
+    "state_sinks": [
+      "scenePosition(",
+      "lastPosition",
+      "combatPlayerHp(",
+      "combatPlayerMp(",
+      "damageTarget(",
+      "recordVerifiedPositionSync(",
+      "setCooldown(",
+      "cooldownMs",
+      "critRate",
+      "critDamage"
+    ],
+    "authoritative_guards": [
+      "DamageFormulaEngine.roll(",
+      "damageEngine.roll(",
+      "HitFeedbackValidator.claim",
+      "StagePracticeControl",
+      "TownCombatPowerSync"
+    ],
+    "hard_guard_calls": [
+      "FairPlayReportBridge.isWithinBounds(",
+      "CombatReportValues.isFiniteVec3(",
+      "VillagePositionStream.decode"
+    ],
+    "s2c_exempt_class_suffixes": [
+      "S2cCodec"
+    ],
+    "s2c_exempt_classes": [
+      "ConsumableResourceSync",
+      "StageActorObservation",
+      "ConditionalMovementMessages",
+      "P12ConditionalS2cCodec"
+    ],
+    "s2c_exempt_method_names": [
+      "afterPacket"
+    ],
+    "s2c_exempt_method_prefixes": [
+      "note"
+    ],
+    "s2c_exempt_method_suffixes": [
+      "Frame"
+    ],
+    "safe_combat_methods": [
+      "applyProjectileContact",
+      "handleChangeVillageDps",
+      "SkillCast.read"
+    ]
+  },
+  "baseline_exemptions": []
+}

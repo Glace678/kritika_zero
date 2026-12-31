@@ -152,6 +152,43 @@ public final class WaterPhysicsBoundaryRegressionTest {
     check(Double.isFinite(zeroDepthEnergy) && zeroDepthEnergy >= 0.0, "energy zero depth valid");
   }
 
+  private static void fluidEffectAndAttenuateValidation() {
+    Vec plunge = new Vec(0.0, -4.0, 0.0);
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(plunge, Double.NaN), "fluid input", "effect NaN depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(plunge, Double.POSITIVE_INFINITY),
+        "fluid input",
+        "effect +Infinity depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(plunge, Double.NEGATIVE_INFINITY),
+        "fluid input",
+        "effect -Infinity depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(plunge, -1.0), "fluid input", "effect negative depth");
+    expectIllegalArgument(
+        () -> FluidDragModel.effect(null, 0.5), "fluid input", "effect null velocity");
+    expectIllegalArgument(
+        () -> FluidDragModel.attenuate(null, 0.5, 1.0, 0.1),
+        "fluid input",
+        "attenuate null velocity");
+
+    check(
+        "water_impact_heavy".equals(FluidDragModel.effect(plunge, 0.0)),
+        "effect plunge at zero depth stays heavy impact");
+    check(
+        "water_impact_heavy".equals(FluidDragModel.effect(plunge, 0.5)),
+        "effect plunge in water stays heavy impact");
+    check(
+        "water_step_walk".equals(FluidDragModel.effect(new Vec(1.0, 0.0, 0.0), 0.5)),
+        "effect slow wading stays walk");
+    check(
+        "water_step_sprint".equals(FluidDragModel.effect(new Vec(4.0, 0.0, 0.0), 0.5)),
+        "effect fast wading stays sprint");
+    Vec damped = FluidDragModel.attenuate(new Vec(4.0, -2.0, 0.0), 0.5, 1.0, 0.1);
+    check(damped.x() > 0.0 && damped.x() < 4.0, "attenuate valid velocity damps horizontal speed");
+  }
+
   private static void zoneDepthValidation() {
     expectIllegalArgument(
         () -> rectZone("bad", -5.0), "invalid navigation zone", "zone rejects negative depth");
@@ -290,11 +327,13 @@ public final class WaterPhysicsBoundaryRegressionTest {
     monotonicTimestampWraparound();
     extremeDisplacementAtOneNanosecond();
     fluidEnergyValidation();
+    fluidEffectAndAttenuateValidation();
     zoneDepthValidation();
     deepJsonNestingValidation();
     degenerateGridSpacingValidation();
     multiWindowThrashingProtected();
     singleActorEdgeReentryThrottled();
+    verticalDropDoesNotEvictOrBlockSubsequentWade();
     System.out.println("WaterPhysicsBoundaryRegressionTest PASS assertions=" + assertions);
   }
 
@@ -394,6 +433,55 @@ public final class WaterPhysicsBoundaryRegressionTest {
           check(
               service.drainContacts().size() == 1,
               "forget clears per-actor fluid contact cooldown");
+        });
+  }
+
+  private static void verticalDropDoesNotEvictOrBlockSubsequentWade() {
+    withFluidEnabled(
+        () -> {
+          var zones = new ArrayList<Zone>();
+          for (int w = 0; w < 5; w++) {
+            zones.add(unitTile("vdrop", w * 64, 0, 0.5));
+          }
+          var service = new WaterZoneInteractionService(zones, true, event -> {});
+          long now = 3_000_000_000L;
+          for (int actor = 0; actor < 4; actor++) {
+            double baseX = actor * 64.0;
+            service.update(actor + 1, "vdrop", new Vec(baseX - 0.5, 1.0, 0.5), now);
+            now += 20_000_000L;
+            service.update(actor + 1, "vdrop", new Vec(baseX + 0.5, 1.0, 0.5), now);
+            now += 20_000_000L;
+          }
+          service.drainContacts();
+          now += 300_000_000L;
+
+          double fifthX = 4 * 64.0 + 0.5;
+          service.update(5, "vdrop", new Vec(fifthX, 1.8, 0.5), now);
+          for (int i = 0; i < 3; i++) {
+            now += 400_000_000L;
+            service.update(5, "vdrop", new Vec(fifthX, 1.8, 0.5), now);
+            now += 20_000_000L;
+            service.update(5, "vdrop", new Vec(fifthX, 1.0, 0.5), now);
+          }
+          var afterDrop = service.fluidStats().orElseThrow();
+          check(afterDrop.evictions() == 0, "vertical drop on 5th window must not evict");
+          check(afterDrop.residentPatches() == 4, "all four original patches remain resident");
+          check(service.drainContacts().isEmpty(), "vertical drop produces no fluid contact");
+
+          now += 20_000_000L;
+          service.update(5, "vdrop", new Vec(fifthX - 1.0, 1.0, 0.5), now);
+          now += 20_000_000L;
+          service.update(5, "vdrop", new Vec(fifthX, 1.0, 0.5), now);
+          var afterHoriz = service.fluidStats().orElseThrow();
+          check(service.drainContacts().size() == 1, "subsequent horizontal wade produces impulse");
+          check(afterHoriz.evictions() == 1, "horizontal wade admits 5th window after residency");
+          check(afterHoriz.residentPatches() == 4, "resident capacity stays bounded at 4");
+
+          now += 20_000_000L;
+          service.update(5, "vdrop", new Vec(fifthX - 1.0, 1.0, 0.5), now);
+          now += 20_000_000L;
+          service.update(5, "vdrop", new Vec(fifthX, 1.0, 0.5), now);
+          check(service.drainContacts().isEmpty(), "horizontal wade records actor cooldown");
         });
   }
 }

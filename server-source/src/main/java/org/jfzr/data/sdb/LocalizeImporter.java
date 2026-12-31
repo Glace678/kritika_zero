@@ -14,11 +14,12 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.Locale;
-import org.jfzr.data.dao.TransactionRollback;
+import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,7 +35,7 @@ public final class LocalizeImporter {
   private final Database db;
 
   public LocalizeImporter(Database inputDb) {
-    this.db = inputDb;
+    this.db = Objects.requireNonNull(inputDb, "database must not be null");
   }
 
   public Report localizeAll() {
@@ -70,8 +71,8 @@ public final class LocalizeImporter {
     var names = new ArrayList<String>();
     String sql =
         "SELECT name FROM sqlite_master WHERE type='table'"
-            + " AND name NOT LIKE 'sqlite_%'"
-            + " AND name NOT LIKE 'sdb_%'"
+            + " AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+            + " AND name NOT LIKE 'sdb\\_%' ESCAPE '\\'"
             + " AND name <> 'locale_text'"
             + " ORDER BY name";
     try (var statement = connection.createStatement(); var tables = statement.executeQuery(sql)) {
@@ -85,16 +86,10 @@ public final class LocalizeImporter {
   private record TableResult(int columns, long rows) {}
 
   private TableResult localizeAndCommit(String table, Map<String, String> translations) {
-    try (var connection = db.open()) {
-      connection.setAutoCommit(false);
-      try {
-        var result = localizeTable(connection, table, translations);
-        connection.commit();
-        return result;
-      } catch (SQLException | RuntimeException failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+    try (var connection = db.open(); var tx = new WriteTxn(connection)) {
+      var result = localizeTable(connection, table, translations);
+      tx.commit();
+      return result;
     } catch (SQLException failure) {
       throw new IllegalStateException("Localization transaction failed for table " + table, failure);
     }
@@ -195,9 +190,7 @@ public final class LocalizeImporter {
                     + fillPipedKey
                     + " = ? WHERE "
                     + inputFillPipedKey
-                    + " = ? AND "
-                    + fillPipedKey
-                    + " IS NULL");
+                    + " = ?");
         Statement currentStatement = connection.createStatement();
         ResultSet currentRows =
             currentStatement.executeQuery(
@@ -239,19 +232,22 @@ public final class LocalizeImporter {
       if (!hasTable(connection, "character_status_def")) {
         return 0;
       }
-      connection.setAutoCommit(false);
-      try {
-        int number = updateStatusDefsDirect(connection);
-        number += this.localizeStatusDefsSnake(connection, translations);
-        connection.commit();
-        if (number > 0) {
-          log.info("  character_status_def.cn_name : {} \u884c", number);
-        }
-        return number;
-      } catch (SQLException | RuntimeException failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
+      var statusColumns = SdbRelationSql.columnsOf(connection, "character_status_def");
+      if (!SdbRelationSql.hasColumn(statusColumns, "status_key")
+          || !SdbRelationSql.hasColumn(statusColumns, "cn_name")) {
+        log.warn("跳过 character_status_def 本地化：缺少 status_key 或 cn_name 列");
+        return 0;
       }
+      int number;
+      try (var tx = new WriteTxn(connection)) {
+        number = updateStatusDefsDirect(connection);
+        number += this.localizeStatusDefsSnake(connection, translations);
+        tx.commit();
+      }
+      if (number > 0) {
+        log.info("  character_status_def.cn_name : {} \u884c", number);
+      }
+      return number;
     } catch (SQLException failure) {
       throw new IllegalStateException(
           "Localization transaction failed for table character_status_def", failure);
@@ -273,6 +269,7 @@ public final class LocalizeImporter {
         "UPDATE character_status_def SET cn_name = "
             + "(SELECT zh FROM locale_text WHERE key = 'UiAs.Enum.StatusType.StatusType.' || status_key) "
             + "WHERE (cn_name IS NULL OR cn_name = '') "
+            + "AND status_key IS NOT NULL AND status_key <> '' "
             + "AND EXISTS (SELECT 1 FROM locale_text WHERE key = 'UiAs.Enum.StatusType.StatusType.' || status_key)";
     try (Statement statement = connection.createStatement()) {
       return statement.executeUpdate(sql);
@@ -282,7 +279,10 @@ public final class LocalizeImporter {
   private int localizeStatusDefsSnake(Connection connection, Map<String, String> translations)
       throws SQLException {
     var keys = new ArrayList<String>();
-    String missing = "SELECT status_key FROM character_status_def WHERE cn_name IS NULL OR cn_name = ''";
+    String missing =
+        "SELECT status_key FROM character_status_def "
+            + "WHERE (cn_name IS NULL OR cn_name = '') "
+            + "AND status_key IS NOT NULL AND status_key <> ''";
     try (var query = connection.createStatement(); var rows = query.executeQuery(missing)) {
       while (rows.next()) {
         keys.add(rows.getString(1));
@@ -292,7 +292,11 @@ public final class LocalizeImporter {
     String sql = "UPDATE character_status_def SET cn_name = ? WHERE status_key = ?";
     try (var update = connection.prepareStatement(sql)) {
       for (String key : keys) {
-        String translated = translations.get("UiAs.Enum.StatusType.StatusType." + toSnake(key));
+        String snakeKey = toSnake(key);
+        if (snakeKey.isEmpty()) {
+          continue;
+        }
+        String translated = translations.get("UiAs.Enum.StatusType.StatusType." + snakeKey);
         if (translated == null) {
           continue;
         }
@@ -309,6 +313,9 @@ public final class LocalizeImporter {
   }
 
   private static String toSnake(String toSnakeKey) {
+    if (toSnakeKey == null || toSnakeKey.isBlank()) {
+      return "";
+    }
     StringBuilder textBuilder = new StringBuilder(toSnakeKey.length() + 4);
 
     for (int index = 0; index < toSnakeKey.length(); index++) {

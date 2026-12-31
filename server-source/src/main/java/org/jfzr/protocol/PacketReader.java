@@ -95,8 +95,25 @@ public final class PacketReader {
       throw new IllegalArgumentException(
           "lenPrefixedUtf8 requires 2-byte length prefix (remaining=" + this.remaining() + ")");
     }
-    int utf8Length = this.u16();
-    return new String(this.bytes(utf8Length), StandardCharsets.UTF_8);
+    int utf8Length = (this.data[this.pos] & 0xFF) | ((this.data[this.pos + 1] & 0xFF) << 8);
+    if (utf8Length > this.remaining() - 2) {
+      throw new IllegalArgumentException(
+          "lenPrefixedUtf8 length out of bounds: "
+              + utf8Length
+              + " (remaining="
+              + (this.remaining() - 2)
+              + ")");
+    }
+    int payloadStart = this.pos + 2;
+    for (int i = 0; i < utf8Length; i++) {
+      if (this.data[payloadStart + i] == 0) {
+        throw new IllegalArgumentException(
+            "lenPrefixedUtf8 payload contains embedded NUL at offset " + i);
+      }
+    }
+    String text = new String(this.data, payloadStart, utf8Length, StandardCharsets.UTF_8);
+    this.pos = payloadStart + utf8Length;
+    return text;
   }
 
   public byte[] rest() {

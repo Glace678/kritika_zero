@@ -19,6 +19,7 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TradeJournal;
 import org.jfzr.util.SlotKey;
+import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12StockSaveBridge.Outcome;
@@ -58,7 +59,7 @@ final class StockTradeSettlement {
             }
             var journal = new TradeJournal(connection, beforeCommit, afterCommit, quantities);
             applyBilateralWalletSwap(connection, partyA, partyB, beforeCommit, journal);
-            applyBilateralInventorySwap(connection, partyA, partyB, beforeCommit, journal);
+            applyBilateralInventorySwap(connection, partyA, partyB, beforeCommit, quantities, journal);
             writeCommittedEscrowRow(connection, afterCommit, itemsACsvAfter, itemsBCsvAfter);
             return Outcome.COMMITTED;
           });
@@ -112,11 +113,13 @@ final class StockTradeSettlement {
       int partyA,
       int partyB,
       P12SocialService.TradeEscrowState beforeCommit,
+      Map<Long, Integer> quantities,
       TradeJournal journal)
       throws SQLException {
     Set<Long> itemsA = beforeCommit.itemsA();
     Set<Long> itemsB = beforeCommit.itemsB();
     if (itemsA.isEmpty() && itemsB.isEmpty()) {
+      verifyLockedSnapshotHash(connection, beforeCommit, quantities);
       return;
     }
     if (!TradeModels.tableExists(connection, "character_inventory")) {
@@ -125,6 +128,7 @@ final class StockTradeSettlement {
     boolean hasTab = StockLedgerRows.hasColumn(connection, "character_inventory", "tab");
     InventorySnapshot beforeA = inventorySnapshot(connection, partyA, itemsA, hasTab);
     InventorySnapshot beforeB = inventorySnapshot(connection, partyB, itemsB, hasTab);
+    verifyLockedSnapshotHash(connection, beforeCommit, quantities);
     List<OwnedRow> outA = beforeA.offered();
     List<OwnedRow> outB = beforeB.offered();
     Map<Integer, Integer> slotsForA = planRecipientSlots(connection, partyB, outB, outA, hasTab);
@@ -138,6 +142,21 @@ final class StockTradeSettlement {
     if (!P12EconomyService.verifyUidConservation(
         beforeA.uids(), beforeB.uids(), afterUidsA, afterUidsB)) {
       throw new BusinessRejectionException("Stock inventory UID conservation violated");
+    }
+  }
+
+  private static void verifyLockedSnapshotHash(
+      Connection connection,
+      P12SocialService.TradeEscrowState beforeCommit,
+      Map<Long, Integer> quantities)
+      throws SQLException {
+    String expectedHash = TradeEscrowBook.LOCKED_SNAPSHOT_HASH.get(beforeCommit.tradeId());
+    if (expectedHash == null) {
+      return;
+    }
+    String actualHash = TradeEscrowBook.computeSnapshotHash(connection, beforeCommit, quantities);
+    if (!TradeEscrowBook.constantTimeEquals(expectedHash, actualHash)) {
+      throw new BusinessRejectionException("Trade snapshot hash mismatch");
     }
   }
 
@@ -243,6 +262,7 @@ final class StockTradeSettlement {
       vacatedIds.add(out.rowId());
     }
     Map<Integer, Set<Integer>> usedByTab = new HashMap<>();
+    Map<Integer, Integer> capacityByTab = new HashMap<>();
     Map<Integer, Integer> assignments = new HashMap<>(incoming.size() * 2);
     for (int index = 0; index < incoming.size(); index++) {
       int tabKey = hasTab ? incoming.get(index).tab() : 0;
@@ -252,8 +272,13 @@ final class StockTradeSettlement {
             StockInventoryTransactions.loadUsedSlots(
                 connection, recipientId, tabKey, hasTab, vacatedIds);
         usedByTab.put(tabKey, used);
+        int tabCapacity =
+            hasTab
+                ? StockInventoryTransactions.resolveTabCapacityInTx(connection, recipientId, tabKey)
+                : InventoryDao.SLOT_COUNT;
+        capacityByTab.put(tabKey, tabCapacity);
       }
-      int freeSlot = StockInventoryTransactions.nextUnusedSlot(used);
+      int freeSlot = StockInventoryTransactions.nextUnusedSlot(used, capacityByTab.get(tabKey));
       if (freeSlot < 0) {
         throw new BusinessRejectionException("Recipient inventory full: " + recipientId);
       }
