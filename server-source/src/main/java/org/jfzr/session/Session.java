@@ -44,6 +44,9 @@ public final class Session {
   private volatile boolean loginBatchSent;
   private volatile boolean secondPasswordAuthenticated;
   private volatile boolean revoked;
+  private final Object ownershipLock = new Object();
+  private SessionManager ownedManager;
+  private String ownedAccountKey;
   private final AtomicBoolean sharedStateCleaned = new AtomicBoolean(false);
   private final Object detachLock = new Object();
   private final AtomicBoolean characterDetachClaimed = new AtomicBoolean(true);
@@ -306,14 +309,25 @@ public final class Session {
 
   public void account(String accountName) {
     String next = accountName == null ? "" : accountName;
-    if (!this.account.equals(next)) {
-      discardAccountMana();
-      this.secondPasswordAuthenticated = false;
-      if (!this.account.isEmpty() || next.isEmpty()) {
-        this.accountId = -1L;
+    SessionManager managerToRelease = null;
+    String keyToRelease = null;
+    synchronized (this.ownershipLock) {
+      if (!this.account.equals(next)) {
+        discardAccountMana();
+        this.secondPasswordAuthenticated = false;
+        if (!this.account.isEmpty() || next.isEmpty()) {
+          this.accountId = -1L;
+        }
+        managerToRelease = this.ownedManager;
+        keyToRelease = this.ownedAccountKey;
+        this.ownedManager = null;
+        this.ownedAccountKey = null;
       }
+      this.account = next;
     }
-    this.account = next;
+    if (managerToRelease != null && keyToRelease != null) {
+      managerToRelease.releaseAccountOwnershipKey(keyToRelease, this);
+    }
   }
 
   /** Called only after findByLoginAndName confirmed an owned character. */
@@ -440,12 +454,60 @@ public final class Session {
   }
 
   public void revoke() {
-    this.revoked = true;
-    this.secondPasswordAuthenticated = false;
+    SessionManager managerToRelease;
+    String keyToRelease;
+    synchronized (this.ownershipLock) {
+      this.revoked = true;
+      this.secondPasswordAuthenticated = false;
+      managerToRelease = this.ownedManager;
+      keyToRelease = this.ownedAccountKey;
+      this.ownedManager = null;
+      this.ownedAccountKey = null;
+    }
+    if (managerToRelease != null && keyToRelease != null) {
+      managerToRelease.releaseAccountOwnershipKey(keyToRelease, this);
+    }
   }
 
   public boolean isRevoked() {
     return this.revoked;
+  }
+
+  record OwnershipBinding(SessionManager manager, String accountKey) {}
+
+  Object ownershipLock() {
+    return this.ownershipLock;
+  }
+
+  OwnershipBinding bindOwnership(SessionManager manager, String normalizedKey) {
+    OwnershipBinding previous =
+        this.ownedManager != null && this.ownedAccountKey != null
+            ? new OwnershipBinding(this.ownedManager, this.ownedAccountKey)
+            : null;
+    this.ownedManager = manager;
+    this.ownedAccountKey = normalizedKey;
+    return previous;
+  }
+
+  void clearOwnership(SessionManager manager, String normalizedKey) {
+    synchronized (this.ownershipLock) {
+      if (this.ownedManager == manager && normalizedKey.equals(this.ownedAccountKey)) {
+        this.ownedManager = null;
+        this.ownedAccountKey = null;
+      }
+    }
+  }
+
+  String detachOwnedKey(SessionManager manager) {
+    synchronized (this.ownershipLock) {
+      if (this.ownedManager != manager) {
+        return null;
+      }
+      String key = this.ownedAccountKey;
+      this.ownedManager = null;
+      this.ownedAccountKey = null;
+      return key;
+    }
   }
 
   public boolean tryMarkSharedStateCleaned() {
