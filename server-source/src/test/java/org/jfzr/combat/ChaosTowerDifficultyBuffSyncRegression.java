@@ -24,6 +24,7 @@ import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.StageLifecycleNativeCodec;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -64,8 +65,10 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
       testPlanFilesDifficultyCatalog(work, resDir);
       testDifficultySelectionAndUnlockProgression(ctx, dao, resDir, charId);
       testCreateConsumesPersistedDifficulty(ctx.database(), dao, resDir, charId);
+      testSessionBindDifficultyClampingAndStartPacket(ctx, dao, resDir);
       testAtomicTowerBuffClaim(resDir);
       testSyncChaosTowerWirePayloads(ctx, resDir, charId);
+      testFinalFloorClearEmitsSingleSyncClear(ctx, resDir, charId);
 
       System.out.println("CHAOS_TOWER_DIFFICULTY_BUFF_SYNC_REGRESSION OK");
     } finally {
@@ -185,6 +188,124 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
     // Legacy 4-arg create remains compatible
     ChaosTower legacy = ChaosTower.create(db, resDir, 2, new Random(104));
     check(legacy.difficulty() == 2, "legacy 4-arg create must preserve explicit tier 2");
+  }
+
+  private static void testSessionBindDifficultyClampingAndStartPacket(
+      GameContext ctx, P12WaveStateDao dao, Path resDir) throws Exception {
+    var role = ctx.characters().create("tower_user", 1, "TowerBindTester", 1, 60, null, null);
+    int bindCharId = (int) role.id();
+    dao.upsertProgressionState(bindCharId, "chaos_tower_max_difficulty", "3", 3);
+    dao.upsertProgressionState(bindCharId, "chaos_tower_difficulty", "3", 3);
+
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("tower-bind", channel, Stage.GAME);
+      session.characterId(bindCharId);
+      session.playerSerial(3001);
+      session.currentStage(ChaosTower.ID);
+      session.dungeonDifficulty(1);
+
+      // 1) 4-arg create (characterId=0) resolves persisted tier 3 during configureEntryTower
+      ChaosTower fromPrebuilder = ChaosTower.create(ctx.database(), resDir, 1, new Random(201));
+      check(fromPrebuilder.difficulty() == 1, "4-arg create initially holds requested tier 1");
+      session.stageRoom().combat().configureEntryTower(session, fromPrebuilder);
+      check(
+          fromPrebuilder.difficulty() == 3,
+          "configureEntryTower must bind persisted chaos_tower_difficulty=3");
+      check(
+          Math.abs(fromPrebuilder.rule().attack() - 3.0) < 1e-6,
+          "bound tower must switch to tier 3 floor rules");
+      check(
+          session.dungeonDifficulty() == 3,
+          "configureEntryTower must write resolved difficulty back to session");
+
+      // 2) StartStage (36249) uses tower difficulty even if session.dungeonDifficulty() is stale
+      session.dungeonDifficulty(1);
+      Packet startPkt = fromPrebuilder.start(session, null);
+      NativeWireCodec.Decoded startDecoded =
+          StageLifecycleNativeCodec.decode(36249, startPkt.body());
+      check(
+          asLong(startDecoded.values(), "Difficulty") == 3L,
+          "ChaosTower.start must emit resolved tower difficulty=3 instead of stale session tier");
+
+      // 3) Requested difficulty exceeding chaos_tower_max_difficulty is clamped to unlocked cap
+      dao.upsertProgressionState(bindCharId, "chaos_tower_max_difficulty", "2", 2);
+      dao.upsertProgressionState(bindCharId, "chaos_tower_difficulty", "2", 2);
+      ChaosTower overRequested = ChaosTower.create(ctx.database(), resDir, 3, new Random(202));
+      session.stageRoom().combat().configureEntryTower(session, overRequested);
+      check(
+          overRequested.difficulty() == 2,
+          "requested tier 3 must clamp to chaos_tower_max_difficulty=2 on bind");
+      check(
+          Math.abs(overRequested.rule().attack() - 2.0) < 1e-6,
+          "clamped tower must apply tier 2 floor rules");
+      check(session.dungeonDifficulty() == 2, "session difficulty must reflect clamped tier 2");
+
+      // 4) Persisted difficulty exceeding chaos_tower_max_difficulty is also clamped to unlocked cap
+      dao.upsertProgressionState(bindCharId, "chaos_tower_difficulty", "3", 3);
+      ChaosTower overPersisted = ChaosTower.create(ctx.database(), resDir, 1, new Random(203));
+      session.stageRoom().combat().configureEntryTower(session, overPersisted);
+      check(
+          overPersisted.difficulty() == 2,
+          "persisted tier 3 must clamp to chaos_tower_max_difficulty=2");
+      ChaosTower directOverPersisted =
+          ChaosTower.create(ctx.database(), resDir, bindCharId, 1, new Random(204));
+      check(
+          directOverPersisted.difficulty() == 2,
+          "5-arg create must also clamp persisted tier 3 to max unlocked tier 2");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void testFinalFloorClearEmitsSingleSyncClear(
+      GameContext ctx, Path resDir, int charId) throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      Session session = new Session("tower-final-clear", channel, Stage.GAME);
+      session.characterId(charId);
+      session.playerSerial(4001);
+      session.currentStage(ChaosTower.ID);
+      session.dungeonDifficulty(2);
+      session.dungeonRunId("final-clear-run-1");
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 8_000L);
+
+      ChaosTower tower = ChaosTower.create(ctx.database(), resDir, charId, 2, new Random(301));
+      var combat = session.stageRoom().combat();
+      combat.configureEntryTower(session, tower);
+      advanceToLastFloor(tower);
+
+      combat.enterSectorAfterGate(session, tower.source().sector());
+      for (Packet spawn : tower.spawn(session, false)) {
+        combat.noteFrame(session, 0, spawn.opcode(), spawn.body());
+      }
+      combat.markDestroyed(combat.aliveSerials());
+
+      // Full final-floor flow: checkTowerClear (via sendSectorClearProbe) -> prepareSettlement
+      check(combat.sendSectorClearProbe(session, "final-floor-clear"), "floor 20 must clear");
+      tower.prepareSettlement(ctx, session);
+
+      List<WireFrame> clearFrames = drainSyncFrames(channel);
+      check(
+          clearFrames.size() == 1,
+          "final floor clear + prepareSettlement must emit strictly 1 SYNC_CLEAR, got "
+              + clearFrames.size());
+      NativeWireCodec.Decoded decoded =
+          NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, clearFrames.get(0).body());
+      check(asLong(decoded.values(), "ChangeType") == ChaosTower.SYNC_CLEAR, "ChangeType=CLEAR");
+      Map<String, Object> info = asMap(decoded.values(), "Info");
+      check(asLong(info, "Floor") == 20L, "final clear sync must report Floor=20");
+      check(asLong(info, "BossHp") == 0L, "final clear sync must report BossHp=0");
+
+      // Replaying syncSnapshot(SYNC_CLEAR) or prepareSettlement on same floor must not emit again
+      tower.syncSnapshot(session, ChaosTower.SYNC_CLEAR);
+      tower.prepareSettlement(ctx, session);
+      check(
+          drainSyncFrames(channel).isEmpty(),
+          "duplicate SYNC_CLEAR on same floor must be suppressed");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
   }
 
   private static void testAtomicTowerBuffClaim(Path resDir) {

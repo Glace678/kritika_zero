@@ -100,21 +100,31 @@ public final class ChaosTowerPlanFiles {
   }
 
   static int loadSelectedDifficulty(Database db, int characterId) {
-    if (db == null || characterId <= 0) {
+    return loadProgressionLevel(db, characterId, "chaos_tower_difficulty");
+  }
+
+  static int loadMaxUnlockedDifficulty(Database db, int characterId) {
+    return loadProgressionLevel(db, characterId, "chaos_tower_max_difficulty");
+  }
+
+  private static int loadProgressionLevel(Database db, int characterId, String stateKey) {
+    if (db == null || characterId <= 0 || stateKey == null || stateKey.isBlank()) {
       return 0;
     }
     String sql =
         "SELECT level_value FROM p12_progression_state "
-            + "WHERE character_id = ? AND state_key = 'chaos_tower_difficulty' LIMIT 1";
+            + "WHERE character_id = ? AND state_key = ? LIMIT 1";
     try (Connection conn = db.open();
         PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
+      ps.setString(2, stateKey);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
       }
     } catch (SQLException failure) {
       log.warn(
-          "[chaos-tower] Could not read persisted chaos_tower_difficulty for character {}: {}",
+          "[chaos-tower] Could not read persisted {} for character {}: {}",
+          stateKey,
           characterId,
           failure.getMessage());
       return 0;
