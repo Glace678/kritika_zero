@@ -123,7 +123,9 @@
 64546	12888	5	EventSystem	UsePuzzleItem	UsePuzzleItemResult	reply	0x0158E9F0	0x01b1d130	Result|i32|0|0;BoardNumber|u32|0|0;SelectedPieceNumber|u32|0|0;RewardItemId|wstring|0|0;RewardItemCount|u32|0|0
 3660	31748	3	FriendSystem	AddFriend	AddFriend	reply	0x02095FD0	0x01b9c510	Result|i32|0|0;TargetPlayerId|wstring|0|0;RequesterPlayerId|wstring|0|0;FriendApply|struct_hdr|38673|17668;OidFriend_Apply|i64|0|0;OidAccount|i64|0|0;OidPlayer|i64|0|0;CharacterName|wstring|0|0;ClassName|wstring|0|0;Level|u32|0|0;IsOvercome|bool|0|0;DeletedDateTime|date_time|42008|30425;BlockExpiration|date_time|38047|30425
 4496	19208	3	FriendSystem	DeleteMentorInfo	DeleteMentorInfo	reply	0x02095A80	0x01b87970	Result|i32|0|0;OidApply|i64|0|0;OidRegist|i64|0|0
+6147	21743	3	FriendSystem	RequestFriendApplyInfos	RequestFriendApplyInfos	reply	0x020971E0	0x01b9be50	Result|i32|0|0;SentRequests|array|59230|14652;ReceivedRequests|array|20711|14652
 6774	5666	3	FriendSystem	BreakMentor	BreakMentor	reply	0x02096330	0x01b86c80	Result|i32|0|0;RequestType|i32|0|0;PenaltyExpireTime|date_time|58073|30425
+9255	23943	3	FriendSystem	RequestBlockingList	RequestBlockingList	reply	0x02097240	0x01b9c180	Result|i32|0|0;BlockingLists|array|34785|14652
 10873	21369	3	FriendSystem	RequestDeleteBlockingInfo	RequestDeleteBlockingInfo	reply	0x02095400	0x01b84910	Result|i32|0|0;CharacterName|wstring|0|0
 11597	29284	3	FriendSystem	MentorBoardPosting	MentorBoardPosting	reply	0x02096810	0x01ba0440	Result|i32|0|0;BlockReason|wstring|0|0;BlockExpiration|date_time|38047|30425
 20404	2148	3	FriendSystem	ReceivePresentBestFriend	ReceivePresentBestFriend	reply	0x02095810	0x01b864c0	Result|i32|0|0;TargetAccountId|wstring|0|0
@@ -136,6 +138,7 @@
 39916	28296	3	FriendSystem	RequestBestFriendStackEventInfo	RequestBestFriendStackEventInfoResult	reply	0x02097340	0x01b9e570	Result|i32|0|0;BestFriendStackCount|u32|0|0;RewardStackList|array|17465|14652
 41662	50086	3	FriendSystem	GetMentorRegistList	GetMentorRegistList	reply	0x020973E0	0x01ba36c0	Result|i32|0|0;RegistLists|array|61792|14652;Page|u16|0|0;PageSize|u16|0|0;TotalPageCount|u32|0|0
 42626	6416	3	FriendSystem	ResponseAddBestFriend	ResponseAddBestFriend	reply	0x02095670	0x01b8dfa0	Result|i32|0|0;AcceptType|i32|0|0;TargetAccountId|wstring|0|0;TargetOidAccount|i64|0|0;RequesterAccountId|wstring|0|0;RequesterOidAccount|i64|0|0
+42678	2038	3	FriendSystem	RequestFriendInfos	RequestFriendInfos	reply	0x02097140	0x01b9b7d0	Result|i32|0|0;Friends|array|7383|14652;MyRankInfo|struct_hdr|61449|30264;RankValue1|i64|0|0;RankValue2|i64|0|0;LastUpdateDate|date_time|25232|30425
 42966	62174	3	FriendSystem	BreakMentorAgreeRequest	BreakMentorAgreeRequest	reply	0x02095960	0x01b872c0	Result|i32|0|0
 45762	24248	3	FriendSystem	GetMentorApplyList	GetMentorApplyList	reply	0x02097460	0x01b9edf0	Result|i32|0|0;ApplyInfos|array|16407|14652;Page|u16|0|0;PageSize|u16|0|0;TotalPageCount|u32|0|0
 48899	46325	3	FriendSystem	ReplyMentorApply	ReplyMentorApply	reply	0x02095B50	0x01b87b40	Result|i32|0|0

@@ -25,7 +25,9 @@ import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
 import org.jfzr.feature.P12SocialService.SocialPacketPusher;
 import org.jfzr.feature.P12SocialService.SocialPresenceLookup;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -212,7 +214,8 @@ public final class FriendReadPushAndBestFriendRegression {
     check("Village_01".equals(respReply.get("CurrentStageID")), "ResponseAddFriend CurrentStageID mismatch");
     check(Boolean.TRUE.equals(respReply.get("IsParty")), "ResponseAddFriend IsParty expected true");
     check(((Number) respReply.get("PvpGradeNumber")).intValue() == 7, "PvpGradeNumber mismatch");
-    check(((Number) respReply.get("LastUpdateDate")).longValue() > 0L, "LastUpdateDate expected > 0");
+    check(((Number) respReply.get("LastUpdateDate")).longValue() > 19_000_000_000_000_000L,
+        "ResponseAddFriend LastUpdateDate must be Apple micros");
     check(((Number) respReply.get("RankValue1")).longValue() == 0L
         && ((Number) respReply.get("RankValue2")).longValue() == 0L, "RankValue expected 0");
     check(Boolean.FALSE.equals(respReply.get("IsOvercome")), "IsOvercome expected false");
@@ -248,38 +251,109 @@ public final class FriendReadPushAndBestFriendRegression {
     callRoute(bob1, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(2, ACCT_ALICE, "Alice"), true);
     callRoute(alice2, P12FriendMentorService.OP_UPDATE_BEST_MEMO, pair("Bob", "在线挚友"), true);
 
-    // 42678 RequestFriendInfos
+    // 42678 RequestFriendInfos -> 2038 (0x07F6) 真实线协议编码与 Apple 微秒校验
     pushed.clear();
     Map<String, Object> friendOut = new LinkedHashMap<>();
     P12FriendMentorService.handleFriendSystem(
         dao, 201, alice1, new Packet(P12FriendMentorService.OP_REQ_FRIEND_INFOS, EMPTY), friendOut);
     check(Integer.valueOf(0).equals(friendOut.get("Result")), "42678 Result expected 0");
-    List<Map<String, Object>> friends = (List<Map<String, Object>>) friendOut.get("Friends");
-    check(friends != null && friends.size() == 1
-        && "Snow".equals(friends.getFirst().get("CharacterName"))
-        && "老战友".equals(friends.getFirst().get("Memo"))
-        && Boolean.TRUE.equals(friends.getFirst().get("OnLine")),
-        "42678 Friends view mismatch: " + friends);
+    ContainerPayload friends = (ContainerPayload) friendOut.get("Friends");
+    check(
+        friends != null
+            && friends.elemType16() == FriendPushBridge.FRIEND_INFO_TYPE16
+            && friends.arrayItems().size() == 1,
+        "42678 Friends ContainerPayload mismatch");
+    Packet friendWire = P12BinaryWireCodec.encodeS2c(2038, friendOut);
+    PacketReader friendReader = new PacketReader(friendWire.body());
+    check(friendReader.u32() == 0L, "2038 Result expected 0");
+    check(friendReader.u16() == 7383 && friendReader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG,
+        "2038 Friends array header mismatch");
+    check(friendReader.u32() == 1L, "2038 Friends array count expected 1");
+    check(friendReader.u16() == P12BinaryWireCodec.itemTag16(0)
+        && friendReader.u16() == FriendPushBridge.FRIEND_INFO_TYPE16,
+        "2038 FriendInfo item header mismatch");
+    check(friendReader.u64() == 202L, "2038 FriendInfo OidPlayer expected 202");
+    check("Snow".equals(readWide(friendReader)), "2038 FriendInfo CharacterName expected Snow");
+    check("CH-02".equals(readWide(friendReader)), "2038 FriendInfo ChannelId expected CH-02");
+    check("艾尔特里亚2线".equals(readWide(friendReader)), "2038 FriendInfo ChannelName expected 艾尔特里亚2线");
+    check("Town_02".equals(readWide(friendReader)), "2038 FriendInfo CurrentStageID expected Town_02");
+    check("剑魔".equals(readWide(friendReader)), "2038 FriendInfo ClassName expected 剑魔");
+    check("老战友".equals(readWide(friendReader)), "2038 FriendInfo Memo expected 老战友");
+    check(friendReader.u32() == 48L, "2038 FriendInfo Level expected 48");
+    check(friendReader.u8() == 1, "2038 FriendInfo OnLine expected true");
+    check(friendReader.u8() == 0, "2038 FriendInfo IsParty expected false");
+    check(friendReader.u64() == 0L && friendReader.u64() == 0L, "2038 FriendInfo RankValues expected 0");
+    check(friendReader.u16() == 25232 && friendReader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+        "2038 FriendInfo LastUpdateDate header mismatch");
+    long friendLastUpdateMicros = friendReader.u64();
+    check(friendLastUpdateMicros > 19_000_000_000_000_000L,
+        "2038 FriendInfo LastUpdateDate must be Apple micros, got " + friendLastUpdateMicros);
+    check(friendReader.u32() == 3L, "2038 FriendInfo PvpGradeNumber expected 3");
+    check(friendReader.u64() == 0L, "2038 FriendInfo OidFriend_Present_Send expected 0");
+    check(friendReader.u16() == 26403 && friendReader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG,
+        "2038 FriendInfo PresentSendDateTime header mismatch");
+    check(friendReader.u64() == 0L, "2038 FriendInfo PresentSendDateTime expected 0");
+    check(friendReader.u64() == 0L && friendReader.u8() == 0,
+        "2038 FriendInfo tail mismatch");
+    check(friendReader.u16() == 61449 && friendReader.u16() == 30264,
+        "2038 MyRankInfo struct header mismatch");
+    check(friendReader.u64() == 0L && friendReader.u64() == 0L, "2038 MyRankInfo values expected 0");
+    check(friendReader.u16() == 25232 && friendReader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG
+        && friendReader.u64() == 0L && friendReader.remaining() == 0,
+        "2038 MyRankInfo tail mismatch");
 
-    // 6147 RequestFriendApplyInfos (Bob 收到 Casey 的申请)
+    // 6147 RequestFriendApplyInfos -> 21743 (0x54EF) (Bob 收到 Casey 的申请)
     Map<String, Object> applyOut = new LinkedHashMap<>();
     P12FriendMentorService.handleFriendSystem(
         dao, 202, bob1, new Packet(P12FriendMentorService.OP_REQ_FRIEND_APPLY_INFOS, EMPTY), applyOut);
-    List<Map<String, Object>> received = (List<Map<String, Object>>) applyOut.get("ReceivedRequests");
-    check(received != null && received.size() == 1
-        && "Rain".equals(received.getFirst().get("CharacterName"))
-        && "ROGUE".equals(received.getFirst().get("ClassName")),
-        "6147 ReceivedRequests mismatch: " + received);
+    ContainerPayload received = (ContainerPayload) applyOut.get("ReceivedRequests");
+    check(
+        received != null
+            && received.elemType16() == FriendPushBridge.FRIEND_APPLY_INFO_TYPE16
+            && received.arrayItems().size() == 1,
+        "6147 ReceivedRequests ContainerPayload mismatch");
+    Packet applyWire = P12BinaryWireCodec.encodeS2c(21743, applyOut);
+    PacketReader applyReader = new PacketReader(applyWire.body());
+    check(applyReader.u32() == 0L, "21743 Result expected 0");
+    check(applyReader.u16() == 59230 && applyReader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG
+        && applyReader.u32() == 0L, "21743 SentRequests expected empty");
+    check(applyReader.u16() == 20711 && applyReader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG
+        && applyReader.u32() == 1L, "21743 ReceivedRequests count expected 1");
+    check(applyReader.u16() == P12BinaryWireCodec.itemTag16(0)
+        && applyReader.u16() == FriendPushBridge.FRIEND_APPLY_INFO_TYPE16,
+        "21743 FriendApplyInfo header mismatch");
+    check(applyReader.u64() > 0L && applyReader.u64() == ACCT_CASEY && applyReader.u64() == 203L,
+        "21743 FriendApplyInfo ids mismatch");
+    check("Rain".equals(readWide(applyReader)) && "ROGUE".equals(readWide(applyReader))
+        && applyReader.u32() == 55L && applyReader.u8() == 0,
+        "21743 FriendApplyInfo fields mismatch");
+    check(applyReader.u16() == 42008 && applyReader.u16() == P12BinaryWireCodec.DATETIME_TYPE_TAG
+        && applyReader.u64() == 0L && applyReader.remaining() == 0,
+        "21743 FriendApplyInfo DeletedDateTime tail mismatch");
 
-    // 9255 RequestBlockingList (Alice 黑名单含 Rain)
+    // 9255 RequestBlockingList -> 23943 (0x5D87) (Alice 黑名单含 Rain)
     Map<String, Object> blockOut = new LinkedHashMap<>();
     P12FriendMentorService.handleFriendSystem(
         dao, 201, alice1, new Packet(P12FriendMentorService.OP_REQ_BLOCKING_LIST, EMPTY), blockOut);
-    List<Map<String, Object>> blocks = (List<Map<String, Object>>) blockOut.get("BlockingLists");
-    check(blocks != null && blocks.size() == 1
-        && "Rain".equals(blocks.getFirst().get("CharacterName"))
-        && "拉黑备注".equals(blocks.getFirst().get("Memo")),
-        "9255 BlockingLists mismatch: " + blocks);
+    ContainerPayload blocks = (ContainerPayload) blockOut.get("BlockingLists");
+    check(
+        blocks != null
+            && blocks.elemType16() == FriendPushBridge.BLOCKING_INFO_TYPE16
+            && blocks.arrayItems().size() == 1,
+        "9255 BlockingLists ContainerPayload mismatch");
+    Packet blockWire = P12BinaryWireCodec.encodeS2c(23943, blockOut);
+    PacketReader blockReader = new PacketReader(blockWire.body());
+    check(blockReader.u32() == 0L, "23943 Result expected 0");
+    check(blockReader.u16() == 34785 && blockReader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG
+        && blockReader.u32() == 1L, "23943 BlockingLists count expected 1");
+    check(blockReader.u16() == P12BinaryWireCodec.itemTag16(0)
+        && blockReader.u16() == FriendPushBridge.BLOCKING_INFO_TYPE16,
+        "23943 BlockingInfo header mismatch");
+    check(blockReader.u64() > 0L && blockReader.u64() == 203L, "23943 BlockingInfo ids mismatch");
+    check("Rain".equals(readWide(blockReader)) && "ROGUE".equals(readWide(blockReader))
+        && blockReader.u32() == 55L && "拉黑备注".equals(readWide(blockReader))
+        && blockReader.remaining() == 0,
+        "23943 BlockingInfo fields mismatch");
 
     // onCharacterOnline: 验证 40550 InitFriend, 21816 BestFriendList, 4532 ChangeFriendInfo, 65135 UpdateBestFriendOnLine
     pushed.clear();
@@ -347,6 +421,19 @@ public final class FriendReadPushAndBestFriendRegression {
         && "Delete".equals(delDec.get("ChangeType"))
         && Boolean.FALSE.equals(delDec.get("Value2")),
         "ChangeFriendInfo(Delete) mismatch: " + delDec);
+  }
+
+  private static String readWide(PacketReader reader) {
+    int count = reader.u16();
+    if (count == 0) {
+      return "";
+    }
+    byte[] raw = reader.bytes(count * 2);
+    int len = count;
+    if (len > 0 && raw[(len - 1) * 2] == 0 && raw[(len - 1) * 2 + 1] == 0) {
+      len--;
+    }
+    return new String(raw, 0, len * 2, java.nio.charset.StandardCharsets.UTF_16LE);
   }
 
   private void testMissingClassInfoFallback() throws Exception {
