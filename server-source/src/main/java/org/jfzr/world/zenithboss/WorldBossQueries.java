@@ -223,11 +223,6 @@ public final class WorldBossQueries {
     pushRefreshFrames(session, infoPkt, rewardPkt);
   }
 
-  public static void handleRefreshWorldBoss(
-      P12WaveStateDao dao, int characterId, Session session, Map<String, Object> overrides) {
-    WorldBossRankRoutes.handleRefreshWorldBoss(dao, characterId, session, overrides);
-  }
-
   public static boolean supportsRankSystemOpcode(int opcode) {
     return RANK_SYSTEM_OPCODES.contains(opcode);
   }
@@ -235,31 +230,19 @@ public final class WorldBossQueries {
   public static void handleRankSystemPacket(
       P12WaveStateDao dao, int characterId, Session session,
       Packet packet, Map<String, Object> overrides) {
-    WorldBossRankRoutes.handleRankSystemPacket(dao, characterId, session, packet, overrides);
+    WorldBossCatalog catalog =
+        packet != null && packet.opcode() == OP_WB_DMG_REWARD
+            ? WorldBossRankRoutes.loadConfiguredCatalog().orElse(null)
+            : null;
+    WorldBossRankRoutes.handleRankSystemPacket(
+        dao, characterId, session, packet, overrides, catalog, Instant.now(), false);
   }
 
   public static void handleRankSystemPacket(
       P12WaveStateDao dao, int characterId, Session session, Packet packet,
       Map<String, Object> overrides, WorldBossCatalog catalog, Instant now) {
-    if (dao == null || packet == null || overrides == null) {
-      return;
-    }
-    Instant clock = now == null ? Instant.now() : now;
-    int op = packet.opcode();
-    if (op == OP_WB_INDIV_RANK) {
-      WorldBossRankAssembly.fillIndividualRankPage(dao.database(), packet, overrides, clock);
-    } else if (op == OP_WB_GUILD_RANK) {
-      WorldBossRankAssembly.fillGuildRankPage(dao.database(), packet, overrides, clock);
-    } else if (op == OP_WB_INDIV_MY) {
-      WorldBossRankAssembly.fillIndividualMyRank(dao.database(), characterId, overrides, clock);
-    } else if (op == OP_WB_DMG_REWARD) {
-      WorldBossRankAssembly.fillDamageRewardClaim(
-          dao.database(), characterId, overrides, catalog, clock);
-    } else if (op == OP_WB_CONTRIB) {
-      WorldBossRankAssembly.fillContributionList(packet, overrides);
-    } else if (op == OP_WB_RESULT) {
-      WorldBossRankAssembly.fillWorldBossResult(dao.database(), characterId, overrides, clock);
-    }
+    WorldBossRankRoutes.handleRankSystemPacket(
+        dao, characterId, session, packet, overrides, catalog, now, true);
   }
 
   private static Optional<WorldBossService.BossInstance> loadLatestWithLazyExpire(
@@ -312,12 +295,6 @@ public final class WorldBossQueries {
     session.countTx(frame.length);
     session.countTxFrame();
     WriteBatchScope.write(channel, frame);
-  }
-
-  private static WorldBossCatalog loadDefaultCatalog() {
-    Path root = Path.of(System.getProperty("jfzr.resourceRoot", "resource-minimal"))
-        .toAbsolutePath().normalize();
-    return read(root).orElse(null);
   }
 
   static long toDotNetTicks(long epochSeconds) {

@@ -25,6 +25,7 @@ import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.RaidInstanceService;
 import org.jfzr.session.Session;
@@ -199,43 +200,46 @@ public final class WorldBossRefreshAndRankRegression {
           db, inst.instanceId(), 112L, "Finisher", 0L, 7, 100_000L, t0.plusSeconds(20));
       check(kill.killedNow(), "boss killed by char 112");
 
-      // 0x0547 Individual rank page 2 of 2 (12 total).
+      // 0x0547 Individual rank page 2 of 2 (12 total -> 2 items on page 2).
       Map<String, Object> indivOv = new LinkedHashMap<>();
       Packet indivReq = new Packet(WorldBossQueries.OP_WB_INDIV_RANK, new PacketWriter().u32(2).toByteArray());
       WorldBossQueries.handleRankSystemPacket(dao, 102, null, indivReq, indivOv, null, t0.plusSeconds(30));
-      var indivDec = roundTrip(WorldBossQueries.OP_WB_INDIV_RANK, indivOv);
+      var indivDec = roundTripRankPage(WorldBossQueries.OP_WB_INDIV_RANK, indivOv, false);
       check(Long.valueOf(0L).equals(indivDec.get("Result")), "0x0547 Result=0");
       check(Long.valueOf(2L).equals(indivDec.get("PageIndex")), "0x0547 PageIndex=2");
       check(Long.valueOf(2L).equals(indivDec.get("PageCount")), "0x0547 PageCount=2");
       check(Long.valueOf(12L).equals(indivDec.get("TotalCount")), "0x0547 TotalCount=12");
+      check(Long.valueOf(2L).equals(indivDec.get("RanksCount")), "0x0547 page 2 has 2 items");
 
       // 0x0806 Guild rank (3 guilds -> 1 page).
       Map<String, Object> guildOv = new LinkedHashMap<>();
       Packet guildReq = new Packet(WorldBossQueries.OP_WB_GUILD_RANK, new PacketWriter().u32(1).toByteArray());
       WorldBossQueries.handleRankSystemPacket(dao, 102, null, guildReq, guildOv, null, t0.plusSeconds(30));
-      var guildDec = roundTrip(WorldBossQueries.OP_WB_GUILD_RANK, guildOv);
+      var guildDec = roundTripRankPage(WorldBossQueries.OP_WB_GUILD_RANK, guildOv, true);
       check(Long.valueOf(0L).equals(guildDec.get("Result")), "0x0806 Result=0");
       check(Long.valueOf(1L).equals(guildDec.get("PageIndex")), "0x0806 PageIndex=1");
       check(Long.valueOf(1L).equals(guildDec.get("PageCount")), "0x0806 PageCount=1");
       check(Long.valueOf(3L).equals(guildDec.get("TotalCount")), "0x0806 TotalCount=3");
+      check(Long.valueOf(3L).equals(guildDec.get("RanksCount")), "0x0806 has 3 guild items");
 
       // 0x1032 Individual my rank (char 111 is rank #12 -> page 2).
       Map<String, Object> myOv = new LinkedHashMap<>();
       Packet myReq = new Packet(WorldBossQueries.OP_WB_INDIV_MY, new byte[0]);
       WorldBossQueries.handleRankSystemPacket(dao, 111, null, myReq, myOv, null, t0.plusSeconds(30));
-      var myDec = roundTrip(WorldBossQueries.OP_WB_INDIV_MY, myOv);
+      var myDec = roundTripRankPage(WorldBossQueries.OP_WB_INDIV_MY, myOv, false);
       check(Long.valueOf(0L).equals(myDec.get("Result")), "0x1032 Result=0");
       check(Long.valueOf(2L).equals(myDec.get("PageIndex")), "0x1032 PageIndex=2 for rank #12");
       check(Long.valueOf(12L).equals(myDec.get("TotalCount")), "0x1032 TotalCount=12");
+      check(Long.valueOf(2L).equals(myDec.get("RanksCount")), "0x1032 page 2 has 2 items");
 
-      // 0x8C25 Contribution list.
+      // 0x8C25 Contribution list (Type=1 -> 12 players, 0 guilds).
       Map<String, Object> contribOv = new LinkedHashMap<>();
       Packet contribReq = new Packet(WorldBossQueries.OP_WB_CONTRIB, new PacketWriter().u32(1).toByteArray());
       WorldBossQueries.handleRankSystemPacket(dao, 102, null, contribReq, contribOv, null, t0.plusSeconds(30));
-      var contribDec = roundTrip(WorldBossQueries.OP_WB_CONTRIB, contribOv);
+      var contribDec = roundTripContrib(contribOv);
       check(Long.valueOf(1L).equals(contribDec.get("Type")), "0x8C25 Type=1");
-      check(Long.valueOf(0L).equals(contribDec.get("PlayerRank")), "0x8C25 empty PlayerRank");
-      check(Long.valueOf(0L).equals(contribDec.get("GuildRank")), "0x8C25 empty GuildRank");
+      check(Long.valueOf(12L).equals(contribDec.get("PlayerRank")), "0x8C25 12 PlayerRank items");
+      check(Long.valueOf(0L).equals(contribDec.get("GuildRank")), "0x8C25 empty GuildRank for Type=1");
 
       // 0xB010 GetWorldBossResult: Individual (rank 3, total 12, dmg 9000) vs Guild (rank 1, total 3, dmg 25000).
       Map<String, Object> resOv = new LinkedHashMap<>();
@@ -454,6 +458,60 @@ public final class WorldBossRefreshAndRankRegression {
     check(schema != null && schema.emitsReply(), "schema must exist for 0x" + Integer.toHexString(c2sOpcode));
     Packet encoded = P12BinaryWireCodec.encodeReply(schema, overrides);
     return P12BinaryWireCodec.decodeReply(schema, encoded.body());
+  }
+
+  private static Map<String, Object> roundTripRankPage(
+      int c2sOpcode, Map<String, Object> overrides, boolean guild) {
+    var schema = P12BinaryWireCodec.route(c2sOpcode);
+    check(schema != null && schema.emitsReply(), "schema must exist for 0x" + Integer.toHexString(c2sOpcode));
+    Packet encoded = P12BinaryWireCodec.encodeReply(schema, overrides);
+    PacketReader reader = new PacketReader(encoded.body());
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Result", reader.u32());
+    out.put("PageIndex", reader.u32());
+    out.put("PageCount", reader.u32());
+    out.put("TotalCount", reader.u32());
+    out.put("RanksCount", readRankArrayCount(reader, guild));
+    check(reader.remaining() == 0, "rank page trailing bytes: " + reader.remaining());
+    return out;
+  }
+
+  private static Map<String, Object> roundTripContrib(Map<String, Object> overrides) {
+    var schema = P12BinaryWireCodec.route(WorldBossQueries.OP_WB_CONTRIB);
+    check(schema != null && schema.emitsReply(), "schema must exist for 0x8C25");
+    Packet encoded = P12BinaryWireCodec.encodeReply(schema, overrides);
+    PacketReader reader = new PacketReader(encoded.body());
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("Type", reader.u32());
+    out.put("PlayerRank", readRankArrayCount(reader, false));
+    out.put("GuildRank", readRankArrayCount(reader, true));
+    check(reader.remaining() == 0, "contrib trailing bytes: " + reader.remaining());
+    return out;
+  }
+
+  private static long readRankArrayCount(PacketReader reader, boolean guild) {
+    reader.u16();
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "array type tag");
+    long count = reader.u32();
+    int expectedElem = guild
+        ? WorldBossRankRoutes.GUILD_RANK_ELEM_TYPE16
+        : WorldBossRankRoutes.INDIV_RANK_ELEM_TYPE16;
+    for (long i = 0; i < count; i++) {
+      reader.u16();
+      check(reader.u16() == expectedElem, "rank elem type16");
+      reader.u32();
+      reader.u64();
+      int units = reader.u16();
+      reader.bytes(units * 2);
+      reader.u32();
+      reader.u64();
+      if (guild) {
+        reader.u32();
+      } else {
+        reader.u64();
+      }
+    }
+    return count;
   }
 
   private static Packet[] readTwoFrames(EmbeddedChannel channel) {
