@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.Channel;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -27,6 +28,9 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.VipEffectsDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.net.WriteBatchScope;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -34,6 +38,7 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,6 +51,9 @@ public final class StageLobbyStateStore {
   public static final String KEY_VILLAGE_DPS_SESSION = "village_dps_session";
   public static final long WATCHABLE_ROOM_TTL_MS = 30L * 60L * 1000L;
   public static final int DEFAULT_RECHALLENGE_FATIGUE_COST = 1;
+  public static final int S2C_WATCH_LOAD_END = 27408;
+  public static final int S2C_CHANGE_SECTOR_LOAD_END = 31622;
+  public static final int S2C_STAGE_MOVE_FINISHED = 19661;
   private static final long VILLAGE_DPS_WARN_INTERVAL_MS = 30_000L;
   private static final ConcurrentHashMap<Integer, Long> VILLAGE_DPS_WARN_AT =
       new ConcurrentHashMap<>();
@@ -166,8 +174,13 @@ public final class StageLobbyStateStore {
   public static void forgetSession(int characterId) {
     if (characterId > 0) {
       TRACKED_HOST_SESSIONS.remove(characterId);
+      VILLAGE_DPS_WARN_AT.remove(characterId);
       unregisterSpectator(characterId);
     }
+  }
+
+  public static boolean isHostSessionTracked(int characterId) {
+    return characterId > 0 && TRACKED_HOST_SESSIONS.containsKey(characterId);
   }
 
   public static Set<Integer> spectatorsForRoom(long roomNumber) {
@@ -184,11 +197,15 @@ public final class StageLobbyStateStore {
       return List.of();
     }
     List<Session> active = new ArrayList<>();
-    for (Integer id : ids) {
+    for (Integer id : List.copyOf(ids)) {
       Session session = SPECTATOR_SESSIONS.get(id);
-      if (session != null && !session.isRevoked()) {
-        active.add(session);
+      if (session == null
+          || session.isRevoked()
+          || (session.channel() != null && !session.channel().isActive())) {
+        unregisterSpectator(id);
+        continue;
       }
+      active.add(session);
     }
     return List.copyOf(active);
   }
@@ -295,7 +312,7 @@ public final class StageLobbyStateStore {
       Map<String, Object> overrides) {
     byte[] body = packet == null || packet.body() == null ? new byte[0] : packet.body();
     long roomNumber = body.length >= 4 ? Integer.toUnsignedLong(P12WireDecoders.readIntAt(body, 0)) : 0L;
-    if (dao == null || characterId <= 0 || roomNumber <= 0L) {
+    if (dao == null || characterId <= 0 || roomNumber <= 0L || isInCombatDungeon(clientSession)) {
       rejectWatchStage(overrides);
       return;
     }
@@ -306,7 +323,7 @@ public final class StageLobbyStateStore {
       rejectWatchStage(overrides);
       return;
     }
-    if (isHostUnavailableForWatch(room.hostCharacterId())) {
+    if (isHostUnavailableForWatch(room.hostCharacterId(), clientSession)) {
       closeWatchableRoom(dao, room.roomNumber());
       rejectWatchStage(overrides);
       return;
@@ -323,6 +340,12 @@ public final class StageLobbyStateStore {
     overrides.put("RoomNumber", room.roomNumber());
     if (!room.classes().isEmpty()) {
       overrides.put("Classes", encodeClassesPayload(room.classes()));
+    }
+    if (isOnlineSession(clientSession) && clientSession.channel().isActive()) {
+      Packet watchLoadEnd = buildWatchLoadEndPacket(room.hostCharacterId());
+      if (watchLoadEnd != null) {
+        overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(watchLoadEnd));
+      }
     }
   }
 
@@ -861,15 +884,89 @@ public final class StageLobbyStateStore {
     }
   }
 
-  private static boolean isHostUnavailableForWatch(int hostCharacterId) {
+  private static boolean isHostUnavailableForWatch(int hostCharacterId, Session clientSession) {
     Session host = TRACKED_HOST_SESSIONS.get(hostCharacterId);
     if (host == null) {
-      return false;
+      return isOnlineSession(clientSession);
     }
     if (host.isRevoked() || host.villageEntry() || isInTownScene(host)) {
       return true;
     }
     return host.channel() != null && !host.channel().isActive();
+  }
+
+  static Packet buildWatchLoadEndPacket(int hostCharacterId) {
+    if (!P12BinaryWireCodec.supportsS2c(S2C_WATCH_LOAD_END)) {
+      return null;
+    }
+    Session host = TRACKED_HOST_SESSIONS.get(hostCharacterId);
+    float[] startPos = copyVec3OrZero(host == null ? null : host.scenePosition());
+    float[] startDir = copyVec3OrZero(host == null ? null : host.sceneDirection());
+    return P12BinaryWireCodec.encodeS2c(
+        S2C_WATCH_LOAD_END, Map.of("StartPosition", startPos, "StartDirection", startDir));
+  }
+
+  static Packet buildChangeSectorLoadEndPacket(Session host) {
+    if (host == null || !P12BinaryWireCodec.supportsS2c(S2C_CHANGE_SECTOR_LOAD_END)) {
+      return null;
+    }
+    float[] pos = copyVec3OrZero(host.scenePosition());
+    float[] dir = copyVec3OrZero(host.sceneDirection());
+    return P12BinaryWireCodec.encodeS2c(
+        S2C_CHANGE_SECTOR_LOAD_END,
+        Map.of("Serial", host.playerSerial(), "Position", pos, "Direction", dir));
+  }
+
+  static Packet buildStageMoveFinishedPacket(boolean removeStage) {
+    if (!P12BinaryWireCodec.supportsS2c(S2C_STAGE_MOVE_FINISHED)) {
+      return null;
+    }
+    return P12BinaryWireCodec.encodeS2c(
+        S2C_STAGE_MOVE_FINISHED, Map.of("RemoveStage", removeStage));
+  }
+
+  static void broadcastToSpectators(long roomNumber, Packet packet) {
+    if (roomNumber <= 0L || packet == null) {
+      return;
+    }
+    for (Session spectator : spectatorSessionsForRoom(roomNumber)) {
+      sendDirectS2c(spectator, packet);
+    }
+  }
+
+  private static float[] copyVec3OrZero(float[] source) {
+    if (source != null && source.length == 3) {
+      return new float[] {source[0], source[1], source[2]};
+    }
+    return new float[] {0.0F, 0.0F, 0.0F};
+  }
+
+  private static void sendDirectS2c(Session target, Packet packet) {
+    if (target == null || target.isRevoked() || target.channel() == null || !target.channel().isActive()) {
+      return;
+    }
+    Channel channel = target.channel();
+    Runnable sendTask =
+        () -> {
+          if (!channel.isActive()) {
+            return;
+          }
+          byte[] frame =
+              FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, packet.opcode(), packet.body());
+          if (target.cryptEnabled()) {
+            target
+                .enc()
+                .encodeInPlace(frame, FrameCodec.CRYPT_OFFSET, frame.length - FrameCodec.CRYPT_OFFSET);
+          }
+          target.countTx(frame.length);
+          target.countTxFrame();
+          WriteBatchScope.write(channel, frame);
+        };
+    if (channel.eventLoop() == null || channel.eventLoop().inEventLoop()) {
+      sendTask.run();
+    } else {
+      channel.eventLoop().execute(sendTask);
+    }
   }
 
   private static List<Integer> resolveHostClasses(P12WaveStateDao dao, int hostCharacterId) {

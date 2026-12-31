@@ -22,6 +22,7 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.DailyMissionSync;
 import org.jfzr.feature.DailyMissionRules;
 import org.jfzr.feature.DailyMissionService;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.game.StageLicenseSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
@@ -404,6 +405,15 @@ final class StageClearRewards {
             stageId,
             notification);
       }
+    }
+    try {
+      StageG12LifecycleBridge.onStageEnded(game.ctx.database(), session);
+    } catch (RuntimeException watchCloseFailure) {
+      log.warn(
+          "[Game] Stage-clear committed; watchable room close failed stage={} char={}",
+          stageId,
+          session.characterId(),
+          watchCloseFailure);
     }
   }
 
