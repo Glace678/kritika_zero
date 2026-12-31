@@ -1054,11 +1054,27 @@ final class P12CashExchange {
       return;
     }
     long refundGold = escrow[1];
-    if (!hasActiveStockCharacter(connection, sellerId)) {
+    if (!StockLedgerRows.hasStockCharacter(connection, sellerId)) {
       CashEscrow.forfeitOrphan(connection, orderId, sellerId, refundGold);
       return;
     }
     var quote = CashEscrow.withdraw(connection, orderId, sellerId, refundGold);
+    if (!hasActiveStockCharacter(connection, sellerId)) {
+      long mailId =
+          MailService.deliverCurrencyMail(
+              connection,
+              sellerId,
+              "cash_exchange:expire:" + orderId,
+              "点券挂单到期退回",
+              "您的点券交易所挂单已到期，剩余托管金币已随信退回，请恢复角色后及时查收。",
+              Math.toIntExact(refundGold),
+              0L,
+              0L,
+              "点券交易所",
+              "CASH_EXCHANGE");
+      quote.cancelToMail(connection, mailId);
+      return;
+    }
     refundEscrowedGoldInTx(
         connection,
         quote,
