@@ -13,7 +13,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -29,6 +28,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.SdbSectorReader;
+import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 import org.jfzr.world.zenithboss.WorldBossQueries;
@@ -40,13 +40,10 @@ import org.jfzr.world.zenithboss.WorldBossQueries;
  */
 public final class QuestWave4AuxiliaryService {
   public static final String FAILURE_PUSH_PACKET_KEY = "_p12QuestFailurePushPacket";
-  public static final String SCOPE_DAILY_PVP_QUEST = "DAILY_PVP_QUEST";
   public static final String STATE_KEY_VILLAGE_TELEPORT = "quest_village_teleport";
   public static final String STATE_KEY_EVENT_ACTIVATED = "quest_event_activated";
   public static final String EVENT_REGET_ACCEPT = "REGET_ACCEPT";
   public static final String EVENT_ACCEPTING_ITEM = "ACCEPTING_ITEM";
-  public static final long DAILY_PVP_REWARD_GOLD = 2000L;
-  public static final String DAILY_PVP_REWARD_ITEM = "Event_Bind_EnhanceStone";
 
   public static final int FAIL_INVALID_REQUEST = 1;
   public static final int FAIL_QUEST_NOT_FOUND = 2;
@@ -172,40 +169,15 @@ public final class QuestWave4AuxiliaryService {
   private static void handleDailyPvpReward(
       P12WaveStateDao stateDao, int characterId, Packet business, Map<String, Object> overrides) {
     validateDailyPvpPayload(business.body());
-    LocalDate day = DailyGrants.businessDay();
-    long startSec = DailyGrants.dayStartEpochSecond(day);
-    long endSec = DailyGrants.nextDayStartEpochSecond(day);
-    long nowSec = System.currentTimeMillis() / 1000L;
-    List<FeatureDb.InventoryChange> granted = stateDao.runAtomic(
-        true, conn -> claimDailyPvpAtomic(conn, characterId, day.toString(), startSec, endSec, nowSec));
-    overrides.put("BusinessDay", day.toString());
-    overrides.put("GoldGranted", DAILY_PVP_REWARD_GOLD);
-    overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-    if (!granted.isEmpty()) {
-      overrides.put(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY, List.copyOf(granted));
+    long nowMs = System.currentTimeMillis();
+    PvpMatchService.DailyPvpRewardResult result =
+        PvpMatchService.claimDailyPvpReward(stateDao, characterId, nowMs);
+    SocialBody.require(result.claimed(), "daily pvp reward not claimable");
+    overrides.put("BusinessDay", result.dayKey());
+    overrides.put("GoldGranted", result.grantedGold());
+    if (result.grantedGold() > 0L) {
+      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
-  }
-
-  private static List<FeatureDb.InventoryChange> claimDailyPvpAtomic(
-      Connection conn, int characterId, String dayKey, long startSec, long endSec, long nowSec)
-      throws SQLException {
-    SocialBody.require(hasCharacterRow(conn, characterId), "character not found");
-    SocialBody.require(hasDailyPvpMatch(conn, characterId, startSec, endSec), "no pvp match today");
-    boolean grantItem = isItemUsable(conn, DAILY_PVP_REWARD_ITEM);
-    String summary = grantItem ? DAILY_PVP_REWARD_ITEM + "x1" : "";
-    int inserted = executeUpdate(
-        conn,
-        "INSERT OR IGNORE INTO progression_reward_claim"
-            + "(character_id, reward_scope, reward_key, items_summary, gold_granted, claimed_at) "
-            + "VALUES (?, ?, ?, ?, ?, ?)",
-        characterId, SCOPE_DAILY_PVP_QUEST, dayKey, summary, DAILY_PVP_REWARD_GOLD, nowSec);
-    SocialBody.require(inserted == 1, "daily pvp reward already claimed");
-    int credited = executeUpdate(
-        conn,
-        "UPDATE game_character SET gold = gold + ? WHERE id = ? AND gold BETWEEN 0 AND ?",
-        DAILY_PVP_REWARD_GOLD, characterId, Integer.MAX_VALUE - DAILY_PVP_REWARD_GOLD);
-    SocialBody.require(credited == 1, "character wallet cannot accept reward");
-    return grantItem ? grantItemsMap(conn, characterId, Map.of(DAILY_PVP_REWARD_ITEM, "1"), null) : List.of();
   }
 
   private static void handleTeleportToVillage(
@@ -453,25 +425,6 @@ public final class QuestWave4AuxiliaryService {
     return granted;
   }
 
-  private static boolean hasDailyPvpMatch(
-      Connection conn, int characterId, long startSec, long endSec) throws SQLException {
-    long startMs = startSec * 1000L;
-    long endMs = endSec * 1000L;
-    if (TradeModels.tableExists(conn, "pvp_match_history")) {
-      return exists(
-          conn,
-          "SELECT 1 FROM pvp_match_history WHERE (winner_id=? OR loser_id=?) "
-              + "AND ((settled_at>=? AND settled_at<?) OR (settled_at>=? AND settled_at<?)) LIMIT 1",
-          characterId, characterId, startSec, endSec, startMs, endMs);
-    }
-    return TradeModels.tableExists(conn, "p12_pvp_match")
-        && exists(
-            conn,
-            "SELECT 1 FROM p12_pvp_match WHERE character_id=? AND (wins + losses)>0 "
-                + "AND ((updated_at>=? AND updated_at<?) OR (updated_at>=? AND updated_at<?)) LIMIT 1",
-            characterId, startSec, endSec, startMs, endMs);
-  }
-
   private static boolean tablesExist(Connection conn, String... tables) throws SQLException {
     for (String table : tables) {
       if (!TradeModels.tableExists(conn, table)) {
@@ -484,15 +437,6 @@ public final class QuestWave4AuxiliaryService {
   private static boolean hasCharacterRow(Connection conn, int characterId) throws SQLException {
     return TradeModels.tableExists(conn, "game_character")
         && exists(conn, "SELECT 1 FROM game_character WHERE id=?", characterId);
-  }
-
-  private static boolean isItemUsable(Connection conn, String itemId) throws SQLException {
-    return tablesExist(conn, "ItemInfo", "inventory_tab_map", "character_inventory")
-        && exists(
-            conn,
-            "SELECT 1 FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab "
-                + "AND m.code<>'PENDING' WHERE i.Id=? LIMIT 1",
-            itemId);
   }
 
   private static boolean insertQuestRewardReceipt(

@@ -14,7 +14,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
-import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -26,6 +25,7 @@ import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.pvp.PvpMatchService;
 import org.jfzr.session.Session;
 
 public final class QuestWave4AuxiliaryRegression {
@@ -71,7 +71,7 @@ public final class QuestWave4AuxiliaryRegression {
     testRequestAcceptingItemEligibilityAndFallbackGuards();
     testNonDailyOnceCycleAndDailyCycleIdempotency();
     testDailyPvpRewardPositiveAndNegative();
-    testDailyPvpFallbackWithoutHistoryTable();
+    testDailyPvpSameAccountAndUnclaimedLedgerGuards();
     testTeleportToVillagePositiveAndNegative();
     testEventActivatedQuestsPositiveAndNegative();
     testEmptyProbesAndUnsupportedSystemZeroFakeCounters();
@@ -315,6 +315,7 @@ public final class QuestWave4AuxiliaryRegression {
     Map<String, Object> dailyNextDay =
         invokeQuestAux(s203, OP_ACCEPTING_ITEM, encodeWString("Q_DAILY_ACCEPT_ITEM"));
     check(intVal(dailyNextDay, "Result") == 0, "DAILY 0x64AD succeeds on next business day");
+    executeSql("DELETE FROM character_inventory WHERE character_id=203 AND item_id='Quest_Trigger_Scroll'");
   }
 
   private void testRequestAcceptingItemPositiveAndNegative() throws Exception {
@@ -360,110 +361,237 @@ public final class QuestWave4AuxiliaryRegression {
     Session s204 = offlineSession(204);
     byte[] req = encodeInt32(1);
     long goldBefore = goldOf(204);
+    long nowMs = System.currentTimeMillis();
+    String utcToday = PvpMatchService.dayKey(nowMs);
+    String utcYesterday = PvpMatchService.dayKey(nowMs - 86_400_000L);
 
     Map<String, Object> noMatch = invokeQuestAux(s204, OP_DAILY_PVP, req);
-    check(intVal(noMatch, "Result") == 1, "0xB46D without match rejected");
-    check(goldOf(204) == goldBefore, "0xB46D without match keeps gold unchanged");
+    check(intVal(noMatch, "Result") == 1, "0xB46D without daily progress rejected");
+    check(goldOf(204) == goldBefore, "0xB46D without daily progress keeps gold unchanged");
 
-    // Insert yesterday match (outside today's business day window)
-    LocalDate today = DailyGrants.businessDay();
-    long yesterdaySec = DailyGrants.dayStartEpochSecond(today) - 120L;
+    // Yesterday UTC daily progress must not allow today's 0xB46D claim
     executeSql(
-        "INSERT INTO pvp_match_history(room_serial,season_id,mode,winner_id,loser_id,is_draw,"
-            + "winner_rating_before,winner_rating_after,loser_rating_before,loser_rating_after,"
-            + "winner_score,loser_score,mvp_id,settled_at) "
-            + "VALUES(1,1,'ARENA',204,205,0,1500,1515,1500,1485,3,1,204,"
-            + yesterdaySec
+        "INSERT INTO pvp_daily_reward_progress("
+            + "day_key,character_id,matches_played,wins,participation_claimed,first_win_claimed,"
+            + "reward_gold,reward_points,updated_at) VALUES('"
+            + utcYesterday
+            + "',204,1,1,0,0,0,0,"
+            + (nowMs - 86_400_000L)
             + ")");
     Map<String, Object> oldMatch = invokeQuestAux(s204, OP_DAILY_PVP, req);
-    check(intVal(oldMatch, "Result") == 1, "0xB46D with only yesterday match rejected");
-    check(goldOf(204) == goldBefore, "yesterday match keeps gold unchanged");
+    check(intVal(oldMatch, "Result") == 1, "0xB46D with only yesterday UTC progress rejected");
+    check(goldOf(204) == goldBefore, "yesterday UTC progress keeps gold unchanged");
 
-    // Insert today match
-    long todaySec = DailyGrants.dayStartEpochSecond(today) + 600L;
-    executeSql(
-        "INSERT INTO pvp_match_history(room_serial,season_id,mode,winner_id,loser_id,is_draw,"
-            + "winner_rating_before,winner_rating_after,loser_rating_before,loser_rating_after,"
-            + "winner_score,loser_score,mvp_id,settled_at) "
-            + "VALUES(2,1,'ARENA',205,204,0,1500,1515,1500,1485,3,2,205,"
-            + todaySec
-            + ")");
-    Map<String, Object> ok = invokeQuestAux(s204, OP_DAILY_PVP, req);
-    check(intVal(ok, "Result") == 0, "0xB46D with today match succeeds");
+    // Settle a real ranked match (205 beats 204) -> 204 gets participation progress only
+    PvpMatchService.enqueue(dao, 204, "QuestHero204", "RANKED_1V1");
+    var matched1 = PvpMatchService.enqueue(dao, 205, "QuestHero205", "RANKED_1V1");
+    check(matched1.matched() && matched1.roomSerial() > 0, "204 vs 205 matched for daily pvp");
+    PvpMatchService.settleMatch(dao, matched1.roomSerial(), 205, 204, false, nowMs);
+
+    Map<String, Object> partOk = invokeQuestAux(s204, OP_DAILY_PVP, req);
+    check(intVal(partOk, "Result") == 0, "0xB46D claims participation reward after settled loss");
+    check(utcToday.equals(partOk.get("BusinessDay")), "0xB46D BusinessDay uses UTC dayKey");
     check(
-        Boolean.TRUE.equals(ok.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
-        "0xB46D marks STOCK_GOLD_SYNC_KEY");
+        ((Number) partOk.get("GoldGranted")).longValue() == PvpMatchService.DAILY_PARTICIPATION_GOLD,
+        "0xB46D GoldGranted equals DAILY_PARTICIPATION_GOLD");
     check(
-        ok.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items && !items.isEmpty(),
-        "0xB46D populates STOCK_ITEMS_SYNC_KEY");
+        Boolean.TRUE.equals(partOk.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "0xB46D marks STOCK_GOLD_SYNC_KEY when gold granted");
     check(
-        goldOf(204) == goldBefore + QuestWave4AuxiliaryService.DAILY_PVP_REWARD_GOLD,
-        "0xB46D credited real gold");
+        goldOf(204) == goldBefore + PvpMatchService.DAILY_PARTICIPATION_GOLD,
+        "0xB46D credited participation gold once");
     check(
-        itemCount(204, QuestWave4AuxiliaryService.DAILY_PVP_REWARD_ITEM) == 1,
-        "0xB46D granted daily pvp stone");
+        itemCount(204, "Event_Bind_EnhanceStone") == 0,
+        "0xB46D does not bypass-grant Event_Bind_EnhanceStone");
     check(
         countRows(
                 "SELECT count(*) FROM progression_reward_claim "
-                    + "WHERE character_id=204 AND reward_scope='DAILY_PVP_QUEST' AND reward_key='"
-                    + today
-                    + "'")
-            == 1,
-        "0xB46D recorded progression_reward_claim");
+                    + "WHERE character_id=204 AND reward_scope='DAILY_PVP_QUEST'")
+            == 0,
+        "0xB46D writes 0 bypass progression_reward_claim rows");
 
-    // Second claim on same business day must be idempotently rejected
-    Map<String, Object> dup = invokeQuestAux(s204, OP_DAILY_PVP, req);
-    check(intVal(dup, "Result") == 1, "second 0xB46D same day rejected");
+    // Immediate replay on same UTC day must be idempotently rejected
+    Map<String, Object> dupPart = invokeQuestAux(s204, OP_DAILY_PVP, req);
+    check(intVal(dupPart, "Result") == 1, "second 0xB46D after participation claim rejected");
     check(
-        goldOf(204) == goldBefore + QuestWave4AuxiliaryService.DAILY_PVP_REWARD_GOLD,
-        "second 0xB46D does not double-credit gold");
+        goldOf(204) == goldBefore + PvpMatchService.DAILY_PARTICIPATION_GOLD,
+        "second 0xB46D does not double-credit participation gold");
+
+    // Second match: 204 wins -> 0xB46D claims first-win reward only, then blocks replay
+    PvpMatchService.enqueue(dao, 204, "QuestHero204", "RANKED_1V1");
+    var matched2 = PvpMatchService.enqueue(dao, 205, "QuestHero205", "RANKED_1V1");
+    check(matched2.matched() && matched2.roomSerial() > 0, "204 vs 205 second match created");
+    PvpMatchService.settleMatch(dao, matched2.roomSerial(), 204, 205, false, nowMs);
+
+    long expectedTotal =
+        PvpMatchService.DAILY_PARTICIPATION_GOLD + PvpMatchService.DAILY_FIRST_WIN_GOLD;
+    Map<String, Object> winOk = invokeQuestAux(s204, OP_DAILY_PVP, req);
+    check(intVal(winOk, "Result") == 0, "0xB46D claims first-win reward after win");
     check(
-        itemCount(204, QuestWave4AuxiliaryService.DAILY_PVP_REWARD_ITEM) == 1,
-        "second 0xB46D does not double-grant item");
+        ((Number) winOk.get("GoldGranted")).longValue() == PvpMatchService.DAILY_FIRST_WIN_GOLD,
+        "0xB46D GoldGranted equals DAILY_FIRST_WIN_GOLD");
+    check(goldOf(204) == goldBefore + expectedTotal, "0xB46D credited first-win gold once");
+    check(
+        itemCount(204, "Event_Bind_EnhanceStone") == 0,
+        "0xB46D still grants 0 Event_Bind_EnhanceStone after first win");
+
+    Map<String, Object> dupAll = invokeQuestAux(s204, OP_DAILY_PVP, req);
+    check(intVal(dupAll, "Result") == 1, "0xB46D rejected after both daily rewards claimed");
+    check(goldOf(204) == goldBefore + expectedTotal, "no extra gold after fully claimed");
+    check(
+        itemCount(204, "Event_Bind_EnhanceStone") == 0,
+        "no Event_Bind_EnhanceStone after fully claimed");
+
+    // Pre-claimed progress row (PROBE-5 double-payout guard) must reject with zero growth
+    Session s205 = offlineSession(205);
+    long gold205Before = goldOf(205);
+    executeSql(
+        "UPDATE pvp_daily_reward_progress SET participation_claimed=1, first_win_claimed=1 "
+            + "WHERE day_key='" + utcToday + "' AND character_id=205");
+    Map<String, Object> alreadyClaimed = invokeQuestAux(s205, OP_DAILY_PVP, req);
+    check(intVal(alreadyClaimed, "Result") == 1, "0xB46D rejected when progress already claimed");
+    check(goldOf(205) == gold205Before, "already-claimed 0xB46D keeps gold unchanged");
+    check(
+        itemCount(205, "Event_Bind_EnhanceStone") == 0,
+        "already-claimed 0xB46D grants 0 Event_Bind_EnhanceStone");
   }
 
-  private void testDailyPvpFallbackWithoutHistoryTable() throws Exception {
-    Path fallbackDbFile = Files.createTempFile("quest-wave4-pvp-fallback-", ".db");
-    try (Database fallbackDb = new Database(fallbackDbFile.toString())) {
-      fallbackDb.applySchema();
-      try (Connection conn = fallbackDb.open(); Statement st = conn.createStatement()) {
-        st.execute("INSERT INTO account(id,login,cash_point) VALUES(301,'fb_user',0)");
+  private void testDailyPvpSameAccountAndUnclaimedLedgerGuards() throws Exception {
+    Path isolatedDbFile = Files.createTempFile("quest-wave4-pvp-ledger-", ".db");
+    try (Database isolatedDb = new Database(isolatedDbFile.toString())) {
+      isolatedDb.applySchema();
+      try (Connection conn = isolatedDb.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,cash_point) VALUES(301,'same_acc_user',0)");
         st.execute(
             "INSERT INTO game_character(id,account_id,slot_index,name,level,gold) "
-                + "VALUES(301,301,0,'FallbackHero',50,5000)");
+                + "VALUES(301,301,0,'MainHero301',50,5000)");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,gold) "
+                + "VALUES(302,301,1,'AltHero302',50,5000)");
+        st.execute("INSERT INTO account(id,login,cash_point) VALUES(303,'solo_ledger_user',0)");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,gold) "
+                + "VALUES(303,303,0,'LedgerHero303',50,5000)");
       }
-      P12WaveStateDao fallbackDao = new P12WaveStateDao(fallbackDb);
-      fallbackDao.runAtomic(
+      P12WaveStateDao isolatedDao = new P12WaveStateDao(isolatedDb);
+      long nowMs = System.currentTimeMillis();
+      String utcToday = PvpMatchService.dayKey(nowMs);
+
+      // Same-account custom room (301 & 302 share account 301) must NOT unlock 0xB46D
+      int sameAccRoom =
+          PvpMatchService.createRoom(
+              isolatedDao, 301, "MainHero301", "SelfFarm", "1V1", "Arena01", 2, 3, false);
+      check(sameAccRoom > 0, "same-account custom room created");
+      check(
+          !PvpMatchService.joinRoom(isolatedDao, sameAccRoom, 302, "AltHero302", 2),
+          "same-account alt blocked by joinRoom");
+      isolatedDao.runAtomic(
           true,
           conn -> {
-            long todaySec = DailyGrants.dayStartEpochSecond(DailyGrants.businessDay()) + 300L;
             try (PreparedStatement ps =
                 conn.prepareStatement(
-                    "INSERT INTO p12_pvp_match"
-                        + "(character_id,mode,rating,wins,losses,room_state,updated_at) "
-                        + "VALUES(301,'ARENA',1520,1,0,'SETTLED',?)")) {
-              ps.setLong(1, todaySec);
+                    "INSERT INTO pvp_room_member("
+                        + "room_serial,character_id,player_name,team,slot_index,is_ready,"
+                        + "list_type,joined_at) VALUES(?,302,'AltHero302',2,1,1,0,?)")) {
+              ps.setInt(1, sameAccRoom);
+              ps.setLong(2, nowMs);
+              ps.executeUpdate();
+            }
+            try (PreparedStatement ps =
+                conn.prepareStatement(
+                    "UPDATE pvp_room SET is_playing=1, state='PLAYING', updated_at=? "
+                        + "WHERE room_serial=?")) {
+              ps.setLong(1, nowMs);
+              ps.setInt(2, sameAccRoom);
               ps.executeUpdate();
             }
             return null;
           });
+      PvpMatchService.settleMatch(isolatedDao, sameAccRoom, 301, 302, false, nowMs);
+
       Session s301 = offlineSession(301);
-      Map<String, Object> overrides = new LinkedHashMap<>();
-      overrides.put("Result", 0);
+      Map<String, Object> sameAccClaim = new LinkedHashMap<>();
+      sameAccClaim.put("Result", 0);
       P12ProgressionMiscService.handleWave4(
-          fallbackDao, 301, s301, "QuestSystem", new Packet(OP_DAILY_PVP, encodeInt32(0)), overrides);
-      check(intVal(overrides, "Result") == 0, "p12_pvp_match fallback 0xB46D succeeds");
-      try (Connection conn = fallbackDb.open();
-          PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=301");
-          ResultSet rs = ps.executeQuery()) {
-        check(
-            rs.next() && rs.getLong(1) == 5000L + QuestWave4AuxiliaryService.DAILY_PVP_REWARD_GOLD,
-            "fallback 0xB46D credited gold");
-      }
+          isolatedDao, 301, s301, "QuestSystem", new Packet(OP_DAILY_PVP, encodeInt32(0)), sameAccClaim);
+      check(intVal(sameAccClaim, "Result") == 1, "same-account match 0xB46D rejected");
+      check(queryGold(isolatedDb, 301) == 5000L, "same-account 0xB46D keeps gold unchanged");
+
+      // Legacy p12_pvp_match row alone must NOT bypass pvp_daily_reward_progress
+      isolatedDao.runAtomic(
+          true,
+          conn -> {
+            try (PreparedStatement ps =
+                conn.prepareStatement(
+                    "INSERT INTO p12_pvp_match"
+                        + "(character_id,mode,rating,wins,losses,room_state,updated_at) "
+                        + "VALUES(303,'ARENA',1520,1,0,'SETTLED',?)")) {
+              ps.setLong(1, nowMs / 1000L);
+              ps.executeUpdate();
+            }
+            return null;
+          });
+      Session s303 = offlineSession(303);
+      Map<String, Object> legacyOnly = new LinkedHashMap<>();
+      legacyOnly.put("Result", 0);
+      P12ProgressionMiscService.handleWave4(
+          isolatedDao, 303, s303, "QuestSystem", new Packet(OP_DAILY_PVP, encodeInt32(0)), legacyOnly);
+      check(intVal(legacyOnly, "Result") == 1, "legacy p12_pvp_match without progress row rejected");
+      check(queryGold(isolatedDb, 303) == 5000L, "legacy-only 0xB46D keeps gold unchanged");
+
+      // Unclaimed pvp_daily_reward_progress row allows single claim then blocks replay
+      isolatedDao.runAtomic(
+          true,
+          conn -> {
+            PvpMatchService.ensureSchema(conn);
+            try (PreparedStatement ps =
+                conn.prepareStatement(
+                    "INSERT INTO pvp_daily_reward_progress("
+                        + "day_key,character_id,matches_played,wins,participation_claimed,"
+                        + "first_win_claimed,reward_gold,reward_points,updated_at) "
+                        + "VALUES(?,303,1,1,0,0,0,0,?)")) {
+              ps.setString(1, utcToday);
+              ps.setLong(2, nowMs);
+              ps.executeUpdate();
+            }
+            return null;
+          });
+      long expectedBoth =
+          PvpMatchService.DAILY_PARTICIPATION_GOLD + PvpMatchService.DAILY_FIRST_WIN_GOLD;
+      Map<String, Object> firstClaim = new LinkedHashMap<>();
+      firstClaim.put("Result", 0);
+      P12ProgressionMiscService.handleWave4(
+          isolatedDao, 303, s303, "QuestSystem", new Packet(OP_DAILY_PVP, encodeInt32(0)), firstClaim);
+      check(intVal(firstClaim, "Result") == 0, "unclaimed progress row 0xB46D succeeds once");
+      check(
+          Boolean.TRUE.equals(firstClaim.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "unclaimed progress row 0xB46D marks STOCK_GOLD_SYNC_KEY");
+      check(
+          queryGold(isolatedDb, 303) == 5000L + expectedBoth,
+          "unclaimed progress row 0xB46D credits participation + first-win gold");
+
+      Map<String, Object> replayClaim = new LinkedHashMap<>();
+      replayClaim.put("Result", 0);
+      P12ProgressionMiscService.handleWave4(
+          isolatedDao, 303, s303, "QuestSystem", new Packet(OP_DAILY_PVP, encodeInt32(0)), replayClaim);
+      check(intVal(replayClaim, "Result") == 1, "unclaimed progress row replay 0xB46D rejected");
+      check(
+          queryGold(isolatedDb, 303) == 5000L + expectedBoth,
+          "unclaimed progress row replay keeps gold unchanged");
     } finally {
-      Files.deleteIfExists(fallbackDbFile);
-      Files.deleteIfExists(Path.of(fallbackDbFile + "-wal"));
-      Files.deleteIfExists(Path.of(fallbackDbFile + "-shm"));
+      Files.deleteIfExists(isolatedDbFile);
+      Files.deleteIfExists(Path.of(isolatedDbFile + "-wal"));
+      Files.deleteIfExists(Path.of(isolatedDbFile + "-shm"));
+    }
+  }
+
+  private static long queryGold(Database targetDb, int characterId) throws Exception {
+    try (Connection conn = targetDb.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
     }
   }
 
