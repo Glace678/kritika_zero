@@ -854,6 +854,10 @@ public final class CashShopCatalogPolicyRegression {
         "outside multi-window time rejected");
     require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "MON-FRI", multiWindow, satMorning),
         "Saturday rejected for MON-FRI");
+    require(P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "FRI-MON", "22:00-02:00",
+        LocalDateTime.of(2026, 6, 7, 0, 0)), "wrapped weekend and midnight include Sunday");
+    require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "FRI-MON", "22:00-02:00",
+        LocalDateTime.of(2026, 6, 8, 2, 0, 0, 1)), "one nanosecond after a wrapped interval is outside");
     require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "WED,BAD_DAY", "", wedMorning),
         "invalid weekday token fails closed");
     require(!P12EntitlementCatalogGuard.isWithinSaleWindow("", "", "", "09:00-12:00,BAD_TIME", wedMorning),

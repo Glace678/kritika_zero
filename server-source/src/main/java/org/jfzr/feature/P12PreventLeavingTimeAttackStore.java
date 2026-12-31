@@ -222,27 +222,4 @@ final class P12PreventLeavingTimeAttackStore {
         && StockLedgerRows.hasStockCharacter(connection, characterId);
   }
 
-  static boolean canGrantStockItem(Connection connection, String itemId) throws SQLException {
-    if (itemId == null || itemId.isBlank()) {
-      return false;
-    }
-    if (!TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "character_inventory_expansion")
-        || !TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "inventory_tab_map")) {
-      return false;
-    }
-    String sql = """
-        SELECT 1 FROM ItemInfo i
-        JOIN inventory_tab_map m ON m.code = i.InventoryTab AND m.code <> 'PENDING'
-        WHERE i.Id = ? LIMIT 1
-        """;
-    try (PreparedStatement statement = connection.prepareStatement(sql)) {
-      statement.setString(1, itemId);
-      try (ResultSet rows = statement.executeQuery()) {
-        return rows.next();
-      }
-    }
-  }
 }

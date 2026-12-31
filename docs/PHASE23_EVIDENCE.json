@@ -1,77 +1,131 @@
 {
   "phase": 23,
-  "checkpoint": "CP028",
+  "checkpoint": "CP029",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2026-12-31T18:57:06.324554+00:00",
+  "utc": "2026-12-31T19:19:12.364826+00:00",
   "parents": {
-    "kritika_zero": "e5e051dc9a3e7df521b20f68b59e2ca5695d328d",
-    "kritika123": "beeca45e29ee765dc953c128cff2fae6a60410a7"
+    "kritika_zero": "8d737522662cc9c2fd61d640dc7f35bb308f1b0a",
+    "kritika123": "555ffdc6177c87e0bf708cb9944e8dbb31545b36"
   },
   "previous_index": {
-    "server_commit": "e5e051dc9a3e7df521b20f68b59e2ca5695d328d",
+    "server_commit": "8d737522662cc9c2fd61d640dc7f35bb308f1b0a",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "cf240eb96953f62c6e19d083a66fd5ed299f615f214693ec34a5604b0a4fea54"
+    "sha256": "aec0a990d8c083e216abc9ead074ea0a43e149e39e5ef9398625e1b842fa082a"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Authorized feature branches only. Other unsatisfied gates remain open. Stage/collection resource parsing does not imply original game launch or new gameplay acceptance.",
+  "scope": "Authorized feature branches only. Other unsatisfied gates remain open. Sale calendar, real atomic attendance delivery and complete SBF4 report publication are ordinary first-party engineering, not a new original game test.",
   "current": {
-    "stock_xml_catalogs": {
-      "source_count": 5,
+    "commerce": {
       "builds": {
         "stock": {
           "rc": 0,
-          "jar_sha256": "efe055e40874e9ba614b17ce0b3729a7aebf8c2484d1fb14348adf692fccfcee",
-          "seconds": 1.412
+          "sec": 2.079,
+          "rows": [],
+          "sha256": "41e3e45e49296ab088533ed7ffaa01fc295a99ac6bdfff950f9555de2675bbc6"
         },
         "candidate": {
           "rc": 0,
-          "jar_sha256": "41e3e45e49296ab088533ed7ffaa01fc295a99ac6bdfff950f9555de2675bbc6",
-          "seconds": 1.319
+          "sec": 1.758,
+          "rows": [],
+          "sha256": "f2af0e1e0c1f4113c8b5076c6ffb5c65174e980b502cb486b118b012fe278122"
         }
       },
-      "three_stock_and_candidate_trials": "Genuine original field digests match, including truly empty projections. Valid equivalent UTF-16BE used identical body plus correct encoding declaration. Old: 170 collection entries and 403 card metadata went to zero on BE; crest parsing raised. Selected: complete ordered field digests agree on both serializations. Existing permanent synthetic catalog regression failed 3/3 before, passed 3/3 after; known synthetic level-7 metadata regained 7 not 2, overriding only lower explicit minima.",
-      "original_domains": [
-        "DOMAIN collections 170 7bbbf15d5840328bfa5d27f2ae3339f6c5e9f6d12f19c48862f58e5792c6ab2c",
-        "DOMAIN passive-cards 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "DOMAIN synergy-cards 403 b14c97a01f45368e59d95b689d9db548bcd30bebcca612a76ab72c8fdadd994c",
-        "DOMAIN synergy-rules 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "DOMAIN crest 0 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        "DOMAIN enhance 170 1c8d1f38b44c5dbee160b8d9f59787e4e7940e7163e904427cc89f806589e8a2"
-      ],
-      "stage_and_combat": {
-        "real_stage_xml": 568,
-        "ordered_nodes": 354096,
-        "fingerprint": "STAGES 568 0 354096 d233041bd0d9a5333a44cdfc1bbc5d9d4930f077e9b9f867955abc124659b53e",
-        "three_paired_equal": true,
-        "combat_valid_encodings": 4,
-        "combat_malformed_refusals": 3,
-        "parser_security_and_contracts": "Unchanged; strict combat decoder rejects malformed text. Catalog decoding preserves its pre-existing replacement/prefix contract. Stage retains its special UTF-32 and declared UTF-16 checks."
+      "calendar": "Two production sale calendar implementations consolidated. 39200 synthetic boundary/alias/time decisions on each of three pairs; 3780 open, same ordered SHA on all six. Genuine 48500 cash and 276 direct offers had zero nonblank calendars, so those boundary cases are not presented as authored schedules.",
+      "genuine_input": {
+        "input_static_projection_sha256": "516ad6e8adaeea3915b07efa342b8e72a8ed92acb353877ca7ac20cfa258c232",
+        "normal_catalog_counts": {
+          "standard_cash": 48500,
+          "direct_products": 276
+        },
+        "nonblank_windows": {
+          "cash_product": 0,
+          "direct_purchase_product": 0
+        },
+        "distinct_grantable_ids": 96805,
+        "selected_ids": 256,
+        "selected_sha256": "8fab2ea28913d4ced5dceccf121297b176a3d414df97f14a4af82d605736511c"
       },
-      "stock_scope_limit": "Real catalog has 31 typed crest grades whereas this historical scalar star projection is empty on the original in both builds. Card passive/explicit synergy-rule outputs are also empty on both original builds; not claimed passed as original business semantics. No guessing or conversion of item grades, skill values or effects."
+      "inventory": "One exact-case schema query replaces five. Two active callers and one unreferenced duplicate. 256 sampled genuine IDs + 1 absent: 256 eligible, 1285 -> 257 schema queries, 257 -> 257 actual item lookups per run. Five missing-table rollback controls, four normal statuses, two blank inputs, case boundary and malformed real table SQLException remain distinct.",
+      "read_component_median_ms": {
+        "stock": 121.489,
+        "candidate": 98.842
+      },
+      "limits": "1 schema query per nonblank lookup is not M14=0. Not a 50-writer/P99 M15 benchmark."
+    },
+    "attendance_transaction": {
+      "old": "Missing stock character or item could record ledger-only/wallet-only success and consume the day.",
+      "new": "Require real stock character and grantable item. Gold, inventory, day and receipt share one transaction. Retry in the same day after genuine fixture catalog repair issues exactly one allocation and one receipt. No reward quantity or calendar changed.",
+      "registered_original_candidate": {
+        "0": {
+          "rc": 0,
+          "report": [
+            "{\"p12AttendanceRouletteAssertions\":212,\"status\":\"PASS\"}"
+          ]
+        },
+        "1": {
+          "rc": 0,
+          "report": [
+            "{\"p12AttendanceRouletteAssertions\":212,\"status\":\"PASS\"}"
+          ]
+        },
+        "2": {
+          "rc": 0,
+          "report": [
+            "{\"p12AttendanceRouletteAssertions\":212,\"status\":\"PASS\"}"
+          ]
+        }
+      },
+      "updated_registered_three_pairs": {
+        "stock": [
+          {
+            "rc": 1,
+            "line": [
+              "Exception in thread \"main\" java.lang.AssertionError: P12AttendanceRouletteRegression failed: missing stock tables throws BusinessRejectionException"
+            ]
+          },
+          {
+            "rc": 1,
+            "line": [
+              "Exception in thread \"main\" java.lang.AssertionError: P12AttendanceRouletteRegression failed: missing stock tables throws BusinessRejectionException"
+            ]
+          },
+          {
+            "rc": 1,
+            "line": [
+              "Exception in thread \"main\" java.lang.AssertionError: P12AttendanceRouletteRegression failed: missing stock tables throws BusinessRejectionException"
+            ]
+          }
+        ],
+        "candidate": [
+          {
+            "rc": 0,
+            "line": [
+              "{\"p12AttendanceRouletteAssertions\":221,\"status\":\"PASS\"}"
+            ]
+          },
+          {
+            "rc": 0,
+            "line": [
+              "{\"p12AttendanceRouletteAssertions\":221,\"status\":\"PASS\"}"
+            ]
+          },
+          {
+            "rc": 0,
+            "line": [
+              "{\"p12AttendanceRouletteAssertions\":221,\"status\":\"PASS\"}"
+            ]
+          }
+        ]
+      },
+      "coverage": "Seven registered scenario methods, includes concurrency and ordinary packet dispatcher, not TCP or original-client acceptance."
     },
     "M04_M05": {
       "before": {
-        "main": {
-          "files": 1889,
-          "sloc": 479066,
-          "physical_lines": 540645,
-          "over_450_sloc": 140,
-          "ordered_count_list_sha256": "c6e8471962047d7a751dbe52b045f4ecc7cac52a8d3a691df57f8fe9a5f16a62"
-        },
-        "test": {
-          "files": 1432,
-          "sloc": 513975,
-          "physical_lines": 577106,
-          "over_450_sloc": 254,
-          "ordered_count_list_sha256": "6a125cbd5f874040cad78e0881c8246eacedf82d96c1b9650f7baa86d7ebdaed"
-        }
-      },
-      "candidate": {
         "main": {
           "files": 1890,
           "sloc": 478999,
@@ -87,6 +141,22 @@
           "ordered_count_list_sha256": "0f069f0ce4649b8b0dd0d564471a26643533a5b6c6bfaf93b11f94f0bf16c71a"
         }
       },
+      "candidate": {
+        "main": {
+          "files": 1892,
+          "sloc": 478798,
+          "physical_lines": 540376,
+          "over_450_sloc": 140,
+          "ordered_count_list_sha256": "fec87928ba33bff71ec647b22eaedec9698c31c2cf89b969557c05165ece31c0"
+        },
+        "test": {
+          "files": 1432,
+          "sloc": 514006,
+          "physical_lines": 577141,
+          "over_450_sloc": 254,
+          "ordered_count_list_sha256": "7fe4c0b326ee7ad1479412b7fa1f0c765f45228dc5382960b2ac39378e6dcf5c"
+        }
+      },
       "target": {
         "production_sloc_at_most": 357265,
         "test_sloc_at_most": 201320,
@@ -94,175 +164,239 @@
       },
       "pass": false
     },
-    "SBF4_bounded_audit": {
-      "input_count": 258,
-      "bytes": 22839791,
-      "counts": {
-        "verified": 234,
-        "plain_xml": 1,
-        "not_compiled": 1,
-        "needs_source_contract": 22
+    "atomic_audit_report": {
+      "forced_partial_write": "Forced exception after first physical character, not an actually full disk. Old left truncated final file, new leaves neither final nor tmp in all 3 pairs. Existing destination including publication race stays intact.",
+      "real_controller": "kritika_ctl.py build-turbo --xml-source <258 real XMLs> --audit-only --jobs 2 --output <new path>",
+      "normal": "234 verified + 1 plain + 22 need contract + 1 not compiled, correct exit 1. Six real 134466-byte reports plus final user controller physical SHA identical.",
+      "physical_sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210",
+      "W07": "Earlier durable full corpus 4125/6/522, not upgraded by read-only work."
+    },
+    "full_read_only_audit": {
+      "files": 4653,
+      "totals": {
+        "verified": 4124,
+        "needs_source_contract": 491,
+        "plain_xml": 6,
+        "not_compiled": 32
       },
-      "normal_exit": 1,
-      "report_sha256_utf8_lf": "e3b5fb45888d35e60d549da30abeed6d2b253dbdbc2998f217b5740638f0ea32",
-      "normal_median_seconds": {
-        "stock": 2.446,
-        "candidate": 2.548
-      },
-      "diagnostic": {
+      "each_rc": 1,
+      "six_canonical_reports_sha256": "0ad314c5eb60ec69a741ed7792006f1f10ad367cf0e46284c4bdd43f1ea91d10",
+      "medians": {
         "stock": {
-          "submitted_futures": 258,
-          "peak_unfinished_futures": 258,
-          "parent_python_peak_bytes": 850553
+          "elapsed_s": 188.678,
+          "peak_process_group_rss_B": 899608576,
+          "peak_parent_rss_B": 34725888
         },
         "candidate": {
-          "submitted_futures": 129,
-          "peak_unfinished_futures": 4,
-          "parent_python_peak_bytes": 608725
+          "elapsed_s": 216.388,
+          "peak_process_group_rss_B": 907665408,
+          "peak_parent_rss_B": 31236096
         }
       },
-      "registered_work_queue": [
+      "scope": "CP027 stock vs CP028 bounded queue, not this checkpoint final writer. Six full normal runs, sampled OS RSS every ~250ms. Development processes overlapped some legs, not CPU-isolated. Parent memory savings do not establish group RSS or throughput win. Raw report classifications are audit diagnostics, not durable W07."
+    },
+    "M20_candidate": {
+      "Edge": "159.0.4402.78",
+      "24_component_replays_pixel_equal": true,
+      "three_real_20s_pairs": [
         {
-          "pair": 1,
-          "side": "stock",
-          "rc": 1,
-          "tail": "AssertionError: unconsumed audit chunks: 17"
+          "round": 1,
+          "version": "baseline",
+          "seconds": 20,
+          "samples": 91,
+          "p95_ms": 0.11500000208616257,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "69f0d9614a158fd255151d9b46386f4e3bfae3955185798ba4346c4a87e07e0e",
+          "report_sha256": "4a7a1bf1fe090c693a43b8d74d7b4c957667eaddc95998530cd964bed0be2b5a",
+          "time": "2026-12-31T19:16:40.978608+00:00"
         },
         {
-          "pair": 1,
-          "side": "candidate",
-          "rc": 0,
-          "tail": "actual bounded pool: 17 files, compile peak=4, audit peak=4"
+          "round": 1,
+          "version": "feature",
+          "seconds": 20,
+          "samples": 91,
+          "p95_ms": 0.10999999940395355,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "019f57a70f30533a31de54f2b382a48ec584c60894ec7209361fffac4fdfcb6c",
+          "report_sha256": "cd573c5a1704689c2aaa10cd528cff2f30eeb788085325cd5e0c73e79899c453",
+          "time": "2026-12-31T19:17:08.468710+00:00"
         },
         {
-          "pair": 2,
-          "side": "candidate",
-          "rc": 0,
-          "tail": "actual bounded pool: 17 files, compile peak=4, audit peak=4"
+          "round": 2,
+          "version": "feature",
+          "seconds": 20,
+          "samples": 90,
+          "p95_ms": 0.125,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "810e4e9cdf9fd3c069166a85681ae3947444338408ac67bd9c9f1e129762e482",
+          "report_sha256": "64af6fe935731eaf625049f67625f91be2d46208286b0bdf4a358e624af7effd",
+          "time": "2026-12-31T19:17:36.047685+00:00"
         },
         {
-          "pair": 2,
-          "side": "stock",
-          "rc": 1,
-          "tail": "AssertionError: unconsumed audit chunks: 17"
+          "round": 2,
+          "version": "baseline",
+          "seconds": 20,
+          "samples": 90,
+          "p95_ms": 0.10000000149011612,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "18a9f946c2c26ff37ae362f08d6877ffa5e595236b4b9a25ec4bcb19d4f375ae",
+          "report_sha256": "4d657c1f47029c3cc9618f0fe769a37ef8e7430ede5889bc412cc30a9b80bcf8",
+          "time": "2026-12-31T19:18:03.167651+00:00"
         },
         {
-          "pair": 3,
-          "side": "stock",
-          "rc": 1,
-          "tail": "AssertionError: unconsumed audit chunks: 17"
+          "round": 3,
+          "version": "baseline",
+          "seconds": 20,
+          "samples": 91,
+          "p95_ms": 0.10999999940395355,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "24655c789dc4cec64eafccfa744e020e13fdf8eb805c309436c388e45357d1db",
+          "report_sha256": "43bb0ce05b2a05b91be98c8ade3b66d9308d9b997ab35ceaf4b3f8850fff97b0",
+          "time": "2026-12-31T19:18:30.703223+00:00"
         },
         {
-          "pair": 3,
-          "side": "candidate",
-          "rc": 0,
-          "tail": "actual bounded pool: 17 files, compile peak=4, audit peak=4"
+          "round": 3,
+          "version": "feature",
+          "seconds": 20,
+          "samples": 90,
+          "p95_ms": 0.10500000417232513,
+          "Edge": "159.0.4402.78",
+          "screenshot_sha256": "b93293969429ec778c35bba5e287437a49c19a8ddc308f66910780d0156e8c7c",
+          "report_sha256": "401ded4953991b7911b7acc3f05ff88c18b627617b8d4cfb928f346db29a5c6f",
+          "time": "2026-12-31T19:18:58.413490+00:00"
         }
       ],
-      "interpretation": "Bounded outstanding audit work, not proven throughput gain: sample timing was slower. Real user controller reported same source failures as stock, correctly returned nonzero. Parent Python peak is traced allocation, not process RSS. Full 4653-source audit has its own continuing paired run. Previous full durable W07 (4125+6+522) is not upgraded by read-only audit."
-    },
-    "M16": {
-      "status": "NOT PASSED; no 50-role measurement from this station",
-      "first_aborted_station": "Before registration, its retained input had zero accounts but six pre-existing unowned character rows; origin unknown, no values read or reused.",
-      "clean_replacement": {
-        "sha256": "516ad6e8adaeea3915b07efa342b8e72a8ed92acb353877ca7ac20cfa258c232",
-        "bytes": 914968576,
-        "empty": {
-          "account": 0,
-          "game_character": 0,
-          "character_inventory": 0,
-          "track2_mail": 0,
-          "observed_frame": 0
-        },
-        "retained_static_tables": 563
+      "median_20s_p95_ms": {
+        "baseline": 0.10999999940395355,
+        "feature": 0.10999999940395355
       },
-      "actual_registration_attempts_issued": 25,
-      "successful_regular_roles": 2,
-      "HTTP_429": 23,
-      "admission": "HTTP registration limit honored; no bypass, config edits, repeated pressure or counting failed attempts as sockets. No GC pause P99, fifty-account conservation, write latency, or kick rate from this run."
+      "decision": {
+        "scope": "Selected only if complete 3 ordinary real pairs, same-work 24 deterministic visual replays, median >=10% lower, better in 2/3 paired legs, and worst candidate sample not worse. Exact unrounded 0.080 target distinct. Minor dev lookup requests occurred on host, not an isolated bench.",
+        "samples_by_side": {
+          "baseline": [
+            0.11500000208616257,
+            0.10000000149011612,
+            0.10999999940395355
+          ],
+          "feature": [
+            0.10999999940395355,
+            0.125,
+            0.10500000417232513
+          ]
+        },
+        "better_pairs": 2,
+        "median_change_pct": 0.0,
+        "worst_by_side": {
+          "baseline": 0.11500000208616257,
+          "feature": 0.125
+        },
+        "all_feature_at_most_target": false,
+        "selected": false
+      },
+      "global_M20_pass": false
     }
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
   "receipts": {
-    "cp028-owned-xml/verified.json": {
-      "bytes": 9771,
-      "sha256": "7faf5935cd43cf68c83c21e3fe5f3ccf227ecd252cdcee02b64e7fd8bf808c70"
+    "cp029-commerce-repaired/results.json": {
+      "bytes": 5736,
+      "sha256": "798b3df99d3b952d957175d01dbce2c3257d13c34968c0a23d3a3e2bc038558d"
     },
-    "cp028-owned-xml/results.json": {
-      "bytes": 13165,
-      "sha256": "eab2b302b6e83a2bb6ff6e8c872b84f765128b745140ca91a583c1ac093c55de"
+    "cp029-commerce-repaired/run.py": {
+      "bytes": 2690,
+      "sha256": "8abc94b42f3b3950de1f4148ebc030ddb3c882b87f42e2e91eeb5f21269a294f"
     },
-    "cp028-owned-xml/inputs.json": {
-      "bytes": 2316,
-      "sha256": "5404bcd7e536261dad18b10bf948f134c70431c0dbcb402ba3b08443191ac848"
+    "cp029-commerce-repaired/genuine-inputs.json": {
+      "bytes": 440,
+      "sha256": "63910e6975b3b5afabe51feefdc5fceb5a646ce7d79feb514c7c092f31fbc579"
     },
-    "cp028-owned-xml/run.py": {
-      "bytes": 2906,
-      "sha256": "4c3ef7f682e280e003ec8366ce5a57138ca3959519dd5852318fdfc622db95ac"
+    "cp029-commerce-repaired/genuine-item-ids.txt": {
+      "bytes": 8713,
+      "sha256": "8fab2ea28913d4ced5dceccf121297b176a3d414df97f14a4af82d605736511c"
     },
-    "cp028-owned-xml/StageProof.java": {
-      "bytes": 1603,
-      "sha256": "261367d627fce7c4639367eb5813fa55f49fefd328fa41e91cfc4fef04aa825b"
+    "cp029-commerce-repaired/CalendarProof.java": {
+      "bytes": 1682,
+      "sha256": "4dd265742de19d0492653a7bc9170ef2f9820fcc34ca6f22a7f2f2d6c26969ed"
     },
-    "cp028-owned-xml/CatalogProof.java": {
-      "bytes": 3780,
-      "sha256": "8ae718305efa75b6a8c1cf9c223209ea21c4a955b50d598d487e81b64c323ada"
+    "cp029-commerce-repaired/GrantProof.java": {
+      "bytes": 4248,
+      "sha256": "ae02f0764518c2958822e48b749a670a331fb271b1ddf6380103a0afb5c1503f"
     },
-    "cp028-owned-xml/CombatTextProof.java": {
-      "bytes": 1086,
-      "sha256": "d9391486daac9229669786cb17700f239163dab8c1d9dbf287354d9997a86c3b"
+    "cp029-commerce-repaired/OrdinaryFlows.java": {
+      "bytes": 1087,
+      "sha256": "34087d62964e106137760bc3c4cae77a6230d7d19aa1c166dea9c9abe6f5d55f"
     },
-    "cp028-owned-xml/RegisteredProof.java": {
-      "bytes": 408,
-      "sha256": "fec47e3434f636eed3562449e952c13f52771e3da4ace9cacfef7ab18fa508b2"
+    "cp029-commerce-repaired/registered-attendance.json": {
+      "bytes": 378,
+      "sha256": "5fa2ce9aa781695471b4249a74d8520b2f34e748aae47477f8f1aa9e716b18ae"
     },
-    "cp028-owned-xml/schema-observations.json": {
-      "bytes": 13579,
-      "sha256": "b43b64f5a3cc974d7890d77a72994aba6845c2c3de1a067c06d42904f1785e0e"
+    "cp029-commerce-repaired/full-after-repair/results.json": {
+      "bytes": 1089,
+      "sha256": "5ab66f219d804fc8ae923e2b679368d3ae600ca53b5d59f67f26a7d452a50631"
     },
-    "cp028-ship-final/build.log": {
-      "bytes": 108,
-      "sha256": "0d88a7ac56dd7ee8c3f445efe3eac3d5049d453c82e92795030e14a768c535d7"
+    "cp029-commerce-repaired/full-after-repair/run.py": {
+      "bytes": 1257,
+      "sha256": "acbb0a559aa5fedc91834a0a7409c692811b8b799a9f5c3146890eef3b461142"
     },
-    "cp028-owned-sloc/current.json": {
+    "cp029-stock-commerce/results.json": {
+      "bytes": 5554,
+      "sha256": "64df7a6a3e018df952a178b12406ddd9ed5a6747a3a33d9b582e19e3169a8cdc"
+    },
+    "cp029-audit-publish/result.json": {
+      "bytes": 2420,
+      "sha256": "8a3b6835e3c64fcecd2fcf3d5551c9df344a180859535747e2e5dd316b4380c0"
+    },
+    "cp029-audit-publish/normal-user-final.json": {
+      "bytes": 134466,
+      "sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210"
+    },
+    "cp029-audit-publish/normal-user-run.log": {
+      "bytes": 358,
+      "sha256": "3c12def77f01a07cc7d3b9e13d5342e0f023a49fd276edd371c9f18fc0e1c7ce"
+    },
+    "cp029-audit-publish/run.py": {
+      "bytes": 1891,
+      "sha256": "85e32c4e07124ccda178a3ba626047c9837551149fdb2a21fb0ce079c5faf2f5"
+    },
+    "cp029-ship-reward-corrected/build.log": {
+      "bytes": 119,
+      "sha256": "93aca97fee0705a5453d8cd4143d1ff39080e09865ea2b93ddb5390a0ffd3872"
+    },
+    "cp029-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "81895efcc088456125da0292bea0b0bc6d025faa2c4b3448fd81b15ef06fcfd9"
+      "sha256": "3ed46bcee6c9d394f178a2206131495c02ae0b4388a7364eeb7faf295d7febbe"
     },
-    "cp028-audit-queue/results.json": {
-      "bytes": 3728,
-      "sha256": "88e69f9ecde4459b3be1181ab380cf009b4cf0d6076a7ac05aca4d331f95bc46"
+    "cp029-g54-format/pixel/proof.json": {
+      "bytes": 14933,
+      "sha256": "a7ea80e86b0ff60be6853d1a00770aacfbccd47800838071c498ac9f914e4c0e"
     },
-    "cp028-audit-queue/bounds.json": {
-      "bytes": 795,
-      "sha256": "3ad730ee3840f91d5deada794a803bfc0560dfa3b161a26a049552e0d90191ea"
+    "cp029-g54-format/pixel/run.py": {
+      "bytes": 2046,
+      "sha256": "012416a38e8c63c98a8337195c13f72316f5c8ac26e217bc19605c099ed4fdf8"
     },
-    "cp028-audit-queue/pairs.py": {
-      "bytes": 2902,
-      "sha256": "b8353ddfd0a041d421b1767b594e65baac808d8fdf6c1e1de6dbcb12a7421e4b"
+    "cp029-g54-format/candidate.js": {
+      "bytes": 13784,
+      "sha256": "2938a205da0c259fd574d4b2b1680c71a48a75fcb40cccc24c3f215f0d44191d"
     },
-    "cp028-audit-queue/probe.py": {
-      "bytes": 1455,
-      "sha256": "c91f30b1105357b5d3b3468d591ec8c2298418923d45e5a3a913ad86217348e9"
+    "cp029-g54-format/measure.py": {
+      "bytes": 5135,
+      "sha256": "05f77d71cad96c380f79a2021e75d7a6e48cc5aa32060df1176496885afcd092"
     },
-    "cp028-audit-queue/sample-inputs.json": {
-      "bytes": 36612,
-      "sha256": "603a7ff14c074a0bebf4528c9865fa5da2bd251defb47192719db4fce6338b04"
+    "cp028-audit-queue/full/full.json": {
+      "bytes": 3855,
+      "sha256": "76a5f731323ef5f6e83c75af8f7fda7f51ae67fbf6ccc85e2690077359510f31"
     },
-    "cp028-audit-queue/full-at-pair.json": {
-      "bytes": 322,
-      "sha256": "b22b169e81a3af2a55fd84c28c04f0e1a3dd58660710fb866b76ad514c7b6edc"
+    "cp028-audit-queue/full/full.py": {
+      "bytes": 2577,
+      "sha256": "6560055d7356042c28179492e4835df4c8f3c4ca78ee15e11fec468e94bbd6c9"
     },
-    "cp028-fifty-role-mixed/mix.json": {
-      "bytes": 2621,
-      "sha256": "3f1edf7c5ef1880c3a76441ff0ed8a708156131377fed62cb326f8f49dbeb24d"
+    "cp029-g54-format/edge-run.json": {
+      "bytes": 5121,
+      "sha256": "4ef377b9c92c969adaad4007301976f2d8fe653c62ca2820da6be153b85e6f11"
     },
-    "cp027-fifty-role-mixed/mix.json": {
-      "bytes": 730,
-      "sha256": "e6e9373da1fa7aff1ba8221ec83d7c6b92799314a520e465adf4ade946d665f1"
-    },
-    "cp028-fifty-role-mixed/seed-proof.json": {
-      "bytes": 578,
-      "sha256": "1bffb9c967293b08486212cca1f5c79149c38eef6bdf7260223de6ffadcf497a"
+    "cp029-g54-format/decision.json": {
+      "bytes": 736,
+      "sha256": "25f949755d4d7957c73e1aa86b81405608f81ff15b92c42764be5aadb8f977c8"
     }
   }
 }

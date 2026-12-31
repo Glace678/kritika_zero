@@ -14,6 +14,7 @@ import java.time.format.DateTimeParseException;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import org.jfzr.economy.SaleSchedule;
 import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.FeaturePackets;
@@ -349,8 +350,7 @@ public final class InventoryCapacityDao {
             && policy.salePeriodMicros() < RoleProtocolDefaults.micros(now))) {
       return false;
     }
-    if (!SessionValuesDao.withinLimitWeek(policy.limitWeek(), now.getDayOfWeek())
-        || !SessionValuesDao.withinLimitTime(policy.limitTime(), now.toLocalTime())) {
+    if (!SaleSchedule.allows(policy.limitWeek(), policy.limitTime(), now)) {
       return false;
     }
     if (policy.isBuyableVip() != 0 && !hasActiveVip(connection, accountId, now)) {

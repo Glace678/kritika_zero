@@ -388,11 +388,16 @@ public final class P12AttendanceRouletteRegression {
               + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
               + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
               + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
-      st.execute(
-          "INSERT INTO ItemInfo VALUES (101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, "
-              + maxPossessionLimit
-              + ", 'RARE', 100.0)");
+      insertRewardCatalogItem(st, maxPossessionLimit);
     }
+  }
+
+  private static void insertRewardCatalogItem(Statement st, int maxPossessionLimit)
+      throws SQLException {
+    st.execute(
+        "INSERT INTO ItemInfo VALUES (101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, "
+            + maxPossessionLimit
+            + ", 'RARE', 100.0)");
   }
 
   private static void verifyWaveRouterWireRoundTrip(Path tempDir) throws Exception {
@@ -749,6 +754,13 @@ public final class P12AttendanceRouletteRegression {
     Files.deleteIfExists(Path.of(dbPath + "-shm"));
   }
 
+  private static void assertRewardRows(Database db, int expected) throws SQLException {
+    check(scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette") == expected,
+        "persisted attendance rows=" + expected);
+    check(scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == expected,
+        "persisted reward log rows=" + expected);
+  }
+
   private static void verifyMissingStockAndCatalogFailClosed(Path tempDir) throws Exception {
     Path noStockDb = tempDir.resolve("roulette-nostock.db");
     Path missingItemDb = tempDir.resolve("roulette-noitem.db");
@@ -759,12 +771,7 @@ public final class P12AttendanceRouletteRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
       assertSpinRejected(service, dao, actorId, "missing stock tables");
-      check(
-          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette") == 0,
-          "missing stock tables rolls back p12_attendance_roulette");
-      check(
-          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 0,
-          "missing stock tables rolls back reward log");
+      assertRewardRows(db, 0);
     } finally {
       deleteDbFiles(noStockDb);
     }
@@ -777,15 +784,19 @@ public final class P12AttendanceRouletteRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
       assertSpinRejected(service, dao, actorId, "missing ItemInfo catalog row");
-      check(
-          scalarInt(db, "SELECT gold FROM game_character WHERE id=" + actorId) == 1000,
-          "missing ItemInfo rolls back gold");
-      check(
-          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette") == 0,
-          "missing ItemInfo rolls back p12_attendance_roulette");
-      check(
-          scalarInt(db, "SELECT count(*) FROM p12_attendance_roulette_reward_log") == 0,
-          "missing ItemInfo rolls back reward log");
+      assertStockUnchanged(db, actorId, 1000, 0, "missing catalog");
+      assertRewardRows(db, 0);
+
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        insertRewardCatalogItem(st, 999);
+      }
+      int spin = P12EventSessionService.OP_EVENT_ATTEND_ROULETTE;
+      check(intVal(call(service, dao, actorId, spin), "Result") == 0, "catalog repair permits retry");
+      check(intVal(call(service, dao, actorId, spin), "Result")
+          == P12AttendanceRouletteService.RESULT_ALREADY_ATTENDED_TODAY, "repeat does not pay twice");
+      var reward = P12AttendanceRouletteService.rewardForPosition(1);
+      assertStockUnchanged(db, actorId, Math.toIntExact(1000 + reward.gold()), reward.count(), "retry");
+      assertRewardRows(db, 1);
     } finally {
       deleteDbFiles(missingItemDb);
     }

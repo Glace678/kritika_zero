@@ -14,6 +14,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.jfzr.data.dao.RewardItemCatalog;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
@@ -297,7 +298,7 @@ public final class L024SpecialTimeAttackService {
     }
     List<P12StockSaveBridge.InventorySlotSync> synced = new ArrayList<>();
     for (Award item : items) {
-      if (!L024SpecialTimeAttackStore.canGrantStockItem(connection, item.id())) {
+      if (!RewardItemCatalog.canGrant(connection, item.id())) {
         throw new BusinessRejectionException("item not grantable in stock catalog: " + item.id());
       }
       synced.addAll(deliverStockItem(connection, characterId, item));

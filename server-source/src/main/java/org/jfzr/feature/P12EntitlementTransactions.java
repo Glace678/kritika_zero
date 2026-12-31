@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.WeakHashMap;
+import org.jfzr.economy.SaleSchedule;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -1026,8 +1027,7 @@ final class P12EntitlementTransactions {
                 || CashShopCatalogPolicy.withinSalePeriodMicros(
                     row.salePeriodMicros(), session.nowDateTime));
     if (!windowOk
-        || !CashShopCatalogPolicy.withinLimitWeek(row.limitWeek(), session.nowDateTime.getDayOfWeek())
-        || !CashShopCatalogPolicy.withinLimitTime(row.limitTime(), session.nowDateTime.toLocalTime())) {
+        || !SaleSchedule.allows(row.limitWeek(), row.limitTime(), session.nowDateTime)) {
       return CONSTRAINT_OUTSIDE_SALE_WINDOW;
     }
     return CONSTRAINT_OK;

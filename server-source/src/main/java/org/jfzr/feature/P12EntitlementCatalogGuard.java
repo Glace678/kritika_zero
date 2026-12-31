@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.economy.SaleSchedule;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12EntitlementTransactions.EntitlementOffer;
@@ -849,8 +850,7 @@ final class P12EntitlementCatalogGuard {
   static boolean isWithinSaleWindow(
       String startText, String endText, String limitWeek, String limitTime, LocalDateTime now) {
     return CashShopCatalogPolicy.withinSalePeriod(startText, endText, now)
-        && CashShopCatalogPolicy.withinLimitWeek(limitWeek, now.getDayOfWeek())
-        && CashShopCatalogPolicy.withinLimitTime(limitTime, now.toLocalTime());
+        && SaleSchedule.allows(limitWeek, limitTime, now);
   }
 
   private static boolean isWithinSaleWindow(CatalogOffer offer, LocalDateTime now) {

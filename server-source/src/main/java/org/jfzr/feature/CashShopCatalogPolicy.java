@@ -7,19 +7,17 @@ package org.jfzr.feature;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.time.DayOfWeek;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import org.jfzr.economy.SaleSchedule;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.RoleProtocolDefaults;
 
@@ -28,8 +26,6 @@ final class CashShopCatalogPolicy {
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
   private static final DateTimeFormatter DATE_TIME_MIN =
       DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
-  private static final DateTimeFormatter ISO_TIME_SEC = DateTimeFormatter.ofPattern("H:mm:ss");
-  private static final DateTimeFormatter ISO_TIME_MIN = DateTimeFormatter.ofPattern("H:mm");
 
   private CashShopCatalogPolicy() {}
 
@@ -327,10 +323,7 @@ final class CashShopCatalogPolicy {
     if (!withinSalePeriod(offer.salePeriodStart(), offer.salePeriodEnd(), now)) {
       return false;
     }
-    if (!withinLimitWeek(offer.limitWeek(), now.getDayOfWeek())) {
-      return false;
-    }
-    if (!withinLimitTime(offer.limitTime(), now.toLocalTime())) {
+    if (!SaleSchedule.allows(offer.limitWeek(), offer.limitTime(), now)) {
       return false;
     }
     return offer.isBuyableVip() == 0 || hasActiveVip(connection, accountId, now);
@@ -362,8 +355,7 @@ final class CashShopCatalogPolicy {
       return false;
     }
     if (!withinSalePeriod(product.salePeriodStart(), product.salePeriodEnd(), now)
-        || !withinLimitWeek(product.limitWeek(), now.getDayOfWeek())
-        || !withinLimitTime(product.limitTime(), now.toLocalTime())) {
+        || !SaleSchedule.allows(product.limitWeek(), product.limitTime(), now)) {
       return false;
     }
     return product.isBuyableVip() == 0
@@ -501,112 +493,6 @@ final class CashShopCatalogPolicy {
         return LocalDateTime.parse(value, DATE_TIME_MIN);
       }
       return LocalDateTime.parse(value, DATE_TIME_SEC);
-    } catch (DateTimeParseException invalid) {
-      return null;
-    }
-  }
-
-  static boolean withinLimitWeek(String raw, DayOfWeek currentDay) {
-    if (raw == null || raw.isBlank()) {
-      return true;
-    }
-    EnumSet<DayOfWeek> allowed = EnumSet.noneOf(DayOfWeek.class);
-    String[] tokens = raw.trim().split("[,;|/\\s]+");
-    for (String token : tokens) {
-      if (token.isEmpty() || !addDayToken(allowed, token)) {
-        return false;
-      }
-    }
-    return !allowed.isEmpty() && allowed.contains(currentDay);
-  }
-
-  private static boolean addDayToken(EnumSet<DayOfWeek> target, String token) {
-    int dash = token.indexOf('-');
-    if (dash < 0) {
-      DayOfWeek day = parseDayOfWeek(token);
-      if (day == null) {
-        return false;
-      }
-      target.add(day);
-      return true;
-    }
-    DayOfWeek start = parseDayOfWeek(token.substring(0, dash));
-    DayOfWeek end = parseDayOfWeek(token.substring(dash + 1));
-    if (start == null || end == null) {
-      return false;
-    }
-    DayOfWeek cursor = start;
-    target.add(cursor);
-    while (cursor != end) {
-      cursor = cursor.plus(1);
-      target.add(cursor);
-    }
-    return true;
-  }
-
-  private static DayOfWeek parseDayOfWeek(String raw) {
-    return switch (raw.trim().toUpperCase(Locale.ROOT)) {
-      case "1", "MON", "MONDAY" -> DayOfWeek.MONDAY;
-      case "2", "TUE", "TUES", "TUESDAY" -> DayOfWeek.TUESDAY;
-      case "3", "WED", "WEDNESDAY" -> DayOfWeek.WEDNESDAY;
-      case "4", "THU", "THUR", "THURS", "THURSDAY" -> DayOfWeek.THURSDAY;
-      case "5", "FRI", "FRIDAY" -> DayOfWeek.FRIDAY;
-      case "6", "SAT", "SATURDAY" -> DayOfWeek.SATURDAY;
-      case "0", "7", "SUN", "SUNDAY" -> DayOfWeek.SUNDAY;
-      default -> null;
-    };
-  }
-
-  static boolean withinLimitTime(String raw, LocalTime currentTime) {
-    if (raw == null || raw.isBlank()) {
-      return true;
-    }
-    String[] windows = raw.trim().split("[,;]+");
-    boolean matched = false;
-    for (String window : windows) {
-      String trimmed = window.trim();
-      if (trimmed.isEmpty()) {
-        return false;
-      }
-      Boolean hit = matchesTimeWindow(trimmed, currentTime);
-      if (hit == null) {
-        return false;
-      }
-      if (hit) {
-        matched = true;
-      }
-    }
-    return matched;
-  }
-
-  private static Boolean matchesTimeWindow(String window, LocalTime currentTime) {
-    int sep = window.indexOf('-');
-    if (sep < 0) {
-      sep = window.indexOf('~');
-    }
-    if (sep <= 0 || sep >= window.length() - 1) {
-      return null;
-    }
-    LocalTime start = parseClockTime(window.substring(0, sep));
-    LocalTime end = parseClockTime(window.substring(sep + 1));
-    if (start == null || end == null) {
-      return null;
-    }
-    if (!start.isAfter(end)) {
-      return !currentTime.isBefore(start) && !currentTime.isAfter(end);
-    }
-    return !currentTime.isBefore(start) || !currentTime.isAfter(end);
-  }
-
-  private static LocalTime parseClockTime(String raw) {
-    String value = raw.trim();
-    if ("24:00".equals(value) || "24:00:00".equals(value)) {
-      return LocalTime.MAX;
-    }
-    try {
-      return value.chars().filter(ch -> ch == ':').count() == 2
-          ? LocalTime.parse(value, ISO_TIME_SEC)
-          : LocalTime.parse(value, ISO_TIME_MIN);
     } catch (DateTimeParseException invalid) {
       return null;
     }

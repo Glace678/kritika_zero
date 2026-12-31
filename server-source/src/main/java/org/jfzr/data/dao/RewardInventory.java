@@ -66,7 +66,7 @@ public final class RewardInventory {
     if (enhanceLevel < 0) {
       throw new IllegalArgumentException("Negative enhance level");
     }
-    var reward = readRewardDefinition(connection, item);
+    var reward = RewardItemCatalog.require(connection, item);
     if (reward.maxPossession() > 0
         && Math.addExact(totalCount(connection, owner, item), quantity) > reward.maxPossession()) {
       throw new Full();
@@ -84,18 +84,6 @@ public final class RewardInventory {
       all.addAll(created);
     }
     return new GiveOutcome(all, created);
-  }
-
-  static String defaultGrade(Connection connection, String item) throws Exception {
-    String sql =
-        "SELECT i.Grade FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab"
-            + " AND m.code<>'PENDING' WHERE i.Id=? ORDER BY i.row_id LIMIT 1";
-    try (PreparedStatement findItem = connection.prepareStatement(sql)) {
-      findItem.setString(1, item);
-      try (ResultSet rows = findItem.executeQuery()) {
-        return rows.next() ? rows.getString(1) : null;
-      }
-    }
   }
 
   static String normalizeGrade(String grade, String defaultGrade) {
@@ -184,7 +172,7 @@ public final class RewardInventory {
 
   public static long totalCount(Connection connection, long owner, String item) throws Exception {
     long bagTotal = bagTotalCount(connection, owner, item);
-    if (!tableExists(connection, "p8_bank_item")) {
+    if (!TradeModels.tableExists(connection, "p8_bank_item")) {
       return bagTotal;
     }
     return Math.addExact(bagTotal, personalBankCount(connection, owner, item));
@@ -217,18 +205,6 @@ public final class RewardInventory {
       }
     }
   }
-
-  private static boolean tableExists(Connection connection, String tableName) throws Exception {
-    try (PreparedStatement findTable =
-        connection.prepareStatement(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
-      findTable.setString(1, tableName);
-      try (ResultSet currentRows = findTable.executeQuery()) {
-        return currentRows.next();
-      }
-    }
-  }
-
 
   private static String expiryFilter(Connection connection, boolean allowExpirable)
       throws Exception {
@@ -285,40 +261,7 @@ public final class RewardInventory {
   private record StackCandidate(
       FeatureDb.InvRow row, String grade, int enhanceLevel, boolean hasInstanceStatus) {}
 
-  private record RewardDefinition(
-      long rowId, int tab, int maxStack, int maxPossession, String grade, double durability) {}
-
   private record RewardStackTarget(String grade, int enhanceLevel, boolean allowMerge) {}
-
-  private static RewardDefinition readRewardDefinition(Connection connection, String giveKey)
-      throws Exception {
-    long identifier;
-    int number;
-    int currentNumber;
-    int localNumber;
-    String text;
-    double amount;
-    try (PreparedStatement findItemInfo =
-        connection.prepareStatement(
-            "SELECT i.row_id,m.tab_value,i.MaxStackCount,i.MaxPossessionLimit,i.Grade,i.EquipInfo_MaxDurability FROM ItemInfo i JOIN inventory_tab_map m ON m.code=i.InventoryTab AND m.code<>'PENDING' WHERE i.Id=? ORDER BY i.row_id LIMIT 1")) {
-      findItemInfo.setString(1, giveKey);
-
-      try (ResultSet currentRows = findItemInfo.executeQuery()) {
-        if (!currentRows.next()) {
-          throw new IllegalArgumentException("Unknown reward item or inventory tab: " + giveKey);
-        }
-
-        identifier = currentRows.getLong(1);
-        number = currentRows.getInt(2);
-        currentNumber = Math.max(1, currentRows.getInt(3));
-        localNumber = currentRows.getInt(4);
-        text = currentRows.getString(5);
-        amount = currentRows.getDouble(6);
-      }
-    }
-
-    return new RewardDefinition(identifier, number, currentNumber, localNumber, text, amount);
-  }
 
   private static List<StackCandidate> stackCandidates(
       Connection connection, long owner, String item, String expiryPredicate) throws Exception {
@@ -329,7 +272,7 @@ public final class RewardInventory {
             ? "COALESCE(ci.enhance_level,0)"
             : "0";
     String statusExpr =
-        tableExists(connection, "equipment_instance_status")
+        TradeModels.tableExists(connection, "equipment_instance_status")
             ? "EXISTS(SELECT 1 FROM equipment_instance_status eis WHERE eis.instance_id=ci.id)"
             : "0";
     String sql = "SELECT ci.id,ci.slot_index,ci.tab,ci.item_row_id,ci.item_id,ci.stack_count,"
@@ -354,7 +297,7 @@ public final class RewardInventory {
   }
 
   private static int fillRewardStacks(Connection connection, long owner, String item, int remaining,
-      RewardDefinition reward, RewardStackTarget target, int capacity,
+      RewardItemCatalog.Definition reward, RewardStackTarget target, int capacity,
       List<FeatureDb.InventoryChange> changes) throws Exception {
     for (var candidate : stackCandidates(connection, owner, item, expiryFilter(connection, false))) {
       if (remaining == 0) {
@@ -381,7 +324,7 @@ public final class RewardInventory {
   }
 
   private static boolean canTopUp(
-      StackCandidate candidate, RewardDefinition reward, RewardStackTarget target, int capacity) {
+      StackCandidate candidate, RewardItemCatalog.Definition reward, RewardStackTarget target, int capacity) {
     var row = candidate.row();
     return !row.equipped()
         && row.tab() == reward.tab()
@@ -423,7 +366,7 @@ public final class RewardInventory {
       """;
 
   private static void allocateRewardStacks(Connection connection, long owner, String item, int remaining,
-      RewardDefinition reward, RewardStackTarget target, int capacity,
+      RewardItemCatalog.Definition reward, RewardStackTarget target, int capacity,
       List<FeatureDb.InventoryChange> changes) throws Exception {
     var occupied = occupiedSlots(connection, owner, reward.tab());
     InventorySerialAllocator.ensureSchema(connection);
@@ -451,7 +394,7 @@ public final class RewardInventory {
   }
 
   private static FeatureDb.InvRow insertStack(PreparedStatement insert, Statement ids, long owner,
-      long serial, String item, RewardDefinition reward, RewardStackTarget target,
+      long serial, String item, RewardItemCatalog.Definition reward, RewardStackTarget target,
       boolean hasEnhanceLevel, int slot, int stack) throws Exception {
     String persistedGrade = target.grade().isEmpty() ? reward.grade() : target.grade();
     insert.setLong(1, owner);

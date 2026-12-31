@@ -15,17 +15,13 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
-import java.time.DayOfWeek;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.Base64;
-import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Optional;
@@ -59,8 +55,6 @@ public final class SessionValuesDao {
       ConcurrentHashMap.newKeySet();
   private static final Object SECOND_PASSWORD_SCHEMA_LOCK = new Object();
   private static final AtomicLong SECOND_PASSWORD_SCHEMA_ENSURE_COUNT = new AtomicLong();
-  private static final DateTimeFormatter CLOCK_SEC = DateTimeFormatter.ofPattern("H:mm:ss");
-  private static final DateTimeFormatter CLOCK_MIN = DateTimeFormatter.ofPattern("H:mm");
   private static final LocalDateTime MAX_RESET_EFFECTIVE_UTC =
       LocalDateTime.of(9999, 12, 31, 23, 59, 59);
   private static final long MAX_RESET_EFFECTIVE_EPOCH_MS =
@@ -1145,108 +1139,4 @@ public final class SessionValuesDao {
   public record DyePurchase(boolean success, int before, int after, int price, int cash) {}
 
   public record Fatigue(int base, int membership, int baseMax, int membershipMax, int spent) {}
-
-  static boolean withinLimitWeek(String raw, DayOfWeek currentDay) {
-    if (raw == null || raw.isBlank()) {
-      return true;
-    }
-    EnumSet<DayOfWeek> allowed = EnumSet.noneOf(DayOfWeek.class);
-    for (String token : raw.trim().split("[,;|/\\s]+")) {
-      if (token.isEmpty() || !addDayToken(allowed, token)) {
-        return false;
-      }
-    }
-    return !allowed.isEmpty() && allowed.contains(currentDay);
-  }
-
-  private static boolean addDayToken(EnumSet<DayOfWeek> target, String token) {
-    int dash = token.indexOf('-');
-    if (dash < 0) {
-      DayOfWeek day = parseDayOfWeek(token);
-      if (day == null) {
-        return false;
-      }
-      target.add(day);
-      return true;
-    }
-    DayOfWeek start = parseDayOfWeek(token.substring(0, dash));
-    DayOfWeek end = parseDayOfWeek(token.substring(dash + 1));
-    if (start == null || end == null) {
-      return false;
-    }
-    DayOfWeek cursor = start;
-    target.add(cursor);
-    while (cursor != end) {
-      cursor = cursor.plus(1);
-      target.add(cursor);
-    }
-    return true;
-  }
-
-  private static DayOfWeek parseDayOfWeek(String raw) {
-    return switch (raw.trim().toUpperCase(Locale.ROOT)) {
-      case "1", "MON", "MONDAY" -> DayOfWeek.MONDAY;
-      case "2", "TUE", "TUES", "TUESDAY" -> DayOfWeek.TUESDAY;
-      case "3", "WED", "WEDNESDAY" -> DayOfWeek.WEDNESDAY;
-      case "4", "THU", "THUR", "THURS", "THURSDAY" -> DayOfWeek.THURSDAY;
-      case "5", "FRI", "FRIDAY" -> DayOfWeek.FRIDAY;
-      case "6", "SAT", "SATURDAY" -> DayOfWeek.SATURDAY;
-      case "0", "7", "SUN", "SUNDAY" -> DayOfWeek.SUNDAY;
-      default -> null;
-    };
-  }
-
-  static boolean withinLimitTime(String raw, LocalTime currentTime) {
-    if (raw == null || raw.isBlank()) {
-      return true;
-    }
-    boolean matched = false;
-    for (String window : raw.trim().split("[,;]+")) {
-      String trimmed = window.trim();
-      if (trimmed.isEmpty()) {
-        return false;
-      }
-      Boolean hit = matchesTimeWindow(trimmed, currentTime);
-      if (hit == null) {
-        return false;
-      }
-      if (hit) {
-        matched = true;
-      }
-    }
-    return matched;
-  }
-
-  private static Boolean matchesTimeWindow(String window, LocalTime currentTime) {
-    int sep = window.indexOf('-');
-    if (sep < 0) {
-      sep = window.indexOf('~');
-    }
-    if (sep <= 0 || sep >= window.length() - 1) {
-      return null;
-    }
-    LocalTime start = parseClockTime(window.substring(0, sep));
-    LocalTime end = parseClockTime(window.substring(sep + 1));
-    if (start == null || end == null) {
-      return null;
-    }
-    if (!start.isAfter(end)) {
-      return !currentTime.isBefore(start) && !currentTime.isAfter(end);
-    }
-    return !currentTime.isBefore(start) || !currentTime.isAfter(end);
-  }
-
-  private static LocalTime parseClockTime(String raw) {
-    String value = raw.trim();
-    if ("24:00".equals(value) || "24:00:00".equals(value)) {
-      return LocalTime.MAX;
-    }
-    try {
-      return value.chars().filter(ch -> ch == ':').count() == 2
-          ? LocalTime.parse(value, CLOCK_SEC)
-          : LocalTime.parse(value, CLOCK_MIN);
-    } catch (DateTimeParseException invalid) {
-      return null;
-    }
-  }
 }
