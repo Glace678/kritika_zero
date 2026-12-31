@@ -248,11 +248,11 @@ public final class CashExchangeExpiryIsolationRegression {
     check(P12StockSaveBridge.buyCashExchangeGoldAtomic(
         dao, 205, buyId, "bridge-buy:" + buyId, 40L).applied(),
         "bridge buy settled order");
-    // Confirm stale LISTED meta rows exist from legacy bridge path.
+    // Confirm legacy bridge cancel left stale LISTED meta while wired bridge buy synced meta to MATCHED.
     check("LISTED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", cancelId)),
         "legacy bridge cancel left meta LISTED");
-    check("LISTED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", buyId)),
-        "legacy bridge buy left meta LISTED");
+    check("MATCHED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", buyId)),
+        "wired bridge buy synced meta to MATCHED");
 
     // Any write attempt against p12_cash_exchange_order during sweep must fail if candidates were not filtered.
     exec(db, "CREATE TRIGGER forbid_terminal_order_write BEFORE UPDATE ON p12_cash_exchange_order"

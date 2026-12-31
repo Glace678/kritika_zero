@@ -20,6 +20,7 @@ import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.redteam.guards.L068_SameAccountGuard;
 
 /**
  * Feature-flagged, rollback-safe atomic bridge between Phase 12 Waves 1-5 economy/inventory/trade
@@ -240,45 +241,8 @@ public final class P12StockSaveBridge {
   static StockActionResult buyQuotedGoldAtomic(
       P12WaveStateDao stateDao, int buyerId, long orderId, String idemKey,
       long declaredGold, long declaredDiaCost) {
-    if (!isEnabled() || stateDao == null || buyerId <= 0 || orderId <= 0L) {
-      return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
-    }
-    if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)) {
-      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
-    }
-    long nowMillis = System.currentTimeMillis();
-    try {
-      return stateDao.runAtomic(
-          true,
-          connection -> {
-            if (!TradeModels.tableExists(connection, "game_character")) {
-              return new StockActionResult(Outcome.NOT_APPLICABLE, 0L, 0L);
-            }
-            if (!StockLedgerRows.hasStockCharacter(connection, buyerId)) {
-              throw new BusinessRejectionException("Unknown stock owner");
-            }
-            if (!StockLedgerRows.claimIdemInTx(connection, buyerId, idemKey, "CashExchange.BuyGold", nowMillis)) {
-              throw new BusinessRejectionException("Duplicate BuyGold idempotency key");
-            }
-            P12CashExchange.assertOrderNotExpiredInTx(connection, orderId, nowMillis);
-            P12WaveStateDao.CashExchangeOrderRow order =
-                StockLedgerRows.matchListedOrderInTx(connection, orderId, nowMillis);
-            if (order == null) {
-              throw new BusinessRejectionException("Exchange order unavailable");
-            }
-            var quote = CashEscrow.withdraw(connection, orderId, order.sellerCharacterId(), order.goldAmount());
-            if (buyerId == quote.seller() || declaredDiaCost != quote.dia()
-                || (declaredGold != -1L && declaredGold != quote.gold())) {
-              throw new BusinessRejectionException("Order terms do not match the seller quote");
-            }
-            long[] buyer = StockLedgerRows.adjustCharacterWallet(connection, buyerId, quote.gold(), -quote.dia());
-            long[] seller = StockLedgerRows.adjustCharacterWallet(connection, quote.seller(), 0L, quote.dia());
-            quote.match(connection, buyerId, buyer, seller);
-            return new StockActionResult(Outcome.COMMITTED, order.orderId(), order.goldAmount());
-          });
-    } catch (BusinessRejectionException rejected) {
-      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
-    }
+    return L068_SameAccountGuard.buyQuotedGoldGuarded(
+        stateDao, buyerId, orderId, idemKey, declaredGold, declaredDiaCost).actionResult();
   }
 
   /** Atomically deducts betting stake from {@code game_character.gold} and records the ticket. */
