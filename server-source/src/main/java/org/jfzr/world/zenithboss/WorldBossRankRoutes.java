@@ -6,19 +6,21 @@
 
 package org.jfzr.world.zenithboss;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -54,8 +56,8 @@ public final class WorldBossRankRoutes {
   private static final Object CATALOG_LOCK = new Object();
   private static volatile CatalogSnapshot cachedCatalog;
 
-  private record CatalogSnapshot(Path root, Optional<WorldBossCatalog> catalog) {}
-  private record GuildRankSummary(int rank, long totalGuilds, long contribution) {}
+  private record CatalogSource(String legacyRoot, String modernRoot, String configPath) {}
+  private record CatalogSnapshot(CatalogSource source, Path root, WorldBossCatalog catalog) {}
 
   private WorldBossRankRoutes() {}
 
@@ -168,16 +170,15 @@ public final class WorldBossRankRoutes {
       putClaimResult(overrides, WorldBossQueries.ERR_INVALID_CHARACTER, 0L);
       return;
     }
-    if (requireCatalog && (catalog == null || !catalog.enabled())) {
-      putClaimResult(overrides, WorldBossQueries.ERR_CATALOG_UNAVAILABLE, 0L);
-      return;
-    }
-    if (catalog != null && !catalog.enabled()) {
+    WorldBossCatalog activeCatalog =
+        (catalog != null || requireCatalog) ? catalog : loadConfiguredCatalog().orElse(null);
+    if (activeCatalog == null || !activeCatalog.enabled()) {
+      log.warn("WorldBoss reward claim rejected: catalog unavailable char={}", characterId);
       putClaimResult(overrides, WorldBossQueries.ERR_CATALOG_UNAVAILABLE, 0L);
       return;
     }
     try {
-      executeDamageRewardClaim(db, characterId, overrides, catalog, now);
+      executeDamageRewardClaim(db, characterId, overrides, activeCatalog, now);
     } catch (SQLException | IllegalArgumentException failure) {
       log.warn("WorldBoss reward claim failed char={}", characterId, failure);
       putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, 0L);
@@ -204,26 +205,19 @@ public final class WorldBossRankRoutes {
       return;
     }
     WorldBossService.BossInstance inst = opt.get();
-    long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
-    overrides.put("Hp", clampedHp);
-    WorldBossCatalog activeCatalog = catalog != null ? catalog : loadConfiguredCatalog().orElse(null);
-    if (activeCatalog == null || !activeCatalog.enabled()) {
-      overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
+    long encodedHp = WorldBossQueries.encodeBossHpU32(inst.currentHp(), inst.maxHp());
+    if (!inst.claimableAt(now) && !hasLatestDamage && superseded) {
+      putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, encodedHp);
       return;
     }
-    try {
-      WorldBossService.RewardClaimResult res =
-          WorldBossService.claimReward(db, inst.instanceId(), characterId, activeCatalog, now);
-      if (res.claimed()) {
-        putClaimResult(overrides, WorldBossQueries.RESULT_OK, clampedHp);
-      } else if ("no_contribution".equals(res.reason()) && superseded) {
-        putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
-      } else {
-        putClaimResult(overrides, mapClaimResultCode(res), clampedHp);
-      }
-    } catch (SQLException | IllegalArgumentException failure) {
-      log.warn("WorldBoss reward claim failed char={} inst={}", characterId, inst.instanceId(), failure);
-      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, clampedHp);
+    WorldBossService.RewardClaimResult res =
+        WorldBossService.claimReward(db, inst.instanceId(), characterId, catalog, now);
+    if (res.claimed()) {
+      putClaimResult(overrides, WorldBossQueries.RESULT_OK, encodedHp);
+    } else if ("no_contribution".equals(res.reason()) && superseded) {
+      putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, encodedHp);
+    } else {
+      putClaimResult(overrides, mapClaimResultCode(res), encodedHp);
     }
   }
 
@@ -294,142 +288,54 @@ public final class WorldBossRankRoutes {
     }
   }
 
-  private static void populateResultRankings(
-      Connection conn, long instanceId, long characterId, Map<String, Object> overrides)
-      throws SQLException {
-    int indivRank = WorldBossRewards.contributionRank(conn, instanceId, characterId);
-    long indivTotal = countContributors(conn, instanceId);
-    long indivDamage = WorldBossService.playerDamage(conn, instanceId, characterId);
-    overrides.put("Rank_10", (long) indivRank);
-    overrides.put("TotalRank_11", indivTotal);
-    overrides.put("Contribute_12", indivDamage);
-
-    GuildRankSummary guild = queryGuildRankSummary(conn, instanceId, characterId);
-    overrides.put("Rank_14", (long) guild.rank());
-    overrides.put("TotalRank_15", guild.totalGuilds());
-    overrides.put("Contribute_16", guild.contribution());
-  }
-
-  private static GuildRankSummary queryGuildRankSummary(
-      Connection conn, long instanceId, long characterId) throws SQLException {
-    long totalGuilds = countContributingGuilds(conn, instanceId);
-    if (totalGuilds == 0L || characterId <= 0L) {
-      return new GuildRankSummary(0, totalGuilds, 0L);
-    }
-    long guildId = resolvePlayerGuildId(conn, instanceId, characterId);
-    if (guildId <= 0L) {
-      return new GuildRankSummary(0, totalGuilds, 0L);
-    }
-    String sql = "SELECT guild_id, SUM(total_damage) AS guild_dmg "
-        + "FROM wb_damage_log WHERE instance_id=? AND guild_id>0 AND total_damage>0 "
-        + "GROUP BY guild_id ORDER BY guild_dmg DESC, MIN(updated_at) ASC, guild_id ASC";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        int rank = 1;
-        while (rs.next()) {
-          if (rs.getLong(1) == guildId) {
-            return new GuildRankSummary(rank, totalGuilds, rs.getLong(2));
-          }
-          rank++;
-        }
-      }
-    }
-    return new GuildRankSummary(0, totalGuilds, 0L);
-  }
-
-  private static long resolvePlayerGuildId(Connection conn, long instanceId, long characterId)
-      throws SQLException {
-    String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next() && rs.getLong(1) > 0L) {
-          return rs.getLong(1);
-        }
-      }
-    }
-    if (!hasTable(conn, "guild_member")) {
-      return 0L;
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT guild_id FROM guild_member WHERE character_id=? LIMIT 1")) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
-      }
-    }
-  }
-
-  private static long countContributors(Connection conn, long instanceId) throws SQLException {
-    String sql = "SELECT COUNT(*) FROM wb_damage_log WHERE instance_id=? AND total_damage>0";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static long countContributingGuilds(Connection conn, long instanceId)
-      throws SQLException {
-    String sql = "SELECT COUNT(DISTINCT guild_id) FROM wb_damage_log "
-        + "WHERE instance_id=? AND guild_id>0 AND total_damage>0";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
-    String sql = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() && rs.getInt(1) > 0;
-      }
-    }
-  }
-
   public static Optional<WorldBossCatalog> loadConfiguredCatalog() {
-    Optional<Path> rootOpt = resolveResourceRoot();
+    CatalogSource source = readCatalogSource();
+    Optional<Path> rootOpt = resolveResourceRoot(source);
     if (rootOpt.isEmpty()) {
       log.warn("WorldBoss catalog unavailable: resource root is not configured");
       return Optional.empty();
     }
     Path normalized = rootOpt.get();
     CatalogSnapshot snapshot = cachedCatalog;
-    if (snapshot != null && normalized.equals(snapshot.root())) {
-      return snapshot.catalog();
+    if (snapshot != null
+        && snapshot.source().equals(source)
+        && normalized.equals(snapshot.root())) {
+      return Optional.of(snapshot.catalog());
     }
     synchronized (CATALOG_LOCK) {
       snapshot = cachedCatalog;
-      if (snapshot != null && normalized.equals(snapshot.root())) {
-        return snapshot.catalog();
+      if (snapshot != null
+          && snapshot.source().equals(source)
+          && normalized.equals(snapshot.root())) {
+        return Optional.of(snapshot.catalog());
       }
       Optional<WorldBossCatalog> loaded = loadCatalogFromRoot(normalized);
-      cachedCatalog = new CatalogSnapshot(normalized, loaded);
+      if (loaded.isPresent() && loaded.get().enabled()) {
+        cachedCatalog = new CatalogSnapshot(source, normalized, loaded.get());
+      }
       return loaded;
     }
   }
 
-  private static Optional<Path> resolveResourceRoot() {
-    String raw = System.getProperty("jfzr.resourceRoot");
-    if (raw == null || raw.isBlank()) {
-      raw = System.getProperty("jfzr.resource.root");
+  private static CatalogSource readCatalogSource() {
+    Properties props = System.getProperties();
+    synchronized (props) {
+      return new CatalogSource(
+          trimToNull(props.getProperty("jfzr.resourceRoot")),
+          trimToNull(props.getProperty("jfzr.resource.root")),
+          trimToNull(props.getProperty("jfzr.config")));
     }
-    if (raw == null || raw.isBlank()) {
-      try {
-        raw = ServerConfig.load().effectiveResourceRoot();
-      } catch (RuntimeException failure) {
-        log.warn("WorldBoss resource root resolution failed: {}", failure.getMessage());
-        return Optional.empty();
-      }
+  }
+
+  private static Optional<Path> resolveResourceRoot(CatalogSource source) {
+    String raw = source.legacyRoot();
+    if (raw == null) {
+      raw = source.modernRoot();
     }
-    if (raw == null || raw.isBlank()) {
+    if (raw == null) {
+      raw = loadConfigResourceRoot(source.configPath());
+    }
+    if (raw == null) {
       return Optional.empty();
     }
     try {
@@ -438,6 +344,34 @@ public final class WorldBossRankRoutes {
       log.warn("WorldBoss resource root path invalid ({}): {}", raw, failure.getMessage());
       return Optional.empty();
     }
+  }
+
+  private static String loadConfigResourceRoot(String configPath) {
+    Properties props = new Properties();
+    try (InputStream input = configPath == null
+        ? ServerConfig.class.getResourceAsStream("/config.properties")
+        : Files.newInputStream(Path.of(configPath))) {
+      if (input == null) {
+        log.warn("WorldBoss config.properties not found on classpath");
+        return null;
+      }
+      try (InputStreamReader reader = new InputStreamReader(input, StandardCharsets.UTF_8)) {
+        props.load(reader);
+      }
+      String configured = trimToNull(props.getProperty("resource.root"));
+      return configured != null ? configured : "../Resource";
+    } catch (IOException | InvalidPathException failure) {
+      log.warn("WorldBoss config resource.root resolution failed: {}", failure.getMessage());
+      return null;
+    }
+  }
+
+  private static String trimToNull(String value) {
+    if (value == null) {
+      return null;
+    }
+    String trimmed = value.trim();
+    return trimmed.isEmpty() ? null : trimmed;
   }
 
   private static Optional<WorldBossCatalog> loadCatalogFromRoot(Path normalized) {
@@ -451,14 +385,6 @@ public final class WorldBossRankRoutes {
       log.warn("WorldBoss catalog unavailable at {}: {}", normalized, invalid.getMessage());
       return Optional.empty();
     }
-  }
-
-  private static long readLeadingU32(Packet packet) {
-    byte[] body = packet == null ? null : packet.body();
-    if (body == null || body.length < 4) {
-      return 0L;
-    }
-    return Integer.toUnsignedLong(ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN).getInt(0));
   }
 
   static ContainerPayload encodeIndividualRanks(List<WorldBossService.DamageEntry> rows) {
@@ -514,6 +440,7 @@ public final class WorldBossRankRoutes {
       case "already_claimed" -> WorldBossQueries.ERR_ALREADY_CLAIMED;
       case "inventory_full" -> WorldBossQueries.ERR_INVENTORY_FULL;
       case "window_superseded" -> WorldBossQueries.ERR_WINDOW_SUPERSEDED;
+      case "catalog_unavailable" -> WorldBossQueries.ERR_CATALOG_UNAVAILABLE;
       default -> WorldBossQueries.ERR_INTERNAL;
     };
   }
