@@ -62,7 +62,7 @@ public final class UnifiedGameLedgerRepository {
     LedgerSchema.install(connection);
     String sql = """
         INSERT INTO economy_ledger_tx(timestamp_ms,reason_opcode,request_key)
-        VALUES(?,?,?) ON CONFLICT(request_key) DO NOTHING RETURNING tx_id
+        VALUES(?,?,?) RETURNING tx_id
         """;
     if (key != null && scalar(connection, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?", key) != 0) {
       throw new BusinessRejectionException("Duplicate settlement");
@@ -73,9 +73,9 @@ public final class UnifiedGameLedgerRepository {
   public void transfer(
       String source, String sink, String asset, long uid, long units, long sourceAfter, long sinkAfter)
       throws SQLException {
-    if (units <= 0 || units > Integer.MAX_VALUE || source.equals(sink)) {
-      throw new BusinessRejectionException("Invalid posting");
-    }
+    validateAccounts(source, sink);
+    validateUnits(units);
+    validateAsset(asset);
     int changes = update(connection, ENTRY, txId, timestamp, source, sink, asset, uid, units,
         opcode, sourceAfter, ++pair, sinkAfter);
     if (changes != 2) {
@@ -85,16 +85,24 @@ public final class UnifiedGameLedgerRepository {
 
   public void consume(long owner, String sink, String asset, long uid, long units, long remaining)
       throws SQLException {
-    String account = "system:" + sink;
-    long total = scalar(connection, SYSTEM_BALANCE, account, asset, units);
-    transfer(player(owner), account, asset, uid, units, remaining, total);
+    validateUnits(units);
+    String sourceAccount = player(owner);
+    String sinkAccount = systemAccount(sink);
+    validateAccounts(sourceAccount, sinkAccount);
+    validateAsset(asset);
+    long total = systemDelta(sinkAccount, asset, units);
+    transfer(sourceAccount, sinkAccount, asset, uid, units, remaining, total);
   }
 
   public void grant(long owner, String source, String asset, long uid, long units, long remaining)
       throws SQLException {
-    String account = "system:" + source;
-    long total = scalar(connection, SYSTEM_BALANCE, account, asset, -units);
-    transfer(account, player(owner), asset, uid, units, total, remaining);
+    validateUnits(units);
+    String sourceAccount = systemAccount(source);
+    String sinkAccount = player(owner);
+    validateAccounts(sourceAccount, sinkAccount);
+    validateAsset(asset);
+    long total = systemDelta(sourceAccount, asset, Math.negateExact(units));
+    transfer(sourceAccount, sinkAccount, asset, uid, units, total, remaining);
   }
 
   public void consumeAccount(long accountId, String sink, String asset, long units, long remaining)
@@ -112,8 +120,10 @@ public final class UnifiedGameLedgerRepository {
   }
 
   public void fee(String escrow, long units) throws SQLException {
+    validateUnits(units);
     String account = "system:trade_fee";
-    long total = scalar(connection, SYSTEM_BALANCE, account, "DIA", units);
+    validateAccounts(escrow, account);
+    long total = systemDelta(account, "DIA", units);
     transfer(escrow, account, "DIA", 0, units, 0, total);
   }
 
@@ -123,9 +133,41 @@ public final class UnifiedGameLedgerRepository {
 
   public void forfeitToOrphanEscrow(String escrow, String asset, long itemUid, long units)
       throws SQLException {
+    validateUnits(units);
     String account = "system:orphan_escrow";
-    long total = scalar(connection, SYSTEM_BALANCE, account, asset, units);
+    validateAccounts(escrow, account);
+    validateAsset(asset);
+    long total = systemDelta(account, asset, units);
     transfer(escrow, account, asset, itemUid, units, 0, total);
+  }
+
+  private static void validateUnits(long units) {
+    if (units <= 0L || units > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Invalid posting");
+    }
+  }
+
+  private static void validateAccounts(String source, String sink) {
+    if (source == null || source.isBlank() || sink == null || sink.isBlank() || source.equals(sink)) {
+      throw new BusinessRejectionException("Invalid posting");
+    }
+  }
+
+  private static void validateAsset(String asset) {
+    if (asset == null || asset.isBlank()) {
+      throw new BusinessRejectionException("Invalid posting");
+    }
+  }
+
+  private static String systemAccount(String suffix) {
+    if (suffix == null || suffix.isBlank()) {
+      throw new BusinessRejectionException("Invalid posting");
+    }
+    return "system:" + suffix;
+  }
+
+  private long systemDelta(String account, String asset, long delta) throws SQLException {
+    return scalar(connection, SYSTEM_BALANCE, account, asset, delta);
   }
 
   long split(long parent, int units) throws SQLException {
