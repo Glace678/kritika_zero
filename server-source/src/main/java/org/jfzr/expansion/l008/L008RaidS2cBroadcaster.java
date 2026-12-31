@@ -1,5 +1,5 @@
 // 【模块职责】维护团本在线会话映射并向全团异步广播 0x0432/0xCD99/0x3105/0x0474 S2C 推送。
-// 【上游入口与下游输出】L008KickWireAdapter 与 RaidInstanceService 事件回调调用本类；经 Netty EventLoop 写入客户端通道。
+// 【上游入口与下游输出】启动期由 init(dao) 显式初始化，运行期由 L008AntiKickPolicyEngine/L008KickWireAdapter 与 RaidInstanceService 事件回调调用；经 Netty EventLoop 写入客户端通道。
 // 【线程模型与不变量】ConcurrentHashMap 线程安全；严禁在 SQLite 事务内调用广播，所有发送均校验通道活跃且会话未吊销。
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整 S2C 字段或事件映射后运行 L008KickOpcodeAndBroadcastTest 与 PhaseEPvpRaidRegression。
 package org.jfzr.expansion.l008;
@@ -39,6 +39,11 @@ public final class L008RaidS2cBroadcaster {
   private static volatile RaidEventListener installedListener;
 
   private L008RaidS2cBroadcaster() {}
+
+  public static synchronized void init(P12WaveStateDao dao) {
+    bindDao(dao);
+    attachListener();
+  }
 
   public static void bindDao(P12WaveStateDao dao) {
     boundDao = dao;

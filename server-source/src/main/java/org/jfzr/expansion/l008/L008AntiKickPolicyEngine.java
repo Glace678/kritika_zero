@@ -1,7 +1,7 @@
-// 【模块职责】拦截团本踢人发起与投票结算包，执行 Boss 残血/结算/最终阶段硬锁、2 人团防秒踢与既有风控防线。
-// 【上游入口与下游输出】由 P12WaveRouter/PartyAndRankActivity 旁路挂载调用；协同 L008RaidGuardStore 与 L008TimeoutAndVoteCoordinator 并推送 0xCD99。
-// 【线程模型与不变量】所有状态校验、封存与投票变更在单次 runAtomic 写事务内原子完成；-Djfzr.l008.antikick.enabled=false 可即时回退。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整防黑装备阈值或投票协议解析后运行 L008AntiKickAndVoteGuardTest 与 PhaseEPvpRaidRegression。
+// 【模块职责】团本踢人发起与投票结算的唯一策略管道，执行 Boss 残血/结算/最终阶段硬锁、2 人团防秒踢、严格 12 字节投票核验与事务外事件/广播。
+// 【上游入口与下游输出】L008KickWireAdapter 与 P12WaveRouter/PartyAndRankActivity 统一委派至此；协同 L008RaidGuardStore/L008TimeoutAndVoteCoordinator/L008RaidS2cBroadcaster。
+// 【线程模型与不变量】所有状态校验、贡献托管与删库在单次 runAtomic 写事务内原子完成；KICKED 事件与 S2C 广播在事务提交后执行；-Djfzr.l008.antikick.enabled=false 可即时回退。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整防黑装备阈值或投票协议解析后运行 L008AntiKickAndVoteGuardTest 与 L008KickOpcodeAndBroadcastTest。
 package org.jfzr.expansion.l008;
 
 import java.sql.Connection;
@@ -9,17 +9,23 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l008.L008KickVoteStore.KickVoteRow;
+import org.jfzr.expansion.l008.L008KickWireAdapter.KickVotePayload;
 import org.jfzr.expansion.l008.L008RaidGuardStore.GuardState;
+import org.jfzr.expansion.l008.L008RaidStateReader.RaidFullSnapshot;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.RaidInstanceService;
+import org.jfzr.pvp.RaidInstanceService.RaidEvent;
+import org.jfzr.pvp.RaidInstanceService.RaidEventType;
 import org.jfzr.session.Session;
 
 public final class L008AntiKickPolicyEngine {
@@ -30,17 +36,25 @@ public final class L008AntiKickPolicyEngine {
   public static final String MSG_ANTIKICK_PROTECTED =
       "当前团本处于 Boss 残血/最终阶段或通关结算防飞人保护期，禁止发起或结算踢人投票。";
 
+  record KickPolicyOutcome(
+      int resultCode,
+      int voteResult,
+      int raidSerial,
+      int targetId,
+      boolean kicked,
+      List<Integer> notifyIds,
+      RaidFullSnapshot snapshot,
+      String blockedNotice) {
+    static KickPolicyOutcome rejected(int resultCode) {
+      return new KickPolicyOutcome(resultCode, 0, 0, 0, false, List.of(), null, null);
+    }
+  }
+
   private record RaidMeta(int raidSerial, String state, int leaderId, int currentPhase, int maxPhases) {}
 
   private record KickRequest(int targetId, int claimedRaidSerial) {}
 
-  private record VoteAnswerRequest(boolean valid, boolean approve, int claimedRaidSerial) {}
-
-  private record FullVoteRow(
-      int initiatorId, int targetId, String yesVoters, String noVoters, long startedAt, long expiresAt) {}
-
-  private record GuardedOutcome(
-      int resultCode, int voteResult, long oidPlayer, String blockedNotice) {}
+  private record VoteAnswerRequest(boolean valid, boolean approve, long oidPlayer, int claimedRaidSerial) {}
 
   private L008AntiKickPolicyEngine() {}
 
@@ -98,128 +112,142 @@ public final class L008AntiKickPolicyEngine {
       return true;
     }
     if (op == RaidInstanceService.OP_KICK_MEMBER || op == OP_KICK_MEMBER_ALT) {
-      handleKickInitiate(dao, characterId, body, overrides, noticeSink, nowMs);
+      KickPolicyOutcome out = executeKickInitiate(dao, characterId, body, noticeSink, nowMs);
+      overrides.put("Result", out.resultCode());
+      overrides.put("OidPlayer", (long) out.targetId());
       return true;
     }
-    handleVoteAnswer(dao, characterId, body, overrides, noticeSink, nowMs);
+    KickPolicyOutcome out = executeVoteAnswer(dao, characterId, body, noticeSink, nowMs);
+    overrides.put("Result", out.resultCode());
+    overrides.put("VoteResult", out.voteResult());
+    overrides.put("OidPlayer", (long) out.targetId());
     return true;
   }
 
-  private static void handleKickInitiate(
-      P12WaveStateDao dao, int actorId, byte[] body, Map<String, Object> overrides,
-      Consumer<Packet> noticeSink, long nowMs) {
+  static KickPolicyOutcome executeKickInitiate(
+      P12WaveStateDao dao, int actorId, byte[] body, Consumer<Packet> noticeSink, long nowMs) {
     KickRequest req = parseKickRequest(body);
-    if (actorId <= 0 || req.targetId() <= 0 || req.targetId() == actorId) {
-      overrides.put("Result", 1);
-      overrides.put("OidPlayer", 0L);
-      return;
+    if (dao == null || actorId <= 0 || req.targetId() <= 0 || req.targetId() == actorId) {
+      return KickPolicyOutcome.rejected(1);
     }
     L008RaidGuardStore.ensureSchema(dao);
     long minContrib = L008RaidGuardStore.configuredMinContribDamage();
-    GuardedOutcome out = dao.runAtomic(true, conn ->
+    KickPolicyOutcome out = dao.runAtomic(true, conn ->
         executeKickInitiateInTx(conn, actorId, req, minContrib, nowMs));
-    overrides.put("Result", out.resultCode());
-    overrides.put("OidPlayer", out.oidPlayer());
-    emitNoticeIfBlocked(out.blockedNotice(), noticeSink);
+    emitPostCommitEffects(out, actorId, "KICK_EXECUTED", noticeSink, nowMs);
+    return out;
   }
 
-  private static void handleVoteAnswer(
-      P12WaveStateDao dao, int voterId, byte[] body, Map<String, Object> overrides,
-      Consumer<Packet> noticeSink, long nowMs) {
+  static KickPolicyOutcome executeVoteAnswer(
+      P12WaveStateDao dao, int voterId, byte[] body, Consumer<Packet> noticeSink, long nowMs) {
     VoteAnswerRequest req = parseVoteAnswerRequest(body);
-    if (voterId <= 0 || !req.valid()) {
-      overrides.put("Result", 1);
-      overrides.put("VoteResult", 0);
-      overrides.put("OidPlayer", 0L);
-      return;
+    if (dao == null || voterId <= 0 || !req.valid()) {
+      return KickPolicyOutcome.rejected(1);
     }
     L008RaidGuardStore.ensureSchema(dao);
     long minContrib = L008RaidGuardStore.configuredMinContribDamage();
-    GuardedOutcome out = dao.runAtomic(true, conn ->
+    KickPolicyOutcome out = dao.runAtomic(true, conn ->
         executeVoteAnswerInTx(conn, voterId, req, minContrib, nowMs));
-    overrides.put("Result", out.resultCode());
-    overrides.put("VoteResult", out.voteResult());
-    overrides.put("OidPlayer", out.oidPlayer());
-    emitNoticeIfBlocked(out.blockedNotice(), noticeSink);
+    emitPostCommitEffects(out, voterId, "KICK_VOTE_PASSED", noticeSink, nowMs);
+    return out;
   }
 
-  private static GuardedOutcome executeKickInitiateInTx(
+  private static KickPolicyOutcome executeKickInitiateInTx(
       Connection conn, int actorId, KickRequest req, long minContrib, long nowMs) throws SQLException {
     RaidMeta meta = loadActorRaidMetaInTx(conn, actorId, req.claimedRaidSerial());
     if (meta == null || meta.leaderId() == req.targetId()
-        || !isMemberInTx(conn, meta.raidSerial(), req.targetId())) {
-      return new GuardedOutcome(1, 0, 0L, null);
+        || !L008KickVoteStore.isMember(conn, meta.raidSerial(), req.targetId())) {
+      return KickPolicyOutcome.rejected(1);
     }
+    List<Integer> membersBefore = L008KickVoteStore.loadMemberIds(conn, meta.raidSerial());
     if ("RECRUITING".equals(meta.state())) {
-      return executeRecruitingKickInTx(conn, meta, actorId, req.targetId());
+      return executeRecruitingKickInTx(conn, meta, actorId, req.targetId(), membersBefore);
     }
     if (!"IN_PROGRESS".equals(meta.state())) {
-      return new GuardedOutcome(RaidInstanceService.COND_INVALID_STATE, 0, 0L, null);
+      return KickPolicyOutcome.rejected(RaidInstanceService.COND_INVALID_STATE);
     }
     if (isAntiKickHardLockedInTx(conn, meta, nowMs)) {
       L008RaidGuardStore.snapshotMemberBeforeRemovalInTx(
           conn, meta.raidSerial(), req.targetId(), minContrib, nowMs);
-      return new GuardedOutcome(RaidInstanceService.COND_INVALID_STATE, 0, 0L, MSG_ANTIKICK_PROTECTED);
+      return new KickPolicyOutcome(
+          RaidInstanceService.COND_INVALID_STATE, 0, meta.raidSerial(), 0,
+          false, List.of(), null, MSG_ANTIKICK_PROTECTED);
     }
     if (L008TimeoutAndVoteCoordinator.countOnlineMembersInTx(conn, meta.raidSerial()) <= 2) {
-      return new GuardedOutcome(RaidInstanceService.COND_INVALID_STATE, 0, 0L, null);
+      return KickPolicyOutcome.rejected(RaidInstanceService.COND_INVALID_STATE);
     }
-    return startKickVoteInTx(conn, meta.raidSerial(), actorId, req.targetId(), nowMs);
+    return startKickVoteInTx(conn, meta.raidSerial(), actorId, req.targetId(), membersBefore, nowMs);
   }
 
-  private static GuardedOutcome executeRecruitingKickInTx(
-      Connection conn, RaidMeta meta, int actorId, int targetId) throws SQLException {
+  private static KickPolicyOutcome executeRecruitingKickInTx(
+      Connection conn, RaidMeta meta, int actorId, int targetId, List<Integer> membersBefore)
+      throws SQLException {
     if (meta.leaderId() != actorId) {
-      return new GuardedOutcome(1, 0, 0L, null);
+      return KickPolicyOutcome.rejected(1);
     }
-    deleteMemberInTx(conn, meta.raidSerial(), targetId);
+    L008KickVoteStore.removeMember(conn, meta.raidSerial(), targetId);
     L008TimeoutAndVoteCoordinator.onMemberRemovedInTx(conn, meta.raidSerial(), targetId);
-    return new GuardedOutcome(0, 0, targetId, null);
+    RaidFullSnapshot snap = L008RaidStateReader.loadSnapshot(conn, meta.raidSerial());
+    return new KickPolicyOutcome(0, 0, meta.raidSerial(), targetId, true, membersBefore, snap, null);
   }
 
-  private static GuardedOutcome startKickVoteInTx(
-      Connection conn, int raidSerial, int actorId, int targetId, long nowMs) throws SQLException {
-    FullVoteRow existing = loadFullVoteInTx(conn, raidSerial);
-    if (existing != null && existing.expiresAt() > nowMs && isMemberInTx(conn, raidSerial, existing.targetId())) {
-      return new GuardedOutcome(1, 0, 0L, null);
+  private static KickPolicyOutcome startKickVoteInTx(
+      Connection conn, int raidSerial, int actorId, int targetId,
+      List<Integer> membersBefore, long nowMs) throws SQLException {
+    L008KickVoteStore.ensureKickVoteTable(conn);
+    KickVoteRow existing = L008KickVoteStore.loadKickVote(conn, raidSerial);
+    if (existing != null && existing.expiresAt() > nowMs
+        && L008KickVoteStore.isMember(conn, raidSerial, existing.targetId())) {
+      return KickPolicyOutcome.rejected(1);
     }
     if (existing != null) {
       L008TimeoutAndVoteCoordinator.deleteKickVoteInTx(conn, raidSerial);
     }
-    upsertVoteInTx(conn, raidSerial, actorId, targetId, String.valueOf(actorId), "",
+    L008KickVoteStore.upsertKickVote(
+        conn, raidSerial, actorId, targetId, String.valueOf(actorId), "",
         nowMs, nowMs + RaidInstanceService.KICK_VOTE_TTL_MS);
-    return new GuardedOutcome(0, 0, targetId, null);
+    return new KickPolicyOutcome(0, 0, raidSerial, targetId, false, membersBefore, null, null);
   }
 
-  private static GuardedOutcome executeVoteAnswerInTx(
+  private static KickPolicyOutcome executeVoteAnswerInTx(
       Connection conn, int voterId, VoteAnswerRequest req, long minContrib, long nowMs)
       throws SQLException {
     RaidMeta meta = loadActorRaidMetaInTx(conn, voterId, req.claimedRaidSerial());
-    if (meta == null || !"IN_PROGRESS".equals(meta.state())) {
-      return new GuardedOutcome(RaidInstanceService.COND_INVALID_STATE, 0, 0L, null);
+    if (meta == null) {
+      return KickPolicyOutcome.rejected(RaidInstanceService.COND_INVALID_STATE);
     }
-    FullVoteRow vote = loadFullVoteInTx(conn, meta.raidSerial());
-    if (vote == null) {
-      return new GuardedOutcome(1, 0, 0L, null);
-    }
-    if (vote.expiresAt() <= nowMs || !isMemberInTx(conn, meta.raidSerial(), vote.targetId())) {
+    if (!"IN_PROGRESS".equals(meta.state())) {
       L008TimeoutAndVoteCoordinator.deleteKickVoteInTx(conn, meta.raidSerial());
-      return new GuardedOutcome(1, 0, 0L, null);
+      return KickPolicyOutcome.rejected(RaidInstanceService.COND_INVALID_STATE);
+    }
+    KickVoteRow vote = loadVoteSafeInTx(conn, meta.raidSerial());
+    if (vote == null) {
+      return KickPolicyOutcome.rejected(1);
+    }
+    if (vote.expiresAt() <= nowMs || !L008KickVoteStore.isMember(conn, meta.raidSerial(), vote.targetId())) {
+      L008TimeoutAndVoteCoordinator.deleteKickVoteInTx(conn, meta.raidSerial());
+      return KickPolicyOutcome.rejected(1);
+    }
+    if (req.oidPlayer() > 0L && req.oidPlayer() != vote.targetId()) {
+      return KickPolicyOutcome.rejected(1);
     }
     if (isAntiKickHardLockedInTx(conn, meta, nowMs)) {
       L008RaidGuardStore.snapshotMemberBeforeRemovalInTx(
           conn, meta.raidSerial(), vote.targetId(), minContrib, nowMs);
-      return new GuardedOutcome(RaidInstanceService.COND_INVALID_STATE, 0, 0L, MSG_ANTIKICK_PROTECTED);
+      return new KickPolicyOutcome(
+          RaidInstanceService.COND_INVALID_STATE, 0, meta.raidSerial(), 0,
+          false, List.of(), null, MSG_ANTIKICK_PROTECTED);
     }
     if (voterId == vote.targetId() || isDuplicateVoterOrAccountInTx(conn, meta.raidSerial(), vote, voterId)) {
-      return new GuardedOutcome(1, 0, 0L, null);
+      return KickPolicyOutcome.rejected(1);
     }
     return tallyVoteInTx(conn, meta.raidSerial(), vote, voterId, req.approve(), minContrib, nowMs);
   }
 
-  private static GuardedOutcome tallyVoteInTx(
-      Connection conn, int raidSerial, FullVoteRow vote, int voterId,
+  private static KickPolicyOutcome tallyVoteInTx(
+      Connection conn, int raidSerial, KickVoteRow vote, int voterId,
       boolean approve, long minContrib, long nowMs) throws SQLException {
+    List<Integer> membersBefore = L008KickVoteStore.loadMemberIds(conn, raidSerial);
     Set<Integer> yes = L008TimeoutAndVoteCoordinator.parseVoterIds(vote.yesVoters());
     Set<Integer> no = L008TimeoutAndVoteCoordinator.parseVoterIds(vote.noVoters());
     if (approve) {
@@ -232,37 +260,36 @@ public final class L008AntiKickPolicyEngine {
     if (yes.size() * 2 > onlineEligible) {
       L008RaidGuardStore.snapshotMemberBeforeRemovalInTx(
           conn, raidSerial, vote.targetId(), minContrib, nowMs);
-      deleteMemberInTx(conn, raidSerial, vote.targetId());
+      L008KickVoteStore.removeMember(conn, raidSerial, vote.targetId());
       L008TimeoutAndVoteCoordinator.deleteKickVoteInTx(conn, raidSerial);
-      return new GuardedOutcome(0, 1, vote.targetId(), null);
+      RaidFullSnapshot snap = L008RaidStateReader.loadSnapshot(conn, raidSerial);
+      return new KickPolicyOutcome(0, 1, raidSerial, vote.targetId(), true, membersBefore, snap, null);
     }
     if (no.size() * 2 >= onlineEligible) {
       L008TimeoutAndVoteCoordinator.deleteKickVoteInTx(conn, raidSerial);
-      return new GuardedOutcome(0, 2, vote.targetId(), null);
+      return new KickPolicyOutcome(0, 2, raidSerial, vote.targetId(), false, membersBefore, null, null);
     }
-    upsertVoteInTx(conn, raidSerial, vote.initiatorId(), vote.targetId(),
+    L008KickVoteStore.upsertKickVote(
+        conn, raidSerial, vote.initiatorId(), vote.targetId(),
         L008TimeoutAndVoteCoordinator.joinVoterIds(yes),
         L008TimeoutAndVoteCoordinator.joinVoterIds(no),
         vote.startedAt(), vote.expiresAt());
-    return new GuardedOutcome(0, 0, vote.targetId(), null);
+    return new KickPolicyOutcome(0, 0, raidSerial, vote.targetId(), false, membersBefore, null, null);
   }
 
   private static boolean isAntiKickHardLockedInTx(Connection conn, RaidMeta meta, long nowMs)
       throws SQLException {
     GuardState guard = L008RaidGuardStore.loadGuardStateInTx(conn, meta.raidSerial());
     if (guard != null) {
-      if (guard.antikickLocked()
+      return guard.antikickLocked()
           || guard.bossHpRatioBps() <= guard.antikickThresholdBps()
-          || nowMs < guard.settlementLockUntilMs()) {
-        return true;
-      }
-      return false;
+          || nowMs < guard.settlementLockUntilMs();
     }
     return meta.maxPhases() > 0 && meta.currentPhase() >= meta.maxPhases() - 1;
   }
 
   private static boolean isDuplicateVoterOrAccountInTx(
-      Connection conn, int raidSerial, FullVoteRow vote, int voterId) throws SQLException {
+      Connection conn, int raidSerial, KickVoteRow vote, int voterId) throws SQLException {
     Set<Integer> allVoters = L008TimeoutAndVoteCoordinator.parseVoterIds(vote.yesVoters());
     allVoters.addAll(L008TimeoutAndVoteCoordinator.parseVoterIds(vote.noVoters()));
     if (allVoters.contains(voterId)) {
@@ -304,18 +331,6 @@ public final class L008AntiKickPolicyEngine {
     }
   }
 
-  private static boolean isMemberInTx(Connection conn, int raidSerial, int characterId)
-      throws SQLException {
-    String sql = "SELECT 1 FROM raid_member WHERE raid_serial=? AND character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, raidSerial);
-      ps.setInt(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
   private static long loadMemberAccountIdInTx(Connection conn, int raidSerial, int characterId)
       throws SQLException {
     String sql = "SELECT account_id FROM raid_member WHERE raid_serial=? AND character_id=?";
@@ -328,55 +343,11 @@ public final class L008AntiKickPolicyEngine {
     }
   }
 
-  private static FullVoteRow loadFullVoteInTx(Connection conn, int raidSerial) throws SQLException {
+  private static KickVoteRow loadVoteSafeInTx(Connection conn, int raidSerial) throws SQLException {
     if (!L008RaidGuardStore.hasTable(conn, "raid_kick_vote")) {
       return null;
     }
-    String sql = "SELECT initiator_id, target_id, yes_voters, no_voters, started_at, expires_at "
-        + "FROM raid_kick_vote WHERE raid_serial=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, raidSerial);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new FullVoteRow(
-            rs.getInt(1), rs.getInt(2), rs.getString(3), rs.getString(4),
-            rs.getLong(5), rs.getLong(6));
-      }
-    }
-  }
-
-  private static void upsertVoteInTx(
-      Connection conn, int raidSerial, int initiatorId, int targetId,
-      String yesVoters, String noVoters, long startedAt, long expiresAt) throws SQLException {
-    String sql = "INSERT INTO raid_kick_vote("
-        + "raid_serial, initiator_id, target_id, yes_voters, no_voters, started_at, expires_at) "
-        + "VALUES(?,?,?,?,?,?,?) "
-        + "ON CONFLICT(raid_serial) DO UPDATE SET "
-        + "initiator_id=excluded.initiator_id, target_id=excluded.target_id, "
-        + "yes_voters=excluded.yes_voters, no_voters=excluded.no_voters, "
-        + "started_at=excluded.started_at, expires_at=excluded.expires_at";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, raidSerial);
-      ps.setInt(2, initiatorId);
-      ps.setInt(3, targetId);
-      ps.setString(4, yesVoters);
-      ps.setString(5, noVoters);
-      ps.setLong(6, startedAt);
-      ps.setLong(7, expiresAt);
-      ps.executeUpdate();
-    }
-  }
-
-  private static void deleteMemberInTx(Connection conn, int raidSerial, int characterId)
-      throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "DELETE FROM raid_member WHERE raid_serial=? AND character_id=?")) {
-      ps.setInt(1, raidSerial);
-      ps.setInt(2, characterId);
-      ps.executeUpdate();
-    }
+    return L008KickVoteStore.loadKickVote(conn, raidSerial);
   }
 
   private static KickRequest parseKickRequest(byte[] body) {
@@ -385,32 +356,55 @@ public final class L008AntiKickPolicyEngine {
     }
     PacketReader reader = new PacketReader(body);
     if (body.length >= 12) {
-      int targetId = (int) reader.u64();
-      int raidSerial = (int) reader.u32();
-      return new KickRequest(targetId, Math.max(0, raidSerial));
+      int targetId = toPositiveInt(reader.u64());
+      int raidSerial = toOptionalSerial(reader.u32());
+      return new KickRequest(targetId, raidSerial);
     }
-    int targetId = body.length >= 8 ? (int) reader.u64() : (int) reader.u32();
-    return new KickRequest(targetId, 0);
+    long rawTarget = body.length >= 8 ? reader.u64() : reader.u32();
+    return new KickRequest(toPositiveInt(rawTarget), 0);
   }
 
   private static VoteAnswerRequest parseVoteAnswerRequest(byte[] body) {
-    if (body == null || body.length < 1) {
-      return new VoteAnswerRequest(false, false, 0);
+    KickVotePayload parsed = L008KickWireAdapter.decodeKickVoteStrict(body);
+    if (!parsed.valid()) {
+      return new VoteAnswerRequest(false, false, 0L, 0);
     }
-    if (body.length >= 12) {
+    int raidSerial = 0;
+    if (body != null && body.length >= 16) {
       PacketReader reader = new PacketReader(body);
       reader.u64();
-      int vote = (int) reader.u32();
-      int raidSerial = body.length >= 16 ? (int) reader.u32() : 0;
-      return new VoteAnswerRequest(true, vote != 0, Math.max(0, raidSerial));
+      reader.u32();
+      raidSerial = toOptionalSerial(reader.u32());
     }
-    return new VoteAnswerRequest(true, body[0] != 0, 0);
+    return new VoteAnswerRequest(true, parsed.approve(), parsed.oidPlayer(), raidSerial);
   }
 
-  private static void emitNoticeIfBlocked(String notice, Consumer<Packet> noticeSink) {
-    if (notice == null || noticeSink == null) {
+  private static int toPositiveInt(long raw) {
+    return raw > 0L && raw <= Integer.MAX_VALUE ? (int) raw : 0;
+  }
+
+  private static int toOptionalSerial(long raw) {
+    if (raw <= 0L) {
+      return 0;
+    }
+    return raw <= Integer.MAX_VALUE ? (int) raw : Integer.MAX_VALUE;
+  }
+
+  private static void emitPostCommitEffects(
+      KickPolicyOutcome out, int actorId, String detail, Consumer<Packet> noticeSink, long nowMs) {
+    if (out == null) {
       return;
     }
-    noticeSink.accept(buildRaidNoticePacket(RaidInstanceService.COND_INVALID_STATE, notice));
+    if (out.blockedNotice() != null && noticeSink != null) {
+      noticeSink.accept(buildRaidNoticePacket(RaidInstanceService.COND_INVALID_STATE, out.blockedNotice()));
+    }
+    if (!out.kicked()) {
+      return;
+    }
+    RaidInstanceService.eventListener().onEvent(
+        new RaidEvent(RaidEventType.KICKED, out.raidSerial(), actorId, out.targetId(), detail, nowMs));
+    L008RaidS2cBroadcaster.broadcastSystemMessage(
+        out.notifyIds(), 0, 0, "KICK_EXECUTED:" + out.targetId());
+    L008RaidS2cBroadcaster.broadcastRaidInfo(out.snapshot(), 0);
   }
 }

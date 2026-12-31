@@ -1,31 +1,42 @@
-# L008 旁路反黑装备与投票活性协调器 — 次日 2 行接线清单
+# L008 统一团本踢人防飞人管道、广播器显式初始化与跨团鉴权 — 次日推荐接线清单
 
-## 1. 概述
-L008 模块完全位于独占包 `org.jfzr.expansion.l008`，不改动任何存量共享表结构。
-上线接线仅需 **2 行核心注册**（外加 1 行可选 Boss 血量实时上报回调）。
+## 1. 概述与单一推荐接线说明
+`L008KickWireAdapter` 与 `L008AntiKickPolicyEngine` 已收敛为单一权威策略管道：
+- 所有踢人/投票写库与校验（Boss 残血 30% 单调锁、最终阶段兜底锁、通关结算锁、2 人团禁踢、在线成员分母、同账号去重、贡献托管快照、严格 12 字节投票目标核验、`u64` 范围防截断）统一由 `L008AntiKickPolicyEngine` 在单次 `P12WaveStateDao.runAtomic(true, ...)` 内执行，删人后在事务外统一触发 `RaidEventType.KICKED` 与 `0xCD99`/`0x0432` 广播。
+- 本模块完全隔离在独占包 `org.jfzr.expansion.l008`，不修改任何存量共享 `.java` 文件或 Astra 禁区文件。
 
-## 2. 次日 2 行核心接线
+## 2. 次日精确接线（3 处最小挂载）
 
-### 接线 1：路由拦截（`PartyAndRankActivity.handlePartyAndRaid` / `P12WaveRouter` 调用 `RaidInstanceService.handlePacket` 之前）
+### 接线 1：路由注册（`GameHandler.buildRoutes`，`return index.freeze(...)` 之前）
 ```java
-if (org.jfzr.expansion.l008.L008AntiKickPolicyEngine.tryIntercept(
-    stateDao, characterId, clientSession, packet, overrides,
-    notice -> context.sendPacket(clientSession, notice))) {
-  return;
-}
+org.jfzr.expansion.l008.L008RaidExpansionModule.registerRoutes(index);
 ```
-> 说明：当 `-Djfzr.l008.antikick.enabled=false` 时，`tryIntercept` 立即返回 `false` 并 100% 透传至存量 `RaidInstanceService.handlePacket`。
-> 拦截覆盖 `0x4701`/`0x7227`（发起踢人）、`0x97F0`/`0x7CF9`（投票响应）与 `0xD9CF`（移除超时成员）。
+> 单行注册以下 8 个 C2S Opcode（与存量路由零冲突，统一走单一策略管道，**不再**需要另行在 `PartyAndRankActivity` 重复挂接 `tryIntercept`）：
+> - 标准轨踢人/投票：`0x7227`（-> `0x609B`）、`0x7CF9`（-> `0x93A4`）
+> - 存量轨踢人/投票/取消：`0x4701`（-> `0x322B`）、`0x97F0`（-> `0x16CA`）、`0x723E`（-> `0x538C`）
+> - 断线超时清理（队长权限与 180s 宽限强钳制）：`0xD9CF`（-> `0xC1DD` / 49629）
+> - 跨团只读鉴权守卫：`0xF20B`（`OP_REQ_SIMPLE_INFO` -> `0xE2D9` / 58073）、`0x5785`（`OP_REQ_JOIN_LIST` -> `0x0536` / 1334）
+>
+> *兼容备选*：若历史调用点通过 `PartyAndRankActivity` / `P12WaveRouter` 旁路调用 `L008AntiKickPolicyEngine.tryIntercept(stateDao, characterId, clientSession, packet, overrides, notice -> context.sendPacket(clientSession, notice))`，其内部与 `L008KickWireAdapter` 共享同一 `KickPolicyOutcome` 策略管道，行为完全一致。
 
-### 接线 2：事件监听器挂载（服务启动阶段注册 `RaidInstanceService.setEventListener`）
+### 接线 2：服务端启动期显式初始化广播器与投票事件监听器
+在服务端启动初始化（已持有共享 `P12WaveStateDao` 实例处，如 `ServerEntry` 或 `GameHandler` 构造完成后）：
 ```java
-org.jfzr.pvp.RaidInstanceService.setEventListener(
-    org.jfzr.expansion.l008.L008TimeoutAndVoteCoordinator.createEventListener(
-        stateDao, org.jfzr.pvp.RaidInstanceService.eventListener()));
+org.jfzr.expansion.l008.L008RaidExpansionModule.initialize(stateDao);
 ```
-> 说明：订阅 `LEFT` / `KICKED` / `DISBANDED` / `FAILED` / `CLEARED` 事件，在目标离队或团本结束时原子清理 `raid_kick_vote`，在已投票成员离队时剔除幽灵票。
+> 内部原子执行 `L008RaidS2cBroadcaster.init(stateDao)`（绑定 DAO 并挂载 `STAGE_ADVANCED`/`CLEARED` 监听器）并链式挂接 `L008TimeoutAndVoteCoordinator`（订阅 `LEFT`/`KICKED`/`DISBANDED`/`FAILED`/`CLEARED` 清理过期或幽灵投票）。**不再依赖首次踢人包懒绑定**，常规开本推进阶段与通关即可可靠广播 `0x3105`/`0x0474`/`0x0432`。
 
-## 3. 上游战斗模块 Boss HP 上报（可选 1 行回调）
+### 接线 3：会话登录/入团与断线登出登记
+- 玩家登录进入游戏或入团时：
+```java
+org.jfzr.expansion.l008.L008RaidExpansionModule.onSessionLogin(session);
+```
+- 玩家断线/登出清理时：
+```java
+org.jfzr.expansion.l008.L008RaidExpansionModule.onSessionLogout(characterId);
+```
+
+## 3. 上游战斗模块 Boss HP 与结算锁上报（可选回调）
 
 ### 3.1 Boss 血量实时上报
 在 Boss 掉血回调处插入：
@@ -51,13 +62,19 @@ org.jfzr.expansion.l008.L008RaidGuardStore.LootCapQuote cap =
         org.jfzr.expansion.l008.L008RaidGuardStore.configuredMinContribDamage());
 ```
 
-## 4. 开关与紧急回退参数
+## 4. 开关、瞬时回退与边界外存量清理备忘
 
 | JVM 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `-Djfzr.l008.antikick.enabled` | `true` | 设为 `false` 立即关闭 L008 路由拦截，100% 回退至基线逻辑，且不影响存量表可读性。 |
+| `-Djfzr.l008.kick.enabled` | `true` | 设为 `false` 立即关闭 L008 路由分发并回退至 `P12WaveRouter.tryHandle`，零迁移瞬时回退。 |
+| `-Djfzr.l008.antikick.enabled` | `true` | 设为 `false` 立即关闭防飞人策略拦截并回退至基线逻辑，不影响存量表可读性。 |
+| `-Djfzr.l008.kick.allowLegacy1Byte` | `false` | 默认严格校验 12 字节 `u64 oidPlayer + u32 voteResult(0/1)`；仅在旧外部回归脚本过渡期可临时设为 `true`。 |
 | `-Djfzr.l008.disconnectGraceMs` | `180000` | `0xD9CF` 服务端强制断线宽限期（毫秒），下限硬钳制为 `>= 180_000L` ms，客户端传入值一律忽略。 |
 | `-Djfzr.l008.minContribDamage` | `1000` | 托管分账有效贡献最低伤害阈值（过滤 1 伤害挂机号，呼应 `PROBE8`）。 |
+
+- **边界外存量缺陷（次日合流窗口清理项）**：受 200 路零冲突写锁限制，本模块未修改共享存量文件 `RaidInstanceService.java`。次日合流清理窗口需同步处理：
+  1. `RaidInstanceService.java:L308`：`encodeLeaveRaid` 双重 `toDotNetTicks` 溢出缺陷；
+  2. `RaidInstanceService.java` 内部 12 个历史未接线死代码处理器（含旧版踢人/投票死代码分支）。
 
 ---
 

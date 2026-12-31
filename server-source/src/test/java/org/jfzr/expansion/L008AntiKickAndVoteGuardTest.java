@@ -17,6 +17,7 @@ import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l008.L008AntiKickPolicyEngine;
+import org.jfzr.expansion.l008.L008KickWireAdapter;
 import org.jfzr.expansion.l008.L008RaidGuardStore;
 import org.jfzr.expansion.l008.L008RaidGuardStore.GuardState;
 import org.jfzr.expansion.l008.L008RaidGuardStore.LootCapQuote;
@@ -24,6 +25,8 @@ import org.jfzr.expansion.l008.L008TimeoutAndVoteCoordinator;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.RaidInstanceService;
+import org.jfzr.pvp.RaidInstanceService.RaidEvent;
+import org.jfzr.pvp.RaidInstanceService.RaidEventType;
 
 public final class L008AntiKickAndVoteGuardTest {
   private L008AntiKickAndVoteGuardTest() {}
@@ -44,14 +47,16 @@ public final class L008AntiKickAndVoteGuardTest {
       testDelayedMembersExcludedFromVoteDenominator(dao);
       testEscrowAntiArbitrageLootCapAndLeecherFilter(dao);
       testBaselineDefensesStateCheckAndRollbackFlag(dao);
+      testStrict12ByteTargetValidationU64BoundsAndKickedEvent(dao);
     } finally {
       RaidInstanceService.setEventListener(originalListener);
       System.clearProperty(L008AntiKickPolicyEngine.FLAG_ENABLED);
+      System.clearProperty(L008KickWireAdapter.ALLOW_LEGACY_1BYTE_PROP);
       System.clearProperty(L008TimeoutAndVoteCoordinator.PROP_DISCONNECT_GRACE_MS);
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: L008AntiKickAndVoteGuardTest (all 8 suites passed)");
+    System.out.println("PASS: L008AntiKickAndVoteGuardTest (all 9 suites passed)");
   }
 
   private static void testBossLowHpAndSettlementHardLock(P12WaveStateDao dao) throws Exception {
@@ -75,14 +80,14 @@ public final class L008AntiKickAndVoteGuardTest {
     check(healed != null && healed.antikickLocked(), "antikick_locked is monotonic and cannot unlock");
 
     Map<String, Object> answerAfterLock = intercept(
-        dao, 8102, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, notices, now + 300);
+        dao, 8102, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8104L, 1), notices, now + 300);
     check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(answerAfterLock.get("Result")),
         "pending vote settlement blocked under 30% HP lock");
     check(notices.size() == 1 && notices.get(0).opcode() == L008AntiKickPolicyEngine.S2C_RAID_SYSTEM_MESSAGE,
         "0xCD99 notice pushed on blocked vote answer");
 
     Map<String, Object> altAnswer = intercept(
-        dao, 8103, L008AntiKickPolicyEngine.OP_ANSWER_KICK_ALT, new byte[] {1}, notices, now + 350);
+        dao, 8103, L008AntiKickPolicyEngine.OP_ANSWER_KICK_ALT, votePayload12(8104L, 1), notices, now + 350);
     check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(altAnswer.get("Result")),
         "0x7CF9 alt vote answer blocked under 30% HP lock");
 
@@ -207,7 +212,7 @@ public final class L008AntiKickAndVoteGuardTest {
     check(Integer.valueOf(0).equals(init.get("Result")), "8601 initiated vote against 8603");
 
     Map<String, Object> pass = intercept(
-        dao, 8602, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 10);
+        dao, 8602, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8603L, 1), null, now + 10);
     check(Integer.valueOf(0).equals(pass.get("Result"))
         && Integer.valueOf(1).equals(pass.get("VoteResult")),
         "PROBE7: unanimous online voters (2/2) pass vote despite 2 delayed members");
@@ -238,7 +243,7 @@ public final class L008AntiKickAndVoteGuardTest {
         intercept(dao, 8701, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8703L), null, now).get("Result")),
         "start vote against 8703");
     check(Integer.valueOf(1).equals(
-        intercept(dao, 8702, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 5).get("VoteResult")),
+        intercept(dao, 8702, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8703L, 1), null, now + 5).get("VoteResult")),
         "kick 8703 passed");
 
     LootCapQuote afterKick = L008RaidGuardStore.computeAntiArbitrageLootCap(
@@ -273,7 +278,7 @@ public final class L008AntiKickAndVoteGuardTest {
         intercept(dao, 8801, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8804L), null, now).get("Result")),
         "valid kick vote started");
     check(Integer.valueOf(1).equals(
-        intercept(dao, 8801, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 5).get("Result")),
+        intercept(dao, 8801, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8804L, 1), null, now + 5).get("Result")),
         "duplicate vote by initiator rejected");
 
     // Force same account_id on 8802 as 8801 to verify single-account duplicate vote block
@@ -288,10 +293,10 @@ public final class L008AntiKickAndVoteGuardTest {
       return null;
     });
     check(Integer.valueOf(1).equals(
-        intercept(dao, 8802, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 10).get("Result")),
+        intercept(dao, 8802, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8804L, 1), null, now + 10).get("Result")),
         "same-account alt duplicate vote rejected");
 
-    // Force raid state to CLEARED and verify vote answer is rejected
+    // Force raid state to CLEARED and verify vote answer is rejected and cleans up residual vote
     dao.runAtomic(true, conn -> {
       try (PreparedStatement ps = conn.prepareStatement(
           "UPDATE raid_instance SET state='CLEARED' WHERE raid_serial=?")) {
@@ -301,8 +306,9 @@ public final class L008AntiKickAndVoteGuardTest {
       return null;
     });
     check(Integer.valueOf(RaidInstanceService.COND_INVALID_STATE).equals(
-        intercept(dao, 8803, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 15).get("Result")),
+        intercept(dao, 8803, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8804L, 1), null, now + 15).get("Result")),
         "vote answer in CLEARED state rejected");
+    check(voteCount(dao, raid) == 0, "vote answer in CLEARED state cleaned up residual vote");
 
     System.setProperty(L008AntiKickPolicyEngine.FLAG_ENABLED, "false");
     Map<String, Object> ov = new LinkedHashMap<>();
@@ -310,6 +316,71 @@ public final class L008AntiKickAndVoteGuardTest {
         dao, 8801, null, new Packet(RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8804L)), ov);
     check(!handled, "rollback flag -Djfzr.l008.antikick.enabled=false disables interception");
     System.clearProperty(L008AntiKickPolicyEngine.FLAG_ENABLED);
+  }
+
+  private static void testStrict12ByteTargetValidationU64BoundsAndKickedEvent(P12WaveStateDao dao)
+      throws Exception {
+    String wk = RaidInstanceService.weekKey(Instant.now());
+    int raid = createStartedRaid(dao, 8901, 4, wk, 3);
+    long now = 1_700_000_800_000L;
+    L008RaidGuardStore.updateBossHpRatio(dao, raid, 9_000, now);
+
+    // 1) u64 overflow in kick initiate (> Integer.MAX_VALUE) must not truncate to valid targetId.
+    long overflowTarget = (1L << 33) + 8904L;
+    check(Integer.valueOf(1).equals(
+        intercept(dao, 8901, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(overflowTarget), null, now).get("Result")),
+        "u64 overflow targetId rejected in kick initiate");
+    check(voteCount(dao, raid) == 0, "overflow kick initiate did not create vote");
+
+    // Start valid vote against 8904.
+    check(Integer.valueOf(0).equals(
+        intercept(dao, 8901, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8904L), null, now).get("Result")),
+        "valid vote started against 8904");
+
+    // 2) Default allowLegacy1Byte=false rejects 1-byte vote payload.
+    System.setProperty(L008KickWireAdapter.ALLOW_LEGACY_1BYTE_PROP, "false");
+    check(Integer.valueOf(1).equals(
+        intercept(dao, 8902, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}, null, now + 5).get("Result")),
+        "1-byte vote payload rejected by default");
+
+    // 3) Forged oidPlayer != vote.targetId() rejected without clearing active vote.
+    check(Integer.valueOf(1).equals(
+        intercept(dao, 8902, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8903L, 1), null, now + 10).get("Result")),
+        "forged oidPlayer != vote.targetId() rejected");
+    check(voteCount(dao, raid) == 1 && memberCount(dao, raid) == 4,
+        "forged oidPlayer did not mutate vote or members");
+
+    // 4) u64 overflow oidPlayer (1L << 33) and voteResult=2 rejected.
+    check(Integer.valueOf(1).equals(
+        intercept(dao, 8902, RaidInstanceService.OP_ANSWER_KICK, votePayload12(1L << 33, 1), null, now + 15).get("Result")),
+        "u64 overflow oidPlayer rejected in vote answer");
+    check(Integer.valueOf(1).equals(
+        intercept(dao, 8902, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8904L, 2), null, now + 20).get("Result")),
+        "voteResult=2 rejected in vote answer");
+
+    // 5) Passing vote emits RaidEventType.KICKED post-commit.
+    List<RaidEvent> events = new ArrayList<>();
+    RaidInstanceService.RaidEventListener prev = RaidInstanceService.eventListener();
+    RaidInstanceService.setEventListener(ev -> {
+      events.add(ev);
+      if (prev != null) {
+        prev.onEvent(ev);
+      }
+    });
+    try {
+      Map<String, Object> passed = intercept(
+          dao, 8902, RaidInstanceService.OP_ANSWER_KICK, votePayload12(8904L, 1), null, now + 25);
+      check(Integer.valueOf(0).equals(passed.get("Result"))
+          && Integer.valueOf(1).equals(passed.get("VoteResult")),
+          "valid 12-byte YES vote passed");
+      check(memberCount(dao, raid) == 3, "8904 removed after valid vote");
+      boolean sawKicked = events.stream()
+          .anyMatch(e -> e.type() == RaidEventType.KICKED
+              && e.raidSerial() == raid && e.targetId() == 8904);
+      check(sawKicked, "RaidEventType.KICKED emitted after vote kick");
+    } finally {
+      RaidInstanceService.setEventListener(prev);
+    }
   }
 
   private static int createStartedRaid(
@@ -346,6 +417,10 @@ public final class L008AntiKickAndVoteGuardTest {
 
   private static byte[] u64Bytes(long v) {
     return new PacketWriter().u64(v).toByteArray();
+  }
+
+  private static byte[] votePayload12(long oidPlayer, int voteResult) {
+    return new PacketWriter().u64(oidPlayer).u32(voteResult).toByteArray();
   }
 
   private static long memberCount(P12WaveStateDao dao, int raidSerial) throws Exception {
