@@ -49,7 +49,18 @@ public final class StageEntryResourceTxn {
       SoloEndgamePolicy.Mode endgameMode,
       String resourceRoot,
       StageReferences.Maze maze,
-      ParallelMazeRules.EntryCheck mazeCheck) {}
+      ParallelMazeRules.EntryCheck mazeCheck,
+      int branchIndex) {
+    public Request(
+        long characterId, String stageId, String difficulty, String originVillage,
+        StageLicenseDao.ReturnPoint returnPoint, LocalDate day, int fatigueCost,
+        VipEffectsDao.Active vip, int maxDaily, SoloEndgamePolicy.Mode endgameMode,
+        String resourceRoot, StageReferences.Maze maze, ParallelMazeRules.EntryCheck mazeCheck) {
+      this(
+          characterId, stageId, difficulty, originVillage, returnPoint, day, fatigueCost, vip,
+          maxDaily, endgameMode, resourceRoot, maze, mazeCheck, 0);
+    }
+  }
 
   public record Outcome(
       boolean usedFatigueTicket,
@@ -57,7 +68,18 @@ public final class StageEntryResourceTxn {
       int remainingDailyCount,
       String ticketId,
       boolean entryRecorded,
-      boolean dailyLimited) {}
+      boolean dailyLimited,
+      ParallelMazeRules.Route mazeRoute) {
+    public Outcome(
+        boolean usedFatigueTicket, boolean usedPlayCountTicket, int remainingDailyCount,
+        String ticketId, boolean entryRecorded, boolean dailyLimited) {
+      this(
+          usedFatigueTicket, usedPlayCountTicket, remainingDailyCount,
+          ticketId, entryRecorded, dailyLimited, null);
+    }
+  }
+
+  private record MazeConsumption(String ticketId, ParallelMazeRules.Route route) {}
 
   public static boolean enforceFatigueInSolo(StageInfoDao stageInfos) {
     if (Boolean.getBoolean("jfzr.dungeon.enforceFatigueInSolo")) {
@@ -132,16 +154,18 @@ public final class StageEntryResourceTxn {
               .allowed()) {
         return null;
       }
-      String ticketId = consumeMazeCosts(conn, stageInfos, req);
-      if (ticketId == null) {
+      MazeConsumption mazeResult = consumeMazeCosts(conn, stageInfos, req);
+      if (mazeResult == null) {
         return null;
       }
       if (beforeCommit != null) {
         beforeCommit.run(conn, entryRecorded);
       }
       tx.commit();
+      String ticketId = mazeResult.ticketId();
       return new Outcome(
-          false, !ticketId.isEmpty(), remainingDaily, ticketId, entryRecorded, req.maxDaily() > 0);
+          false, !ticketId.isEmpty(), remainingDaily, ticketId, entryRecorded,
+          req.maxDaily() > 0, mazeResult.route());
     }
   }
 
@@ -241,22 +265,32 @@ public final class StageEntryResourceTxn {
     }
   }
 
-  private static String consumeMazeCosts(Connection conn, StageInfoDao stageInfos, Request req)
-      throws SQLException {
+  private static MazeConsumption consumeMazeCosts(
+      Connection conn, StageInfoDao stageInfos, Request req) throws SQLException {
+    if (req.mazeCheck() == null || !req.mazeCheck().allowed()) {
+      return null;
+    }
     ParallelMazeRules.Step step = req.mazeCheck().step();
     if (step == null) {
-      return "";
+      return new MazeConsumption("", null);
     }
-    if (req.maze() != null && !req.maze().branches().isEmpty()) {
-      stageInfos.verifiedMazeBranch(conn, req.mazeCheck().verifiedStep(), 0);
+    int branchIndex = req.branchIndex();
+    if (req.maze() == null
+        || req.maze().branches().isEmpty()
+        || branchIndex < 0
+        || branchIndex >= req.maze().branches().size()) {
+      return null;
     }
+    ParallelMazeRules.Route route =
+        stageInfos.verifiedMazeBranch(conn, req.mazeCheck().verifiedStep(), branchIndex);
     if (step.entranceFee() > 0 && !debitGold(conn, req.characterId(), step.entranceFee())) {
       return null;
     }
     if (step.items().isEmpty()) {
-      return "";
+      return new MazeConsumption("", route);
     }
-    return consumeRequiredItems(conn, req.characterId(), step.items());
+    String ticketId = consumeRequiredItems(conn, req.characterId(), step.items());
+    return ticketId == null ? null : new MazeConsumption(ticketId, route);
   }
 
   private static int reserveDailyPlay(Connection conn, Request req) throws SQLException {
