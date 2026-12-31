@@ -11,6 +11,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
@@ -18,6 +19,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.GuildCompetitionStore.CompRound;
+import org.jfzr.pvp.GuildRankStore.MemberWarRankRow;
 import org.jfzr.pvp.GuildRankStore.StageClearRankRow;
 
 public final class GuildCompetitionWire {
@@ -31,10 +33,15 @@ public final class GuildCompetitionWire {
       OpcodeHash.hash16("Apple::Guild::StageClearRankTop");
   public static final int TYPE_STAGE_CLEAR_RANK_INFO =
       OpcodeHash.hash16("Apple::Guild::StageClearRankInfo");
+  public static final int S2C_MEMBER_INFO_CHANGED_BULK_INT = 0xC267;
+  public static final int CHANGE_WEEKLY_CONTRIBUTION_WAR_POINT = 1;
 
   private static final int MAX_BAN_SKILLS = 16;
   private static final int MAX_TEXT_CODE_UNITS = 128;
-  private static final int MAX_STAGE_ATTEMPTS = 3;
+
+  private record AggregatedRound(
+      int roundNo, String stageId, long clearTimeMs, int myScore,
+      int opponentScore, int resultCode) {}
 
   private GuildCompetitionWire() {}
 
@@ -192,14 +199,11 @@ public final class GuildCompetitionWire {
   }
 
   public static ContainerPayload encodeRoundResults(List<CompRound> rounds) {
-    Map<Integer, Integer> byRound = new LinkedHashMap<>();
-    for (CompRound round : rounds) {
-      byRound.put(round.roundNo(), round.resultCode());
-    }
+    Map<Integer, AggregatedRound> byRound = aggregateByRound(rounds);
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(byRound.size());
-    for (var entry : byRound.entrySet()) {
-      byte[] key = new PacketWriter().u32(entry.getKey()).toByteArray();
-      byte[] val = new PacketWriter().u32(entry.getValue()).toByteArray();
+    for (AggregatedRound agg : byRound.values()) {
+      byte[] key = new PacketWriter().u32(agg.roundNo()).toByteArray();
+      byte[] val = new PacketWriter().u32(agg.resultCode()).toByteArray();
       entries.add(Map.entry(key, val));
     }
     return ContainerPayload.mapOf(entries);
@@ -208,11 +212,11 @@ public final class GuildCompetitionWire {
   public static ContainerPayload encodeStageLimits(List<CompRound> rounds) {
     Map<String, Integer> used = new LinkedHashMap<>();
     for (CompRound round : rounds) {
-      used.merge(round.stageId(), 1, Integer::sum);
+      used.merge(round.stageId(), Math.max(1, round.attemptCount()), Integer::sum);
     }
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(used.size());
     for (var entry : used.entrySet()) {
-      int remaining = Math.max(0, MAX_STAGE_ATTEMPTS - entry.getValue());
+      int remaining = Math.max(0, GuildCompetitionStore.MAX_STAGE_ATTEMPTS - entry.getValue());
       byte[] key = RoleListBuilder.wstr(entry.getKey());
       byte[] val = new PacketWriter().u32(remaining).toByteArray();
       entries.add(Map.entry(key, val));
@@ -236,14 +240,15 @@ public final class GuildCompetitionWire {
   }
 
   public static ContainerPayload encodeGuildRoundsMap(List<CompRound> rounds) {
-    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(rounds.size());
-    for (CompRound round : rounds) {
-      byte[] key = new PacketWriter().u32(round.roundNo()).toByteArray();
+    Map<Integer, AggregatedRound> byRound = aggregateByRound(rounds);
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(byRound.size());
+    for (AggregatedRound agg : byRound.values()) {
+      byte[] key = new PacketWriter().u32(agg.roundNo()).toByteArray();
       byte[] val = new PacketWriter()
-          .bytes(RoleListBuilder.wstr(round.stageId()))
-          .u64(round.clearTimeMs())
-          .u32(round.myScore())
-          .u32(round.resultCode())
+          .bytes(RoleListBuilder.wstr(agg.stageId()))
+          .u64(agg.clearTimeMs())
+          .u32(agg.myScore())
+          .u32(agg.resultCode())
           .toByteArray();
       entries.add(Map.entry(key, val));
     }
@@ -251,18 +256,60 @@ public final class GuildCompetitionWire {
   }
 
   public static ContainerPayload encodeCompetitionInfoMap(List<CompRound> rounds) {
-    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(rounds.size());
-    for (CompRound round : rounds) {
-      byte[] key = new PacketWriter().u32(round.roundNo()).toByteArray();
+    Map<Integer, AggregatedRound> byRound = aggregateByRound(rounds);
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(byRound.size());
+    for (AggregatedRound agg : byRound.values()) {
+      byte[] key = new PacketWriter().u32(agg.roundNo()).toByteArray();
       byte[] val = new PacketWriter()
-          .u32(round.myScore())
-          .u32(round.opponentScore())
-          .u64(round.clearTimeMs())
-          .u32(round.resultCode())
+          .u32(agg.myScore())
+          .u32(agg.opponentScore())
+          .u64(agg.clearTimeMs())
+          .u32(agg.resultCode())
           .toByteArray();
       entries.add(Map.entry(key, val));
     }
     return ContainerPayload.mapOf(entries, 0, TYPE_COMP_RECORD_INFO);
+  }
+
+  private static Map<Integer, AggregatedRound> aggregateByRound(List<CompRound> rounds) {
+    Map<Integer, AggregatedRound> byRound = new TreeMap<>();
+    for (CompRound round : rounds) {
+      AggregatedRound incoming = new AggregatedRound(
+          round.roundNo(), round.stageId(), round.clearTimeMs(),
+          round.myScore(), round.opponentScore(), round.resultCode());
+      byRound.merge(round.roundNo(), incoming, GuildCompetitionWire::mergeAggregatedRound);
+    }
+    return byRound;
+  }
+
+  private static AggregatedRound mergeAggregatedRound(AggregatedRound a, AggregatedRound b) {
+    int myScore = a.myScore() + b.myScore();
+    int oppScore = a.opponentScore() + b.opponentScore();
+    long clearTime = minNonZero(a.clearTimeMs(), b.clearTimeMs());
+    String stageId = a.stageId();
+    if ((stageId == null || stageId.isBlank() || a.clearTimeMs() <= 0L)
+        && b.stageId() != null && !b.stageId().isBlank() && b.clearTimeMs() > 0L) {
+      stageId = b.stageId();
+    }
+    int resultCode = mergeResultCode(a.resultCode(), b.resultCode(), myScore, oppScore);
+    return new AggregatedRound(a.roundNo(), stageId == null ? "" : stageId,
+        clearTime, myScore, oppScore, resultCode);
+  }
+
+  private static int mergeResultCode(int currentCode, int nextCode, int myScore, int oppScore) {
+    if (currentCode == 0) {
+      return nextCode;
+    }
+    if (nextCode == 0 || currentCode == nextCode) {
+      return currentCode;
+    }
+    if (myScore > oppScore) {
+      return 1;
+    }
+    if (myScore < oppScore) {
+      return 2;
+    }
+    return Math.min(currentCode, nextCode);
   }
 
   public static ContainerPayload encodeHistoriesArray(List<CompRound> rounds) {
@@ -313,5 +360,18 @@ public final class GuildCompetitionWire {
       items.add(item);
     }
     return ContainerPayload.arrayOf(items, TYPE_STAGE_CLEAR_RANK_INFO);
+  }
+
+  public static ContainerPayload encodeContributionRankMap(List<MemberWarRankRow> rows) {
+    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(rows.size());
+    for (MemberWarRankRow row : rows) {
+      String label = row.playerName() != null && !row.playerName().isBlank()
+          ? row.playerName()
+          : String.valueOf(row.characterId());
+      byte[] key = RoleListBuilder.wstr(label);
+      byte[] val = new PacketWriter().u32(row.weeklyWarPoint()).toByteArray();
+      entries.add(Map.entry(key, val));
+    }
+    return ContainerPayload.mapOf(entries);
   }
 }

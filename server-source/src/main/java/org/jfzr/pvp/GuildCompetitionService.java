@@ -9,6 +9,7 @@ import java.sql.SQLException;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.GuildCompetitionStore.CompEntry;
 import org.jfzr.pvp.GuildCompetitionStore.CompRound;
@@ -16,8 +17,10 @@ import org.jfzr.pvp.GuildCompetitionStore.GuildActor;
 import org.jfzr.pvp.GuildCompetitionWire.StageRankFilter;
 import org.jfzr.pvp.GuildCompetitionWire.StartStageRequest;
 import org.jfzr.pvp.GuildRankStore.MemberWarRankRow;
+import org.jfzr.pvp.GuildRankStore.StageClearRankPage;
 import org.jfzr.pvp.GuildRankStore.StageClearRankRow;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 final class GuildCompetitionService {
   static final int RESULT_OK = 0;
@@ -247,8 +250,9 @@ final class GuildCompetitionService {
         return winner;
       }
     }
-    if (entry.isNoOpponent()) {
-      return entry.applied() ? entry.guildName() : "";
+    if (entry.state() == GuildCompetitionStore.STATE_SETTLED
+        && entry.applied() && entry.isNoOpponent()) {
+      return entry.guildName();
     }
     return "";
   }
@@ -271,23 +275,13 @@ final class GuildCompetitionService {
     try (Connection conn = dao.database().open()) {
       GuildActor actor = GuildCompetitionStore.loadActor(conn, characterId);
       long myGuildId = actor == null ? 0L : actor.guildId();
-      List<StageClearRankRow> rows = GuildRankStore.loadStageClearRanks(
-          conn, filter.stageHash(), filter.stageId());
-      long myRank = 0L;
-      long myDuration = 0L;
-      for (int i = 0; i < rows.size(); i++) {
-        StageClearRankRow row = rows.get(i);
-        if (myGuildId > 0L && row.guildId() == myGuildId) {
-          myRank = i + 1L;
-          myDuration = row.bestDurationMs();
-          break;
-        }
+      StageClearRankPage page = GuildRankStore.loadStageClearRankPage(
+          conn, filter.stageHash(), filter.stageId(), myGuildId);
+      if (!page.topRows().isEmpty()) {
+        overrides.put("Infos", GuildCompetitionWire.encodeStageClearRankInfos(page.topRows()));
       }
-      if (!rows.isEmpty()) {
-        overrides.put("Infos", GuildCompetitionWire.encodeStageClearRankInfos(rows));
-      }
-      overrides.put("MyGuildRank", myRank);
-      overrides.put("MyGuildDuration", myDuration);
+      overrides.put("MyGuildRank", page.myGuildRank());
+      overrides.put("MyGuildDuration", page.myGuildDurationMs());
       overrides.put("Result", "SUCCESS");
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read stage clear rank info", failure);
@@ -304,6 +298,7 @@ final class GuildCompetitionService {
         overrides.put("MyRank", 0L);
         overrides.put("WeeklyContributionWarPoint", 0L);
         overrides.put("RankCount", 0);
+        overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(buildContributionRankPacket(List.of())));
         return;
       }
       List<MemberWarRankRow> rows = GuildRankStore.loadMemberWeeklyWarRanks(
@@ -323,8 +318,17 @@ final class GuildCompetitionService {
       overrides.put("MyRank", myRank);
       overrides.put("WeeklyContributionWarPoint", myPoint);
       overrides.put("RankCount", rows.size());
+      overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(buildContributionRankPacket(rows)));
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read guild contribution rank", failure);
     }
+  }
+
+  private static Packet buildContributionRankPacket(List<MemberWarRankRow> rows) {
+    return P12BinaryWireCodec.encodeS2c(
+        GuildCompetitionWire.S2C_MEMBER_INFO_CHANGED_BULK_INT,
+        Map.of(
+            "ChangeName", GuildCompetitionWire.CHANGE_WEEKLY_CONTRIBUTION_WAR_POINT,
+            "Members", GuildCompetitionWire.encodeContributionRankMap(rows)));
   }
 }
