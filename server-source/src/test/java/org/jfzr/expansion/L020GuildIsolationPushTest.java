@@ -5,6 +5,7 @@
 
 package org.jfzr.expansion;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -14,8 +15,14 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l020.L020FramePrivacyGuard_PR872;
 import org.jfzr.expansion.l020.L020GuildPushCodec;
 import org.jfzr.expansion.l020.L020GuildPushModule;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -170,9 +177,311 @@ public final class L020GuildIsolationPushTest {
   }
 
   private static Session makeSession(int characterId) {
-    Session session = new Session("s-" + characterId, null, Stage.GAME);
+    return makeSession(characterId, Stage.GAME, true);
+  }
+
+  private static Session makeSession(int characterId, Stage stage, boolean activeChannel) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    if (!activeChannel) {
+      channel.close().syncUninterruptibly();
+    }
+    Session session = new Session("s-" + characterId + "-" + stage.label(), channel, stage);
+    session.accountId(10_000L + characterId);
     session.characterId(characterId);
     return session;
+  }
+
+  private static void testCrossGuildDisbandIsolation() throws Exception {
+    Path tempDir = Files.createTempDirectory("l020-cross-guild-test");
+    Path dbPath = tempDir.resolve("cross_guild.db");
+    try (Database database = new Database(dbPath.toString())) {
+      try (Connection conn = database.open(); Statement st = conn.createStatement()) {
+        installGuildSchemaAndTriggers(conn);
+        st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level) VALUES(20,'MoonGuild',201,1)");
+        st.execute("INSERT INTO guild_member(character_id,guild_id,grade) VALUES(201,20,'MASTER')");
+      }
+      Session s101 = makeSession(101);
+      Session s201 = makeSession(201);
+      List<Session> sessions = List.of(s101, s201);
+      Map<Integer, List<Packet>> inbox = new LinkedHashMap<>();
+      AtomicLong clock = new AtomicLong(2_000L);
+      L020GuildPushModule module =
+          new L020GuildPushModule(
+              database,
+              () -> sessions,
+              (session, packet) ->
+                  inbox.computeIfAbsent(session.characterId(), ignored -> new ArrayList<>()).add(packet),
+              clock::get,
+              L020GuildPushModule.DEFAULT_COALESCE_WINDOW_MS);
+      module.onSessionBind(s101);
+      module.onSessionBind(s201);
+
+      module.publishGuildInfoChanged(
+          10L,
+          new L020GuildPushCodec.MyGuildInfoChanged(
+              L020GuildPushCodec.CHANGE_TYPE_INT, L020GuildPushCodec.GUILD_CHANGE_LEVEL, "", false, 2L));
+      module.publishContribution(10L, new L020GuildPushCodec.NoticeGuildContribution("HeroA", 50L));
+      module.publishGuildNoticeChanged(10L, "StarGuild", "HeroA", "A公告", "解散前");
+
+      module.publishGuildInfoChanged(
+          20L,
+          new L020GuildPushCodec.MyGuildInfoChanged(
+              L020GuildPushCodec.CHANGE_TYPE_INT, L020GuildPushCodec.GUILD_CHANGE_LEVEL, "", false, 3L));
+      module.publishContribution(20L, new L020GuildPushCodec.NoticeGuildContribution("HeroB", 80L));
+      module.publishGuildNoticeChanged(20L, "MoonGuild", "HeroB", "B公告", "正常活跃");
+
+      long epoch201Before = module.sessionRevocationEpoch(201L);
+      try (Connection conn = database.open(); Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM guild_member WHERE guild_id=10");
+        st.execute("DELETE FROM game_guild WHERE id=10");
+      }
+      module.onGuildDisbanded(10L, List.of(101L));
+      expect(
+          module.sessionRevocationEpoch(201L) == epoch201Before,
+          "Unrelated guild B member epoch must not increment on guild A disband");
+
+      clock.addAndGet(60L);
+      int delivered = module.flushDue();
+      expect(delivered == 3, "Guild B member 201 must receive all 3 in-flight frames, got " + delivered);
+      expect(inbox.getOrDefault(201, List.of()).size() == 3, "Guild B member 201 frame count mismatch");
+      expect(inbox.getOrDefault(101, List.of()).isEmpty(), "Former guild A member 101 must receive 0 frames");
+    } finally {
+      deleteTempDb(tempDir, dbPath);
+    }
+  }
+
+  private static void testSessionEligibilityAndToctouCharacterSwitch() throws Exception {
+    Path tempDir = Files.createTempDirectory("l020-toctou-test");
+    Path dbPath = tempDir.resolve("toctou.db");
+    try (Database database = new Database(dbPath.toString())) {
+      try (Connection conn = database.open()) {
+        installGuildSchemaAndTriggers(conn);
+      }
+      Map<Integer, List<Packet>> inbox = new LinkedHashMap<>();
+      AtomicLong clock = new AtomicLong(3_000L);
+
+      // (a) Revoked session -> 0 frames
+      Session revokedSession = makeSession(101);
+      L020GuildPushModule modRevoked = createTestModule(database, List.of(revokedSession), inbox, clock, null);
+      modRevoked.onSessionBind(revokedSession);
+      modRevoked.publishGuildNoticeChanged(10L, "StarGuild", "Master", "机密", "吊销前入队");
+      revokedSession.revoke();
+      clock.addAndGet(60L);
+      expect(modRevoked.flushDue() == 0, "Revoked session must receive 0 frames");
+
+      // (b) Non-GAME stage (Stage.GATEWAY) -> 0 frames
+      Session gatewaySession = makeSession(101, Stage.GATEWAY, true);
+      L020GuildPushModule modGateway = createTestModule(database, List.of(gatewaySession), inbox, clock, null);
+      expect(
+          modGateway.publishGuildNoticeChanged(10L, "StarGuild", "Master", "机密", "非GAME阶段") == 0,
+          "Non-GAME stage session must not be enrolled");
+      clock.addAndGet(60L);
+      expect(modGateway.flushDue() == 0, "Non-GAME stage session must receive 0 frames");
+
+      // (c) Closed Netty EmbeddedChannel -> 0 frames
+      Session closedChannelSession = makeSession(101);
+      L020GuildPushModule modClosed = createTestModule(database, List.of(closedChannelSession), inbox, clock, null);
+      modClosed.onSessionBind(closedChannelSession);
+      modClosed.publishGuildNoticeChanged(10L, "StarGuild", "Master", "机密", "断链前入队");
+      closedChannelSession.channel().close().syncUninterruptibly();
+      clock.addAndGet(60L);
+      expect(modClosed.flushDue() == 0, "Inactive channel session must receive 0 frames");
+
+      // (d) Post-SQL TOCTOU character switch from enrolled 101 to non-guild alt 105 on same Session -> 0 frames
+      Session switchingSession = makeSession(101);
+      AtomicBoolean switchedDuringSql = new AtomicBoolean(false);
+      L020GuildPushModule modToctou =
+          new L020GuildPushModule(
+              database,
+              () -> List.of(switchingSession),
+              (session, packet) ->
+                  inbox.computeIfAbsent(session.characterId(), ignored -> new ArrayList<>()).add(packet),
+              clock::get,
+              L020GuildPushModule.DEFAULT_COALESCE_WINDOW_MS,
+              new L020FramePrivacyGuard_PR872(),
+              L020GuildPushModule.DEFAULT_MAX_PENDING_MEMBERS,
+              (cid, gid) -> {
+                boolean member = cid == 101L && gid == 10L;
+                if (member && switchedDuringSql.compareAndSet(false, true)) {
+                  switchingSession.characterId(105);
+                }
+                return member;
+              });
+      modToctou.onSessionBind(switchingSession);
+      modToctou.publishGuildNoticeChanged(10L, "StarGuild", "Master", "机密公告", "切角窗口防错投");
+      clock.addAndGet(60L);
+      int toctouDelivered = modToctou.flushDue();
+      expect(switchedDuringSql.get(), "TOCTOU test must trigger character switch after SQL check");
+      expect(toctouDelivered == 0, "TOCTOU character switch must deliver 0 frames, got " + toctouDelivered);
+      expect(modToctou.droppedBySessionGuardCount() >= 1L, "TOCTOU drop must be accounted by session guard");
+      expect(inbox.getOrDefault(101, List.of()).isEmpty(), "Old character 101 must receive 0 frames");
+      expect(inbox.getOrDefault(105, List.of()).isEmpty(), "Switched alt 105 must receive 0 secret notice frames");
+    } finally {
+      deleteTempDb(tempDir, dbPath);
+    }
+  }
+
+  private static void testDisconnectCapMissingXpConcurrentWatermarkAndFlushIsolation()
+      throws Exception {
+    Path tempDir = Files.createTempDirectory("l020-resilience-test");
+    Path dbPath = tempDir.resolve("resilience.db");
+    Path noXpDbPath = tempDir.resolve("no_xp.db");
+    try (Database database = new Database(dbPath.toString());
+        Database noXpDb = new Database(noXpDbPath.toString())) {
+      try (Connection conn = database.open(); Statement st = conn.createStatement()) {
+        installGuildSchemaAndTriggers(conn);
+        st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level) VALUES(20,'MoonGuild',201,1)");
+        st.execute("INSERT INTO guild_member(character_id,guild_id,grade) VALUES(201,20,'MASTER')");
+      }
+      try (Connection conn = noXpDb.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id TEXT NOT NULL"
+                + " UNIQUE,master_character_id INTEGER,level INTEGER NOT NULL DEFAULT 1)");
+        st.execute(
+            "CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,"
+                + "grade TEXT NOT NULL)");
+        st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level) VALUES(10,'NoXpGuild',101,1)");
+        st.execute("INSERT INTO guild_member(character_id,guild_id,grade) VALUES(101,10,'MASTER')");
+      }
+
+      // 1. Disconnect cleanup + pendingMembers bounded cap (500 enqueues <= 128 cap)
+      Session s101 = makeSession(101);
+      Session s201 = makeSession(201);
+      Map<Integer, List<Packet>> inbox = new LinkedHashMap<>();
+      AtomicLong clock = new AtomicLong(4_000L);
+      L020GuildPushModule module = createTestModule(database, List.of(s101, s201), inbox, clock, null);
+      module.onSessionBind(s101);
+      module.onSessionBind(s201);
+
+      for (int i = 0; i < 500; i++) {
+        module.publishMemberInfoChanged(
+            10L, "StarGuild", "Player" + i, L020GuildPushCodec.MEMBER_CHANGE_ONLINE, "1", 0L);
+      }
+      expect(
+          module.pendingMemberCount(101L) <= L020GuildPushModule.DEFAULT_MAX_PENDING_MEMBERS,
+          "pendingMembers exceeded cap: " + module.pendingMemberCount(101L));
+      expect(module.droppedPendingMemberCount() > 0L, "Expected evicted pendingMembers count > 0");
+
+      expect(module.isCharacterTracked(101L), "Character 101 should be tracked before disconnect");
+      module.onSessionDisconnect(s101);
+      expect(!module.isCharacterTracked(101L), "Disconnected character 101 must be removed from queue");
+      expect(module.sessionDirtyMask(101L) == 0, "Disconnected character dirty mask must be 0");
+      clock.addAndGet(60L);
+      expect(module.flushDue() == 0, "Disconnected character must deliver 0 frames");
+
+      // 2. Missing p3_guild_xp table graceful fallback
+      L020GuildPushModule noXpMod = createTestModule(noXpDb, List.of(s101), inbox, clock, null);
+      var primed = noXpMod.primeGuildProgress(10L);
+      expect(primed != null && primed.level() == 1 && primed.xp() == 0, "Missing p3_guild_xp must degrade to xp=0");
+      try (Connection conn = noXpDb.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_guild SET level = 2 WHERE id = 10");
+      }
+      int levelUpEnqueued = noXpMod.observeGuildProgress(10L, 101L, "HeroMaster");
+      expect(levelUpEnqueued == 1, "Level-up push must still work without p3_guild_xp table");
+
+      // 3. Concurrent observeGuildProgress atomic watermark (no duplicate 0xBE91)
+      Session concSession = makeSession(101);
+      Map<Integer, List<Packet>> concInbox = new LinkedHashMap<>();
+      L020GuildPushModule concMod = createTestModule(database, List.of(concSession), concInbox, clock, null);
+      concMod.onSessionBind(concSession);
+      concMod.primeGuildProgress(10L);
+      try (Connection conn = database.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO p3_guild_xp(gid,xp) VALUES(10,100) ON CONFLICT(gid) DO UPDATE SET xp=xp+100");
+      }
+      int threads = 8;
+      CountDownLatch startGate = new CountDownLatch(1);
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      try {
+        List<Future<Integer>> futures = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    startGate.await();
+                    return concMod.observeGuildProgress(10L, 101L, "HeroMaster");
+                  }));
+        }
+        startGate.countDown();
+        int totalEnqueued = 0;
+        for (Future<Integer> future : futures) {
+          totalEnqueued += future.get();
+        }
+        expect(totalEnqueued >= 1, "Exactly one concurrent observer should advance watermark");
+      } finally {
+        pool.shutdownNow();
+      }
+      clock.addAndGet(60L);
+      concMod.flushDue();
+      long totalContribDelta = 0L;
+      for (Packet packet : concInbox.getOrDefault(101, List.of())) {
+        if (packet.opcode() == L020GuildPushCodec.OP_NOTICE_GUILD_CONTRIBUTION) {
+          totalContribDelta += L020GuildPushCodec.decodeNoticeGuildContribution(packet).deltaPoint();
+        }
+      }
+      expect(totalContribDelta == 100L, "Concurrent observeGuildProgress duplicated XP delta: " + totalContribDelta);
+
+      // 4. flushDue single-character exception isolation
+      Map<Integer, List<Packet>> isoInbox = new LinkedHashMap<>();
+      L020GuildPushModule isoMod =
+          new L020GuildPushModule(
+              database,
+              () -> List.of(s101, s201),
+              (session, packet) ->
+                  isoInbox.computeIfAbsent(session.characterId(), ignored -> new ArrayList<>()).add(packet),
+              clock::get,
+              L020GuildPushModule.DEFAULT_COALESCE_WINDOW_MS,
+              new L020FramePrivacyGuard_PR872(),
+              L020GuildPushModule.DEFAULT_MAX_PENDING_MEMBERS,
+              (cid, gid) -> {
+                if (cid == 101L) {
+                  throw new IllegalStateException("Simulated SQL failure for char 101");
+                }
+                return cid == 201L && gid == 20L;
+              });
+      isoMod.onSessionBind(s101);
+      isoMod.onSessionBind(s201);
+      isoMod.publishGuildNoticeChanged(10L, "StarGuild", "HeroA", "公告A", "故障成员");
+      isoMod.publishGuildNoticeChanged(20L, "MoonGuild", "HeroB", "公告B", "正常送达");
+      clock.addAndGet(60L);
+      int isoDelivered = isoMod.flushDue();
+      expect(isoMod.flushFailureCount() == 1L, "Expected 1 isolated flush failure, got " + isoMod.flushFailureCount());
+      expect(isoDelivered == 1, "Unrelated guild B member 201 must still receive frame after char 101 failure");
+      expect(isoInbox.getOrDefault(201, List.of()).size() == 1, "Guild B member 201 missing frame");
+    } finally {
+      deleteTempDb(tempDir, dbPath);
+      deleteTempDb(tempDir, noXpDbPath);
+    }
+  }
+
+  private static L020GuildPushModule createTestModule(
+      Database database,
+      List<Session> sessions,
+      Map<Integer, List<Packet>> inbox,
+      AtomicLong clock,
+      java.util.function.BiPredicate<Long, Long> verifier) {
+    return new L020GuildPushModule(
+        database,
+        () -> sessions,
+        (session, packet) ->
+            inbox.computeIfAbsent(session.characterId(), ignored -> new ArrayList<>()).add(packet),
+        clock::get,
+        L020GuildPushModule.DEFAULT_COALESCE_WINDOW_MS,
+        new L020FramePrivacyGuard_PR872(),
+        L020GuildPushModule.DEFAULT_MAX_PENDING_MEMBERS,
+        verifier);
+  }
+
+  private static void deleteTempDb(Path tempDir, Path dbPath) throws Exception {
+    Files.deleteIfExists(dbPath);
+    Files.deleteIfExists(Path.of(dbPath + "-wal"));
+    Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    if (Files.exists(tempDir)) {
+      try (var stream = Files.list(tempDir)) {
+        if (stream.findAny().isEmpty()) {
+          Files.deleteIfExists(tempDir);
+        }
+      }
+    }
   }
 
   private static void testTriggerLevelUpAndCoalescing(
@@ -343,6 +652,10 @@ public final class L020GuildIsolationPushTest {
       Files.deleteIfExists(tempDir);
     }
 
-    System.out.println("PASS L020GuildIsolationPushTest: 4-opcode wire contract, trigger level-up push, coalescing, and 0-frame leak revocation barrier verified");
+    testCrossGuildDisbandIsolation();
+    testSessionEligibilityAndToctouCharacterSwitch();
+    testDisconnectCapMissingXpConcurrentWatermarkAndFlushIsolation();
+
+    System.out.println("PASS L020GuildIsolationPushTest: 4-opcode wire contract, trigger level-up push, coalescing, 0-frame leak revocation barrier, cross-guild disband isolation, TOCTOU guard, and queue resilience verified");
   }
 }

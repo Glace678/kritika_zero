@@ -65,14 +65,16 @@ scheduler.scheduleAtFixedRate(l020Badges::flushDue, 150L, 150L, java.util.concur
 | `GuildHandler.editGuildNoticeOrPromotion` (`GuildHandler.java:262-279`) | `change5.changed()` 且 `handleIndex == 28561`（修改公告） | `l020.publishGuildNoticeChanged(guild.oid(), guild.id(), writerName, title, content)` |
 | `GuildHandler.expelGuildMember` (`GuildHandler.java:304-322`) | `change9.changed()` 踢出成员事务提交后 | 先调用 `l020.onMemberKicked(change9.guild().oid(), change9.target())` 递增撤销纪元并清空队列，再对在籍成员发布 `0x2926` |
 | `GuildHandler.leaveGuild` (`GuildHandler.java:333-356`) | `change10.changed()` 主动退会事务提交后 | 先调用 `l020.onMemberLeft(change10.guild().oid(), characterId)` 递增撤销纪元并清空队列，再对在籍成员发布 `0x2926` |
-| `GuildHandler.disbandGuild` (`GuildHandler.java:281-298`) | `change8.changed()` 公会解散事务提交后 | 调用 `l020.onGuildDisbanded(guild2.oid(), formerMemberIds)` 失效全部前成员订阅纪元并清理水位 |
+| `GuildHandler.disbandGuild` (`GuildHandler.java:281-298`) | `change8.changed()` 公会解散事务提交后 | 调用 `l020.onGuildDisbanded(guild2.oid(), formerMemberIds)` 失效目标公会前成员订阅纪元并清理水位（具备公会作用域隔离不变量，不影响无关公会） |
+| `RoleSelection.selectCharacter` | 角色选中并绑定会话后 | 调用 `l020.onSessionBind(session)` 注册 `L020FramePrivacyGuard_PR872` 受众主体 `(accountId, characterId, sessionEpoch)` |
+| `SessionGatewayRouter.detachCharacterRuntime` | 会话断线或解绑角色时 | 调用 `l020.onSessionDisconnect(session)` 同步解绑隐私门禁并清理队列会话状态，避免离线角色常驻内存 |
 | `SoloGuildProgress` 触发器升级路径 (`SoloGuildProgress.java:71-80`, `attend`) | 角色登录初始化基线时 `primeGuildProgress(guildOid)`；消耗疲劳或签到事务提交后 | 调用 `l020.observeGuildProgress(guildOid, actorCharacterId, actorPlayerId)` 捕获 `p3_guild_level_I/U` 触发后的等级/XP 差值，自动推送 `0x3C05` 与 `0xBE91` |
 | `SocialBadgePushDispatcher` 每会话短窗口合帧周期 | 周期性/窗口到期刷新会话推帧批次 | 调用 `l020.dispatchCoalescedBatch(characterId, nowMs)` 或 `l020.flushDue()`；连续 `0xBE91` 贡献增量自动累加合帧，`0x3C05` 与 `0xE33B` 关键状态无损保留 |
 
 ## 4. 双重防窃听撤销屏障不变量
 
-1. **屏障 1（入队前 + 即时撤销）**：入队时只读查询 `guild_member JOIN game_guild` 过滤非在籍会话，并为每帧打上 `(guildOid, revocationEpoch)` 邮戳；退会、被踢或解散时立即递增 `revocationEpoch`、清零会话公会脏位并清除全部待发帧。
-2. **屏障 2（出队前二次断言）**：每帧出队写入网络前，再次校验 `frame.revocationEpoch == session.revocationEpoch`，并执行只读 SQL `SELECT 1 FROM guild_member m JOIN game_guild g ON g.id = m.guild_id WHERE m.character_id = ? AND m.guild_id = ? LIMIT 1`；即使撤销回调晚于数据库提交，前成员收到的后续推帧数仍严格为 `0`。
+1. **屏障 1（入队前 + 公会作用域精准撤销）**：入队时校验 `isEligibleGuildSession`（非吊销、`Stage.GAME`、活跃 Netty 通道、有效 `accountId`/`characterId`）并只读查询 `guild_member JOIN game_guild` 过滤非在籍会话，为每帧打上 `(guildOid, revocationEpoch)` 邮戳；退会、被踢或解散时仅对绑定目标公会或队列含目标公会帧的角色递增 `revocationEpoch` 并清理对应待发帧，`onGuildDisbanded` 严格具备公会作用域隔离不变量，不误杀无关公会在途合帧。
+2. **屏障 2（出队前 SQL 复检 + 二次会话与隐私门禁断言）**：每帧出队写入网络前，依次校验 `frame.revocationEpoch == session.revocationEpoch`、执行只读 SQL `SELECT 1 FROM guild_member m JOIN game_guild g ON g.id = m.guild_id WHERE m.character_id = ? AND m.guild_id = ? LIMIT 1`，并在 SQL 完成后再次校验 `revocationEpoch`、`isEligibleGuildSession(session)`、`session.characterId() == characterId` 及 `L020FramePrivacyGuard_PR872.guardedSend` 受众绑定；即使撤销回调晚于数据库提交或 SQL 窗口内发生切角/断线，前成员与无关角色收到的推帧数仍严格为 `0`。
 
 ---
 
