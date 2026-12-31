@@ -150,8 +150,9 @@ public final class RelationBuilder {
     try {
       List<String> missingTables = missingRequiredTables(connection, spec.requiredTables());
       if (!missingTables.isEmpty()) {
+        dropView(connection, spec.name());
         log.debug(
-            "视图 {} 跳过重建（缺少依赖表: {}）",
+            "视图 {} 跳过重建并清理既有视图（缺少依赖表: {}）",
             spec.name(),
             String.join(", ", missingTables));
         return ViewOutcome.SKIPPED;
@@ -173,6 +174,14 @@ public final class RelationBuilder {
       }
     }
     return missing;
+  }
+
+  private static void dropView(Connection connection, String name) throws SQLException {
+    try (var tx = new org.jfzr.feature.WriteTxn(connection);
+        Statement statement = connection.createStatement()) {
+      statement.executeUpdate("DROP VIEW IF EXISTS " + quote(name));
+      tx.commit();
+    }
   }
 
   private static void replaceView(Connection connection, String name, String definition)
