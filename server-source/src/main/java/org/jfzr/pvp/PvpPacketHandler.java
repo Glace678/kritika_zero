@@ -962,24 +962,7 @@ final class PvpPacketHandler {
   }
 
   private static boolean settleForfeit(P12WaveStateDao dao, int loserId) {
-    return dao.runAtomic(true, conn -> {
-      PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, loserId);
-      if (room <= 0) {
-        return false;
-      }
-      PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
-      if (meta == null || !"PLAYING".equals(meta.state())) {
-        return false;
-      }
-      int winner = PvpMatchStore.findOpponentInRoom(conn, room, loserId);
-      if (winner <= 0) {
-        return false;
-      }
-      PvpMatchService.recordResult(
-          conn, room, meta.ranked(), winner, loserId, false, System.currentTimeMillis());
-      return true;
-    });
+    return PvpMatchService.forfeitActiveRoom(dao, loserId);
   }
 
   private static List<PvpScoreBoardQueries.ScoreBoardEntry> loadScoreBoardReadOnly(
