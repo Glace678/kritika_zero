@@ -332,6 +332,27 @@ def make_plan(args):
     return java, root, jar, work, ports, seed, resources
 
 
+def restart_policy(args):
+    if not getattr(args, "restart_on_failure", False):
+        return (), ("Restart=no",)
+    restart_sec = getattr(args, "restart_sec", 5)
+    burst = getattr(args, "start_limit_burst", 5)
+    interval = getattr(args, "start_limit_interval_sec", 300)
+    if not 1 <= restart_sec <= 60:
+        raise ValueError("restart-sec must be within 1..60")
+    if not 1 <= burst <= 20:
+        raise ValueError("start-limit-burst must be within 1..20")
+    if not 30 <= interval <= 3600:
+        raise ValueError("start-limit-interval-sec must be within 30..3600")
+    return (
+        f"StartLimitIntervalSec={interval}",
+        f"StartLimitBurst={burst}",
+    ), (
+        "Restart=on-failure",
+        f"RestartSec={restart_sec}",
+    )
+
+
 def unit(args):
     script = clean_path(str(Path(__file__).resolve()))
     python = clean_path(str(Path(sys.executable).resolve()))
@@ -342,8 +363,9 @@ def unit(args):
     command.extend(("--resources", args.resources))
     if args.jar is not None:
         command.extend(("--jar", args.jar))
-    lines = ("[Unit]", "Description=Isolated loopback Java practice service", "", "[Service]",
-             "Type=exec", "Restart=no", "UMask=0077", "KillSignal=SIGTERM",
+    unit_extra, service_restart = restart_policy(args)
+    lines = ("[Unit]", "Description=Isolated loopback Java practice service", *unit_extra, "",
+             "[Service]", "Type=exec", *service_restart, "UMask=0077", "KillSignal=SIGTERM",
              "NoNewPrivileges=yes", "ExecStart=" + " ".join(command), "")
     return "\n".join(lines)
 
@@ -366,14 +388,18 @@ def launch(mode, plan):
     java, root, jar, work, ports, seed, resources = plan
     os.umask(0o077)
     work.mkdir(mode=0o700)
-    for name in ("state", "home", "tmp", "logs"):
-        (work / name).mkdir(mode=0o700)
-    install_seed(seed, work / "state/local.sqlite")
-    config = work / "local.properties"
-    with config.open("x", encoding="utf-8") as output:
-        output.write(properties(ports, resources))
-    os.chdir(work)
-    command, environment = jvm_plan(mode, java, root, jar, work)
+    try:
+        for name in ("state", "home", "tmp", "logs"):
+            (work / name).mkdir(mode=0o700)
+        install_seed(seed, work / "state/local.sqlite")
+        config = work / "local.properties"
+        with config.open("x", encoding="utf-8") as output:
+            output.write(properties(ports, resources))
+        command, environment = jvm_plan(mode, java, root, jar, work)
+        os.chdir(work)
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
     os.execve(java, command, environment)
 
 
@@ -386,8 +412,14 @@ def main(argv):
         parser.add_argument("--" + label + "-port", type=int, required=True)
     parser.add_argument("--jar")
     parser.add_argument("--jar-sha256", required=True)
+    parser.add_argument("--restart-on-failure", action="store_true")
+    parser.add_argument("--restart-sec", type=int, default=5)
+    parser.add_argument("--start-limit-burst", type=int, default=5)
+    parser.add_argument("--start-limit-interval-sec", type=int, default=300)
     args = parser.parse_args(argv)
     try:
+        if args.mode != "unit" and args.restart_on_failure:
+            raise ValueError("--restart-on-failure is only valid in unit mode")
         plan = make_plan(args)
         if args.mode == "unit":
             print(unit(args), end="")
