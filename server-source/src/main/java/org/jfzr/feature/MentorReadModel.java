@@ -27,6 +27,7 @@ import static org.jfzr.feature.P12FriendMentorService.scalar;
 final class MentorReadModel {
   static final int MAX_ACTIVE_APPRENTICES_PER_MENTOR = P12FriendMentorService.MAX_ACTIVE_APPRENTICES_PER_MENTOR;
   static final int MAX_ACTIVE_MENTORS_PER_APPRENTICE = 1;
+  private static final int OVERCOME_LEVEL = 70;
   static final int ENROLLMENT_INFO_TYPE16 = 9249;
   static final int EXPIRED_TIME_TAG16 = 60949;
   // 客户端 0x01b9f7f0 暂未在无客户端二进制的沙箱内反编译确认，集中定义常量以便后续单点对齐。
@@ -438,7 +439,7 @@ final class MentorReadModel {
       }
     }
     String classType = resolveClassType(conn, classId);
-    boolean isOvercome = level >= 70;
+    boolean isOvercome = level >= OVERCOME_LEVEL;
     return new CharacterMentorProfile(classType, level, 0L, isOvercome);
   }
 
@@ -634,7 +635,7 @@ final class MentorReadModel {
               .bytes(RoleListBuilder.wstr(safeText(row.content())))
               .u16(BOARD_CREATED_TIME_TAG16)
               .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
-              .u64(P12FriendMentorService.toAppleMicros(row.createdAt()))
+              .u64(row.createdAt())
               .toByteArray());
     }
     return ContainerPayload.arrayOf(items, MENTOR_BOARD_ENTRY_TYPE16);
@@ -775,7 +776,7 @@ final class MentorReadModel {
           out.add(
               new MentorBoardRow(
                   rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getString(4),
-                  rs.getString(5), rs.getString(6), rs.getLong(7)));
+                  rs.getString(5), rs.getString(6), P12FriendMentorService.toAppleMicros(rs.getLong(7))));
         }
       }
     }
@@ -783,6 +784,7 @@ final class MentorReadModel {
   }
 
   private static MentorEnrollmentRow readEnrollmentRow(ResultSet rs) throws SQLException {
+    int level = rs.getInt(7);
     return new MentorEnrollmentRow(
         rs.getLong(1),
         rs.getLong(2),
@@ -790,14 +792,15 @@ final class MentorReadModel {
         rs.getString(4),
         rs.getString(5),
         rs.getString(6),
-        rs.getInt(7),
+        level,
         rs.getInt(8),
         0L,
-        false,
+        level >= OVERCOME_LEVEL,
         toExpireAppleMicros(rs.getLong(9), P12FriendMentorService.MENTOR_REGIST_EXPIRE_SECONDS));
   }
 
   private static MentorApplyRow readApplyRow(ResultSet rs) throws SQLException {
+    int level = rs.getInt(8);
     return new MentorApplyRow(
         rs.getLong(1),
         rs.getLong(2),
@@ -806,10 +809,10 @@ final class MentorReadModel {
         rs.getString(5),
         rs.getString(6),
         rs.getString(7),
-        rs.getInt(8),
+        level,
         rs.getInt(9),
         0L,
-        false,
+        level >= OVERCOME_LEVEL,
         toExpireAppleMicros(rs.getLong(10), P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS));
   }
 

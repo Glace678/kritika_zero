@@ -15,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -34,6 +35,7 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
@@ -1759,7 +1761,6 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "single-member party returns 0");
     long stageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 202);
     check(P12FriendMentorService.replyMentor(dao, 201, stageBind, true), "bind StagePupil");
-    exec(db, "UPDATE game_character SET level=60 WHERE id=202");
     long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
     long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=202");
     check(
@@ -1936,6 +1937,17 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
   }
 
+  private static final long APPLE_MICROS_2020 =
+      LoginProtocolCodec.appleMicroseconds(LocalDateTime.of(2020, 1, 1, 0, 0));
+
+  private static long expectedAppleMicros(long epochSeconds) {
+    if (epochSeconds <= 0L) {
+      return 0L;
+    }
+    return LoginProtocolCodec.appleMicroseconds(
+        LocalDateTime.ofInstant(Instant.ofEpochSecond(epochSeconds), ZoneOffset.UTC));
+  }
+
   private static void verifyEnrollmentWireList(
       byte[] body,
       int expectedArrayTag,
@@ -1947,7 +1959,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       String firstCharName,
       String firstTitle,
       String firstMessage,
-      int firstLevel) {
+      int firstLevel,
+      int firstExpectedOverCome,
+      long firstExpectedExpiredTime) {
     PacketReader reader = new PacketReader(body);
     check(reader.u32() == 0L, "Result == 0");
     check(reader.u16() == expectedArrayTag && reader.u16() == 14652, "array tag/type matches");
@@ -1971,6 +1985,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       long expiredTime = reader.u64();
       check(oidPlayer > 0 && timeType >= 0 && villageDps >= 0 && isOverCome <= 1 && expiredTime >= 0,
           "valid enrollment scalar bounds at " + i);
+      check(
+          isOverCome == (level >= 70 ? 1 : 0),
+          "isOverCome matches level>=70 at " + i + " level=" + level + " isOverCome=" + isOverCome);
       if (i == 0) {
         check(oidRegist >= 0, "first oidRegist valid");
         check(firstClassType.equals(classType), "first ClassType=" + classType);
@@ -1978,6 +1995,13 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         check(firstTitle.equals(title), "first Title=" + title);
         check(firstMessage.equals(message), "first Message=" + message);
         check(level == firstLevel, "first Level=" + level);
+        check(isOverCome == firstExpectedOverCome, "first IsOverCome=" + isOverCome);
+        check(
+            expiredTime == firstExpectedExpiredTime,
+            "first ExpiredTime expected=" + firstExpectedExpiredTime + " actual=" + expiredTime);
+        if (firstExpectedExpiredTime > 0L) {
+          check(expiredTime > APPLE_MICROS_2020, "first ExpiredTime > 2020 Apple micros");
+        }
       }
     }
     check(reader.u16() == expectedPage, "Page matches");
@@ -1994,7 +2018,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       int expectedTotalPages,
       String firstAuthorName,
       String firstTitle,
-      String firstMessage) {
+      String firstMessage,
+      long firstExpectedCreatedAt) {
     PacketReader reader = new PacketReader(body);
     check(reader.u32() == 0L, "Board Result == 0");
     check(reader.u16() == 34631 && reader.u16() == 14652, "BoardList tag=34631 type=14652");
@@ -2014,11 +2039,17 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           reader.u16() == MentorReadModel.BOARD_CREATED_TIME_TAG16 && reader.u16() == 30425,
           "board createdAt date_time header");
       long createdAt = reader.u64();
-      check(postId > 0 && authorId > 0 && createdAt > 0, "board post ids/time valid");
+      check(postId > 0 && authorId > 0 && createdAt >= 0, "board post ids/time valid");
       if (i == 0) {
         check(firstAuthorName.equals(authorName), "first board CharacterName=" + authorName);
         check(firstTitle.equals(title), "first board Title=" + title);
         check(firstMessage.equals(message), "first board Message=" + message);
+        check(
+            createdAt == firstExpectedCreatedAt,
+            "first board CreateTime expected=" + firstExpectedCreatedAt + " actual=" + createdAt);
+        if (firstExpectedCreatedAt > 0L) {
+          check(createdAt > APPLE_MICROS_2020, "first board CreateTime > 2020 Apple micros");
+        }
       }
     }
     check(reader.u16() == expectedPage, "Board Page matches");
@@ -2046,55 +2077,101 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         // 1. 空表场景：三张列表均返回 Result=0、0 元素数组且无残余字节
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
-            61792, 0, 1, 10, 1, "", "", "", "", 0);
+            61792, 0, 1, 10, 1, "", "", "", "", 0, 0, 0L);
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
-            16407, 0, 1, 10, 1, "", "", "", "", 0);
+            16407, 0, 1, 10, 1, "", "", "", "", 0, 0, 0L);
         verifyBoardWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
-            0, 1, 10, 1, "", "", "");
+            0, 1, 10, 1, "", "", "", 0L);
 
         // 2. 插入 2 条活跃师傅登记、2 条拜师申请、2 条公告主帖及 1 条回复
         long reg1 = P12FriendMentorService.registerMentor(dao, 1, "MentorOne", 1, "T1", "Msg1");
         long reg2 = P12FriendMentorService.registerMentor(dao, 8, "MentorTwo", 2, "T2", "Msg2");
         P12FriendMentorService.applyMentor(dao, reg1, 1, 2);
-        P12FriendMentorService.applyMentor(dao, reg1, 1, 3);
+        long apply2 = P12FriendMentorService.applyMentor(dao, reg1, 1, 3);
         long post1 = P12FriendMentorService.postBoard(dao, 1, 0, "BoardT1", "BoardBody1");
         P12FriendMentorService.postBoard(dao, 2, post1, "", "ReplyIncluded");
-        P12FriendMentorService.postBoard(dao, 8, 0, "BoardT2", "BoardBody2");
+        long post2 = P12FriendMentorService.postBoard(dao, 8, 0, "BoardT2", "BoardBody2");
         check(reg1 > 0 && reg2 > reg1, "seeded 2 active mentor registrations");
 
-        // 3. 无 ClassInfo 表时安全降级为 ClassType=""，且首条字段与 DB 真实值一致
+        long reg2UpdatedAt =
+            scalar(wireDb, "SELECT updated_at FROM p12_mentor_registration WHERE id=?", reg2);
+        long apply2UpdatedAt =
+            scalar(wireDb, "SELECT updated_at FROM p12_mentor_binding WHERE id=?", apply2);
+        long post2CreatedAt =
+            scalar(wireDb, "SELECT created_at FROM p12_mentor_board WHERE id=?", post2);
+        long expectedReg2Expire =
+            expectedAppleMicros(reg2UpdatedAt + P12FriendMentorService.MENTOR_REGIST_EXPIRE_SECONDS);
+        long expectedApply2Expire =
+            expectedAppleMicros(apply2UpdatedAt + P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS);
+        long expectedPost2Created = expectedAppleMicros(post2CreatedAt);
+
+        // 3. 无 ClassInfo 表时安全降级为 ClassType=""，且首条字段、Apple 微秒与 IsOverCome 与 DB 真实值一致
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
-            61792, 2, 1, 10, 1, "", "MentorTwo", "T2", "Msg2", 70);
+            61792, 2, 1, 10, 1, "", "MentorTwo", "T2", "Msg2", 70, 1, expectedReg2Expire);
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
-            16407, 2, 1, 10, 1, "", "PupilTwo", "T1", "Msg1", 25);
+            16407, 2, 1, 10, 1, "", "PupilTwo", "T1", "Msg1", 25, 0, expectedApply2Expire);
         verifyBoardWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
-            3, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2");
+            3, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2", expectedPost2Created);
 
         // 4. 存在 ClassInfo 表时正确联表解析 ClassType
         exec(wireDb, "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
         exec(wireDb, "INSERT INTO ClassInfo(Id, ClassType) VALUES('WARRIOR','1'),('ROGUE','2')");
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
-            61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 70);
+            61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 70, 1, expectedReg2Expire);
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
-            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 25);
+            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 25, 0, expectedApply2Expire);
 
-        // 5. 越界页（page=99）均返回 Result=0、0 元素数组且无残余字节
+        // 5. 69/70 级 IsOverCome 边界校验（登记列表与申请列表）
+        exec(wireDb, "UPDATE game_character SET level=69 WHERE id=8");
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 69, 0, expectedReg2Expire);
+        exec(wireDb, "UPDATE game_character SET level=70 WHERE id=8");
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 70, 1, expectedReg2Expire);
+
+        exec(wireDb, "UPDATE game_character SET level=69 WHERE id=3");
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 69, 0, expectedApply2Expire);
+        exec(wireDb, "UPDATE game_character SET level=70 WHERE id=3");
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 70, 1, expectedApply2Expire);
+        exec(wireDb, "UPDATE game_character SET level=25 WHERE id=3");
+
+        // 6. updated_at=0 / created_at=0 历史行安全输出 0L（不叠加 7 天伪造 1970-01-08）
+        exec(wireDb, "UPDATE p12_mentor_registration SET updated_at=0 WHERE id=" + reg2);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page1Req).body(),
+            61792, 2, 1, 10, 1, "WARRIOR", "MentorTwo", "T2", "Msg2", 70, 1, 0L);
+        exec(wireDb, "UPDATE p12_mentor_binding SET updated_at=0 WHERE id=" + apply2);
+        verifyEnrollmentWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page1Req).body(),
+            16407, 2, 1, 10, 1, "ROGUE", "PupilTwo", "T1", "Msg1", 25, 0, 0L);
+        exec(wireDb, "UPDATE p12_mentor_board SET created_at=0 WHERE id=" + post2);
+        verifyBoardWireList(
+            dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page1Req).body(),
+            3, 1, 10, 1, "MentorTwo", "BoardT2", "BoardBody2", 0L);
+
+        // 7. 越界页（page=99）均返回 Result=0、0 元素数组且无残余字节
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xA2BE, 50086, page99Req).body(),
-            61792, 0, 99, 10, 1, "", "", "", "", 0);
+            61792, 0, 99, 10, 1, "", "", "", "", 0, 0, 0L);
         verifyEnrollmentWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xB2C2, 24248, page99Req).body(),
-            16407, 0, 99, 10, 1, "", "", "", "", 0);
+            16407, 0, 99, 10, 1, "", "", "", "", 0, 0, 0L);
         verifyBoardWireList(
             dispatchMentorRoute(wireDb, mentorSession, 0xBF3E, 42985, page99Req).body(),
-            0, 99, 10, 1, "", "", "");
+            0, 99, 10, 1, "", "", "", 0L);
       } finally {
         P12WaveRouter.shutdownBatchEngine(wireDb);
       }
