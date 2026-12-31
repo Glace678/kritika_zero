@@ -111,37 +111,9 @@ public final class BossAvatarEncounterService {
     }
   }
 
-  private static final class AuthoritativeSession {
-    final String sessionId;
-    final String encounterId;
-    final long avatarPlayerId;
-    final int challengerCount;
-    final double maxHp;
-    final Set<Long> participants;
-    double currentHp;
-    double superArmor;
-    boolean enraged;
-    boolean active;
-    BossPhase phase;
-
-    AuthoritativeSession(AvatarSession initial) {
-      this.sessionId = initial.sessionId();
-      this.encounterId = initial.encounterId();
-      this.avatarPlayerId = initial.avatarPlayerId();
-      this.challengerCount = initial.challengerCount();
-      this.maxHp = initial.maxHp();
-      this.participants = new HashSet<>();
-      this.participants.add(initial.avatarPlayerId());
-      this.currentHp = initial.currentHp();
-      this.superArmor = initial.superArmor();
-      this.enraged = initial.enraged();
-      this.active = initial.active();
-      this.phase = initial.phase();
-    }
-  }
-
   private record TrackedSession(
       AvatarSession session,
+      Set<Long> participants,
       long startedAtMs,
       long expiresAtMs,
       long version,
@@ -151,16 +123,30 @@ public final class BossAvatarEncounterService {
       String revocationReason) {
     TrackedSession withSession(AvatarSession next, long nextFirstCast, long nextLastCast) {
       return new TrackedSession(
-          next, startedAtMs, expiresAtMs, version + 1L, 0L, nextFirstCast, nextLastCast, null);
+          next, participants, startedAtMs, expiresAtMs, version + 1L, 0L,
+          nextFirstCast, nextLastCast, null);
+    }
+
+    TrackedSession withParticipants(Set<Long> nextParticipants) {
+      return new TrackedSession(
+          session, nextParticipants, startedAtMs, expiresAtMs, version + 1L, endedAtMs,
+          firstCastNowMs, lastCastNowMs, revocationReason);
+    }
+
+    TrackedSession withEndedSession(AvatarSession closed, long endedMs, String reason) {
+      return new TrackedSession(
+          closed, participants, startedAtMs, expiresAtMs, version + 1L, endedMs,
+          firstCastNowMs, lastCastNowMs, reason);
     }
 
     TrackedSession terminated(BossPhase finalPhase, long endedMs, String reason) {
       AvatarSession closed = new AvatarSession(
           session.sessionId(), session.encounterId(), session.avatarPlayerId(),
           session.challengerCount(), session.maxHp(), 0.0, 0.0, false, false, Map.of(),
-          finalPhase, PhaseMechanic.TERMINATED);
+          finalPhase, PhaseMechanic.TERMINATED,
+          session.lastEventMs(), session.globalCastReadyAtMs());
       return new TrackedSession(
-          closed, startedAtMs, expiresAtMs, version + 1L, endedMs,
+          closed, participants, startedAtMs, expiresAtMs, version + 1L, endedMs,
           firstCastNowMs, lastCastNowMs, reason);
     }
   }
@@ -169,11 +155,8 @@ public final class BossAvatarEncounterService {
   private final long clockOriginNanos = System.nanoTime();
   private final Map<String, Integer> attemptCounts = new ConcurrentHashMap<>();
   private final Map<String, Set<Long>> sessionRewardClaims = new ConcurrentHashMap<>();
-  private final Map<String, AuthoritativeSession> authoritativeSessions = new ConcurrentHashMap<>();
   private final Set<String> allowedSceneIds;
   private final Map<String, Double> avatarCharges = new ConcurrentHashMap<>();
-  private final Map<String, AvatarSession> activeSessions = new ConcurrentHashMap<>();
-  private final Map<Long, Object> playerLocks = new ConcurrentHashMap<>();
   private final LongSupplier clockMs;
   private final long maxTransformDurationMs;
   private final ConcurrentHashMap<String, TrackedSession> sessionsById = new ConcurrentHashMap<>();
@@ -280,7 +263,29 @@ public final class BossAvatarEncounterService {
   }
 
   public boolean isSessionActive(String sessionId) {
-    return sessionId != null && activeSessions.containsKey(sessionId);
+    if (sessionId == null || sessionId.isBlank()) {
+      return false;
+    }
+    TrackedSession auth = sessionsById.get(sessionId);
+    if (auth == null || !auth.session().active()) {
+      return false;
+    }
+    long playerId = auth.session().avatarPlayerId();
+    synchronized (stripeLock(playerId)) {
+      TrackedSession current = sessionsById.get(sessionId);
+      if (current == null || !current.session().active()) {
+        return false;
+      }
+      if (!sessionId.equals(activeSessionByPlayer.get(playerId))) {
+        return false;
+      }
+      long now = clockMs.getAsLong();
+      if (now >= current.expiresAtMs()) {
+        expireSessionLocked(current, now);
+        return false;
+      }
+      return true;
+    }
   }
 
   public double recordAvatarCharge(long playerId, String sceneId, double delta, String source) {
@@ -292,7 +297,7 @@ public final class BossAvatarEncounterService {
     if (!isAllowedScene(sceneId)) {
       throw new IllegalStateException("Scene is not allowed for boss avatar charge: " + sceneId);
     }
-    synchronized (playerLock(playerId)) {
+    synchronized (stripeLock(playerId)) {
       String key = chargeKey(playerId, sceneId);
       double next = Math.min(MAX_CHARGE, avatarCharges.getOrDefault(key, 0.0) + delta);
       avatarCharges.put(key, next);
@@ -311,7 +316,7 @@ public final class BossAvatarEncounterService {
     if (playerId <= 0L || sceneId == null || sceneId.isBlank()) {
       throw new IllegalArgumentException("Player id and scene id are required");
     }
-    synchronized (playerLock(playerId)) {
+    synchronized (stripeLock(playerId)) {
       avatarCharges.remove(chargeKey(playerId, sceneId));
     }
   }
@@ -321,7 +326,7 @@ public final class BossAvatarEncounterService {
       return;
     }
     String prefix = playerId + ":";
-    synchronized (playerLock(playerId)) {
+    synchronized (stripeLock(playerId)) {
       avatarCharges.keySet().removeIf(key -> key.startsWith(prefix));
     }
   }
@@ -348,31 +353,47 @@ public final class BossAvatarEncounterService {
       String sessionId, String encounterId, long avatarPlayerId, int challengerCount, double baseBossHp) {
     AvatarSession session =
         createInitialSession(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
-    consumeAttemptInMemory(quotaKey(avatarPlayerId, encounterId, DEFAULT_UNTRACKED_CYCLE));
-    registerAuthoritativeSession(session);
-    activeSessions.put(sessionId, session);
-    return session;
+    synchronized (stripeLock(avatarPlayerId)) {
+      if (sessionsById.containsKey(sessionId)) {
+        throw new IllegalStateException("Duplicate boss avatar sessionId: " + sessionId);
+      }
+      consumeAttemptInMemory(quotaKey(avatarPlayerId, encounterId, DEFAULT_UNTRACKED_CYCLE));
+      return registerActiveSession(session);
+    }
   }
 
   public boolean registerChallenger(String sessionId, long playerId) {
     if (sessionId == null || sessionId.isBlank() || playerId <= 0L) {
       return false;
     }
-    AuthoritativeSession auth = authoritativeSessions.get(sessionId);
+    TrackedSession auth = sessionsById.get(sessionId);
     if (auth == null) {
       return false;
     }
-    synchronized (auth) {
-      if (!auth.active) {
+    long ownerId = auth.session().avatarPlayerId();
+    synchronized (stripeLock(ownerId)) {
+      TrackedSession current = sessionsById.get(sessionId);
+      if (current == null || !current.session().active()) {
         return false;
       }
-      if (auth.participants.contains(playerId)) {
+      if (!sessionId.equals(activeSessionByPlayer.get(ownerId))) {
+        return false;
+      }
+      long now = clockMs.getAsLong();
+      if (now >= current.expiresAtMs()) {
+        expireSessionLocked(current, now);
+        return false;
+      }
+      if (current.participants().contains(playerId)) {
         return true;
       }
-      if (auth.participants.size() >= auth.challengerCount) {
+      if (current.participants().size() >= current.session().challengerCount()) {
         return false;
       }
-      return auth.participants.add(playerId);
+      Set<Long> nextParticipants = new HashSet<>(current.participants());
+      nextParticipants.add(playerId);
+      sessionsById.put(sessionId, current.withParticipants(Set.copyOf(nextParticipants)));
+      return true;
     }
   }
 
@@ -391,19 +412,13 @@ public final class BossAvatarEncounterService {
     }
     AvatarSession session =
         createInitialSession(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
-    if (authoritativeSessions.containsKey(sessionId)) {
-      throw new IllegalStateException("Duplicate boss avatar sessionId: " + sessionId);
+    synchronized (stripeLock(avatarPlayerId)) {
+      if (sessionsById.containsKey(sessionId)) {
+        throw new IllegalStateException("Duplicate boss avatar sessionId: " + sessionId);
+      }
+      consumeQuota(db, avatarPlayerId, encounterId, cycleKey);
+      return registerActiveSession(session);
     }
-    String quotaKey = quotaKey(avatarPlayerId, encounterId, cycleKey);
-    if (db != null) {
-      int used = consumeAttemptDb(db, avatarPlayerId, encounterId, cycleKey);
-      attemptCounts.put(quotaKey, used);
-    } else {
-      consumeAttemptInMemory(quotaKey);
-    }
-    registerAuthoritativeSession(session);
-    activeSessions.put(sessionId, session);
-    return session;
   }
 
   public AvatarSession startAuthorizedEncounter(
@@ -424,20 +439,18 @@ public final class BossAvatarEncounterService {
     if (!isAllowedScene(sceneId)) {
       throw new IllegalStateException("Scene is not allowed for boss avatar encounter: " + sceneId);
     }
-    synchronized (playerLock(avatarPlayerId)) {
+    synchronized (stripeLock(avatarPlayerId)) {
       String cKey = chargeKey(avatarPlayerId, sceneId);
       double charge = avatarCharges.getOrDefault(cKey, 0.0);
       if (charge < MAX_CHARGE) {
         throw new IllegalStateException("Insufficient boss avatar charge: " + charge);
       }
-      if (activeSessions.containsKey(sessionId)) {
+      if (sessionsById.containsKey(sessionId)) {
         throw new IllegalStateException("Boss avatar session already active: " + sessionId);
       }
       consumeQuota(db, avatarPlayerId, encounterId, cycleKey);
       avatarCharges.remove(cKey);
-      activeSessions.put(sessionId, session);
-      registerAuthoritativeSession(session);
-      return session;
+      return registerActiveSession(session);
     }
   }
 
@@ -456,14 +469,6 @@ public final class BossAvatarEncounterService {
         sessionId, encounterId, avatarPlayerId, challengerCount,
         scaledHp, scaledHp, superArmor, false, true, Map.of(),
         BossPhase.PHASE_1_NORMAL, PhaseMechanic.STANDARD_ASSAULT);
-  }
-
-  private void registerAuthoritativeSession(AvatarSession session) {
-    AuthoritativeSession prev =
-        authoritativeSessions.putIfAbsent(session.sessionId(), new AuthoritativeSession(session));
-    if (prev != null) {
-      throw new IllegalStateException("Duplicate boss avatar sessionId: " + session.sessionId());
-    }
   }
 
   public int remainingAttempts(long playerId, String encounterId, String cycleKey) {
@@ -530,31 +535,38 @@ public final class BossAvatarEncounterService {
     if (!session.active()) {
       throw new IllegalStateException("Boss avatar session is not active");
     }
-    String skillName = resolveAuthorizedSkill(session, roleKey, expectedSkillId, verifySkillId);
     if (requestedCooldownMs <= 0L) {
       throw new IllegalArgumentException("Boss avatar cooldown must be positive: " + requestedCooldownMs);
     }
-    validateMonotonicClock(session, nowMs);
-    if (nowMs < session.globalCastReadyAtMs()) {
-      throw new IllegalStateException(
-          "Boss avatar global cast lock active until " + session.globalCastReadyAtMs());
+    synchronized (stripeLock(session.avatarPlayerId())) {
+      TrackedSession auth = requireActiveAuthoritative(session, nowMs, true, true);
+      AvatarSession current = auth.session();
+      String skillName = resolveAuthorizedSkill(current, roleKey, expectedSkillId, verifySkillId);
+      validateMonotonicClock(current, nowMs);
+      if (nowMs < current.globalCastReadyAtMs()) {
+        throw new IllegalStateException(
+            "Boss avatar global cast lock active until " + current.globalCastReadyAtMs());
+      }
+      long readyAt = current.skillReadyAtMs().getOrDefault(skillName, 0L);
+      if (nowMs < readyAt) {
+        throw new IllegalStateException("Boss avatar skill on cooldown: " + skillName);
+      }
+      double cdFactor = cooldownFactor(current.phase(), current.enraged());
+      long scaledCd = (long) (requestedCooldownMs * cdFactor);
+      long effectiveCd = Math.max(MIN_AUTHORITATIVE_COOLDOWN_MS, scaledCd);
+      long nextReadyAt = checkedAddTimestamp(nowMs, effectiveCd);
+      long nextGlobalCastReadyAt = checkedAddTimestamp(nowMs, GLOBAL_CAST_LOCK_MS);
+      Map<String, Long> nextCd = new LinkedHashMap<>(current.skillReadyAtMs());
+      nextCd.put(skillName, nextReadyAt);
+      AvatarSession next = new AvatarSession(
+          current.sessionId(), current.encounterId(), current.avatarPlayerId(),
+          current.challengerCount(), current.maxHp(), current.currentHp(),
+          current.superArmor(), current.enraged(), true, Collections.unmodifiableMap(nextCd),
+          current.phase(), current.mechanic(), nowMs, nextGlobalCastReadyAt);
+      long nextFirstCast = auth.firstCastNowMs() < 0L ? nowMs : auth.firstCastNowMs();
+      sessionsById.put(next.sessionId(), auth.withSession(next, nextFirstCast, nowMs));
+      return next;
     }
-    long readyAt = session.skillReadyAtMs().getOrDefault(skillName, 0L);
-    if (nowMs < readyAt) {
-      throw new IllegalStateException("Boss avatar skill on cooldown: " + skillName);
-    }
-    double cdFactor = cooldownFactor(session.phase(), session.enraged());
-    long scaledCd = (long) (requestedCooldownMs * cdFactor);
-    long effectiveCd = Math.max(MIN_AUTHORITATIVE_COOLDOWN_MS, scaledCd);
-    long nextReadyAt = checkedAddTimestamp(nowMs, effectiveCd);
-    long nextGlobalCastReadyAt = checkedAddTimestamp(nowMs, GLOBAL_CAST_LOCK_MS);
-    Map<String, Long> nextCd = new LinkedHashMap<>(session.skillReadyAtMs());
-    nextCd.put(skillName, nextReadyAt);
-    return new AvatarSession(
-        session.sessionId(), session.encounterId(), session.avatarPlayerId(),
-        session.challengerCount(), session.maxHp(), session.currentHp(),
-        session.superArmor(), session.enraged(), true, Collections.unmodifiableMap(nextCd),
-        session.phase(), session.mechanic(), nowMs, nextGlobalCastReadyAt);
   }
 
   private String resolveAuthorizedSkill(
@@ -597,54 +609,40 @@ public final class BossAvatarEncounterService {
   }
 
   public AvatarSession applyDamage(AvatarSession session, double damage, double armorBreak) {
-    if (session == null || !session.active() || !Double.isFinite(damage) || !Double.isFinite(armorBreak)
+    if (session == null || !Double.isFinite(damage) || !Double.isFinite(armorBreak)
         || damage < 0.0 || armorBreak < 0.0) {
       throw new IllegalArgumentException("Invalid damage update");
     }
-    AuthoritativeSession auth =
-        session.sessionId() == null ? null : authoritativeSessions.get(session.sessionId());
-    if (auth != null) {
-      return applyAuthoritativeDamage(auth, session, damage, armorBreak);
+    if (!session.active()) {
+      throw new IllegalStateException("Boss avatar session is not active");
     }
-    double nextArmor = Math.max(0.0, session.superArmor() - armorBreak);
-    double multiplier = nextArmor <= 0.0 ? 1.25 : 1.0;
-    double nextHp = Math.max(0.0, session.currentHp() - damage * multiplier);
-    BossPhase nextPhase = resolvePhase(session.phase(), nextHp, session.maxHp());
-    boolean enraged = session.enraged() || nextPhase == BossPhase.PHASE_3_ENRAGED;
-    boolean active = nextHp > 0.0;
-    PhaseMechanic nextMechanic = mechanicForPhase(session.phase(), nextPhase, session.mechanic());
-    AvatarSession updated = new AvatarSession(
-        session.sessionId(), session.encounterId(), session.avatarPlayerId(),
-        session.challengerCount(), session.maxHp(), nextHp, nextArmor,
-        enraged, active, session.skillReadyAtMs(), nextPhase, nextMechanic,
-        session.lastEventMs(), session.globalCastReadyAtMs());
-    if (!active) { activeSessions.remove(session.sessionId()); resetAvatarCharge(session.avatarPlayerId()); }
-    return updated;
-  }
-
-  private AvatarSession applyAuthoritativeDamage(
-      AuthoritativeSession auth, AvatarSession session, double damage, double armorBreak) {
-    synchronized (auth) {
-      if (!auth.active) {
-        throw new IllegalArgumentException("Invalid damage update");
-      }
-      double nextArmor = Math.max(0.0, auth.superArmor - armorBreak);
+    synchronized (stripeLock(session.avatarPlayerId())) {
+      TrackedSession auth = requireActiveAuthoritative(session, clockMs.getAsLong(), false, false);
+      AvatarSession current = auth.session();
+      double nextArmor = Math.max(0.0, current.superArmor() - armorBreak);
       double multiplier = nextArmor <= 0.0 ? 1.25 : 1.0;
-      double nextHp = Math.max(0.0, auth.currentHp - damage * multiplier);
-      BossPhase nextPhase = resolvePhase(auth.phase, nextHp, auth.maxHp);
-      boolean enraged = auth.enraged || nextPhase == BossPhase.PHASE_3_ENRAGED;
+      double nextHp = Math.max(0.0, current.currentHp() - damage * multiplier);
+      BossPhase nextPhase = resolvePhase(current.phase(), nextHp, current.maxHp());
+      boolean enraged = current.enraged() || nextPhase == BossPhase.PHASE_3_ENRAGED;
       boolean active = nextHp > 0.0;
-      PhaseMechanic nextMechanic = mechanicForPhase(auth.phase, nextPhase, session.mechanic());
-      auth.currentHp = nextHp;
-      auth.superArmor = nextArmor;
-      auth.enraged = enraged;
-      auth.active = active;
-      auth.phase = nextPhase;
-      if (!active) { activeSessions.remove(auth.sessionId); resetAvatarCharge(auth.avatarPlayerId); }
-      return new AvatarSession(
-          auth.sessionId, auth.encounterId, auth.avatarPlayerId,
-          auth.challengerCount, auth.maxHp, nextHp, nextArmor,
-          enraged, active, session.skillReadyAtMs(), nextPhase, nextMechanic);
+      PhaseMechanic nextMechanic = mechanicForPhase(current.phase(), nextPhase, current.mechanic());
+      AvatarSession updated = new AvatarSession(
+          current.sessionId(), current.encounterId(), current.avatarPlayerId(),
+          current.challengerCount(), current.maxHp(), nextHp, nextArmor,
+          enraged, active, active ? current.skillReadyAtMs() : Map.of(),
+          nextPhase, nextMechanic, current.lastEventMs(), current.globalCastReadyAtMs());
+      if (!active) {
+        long endedMs = clockMs.getAsLong();
+        sessionsById.put(
+            current.sessionId(), auth.withEndedSession(updated, endedMs, "DEFEATED"));
+        activeSessionByPlayer.remove(current.avatarPlayerId(), current.sessionId());
+        resetAvatarCharge(current.avatarPlayerId());
+      } else {
+        sessionsById.put(
+            current.sessionId(),
+            auth.withSession(updated, auth.firstCastNowMs(), auth.lastCastNowMs()));
+      }
+      return updated;
     }
   }
 
@@ -652,60 +650,49 @@ public final class BossAvatarEncounterService {
     if (session == null || targetMechanic == null) {
       throw new IllegalArgumentException("Session and target mechanic are required");
     }
-    if (sessionsById.containsKey(session.sessionId())) {
-      synchronized (stripeLock(session.avatarPlayerId())) {
-        TrackedSession auth = requireActiveAuthoritative(session, clockMs.getAsLong(), false);
-        AvatarSession current = auth.session();
-        if (!isMechanicAllowed(current.phase(), targetMechanic)) {
-          throw new IllegalStateException(
-              "Mechanic " + targetMechanic + " is invalid in phase " + current.phase());
-        }
-        AvatarSession next = new AvatarSession(
-            current.sessionId(), current.encounterId(), current.avatarPlayerId(),
-            current.challengerCount(), current.maxHp(), current.currentHp(),
-            current.superArmor(), current.enraged(), true, current.skillReadyAtMs(),
-            current.phase(), targetMechanic);
-        sessionsById.put(
-            next.sessionId(), auth.withSession(next, auth.firstCastNowMs(), auth.lastCastNowMs()));
-        return next;
+    synchronized (stripeLock(session.avatarPlayerId())) {
+      TrackedSession auth = requireActiveAuthoritative(session, clockMs.getAsLong(), false, true);
+      AvatarSession current = auth.session();
+      if (!isMechanicAllowed(current.phase(), targetMechanic)) {
+        throw new IllegalStateException(
+            "Mechanic " + targetMechanic + " is invalid in phase " + current.phase());
       }
+      AvatarSession next = new AvatarSession(
+          current.sessionId(), current.encounterId(), current.avatarPlayerId(),
+          current.challengerCount(), current.maxHp(), current.currentHp(),
+          current.superArmor(), current.enraged(), true, current.skillReadyAtMs(),
+          current.phase(), targetMechanic, current.lastEventMs(), current.globalCastReadyAtMs());
+      sessionsById.put(
+          next.sessionId(), auth.withSession(next, auth.firstCastNowMs(), auth.lastCastNowMs()));
+      return next;
     }
-    if (!isMechanicAllowed(session.phase(), targetMechanic)) {
-      throw new IllegalStateException(
-          "Mechanic " + targetMechanic + " is invalid in phase " + session.phase());
-    }
-    return new AvatarSession(
-        session.sessionId(), session.encounterId(), session.avatarPlayerId(),
-        session.challengerCount(), session.maxHp(), session.currentHp(),
-        session.superArmor(), session.enraged(), true, session.skillReadyAtMs(),
-        session.phase(), targetMechanic, session.lastEventMs(), session.globalCastReadyAtMs());
   }
 
   public AvatarSession endEncounter(AvatarSession session) {
-    AuthoritativeSession auth =
-        session.sessionId() == null ? null : authoritativeSessions.get(session.sessionId());
-    if (auth != null) {
-      synchronized (auth) {
-        BossPhase finalPhase =
-            auth.phase == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
-        auth.phase = finalPhase;
-        auth.active = false;
-        auth.currentHp = 0.0;
-        auth.superArmor = 0.0;
-        return new AvatarSession(
-            auth.sessionId, auth.encounterId, auth.avatarPlayerId,
-            auth.challengerCount, auth.maxHp, 0.0, 0.0, false, false, Map.of(),
-            finalPhase, PhaseMechanic.TERMINATED);
-      }
+    if (session == null) {
+      throw new IllegalArgumentException("Boss avatar session must not be null");
     }
-    BossPhase finalPhase =
-        session.phase() == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
-    activeSessions.remove(session.sessionId());
-    resetAvatarCharge(session.avatarPlayerId());
-    return new AvatarSession(
-        session.sessionId(), session.encounterId(), session.avatarPlayerId(),
-        session.challengerCount(), session.maxHp(), 0.0, 0.0, false, false, Map.of(),
-        finalPhase, PhaseMechanic.TERMINATED);
+    synchronized (stripeLock(session.avatarPlayerId())) {
+      TrackedSession auth =
+          session.sessionId() == null ? null : sessionsById.get(session.sessionId());
+      if (auth != null) {
+        BossPhase finalPhase =
+            auth.session().phase() == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
+        TrackedSession closed = auth.terminated(finalPhase, clockMs.getAsLong(), "ENDED");
+        sessionsById.put(auth.session().sessionId(), closed);
+        activeSessionByPlayer.remove(auth.session().avatarPlayerId(), auth.session().sessionId());
+        resetAvatarCharge(auth.session().avatarPlayerId());
+        return closed.session();
+      }
+      BossPhase finalPhase =
+          session.phase() == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
+      resetAvatarCharge(session.avatarPlayerId());
+      return new AvatarSession(
+          session.sessionId(), session.encounterId(), session.avatarPlayerId(),
+          session.challengerCount(), session.maxHp(), 0.0, 0.0, false, false, Map.of(),
+          finalPhase, PhaseMechanic.TERMINATED,
+          session.lastEventMs(), session.globalCastReadyAtMs());
+    }
   }
 
   public Optional<AvatarSession> revokeActiveAvatar(long playerId, String reason) {
@@ -715,6 +702,7 @@ public final class BossAvatarEncounterService {
     String normalizedReason = (reason == null || reason.isBlank()) ? "REVOKED" : reason;
     synchronized (stripeLock(playerId)) {
       String activeId = activeSessionByPlayer.remove(playerId);
+      resetAvatarCharge(playerId);
       if (activeId == null) {
         return Optional.empty();
       }
@@ -810,35 +798,15 @@ public final class BossAvatarEncounterService {
         : claimRewardDb(db, session, playerId);
   }
 
-  private AvatarSession buildInitialSession(
-      String sessionId, String encounterId, long avatarPlayerId, int challengerCount, double baseBossHp) {
-    definition(encounterId);
-    if (sessionId == null || sessionId.isBlank() || avatarPlayerId <= 0L
-        || challengerCount < 1 || challengerCount > 4
-        || !Double.isFinite(baseBossHp) || baseBossHp <= 0.0) {
-      throw new IllegalArgumentException("Invalid boss avatar encounter parameters");
-    }
-    if (sessionsById.containsKey(sessionId)) {
-      throw new IllegalArgumentException("Duplicate boss avatar sessionId: " + sessionId);
-    }
-    ScalingProfile scale = scalingFor(challengerCount);
-    double scaledHp = baseBossHp * scale.hpMultiplier();
-    double superArmor = scaledHp * scale.superArmorRatio();
-    return new AvatarSession(
-        sessionId, encounterId, avatarPlayerId, challengerCount,
-        scaledHp, scaledHp, superArmor, false, true, Map.of(),
-        BossPhase.PHASE_1_NORMAL, PhaseMechanic.STANDARD_ASSAULT);
-  }
-
   private AvatarSession registerActiveSession(AvatarSession initial) {
     long playerId = initial.avatarPlayerId();
     long now = clockMs.getAsLong();
     long expiresAt = Math.addExact(now, maxTransformDurationMs);
-    TrackedSession record =
-        new TrackedSession(initial, now, expiresAt, 1L, 0L, -1L, -1L, null);
-    synchronized (playerLock(playerId)) {
+    TrackedSession record = new TrackedSession(
+        initial, Set.of(playerId), now, expiresAt, 1L, 0L, -1L, -1L, null);
+    synchronized (stripeLock(playerId)) {
       if (sessionsById.putIfAbsent(initial.sessionId(), record) != null) {
-        throw new IllegalArgumentException("Duplicate boss avatar sessionId: " + initial.sessionId());
+        throw new IllegalStateException("Duplicate boss avatar sessionId: " + initial.sessionId());
       }
       String prevId = activeSessionByPlayer.put(playerId, initial.sessionId());
       if (prevId != null && !prevId.equals(initial.sessionId())) {
@@ -853,7 +821,10 @@ public final class BossAvatarEncounterService {
   }
 
   private TrackedSession requireActiveAuthoritative(
-      AvatarSession incoming, long actionNowMs, boolean checkCastClock) {
+      AvatarSession incoming, long actionNowMs, boolean checkCastClock, boolean requireExactSnapshot) {
+    if (incoming.sessionId() == null || incoming.sessionId().isBlank()) {
+      throw new IllegalStateException("Unknown boss avatar session: " + incoming.sessionId());
+    }
     TrackedSession auth = sessionsById.get(incoming.sessionId());
     if (auth == null) {
       throw new IllegalStateException("Unknown boss avatar session: " + incoming.sessionId());
@@ -876,9 +847,11 @@ public final class BossAvatarEncounterService {
       throw new IllegalStateException("Boss avatar session expired");
     }
     if (checkCastClock && auth.lastCastNowMs() >= 0L && actionNowMs < auth.lastCastNowMs()) {
-      throw new IllegalStateException("Boss avatar cast timestamp rolled back");
+      throw new IllegalArgumentException(
+          "Boss avatar clock rollback detected: nowMs=" + actionNowMs
+              + " < lastCastNowMs=" + auth.lastCastNowMs());
     }
-    if (!current.equals(incoming)) {
+    if (requireExactSnapshot && !current.equals(incoming)) {
       throw new IllegalStateException("Stale or tampered boss avatar session snapshot");
     }
     return auth;
@@ -889,13 +862,10 @@ public final class BossAvatarEncounterService {
     if (clockNow >= auth.expiresAtMs()) {
       return true;
     }
-    if (!checkCastClock) {
+    if (!checkCastClock || auth.firstCastNowMs() < 0L) {
       return false;
     }
-    if (actionNowMs >= auth.expiresAtMs()) {
-      return true;
-    }
-    return auth.firstCastNowMs() >= 0L
+    return actionNowMs > auth.firstCastNowMs()
         && actionNowMs - auth.firstCastNowMs() >= maxTransformDurationMs;
   }
 
@@ -903,6 +873,7 @@ public final class BossAvatarEncounterService {
     String sessionId = auth.session().sessionId();
     sessionsById.put(sessionId, auth.terminated(BossPhase.ABANDONED, endedMs, "TTL_EXPIRED"));
     activeSessionByPlayer.remove(auth.session().avatarPlayerId(), sessionId);
+    resetAvatarCharge(auth.session().avatarPlayerId());
   }
 
   private void pruneIfOverCapacity() {
@@ -980,23 +951,6 @@ public final class BossAvatarEncounterService {
     return 1.0;
   }
 
-  private AvatarSession createSession(
-      String sessionId, String encounterId, long avatarPlayerId, int challengerCount, double baseBossHp) {
-    definition(encounterId);
-    if (sessionId == null || sessionId.isBlank() || avatarPlayerId <= 0L
-        || challengerCount < 1 || challengerCount > 4
-        || !Double.isFinite(baseBossHp) || baseBossHp <= 0.0) {
-      throw new IllegalArgumentException("Invalid boss avatar encounter parameters");
-    }
-    ScalingProfile scale = scalingFor(challengerCount);
-    double scaledHp = baseBossHp * scale.hpMultiplier();
-    double superArmor = scaledHp * scale.superArmorRatio();
-    return new AvatarSession(
-        sessionId, encounterId, avatarPlayerId, challengerCount,
-        scaledHp, scaledHp, superArmor, false, true, Map.of(),
-        BossPhase.PHASE_1_NORMAL, PhaseMechanic.STANDARD_ASSAULT);
-  }
-
   private void consumeQuota(Database db, long avatarPlayerId, String encounterId, String cycleKey) {
     String quotaKey = quotaKey(avatarPlayerId, encounterId, cycleKey);
     if (db != null) {
@@ -1005,10 +959,6 @@ public final class BossAvatarEncounterService {
       return;
     }
     consumeAttemptInMemory(quotaKey);
-  }
-
-  private Object playerLock(long playerId) {
-    return playerLocks.computeIfAbsent(playerId, k -> new Object());
   }
 
   private static Set<String> normalizeSceneWhitelist(Set<String> sceneIds) {
@@ -1048,39 +998,45 @@ public final class BossAvatarEncounterService {
     }
   }
 
-  private AuthoritativeSession authorizedSessionForClaim(String sessionId, long playerId) {
-    AuthoritativeSession auth = authoritativeSessions.get(sessionId);
+  private TrackedSession authorizedSessionForClaim(String sessionId, long playerId) {
+    TrackedSession auth = sessionsById.get(sessionId);
     if (auth == null) {
       return null;
     }
-    synchronized (auth) {
-      if (auth.active || auth.phase != BossPhase.DEFEATED) {
+    synchronized (stripeLock(auth.session().avatarPlayerId())) {
+      TrackedSession current = sessionsById.get(sessionId);
+      if (current == null) {
         return null;
       }
-      boolean allowed = auth.challengerCount == 1
-          ? playerId == auth.avatarPlayerId
-          : auth.participants.contains(playerId);
-      return allowed ? auth : null;
+      AvatarSession s = current.session();
+      if (s.active() || s.phase() != BossPhase.DEFEATED) {
+        return null;
+      }
+      boolean allowed = s.challengerCount() == 1
+          ? playerId == s.avatarPlayerId()
+          : current.participants().contains(playerId);
+      return allowed ? current : null;
     }
   }
 
   private EncounterReward claimRewardInMemory(AvatarSession session, long playerId) {
-    AuthoritativeSession auth = authorizedSessionForClaim(session.sessionId(), playerId);
+    TrackedSession auth = authorizedSessionForClaim(session.sessionId(), playerId);
     if (auth == null) {
       return new EncounterReward(false, false, session.sessionId(), playerId, 0, 0);
     }
+    AvatarSession current = auth.session();
     Set<Long> claimants =
-        sessionRewardClaims.computeIfAbsent(auth.sessionId, k -> ConcurrentHashMap.newKeySet());
+        sessionRewardClaims.computeIfAbsent(current.sessionId(), k -> ConcurrentHashMap.newKeySet());
     synchronized (claimants) {
       if (claimants.contains(playerId)) {
-        return new EncounterReward(false, true, auth.sessionId, playerId, 0, 0);
+        return new EncounterReward(false, true, current.sessionId(), playerId, 0, 0);
       }
-      if (claimants.size() >= auth.challengerCount) {
-        return new EncounterReward(false, false, auth.sessionId, playerId, 0, 0);
+      if (claimants.size() >= current.challengerCount()) {
+        return new EncounterReward(false, false, current.sessionId(), playerId, 0, 0);
       }
       claimants.add(playerId);
     }
-    return computeReward(auth.sessionId, auth.challengerCount, playerId);
+    return computeReward(current.sessionId(), current.challengerCount(), playerId);
   }
 
   private EncounterReward claimRewardDb(Database db, AvatarSession session, long playerId) {
@@ -1092,11 +1048,12 @@ public final class BossAvatarEncounterService {
         rememberClaim(sessionId, playerId);
         return new EncounterReward(false, true, sessionId, playerId, 0, 0);
       }
-      AuthoritativeSession auth = authorizedSessionForClaim(sessionId, playerId);
-      if (auth == null || stats[0] >= auth.challengerCount) {
+      TrackedSession auth = authorizedSessionForClaim(sessionId, playerId);
+      if (auth == null || stats[0] >= auth.session().challengerCount()) {
         return new EncounterReward(false, false, sessionId, playerId, 0, 0);
       }
-      EncounterReward reward = computeReward(auth.sessionId, auth.challengerCount, playerId);
+      AvatarSession current = auth.session();
+      EncounterReward reward = computeReward(current.sessionId(), current.challengerCount(), playerId);
       insertRewardClaim(conn, reward, System.currentTimeMillis());
       tx.commit();
       rememberClaim(sessionId, playerId);
