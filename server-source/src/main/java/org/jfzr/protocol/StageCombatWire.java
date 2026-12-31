@@ -8,9 +8,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import org.jfzr.redteam.guards.L060_DestroyActorsWireGuard;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageCombatWire {
+  private static final int MAX_OUTBOUND_DESTROY_SERIALS = (65529 - 16) / 4;
   /** Read once when the room class starts, not on the first hit or UI repaint. */
   record Output(boolean enabled, boolean showUi, HpFormat health, boolean projectileHit) {
     static Output configured() {
@@ -151,77 +153,119 @@ final class StageCombatWire {
     return packetWriter.toByteArray();
   }
 
-  static byte[] buildDestroyActorsReply(byte[] payload) {
-    if (payload != null && payload.length >= 12) {
-      long declaredCount = Integer.toUnsignedLong(readU32(payload, 4));
-      int serialCount = (payload.length - 8 - 8 - 3) / 4;
-      int maxSerials = Math.max(0, serialCount);
-      int destroyedCount = (int) Math.min(declaredCount, (long) maxSerials);
-      PacketWriter packetWriter = new PacketWriter();
-      packetWriter.u16(9281);
-      packetWriter.u16(14652);
-      packetWriter.u32((long) destroyedCount);
-      StringBuilder destroyedSerials = new StringBuilder();
-
-      for (int actorIndex = 0; actorIndex < destroyedCount; actorIndex++) {
-        int destroyedSerial = readU32(payload, 8 + actorIndex * 4);
-        packetWriter.u32((long) destroyedSerial & 4294967295L);
-        if (actorIndex > 0) {
-          destroyedSerials.append(',');
-        }
-
-        destroyedSerials.append(destroyedSerial);
-      }
-
-      packetWriter.u16(25058);
-      packetWriter.u16(14652);
-      packetWriter.u32(0L);
-      log.info(
-          "[combat] ★0x8C56 DestroyActors count={} serials=[{}] ⇒ 回 0xF7C0 确认（带字段标签）",
-          destroyedCount,
-          destroyedSerials);
-      return packetWriter.toByteArray();
-    } else {
+  private static int[] parseClientDestroySerials(byte[] payload) {
+    if (payload == null || payload.length < L060_DestroyActorsWireGuard.MIN_DESTROY_PAYLOAD_BYTES) {
       return null;
     }
+    long declaredCount = Integer.toUnsignedLong(readU32(payload, 4));
+    int serialCount = (payload.length - 8 - 8 - 3) / 4;
+    int destroyedCount = L060_DestroyActorsWireGuard.clampDestroyedCount(declaredCount, serialCount);
+    int[] serials = new int[destroyedCount];
+    for (int actorIndex = 0; actorIndex < destroyedCount; actorIndex++) {
+      serials[actorIndex] = readU32(payload, 8 + actorIndex * 4);
+    }
+    return serials;
+  }
+
+  private static byte[] encodeDestroyActorsReply(int[] serials) {
+    PacketWriter packetWriter = new PacketWriter();
+    packetWriter.u16(9281);
+    packetWriter.u16(14652);
+    packetWriter.u32(Integer.toUnsignedLong(serials.length));
+    for (int serial : serials) {
+      packetWriter.u32(Integer.toUnsignedLong(serial));
+    }
+    packetWriter.u16(25058);
+    packetWriter.u16(14652);
+    packetWriter.u32(0L);
+    return packetWriter.toByteArray();
+  }
+
+  static byte[] buildDestroyActorsReply(byte[] payload) {
+    int[] serials = parseClientDestroySerials(payload);
+    if (serials == null) {
+      return null;
+    }
+    String summary = L060_DestroyActorsWireGuard.formatBoundedSerialSummary(serials, serials.length);
+    log.info(
+        "[combat] ★0x8C56 DestroyActors count={} serials=[{}] ⇒ 回 0xF7C0 确认（带字段标签）",
+        serials.length,
+        summary);
+    return encodeDestroyActorsReply(serials);
   }
 
   static byte[] buildDestroyActorsReply(byte[] payload, int[] actorSerials) {
-    byte[] reply = buildDestroyActorsReply(payload);
-    if (reply == null || actorSerials == null || actorSerials.length == 0) {
-      return reply;
+    if (actorSerials == null || actorSerials.length == 0) {
+      return buildDestroyActorsReply(payload);
     }
-    int reported = readU32(reply, 4);
-    var members = new LinkedHashSet<Integer>();
-    for (int index = 0; index < reported; index++) {
-      members.add(readU32(reply, 8 + index * 4));
+    int[] clientSerials = parseClientDestroySerials(payload);
+    if (clientSerials == null) {
+      return null;
     }
-    int originalUnique = members.size();
-    for (int actor : actorSerials) {
-      members.add(actor);
+    var authoritative = collectAuthoritativeSerials(actorSerials);
+    int uniqueClientCount = countUniqueSerials(clientSerials);
+    int[] merged = mergeDestroySerials(clientSerials, authoritative, actorSerials.length);
+    if (uniqueClientCount == clientSerials.length && merged.length == clientSerials.length) {
+      String summary =
+          L060_DestroyActorsWireGuard.formatBoundedSerialSummary(clientSerials, clientSerials.length);
+      log.info(
+          "[combat] ★0x8C56 DestroyActors count={} serials=[{}] ⇒ 回 0xF7C0 确认（带字段标签）",
+          clientSerials.length,
+          summary);
+      return encodeDestroyActorsReply(clientSerials);
     }
-    // A repeated original serial and a new one can cancel each other in the count.
-    if (originalUnique == reported && members.size() == reported) {
-      return reply;
-    }
+    String summary = L060_DestroyActorsWireGuard.formatBoundedSerialSummary(merged, merged.length);
+    log.info("[combat] ★0xF7C0 应答并入剩余小怪 ⇒ 合计销毁 {} 只：[{}]", merged.length, summary);
+    return encodeDestroyActorsReply(merged);
+  }
 
-    PacketWriter writer = new PacketWriter();
-    writer.u16(9281);
-    writer.u16(14652);
-    writer.u32(members.size());
-    StringBuilder names = new StringBuilder();
-    for (int actor : members) {
-      writer.u32(Integer.toUnsignedLong(actor));
-      if (names.length() > 0) {
-        names.append(',');
+  private static LinkedHashSet<Integer> collectAuthoritativeSerials(int[] actorSerials) {
+    var authoritative = new LinkedHashSet<Integer>();
+    for (int actor : actorSerials) {
+      if (authoritative.size() >= MAX_OUTBOUND_DESTROY_SERIALS) {
+        break;
       }
-      names.append(actor);
+      authoritative.add(actor);
     }
-    writer.u16(25058);
-    writer.u16(14652);
-    writer.u32(0L);
-    log.info("[combat] ★0xF7C0 应答并入剩余小怪 ⇒ 合计销毁 {} 只：[{}]", members.size(), names);
-    return writer.toByteArray();
+    return authoritative;
+  }
+
+  private static int countUniqueSerials(int[] serials) {
+    var unique = new LinkedHashSet<Integer>();
+    for (int serial : serials) {
+      unique.add(serial);
+    }
+    return unique.size();
+  }
+
+  private static int[] mergeDestroySerials(
+      int[] clientSerials, LinkedHashSet<Integer> authoritative, int rawAuthoritativeCount) {
+    int extraClientBudget = Math.max(0, MAX_OUTBOUND_DESTROY_SERIALS - authoritative.size());
+    var merged = new LinkedHashSet<Integer>();
+    boolean truncated = rawAuthoritativeCount > authoritative.size()
+        && authoritative.size() == MAX_OUTBOUND_DESTROY_SERIALS;
+    for (int serial : clientSerials) {
+      if (authoritative.contains(serial)) {
+        merged.add(serial);
+      } else if (extraClientBudget > 0 && merged.add(serial)) {
+        extraClientBudget--;
+      } else if (!merged.contains(serial)) {
+        truncated = true;
+      }
+    }
+    merged.addAll(authoritative);
+    if (truncated) {
+      log.warn(
+          "[combat] 0xF7C0 合并序列号超出出站帧上限 {}，已优先保留服务端权威序列号并截断至 {} 条",
+          MAX_OUTBOUND_DESTROY_SERIALS,
+          merged.size());
+    }
+    int[] result = new int[merged.size()];
+    int index = 0;
+    for (int actor : merged) {
+      result[index++] = actor;
+    }
+    return result;
   }
 
   static int[] sectorTailWithoutSpawn(
