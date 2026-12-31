@@ -697,6 +697,209 @@ public final class P12GachaBoardRegression {
     }
   }
 
+  private static void verifyCashShopResetWindowAndLimitContract() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-gacha-cash-reset-");
+    Path dbPath = tempDir.resolve("gacha-cash-reset.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedInventoryTables(db);
+      try (Connection conn = db.open(); Statement stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+                + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+        stmt.execute(
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+                + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
+                + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+        stmt.execute(
+            "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+                + " price_point INTEGER, cash_point_after INTEGER, result TEXT,"
+                + " created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+        stmt.execute(
+            "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+                + " product_id TEXT, price INTEGER, discount_price INTEGER, is_cash_usable INTEGER,"
+                + " is_gold_usable INTEGER DEFAULT 0, usable_class INTEGER DEFAULT 0,"
+                + " is_buyable_vip INTEGER DEFAULT 0, sale_period_start TEXT DEFAULT '',"
+                + " sale_period_end TEXT DEFAULT '', sale_period_micros INTEGER DEFAULT 0,"
+                + " limit_week TEXT DEFAULT '', limit_time TEXT DEFAULT '',"
+                + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0,"
+                + " purchase_interval INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0,"
+                + " sold_count INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1)");
+        stmt.execute("INSERT INTO account VALUES(1,'CashResetTester',2000,0)");
+        stmt.execute(
+            "INSERT INTO game_character VALUES(9501,1,'CashResetTester',1,10000,500,NULL,'now')");
+        stmt.execute(
+            "INSERT INTO direct_purchase_product(oid_product,product_id,price,discount_price,"
+                + "is_cash_usable,is_gold_usable,limit_product_count,sold_count,enabled) VALUES"
+                + "(104100901,'#direct#',500,500,1,0,5,0,1)");
+      }
+      seedGachaTickets(db, 9501, 10);
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      String eventId = "EVT_CASH_RESET_0X8A88";
+      long oidProduct = 104100901L;
+      long now = System.currentTimeMillis();
+
+      // 1. 活动未开启 / 已过期时调用 resetGachaBoardAtomic 必须拒绝且点券、全服库存与棋盘零变更。
+      check(
+          !P12EntitlementTransactions.resetGachaBoardAtomic(
+              dao, 9501, oidProduct, eventId, "CashResetTester"),
+          "0x8A88 rejects unconfigured event");
+      check(scalarInt(db, "SELECT cash_point FROM account WHERE id=1") == 2000,
+          "unconfigured event cash unchanged");
+      check(scalarInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 0,
+          "unconfigured event sold_count unchanged");
+      check(scalarInt(db, "SELECT COUNT(*) FROM p12_gacha_board WHERE character_id=9501") == 0,
+          "unconfigured event board row count == 0");
+
+      P12GachaBoardService.configureEventWindow(dao, eventId, true, now - 120_000L, now - 60_000L);
+      check(
+          !P12EntitlementTransactions.resetGachaBoardAtomic(
+              dao, 9501, oidProduct, eventId, "CashResetTester"),
+          "0x8A88 rejects expired event");
+      check(scalarInt(db, "SELECT cash_point FROM account WHERE id=1") == 2000,
+          "expired event cash unchanged");
+      check(scalarInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 0,
+          "expired event sold_count unchanged");
+      check(scalarInt(db, "SELECT COUNT(*) FROM p12_gacha_board WHERE character_id=9501") == 0,
+          "expired event board row count == 0");
+
+      // 2. 活动生效但棋盘不存在或未满足 canReset（仅开非大奖格）时拒绝且不扣款。
+      P12GachaBoardService.configureEventWindow(dao, eventId, true, now - 60_000L, now + 300_000L);
+      check(
+          !P12EntitlementTransactions.resetGachaBoardAtomic(
+              dao, 9501, oidProduct, eventId, "CashResetTester"),
+          "0x8A88 rejects when board row does not exist");
+      check(scalarInt(db, "SELECT cash_point FROM account WHERE id=1") == 2000,
+          "missing board cash unchanged");
+      check(scalarInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 0,
+          "missing board sold_count unchanged");
+
+      Session session = makeSession(9501, "CashResetTester");
+      byte[] eventBody = RoleListBuilder.wstr(eventId);
+      // 首次翻开一个非大奖格，创建棋盘行但不满足 canReset。
+      P12GachaBoardService.BoardState preview =
+          P12GachaBoardService.queryBoardReadOnly(dao, 9501, eventId);
+      int firstPickIdx =
+          preview.cells().stream().filter(c -> c.rewardLevel() != 1).findFirst().orElseThrow().index();
+      Map<String, Object> firstPick =
+          pick(db, session, new PacketWriter().bytes(eventBody).u32(firstPickIdx).toByteArray());
+      check(((Number) firstPick.get("Result")).intValue() == 0, "seed pick created board row");
+      P12GachaBoardService.BoardState seededBoard =
+          P12GachaBoardService.queryBoardReadOnly(dao, 9501, eventId);
+      if ((seededBoard.openedMask() & seededBoard.grandPrizeMask()) != 0) {
+        // 若洗牌后恰好抽中大奖格，重置 opened_mask 为单个非大奖格以确保精确覆盖未满足 canReset 路径。
+        int nonGrandIdx =
+            seededBoard.cells().stream().filter(c -> c.rewardLevel() != 1).findFirst().orElseThrow().index();
+        try (Connection conn = db.open();
+            PreparedStatement stmt = conn.prepareStatement(
+                "UPDATE p12_gacha_board SET opened_mask = ? WHERE character_id = 9501 AND event_id = ?")) {
+          stmt.setInt(1, 1 << nonGrandIdx);
+          stmt.setString(2, eventId);
+          stmt.executeUpdate();
+        }
+      }
+      int maskBeforeConditionReject = scalarInt(
+          db, "SELECT opened_mask FROM p12_gacha_board WHERE character_id=9501 AND event_id='" + eventId + "'");
+      check(
+          !P12EntitlementTransactions.resetGachaBoardAtomic(
+              dao, 9501, oidProduct, eventId, "CashResetTester"),
+          "0x8A88 rejects when grand prize not opened and board not full");
+      check(scalarInt(db, "SELECT cash_point FROM account WHERE id=1") == 2000,
+          "canReset-unmet cash unchanged");
+      check(scalarInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 0,
+          "canReset-unmet sold_count unchanged");
+      check(
+          scalarInt(db, "SELECT opened_mask FROM p12_gacha_board WHERE character_id=9501 AND event_id='" + eventId + "'")
+              == maskBeforeConditionReject,
+          "canReset-unmet opened_mask unchanged");
+
+      // 3. 打开大奖格后，在 reset_count < max_reset_count 条件下合法点券重置成功且不抬高 max_reset_count。
+      P12GachaBoardService.BoardState liveBoard =
+          P12GachaBoardService.queryBoardReadOnly(dao, 9501, eventId);
+      int grandIdx =
+          liveBoard.cells().stream().filter(c -> c.rewardLevel() == 1).findFirst().orElseThrow().index();
+      Map<String, Object> gpPick =
+          pick(db, session, new PacketWriter().bytes(eventBody).u32(grandIdx).toByteArray());
+      check(((Number) gpPick.get("Result")).intValue() == 0, "opened grand prize cell");
+      check(
+          P12EntitlementTransactions.resetGachaBoardAtomic(
+              dao, 9501, oidProduct, eventId, "CashResetTester"),
+          "0x8A88 succeeds when active, canReset, and under max_reset_count");
+      check(scalarInt(db, "SELECT cash_point FROM account WHERE id=1") == 1500,
+          "successful 0x8A88 deducted 500 cash");
+      check(scalarInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1,
+          "successful 0x8A88 incremented sold_count to 1");
+      check(
+          scalarInt(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=9501 AND event_id='" + eventId + "'")
+              == 1,
+          "successful 0x8A88 incremented reset_count to 1");
+      check(
+          scalarInt(
+              db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=9501 AND event_id='" + eventId + "'")
+              == P12GachaBoardService.DEFAULT_MAX_RESET_COUNT,
+          "successful 0x8A88 preserved max_reset_count");
+      check(
+          scalarInt(db, "SELECT opened_mask FROM p12_gacha_board WHERE character_id=9501 AND event_id='" + eventId + "'")
+              == 0,
+          "successful 0x8A88 cleared opened_mask to 0");
+
+      // 4. 达到 reset_count == max_reset_count 且满足 canReset 时必须拒绝，且严禁抬高 max_reset_count。
+      try (Connection conn = db.open();
+          PreparedStatement stmt = conn.prepareStatement(
+              "UPDATE p12_gacha_board SET reset_count = max_reset_count, opened_mask = grand_prize_mask"
+                  + " WHERE character_id = 9501 AND event_id = ?")) {
+        stmt.setString(1, eventId);
+        stmt.executeUpdate();
+      }
+      check(
+          !P12EntitlementTransactions.resetGachaBoardAtomic(
+              dao, 9501, oidProduct, eventId, "CashResetTester"),
+          "0x8A88 rejects when reset_count == max_reset_count");
+      check(scalarInt(db, "SELECT cash_point FROM account WHERE id=1") == 1500,
+          "over-limit 0x8A88 cash unchanged");
+      check(scalarInt(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1,
+          "over-limit 0x8A88 sold_count unchanged");
+      check(
+          scalarInt(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=9501 AND event_id='" + eventId + "'")
+              == P12GachaBoardService.DEFAULT_MAX_RESET_COUNT,
+          "over-limit 0x8A88 reset_count unchanged");
+      check(
+          scalarInt(
+              db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=9501 AND event_id='" + eventId + "'")
+              == P12GachaBoardService.DEFAULT_MAX_RESET_COUNT,
+          "over-limit 0x8A88 did not inflate max_reset_count");
+
+      // 5. 异常存量数据 max_reset_count <= 0 时按 fail-closed 一律拒绝。
+      try (Connection conn = db.open();
+          PreparedStatement stmt = conn.prepareStatement(
+              "UPDATE p12_gacha_board SET reset_count = 0, max_reset_count = 0, opened_mask = grand_prize_mask"
+                  + " WHERE character_id = 9501 AND event_id = ?")) {
+        stmt.setString(1, eventId);
+        stmt.executeUpdate();
+      }
+      check(
+          !P12EntitlementTransactions.resetGachaBoardAtomic(
+              dao, 9501, oidProduct, eventId, "CashResetTester"),
+          "0x8A88 fails closed when max_reset_count <= 0");
+      check(scalarInt(db, "SELECT cash_point FROM account WHERE id=1") == 1500,
+          "zero-max-reset 0x8A88 cash unchanged");
+      check(
+          scalarInt(
+              db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=9501 AND event_id='" + eventId + "'")
+              == 0,
+          "zero-max-reset 0x8A88 did not inflate max_reset_count");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(tempDir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-gacha-board-");
     Path dbPath = tempDir.resolve("gacha.db");
@@ -708,6 +911,7 @@ public final class P12GachaBoardRegression {
       verifyEventWhitelistAndExpiration();
       verifyCrossNamespaceIsolation();
       verifyConcurrentPickAndResetAtomicity();
+      verifyCashShopResetWindowAndLimitContract();
       System.out.println("{\"p12GachaBoardAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);

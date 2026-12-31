@@ -33,6 +33,7 @@ import org.jfzr.feature.CashCatalogQueries.CatalogProductRow;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
 import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
+import org.jfzr.redteam.guards.L083_GachaCashResetWindowGuard;
 
 final class P12EntitlementTransactions {
   private static final long DAY_MS = 86_400_000L;
@@ -2907,6 +2908,8 @@ final class P12EntitlementTransactions {
         || !TradeModels.tableExists(connection, "game_character")) {
       throw new BusinessRejectionException("Economy tables unavailable");
     }
+    long monotonicNow =
+        L083_GachaCashResetWindowGuard.requireActiveGachaEventInTx(connection, eventId, now);
     CatalogOffer offer =
         P12EntitlementCatalogGuard.lookupDirectPurchaseGachaResetOffer(connection, oidProduct);
     if (offer == null || offer.base().price() <= 0L || !offer.base().cashCurrency()) {
@@ -2921,6 +2924,8 @@ final class P12EntitlementTransactions {
         P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         offer.base().productId(),
         offer);
+    P12GachaBoardService.BoardState existingBoard =
+        P12GachaBoardService.requireResettableBoardInTx(connection, characterId, eventId, null);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long cashAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
     recordGoldLedgerInTx(
@@ -2938,51 +2943,7 @@ final class P12EntitlementTransactions {
         offer.base().price(),
         cashAfter);
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
-    refreshGachaBoardRowInTx(connection, characterId, eventId, now);
+    P12GachaBoardService.commitResetBoardInTx(connection, existingBoard, monotonicNow);
     return true;
-  }
-
-  private static void refreshGachaBoardRowInTx(
-      Connection connection, int characterId, String eventId, long now) throws SQLException {
-    int boardSize = P12GachaBoardService.DEFAULT_BOARD_SIZE;
-    int resetCount = 0;
-    int maxReset = P12GachaBoardService.DEFAULT_MAX_RESET_COUNT;
-    String readSql =
-        "SELECT board_size, reset_count, max_reset_count FROM p12_gacha_board"
-            + " WHERE character_id = ? AND event_id = ?";
-    try (PreparedStatement stmt = connection.prepareStatement(readSql)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, eventId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          boardSize = Math.max(1, rows.getInt(1));
-          resetCount = rows.getInt(2);
-          maxReset = Math.max(rows.getInt(3), resetCount + 1);
-        }
-      }
-    }
-    int nextReset = resetCount + 1;
-    P12GachaBoardService.BoardState fresh =
-        P12GachaBoardCodec.buildShuffledBoard(
-            characterId, eventId, boardSize, nextReset, Math.max(maxReset, nextReset));
-    String upsertSql =
-        "INSERT INTO p12_gacha_board(character_id, event_id, board_size, opened_mask,"
-            + " grand_prize_mask, reset_count, max_reset_count, cell_rewards_json, updated_at)"
-            + " VALUES(?, ?, ?, 0, ?, ?, ?, ?, ?)"
-            + " ON CONFLICT(character_id, event_id) DO UPDATE SET"
-            + " opened_mask = 0, grand_prize_mask = excluded.grand_prize_mask,"
-            + " reset_count = excluded.reset_count, max_reset_count = excluded.max_reset_count,"
-            + " cell_rewards_json = excluded.cell_rewards_json, updated_at = excluded.updated_at";
-    try (PreparedStatement stmt = connection.prepareStatement(upsertSql)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, eventId);
-      stmt.setInt(3, fresh.boardSize());
-      stmt.setInt(4, fresh.grandPrizeMask());
-      stmt.setInt(5, fresh.resetCount());
-      stmt.setInt(6, fresh.maxResetCount());
-      stmt.setString(7, P12GachaBoardCodec.encodeCellsJson(fresh.cells()));
-      stmt.setLong(8, now);
-      stmt.executeUpdate();
-    }
   }
 }
