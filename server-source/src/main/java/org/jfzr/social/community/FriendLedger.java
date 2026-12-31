@@ -130,6 +130,28 @@ public final class FriendLedger {
     }
   }
 
+  long insertOnce(String name, String kind) throws SQLException {
+    ensureBestFriendSchema();
+    require(!hasOwnRelation(kind, name), "relationship already exists");
+    int limit = quotaLimit(kind);
+    require(countByKind(kind) < limit, "relation_limit_reached");
+    long now = System.currentTimeMillis();
+    if (BEST.equals(kind)) {
+      String sql = """
+          INSERT OR IGNORE INTO p12_best_friend_relation(character_id,target_login,memo,updated_at)
+          VALUES(?,?,'',?)
+          RETURNING rowid
+          """;
+      return returningRowId(sql, "relationship already exists", actor.characterId(), name, now);
+    }
+    String sql = """
+        INSERT OR IGNORE INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at)
+        VALUES(?,?,?,'',?)
+        RETURNING rowid
+        """;
+    return returningRowId(sql, "relationship already exists", actor.characterId(), name, kind, now);
+  }
+
   long save(String name, String kind) throws SQLException {
     ensureBestFriendSchema();
     int limit = quotaLimit(kind);
