@@ -16,7 +16,6 @@ import java.util.List;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.SoulInventorySlotSupport;
-import org.jfzr.feature.WriteTxn;
 
 public final class L011SoulEquipSetStore {
   public static final int MAX_PAGES = 6;
@@ -98,22 +97,24 @@ public final class L011SoulEquipSetStore {
       int unlockedPages, int unlockedEquipSlots) throws SQLException {
     validatePageAndSlot(owner, pageIndex, equipSlot, unlockedPages, unlockedEquipSlots);
     require(db != null && oid > 0, "invalid db or oid");
-    try (Connection connection = db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      SoulMeta meta = loadIdentifiedSoul(connection, owner, oid);
-      verifyUniquenessGuards(connection, owner, pageIndex, equipSlot, oid, meta.seriesKey());
-      exec(connection,
-          "DELETE FROM l011_soul_equip_slot WHERE owner=? AND page_index=? AND equip_slot=?",
-          owner, pageIndex, equipSlot);
-      int inserted = exec(connection,
-          "INSERT INTO l011_soul_equip_slot(owner,page_index,equip_slot,oid,series_key)"
-              + " VALUES(?,?,?,?,?)",
-          owner, pageIndex, equipSlot, oid, meta.seriesKey());
-      require(inserted == 1, "failed inserting soul equip slot");
-      syncEquippedAndBumpRevision(connection, owner);
-      tx.commit();
-    }
-    L011SoulBonusCache.invalidateForCharacter(db, owner);
+    L011SoulLifecycleCoordinator.inCharacterWriteTxn(
+        db,
+        owner,
+        true,
+        connection -> {
+          SoulMeta meta = loadIdentifiedSoul(connection, owner, oid);
+          verifyUniquenessGuards(connection, owner, pageIndex, equipSlot, oid, meta.seriesKey());
+          exec(connection,
+              "DELETE FROM l011_soul_equip_slot WHERE owner=? AND page_index=? AND equip_slot=?",
+              owner, pageIndex, equipSlot);
+          int inserted = exec(connection,
+              "INSERT INTO l011_soul_equip_slot(owner,page_index,equip_slot,oid,series_key)"
+                  + " VALUES(?,?,?,?,?)",
+              owner, pageIndex, equipSlot, oid, meta.seriesKey());
+          require(inserted == 1, "failed inserting soul equip slot");
+          syncEquippedAndBumpRevision(connection, owner);
+          return null;
+        });
   }
 
   public static void unequipSlot(
@@ -121,31 +122,33 @@ public final class L011SoulEquipSetStore {
       int unlockedPages, int unlockedEquipSlots) throws SQLException {
     validatePageAndSlot(owner, pageIndex, equipSlot, unlockedPages, unlockedEquipSlots);
     require(db != null, "database must not be null");
-    try (Connection connection = db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      int removed = exec(connection,
-          "DELETE FROM l011_soul_equip_slot WHERE owner=? AND page_index=? AND equip_slot=?",
-          owner, pageIndex, equipSlot);
-      require(removed == 1, "no equipped soul at target slot");
-      syncEquippedAndBumpRevision(connection, owner);
-      tx.commit();
-    }
-    L011SoulBonusCache.invalidateForCharacter(db, owner);
+    L011SoulLifecycleCoordinator.inCharacterWriteTxn(
+        db,
+        owner,
+        true,
+        connection -> {
+          int removed = exec(connection,
+              "DELETE FROM l011_soul_equip_slot WHERE owner=? AND page_index=? AND equip_slot=?",
+              owner, pageIndex, equipSlot);
+          require(removed == 1, "no equipped soul at target slot");
+          syncEquippedAndBumpRevision(connection, owner);
+          return null;
+        });
   }
 
   public static int unequipSoul(Database db, long owner, long oid) throws SQLException {
     require(db != null && owner > 0 && oid > 0, "invalid unequipSoul arguments");
-    int removed;
-    try (Connection connection = db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      removed = exec(connection,
-          "DELETE FROM l011_soul_equip_slot WHERE owner=? AND oid=?", owner, oid);
-      require(removed > 0, "soul is not equipped in any page");
-      syncEquippedAndBumpRevision(connection, owner);
-      tx.commit();
-    }
-    L011SoulBonusCache.invalidateForCharacter(db, owner);
-    return removed;
+    return L011SoulLifecycleCoordinator.inCharacterWriteTxn(
+        db,
+        owner,
+        true,
+        connection -> {
+          int removed = exec(connection,
+              "DELETE FROM l011_soul_equip_slot WHERE owner=? AND oid=?", owner, oid);
+          require(removed > 0, "soul is not equipped in any page");
+          syncEquippedAndBumpRevision(connection, owner);
+          return removed;
+        });
   }
 
   public static void switchActivePage(
@@ -153,37 +156,39 @@ public final class L011SoulEquipSetStore {
     require(db != null && owner > 0, "invalid db or owner");
     require(unlockedPages >= 1 && unlockedPages <= MAX_PAGES, "invalid unlockedPages");
     require(targetPage >= 0 && targetPage < unlockedPages, "targetPage out of unlocked bounds");
-    try (Connection connection = db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      exec(connection,
-          "INSERT INTO l011_soul_active_page(owner,active_page) VALUES(?,?)"
-              + " ON CONFLICT(owner) DO UPDATE SET active_page=excluded.active_page",
-          owner, targetPage);
-      syncEquippedAndBumpRevision(connection, owner);
-      tx.commit();
-    }
-    L011SoulBonusCache.invalidateForCharacter(db, owner);
+    L011SoulLifecycleCoordinator.inCharacterWriteTxn(
+        db,
+        owner,
+        true,
+        connection -> {
+          exec(connection,
+              "INSERT INTO l011_soul_active_page(owner,active_page) VALUES(?,?)"
+                  + " ON CONFLICT(owner) DO UPDATE SET active_page=excluded.active_page",
+              owner, targetPage);
+          syncEquippedAndBumpRevision(connection, owner);
+          return null;
+        });
   }
 
   public static int enhanceSoul(Database db, long owner, long oid, int deltaLevels)
       throws SQLException {
     require(db != null && owner > 0 && oid > 0, "invalid enhanceSoul arguments");
     require(deltaLevels >= 1 && deltaLevels <= MAX_SOUL_LEVEL, "deltaLevels out of range");
-    int nextLevel;
-    try (Connection connection = db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      SoulMeta meta = loadIdentifiedSoul(connection, owner, oid);
-      nextLevel = meta.level() + deltaLevels;
-      require(nextLevel <= MAX_SOUL_LEVEL, "soul level exceeds max " + MAX_SOUL_LEVEL);
-      int updated = exec(connection,
-          "UPDATE p9_souls SET lvl=? WHERE owner=? AND oid=? AND identified=1",
-          nextLevel, owner, oid);
-      require(updated == 1, "enhance soul update failed");
-      bumpStatusRevision(connection, owner);
-      tx.commit();
-    }
-    L011SoulBonusCache.invalidateForCharacter(db, owner);
-    return nextLevel;
+    return L011SoulLifecycleCoordinator.inCharacterWriteTxn(
+        db,
+        owner,
+        true,
+        connection -> {
+          SoulMeta meta = loadIdentifiedSoul(connection, owner, oid);
+          int nextLevel = meta.level() + deltaLevels;
+          require(nextLevel <= MAX_SOUL_LEVEL, "soul level exceeds max " + MAX_SOUL_LEVEL);
+          int updated = exec(connection,
+              "UPDATE p9_souls SET lvl=? WHERE owner=? AND oid=? AND identified=1",
+              nextLevel, owner, oid);
+          require(updated == 1, "enhance soul update failed");
+          bumpStatusRevision(connection, owner);
+          return nextLevel;
+        });
   }
 
   public static void upsertSoulOption(
@@ -193,20 +198,65 @@ public final class L011SoulEquipSetStore {
     require(optionIndex >= 0 && optionIndex < 16, "optionIndex out of range");
     require(statKey != null && !statKey.isBlank(), "statKey must not be blank");
     require(Double.isFinite(statValue), "statValue must be finite");
-    try (Connection connection = db.open();
-        WriteTxn tx = new WriteTxn(connection)) {
-      loadIdentifiedSoul(connection, owner, oid);
-      exec(connection,
-          "INSERT INTO l011_soul_options(owner,oid,option_index,stat_key,stat_value,active)"
-              + " VALUES(?,?,?,?,?,?)"
-              + " ON CONFLICT(owner,oid,option_index) DO UPDATE SET"
-              + " stat_key=excluded.stat_key, stat_value=excluded.stat_value,"
-              + " active=excluded.active",
-          owner, oid, optionIndex, statKey, statValue, active ? 1 : 0);
-      bumpStatusRevision(connection, owner);
-      tx.commit();
+    L011SoulLifecycleCoordinator.inCharacterWriteTxn(
+        db,
+        owner,
+        true,
+        connection -> {
+          loadIdentifiedSoul(connection, owner, oid);
+          exec(connection,
+              "INSERT INTO l011_soul_options(owner,oid,option_index,stat_key,stat_value,active)"
+                  + " VALUES(?,?,?,?,?,?)"
+                  + " ON CONFLICT(owner,oid,option_index) DO UPDATE SET"
+                  + " stat_key=excluded.stat_key, stat_value=excluded.stat_value,"
+                  + " active=excluded.active",
+              owner, oid, optionIndex, statKey, statValue, active ? 1 : 0);
+          bumpStatusRevision(connection, owner);
+          return null;
+        });
+  }
+
+  static int equipSoulAutoSlotInTxn(
+      Connection connection, long owner, long oid, int unlockedEquipSlots) throws SQLException {
+    require(owner > 0 && oid > 0, "invalid owner or oid");
+    int slotLimit = Math.max(1, Math.min(MAX_EQUIP_SLOTS, unlockedEquipSlots));
+    int page = activePage(connection, owner);
+    SoulMeta meta = loadIdentifiedSoul(connection, owner, oid);
+    int freeSlot = findFirstFreeEquipSlot(connection, owner, page, slotLimit);
+    require(freeSlot >= 0, "no free equip slot on active page " + page);
+    verifyUniquenessGuards(connection, owner, page, freeSlot, oid, meta.seriesKey());
+    int inserted = exec(connection,
+        "INSERT INTO l011_soul_equip_slot(owner,page_index,equip_slot,oid,series_key)"
+            + " VALUES(?,?,?,?,?)",
+        owner, page, freeSlot, oid, meta.seriesKey());
+    require(inserted == 1, "failed inserting soul equip slot");
+    syncEquippedAndBumpRevision(connection, owner);
+    return freeSlot;
+  }
+
+  static boolean unequipSoulWithLegacyFallbackInTxn(Connection connection, long owner, long oid)
+      throws SQLException {
+    require(owner > 0 && oid > 0, "invalid owner or oid");
+    if (L011SoulBonusCache.tableExists(connection, "l011_soul_equip_slot")) {
+      int removed = exec(connection,
+          "DELETE FROM l011_soul_equip_slot WHERE owner=? AND oid=?", owner, oid);
+      if (removed > 0) {
+        syncEquippedAndBumpRevision(connection, owner);
+        return true;
+      }
     }
-    L011SoulBonusCache.invalidateForCharacter(db, owner);
+    int updated = exec(connection,
+        "UPDATE p9_souls SET equipped=0 WHERE owner=? AND oid=? AND identified=1 AND equipped=1",
+        owner, oid);
+    if (updated == 1) {
+      bumpStatusRevision(connection, owner);
+      return true;
+    }
+    return false;
+  }
+
+  static void bumpStatusRevisionInTxn(Connection connection, long owner) throws SQLException {
+    bumpStatusRevision(connection, owner);
   }
 
   public static int activePage(Database db, long owner) throws SQLException {
@@ -284,6 +334,28 @@ public final class L011SoulEquipSetStore {
         return new SoulMeta(kind, rs.getInt(3), resolveSeriesKey(connection, kind));
       }
     }
+  }
+
+  private static int findFirstFreeEquipSlot(
+      Connection connection, long owner, int pageIndex, int unlockedEquipSlots)
+      throws SQLException {
+    Set<Integer> used = new HashSet<>();
+    String sql = "SELECT equip_slot FROM l011_soul_equip_slot WHERE owner=? AND page_index=?";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setInt(2, pageIndex);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          used.add(rs.getInt(1));
+        }
+      }
+    }
+    for (int slot = 0; slot < unlockedEquipSlots; slot++) {
+      if (!used.contains(slot)) {
+        return slot;
+      }
+    }
+    return -1;
   }
 
   private static void verifyUniquenessGuards(
