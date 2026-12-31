@@ -10,6 +10,11 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.expansion.l022.L022AuditChain;
 import org.jfzr.expansion.l022.L022CallerPrincipal;
 import org.jfzr.expansion.l022.L022CelestialEvent;
@@ -28,6 +33,8 @@ public final class L022GmPreviewRbacTest {
     testPrivilegedPreviewTtlAndLazyFallback();
     testInvalidTtlBoundsAndBoundedAuditChain();
     testStormBurstInterceptionAndClamping();
+    testClearPreviewRateLimitAndAuditRetention();
+    testConcurrentStormBurstWindowAtomicity();
     System.out.println("PASS L022GmPreviewRbacTest (" + assertions + " assertions)");
   }
 
@@ -262,6 +269,104 @@ public final class L022GmPreviewRbacTest {
             "preview_weather",
             Map.of("weather", "STORM", "celestial", "BLOOD_MOON", "ttlSeconds", "60"));
     check(Boolean.FALSE.equals(actionResp.get("ok")), "same-second burst still guarded in adapter");
+  }
+
+  private static void testClearPreviewRateLimitAndAuditRetention() {
+    var burstCtrl = new L022GmWeatherPreviewController(fixedClock(BASE_EPOCH_MS), 3);
+    var gm = new L022CallerPrincipal("gm_clear_guard", "GM_OPERATOR", false);
+    var intruder = new L022CallerPrincipal("player_intruder", "SUPER_ADMIN", true);
+
+    L022CommandResult denied =
+        burstCtrl.setPreview(
+            intruder, TownWeatherClockService.Weather.STORM, L022CelestialEvent.BLOOD_MOON, 60, "probe", BASE_EPOCH_MS);
+    check(denied.statusCode() == 403, "intruder must be denied with 403");
+    L022CommandResult setOk =
+        burstCtrl.setPreview(
+            gm, TownWeatherClockService.Weather.RAIN, L022CelestialEvent.NONE, 60, "valid_set", BASE_EPOCH_MS);
+    check(setOk.statusCode() == 200, "GM setPreview must succeed");
+
+    int okClears = 0;
+    int blockedClears = 0;
+    for (int i = 0; i < 260; i++) {
+      L022CommandResult res = burstCtrl.clearPreview(gm, "clear_flood_" + i, BASE_EPOCH_MS);
+      if (res.statusCode() == 200) {
+        okClears++;
+      } else if (res.statusCode() == 429) {
+        blockedClears++;
+      }
+    }
+    check(okClears == 2, "remaining 2 calls in limit=3 window must pass, got " + okClears);
+    check(blockedClears == 258, "258 overflow clearPreview calls must return 429, got " + blockedClears);
+    checkAuditRetainsEvents(burstCtrl.auditChain(), "DENIED_403", "SET_PREVIEW");
+
+    var defaultCtrl = new L022GmWeatherPreviewController(fixedClock(BASE_EPOCH_MS));
+    defaultCtrl.setPreview(
+        intruder, TownWeatherClockService.Weather.STORM, L022CelestialEvent.BLOOD_MOON, 60, "probe", BASE_EPOCH_MS);
+    defaultCtrl.setPreview(
+        gm, TownWeatherClockService.Weather.SNOW, L022CelestialEvent.STARFALL, 60, "valid_set", BASE_EPOCH_MS);
+    for (int i = 0; i < 260; i++) {
+      L022CommandResult res =
+          defaultCtrl.clearPreview(gm, "noop_clear_" + i, BASE_EPOCH_MS + i * 1_000L);
+      check(res.statusCode() == 200, "spaced idempotent clear must return 200");
+    }
+    check(defaultCtrl.auditChain().size() == 3, "idempotent no-op clears must not flood audit chain");
+    checkAuditRetainsEvents(defaultCtrl.auditChain(), "DENIED_403", "SET_PREVIEW");
+  }
+
+  private static void checkAuditRetainsEvents(L022AuditChain chain, String outcome, String action) {
+    List<L022AuditChain.AuditEntry> entries = chain.snapshotEntries();
+    boolean hasOutcome = entries.stream().anyMatch(e -> outcome.equals(e.outcome()));
+    boolean hasAction = entries.stream().anyMatch(e -> action.equals(e.action()));
+    check(hasOutcome, "audit chain must retain " + outcome + " entry");
+    check(hasAction, "audit chain must retain " + action + " entry");
+    check(chain.verifyChain(), "audit chain SHA-256 integrity must remain valid");
+  }
+
+  private static void testConcurrentStormBurstWindowAtomicity() {
+    int limit = 4;
+    int threads = 16;
+    var controller = new L022GmWeatherPreviewController(fixedClock(BASE_EPOCH_MS), limit);
+    var gm = new L022CallerPrincipal("gm_concurrent", "GM_OPERATOR", false);
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    try {
+      for (int sec = 0; sec < 3; sec++) {
+        long ts = BASE_EPOCH_MS + sec * 1_000L;
+        CountDownLatch gate = new CountDownLatch(1);
+        AtomicInteger allowed = new AtomicInteger();
+        AtomicInteger blocked = new AtomicInteger();
+        List<Future<?>> futures = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+          int idx = t;
+          futures.add(pool.submit(() -> {
+            try {
+              gate.await();
+            } catch (InterruptedException ignored) {
+              Thread.currentThread().interrupt();
+            }
+            L022CommandResult res = (idx % 2 == 0)
+                ? controller.setPreview(
+                    gm, TownWeatherClockService.Weather.RAIN, L022CelestialEvent.NONE, 30, "race", ts)
+                : controller.clearPreview(gm, "race_clear", ts);
+            if (res.statusCode() == 200) {
+              allowed.incrementAndGet();
+            } else if (res.statusCode() == 429) {
+              blocked.incrementAndGet();
+            }
+          }));
+        }
+        gate.countDown();
+        for (Future<?> future : futures) {
+          future.get();
+        }
+        check(allowed.get() == limit, "second " + sec + " must allow exactly " + limit + ", got " + allowed.get());
+        check(blocked.get() == threads - limit, "second " + sec + " must block " + (threads - limit));
+      }
+      check(controller.auditChain().verifyChain(), "audit chain valid after concurrent storm bursts");
+    } catch (Exception err) {
+      throw new AssertionError("Concurrent storm burst test failed", err);
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   private static void checkClampedSnapshot(Map<String, Object> snapshot) {

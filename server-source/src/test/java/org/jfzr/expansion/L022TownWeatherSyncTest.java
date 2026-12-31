@@ -18,6 +18,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.expansion.l022.L022SafeAlmanacGuard;
 import org.jfzr.expansion.l022.L022StormGuard;
 import org.jfzr.expansion.l022.L022TownWeatherSyncHub;
 import org.jfzr.expansion.l022.L022TownWeatherSyncHub.BroadcastReport;
@@ -46,7 +47,10 @@ public final class L022TownWeatherSyncTest {
     testThroughputCapAndExceptionIsolation();
     testGmPreviewVersionRefresh();
     testConcurrentCacheAndGuardSafety();
-    System.out.println("ALL L022 TOWN WEATHER SYNC TESTS PASSED (8/8)!");
+    testExtremeTimestampClampingNoWraparound();
+    testOutOfOrderPreviewVersionDoesNotRegressWindow();
+    testStormGuardFullCapacityBatchEvictionLatency();
+    System.out.println("ALL L022 TOWN WEATHER SYNC TESTS PASSED (11/11)!");
   }
 
   private static void testCrossChannelDeterminism() {
@@ -272,5 +276,80 @@ public final class L022TownWeatherSyncTest {
       }
     }
     pool.shutdownNow();
+  }
+
+  private static void testExtremeTimestampClampingNoWraparound() {
+    L022WeatherSnapshotCache minCache = new L022WeatherSnapshotCache(new TownWeatherClockService());
+    CachedWindowSnapshot minPlus10 = minCache.getOrRefresh(Long.MIN_VALUE + 10L);
+    check(minPlus10.canonicalEpochMs() < 0L,
+        "Long.MIN_VALUE + 10L must not wrap around to positive: " + minPlus10.canonicalEpochMs());
+    check(minPlus10.canonicalEpochMs() >= L022SafeAlmanacGuard.MIN_SAFE_EPOCH_MS,
+        "Clamped min canonicalEpochMs must be >= MIN_SAFE_EPOCH_MS");
+    CachedWindowSnapshot minExact = minCache.getOrRefresh(Long.MIN_VALUE);
+    check(minExact.canonicalEpochMs() == minPlus10.canonicalEpochMs(),
+        "All underflow timestamps must clamp deterministically to MIN_SAFE_EPOCH_MS");
+
+    L022WeatherSnapshotCache maxCache = new L022WeatherSnapshotCache(new TownWeatherClockService());
+    CachedWindowSnapshot maxMinus10 = maxCache.getOrRefresh(Long.MAX_VALUE - 10L);
+    check(maxMinus10.canonicalEpochMs() > 0L,
+        "Long.MAX_VALUE - 10L must not wrap around to negative: " + maxMinus10.canonicalEpochMs());
+    check(maxMinus10.canonicalEpochMs() <= L022SafeAlmanacGuard.MAX_SAFE_EPOCH_MS,
+        "Clamped max canonicalEpochMs must be <= MAX_SAFE_EPOCH_MS");
+    CachedWindowSnapshot maxExact = maxCache.getOrRefresh(Long.MAX_VALUE);
+    check(maxExact.canonicalEpochMs() == maxMinus10.canonicalEpochMs(),
+        "All overflow timestamps must clamp deterministically to MAX_SAFE_EPOCH_MS");
+  }
+
+  private static void testOutOfOrderPreviewVersionDoesNotRegressWindow() {
+    AtomicReference<PreviewOverride> activeOverride = new AtomicReference<>();
+    L022WeatherSnapshotCache cache = new L022WeatherSnapshotCache(
+        new TownWeatherClockService(),
+        L022WeatherSnapshotCache.DEFAULT_TRANSITION_DURATION_MS,
+        nowMs -> activeOverride.get());
+
+    long win5000 = 900_000L * 5_000L + 60_000L;
+    long win5001 = 900_000L * 5_001L + 60_000L;
+
+    CachedWindowSnapshot current = cache.getOrRefresh(win5001);
+    check(current.windowIndex() == 5_001L, "Cache must advance to window 5001");
+
+    activeOverride.set(new PreviewOverride(99L, Weather.STORM, win5001 + 120_000L));
+    cache.getOrRefresh(win5000);
+    check(cache.currentCached().windowIndex() == 5_001L,
+        "Out-of-order older window with new previewVersion must not regress cached window");
+
+    CachedWindowSnapshot previewOn5001 = cache.getOrRefresh(win5001);
+    check(previewOn5001.previewVersion() == 99L && cache.currentCached().previewVersion() == 99L,
+        "Same-window newer previewVersion must replace cached slot");
+
+    activeOverride.set(null);
+    cache.getOrRefresh(win5000);
+    check(cache.currentCached().windowIndex() == 5_001L && cache.currentCached().previewVersion() == 99L,
+        "Out-of-order older window with cleared preview must not regress cached slot");
+
+    CachedWindowSnapshot clearedOn5001 = cache.getOrRefresh(win5001 + 1_000L);
+    check(clearedOn5001.previewVersion() == L022WeatherSnapshotCache.NO_PREVIEW_VERSION
+            && cache.currentCached().previewVersion() == L022WeatherSnapshotCache.NO_PREVIEW_VERSION,
+        "Same-window non-regressing preview clear must update cached slot");
+  }
+
+  private static void testStormGuardFullCapacityBatchEvictionLatency() {
+    int capacity = 4_096;
+    L022StormGuard guard = new L022StormGuard(3_000L, 10_000L, 3, capacity, 600_000L);
+    long baseMs = 1_000_000L;
+    for (long id = 1; id <= capacity; id++) {
+      guard.tryAcquirePush(id, 1L, baseMs + id, false);
+    }
+    check(guard.trackedSessionCount() == capacity, "Guard must be at full capacity 4096");
+
+    long startNs = System.nanoTime();
+    for (long id = capacity + 1; id <= capacity + 200; id++) {
+      guard.tryAcquirePush(id, 1L, baseMs + id, false);
+      check(guard.trackedSessionCount() <= capacity,
+          "trackedSessionCount must strictly stay <= " + capacity + ", got " + guard.trackedSessionCount());
+    }
+    long elapsedMs = (System.nanoTime() - startNs) / 1_000_000L;
+    check(elapsedMs < 50L,
+        "200 full-capacity insertions must stay well under 50ms with batch eviction, took " + elapsedMs + "ms");
   }
 }
