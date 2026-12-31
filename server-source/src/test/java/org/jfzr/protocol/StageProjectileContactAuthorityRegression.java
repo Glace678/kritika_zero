@@ -24,6 +24,7 @@ import org.jfzr.session.Session;
 public final class StageProjectileContactAuthorityRegression {
   private static final int PLAYER_SERIAL = 1001;
   private static final int OPCODE_CHANGE_HP = 59254;
+  private static final int OPCODE_PROJECTILE_HIT = P12ConditionalS2cCodec.OP_PROJECTILE_HIT;
   private static int passed;
 
   private StageProjectileContactAuthorityRegression() {}
@@ -39,6 +40,7 @@ public final class StageProjectileContactAuthorityRegression {
       testPierceBudgetEnforcement(resourceRoot, engine);
       testMovingProjectileMinFlightTime(resourceRoot, engine);
       testLegitimateMeleeAndMonsterCounterAttack(resourceRoot, engine);
+      testLegacy22bProjectileHitGateDefaultOffAndOptIn(resourceRoot, engine);
       testCatalogAndNativeShotProfileContracts(resourceRoot);
       System.out.println("PASS StageProjectileContactAuthorityRegression cases=" + passed);
     } finally {
@@ -133,6 +135,8 @@ public final class StageProjectileContactAuthorityRegression {
     int meleeApplied = room.onHitReport(session, meleePayload, (op, body) -> opcodes.add(op));
     require(meleeApplied == 1, "legitimate melee basic attack must succeed");
     require(room.monsterHp(5001) < 1000.0, "melee target must take damage");
+    require(opcodes.contains(OPCODE_CHANGE_HP), "melee hit emits 0xE776 ChangeHpResult");
+    require(!opcodes.contains(OPCODE_PROJECTILE_HIT), "default mode must not emit legacy 22B 0xCC65");
 
     double playerHpBefore = session.combatPlayerHp();
     byte[] monsterPayload = buildHitReportPayload(5001, new int[] {PLAYER_SERIAL});
@@ -140,6 +144,124 @@ public final class StageProjectileContactAuthorityRegression {
     require(monsterApplied == 1, "monster counter-attack must succeed");
     require(session.combatPlayerHp() < playerHpBefore, "player must take damage from monster");
     passed++;
+  }
+
+  private static void testLegacy22bProjectileHitGateDefaultOffAndOptIn(
+      Path root, DamageFormulaEngine engine) {
+    String prev = System.getProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+    try {
+      StageCombatState room = createRoom(root, engine);
+      Session session = createSession(new float[] {100.0f, 0.0f, 0.0f});
+      int npcSerial = 6001;
+      registerMonster(room, session, npcSerial, new float[] {200.0f, 0.0f, 0.0f});
+      long now = System.nanoTime();
+
+      // Default (unset): emits 0xE776 ChangeHpResult and blocks legacy 22B 0xCC65.
+      System.clearProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+      List<Packet> defaultPackets = new ArrayList<>();
+      boolean okDefault =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> defaultPackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              true,
+              true,
+              true,
+              true,
+              now,
+              150.0);
+      require(okDefault, "default finishProjectileContact succeeds");
+      require(
+          defaultPackets.stream().anyMatch(p -> p.opcode() == OPCODE_CHANGE_HP),
+          "default finishProjectileContact emits 0xE776 (59254)");
+      require(
+          defaultPackets.stream().noneMatch(p -> p.opcode() == OPCODE_PROJECTILE_HIT),
+          "default finishProjectileContact must not emit 0xCC65 (52325)");
+
+      // Explicit false: still blocks legacy 22B 0xCC65.
+      System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "false");
+      List<Packet> falsePackets = new ArrayList<>();
+      boolean okFalse =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> falsePackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              false,
+              false,
+              false,
+              false,
+              now + 1L,
+              100.0);
+      require(okFalse, "explicit false finishProjectileContact succeeds");
+      require(
+          falsePackets.stream().anyMatch(p -> p.opcode() == OPCODE_CHANGE_HP),
+          "explicit false finishProjectileContact emits 0xE776");
+      require(
+          falsePackets.stream().noneMatch(p -> p.opcode() == OPCODE_PROJECTILE_HIT),
+          "explicit false finishProjectileContact must not emit 0xCC65");
+
+      // Explicit opt-in true: emits both 0xE776 and 22B 0xCC65 with intact hitFlags.
+      System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "true");
+      List<Packet> optInPackets = new ArrayList<>();
+      boolean okOptIn =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> optInPackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              true,
+              true,
+              true,
+              true,
+              now + 2L,
+              800.0);
+      require(okOptIn, "opt-in lethal finishProjectileContact succeeds");
+      require(
+          optInPackets.stream().anyMatch(p -> p.opcode() == OPCODE_CHANGE_HP),
+          "opt-in finishProjectileContact emits 0xE776");
+      Packet hitPkt =
+          optInPackets.stream()
+              .filter(p -> p.opcode() == OPCODE_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      require(hitPkt != null, "opt-in finishProjectileContact emits 0xCC65 (52325)");
+      var decoded = P12ConditionalS2cCodec.decodeProjectileHit(hitPkt.body());
+      require(decoded.hits().size() == 1, "opt-in 0xCC65 contains single 22B HitInfoEntry");
+      var entry = decoded.hits().get(0);
+      int expectedFlags =
+          StageProjectileContact.FLAG_KILL
+              | StageProjectileContact.FLAG_COUNTER
+              | StageProjectileContact.FLAG_AIRBORNE;
+      require(
+          entry.targetSerial() == npcSerial
+              && entry.attackerSerial() == PLAYER_SERIAL
+              && entry.damage() == 800L
+              && entry.critical()
+              && entry.backAttack()
+              && (entry.hitFlags() & expectedFlags) == expectedFlags,
+          "opt-in 0xCC65 entry fields and hitFlags match contract");
+      passed++;
+    } finally {
+      if (prev == null) {
+        System.clearProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+      } else {
+        System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, prev);
+      }
+    }
   }
 
   private static void testCatalogAndNativeShotProfileContracts(Path root) throws Exception {

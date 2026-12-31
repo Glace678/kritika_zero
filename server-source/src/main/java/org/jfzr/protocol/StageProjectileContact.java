@@ -26,6 +26,8 @@ final class StageProjectileContact {
   static final int FLAG_COUNTER = 1 << 1;
   static final int FLAG_AIRBORNE = 1 << 2;
   static final int FLAG_TOUGHNESS_BROKEN = 1 << 3;
+  static final String ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP =
+      "jfzr.combat.allowLegacy22bProjectileHit";
   private static final long POSITION_MAX_AGE_NANOS = 2_000_000_000L;
   private static final double AIRBORNE_MIN_LIFT = 20.0;
   private static final double AIRBORNE_VERTICAL_REACH = 400.0;
@@ -673,7 +675,7 @@ final class StageProjectileContact {
     byte[] healthReply = StageCombatWire.buildChangeHpResult(
         targetSerial, remainingHealth, true, StageCombatState.OUTPUT.showUi(), attackerSerial);
     sendPacket.accept(59254, healthReply);
-    if (StageCombatState.OUTPUT.projectileHit()) {
+    if (StageCombatState.OUTPUT.projectileHit() && isLegacy22bProjectileHitAllowed()) {
       int hitFlags = encodeHitFlags(remainingHealth == 0.0, counter, airborne, toughnessBroken);
       Packet hitPacket = P12ConditionalS2cCodec.encodeProjectileHit(
           new P12ConditionalS2cCodec.ProjectileHitData(java.util.List.of(
@@ -688,6 +690,10 @@ final class StageProjectileContact {
       sendPacket.accept(ReviveCodec.PLAYER_DEAD, ReviveCodec.dead(targetSerial));
     }
     return true;
+  }
+
+  private static boolean isLegacy22bProjectileHitAllowed() {
+    return Boolean.parseBoolean(System.getProperty(ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "false"));
   }
 
   private static int encodeHitFlags(

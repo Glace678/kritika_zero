@@ -264,14 +264,17 @@ public final class P12CombatReports {
    *
    * <p><b>隔离警示：</b>底层委托 {@link P12ConditionalS2cCodec#encodeProjectileHit}（22 字节私服自定义
    * {@code HitInfoEntry}，非原版 109 字节 {@code Apple::Serializable::HitInfo}），<b>严禁直接向原版客户端发送</b>，
-   * 否则会导致客户端反序列化错位。
+   * 否则会导致客户端反序列化错位。生产热路径 {@code StageProjectileContact.java:L678-L686}
+   * 已默认阻断 22 字节下发，仅在显式开启 {@code -Djfzr.combat.allowLegacy22bProjectileHit=true}
+   * 时用于私服回环测试兼容。
    *
-   * <p><b>跨边界协作契约：</b>须由协议编解码组修改 {@code P12ConditionalS2cCodec.java}、
-   * {@code ConditionalEffectMessages.java}（并同步升级生产调用方
-   * {@code StageProjectileContact.java:L351}）至原版 109 字节 {@code Apple::Serializable::HitInfo}
-   * 线格式后，方可解除本方法隔离。
+   * <p><b>跨边界协作契约：</b>须由协议编解码组修改 {@code StageCombatWire.java:L21}、
+   * {@code P12ConditionalS2cCodec.java:L292} 与 {@code ConditionalEffectMessages.java:L61-L80}
+   * 实现原版 109 字节 {@code Apple::Serializable::HitInfo} 线格式后，再于
+   * {@code StageProjectileContact.java:L678-L686} 切换为 109 字节接口并移除 22 字节门控，
+   * 方可解除本方法隔离。
    *
-   * @deprecated 仅限 22 字节私服回环测试边界，严禁向原版客户端下发。
+   * @deprecated 仅限 22 字节私服回环测试边界，生产热路径已默认阻断，严禁向原版客户端下发。
    */
   @Deprecated
   public static Packet encodeProjectileHitPacket(P12ConditionalS2cCodec.ProjectileHitData data) {
