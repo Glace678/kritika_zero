@@ -12,16 +12,17 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Objects;
 import java.util.Set;
 import org.jfzr.feature.SoloRaidDirector;
 import org.jfzr.feature.WriteTxn;
 
 public final class AltSquadCompanionService {
   public static final int MAX_COMPANIONS = 3;
+  public static final int MAX_COMPANION_LEVEL = 70;
   public static final long DEFAULT_ASSIST_COOLDOWN_MS = 15_000L;
   private static final String ACTIVE_DELETE_AT_CLAUSE =
       " AND (delete_at IS NULL OR trim(delete_at) = '')";
+  private static final String ACTIVE_BANNED_CLAUSE = " AND COALESCE(banned, 0) = 0";
 
   public enum TacticalRole {
     ROLE_ATTACKER_NEAR,
@@ -62,7 +63,7 @@ public final class AltSquadCompanionService {
 
   public record MagnetResult(List<Long> collectedDropIds, int totalItems) {}
 
-  private record CharacterSchema(String classColumn, boolean hasDeleteAt) {}
+  private record CharacterSchema(String classColumn, boolean hasDeleteAt, boolean hasBanned) {}
 
   @FunctionalInterface
   private interface SqlAction<T> {
@@ -134,7 +135,7 @@ public final class AltSquadCompanionService {
     requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
     String sql = "SELECT id, name, level, " + schema.classColumn()
         + " FROM game_character WHERE account_id = ? AND id <> ?"
-        + (schema.hasDeleteAt() ? ACTIVE_DELETE_AT_CLAUSE : "")
+        + activeFilterClause(schema)
         + " ORDER BY id ASC";
     List<CompanionMember> out = new ArrayList<>();
     try (var ps = conn.prepareStatement(sql)) {
@@ -151,12 +152,18 @@ public final class AltSquadCompanionService {
   }
 
   public List<CompanionMember> loadSquad(Connection conn, long accountId, long leaderId) throws SQLException {
+    if (conn == null) {
+      throw new IllegalArgumentException("Connection required");
+    }
     validateAccountAndLeader(accountId, leaderId);
     if (!tableExists(conn, "p14_alt_squad_preset")) {
       return List.of();
     }
     CharacterSchema schema = inspectCharacterSchema(conn);
     requireOwnedCharacter(conn, schema, accountId, leaderId, "Leader");
+    if (isAccountBanned(conn, accountId)) {
+      return List.of();
+    }
     List<CompanionMember> out = new ArrayList<>();
     try (var ps = conn.prepareStatement(
         "SELECT companion_character_id, tactical_role FROM p14_alt_squad_preset "
@@ -259,28 +266,24 @@ public final class AltSquadCompanionService {
     return Math.max(0L, readyAtMs - nowMs);
   }
 
+  public SquadStatBonus computeSquadBonus(Connection conn, long accountId, long leaderId)
+      throws SQLException {
+    return computeSquadBonus(loadSquad(conn, accountId, leaderId));
+  }
+
   public SquadStatBonus computeSquadBonus(List<CompanionMember> squad) {
-    if (squad == null || squad.isEmpty()) {
+    List<CompanionMember> active = sanitizeSquad(squad);
+    if (active.isEmpty()) {
       return new SquadStatBonus(0, 0, 0.0, 0.0, 0.0, 0.0);
     }
-    Set<Long> seen = new LinkedHashSet<>();
     EnumSet<TacticalRole> roles = EnumSet.noneOf(TacticalRole.class);
     double atk = 0.0;
     double def = 0.0;
     double crit = 0.0;
     double hp = 0.0;
-    for (CompanionMember member : squad) {
-      if (seen.size() >= MAX_COMPANIONS) {
-        break;
-      }
-      if (member == null || member.characterId() <= 0 || member.level() <= 0) {
-        continue;
-      }
-      if (!seen.add(member.characterId())) {
-        continue;
-      }
-      double levelFactor = Math.max(0.1, Math.min(1.0, member.level() / 70.0));
-      TacticalRole role = Objects.requireNonNull(member.role(), "tactical role required");
+    for (CompanionMember member : active) {
+      double levelFactor = Math.max(0.1, Math.min(1.0, member.level() / (double) MAX_COMPANION_LEVEL));
+      TacticalRole role = member.role();
       roles.add(role);
       switch (role) {
         case ROLE_ATTACKER_NEAR -> {
@@ -304,12 +307,38 @@ public final class AltSquadCompanionService {
     }
     double diversity = roles.size() >= 2 ? (roles.size() - 1) * 0.01 : 0.0;
     return new SquadStatBonus(
-        seen.size(),
+        active.size(),
         roles.size(),
         Math.min(0.15, atk + diversity),
         Math.min(0.15, def + diversity),
         Math.min(0.06, crit),
         Math.min(0.15, hp + diversity));
+  }
+
+  private static boolean isValidCompanion(CompanionMember member) {
+    return member != null
+        && member.characterId() > 0
+        && member.level() > 0
+        && member.level() <= MAX_COMPANION_LEVEL
+        && member.role() != null;
+  }
+
+  private static List<CompanionMember> sanitizeSquad(List<CompanionMember> squad) {
+    if (squad == null || squad.isEmpty()) {
+      return List.of();
+    }
+    Set<Long> seen = new LinkedHashSet<>();
+    List<CompanionMember> valid = new ArrayList<>(Math.min(squad.size(), MAX_COMPANIONS));
+    for (CompanionMember member : squad) {
+      if (valid.size() >= MAX_COMPANIONS) {
+        break;
+      }
+      if (!isValidCompanion(member) || !seen.add(member.characterId())) {
+        continue;
+      }
+      valid.add(member);
+    }
+    return valid;
   }
 
   private void validateSaveInputs(
@@ -382,6 +411,7 @@ public final class AltSquadCompanionService {
     boolean hasClassId = false;
     boolean hasClassType = false;
     boolean hasDeleteAt = false;
+    boolean hasBanned = false;
     try (var ps = conn.prepareStatement("SELECT name FROM pragma_table_info('game_character')");
         var rs = ps.executeQuery()) {
       while (rs.next()) {
@@ -392,6 +422,8 @@ public final class AltSquadCompanionService {
           hasClassType = true;
         } else if ("delete_at".equalsIgnoreCase(col)) {
           hasDeleteAt = true;
+        } else if ("banned".equalsIgnoreCase(col)) {
+          hasBanned = true;
         }
       }
     }
@@ -401,14 +433,52 @@ public final class AltSquadCompanionService {
     } else if (hasClassType) {
       classCol = "class_type";
     }
-    return new CharacterSchema(classCol, hasDeleteAt);
+    return new CharacterSchema(classCol, hasDeleteAt, hasBanned);
+  }
+
+  private static String activeFilterClause(CharacterSchema schema) {
+    StringBuilder clause = new StringBuilder();
+    if (schema.hasDeleteAt()) {
+      clause.append(ACTIVE_DELETE_AT_CLAUSE);
+    }
+    if (schema.hasBanned()) {
+      clause.append(ACTIVE_BANNED_CLAUSE);
+    }
+    return clause.toString();
+  }
+
+  private boolean isAccountBanned(Connection conn, long accountId) throws SQLException {
+    if (!tableExists(conn, "account") || !tableHasColumn(conn, "account", "banned")) {
+      return false;
+    }
+    try (var ps = conn.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
+      ps.setLong(1, accountId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) != 0;
+      }
+    }
+  }
+
+  private boolean tableHasColumn(Connection conn, String tableName, String columnName)
+      throws SQLException {
+    try (var ps = conn.prepareStatement("SELECT name FROM pragma_table_info(?)")) {
+      ps.setString(1, tableName);
+      try (var rs = ps.executeQuery()) {
+        while (rs.next()) {
+          if (columnName.equalsIgnoreCase(rs.getString(1))) {
+            return true;
+          }
+        }
+        return false;
+      }
+    }
   }
 
   private void requireOwnedCharacter(
       Connection conn, CharacterSchema schema, long accountId, long characterId, String label)
       throws SQLException {
     String sql = "SELECT 1 FROM game_character WHERE id = ? AND account_id = ?"
-        + (schema.hasDeleteAt() ? ACTIVE_DELETE_AT_CLAUSE : "");
+        + activeFilterClause(schema);
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, accountId);
@@ -435,7 +505,7 @@ public final class AltSquadCompanionService {
       throws SQLException {
     String sql = "SELECT id, name, level, " + schema.classColumn()
         + " FROM game_character WHERE id = ? AND account_id = ?"
-        + (schema.hasDeleteAt() ? ACTIVE_DELETE_AT_CLAUSE : "");
+        + activeFilterClause(schema);
     try (var ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, accountId);
@@ -456,18 +526,25 @@ public final class AltSquadCompanionService {
       int requiredPlates,
       boolean bossSuperArmorBroken,
       double leaderHpRatio) {
-    int plateHelpers = raidRule != null && playerOnRaidPlate
-        ? Math.min(squad.size(), Math.max(0, raidRule.occupied(requiredPlates, true) - 1))
+    List<CompanionMember> active = sanitizeSquad(squad);
+    if (active.isEmpty()) {
+      return List.of();
+    }
+    double safeHpRatio = Double.isFinite(leaderHpRatio)
+        ? Math.max(0.0, Math.min(1.0, leaderHpRatio))
+        : 1.0;
+    int plateHelpers = raidRule != null && playerOnRaidPlate && requiredPlates >= 1
+        ? Math.min(active.size(), Math.max(0, raidRule.occupied(requiredPlates, true) - 1))
         : 0;
-    List<CompanionCommand> commands = new ArrayList<>(squad.size());
-    for (int i = 0; i < squad.size(); i++) {
-      CompanionMember m = squad.get(i);
+    List<CompanionCommand> commands = new ArrayList<>(active.size());
+    for (int i = 0; i < active.size(); i++) {
+      CompanionMember m = active.get(i);
       ActionDecision decision;
       if (bossTelegraphActive) {
         decision = ActionDecision.EVADE_TELEGRAPH;
       } else if (i < plateHelpers) {
         decision = ActionDecision.STEP_RAID_PLATE;
-      } else if (leaderHpRatio < 0.45
+      } else if (safeHpRatio < 0.45
           && (m.role() == TacticalRole.ROLE_SUPPORTER || m.role() == TacticalRole.ROLE_DEFENDER_NEAR)) {
         decision = ActionDecision.GUARD_AND_HEAL;
       } else if (bossSuperArmorBroken) {
