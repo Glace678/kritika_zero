@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.LongSupplier;
 import org.jfzr.crypto.CryptorFactory;
 import org.jfzr.crypto.ICryptor;
 import org.jfzr.crypto.IdentityCryptor;
@@ -29,7 +30,7 @@ import org.jfzr.protocol.RoleBusinessFrames;
 public final class Session {
   private final SessionVillagePose village = new SessionVillagePose();
   private final SessionEquipmentView equipment = new SessionEquipmentView();
-  private final SessionConnectionActivity activity = new SessionConnectionActivity();
+  private final SessionConnectionActivity activity;
   private final SessionEncounterActors actors;
   private final SessionDungeonProgress dungeon;
   private final String id;
@@ -72,9 +73,15 @@ public final class Session {
   private volatile byte[] handshakeFrameHex;
 
   public Session(String inputId, Channel inputChannel, Stage inputStage) {
+    this(inputId, inputChannel, inputStage, System::nanoTime);
+  }
+
+  public Session(
+      String inputId, Channel inputChannel, Stage inputStage, LongSupplier nanoClock) {
     this.id = inputId;
     this.channel = inputChannel;
     this.stage = inputStage;
+    this.activity = new SessionConnectionActivity(nanoClock);
     this.actors = new SessionEncounterActors(this);
     this.dungeon = new SessionDungeonProgress(actors);
   }
@@ -252,6 +259,13 @@ public final class Session {
   public long receivedBytes() { return activity.receivedBytes(); }
   public long sentBytes() { return activity.sentBytes(); }
   public long receivedFrames() { return activity.receivedFrames(); }
+  public long createdNanos() { return activity.createdNanos(); }
+  public long lastRxNanos() { return activity.lastRxNanos(); }
+  public long lastTxNanos() { return activity.lastTxNanos(); }
+  public long lastActivityNanos() { return activity.lastActivityNanos(); }
+  public long idleNanos() { return activity.idleNanos(); }
+  public long idleNanos(long nowNanos) { return activity.idleNanos(nowNanos); }
+  public void markActivity() { activity.markActivity(); }
   public String stats() { return activity.stats(); }
 
   // Inventory restore, equipment revisions and published status projections.
@@ -286,7 +300,10 @@ public final class Session {
   public Instant connectedAt() { return this.connectedAt; }
 
   public String remote() {
-    return this.channel.remoteAddress() == null ? "?" : this.channel.remoteAddress().toString();
+    if (this.channel == null || this.channel.remoteAddress() == null) {
+      return "?";
+    }
+    return this.channel.remoteAddress().toString();
   }
 
   public long accountId() {
@@ -465,6 +482,10 @@ public final class Session {
 
   public boolean isRevoked() {
     return this.revoked;
+  }
+
+  public boolean isLive() {
+    return !this.revoked && (this.channel == null || this.channel.isActive());
   }
 
   public boolean tryMarkSharedStateCleaned() {
