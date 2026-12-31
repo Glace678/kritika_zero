@@ -1,153 +1,71 @@
 {
   "phase": 23,
-  "checkpoint": "CP029",
+  "checkpoint": "CP030",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2026-12-31T19:19:12.364826+00:00",
+  "utc": "2026-12-31T19:43:01.956986+00:00",
   "parents": {
-    "kritika_zero": "8d737522662cc9c2fd61d640dc7f35bb308f1b0a",
-    "kritika123": "555ffdc6177c87e0bf708cb9944e8dbb31545b36"
+    "kritika_zero": "5cc059b2e7351c0746cce13bb3f72b954419a877",
+    "kritika123": "61479bd7a5521c9e3f21975199ff9d3c1b8a5d61"
   },
   "previous_index": {
-    "server_commit": "8d737522662cc9c2fd61d640dc7f35bb308f1b0a",
+    "server_commit": "5cc059b2e7351c0746cce13bb3f72b954419a877",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "aec0a990d8c083e216abc9ead074ea0a43e149e39e5ef9398625e1b842fa082a"
+    "sha256": "837666fbcf48e11e889fdc7a88432ab0b495af48a1769696e56989b8fb7bd0ab"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Authorized feature branches only. Other unsatisfied gates remain open. Sale calendar, real atomic attendance delivery and complete SBF4 report publication are ordinary first-party engineering, not a new original game test.",
+  "scope": "Owned Windows JAR, ordinary synthetic SQLite actors, normal authorized domain and user-visible audit CLI. Original game unrun. Current status is partial, not final acceptance.",
   "current": {
-    "commerce": {
-      "builds": {
-        "stock": {
-          "rc": 0,
-          "sec": 2.079,
-          "rows": [],
-          "sha256": "41e3e45e49296ab088533ed7ffaa01fc295a99ac6bdfff950f9555de2675bbc6"
+    "M04_M08_ordinary_raids": {
+      "combined_physical_lines_before": 3594,
+      "active_service_physical_lines": 2723,
+      "cohesive_new_packet_codec_physical_lines": 374,
+      "combined_net_physical_reduction": 497,
+      "unreachable_private_members": 18,
+      "unreachable_nonpublic_codec_methods": 5,
+      "unreferenced_internal_shapes_removed": 3,
+      "normal_codecs_moved": 27,
+      "no_behavior_loss_controls": "Source references, compiled CONSTANT_Methodref across root and nestmates, full JDK21 release build (1893 sources/5672 classes); two affected source files strict -Xlint:all -Werror; public descriptor hashes of five preexisting public types identical. Active packet dispatcher and role gates retained.",
+      "full_production_jar_sha256": "001cef9ebfee5100877bb6dd9bd307e5a05d62c6b9ac62cc9a7c8edd9033c959",
+      "three_paired_enterprise_scenarios": {
+        "scope": "Five ordinary existing test methods plus one seed replay; seven positive raid wire subgroups, no malformed-input subgroup. SQLite plus EmbeddedChannel only, not M16 or full M23.",
+        "row_counts_and_nine_ordered_table_projections_each_equal": {
+          "game_character": 21,
+          "character_inventory": 7,
+          "raid_instance": 8,
+          "raid_member": 12,
+          "raid_join_requester": 0,
+          "raid_join_invite": 0,
+          "raid_stage_state": 12,
+          "raid_weekly_lockout": 9,
+          "raid_loot_log": 9
         },
-        "candidate": {
-          "rc": 0,
-          "sec": 1.758,
-          "rows": [],
-          "sha256": "f2af0e1e0c1f4113c8b5076c6ffb5c65174e980b502cb486b118b012fe278122"
-        }
-      },
-      "calendar": "Two production sale calendar implementations consolidated. 39200 synthetic boundary/alias/time decisions on each of three pairs; 3780 open, same ordered SHA on all six. Genuine 48500 cash and 276 direct offers had zero nonblank calendars, so those boundary cases are not presented as authored schedules.",
-      "genuine_input": {
-        "input_static_projection_sha256": "516ad6e8adaeea3915b07efa342b8e72a8ed92acb353877ca7ac20cfa258c232",
-        "normal_catalog_counts": {
-          "standard_cash": 48500,
-          "direct_products": 276
-        },
-        "nonblank_windows": {
-          "cash_product": 0,
-          "direct_purchase_product": 0
-        },
-        "distinct_grantable_ids": 96805,
-        "selected_ids": 256,
-        "selected_sha256": "8fab2ea28913d4ced5dceccf121297b176a3d414df97f14a4af82d605736511c"
-      },
-      "inventory": "One exact-case schema query replaces five. Two active callers and one unreferenced duplicate. 256 sampled genuine IDs + 1 absent: 256 eligible, 1285 -> 257 schema queries, 257 -> 257 actual item lookups per run. Five missing-table rollback controls, four normal statuses, two blank inputs, case boundary and malformed real table SQLException remain distinct.",
-      "read_component_median_ms": {
-        "stock": 121.489,
-        "candidate": 98.842
-      },
-      "limits": "1 schema query per nonblank lookup is not M14=0. Not a 50-writer/P99 M15 benchmark."
-    },
-    "attendance_transaction": {
-      "old": "Missing stock character or item could record ledger-only/wallet-only success and consume the day.",
-      "new": "Require real stock character and grantable item. Gold, inventory, day and receipt share one transaction. Retry in the same day after genuine fixture catalog repair issues exactly one allocation and one receipt. No reward quantity or calendar changed.",
-      "registered_original_candidate": {
-        "0": {
-          "rc": 0,
-          "report": [
-            "{\"p12AttendanceRouletteAssertions\":212,\"status\":\"PASS\"}"
-          ]
-        },
-        "1": {
-          "rc": 0,
-          "report": [
-            "{\"p12AttendanceRouletteAssertions\":212,\"status\":\"PASS\"}"
-          ]
-        },
-        "2": {
-          "rc": 0,
-          "report": [
-            "{\"p12AttendanceRouletteAssertions\":212,\"status\":\"PASS\"}"
-          ]
-        }
-      },
-      "updated_registered_three_pairs": {
-        "stock": [
-          {
-            "rc": 1,
-            "line": [
-              "Exception in thread \"main\" java.lang.AssertionError: P12AttendanceRouletteRegression failed: missing stock tables throws BusinessRejectionException"
-            ]
-          },
-          {
-            "rc": 1,
-            "line": [
-              "Exception in thread \"main\" java.lang.AssertionError: P12AttendanceRouletteRegression failed: missing stock tables throws BusinessRejectionException"
-            ]
-          },
-          {
-            "rc": 1,
-            "line": [
-              "Exception in thread \"main\" java.lang.AssertionError: P12AttendanceRouletteRegression failed: missing stock tables throws BusinessRejectionException"
-            ]
-          }
-        ],
-        "candidate": [
-          {
-            "rc": 0,
-            "line": [
-              "{\"p12AttendanceRouletteAssertions\":221,\"status\":\"PASS\"}"
-            ]
-          },
-          {
-            "rc": 0,
-            "line": [
-              "{\"p12AttendanceRouletteAssertions\":221,\"status\":\"PASS\"}"
-            ]
-          },
-          {
-            "rc": 0,
-            "line": [
-              "{\"p12AttendanceRouletteAssertions\":221,\"status\":\"PASS\"}"
-            ]
-          }
+        "six_rcs": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
         ]
       },
-      "coverage": "Seven registered scenario methods, includes concurrency and ordinary packet dispatcher, not TCP or original-client acceptance."
-    },
-    "M04_M05": {
-      "before": {
-        "main": {
-          "files": 1890,
-          "sloc": 478999,
-          "physical_lines": 540577,
-          "over_450_sloc": 140,
-          "ordered_count_list_sha256": "f8dd2f9cae809850270edfe3fd7072c072eb2c9c16a0121e3c529bec29d3bcfb"
-        },
-        "test": {
-          "files": 1432,
-          "sloc": 513994,
-          "physical_lines": 577126,
-          "over_450_sloc": 254,
-          "ordered_count_list_sha256": "0f069f0ce4649b8b0dd0d564471a26643533a5b6c6bfaf93b11f94f0bf16c71a"
-        }
+      "full_java_tree_before": {
+        "main_files": 1892,
+        "main_sloc": 478798,
+        "test_files": 1432,
+        "test_sloc": 514006
       },
-      "candidate": {
+      "full_java_tree_after": {
         "main": {
-          "files": 1892,
-          "sloc": 478798,
-          "physical_lines": 540376,
+          "files": 1893,
+          "sloc": 478317,
+          "physical_lines": 539879,
           "over_450_sloc": 140,
-          "ordered_count_list_sha256": "fec87928ba33bff71ec647b22eaedec9698c31c2cf89b969557c05165ece31c0"
+          "ordered_count_list_sha256": "dd0f6353bb693e1cc737b35a9277132c9639d15c7daf25250b748f3ea70d3a7e"
         },
         "test": {
           "files": 1432,
@@ -157,246 +75,370 @@
           "ordered_count_list_sha256": "7fe4c0b326ee7ad1479412b7fa1f0c765f45228dc5382960b2ac39378e6dcf5c"
         }
       },
-      "target": {
-        "production_sloc_at_most": 357265,
-        "test_sloc_at_most": 201320,
-        "test_files_at_most": 180
+      "main_net_delta_this_batch": -481,
+      "threshold_main_sloc": 357265,
+      "threshold_test_sloc": 201320,
+      "max_test_files": 180,
+      "M04_M05_M08_pass": false
+    },
+    "unchanged_balance": "Kept incompatible Kirenos tables separate: DBList designates 10-level character-progression source; independent season payout amounts are not established by those rows. No changes to class/skill/reward values.",
+    "M17_read_only_audit": {
+      "scope": "Two processes, same 4653 real read-only XML files. Audit diagnostics are not durable W07 outcomes. No original XML changes.",
+      "prior_durable_W07_failing": {
+        "physically_verified": 4125,
+        "kept_plain_xml": 6,
+        "strict_rejects": 522
       },
-      "pass": false
-    },
-    "atomic_audit_report": {
-      "forced_partial_write": "Forced exception after first physical character, not an actually full disk. Old left truncated final file, new leaves neither final nor tmp in all 3 pairs. Existing destination including publication race stays intact.",
-      "real_controller": "kritika_ctl.py build-turbo --xml-source <258 real XMLs> --audit-only --jobs 2 --output <new path>",
-      "normal": "234 verified + 1 plain + 22 need contract + 1 not compiled, correct exit 1. Six real 134466-byte reports plus final user controller physical SHA identical.",
-      "physical_sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210",
-      "W07": "Earlier durable full corpus 4125/6/522, not upgraded by read-only work."
-    },
-    "full_read_only_audit": {
-      "files": 4653,
-      "totals": {
+      "M17_pass": false,
+      "decision": {
+        "scope": "Normal read-only full-corpus audit CLI, not durable compilation or NTFS loading; 2 workers; six observations in balanced order. Live development can overlap and this is not a CPU-isolated claim. Conservative selection from direct CP029 comparison, no claim about historical unbounded throughput.",
+        "gates": "All results and statuses equal, <=4 in-flight, >=10% lower same-host wall median and wins in at least two pairs. Memory is separately measured, not forced green.",
+        "selected": true,
+        "medians": {
+          "stock": {
+            "elapsed_s": 214.922,
+            "peak_process_group_rss_B": 878907392,
+            "peak_parent_rss_B": 31387648
+          },
+          "candidate": {
+            "elapsed_s": 187.273,
+            "peak_process_group_rss_B": 925052928,
+            "peak_parent_rss_B": 31330304
+          }
+        },
+        "raw_seconds_pairs": [
+          {
+            "stock": 220.801,
+            "candidate": 191.991
+          },
+          {
+            "stock": 214.922,
+            "candidate": 187.273
+          },
+          {
+            "stock": 214.604,
+            "candidate": 186.297
+          }
+        ],
+        "wins": 3,
+        "median_elapsed_reduction_pct": 12.8647,
+        "canonical_report_sha256": "0ad314c5eb60ec69a741ed7792006f1f10ad367cf0e46284c4bdd43f1ea91d10",
+        "source_or_durable_W07_changed": false,
+        "M17_pass": false,
+        "final_source_sha256": "5cf140f84eba2065a271574341c10220730bbcf95d07027c97eeefd4fe96732b",
+        "final_regression_sha256": "23ba50cd3659a48489fdd507cacfc22a974456fe87b5d26e31d8f5354539764a",
+        "normal_production_controller": {
+          "actual_rc": 1,
+          "files": 258,
+          "totals": {
+            "verified": 234,
+            "plain_xml": 1,
+            "not_compiled": 1,
+            "needs_source_contract": 22
+          },
+          "physical_report_sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210",
+          "registered_order_and_empty_root_and_outputs_and_pending_cap_rc": 0
+        }
+      },
+      "each_physical_audit_rc": 1,
+      "raw_totals": {
         "verified": 4124,
         "needs_source_contract": 491,
         "plain_xml": 6,
         "not_compiled": 32
-      },
-      "each_rc": 1,
-      "six_canonical_reports_sha256": "0ad314c5eb60ec69a741ed7792006f1f10ad367cf0e46284c4bdd43f1ea91d10",
-      "medians": {
-        "stock": {
-          "elapsed_s": 188.678,
-          "peak_process_group_rss_B": 899608576,
-          "peak_parent_rss_B": 34725888
-        },
-        "candidate": {
-          "elapsed_s": 216.388,
-          "peak_process_group_rss_B": 907665408,
-          "peak_parent_rss_B": 31236096
-        }
-      },
-      "scope": "CP027 stock vs CP028 bounded queue, not this checkpoint final writer. Six full normal runs, sampled OS RSS every ~250ms. Development processes overlapped some legs, not CPU-isolated. Parent memory savings do not establish group RSS or throughput win. Raw report classifications are audit diagnostics, not durable W07."
+      }
     },
-    "M20_candidate": {
-      "Edge": "159.0.4402.78",
-      "24_component_replays_pixel_equal": true,
-      "three_real_20s_pairs": [
+    "M21_owned_native_absolute_contract": {
+      "status": "Measured on requested Windows 11 machine for feature sources, not a performance speedup or physical loudspeaker test.",
+      "feature_ref": "61479bd7a5521c9e3f21975199ff9d3c1b8a5d61",
+      "unchanged_native_inputs_verified_to_worktree": 77,
+      "native_build_steps_passed": 9,
+      "two_independent_hosts_three_times_each": {
+        "cpp_process": 3,
+        "python_ctypes": 3,
+        "frames": 72,
+        "microsteps": 288,
+        "active_cpp_allocations": 0,
+        "positive_control": 1,
+        "equal_public_views": 72,
+        "world_object_alloc_imports": [
+          "U operator new(unsigned long long)"
+        ]
+      },
+      "three_paired_original_and_feature_owned_nonmusical_audio": {
+        "format": [
+          16,
+          48000,
+          48000,
+          2
+        ],
+        "six_wav_byte_identity_sha256": "6946d6969b9497d9c4982e4eb5432992fef53d444abf58927d8e2dd6886a98d8",
+        "distinct_channels": 16,
+        "max_channel_basis_error": 2.1051441279063e-07
+      },
+      "main_build_boundary": "Untouched frozen main original world/camera did not compile under same MinGW because sweep.hpp redeclares armA, armB, hasSpin. No invented before physics time or comparison. Main acoustics compiled and ran three times.",
+      "feature_registered_M21_numeric_contract": true
+    },
+    "M19_owned_native_absolute_contract": {
+      "source_ref": "61479bd7a5521c9e3f21975199ff9d3c1b8a5d61",
+      "each_run": [
         {
-          "round": 1,
-          "version": "baseline",
-          "seconds": 20,
-          "samples": 91,
-          "p95_ms": 0.11500000208616257,
-          "Edge": "159.0.4402.78",
-          "screenshot_sha256": "69f0d9614a158fd255151d9b46386f4e3bfae3955185798ba4346c4a87e07e0e",
-          "report_sha256": "4a7a1bf1fe090c693a43b8d74d7b4c957667eaddc95998530cd964bed0be2b5a",
-          "time": "2026-12-31T19:16:40.978608+00:00"
+          "frames": 288,
+          "labels_per_frame": 64,
+          "room_frames": [
+            144,
+            144
+          ],
+          "spikes_ge_15000ns": 3,
+          "collision_pairs": 0,
+          "outside_labels": 0,
+          "median_ns": 3400.0,
+          "p95_ns": 5600,
+          "max_ns": 40600,
+          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
         },
         {
-          "round": 1,
-          "version": "feature",
-          "seconds": 20,
-          "samples": 91,
-          "p95_ms": 0.10999999940395355,
-          "Edge": "159.0.4402.78",
-          "screenshot_sha256": "019f57a70f30533a31de54f2b382a48ec584c60894ec7209361fffac4fdfcb6c",
-          "report_sha256": "cd573c5a1704689c2aaa10cd528cff2f30eeb788085325cd5e0c73e79899c453",
-          "time": "2026-12-31T19:17:08.468710+00:00"
+          "frames": 288,
+          "labels_per_frame": 64,
+          "room_frames": [
+            144,
+            144
+          ],
+          "spikes_ge_15000ns": 1,
+          "collision_pairs": 0,
+          "outside_labels": 0,
+          "median_ns": 3400.0,
+          "p95_ns": 5100,
+          "max_ns": 18100,
+          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
         },
         {
-          "round": 2,
-          "version": "feature",
-          "seconds": 20,
-          "samples": 90,
-          "p95_ms": 0.125,
-          "Edge": "159.0.4402.78",
-          "screenshot_sha256": "810e4e9cdf9fd3c069166a85681ae3947444338408ac67bd9c9f1e129762e482",
-          "report_sha256": "64af6fe935731eaf625049f67625f91be2d46208286b0bdf4a358e624af7effd",
-          "time": "2026-12-31T19:17:36.047685+00:00"
-        },
-        {
-          "round": 2,
-          "version": "baseline",
-          "seconds": 20,
-          "samples": 90,
-          "p95_ms": 0.10000000149011612,
-          "Edge": "159.0.4402.78",
-          "screenshot_sha256": "18a9f946c2c26ff37ae362f08d6877ffa5e595236b4b9a25ec4bcb19d4f375ae",
-          "report_sha256": "4d657c1f47029c3cc9618f0fe769a37ef8e7430ede5889bc412cc30a9b80bcf8",
-          "time": "2026-12-31T19:18:03.167651+00:00"
-        },
-        {
-          "round": 3,
-          "version": "baseline",
-          "seconds": 20,
-          "samples": 91,
-          "p95_ms": 0.10999999940395355,
-          "Edge": "159.0.4402.78",
-          "screenshot_sha256": "24655c789dc4cec64eafccfa744e020e13fdf8eb805c309436c388e45357d1db",
-          "report_sha256": "43bb0ce05b2a05b91be98c8ade3b66d9308d9b997ab35ceaf4b3f8850fff97b0",
-          "time": "2026-12-31T19:18:30.703223+00:00"
-        },
-        {
-          "round": 3,
-          "version": "feature",
-          "seconds": 20,
-          "samples": 90,
-          "p95_ms": 0.10500000417232513,
-          "Edge": "159.0.4402.78",
-          "screenshot_sha256": "b93293969429ec778c35bba5e287437a49c19a8ddc308f66910780d0156e8c7c",
-          "report_sha256": "401ded4953991b7911b7acc3f05ff88c18b627617b8d4cfb928f346db29a5c6f",
-          "time": "2026-12-31T19:18:58.413490+00:00"
+          "frames": 288,
+          "labels_per_frame": 64,
+          "room_frames": [
+            144,
+            144
+          ],
+          "spikes_ge_15000ns": 0,
+          "collision_pairs": 0,
+          "outside_labels": 0,
+          "median_ns": 3500.0,
+          "p95_ns": 5400,
+          "max_ns": 12900,
+          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
         }
       ],
-      "median_20s_p95_ms": {
-        "baseline": 0.10999999940395355,
-        "feature": 0.10999999940395355
-      },
-      "decision": {
-        "scope": "Selected only if complete 3 ordinary real pairs, same-work 24 deterministic visual replays, median >=10% lower, better in 2/3 paired legs, and worst candidate sample not worse. Exact unrounded 0.080 target distinct. Minor dev lookup requests occurred on host, not an isolated bench.",
-        "samples_by_side": {
-          "baseline": [
-            0.11500000208616257,
-            0.10000000149011612,
-            0.10999999940395355
-          ],
-          "feature": [
-            0.10999999940395355,
-            0.125,
-            0.10500000417232513
-          ]
+      "threshold_ns": 15000,
+      "M19_pass": false,
+      "scope": "Three registered native two-room launches. Only one 0/288, other two nonzero. Frozen original main did not build the same camera, so no speedup claim. No original 3D game."
+    },
+    "M16_M23_single_role_component": {
+      "scenario": "Isolated first-party ordinary HTTP registration once, then login, select character and normal list-own-raids request over sockets. No access-control changes. Never counted as fifty accounts or all seven domains.",
+      "state_at_checkpoint": "normal selected role, one read-only raid-list request",
+      "finished_arms": 2,
+      "complete": false,
+      "normal_initial_game_account_and_role_counts": [
+        1,
+        1
+      ],
+      "first_party_first_stage_result": [
+        true,
+        "Ep01Stage01"
+      ],
+      "actual_typed_replies": [
+        {
+          "pair": 1,
+          "side": "stock",
+          "bytes": 17,
+          "success_as_encoded": false,
+          "physical_sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
         },
-        "better_pairs": 2,
-        "median_change_pct": 0.0,
-        "worst_by_side": {
-          "baseline": 0.11500000208616257,
-          "feature": 0.125
-        },
-        "all_feature_at_most_target": false,
-        "selected": false
-      },
-      "global_M20_pass": false
+        {
+          "pair": 1,
+          "side": "candidate",
+          "bytes": 17,
+          "success_as_encoded": false,
+          "physical_sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
+        }
+      ],
+      "empty_list_not_populated_raid_admission": "An empty fresh own DB can encode IsSuccess=false. A matching genuine typed response is not proof of a successful populated raid list.",
+      "M16_pass": false,
+      "M23_pass": false
     }
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
   "receipts": {
-    "cp029-commerce-repaired/results.json": {
-      "bytes": 5736,
-      "sha256": "798b3df99d3b952d957175d01dbce2c3257d13c34968c0a23d3a3e2bc038558d"
+    "cp030-owned-rank/conservative.json": {
+      "bytes": 3904,
+      "sha256": "a5f45ab096042f1540806dd0796fe4269f0c48d64d6fd12bac9f63e14280bd43"
     },
-    "cp029-commerce-repaired/run.py": {
-      "bytes": 2690,
-      "sha256": "8abc94b42f3b3950de1f4148ebc030ddb3c882b87f42e2e91eeb5f21269a294f"
+    "cp030-owned-rank/scan.py": {
+      "bytes": 3000,
+      "sha256": "0975e5688a714fb865ba1ceaaed96b6b1b6e8a4ced29062ca8ec9e51c0af4337"
     },
-    "cp029-commerce-repaired/genuine-inputs.json": {
-      "bytes": 440,
-      "sha256": "63910e6975b3b5afabe51feefdc5fceb5a646ce7d79feb514c7c092f31fbc579"
+    "cp030-owned-rank/Layout.java": {
+      "bytes": 1283,
+      "sha256": "d89000d2942c48000c56dd2339aac47257644347d06443b257055f4d0691f7ec"
     },
-    "cp029-commerce-repaired/genuine-item-ids.txt": {
-      "bytes": 8713,
-      "sha256": "8fab2ea28913d4ced5dceccf121297b176a3d414df97f14a4af82d605736511c"
+    "cp030-owned-rank/layout.txt": {
+      "bytes": 3724,
+      "sha256": "30103cd319c07245835bba22c0464d5c72a68e4010ed67a27ae228def94d3442"
     },
-    "cp029-commerce-repaired/CalendarProof.java": {
-      "bytes": 1682,
-      "sha256": "4dd265742de19d0492653a7bc9170ef2f9820fcc34ca6f22a7f2f2d6c26969ed"
+    "cp030-owned-rank/removed-final.json": {
+      "bytes": 4054,
+      "sha256": "ee0491be2d6bd0999158ceeed0e2bd0012507b7e0e46b00d09f2bd1fab2c9cc0"
     },
-    "cp029-commerce-repaired/GrantProof.java": {
-      "bytes": 4248,
-      "sha256": "ae02f0764518c2958822e48b749a670a331fb271b1ddf6380103a0afb5c1503f"
+    "cp030-owned-rank/codec-extraction.json": {
+      "bytes": 1798,
+      "sha256": "7db7d1acddb5d12974070e830b4b3e91d9601b35fc0f5c78df525884c8a0afbe"
     },
-    "cp029-commerce-repaired/OrdinaryFlows.java": {
-      "bytes": 1087,
-      "sha256": "34087d62964e106137760bc3c4cae77a6230d7d19aa1c166dea9c9abe6f5d55f"
+    "cp030-owned-rank/public-api/comparison.json": {
+      "bytes": 1296,
+      "sha256": "217365dccc162ca4af29bd7c0f27ea39d1107738c344279c4611a7c657f15b43"
     },
-    "cp029-commerce-repaired/registered-attendance.json": {
-      "bytes": 378,
-      "sha256": "5fa2ce9aa781695471b4249a74d8520b2f34e748aae47477f8f1aa9e716b18ae"
+    "cp030-owned-rank/public-api/strict-affected.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp029-commerce-repaired/full-after-repair/results.json": {
-      "bytes": 1089,
-      "sha256": "5ab66f219d804fc8ae923e2b679368d3ae600ca53b5d59f67f26a7d452a50631"
+    "cp030-owned-rank/normal-operations/pairs.json": {
+      "bytes": 10451,
+      "sha256": "8c00af77b3e37d84a6c119f2df1cd84d0cb1f5a843e58ee5b9851df71264dbdd"
     },
-    "cp029-commerce-repaired/full-after-repair/run.py": {
-      "bytes": 1257,
-      "sha256": "acbb0a559aa5fedc91834a0a7409c692811b8b799a9f5c3146890eef3b461142"
+    "cp030-owned-rank/normal-operations/selection.json": {
+      "bytes": 712,
+      "sha256": "cad7a8b856759bfa4abee59c5b1152faa3e836423374bfdccd27bd9d126922ac"
     },
-    "cp029-stock-commerce/results.json": {
-      "bytes": 5554,
-      "sha256": "64df7a6a3e018df952a178b12406ddd9ed5a6747a3a33d9b582e19e3169a8cdc"
+    "cp030-owned-rank/normal-operations/run.py": {
+      "bytes": 3594,
+      "sha256": "4e4d6ff99e13454e7e11cfc26696163f37fb4d812dd11cd778a11f3a30b63849"
     },
-    "cp029-audit-publish/result.json": {
-      "bytes": 2420,
-      "sha256": "8a3b6835e3c64fcecd2fcf3d5551c9df344a180859535747e2e5dd316b4380c0"
+    "cp030-owned-rank/normal-operations/RaidOrdinary.java": {
+      "bytes": 952,
+      "sha256": "92f62943c945e5c034595f8fa2b223385980c6a7d45cb79e99a254df79913a42"
     },
-    "cp029-audit-publish/normal-user-final.json": {
+    "cp030-ship-live-codec/build.log": {
+      "bytes": 113,
+      "sha256": "5cdfa7783ad055617031f3865d85e528f02f5142f07595be0ab9d5baf2ee420d"
+    },
+    "cp030-owned-sloc/run.py": {
+      "bytes": 1480,
+      "sha256": "39135a5138f51b0c7e5c5b3856934c7622051b7c944cab1f28d8c7c04ec1b73c"
+    },
+    "cp030-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "0440041c26f392878c784a60471e8d6bafd84c7cd25e56d5d27ab9db0297b50e"
+    },
+    "cp029-owned-sloc/after-immutable.json": {
+      "bytes": 767,
+      "sha256": "58687f2f7bb90368f481b72346b3a5c1c584e742ee06df63f5995e462b90c0c3"
+    },
+    "cp030-kirenos-contracts/discovery.json": {
+      "bytes": 4565,
+      "sha256": "a7c1d68927c3cac29c4f1ca31fbfdc2097b9b6c3bd0a18461b710e62fde30553"
+    },
+    "cp030-audit-throughput/decide.py": {
+      "bytes": 4165,
+      "sha256": "d53147295658a238c005575a37b19f5314268e689a43c9170fb30a0dd81010e3"
+    },
+    "cp030-audit-throughput/full/full.py": {
+      "bytes": 3201,
+      "sha256": "5fdb48ddd7b06747787c593cfcfb6511e917d8c1805b89f32aed017d83727382"
+    },
+    "cp030-audit-throughput/full/full.json": {
+      "bytes": 3896,
+      "sha256": "9af1d0aacfcd891ab053f298ce315f812f540041140aca78f4ede17cfb1cd8b4"
+    },
+    "cp030-audit-throughput/full/stock-registered.log": {
+      "bytes": 161,
+      "sha256": "c9d989d081e98ce7a15a96c27e442533736639cd82605dc09c2480b3a4e6486f"
+    },
+    "cp030-audit-throughput/full/candidate-registered.log": {
+      "bytes": 161,
+      "sha256": "c9d989d081e98ce7a15a96c27e442533736639cd82605dc09c2480b3a4e6486f"
+    },
+    "cp030-audit-throughput/registered-final.log": {
+      "bytes": 161,
+      "sha256": "c9d989d081e98ce7a15a96c27e442533736639cd82605dc09c2480b3a4e6486f"
+    },
+    "cp030-audit-throughput/normal-user-final.json": {
       "bytes": 134466,
       "sha256": "ef4805060207db90f749bea9eff8e481423dde516d0b501ef2690f7e7f27d210"
     },
-    "cp029-audit-publish/normal-user-run.log": {
-      "bytes": 358,
-      "sha256": "3c12def77f01a07cc7d3b9e13d5342e0f023a49fd276edd371c9f18fc0e1c7ce"
+    "cp030-audit-throughput/normal-user-final.log": {
+      "bytes": 260,
+      "sha256": "f730c4d190c2db1c607317dbfcbb65382bcfaea24fe1f96571bd9ecc4c0e9040"
     },
-    "cp029-audit-publish/run.py": {
-      "bytes": 1891,
-      "sha256": "85e32c4e07124ccda178a3ba626047c9837551149fdb2a21fb0ce079c5faf2f5"
+    "cp030-audit-throughput/decision.json": {
+      "bytes": 1845,
+      "sha256": "4ca998eb7df9e44009f1f9ea9863a36687246fb98f0f1adca6802ddeb449db3e"
     },
-    "cp029-ship-reward-corrected/build.log": {
-      "bytes": 119,
-      "sha256": "93aca97fee0705a5453d8cd4143d1ff39080e09865ea2b93ddb5390a0ffd3872"
+    "cp031-native-extra/export.py": {
+      "bytes": 1948,
+      "sha256": "2da09736dcc45a590d33097c062af530841aa812054bc10d43f26a5262b3852c"
     },
-    "cp029-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "3ed46bcee6c9d394f178a2206131495c02ae0b4388a7364eeb7faf295d7febbe"
+    "cp031-native-extra/inputs.json": {
+      "bytes": 18172,
+      "sha256": "9dc4d75b31e91df74afb5d2ee0eac0a75dbb755be532fddb6b8210584d810837"
     },
-    "cp029-g54-format/pixel/proof.json": {
-      "bytes": 14933,
-      "sha256": "a7ea80e86b0ff60be6853d1a00770aacfbccd47800838071c498ac9f914e4c0e"
+    "cp031-native-extra/run.py": {
+      "bytes": 4703,
+      "sha256": "ac3eb18a31f11dc8db8b79bd84ea45a28c10c2d0bd5bfa2a1c3d8560b847f3b5"
     },
-    "cp029-g54-format/pixel/run.py": {
-      "bytes": 2046,
-      "sha256": "012416a38e8c63c98a8337195c13f72316f5c8ac26e217bc19605c099ed4fdf8"
+    "cp031-native-extra/native-pairs.json": {
+      "bytes": 8640,
+      "sha256": "1736be165cd6a3c8bcc577ceb9bd4abb5e5aa6a6fe3489bf45872ac657158d62"
     },
-    "cp029-g54-format/candidate.js": {
-      "bytes": 13784,
-      "sha256": "2938a205da0c259fd574d4b2b1680c71a48a75fcb40cccc24c3f215f0d44191d"
+    "cp031-native-extra/ctypes-verification.json": {
+      "bytes": 5765,
+      "sha256": "83729db076302c4d755942c61e098064e981376218088eab0a12de7ae163c766"
     },
-    "cp029-g54-format/measure.py": {
-      "bytes": 5135,
-      "sha256": "05f77d71cad96c380f79a2021e75d7a6e48cc5aa32060df1176496885afcd092"
+    "cp031-native-extra/feature-build/native-build.json": {
+      "bytes": 2012,
+      "sha256": "636f3cf30a1585c96781ce10c820f0fc4ef8cbf290a5c50354e2de0db9f62711"
     },
-    "cp028-audit-queue/full/full.json": {
-      "bytes": 3855,
-      "sha256": "76a5f731323ef5f6e83c75af8f7fda7f51ae67fbf6ccc85e2690077359510f31"
+    "cp031-native-extra/frozen-main-build/native-build.json": {
+      "bytes": 6841,
+      "sha256": "76c31754e252d4e51fadc50d978cd4c84c7307c9e06ac8c8d35dc0630355afcd"
     },
-    "cp028-audit-queue/full/full.py": {
-      "bytes": 2577,
-      "sha256": "6560055d7356042c28179492e4835df4c8f3c4ca78ee15e11fec468e94bbd6c9"
+    "cp031-native-extra/frozen-main-build/world-object.log": {
+      "bytes": 1597,
+      "sha256": "b8df84323974d3518224a659f8f66b3cba864192ca5dff5949043e4c92d832e1"
     },
-    "cp029-g54-format/edge-run.json": {
-      "bytes": 5121,
-      "sha256": "4ef377b9c92c969adaad4007301976f2d8fe653c62ca2820da6be153b85e6f11"
+    "cp031-native-extra/frozen-main-build/camera.log": {
+      "bytes": 1539,
+      "sha256": "7de65ad15fac89d3fd71fe17dfee186d8c930b2227f5c9d08b0cc76b96b6e1b0"
     },
-    "cp029-g54-format/decision.json": {
-      "bytes": 736,
-      "sha256": "25f949755d4d7957c73e1aa86b81405608f81ff15b92c42764be5aadb8f977c8"
+    "cp031-native-extra/1-feature-gallery.log": {
+      "bytes": 735993,
+      "sha256": "ed5510c83839a364a9b03de55ef7f0a348c3e34e17ebd58edb89064fa5889d53"
+    },
+    "cp031-native-extra/2-feature-gallery.log": {
+      "bytes": 735993,
+      "sha256": "ff1be265ca902d98615479f40ad1e9fc9817c08b930cb9fa140bb7851dad7415"
+    },
+    "cp031-native-extra/3-feature-gallery.log": {
+      "bytes": 735993,
+      "sha256": "345dafe2d6ff6a41a1db027df3eeb1a430be572257a3eb9dc1c2d5897344e46e"
+    },
+    "cp031-native-extra/feature-world-ctypes-1.log": {
+      "bytes": 682,
+      "sha256": "766a8d65d1ed01c2cdb4dab228326e18ab5e1a5f8fd2f4d02f957b8b9bcab18e"
+    },
+    "cp031-native-extra/feature-world-ctypes-2.log": {
+      "bytes": 682,
+      "sha256": "766a8d65d1ed01c2cdb4dab228326e18ab5e1a5f8fd2f4d02f957b8b9bcab18e"
+    },
+    "cp031-native-extra/feature-world-ctypes-3.log": {
+      "bytes": 682,
+      "sha256": "766a8d65d1ed01c2cdb4dab228326e18ab5e1a5f8fd2f4d02f957b8b9bcab18e"
+    },
+    "cp030-owned-raid-tcp/frozen-at-CP030.json": {
+      "bytes": 1409,
+      "sha256": "48996e789c5132457bf5c9bd9e465a1dded1515a5793022c9c7d6dfe94b7ee19"
+    },
+    "cp030-owned-raid-tcp/run.py": {
+      "bytes": 5044,
+      "sha256": "abaadd72cfd13b2163408735d29f4e38b1d556f85abc5702b9845bdd20d4e495"
     }
   }
 }
