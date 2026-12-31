@@ -7,9 +7,14 @@ package org.jfzr.feature;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.TimeZone;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 
 public final class CashStorageStacksMergeRegression {
   private static final int TAB_BAG = 1;
@@ -23,8 +28,9 @@ public final class CashStorageStacksMergeRegression {
     Path root = Files.createDirectories(Path.of(args[0]));
     verifyModernSchemaCases(root.resolve("modern.sqlite"));
     verifyLegacySchemaWithoutExpireTime(root.resolve("legacy.sqlite"));
+    verifyExpiredEventStorageCleanupUnderUtc(root.resolve("event_expiry_utc.sqlite"));
     System.out.println(
-        "PASS CashStorageStacksMergeRegression (timed/option/zero-count exclusion, full-bag, legacy DB, DML rollback)");
+        "PASS CashStorageStacksMergeRegression (timed/option/zero-count exclusion, full-bag, legacy DB, DML rollback, UTC event expiry)");
   }
 
   private static void verifyModernSchemaCases(Path dbPath) throws Exception {
@@ -220,6 +226,62 @@ public final class CashStorageStacksMergeRegression {
           "legacy DB must merge into existing permanent stack: " + rows);
       require("CLAIMED".equals(storageStatus(db, 9101L)), "legacy DB claim must mark CLAIMED");
     }
+  }
+
+  private static void verifyExpiredEventStorageCleanupUnderUtc(Path dbPath) throws Exception {
+    TimeZone originalZone = TimeZone.getDefault();
+    try {
+      TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+      Instant nowInstant = Instant.parse("2026-06-01T00:00:00Z");
+      long nowMillis = nowInstant.toEpochMilli();
+      LocalDateTime shanghaiNow = LocalDateTime.ofInstant(nowInstant, DailyGrants.ZONE);
+      DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+      String expiredInShanghaiOnly = shanghaiNow.minusHours(6).format(fmt);
+      String unexpiredInShanghai = shanghaiNow.plusHours(2).format(fmt);
+      int characterId = 301;
+      try (var db = new Database(dbPath.toString())) {
+        try (var conn = db.open(); var sql = conn.createStatement()) {
+          sql.execute("PRAGMA journal_mode=WAL");
+          sql.execute("""
+              CREATE TABLE character_cash_storage(
+                id INTEGER PRIMARY KEY,character_id INT,item_row_id INT,item_id TEXT,
+                product_id TEXT,status TEXT,purchased_at TEXT,expire_at TEXT,
+                claimed_at TEXT,tab TEXT,slot_index INT,stack_count INT)
+              """);
+          sql.execute(
+              "INSERT INTO character_cash_storage VALUES"
+                  + "(9201,301,1,'EventBox','EV1','STORED','','"
+                  + expiredInShanghaiOnly
+                  + "',NULL,'EVENT',0,1),"
+                  + "(9202,301,1,'EventBox','EV2','STORED','','"
+                  + unexpiredInShanghai
+                  + "',NULL,'EVENT',1,1)");
+        }
+        int deleted = CashStorageStacks.deleteExpiredEventProducts(
+            new P12WaveStateDao(db), characterId, nowMillis);
+        require(deleted == 1, "expected 1 expired event row deleted under UTC, got " + deleted);
+        List<Long> remaining = listStorageIds(db, characterId);
+        require(remaining.equals(List.of(9202L)),
+            "expected only unexpired control row 9202 to remain, got " + remaining);
+      }
+    } finally {
+      TimeZone.setDefault(originalZone);
+    }
+  }
+
+  private static List<Long> listStorageIds(Database db, int characterId) throws SQLException {
+    List<Long> ids = new ArrayList<>();
+    try (var conn = db.open();
+        var query = conn.prepareStatement(
+            "SELECT id FROM character_cash_storage WHERE character_id=? ORDER BY id")) {
+      query.setInt(1, characterId);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          ids.add(rows.getLong(1));
+        }
+      }
+    }
+    return ids;
   }
 
   private static void seedBaseSchema(Database db, boolean withExpireTime) throws SQLException {
