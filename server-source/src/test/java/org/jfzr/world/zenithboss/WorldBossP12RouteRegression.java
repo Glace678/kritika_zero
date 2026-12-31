@@ -118,6 +118,8 @@ public final class WorldBossP12RouteRegression {
       verifySettlementAndClaimScenario(context, db, inst.instanceId(), sA, sB, sD);
       verifyConvergedRoutesAndGuildTieBreakWithoutGameGuild();
       verifyScaledDamageAndEnsureWindowAt();
+      verifyLargeGuildPoolBoundedQueries();
+      verifyGuildTieBreakAndPostBattleGuildMemberMutation();
     } finally {
       chA.finishAndReleaseAll();
       chB.finishAndReleaseAll();
@@ -432,6 +434,206 @@ public final class WorldBossP12RouteRegression {
     } finally {
       deleteTree(tmpDir);
     }
+  }
+
+  private static void verifyLargeGuildPoolBoundedQueries() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-large-guild-pool-");
+    try (Database db = new Database(
+        tmpDir.resolve("large_guilds.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      WorldBossService.ensureSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Instant t0 = Instant.parse("2026-12-27T12:00:00Z");
+      int totalGuilds = 550;
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_guild("
+            + "id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL DEFAULT '', level INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT INTO wb_instances(instance_id,boss_index,boss_level,stage_id,npc_id,"
+            + "max_hp,current_hp,status,window_start,window_end,finish_character_id,"
+            + "finish_player_name,finish_guild_id,finish_class_type,killed_at) VALUES("
+            + "1,0,1,'WB_S','WB_N',999999999,500000000,'ACTIVE'," + t0.getEpochSecond() + ","
+            + t0.plusSeconds(600).getEpochSecond() + ",0,'',0,0,0)");
+        conn.setAutoCommit(false);
+        try (var psGuild = conn.prepareStatement("INSERT INTO game_guild(id,guild_id,level) VALUES(?,?,?)");
+            var psLog = conn.prepareStatement(
+                "INSERT INTO wb_damage_log(instance_id,character_id,player_name,guild_id,"
+                    + "class_type,total_damage,hit_count,updated_at) VALUES(1,?,?,?,1,?,1,?)")) {
+          for (int g = 1; g <= totalGuilds; g++) {
+            long dmg = (long) (totalGuilds - g + 1) * 100L;
+            psGuild.setLong(1, g);
+            psGuild.setString(2, "Guild_" + g);
+            psGuild.setInt(3, (g % 20) + 1);
+            psGuild.addBatch();
+            psLog.setLong(1, 10_000L + g);
+            psLog.setString(2, "Hero_" + g);
+            psLog.setLong(3, g);
+            psLog.setLong(4, dmg);
+            psLog.setLong(5, t0.getEpochSecond() + g);
+            psLog.addBatch();
+          }
+          psGuild.executeBatch();
+          psLog.executeBatch();
+        }
+        conn.commit();
+        conn.setAutoCommit(true);
+      }
+
+      Instant qTime = t0.plusSeconds(30);
+      byte[] guildPageWire = encodeConverged(dao, 10_001, WorldBossQueries.OP_WB_GUILD_RANK,
+          new PacketWriter().u32(1).u32(10).toByteArray(), null, qTime);
+      var guildPage = decodeGuildPage(guildPageWire);
+      check(guildPage.result() == 0L && guildPage.pageIndex() == 1L
+          && guildPage.pageCount() == 55L && guildPage.totalCount() == totalGuilds
+          && guildPage.rows().size() == 10,
+          "550-guild 0x0806 page=1 pageSize=10 must return exactly 10 rows");
+      check(guildPage.rows().get(0).rank() == 1L && guildPage.rows().get(0).guildId() == 1L
+          && "Guild_1".equals(guildPage.rows().get(0).name()) && guildPage.rows().get(0).level() == 2L,
+          "550-guild 0x0806 row 0 enriched with real name & level");
+
+      byte[] contribWire = encodeConverged(dao, 10_001, WorldBossQueries.OP_WB_CONTRIB,
+          new PacketWriter().u32(2).toByteArray(), null, qTime);
+      var contrib = decodeContrib(contribWire);
+      check(contrib.type() == 2L && contrib.players().isEmpty() && contrib.guilds().size() == 100,
+          "550-guild 0x8C25 type=2 must cap guild list at 100");
+      check("Guild_1".equals(contrib.guilds().get(0).name())
+          && "Guild_100".equals(contrib.guilds().get(99).name()),
+          "550-guild 0x8C25 enriched with real guild names");
+
+      int targetGuild = 321;
+      long expectedDmg = (long) (totalGuilds - targetGuild + 1) * 100L;
+      byte[] resWire = encodeConverged(dao, 10_000 + targetGuild, WorldBossQueries.OP_WB_RESULT,
+          new byte[0], null, qTime);
+      var resDec = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(WorldBossQueries.OP_WB_RESULT), resWire);
+      check(Long.valueOf(targetGuild).equals(resDec.get("Rank_14"))
+          && Long.valueOf(totalGuilds).equals(resDec.get("TotalRank_15"))
+          && Long.valueOf(expectedDmg).equals(resDec.get("Contribute_16")),
+          "550-guild 0xB010 must return exact guild rank 321/550 and damage " + expectedDmg);
+      System.out.println("Case 6 (550-guild bounded 0x0806/0x8C25 & single-SQL 0xB010): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyGuildTieBreakAndPostBattleGuildMemberMutation() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-tiebreak-guild-mutation-");
+    try (Database db = new Database(
+        tmpDir.resolve("tiebreak_mutation.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      seedInventoryCatalog(db);
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 60)");
+        st.execute("INSERT OR REPLACE INTO game_character VALUES(1001,1,'MemberA1',60),(1002,2,'MemberA2',60),(2001,3,'MemberB1',60)");
+        st.execute("INSERT OR REPLACE INTO ItemInfo VALUES"
+            + "(7102, 'Item_Guild1', 'CONSUME_TAB', 99, 0, 'HIGH', 0),"
+            + "(7103, 'Item_Guild2', 'CONSUME_TAB', 99, 0, 'HIGH', 0)");
+        st.execute("CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL)");
+        st.execute("INSERT OR REPLACE INTO game_guild VALUES(100,'GuildA',5),(200,'GuildB',8)");
+        st.execute("INSERT OR REPLACE INTO guild_member VALUES(1001,100),(1002,100),(2001,200)");
+      }
+      WorldBossCatalog catalog = guildTieBreakCatalog();
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Instant t0 = Instant.parse("2026-12-27T14:00:00Z");
+      var inst = WorldBossService.spawnInstance(
+          db, 0, 1, "WB_S", "WB_N", 1_000L, t0, t0.plusSeconds(600), t0);
+      long id = inst.instanceId();
+      // Guild A (100): 300 at t=10, 200 at t=30 -> total=500, MIN=10, MAX=30
+      WorldBossService.recordDamage(db, id, 1001L, "MemberA1", 100L, 1, 300L, t0.plusSeconds(10));
+      // Guild B (200): 500 at t=20 -> total=500, MIN=20, MAX=20 (beats Guild A on MAX(updated_at) ASC)
+      WorldBossService.recordDamage(db, id, 2001L, "MemberB1", 200L, 2, 500L, t0.plusSeconds(20));
+      var kill = WorldBossService.recordDamage(db, id, 1002L, "MemberA2", 100L, 3, 200L, t0.plusSeconds(30));
+      check(kill.killedNow(), "boss killed by MemberA2");
+
+      // Mutate guild_member after battle: swap MemberA1 and MemberB1 across guilds.
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("UPDATE guild_member SET guild_id=200 WHERE character_id=1001");
+        st.execute("UPDATE guild_member SET guild_id=100 WHERE character_id=2001");
+      }
+
+      Instant qTime = t0.plusSeconds(40);
+      // 1) 0x0806: Guild B (200) is #1, Guild A (100) is #2.
+      var guildPage = decodeGuildPage(encodeConverged(
+          dao, 1001, WorldBossQueries.OP_WB_GUILD_RANK, new PacketWriter().u32(1).toByteArray(), catalog, qTime));
+      check(guildPage.rows().size() == 2
+          && guildPage.rows().get(0).rank() == 1L && guildPage.rows().get(0).guildId() == 200L
+          && "GuildB".equals(guildPage.rows().get(0).name()) && guildPage.rows().get(0).level() == 8L
+          && guildPage.rows().get(1).rank() == 2L && guildPage.rows().get(1).guildId() == 100L
+          && "GuildA".equals(guildPage.rows().get(1).name()) && guildPage.rows().get(1).level() == 5L,
+          "0x0806 ranks GuildB #1 and GuildA #2 regardless of post-battle guild_member swap");
+
+      // 2) 0x8C25 (type=2): Guild B (200) is #1, Guild A (100) is #2.
+      var contrib = decodeContrib(encodeConverged(
+          dao, 1001, WorldBossQueries.OP_WB_CONTRIB, new PacketWriter().u32(2).toByteArray(), catalog, qTime));
+      check(contrib.guilds().size() == 2
+          && contrib.guilds().get(0).guildId() == 200L && "GuildB".equals(contrib.guilds().get(0).name())
+          && contrib.guilds().get(1).guildId() == 100L && "GuildA".equals(contrib.guilds().get(1).name()),
+          "0x8C25 ranks GuildB #1 and GuildA #2 regardless of post-battle guild_member swap");
+
+      // 3) 0xB010: MemberB1 (guild 200 in log) -> Rank_14=1; MemberA1 (guild 100 in log) -> Rank_14=2.
+      var resB = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(WorldBossQueries.OP_WB_RESULT),
+          encodeConverged(dao, 2001, WorldBossQueries.OP_WB_RESULT, new byte[0], catalog, qTime));
+      var resA = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(WorldBossQueries.OP_WB_RESULT),
+          encodeConverged(dao, 1001, WorldBossQueries.OP_WB_RESULT, new byte[0], catalog, qTime));
+      check(Long.valueOf(1L).equals(resB.get("Rank_14")) && Long.valueOf(500L).equals(resB.get("Contribute_16"))
+          && Long.valueOf(2L).equals(resA.get("Rank_14")) && Long.valueOf(500L).equals(resA.get("Contribute_16")),
+          "0xB010 ranks GuildB #1 and GuildA #2 regardless of post-battle guild_member swap");
+
+      // 4) 0x7C2B: MemberB1 receives Item_Guild1 (rank 1); MemberA1 receives Item_Guild2 (rank 2).
+      var claimB = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(WorldBossQueries.OP_WB_DMG_REWARD),
+          encodeConverged(dao, 2001, WorldBossQueries.OP_WB_DMG_REWARD, new byte[0], catalog, qTime));
+      var claimA = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(WorldBossQueries.OP_WB_DMG_REWARD),
+          encodeConverged(dao, 1001, WorldBossQueries.OP_WB_DMG_REWARD, new byte[0], catalog, qTime));
+      check(Long.valueOf(0L).equals(claimB.get("Result")) && Long.valueOf(0L).equals(claimA.get("Result")),
+          "0x7C2B claims succeed for MemberB1 and MemberA1");
+      check(inventoryItemCount(db, 2001L, "Item_Guild1") == 1 && inventoryItemCount(db, 2001L, "Item_Guild2") == 0,
+          "0x7C2B grants rank-1 guild reward (Item_Guild1) to MemberB1");
+      check(inventoryItemCount(db, 1001L, "Item_Guild2") == 1 && inventoryItemCount(db, 1001L, "Item_Guild1") == 0,
+          "0x7C2B grants rank-2 guild reward (Item_Guild2) to MemberA1");
+      System.out.println("Case 7 (tie-break MAX(updated_at) ASC & guild_member mutation invariance across 4 paths): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static WorldBossCatalog guildTieBreakCatalog() {
+    String xml = """
+        <allm><WorldBossInfo>
+          <Enable value='true'/>
+          <Schedules>
+            <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
+            <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
+            <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
+            <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
+              <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
+          </Schedules>
+          <BossList><item><key value='0'/><value>
+            <Name value='s'/><Cautions value='s'/><StageId value='WB_S'/><NpcId value='WB_N'/>
+            <BackImagePath value=''/><BossImagePath value=''/>
+          </value></item></BossList>
+          <HpPerLevel><item><key value='1'/><value value='1000'/></item></HpPerLevel>
+          <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
+          <UpdateInterval value='1'/>
+          <RewardPerLevel><item>
+            <Range value='(1,1)'/><FinishRewardId value='R_Main'/>
+            <DamageRewards><item><key value='0'/><value value='R_Main'/></item></DamageRewards>
+            <GuildRankRewards>
+              <item><key value='1'/><value value='R_G1'/></item>
+              <item><key value='2'/><value value='R_G2'/></item>
+            </GuildRankRewards>
+            <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='R_Main'/></item></PlayerRankRewards>
+            <PlayerRankPercentRewards><item><ConditionRange value='(0,100)'/><RewardId value='R_Main'/></item></PlayerRankPercentRewards>
+          </item></RewardPerLevel>
+          <RewardItems>
+            <item><key value='R_Main'/><value><key value='Item_WB_E2E'/><value value='1'/></value></item>
+            <item><key value='R_G1'/><value><key value='Item_Guild1'/><value value='1'/></value></item>
+            <item><key value='R_G2'/><value><key value='Item_Guild2'/><value value='1'/></value></item>
+          </RewardItems>
+        </WorldBossInfo></allm>
+        """;
+    return WorldBossXml.read(xml.getBytes(StandardCharsets.UTF_8));
   }
 
   private static byte[] encodeConverged(
