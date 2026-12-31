@@ -32,6 +32,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.SoloGuildProgress;
+import org.jfzr.game.GuildSync;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.OpcodeHash;
@@ -983,18 +984,44 @@ public final class GuildExpeditionService {
     if (op == OP_CHANGE_GUILD_ID) {
       String reqGuild = safeArgs.size() >= 2 ? safeArgs.get(0) : "";
       String newName = targetArg(safeArgs);
-      var res = dao.runAtomic(true, conn -> GuildDao.renameGuild(conn, characterId, reqGuild, newName, nowMs));
+      long[] syncedGuildId = {0L};
+      var res = dao.runAtomic(true, conn -> {
+        var renameRes = GuildDao.renameGuild(conn, characterId, reqGuild, newName, nowMs);
+        if (renameRes.result() == 0) {
+          var actor = GuildDao.loadActorGuild(conn, characterId);
+          if (actor != null) {
+            syncedGuildId[0] = actor.oid();
+          }
+        }
+        return renameRes;
+      });
       overrides.put("GuildId", res.guildId());
       overrides.put("BlockExpiration", SoloGuildProgress.toAppleMicros(res.blockExpirationMs()));
       overrides.put("Result", res.result());
+      if (res.result() == 0 && syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
       return;
     }
-    var res = dao.runAtomic(true, conn -> dispatchSkillLifecycle(conn, characterId, op, safeArgs, nowMs));
+    long[] syncedGuildId = {0L};
+    var res = dao.runAtomic(true, conn -> {
+      var lifecycleRes = dispatchSkillLifecycle(conn, characterId, op, safeArgs, nowMs);
+      if (lifecycleRes.result() == 0) {
+        var actor = GuildDao.loadActorGuild(conn, characterId);
+        if (actor != null) {
+          syncedGuildId[0] = actor.oid();
+        }
+      }
+      return lifecycleRes;
+    });
     overrides.put("Result", res.result());
     if (op == OP_EXTEND_GUILD_SKILL_EXPIRATION) {
       overrides.put("GuildId", res.guildId());
       overrides.put("PlayerId", res.playerId().isBlank() ? account : res.playerId());
       overrides.put("ExpirationTime", SoloGuildProgress.toAppleMicros(res.expirationTimeMs()));
+    }
+    if (res.result() == 0 && syncedGuildId[0] > 0L) {
+      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
     }
   }
 
@@ -1562,7 +1589,9 @@ public final class GuildExpeditionService {
       throw new BusinessRejectionException("Invalid treasury deposit");
     }
     long now = System.currentTimeMillis();
-    return dao.runAtomic(true, conn -> depositGuildTreasuryDiaAtomic(conn, guildId, amount, now));
+    long balance = dao.runAtomic(true, conn -> depositGuildTreasuryDiaAtomic(conn, guildId, amount, now));
+    GuildSync.refreshGuild(dao.database(), guildId);
+    return balance;
   }
 
   private static long depositGuildTreasuryDiaAtomic(
@@ -1703,17 +1732,17 @@ public final class GuildExpeditionService {
       return;
     }
     try {
-      dao.runAtomic(true, conn -> {
-        distributeDiaAtomic(conn, actorCharacterId, req);
-        return null;
-      });
+      int syncedGuildId = dao.runAtomic(true, conn -> distributeDiaAtomic(conn, actorCharacterId, req));
       overrides.put("Result", "OK");
+      if (syncedGuildId > 0) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", rejected.getMessage());
     }
   }
 
-  private static void distributeDiaAtomic(
+  private static int distributeDiaAtomic(
       Connection conn, int actorCharacterId, DistributeDiaRequest req) throws SQLException {
     ensureSchema(conn);
     ActorGuild actor = loadAuthorizedActor(conn, actorCharacterId, false);
@@ -1742,6 +1771,7 @@ public final class GuildExpeditionService {
         req.amount(),
         treasuryAfter,
         targetDiaAfter);
+    return actor.guildId();
   }
 
   private static DistributeDiaRequest parseDistributeDiaRequest(byte[] body) {
@@ -1928,11 +1958,13 @@ public final class GuildExpeditionService {
     }
     try {
       long[] updatedGuildId = new long[1];
+      long[] syncedGuildId = {0L};
       Map<Integer, Integer> persisted = dao.runAtomic(true, conn -> {
         ensureSchema(conn);
         ActorGuild actor = loadAuthorizedActor(conn, actorCharacterId, true);
         upsertAuthorityEntries(conn, actor.guildId(), requested, System.currentTimeMillis());
         updatedGuildId[0] = actor.guildId();
+        syncedGuildId[0] = actor.guildId();
         return loadAuthorityMap(conn, actor.guildId());
       });
       if (updatedGuildId[0] > 0L) {
@@ -1941,6 +1973,9 @@ public final class GuildExpeditionService {
       overrides.put("Result", 0);
       overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(persisted));
       overrides.remove("zenith.suppressUnresolvedReply");
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       rejectAuthorityUpdate(overrides, true);
     }
@@ -2125,6 +2160,7 @@ public final class GuildExpeditionService {
       occupySiegeZoneAtomic(conn, guildId, zoneId, isAttackWin, nowSec);
       return null;
     });
+    GuildSync.refreshGuild(dao.database(), guildId);
   }
 
   private static void occupySiegeZoneAtomic(
@@ -2159,6 +2195,7 @@ public final class GuildExpeditionService {
       recordSiegeAttendanceAtomic(conn, guildId, characterId, zoneId, nowSec);
       return null;
     });
+    GuildSync.refreshGuild(dao.database(), guildId);
   }
 
   private static void recordSiegeAttendanceAtomic(
@@ -2186,6 +2223,7 @@ public final class GuildExpeditionService {
       return;
     }
     try {
+      long[] syncedGuildId = {0L};
       String outcome = dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeOfficer(conn, characterId);
         ensureSchema(conn);
@@ -2199,9 +2237,13 @@ public final class GuildExpeditionService {
             throw new BusinessRejectionException("NOT_OCCUPIED");
           }
         }
+        syncedGuildId[0] = ctx.guildId();
         return "OK";
       });
       overrides.put("Result", outcome);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", rejected.getMessage());
     }
@@ -2222,6 +2264,7 @@ public final class GuildExpeditionService {
     long now = System.currentTimeMillis();
     String cycleKey = siegeCycleKey(now);
     try {
+      long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
         int maxZoneId = readGuildRulePositiveInt(
             conn, DEFAULT_MAX_SIEGE_ZONE_ID, Integer.MAX_VALUE, "MaxSiegeZoneId", "SiegeMaxZoneId");
@@ -2243,9 +2286,13 @@ public final class GuildExpeditionService {
           throw new BusinessRejectionException("INSUFFICIENT_POINT");
         }
         upsertGuildSiegeBid(conn, cycleKey, zoneId, ctx.guildId(), bidPoint, now / 1000L);
+        syncedGuildId[0] = ctx.guildId();
         return null;
       });
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", mapBidRejectionResult(rejected.getMessage()));
     }
@@ -2340,6 +2387,7 @@ public final class GuildExpeditionService {
     long nowSec = now / 1000L;
     String cycleKey = siegeCycleKey(now);
     try {
+      long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeMember(conn, characterId);
         ensureSchema(conn);
@@ -2362,9 +2410,13 @@ public final class GuildExpeditionService {
         creditMemberSiegeDonate(conn, ctx.guildId(), characterId, amount, cycleKey);
         GuildRankStore.addMemberWeeklyWarPointAtomic(
             conn, GuildRankStore.currentWeekKey(), ctx.guildId(), characterId, amount, nowSec * 1000L);
+        syncedGuildId[0] = ctx.guildId();
         return null;
       });
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", mapDonateRejectionResult(rejected.getMessage()));
     }
@@ -2478,6 +2530,7 @@ public final class GuildExpeditionService {
     String cycleKey = siegeCycleKey(now);
     String csv = joinInts(skills);
     try {
+      long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeOfficer(conn, characterId);
         ensureSchema(conn);
@@ -2492,9 +2545,13 @@ public final class GuildExpeditionService {
           ps.setLong(4, now / 1000L);
           ps.executeUpdate();
         }
+        syncedGuildId[0] = ctx.guildId();
         return null;
       });
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 2);
     }
@@ -2511,6 +2568,7 @@ public final class GuildExpeditionService {
     long nowSec = now / 1000L;
     String cycleKey = siegeCycleKey(now);
     try {
+      long[] syncedGuildId = {0L};
       dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeMember(conn, characterId);
         ensureSchema(conn);
@@ -2544,9 +2602,13 @@ public final class GuildExpeditionService {
             throw new BusinessRejectionException("NOT_ATTENDED");
           }
         }
+        syncedGuildId[0] = ctx.guildId();
         return null;
       });
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     } catch (BusinessRejectionException rejected) {
       String reason = rejected.getMessage();
       if ("ALREADY_CLAIMED".equals(reason)) {
@@ -3017,7 +3079,10 @@ public final class GuildExpeditionService {
     if (dao == null || guildId <= 0 || characterId <= 0 || damage < 0L) {
       throw new BusinessRejectionException("Invalid guild boss battle result");
     }
-    return dao.runAtomic(true, conn -> settleBossBattleAtomic(conn, guildId, characterId, damage, nowMs));
+    BossBattleOutcome outcome =
+        dao.runAtomic(true, conn -> settleBossBattleAtomic(conn, guildId, characterId, damage, nowMs));
+    GuildSync.refreshAfterBossPointChange(dao.database(), outcome.guildId());
+    return outcome;
   }
 
   public static boolean releaseGuildBossLock(
@@ -3146,6 +3211,7 @@ public final class GuildExpeditionService {
   private static void handleSummonGuildBoss(
       P12WaveStateDao dao, int characterId, byte[] body, long nowMs, Map<String, Object> overrides) {
     int requestedStage = readOptionalU32(body);
+    long[] syncedGuildId = {0L};
     int result = dao.runAtomic(true, conn -> {
       GuildActor actor = loadGuildActor(conn, characterId, "");
       overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
@@ -3175,9 +3241,13 @@ public final class GuildExpeditionService {
         return 4;
       }
       upsertActiveBossSpawn(conn, actor.guildId(), spec, nowMs);
+      syncedGuildId[0] = actor.guildId();
       return 0;
     });
     overrides.put("Result", result);
+    if (result == 0 && syncedGuildId[0] > 0L) {
+      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    }
   }
 
   private static int resolveSummonStage(
@@ -3306,6 +3376,7 @@ public final class GuildExpeditionService {
       Map<String, Object> overrides) {
     String fallbackName = session != null && session.account() != null ? session.account() : "";
     long safeLease = Math.max(1_000L, leaseMs);
+    long[] syncedGuildId = {0L};
     boolean acquired = dao.runAtomic(true, conn -> {
       GuildActor actor = loadGuildActor(conn, characterId, fallbackName);
       overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
@@ -3325,6 +3396,7 @@ public final class GuildExpeditionService {
         ps.setLong(6, nowMs);
         if (ps.executeUpdate() == 1) {
           overrides.put("PlayingPlayerId", actor.playerName());
+          syncedGuildId[0] = actor.guildId();
           return true;
         }
       }
@@ -3332,6 +3404,9 @@ public final class GuildExpeditionService {
     });
     if (acquired) {
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
       return;
     }
     overrides.put("Result", 1);
@@ -3374,6 +3449,7 @@ public final class GuildExpeditionService {
   private static void handleRewardGuildBoss(
       P12WaveStateDao dao, int characterId, byte[] body, long nowMs, Map<String, Object> overrides) {
     int requestedLevel = readOptionalU32(body);
+    long[] syncedGuildId = {0L};
     boolean claimed = dao.runAtomic(true, conn -> {
       GuildActor actor = loadGuildActor(conn, characterId, "");
       overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
@@ -3409,10 +3485,14 @@ public final class GuildExpeditionService {
       }
       PvpMatchStore.creditWalletIfPresent(conn, characterId, spec.rewardGold(), 0L);
       overrides.put("RewardedLevel", (long) nextLevel);
+      syncedGuildId[0] = actor.guildId();
       return true;
     });
     if (claimed) {
       overrides.put("Result", 0);
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
       return;
     }
     overrides.put("Result", 1);

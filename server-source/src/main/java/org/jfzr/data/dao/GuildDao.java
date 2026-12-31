@@ -31,6 +31,9 @@ public final class GuildDao {
   public static final String AUTH_KEY_SIEGE = "SIEGE";
   public static final String AUTH_KEY_DISTRIBUTE_DIA = "DISTRIBUTE_DIA";
   public static final String AUTH_KEY_MEMO = "MEMO";
+  public static final String RULE_SKILL_EXTEND_GOLD_COST = "GuildSkillExtendGoldCost";
+  public static final String RULE_SKILL_RESET_GOLD_COST = "GuildSkillResetGoldCost";
+  public static final String RULE_RENAME_GOLD_COST = "GuildRenameGoldCost";
   private static final int DEFAULT_MAX_GUILD_ID_LENGTH = 12;
   static final String ALIVE_CHARACTER_PREDICATE = "delete_at IS NULL";
   private static final WeakHashMap<Database, Boolean> DELETE_AT_COLUMN_CACHE =
@@ -655,6 +658,10 @@ public final class GuildDao {
     if (guildNameExists(conn, newGuildId)) {
       return new RenameResult(4, actor.id(), existingBlock);
     }
+    long renameCost = renameGoldCost(conn);
+    if (renameCost > 0L && !debitCharacterGold(conn, characterId, renameCost)) {
+      return new RenameResult(6, actor.id(), existingBlock);
+    }
     try (PreparedStatement up = conn.prepareStatement("UPDATE game_guild SET guild_id=? WHERE id=?")) {
       up.setString(1, newGuildId);
       up.setLong(2, actor.oid());
@@ -758,6 +765,72 @@ public final class GuildDao {
   private static long renameCooldownMs(Connection conn) throws SQLException {
     int days = readRuleInt(conn, "GuildRenameCooldownDays", 0);
     return days > 0 ? days * 86_400_000L : DEFAULT_RENAME_COOLDOWN_MS;
+  }
+
+  public static long skillExtendGoldCost(Connection conn) throws SQLException {
+    return readRuleLong(conn, 0L, RULE_SKILL_EXTEND_GOLD_COST, "CostToExtendGuildSkill");
+  }
+
+  public static long skillResetGoldCost(Connection conn) throws SQLException {
+    return readRuleLong(conn, 0L, RULE_SKILL_RESET_GOLD_COST, "CostToResetGuildSkill");
+  }
+
+  public static long renameGoldCost(Connection conn) throws SQLException {
+    return readRuleLong(
+        conn, 0L, RULE_RENAME_GOLD_COST, "CostToChangeGuildId", "CostToRenameGuild");
+  }
+
+  public static boolean debitCharacterGold(Connection conn, long characterId, long cost)
+      throws SQLException {
+    if (cost <= 0L) {
+      return true;
+    }
+    if (characterId <= 0L || !hasTable(conn, "game_character")
+        || !hasColumn(conn, "game_character", "gold")) {
+      return false;
+    }
+    String sql = "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, cost);
+      ps.setLong(2, characterId);
+      ps.setLong(3, cost);
+      return ps.executeUpdate() == 1;
+    }
+  }
+
+  private static boolean hasColumn(Connection conn, String table, String column)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + table + ")");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        if (column.equalsIgnoreCase(rs.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  private static long readRuleLong(Connection conn, long fallback, String... keys)
+      throws SQLException {
+    if (!hasTable(conn, "guild_rule")) {
+      return fallback;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT value FROM guild_rule WHERE key=?")) {
+      for (String key : keys) {
+        ps.setString(1, key);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            try {
+              return Math.max(0L, Long.parseLong(rs.getString(1).trim()));
+            } catch (NumberFormatException ignored) {
+              return fallback;
+            }
+          }
+        }
+      }
+    }
+    return fallback;
   }
 
   private static int readRuleInt(Connection conn, String key, int fallback) throws SQLException {

@@ -11,6 +11,7 @@ import java.util.Map;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.game.GuildSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.GuildCompetitionStore.CompEntry;
 import org.jfzr.pvp.GuildCompetitionStore.CompRound;
@@ -83,6 +84,7 @@ final class GuildCompetitionService {
 
   private static void handleApply(
       P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
+    long[] syncedGuildId = {0L};
     int result = dao.runAtomic(true, conn -> {
       GuildActor actor = GuildCompetitionStore.loadActor(conn, characterId);
       int check = validateOfficerEligibility(conn, actor);
@@ -91,15 +93,20 @@ final class GuildCompetitionService {
       }
       GuildCompetitionStore.applyCompetition(
           conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, actor.guildId());
+      syncedGuildId[0] = actor.guildId();
       return RESULT_OK;
     });
     overrides.put("Result", result);
+    if (result == RESULT_OK && syncedGuildId[0] > 0L) {
+      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    }
   }
 
   private static void handleSetBanSkills(
       P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
     List<String> skills = GuildCompetitionWire.parseBanSkillList(body);
     String json = GuildCompetitionWire.encodeBanSkillsJson(skills);
+    long[] syncedGuildId = {0L};
     int result = dao.runAtomic(true, conn -> {
       GuildActor actor = GuildCompetitionStore.loadActor(conn, characterId);
       int check = validateOfficerEligibility(conn, actor);
@@ -108,14 +115,21 @@ final class GuildCompetitionService {
       }
       boolean updated = GuildCompetitionStore.updateBanSkills(
           conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, actor.guildId(), json);
+      if (updated) {
+        syncedGuildId[0] = actor.guildId();
+      }
       return updated ? RESULT_OK : RESULT_NOT_APPLIED;
     });
     overrides.put("Result", result);
+    if (result == RESULT_OK && syncedGuildId[0] > 0L) {
+      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    }
   }
 
   private static void handleStartStage(
       P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
     StartStageRequest req = GuildCompetitionWire.parseStartStageRequest(body);
+    long[] syncedGuildId = {0L};
     int result = dao.runAtomic(true, conn -> {
       GuildActor actor = GuildCompetitionStore.loadActor(conn, characterId);
       if (actor == null) {
@@ -127,9 +141,15 @@ final class GuildCompetitionService {
       boolean started = GuildCompetitionStore.recordStageAttempt(
           conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, actor.guildId(),
           req.roundNo(), req.stageId());
+      if (started) {
+        syncedGuildId[0] = actor.guildId();
+      }
       return started ? RESULT_OK : RESULT_NOT_APPLIED;
     });
     overrides.put("Result", result);
+    if (result == RESULT_OK && syncedGuildId[0] > 0L) {
+      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    }
   }
 
   private static void handleStageInfo(
