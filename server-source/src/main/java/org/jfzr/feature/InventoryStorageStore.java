@@ -11,11 +11,8 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import org.jfzr.economy.TradeModels;
 
@@ -71,7 +68,7 @@ final class InventoryStorageStore {
   private static StoragePage eventPage(
       FeatureDb owner, long characterId, long first, int limit) {
     try (var connection = owner.db.open()) {
-      Set<String> cols = loadColumns(connection, "character_cash_storage");
+      Set<String> cols = CashStorageStacks.loadColumns(connection, "character_cash_storage");
       String sql = "SELECT id,item_row_id,item_id,status,purchased_at,tab,slot_index,stack_count,"
           + expireColumnExpr(cols) + "," + optionalTextExpr(cols, "product_id")
           + " FROM character_cash_storage WHERE character_id=? AND status='STORED'" + ORDER;
@@ -99,9 +96,9 @@ final class InventoryStorageStore {
       if (StorageTab.stored(storedTab) != StorageTab.EVENT) {
         continue;
       }
-      if (isExpiredEventRow(
+      if (resolveExpiry(
           connection, storedTab, rows.getString(9), rows.getString(5), rows.getString(10),
-          nowMillis, nowTime)) {
+          nowMillis, nowTime).expired()) {
         continue;
       }
       if (total >= first && entries.size() < limit) {
@@ -226,7 +223,7 @@ final class InventoryStorageStore {
 
   private static StorageClaimRow loadStorageClaimRow(
       Connection connection, long characterId, long orderId) throws SQLException {
-    Set<String> cols = loadColumns(connection, "character_cash_storage");
+    Set<String> cols = CashStorageStacks.loadColumns(connection, "character_cash_storage");
     String sql = "SELECT item_row_id,item_id,stack_count,status,tab,"
         + expireColumnExpr(cols) + "," + optionalTextExpr(cols, "purchased_at") + ","
         + optionalTextExpr(cols, "product_id")
@@ -261,7 +258,9 @@ final class InventoryStorageStore {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
     }
-    if (isExpiredEventRowNow(connection, row)) {
+    CashStorageStacks.ExpiryResolution expiry = resolveRowExpiryNow(connection, row);
+    if (expiry.expired()
+        || (expiry.expireTime() != null && !CashStorageStacks.hasInventoryExpireColumn(connection))) {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("NO_ITEM", List.of());
     }
@@ -269,7 +268,8 @@ final class InventoryStorageStore {
       throw new IllegalStateException("Invalid storage quantity");
     }
     var grants = CashStorageStacks.transferStorageStacksWithSerials(
-        owner, connection, characterId, row.itemRowId(), row.itemCode(), row.quantity());
+        owner, connection, characterId, row.itemRowId(), row.itemCode(), row.quantity(),
+        expiry.expireTime());
     if (grants == null) {
       tx.rollback();
       return new FeatureDb.ClaimTransfer("INVENTORY_FULL", List.of());
@@ -296,34 +296,32 @@ final class InventoryStorageStore {
     }
   }
 
-  private static boolean isExpiredEventRowNow(Connection connection, StorageClaimRow row)
-      throws SQLException {
+  private static CashStorageStacks.ExpiryResolution resolveRowExpiryNow(
+      Connection connection, StorageClaimRow row) throws SQLException {
     long nowMillis = System.currentTimeMillis();
     LocalDateTime nowTime =
         LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault());
-    return isExpiredEventRow(
+    return resolveExpiry(
         connection, row.storedTab(), row.expireRaw(), row.purchasedRaw(), row.productId(),
         nowMillis, nowTime);
   }
 
-  private static boolean isExpiredEventRow(Connection connection, String tab, String expireRaw,
-      String purchasedRaw, String productId, long nowMillis, LocalDateTime nowTime)
-      throws SQLException {
-    boolean eventTab = "EVENT".equalsIgnoreCase(tab == null ? "" : tab.trim());
-    if (eventTab && expireRaw != null && !expireRaw.isBlank()) {
-      return isTimestampExpired(expireRaw.trim(), nowMillis, nowTime);
+  private static CashStorageStacks.ExpiryResolution resolveExpiry(Connection connection, String tab,
+      String expireRaw, String purchasedRaw, String productId, long nowMillis,
+      LocalDateTime nowTime) throws SQLException {
+    if (expireRaw != null && !expireRaw.isBlank()) {
+      return CashStorageStacks.resolveTimestamp(expireRaw.trim(), nowMillis, nowTime);
     }
+    boolean eventTab = "EVENT".equalsIgnoreCase(tab == null ? "" : tab.trim());
     ProductExpiryPolicy policy = loadProductExpiryPolicy(connection, productId);
     if (!eventTab && !policy.eventCategory()) {
-      return false;
-    }
-    if (expireRaw != null && !expireRaw.isBlank()) {
-      return isTimestampExpired(expireRaw.trim(), nowMillis, nowTime);
+      return CashStorageStacks.ExpiryResolution.PERMANENT;
     }
     if (policy.expireDays() > 0 && purchasedRaw != null && !purchasedRaw.isBlank()) {
-      return isPurchasedWindowExpired(purchasedRaw.trim(), policy.expireDays(), nowTime);
+      return CashStorageStacks.resolvePurchasedWindow(
+          purchasedRaw.trim(), policy.expireDays(), nowTime);
     }
-    return false;
+    return CashStorageStacks.ExpiryResolution.PERMANENT;
   }
 
   private static ProductExpiryPolicy loadProductExpiryPolicy(
@@ -332,7 +330,7 @@ final class InventoryStorageStore {
         || !TradeModels.tableExists(connection, "cash_product")) {
       return new ProductExpiryPolicy(false, 0);
     }
-    Set<String> prodCols = loadColumns(connection, "cash_product");
+    Set<String> prodCols = CashStorageStacks.loadColumns(connection, "cash_product");
     String catExpr = optionalTextExpr(prodCols, "category");
     String expExpr = prodCols.contains("expire_product") ? "COALESCE(expire_product,0)" : "0";
     String sql = "SELECT " + catExpr + "," + expExpr + " FROM cash_product WHERE product_id=?";
@@ -346,38 +344,6 @@ final class InventoryStorageStore {
       }
     }
     return new ProductExpiryPolicy(false, 0);
-  }
-
-  private static boolean isTimestampExpired(String raw, long nowMillis, LocalDateTime nowTime) {
-    Long numeric = parseOptionalLong(raw);
-    if (numeric != null) {
-      long millis = numeric < 10_000_000_000L ? numeric * 1000L : numeric;
-      return millis > 0L && millis < nowMillis;
-    }
-    try {
-      LocalDateTime parsed = FeaturePackets.parseExpire(raw);
-      return parsed != null && parsed.isBefore(nowTime);
-    } catch (DateTimeParseException invalid) {
-      return false;
-    }
-  }
-
-  private static boolean isPurchasedWindowExpired(
-      String purchasedRaw, int expireDays, LocalDateTime nowTime) {
-    try {
-      LocalDateTime bought = FeaturePackets.parseExpire(purchasedRaw);
-      return bought != null && bought.plusDays(expireDays).isBefore(nowTime);
-    } catch (DateTimeParseException invalid) {
-      return false;
-    }
-  }
-
-  private static Long parseOptionalLong(String raw) {
-    try {
-      return Long.parseLong(raw);
-    } catch (NumberFormatException notNumeric) {
-      return null;
-    }
   }
 
   private static String expireColumnExpr(Set<String> cols) {
@@ -397,17 +363,6 @@ final class InventoryStorageStore {
 
   private static String optionalTextExpr(Set<String> cols, String column) {
     return cols.contains(column) ? "COALESCE(" + column + ",'')" : "''";
-  }
-
-  private static Set<String> loadColumns(Connection connection, String table) throws SQLException {
-    Set<String> cols = new HashSet<>();
-    try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(" + table + ")");
-        ResultSet rows = stmt.executeQuery()) {
-      while (rows.next()) {
-        cols.add(rows.getString("name").toLowerCase(Locale.ROOT));
-      }
-    }
-    return cols;
   }
 
   private static void recordCashStorageLedger(
