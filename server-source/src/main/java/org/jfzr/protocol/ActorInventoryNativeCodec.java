@@ -53,6 +53,38 @@ public final class ActorInventoryNativeCodec {
     return NativeItemCodec.hash(hashKey);
   }
 
+  private static float nonNegativeF32(NativeWireCodec.Wire wire, String key) {
+    float value = wire.f32(key);
+    if (value < 0.0f) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
+  private static long nonNegativeI16(NativeWireCodec.Wire wire, String key) {
+    long value = wire.i16(key);
+    if (value < 0L) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
+  private static long nonNegativeI32(NativeWireCodec.Wire wire, String key) {
+    long value = wire.i32(key);
+    if (value < 0L) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
+  private static long nonNegativeI64(NativeWireCodec.Wire wire, String key) {
+    long value = wire.i64(key);
+    if (value < 0L) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
   public static byte[] skillLevel(
       String skillLevelKey,
       int skillLevelIndex,
@@ -96,7 +128,7 @@ public final class ActorInventoryNativeCodec {
       case 2300:
         wire.string("EquipTab");
         wire.u32("EquipSlot");
-        wire.f32("Durability");
+        nonNegativeF32(wire, "Durability");
         break;
       case 6821:
         visitSkillAndRemovedOptions(wire);
@@ -150,8 +182,8 @@ public final class ActorInventoryNativeCodec {
           inputWire.u32("BonusPoint");
           inputWire.u64("OidSkill");
           inputWire.f32("BonusCooldown");
-          inputWire.i32("CatalapisConsumeCount");
-          inputWire.i16("UseOverClockPoint");
+          nonNegativeI32(inputWire, "CatalapisConsumeCount");
+          nonNegativeI16(inputWire, "UseOverClockPoint");
         });
     wire.list("RemovedEventOptionSerials", 14652, 4, localWire -> localWire.u32("Value"));
     wire.bool8("IsLearnSkill");
@@ -192,7 +224,7 @@ public final class ActorInventoryNativeCodec {
                   }
 
                   wire5.u16("Level");
-                  wire5.f32("Duration");
+                  nonNegativeF32(wire5, "Duration");
                   wire5.u32("RandomSeed");
                 }));
   }
@@ -290,10 +322,10 @@ public final class ActorInventoryNativeCodec {
     wire.constant("CollisionGroup.$fieldTag", 2, (long) hash("CollisionGroup"));
     wire.u32("CollisionGroup");
     wire.bool8("IsControllable");
-    wire.i64("Hp");
-    wire.i64("MaxHp");
+    nonNegativeI64(wire, "Hp");
+    nonNegativeI64(wire, "MaxHp");
     wire.bool8("IsDead");
-    wire.i32("Mp");
-    wire.i32("MaxMp");
+    nonNegativeI32(wire, "Mp");
+    nonNegativeI32(wire, "MaxMp");
   }
 }

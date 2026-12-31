@@ -43,6 +43,22 @@ public final class NativeItemCodec {
     return NativeWireCodec.hash(hashKey);
   }
 
+  private static long nonNegativeI32(NativeWireCodec.Wire wire, String key) {
+    long value = wire.i32(key);
+    if (value < 0L) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
+  private static float nonNegativeF32(NativeWireCodec.Wire wire, String key) {
+    float value = wire.f32(key);
+    if (value < 0.0f) {
+      throw wire.error("Negative " + key + ": " + value);
+    }
+    return value;
+  }
+
   static void empty(NativeWireCodec.Wire wire, String emptyKey, int emptyIndex) {
     wire.list(
         emptyKey,
@@ -126,16 +142,16 @@ public final class NativeItemCodec {
       long u32 = wire.u32("ItemHash");
       if (u32 != 0L) {
         wire.u64("Serial");
-        wire.i32("StackCount");
+        nonNegativeI32(wire, "StackCount");
         wire.string("GradeId");
-        wire.f32("Durability");
+        nonNegativeF32(wire, "Durability");
         stringFloatMap(wire, "Status");
         stringFloatMap(wire, "EnhanceFactors");
         empty(wire, "IncreaseStatusList", 14652);
         stringMap(wire, "Categories");
         events(wire, "EventOptions");
         events(wire, "SpecialEventOptions");
-        wire.i32("EnhanceLevel");
+        nonNegativeI32(wire, "EnhanceLevel");
         empty(wire, "IdentifiedOptions", 14652);
         empty(wire, "Essences", 14652);
         enchants(wire, "Enchants");
@@ -144,7 +160,7 @@ public final class NativeItemCodec {
           wire.bool8(text);
         }
 
-        wire.i32("GoldValue");
+        nonNegativeI32(wire, "GoldValue");
         wire.bool8("IsItemLock");
         wire.date("ItemLockExpirationTime");
         wire.string("PrefixOptionName");
@@ -165,7 +181,7 @@ public final class NativeItemCodec {
               inputWire.i32("Key");
               inputWire.i32("Value");
             });
-        wire.f32("MaxDurability");
+        nonNegativeF32(wire, "MaxDurability");
         wire.bool8("IsApplyPetShapeId");
         wire.string("TitleType");
       }
