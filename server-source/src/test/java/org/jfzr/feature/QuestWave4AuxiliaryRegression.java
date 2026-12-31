@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,11 +16,13 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -69,6 +72,7 @@ public final class QuestWave4AuxiliaryRegression {
     testTeleportToVillagePositiveAndNegative();
     testEventActivatedQuestsPositiveAndNegative();
     testEmptyProbesAndUnsupportedSystemZeroFakeCounters();
+    testOnlineRouterFailurePushDelivery();
   }
 
   private void testFailurePushRoundTripCodecs() {
@@ -383,6 +387,113 @@ public final class QuestWave4AuxiliaryRegression {
         "zero quest_aux_* or w4_* fake counter rows in DB");
   }
 
+  private void testOnlineRouterFailurePushDelivery() throws Exception {
+    EmbeddedChannel ch201 = new EmbeddedChannel();
+    EmbeddedChannel ch202 = new EmbeddedChannel();
+    EmbeddedChannel ch203 = new EmbeddedChannel();
+    EmbeddedChannel ch205 = new EmbeddedChannel();
+    try {
+      Session online201 = onlineSession(201, ch201);
+      List<Packet> unaccepted =
+          dispatchOnline(online201, OP_REGET_REWARD, encodeWString("Q_NOT_ACCEPTED"));
+      assertSingleOnlinePush1860(unaccepted, "online unaccepted 0x32B1 emits 0x1860");
+
+      List<Packet> dupReget =
+          dispatchOnline(online201, OP_REGET_REWARD, encodeWString("Q_REGET_OK"));
+      assertSingleOnlinePush1860(dupReget, "online duplicate 0x32B1 emits 0x1860");
+
+      Session online202 = onlineSession(202, ch202);
+      List<Packet> limitReget =
+          dispatchOnline(online202, OP_REGET_REWARD, encodeWString("Q_REGET_LIMIT"));
+      assertSingleOnlinePush1860(limitReget, "online possession-limited 0x32B1 emits 0x1860");
+
+      Session online203 = onlineSession(203, ch203);
+      List<Packet> unknownQuest =
+          dispatchOnline(online203, OP_ACCEPTING_ITEM, encodeWString("Q_UNKNOWN_404"));
+      assertSingleOnlinePush0ce1(
+          unknownQuest,
+          QuestWave4AuxiliaryService.FAIL_QUEST_NOT_FOUND,
+          "online unknown quest 0x64AD emits 0x0CE1 FAIL_QUEST_NOT_FOUND");
+
+      List<Packet> dupClaim =
+          dispatchOnline(online203, OP_ACCEPTING_ITEM, encodeWString("Q_ACCEPT_ITEM_OK"));
+      assertSingleOnlinePush0ce1(
+          dupClaim,
+          QuestWave4AuxiliaryService.FAIL_ALREADY_CLAIMED,
+          "online duplicate 0x64AD emits 0x0CE1 FAIL_ALREADY_CLAIMED");
+
+      Session online205 = onlineSession(205, ch205);
+      List<Packet> firstGrant =
+          dispatchOnline(online205, OP_ACCEPTING_ITEM, encodeWString("Q_ACCEPT_ITEM_OK"));
+      check(firstGrant.isEmpty(), "online valid 0x64AD emits 0 failure push packets");
+      List<Packet> overLimit =
+          dispatchOnline(online205, OP_ACCEPTING_ITEM, encodeWString("Q_ACCEPT_ITEM_OK"));
+      assertSingleOnlinePush0ce1(
+          overLimit,
+          QuestWave4AuxiliaryService.FAIL_POSSESSION_LIMIT_OR_FULL,
+          "online already-held 0x64AD emits 0x0CE1 FAIL_POSSESSION_LIMIT_OR_FULL");
+
+      List<Packet> emptyReget = dispatchOnline(online205, OP_REGET_REWARD, EMPTY);
+      check(emptyReget.isEmpty(), "online empty 0x32B1 probe emits 0 packets");
+      List<Packet> emptyAccept = dispatchOnline(online205, OP_ACCEPTING_ITEM, EMPTY);
+      check(emptyAccept.isEmpty(), "online empty 0x64AD probe emits 0 packets");
+    } finally {
+      ch201.finishAndReleaseAll();
+      ch202.finishAndReleaseAll();
+      ch203.finishAndReleaseAll();
+      ch205.finishAndReleaseAll();
+    }
+  }
+
+  private List<Packet> dispatchOnline(Session session, int opcode, byte[] body) {
+    List<Packet> emitted = new ArrayList<>();
+    Packet packet = body.length == 0 ? new Packet(opcode, body) : nativeEnvelope(opcode, body);
+    boolean handled = P12WaveRouter.dispatch(db, session, packet, emitted::add);
+    check(handled, "P12WaveRouter handled online op=0x" + Integer.toHexString(opcode));
+    return emitted;
+  }
+
+  private static Packet nativeEnvelope(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return new Packet(opcode, body);
+  }
+
+  private void assertSingleOnlinePush1860(List<Packet> emitted, String msg) {
+    check(emitted.size() == 1, msg + " (exactly 1 packet)");
+    Packet push = emitted.get(0);
+    check(
+        push.opcode() == P12ProgressionMiscService.S2C_QUEST_REGET_ACCEPT_REWARD_FAILED,
+        msg + " (opcode 0x1860)");
+    check(push.bodyLength() == 0, msg + " (empty body)");
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeS2c(push.opcode(), push.body());
+    check(decoded != null, msg + " (decodable)");
+  }
+
+  private void assertSingleOnlinePush0ce1(
+      List<Packet> emitted, int expectedResultType, String msg) {
+    check(emitted.size() == 1, msg + " (exactly 1 packet)");
+    Packet push = emitted.get(0);
+    check(
+        push.opcode() == P12ProgressionMiscService.S2C_QUEST_ACCEPTING_ITEM_FAILED,
+        msg + " (opcode 0x0CE1)");
+    Map<String, Object> decoded = P12BinaryWireCodec.decodeS2c(push.opcode(), push.body());
+    check(decoded != null, msg + " (decodable)");
+    check(
+        ((Number) decoded.get("ResultType")).intValue() == expectedResultType,
+        msg + " (ResultType=" + expectedResultType + ")");
+  }
+
   private Map<String, Object> invokeQuestAux(Session session, int opcode, byte[] body) {
     Map<String, Object> overrides = new LinkedHashMap<>();
     overrides.put("Result", 0);
@@ -511,6 +622,15 @@ public final class QuestWave4AuxiliaryRegression {
 
   private static Session offlineSession(int characterId) {
     Session session = new Session("q-offline-" + characterId, null, null);
+    session.characterId(characterId);
+    session.accountId(characterId);
+    session.account("q_user_" + characterId);
+    session.playerSerial(1000 + characterId);
+    return session;
+  }
+
+  private static Session onlineSession(int characterId, EmbeddedChannel channel) {
+    Session session = new Session("q-online-" + characterId, channel, null);
     session.characterId(characterId);
     session.accountId(characterId);
     session.account("q_user_" + characterId);

@@ -29,6 +29,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 /**
  * Authoritative Wave 4 auxiliary service for QuestSystem routes ({@code 0x1B6D}, {@code 0x32B1},
@@ -103,7 +104,7 @@ public final class QuestWave4AuxiliaryService {
       overrides.put("QuestId", questId);
       overrides.put(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY, List.copyOf(granted));
     } catch (BusinessRejectionException rejected) {
-      overrides.put(FAILURE_PUSH_PACKET_KEY, buildRegetAcceptRewardFailedPush());
+      appendFailurePush(overrides, buildRegetAcceptRewardFailedPush());
       throw rejected;
     }
   }
@@ -139,7 +140,7 @@ public final class QuestWave4AuxiliaryService {
       overrides.put("QuestId", questId);
       overrides.put(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY, List.copyOf(granted));
     } catch (BusinessRejectionException rejected) {
-      overrides.put(FAILURE_PUSH_PACKET_KEY, buildRequestQuestAcceptingItemFailedPush(failCode[0]));
+      appendFailurePush(overrides, buildRequestQuestAcceptingItemFailedPush(failCode[0]));
       throw rejected;
     }
   }
@@ -480,6 +481,22 @@ public final class QuestWave4AuxiliaryService {
     } catch (NumberFormatException invalid) {
       return 0;
     }
+  }
+
+  private static void appendFailurePush(Map<String, Object> overrides, Packet pushPacket) {
+    if (overrides == null || pushPacket == null) {
+      return;
+    }
+    overrides.put(FAILURE_PUSH_PACKET_KEY, pushPacket);
+    Object existing = overrides.get(WorldBossQueries.PUSH_PACKETS_KEY);
+    if (existing instanceof List<?> existingList) {
+      List<Object> combined = new ArrayList<>(existingList.size() + 1);
+      combined.addAll(existingList);
+      combined.add(pushPacket);
+      overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, combined);
+      return;
+    }
+    overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(pushPacket));
   }
 
   private static void setFailCode(int[] failCode, int code) {
