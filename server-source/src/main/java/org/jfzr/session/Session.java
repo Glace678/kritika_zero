@@ -145,6 +145,7 @@ public final class Session {
   public void lootPosition(int actorSerial, float[] coordinates) { actors.lootPosition(actorSerial, coordinates); }
   public float[] lootPosition(int actorSerial) { return actors.lootPosition(actorSerial); }
   public List<Integer> takeLootDeaths() { return actors.takeLootDeaths(); }
+  public void retryLootDeath(int defeatedSerial) { actors.retryLootDeath(defeatedSerial); }
   public void questNpc(int npcSerial, String npcId) { actors.questNpc(npcSerial, npcId); }
   public boolean expireScriptObject(org.jfzr.world.stage.StageObjectPermit permit) {
     return actors.expireScriptObject(permit);

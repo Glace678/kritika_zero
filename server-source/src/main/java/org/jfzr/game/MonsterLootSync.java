@@ -107,9 +107,14 @@ public final class MonsterLootSync {
   }
 
   public static void drain(GameContext gameContext, Session clientSession) {
+    if (clientSession == null
+        || clientSession.villageEntry()
+        || clientSession.characterId() <= 0
+        || clientSession.dungeonRunId() == null) {
+      return;
+    }
     List<Integer> deaths = clientSession.takeLootDeaths();
-    if (deaths.isEmpty() || clientSession.villageEntry()
-        || clientSession.characterId() <= 0 || clientSession.dungeonRunId() == null) {
+    if (deaths.isEmpty()) {
       return;
     }
     MonsterLootDao loot = new MonsterLootDao(gameContext.database());
@@ -182,23 +187,70 @@ public final class MonsterLootSync {
 
   private static void publishLootDeath(GameContext gameContext, Session clientSession,
       MonsterLootDao monsterLootDao, int number, String questNpcId, float[] floatArray) {
+    String intrusionDropId;
+    List<MonsterLootDao.Ground> currentEntries;
     try {
-      String intrusionDropId =
+      intrusionDropId =
           resolveAndConsumeIntrusionDrop(gameContext.database(), clientSession, questNpcId);
-      List currentEntries = monsterLootDao.death((long) clientSession.characterId(),
+      currentEntries = monsterLootDao.death((long) clientSession.characterId(),
           clientSession.dungeonRunId(), clientSession.currentStage(),
           gameContext.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
           clientSession.combatSector(), number, questNpcId,
           floatArray[0], floatArray[1], floatArray[2]);
-      emit(gameContext, clientSession, currentEntries);
-      log.info("[loot] CN death run={} sector={} npc={} serial={} drops={} intrusionDrop={}",
-          clientSession.dungeonRunId(), clientSession.combatSector(),
-          questNpcId, number, currentEntries.size(), intrusionDropId);
     } catch (Exception failure) {
+      handleLootFailure(gameContext, clientSession, number, questNpcId, failure);
+      return;
+    }
+
+    publishGroundEntries(gameContext, clientSession, currentEntries, number, questNpcId);
+    log.info("[loot] CN death run={} sector={} npc={} serial={} drops={} intrusionDrop={}",
+        clientSession.dungeonRunId(), clientSession.combatSector(),
+        questNpcId, number, currentEntries.size(), intrusionDropId);
+  }
+
+  private static void handleLootFailure(
+      GameContext gameContext,
+      Session clientSession,
+      int serial,
+      String questNpcId,
+      Exception failure) {
+    if (isInvalidArgumentFailure(failure)) {
       log.error("[loot] CN drop configuration failed stage={} npc={}",
           clientSession.currentStage(), questNpcId, failure);
       gameContext.sendPacket(
-          clientSession, new Packet(3695, RoleListBuilder.wstr("当前怪物掉落配置不完整，请联系管理员核对中国版掉落表")));
+          clientSession,
+          new Packet(3695, RoleListBuilder.wstr("当前怪物掉落配置不完整，请联系管理员核对中国版掉落表")));
+      return;
+    }
+    clientSession.retryLootDeath(serial);
+    log.error(
+        "[loot] Loot persistence failed for actor {} {}; queued for retry",
+        serial, questNpcId, failure);
+  }
+
+  private static boolean isInvalidArgumentFailure(Throwable failure) {
+    Throwable current = failure;
+    for (int depth = 0; current != null && depth < 16; depth++) {
+      if (current instanceof IllegalArgumentException) {
+        return true;
+      }
+      current = current.getCause();
+    }
+    return false;
+  }
+
+  private static void publishGroundEntries(
+      GameContext gameContext,
+      Session clientSession,
+      List<MonsterLootDao.Ground> currentEntries,
+      int serial,
+      String questNpcId) {
+    try {
+      emit(gameContext, clientSession, currentEntries);
+    } catch (Exception failure) {
+      log.warn(
+          "[loot] Loot persisted but ground drop publication failed for actor {} {}",
+          serial, questNpcId, failure);
     }
   }
 
