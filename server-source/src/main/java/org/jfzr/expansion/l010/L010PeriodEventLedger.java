@@ -29,7 +29,8 @@ final class L010PeriodEventLedger {
   static final String TABLE_CLAIM = "l010_period_event_claim";
   static final String TABLE_SCOPE = "l010_period_event_scope";
   private static final String TABLE_REWARD_CFG = "p12_event_reward_config";
-  private static final String TABLE_ONTIME_STATE = "p12_event_ontime_state";
+  private static final String TABLE_LEGACY_CLAIM = "p12_event_period_claim";
+  private static final String TABLE_CONN_TIME = "l010_connection_time_ledger";
 
   private static final String DDL_CLAIM =
       "CREATE TABLE IF NOT EXISTS l010_period_event_claim ("
@@ -54,7 +55,9 @@ final class L010PeriodEventLedger {
       String eventKey, int rewardTier, String itemId, int itemCount,
       long goldAmount, int minOnlineSeconds) {}
 
-  record GrantSync(boolean goldUpdated, List<P12StockSaveBridge.InventorySlotSync> slots) {}
+  record GrantSync(boolean goldUpdated, List<P12StockSaveBridge.InventorySlotSync> slots) {
+    static final GrantSync NONE = new GrantSync(false, List.of());
+  }
 
   static void ensureSchema(Connection connection) throws SQLException {
     try (Statement statement = connection.createStatement()) {
@@ -134,34 +137,42 @@ final class L010PeriodEventLedger {
   }
 
   static void verifyOnlineDurationInTx(
-      Connection connection, int characterId, RewardConfig reward, long effectiveNow)
-      throws SQLException {
+      Connection connection,
+      L010OnTimeSessionGuard onTimeGuard,
+      int characterId,
+      String sessionToken,
+      RewardConfig reward,
+      long nowMs,
+      long nowMono) throws SQLException {
     if (reward.minOnlineSeconds() <= 0) {
       return;
     }
     long onlineSeconds = readEffectiveOnlineSeconds(
-        connection, characterId, reward.eventKey(), effectiveNow);
+        connection, onTimeGuard, characterId, reward.eventKey(), sessionToken, nowMs, nowMono);
     if (onlineSeconds < reward.minOnlineSeconds()) {
       throw new BusinessRejectionException("Online duration below threshold for " + reward.eventKey());
     }
   }
 
-  static void verifyStockReadyInTx(
-      Connection connection, int characterId, RewardConfig reward) throws SQLException {
+  static void verifyStockReadyInTx(Connection connection, int characterId) throws SQLException {
     if (!P12StockSaveBridge.isEnabled()) {
       throw new BusinessRejectionException("Stock save bridge is disabled");
     }
-    if (reward.goldAmount() > 0L && !hasStockCharacter(connection, characterId)) {
+    if (!hasStockCharacter(connection, characterId)) {
       throw new BusinessRejectionException("Stock character table or row not ready");
     }
-    if (reward.itemCount() > 0 && !reward.itemId().isEmpty() && !hasStockInventory(connection)) {
+    if (!hasStockInventory(connection)) {
       throw new BusinessRejectionException("Stock inventory tables not ready");
     }
   }
 
   static boolean tryInsertClaimRowInTx(
-      Connection connection, String scopeKey, String eventKey, int rewardTier,
+      Connection connection, String scopeKey, int characterId, String eventKey, int rewardTier,
       String businessDayCst, long claimedAt) throws SQLException {
+    if (hasLegacyClaimRowInTx(
+        connection, scopeKey, characterId, eventKey, rewardTier, businessDayCst)) {
+      return false;
+    }
     String sql =
         "INSERT OR IGNORE INTO l010_period_event_claim "
             + "(scope_key, event_key, reward_tier, business_day_cst, claimed_at) "
@@ -219,30 +230,100 @@ final class L010PeriodEventLedger {
     }
   }
 
-  private static long readEffectiveOnlineSeconds(
-      Connection connection, int characterId, String eventKey, long effectiveNow)
-      throws SQLException {
-    if (!TradeModels.tableExists(connection, TABLE_ONTIME_STATE)) {
+  static long readEffectiveOnlineSeconds(
+      Connection connection,
+      L010OnTimeSessionGuard onTimeGuard,
+      int characterId,
+      String eventKey,
+      String sessionToken,
+      long nowMs,
+      long nowMono) throws SQLException {
+    L010OnTimeSessionGuard guard =
+        onTimeGuard != null ? onTimeGuard : L010OnTimeSessionGuard.defaultInstance();
+    long onTimeSeconds = guard.effectiveOnlineSecondsInTx(
+        connection, characterId, eventKey, sessionToken, nowMs, nowMono);
+    long connSeconds = readConnectionTimeDailySeconds(
+        connection, characterId, L010OnTimeSessionGuard.businessDayForMillis(nowMs));
+    return Math.max(onTimeSeconds, connSeconds);
+  }
+
+  private static long readConnectionTimeDailySeconds(
+      Connection connection, int characterId, String businessDayCst) throws SQLException {
+    if (!TradeModels.tableExists(connection, TABLE_CONN_TIME)) {
       return 0L;
     }
     String sql =
-        "SELECT status, started_at_ms, accumulated_seconds "
-            + "FROM p12_event_ontime_state WHERE character_id = ? AND event_key = ?";
+        "SELECT daily_seconds FROM l010_connection_time_ledger "
+            + "WHERE character_id = ? AND business_day_cst = ?";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setInt(1, characterId);
-      statement.setString(2, eventKey);
+      statement.setString(2, businessDayCst);
       try (ResultSet rows = statement.executeQuery()) {
         if (!rows.next()) {
           return 0L;
         }
-        String status = rows.getString(1);
-        long startedAt = rows.getLong(2);
-        long accumulated = rows.getLong(3);
-        long elapsed = ("ACTIVE".equals(status) && startedAt > 0L)
-            ? Math.max(0L, (effectiveNow - startedAt) / 1000L)
-            : 0L;
-        return Math.addExact(accumulated, elapsed);
+        return L010OnTimeSessionGuard.clampDailySeconds(rows.getLong(1), 0L);
       }
+    }
+  }
+
+  private static boolean hasLegacyClaimRowInTx(
+      Connection connection, String scopeKey, int characterId, String eventKey,
+      int rewardTier, String businessDayCst) throws SQLException {
+    if (!TradeModels.tableExists(connection, TABLE_LEGACY_CLAIM)) {
+      return false;
+    }
+    if (hasLegacyCharacterClaim(connection, characterId, eventKey, rewardTier, businessDayCst)) {
+      return true;
+    }
+    if (scopeKey == null || !scopeKey.startsWith("ACC:")) {
+      return false;
+    }
+    long accountId = parseAccountScope(scopeKey);
+    if (accountId <= 0L
+        || !TradeModels.tableExists(connection, "game_character")
+        || !TradeModels.columnExists(connection, "game_character", "account_id")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM p12_event_period_claim c "
+            + "JOIN game_character g ON g.id = c.character_id "
+            + "WHERE g.account_id = ? AND c.event_key = ? AND c.reward_tier = ? "
+            + "AND c.business_day_cst = ? LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setLong(1, accountId);
+      statement.setString(2, eventKey);
+      statement.setInt(3, rewardTier);
+      statement.setString(4, businessDayCst);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean hasLegacyCharacterClaim(
+      Connection connection, int characterId, String eventKey,
+      int rewardTier, String businessDayCst) throws SQLException {
+    String sql =
+        "SELECT 1 FROM p12_event_period_claim "
+            + "WHERE character_id = ? AND event_key = ? AND reward_tier = ? "
+            + "AND business_day_cst = ? LIMIT 1";
+    try (PreparedStatement statement = connection.prepareStatement(sql)) {
+      statement.setInt(1, characterId);
+      statement.setString(2, eventKey);
+      statement.setInt(3, rewardTier);
+      statement.setString(4, businessDayCst);
+      try (ResultSet rows = statement.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static long parseAccountScope(String scopeKey) {
+    try {
+      return Long.parseLong(scopeKey.substring(4));
+    } catch (NumberFormatException ignored) {
+      return -1L;
     }
   }
 

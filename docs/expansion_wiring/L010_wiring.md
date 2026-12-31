@@ -56,14 +56,10 @@ connectionTimeService.ensureSchema(); // 可在启动阶段幂等建表，写路
 
 ## Wiring Integration Points
 
-### 1. P12 Wave Router / Event Session Integration
-When integrating into `P12EventSessionService` or `P12WaveRouter`:
-```java
-if (L010PeriodEventRewardService.supports(opcode)) {
-  return L010PeriodEventRewardService.defaultInstance()
-      .handle(stateDao, characterId, accountId, opcode, packet, overrides);
-}
-```
+### 1. P12 Wave Router / Event Session Integration (Unified Single Facade)
+All 10 P12 on-time / keep-connection / period / effective event opcodes (`0x40B8`, `0x566E`, `0x486D`, `0x78AA`, `0x0ABE`, `0x3243`, `0xD55C`, `0x0AC7`, `0x58BC`, `0x920A`) are now consolidated behind **one** P12 wiring entrypoint in `L010ExpansionRouter.tryHandleP12(...)` (see Section "P12 活动路由统一单点挂载" below).
+- `0x40B8` and `0x566E` are delegated internally to `L010PeriodEventRewardService`.
+- `0x0AC7` and `0xD55C` share the exact same `L010PeriodEventLedger` (`l010_period_event_claim` + Stock fail-closed + `l010_ontime_daily_state` monotonic online seconds + `0x2DA1` push).
 - `P12WaveRouter.emitPushPackets` automatically flushes `overrides.get(WorldBossQueries.PUSH_PACKETS_KEY)` to `replySink`.
 - `P12StockSaveBridge.STOCK_GOLD_SYNC_KEY` and `P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY` are populated in `overrides` whenever rewards succeed.
 
@@ -223,9 +219,9 @@ l010Service.recordProgressAndPush(
 - `org.jfzr.expansion.l010.L010OnTimeSessionGuard`
   - 独立状态表：`l010_ontime_daily_state (character_id, event_key, business_day_cst, status, session_token, started_mono_ns, accumulated_seconds, updated_at, PRIMARY KEY (character_id, event_key, business_day_cst))`
   - 规则：只读调用 `DailyGrants.businessDay(Instant)` 对齐 `DailyTimer` 的 `06:00 CST` 业务日边界；单日累计上限钳制在 `86400` 秒；严禁修改 `DailyTimer.java`。
-- `org.jfzr.expansion.l010.L010ExpansionRouter`
-  - 拦截 9 条 P12 在线/保活/周期/生效活动路由（`0x486D`、`0x78AA`、`0x0ABE`、`0x3243`、`0xD55C`、`0x0AC7`、`0x566E`、`0x58BC`、`0x920A`）。
-  - 统一以当日 `business_day_cst` 分片核算在线时长，并通过 `p12_event_period_claim` 主键 `INSERT OR IGNORE` 与 `game_character` CAS / `RewardInventory.give` 在单次 `runAtomic(true)` 事务内原子发奖。
+- `org.jfzr.expansion.l010.L010ExpansionRouter`（统一 P12 门面）
+  - 统一拦截全部 10 条 P12 在线/保活/周期/生效活动路由（`0x40B8`、`0x566E`、`0x486D`、`0x78AA`、`0x0ABE`、`0x3243`、`0xD55C`、`0x0AC7`、`0x58BC`、`0x920A`）；其中 `0x40B8` 与 `0x566E` 委派至 `L010PeriodEventRewardService`。
+  - 全部领奖路径统一在 `runAtomic(true)` 事务内执行窗口校验（`P12EventConfigStore.isEventActiveInTx`）、当日 `l010_ontime_daily_state` 单调在线时长校验、Stock 强制 fail-closed 前置校验，以及共享账本 `l010_period_event_claim`（含旧表 `p12_event_period_claim` 只读防重兼容校验）原子发奖；拒绝时统一推送 `0x2DA1`。
 
 ## 2. GameHandler 连接与断线钩子挂载
 
@@ -261,14 +257,14 @@ org.jfzr.expansion.l010.L010OnTimeSessionGuard.onConnect(
 - **正常断线重连**：自动恢复当日 `business_day_cst` 的 `PAUSED` 行至 `ACTIVE`（绑定新 `session_token` 与当前 `started_mono_ns`），从断线前累计秒数平滑续计，不回退也不计入离线时间。
 - **服务端异常宕机/重启**：对所有残留旧 `session_token` 的孤儿 `ACTIVE` 行按旧记录 `updated_at` 封顶结算（不计任何停机/离线空窗）并置 `status='PAUSED'`。
 
-## 3. P12 活动路由拦截挂载
+## 3. P12 活动路由统一单点挂载（唯一入口）
 
 ### 3.1 `P12EventSessionService.java:L559-L577` `handleEvent`
 
-在 `handleEvent(...)` 委托 `P12OnTimeAndPeriodEventService.handleDefault(...)` 之前插入 `L010ExpansionRouter.tryHandleP12(...)`（将当前 `Session` 或 `(characterId, session.id())` 传入）：
+在 `handleEvent(...)` 委托 `P12OnTimeAndPeriodEventService.handleDefault(...)` 之前插入**唯一的** `L010ExpansionRouter.tryHandleP12(...)` 挂载代码块（统一承接全部 10 条 P12 路由，含 `0x40B8` 与 `0x566E`，严禁再额外挂载第二套 P12 入口）：
 
 ```java
-// 位于 P12EventSessionService.handleEvent(...) 中 P12OnTimeAndPeriodEventService.handleDefault 之前：
+// 位于 P12EventSessionService.handleEvent(...) 中 P12OnTimeAndPeriodEventService.handleDefault 之前（唯一 P12 挂载点）：
 if (org.jfzr.expansion.l010.L010ExpansionRouter.tryHandleP12(
     stateDao, session, opcode, packet, overrides)) {
   return;
@@ -288,7 +284,9 @@ if (org.jfzr.expansion.l010.L010ExpansionRouter.tryHandleP12(
 
 ```bash
 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
-# 编译并运行新增生命周期与并发跨日验收套件：
+# 编译并运行统一门面与生命周期验收套件：
+java -ea -cp "server-source/build/server.jar:server-source/build/test-classes:app/lib/*" \
+  org.jfzr.expansion.L010P12UnifiedFacadeTest
 java -ea -cp "server-source/build/server.jar:server-source/build/test-classes:app/lib/*" \
   org.jfzr.expansion.l010.L010OnTimeLifecycleTest
 ```

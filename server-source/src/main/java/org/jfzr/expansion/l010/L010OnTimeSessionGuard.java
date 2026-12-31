@@ -113,6 +113,10 @@ public final class L010OnTimeSessionGuard {
     return DailyGrants.businessDay(Instant.ofEpochMilli(epochMillis)).toString();
   }
 
+  Clock clock() {
+    return clock;
+  }
+
   public long nowMillis() {
     return clock.millis();
   }
@@ -230,6 +234,9 @@ public final class L010OnTimeSessionGuard {
       String sessionToken,
       long nowMs,
       long nowMono) throws SQLException {
+    if (!TradeModels.tableExists(conn, TABLE_DAILY_STATE)) {
+      return 0L;
+    }
     String today = businessDayForMillis(nowMs);
     DailyOnTimeState row = L010OnTimeDailyStore.selectState(conn, characterId, eventKey, today);
     return effectiveForRow(row, sessionToken, nowMono, nowMs);
