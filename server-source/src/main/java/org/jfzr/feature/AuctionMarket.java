@@ -278,7 +278,7 @@ final class AuctionMarket {
         && currentEntry.option() == null;
     if (usesStock(connection) && legacyMaterial) {
       return AuctionEscrow.register(
-          connection, owner, currentEntry.row(), n, price, Math.addExact(now, duration));
+          connection, owner, currentEntry.row(), n, price, Math.addExact(now, duration), now);
     }
     if (!legacyMaterial) {
       ensureSchema(connection);

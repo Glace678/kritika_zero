@@ -13,6 +13,7 @@ import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.update;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
@@ -24,6 +25,8 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
 import org.jfzr.feature.P12MarketAudit;
 import org.jfzr.feature.Phase9Auction;
+import org.jfzr.redteam.guards.L068_AuctionWireAuditAndBindGuard;
+import org.jfzr.redteam.guards.L068_EconomyBoundaryAndReplayGuard;
 import org.jfzr.util.SlotKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -98,6 +101,14 @@ public final class AuctionEscrow {
 
   public static int register(Connection connection, long owner, long rowId, int units, long price, long expires)
       throws SQLException {
+    return register(connection, owner, rowId, units, price, expires, Instant.now().getEpochSecond());
+  }
+
+  public static int register(
+      Connection connection, long owner, long rowId, int units, long price, long expires, long nowEpochSec)
+      throws SQLException {
+    L068_EconomyBoundaryAndReplayGuard.validateAuctionRegisterBoundary(
+        owner, units, price, expires, nowEpochSec);
     LedgerSchema.install(connection);
     var stock = loadMaterial(connection, owner, rowId);
     require(units >= 1 && units <= 12 && units <= stock.qty() && price >= 1 && price <= 1_000_000);
@@ -132,6 +143,11 @@ public final class AuctionEscrow {
 
   private static Stock loadMaterial(Connection connection, long owner, long rowId) throws SQLException {
     long uid = StockIdentity.owned(connection, owner, rowId);
+    boolean hasIsBound = TradeModels.columnExists(connection, "character_inventory", "is_bound");
+    if (hasIsBound) {
+      L068_AuctionWireAuditAndBindGuard.assertMaterialUnbound(connection, owner, rowId);
+    }
+    String boundFilter = hasIsBound ? "  AND COALESCE(v.is_bound, 0) = 0\n" : "";
     String sql = """
         SELECT v.item_id,v.stack_count,v.item_row_id,v.grade,v.durability,v.tab,v.slot_index
         FROM character_inventory v JOIN ItemInfo i ON v.item_row_id=i.row_id AND i.Id=v.item_id
@@ -141,7 +157,7 @@ public final class AuctionEscrow {
           AND i.InventoryTab='MATERIAL_TAB' AND i.Id GLOB 'Material_*' AND i.BindType='NONE'
           AND length(i.MarketCategory)>0 AND i.MarketCategory!='NONE'
           AND v.grade IS NOT NULL AND v.durability IS NOT NULL
-        """;
+        """ + boundFilter;
     try (var statement = connection.prepareStatement(sql)) {
       statement.setLong(1, owner);
       statement.setLong(2, rowId);
@@ -427,7 +443,7 @@ public final class AuctionEscrow {
         "背包已满，已将取消挂牌的材料退回至邮件。",
         0, 0L, 0L, AUCTION_SENDER, "AUCTION", stock.toSpec(uid, units));
     require(mailId > 0);
-    StockIdentity.verify(connection, uid, 0);
+    StockIdentity.verify(connection, uid, 1);
     return "escrow:mail:" + owner + ":" + mailId;
   }
 

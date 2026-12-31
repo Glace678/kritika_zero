@@ -18,6 +18,7 @@ import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeTransactionService;
+import org.jfzr.redteam.guards.L068_AuctionFeeGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12SocialService.OP_TRADE_CANCEL;
@@ -277,6 +278,16 @@ final class TradeSettlements {
       overrides.put("Result", resultCode);
       return;
     }
+    long diaFeeA;
+    long diaFeeB;
+    try {
+      diaFeeA = L068_AuctionFeeGuard.calculateBilateralDiaFee(beforeSnap.dia());
+      diaFeeB = L068_AuctionFeeGuard.calculateBilateralDiaFee(beforeSnap.partnerDia());
+    } catch (IllegalArgumentException invalidDia) {
+      TradeEscrowBook.persistEscrow(stateDao, TradeEscrowBook.withStatus(beforeSnap, "ROLLED_BACK"));
+      overrides.put("Result", 1);
+      return;
+    }
     P12StockSaveBridge.Outcome stockOutcome;
     try {
       stockOutcome = commitWithSnapshotHash(
@@ -301,10 +312,8 @@ final class TradeSettlements {
     } else {
       TradeEscrowBook.persistEscrow(stateDao, outcome);
     }
-    long diaFeeA = beforeSnap.dia() / 20L;
-    long diaFeeB = beforeSnap.partnerDia() / 20L;
-    long totalDiaFee = diaFeeA + diaFeeB;
-    long totalGrossDia = beforeSnap.dia() + beforeSnap.partnerDia();
+    long totalDiaFee = Math.addExact(diaFeeA, diaFeeB);
+    long totalGrossDia = Math.addExact(beforeSnap.dia(), beforeSnap.partnerDia());
     overrides.put("DiaFee", (int) Math.min(Integer.MAX_VALUE, totalDiaFee));
     overrides.put("DiaToGive", (int) Math.min(Integer.MAX_VALUE, Math.max(0L, totalGrossDia - totalDiaFee)));
     overrides.put("Result", 0);

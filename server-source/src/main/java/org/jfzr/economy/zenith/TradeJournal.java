@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12SocialService.TradeEscrowState;
+import org.jfzr.redteam.guards.L068_AuctionFeeGuard;
 
 public final class TradeJournal {
   public record TransferredItem(
@@ -143,8 +144,8 @@ public final class TradeJournal {
       throws SQLException {
     String source = player(initiatorId);
     String partner = player(partnerId);
-    long netA = "DIA".equals(asset) ? a - a / 20 : a;
-    long netB = "DIA".equals(asset) ? b - b / 20 : b;
+    long netA = "DIA".equals(asset) ? netBilateralDia(a) : a;
+    long netB = "DIA".equals(asset) ? netBilateralDia(b) : b;
     if (startA - a + netB != endA || startB - b + netA != endB) {
       throw new BusinessRejectionException("Unbalanced trade");
     }
@@ -163,6 +164,14 @@ public final class TradeJournal {
     }
     if (fees > 0) {
       ledger.fee(escrow, fees);
+    }
+  }
+
+  private static long netBilateralDia(long grossDia) {
+    try {
+      return L068_AuctionFeeGuard.settleBilateralDia(grossDia).sellerNet();
+    } catch (IllegalArgumentException invalidDia) {
+      throw new BusinessRejectionException(invalidDia.getMessage());
     }
   }
 
