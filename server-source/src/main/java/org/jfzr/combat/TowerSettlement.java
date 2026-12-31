@@ -53,6 +53,11 @@ final class TowerSettlement {
     int clearedTier = difficultyTier > 0 ? difficultyTier : Math.max(1, clientSession.dungeonDifficulty());
     int nextUnlockedDifficulty = nextUnlockedDifficulty(resourceRoot, clearedTier);
     String difficulty = ctx.stageLicenses().difficulty(clientSession.dungeonDifficulty());
+    if (difficulty == null || difficulty.isBlank()) {
+      throw new IllegalStateException(
+          "Unknown session license difficulty for tower settlement: "
+              + clientSession.dungeonDifficulty());
+    }
     long elapsed =
         clientSession.dungeonRunStartedAtMillis() > 0
             ? Math.max(0L, System.currentTimeMillis() - clientSession.dungeonRunStartedAtMillis())
@@ -65,7 +70,7 @@ final class TowerSettlement {
                 .snapshot(
                     RunMetrics.Weights.load(resourceRoot),
                     elapsed,
-                    org.jfzr.balance.SoloLootPolicy.difficulty(difficulty))
+                    org.jfzr.balance.SoloLootPolicy.towerDifficultyWeight(clearedTier))
             : null;
     String rank = metrics == null ? new StageSettlementDao(db).defaultRank() : metrics.nativeRank();
     int owner = clientSession.characterId();

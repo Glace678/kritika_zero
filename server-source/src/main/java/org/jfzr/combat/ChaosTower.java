@@ -95,9 +95,6 @@ public final class ChaosTower {
         this.boundCharacterId = ownerCharacterId;
       }
     }
-    if (this.difficulty > 0) {
-      owner.dungeonDifficulty(this.difficulty);
-    }
     return this.difficulty;
   }
 

@@ -323,17 +323,24 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
           Math.abs(fromPrebuilder.rule().attack() - 3.0) < 1e-6,
           "bound tower must switch to tier 3 floor rules");
       check(
-          session.dungeonDifficulty() == 3,
-          "configureEntryTower must write resolved difficulty back to session");
+          session.dungeonDifficulty() == 1,
+          "configureEntryTower must preserve entry base session difficulty=1");
 
-      // 2) StartStage (36249) uses tower difficulty even if session.dungeonDifficulty() is stale
-      session.dungeonDifficulty(1);
+      // 2) StartStage (36249) and SyncChaosTower (0x73D2) emit bound tower tier 3 while session retains base difficulty 1
       Packet startPkt = fromPrebuilder.start(session, null);
       NativeWireCodec.Decoded startDecoded =
           StageLifecycleNativeCodec.decode(36249, startPkt.body());
       check(
           asLong(startDecoded.values(), "Difficulty") == 3L,
-          "ChaosTower.start must emit resolved tower difficulty=3 instead of stale session tier");
+          "ChaosTower.start must emit resolved tower difficulty=3 instead of base session difficulty");
+      Packet syncPkt = fromPrebuilder.syncPacket(session, ChaosTower.SYNC_ENTER);
+      Map<String, Object> syncInfo =
+          asMap(
+              NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, syncPkt.body()).values(),
+              "Info");
+      check(
+          asLong(syncInfo, "Difficulty") == 3L,
+          "ChaosTower.syncPacket must emit resolved tower difficulty=3 instead of base session difficulty");
 
       // 3) Requested difficulty exceeding chaos_tower_max_difficulty is clamped to unlocked cap
       dao.upsertProgressionState(bindCharId, "chaos_tower_max_difficulty", "2", 2);
@@ -346,7 +353,9 @@ public final class ChaosTowerDifficultyBuffSyncRegression {
       check(
           Math.abs(overRequested.rule().attack() - 2.0) < 1e-6,
           "clamped tower must apply tier 2 floor rules");
-      check(session.dungeonDifficulty() == 2, "session difficulty must reflect clamped tier 2");
+      check(
+          session.dungeonDifficulty() == 1,
+          "session difficulty must retain entry base difficulty=1 after clamping");
 
       // 4) Persisted difficulty exceeding chaos_tower_max_difficulty is also clamped to unlocked cap
       dao.upsertProgressionState(bindCharId, "chaos_tower_difficulty", "3", 3);
