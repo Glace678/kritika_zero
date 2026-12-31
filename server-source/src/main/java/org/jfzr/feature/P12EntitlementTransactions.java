@@ -1557,10 +1557,14 @@ final class P12EntitlementTransactions {
       existing = Math.max(existing, quotaState.expiresAt());
     }
     if (opcode == P12EconomyService.OP_CASHSHOP_VIP_BOOST) {
-      long accountVipBoostExpMs = P12CashShop.readAccountVipBoostExpireMs(connection, accountId);
-      existing = Math.max(existing, accountVipBoostExpMs);
+      long accountVipExpMs = P12CashShop.readAccountVipExpireMs(connection, accountId, true);
+      existing = Math.max(existing, accountVipExpMs);
+    } else if (opcode == P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND
+        && "contract_noble_membership".equals(entitlementKey)) {
+      long accountVipExpMs = P12CashShop.readAccountVipExpireMs(connection, accountId, false);
+      existing = Math.max(existing, accountVipExpMs);
     }
-    return Math.max(existing, now) + durationMs;
+    return Math.addExact(Math.max(existing, now), durationMs);
   }
 
   private static long readEntitlementExpiresAt(
