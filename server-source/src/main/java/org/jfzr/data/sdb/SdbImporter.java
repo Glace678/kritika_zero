@@ -72,21 +72,32 @@ public final class SdbImporter {
     try (var connection = db.open()) {
       try (var tx = new WriteTxn(connection)) {
         createImportMetadataTables(connection);
-        var factory = sourceFactory(limits);
-        for (Path file : files) {
-          sourceName = realRoot.relativize(file).toString().replace('\\', '/');
-          importFile(connection, realRoot, file, sourceName, factory, manifest);
-          connection.commit();
-          committedRows = rows.snapshot();
-        }
-      } catch (Exception failure) {
-        rows = committedRows;
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
+        tx.commit();
+      }
+      var factory = sourceFactory(limits);
+      for (Path file : files) {
+        sourceName = realRoot.relativize(file).toString().replace('\\', '/');
+        committedRows =
+            importSingleFile(connection, realRoot, file, sourceName, factory, manifest);
       }
     } catch (Exception failure) {
       rows = committedRows;
       throw new IllegalStateException("SDB import stopped at " + sourceName, failure);
+    }
+  }
+
+  private SdbImportRows importSingleFile(
+      Connection connection,
+      Path realRoot,
+      Path file,
+      String sourceName,
+      XMLInputFactory factory,
+      SdbManifestVerifier manifest)
+      throws Exception {
+    try (var tx = new WriteTxn(connection)) {
+      importFile(connection, realRoot, file, sourceName, factory, manifest);
+      tx.commit();
+      return rows.snapshot();
     }
   }
 
