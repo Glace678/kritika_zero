@@ -174,6 +174,7 @@ public final class P12WaveRouter {
       Packet packet,
       P12StockSyncSender.PostCommitSync postSync) {
     AtomicReference<AutoBattleRooms.OpponentEndPush> opponentPush = new AtomicReference<>();
+    List<Packet> pendingReplies = new ArrayList<>();
     boolean handled =
         dispatchInternal(
             context,
@@ -181,10 +182,13 @@ public final class P12WaveRouter {
             batchEngine,
             clientSession,
             packet,
-            reply -> context.sendPacket(clientSession, reply),
+            pendingReplies::add,
             postSync,
             opponentPush);
     postSync.flush(context, clientSession);
+    for (Packet reply : pendingReplies) {
+      context.sendPacket(clientSession, reply);
+    }
     AutoBattleRooms.OpponentEndPush push = opponentPush.get();
     if (push != null) {
       pushAutoBattleEndToOpponent(context, batchEngine, clientSession, packet.opcode(), push);

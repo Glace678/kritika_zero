@@ -19,7 +19,11 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.feature.P12AttendanceRouletteService;
+import org.jfzr.feature.P12EventSessionService;
+import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
@@ -28,6 +32,7 @@ import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -70,9 +75,13 @@ public final class RouteExceptionIsolationRegression {
       verifyErrorPropagates(handler, actor);
       verifyPreCharacterUnregisteredAndDisabledProtocolGating(ctx, handler, actor);
       verifyLoadingGateDefaultDeny(ctx, handler, actor);
+      verifyLoadingGateRollbackOnRouteFailure(ctx, handler, actor);
+      verifyConsecutiveExceptionCircuitBreaker(ctx, handler, actor);
+      verifyPhase9InternalExceptionPropagatesToGameHandler(ctx, handler, actor);
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
+      verifyP12SyncFailureDoesNotFlushPartialReply(ctx, handler, actor);
     }
-    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D");
+    System.out.println("ROUTE_EXCEPTION_ISOLATION PASS scenarios=A,B,C,D,E,F,G,H");
   }
 
   private static Path prepareMinimalResources(Path work) throws Exception {
@@ -111,7 +120,12 @@ public final class RouteExceptionIsolationRegression {
 
   private static Session createSession(
       GameContext ctx, EmbeddedChannel channel, CharacterDao.Character actor) {
-    Session session = new Session("route-iso-session", channel, Stage.GAME);
+    return createSession(ctx, channel, actor, "route-iso-session");
+  }
+
+  private static Session createSession(
+      GameContext ctx, EmbeddedChannel channel, CharacterDao.Character actor, String sessionId) {
+    Session session = new Session(sessionId, channel, Stage.GAME);
     session.account("route_iso_fixture");
     session.selectCharacter(actor);
     session.villageEntry(true);
@@ -370,6 +384,276 @@ public final class RouteExceptionIsolationRegression {
       appender.stop();
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyLoadingGateRollbackOnRouteFailure(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSession(ctx, channel, actor, "route-iso-gate-rollback");
+      require(!session.gate().isOpen(), "fresh session loading gate must start closed");
+
+      var openThenBoom =
+          new Target<GameHandler>(
+              "test.openGateBoom",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                s.gate().open("half_open_enter");
+                throw new IllegalStateException("simulated failure after opening LoadingGate");
+              });
+      boolean succeeded =
+          handler.dispatchTarget(session, new Packet(0xD20F, new byte[0]), openThenBoom, true);
+      require(!succeeded, "dispatchTarget must return false when route throws");
+      require(
+          !session.gate().isOpen(),
+          "newly opened LoadingGate must be discarded on route exception");
+      require(channel.isOpen(), "single route exception must not close channel");
+
+      AtomicInteger followUpCalls = new AtomicInteger();
+      var healthy =
+          new Target<GameHandler>(
+              "test.postRollbackHealthy",
+              Preparation.POSITION,
+              (h, s, p) -> followUpCalls.incrementAndGet());
+      require(
+          handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), healthy, true),
+          "healthy route must succeed after LoadingGate rollback");
+      require(followUpCalls.get() == 1, "subsequent packet must not be blocked after rollback");
+
+      // If LoadingGate was already open before dispatch, rollback must NOT close it.
+      require(session.gate().open("pre_existing_load"), "pre-existing LoadingGate must open");
+      var allowedDuringLoadingBoom =
+          new Target<GameHandler>(
+              "test.allowedLoadingBoom",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                throw new RuntimeException("simulated failure while gate already open");
+              },
+              true,
+              true);
+      boolean allowedSucceeded =
+          handler.dispatchTarget(
+              session, new Packet(0xD20F, new byte[0]), allowedDuringLoadingBoom, true);
+      require(!allowedSucceeded, "failing loading-allowed route must return false");
+      require(
+          session.gate().isOpen(),
+          "rollback hook must not discard a LoadingGate that was already open before dispatch");
+      session.gate().discard("test_cleanup");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyConsecutiveExceptionCircuitBreaker(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    int threshold = GameHandler.maxConsecutiveRouteFailures();
+    require(threshold == 5, "default consecutive failure threshold must be 5, got " + threshold);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createSession(ctx, channel, actor, "route-iso-circuit");
+      var boom =
+          new Target<GameHandler>(
+              "test.circuitBoom",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                throw new IllegalStateException("simulated consecutive failure");
+              });
+      var healthy =
+          new Target<GameHandler>("test.circuitReset", Preparation.POSITION, (h, s, p) -> {});
+
+      for (int i = 1; i < threshold; i++) {
+        require(
+            !handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), boom, true),
+            "failing dispatch must return false");
+        require(!session.isRevoked() && channel.isOpen(), "session must stay alive below threshold");
+        require(
+            handler.consecutiveRouteFailures(session) == i,
+            "expected consecutive failure count " + i);
+      }
+
+      require(
+          handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), healthy, true),
+          "healthy route must return true");
+      require(
+          handler.consecutiveRouteFailures(session) == 0,
+          "healthy route must reset consecutive failure counter");
+
+      for (int i = 1; i < threshold; i++) {
+        handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), boom, true);
+        require(!session.isRevoked() && channel.isOpen(), "session must stay alive after reset");
+      }
+      handler.dispatchTarget(session, new Packet(OP_REPAIR, new byte[0]), boom, true);
+      require(session.isRevoked(), "reaching threshold consecutive failures must revoke session");
+      require(!channel.isOpen(), "reaching threshold consecutive failures must close channel");
+      require(
+          handler.consecutiveRouteFailures(session) == 0,
+          "tripped circuit breaker must clear session failure counter");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+
+    EmbeddedChannel disconnectChannel = new EmbeddedChannel();
+    try {
+      Session disconnectSession =
+          createSession(ctx, disconnectChannel, actor, "route-iso-circuit-disconnect");
+      var boom =
+          new Target<GameHandler>(
+              "test.disconnectCleanupBoom",
+              Preparation.POSITION,
+              (h, s, p) -> {
+                throw new RuntimeException("simulated failure before disconnect");
+              });
+      handler.dispatchTarget(disconnectSession, new Packet(OP_REPAIR, new byte[0]), boom, true);
+      handler.dispatchTarget(disconnectSession, new Packet(OP_REPAIR, new byte[0]), boom, true);
+      require(
+          handler.consecutiveRouteFailures(disconnectSession) == 2,
+          "expected 2 consecutive failures before disconnect");
+      handler.onDisconnect(disconnectSession);
+      require(
+          handler.consecutiveRouteFailures(disconnectSession) == 0,
+          "onDisconnect must clear consecutive failure counter");
+    } finally {
+      disconnectChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPhase9InternalExceptionPropagatesToGameHandler(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Logger logger = (Logger) LoggerFactory.getLogger(GameHandler.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    logger.addAppender(appender);
+    try (var conn = ctx.database().open();
+        var stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS p9_book(account INTEGER,k TEXT,PRIMARY KEY(account,k))");
+      stmt.execute("DROP TRIGGER IF EXISTS fail_p9_book_insert");
+      stmt.execute(
+          "CREATE TRIGGER fail_p9_book_insert BEFORE INSERT ON p9_book "
+              + "BEGIN SELECT RAISE(ABORT, 'simulated p9 internal failure'); END");
+    }
+    try {
+      Session session = createSession(ctx, channel, actor, "route-iso-phase9");
+      byte[] payload =
+          new PacketWriter().bytes(RoleListBuilder.wstr("TestCollection")).u8(1).toByteArray();
+      Packet bookmarkPacket = signedNativePacket(0x12A6, payload);
+
+      handler.onPacket(session, bookmarkPacket);
+      require(
+          channel.isOpen() && channel.isActive(),
+          "Phase9 internal exception must be isolated by GameHandler without closing channel");
+      require(
+          handler.consecutiveRouteFailures(session) == 1,
+          "Phase9 internal exception must increment GameHandler consecutive failure count");
+      boolean sawIsolationLog =
+          appender.list.stream()
+              .anyMatch(
+                  event ->
+                      event.getFormattedMessage().contains("[Game] route=")
+                          && event.getFormattedMessage().contains("op=0x12A6")
+                          && event.getThrowableProxy() != null
+                          && IllegalStateException.class
+                              .getName()
+                              .equals(event.getThrowableProxy().getClassName()));
+      require(
+          sawIsolationLog,
+          "Phase9 internal exception must propagate to GameHandler isolation error log");
+    } finally {
+      try (var conn = ctx.database().open();
+          var stmt = conn.createStatement()) {
+        stmt.execute("DROP TRIGGER IF EXISTS fail_p9_book_insert");
+      }
+      logger.detachAppender(appender);
+      appender.stop();
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyP12SyncFailureDoesNotFlushPartialReply(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
+    String prevStockSync = System.getProperty("jfzr.p12.stockSync");
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      System.setProperty("jfzr.p12.stockSync", "true");
+      Session session = createSession(ctx, channel, actor, "route-iso-p12-flush");
+      // Recreate minimal game_character(id, gold) after verifyEconomyTransientFailureReplies
+      // dropped it: P12AttendanceRouletteService commits and produces a reply + stockWalletDirty,
+      // while GoldSender.sendVerbatim -> CharacterDao.findById throws during syncAfterCommit.
+      try (var conn = ctx.database().open();
+          var stmt = conn.createStatement()) {
+        stmt.execute("DROP TABLE IF EXISTS game_character");
+        stmt.execute(
+            "CREATE TABLE game_character("
+                + "id INTEGER PRIMARY KEY, "
+                + "gold INTEGER NOT NULL DEFAULT 0, "
+                + "dia INTEGER NOT NULL DEFAULT 0, "
+                + "updated_at TEXT)");
+        stmt.execute("INSERT INTO game_character(id, gold, dia) VALUES(" + actor.id() + ", 0, 0)");
+      }
+      long now = System.currentTimeMillis();
+      P12AttendanceRouletteService.configureEventWindow(
+          new P12WaveStateDao(ctx.database()), true, now - 60_000L, now + 60_000L);
+
+      Packet roulettePacket =
+          signedNativePacket(P12EventSessionService.OP_EVENT_ATTEND_ROULETTE, new byte[0]);
+      handler.onPacket(session, roulettePacket);
+      require(
+          channel.isOpen() && channel.isActive(),
+          "P12 sync failure must be isolated by GameHandler without closing channel");
+      require(
+          handler.consecutiveRouteFailures(session) == 1,
+          "P12 sync failure must increment GameHandler consecutive failure count");
+      List<Packet> flushed = drain(channel);
+      require(
+          flushed.isEmpty(),
+          "P12 sync failure must not flush half-baked reply packets on WriteBatchScope.close(), got "
+              + flushed.size());
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(ctx.database());
+      restoreProperty("jfzr.p12.stockSync", prevStockSync);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static Packet signedNativePacket(int opcode, byte[] payload) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    body[payload.length] = 0; // sequence byte
+    int crc = computeNativeChecksum(opcode, body);
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static int computeNativeChecksum(int opcode, byte[] body) {
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int value = 0;
+    int[] header = {
+      total & 0xFF,
+      (total >>> 8) & 0xFF,
+      stream & 0xFF,
+      (stream >>> 8) & 0xFF,
+      opcode & 0xFF,
+      (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      value = crcStep(value, b);
+    }
+    for (int i = 0; i < body.length - 2; i++) {
+      value = crcStep(value, body[i] & 0xFF);
+    }
+    return value;
+  }
+
+  private static int crcStep(int value, int input) {
+    int v = ((value >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((value << 8) & 0xFFFF) ^ v;
   }
 
   private static void verifyEconomyTransientFailureReplies(

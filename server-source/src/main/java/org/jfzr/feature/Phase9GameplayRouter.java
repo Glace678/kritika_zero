@@ -142,7 +142,9 @@ public final class Phase9GameplayRouter {
         | P12WaveStateDao.BusinessRejectionException malformed) {
       LOG.debug("Rejected P9 opcode 0x{}: {}", Integer.toHexString(inputPacket.opcode()), malformed.getMessage());
     } catch (Exception internal) {
-      LOG.error("P9 transaction failed for opcode 0x{}", Integer.toHexString(inputPacket.opcode()), internal);
+      throw new IllegalStateException(
+          "Phase 9 gameplay operation failed op=0x" + Integer.toHexString(inputPacket.opcode()),
+          internal);
     }
     return true;
   }
