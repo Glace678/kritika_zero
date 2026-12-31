@@ -55,7 +55,7 @@ public final class ReforgeDiceService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    if (stateDao == null || clientSession == null || packet == null || characterId <= 0) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)) {
       overrides.put("Result", 1);
       return;
     }
@@ -81,6 +81,16 @@ public final class ReforgeDiceService {
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
     }
+  }
+
+  private static boolean isEntryAllowed(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    return stateDao != null
+        && characterId > 0
+        && clientSession != null
+        && packet != null
+        && P12StockSaveBridge.isEnabled()
+        && clientSession.characterId() == characterId;
   }
 
   public static Map<Integer, String> loadDiceEventOptions(
