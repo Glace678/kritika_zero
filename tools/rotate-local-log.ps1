@@ -32,8 +32,27 @@ function Test-IsReparsePoint([string] $Path) {
 }
 
 function Assert-NotReparsePoint([string] $Path, [string] $Label) {
-    if (Test-IsReparsePoint $Path) {
-        throw ("Refusing symlink or reparse point for {0}: {1}" -f $Label, $Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return
+    }
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $root = [IO.Path]::GetPathRoot($fullPath)
+    $current = $fullPath
+    if ($current.Length -gt $root.Length) {
+        $current = $current.TrimEnd('\', '/')
+    }
+    while (-not [string]::IsNullOrWhiteSpace($current)) {
+        if (Test-IsReparsePoint $current) {
+            throw ("Refusing symlink or reparse point for {0}: {1}" -f $Label, $current)
+        }
+        if ($current -eq $root) {
+            break
+        }
+        $parent = [IO.Path]::GetDirectoryName($current)
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) {
+            break
+        }
+        $current = $parent
     }
 }
 
@@ -89,6 +108,20 @@ function Compress-ArchiveFile([string] $SourcePath, [string] $GzipPath) {
     [IO.File]::Delete($SourcePath)
 }
 
+function Remove-PartialArchive([string] $Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not [IO.File]::Exists($Path)) {
+        return
+    }
+    try {
+        [IO.File]::Delete($Path)
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+        [Console]::Error.WriteLine(
+            "Warning: failed to remove partial archive {0}: {1}",
+            $Path, $_.Exception.Message
+        )
+    }
+}
+
 function Clear-SourceLogContent([string] $SourcePath) {
     $truncStream = $null
     try {
@@ -99,7 +132,7 @@ function Clear-SourceLogContent([string] $SourcePath) {
         return $true
     } catch [IO.IOException], [UnauthorizedAccessException] {
         [Console]::Error.WriteLine(
-            "Warning: copied {0} but could not truncate active handle: {1}",
+            "Error: copied {0} but could not truncate active handle: {1}",
             $SourcePath, $_.Exception.Message
         )
         return $false
@@ -112,6 +145,7 @@ function Copy-LockedLog([string] $SourcePath, [string] $DestinationPath, [bool] 
     $reader = $null
     $writer = $null
     $gzip = $null
+    $copyError = $null
     try {
         $reader = [IO.File]::Open(
             $SourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite
@@ -126,16 +160,24 @@ function Copy-LockedLog([string] $SourcePath, [string] $DestinationPath, [bool] 
             $reader.CopyTo($writer)
         }
     } catch [IO.IOException], [UnauthorizedAccessException] {
-        [Console]::Error.WriteLine(
-            "Warning: skipped locked log {0}: {1}", $SourcePath, $_.Exception.Message
-        )
-        return $false
+        $copyError = $_
     } finally {
         if ($null -ne $gzip) { $gzip.Dispose() }
         if ($null -ne $writer) { $writer.Dispose() }
         if ($null -ne $reader) { $reader.Dispose() }
     }
-    Clear-SourceLogContent $SourcePath | Out-Null
+    if ($null -ne $copyError) {
+        Remove-PartialArchive $DestinationPath
+        throw $copyError
+    }
+    $truncated = Clear-SourceLogContent $SourcePath
+    if (-not $truncated) {
+        [Console]::Error.WriteLine(
+            "Error: archived {0} to {1}, but unable to truncate exclusively held log handle",
+            $SourcePath, $DestinationPath
+        )
+        return $false
+    }
     return $true
 }
 
@@ -144,11 +186,11 @@ function Invoke-RotateSingleLog(
 ) {
     $source = Join-Path $LogsDir $FileName
     if (-not [IO.File]::Exists($source)) {
-        return
+        return $true
     }
     Assert-NotReparsePoint $source $FileName
     if (([IO.FileInfo]$source).Length -lt $Threshold) {
-        return
+        return $true
     }
     Assert-NotReparsePoint $ArchiveDir 'archive directory'
     [IO.Directory]::CreateDirectory($ArchiveDir) | Out-Null
@@ -163,11 +205,14 @@ function Invoke-RotateSingleLog(
         if ($UseGzip) {
             Compress-ArchiveFile $rawDest $finalDest
         }
-        Write-Output ("Rotated to {0}" -f $finalDest)
+        [Console]::Out.WriteLine("Rotated to {0}", $finalDest)
+        return $true
     } catch [IO.IOException] {
         if (Copy-LockedLog $source $finalDest $UseGzip) {
-            Write-Output ("Rotated (copytruncate) to {0}" -f $finalDest)
+            [Console]::Out.WriteLine("Rotated (copytruncate) to {0}", $finalDest)
+            return $true
         }
+        return $false
     }
 }
 
@@ -185,11 +230,17 @@ function Clear-ExcessArchives([string] $ArchiveDir, [int] $LimitCount, [long] $L
         Expression = 'Name'
         Descending = $true
     }
-    $items = @($dirInfo.GetFiles('*-*.log*') | Sort-Object -Property @($byTime, $byName))
+    $archivePattern = '^(server|console|console-error)-\d{8}-\d{6}-\d{7}-[0-9a-fA-F]{32}\.log(\.gz)?$'
+    $items = @(
+        $dirInfo.GetFiles() |
+            Where-Object { $_.Name -match $archivePattern } |
+            Sort-Object -Property @($byTime, $byName)
+    )
     $keptCount = 0
     [long] $keptBytes = 0
     foreach ($item in $items) {
-        if (($keptCount -ge $LimitCount) -or (($keptBytes + $item.Length) -gt $LimitBytes)) {
+        $exceedsLimits = ($keptCount -ge $LimitCount) -or (($keptBytes + $item.Length) -gt $LimitBytes)
+        if (($keptCount -gt 0) -and $exceedsLimits) {
             [IO.File]::Delete($item.FullName)
         } else {
             $keptCount += 1
@@ -203,10 +254,16 @@ function Invoke-RotationWork(
 ) {
     $archiveDir = Join-Path $LogsDir 'archive'
     $targets = @('server.log', 'console.log', 'console-error.log')
+    $allSucceeded = $true
     foreach ($name in $targets) {
-        Invoke-RotateSingleLog $LogsDir $archiveDir $name $Threshold $UseGzip
+        if (-not (Invoke-RotateSingleLog $LogsDir $archiveDir $name $Threshold $UseGzip)) {
+            $allSucceeded = $false
+        }
     }
     Clear-ExcessArchives $archiveDir $LimitCount $LimitBytes
+    if (-not $allSucceeded) {
+        throw 'One or more locked logs could not be truncated after copy'
+    }
 }
 
 $lockStream = $null
@@ -229,8 +286,5 @@ try {
 } finally {
     if ($null -ne $lockStream) {
         $lockStream.Dispose()
-        if (-not [string]::IsNullOrWhiteSpace($lockPath) -and [IO.File]::Exists($lockPath)) {
-            [IO.File]::Delete($lockPath)
-        }
     }
 }

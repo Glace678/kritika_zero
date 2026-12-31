@@ -79,6 +79,54 @@ class RotateScriptContractTests(unittest.TestCase):
         cmd_text = raw_cmd.decode("ascii")
         self.assertIn(r'tools\rotate-local-log.ps1" %*', cmd_text)
 
+    def test_lock_truncation_reparse_and_archive_contracts(self) -> None:
+        ps1_text = PS1_PATH.read_bytes().decode("utf-8-sig")
+
+        # 1. Persistent lock file: must dispose handle without deleting lock file in finally
+        self.assertIn("$lockStream.Dispose()", ps1_text)
+        self.assertNotIn("[IO.File]::Delete($lockPath)", ps1_text)
+
+        # 2. Copy-LockedLog must not swallow Clear-SourceLogContent result and must clean partial archives
+        self.assertIsNone(re.search(r"Clear-SourceLogContent[^\r\n]*\|\s*Out-Null", ps1_text))
+        copy_match = re.search(
+            r"function Copy-LockedLog\b.*?\nfunction Invoke-RotateSingleLog\b",
+            ps1_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(copy_match)
+        copy_body = copy_match.group(0)
+        self.assertIn("Clear-SourceLogContent $SourcePath", copy_body)
+        self.assertIn("Remove-PartialArchive $DestinationPath", copy_body)
+        self.assertIn("throw $copyError", copy_body)
+
+        # 3. Assert-NotReparsePoint must walk ancestor directories up to volume root
+        reparse_match = re.search(
+            r"function Assert-NotReparsePoint\b.*?\nfunction Resolve-LogDirectory\b",
+            ps1_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(reparse_match)
+        reparse_body = reparse_match.group(0)
+        self.assertIn("while", reparse_body)
+        self.assertIn("[IO.Path]::GetPathRoot", reparse_body)
+        self.assertIn("[IO.Path]::GetDirectoryName", reparse_body)
+        self.assertIn("Test-IsReparsePoint $current", reparse_body)
+
+        # 4. Clear-ExcessArchives must match only this script's archives and keep newest when keptCount == 0
+        self.assertNotIn("GetFiles('*-*.log*')", ps1_text)
+        pattern_match = re.search(r"\$archivePattern\s*=\s*'([^']+)'", ps1_text)
+        self.assertIsNotNone(pattern_match, "Clear-ExcessArchives must define $archivePattern")
+        archive_re = re.compile(pattern_match.group(1), re.IGNORECASE)
+        self.assertIsNotNone(
+            archive_re.match(f"server-20260101-000000-0000000-{0:032x}.log")
+        )
+        self.assertIsNotNone(
+            archive_re.match(f"console-error-20260101-000000-0000000-{1:032x}.log.gz")
+        )
+        self.assertIsNone(archive_re.match("server.2026-04-15.0.log.gz"))
+        self.assertIsNone(archive_re.match("server.2026-04-15.12.log.gz"))
+        self.assertIn("($keptCount -gt 0)", ps1_text)
+
     def test_powershell_ast_readability(self) -> None:
         ps_bin = find_powershell()
         if not ps_bin:
@@ -113,6 +161,22 @@ class RotateScriptExecutionTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def assert_lock_released(self, lock_file: Path) -> None:
+        self.assertTrue(lock_file.exists(), "Persistent .rotate.lock should remain on disk")
+        escaped = str(lock_file).replace("'", "''")
+        probe = (
+            f"$s = [IO.File]::Open('{escaped}', [IO.FileMode]::Open, "
+            "[IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $s.Dispose()"
+        )
+        res = subprocess.run(
+            [self.ps_bin, "-NoProfile", "-NonInteractive", "-Command", probe],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=ps_env(),
+        )
+        self.assertEqual(res.returncode, 0, f"Lock handle still held: {res.stderr}")
+
     def test_default_prefers_server_source_logs_and_falls_back(self) -> None:
         repo_a = self.root / "repo_preferred"
         script_a = stage_script(repo_a)
@@ -131,7 +195,7 @@ class RotateScriptExecutionTests(unittest.TestCase):
         archived = list((preferred / "archive").glob("*-*.log"))
         self.assertEqual(len(archived), 3)
         self.assertTrue((fallback / "server.log").exists())
-        self.assertFalse((preferred / ".rotate.lock").exists())
+        self.assert_lock_released(preferred / ".rotate.lock")
 
         repo_b = self.root / "repo_fallback"
         script_b = stage_script(repo_b)
@@ -180,7 +244,7 @@ class RotateScriptExecutionTests(unittest.TestCase):
         self.assertLessEqual(len(remaining), max_archives)
         self.assertLessEqual(total_bytes, max_total_bytes)
         self.assertGreaterEqual(len(remaining), 2)
-        self.assertFalse((logs / ".rotate.lock").exists())
+        self.assert_lock_released(logs / ".rotate.lock")
 
         # Verify newest rotated files were kept and oldest historical file was removed
         oldest_name = f"server-20260101-000000-0000000-{0:032x}.log"
@@ -208,7 +272,7 @@ class RotateScriptExecutionTests(unittest.TestCase):
         gz_files = list((custom_dir / "archive").glob("console-error-*.log.gz"))
         self.assertEqual(len(gz_files), 1)
         self.assertEqual(gzip.decompress(gz_files[0].read_bytes()), payload)
-        self.assertFalse((custom_dir / ".rotate.lock").exists())
+        self.assert_lock_released(custom_dir / ".rotate.lock")
 
     def test_rejects_parent_traversal_and_symlinks(self) -> None:
         repo = self.root / "repo_security"
@@ -234,6 +298,77 @@ class RotateScriptExecutionTests(unittest.TestCase):
         res_sym = run_rotate(self.ps_bin, script, "-LogDir", str(link_dir), "-MaxBytes", "4")
         self.assertNotEqual(res_sym.returncode, 0)
         self.assertTrue((real_dir / "server.log").exists())
+
+        # Ancestor directory symlink must also be rejected even when leaf directory is real
+        nested_real = real_dir / "nested_logs"
+        nested_real.mkdir()
+        (nested_real / "server.log").write_bytes(b"SECRET" * 10)
+        res_anc = run_rotate(self.ps_bin, script, "-LogDir", str(link_dir / "nested_logs"), "-MaxBytes", "4")
+        self.assertNotEqual(res_anc.returncode, 0)
+        self.assertTrue((nested_real / "server.log").exists())
+
+    def test_preserves_logback_archives_and_keeps_newest_oversized_archive(self) -> None:
+        repo = self.root / "repo_logback"
+        script = stage_script(repo)
+        logs = repo / "server-source" / "logs"
+        archive = logs / "archive"
+        archive.mkdir(parents=True)
+
+        logback_gz = archive / "server.2026-04-15.0.log.gz"
+        logback_gz.write_bytes(b"LOGBACK" * 64)
+        old_archive = archive / f"server-20260101-000000-0000000-{0:032x}.log"
+        old_archive.write_bytes(b"OLD" * 64)
+        os.utime(old_archive, (1700000000, 1700000000))
+
+        # Active log exceeds MaxTotalBytes (1 MiB) on its own
+        (logs / "server.log").write_bytes(b"N" * (1200 * 1024))
+        res = run_rotate(
+            self.ps_bin,
+            script,
+            "-MaxBytes",
+            "1024",
+            "-MaxArchives",
+            "10",
+            "-MaxTotalBytes",
+            "1048576",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertTrue(logback_gz.exists(), "Logback archive must not be deleted")
+        self.assertFalse(old_archive.exists(), "Older script archive should be pruned")
+        script_archives = list(archive.glob("server-*-*.log"))
+        self.assertEqual(len(script_archives), 1, "Newest oversized archive must be retained")
+
+    def test_locked_log_truncate_failure_exits_nonzero(self) -> None:
+        repo = self.root / "repo_truncate_fail"
+        script = stage_script(repo)
+        logs = repo / "server-source" / "logs"
+        logs.mkdir(parents=True)
+        console_log = logs / "console.log"
+        console_log.write_bytes(b"C" * 128)
+        escaped = str(console_log).replace("'", "''")
+
+        holder_code = (
+            f"$s = [IO.File]::Open('{escaped}', [IO.FileMode]::Open, "
+            "[IO.FileAccess]::Write, [IO.FileShare]::Read); "
+            "Write-Output 'HELD'; [Console]::Out.Flush(); "
+            "Start-Sleep -Seconds 15; $s.Dispose()"
+        )
+        with subprocess.Popen(
+            [self.ps_bin, "-NoProfile", "-NonInteractive", "-Command", holder_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=ps_env(),
+        ) as holder:
+            try:
+                ready = holder.stdout.readline().strip() if holder.stdout else ""
+                self.assertEqual(ready, "HELD")
+                res = run_rotate(self.ps_bin, script, "-MaxBytes", "10")
+                self.assertNotEqual(res.returncode, 0, "Truncate failure must not report success")
+                self.assertNotIn("Rotated (copytruncate)", res.stdout)
+            finally:
+                holder.terminate()
+                holder.wait(timeout=10)
 
     def test_concurrent_lock_prevents_reentry_and_preserves_lockfile(self) -> None:
         repo = self.root / "repo_lock"
