@@ -65,6 +65,7 @@ public final class PhaseCCombatAiRegression {
     verifyBoundaryAndOutboxRecovery();
     verifyAttackHitWindowSignals();
     verifyRetiredRoomSnapshotAndClockAlignment();
+    verifySetHpSlotReclamationAndWindowOrdering();
     verifyDamagedPursuitAndHomeLeash();
     if (args.length == 1 && "--ordinary-ai".equals(args[0])) {
       System.out.println("PASS ordinary tiered AI, lifecycle and event order: " + assertions);
@@ -537,6 +538,102 @@ public final class PhaseCCombatAiRegression {
       check(approached.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS),
           "start() after tickOnce(50_000L) must advance scheduled clock without stalling (state="
               + mob.state() + ")");
+    }
+  }
+
+  private static void verifySetHpSlotReclamationAndWindowOrdering() throws Exception {
+    int playerSerial = 779;
+    var target = new MonsterAiScheduler.TargetSnapshot(playerSerial, 80.0, 0.0, true);
+    List<MonsterAiBrain.AiEvent> received = new java.util.concurrent.CopyOnWriteArrayList<>();
+    java.lang.reflect.Field attackersField = MonsterAiScheduler.class.getDeclaredField("attackers");
+    attackersField.setAccessible(true);
+
+    // 1. Boss syncHp returns ENRAGE on threshold crossing and DEAD on zero HP
+    var boss = new MonsterAiBrain(9601, MonsterAiBrain.Tier.BOSS, 0, 0, 1000.0, 0L);
+    var enrageEvent = boss.syncHp(400.0, 1000.0, 100L);
+    check(enrageEvent != null && enrageEvent.toState() == MonsterAiBrain.State.ENRAGE,
+        "MonsterAiBrain.syncHp returns ENRAGE event when boss crosses threshold");
+    var deadEventDirect = boss.syncHp(0.0, 1000.0, 200L);
+    check(deadEventDirect != null && deadEventDirect.toState() == MonsterAiBrain.State.DEAD,
+        "MonsterAiBrain.syncHp returns DEAD event when HP drops to zero");
+
+    // 2. scheduler.setHp on TELEGRAPH monster immediately frees attacker slot and dispatches DEAD
+    try (var room = new MonsterAiScheduler(() -> target, received::add, null)) {
+      var m1 = new MonsterAiBrain(9611, MonsterAiBrain.Tier.NORMAL, 0, 0, 1000.0, 0L);
+      var m2 = new MonsterAiBrain(9612, MonsterAiBrain.Tier.NORMAL, 0, 0, 1000.0, 0L);
+      var m3 = new MonsterAiBrain(9613, MonsterAiBrain.Tier.NORMAL, 0, 0, 1000.0, 0L);
+      var m4 = new MonsterAiBrain(9614, MonsterAiBrain.Tier.NORMAL, 0, 0, 1000.0, 0L);
+      var m5 = new MonsterAiBrain(9615, MonsterAiBrain.Tier.NORMAL, 0, 0, 1000.0, 0L);
+      room.register(m1);
+      room.register(m2);
+      room.register(m3);
+      room.register(m4);
+      room.register(m5);
+
+      room.tickOnce(100L); // AGGRO
+      room.tickOnce(400L); // APPROACH
+      room.tickOnce(500L); // 4 enter TELEGRAPH (MAX_ATTACKERS=4), 1 stays in APPROACH
+      var attackersSet = (java.util.Set<?>) attackersField.get(room);
+      check(attackersSet.size() == 4, "4 monsters occupy MAX_ATTACKERS slots in TELEGRAPH");
+      MonsterAiBrain activeSlotMob = m1.state() == MonsterAiBrain.State.TELEGRAPH ? m1 : m2;
+      MonsterAiBrain waitingMob = m5.state() == MonsterAiBrain.State.APPROACH ? m5 : m1;
+
+      var setHpDead = room.setHp(activeSlotMob.serial(), 0.0, 1000.0, 600L);
+      check(setHpDead != null && setHpDead.toState() == MonsterAiBrain.State.DEAD,
+          "scheduler.setHp returns DEAD event for telegraphing monster");
+      check(received.stream().anyMatch(e -> e.serial() == activeSlotMob.serial()
+              && e.toState() == MonsterAiBrain.State.DEAD),
+          "scheduler.setHp dispatches DEAD event to eventListener");
+      check(attackersSet.size() == 3,
+          "scheduler.setHp immediately releases attacker slot (size=" + attackersSet.size() + ")");
+
+      // Next tick allows the waiting monster to claim the freed slot
+      room.tickOnce(700L);
+      check(waitingMob.state() == MonsterAiBrain.State.TELEGRAPH && attackersSet.size() == 4,
+          "waiting monster immediately claims slot freed by scheduler.setHp");
+
+      // 3. Direct brain.setHp(0, ...) bypassing scheduler is self-healed on next tickOnce
+      MonsterAiBrain directKillMob = m2.isDead() ? m3 : m2;
+      directKillMob.setHp(0.0, 1000.0, 750L);
+      check(directKillMob.isDead(), "direct brain.setHp transitions monster to DEAD");
+      room.tickOnce(800L);
+      check(attackersSet.size() == 3,
+          "next tickOnce self-heals stale attacker slot left by direct brain.setHp (size="
+              + attackersSet.size() + ")");
+
+      // Kill all remaining monsters directly via brain.setHp -> tickOnce still clears attackers
+      for (var b : room.allBrains()) {
+        if (!b.isDead()) {
+          b.setHp(0.0, 1000.0, 850L);
+        }
+      }
+      room.tickOnce(900L);
+      check(attackersSet.isEmpty(),
+          "tickOnce clears all stale attackers even when no living actors remain");
+    }
+
+    // 4. isNewerWindow prioritizes lastWindowMs over hitWindowCount, with count as tie-breaker
+    var oldHighCount = new MonsterAiScheduler.AttackWindowSnapshot(playerSerial, 20L, 1000L, 5000L);
+    var newerLowCount = new MonsterAiScheduler.AttackWindowSnapshot(playerSerial, 1L, 9000L, 9000L);
+    var sameTimeHigherCount = new MonsterAiScheduler.AttackWindowSnapshot(playerSerial, 5L, 8000L, 9000L);
+    check(MonsterAiScheduler.isNewerWindow(newerLowCount, oldHighCount),
+        "isNewerWindow prefers newer lastWindowMs over older high hitWindowCount");
+    check(!MonsterAiScheduler.isNewerWindow(oldHighCount, newerLowCount),
+        "isNewerWindow rejects older high hitWindowCount when newer lastWindowMs exists");
+    check(MonsterAiScheduler.isNewerWindow(sameTimeHigherCount, newerLowCount),
+        "isNewerWindow breaks equal lastWindowMs tie by higher hitWindowCount");
+
+    // 5. Room-scoped latestAttackWindowSnapshot isolates room windows
+    try (var roomA = new MonsterAiScheduler(() -> target, null, null);
+        var roomB = new MonsterAiScheduler(() -> target, null, null)) {
+      roomA.register(new MonsterAiBrain(9621, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      roomB.register(new MonsterAiBrain(9622, MonsterAiBrain.Tier.NORMAL, 0, 0, 500, 0));
+      advanceAttackWindows(roomA, playerSerial, 3L, 0L);
+      advanceAttackWindows(roomB, playerSerial, 1L, 0L);
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(roomA, playerSerial).hitWindowCount() == 3L,
+          "room-scoped latestAttackWindowSnapshot(roomA) returns roomA window");
+      check(MonsterAiScheduler.latestAttackWindowSnapshot(roomB, playerSerial).hitWindowCount() == 1L,
+          "room-scoped latestAttackWindowSnapshot(roomB) returns roomB window");
     }
   }
 
