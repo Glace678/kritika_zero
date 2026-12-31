@@ -6,7 +6,8 @@ package org.jfzr;
 
 import io.netty.channel.EventLoopGroup;
 import java.time.Instant;
-import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -40,9 +41,10 @@ public final class ServerListenerRun implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(Bootstrap.class);
   private final ServerConfig config;
   private final GameContext context;
-  private final ArrayList<TcpService> listeners = new ArrayList<>();
+  private final List<TcpService> listeners = new CopyOnWriteArrayList<>();
   private final CountDownLatch shutdownSignal = new CountDownLatch(1);
   private final AtomicBoolean closing = new AtomicBoolean();
+  private final Object controlLifecycleLock = new Object();
   private volatile EventLoopGroup boss, worker;
   private volatile SqliteWriteBatchEngine lane;
   private volatile BuffTickScheduler buffScheduler;
@@ -100,6 +102,7 @@ public final class ServerListenerRun implements AutoCloseable {
 
   void start(boolean endgame, boolean buff, boolean ai,
       boolean auctionExpiry, long auctionExpiryIntervalSec) throws Exception {
+    registerShutdownHookOnce();
     context.preloadStages();
     boss = TcpService.createSharedBoss();
     worker = TcpService.createSharedWorker();
@@ -174,10 +177,51 @@ public final class ServerListenerRun implements AutoCloseable {
     }
   }
 
+  private void registerShutdownHookOnce() {
+    synchronized (controlLifecycleLock) {
+      if (shutdownHook != null || closing.get()) {
+        return;
+      }
+      Thread hook = new Thread(this::close, "server-shutdown");
+      try {
+        Runtime.getRuntime().addShutdownHook(hook);
+        shutdownHook = hook;
+      } catch (IllegalStateException shuttingDown) {
+        log.debug("JVM 正在退出，跳过注册 server-shutdown 钩子");
+      }
+    }
+  }
+
+  private boolean publishConsole(org.jfzr.admin.AdminControlPlane created) {
+    boolean accepted;
+    synchronized (controlLifecycleLock) {
+      accepted = !closing.get();
+      if (accepted) {
+        console = created;
+      }
+    }
+    if (!accepted) {
+      closeStep("admin-console-late", () -> closeIfPresent(created));
+    }
+    return accepted;
+  }
+
+  private boolean publishControl(LocalControl created) {
+    boolean accepted;
+    synchronized (controlLifecycleLock) {
+      accepted = !closing.get();
+      if (accepted) {
+        control = created;
+      }
+    }
+    if (!accepted) {
+      closeStep("local-control-late", () -> closeIfPresent(created));
+    }
+    return accepted;
+  }
+
   void awaitShutdown() throws Exception {
-    Thread hook = new Thread(this::close, "server-shutdown");
-    shutdownHook = hook;
-    Runtime.getRuntime().addShutdownHook(hook);
+    registerShutdownHookOnce();
     log.info("服务端就绪。客户端 systemconfig 请指向 gateway={}:{}",
         config.advertiseHost(), config.gatewayPort());
     log.info("当前 opcode 待实现清单: {}", context.unhandledOpcodes());
@@ -185,14 +229,17 @@ public final class ServerListenerRun implements AutoCloseable {
     if (closing.get()) {
       return;
     }
-    console = org.jfzr.admin.AdminControlPlane.configured(
+    var createdConsole = org.jfzr.admin.AdminControlPlane.configured(
         context.database(), context.sessions(), lane);
-    if (closing.get()) {
+    if (!publishConsole(createdConsole)) {
       return;
     }
     String controlFile = System.getProperty("jfzr.control.file", "");
     if (!controlFile.isBlank()) {
-      control = new LocalControl(controlFile, shutdownSignal::countDown);
+      LocalControl createdControl = new LocalControl(controlFile, shutdownSignal::countDown);
+      if (!publishControl(createdControl)) {
+        return;
+      }
     }
     shutdownSignal.await();
   }
@@ -211,21 +258,29 @@ public final class ServerListenerRun implements AutoCloseable {
 
   @Override
   public void close() {
-    if (!closing.compareAndSet(false, true)) {
-      return;
+    LocalControl activeControl;
+    org.jfzr.admin.AdminControlPlane activeConsole;
+    synchronized (controlLifecycleLock) {
+      if (!closing.compareAndSet(false, true)) {
+        return;
+      }
+      activeControl = control;
+      control = null;
+      activeConsole = console;
+      console = null;
     }
     log.info("收到退出信号，正在关闭 ...");
     try {
-      closeStep("local-control", () -> closeIfPresent(control));
-      closeStep("admin-console", () -> closeIfPresent(console));
+      closeStep("local-control", () -> closeIfPresent(activeControl));
+      closeStep("admin-console", () -> closeIfPresent(activeConsole));
       closeStep("launcher-api", () -> closeIfPresent(launcher));
+      closeListenersAndGroups();
       stopSchedulers();
       closeStep("returnee-observations", () -> {
         if (context != null) {
           context.stopReturneeExitObservations();
         }
       });
-      closeListenersAndGroups();
       closeStep("sqlite-write-lane", this::releaseLane);
       closeStep("save-guardian", () -> closeIfPresent(guardian));
       closeStep("game-context", () -> closeIfPresent(context));
