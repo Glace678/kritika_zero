@@ -65,37 +65,100 @@ public final class WaterZoneInteractionService {
       // R2 exports exact terrain cells in SW, SE, NE, NW order.
       if (vertices.size() == 4) {
         Vec a = vertices.get(0), b = vertices.get(1), c = vertices.get(2), d = vertices.get(3);
-        if (a.z() == b.z()
-            && b.x() == c.x()
-            && c.z() == d.z()
-            && d.x() == a.x()
-            && c.x() > a.x()
-            && c.z() > a.z()) {
-          double u = Math.clamp((p.x() - a.x()) / (c.x() - a.x()), 0.0, 1.0);
-          double v = Math.clamp((p.z() - a.z()) / (c.z() - a.z()), 0.0, 1.0);
-          return (1 - v) * ((1 - u) * a.y() + u * b.y()) + v * ((1 - u) * d.y() + u * c.y());
+        if (isAxisAlignedRect(a, b, c, d)) {
+          double u = clampedFraction(p.x(), a.x(), c.x());
+          double v = clampedFraction(p.z(), a.z(), c.z());
+          double south = lerpFinite(a.y(), b.y(), u);
+          double north = lerpFinite(d.y(), c.y(), u);
+          return lerpFinite(south, north, v);
         }
       }
+      return idwDepth(p);
+    }
+
+    private static boolean isAxisAlignedRect(Vec a, Vec b, Vec c, Vec d) {
+      return a.z() == b.z()
+          && b.x() == c.x()
+          && c.z() == d.z()
+          && d.x() == a.x()
+          && c.x() > a.x()
+          && c.z() > a.z();
+    }
+
+    private static double clampedFraction(double value, double min, double max) {
+      if (value <= min) {
+        return 0.0;
+      }
+      if (value >= max) {
+        return 1.0;
+      }
+      double span = max * 0.5 - min * 0.5;
+      double ratio = span > 0.0 ? (value * 0.5 - min * 0.5) / span : (value - min) / (max - min);
+      if (!Double.isFinite(ratio)) {
+        return value < max ? 0.0 : 1.0;
+      }
+      return Math.clamp(ratio, 0.0, 1.0);
+    }
+
+    private static double lerpFinite(double a, double b, double t) {
+      double value = (1.0 - t) * a + t * b;
+      if (!Double.isFinite(value)) {
+        return Math.max(a, b);
+      }
+      return Math.max(0.0, value);
+    }
+
+    private double idwDepth(Vec p) {
       int count = vertices.size();
-      double[] dists = new double[count];
-      double maxDist = 0.0;
+      double coordScale = Math.max(Math.abs(p.x()), Math.abs(p.z()));
+      double maxVertexDepth = 0.0;
       for (int i = 0; i < count; i++) {
         Vec v = vertices.get(i);
-        double dist = Math.hypot(v.x() - p.x(), v.z() - p.z());
-        if (dist <= 1e-5) {
+        double dx = v.x() - p.x();
+        double dz = v.z() - p.z();
+        if (Math.abs(dx) <= 1e-5 && Math.abs(dz) <= 1e-5 && Math.hypot(dx, dz) <= 1e-5) {
           return v.y();
         }
+        coordScale = Math.max(coordScale, Math.max(Math.abs(v.x()), Math.abs(v.z())));
+        maxVertexDepth = Math.max(maxVertexDepth, v.y());
+      }
+      if (coordScale == 0.0) {
+        return vertices.get(0).y();
+      }
+      double[] dists = new double[count];
+      double maxDist = 0.0;
+      double px = p.x() / coordScale;
+      double pz = p.z() / coordScale;
+      for (int i = 0; i < count; i++) {
+        Vec v = vertices.get(i);
+        double dist = Math.hypot(v.x() / coordScale - px, v.z() / coordScale - pz);
         dists[i] = dist;
         maxDist = Math.max(maxDist, dist);
       }
-      double numerator = 0.0, denominator = 0.0;
+      if (maxDist == 0.0) {
+        return vertices.get(0).y();
+      }
+      return weightedDepth(dists, maxDist, maxVertexDepth);
+    }
+
+    private double weightedDepth(double[] dists, double maxDist, double maxVertexDepth) {
+      int count = dists.length;
+      double[] weights = new double[count];
+      double totalWeight = 0.0;
       for (int i = 0; i < count; i++) {
         double norm = dists[i] / maxDist;
         double weight = 1.0 / Math.max(1e-10, norm * norm);
-        numerator += vertices.get(i).y() * weight;
-        denominator += weight;
+        weights[i] = weight;
+        totalWeight += weight;
       }
-      return numerator / denominator;
+      double depth = 0.0;
+      for (int i = 0; i < count; i++) {
+        depth += vertices.get(i).y() * (weights[i] / totalWeight);
+      }
+      if (!Double.isFinite(depth)) {
+        return maxVertexDepth;
+      }
+      return Math.max(0.0, depth);
     }
 
     public boolean wade(Vec p) {

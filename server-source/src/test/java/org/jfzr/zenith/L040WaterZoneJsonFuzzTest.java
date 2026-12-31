@@ -230,12 +230,61 @@ public final class L040WaterZoneJsonFuzzTest {
     check(zones.getFirst().vertices().size() == 4, "valid nav-v2 vertex count preserved");
   }
 
+  private static void testEmptyPolygonValidation() throws Exception {
+    List<Zone> validBareEmpty = loadJson("{\"zones\":[{\"polygon\":[],\"depth\":[]}]}");
+    check(validBareEmpty.isEmpty(), "bare empty placeholder must remain accepted");
+
+    List<Zone> validZeroEmpty =
+        loadJson(
+            "{\"zones\":[{\"map\":\"empty_zero\",\"surfaceY\":0.0,\"limit\":0.0,\"drag\":0.0,"
+                + "\"polygon\":[],\"depth\":[]}]}");
+    check(validZeroEmpty.isEmpty(), "empty placeholder with valid zero fields must remain accepted");
+
+    expectSqlFailure(
+        "{\"zones\":[{\"polygon\":[],\"depth\":[0.5]}]}",
+        "excess depth entries",
+        "empty polygon with non-empty depth must be rejected");
+    expectSqlFailure(
+        "{\"zones\":[{\"surfaceY\":1e500,\"polygon\":[],\"depth\":[]}]}",
+        "invalid navigation zone",
+        "empty polygon with non-finite surfaceY must be rejected");
+    expectSqlFailure(
+        "{\"zones\":[{\"limit\":-0.1,\"polygon\":[],\"depth\":[]}]}",
+        "invalid navigation zone",
+        "empty polygon with negative limit must be rejected");
+    expectSqlFailure(
+        "{\"zones\":[{\"limit\":1e500,\"polygon\":[],\"depth\":[]}]}",
+        "invalid navigation zone",
+        "empty polygon with non-finite limit must be rejected");
+    expectSqlFailure(
+        "{\"zones\":[{\"limit\":2.0,\"polygon\":[],\"depth\":[]}]}",
+        "invalid navigation zone",
+        "empty polygon with out-of-range limit must be rejected");
+    expectSqlFailure(
+        "{\"zones\":[{\"drag\":-0.1,\"polygon\":[],\"depth\":[]}]}",
+        "invalid navigation zone",
+        "empty polygon with negative drag must be rejected");
+    expectSqlFailure(
+        "{\"zones\":[{\"drag\":1e500,\"polygon\":[],\"depth\":[]}]}",
+        "invalid navigation zone",
+        "empty polygon with non-finite drag must be rejected");
+    expectSqlFailure(
+        "{\"zones\":[{\"drag\":15.0,\"polygon\":[],\"depth\":[]}]}",
+        "invalid navigation zone",
+        "empty polygon with out-of-range drag must be rejected");
+    expectSqlFailure(
+        "{\"zones\":[{\"map\":\"   \",\"polygon\":[],\"depth\":[]}]}",
+        "invalid navigation zone",
+        "empty polygon with blank map must be rejected");
+  }
+
   public static void main(String[] args) throws Exception {
     testExcessiveDepthEntriesRejected();
     testPolygonVertexCapAndFastFail();
     testEmptyZonesArrayCap();
     testUnicodeEscapeValidation();
     testNestingAndValidNavV2Compatibility();
+    testEmptyPolygonValidation();
     System.out.println("L040WaterZoneJsonFuzzTest PASS assertions=" + assertions);
   }
 }
