@@ -78,6 +78,14 @@ public final class RequestGroup {
   private record Binding(String domain, Request action, ScenePolicy policy) {}
 
   public static final class Compatibility implements Registrar {
+    public enum DispatchOutcome {
+      UNREGISTERED,
+      SOLO_DISABLED,
+      DENIED,
+      EXECUTED,
+      FAILED
+    }
+
     private final Binding[] standard = new Binding[SPACE];
     private final Binding[] solo = new Binding[SPACE];
     private final AtomicLong unregisteredHits = new AtomicLong();
@@ -111,6 +119,10 @@ public final class RequestGroup {
     }
 
     public boolean run(GameContext context, Session session, Packet packet) {
+      return dispatch(context, session, packet) == DispatchOutcome.EXECUTED;
+    }
+
+    public DispatchOutcome dispatch(GameContext context, Session session, Packet packet) {
       if (context == null || session == null || packet == null) {
         long hits = deniedHits.incrementAndGet();
         LOG.warn(
@@ -119,7 +131,7 @@ public final class RequestGroup {
             session == null,
             packet == null,
             hits);
-        return false;
+        return DispatchOutcome.DENIED;
       }
       int op = packet.opcode();
       if (op < 0 || op >= SPACE) {
@@ -130,14 +142,34 @@ public final class RequestGroup {
             packet.opcodeHex(),
             session.id(),
             hits);
-        return false;
+        return DispatchOutcome.DENIED;
       }
-      Binding binding = resolveBinding(context, session, packet, op);
+      Binding binding = standard[op];
       if (binding == null) {
-        return false;
+        Binding soloBinding = solo[op];
+        if (soloBinding == null) {
+          long hits = unregisteredHits.incrementAndGet();
+          LOG.warn(
+              "[RequestGroup] rejected unregistered opcode op={} session={} hits={}",
+              packet.opcodeHex(),
+              session.id(),
+              hits);
+          return DispatchOutcome.UNREGISTERED;
+        }
+        if (!isSoloEnabled(context)) {
+          long hits = restrictedHits.incrementAndGet();
+          LOG.warn(
+              "[RequestGroup] rejected solo-disabled opcode domain={} op={} session={} hits={}",
+              soloBinding.domain(),
+              packet.opcodeHex(),
+              session.id(),
+              hits);
+          return DispatchOutcome.SOLO_DISABLED;
+        }
+        binding = soloBinding;
       }
       if (!passesSecurityGates(binding, session, packet, op)) {
-        return false;
+        return DispatchOutcome.DENIED;
       }
       return executeIsolated(binding, context, session, packet);
     }
@@ -197,34 +229,6 @@ public final class RequestGroup {
       }
     }
 
-    private Binding resolveBinding(GameContext context, Session session, Packet packet, int op) {
-      Binding binding = standard[op];
-      if (binding != null) {
-        return binding;
-      }
-      Binding soloBinding = solo[op];
-      if (soloBinding == null) {
-        long hits = unregisteredHits.incrementAndGet();
-        LOG.warn(
-            "[RequestGroup] rejected unregistered opcode op={} session={} hits={}",
-            packet.opcodeHex(),
-            session.id(),
-            hits);
-        return null;
-      }
-      if (!isSoloEnabled(context)) {
-        long hits = restrictedHits.incrementAndGet();
-        LOG.warn(
-            "[RequestGroup] rejected solo-disabled opcode domain={} op={} session={} hits={}",
-            soloBinding.domain(),
-            packet.opcodeHex(),
-            session.id(),
-            hits);
-        return null;
-      }
-      return soloBinding;
-    }
-
     private boolean passesSecurityGates(Binding binding, Session session, Packet packet, int op) {
       if (session.isRevoked()) {
         auditDenied("session_revoked", binding, session, packet);
@@ -259,10 +263,12 @@ public final class RequestGroup {
           hits);
     }
 
-    private boolean executeIsolated(
+    private DispatchOutcome executeIsolated(
         Binding binding, GameContext context, Session session, Packet packet) {
       try {
-        return binding.action().handle(context, session, packet);
+        return binding.action().handle(context, session, packet)
+            ? DispatchOutcome.EXECUTED
+            : DispatchOutcome.FAILED;
       } catch (Exception failure) {
         long hits = executionFailureHits.incrementAndGet();
         LOG.error(
@@ -272,7 +278,7 @@ public final class RequestGroup {
             session.id(),
             failure.getClass().getSimpleName(),
             hits);
-        return false;
+        return DispatchOutcome.FAILED;
       }
     }
 

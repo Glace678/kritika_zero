@@ -21,7 +21,9 @@ import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.P4FeatureRouter;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
+import org.jfzr.gateway.RequestGroup.Compatibility.DispatchOutcome;
 import org.jfzr.gateway.RequestGroup.ScenePolicy;
+import org.jfzr.gateway.SceneOwnership;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -97,6 +99,10 @@ public final class L047RequestGroupCompatTest {
 
     require("character.mail".equals(compat.domainOf(OP_MAIL_LIST, false)), "retain mail domain");
     require(compat.policyOf(OP_MAIL_LIST, false) == ScenePolicy.ANY, "mail policy must be ANY");
+    require(
+        SceneOwnership.defaultPolicyForDomain("character.mail", true, false)
+            == SceneOwnership.ScenePolicy.IN_GAME_ANY,
+        "SceneOwnership character.mail policy must align with RequestGroup");
     require(compat.domainOf(OP_BANK_INIT, false) == null, "solo bank hidden when solo disabled");
     require("character.bank".equals(compat.domainOf(OP_BANK_INIT, true)), "retain bank domain");
     require(compat.policyOf(OP_BANK_INIT, true) == ScenePolicy.TOWN_ONLY, "bank policy TOWN_ONLY");
@@ -170,18 +176,30 @@ public final class L047RequestGroupCompatTest {
 
     Session session = selectedTownSession(channel, actor);
     appender.list.clear();
-    require(!compat.run(vanillaCtx, session, new Packet(OP_UNKNOWN, new byte[0])), "unknown op");
+    require(
+        compat.dispatch(vanillaCtx, session, new Packet(OP_UNKNOWN, new byte[0]))
+            == DispatchOutcome.UNREGISTERED,
+        "unknown op must return UNREGISTERED");
     require(compat.unregisteredHits() == 1L, "unregisteredHits must increment");
     require(
         hasMessage(appender.list, "rejected unregistered opcode", "0xBEEF"),
         "unregistered audit must contain opcodeHex");
 
-    require(!compat.run(vanillaCtx, session, new Packet(OP_REPAIR, new byte[0])), "solo disabled");
+    require(
+        compat.dispatch(vanillaCtx, session, new Packet(OP_REPAIR, new byte[0]))
+            == DispatchOutcome.SOLO_DISABLED,
+        "solo disabled must return SOLO_DISABLED");
     require(compat.restrictedHits() == 1L, "restrictedHits must increment");
     require(
         hasMessage(appender.list, "rejected solo-disabled opcode", "0xD1E1"),
         "solo-disabled audit must contain opcodeHex");
     require(calls.get() == 0, "handler must not run for unknown or disabled solo opcodes");
+    require(
+        !EconomyPacketRouter.tryHandle(vanillaCtx, session, new Packet(OP_UNKNOWN, new byte[0])),
+        "EconomyPacketRouter must return false for unregistered opcode");
+    require(
+        !EconomyPacketRouter.tryHandle(vanillaCtx, session, new Packet(OP_REPAIR, new byte[] {0})),
+        "EconomyPacketRouter must return false for solo-disabled opcode");
   }
 
   private static void verifySessionCharacterLoadingAndSceneGates(
@@ -211,8 +229,13 @@ public final class L047RequestGroupCompatTest {
         !compat.run(soloCtx, preChar, new Packet(OP_OPTION_UPDATE, new byte[0])),
         "0xF969 must require character");
     require(
-        !compat.run(soloCtx, preChar, new Packet(OP_MAIL_LIST, new byte[0])),
+        compat.dispatch(soloCtx, preChar, new Packet(OP_MAIL_LIST, new byte[0]))
+            == DispatchOutcome.DENIED,
         "mail must require character");
+    require(
+        EconomyPacketRouter.tryHandle(soloCtx, preChar, new Packet(OP_REPAIR, new byte[] {0})),
+        "EconomyPacketRouter must claim registered pre-character 0xD1E1");
+    require(channel.readOutbound() == null, "pre-character 0xD1E1 must emit no outbound reply");
 
     Session session = selectedTownSession(channel, actor);
     require(session.gate().open("sector_load"), "loading gate must open");
@@ -271,8 +294,9 @@ public final class L047RequestGroupCompatTest {
     Session session = selectedTownSession(channel, actor);
     appender.list.clear();
     require(
-        !compat.run(soloCtx, session, new Packet(OP_REPAIR, new byte[0])),
-        "RuntimeException must be isolated and return false");
+        compat.dispatch(soloCtx, session, new Packet(OP_REPAIR, new byte[0]))
+            == DispatchOutcome.FAILED,
+        "RuntimeException must be isolated and return FAILED");
     require(compat.executionFailureHits() == 1L, "executionFailureHits must increment");
     boolean sawSanitizedError = false;
     for (ILoggingEvent event : appender.list) {
@@ -317,13 +341,15 @@ public final class L047RequestGroupCompatTest {
         dungeonSession.villageEntry(false);
         dungeonSession.dungeonRunId("run-dungeon-9");
         require(
-            !EconomyPacketRouter.tryHandle(
+            EconomyPacketRouter.tryHandle(
                 soloCtx, dungeonSession, new Packet(OP_BANK_INIT, new byte[0])),
-            "EconomyPacketRouter must block bank in dungeon");
+            "EconomyPacketRouter must claim and block bank in dungeon");
+        require(channel.readOutbound() == null, "blocked bank in dungeon must emit no reply");
         require(
-            !EconomyPacketRouter.tryHandle(
+            EconomyPacketRouter.tryHandle(
                 soloCtx, dungeonSession, new Packet(OP_REPAIR, new byte[] {0})),
-            "EconomyPacketRouter must block order in dungeon");
+            "EconomyPacketRouter must claim and block order in dungeon");
+        require(channel.readOutbound() == null, "blocked order in dungeon must emit no reply");
         require(
             EconomyPacketRouter.tryHandle(
                 soloCtx, dungeonSession, new Packet(OP_MAIL_LIST, new byte[0])),
