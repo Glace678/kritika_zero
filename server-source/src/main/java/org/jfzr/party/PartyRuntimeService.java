@@ -5,6 +5,11 @@
 
 package org.jfzr.party;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -17,7 +22,12 @@ import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.StageCombatPowerCalculator;
@@ -31,12 +41,14 @@ import org.jfzr.party.PartyModels.Status;
 import org.jfzr.party.PartyState.LeaderReconcile;
 import org.jfzr.party.PartyState.MutableMember;
 import org.jfzr.party.PartyState.MutableParty;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageEntryResourceTxn;
 import org.jfzr.world.stage.StageGraph;
 import org.jfzr.world.stage.StageReferences;
 import org.jfzr.world.stage.UniversalStageCatalog;
@@ -50,6 +62,21 @@ public final class PartyRuntimeService {
 
   public record MemberMazeEligibility(long combatPower, int maxUnlockedStep) {
     public static final int UNLIMITED_STEP = Integer.MAX_VALUE;
+  }
+
+  public record EntryPrereqResult(boolean allowed, String reason) {
+    public static final EntryPrereqResult OK = new EntryPrereqResult(true, "");
+
+    public static EntryPrereqResult deny(String reason) {
+      String safe = (reason == null || reason.isBlank()) ? "ENTRY_PREREQ_FAILED" : reason;
+      return new EntryPrereqResult(false, safe);
+    }
+  }
+
+  @FunctionalInterface
+  public interface MemberEntryValidator {
+    EntryPrereqResult validate(
+        Session memberSession, String stageId, int stageHash, int difficulty, int parallelMazeStep);
   }
 
   public record RejoinResult(
@@ -77,6 +104,7 @@ public final class PartyRuntimeService {
   private final PartyState state;
   private final BiPredicate<Session, String> warpGateValidator;
   private final Function<Session, MemberMazeEligibility> memberEligibility;
+  private final MemberEntryValidator memberEntryValidator;
 
   public PartyRuntimeService(GameContext ctx) {
     this(
@@ -89,6 +117,7 @@ public final class PartyRuntimeService {
         extractMaze(ctx),
         buildStageGraphLookup(ctx),
         buildDefaultEligibility(ctx),
+        buildDefaultEntryValidator(ctx),
         DEFAULT_DISCONNECT_GRACE_MS,
         System::nanoTime,
         System::currentTimeMillis,
@@ -184,6 +213,26 @@ public final class PartyRuntimeService {
       LongSupplier clockNs,
       LongSupplier clockMs,
       Function<Session, MemberProfile> profileResolver) {
+    this(sessions, roomInvites, knownStage, sink, warpGateValidator,
+        stageHashToId, maze, stageGraphLookup, memberEligibility, null,
+        disconnectGraceMs, clockNs, clockMs, profileResolver);
+  }
+
+  public PartyRuntimeService(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      Predicate<String> knownStage,
+      BiConsumer<Session, Packet> sink,
+      BiPredicate<Session, String> warpGateValidator,
+      Map<Integer, String> stageHashToId,
+      StageReferences.Maze maze,
+      Function<String, StageGraph> stageGraphLookup,
+      Function<Session, MemberMazeEligibility> memberEligibility,
+      MemberEntryValidator memberEntryValidator,
+      long disconnectGraceMs,
+      LongSupplier clockNs,
+      LongSupplier clockMs,
+      Function<Session, MemberProfile> profileResolver) {
     this.state =
         new PartyState(
             Objects.requireNonNull(sessions),
@@ -204,6 +253,7 @@ public final class PartyRuntimeService {
                 this.state.knownStage.test(session.currentStage())
                     && PartyModels.isValidWarpGateId(gateId);
     this.memberEligibility = memberEligibility;
+    this.memberEntryValidator = memberEntryValidator;
   }
 
   private static Map<Integer, String> buildStageHashToId(GameContext ctx) {
@@ -246,8 +296,329 @@ public final class PartyRuntimeService {
     }
     return session -> {
       long power = resolveSessionCombatPower(ctx, session);
-      return new MemberMazeEligibility(power, MemberMazeEligibility.UNLIMITED_STEP);
+      int maxStep = resolveMaxUnlockedMazeStep(ctx, session);
+      return new MemberMazeEligibility(power, maxStep);
     };
+  }
+
+  private static int resolveMaxUnlockedMazeStep(GameContext ctx, Session session) {
+    if (ctx == null || session == null || session.characterId() <= 0) {
+      return 0;
+    }
+    int persisted = readPersistedMazeUnlockedStep(ctx.database(), session.characterId());
+    if (persisted > 0) {
+      return persisted;
+    }
+    StageReferences.Maze maze = extractMaze(ctx);
+    if (maze == null || maze.steps().isEmpty()) {
+      return 0;
+    }
+    int baseStep = maze.rules().baseClearStep();
+    if (baseStep > 0 && maze.steps().contains(baseStep)) {
+      return baseStep;
+    }
+    return maze.steps().stream().mapToInt(Integer::intValue).min().orElse(0);
+  }
+
+  private static int readPersistedMazeUnlockedStep(Database db, long characterId) {
+    if (db == null || characterId <= 0) {
+      return 0;
+    }
+    String sql =
+        "SELECT state_key, level_value FROM p12_progression_state WHERE character_id=? "
+            + "AND state_key IN ('parallel_maze_unlocked_step','parallel_maze_max_step',"
+            + "'parallel_maze_max_clear_step')";
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "p12_progression_state")) {
+        return 0;
+      }
+      int best = 0;
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            String key = rs.getString(1);
+            int val = Math.max(0, rs.getInt(2));
+            int unlocked = "parallel_maze_max_clear_step".equals(key) ? val + 1 : val;
+            best = Math.max(best, unlocked);
+          }
+        }
+      }
+      return best;
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-maze] unlocked step lookup failed char={}: {}", characterId, ex.getMessage());
+      return 0;
+    }
+  }
+
+  private static MemberEntryValidator buildDefaultEntryValidator(GameContext ctx) {
+    if (ctx == null) {
+      return null;
+    }
+    return (session, stageId, stageHash, difficultyWire, parallelMazeStep) ->
+        validateDefaultMemberEntry(ctx, session, stageId, stageHash, difficultyWire, parallelMazeStep);
+  }
+
+  private static EntryPrereqResult validateDefaultMemberEntry(
+      GameContext ctx,
+      Session session,
+      String stageId,
+      int stageHash,
+      int difficultyWire,
+      int parallelMazeStep) {
+    if (!PartyState.isActiveGameSession(session)) {
+      return EntryPrereqResult.deny("MEMBER_OFFLINE");
+    }
+    StageLicenseDao licenses = ctx.stageLicenses();
+    if (licenses == null) {
+      return EntryPrereqResult.OK;
+    }
+    StageLicenseDao.Stage stage = resolveStageSafely(licenses, stageHash, stageId);
+    if (stage == null || !"STAGE".equalsIgnoreCase(stage.type())) {
+      return EntryPrereqResult.OK;
+    }
+    CharacterDao.Character character = findCharacterSafely(ctx.characters(), session.characterId());
+    if (character == null) {
+      return EntryPrereqResult.deny("CHARACTER_NOT_FOUND");
+    }
+    if (!isLevelInRange(stage.enterLevels(), character.level())) {
+      return EntryPrereqResult.deny("LEVEL_OUT_OF_RANGE:" + character.level() + ":" + stage.enterLevels());
+    }
+    EntryPrereqResult licenseCheck = checkStageLicenseReadOnly(licenses, character.id(), stage.id(), difficultyWire);
+    if (!licenseCheck.allowed()) {
+      return licenseCheck;
+    }
+    EntryPrereqResult fatigueCheck = checkFatigueReadOnly(ctx, character.id(), stage.id());
+    if (!fatigueCheck.allowed()) {
+      return fatigueCheck;
+    }
+    return checkDailyAndMazeTicketsReadOnly(ctx, character, stage.id(), parallelMazeStep);
+  }
+
+  private static StageLicenseDao.Stage resolveStageSafely(
+      StageLicenseDao licenses, int stageHash, String stageId) {
+    try {
+      if (stageHash != 0) {
+        StageLicenseDao.Stage byHash = licenses.stageByHash(stageHash);
+        if (byHash != null) {
+          return byHash;
+        }
+      }
+      if (stageId != null && !stageId.isBlank()) {
+        return licenses.stageByHash(ItemHash.of(stageId));
+      }
+      return null;
+    } catch (RuntimeException ex) {
+      log.debug("[party-entry] stage lookup skipped hash={} stageId={}: {}", stageHash, stageId, ex.getMessage());
+      return null;
+    }
+  }
+
+  private static EntryPrereqResult checkStageLicenseReadOnly(
+      StageLicenseDao licenses, long characterId, String stageId, int difficultyWire) {
+    try {
+      String difficultyName = licenses.difficulty(difficultyWire);
+      if (difficultyName == null || difficultyName.isBlank()) {
+        return EntryPrereqResult.deny("INVALID_DIFFICULTY:" + difficultyWire);
+      }
+      if (!licenses.allowed(characterId, stageId, difficultyName)) {
+        return EntryPrereqResult.deny("STAGE_LICENSE_DENIED:" + stageId + ":" + difficultyName);
+      }
+      return EntryPrereqResult.OK;
+    } catch (RuntimeException ex) {
+      log.warn("[party-entry] license check failed char={} stage={}: {}", characterId, stageId, ex.getMessage());
+      return EntryPrereqResult.deny("STAGE_LICENSE_CHECK_ERROR");
+    }
+  }
+
+  private static EntryPrereqResult checkFatigueReadOnly(
+      GameContext ctx, long characterId, String stageId) {
+    Database db = ctx.database();
+    if (db == null || ctx.stageInfos() == null) {
+      return EntryPrereqResult.OK;
+    }
+    boolean enforceFatigue = !db.solo().enabled() || StageEntryResourceTxn.enforceFatigueInSolo(ctx.stageInfos());
+    if (!enforceFatigue) {
+      return EntryPrereqResult.OK;
+    }
+    int fatigueCost = StageEntryResourceTxn.fatigueCostForStage(ctx.stageInfos(), stageId);
+    if (fatigueCost <= 0) {
+      return EntryPrereqResult.OK;
+    }
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "character_fatigue")
+          || !TradeModels.tableExists(conn, "fatigue_rule")) {
+        return EntryPrereqResult.deny("INSUFFICIENT_FATIGUE:0<" + fatigueCost);
+      }
+      long available = readAvailableFatigue(conn, db, characterId, DailyGrants.businessDay());
+      if (available < fatigueCost) {
+        return EntryPrereqResult.deny("INSUFFICIENT_FATIGUE:" + available + "<" + fatigueCost);
+      }
+      return EntryPrereqResult.OK;
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-entry] fatigue check failed char={} stage={}: {}", characterId, stageId, ex.getMessage());
+      return EntryPrereqResult.deny("FATIGUE_CHECK_ERROR");
+    }
+  }
+
+  private static long readAvailableFatigue(
+      Connection conn, Database db, long characterId, LocalDate today) throws SQLException {
+    String sql =
+        "SELECT r.base_max, f.base_spent, f.membership_spent, f.business_day "
+            + "FROM fatigue_rule r LEFT JOIN character_fatigue f ON f.character_id=? WHERE r.id=1";
+    int baseMax;
+    int baseSpent = 0;
+    int memberSpent = 0;
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return 0L;
+        }
+        baseMax = rs.getInt(1);
+        String day = rs.getString(4);
+        if (day != null && day.compareTo(today.toString()) >= 0) {
+          baseSpent = rs.getInt(2);
+          memberSpent = rs.getInt(3);
+        }
+      }
+    }
+    int memberMax = readVipBonusFatigueReadOnly(conn, db, characterId);
+    long baseAvail = Math.max(0, baseMax - baseSpent);
+    long memberAvail = memberMax < 0 ? 0L : Math.max(0, memberMax - memberSpent);
+    return baseAvail + memberAvail;
+  }
+
+  private static int readVipBonusFatigueReadOnly(
+      Connection conn, Database db, long characterId) throws SQLException {
+    VipEffectsDao.Active vip = new VipEffectsDao(db).activeForCharacter(characterId);
+    if (vip == null || !vip.membership()) {
+      return -1;
+    }
+    if (!TradeModels.tableExists(conn, "vip_fatigue_rule")
+        || !TradeModels.tableExists(conn, "vip_level_rule")) {
+      return -1;
+    }
+    String sql =
+        "SELECT f.bonus FROM vip_fatigue_rule f JOIN vip_level_rule r "
+            + "ON r.tier=f.vip_step AND r.sub=f.step_level WHERE r.level=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, vip.level());
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
+    }
+  }
+
+  private static EntryPrereqResult checkDailyAndMazeTicketsReadOnly(
+      GameContext ctx, CharacterDao.Character character, String stageId, int parallelMazeStep) {
+    Database db = ctx.database();
+    if (db == null) {
+      return EntryPrereqResult.OK;
+    }
+    int maxDaily = readMaxDailyPlayCountSafely(db, stageId);
+    if (maxDaily > 0) {
+      int used = readDailyEntriesSafely(db, character.id(), stageId, DailyGrants.businessDay());
+      if (used >= maxDaily) {
+        return EntryPrereqResult.deny("DAILY_PLAY_LIMIT_REACHED:" + used + "/" + maxDaily);
+      }
+    }
+    StageReferences.Maze maze = extractMaze(ctx);
+    if (parallelMazeStep <= 0 || maze == null || !maze.id().equals(stageId)) {
+      return EntryPrereqResult.OK;
+    }
+    ParallelMazeRules.Step step = maze.rules().levels().get(parallelMazeStep);
+    if (step == null) {
+      return EntryPrereqResult.OK;
+    }
+    if (step.entranceFee() > 0 && character.gold() < step.entranceFee()) {
+      return EntryPrereqResult.deny("INSUFFICIENT_ENTRANCE_FEE");
+    }
+    return checkRequiredItemsReadOnly(db, character.id(), step.items());
+  }
+
+  private static int readMaxDailyPlayCountSafely(Database db, String stageId) {
+    try {
+      return StageEntryResourceTxn.parsePositiveInt(
+          StageEntryResourceTxn.readStageColumn(db, "MaxDailyPlayCount", stageId));
+    } catch (RuntimeException ex) {
+      return 0;
+    }
+  }
+
+  private static int readDailyEntriesSafely(
+      Database db, long characterId, String stageId, LocalDate day) {
+    String sql =
+        "SELECT COUNT(*) FROM character_dungeon_entry "
+            + "WHERE character_id=? AND stage_id=? AND substr(entered_at,1,10)=?";
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "character_dungeon_entry")) {
+        return 0;
+      }
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setLong(1, characterId);
+        ps.setString(2, stageId);
+        ps.setString(3, day.toString());
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getInt(1) : 0;
+        }
+      }
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-entry] daily entry lookup failed char={} stage={}: {}", characterId, stageId, ex.getMessage());
+      return Integer.MAX_VALUE;
+    }
+  }
+
+  private static EntryPrereqResult checkRequiredItemsReadOnly(
+      Database db, long characterId, Map<String, Integer> requiredItems) {
+    if (requiredItems == null || requiredItems.isEmpty()) {
+      return EntryPrereqResult.OK;
+    }
+    String sql =
+        "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+            + "WHERE character_id=? AND item_id=? AND equipped=0 AND stack_count>0";
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "character_inventory")) {
+        return EntryPrereqResult.deny("MISSING_ENTRY_TICKET");
+      }
+      for (Map.Entry<String, Integer> entry : requiredItems.entrySet()) {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+          ps.setLong(1, characterId);
+          ps.setString(2, entry.getKey());
+          try (ResultSet rs = ps.executeQuery()) {
+            long have = rs.next() ? rs.getLong(1) : 0L;
+            if (have < entry.getValue()) {
+              return EntryPrereqResult.deny("MISSING_ENTRY_TICKET:" + entry.getKey());
+            }
+          }
+        }
+      }
+      return EntryPrereqResult.OK;
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-entry] ticket check failed char={}: {}", characterId, ex.getMessage());
+      return EntryPrereqResult.deny("TICKET_CHECK_ERROR");
+    }
+  }
+
+  private static boolean isLevelInRange(String range, int level) {
+    if (range == null || range.isBlank()) {
+      return true;
+    }
+    String text = range.trim();
+    if (!text.startsWith("(") || !text.endsWith(")")) {
+      return false;
+    }
+    String[] bounds = text.substring(1, text.length() - 1).split(",");
+    if (bounds.length != 2) {
+      return false;
+    }
+    try {
+      int min = Integer.parseInt(bounds[0].trim());
+      int max = Integer.parseInt(bounds[1].trim());
+      return level >= min && level <= max;
+    } catch (NumberFormatException invalidRange) {
+      return false;
+    }
   }
 
   private static long resolveSessionCombatPower(GameContext ctx, Session session) {
@@ -878,6 +1249,9 @@ public final class PartyRuntimeService {
           error = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
         } else {
           error = validateMazeEntryLocked(p, parallelMazeStep);
+          if (error == null) {
+            error = validateAllMembersEntryPrereqsLocked(p, parallelMazeStep);
+          }
           if (error != null) {
             emitMazeRejection = true;
           } else {
@@ -940,7 +1314,8 @@ public final class PartyRuntimeService {
     for (MutableMember m : p.members.values()) {
       Session memberSession = state.findSessionByCharId(m.charId);
       if (memberSession == null) {
-        continue;
+        return new ActionResult(
+            Status.INVALID_STATE, 9, "MAZE_MEMBER_OFFLINE:" + m.name, p.snapshot());
       }
       MemberMazeEligibility elig = resolveMemberEligibility(memberSession, m);
       ParallelMazeRules.EntryCheck check =
@@ -954,6 +1329,27 @@ public final class PartyRuntimeService {
         return new ActionResult(
             Status.INVALID_STATE, 9,
             "MAZE_STEP_LOCKED:" + m.name + ":max=" + elig.maxUnlockedStep(), p.snapshot());
+      }
+    }
+    return null;
+  }
+
+  private ActionResult validateAllMembersEntryPrereqsLocked(MutableParty p, int parallelMazeStep) {
+    if (memberEntryValidator == null) {
+      return null;
+    }
+    for (MutableMember m : p.members.values()) {
+      Session memberSession = state.findSessionByCharId(m.charId);
+      if (memberSession == null) {
+        return new ActionResult(
+            Status.INVALID_STATE, 9, "ENTRY_PREREQ_DENIED:" + m.name + ":MEMBER_OFFLINE", p.snapshot());
+      }
+      EntryPrereqResult check =
+          memberEntryValidator.validate(memberSession, p.stageId, p.stageHash, p.difficulty, parallelMazeStep);
+      if (check == null || !check.allowed()) {
+        String reason = check == null ? "ENTRY_PREREQ_FAILED" : check.reason();
+        return new ActionResult(
+            Status.INVALID_STATE, 9, "ENTRY_PREREQ_DENIED:" + m.name + ":" + reason, p.snapshot());
       }
     }
     return null;
@@ -1210,7 +1606,9 @@ public final class PartyRuntimeService {
       }
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, false);
     }
-    if (!validateAllMembersForEnterLocked(p)) {
+    if (!validateAllMembersForEnterLocked(p)
+        || validateMazeEntryLocked(p, p.parallelMazeStep) != null
+        || validateAllMembersEntryPrereqsLocked(p, p.parallelMazeStep) != null) {
       resetEnterWaitingLocked(p);
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, true);
     }
@@ -1386,6 +1784,8 @@ public final class PartyRuntimeService {
           String resolvedStageId = null;
           if (state.dungeonSync.hasActiveRun(p.serial)) {
             error = new ActionResult(Status.INVALID_STATE, 9, "RUN_IN_PROGRESS", p.snapshot());
+          } else if (p.enterWaiting) {
+            error = new ActionResult(Status.INVALID_STATE, 9, "ENTER_WAITING", p.snapshot());
           } else if (stageHash != 0 && !state.stageHashToId.isEmpty()) {
             resolvedStageId = state.resolveStageId(stageHash);
             if (resolvedStageId == null || resolvedStageId.isBlank()) {
