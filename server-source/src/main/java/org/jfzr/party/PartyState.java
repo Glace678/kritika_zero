@@ -335,7 +335,7 @@ final class PartyState {
   void bridgeCreateRoom(MutableParty p, int leaderCharId) {
     String stage = p.stageId == null || p.stageId.isBlank() ? "Village" : p.stageId;
     var view = roomInvites.act(leaderCharId, "/room create " + stage, knownStage, System.nanoTime());
-    if (!view.code().isEmpty()) {
+    if ("CREATED".equals(view.status()) && !view.code().isEmpty()) {
       p.roomCode = view.code();
     }
   }

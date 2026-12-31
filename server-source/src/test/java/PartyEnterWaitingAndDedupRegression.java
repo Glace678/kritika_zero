@@ -47,13 +47,21 @@ public final class PartyEnterWaitingAndDedupRegression {
 
   private static PartyRuntimeService makePartyServiceWithClock(
       SessionManager sessions, BiConsumer<Session, Packet> sink, LongSupplier clockNs) {
+    return makePartyServiceWithClock(sessions, new RoomInviteLobbyService(), sink, clockNs);
+  }
+
+  private static PartyRuntimeService makePartyServiceWithClock(
+      SessionManager sessions,
+      RoomInviteLobbyService roomInvites,
+      BiConsumer<Session, Packet> sink,
+      LongSupplier clockNs) {
     try {
       Constructor<PartyRuntimeService> ctor = PartyRuntimeService.class.getDeclaredConstructor(
           SessionManager.class, RoomInviteLobbyService.class, Predicate.class,
           BiConsumer.class, LongSupplier.class);
       ctor.setAccessible(true);
       return ctor.newInstance(
-          sessions, new RoomInviteLobbyService(), (Predicate<String>) st -> true, sink, clockNs);
+          sessions, roomInvites, (Predicate<String>) st -> true, sink, clockNs);
     } catch (Exception ex) {
       throw new AssertionError("构造带测试时钟的 PartyRuntimeService 失败", ex);
     }
@@ -297,11 +305,77 @@ public final class PartyEnterWaitingAndDedupRegression {
         "TTL 过期惰性清理后单队队列应释放并允许新申请，实际: " + afterPrune);
   }
 
+  private static void testBridgeCreateRoomDoesNotHijackExistingRoom() {
+    SessionManager sessions = new SessionManager();
+    RoomInviteLobbyService roomInvites = new RoomInviteLobbyService();
+    AtomicLong clock = new AtomicLong(30_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions, roomInvites, (peer, pkt) -> {}, clock::get);
+
+    Session bob = makeSession(sessions, 601, "Bob");
+    Session alice = makeSession(sessions, 602, "Alice");
+    Session charlie = makeSession(sessions, 603, "Charlie");
+    Session dave = makeSession(sessions, 604, "Dave");
+    Predicate<String> knownStage = st -> true;
+
+    var bobRoom = roomInvites.act(bob.characterId(), "/room create Stage1", knownStage, System.nanoTime());
+    check("CREATED".equals(bobRoom.status()) && !bobRoom.code().isEmpty(),
+        "Bob 应成功创建房间，实际: " + bobRoom);
+    String bobCode = bobRoom.code();
+
+    var aliceJoin = roomInvites.act(
+        alice.characterId(), "/room join " + bobCode, knownStage, System.nanoTime());
+    check("JOINED".equals(aliceJoin.status()) && bobCode.equals(aliceJoin.code()),
+        "Alice 应成功加入 Bob 房间，实际: " + aliceJoin);
+
+    var created = parties.createParty(alice, "HijackAttempt", "TownA", 101, "Stage1", 1, 4, "", true);
+    check(created.status() == PartyModels.Status.OK, "Alice 建队应返回 OK，实际: " + created);
+    check(created.party().roomCode().isEmpty(),
+        "Alice 已在他人房间内建队不应绑定外部房码，实际: " + created.party().roomCode());
+
+    var charlieJoin = parties.requestJoinParty(charlie, "Alice", "");
+    check(charlieJoin.status() == PartyModels.Status.OK, "Charlie 自动入队应成功");
+    var charlieStatus = roomInvites.act(charlie.characterId(), "/room status", knownStage, System.nanoTime());
+    check("NO_ROOM".equals(charlieStatus.status()) && !bobCode.equals(charlieStatus.code()),
+        "Charlie 不应被拉入 Bob 房间，实际: " + charlieStatus);
+
+    check(parties.invite(alice, "Dave").status() == PartyModels.Status.OK, "Alice 邀请 Dave 应成功");
+    check(parties.respondInvite(dave, 0).status() == PartyModels.Status.OK, "Dave 接受邀请应成功");
+    var daveStatus = roomInvites.act(dave.characterId(), "/room status", knownStage, System.nanoTime());
+    check("NO_ROOM".equals(daveStatus.status()) && !bobCode.equals(daveStatus.code()),
+        "通过邀请入队的 Dave 也不应被拉入 Bob 房间，实际: " + daveStatus);
+  }
+
+  private static void testBridgeCreateRoomBindsOwnRoomAndPullsMembers() {
+    SessionManager sessions = new SessionManager();
+    RoomInviteLobbyService roomInvites = new RoomInviteLobbyService();
+    AtomicLong clock = new AtomicLong(40_000_000_000L);
+    PartyRuntimeService parties = makePartyServiceWithClock(
+        sessions, roomInvites, (peer, pkt) -> {}, clock::get);
+
+    Session leader = makeSession(sessions, 701, "CleanLeader");
+    Session member = makeSession(sessions, 702, "CleanMember");
+    Predicate<String> knownStage = st -> true;
+
+    var created = parties.createParty(leader, "NormalParty", "TownA", 101, "Stage1", 1, 4, "", true);
+    check(created.status() == PartyModels.Status.OK, "正常建队应返回 OK");
+    String roomCode = created.party().roomCode();
+    check(roomCode != null && !roomCode.isEmpty(), "未入房队长建队应绑定自建房码");
+
+    check(parties.requestJoinParty(member, "CleanLeader", "").status() == PartyModels.Status.OK,
+        "后续成员入队应成功");
+    var memberStatus = roomInvites.act(member.characterId(), "/room status", knownStage, System.nanoTime());
+    check("STATUS".equals(memberStatus.status()) && roomCode.equals(memberStatus.code()),
+        "后续成员应自动同步进入自建房间，实际: " + memberStatus);
+  }
+
   public static void main(String[] args) {
     testAutoAcceptEnterWaitingBlocksOutsiderAndAllowsLaunch();
     testManualEnterWaitingBlocksAllPathsAllowsDeclineAndCancelRecovery();
     testDuplicateJoinAndSamePartyInviteDedupAndTtlExpiry();
     testPendingJoinCapacityLimitsAndLazyPrune();
+    testBridgeCreateRoomDoesNotHijackExistingRoom();
+    testBridgeCreateRoomBindsOwnRoomAndPullsMembers();
     System.out.println("PASS: PartyEnterWaitingAndDedupRegression");
   }
 }
