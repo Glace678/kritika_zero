@@ -319,6 +319,9 @@ final class CrossStageTransfer {
               session.playerSerial(), s[0], s[1], s[2], s[3], 0.0F, s[4]));
     }
     MonsterLootSync.purgeRunIfChanged(game.ctx, previousCharacterId, previousRunId, nextRunId);
+    if (session.gate() != null) {
+      session.gate().open("CrossStageTransfer(0x16B4)");
+    }
   }
 
   private static void emitCrossStagePackets(
