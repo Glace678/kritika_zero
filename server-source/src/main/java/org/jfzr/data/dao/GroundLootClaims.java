@@ -171,7 +171,7 @@ final class GroundLootClaims {
       applyEnhanceLevel(db, owner, item.enhanceLevel(), created);
     }
     if (!item.status().isEmpty()) {
-      applyStatus(db, item.status(), created);
+      applyStatus(db, owner, item, created);
     }
   }
 
@@ -206,25 +206,51 @@ final class GroundLootClaims {
     }
   }
 
-  private static void applyStatus(Connection db, Map<String, Double> status,
+  private static void applyStatus(Connection db, long owner, MonsterLootDao.Item item,
       List<FeatureDb.InventoryChange> entries) throws SQLException {
+    boolean hasIdentifySource = false;
     try (var insert = db.prepareStatement(
         "INSERT OR REPLACE INTO equipment_instance_status(instance_id,kind,status_key,value,source)"
-            + " VALUES(?,'STATUS',?,?,'monster-loot')")) {
+            + " VALUES(?,'STATUS',?,?,?)")) {
       for (var change : entries) {
-        insertGroundStatus(insert, change.item().id(), status);
+        hasIdentifySource |= insertGroundStatus(insert, change.item().id(), item);
       }
+    }
+    if (hasIdentifySource) {
+      markIdentifiedOptionChoice(db, owner, entries);
     }
   }
 
-  private static void insertGroundStatus(java.sql.PreparedStatement insert, long instance,
-      Map<String, Double> status) throws SQLException {
+  private static boolean insertGroundStatus(java.sql.PreparedStatement insert, long instance,
+      MonsterLootDao.Item item) throws SQLException {
+    boolean hasIdentifySource = false;
     insert.setLong(1, instance);
-    for (var field : status.entrySet()) {
+    for (var field : item.status().entrySet()) {
+      String source = item.statusSource(field.getKey());
       insert.setString(2, field.getKey());
       insert.setDouble(3, field.getValue());
+      insert.setString(4, source);
       if (insert.executeUpdate() != 1) {
         throw new SQLException("Ground item status was not persisted");
+      }
+      if (MonsterLootEquipment.IDENTIFY_STATUS_SOURCE.equals(source)) {
+        hasIdentifySource = true;
+      }
+    }
+    return hasIdentifySource;
+  }
+
+  private static void markIdentifiedOptionChoice(
+      Connection db, long owner, List<FeatureDb.InventoryChange> entries) throws SQLException {
+    try (var update = db.prepareStatement(
+        "UPDATE character_inventory SET option_choice=? WHERE character_id=? AND id=?")) {
+      update.setString(1, MonsterLootEquipment.IDENTIFY_STATUS_SOURCE);
+      update.setLong(2, owner);
+      for (var change : entries) {
+        update.setLong(3, change.item().id());
+        if (update.executeUpdate() != 1) {
+          throw new SQLException("Ground item identify option_choice was not persisted");
+        }
       }
     }
   }
