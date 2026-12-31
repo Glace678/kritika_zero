@@ -221,14 +221,14 @@ final class HomesteadInventoryBridge {
     execSavepoint(connection, "RELEASE SAVEPOINT " + name);
   }
 
-  static void grantItem(
+  static boolean grantItem(
       Connection connection, long owner, String itemId, String tabCode, String grade, int count)
       throws Exception {
     Phase9Endgame.require(owner > 0 && itemId != null && !itemId.isBlank() && count > 0);
     if (!hasTable(connection, "character_inventory")) {
       // Minimal test schemas (e.g. Phase18PlantDisplayProof) omit character_inventory;
       // p9_goods remains the authoritative ledger in those environments.
-      return;
+      return false;
     }
     Set<String> cols = inventoryColumns(connection);
     if (!cols.contains("character_id") || !cols.contains("item_id")) {
@@ -240,9 +240,10 @@ final class HomesteadInventoryBridge {
     int capacity = resolveCapacity(connection, owner, tab);
     if (!cols.contains("slot_index") || !cols.contains("tab")) {
       grantMinimal(connection, cols, owner, itemId, tabCode, count, capacity, meta.maxStack());
-      return;
+      return true;
     }
     grantSlotted(connection, cols, owner, itemId, tab, tabCode, grade, count, capacity, meta);
+    return true;
   }
 
   static boolean consumeItemById(Connection connection, long owner, String itemId, int count)
