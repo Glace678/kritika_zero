@@ -186,16 +186,56 @@ public final class SessionManager {
     if (closing == null) {
       return false;
     }
-    boolean removed = false;
-    String boundKey = closing.detachOwnedKey(this);
-    if (boundKey != null && !boundKey.isEmpty()) {
-      removed = this.activeGameByAccount.remove(boundKey, closing);
-    }
+    String boundKey = closing.ownershipKeyFor(this);
     String currentKey = normalizeAccount(closing.account());
+    boolean removed = false;
+    if (boundKey != null && !boundKey.isEmpty()) {
+      removed = releaseAccountOwnershipForKey(boundKey, closing);
+    }
     if (!currentKey.isEmpty() && !currentKey.equals(boundKey)) {
-      removed = this.activeGameByAccount.remove(currentKey, closing) || removed;
+      removed = releaseAccountOwnershipForKey(currentKey, closing) || removed;
     }
     return removed;
+  }
+
+  private boolean releaseAccountOwnershipForKey(String key, Session closing) {
+    boolean[] removedRef = new boolean[1];
+    this.activeGameByAccount.compute(
+        key,
+        (normalizedKey, existing) -> {
+          synchronized (closing.ownershipLock()) {
+            if (existing == closing) {
+              closing.clearAllOwnershipLocked(this, normalizedKey);
+              removedRef[0] = true;
+              return null;
+            }
+            if (closing.consumePendingCleanupLocked(this, normalizedKey)) {
+              removedRef[0] = existing == null;
+              return existing;
+            }
+            closing.clearOwnedLocked(this, normalizedKey);
+            return existing;
+          }
+        });
+    return removedRef[0];
+  }
+
+  void releaseAccountOwnershipOnRevoke(String normalizedKey, Session session) {
+    if (normalizedKey == null || normalizedKey.isEmpty() || session == null) {
+      return;
+    }
+    this.activeGameByAccount.compute(
+        normalizedKey,
+        (key, existing) -> {
+          synchronized (session.ownershipLock()) {
+            if (existing == session) {
+              session.transitionOwnedToPendingCleanup(this, key);
+              return null;
+            }
+            session.clearOwnedLocked(this, key);
+            return existing;
+          }
+        });
   }
 
   void releaseAccountOwnershipKey(String normalizedKey, Session session) {
@@ -215,7 +255,7 @@ public final class SessionManager {
         targets.add(session);
       }
     }
-    Session owner = this.activeGameByAccount.remove(key);
+    Session owner = this.activeGameByAccount.get(key);
     if (owner != null) {
       targets.add(owner);
     }
@@ -314,7 +354,6 @@ public final class SessionManager {
       return false;
     }
     session.revoke();
-    releaseAccountOwnership(session);
     session.leaveStageRoom();
     Channel channel = session.channel();
     if (channel != null && channel.isOpen()) {
