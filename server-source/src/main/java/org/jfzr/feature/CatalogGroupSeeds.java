@@ -97,6 +97,14 @@ final class CatalogGroupSeeds {
   }
 
   static void seedGenericCategory(Connection connection) throws Exception {
+    if (!CatalogProductSeeds.allowDevOverrides()) {
+      log.info(
+          "[feature] 跳过 GenericTest 测试分类归类（seedGenericCategory），如需调试请设置"
+              + " -Djfzr.catalog.allowDevOverrides=true");
+      return;
+    }
+    log.warn(
+        "[feature] 已启用开发覆盖开关 -Djfzr.catalog.allowDevOverrides=true，执行 GenericTest 分类归类");
     try (Statement statement = connection.createStatement()) {
       int executeUpdate =
           statement.executeUpdate(
@@ -123,9 +131,9 @@ final class CatalogGroupSeeds {
     try (Statement localStatement = connection.createStatement()) {
       int executeUpdate =
           localStatement.executeUpdate(
-              "UPDATE cash_product SET category_id=501, on_shelf=1, is_new=0 WHERE id IN (SELECT id"
-                  + " FROM cash_product   WHERE (product_id LIKE '%PET%' OR item_id LIKE '%PET%')  "
-                  + "   AND source <> 'GenericTest' ORDER BY id LIMIT 50)");
+              "UPDATE cash_product SET category_id = 501, is_new = 0 WHERE id IN (SELECT id"
+                  + " FROM cash_product WHERE (product_id LIKE '%PET%' OR item_id LIKE '%PET%')"
+                  + " AND source <> 'GenericTest' AND on_shelf = 1 ORDER BY id LIMIT 50)");
       if (executeUpdate > 0) {
         log.info(
             "[feature] \u5ba0\u7269\u9875(PET=501)\u5546\u54c1\u64ad\u79cd\uff1a{}"
