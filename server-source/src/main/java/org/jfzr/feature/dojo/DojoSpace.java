@@ -46,11 +46,19 @@ final class DojoSpace {
       if (!Double.isFinite(maximum) || maximum < 0) {
         throw new IllegalArgumentException("finite non-negative limit required");
       }
-      double length = norm();
-      if (length == 0 || length <= maximum) {
+      double max = Math.max(Math.abs(x), Math.max(Math.abs(y), Math.abs(z)));
+      if (max == 0) {
         return this;
       }
-      return new Point((x / length) * maximum, (y / length) * maximum, (z / length) * maximum);
+      double sx = x / max;
+      double sy = y / max;
+      double sz = z / max;
+      double unitNorm = Math.sqrt(sx * sx + sy * sy + sz * sz);
+      if (max <= maximum / unitNorm) {
+        return this;
+      }
+      return new Point(
+          (sx / unitNorm) * maximum, (sy / unitNorm) * maximum, (sz / unitNorm) * maximum);
     }
 
     Point floorUnit() {
@@ -75,6 +83,9 @@ final class DojoSpace {
 
   boolean sight(Point a, Point b) {
     if (a == null || b == null) {
+      return false;
+    }
+    if (!inBounds(a, 0) || !inBounds(b, 0)) {
       return false;
     }
     return !wall || !blocked(a, b, 0);
