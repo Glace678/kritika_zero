@@ -1358,6 +1358,9 @@ final class PvpMatchStore {
     if (zoneIndex < 0 || guildId <= 0L || characterId <= 0) {
       return new SiegeJoinOutcome(false, 0, 0, 0.0f);
     }
+    if (!verifySiegeGuildMembership(conn, guildId, characterId)) {
+      return new SiegeJoinOutcome(false, 0, 0, 0.0f);
+    }
     int roomSerial = findOrCreateSiegeRoom(conn, zoneIndex, characterId, now);
     if (roomSerial <= 0) {
       return new SiegeJoinOutcome(false, 0, 0, 0.0f);
@@ -1480,6 +1483,9 @@ final class PvpMatchStore {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
     if (!isJoinedSiegeMember(conn, zoneIndex, guildId, actorId)) {
+      return new SiegeKickOutcome(false, guildId, safeTarget);
+    }
+    if (!hasSiegeKickAuthority(conn, guildId, actorId)) {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
     SiegeEntryRow target = findSiegeEntryTarget(conn, zoneIndex, guildId, safeTarget);
@@ -1624,29 +1630,92 @@ final class PvpMatchStore {
     }
   }
 
-  static boolean refreshSiegeState(
-      Connection conn, int zoneIndexOrNeg, long guildIdOrZero, int scoreDelta,
-      int stepOverride, int characterId, long now) throws SQLException {
-    int zone = zoneIndexOrNeg;
-    long guild = guildIdOrZero;
-    if (zone < 0 || guild <= 0L) {
-      SiegeEntryRow active = findActiveSiegeEntry(conn, zoneIndexOrNeg, characterId);
-      if (active == null) {
-        return false;
+  private static boolean verifySiegeGuildMembership(
+      Connection conn, long guildId, int characterId) throws SQLException {
+    if (PvpMatchService.hasTable(conn, "guild_member")) {
+      String sql = "SELECT 1 FROM guild_member WHERE character_id=? AND guild_id=? LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, characterId);
+        ps.setLong(2, guildId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next();
+        }
       }
-      zone = active.zoneIndex();
-      guild = active.guildId();
     }
-    ensureSiegeResultRow(conn, zone, guild, now);
-    int nextStep = stepOverride > 0 ? stepOverride : (int) loadSiegeStep(conn, zone, guild)[0];
+    String conflictSql = "SELECT 1 FROM pvp_guild_siege_entry "
+        + "WHERE character_id=? AND state='JOINED' AND guild_id<>? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(conflictSql)) {
+      ps.setInt(1, characterId);
+      ps.setLong(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return !rs.next();
+      }
+    }
+  }
+
+  private static boolean hasSiegeKickAuthority(
+      Connection conn, long guildId, int actorId) throws SQLException {
+    if (!PvpMatchService.hasTable(conn, "guild_member")) {
+      return true;
+    }
+    if (!hasColumn(conn, "guild_member", "grade")) {
+      return false;
+    }
+    String sql = "SELECT grade FROM guild_member WHERE character_id=? AND guild_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, actorId);
+      ps.setLong(2, guildId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return false;
+        }
+        String grade = rs.getString(1);
+        return "MASTER".equalsIgnoreCase(grade) || "MANAGER".equalsIgnoreCase(grade);
+      }
+    }
+  }
+
+  static boolean refreshSiegeState(
+      Connection conn, int zoneIndexOrNeg, long guildIdOrZero, int characterId, long now)
+      throws SQLException {
+    if (characterId <= 0) {
+      return false;
+    }
+    SiegeEntryRow active = findActiveSiegeEntry(conn, zoneIndexOrNeg, characterId);
+    if (active == null) {
+      return false;
+    }
+    if (guildIdOrZero > 0L && active.guildId() != guildIdOrZero) {
+      return false;
+    }
+    if (!verifySiegeGuildMembership(conn, active.guildId(), characterId)) {
+      return false;
+    }
+    String sql = "UPDATE pvp_guild_siege_result SET updated_at=? WHERE zone_index=? AND guild_id=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, now);
+      ps.setInt(2, active.zoneIndex());
+      ps.setLong(3, active.guildId());
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static boolean applySiegeSettlementDelta(
+      Connection conn, int zoneIndex, long guildId, int scoreDelta, int stepOverride, long now)
+      throws SQLException {
+    if (zoneIndex < 0 || guildId <= 0L) {
+      return false;
+    }
+    ensureSiegeResultRow(conn, zoneIndex, guildId, now);
+    int nextStep = stepOverride > 0 ? stepOverride : (int) loadSiegeStep(conn, zoneIndex, guildId)[0];
     String sql = "UPDATE pvp_guild_siege_result SET score=MAX(0, score + ?), step=?, updated_at=? "
         + "WHERE zone_index=? AND guild_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, scoreDelta);
       ps.setInt(2, nextStep);
       ps.setLong(3, now);
-      ps.setInt(4, zone);
-      ps.setLong(5, guild);
+      ps.setInt(4, zoneIndex);
+      ps.setLong(5, guildId);
       return ps.executeUpdate() > 0;
     }
   }
