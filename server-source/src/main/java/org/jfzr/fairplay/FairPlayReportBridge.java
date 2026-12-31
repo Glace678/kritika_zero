@@ -53,6 +53,7 @@ public final class FairPlayReportBridge {
   public static final String TELEMETRY_SAMPLING_ALIAS_PROP = "jfzr.fairplay.telemetrySampling";
   public static final long MAX_MOBILITY_WINDOW_MS = 5_000L;
   private static final double TELEMETRY_POSITION_SCALE = 0.01;
+  private static final double TELEMETRY_EXTREME_SPEED_LIMIT = 10_000.0;
   private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
       new MotionFilter.Dynamics(32.0, 0.0, 10.0);
   private static final double DEFAULT_MOTION_UPPER_BOUND = 200_000.0;
@@ -347,6 +348,9 @@ public final class FairPlayReportBridge {
   public static void clearArchivedTelemetry() {
     synchronized (ARCHIVED_REVIEW_MONITORS) {
       ARCHIVED_REVIEW_MONITORS.clear();
+    }
+    synchronized (ACCOUNT_TELEMETRY) {
+      ACCOUNT_TELEMETRY.clear();
     }
   }
 
@@ -1483,8 +1487,8 @@ public final class FairPlayReportBridge {
     long nowNanos = nowMs * 1_000_000L;
     long eventNanos = nowNanos;
     long receiptNanos = nowNanos;
+    Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
     try {
-      Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
       if (state.telemetry == null) {
         ObservationStream retained = takeAccountTelemetry(session, nowMs);
         if (retained != null) {
@@ -1497,7 +1501,7 @@ public final class FairPlayReportBridge {
         if (state.telemetry.monitor().review()) {
           state.highRisk = true;
         }
-        archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
+        archiveReviewedMonitor(state.telemetry.monitor().snapshot(), nowMs);
         startNewTelemetryEpoch(state, scaledPos, nowNanos);
       } else if (state.telemetryLastEventNanos <= 0L
           || (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
@@ -1509,7 +1513,11 @@ public final class FairPlayReportBridge {
       long seq = ++state.telemetrySeq;
       MotionFilter.Frame frame =
           new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, scaledPos, Vec.ZERO);
-      state.telemetry.observeMotionOnly(frame);
+      Optional<MotionFilter.Innovation> update = state.telemetry.observeMotionOnly(frame);
+      if (update.isPresent() && update.get().velocity().length() > TELEMETRY_EXTREME_SPEED_LIMIT) {
+        throw new ArithmeticException(
+            "Rejected extreme scaled EKF velocity: " + update.get().velocity().length());
+      }
       state.telemetryLastEventNanos = eventNanos;
       state.telemetryLastReceiptNanos = receiptNanos;
       return Signal.OK;
@@ -1518,6 +1526,7 @@ public final class FairPlayReportBridge {
       state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
       state.telemetryLastReceiptNanos = Math.max(state.telemetryLastReceiptNanos, receiptNanos);
       recordExtremeMotion(state, intervalSec, 0.0, 0.0, ex);
+      handleExtremeMotionException(state, scaledPos, eventNanos, ex);
       return recordTelemetryArithmeticAnomaly(state, ex);
     } catch (IllegalArgumentException ex) {
       state.telemetryAnomalyCount++;
@@ -2005,12 +2014,27 @@ public final class FairPlayReportBridge {
     }
   }
 
+  private static void archiveTelemetryOnRemoval(SessionState state, long nowMs) {
+    SequentialMonitor snapshot = null;
+    synchronized (state) {
+      ObservationStream stream = state.telemetry;
+      state.telemetry = null;
+      if (stream != null && stream.monitor().review()) {
+        snapshot = stream.monitor().snapshot();
+      }
+    }
+    if (snapshot != null) {
+      archiveReviewedMonitor(snapshot, nowMs);
+    }
+  }
+
   static void evictStaleStates(long nowMs, long idleTtlMs, int maxEntries) {
     synchronized (STATE_EVICT_LOCK) {
       for (var entry : STATES.entrySet()) {
         SessionState state = entry.getValue();
-        if (nowMs - state.lastTouchMs > idleTtlMs || state.isClosedOrCollected()) {
-          STATES.remove(entry.getKey(), state);
+        boolean stale = nowMs - state.lastTouchMs > idleTtlMs || state.isClosedOrCollected();
+        if (stale && STATES.remove(entry.getKey(), state)) {
+          archiveTelemetryOnRemoval(state, nowMs);
         }
       }
       if (STATES.size() <= maxEntries) {
@@ -2022,7 +2046,9 @@ public final class FairPlayReportBridge {
               .thenComparingLong(e -> e.getValue().lastTouchMs));
       for (int i = 0; i < snapshot.size() && STATES.size() > maxEntries; i++) {
         var victim = snapshot.get(i);
-        STATES.remove(victim.getKey(), victim.getValue());
+        if (STATES.remove(victim.getKey(), victim.getValue())) {
+          archiveTelemetryOnRemoval(victim.getValue(), nowMs);
+        }
       }
     }
   }

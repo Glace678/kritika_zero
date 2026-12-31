@@ -1,3 +1,4 @@
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -175,6 +176,72 @@ public final class FairPlayTelemetryBridgeRegression {
               + afterClear);
     } finally {
       FairPlayReportBridge.clear(session);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+
+    // (d) Reviewed stream must survive idle-TTL and capacity-overflow evictStaleStates()
+    verifyEvictionPreservesReview();
+  }
+
+  private static void verifyEvictionPreservesReview() throws Exception {
+    Method touchState =
+        FairPlayReportBridge.class.getDeclaredMethod("touchStateForTest", Session.class, long.class);
+    touchState.setAccessible(true);
+    Method evictStale =
+        FairPlayReportBridge.class.getDeclaredMethod(
+            "evictStaleStates", long.class, long.class, int.class);
+    evictStale.setAccessible(true);
+
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session idleVictim = newSession("inv2-evict-idle", 3002);
+    Session capVictim = newSession("inv2-evict-cap", 3003);
+    try {
+      for (int i = 0; i < 6; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, idleVictim, new float[] {-100_000.0f + i * 5.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      FairPlayReportBridge.checkPosition(
+          null, idleVictim, new float[] {100_000.0f, 0.0f, 0.0f}, 96L);
+      ReviewFamily.Report beforeIdleEvict = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          beforeIdleEvict.reviewStreams() >= 1,
+          "INV-2(d) idle-evict review triggered: " + beforeIdleEvict);
+
+      long nowMs = System.currentTimeMillis();
+      touchState.invoke(null, idleVictim, nowMs - FairPlayReportBridge.STATE_IDLE_TTL_MS - 1_000L);
+      evictStale.invoke(
+          null, nowMs, FairPlayReportBridge.STATE_IDLE_TTL_MS, FairPlayReportBridge.MAX_STATES);
+      ReviewFamily.Report afterIdleEvict = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          afterIdleEvict.reviewStreams() >= beforeIdleEvict.reviewStreams(),
+          "INV-2(d) review preserved after idle evictStaleStates: before="
+              + beforeIdleEvict
+              + " after="
+              + afterIdleEvict);
+
+      FairPlayReportBridge.clearArchivedTelemetry();
+      for (int i = 0; i < 6; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, capVictim, new float[] {-100_000.0f + i * 5.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      FairPlayReportBridge.checkPosition(
+          null, capVictim, new float[] {100_000.0f, 0.0f, 0.0f}, 96L);
+      ReviewFamily.Report beforeCapEvict = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          beforeCapEvict.reviewStreams() >= 1,
+          "INV-2(d) cap-evict review triggered: " + beforeCapEvict);
+
+      evictStale.invoke(null, System.currentTimeMillis(), FairPlayReportBridge.STATE_IDLE_TTL_MS, 0);
+      ReviewFamily.Report afterCapEvict = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          afterCapEvict.reviewStreams() >= beforeCapEvict.reviewStreams(),
+          "INV-2(d) review preserved after overflow evictStaleStates: before="
+              + beforeCapEvict
+              + " after="
+              + afterCapEvict);
+    } finally {
+      FairPlayReportBridge.clear(idleVictim);
+      FairPlayReportBridge.clear(capVictim);
       FairPlayReportBridge.clearArchivedTelemetry();
     }
   }
