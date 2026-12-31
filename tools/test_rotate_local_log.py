@@ -77,7 +77,40 @@ class RotateScriptContractTests(unittest.TestCase):
             self.assertIn(token, ps1_text)
 
         cmd_text = raw_cmd.decode("ascii")
-        self.assertIn(r'tools\rotate-local-log.ps1" %*', cmd_text)
+        expected_cmd = (
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass "
+            r'-File "%~dp0tools\rotate-local-log.ps1"'
+        )
+        self.assertIn(expected_cmd, cmd_text)
+        self.assertNotIn("%*", cmd_text)
+        self.assertNotIn("%~1", cmd_text)
+        self.assertIn("setlocal DisableDelayedExpansion", cmd_text)
+        self.assertLess(
+            cmd_text.index("setlocal DisableDelayedExpansion"),
+            cmd_text.index('cd /d "%~dp0" || exit /b 1'),
+        )
+        self.assertIn("if not [%1]==[]", cmd_text)
+
+    def test_root_cmd_log_dir_and_hardening_contracts(self) -> None:
+        import_sdb_text = (ROOT / "import-sdb.cmd").read_text(encoding="ascii")
+        self.assertIn("setlocal DisableDelayedExpansion", import_sdb_text)
+        self.assertLess(
+            import_sdb_text.index("setlocal DisableDelayedExpansion"),
+            import_sdb_text.index('cd /d "%~dp0" || exit /b 1'),
+        )
+        self.assertIn("-Djfzr.log.dir=server-source/logs", import_sdb_text)
+        self.assertIn('if not exist "runtime\\bin\\java.exe"', import_sdb_text)
+        self.assertNotIn('set "JAVA=java"', import_sdb_text)
+
+        legacy_text = (ROOT / "start-server-legacy.cmd").read_text(encoding="ascii")
+        self.assertIn("setlocal DisableDelayedExpansion", legacy_text)
+        self.assertNotIn("EnableDelayedExpansion", legacy_text)
+        self.assertLess(
+            legacy_text.index("setlocal DisableDelayedExpansion"),
+            legacy_text.index('cd /d "%~dp0" || exit /b 1'),
+        )
+        self.assertIn("if not [%2]==[]", legacy_text)
+        self.assertNotIn("%~1", legacy_text)
 
     def test_powershell_ast_readability(self) -> None:
         ps_bin = find_powershell()
