@@ -37,6 +37,7 @@ public final class CharacterAppearanceRegression {
       testWardrobeStatusBonuses(work.resolve("wardrobe.db"));
       testDyePointServiceAndRollback(work.resolve("dye.db"), catalog);
       testDyeExpireTimeFiltering(work.resolve("dye-expire.db"), catalog);
+      testDyePointServiceEntryGuard(work, catalog);
 
       testWearSyncSelectedActiveGuard(work.resolve("wear-sync.db"));
       testCharacterAppearanceServiceAndWire(work.resolve("service.db"), catalog);
@@ -344,6 +345,98 @@ public final class CharacterAppearanceRegression {
       for (long id : new long[] {610L, 611L, 612L, 613L, 614L}) {
         require(AvatarDyes.palette(db, id).equals(Map.of(0, 1)), "valid item " + id + " persisted in p3_dye");
       }
+    }
+  }
+
+  private static void testDyePointServiceEntryGuard(Path work, AppearanceCatalog catalog)
+      throws Exception {
+    try (var db = new Database(work.resolve("dye-entry-guard.db").toString(), SoloBalance.VANILLA)) {
+      seedAppearanceDb(db, catalog);
+      sql(db,
+          "ALTER TABLE character_inventory ADD COLUMN expire_time TEXT",
+          "UPDATE account_dye_point SET points=100 WHERE account_id=1",
+          "INSERT INTO game_character VALUES(2,1,'DeletedEntryHero','2026-01-01T00:00:00Z')",
+          "INSERT INTO ItemInfo VALUES"
+              + "(20,'GuardPerm','RARE','true','HEAD','','','',''),"
+              + "(21,'GuardFuture','RARE','true','HAIR','','','',''),"
+              + "(22,'GuardExpired','RARE','true','UPPER','','','',''),"
+              + "(23,'GuardCorrupt','RARE','true','LOWER','','','','')",
+          "INSERT INTO character_inventory"
+              + "(id,character_id,slot_key,slot_index,item_serial,item_row_id,item_id,tab,equipped,expire_time) VALUES"
+              + "(720,1,0,-1,720,20,'GuardPerm',4,1,NULL),"
+              + "(721,1,0,-1,721,21,'GuardFuture',4,1,'2099-12-31T23:59:59Z'),"
+              + "(722,1,0,-1,722,22,'GuardExpired',4,1,'2020-01-01 00:00:00'),"
+              + "(723,1,0,-1,723,23,'GuardCorrupt',4,1,'bad-timestamp'),"
+              + "(724,2,0,-1,724,20,'GuardPerm',4,1,NULL)",
+          "DELETE FROM p3_worn WHERE character_id=1",
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES"
+              + "(1,1,1,720,1),(1,1,2,721,1),(1,1,4,722,1),(1,1,7,723,1),(2,1,1,724,1)");
+
+      // 1. Expired costume rejected at DyePointService entry guard; balance & p3_dye unchanged
+      expectThrowsMessage(
+          IllegalArgumentException.class,
+          "Expired or unavailable dye target",
+          () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 4, Map.of(0, 1)))),
+          "entry guard blocks expired costume");
+      expectThrowsMessage(
+          IllegalArgumentException.class,
+          "Expired or unavailable dye target",
+          () -> DyePointService.applyChanges(
+              db, 1L, List.of(new AvatarDyes.Change(1, 1, Map.of(0, 1)), new AvatarDyes.Change(1, 4, Map.of(0, 1)))),
+          "entry guard blocks mixed batch with expired costume");
+
+      // 2. Corrupt expire_time rejected at DyePointService entry guard; balance & p3_dye unchanged
+      expectThrowsMessage(
+          IllegalArgumentException.class,
+          "Expired or unavailable dye target",
+          () -> DyePointService.applyChanges(db, 1L, List.of(new AvatarDyes.Change(1, 7, Map.of(0, 1)))),
+          "entry guard blocks corrupt expire_time costume");
+
+      // 3. Soft-deleted character rejected at DyePointService entry guard; account shared points unchanged
+      expectThrowsMessage(
+          IllegalArgumentException.class,
+          "Unknown or deleted character",
+          () -> DyePointService.applyChanges(db, 2L, List.of(new AvatarDyes.Change(1, 1, Map.of(0, 1)))),
+          "entry guard blocks soft-deleted character");
+      require(DyePointService.balance(db, 1L) == 100, "entry guard leaves account dye balance untouched");
+      require(AvatarDyes.palette(db, 720L).isEmpty()
+          && AvatarDyes.palette(db, 722L).isEmpty()
+          && AvatarDyes.palette(db, 723L).isEmpty()
+          && AvatarDyes.palette(db, 724L).isEmpty(),
+          "entry guard leaves p3_dye untouched after rejections");
+
+      // 4a. Permanent & unexpired future costumes succeed normally
+      var okReceipt = DyePointService.applyChanges(
+          db, 1L, List.of(new AvatarDyes.Change(1, 1, Map.of(0, 1)), new AvatarDyes.Change(1, 2, Map.of(0, 2))));
+      require(okReceipt.beforePoints() == 100 && okReceipt.afterPoints() == 82 && okReceipt.cost() == 18,
+          "permanent and future unexpired costumes charge 7 + 11 = 18");
+      require(AvatarDyes.palette(db, 720L).equals(Map.of(0, 1))
+          && AvatarDyes.palette(db, 721L).equals(Map.of(0, 2)),
+          "permanent and future unexpired costumes persisted in p3_dye");
+    }
+
+    // 4b. Legacy DB without expire_time column still enforces delete_at IS NULL and dyes valid items
+    try (var legacyDb = new Database(work.resolve("dye-entry-legacy.db").toString(), SoloBalance.VANILLA)) {
+      seedAppearanceDb(legacyDb, catalog);
+      sql(legacyDb,
+          "INSERT INTO game_character VALUES(2,1,'DeletedLegacyHero','2026-01-01T00:00:00Z')",
+          "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_row_id,item_id,tab,equipped)"
+              + " VALUES(730,2,0,-1,730,1,'AvHead',4,1)",
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(2,1,1,730,1)");
+      expectThrowsMessage(
+          IllegalArgumentException.class,
+          "Unknown or deleted character",
+          () -> DyePointService.applyChanges(legacyDb, 2L, List.of(new AvatarDyes.Change(1, 1, Map.of(0, 1)))),
+          "legacy DB without expire_time still blocks soft-deleted character");
+      require(DyePointService.balance(legacyDb, 1L) == 25 && AvatarDyes.palette(legacyDb, 730L).isEmpty(),
+          "legacy DB soft-deleted rejection leaves points and p3_dye untouched");
+
+      var legacyReceipt = DyePointService.applyChanges(
+          legacyDb, 1L, List.of(new AvatarDyes.Change(1, 1, Map.of(0, 1))));
+      require(legacyReceipt.beforePoints() == 25 && legacyReceipt.afterPoints() == 18 && legacyReceipt.cost() == 7,
+          "legacy DB without expire_time dyes active character normally");
+      require(AvatarDyes.palette(legacyDb, 501L).equals(Map.of(0, 1)),
+          "legacy DB without expire_time persists p3_dye");
     }
   }
 
@@ -958,6 +1051,23 @@ public final class CharacterAppearanceRegression {
       throw new AssertionError("FAIL " + label + ": unexpected " + caught, caught);
     }
     throw new AssertionError("FAIL " + label + ": expected " + expected.getSimpleName());
+  }
+
+  private static void expectThrowsMessage(
+      Class<? extends Throwable> expected, String expectedMessage, ThrowingRunnable action, String label) {
+    checks++;
+    try {
+      action.run();
+    } catch (Throwable caught) {
+      if (expected.isInstance(caught) && expectedMessage.equals(caught.getMessage())) {
+        return;
+      }
+      throw new AssertionError(
+          "FAIL " + label + ": expected " + expected.getSimpleName() + "(" + expectedMessage + "), got " + caught,
+          caught);
+    }
+    throw new AssertionError(
+        "FAIL " + label + ": expected " + expected.getSimpleName() + "(" + expectedMessage + ")");
   }
 
   private static void require(boolean ok, String label) {
