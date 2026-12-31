@@ -25,9 +25,11 @@ import org.w3c.dom.Node;
 
 public final class JewelRuleCatalog {
   public static final String DATABASE_DIR_PROP = "jfzr.jewel.databaseDir";
-  public static final String RESOURCE_ROOT_PROP = "jfzr.resource.root";
+  public static final String RESOURCE_ROOT_PROP = RuleCatalogResourceRoot.RESOURCE_ROOT_PROP;
+  public static final String LEGACY_RESOURCE_ROOT_PROP =
+      RuleCatalogResourceRoot.LEGACY_RESOURCE_ROOT_PROP;
   public static final String DATABASE_DIR_ENV = "JFZR_JEWEL_DATABASE_DIR";
-  public static final String RESOURCE_ROOT_ENV = "JFZR_RESOURCE_ROOT";
+  public static final String RESOURCE_ROOT_ENV = RuleCatalogResourceRoot.RESOURCE_ROOT_ENV;
 
   static final String SOCKET_XML = "Item/EquipmentJewelSocketInfo.xml";
   static final String JEWEL_XML = "Item/JewelInfo.xml";
@@ -130,6 +132,7 @@ public final class JewelRuleCatalog {
       cachedDir = null;
       cachedRules = Rules.EMPTY;
     }
+    RuleCatalogResourceRoot.clearCache();
   }
 
   public static Rules current() {
@@ -173,16 +176,14 @@ public final class JewelRuleCatalog {
   }
 
   private static Path resolveConfiguredDatabaseDir() {
-    String explicit = firstNonBlank(System.getProperty(DATABASE_DIR_PROP), System.getenv(DATABASE_DIR_ENV));
+    String explicit =
+        RuleCatalogResourceRoot.firstNonBlank(
+            System.getProperty(DATABASE_DIR_PROP), System.getenv(DATABASE_DIR_ENV));
     if (explicit != null) {
-      return Path.of(explicit).toAbsolutePath().normalize();
+      return RuleCatalogResourceRoot.normalizeBase(explicit);
     }
-    String resourceRoot =
-        firstNonBlank(System.getProperty(RESOURCE_ROOT_PROP), System.getenv(RESOURCE_ROOT_ENV));
-    if (resourceRoot != null) {
-      return Path.of(resourceRoot).resolve("Common/Database").toAbsolutePath().normalize();
-    }
-    return null;
+    return RuleCatalogResourceRoot.resolveDatabaseDir(
+        RuleCatalogResourceRoot.resolveResourceRoot());
   }
 
   private static void parseSocketFile(
@@ -379,16 +380,6 @@ public final class JewelRuleCatalog {
       }
     }
     return Collections.unmodifiableSet(items);
-  }
-
-  private static String firstNonBlank(String primary, String secondary) {
-    if (primary != null && !primary.isBlank()) {
-      return primary.trim();
-    }
-    if (secondary != null && !secondary.isBlank()) {
-      return secondary.trim();
-    }
-    return null;
   }
 
   private static int parseInt(String text, int fallback) {
