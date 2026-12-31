@@ -31,7 +31,8 @@ final class RoomSql {
         cost INTEGER NOT NULL CHECK(cost=0),
         phase TEXT NOT NULL DEFAULT 'LOBBY',
         round_no INTEGER NOT NULL DEFAULT 1,
-        battle_nonce TEXT NOT NULL DEFAULT '')
+        battle_nonce TEXT NOT NULL DEFAULT '',
+        next_round_actor_id INTEGER NOT NULL DEFAULT 0)
       """;
   private static final String SEATS = """
       CREATE TABLE IF NOT EXISTS p14_auto_seat(
@@ -60,6 +61,7 @@ final class RoomSql {
       String phase,
       int roundNo,
       String battleNonce,
+      int nextRoundActorId,
       List<Seat> seats) {
     Seat member(CommunityIdentity player) {
       for (Seat seat : seats) {
@@ -97,7 +99,8 @@ final class RoomSql {
     boolean hasPhase = hasRoomColumn(connection, "phase");
     boolean hasRoundNo = hasRoomColumn(connection, "round_no");
     boolean hasBattleNonce = hasRoomColumn(connection, "battle_nonce");
-    if (hasPhase && hasRoundNo && hasBattleNonce) {
+    boolean hasNextRoundActor = hasRoomColumn(connection, "next_round_actor_id");
+    if (hasPhase && hasRoundNo && hasBattleNonce && hasNextRoundActor) {
       return;
     }
     try (Statement statement = connection.createStatement()) {
@@ -109,6 +112,10 @@ final class RoomSql {
       }
       if (!hasBattleNonce) {
         statement.execute("ALTER TABLE p14_auto_room ADD COLUMN battle_nonce TEXT NOT NULL DEFAULT ''");
+      }
+      if (!hasNextRoundActor) {
+        statement.execute(
+            "ALTER TABLE p14_auto_room ADD COLUMN next_round_actor_id INTEGER NOT NULL DEFAULT 0");
       }
     }
   }
@@ -207,10 +214,10 @@ final class RoomSql {
         rows.getString(3), rows.getInt(4), rows.getString(5), rows.getInt(6) == 0), number);
     require(!seats.isEmpty() && seats.getFirst().owner, "no live owner");
     String query =
-        "SELECT stage_id,title,cost,phase,round_no,battle_nonce FROM p14_auto_room WHERE id=? AND owner_id=?";
+        "SELECT stage_id,title,cost,phase,round_no,battle_nonce,next_round_actor_id FROM p14_auto_room WHERE id=? AND owner_id=?";
     var rooms = read(query, rows -> new Room(number, rows.getString(1), rows.getString(2),
         rows.getInt(3), normalizePhase(rows.getString(4)), Math.max(1, rows.getInt(5)),
-        normalizeNonce(rows.getString(6)), seats),
+        normalizeNonce(rows.getString(6)), Math.max(0, rows.getInt(7)), seats),
         number, seats.getFirst().character);
     require(rooms.size() == 1, "room identity mismatch");
     return rooms.getFirst();
@@ -256,8 +263,17 @@ final class RoomSql {
 
   void updateRoomState(int roomId, String phase, int roundNo, String battleNonce) throws SQLException {
     change(
-        "UPDATE p14_auto_room SET phase=?,round_no=?,battle_nonce=? WHERE id=?",
+        "UPDATE p14_auto_room SET phase=?,round_no=?,battle_nonce=?,next_round_actor_id=0 WHERE id=?",
         phase, roundNo, battleNonce, roomId);
+  }
+
+  void updateRoomState(int roomId, String phase, int roundNo) throws SQLException {
+    change("UPDATE p14_auto_room SET phase=?,round_no=?,next_round_actor_id=0 WHERE id=?",
+        phase, roundNo, roomId);
+  }
+
+  void updateNextRoundActor(int roomId, int actorCharacterId) throws SQLException {
+    change("UPDATE p14_auto_room SET next_round_actor_id=? WHERE id=?", actorCharacterId, roomId);
   }
   private void purgeDeletedGuests(int roomId) throws SQLException {
     String sql = """
@@ -586,7 +602,7 @@ final class RoomSql {
 
   record SeatSnapshot(int characterId, int roomId, int seat, String state) {}
 
-  record RoomMeta(String stageId, int ownerId) {}
+  record RoomMeta(String stageId, int ownerId, String phase, int roundNo) {}
 
   static SeatSnapshot findSeat(Connection conn, int characterId) throws SQLException {
     String sql = "SELECT room_id, seat, state FROM p14_auto_seat WHERE character_id=?";
@@ -602,11 +618,18 @@ final class RoomSql {
   }
 
   static RoomMeta loadRoomMeta(Connection conn, int roomId) throws SQLException {
-    String sql = "SELECT stage_id, owner_id FROM p14_auto_room WHERE id=?";
+    String phaseExpr = hasRoomColumn(conn, "phase") ? "COALESCE(phase, 'LOBBY')" : "'LOBBY'";
+    String roundExpr = hasRoomColumn(conn, "round_no") ? "COALESCE(round_no, 1)" : "1";
+    String sql = "SELECT stage_id, owner_id, " + phaseExpr + ", " + roundExpr
+        + " FROM p14_auto_room WHERE id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? new RoomMeta(rs.getString(1), rs.getInt(2)) : null;
+        if (!rs.next()) {
+          return null;
+        }
+        return new RoomMeta(rs.getString(1), rs.getInt(2),
+            normalizePhase(rs.getString(3)), Math.max(1, rs.getInt(4)));
       }
     }
   }
@@ -682,7 +705,10 @@ final class RoomSql {
       Connection connection, boolean includeFull, int limit, long offset) throws SQLException {
     String phaseExpr = hasRoomColumn(connection, "phase") ? "COALESCE(r.phase, 'LOBBY')" : "'LOBBY'";
     String roundExpr = hasRoomColumn(connection, "round_no") ? "COALESCE(r.round_no, 1)" : "1";
-    String sql = "SELECT r.id, r.stage_id, r.title, r.cost, " + phaseExpr + ", " + roundExpr + ", "
+    String nextActorExpr = hasRoomColumn(connection, "next_round_actor_id")
+        ? "COALESCE(r.next_round_actor_id, 0)" : "0";
+    String sql = "SELECT r.id, r.stage_id, r.title, r.cost, " + phaseExpr + ", " + roundExpr
+        + ", " + nextActorExpr + ", "
         + "c.id, c.account_id, c.name, c.level, COALESCE(os.state, 'WAITING'), "
         + "gc.id, gc.account_id, gc.name, gc.level, gs.state "
         + "FROM p14_auto_room r "
@@ -702,14 +728,15 @@ final class RoomSql {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           Seat owner = new Seat(
-              rs.getInt(7), rs.getLong(8), rs.getString(9), rs.getInt(10), rs.getString(11), true);
-          int guestId = rs.getInt(12);
+              rs.getInt(8), rs.getLong(9), rs.getString(10), rs.getInt(11), rs.getString(12), true);
+          int guestId = rs.getInt(13);
           List<Seat> seats = !rs.wasNull() && guestId > 0
               ? List.of(owner, new Seat(
-                  guestId, rs.getLong(13), rs.getString(14), rs.getInt(15), rs.getString(16), false))
+                  guestId, rs.getLong(14), rs.getString(15), rs.getInt(16), rs.getString(17), false))
               : List.of(owner);
           rooms.add(new Room(rs.getInt(1), rs.getString(2), rs.getString(3), rs.getInt(4),
-              normalizePhase(rs.getString(5)), Math.max(1, rs.getInt(6)), "", seats));
+              normalizePhase(rs.getString(5)), Math.max(1, rs.getInt(6)),
+              "", Math.max(0, rs.getInt(7)), seats));
         }
       }
     }
