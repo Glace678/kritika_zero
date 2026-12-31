@@ -2781,7 +2781,13 @@ public final class GuildExpeditionService {
   static GuildMemberContext loadGuildMemberContext(Connection conn, int characterId)
       throws SQLException {
     if (!PvpMatchService.hasTable(conn, "guild_member")
-        || !PvpMatchService.hasTable(conn, "game_guild")) {
+        || !PvpMatchService.hasTable(conn, "game_guild")
+        || !hasColumn(conn, "guild_member", "character_id")
+        || !hasColumn(conn, "guild_member", "guild_id")
+        || !hasColumn(conn, "guild_member", "grade")
+        || !hasColumn(conn, "game_guild", "id")
+        || !hasColumn(conn, "game_guild", "level")
+        || !hasColumn(conn, "game_guild", "novice")) {
       return null;
     }
     String sql = "SELECT gm.guild_id, gm.grade, g.level, g.novice "
