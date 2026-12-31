@@ -15,6 +15,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.admin.AdminSupport;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.DamageFormulaEngine;
@@ -1642,6 +1647,7 @@ public final class P12CombatReportRegression {
     verifyCombatFeedbackCritPoseAirborneCombo();
     verifyNpcFacingStabilityAndFeedbackContracts();
     verifyReadOnlyAuditContractAndFloorLifecycleHardening();
+    verifyAtomicFloorCapAndStageDeathGating();
 
     System.out.println("{\"assertions\":" + checks + "}");
   }
@@ -2389,6 +2395,8 @@ public final class P12CombatReportRegression {
             "BUFF_GLOBAL", "Aura", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("Def", 5.0), true, true);
 
     Session playerA = new Session("p12-lifecycle-a", null, Stage.GAME);
+    playerA.villageEntry(false);
+    playerA.dungeonRunId("p12-lifecycle-run");
     playerA.playerSerial(801);
     Session playerB = new Session("p12-lifecycle-b", null, Stage.GAME);
     playerB.playerSerial(802);
@@ -5686,6 +5694,265 @@ public final class P12CombatReportRegression {
       }
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyAtomicFloorCapAndStageDeathGating() throws Exception {
+    // 1. BuffTickScheduler.tryAddFloor(floor, maxFloorsPerOwner) 钳制与单参 64 兼容
+    try (BuffTickScheduler sched = new BuffTickScheduler(null, null)) {
+      long nowMs = System.currentTimeMillis();
+      long endMs = nowMs + 60_000L;
+      check(
+          !sched.tryAddFloor(testFloor(9101, 1, endMs), 0),
+          "ownerCap=0 拒绝写入新地板");
+      check(
+          !sched.tryAddFloor(testFloor(9101, 2, endMs), -5),
+          "负数 ownerCap 钳制为 0 并拒绝写入");
+      // 传入大于 64 的上限仍被钳制为 MAX_FLOORS_PER_OWNER(64)
+      for (int i = 1; i <= 64; i++) {
+        check(
+            sched.tryAddFloor(testFloor(9101, i, endMs), 200),
+            "ownerCap=200 在 64 上限内允许写入第 " + i + " 块地板");
+      }
+      check(
+          !sched.tryAddFloor(testFloor(9101, 65, endMs), 200),
+          "ownerCap=200 钳制为 64，第 65 块新地板被拒");
+      check(
+          sched.tryAddFloor(testFloor(9101, 1, endMs + 1000L), 200),
+          "ownerCap=200 满 64 配额时仍允许同 serial 覆盖");
+      // 单参 tryAddFloor 保持原有 64 上限契约
+      for (int i = 1; i <= 64; i++) {
+        check(
+            sched.tryAddFloor(testFloor(9102, i, endMs)),
+            "单参 tryAddFloor 保持 64 配额第 " + i + " 块");
+      }
+      check(
+          !sched.tryAddFloor(testFloor(9102, 65, endMs)),
+          "单参 tryAddFloor 第 65 块新地板被拒");
+      // 锁内清理过期地板后腾出配额
+      check(
+          sched.tryAddFloor(testFloor(9103, 1, nowMs - 10L), 1),
+          "写入已过期地板占位");
+      check(
+          sched.tryAddFloor(testFloor(9103, 2, endMs), 1),
+          "锁内清理过期地板后应允许新 serial 写入");
+      check(
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9103).count() == 1,
+          "过期清理后活跃地板数精确为 1");
+    }
+
+    // 2. 16 线程并发发送 16 个不同 serial 的 OP_ADD_FLOOR：严格卡死在 8 且 floorOpCount == 8
+    Session concurrentPlayer = new Session("p12-concurrent-floor", null, Stage.GAME);
+    concurrentPlayer.villageEntry(false);
+    concurrentPlayer.dungeonRunId("p12-concurrent-run");
+    concurrentPlayer.playerSerial(9201);
+    concurrentPlayer.combatPlayerHp(500.0);
+    P12CombatReports.clearState(concurrentPlayer);
+    try (BuffTickScheduler sched = new BuffTickScheduler(null, null)) {
+      int threads = 16;
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      CountDownLatch ready = new CountDownLatch(threads);
+      CountDownLatch go = new CountDownLatch(1);
+      List<Future<?>> futures = new ArrayList<>(threads);
+      try {
+        for (int i = 1; i <= threads; i++) {
+          final int serial = 500 + i;
+          final float posX = i * 10.0F;
+          futures.add(
+              pool.submit(
+                  () -> {
+                    ready.countDown();
+                    try {
+                      go.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ignored) {
+                      Thread.currentThread().interrupt();
+                    }
+                    P12CombatReports.handle(
+                        concurrentPlayer,
+                        new Packet(
+                            P12CombatReports.OP_ADD_FLOOR,
+                            addFloorNativeBody(
+                                9201, serial, "Floor_Conc_" + serial, 0, posX, 0f, 0f, 0f, 0f, 1f, 120f)),
+                        sched,
+                        null);
+                  }));
+        }
+        check(ready.await(5, TimeUnit.SECONDS), "16 个并发铺地板线程就绪");
+        go.countDown();
+        for (Future<?> f : futures) {
+          f.get(10, TimeUnit.SECONDS);
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+      long nowMs = System.currentTimeMillis();
+      List<BuffTickScheduler.FloorEffect> active =
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9201).toList();
+      check(
+          active.size() == P12CombatReports.MAX_ACTIVE_FLOORS_PER_PLAYER,
+          "16 线程并发铺地板最终活跃数精确为 8，实际=" + active.size());
+      check(
+          P12CombatReports.stateOf(concurrentPlayer).floorOpCount
+              == P12CombatReports.MAX_ACTIVE_FLOORS_PER_PLAYER,
+          "并发铺地板 floorOpCount 精确等于 8，实际="
+              + P12CombatReports.stateOf(concurrentPlayer).floorOpCount);
+
+      // 满配额时第 17 个新 serial 被拒，同 serial 覆盖成功
+      P12CombatReports.handle(
+          concurrentPlayer,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9201, 999, "Floor_Overflow", 0, 99f, 0f, 0f, 0f, 0f, 1f, 120f)),
+          sched,
+          null);
+      check(
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9201).count()
+              == P12CombatReports.MAX_ACTIVE_FLOORS_PER_PLAYER,
+          "满 8 块后新增不同 serial 被拒");
+      check(
+          P12CombatReports.stateOf(concurrentPlayer).floorOpCount
+              == P12CombatReports.MAX_ACTIVE_FLOORS_PER_PLAYER,
+          "被拒的新 serial 不递增 floorOpCount");
+
+      int existingSerial = active.get(0).floorSerial();
+      P12CombatReports.handle(
+          concurrentPlayer,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9201, existingSerial, "Floor_Updated", 0, 888f, 0f, 0f, 0f, 0f, 1f, 120f)),
+          sched,
+          null);
+      check(
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9201).count()
+              == P12CombatReports.MAX_ACTIVE_FLOORS_PER_PLAYER,
+          "满配额同 serial 覆盖保持活跃数 8");
+      check(
+          sched.activeFloors(nowMs).stream()
+              .anyMatch(f -> f.ownerSerial() == 9201 && f.floorSerial() == existingSerial && f.posX() == 888f),
+          "满配额同 serial 覆盖更新坐标成功");
+      check(
+          P12CombatReports.stateOf(concurrentPlayer).floorOpCount
+              == P12CombatReports.MAX_ACTIVE_FLOORS_PER_PLAYER + 1,
+          "满配额同 serial 覆盖递增 floorOpCount");
+    } finally {
+      P12CombatReports.clearState(concurrentPlayer);
+    }
+
+    // 3. -1.0 哨兵假死拒绝、死亡态铺地板拒绝、城镇态切区/失败拒绝及 OP_STAGE_FAIL 全量清理
+    Session player = new Session("p12-gate-player", null, Stage.GAME);
+    player.villageEntry(false);
+    player.dungeonRunId("p12-gate-run-1");
+    player.playerSerial(9301);
+    Session peer = new Session("p12-gate-peer", null, Stage.GAME);
+    peer.villageEntry(false);
+    peer.dungeonRunId("p12-gate-run-1");
+    peer.playerSerial(9302);
+    P12CombatReports.clearState(player);
+    P12CombatReports.clearState(peer);
+    try (BuffTickScheduler sched = new BuffTickScheduler(null, null)) {
+      long nowMs = System.currentTimeMillis();
+      BuffTickScheduler.BuffSpec localBuff =
+          new BuffTickScheduler.BuffSpec("B_GateLocal", "ATK", 1, 1, 60_000L, 0L, 0, 0, Map.of(), true, false);
+      BuffTickScheduler.BuffSpec globalBuff =
+          new BuffTickScheduler.BuffSpec("B_GateGlobal", "AURA", 1, 1, 60_000L, 0L, 0, 0, Map.of(), true, true);
+      sched.applyBuff(9301, 9301, localBuff, nowMs);
+      sched.applyBuff(9301, 9301, globalBuff, nowMs);
+
+      // 未初始化 HP (-1.0) 可以铺地板，但 OP_LOCAL_DEAD 必须被拒（不得假死或清 Buff/地板）
+      check(player.combatPlayerHp() == -1.0, "新建 Session 默认 HP 为 -1.0 哨兵");
+      P12CombatReports.handle(
+          player,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9301, 1, "Floor_UninitHp", 0, 1f, 0f, 0f, 0f, 0f, 1f, 60f)),
+          sched,
+          null);
+      check(
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9301).count() == 1,
+          "-1.0 未初始化 HP 且存活时允许铺地板");
+      P12CombatReports.handle(player, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), sched, null);
+      P12CombatReports.ActorReportState st = P12CombatReports.stateOf(player);
+      check(!st.dead, "-1.0 哨兵不得触发 OP_LOCAL_DEAD 假死");
+      check(sched.activeBuffs(9301, nowMs).size() == 2, "-1.0 假死被拒后保留非全局与全局 Buff");
+      check(
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9301).count() == 1,
+          "-1.0 假死被拒后保留地板");
+
+      // 城镇态 OP_RENEW_SECTOR / OP_STAGE_FAIL / OP_LOCAL_DEAD 全拒
+      st.activeProjectiles.add(7001);
+      player.villageEntry(true);
+      player.combatPlayerHp(0.0);
+      P12CombatReports.handle(player, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), sched, null);
+      P12CombatReports.handle(player, new Packet(P12CombatReports.OP_RENEW_SECTOR, new byte[0]), sched, null);
+      P12CombatReports.handle(player, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), sched, null);
+      check(!st.dead && !st.stageFailed && st.sectorRenewals == 0, "城镇态拒绝 OP_LOCAL_DEAD/OP_RENEW_SECTOR/OP_STAGE_FAIL");
+      check(st.activeProjectiles.contains(7001), "城镇态失败不清理 activeProjectiles");
+      check(
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9301).count() == 1,
+          "城镇态切区/失败不清理地板");
+
+      // 副本内死亡态（combatPlayerHp == 0.0）拒绝 OP_ADD_FLOOR
+      player.villageEntry(false);
+      int opsBeforeDeadFloor = st.floorOpCount;
+      P12CombatReports.handle(
+          player,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9301, 2, "Floor_WhileHpZero", 0, 2f, 0f, 0f, 0f, 0f, 1f, 60f)),
+          sched,
+          null);
+      check(
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9301).count() == 1
+              && st.floorOpCount == opsBeforeDeadFloor,
+          "权威死亡态 (HP==0.0) 拒绝 OP_ADD_FLOOR");
+
+      // 副本内权威死亡触发 OP_LOCAL_DEAD，且 state.dead==true 即使 HP 恢复前也拒绝 OP_ADD_FLOOR
+      P12CombatReports.handle(player, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), sched, null);
+      check(st.dead, "副本内 HP==0.0 触发 OP_LOCAL_DEAD");
+      check(sched.activeFloors(nowMs).stream().noneMatch(f -> f.ownerSerial() == 9301), "OP_LOCAL_DEAD 清理本人地板");
+      check(sched.activeBuffs(9301, nowMs).size() == 1, "OP_LOCAL_DEAD 清理非全局 Buff 并保留全局 Buff");
+      player.combatPlayerHp(500.0);
+      P12CombatReports.handle(
+          player,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9301, 3, "Floor_WhileStateDead", 0, 3f, 0f, 0f, 0f, 0f, 1f, 60f)),
+          sched,
+          null);
+      check(
+          sched.activeFloors(nowMs).stream().noneMatch(f -> f.ownerSerial() == 9301)
+              && st.floorOpCount == opsBeforeDeadFloor,
+          "state.dead==true 时拒绝 OP_ADD_FLOOR");
+
+      // 恢复存活后验证 OP_STAGE_FAIL 清理 activeProjectiles + 非全局 Buff + 本人地板，且隔离队友地板
+      st.dead = false;
+      sched.applyBuff(9301, 9301, localBuff, nowMs);
+      P12CombatReports.handle(
+          player,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9301, 4, "Floor_BeforeFail", 0, 4f, 0f, 0f, 0f, 0f, 1f, 60f)),
+          sched,
+          null);
+      P12CombatReports.handle(
+          peer,
+          new Packet(
+              P12CombatReports.OP_ADD_FLOOR,
+              addFloorNativeBody(9302, 1, "Floor_Peer", 0, 5f, 0f, 0f, 0f, 0f, 1f, 60f)),
+          sched,
+          null);
+      check(st.activeProjectiles.contains(7001), "OP_STAGE_FAIL 前投射物存在");
+      P12CombatReports.handle(player, new Packet(P12CombatReports.OP_STAGE_FAIL, new byte[0]), sched, null);
+      check(st.stageFailed, "副本内 OP_STAGE_FAIL 标记 stageFailed");
+      check(st.activeProjectiles.isEmpty(), "OP_STAGE_FAIL 清理 activeProjectiles");
+      check(sched.activeFloors(nowMs).stream().noneMatch(f -> f.ownerSerial() == 9301), "OP_STAGE_FAIL 清理本人地板");
+      check(sched.activeBuffs(9301, nowMs).size() == 1, "OP_STAGE_FAIL 清理非全局 Buff 并保留全局 Buff");
+      check(
+          sched.activeFloors(nowMs).stream().filter(f -> f.ownerSerial() == 9302).count() == 1,
+          "OP_STAGE_FAIL 保留队友地板");
+    } finally {
+      P12CombatReports.clearState(player);
+      P12CombatReports.clearState(peer);
     }
   }
 }
