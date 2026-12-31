@@ -103,7 +103,7 @@ public final class PvpSiegeWatchEntryRegression {
       check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_entry") == 0,
           "invalid join must not write hardcoded zone=0 guild=0 row");
 
-      // 初始化权威公会表与成员职级夹具，并验证跨公会/无公会冒充入场拒绝
+      // 初始化权威公会表与成员职级夹具，并验证跨公会/无公会/新手/低级公会入场拒绝
       seedSiegeGuildFixtures(db);
       verifySpoofedGuildJoinRejected(db, s307, s303);
 
@@ -239,7 +239,7 @@ public final class PvpSiegeWatchEntryRegression {
 
       check(PvpMatchService.recordGuildSiegeResult(dao, 2, 5001L, 1200, true, "VICTORY"),
           "record guild siege result");
-      verifySiegeRefreshReadOnlySecurity(db, dao, s301, s303, s305);
+      verifySiegeRefreshReadOnlySecurity(db, dao, s301, s303, s305, s306, s307);
       dispatchStateful(db, s303, PvpMatchService.OP_REFRESH_SIEGE,
           new PacketWriter().u32(2).u64(5001L).u32(300).u32(2).toByteArray());
       Packet blockedPacket = dispatchSingle(db, s301, PvpMatchService.OP_SIEGE_RESULT,
@@ -261,11 +261,11 @@ public final class PvpSiegeWatchEntryRegression {
   }
 
   private static void verifySiegeRefreshReadOnlySecurity(
-      Database db, P12WaveStateDao dao, Session left301, Session rival303, Session watcher305)
+      Database db, P12WaveStateDao dao, Session left301, Session rival303, Session watcher305,
+      Session active5001, Session outsider)
       throws Exception {
-    Session outsider = sessionFor(306, "Outsider306");
-    byte[] inflatePayload = new PacketWriter().u32(2).u64(5001L).u32(1000000).u32(99).toByteArray();
-    byte[] wipePayload = new PacketWriter().u32(2).u64(5001L).u32(-2000000000).u32(0).toByteArray();
+    byte[] inflatePayload = new PacketWriter().u32(2).u64(5001L).u32(99999).u32(3).toByteArray();
+    byte[] wipePayload = new PacketWriter().u32(2).u64(5001L).u32(-99999).u32(3).toByteArray();
     byte[] fakeRowPayload = new PacketWriter().u32(9).u64(9999L).u32(500).u32(3).toByteArray();
 
     // 1. 无公会/未参战角色篡改 5001 积分、清零积分或伪造不存在战区/公会行均须拒绝且零落库变更
@@ -279,29 +279,32 @@ public final class PvpSiegeWatchEntryRegression {
     check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_result WHERE zone_index=9 AND guild_id=9999") == 0,
         "forged refresh must not create new siege result row");
 
-    // 2. 敌对公会参战者 s303 向 5001 发送 +300/step=2 不得修改 5001 积分与阶段
-    byte[] rivalTamper = new PacketWriter().u32(2).u64(5001L).u32(300).u32(2).toByteArray();
+    // 2. 敌对公会参战者 s303 显式传入 5001 须返回 Result=1 且不改写积分与阶段；传自身公会 5002 仅只读放行
+    byte[] rivalTamper = new PacketWriter().u32(2).u64(5001L).u32(99999).u32(3).toByteArray();
+    byte[] rivalWipe = new PacketWriter().u32(2).u64(5001L).u32(-99999).u32(3).toByteArray();
+    byte[] rivalOwnGuild = new PacketWriter().u32(2).u64(5002L).u32(99999).u32(3).toByteArray();
     dispatchStateful(db, rival303, PvpMatchService.OP_REFRESH_SIEGE, rivalTamper);
-    check(handleRefreshSiegeResult(dao, rival303, rivalTamper) == 0,
-        "active zone-2 participant refresh returns Result=0 without writing score/step");
+    dispatchStateful(db, rival303, PvpMatchService.OP_REFRESH_SIEGE, rivalWipe);
+    check(handleRefreshSiegeResult(dao, rival303, rivalTamper) == 1,
+        "rival participant refresh with mismatched guildId=5001 must return Result=1");
+    check(handleRefreshSiegeResult(dao, rival303, rivalOwnGuild) == 0,
+        "rival participant refresh with own guildId=5002 returns Result=0 without writing score/step");
     check(handleRefreshSiegeResult(dao, rival303, new PacketWriter().u32(3).toByteArray()) == 1,
         "mismatched zone refresh must return Result=1");
 
-    // 3. 5001 公会活跃参战者发送 +500/step=5 仅做只读校验，不改变积分与阶段
-    Session active5001 = sessionFor(307, "GuildActive307");
-    check(Long.valueOf(0L).equals(
-        dispatchDecoded(db, active5001, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 0))
-            .get("Result")), "307 joined guild 5001 zone 2");
-    byte[] memberTamper = new PacketWriter().u32(2).u64(5001L).u32(500).u32(5).toByteArray();
-    dispatchStateful(db, active5001, PvpMatchService.OP_REFRESH_SIEGE, memberTamper);
-    check(handleRefreshSiegeResult(dao, active5001, memberTamper) == 0,
-        "5001 active participant refresh with zone=2 returns Result=0");
+    // 3. 5001 公会活跃参战者发送 +99999/-99999/step=3 仅做只读校验，不改变积分与阶段
+    dispatchStateful(db, active5001, PvpMatchService.OP_REFRESH_SIEGE, inflatePayload);
+    dispatchStateful(db, active5001, PvpMatchService.OP_REFRESH_SIEGE, wipePayload);
+    check(handleRefreshSiegeResult(dao, active5001, inflatePayload) == 0,
+        "5001 active participant refresh with zone=2 and own guildId returns Result=0");
+    check(handleRefreshSiegeResult(dao, active5001, wipePayload) == 0,
+        "5001 active participant negative-delta refresh returns Result=0 without mutating score");
     check(handleRefreshSiegeResult(dao, active5001, EMPTY) == 0,
         "5001 active participant empty-body refresh returns Result=0");
 
     // 4. 观战者 s305 发送刷新不被识别为参战者且无写库副作用
-    dispatchStateful(db, watcher305, PvpMatchService.OP_REFRESH_SIEGE, memberTamper);
-    check(handleRefreshSiegeResult(dao, watcher305, memberTamper) == 1,
+    dispatchStateful(db, watcher305, PvpMatchService.OP_REFRESH_SIEGE, inflatePayload);
+    check(handleRefreshSiegeResult(dao, watcher305, inflatePayload) == 1,
         "watcher refresh with zone=2 must return Result=1");
     check(handleRefreshSiegeResult(dao, watcher305, EMPTY) == 1,
         "watcher empty-body refresh must return Result=1");
@@ -442,11 +445,12 @@ public final class PvpSiegeWatchEntryRegression {
           + "granted_mask INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
           + "PRIMARY KEY(guild_id, authority_key))");
       st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level,capacity,novice) "
-          + "VALUES(5001,'SiegeAlpha',301,5,50,0),(5002,'SiegeBeta',303,5,50,0)");
+          + "VALUES(5001,'SiegeAlpha',301,5,50,0),(5002,'SiegeBeta',303,5,50,0),"
+          + "(5003,'SiegeNovice',309,5,50,1),(5004,'SiegeLowLv',310,1,50,0)");
       st.execute("INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
           + "(301,5001,'MASTER',1),(302,5001,'NORMAL',1),(304,5001,'NORMAL',1),"
           + "(305,5001,'NORMAL',1),(306,5001,'MANAGER',1),(308,5001,'NORMAL',1),"
-          + "(303,5002,'MASTER',1)");
+          + "(303,5002,'MASTER',1),(309,5003,'MASTER',1),(310,5004,'MASTER',1)");
       st.execute("INSERT INTO guild_management_authority(guild_id,authority_key,granted_mask,updated_at) "
           + "VALUES(5001,'SIEGE',0,1)");
     }
@@ -454,6 +458,8 @@ public final class PvpSiegeWatchEntryRegression {
 
   private static void verifySpoofedGuildJoinRejected(
       Database db, Session guildless, Session otherGuildMember) throws Exception {
+    Session noviceMaster = sessionFor(309, "NoviceLead309");
+    Session lowLevelMaster = sessionFor(310, "LowLvLead310");
     int[] ops = {PvpMatchService.OP_JOIN_SIEGE_ENTRY, PvpMatchService.OP_JOIN_SIEGE};
     for (int op : ops) {
       for (int watch = 0; watch <= 1; watch++) {
@@ -462,10 +468,18 @@ public final class PvpSiegeWatchEntryRegression {
             "guildless spoof rejected op=" + op + " watch=" + watch);
         check(Long.valueOf(1L).equals(dispatchDecoded(db, otherGuildMember, op, body).get("Result")),
             "cross-guild spoof rejected op=" + op + " watch=" + watch);
+        check(Long.valueOf(1L).equals(dispatchDecoded(db, noviceMaster, op, siegeJoinBody(2, 5003L, watch)).get("Result")),
+            "novice guild join rejected op=" + op + " watch=" + watch);
+        check(Long.valueOf(1L).equals(dispatchDecoded(db, lowLevelMaster, op, siegeJoinBody(2, 5004L, watch)).get("Result")),
+            "under-level guild join rejected op=" + op + " watch=" + watch);
       }
     }
     check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_entry") == 0,
         "spoofed join attempts must not write pvp_guild_siege_entry rows");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_watcher") == 0,
+        "spoofed join attempts must not write pvp_room_watcher rows");
+    check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_result") == 0,
+        "spoofed join attempts must not write pvp_guild_siege_result rows");
   }
 
   private static void verifySiegeKickAuthorityGuards(
