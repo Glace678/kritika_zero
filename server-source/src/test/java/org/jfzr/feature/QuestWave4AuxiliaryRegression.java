@@ -134,7 +134,7 @@ public final class QuestWave4AuxiliaryRegression {
     executeSql(
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
-            + "VALUES(202,0,0,1001,0,'Quest_Limited_Key',3,'NORMAL',0,1,0,3)");
+            + "VALUES(202,0,0,1001,0,'Quest_Limited_Key',3,'NORMAL',0,1,0,4)");
     Map<String, Object> full = invokeQuestAux(s202, OP_REGET_REWARD, encodeWString("Q_REGET_LIMIT"));
     check(intVal(full, "Result") == 1, "possession-limited 0x32B1 rejected");
     assertFailurePush1860(full, "possession-limited 0x32B1 produces 0x1860");
@@ -153,16 +153,16 @@ public final class QuestWave4AuxiliaryRegression {
   private void testRegetAcceptRewardPossessionAndDeficitGuards() throws Exception {
     Session s201 = offlineSession(201);
     byte[] qAccepted = encodeWString("Q_REGET_OK");
-    // Verify one-time MAIN quest recorded ONCE cycle
+    // Verify one-time MAIN quest recorded lowercase 'once' cycle aligned with QuestEligibilityRules
     check(
         countRows(
                 "SELECT count(*) FROM character_quest_reward_event "
                     + "WHERE character_id=201 AND quest_id='Q_REGET_OK' "
-                    + "AND event='REGET_ACCEPT' AND cycle='ONCE'")
+                    + "AND event='REGET_ACCEPT' AND cycle='once'")
             == 1,
-        "one-time 0x32B1 recorded cycle='ONCE'");
+        "one-time 0x32B1 recorded cycle='once'");
 
-    // Clear prior receipt to simulate next-day or reset attempt while still holding 2x potion
+    // Clear prior receipt to simulate next-day or reset attempt while still holding 2/2 potion
     executeSql(
         "DELETE FROM character_quest_reward_event "
             + "WHERE character_id=201 AND quest_id='Q_REGET_OK' AND event='REGET_ACCEPT'");
@@ -173,13 +173,19 @@ public final class QuestWave4AuxiliaryRegression {
     check(
         itemCount(201, "Quest_Accept_Potion") == 2,
         "already-held 0x32B1 does not double inventory to 4");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=201 AND quest_id='Q_REGET_OK' AND event='REGET_ACCEPT'")
+            == 0,
+        "already-held 0x32B1 writes 0 REGET_ACCEPT receipts");
 
     // Partial deficit grant: character 205 holds 1 of 2 required Quest_Accept_Potion -> grants only 1
     Session s205 = offlineSession(205);
     executeSql(
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
-            + "VALUES(205,0,0,2001,0,'Quest_Accept_Potion',2,'NORMAL',0,1,0,3)");
+            + "VALUES(205,0,0,2001,0,'Quest_Accept_Potion',2,'NORMAL',0,1,0,4)");
     executeSql(
         "INSERT INTO character_quest(character_id,quest_id,state) "
             + "VALUES(205,'Q_REGET_OK','ACCEPTED')");
@@ -188,6 +194,117 @@ public final class QuestWave4AuxiliaryRegression {
     check(
         itemCount(205, "Quest_Accept_Potion") == 2,
         "partial deficit 0x32B1 tops up to 2 (not 3)");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REGET_OK' "
+                    + "AND event='REGET_ACCEPT' AND cycle='once'")
+            == 1,
+        "partial deficit 0x32B1 recorded cycle='once'");
+
+    // Non-QUEST_TAB item (MATERIAL_TAB) must be rejected even when character holds 0/2
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REGET_NON_QUEST_TAB','ACCEPTED')");
+    Map<String, Object> nonQuestTab =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_NON_QUEST_TAB"));
+    check(intVal(nonQuestTab, "Result") == 1, "non-QUEST_TAB 0x32B1 rejected");
+    assertFailurePush1860(nonQuestTab, "non-QUEST_TAB 0x32B1 produces 0x1860");
+    check(itemCount(205, "Event_Bind_EnhanceStone") == 0, "non-QUEST_TAB 0x32B1 grants 0 items");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REGET_NON_QUEST_TAB' "
+                    + "AND event='REGET_ACCEPT'")
+            == 0,
+        "non-QUEST_TAB 0x32B1 writes 0 receipts");
+
+    // Genuine RewardInventory.Full rollback: holds 0 of Quest_Limited_Key (MaxPossessionLimit=1), quest gives 2
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REGET_OVER_LIMIT','ACCEPTED')");
+    Map<String, Object> overLimitFull =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_OVER_LIMIT"));
+    check(intVal(overLimitFull, "Result") == 1, "RewardInventory.Full 0x32B1 rejected");
+    assertFailurePush1860(overLimitFull, "RewardInventory.Full 0x32B1 produces 0x1860");
+    check(itemCount(205, "Quest_Limited_Key") == 0, "RewardInventory.Full 0x32B1 grants 0 items");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REGET_OVER_LIMIT' "
+                    + "AND event='REGET_ACCEPT'")
+            == 0,
+        "RewardInventory.Full 0x32B1 rolls back REGET_ACCEPT receipt");
+
+    // REPEAT quest uses COMPLETE event count as cycle (0 -> 1 after a COMPLETE record)
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REGET_REPEAT','ACCEPTED')");
+    executeSql(
+        "DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Accept_Potion'");
+    Map<String, Object> repeatFirst =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_REPEAT"));
+    check(intVal(repeatFirst, "Result") == 0, "REPEAT 0x32B1 succeeds on cycle '0'");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REGET_REPEAT' "
+                    + "AND event='REGET_ACCEPT' AND cycle='0'")
+            == 1,
+        "REPEAT 0x32B1 recorded cycle='0'");
+    executeSql(
+        "DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Accept_Potion'");
+    Map<String, Object> repeatSameCycle =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_REPEAT"));
+    check(intVal(repeatSameCycle, "Result") == 1, "REPEAT 0x32B1 blocked in same cycle '0'");
+    executeSql(
+        "INSERT INTO character_quest_reward_event"
+            + "(character_id,quest_id,event,cycle,selected_item) "
+            + "VALUES(205,'Q_REGET_REPEAT','COMPLETE','0','')");
+    Map<String, Object> repeatNextCycle =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_REPEAT"));
+    check(intVal(repeatNextCycle, "Result") == 0, "REPEAT 0x32B1 succeeds on cycle '1' after COMPLETE");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REGET_REPEAT' "
+                    + "AND event='REGET_ACCEPT' AND cycle='1'")
+            == 1,
+        "REPEAT 0x32B1 recorded cycle='1'");
+
+    // WEEKLY quest uses DailyGrants.businessWeek(businessDay) as cycle
+    String expectedWeek = DailyGrants.businessWeek(DailyGrants.businessDay()).toString();
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REGET_WEEKLY','ACCEPTED')");
+    executeSql(
+        "DELETE FROM character_inventory WHERE character_id=205 AND item_id='Quest_Accept_Potion'");
+    Map<String, Object> weeklyOk =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_WEEKLY"));
+    check(intVal(weeklyOk, "Result") == 0, "WEEKLY 0x32B1 succeeds");
+    check(
+        countRows(
+                "SELECT count(*) FROM character_quest_reward_event "
+                    + "WHERE character_id=205 AND quest_id='Q_REGET_WEEKLY' "
+                    + "AND event='REGET_ACCEPT' AND cycle='" + expectedWeek + "'")
+            == 1,
+        "WEEKLY 0x32B1 recorded businessWeek cycle");
+
+    // Multi-item partial shortfall: holds 2/2 potion and 0/1 key -> grants only 1 key, potion stays 2
+    executeSql(
+        "INSERT INTO character_quest(character_id,quest_id,state) "
+            + "VALUES(205,'Q_REGET_MULTI','ACCEPTED')");
+    executeSql(
+        "DELETE FROM character_inventory WHERE character_id=205 AND item_id IN ('Quest_Accept_Potion','Quest_Limited_Key')");
+    executeSql(
+        "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
+            + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
+            + "VALUES(205,0,0,2002,0,'Quest_Accept_Potion',2,'NORMAL',0,2,0,4)");
+    Map<String, Object> multiOk =
+        invokeQuestAux(s205, OP_REGET_REWARD, encodeWString("Q_REGET_MULTI"));
+    check(intVal(multiOk, "Result") == 0, "multi-item partial shortfall 0x32B1 succeeds");
+    check(itemCount(205, "Quest_Accept_Potion") == 2, "multi-item 0x32B1 keeps full potion at 2");
+    check(itemCount(205, "Quest_Limited_Key") == 1, "multi-item 0x32B1 tops up missing key to 1");
   }
 
   private void testRequestAcceptingItemEligibilityAndFallbackGuards() throws Exception {
@@ -315,6 +432,7 @@ public final class QuestWave4AuxiliaryRegression {
     Map<String, Object> dailyNextDay =
         invokeQuestAux(s203, OP_ACCEPTING_ITEM, encodeWString("Q_DAILY_ACCEPT_ITEM"));
     check(intVal(dailyNextDay, "Result") == 0, "DAILY 0x64AD succeeds on next business day");
+    executeSql("DELETE FROM character_inventory WHERE character_id=203 AND item_id='Quest_Trigger_Scroll'");
   }
 
   private void testRequestAcceptingItemPositiveAndNegative() throws Exception {
@@ -746,6 +864,7 @@ public final class QuestWave4AuxiliaryRegression {
               + "winner_score INTEGER NOT NULL, loser_score INTEGER NOT NULL, "
               + "mvp_id INTEGER NOT NULL, settled_at INTEGER NOT NULL)");
       st.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES('MATERIAL_TAB',3,'ROLE')");
+      st.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES('QUEST_TAB',4,'ROLE')");
       st.execute(
           "INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(1,32,0,'GeneralInfo_CN.xml')");
       st.execute(
@@ -753,10 +872,10 @@ public final class QuestWave4AuxiliaryRegression {
               + "1,'Event_Bind_EnhanceStone','MATERIAL_TAB',999,999,'NORMAL',0,'','1','','','')");
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
-              + "2,'Quest_Accept_Potion','MATERIAL_TAB',99,99,'NORMAL',0,'','1','','','')");
+              + "2,'Quest_Accept_Potion','QUEST_TAB',99,99,'NORMAL',0,'','1','','','')");
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
-              + "3,'Quest_Limited_Key','MATERIAL_TAB',1,1,'NORMAL',0,'','1','','','')");
+              + "3,'Quest_Limited_Key','QUEST_TAB',1,1,'NORMAL',0,'','1','','','')");
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
               + "4,'Quest_Trigger_Scroll','MATERIAL_TAB',10,10,'NORMAL',0,'','1','','','')");
@@ -778,6 +897,32 @@ public final class QuestWave4AuxiliaryRegression {
       st.execute(
           "INSERT INTO quest_rule_definition VALUES('Q_REGET_LIMIT','MAIN',10,"
               + "'<Quest><AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Limited_Key\"/><value value=\"1\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REGET_OVER_LIMIT','MAIN',10,"
+              + "'<Quest><AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Limited_Key\"/><value value=\"2\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REGET_NON_QUEST_TAB','MAIN',10,"
+              + "'<Quest><AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Event_Bind_EnhanceStone\"/><value value=\"2\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REGET_REPEAT','REPEAT',10,"
+              + "'<Quest><AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Accept_Potion\"/><value value=\"1\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REGET_WEEKLY','WEEKLY',10,"
+              + "'<Quest><AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Accept_Potion\"/><value value=\"1\"/></Element>"
+              + "</ItemsToGive></AcceptReward></Quest>','test')");
+      st.execute(
+          "INSERT INTO quest_rule_definition VALUES('Q_REGET_MULTI','MAIN',10,"
+              + "'<Quest><AcceptReward><ItemsToGive>"
+              + "<Element type=\"pair\"><key value=\"Quest_Accept_Potion\"/><value value=\"2\"/></Element>"
               + "<Element type=\"pair\"><key value=\"Quest_Limited_Key\"/><value value=\"1\"/></Element>"
               + "</ItemsToGive></AcceptReward></Quest>','test')");
       st.execute(

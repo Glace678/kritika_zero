@@ -56,6 +56,8 @@ public final class QuestWave4AuxiliaryService {
 
   private static final int MAX_EVENT_QUEST_IDS = 128;
   private static final String CYCLE_ONCE = "ONCE";
+  private static final String REGET_CYCLE_ONCE = "once";
+  private static final String QUEST_INVENTORY_TAB = "QUEST_TAB";
 
   private QuestWave4AuxiliaryService() {}
 
@@ -115,7 +117,7 @@ public final class QuestWave4AuxiliaryService {
       Connection conn, int characterId, String questId) throws SQLException {
     boolean ready = hasCharacterRow(conn, characterId)
         && tablesExist(conn, "character_quest", "quest_rule_definition",
-            "character_quest_reward_event", "character_inventory");
+            "character_quest_reward_event", "character_inventory", "ItemInfo");
     SocialBody.require(ready, "quest tables or character missing");
     SocialBody.require(
         exists(conn, "SELECT 1 FROM character_quest WHERE character_id=? AND quest_id=? AND state='ACCEPTED' LIMIT 1",
@@ -125,13 +127,15 @@ public final class QuestWave4AuxiliaryService {
     SocialBody.require(rule != null, "quest definition not found");
     Map<String, String> rewardItems = rule.reward("ACCEPT").child("ItemsToGive").pairs();
     SocialBody.require(!rewardItems.isEmpty(), "quest has no accept reward items");
-    verifyNotExceedingPossession(conn, characterId, rewardItems, null);
-    Map<String, String> missingItems = computeMissingItems(conn, characterId, rewardItems);
-    String cycle = resolveRewardCycle(rule);
+    Map<String, String> questTabItems = filterQuestTabItems(conn, rewardItems);
+    SocialBody.require(!questTabItems.isEmpty(), "quest has no quest-tab accept reward items");
+    Map<String, String> shortfallItems = computeMissingItems(conn, characterId, questTabItems);
+    SocialBody.require(!shortfallItems.isEmpty(), "character already holds required quest items");
+    String cycle = resolveRegetCycle(conn, characterId, rule);
     SocialBody.require(
         insertQuestRewardReceipt(conn, characterId, questId, EVENT_REGET_ACCEPT, cycle),
         "accept reward already re-claimed");
-    return grantItemsMap(conn, characterId, missingItems, null);
+    return grantItemsMap(conn, characterId, shortfallItems, null);
   }
 
   private static void handleRequestAcceptingItem(
@@ -258,6 +262,51 @@ public final class QuestWave4AuxiliaryService {
       return items;
     }
     return rule.accept().child("AcceptingItems").pairs();
+  }
+
+  private static String resolveRegetCycle(
+      Connection conn, int characterId, QuestRulesDao.Rule rule) throws SQLException {
+    String category = rule.category() == null ? "" : rule.category().trim().toUpperCase(Locale.ROOT);
+    return switch (category) {
+      case "DAILY", "LIMIT_DAILY" -> DailyGrants.businessDay().toString();
+      case "WEEKLY" -> DailyGrants.businessWeek(DailyGrants.businessDay()).toString();
+      case "REPEAT" -> Long.toString(countQuestCompleteEvents(conn, characterId, rule.id()));
+      default -> REGET_CYCLE_ONCE;
+    };
+  }
+
+  private static long countQuestCompleteEvents(
+      Connection conn, int characterId, String questId) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT COUNT(*) FROM character_quest_reward_event "
+            + "WHERE character_id=? AND quest_id=? AND event='COMPLETE'")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, questId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static Map<String, String> filterQuestTabItems(
+      Connection conn, Map<String, String> items) throws SQLException {
+    Map<String, String> questTabItems = new LinkedHashMap<>();
+    for (Map.Entry<String, String> entry : items.entrySet()) {
+      if (parsePositiveCount(entry.getValue()) > 0 && isQuestTabItem(conn, entry.getKey())) {
+        questTabItems.put(entry.getKey(), entry.getValue());
+      }
+    }
+    return questTabItems;
+  }
+
+  private static boolean isQuestTabItem(Connection conn, String itemId) throws SQLException {
+    return itemId != null
+        && !itemId.isBlank()
+        && exists(
+            conn,
+            "SELECT 1 FROM ItemInfo WHERE Id=? AND UPPER(TRIM(COALESCE(InventoryTab,'')))=? LIMIT 1",
+            itemId,
+            QUEST_INVENTORY_TAB);
   }
 
   private static String resolveRewardCycle(QuestRulesDao.Rule rule) {
