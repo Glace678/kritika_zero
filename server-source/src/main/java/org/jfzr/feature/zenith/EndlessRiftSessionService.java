@@ -464,6 +464,9 @@ public final class EndlessRiftSessionService {
 
   public List<String> chooseBlessing(Database db, long characterId, String blessingId) {
     return withCharacterLock(characterId, () -> {
+      if (db != null && !sessions.containsKey(characterId)) {
+        resumeRunLocked(db, characterId);
+      }
       MutableSession s = require(characterId);
       synchronized (s) {
         if (blessingId == null || !s.pendingBlessings.contains(blessingId)) {
@@ -567,8 +570,10 @@ public final class EndlessRiftSessionService {
       }
       long resolvedSeed = resolveRunSeed(db, characterId, seed, authoritativeWeekId);
       RiftFloorState state = startRun(characterId, resolvedSeed, authoritativeWeekId);
+      if (!persistSessionOrEvict(db, characterId, sessions.get(characterId), true, true)) {
+        return statusPacket(S2C_RIFT_ENTER, 1, null);
+      }
       unclearedExitedSeeds.remove(characterId);
-      persistSession(db, sessions.get(characterId), true, true);
       return statusPacket(S2C_RIFT_ENTER, 0, state);
     });
   }
@@ -643,7 +648,9 @@ public final class EndlessRiftSessionService {
           resumeRunLocked(db, characterId);
         }
         RiftFloorState state = moveDirection(characterId, dir);
-        persistSession(db, sessions.get(characterId), true, false);
+        if (!persistSessionOrEvict(db, characterId, sessions.get(characterId), true, false)) {
+          return statusPacket(S2C_RIFT_MOVE, 1, null);
+        }
         return statusPacket(S2C_RIFT_MOVE, 0, state);
       } catch (IllegalArgumentException | IllegalStateException rejected) {
         return statusPacket(S2C_RIFT_MOVE, 1, null);
@@ -658,7 +665,9 @@ public final class EndlessRiftSessionService {
           resumeRunLocked(db, characterId);
         }
         RiftFloorState state = observePlayerDodgeAndAdvance(characterId, dodgeLane, bossDefeated);
-        persistSession(db, sessions.get(characterId), true, false);
+        if (!persistSessionOrEvict(db, characterId, sessions.get(characterId), true, false)) {
+          return statusPacket(S2C_RIFT_PROGRESS, 1, null);
+        }
         return statusPacket(S2C_RIFT_PROGRESS, 0, state);
       } catch (IllegalArgumentException | IllegalStateException rejected) {
         return statusPacket(S2C_RIFT_PROGRESS, 1, null);
@@ -894,6 +903,20 @@ public final class EndlessRiftSessionService {
     }
     persistSession(db, removed, false, false);
     return new Packet(S2C_RIFT_EXIT, new PacketWriter().u32(0).u32(maxCleared).toByteArray());
+  }
+
+  private boolean persistSessionOrEvict(
+      Database db, long characterId, MutableSession s, boolean active, boolean resetRun) {
+    try {
+      persistSession(db, s, active, resetRun);
+      return true;
+    } catch (IllegalStateException failure) {
+      if (db != null) {
+        sessions.remove(characterId);
+      }
+      log.warn("Evicted dirty rift session for character {} after persist failure", characterId, failure);
+      return false;
+    }
   }
 
   private void persistSession(Database db, MutableSession s, boolean active, boolean resetRun) {

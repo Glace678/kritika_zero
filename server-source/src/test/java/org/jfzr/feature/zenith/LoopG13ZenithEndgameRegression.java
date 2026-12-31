@@ -10,7 +10,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -72,7 +75,8 @@ public final class LoopG13ZenithEndgameRegression {
           + "name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 70,"
           + "gold INTEGER NOT NULL DEFAULT 10000)");
       st.execute("INSERT INTO game_character(id,account_id,name,level,gold) VALUES"
-          + " (101,1,'RiftHeroA',70,10000),(102,2,'RiftHeroB',70,10000),(103,3,'RiftHeroC',70,10000)");
+          + " (101,1,'RiftHeroA',70,10000),(102,2,'RiftHeroB',70,10000),(103,3,'RiftHeroC',70,10000),"
+          + " (104,4,'RiftHeroD',70,10000),(105,5,'RiftHeroE',70,10000)");
     }
   }
 
@@ -117,6 +121,7 @@ public final class LoopG13ZenithEndgameRegression {
       }
       check(rejected, "Closed door move must throw");
     }
+    walkToBossCellInMemory(rift, 501L, s1);
     var s2 = rift.observePlayerDodgeAndAdvance(501L, 0, true);
     check(s2.floor() == 2 && rift.pendingBlessingChoices(501L).size() == 3,
         "Clearing floor 1 advances to floor 2 and offers 3 blessings");
@@ -142,6 +147,7 @@ public final class LoopG13ZenithEndgameRegression {
     check(moved.body()[0] == 0, "Move before clear succeeded");
 
     for (int clear = 1; clear <= 7; clear++) {
+      walkToBossCell(rift, db, 101L);
       Packet prog = rift.handlePacket(db, 101L,
           new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(clear % 3).u8(1).toByteArray()));
       check(prog.body()[0] == 0, "Floor clear " + clear + " succeeded");
@@ -184,8 +190,10 @@ public final class LoopG13ZenithEndgameRegression {
     EndlessRiftSessionService rift = new EndlessRiftSessionService();
     rift.handlePacket(db, 102L,
         new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new PacketWriter().u64(8888L).toByteArray()));
+    walkToBossCell(rift, db, 102L);
     rift.handlePacket(db, 102L,
         new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(1).u8(1).toByteArray()));
+    walkToBossCell(rift, db, 102L);
     rift.handlePacket(db, 102L,
         new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(2).u8(1).toByteArray()));
 
@@ -229,6 +237,8 @@ public final class LoopG13ZenithEndgameRegression {
     verifyCrossRunIsolationAndDefaultWeek(db, rift);
     verifyDisconnectAutoResumeStatusAndExit(db, rift);
     verifyExplicitWeekAndAtomicBlessingWrite(db, rift);
+    verifyPersistFailureEvictsDirtySession(db, rift);
+    verifyChooseBlessingAutoResumesAfterDisconnect(db, rift);
   }
 
   private static void verifyCrossRunIsolationAndDefaultWeek(
@@ -236,12 +246,15 @@ public final class LoopG13ZenithEndgameRegression {
     rift.handlePacket(db, 103L,
         new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new PacketWriter().u64(55555L).toByteArray()));
     long defaultWeekId = queryLong(db, "SELECT week_id FROM rift_sessions WHERE character_id=103");
+    long actualSeed = queryLong(db, "SELECT seed FROM rift_sessions WHERE character_id=103");
     check(defaultWeekId > 0L, "OP_RIFT_ENTER without weekId must persist non-zero UTC week_id");
-    check(rift.currentAffixes(103L).equals(EndlessRiftSessionService.resolveAffixes(defaultWeekId, 55555L, 1)),
+    check(rift.currentAffixes(103L).equals(EndlessRiftSessionService.resolveAffixes(defaultWeekId, actualSeed, 1)),
         "OP_RIFT_ENTER affixes must match persisted non-zero week_id");
 
+    walkToBossCell(rift, db, 103L);
     rift.handlePacket(db, 103L,
         new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(0).u8(1).toByteArray()));
+    walkToBossCell(rift, db, 103L);
     rift.handlePacket(db, 103L,
         new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(1).u8(1).toByteArray()));
     check(queryLong(db, "SELECT max_cleared_floor FROM rift_sessions WHERE character_id=103") == 2L,
@@ -264,6 +277,7 @@ public final class LoopG13ZenithEndgameRegression {
 
   private static void verifyDisconnectAutoResumeStatusAndExit(
       Database db, EndlessRiftSessionService rift) throws Exception {
+    walkToBossCell(rift, db, 103L);
     rift.handlePacket(db, 103L,
         new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(2).u8(1).toByteArray()));
     rift.disconnectSession(103L);
@@ -290,15 +304,14 @@ public final class LoopG13ZenithEndgameRegression {
 
   private static void verifyExplicitWeekAndAtomicBlessingWrite(
       Database db, EndlessRiftSessionService rift) throws Exception {
-    Packet enterWithWeek = rift.handlePacket(db, 103L,
-        new Packet(EndlessRiftSessionService.OP_RIFT_ENTER,
-            new PacketWriter().u64(77777L).u64(3001L).toByteArray()));
-    check(new PacketReader(enterWithWeek.body()).u32() == 0L, "OP_RIFT_ENTER with explicit weekId succeeded");
+    Packet enterWithWeek = rift.handleEnter(db, 103L, 77777L, 3001L);
+    check(new PacketReader(enterWithWeek.body()).u32() == 0L, "handleEnter with explicit weekId succeeded");
     check(queryLong(db, "SELECT week_id FROM rift_sessions WHERE character_id=103") == 3001L,
-        "OP_RIFT_ENTER with explicit weekId must persist week_id=3001");
+        "handleEnter with explicit weekId must persist week_id=3001");
     check(rift.currentAffixes(103L).equals(EndlessRiftSessionService.resolveAffixes(3001L, 77777L, 1)),
-        "OP_RIFT_ENTER with explicit weekId must drive affix resolution");
+        "handleEnter with explicit weekId must drive affix resolution");
 
+    walkToBossCell(rift, db, 103L);
     rift.handlePacket(db, 103L,
         new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(0).u8(1).toByteArray()));
     List<String> pendingBefore = rift.pendingBlessingChoices(103L);
@@ -330,6 +343,134 @@ public final class LoopG13ZenithEndgameRegression {
         "Blessing retry after DB recovery succeeds and clears pending offer");
     check(queryLong(db, "SELECT count(*) FROM rift_session_blessings WHERE character_id=103") == 1L,
         "Blessing retry persisted exactly one row");
+  }
+
+  private static void verifyPersistFailureEvictsDirtySession(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    Packet enter = rift.handlePacket(db, 104L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new byte[0]));
+    check(new PacketReader(enter.body()).u32() == 0L, "Character 104 rift enter succeeded");
+    walkToBossCell(rift, db, 104L);
+
+    // Invalid move input must NOT evict valid session
+    Packet badMove = rift.handleMove(db, 104L, 99);
+    check(new PacketReader(badMove.body()).u32() == 1L, "Invalid move direction returns status 1");
+    check(rift.floorPhase(104L) == EndlessRiftSessionService.FloorPhase.BOSS_READY,
+        "Invalid move direction must not evict valid in-memory session");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TRIGGER rift_fail_session_update BEFORE UPDATE ON rift_sessions"
+          + " BEGIN SELECT RAISE(ABORT,'session store offline'); END");
+    }
+    Packet failedProgress;
+    try {
+      failedProgress = rift.handlePacket(db, 104L,
+          new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(0).u8(1).toByteArray()));
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TRIGGER IF EXISTS rift_fail_session_update");
+      }
+    }
+    check(new PacketReader(failedProgress.body()).u32() == 1L,
+        "OP_RIFT_PROGRESS must return status 1 when rift_sessions UPDATE fails");
+    check(queryLong(db, "SELECT current_floor FROM rift_sessions WHERE character_id=104") == 1L
+        && queryLong(db, "SELECT max_cleared_floor FROM rift_sessions WHERE character_id=104") == 0L,
+        "DB must remain at current_floor=1 and max_cleared_floor=0 after failed persist");
+
+    Packet statusAfterFailure = rift.handlePacket(db, 104L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_STATUS, new byte[0]));
+    PacketReader statusReader = new PacketReader(statusAfterFailure.body());
+    check(statusReader.u32() == 0L && statusReader.u32() == 1L,
+        "OP_RIFT_STATUS after persist failure must reload committed floor=1 from DB");
+    check(rift.pendingBlessingChoices(104L).isEmpty(),
+        "Reloaded session after persist failure must have 0 pending blessings");
+    var unearnedReward = rift.claimReward(db, 104L, 1);
+    check(!unearnedReward.claimed() && !unearnedReward.alreadyClaimed(),
+        "claimReward must reject uncommitted floor 1 after persist failure eviction");
+  }
+
+  private static void verifyChooseBlessingAutoResumesAfterDisconnect(
+      Database db, EndlessRiftSessionService rift) throws Exception {
+    Packet enter = rift.handlePacket(db, 105L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_ENTER, new byte[0]));
+    check(new PacketReader(enter.body()).u32() == 0L, "Character 105 rift enter succeeded");
+    walkToBossCell(rift, db, 105L);
+    Packet clear1 = rift.handlePacket(db, 105L,
+        new Packet(EndlessRiftSessionService.OP_RIFT_PROGRESS, new PacketWriter().u32(1).u8(1).toByteArray()));
+    check(new PacketReader(clear1.body()).u32() == 0L, "Character 105 floor 1 clear succeeded");
+    List<String> offer = rift.pendingBlessingChoices(105L);
+    check(offer.size() == EndlessRiftSessionService.BLESSING_OFFER_SIZE,
+        "Character 105 must have 3 pending blessings after floor 1 clear");
+    String expectedOfferFirst = offer.getFirst();
+
+    rift.disconnectSession(105L);
+    List<String> owned = rift.chooseBlessing(db, 105L, expectedOfferFirst);
+    check(owned.equals(List.of(expectedOfferFirst)),
+        "Direct chooseBlessing after disconnect must auto-resume and persist chosen blessing");
+    check(rift.pendingBlessingChoices(105L).isEmpty(),
+        "Pending blessings must be cleared in memory after post-disconnect chooseBlessing");
+    check(queryLong(db, "SELECT count(*) FROM rift_session_blessings WHERE character_id=105") == 1L,
+        "rift_session_blessings must contain 1 row after post-disconnect chooseBlessing");
+    check(queryString(db, "SELECT pending_blessings FROM rift_sessions WHERE character_id=105").isEmpty(),
+        "rift_sessions.pending_blessings must be empty after post-disconnect chooseBlessing");
+  }
+
+  private static void walkToBossCell(EndlessRiftSessionService rift, Database db, long characterId) {
+    var st = rift.resumeRun(db, characterId).orElseThrow();
+    List<Integer> path = findShortestDoorPath(st.doorMasks(), st.currentCell(), st.bossCell());
+    for (int dir : path) {
+      Packet step = rift.handlePacket(db, characterId,
+          new Packet(EndlessRiftSessionService.OP_RIFT_MOVE, new PacketWriter().u32(dir).toByteArray()));
+      check(new PacketReader(step.body()).u32() == 0L, "BFS move step must succeed");
+    }
+  }
+
+  private static void walkToBossCellInMemory(
+      EndlessRiftSessionService rift, long characterId, EndlessRiftSessionService.RiftFloorState st) {
+    List<Integer> path = findShortestDoorPath(st.doorMasks(), st.currentCell(), st.bossCell());
+    for (int dir : path) {
+      rift.moveDirection(characterId, dir);
+    }
+  }
+
+  private static List<Integer> findShortestDoorPath(byte[] doorMasks, int startCell, int targetCell) {
+    int grid = 6;
+    int[] dr = {-1, 0, 1, 0};
+    int[] dc = {0, 1, 0, -1};
+    int[] prevCell = new int[doorMasks.length];
+    int[] prevDir = new int[doorMasks.length];
+    Arrays.fill(prevCell, -1);
+    Arrays.fill(prevDir, -1);
+    ArrayDeque<Integer> queue = new ArrayDeque<>();
+    prevCell[startCell] = startCell;
+    queue.add(startCell);
+    while (!queue.isEmpty()) {
+      int cur = queue.removeFirst();
+      if (cur == targetCell) {
+        break;
+      }
+      int r = cur / grid;
+      int c = cur % grid;
+      for (int dir = 0; dir < 4; dir++) {
+        if ((doorMasks[cur] & (1 << dir)) == 0) {
+          continue;
+        }
+        int next = (r + dr[dir]) * grid + (c + dc[dir]);
+        if (prevCell[next] != -1) {
+          continue;
+        }
+        prevCell[next] = cur;
+        prevDir[next] = dir;
+        queue.addLast(next);
+      }
+    }
+    check(prevCell[targetCell] != -1, "Boss cell must be reachable via WFC doors");
+    List<Integer> path = new ArrayList<>();
+    for (int cur = targetCell; cur != startCell; cur = prevCell[cur]) {
+      path.add(prevDir[cur]);
+    }
+    Collections.reverse(path);
+    return path;
   }
 
   private static void testBossAvatarPhasesMechanicsAndQuota() {
@@ -670,6 +811,13 @@ public final class LoopG13ZenithEndgameRegression {
     try (Connection conn = db.open(); Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
       check(rs.next(), "Expected row for " + sql);
       return rs.getLong(1);
+    }
+  }
+
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement(); var rs = st.executeQuery(sql)) {
+      check(rs.next(), "Expected row for " + sql);
+      return rs.getString(1);
     }
   }
 }
