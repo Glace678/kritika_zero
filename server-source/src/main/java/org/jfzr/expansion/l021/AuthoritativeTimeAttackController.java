@@ -345,6 +345,27 @@ public final class AuthoritativeTimeAttackController {
     return timeAttackId;
   }
 
+  /** Exports a read-only reconnect snapshot view using the injected monotonic clock. */
+  public RoomReconnectSnapshot.TimeAttackView snapshotView() {
+    return snapshotView(nanoClock.getAsLong());
+  }
+
+  /** Exports a read-only reconnect snapshot view at {@code nowNanos}, or null if not started. */
+  public synchronized RoomReconnectSnapshot.TimeAttackView snapshotView(long nowNanos) {
+    if (!started) {
+      return null;
+    }
+    int changeType = CHANGE_TYPE_START;
+    if (cleared) {
+      changeType = CHANGE_TYPE_COMPLETE;
+    } else if (nextMilestoneIndex > 0) {
+      changeType = CHANGE_TYPE_MILESTONE;
+    }
+    long remainingSec = remainingNanos(nowNanos) / NANOS_PER_SECOND;
+    return new RoomReconnectSnapshot.TimeAttackView(
+        timeAttackId, changeType, spentFatigue, remainingSec, endTimeMicros, cleared, false);
+  }
+
   private boolean hasReachedDeadline(long nowNanos) {
     return (nowNanos - deadlineNanos) >= 0L;
   }

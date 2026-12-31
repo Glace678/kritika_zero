@@ -210,6 +210,45 @@ public final class HiddenWaveWarningScheduler {
     return Set.copyOf(claimedSlots);
   }
 
+  /** Exports a read-only reconnect snapshot view of pending hidden-wave warnings for a room. */
+  public RoomReconnectSnapshot.HiddenWaveWarningView snapshotView(String roomInstanceId) {
+    return snapshotView(roomInstanceId, System.currentTimeMillis());
+  }
+
+  /** Exports a read-only reconnect snapshot view of pending hidden-wave warnings at {@code nowMs}. */
+  public RoomReconnectSnapshot.HiddenWaveWarningView snapshotView(
+      String roomInstanceId, long nowMs) {
+    if (roomInstanceId == null || roomInstanceId.isBlank()) {
+      return new RoomReconnectSnapshot.HiddenWaveWarningView(false, 0L, 0L, 0L);
+    }
+    Set<ScheduledTaskHandle> handles = roomTasks.get(roomInstanceId);
+    if (handles == null || handles.isEmpty()) {
+      return new RoomReconnectSnapshot.HiddenWaveWarningView(false, 0L, 0L, 0L);
+    }
+    long pendingCount = 0L;
+    for (ScheduledTaskHandle handle : List.copyOf(handles)) {
+      if (!handle.isCancelled() && !handle.isSpawnDispatched()) {
+        pendingCount++;
+      }
+    }
+    if (pendingCount == 0L) {
+      return new RoomReconnectSnapshot.HiddenWaveWarningView(false, 0L, 0L, 0L);
+    }
+    long claimedCount = countClaimedSlots(roomInstanceId);
+    return new RoomReconnectSnapshot.HiddenWaveWarningView(
+        true, Math.max(claimedCount, pendingCount), pendingCount, Math.max(0L, nowMs));
+  }
+
+  private long countClaimedSlots(String roomInstanceId) {
+    long count = 0L;
+    for (WaveSlotKey slot : claimedSlots) {
+      if (roomInstanceId.equals(slot.roomInstanceId())) {
+        count++;
+      }
+    }
+    return count;
+  }
+
   private void dispatchPlan(
       ScheduledTaskHandle handle,
       long spawnDelayNanos,
