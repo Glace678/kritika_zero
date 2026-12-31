@@ -138,7 +138,7 @@ public final class WardrobeStatusBonuses {
     }
   }
 
-  private record InventorySchema(boolean exists, boolean hasExpireTime) {}
+  record InventorySchema(boolean exists, boolean hasExpireTime) {}
 
   private static List<Long> collectBonusInstanceIds(List<Worn> wear) {
     var ids = new LinkedHashSet<Long>();
@@ -150,7 +150,7 @@ public final class WardrobeStatusBonuses {
     return List.copyOf(ids);
   }
 
-  private static InventorySchema inspectInventorySchema(Connection connection) throws SQLException {
+  static InventorySchema inspectInventorySchema(Connection connection) throws SQLException {
     boolean exists = false;
     boolean hasExpireTime = false;
     try (var statement = connection.prepareStatement("PRAGMA table_info(character_inventory)");
@@ -165,14 +165,29 @@ public final class WardrobeStatusBonuses {
     return new InventorySchema(exists, hasExpireTime);
   }
 
+  static String activeExpireCondition(Connection connection, String tableAlias)
+      throws SQLException {
+    return activeExpireCondition(inspectInventorySchema(connection).hasExpireTime(), tableAlias);
+  }
+
+  static String activeExpireCondition(boolean hasExpireTime, String tableAlias) {
+    if (!hasExpireTime) {
+      return "";
+    }
+    String column =
+        tableAlias == null || tableAlias.isBlank() ? "expire_time" : tableAlias + ".expire_time";
+    return " AND (trim(coalesce("
+        + column
+        + ",''), ' ' || char(9) || char(10) || char(13))=''"
+        + " OR julianday("
+        + column
+        + ") > julianday('now'))";
+  }
+
   private static Set<Long> queryActiveInstances(
       Connection connection, List<Long> ids, boolean hasExpireTime) throws SQLException {
     String placeholders = String.join(",", Collections.nCopies(ids.size(), "?"));
-    String expireClause =
-        hasExpireTime
-            ? " AND (trim(coalesce(expire_time,''), ' ' || char(9) || char(10) || char(13))=''"
-                + " OR julianday(expire_time) > julianday('now'))"
-            : "";
+    String expireClause = activeExpireCondition(hasExpireTime, "");
     String sql =
         "SELECT id FROM character_inventory WHERE equipped=1"
             + expireClause
