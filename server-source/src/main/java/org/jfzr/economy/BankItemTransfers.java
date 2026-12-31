@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import org.jfzr.data.dao.InventorySerialAllocator;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.BankLedgerRows.ExtAttrRow;
 import org.jfzr.economy.BankService.BankItem;
 import org.jfzr.economy.BankService.MoveResult;
@@ -440,14 +441,36 @@ final class BankItemTransfers {
   }
 
   static void requireWithdrawWithinPossessionLimit(
-      Connection connection, long characterId, BankItem src, int count) throws SQLException {
+      Connection connection, long characterId, int fromCategory, BankItem src, int count)
+      throws Exception {
     int maxPossession = maxPossessionLimit(connection, src);
     if (maxPossession <= 0) {
       return;
     }
-    long currentBagTotal = characterBagTotal(connection, characterId, src.itemId());
-    if (Math.addExact(currentBagTotal, count) > maxPossession) {
+    long currentTotal =
+        fromCategory >= 1
+            ? RewardInventory.totalCount(connection, characterId, src.itemId())
+            : characterBagTotal(connection, characterId, src.itemId());
+    if (Math.addExact(currentTotal, count) > maxPossession) {
       throw new IllegalArgumentException("Withdrawal exceeds max possession limit");
+    }
+  }
+
+  static void requireMoveWithinPossessionLimit(
+      Connection connection, long characterId, BankItem source, BankItem target, int count)
+      throws Exception {
+    int maxPossession = maxPossessionLimit(connection, source);
+    if (maxPossession <= 0) {
+      return;
+    }
+    long currentTotal = RewardInventory.totalCount(connection, characterId, source.itemId());
+    long releasedCount =
+        (target != null && Objects.equals(source.itemId(), target.itemId()))
+            ? target.stackCount()
+            : 0L;
+    long projected = Math.addExact(Math.subtractExact(currentTotal, releasedCount), count);
+    if (projected > maxPossession) {
+      throw new IllegalArgumentException("Bank move exceeds max possession limit");
     }
   }
 
@@ -466,7 +489,9 @@ final class BankItemTransfers {
         }
       }
     }
-    if (!hasTableColumn(connection, "ItemInfo", "Id")) {
+    if (!hasTableColumn(connection, "ItemInfo", "Id")
+        || src.itemId() == null
+        || src.itemId().isBlank()) {
       return 0;
     }
     try (var query =
