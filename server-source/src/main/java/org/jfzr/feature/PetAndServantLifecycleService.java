@@ -51,8 +51,6 @@ public final class PetAndServantLifecycleService {
   private static final String TABLE_PET_INVENTORY_LINK = "p19_pet_inventory_link";
   private static final String TABLE_SERVANT_RIDE_STATE = "p19_servant_ride_state";
   private static final String TABLE_EXPLORE_PET_BINDING = "p9_explore_pet_binding";
-  private static final String TABLE_PERMANENT_VEHICLE = "p14_permanent_vehicle";
-  private static final String TABLE_CHARACTER_VEHICLE = "p14_character_vehicle";
   private static final Pattern SAFE_ITEM_ID_PATTERN =
       Pattern.compile("^[A-Z0-9](?:[A-Z0-9_-]*[A-Z0-9])?$");
   private static final Pattern SAFE_SHAPE_ID_PATTERN =
@@ -2528,6 +2526,7 @@ public final class PetAndServantLifecycleService {
             "Failed to persist servant ride state for character " + characterId);
       }
     }
+    VehicleRideStore.clearVehicleRideIfMounted(connection, characterId, now);
     return new ServantRideState(characterId, servantId, servantSerial, true, now);
   }
 
@@ -2605,8 +2604,6 @@ public final class PetAndServantLifecycleService {
     boolean ridingServant = servantRide.isPresent() && servantRide.get().riding();
     boolean vehicleOwned =
         townVehicleHash != 0
-            && tableExists(connection, TABLE_PERMANENT_VEHICLE)
-            && tableExists(connection, TABLE_CHARACTER_VEHICLE)
             && VehicleValidationService.resolveOwnedVehicleId(
                     connection, characterId, townVehicleHash, nowEpochSeconds())
                 .isPresent();
