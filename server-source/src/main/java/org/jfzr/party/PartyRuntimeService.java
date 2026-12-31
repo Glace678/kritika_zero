@@ -1402,26 +1402,39 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   public ActionResult setReady(Session member, boolean ready) {
-    PartySnapshot snap;
-    PartySnapshot timedOutWaiting;
-    EnterCompletion completed;
+    PartySnapshot snap = null;
+    LeaderReconcile reconcile = LeaderReconcile.NONE;
+    PartySnapshot timedOutWaiting = null;
+    EnterCompletion completed = null;
+    ActionResult error = null;
     synchronized (state) {
       MutableParty p = state.byMember.get(member.characterId());
       if (p == null) {
         return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       }
-      timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, state.nowNs());
-      MutableMember m = p.members.get(member.characterId());
-      m.syncFromSession(member);
-      if (ready && p.enterWaiting && !isMemberStageEligibleLocked(p, member)) {
-        return new ActionResult(Status.INVALID_STATE, 9, "STAGE_MISMATCH", p.snapshot());
+      reconcile = reconcileLeaderIfOfflineLocked(p);
+      MutableMember m = state.byMember.get(member.characterId()) == p
+          ? p.members.get(member.characterId()) : null;
+      if (m == null) {
+        error = new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
+      } else {
+        timedOutWaiting = reconcileEnterWaitingTimeoutLocked(state, p, state.nowNs());
+        m.syncFromSession(member);
+        if (ready && p.enterWaiting && !isMemberStageEligibleLocked(p, member)) {
+          error = new ActionResult(Status.INVALID_STATE, 9, "STAGE_MISMATCH", p.snapshot());
+        } else {
+          m.ready = ready;
+          state.bridgeReadyRoom(m.charId, ready);
+          completed = ready ? tryCompleteEnterWaitingLocked(p) : null;
+          snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
+        }
       }
-      m.ready = ready;
-      state.bridgeReadyRoom(m.charId, ready);
-      completed = ready ? tryCompleteEnterWaitingLocked(p) : null;
-      snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
     }
+    state.broadcastLeaderReconcile(reconcile);
     broadcastWaitingTimeout(timedOutWaiting);
+    if (error != null) {
+      return error;
+    }
     state.broadcast(snap, PartyModels.encodeReadyState(member.playerSerial(), ready), -1);
     finishEnterWaiting(completed);
     return new ActionResult(Status.OK, 0, "READY_UPDATED", snap);
@@ -2217,32 +2230,52 @@ public final class PartyRuntimeService implements AutoCloseable {
 
   public ActionResult stepInWarpGate(Session member, boolean stepIn, String warpGateId) {
     String gate = warpGateId == null ? "" : warpGateId;
-    PartySnapshot snap;
-    String name;
+    PartySnapshot snap = null;
+    String name = null;
+    LeaderReconcile reconcile = LeaderReconcile.NONE;
+    ActionResult earlyResult = null;
     synchronized (state) {
       MutableParty p = state.byMember.get(member.characterId());
       if (p == null) {
         return new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
       }
-      ActionResult rejected = validateWarpGateLocked(p, member, stepIn, gate);
-      if (rejected != null) {
-        return rejected;
+      reconcile = reconcileLeaderIfOfflineLocked(p);
+      MutableMember m = state.byMember.get(member.characterId()) == p
+          ? p.members.get(member.characterId()) : null;
+      if (m == null) {
+        earlyResult = new ActionResult(Status.NOT_IN_PARTY, 1, "NOT_IN_PARTY", null);
+      } else {
+        earlyResult = applyWarpGateLocked(p, m, member, stepIn, gate);
+        if (earlyResult == null) {
+          name = m.name;
+          snap = p.snapshot();
+        }
       }
-      MutableMember m = p.members.get(member.characterId());
-      m.villageId = member.currentStage();
-      if (!stepIn && !m.inWarpGate) {
-        return new ActionResult(Status.OK, 0, "WARP_UPDATED", p.snapshot());
-      }
-      if (!stepIn && !gate.isEmpty() && !gate.equals(m.warpGateId)) {
-        return new ActionResult(Status.INVALID_STATE, 9, "INVALID_WARP_GATE", p.snapshot());
-      }
-      m.inWarpGate = stepIn;
-      m.warpGateId = stepIn ? gate : "";
-      name = m.name;
-      snap = p.snapshot();
+    }
+    state.broadcastLeaderReconcile(reconcile);
+    if (earlyResult != null) {
+      return earlyResult;
     }
     state.broadcast(snap, PartyModels.encodeStepInWarpGate(name, stepIn, gate), -1);
     return new ActionResult(Status.OK, 0, "WARP_UPDATED", snap);
+  }
+
+  private ActionResult applyWarpGateLocked(
+      MutableParty p, MutableMember m, Session member, boolean stepIn, String gate) {
+    ActionResult rejected = validateWarpGateLocked(p, member, stepIn, gate);
+    if (rejected != null) {
+      return rejected;
+    }
+    m.villageId = member.currentStage();
+    if (!stepIn && !m.inWarpGate) {
+      return new ActionResult(Status.OK, 0, "WARP_UPDATED", p.snapshot());
+    }
+    if (!stepIn && !gate.isEmpty() && !gate.equals(m.warpGateId)) {
+      return new ActionResult(Status.INVALID_STATE, 9, "INVALID_WARP_GATE", p.snapshot());
+    }
+    m.inWarpGate = stepIn;
+    m.warpGateId = stepIn ? gate : "";
+    return null;
   }
 
   private ActionResult validateWarpGateLocked(
@@ -2394,11 +2427,11 @@ public final class PartyRuntimeService implements AutoCloseable {
       refreshed = resolveMemberProfiles(memberSessions);
     }
     PartySnapshot snap = null;
-    LeaderReconcile expired = LeaderReconcile.NONE;
+    LeaderReconcile reconcile = LeaderReconcile.NONE;
     synchronized (state) {
       MutableParty p = state.parties.get(partySerial);
       if (p != null) {
-        expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+        reconcile = reconcileLeaderIfOfflineLocked(p);
         MutableParty after = state.parties.get(partySerial);
         if (after != null) {
           if (refreshed != null) {
@@ -2408,7 +2441,7 @@ public final class PartyRuntimeService implements AutoCloseable {
         }
       }
     }
-    state.broadcastLeaderReconcile(expired);
+    state.broadcastLeaderReconcile(reconcile);
     return snap;
   }
 
@@ -2422,11 +2455,11 @@ public final class PartyRuntimeService implements AutoCloseable {
       refreshed = resolveMemberProfiles(memberSessions);
     }
     PartySnapshot snap = null;
-    LeaderReconcile expired = LeaderReconcile.NONE;
+    LeaderReconcile reconcile = LeaderReconcile.NONE;
     synchronized (state) {
       MutableParty p = state.byMember.get(charId);
       if (p != null) {
-        expired = state.purgeExpiredDisconnectedLocked(p, state.nowMs());
+        reconcile = reconcileLeaderIfOfflineLocked(p);
         MutableParty after = state.byMember.get(charId);
         if (after != null) {
           if (refreshed != null) {
@@ -2436,7 +2469,7 @@ public final class PartyRuntimeService implements AutoCloseable {
         }
       }
     }
-    state.broadcastLeaderReconcile(expired);
+    state.broadcastLeaderReconcile(reconcile);
     return snap;
   }
 

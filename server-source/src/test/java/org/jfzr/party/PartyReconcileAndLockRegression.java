@@ -553,6 +553,181 @@ public final class PartyReconcileAndLockRegression {
         "Alice received 0x79B2 on expired respondInvite");
   }
 
+  private static void testReadonlyQueriesReconcileOfflineLeaderAndPruneEmptyParties() {
+    // 1) getMyPartyInfo 立即对账离线队长并晋升 Bob。
+    Fixture fMy = makeTwoMemberParty(false);
+    dropSession(fMy.sessions, fMy.alice);
+    var mySnap = fMy.parties.getMyPartyInfo(fMy.bob.characterId());
+    check(mySnap != null && mySnap.leaderCharId() == fMy.bob.characterId()
+        && mySnap.members().size() == 1,
+        "getMyPartyInfo promoted Bob and pruned offline Alice");
+    check(fMy.rxOps.getOrDefault(fMy.bob.characterId(), List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "getMyPartyInfo broadcast OP_S2C_SET_LEADER");
+
+    // 2) getPartyInfo 立即对账离线队长并晋升 Bob。
+    Fixture fInfo = makeTwoMemberParty(false);
+    dropSession(fInfo.sessions, fInfo.alice);
+    var infoSnap = fInfo.parties.getPartyInfo(fInfo.partySerial);
+    check(infoSnap != null && infoSnap.leaderCharId() == fInfo.bob.characterId()
+        && infoSnap.members().size() == 1,
+        "getPartyInfo promoted Bob and pruned offline Alice");
+    check(fInfo.rxOps.getOrDefault(fInfo.bob.characterId(), List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "getPartyInfo broadcast OP_S2C_SET_LEADER");
+
+    // 3) listParties 对账离线队长并安全清理全员离线空队（无 ConcurrentModificationException）。
+    Fixture fList = makeTwoMemberParty(false);
+    var soloCreated = fList.parties.createParty(fList.carol, "SoloGhost", "TownA", 101, "TownA", 2, 4, "", false);
+    check(soloCreated.status() == Status.OK, "Carol created second party");
+    fList.rxOps.values().forEach(List::clear);
+    dropSession(fList.sessions, fList.alice);
+    dropSession(fList.sessions, fList.carol);
+    var listed = fList.parties.listParties("TownA", 101, 0, 10);
+    check(listed.size() == 1 && listed.get(0).leaderCharId() == fList.bob.characterId()
+        && listed.get(0).members().size() == 1,
+        "listParties promoted Bob and skipped disbanded ghost party");
+    check(fList.parties.getPartyInfo(soloCreated.party().partySerial()) == null,
+        "all-offline party removed during listParties");
+    check(fList.rxOps.getOrDefault(fList.bob.characterId(), List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "listParties broadcast OP_S2C_SET_LEADER");
+
+    // 4) countParties 对账离线队长并安全清理全员离线空队。
+    Fixture fCount = makeTwoMemberParty(false);
+    var solo2 = fCount.parties.createParty(fCount.carol, "SoloGhost2", "TownA", 101, "TownA", 2, 4, "", false);
+    check(solo2.status() == Status.OK, "Carol created second party for countParties");
+    fCount.rxOps.values().forEach(List::clear);
+    dropSession(fCount.sessions, fCount.alice);
+    dropSession(fCount.sessions, fCount.carol);
+    int cnt = fCount.parties.countParties("TownA", 101);
+    check(cnt == 1, "countParties returned 1 after pruning all-offline party");
+    var afterCount = fCount.parties.getPartyInfo(fCount.partySerial);
+    check(afterCount != null && afterCount.leaderCharId() == fCount.bob.characterId(),
+        "countParties promoted Bob as leader");
+    check(fCount.rxOps.getOrDefault(fCount.bob.characterId(), List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "countParties broadcast OP_S2C_SET_LEADER");
+  }
+
+  private static void testSetReadyAndStepInWarpGateReconcileOfflineLeader() {
+    // 1) 队伍目标副本为 Dungeon01、成员身处 TownA：队长静默失活后 Bob 踏门不应被误拒为 STAGE_MISMATCH。
+    SessionManager sm1 = new SessionManager();
+    Map<Integer, List<Integer>> rx1 = new HashMap<>();
+    PartyRuntimeService p1 = new PartyRuntimeService(
+        sm1, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx1.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice1 = makeSession(sm1, 1, "Alice", "TownA");
+    Session bob1 = makeSession(sm1, 2, "Bob", "TownA");
+    var created1 = p1.createParty(alice1, "DungeonRun", "TownA", 201, "Dungeon01", 2, 4, "", false);
+    check(created1.status() == Status.OK, "create Dungeon01 party ok");
+    check(p1.invite(alice1, "Bob").status() == Status.OK, "invite Bob ok");
+    check(p1.respondInvite(bob1, 0).status() == Status.OK, "Bob accept ok");
+    rx1.values().forEach(List::clear);
+
+    dropSession(sm1, alice1);
+    var warpRes = p1.stepInWarpGate(bob1, true, "Gate_01");
+    check(warpRes.status() == Status.OK && warpRes.party().leaderCharId() == bob1.characterId(),
+        "Bob stepInWarpGate succeeded after reconciling offline leader (no STAGE_MISMATCH)");
+    check(rx1.getOrDefault(bob1.characterId(), List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "stepInWarpGate broadcast OP_S2C_SET_LEADER");
+    check(rx1.getOrDefault(bob1.characterId(), List.of()).contains(PartyModels.OP_S2C_STEP_IN_WARP_GATE),
+        "stepInWarpGate broadcast OP_S2C_STEP_IN_WARP_GATE");
+
+    // 2) enterWaiting 期间队长静默失活后，TownA 的 Bob 调用 setReady 应成功而非 STAGE_MISMATCH。
+    SessionManager sm2 = new SessionManager();
+    Map<Integer, List<Integer>> rx2 = new HashMap<>();
+    PartyRuntimeService p2 = new PartyRuntimeService(
+        sm2, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> rx2.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt.opcode()));
+    Session alice2 = makeSession(sm2, 1, "Alice", "TownA");
+    Session bob2 = makeSession(sm2, 2, "Bob", "TownA");
+    check(p2.createParty(alice2, "DungeonRun2", "TownA", 201, "Dungeon01", 2, 4, "", false)
+        .status() == Status.OK, "create Dungeon01 party 2 ok");
+    check(p2.invite(alice2, "Bob").status() == Status.OK, "invite Bob 2 ok");
+    check(p2.respondInvite(bob2, 0).status() == Status.OK, "Bob 2 accept ok");
+    check(p2.setReady(alice2, true).status() == Status.OK, "Alice 2 ready");
+    check(p2.startEnterWaiting(alice2, 0).status() == Status.NOT_READY, "party 2 enters waiting");
+    rx2.values().forEach(List::clear);
+
+    dropSession(sm2, alice2);
+    var readyRes = p2.setReady(bob2, true);
+    check(readyRes.status() == Status.OK && readyRes.party().leaderCharId() == bob2.characterId(),
+        "Bob setReady succeeded after reconciling offline leader (no STAGE_MISMATCH)");
+    check(rx2.getOrDefault(bob2.characterId(), List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
+        "setReady broadcast OP_S2C_SET_LEADER");
+    check(rx2.getOrDefault(bob2.characterId(), List.of()).contains(PartyModels.OP_S2C_CHANGE_ENTER_WAITING_STATE),
+        "setReady broadcast OP_S2C_CHANGE_ENTER_WAITING_STATE");
+  }
+
+  private static void testActiveRunGraceLeaderPreservedAndBroadcastLockFree() {
+    // 1) 活跃副本内队长走 onDisconnect 进入宽限期，只读与踏门查询不得提前移除队长。
+    SessionManager sm = new SessionManager();
+    AtomicLong clockNs = new AtomicLong(1_000_000_000_000L);
+    AtomicLong clockMs = new AtomicLong(1_000_000L);
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {},
+        null, Map.of(), null, null, null, 120_000L, clockNs::get, clockMs::get);
+    parties.setOfflineLeaderHandoverMs(15_000L);
+    Session alice = makeSession(sm, 1, "Alice", "TownA");
+    Session bob = makeSession(sm, 2, "Bob", "TownA");
+    int serial = parties.createParty(alice, "GraceRun", "TownA", 101, "TownA", 2, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob ready");
+    check(parties.startEnterWaiting(alice, 0).status() == Status.OK, "launch active run");
+
+    dropSession(sm, alice);
+    parties.onDisconnect(alice);
+    clockMs.addAndGet(5_000L);
+    var graceSnap = parties.getPartyInfo(serial);
+    check(graceSnap != null && graceSnap.members().size() == 2
+        && graceSnap.leaderCharId() == alice.characterId(),
+        "getPartyInfo preserves grace-period leader in active run");
+    var myGrace = parties.getMyPartyInfo(bob.characterId());
+    check(myGrace != null && myGrace.members().size() == 2
+        && myGrace.leaderCharId() == alice.characterId(),
+        "getMyPartyInfo preserves grace-period leader in active run");
+    check(parties.stepInWarpGate(bob, true, "Gate_01").status() == Status.OK,
+        "stepInWarpGate succeeds without evicting grace-period leader");
+    check(parties.getPartyInfo(serial).members().size() == 2,
+        "grace-period leader still present after stepInWarpGate");
+
+    // 2) 锁外广播对账回调内跨线程读取 PartyRuntimeService 不发生死锁。
+    SessionManager smLock = new SessionManager();
+    PartyRuntimeService[] holder = new PartyRuntimeService[1];
+    AtomicBoolean lockFreeChecked = new AtomicBoolean(false);
+    AtomicBoolean armCheck = new AtomicBoolean(false);
+    PartyRuntimeService lockSvc = new PartyRuntimeService(
+        smLock, new RoomInviteLobbyService(), st -> true,
+        (peer, pkt) -> {
+          if (armCheck.get() && pkt.opcode() == PartyModels.OP_S2C_SET_LEADER) {
+            try {
+              var snap = CompletableFuture
+                  .supplyAsync(() -> holder[0].getMyPartyInfo(peer.characterId()))
+                  .get(2, TimeUnit.SECONDS);
+              check(snap != null && snap.leaderCharId() == peer.characterId(),
+                  "concurrent read inside leader reconcile broadcast succeeded");
+              lockFreeChecked.set(true);
+            } catch (Exception e) {
+              throw new AssertionError("PartyState lock held during reconcile broadcast", e);
+            }
+          }
+        });
+    holder[0] = lockSvc;
+    Session a2 = makeSession(smLock, 11, "Alice2", "TownA");
+    Session b2 = makeSession(smLock, 12, "Bob2", "TownA");
+    check(lockSvc.createParty(a2, "LockTest", "TownA", 101, "TownA", 2, 4, "", false)
+        .status() == Status.OK, "create LockTest party ok");
+    check(lockSvc.invite(a2, "Bob2").status() == Status.OK, "invite Bob2 ok");
+    check(lockSvc.respondInvite(b2, 0).status() == Status.OK, "Bob2 accept ok");
+
+    dropSession(smLock, a2);
+    armCheck.set(true);
+    var listed = lockSvc.listParties("TownA", 101, 0, 10);
+    check(listed.size() == 1 && listed.get(0).leaderCharId() == b2.characterId(),
+        "listParties reconciled leader and returned Bob2");
+    check(lockFreeChecked.get(), "cross-thread read during reconcile broadcast proved lock-free");
+  }
+
   public static void main(String[] args) {
     testReturnToTownReconcilesActiveRun();
     testJoinAndRespondInviteReconcileActiveRun();
@@ -565,6 +740,9 @@ public final class PartyReconcileAndLockRegression {
     testChangePartyInfoBlockedDuringEnterWaitingAndRecoveredAfterTimeout();
     testStartEnterWaitingDoesNotHoldLockDuringEligibilityLookup();
     testExpiredEnterWaitingReconcilesOnKickLeaveAndRespondInvite();
-    System.out.println("PASS: PartyReconcileAndLockRegression (all 11 cases)");
+    testReadonlyQueriesReconcileOfflineLeaderAndPruneEmptyParties();
+    testSetReadyAndStepInWarpGateReconcileOfflineLeader();
+    testActiveRunGraceLeaderPreservedAndBroadcastLockFree();
+    System.out.println("PASS: PartyReconcileAndLockRegression (all 14 cases)");
   }
 }
