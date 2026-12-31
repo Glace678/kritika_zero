@@ -106,6 +106,9 @@ public final class StageProjectileRangeAndLosRegression {
       verifyCase5ValidInRangeRegression();
       verifyCase6CatalogDynamicRangeAndRollbackSwitch();
       verifyCase7AntiBypassPositionSyncAndProjectileAttack();
+      verifyCase8Probe02MonsterLootPositionPollutionBlocked();
+      verifyCase9ScenePositionSpoofAndStationaryOriginReuse();
+      verifyCase10LegitimateNpcMovementDriftCapAndGenerationReset();
       System.out.println("ALL StageProjectileRangeAndLosRegression CHECKS PASSED");
     } finally {
       restoreProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
@@ -286,10 +289,12 @@ public final class StageProjectileRangeAndLosRegression {
           "case4: rejectedTamperCount incremented on LOS block");
       check(hasObservation(db, Signal.Kind.GEOMETRY), "case4: GEOMETRY observation recorded on LOS block");
 
-      // Unblocked target at (100,0,400) -> allowed
-      session.lootPosition(NPC_SERIAL, new float[] {100f, 0f, 400f});
+      // Unblocked target at (100,0,400) -> allowed (use distinct serial to avoid 500-unit NPC teleport)
+      int unblockedNpc = 9004;
+      room.monsterHp(unblockedNpc, 10_000.0);
+      session.lootPosition(unblockedNpc, new float[] {100f, 0f, 400f});
       check(
-          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0),
+          StageProjectileContact.projectileContactAllowed(room, session, true, unblockedNpc, 500.0),
           "case4: unblocked target (100,0,400) allowed");
 
       // Remove wall -> (500,0,100) now allowed
@@ -359,15 +364,17 @@ public final class StageProjectileRangeAndLosRegression {
           "case6: 2500-unit hit allowed under SkillLong catalog range 3000");
 
       // Distance = 5000: even SkillOverCap (99999) is clamped to MAX_PROJECTILE_RANGE (4000+360=4360)
-      session.lootPosition(NPC_SERIAL, new float[] {5100f, 0f, 100f});
+      int overCapNpc = 9005;
+      room.monsterHp(overCapNpc, 10_000.0);
+      session.lootPosition(overCapNpc, new float[] {5100f, 0f, 100f});
       check(
-          !StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, "SkillOverCap"),
+          !StageProjectileContact.projectileContactAllowed(room, session, true, overCapNpc, 500.0, "SkillOverCap"),
           "case6: SkillOverCap clamped to <= 4000 rejects 5000-unit hit");
 
       // Emergency ops rollback switch: -Djfzr.l14.projectileRangeFailClosed=false restores observe-only
       System.setProperty(FAIL_CLOSED_PROP, "false");
       check(
-          StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, null),
+          StageProjectileContact.projectileContactAllowed(room, session, true, overCapNpc, 500.0, null),
           "case6: rollback switch jfzr.l14.projectileRangeFailClosed=false restores observe-only");
     } finally {
       System.clearProperty(FAIL_CLOSED_PROP);
@@ -533,6 +540,209 @@ public final class StageProjectileRangeAndLosRegression {
       check(!earlyFlightHit, "case7: teleport + early far flight hit rejected by authoritative flight time");
       check(opcodes.contains(OP_CHANGE_HP), "case7: corrective 0xE776 emitted on early flight rejection");
       check(room.monsterHp(farFlightNpc) == 10_000.0, "case7: far flight monster HP untouched");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  /** 用例 8：复现 R2-PROBE-02，6500 单位外怪物被 lootPosition 拉至 (120,0,100) 后在 enforceReports=false/true 下均被 100% 拦截。 */
+  private static void verifyCase8Probe02MonsterLootPositionPollutionBlocked() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    Path dir = Files.createTempDirectory("l14-case8-probe02-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      Path resRoot = createSyntheticFormulaRoot(dir);
+      var playerActor = new DamageFormulaEngine.Actor(1, true, "PLAYER", Map.of("AttackPower", 1000.0));
+      var npcActor = new DamageFormulaEngine.Actor(1, false, "NORMAL", Map.of("Defense", 100.0));
+      var npcStats = new NpcCombatStatsResolver.Stats(10_000L, npcActor);
+
+      for (boolean enforce : new boolean[] {false, true}) {
+        if (enforce) {
+          System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, "true");
+        } else {
+          System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+        }
+        StageCombatState room = newRoom(db);
+        room.damageEngine = new DamageFormulaEngine(org.jfzr.combat.FormulaTables.load(resRoot));
+        Session session = newSession(1008 + (enforce ? 1 : 0), "l14_probe02_" + enforce);
+        long t0 = System.nanoTime();
+        anchorPlayer(room, session, new float[] {100f, 0f, 100f}, t0);
+
+        // Monster spawned at (6500, 0, 100)
+        room.roster.recordValidPosition(NPC_SERIAL, new float[] {6500f, 0f, 100f});
+        session.lootPosition(NPC_SERIAL, new float[] {6500f, 0f, 100f});
+        boolean beforePollution =
+            StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, null, t0);
+        check(!beforePollution, "case8(enforce=" + enforce + "): beforePollutionAllowed=false");
+
+        // Cheat overwrites lootPosition to (120, 0, 100) right next to player
+        session.lootPosition(NPC_SERIAL, new float[] {120f, 0f, 100f});
+        boolean afterPollution =
+            StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, null, t0);
+        check(!afterPollution, "case8(enforce=" + enforce + "): afterPollutionAllowed=false");
+
+        // Even rollback switch projectileRangeFailClosed=false must not bypass monster teleport pollution
+        System.setProperty(FAIL_CLOSED_PROP, "false");
+        boolean afterRollbackSwitch =
+            StageProjectileContact.projectileContactAllowed(room, session, true, NPC_SERIAL, 500.0, null, t0);
+        System.clearProperty(FAIL_CLOSED_PROP);
+        check(!afterRollbackSwitch, "case8(enforce=" + enforce + "): teleport pollution blocked even with rollback switch");
+
+        List<Integer> opcodes = new ArrayList<>();
+        boolean applied =
+            StageProjectileContact.applyValidatedProjectileContact(
+                room, session, (op, body) -> opcodes.add(op), NPC_SERIAL, PLAYER_SERIAL, true, NPC_SERIAL,
+                npcStats, playerActor, npcActor, ThreadLocalRandom.current(), t0 + 10_000_000L);
+        check(!applied, "case8(enforce=" + enforce + "): applyValidatedProjectileContact blocks polluted melee/projectile");
+        check(opcodes.contains(OP_CHANGE_HP), "case8(enforce=" + enforce + "): corrective 0xE776 emitted");
+        check(room.monsterHp(NPC_SERIAL) == 10_000.0, "case8(enforce=" + enforce + "): monster HP untouched");
+
+        float[] preserved = room.roster.lastValidPosition(NPC_SERIAL);
+        check(
+            preserved != null && preserved[0] == 6500f && preserved[1] == 0f && preserved[2] == 100f,
+            "case8(enforce=" + enforce + "): lastValidPosition remains (6500,0,100)");
+      }
+      check(hasObservation(db, Signal.Kind.GEOMETRY), "case8: GEOMETRY observation recorded for monster teleport");
+    } finally {
+      System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+      System.clearProperty(FAIL_CLOSED_PROP);
+      deleteTree(dir);
+    }
+  }
+
+  /** 用例 9：scenePosition 伪造防御、站桩超过 2 秒复用同代次合法几何原点、以及冷启动违规 fail-closed。 */
+  private static void verifyCase9ScenePositionSpoofAndStationaryOriginReuse() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    Path dir = Files.createTempDirectory("l14-case9-origin-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      StageCombatState room = newRoom(db);
+      Session session = newSession(1010, "l14_origin_tester");
+      FairPlayReportBridge.clear(session);
+      long t0 = System.nanoTime();
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f}, t0);
+
+      int farNpc = 9201;
+      int nearNpc = 9202;
+      room.monsterHp(farNpc, 10_000.0);
+      room.monsterHp(nearNpc, 10_000.0);
+      session.lootPosition(farNpc, new float[] {6500f, 0f, 100f});
+      session.lootPosition(nearNpc, new float[] {350f, 0f, 100f});
+
+      // Establish cached accepted origin in ledger at t0
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, nearNpc, 500.0, null, t0),
+          "case9: initial hit at (100,0,100) to nearNpc (350,0,100) allowed");
+
+      // Direct spoof of session.scenePosition to (6450,0,100) under enforceReports=false
+      session.scenePosition(new float[] {6450f, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, farNpc, 500.0, null, t0 + 100_000_000L),
+          "case9: spoofed scenePosition (6450,0,100) ignored; farNpc rejected");
+
+      // Stationary player after > 2 seconds (beyond POSITION_MAX_AGE_NANOS = 2s)
+      long tAfter3s = t0 + 3_500_000_000L;
+      check(
+          room.geometry.latestAcceptedPosition(tAfter3s, 2_000_000_000L) == null,
+          "case9: geometry.latestAcceptedPosition expired after 3.5s");
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, nearNpc, 500.0, null, tAfter3s),
+          "case9: stationary player >2s reuses same-generation accepted origin for nearNpc");
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, farNpc, 500.0, null, tAfter3s),
+          "case9: stationary player >2s still rejects farNpc despite spoofed scenePosition");
+
+      // Cold start without geometry: valid scenePosition allowed when no movement violation, blocked after violation
+      StageCombatState coldRoom = newRoom(db);
+      Session coldSession = newSession(1011, "l14_cold_tester");
+      FairPlayReportBridge.clear(coldSession);
+      coldSession.scenePosition(new float[] {100f, 0f, 100f});
+      coldSession.lootPosition(nearNpc, new float[] {300f, 0f, 100f});
+      check(
+          StageProjectileContact.projectileContactAllowed(coldRoom, coldSession, true, nearNpc, 500.0, null, t0),
+          "case9: cold start with clean finite scenePosition allowed");
+      FairPlayReportBridge.recordUnauthorizedRebirth(db, coldSession, new float[] {6450f, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(coldRoom, coldSession, true, nearNpc, 500.0, null, t0 + 1L),
+          "case9: cold start with DISCONTINUITY signal fails closed");
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  /** 用例 10：合法 NPC 连续小步移动更新、总漂移超 1200 拦截、以及切场 entryGeneration 递增自动清空旧锚点。 */
+  private static void verifyCase10LegitimateNpcMovementDriftCapAndGenerationReset() throws Exception {
+    System.clearProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
+    System.clearProperty(FAIL_CLOSED_PROP);
+    Path dir = Files.createTempDirectory("l14-case10-move-");
+    try (Database db = new Database(dir.resolve("test.sqlite").toString())) {
+      StageCombatState room = newRoom(db);
+      Session session = newSession(1012, "l14_move_tester");
+      long t0 = System.nanoTime();
+      anchorPlayer(room, session, new float[] {100f, 0f, 100f}, t0);
+
+      int mob = 9301;
+      room.monsterHp(mob, 10_000.0);
+      room.roster.recordValidPosition(mob, new float[] {200f, 0f, 100f});
+
+      // 4 legitimate steps of 300 units each -> total drift = 1200 (exact upper bound, all allowed)
+      for (int step = 1; step <= 4; step++) {
+        float x = 200f + step * 300f;
+        session.lootPosition(mob, new float[] {x, 0f, 100f});
+        check(
+            StageProjectileContact.projectileContactAllowed(room, session, true, mob, 500.0, null, t0),
+            "case10: legitimate NPC step " + step + " to x=" + x + " allowed");
+        float[] cached = room.roster.lastValidPosition(mob);
+        check(cached != null && cached[0] == x, "case10: lastValidPosition updated to x=" + x);
+      }
+
+      // 5th step of 100 units -> total drift = 1300 > 1200 -> rejected without overwriting lastValidPosition
+      session.lootPosition(mob, new float[] {1500f, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, mob, 500.0, null, t0),
+          "case10: drift 1300 > 1200 rejected");
+      float[] afterDrift = room.roster.lastValidPosition(mob);
+      check(afterDrift != null && afterDrift[0] == 1400f, "case10: lastValidPosition stays at 1400 after drift reject");
+
+      // Increment sector entryGeneration -> old anchors and lastValidPositions auto-cleared
+      room.sectors.entryGeneration++;
+      check(room.roster.lastValidPosition(mob) == null, "case10: entryGeneration increment clears lastValidPosition");
+      check(room.roster.spawnAnchor(mob) == null, "case10: entryGeneration increment clears spawnAnchor");
+
+      // After sector transition, same serial can cleanly spawn at a new location
+      session.lootPosition(mob, new float[] {500f, 0f, 100f});
+      check(
+          StageProjectileContact.projectileContactAllowed(room, session, true, mob, 500.0, null, t0),
+          "case10: reused serial in new sector generation anchors cleanly");
+
+      // SDB lazy anchor seeding for 0xF704 base monsters (no prior recordValidPosition call)
+      try (var conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("CREATE TABLE IF NOT EXISTS StageInfo (row_id INTEGER PRIMARY KEY, Id TEXT)");
+        stmt.execute(
+            "CREATE TABLE IF NOT EXISTS Sector (row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, Id TEXT)");
+        stmt.execute(
+            "CREATE TABLE IF NOT EXISTS PopInfo (_ordinal INTEGER, _parent_table TEXT, _parent_type TEXT, _parent_row_id TEXT, NpcId TEXT, Position TEXT, Direction TEXT, LocationId TEXT, TeamId TEXT)");
+        stmt.execute("INSERT INTO StageInfo(row_id, Id) VALUES (1, 'TEST_STAGE')");
+        stmt.execute(
+            "INSERT INTO Sector(row_id, _parent_table, _parent_row_id, Id) VALUES (10, 'StageInfo', '1', 'SEC_01')");
+        stmt.execute(
+            "INSERT INTO PopInfo(_ordinal, _parent_table, _parent_type, _parent_row_id, NpcId, Position, Direction, LocationId, TeamId) "
+                + "VALUES (0, 'Sector', 'Apple::Sdb::Sector', '10', 'BASE_MOB', '(6500, 100)', '(1, 0, 0)', '', '')");
+      }
+      int baseMob = 9302;
+      session.currentStage("TEST_STAGE");
+      session.combatSector("SEC_01");
+      room.monsterHp(baseMob, 10_000.0);
+      room.roster.registryIndex.put(baseMob, 0);
+      // Cheat pollutes lootPosition BEFORE first hit (no recordValidPosition was ever called)
+      session.lootPosition(baseMob, new float[] {120f, 0f, 100f});
+      check(
+          !StageProjectileContact.projectileContactAllowed(room, session, true, baseMob, 500.0, null, t0),
+          "case10: 0xF704 base monster lazily seeded from SDB blocks pre-first-hit pull to (120,0,100)");
+      float[] seeded = room.roster.spawnAnchor(baseMob);
+      check(
+          seeded != null && seeded[0] == 6500f && seeded[2] == 100f,
+          "case10: SDB lazy seed anchored base monster at (6500,0,100)");
     } finally {
       deleteTree(dir);
     }

@@ -61,8 +61,11 @@ final class StageProjectileContact {
     }
   }
 
+  private record ResolvedTarget(Vec position, boolean driftRejected) {}
+
   private static final class ContactLedger {
     long entryGeneration;
+    Vec lastAcceptedOrigin;
     final Map<CastKey, CastRecord> casts =
         new LinkedHashMap<>(16, 0.75f, true) {
           @Override
@@ -80,6 +83,7 @@ final class StageProjectileContact {
 
     void resetSector(long nextGeneration) {
       entryGeneration = nextGeneration;
+      lastAcceptedOrigin = null;
       casts.clear();
       meleePlayerSerial = 0;
       meleeWindowStartNanos = 0L;
@@ -263,11 +267,8 @@ final class StageProjectileContact {
       authoritativeDamage *= bonus;
       adjustment *= bonus;
     }
-    String skillId = skill == null ? null : skill.skillId();
-    if (!projectileContactAllowed(
-            room, clientSession, fromPlayer, npcSerial, authoritativeDamage, skillId, now)
-        || !verifyProjectileAuthority(
-            room, clientSession, fromPlayer, targetSerial, npcSerial, skill, now)) {
+    if (!verifyContactAndAuthority(
+            room, clientSession, fromPlayer, targetSerial, npcSerial, authoritativeDamage, skill, now)) {
       emitCorrectiveHp(room, clientSession, targetSerial, attackerSerial, sendPacket);
       return false;
     }
@@ -336,17 +337,59 @@ final class StageProjectileContact {
     if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
       return true;
     }
-    Vec origin =
-        room == null
-            ? null
-            : room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
+    Vec origin = resolveAttackerOrigin(room, clientSession, now);
     if (origin == null) {
       return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
     }
-    Vec targetPos = resolveTargetPosition(room, clientSession, npcSerial);
-    if (targetPos == null) {
+    ResolvedTarget target = resolveTargetPosition(room, clientSession, npcSerial);
+    if (target == null || target.position() == null) {
       return false;
     }
+    return projectileContactAllowedWithResolved(room, clientSession, npcSerial, skillId, origin, target);
+  }
+
+  private static boolean verifyContactAndAuthority(
+      StageCombatState room,
+      Session clientSession,
+      boolean fromPlayer,
+      int targetSerial,
+      int npcSerial,
+      double authoritativeDamage,
+      SkillCast.Contact skill,
+      long now) {
+    if (!Double.isFinite(authoritativeDamage) || authoritativeDamage < 0.0) {
+      return false;
+    }
+    if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null) {
+      return true;
+    }
+    Vec origin = resolveAttackerOrigin(room, clientSession, now);
+    if (origin == null) {
+      return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
+    }
+    ResolvedTarget target = resolveTargetPosition(room, clientSession, npcSerial);
+    if (target == null || target.position() == null) {
+      return false;
+    }
+    String skillId = skill == null ? null : skill.skillId();
+    if (!projectileContactAllowedWithResolved(room, clientSession, npcSerial, skillId, origin, target)) {
+      return false;
+    }
+    if (!projectileAuthorityEnabled()) {
+      return true;
+    }
+    return verifyProjectileAuthorityWithResolved(
+        room, clientSession, targetSerial, skill, origin, target.position(), now);
+  }
+
+  private static boolean projectileContactAllowedWithResolved(
+      StageCombatState room,
+      Session clientSession,
+      int npcSerial,
+      String skillId,
+      Vec origin,
+      ResolvedTarget target) {
+    Vec targetPos = target.position();
     double maxRange = resolveMaxProjectileRange(room, skillId);
     var rangeSignal = CombatConsistencyValidator.range(origin, targetPos, 0, 0, maxRange, 1200.0, 300L);
     if (!rangeSignal.allowedEvent()) {
@@ -355,12 +398,52 @@ final class StageProjectileContact {
       }
       recordIntegrityViolation(room, clientSession, rangeSignal);
       boolean failClosed = Boolean.parseBoolean(System.getProperty(RANGE_FAIL_CLOSED_PROP, "true"));
-      return !failClosed && !FairPlayReportBridge.enforceReportsEnabled();
+      return !target.driftRejected() && !failClosed && !FairPlayReportBridge.enforceReportsEnabled();
+    }
+    if (target.driftRejected()) {
+      return false;
     }
     if (room != null && room.physics != null && room.physics.enabled() && room.physics.blocked(origin, targetPos)) {
       return rejectGeometry(room, clientSession, npcSerial, 60, 1.0, 0.0);
     }
     return true;
+  }
+
+  private static Vec resolveAttackerOrigin(
+      StageCombatState room, Session clientSession, long now) {
+    if (room != null) {
+      Vec latest =
+          room.geometry == null
+              ? null
+              : room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
+      ContactLedger ledger = ledgerFor(room);
+      synchronized (ledger) {
+        syncLedgerGeneration(room, ledger);
+        if (latest != null) {
+          ledger.lastAcceptedOrigin = latest;
+          return latest;
+        }
+        if (ledger.lastAcceptedOrigin != null) {
+          return ledger.lastAcceptedOrigin;
+        }
+      }
+    }
+    if (hasMovementViolationSignal(FairPlayReportBridge.lastSignal(clientSession))
+        || hasMovementViolationSignal(FairPlayReportBridge.lastMovementSignal(clientSession))) {
+      return null;
+    }
+    return finitePosition(clientSession.scenePosition());
+  }
+
+  private static boolean hasMovementViolationSignal(Signal signal) {
+    if (signal == null || signal.allowedEvent()) {
+      return false;
+    }
+    Signal.Kind kind = signal.kind();
+    return kind == Signal.Kind.DISCONTINUITY
+        || kind == Signal.Kind.SPEED
+        || kind == Signal.Kind.GEOMETRY
+        || kind == Signal.Kind.FLIGHT;
   }
 
   private static boolean projectileAuthorityEnabled() {
@@ -369,8 +452,9 @@ final class StageProjectileContact {
 
   private static ContactLedger ledgerFor(StageCombatState room) {
     ContactLedger ledger;
+    long generation = room.sectors == null ? 0L : room.sectors.entryGeneration;
     synchronized (LEDGERS) {
-      ledger = LEDGERS.computeIfAbsent(room, r -> new ContactLedger(r.sectors.entryGeneration));
+      ledger = LEDGERS.computeIfAbsent(room, r -> new ContactLedger(generation));
     }
     synchronized (ledger) {
       syncLedgerGeneration(room, ledger);
@@ -379,31 +463,20 @@ final class StageProjectileContact {
   }
 
   private static void syncLedgerGeneration(StageCombatState room, ContactLedger ledger) {
-    long generation = room.sectors.entryGeneration;
+    long generation = room.sectors == null ? 0L : room.sectors.entryGeneration;
     if (ledger.entryGeneration != generation) {
       ledger.resetSector(generation);
     }
   }
 
-  private static boolean verifyProjectileAuthority(
+  private static boolean verifyProjectileAuthorityWithResolved(
       StageCombatState room,
       Session clientSession,
-      boolean fromPlayer,
       int targetSerial,
-      int npcSerial,
       SkillCast.Contact skill,
+      Vec origin,
+      Vec targetPos,
       long now) {
-    if (!StageCombatState.CHECK_DAMAGE || !fromPlayer || clientSession == null || !projectileAuthorityEnabled()) {
-      return true;
-    }
-    Vec origin =
-        room == null
-            ? null
-            : room.geometry.latestAcceptedPosition(now, POSITION_MAX_AGE_NANOS);
-    if (origin == null) {
-      return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
-    }
-    Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
     ContactLedger ledger = ledgerFor(room);
     synchronized (ledger) {
       syncLedgerGeneration(room, ledger);
@@ -523,14 +596,6 @@ final class StageProjectileContact {
     recordIntegrityViolation(room, clientSession, signal);
   }
 
-  private static Vec rawPosition(float[] pos) {
-    if (pos == null || pos.length < 3
-        || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
-      return null;
-    }
-    return new Vec(pos[0], pos[1], pos[2]);
-  }
-
   private static double distance(Vec a, Vec b) {
     double dx = a.x() - b.x();
     double dy = a.y() - b.y();
@@ -538,28 +603,36 @@ final class StageProjectileContact {
     return Math.sqrt(dx * dx + dy * dy + dz * dz);
   }
 
-  private static Vec resolveTargetPosition(StageCombatState room, Session clientSession, int npcSerial) {
+  private static ResolvedTarget resolveTargetPosition(
+      StageCombatState room, Session clientSession, int npcSerial) {
     float[] rawTarget = clientSession.lootPosition(npcSerial);
     if (isZeroPosition(rawTarget)) {
       rejectGeometry(room, clientSession, npcSerial, 60, 0.0, 1.0);
       return null;
     }
-    if (rawTarget != null) {
-      Vec targetPos = finitePosition(rawTarget);
-      if (targetPos == null) {
-        rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
+    if (rawTarget != null && finitePosition(rawTarget) == null) {
+      rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
+      return null;
+    }
+    if (room == null) {
+      Vec direct = finitePosition(rawTarget);
+      if (direct == null) {
+        rejectGeometry(room, clientSession, npcSerial, 40, 0.0, 1.0);
         return null;
       }
-      if (room != null) {
-        room.roster.recordValidPosition(npcSerial, rawTarget);
-      }
-      return targetPos;
+      return new ResolvedTarget(direct, false);
     }
-    Vec cached = room == null ? null : finitePosition(room.roster.lastValidPosition(npcSerial));
-    if (cached == null) {
+    StageMonsterRoster.BoundedPositionResult bounded =
+        room.roster.resolveBoundedPosition(clientSession, npcSerial, rawTarget);
+    if (bounded.driftRejected()) {
+      rejectGeometry(room, clientSession, npcSerial, 60, bounded.observed(), bounded.allowed());
+    }
+    Vec resolved = finitePosition(bounded.position());
+    if (resolved == null) {
       rejectGeometry(room, clientSession, npcSerial, 40, 0.0, 1.0);
+      return null;
     }
-    return cached;
+    return new ResolvedTarget(resolved, bounded.driftRejected());
   }
 
   private static double resolveMaxProjectileRange(StageCombatState room, String skillId) {

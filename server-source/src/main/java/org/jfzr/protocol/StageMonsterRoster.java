@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更须核对房间所有权、重复帧与重置代次，不能预判玩家输入。
 package org.jfzr.protocol;
 
+import java.sql.Connection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -12,11 +13,22 @@ import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageMonsterRoster {
+  static final double MAX_NPC_STEP_HORIZONTAL = 350.0;
+  static final double MAX_NPC_STEP_VERTICAL = 250.0;
+  static final double MAX_NPC_ANCHOR_DRIFT_HORIZONTAL = 1200.0;
+  static final double MAX_NPC_ANCHOR_DRIFT_VERTICAL = 300.0;
+
+  record BoundedPositionResult(
+      float[] position, boolean driftRejected, double observed, double allowed) {}
+
   private final StageCombatState room;
+  private final Object positionLock = new Object();
+  private volatile long positionGeneration;
   final Map<Integer, String> namesBySerial = new ConcurrentHashMap<>();
   final Map<Integer, String> pendingAlive = new ConcurrentHashMap<>();
   final Map<Integer, Integer> registryIndex = new ConcurrentHashMap<>();
   final Map<Integer, Boolean> destroyed = new ConcurrentHashMap<>();
+  final Map<Integer, float[]> spawnAnchors = new ConcurrentHashMap<>();
   final Map<Integer, float[]> lastValidPositions = new ConcurrentHashMap<>();
   final Map<Integer, Opponent> opponents = new java.util.HashMap<>();
   final Map<Integer, Integer> baseSerials = new java.util.HashMap<>();
@@ -194,6 +206,7 @@ final class StageMonsterRoster {
     namesBySerial.remove(serial);
     registryIndex.remove(serial);
     lastValidPositions.remove(serial);
+    spawnAnchors.remove(serial);
     room.monsterHealth.retire(serial);
     room.toughness.remove(serial);
     room.physics.remove(serial);
@@ -341,20 +354,177 @@ final class StageMonsterRoster {
     }
   }
 
+  private void syncPositionGeneration() {
+    if (room == null || room.sectors == null) {
+      return;
+    }
+    long generation = room.sectors.entryGeneration;
+    if (positionGeneration != generation) {
+      synchronized (positionLock) {
+        if (positionGeneration != generation) {
+          spawnAnchors.clear();
+          lastValidPositions.clear();
+          positionGeneration = generation;
+        }
+      }
+    }
+  }
+
+  private static boolean isValidNonZeroPosition(float[] pos) {
+    if (pos == null
+        || pos.length < 3
+        || !Float.isFinite(pos[0])
+        || !Float.isFinite(pos[1])
+        || !Float.isFinite(pos[2])) {
+      return false;
+    }
+    return pos[0] != 0.0f || pos[1] != 0.0f || pos[2] != 0.0f;
+  }
+
+  private static float[] copyPos(float[] pos) {
+    return pos == null ? null : new float[] {pos[0], pos[1], pos[2]};
+  }
+
   void recordValidPosition(int serial, float[] pos) {
-    if (pos == null || pos.length < 3
-        || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
+    syncPositionGeneration();
+    if (!isValidNonZeroPosition(pos)) {
       return;
     }
-    if (pos[0] == 0.0f && pos[1] == 0.0f && pos[2] == 0.0f) {
-      return;
+    synchronized (positionLock) {
+      spawnAnchors.putIfAbsent(serial, copyPos(pos));
+      lastValidPositions.put(serial, copyPos(pos));
     }
-    lastValidPositions.put(serial, new float[] {pos[0], pos[1], pos[2]});
   }
 
   float[] lastValidPosition(int serial) {
-    float[] saved = lastValidPositions.get(serial);
-    return saved == null ? null : new float[] {saved[0], saved[1], saved[2]};
+    syncPositionGeneration();
+    return copyPos(lastValidPositions.get(serial));
+  }
+
+  float[] spawnAnchor(int serial) {
+    syncPositionGeneration();
+    return copyPos(spawnAnchors.get(serial));
+  }
+
+  void seedAnchorFromSectorIfPresent(Session clientSession, int serial) {
+    syncPositionGeneration();
+    if (spawnAnchors.containsKey(serial)
+        || clientSession == null
+        || room == null
+        || room.combatDb == null) {
+      return;
+    }
+    Integer ordinal = registryIndex.get(serial);
+    String stage = clientSession.currentStage();
+    String sector = clientSession.combatSector();
+    if (ordinal == null || ordinal < 0 || stage == null || stage.isBlank()
+        || sector == null || sector.isBlank()) {
+      return;
+    }
+    float[] anchor = loadSectorAnchor(stage, sector, ordinal);
+    if (!isValidNonZeroPosition(anchor)) {
+      return;
+    }
+    synchronized (positionLock) {
+      if (spawnAnchors.putIfAbsent(serial, copyPos(anchor)) == null) {
+        lastValidPositions.putIfAbsent(serial, copyPos(anchor));
+      }
+    }
+  }
+
+  private float[] loadSectorAnchor(String stage, String sector, int ordinal) {
+    try (Connection conn = room.combatDb.open()) {
+      long sectorRow = SdbSectorReader.sectorRowId(conn, stage, sector);
+      if (sectorRow < 0L) {
+        return null;
+      }
+      String posText = findPopPositionText(conn, sectorRow, stage, sector, ordinal);
+      double[] coords = SdbSectorReader.parseVec(posText);
+      if (coords == null || coords.length < 2) {
+        return null;
+      }
+      float x = (float) coords[0];
+      float y = coords.length >= 3 ? (float) coords[1] : 0.0f;
+      float z = coords.length >= 3 ? (float) coords[2] : (float) coords[1];
+      return new float[] {x, y, z};
+    } catch (Exception failure) {
+      log.debug("[combat] seedAnchorFromSectorIfPresent failed stage={} sector={} ord={}: {}",
+          stage, sector, ordinal, failure.getMessage());
+      return null;
+    }
+  }
+
+  private static String findPopPositionText(
+      Connection conn, long sectorRow, String stage, String sector, int ordinal) {
+    List<SdbSectorReader.Pop> pops = SdbSectorReader.popInfos(conn, sectorRow);
+    for (SdbSectorReader.Pop pop : pops) {
+      if (pop.ordinal() == ordinal && pop.position() != null) {
+        return pop.position();
+      }
+    }
+    if (ordinal >= 0 && ordinal < pops.size() && pops.get(ordinal).position() != null) {
+      return pops.get(ordinal).position();
+    }
+    for (SdbSectorReader.WaveGroup group : SdbSectorReader.waveGroups(conn, stage, sector)) {
+      for (SdbSectorReader.WaveEntry entry : group.entries()) {
+        if (entry.registryIndex() == ordinal && entry.position() != null) {
+          return entry.position();
+        }
+      }
+    }
+    return null;
+  }
+
+  BoundedPositionResult resolveBoundedPosition(
+      Session clientSession, int serial, float[] candidate) {
+    syncPositionGeneration();
+    seedAnchorFromSectorIfPresent(clientSession, serial);
+    boolean candidateValid = isValidNonZeroPosition(candidate);
+    synchronized (positionLock) {
+      float[] anchor = spawnAnchors.get(serial);
+      float[] lastValid = lastValidPositions.get(serial);
+      if (!candidateValid) {
+        float[] fallback = lastValid != null ? lastValid : anchor;
+        return new BoundedPositionResult(copyPos(fallback), false, 0.0, 0.0);
+      }
+      if (anchor == null && lastValid == null) {
+        spawnAnchors.put(serial, copyPos(candidate));
+        lastValidPositions.put(serial, copyPos(candidate));
+        return new BoundedPositionResult(copyPos(candidate), false, 0.0, 0.0);
+      }
+      float[] effectiveAnchor = anchor != null ? anchor : lastValid;
+      if (anchor == null) {
+        spawnAnchors.putIfAbsent(serial, copyPos(effectiveAnchor));
+      }
+      float[] base = lastValid != null ? lastValid : effectiveAnchor;
+      BoundedPositionResult rejected = evaluateBounds(base, effectiveAnchor, candidate);
+      if (rejected != null) {
+        return rejected;
+      }
+      lastValidPositions.put(serial, copyPos(candidate));
+      return new BoundedPositionResult(copyPos(candidate), false, 0.0, 0.0);
+    }
+  }
+
+  private static BoundedPositionResult evaluateBounds(
+      float[] base, float[] anchor, float[] candidate) {
+    double stepH = Math.hypot((double) candidate[0] - base[0], (double) candidate[2] - base[2]);
+    double stepV = Math.abs((double) candidate[1] - base[1]);
+    double driftH = Math.hypot((double) candidate[0] - anchor[0], (double) candidate[2] - anchor[2]);
+    double driftV = Math.abs((double) candidate[1] - anchor[1]);
+    if (!Double.isFinite(stepH) || stepH > MAX_NPC_STEP_HORIZONTAL) {
+      return new BoundedPositionResult(copyPos(base), true, stepH, MAX_NPC_STEP_HORIZONTAL);
+    }
+    if (!Double.isFinite(stepV) || stepV > MAX_NPC_STEP_VERTICAL) {
+      return new BoundedPositionResult(copyPos(base), true, stepV, MAX_NPC_STEP_VERTICAL);
+    }
+    if (!Double.isFinite(driftH) || driftH > MAX_NPC_ANCHOR_DRIFT_HORIZONTAL) {
+      return new BoundedPositionResult(copyPos(base), true, driftH, MAX_NPC_ANCHOR_DRIFT_HORIZONTAL);
+    }
+    if (!Double.isFinite(driftV) || driftV > MAX_NPC_ANCHOR_DRIFT_VERTICAL) {
+      return new BoundedPositionResult(copyPos(base), true, driftV, MAX_NPC_ANCHOR_DRIFT_VERTICAL);
+    }
+    return null;
   }
 
   void markVisualCleanup(int[] actorSerials) {
@@ -362,6 +532,7 @@ final class StageMonsterRoster {
       for (int actorSerial : actorSerials) {
         room.sectors.alive.remove(actorSerial);
         lastValidPositions.remove(actorSerial);
+        spawnAnchors.remove(actorSerial);
         destroyed.put(actorSerial, Boolean.TRUE);
       }
     }
