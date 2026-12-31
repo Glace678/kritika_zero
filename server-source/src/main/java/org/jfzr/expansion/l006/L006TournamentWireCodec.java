@@ -4,22 +4,19 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改字段布局后必须运行 L006TournamentArchiveTest 并与 P12BinaryWireCodec 对拍。
 package org.jfzr.expansion.l006;
 
-import java.nio.charset.StandardCharsets;
+import org.jfzr.expansion.l006.L006WireCodec.FinalPlayerIdsReply;
 import org.jfzr.protocol.Packet;
-import org.jfzr.protocol.PacketReader;
-import org.jfzr.protocol.PacketWriter;
-import org.jfzr.protocol.RoleListBuilder;
 
 /** Byte-exact wire codec and immutable archive records for L006 tournament snapshots and Hall of Fame. */
 public final class L006TournamentWireCodec {
-  public static final int OP_C2S_FINAL_PLAYER_IDS = 0x2F1A;
-  public static final int OP_S2C_FINAL_PLAYER_IDS = 0x8515;
-  public static final int OP_C2S_TOURNAMENT_WINNER = 0x658E;
-  public static final int OP_S2C_TOURNAMENT_WINNER = 0x9758;
+  public static final int OP_C2S_FINAL_PLAYER_IDS = L006Opcodes.C2S_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS;
+  public static final int OP_S2C_FINAL_PLAYER_IDS = L006Opcodes.S2C_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS;
+  public static final int OP_C2S_TOURNAMENT_WINNER = L006Opcodes.C2S_GET_PVP_TOURNAMENT_WINNER;
+  public static final int OP_S2C_TOURNAMENT_WINNER = L006Opcodes.S2C_GET_PVP_TOURNAMENT_WINNER;
 
   /** p12_s2c_catalog.tsv:652 -> PrevFinalPlayerIds|struct_hdr|32084|45978;key|wstring;value|wstring */
-  public static final int TAG_PREV_FINAL_PLAYER_IDS = 32084;
-  public static final int TYPE_PAIR = 45978;
+  public static final int TAG_PREV_FINAL_PLAYER_IDS = L006Opcodes.TAG_PREV_FINAL_PLAYER_IDS;
+  public static final int TYPE_PAIR = L006Opcodes.TYPE_PAIR;
 
   private L006TournamentWireCodec() {}
 
@@ -47,67 +44,19 @@ public final class L006TournamentWireCodec {
       long displayUntil) {}
 
   public static Packet encodeFinalPlayerIds(String redName, String blueName) {
-    String safeRed = redName == null ? "" : redName;
-    String safeBlue = blueName == null ? "" : blueName;
-    byte[] body = new PacketWriter()
-        .u16(TAG_PREV_FINAL_PLAYER_IDS)
-        .u16(TYPE_PAIR)
-        .bytes(RoleListBuilder.wstr(safeRed))
-        .bytes(RoleListBuilder.wstr(safeBlue))
-        .toByteArray();
-    return new Packet(OP_S2C_FINAL_PLAYER_IDS, body);
+    return L006WireCodec.encodeFinalPlayerIds(redName, blueName);
   }
 
   public static FinalPlayerPair decodeFinalPlayerIds(byte[] body) {
-    if (body == null) {
-      throw new IllegalArgumentException("0x8515 body must not be null");
-    }
-    PacketReader reader = new PacketReader(body);
-    int actualTag = reader.u16();
-    int actualType = reader.u16();
-    if (actualTag != TAG_PREV_FINAL_PLAYER_IDS || actualType != TYPE_PAIR) {
-      throw new IllegalArgumentException(
-          "0x8515 struct_hdr mismatch: tag=" + actualTag + ", type=" + actualType);
-    }
-    String redName = readWideString(reader);
-    String blueName = readWideString(reader);
-    if (reader.remaining() != 0) {
-      throw new IllegalArgumentException(
-          "0x8515 trailing unread bytes: " + reader.remaining());
-    }
-    return new FinalPlayerPair(redName, blueName);
+    FinalPlayerIdsReply reply = L006WireCodec.decodeFinalPlayerIds(body);
+    return new FinalPlayerPair(reply.key(), reply.value());
   }
 
   public static Packet encodeTournamentWinner(String winnerName) {
-    String safeWinner = winnerName == null ? "" : winnerName;
-    byte[] body = new PacketWriter()
-        .bytes(RoleListBuilder.wstr(safeWinner))
-        .toByteArray();
-    return new Packet(OP_S2C_TOURNAMENT_WINNER, body);
+    return L006WireCodec.encodeTournamentWinner(winnerName);
   }
 
   public static String decodeTournamentWinner(byte[] body) {
-    if (body == null) {
-      throw new IllegalArgumentException("0x9758 body must not be null");
-    }
-    PacketReader reader = new PacketReader(body);
-    String winnerName = readWideString(reader);
-    if (reader.remaining() != 0) {
-      throw new IllegalArgumentException(
-          "0x9758 trailing unread bytes: " + reader.remaining());
-    }
-    return winnerName;
-  }
-
-  private static String readWideString(PacketReader reader) {
-    int codeUnits = reader.u16();
-    if (codeUnits < 1 || codeUnits * 2 > reader.remaining()) {
-      throw new IllegalArgumentException("Invalid wstring code unit count: " + codeUnits);
-    }
-    byte[] raw = reader.bytes(codeUnits * 2);
-    if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
-      throw new IllegalArgumentException("Unterminated UTF-16LE wstring");
-    }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    return L006WireCodec.decodeTournamentWinner(body).winnerPlayerId();
   }
 }
