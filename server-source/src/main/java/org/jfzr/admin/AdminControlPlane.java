@@ -217,14 +217,17 @@ public final class AdminControlPlane implements AutoCloseable {
   }
 
   private static String resolveAdminHost(String bind) {
-    if (!"0.0.0.0".equals(bind)) {
-      return null;
-    }
     String rawHost = System.getProperty("jfzr.p9.adminHost");
-    check(rawHost != null && !rawHost.isBlank(), "admin_host_required");
-    String host = rawHost.strip();
-    check(isValidHost(host), "admin_host");
-    return host;
+    if (rawHost != null && !rawHost.isBlank()) {
+      String host = rawHost.strip();
+      check(isValidHost(host), "admin_host");
+      return host;
+    }
+    if ("0.0.0.0".equals(bind)) {
+      String rawOrigin = System.getProperty("jfzr.p9.adminPublicOrigin");
+      check(rawOrigin != null && !rawOrigin.isBlank(), "admin_host_required");
+    }
+    return null;
   }
 
   private static PublicOrigin resolvePublicOrigin(
@@ -234,7 +237,7 @@ public final class AdminControlPlane implements AutoCloseable {
       return null;
     }
     PublicOrigin origin = parsePublicOrigin(rawOrigin.strip(), secureCookie);
-    if ("0.0.0.0".equals(bind) && adminHost != null) {
+    if (adminHost != null) {
       check(origin.host().equals(adminHost.toLowerCase(Locale.ROOT)), "admin_public_origin");
     }
     return origin;
@@ -563,7 +566,11 @@ public final class AdminControlPlane implements AutoCloseable {
 
   private boolean isAllowedDirectHostName(String normalizedHost) {
     if ("127.0.0.1".equals(bindHost)) {
-      return "127.0.0.1".equals(normalizedHost) || "localhost".equals(normalizedHost);
+      return "127.0.0.1".equals(normalizedHost)
+          || "localhost".equals(normalizedHost)
+          || (secureCookie
+              && adminHost != null
+              && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)));
     }
     if ("0.0.0.0".equals(bindHost)) {
       return (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)))
@@ -621,12 +628,24 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     if (secureCookie) {
       return "https".equals(parsedOrigin.scheme())
+          && !origin.endsWith(":443")
           && (parsedOrigin.port() == 443
               || (parsedHost.port() != -1 && parsedOrigin.port() == parsedHost.port()));
     }
     return "http".equals(parsedOrigin.scheme())
         && parsedHost.port() != -1
         && parsedOrigin.port() == parsedHost.port();
+  }
+
+  private boolean isAllowedOriginHeaders(Headers headers, String host) {
+    List<String> origins = headers.get("Origin");
+    if (origins == null || origins.isEmpty()) {
+      return true;
+    }
+    if (origins.size() > 1) {
+      return false;
+    }
+    return isAllowedOrigin(origins.get(0), host);
   }
 
   private String sessionCookie(String value, int maxAge) {
@@ -641,9 +660,8 @@ public final class AdminControlPlane implements AutoCloseable {
     String addr = resolveClientAddress(httpExchange);
     var headers = httpExchange.getRequestHeaders();
     String host = headers.getFirst("Host");
-    String origin = headers.getFirst("Origin");
     boolean hostOk = isAllowedHost(host);
-    if (!hostOk || !isAllowedOrigin(origin, host)) {
+    if (!hostOk || !isAllowedOriginHeaders(headers, host)) {
       recordDenial(
           GmDataOperations.DenialTier.UNAUTH,
           addr,
