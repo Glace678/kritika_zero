@@ -32,6 +32,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.SoloGuildProgress;
 import org.jfzr.protocol.LoginProtocolCodec;
+import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
@@ -119,6 +120,8 @@ public final class GuildExpeditionService {
   private static final int MAX_SINGLE_DONATE_POINT = DEFAULT_MAX_WEEKLY_DONATE_POINT;
   private static final int MAX_BANNED_SKILLS = 10;
   private static final int SIEGE_AUTHORITY_BIT = 1;
+  private static final int NATIVE_TRAILER_BYTES = 3;
+  private static final int MAX_NATIVE_PAYLOAD_BYTES = 65526;
 
   public static final int AUTH_MASK_MASTER = 1;
   public static final int AUTH_MASK_MANAGER = 2;
@@ -780,40 +783,56 @@ public final class GuildExpeditionService {
       handleGuildBossPacket(dao, characterId, session, packet, overrides);
       return;
     }
+    byte[] rawBody = packet.body();
+    byte[] body = normalizeNativePayload(packet);
     if (op == OP_GUILD_WITHDRAW_SIEGE) {
-      handleWithdrawSiegeZone(dao, characterId, packet.body(), overrides);
+      handleWithdrawSiegeZone(dao, characterId, body, overrides);
       return;
     }
     if (op == OP_GUILD_BID_SIEGE) {
-      handleBidSiege(dao, characterId, packet.body(), overrides);
+      handleBidSiege(dao, characterId, body, overrides);
       return;
     }
     if (op == OP_GUILD_GET_SIEGE_ENTRY) {
-      handleGetSiegeEntry(dao, characterId, packet.body(), overrides);
+      handleGetSiegeEntry(dao, characterId, body, overrides);
       return;
     }
     if (op == OP_GUILD_DONATE_SIEGE_POINT) {
-      handleDonateSiegePoint(dao, characterId, packet.body(), overrides);
+      handleDonateSiegePoint(dao, characterId, body, overrides);
       return;
     }
     if (op == OP_GUILD_BAN_SIEGE_SKILLS) {
-      handleBanSiegeSkills(dao, characterId, packet.body(), overrides);
+      handleBanSiegeSkills(dao, characterId, body, overrides);
       return;
     }
     if (op == OP_GUILD_RECEIVE_SIEGE_REWARD) {
-      handleReceiveSiegeReward(dao, characterId, packet.body(), overrides);
+      handleReceiveSiegeReward(dao, characterId, body, overrides);
       return;
     }
     if (op == OP_GUILD_DISTRIBUTE_DIA) {
-      handleDistributeDia(dao, characterId, packet.body(), overrides);
+      handleDistributeDia(dao, characterId, body, overrides);
       return;
     }
     if (op == OP_GUILD_UPDATE_AUTH) {
-      handleUpdateManagementAuthority(dao, characterId, packet.body(), overrides);
+      handleUpdateManagementAuthority(dao, characterId, rawBody, body, overrides);
       return;
     }
     if (SKILL_LIFECYCLE_OPCODES.contains(op)) {
-      handleAdvancedGuildPacket(dao, characterId, account, op, packet.body(), overrides);
+      handleAdvancedGuildPacket(dao, characterId, account, op, body, overrides);
+    }
+  }
+
+  private static byte[] normalizeNativePayload(Packet packet) {
+    byte[] body = packet.body();
+    if (body == null
+        || body.length < NATIVE_TRAILER_BYTES
+        || body.length > MAX_NATIVE_PAYLOAD_BYTES + NATIVE_TRAILER_BYTES) {
+      return body;
+    }
+    try {
+      return NativeRequestEnvelope.payload(packet, 0, MAX_NATIVE_PAYLOAD_BYTES);
+    } catch (IllegalArgumentException trailerlessOrMalformed) {
+      return body;
     }
   }
 
@@ -917,6 +936,9 @@ public final class GuildExpeditionService {
       }
       out.add(new String(body, pos + 2, (units - 1) * 2, StandardCharsets.UTF_16LE));
       pos = end;
+    }
+    if (pos != body.length) {
+      return null;
     }
     return out;
   }
@@ -1707,10 +1729,19 @@ public final class GuildExpeditionService {
   }
 
   private static void handleUpdateManagementAuthority(
-      P12WaveStateDao dao, int actorCharacterId, byte[] body, Map<String, Object> overrides) {
+      P12WaveStateDao dao, int actorCharacterId, byte[] rawBody, byte[] body,
+      Map<String, Object> overrides) {
+    if (rawBody == null || rawBody.length == 0) {
+      rejectAuthorityUpdate(overrides, true);
+      return;
+    }
     Map<Integer, Integer> requested = parseUpdateAuthorityRequest(body);
-    if (requested == null || requested.isEmpty() || actorCharacterId <= 0) {
-      rejectAuthorityUpdate(overrides);
+    if (requested == null || requested.isEmpty()) {
+      rejectAuthorityUpdate(overrides, false);
+      return;
+    }
+    if (actorCharacterId <= 0) {
+      rejectAuthorityUpdate(overrides, true);
       return;
     }
     try {
@@ -1724,13 +1755,18 @@ public final class GuildExpeditionService {
       overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(persisted));
       overrides.remove("zenith.suppressUnresolvedReply");
     } catch (BusinessRejectionException rejected) {
-      rejectAuthorityUpdate(overrides);
+      rejectAuthorityUpdate(overrides, true);
     }
   }
 
-  private static void rejectAuthorityUpdate(Map<String, Object> overrides) {
+  private static void rejectAuthorityUpdate(Map<String, Object> overrides, boolean suppressReply) {
     overrides.put("Result", 1);
-    overrides.put("zenith.suppressUnresolvedReply", true);
+    if (suppressReply) {
+      overrides.put("zenith.suppressUnresolvedReply", true);
+    } else {
+      overrides.put("ManagementAuthorityList", toAuthorityContainerPayload(Map.of()));
+      overrides.remove("zenith.suppressUnresolvedReply");
+    }
   }
 
   private static Map<Integer, Integer> parseUpdateAuthorityRequest(byte[] body) {
@@ -2602,19 +2638,22 @@ public final class GuildExpeditionService {
     if (body == null || body.length < 4) {
       return 0;
     }
-    if (body.length >= 6) {
-      int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
-      if (codeUnits >= 2 && 2 + codeUnits * 2 == body.length
-          && body[body.length - 1] == 0 && body[body.length - 2] == 0) {
-        String text = new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE).trim();
-        int parsed = parseTrailingPositiveInt(text);
-        if (parsed > 0) {
-          return parsed;
-        }
-      }
+    if (body.length == 4) {
+      int raw = readLeInt(body, 0);
+      return raw > 0 ? raw : 0;
     }
-    int raw = readLeInt(body, 0);
-    return raw > 0 ? raw : 0;
+    if (body.length < 6) {
+      return 0;
+    }
+    int codeUnits = (body[0] & 0xFF) | ((body[1] & 0xFF) << 8);
+    if (codeUnits < 2
+        || 2 + codeUnits * 2 != body.length
+        || body[body.length - 1] != 0
+        || body[body.length - 2] != 0) {
+      return 0;
+    }
+    String text = new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE).trim();
+    return parseTrailingPositiveInt(text);
   }
 
   private static int parseTrailingPositiveInt(String text) {
@@ -2638,23 +2677,46 @@ public final class GuildExpeditionService {
   }
 
   private static List<Integer> parseSkillIds(byte[] body) {
-    if (body == null || body.length < 4) {
+    if (body == null || body.length < 4 || (body.length % 4) != 0) {
+      return List.of();
+    }
+    int offset = resolveSkillIdsOffset(body);
+    if (offset < 0 || offset >= body.length) {
+      return List.of();
+    }
+    int count = (body.length - offset) / 4;
+    if (count <= 0 || count > MAX_BANNED_SKILLS) {
       return List.of();
     }
     TreeSet<Integer> ids = new TreeSet<>();
-    int offset = 0;
-    int first = readLeInt(body, 0);
-    if (body.length >= 8 && first > 0 && 4 + first * 4 == body.length) {
-      offset = 4;
-    }
-    while (offset + 4 <= body.length && ids.size() < MAX_BANNED_SKILLS) {
-      int skillId = readLeInt(body, offset);
-      if (skillId > 0) {
-        ids.add(skillId);
+    for (int pos = offset; pos < body.length; pos += 4) {
+      int skillId = readLeInt(body, pos);
+      if (skillId <= 0) {
+        return List.of();
       }
-      offset += 4;
+      ids.add(skillId);
     }
     return new ArrayList<>(ids);
+  }
+
+  private static int resolveSkillIdsOffset(byte[] body) {
+    if (body.length >= 8) {
+      int secondWord = (body[2] & 0xFF) | ((body[3] & 0xFF) << 8);
+      if (secondWord == P12BinaryWireCodec.ARRAY_TYPE_TAG) {
+        long declared = Integer.toUnsignedLong(readLeInt(body, 4));
+        return declared > 0L && declared <= MAX_BANNED_SKILLS && 8L + declared * 4L == body.length
+            ? 8
+            : -1;
+      }
+    }
+    int first = readLeInt(body, 0);
+    if (first <= 0) {
+      return -1;
+    }
+    if (first <= MAX_BANNED_SKILLS) {
+      return 4L + first * 4L == body.length ? 4 : -1;
+    }
+    return 0;
   }
 
   private static String joinInts(List<Integer> values) {
