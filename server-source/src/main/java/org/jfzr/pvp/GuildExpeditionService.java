@@ -1914,7 +1914,7 @@ public final class GuildExpeditionService {
     }
   }
 
-  private record GuildMemberContext(int guildId, String grade, int level, boolean novice) {}
+  record GuildMemberContext(int guildId, String grade, int level, boolean novice) {}
 
   public static String siegeCycleKey(long nowMillis) {
     return RaidInstanceService.weekKey(Instant.ofEpochMilli(nowMillis));
@@ -2350,30 +2350,51 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static GuildMemberContext requireSiegeMember(Connection conn, int characterId)
+  static GuildMemberContext findSiegeMember(Connection conn, int characterId)
       throws SQLException {
     GuildMemberContext ctx = loadGuildMemberContext(conn, characterId);
     if (ctx == null || ctx.novice() || ctx.level() < minSiegeGuildLevel(conn)) {
-      throw new BusinessRejectionException("UNAUTHORIZED");
+      return null;
     }
     return ctx;
   }
 
-  private static GuildMemberContext requireSiegeOfficer(Connection conn, int characterId)
+  static GuildMemberContext findSiegeOfficer(Connection conn, int characterId)
       throws SQLException {
-    GuildMemberContext ctx = requireSiegeMember(conn, characterId);
+    GuildMemberContext ctx = findSiegeMember(conn, characterId);
+    if (ctx == null) {
+      return null;
+    }
     boolean isMaster = "MASTER".equalsIgnoreCase(ctx.grade());
     boolean isManager = "MANAGER".equalsIgnoreCase(ctx.grade());
     if (!isMaster && !isManager) {
-      throw new BusinessRejectionException("UNAUTHORIZED");
+      return null;
     }
     if (isManager && !hasManagerSiegeAuthority(conn, ctx.guildId())) {
+      return null;
+    }
+    return ctx;
+  }
+
+  static GuildMemberContext requireSiegeMember(Connection conn, int characterId)
+      throws SQLException {
+    GuildMemberContext ctx = findSiegeMember(conn, characterId);
+    if (ctx == null) {
       throw new BusinessRejectionException("UNAUTHORIZED");
     }
     return ctx;
   }
 
-  private static GuildMemberContext loadGuildMemberContext(Connection conn, int characterId)
+  static GuildMemberContext requireSiegeOfficer(Connection conn, int characterId)
+      throws SQLException {
+    GuildMemberContext ctx = findSiegeOfficer(conn, characterId);
+    if (ctx == null) {
+      throw new BusinessRejectionException("UNAUTHORIZED");
+    }
+    return ctx;
+  }
+
+  static GuildMemberContext loadGuildMemberContext(Connection conn, int characterId)
       throws SQLException {
     if (!PvpMatchService.hasTable(conn, "guild_member")
         || !PvpMatchService.hasTable(conn, "game_guild")) {

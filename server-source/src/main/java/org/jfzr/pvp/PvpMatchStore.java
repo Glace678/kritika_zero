@@ -1430,6 +1430,11 @@ final class PvpMatchStore {
     if (zoneIndex < 0 || guildId <= 0L || characterId <= 0) {
       return new SiegeJoinOutcome(false, 0, 0, 0.0f);
     }
+    GuildExpeditionService.GuildMemberContext member =
+        GuildExpeditionService.findSiegeMember(conn, characterId);
+    if (member == null || member.guildId() != guildId) {
+      return new SiegeJoinOutcome(false, 0, 0, 0.0f);
+    }
     int roomSerial = findOrCreateSiegeRoom(conn, zoneIndex, characterId, now);
     if (roomSerial <= 0) {
       return new SiegeJoinOutcome(false, 0, 0, 0.0f);
@@ -1440,9 +1445,13 @@ final class PvpMatchStore {
     } else if (!joinSiegeRoomMember(conn, roomSerial, zoneIndex, guildId, characterId, safeName)) {
       return new SiegeJoinOutcome(false, 0, 0, 0.0f);
     }
-    upsertSiegeEntryRow(conn, zoneIndex, guildId, characterId, safeName, "JOINED",
-        roomSerial, isWatch ? 1 : 0, now);
-    ensureSiegeResultRow(conn, zoneIndex, guildId, now);
+    String entryState = isWatch ? "WATCHING" : "JOINED";
+    int watchFlag = isWatch ? 1 : 0;
+    upsertSiegeEntryRow(conn, zoneIndex, guildId, characterId, safeName, entryState,
+        roomSerial, watchFlag, now);
+    if (!isWatch) {
+      ensureSiegeResultRow(conn, zoneIndex, guildId, now);
+    }
     long[] stepInfo = loadSiegeStep(conn, zoneIndex, guildId);
     float elapsed = stepInfo[1] > 0L ? Math.max(0.0f, (now - stepInfo[1]) / 1000.0f) : 0.0f;
     return new SiegeJoinOutcome(true, roomSerial, (int) stepInfo[0], elapsed);
@@ -1551,6 +1560,11 @@ final class PvpMatchStore {
     if (zoneIndex < 0 || guildId <= 0L || actorId <= 0 || safeTarget.isEmpty()) {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
+    GuildExpeditionService.GuildMemberContext actor =
+        GuildExpeditionService.findSiegeOfficer(conn, actorId);
+    if (actor == null || actor.guildId() != guildId) {
+      return new SiegeKickOutcome(false, guildId, safeTarget);
+    }
     if (!isJoinedSiegeMember(conn, zoneIndex, guildId, actorId)) {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
@@ -1558,8 +1572,11 @@ final class PvpMatchStore {
     if (target == null || target.characterId() == actorId || !"JOINED".equals(target.state())) {
       return new SiegeKickOutcome(false, guildId, safeTarget);
     }
+    if (!canKickTargetByGrade(conn, actor, target.characterId())) {
+      return new SiegeKickOutcome(false, guildId, safeTarget);
+    }
     String sql = "UPDATE pvp_guild_siege_entry SET state='KICKED', updated_at=? "
-        + "WHERE zone_index=? AND guild_id=? AND character_id=? AND state='JOINED'";
+        + "WHERE zone_index=? AND guild_id=? AND character_id=? AND state='JOINED' AND is_watch=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, now);
       ps.setInt(2, zoneIndex);
@@ -1574,10 +1591,21 @@ final class PvpMatchStore {
     return new SiegeKickOutcome(true, guildId, kickedName);
   }
 
+  private static boolean canKickTargetByGrade(
+      Connection conn, GuildExpeditionService.GuildMemberContext actor, int targetCharacterId)
+      throws SQLException {
+    if ("MASTER".equalsIgnoreCase(actor.grade())) {
+      return true;
+    }
+    GuildExpeditionService.GuildMemberContext target =
+        GuildExpeditionService.loadGuildMemberContext(conn, targetCharacterId);
+    return target == null || !"MASTER".equalsIgnoreCase(target.grade());
+  }
+
   private static boolean isJoinedSiegeMember(
       Connection conn, int zoneIndex, long guildId, int characterId) throws SQLException {
     String sql = "SELECT 1 FROM pvp_guild_siege_entry "
-        + "WHERE zone_index=? AND guild_id=? AND character_id=? AND state='JOINED' LIMIT 1";
+        + "WHERE zone_index=? AND guild_id=? AND character_id=? AND state='JOINED' AND is_watch=0 LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, zoneIndex);
       ps.setLong(2, guildId);
@@ -1643,11 +1671,13 @@ final class PvpMatchStore {
             : "";
     String sql = zoneIndexOrNegative >= 0
         ? "SELECT zone_index, guild_id, character_id, player_name, state, room_serial "
-            + "FROM pvp_guild_siege_entry WHERE zone_index=? AND character_id=? AND state='JOINED'"
-            + watchClause + " LIMIT 1"
+            + "FROM pvp_guild_siege_entry WHERE zone_index=? AND character_id=? "
+            + (excludeWatchers ? "AND state='JOINED'" + watchClause : "AND state IN ('JOINED','WATCHING')")
+            + " LIMIT 1"
         : "SELECT zone_index, guild_id, character_id, player_name, state, room_serial "
-            + "FROM pvp_guild_siege_entry WHERE character_id=? AND state='JOINED'"
-            + watchClause + " ORDER BY updated_at DESC LIMIT 1";
+            + "FROM pvp_guild_siege_entry WHERE character_id=? "
+            + (excludeWatchers ? "AND state='JOINED'" + watchClause : "AND state IN ('JOINED','WATCHING')")
+            + " ORDER BY updated_at DESC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       if (zoneIndexOrNegative >= 0) {
         ps.setInt(1, zoneIndexOrNegative);
