@@ -1216,6 +1216,8 @@ public final class PetAndServantLifecycleService {
           Reason.EVOLVE_REQUIREMENT_NOT_MET,
           "Pet level " + current.level() + " below required level " + rule.requiredLevel());
     }
+    deductOptionalGoldInTx(
+        connection, characterId, rule.goldCost(), Reason.EVOLVE_REQUIREMENT_NOT_MET);
     deductInventoryItemInTx(connection, characterId, rule.materialItemId(), rule.materialCount());
     String effectiveShape = newShapeId == null ? current.shapeId() : newShapeId;
     boolean updateBaseShape =
@@ -1285,6 +1287,11 @@ public final class PetAndServantLifecycleService {
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Pet already has shape_id: " + newShapeId);
     }
+    deductOptionalGoldInTx(
+        connection,
+        characterId,
+        rules.transformRules().changeShapeGoldCost(),
+        Reason.TRANSFORM_REQUIREMENT_NOT_MET);
     deductOptionalMaterialInTx(connection, characterId, rules.transformRules().changeShapeCost());
     updatePetShapeInTx(connection, characterId, petSerial, newShapeId, now);
     upsertTransformStateInTx(
@@ -1328,6 +1335,11 @@ public final class PetAndServantLifecycleService {
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Pet shape already matches base_shape_id for pet_serial: " + petSerial);
     }
+    deductOptionalGoldInTx(
+        connection,
+        characterId,
+        rules.transformRules().restoreShapeGoldCost(),
+        Reason.TRANSFORM_REQUIREMENT_NOT_MET);
     deductOptionalMaterialInTx(connection, characterId, rules.transformRules().restoreShapeCost());
     updatePetShapeInTx(connection, characterId, petSerial, current.baseShapeId(), now);
     upsertTransformStateInTx(
@@ -1382,6 +1394,11 @@ public final class PetAndServantLifecycleService {
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Source pet has no talent_data to transfer: " + sourcePetSerial);
     }
+    deductOptionalGoldInTx(
+        connection,
+        characterId,
+        rules.transformRules().talentTransferGoldCost(),
+        Reason.TRANSFORM_REQUIREMENT_NOT_MET);
     deductOptionalMaterialInTx(
         connection, characterId, rules.transformRules().transferTalentCost());
     String transferredTalent = source.talentData();
@@ -1490,6 +1507,8 @@ public final class PetAndServantLifecycleService {
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
     requireNotInExpedition(connection, characterId, current.petId(), petSerial);
+    deductOptionalGoldInTx(
+        connection, characterId, tr.rerollStatGoldCost(), Reason.TRANSFORM_REQUIREMENT_NOT_MET);
     deductOptionalMaterialInTx(connection, characterId, tr.changeStatusPercentageCost());
     touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
     upsertTransformStateInTx(
@@ -1584,10 +1603,20 @@ public final class PetAndServantLifecycleService {
     requirePositive(characterId, "characterId");
     requirePositive(petSerial, "petSerial");
     String normalized = talentId == null ? "" : talentId.trim();
+    if (normalized.length() > rules.transformRules().maxTalentDataLength()) {
+      throw new LifecycleException(
+          Reason.INVALID_ARGUMENT,
+          "talentId exceeds max length " + rules.transformRules().maxTalentDataLength());
+    }
     long now = nowEpochSeconds();
     return inWriteTxn(
         connection -> {
           PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
+          if (isPetInExpedition(connection, characterId, current.petId(), petSerial)) {
+            throw new LifecycleException(
+                Reason.PET_ON_EXPEDITION,
+                "Pet is currently bound to an active expedition: " + petSerial);
+          }
           touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
           upsertTransformStateInTx(
               connection,
@@ -2866,6 +2895,36 @@ public final class PetAndServantLifecycleService {
       ps.setLong(1, petSerial);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
+      }
+    }
+  }
+
+  private static void deductOptionalGoldInTx(
+      Connection connection, long characterId, long goldCost, Reason insufficientReason)
+      throws SQLException {
+    if (goldCost <= 0L) {
+      return;
+    }
+    if (!tableExists(connection, "game_character")
+        || !hasColumn(connection, "game_character", "gold")) {
+      throw new LifecycleException(
+          insufficientReason,
+          "Cannot deduct gold (" + goldCost + "): game_character.gold is unavailable");
+    }
+    String sql =
+        """
+        UPDATE game_character
+           SET gold = gold - ?
+         WHERE id = ? AND delete_at IS NULL AND gold >= ?
+        """;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, goldCost);
+      ps.setLong(2, characterId);
+      ps.setLong(3, goldCost);
+      if (ps.executeUpdate() != 1) {
+        throw new LifecycleException(
+            insufficientReason,
+            "Insufficient gold for character " + characterId + ": required=" + goldCost);
       }
     }
   }
