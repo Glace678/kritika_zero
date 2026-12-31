@@ -38,6 +38,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -741,7 +742,11 @@ public final class PartyMiniGameService {
       throw new BusinessRejectionException("Invalid minigame end request");
     }
     EndStageResult result = dao.runAtomic(true, conn -> endStageAtomic(conn, matchId, actorId, nowMillis));
-    afterMatchSettled(dao, result);
+    if (result != null && result.newlySettled()) {
+      unregisterPlayerSerial(result.matchId(), 0, true);
+      PartyMiniGameBroadcaster.clearRoom(result.matchId());
+    }
+    afterMatchSettled(dao, result, 0);
     return result;
   }
 
@@ -761,11 +766,12 @@ public final class PartyMiniGameService {
     if (result == null) {
       throw new BusinessRejectionException("No active minigame match: " + actorId);
     }
-    afterMatchSettled(dao, result);
+    afterMatchSettled(dao, result, actorId);
     return result;
   }
 
-  private static void afterMatchSettled(P12WaveStateDao dao, EndStageResult result) {
+  private static void afterMatchSettled(
+      P12WaveStateDao dao, EndStageResult result, int excludeWalletSyncCharacterId) {
     if (result == null || !result.newlySettled()) {
       return;
     }
@@ -781,18 +787,21 @@ public final class PartyMiniGameService {
     }
     IntPredicate onlineChecker = onlineSessionChecker;
     for (PlayerFinalRow row : result.rankings()) {
+      if (excludeWalletSyncCharacterId > 0 && row.characterId() == excludeWalletSyncCharacterId) {
+        continue;
+      }
       if (row.rewardGold() > 0L && (onlineChecker == null || onlineChecker.test(row.characterId()))) {
         hook.syncWallet(result.matchId(), row.characterId(), row.rewardGold());
       }
     }
   }
 
-  private static boolean hasPositiveReward(EndStageResult result) {
-    if (result == null || result.rankings() == null) {
+  private static boolean hasPositiveRewardForActor(EndStageResult result, int actorId) {
+    if (result == null || result.rankings() == null || actorId <= 0) {
       return false;
     }
     for (PlayerFinalRow row : result.rankings()) {
-      if (row.rewardGold() > 0L) {
+      if (row.characterId() == actorId && row.rewardGold() > 0L) {
         return true;
       }
     }
@@ -1172,7 +1181,7 @@ public final class PartyMiniGameService {
       registerPlayerSerial(endResult.matchId(), characterId, session);
       overrides.put("Rank", encodeRankPayload(endResult.matchId(), endResult.rankings()));
       overrides.put("IsFinalSector", true);
-      if (endResult.newlySettled() && hasPositiveReward(endResult)) {
+      if (endResult.newlySettled() && hasPositiveRewardForActor(endResult, characterId)) {
         overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
       }
       List<P12StockSaveBridge.InventorySlotSync> actorSlots = endResult.syncedSlotsFor(characterId);
@@ -1250,6 +1259,31 @@ public final class PartyMiniGameService {
     return new DispatchOutcome(matchId, 0, null, null, false);
   }
 
+  private static void enqueueActorPush(Map<String, Object> overrides, Packet packet) {
+    if (overrides == null || packet == null) {
+      return;
+    }
+    Object existing = overrides.get(WorldBossQueries.PUSH_PACKETS_KEY);
+    List<Packet> queue;
+    if (existing instanceof ArrayList<?> list) {
+      @SuppressWarnings("unchecked")
+      List<Packet> mutable = (List<Packet>) list;
+      queue = mutable;
+    } else if (existing instanceof List<?> list) {
+      queue = new ArrayList<>(list.size() + 1);
+      for (Object item : list) {
+        if (item instanceof Packet existingPacket) {
+          queue.add(existingPacket);
+        }
+      }
+      overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, queue);
+    } else {
+      queue = new ArrayList<>(2);
+      overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, queue);
+    }
+    queue.add(packet);
+  }
+
   private static void publishAfterDispatch(
       P12WaveStateDao dao, DispatchOutcome outcome, int characterId, int serial, Session session,
       Map<String, Object> overrides) {
@@ -1266,10 +1300,11 @@ public final class PartyMiniGameService {
           outcome.matchId(), characterId, outcome.s2cOpcode(), overrides);
     }
     if (outcome.actionResult() != null) {
-      publishTileRewardIfEarned(outcome.matchId(), serial, outcome.actionResult());
+      publishTileRewardIfEarned(
+          outcome.matchId(), characterId, serial, outcome.actionResult(), overrides);
     }
     if (outcome.pointsChanged()) {
-      publishChangedEventPoints(dao, outcome.matchId());
+      publishChangedEventPoints(dao, outcome.matchId(), characterId, overrides);
     }
   }
 
@@ -1283,27 +1318,32 @@ public final class PartyMiniGameService {
     }
     PartyMiniGameBroadcaster.register(matchId, actorId, session);
     Map<Integer, Session> members = PartyMiniGameBroadcaster.clearRoom(matchId);
+    unregisterPlayerSerial(matchId, actorId, true);
+    Packet endPush = PartyMiniGameBroadcaster.encodeEnd(PartyMiniGameBroadcaster.END_TYPE_NORMAL);
+    enqueueActorPush(overrides, endPush);
     if (members.isEmpty()) {
       return;
     }
     Packet stageReply =
         P12BinaryWireCodec.encodeS2c(PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE, overrides);
     PartyMiniGameBroadcaster.deliverToMap(members, actorId, stageReply);
-    Packet endPush = PartyMiniGameBroadcaster.encodeEnd(PartyMiniGameBroadcaster.END_TYPE_NORMAL);
-    PartyMiniGameBroadcaster.deliverToMap(members, 0, endPush);
+    PartyMiniGameBroadcaster.deliverToMap(members, actorId, endPush);
   }
 
-  private static void publishTileRewardIfEarned(long matchId, int serial, ActionResult action) {
+  private static void publishTileRewardIfEarned(
+      long matchId, int actorId, int serial, ActionResult action, Map<String, Object> overrides) {
     if (action.deltaScore() <= 0 || action.newPos() % 3 != 0) {
       return;
     }
     long count = action.newPos() % 6 == 0 ? 45L : 20L;
     Packet rewardPush =
         PartyMiniGameBroadcaster.encodeTileReward(serial, "Gold", count, action.newPos());
-    PartyMiniGameBroadcaster.broadcastToAll(matchId, rewardPush);
+    PartyMiniGameBroadcaster.broadcastToOthers(matchId, actorId, rewardPush);
+    enqueueActorPush(overrides, rewardPush);
   }
 
-  private static void publishChangedEventPoints(P12WaveStateDao dao, long matchId) {
+  private static void publishChangedEventPoints(
+      P12WaveStateDao dao, long matchId, int actorId, Map<String, Object> overrides) {
     if (!PartyMiniGameBroadcaster.hasRoom(matchId)) {
       return;
     }
@@ -1312,7 +1352,8 @@ public final class PartyMiniGameService {
       return;
     }
     Packet pointPush = PartyMiniGameBroadcaster.encodeChangedEventPoint(matchId, scores);
-    PartyMiniGameBroadcaster.broadcastToAll(matchId, pointPush);
+    PartyMiniGameBroadcaster.broadcastToOthers(matchId, actorId, pointPush);
+    enqueueActorPush(overrides, pointPush);
   }
 
   private static Map<Integer, Integer> loadMatchScores(P12WaveStateDao dao, long matchId) {
@@ -1573,13 +1614,21 @@ public final class PartyMiniGameService {
     if (dao == null) {
       return 0;
     }
-    return dao.runAtomic(true, conn -> {
+    List<Long> staleMatchIds = new ArrayList<>();
+    int updated = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       try (PreparedStatement clear = conn.prepareStatement(
           "UPDATE minigame_player SET pending_tile_stones=0, updated_at=? "
               + "WHERE match_id IN (SELECT match_id FROM minigame_match WHERE state IN ('LOBBY','PLAYING'))")) {
         clear.setLong(1, nowMillis);
         clear.executeUpdate();
+      }
+      try (PreparedStatement sel = conn.prepareStatement(
+          "SELECT match_id FROM minigame_match WHERE state IN ('LOBBY','PLAYING')");
+          ResultSet rs = sel.executeQuery()) {
+        while (rs.next()) {
+          staleMatchIds.add(rs.getLong(1));
+        }
       }
       try (PreparedStatement ps = conn.prepareStatement(
           "UPDATE minigame_match SET state='ENDED', reward_granted=1, ended_at=? "
@@ -1588,6 +1637,11 @@ public final class PartyMiniGameService {
         return ps.executeUpdate();
       }
     });
+    MATCH_PLAYER_SERIALS.clear();
+    for (long staleId : staleMatchIds) {
+      PartyMiniGameBroadcaster.clearRoom(staleId);
+    }
+    return updated;
   }
 
   private record RemovedMember(int characterId, String playerName) {}
@@ -1628,6 +1682,23 @@ public final class PartyMiniGameService {
     });
     for (LobbyKickEvent event : batch.lobbyEvents()) {
       publishLobbyKickEvent(event);
+      }
+    List<Long> closedLobbyIds = new ArrayList<>();
+    List<EndStageResult> newlySettledMatches = new ArrayList<>();
+    TimeoutSweepResult sweep = dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      int lobbiesCleaned = sweepExpiredLobbies(conn, nowMillis, closedLobbyIds);
+      int[] playingCounts = sweepPlayingTimeouts(conn, nowMillis, newlySettledMatches);
+      return new TimeoutSweepResult(lobbiesCleaned, playingCounts[0], playingCounts[1]);
+    });
+    for (long closedLobbyId : closedLobbyIds) {
+      unregisterPlayerSerial(closedLobbyId, 0, true);
+      PartyMiniGameBroadcaster.clearRoom(closedLobbyId);
+    }
+    for (EndStageResult settled : newlySettledMatches) {
+      unregisterPlayerSerial(settled.matchId(), 0, true);
+      PartyMiniGameBroadcaster.clearRoom(settled.matchId());
+      afterMatchSettled(dao, settled, 0);
     }
     for (TurnAdvanceEvent event : batch.turnEvents()) {
       publishTurnAdvanceEvent(event);
@@ -1640,6 +1711,8 @@ public final class PartyMiniGameService {
 
   private static int sweepExpiredLobbies(
       Connection conn, long nowMillis, List<LobbyKickEvent> lobbyEvents) throws SQLException {
+      }
+      Connection conn, long nowMillis, List<Long> closedLobbyIds) throws SQLException {
     long cutoff = nowMillis - DEFAULT_LOBBY_READY_TIMEOUT_SEC * 1000L;
     List<long[]> expiredLobbies = loadExpiredLobbies(conn, cutoff);
     int cleaned = 0;
@@ -1690,6 +1763,29 @@ public final class PartyMiniGameService {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           removed.add(new RemovedMember(rs.getInt(1), rs.getString(2)));
+      }
+    int cleaned = 0;
+    for (long[] lobby : expiredLobbies) {
+      long matchId = lobby[0];
+      int hostId = (int) lobby[1];
+      try (PreparedStatement del = conn.prepareStatement(
+          "DELETE FROM minigame_player WHERE match_id=? AND is_ready=0")) {
+        del.setLong(1, matchId);
+        del.executeUpdate();
+      }
+      List<Integer> remaining = loadRemainingPlayerIds(conn, matchId);
+      if (remaining.isEmpty()) {
+        closeMatchWithoutReward(conn, matchId, nowMillis);
+        closedLobbyIds.add(matchId);
+      } else {
+        if (!remaining.contains(hostId)) {
+          transferMatchHost(conn, matchId, remaining.getFirst());
+        }
+        try (PreparedStatement up = conn.prepareStatement(
+            "UPDATE minigame_match SET created_at=? WHERE match_id=? AND state='LOBBY'")) {
+          up.setLong(1, nowMillis);
+          up.setLong(2, matchId);
+          up.executeUpdate();
         }
       }
     }
