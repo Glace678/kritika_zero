@@ -5,6 +5,7 @@
 package org.jfzr.expansion.l011;
 
 import java.security.SecureRandom;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
@@ -37,34 +38,41 @@ public final class L011SoulForgeTables {
   private L011SoulForgeTables() {}
 
   public enum Grade {
-    LOW(0, 10_000, 1, 2_000L, 1),
-    MIDDLE(1, 9_500, 2, 5_000L, 2),
-    HIGH(2, 9_000, 3, 12_000L, 3),
-    RARE(3, 8_500, 4, 25_000L, 5),
-    LEGEND(4, 8_000, 6, 50_000L, 8),
-    MYTH(5, 7_500, 8, 100_000L, 12);
+    LOW(0, 10_000, 1, 2_000L, 1, "LOW"),
+    MIDDLE(1, 9_500, 2, 5_000L, 2, "MIDDLE"),
+    HIGH(2, 9_000, 3, 12_000L, 3, "HIGH"),
+    RARE(3, 8_500, 4, 25_000L, 5, "RARE"),
+    LEGEND(4, 8_000, 6, 50_000L, 8, "LEGEND", "LEGENDARY"),
+    MYTH(5, 7_500, 8, 100_000L, 12, "MYTH", "MYTHIC");
 
     private final int tier;
     private final int rateFactorBps;
     private final int baseEssence;
     private final long baseGold;
     private final int baseDisassembleEssence;
+    private final List<String> sqlAliases;
 
     Grade(
         int tier,
         int rateFactorBps,
         int baseEssence,
         long baseGold,
-        int baseDisassembleEssence) {
+        int baseDisassembleEssence,
+        String... sqlAliases) {
       this.tier = tier;
       this.rateFactorBps = rateFactorBps;
       this.baseEssence = baseEssence;
       this.baseGold = baseGold;
       this.baseDisassembleEssence = baseDisassembleEssence;
+      this.sqlAliases = List.of(sqlAliases);
     }
 
     public int tier() {
       return tier;
+    }
+
+    public List<String> sqlAliases() {
+      return sqlAliases;
     }
 
     public Optional<Grade> nextGrade() {
@@ -79,11 +87,16 @@ public final class L011SoulForgeTables {
       if (raw == null || raw.isBlank()) {
         throw new IllegalArgumentException("Soul grade must not be blank");
       }
-      try {
-        return Grade.valueOf(raw.trim().toUpperCase(Locale.ROOT));
-      } catch (IllegalArgumentException ex) {
-        throw new IllegalArgumentException("Unsupported soul grade: " + raw, ex);
-      }
+      String normalized = raw.trim().toUpperCase(Locale.ROOT);
+      return switch (normalized) {
+        case "LOW" -> LOW;
+        case "MIDDLE" -> MIDDLE;
+        case "HIGH" -> HIGH;
+        case "RARE" -> RARE;
+        case "LEGEND", "LEGENDARY" -> LEGEND;
+        case "MYTH", "MYTHIC" -> MYTH;
+        default -> throw new IllegalArgumentException("Unsupported soul grade: " + raw);
+      };
     }
   }
 

@@ -25,6 +25,9 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l011.L011FeatureFlags;
+import org.jfzr.expansion.l011.L011Opcode0x4498Disambiguator;
+import org.jfzr.expansion.l011.L011SoulCapacityPolicy;
 import org.jfzr.expansion.l011.L011SoulForgeService;
 import org.jfzr.expansion.l011.L011SoulForgeService.CombineResult;
 import org.jfzr.expansion.l011.L011SoulForgeService.DisassembleResult;
@@ -34,6 +37,7 @@ import org.jfzr.expansion.l011.L011SoulForgeTables.CombineRule;
 import org.jfzr.expansion.l011.L011SoulForgeTables.EnhanceRule;
 import org.jfzr.expansion.l011.L011SoulForgeTables.Grade;
 import org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard;
+import org.jfzr.expansion.l011.L011SoulPassiveBonusEngine;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9WireSoulInventory;
 
@@ -71,6 +75,9 @@ public final class L011SoulForgeAndAntiDupeTest {
       String dbPath = tmpDir.resolve("l011.db").toString();
       try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
         seedSchema(db);
+        testOutOfTxnSchemaOnce(db);
+        testGradeAliasesAndCombineWithAliasRows(tmpDir);
+        testUnifiedFeatureFlagsAndLiveRollback();
         testEnhanceSuccessFailurePityAndRollback(db);
         testCombineCrossKindPityLockAndValidation(db);
         testLockAndDisassembleProtection(db);
@@ -273,10 +280,16 @@ public final class L011SoulForgeAndAntiDupeTest {
             db, new L011SoulLockAndConcurrencyGuard(), new ScriptedRandom(9999L), FIXED_CLOCK);
     long oid = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Rare_A", 6, true, 50);
     service.setSoulLocked(owner, oid, true);
+    check(
+        scalar(db, "SELECT count(*) FROM l011_soul_lock WHERE owner=102 AND oid=" + oid) == 1,
+        "locking soul inserts 1 row in l011_soul_lock");
     int essenceBefore = essenceOf(db, owner);
     rejects(() -> service.disassembleSouls(owner, List.of(oid)), "reject disassembling locked soul");
     check(essenceOf(db, owner) == essenceBefore, "rejected disassemble credited zero essence");
     service.setSoulLocked(owner, oid, false);
+    check(
+        scalar(db, "SELECT count(*) FROM l011_soul_lock WHERE owner=102 AND oid=" + oid) == 0,
+        "unlocking soul uses DELETE semantics with no tombstone row");
 
     DisassembleResult res = service.disassembleSouls(owner, List.of(oid));
     int expectedGain = L011SoulForgeTables.disassembleEssence(Grade.RARE, 6);
@@ -359,6 +372,127 @@ public final class L011SoulForgeAndAntiDupeTest {
       }
     } finally {
       pool.shutdownNow();
+    }
+  }
+
+  private static void testOutOfTxnSchemaOnce(Database db) throws Exception {
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM sqlite_master WHERE type='table'"
+                    + " AND name IN ('l011_soul_lock','l011_soul_pity','l011_soul_combine_pity')")
+            == 0,
+        "forge extension tables absent before first out-of-txn ensureSchemaOnce");
+    L011SoulLockAndConcurrencyGuard guard = new L011SoulLockAndConcurrencyGuard();
+    guard.ensureSchemaOnce(db);
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM sqlite_master WHERE type='table'"
+                    + " AND name IN ('l011_soul_lock','l011_soul_pity','l011_soul_combine_pity')")
+            == 3,
+        "ensureSchemaOnce creates all forge extension tables outside WriteTxn");
+    // Drop l011_soul_pity and verify a second ensureSchemaOnce does not re-execute DDL.
+    execSql(db, "DROP TABLE l011_soul_pity");
+    guard.ensureSchemaOnce(db);
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='l011_soul_pity'")
+            == 0,
+        "ensureSchemaOnce does not re-run DDL on repeated calls for same Database");
+    // Explicit ensureSchema() idempotently recreates the table for downstream tests.
+    L011SoulForgeService service =
+        new L011SoulForgeService(db, guard, new ScriptedRandom(0L), FIXED_CLOCK);
+    service.ensureSchema();
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='l011_soul_pity'")
+            == 1,
+        "explicit ensureSchema recreates missing extension table idempotently");
+  }
+
+  private static void testGradeAliasesAndCombineWithAliasRows(Path tmpDir) throws Exception {
+    check(Grade.parse("LEGENDARY") == Grade.LEGEND, "LEGENDARY parses to Grade.LEGEND");
+    check(Grade.parse("mythic") == Grade.MYTH, "mythic parses to Grade.MYTH");
+    check(Grade.LEGEND.sqlAliases().contains("LEGENDARY"), "LEGEND sqlAliases contains LEGENDARY");
+    check(Grade.MYTH.sqlAliases().contains("MYTHIC"), "MYTH sqlAliases contains MYTHIC");
+
+    String aliasDbPath = tmpDir.resolve("l011-alias.db").toString();
+    try (Database aliasDb =
+        new Database(aliasDbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      execSql(aliasDb, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+      execSql(
+          aliasDb,
+          "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+              + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
+              + " gold INTEGER NOT NULL DEFAULT 0)");
+      execSql(aliasDb, "CREATE TABLE SoulInfo (Id TEXT PRIMARY KEY, Grade TEXT NOT NULL)");
+      Phase9Endgame.install(aliasDb);
+      execSql(aliasDb, "INSERT INTO account VALUES (1,'alias_tester')");
+      execSql(aliasDb, "INSERT INTO game_character VALUES (201,1,'AliasHero',70,5000000)");
+      execSql(
+          aliasDb,
+          "INSERT INTO SoulInfo(Id,Grade) VALUES"
+              + " ('Soul_Leg_Alias_1','LEGENDARY'),('Soul_Leg_Alias_2','LEGENDARY'),"
+              + " ('Soul_Leg_Alias_3','LEGENDARY'),('Soul_Myth_Alias_1','MYTHIC')");
+
+      long s1 = Phase9WireSoulInventory.storeSoulAtSlot(aliasDb, 201L, "Soul_Leg_Alias_1", 0, true, 0);
+      long s2 = Phase9WireSoulInventory.storeSoulAtSlot(aliasDb, 201L, "Soul_Leg_Alias_2", 0, true, 1);
+      long s3 = Phase9WireSoulInventory.storeSoulAtSlot(aliasDb, 201L, "Soul_Leg_Alias_3", 0, true, 2);
+
+      L011SoulForgeService service =
+          new L011SoulForgeService(
+              aliasDb,
+              new L011SoulLockAndConcurrencyGuard(),
+              new ScriptedRandom(0L),
+              FIXED_CLOCK);
+      CombineResult result = service.combineSouls(201L, List.of(s1, s2, s3));
+      check(
+          result.inputGrade() == Grade.LEGEND && result.outputGrade() == Grade.MYTH,
+          "LEGENDARY materials upgrade to MYTH");
+      check(
+          "Soul_Myth_Alias_1".equals(result.createdKind()),
+          "combineSouls selects MYTHIC SoulInfo entry via sqlAliases");
+    }
+  }
+
+  private static void testUnifiedFeatureFlagsAndLiveRollback() {
+    try {
+      L011FeatureFlags.resetSoulEnabled();
+      check(L011FeatureFlags.isSoulEnabled(), "L011FeatureFlags defaults to true");
+      check(L011Opcode0x4498Disambiguator.isEnabled(), "Disambiguator defaults to true");
+      check(L011SoulCapacityPolicy.isEnabled(), "CapacityPolicy defaults to true");
+      check(L011SoulPassiveBonusEngine.isEnabled(), "PassiveBonusEngine defaults to true");
+      check(L011SoulForgeService.isEnabled(), "ForgeService defaults to true");
+
+      System.setProperty(L011FeatureFlags.PROPERTY_SOUL_ENABLED, "false");
+      check(!L011FeatureFlags.isSoulEnabled(), "L011FeatureFlags live-reads false");
+      check(!L011Opcode0x4498Disambiguator.isEnabled(), "Disambiguator live-reads false");
+      check(!L011SoulCapacityPolicy.isEnabled(), "CapacityPolicy live-reads false");
+      check(!L011SoulPassiveBonusEngine.isEnabled(), "PassiveBonusEngine live-reads false");
+      check(!L011SoulForgeService.isEnabled(), "ForgeService live-reads false");
+
+      System.setProperty(L011FeatureFlags.PROPERTY_SOUL_ENABLED, "true");
+      check(L011FeatureFlags.isSoulEnabled(), "L011FeatureFlags live-restores true");
+      check(L011Opcode0x4498Disambiguator.isEnabled(), "Disambiguator live-restores true");
+      check(L011SoulCapacityPolicy.isEnabled(), "CapacityPolicy live-restores true");
+      check(L011SoulPassiveBonusEngine.isEnabled(), "PassiveBonusEngine live-restores true");
+      check(L011SoulForgeService.isEnabled(), "ForgeService live-restores true");
+
+      L011SoulPassiveBonusEngine.setEnabled(false);
+      check(
+          "false".equals(System.getProperty(L011FeatureFlags.PROPERTY_SOUL_ENABLED))
+              && !L011SoulForgeService.isEnabled(),
+          "setEnabled(false) syncs with JVM system property");
+      L011SoulPassiveBonusEngine.setEnabled(true);
+      check(
+          "true".equals(System.getProperty(L011FeatureFlags.PROPERTY_SOUL_ENABLED))
+              && L011SoulForgeService.isEnabled(),
+          "setEnabled(true) syncs with JVM system property");
+    } finally {
+      L011FeatureFlags.resetSoulEnabled();
     }
   }
 

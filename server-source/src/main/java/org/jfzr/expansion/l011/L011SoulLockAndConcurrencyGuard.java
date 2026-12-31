@@ -10,10 +10,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import org.jfzr.data.Database;
@@ -29,6 +31,22 @@ public final class L011SoulLockAndConcurrencyGuard {
           + "updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY(owner,oid))";
 
+  public static final String ENHANCE_PITY_DDL =
+      "CREATE TABLE IF NOT EXISTS l011_soul_pity("
+          + "owner INTEGER NOT NULL,"
+          + "oid INTEGER NOT NULL,"
+          + "fail_count INTEGER NOT NULL DEFAULT 0 CHECK(fail_count>=0),"
+          + "updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(owner,oid))";
+
+  public static final String COMBINE_PITY_DDL =
+      "CREATE TABLE IF NOT EXISTS l011_soul_combine_pity("
+          + "owner INTEGER NOT NULL,"
+          + "grade TEXT NOT NULL,"
+          + "fail_count INTEGER NOT NULL DEFAULT 0 CHECK(fail_count>=0),"
+          + "updated_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(owner,grade))";
+
   public static final String SLOT_TABLE_DDL =
       "CREATE TABLE IF NOT EXISTS p9_soul_slot("
           + "owner INTEGER NOT NULL,"
@@ -40,17 +58,48 @@ public final class L011SoulLockAndConcurrencyGuard {
           + "UNIQUE(owner,oid))";
 
   private final ConcurrentHashMap<Long, ReentrantLock> characterLocks = new ConcurrentHashMap<>();
+  private final Set<Database> initializedDbs =
+      Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
   @FunctionalInterface
   public interface SqlWork<T> {
     T run(Connection connection) throws SQLException;
   }
 
+  /** Idempotent schema installer executed outside WriteTxn. */
+  public void ensureSchema(Database db) throws SQLException {
+    Objects.requireNonNull(db, "db");
+    try (Connection connection = db.open();
+        Statement statement = connection.createStatement()) {
+      statement.execute("PRAGMA busy_timeout=5000");
+      statement.execute(LOCK_TABLE_DDL);
+      statement.execute(ENHANCE_PITY_DDL);
+      statement.execute(COMBINE_PITY_DDL);
+      statement.execute(SLOT_TABLE_DDL);
+    }
+    initializedDbs.add(db);
+  }
+
+  /** Runs {@link #ensureSchema(Database)} at most once per Database instance outside WriteTxn. */
+  public void ensureSchemaOnce(Database db) throws SQLException {
+    Objects.requireNonNull(db, "db");
+    if (initializedDbs.contains(db)) {
+      return;
+    }
+    synchronized (db) {
+      if (!initializedDbs.contains(db)) {
+        ensureSchema(db);
+      }
+    }
+  }
+
   public <T> T inWriteTxn(Database db, long owner, SqlWork<T> work) throws SQLException {
     Objects.requireNonNull(db, "db");
     Objects.requireNonNull(work, "work");
     requirePositive(owner, "owner");
-    ReentrantLock lock = characterLocks.computeIfAbsent(owner, ignored -> new ReentrantLock());
+    ensureSchemaOnce(db);
+    ReentrantLock lock =
+        characterLocks.computeIfAbsent(owner, ignored -> new ReentrantLock(true));
     lock.lock();
     try (Connection connection = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
@@ -103,7 +152,6 @@ public final class L011SoulLockAndConcurrencyGuard {
         db,
         owner,
         connection -> {
-          ensureLockAndSlotSchema(connection);
           require(
               scalarLong(
                       connection,

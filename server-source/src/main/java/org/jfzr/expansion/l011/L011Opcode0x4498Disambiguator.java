@@ -25,7 +25,7 @@ import org.jfzr.protocol.Phase9Wire;
  * <p>Also preserves full backward compatibility for legacy {@code 0x4496} soul stone requests.
  */
 public final class L011Opcode0x4498Disambiguator {
-  public static final String ENABLED_PROPERTY = "jfzr.l011.soul.enabled";
+  public static final String ENABLED_PROPERTY = L011FeatureFlags.PROPERTY_SOUL_ENABLED;
 
   public static final int OPCODE_COLLISION = 0x4498;
   public static final int OPCODE_LEGACY_USE_SOUL_STONE = 0x4496;
@@ -78,8 +78,7 @@ public final class L011Opcode0x4498Disambiguator {
   }
 
   public static boolean isEnabled() {
-    String raw = System.getProperty(ENABLED_PROPERTY);
-    return raw == null || raw.isBlank() || Boolean.parseBoolean(raw.trim());
+    return L011FeatureFlags.isSoulEnabled();
   }
 
   /**
