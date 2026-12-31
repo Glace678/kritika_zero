@@ -819,8 +819,7 @@ final class P12EntitlementCatalogGuard {
   }
 
   private static boolean isCustomPackageOid(long oid) {
-    return oid == 121003953L || oid == 121003956L || oid == 122000932L || oid == 122000933L
-        || isPeriodPackageOid(oid);
+    return oid == 121003953L || oid == 121003956L || oid == 122000932L || oid == 122000933L;
   }
 
   private static boolean matchesOpcodeWhitelist(int opcode, String productId, String category) {

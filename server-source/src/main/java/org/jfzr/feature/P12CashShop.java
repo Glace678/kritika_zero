@@ -444,7 +444,7 @@ final class P12CashShop {
               }
               long[] viewer = CashCatalogQueries.resolveViewerIdentity(connection, characterId);
               return CashCatalogQueries.queryDiscountCouponProducts(
-                  connection, viewer[0], (int) viewer[1]);
+                  connection, viewer[0], (int) viewer[1], characterId);
             });
     if (all == null) {
       overrides.put("Result", 1);

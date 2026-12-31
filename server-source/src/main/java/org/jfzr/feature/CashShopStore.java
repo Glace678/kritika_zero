@@ -8,7 +8,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -19,6 +21,48 @@ final class CashShopStore {
   // Embedded single-player currency only. Read ownership, price and delivery capacity inside one
   // lock.
   record PurchaseOwner(int cash, int roleClass, int bound, int level) {}
+
+  record CustomPackageItem(long oidProduct, String productId, int itemCount) {}
+
+  static List<CustomPackageItem> loadCustomPackageItemsInTx(
+      Connection connection, long parentOidProduct) throws SQLException {
+    if (parentOidProduct <= 0L || !TradeModels.tableExists(connection, "direct_purchase_package")) {
+      return List.of();
+    }
+    String sql =
+        "SELECT oid_product, product_id, item_count FROM direct_purchase_package"
+            + " WHERE parent_oid_product = ? ORDER BY ordinal ASC";
+    List<CustomPackageItem> items = new ArrayList<>();
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setLong(1, parentOidProduct);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          String itemId = rows.getString(2);
+          int count = rows.getInt(3);
+          if (itemId != null && !itemId.isBlank() && !"#direct#".equals(itemId) && count > 0) {
+            items.add(new CustomPackageItem(rows.getLong(1), itemId, count));
+          }
+        }
+      }
+    }
+    return items;
+  }
+
+  static void grantCustomPackageItemsInTx(
+      Connection connection,
+      int characterId,
+      long parentOidProduct,
+      List<CustomPackageItem> items)
+      throws SQLException {
+    if (items == null || items.isEmpty()) {
+      throw new BusinessRejectionException("Custom package has no configured items");
+    }
+    String productKey = "custom_package:" + parentOidProduct;
+    for (CustomPackageItem item : items) {
+      grantStorageRewardInTx(
+          connection, characterId, item.oidProduct(), item.productId(), productKey, item.itemCount());
+    }
+  }
 
   static void grantStorageRewardInTx(
       Connection connection,

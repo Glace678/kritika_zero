@@ -1139,6 +1139,60 @@ public final class LoopG11CashShopClosureRegression {
       check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
               + " WHERE character_id=101 AND item_id='period_pkg_pet_finance'") == 0L,
           "expired 0x3287 grants zero rewards");
+
+      // 9. Expire quota & repurchase 121008689 -> old unclaimed schedule rows invalidated,
+      //    0x3287 only claims latest purchase_id
+      String oldPurchaseId = queryString(db,
+          "SELECT purchase_id FROM p12_period_package_schedule"
+              + " WHERE character_id=101 AND oid_product=121008689 LIMIT 1");
+      exec(db, "UPDATE p12_cashshop_quota SET expires_at=1"
+          + " WHERE character_id=101 AND quota_key='period_package:121008689'");
+      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, petBody)
+              .get("Result")).intValue() == 0,
+          "0x0040 repurchase succeeds after period package expiry");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id=? AND claimed_at IS NULL", oldPurchaseId) == 0L,
+          "0x0040 marks old purchase_id unclaimed rows expired (claimed_at=-1)");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id=? AND claimed_at=-1", oldPurchaseId) == 14L,
+          "0x0040 marks all 14 old unclaimed rows with claimed_at=-1");
+      String newPurchaseId = queryString(db,
+          "SELECT purchase_id FROM p12_period_package_schedule"
+              + " WHERE character_id=101 AND oid_product=121008689"
+              + " ORDER BY created_at DESC, id DESC LIMIT 1");
+      check(!newPurchaseId.equals(oldPurchaseId), "repurchase generated a new purchase_id");
+      dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG_REWARD, petBody);
+      Map<String, Object> repurchasedClaim = readSingleS2c(aliceCh, S2C_PERIOD_PKG_REWARD_RESULT);
+      check(((Number) repurchasedClaim.get("Result")).intValue() == 0,
+          "0x3287 after repurchase succeeds via S2C 0x7E09 Result=0");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id=? AND period_index=1 AND claimed_at > 0", newPurchaseId) == 1L,
+          "0x3287 claimed period 1 of latest purchase_id");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id=? AND claimed_at > 0", oldPurchaseId) == 0L,
+          "old purchase_id was never claimed after repurchase");
+
+      // 10. Direct isolation check: even if old_purchase_1 has claimed_at IS NULL alongside new_purchase_2,
+      //     0x3287 must only claim new_purchase_2
+      long nowMs = System.currentTimeMillis();
+      long futureExp = nowMs + 7L * 86_400_000L;
+      exec(db, "INSERT OR REPLACE INTO p12_cashshop_entitlement(character_id,product_key,quantity,expires_at,updated_at)"
+          + " VALUES(105,'period_package:121008436',2," + futureExp + "," + nowMs + ")");
+      exec(db, "INSERT INTO p12_period_package_schedule(purchase_id,account_id,character_id,oid_product,"
+          + "period_index,unlock_day,reward_spec,claimed_at,created_at) VALUES"
+          + "('old_purchase_1',5,105,121008436,1,'" + today + "','CASH_STORAGE:period_pkg_fuse_sub:1',NULL,1000),"
+          + "('new_purchase_2',5,105,121008436,1,'" + today + "','CASH_STORAGE:period_pkg_fuse_sub:1',NULL,2000)");
+      dispatch(db, charlie, P12EconomyService.OP_CASHSHOP_PERIOD_PKG_REWARD,
+          new PacketWriter().u32(121008436).toByteArray());
+      Map<String, Object> isoClaim = readSingleS2c(charlieCh, S2C_PERIOD_PKG_REWARD_RESULT);
+      check(((Number) isoClaim.get("Result")).intValue() == 0,
+          "0x3287 claims new_purchase_2 when old_purchase_1 has unclaimed row");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id='new_purchase_2' AND claimed_at > 0") == 1L,
+          "new_purchase_2 period 1 was claimed");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_period_package_schedule"
+              + " WHERE purchase_id='old_purchase_1' AND claimed_at IS NULL") == 1L,
+          "old_purchase_1 remained unclaimed and isolated");
     } finally {
       aliceCh.finishAndReleaseAll();
       charlieCh.finishAndReleaseAll();
@@ -1552,17 +1606,18 @@ public final class LoopG11CashShopClosureRegression {
       throws Exception {
     Session alice = makeSession(101, 1L, "Alice");
 
-    // 0x4B54 RequestDiscountCouponProductList
-    byte[] couponListRaw =
+    // 0x4B54 RequestDiscountCouponProductList (no held coupons -> empty list)
+    byte[] emptyCouponListRaw =
         dispatchRawBody(db, alice, P12EconomyService.OP_CASHSHOP_DISCOUNT_COUPON_LIST, new byte[0]);
-    int clResult = (int) new PacketReader(couponListRaw).u32();
-    int[] afterCl = new int[1];
-    List<CashProductCodec.Element> clProducts = decodeProductArray(couponListRaw, 4, 7344, afterCl);
-    PacketReader tail = new PacketReader(couponListRaw);
-    tail.bytes(afterCl[0]);
-    long totalCount = tail.u32();
-    check(clResult == 0 && !clProducts.isEmpty() && totalCount >= clProducts.size(),
-        "0x4B54 returns Result=0, eligible products and accurate TotalCount");
+    int emptyClResult = (int) new PacketReader(emptyCouponListRaw).u32();
+    int[] afterEmptyCl = new int[1];
+    List<CashProductCodec.Element> emptyClProducts =
+        decodeProductArray(emptyCouponListRaw, 4, 7344, afterEmptyCl);
+    PacketReader emptyTail = new PacketReader(emptyCouponListRaw);
+    emptyTail.bytes(afterEmptyCl[0]);
+    long emptyTotalCount = emptyTail.u32();
+    check(emptyClResult == 0 && emptyClProducts.isEmpty() && emptyTotalCount == 0L,
+        "0x4B54 returns empty ProductList and TotalCount=0 when character holds no valid coupon");
 
     // 0xE700 RequestUseDiscountCoupon
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
@@ -1573,21 +1628,89 @@ public final class LoopG11CashShopClosureRegression {
     exec(db, "INSERT INTO p12_cashshop_coupon(coupon_id,character_id,target_oid_product,"
         + "discount_rate,expires_at,status) VALUES"
         + "(701,101,20001,20," + futureMs + ",'AVAILABLE'),"
-        + "(702,101,20001,20," + pastMs + ",'AVAILABLE')");
+        + "(702,101,20002,20," + pastMs + ",'AVAILABLE'),"
+        + "(703,102,20002,20," + futureMs + ",'AVAILABLE')");
+
+    // 0x4B54 with valid coupon 701 (for 20001) + expired 702 + other char 703 -> only 20001 returned
+    byte[] couponListRaw =
+        dispatchRawBody(db, alice, P12EconomyService.OP_CASHSHOP_DISCOUNT_COUPON_LIST, new byte[0]);
+    int clResult = (int) new PacketReader(couponListRaw).u32();
+    int[] afterCl = new int[1];
+    List<CashProductCodec.Element> clProducts = decodeProductArray(couponListRaw, 4, 7344, afterCl);
+    PacketReader tail = new PacketReader(couponListRaw);
+    tail.bytes(afterCl[0]);
+    long totalCount = tail.u32();
+    check(clResult == 0 && clProducts.size() == 1 && clProducts.get(0).oidProduct == 20001L
+            && totalCount == 1L,
+        "0x4B54 returns only visible products matching character held valid coupons");
+
+    long aliceCashBeforeCoupon = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+    long avatarStorageBefore = queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+        + " WHERE character_id=101 AND product_id='CN_Avatar_01' AND status='STORED'");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
-            new PacketWriter().u32(702).u32(20001).toByteArray()).get("Result")).intValue() == 1,
+            new PacketWriter().u32(702).u32(20002).toByteArray()).get("Result")).intValue() == 1,
         "0xE700 rejects expired coupon");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
             new PacketWriter().u32(701).u32(20002).toByteArray()).get("Result")).intValue() == 1,
         "0xE700 rejects mismatched product coupon");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == aliceCashBeforeCoupon,
+        "rejected 0xE700 leaves cash_point unchanged");
+
+    // Valid coupon 701: 20001 effective price 900, discount_rate=20 -> pays 720 and delivers to storage
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
             new PacketWriter().u32(701).u32(20001).toByteArray()).get("Result")).intValue() == 0,
         "0xE700 consumes valid held coupon");
     check("USED".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=701")),
         "0xE700 marks coupon USED in DB");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == aliceCashBeforeCoupon - 720L,
+        "0xE700 deducts exact discounted cash price (900 * 80% = 720)");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+            + " WHERE character_id=101 AND product_id='CN_Avatar_01' AND status='STORED'")
+            == avatarStorageBefore + 1L,
+        "0xE700 delivers target product into character_cash_storage");
     check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
             new PacketWriter().u32(701).u32(20001).toByteArray()).get("Result")).intValue() == 1,
         "0xE700 rejects replay of consumed coupon");
+
+    // After consuming 701, 0x4B54 returns empty list again
+    byte[] postUseRaw =
+        dispatchRawBody(db, alice, P12EconomyService.OP_CASHSHOP_DISCOUNT_COUPON_LIST, new byte[0]);
+    List<CashProductCodec.Element> postUseProducts = decodeProductArray(postUseRaw, 4, 7344, null);
+    check(postUseProducts.isEmpty(), "0x4B54 returns empty list after last valid coupon is consumed");
+
+    // 100% discount coupon enforces minimum 1 cash point floor (no zero-cost purchase)
+    exec(db, "INSERT INTO p12_cashshop_coupon(coupon_id,character_id,target_oid_product,"
+        + "discount_rate,expires_at,status) VALUES"
+        + "(704,101,20002,100," + futureMs + ",'AVAILABLE'),"
+        + "(705,101,20001,20," + futureMs + ",'AVAILABLE')");
+    long cashBeforeFloor = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+    long consumeStorageBefore = queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+        + " WHERE character_id=101 AND product_id='CN_Consumable_01' AND status='STORED'");
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+            new PacketWriter().u32(704).u32(20002).toByteArray()).get("Result")).intValue() == 0,
+        "0xE700 100% discount coupon succeeds with 1-cash floor");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFloor - 1L,
+        "0xE700 enforces minimum 1 cash point floor (no 0-cost purchase)");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+            + " WHERE character_id=101 AND product_id='CN_Consumable_01' AND status='STORED'")
+            == consumeStorageBefore + 1L,
+        "0xE700 delivers consumable product into character_cash_storage");
+
+    // Insufficient balance rolls back coupon use atomically
+    exec(db, "UPDATE account SET cash_point=100 WHERE id=1");
+    long avatarStorageBeforePoor = queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+        + " WHERE character_id=101 AND product_id='CN_Avatar_01' AND status='STORED'");
+    check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+            new PacketWriter().u32(705).u32(20001).toByteArray()).get("Result")).intValue() == 1,
+        "0xE700 rejects when cash_point is below discounted price");
+    check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=705")),
+        "0xE700 insufficient balance preserves coupon AVAILABLE status");
+    check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 100L,
+        "0xE700 insufficient balance leaves cash_point untouched");
+    check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+            + " WHERE character_id=101 AND product_id='CN_Avatar_01' AND status='STORED'")
+            == avatarStorageBeforePoor,
+        "0xE700 insufficient balance grants zero storage items");
 
     // 0x762E RequestDeleteExpiredEventProductList
     exec(db, "INSERT INTO character_cash_storage(id,character_id,item_row_id,product_id,status,tab,expire_at)"
@@ -1692,6 +1815,12 @@ public final class LoopG11CashShopClosureRegression {
       exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
           + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
           + " price_point INTEGER, cash_point_after INTEGER, result TEXT)");
+      exec(db, "CREATE TABLE character_cash_storage(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, item_id TEXT,"
+          + " product_id TEXT, status TEXT NOT NULL DEFAULT 'STORED',"
+          + " purchased_at TEXT DEFAULT CURRENT_TIMESTAMP, claimed_at TEXT,"
+          + " tab TEXT NOT NULL DEFAULT 'PURCHASE', slot_index INTEGER NOT NULL DEFAULT -1,"
+          + " stack_count INTEGER NOT NULL DEFAULT 1)");
       exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
           + " price_point INTEGER NOT NULL DEFAULT 0, discount_price INTEGER NOT NULL DEFAULT 0,"
           + " is_cash_usable INTEGER NOT NULL DEFAULT 1, is_gold_usable INTEGER NOT NULL DEFAULT 0,"
@@ -1789,9 +1918,31 @@ public final class LoopG11CashShopClosureRegression {
               new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray()).get("Result")).intValue() == 0
               && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 75962L,
           "direct 0x0040 official period package 121008446 debits 5800");
-      check("OK".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM, new byte[0]).get("Result"))
+      // 0xE0E9 must reject period package OID and fail-closed when direct_purchase_package has no items
+      check("PAYMENT_REQUIRED".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM,
+              new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray()).get("Result"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 75962L,
+          "0xE0E9 rejects period package OID 121008446 without deducting cash");
+      check("PAYMENT_REQUIRED".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM,
+              new PacketWriter().u32(121003953).toByteArray()).get("Result"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 75962L
+              && queryLong(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=201") == 0L,
+          "0xE0E9 fails closed without deducting cash when direct_purchase_package has no items");
+      exec(db, "INSERT INTO direct_purchase_package(parent_oid_product,ordinal,oid_product,"
+          + "product_id,product_name,grade,expire_product,item_count) VALUES"
+          + "(121003953,0,501,'CN_Custom_Sub_01','冒险家礼包子项1','RARE',0,1),"
+          + "(121003953,1,502,'CN_Custom_Sub_02','冒险家礼包子项2','RARE',0,5),"
+          + "(121003953,2,503,'CN_Custom_Sub_03','冒险家礼包子项3','EPIC',0,2)");
+      check("OK".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM,
+              new PacketWriter().u32(121003953).toByteArray()).get("Result"))
               && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 62162L,
-          "direct 0xE0E9 custom package debits discount 13800");
+          "direct 0xE0E9 custom package 121003953 debits discount 13800");
+      check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage"
+              + " WHERE character_id=201 AND product_id='custom_package:121003953' AND status='STORED'") == 3L,
+          "direct 0xE0E9 delivers all 3 direct_purchase_package items into character_cash_storage");
+      check(queryLong(db, "SELECT SUM(stack_count) FROM character_cash_storage"
+              + " WHERE character_id=201 AND product_id='custom_package:121003953'") == 8L,
+          "direct 0xE0E9 preserves exact item_count (1+5+2=8) in character_cash_storage");
       check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
               new PacketWriter().u32(104100301).toByteArray()).get("Result")).intValue() == 0,
           "0x0353 recognizes official direct oid 104100301");

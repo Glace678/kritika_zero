@@ -592,13 +592,56 @@ final class CashCatalogQueries {
     }
   }
 
+  private record HeldCouponTargets(boolean wildcard, Set<Long> oids) {}
+
+  private static HeldCouponTargets loadHeldCouponTargets(Connection connection, int characterId)
+      throws SQLException {
+    Set<Long> allowedOids = new HashSet<>();
+    boolean wildcard = false;
+    String couponSql =
+        "SELECT target_oid_product FROM p12_cashshop_coupon"
+            + " WHERE character_id = ? AND status = 'AVAILABLE'"
+            + " AND (expires_at <= 0 OR expires_at > ?)";
+    try (PreparedStatement stmt = connection.prepareStatement(couponSql)) {
+      stmt.setInt(1, characterId);
+      stmt.setLong(2, System.currentTimeMillis());
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          long targetOid = rows.getLong(1);
+          if (targetOid <= 0L) {
+            wildcard = true;
+          } else {
+            allowedOids.add(targetOid);
+          }
+        }
+      }
+    }
+    return new HeldCouponTargets(wildcard, allowedOids);
+  }
+
   static List<FeatureDb.Product> queryDiscountCouponProducts(
-      Connection connection, long accountId, int roleClass) throws SQLException {
-    if (!TradeModels.tableExists(connection, "cash_product")) {
+      Connection connection, long accountId, int roleClass, int characterId) throws SQLException {
+    if (characterId <= 0
+        || !TradeModels.tableExists(connection, "cash_product")
+        || !TradeModels.tableExists(connection, "p12_cashshop_coupon")) {
+      return List.of();
+    }
+    HeldCouponTargets targets = loadHeldCouponTargets(connection, characterId);
+    if (!targets.wildcard() && targets.oids().isEmpty()) {
       return List.of();
     }
     Set<String> cols = loadTableColumns(connection, "cash_product");
-    return List.copyOf(loadVisibleProducts(connection, cols, accountId, roleClass, 0));
+    List<FeatureDb.Product> visible = loadVisibleProducts(connection, cols, accountId, roleClass, 0);
+    if (targets.wildcard()) {
+      return List.copyOf(visible);
+    }
+    List<FeatureDb.Product> filtered = new ArrayList<>();
+    for (FeatureDb.Product product : visible) {
+      if (targets.oids().contains(product.oidProduct())) {
+        filtered.add(product);
+      }
+    }
+    return List.copyOf(filtered);
   }
 
   static ContainerPayload encodeProducts(List<FeatureDb.Product> products) {
