@@ -15,6 +15,8 @@ import org.jfzr.protocol.RoleListBuilder;
 
 public final class L020MentoringInfoChangeCodec {
   public static final int OP_S2C_CHANGE_FRIEND_INFO = 0x11B4; // 4532
+  public static final int OP_S2C_UPDATE_BEST_FRIEND_GIFT_COUNT = 0x18E8; // 6376
+  public static final int OP_S2C_BEST_FRIEND_LIST = 0x5538; // 21816
   public static final int OP_S2C_CHANGE_FRIEND_APPLY_INFO = 0x6F0E; // 28430
   public static final int OP_S2C_INIT_FRIEND = 0x9E66; // 40550
   public static final int OP_S2C_MENTORING_INFO_CHANGE = 0xEBEA; // 60394
@@ -34,6 +36,9 @@ public final class L020MentoringInfoChangeCodec {
     String normalized = value == null ? "" : value;
     if (normalized.length() > MAX_VALUE_CHARS) {
       throw new IllegalArgumentException("MentoringInfoChange Value exceeds limit: " + normalized.length());
+    }
+    if (normalized.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("MentoringInfoChange Value must not contain embedded NUL");
     }
     PacketWriter writer = new PacketWriter();
     writer.u32(type);
@@ -70,6 +75,9 @@ public final class L020MentoringInfoChangeCodec {
       throw new IllegalArgumentException("MentoringInfoChange wstring missing NUL terminator");
     }
     String value = new String(raw, 0, byteLength - 2, StandardCharsets.UTF_16LE);
+    if (value.indexOf('\0') >= 0) {
+      throw new IllegalArgumentException("MentoringInfoChange Value contains embedded NUL");
+    }
     return new MentoringInfoChangeFrame(type, value);
   }
 
@@ -82,7 +90,11 @@ public final class L020MentoringInfoChangeCodec {
       return number.intValue();
     }
     if (raw instanceof String text && !text.isBlank()) {
-      return Integer.parseInt(text.trim());
+      try {
+        return Integer.parseInt(text.trim());
+      } catch (NumberFormatException ex) {
+        throw new IllegalArgumentException("Invalid MentoringInfoChange Type: " + text, ex);
+      }
     }
     return 0;
   }

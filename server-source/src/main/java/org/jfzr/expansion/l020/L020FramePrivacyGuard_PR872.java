@@ -1,4 +1,4 @@
-/* 【模块职责】封装 L020 18 条社交/公会/待办/成就/图鉴敏感帧脱敏判定、受众主体 OID 零信任断言与只读审计指标。
+/* 【模块职责】封装 L020 19 条社交/师徒/公会/待办/成就/图鉴敏感帧脱敏判定、受众主体 OID 零信任断言与只读审计指标。
  * 【上游入口与下游输出】诊断日志调用 isSensitive/preview 脱敏；推帧链路经 bindSession/assertAudience/guardedSend 拦截错投后下发。
  * 【线程模型与不变量】线程安全（ConcurrentHashMap + AtomicLong）；严格 fail-closed，任何缺失 OID、失活或纪元不匹配均拒绝下发。
  * 【安全修改指南（供人类与轻量 AI 阅读）】增删敏感 opcode 或断言顺序后运行 L020FramePrivacyGuardTest 并核对 docs/expansion_wiring/L020_wiring.md。
@@ -21,12 +21,13 @@ import org.jfzr.session.Session;
 public final class L020FramePrivacyGuard_PR872 {
   public static final String REDACTED_TOKEN = "[redacted]";
 
-  // 好友/挚友社交推帧（6 条）
+  // 好友/挚友/师徒社交推帧（7 条）
   public static final int OP_CHANGE_FRIEND_INFO = 4532;
   public static final int OP_UPDATE_BEST_FRIEND_GIFT_COUNT = 6376;
   public static final int OP_BEST_FRIEND_LIST = 21816;
   public static final int OP_CHANGE_FRIEND_APPLY_INFO = 28430;
   public static final int OP_INIT_FRIEND = 40550;
+  public static final int OP_MENTORING_INFO_CHANGE = 60394;
   public static final int OP_UPDATE_BEST_FRIEND_ONLINE = 65135;
 
   // 公会推帧与机密公告（5 条）
@@ -106,6 +107,7 @@ public final class L020FramePrivacyGuard_PR872 {
     opcodes.add(OP_BEST_FRIEND_LIST);
     opcodes.add(OP_CHANGE_FRIEND_APPLY_INFO);
     opcodes.add(OP_INIT_FRIEND);
+    opcodes.add(OP_MENTORING_INFO_CHANGE);
     opcodes.add(OP_UPDATE_BEST_FRIEND_ONLINE);
     opcodes.add(OP_MEMBER_INFO_CHANGED);
     opcodes.add(OP_MY_GUILD_INFO_CHANGED);

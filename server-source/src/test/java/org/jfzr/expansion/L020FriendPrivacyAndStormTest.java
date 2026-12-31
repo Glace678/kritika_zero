@@ -6,6 +6,7 @@
 
 package org.jfzr.expansion;
 
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,17 +18,23 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l020.L020BroadcastDebouncer;
+import org.jfzr.expansion.l020.L020BroadcastDebouncer.DebounceKey;
+import org.jfzr.expansion.l020.L020FramePrivacyGuard_PR872;
 import org.jfzr.expansion.l020.L020FriendMentorPushModule;
 import org.jfzr.expansion.l020.L020MentoringInfoChangeCodec;
 import org.jfzr.expansion.l020.L020ZeroTrustSocialPolicy;
 import org.jfzr.expansion.l020.L020ZeroTrustSocialPolicy.AuditSnapshot;
+import org.jfzr.expansion.l020.L020ZeroTrustSocialPolicy.Decision;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -169,15 +176,21 @@ public final class L020FriendPrivacyAndStormTest {
     check(hasFrame(303, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_APPLY_INFO),
         "0x6F0E ChangeFriendApplyInfo must be delivered");
 
-    // 3. 0xEBEA MentoringInfoChange 推送与解码闭环
+    // 3. 0xEBEA MentoringInfoChange 推送与解码闭环（带发起方身份）
     sent.clear();
-    boolean pushed = module.pushMentoringInfoChange(303, 7, "师徒点数+50");
-    check(pushed, "0xEBEA push should return true for online target");
+    boolean pushed = module.pushMentoringInfoChange(301, 303, 7, "师徒点数+50");
+    check(pushed, "0xEBEA push should return true for online non-blocked target");
     SentFrame ebea = findFrame(303, L020MentoringInfoChangeCodec.OP_S2C_MENTORING_INFO_CHANGE);
     check(ebea != null, "target must receive 0xEBEA frame");
     var decoded = L020MentoringInfoChangeCodec.decodePayload(ebea.payload());
     check(decoded.type() == 7 && "师徒点数+50".equals(decoded.value()),
         "0xEBEA decoded payload mismatch: " + decoded);
+
+    // 4. 正常挚友礼物同步 0x18E8 放行
+    sent.clear();
+    FriendPushBridge.pushBestFriendGiftCount(ACCT_FRIEND, "FriendAcct", "VictimAcct", 3);
+    check(hasAccountFrame(ACCT_FRIEND, L020MentoringInfoChangeCodec.OP_S2C_UPDATE_BEST_FRIEND_GIFT_COUNT),
+        "mutual best friend must receive 0x18E8 UpdateBestFriendGiftCount");
   }
 
   private void testEbeaByteAlignment() {
@@ -386,6 +399,309 @@ public final class L020FriendPrivacyAndStormTest {
     int leakedAfterBlock = module.flushDue();
     check(leakedAfterBlock == 0 && countFramesForChar(303) == 0,
         "blocking during cooldown must suppress trailing flush with 0 leak");
+
+    // 清理黑名单表以便后续测试
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_social_block");
+    }
+  }
+
+  private void testFailClosedAndAllOpcodeRedTeam() throws Exception {
+    clock.advance(Duration.ofSeconds(15));
+    // 准备软删角色与封禁账号角色
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_social_block");
+      st.execute("INSERT OR REPLACE INTO account(id,login,banned) VALUES(7099,'BannedAcct',1)");
+      st.execute(
+          "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level,delete_at) VALUES"
+              + "(398,7001,2,'DeletedChar',10,10,12345),"
+              + "(399,7099,0,'BannedChar',10,10,NULL)");
+    }
+
+    L020ZeroTrustSocialPolicy directPolicy = new L020ZeroTrustSocialPolicy(db);
+    check(directPolicy.authorizeNotBlockedByCharId(0L, 303L) == Decision.BLOCKED_INVALID_IDENTITY,
+        "actorId=0 must fail closed");
+    check(directPolicy.authorizeNotBlockedByCharId(-1L, 303L) == Decision.BLOCKED_INVALID_IDENTITY,
+        "actorId=-1 must fail closed");
+    check(directPolicy.authorizeNotBlockedByCharId((long) Integer.MAX_VALUE + 1L, 303L)
+            == Decision.BLOCKED_INVALID_IDENTITY,
+        "actorId>Integer.MAX_VALUE must fail closed");
+    check(directPolicy.authorizeNotBlockedByCharId(398L, 303L) == Decision.BLOCKED_INVALID_IDENTITY,
+        "soft-deleted character must fail closed");
+    check(directPolicy.authorizeNotBlockedByCharId(399L, 303L) == Decision.BLOCKED_INVALID_IDENTITY,
+        "banned account character must fail closed");
+    check(directPolicy.auditSnapshot().blockedByInvalidIdentity() == 5L,
+        "direct policy blockedByInvalidIdentity must equal 5");
+    check(directPolicy.isCharacterInvisible(0) && directPolicy.isCharacterInvisible(-1)
+            && directPolicy.isCharacterInvisible(398) && directPolicy.isCharacterInvisible(399),
+        "invalid/deleted/banned characters must be treated as invisible (fail-closed)");
+
+    // 拉黑 7001 <-> 7003
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT OR REPLACE INTO p12_social_block(blocker_account_id,blocked_account_id,created_at) "
+              + "VALUES(7001,7003,10000)");
+    }
+    long beforeInvalid = module.auditSnapshot().blockedByInvalidIdentity();
+    long beforeBlacklist = module.auditSnapshot().blockedByBlacklist();
+    sent.clear();
+
+    // 1. 未登记 Opcode（角色级与账号级）一律 Fail-Closed
+    P12SocialService.socialPacketPusher().pushToCharacter(303, 0x1234, new byte[] {1, 2, 3});
+    P12SocialService.socialPacketPusher().pushToAccount(ACCT_FRIEND, 0x5678, new byte[] {4, 5, 6});
+
+    // 2. 0x5538 BestFriendList 含黑名单目标被拦截
+    Map<String, Object> blockedBestList = new LinkedHashMap<>();
+    blockedBestList.put("Result", 0);
+    blockedBestList.put("OidAccount", ACCT_ATTACKER);
+    blockedBestList.put("AccountId", "AttackerAcct");
+    blockedBestList.put("AcceptType", 1);
+    blockedBestList.put("GiftCount", 0);
+    blockedBestList.put("Memo", "");
+    blockedBestList.put("IsOnLine", true);
+    byte[] blockedBestListPayload = P12BinaryWireCodec.encodeS2c(
+        L020MentoringInfoChangeCodec.OP_S2C_BEST_FRIEND_LIST, blockedBestList).body();
+    P12SocialService.socialPacketPusher().pushToCharacter(
+        301, L020MentoringInfoChangeCodec.OP_S2C_BEST_FRIEND_LIST, blockedBestListPayload);
+
+    // 3. 0x18E8 UpdateBestFriendGiftCount 黑名单双方被拦截
+    FriendPushBridge.pushBestFriendGiftCount(ACCT_ATTACKER, "AttackerAcct", "VictimAcct", 1);
+
+    // 4. 0x6F0E 空 Value1 强制拒绝
+    FriendPushBridge.pushChangeFriendApplyInfo(303, 101L, 1, "");
+    FriendPushBridge.pushChangeFriendApplyInfo(303, 102L, 1, "   ");
+
+    // 5. handleMentorPush 传入空 Map.of()（模拟 P12FriendMentorService.java:617）Fail-Closed 拒绝
+    module.handleMentorPush(303L, 57063, Map.of());
+
+    // 6. 旧 3 参 pushMentoringInfoChange 无发起方 Fail-Closed 拒绝
+    @SuppressWarnings("deprecation")
+    boolean deprecatedPushed = module.pushMentoringInfoChange(303L, 1, "no-actor");
+    check(!deprecatedPushed, "deprecated 3-arg pushMentoringInfoChange must fail closed");
+
+    // 7. 带发起方的 0xEBEA 对黑名单双方拒绝
+    boolean blockedEbea = module.pushMentoringInfoChange(301L, 304L, 2, "secret");
+    check(!blockedEbea, "0xEBEA between blacklisted characters must be blocked");
+
+    check(sent.isEmpty(), "red-team fail-closed cases must emit 0 frames, got " + sent.size());
+    check(module.auditSnapshot().blockedByInvalidIdentity() >= beforeInvalid + 6L,
+        "blockedByInvalidIdentity must increment for all invalid/unregistered/empty-actor pushes");
+    check(module.auditSnapshot().blockedByBlacklist() >= beforeBlacklist + 3L,
+        "blockedByBlacklist must increment for 0x5538, 0x18E8, and 0xEBEA blacklist blocks");
+
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_social_block");
+    }
+  }
+
+  private void testFriendDeletePushRecoveryAndBlacklistIsolation() throws Exception {
+    clock.advance(Duration.ofSeconds(15));
+    // 场景 A：模拟 FriendRequests.cleanupPlayerRelation 先删除双方 p12_friend_relation 行，再发 0x11B4 Delete
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_social_block");
+      st.execute(
+          "DELETE FROM p12_friend_relation WHERE "
+              + "(character_id=301 AND target_name='FriendMain' AND relation_type='FRIEND') OR "
+              + "(character_id=303 AND target_name='VictimMain' AND relation_type='FRIEND')");
+    }
+    sent.clear();
+    FriendPushBridge.pushChangeFriendInfo(303, "VictimMain", "Delete", "", false, 0L);
+    check(countFramesByOpcode(303, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO) == 1,
+        "post-commit 0x11B4 Delete must be delivered to non-blocked former friend");
+    SentFrame deleteFrame = findFrame(303, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO);
+    Map<String, Object> decodedDelete = P12BinaryWireCodec.decodeS2c(
+        L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_INFO, deleteFrame.payload());
+    check("Delete".equals(decodedDelete.get("ChangeType")),
+        "delivered 0x11B4 must carry ChangeType=Delete");
+
+    // 场景 B：已互拉黑双方发送 0x11B4 Delete 仍必须严格拦截
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT OR REPLACE INTO p12_social_block(blocker_account_id,blocked_account_id,created_at) "
+              + "VALUES(7001,7002,11000)");
+    }
+    long beforeBlacklist = module.auditSnapshot().blockedByBlacklist();
+    sent.clear();
+    FriendPushBridge.pushChangeFriendInfo(303, "VictimMain", "Delete", "", false, 0L);
+    check(countFramesForChar(303) == 0, "0x11B4 Delete between blacklisted accounts must emit 0 frames");
+    check(module.auditSnapshot().blockedByBlacklist() == beforeBlacklist + 1L,
+        "blockedByBlacklist must increment for blacklisted 0x11B4 Delete");
+
+    // 恢复测试基线状态
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("DELETE FROM p12_social_block");
+      st.execute(
+          "INSERT OR REPLACE INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) VALUES"
+              + "(301,'FriendMain','FRIEND','',1000),"
+              + "(303,'VictimMain','FRIEND','',1000)");
+    }
+  }
+
+  private void testBoundedDebouncerSignatureOrderAndApplyStorm() {
+    // 1. 有界容量测试：maxSlots=16 下提交 64 个不同 DebounceKey
+    MutableClock localClock = new MutableClock(2_000_000_000_000L);
+    L020BroadcastDebouncer bounded =
+        new L020BroadcastDebouncer(localClock, Duration.ofSeconds(10), 16, () -> {});
+    for (int i = 0; i < 64; i++) {
+      DebounceKey key = new DebounceKey("actor:" + i, "char", 1000L + i, "OnLine");
+      bounded.submit(key, "online=true", () -> true, () -> {});
+      check(bounded.slotCount() <= 16, "debouncer slotCount must never exceed maxSlots=16");
+      localClock.advance(Duration.ofMillis(10));
+    }
+    check(bounded.evictedCount() >= 48L, "at least 48 slots should have been evicted");
+
+    // 2. recheckAllowed 失败不污染 lastEmittedSignature
+    AtomicBoolean allowed = new AtomicBoolean(true);
+    AtomicInteger emitted = new AtomicInteger();
+    DebounceKey stealthKey = new DebounceKey("actor:stealth", "char", 303L, "OnLine");
+    check(bounded.submit(stealthKey, "state-A", allowed::get, emitted::incrementAndGet),
+        "initial state-A should emit immediately");
+    localClock.advance(Duration.ofSeconds(1));
+    check(!bounded.submit(stealthKey, "state-B", allowed::get, emitted::incrementAndGet),
+        "state-B inside cooldown should be suppressed");
+    allowed.set(false);
+    localClock.advance(Duration.ofSeconds(10));
+    check(bounded.flushDue() == 0, "flushDue while invisible must emit 0");
+    check(emitted.get() == 1, "emitted count must remain 1 after rejected flush");
+
+    allowed.set(true);
+    localClock.advance(Duration.ofSeconds(1));
+    check(bounded.submit(stealthKey, "state-B", allowed::get, emitted::incrementAndGet),
+        "re-submitting state-B after stealth cleared must emit immediately");
+    check(emitted.get() == 2, "emitted count must become 2 after stealth cleared");
+
+    // 3. 0x6F0E 申请/取消风暴短窗口限流
+    clock.advance(Duration.ofSeconds(15));
+    long beforeSuppressed = module.auditSnapshot().suppressedByDebounce();
+    sent.clear();
+    for (int i = 0; i < 10; i++) {
+      int applyType = (i % 2 == 0) ? 1 : 2;
+      FriendPushBridge.pushChangeFriendApplyInfo(303, 500L + i, applyType, "VictimMain");
+      clock.advance(Duration.ofMillis(100));
+    }
+    int applyImmediate = countFramesByOpcode(
+        303, L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_APPLY_INFO);
+    check(applyImmediate == 1,
+        "10 rapid 0x6F0E apply/cancel pushes must emit only 1 immediately, got " + applyImmediate);
+    check(module.auditSnapshot().suppressedByDebounce() >= beforeSuppressed + 9L,
+        "9 suppressed 0x6F0E storm pushes must be audited");
+    clock.advance(Duration.ofSeconds(4));
+    int applyFlushed = module.flushDue();
+    check(applyFlushed == 1, "trailing coalesced 0x6F0E should flush once after 3s cooldown, got " + applyFlushed);
+  }
+
+  private void testEbeaEmbeddedNulMalformedTypeAndSessionPrivacyGate() {
+    // 1. 0xEBEA 内嵌 NUL 编解码拦截
+    boolean encodeThrew = false;
+    try {
+      L020MentoringInfoChangeCodec.encodePayload(1, "hello\0world");
+    } catch (IllegalArgumentException expected) {
+      encodeThrew = true;
+    }
+    check(encodeThrew, "encodePayload must reject embedded NUL");
+
+    boolean decodeThrew = false;
+    try {
+      byte[] badPayload = new PacketWriter()
+          .u32(1)
+          .u16(4)
+          .bytes("a\0b\0".getBytes(StandardCharsets.UTF_16LE))
+          .toByteArray();
+      L020MentoringInfoChangeCodec.decodePayload(badPayload);
+    } catch (IllegalArgumentException expected) {
+      decodeThrew = true;
+    }
+    check(decodeThrew, "decodePayload must reject embedded NUL");
+
+    // 2. extractType 非数字字符串 "abc" 不导致未捕获异常崩溃
+    boolean malformedTypeThrew = false;
+    try {
+      L020MentoringInfoChangeCodec.encodePayload(Map.of("Type", "abc", "Value", "x"));
+    } catch (IllegalArgumentException expected) {
+      malformedTypeThrew = true;
+    }
+    check(malformedTypeThrew, "encodePayload(Map) must throw IllegalArgumentException for Type='abc'");
+
+    sent.clear();
+    module.handleMentorPush(
+        303L,
+        L020MentoringInfoChangeCodec.OP_S2C_MENTORING_INFO_CHANGE,
+        Map.of("OidPlayer", 301L, "Type", "abc", "Value", "x"));
+    check(sent.isEmpty(), "malformed Type='abc' in handleMentorPush must drop safely without crash");
+
+    // 3. L020FramePrivacyGuard_PR872 覆盖 0xEBEA
+    check(L020FramePrivacyGuard_PR872.isSensitive(
+            L020MentoringInfoChangeCodec.OP_S2C_MENTORING_INFO_CHANGE),
+        "L020FramePrivacyGuard_PR872 must mark 0xEBEA as sensitive");
+
+    // 4. 会话资格与隐私门禁校验：stage==null、channel 失活、revoked、accountId/characterId 失配均 0 帧
+    clock.advance(Duration.ofSeconds(15));
+    Session originalFriend = friendMain;
+    sessions.remove(originalFriend);
+
+    EmbeddedChannel nullStageCh = new EmbeddedChannel();
+    EmbeddedChannel closedCh = new EmbeddedChannel();
+    EmbeddedChannel revokedCh = new EmbeddedChannel();
+    EmbeddedChannel mismatchAcctCh = new EmbeddedChannel();
+    EmbeddedChannel switchedCharCh = new EmbeddedChannel();
+    try {
+      Session nullStageSession = new Session("s-null-stage", nullStageCh, null);
+      nullStageSession.characterId(303);
+      nullStageSession.accountId(ACCT_FRIEND);
+      sessions.add(nullStageSession);
+      sent.clear();
+      check(!module.pushMentoringInfoChange(301L, 303L, 1, "test"),
+          "stage==null session must be rejected");
+      sessions.remove(nullStageSession);
+
+      Session closedSession = new Session("s-closed-ch", closedCh, Stage.GAME);
+      closedSession.characterId(303);
+      closedSession.accountId(ACCT_FRIEND);
+      closedCh.close().syncUninterruptibly();
+      sessions.add(closedSession);
+      check(!module.pushMentoringInfoChange(301L, 303L, 1, "test"),
+          "inactive channel session must be rejected");
+      sessions.remove(closedSession);
+
+      Session revokedSession = new Session("s-revoked", revokedCh, Stage.GAME);
+      revokedSession.characterId(303);
+      revokedSession.accountId(ACCT_FRIEND);
+      revokedSession.revoke();
+      sessions.add(revokedSession);
+      check(!module.pushMentoringInfoChange(301L, 303L, 1, "test"),
+          "revoked session must be rejected");
+      sessions.remove(revokedSession);
+
+      Session mismatchAcctSession = new Session("s-mismatch-acct", mismatchAcctCh, Stage.GAME);
+      mismatchAcctSession.characterId(303);
+      mismatchAcctSession.accountId(ACCT_ATTACKER);
+      sessions.add(mismatchAcctSession);
+      check(!module.pushMentoringInfoChange(301L, 303L, 1, "test"),
+          "account-mismatched session must be rejected");
+      sessions.remove(mismatchAcctSession);
+
+      // 绑定为 VictimMain(301)，随后原地切角为 VictimAlt(302) 但未重新绑定 -> 隐私门禁拦截
+      Session switchedSession = new Session("s-char-switch", switchedCharCh, Stage.GAME);
+      switchedSession.characterId(301);
+      switchedSession.accountId(ACCT_VICTIM);
+      check(module.bindSession(switchedSession).isPresent(), "initial bind should succeed");
+      switchedSession.characterId(302);
+      sessions.remove(victimAlt);
+      sessions.add(switchedSession);
+      check(!module.pushMentoringInfoChange(303L, 302L, 1, "stale-char"),
+          "unrebound character-switched session must be rejected by privacy guard");
+      sessions.remove(switchedSession);
+      sessions.add(victimAlt);
+
+      check(sent.isEmpty(), "ineligible/mismatched sessions must receive 0 frames");
+    } finally {
+      sessions.add(originalFriend);
+      nullStageCh.finishAndReleaseAll();
+      closedCh.finishAndReleaseAll();
+      revokedCh.finishAndReleaseAll();
+      mismatchAcctCh.finishAndReleaseAll();
+      switchedCharCh.finishAndReleaseAll();
+    }
   }
 
   private static byte[] encodeInitFriend(
@@ -487,6 +803,10 @@ public final class L020FriendPrivacyAndStormTest {
       test.testUnilateralDeleteZeroLeak();
       test.testStealthModeZeroLeak();
       test.testRelogStormDebouncingAndCooldownBlockRecheck();
+      test.testFailClosedAndAllOpcodeRedTeam();
+      test.testFriendDeletePushRecoveryAndBlacklistIsolation();
+      test.testBoundedDebouncerSignatureOrderAndApplyStorm();
+      test.testEbeaEmbeddedNulMalformedTypeAndSessionPrivacyGate();
       AuditSnapshot audit = test.module.auditSnapshot();
       System.out.println(
           "PASS L020FriendPrivacyAndStormTest checks=" + test.checks.get() + " audit=" + audit);

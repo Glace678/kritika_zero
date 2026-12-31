@@ -16,12 +16,13 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class L020FramePrivacyGuardTest {
-  private static final int[] EXPECTED_18_OPCODES = {
+  private static final int[] EXPECTED_19_OPCODES = {
     L020FramePrivacyGuard_PR872.OP_CHANGE_FRIEND_INFO,
     L020FramePrivacyGuard_PR872.OP_UPDATE_BEST_FRIEND_GIFT_COUNT,
     L020FramePrivacyGuard_PR872.OP_BEST_FRIEND_LIST,
     L020FramePrivacyGuard_PR872.OP_CHANGE_FRIEND_APPLY_INFO,
     L020FramePrivacyGuard_PR872.OP_INIT_FRIEND,
+    L020FramePrivacyGuard_PR872.OP_MENTORING_INFO_CHANGE,
     L020FramePrivacyGuard_PR872.OP_UPDATE_BEST_FRIEND_ONLINE,
     L020FramePrivacyGuard_PR872.OP_MEMBER_INFO_CHANGED,
     L020FramePrivacyGuard_PR872.OP_MY_GUILD_INFO_CHANGED,
@@ -38,19 +39,19 @@ public final class L020FramePrivacyGuardTest {
   };
 
   public static void main(String[] args) {
-    testAll18SensitiveOpcodesRedacted();
+    testAll19SensitiveOpcodesRedacted();
     testNormalSameSubjectAllowed();
     testCrossCharacterBlocked();
     testCrossAccountBlocked();
     testDisconnectRevokeAndStaleEpochBlocked();
     testMissingOrZeroAudienceFailClosed();
-    System.out.println("L020FramePrivacyGuardTest: ALL PASSED");
+    System.out.println("PASS L020FramePrivacyGuardTest: ALL PASSED");
   }
 
-  private static void testAll18SensitiveOpcodesRedacted() {
+  private static void testAll19SensitiveOpcodesRedacted() {
     Set<Integer> sensitive = L020FramePrivacyGuard_PR872.sensitiveOpcodes();
-    require(sensitive.size() == 18, "Expected exactly 18 L020 sensitive opcodes, got " + sensitive.size());
-    require(EXPECTED_18_OPCODES.length == 18, "Expected 18 test opcodes");
+    require(sensitive.size() == 19, "Expected exactly 19 L020 sensitive opcodes, got " + sensitive.size());
+    require(EXPECTED_19_OPCODES.length == 19, "Expected 19 test opcodes");
 
     String previousDiag = System.getProperty("jfzr.diagnostics.frames");
     try {
@@ -59,7 +60,7 @@ public final class L020FramePrivacyGuardTest {
       byte[] secretPayload = "account=alice;guild_notice=TOP_SECRET".getBytes(StandardCharsets.UTF_8);
       long beforeGlobal = L020FramePrivacyGuard_PR872.globalRedactionHits();
 
-      for (int op : EXPECTED_18_OPCODES) {
+      for (int op : EXPECTED_19_OPCODES) {
         require(!FramePrivacy.sensitive(op), "Baseline FramePrivacy should not contain L020 op " + op);
         require(L020FramePrivacyGuard_PR872.isSensitive(op), "L020 guard must mark op sensitive: " + op);
         String staticPreview = L020FramePrivacyGuard_PR872.preview(op, secretPayload);
@@ -69,9 +70,9 @@ public final class L020FramePrivacyGuardTest {
       }
 
       require(
-          L020FramePrivacyGuard_PR872.globalRedactionHits() == beforeGlobal + 36L,
+          L020FramePrivacyGuard_PR872.globalRedactionHits() == beforeGlobal + 38L,
           "Global redaction counter mismatch");
-      require(guard.metrics().redactionHits() == 18L, "Instance redaction counter mismatch");
+      require(guard.metrics().redactionHits() == 19L, "Instance redaction counter mismatch");
 
       // Non-sensitive opcode delegates to FramePrivacy.preview
       int nonSensitiveOp = 0x1234;
