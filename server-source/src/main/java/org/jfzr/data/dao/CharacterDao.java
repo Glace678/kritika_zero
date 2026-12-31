@@ -48,23 +48,12 @@ public final class CharacterDao {
   }
 
   public List<CharacterDao.Character> listByLogin(String listByLoginKey) {
-    ArrayList entries = new ArrayList();
-
-    try {
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement currentStatement =
-              currentConnection.prepareStatement(
-                  "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = LOWER(?) ORDER BY ch.slot_index"); ) {
-        currentStatement.setString(1, normalizeLogin(listByLoginKey));
-
-        try (ResultSet currentRows = currentStatement.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(read(currentRows));
-          }
-        }
-      }
-
-      return entries;
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement currentStatement =
+            currentConnection.prepareStatement(
+                "SELECT ch.id, ch.account_id, ch.slot_index, ch.name, ch.class_id, ch.level, ch.exp, ch.gold, ch.dia, ch.part_head, ch.part_upper, ch.part_lower, ch.part_hand, ch.part_foot, ch.part_face, ch.part_eye, ch.color_head, ch.color_upper, ch.color_lower, ch.color_hand, ch.color_foot, ch.color_face, ch.color_eye FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = LOWER(?) ORDER BY ch.slot_index")) {
+      currentStatement.setString(1, normalizeLogin(listByLoginKey));
+      return readCharacters(currentStatement);
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u6309\u767b\u5f55\u540d\u67e5\u89d2\u8272\u5931\u8d25: " + listByLoginKey,
@@ -80,27 +69,27 @@ public final class CharacterDao {
   }
 
   public List<CharacterDao.Character> listByAccount(long listByAccountId) {
-    ArrayList entries = new ArrayList();
-
-    try {
-      try (Connection currentConnection = this.db.open();
-          PreparedStatement findGameCharacter =
-              currentConnection.prepareStatement(
-                  "SELECT id, account_id, slot_index, name, class_id, level, exp, gold, dia, part_head, part_upper, part_lower, part_hand, part_foot, part_face, part_eye, color_head, color_upper, color_lower, color_hand, color_foot, color_face, color_eye FROM game_character WHERE account_id = ? ORDER BY slot_index"); ) {
-        findGameCharacter.setLong(1, listByAccountId);
-
-        try (ResultSet currentRows = findGameCharacter.executeQuery()) {
-          while (currentRows.next()) {
-            entries.add(read(currentRows));
-          }
-        }
-      }
-
-      return entries;
+    try (Connection currentConnection = this.db.open();
+        PreparedStatement findGameCharacter =
+            currentConnection.prepareStatement(
+                "SELECT id, account_id, slot_index, name, class_id, level, exp, gold, dia, part_head, part_upper, part_lower, part_hand, part_foot, part_face, part_eye, color_head, color_upper, color_lower, color_hand, color_foot, color_face, color_eye FROM game_character WHERE account_id = ? ORDER BY slot_index")) {
+      findGameCharacter.setLong(1, listByAccountId);
+      return readCharacters(findGameCharacter);
     } catch (Exception currentFailure) {
       throw new IllegalStateException(
           "\u67e5\u8be2\u89d2\u8272\u5931\u8d25: " + listByAccountId, currentFailure);
     }
+  }
+
+  private static List<CharacterDao.Character> readCharacters(PreparedStatement statement)
+      throws java.sql.SQLException {
+    List<CharacterDao.Character> characters = new ArrayList<>();
+    try (ResultSet rows = statement.executeQuery()) {
+      while (rows.next()) {
+        characters.add(read(rows));
+      }
+    }
+    return characters;
   }
 
   private static CharacterDao.Character read(ResultSet inputRows) throws java.sql.SQLException {

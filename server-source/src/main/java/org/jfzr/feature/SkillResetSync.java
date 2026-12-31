@@ -253,10 +253,6 @@ final class SkillResetSync {
   private static SpendingHistory readSpendingHistory(Connection connection, long characterId)
       throws Exception {
     int before = CharacterProgressionDao.state(connection, characterId).skillPoints();
-    int refund = 0;
-    long high = 0;
-    var levels = new LinkedHashMap<String, Integer>();
-    var previous = new HashMap<String, Integer>();
     String select = """
         SELECT id,skill_id,old_level,new_level,sp_cost FROM character_skill_spending WHERE character_id=?
         AND id>coalesce((SELECT last_id FROM character_skill_reset_mark WHERE character_id=?),0) ORDER BY id
@@ -265,20 +261,28 @@ final class SkillResetSync {
       query.setLong(1, characterId);
       query.setLong(2, characterId);
       try (var rows = query.executeQuery()) {
-        while (rows.next()) {
-          high = rows.getLong(1);
-          String skill = rows.getString(2);
-          int old = rows.getInt(3);
-          int next = rows.getInt(4);
-          int cost = rows.getInt(5);
-          if (old < 0 || next <= old || cost < 0 || previous.getOrDefault(skill, old) != old) {
-            throw new IllegalArgumentException("Ambiguous spending history");
-          }
-          levels.putIfAbsent(skill, old);
-          previous.put(skill, next);
-          refund = Math.addExact(refund, cost);
-        }
+        return spendingHistory(before, rows);
       }
+    }
+  }
+
+  private static SpendingHistory spendingHistory(int before, ResultSet rows) throws SQLException {
+    int refund = 0;
+    long high = 0;
+    var levels = new LinkedHashMap<String, Integer>();
+    var previous = new HashMap<String, Integer>();
+    while (rows.next()) {
+      high = rows.getLong(1);
+      String skill = rows.getString(2);
+      int old = rows.getInt(3);
+      int next = rows.getInt(4);
+      int cost = rows.getInt(5);
+      if (old < 0 || next <= old || cost < 0 || previous.getOrDefault(skill, old) != old) {
+        throw new IllegalArgumentException("Ambiguous spending history");
+      }
+      levels.putIfAbsent(skill, old);
+      previous.put(skill, next);
+      refund = Math.addExact(refund, cost);
     }
     return new SpendingHistory(before, refund, high, levels, previous);
   }
@@ -362,23 +366,27 @@ final class SkillResetSync {
       for (var skill : history.levels().entrySet()) {
         String name = skill.getKey();
         Integer slot = paidSlot(connection, characterId, read, name, history.previous().get(name));
-        int base = skill.getValue();
-        int changed;
-        if (base > 0) {
-          save.setInt(1, base);
-          save.setString(3, name);
-          changed = save.executeUpdate();
-        } else {
-          delete.setString(2, name);
-          changed = delete.executeUpdate();
-          if (slot != null) {
-            cleared.add(slot);
-          }
-        }
-        if (changed != 1) {
-          throw new SQLException("Skill changed during reset");
-        }
+        restorePaidLevel(save, delete, name, skill.getValue(), slot, cleared);
       }
+    }
+  }
+
+  private static void restorePaidLevel(PreparedStatement save, PreparedStatement delete,
+      String skill, int base, Integer slot, Set<Integer> cleared) throws SQLException {
+    int changed;
+    if (base > 0) {
+      save.setInt(1, base);
+      save.setString(3, skill);
+      changed = save.executeUpdate();
+    } else {
+      delete.setString(2, skill);
+      changed = delete.executeUpdate();
+    }
+    if (changed != 1) {
+      throw new SQLException("Skill changed during reset");
+    }
+    if (base <= 0 && slot != null) {
+      cleared.add(slot);
     }
   }
 
@@ -389,11 +397,16 @@ final class SkillResetSync {
     try (var query = connection.prepareStatement(select)) {
       query.setLong(1, characterId);
       for (var skill : levels.entrySet()) {
-        query.setString(2, skill.getKey());
-        try (var rows = query.executeQuery()) {
-          skill.setValue(rows.next() ? rows.getInt(1) : 0);
-        }
+        skill.setValue(readSynchronizedLevel(query, skill.getKey()));
       }
+    }
+  }
+
+  private static int readSynchronizedLevel(PreparedStatement query, String skill)
+      throws SQLException {
+    query.setString(2, skill);
+    try (var rows = query.executeQuery()) {
+      return rows.next() ? rows.getInt(1) : 0;
     }
   }
 

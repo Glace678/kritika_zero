@@ -65,6 +65,10 @@ public final class DailyTimer {
     return delayToNextCut(Instant.now());
   }
 
+  static long delayToNextCut(java.time.ZonedDateTime now) {
+    return delayToNextCut(now.toInstant());
+  }
+
   static long delayToNextCut(Instant now) {
     long nextCut = DailyGrants.nextDayStartEpochSecond(DailyGrants.businessDay(now));
     return Math.max(1L, nextCut - now.getEpochSecond());

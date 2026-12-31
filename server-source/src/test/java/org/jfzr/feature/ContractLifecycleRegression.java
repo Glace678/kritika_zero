@@ -30,7 +30,11 @@ public final class ContractLifecycleRegression {
   public static void main(String[] args) throws Exception {
     var file = Files.createTempFile("phase22-contract-lifecycle-", ".db");
     try (var db = new Database(file.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
-      run(db);
+      if (args.length == 1) {
+        submissionFault(db, args[0]);
+      } else {
+        run(db);
+      }
     } finally {
       Files.delete(file);
     }
@@ -203,6 +207,11 @@ public final class ContractLifecycleRegression {
     }
   }
 
+  private static void ensureFixtureCharacterTable(java.sql.Statement st) throws java.sql.SQLException {
+    st.execute("CREATE TABLE IF NOT EXISTS game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+        + " delete_at TEXT, name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, updated_at TEXT)");
+  }
+
   private static void verifyNobleMembershipRevokeSyncsAccountVip(Database db) throws Exception {
     DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     long nowSec = System.currentTimeMillis() / 1000L;
@@ -210,8 +219,7 @@ public final class ContractLifecycleRegression {
     long charB = 702L;
     long accountId = 77L;
     try (var conn = db.open(); var st = conn.createStatement()) {
-      st.execute("CREATE TABLE IF NOT EXISTS game_character("
-          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, delete_at TEXT)");
+      ensureFixtureCharacterTable(st);
       st.execute("CREATE TABLE IF NOT EXISTS account_vip("
           + "account_id INTEGER PRIMARY KEY, vip_step INTEGER NOT NULL DEFAULT 1,"
           + " membership_expire TEXT DEFAULT '', noble_ticket_expire TEXT DEFAULT '')");
@@ -300,6 +308,74 @@ public final class ContractLifecycleRegression {
     }
   }
 
+  private static void submissionFault(Database db, String mode) throws Exception {
+    boolean report = mode.startsWith("report-");
+    String table = report ? "e2_user_reports" : "e2_cash_item_inputs";
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      ContractAndLuckySchema.ensure(conn);
+      sql.execute("CREATE TRIGGER owned_submission_fault " + submissionTrigger(mode, table));
+    }
+    try {
+      submit(db, report, 2000, false);
+      throw new AssertionError("submission returned instead of reporting failed write " + mode);
+    } catch (java.sql.SQLException expected) {
+      require(expected.getMessage().contains("not recorded exactly"), "ordinary receipt failure lost");
+    }
+    try (var conn = db.open();
+        var sql = conn.createStatement();
+        var rows = sql.executeQuery("SELECT count(*) FROM " + table)) {
+      require(rows.next() && rows.getInt(1) == 0, "partial submission survived");
+    }
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("DROP TRIGGER owned_submission_fault");
+    }
+    require(submit(db, report, 2000, false).accepted(), "real retry");
+    var repeat = submit(db, report, 3000, true);
+    require(!repeat.accepted() && repeat.reason().equals(report ? "duplicate_report" : "duplicate_code"),
+        "ordinary duplicate key");
+    verifySubmission(db, report, table);
+    System.out.println("PASS ordinary submission " + mode
+        + " rollback, retry, duplicate and exact original fields");
+  }
+
+  private static String submissionTrigger(String mode, String table) {
+    return switch (mode) {
+      case "report-ignore", "cash-ignore" -> "BEFORE INSERT ON " + table + " BEGIN SELECT RAISE(IGNORE); END";
+      case "report-reason" -> "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET reason='wrong'; END";
+      case "report-status", "cash-status" ->
+          "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET status='wrong'; END";
+      case "cash-quantity" -> "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET quantity=999; END";
+      case "cash-product" -> "AFTER INSERT ON " + table + " BEGIN UPDATE " + table + " SET product_key='wrong'; END";
+      case "report-delete", "cash-delete" -> "AFTER INSERT ON " + table + " BEGIN DELETE FROM " + table + "; END";
+      default -> throw new IllegalArgumentException(mode);
+    };
+  }
+
+  private static ContractAndLuckyService.ActionResult submit(Database db, boolean report,
+      long now, boolean alternate) throws java.sql.SQLException {
+    if (report) {
+      return ContractAndLuckyService.submitUserReport(db, 909L, "OwnedFixture", 2,
+          alternate ? "different" : "普通𠀋文字", now);
+    }
+    return ContractAndLuckyService.submitCashItemInput(db, 909L, alternate ? "other" : "fixture-product",
+        "owned synthetic input", alternate ? 9 : 2, now);
+  }
+
+  private static void verifySubmission(Database db, boolean report, String table) throws java.sql.SQLException {
+    String fields = report ? "target_name,category,reason,status,created_at"
+        : "product_key,quantity,input_code,status,created_at";
+    try (var conn = db.open();
+        var sql = conn.createStatement();
+        var row = sql.executeQuery("SELECT " + fields + " FROM " + table)) {
+      require(row.next(), "missing ordinary submission");
+      require(row.getString(1).equals(report ? "OwnedFixture" : "fixture-product")
+          && row.getInt(2) == 2
+          && row.getString(3).equals(report ? "普通𠀋文字" : "owned synthetic input")
+          && row.getString(4).equals(report ? "OPEN" : "RECORDED")
+          && row.getLong(5) == 2000 && !row.next(), "ordinary submission mutated or duplicated");
+    }
+  }
+
   private static void assertChange(Database db, int op, long eventTime, String status, long changedAt)
       throws Exception {
     var result = ContractAndLuckyService.handleContractOp(db, OWNER, op, ID, eventTime);
@@ -317,14 +393,11 @@ public final class ContractLifecycleRegression {
 
   private static void verifyLuckyRoundScopedExpiryRecovery(Database db, long now) throws Exception {
     try (var conn = db.open(); var st = conn.createStatement()) {
-      st.execute("CREATE TABLE IF NOT EXISTS game_character("
-          + "id INTEGER PRIMARY KEY, name TEXT, gold INTEGER NOT NULL DEFAULT 0,"
-          + " dia INTEGER NOT NULL DEFAULT 0, updated_at TEXT)");
-      st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_config("
-          + "round_id INTEGER PRIMARY KEY, min_number INTEGER, max_number INTEGER,"
-          + " draw_cost_gold INTEGER, fix_cost_gold INTEGER, active INTEGER)");
-      st.execute("INSERT OR REPLACE INTO game_character VALUES(" + OWNER + ",'LuckyHero',10000,0,'now')");
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(1,1,100,100,200,1)");
+      ensureFixtureCharacterTable(st);
+      st.execute("INSERT OR REPLACE INTO game_character(id,account_id,name,gold,dia,updated_at)"
+          + " VALUES(" + OWNER + ",1,'LuckyHero',10000,0,'now')");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,active)"
+          + " VALUES(1,1,100,100,200,1)");
     }
     byte[] pick42 = new PacketWriter().u32(42).toByteArray();
     require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now).accepted(),
@@ -341,12 +414,15 @@ public final class ContractLifecycleRegression {
     assertLuckyOpRejected(db, OP_LUCKY_DRAW, new byte[0], now + 4);
     assertLuckyOpRejected(db, OP_LUCKY_REROLL_AFFIX, new byte[0], now + 5);
     var rankR1 = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_RANK_INFO, new byte[0]), now + 6);
-    require(!rankR1.accepted() && Boolean.FALSE.equals(rankR1.fields().get("SyncUI")), "round 1 rank inactive");
+    require(rankR1.accepted() && Boolean.FALSE.equals(rankR1.fields().get("SyncUI"))
+        && Integer.valueOf(0).equals(rankR1.fields().get("_luckyRankCount")),
+        "inactive rank request must still emit the official empty reply");
 
     // 切换至第 2 轮后，角色可正常改号、抽奖与重掷，并自动恢复 event_active=1
     try (var conn = db.open(); var st = conn.createStatement()) {
       st.execute("UPDATE p12_lucky_config SET active=0 WHERE round_id=1");
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(2,1,100,100,200,1)");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,active)"
+          + " VALUES(2,1,100,100,200,1)");
     }
     var rankR2 = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_RANK_INFO, new byte[0]), now + 7);
     require(rankR2.accepted() && Boolean.TRUE.equals(rankR2.fields().get("SyncUI")), "round 2 rank active");
@@ -366,7 +442,8 @@ public final class ContractLifecycleRegression {
     require(idleExpired.accepted() && Integer.valueOf(0).equals(idleExpired.fields().get("ExpiredRoundId")),
         "unconfigured expiry does not lock future rounds");
     try (var conn = db.open(); var st = conn.createStatement()) {
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(3,1,100,100,200,1)");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,active)"
+          + " VALUES(3,1,100,100,200,1)");
     }
     require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now + 12).accepted(),
         "round 3 remains open after idle expiry");

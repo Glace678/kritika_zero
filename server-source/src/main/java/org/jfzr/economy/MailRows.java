@@ -44,6 +44,15 @@ final class MailRows {
     }
   }
 
+  static void recordDelivery(Connection connection, long owner, String key, long mailId)
+      throws SQLException {
+    String sql = "INSERT INTO p4_mail_delivery(owner,source_key,mail_id) VALUES(?,?,?)";
+    if (EconomyTransaction.change(connection, sql, owner, key, mailId) != 1
+        || !Objects.equals(receipt(connection, owner, key), mailId)) {
+      throw new SQLException("Mail delivery receipt was not stored");
+    }
+  }
+
   static Message getAny(Connection connection, long owner, long id) throws SQLException {
     try (var query =
         connection.prepareStatement(
@@ -60,6 +69,24 @@ final class MailRows {
 
         return message(result);
       }
+    }
+  }
+
+  static void requireEscrowDelivery(Connection conn, long owner, long id, String title,
+      String content, int gold, long dia, long quartz, String senderName, String kind,
+      EscrowedItemSpec item) throws SQLException {
+    Message saved = getAny(conn, owner, id);
+    String itemId = item == null ? "" : item.itemId();
+    int count = item == null ? 0 : item.stackCount();
+    if (!saved.title().equals(title) || !saved.content().equals(content) || saved.gold() != gold
+        || !saved.item().equals(itemId) || saved.count() != count) {
+      throw new SQLException("Mail source key collision");
+    }
+    requireMailMeta(conn, id, 0L, senderName, dia, quartz, kind);
+    // Claiming or deleting a mail does not erase its original attachment identity.
+    List<EscrowedItemSpec> expected = item == null ? List.of() : List.of(item);
+    if (!loadAttachments(conn, id, false).equals(expected)) {
+      throw new SQLException("Mail source key collision: different attachments");
     }
   }
 
@@ -109,6 +136,7 @@ final class MailRows {
       boolean allowSoftDeletedRecipient)
       throws SQLException {
     // Ordinary and system deliveries share negative milestones; original milestones are positive.
+    long mailId;
     String recipientFilter = allowSoftDeletedRecipient ? "id=?" : "id=? AND delete_at IS NULL";
     String sql =
         "INSERT INTO track2_mail(owner,milestone,title,message,sent_at,gold,item,quantity) "
@@ -129,9 +157,17 @@ final class MailRows {
               : "System mail recipient is not active";
           throw new IllegalArgumentException(reason);
         }
-        return result.getLong(1);
+
+        mailId = result.getLong(1);
       }
     }
+    Message saved = get(connection, owner, mailId);
+    if (!saved.title().equals(title) || !saved.content().equals(content)
+        || saved.gold() != gold || !saved.item().equals(item) || saved.count() != count
+        || saved.read() || saved.claimed()) {
+      throw new SQLException("New mail differs from its delivery");
+    }
+    return mailId;
   }
 
   static boolean characterExists(Connection connection, long characterId) throws SQLException {
@@ -253,41 +289,148 @@ final class MailRows {
   static void insertMailMeta(
       Connection conn, long mailId, long senderId, String senderName,
       long dia, long quartz, String mailKind) throws SQLException {
-    EconomyTransaction.change(
-        conn,
-        "INSERT INTO mail_currency_meta(mail_id,sender_id,sender_name,dia,quartz,mail_kind) "
-            + "VALUES(?,?,?,?,?,?)",
-        mailId, senderId, senderName, dia, quartz, mailKind);
+    String sql = """
+        INSERT INTO mail_currency_meta(mail_id,sender_id,sender_name,dia,quartz,mail_kind)
+        VALUES(?,?,?,?,?,?)
+        """;
+    if (EconomyTransaction.change(conn, sql, mailId, senderId, senderName, dia, quartz, mailKind) != 1) {
+      throw new SQLException("Mail currency metadata was not stored");
+    }
+    requireMailMeta(conn, mailId, senderId, senderName, dia, quartz, mailKind);
+  }
+
+  private static void requireMailMeta(Connection conn, long mailId, long senderId,
+      String senderName, long dia, long quartz, String mailKind) throws SQLException {
+    try (var query = conn.prepareStatement("""
+        SELECT sender_id,sender_name,dia,quartz,mail_kind FROM mail_currency_meta WHERE mail_id=?
+        """)) {
+      query.setLong(1, mailId);
+      try (var row = query.executeQuery()) {
+        if (!row.next() || row.getLong(1) != senderId || !senderName.equals(row.getString(2))
+            || row.getLong(3) != dia || row.getLong(4) != quartz || !mailKind.equals(row.getString(5))) {
+          throw new SQLException("Mail currency metadata differs from its delivery");
+        }
+      }
+    }
   }
 
   static void insertAttachment(Connection conn, long mailId, EscrowedItemSpec s)
       throws SQLException {
-    EconomyTransaction.change(
-        conn,
-        "INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,item_id,item_row_id,grade,"
-            + "durability,stack_count,enhance_level,option_choice,tab,origin_slot,state) "
-            + "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'HELD')",
-        mailId, s.itemUid(), s.originUid(), s.itemId(), s.itemRowId(), s.grade(),
-        s.durability(), s.stackCount(), s.enhanceLevel(), s.optionChoice(), s.tab(), s.originSlot());
+    String sql = """
+        INSERT INTO mail_attachments(mail_id,item_uid,origin_uid,item_id,item_row_id,grade,
+          durability,stack_count,enhance_level,option_choice,tab,origin_slot,state)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'HELD')
+        """;
+    if (EconomyTransaction.change(conn, sql, mailId, s.itemUid(), s.originUid(), s.itemId(),
+        s.itemRowId(), s.grade(), s.durability(), s.stackCount(), s.enhanceLevel(),
+        s.optionChoice(), s.tab(), s.originSlot()) != 1) {
+      throw new SQLException("Mail attachment was not stored");
+    }
+    try (var query = conn.prepareStatement("""
+        SELECT item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,
+          enhance_level,option_choice,tab,origin_slot FROM mail_attachments
+        WHERE mail_id=? AND item_uid=? AND state='HELD'
+        """)) {
+      query.setLong(1, mailId);
+      query.setLong(2, s.itemUid());
+      try (var row = query.executeQuery()) {
+        if (!row.next() || !s.equals(escrowedItem(row)) || row.next()) {
+          throw new SQLException("Mail attachment differs from its original item");
+        }
+      }
+    }
   }
 
   static List<EscrowedItemSpec> loadHeldAttachments(Connection conn, long mailId)
       throws SQLException {
+    return loadAttachments(conn, mailId, true);
+  }
+
+  private static List<EscrowedItemSpec> loadAttachments(Connection conn, long mailId,
+      boolean heldOnly) throws SQLException {
     var out = new ArrayList<EscrowedItemSpec>();
+    String state = heldOnly ? " AND state='HELD'" : "";
     String sql = "SELECT item_uid,origin_uid,item_id,item_row_id,grade,durability,stack_count,"
         + "enhance_level,option_choice,tab,origin_slot FROM mail_attachments "
-        + "WHERE mail_id=? AND state='HELD' ORDER BY attach_id";
+        + "WHERE mail_id=?" + state + " ORDER BY attach_id";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setLong(1, mailId);
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
-          out.add(new EscrowedItemSpec(rows.getLong(1), rows.getLong(2), rows.getString(3),
-              rows.getLong(4), rows.getString(5), rows.getDouble(6), rows.getInt(7),
-              rows.getInt(8), rows.getString(9), rows.getInt(10), rows.getInt(11)));
+          out.add(escrowedItem(rows));
         }
       }
     }
     return List.copyOf(out);
+  }
+
+  private static EscrowedItemSpec escrowedItem(ResultSet row) throws SQLException {
+    return new EscrowedItemSpec(row.getLong(1), row.getLong(2), row.getString(3),
+        row.getLong(4), row.getString(5), row.getDouble(6), row.getInt(7),
+        row.getInt(8), row.getString(9), row.getInt(10), row.getInt(11));
+  }
+
+  static void markAttachmentsClaimed(Connection conn, long mailId, List<EscrowedItemSpec> expected)
+      throws SQLException {
+    String update = "UPDATE mail_attachments SET state='CLAIMED' WHERE mail_id=? AND state='HELD'";
+    if (EconomyTransaction.change(conn, update, mailId) != expected.size()) {
+      throw new SQLException("Not all mail attachments were marked claimed");
+    }
+    var saved = new ArrayList<Long>();
+    try (var query = conn.prepareStatement("""
+        SELECT item_uid FROM mail_attachments WHERE mail_id=? AND state='CLAIMED' ORDER BY attach_id
+        """)) {
+      query.setLong(1, mailId);
+      try (var row = query.executeQuery()) {
+        while (row.next()) {
+          saved.add(row.getLong(1));
+        }
+      }
+    }
+    if (!saved.equals(expected.stream().map(EscrowedItemSpec::itemUid).toList())) {
+      throw new SQLException("Mail attachment claim state differs from its receipt");
+    }
+  }
+
+  static void markMetadataClaimed(Connection conn, long mailId) throws SQLException {
+    String read = "SELECT claimed_at FROM mail_currency_meta WHERE mail_id=?";
+    try (var query = conn.prepareStatement(read)) {
+      query.setLong(1, mailId);
+      try (var row = query.executeQuery()) {
+        if (!row.next()) {
+          return; // Earlier plain system mail has no separate currency metadata.
+        }
+      }
+      long expected = storeClaimTime(conn, mailId);
+      try (var row = query.executeQuery()) {
+        if (!row.next() || row.getLong(1) != expected || row.wasNull()) {
+          throw new SQLException("Mail claim time differs from its receipt");
+        }
+      }
+    }
+  }
+
+  private static long storeClaimTime(Connection conn, long mailId) throws SQLException {
+    String sql = "UPDATE mail_currency_meta SET claimed_at=unixepoch() WHERE mail_id=? RETURNING claimed_at";
+    try (var update = conn.prepareStatement(sql)) {
+      update.setLong(1, mailId);
+      try (var row = update.executeQuery()) {
+        if (!row.next()) {
+          throw new SQLException("Mail claim time was not stored");
+        }
+        return row.getLong(1);
+      }
+    }
+  }
+
+  static boolean isDeleted(Connection conn, long owner, long mailId) throws SQLException {
+    try (var query = conn.prepareStatement("SELECT deleted FROM track2_mail WHERE owner=? AND id=?")) {
+      query.setLong(1, owner);
+      query.setLong(2, mailId);
+      try (var row = query.executeQuery()) {
+        return row.next() && row.getInt(1) == 1;
+      }
+    }
   }
 
   static long readQuartz(Connection conn, long owner) throws SQLException {
@@ -309,23 +452,26 @@ final class MailRows {
     if (delta == 0L) {
       return current;
     }
-    EconomyTransaction.change(
-        conn,
-        "INSERT INTO character_currency_balance(character_id,asset,balance) VALUES(?,'QUARTZ',?) "
-            + "ON CONFLICT(character_id,asset) DO UPDATE SET balance=excluded.balance",
-        owner, next);
+    String sql = """
+        INSERT INTO character_currency_balance(character_id,asset,balance) VALUES(?,'QUARTZ',?)
+        ON CONFLICT(character_id,asset) DO UPDATE SET balance=excluded.balance
+        """;
+    if (EconomyTransaction.change(conn, sql, owner, next) != 1 || readQuartz(conn, owner) != next) {
+      throw new SQLException("Mail quartz balance differs from its receipt");
+    }
     return next;
   }
 
   static int resolveTabId(Connection conn, String tabName) throws SQLException {
-    if (tabName != null && !tabName.isBlank() && TradeModels.tableExists(conn, "inventory_tab_map")) {
-      try (PreparedStatement stmt = conn.prepareStatement(
-          "SELECT tab_value FROM inventory_tab_map WHERE code=? AND code<>'PENDING' LIMIT 1")) {
-        stmt.setString(1, tabName.trim().toUpperCase(Locale.ROOT));
-        try (ResultSet rows = stmt.executeQuery()) {
-          if (rows.next()) {
-            return rows.getInt(1);
-          }
+    if (tabName == null || tabName.isBlank() || !TradeModels.tableExists(conn, "inventory_tab_map")) {
+      return InventoryTabIndex.of(tabName);
+    }
+    try (PreparedStatement stmt = conn.prepareStatement(
+        "SELECT tab_value FROM inventory_tab_map WHERE code=? AND code<>'PENDING' LIMIT 1")) {
+      stmt.setString(1, tabName.trim().toUpperCase(Locale.ROOT));
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (rows.next()) {
+          return rows.getInt(1);
         }
       }
     }

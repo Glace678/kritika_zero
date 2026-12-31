@@ -20,7 +20,7 @@ final class ClassSkillSlots {
   ClassSkillSlots(Database db) { this.db = db; }
 
   List<String> slotOrderSkills(long slotOrderSkillsId) {
-    ArrayList entries = new ArrayList();
+    List<String> entries = new ArrayList<>();
 
     try (Connection connection = this.db.open();
         PreparedStatement findCharacterSkill =
@@ -163,7 +163,7 @@ final class ClassSkillSlots {
   }
 
   Map<Integer, String> slotOrderMap(long slotOrderMapId) {
-    TreeMap sortedLookup = new TreeMap();
+    Map<Integer, String> sortedLookup = new TreeMap<>();
 
     try (Connection connection = this.db.open();
         PreparedStatement findCharacterSkill =
@@ -246,25 +246,19 @@ final class ClassSkillSlots {
   private static String findSlotOccupant(
       Connection connection, long setSlotOrderId, String setSlotOrderKey, Integer number)
       throws Exception {
-    String text = null;
-    if (number != null) {
-      try (PreparedStatement currentFindCharacterSkill =
-          connection.prepareStatement(
-              "SELECT skill_id FROM character_skill WHERE character_id = ? AND level > 0 AND"
-                  + " slot_order = ? AND skill_id <> ?")) {
-        currentFindCharacterSkill.setLong(1, setSlotOrderId);
-        currentFindCharacterSkill.setInt(2, number);
-        currentFindCharacterSkill.setString(3, setSlotOrderKey);
-
-        try (ResultSet currentRows = currentFindCharacterSkill.executeQuery()) {
-          if (currentRows.next()) {
-            text = currentRows.getString(1);
-          }
-        }
+    if (number == null) {
+      return null;
+    }
+    try (PreparedStatement findOccupant = connection.prepareStatement(
+        "SELECT skill_id FROM character_skill WHERE character_id = ? AND level > 0 AND slot_order ="
+            + " ? AND skill_id <> ?")) {
+      findOccupant.setLong(1, setSlotOrderId);
+      findOccupant.setInt(2, number);
+      findOccupant.setString(3, setSlotOrderKey);
+      try (ResultSet rows = findOccupant.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
       }
     }
-
-    return text;
   }
 
   private record SkillSlotState(Integer slotOrder, int level) {}
