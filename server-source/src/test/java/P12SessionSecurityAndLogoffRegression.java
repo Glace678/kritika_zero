@@ -1045,6 +1045,140 @@ public final class P12SessionSecurityAndLogoffRegression {
     check(registry.claim("local-game", "alice", freshAlice), "作废后 alice 重新签发的票据可正常 claim");
   }
 
+  private static void testLoginRateLimiterProtectsLockedEntriesOnEviction() {
+    // 1) 目标账号与目标 IP 触发锁定后，注入远超 maxEntries 的无关失败记录，活跃锁定绝不被挤出，
+    //    且满表时优先批量淘汰最旧未锁定条目并严格守住 maxEntries 上限。
+    AtomicLong fakeNow = new AtomicLong(1_700_200_000_000L);
+    int maxEntries = 64;
+    LoginRateLimiter limiter =
+        new LoginRateLimiter(3, 3, 60_000L, 120_000L, maxEntries, fakeNow::get);
+
+    for (int i = 0; i < 3; i++) {
+      limiter.recordFailure("victim_acct", "198.51.100.99");
+      fakeNow.addAndGet(10L);
+    }
+    check(
+        "account temporarily locked".equals(limiter.checkLockout("victim_acct", "")),
+        "目标账号触发锁定后 checkLockout 必须返回 account temporarily locked");
+    check(
+        "ip temporarily locked".equals(limiter.checkLockout("", "198.51.100.99")),
+        "目标 IP 触发锁定后 checkLockout 必须返回 ip temporarily locked");
+
+    // 注入 63 个最旧未锁定条目将表填满到 maxEntries=64（此时 victim_acct 的 lastAccessMs 最旧）
+    for (int i = 0; i < maxEntries - 1; i++) {
+      fakeNow.addAndGet(10L);
+      limiter.recordFailure("filler_" + i, "203.0.113." + (i + 1));
+    }
+    check(limiter.trackedAccountCount() == maxEntries, "填满后账号表大小应等于 maxEntries");
+    check(limiter.trackedIpCount() == maxEntries, "填满后 IP 表大小应等于 maxEntries");
+
+    // 再注入 1 条新失败记录触发批量淘汰：maxEntries=64 -> targetEvictions=2，
+    // 应移除最旧的 2 个未锁定条目（filler_0, filler_1）后插入新条目，总数为 63（< maxEntries），
+    // 且 victim_acct 与 victim IP 仍保持锁定。
+    fakeNow.addAndGet(10L);
+    limiter.recordFailure("overflow_trigger", "203.0.113.200");
+    check(
+        limiter.trackedAccountCount() == maxEntries - 1,
+        "满表触发批量淘汰(batch=2)后插入 1 条新键，账号表大小应为 maxEntries-1");
+    check(
+        limiter.trackedIpCount() == maxEntries - 1,
+        "满表触发批量淘汰(batch=2)后插入 1 条新键，IP 表大小应为 maxEntries-1");
+    check(
+        "account temporarily locked".equals(limiter.checkLockout("victim_acct", "")),
+        "触发批量淘汰后目标账号必须仍处于 account temporarily locked");
+    check(
+        "ip temporarily locked".equals(limiter.checkLockout("", "198.51.100.99")),
+        "触发批量淘汰后目标 IP 必须仍处于 ip temporarily locked");
+
+    // 继续注入超过 maxEntries * 2 的无关失败记录，目标账号与目标 IP 仍不得被挤出且表大小 <= maxEntries。
+    for (int i = 0; i < maxEntries * 2; i++) {
+      fakeNow.addAndGet(10L);
+      limiter.recordFailure("flood_" + i, "192.0.2." + (i % 250 + 1));
+      check(
+          limiter.trackedAccountCount() <= maxEntries,
+          "洪泛注入过程中 trackedAccountCount 必须始终 <= maxEntries");
+      check(
+          limiter.trackedIpCount() <= maxEntries,
+          "洪泛注入过程中 trackedIpCount 必须始终 <= maxEntries");
+    }
+    check(
+        "account temporarily locked".equals(limiter.checkLockout("victim_acct", "")),
+        "注入超过 maxEntries 的无关失败记录后，目标账号必须仍保持 account temporarily locked");
+    check(
+        "ip temporarily locked".equals(limiter.checkLockout("", "198.51.100.99")),
+        "注入超过 maxEntries 的无关失败记录后，目标 IP 必须仍保持 ip temporarily locked");
+
+    // 验证最旧未锁定条目 filler_0 / filler_1 已被优先淘汰：再失败 2 次不应立即触发 3 次锁定。
+    fakeNow.addAndGet(10L);
+    limiter.recordFailure("filler_0", "");
+    limiter.recordFailure("filler_0", "");
+    check(
+        limiter.checkLockout("filler_0", "") == null,
+        "被优先淘汰的最旧未锁定条目 filler_0 重新计数 2 次后不应立即锁定");
+
+    // 2) 全表均为活跃锁定条目时再注入新失败记录：既有锁定全部保留，新未跟踪键不插入，表大小不超过 maxEntries。
+    AtomicLong fullLockNow = new AtomicLong(1_700_300_000_000L);
+    int smallCap = 4;
+    LoginRateLimiter fullLockedLimiter =
+        new LoginRateLimiter(2, 2, 60_000L, 120_000L, smallCap, fullLockNow::get);
+    for (int i = 0; i < smallCap; i++) {
+      fullLockedLimiter.recordFailure("locked_" + i, "198.51.100." + (10 + i));
+      fullLockNow.addAndGet(5L);
+      fullLockedLimiter.recordFailure("locked_" + i, "198.51.100." + (10 + i));
+      fullLockNow.addAndGet(5L);
+    }
+    check(fullLockedLimiter.trackedAccountCount() == smallCap, "全锁表账号数应等于 smallCap");
+    check(fullLockedLimiter.trackedIpCount() == smallCap, "全锁表 IP 数应等于 smallCap");
+
+    // 再注入全新账号与全新 IP 的多次失败，不得挤掉既有锁定且表大小严格 <= smallCap。
+    for (int i = 0; i < 5; i++) {
+      fullLockNow.addAndGet(5L);
+      fullLockedLimiter.recordFailure("new_attacker_" + i, "203.0.113." + (50 + i));
+    }
+    check(
+        fullLockedLimiter.trackedAccountCount() == smallCap,
+        "全表均在锁定时注入新失败记录，trackedAccountCount 不得超过 maxEntries");
+    check(
+        fullLockedLimiter.trackedIpCount() == smallCap,
+        "全表均在锁定时注入新失败记录，trackedIpCount 不得超过 maxEntries");
+    for (int i = 0; i < smallCap; i++) {
+      check(
+          "account temporarily locked"
+              .equals(fullLockedLimiter.checkLockout("locked_" + i, "")),
+          "全表锁定时既有锁定账号 locked_" + i + " 必须完整保留");
+      check(
+          "ip temporarily locked"
+              .equals(fullLockedLimiter.checkLockout("", "198.51.100." + (10 + i))),
+          "全表锁定时既有锁定 IP 198.51.100." + (10 + i) + " 必须完整保留");
+    }
+    check(
+        fullLockedLimiter.checkLockout("new_attacker_0", "203.0.113.50") == null,
+        "全表锁定时被降级跳过的新键不应被错误锁定");
+
+    // 锁定期满后，第一阶段过期清理应自动恢复可用槽位并正常追踪新失败。
+    fullLockNow.addAndGet(130_000L);
+    fullLockedLimiter.recordFailure("recovered_acct", "203.0.113.99");
+    fullLockedLimiter.recordFailure("recovered_acct", "203.0.113.99");
+    check(
+        "account temporarily locked"
+            .equals(fullLockedLimiter.checkLockout("recovered_acct", "")),
+        "锁定期满过期清理后应恢复可用槽位并正常锁定新账号");
+    check(
+        fullLockedLimiter.trackedAccountCount() <= smallCap,
+        "恢复槽位后 trackedAccountCount 仍 <= smallCap");
+
+    // 3) 极小容量 maxEntries = 1 边界验证：单条在锁记录受保护且不会除零或越界。
+    AtomicLong tinyNow = new AtomicLong(1_700_400_000_000L);
+    LoginRateLimiter tinyLimiter = new LoginRateLimiter(1, 1, 60_000L, 60_000L, 1, tinyNow::get);
+    tinyLimiter.recordFailure("only_locked", "198.51.100.1");
+    tinyNow.addAndGet(10L);
+    tinyLimiter.recordFailure("intruder", "198.51.100.2");
+    check(tinyLimiter.trackedAccountCount() == 1, "maxEntries=1 时账号表大小不得超过 1");
+    check(
+        "account temporarily locked".equals(tinyLimiter.checkLockout("only_locked", "")),
+        "maxEntries=1 时在锁条目不得被驱逐");
+  }
+
   private static void testLogoffAndDisconnectSwitchTicketRevocation(Path dir) throws Exception {
     Path dbPath = dir.resolve("switch-revoke.db");
     Path resDir = Files.isDirectory(Path.of("resource-minimal"))
@@ -1168,6 +1302,7 @@ public final class P12SessionSecurityAndLogoffRegression {
         testCaptchaStatefulLifecycle(unitDb);
         testRefreshLicenseDeadStubCleaned(unitDb);
         testAccountRegistryRevokeByAccount();
+        testLoginRateLimiterProtectsLockedEntriesOnEviction();
         P12WaveRouter.flushBatchEngine(unitDb);
         check(
             P12WaveRouter.batchEngineFor(unitDb).errors() == 0L,
