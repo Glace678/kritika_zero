@@ -16,6 +16,8 @@ import java.util.List;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.TradeJournal;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12StockSaveBridge;
@@ -32,6 +34,8 @@ public final class L145StockTradeExpandedBagTest {
     verifyExpandedTabAcceptsSlot32And33();
     verifyExpandedTabFullAt48RejectsAtomically();
     verifyDefault32CapWhenNoExpansionTable();
+    verifyDefault32CapWhenTabMapLacksScopeColumn();
+    verifyAllocateFreeSlotFallsBackTo32WhenTabMapLacksScopeColumn();
     System.out.println("L145StockTradeExpandedBagTest PASS");
   }
 
@@ -106,6 +110,94 @@ public final class L145StockTradeExpandedBagTest {
           "默认 32 格拒绝后物品应保持归属发起方原槽位");
     } finally {
       cleanup(db, dbPath, tempDir);
+    }
+  }
+
+  private static void verifyDefault32CapWhenTabMapLacksScopeColumn() throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-l145-no-scope-trade-");
+    Path dbPath = tempDir.resolve("no_scope_trade.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedBaseSchema(db, false);
+      seedMinimalTabMapWithoutScope(db, false);
+      seedRecipientSlots(db, RECIPIENT_ID, 0, 31);
+      seedItem(db, SENDER_ID, 0, 0, 8001L, "Sword_Trade_NoScope_Ok");
+      seedItem(db, SENDER_ID, 0, 1, 8002L, "Sword_Trade_NoScope_Full");
+
+      P12WaveStateDao stateDao = new P12WaveStateDao(db);
+      Outcome ok = commitOneWayTrade(stateDao, "trade-l145-no-scope-ok", Set.of(8001L));
+      check(ok == Outcome.COMMITTED, "无 scope 列精简库且 0~30 占用时应按默认 32 格成功成交");
+
+      int[] okSlot = queryItemOwnerAndSlot(db, 8001L);
+      check(okSlot[0] == RECIPIENT_ID && okSlot[1] == 31 && okSlot[2] == SlotKey.of(31),
+          "成交物品应落入接收方 31 号槽位");
+      check(countCharacterItems(db, SENDER_ID) == 1, "首次成交后发起方剩余物品数应为 1");
+      check(countCharacterItems(db, RECIPIENT_ID) == 32, "首次成交后接收方物品总数应为 32");
+
+      Outcome rejected = commitOneWayTrade(stateDao, "trade-l145-no-scope-full", Set.of(8002L));
+      check(rejected == Outcome.REJECTED, "无 scope 列精简库且 0~31 满包时应原子拒绝");
+
+      int[] keptSlot = queryItemOwnerAndSlot(db, 8002L);
+      check(keptSlot[0] == SENDER_ID && keptSlot[1] == 1,
+          "满包拒绝回滚后物品应保持归属发起方原 1 号槽位");
+      check(countCharacterItems(db, SENDER_ID) == 1, "拒绝回滚后发起方物品总数保持 1");
+      check(countCharacterItems(db, RECIPIENT_ID) == 32, "拒绝回滚后接收方物品总数保持 32");
+    } finally {
+      cleanup(db, dbPath, tempDir);
+    }
+  }
+
+  private static void verifyAllocateFreeSlotFallsBackTo32WhenTabMapLacksScopeColumn()
+      throws Exception {
+    Path tempDir = Files.createTempDirectory("jfzr-l145-no-scope-slot-");
+    Path dbPath = tempDir.resolve("no_scope_slot.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      seedBaseSchema(db, false);
+      seedMinimalTabMapWithoutScope(db, true);
+      seedRecipientSlots(db, RECIPIENT_ID, 0, 31);
+
+      try (Connection connection = db.open()) {
+        check(!TradeModels.hasInventoryExpansionSchema(connection),
+            "缺少 scope 列时 hasInventoryExpansionSchema 应返回 false");
+        int allocated = TradeModels.allocateFreeSlot(connection, RECIPIENT_ID, 0, -1);
+        check(allocated == 31, "无 scope 列精简库应安全回退 32 格并分配 31 号槽位");
+      }
+
+      seedItem(db, RECIPIENT_ID, 0, 31, 9031L, "Filler_31");
+      boolean fullThrown = false;
+      try (Connection connection = db.open()) {
+        TradeModels.allocateFreeSlot(connection, RECIPIENT_ID, 0, -1);
+      } catch (RewardInventory.Full expected) {
+        fullThrown = true;
+      }
+      check(fullThrown, "无 scope 列精简库 0~31 满包时 allocateFreeSlot 应抛出 RewardInventory.Full");
+    } finally {
+      cleanup(db, dbPath, tempDir);
+    }
+  }
+
+  private static void seedMinimalTabMapWithoutScope(Database db, boolean withOtherExpansionTables)
+      throws Exception {
+    try (Connection connection = db.open();
+        Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TABLE inventory_tab_map (code TEXT, tab_value INTEGER)");
+      statement.execute("INSERT INTO inventory_tab_map VALUES ('EQUIPMENT_TAB', 0)");
+      if (withOtherExpansionTables) {
+        statement.execute(
+            "CREATE TABLE InventoryExtendLevelInfo "
+                + "(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+        statement.execute(
+            "CREATE TABLE character_inventory_expansion "
+                + "(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+        statement.execute(
+            "INSERT INTO InventoryExtendLevelInfo VALUES "
+                + "(1, 32, 0, 'GeneralInfo_CN.xml'), "
+                + "(1001, 48, 1, 'GeneralInfo_CN.xml')");
+        statement.execute(
+            "INSERT INTO character_inventory_expansion (character_id, paid_expand_level) "
+                + "VALUES (" + RECIPIENT_ID + ", 1001)");
+      }
     }
   }
 

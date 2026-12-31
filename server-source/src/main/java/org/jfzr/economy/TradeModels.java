@@ -192,12 +192,17 @@ public final class TradeModels {
     }
   }
 
+  public static boolean hasInventoryExpansionSchema(Connection connection) throws SQLException {
+    return tableExists(connection, "inventory_tab_map")
+        && columnExists(connection, "inventory_tab_map", "scope")
+        && tableExists(connection, "InventoryExtendLevelInfo")
+        && tableExists(connection, "character_inventory_expansion");
+  }
+
   public static int allocateFreeSlot(
       Connection connection, long ownerId, int tab, int preferredSlot) throws Exception {
     int capacity = InventoryDao.SLOT_COUNT;
-    if (tableExists(connection, "inventory_tab_map")
-        && tableExists(connection, "InventoryExtendLevelInfo")
-        && tableExists(connection, "character_inventory_expansion")) {
+    if (hasInventoryExpansionSchema(connection)) {
       capacity = InventoryCapacityDao.capacity(connection, ownerId, tab);
     }
     if (capacity <= 0 || capacity > 4096) {
