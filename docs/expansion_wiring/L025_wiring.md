@@ -76,57 +76,72 @@ java -Xmx256m -cp build/test-classes:build/server.jar org.jfzr.expansion.L025Maz
 
 ---
 
-<!-- Merged from PR #1382 -->
+<!-- Unified Authoritative Parallel Maze Runtime & Store Wiring (consolidated PR #1382 & PR #1403) -->
 
-# L025 Parallel Maze Runtime & Store 最小接线指南
+# L025 Parallel Maze Runtime & Store 单一权威最小接线指南
 
-本文件记录 `org.jfzr.expansion.l025`（`L025ParallelMazeRuntime` 与 `L025ParallelMazeStore`）接入既有服务端主干的 **4 处最小单行接线点**。  
-按零冲突独占路径规范，本次交付不直接修改以下既有核心文件；合入主干时仅需在对应位置补齐下述单行委托。
+本文件记录统一后的 `org.jfzr.expansion.l025`（`L025ParallelMazeRuntime`、`L025ParallelMazeStore` 与 `L025ParallelMazeEntryGuard`）接入既有服务端主干的 **5 处最小接线点**（已废弃 `L025ParallelMazeRuntime_PR1403` / `L025ParallelMazeStore_PR1403` 双副本与独立表 `l025_character_maze_progress`）。
+按零冲突独占路径规范，本次交付不直接修改既有核心文件；合入主干时仅需在对应位置补齐下述委托。
 
 ---
 
-## 1. 入图绑定（Route 持久化绑定）
+## 0. 启动期 Schema 初始化（必须在写事务外部）
+
+在 `GameContext` 启动引导阶段（**禁止**置于 `WriteTxn` 或 `BEGIN IMMEDIATE` 写事务内）调用一次：
+
+```java
+L025ParallelMazeStore.ensureSchema(ctx.database());
+```
+
+---
+
+## 1. 入图绑定（不可变成员白名单 + `putIfAbsent` 防重绑）
 
 - **目标文件**：`server-source/src/main/java/org/jfzr/world/stage/StageEntryResourceTxn.java:L250-L252`
 - **现状问题**：`stageInfos.verifiedMazeBranch(conn, req.mazeCheck().verifiedStep(), 0);` 返回的 `ParallelMazeRules.Route` 被直接丢弃。
-- **最小单行接线**：
+- **最小接线**：
   ```java
   ParallelMazeRules.Route route = stageInfos.verifiedMazeBranch(conn, req.mazeCheck().verifiedStep(), 0);
-  l025MazeRuntime.bindRoute(runId, route, System.nanoTime());
+  l025MazeRuntime.bindRoute(runId, Set.of((int) req.characterId()), route, System.nanoTime());
+  // 组队模式传入全队合法成员 ID 集合 Set<Integer> partyMemberCharIds；重复 runId 将由 putIfAbsent 拒绝。
   ```
 
 ---
 
-## 2. 过扇区推进（积分累加、秘境彩蛋房路由与非零 StageHash）
+## 2. 过扇区推进（成员校验、`RouteSession` 状态机、秘境彩蛋与非零 StageHash）
 
 - **目标文件**：`server-source/src/main/java/org/jfzr/game/StageBusinessFrames.java:L260-L261`
 - **现状问题**：`changeSector` 中 `"StageHashByParallelMaze"` 硬编码为 `0L`，未推进迷宫扇区状态。
-- **最小单行接线**：
+- **最小接线**：
   ```java
-  var mazeAdvance = l025MazeRuntime.advanceSector(clientSession.dungeonRunId(), gainedPoints, random);
+  var mazeAdvance = l025MazeRuntime.advanceSectorByRank(
+      clientSession.dungeonRunId(), clientSession.characterId(), clearedRankId, random);
   // 将 Map.of(..., "StageHashByParallelMaze", 0L) 替换为：
   "StageHashByParallelMaze", mazeAdvance.stageHashByParallelMaze()
   ```
+  - 统一秘境规则：积分达到 `openingPoints` 后，若命中 `SecretBossConfig` 条件且尚未触发，则先进入 `SECRET_BOSS`，击杀后调用 `l025MazeRuntime.markSecretBossCleared(runId, characterId)`，下一次推进经 `ParallelMazeRules.RouteSession` 进入 `FINAL_BOSS` 并置 `finalBossUnlocked = true`。
 
 ---
 
-## 3. 通关结算（单事务幂等发奖、AbilityPoint 与超时标记）
+## 3. 通关结算（成员校验、Boss 前置锁、`BEGIN IMMEDIATE` 原子幂等与封顶能力点）
 
 - **目标文件**：
   - 单人结算：`server-source/src/main/java/org/jfzr/game/StageSettlementSync.java:L154-L155`
   - 组队结算：`server-source/src/main/java/org/jfzr/party/PartyDungeonSync.java:L476-L505`
 - **现状问题**：`StageSettlementSync` 将 `abilityPoint` 硬编码为 `0L`、`mazeTimeOver` 硬编码为 `false`；`PartyDungeonSync.settleMazeRun` 纯内存无落盘且无防重放幂等保护。
-- **最小单行接线**：
+- **最小接线**：
   ```java
-  var mazeSettle = l025MazeRuntime.settleRunAtomic(conn, (int) currentCharacter.id(), localRun.runId(), true, System.nanoTime());
+  var mazeSettle = l025MazeRuntime.settleRunAtomic(
+      conn, (int) currentCharacter.id(), localRun.runId(), true, System.nanoTime());
   // 将 StageSettlementCodec.Clear 末两参 0L, false 替换为：
   (long) mazeSettle.abilityPointGranted(), mazeSettle.timedOut()
   ```
-  *(组队模式下在 `PartyDungeonSync.settleMazeRun` 对每个参战成员调用同一 `settleRunAtomic`，由 `l025_maze_run_settlement(character_id, run_id)` 主键保证单人/组队全链路 100% 幂等。)*
+  - 当 `cleared == true` 时强制校验 `allowedCharacterIds.contains(characterId)`、`confirmedPoints >= openingPoints` 且 `finalBossUnlocked && routeSession.bossEntered()`；结算后置 `settled = true` 禁止篡改扇区状态。
+  - `abilityPointGranted` 返回受 `maximumPoints` 封顶后的真实增量；同 `(character_id, run_id)` 重放及重启后重放均读取 `l025_maze_run_settlement` 真实持久化记录并返回 `duplicateReplay = true`、`abilityPointGranted = 0`、`drops = List.of()`。
 
 ---
 
-## 4. 登录快照（ParallelMazeInfos 与 NightmareStageSpecificInfo 还原）
+## 4. 登录快照（只读 `ParallelMazeInfos` 与 `NightmareStageSpecificInfo` 还原）
 
 - **目标文件**：`server-source/src/main/java/org/jfzr/protocol/RoleSaveProjection.java:L209-L210`
 - **现状问题**：`dynamicValues(...)` 返回前未回填 `ParallelMazeInfos` 与 `NightmareStageSpecificInfo`，导致客户端始终读到空列表与默认 `-1`。
@@ -134,7 +149,29 @@ java -Xmx256m -cp build/test-classes:build/server.jar org.jfzr.expansion.L025Maz
   ```java
   lookup2.putAll(L025ParallelMazeStore.buildRoleDynamicOverrides(connection, (int) inputCharacter.id()));
   ```
-  *(输出结构严格对齐 `RoleDynamicNativeCodec.java:L233-L237` 与 `L324-L334`，可直接通过 `RoleDynamicNativeCodec.encode` 序列化。)*
+  *(全程严格只读不触发建表写锁，输出结构严格对齐 `RoleDynamicNativeCodec.java:L233-L237` 与 `L324-L334`。)*
+
+---
+
+## 5. 统一进度表与主干 `party_maze_progress` 桥接点
+
+- **L025 内部统一进度源**：`L025ParallelMazeEntryGuard` 与 `L025ParallelMazeStore` 已共享同一张 `l025_parallel_maze_progress(character_id, maze_type_key, max_clear_step, ability_point, updated_at)` 表；`L025ParallelMazeEntryGuard.readMaxClearStep` 直接聚合 `MAX(max_clear_step)`，通关落库后入场守卫立即可见最新阶梯。
+- **与主干 `party_maze_progress`（`server-source/src/main/java/org/jfzr/party/PartyMazeProgressStore.java`）桥接点**：
+  1. 在 `PartyMazeProgressStore.loadFromDatabase(...)`（`L95-L114`）读取 `party_maze_progress.max_unlocked_step` 后，可聚合 `L025ParallelMazeEntryGuard.maxAllowedStep(maze.rules(), L025ParallelMazeEntryGuard.readMaxClearStep(database, characterId))` 取 `Math.max`，实现单人/组队阶梯解锁无缝互通。
+  2. 在主干 `PartyDungeonSync.settleMazeRun(...)` 切入 `L025ParallelMazeRuntime.settleRunAtomic(...)` 后，同步回调 `partyMazeProgressStore.recordClear(characterId, maze, mazeSettle.step(), !mazeSettle.timedOut(), System.currentTimeMillis())`，保证既有 `PartyLifecycleObserverAndMazeRegression` 与新运行时双向一致。
+
+### 验证命令
+
+```bash
+JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+javac --release 21 -encoding UTF-8 -cp "server-source/build/server.jar:app/lib/*" -d /tmp/l025-rt-test \
+  server-source/src/test/java/org/jfzr/expansion/L025ParallelMazeRuntimeTest.java \
+  server-source/src/test/java/org/jfzr/expansion/l025/L025ParallelMazeEntryGuardTest.java
+LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l025-rt-test:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.L025ParallelMazeRuntimeTest
+LC_ALL=C.UTF-8 java -Xmx512m -cp "/tmp/l025-rt-test:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.l025.L025ParallelMazeEntryGuardTest
+```
 
 ---
 
@@ -570,87 +607,4 @@ new L025TowerBuffPoolStore().ensureSchema(db);
 
 ---
 
-<!-- Merged PR #1403 -->
-
-# L025 Parallel Maze Runtime & Persistence — 最小单行接线说明
-
-本文档标明 `org.jfzr.expansion.l025`（`L025ParallelMazeStore` / `L025ParallelMazeRuntime`）挂载至既有生产链路时的 4 处最小单行接线点。
-当前 PR 严格遵守独占包约束，未改动下列任何核心文件；合并集成阶段按以下 4 处单行接线即可完成全链路闭环。
-
-## 共享实例建议
-
-在 `GameContext`（或集中扩展注册器）持有单例：
-
-```java
-L025ParallelMazeStore l025Store = new L025ParallelMazeStore();
-L025ParallelMazeRuntime l025MazeRuntime = new L025ParallelMazeRuntime(l025Store);
-```
-
----
-
-## 1. 入图路线绑定（Stage Entry）
-
-- **目标文件**：`server-source/src/main/java/org/jfzr/world/stage/StageEntryResourceTxn.java:L250-L252`
-- **现状问题**：调用 `stageInfos.verifiedMazeBranch(conn, req.mazeCheck().verifiedStep(), 0)` 后直接丢弃返回的 `ParallelMazeRules.Route`。
-- **最小单行接线**：
-
-```java
-ParallelMazeRules.Route route = stageInfos.verifiedMazeBranch(conn, req.mazeCheck().verifiedStep(), 0);
-l025MazeRuntime.bindRun(runId, (int) req.characterId(), route, System.nanoTime());
-```
-
----
-
-## 2. 过扇区推进与 `StageHashByParallelMaze`（Sector Transition）
-
-- **目标文件**：
-  - `server-source/src/main/java/org/jfzr/game/StageBusinessFrames.java:L260-L261`
-  - （组队同步参考：`server-source/src/main/java/org/jfzr/party/PartyDungeonSync.java:L362-L405`）
-- **现状问题**：`StageBusinessFrames.changeSector` 硬编码 `"StageHashByParallelMaze", 0L`，未推进迷宫积分或切换秘境 Boss / 终局 Boss 扇区。
-- **最小单行接线**：
-
-```java
-// 过扇区积分与路由推进（使用 XML 核验的 Rank.points()，禁止按物品名猜测积分）：
-L025ParallelMazeRuntime.AdvanceResult adv = l025MazeRuntime.advanceSectorByRank(clientSession.dungeonRunId(), clearedRank, random);
-// StageBusinessFrames.java:L260-L261 将 0L 替换为真实迷宫关卡哈希：
-"StageHashByParallelMaze", l025MazeRuntime.stageHashByParallelMaze(clientSession.dungeonRunId())
-```
-
-若 `adv.sectorType() == L025ParallelMazeRuntime.SectorType.SECRET_BOSS` 且秘境 Boss 击杀完成，记录彩蛋通关标记：
-
-```java
-l025MazeRuntime.markSecretBossCleared(clientSession.dungeonRunId());
-```
-
----
-
-## 3. 通关原子结算与 `AbilityPoint` / `IsParallelMazeTimeOver`（Stage Settlement）
-
-- **目标文件**：
-  - `server-source/src/main/java/org/jfzr/game/StageSettlementSync.java:L154-L155`
-  - （组队同步参考：`server-source/src/main/java/org/jfzr/party/PartyDungeonSync.java:L476-L505`）
-- **现状问题**：`StageSettlementSync.publishClear` 构造 `StageSettlementCodec.Clear` 时硬编码 `abilityPoint = 0L` 与 `isParallelMazeTimeOver = false`，且无 SQLite 幂等落盘。
-- **最小单行接线**：
-
-```java
-L025ParallelMazeRuntime.SettlementResult res =
-    l025MazeRuntime.settleRunAtomic(conn, (int) currentCharacter.id(), localRun.runId(), true, System.nanoTime());
-// StageSettlementSync.java:L154-L155 替换 0L 与 false：
-(long) res.abilityPointGranted(), res.timedOut()
-```
-
-- 当同 `(character_id, run_id)` 重放结算包时，`res.newlySettled()` 为 `false`、`res.abilityPointGranted()` 为 `0`、`res.drops()` 为空，100% 幂等防双领。
-
----
-
-## 4. 登录动态快照投影（Role Dynamic Projection）
-
-- **目标文件**：`server-source/src/main/java/org/jfzr/protocol/RoleSaveProjection.java:L210`
-- **现状问题**：`dynamicValues(...)` 从未读写 `ParallelMazeInfos` 与 `NightmareStageSpecificInfo`，导致重启或重登后全部退回默认值。
-- **最小单行接线**（在 `return lookup2;` 之前增加一行）：
-
-```java
-lookup2.putAll(l025Store.buildRoleDynamicOverrides(connection, (int) inputCharacter.id()));
-```
-
-输出结构严格对齐 `RoleDynamicNativeCodec.java:L233-L237`（`NightmareStageSpecificInfo`）与 `L324-L334`（`ParallelMazeInfos`）。
+<!-- Consolidated into the unified section above; PR #1403 duplicate runtime/store removed -->

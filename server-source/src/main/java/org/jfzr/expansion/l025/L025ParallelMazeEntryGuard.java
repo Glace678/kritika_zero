@@ -6,10 +6,7 @@
 package org.jfzr.expansion.l025;
 
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.Locale;
 import java.util.function.Function;
 import org.jfzr.combat.ChaosTower;
@@ -37,11 +34,7 @@ public final class L025ParallelMazeEntryGuard {
   public static final String CODE_STEP_LOCKED = "MAZE_STEP_LOCKED";
   public static final String CODE_INSUFFICIENT_POWER = "INSUFFICIENT_COMBAT_POWER";
 
-  private static final String CREATE_PROGRESS_TABLE_SQL =
-      "CREATE TABLE IF NOT EXISTS l025_character_maze_progress("
-          + "character_id INTEGER PRIMARY KEY,"
-          + "max_clear_step INTEGER NOT NULL DEFAULT 0,"
-          + "updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)";
+  private static final int DEFAULT_PROGRESS_MAZE_TYPE_KEY = 0;
 
   private L025ParallelMazeEntryGuard() {}
 
@@ -205,15 +198,13 @@ public final class L025ParallelMazeEntryGuard {
   }
 
   /**
-   * 幂等初始化平行迷宫进度表，必须在写事务外部调用。
+   * 幂等初始化统一平行迷宫进度表（l025_parallel_maze_progress），必须在写事务外部调用。
    */
   public static void ensureSchema(Database db) throws SQLException {
     if (db == null) {
       throw new IllegalArgumentException("Database must not be null");
     }
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(CREATE_PROGRESS_TABLE_SQL);
-    }
+    L025ParallelMazeStore.ensureSchema(db);
   }
 
   public static int readMaxClearStep(Database db, long characterId) throws SQLException {
@@ -226,37 +217,23 @@ public final class L025ParallelMazeEntryGuard {
   }
 
   public static int readMaxClearStep(Connection conn, long characterId) throws SQLException {
-    if (conn == null || characterId <= 0L) {
+    if (conn == null || characterId <= 0L || characterId > Integer.MAX_VALUE) {
       return 0;
     }
-    String sql = "SELECT max_clear_step FROM l025_character_maze_progress WHERE character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return 0;
-        }
-        return Math.max(0, rs.getInt(1));
-      }
-    }
+    return L025ParallelMazeStore.loadMaxClearStep(conn, (int) characterId);
   }
 
   public static void recordClearStep(Connection conn, long characterId, int clearedStep)
       throws SQLException {
-    if (conn == null || characterId <= 0L || clearedStep < 0) {
+    if (conn == null || characterId <= 0L || characterId > Integer.MAX_VALUE || clearedStep < 0) {
       throw new IllegalArgumentException("Invalid maze clear step update");
     }
-    String sql =
-        "INSERT INTO l025_character_maze_progress(character_id,max_clear_step,updated_at) "
-            + "VALUES(?,?,CURRENT_TIMESTAMP) "
-            + "ON CONFLICT(character_id) DO UPDATE SET "
-            + "max_clear_step=MAX(l025_character_maze_progress.max_clear_step, excluded.max_clear_step), "
-            + "updated_at=CURRENT_TIMESTAMP";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      ps.setInt(2, clearedStep);
-      ps.executeUpdate();
+    if (clearedStep == 0) {
+      return;
     }
+    L025ParallelMazeStore.upsertMazeProgress(
+        conn, (int) characterId, DEFAULT_PROGRESS_MAZE_TYPE_KEY,
+        clearedStep, 0, System.currentTimeMillis());
   }
 
   /**
