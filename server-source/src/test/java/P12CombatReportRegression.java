@@ -2389,6 +2389,8 @@ public final class P12CombatReportRegression {
             "BUFF_GLOBAL", "Aura", 1, 1, 60_000L, 0L, 0.0, 0.0, Map.of("Def", 5.0), true, true);
 
     Session playerA = new Session("p12-lifecycle-a", null, Stage.GAME);
+    playerA.villageEntry(false);
+    playerA.dungeonRunId("p12-lifecycle-run");
     playerA.playerSerial(801);
     Session playerB = new Session("p12-lifecycle-b", null, Stage.GAME);
     playerB.playerSerial(802);
@@ -5505,6 +5507,8 @@ public final class P12CombatReportRegression {
     Session playerA = new Session("p12-c15-playerA", null, Stage.GAME);
     playerA.characterId(8101);
     playerA.account("c15_tester_a");
+    playerA.villageEntry(false);
+    playerA.dungeonRunId("p12-c15-run");
     playerA.playerSerial(8101);
     playerA.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 500.0));
     playerA.combatPlayerHp(300.0);
