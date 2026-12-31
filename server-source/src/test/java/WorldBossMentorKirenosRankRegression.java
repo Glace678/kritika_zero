@@ -344,13 +344,7 @@ public final class WorldBossMentorKirenosRankRegression {
   }
 
   private static void seedKirenosRewardFixtures(Database db, P12WaveStateDao dao) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute("CREATE TABLE IF NOT EXISTS game_character ("
-          + "id INTEGER PRIMARY KEY, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
-      st.execute("INSERT OR REPLACE INTO game_character(id, gold, dia) VALUES"
-          + "(201, 1000, 0), (202, 2000, 0), (205, 5000, 0)");
-    }
-    // 仅有 CURRENT 赛季时无归档期数，应拒绝领奖
+    // 1) 仅有 CURRENT 赛季时无归档期数，应返回 Result=2
     RankingPersistenceService.recordDps(
         dao, 201, "KnightA", 1, 70, RankingPersistenceService.STAGE_GROUP_KIRENOS,
         "IronWing", 88000L, 25000L, true);
@@ -359,42 +353,48 @@ public final class WorldBossMentorKirenosRankRegression {
         db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
     check(asLong(noArchive, "Result") == 2L, "0x9914 rejected (2) when only CURRENT season exists");
 
+    // 2) 仅存在 GLOBAL 归档赛季（无任何 KIRENOS 归档记录）时，默认空赛季查询应返回 Result=2 且不落库
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT OR REPLACE INTO rank_dps_record VALUES"
+          + "(201,'KnightA',1,70,'GLOBAL','IronWing',999000,15000,1,'S2026_W2',3000)");
+    }
+    Map<String, Object> globalOnlySeason = dispatchAndDecode(
+        db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
+    check(asLong(globalOnlySeason, "Result") == 2L,
+        "0x9914 rejected (2) when only GLOBAL archived season exists");
+    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim") == 0L,
+        "0x9914 GLOBAL-only archived season writes no claim row");
+
     seedKirenosRewardFixtures(db);
   }
 
   private static void verifyKirenosRewardRejections(Database db) throws Exception {
     Session char201 = makeSession(201, "KnightA");
-    // 1) 仅有 GLOBAL 归档记录、无 KIRENOS 记录的玩家应返回 Result=3，无回执且金币不变
-    Map<String, Object> globalOnly = dispatchAndDecode(
-        db, makeSession(205, "GlobalOnly"), RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
-    check(asLong(globalOnly, "Result") == 3L, "0x9914 GLOBAL-only player rejected with Result=3");
-    check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim") == 0L,
-        "0x9914 GLOBAL-only rejection writes no claim row");
-    check(scalarCount(db, "SELECT gold FROM game_character WHERE id=205") == 5000L,
-        "0x9914 GLOBAL-only player gold unchanged");
-
-    // 2) 显式 CURRENT 与旧归档赛季 2026-03 均应返回 Result=2 且不落库
+    // 1) 显式 CURRENT 赛季应返回 Result=2
     Map<String, Object> explicitCurrent = dispatchAndDecode(
         db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, RoleListBuilder.wstr("CURRENT"));
     check(asLong(explicitCurrent, "Result") == 2L, "0x9914 explicit CURRENT rejected");
 
-    // GLOBAL-only character (201) rejected with Result=3 even though it has higher GLOBAL DPS
-    // and even though a newer archived season S2026_W2 has GLOBAL-only records
-    Map<String, Object> globalOnly2 = dispatchAndDecode(
+    // 2) 仅在 GLOBAL 榜有归档记录的角色（201）无论默认查询还是显式指定 GLOBAL-only 赛季 S2026_W2 均返回 Result=3
+    Map<String, Object> globalOnly = dispatchAndDecode(
         db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
-    check(asLong(globalOnly2, "Result") == 3L, "0x9914 GLOBAL-only player rejected with Result=3");
+    check(asLong(globalOnly, "Result") == 3L, "0x9914 GLOBAL-only player rejected with Result=3");
+    Map<String, Object> explicitGlobalSeason = dispatchAndDecode(
+        db, char201, RankingPersistenceService.OP_KIRENOS_REWARD, RoleListBuilder.wstr("S2026_W2"));
+    check(asLong(explicitGlobalSeason, "Result") == 3L,
+        "0x9914 explicit GLOBAL-only season rejected with Result=3");
     check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim WHERE character_id=201") == 0L,
         "GLOBAL-only player has no claim receipt");
     check(scalarCount(db, "SELECT gold FROM game_character WHERE id=201") == 1000L,
         "GLOBAL-only player gold unchanged");
 
-    // Unranked player rejected with Result=3
+    // 3) 未上榜玩家返回 Result=3
     Map<String, Object> unranked = dispatchAndDecode(
         db, makeSession(299, "Unranked"), RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
     check(asLong(unranked, "Result") == 3L, "0x9914 unranked player rejected with Result=3");
 
-    // Eligible KIRENOS rank-1 player (202): skips S2026_W2 (GLOBAL-only), claims S2026_W1
-    // Default tier 1-10 grants 500,000 gold; replay returns Result=4 without double-grant
+    // 4) 角色 202 在 S2026_W1 同时位于 KIRENOS 第 1 名与 GLOBAL 第 2 名，且更新赛季 S2026_W2 仅有 GLOBAL 记录：
+    //    领奖应跳过 S2026_W2 命中 S2026_W1，按 KIRENOS 第 1 名发放默认档位 500,000 金币并精确落库 claimed_rank=1
     Session char202 = makeSession(202, "KnightB");
     Map<String, Object> claim1 = dispatchAndDecode(
         db, char202, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
@@ -403,7 +403,7 @@ public final class WorldBossMentorKirenosRankRegression {
         "0x9914 KIRENOS rank-1 credited exact default tier gold (+500000)");
     check(scalarCount(db, "SELECT COUNT(*) FROM rank_kirenos_reward_claim "
         + "WHERE season_key='S2026_W1' AND character_id=202 AND claimed_rank=1") == 1L,
-        "rank_kirenos_reward_claim persisted exact KIRENOS claimed_rank=1");
+        "rank_kirenos_reward_claim persisted exact KIRENOS claimed_rank=1 (not GLOBAL rank 2)");
 
     Map<String, Object> claim2 = dispatchAndDecode(
         db, char202, RankingPersistenceService.OP_KIRENOS_REWARD, new byte[0]);
@@ -446,10 +446,11 @@ public final class WorldBossMentorKirenosRankRegression {
           + "(203,70,2000,NULL),"
           + "(204,70,2147483637,NULL),"
           + "(205,70,5000,NULL)");
-      // S2026_W1 has GLOBAL (201, highest DPS) + KIRENOS (202=rank1, 203=rank2, 204=rank3, 205=rank4)
-      // S2026_W2 is newer (updated_at=3000) but has ONLY GLOBAL rows -> must be skipped by KIRENOS
-      st.execute("INSERT INTO rank_dps_record VALUES"
+      // S2026_W1: GLOBAL(201=rank1, 202=rank2) + KIRENOS(202=rank1, 203=rank2, 204=rank3, 205=rank4)
+      // S2026_W2: 更新时间更新(3000)但仅有 GLOBAL 记录，默认领奖必须跳过它命中 S2026_W1
+      st.execute("INSERT OR REPLACE INTO rank_dps_record VALUES"
           + "(201,'KnightA',1,70,'GLOBAL','IronWing',999000,15000,1,'S2026_W1',2000),"
+          + "(202,'KnightB',2,70,'GLOBAL','DawnBlade',800000,18000,1,'S2026_W1',2000),"
           + "(201,'KnightA',1,70,'GLOBAL','IronWing',999000,15000,1,'S2026_W2',3000),"
           + "(202,'KnightB',2,70,'KIRENOS','DawnBlade',60000,30000,1,'S2026_W1',2000),"
           + "(203,'KnightC',2,70,'KIRENOS','DawnBlade',50000,31000,1,'S2026_W1',2000),"
