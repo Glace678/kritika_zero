@@ -35,6 +35,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L068_CashExchangeExpiryGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -783,24 +784,7 @@ final class P12CashExchange {
 
   static void assertOrderNotExpiredInTx(Connection connection, long orderId, long nowMillis)
       throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_cash_exchange_meta")) {
-      return;
-    }
-    String sql = "SELECT expires_at, status FROM p12_cash_exchange_meta WHERE order_id = ?";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, orderId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return;
-        }
-        long expiresAt = rows.getLong(1);
-        String status = rows.getString(2);
-        boolean activeStatus = "LISTED".equals(status) || "PARTIAL".equals(status);
-        if ((expiresAt > 0L && nowMillis >= expiresAt) || !activeStatus) {
-          throw new BusinessRejectionException("Exchange order expired");
-        }
-      }
-    }
+    L068_CashExchangeExpiryGuard.assertOrderNotExpiredFailClosed(connection, orderId, nowMillis);
   }
 
   private static boolean isExactRatio(long buyGold, long buyDia, long remGold, long remDia) {

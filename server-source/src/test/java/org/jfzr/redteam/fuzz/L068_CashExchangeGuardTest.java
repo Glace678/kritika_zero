@@ -1,5 +1,5 @@
 // 【模块职责】验证 L068 点券过期 fail-closed 守卫与孤儿托管双向巡检胶囊，复现 VECTOR_5 与 VECTOR_6 阻断/检出效果。
-// 【上游入口与下游输出】在隔离临时 SQLite 上独立运行，对比基线 P12CashExchange/P12MarketAudit 与 L068_CashExchangeExpiryGuard 行为。
+// 【上游入口与下游输出】在隔离临时 SQLite 上独立运行，验证已接线的 P12CashExchange/P12MarketAudit 与 L068_CashExchangeExpiryGuard 行为。
 // 【线程模型与不变量】单测独占临时目录并在结束后清理，不触碰正式数据库，校验巡检全程只读无副作用。
 // 【安全修改指南】编译后以 java -ea org.jfzr.redteam.fuzz.L068_CashExchangeGuardTest 运行。
 
@@ -18,6 +18,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12MarketAudit;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.redteam.guards.L068_CashExchangeExpiryGuard;
 import org.jfzr.redteam.guards.L068_CashExchangeExpiryGuard.OrphanEscrowPatrolResult;
 import org.jfzr.redteam.guards.L068_CashExchangeExpiryGuard.OrphanEscrowViolation;
@@ -111,7 +112,7 @@ public final class L068_CashExchangeGuardTest {
     }
   }
 
-  private static boolean baselineAllowsMissingMeta(Connection conn, long orderId, long nowMillis)
+  private static boolean wiredAllowsMissingMeta(Connection conn, long orderId, long nowMillis)
       throws Exception {
     Method method =
         Class.forName("org.jfzr.feature.P12CashExchange")
@@ -143,8 +144,8 @@ public final class L068_CashExchangeGuardTest {
               + ")");
       exec(conn, "INSERT INTO economy_cash_escrow(order_id, seller, gold, dia) VALUES (5001, 101, 1000, 100)");
 
-      boolean baselineAllowed = baselineAllowsMissingMeta(conn, 5001L, now);
-      check(baselineAllowed, "基线 P12CashExchange.assertOrderNotExpiredInTx 在缺行时确实静默放行");
+      boolean wiredAllowed = wiredAllowsMissingMeta(conn, 5001L, now);
+      check(!wiredAllowed, "接线后 P12CashExchange.assertOrderNotExpiredInTx 在缺行时必须 fail-closed 拦截");
 
       BusinessRejectionException rejected =
           expectThrows(
@@ -160,12 +161,59 @@ public final class L068_CashExchangeGuardTest {
     try (Database db = new Database(noTablePath.toString(), SoloBalance.VANILLA);
         Connection conn = db.open()) {
       createCashExchangeTables(conn, false);
+      check(
+          !wiredAllowsMissingMeta(conn, 5002L, now),
+          "接线后 P12CashExchange.assertOrderNotExpiredInTx 在缺表时同样必须 fail-closed 拦截");
       expectThrows(
           BusinessRejectionException.class,
           () -> L068_CashExchangeExpiryGuard.assertOrderNotExpiredFailClosed(conn, 5002L, now),
           "p12_cash_exchange_meta 表缺失时同样必须 fail-closed 拦截");
     }
     System.out.println("VECTOR_5_CASH_EXCHANGE_MISSING_META_BYPASS: guardBlocked=true => BLOCKED");
+  }
+
+  private static void testEndToEndDeletedMetaBuyRejected(Path dir) throws Exception {
+    String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+    System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
+    Path dbPath = dir.resolve("vector5-e2e-buy-reject.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      try (Connection conn = db.open()) {
+        exec(conn, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+            + " name TEXT, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+            + " delete_at TEXT, updated_at TEXT)");
+        exec(conn, "INSERT INTO game_character VALUES"
+            + " (101, 1, 'Seller', 10000, 100, NULL, 'now'),"
+            + " (102, 2, 'Buyer', 10000, 500, NULL, 'now')");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long expiredAt = System.currentTimeMillis() - 60_000L;
+      var listed = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 101, 1000L, 100L, expiredAt);
+      check(listed.applied(), "已过期测试挂单登记成功");
+      long orderId = listed.primaryId();
+      try (Connection conn = db.open()) {
+        exec(conn, "DELETE FROM p12_cash_exchange_meta WHERE order_id = " + orderId);
+      }
+      var buy = P12StockSaveBridge.buyCashExchangeGoldAtomic(dao, 102, orderId, "e2e-no-meta:" + orderId, 100L);
+      check(buy.outcome() == P12StockSaveBridge.Outcome.REJECTED, "删除过期元数据后吃单必须被 fail-closed 拒绝");
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT (SELECT status FROM p12_cash_exchange_order WHERE order_id=?),"
+                  + " (SELECT gold FROM game_character WHERE id=102),"
+                  + " (SELECT dia FROM game_character WHERE id=102)")) {
+        ps.setLong(1, orderId);
+        try (ResultSet rs = ps.executeQuery()) {
+          check(rs.next() && "LISTED".equals(rs.getString(1))
+              && rs.getLong(2) == 10000L && rs.getLong(3) == 500L,
+              "吃单被拒后订单状态与买家资金均保持不变");
+        }
+      }
+    } finally {
+      if (prevStockSync == null) {
+        System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+      } else {
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
+      }
+    }
   }
 
   private static void testValidActiveOrdersAllowed(Path dir) throws Exception {
@@ -251,13 +299,13 @@ public final class L068_CashExchangeGuardTest {
       }
 
       P12WaveStateDao dao = new P12WaveStateDao(db);
-      P12MarketAudit.ConservationPatrolReport baselineReport =
+      P12MarketAudit.ConservationPatrolReport patrolReport =
           P12MarketAudit.runConservationPatrol(dao);
       check(
-          baselineReport.passed()
-              && baselineReport.cashOrdersChecked() == 0
-              && baselineReport.violations() == 0,
-          "基线 P12MarketAudit 确实漏报 CANCELLED 残留 5000 金孤儿托管");
+          !patrolReport.passed()
+              && patrolReport.cashOrdersChecked() == 0
+              && patrolReport.violations() >= 1,
+          "接线后 P12MarketAudit.runConservationPatrol 必须检出 CANCELLED 残留 5000 金孤儿托管");
 
       OrphanEscrowPatrolResult guardReport = L068_CashExchangeExpiryGuard.inspectOrphanEscrows(dao);
       check(!guardReport.passed(), "胶囊巡检必须判定失败");
@@ -332,6 +380,12 @@ public final class L068_CashExchangeGuardTest {
       OrphanEscrowPatrolResult nullDaoResult =
           L068_CashExchangeExpiryGuard.inspectOrphanEscrows((P12WaveStateDao) null);
       check(!nullDaoResult.passed() && !nullDaoResult.violations().isEmpty(), "空 stateDao 巡检应 fail-closed");
+
+      P12MarketAudit.ConservationPatrolReport mixedPatrol =
+          P12MarketAudit.runConservationPatrol(new P12WaveStateDao(db));
+      check(
+          !mixedPatrol.passed() && mixedPatrol.cashOrdersChecked() == 1 && mixedPatrol.violations() == 2,
+          "接线后 runConservationPatrol 应放行正常 LISTED 并检出 SETTLED 与无主 2 条孤儿托管");
     }
   }
 
@@ -355,6 +409,7 @@ public final class L068_CashExchangeGuardTest {
     Path dir = Files.createTempDirectory("jfzr-l068-cash-exchange-guard-");
     try {
       testVector5MissingMetaBypassBlocked(dir);
+      testEndToEndDeletedMetaBuyRejected(dir);
       testValidActiveOrdersAllowed(dir);
       testExpiryBoundaryAndInvalidStatusBlocked(dir);
       testVector6CancelledOrphanEscrowDetected(dir);
