@@ -17,6 +17,10 @@ import java.util.*;
 public final class AdminSupport {
   private AdminSupport() {}
 
+  static String normalizeAccountKey(String raw) {
+    return raw == null ? "" : raw.strip().toLowerCase(Locale.ROOT);
+  }
+
   public static void check(boolean ok, String code) {
     if (!ok) {
       throw new IllegalArgumentException(code);

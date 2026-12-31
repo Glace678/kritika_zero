@@ -154,6 +154,11 @@ final class GmDataOperations {
         connection,
         "CREATE INDEX IF NOT EXISTS idx_p9_gm_mail_dispatches_actor_sent "
             + "ON p9_gm_mail_dispatches(lower(actor), sent_at)");
+    normalizeLegacyMailDispatchActors(connection);
+    update(
+        connection,
+        "CREATE INDEX IF NOT EXISTS idx_p9_gm_mail_dispatches_actor_sent_exact "
+            + "ON p9_gm_mail_dispatches(actor, sent_at)");
     update(
         connection,
         "CREATE TABLE IF NOT EXISTS p9_character_mutes("
@@ -181,45 +186,93 @@ final class GmDataOperations {
             + "created_at INTEGER NOT NULL)");
   }
 
+  private static int legacyRoleOrder(String role) {
+    return switch (role) {
+      case "VIEWER" -> 0;
+      case "GM_OPERATOR" -> 1;
+      case "SUPER_ADMIN" -> 2;
+      default -> 3;
+    };
+  }
+
+  private static int compareLegacyRoleRow(Map<String, Object> left, Map<String, Object> right) {
+    int grantedCmp =
+        Long.compare(
+            ((Number) right.get("granted_at")).longValue(),
+            ((Number) left.get("granted_at")).longValue());
+    if (grantedCmp != 0) {
+      return grantedCmp;
+    }
+    int roleCmp =
+        Integer.compare(
+            legacyRoleOrder(String.valueOf(left.get("role"))),
+            legacyRoleOrder(String.valueOf(right.get("role"))));
+    if (roleCmp != 0) {
+      return roleCmp;
+    }
+    return Long.compare(
+        ((Number) right.get("rowid")).longValue(),
+        ((Number) left.get("rowid")).longValue());
+  }
+
   private static void normalizeLegacyGmRoles(Connection connection) throws SQLException {
-    long dirtyCount =
-        scalar(
-            connection,
-            "SELECT COUNT(*) FROM ("
-                + "SELECT 1 FROM p9_gm_roles WHERE account <> LOWER(account) "
-                + "UNION ALL "
-                + "SELECT 1 FROM p9_gm_roles GROUP BY LOWER(account) HAVING COUNT(*) > 1)");
-    if (dirtyCount == 0L) {
+    var allRows =
+        rows(connection, "SELECT rowid, account, role, granted_at, granted_by FROM p9_gm_roles");
+    if (allRows.isEmpty()) {
       return;
     }
-    var allRows =
-        rows(
-            connection,
-            "SELECT LOWER(account) AS lower_account, account, role, granted_at, granted_by "
-                + "FROM p9_gm_roles "
-                + "ORDER BY LOWER(account) ASC, granted_at DESC, "
-                + "CASE role WHEN 'VIEWER' THEN 0 WHEN 'GM_OPERATOR' THEN 1 "
-                + "WHEN 'SUPER_ADMIN' THEN 2 ELSE 3 END ASC, rowid DESC");
-    Set<String> processed = new HashSet<>();
+    Map<String, List<Map<String, Object>>> grouped = new LinkedHashMap<>();
     for (var row : allRows) {
-      String lowerAccount = String.valueOf(row.get("lower_account"));
-      if (!processed.add(lowerAccount)) {
+      Object rawAccount = row.get("account");
+      String key = rawAccount == null ? "" : normalizeAccountKey(String.valueOf(rawAccount));
+      if (!key.isEmpty()) {
+        grouped.computeIfAbsent(key, ignored -> new ArrayList<>()).add(row);
+      }
+    }
+    for (var entry : grouped.entrySet()) {
+      String normalizedAccount = entry.getKey();
+      List<Map<String, Object>> group = entry.getValue();
+      if (group.size() == 1 && normalizedAccount.equals(String.valueOf(group.getFirst().get("account")))) {
         continue;
       }
-      update(
-          connection,
-          "DELETE FROM p9_gm_roles WHERE LOWER(account)=? AND account<>?",
-          lowerAccount,
-          lowerAccount);
+      group.sort(GmDataOperations::compareLegacyRoleRow);
+      var winner = group.getFirst();
+      for (var row : group) {
+        String rawAccount = String.valueOf(row.get("account"));
+        if (!normalizedAccount.equals(rawAccount)) {
+          update(connection, "DELETE FROM p9_gm_roles WHERE account = ?", rawAccount);
+        }
+      }
       update(
           connection,
           "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) VALUES(?,?,?,?) "
               + "ON CONFLICT(account) DO UPDATE SET role=excluded.role,"
               + "granted_at=excluded.granted_at,granted_by=excluded.granted_by",
-          lowerAccount,
-          String.valueOf(row.get("role")),
-          ((Number) row.get("granted_at")).longValue(),
-          String.valueOf(row.get("granted_by")));
+          normalizedAccount,
+          String.valueOf(winner.get("role")),
+          ((Number) winner.get("granted_at")).longValue(),
+          String.valueOf(winner.get("granted_by")));
+    }
+  }
+
+  private static void normalizeLegacyMailDispatchActors(Connection connection) throws SQLException {
+    for (var row : rows(connection, "SELECT DISTINCT actor FROM p9_gm_mail_dispatches")) {
+      Object raw = row.get("actor");
+      if (raw == null) {
+        continue;
+      }
+      String actor = String.valueOf(raw);
+      String normalized = normalizeAccountKey(actor);
+      if (normalized.isEmpty()) {
+        normalized = "unknown";
+      }
+      if (!actor.equals(normalized)) {
+        update(
+            connection,
+            "UPDATE p9_gm_mail_dispatches SET actor = ? WHERE actor = ?",
+            normalized,
+            actor);
+      }
     }
   }
 

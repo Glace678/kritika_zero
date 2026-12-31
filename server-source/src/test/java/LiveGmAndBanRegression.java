@@ -156,6 +156,7 @@ public final class LiveGmAndBanRegression {
       verifyLoginAuditFailureRollsBackSessionAndOmitsCookie(dir, sessions);
       verifyConcurrentMuteAndReloadConsistency(dir, sessions);
       verifyMailQuotaRestartAndRollbackConsistency(dir, sessions);
+      verifyUnicodeAccountKeyNormalizationAndGuards(dir, sessions);
     } finally {
       cleanFixture(dir);
     }
@@ -4808,6 +4809,352 @@ public final class LiveGmAndBanRegression {
                 form("action", "send_mail", "owner", "10", "title", "满额超限", "gold", "10"));
         ok(eleventhRes.statusCode() == 400, "11th send_mail rejected 400 after full 10 succeeded");
       }
+    }
+  }
+
+  private static void verifyUnicodeAccountKeyNormalizationAndGuards(
+      Path dir, SessionManager sessions) throws Exception {
+    verifyUnicodeSuperAdminProtectionAndUnban(dir, sessions);
+    verifyUnicodeMailQuotaWindow(dir, sessions);
+    verifyUnicodeLegacyDataMigration(dir);
+  }
+
+  private static void verifyUnicodeSuperAdminProtectionAndUnban(
+      Path dir, SessionManager sessions) throws Exception {
+    Path dbFile = dir.resolve("unicode-superadmin-guard.db");
+    Class<?> guardsClass = Class.forName("org.jfzr.admin.GmEnforcementGuards");
+    var isProtectedMethod =
+        guardsClass.getDeclaredMethod("isProtectedAccount", java.sql.Connection.class, String.class);
+    isProtectedMethod.setAccessible(true);
+    Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+    Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+    Class<?> deniedClass = Class.forName("org.jfzr.admin.AdminAuth$Denied");
+    var valueOf = roleClass.getDeclaredMethod("valueOf", String.class);
+    valueOf.setAccessible(true);
+    var loginCtor =
+        loginClass.getDeclaredConstructor(
+            String.class, roleClass, String.class, long.class, String.class);
+    loginCtor.setAccessible(true);
+    var execMethod = LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+    execMethod.setAccessible(true);
+
+    try (Database uDb = new Database(dbFile.toString())) {
+      uDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(uDb);
+      seedFixture(uDb);
+      try (var conn = uDb.open()) {
+        AdminSupport.update(
+            conn, "INSERT INTO account(id,login,cash_point) VALUES(301,'Üadmin',100)");
+        AdminSupport.update(
+            conn,
+            "INSERT INTO game_character(id,account_id,slot_index,name,level,class_id,exp,gold) "
+                + "VALUES(3010,301,0,'UnicodeBoss',50,1,1000,1000)");
+      }
+      LiveGmOperator.grantGmRole(uDb, "Üadmin", "SUPER_ADMIN", "system");
+
+      try (var conn = uDb.open()) {
+        ok(
+            Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "Üadmin")),
+            "非 ASCII 超管 Üadmin 应被 isProtectedAccount 识别");
+        ok(
+            Boolean.TRUE.equals(isProtectedMethod.invoke(null, conn, "üadmin")),
+            "非 ASCII 超管 üadmin 应被 isProtectedAccount 识别");
+      }
+
+      var bossChannel = new EmbeddedChannel();
+      var bossSession = new Session(sessions.nextId(), bossChannel, Stage.GAME);
+      bossSession.account("Üadmin");
+      bossSession.characterId(3010);
+      sessions.add(bossSession);
+      var engine = new SqliteWriteBatchEngine(uDb, 8, 3);
+      var gm = new LiveGmOperator(uDb, sessions, engine);
+      try {
+        Object opRole = valueOf.invoke(null, "GM_OPERATOR");
+        Object superRole = valueOf.invoke(null, "SUPER_ADMIN");
+        Object opLogin =
+            loginCtor.newInstance("operator", opRole, "", AdminSupport.now() + 300, "127.0.0.1");
+        Object unicodeSuperLogin =
+            loginCtor.newInstance("Üadmin", superRole, "", AdminSupport.now() + 300, "127.0.0.1");
+
+        // GM_OPERATOR 尝试封禁 ACCOUNT=Üadmin 必须被拒且零封禁写入
+        boolean banDenied = false;
+        try {
+          execMethod.invoke(
+              gm,
+              opLogin,
+              Map.of(
+                  "action", "ban",
+                  "target_type", "ACCOUNT",
+                  "target_value", "Üadmin",
+                  "duration", "600",
+                  "reason", "绕过测试"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          banDenied = deniedClass.isInstance(ite.getCause());
+        }
+        ok(banDenied, "GM_OPERATOR 封禁非 ASCII 超管 ACCOUNT=Üadmin 必须被拒绝");
+        try (var conn = uDb.open()) {
+          ok(
+              AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans WHERE active=1") == 0,
+              "拒绝封禁非 ASCII 超管后应零封禁写入");
+        }
+
+        // GM_OPERATOR 尝试踢出/禁言其绑定角色必须被拒
+        boolean kickDenied = false;
+        try {
+          execMethod.invoke(
+              gm,
+              opLogin,
+              Map.of("action", "kick", "target_type", "CHARACTER", "target_value", "3010"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          kickDenied = deniedClass.isInstance(ite.getCause());
+        }
+        ok(kickDenied, "GM_OPERATOR 踢出非 ASCII 超管角色必须被拒绝");
+        ok(!bossSession.isRevoked(), "被保护的非 ASCII 超管会话未被踢出");
+
+        boolean muteDenied = false;
+        try {
+          execMethod.invoke(
+              gm, opLogin, Map.of("action", "mute", "id", "3010", "seconds", "300"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          muteDenied = deniedClass.isInstance(ite.getCause());
+        }
+        ok(muteDenied, "GM_OPERATOR 禁言非 ASCII 超管角色必须被拒绝");
+        ok(!ServerTuning.silenced(uDb, 3010L), "被保护的非 ASCII 超管角色未被禁言");
+
+        // 由 Üadmin 签发封禁后，GM_OPERATOR 尝试 unban 必须被 protected_ban_issuer 拒绝
+        @SuppressWarnings("unchecked")
+        Map<String, Object> banResp =
+            (Map<String, Object>)
+                execMethod.invoke(
+                    gm,
+                    unicodeSuperLogin,
+                    Map.of(
+                        "action", "ban",
+                        "target_type", "ACCOUNT",
+                        "target_value", "player2",
+                        "duration", "600",
+                        "reason", "超管签发"));
+        long banId = ((Number) banResp.get("banId")).longValue();
+        boolean unbanDenied = false;
+        try {
+          execMethod.invoke(
+              gm, opLogin, Map.of("action", "unban", "ban_id", String.valueOf(banId)));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          unbanDenied = deniedClass.isInstance(ite.getCause());
+        }
+        ok(unbanDenied, "GM_OPERATOR 解封由 Üadmin 签发的封禁必须被拒绝");
+        try (var conn = uDb.open()) {
+          var deniedRows =
+              AdminSupport.rows(
+                  conn,
+                  "SELECT after_json FROM p9_admin_audit_log "
+                      + "WHERE action='unban_denied' ORDER BY id DESC LIMIT 1");
+          ok(
+              !deniedRows.isEmpty()
+                  && String.valueOf(deniedRows.getFirst().get("after_json"))
+                      .contains("protected_ban_issuer"),
+              "解封拒绝审计必须记录 protected_ban_issuer");
+          ok(LiveGmOperator.verifyAuditChain(conn), "非 ASCII 超管保护测试后审计链完整");
+        }
+      } finally {
+        gm.close();
+        engine.close();
+        sessions.remove(bossSession);
+        bossChannel.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void verifyUnicodeMailQuotaWindow(Path dir, SessionManager sessions)
+      throws Exception {
+    Path dbFile = dir.resolve("unicode-mail-quota.db");
+    Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+    Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+    var valueOf = roleClass.getDeclaredMethod("valueOf", String.class);
+    valueOf.setAccessible(true);
+    var loginCtor =
+        loginClass.getDeclaredConstructor(
+            String.class, roleClass, String.class, long.class, String.class);
+    loginCtor.setAccessible(true);
+    var execMethod = LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+    execMethod.setAccessible(true);
+
+    try (Database qDb = new Database(dbFile.toString())) {
+      qDb.applySchema();
+      org.jfzr.data.EquipmentMigration.apply(qDb);
+      seedFixture(qDb);
+      var engine = new SqliteWriteBatchEngine(qDb, 8, 3);
+      var gm = new LiveGmOperator(qDb, sessions, engine);
+      try {
+        Object opRole = valueOf.invoke(null, "GM_OPERATOR");
+        Object upperOp =
+            loginCtor.newInstance("Üoperator", opRole, "", AdminSupport.now() + 300, "127.0.0.1");
+        Object lowerOp =
+            loginCtor.newInstance("üoperator", opRole, "", AdminSupport.now() + 300, "127.0.0.1");
+
+        for (int i = 1; i <= 10; i++) {
+          @SuppressWarnings("unchecked")
+          Map<String, Object> resp =
+              (Map<String, Object>)
+                  execMethod.invoke(
+                      gm,
+                      upperOp,
+                      Map.of(
+                          "action", "send_mail",
+                          "owner", "10",
+                          "title", "Unicode配额" + i,
+                          "gold", "10"));
+          ok(Boolean.TRUE.equals(resp.get("ok")), "Üoperator 第 " + i + " 次发信应成功");
+        }
+
+        // 第 11 次必须抛出 IllegalArgumentException("mail_quota_exceeded")
+        boolean eleventhRejected = false;
+        try {
+          execMethod.invoke(
+              gm,
+              upperOp,
+              Map.of(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "Unicode超额11",
+                  "gold", "10"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          eleventhRejected =
+              ite.getCause() instanceof IllegalArgumentException iae
+                  && "mail_quota_exceeded".equals(iae.getMessage());
+        }
+        ok(eleventhRejected, "Üoperator 第 11 次发信必须抛出 mail_quota_exceeded");
+
+        // 混合大小写变体 üoperator 在同一窗口发起第 12 次同样被拒
+        boolean twelfthRejected = false;
+        try {
+          execMethod.invoke(
+              gm,
+              lowerOp,
+              Map.of(
+                  "action", "send_mail",
+                  "owner", "10",
+                  "title", "Unicode超额12",
+                  "gold", "10"));
+        } catch (java.lang.reflect.InvocationTargetException ite) {
+          twelfthRejected =
+              ite.getCause() instanceof IllegalArgumentException iae
+                  && "mail_quota_exceeded".equals(iae.getMessage());
+        }
+        ok(twelfthRejected, "üoperator 变体第 12 次发信同样必须抛出 mail_quota_exceeded");
+
+        try (var conn = qDb.open()) {
+          ok(
+              AdminSupport.scalar(conn, "SELECT COUNT(*) FROM track2_mail") == 10L,
+              "超额拒绝后零新邮件写入，总计 10 封");
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE actor='üoperator'")
+                  == 10L,
+              "p9_gm_mail_dispatches.actor 应持久化为规范化小写键 üoperator");
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_admin_audit_log "
+                          + "WHERE action='send_mail_denied' AND actor='Üoperator'")
+                  == 1L,
+              "Üoperator 超额拒绝应记录保留原始展示名的 send_mail_denied 审计");
+          ok(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_admin_audit_log "
+                          + "WHERE action='send_mail_denied' AND actor='üoperator'")
+                  == 1L,
+              "üoperator 变体超额拒绝同样记录 send_mail_denied 审计");
+          ok(LiveGmOperator.verifyAuditChain(conn), "非 ASCII 发信配额测试后审计链完整");
+        }
+      } finally {
+        gm.close();
+        engine.close();
+      }
+    }
+  }
+
+  private static void verifyUnicodeLegacyDataMigration(Path dir) throws Exception {
+    Class<?> dataOpsClass = Class.forName("org.jfzr.admin.GmDataOperations");
+    var ensureSchemaMethod =
+        dataOpsClass.getDeclaredMethod("ensureSchema", java.sql.Connection.class);
+    ensureSchemaMethod.setAccessible(true);
+
+    Path legacyDbPath = dir.resolve("unicode-legacy-migration.db");
+    try (Database legacyDb = new Database(legacyDbPath.toString());
+        var conn = legacyDb.open()) {
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE p9_gm_roles("
+              + "account TEXT PRIMARY KEY, "
+              + "role TEXT NOT NULL CHECK(role IN ('SUPER_ADMIN','GM_OPERATOR','VIEWER')), "
+              + "granted_at INTEGER NOT NULL, granted_by TEXT NOT NULL)");
+      AdminSupport.update(
+          conn,
+          "CREATE TABLE p9_gm_mail_dispatches("
+              + "mail_id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, actor TEXT NOT NULL, "
+              + "batch_milestone INTEGER NOT NULL, sent_at INTEGER NOT NULL, recalled_at INTEGER)");
+
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('Ülegacy','SUPER_ADMIN',1500,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('Édup','SUPER_ADMIN',1000,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_roles(account,role,granted_at,granted_by) "
+              + "VALUES('édup','VIEWER',1000,'admin')");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_mail_dispatches(mail_id,owner,actor,batch_milestone,sent_at) "
+              + "VALUES(1,10,'Üop',-100,1700000000)");
+      AdminSupport.update(
+          conn,
+          "INSERT INTO p9_gm_mail_dispatches(mail_id,owner,actor,batch_milestone,sent_at) "
+              + "VALUES(2,10,'Üop',-101,1700000001)");
+
+      ensureSchemaMethod.invoke(null, conn);
+      // 再次调用验证幂等性
+      ensureSchemaMethod.invoke(null, conn);
+
+      var legacyRows =
+          AdminSupport.rows(conn, "SELECT account, role FROM p9_gm_roles WHERE account='ülegacy'");
+      ok(
+          legacyRows.size() == 1 && "SUPER_ADMIN".equals(legacyRows.getFirst().get("role")),
+          "历史非 ASCII 角色 Ülegacy 应规范化为 ülegacy");
+      ok(
+          AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_roles WHERE account='Ülegacy'")
+              == 0L,
+          "规范化后不应残留未折叠键 Ülegacy");
+
+      var dupRows =
+          AdminSupport.rows(conn, "SELECT account, role FROM p9_gm_roles WHERE account='édup'");
+      ok(
+          dupRows.size() == 1 && "VIEWER".equals(dupRows.getFirst().get("role")),
+          "历史非 ASCII 重复键 Édup/édup 同时间戳应按保守降权规则保留 VIEWER");
+
+      ok(
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE actor='üop'")
+              == 2L,
+          "历史发信记录 actor=Üop 应批量规范化为 üop");
+      ok(
+          AdminSupport.scalar(
+                  conn, "SELECT COUNT(*) FROM p9_gm_mail_dispatches WHERE actor='Üop'")
+              == 0L,
+          "规范化后不应残留 actor=Üop");
+      ok(
+          AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                      + "AND name='idx_p9_gm_mail_dispatches_actor_sent_exact'")
+              == 1L,
+          "应创建精确索引 idx_p9_gm_mail_dispatches_actor_sent_exact");
     }
   }
 }

@@ -22,21 +22,17 @@ final class GmEnforcementGuards {
   private GmEnforcementGuards() {}
 
   static boolean isProtectedAccount(Connection connection, String account) throws SQLException {
-    if (account == null || account.isBlank()) {
+    String normalized = normalizeAccountKey(account);
+    if (normalized.isEmpty()) {
       return false;
     }
-    String normalized = account.trim();
-    if ("admin".equalsIgnoreCase(normalized)) {
+    if ("admin".equals(normalized)) {
       return true;
     }
     if (!tableExists(connection, "p9_gm_roles")) {
       return false;
     }
-    return scalar(
-            connection,
-            "SELECT COUNT(*) FROM p9_gm_roles WHERE LOWER(account)=LOWER(?) AND role='SUPER_ADMIN'",
-            normalized)
-        > 0;
+    return hasRole(connection, normalized, "SUPER_ADMIN");
   }
 
   static boolean isProtectedCharacter(
@@ -81,27 +77,44 @@ final class GmEnforcementGuards {
 
   static boolean canOperatorUnban(Connection connection, AdminAuth.Login user, String issuer)
       throws SQLException {
-    if (issuer == null || issuer.isBlank()) {
+    String normalizedIssuer = normalizeAccountKey(issuer);
+    if (normalizedIssuer.isEmpty()) {
       return false;
     }
-    String who = issuer.trim();
-    if ("fairplay-engine".equalsIgnoreCase(who) || "system".equalsIgnoreCase(who)) {
+    if ("fairplay-engine".equals(normalizedIssuer) || "system".equals(normalizedIssuer)) {
       return false;
     }
-    if (isProtectedAccount(connection, who)) {
+    if (isProtectedAccount(connection, normalizedIssuer)) {
       return false;
     }
-    if (who.equalsIgnoreCase(user.user()) || "operator".equalsIgnoreCase(who)) {
+    String normalizedUser = user == null ? "" : normalizeAccountKey(user.user());
+    if (normalizedIssuer.equals(normalizedUser) || "operator".equals(normalizedIssuer)) {
       return true;
     }
     if (!tableExists(connection, "p9_gm_roles")) {
       return false;
     }
-    return scalar(
+    return hasRole(connection, normalizedIssuer, "GM_OPERATOR");
+  }
+
+  private static boolean hasRole(
+      Connection connection, String normalizedAccount, String role) throws SQLException {
+    if (scalar(
             connection,
-            "SELECT COUNT(*) FROM p9_gm_roles WHERE LOWER(account)=LOWER(?) AND role='GM_OPERATOR'",
-            who)
-        > 0;
+            "SELECT COUNT(*) FROM p9_gm_roles WHERE account = ? AND role = ?",
+            normalizedAccount,
+            role)
+        > 0) {
+      return true;
+    }
+    for (var row : rows(connection, "SELECT account FROM p9_gm_roles WHERE role = ?", role)) {
+      Object rawAccount = row.get("account");
+      if (rawAccount != null
+          && normalizedAccount.equals(normalizeAccountKey(String.valueOf(rawAccount)))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static String validateBanIp(String targetValue, Set<String> adminBindHosts) {
