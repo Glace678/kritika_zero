@@ -249,7 +249,7 @@ public final class Phase9Auction {
           db, conn -> executeBid(conn, bidderId, listingId, bidAmount, nowSec));
     } catch (P12MarketAudit.SameAccountTradeException blocked) {
       P12MarketAudit.recordAuditEvent(
-          db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
+          db, blocked.auditEventId(), "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
           blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
           "same-account auction bid blocked");
       throw blocked;
@@ -266,9 +266,10 @@ public final class Phase9Auction {
     Listing listing = loadListing(conn, listingId);
     require("ACTIVE".equals(listing.status()) && nowSec < listing.expiresAt());
     if (AuctionListingStore.isSameAccount(conn, listing.sellerId(), bidderId)) {
-      P12MarketAudit.logSameAccountBlocked(conn, "AUCTION_BID", listing.sellerId(), bidderId, listingId);
+      long eventId = P12MarketAudit.logSameAccountBlockedWithId(
+          conn, "AUCTION_BID", listing.sellerId(), bidderId, listingId);
       throw new P12MarketAudit.SameAccountTradeException(
-          "AUCTION_BID", listingId, listing.sellerId(), bidderId);
+          "AUCTION_BID", listingId, listing.sellerId(), bidderId, eventId);
     }
     require(listing.buyoutPrice() == 0L || bidAmount < listing.buyoutPrice());
     long minBid = listing.currentBid() > 0L
@@ -337,7 +338,7 @@ public final class Phase9Auction {
       return settlement;
     } catch (P12MarketAudit.SameAccountTradeException blocked) {
       P12MarketAudit.recordAuditEvent(
-          db, "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
+          db, blocked.auditEventId(), "SAME_ACCOUNT_BLOCK", blocked.channel(), blocked.refId(),
           blocked.sellerId(), blocked.buyerId(), "", 0L, 0L, 0.0, true,
           "same-account auction buyout blocked");
       throw blocked;
@@ -350,7 +351,7 @@ public final class Phase9Auction {
   private static void recordAbnormalPriceBlocked(
       Database db, P12MarketAudit.AbnormalPriceBlockedException blocked) {
     P12MarketAudit.recordAuditEvent(
-        db, "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
+        db, blocked.auditEventId(), "ABNORMAL_PRICE", blocked.channel(), blocked.refId(),
         blocked.sellerId(), blocked.buyerId(), blocked.itemId(),
         blocked.unitPrice(), blocked.referencePrice(), blocked.deviationRatio(), true,
         "hard-blocked by price deviation threshold");
@@ -447,9 +448,10 @@ public final class Phase9Auction {
         && listing.buyoutPrice() > 0L
         && listing.buyoutPrice() <= Integer.MAX_VALUE);
     if (AuctionListingStore.isSameAccount(conn, listing.sellerId(), buyerId)) {
-      P12MarketAudit.logSameAccountBlocked(conn, "AUCTION_BUYOUT", listing.sellerId(), buyerId, listingId);
+      long eventId = P12MarketAudit.logSameAccountBlockedWithId(
+          conn, "AUCTION_BUYOUT", listing.sellerId(), buyerId, listingId);
       throw new P12MarketAudit.SameAccountTradeException(
-          "AUCTION_BUYOUT", listingId, listing.sellerId(), buyerId);
+          "AUCTION_BUYOUT", listingId, listing.sellerId(), buyerId, eventId);
     }
     P12MarketAudit.auditAuctionDealPrice(
         conn, "AUCTION_BUYOUT", listingId, listing.sellerId(), buyerId,

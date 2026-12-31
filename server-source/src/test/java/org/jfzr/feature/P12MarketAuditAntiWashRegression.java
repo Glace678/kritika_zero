@@ -262,7 +262,7 @@ public final class P12MarketAuditAntiWashRegression {
       var buyoutByBob = Phase9Auction.buyout(db, 201L, listing1.listingId(), 2004L);
       check("SOLD".equals(buyoutByBob.status()), "cross-account buyout succeeds");
 
-      // 2. AuctionEscrow: same-account material buy blocked with zero gold movement
+      // 2. AuctionEscrow: 真实 WriteTxn (BEGIN IMMEDIATE) 回滚下同账号拦截，审计仍须可靠落盘
       exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
           + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) "
           + "VALUES(101,0,0,7001,0,'Material_Ore_01',13,'LOW',100.0,10,0,3)");
@@ -274,19 +274,21 @@ public final class P12MarketAuditAntiWashRegression {
       }
       long aliceMainBeforeEscrow = wallet(db, 101L)[0];
       long aliceAltBeforeEscrow = wallet(db, 102L)[0];
-      try (Connection conn = db.open()) {
+      try (Connection conn = db.open();
+          WriteTxn ignored = new WriteTxn(conn)) {
         expectThrows(
             P12MarketAudit.SameAccountTradeException.class,
             () -> AuctionEscrow.settle(conn, 102L, escrowOrder, 2, 2005L, false),
-            "same-account AuctionEscrow buy rejected");
+            "same-account AuctionEscrow buy rejected inside WriteTxn");
       }
+      P12MarketAudit.flushPendingAuditEventsForTest();
       check(wallet(db, 101L)[0] == aliceMainBeforeEscrow && wallet(db, 102L)[0] == aliceAltBeforeEscrow,
           "zero gold movement after same-account AuctionEscrow rejection");
       check(queryLong(db, "SELECT qty FROM economy_auction_escrow WHERE oid=?", escrowOrder) == 5L,
           "escrow quantity unchanged after same-account rejection");
       check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='SAME_ACCOUNT_BLOCK'"
           + " AND channel='AUCTION_ESCROW' AND seller_id=101 AND buyer_id=102 AND blocked=1") == 1L,
-          "same-account AuctionEscrow rejection persisted in audit log");
+          "same-account AuctionEscrow rejection persisted in audit log after WriteTxn rollback");
 
       // Cross-account AuctionEscrow buy succeeds
       try (Connection conn = db.open()) {
@@ -588,8 +590,131 @@ public final class P12MarketAuditAntiWashRegression {
         System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
       }
 
+      P12MarketAudit.flushPendingAuditEventsForTest();
       check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1") == 4L,
-          "all 4 online 0x3356 market blocks persisted in p12_market_audit_log");
+          "all 4 online 0x3356 market blocks persisted in p12_market_audit_log without duplicates");
+    }
+  }
+
+  private static void testDirectWriteTxnRollbackPersistsHardBlockAudit(Path dir) throws Exception {
+    Path dbPath = dir.resolve("direct-writetxn-rollback-audit.db");
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    long fixedEpoch = 6_000L;
+    Clock clock = Clock.fixed(Instant.ofEpochSecond(fixedEpoch), ZoneOffset.UTC);
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(props))) {
+      seedFullSchema(db);
+      Phase9Endgame.install(db);
+      exec(db, "UPDATE game_character SET gold=500000 WHERE id IN (101, 102, 201)");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab) VALUES"
+          + "(101,0,0,9301,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0),"
+          + "(101,1,1,9302,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,2,2,9303,0,'Equip_Cold_01',11,'RARE',100.0,1,0,0),"
+          + "(101,0,0,9401,0,'Material_Ore_01',13,'LOW',100.0,20,0,3),"
+          + "(101,1,1,9402,0,'Material_Ore_01',13,'LOW',100.0,10,0,3)");
+
+      Phase9Endgame aliceAlt = new Phase9Endgame(db, 102L, dir.toString(), clock);
+      Phase9Endgame bobMain = new Phase9Endgame(db, 201L, dir.toString(), clock);
+
+      // 1. 真实 WriteTxn 包裹 AuctionMarket.settleDisplayedListing 触发同账号硬拦截
+      var sameAccEquip = Phase9Auction.listItem(db, 101L, 0, 0, 1, 5000L, 1000L, 1, fixedEpoch);
+      long sameAccEquipOid = -AuctionMarket.FULL_LISTING_OFFSET - sameAccEquip.listingId();
+      try (Connection conn = db.open();
+          WriteTxn ignored = new WriteTxn(conn)) {
+        expectThrows(
+            P12MarketAudit.SameAccountTradeException.class,
+            () -> new AuctionMarket(aliceAlt)
+                .settleDisplayedListing(conn, onlineBuyRequest(sameAccEquipOid, 1)),
+            "direct WriteTxn settleDisplayedListing same-account block");
+      }
+      P12MarketAudit.flushPendingAuditEventsForTest();
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='SAME_ACCOUNT_BLOCK'"
+              + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101 AND buyer_id=102"
+              + " AND blocked=1",
+          sameAccEquip.listingId()) == 1L,
+          "WriteTxn rollback preserves SAME_ACCOUNT_BLOCK from AuctionMarket.settleDisplayedListing");
+
+      // 2. 先建立 Equip_Cold_01 基准价 (1000)，再在真实 WriteTxn 中经 settleDisplayedListing 触发异常价硬拦截
+      var baseEquip = Phase9Auction.listItem(db, 101L, 0, 1, 1, 1000L, 100L, 1, fixedEpoch);
+      Phase9Auction.buyout(db, 201L, baseEquip.listingId(), fixedEpoch + 1L);
+      var extremeEquip = Phase9Auction.listItem(db, 101L, 0, 2, 1, 100_000L, 100L, 1, fixedEpoch);
+      long extremeEquipOid = -AuctionMarket.FULL_LISTING_OFFSET - extremeEquip.listingId();
+
+      // 同步准备材料托管单（正常价 200 与 100 倍高价 20000）
+      long matRow1 = queryLong(db, "SELECT id FROM character_inventory WHERE character_id=101 AND item_serial=9401");
+      long matRow2 = queryLong(db, "SELECT id FROM character_inventory WHERE character_id=101 AND item_serial=9402");
+      long baseEscrowOrder;
+      long extremeEscrowOrder;
+      try (Connection conn = db.open()) {
+        AuctionEscrow.register(conn, 101L, matRow1, 5, 200L, fixedEpoch + 3600L);
+        baseEscrowOrder = queryLong(db, "SELECT oid FROM p9_trades WHERE owner=101 ORDER BY oid DESC LIMIT 1");
+        AuctionEscrow.register(conn, 101L, matRow2, 5, 20_000L, fixedEpoch + 3600L);
+        extremeEscrowOrder = queryLong(db, "SELECT oid FROM p9_trades WHERE owner=101 ORDER BY oid DESC LIMIT 1");
+      }
+
+      // 3. 真实 WriteTxn 包裹 AuctionMarket.stockTrade 触发同账号硬拦截
+      try (Connection conn = db.open();
+          WriteTxn ignored = new WriteTxn(conn)) {
+        expectThrows(
+            P12MarketAudit.SameAccountTradeException.class,
+            () -> new AuctionMarket(aliceAlt).stockTrade(conn, onlineBuyRequest(-baseEscrowOrder, 2)),
+            "direct WriteTxn stockTrade same-account block");
+      }
+      P12MarketAudit.flushPendingAuditEventsForTest();
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='SAME_ACCOUNT_BLOCK'"
+              + " AND channel='AUCTION_ESCROW' AND ref_id=? AND seller_id=101 AND buyer_id=102"
+              + " AND blocked=1",
+          baseEscrowOrder) == 1L,
+          "WriteTxn rollback preserves SAME_ACCOUNT_BLOCK from AuctionMarket.stockTrade");
+
+      // Bob 正常买 2 个材料建立 200 基准价
+      try (Connection conn = db.open();
+          WriteTxn tx = new WriteTxn(conn)) {
+        int bought = AuctionEscrow.settle(conn, 201L, baseEscrowOrder, 2, fixedEpoch + 2L, false);
+        check(bought == 2, "baseline cross-account AuctionEscrow settle succeeds in WriteTxn");
+        tx.commit();
+      }
+
+      System.setProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, "10.0");
+      try {
+        try (Connection conn = db.open();
+            WriteTxn ignored = new WriteTxn(conn)) {
+          expectThrows(
+              P12MarketAudit.AbnormalPriceBlockedException.class,
+              () -> new AuctionMarket(bobMain)
+                  .settleDisplayedListing(conn, onlineBuyRequest(extremeEquipOid, 1)),
+              "direct WriteTxn settleDisplayedListing abnormal price hard-block");
+        }
+        // 4. 真实 WriteTxn 直接包裹 AuctionEscrow.settle 触发异常价硬拦截
+        try (Connection conn = db.open();
+            WriteTxn ignored = new WriteTxn(conn)) {
+          expectThrows(
+              P12MarketAudit.AbnormalPriceBlockedException.class,
+              () -> AuctionEscrow.settle(conn, 201L, extremeEscrowOrder, 2, fixedEpoch + 3L, false),
+              "direct WriteTxn AuctionEscrow.settle abnormal price hard-block");
+        }
+      } finally {
+        System.clearProperty(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP);
+      }
+
+      P12MarketAudit.flushPendingAuditEventsForTest();
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+              + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101 AND buyer_id=201"
+              + " AND item_id='Equip_Cold_01' AND blocked=1",
+          extremeEquip.listingId()) == 1L,
+          "WriteTxn rollback preserves ABNORMAL_PRICE_BLOCK from AuctionMarket.settleDisplayedListing");
+      check(queryLong(db,
+          "SELECT COUNT(*) FROM p12_market_audit_log WHERE event_type='ABNORMAL_PRICE'"
+              + " AND channel='AUCTION_ESCROW' AND ref_id=? AND seller_id=101 AND buyer_id=201"
+              + " AND item_id='Material_Ore_01' AND blocked=1",
+          extremeEscrowOrder) == 1L,
+          "WriteTxn rollback preserves ABNORMAL_PRICE_BLOCK from AuctionEscrow.settle");
+      check(queryLong(db, "SELECT COUNT(*) FROM p12_market_audit_log WHERE blocked=1") == 4L,
+          "all 4 direct WriteTxn rollback blocks persisted exactly once without duplicates");
     }
   }
 
@@ -600,6 +725,7 @@ public final class P12MarketAuditAntiWashRegression {
     testAbnormalDealPriceAudit(dir);
     testConservationPatrolDetectsViolations(dir);
     testOnlineMarketBuyoutRollbackAuditAndCacheInvalidation(dir);
+    testDirectWriteTxnRollbackPersistsHardBlockAudit(dir);
     System.out.println("PASS P12MarketAuditAntiWashRegression assertions=" + assertions);
   }
 }
