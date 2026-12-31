@@ -111,6 +111,7 @@ public final class L140StallTimeoutAndPhaseGateTest {
       int roomId = createAndJoinReady(dao, owner, guest);
 
       // 场景 A：201 LOCKED, 202 READY -> 超时后 201 调用 ready(false) 判 202 负并回退大厅
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
       expireDeadline(db, roomId);
@@ -131,6 +132,7 @@ public final class L140StallTimeoutAndPhaseGateTest {
       // 场景 B：双方均 LOCKED，201 进入 POSITIONED、202 停留在 LOCKED -> 超时后 201 调用 endBattle 判 202 负
       applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
       applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
@@ -150,6 +152,7 @@ public final class L140StallTimeoutAndPhaseGateTest {
       // 场景 C：201 LOCKED, 202 READY -> 超时后 201 调用 kick 判 202 负并踢出挂机者
       applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
       applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
       expireDeadline(db, roomId);
@@ -171,6 +174,7 @@ public final class L140StallTimeoutAndPhaseGateTest {
       int roomId = createAndJoinReady(dao, owner, guest);
 
       // 第 1 次超时弃权：应计分（rated=1）
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
       expireDeadline(db, roomId);
@@ -187,6 +191,7 @@ public final class L140StallTimeoutAndPhaseGateTest {
       // 第 2 次超时弃权（同账号对同日）：必须受 canScorePair 限制降级为 rated=0
       applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
       applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
       expireDeadline(db, roomId);
@@ -234,6 +239,7 @@ public final class L140StallTimeoutAndPhaseGateTest {
       // 双方均停留在 LOCKED 超时 -> 同样无惩罚流局
       applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
       applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
@@ -260,18 +266,23 @@ public final class L140StallTimeoutAndPhaseGateTest {
       int roomId = createAndJoinReady(dao, owner, guest);
       check(!roomListIsPlaying(dao, owner), "both READY in LOBBY must report IsPlaying=0");
 
-      // 未进入选卡阶段直接调用 battleCountDownEnded 必须被拒
+      // 未进入选卡阶段直接调用 battleCountDownEnded 或 0x034B 必须被拒
       assertRejected(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY,
           "battleCountDownEnded in LOBBY must be rejected");
+      assertRejected(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true),
+          "direct 0x034B in LOBBY before 0xEB5B must be rejected");
+      check("LOBBY".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
+          "rejected 0x034B must keep room in LOBBY");
 
-      // 跳过 0xEB5B 直接调用 0x034B -> 自动同步 PHASE_CARD_SELECT 且 IsPlaying=1
-      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      // 经 0xEB5B 进入 PHASE_CARD_SELECT 后，phase_deadline_at 初始化且 IsPlaying=1
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
       check("CARD_SELECT".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
-          "direct 0x034B from dual-READY LOBBY must auto-sync phase to CARD_SELECT");
+          "0xEB5B from dual-READY LOBBY must transition phase to CARD_SELECT");
       check(scalarLong(db, "SELECT phase_deadline_at FROM p14_auto_room WHERE id=" + roomId) > 0L,
-          "auto-sync to CARD_SELECT must initialize phase_deadline_at");
+          "entering CARD_SELECT must initialize phase_deadline_at");
       check(roomListIsPlaying(dao, owner),
-          "room after direct 0x034B must immediately report IsPlaying=1");
+          "room after 0xEB5B must immediately report IsPlaying=1");
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
 
       // 完成选卡布阵进入 PHASE_BATTLE_ACTIVE 后，phase_deadline_at 归零，且再次调用 0x034B 必须被拒
       applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));

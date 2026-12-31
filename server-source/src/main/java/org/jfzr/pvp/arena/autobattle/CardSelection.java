@@ -29,19 +29,11 @@ final class CardSelection {
     this.player = current.member(actor);
     this.opponent = player.owner() ? current.guest() : current.seats().getFirst();
     require(!"WAITING".equals(player.state()) && !"WAITING".equals(opponent.state()), "not both ready");
-    if (RoomSql.PHASE_LOBBY.equals(current.phase())) {
-      require("READY".equals(player.state()) && "READY".equals(opponent.state()),
-          "invalid phase transition");
+    require(RoomSql.PHASE_CARD_SELECT.equals(current.phase()), "room not in card selection phase");
+    if (current.phaseDeadlineAt() <= 0L) {
       long deadline = System.currentTimeMillis() + RoomSql.cardSelectTimeoutMs();
-      store.updatePhase(current.number(), RoomSql.PHASE_CARD_SELECT, deadline);
+      store.updatePhaseDeadline(current.number(), deadline);
       current = store.current(actor);
-    } else {
-      require(RoomSql.PHASE_CARD_SELECT.equals(current.phase()), "card selection not allowed in phase");
-      if (current.phaseDeadlineAt() <= 0L) {
-        long deadline = System.currentTimeMillis() + RoomSql.cardSelectTimeoutMs();
-        store.updatePhaseDeadline(current.number(), deadline);
-        current = store.current(actor);
-      }
     }
     this.room = current;
     this.rules = AutoBattleRules.configured();

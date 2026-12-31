@@ -274,6 +274,7 @@ public final class PhaseEWorldBossEndgameRegression {
     // Ready(false) blocked once rival locks; LeaveRoom forfeits ELO without granting gold.
     AutoBattleRooms.apply(dao, 101, sA, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
     AutoBattleRooms.apply(dao, 102, sB, new Packet(0xA3D6, new byte[] {1}), new HashMap<>());
+    AutoBattleRooms.apply(dao, 101, sA, new Packet(0xEB5B, new byte[0]), new HashMap<>());
     AutoBattleRooms.apply(dao, 101, sA, new Packet(0x034B,
         new PacketWriter().bytes(wstr("Card_Growth_Ep03_DeadWalker")).u8(1).toByteArray()), new HashMap<>());
     AutoBattleRooms.apply(dao, 101, sA, new Packet(0x3208, new byte[0]), new HashMap<>());

@@ -316,6 +316,7 @@ public final class AutoBattleAntiFarmRegression {
       P12WaveStateDao dao, Session owner, Session guest, boolean disconnect) {
     applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
     applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+    applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
     applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_STRONG, true));
     applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
     if (disconnect) {
