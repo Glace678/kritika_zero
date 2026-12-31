@@ -4,8 +4,10 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】用隔离启动器夹具验证成功启动及会话关闭。
 package org.jfzr.launcher;
 
+import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -21,15 +23,21 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.StringJoiner;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
@@ -49,12 +57,30 @@ public final class LauncherApi implements AutoCloseable {
   public static final long MAX_BACKOFF_MS = 60_000L;
   public static final long BACKOFF_IDLE_TTL_MS = 15 * 60_000L;
   private static final int AUTH_CONCURRENCY_PERMITS = 2;
+  private static final int MAX_BODY_BYTES = 4096;
+  private static final int MAX_HEADER_COUNT = 32;
+  private static final int MAX_HEADER_BYTES = 8192;
+  private static final long BODY_READ_TIMEOUT_MS = 5_000L;
+  private static final String CSP_API = "default-src 'none'; frame-ancestors 'none'";
+  private static final String GENERIC_BAD_REQUEST = "Invalid request.";
+  private static final String GENERIC_INTERNAL_ERROR = "Internal server error.";
+  private static final Set<String> FORM_POST_PATHS =
+      Set.of("/api/login", "/api/register", "/api/experience", "/api/ticket");
+  private static final Set<String> SAFE_BUSINESS_MESSAGES =
+      Set.of(
+          "登录请求过多，请稍后重试",
+          "账号须为 3 至 32 位字母、数字或下划线",
+          "密码须为 6 至 128 位",
+          "账号已存在，请直接登录",
+          "经验倍率必须为 1 至 20 的整数");
 
   private static final Logger log = LoggerFactory.getLogger(LauncherApi.class);
   private static final SecureRandom RANDOM = new SecureRandom();
   private static volatile LauncherApi active;
   private final HttpServer server;
   private final ExecutorService executor = Executors.newFixedThreadPool(4);
+  private final ScheduledExecutorService readWatchdog =
+      Executors.newSingleThreadScheduledExecutor(LauncherApi::newWatchdogThread);
   private final Database db;
   private final String secret;
   private final GameContext ctx;
@@ -99,21 +125,27 @@ public final class LauncherApi implements AutoCloseable {
     this.db = inputDb;
     this.clockMillis = inputClockMillis;
     this.shutdownAction = shutdownAction != null ? shutdownAction : () -> System.exit(0);
-    this.secret =
-        Files.readString(Path.of(System.getProperty("jfzr.launcher.key", "data/launcher.key")))
-            .trim();
-    if (this.secret.length() < 40) {
-      throw new IllegalStateException("Invalid launcher control key");
+    try {
+      this.secret =
+          Files.readString(Path.of(System.getProperty("jfzr.launcher.key", "data/launcher.key")))
+              .trim();
+      if (this.secret.length() < 40) {
+        throw new IllegalStateException("Invalid launcher control key");
+      }
+      this.adminToken = resolveAdminToken(this.secret);
+      this.server =
+          HttpServer.create(
+              new InetSocketAddress("127.0.0.1", Integer.getInteger("jfzr.launcher.port", 39039)),
+              8);
+      this.server.setExecutor(this.executor);
+      this.server.createContext("/api/", this::handle);
+      active = this;
+      this.server.start();
+    } catch (Exception failure) {
+      this.readWatchdog.shutdownNow();
+      this.executor.shutdownNow();
+      throw failure;
     }
-    this.adminToken = resolveAdminToken(this.secret);
-    this.server =
-        HttpServer.create(
-            new InetSocketAddress("127.0.0.1", Integer.getInteger("jfzr.launcher.port", 39039)),
-            8);
-    this.server.setExecutor(this.executor);
-    this.server.createContext("/api/", this::handle);
-    active = this;
-    this.server.start();
   }
 
   public String adminToken() {
@@ -140,6 +172,16 @@ public final class LauncherApi implements AutoCloseable {
     return MessageDigest.isEqual(
         expected.getBytes(StandardCharsets.UTF_8),
         Objects.toString(actual, "").getBytes(StandardCharsets.UTF_8));
+  }
+
+  public int port() {
+    return this.server.getAddress().getPort();
+  }
+
+  private static Thread newWatchdogThread(Runnable runnable) {
+    Thread thread = new Thread(runnable, "launcher-read-timeout");
+    thread.setDaemon(true);
+    return thread;
   }
 
   public static boolean accept(String acceptKey, String inputAcceptKey) {
@@ -203,13 +245,19 @@ public final class LauncherApi implements AutoCloseable {
 
   private void handle(HttpExchange httpExchange) {
     try {
+      applySecurityHeaders(httpExchange);
       try {
         route(httpExchange);
+      } catch (ReadTimeoutException timeout) {
+        log.debug("Launcher API request body read timed out");
+      } catch (HttpError error) {
+        httpExchange.getResponseHeaders().set("Connection", "close");
+        safeReply(httpExchange, error.status, error.clientMessage);
       } catch (IllegalArgumentException illegalArgumentException) {
-        safeReply(httpExchange, 400, illegalArgumentException.getMessage());
+        safeReply(httpExchange, 400, maskBadRequestMessage(illegalArgumentException));
       } catch (Exception failure) {
         log.error("Launcher API failed", failure);
-        safeReply(httpExchange, 500, "服务端操作失败，请查看日志");
+        safeReply(httpExchange, 500, GENERIC_INTERNAL_ERROR);
       }
     } finally {
       httpExchange.close();
@@ -217,54 +265,235 @@ public final class LauncherApi implements AutoCloseable {
   }
 
   private void route(HttpExchange httpExchange) throws Exception {
-    String path = httpExchange.getRequestURI().getPath();
-    if (httpExchange.getRequestHeaders().containsKey("Origin")) {
+    Headers headers = httpExchange.getRequestHeaders();
+    validateHeaders(headers);
+    int declaredLength = validateFraming(headers);
+    validateHost(headers);
+    if (headers.containsKey("Origin")) {
       reply(httpExchange, 403, "error", "拒绝浏览器跨站请求");
       return;
     }
-
-    if (!constantTimeEquals(
-        this.secret, httpExchange.getRequestHeaders().getFirst("X-JFZR-Control"))) {
+    if (!isValidControlSecret(headers)) {
       reply(httpExchange, 403, "error", "启动器凭据无效");
       return;
     }
 
-    if (path.equals("/api/status") && httpExchange.getRequestMethod().equals("GET")) {
-      try (Connection connection = this.db.open()) {
-        reply(
-            httpExchange, 200, "status", "ready",
-            "multiplier", ExperiencePolicy.get(connection),
-            "pid", ProcessHandle.current().pid());
-        return;
-      }
+    String path = httpExchange.getRequestURI().getPath();
+    String method = httpExchange.getRequestMethod();
+    if (path.equals("/api/status") && method.equals("GET")) {
+      replyStatus(httpExchange);
+      return;
     }
-
-    if (!httpExchange.getRequestMethod().equals("POST")) {
+    if (!method.equals("POST")) {
       reply(httpExchange, 405, "error", "需要 POST 请求");
       return;
     }
-
-    byte[] nBytes = httpExchange.getRequestBody().readNBytes(4097);
-    if (nBytes.length > 4096) {
-      reply(httpExchange, 413, "error", "请求过大");
+    if (path.equals("/api/shutdown")) {
+      handleShutdown(httpExchange);
       return;
     }
-
-    HashMap<String, String> lookup = parseForm(nBytes);
+    if (!FORM_POST_PATHS.contains(path)) {
+      reply(httpExchange, 404, "error", "接口不存在");
+      return;
+    }
+    validateFormContentType(headers);
+    byte[] body = readBodyWithWatchdog(httpExchange, declaredLength);
+    HashMap<String, String> lookup = parseForm(new String(body, StandardCharsets.UTF_8));
     handlePost(httpExchange, path, lookup);
   }
 
-  private static HashMap<String, String> parseForm(byte[] nBytes) {
+  private boolean isValidControlSecret(Headers headers) {
+    String provided = Objects.toString(headers.getFirst("X-JFZR-Control"), "");
+    return MessageDigest.isEqual(
+        this.secret.getBytes(StandardCharsets.UTF_8),
+        provided.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private void replyStatus(HttpExchange httpExchange) throws Exception {
+    try (Connection connection = this.ctx.database().open()) {
+      reply(
+          httpExchange,
+          200,
+          "status",
+          "ready",
+          "multiplier",
+          ExperiencePolicy.get(connection),
+          "pid",
+          ProcessHandle.current().pid());
+    }
+  }
+
+  private void validateHeaders(Headers headers) throws HttpError {
+    int count = 0;
+    int totalBytes = 0;
+    for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+      String key = entry.getKey();
+      if (key == null || hasControlBreak(key)) {
+        throw new HttpError(400, GENERIC_BAD_REQUEST);
+      }
+      for (String value : entry.getValue()) {
+        count++;
+        totalBytes += value == null ? 0 : key.length() + value.length() + 4;
+        if (count > MAX_HEADER_COUNT
+            || totalBytes > MAX_HEADER_BYTES
+            || value == null
+            || hasControlBreak(value)) {
+          throw new HttpError(400, GENERIC_BAD_REQUEST);
+        }
+      }
+    }
+  }
+
+  private static boolean hasControlBreak(String text) {
+    return text.indexOf('\r') >= 0 || text.indexOf('\n') >= 0 || text.indexOf('\0') >= 0;
+  }
+
+  private static int validateFraming(Headers headers) throws HttpError {
+    if (headers.containsKey("Transfer-Encoding")) {
+      throw new HttpError(400, GENERIC_BAD_REQUEST);
+    }
+    List<String> clValues = headers.get("Content-Length");
+    if (clValues == null) {
+      return -1;
+    }
+    if (clValues.size() != 1) {
+      throw new HttpError(400, GENERIC_BAD_REQUEST);
+    }
+    String raw = clValues.get(0);
+    String trimmed = raw == null ? "" : raw.strip();
+    if (!trimmed.matches("[0-9]+")) {
+      throw new HttpError(400, GENERIC_BAD_REQUEST);
+    }
+    String normalized = trimmed.replaceFirst("^0+(?!$)", "");
+    if (normalized.length() > 4 || Integer.parseInt(normalized) > MAX_BODY_BYTES) {
+      throw new HttpError(413, "Payload too large.");
+    }
+    return Integer.parseInt(normalized);
+  }
+
+  private void validateHost(Headers headers) throws HttpError {
+    List<String> hostValues = headers.get("Host");
+    if (hostValues == null || hostValues.size() != 1 || !isAllowedHost(hostValues.get(0))) {
+      throw new HttpError(403, "Forbidden.");
+    }
+  }
+
+  private boolean isAllowedHost(String host) {
+    if (host == null) {
+      return false;
+    }
+    String normalized = host.strip().toLowerCase(Locale.ROOT);
+    String suffix = ":" + port();
+    for (String allowed : List.of("localhost", "127.0.0.1", "[::1]")) {
+      if (normalized.equals(allowed) || normalized.equals(allowed + suffix)) {
+        return true;
+      }
+    }
+    String configured = configuredBindHost();
+    return configured != null
+        && (normalized.equals(configured) || normalized.equals(configured + suffix));
+  }
+
+  private String configuredBindHost() {
+    if (this.ctx == null || this.ctx.config() == null || this.ctx.config().bindAddress() == null) {
+      return null;
+    }
+    String host = this.ctx.config().bindAddress().strip().toLowerCase(Locale.ROOT);
+    if (host.isEmpty() || host.equals("0.0.0.0") || host.equals("::") || host.equals("[::]")) {
+      return null;
+    }
+    return host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host;
+  }
+
+  private static void validateFormContentType(Headers headers) throws HttpError {
+    List<String> values = headers.get("Content-Type");
+    if (values == null || values.size() != 1) {
+      throw new HttpError(415, "Unsupported media type.");
+    }
+    String mediaType = values.get(0).split(";", 2)[0].strip();
+    if (!"application/x-www-form-urlencoded".equalsIgnoreCase(mediaType)) {
+      throw new HttpError(415, "Unsupported media type.");
+    }
+  }
+
+  private byte[] readBodyWithWatchdog(HttpExchange httpExchange, int declaredLength)
+      throws IOException, HttpError {
+    AtomicBoolean timedOut = new AtomicBoolean(false);
+    Thread worker = Thread.currentThread();
+    ScheduledFuture<?> deadline =
+        this.readWatchdog.schedule(
+            () -> {
+              timedOut.set(true);
+              httpExchange.close();
+              worker.interrupt();
+            },
+            BODY_READ_TIMEOUT_MS,
+            TimeUnit.MILLISECONDS);
+    try {
+      byte[] bytes = httpExchange.getRequestBody().readNBytes(MAX_BODY_BYTES + 1);
+      if (timedOut.get()) {
+        throw new ReadTimeoutException();
+      }
+      if (bytes.length > MAX_BODY_BYTES) {
+        throw new HttpError(413, "Payload too large.");
+      }
+      if (declaredLength >= 0 && bytes.length != declaredLength) {
+        throw new HttpError(400, GENERIC_BAD_REQUEST);
+      }
+      return bytes;
+    } catch (IOException ex) {
+      if (timedOut.get()) {
+        throw new ReadTimeoutException();
+      }
+      throw ex;
+    } finally {
+      deadline.cancel(false);
+      Thread.interrupted();
+    }
+  }
+
+  private static HashMap<String, String> parseForm(String rawBody) throws HttpError {
     HashMap<String, String> lookup = new HashMap<>();
-    for (String text : new String(nBytes, StandardCharsets.UTF_8).split("&")) {
-      String[] split = text.split("=", 2);
-      if (split.length == 2) {
-        lookup.put(
-            URLDecoder.decode(split[0], StandardCharsets.UTF_8),
-            URLDecoder.decode(split[1], StandardCharsets.UTF_8));
+    if (rawBody.isEmpty()) {
+      return lookup;
+    }
+    for (String pair : rawBody.split("&", -1)) {
+      String[] split = pair.split("=", 2);
+      if (split.length != 2 || split[0].isEmpty()) {
+        throw new HttpError(400, GENERIC_BAD_REQUEST);
+      }
+      String key = decodeFormPart(split[0]);
+      String value = decodeFormPart(split[1]);
+      if (key.isEmpty() || lookup.putIfAbsent(key, value) != null) {
+        throw new HttpError(400, GENERIC_BAD_REQUEST);
       }
     }
     return lookup;
+  }
+
+  private static String decodeFormPart(String encoded) throws HttpError {
+    try {
+      return URLDecoder.decode(encoded, StandardCharsets.UTF_8);
+    } catch (IllegalArgumentException ex) {
+      throw new HttpError(400, GENERIC_BAD_REQUEST);
+    }
+  }
+
+  private static String maskBadRequestMessage(IllegalArgumentException ex) {
+    String message = ex.getMessage();
+    return message != null && SAFE_BUSINESS_MESSAGES.contains(message)
+        ? message
+        : GENERIC_BAD_REQUEST;
+  }
+
+  private static void applySecurityHeaders(HttpExchange httpExchange) {
+    Headers responseHeaders = httpExchange.getResponseHeaders();
+    responseHeaders.set("X-Content-Type-Options", "nosniff");
+    responseHeaders.set("X-Frame-Options", "DENY");
+    responseHeaders.set("Referrer-Policy", "no-referrer");
+    responseHeaders.set("Cache-Control", "no-store");
+    responseHeaders.set("Content-Security-Policy", CSP_API);
+>>>>>>> refs/remotes/pr/1098
   }
 
   private void handlePost(HttpExchange httpExchange, String path, HashMap<String, String> lookup)
@@ -455,7 +684,6 @@ public final class LauncherApi implements AutoCloseable {
     reply(httpExchange, 403, "error", "缺少或无效的管理控制令牌");
     return false;
   }
-
   private void replyWithTicket(HttpExchange httpExchange, HashMap<String, String> lookup)
       throws Exception {
     String sessionToken = lookup.getOrDefault("session", "");
@@ -533,6 +761,9 @@ public final class LauncherApi implements AutoCloseable {
 
   private static void reply(HttpExchange httpExchange, int replyIndex, Object... arguments)
       throws Exception {
+    if (httpExchange.getResponseCode() != -1) {
+      return;
+    }
     StringJoiner stringJoiner = new StringJoiner(",", "{", "}");
     for (int idx = 0; idx < arguments.length; idx += 2) {
       Object val = arguments[idx + 1];
@@ -540,16 +771,20 @@ public final class LauncherApi implements AutoCloseable {
       stringJoiner.add(quote(arguments[idx].toString()) + ":" + rendered);
     }
     byte[] payload = stringJoiner.toString().getBytes(StandardCharsets.UTF_8);
+    applySecurityHeaders(httpExchange);
     httpExchange.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
-    httpExchange.getResponseHeaders().set("Cache-Control", "no-store");
-    httpExchange.sendResponseHeaders(replyIndex, payload.length);
+    httpExchange.sendResponseHeaders(replyIndex, (long) payload.length);
     httpExchange.getResponseBody().write(payload);
   }
 
   private static void safeReply(
       HttpExchange httpExchange, int safeReplyIndex, String safeReplyKey) {
     try {
-      reply(httpExchange, safeReplyIndex, "error", Objects.toString(safeReplyKey, "无效请求"));
+      reply(
+          httpExchange,
+          safeReplyIndex,
+          "error",
+          Objects.toString(safeReplyKey, GENERIC_BAD_REQUEST));
     } catch (Exception failure) {
       log.debug("Failed to write launcher error reply", failure);
     }
@@ -559,12 +794,26 @@ public final class LauncherApi implements AutoCloseable {
   public void close() {
     active = null;
     this.server.stop(0);
+    this.readWatchdog.shutdownNow();
     this.executor.shutdownNow();
     this.sessions.clear();
     this.tickets.clear();
     this.localLaunches.clear();
     this.ipBackoff.clearAll();
     this.accountBackoff.clearAll();
+  }
+
+  private static final class ReadTimeoutException extends IOException {}
+
+  private static final class HttpError extends Exception {
+    private final int status;
+    private final String clientMessage;
+
+    private HttpError(int status, String clientMessage) {
+      super(clientMessage);
+      this.status = status;
+      this.clientMessage = clientMessage;
+    }
   }
 
   private static record Credential(String account, long expires) {}
