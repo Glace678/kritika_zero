@@ -11,9 +11,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,6 +62,8 @@ public final class FairPlayReportBridge {
       new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
   private static final ServerPhysicsWorld FALLBACK_WORLD =
       new ServerPhysicsWorld(false, List.of(), List.of(), false, ignored -> {});
+  public static final int MAX_STATES = 10_000;
+  public static final long STATE_IDLE_TTL_MS = 30L * 60L * 1000L;
   private static final ConcurrentHashMap<String, SessionState> STATES = new ConcurrentHashMap<>();
   private static final long TELEMETRY_RETENTION_TTL_MS = 30L * 60L * 1000L;
   private static final int TELEMETRY_RETENTION_MAX_ENTRIES = SequentialMonitor.MAX_PLAYERS;
@@ -67,11 +71,11 @@ public final class FairPlayReportBridge {
       new LinkedHashMap<>(64, 0.75f, true);
   private static final LinkedHashMap<SequentialMonitor, ArchivedMonitor> ARCHIVED_REVIEW_MONITORS =
       new LinkedHashMap<>(64, 0.75f, false);
+  private static final Object STATE_EVICT_LOCK = new Object();
 
   private record RetainedStream(ObservationStream stream, long updatedAtMs) {}
 
   private record ArchivedMonitor(SequentialMonitor monitor, long expiresAtMs) {}
-
   private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
       new ConcurrentHashMap<>();
 
@@ -129,14 +133,29 @@ public final class FairPlayReportBridge {
     long lastServerMs;
     long lastClientMs;
     long lastDecisionMs;
+    volatile long lastAccessMs;
     volatile boolean highRisk;
     double lastGroundedY = Double.NaN;
     volatile Signal lastSignal = Signal.OK;
     volatile Signal lastMovementSignal = Signal.OK;
     volatile long lastMovementViolationMs = 0L;
+
+    SessionState(long nowMs) {
+      this.lastAccessMs = nowMs;
+    }
   }
 
+  private record MonitorCandidate(
+      SequentialMonitor monitor, boolean review, double minP, int maxStat, boolean highRisk) {}
+
+  private record StateEvictCandidate(
+      String key, SessionState state, boolean highRisk, long lastAccessMs) {}
+
   private FairPlayReportBridge() {}
+
+  public static int activeStateCount() {
+    return STATES.size();
+  }
 
   public static boolean enforceReportsEnabled() {
     return Boolean.getBoolean(ENFORCE_REPORTS_PROP);
@@ -732,6 +751,25 @@ public final class FairPlayReportBridge {
     return FairPlayEnforcementEngine.reviewTelemetry(monitors);
   }
 
+  private static MonitorCandidate snapshotMonitorCandidate(SessionState state) {
+    synchronized (state) {
+      if (state.telemetry == null) {
+        return null;
+      }
+      SequentialMonitor monitor = state.telemetry.monitor();
+      if (monitor.observations() <= 0) {
+        return null;
+      }
+      double minP = 1.0;
+      int maxStat = Integer.MIN_VALUE;
+      for (SequentialMonitor.Trace trace : monitor.traces()) {
+        minP = Math.min(minP, trace.p());
+        maxStat = Math.max(maxStat, Math.max(trace.wald(), trace.page()));
+      }
+      return new MonitorCandidate(monitor, monitor.review(), minP, maxStat, state.highRisk);
+    }
+  }
+
   private static Signal evaluateHeal(
       Session session, SessionState state, long nowMs, long deltaHp, boolean dead) {
     if (dead || deltaHp <= 0L) {
@@ -826,6 +864,7 @@ public final class FairPlayReportBridge {
     }
     var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
     FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
+    FairPlayRiskRegistry.persist(db, session.account(), owner, engine);
     boolean enforceBan =
         Boolean.getBoolean("jfzr.p9.fairplayEnforce")
             && ServerTuning.factor(db, "enforce") >= 0.5;
@@ -886,6 +925,7 @@ public final class FairPlayReportBridge {
       var engine =
           FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
       decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+      FairPlayRiskRegistry.persist(db, safeAccount, safeOwner, engine);
       try {
         FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
       } catch (Exception failure) {
@@ -1250,7 +1290,51 @@ public final class FairPlayReportBridge {
   }
 
   private static SessionState stateOf(Session session) {
-    return STATES.computeIfAbsent(sessionKey(session), ignored -> new SessionState());
+    long nowMs = System.currentTimeMillis();
+    String key = sessionKey(session);
+    SessionState existing = STATES.get(key);
+    if (existing != null) {
+      existing.lastAccessMs = nowMs;
+      return existing;
+    }
+    if (STATES.size() >= MAX_STATES) {
+      evictStates(nowMs, MAX_STATES);
+    }
+    SessionState created = STATES.computeIfAbsent(key, ignored -> new SessionState(nowMs));
+    created.lastAccessMs = nowMs;
+    if (STATES.size() > MAX_STATES) {
+      evictStates(nowMs, MAX_STATES);
+    }
+    return created;
+  }
+
+  private static void evictStates(long nowMs, int maxStates) {
+    synchronized (STATE_EVICT_LOCK) {
+      for (Map.Entry<String, SessionState> entry : STATES.entrySet()) {
+        SessionState state = entry.getValue();
+        if (nowMs - state.lastAccessMs > STATE_IDLE_TTL_MS) {
+          STATES.remove(entry.getKey(), state);
+        }
+      }
+      if (STATES.size() < maxStates) {
+        return;
+      }
+      int targetSize = Math.max(0, maxStates - Math.max(1, maxStates / 20));
+      List<StateEvictCandidate> candidates = new ArrayList<>(STATES.size());
+      for (Map.Entry<String, SessionState> entry : STATES.entrySet()) {
+        SessionState state = entry.getValue();
+        candidates.add(
+            new StateEvictCandidate(entry.getKey(), state, state.highRisk, state.lastAccessMs));
+      }
+      candidates.sort(
+          Comparator.comparing(StateEvictCandidate::highRisk)
+              .thenComparingLong(StateEvictCandidate::lastAccessMs));
+      int toRemove = candidates.size() - targetSize;
+      for (int i = 0; i < toRemove && i < candidates.size(); i++) {
+        StateEvictCandidate candidate = candidates.get(i);
+        STATES.remove(candidate.key(), candidate.state());
+      }
+    }
   }
 
   private static String sessionKey(Session session) {
