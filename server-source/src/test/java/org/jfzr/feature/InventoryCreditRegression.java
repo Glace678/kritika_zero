@@ -76,6 +76,7 @@ public final class InventoryCreditRegression {
       checkInventoryActions(db, inventory, "both");
       checkConsumptionWrite(db, false);
       checkConsumptionWrite(db, true);
+      checkDiscardAuxTablesCleanupAndRollback(db);
       checkCapChangedBeforeCredit(db);
       checkNormalCredit(db);
       checkStorageTransfer(db, inventory);
@@ -376,6 +377,140 @@ public final class InventoryCreditRegression {
     require(retried.ok() && retried.remaining() == expected, "ordinary remove retry");
     require(stacks(db, owner).equals(exhaust ? List.of() : List.of(2)), "retry applied the wrong count");
     System.out.println("PASS ignored " + action + " keeps three; normal retry " + expected);
+  }
+
+  private static void checkDiscardAuxTablesCleanupAndRollback(Database db) throws Exception {
+    long owner = 94L;
+    long targetId = 9401L;
+    long siblingId = 9402L;
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      createAllAuxTables(sql);
+      sql.execute(
+          "INSERT INTO character_inventory VALUES(" + targetId + "," + owner
+              + ",0,0,9401,0,'Ore',1,'LOW',100,3,0,1,NULL)");
+      sql.execute(
+          "INSERT INTO character_inventory VALUES(" + siblingId + "," + owner
+              + ",1,1,9402,0,'Ore',1,'LOW',100,2,0,1,NULL)");
+      seedAllAuxRows(sql, owner, targetId, 9401L);
+      seedAllAuxRows(sql, owner, siblingId, 9402L);
+    }
+
+    var actions = new InventoryActionDao(db);
+    // 部分丢弃（remaining > 0）必须保留全部 10 张附属表记录。
+    var partial = actions.remove(owner, "BAG", 0, 1);
+    require(partial.ok() && partial.remaining() == 2, "partial discard failed for 10-aux case");
+    try (var conn = db.open()) {
+      assertAllAuxCounts(conn, owner, targetId, 1, "partial discard deleted target aux row");
+      assertAllAuxCounts(conn, owner, siblingId, 1, "partial discard touched sibling aux row");
+    }
+
+    // 全栈丢弃被 BEFORE DELETE RAISE(IGNORE) 拦截时，父表与 10 张附属表一并原子回滚。
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute(
+          "CREATE TRIGGER block_full_discard BEFORE DELETE ON character_inventory "
+              + "WHEN OLD.id=" + targetId + " BEGIN SELECT RAISE(IGNORE); END");
+      try {
+        actions.remove(owner, "BAG", 0, 2);
+        throw new AssertionError("blocked full discard returned normally");
+      } catch (IllegalStateException expected) {
+        require(expected.getCause() instanceof IllegalStateException
+            && expected.getCause().getMessage().contains("Removal row changed"),
+            "unexpected full discard rollback failure: " + expected.getCause());
+      }
+      require(stacks(db, owner).equals(List.of(2, 2)), "rollback changed character_inventory stacks");
+      assertAllAuxCounts(conn, owner, targetId, 1, "rollback did not restore target aux row");
+      assertAllAuxCounts(conn, owner, siblingId, 1, "rollback touched sibling aux row");
+      sql.execute("DROP TRIGGER block_full_discard");
+    }
+
+    // 正常全栈丢弃后，目标实例 10 张附属表全部清零，同角色其他实例记录不受影响。
+    var full = actions.remove(owner, "BAG", 0, 2);
+    require(full.ok() && full.remaining() == 0, "full discard failed for 10-aux case");
+    require(stacks(db, owner).equals(List.of(2)), "sibling stack missing after target full discard");
+    try (var conn = db.open()) {
+      assertAllAuxCounts(conn, owner, targetId, 0, "full discard left orphan aux row");
+      assertAllAuxCounts(conn, owner, siblingId, 1, "full discard deleted sibling aux row");
+    }
+    System.out.println("PASS discard 10-table aux cleanup, trigger rollback and sibling isolation");
+  }
+
+  private static void createAllAuxTables(java.sql.Statement sql) throws SQLException {
+    sql.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
+        + "instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
+    sql.execute("CREATE TABLE IF NOT EXISTS economy_enhance_pity("
+        + "instance_id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL, level INTEGER NOT NULL, misses INTEGER NOT NULL)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p3_dye("
+        + "instance INTEGER NOT NULL REFERENCES character_inventory(id) ON DELETE CASCADE, "
+        + "channel INTEGER NOT NULL, color INTEGER NOT NULL, PRIMARY KEY(instance, channel))");
+    sql.execute("CREATE TABLE IF NOT EXISTS character_item_enchants("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, inventory_id INTEGER NOT NULL, "
+        + "slot_index INTEGER NOT NULL, enchant_id TEXT NOT NULL, scroll_item_id TEXT NOT NULL, "
+        + "grade TEXT NOT NULL DEFAULT '', stat_key TEXT NOT NULL DEFAULT '', "
+        + "increase_type TEXT NOT NULL DEFAULT 'PLUS', stat_value REAL NOT NULL DEFAULT 0.0, "
+        + "relative_rate REAL NOT NULL DEFAULT 0.0, market_product_id INTEGER NOT NULL DEFAULT 0, "
+        + "applied_at INTEGER NOT NULL, UNIQUE(inventory_id, slot_index))");
+    sql.execute("CREATE TABLE IF NOT EXISTS solo_enhance_blessing("
+        + "instance_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, misses INTEGER NOT NULL)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_item_jewel_sockets("
+        + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, socket_count INTEGER NOT NULL DEFAULT 0, "
+        + "primary_socket_shape_id TEXT NOT NULL DEFAULT '', secondary_socket_shape_id TEXT NOT NULL DEFAULT '', "
+        + "primary_jewel_id TEXT NOT NULL DEFAULT '', secondary_jewel_id TEXT NOT NULL DEFAULT '', "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_item_star_engrave("
+        + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, star_level INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_item_star_engrave_pieces("
+        + "character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL, piece_slot INTEGER NOT NULL, "
+        + "active INTEGER NOT NULL DEFAULT 0, attempt_count INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, item_row_id, piece_slot))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_base_status_state("
+        + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, base_status_id TEXT NOT NULL, "
+        + "current_value REAL NOT NULL DEFAULT 0, increase_steps INTEGER NOT NULL DEFAULT 0, "
+        + "override_count INTEGER NOT NULL DEFAULT 0, block_expiration_ms INTEGER NOT NULL DEFAULT 0, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id))");
+    sql.execute("CREATE TABLE IF NOT EXISTS p12_dice_reforge_state("
+        + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, option_slot INTEGER NOT NULL, "
+        + "event_option_id TEXT NOT NULL, reforge_count INTEGER NOT NULL DEFAULT 1, "
+        + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, instance_id, option_slot))");
+  }
+
+  private static void seedAllAuxRows(java.sql.Statement sql, long owner, long rowId, long itemUid)
+      throws SQLException {
+    sql.execute("INSERT INTO equipment_instance_status VALUES(" + rowId + ",'OPTION','ATK',25.0,'ROLL')");
+    sql.execute("INSERT INTO economy_enhance_pity VALUES(" + rowId + "," + itemUid + ",5,2)");
+    sql.execute("INSERT INTO p3_dye VALUES(" + rowId + ",0,1122867)");
+    sql.execute("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+        + "scroll_item_id,stat_key,stat_value,applied_at) VALUES(" + owner + "," + rowId
+        + ",0,'ENC_ATK','SCROLL_1','ATK',15.0,1000)");
+    sql.execute("INSERT INTO solo_enhance_blessing VALUES(" + rowId + "," + owner + ",3)");
+    sql.execute("INSERT INTO p12_item_jewel_sockets VALUES(" + owner + "," + rowId
+        + ",2,'ROUND','SQUARE','JEWEL_A','JEWEL_B',1000)");
+    sql.execute("INSERT INTO p12_item_star_engrave VALUES(" + owner + "," + rowId + ",4,1000)");
+    sql.execute("INSERT INTO p12_item_star_engrave_pieces VALUES(" + owner + "," + rowId + ",0,1,2,1000)");
+    sql.execute("INSERT INTO p12_base_status_state VALUES(" + owner + "," + rowId
+        + ",'BASE_ATK',120.0,3,1,0,1000)");
+    sql.execute("INSERT INTO p12_dice_reforge_state VALUES(" + owner + "," + rowId
+        + ",0,'OPT_CRIT',2,1000)");
+  }
+
+  private static void assertAllAuxCounts(
+      Connection conn, long owner, long rowId, int expected, String context) throws SQLException {
+    String[][] checks = {
+      {"equipment_instance_status", "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id=" + rowId},
+      {"economy_enhance_pity", "SELECT COUNT(*) FROM economy_enhance_pity WHERE instance_id=" + rowId},
+      {"p3_dye", "SELECT COUNT(*) FROM p3_dye WHERE instance=" + rowId},
+      {"character_item_enchants", "SELECT COUNT(*) FROM character_item_enchants WHERE inventory_id=" + rowId},
+      {"solo_enhance_blessing", "SELECT COUNT(*) FROM solo_enhance_blessing WHERE character_id=" + owner + " AND instance_id=" + rowId},
+      {"p12_item_jewel_sockets", "SELECT COUNT(*) FROM p12_item_jewel_sockets WHERE character_id=" + owner + " AND item_row_id=" + rowId},
+      {"p12_item_star_engrave", "SELECT COUNT(*) FROM p12_item_star_engrave WHERE character_id=" + owner + " AND item_row_id=" + rowId},
+      {"p12_item_star_engrave_pieces", "SELECT COUNT(*) FROM p12_item_star_engrave_pieces WHERE character_id=" + owner + " AND item_row_id=" + rowId},
+      {"p12_base_status_state", "SELECT COUNT(*) FROM p12_base_status_state WHERE character_id=" + owner + " AND instance_id=" + rowId},
+      {"p12_dice_reforge_state", "SELECT COUNT(*) FROM p12_dice_reforge_state WHERE character_id=" + owner + " AND instance_id=" + rowId}
+    };
+    for (String[] check : checks) {
+      int actual = scalarInt(conn, check[1]);
+      require(actual == expected, context + " [" + check[0] + "] expected=" + expected + " actual=" + actual);
+    }
   }
 
   private static void checkOriginalFailure(String expected, Runnable operation) {

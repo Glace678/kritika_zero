@@ -174,6 +174,9 @@ public final class InventoryActionDao {
 
   private static void updateDiscardedStack(Connection connection, int remaining, long rowId,
       long characterId, int tab) throws SQLException {
+    if (remaining == 0) {
+      cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
+    }
     String sql = remaining == 0
         ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND tab=? AND equipped=0"
         : "UPDATE character_inventory SET stack_count=? WHERE id=? AND character_id=? AND tab=? AND equipped=0";
