@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +26,7 @@ import org.jfzr.expansion.l024.L024ExplorationBuffGate_PR1064.ActivationRequest;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate_PR1064.GateDecision;
 import org.jfzr.expansion.l024.L024ExplorationBuffGate_PR1064.RejectReason;
 import org.jfzr.expansion.l024.L024ExplorationBuffPolicy;
-import org.jfzr.expansion.l024.L024ExplorationEffectGuard_PR1064;
+import org.jfzr.expansion.l024.L024ExplorationEffectGuard;
 import org.jfzr.feature.zenith.ExplorationEffectCatalogService;
 
 /** Deterministic red-team tests for L024 exploration buff mutex gate. */
@@ -41,12 +42,13 @@ public final class L024ExplorationBuffGuardTest {
     testPostExpiryReactivationResetsStacks();
     testStatCapClampingWhenRuleExceedsGlobalCap();
     testConcurrentMutexGroupRaceSingleSlot();
+    testConcurrentUnlockGrantRevokeAndSyncNoLostUpdates();
     System.out.println("L024_EXPLORATION_BUFF_GUARD_TEST OK");
   }
 
   private static void testReplay999TimesHardCapAndZeroTrust() {
     L024ExplorationBuffPolicy policy = L024ExplorationBuffPolicy.defaultPolicy();
-    L024ExplorationEffectGuard_PR1064 guard = new L024ExplorationEffectGuard_PR1064();
+    L024ExplorationEffectGuard guard = L024ExplorationEffectGuard.createUnlockCacheOnly();
     long charId = 1001L;
     int actorSerial = 5001;
     guard.grantUnlock(charId, "L024_Explore_GaleStep_T1");
@@ -95,7 +97,7 @@ public final class L024ExplorationBuffGuardTest {
 
   private static void testZoneReentryDoesNotAccumulate() {
     L024ExplorationBuffPolicy policy = L024ExplorationBuffPolicy.defaultPolicy();
-    L024ExplorationEffectGuard_PR1064 guard = new L024ExplorationEffectGuard_PR1064();
+    L024ExplorationEffectGuard guard = new L024ExplorationEffectGuard();
     long charId = 2002L;
     int actorSerial = 5002;
     guard.grantUnlock(charId, "L024_Explore_KeenEdge_T1");
@@ -125,7 +127,7 @@ public final class L024ExplorationBuffGuardTest {
 
   private static void testSameMutexGroupMultiIdEviction() {
     L024ExplorationBuffPolicy policy = L024ExplorationBuffPolicy.defaultPolicy();
-    L024ExplorationEffectGuard_PR1064 guard = new L024ExplorationEffectGuard_PR1064();
+    L024ExplorationEffectGuard guard = new L024ExplorationEffectGuard();
     long charId = 3003L;
     int actorSerial = 5003;
     guard.grantUnlock(charId, "L024_Explore_GaleStep_T1");
@@ -179,7 +181,7 @@ public final class L024ExplorationBuffGuardTest {
 
   private static void testBossAndUnknownIdBlocked100Percent() {
     L024ExplorationBuffPolicy policy = L024ExplorationBuffPolicy.defaultPolicy();
-    L024ExplorationEffectGuard_PR1064 guard = new L024ExplorationEffectGuard_PR1064();
+    L024ExplorationEffectGuard guard = new L024ExplorationEffectGuard();
     L024ExplorationBuffGate_PR1064 gate = new L024ExplorationBuffGate_PR1064(policy, guard);
     CombatModifiers modifiers = new CombatModifiers();
     BuffTickScheduler scheduler = new BuffTickScheduler(null, null);
@@ -217,7 +219,7 @@ public final class L024ExplorationBuffGuardTest {
 
   private static void testExplorationUnlockGuardAndSqliteSync() throws Exception {
     L024ExplorationBuffPolicy policy = L024ExplorationBuffPolicy.defaultPolicy();
-    L024ExplorationEffectGuard_PR1064 guard = new L024ExplorationEffectGuard_PR1064();
+    L024ExplorationEffectGuard guard = new L024ExplorationEffectGuard();
     L024ExplorationBuffGate_PR1064 gate = new L024ExplorationBuffGate_PR1064(policy, guard);
     CombatModifiers modifiers = new CombatModifiers();
     BuffTickScheduler scheduler = new BuffTickScheduler(null, null);
@@ -272,7 +274,7 @@ public final class L024ExplorationBuffGuardTest {
 
   private static void testPostExpiryReactivationResetsStacks() {
     L024ExplorationBuffPolicy policy = L024ExplorationBuffPolicy.defaultPolicy();
-    L024ExplorationEffectGuard_PR1064 guard = new L024ExplorationEffectGuard_PR1064();
+    L024ExplorationEffectGuard guard = new L024ExplorationEffectGuard();
     long charId = 6006L;
     int actorSerial = 6006;
     guard.grantUnlock(charId, "L024_Explore_GaleStep_T1");
@@ -324,7 +326,7 @@ public final class L024ExplorationBuffGuardTest {
     L024ExplorationBuffPolicy customPolicy = L024ExplorationBuffPolicy.of(
         List.of(greedyRule), Set.of(), Map.of("AttackSpeed", 0.12));
     L024ExplorationBuffGate_PR1064 gate =
-        new L024ExplorationBuffGate_PR1064(customPolicy, new L024ExplorationEffectGuard_PR1064());
+        new L024ExplorationBuffGate_PR1064(customPolicy, new L024ExplorationEffectGuard());
     CombatModifiers modifiers = new CombatModifiers();
     BuffTickScheduler scheduler = new BuffTickScheduler(null, null);
 
@@ -342,7 +344,7 @@ public final class L024ExplorationBuffGuardTest {
 
   private static void testConcurrentMutexGroupRaceSingleSlot() throws Exception {
     L024ExplorationBuffPolicy policy = L024ExplorationBuffPolicy.defaultPolicy();
-    L024ExplorationEffectGuard_PR1064 guard = new L024ExplorationEffectGuard_PR1064();
+    L024ExplorationEffectGuard guard = new L024ExplorationEffectGuard();
     long charId = 8008L;
     int actorSerial = 8008;
     guard.grantUnlock(charId, "L024_Explore_GaleStep_T1");
@@ -402,6 +404,144 @@ public final class L024ExplorationBuffGuardTest {
     check(finalSpeed <= 1.15 + EPS, "concurrent final AttackSpeed must not exceed cap 1.15");
     double schedSpeed = scheduler.activeStatDeltas(actorSerial, checkMs).getOrDefault("AttackSpeed", 0.0);
     check(schedSpeed <= 0.15 + EPS, "concurrent scheduler AttackSpeed must not exceed cap 0.15");
+  }
+
+  private static void testConcurrentUnlockGrantRevokeAndSyncNoLostUpdates() throws Exception {
+    L024ExplorationEffectGuard guard = L024ExplorationEffectGuard.createUnlockCacheOnly();
+    long grantCharId = 9009L;
+    int grantThreads = 8;
+    int entriesPerThread = 400;
+    int churnThreads = 2;
+
+    CountDownLatch ready = new CountDownLatch(grantThreads + churnThreads);
+    CountDownLatch start = new CountDownLatch(1);
+    ExecutorService pool = Executors.newFixedThreadPool(grantThreads + churnThreads);
+    List<Future<?>> futures = new ArrayList<>();
+    try {
+      for (int t = 0; t < grantThreads; t++) {
+        final int worker = t;
+        futures.add(pool.submit(() -> {
+          ready.countDown();
+          awaitLatch(start);
+          for (int i = 0; i < entriesPerThread; i++) {
+            guard.grantUnlock(grantCharId, "entry:w" + worker + ":k" + i);
+          }
+        }));
+      }
+      for (int c = 0; c < churnThreads; c++) {
+        final int churnWorker = c;
+        futures.add(pool.submit(() -> {
+          ready.countDown();
+          awaitLatch(start);
+          for (int i = 0; i < 1000; i++) {
+            String churnKey = "churn:w" + churnWorker + ":k" + (i % 16);
+            guard.grantUnlock(grantCharId, churnKey);
+            guard.revokeUnlock(grantCharId, churnKey);
+          }
+        }));
+      }
+      ready.await(5, TimeUnit.SECONDS);
+      start.countDown();
+      for (Future<?> future : futures) {
+        future.get(15, TimeUnit.SECONDS);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+
+    for (int t = 0; t < grantThreads; t++) {
+      for (int i = 0; i < entriesPerThread; i++) {
+        String key = "entry:w" + t + ":k" + i;
+        check(guard.isUnlocked(grantCharId, key), "Lost concurrent grantUnlock update for " + key);
+      }
+    }
+
+    // Phase 2: concurrent grantUnlock / revokeUnlock / syncFromDatabase on same characterId.
+    Path tmpDir = Files.createTempDirectory("l024-concurrent-sync-");
+    Path dbFile = tmpDir.resolve("sync_stress.db");
+    String rwUrl = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    String roUri =
+        "jdbc:sqlite:file:" + dbFile.toAbsolutePath().toString().replace('\\', '/') + "?mode=ro";
+    long syncCharId = 9010L;
+    try {
+      ExplorationEffectCatalogService catalog = ExplorationEffectCatalogService.scan(tmpDir);
+      try (Connection rwConn = DriverManager.getConnection(rwUrl)) {
+        catalog.ensureUnlockSchema(rwConn);
+        catalog.recordUnlockProgress(rwConn, syncCharId, "db:authoritative:1", 1, 1, 1000L);
+        String sql = "INSERT INTO p14_exploration_unlock"
+            + " (character_id, entry_key, progress, target, unlocked, updated_at_ms)"
+            + " VALUES (?, ?, 1, 1, ?, 1000)";
+        try (PreparedStatement ps = rwConn.prepareStatement(sql)) {
+          ps.setLong(1, syncCharId);
+          ps.setString(2, "db:invalid:2");
+          ps.setInt(3, 2);
+          ps.executeUpdate();
+        }
+      }
+
+      ExecutorService syncPool = Executors.newFixedThreadPool(6);
+      CountDownLatch syncReady = new CountDownLatch(6);
+      CountDownLatch syncStart = new CountDownLatch(1);
+      List<Future<?>> syncFutures = new ArrayList<>();
+      try {
+        for (int w = 0; w < 2; w++) {
+          final int idx = w;
+          syncFutures.add(syncPool.submit(() -> {
+            syncReady.countDown();
+            awaitLatch(syncStart);
+            try (Connection roConn = DriverManager.getConnection(roUri)) {
+              for (int i = 0; i < 200; i++) {
+                int count = guard.syncFromDatabase(roConn, syncCharId);
+                check(count == 1, "syncFromDatabase must strictly return unlocked=1 count");
+              }
+            } catch (Exception e) {
+              throw new RuntimeException("sync worker " + idx + " failed", e);
+            }
+          }));
+        }
+        for (int w = 0; w < 4; w++) {
+          final int idx = w;
+          syncFutures.add(syncPool.submit(() -> {
+            syncReady.countDown();
+            awaitLatch(syncStart);
+            for (int i = 0; i < 500; i++) {
+              String key = "race:w" + idx + ":k" + (i % 10);
+              guard.grantUnlock(syncCharId, key);
+              if (i % 2 == 0) {
+                guard.revokeUnlock(syncCharId, key);
+              }
+              guard.isUnlocked(syncCharId, "db:authoritative:1");
+            }
+          }));
+        }
+        syncReady.await(5, TimeUnit.SECONDS);
+        syncStart.countDown();
+        for (Future<?> f : syncFutures) {
+          f.get(15, TimeUnit.SECONDS);
+        }
+      } finally {
+        syncPool.shutdownNow();
+      }
+
+      try (Connection roConn = DriverManager.getConnection(roUri)) {
+        int finalCount = guard.syncFromDatabase(roConn, syncCharId);
+        check(finalCount == 1 && guard.isUnlocked(syncCharId, "db:authoritative:1")
+            && !guard.isUnlocked(syncCharId, "db:invalid:2"),
+            "Final syncFromDatabase snapshot must strictly reflect unlocked=1 rows");
+      }
+    } finally {
+      Files.deleteIfExists(dbFile);
+      Files.deleteIfExists(tmpDir);
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException("interrupted", interrupted);
+    }
   }
 
   private static void check(boolean condition, String message) {

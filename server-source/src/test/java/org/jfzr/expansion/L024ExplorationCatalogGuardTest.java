@@ -1,12 +1,15 @@
 package org.jfzr.expansion;
 
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.Stream;
 import org.jfzr.expansion.l024.L024EffectPathPolicy;
 import org.jfzr.expansion.l024.L024ExplorationEffectGuard;
@@ -36,8 +39,14 @@ public final class L024ExplorationCatalogGuardTest {
         verifyBossAndUnknownEffectsBlocked(guard, roConn);
         verifyUnunlockedCharacterBlocked(guard, roConn, workspace);
         verifyPathTraversalAndNoPathLeakage(guard, roConn, fixtureRoot.toRealPath());
+        verifyCanonicalPathAndDirectorySpoofBlocked(guard, roConn);
+        verifyInfixCamelTokensAndNoFalsePositive(workspace, guard, roConn);
+        verifyDeniedSafeEffectThrowsAndAuthorizedEffect(guard, roConn);
       }
       verifyWideEncodingStageParsing(workspace);
+      verifyIntermediateParentSymlinksBlocked(workspace);
+      verifyOversizedStageXmlSkipped(workspace);
+      verifyStrictUnlockedEqualsOneSemantics(workspace, guard);
       System.out.println("[PASS] L024ExplorationCatalogGuardTest: all assertions passed");
     } finally {
       deleteRecursively(workspace);
@@ -278,6 +287,178 @@ public final class L024ExplorationCatalogGuardTest {
         "Wide UTF-16LE missing player ref must be recorded");
     check(catalog.rejectedUnsafeRefs() == 1,
         "Wide UTF-16LE traversal ref must be rejected");
+  }
+
+  private static void verifyCanonicalPathAndDirectorySpoofBlocked(
+      L024ExplorationEffectGuard guard, Connection roConn) {
+    List<String> spoofedPaths = List.of(
+        "EvilDir/FakeSub/Harbor_Sigil.effectInfo",
+        "Harbor_Sigil.effectInfo");
+    for (String spoof : spoofedPaths) {
+      GuardDecision denied =
+          guard.resolveForCharacter(roConn, 1001L, "zone:harbor:sigil_01", spoof);
+      check(!denied.allowed() && denied.code() == DecisionCode.DENIED_NOT_IN_WHITELIST
+          && denied.resolvedEffect() != null && denied.resolvedEffect().isEmpty(),
+          "Bare filename or spoofed dir must be denied: " + spoof + " -> " + denied);
+    }
+
+    GuardDecision canonical = guard.resolveForCharacter(
+        roConn, 1001L, "zone:harbor:sigil_01", "effect\\common\\harbor_sigil.effectinfo");
+    check(canonical.allowed() && canonical.code() == DecisionCode.ALLOWED_WHITELIST
+        && "Effect/Common/Harbor_Sigil.effectInfo".equals(canonical.resolvedEffect()),
+        "Lowercase/backslash input must return exact canonical path from scan index: " + canonical);
+  }
+
+  private static void verifyInfixCamelTokensAndNoFalsePositive(
+      Path workspace, L024ExplorationEffectGuard guard, Connection roConn) throws Exception {
+    List<String> infixAndCamelBlocked = List.of(
+        "Effect/Common/Stage01_Boss_OneShot.effectInfo",
+        "Effect/Common/GmKillAll.effectInfo",
+        "Effect/Common/GMKillAll.effectInfo",
+        "Effect/Common/RaidBossAura.effectInfo",
+        "Effect/Common/Player_Debug01.effectInfo",
+        "Effect/Common/MyAdminTool.effectInfo");
+    for (String ref : infixAndCamelBlocked) {
+      GuardDecision decision =
+          guard.resolveForCharacter(roConn, 1001L, "zone:harbor:sigil_01", ref);
+      check(!decision.allowed() && decision.code() == DecisionCode.DENIED_NON_PLAYER_EFFECT
+          && decision.resolvedEffect() != null && decision.resolvedEffect().isEmpty(),
+          "Infix/camelCase non-player effect must be denied: " + ref + " -> " + decision);
+    }
+
+    Path safeRoot = Files.createDirectories(workspace.resolve("safe-token-root"));
+    Path commonDir = Files.createDirectories(safeRoot.resolve("AppleMain/Effect/Common"));
+    Files.writeString(commonDir.resolve("Monument_Aura.effectInfo"), "ok", StandardCharsets.UTF_8);
+    Files.writeString(
+        commonDir.resolve("Administer_Light.effectInfo"), "ok", StandardCharsets.UTF_8);
+    L024ExplorationEffectGuard safeGuard = L024ExplorationEffectGuard.scanAndCreate(safeRoot);
+    GuardDecision monument = safeGuard.resolveForCharacter(
+        roConn, 1001L, "zone:harbor:sigil_01", "Effect/Common/Monument_Aura.effectInfo");
+    check(monument.allowed() && monument.code() == DecisionCode.ALLOWED_WHITELIST
+        && "Effect/Common/Monument_Aura.effectInfo".equals(monument.resolvedEffect()),
+        "Monument_Aura must not be false-positived by mon token: " + monument);
+    GuardDecision administer = safeGuard.resolveForCharacter(
+        roConn, 1001L, "zone:harbor:sigil_01", "Effect/Common/Administer_Light.effectInfo");
+    check(administer.allowed() && administer.code() == DecisionCode.ALLOWED_WHITELIST,
+        "Administer_Light must not be false-positived by admin token: " + administer);
+  }
+
+  private static void verifyDeniedSafeEffectThrowsAndAuthorizedEffect(
+      L024ExplorationEffectGuard guard, Connection roConn) {
+    GuardDecision denied = guard.resolveForCharacter(
+        roConn, 1001L, "zone:harbor:sigil_01", "EvilDir/FakeSub/Harbor_Sigil.effectInfo");
+    check(denied.authorizedEffect().isEmpty(),
+        "Denied decision authorizedEffect() must be Optional.empty()");
+    boolean threw = false;
+    try {
+      denied.safeEffectOrFallback();
+    } catch (IllegalStateException expected) {
+      threw = true;
+    }
+    check(threw, "Calling safeEffectOrFallback() on denied decision must throw IllegalStateException");
+
+    GuardDecision allowed = guard.resolveForCharacter(
+        roConn, 1001L, "zone:harbor:sigil_01", "Effect/Common/Harbor_Sigil.effectInfo");
+    check(Optional.of("Effect/Common/Harbor_Sigil.effectInfo").equals(allowed.authorizedEffect()),
+        "Allowed whitelist authorizedEffect() mismatch: " + allowed.authorizedEffect());
+
+    GuardDecision fallback = guard.resolveForCharacter(
+        roConn, 1001L, "zone:harbor:fallback_default", null);
+    check(FALLBACK.equals(fallback.safeEffectOrFallback())
+        && Optional.of(FALLBACK).equals(fallback.authorizedEffect()),
+        "ALLOWED_SAFE_FALLBACK must return FALLBACK_EFFECT: " + fallback);
+  }
+
+  private static void verifyIntermediateParentSymlinksBlocked(Path workspace) throws Exception {
+    Path outside = Files.createDirectories(workspace.resolve("outside-parent-target"));
+    Path outsideEffect = Files.createDirectories(outside.resolve("Effect/Common"));
+    Files.writeString(
+        outsideEffect.resolve("Escaped_Parent.effectInfo"), "secret", StandardCharsets.UTF_8);
+    Path outsideStage = Files.createDirectories(outside.resolve("Stage"));
+    Files.writeString(
+        outsideStage.resolve("escaped.xml"),
+        "<stage ref=\"Effect/Common/Missing_Outside.effectInfo\"/>",
+        StandardCharsets.UTF_8);
+
+    Path appleSymlinkRoot = Files.createDirectories(workspace.resolve("symlink-applemain-root"));
+    Files.createSymbolicLink(appleSymlinkRoot.resolve("AppleMain"), outside);
+    var appleCatalog = L024SafeExplorationCatalogScanner.scan(appleSymlinkRoot);
+    check(appleCatalog.rejectedSymlinks() > 0 && appleCatalog.indexedPlayerEffects() == 0,
+        "Symlinked AppleMain parent must be rejected: " + appleCatalog);
+    check(appleCatalog.playerAllowedEffectPaths().stream().noneMatch(p -> p.contains(".."))
+        && appleCatalog.canonicalEffectByLowerPath().isEmpty(),
+        "Symlinked AppleMain must never leak ../ paths: " + appleCatalog);
+
+    Path dbSymlinkRoot = Files.createDirectories(workspace.resolve("symlink-database-root"));
+    Path commonDir = Files.createDirectories(dbSymlinkRoot.resolve("Common"));
+    Files.createSymbolicLink(commonDir.resolve("Database"), outside);
+    var dbCatalog = L024SafeExplorationCatalogScanner.scan(dbSymlinkRoot);
+    check(dbCatalog.rejectedSymlinks() > 0 && dbCatalog.scannedStages() == 0
+        && dbCatalog.fallbackByRef().isEmpty(),
+        "Symlinked Common/Database parent must be rejected: " + dbCatalog);
+  }
+
+  private static void verifyOversizedStageXmlSkipped(Path workspace) throws Exception {
+    Path bigRoot = Files.createDirectories(workspace.resolve("oversized-stage-root"));
+    Path stageDir = Files.createDirectories(bigRoot.resolve("Common/Database/Stage"));
+    Path bigXml = stageDir.resolve("huge_stage.xml");
+    try (RandomAccessFile raf = new RandomAccessFile(bigXml.toFile(), "rw")) {
+      raf.setLength(L024SafeExplorationCatalogScanner.MAX_STAGE_FILE_BYTES + 1024L);
+    }
+    var catalog = L024SafeExplorationCatalogScanner.scan(bigRoot);
+    check(catalog.rejectedUnsafeRefs() > 0 && catalog.missingRefs() == 0,
+        "Stage XML exceeding 16 MiB must be skipped and increment rejectedUnsafeRefs: " + catalog);
+  }
+
+  private static void verifyStrictUnlockedEqualsOneSemantics(
+      Path workspace, L024ExplorationEffectGuard catalogGuard) throws Exception {
+    Path strictDb = workspace.resolve("l024_strict_unlock.db");
+    String rwUrl = "jdbc:sqlite:" + strictDb.toAbsolutePath();
+    String roUri =
+        "jdbc:sqlite:file:" + strictDb.toAbsolutePath().toString().replace('\\', '/') + "?mode=ro";
+    ExplorationEffectCatalogService legacy =
+        ExplorationEffectCatalogService.scan(Files.createDirectories(workspace.resolve("empty-strict")));
+    try (Connection rwConn = DriverManager.getConnection(rwUrl)) {
+      legacy.ensureUnlockSchema(rwConn);
+      String insertSql = "INSERT INTO p14_exploration_unlock"
+          + " (character_id, entry_key, progress, target, unlocked, updated_at_ms)"
+          + " VALUES (?, ?, 1, 1, ?, 1000)";
+      try (PreparedStatement ps = rwConn.prepareStatement(insertSql)) {
+        ps.setLong(1, 2001L);
+        ps.setString(2, "zone:strict:val_two");
+        ps.setInt(3, 2);
+        ps.executeUpdate();
+        ps.setLong(1, 2001L);
+        ps.setString(2, "zone:strict:val_neg");
+        ps.setInt(3, -1);
+        ps.executeUpdate();
+        ps.setLong(1, 2001L);
+        ps.setString(2, "zone:strict:val_one");
+        ps.setInt(3, 1);
+        ps.executeUpdate();
+      }
+    }
+
+    try (Connection roConn = DriverManager.getConnection(roUri)) {
+      GuardDecision valTwo = catalogGuard.resolveForCharacter(
+          roConn, 2001L, "zone:strict:val_two", "Effect/Common/Harbor_Sigil.effectInfo");
+      check(!valTwo.allowed() && valTwo.code() == DecisionCode.DENIED_NOT_UNLOCKED,
+          "unlocked=2 must be denied by resolveForCharacter: " + valTwo);
+
+      GuardDecision valNeg = catalogGuard.resolveForCharacter(
+          roConn, 2001L, "zone:strict:val_neg", "Effect/Common/Harbor_Sigil.effectInfo");
+      check(!valNeg.allowed() && valNeg.code() == DecisionCode.DENIED_NOT_UNLOCKED,
+          "unlocked=-1 must be denied by resolveForCharacter: " + valNeg);
+
+      L024ExplorationEffectGuard cacheGuard = L024ExplorationEffectGuard.createUnlockCacheOnly();
+      int synced = cacheGuard.syncFromDatabase(roConn, 2001L);
+      check(synced == 1, "syncFromDatabase must only load rows with unlocked=1, got " + synced);
+      check(cacheGuard.isUnlocked(2001L, "zone:strict:val_one"),
+          "unlocked=1 row must be unlocked after syncFromDatabase");
+      check(!cacheGuard.isUnlocked(2001L, "zone:strict:val_two")
+          && !cacheGuard.isUnlocked(2001L, "zone:strict:val_neg"),
+          "unlocked=2 and unlocked=-1 rows must remain locked after syncFromDatabase");
+    }
   }
 
   private static void check(boolean condition, String message) {
