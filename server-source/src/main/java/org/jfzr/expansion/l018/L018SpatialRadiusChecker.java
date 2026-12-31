@@ -36,28 +36,39 @@ final class L018SpatialRadiusChecker {
       return L018ActivationResult.reject(
           ErrorCode.STAGE_MISMATCH, "session has no active stage or village");
     }
+    float[] playerPos = validScenePosition(session);
+    if (playerPos == null) {
+      return L018ActivationResult.reject(
+          ErrorCode.LOCATION_OUT_OF_RANGE, "missing or non-finite scene position");
+    }
     String currentSector = resolveCurrentSector(session);
-    L018ActivationResult stageCheck = checkAllowedStage(rule, currentStage);
+    String acceptNpc = safeText(rule.root().value("AcceptNpc"));
+    L018ActivationResult stageCheck = checkAllowedStage(rule, currentStage, acceptNpc);
     if (stageCheck != null) {
       return stageCheck;
     }
-    L018ActivationResult locationCheck =
-        checkLocationTrigger(conn, session, currentStage, currentSector, eventTriggerKey);
-    if (locationCheck != null) {
-      return locationCheck;
+    if (!acceptNpc.isEmpty()) {
+      return checkNpcTriggeredQuest(
+          conn,
+          rule,
+          playerPos,
+          currentStage,
+          currentSector,
+          acceptNpc,
+          eventTriggerKey,
+          maxNpcInteractRadius);
     }
-    String acceptNpc = safeText(rule.root().value("AcceptNpc"));
-    if (acceptNpc.isEmpty()) {
-      return null;
-    }
-    return checkNpcInteractRadius(
-        conn, session, currentStage, currentSector, acceptNpc, maxNpcInteractRadius);
+    return checkLocationTrigger(conn, playerPos, currentStage, currentSector, eventTriggerKey);
   }
 
   private static L018ActivationResult checkAllowedStage(
-      QuestRulesDao.Rule rule, String currentStage) {
+      QuestRulesDao.Rule rule, String currentStage, String acceptNpc) {
     Set<String> allowedStages = extractAllowedStages(rule);
     if (allowedStages.isEmpty()) {
+      if (acceptNpc.isEmpty()) {
+        return L018ActivationResult.reject(
+            ErrorCode.STAGE_MISMATCH, "quest has no allowed StageIds configured: " + rule.id());
+      }
       return null;
     }
     for (String stage : allowedStages) {
@@ -68,6 +79,45 @@ final class L018SpatialRadiusChecker {
     return L018ActivationResult.reject(
         ErrorCode.STAGE_MISMATCH,
         "stage " + currentStage + " not allowed for quest " + rule.id());
+  }
+
+  private static L018ActivationResult checkNpcTriggeredQuest(
+      Connection conn,
+      QuestRulesDao.Rule rule,
+      float[] playerPos,
+      String currentStage,
+      String currentSector,
+      String acceptNpc,
+      String eventTriggerKey,
+      float maxNpcInteractRadius)
+      throws SQLException {
+    L018ActivationResult npcCheck =
+        checkNpcInteractRadius(
+            conn, rule, playerPos, currentStage, currentSector, acceptNpc, maxNpcInteractRadius);
+    if (npcCheck != null) {
+      return npcCheck;
+    }
+    if (isExplicitLocationBinding(conn, currentStage, currentSector, eventTriggerKey)) {
+      List<String> matched = queryLocationsAt(conn, currentStage, currentSector, playerPos[0], playerPos[2]);
+      if (!matched.contains(eventTriggerKey)) {
+        return L018ActivationResult.reject(
+            ErrorCode.LOCATION_OUT_OF_RANGE,
+            "position outside bound event trigger " + eventTriggerKey);
+      }
+    }
+    return null;
+  }
+
+  private static boolean isExplicitLocationBinding(
+      Connection conn, String currentStage, String currentSector, String eventTriggerKey)
+      throws SQLException {
+    if (currentSector.isEmpty()
+        || eventTriggerKey.isEmpty()
+        || L018EventQuestActivationGuard.DEFAULT_EVENT_KEY.equals(eventTriggerKey)) {
+      return false;
+    }
+    return hasLocationConditions(conn, currentStage, currentSector)
+        && isConfiguredLocationEvent(conn, currentStage, currentSector, eventTriggerKey);
   }
 
   private static Set<String> extractAllowedStages(QuestRulesDao.Rule rule) {
@@ -93,18 +143,19 @@ final class L018SpatialRadiusChecker {
 
   private static L018ActivationResult checkLocationTrigger(
       Connection conn,
-      Session session,
+      float[] pos,
       String currentStage,
       String currentSector,
       String eventTriggerKey)
       throws SQLException {
-    if (currentSector.isEmpty() || !hasLocationConditions(conn, currentStage, currentSector)) {
-      return null;
-    }
-    float[] pos = validScenePosition(session);
-    if (pos == null) {
+    if (currentSector.isEmpty()) {
       return L018ActivationResult.reject(
-          ErrorCode.LOCATION_OUT_OF_RANGE, "missing or non-finite scene position");
+          ErrorCode.LOCATION_OUT_OF_RANGE, "missing current sector for location trigger");
+    }
+    if (!hasLocationConditions(conn, currentStage, currentSector)) {
+      return L018ActivationResult.reject(
+          ErrorCode.LOCATION_OUT_OF_RANGE,
+          "no ENTER_LOCATION trigger configured in " + currentStage + "/" + currentSector);
     }
     List<String> matched = queryLocationsAt(conn, currentStage, currentSector, pos[0], pos[2]);
     if (matched.isEmpty()) {
@@ -112,9 +163,10 @@ final class L018SpatialRadiusChecker {
           ErrorCode.LOCATION_OUT_OF_RANGE,
           "position outside ENTER_LOCATION trigger in " + currentStage + "/" + currentSector);
     }
-    if (!eventTriggerKey.isEmpty()
-        && isConfiguredLocationEvent(conn, currentStage, currentSector, eventTriggerKey)
-        && !matched.contains(eventTriggerKey)) {
+    boolean hasExplicitKey =
+        !eventTriggerKey.isEmpty()
+            && !L018EventQuestActivationGuard.DEFAULT_EVENT_KEY.equals(eventTriggerKey);
+    if (hasExplicitKey && !matched.contains(eventTriggerKey)) {
       return L018ActivationResult.reject(
           ErrorCode.LOCATION_OUT_OF_RANGE,
           "position outside event trigger " + eventTriggerKey);
@@ -124,18 +176,14 @@ final class L018SpatialRadiusChecker {
 
   private static L018ActivationResult checkNpcInteractRadius(
       Connection conn,
-      Session session,
+      QuestRulesDao.Rule rule,
+      float[] playerPos,
       String currentStage,
       String currentSector,
       String npcId,
       float maxRadius)
       throws SQLException {
-    float[] playerPos = validScenePosition(session);
-    if (playerPos == null) {
-      return L018ActivationResult.reject(
-          ErrorCode.NPC_OUT_OF_RANGE, "missing or non-finite player position for NPC " + npcId);
-    }
-    List<double[]> npcPositions = findNpcPositions(conn, currentStage, currentSector, npcId);
+    List<double[]> npcPositions = findNpcPositions(conn, rule, currentStage, currentSector, npcId);
     if (npcPositions.isEmpty()) {
       return L018ActivationResult.reject(
           ErrorCode.NPC_NOT_IN_SCENE,
@@ -157,18 +205,37 @@ final class L018SpatialRadiusChecker {
   }
 
   private static List<double[]> findNpcPositions(
-      Connection conn, String stage, String sector, String npcId) throws SQLException {
-    if (!TradeModels.tableExists(conn, "StageInfo")
-        || !TradeModels.tableExists(conn, "Sector")
-        || !TradeModels.tableExists(conn, "FixedNpc")) {
-      return List.of();
-    }
+      Connection conn, QuestRulesDao.Rule rule, String stage, String sector, String npcId)
+      throws SQLException {
     List<double[]> positions = new ArrayList<>();
-    queryDirectFixedNpcs(conn, stage, sector, npcId, positions);
-    if (TradeModels.tableExists(conn, "FixedNpcByQuest")) {
-      queryQuestFixedNpcs(conn, stage, sector, npcId, positions);
+    if (TradeModels.tableExists(conn, "StageInfo") && TradeModels.tableExists(conn, "Sector")) {
+      collectSceneTableNpcs(conn, stage, sector, npcId, positions);
     }
+    collectCreateNpcInfoPositions(rule, stage, sector, npcId, positions);
     return positions;
+  }
+
+  private static void collectSceneTableNpcs(
+      Connection conn, String stage, String sector, String npcId, List<double[]> positions)
+      throws SQLException {
+    if (TradeModels.tableExists(conn, "FixedNpc")) {
+      queryDirectFixedNpcs(conn, stage, sector, npcId, positions);
+      if (TradeModels.tableExists(conn, "FixedNpcByQuest")) {
+        queryQuestFixedNpcs(conn, stage, sector, npcId, positions);
+      }
+    }
+    if (TradeModels.tableExists(conn, "PopInfo")) {
+      queryPopInfoNpcs(conn, stage, sector, npcId, positions);
+      if (hasAdditionalPopTables(conn)) {
+        queryAdditionalPopInfoNpcs(conn, stage, sector, npcId, positions);
+      }
+    }
+  }
+
+  private static boolean hasAdditionalPopTables(Connection conn) throws SQLException {
+    return TradeModels.tableExists(conn, "PopGroupInfo")
+        && TradeModels.tableExists(conn, "AdditionalNpcPopInfo")
+        && TradeModels.tableExists(conn, "AdditionalNpcPopInfosType");
   }
 
   private static void queryDirectFixedNpcs(
@@ -192,6 +259,69 @@ final class L018SpatialRadiusChecker {
             + "JOIN StageInfo t ON s._parent_table='StageInfo' AND CAST(s._parent_row_id AS INTEGER)=t.row_id "
             + "WHERE t.Id=? AND (?='' OR s.Id=?) AND f.Id=? AND LOWER(COALESCE(q.Visible,'true'))='true'";
     collectVectors(conn, sql, stage, sector, npcId, out);
+  }
+
+  private static void queryPopInfoNpcs(
+      Connection conn, String stage, String sector, String npcId, List<double[]> out)
+      throws SQLException {
+    String sql =
+        "SELECT p.Position FROM PopInfo p "
+            + "JOIN Sector s ON p._parent_table='Sector' AND CAST(p._parent_row_id AS INTEGER)=s.row_id "
+            + "JOIN StageInfo t ON s._parent_table='StageInfo' AND CAST(s._parent_row_id AS INTEGER)=t.row_id "
+            + "WHERE t.Id=? AND (?='' OR s.Id=?) AND p.NpcId=?";
+    collectVectors(conn, sql, stage, sector, npcId, out);
+  }
+
+  private static void queryAdditionalPopInfoNpcs(
+      Connection conn, String stage, String sector, String npcId, List<double[]> out)
+      throws SQLException {
+    String sql =
+        "SELECT p.Position FROM PopInfo p "
+            + "JOIN PopGroupInfo g ON p._parent_table='PopGroupInfo' AND CAST(p._parent_row_id AS INTEGER)=g.row_id "
+            + "JOIN AdditionalNpcPopInfo i ON g._parent_table='AdditionalNpcPopInfo' AND CAST(g._parent_row_id AS INTEGER)=i.row_id "
+            + "JOIN AdditionalNpcPopInfosType at ON i._parent_table='AdditionalNpcPopInfosType' AND CAST(i._parent_row_id AS INTEGER)=at.row_id "
+            + "JOIN Sector s ON at._parent_table='Sector' AND CAST(at._parent_row_id AS INTEGER)=s.row_id "
+            + "JOIN StageInfo t ON s._parent_table='StageInfo' AND CAST(s._parent_row_id AS INTEGER)=t.row_id "
+            + "WHERE t.Id=? AND (?='' OR s.Id=?) AND p.NpcId=?";
+    collectVectors(conn, sql, stage, sector, npcId, out);
+  }
+
+  private static void collectCreateNpcInfoPositions(
+      QuestRulesDao.Rule rule, String stage, String sector, String npcId, List<double[]> out) {
+    for (QuestRulesDao.Value entry : rule.root().child("CreateNpcInfos").children()) {
+      QuestRulesDao.Value sectorInfo = entry.child("SectorInfo");
+      if (!matchesStageAndSector(sectorInfo, stage, sector)) {
+        continue;
+      }
+      collectCreateNpcGroup(entry.child("CreateNpcs"), npcId, out);
+      collectCreateNpcGroup(entry.child("CreateMiscs"), npcId, out);
+    }
+  }
+
+  private static boolean matchesStageAndSector(
+      QuestRulesDao.Value sectorInfo, String stage, String sector) {
+    String entryStage = safeText(sectorInfo.value("StageId"));
+    if (!entryStage.equalsIgnoreCase(stage)) {
+      return false;
+    }
+    if (sector.isEmpty()) {
+      return true;
+    }
+    String entrySector = safeText(sectorInfo.value("SectorId"));
+    return entrySector.equalsIgnoreCase(sector);
+  }
+
+  private static void collectCreateNpcGroup(
+      QuestRulesDao.Value group, String npcId, List<double[]> out) {
+    for (QuestRulesDao.Value item : group.children()) {
+      if (!npcId.equals(safeText(item.value("NpcId")))) {
+        continue;
+      }
+      double[] vec = SdbSectorReader.parseVec(item.value("Position"));
+      if (isValidVector(vec)) {
+        out.add(vec);
+      }
+    }
   }
 
   private static void collectVectors(

@@ -20,8 +20,14 @@ public final class L018CutsceneLockManager {
       long hardDeadlineMs,
       boolean invulnerable) {}
 
+  private static final L018CutsceneLockManager SHARED = new L018CutsceneLockManager();
+
   private final Object monitor = new Object();
   private final Map<Integer, CutsceneLock> locks = new HashMap<>();
+
+  public static L018CutsceneLockManager shared() {
+    return SHARED;
+  }
 
   public CutsceneLock acquire(
       int characterId,
@@ -98,6 +104,23 @@ public final class L018CutsceneLockManager {
   public boolean isLocked(int characterId) {
     synchronized (monitor) {
       return locks.containsKey(characterId);
+    }
+  }
+
+  public boolean isLocked(int characterId, long nowMs) {
+    if (characterId <= 0) {
+      return false;
+    }
+    synchronized (monitor) {
+      CutsceneLock existing = locks.get(characterId);
+      if (existing == null) {
+        return false;
+      }
+      if (nowMs >= existing.hardDeadlineMs()) {
+        locks.remove(characterId);
+        return false;
+      }
+      return true;
     }
   }
 

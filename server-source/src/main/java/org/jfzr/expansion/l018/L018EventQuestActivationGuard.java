@@ -10,12 +10,12 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Savepoint;
+import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.QuestRulesDao;
 import org.jfzr.economy.TradeModels;
@@ -29,27 +29,39 @@ import org.jfzr.session.Session;
  */
 public final class L018EventQuestActivationGuard {
   public static final float MAX_NPC_INTERACT_RADIUS = 600.0f;
+  public static final int DEFAULT_MAX_LEDGER_ENTRIES = 16_384;
   public static final String STATE_KEY_PREFIX = "l018_event_activated:";
   public static final String DEFAULT_EVENT_KEY = "event";
+  private static final String CONSUME_SAVEPOINT = "l018_consume";
 
   private static final L018EventQuestActivationGuard SHARED =
-      new L018EventQuestActivationGuard(MAX_NPC_INTERACT_RADIUS);
+      new L018EventQuestActivationGuard(MAX_NPC_INTERACT_RADIUS, DEFAULT_MAX_LEDGER_ENTRIES);
 
   private final float maxNpcInteractRadius;
-  private final Set<ConsumptionKey> consumedLedger = ConcurrentHashMap.newKeySet();
+  private final int maxLedgerEntries;
+  private final LinkedHashMap<ConsumptionKey, Boolean> consumedLedger;
 
-  private record ConsumptionKey(int characterId, String questId, String eventTriggerKey) {}
+  private record ConsumptionKey(int characterId, String questId) {}
 
   public L018EventQuestActivationGuard() {
-    this(MAX_NPC_INTERACT_RADIUS);
+    this(MAX_NPC_INTERACT_RADIUS, DEFAULT_MAX_LEDGER_ENTRIES);
   }
 
   public L018EventQuestActivationGuard(float maxNpcInteractRadius) {
+    this(maxNpcInteractRadius, DEFAULT_MAX_LEDGER_ENTRIES);
+  }
+
+  public L018EventQuestActivationGuard(float maxNpcInteractRadius, int maxLedgerEntries) {
     if (!Float.isFinite(maxNpcInteractRadius) || maxNpcInteractRadius <= 0.0f) {
       throw new IllegalArgumentException(
           "maxNpcInteractRadius must be positive and finite: " + maxNpcInteractRadius);
     }
+    if (maxLedgerEntries <= 0) {
+      throw new IllegalArgumentException("maxLedgerEntries must be positive: " + maxLedgerEntries);
+    }
     this.maxNpcInteractRadius = maxNpcInteractRadius;
+    this.maxLedgerEntries = maxLedgerEntries;
+    this.consumedLedger = createBoundedLedger(maxLedgerEntries);
   }
 
   public static L018EventQuestActivationGuard shared() {
@@ -105,6 +117,10 @@ public final class L018EventQuestActivationGuard {
     if (inputError != null) {
       return inputError;
     }
+    if (L018CutsceneLockManager.shared().isLocked(characterId, System.currentTimeMillis())) {
+      return L018ActivationResult.reject(
+          ErrorCode.CUTSCENE_LOCKED, "character is locked in cutscene: " + characterId);
+    }
     List<String> uniqueQuestIds = deduplicateQuestIds(requestedQuestIds);
     if (uniqueQuestIds == null) {
       return L018ActivationResult.reject(ErrorCode.INVALID_REQUEST, "blank quest id in request");
@@ -156,7 +172,7 @@ public final class L018EventQuestActivationGuard {
       String eventTriggerKey)
       throws SQLException {
     for (String questId : questIds) {
-      if (isAlreadyConsumed(conn, characterId, questId, eventTriggerKey)) {
+      if (isAlreadyConsumed(conn, characterId, questId)) {
         return L018ActivationResult.reject(
             ErrorCode.REPLAY_ALREADY_CONSUMED, "event quest already consumed: " + questId);
       }
@@ -184,25 +200,34 @@ public final class L018EventQuestActivationGuard {
       Connection conn, int characterId, List<String> questIds, String eventTriggerKey)
       throws SQLException {
     long nowMillis = System.currentTimeMillis();
-    Savepoint savepoint = conn.getAutoCommit() ? null : conn.setSavepoint("l018_consume");
     List<ConsumptionKey> newlyInserted = new ArrayList<>(questIds.size());
-    for (String questId : questIds) {
-      if (!insertIdempotentState(conn, characterId, questId, eventTriggerKey, nowMillis)) {
-        rollbackSavepoint(conn, savepoint);
-        return L018ActivationResult.reject(
-            ErrorCode.REPLAY_ALREADY_CONSUMED, "concurrent replay detected: " + questId);
+    executeStatement(conn, "SAVEPOINT " + CONSUME_SAVEPOINT);
+    boolean savepointActive = true;
+    try {
+      for (String questId : questIds) {
+        if (!insertIdempotentState(conn, characterId, questId, eventTriggerKey, nowMillis)) {
+          rollbackAndReleaseSavepoint(conn);
+          savepointActive = false;
+          return L018ActivationResult.reject(
+              ErrorCode.REPLAY_ALREADY_CONSUMED, "concurrent replay detected: " + questId);
+        }
+        newlyInserted.add(new ConsumptionKey(characterId, questId));
       }
-      newlyInserted.add(new ConsumptionKey(characterId, questId, eventTriggerKey));
+      executeStatement(conn, "RELEASE " + CONSUME_SAVEPOINT);
+      savepointActive = false;
+      recordInLedger(newlyInserted);
+      return L018ActivationResult.ok(questIds);
+    } catch (SQLException | RuntimeException failure) {
+      if (savepointActive) {
+        rollbackAndReleaseOnFailure(conn, failure);
+      }
+      throw failure;
     }
-    releaseSavepoint(conn, savepoint);
-    consumedLedger.addAll(newlyInserted);
-    return L018ActivationResult.ok(questIds);
   }
 
-  private boolean isAlreadyConsumed(
-      Connection conn, int characterId, String questId, String eventTriggerKey)
+  private boolean isAlreadyConsumed(Connection conn, int characterId, String questId)
       throws SQLException {
-    if (consumedLedger.contains(new ConsumptionKey(characterId, questId, eventTriggerKey))) {
+    if (isInLedger(new ConsumptionKey(characterId, questId))) {
       return true;
     }
     String sql =
@@ -260,15 +285,73 @@ public final class L018EventQuestActivationGuard {
     return eventTriggerKey.trim();
   }
 
-  private static void rollbackSavepoint(Connection conn, Savepoint savepoint) throws SQLException {
-    if (savepoint != null) {
-      conn.rollback(savepoint);
+  private static LinkedHashMap<ConsumptionKey, Boolean> createBoundedLedger(int capacity) {
+    int initialCapacity = Math.min(capacity, 256);
+    return new LinkedHashMap<>(initialCapacity, 0.75f, true) {
+      @Override
+      protected boolean removeEldestEntry(Map.Entry<ConsumptionKey, Boolean> eldest) {
+        return size() > capacity;
+      }
+    };
+  }
+
+  private boolean isInLedger(ConsumptionKey key) {
+    synchronized (consumedLedger) {
+      return consumedLedger.get(key) != null;
     }
   }
 
-  private static void releaseSavepoint(Connection conn, Savepoint savepoint) throws SQLException {
-    if (savepoint != null) {
-      conn.releaseSavepoint(savepoint);
+  private void recordInLedger(List<ConsumptionKey> keys) {
+    synchronized (consumedLedger) {
+      for (ConsumptionKey key : keys) {
+        consumedLedger.put(key, Boolean.TRUE);
+      }
+    }
+  }
+
+  int ledgerSize() {
+    synchronized (consumedLedger) {
+      return consumedLedger.size();
+    }
+  }
+
+  public int maxLedgerEntries() {
+    return maxLedgerEntries;
+  }
+
+  private static void executeStatement(Connection conn, String sql) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static void rollbackAndReleaseSavepoint(Connection conn) throws SQLException {
+    SQLException rollbackError = null;
+    try {
+      executeStatement(conn, "ROLLBACK TO " + CONSUME_SAVEPOINT);
+    } catch (SQLException ex) {
+      rollbackError = ex;
+    } finally {
+      try {
+        executeStatement(conn, "RELEASE " + CONSUME_SAVEPOINT);
+      } catch (SQLException releaseEx) {
+        if (rollbackError != null) {
+          rollbackError.addSuppressed(releaseEx);
+        } else {
+          rollbackError = releaseEx;
+        }
+      }
+    }
+    if (rollbackError != null) {
+      throw rollbackError;
+    }
+  }
+
+  private static void rollbackAndReleaseOnFailure(Connection conn, Throwable primary) {
+    try {
+      rollbackAndReleaseSavepoint(conn);
+    } catch (SQLException cleanupEx) {
+      primary.addSuppressed(cleanupEx);
     }
   }
 }
