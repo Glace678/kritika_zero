@@ -50,8 +50,8 @@ public final class L004KirenosEligibilityGuard {
         || !TradeModels.tableExists(conn, "account")) {
       return Optional.empty();
     }
-    String classColumn = resolveClassColumn(conn);
-    String sql = "SELECT c.account_id, c." + classColumn + ", c.level, c.name "
+    String classExpr = resolveClassColumn(conn);
+    String sql = "SELECT c.account_id, " + classExpr + ", c.level, COALESCE(c.name, '') "
         + "FROM game_character c "
         + "JOIN account a ON a.id = c.account_id "
         + "WHERE c.id = ? AND c.delete_at IS NULL AND a.banned = 0";
@@ -136,8 +136,11 @@ public final class L004KirenosEligibilityGuard {
 
   private static String resolveClassColumn(Connection conn) throws SQLException {
     if (TradeModels.columnExists(conn, "game_character", "class_type")) {
-      return "class_type";
+      return "COALESCE(c.class_type, 0)";
     }
-    return "class_id";
+    if (TradeModels.columnExists(conn, "game_character", "class_id")) {
+      return "COALESCE(c.class_id, 0)";
+    }
+    return "0";
   }
 }

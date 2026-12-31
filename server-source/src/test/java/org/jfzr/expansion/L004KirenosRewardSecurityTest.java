@@ -23,8 +23,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l004.L004KirenosRewardLedgerStore;
+import org.jfzr.expansion.l004.L004KirenosRewardLedgerStore.LedgerEntry;
 import org.jfzr.expansion.l004.L004KirenosRewardService;
 import org.jfzr.expansion.l004.L004KirenosRewardService.ClaimOutcome;
+import org.jfzr.expansion.l004.L004KirenosTierTable;
+import org.jfzr.expansion.l004.L004KirenosTierTable.GrantedItemReceipt;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 
@@ -37,9 +40,12 @@ public final class L004KirenosRewardSecurityTest {
     Path dir = Files.createTempDirectory("l004-kirenos-sec-");
     Path dbPath = dir.resolve("l004_kirenos.db");
     try {
+      verifyTierTableInvariants();
       verifyConcurrent16ThreadsAndRestartReplay(dbPath);
       verifyTamperingAndEligibilityGuards(dbPath);
       verifyMultiSeasonBackfillAndKnightsSync(dbPath);
+      verifyCatalogMissingRollbackAndRetry(dbPath);
+      verifyLegacyPendingItemReplayIdempotency(dbPath);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir.resolve("l004_kirenos.db-wal"));
@@ -54,6 +60,20 @@ public final class L004KirenosRewardSecurityTest {
     if (!condition) {
       throw new AssertionError("L004KirenosRewardSecurityTest failed: " + message);
     }
+  }
+
+  private static void verifyTierTableInvariants() {
+    check(L004KirenosTierTable.resolve(1, 100_000L).get().knightsLevel() == 10, "rank 1 lv10");
+    check(L004KirenosTierTable.resolve(2, 100_000L).get().knightsLevel() == 9, "rank 2 lv9");
+    check(L004KirenosTierTable.resolve(3, 100_000L).get().knightsLevel() == 8, "rank 3 lv8");
+    check(L004KirenosTierTable.resolve(50, 100_000L).get().knightsLevel() == 6, "rank 50 lv6");
+    check(L004KirenosTierTable.resolve(51, 100_000L).get().knightsLevel() == 4, "rank 51 lv4");
+    check(L004KirenosTierTable.resolve(1, 0L).isEmpty(), "dps=0 rejected");
+    check(L004KirenosTierTable.resolve(0, 100_000L).isEmpty(), "rank=0 rejected");
+    check(L004KirenosTierTable.resolve(101, 100_000L).isEmpty(), "rank=101 rejected");
+    check(L004KirenosRewardService.supportsOpcode(0x2359), "supports canonical 0x2359");
+    check(L004KirenosRewardService.supportsOpcode(0x9914), "supports legacy 0x9914");
+    check(!L004KirenosRewardService.supportsOpcode(0x1234), "rejects unrelated opcode");
   }
 
   private static void verifyConcurrent16ThreadsAndRestartReplay(Path dbPath) throws Exception {
@@ -204,6 +224,14 @@ public final class L004KirenosRewardSecurityTest {
           2005, L004KirenosRewardService.encodeRequest("S2026;DROP TABLE", 4), sink::add);
       check(badSeason.resultCode() == L004KirenosRewardService.RESULT_INVALID_SEASON,
           "malicious season string rejected");
+      ClaimOutcome malformed = service.handleReceiveReward(
+          2005, new byte[] {0x05, 0x00, 0x41}, sink::add);
+      check(malformed.resultCode() == L004KirenosRewardService.RESULT_INVALID_REQUEST,
+          "truncated malformed payload rejected");
+      ClaimOutcome badOpcode = service.handleReceiveReward(
+          0x1234, 2005, new byte[0], sink::add);
+      check(badOpcode.resultCode() == L004KirenosRewardService.RESULT_INVALID_REQUEST,
+          "unsupported opcode rejected");
 
       // 6) 篡改职业枚举拦截（真实职业=4，攻击者伪造=7）
       ClaimOutcome badClass = service.handleReceiveReward(
@@ -240,6 +268,12 @@ public final class L004KirenosRewardSecurityTest {
     try (Database db = new Database(dbPath.toString())) {
       seedAccountAndCharacter(db, 8, "acc_multi", 0, 3001, "MultiSeasonHero", 5, 75, 0L, null);
 
+      // 赛季 0 (t=2000): 第 101 名（无档位），空赛季追溯必须跳过它直接领 M1 -> M2 -> M3
+      for (int i = 1; i <= 100; i++) {
+        seedDpsRow(db, 9000 + i, "M0_" + i, 1, "KIRENOS", 500_000L - i, 10_000L, "S2026_M0_OUT", 2000L);
+      }
+      seedDpsRow(db, 3001, "MultiSeasonHero", 5, "KIRENOS", 10_000L, 10_000L, "S2026_M0_OUT", 2000L);
+
       // 赛季 1 (t=3000): 第 1 名 -> GOLD_KNIGHTS (Lv10, +500_000 gold)
       seedDpsRow(db, 3001, "MultiSeasonHero", 5, "KIRENOS", 990_000L, 10_000L, "S2026_M1", 3000L);
 
@@ -275,6 +309,158 @@ public final class L004KirenosRewardSecurityTest {
           "cumulative gold across 3 seasons equals 670000");
       check(service.ledgerStore().listEntries(3001).size() == 3,
           "ledger contains exactly 3 season entries for character 3001");
+    }
+  }
+
+  private static void verifyCatalogMissingRollbackAndRetry(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedAccountAndCharacter(db, 9, "acc_cat", 0, 4001, "CatalogHero", 1, 75, 2_000L, null);
+      seedDpsRow(db, 4001, "CatalogHero", 1, "KIRENOS", 999_000L, 10_000L, "S2026_CAT", 6000L);
+      execSql(db, "DELETE FROM ItemInfo WHERE Id='CN_Emblem_Kirenos_01_Bind'");
+
+      L004KirenosRewardService service = new L004KirenosRewardService(db);
+      List<Packet> failPackets = new ArrayList<>();
+      ClaimOutcome failed = service.handleReceiveReward(
+          L004KirenosRewardService.OP_C2S_LEGACY_KIRENOS_REWARD,
+          4001,
+          L004KirenosRewardService.encodeRequest("S2026_CAT", 1),
+          failPackets::add);
+      check(failed.resultCode() == L004KirenosRewardService.RESULT_REWARD_CATALOG_UNAVAILABLE,
+          "missing catalog item returns RESULT_REWARD_CATALOG_UNAVAILABLE");
+      check(filterByOpcode(failPackets,
+          L004KirenosRewardService.OP_S2C_SYNC_KIRENOS_KNIGHTS_INFO).isEmpty(),
+          "catalog failure emits no 0x08EA");
+      check(scalarLong(db,
+          "SELECT COUNT(*) FROM l004_kirenos_reward_ledger WHERE character_id=4001") == 0L,
+          "catalog failure rolls back ledger (no lock-and-swallow)");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=4001") == 2_000L,
+          "catalog failure rolls back gold");
+      check(scalarLong(db,
+          "SELECT COUNT(*) FROM character_inventory WHERE character_id=4001") == 0L,
+          "catalog failure delivers zero partial items");
+
+      execSql(db,
+          "INSERT INTO ItemInfo VALUES(101,'CN_Emblem_Kirenos_01_Bind','CONSUME','99','99','LEGEND','0')");
+      List<Packet> okPackets = new ArrayList<>();
+      ClaimOutcome recovered = service.handleReceiveReward(
+          L004KirenosRewardService.OP_C2S_RECEIVE_KIRENOS_REWARD,
+          4001,
+          L004KirenosRewardService.encodeRequest("S2026_CAT", 1),
+          okPackets::add);
+      check(recovered.succeeded(), "retry 0x2359 after catalog restore succeeds");
+      check(filterByOpcode(okPackets,
+          L004KirenosRewardService.OP_S2C_SYNC_KIRENOS_KNIGHTS_INFO).size() == 1,
+          "retry emits 0x08EA once");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=4001") == 502_000L,
+          "retry credits gold exactly once");
+      check(scalarLong(db,
+          "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+              + "WHERE character_id=4001 AND item_id='CN_Reward_Box_Kirenos_01_Bind'") == 1L,
+          "retry delivers reward box once");
+      check(scalarLong(db,
+          "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+              + "WHERE character_id=4001 AND item_id='CN_Emblem_Kirenos_01_Bind'") == 1L,
+          "retry delivers emblem once");
+      ClaimOutcome dup = service.handleReceiveReward(
+          4001, L004KirenosRewardService.encodeRequest("S2026_CAT", 1), null);
+      check(dup.resultCode() == L004KirenosRewardService.RESULT_ALREADY_CLAIMED,
+          "second retry blocked as already claimed");
+    }
+  }
+
+  private static void verifyLegacyPendingItemReplayIdempotency(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      seedAccountAndCharacter(db, 10, "acc_pend", 0, 4002, "PendingHero", 1, 75, 505_000L, null);
+      L004KirenosRewardService service = new L004KirenosRewardService(db);
+      service.ledgerStore().ensureSchema();
+      String legacyPartialJson = L004KirenosTierTable.toRewardPayloadJson(
+          L004KirenosTierTable.resolve(1, 900_000L).orElseThrow(),
+          1,
+          900_000L,
+          1,
+          500_000L,
+          List.of(
+              new GrantedItemReceipt("CN_Reward_Box_Kirenos_01_Bind", 1, true),
+              new GrantedItemReceipt("CN_Emblem_Kirenos_01_Bind", 1, false)));
+      try (Connection conn = db.open()) {
+        org.jfzr.data.dao.RewardInventory.give(conn, 4002, "CN_Reward_Box_Kirenos_01_Bind", 1);
+        service.ledgerStore().tryInsertClaim(conn, new LedgerEntry(
+            4002, "S2026_PEND", "GOLD_KNIGHTS", 10, legacyPartialJson, 7000L));
+      }
+
+      execSql(db, "DELETE FROM ItemInfo WHERE Id='CN_Emblem_Kirenos_01_Bind'");
+      ClaimOutcome stillMissing = service.replayPendingItems(4002, "S2026_PEND");
+      check(stillMissing.resultCode() == L004KirenosRewardService.RESULT_REWARD_CATALOG_UNAVAILABLE,
+          "replay fails closed while pending item still absent");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=4002") == 505_000L,
+          "failed replay does not alter gold");
+
+      execSql(db,
+          "INSERT INTO ItemInfo VALUES(101,'CN_Emblem_Kirenos_01_Bind','CONSUME','99','99','LEGEND','0')");
+      int threads = 8;
+      ExecutorService pool = Executors.newFixedThreadPool(threads);
+      CountDownLatch ready = new CountDownLatch(threads);
+      CountDownLatch go = new CountDownLatch(1);
+      AtomicInteger okCount = new AtomicInteger();
+      AtomicInteger doneCount = new AtomicInteger();
+      List<Future<?>> futures = new ArrayList<>(threads);
+      try {
+        for (int i = 0; i < threads; i++) {
+          futures.add(pool.submit(() -> {
+            ready.countDown();
+            try {
+              go.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+              Thread.currentThread().interrupt();
+              return;
+            }
+            ClaimOutcome res = service.replayPendingItems(4002, "S2026_PEND");
+            if (res.resultCode() == L004KirenosRewardService.RESULT_OK) {
+              check(res.goldGranted() == 0L, "replay never grants gold");
+              okCount.incrementAndGet();
+            } else if (res.resultCode() == L004KirenosRewardService.RESULT_ALREADY_CLAIMED) {
+              doneCount.incrementAndGet();
+            } else {
+              throw new AssertionError("Unexpected replay resultCode=" + res.resultCode());
+            }
+          }));
+        }
+        check(ready.await(5, TimeUnit.SECONDS), "all 8 replay workers ready");
+        go.countDown();
+        for (Future<?> f : futures) {
+          f.get(15, TimeUnit.SECONDS);
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+
+      check(okCount.get() == 1, "8-thread replay succeeds exactly once, got " + okCount.get());
+      check(doneCount.get() == 7, "7 concurrent replays return ALREADY_CLAIMED");
+      check(scalarLong(db, "SELECT gold FROM game_character WHERE id=4002") == 505_000L,
+          "replay never double-grants gold");
+      check(scalarLong(db,
+          "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+              + "WHERE character_id=4002 AND item_id='CN_Reward_Box_Kirenos_01_Bind'") == 1L,
+          "already-delivered box not duplicated during replay");
+      check(scalarLong(db,
+          "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+              + "WHERE character_id=4002 AND item_id='CN_Emblem_Kirenos_01_Bind'") == 1L,
+          "pending emblem replayed strictly once");
+      LedgerEntry updated = service.ledgerStore().findEntry(4002, "S2026_PEND").orElseThrow();
+      check(!L004KirenosTierTable.hasPendingItems(
+          L004KirenosTierTable.parseGrantedItemReceipts(updated.rewardPayloadJson())),
+          "ledger JSON updated so zero pending items remain");
+    }
+
+    try (Database restartedDb = new Database(dbPath.toString())) {
+      L004KirenosRewardService restartedService = new L004KirenosRewardService(restartedDb);
+      ClaimOutcome postRestart = restartedService.replayPendingItems(4002, "S2026_PEND");
+      check(postRestart.resultCode() == L004KirenosRewardService.RESULT_ALREADY_CLAIMED,
+          "post-restart replay returns ALREADY_CLAIMED");
+      check(scalarLong(restartedDb,
+          "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+              + "WHERE character_id=4002 AND item_id='CN_Emblem_Kirenos_01_Bind'") == 1L,
+          "post-restart replay does not duplicate emblem");
     }
   }
 
@@ -433,6 +619,12 @@ public final class L004KirenosRewardSecurityTest {
       ps.setInt(3, rank);
       ps.setLong(4, System.currentTimeMillis());
       ps.executeUpdate();
+    }
+  }
+
+  private static void execSql(Database db, String sql) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
     }
   }
 
