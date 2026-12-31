@@ -354,10 +354,7 @@ public final class AuctionEscrow {
     if (characterId <= 0L) {
       return false;
     }
-    String sql = TradeModels.columnExists(conn, "game_character", "delete_at")
-        ? "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1"
-        : "SELECT 1 FROM game_character WHERE id=? LIMIT 1";
-    try (var query = conn.prepareStatement(sql)) {
+    try (var query = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=? LIMIT 1")) {
       query.setLong(1, characterId);
       try (var rows = query.executeQuery()) {
         return rows.next();
@@ -427,7 +424,7 @@ public final class AuctionEscrow {
         "背包已满，已将取消挂牌的材料退回至邮件。",
         0, 0L, 0L, AUCTION_SENDER, "AUCTION", stock.toSpec(uid, units));
     require(mailId > 0);
-    StockIdentity.verify(connection, uid, 0);
+    StockIdentity.verify(connection, uid, 1);
     return "escrow:mail:" + owner + ":" + mailId;
   }
 
