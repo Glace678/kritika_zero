@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
@@ -150,6 +151,20 @@ public final class P12CombatReports {
   public static ActorReportState stateOf(Session session) {
     String key = sessionKey(session);
     return STATES.computeIfAbsent(key, ignored -> new ActorReportState());
+  }
+
+  public static boolean isStageFailedForCurrentRun(Session session) {
+    if (session == null) {
+      return false;
+    }
+    String runId = session.dungeonRunId();
+    if (runId == null || runId.isBlank()) {
+      return false;
+    }
+    ActorReportState state = STATES.get(sessionKey(session));
+    return state != null
+        && state.stageFailed
+        && Objects.equals(state.activeDungeonRunId, runId);
   }
 
   public static void authorizeRebirth(Session session) {
@@ -434,6 +449,9 @@ public final class P12CombatReports {
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
       case OP_STAGE_FAIL -> {
+        if (session != null) {
+          syncDungeonRunState(session, state);
+        }
         state.stageFailed = true;
         if (session != null && session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
