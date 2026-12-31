@@ -27,6 +27,11 @@ import static org.jfzr.feature.P12FriendMentorService.scalar;
 final class MentorReadModel {
   static final int MAX_ACTIVE_APPRENTICES_PER_MENTOR = P12FriendMentorService.MAX_ACTIVE_APPRENTICES_PER_MENTOR;
   static final int MAX_ACTIVE_MENTORS_PER_APPRENTICE = 1;
+  static final int MAX_LIST_CONTAINER_BYTES = 58_000;
+  static final int MAX_BOARD_PAGE_SIZE = 20;
+  static final int MAX_ENROLLMENT_PAGE_SIZE = 30;
+  private static final int MAX_BINDING_PAGE_SIZE = 50;
+  private static final int ARRAY_ITEM_HEADER_BYTES = 4;
   static final int ENROLLMENT_INFO_TYPE16 = 9249;
   static final int EXPIRED_TIME_TAG16 = 60949;
   // 客户端 0x01b9f7f0 暂未在无客户端二进制的沙箱内反编译确认，集中定义常量以便后续单点对齐。
@@ -109,6 +114,7 @@ final class MentorReadModel {
         stateDao,
         page,
         pageSize,
+        MAX_BINDING_PAGE_SIZE,
         "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id=? OR apprentice_id=?",
         new Object[] {actorId, actorId},
         (conn, limit, offset) -> readBindingsPage(conn, actorId, limit, offset));
@@ -536,6 +542,7 @@ final class MentorReadModel {
         stateDao,
         page,
         pageSize,
+        MAX_ENROLLMENT_PAGE_SIZE,
         "SELECT COUNT(*) FROM p12_mentor_registration WHERE active=1",
         new Object[0],
         MentorReadModel::readRegistrationsPage);
@@ -550,6 +557,7 @@ final class MentorReadModel {
         stateDao,
         page,
         pageSize,
+        MAX_ENROLLMENT_PAGE_SIZE,
         "SELECT COUNT(*) FROM p12_mentor_binding WHERE status='PENDING' AND (mentor_id=? OR apprentice_id=?)",
         new Object[] {actorId, actorId},
         (conn, limit, offset) -> readAppliesPage(conn, actorId, limit, offset));
@@ -561,6 +569,7 @@ final class MentorReadModel {
         stateDao,
         page,
         pageSize,
+        MAX_BOARD_PAGE_SIZE,
         "SELECT COUNT(*) FROM p12_mentor_board",
         new Object[0],
         MentorReadModel::readBoardPage);
@@ -570,6 +579,7 @@ final class MentorReadModel {
       P12WaveStateDao stateDao,
       int page,
       int pageSize,
+      int maxPageSize,
       String countSql,
       Object[] countArgs,
       PageReader<T> reader) {
@@ -577,7 +587,7 @@ final class MentorReadModel {
       throw new BusinessRejectionException("invalid_mentor_query");
     }
     int safePage = Math.max(1, page);
-    int safeSize = Math.max(1, Math.min(50, pageSize));
+    int safeSize = Math.max(1, Math.min(maxPageSize, pageSize));
     return stateDao.runAtomic(
         false,
         conn -> {
@@ -601,8 +611,9 @@ final class MentorReadModel {
       return ContainerPayload.arrayOf(List.of(), ENROLLMENT_INFO_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(rows.size());
+    int usedBytes = 0;
     for (MentorApplyRow row : rows) {
-      items.add(
+      byte[] encoded =
           encodeEnrollmentEntry(
               row.applyId(),
               row.playerId(),
@@ -614,7 +625,13 @@ final class MentorReadModel {
               row.timeType(),
               row.villageDps(),
               row.overCome(),
-              row.expiredTime()));
+              row.expiredTime());
+      int entryWireBytes = ARRAY_ITEM_HEADER_BYTES + encoded.length;
+      if (!items.isEmpty() && usedBytes + entryWireBytes > MAX_LIST_CONTAINER_BYTES) {
+        break;
+      }
+      items.add(encoded);
+      usedBytes += entryWireBytes;
     }
     return ContainerPayload.arrayOf(items, ENROLLMENT_INFO_TYPE16);
   }
@@ -624,20 +641,30 @@ final class MentorReadModel {
       return ContainerPayload.arrayOf(List.of(), MENTOR_BOARD_ENTRY_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(rows.size());
+    int usedBytes = 0;
     for (MentorBoardRow row : rows) {
-      items.add(
-          new PacketWriter()
-              .u64(row.postId())
-              .u64(row.authorId())
-              .bytes(RoleListBuilder.wstr(safeText(row.authorName())))
-              .bytes(RoleListBuilder.wstr(safeText(row.title())))
-              .bytes(RoleListBuilder.wstr(safeText(row.content())))
-              .u16(BOARD_CREATED_TIME_TAG16)
-              .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
-              .u64(P12FriendMentorService.toAppleMicros(row.createdAt()))
-              .toByteArray());
+      byte[] encoded = encodeBoardEntry(row);
+      int entryWireBytes = ARRAY_ITEM_HEADER_BYTES + encoded.length;
+      if (!items.isEmpty() && usedBytes + entryWireBytes > MAX_LIST_CONTAINER_BYTES) {
+        break;
+      }
+      items.add(encoded);
+      usedBytes += entryWireBytes;
     }
     return ContainerPayload.arrayOf(items, MENTOR_BOARD_ENTRY_TYPE16);
+  }
+
+  private static byte[] encodeBoardEntry(MentorBoardRow row) {
+    return new PacketWriter()
+        .u64(row.postId())
+        .u64(row.authorId())
+        .bytes(RoleListBuilder.wstr(safeText(row.authorName())))
+        .bytes(RoleListBuilder.wstr(safeText(row.title())))
+        .bytes(RoleListBuilder.wstr(safeText(row.content())))
+        .u16(BOARD_CREATED_TIME_TAG16)
+        .u16(P12BinaryWireCodec.DATETIME_TYPE_TAG)
+        .u64(P12FriendMentorService.toAppleMicros(row.createdAt()))
+        .toByteArray();
   }
 
   private static ContainerPayload encodeEnrollmentList(List<MentorEnrollmentRow> rows) {
@@ -645,8 +672,9 @@ final class MentorReadModel {
       return ContainerPayload.arrayOf(List.of(), ENROLLMENT_INFO_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(rows.size());
+    int usedBytes = 0;
     for (MentorEnrollmentRow row : rows) {
-      items.add(
+      byte[] encoded =
           encodeEnrollmentEntry(
               row.registId(),
               row.playerId(),
@@ -658,7 +686,13 @@ final class MentorReadModel {
               row.timeType(),
               row.villageDps(),
               row.overCome(),
-              row.expiredTime()));
+              row.expiredTime());
+      int entryWireBytes = ARRAY_ITEM_HEADER_BYTES + encoded.length;
+      if (!items.isEmpty() && usedBytes + entryWireBytes > MAX_LIST_CONTAINER_BYTES) {
+        break;
+      }
+      items.add(encoded);
+      usedBytes += entryWireBytes;
     }
     return ContainerPayload.arrayOf(items, ENROLLMENT_INFO_TYPE16);
   }
