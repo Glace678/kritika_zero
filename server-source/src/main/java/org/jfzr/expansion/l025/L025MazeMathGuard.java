@@ -1,12 +1,11 @@
-/* 【模块职责】为平行迷宫提供 32 位防溢出饱和积分累加与空 Buff 池安全抽取守卫。
- * 【上游入口与下游输出】供 PartyDungeonSync 与平行迷宫抽选调用；接收 ParallelMazeRules 与随机源，返回饱和积分或安全 Draw 列表。
- * 【线程模型与不变量】无状态纯静态工具类，线程安全；拒绝负积分与非正上限，空 buffs 时绝不调用 random.nextInt(0)。
+/* 【模块职责】为平行迷宫提供 32 位防溢出饱和积分累加与符合构造不变量的抽样委托守卫。
+ * 【上游入口与下游输出】供 PartyDungeonSync 与平行迷宫抽选调用；接收 ParallelMazeRules 与随机源，返回饱和积分或 Draw 列表。
+ * 【线程模型与不变量】无状态纯静态工具类，线程安全；拒绝负积分与非正上限，空 buffs 合法性由 ParallelMazeRules.<init> 构造期保证。
  * 【安全修改指南（供人类与轻量 AI 阅读）】修改后运行 server-source/build.py 并执行 org.jfzr.expansion.L025MazeMathGuardTest 验证。
  */
 
 package org.jfzr.expansion.l025;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.random.RandomGenerator;
@@ -39,54 +38,16 @@ public final class L025MazeMathGuard {
   }
 
   /**
-   * 安全抽取一组平行迷宫刷怪规划：当 buffs 池非空时直接委托 ParallelMazeRules.drawGroup 保持完全等价；
-   * 当 buffs 池为空时跳过 buff 抽选并输出空 Buff 列表，避免 random.nextInt(0) 抛出异常。
+   * 安全抽取一组平行迷宫刷怪规划：校验非空参数后直接委托 {@link ParallelMazeRules#drawGroup(RandomGenerator)}。
+   *
+   * <p>前置不变量：{@code ParallelMazeRules.<init>} 已在构造期拒绝“可抽 Buff 档位（{@code buffChance > 0 &&
+   * buffCount.maximum() > 0}）配空 {@code buffs} 池”的非法配置；对于合法空池（{@code buffChance == 0} 或
+   * {@code buffCount.maximum() == 0}），{@code drawGroup} 不会触发 {@code random.nextInt(0)}。
    */
   public static List<ParallelMazeRules.Draw> safeDrawGroup(
       ParallelMazeRules rules, RandomGenerator random) {
     Objects.requireNonNull(rules, "rules");
     Objects.requireNonNull(random, "random");
-    if (!rules.buffs().isEmpty()) {
-      return rules.drawGroup(random);
-    }
-    return drawGroupWithoutBuffs(rules, random);
-  }
-
-  private static List<ParallelMazeRules.Draw> drawGroupWithoutBuffs(
-      ParallelMazeRules rules, RandomGenerator random) {
-    int remaining = rules.budget().choose(random);
-    var draws = new ArrayList<ParallelMazeRules.Draw>();
-    while (remaining > 0) {
-      int available = remaining;
-      var valid = rules.ranks().values().stream()
-          .filter(rank -> rank.weight() > 0 && rank.cost() <= available)
-          .toList();
-      if (valid.isEmpty()) {
-        break;
-      }
-      ParallelMazeRules.Rank selected = selectWeightedRank(valid, random);
-      draws.add(new ParallelMazeRules.Draw(selected, List.of()));
-      remaining -= selected.cost();
-    }
-    if (draws.isEmpty()) {
-      throw new IllegalStateException("No maze rank fits the configured budget");
-    }
-    return List.copyOf(draws);
-  }
-
-  private static ParallelMazeRules.Rank selectWeightedRank(
-      List<ParallelMazeRules.Rank> valid, RandomGenerator random) {
-    int total = 0;
-    for (ParallelMazeRules.Rank candidate : valid) {
-      total = Math.addExact(total, candidate.weight());
-    }
-    int roll = random.nextInt(total);
-    for (ParallelMazeRules.Rank candidate : valid) {
-      roll -= candidate.weight();
-      if (roll < 0) {
-        return candidate;
-      }
-    }
-    throw new IllegalStateException("Invalid maze rank draw");
+    return rules.drawGroup(random);
   }
 }

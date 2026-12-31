@@ -4,7 +4,7 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】不可删去防溢出、重放幂等、跨重启和 RoleDynamicNativeCodec 编解码断言。
  */
 
-package org.jfzr.expansion.l025;
+package org.jfzr.expansion;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,6 +15,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SplittableRandom;
+import org.jfzr.expansion.l025.L025ParallelMazeRuntime;
+import org.jfzr.expansion.l025.L025ParallelMazeStore;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.RoleDynamicNativeCodec;
 import org.jfzr.protocol.RoleProtocolDefaults;

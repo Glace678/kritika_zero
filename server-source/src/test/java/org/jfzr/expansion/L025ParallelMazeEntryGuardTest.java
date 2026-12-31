@@ -3,7 +3,7 @@
 // 【线程模型与不变量】单线程确定性验证；所有临时数据库在 /tmp 目录创建并在 finally 中清理。
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改 L025 准入或扣费逻辑后须先执行 build.py 再运行本回归测试。
 
-package org.jfzr.expansion.l025;
+package org.jfzr.expansion;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -22,6 +22,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.combat.ChaosTower;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l025.L025ParallelMazeEntryGuard;
+import org.jfzr.expansion.l025.L025PartyMazeAtomicStarter;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageReferences;
 

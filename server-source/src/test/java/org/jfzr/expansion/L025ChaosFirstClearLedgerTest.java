@@ -3,6 +3,8 @@
 // 【线程模型与不变量】8 线程 CyclicBarrier 同步压测同一主键，退出前关闭数据库连接并清理临时目录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 L025ChaosFirstClearLedger 或 L025RewardGrantHelper 后运行本测试。
 
+package org.jfzr.expansion;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
