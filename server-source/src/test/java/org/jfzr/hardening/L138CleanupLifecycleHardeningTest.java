@@ -330,7 +330,7 @@ public final class L138CleanupLifecycleHardeningTest {
   private static void assertAllFourStageStaticMaps(Session session, boolean expected, String label)
       throws Exception {
     check(entryInProgressSet().contains(session) == expected, "ENTRY_IN_PROGRESS " + label);
-    check(runStartNanosMap().containsKey(session) == expected, "RUN_START_NANOS " + label);
+    check(runStartNanosMap().containsKey(session.stageRoom()) == expected, "RUN_START_NANOS " + label);
     check(loadedMarksMap().containsKey(session) == expected, "LOADED_MARKS " + label);
     check(receiptsMap().containsKey(session) == expected, "RECEIPTS " + label);
   }
@@ -341,8 +341,8 @@ public final class L138CleanupLifecycleHardeningTest {
   }
 
   @SuppressWarnings("unchecked")
-  private static Map<Session, Object> runStartNanosMap() throws Exception {
-    return readStaticField("org.jfzr.handler.StageLifecycleRouter", "RUN_START_NANOS");
+  private static Map<Object, Object> runStartNanosMap() throws Exception {
+    return readStaticField("org.jfzr.session.SessionDungeonProgress", "RUN_START_NANOS");
   }
 
   @SuppressWarnings("unchecked")

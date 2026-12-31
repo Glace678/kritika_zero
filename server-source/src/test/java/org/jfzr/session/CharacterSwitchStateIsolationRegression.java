@@ -46,6 +46,10 @@ public final class CharacterSwitchStateIsolationRegression {
   }
 
   private static void populateDungeonState(Session session) {
+    session.dungeonRunId("run-char-a");
+    session.dungeonRunStartedAtMillis(123456789L);
+    SessionDungeonProgress.recordRunStartNanos(
+        session.stageRoom(), "run-char-a", System.nanoTime() - 3_000_000_000L);
     session.currentStage("Ep01Stage02");
     session.combatSector("Sector02");
     session.entrySector("Sector01");
@@ -62,8 +66,6 @@ public final class CharacterSwitchStateIsolationRegression {
     session.stageLicenseWires(session.characterId(), Map.of("Ep01Stage02", 7));
     session.loadRound(2);
     session.dungeonDifficulty(3);
-    session.dungeonRunId("run-char-a");
-    session.dungeonRunStartedAtMillis(123456789L);
     populateFlagsAndEncounter(session);
   }
 
@@ -108,6 +110,9 @@ public final class CharacterSwitchStateIsolationRegression {
     check(session.dungeonDifficulty() == 1, label + ": dungeonDifficulty leaked");
     check(session.dungeonRunId() == null, label + ": dungeonRunId leaked");
     check(session.dungeonRunStartedAtMillis() == 0L, label + ": dungeonRunStartedAtMillis leaked");
+    check(
+        SessionDungeonProgress.runStartNanos(session.stageRoom(), "run-char-a") == null,
+        label + ": monotonic runStartNanos leaked");
     assertFlagsAndGateReset(session, label);
   }
 
@@ -185,6 +190,9 @@ public final class CharacterSwitchStateIsolationRegression {
     check(session.gate().isOpen(), "idempotent: gate discarded");
     check(session.combatPlayerHp() == 850.0, "idempotent: combatPlayerHp cleared");
     check(session.villageEntry(), "idempotent: villageEntry cleared");
+    check(
+        SessionDungeonProgress.runStartNanos(session.stageRoom(), "run-char-a") != null,
+        "idempotent: monotonic runStartNanos cleared");
   }
 
   private static void standard53506ResetPreserved() {

@@ -6,14 +6,80 @@
 // Updated on the owning game session event loop; field visibility semantics are unchanged.
 package org.jfzr.session;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.protocol.LoadingGate;
 
-final class SessionDungeonProgress {
+public final class SessionDungeonProgress {
+  private record RunStartNanos(String runId, long startedAtNanos) {}
+
+  private static final Map<StageRoom, RunStartNanos> RUN_START_NANOS =
+      Collections.synchronizedMap(new WeakHashMap<>());
+
+  public static void recordRunStartNanos(StageRoom room, String runId, long startedAtNanos) {
+    if (room == null) {
+      return;
+    }
+    if (runId == null || runId.isBlank()) {
+      RUN_START_NANOS.remove(room);
+      return;
+    }
+    RUN_START_NANOS.put(room, new RunStartNanos(runId, startedAtNanos));
+  }
+
+  public static Long runStartNanos(StageRoom room, String runId) {
+    if (room == null || runId == null || runId.isBlank()) {
+      return null;
+    }
+    RunStartNanos entry = RUN_START_NANOS.get(room);
+    if (entry == null || !runId.equals(entry.runId())) {
+      return null;
+    }
+    return entry.startedAtNanos();
+  }
+
+  public static long elapsedMillis(StageRoom room, String runId, long fallbackStartedAtMillis) {
+    Long startedAtNanos = runStartNanos(room, runId);
+    if (startedAtNanos != null) {
+      return Math.max(0L, System.nanoTime() - startedAtNanos) / 1_000_000L;
+    }
+    if (fallbackStartedAtMillis > 0L) {
+      return Math.max(0L, System.currentTimeMillis() - fallbackStartedAtMillis);
+    }
+    return 0L;
+  }
+
+  public static float elapsedSeconds(StageRoom room, String runId, long fallbackStartedAtMillis) {
+    Long startedAtNanos = runStartNanos(room, runId);
+    if (startedAtNanos != null) {
+      return Math.max(0L, System.nanoTime() - startedAtNanos) / 1_000_000_000.0F;
+    }
+    if (fallbackStartedAtMillis > 0L) {
+      return Math.max(0L, System.currentTimeMillis() - fallbackStartedAtMillis) / 1000.0F;
+    }
+    return 0.0F;
+  }
+
+  private static void clearMismatchedRunStartNanos(StageRoom room, String nextRunId) {
+    if (room == null) {
+      return;
+    }
+    if (nextRunId == null || nextRunId.isBlank()) {
+      RUN_START_NANOS.remove(room);
+      return;
+    }
+    synchronized (RUN_START_NANOS) {
+      RunStartNanos existing = RUN_START_NANOS.get(room);
+      if (existing != null && !nextRunId.equals(existing.runId())) {
+        RUN_START_NANOS.remove(room);
+      }
+    }
+  }
   private final SessionEncounterActors actors;
   private volatile boolean tutorialASent;
   private volatile String currentStage;
@@ -71,6 +137,11 @@ final class SessionDungeonProgress {
   }
 
   void dungeonRunId(String inputDungeonRunId) {
+    if (inputDungeonRunId == null
+        || inputDungeonRunId.isBlank()
+        || !Objects.equals(this.dungeonRunId, inputDungeonRunId)) {
+      clearMismatchedRunStartNanos(actors.stageRoom(), inputDungeonRunId);
+    }
     if (!Objects.equals(this.dungeonRunId, inputDungeonRunId)) {
       actors.stageRoom().metrics().reset();
       this.clearedSectors.clear();

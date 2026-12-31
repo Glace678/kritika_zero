@@ -949,6 +949,46 @@ public final class StageClearRewardsRegression {
       byte[] crossAck = drainStageClearAck(channel);
       assertAuthoritativeAckAndRow(db, crossRunId, crossAck, 7.0F, 15.0F, 0x22334455);
 
+      // 进本事务预提交失败（如未知 stage handle 抛错回滚）不得丢失原局单调起点，即使墙钟前跳或回拨仍按原单调时钟结算
+      String preservedRunId = "preserved-after-failed-reentry";
+      prepareClearedBossRun(session, preservedRunId, 9002);
+      long preservedStartNanos = System.nanoTime() - 14_000_000_000L;
+      org.jfzr.session.SessionDungeonProgress.recordRunStartNanos(
+          session.stageRoom(), preservedRunId, preservedStartNanos);
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 3_600_000L);
+      byte[] badStageReq = new org.jfzr.protocol.PacketWriter()
+          .u32(0xDEAD1234L).u32(1L).u8(0).u8(0).toByteArray();
+      StageLifecycleRouter.onStageEnterMid(
+          handler, session, new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_ENTER_MID, badStageReq));
+      Long afterFailedEntryNanos =
+          org.jfzr.session.SessionDungeonProgress.runStartNanos(session.stageRoom(), preservedRunId);
+      if (afterFailedEntryNanos == null || afterFailedEntryNanos != preservedStartNanos) {
+        throw new AssertionError("Failed stage re-entry lost original monotonic runStartNanos");
+      }
+      // 再次模拟墙钟回拨到未来，验证结算仍使用原单调时钟 (~14s)
+      session.dungeonRunStartedAtMillis(System.currentTimeMillis() + 120_000L);
+      StageClearRewards.handle(handler, session,
+          new org.jfzr.protocol.Packet(OpcodeCatalog.OP_STAGE_CLEAR, buildClearBody(0.001F, 0x33445566)));
+      byte[] preservedAck = drainStageClearAck(channel);
+      assertAuthoritativeAckAndRow(db, preservedRunId, preservedAck, 13.5F, 25.0F, 0x33445566);
+
+      // 0L 与负值 System.nanoTime() 必须通过记录对象存在性判空，不得用 > 0L 误判未初始化
+      org.jfzr.session.SessionDungeonProgress.recordRunStartNanos(session.stageRoom(), "zero-nanos-run", 0L);
+      if (!Long.valueOf(0L).equals(
+          org.jfzr.session.SessionDungeonProgress.runStartNanos(session.stageRoom(), "zero-nanos-run"))) {
+        throw new AssertionError("Zero startedAtNanos must be preserved as initialized");
+      }
+      org.jfzr.session.SessionDungeonProgress.recordRunStartNanos(session.stageRoom(), "neg-nanos-run", -42L);
+      if (!Long.valueOf(-42L).equals(
+          org.jfzr.session.SessionDungeonProgress.runStartNanos(session.stageRoom(), "neg-nanos-run"))) {
+        throw new AssertionError("Negative startedAtNanos must be preserved as initialized");
+      }
+      // dungeonRunId(null) 必须自动清理当前 StageRoom 的单调时钟条目
+      session.dungeonRunId(null);
+      if (org.jfzr.session.SessionDungeonProgress.runStartNanos(session.stageRoom(), "neg-nanos-run") != null) {
+        throw new AssertionError("dungeonRunId(null) must automatically remove monotonic clock entry");
+      }
+
       // 单调时钟与墙钟均未初始化时，回退至安全下限 0.0F，绝不读取客户端伪造浮点
       StageLifecycleRouter.recordRunStartNanos(session, null, 0L);
       session.dungeonRunStartedAtMillis(0L);

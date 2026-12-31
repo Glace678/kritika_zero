@@ -22,6 +22,7 @@ import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.StageSettlementCodec;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionDungeonProgress;
 import org.slf4j.LoggerFactory;
 
 public final class StageSettlementSync {
@@ -108,8 +109,10 @@ public final class StageSettlementSync {
     if (persisted != null || scoreWeights == null) {
       return persisted;
     }
-    long start = clientSession.dungeonRunStartedAtMillis();
-    long elapsed = start > 0 ? Math.max(0L, System.currentTimeMillis() - start) : 0L;
+    long elapsed = SessionDungeonProgress.elapsedMillis(
+        clientSession.stageRoom(),
+        clientSession.dungeonRunId(),
+        clientSession.dungeonRunStartedAtMillis());
     var difficulty = context.stageLicenses().difficulty(clientSession.dungeonDifficulty());
     return clientSession.stageRoom().metrics().snapshot(
         scoreWeights, elapsed, org.jfzr.balance.SoloLootPolicy.difficulty(difficulty));
@@ -123,13 +126,12 @@ public final class StageSettlementSync {
       long identifier,
       List<Long> entries,
       String text) {
-    float amount =
-        clientSession.dungeonRunStartedAtMillis() > 0L
-            ? Math.max(
-                0.0F,
-                (float) (System.currentTimeMillis() - clientSession.dungeonRunStartedAtMillis())
-                    / 1000.0F)
-            : 0.0F;
+    String runId =
+        localRun != null && localRun.runId() != null && !localRun.runId().isBlank()
+            ? localRun.runId()
+            : clientSession.dungeonRunId();
+    float amount = SessionDungeonProgress.elapsedSeconds(
+        clientSession.stageRoom(), runId, clientSession.dungeonRunStartedAtMillis());
     this.context.sendPacket(
         clientSession,
         new Packet(

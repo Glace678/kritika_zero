@@ -31,6 +31,7 @@ import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.StageSettlementCodec;
 import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionDungeonProgress;
 import org.jfzr.session.Stage;
 
 public final class StageSettlementAtomicOpenRegression {
@@ -64,7 +65,8 @@ public final class StageSettlementAtomicOpenRegression {
       verifyScenarioAMissingRunIdFailClosed(sync, session, channel, db);
       verifyScenarioBAtomicRollbackAndErrorSeparation(ctx, sync, dao, session, channel, db);
       verifyScenarioCReplayConcurrencyAndCrossProtocolMutex(sync, dao, session, channel, db);
-      System.out.println("PASS StageSettlementAtomicOpenRegression all scenarios (A/B/C) verified");
+      verifyScenarioDMonotonicClockWallClockJumpImmunity(sync, dao, session, channel, db);
+      System.out.println("PASS StageSettlementAtomicOpenRegression all scenarios (A/B/C/D) verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -199,6 +201,80 @@ public final class StageSettlementAtomicOpenRegression {
     require(countWhere(db, "stage_settlement_run",
         "character_id=1 AND run_id='" + runId + "' AND claimed_at IS NOT NULL") == 1,
         "claimed_at must be committed for 0x3BBF cross-protocol mutual exclusion");
+  }
+
+  private static void verifyScenarioDMonotonicClockWallClockJumpImmunity(
+      StageSettlementSync sync, StageSettlementDao dao, Session session, EmbeddedChannel channel,
+      Database db) throws Exception {
+    // D1: Wall clock jumps forward by +1h (startedAtMillis appears 1h ago), but monotonic start is 5s ago.
+    // Both 0x77BF clear time and solo_run_performance pace score must use monotonic elapsed (~5s),
+    // avoiding the 30-point pace penalty that a 3600s wall-clock elapsed would trigger.
+    String forwardRunId = "run-d-monotonic-forward-jump";
+    session.dungeonRunId(forwardRunId);
+    session.stageRoom().metrics().kill(1000L);
+    SessionDungeonProgress.recordRunStartNanos(
+        session.stageRoom(), forwardRunId, System.nanoTime() - 5_000_000_000L);
+    session.dungeonRunStartedAtMillis(System.currentTimeMillis() - 3_600_000L);
+
+    sync.open(session);
+    StageSettlementCodec.Clear forwardClear = drainLastClearPacket(channel);
+    require(forwardClear != null, "D1 must emit 0x77BF CLEAR packet");
+    require(forwardClear.playTime() >= 4.5F && forwardClear.playTime() < 30.0F,
+        "D1 0x77BF playTime must use monotonic ~5s instead of +1h wall clock, got "
+            + forwardClear.playTime());
+    require(forwardClear.serverTime() == forwardClear.playTime(),
+        "D1 0x77BF serverTime must match playTime");
+    var forwardPerf = dao.findPerformance(CHAR_ID, forwardRunId);
+    require(forwardPerf != null, "D1 solo_run_performance row must exist");
+    // 1 kill, 0 hits, 0 deaths, NORMAL difficulty (+0 bonus), 5s pace (<15s -> 0 pace penalty):
+    // ScoreFomula.lua: 1*10 + 1*5 = 15. With 30-point wall-clock pace penalty it would clamp to 0.
+    require(forwardPerf.score() == 15L,
+        "D1 solo_run_performance must avoid 30-point wall-clock pace penalty (expected 15, got "
+            + forwardPerf.score() + ")");
+
+    // D2: Wall clock rolls backward (startedAtMillis is 1h in the future), monotonic start is 6s ago.
+    // 0x77BF must still report ~6s instead of clamping to 0.0F.
+    String rollbackRunId = "run-d-monotonic-rollback";
+    session.dungeonRunId(rollbackRunId);
+    session.stageRoom().metrics().kill(2000L);
+    SessionDungeonProgress.recordRunStartNanos(
+        session.stageRoom(), rollbackRunId, System.nanoTime() - 6_000_000_000L);
+    session.dungeonRunStartedAtMillis(System.currentTimeMillis() + 3_600_000L);
+
+    sync.open(session);
+    StageSettlementCodec.Clear rollbackClear = drainLastClearPacket(channel);
+    require(rollbackClear != null, "D2 must emit 0x77BF CLEAR packet");
+    require(rollbackClear.playTime() >= 5.5F && rollbackClear.playTime() < 30.0F,
+        "D2 0x77BF playTime must use monotonic ~6s despite backward wall clock, got "
+            + rollbackClear.playTime());
+  }
+
+  private static StageSettlementCodec.Clear drainLastClearPacket(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    StageSettlementCodec.Clear found = null;
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] bytes = new byte[buf.readableBytes()];
+          buf.readBytes(bytes);
+          for (int offset = 0; offset + 6 <= bytes.length; ) {
+            int length = (bytes[offset] & 255) | ((bytes[offset + 1] & 255) << 8);
+            if (length < 6 || length > bytes.length - offset) {
+              break;
+            }
+            int opcode = (bytes[offset + 4] & 255) | ((bytes[offset + 5] & 255) << 8);
+            if (opcode == StageSettlementCodec.CLEAR) {
+              byte[] body = java.util.Arrays.copyOfRange(bytes, offset + 6, offset + length);
+              found = StageSettlementCodec.readClear(body);
+            }
+            offset += length;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return found;
   }
 
   private static void runConcurrentClaims(StageSettlementDao dao, String runId, int threads)
