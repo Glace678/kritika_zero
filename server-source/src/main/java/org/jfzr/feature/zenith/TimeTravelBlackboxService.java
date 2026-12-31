@@ -418,6 +418,10 @@ public final class TimeTravelBlackboxService {
         return false;
       }
       verifyOwner(existing, ownerId, sessionId);
+      if (existing.sealed || existing.mode == SessionMode.READ_ONLY_ARCHIVE) {
+        throw new IllegalStateException(
+            "Cannot close read-only or sealed blackbox session: " + sessionId);
+      }
       logs.remove(sessionId);
       sessionOrder.remove(sessionId);
       removeFromOwnerOrder(ownerId, sessionId);
@@ -534,6 +538,7 @@ public final class TimeTravelBlackboxService {
   }
 
   private RingLog requireOwned(String ownerId, String sessionId) {
+    validateSessionId(sessionId);
     RingLog log = logs.get(sessionId);
     if (log == null) {
       throw new IllegalStateException("Unknown blackbox session: " + sessionId);
