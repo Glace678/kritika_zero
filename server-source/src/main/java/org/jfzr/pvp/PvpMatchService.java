@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更评分或奖励规则后运行 PhaseEPvpRaidRegression。
 package org.jfzr.pvp;
 
+import io.netty.channel.Channel;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -12,6 +13,7 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -45,6 +47,7 @@ public final class PvpMatchService {
   public static final String TOURN_WINNER = "WINNER";
   public static final String MODE_TOURN_PRELIM = "TOURNAMENT_PRELIM";
   public static final String MODE_TOURN_FINALS = "TOURNAMENT_FINALS";
+  public static final int OP_S2C_ALL_COUNTDOWN_END = PvpWirePayloads.OP_S2C_ALL_COUNTDOWN_END;
   public static final int OP_S2C_SCORE_CHANGED = PvpWirePayloads.OP_S2C_SCORE_CHANGED;
   public static final long DEFAULT_REVIVE_COOLDOWN_MS = PvpCombatLedger.DEFAULT_REVIVE_COOLDOWN_MS;
   public static final int OP_CANCEL_PRELIM = 0x035B;
@@ -290,6 +293,28 @@ public final class PvpMatchService {
     return sessions == null ? List.of() : sessions;
   }
 
+  static void broadcastPacketToRecipients(
+      Set<Integer> recipientIds, int excludeCharacterId, Packet packet) {
+    if (packet == null || recipientIds == null || recipientIds.isEmpty()) {
+      return;
+    }
+    Set<Integer> seen = new HashSet<>();
+    for (Session session : onlineSessions()) {
+      if (session == null || session.isRevoked()) {
+        continue;
+      }
+      Channel ch = session.channel();
+      if (ch != null && !ch.isActive()) {
+        continue;
+      }
+      int cid = session.characterId();
+      if (cid <= 0 || cid == excludeCharacterId || !recipientIds.contains(cid) || !seen.add(cid)) {
+        continue;
+      }
+      PvpPacketHandler.pushS2c(session, packet);
+    }
+  }
+
   public static boolean hasTable(Connection connection, String tableName) throws SQLException {
     String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -434,31 +459,45 @@ public final class PvpMatchService {
     return new StartMatchResult(true, room, stageHash, timeStamp, specialStageType, 1);
   }
 
+  private record CountdownBroadcast(CountdownResult result, Set<Integer> recipientIds) {}
+
   public static CountdownResult completeCountdown(P12WaveStateDao dao, int characterId) {
     if (dao == null || characterId <= 0) {
       return new CountdownResult(false, false, 0, 0, 0);
     }
-    return dao.runAtomic(true, conn -> completeCountdownAtomic(conn, characterId));
+    CountdownBroadcast outcome =
+        dao.runAtomic(true, conn -> completeCountdownAtomic(conn, characterId));
+    if (!outcome.recipientIds().isEmpty()) {
+      broadcastPacketToRecipients(
+          outcome.recipientIds(), characterId, PvpWirePayloads.encodeAllCountdownEnd());
+    }
+    return outcome.result();
   }
 
-  private static CountdownResult completeCountdownAtomic(Connection conn, int characterId)
+  private static CountdownBroadcast completeCountdownAtomic(Connection conn, int characterId)
       throws SQLException {
     ensureSchema(conn);
     int room = PvpMatchStore.findActiveRoom(conn, characterId);
     if (room <= 0) {
-      return new CountdownResult(false, false, 0, 0, 0);
+      return new CountdownBroadcast(new CountdownResult(false, false, 0, 0, 0), Set.of());
     }
     PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
-    if (meta == null || !"PLAYING".equals(meta.state())) {
-      return new CountdownResult(false, false, 0, 0, 0);
+    if (meta == null || !"PLAYING".equals(meta.state())
+        || !PvpMatchStore.isCombatant(conn, room, characterId)) {
+      return new CountdownBroadcast(new CountdownResult(false, false, 0, 0, 0), Set.of());
     }
     long now = System.currentTimeMillis();
     PvpMatchStore.RoundState round = PvpMatchStore.ensureRoundState(
         conn, room, stageHashForMap(meta.mapId()), unixSeconds(now), now);
+    boolean wasCompleted = round.countdownCompleted();
     PvpMatchStore.CountdownTally tally = PvpMatchStore.recordCountdownEnd(
         conn, room, round.roundNumber(), characterId, now);
-    return new CountdownResult(
+    Set<Integer> recipients = !wasCompleted && tally.allCompleted()
+        ? PvpMatchStore.listRoomRecipientIds(conn, room)
+        : Set.of();
+    CountdownResult res = new CountdownResult(
         true, tally.allCompleted(), tally.completedCount(), tally.activeCount(), tally.roundNumber());
+    return new CountdownBroadcast(res, recipients);
   }
 
   public static RoundStartResult startTeamRound(P12WaveStateDao dao, int characterId) {
@@ -531,6 +570,8 @@ public final class PvpMatchService {
     };
   }
 
+  private record CombatBroadcast(CombatEventResult result, Set<Integer> recipientIds) {}
+
   public static CombatEventResult recordCombatKill(
       P12WaveStateDao dao, int roomSerial, int killerId, int victimId) {
     return recordCombatKill(dao, roomSerial, killerId, victimId, List.of(), System.currentTimeMillis());
@@ -542,12 +583,13 @@ public final class PvpMatchService {
     if (dao == null || roomSerial <= 0 || killerId <= 0 || victimId <= 0 || killerId == victimId) {
       return CombatEventResult.rejected();
     }
-    return dao.runAtomic(true, conn -> {
+    CombatBroadcast outcome = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
       var mutation = PvpCombatLedger.recordKill(conn, roomSerial, killerId, victimId, assistIds, ts);
-      return finalizeCombatMutation(conn, roomSerial, mutation, ts);
+      return finalizeCombatMutation(conn, roomSerial, mutation, true, ts);
     });
+    return emitCombatBroadcast(outcome);
   }
 
   public static CombatEventResult recordCombatDamage(
@@ -563,12 +605,13 @@ public final class PvpMatchService {
         || attackerId == defenderId || damageAmount <= 0L) {
       return CombatEventResult.rejected();
     }
-    return dao.runAtomic(true, conn -> {
+    CombatBroadcast outcome = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
       var mutation = PvpCombatLedger.recordDamage(conn, roomSerial, attackerId, defenderId, damageAmount, ts);
-      return finalizeCombatMutation(conn, roomSerial, mutation, ts);
+      return finalizeCombatMutation(conn, roomSerial, mutation, false, ts);
     });
+    return emitCombatBroadcast(outcome);
   }
 
   public static CombatEventResult recordAuthoritativeSubstageWin(
@@ -581,12 +624,13 @@ public final class PvpMatchService {
     if (dao == null || roomSerial <= 0 || winnerId <= 0) {
       return CombatEventResult.rejected();
     }
-    return dao.runAtomic(true, conn -> {
+    CombatBroadcast outcome = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
       var mutation = PvpCombatLedger.recordSubstageWin(conn, roomSerial, winnerId, ts);
-      return finalizeCombatMutation(conn, roomSerial, mutation, ts);
+      return finalizeCombatMutation(conn, roomSerial, mutation, true, ts);
     });
+    return emitCombatBroadcast(outcome);
   }
 
   public static PvpCombatLedger.ReviveOutcome requestRevive(
@@ -601,23 +645,38 @@ public final class PvpMatchService {
     });
   }
 
-  private static CombatEventResult finalizeCombatMutation(
-      Connection conn, int roomSerial, PvpCombatLedger.CombatMutation mutation, long nowMs)
-      throws SQLException {
+  private static CombatEventResult emitCombatBroadcast(CombatBroadcast outcome) {
+    CombatEventResult res = outcome.result();
+    if (res.accepted() && !outcome.recipientIds().isEmpty() && res.scoreChangedPacket() != null) {
+      broadcastPacketToRecipients(outcome.recipientIds(), 0, res.scoreChangedPacket());
+    }
+    return res;
+  }
+
+  private static CombatBroadcast finalizeCombatMutation(
+      Connection conn, int roomSerial, PvpCombatLedger.CombatMutation mutation,
+      boolean scoreChanged, long nowMs) throws SQLException {
     if (!mutation.accepted()) {
-      return CombatEventResult.rejected();
+      return new CombatBroadcast(CombatEventResult.rejected(), Set.of());
     }
     Packet scorePacket = PvpWirePayloads.encodeScoreChanged(mutation.redScore(), mutation.blueScore());
+    Set<Integer> recipients = scoreChanged
+        ? PvpMatchStore.listRoomRecipientIds(conn, roomSerial)
+        : Set.of();
     if (!mutation.reachedEnd()) {
-      return new CombatEventResult(true, mutation.redScore(), mutation.blueScore(),
-          mutation.fightEndScore(), false, null, 0, scorePacket);
+      return new CombatBroadcast(
+          new CombatEventResult(true, mutation.redScore(), mutation.blueScore(),
+              mutation.fightEndScore(), false, null, 0, scorePacket),
+          recipients);
     }
     int mvpId = PvpScoreBoardQueries.resolveMvpCandidate(conn, roomSerial, mutation.winnerId(), false);
     int settlementWinner = mvpId > 0 ? mvpId : mutation.winnerId();
     MatchSettlement settlement = recordResult(
         conn, roomSerial, mutation.ranked(), settlementWinner, mutation.loserId(), false, nowMs);
-    return new CombatEventResult(true, mutation.redScore(), mutation.blueScore(),
-        mutation.fightEndScore(), true, settlement, settlementWinner, scorePacket);
+    return new CombatBroadcast(
+        new CombatEventResult(true, mutation.redScore(), mutation.blueScore(),
+            mutation.fightEndScore(), true, settlement, settlementWinner, scorePacket),
+        recipients);
   }
 
   public static MatchSettlement settleMatch(
@@ -847,24 +906,30 @@ public final class PvpMatchService {
     if (dao == null || characterId <= 0) {
       return;
     }
-    dao.runAtomic(true, conn -> {
+    Set<Integer> countdownRecipients = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
-      leaveActiveRoomAtomic(conn, characterId);
-      return null;
+      return leaveActiveRoomAtomic(conn, characterId);
     });
+    if (!countdownRecipients.isEmpty()) {
+      broadcastPacketToRecipients(
+          countdownRecipients, characterId, PvpWirePayloads.encodeAllCountdownEnd());
+    }
   }
 
   public static void onDisconnect(P12WaveStateDao dao, int characterId) {
     if (dao == null || characterId <= 0) {
       return;
     }
-    dao.runAtomic(true, conn -> {
-      onDisconnectAtomic(conn, characterId);
-      return null;
-    });
+    Set<Integer> countdownRecipients =
+        dao.runAtomic(true, conn -> onDisconnectAtomic(conn, characterId));
+    if (!countdownRecipients.isEmpty()) {
+      broadcastPacketToRecipients(
+          countdownRecipients, characterId, PvpWirePayloads.encodeAllCountdownEnd());
+    }
   }
 
-  private static void onDisconnectAtomic(Connection conn, int characterId) throws SQLException {
+  private static Set<Integer> onDisconnectAtomic(Connection conn, int characterId)
+      throws SQLException {
     if (hasTable(conn, "pvp_match_queue")) {
       PvpMatchStore.deleteQueueEntry(conn, characterId);
     }
@@ -881,19 +946,19 @@ public final class PvpMatchService {
       }
     }
     if (!hasTable(conn, "pvp_room") || !hasTable(conn, "pvp_room_member")) {
-      return;
+      return Set.of();
     }
-    leaveActiveRoomAtomic(conn, characterId);
+    return leaveActiveRoomAtomic(conn, characterId);
   }
 
-  static void leaveActiveRoomAtomic(Connection conn, int characterId) throws SQLException {
+  static Set<Integer> leaveActiveRoomAtomic(Connection conn, int characterId) throws SQLException {
     int roomSerial = PvpMatchStore.findActiveRoom(conn, characterId);
     if (roomSerial <= 0) {
-      return;
+      return Set.of();
     }
     PvpMatchStore.ActiveRoomInfo room = PvpMatchStore.loadActiveRoomInfo(conn, roomSerial);
     if (room == null) {
-      return;
+      return Set.of();
     }
     long now = System.currentTimeMillis();
     if ("PLAYING".equals(room.state())) {
@@ -904,8 +969,9 @@ public final class PvpMatchService {
         if (room.hostId() == characterId && nextHost > 0) {
           PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
         }
-        PvpMatchStore.recomputeCountdownAfterMemberLeave(conn, roomSerial, characterId, now);
-        return;
+        boolean newlyCompleted =
+            PvpMatchStore.recomputeCountdownAfterMemberLeave(conn, roomSerial, characterId, now);
+        return newlyCompleted ? PvpMatchStore.listRoomRecipientIds(conn, roomSerial) : Set.of();
       }
       int opponentId = PvpMatchStore.findOpponentInRoom(conn, roomSerial, characterId);
       boolean settleForfeit = room.ranked()
@@ -916,7 +982,7 @@ public final class PvpMatchService {
       } else {
         PvpMatchStore.markRoomSettled(conn, roomSerial, now);
       }
-      return;
+      return Set.of();
     }
     if ("WAITING".equals(room.state())) {
       PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
@@ -927,6 +993,7 @@ public final class PvpMatchService {
         PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
       }
     }
+    return Set.of();
   }
 
   public static boolean recordGuildSiegeResult(
