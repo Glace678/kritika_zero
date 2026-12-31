@@ -11,10 +11,15 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.feature.PetAndServantLifecycleService;
@@ -45,6 +50,9 @@ public final class L070_PetExpeditionMutexFuzzTest {
   private static final long CHAR_A = 7001L;
   private static final long CHAR_B = 7002L;
   private static final long CHAR_C = 7003L;
+  private static final long CHAR_DELETED = 7004L;
+  private static final long ACC_1 = 81001L;
+  private static final long ACC_2 = 81002L;
 
   private static final String PET_WOLF = "Pet_Wolf_Alpha";
   private static final String PET_FOX = "Pet_Fox_Beta";
@@ -64,6 +72,11 @@ public final class L070_PetExpeditionMutexFuzzTest {
     verifyMissingExpeditionTableDegradesToUnbound();
     verifyLegacyCharacterIdSchemaCompatibility();
     verifyBoundaryInputsFuzzMatrixAndSqlExceptionPropagation();
+    verifySameAccountCrossCharacterCatalogDispatchAndConcurrency();
+    verifySameAccountSummonedAndRidingExcludeExpeditionSelection();
+    verifyNonActiveExpeditionStateDoesNotFalsePositive();
+    verifyCrossAccountIsolationAcrossAllThreeStates();
+    verifyLegacySchemaWithoutAccountIdOrStateDegradesSafely();
     System.out.println("L070_PetExpeditionMutexFuzzTest PASS assertions=" + assertions);
   }
 
@@ -293,6 +306,270 @@ public final class L070_PetExpeditionMutexFuzzTest {
         });
   }
 
+  /** 用例 9：同账号角色 A 图鉴直派（pet_serial=0, state='ACTIVE'）后，角色 B 并发召唤/乘骑/进化/变身均被拦截。 */
+  private static void verifySameAccountCrossCharacterCatalogDispatchAndConcurrency()
+      throws Exception {
+    withTempDb(
+        "l070-account-cross-char-",
+        db -> {
+          createGameCharacterTable(db, true);
+          insertGameCharacter(db, CHAR_A, ACC_1, null);
+          insertGameCharacter(db, CHAR_B, ACC_1, null);
+          createAccountBindingTableWithState(db);
+          insertAccountBindingWithState(db, CHAR_A, 0, PET_WOLF, 0L, ACC_1, "ACTIVE");
+
+          try (Connection conn = db.open()) {
+            long charBSerial = 991001L;
+            require(
+                L070_PetExpeditionMutexGuard.isPetBoundToExpedition(
+                    conn, CHAR_B, PET_WOLF, charBSerial),
+                "同账号角色 A 图鉴直派后，角色 B 应命中账号级活跃远征锁");
+            expectExpeditionRejected(conn, CHAR_B, PET_WOLF, charBSerial, "同账号跨角色召唤/进化拦截");
+            expectExpeditionRejected(conn, CHAR_B, PET_WOLF, 0L, "同账号跨角色乘骑/图鉴拦截");
+            require(
+                !L070_PetExpeditionMutexGuard.isPetAvailableForAccountExpedition(
+                    conn, CHAR_B, PET_WOLF),
+                "同账号角色 A 活跃远征中的宠物对角色 B 不应可用");
+          }
+
+          ExecutorService pool = Executors.newFixedThreadPool(4);
+          try {
+            List<Callable<Boolean>> tasks = new ArrayList<>();
+            for (int i = 0; i < 16; i++) {
+              final long serial = 992000L + i;
+              tasks.add(
+                  () -> {
+                    try (Connection c = db.open()) {
+                      try {
+                        L070_PetExpeditionMutexGuard.requireNotInExpedition(
+                            c, CHAR_B, PET_WOLF, serial);
+                        return false;
+                      } catch (LifecycleException ex) {
+                        return ex.reason() == Reason.PET_ON_EXPEDITION;
+                      }
+                    }
+                  });
+            }
+            for (Future<Boolean> future : pool.invokeAll(tasks)) {
+              require(Boolean.TRUE.equals(future.get()), "并发跨角色变换校验必须 100% 抛出 PET_ON_EXPEDITION");
+            }
+          } finally {
+            pool.shutdownNow();
+          }
+        });
+  }
+
+  /** 用例 10：同账号角色 A 出战或乘骑共享图鉴宠物时，角色 B 账号级选宠自动排除，且已软删角色不误拦。 */
+  private static void verifySameAccountSummonedAndRidingExcludeExpeditionSelection()
+      throws Exception {
+    withTempDb(
+        "l070-account-3state-",
+        db -> {
+          PetAndServantLifecycleService.ensureSchema(db);
+          createGameCharacterTable(db, true);
+          createAccountCollectionTable(db);
+          createAccountBindingTableWithState(db);
+
+          insertGameCharacter(db, CHAR_A, ACC_1, null);
+          insertGameCharacter(db, CHAR_B, ACC_1, null);
+          insertGameCharacter(db, CHAR_DELETED, ACC_1, "2026-01-01 00:00:00");
+
+          insertAccountPetCollection(db, ACC_1, PET_FOX);
+          insertAccountPetCollection(db, ACC_1, PET_SLIME);
+          insertAccountPetCollection(db, ACC_1, PET_WOLF);
+
+          try (Connection conn = db.open();
+              Statement st = conn.createStatement()) {
+            // 角色 A 出战 PET_FOX，乘骑 PET_SLIME；软删角色占着 PET_WOLF 不应阻塞角色 B
+            st.execute(
+                "INSERT INTO p19_pet_instance"
+                    + "(pet_serial,character_id,pet_id,level,exp,satiety,max_satiety,evolve_stage,summoned,shape_id,updated_at)"
+                    + " VALUES(993001,"
+                    + CHAR_A
+                    + ",'"
+                    + PET_FOX
+                    + "',2,0,80,100,0,1,'',1)");
+            st.execute(
+                "INSERT INTO p19_servant_ride_state"
+                    + "(character_id,servant_id,servant_serial,riding,updated_at)"
+                    + " VALUES("
+                    + CHAR_A
+                    + ",'"
+                    + PET_SLIME
+                    + "',993002,1,1)");
+            st.execute(
+                "INSERT INTO p19_pet_instance"
+                    + "(pet_serial,character_id,pet_id,level,exp,satiety,max_satiety,evolve_stage,summoned,shape_id,updated_at)"
+                    + " VALUES(993003,"
+                    + CHAR_DELETED
+                    + ",'"
+                    + PET_WOLF
+                    + "',2,0,80,100,0,1,'',1)");
+
+            require(
+                !L070_PetExpeditionMutexGuard.isPetAvailableForAccountExpedition(
+                    conn, CHAR_B, PET_FOX),
+                "同账号角色 A 出战(summoned=1)的宠物应对角色 B 不可选");
+            require(
+                !L070_PetExpeditionMutexGuard.isPetAvailableForAccountExpedition(
+                    conn, CHAR_B, PET_SLIME),
+                "同账号角色 A 乘骑(riding=1)的宠物应对角色 B 不可选");
+            require(
+                L070_PetExpeditionMutexGuard.isPetAvailableForAccountExpedition(
+                    conn, CHAR_B, PET_WOLF),
+                "已软删同账号角色的出战记录不应阻塞存活角色 B");
+            String picked = L070_PetExpeditionMutexGuard.pickAvailablePetForAccount(conn, CHAR_B);
+            require(
+                PET_WOLF.equals(picked),
+                "账号级选宠应跳过出战与乘骑宠物并选中空闲的 PET_WOLF，实际=" + picked);
+          }
+        });
+  }
+
+  /** 用例 11：state != 'ACTIVE'（COMPLETED/CANCELLED/空串/NULL）历史记录不触发误拦截，大小写 active 正常拦截。 */
+  private static void verifyNonActiveExpeditionStateDoesNotFalsePositive() throws Exception {
+    withTempDb(
+        "l070-state-filter-",
+        db -> {
+          createGameCharacterTable(db, true);
+          createAccountCollectionTable(db);
+          createAccountBindingTableWithState(db);
+          insertGameCharacter(db, CHAR_A, ACC_1, null);
+          insertGameCharacter(db, CHAR_B, ACC_1, null);
+          insertAccountPetCollection(db, ACC_1, PET_WOLF);
+
+          insertAccountBindingWithState(db, CHAR_A, 0, PET_WOLF, 0L, ACC_1, "COMPLETED");
+          insertAccountBindingWithState(db, CHAR_A, 1, PET_FOX, 994001L, ACC_1, "CANCELLED");
+          insertAccountBindingWithState(db, CHAR_A, 2, PET_SLIME, 994002L, ACC_1, null);
+          insertAccountBindingWithState(db, CHAR_A, 3, PET_DRAGON, 0L, ACC_1, "active");
+
+          try (Connection conn = db.open()) {
+            require(
+                !L070_PetExpeditionMutexGuard.isPetBoundToExpedition(conn, CHAR_B, PET_WOLF, 0L),
+                "COMPLETED 历史远征记录不得触发误拦截");
+            require(
+                L070_PetExpeditionMutexGuard.isPetAvailableForAccountExpedition(
+                    conn, CHAR_B, PET_WOLF),
+                "COMPLETED 历史记录不应阻塞账号级远征选宠");
+            require(
+                PET_WOLF.equals(
+                    L070_PetExpeditionMutexGuard.pickAvailablePetForAccount(conn, CHAR_B)),
+                "COMPLETED 后角色 B 应可重新选中 PET_WOLF");
+            require(
+                !L070_PetExpeditionMutexGuard.isPetBoundToExpedition(
+                    conn, CHAR_A, PET_FOX, 994001L),
+                "CANCELLED 历史记录不得触发误拦截");
+            require(
+                !L070_PetExpeditionMutexGuard.isPetBoundToExpedition(
+                    conn, CHAR_A, PET_SLIME, 994002L),
+                "NULL state 历史记录不得触发误拦截");
+            require(
+                L070_PetExpeditionMutexGuard.isPetBoundToExpedition(conn, CHAR_B, PET_DRAGON, 0L),
+                "小写 active 状态应按 UPPER(COALESCE(state,''))='ACTIVE' 命中拦截");
+          }
+        });
+  }
+
+  /** 用例 12：不同账号之间的同 pet_id 在远征、出战、乘骑三态下完全隔离互不干扰。 */
+  private static void verifyCrossAccountIsolationAcrossAllThreeStates() throws Exception {
+    withTempDb(
+        "l070-cross-account-",
+        db -> {
+          PetAndServantLifecycleService.ensureSchema(db);
+          createGameCharacterTable(db, true);
+          createAccountCollectionTable(db);
+          createAccountBindingTableWithState(db);
+
+          insertGameCharacter(db, CHAR_A, ACC_1, null);
+          insertGameCharacter(db, CHAR_C, ACC_2, null);
+          insertAccountPetCollection(db, ACC_2, PET_WOLF);
+          insertAccountPetCollection(db, ACC_2, PET_FOX);
+          insertAccountPetCollection(db, ACC_2, PET_SLIME);
+
+          insertAccountBindingWithState(db, CHAR_A, 0, PET_WOLF, 0L, ACC_1, "ACTIVE");
+          try (Connection conn = db.open();
+              Statement st = conn.createStatement()) {
+            st.execute(
+                "INSERT INTO p19_pet_instance"
+                    + "(pet_serial,character_id,pet_id,level,exp,satiety,max_satiety,evolve_stage,summoned,shape_id,updated_at)"
+                    + " VALUES(995001,"
+                    + CHAR_A
+                    + ",'"
+                    + PET_FOX
+                    + "',2,0,80,100,0,1,'',1)");
+            st.execute(
+                "INSERT INTO p19_servant_ride_state"
+                    + "(character_id,servant_id,servant_serial,riding,updated_at)"
+                    + " VALUES("
+                    + CHAR_A
+                    + ",'"
+                    + PET_SLIME
+                    + "',995002,1,1)");
+
+            require(
+                !L070_PetExpeditionMutexGuard.isPetBoundToExpedition(
+                    conn, CHAR_C, PET_WOLF, 995999L),
+                "账号 1 的活跃远征不得干扰账号 2 的同名宠物");
+            require(
+                L070_PetExpeditionMutexGuard.isPetAvailableForAccountExpedition(
+                    conn, CHAR_C, PET_WOLF),
+                "账号 1 远征 PET_WOLF 不影响账号 2 选宠");
+            require(
+                L070_PetExpeditionMutexGuard.isPetAvailableForAccountExpedition(
+                    conn, CHAR_C, PET_FOX),
+                "账号 1 出战 PET_FOX 不影响账号 2 选宠");
+            require(
+                L070_PetExpeditionMutexGuard.isPetAvailableForAccountExpedition(
+                    conn, CHAR_C, PET_SLIME),
+                "账号 1 乘骑 PET_SLIME 不影响账号 2 选宠");
+            String picked = L070_PetExpeditionMutexGuard.pickAvailablePetForAccount(conn, CHAR_C);
+            require(PET_FOX.equals(picked), "账号 2 应按字典序选中首只空闲宠物 PET_FOX，实际=" + picked);
+          }
+        });
+  }
+
+  /** 用例 13：缺失 account_id 或 state 列的旧表结构通过 game_character 联表平滑兼容，缺失 game_character 时回退单角色检查。 */
+  private static void verifyLegacySchemaWithoutAccountIdOrStateDegradesSafely() throws Exception {
+    withTempDb(
+        "l070-legacy-join-",
+        db -> {
+          createGameCharacterTable(db, false);
+          insertGameCharacterNoDeleteCol(db, CHAR_A, ACC_1);
+          insertGameCharacterNoDeleteCol(db, CHAR_B, ACC_1);
+          insertGameCharacterNoDeleteCol(db, CHAR_C, ACC_2);
+          // 旧版 p9_explore_pet_binding：无 account_id 列、无 state 列
+          createCurrentBindingTable(db);
+          insertCurrentBinding(db, CHAR_A, 0, PET_WOLF, 0L);
+
+          try (Connection conn = db.open()) {
+            require(
+                L070_PetExpeditionMutexGuard.isPetBoundToExpedition(conn, CHAR_B, PET_WOLF, 0L),
+                "无 account_id 列时应通过 game_character 联表命中同账号角色 A 的绑定");
+            require(
+                !L070_PetExpeditionMutexGuard.isPetBoundToExpedition(conn, CHAR_C, PET_WOLF, 0L),
+                "无 account_id 列联表查询应对不同账号保持隔离");
+          }
+        });
+
+    withTempDb(
+        "l070-no-character-table-",
+        db -> {
+          createCurrentBindingTable(db);
+          insertCurrentBinding(db, CHAR_A, 0, PET_WOLF, 0L);
+          try (Connection conn = db.open()) {
+            require(
+                L070_PetExpeditionMutexGuard.isPetBoundToExpedition(conn, CHAR_A, PET_WOLF, 0L),
+                "无 game_character 表时应回退单角色 owner=? 并命中角色 A");
+            require(
+                !L070_PetExpeditionMutexGuard.isPetBoundToExpedition(conn, CHAR_B, PET_WOLF, 0L),
+                "无 game_character 表时角色 B 不应误命中角色 A");
+            require(
+                L070_PetExpeditionMutexGuard.pickAvailablePetForAccount(conn, CHAR_A) == null,
+                "无图鉴与角色表时 pickAvailablePetForAccount 应安全返回 null");
+          }
+        });
+  }
+
   private static Map<Long, Map<String, Long>> seedDeterministicMatrix(Database db)
       throws SQLException {
     long[] owners = {CHAR_A, CHAR_B, CHAR_C};
@@ -379,6 +656,109 @@ public final class L070_PetExpeditionMutexFuzzTest {
       require(
           ex.reason() == Reason.PET_ON_EXPEDITION,
           label + " 异常原因码应为 PET_ON_EXPEDITION，实际=" + ex.reason());
+    }
+  }
+
+  private static void createGameCharacterTable(Database db, boolean withDeleteAt)
+      throws SQLException {
+    String deleteCol = withDeleteAt ? ", delete_at TEXT" : "";
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS game_character("
+              + "id INTEGER PRIMARY KEY,"
+              + "account_id INTEGER NOT NULL DEFAULT 0"
+              + deleteCol
+              + ")");
+    }
+  }
+
+  private static void insertGameCharacter(
+      Database db, long characterId, long accountId, String deleteAt) throws SQLException {
+    String sql = "INSERT INTO game_character(id, account_id, delete_at) VALUES(?, ?, ?)";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, accountId);
+      ps.setString(3, deleteAt);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void insertGameCharacterNoDeleteCol(
+      Database db, long characterId, long accountId) throws SQLException {
+    String sql = "INSERT INTO game_character(id, account_id) VALUES(?, ?)";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, accountId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void createAccountCollectionTable(Database db) throws SQLException {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_account_collection("
+              + "account_id INTEGER NOT NULL,"
+              + "category TEXT NOT NULL,"
+              + "collection_id TEXT NOT NULL,"
+              + "PRIMARY KEY(account_id, category, collection_id))");
+    }
+  }
+
+  private static void insertAccountPetCollection(Database db, long accountId, String petId)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p4_account_collection(account_id, category, collection_id)"
+            + " VALUES(?, 'PET', ?)";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setString(2, petId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void createAccountBindingTableWithState(Database db) throws SQLException {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p9_explore_pet_binding("
+              + "owner INTEGER NOT NULL,"
+              + "slot INTEGER NOT NULL,"
+              + "pet_id TEXT NOT NULL,"
+              + "pet_serial INTEGER NOT NULL,"
+              + "repeat_count INTEGER NOT NULL DEFAULT 0 CHECK(repeat_count>=0),"
+              + "account_id INTEGER NOT NULL DEFAULT 0,"
+              + "state TEXT,"
+              + "PRIMARY KEY(owner,slot))");
+    }
+  }
+
+  private static void insertAccountBindingWithState(
+      Database db,
+      long owner,
+      int slot,
+      String petId,
+      long petSerial,
+      long accountId,
+      String state)
+      throws SQLException {
+    String sql =
+        "INSERT INTO p9_explore_pet_binding"
+            + "(owner,slot,pet_id,pet_serial,repeat_count,account_id,state)"
+            + " VALUES(?,?,?,?,0,?,?)";
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      ps.setInt(2, slot);
+      ps.setString(3, petId);
+      ps.setLong(4, petSerial);
+      ps.setLong(5, accountId);
+      ps.setString(6, state);
+      ps.executeUpdate();
     }
   }
 
