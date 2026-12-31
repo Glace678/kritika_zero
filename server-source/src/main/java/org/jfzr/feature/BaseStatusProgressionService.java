@@ -15,6 +15,7 @@ import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.feature.BaseStatusPersistence.BaseStatusState;
 import org.jfzr.feature.BaseStatusPersistence.OwnedEquipment;
 import org.jfzr.feature.BaseStatusXmlCatalog.BaseStatusRule;
@@ -52,7 +53,8 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    TargetSlot req = decodeIncreaseRequest(packet.body());
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 12, 12);
+    TargetSlot req = decodeIncreaseRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
     if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
@@ -83,7 +85,8 @@ final class BaseStatusProgressionService {
       overrides.put("Result", 1);
       return;
     }
-    OverrideRequest req = decodeOverrideRequest(packet.body());
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
+    OverrideRequest req = decodeOverrideRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
     Map<String, OverrideRule> overrideRules =
@@ -122,7 +125,8 @@ final class BaseStatusProgressionService {
       stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
       return;
     }
-    ChangeRequest req = decodeChangeRequest(packet.body());
+    byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
+    ChangeRequest req = decodeChangeRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
     if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {

@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +58,7 @@ public final class BaseStatusProgressionRegression {
         verifyConcurrentIncreaseCap(db, session);
         verifyNonOwnerAndMalformedRejected(db, session);
         verifyNonEquipmentEquippedAndExpiredRejected(db, session);
+        verifyOnlineEnvelopeRoundTripAndRejection(db);
         verifyMalformedAndOverflowXmlFailClosed(db, session, tempRoot.resolve("MalformedResource"), resourceRoot);
         verifyExpiredAndInvalidMaterialOrStoneRejected(db, session);
         verifyInventorySyncOverridesAnd60812Push(tempRoot.resolve("SyncRun"), resourceRoot);
@@ -628,7 +630,13 @@ public final class BaseStatusProgressionRegression {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Map<String, Object> incOverrides = new LinkedHashMap<>();
       BaseStatusProgressionService.handleIncrease(
-          dao, syncCharId, session, new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0)), incOverrides);
+          dao,
+          syncCharId,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_INCREASE_BASE_STATUS,
+              signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))),
+          incOverrides);
       check(asInt(incOverrides.get("Result")) == 0, "Multi-stack 0x3028 must succeed");
       Object syncObj = incOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY);
       check(syncObj instanceof List<?> list
@@ -639,19 +647,33 @@ public final class BaseStatusProgressionRegression {
 
       // 2) End-to-end P12WaveRouter.tryHandle -> 60812 push for 0x3028, 0x3161, 0xEF6B
       boolean handledInc = P12WaveRouter.tryHandle(
-          context, session, new Packet(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0)));
+          context,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_INCREASE_BASE_STATUS,
+              signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, increaseBody(0, 0))));
       check(handledInc, "P12WaveRouter.tryHandle must handle 0x3028");
       List<Packet> incPackets = drainChannel(channel);
       check(countOpcode(incPackets, 60812) >= 1, "0x3028 via P12WaveRouter must push 60812 inventory sync");
 
       boolean handledOvr = P12WaveRouter.tryHandle(
-          context, session, new Packet(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 0, 1, 2)));
+          context,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+              signedBody(
+                  P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS,
+                  overrideSlotBody(0, 0, 1, 2))));
       check(handledOvr, "P12WaveRouter.tryHandle must handle 0x3161");
       List<Packet> ovrPackets = drainChannel(channel);
       check(countOpcode(ovrPackets, 60812) == 1, "0x3161 via P12WaveRouter must push 60812 for stone slot");
 
       boolean handledChg = P12WaveRouter.tryHandle(
-          context, session, new Packet(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "AGI")));
+          context,
+          session,
+          new Packet(
+              P12InventoryTransformService.OP_CHANGE_BASE_STATUS,
+              signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, changeBody(0, 0, "AGI"))));
       check(handledChg, "P12WaveRouter.tryHandle must handle 0xEF6B");
       List<Packet> chgPackets = drainChannel(channel);
       check(countOpcode(chgPackets, 60812) == 1, "0xEF6B via P12WaveRouter must push 60812 for change material");
@@ -902,6 +924,88 @@ public final class BaseStatusProgressionRegression {
         "Missing XML must not deduct gold");
   }
 
+  private static void verifyOnlineEnvelopeRoundTripAndRejection(Database db) throws Exception {
+    exec(db, "UPDATE game_character SET gold = 50000 WHERE id = " + CHAR_ID);
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5002");
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5003");
+    exec(db, "UPDATE character_inventory SET stack_count = 10 WHERE id = 5004");
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session online = makeOnlineSession(CHAR_ID, "tester", channel);
+
+      byte[] incRaw = increaseBody(0, 27);
+      byte[] incSigned = signedBody(P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incRaw);
+      check(incSigned.length == 15, "Signed 0x3028 packet must be 15 bytes");
+      Map<String, Object> incOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incSigned);
+      check(asInt(incOk.get("Result")) == 0, "Online signed 0x3028 must succeed");
+      check(Math.abs(((Number) incOk.get("Value")).floatValue() - 15.0f) < 0.001f,
+          "Online 0x3028 Value expected 15.0, got " + incOk.get("Value"));
+      check("STR".equals(queryString(db, "SELECT base_status_id FROM p12_base_status_state WHERE instance_id = 5027")),
+          "Online 0x3028 must persist STR state");
+      check(queryLong(db, "SELECT COUNT(*) FROM equipment_instance_status WHERE instance_id = 5027 AND kind = 'BASE'") == 0L,
+          "Online 0x3028 must never write kind='BASE'");
+
+      byte[] ovrSlotRaw = overrideSlotBody(0, 27, 1, 2);
+      byte[] ovrSlotSigned = signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotRaw);
+      check(ovrSlotSigned.length == 21, "Signed slot 0x3161 packet must be 21 bytes");
+      Map<String, Object> ovrSlotOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotSigned);
+      check(asInt(ovrSlotOk.get("Result")) == 0, "Online signed slot 0x3161 must succeed");
+      check("INT".equals(ovrSlotOk.get("StatusId")), "Online slot 0x3161 StatusId expected INT");
+
+      byte[] ovrWideRaw = overrideWideStringBody(0, 27, "STONE_INT_40");
+      byte[] ovrWideSigned = signedBody(P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideRaw);
+      Map<String, Object> ovrWideOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideSigned);
+      check(asInt(ovrWideOk.get("Result")) == 0, "Online signed wide-string 0x3161 must succeed");
+      check("INT".equals(ovrWideOk.get("StatusId")), "Online wide-string 0x3161 StatusId expected INT");
+
+      byte[] chgRaw = changeBody(0, 27, "AGI");
+      byte[] chgSigned = signedBody(P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgRaw);
+      Map<String, Object> chgOk =
+          dispatchDecode(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgSigned);
+      check(asInt(chgOk.get("Result")) == 0, "Online signed 0xEF6B must succeed");
+      check("AGI".equals(chgOk.get("ChangedBaseStatusId")), "Online 0xEF6B ChangedBaseStatusId expected AGI");
+
+      exec(db, "UPDATE p12_base_status_state SET increase_steps = 0, block_expiration_ms = 0 WHERE instance_id = 5027");
+      long goldSnap = queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID);
+      long upMatSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002");
+      long chgMatSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003");
+      long stoneSnap = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004");
+      long updatedAtSnap = queryLong(db, "SELECT updated_at FROM p12_base_status_state WHERE instance_id = 5027");
+
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, incRaw, "Bare 0x3028");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_INCREASE_BASE_STATUS, tamperLastByte(incSigned), "Tampered 0x3028");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrSlotRaw, "Bare slot 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, tamperLastByte(ovrSlotSigned), "Tampered slot 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, ovrWideRaw, "Bare wide 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, tamperLastByte(ovrWideSigned), "Tampered wide 0x3161");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, chgRaw, "Bare 0xEF6B");
+      assertOnlineEnvelopeRejected(db, online, P12InventoryTransformService.OP_CHANGE_BASE_STATUS, tamperLastByte(chgSigned), "Tampered 0xEF6B");
+
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldSnap,
+          "Rejected online envelope must not mutate gold");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5002") == upMatSnap,
+          "Rejected online envelope must not mutate increase material");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5003") == chgMatSnap,
+          "Rejected online envelope must not mutate change material");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id = 5004") == stoneSnap,
+          "Rejected online envelope must not mutate override stone");
+      check(queryLong(db, "SELECT updated_at FROM p12_base_status_state WHERE instance_id = 5027") == updatedAtSnap,
+          "Rejected online envelope must not mutate p12_base_status_state");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertOnlineEnvelopeRejected(
+      Database db, Session online, int opcode, byte[] body, String label) {
+    Map<String, Object> reply = dispatchDecode(db, online, opcode, body);
+    check(asInt(reply.get("Result")) == 1, label + " must fail-closed with Result=1");
+  }
+
   private static void writeXmlFixtures(Path resourceRoot) throws Exception {
     Path itemUpper = resourceRoot.resolve("Common/Database/Item");
     Path itemLower = resourceRoot.resolve("Common/Database/item");
@@ -1093,6 +1197,9 @@ public final class BaseStatusProgressionRegression {
       st.execute(
           "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
               + "VALUES (9, 'WEAPON_EMPTY_BASE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', '', '100')");
+      st.execute(
+          "INSERT INTO ItemInfo(row_id, Id, InventoryTab, EquipInfo_EquipPart, EquipInfo_BaseStatusId, EquipInfo_MaxDurability) "
+              + "VALUES (10, 'WEAPON_ONLINE_01', 'EQUIPMENT_TAB', 'MAIN_WEAPON', 'BASE_OPT_MAIN', '100')");
       st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade) VALUES (1, 'WEAPON_TEST_01', 60, 'RARE')");
       st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
@@ -1128,6 +1235,9 @@ public final class BaseStatusProgressionRegression {
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
               + "VALUES (5024, 1001, 24, 10024, 'WEAPON_TIER_LOW_01', 6, 1, 0, 0)");
       st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES (5027, 1001, 27, 10027, 'WEAPON_ONLINE_01', 10, 1, 0, 0)");
+      st.execute(
           "INSERT INTO character_inventory(id, character_id, slot_index, item_serial, item_id, stack_count, equipped, tab) "
               + "VALUES (5002, 1001, 0, 10002, 'MAT_BASE_UP', 5, 0, 1)");
       st.execute(
@@ -1154,6 +1264,54 @@ public final class BaseStatusProgressionRegression {
     session.playerSerial(characterId);
     session.account(account);
     return session;
+  }
+
+  private static Session makeOnlineSession(
+      int characterId, String account, EmbeddedChannel channel) {
+    Session session = new Session("base-status-online-" + characterId, channel, null);
+    session.characterId(characterId);
+    session.playerSerial(characterId);
+    session.account(account);
+    return session;
+  }
+
+  private static byte[] overrideWideStringBody(int targetTab, int targetSlot, String stoneItemId) {
+    return new PacketWriter()
+        .u32(0)
+        .u16(1)
+        .u32(targetTab)
+        .u16(targetSlot)
+        .bytes(RoleListBuilder.wstr(stoneItemId))
+        .toByteArray();
+  }
+
+  private static byte[] signedBody(int opcode, byte[] payload) {
+    byte[] wire = Arrays.copyOf(payload, payload.length + 3);
+    byte[] frame =
+        new PacketWriter()
+            .u16(FrameCodec.HEADER_LEN + wire.length)
+            .u16(FrameCodec.HASH_NETSTREAM)
+            .u16(opcode)
+            .bytes(payload)
+            .u8(0)
+            .toByteArray();
+    int crc = 0;
+    for (byte part : frame) {
+      crc ^= (part & 0xFF) << 8;
+      for (int i = 0; i < 8; i++) {
+        int poly = (crc & 0x8000) != 0 ? 0x8005 : 0;
+        crc = ((crc << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    wire[wire.length - 2] = (byte) (crc >>> 8);
+    wire[wire.length - 1] = (byte) crc;
+    return wire;
+  }
+
+  private static byte[] tamperLastByte(byte[] signed) {
+    byte[] bad = Arrays.copyOf(signed, signed.length);
+    bad[bad.length - 1] ^= (byte) 0xFF;
+    return bad;
   }
 
   private static byte[] increaseBody(int tab, int slot) {
@@ -1200,6 +1358,14 @@ public final class BaseStatusProgressionRegression {
         PreparedStatement ps = conn.prepareStatement(sql);
         ResultSet rs = ps.executeQuery()) {
       return rs.next() ? rs.getLong(1) : -1L;
+    }
+  }
+
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getString(1) : null;
     }
   }
 
