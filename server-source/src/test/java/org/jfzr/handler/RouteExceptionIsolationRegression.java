@@ -69,6 +69,7 @@ public final class RouteExceptionIsolationRegression {
       verifyRouteRuntimeIsolation(handler, actor);
       verifyErrorPropagates(handler, actor);
       verifyPreCharacterUnregisteredAndDisabledProtocolGating(ctx, handler, actor);
+      verifyUnregisteredOwnerAndLoadingGateGating(ctx, handler, actor);
       verifyLoadingGateDefaultDeny(ctx, handler, actor);
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
     }
@@ -207,9 +208,11 @@ public final class RouteExceptionIsolationRegression {
 
   private static void verifyPreCharacterUnregisteredOpcode(GameContext ctx, GameHandler handler) {
     EmbeddedChannel preCharChannel = new EmbeddedChannel();
+    Session preCharSession = new Session("route-iso-prechar", preCharChannel, Stage.GAME);
     try {
-      Session preCharSession = new Session("route-iso-prechar", preCharChannel, Stage.GAME);
       preCharSession.account("route_iso_fixture");
+      ctx.sessions().add(preCharSession);
+      ctx.sessions().claimAccountOwnership(preCharSession);
       long hitsBefore = handler.unregisteredOpcodeHits();
       ctx.unhandledOpcodes().clear();
 
@@ -221,7 +224,94 @@ public final class RouteExceptionIsolationRegression {
           handler.unregisteredOpcodeHits() == hitsBefore + 1,
           "pre-character unregistered opcode must increment unregisteredOpcodeHits");
     } finally {
+      ctx.sessions().remove(preCharSession);
       preCharChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyUnregisteredOwnerAndLoadingGateGating(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    verifyUnregisteredBlockedDuringLoadingGate(ctx, handler, actor);
+    verifyUnregisteredBlockedForStaleOwner(ctx, handler, actor);
+    verifyUnregisteredRecordedForActiveSelectedSession(ctx, handler, actor);
+  }
+
+  private static void verifyUnregisteredBlockedDuringLoadingGate(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = createSession(ctx, channel, actor);
+    try {
+      require(session.gate().open("unregistered_loading_gate"), "loading gate must open");
+      long gateHitsBefore = handler.loadingGateBlockedHits();
+      long unregisteredBefore = handler.unregisteredOpcodeHits();
+      ctx.unhandledOpcodes().remove(0xBEEF);
+
+      handler.onPacket(session, new Packet(0xBEEF, new byte[0]));
+      require(
+          handler.loadingGateBlockedHits() == gateHitsBefore + 1,
+          "加载期未注册操作码必须递增 loadingGateBlockedHits");
+      require(
+          handler.unregisteredOpcodeHits() == unregisteredBefore,
+          "加载期未注册操作码不得递增 unregisteredOpcodeHits");
+      require(
+          !ctx.unhandledOpcodes().contains(0xBEEF),
+          "加载期未注册操作码不得写入 unhandledOpcodes");
+    } finally {
+      ctx.sessions().remove(session);
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyUnregisteredBlockedForStaleOwner(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel oldChannel = new EmbeddedChannel();
+    EmbeddedChannel newChannel = new EmbeddedChannel();
+    Session oldSession = createSession(ctx, oldChannel, actor);
+    Session newSession = new Session("route-iso-takeover", newChannel, Stage.GAME);
+    try {
+      newSession.account("route_iso_fixture");
+      newSession.selectCharacter(actor);
+      ctx.sessions().add(newSession);
+      ctx.sessions().claimAccountOwnership(newSession);
+      require(!ctx.sessions().isActiveAccountOwner(oldSession), "旧连接应失去活跃归属权");
+
+      long unregisteredBefore = handler.unregisteredOpcodeHits();
+      ctx.unhandledOpcodes().remove(0xCAFE);
+      handler.onPacket(oldSession, new Packet(0xCAFE, new byte[0]));
+      require(!oldChannel.isOpen(), "非活跃 owner 发送未注册操作码必须关闭旧连接通道");
+      require(
+          handler.unregisteredOpcodeHits() == unregisteredBefore,
+          "非活跃 owner 发送未注册操作码不得递增 unregisteredOpcodeHits");
+      require(
+          !ctx.unhandledOpcodes().contains(0xCAFE),
+          "非活跃 owner 发送未注册操作码不得写入 unhandledOpcodes");
+    } finally {
+      ctx.sessions().remove(oldSession);
+      ctx.sessions().remove(newSession);
+      oldChannel.finishAndReleaseAll();
+      newChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyUnregisteredRecordedForActiveSelectedSession(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session session = createSession(ctx, channel, actor);
+    try {
+      long unregisteredBefore = handler.unregisteredOpcodeHits();
+      ctx.unhandledOpcodes().remove(0xCAFE);
+      handler.onPacket(session, new Packet(0xCAFE, new byte[0]));
+      require(channel.isOpen(), "正常已选角活跃会话发送未注册操作码不应断连");
+      require(
+          handler.unregisteredOpcodeHits() == unregisteredBefore + 1,
+          "正常已选角活跃会话发送未注册操作码必须递增 unregisteredOpcodeHits");
+      require(
+          ctx.unhandledOpcodes().contains(0xCAFE),
+          "正常已选角活跃会话发送未注册操作码必须记录至 unhandledOpcodes");
+      ctx.unhandledOpcodes().remove(0xCAFE);
+    } finally {
+      ctx.sessions().remove(session);
+      channel.finishAndReleaseAll();
     }
   }
 
