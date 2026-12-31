@@ -124,6 +124,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     org.jfzr.fairplay.FairPlayReportBridge.bindCaptchaIssuer(
         inputCtx.database(),
         session -> org.jfzr.feature.P12EventSessionService.issueCaptchaChallenge(inputCtx, session));
+    SocialRuntimeBridge.bind(this);
   }
 
   @Override

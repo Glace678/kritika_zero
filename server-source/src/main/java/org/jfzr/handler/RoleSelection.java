@@ -282,6 +282,7 @@ final class RoleSelection {
     }
 
     sendSessionPreferenceRestoration(game, clientSession);
+    SocialRuntimeBridge.onCharacterOnline(game, clientSession);
 
     clientSession.pendingInventoryRestore(clientSession.characterId());
     game.ctx.observeReturneeSelection(clientSession, observedOwner);

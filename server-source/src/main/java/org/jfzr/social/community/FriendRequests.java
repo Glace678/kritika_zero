@@ -508,7 +508,10 @@ public final class FriendRequests {
     fields.put("IsParty", live.map(OnlineCharacterPresence::inParty).orElse(false));
     fields.put("RankValue1", 0L);
     fields.put("RankValue2", 0L);
-    fields.put("LastUpdateDate", meta.map(FriendQueries.RelationMeta::updatedAt).orElse(0L));
+    fields.put(
+        "LastUpdateDate",
+        FriendPushBridge.toAppleMicrosFromMillis(
+            meta.map(FriendQueries.RelationMeta::updatedAt).orElse(0L)));
     fields.put("PvpGradeNumber", live.map(OnlineCharacterPresence::pvpGradeNumber).orElse(0));
     fields.put("OidFriend_Present_Send", 0L);
     fields.put("PresentSendDateTime", 0L);
