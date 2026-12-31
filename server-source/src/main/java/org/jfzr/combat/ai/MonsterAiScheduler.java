@@ -20,6 +20,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -47,16 +48,21 @@ public final class MonsterAiScheduler implements AutoCloseable {
     public static final AttackWindowSnapshot EMPTY = new AttackWindowSnapshot(0, 0L, 0L, 0L);
   }
 
+  private record TrackedWindow(AttackWindowSnapshot snapshot, long seq) {
+    static final TrackedWindow EMPTY = new TrackedWindow(AttackWindowSnapshot.EMPTY, 0L);
+  }
+
   private static final int MAX_TRACKED_TARGETS = 64;
+  private static final AtomicLong ATTACK_WINDOW_SEQ = new AtomicLong();
   private static final Object ACTIVE_LOCK = new Object();
   private static final Set<MonsterAiScheduler> ACTIVE_SCHEDULERS =
       Collections.newSetFromMap(new WeakHashMap<>());
 
   private final Object attackWindowLock = new Object();
-  private final LinkedHashMap<Integer, AttackWindowSnapshot> attackWindows =
+  private final LinkedHashMap<Integer, TrackedWindow> attackWindows =
       new LinkedHashMap<>(16, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<Integer, AttackWindowSnapshot> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<Integer, TrackedWindow> eldest) {
           return size() > MAX_TRACKED_TARGETS;
         }
       };
@@ -174,9 +180,13 @@ public final class MonsterAiScheduler implements AutoCloseable {
       return;
     }
     detachTimer();
+    detachActiveScheduler();
     owner.shutdown(); // The last tick retires itself without interrupting an observer.
     // A registration just before executor was cleared may have seen the old pool.
     startWhenPopulated();
+    if (hasLivingActor()) {
+      attachActiveSchedulerIfTracked();
+    }
   }
 
   @Override
@@ -192,12 +202,14 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (brain == null) {
       return;
     }
+    boolean alive;
     synchronized (brain) {
       long enteredMs = brain.stateEnteredMs();
       long rebasedMs = normalizeExternalNowMs(enteredMs, true);
       if (rebasedMs != enteredMs) {
         brain.rebaseClock(rebasedMs);
       }
+      alive = !brain.isDead();
     }
     synchronized (attackers) {
       var previous = brains.get(brain.serial());
@@ -205,6 +217,9 @@ public final class MonsterAiScheduler implements AutoCloseable {
         brains.put(brain.serial(), new Registration(brain));
         attackers.remove(previous);
       }
+    }
+    if (alive) {
+      attachActiveSchedulerIfTracked();
     }
     if (running.get() && executor == null) {
       startWhenPopulated();
@@ -237,11 +252,15 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   public AttackWindowSnapshot attackWindowSnapshot(int targetSerial) {
+    return trackedAttackWindow(targetSerial).snapshot();
+  }
+
+  private TrackedWindow trackedAttackWindow(int targetSerial) {
     if (targetSerial <= 0) {
-      return AttackWindowSnapshot.EMPTY;
+      return TrackedWindow.EMPTY;
     }
     synchronized (attackWindowLock) {
-      return attackWindows.getOrDefault(targetSerial, AttackWindowSnapshot.EMPTY);
+      return attackWindows.getOrDefault(targetSerial, TrackedWindow.EMPTY);
     }
   }
 
@@ -256,35 +275,67 @@ public final class MonsterAiScheduler implements AutoCloseable {
       }
       snapshot = new ArrayList<>(ACTIVE_SCHEDULERS);
     }
-    AttackWindowSnapshot best = AttackWindowSnapshot.EMPTY;
+    TrackedWindow best = TrackedWindow.EMPTY;
+    boolean bestLiving = false;
     for (MonsterAiScheduler scheduler : snapshot) {
-      AttackWindowSnapshot candidate = scheduler.attackWindowSnapshot(targetSerial);
-      if (isNewerWindow(candidate, best)) {
+      TrackedWindow candidate = scheduler.trackedAttackWindow(targetSerial);
+      if (candidate.snapshot().hitWindowCount() <= 0L) {
+        continue;
+      }
+      boolean living = scheduler.hasLivingActor();
+      if (isPreferredWindow(candidate, living, best, bestLiving)) {
         best = candidate;
+        bestLiving = living;
       }
     }
-    return best;
+    return best.snapshot();
   }
 
-  private static boolean isNewerWindow(
-      AttackWindowSnapshot candidate, AttackWindowSnapshot current) {
-    if (candidate.hitWindowCount() != current.hitWindowCount()) {
-      return candidate.hitWindowCount() > current.hitWindowCount();
+  private static boolean isPreferredWindow(
+      TrackedWindow candidate, boolean candidateLiving, TrackedWindow current, boolean currentLiving) {
+    if (current.snapshot().hitWindowCount() <= 0L) {
+      return true;
     }
-    return candidate.lastWindowMs() > current.lastWindowMs();
+    if (candidateLiving != currentLiving) {
+      return candidateLiving;
+    }
+    if (candidate.seq() != current.seq()) {
+      return candidate.seq() > current.seq();
+    }
+    return candidate.snapshot().lastWindowMs() > current.snapshot().lastWindowMs();
   }
 
   private void recordAttackWindow(int targetSerial, long nowMs) {
+    long seq = ATTACK_WINDOW_SEQ.incrementAndGet();
     synchronized (attackWindowLock) {
-      AttackWindowSnapshot prev = attackWindows.get(targetSerial);
+      TrackedWindow prevTracked = attackWindows.get(targetSerial);
+      AttackWindowSnapshot prev = prevTracked == null ? null : prevTracked.snapshot();
       long firstMs = prev == null ? nowMs : Math.min(prev.firstWindowMs(), nowMs);
       long lastMs = prev == null ? nowMs : Math.max(prev.lastWindowMs(), nowMs);
       long count = prev == null ? 1L : prev.hitWindowCount() + 1L;
       attackWindows.put(
-          targetSerial, new AttackWindowSnapshot(targetSerial, count, firstMs, lastMs));
+          targetSerial, new TrackedWindow(new AttackWindowSnapshot(targetSerial, count, firstMs, lastMs), seq));
     }
     synchronized (ACTIVE_LOCK) {
       ACTIVE_SCHEDULERS.add(this);
+    }
+  }
+
+  private void attachActiveSchedulerIfTracked() {
+    boolean tracked;
+    synchronized (attackWindowLock) {
+      tracked = !attackWindows.isEmpty();
+    }
+    if (tracked) {
+      synchronized (ACTIVE_LOCK) {
+        ACTIVE_SCHEDULERS.add(this);
+      }
+    }
+  }
+
+  private void detachActiveScheduler() {
+    synchronized (ACTIVE_LOCK) {
+      ACTIVE_SCHEDULERS.remove(this);
     }
   }
 
@@ -292,9 +343,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     synchronized (attackWindowLock) {
       attackWindows.clear();
     }
-    synchronized (ACTIVE_LOCK) {
-      ACTIVE_SCHEDULERS.remove(this);
-    }
+    detachActiveScheduler();
   }
 
   public List<MonsterAiBrain.AiEvent> tickOnce(long nowMs) {
