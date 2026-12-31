@@ -6,6 +6,7 @@
 
 package org.jfzr.feature.zenith;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -13,9 +14,17 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
+import org.jfzr.feature.zenith.guides.StockBuildCatalog;
 
 public final class BuildcraftSynergyService {
   public static final int MAX_ACTIVE_ARCHETYPES = 1;
+  private static final Pattern SAFE_ID_PATTERN =
+      Pattern.compile("[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}");
+
+  public static boolean isValidNativeId(String id) {
+    return id != null && SAFE_ID_PATTERN.matcher(id).matches();
+  }
   public enum Dimension {
     EQUIPMENT(true),
     ENHANCE(true),
@@ -57,16 +66,46 @@ public final class BuildcraftSynergyService {
       int minRequiredItems,
       Set<String> requiredSkills,
       int minRequiredSkills,
-      StatDelta activationBonus) {
+      StatDelta activationBonus,
+      String requiredClassId) {
+    public ArchetypeRule(
+        String archetypeId,
+        String displayName,
+        Set<String> requiredItems,
+        int minRequiredItems,
+        Set<String> requiredSkills,
+        int minRequiredSkills,
+        StatDelta activationBonus) {
+      this(
+          archetypeId,
+          displayName,
+          requiredItems,
+          minRequiredItems,
+          requiredSkills,
+          minRequiredSkills,
+          activationBonus,
+          null);
+    }
+
     public ArchetypeRule {
       if (archetypeId == null || archetypeId.isBlank()) {
         throw new IllegalArgumentException("ArchetypeRule archetypeId must be non-blank");
       }
+      archetypeId = archetypeId.strip();
+      if (!isValidNativeId(archetypeId)) {
+        throw new IllegalArgumentException("ArchetypeRule archetypeId has invalid format: " + archetypeId);
+      }
+      if (requiredClassId != null) {
+        requiredClassId = requiredClassId.strip();
+        if (!isValidNativeId(requiredClassId)) {
+          throw new IllegalArgumentException("ArchetypeRule requiredClassId has invalid format");
+        }
+      }
       if (minRequiredItems < 0 || minRequiredSkills < 0) {
         throw new IllegalArgumentException("ArchetypeRule minRequiredItems and minRequiredSkills must be >= 0");
       }
-      requiredItems = normalizeIds(requiredItems);
-      requiredSkills = normalizeIds(requiredSkills);
+      requiredItems = normalizeAndValidateIds(requiredItems, "requiredItems");
+      requiredSkills = normalizeAndValidateIds(requiredSkills, "requiredSkills");
       if (minRequiredItems > requiredItems.size()) {
         throw new IllegalArgumentException("minRequiredItems exceeds deduplicated requiredItems size");
       }
@@ -128,6 +167,37 @@ public final class BuildcraftSynergyService {
     }
     Set<String> items = normalizeIds(equippedItemIds);
     Set<String> skills = normalizeIds(equippedSkillIds);
+    return evaluateNormalizedRules(items, skills, rules, null);
+  }
+
+  public List<ArchetypeActivation> evaluateArchetypesAuthoritative(
+      String role,
+      int characterLevel,
+      Set<String> equippedItemIds,
+      Set<String> equippedSkillIds,
+      List<ArchetypeRule> rules,
+      StockBuildCatalog catalog)
+      throws SQLException {
+    if (catalog == null) {
+      throw new IllegalArgumentException("StockBuildCatalog must not be null");
+    }
+    if (!isValidNativeId(role) || !catalog.isClassRegistered(role)) {
+      throw new IllegalArgumentException("unknown or ambiguous original class");
+    }
+    if (characterLevel < 1 || characterLevel > 150) {
+      throw new IllegalArgumentException("invalid character level");
+    }
+    if (rules == null || rules.isEmpty()) {
+      return List.of();
+    }
+    Set<String> authItems =
+        catalog.filterAuthoritativeItemsForClass(role, characterLevel, equippedItemIds);
+    Set<String> authSkills = catalog.filterAuthoritativeSkillsForClass(role, equippedSkillIds);
+    return evaluateNormalizedRules(authItems, authSkills, rules, role);
+  }
+
+  private static List<ArchetypeActivation> evaluateNormalizedRules(
+      Set<String> items, Set<String> skills, List<ArchetypeRule> rules, String enforcedRole) {
     List<ArchetypeActivation> out = new ArrayList<>(rules.size());
     for (ArchetypeRule rule : rules) {
       if (rule == null) {
@@ -137,8 +207,13 @@ public final class BuildcraftSynergyService {
       int reqSkills = rule.minRequiredSkills();
       int matchedItems = countOverlap(items, rule.requiredItems());
       int matchedSkills = countOverlap(skills, rule.requiredSkills());
+      boolean classMatched =
+          enforcedRole == null
+              || rule.requiredClassId() == null
+              || rule.requiredClassId().equals(enforcedRole);
       boolean hasCondition = reqItems > 0 || reqSkills > 0;
-      boolean activated = hasCondition && matchedItems >= reqItems && matchedSkills >= reqSkills;
+      boolean activated =
+          classMatched && hasCondition && matchedItems >= reqItems && matchedSkills >= reqSkills;
       StatDelta bonus = activated ? sanitizeDelta(rule.activationBonus()) : StatDelta.ZERO;
       out.add(new ArchetypeActivation(
           rule.archetypeId(), rule.displayName(), activated,
@@ -239,6 +314,16 @@ public final class BuildcraftSynergyService {
       }
     }
     return out.isEmpty() ? Set.of() : Collections.unmodifiableSet(out);
+  }
+
+  private static Set<String> normalizeAndValidateIds(Set<String> raw, String fieldName) {
+    Set<String> normalized = normalizeIds(raw);
+    for (String id : normalized) {
+      if (!isValidNativeId(id)) {
+        throw new IllegalArgumentException("ArchetypeRule " + fieldName + " contains invalid ID: " + id);
+      }
+    }
+    return normalized;
   }
 
   private static int countOverlap(Set<String> equipped, Set<String> required) {
