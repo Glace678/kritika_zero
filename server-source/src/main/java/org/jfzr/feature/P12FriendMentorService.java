@@ -127,6 +127,9 @@ public final class P12FriendMentorService {
   public static final int MAX_MENTOR_TITLE_LENGTH = 100;
   public static final int MAX_MENTOR_MESSAGE_LENGTH = 500;
   public static final int MAX_BOARD_CONTENT_LENGTH = 1000;
+  public static final long BOARD_POST_COOLDOWN_SECONDS = 60L;
+  public static final long BOARD_POST_WINDOW_SECONDS = 86_400L;
+  public static final int MAX_BOARD_POSTS_PER_ACCOUNT_24H = 20;
   // Named default durations (pending stock XML override; centralized here without altering graduation/cap constants)
   public static final long MENTOR_REGIST_EXPIRE_SECONDS = 7L * 24L * 3600L;
   public static final long MENTOR_APPLY_EXPIRE_SECONDS = 7L * 24L * 3600L;
@@ -361,11 +364,11 @@ public final class P12FriendMentorService {
       return true;
     }
     if (opcode == OP_MENTOR_BOARD_POST) {
-      handleMentorBoardPost(stateDao, oid, packet, overrides);
+      handleMentorBoardPost(stateDao, oid, actor.accountId(), packet, overrides);
       return true;
     }
     if (opcode == OP_MENTOR_BOARD_REPLY) {
-      handleMentorBoardReply(stateDao, oid, packet, overrides);
+      handleMentorBoardReply(stateDao, oid, actor.accountId(), packet, overrides);
       return true;
     }
     return handleMentorList(stateDao, oid, opcode, body, overrides);
@@ -619,44 +622,55 @@ public final class P12FriendMentorService {
   }
 
   private static void handleMentorBoardPost(
-      P12WaveStateDao stateDao, long oid, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      long oid,
+      long accountId,
+      Packet packet,
+      Map<String, Object> overrides) {
     SocialBody body = new SocialBody(packet);
     String title =
         validateText(body.text(), MAX_MENTOR_TITLE_LENGTH, true, "invalid_mentor_board_title");
     String content =
         validateText(body.text(), MAX_BOARD_CONTENT_LENGTH, true, "invalid_mentor_board_content");
     body.done();
-    postBoard(stateDao, oid, 0L, title, content);
+    postBoardForAccount(stateDao, oid, accountId, 0L, title, content);
     overrides.put("BlockReason", "");
     overrides.put("BlockExpiration", 0L);
   }
 
   private static void handleMentorBoardReply(
-      P12WaveStateDao stateDao, long oid, Packet packet, Map<String, Object> overrides) {
+      P12WaveStateDao stateDao,
+      long oid,
+      long accountId,
+      Packet packet,
+      Map<String, Object> overrides) {
     SocialBody body = new SocialBody(packet);
     long parentId = body.oid();
     String content =
         validateText(body.text(), MAX_BOARD_CONTENT_LENGTH, true, "invalid_mentor_board_content");
     body.done();
-    postBoard(stateDao, oid, parentId, "", content);
+    postBoardForAccount(stateDao, oid, accountId, parentId, "", content);
   }
 
   private static boolean handleMentorList(
       P12WaveStateDao stateDao, long oid, int opcode, byte[] body, Map<String, Object> overrides) {
     int page = body.length >= 2 ? Math.max(1, (body[0] & 0xFF) | ((body[1] & 0xFF) << 8)) : 1;
-    int pageSize =
-        body.length >= 4 ? Math.max(1, Math.min(50, (body[2] & 0xFF) | ((body[3] & 0xFF) << 8))) : 10;
+    int requestedSize =
+        body.length >= 4 ? ((body[2] & 0xFF) | ((body[3] & 0xFF) << 8)) : 10;
     if (opcode == OP_MENTOR_REGIST_LIST) {
+      int pageSize = Math.max(1, Math.min(MentorReadModel.MAX_ENROLLMENT_PAGE_SIZE, requestedSize));
       var res = MentorReadModel.listRegistrationsPage(stateDao, page, pageSize);
       fillListOverrides(overrides, res, "RegistLists", MentorReadModel.encodeRegistList(res.items()));
       return true;
     }
     if (opcode == OP_MENTOR_APPLY_LIST) {
+      int pageSize = Math.max(1, Math.min(MentorReadModel.MAX_ENROLLMENT_PAGE_SIZE, requestedSize));
       var res = MentorReadModel.listAppliesPage(stateDao, oid, page, pageSize);
       fillListOverrides(overrides, res, "ApplyInfos", MentorReadModel.encodeApplyList(res.items()));
       return true;
     }
     if (opcode == OP_MENTOR_BOARD_LIST) {
+      int pageSize = Math.max(1, Math.min(MentorReadModel.MAX_BOARD_PAGE_SIZE, requestedSize));
       var res = MentorReadModel.listBoardPage(stateDao, page, pageSize);
       fillListOverrides(overrides, res, "BoardList", MentorReadModel.encodeBoardList(res.items()));
       return true;
@@ -1297,6 +1311,28 @@ public final class P12FriendMentorService {
 
   public static long postBoard(
       P12WaveStateDao stateDao, long authorId, long parentId, String title, String content) {
+    return insertBoardPost(stateDao, authorId, 0L, parentId, title, content, false);
+  }
+
+  static long postBoardForAccount(
+      P12WaveStateDao stateDao,
+      long authorId,
+      long accountId,
+      long parentId,
+      String title,
+      String content) {
+    SocialBody.require(accountId > 0L, "invalid_mentor_board_account");
+    return insertBoardPost(stateDao, authorId, accountId, parentId, title, content, true);
+  }
+
+  private static long insertBoardPost(
+      P12WaveStateDao stateDao,
+      long authorId,
+      long accountId,
+      long parentId,
+      String title,
+      String content,
+      boolean enforceRateLimit) {
     if (parentId < 0) {
       throw new BusinessRejectionException("invalid_mentor_board_parent");
     }
@@ -1304,6 +1340,10 @@ public final class P12FriendMentorService {
         true,
         conn -> {
           ensureMentorSchema(conn);
+          long now = nowEpochSecond();
+          if (enforceRateLimit) {
+            requireBoardPostRateLimit(conn, accountId, now);
+          }
           if (parentId > 0) {
             long parentExists =
                 scalar(
@@ -1319,9 +1359,35 @@ public final class P12FriendMentorService {
               parentId,
               title == null ? "" : title,
               content == null ? "" : content,
-              nowEpochSecond());
+              now);
           return scalar(conn, "SELECT last_insert_rowid()");
         });
+  }
+
+  private static void requireBoardPostRateLimit(Connection conn, long accountId, long now)
+      throws SQLException {
+    long recentInCooldown =
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_board b "
+                + "JOIN game_character ch ON ch.id=b.author_id "
+                + "WHERE ch.account_id=? AND b.created_at>?",
+            accountId,
+            now - BOARD_POST_COOLDOWN_SECONDS);
+    if (recentInCooldown > 0L) {
+      throw new BusinessRejectionException("mentor_board_post_cooldown_active");
+    }
+    long recentIn24h =
+        scalar(
+            conn,
+            "SELECT COUNT(*) FROM p12_mentor_board b "
+                + "JOIN game_character ch ON ch.id=b.author_id "
+                + "WHERE ch.account_id=? AND b.created_at>?",
+            accountId,
+            now - BOARD_POST_WINDOW_SECONDS);
+    if (recentIn24h >= MAX_BOARD_POSTS_PER_ACCOUNT_24H) {
+      throw new BusinessRejectionException("mentor_board_daily_quota_reached");
+    }
   }
 
   public static PageResult<Long> listIds(
