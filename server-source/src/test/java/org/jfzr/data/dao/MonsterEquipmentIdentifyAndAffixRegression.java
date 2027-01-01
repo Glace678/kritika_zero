@@ -406,6 +406,12 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       double crit = stats.get("Critical");
       check(crit >= 5.0 * AFFIX_CRIT_FACTOR - 1e-6 && crit <= 25.0 * AFFIX_CRIT_FACTOR + 1e-6,
           "solo boss pity Critical affix out of SDB range: " + crit);
+      check(MonsterLootDao.Item.DEFAULT_STATUS_SOURCE.equals(drop.item().statusSource("AttackPower")),
+          "solo boss pity base AttackPower must have source='monster-loot', got "
+              + drop.item().statusSource("AttackPower"));
+      check(MonsterLootEquipment.IDENTIFY_STATUS_SOURCE.equals(drop.item().statusSource("Critical")),
+          "solo boss pity random affix Critical must have source='p3:SDB-identify', got "
+              + drop.item().statusSource("Critical"));
       System.out.println("  [OK] Case B: solo boss pity identified drop preserves AttackPower and rolls SDB Critical=" + crit);
     }
   }
@@ -425,6 +431,9 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
           "solo boss pity without SDB pool must keep base AttackPower only, got " + stats);
       check(Math.abs(stats.get("AttackPower") - expectedAtk) < 1e-6,
           "expected base AttackPower=" + expectedAtk + ", got " + stats);
+      check(MonsterLootDao.Item.DEFAULT_STATUS_SOURCE.equals(drop.item().statusSource("AttackPower")),
+          "solo boss pity without pool AttackPower must have source='monster-loot', got "
+              + drop.item().statusSource("AttackPower"));
       System.out.println("  [OK] Case C: solo boss pity identified drop without SDB pool keeps base AttackPower only");
     }
   }
@@ -933,7 +942,8 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       var serviceLock = new RepairAndOptionService(db, resDir);
       var pending = serviceLock.reidentifyWithModifiers(
           11L, 0, lockSlot, "Cat_Good_01",
-          new RepairAndOptionService.ReidentifyModifiers("", "", Map.of(0, "Lock_Stone_01")),
+          new RepairAndOptionService.ReidentifyModifiers(
+              "Prot_Keep_01", "", Map.of(0, "Lock_Stone_01")),
           2001L);
       check(pending.lockedIndices().equals(List.of(0)),
           "Case C: expected lockedIndices=[0], got " + pending.lockedIndices());
@@ -1059,7 +1069,8 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
             + "(1,'" + ITEM_ID + "','Item/Equipment_Random.xml','" + PART + "'," + ITEM_LEVEL
             + ",'true',NULL,NULL,'','','','','','','','','',1,0,'" + GRADE + "','EQUIPMENT_TAB',100),"
             + "(2,'Cat_Good_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0),"
-            + "(3,'Lock_Stone_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0)",
+            + "(3,'Lock_Stone_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0),"
+            + "(4,'Prot_Keep_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_PROTECT','TargetItemType','ALL','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0)",
         "CREATE TABLE item_detail(equip_id INTEGER PRIMARY KEY,item_def_id TEXT,item_level INTEGER,"
             + "grade TEXT,attack_power REAL,src_file TEXT)",
         "INSERT INTO item_detail VALUES(1,'" + ITEM_ID + "'," + ITEM_LEVEL + ",'" + GRADE
@@ -1089,7 +1100,8 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level) VALUES"
             + "(100,11,1,0,9001,0,'Cat_Good_01',2,'RARE',0,10,0,1,'',0),"
-            + "(101,11,2,1,9002,0,'Lock_Stone_01',3,'RARE',0,10,0,1,'',0)",
+            + "(101,11,2,1,9002,0,'Lock_Stone_01',3,'RARE',0,10,0,1,'',0),"
+            + "(102,11,3,2,9003,0,'Prot_Keep_01',4,'RARE',0,10,0,1,'',0)",
         "CREATE TABLE character_equipment(character_id INTEGER,slot TEXT,equip_id INTEGER,instance_id INTEGER)",
         "CREATE TABLE equipment_instance_status(instance_id INTEGER,kind TEXT,status_key TEXT,"
             + "value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))",
