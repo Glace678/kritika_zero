@@ -86,8 +86,8 @@ final class EnchantSdbResolver {
     if (fromTable != null) {
       return fromTable;
     }
-    if (explicitEnchantId != null && resourceRoot != null) {
-      EnchantSpec fromXml = loadXmlCatalog(resourceRoot).get(explicitEnchantId);
+    if (lookupId != null && !lookupId.isBlank() && resourceRoot != null) {
+      EnchantSpec fromXml = loadXmlCatalog(resourceRoot).get(lookupId);
       if (fromXml != null) {
         return fromXml;
       }

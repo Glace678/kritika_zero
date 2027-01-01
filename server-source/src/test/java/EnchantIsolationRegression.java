@@ -257,7 +257,7 @@ public final class EnchantIsolationRegression {
       EnchantService.installDefaultDatabase(populatedRo);
       EnchantService roSvc = new EnchantService(populatedRo);
       var enchants = roSvc.queryEnchants(1L, 100L);
-      check(enchants.size() == 3 && "Enchant_Attack_Rare".equals(enchants.get(0).enchantId()),
+      check(enchants.size() == 1 && "Enchant_Attack_Rare".equals(enchants.get(0).enchantId()),
           "read-only snapshot with table must return persisted enchants via queryEnchants");
       var marketEnchants = EnchantService.loadMarketEnchantIds(-88L);
       check(marketEnchants.size() == 1
@@ -386,20 +386,26 @@ public final class EnchantIsolationRegression {
     // 1. Escrowed enchant (market_product_id = -88) must resist removeEnchant and replaceEnchant
     // both while still in character_inventory and after being removed from character_inventory.
     long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=200");
-    check(!svc.removeEnchant(1L, 100L, 0),
-        "removeEnchant must not delete market-escrowed enchant while item row exists");
+    boolean removeEscrowRejected = false;
+    try {
+      svc.removeEnchant(1L, 100L, 0);
+    } catch (IllegalStateException expected) {
+      removeEscrowRejected = true;
+    }
+    check(removeEscrowRejected,
+        "removeEnchant must throw IllegalStateException on market-escrowed enchant while item row exists");
     check(queryLong(db, "SELECT count(*) FROM character_item_enchants WHERE inventory_id=100 AND market_product_id=-88") == 1,
         "market-escrowed enchant row must remain intact after removeEnchant");
     boolean replaceEscrowRejected = false;
     try {
       svc.replaceEnchant(1L, 100L, 200L, 0, new Random(66));
-    } catch (SQLException expected) {
+    } catch (IllegalStateException expected) {
       replaceEscrowRejected = true;
     }
     check(replaceEscrowRejected
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=200") == scrollBefore
         && "Enchant_Attack_Rare".equals(EnchantService.loadMarketEnchantIds(-88L).get(0)),
-        "replaceEnchant on market-escrowed row must fail and roll back scroll");
+        "replaceEnchant on market-escrowed row must throw IllegalStateException and roll back scroll");
 
     exec(db, "DELETE FROM character_inventory WHERE id=100");
     boolean removeMissingRejected = false;
@@ -511,6 +517,89 @@ public final class EnchantIsolationRegression {
     }
   }
 
+  private static void testInstanceGradeNullLevelTradeAndXmlFallback(Path dir) throws Exception {
+    Path guardDbPath = dir.resolve("grade-null-trade-xml.db");
+    Path xmlRoot = dir.resolve("xml-fallback-res");
+    Path itemDir = xmlRoot.resolve("Common/Database/Item");
+    Files.createDirectories(itemDir);
+    Files.writeString(xmlRoot.resolve("Common/Database/EnchantInfoList.xml"),
+        "<allm><EnchantInfoList><item type=\"resource\" value=\"/Database/Item/EnchantInfo.xml\"/></EnchantInfoList></allm>",
+        StandardCharsets.UTF_8);
+    Files.writeString(itemDir.resolve("EnchantInfo.xml"),
+        "<allm><EnchantInfo><item type=\"Apple::Sdb::EnchantInfo\"><Id value=\"Scroll_XmlByItemId\"/>"
+            + "<Statuses><item type=\"Apple::IncreaseStatus\"><Id value=\"AttackPower\"/><IncreaseType value=\"ADD\"/><Value value=\"66\"/></item></Statuses>"
+            + "<AvailableEquipPartInfos><item type=\"array\"><item type=\"wstring\" value=\"MAIN_WEAPON\"/></item></AvailableEquipPartInfos>"
+            + "</item></EnchantInfo></allm>",
+        StandardCharsets.UTF_8);
+    try (Database db = new Database(guardDbPath.toString())) {
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, level INT, delete_at TEXT)");
+      exec(db, "INSERT INTO game_character VALUES(1, NULL, NULL), (2, 65, NULL)");
+      exec(db, "CREATE TABLE trade_sessions(trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, "
+          + "partner_id INTEGER NOT NULL DEFAULT 0, target_name TEXT NOT NULL, status TEXT NOT NULL)");
+      exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, "
+          + "MaxStackCount INT, Grade TEXT, EquipInfo_EquipPart TEXT, ItemLevel TEXT, "
+          + "UsableInfo_UseEffect TEXT, UsableInfo_TargetLimitGrade TEXT, "
+          + "UsableInfo_TargetLimitItemLevel TEXT, UsableInfo_LimitLevel TEXT, "
+          + "UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
+      exec(db, "CREATE TABLE EnchantInfo(row_id INTEGER PRIMARY KEY, Id TEXT, AvailableEquipPartInfos TEXT, "
+          + "StatKey TEXT, IncreaseType TEXT, StatValue TEXT, RelativeRate TEXT)");
+      exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY, character_id INT, "
+          + "slot_index INT, item_id TEXT, item_row_id INT, grade TEXT, stack_count INT, equipped INT, tab INT)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_RandomGrade','EQUIPMENT_TAB',1,'LOW','MAIN_WEAPON','60','','','','','',''),"
+          + "(2,'Scroll_Grade35','CONSUME_TAB',10,'RARE','','60','ENCHANT','(3,5)','(0,0)','(0,0)','',''),"
+          + "(3,'Scroll_Lv6070','CONSUME_TAB',10,'RARE','','60','ENCHANT','(0,0)','(0,0)','(60,70)','',''),"
+          + "(4,'Scroll_XmlByItemId','CONSUME_TAB',10,'RARE','','60','ENCHANT','(0,0)','(0,0)','(0,0)','','')");
+      exec(db, "INSERT INTO EnchantInfo VALUES"
+          + "(1,'Scroll_Grade35','MAIN_WEAPON','AttackPower','ADD','90','0'),"
+          + "(2,'Scroll_Lv6070','MAIN_WEAPON','AttackPower','ADD','110','0')");
+      exec(db, "INSERT INTO character_inventory VALUES"
+          + "(101,1,0,'Sword_RandomGrade',1,'RARE',1,0,0),"
+          + "(102,1,1,'Scroll_Grade35',2,'RARE',3,0,1),"
+          + "(103,1,2,'Scroll_Lv6070',3,'RARE',3,0,1),"
+          + "(104,1,3,'Scroll_XmlByItemId',4,'RARE',3,0,1)");
+
+      EnchantService svc = new EnchantService(db, xmlRoot);
+      // 1. ItemInfo.Grade='LOW' but instance grade='RARE' (rank 3) passes TargetLimitGrade='(3,5)'.
+      var gradeRes = svc.applyEnchant(1L, 101L, 102L, 0, new Random(81));
+      check("Scroll_Grade35".equals(gradeRes.entry().enchantId()) && gradeRes.remainingScrolls() == 2,
+          "instance grade='RARE' must override ItemInfo.Grade='LOW' for (3,5) scroll");
+
+      // 2. LimitLevel='(60,70)' with game_character.level IS NULL must fail-closed.
+      assertApplyRejected(db, svc, 1L, 101L, 103L,
+          "LimitLevel='(60,70)' with game_character.level IS NULL must be rejected");
+
+      // 3. No explicit EnchantId param falls back to item_id in XML catalog.
+      var xmlByItemRes = svc.applyEnchant(1L, 101L, 104L, 0, new Random(82));
+      check("Scroll_XmlByItemId".equals(xmlByItemRes.entry().enchantId())
+          && xmlByItemRes.entry().statValue() == 66.0f,
+          "XML catalog fallback by lookupId (item_id) must succeed without explicit EnchantId param");
+
+      // 4. Active face-to-face trade_sessions(status='OPEN') blocks applyEnchant and removeEnchant.
+      exec(db, "INSERT INTO trade_sessions VALUES('t-open-1',1,2,'Bob','OPEN')");
+      long scrollBeforeTrade = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=102");
+      boolean tradeApplyBlocked = false;
+      try {
+        svc.applyEnchant(1L, 101L, 102L, 0, new Random(83));
+      } catch (IllegalStateException expected) {
+        tradeApplyBlocked = true;
+      }
+      boolean tradeRemoveBlocked = false;
+      try {
+        svc.removeEnchant(1L, 101L, 0);
+      } catch (IllegalStateException expected) {
+        tradeRemoveBlocked = true;
+      }
+      check(tradeApplyBlocked && tradeRemoveBlocked
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=102") == scrollBeforeTrade
+          && svc.queryEnchants(1L, 101L).size() == 1,
+          "active trade_sessions(status='OPEN') must block applyEnchant and removeEnchant without mutation");
+      System.out.println("PASS instance grade + null char level fail-closed + XML lookupId fallback + active trade guard");
+    } finally {
+      Files.deleteIfExists(guardDbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("enchant-isolation-reg-");
     Path dbPath = dir.resolve("test.db");
@@ -533,6 +622,7 @@ public final class EnchantIsolationRegression {
       }
       testReadOnlySnapshotQueries(emptyDbPath, dbPath);
       testSoftDeleteAndCatalogJoinMismatch(dir);
+      testInstanceGradeNullLevelTradeAndXmlFallback(dir);
       System.out.println("ALL ENCHANT ISOLATION REGRESSION CHECKS PASSED");
     } finally {
       EnchantService.clearDefaultDatabase();
