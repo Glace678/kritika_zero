@@ -71,9 +71,21 @@ public final class PlayerEquipInfoBuilder {
         : body;
   }
 
+  public static java.util.List<org.jfzr.feature.AvatarDyes.Change> dyes(Packet packet) {
+    if (packet == null || packet.opcode() != 0xB566) {
+      throw new IllegalArgumentException("Wrong dye avatar opcode");
+    }
+
+    return decodeDyes(NativeRequestEnvelope.payload(packet, 16, 2048));
+  }
+
   public static java.util.List<org.jfzr.feature.AvatarDyes.Change> dyes(byte[] body) {
+    return decodeDyes(payload(body));
+  }
+
+  private static java.util.List<org.jfzr.feature.AvatarDyes.Change> decodeDyes(byte[] body) {
     var out = new java.util.ArrayList<org.jfzr.feature.AvatarDyes.Change>();
-    var wire = new NativeWireCodec.Wire(payload(body), null);
+    var wire = new NativeWireCodec.Wire(body, null);
     // Both inner and outer native writers use the same MD5 type-name pointer initialized at
     // 0x023daaf0.
     wire.objects(

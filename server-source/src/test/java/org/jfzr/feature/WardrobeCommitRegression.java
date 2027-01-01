@@ -9,11 +9,13 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.EquipmentActionCodec;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
@@ -284,7 +286,7 @@ public final class WardrobeCommitRegression {
     String operation = update ? "UPDATE OF color" : "INSERT";
     sql(db, "CREATE TRIGGER ignore_color BEFORE " + operation + " ON p3_dye WHEN NEW.channel=2 "
         + "BEGIN SELECT RAISE(IGNORE); END");
-    var action = new Packet(0xB566, dyeBody(colors.get(0), colors.get(1)));
+    var action = wrapRealCrc16(0xB566, (byte) 1, dyeBody(colors.get(0), colors.get(1)));
     var rejected = submit(context, session, channel, action);
     long points = scalar(db, "SELECT points FROM account_dye_point WHERE account_id=1");
     var actual = AvatarDyes.palette(db, 5841);
@@ -304,7 +306,7 @@ public final class WardrobeCommitRegression {
     }
     if (hasExpireTime) {
       sql(db, "UPDATE character_inventory SET expire_time='2020-01-01 00:00:00' WHERE id=5841");
-      var expiredAction = new Packet(0xB566, dyeBody(colors.get(2), colors.get(1)));
+      var expiredAction = wrapRealCrc16(0xB566, (byte) 2, dyeBody(colors.get(2), colors.get(1)));
       require(submit(context, session, channel, expiredAction).equals(List.of(1)),
           "expired worn item must return 0xE237 Result=1");
       require(AvatarDyes.palette(db, 5841).equals(Map.of(1, colors.get(0), 2, colors.get(1)))
@@ -319,6 +321,37 @@ public final class WardrobeCommitRegression {
         .fieldTag("item_0").fieldTag("7ce804c3ad055c82c36ff80e34bab0c5").u32(1).u32(1)
         .fieldTag("DyeChannelInfos").u16(52878).u32(2).u32(1).u32(first).u32(2).u32(second)
         .toByteArray();
+  }
+
+  private static Packet wrapRealCrc16(int opcode, byte seq, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = seq;
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    int[] header = {
+      total & 0xFF, (total >>> 8) & 0xFF,
+      stream & 0xFF, (stream >>> 8) & 0xFF,
+      opcode & 0xFF, (opcode >>> 8) & 0xFF
+    };
+    for (int b : header) {
+      crc = crcStep(crc, b);
+    }
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crcStep(crc, body[i] & 0xFF);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static int crcStep(int crc, int input) {
+    int value = ((crc >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      int poly = (value & 0x8000) != 0 ? 0x8005 : 0;
+      value = ((value << 1) ^ poly) & 0xFFFF;
+    }
+    return ((crc << 8) & 0xFFFF) ^ value;
   }
 
   private static List<Integer> submit(GameContext context, Session session, EmbeddedChannel channel,
