@@ -25,6 +25,7 @@ import java.util.Map;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l005.L005ExpeditionQueryHandler;
 import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12FriendMentorService;
 import org.jfzr.feature.P12SocialService;
@@ -36,6 +37,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.ClientUplinkTable;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -1015,10 +1017,15 @@ public final class StageRankingHardeningRegression {
         .equals(new RankingPersistenceService.TopRankerPair("", "")), "null db returns empty pair");
     check(ClientUplinkTable.disposition(41269) == 1
         && ClientUplinkTable.disposition(19385) == 1
-        && ClientUplinkTable.disposition(50006) == 1, "ClientUplinkTable marks 0xA135/0x4BB9/0xC356 as REPLY");
+        && ClientUplinkTable.disposition(50006) == 1
+        && ClientUplinkTable.disposition(12058) == 1
+        && ClientUplinkTable.disposition(55371) == 1,
+        "ClientUplinkTable marks 0xA135/0x4BB9/0xC356/0x2F1A/0xD84B as REPLY");
     check(!ClientUplinkTable.note(19385).toLowerCase().contains("pending")
-        && !ClientUplinkTable.note(50006).toLowerCase().contains("pending"),
-        "ClientUplinkTable removes stale pending notes for 0x4BB9/0xC356");
+        && !ClientUplinkTable.note(50006).toLowerCase().contains("pending")
+        && !ClientUplinkTable.note(12058).toLowerCase().contains("empty pair")
+        && !ClientUplinkTable.note(55371).toLowerCase().contains("blocked"),
+        "ClientUplinkTable removes stale placeholder notes for 0x4BB9/0xC356/0x2F1A/0xD84B");
 
     Path p4DbPath = dir.resolve("p4_weekly_dps.db");
     Path resDir = Files.isDirectory(Path.of("resource-minimal"))
@@ -1107,6 +1114,9 @@ public final class StageRankingHardeningRegression {
             List<Packet> wbReward = invokeHandler(handler, session, checkedEnvelope(0x4BB9, new byte[] {0}));
             check(wbReward.size() == 1 && wbReward.getFirst().opcode() == 0x9ED3,
                 "0x4BB9 still handled by P4ReadOnlyQueries -> WorldBossQueries");
+
+            // 6. 0x2F1A and 0xD84B end-to-end through GameHandler -> P4ReadOnlyQueries -> SQLite
+            verifyP4TournamentAndExpeditionE2E(p4Db, handler, session);
           } finally {
             channel.finishAndReleaseAll();
           }
@@ -1189,6 +1199,127 @@ public final class StageRankingHardeningRegression {
     String second = new String(secondRaw, 0, Math.max(0, secondRaw.length - 2), StandardCharsets.UTF_16LE);
     check(reader.remaining() == 0, "no trailing bytes in 0xCD04 TopRankersName");
     return new String[] {first, second};
+  }
+
+  private static String[] decodePrevFinalPlayerPair(byte[] body) {
+    PacketReader reader = new PacketReader(body);
+    int fieldTag = reader.u16();
+    int pairTag = reader.u16();
+    check(fieldTag == 32084 && pairTag == 45978, "PrevFinalPlayerIds pair tags intact");
+    int firstUnits = reader.u16();
+    byte[] firstRaw = reader.bytes(firstUnits * 2);
+    String first = new String(firstRaw, 0, Math.max(0, firstRaw.length - 2), StandardCharsets.UTF_16LE);
+    int secondUnits = reader.u16();
+    byte[] secondRaw = reader.bytes(secondUnits * 2);
+    String second = new String(secondRaw, 0, Math.max(0, secondRaw.length - 2), StandardCharsets.UTF_16LE);
+    check(reader.remaining() == 0, "no trailing bytes in 0x8515 PrevFinalPlayerIds");
+    return new String[] {first, second};
+  }
+
+  private static void verifyP4TournamentAndExpeditionE2E(
+      Database p4Db, GameHandler handler, Session session) throws Exception {
+    Packet reqFinalIds = checkedEnvelope(0x2F1A, new byte[0]);
+    Packet reqTopRank = checkedEnvelope(0xD84B, new byte[0]);
+
+    // Empty DB: 0x2F1A returns 12-byte empty pair without creating pvp_tournament_match
+    List<Packet> emptyFinalOut = invokeHandler(handler, session, reqFinalIds);
+    check(emptyFinalOut.size() == 1 && emptyFinalOut.getFirst().opcode() == 0x8515,
+        "0x2F1A empty db replied 0x8515");
+    check(emptyFinalOut.getFirst().body().length == 12, "0x2F1A empty db wire length == 12");
+    String[] emptyFinalPair = decodePrevFinalPlayerPair(emptyFinalOut.getFirst().body());
+    check("".equals(emptyFinalPair[0]) && "".equals(emptyFinalPair[1]),
+        "0x2F1A empty db returns ('','')");
+
+    // Empty DB: 0xD84B returns empty 0xC6F4 compatible with both NativeStructuredCodec and L005 codec
+    List<Packet> emptyExpOut = invokeHandler(handler, session, reqTopRank);
+    check(emptyExpOut.size() == 1 && emptyExpOut.getFirst().opcode() == 0xC6F4,
+        "0xD84B empty db replied 0xC6F4");
+    var emptyNative = NativeStructuredCodec.decode(0xC6F4, emptyExpOut.getFirst().body());
+    check(Long.valueOf(0L).equals(emptyNative.values().get("Result"))
+        && Long.valueOf(0L).equals(emptyNative.values().get("LastUpdatedTime")),
+        "0xD84B empty db decodes cleanly via NativeStructuredCodec");
+    var emptyExpBoard = L005ExpeditionQueryHandler.decodeTopRankList(emptyExpOut.getFirst().body());
+    check(emptyExpBoard.result() == 0L && emptyExpBoard.topRankList().isEmpty()
+        && emptyExpBoard.lastUpdatedTimeMicros() == 0L,
+        "0xD84B empty db decodes to empty TopRankSnapshot");
+
+    try (Connection conn = p4Db.open()) {
+      check(!PvpMatchService.hasTable(conn, "pvp_tournament_match"),
+          "0x2F1A empty query must remain strictly read-only");
+      check(!PvpMatchService.hasTable(conn, "guild_expedition_run")
+          && !PvpMatchService.hasTable(conn, "guild_expedition_contrib"),
+          "0xD84B empty query must remain strictly read-only");
+    }
+
+    // Seed real tournament finalist and guild expedition tables
+    try (Connection conn = p4Db.open(); Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE pvp_tournament_match ("
+          + "match_id INTEGER PRIMARY KEY AUTOINCREMENT, season_id INTEGER NOT NULL, "
+          + "round_number INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+          + "red_character_id INTEGER NOT NULL, red_player_name TEXT NOT NULL DEFAULT '', "
+          + "blue_character_id INTEGER NOT NULL, blue_player_name TEXT NOT NULL DEFAULT '', "
+          + "winner_character_id INTEGER NOT NULL DEFAULT 0, winner_player_name TEXT NOT NULL DEFAULT '', "
+          + "red_wins INTEGER NOT NULL DEFAULT 0, blue_wins INTEGER NOT NULL DEFAULT 0, "
+          + "room_serial INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'SCHEDULED', "
+          + "started_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+      st.execute("INSERT INTO pvp_tournament_match("
+          + "season_id,round_number,slot_index,red_character_id,red_player_name,"
+          + "blue_character_id,blue_player_name,state,updated_at) VALUES"
+          + "(1, 2, 0, 11, 'S1FinalRed', 12, 'S1FinalBlue', 'SETTLED', 100),"
+          + "(2, 2, 0, 21, 'S2FinalRed', 22, 'S2FinalBlue', 'SETTLED', 200)");
+      st.execute("CREATE TABLE guild_expedition_run ("
+          + "run_id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER NOT NULL, "
+          + "guild_name TEXT NOT NULL, stage_hash INTEGER NOT NULL, "
+          + "boss_max_hp INTEGER NOT NULL, boss_remaining_hp INTEGER NOT NULL, "
+          + "state TEXT NOT NULL, clear_time_sec INTEGER NOT NULL DEFAULT 0, "
+          + "diamond_pool INTEGER NOT NULL DEFAULT 0, settled INTEGER NOT NULL DEFAULT 0, "
+          + "started_at INTEGER NOT NULL, completed_at INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE guild_expedition_contrib ("
+          + "run_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+          + "player_name TEXT NOT NULL, damage_dealt INTEGER NOT NULL DEFAULT 0, "
+          + "clear_points INTEGER NOT NULL DEFAULT 0, diamonds_awarded INTEGER NOT NULL DEFAULT 0, "
+          + "updated_at INTEGER NOT NULL, PRIMARY KEY (run_id, character_id))");
+      st.execute("INSERT INTO guild_expedition_run VALUES"
+          + "(1, 40, 'GuildApex', 100, 1000, 0, 'CLEARED', 200, 0, 1, 1000, 6000),"
+          + "(2, 20, 'GuildBravo', 100, 1000, 0, 'CLEARED', 90, 0, 1, 1000, 4000)");
+      st.execute("INSERT INTO guild_expedition_contrib VALUES"
+          + "(1, 401, 'ApexA', 200, 600, 0, 6000),"
+          + "(1, 402, 'ApexB', 150, 300, 0, 6000),"
+          + "(2, 201, 'BravoA', 100, 500, 0, 4000)");
+    }
+
+    // Populated DB: 0x2F1A returns real finalist names
+    List<Packet> liveFinalOut = invokeHandler(handler, session, reqFinalIds);
+    check(liveFinalOut.size() == 1 && liveFinalOut.getFirst().opcode() == 0x8515,
+        "0x2F1A real db replied 0x8515");
+    String[] liveFinalPair = decodePrevFinalPlayerPair(liveFinalOut.getFirst().body());
+    check("S2FinalRed".equals(liveFinalPair[0]) && "S2FinalBlue".equals(liveFinalPair[1]),
+        "0x2F1A returns real SQLite finalists: " + Arrays.toString(liveFinalPair));
+
+    // Populated DB: 0xD84B returns real ranked guilds
+    List<Packet> liveExpOut = invokeHandler(handler, session, reqTopRank);
+    check(liveExpOut.size() == 1 && liveExpOut.getFirst().opcode() == 0xC6F4,
+        "0xD84B real db replied 0xC6F4");
+    var liveExpBoard = L005ExpeditionQueryHandler.decodeTopRankList(liveExpOut.getFirst().body());
+    check(liveExpBoard.result() == 0L && liveExpBoard.topRankList().size() == 2
+        && liveExpBoard.lastUpdatedTimeMicros() > 0L,
+        "0xD84B real db returns 2 ranked guilds with timestamp");
+    var first = liveExpBoard.topRankList().get(0);
+    var second = liveExpBoard.topRankList().get(1);
+    check(first.rankNumber() == 1L && first.oidGuild() == 40L
+        && "GuildApex".equals(first.guildId()) && first.joinMemberCount() == 2L
+        && first.clearPoint() == 900L && first.clearTimeSec() == 200L,
+        "0xD84B rank #1 matches GuildApex");
+    check(second.rankNumber() == 2L && second.oidGuild() == 20L
+        && "GuildBravo".equals(second.guildId()) && second.joinMemberCount() == 1L
+        && second.clearPoint() == 500L && second.clearTimeSec() == 90L,
+        "0xD84B rank #2 matches GuildBravo");
+
+    // Malformed non-empty payloads rejected cleanly
+    check(invokeHandler(handler, session, checkedEnvelope(0x2F1A, new byte[] {1})).isEmpty(),
+        "0x2F1A rejects unexpected payload bytes");
+    check(invokeHandler(handler, session, checkedEnvelope(0xD84B, new byte[] {1})).isEmpty(),
+        "0xD84B rejects unexpected payload bytes");
   }
 
   private static void verifyExpeditionAndTournamentReadOnlyQueries(Path dir) throws Exception {

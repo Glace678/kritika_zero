@@ -88,7 +88,7 @@ public final class ClientUplinkTable {
         12058,
         1,
         "ToServer::PvpSystem::GetPvpTournamentFinalPlayerIds",
-        "Empty pair until tournament finalist table is implemented");
+        "PvP tournament finalist pair queried from pvp_tournament_match via P4ReadOnlyQueries");
     put(
         30880,
         1,
@@ -102,7 +102,7 @@ public final class ClientUplinkTable {
         55371,
         1,
         "ToServer::GuildExpeditionSystem::RequestGuildExpeditionTopRankList",
-        "Verified empty offline ranking (blocked: native writer 01824600 not exported)");
+        "Guild expedition top rank list queried from guild_expedition_run via P4ReadOnlyQueries");
     put(
         65242,
         1,
