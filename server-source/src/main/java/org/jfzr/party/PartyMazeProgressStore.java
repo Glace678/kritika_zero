@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageReferences;
 import org.slf4j.Logger;
@@ -27,6 +28,10 @@ public final class PartyMazeProgressStore {
           + "updated_at INTEGER NOT NULL)";
   private static final String SELECT_STEP_SQL =
       "SELECT max_unlocked_step FROM party_maze_progress WHERE character_id = ?";
+  private static final String SELECT_LEGACY_STEP_SQL =
+      "SELECT state_key, level_value FROM p12_progression_state WHERE character_id = ? "
+          + "AND state_key IN ('parallel_maze_unlocked_step', 'parallel_maze_max_step', "
+          + "'parallel_maze_max_clear_step')";
   private static final String UPSERT_STEP_SQL =
       "INSERT INTO party_maze_progress(character_id, max_unlocked_step, updated_at) "
           + "VALUES (?, ?, ?) "
@@ -99,8 +104,19 @@ public final class PartyMazeProgressStore {
     if (!database.isReadOnlySnapshot()) {
       ensureSchema();
     }
-    try (Connection conn = database.open();
-        PreparedStatement ps = conn.prepareStatement(SELECT_STEP_SQL)) {
+    int newTableStep = baseline;
+    try (Connection conn = database.open()) {
+      newTableStep = readCurrentProgressStep(conn, characterId, baseline);
+      int legacyStep = readLegacyProgressionStep(conn, characterId);
+      return Math.max(newTableStep, legacyStep);
+    } catch (SQLException | RuntimeException ex) {
+      log.warn("[party-maze] progress lookup failed char={}: {}", characterId, ex.getMessage());
+      return newTableStep;
+    }
+  }
+
+  private int readCurrentProgressStep(Connection conn, int characterId, int baseline) {
+    try (PreparedStatement ps = conn.prepareStatement(SELECT_STEP_SQL)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
@@ -111,6 +127,34 @@ public final class PartyMazeProgressStore {
       log.warn("[party-maze] progress lookup failed char={}: {}", characterId, ex.getMessage());
     }
     return baseline;
+  }
+
+  private static int readLegacyProgressionStep(Connection conn, int characterId) {
+    try {
+      if (!TradeModels.tableExists(conn, "p12_progression_state")) {
+        return 0;
+      }
+      return queryLegacyProgressionStep(conn, characterId);
+    } catch (SQLException | RuntimeException ex) {
+      log.debug("[party-maze] legacy progress lookup skipped char={}: {}", characterId, ex.getMessage());
+      return 0;
+    }
+  }
+
+  private static int queryLegacyProgressionStep(Connection conn, int characterId) throws SQLException {
+    int best = 0;
+    try (PreparedStatement ps = conn.prepareStatement(SELECT_LEGACY_STEP_SQL)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String key = rs.getString(1);
+          int val = Math.max(0, rs.getInt(2));
+          int unlocked = "parallel_maze_max_clear_step".equals(key) ? val + 1 : val;
+          best = Math.max(best, unlocked);
+        }
+      }
+    }
+    return best;
   }
 
   private void persistStep(int characterId, int maxUnlockedStep, long nowMs) {

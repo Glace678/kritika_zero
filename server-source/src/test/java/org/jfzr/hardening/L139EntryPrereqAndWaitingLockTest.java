@@ -27,6 +27,7 @@ import org.jfzr.data.Database;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.game.GameContext;
+import org.jfzr.party.PartyMazeProgressStore;
 import org.jfzr.party.PartyModels;
 import org.jfzr.party.PartyModels.Status;
 import org.jfzr.party.PartyRuntimeService;
@@ -204,9 +205,13 @@ public final class L139EntryPrereqAndWaitingLockTest {
           "startEnterWaiting must reject BobAlt for " + reason + ", got: " + res);
       check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting must stay false on rejection");
       List<Packet> leaderPkts = rx.getOrDefault(10, List.of());
-      check(!leaderPkts.isEmpty()
-          && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_START_ENTER_WAITING,
-          "leader must receive OP_S2C_START_ENTER_WAITING rejection block");
+      check(leaderPkts.stream().noneMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+          "leader must NOT receive OP_S2C_START_ENTER_WAITING (0xBF48) on rejection");
+      Packet lastPkt = leaderPkts.isEmpty() ? null : leaderPkts.get(leaderPkts.size() - 1);
+      check(lastPkt != null
+          && lastPkt.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING
+          && lastPkt.body().length == 0,
+          "leader must receive 0-byte OP_S2C_CANCEL_ENTER_WAITING (0x79B2) on rejection");
     }
 
     // Offline member must also be rejected when validator is configured.
@@ -398,14 +403,34 @@ public final class L139EntryPrereqAndWaitingLockTest {
         st.execute("INSERT INTO character_fatigue(character_id,business_day,base_spent,membership_spent)"
             + " VALUES(104,'" + today + "',70,0)");
 
-        // Persisted maze progress for 101 (step 4), none for 102.
+        // Legacy persisted maze progress in p12_progression_state for 101 (step 4) & 105 (step 7), none for 102.
         st.execute("CREATE TABLE IF NOT EXISTS p12_progression_state("
             + "character_id INTEGER NOT NULL, state_key TEXT NOT NULL, state_value TEXT NOT NULL DEFAULT '',"
             + " level_value INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,"
             + " PRIMARY KEY (character_id, state_key))");
         st.execute("INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
             + " VALUES(101,'parallel_maze_unlocked_step','',4,1)");
+        st.execute("INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
+            + " VALUES(105,'parallel_maze_unlocked_step','',7,1)");
       }
+
+      // Verify PartyMazeProgressStore reads legacy p12_progression_state (P19) and persists to party_maze_progress.
+      StageReferences.Maze sampleMaze = makeSampleMaze();
+      PartyMazeProgressStore progressStore = new PartyMazeProgressStore(db);
+      check(progressStore.maxUnlockedStep(105, null) == 7,
+          "PartyMazeProgressStore must fall back to p12_progression_state step 7 for char 105");
+      check(progressStore.maxUnlockedStep(101, sampleMaze) == 4,
+          "PartyMazeProgressStore must fall back to p12_progression_state step 4 for char 101");
+      check(progressStore.maxUnlockedStep(102, sampleMaze) == 1,
+          "PartyMazeProgressStore must return baseline step 1 when no progress exists");
+      // Record clear on char 102 (step 1 -> unlocks step 2) and verify reload from party_maze_progress.
+      check(progressStore.recordClear(102, sampleMaze, 1, true, 123456L) == 2,
+          "recordClear(102, step=1) must advance unlocked step to 2");
+      PartyMazeProgressStore reloadedStore = new PartyMazeProgressStore(db);
+      check(reloadedStore.maxUnlockedStep(102, sampleMaze) == 2,
+          "Reloaded PartyMazeProgressStore must persist step 2 in party_maze_progress");
+      check(reloadedStore.maxUnlockedStep(105, sampleMaze) == 7,
+          "Reloaded PartyMazeProgressStore must still preserve legacy step 7");
 
       String prevRoot = System.getProperty("jfzr.resourceRoot");
       System.setProperty("jfzr.resourceRoot", resDir.toString());
@@ -421,17 +446,23 @@ public final class L139EntryPrereqAndWaitingLockTest {
         Session zeroFat = makeSession(ctx.sessions(), 104, "u104", "TownA");
         Session valid = makeSession(ctx.sessions(), 105, "u105", "TownA");
 
-        // 1) Verify buildDefaultEligibility no longer returns UNLIMITED_STEP and reads persisted progress.
+        // 1) Verify buildDefaultEligibility reads PartyMazeProgressStore + legacy fallback and never returns UNLIMITED_STEP.
         Field eligField = PartyRuntimeService.class.getDeclaredField("memberEligibility");
         eligField.setAccessible(true);
         Function<Session, MemberMazeEligibility> eligFn =
             (Function<Session, MemberMazeEligibility>) eligField.get(live);
         MemberMazeEligibility leaderElig = eligFn.apply(leader);
         MemberMazeEligibility altElig = eligFn.apply(altLv1);
+        MemberMazeEligibility noLicElig = eligFn.apply(noLic);
+        MemberMazeEligibility validElig = eligFn.apply(valid);
         check(leaderElig.maxUnlockedStep() == 4,
-            "Leader70 persisted maze unlocked step must be 4, got " + leaderElig.maxUnlockedStep());
-        check(altElig.maxUnlockedStep() != MemberMazeEligibility.UNLIMITED_STEP && altElig.maxUnlockedStep() <= 1,
-            "AltLv1 without maze progress must NOT get UNLIMITED_STEP, got " + altElig.maxUnlockedStep());
+            "Leader70 legacy maze unlocked step must be 4, got " + leaderElig.maxUnlockedStep());
+        check(validElig.maxUnlockedStep() == 7,
+            "Valid70 legacy maze unlocked step must be 7, got " + validElig.maxUnlockedStep());
+        check(altElig.maxUnlockedStep() == 2,
+            "AltLv1 persisted party_maze_progress step must be 2, got " + altElig.maxUnlockedStep());
+        check(noLicElig.maxUnlockedStep() != MemberMazeEligibility.UNLIMITED_STEP && noLicElig.maxUnlockedStep() <= 1,
+            "NoLicense70 without maze progress must NOT get UNLIMITED_STEP, got " + noLicElig.maxUnlockedStep());
 
         // 2) Leader70 + AltLv1 -> rejected for LEVEL_OUT_OF_RANGE.
         int serial = live.createParty(leader, "LiveTest", "TownA", stageHash, stageId, 1, 4, "", false)
@@ -469,9 +500,14 @@ public final class L139EntryPrereqAndWaitingLockTest {
             "Full-prereq party must launch cleanly, got: " + okRes);
         live.completePartyRun(serial);
 
-        // 6) Unconfigured stage remains backward compatible.
-        check(live.changePartyInfo(leader, serial, "Unconf", "TownA", 0, 0, 4, "", false).status() == Status.OK,
-            "change to unconfigured stageHash=0 ok");
+        // 6) Unconfigured stage clears stageId (P18) and remains backward compatible.
+        var unconfInfo = live.changePartyInfo(leader, serial, "Unconf", "TownA", 0, 0, 4, "", false);
+        check(unconfInfo.status() == Status.OK
+                && unconfInfo.party().stageHash() == 0
+                && "".equals(unconfInfo.party().stageId()),
+            "change to unconfigured stageHash=0 must succeed and clear stageId, got: " + unconfInfo);
+        check("".equals(live.getPartyInfo(serial).stageId()),
+            "party snapshot stageId must be empty after stageHash=0");
         check(live.setReady(leader, true).status() == Status.OK, "Leader70 ready unconf");
         check(live.setReady(valid, true).status() == Status.OK, "Valid70 ready unconf");
         var unconfRes = live.startEnterWaiting(leader, 0);

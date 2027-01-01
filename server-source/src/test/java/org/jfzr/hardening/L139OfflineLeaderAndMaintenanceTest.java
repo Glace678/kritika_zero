@@ -201,8 +201,12 @@ public final class L139OfflineLeaderAndMaintenanceTest {
     check(f.parties.getPartyInfo(f.partySerial).leaderCharId() == 2, "Bob promoted at 15s");
     check(f.rxOps.getOrDefault(2, List.of()).contains(PartyModels.OP_S2C_SET_LEADER),
         "OP_S2C_SET_LEADER broadcast by tickMaintenance");
-    check(f.parties.setLootRule(f.bob, LootRule.ROUND_ROBIN).status() == Status.OK,
-        "Bob can execute leader privilege after threshold handover");
+    var lootRes = f.parties.setLootRule(f.bob, LootRule.ROUND_ROBIN);
+    check(lootRes.status() == Status.INVALID_STATE && "RUN_IN_PROGRESS".equals(lootRes.message()),
+        "setLootRule during active run must pass LEADER_ONLY and hit RUN_IN_PROGRESS lock, got: " + lootRes);
+    var transferRes = f.parties.transferLeader(f.bob, "Carol");
+    check(transferRes.status() == Status.OK && transferRes.party().leaderCharId() == 3,
+        "Bob can execute allowed in-run leader privilege after threshold handover, got: " + transferRes);
 
     // Alice still rejoins at 40s (within 120s grace).
     f.advanceMs(25_000L);
