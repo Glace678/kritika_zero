@@ -42,6 +42,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L072_GuildAuthorityGuard;
 import org.jfzr.session.Session;
 
 public final class GuildExpeditionService {
@@ -1672,7 +1673,8 @@ public final class GuildExpeditionService {
   }
 
   public static boolean isValidAuthorityMask(int mask) {
-    return mask >= 0 && (mask & ~AUTH_MASK_ALL) == 0;
+    return (mask & AUTH_MASK_MASTER) != 0
+        && (mask & ~(AUTH_MASK_MASTER | AUTH_MASK_MANAGER)) == 0;
   }
 
   public static int defaultAuthorityMask(int keyId) {
@@ -1726,11 +1728,12 @@ public final class GuildExpeditionService {
     if (guildId <= 0L) {
       return Map.of();
     }
+    Map<Integer, Integer> effective = defaultAuthorityMatrix();
     if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
-      return defaultAuthorityMatrix();
+      return effective;
     }
-    Map<Integer, Integer> persisted = loadAuthorityMap(conn, guildId);
-    return persisted.isEmpty() ? defaultAuthorityMatrix() : persisted;
+    effective.putAll(loadAuthorityMap(conn, guildId));
+    return effective;
   }
 
   private record DistributeDiaRequest(int targetCharacterId, long amount, String requestKey) {}
@@ -1986,7 +1989,7 @@ public final class GuildExpeditionService {
         upsertAuthorityEntries(conn, actor.guildId(), requested, System.currentTimeMillis());
         updatedGuildId[0] = actor.guildId();
         syncedGuildId[0] = actor.guildId();
-        return loadAuthorityMap(conn, actor.guildId());
+        return readEffectiveAuthorityMap(conn, actor.guildId());
       });
       if (updatedGuildId[0] > 0L) {
         PENDING_AUTHORITY_REFRESH.add(updatedGuildId[0]);
@@ -2057,7 +2060,9 @@ public final class GuildExpeditionService {
     for (int i = 0; i < count; i++) {
       int keyId = (int) reader.u32();
       int mask = (int) reader.u32();
-      if (!isValidAuthorityKey(keyId) || !isValidAuthorityMask(mask)) {
+      if (!L072_GuildAuthorityGuard.validateAuthorityEntry(keyId, mask)
+          || !isValidAuthorityKey(keyId)
+          || !isValidAuthorityMask(mask)) {
         return null;
       }
       result.put(keyId, mask);
@@ -2857,17 +2862,7 @@ public final class GuildExpeditionService {
 
   private static boolean hasManagerSiegeAuthority(Connection conn, int guildId)
       throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "guild_management_authority")) {
-      return true;
-    }
-    String sql = "SELECT granted_mask FROM guild_management_authority "
-        + "WHERE guild_id=? AND authority_key='SIEGE' LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, guildId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return !rs.next() || (rs.getInt(1) & AUTH_MASK_MANAGER) != 0;
-      }
-    }
+    return hasAuthority(conn, guildId, "MANAGER", AUTH_KEY_SIEGE);
   }
 
   private static long lookupReadOnlyGuildId(Connection conn, int characterId) throws SQLException {
