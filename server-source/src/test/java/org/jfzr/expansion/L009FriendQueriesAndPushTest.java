@@ -214,6 +214,33 @@ public final class L009FriendQueriesAndPushTest {
         && "屏蔽备注".equals(decodedBlocks.blockingLists().getFirst().memo()),
         "0x5D87 entry mismatch");
 
+    // 账号级黑名单查询：软删发起角色 301 后，同账号小号 305 仍可通过 0x2427 见到去重后的 Rain，目标软删亦可见
+    Session aliceAlt = makeSession(305, ACCT_ALICE, "Alice", "Village_01");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level) "
+          + "VALUES(305,7001,1,'Breeze',20,40)");
+      st.execute("INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+          + "VALUES(305,'Rain','BLOCKED','小号较新备注'," + (friendEpochMs + 4000L) + ")");
+      st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id IN (301,303)");
+    }
+    try {
+      Packet altBlockReply =
+          L009FriendQueryHandler.query(
+              dao, aliceAlt, new Packet(L009FriendQueryHandler.OP_REQ_BLOCKING_LIST, EMPTY));
+      DecodedBlockingList altBlocks = L009FriendQueryCodec.decodeBlockingList(altBlockReply.body());
+      check(altBlocks.result() == 0 && altBlocks.blockingLists().size() == 1,
+          "0x5D87 account-scoped deduped BlockingLists size expected 1: " + altBlocks);
+      check("Rain".equals(altBlocks.blockingLists().getFirst().characterName())
+          && "小号较新备注".equals(altBlocks.blockingLists().getFirst().memo()),
+          "0x5D87 account-scoped entry mismatch: " + altBlocks);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at=NULL WHERE id IN (301,303)");
+        st.execute("DELETE FROM p12_friend_relation WHERE character_id=305");
+        st.execute("DELETE FROM game_character WHERE id=305");
+      }
+    }
+
     // 校验多余字节与伪造会话归属（防 IDOR）被拒绝
     expectRejected(
         () -> L009FriendQueryHandler.query(

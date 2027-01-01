@@ -30,6 +30,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.FriendLedger;
+import org.jfzr.social.community.FriendQueries;
 import org.jfzr.social.community.SocialBody;
 
 public final class ZenithSocialRegression {
@@ -1015,6 +1017,132 @@ public final class ZenithSocialRegression {
     expect(aliceAlt, 0x65EF, EMPTY, true);
   }
 
+  private void accountBlocklistVisibilityMemoAndUnblock() throws Exception {
+    Session aliceAlt = actor(104, FIRST, "Alice");
+
+    // 1. A1 拉黑 Snow 后软删 A1：A2 可见黑名单、拦截持续、可修改备注并解除拉黑恢复加好友
+    expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=101");
+    }
+    try {
+      try (Connection conn = db.open()) {
+        check(FriendLedger.isAccountBlockedBy(conn, FIRST, SECOND),
+            "soft-deleted blocker must remain account-blocked");
+        List<FriendQueries.BlockingRecord> visible = FriendLedger.listBlocking(conn, 104);
+        check(visible.size() == 1 && "Snow".equals(visible.getFirst().characterName()),
+            "alt must see soft-deleted blocker's target in listBlocking: " + visible);
+      }
+      expect(aliceAlt, P12FriendMentorService.OP_ADD_FRIEND, pair("Snow", "Breeze"), false);
+      expect(aliceAlt, P12FriendMentorService.OP_CHANGE_BLOCKING,
+          memoBody(P12FriendMentorService.OP_CHANGE_BLOCKING, "Snow", "小号更新备注"), true);
+      try (Connection conn = db.open()) {
+        List<FriendQueries.BlockingRecord> updated = FriendLedger.listBlocking(conn, 104);
+        check(updated.size() == 1 && "小号更新备注".equals(updated.getFirst().memo()),
+            "alt memo update must be reflected in listBlocking: " + updated);
+      }
+      expect(aliceAlt, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Snow"), true);
+      try (Connection conn = db.open()) {
+        check(FriendLedger.listBlocking(conn, 104).isEmpty(),
+            "listBlocking must be empty after alt unblock");
+        check(!FriendLedger.isAccountBlockedBy(conn, FIRST, SECOND),
+            "account block must clear after alt unblock");
+      }
+      expect(aliceAlt, P12FriendMentorService.OP_ADD_FRIEND, pair("Snow", "Breeze"), true);
+      expect(aliceAlt, P12FriendMentorService.OP_CANCEL_ADD_FRIEND, pair("Snow", "Breeze"), true);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("UPDATE game_character SET delete_at=NULL WHERE id=101");
+      }
+    }
+
+    // 2. 多角色重复拉黑同一目标：listBlocking 去重为 1 条，一次 OP_DELETE_BLOCKING 同时清空全部底层行
+    expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
+    expect(aliceAlt, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
+    expect(aliceAlt, P12FriendMentorService.OP_CHANGE_BLOCKING,
+        memoBody(P12FriendMentorService.OP_CHANGE_BLOCKING, "Snow", "多角色最新备注"), true);
+    check("2".equals(scalar("SELECT count(*) FROM p12_friend_relation "
+        + "WHERE character_id IN (101,104) AND target_name='Snow' AND relation_type='BLOCKED'")),
+        "expected 2 underlying BLOCKED rows across account");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=101");
+    }
+    try {
+      try (Connection conn = db.open()) {
+        List<FriendQueries.BlockingRecord> deduped = FriendLedger.listBlocking(conn, 104);
+        check(deduped.size() == 1
+            && "Snow".equals(deduped.getFirst().characterName())
+            && "多角色最新备注".equals(deduped.getFirst().memo()),
+            "duplicate account BLOCKED rows must deduplicate to 1: " + deduped);
+      }
+      expect(aliceAlt, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Snow"), true);
+      check("0".equals(scalar("SELECT count(*) FROM p12_friend_relation "
+          + "WHERE character_id IN (101,104) AND target_name='Snow' AND relation_type='BLOCKED'")),
+          "single OP_DELETE_BLOCKING must clear all account BLOCKED rows");
+      try (Connection conn = db.open()) {
+        check(FriendLedger.listBlocking(conn, 104).isEmpty(),
+            "listBlocking must be empty after clearing duplicate rows");
+        check(!FriendLedger.isAccountBlockedBy(conn, FIRST, SECOND),
+            "account block must be false after clearing duplicate rows");
+      }
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("UPDATE game_character SET delete_at=NULL WHERE id=101");
+      }
+    }
+
+    // 3. 被拉黑方软删目标角色后，发起方账号在 listBlocking 中仍可见并可解除
+    expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.executeUpdate("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
+    }
+    try {
+      try (Connection conn = db.open()) {
+        check(FriendLedger.isAccountBlockedBy(conn, FIRST, SECOND),
+            "soft-deleted target must remain account-blocked");
+        List<FriendQueries.BlockingRecord> visible = FriendLedger.listBlocking(conn, 104);
+        check(visible.size() == 1 && "Snow".equals(visible.getFirst().characterName()),
+            "soft-deleted target must remain visible in listBlocking: " + visible);
+      }
+      expect(aliceAlt, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Snow"), true);
+      try (Connection conn = db.open()) {
+        check(FriendLedger.listBlocking(conn, 104).isEmpty(),
+            "soft-deleted target must disappear after unblock");
+        check(!FriendLedger.isAccountBlockedBy(conn, FIRST, SECOND),
+            "account block must clear after unblocking soft-deleted target");
+      }
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("UPDATE game_character SET delete_at=NULL WHERE id=102");
+      }
+    }
+
+    // 4. 负例契约保持 + 跨角色黑名单上限按账号去重计数
+    expect(aliceAlt, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Snow"), false);
+    expect(aliceAlt, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Rain"), false);
+    expect(aliceAlt, P12FriendMentorService.OP_CHANGE_BLOCKING,
+        memoBody(P12FriendMentorService.OP_CHANGE_BLOCKING, "Snow", "不存在的备注"), false);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      for (int i = 1; i <= 99; i++) {
+        st.executeUpdate(
+            "INSERT INTO p12_friend_relation(character_id,target_name,relation_type,memo,updated_at) "
+                + "VALUES(101,'QuotaTarget_" + i + "','BLOCKED','',1)");
+      }
+    }
+    try {
+      expect(alice, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
+      expect(aliceAlt, P12FriendMentorService.OP_ADD_BLOCKING, wide("Rain"), false);
+      expect(aliceAlt, P12FriendMentorService.OP_ADD_BLOCKING, wide("Snow"), true);
+      expect(aliceAlt, P12FriendMentorService.OP_DELETE_BLOCKING, wide("Snow"), true);
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate(
+            "DELETE FROM p12_friend_relation WHERE character_id IN (101,104) "
+                + "AND target_name LIKE 'QuotaTarget_%'");
+      }
+    }
+  }
+
   private List<Packet> embeddedTutorial(Session online, byte[] body) {
     List<Packet> frames = new ArrayList<>();
     check(P12WaveRouter.dispatch(db, P12WaveRouter.batchEngineFor(db), online,
@@ -1555,6 +1683,7 @@ public final class ZenithSocialRegression {
     blockedSocialAndBestCleanup();
     mentorAccountBlocklistFlow();
     accountBlocklistAltAndSoftDeleteGuards();
+    accountBlocklistVisibilityMemoAndUnblock();
     accountMutualBlockAndActiveMentorBreak();
     tutorial();
     events();
