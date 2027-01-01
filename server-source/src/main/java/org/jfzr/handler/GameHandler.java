@@ -83,6 +83,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   static final String MAX_CONSECUTIVE_ROUTE_FAILURES_PROP =
       "jfzr.game.maxConsecutiveRouteFailures";
   private static final int DEFAULT_MAX_CONSECUTIVE_ROUTE_FAILURES = 5;
+  private static final String LIVE_BAN_RECHECK_MS_PROP = "jfzr.p9.liveBanRecheckMs";
+  private static final long DEFAULT_LIVE_BAN_RECHECK_MS = 30_000L;
   private final AtomicLong isolatedOpcodeHits = new AtomicLong();
   private final AtomicLong unregisteredOpcodeHits = new AtomicLong();
   private final AtomicLong loadingGateBlockedHits = new AtomicLong();
@@ -120,6 +122,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Session> pendingHandovers = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Set<Session>> drainingByAccount = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<Session, AtomicLong> lastAccountBanRecheckMs =
+      new ConcurrentHashMap<>();
   private final Object[] accountLocks = createAccountLocks(64);
 
   public GameHandler(GameContext inputCtx) {
@@ -921,6 +925,9 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       closeChannelQuietly(session);
       return false;
     }
+    if (rejectLiveAccountBanIfDue(session, target.name(), packet)) {
+      return false;
+    }
     if (target.requiresCharacter() && session.characterId() <= 0) {
       log.warn(
           "[Game] blocked pre-character packet route={} op={} session={} account={}",
@@ -1283,9 +1290,52 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
   }
 
+  private boolean rejectLiveAccountBanIfDue(Session session, String routeName, Packet packet) {
+    if (session == null || this.ctx == null) {
+      return false;
+    }
+    String account = session.account();
+    if (account == null || account.isBlank()) {
+      return false;
+    }
+    long intervalMs =
+        Math.max(0L, Long.getLong(LIVE_BAN_RECHECK_MS_PROP, DEFAULT_LIVE_BAN_RECHECK_MS));
+    if (!shouldRecheckLiveAccountBan(session, System.currentTimeMillis(), intervalMs)) {
+      return false;
+    }
+    if (this.ctx.loginFrames().resolveActiveAccount(session) != null) {
+      return false;
+    }
+    SessionGatewayRouter.rejectIfBanned(this, session, "dispatch:" + routeName);
+    clearAccountBanRecheck(session);
+    return true;
+  }
+
+  private boolean shouldRecheckLiveAccountBan(Session session, long nowMs, long intervalMs) {
+    AtomicLong slot =
+        this.lastAccountBanRecheckMs.computeIfAbsent(
+            session, ignored -> new AtomicLong(Long.MIN_VALUE));
+    while (true) {
+      long prev = slot.get();
+      if (prev != Long.MIN_VALUE && intervalMs > 0L && nowMs - prev < intervalMs) {
+        return false;
+      }
+      if (slot.compareAndSet(prev, nowMs)) {
+        return true;
+      }
+    }
+  }
+
+  private void clearAccountBanRecheck(Session session) {
+    if (session != null) {
+      this.lastAccountBanRecheckMs.remove(session);
+    }
+  }
+
   @Override
   public void onDisconnect(Session session) {
     clearConsecutiveRouteFailures(session);
+    clearAccountBanRecheck(session);
     org.jfzr.fairplay.FairPlayBanStore.clearSessionRecheck(session);
     if (session == null) {
       SessionGatewayRouter.onDisconnect(this, null, false);

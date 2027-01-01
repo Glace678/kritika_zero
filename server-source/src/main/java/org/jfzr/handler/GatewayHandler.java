@@ -233,6 +233,7 @@ public final class GatewayHandler
       clientLogon = ClientLogon.read(packet);
     } catch (RuntimeException failure) {
       log.warn("[Gateway] LogOn 解析失败: {}", failure.toString());
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
     }
