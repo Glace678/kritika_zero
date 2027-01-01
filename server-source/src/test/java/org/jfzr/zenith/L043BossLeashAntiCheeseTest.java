@@ -21,6 +21,8 @@ public final class L043BossLeashAntiCheeseTest {
     verifyEnrageTargetDeathDisengagesAndReturnsHome();
     verifyTelegraphTargetLossDisengagesAndReturnsHome();
     verifyCooldownDamagePreservedBeforeHomeReset();
+    verifyBoundaryMeleeBackstepClampsWithoutFalseDisengage();
+    verifyDiagonalBoundaryBackstepAvoidsRoundingDisengage();
     System.out.println("{\"status\":\"PASS\",\"suite\":\"L043BossLeashAntiCheeseTest\",\"assertions\":"
         + assertions + "}");
   }
@@ -178,5 +180,81 @@ public final class L043BossLeashAntiCheeseTest {
         "applyDamage still deducts HP during LEASH_DISENGAGE_COOLDOWN_MS");
     check(boss.state() == MonsterAiBrain.State.IDLE && boss.isReturningHome(),
         "boss remains IDLE and returningHome during leash cooldown hits");
+  }
+
+  private static void verifyBoundaryMeleeBackstepClampsWithoutFalseDisengage() {
+    MonsterAiBrain boss = new MonsterAiBrain(4306, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    long t = 0L;
+    boss.tick(t += 100L, 300.0, 0.0, true); // AGGRO
+    boss.tick(t += 250L, 300.0, 0.0, true); // APPROACH
+    for (int i = 0; i < 68; i++) {
+      boss.tick(t += 100L, boss.posX() + 300.0, 0.0, true);
+    }
+    check(Math.abs(boss.posX() - 1428.0) < 1e-6 && boss.state() == MonsterAiBrain.State.APPROACH,
+        "boss positioned near leash boundary at x=1428 (posX=" + boss.posX() + ")");
+
+    double playerX = 1368.0;
+    MonsterAiBrain.AiEvent backstep = boss.tick(t += 200L, playerX, 0.0, true);
+    double distAfterBackstep = Math.hypot(boss.posX(), boss.posZ());
+    check(distAfterBackstep <= 1440.0 + 1e-6 && distAfterBackstep <= 1440.0,
+        "backstep clamped within maxHomeLeash (dist=" + distAfterBackstep + ")");
+    check(backstep != null && backstep.toState() == MonsterAiBrain.State.TELEGRAPH,
+        "boundary backstep enters TELEGRAPH instead of disengaging");
+    check(!boss.isReturningHome() && boss.dirX() < -0.99,
+        "boss remains engaged and faces melee player after clamped backstep");
+
+    boolean sawAttack = false;
+    boolean sawRecover = false;
+    boolean returnedToApproach = false;
+    for (int i = 0; i < 40; i++) {
+      MonsterAiBrain.AiEvent ev = boss.tick(t += 150L, playerX, 0.0, true);
+      check(boss.state() != MonsterAiBrain.State.IDLE && !boss.isReturningHome(),
+          "boss must not falsely disengage after clamped backstep (step=" + i + ")");
+      check(Math.hypot(boss.posX(), boss.posZ()) <= 1440.0 + 1e-6,
+          "boss stays within maxHomeLeash across full combat cycle");
+      if (ev != null && ev.toState() == MonsterAiBrain.State.ATTACK) {
+        sawAttack = true;
+      }
+      if (ev != null && ev.toState() == MonsterAiBrain.State.RECOVER) {
+        sawRecover = true;
+      }
+      if (sawRecover && ev != null && ev.toState() == MonsterAiBrain.State.APPROACH) {
+        returnedToApproach = true;
+      }
+    }
+    check(sawAttack && sawRecover && returnedToApproach,
+        "boss completed TELEGRAPH -> ATTACK -> RECOVER -> APPROACH while staying engaged");
+  }
+
+  private static void verifyDiagonalBoundaryBackstepAvoidsRoundingDisengage() {
+    MonsterAiBrain boss = new MonsterAiBrain(4307, MonsterAiBrain.Tier.BOSS, 0.0, 0.0, 1000.0, 0L);
+    long t = 0L;
+    boss.tick(t += 100L, 300.0, 300.0, true); // AGGRO
+    boss.tick(t += 250L, 300.0, 300.0, true); // APPROACH
+    for (int i = 0; i < 68; i++) {
+      boss.tick(t += 100L, boss.posX() + 300.0, boss.posZ() + 300.0, true);
+    }
+    check(Math.hypot(boss.posX(), boss.posZ()) >= 1420.0,
+        "boss reached diagonal leash boundary (dist=" + Math.hypot(boss.posX(), boss.posZ()) + ")");
+
+    double playerX = boss.posX() - 40.0;
+    double playerZ = boss.posZ() - 40.0;
+    boss.tick(t += 200L, playerX, playerZ, true);
+    double clampedDist = Math.hypot(boss.posX(), boss.posZ());
+    check(clampedDist <= 1440.0,
+        "diagonal backstep strictly respects maxHomeLeash without rounding overshoot (dist=" + clampedDist + ")");
+    check(boss.state() == MonsterAiBrain.State.TELEGRAPH && !boss.isReturningHome(),
+        "diagonal backstep enters TELEGRAPH without returningHome");
+
+    boolean reEnteredApproach = false;
+    for (int i = 0; i < 40; i++) {
+      MonsterAiBrain.AiEvent ev = boss.tick(t += 150L, playerX, playerZ, true);
+      check(boss.state() != MonsterAiBrain.State.IDLE && !boss.isReturningHome(),
+          "diagonal clamped boss must not falsely disengage on next APPROACH (step=" + i + ")");
+      if (ev != null && ev.toState() == MonsterAiBrain.State.APPROACH) {
+        reEnteredApproach = true;
+      }
+    }
+    check(reEnteredApproach, "diagonal clamped boss re-entered APPROACH without false disengage");
   }
 }
