@@ -10,15 +10,24 @@ import static org.jfzr.feature.TradeEscrowBook.PENDING_BY_TARGET;
 import static org.jfzr.feature.TradeEscrowBook.LOCKED_SNAPSHOT_HASH;
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.PacketReader;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12SocialService.TradeEscrowState;
 
 final class TradeOfferEdits {
+  private static final Logger log = LoggerFactory.getLogger(TradeOfferEdits.class);
+
   private TradeOfferEdits() {}
 
   static void handleTradeBegin(P12WaveStateDao stateDao, int partyId, String actorName,
@@ -102,8 +111,19 @@ final class TradeOfferEdits {
 
   static TradeEscrowState appendEscrowItem(
       TradeEscrowState existing, boolean isPartner, long itemUid) {
+    P12WaveStateDao stateDao = resolveTradeDao(existing);
+    return appendEscrowItem(stateDao, existing, isPartner, itemUid);
+  }
+
+  static TradeEscrowState appendEscrowItem(
+      P12WaveStateDao stateDao, TradeEscrowState existing, boolean isPartner, long itemUid) {
     TradeEscrowBook.clearResolvedActor();
     if (existing == null || !isEditableStatus(existing.status())) {
+      return existing;
+    }
+    int ownerId = isPartner ? existing.partnerId() : existing.initiatorId();
+    P12WaveStateDao effectiveDao = stateDao != null ? stateDao : resolveTradeDao(existing);
+    if (!isTradableEscrowItem(effectiveDao, ownerId, itemUid)) {
       return existing;
     }
     Set<Long> nextA = existing.itemsA();
@@ -123,6 +143,83 @@ final class TradeOfferEdits {
     return new TradeEscrowState(existing.tradeId(), existing.initiatorId(), existing.partnerId(),
         existing.targetName(), existing.gold(), existing.dia(), existing.partnerGold(),
         existing.partnerDia(), nextA, nextB, "ESCROW");
+  }
+
+  private static P12WaveStateDao resolveTradeDao(TradeEscrowState existing) {
+    if (existing == null || existing.tradeId() == null) {
+      return null;
+    }
+    return TradeEscrowBook.TRADE_DAOS.get(existing.tradeId());
+  }
+
+  private static boolean isTradableEscrowItem(
+      P12WaveStateDao stateDao, int ownerId, long itemUid) {
+    if (stateDao == null || stateDao.database() == null || ownerId <= 0) {
+      return true;
+    }
+    try (Connection conn = stateDao.database().open()) {
+      if (!TradeModels.tableExists(conn, "character_inventory")) {
+        return true;
+      }
+      return checkInventoryRowTradable(conn, ownerId, itemUid);
+    } catch (SQLException failure) {
+      log.warn("Unable to verify trade item tradability char={} uid={}", ownerId, itemUid, failure);
+      return false;
+    }
+  }
+
+  private static boolean checkInventoryRowTradable(
+      Connection conn, int ownerId, long itemUid) throws SQLException {
+    boolean hasItemInfo = TradeModels.tableExists(conn, "ItemInfo");
+    boolean hasIsBound = TradeModels.columnExists(conn, "character_inventory", "is_bound");
+    boolean hasEnhance = TradeModels.columnExists(conn, "character_inventory", "enhance_level");
+    boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
+    boolean hasSerialHi = TradeModels.columnExists(conn, "character_inventory", "item_serial_hi");
+    String isBoundCol = hasIsBound ? "COALESCE(v.is_bound,0)" : "0";
+    String enhanceCol = hasEnhance ? "COALESCE(v.enhance_level,0)" : "0";
+    String expireCol = hasExpire ? "v.expire_time" : "NULL";
+    String itemCols = hasItemInfo ? "i.BindType, i.InventoryTab" : "NULL, NULL";
+    String joinItemInfo =
+        hasItemInfo ? "LEFT JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id " : "";
+    String serialExpr = hasSerialHi
+        ? "COALESCE(NULLIF(((COALESCE(v.item_serial_hi,0)<<32)|(v.item_serial&4294967295)),0),v.id)"
+        : "COALESCE(NULLIF((v.item_serial&4294967295),0),v.id)";
+    String sql = "SELECT " + isBoundCol + ", " + enhanceCol + ", " + expireCol + ", " + itemCols
+        + " FROM character_inventory v " + joinItemInfo
+        + "WHERE v.character_id=? AND " + serialExpr + "=?";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setInt(1, ownerId);
+      stmt.setLong(2, itemUid);
+      try (ResultSet rows = stmt.executeQuery()) {
+        return evaluateItemRows(rows, hasItemInfo, hasExpire);
+      }
+    }
+  }
+
+  private static boolean evaluateItemRows(
+      ResultSet rows, boolean hasItemInfo, boolean hasExpire) throws SQLException {
+    while (rows.next()) {
+      if (hasExpire && isNonBlank(rows.getString(3))) {
+        return false;
+      }
+      int isBound = rows.getInt(1);
+      int enhanceLevel = rows.getInt(2);
+      String bindType = rows.getString(4);
+      String inventoryTab = rows.getString(5);
+      boolean instanceBound =
+          TradeModels.isInstanceBoundForTrade(bindType, isBound, enhanceLevel);
+      if (instanceBound) {
+        return false;
+      }
+      if (hasItemInfo && !TradeModels.isTradable(bindType, inventoryTab, false)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isNonBlank(String value) {
+    return value != null && !value.isBlank();
   }
 
   private static boolean isEditableStatus(String status) {
