@@ -343,16 +343,19 @@ public final class SceneTransitionGate {
     if (fp.gateOpen()) {
       return ScenePhase.LOADING;
     }
-    if (fp.account().isEmpty()) {
+    if (fp.account().isBlank()) {
       return ScenePhase.LOGIN;
     }
     if (fp.characterId() <= 0) {
       return ScenePhase.CHARACTER_SELECT;
     }
+    if (!fp.dungeonRunId().isBlank()) {
+      return ScenePhase.DUNGEON;
+    }
     if (fp.villageEntry()) {
       return ScenePhase.VILLAGE;
     }
-    if (!fp.dungeonRunId().isEmpty() || !fp.currentStage().isEmpty()) {
+    if (!fp.currentStage().isBlank()) {
       return ScenePhase.DUNGEON;
     }
     return ScenePhase.CHARACTER_SELECT;

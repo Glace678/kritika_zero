@@ -36,6 +36,7 @@ public final class L047SceneEpochTransitionTest {
   private static final int OP_ECONOMY_SHOP_2878 = 0x2878;
   private static final int OP_ECONOMY_SHOP_BE87 = 0xBE87;
   private static final int OP_ECONOMY_ENHANCE = 0xE61E;
+  private static final int OP_DUNGEON_COMBAT_65D5 = 0x65D5;
 
   private static int checks;
 
@@ -424,12 +425,78 @@ public final class L047SceneEpochTransitionTest {
     check(leakGate.trackedSessionCount() == withExplicit - 1, "clearSession immediately evicts entry");
   }
 
+  private static void testConflictedSessionPriorityAndBlankBoundaries() {
+    SceneTransitionGate gate = new SceneTransitionGate();
+
+    // 1) 冲突会话：villageEntry=true 且 dungeonRunId 非空白 -> 必须判为 DUNGEON，拒绝城镇包 0x2878、放行副本包 0x65D5
+    Session conflicted = new Session("s-conflicted", null, Stage.GAME);
+    conflicted.account("tester-conflict");
+    conflicted.characterId(6001);
+    conflicted.villageEntry(true);
+    conflicted.dungeonRunId("run-active-1");
+    SceneEpochToken conflictToken = gate.snapshotToken(conflicted);
+    check(conflictToken.phase() == ScenePhase.DUNGEON, "conflicted session must resolve to DUNGEON");
+    TransitionDecision townShop =
+        gate.validateInFlight(
+            conflicted, conflictToken.epoch(), ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true, ScenePhase.VILLAGE));
+    check(
+        !townShop.allowed() && townShop.reason() == DenyReason.PHASE_MISMATCH,
+        "conflicted session must reject village-only 0x2878 with PHASE_MISMATCH");
+    TransitionDecision dungeonPacket =
+        gate.validateInFlight(
+            conflicted, conflictToken.epoch(), ScenePolicy.forOpcode(OP_DUNGEON_COMBAT_65D5, true, ScenePhase.DUNGEON));
+    check(dungeonPacket.allowed(), "conflicted session must allow dungeon-only 0x65D5");
+
+    // 2) 纯空白 account -> 必须判为 LOGIN（与 SceneOwnership.PRE_AUTH 一致）
+    Session blankAccount = new Session("s-blank-account", null, Stage.GAME);
+    blankAccount.account("   ");
+    blankAccount.characterId(6002);
+    blankAccount.villageEntry(true);
+    check(gate.snapshotToken(blankAccount).phase() == ScenePhase.LOGIN, "blank account must resolve to LOGIN");
+
+    // 3) 纯空白 dungeonRunId / currentStage（villageEntry=false）-> 必须判为 CHARACTER_SELECT
+    Session blankRunId = new Session("s-blank-runid", null, Stage.GAME);
+    blankRunId.account("tester-blank");
+    blankRunId.characterId(6003);
+    blankRunId.villageEntry(false);
+    blankRunId.dungeonRunId("   ");
+    check(
+        gate.snapshotToken(blankRunId).phase() == ScenePhase.CHARACTER_SELECT,
+        "blank dungeonRunId without villageEntry must resolve to CHARACTER_SELECT");
+
+    Session blankStage = new Session("s-blank-stage", null, Stage.GAME);
+    blankStage.account("tester-blank");
+    blankStage.characterId(6004);
+    blankStage.villageEntry(false);
+    blankStage.currentStage("   ");
+    check(
+        gate.snapshotToken(blankStage).phase() == ScenePhase.CHARACTER_SELECT,
+        "blank currentStage without villageEntry must resolve to CHARACTER_SELECT");
+
+    // 4) 正常城镇：villageEntry=true 且 dungeonRunId 为空白 -> 仍判为 VILLAGE 并放行 0x2878
+    Session normalVillage = new Session("s-normal-village", null, Stage.GAME);
+    normalVillage.account("tester-village");
+    normalVillage.characterId(6005);
+    normalVillage.villageEntry(true);
+    normalVillage.dungeonRunId("   ");
+    SceneEpochToken villageToken = gate.snapshotToken(normalVillage);
+    check(villageToken.phase() == ScenePhase.VILLAGE, "village with blank dungeonRunId must resolve to VILLAGE");
+    check(
+        gate.validateInFlight(
+                normalVillage,
+                villageToken.epoch(),
+                ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true, ScenePhase.VILLAGE))
+            .allowed(),
+        "normal village with blank dungeonRunId must allow 0x2878");
+  }
+
   public static void main(String[] args) throws Exception {
     testSixStageMonotonicLifecycle();
     testLoadingWindowSmugglingAndVanillaAllowlist();
     testPassiveFingerprintDriftAndCharacterSwitch();
     testFailClosedAndSceneOwnershipIntegration();
     testConcurrentTransitionsAndLeakSafety();
+    testConflictedSessionPriorityAndBlankBoundaries();
     System.out.println("L047SceneEpochTransitionTest PASSED checks=" + checks);
   }
 }
