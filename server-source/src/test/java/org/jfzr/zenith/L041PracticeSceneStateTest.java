@@ -367,11 +367,119 @@ public final class L041PracticeSceneStateTest {
     }
   }
 
+  private static Outcome validClosedOutcome() {
+    double dx = 0.74;
+    double dy = 1.42 / 20.0;
+    double dz = 0.62;
+    List<Vector> vertices = List.of(
+        new Vector(0, 0, 0), new Vector(dx, 0, 0), new Vector(dx, dy, 0), new Vector(0, dy, 0),
+        new Vector(0, 0, dz), new Vector(dx, 0, dz), new Vector(dx, dy, dz), new Vector(0, dy, dz));
+    List<Face> faces = List.of(
+        new Face(0, 2, 1), new Face(0, 3, 2),
+        new Face(4, 5, 6), new Face(4, 6, 7),
+        new Face(0, 1, 5), new Face(0, 5, 4),
+        new Face(2, 3, 7), new Face(2, 7, 6),
+        new Face(0, 4, 7), new Face(0, 7, 3),
+        new Face(1, 2, 6), new Face(1, 6, 5));
+    List<Shard> shards = new ArrayList<>();
+    for (int i = 0; i < 20; i++) {
+      shards.add(new Shard(vertices, faces));
+    }
+    Vector zero = new Vector(0, 0, 0);
+    List<Contact> contacts = List.of(
+        new Contact(1, Kind.PROP, -1, 0, 0.2, zero, zero, zero, zero, zero),
+        new Contact(2, Kind.PROP, -1, 20, 0.5, zero, zero, zero, zero, zero),
+        new Contact(3, Kind.MISS, -1, 20, 1.0, zero, zero, zero, zero, zero),
+        new Contact(4, Kind.RIG, 1, 20, 0.8, zero, zero, zero, zero, zero));
+    return new Outcome(contacts, shards);
+  }
+
+  private static void testRevokedOwnerBlocksPracticeCallbacksAndClearsView() throws Exception {
+    Outcome validOutcome = validClosedOutcome();
+    // 1. Revoked session with active channel blocks scheduled activated() callback and expires pending.
+    RecordingLoop loop1 = new RecordingLoop();
+    Session session1 = createPracticeSession(loop1, "run-revoked-activate", ORIGIN_POSE);
+    AtomicInteger evalCount1 = new AtomicInteger();
+    try (PracticeSceneBackend backend1 = newStubBackend(evalCount1, validOutcome)) {
+      long now = System.nanoTime();
+      installPaidPractice(session1, 30L, now, -1_000_000L, 5_000_000_000L);
+      session1.stageRoom().scheduleAuthoredPractice(backend1);
+      AuthoredPracticeScene scene1 = authoredSceneOf(session1.stageRoom());
+      ScheduledTask scheduled = loop1.scheduled.poll();
+      check(scheduled != null && getField(scene1, "pending") != null,
+          "scheduled activation task and pending ticket should exist before revoke");
+
+      session1.revoke();
+      check(session1.isRevoked() && loop1.active.get(),
+          "session1 should be revoked while channel remains active");
+      scheduled.task().run();
+      check(getField(scene1, "pending") == null,
+          "revoked session must expire pending ticket on activated callback");
+      check(evalCount1.get() == 0 && loop1.scheduled.isEmpty() && loop1.executed.isEmpty(),
+          "revoked session must not queue backend evaluation or reschedule");
+      session1.stageRoom().retireDeparting();
+    }
+
+    // 2. Revoked session with active channel clears published view() and blocks queued publish task.
+    RecordingLoop loop2 = new RecordingLoop();
+    Session session2 = createPracticeSession(loop2, "run-revoked-view", ORIGIN_POSE);
+    AtomicInteger evalCount2 = new AtomicInteger();
+    try (PracticeSceneBackend backend2 = newStubBackend(evalCount2, validOutcome)) {
+      publishSampleView(loop2, session2, backend2, 31L);
+      AuthoredPracticeScene scene2 = authoredSceneOf(session2.stageRoom());
+      check(session2.stageRoom().authoredPracticeView() != null,
+          "view should be readable before revoke");
+
+      session2.revoke();
+      check(session2.stageRoom().authoredPracticeView() == null,
+          "StageRoom.authoredPracticeView() must return null after revoke");
+      Method sceneViewMethod = AuthoredPracticeScene.class.getDeclaredMethod("view");
+      sceneViewMethod.setAccessible(true);
+      check(sceneViewMethod.invoke(scene2) == null,
+          "AuthoredPracticeScene.view() must return null after revoke");
+      check(getField(scene2, "observed") == null && getField(scene2, "view") == null,
+          "AuthoredPracticeScene.view() must clear observed and view after revoke");
+      session2.stageRoom().retireDeparting();
+    }
+
+    // 3. Queued backend publish callback is blocked if session is revoked before EventLoop runs it.
+    RecordingLoop loop3 = new RecordingLoop();
+    Session session3 = createPracticeSession(loop3, "run-revoked-publish", ORIGIN_POSE);
+    AtomicInteger evalCount3 = new AtomicInteger();
+    try (PracticeSceneBackend backend3 = newStubBackend(evalCount3, validOutcome)) {
+      long now = System.nanoTime();
+      installPaidPractice(session3, 32L, now, -1_000_000L, 5_000_000_000L);
+      session3.stageRoom().scheduleAuthoredPractice(backend3);
+      AuthoredPracticeScene scene3 = authoredSceneOf(session3.stageRoom());
+      ScheduledTask initial = loop3.scheduled.poll();
+      check(initial != null, "cast 32 activation task must be scheduled");
+      initial.task().run();
+
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+      while (loop3.executed.isEmpty() && System.nanoTime() < deadline) {
+        Thread.sleep(2);
+      }
+      Runnable queuedPublish = loop3.executed.poll();
+      check(queuedPublish != null, "backend must queue publish callback before revoke");
+
+      session3.revoke();
+      check(session3.isRevoked() && loop3.active.get(),
+          "session3 should be revoked while channel remains active");
+      queuedPublish.run();
+      check(getField(scene3, "observed") == null && getField(scene3, "view") == null,
+          "queued publish callback must not publish view after session revoke");
+      check(session3.stageRoom().authoredPracticeView() == null,
+          "authoredPracticeView must remain null after revoked publish attempt");
+      session3.stageRoom().retireDeparting();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testRoomInvalidationClearsViewAndPreventsResurrection();
     testOriginMoveClearsViewAndPreventsResurrection();
     testEarlyWakeupRescheduleCapAndPositiveDelayFloor();
     testNewCastOverwriteDoesNotClearNewPendingOrObserved();
+    testRevokedOwnerBlocksPracticeCallbacksAndClearsView();
     System.out.println("L041PracticeSceneStateTest passed (" + checks + " checks)");
   }
 }

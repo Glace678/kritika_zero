@@ -108,8 +108,8 @@ public final class StageRoom {
   }
 
   private boolean available() {
-    return owner.channel().isActive() && !owner.shutdownRequested() && !owner.villageEntry()
-        && owner.dungeonRunId() != null && owner.combatSector() != null;
+    return !owner.isRevoked() && owner.channel().isActive() && !owner.shutdownRequested()
+        && !owner.villageEntry() && owner.dungeonRunId() != null && owner.combatSector() != null;
   }
 
   private boolean sameObservation() {
@@ -130,7 +130,7 @@ public final class StageRoom {
 
   private boolean onOwnerLane() {
     var channel = owner.channel();
-    return !retired.get() && channel != null && channel.isRegistered()
+    return !retired.get() && !owner.isRevoked() && channel != null && channel.isRegistered()
         && channel.eventLoop().inEventLoop() && owner.stageRoom() == this;
   }
 
@@ -152,7 +152,8 @@ public final class StageRoom {
    */
   public void runOnOwner(Runnable task) {
     var channel = owner.channel();
-    if (retired.get() || channel == null || !channel.isRegistered() || owner.stageRoom() != this) {
+    if (retired.get() || owner.isRevoked() || channel == null || !channel.isRegistered()
+        || owner.stageRoom() != this) {
       return;
     }
     var lane = channel.eventLoop();
@@ -168,7 +169,8 @@ public final class StageRoom {
   }
 
   private void runIfCurrent(Runnable task) {
-    if (!retired.get() && owner.channel().isActive() && owner.stageRoom() == this) {
+    if (!retired.get() && !owner.isRevoked() && owner.channel().isActive()
+        && owner.stageRoom() == this) {
       task.run();
     }
   }

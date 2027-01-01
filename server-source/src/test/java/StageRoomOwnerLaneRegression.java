@@ -245,6 +245,47 @@ public final class StageRoomOwnerLaneRegression {
     observer.eventLoop().submit(() -> need(combat.bossSerial() == 505703, "live read lost")).syncUninterruptibly();
   }
 
+  private static void revokedOwnerBlocksCallbacksAndRetiresCleanly(Session owner, Channel observer) {
+    var room = owner.stageRoom();
+    var combat = room.combat();
+    var entered = new CountDownLatch(1);
+    var queued = new CountDownLatch(1);
+    var queuedExecuted = new AtomicInteger();
+    var directExecuted = new AtomicInteger();
+    var crossExecuted = new AtomicInteger();
+
+    owner.channel().eventLoop().submit(() -> {
+      combat.monsterHp(9001, 500.0);
+      need(combat.monsterHp(9001) == 500.0, "monster HP setup failed before revoke");
+    }).syncUninterruptibly();
+
+    var revokeOnOwner = owner.channel().eventLoop().submit(() -> {
+      entered.countDown();
+      await(queued);
+      owner.revoke();
+      need(owner.isRevoked() && owner.channel().isActive(),
+          "revoked session must still have active channel during async close window");
+      room.runOnOwner(directExecuted::incrementAndGet);
+    });
+    await(entered);
+    observer.eventLoop().submit(() -> {
+      room.runOnOwner(queuedExecuted::incrementAndGet);
+      queued.countDown();
+    }).syncUninterruptibly();
+    revokeOnOwner.syncUninterruptibly();
+
+    observer.eventLoop().submit(() -> room.runOnOwner(crossExecuted::incrementAndGet))
+        .syncUninterruptibly();
+    owner.channel().eventLoop().submit(() -> {
+      need(queuedExecuted.get() == 0, "queued runOnOwner callback ran after session revoke");
+      need(directExecuted.get() == 0, "same-thread runOnOwner callback ran after session revoke");
+      need(crossExecuted.get() == 0, "cross-thread runOnOwner callback ran after session revoke");
+      owner.leaveStageRoom();
+      need(owner.stageRoom() != room, "revoked session leaveStageRoom did not publish fresh room");
+      need(combat.monsterHp(9001) < 0.0, "retireDeparting did not clear monster HP for revoked session");
+    }).syncUninterruptibly();
+  }
+
   public static void main(String[] args) {
     var accepting = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
     var owners = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
@@ -267,6 +308,7 @@ public final class StageRoomOwnerLaneRegression {
       boolean legacy = args.length > 0 && args[0].equals("legacy");
       verifyLiveMonitor(owner, observer, legacy);
       verifyDetachedMonitor(observer);
+      revokedOwnerBlocksCallbacksAndRetiresCleanly(owner, observer);
       System.out.println("settlement witness: boss=505703, epoch=0, detached monitor held; legacy=" + legacy);
       channel.close().syncUninterruptibly();
       observer.close().syncUninterruptibly();

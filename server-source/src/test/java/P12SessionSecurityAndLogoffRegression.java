@@ -60,6 +60,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.LoginRateLimiter;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 
 public final class P12SessionSecurityAndLogoffRegression {
@@ -1045,6 +1046,60 @@ public final class P12SessionSecurityAndLogoffRegression {
     check(registry.claim("local-game", "alice", freshAlice), "作废后 alice 重新签发的票据可正常 claim");
   }
 
+  @SuppressWarnings("unchecked")
+  private static void testEvictDeadSessionReleasesMixedCaseAccountOwnership() throws Exception {
+    SessionManager sm = new SessionManager();
+    Field activeByAccountField = SessionManager.class.getDeclaredField("activeGameByAccount");
+    activeByAccountField.setAccessible(true);
+    Map<String, Session> activeByAccount = (Map<String, Session>) activeByAccountField.get(sm);
+
+    // 1. 混合大小写账号死会话经 sm.all() 驱逐后，activeGameByAccount 不再残留。
+    EmbeddedChannel chAll = new EmbeddedChannel();
+    try {
+      Session deadAll = new Session("dead-mixed-all", chAll, Stage.GAME);
+      deadAll.account("AliceMixed");
+      sm.add(deadAll);
+      check(sm.claimAccountOwnership(deadAll) == null, "AliceMixed 首次认领账号所有权应无前任");
+      check(activeByAccount.get("alicemixed") == deadAll, "claimAccountOwnership 应以小写归一化键登记");
+
+      chAll.close().syncUninterruptibly();
+      check(!deadAll.isLive(), "关闭通道后死会话 isLive() 应为 false");
+      check(sm.all().isEmpty(), "sm.all() 应驱逐已失活会话并返回空集合");
+      check(sm.size() == 0, "sm.all() 驱逐后主表 size() 应为 0");
+      check(
+          !activeByAccount.containsKey("alicemixed"),
+          "sm.all() 驱逐混合大小写死会话后 activeGameByAccount 不得残留归一化键");
+      check(
+          sm.activeAccountOwner("AliceMixed") == null,
+          "sm.all() 驱逐后 activeAccountOwner(\"AliceMixed\") 必须返回 null");
+    } finally {
+      chAll.finishAndReleaseAll();
+    }
+
+    // 2. 混合大小写账号死会话经 sm.byStage(Stage.GAME) 驱逐后，activeGameByAccount 同样不再残留。
+    EmbeddedChannel chStage = new EmbeddedChannel();
+    try {
+      Session deadStage = new Session("dead-mixed-stage", chStage, Stage.GAME);
+      deadStage.account("BobMixed");
+      sm.add(deadStage);
+      check(sm.claimAccountOwnership(deadStage) == null, "BobMixed 首次认领账号所有权应无前任");
+      check(activeByAccount.get("bobmixed") == deadStage, "BobMixed 应以小写归一化键登记");
+
+      chStage.close().syncUninterruptibly();
+      check(!deadStage.isLive(), "关闭通道后 BobMixed isLive() 应为 false");
+      check(sm.byStage(Stage.GAME).isEmpty(), "sm.byStage(Stage.GAME) 应驱逐失活会话");
+      check(sm.size() == 0, "sm.byStage 驱逐后主表 size() 应为 0");
+      check(
+          !activeByAccount.containsKey("bobmixed"),
+          "sm.byStage 驱逐混合大小写死会话后 activeGameByAccount 不得残留归一化键");
+      check(
+          sm.activeAccountOwner("BobMixed") == null,
+          "sm.byStage 驱逐后 activeAccountOwner(\"BobMixed\") 必须返回 null");
+    } finally {
+      chStage.finishAndReleaseAll();
+    }
+  }
+
   private static void testLogoffAndDisconnectSwitchTicketRevocation(Path dir) throws Exception {
     Path dbPath = dir.resolve("switch-revoke.db");
     Path resDir = Files.isDirectory(Path.of("resource-minimal"))
@@ -1168,6 +1223,7 @@ public final class P12SessionSecurityAndLogoffRegression {
         testCaptchaStatefulLifecycle(unitDb);
         testRefreshLicenseDeadStubCleaned(unitDb);
         testAccountRegistryRevokeByAccount();
+        testEvictDeadSessionReleasesMixedCaseAccountOwnership();
         P12WaveRouter.flushBatchEngine(unitDb);
         check(
             P12WaveRouter.batchEngineFor(unitDb).errors() == 0L,
