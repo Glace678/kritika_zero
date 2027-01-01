@@ -9,12 +9,15 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.EquipmentActionCodec;
@@ -33,6 +36,9 @@ public final class EquipmentActionDao {
     try (Connection connection = this.db.open();
         Statement statement = connection.createStatement()) {
       statement.execute("PRAGMA busy_timeout=5000");
+      if (enabled) {
+        ensureIsBoundColumn(connection);
+      }
       try (WriteTxn txn = new WriteTxn(connection)) {
         Change result = apply(connection, request, changeId, enabled);
         txn.commit();
@@ -52,6 +58,7 @@ public final class EquipmentActionDao {
     try (Connection connection = db.open();
         Statement statement = connection.createStatement()) {
       statement.execute("PRAGMA busy_timeout=5000");
+      ensureIsBoundColumn(connection);
       try (WriteTxn txn = new WriteTxn(connection)) {
         var firstRequest = ownedRequest(connection, character, first);
         var secondRequest = ownedRequest(connection, character, second);
@@ -63,6 +70,31 @@ public final class EquipmentActionDao {
     } catch (Exception failure) {
       throw new IllegalStateException("Equipment pair rolled back", failure);
     }
+  }
+
+  private static void ensureIsBoundColumn(Connection connection) throws SQLException {
+    if (!TradeModels.tableExists(connection, "character_inventory")) {
+      return;
+    }
+    if (TradeModels.columnExists(connection, "character_inventory", "is_bound")) {
+      return;
+    }
+    try (Statement ddl = connection.createStatement()) {
+      ddl.execute(
+          "ALTER TABLE character_inventory ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+    } catch (SQLException failure) {
+      if (isDuplicateColumnError(failure)
+          && TradeModels.columnExists(connection, "character_inventory", "is_bound")) {
+        return;
+      }
+      throw failure;
+    }
+  }
+
+  private static boolean isDuplicateColumnError(SQLException failure) {
+    String message = failure.getMessage();
+    return message != null
+        && message.toLowerCase(Locale.ROOT).contains("duplicate column name");
   }
 
   static EquipmentActionCodec.Request ownedRequest(
@@ -184,16 +216,14 @@ public final class EquipmentActionDao {
     if (previous != null) {
       moveToBag(connection, role, previous, tab, bagSlot);
     }
+    if (bindOnEquip) {
+      ensureIsBoundColumn(connection);
+    }
     String expireClause =
-        org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time")
+        TradeModels.columnExists(connection, "character_inventory", "expire_time")
             ? " AND (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))"
             : "";
-    String bindClause =
-        bindOnEquip
-                && org.jfzr.economy.TradeModels.columnExists(
-                    connection, "character_inventory", "is_bound")
-            ? ",is_bound=1"
-            : "";
+    String bindClause = bindOnEquip ? ",is_bound=1" : "";
     try (var update = connection.prepareStatement(
         "UPDATE character_inventory SET equipped=1,slot_index=-1,slot_key=0"
             + bindClause
