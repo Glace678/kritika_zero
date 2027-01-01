@@ -182,13 +182,14 @@ final class P12CashShop {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    long expectedAccountId = clientSession != null ? clientSession.accountId() : 0L;
     String expectedAccount = resolveExpectedAccount(clientSession);
     if (opcode == OP_CASHSHOP_PERIOD_PKG_REWARD) {
       claimPeriodPackageReward(stateDao, characterId, clientSession, packet, overrides);
       return;
     }
     if (handleCashShopEntitlements(
-        stateDao, characterId, expectedAccount, opcode, packet, overrides)) {
+        stateDao, characterId, expectedAccountId, expectedAccount, opcode, packet, overrides)) {
       return;
     }
     if (opcode == OP_CASHSHOP_BOOKMARK_FONT && packet.bodyLength() >= 5) {
@@ -558,6 +559,7 @@ final class P12CashShop {
   private static boolean handleCashShopEntitlements(
       P12WaveStateDao stateDao,
       int characterId,
+      long expectedAccountId,
       String expectedAccount,
       int opcode,
       Packet packet,
@@ -568,24 +570,8 @@ final class P12CashShop {
       return true;
     }
     if (opcode == OP_CASHSHOP_USE_COUPON) {
-      long couponId = 0L;
-      long targetOid = 0L;
-      if (packet.bodyLength() >= 12) {
-        PacketReader reader = new PacketReader(packet.body());
-        couponId = reader.u64();
-        targetOid = reader.u32();
-      } else if (packet.bodyLength() >= 8) {
-        PacketReader reader = new PacketReader(packet.body());
-        couponId = reader.u32();
-        targetOid = reader.u32();
-      } else if (packet.bodyLength() >= 4) {
-        couponId = new PacketReader(packet.body()).u32();
-      }
-      boolean consumed =
-          P12EntitlementTransactions.useDiscountCouponAtomic(
-              stateDao, characterId, couponId, targetOid);
-      overrides.put("Result", consumed ? 0 : 1);
-      return true;
+      return handleUseDiscountCoupon(
+          stateDao, characterId, expectedAccountId, expectedAccount, packet, overrides);
     }
     if (opcode == OP_CASHSHOP_BUY_CUSTOM) {
       return purchaseCustomPackage(stateDao, characterId, expectedAccount, packet, overrides);
@@ -599,6 +585,40 @@ final class P12CashShop {
     }
     return handleCashShopExtraEntitlements(
         stateDao, characterId, expectedAccount, opcode, packet, overrides);
+  }
+
+  private static boolean handleUseDiscountCoupon(
+      P12WaveStateDao stateDao,
+      int characterId,
+      long expectedAccountId,
+      String expectedAccount,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (expectedAccountId <= 0L) {
+      overrides.put("Result", 1);
+      return true;
+    }
+    long couponId = 0L;
+    long targetOid = 0L;
+    if (packet.bodyLength() >= 12) {
+      PacketReader reader = new PacketReader(packet.body());
+      couponId = reader.u64();
+      targetOid = reader.u32();
+    } else if (packet.bodyLength() >= 8) {
+      PacketReader reader = new PacketReader(packet.body());
+      couponId = reader.u32();
+      targetOid = reader.u32();
+    } else if (packet.bodyLength() >= 4) {
+      couponId = new PacketReader(packet.body()).u32();
+    }
+    boolean consumed =
+        P12EntitlementTransactions.useDiscountCouponAtomic(
+            stateDao, characterId, couponId, targetOid, expectedAccountId, expectedAccount);
+    overrides.put("Result", consumed ? 0 : 1);
+    if (consumed) {
+      overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
+    }
+    return true;
   }
 
   private static boolean handleCashShopExtraEntitlements(

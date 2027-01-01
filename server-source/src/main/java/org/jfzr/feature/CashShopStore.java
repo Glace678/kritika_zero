@@ -177,6 +177,19 @@ final class CashShopStore {
       String productId,
       int quantity)
       throws SQLException {
+    grantStorageRewardInTx(
+        connection, characterId, fallbackItemRowId, itemId, productId, quantity, 0L);
+  }
+
+  static long grantStorageRewardInTx(
+      Connection connection,
+      long characterId,
+      long fallbackItemRowId,
+      String itemId,
+      String productId,
+      int quantity,
+      long purchaseLogId)
+      throws SQLException {
     if (characterId <= 0L || itemId == null || itemId.isBlank() || quantity <= 0) {
       throw new BusinessRejectionException("Invalid cash storage reward");
     }
@@ -193,7 +206,7 @@ final class CashShopStore {
     String sql =
         "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
             + "status,tab,slot_index,stack_count,purchase_log_id)"
-            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,NULL)";
+            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?)";
     try (PreparedStatement insertStorage = connection.prepareStatement(sql)) {
       insertStorage.setLong(1, characterId);
       insertStorage.setLong(2, itemRowId);
@@ -201,8 +214,14 @@ final class CashShopStore {
       insertStorage.setString(4, productId);
       insertStorage.setInt(5, slot);
       insertStorage.setInt(6, quantity);
+      if (purchaseLogId > 0L) {
+        insertStorage.setLong(7, purchaseLogId);
+      } else {
+        insertStorage.setNull(7, java.sql.Types.INTEGER);
+      }
       insertStorage.executeUpdate();
     }
+    return P12EntitlementTransactions.lastInsertRowId(connection);
   }
 
   private static int readCharacterLevelSafe(Connection connection, long characterId)
@@ -619,6 +638,30 @@ final class CashShopStore {
         "INTEGER NOT NULL DEFAULT 0");
     ensureColumn(
         connection, "cash_purchase_order_meta", "created_at", "INTEGER NOT NULL DEFAULT 0");
+  }
+
+  static void recordPurchaseOrderMetaInTx(
+      Connection connection,
+      long storageId,
+      long purchaseLogId,
+      long accountId,
+      long characterId,
+      String productId,
+      int pricePoint,
+      int cashCost,
+      int boundCost)
+      throws SQLException {
+    ensurePurchaseRefundSchema(connection);
+    insertOrderMeta(
+        connection,
+        storageId,
+        purchaseLogId,
+        accountId,
+        characterId,
+        productId,
+        pricePoint,
+        cashCost,
+        boundCost);
   }
 
   private static void insertOrderMeta(
