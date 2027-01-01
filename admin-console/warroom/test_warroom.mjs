@@ -10,8 +10,11 @@ import {
   GENESIS_HASH,
   SOURCE_SHAPES,
   VERIFY_STATUS,
+  buildForensicsBundlePayload,
+  isV2Detail,
   javaDouble,
   normalizeEvidenceList,
+  parseDetailPayload,
   serializeAdminSupportJson,
   sha256Hex,
   verifyEvidenceChain,
@@ -254,4 +257,143 @@ test('主控三态集成：mock 与离线取证包 JSON 解析流程验证', asy
   const offlineResult = await controller.loadOfflineBundleText(JSON.stringify(bundle));
   assert.equal(offlineResult.report.status, VERIFY_STATUS.VERIFIED);
   assert.equal(offlineResult.healthState.reviewFamily.metrics.reviewStreams, 2);
+});
+
+test('向量 E：R4 v2 黄金向量验真、扩展字段提取与单字段篡改检出', async () => {
+  const detail1 =
+    '{"v":2,"observed":1420.5,"allowed":1000.0,"hard":false,"weight":42.0,"account":"cheater_01","ip":"203.0.113.9","ban_id":0}';
+  const detail2 =
+    '{"v":2,"observed":15000.0,"allowed":1000.0,"hard":true,"weight":100.0,"account":"cheater_01","ip":"203.0.113.9","ban_id":77}';
+  const digest1 = 'ff256377bfe99154685be82181ce459e39a21f02e3e9c2e8096fdea1fcf1d187';
+  const digest2 = '7a531420b22648798df85cabdd247dbef17a8d3fe16c33a0f2316dc232ff4ea9';
+
+  assert.equal(isV2Detail(detail1), true);
+  assert.equal(isV2Detail('[1420.5,1000.0,false]'), false);
+  assert.equal(parseDetailPayload(detail1).detailVersion, 2);
+
+  const v2Chain = [
+    {
+      id: 1,
+      at: 1735600001000,
+      owner: 90001,
+      category: 'SPEED',
+      score: 42.0,
+      verdict: 'OBSERVE',
+      detail: detail1,
+      previous: GENESIS_HASH,
+      digest: digest1,
+    },
+    {
+      id: 2,
+      at: 1735600002000,
+      owner: 90001,
+      category: 'SPEED',
+      score: 100.0,
+      verdict: 'AUTO_SUSPEND',
+      detail: detail2,
+      previous: digest1,
+      digest: digest2,
+    },
+  ];
+
+  const okReport = await verifyEvidenceChain({ evidenceChain: v2Chain });
+  assert.equal(okReport.status, VERIFY_STATUS.VERIFIED);
+  assert.equal(okReport.checkedCount, 2);
+  assert.deepEqual(okReport.parseWarnings, []);
+  assert.equal(okReport.records[0].detailVersion, 2);
+  assert.equal(okReport.records[0].observed, 1420.5);
+  assert.equal(okReport.records[0].allowance, 1000);
+  assert.equal(okReport.records[0].hard, false);
+  assert.equal(okReport.records[0].weight, 42);
+  assert.equal(okReport.records[0].account, 'cheater_01');
+  assert.equal(okReport.records[0].ip, '203.0.113.9');
+  assert.equal(okReport.records[0].banId, 0);
+  assert.equal(okReport.records[1].hard, true);
+  assert.equal(okReport.records[1].banId, 77);
+
+  // 篡改 detail.hard
+  const tamperHard = v2Chain.map((r) =>
+    r.id === 1 ? { ...r, detail: r.detail.replace('"hard":false', '"hard":true') } : { ...r },
+  );
+  const hardReport = await verifyEvidenceChain({ evidenceChain: tamperHard });
+  assert.equal(hardReport.status, VERIFY_STATUS.BROKEN);
+  assert.equal(hardReport.brokenRecordId, 1);
+
+  // 篡改 detail.ban_id
+  const tamperBanId = v2Chain.map((r) =>
+    r.id === 2 ? { ...r, detail: r.detail.replace('"ban_id":77', '"ban_id":78') } : { ...r },
+  );
+  const banIdReport = await verifyEvidenceChain({ evidenceChain: tamperBanId });
+  assert.equal(banIdReport.status, VERIFY_STATUS.BROKEN);
+  assert.equal(banIdReport.brokenRecordId, 2);
+
+  // 篡改外层 score
+  const tamperScore = v2Chain.map((r) => (r.id === 2 ? { ...r, score: 99.0 } : { ...r }));
+  const scoreReport = await verifyEvidenceChain({ evidenceChain: tamperScore });
+  assert.equal(scoreReport.status, VERIFY_STATUS.BROKEN);
+  assert.equal(scoreReport.brokenRecordId, 2);
+});
+
+test('向量 F：v1+v2 混合证据链逐条切换 7/8 元素载荷验真通过', async () => {
+  const rec1 = {
+    id: 1,
+    at: 1735600010000,
+    owner: 91001,
+    category: 'SPEED',
+    score: 35.0,
+    verdict: 'OBSERVE',
+    detail: '[1200.0,1000.0,false]',
+    previous: GENESIS_HASH,
+  };
+  rec1.digest = await sha256Hex(buildForensicsBundlePayload(rec1));
+
+  const rec2 = {
+    id: 2,
+    at: 1735600020000,
+    owner: 91001,
+    category: 'SPEED',
+    score: 100.0,
+    verdict: 'AUTO_SUSPEND',
+    detail:
+      '{"v":2,"observed":15000.0,"allowed":1000.0,"hard":true,"weight":100.0,"account":"mixed_01","ip":"198.51.100.2","ban_id":5}',
+    previous: rec1.digest,
+  };
+  rec2.digest = await sha256Hex(buildForensicsBundlePayload(rec2));
+
+  const report = await verifyEvidenceChain({ evidenceChain: [rec2, rec1] });
+  assert.equal(report.status, VERIFY_STATUS.VERIFIED);
+  assert.equal(report.checkedCount, 2);
+  assert.deepEqual(report.parseWarnings, []);
+  assert.equal(report.records[0].detailVersion, 1);
+  assert.equal(report.records[1].detailVersion, 2);
+  assert.equal(report.records[1].hard, true);
+  assert.equal(report.records[1].banId, 5);
+});
+
+test('向量 G：ConsoleData SQLite 回退 v2 行准确还原 hard=true 并诚实标为 PARTIAL_DB_FALLBACK', async () => {
+  const v2Fallback = [
+    {
+      id: 99,
+      at: 1735600030000,
+      owner: 92001,
+      category: 'DAMAGE',
+      score: 105.0,
+      verdict: 'AUTO_SUSPEND',
+      detail:
+        '{"v":2,"observed":999999.0,"allowed":120000.0,"hard":true,"weight":105.0,"account":"burst_01","ip":"198.51.100.9","ban_id":12}',
+      digest: 'e'.repeat(64),
+    },
+  ];
+  const report = await verifyEvidenceChain(v2Fallback);
+  assert.equal(report.status, VERIFY_STATUS.PARTIAL_DB_FALLBACK);
+  assert.equal(report.sourceShape, SOURCE_SHAPES.SQLITE_FALLBACK);
+  assert.deepEqual(report.parseWarnings, []);
+  assert.equal(report.records[0].detailVersion, 2);
+  assert.equal(report.records[0].observed, 999999);
+  assert.equal(report.records[0].allowance, 120000);
+  assert.equal(report.records[0].hard, true);
+  assert.equal(report.records[0].weight, 105);
+  assert.equal(report.records[0].account, 'burst_01');
+  assert.equal(report.records[0].ip, '198.51.100.9');
+  assert.equal(report.records[0].banId, 12);
 });

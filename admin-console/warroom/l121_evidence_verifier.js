@@ -106,44 +106,68 @@ export async function sha256Hex(text) {
 }
 
 function toFiniteNumberOrNull(value) {
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    return value;
-  }
-  return null;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-function parseDetailTuple(detailRaw) {
+function toStringOrNull(value) {
+  return typeof value === 'string' ? value : null;
+}
+
+/** 精确对齐 FairPlayEnforcementEngine.java:L425-L426 的 v2 detail 前缀判定。 */
+export function isV2Detail(detailRaw) {
+  return typeof detailRaw === 'string' && detailRaw.startsWith('{"v":2,');
+}
+
+function emptyParsedDetail(parseWarning) {
+  return {
+    detailVersion: null,
+    observed: null,
+    allowance: null,
+    hard: null,
+    weight: null,
+    account: null,
+    ip: null,
+    banId: null,
+    parseWarning,
+  };
+}
+
+/** 解析 v1 三元组数组或 v2 扩展 JSON 对象 detail，永不抛出未捕获异常。 */
+export function parseDetailPayload(detailRaw) {
   if (typeof detailRaw !== 'string') {
-    return {
-      observed: null,
-      allowance: null,
-      hard: null,
-      parseWarning: 'detail 字段缺失或非字符串',
-    };
+    return emptyParsedDetail('detail 字段缺失或非字符串');
   }
   try {
     const parsed = JSON.parse(detailRaw);
-    if (!Array.isArray(parsed) || parsed.length < 3) {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.v === 2) {
       return {
-        observed: null,
-        allowance: null,
-        hard: null,
-        parseWarning: 'detail JSON 非三元组数组',
+        detailVersion: 2,
+        observed: toFiniteNumberOrNull(parsed.observed),
+        allowance: toFiniteNumberOrNull(parsed.allowed),
+        hard: typeof parsed.hard === 'boolean' ? parsed.hard : null,
+        weight: toFiniteNumberOrNull(parsed.weight),
+        account: toStringOrNull(parsed.account),
+        ip: toStringOrNull(parsed.ip),
+        banId: toFiniteNumberOrNull(parsed.ban_id),
+        parseWarning: null,
       };
     }
-    return {
-      observed: toFiniteNumberOrNull(parsed[0]),
-      allowance: toFiniteNumberOrNull(parsed[1]),
-      hard: typeof parsed[2] === 'boolean' ? parsed[2] : null,
-      parseWarning: null,
-    };
+    if (Array.isArray(parsed) && parsed.length >= 3) {
+      return {
+        detailVersion: 1,
+        observed: toFiniteNumberOrNull(parsed[0]),
+        allowance: toFiniteNumberOrNull(parsed[1]),
+        hard: typeof parsed[2] === 'boolean' ? parsed[2] : null,
+        weight: null,
+        account: null,
+        ip: null,
+        banId: null,
+        parseWarning: null,
+      };
+    }
+    return emptyParsedDetail('detail JSON 非 v1 三元组数组或 v2 对象');
   } catch (err) {
-    return {
-      observed: null,
-      allowance: null,
-      hard: null,
-      parseWarning: `detail JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    return emptyParsedDetail(`detail JSON 解析失败: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -197,6 +221,11 @@ export function normalizeEvidenceRecord(row, options = {}) {
     detectLatencyMs,
     sourceShape,
     detail: typeof safeRow.detail === 'string' ? safeRow.detail : null,
+    detailVersion: null,
+    weight: null,
+    account: null,
+    ip: null,
+    banId: null,
     parseWarning: null,
   };
 
@@ -209,12 +238,17 @@ export function normalizeEvidenceRecord(row, options = {}) {
     };
   }
 
-  const unpacked = parseDetailTuple(safeRow.detail);
+  const unpacked = parseDetailPayload(safeRow.detail);
   return {
     ...base,
+    detailVersion: unpacked.detailVersion,
     observed: unpacked.observed ?? toFiniteNumberOrNull(safeRow.observed),
     allowance: unpacked.allowance ?? toFiniteNumberOrNull(safeRow.allowance),
     hard: unpacked.hard ?? resolveHardFlag(safeRow, score, options),
+    weight: unpacked.weight,
+    account: unpacked.account,
+    ip: unpacked.ip,
+    banId: unpacked.banId,
     parseWarning: unpacked.parseWarning,
   };
 }
@@ -244,7 +278,7 @@ function sortByIdAscending(records) {
   });
 }
 
-function buildSessionMemoryPayload(record) {
+export function buildSessionMemoryPayload(record) {
   return serializeAdminSupportJson({
     id: record.id,
     at: record.at,
@@ -258,7 +292,7 @@ function buildSessionMemoryPayload(record) {
   });
 }
 
-function buildForensicsBundlePayload(record) {
+export function buildForensicsBundlePayload(record) {
   const detailText =
     typeof record.detail === 'string'
       ? record.detail
@@ -267,7 +301,7 @@ function buildForensicsBundlePayload(record) {
           javaDouble(record.allowance ?? 0),
           Boolean(record.hard),
         ]);
-  return serializeAdminSupportJson([
+  const baseFields = [
     record.at,
     record.owner,
     record.category,
@@ -275,7 +309,8 @@ function buildForensicsBundlePayload(record) {
     record.verdict,
     detailText,
     record.previous,
-  ]);
+  ];
+  return serializeAdminSupportJson(isV2Detail(detailText) ? ['v2', ...baseFields] : baseFields);
 }
 
 function collectWarnings(records) {
@@ -284,36 +319,38 @@ function collectWarnings(records) {
     .map((rec) => ({ id: rec.id, warning: rec.parseWarning }));
 }
 
+function makeVerifyReport(status, sourceShape, ordered, parseWarnings, extra = {}) {
+  return {
+    status,
+    sourceShape,
+    checkedCount: extra.checkedCount ?? 0,
+    brokenRecordId: extra.brokenRecordId ?? null,
+    expectedDigest: extra.expectedDigest ?? null,
+    actualDigest: extra.actualDigest ?? null,
+    windowTruncated: extra.windowTruncated ?? false,
+    parseWarnings,
+    reason: extra.reason ?? '',
+    records: ordered,
+  };
+}
+
 function verifyFallbackOnly(ordered, parseWarnings) {
   for (let i = 0; i < ordered.length; i += 1) {
     const rec = ordered[i];
     if (typeof rec.digest !== 'string' || !HEX_64_PATTERN.test(rec.digest)) {
-      return {
-        status: VERIFY_STATUS.BROKEN,
-        sourceShape: SOURCE_SHAPES.SQLITE_FALLBACK,
+      return makeVerifyReport(VERIFY_STATUS.BROKEN, SOURCE_SHAPES.SQLITE_FALLBACK, ordered, parseWarnings, {
         checkedCount: i,
         brokenRecordId: rec.id,
         expectedDigest: '<64-char lowercase hex>',
         actualDigest: rec.digest ?? null,
-        windowTruncated: false,
-        parseWarnings,
         reason: `数据库回退记录 #${rec.id ?? i} 的 digest 格式非法，非 64 位小写十六进制`,
-        records: ordered,
-      };
+      });
     }
   }
-  return {
-    status: VERIFY_STATUS.PARTIAL_DB_FALLBACK,
-    sourceShape: SOURCE_SHAPES.SQLITE_FALLBACK,
+  return makeVerifyReport(VERIFY_STATUS.PARTIAL_DB_FALLBACK, SOURCE_SHAPES.SQLITE_FALLBACK, ordered, parseWarnings, {
     checkedCount: ordered.length,
-    brokenRecordId: null,
-    expectedDigest: null,
-    actualDigest: null,
-    windowTruncated: false,
-    parseWarnings,
     reason: '数据库回退视图未返回 previous 列，仅校验 digest 格式，未伪造全链验真',
-    records: ordered,
-  };
+  });
 }
 
 function checkFirstPrevious(first, shape) {
@@ -338,27 +375,15 @@ function checkFirstPrevious(first, shape) {
 
 /** 校验双形态实盘证据或离线取证包的 SHA-256 哈希链。 */
 export async function verifyEvidenceChain(input, options = {}) {
-  const normalized = normalizeEvidenceList(input, options);
-  const ordered = sortByIdAscending(normalized);
+  const ordered = sortByIdAscending(normalizeEvidenceList(input, options));
   const parseWarnings = collectWarnings(ordered);
 
   if (ordered.length === 0) {
-    return {
-      status: VERIFY_STATUS.VERIFIED,
-      sourceShape: SOURCE_SHAPES.SESSION_MEMORY,
-      checkedCount: 0,
-      brokenRecordId: null,
-      expectedDigest: null,
-      actualDigest: null,
-      windowTruncated: false,
-      parseWarnings,
+    return makeVerifyReport(VERIFY_STATUS.VERIFIED, SOURCE_SHAPES.SESSION_MEMORY, ordered, parseWarnings, {
       reason: '当前窗口暂无异常证据记录',
-      records: ordered,
-    };
+    });
   }
-
-  const missingPrevious = ordered.some((rec) => !rec.previous);
-  if (missingPrevious) {
+  if (ordered.some((rec) => !rec.previous)) {
     return verifyFallbackOnly(ordered, parseWarnings);
   }
 
@@ -366,35 +391,26 @@ export async function verifyEvidenceChain(input, options = {}) {
   const windowTruncated = ordered[0].id !== null && ordered[0].id > 1;
   const firstCheck = checkFirstPrevious(ordered[0], dominantShape);
   if (!firstCheck.ok) {
-    return {
-      status: VERIFY_STATUS.BROKEN,
-      sourceShape: dominantShape,
-      checkedCount: 0,
+    return makeVerifyReport(VERIFY_STATUS.BROKEN, dominantShape, ordered, parseWarnings, {
       brokenRecordId: ordered[0].id,
       expectedDigest: firstCheck.expectedDigest,
       actualDigest: firstCheck.actualDigest,
       windowTruncated,
-      parseWarnings,
       reason: firstCheck.reason,
-      records: ordered,
-    };
+    });
   }
 
   for (let i = 0; i < ordered.length; i += 1) {
     const rec = ordered[i];
     if (i > 0 && rec.previous !== ordered[i - 1].digest) {
-      return {
-        status: VERIFY_STATUS.BROKEN,
-        sourceShape: dominantShape,
+      return makeVerifyReport(VERIFY_STATUS.BROKEN, dominantShape, ordered, parseWarnings, {
         checkedCount: i,
         brokenRecordId: rec.id,
         expectedDigest: ordered[i - 1].digest,
         actualDigest: rec.previous,
         windowTruncated,
-        parseWarnings,
         reason: `记录 #${rec.id ?? i} 的 previous 与前序 digest 断裂`,
-        records: ordered,
-      };
+      });
     }
     const payload =
       rec.sourceShape === SOURCE_SHAPES.SESSION_MEMORY
@@ -402,32 +418,21 @@ export async function verifyEvidenceChain(input, options = {}) {
         : buildForensicsBundlePayload(rec);
     const computed = await sha256Hex(payload);
     if (computed !== rec.digest) {
-      return {
-        status: VERIFY_STATUS.BROKEN,
-        sourceShape: dominantShape,
+      return makeVerifyReport(VERIFY_STATUS.BROKEN, dominantShape, ordered, parseWarnings, {
         checkedCount: i,
         brokenRecordId: rec.id,
         expectedDigest: computed,
         actualDigest: rec.digest,
         windowTruncated,
-        parseWarnings,
         reason: `记录 #${rec.id ?? i} 的 SHA-256 摘要不匹配`,
-        records: ordered,
-      };
+      });
     }
   }
 
   const windowNote = windowTruncated ? '（100 条滑动窗口已截断早期记录，首条锚定有效 64 位前驱哈希）' : '';
-  return {
-    status: VERIFY_STATUS.VERIFIED,
-    sourceShape: dominantShape,
+  return makeVerifyReport(VERIFY_STATUS.VERIFIED, dominantShape, ordered, parseWarnings, {
     checkedCount: ordered.length,
-    brokenRecordId: null,
-    expectedDigest: null,
-    actualDigest: null,
     windowTruncated,
-    parseWarnings,
     reason: `已完成 ${ordered.length} 条证据链 SHA-256 逐行验真${windowNote}`,
-    records: ordered,
-  };
+  });
 }

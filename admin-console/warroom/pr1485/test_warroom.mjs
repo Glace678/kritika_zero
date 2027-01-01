@@ -8,6 +8,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import {
+  buildSessionMemoryPayload,
+  sha256Hex,
+} from '../l121_evidence_verifier.js';
 import { IncrementalList } from './l121_dom_safe.js';
 import {
   FAIRPLAY_LATENCY_NA_LABEL,
@@ -204,32 +208,33 @@ function runIncrementalDomTest() {
 
 async function runFairPlayDualShapeTest() {
   const genesis = '0'.repeat(64);
-  const sampleA = [
-    {
-      id: 102,
-      at: 1735580020,
-      owner: 100401,
-      category: 'SPEED',
-      observed: 22.5,
-      allowance: 11.0,
-      verdict: 'CORRECT',
-      score: 68.5,
-      previous: 'a'.repeat(64),
-      digest: 'b'.repeat(64),
-    },
-    {
-      id: 101,
-      at: 1735580010,
-      owner: 100401,
-      category: 'CLOCK',
-      observed: 1.4,
-      allowance: 1.05,
-      verdict: 'OBSERVE',
-      score: 36.0,
-      previous: genesis,
-      digest: 'a'.repeat(64),
-    },
-  ];
+  const rec101 = {
+    id: 101,
+    at: 1735580010,
+    owner: 100401,
+    category: 'CLOCK',
+    observed: 1.4,
+    allowance: 1.05,
+    verdict: 'OBSERVE',
+    score: 36.0,
+    previous: genesis,
+  };
+  rec101.digest = await sha256Hex(buildSessionMemoryPayload(rec101));
+
+  const rec102 = {
+    id: 102,
+    at: 1735580020,
+    owner: 100401,
+    category: 'SPEED',
+    observed: 22.5,
+    allowance: 11.0,
+    verdict: 'CORRECT',
+    score: 68.5,
+    previous: rec101.digest,
+  };
+  rec102.digest = await sha256Hex(buildSessionMemoryPayload(rec102));
+
+  const sampleA = [rec102, rec101];
   const sampleB = [
     {
       id: 88,
@@ -242,9 +247,23 @@ async function runFairPlayDualShapeTest() {
       digest: 'c'.repeat(64),
     },
   ];
+  const sampleBV2 = [
+    {
+      id: 89,
+      at: 1735579500,
+      owner: 100403,
+      category: 'SPEED',
+      score: 108.0,
+      verdict: 'AUTO_SUSPEND',
+      detail:
+        '{"v":2,"observed":15000.0,"allowed":1000.0,"hard":true,"weight":100.0,"account":"cheater_01","ip":"203.0.113.9","ban_id":77}',
+      digest: 'd'.repeat(64),
+    },
+  ];
 
   const normA = normalizeFairPlayRows(sampleA);
   const normB = normalizeFairPlayRows(sampleB);
+  const normBV2 = normalizeFairPlayRows(sampleBV2);
 
   assert.equal(normA[0].chainContinuity, 'FULL_MEMORY_RING');
   assert.equal(normA[0].observed, 22.5);
@@ -255,16 +274,44 @@ async function runFairPlayDualShapeTest() {
   assert.equal(normB[0].hard, true);
   assert.equal(normB[0].chainContinuity, 'PARTIAL_DB_FALLBACK');
 
+  assert.equal(normBV2[0].detailVersion, 2);
+  assert.equal(normBV2[0].observed, 15000);
+  assert.equal(normBV2[0].allowance, 1000);
+  assert.equal(normBV2[0].hard, true);
+  assert.equal(normBV2[0].weight, 100);
+  assert.equal(normBV2[0].account, 'cheater_01');
+  assert.equal(normBV2[0].ip, '203.0.113.9');
+  assert.equal(normBV2[0].banId, 77);
+  assert.equal(normBV2[0].parseWarning, null);
+  assert.equal(normBV2[0].chainContinuity, 'PARTIAL_DB_FALLBACK');
+
   const verifyA = await verifyEvidenceChain(normA[0], normA);
   const verifyB = await verifyEvidenceChain(normB[0], normB);
+  const verifyBV2 = await verifyEvidenceChain(normBV2[0], normBV2);
   assert.equal(verifyA.verified, true);
+  assert.equal(verifyA.status, 'VERIFIED_SHA256');
   assert.equal(verifyB.verified, false);
   assert.equal(verifyB.status, 'PARTIAL_DB_FALLBACK');
+  assert.equal(verifyBV2.verified, false);
+  assert.equal(verifyBV2.status, 'PARTIAL_DB_FALLBACK');
+
+  // 安全回归：前驱连续但摘要或内容被篡改时必须拒绝通过（禁止 LINK_VERIFIED 绕过）
+  const tamperedEntry = { ...normA[0], score: 12.0 };
+  const verifyTampered = await verifyEvidenceChain(tamperedEntry, normA);
+  assert.equal(verifyTampered.verified, false);
+  assert.equal(verifyTampered.status, 'DIGEST_MISMATCH');
 
   return {
     sampleAStatus: verifyA.status,
+    tamperedStatus: verifyTampered.status,
     sampleBContinuity: normB[0].chainContinuity,
     sampleBRestored: { observed: normB[0].observed, allowance: normB[0].allowance, hard: normB[0].hard },
+    sampleBV2Restored: {
+      observed: normBV2[0].observed,
+      allowance: normBV2[0].allowance,
+      hard: normBV2[0].hard,
+      banId: normBV2[0].banId,
+    },
   };
 }
 
