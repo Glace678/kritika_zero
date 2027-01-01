@@ -18,6 +18,9 @@ public final class FrameCodecContainerBoundsRegression {
     verifyOuterLengthInnerHashAndHeartbeatRules();
     verifyValidateBounds();
     verifyTryDecodeBounds();
+    verifyPeekBounds();
+    verifyAssembleBounds();
+    verifyTailBounds();
     System.out.println("frame_codec_container_bounds: all checks passed");
   }
 
@@ -182,6 +185,77 @@ public final class FrameCodecContainerBoundsRegression {
     assertEquals(8, decoded.consumed(), "合法 8 字节帧 consumed 应为 8");
     assertEquals(0x6502, decoded.frame().opcode(), "合法帧 opcode 不一致");
     require(Arrays.equals(new byte[] {0x11, 0x22}, decoded.frame().body()), "合法帧 body 不一致");
+  }
+
+  private static void verifyPeekBounds() {
+    expectIllegalArg("peekTotalLength(null)", () -> FrameCodec.peekTotalLength(null));
+    expectIllegalArg("peekTotalLength(len=0)", () -> FrameCodec.peekTotalLength(new byte[0]));
+    expectIllegalArg("peekTotalLength(len=1)", () -> FrameCodec.peekTotalLength(new byte[1]));
+    assertEquals(
+        6, FrameCodec.peekTotalLength(new byte[] {0x06, 0x00}), "2 字节合法 peekTotalLength");
+
+    expectIllegalArg("peekStreamHash(null)", () -> FrameCodec.peekStreamHash(null));
+    expectIllegalArg("peekStreamHash(len=3)", () -> FrameCodec.peekStreamHash(new byte[3]));
+    assertEquals(
+        FrameCodec.HASH_NETSTREAM,
+        FrameCodec.peekStreamHash(new byte[] {0x06, 0x00, (byte) 0xE0, 0x55}),
+        "4 字节合法 peekStreamHash");
+
+    expectIllegalArg("peekOpcode(null)", () -> FrameCodec.peekOpcode(null));
+    expectIllegalArg("peekOpcode(len=5)", () -> FrameCodec.peekOpcode(new byte[5]));
+    assertEquals(
+        0x1234,
+        FrameCodec.peekOpcode(new byte[] {0x06, 0x00, (byte) 0xE0, 0x55, 0x34, 0x12}),
+        "6 字节合法 peekOpcode");
+  }
+
+  private static void verifyAssembleBounds() {
+    expectIllegalArg(
+        "assemble(null tail)", () -> FrameCodec.assemble(FrameCodec.HASH_NETSTREAM, 0, null));
+    expectIllegalArg(
+        "assemble(len=0)", () -> FrameCodec.assemble(FrameCodec.HASH_NETSTREAM, 0, new byte[0]));
+    expectIllegalArg(
+        "assemble(len=1)", () -> FrameCodec.assemble(FrameCodec.HASH_NETSTREAM, 0, new byte[1]));
+    expectIllegalArg(
+        "assemble(len=65532)",
+        () -> FrameCodec.assemble(FrameCodec.HASH_NETSTREAM, 0, new byte[65532]));
+    expectIllegalArg(
+        "assemble(unknown hash)", () -> FrameCodec.assemble(0x1234, 0, new byte[] {0x01, 0x02}));
+
+    byte[] minFrame = FrameCodec.assemble(FrameCodec.HASH_NETSTREAM, 0, new byte[] {0x34, 0x12});
+    assertEquals(6, minFrame.length, "最小合法 assemble 帧长应为 6");
+    assertEquals(6, FrameCodec.peekTotalLength(minFrame), "最小合法 assemble 声明长度");
+    assertEquals(FrameCodec.HASH_NETSTREAM, FrameCodec.peekStreamHash(minFrame), "最小合法 streamHash");
+    assertEquals(0x1234, FrameCodec.peekOpcode(minFrame), "最小合法 opcode");
+
+    byte[] maxTail = new byte[FrameCodec.MAX_FRAME_U16 - FrameCodec.CRYPT_OFFSET];
+    byte[] maxFrame = FrameCodec.assemble(FrameCodec.HASH_NETSTREAM, 0, maxTail);
+    assertEquals(FrameCodec.MAX_FRAME_U16, maxFrame.length, "最大合法 assemble 帧长应为 65535");
+    assertEquals(FrameCodec.MAX_FRAME_U16, FrameCodec.peekTotalLength(maxFrame), "最大合法声明长度");
+  }
+
+  private static void verifyTailBounds() {
+    expectIllegalArg("tail(-1, empty)", () -> FrameCodec.tail(-1, new byte[0]));
+    expectIllegalArg("tail(MIN_VALUE, null)", () -> FrameCodec.tail(Integer.MIN_VALUE, null));
+    expectIllegalArg("tail(0x10000, empty)", () -> FrameCodec.tail(0x10000, new byte[0]));
+    expectIllegalArg("tail(0x10001, body)", () -> FrameCodec.tail(0x10001, new byte[] {1, 2}));
+    expectIllegalArg(
+        "tail(payload > 65529)",
+        () -> FrameCodec.tail(0x1234, new byte[FrameCodec.MAX_FRAME_U16 - FrameCodec.HEADER_LEN + 1]));
+
+    byte[] zeroNull = FrameCodec.tail(0, null);
+    require(Arrays.equals(new byte[] {0x00, 0x00}, zeroNull), "tail(0, null) 应返回 2 字节操作码数组");
+    byte[] maxOpNull = FrameCodec.tail(0xFFFF, null);
+    require(
+        Arrays.equals(new byte[] {(byte) 0xFF, (byte) 0xFF}, maxOpNull),
+        "tail(0xFFFF, null) 应返回 2 字节操作码数组");
+
+    byte[] maxPayload = new byte[FrameCodec.MAX_FRAME_U16 - FrameCodec.HEADER_LEN];
+    byte[] maxTail = FrameCodec.tail(0xABCD, maxPayload);
+    assertEquals(FrameCodec.MAX_FRAME_U16 - FrameCodec.CRYPT_OFFSET, maxTail.length, "最大合法 tail 长度");
+    byte[] maxFrame = FrameCodec.assemble(FrameCodec.HASH_NETSTREAM, 0xABCD, maxTail);
+    assertEquals(FrameCodec.MAX_FRAME_U16, maxFrame.length, "最大 tail 组装帧长应为 65535");
+    assertEquals(0xABCD, FrameCodec.peekOpcode(maxFrame), "最大 tail 组装帧 opcode 一致");
   }
 
   private static byte[] buildRawFrame(int declaredLength, int streamHash, int opcode, byte[] body) {
