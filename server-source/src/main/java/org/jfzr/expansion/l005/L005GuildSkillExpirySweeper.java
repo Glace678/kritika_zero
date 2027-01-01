@@ -91,6 +91,9 @@ public final class L005GuildSkillExpirySweeper {
   public static GuildDao.SkillLifecycleResult expireGuildSkillsForMember(
       Connection conn, long characterId, String requestedGuildId, String skillId, long nowMs)
       throws SQLException {
+    if (conn == null || characterId <= 0L || !isAliveCharacter(conn, characterId)) {
+      return new GuildDao.SkillLifecycleResult(1, "", "", 0L);
+    }
     GuildDao.ActorGuild actor = GuildDao.loadActorGuild(conn, characterId);
     if (actor == null || actor.novice()) {
       return new GuildDao.SkillLifecycleResult(1, "", "", 0L);
@@ -104,6 +107,22 @@ public final class L005GuildSkillExpirySweeper {
     sweepExpiredSkills(conn, actor.oid(), targetSkill, nowMs);
     long maxExp = maxActiveExpiration(conn, actor.oid(), nowMs);
     return new GuildDao.SkillLifecycleResult(0, actor.id(), actor.playerName(), maxExp);
+  }
+
+  private static boolean isAliveCharacter(Connection conn, long characterId) throws SQLException {
+    if (!GuildDao.hasTable(conn, "game_character")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM game_character ch WHERE ch.id=? AND "
+            + L005GuildAuthorityGuard.aliveCharacterPredicate(conn, "ch")
+            + " LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static String resolveTargetSkill(

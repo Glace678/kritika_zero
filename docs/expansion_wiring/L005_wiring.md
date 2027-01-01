@@ -28,37 +28,27 @@ if (!org.jfzr.expansion.l005.L005GuildAuthorityGuard.canRecruit(
 }
 ```
 
-## 3. 公会技能学习/续期/过期与高危洗点（`SoloGuildProgress.java`）
+## 3. 公会技能学习/续期/过期与高危洗点（`L005GuildSkillDispatcher` 已内置串联）
 
-- 位置：`server-source/src/main/java/org/jfzr/feature/SoloGuildProgress.java`
-  - `learnSkill` (`0x3C2D`, L334)
-  - `extendSkillExpiration` (`0x3D31`, L362)
-  - `expireGuildSkills` (`0x5CBC`, L385)
-  - `resetGuildSkills` (`0x78E9`, L420)
-- 在 `GuildDao.loadOfficerGuild(...)` 之后追加 2 行矩阵守卫（`0x78E9` 默认仅 `MASTER` 允许，除非会长显式授予 `SKILL_RESET`）：
+- 存量 7 键矩阵对齐：`L005GuildAuthorityGuard` 白名单与存量 `1..7` 键完全对齐（`canManageSkills` 映射至存量键 3 `PROMOTION`，`canResetSkills` 映射至存量高危键 6 `DISTRIBUTE_DIA` 且默认仅 `MASTER`），确保 `GuildSync` 零静默丢弃。
+- `L005GuildSkillDispatcher` 内部已自动串联：
+  - `0x3C2D` / `0x3D31`：事务内先验 `L005GuildAuthorityGuard.canManageSkills`；空参在写事务与 DDL 之前直接拦截并单播 `0x7E87`。
+  - `0x78E9`：事务内先验 `L005GuildAuthorityGuard.canResetSkills`（默认仅 `MASTER`），拒绝时单播 `0x7E87`。
+  - `0x5CBC`：委托 `L005GuildSkillExpirySweeper.expireGuildSkillsForMember`，允许存活普通成员仅清理已到期技能、拒绝软删角色且不关闭未到期技能。
+  - `broadcastToGuild`：单条 SQL 批量查询本公会存活 `character_id` 后内存匹配在线 `Session`，消除 N+1 查库。
 
-```java
-// 0x3C2D / 0x3D31 / 0x5CBC:
-if (!org.jfzr.expansion.l005.L005GuildAuthorityGuard.canManageSkills(conn, actor.oid(), characterId)) {
-  return failLifecycle(actor);
-}
+## 4. `0xCA1A` 权限更新白名单校验与事务提交后广播（`GuildExpeditionService.java`）
 
-// 0x78E9 (高危洗点，默认仅 MASTER):
-if (!org.jfzr.expansion.l005.L005GuildAuthorityGuard.canResetSkills(conn, actor.oid(), characterId)) {
-  return failLifecycle(actor);
-}
-```
-
-## 4. `0xCA1A` 权限更新白名单校验与在线快照广播（`GuildExpeditionService.java`）
-
-- 位置：`server-source/src/main/java/org/jfzr/pvp/GuildExpeditionService.java:L1686-L1706`（`handleUpdateManagementAuthority`）
-- 使用 `L005GuildAuthorityGuard.applyAuthorityUpdate(...)` 替代原 `parseUpdateAuthorityRequest` + `loadAuthorizedActor` + `upsertAuthorityEntries`，并在成功后触发 `GuildSync.refreshGuild(ctx, guildOid)` 在线广播：
+- 位置：`server-source/src/main/java/org/jfzr/pvp/GuildExpeditionService.java`（`handleUpdateManagementAuthority`）
+- 严禁在未提交的 `Connection` 内回调 `GuildSync.refreshGuild`（WAL 模式下新连接会读到旧快照）。使用 `Database` 级重载自动先提交 DDL、再执行 `WriteTxn` 提交、最后在事务外触发广播：
 
 ```java
 var res = org.jfzr.expansion.l005.L005GuildAuthorityGuard.applyAuthorityUpdate(
-    conn, 0L, actorCharacterId, body, System.currentTimeMillis(),
+    dao.database(), 0L, actorCharacterId, rawBody, System.currentTimeMillis(),
     guildOid -> org.jfzr.game.GuildSync.refreshGuild(ctx, guildOid));
 ```
+
+- 若调用方已在外层使用 `dao.runAtomic(...)`，请先在事务外调用 `ensureAuthoritySchema(dao.database())`，事务内仅调用纯写入 `writeAuthorityUpdateInTx(conn, ...)`，待 `runAtomic` 提交返回后再根据 `res.committedGuildOid()` 触发 `GuildSync.refreshGuild`。
 
 ## 5. 解散公会清理权限矩阵（`GuildGovernance.java`）
 

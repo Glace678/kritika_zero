@@ -53,13 +53,15 @@ public final class L005GuildSkillCodec {
    * {@code GuildId|wstring; SkillId|wstring; SkillLevel|u32}.
    */
   public static Packet encodeChangeGuildSkillInfo(String guildId, String skillId, int skillLevel) {
+    if (skillLevel < 0) {
+      throw new IllegalArgumentException("skillLevel must be non-negative: " + skillLevel);
+    }
     String safeGuildId = guildId == null ? "" : guildId;
     String safeSkillId = skillId == null ? "" : skillId;
-    int safeLevel = Math.max(0, skillLevel);
     PacketWriter writer = new PacketWriter();
     writer.bytes(RoleListBuilder.wstr(safeGuildId));
     writer.bytes(RoleListBuilder.wstr(safeSkillId));
-    writer.u32(Integer.toUnsignedLong(safeLevel));
+    writer.u32(Integer.toUnsignedLong(skillLevel));
     return new Packet(OP_CHANGE_GUILD_SKILL_INFO, writer.toByteArray());
   }
 

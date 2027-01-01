@@ -45,9 +45,11 @@ public final class L005GuildAuthorityAdversarialTest {
       seedSchemaAndFixtures(conn);
       testDefaultZeroTrustBaseline(conn);
       testWhitelistAndHighBitInjectionZeroDbWrites(conn);
+      testThreeByteTailAndFieldTagValidation(conn);
       testMasterVerificationAndForgeryAttacks(conn);
-      testRevokeRecruitAndSkillManageWithBroadcast(conn);
+      testRevokeRecruitAndSkillManageWithBroadcast(db, conn);
       testExplicitSkillResetGrantAndHighRiskDefenseInDepth(conn);
+      testUncommittedBroadcastRejectedAndPostCommitVisible(db);
       testCleanupDissolvedGuildAuthorityIsolation(conn);
     } finally {
       Files.walk(dir)
@@ -160,11 +162,21 @@ public final class L005GuildAuthorityAdversarialTest {
       throws Exception {
     List<Long> broadcasts = new ArrayList<>();
 
-    // 1. Unknown keyId = 999 via wire payload
+    // 1. Unknown keyId = 999 and non-stock keys 8/9 via wire payload
     byte[] unknownKeyWire = encodeAuthorityWire(Map.of(999, L005GuildAuthorityGuard.AUTH_MASK_MASTER));
     var r1 = L005GuildAuthorityGuard.applyAuthorityUpdate(
         conn, GUILD_A, MASTER_A, unknownKeyWire, 1000L, broadcasts::add);
     assertFalse(r1.accepted(), "Unknown keyId=999 must be rejected");
+    assertFalse(L005GuildAuthorityGuard.isAllowedKeyId(8), "Non-stock key 8 must be rejected");
+    assertFalse(L005GuildAuthorityGuard.isAllowedKeyId(9), "Non-stock key 9 must be rejected");
+    var rKey8 = L005GuildAuthorityGuard.applyAuthorityUpdate(
+        conn, GUILD_A, MASTER_A, encodeAuthorityWire(Map.of(8, L005GuildAuthorityGuard.AUTH_MASK_MASTER)),
+        1000L, broadcasts::add);
+    assertFalse(rKey8.accepted(), "Key 8 outside stock 7-key matrix must be rejected");
+    var rKey9 = L005GuildAuthorityGuard.applyAuthorityUpdate(
+        conn, GUILD_A, MASTER_A, encodeAuthorityWire(Map.of(9, L005GuildAuthorityGuard.AUTH_MASK_MASTER)),
+        1000L, broadcasts::add);
+    assertFalse(rKey9.accepted(), "Key 9 outside stock 7-key matrix must be rejected");
 
     // 2. Out-of-range high-bit mask = 0xFF00 via wire payload
     byte[] highBitMaskWire = encodeAuthorityWire(Map.of(L005GuildAuthorityGuard.AUTH_KEY_RECRUIT, 0xFF00));
@@ -218,6 +230,53 @@ public final class L005GuildAuthorityAdversarialTest {
         tableExists(conn, "guild_management_authority"),
         "Rejected 0xCA1A requests must result in ZERO DB writes");
     assertTrue(broadcasts.isEmpty(), "Rejected 0xCA1A requests must not broadcast");
+  }
+
+  private static void testThreeByteTailAndFieldTagValidation(Connection conn) throws Exception {
+    byte[] tail = new byte[] {0x11, 0x22, 0x33};
+    Map<Integer, Integer> expected = Map.of(
+        L005GuildAuthorityGuard.AUTH_KEY_PROMOTION, L005GuildAuthorityGuard.AUTH_MASK_MASTER);
+
+    // Valid ManagementAuthorityList tag (53856) + 3-byte client tail
+    byte[] withTagAndTail = concat(encodeAuthorityWireWithTag(53856, expected), tail);
+    assertTrue(
+        expected.equals(L005GuildAuthorityGuard.parseAndValidateAuthorityUpdate(withTagAndTail)),
+        "0xCA1A with ManagementAuthorityList tag (53856) and 3B client tail must parse");
+
+    // Valid GuildManagementAuthorityList tag (1899) + 3-byte client tail
+    byte[] withGuildTagAndTail = concat(encodeAuthorityWireWithTag(1899, expected), tail);
+    assertTrue(
+        expected.equals(L005GuildAuthorityGuard.parseAndValidateAuthorityUpdate(withGuildTagAndTail)),
+        "0xCA1A with GuildManagementAuthorityList tag (1899) and 3B client tail must parse");
+
+    // Valid tag 0 + 3-byte client tail
+    byte[] withZeroTagAndTail = concat(encodeAuthorityWireWithTag(0, expected), tail);
+    assertTrue(
+        expected.equals(L005GuildAuthorityGuard.parseAndValidateAuthorityUpdate(withZeroTagAndTail)),
+        "0xCA1A with tag 0 and 3B client tail must parse");
+
+    // Invalid bogus firstWord tag with MAP_TYPE_TAG must be rejected
+    byte[] invalidTagWire = encodeAuthorityWireWithTag(0xDEAD, expected);
+    assertTrue(
+        L005GuildAuthorityGuard.parseAndValidateAuthorityUpdate(invalidTagWire) == null,
+        "0xCA1A with invalid firstWord tag 0xDEAD must be rejected");
+    assertTrue(
+        L005GuildAuthorityGuard.parseAndValidateAuthorityUpdate(concat(invalidTagWire, tail)) == null,
+        "0xCA1A with invalid firstWord tag 0xDEAD and 3B tail must be rejected");
+
+    // Invalid 2-byte or 4-byte trailing garbage must be rejected
+    assertTrue(
+        L005GuildAuthorityGuard.parseAndValidateAuthorityUpdate(
+            concat(encodeAuthorityWireWithTag(53856, expected), new byte[] {1, 2})) == null,
+        "0xCA1A with 2B stray tail must be rejected");
+    assertTrue(
+        L005GuildAuthorityGuard.parseAndValidateAuthorityUpdate(
+            concat(encodeAuthorityWireWithTag(53856, expected), new byte[] {1, 2, 3, 4})) == null,
+        "0xCA1A with 4B garbage tail must be rejected");
+
+    assertFalse(
+        tableExists(conn, "guild_management_authority"),
+        "Wire parsing tests must not create guild_management_authority");
   }
 
   private static void testMasterVerificationAndForgeryAttacks(Connection conn) throws Exception {
@@ -286,23 +345,43 @@ public final class L005GuildAuthorityAdversarialTest {
     assertTrue(broadcasts.isEmpty(), "All forged actor attempts must trigger ZERO broadcasts");
   }
 
-  private static void testRevokeRecruitAndSkillManageWithBroadcast(Connection conn)
+  private static void testRevokeRecruitAndSkillManageWithBroadcast(Database db, Connection conn)
       throws Exception {
     List<Long> broadcasts = new ArrayList<>();
+    Map<Integer, Integer> observedInBroadcast = new LinkedHashMap<>();
     Map<Integer, Integer> revokeEntries = new LinkedHashMap<>();
     revokeEntries.put(
         L005GuildAuthorityGuard.AUTH_KEY_RECRUIT, L005GuildAuthorityGuard.AUTH_MASK_MASTER);
     revokeEntries.put(
         L005GuildAuthorityGuard.AUTH_KEY_SKILL_MANAGE, L005GuildAuthorityGuard.AUTH_MASK_MASTER);
-    byte[] wire = encodeAuthorityWire(revokeEntries);
+    byte[] wire = concat(encodeAuthorityWireWithTag(53856, revokeEntries), new byte[] {0x01, 0x02, 0x03});
 
     var updated = L005GuildAuthorityGuard.applyAuthorityUpdate(
-        conn, GUILD_A, MASTER_A, wire, 3000L, broadcasts::add);
+        db, GUILD_A, MASTER_A, wire, 3000L,
+        guildOid -> {
+          broadcasts.add(guildOid);
+          // Open a BRAND-NEW connection inside broadcast callback: must read committed new values!
+          try (Connection freshConn = db.open()) {
+            observedInBroadcast.putAll(
+                L005GuildAuthorityGuard.loadWhitelistedAuthorityMap(freshConn, guildOid));
+          } catch (Exception ex) {
+            throw new AssertionError("Fresh connection read in broadcast callback failed", ex);
+          }
+        });
     assertTrue(updated.accepted(), "Valid master 0xCA1A update must succeed");
     assertTrue(updated.guildOid() == GUILD_A, "Returned guildOid must match Guild A");
+    assertTrue(updated.committedGuildOid() == GUILD_A, "committedGuildOid must match Guild A");
     assertTrue(
         broadcasts.equals(List.of(GUILD_A)),
         "Valid 0xCA1A update must invoke online broadcast hook once for Guild A");
+    assertTrue(
+        Integer.valueOf(L005GuildAuthorityGuard.AUTH_MASK_MASTER)
+            .equals(observedInBroadcast.get(L005GuildAuthorityGuard.AUTH_KEY_PROMOTION)),
+        "Post-commit broadcast fresh connection must see new PROMOTION/SKILL_MANAGE mask");
+    assertTrue(
+        Integer.valueOf(L005GuildAuthorityGuard.AUTH_MASK_MASTER)
+            .equals(observedInBroadcast.get(L005GuildAuthorityGuard.AUTH_KEY_RECRUIT)),
+        "Post-commit broadcast fresh connection must see new RECRUIT mask");
 
     // Revoked manager is 100% denied on recruit, skill manage, and skill reset.
     assertFalse(
@@ -310,7 +389,7 @@ public final class L005GuildAuthorityAdversarialTest {
         "Revoked manager must be denied recruit (invite & applicant list)");
     assertFalse(
         L005GuildAuthorityGuard.canManageSkills(conn, GUILD_A, MANAGER_A),
-        "Revoked manager must be denied skill manage (0x3C2D/0x3D31/0x5CBC)");
+        "Revoked manager must be denied skill manage (0x3C2D/0x3D31)");
     assertFalse(
         L005GuildAuthorityGuard.canResetSkills(conn, GUILD_A, MANAGER_A),
         "Revoked manager must remain denied on skill reset (0x78E9)");
@@ -330,28 +409,31 @@ public final class L005GuildAuthorityAdversarialTest {
   private static void testExplicitSkillResetGrantAndHighRiskDefenseInDepth(Connection conn)
       throws Exception {
     List<Long> broadcasts = new ArrayList<>();
-    Map<Integer, Integer> grantSkillReset =
-        Map.of(
-            L005GuildAuthorityGuard.AUTH_KEY_SKILL_RESET,
-            L005GuildAuthorityGuard.AUTH_MASK_MASTER | L005GuildAuthorityGuard.AUTH_MASK_MANAGER);
+    Map<Integer, Integer> grantSkillReset = new LinkedHashMap<>();
+    grantSkillReset.put(
+        L005GuildAuthorityGuard.AUTH_KEY_PROMOTION,
+        L005GuildAuthorityGuard.AUTH_MASK_MASTER | L005GuildAuthorityGuard.AUTH_MASK_MANAGER);
+    grantSkillReset.put(
+        L005GuildAuthorityGuard.AUTH_KEY_SKILL_RESET,
+        L005GuildAuthorityGuard.AUTH_MASK_MASTER | L005GuildAuthorityGuard.AUTH_MASK_MANAGER);
 
     var granted = L005GuildAuthorityGuard.applyAuthorityUpdate(
         conn, GUILD_A, MASTER_A, grantSkillReset, 4000L, broadcasts::add);
     assertTrue(granted.accepted(), "Master explicitly granting SKILL_RESET to MANAGER must succeed");
     assertTrue(
         L005GuildAuthorityGuard.canResetSkills(conn, GUILD_A, MANAGER_A),
-        "Manager with explicit SKILL_RESET grant can reset skills");
+        "Manager with explicit SKILL_RESET + PROMOTION grant can reset skills");
     assertFalse(
         L005GuildAuthorityGuard.canResetSkills(conn, GUILD_A, NORMAL_A),
         "Normal member still denied SKILL_RESET");
 
-    // Defense-in-depth: even if DB row were manually tampered with NORMAL bit on KICK/SKILL_RESET,
+    // Defense-in-depth: even if DB row were manually tampered with NORMAL bit on KICK/DISTRIBUTE_DIA,
     // read evaluation MUST still deny NORMAL.
     try (Statement st = conn.createStatement()) {
       st.execute(
           "INSERT OR REPLACE INTO guild_management_authority VALUES("
               + GUILD_A + ",'KICK',7,4500),"
-              + "(" + GUILD_A + ",'SKILL_RESET',7,4500)");
+              + "(" + GUILD_A + ",'DISTRIBUTE_DIA',7,4500)");
     }
     assertFalse(
         L005GuildAuthorityGuard.hasAuthority(conn, GUILD_A, NORMAL_A, "KICK", true),
@@ -359,6 +441,51 @@ public final class L005GuildAuthorityAdversarialTest {
     assertFalse(
         L005GuildAuthorityGuard.canResetSkills(conn, GUILD_A, NORMAL_A),
         "Defense-in-depth: tampered DB row must never allow NORMAL to SKILL_RESET");
+  }
+
+  private static void testUncommittedBroadcastRejectedAndPostCommitVisible(Database db)
+      throws Exception {
+    try (Connection txConn = db.open()) {
+      txConn.setAutoCommit(false);
+      boolean threw = false;
+      try {
+        L005GuildAuthorityGuard.applyAuthorityUpdate(
+            txConn, GUILD_A, MASTER_A,
+            Map.of(L005GuildAuthorityGuard.AUTH_KEY_MEMO, L005GuildAuthorityGuard.AUTH_MASK_MASTER),
+            4600L, guildOid -> {});
+      } catch (IllegalStateException expected) {
+        threw = true;
+      } finally {
+        txConn.rollback();
+        txConn.setAutoCommit(true);
+      }
+      assertTrue(threw, "Calling applyAuthorityUpdate with broadcast callback on uncommitted connection must throw");
+    }
+
+    // Pure writeAuthorityUpdateInTx inside manual transaction: invisible before commit, visible after commit
+    try (Connection txConn = db.open()) {
+      txConn.setAutoCommit(false);
+      var res = L005GuildAuthorityGuard.writeAuthorityUpdateInTx(
+          txConn, GUILD_A, MASTER_A,
+          Map.of(L005GuildAuthorityGuard.AUTH_KEY_MEMO, L005GuildAuthorityGuard.AUTH_MASK_MASTER),
+          4700L);
+      assertTrue(res.accepted() && res.committedGuildOid() == GUILD_A, "writeAuthorityUpdateInTx succeeds");
+      try (Connection reader = db.open()) {
+        assertFalse(
+            L005GuildAuthorityGuard.loadWhitelistedAuthorityMap(reader, GUILD_A)
+                .containsKey(L005GuildAuthorityGuard.AUTH_KEY_MEMO),
+            "Uncommitted MEMO update must not leak to another WAL reader before commit");
+      }
+      txConn.commit();
+      txConn.setAutoCommit(true);
+    }
+    try (Connection reader = db.open()) {
+      assertTrue(
+          Integer.valueOf(L005GuildAuthorityGuard.AUTH_MASK_MASTER)
+              .equals(L005GuildAuthorityGuard.loadWhitelistedAuthorityMap(reader, GUILD_A)
+                  .get(L005GuildAuthorityGuard.AUTH_KEY_MEMO)),
+          "Committed MEMO update must be visible to another WAL reader after commit");
+    }
   }
 
   private static void testCleanupDissolvedGuildAuthorityIsolation(Connection conn)
@@ -382,8 +509,12 @@ public final class L005GuildAuthorityAdversarialTest {
   }
 
   private static byte[] encodeAuthorityWire(Map<Integer, Integer> entries) {
+    return encodeAuthorityWireWithTag(0, entries);
+  }
+
+  private static byte[] encodeAuthorityWireWithTag(int fieldTag, Map<Integer, Integer> entries) {
     PacketWriter writer = new PacketWriter();
-    writer.u16(0);
+    writer.u16(fieldTag);
     writer.u16(P12BinaryWireCodec.MAP_TYPE_TAG);
     writer.u32(entries.size());
     for (Map.Entry<Integer, Integer> entry : entries.entrySet()) {
@@ -391,6 +522,13 @@ public final class L005GuildAuthorityAdversarialTest {
       writer.u32(entry.getValue());
     }
     return writer.toByteArray();
+  }
+
+  private static byte[] concat(byte[] a, byte[] b) {
+    byte[] out = new byte[a.length + b.length];
+    System.arraycopy(a, 0, out, 0, a.length);
+    System.arraycopy(b, 0, out, a.length, b.length);
+    return out;
   }
 
   private static boolean tableExists(Connection conn, String tableName) throws Exception {
