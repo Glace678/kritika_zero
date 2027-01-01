@@ -1,14 +1,12 @@
 # 【模块职责】只读扫描掉落与保底规则源的权重边界不变量，并提供零权重尾项、负权重与高稀有度归零统计守门。
-# 【上游入口与下游输出】读取 8 个掉落规则源与 StageSettlementRules.java，输出 JSON 审计报告与 PASS/FAIL 结论。
+# 【上游入口与下游输出】供 l114_drop_pity_audit 与单测调用；读取 9 个 Java 规则源，输出结构化静态扫描结果。
 # 【线程模型与不变量】纯只读无副作用；区分合法零权重占位配置与兜底漏跳零权重尾项，不修改任何存量源码。
-# 【安全修改指南（供人类与轻量 AI 阅读）】变动规则或统计阈值后运行 l114_test_drop_pity_audit.py 与 readability_lint.py。
-"""Static weight invariant and statistical trap auditor for L114 drop/pity rules."""
+# 【安全修改指南】变动规则或统计阈值后运行 python3 -m unittest tools/balance_simulator/l114_test_drop_pity_audit.py。
+"""Static weight invariant scanner and boundary reachability guards for L114."""
 
 from __future__ import annotations
 
-import argparse
 from dataclasses import asdict, dataclass
-import json
 import math
 from pathlib import Path
 import random
@@ -16,6 +14,11 @@ import re
 import sys
 from typing import Callable, Sequence
 
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from l114_stats_engine import chi2_sf
 
 INT32_MAX = (1 << 31) - 1
 
@@ -39,9 +42,7 @@ CLAMP_ZERO_RE = re.compile(r"Math\.max\s*\(\s*0(?:\.0)?\s*,")
 ASSIGN_VAR_RE = re.compile(r"\bdouble\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
 INT_TOTAL_RE = re.compile(r"\bint\s+([A-Za-z_][A-Za-z0-9_]*)\s*=")
 MAP_TO_INT_SUM_RE = re.compile(r"\.mapToInt\s*\([^;]*\)\s*\.sum\s*\(\s*\)")
-LEGIT_ZERO_PAIR_RE = re.compile(
-    r"List\.of\s*\(\s*randomWeight\s*,\s*uniqueWeight\s*\)"
-)
+LEGIT_ZERO_PAIR_RE = re.compile(r"List\.of\s*\(\s*randomWeight\s*,\s*uniqueWeight\s*\)")
 
 
 @dataclass(frozen=True)
@@ -60,8 +61,7 @@ def _extract_method_span(lines: Sequence[str], start_idx: int) -> tuple[int, str
     seen_open = False
     end_idx = start_idx
     for idx in range(start_idx, len(lines)):
-        line = lines[idx]
-        code_part = line.split("//", 1)[0]
+        code_part = lines[idx].split("//", 1)[0]
         depth += code_part.count("{") - code_part.count("}")
         if "{" in code_part:
             seen_open = True
@@ -77,8 +77,7 @@ def _scan_choose_fallback(rel_path: str, lines: Sequence[str]) -> list[AuditFind
         if not CHOOSE_METHOD_RE.search(line):
             continue
         end_idx, body = _extract_method_span(lines, idx)
-        has_last_pos = "lastPositive" in body
-        if has_last_pos:
+        if "lastPositive" in body:
             continue
         for offset in range(idx, end_idx + 1):
             if TAIL_FALLBACK_RE.search(lines[offset]):
@@ -140,12 +139,13 @@ def _scan_drop_nothing_clamping(rel_path: str, lines: Sequence[str]) -> list[Aud
         if not DROP_NOTHING_RE.search(line):
             continue
         prev_line = lines[idx - 1] if idx > 0 else ""
-        combined = prev_line + "\n" + line
-        if CLAMP_ZERO_RE.search(combined):
+        if CLAMP_ZERO_RE.search(prev_line + "\n" + line):
             continue
         var_match = ASSIGN_VAR_RE.search(line)
         follow = "\n".join(lines[idx + 1 : min(len(lines), idx + 4)])
-        if var_match and re.search(rf"Math\.max\s*\(\s*0(?:\.0)?\s*,\s*{var_match.group(1)}\b", follow):
+        if var_match and re.search(
+            rf"Math\.max\s*\(\s*0(?:\.0)?\s*,\s*{var_match.group(1)}\b", follow
+        ):
             continue
         findings.append(
             AuditFinding(
@@ -296,7 +296,7 @@ def choose_weighted_safe(weights: Sequence[float], unit_roll: float) -> int:
 
 
 def choose_weighted_tail_bug(weights: Sequence[float], unit_roll: float) -> int:
-    """Reproduce StageSettlementRules.java:L153 fallback returning len(weights) - 1."""
+    """Reproduce StageSettlementRules.java fallback returning len(weights) - 1."""
     errors = validate_weights(weights)
     if errors:
         raise ValueError(f"Invalid weights: {errors}")
@@ -308,51 +308,11 @@ def choose_weighted_tail_bug(weights: Sequence[float], unit_roll: float) -> int:
     return len(weights) - 1
 
 
-def _gamma_series(a_val: float, x_val: float) -> float:
-    term = 1.0 / a_val
-    total = term
-    for step in range(1, 300):
-        term *= x_val / (a_val + step)
-        total += term
-        if abs(term) < abs(total) * 1e-12:
-            break
-    log_pref = a_val * math.log(x_val) - x_val - math.lgamma(a_val)
-    return min(1.0, max(0.0, total * math.exp(log_pref)))
-
-
-def _gamma_cf(a_val: float, x_val: float) -> float:
-    tiny = 1e-30
-    b_val = x_val + 1.0 - a_val
-    c_val = 1.0 / tiny
-    d_val = 1.0 / max(b_val, tiny)
-    h_val = d_val
-    for step in range(1, 300):
-        an_val = -step * (step - a_val)
-        b_val += 2.0
-        d_val = an_val * d_val + b_val
-        d_val = tiny if abs(d_val) < tiny else d_val
-        c_val = b_val + an_val / c_val
-        c_val = tiny if abs(c_val) < tiny else c_val
-        d_val = 1.0 / d_val
-        delta = d_val * c_val
-        h_val *= delta
-        if abs(delta - 1.0) < 1e-12:
-            break
-    log_pref = a_val * math.log(x_val) - x_val - math.lgamma(a_val)
-    return min(1.0, max(0.0, math.exp(log_pref) * h_val))
-
-
 def chi_square_p_value(chi2_stat: float, df: int) -> float:
-    """Compute upper-tail p-value P(X^2_df >= chi2_stat) using regularized gamma."""
+    """Compute upper-tail p-value P(X^2_df >= chi2_stat), handling df <= 0 safely."""
     if df <= 0:
         return 1.0 if chi2_stat <= 0.0 else 0.0
-    if chi2_stat <= 0.0:
-        return 1.0
-    a_val = df / 2.0
-    x_val = chi2_stat / 2.0
-    if x_val < a_val + 1.0:
-        return max(0.0, 1.0 - _gamma_series(a_val, x_val))
-    return _gamma_cf(a_val, x_val)
+    return chi2_sf(chi2_stat, df)
 
 
 def _check_zero_and_rarity_traps(
@@ -394,7 +354,13 @@ def audit_distribution_samples(
         }
     total_obs = sum(observed_counts)
     if total_obs <= 0 or any(count < 0 for count in observed_counts):
-        return {"status": "FAIL", "reasons": ["INVALID_OBSERVED_COUNTS"], "chi2": None, "df": 0, "p_value": 0.0}
+        return {
+            "status": "FAIL",
+            "reasons": ["INVALID_OBSERVED_COUNTS"],
+            "chi2": None,
+            "df": 0,
+            "p_value": 0.0,
+        }
     reasons = _check_zero_and_rarity_traps(expected_weights, observed_counts, high_rarity_indices)
     total_weight = sum(expected_weights)
     chi2_stat = 0.0
@@ -443,26 +409,3 @@ def audit_boundary_reachability(
         "first_count": counts[0],
         "last_count": counts[last_idx],
     }
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint for L114 static weight invariant audit."""
-    parser = argparse.ArgumentParser(description="L114 static weight invariant auditor")
-    default_root = Path(__file__).resolve().parents[2]
-    parser.add_argument("--repo-root", type=Path, default=default_root)
-    parser.add_argument("--json-out", type=Path, default=None)
-    parser.add_argument("--strict", action="store_true", help="Exit 1 when FAIL findings exist")
-    args = parser.parse_args(argv)
-    report = scan_rule_sources(args.repo_root)
-    payload = json.dumps(report, ensure_ascii=False, indent=2)
-    if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(payload + "\n", encoding="utf-8", newline="\n")
-    print(payload)
-    if args.strict and report["status"] != "PASS":
-        return 1
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

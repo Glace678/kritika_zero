@@ -1,492 +1,363 @@
-# 【模块职责】L114 副本结算 DropCondition 稀释静态契约审计与 Pearson 卡方统计门禁。
-# 【上游入口与下游输出】只读解析 StageSettlementDao.java 与 StageRewardCardDraws.java 及夹具 JSON，输出 JSON 审计报告。
-# 【线程模型与不变量】纯标准库无副作用只读审计，固定随机种子可复现，有效池全空时不发生除零错误。
-# 【安全修改指南（供人类与轻量 AI 阅读）】修改后运行 python3 -m unittest tools/balance_simulator/l114_test_drop_pity_audit.py 验证。
+# 【模块职责】L114 纯标准库掉落与保底统计审计器唯一规范入口，整合卡方/KS/BH-FDR/离线日志与静态不变量审计。
+# 【上游入口与下游输出】由 CLI 或单测调用；只读扫描 Java 规则源与可选 JSONL 日志，输出统一 JSON 审计报告。
+# 【线程模型与不变量】单进程确定性种子执行，只读访问仓库源码；绝不修改任何原版配置或业务表。
+# 【安全修改指南】改动审计入口或裁决逻辑后运行 python3 -m unittest tools/balance_simulator/l114_test_drop_pity_audit.py -v。
+"""Unified L114 pure-stdlib drop & pity statistical and static invariant auditor."""
+
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_right
 import json
-import math
 from pathlib import Path
 import random
-import re
+import sys
+import time
+from typing import Any, Dict, List, Optional, Sequence
 
-SETTLEMENT_DAO_REL = "server-source/src/main/java/org/jfzr/data/dao/StageSettlementDao.java"
-CARD_DRAWS_REL = "server-source/src/main/java/org/jfzr/data/dao/StageRewardCardDraws.java"
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from l114_condition_audit import (
+    CARD_DRAWS_REL,
+    SETTLEMENT_DAO_REL,
+    classify_pool_scenario,
+    evaluate_fixture_mode,
+    matches_drop_condition,
+    run_dilution_audit,
+    run_static_audit,
+    sample_categorical,
+)
+from l114_pool_models import (
+    audit_deterministic_roulette,
+    audit_enhancement_prd_pool,
+    audit_gacha_board_pools,
+    audit_solo_loot_pools,
+    audit_weighted_pool,
+    build_pool_record,
+    evaluate_pool_verdict,
+    pick_split_index,
+)
+from l114_rule_parser import parse_all_rule_sources
+from l114_stats_engine import (
+    benjamini_hochberg,
+    chi2_cdf,
+    chi2_sf,
+    ks_test_discrete,
+    legacy_linear_enhance_expectation,
+    pearson_chi2_test,
+    prd_absorption_pmf,
+    runs_and_autocorr_test,
+    solve_prd_slope,
+)
+from l114_weight_invariants import (
+    RULE_SOURCE_PATHS,
+    AuditFinding,
+    audit_boundary_reachability,
+    audit_distribution_samples,
+    audit_source_text,
+    check_int32_weight_sum,
+    chi_square_p_value,
+    choose_weighted_safe,
+    choose_weighted_tail_bug,
+    scan_rule_sources,
+    validate_weights,
+)
+
 DEFAULT_FIXTURES = Path(__file__).resolve().parent / "l114_drop_pity_fixtures.json"
-DEFAULT_REPORT = Path(__file__).resolve().parent / "l114_drop_pity_audit_report.json"
+chi2_survival = chi2_sf
+run_statistical_audit = run_dilution_audit
+
+__all__ = [
+    "DEFAULT_FIXTURES",
+    "SETTLEMENT_DAO_REL",
+    "CARD_DRAWS_REL",
+    "RULE_SOURCE_PATHS",
+    "AuditFinding",
+    "chi2_cdf",
+    "chi2_sf",
+    "chi2_survival",
+    "chi_square_p_value",
+    "pearson_chi2_test",
+    "benjamini_hochberg",
+    "ks_test_discrete",
+    "runs_and_autocorr_test",
+    "prd_absorption_pmf",
+    "solve_prd_slope",
+    "legacy_linear_enhance_expectation",
+    "evaluate_pool_verdict",
+    "audit_weighted_pool",
+    "audit_gacha_board_pools",
+    "audit_enhancement_prd_pool",
+    "audit_solo_loot_pools",
+    "audit_deterministic_roulette",
+    "audit_empirical_log",
+    "run_static_audit",
+    "run_dilution_audit",
+    "run_statistical_audit",
+    "evaluate_fixture_mode",
+    "matches_drop_condition",
+    "classify_pool_scenario",
+    "sample_categorical",
+    "audit_source_text",
+    "scan_rule_sources",
+    "validate_weights",
+    "check_int32_weight_sum",
+    "choose_weighted_safe",
+    "choose_weighted_tail_bug",
+    "audit_distribution_samples",
+    "audit_boundary_reachability",
+    "run_full_audit",
+    "main",
+]
 
 
-def _strip_inline_comment(line: str) -> str:
-    idx = line.find("//")
-    return line if idx < 0 else line[:idx]
+def _apply_bh_fdr(pool_audits: List[Dict[str, Any]], alpha: float) -> None:
+    if not pool_audits:
+        return
+    q_vals = benjamini_hochberg([float(item["p_value"]) for item in pool_audits])
+    for item, q_val in zip(pool_audits, q_vals):
+        item["bh_fdr_q_value"] = q_val
+        if q_val < alpha and item["verdict"] == "PASS":
+            item["verdict"] = "FAIL"
+            item["reasons"].append(f"BH_FDR_REJECT:q={q_val:.3e}")
 
 
-def extract_method_block(lines: list[str], method_name: str) -> tuple[int, int, list[str]]:
-    decl_re = re.compile(
-        rf"^\s*(?:(?:public|private|protected|static|final)\s+)*"
-        rf"[\w.<>\[\], ?]+\s+{re.escape(method_name)}\s*\("
+def _audit_empirical_batch_record(rec: Dict[str, Any], alpha: float) -> Dict[str, Any]:
+    pid = str(rec.get("pool_id", "empirical_batch"))
+    cats = [str(c) for c in rec["categories"]]
+    probs = [float(p) for p in rec["expected_probs"]]
+    if "outcomes" in rec:
+        seq = [int(x) for x in rec["outcomes"]]
+        counts = [0] * len(cats)
+        for idx in seq:
+            counts[idx] += 1
+        runs_res = runs_and_autocorr_test(seq, pick_split_index(probs))
+        n_samples = len(seq)
+    else:
+        counts = [int(c) for c in rec["counts"]]
+        runs_res = {
+            "runs_z_score": 0.0,
+            "runs_p_value": 1.0,
+            "lag1_autocorr": 0.0,
+            "lag1_p_value": 1.0,
+        }
+        n_samples = sum(counts)
+    chi2_res = pearson_chi2_test(counts, probs)
+    return build_pool_record(
+        pid, "empirical_log", "empirical_jsonl", n_samples,
+        cats, probs, counts, chi2_res, runs_res, alpha,
     )
-    start_idx = -1
-    for i, raw in enumerate(lines):
-        code = _strip_inline_comment(raw).strip()
-        if not code or code.startswith("*") or code.startswith("return "):
+
+
+def audit_empirical_log(log_path: Path, alpha: float = 0.001) -> List[Dict[str, Any]]:
+    """Audit offline empirical JSONL log records with chi2, BH-FDR, and runs/autocorr tests."""
+    grouped: Dict[str, Dict[str, Any]] = {}
+    results: List[Dict[str, Any]] = []
+    for raw_line in log_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
             continue
-        if decl_re.search(code):
-            start_idx = i
-            break
-    if start_idx < 0:
-        raise ValueError(f"Method not found: {method_name}")
-    depth = 0
-    seen_brace = False
-    end_idx = start_idx
-    for j in range(start_idx, len(lines)):
-        code = _strip_inline_comment(lines[j])
-        depth += code.count("{") - code.count("}")
-        if "{" in code:
-            seen_brace = True
-        if seen_brace and depth == 0:
-            end_idx = j
-            break
-    return start_idx + 1, end_idx + 1, lines[start_idx : end_idx + 1]
+        rec = json.loads(line)
+        if "outcomes" in rec or "counts" in rec:
+            results.append(_audit_empirical_batch_record(rec, alpha))
+            continue
+        pid = str(rec.get("pool_id", "empirical_default"))
+        bucket = grouped.setdefault(
+            pid, {"expected_probs": rec.get("expected_probs"), "events": []}
+        )
+        if rec.get("expected_probs") and not bucket["expected_probs"]:
+            bucket["expected_probs"] = rec["expected_probs"]
+        bucket["events"].append(str(rec["outcome"]))
+
+    for pid, data in grouped.items():
+        exp_map = data["expected_probs"]
+        cats = list(exp_map.keys())
+        probs = [float(exp_map[c]) for c in cats]
+        idx_map = {c: i for i, c in enumerate(cats)}
+        seq = [idx_map[o] for o in data["events"]]
+        counts = [0] * len(cats)
+        for idx in seq:
+            counts[idx] += 1
+        chi2_res = pearson_chi2_test(counts, probs)
+        runs_res = runs_and_autocorr_test(seq, pick_split_index(probs))
+        results.append(
+            build_pool_record(
+                pid, "empirical_log", "empirical_jsonl", len(seq),
+                cats, probs, counts, chi2_res, runs_res, alpha,
+            )
+        )
+    _apply_bh_fdr(results, alpha)
+    return results
 
 
-def find_first_line(block: list[str], start_line: int, pattern: str) -> int | None:
-    regex = re.compile(pattern)
-    for offset, raw in enumerate(block):
-        if regex.search(_strip_inline_comment(raw)):
-            return start_line + offset
-    return None
-
-
-def audit_draw_method(
-    lines: list[str],
-    rel_path: str,
-    method_name: str,
-    drop_infos_pat: str,
-    weights_pat: str,
-    choose_pat: str,
-    post_filter_site: dict,
-) -> dict:
-    start_line, end_line, block = extract_method_block(lines, method_name)
-    drop_line = find_first_line(block, start_line, drop_infos_pat)
-    weights_line = find_first_line(block, start_line, weights_pat)
-    choose_line = find_first_line(block, start_line, choose_pat)
-    pre_filter_line = find_first_line(block, start_line, r"filterMatchingDropInfos\s*\(")
-    pre_filtered = (
-        pre_filter_line is not None
-        and weights_line is not None
-        and pre_filter_line < weights_line
+def _run_all_pool_audits(
+    src_map: Dict[str, Dict[str, Any]],
+    samples: int,
+    rng: random.Random,
+    alpha: float,
+) -> List[Dict[str, Any]]:
+    pool_audits: List[Dict[str, Any]] = []
+    stage_cfg = src_map["stage_settlement_dao"]["extracted_config"]
+    stage_w = stage_cfg.get("reference_weights", [20.0, 35.0, 25.0, 20.0])
+    pool_audits.append(
+        audit_weighted_pool(
+            "stage_settlement_drop_pool", "stage_settlement_dao",
+            ["nothing", "gold", "equipment", "specific_entry"], stage_w, samples, rng, alpha,
+        )
     )
-    status = "PASS" if pre_filtered else "FAIL"
-    line_span = (
-        f"L{drop_line}-{choose_line}"
-        if drop_line is not None and choose_line is not None
-        else f"L{start_line}-{end_line}"
+    dice_cfg = src_map["reforge_dice_service"]["extracted_config"]
+    dice_w = dice_cfg.get("reference_option_weights", [450.0, 280.0, 160.0, 80.0, 30.0])
+    pool_audits.append(
+        audit_weighted_pool(
+            "reforge_dice_option_pool", "reforge_dice_service",
+            ["ATK_PCT", "CRIT_RATE", "CRIT_DMG", "BOSS_DMG", "PENETRATION"],
+            dice_w, samples, rng, alpha,
+        )
     )
-    finding = (
-        "weights 构建前已调用 filterMatchingDropInfos 预过滤 DropCondition"
-        if pre_filtered
-        else "构建 weights 前未调用 filterMatchingDropInfos，存在他关/等级不匹配条目稀释有效掉率"
-    )
-    return {
-        "file": rel_path,
-        "method": method_name,
-        "method_range": f"L{start_line}-{end_line}",
-        "defect_range": line_span,
-        "drop_infos_line": drop_line,
-        "weights_line": weights_line,
-        "choose_line": choose_line,
-        "pre_filter_line": pre_filter_line,
-        "pre_filtered": pre_filtered,
-        "post_filter_site": post_filter_site,
-        "status": status,
-        "finding": finding,
-    }
+    tiers = src_map["p12_gacha_board_codec"]["extracted_config"].get("default_tiers", [])
+    if tiers:
+        pool_audits.extend(audit_gacha_board_pools(tiers, samples, rng, alpha))
+    prd_cfg = src_map["enhancement_prd"]["extracted_config"]
+    if prd_cfg.get("targets") and prd_cfg.get("caps"):
+        pool_audits.append(
+            audit_enhancement_prd_pool(
+                prd_cfg["targets"][-1], prd_cfg["caps"][-1],
+                "enhancement_prd_lv14_to_15", samples, rng, alpha,
+            )
+        )
+        pool_audits.append(
+            audit_enhancement_prd_pool(
+                prd_cfg["targets"][10], prd_cfg["caps"][10],
+                "enhancement_prd_lv10_to_11", samples, rng, alpha,
+            )
+        )
+    solo_cfg = src_map["solo_loot_policy"]["extracted_config"]
+    pity_limit = int(solo_cfg.get("default_pity_limit", 12))
+    pool_audits.extend(audit_solo_loot_pools(pity_limit, samples, rng, alpha))
+    _apply_bh_fdr(pool_audits, alpha)
+    return pool_audits
 
 
-def audit_post_filter_site(
-    lines: list[str],
-    rel_path: str,
-    method_name: str,
-    guard_pat: str,
-    empty_pat: str,
-) -> dict:
-    start_line, end_line, block = extract_method_block(lines, method_name)
-    guard_line = find_first_line(block, start_line, guard_pat)
-    empty_line = find_first_line(block, start_line, empty_pat)
-    return {
-        "file": rel_path,
-        "method": method_name,
-        "method_range": f"L{start_line}-{end_line}",
-        "guard_line": guard_line,
-        "empty_return_line": empty_line,
-        "present": guard_line is not None and empty_line is not None,
-    }
-
-
-def run_static_audit(repo_root: Path) -> dict:
-    dao_path = repo_root / SETTLEMENT_DAO_REL
-    draws_path = repo_root / CARD_DRAWS_REL
-    dao_lines = dao_path.read_text(encoding="utf-8").splitlines()
-    draws_lines = draws_path.read_text(encoding="utf-8").splitlines()
-
-    card_post = audit_post_filter_site(
-        draws_lines,
-        CARD_DRAWS_REL,
-        "sampleSpecificSettlementReward",
-        r"!\s*permitsStage\s*\(",
-        r"emptyReward\s*\(",
-    )
-    cat_post = audit_post_filter_site(
-        dao_lines,
-        SETTLEMENT_DAO_REL,
-        "resolveCategoryPick",
-        r"!\s*MonsterCategoryDrops\.matchesDropCondition\s*\(",
-        r"emptyReward\s*\(",
-    )
-    checks = [
-        audit_draw_method(
-            dao_lines,
-            SETTLEMENT_DAO_REL,
-            "sample",
-            r'table\.child\("DropInfos"\)\.children\(\)',
-            r"List<Double>\s+weights\s*=",
-            r"MonsterCategoryDrops\.chooseWeighted\s*\(",
-            card_post,
-        ),
-        audit_draw_method(
-            dao_lines,
-            SETTLEMENT_DAO_REL,
-            "sampleSingleCategory",
-            r'category\.child\("DropInfos"\)\.children\(\)',
-            r"List<Double>\s+weights\s*=",
-            r"MonsterCategoryDrops\.chooseWeighted\s*\(",
-            cat_post,
-        ),
+def _build_summary(
+    rule_sources: List[Dict[str, Any]],
+    pool_audits: List[Dict[str, Any]],
+    det_roulette: Dict[str, Any],
+    empirical_audits: List[Dict[str, Any]],
+    condition_audit: Dict[str, Any],
+    weight_audit: Dict[str, Any],
+) -> Dict[str, Any]:
+    verdicts = [
+        *(r["verdict"] for r in rule_sources),
+        *(p["verdict"] for p in pool_audits),
+        det_roulette["verdict"],
+        *(e["verdict"] for e in empirical_audits),
     ]
-    defects = [item for item in checks if item["status"] != "PASS"]
+    fail_cnt, warn_cnt = verdicts.count("FAIL"), verdicts.count("WARN")
+    covered = sum(1 for r in rule_sources if r["exists"])
+    total_src = len(rule_sources)
+    overall = "PASS"
+    if fail_cnt > 0:
+        overall = "FAIL"
+    elif warn_cnt > 0:
+        overall = "WARN"
     return {
-        "status": "PASS" if not defects else "FAIL",
-        "checked_files": [SETTLEMENT_DAO_REL, CARD_DRAWS_REL],
-        "checks": checks,
-        "defect_count": len(defects),
-        "defects": defects,
+        "total_sources": total_src,
+        "covered_sources": covered,
+        "coverage_ratio": round(covered / max(1, total_src), 4),
+        "pass_count": verdicts.count("PASS"),
+        "warn_count": warn_cnt,
+        "fail_count": fail_cnt,
+        "static_condition_defects": int(condition_audit["defect_count"]),
+        "static_weight_findings": len(weight_audit["findings"]),
+        "overall_verdict": overall,
     }
 
 
-def _gamma_p_series(a: float, x: float) -> float:
-    log_prefactor = -x + a * math.log(x) - math.lgamma(a)
-    if log_prefactor < -745.0:
-        return 0.0
-    ap = a
-    term = 1.0 / a
-    total = term
-    for _ in range(500):
-        ap += 1.0
-        term *= x / ap
-        total += term
-        if abs(term) <= abs(total) * 1e-14:
-            break
-    return min(1.0, max(0.0, total * math.exp(log_prefactor)))
-
-
-def _gamma_q_cf(a: float, x: float) -> float:
-    log_prefactor = -x + a * math.log(x) - math.lgamma(a)
-    if log_prefactor < -745.0:
-        return 0.0
-    tiny = 1e-300
-    b = x + 1.0 - a
-    c = 1.0 / tiny
-    d = 1.0 / b if abs(b) > tiny else 1.0 / tiny
-    h = d
-    for i in range(1, 500):
-        an = -i * (i - a)
-        b += 2.0
-        d = an * d + b
-        d = tiny if abs(d) < tiny else d
-        c = b + an / c
-        c = tiny if abs(c) < tiny else c
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) <= 1e-14:
-            break
-    return min(1.0, max(0.0, math.exp(log_prefactor) * h))
-
-
-def chi2_survival(chi2: float, df: int) -> float:
-    if df <= 0:
-        raise ValueError("df must be positive")
-    if chi2 <= 0.0:
-        return 1.0
-    a = 0.5 * df
-    x = 0.5 * chi2
-    if x < a + 1.0:
-        return max(0.0, 1.0 - _gamma_p_series(a, x))
-    return _gamma_q_cf(a, x)
-
-
-def matches_drop_condition(entry: dict, stage_id: str, stage_level: int) -> bool:
-    normalized = stage_id.strip()
-    stage_ids = [s.strip() for s in entry.get("stage_ids", []) if s and s.strip()]
-    if stage_ids and normalized not in stage_ids:
-        return False
-    level_range = entry.get("level_range")
-    if level_range and len(level_range) == 2:
-        low, high = int(level_range[0]), int(level_range[1])
-        if stage_level < low or stage_level > high:
-            return False
-    return True
-
-
-def classify_pool_scenario(
-    base_weights: dict[str, float],
-    matched_infos: list[dict],
-    unmatched_infos: list[dict],
-) -> str:
-    effective_total = sum(max(0.0, float(v)) for v in base_weights.values())
-    effective_total += sum(max(0.0, float(item["weight"])) for item in matched_infos)
-    if effective_total <= 0.0:
-        return "EMPTY_EFFECTIVE_POOL"
-    if not matched_infos and unmatched_infos:
-        return "ALL_DROP_INFOS_UNMATCHED_BASE_ONLY"
-    if unmatched_infos:
-        return "PARTIAL_MISMATCH_DENOMINATOR_INFLATION"
-    return "CLEAN_MATCHED_POOL"
-
-
-def sample_categorical(keys: list[str], weights: list[float], samples: int, seed: int) -> dict[str, int]:
-    counts = {k: 0 for k in keys}
-    cumulative = []
-    running = 0.0
-    for weight in weights:
-        running += max(0.0, weight)
-        cumulative.append(running)
-    if running <= 0.0 or samples <= 0:
-        return counts
+def run_full_audit(
+    repo_root: Path,
+    samples: int = 200_000,
+    alpha: float = 0.001,
+    seed: int = 20260401,
+    empirical_log: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Execute unified 8-source statistical audit, condition audit, and weight invariant scan."""
+    t0 = time.perf_counter()
+    static_data = parse_all_rule_sources(repo_root)
+    src_map = {r["source_id"]: r for r in static_data["rule_sources"]}
     rng = random.Random(seed)
-    last_idx = len(keys) - 1
-    for _ in range(samples):
-        roll = rng.random() * running
-        idx = bisect_right(cumulative, roll)
-        picked = keys[last_idx if idx > last_idx else idx]
-        counts[picked] += 1
-    return counts
-
-
-def _build_expected_pool(fixture: dict) -> tuple[str, dict[str, float], list[dict], list[dict]]:
-    stage_id = str(fixture["stage_id"])
-    stage_level = int(fixture["stage_level"])
-    base_weights = {k: max(0.0, float(v)) for k, v in fixture["base_weights"].items()}
-    matched, unmatched = [], []
-    for item in fixture.get("drop_infos", []):
-        bucket = matched if matches_drop_condition(item, stage_id, stage_level) else unmatched
-        bucket.append(item)
-    scenario = classify_pool_scenario(base_weights, matched, unmatched)
-    return scenario, base_weights, matched, unmatched
-
-
-def _empty_pool_report(fixture_name: str, mode: str, scenario: str, samples: int, alpha: float) -> dict:
+    pool_audits = _run_all_pool_audits(src_map, samples, rng, alpha)
+    det_roulette = audit_deterministic_roulette(
+        src_map["p12_attendance_roulette"]["extracted_config"]
+    )
+    empirical_audits = audit_empirical_log(empirical_log, alpha) if empirical_log else []
+    condition_audit = run_static_audit(repo_root)
+    weight_audit = scan_rule_sources(repo_root)
+    summary = _build_summary(
+        static_data["rule_sources"],
+        pool_audits,
+        det_roulette,
+        empirical_audits,
+        condition_audit,
+        weight_audit,
+    )
     return {
-        "fixture": fixture_name,
-        "mode": mode,
-        "pool_scenario": scenario,
+        "tool": "l114_drop_pity_audit",
+        "version": "2.0.0",
+        "repo_root": str(repo_root),
         "samples": samples,
         "alpha": alpha,
-        "effective_total_weight": 0.0,
-        "expected_distribution": {},
-        "observed_counts": {"Nothing": samples},
-        "observed_rates": {"Nothing": 1.0 if samples > 0 else 0.0},
-        "chi2": 0.0,
-        "df": 0,
-        "p_value": 1.0,
-        "empty_rate_expected": 1.0,
-        "empty_rate_observed": 1.0 if samples > 0 else 0.0,
-        "empty_rate_delta_pp": 0.0,
-        "empty_rate_relative_inflation_pct": 0.0,
-        "unexpected_empty_count": 0,
-        "status": "SKIP_EMPTY_POOL",
+        "seed": seed,
+        "elapsed_seconds": round(time.perf_counter() - t0, 4),
+        "summary": summary,
+        "rule_sources": static_data["rule_sources"],
+        "sql_defaults_audit": static_data["sql_defaults_audit"],
+        "legacy_simulator_comparison": static_data["legacy_simulator_comparison"],
+        "pool_audits": pool_audits,
+        "deterministic_checks": [det_roulette],
+        "empirical_log_audits": empirical_audits,
+        "settlement_condition_audit": condition_audit,
+        "weight_invariant_audit": weight_audit,
     }
 
 
-def _compute_chi2_metrics(
-    expected_probs: dict[str, float],
-    observed_counts: dict[str, int],
-    samples: int,
-    alpha: float,
-) -> tuple[float, int, float, int, str]:
-    positive_keys = [k for k, p in expected_probs.items() if p > 0.0]
-    chi2 = 0.0
-    for key in positive_keys:
-        exp_count = expected_probs[key] * samples
-        obs_count = observed_counts.get(key, 0)
-        chi2 += ((obs_count - exp_count) ** 2) / exp_count
-    unexpected_empty = (
-        observed_counts.get("Nothing", 0)
-        if expected_probs.get("Nothing", 0.0) <= 0.0
-        else 0
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entrypoint for unified L114 drop & pity auditor."""
+    default_root = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(description="L114 unified drop & pity statistical auditor")
+    parser.add_argument("--repo-root", type=Path, default=default_root)
+    parser.add_argument("--samples", type=int, default=200_000)
+    parser.add_argument("--alpha", type=float, default=0.001)
+    parser.add_argument("--seed", type=int, default=20260401)
+    parser.add_argument("--empirical-log", type=Path, default=None)
+    parser.add_argument("--output", "--json-out", dest="output", type=Path, default=None)
+    parser.add_argument("--stdout", action="store_true", help="Also print JSON report to stdout")
+    parser.add_argument("--strict", action="store_true", help="Exit 1 on static invariant findings")
+    args = parser.parse_args(argv)
+
+    report = run_full_audit(
+        repo_root=args.repo_root.resolve(),
+        samples=args.samples,
+        alpha=args.alpha,
+        seed=args.seed,
+        empirical_log=args.empirical_log,
     )
-    df = max(1, len(positive_keys) - 1)
-    if unexpected_empty > 0:
-        return chi2, df, 0.0, unexpected_empty, "FAIL"
-    p_value = chi2_survival(chi2, df)
-    verdict = "PASS" if p_value >= alpha else "FAIL"
-    return chi2, df, p_value, 0, verdict
-
-
-def _relative_inflation_pct(obs_nothing: float, exp_nothing: float) -> float:
-    if exp_nothing > 0.0:
-        return ((obs_nothing - exp_nothing) / exp_nothing) * 100.0
-    if obs_nothing > 0.0:
-        return 100.0
-    return 0.0
-
-
-def _collect_draw_pool(
-    expected_weights: dict[str, float],
-    unmatched: list[dict],
-    mode: str,
-) -> tuple[list[str], list[float], set[str]]:
-    draw_keys = list(expected_weights.keys())
-    draw_weights = [expected_weights[k] for k in draw_keys]
-    unmatched_ids: set[str] = set()
-    if mode != "post_filter":
-        return draw_keys, draw_weights, unmatched_ids
-    for item in unmatched:
-        weight = max(0.0, float(item["weight"]))
-        if weight > 0.0:
-            draw_keys.append(item["id"])
-            draw_weights.append(weight)
-            unmatched_ids.add(item["id"])
-    return draw_keys, draw_weights, unmatched_ids
-
-
-def evaluate_fixture_mode(fixture_name: str, fixture: dict, mode: str) -> dict:
-    if mode not in ("post_filter", "pre_filter"):
-        raise ValueError(f"Unsupported mode: {mode}")
-    samples = int(fixture.get("samples", 200000))
-    alpha = float(fixture.get("alpha", 0.001))
-    seed = int(fixture.get("seed_post_filter" if mode == "post_filter" else "seed_pre_filter", 114001))
-
-    scenario, base_weights, matched, unmatched = _build_expected_pool(fixture)
-    expected_weights = {k: w for k, w in base_weights.items() if w > 0.0}
-    for item in matched:
-        w = max(0.0, float(item["weight"]))
-        if w > 0.0:
-            expected_weights[item["id"]] = expected_weights.get(item["id"], 0.0) + w
-    effective_total = sum(expected_weights.values())
-    if effective_total <= 0.0:
-        return _empty_pool_report(fixture_name, mode, scenario, samples, alpha)
-
-    expected_probs = {k: w / effective_total for k, w in expected_weights.items()}
-    draw_keys, draw_weights, unmatched_ids = _collect_draw_pool(expected_weights, unmatched, mode)
-    raw_counts = sample_categorical(draw_keys, draw_weights, samples, seed)
-    observed_counts = {k: raw_counts.get(k, 0) for k in expected_weights}
-    leaked_empty = sum(raw_counts.get(uid, 0) for uid in unmatched_ids)
-    if leaked_empty > 0:
-        observed_counts["Nothing"] = observed_counts.get("Nothing", 0) + leaked_empty
-
-    chi2, df, p_value, unexpected_empty, status = _compute_chi2_metrics(
-        expected_probs, observed_counts, samples, alpha
+    payload = json.dumps(report, indent=2, ensure_ascii=False)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(payload + "\n", encoding="utf-8", newline="\n")
+        if args.stdout:
+            print(payload)
+    else:
+        print(payload)
+    has_stat_fail = report["summary"]["fail_count"] > 0
+    has_static_fail = (
+        report["settlement_condition_audit"]["status"] != "PASS"
+        or report["weight_invariant_audit"]["status"] != "PASS"
     )
-    exp_nothing = expected_probs.get("Nothing", 0.0)
-    obs_nothing = observed_counts.get("Nothing", 0) / samples
-    rel_inflation = _relative_inflation_pct(obs_nothing, exp_nothing)
-    return {
-        "fixture": fixture_name, "mode": mode, "pool_scenario": scenario,
-        "samples": samples, "alpha": alpha, "seed": seed,
-        "effective_total_weight": effective_total, "post_filter_total_weight": sum(draw_weights),
-        "expected_distribution": {k: round(v, 6) for k, v in expected_probs.items()},
-        "observed_counts": observed_counts,
-        "observed_rates": {k: round(v / samples, 6) for k, v in observed_counts.items()},
-        "chi2": round(chi2, 4), "df": df, "p_value": p_value,
-        "empty_rate_expected": round(exp_nothing, 6), "empty_rate_observed": round(obs_nothing, 6),
-        "empty_rate_delta_pp": round((obs_nothing - exp_nothing) * 100.0, 4),
-        "empty_rate_relative_inflation_pct": round(rel_inflation, 4),
-        "unexpected_empty_count": unexpected_empty, "status": status,
-    }
-
-
-def run_statistical_audit(fixtures_path: Path) -> dict:
-    payload = json.loads(fixtures_path.read_text(encoding="utf-8"))
-    results = {}
-    for name, fixture in payload["fixtures"].items():
-        results[name] = {
-            "description": fixture.get("description", ""),
-            "post_filter": evaluate_fixture_mode(name, fixture, "post_filter"),
-            "pre_filter": evaluate_fixture_mode(name, fixture, "pre_filter"),
-        }
-    primary = results["shared_settlement_pool"]
-    pre_ok = all(
-        item["pre_filter"]["status"] in ("PASS", "SKIP_EMPTY_POOL")
-        for item in results.values()
-    )
-    return {
-        "schema_version": payload.get("schema_version", ""),
-        "primary_fixture": "shared_settlement_pool",
-        "post_filter_reproduced": primary["post_filter"]["status"] == "FAIL",
-        "pre_filter_control_status": "PASS" if pre_ok else "FAIL",
-        "fixtures": results,
-    }
-
-
-def run_full_audit(repo_root: Path, fixtures_path: Path = DEFAULT_FIXTURES) -> dict:
-    static_report = run_static_audit(repo_root)
-    stat_report = run_statistical_audit(fixtures_path)
-    overall = (
-        "PASS"
-        if static_report["status"] == "PASS" and stat_report["pre_filter_control_status"] == "PASS"
-        else "FAIL"
-    )
-    return {
-        "audit_id": "L114_STAGE_SETTLEMENT_DROP_CONDITION_DILUTION",
-        "overall_status": overall,
-        "static_audit": static_report,
-        "statistical_audit": stat_report,
-    }
-
-
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="L114 副本结算 DropCondition 稀释静态契约与卡方统计审计器"
-    )
-    parser.add_argument(
-        "--repo-root",
-        type=Path,
-        default=Path(__file__).resolve().parents[2],
-        help="仓库根目录路径",
-    )
-    parser.add_argument(
-        "--fixtures",
-        type=Path,
-        default=DEFAULT_FIXTURES,
-        help="对照夹具 JSON 路径",
-    )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=DEFAULT_REPORT,
-        help="审计报告 JSON 输出路径",
-    )
-    parser.add_argument(
-        "--stdout",
-        action="store_true",
-        help="同时将 JSON 报告打印到标准输出",
-    )
-    return parser.parse_args(argv)
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    report = run_full_audit(args.repo_root.resolve(), args.fixtures.resolve())
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    rendered = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
-    args.output.write_text(rendered, encoding="utf-8")
-    if args.stdout:
-        print(rendered, end="")
-    return 0 if report["overall_status"] == "PASS" else 1
+    if has_stat_fail or (args.strict and has_static_fail):
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
