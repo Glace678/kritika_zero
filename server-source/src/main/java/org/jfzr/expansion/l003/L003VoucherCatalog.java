@@ -44,7 +44,9 @@ public final class L003VoucherCatalog {
       long itemRowId,
       int stackCount,
       int equipped,
-      boolean expired) {}
+      boolean expired,
+      String tabScope,
+      String tabCode) {}
 
   private record VoucherRule(
       RuleSource source,
@@ -72,9 +74,10 @@ public final class L003VoucherCatalog {
       throw new L003RejectionException(
           L003ErrorCode.INVENTORY_SLOT_NOT_FOUND, "Inventory or ItemInfo table missing");
     }
+    verifyRequiredTabMapSchema(conn);
     InventoryVoucherRow row = loadInventoryRow(conn, characterId, tab, slotIndex, expectedInventoryRowId);
     verifyInventoryState(row, characterId, tab, slotIndex);
-    verifyItemInfoIntegrity(conn, row.itemId(), row.itemRowId());
+    verifyItemInfoIntegrity(conn, row);
     VoucherRule rule = resolveVoucherRule(conn, row.itemId());
     verifyLevelAndTarget(rule, lineage, row.itemId());
     return new VerifiedVoucher(
@@ -90,14 +93,26 @@ public final class L003VoucherCatalog {
         rule.maxLevel());
   }
 
+  private static void verifyRequiredTabMapSchema(Connection conn) throws SQLException {
+    if (!TradeModels.tableExists(conn, "inventory_tab_map")
+        || !TradeModels.columnExists(conn, "inventory_tab_map", "tab_value")
+        || !TradeModels.columnExists(conn, "inventory_tab_map", "code")
+        || !TradeModels.columnExists(conn, "inventory_tab_map", "scope")
+        || !TradeModels.columnExists(conn, "ItemInfo", "InventoryTab")) {
+      throw new L003RejectionException(
+          L003ErrorCode.ITEM_METADATA_MISMATCH,
+          "inventory_tab_map or ItemInfo.InventoryTab schema missing");
+    }
+  }
+
   private static InventoryVoucherRow loadInventoryRow(
       Connection conn, long characterId, int tab, int slotIndex, long expectedRowId)
       throws SQLException {
     boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
     String expireExpr =
         hasExpire
-            ? "CASE WHEN COALESCE(trim(expire_time), '') = '' THEN 0 "
-                + "WHEN julianday(expire_time) > julianday('now') THEN 0 ELSE 1 END"
+            ? "CASE WHEN COALESCE(trim(v.expire_time), '') = '' THEN 0 "
+                + "WHEN julianday(v.expire_time) > julianday('now') THEN 0 ELSE 1 END"
             : "0";
     if (expectedRowId > 0L) {
       return loadByRowId(conn, expectedRowId, expireExpr);
@@ -105,12 +120,16 @@ public final class L003VoucherCatalog {
     return loadBySlot(conn, characterId, tab, slotIndex, expireExpr);
   }
 
+  private static final String INV_SELECT_PREFIX =
+      "SELECT v.id, v.character_id, v.tab, v.slot_index, v.item_id, v.item_row_id, "
+          + "v.stack_count, v.equipped, ";
+  private static final String INV_FROM_JOIN =
+      ", m.scope, m.code FROM character_inventory v "
+          + "LEFT JOIN inventory_tab_map m ON m.tab_value = v.tab ";
+
   private static InventoryVoucherRow loadByRowId(
       Connection conn, long expectedRowId, String expireExpr) throws SQLException {
-    String sql =
-        "SELECT id, character_id, tab, slot_index, item_id, item_row_id, stack_count, equipped, "
-            + expireExpr
-            + " FROM character_inventory WHERE id = ? LIMIT 2";
+    String sql = INV_SELECT_PREFIX + expireExpr + INV_FROM_JOIN + "WHERE v.id = ? LIMIT 2";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, expectedRowId);
       return readSingleRow(ps, L003ErrorCode.INVENTORY_SLOT_NOT_FOUND);
@@ -121,10 +140,10 @@ public final class L003VoucherCatalog {
       Connection conn, long characterId, int tab, int slotIndex, String expireExpr)
       throws SQLException {
     String sql =
-        "SELECT id, character_id, tab, slot_index, item_id, item_row_id, stack_count, equipped, "
+        INV_SELECT_PREFIX
             + expireExpr
-            + " FROM character_inventory WHERE character_id = ? AND tab = ? AND slot_index = ? "
-            + "LIMIT 2";
+            + INV_FROM_JOIN
+            + "WHERE v.character_id = ? AND v.tab = ? AND v.slot_index = ? LIMIT 2";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setInt(2, tab);
@@ -141,15 +160,9 @@ public final class L003VoucherCatalog {
       }
       InventoryVoucherRow found =
           new InventoryVoucherRow(
-              rows.getLong(1),
-              rows.getLong(2),
-              rows.getInt(3),
-              rows.getInt(4),
-              rows.getString(5),
-              rows.getLong(6),
-              rows.getInt(7),
-              rows.getInt(8),
-              rows.getInt(9) != 0);
+              rows.getLong(1), rows.getLong(2), rows.getInt(3), rows.getInt(4),
+              rows.getString(5), rows.getLong(6), rows.getInt(7), rows.getInt(8),
+              rows.getInt(9) != 0, rows.getString(10), rows.getString(11));
       if (rows.next()) {
         throw new L003RejectionException(
             L003ErrorCode.INVENTORY_SLOT_AMBIGUOUS, "Ambiguous inventory slot");
@@ -180,26 +193,54 @@ public final class L003VoucherCatalog {
       throw new L003RejectionException(
           L003ErrorCode.ITEM_METADATA_MISMATCH, "Inventory row has blank item_id");
     }
+    if (row.tabScope() == null || row.tabCode() == null) {
+      throw new L003RejectionException(
+          L003ErrorCode.ITEM_METADATA_MISMATCH, "Unmapped inventory tab: " + row.tab());
+    }
+    if (!"ROLE".equals(row.tabScope())) {
+      throw new L003RejectionException(
+          L003ErrorCode.INVENTORY_OWNERSHIP_MISMATCH,
+          "Voucher must reside in ROLE inventory scope, got " + row.tabScope());
+    }
+    if ("PENDING".equals(row.tabCode())) {
+      throw new L003RejectionException(
+          L003ErrorCode.ITEM_METADATA_MISMATCH, "PENDING inventory tab is forbidden for vouchers");
+    }
   }
 
-  private static void verifyItemInfoIntegrity(Connection conn, String itemId, long itemRowId)
+  private static void verifyItemInfoIntegrity(Connection conn, InventoryVoucherRow row)
       throws SQLException {
     boolean hasRowId = TradeModels.columnExists(conn, "ItemInfo", "row_id");
+    if (hasRowId && row.itemRowId() <= 0L) {
+      throw new L003RejectionException(
+          L003ErrorCode.ITEM_METADATA_MISMATCH,
+          "Non-positive item_row_id for " + row.itemId() + ": " + row.itemRowId());
+    }
     String sql =
-        hasRowId && itemRowId > 0L
-            ? "SELECT 1 FROM ItemInfo WHERE row_id = ? AND Id = ? LIMIT 1"
-            : "SELECT 1 FROM ItemInfo WHERE Id = ? LIMIT 1";
+        hasRowId
+            ? "SELECT 1 FROM character_inventory v "
+                + "JOIN ItemInfo i ON i.row_id = v.item_row_id AND i.Id = v.item_id "
+                + "JOIN inventory_tab_map m ON m.tab_value = v.tab AND m.code = i.InventoryTab "
+                + "WHERE v.id = ? AND i.row_id = ? AND i.Id = ? "
+                + "AND m.scope = 'ROLE' AND m.code <> 'PENDING' LIMIT 2"
+            : "SELECT 1 FROM character_inventory v "
+                + "JOIN ItemInfo i ON i.Id = v.item_id "
+                + "JOIN inventory_tab_map m ON m.tab_value = v.tab AND m.code = i.InventoryTab "
+                + "WHERE v.id = ? AND i.Id = ? "
+                + "AND m.scope = 'ROLE' AND m.code <> 'PENDING' LIMIT 2";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      if (hasRowId && itemRowId > 0L) {
-        ps.setLong(1, itemRowId);
-        ps.setString(2, itemId);
+      ps.setLong(1, row.rowId());
+      if (hasRowId) {
+        ps.setLong(2, row.itemRowId());
+        ps.setString(3, row.itemId());
       } else {
-        ps.setString(1, itemId);
+        ps.setString(2, row.itemId());
       }
       try (ResultSet rows = ps.executeQuery()) {
-        if (!rows.next()) {
+        if (!rows.next() || rows.next()) {
           throw new L003RejectionException(
-              L003ErrorCode.ITEM_METADATA_MISMATCH, "ItemInfo metadata mismatch for " + itemId);
+              L003ErrorCode.ITEM_METADATA_MISMATCH,
+              "ItemInfo or inventory_tab_map metadata mismatch for " + row.itemId());
         }
       }
     }

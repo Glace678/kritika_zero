@@ -132,6 +132,8 @@ public final class L003VoucherAndLineageTest {
       testSdbClassChangeItemInfoPriority(workDir.resolve("sdb.db"));
       testAdversarialSideAndBaseAndLineage(workDir.resolve("adversarial-lineage.db"));
       testAdversarialVouchersAndOwnership(workDir.resolve("adversarial-voucher.db"));
+      testInventoryTabMapAndNonPositiveItemRowIdGuards(workDir.resolve("tab-map-guards.db"));
+      testMissingInventoryTabMapFailsClosed(workDir.resolve("missing-tab-map.db"));
       System.out.println("L003VoucherAndLineageTest: ALL PASSED");
     } finally {
       deleteTree(workDir);
@@ -400,6 +402,100 @@ public final class L003VoucherAndLineageTest {
     }
   }
 
+  private static void testInventoryTabMapAndNonPositiveItemRowIdGuards(Path dbPath)
+      throws Exception {
+    try (Database db = openInitializedDb(dbPath)) {
+      insertCharacter(db, 601L, classTypeOf("GLADIBERSERKER"), 50);
+      int cls = classTypeOf("GLADIBERSERKER");
+
+      // 1. 宠物页签券拒单：PET_TAB (tab=6) 与 PET_CONSUME_TAB (tab=7)，含按 rowId 与按 slot 路径
+      long petTabRow =
+          insertInventory(db, 601L, 6, 0, "CN_Ticket_ClassChange_Target_DB_01_Bind", 2, 0, null);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 6, 0, petTabRow, "DOOMBLADE"),
+          L003ErrorCode.INVENTORY_OWNERSHIP_MISMATCH, petTabRow, 2, 601L, cls);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 6, 0, "DOOMBLADE"),
+          L003ErrorCode.INVENTORY_OWNERSHIP_MISMATCH, petTabRow, 2, 601L, cls);
+
+      insertItemInfo(db, 9101L, "CN_Ticket_ClassChange_Group_WA_01_Bind_Pet", "PET_CONSUME_TAB");
+      long petConsumeRow =
+          insertInventory(db, 601L, 7, 0, "CN_Ticket_ClassChange_Group_WA_01_Bind_Pet", 2, 0, null);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 7, 0, petConsumeRow, "DOOMBLADE"),
+          L003ErrorCode.INVENTORY_OWNERSHIP_MISMATCH, petConsumeRow, 2, 601L, cls);
+
+      // 2. PENDING 页签券拒单：即使 scope='ROLE' 且 ItemInfo.InventoryTab='PENDING' 也必须拒单
+      insertItemInfo(db, 9102L, "CN_Ticket_ClassChange_Group_WA_01_Bind_Pending", "PENDING");
+      long pendingRow =
+          insertInventory(db, 601L, 9, 0, "CN_Ticket_ClassChange_Group_WA_01_Bind_Pending", 2, 0, null);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 9, 0, pendingRow, "DOOMBLADE"),
+          L003ErrorCode.ITEM_METADATA_MISMATCH, pendingRow, 2, 601L, cls);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 9, 0, "DOOMBLADE"),
+          L003ErrorCode.ITEM_METADATA_MISMATCH, pendingRow, 2, 601L, cls);
+
+      // 3. tab 与 ItemInfo.InventoryTab 错配拒单（放入 ROLE 的 EQUIPMENT_TAB=0 但 ItemInfo 为 CONSUME_TAB）
+      long mismatchTabRow =
+          insertInventory(db, 601L, 0, 0, "CN_Ticket_ClassChange_Target_DB_01_Bind", 2, 0, null);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 0, 0, mismatchTabRow, "DOOMBLADE"),
+          L003ErrorCode.ITEM_METADATA_MISMATCH, mismatchTabRow, 2, 601L, cls);
+
+      // 未映射页签拒单（tab=14 不在 inventory_tab_map 中）
+      long unmappedTabRow =
+          insertInventory(db, 601L, 14, 0, "CN_Ticket_ClassChange_Target_DB_01_Bind", 2, 0, null);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 14, 0, unmappedTabRow, "DOOMBLADE"),
+          L003ErrorCode.ITEM_METADATA_MISMATCH, unmappedTabRow, 2, 601L, cls);
+
+      // 4. item_row_id <= 0 拒单（item_row_id = 0 与 -1 禁止静默降级为仅按 Id 查表）
+      long zeroItemRowId =
+          insertInventory(db, 601L, 2, 1, "CN_Ticket_ClassChange_Target_DB_01_Bind", 2, 0, null);
+      exec(db, "UPDATE character_inventory SET item_row_id = 0 WHERE id = " + zeroItemRowId);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 2, 1, zeroItemRowId, "DOOMBLADE"),
+          L003ErrorCode.ITEM_METADATA_MISMATCH, zeroItemRowId, 2, 601L, cls);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 2, 1, "DOOMBLADE"),
+          L003ErrorCode.ITEM_METADATA_MISMATCH, zeroItemRowId, 2, 601L, cls);
+
+      long negativeItemRowId =
+          insertInventory(db, 601L, 2, 2, "CN_Ticket_ClassChange_Target_DB_01_Bind", 2, 0, null);
+      exec(db, "UPDATE character_inventory SET item_row_id = -1 WHERE id = " + negativeItemRowId);
+      assertRejectedZeroMutation(
+          db, new Request(601L, 2, 2, negativeItemRowId, "DOOMBLADE"),
+          L003ErrorCode.ITEM_METADATA_MISMATCH, negativeItemRowId, 2, 601L, cls);
+
+      // 5. 合法角色消耗品页签且 item_row_id > 0 通过 slot 路径正常核销
+      long validSlotRow =
+          insertInventory(db, 601L, 2, 3, "CN_Ticket_ClassChange_Target_DB_01_Bind", 2, 0, null);
+      AuthorizationReceipt ok =
+          L003ClassChangeAuthenticator.authenticateAndConsume(
+              db, new Request(601L, 2, 3, "DOOMBLADE"));
+      check(ok.voucher().itemRowId() > 0L, "Verified voucher must have positive item_row_id");
+      check(readStackCount(db, validSlotRow) == 1, "Valid ROLE CONSUME_TAB voucher should decrement to 1");
+    }
+  }
+
+  private static void testMissingInventoryTabMapFailsClosed(Path dbPath) throws Exception {
+    try (Database db = openInitializedDb(dbPath)) {
+      insertCharacter(db, 602L, classTypeOf("GLADIBERSERKER"), 50);
+      long row =
+          insertInventory(db, 602L, 2, 0, "CN_Ticket_ClassChange_Target_DB_01_Bind", 2, 0, null);
+      exec(db, "DROP TABLE inventory_tab_map");
+      assertRejectedZeroMutation(
+          db,
+          new Request(602L, 2, 0, row, "DOOMBLADE"),
+          L003ErrorCode.ITEM_METADATA_MISMATCH,
+          row,
+          2,
+          602L,
+          classTypeOf("GLADIBERSERKER"));
+    }
+  }
+
   private static void assertRejectedZeroMutation(
       Database db,
       Request request,
@@ -430,7 +526,23 @@ public final class L003VoucherAndLineageTest {
         db,
         "CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, ClassType TEXT NOT NULL, "
             + "ActionListId TEXT NOT NULL, IsCreateableClass TEXT NOT NULL)");
-    exec(db, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL UNIQUE)");
+    exec(
+        db,
+        "CREATE TABLE ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL UNIQUE, "
+            + "InventoryTab TEXT NOT NULL DEFAULT 'CONSUME_TAB')");
+    exec(
+        db,
+        "CREATE TABLE inventory_tab_map("
+            + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL)");
+    exec(
+        db,
+        "INSERT INTO inventory_tab_map(tab_value, scope, code) VALUES "
+            + "(0, 'ROLE', 'EQUIPMENT_TAB'), "
+            + "(2, 'ROLE', 'CONSUME_TAB'), "
+            + "(6, 'PET', 'PET_TAB'), "
+            + "(7, 'PET', 'PET_CONSUME_TAB'), "
+            + "(9, 'ROLE', 'PENDING')");
     exec(
         db,
         "CREATE TABLE character_inventory("
@@ -473,11 +585,18 @@ public final class L003VoucherAndLineageTest {
   }
 
   private static void insertItemInfo(Database db, long rowId, String itemId) throws Exception {
+    insertItemInfo(db, rowId, itemId, "CONSUME_TAB");
+  }
+
+  private static void insertItemInfo(
+      Database db, long rowId, String itemId, String inventoryTab) throws Exception {
     try (Connection conn = db.open();
         PreparedStatement ps =
-            conn.prepareStatement("INSERT OR IGNORE INTO ItemInfo(row_id, Id) VALUES(?, ?)")) {
+            conn.prepareStatement(
+                "INSERT OR IGNORE INTO ItemInfo(row_id, Id, InventoryTab) VALUES(?, ?, ?)")) {
       ps.setLong(1, rowId);
       ps.setString(2, itemId);
+      ps.setString(3, inventoryTab);
       ps.executeUpdate();
     }
   }
