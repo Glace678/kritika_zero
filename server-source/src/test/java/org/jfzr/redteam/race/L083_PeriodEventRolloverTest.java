@@ -274,7 +274,7 @@ public final class L083_PeriodEventRolloverTest {
     return new int[] {ok.get(), rejected.get(), errors.get()};
   }
 
-  /** Reproduces the baseline Day-2 zero-online claim defect on unmodified service. */
+  /** Verifies production service blocks Day-2 zero-online claim and allows Day-2 re-accumulation. */
   private static void verifyBaselineDay2ZeroOnlineExploit(Path tempDir) throws Exception {
     Path dbPath = tempDir.resolve("l083-baseline.db");
     Instant day1 = ZonedDateTime.of(2026, 6, 1, 10, 0, 0, 0, CST).toInstant();
@@ -285,15 +285,23 @@ public final class L083_PeriodEventRolloverTest {
       seedCharacter(db, actorId);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       setupEventAndDay1Online(dao, service, clock, actorId, day1);
-      check(queryGold(db, actorId) == 6000L, "baseline Day1 gold == 6000");
+      check(queryGold(db, actorId) == 6000L, "Day1 gold == 6000");
 
       clock.setInstant(ZonedDateTime.of(2026, 6, 2, 6, 0, 1, 0, CST).toInstant());
       int day2Result = callService(service, dao, actorId,
           P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD, wstrAndTierBody(EVENT_KEY, 0));
       long goldDay2 = queryGold(db, actorId);
-      check(day2Result == 0, "baseline reproduces Day2 zero-online Result=0");
-      check(goldDay2 == 11000L, "baseline reproduces Day2 leaked gold == 11000");
-      System.out.println("[L083-BASELINE] day2ZeroOnlineClaimResult=" + day2Result + " goldDay2=" + goldDay2);
+      check(day2Result == 1, "production service rejects Day2 zero-online Result=1");
+      check(goldDay2 == 6000L, "production service preserves Day2 gold == 6000");
+
+      // Re-activate on Day 2 and accumulate full 60s -> claim succeeds.
+      check(callService(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_START_KEEP_CONNECTION_EVENT,
+          wstrBody(EVENT_KEY)) == 0, "Day2 reactivate ok");
+      clock.advanceSeconds(MIN_ONLINE_SECONDS);
+      check(callService(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,
+          wstrAndTierBody(EVENT_KEY, 0)) == 0, "Day2 60s claim succeeds");
+      check(queryGold(db, actorId) == 11000L, "Day2 re-accumulated gold == 11000");
+      System.out.println("[L083-PROD] day2ZeroOnlineClaimResult=" + day2Result + " goldDay2Blocked=" + goldDay2);
     } finally {
       deleteDbFiles(dbPath);
     }
@@ -311,8 +319,8 @@ public final class L083_PeriodEventRolloverTest {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       setupEventAndDay1Online(dao, service, clock, actorId, day1);
       try (Connection conn = db.open()) {
-        check(!TradeModels.columnExists(conn, "p12_event_ontime_state", "business_day_cst"),
-            "legacy table initially lacks business_day_cst");
+        check(TradeModels.columnExists(conn, "p12_event_ontime_state", "business_day_cst"),
+            "new schema includes business_day_cst");
       }
 
       Instant day2Start = ZonedDateTime.of(2026, 6, 2, 6, 0, 1, 0, CST).toInstant();

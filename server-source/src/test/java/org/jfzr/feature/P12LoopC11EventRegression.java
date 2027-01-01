@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -311,22 +312,46 @@ public final class P12LoopC11EventRegression {
           wstrAndTierBody("EVT_PERIOD_1", 0)), "Result") == 1, "0x566E same CST business day rejected");
       check(queryGold(db, actorId) == 3250L, "duplicate claims did not change gold");
 
-      // 8. Cross 06:00 CST boundary -> reclaim succeeds on new business day.
+      // 8. Cross 06:00 CST boundary -> on-time 0s claim rejected; pure period succeeds; re-accumulate succeeds.
       clock.setInstant(ZonedDateTime.of(2026, 6, 2, 6, 0, 1, 0, CST).toInstant());
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
-          wstrAndTierBody("EVT_ONTIME_1", 1)), "Result") == 0, "0x0AC7 next CST business day succeeds");
+          wstrAndTierBody("EVT_ONTIME_1", 1)), "Result") == 1, "0x0AC7 next CST day 0s online rejected");
+      Map<String, Object> queryDay2BeforeReactivate =
+          call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[0]);
+      check(decodeWstrPayload(queryDay2BeforeReactivate.get("RegistOnTimeEvent")).isEmpty(),
+          "0x78AA empty after crossing 06:00 CST boundary");
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,
-          wstrAndTierBody("EVT_PERIOD_1", 0)), "Result") == 0, "0x566E next CST business day succeeds");
-      check(queryGold(db, actorId) == 5000L, "next business day gold increased");
-      check(queryItemCount(db, actorId, "Event_OnTime_Box") == 5L, "next day Event_OnTime_Box == 5");
+          wstrAndTierBody("EVT_PERIOD_1", 0)), "Result") == 0, "0x566E pure period next CST day succeeds");
+      check(queryGold(db, actorId) == 4000L, "pure period next day gold == 4000");
       check(queryItemCount(db, actorId, "Event_Period_Stone") == 6L, "next day Event_Period_Stone == 6");
 
-      // 9. 0x0ABE remove on-time, 0x58BC add effective, 0x920A remove effective & verify EventId.
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT,
+          wstrBody("EVT_ONTIME_1")), "Result") == 0, "Day 2 0x486D reactivated EVT_ONTIME_1");
+      clock.advanceSeconds(120);
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 1)), "Result") == 0, "Day 2 0x0AC7 after 120s succeeds");
+      check(queryGold(db, actorId) == 5000L, "next business day gold increased to 5000");
+      check(queryItemCount(db, actorId, "Event_OnTime_Box") == 5L, "next day Event_OnTime_Box == 5");
+
+      // 9. 0x0ABE remove on-time -> REMOVED rejects claims (same-day & next-day), 0x58BC/0x920A effective.
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REMOVE_ONTIME_EVENT,
           wstrBody("EVT_ONTIME_1")), "Result") == 0, "0x0ABE removed EVT_ONTIME_1");
       Map<String, Object> queryAfterRemove =
           call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_ONTIME_EVENT, new byte[0]);
       check(decodeWstrPayload(queryAfterRemove.get("RegistOnTimeEvent")).isEmpty(), "0x78AA empty after 0x0ABE");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 0)), "Result") == 1, "REMOVED rejects same-day 0x0AC7");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 0)), "Result") == 1, "REMOVED rejects same-day 0x566E");
+      check(queryGold(db, actorId) == 5000L, "REMOVED same-day claims did not change gold");
+      check(queryItemCount(db, actorId, "Event_OnTime_Box") == 5L, "REMOVED same-day claims did not change items");
+      clock.setInstant(ZonedDateTime.of(2026, 6, 3, 6, 0, 1, 0, CST).toInstant());
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 0)), "Result") == 1, "REMOVED rejects cross-day 0x0AC7");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 0)), "Result") == 1, "REMOVED rejects cross-day 0x566E");
+      check(queryGold(db, actorId) == 5000L, "REMOVED cross-day claims did not change gold");
+      check(queryItemCount(db, actorId, "Event_OnTime_Box") == 5L, "REMOVED cross-day claims did not change items");
 
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_EFFECTIVE_EVENT,
           wstrBody("EVT_EFFECTIVE_1")), "Result") == 0, "0x58BC added EVT_EFFECTIVE_1");
@@ -428,11 +453,76 @@ public final class P12LoopC11EventRegression {
     }
   }
 
+  private static void verifyDisconnectPauseAndLegacyUpgrade(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("c11-disconnect-legacy.db");
+    Instant day1 = ZonedDateTime.of(2026, 6, 1, 10, 0, 0, 0, CST).toInstant();
+    MutableClock clock = new MutableClock(day1);
+    P12OnTimeAndPeriodEventService service = new P12OnTimeAndPeriodEventService(clock);
+    int actorId = 8301;
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 99);
+      // Pre-create legacy table without business_day_cst and insert yesterday's ACTIVE row.
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE p12_event_ontime_state ("
+                + "character_id INTEGER NOT NULL, event_key TEXT NOT NULL, "
+                + "event_kind TEXT NOT NULL DEFAULT 'ONTIME', status TEXT NOT NULL DEFAULT 'ACTIVE', "
+                + "started_at_ms INTEGER NOT NULL DEFAULT 0, accumulated_seconds INTEGER NOT NULL DEFAULT 0, "
+                + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, event_key))");
+        long prevDayMs = day1.minusSeconds(86400).toEpochMilli();
+        st.execute(
+            "INSERT INTO p12_event_ontime_state VALUES ("
+                + actorId + ", 'EVT_LEGACY', 'ONTIME', 'ACTIVE', " + prevDayMs + ", 120, " + prevDayMs + ")");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long winStart = day1.minusSeconds(86400 * 2L).toEpochMilli();
+      long winEnd = day1.plusSeconds(86400 * 7L).toEpochMilli();
+      P12EventConfigStore.configureWindow(dao, "EVT_LEGACY", true, winStart, winEnd);
+      P12EventConfigStore.configureWindow(dao, "EVT_DISCONNECT", true, winStart, winEnd);
+      P12OnTimeAndPeriodEventService.configureReward(dao, "EVT_LEGACY", 0, "Event_OnTime_Box", 1, 500L, 60);
+      P12OnTimeAndPeriodEventService.configureReward(dao, "EVT_DISCONNECT", 0, "Event_OnTime_Box", 1, 500L, 60);
+
+      try (Connection conn = db.open()) {
+        check(TradeModels.columnExists(conn, "p12_event_ontime_state", "business_day_cst"),
+            "ensureSchema added business_day_cst to legacy table");
+      }
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_LEGACY", 0)), "Result") == 1, "legacy cross-day 0s claim rejected");
+      P12OnTimeAndPeriodEventService.OnTimeState legacyAfter =
+          service.loadStateReadOnly(dao, actorId, "EVT_LEGACY");
+      check(legacyAfter != null && "PAUSED".equals(legacyAfter.status()) && legacyAfter.accumulatedSeconds() == 0L,
+          "legacy cross-day row zeroed and paused");
+
+      // Disconnect pause: 35s online -> disconnect -> 3600s offline -> still 35s PAUSED -> +25s -> claim ok.
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT,
+          wstrBody("EVT_DISCONNECT")), "Result") == 0, "disconnect test activate ok");
+      clock.advanceSeconds(35);
+      check(service.pauseActiveOnDisconnect(dao, actorId) == 1, "onDisconnect paused 1 active row");
+      clock.advanceSeconds(3600);
+      P12OnTimeAndPeriodEventService.OnTimeState pausedState =
+          service.loadStateReadOnly(dao, actorId, "EVT_DISCONNECT");
+      check(pausedState != null && "PAUSED".equals(pausedState.status()) && pausedState.accumulatedSeconds() == 35L,
+          "offline 1h did not add seconds beyond 35s");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_DISCONNECT", 0)), "Result") == 1, "35s < 60s rejected after offline 1h");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT,
+          wstrBody("EVT_DISCONNECT")), "Result") == 0, "reconnect reactivate ok");
+      clock.advanceSeconds(25);
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_DISCONNECT", 0)), "Result") == 0, "35s + 25s == 60s claim succeeds");
+      check(queryGold(db, actorId) == 1500L, "disconnect resume granted +500 gold");
+      check(queryItemCount(db, actorId, "Event_OnTime_Box") == 1L, "disconnect resume granted 1 box");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-c11-regression-");
     try {
       verifyFullLifecycleAndBusinessDayDedup(tempDir);
       verifyWaveRouterWireRoundTripAndRollback(tempDir);
+      verifyDisconnectPauseAndLegacyUpgrade(tempDir);
       System.out.println("{\"p12LoopC11EventAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(tempDir);

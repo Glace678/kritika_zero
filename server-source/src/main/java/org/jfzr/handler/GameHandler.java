@@ -21,6 +21,7 @@ import org.jfzr.economy.EconomyPacketRouter;
 import org.jfzr.feature.EquipmentActions;
 import org.jfzr.feature.FeatureHandler;
 import org.jfzr.feature.InventoryActions;
+import org.jfzr.feature.P12OnTimeAndPeriodEventService;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.feature.Phase8GameplayRouter;
@@ -1325,6 +1326,11 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     runDisconnectCleanup("raid", session, characterId, () -> RaidInstanceService.onDisconnect(dao, characterId));
     runDisconnectCleanup("minigame", session, characterId, () -> PartyMiniGameService.onDisconnect(dao, characterId));
     runDisconnectCleanup("autobattle", session, characterId, () -> AutoBattleRooms.onDisconnect(dao, characterId));
+    runDisconnectCleanup(
+        "ontime_event",
+        session,
+        characterId,
+        () -> P12OnTimeAndPeriodEventService.onDisconnect(dao, characterId));
     runDisconnectCleanup(
         "special_attack",
         session,
