@@ -55,6 +55,7 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       verifyIdentifiedWithoutPoolKeepsBaseStatusesOnly(tempDir.resolve("case3_no_pool"));
       verifySoloBossPityUnidentifiedDropHasZeroConflict(tempDir.resolve("caseA_solo_unid"));
       verifySoloBossPityIdentifiedDropRollsCriticalAffix(tempDir.resolve("caseB_solo_id_crit"));
+      verifySoloBossPitySourceSplitAndReidentify(tempDir.resolve("caseB2_solo_reidentify"));
       verifySoloBossPityIdentifiedWithoutPoolKeepsBaseOnly(tempDir.resolve("caseC_solo_nopool"));
       verifySoloBossPityMissingIdentifiedColumnDefaultsSafe(tempDir.resolve("caseD_solo_nocol"));
       verifyEndToEndReidentifyAndAudit(tempDir.resolve("case4_e2e_reidentify"));
@@ -212,7 +213,8 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
     var nativeRoll = nativeOpts.roll(PART, GRADE, ITEM_LEVEL, "", "", false, 44L);
     check(nativeRoll.size() == 3, "NativeEquipmentOptions must retain mixed ADD/MULTIPLY pool");
 
-    Map<String, Double> stats = dropIdentifiedWeapon(dir.resolve("case2c.db"), "", "");
+    Path dbPath = dir.resolve("case2c.db");
+    Map<String, Double> stats = dropIdentifiedWeapon(dbPath, "", "");
     double expectedBaseAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
     double expectedAtk = expectedBaseAtk * 1.5 * AFFIX_ATTACK_FACTOR;
     double expectedCrit = 10.0 * AFFIX_CRIT_FACTOR;
@@ -222,7 +224,14 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
         "Case 2C: expected raw MULTIPLY BossDamageRate=0.2, got " + stats);
     check(Math.abs(stats.getOrDefault("Critical", 0d) - expectedCrit) < 1e-6,
         "Case 2C: expected ADD Critical=" + expectedCrit + ", got " + stats);
-    System.out.println("  [OK] Case 2C: mixed ADD + MULTIPLY pool resolved accurately");
+    try (var db = new Database(dbPath.toString())) {
+      for (String key : List.of("AttackPower", "BossDamageRate", "Critical")) {
+        check("p3:SDB-identify".equals(scalarText(db,
+                "SELECT source FROM monster_ground_status WHERE status_key='" + key + "'")),
+            "Case 2C: monster_ground_status " + key + " must have source='p3:SDB-identify'");
+      }
+    }
+    System.out.println("  [OK] Case 2C: mixed ADD + MULTIPLY pool resolved accurately with p3:SDB-identify sources");
   }
 
   private static void verifyCase2dEquipCategoryAndSpecificTablePriority(Path dir) throws Exception {
@@ -406,8 +415,117 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       double crit = stats.get("Critical");
       check(crit >= 5.0 * AFFIX_CRIT_FACTOR - 1e-6 && crit <= 25.0 * AFFIX_CRIT_FACTOR + 1e-6,
           "solo boss pity Critical affix out of SDB range: " + crit);
+      check("monster-loot".equals(scalarText(db,
+              "SELECT source FROM monster_ground_status WHERE loot_id=" + drop.id()
+                  + " AND status_key='AttackPower'")),
+          "Case B: solo boss pity base AttackPower must have source='monster-loot'");
+      check("p3:SDB-identify".equals(scalarText(db,
+              "SELECT source FROM monster_ground_status WHERE loot_id=" + drop.id()
+                  + " AND status_key='Critical'")),
+          "Case B: solo boss pity Critical affix must have source='p3:SDB-identify'");
       System.out.println("  [OK] Case B: solo boss pity identified drop preserves AttackPower and rolls SDB Critical=" + crit);
     }
+  }
+
+  private static void verifySoloBossPitySourceSplitAndReidentify(Path dir) throws Exception {
+    Path resDir = Files.createDirectories(dir.resolve("Resource"));
+    writeReidentifySupportResources(resDir);
+    writeSoloBossReidentifyPoolXml(resDir.resolve("Common/Database"));
+    Path dbPath = dir.resolve("solo_pity_reidentify.db");
+    try (var db = new Database(dbPath.toString(), soloEnabled())) {
+      seedSoloBossReidentifySchema(db);
+      NpcClassifier.bindDatabase(db);
+      var dao = new MonsterLootDao(db, new Random(405));
+      var drops = dao.death(11L, "run-solo-reid", "St60", "NORMAL", "sec1", 805, "Boss60", 10f, 0f, 10f);
+      MonsterLootDao.Ground drop = findItemDrop(drops, ITEM_ID);
+      var claim = dao.claim(11L, "run-solo-reid", "sec1", drop.serial());
+      check(claim.result() == 0 && claim.changes().size() == 1, "solo pity claim failed: " + claim.result());
+      long instanceId = claim.changes().get(0).item().id();
+      int equipSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory WHERE id=" + instanceId);
+      double baseAtk = BASE_WEIGHT * BASE_ATTACK_FACTOR;
+
+      check("monster-loot".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND kind='STATUS' AND status_key='AttackPower'")),
+          "Case B2: solo boss pity base AttackPower must have source='monster-loot'");
+      check("p3:SDB-identify".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND kind='STATUS' AND status_key='Critical'")),
+          "Case B2: solo boss pity Critical affix must have source='p3:SDB-identify'");
+      check("p3:SDB-identify".equals(scalarText(db,
+              "SELECT option_choice FROM character_inventory WHERE id=" + instanceId)),
+          "Case B2: solo boss pity character_inventory.option_choice must be 'p3:SDB-identify'");
+
+      var service = new RepairAndOptionService(db, resDir);
+      service.reidentifyBag(11L, 0, equipSlot, "Cat_Good_01", 3001L);
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id="
+              + instanceId + " AND status_key='Critical'") == 0,
+          "Case B2: old Critical affix must be cleared after reidentify without stacking");
+      check("monster-loot".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND status_key='AttackPower'")),
+          "Case B2: base AttackPower must remain source='monster-loot'");
+      check(Math.abs(scalarDouble(db,
+              "SELECT value FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND status_key='AttackPower'") - baseAtk) < 1e-6,
+          "Case B2: base AttackPower value must remain unchanged");
+      check("p3:SDB-identify".equals(scalarText(db,
+              "SELECT source FROM equipment_instance_status WHERE instance_id=" + instanceId
+                  + " AND status_key='MoveSpeed'")),
+          "Case B2: reidentified MoveSpeed must have source='p3:SDB-identify'");
+      check(scalar(db, "SELECT count(*) FROM equipment_instance_status WHERE instance_id=" + instanceId) == 2,
+          "Case B2: expected exactly 2 status rows after reidentify");
+      System.out.println("  [OK] Case B2: solo boss pity source split, option_choice sync, and reidentify verified");
+    }
+  }
+
+  private static void writeSoloBossReidentifyPoolXml(Path dbDir) throws Exception {
+    StringBuilder xml = new StringBuilder("<root><list>");
+    for (String grade : List.of("LEGENDARY", "MYTH", "RARE", "HIGH")) {
+      xml.append("<item><EquipPart value=\"").append(PART).append("\"/><Grade value=\"")
+          .append(grade).append("\"/><EquipCategory value=\"\"/><Id value=\"\"/>")
+          .append("<OptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>")
+          .append("<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>")
+          .append("<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">")
+          .append("<item><Id value=\"Critical\"/><IncreaseType value=\"ADD\"/>")
+          .append("<ValueRange value=\"(10, 10)\"/><Probability value=\"1.0\"/></item>")
+          .append("</Statuses></item></OptionDetails>")
+          .append("<GoodOptionDetails type=\"array\"><item><LevelRange value=\"(50, 70)\"/>")
+          .append("<StatusCountRange value=\"(1, 1)\"/><EventOptionCountRange value=\"(0, 0)\"/>")
+          .append("<MasteryStatusCountRange value=\"(0, 0)\"/><Statuses type=\"array\">")
+          .append("<item><Id value=\"MoveSpeed\"/><IncreaseType value=\"ADD\"/>")
+          .append("<ValueRange value=\"(4, 4)\"/><Probability value=\"1.0\"/></item>")
+          .append("</Statuses></item></GoodOptionDetails></item>");
+    }
+    xml.append("</list></root>");
+    Files.writeString(dbDir.resolve("IdentifyOptionLegend.xml"), xml.toString());
+  }
+
+  private static void seedSoloBossReidentifySchema(Database db) throws Exception {
+    seedE2eReidentifySchema(db);
+    exec(db,
+        "UPDATE game_character SET level=60 WHERE id=11",
+        "ALTER TABLE game_character ADD COLUMN class_id INTEGER DEFAULT 1",
+        "UPDATE game_character SET class_id=1 WHERE id=11",
+        "CREATE TABLE class_equip_category(class_type INTEGER,category TEXT)",
+        "INSERT INTO class_equip_category VALUES(1,'SWORD')",
+        "CREATE TABLE solo_loot_pity(character_id INTEGER PRIMARY KEY,misses INTEGER NOT NULL)",
+        "INSERT INTO solo_loot_pity VALUES(11, 100)",
+        "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_LimitLevel TEXT DEFAULT '(1, 100)'",
+        "ALTER TABLE ItemInfo ADD COLUMN StatusCondition_key TEXT DEFAULT ''",
+        "UPDATE ItemInfo SET Grade='LEGENDARY',EquipInfo_EquipCategory='SWORD',EquipInfo_LimitLevel='(1, 100)',StatusCondition_key='' WHERE Id='" + ITEM_ID + "'",
+        "INSERT INTO ItemInfo(row_id,Id,src_file,EquipInfo_EquipPart,ItemLevel,EquipInfo_Identified,"
+            + "EquipInfo_EquipCategory,EquipInfo_LimitLevel,StatusCondition_key,MaxStackCount,"
+            + "MaxPossessionLimit,Grade,InventoryTab,EquipInfo_MaxDurability) VALUES"
+            + "(5,'" + EnhanceService.MATERIAL + "','Item/Consume.xml','',1,'true','','','',999,0,'HIGH','CONSUME_TAB',0),"
+            + "(6,'ep_1_manapotion_1','Item/Consume.xml','',1,'true','','','',999,0,'LOW','CONSUME_TAB',0)",
+        "INSERT INTO ItemGrade VALUES('LEGENDARY','Item/ItemGrade.xml',5),"
+            + "('MYTH','Item/ItemGrade.xml',5),('RARE','Item/ItemGrade.xml',5),('HIGH','Item/ItemGrade.xml',5)",
+        "UPDATE item_detail SET grade='LEGENDARY' WHERE equip_id=1",
+        "UPDATE monster_loot_npc SET definition_xml='<item><Rank value=\"BOSS\"/><ClassType value=\"WARRIOR\"/><Level value=\"60\"/>"
+            + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"NONE\"/></ItemDropInfo></item>' WHERE npc_id='Boss60'",
+        "UPDATE monster_loot_npc_definition SET definition_xml='<item><Rank value=\"BOSS\"/><ClassType value=\"WARRIOR\"/><Level value=\"60\"/>"
+            + "<DropItemWhenDie value=\"true\"/><ItemDropInfo><DropByType value=\"NONE\"/></ItemDropInfo></item>' WHERE npc_id='Boss60'");
   }
 
   private static void verifySoloBossPityIdentifiedWithoutPoolKeepsBaseOnly(Path dir) throws Exception {
@@ -575,7 +693,8 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
             + "UNIQUE(character_id,run_id,run_serial))",
         "CREATE TABLE monster_ground_status(loot_id INTEGER NOT NULL REFERENCES"
             + " monster_ground_loot(id) ON DELETE CASCADE,status_key TEXT NOT NULL,"
-            + "value REAL NOT NULL,PRIMARY KEY(loot_id,status_key))");
+            + "value REAL NOT NULL,source TEXT NOT NULL DEFAULT 'monster-loot',"
+            + "PRIMARY KEY(loot_id,status_key))");
   }
 
   private static void validateAffixBounds(Map<String, Double> stats, double baseAtk) {
@@ -933,7 +1052,7 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
       var serviceLock = new RepairAndOptionService(db, resDir);
       var pending = serviceLock.reidentifyWithModifiers(
           11L, 0, lockSlot, "Cat_Good_01",
-          new RepairAndOptionService.ReidentifyModifiers("", "", Map.of(0, "Lock_Stone_01")),
+          new RepairAndOptionService.ReidentifyModifiers("Protect_Stone_01", "", Map.of(0, "Lock_Stone_01")),
           2001L);
       check(pending.lockedIndices().equals(List.of(0)),
           "Case C: expected lockedIndices=[0], got " + pending.lockedIndices());
@@ -1059,7 +1178,8 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
             + "(1,'" + ITEM_ID + "','Item/Equipment_Random.xml','" + PART + "'," + ITEM_LEVEL
             + ",'true',NULL,NULL,'','','','','','','','','',1,0,'" + GRADE + "','EQUIPMENT_TAB',100),"
             + "(2,'Cat_Good_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_ALL_GOOD','TargetItemType','ALL','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0),"
-            + "(3,'Lock_Stone_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0)",
+            + "(3,'Lock_Stone_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_LOCK','','','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0),"
+            + "(4,'Protect_Stone_01','','',1,'',NULL,NULL,'','','','REIDENTIFY_PROTECT','','','(0,0)','(0,0)','(0,0)',99,0,'RARE','CONSUME_TAB',0)",
         "CREATE TABLE item_detail(equip_id INTEGER PRIMARY KEY,item_def_id TEXT,item_level INTEGER,"
             + "grade TEXT,attack_power REAL,src_file TEXT)",
         "INSERT INTO item_detail VALUES(1,'" + ITEM_ID + "'," + ITEM_LEVEL + ",'" + GRADE
@@ -1089,7 +1209,8 @@ public final class MonsterEquipmentIdentifyAndAffixRegression {
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,option_choice,enhance_level) VALUES"
             + "(100,11,1,0,9001,0,'Cat_Good_01',2,'RARE',0,10,0,1,'',0),"
-            + "(101,11,2,1,9002,0,'Lock_Stone_01',3,'RARE',0,10,0,1,'',0)",
+            + "(101,11,2,1,9002,0,'Lock_Stone_01',3,'RARE',0,10,0,1,'',0),"
+            + "(102,11,3,2,9003,0,'Protect_Stone_01',4,'RARE',0,10,0,1,'',0)",
         "CREATE TABLE character_equipment(character_id INTEGER,slot TEXT,equip_id INTEGER,instance_id INTEGER)",
         "CREATE TABLE equipment_instance_status(instance_id INTEGER,kind TEXT,status_key TEXT,"
             + "value REAL,source TEXT,PRIMARY KEY(instance_id,kind,status_key))",
