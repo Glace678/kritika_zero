@@ -467,8 +467,8 @@ public final class CharacterPromotionDao {
       }
     }
 
-    SkillGrowthDao.synchronize(connection, grantId);
     SkillTabSnapshotStore.clearSnapshots(connection, grantId);
+    SkillGrowthDao.synchronize(connection, grantId);
 
     try (PreparedStatement insertCharacterClassChange =
         connection.prepareStatement(

@@ -1887,6 +1887,11 @@ final class P12EntitlementTransactions {
       stmt.setLong(4, now);
       stmt.executeUpdate();
     }
+    if (expiresAt <= 0L
+        && P12ProgressionMiscService.isExtendSkillTabProductKey(productKey)
+        && TradeModels.tableExists(connection, "p12_progression_state")) {
+      P12ProgressionMiscService.grantExtendSkillTab(connection, characterId, now);
+    }
     try (PreparedStatement lookup =
         connection.prepareStatement(
             "SELECT quantity FROM p12_cashshop_entitlement WHERE character_id = ? AND product_key = ?")) {
