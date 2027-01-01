@@ -18,6 +18,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -204,9 +206,12 @@ public final class L139EntryPrereqAndWaitingLockTest {
           "startEnterWaiting must reject BobAlt for " + reason + ", got: " + res);
       check(!parties.getPartyInfo(serial).enterWaiting(), "enterWaiting must stay false on rejection");
       List<Packet> leaderPkts = rx.getOrDefault(10, List.of());
+      check(leaderPkts.stream().noneMatch(p -> p.opcode() == PartyModels.OP_S2C_START_ENTER_WAITING),
+          "leader must NOT receive OP_S2C_START_ENTER_WAITING on rejection");
       check(!leaderPkts.isEmpty()
-          && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_START_ENTER_WAITING,
-          "leader must receive OP_S2C_START_ENTER_WAITING rejection block");
+          && leaderPkts.get(leaderPkts.size() - 1).opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING
+          && leaderPkts.get(leaderPkts.size() - 1).body().length == 0,
+          "leader must receive 0-byte OP_S2C_CANCEL_ENTER_WAITING on rejection");
     }
 
     // Offline member must also be rejected when validator is configured.
@@ -399,6 +404,9 @@ public final class L139EntryPrereqAndWaitingLockTest {
             + " VALUES(104,'" + today + "',70,0)");
 
         // Persisted maze progress for 101 (step 4), none for 102.
+        st.execute("CREATE TABLE IF NOT EXISTS party_maze_progress("
+            + "character_id INTEGER PRIMARY KEY, max_unlocked_step INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+        st.execute("INSERT INTO party_maze_progress(character_id,max_unlocked_step,updated_at) VALUES(101,4,1)");
         st.execute("CREATE TABLE IF NOT EXISTS p12_progression_state("
             + "character_id INTEGER NOT NULL, state_key TEXT NOT NULL, state_value TEXT NOT NULL DEFAULT '',"
             + " level_value INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,"
@@ -490,12 +498,175 @@ public final class L139EntryPrereqAndWaitingLockTest {
     }
   }
 
+  private static void testMazeZeroDpsStartsImmediatelyWithPrecomputedEligibility() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    StageReferences.Maze maze = makeSampleMaze();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        Map.of(3001, "ParallelMaze_Stage"),
+        maze,
+        null,
+        s -> new MemberMazeEligibility(50_000L, 1),
+        (sess, stageId, stageHash, diff, step) -> EntryPrereqResult.OK,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        System::nanoTime,
+        System::currentTimeMillis,
+        null,
+        null,
+        false);
+
+    Session alice = makeSession(sm, 40, "AliceZeroDps", "TownA");
+    int serial = parties.createParty(alice, "MazeP13", "TownA", 3001, "ParallelMaze_Stage", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.getPartyInfo(serial).members().get(0).dps() == 0L,
+        "precondition: member.dps must remain 0 without profile hydration");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+
+    var res = parties.startEnterWaiting(alice, 1);
+    check(res.status() == Status.OK,
+        "P13: member.dps == 0 with eligible memberEligibility must start step=1, got: " + res);
+    check(parties.dungeonSync().hasActiveRun(serial),
+        "P13: dungeonSync must have active run for serial=" + serial);
+    check(rx.getOrDefault(40, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "P13: Alice must receive OP_S2C_COMPLETE_ENTER_WAITING");
+  }
+
+  private static void testHydratedDpsMazeStepDriftBlockedOnSetReady() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicInteger bobMaxStep = new AtomicInteger(10);
+    StageReferences.Maze maze = makeSampleMaze();
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        Map.of(3001, "ParallelMaze_Stage"),
+        maze,
+        null,
+        s -> new MemberMazeEligibility(60_000L, s.characterId() == 51 ? bobMaxStep.get() : 10),
+        (sess, stageId, stageHash, diff, step) -> EntryPrereqResult.OK,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        System::nanoTime,
+        System::currentTimeMillis,
+        s -> new PartyModels.MemberProfile(
+            s.account(), 1, 70, 1000L, 1000L, 500, 500, 60_000L, 0, 0, 70, 0, false),
+        null,
+        false);
+
+    Session alice = makeSession(sm, 50, "AliceHydrated", "TownA");
+    Session bob = makeSession(sm, 51, "BobHydrated", "TownA");
+    int serial = parties.createParty(alice, "MazeP14", "TownA", 3001, "ParallelMaze_Stage", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "BobHydrated").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob joined");
+    check(parties.getPartyInfo(serial).members().stream().allMatch(m -> m.dps() == 60_000L),
+        "precondition: both members hydrated with dps == 60_000L");
+
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    var wait = parties.startEnterWaiting(alice, 2);
+    check(wait.status() == Status.NOT_READY && wait.party().enterWaiting(), "enterWaiting active");
+
+    // Waiting 期间 Bob 的迷宫解锁阶层回退至 1（低于目标 step=2），即使 member.dps == 60_000L 也必须拦截。
+    bobMaxStep.set(1);
+    rx.values().forEach(List::clear);
+
+    var readyRes = parties.setReady(bob, true);
+    check(readyRes.status() == Status.OK, "setReady processed");
+    check(!parties.dungeonSync().hasActiveRun(serial),
+        "P14: hydrated member.dps must NOT bypass maze step drift on setReady");
+    check(!parties.getPartyInfo(serial).enterWaiting(),
+        "P14: enterWaiting must be cancelled on maze step drift");
+    check(parties.getPartyInfo(serial).members().stream().noneMatch(PartyModels.MemberSnapshot::ready),
+        "P14: all ready flags must be reset on cancel");
+    check(rx.getOrDefault(50, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "P14: Alice must receive 0-byte OP_S2C_CANCEL_ENTER_WAITING");
+    check(rx.getOrDefault(51, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING && p.body().length == 0),
+        "P14: Bob must receive 0-byte OP_S2C_CANCEL_ENTER_WAITING");
+    check(rx.getOrDefault(50, List.of()).stream()
+        .noneMatch(p -> p.opcode() == PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        "P14: must NOT emit OP_S2C_COMPLETE_ENTER_WAITING");
+  }
+
+  private static void testMemberEntryValidatorRunsLockFree() {
+    SessionManager sm = new SessionManager();
+    PartyRuntimeService[] holder = new PartyRuntimeService[1];
+    AtomicInteger validatorCalls = new AtomicInteger();
+    AtomicBoolean concurrentReadOk = new AtomicBoolean(false);
+    Session observer = makeSession(sm, 62, "Observer", "TownA");
+
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> {},
+        null,
+        Map.of(2001, "EndgameDungeon"),
+        null,
+        null,
+        null,
+        (sess, stageId, stageHash, diff, step) -> {
+          validatorCalls.incrementAndGet();
+          CompletableFuture<PartyModels.PartySnapshot> fut =
+              CompletableFuture.supplyAsync(() -> holder[0].getMyPartyInfo(observer.characterId()));
+          try {
+            fut.get(500, TimeUnit.MILLISECONDS);
+            concurrentReadOk.set(true);
+          } catch (Exception e) {
+            throw new AssertionError("P15: PartyState lock held during memberEntryValidator callback", e);
+          }
+          return EntryPrereqResult.OK;
+        },
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        System::nanoTime,
+        System::currentTimeMillis,
+        null,
+        null,
+        false);
+    holder[0] = parties;
+
+    Session alice = makeSession(sm, 60, "AliceLockFree", "TownA");
+    Session bob = makeSession(sm, 61, "BobLockFree", "TownA");
+    int serial = parties.createParty(alice, "PrereqP15", "TownA", 2001, "EndgameDungeon", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "BobLockFree").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob joined");
+
+    // 1) startEnterWaiting 路径下 memberEntryValidator 必须无锁执行。
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    var wait = parties.startEnterWaiting(alice, 0);
+    check(wait.status() == Status.NOT_READY && wait.party().enterWaiting(), "enterWaiting active");
+    check(concurrentReadOk.get() && validatorCalls.get() >= 2,
+        "P15: startEnterWaiting must run memberEntryValidator lock-free");
+
+    // 2) setReady 收尾路径下 memberEntryValidator 也必须无锁执行。
+    concurrentReadOk.set(false);
+    int callsBeforeReady = validatorCalls.get();
+    var readyRes = parties.setReady(bob, true);
+    check(readyRes.status() == Status.OK, "Bob setReady ok");
+    check(concurrentReadOk.get() && validatorCalls.get() >= callsBeforeReady + 2,
+        "P15: setReady completion must run memberEntryValidator lock-free");
+    check(parties.dungeonSync().hasActiveRun(serial), "P15: run launched after lock-free prereq check");
+  }
+
   public static void main(String[] args) throws Exception {
     testChangePartyInfoBlockedDuringEnterWaiting();
     testStartEnterWaitingRejectsIneligibleMembers();
     testTryCompleteEnterWaitingRechecksAndCancelsOnDrift();
     testValidateMazeEntryRejectsOfflineMember();
     testProductionGameContextPrereqsAndMazeEligibility();
-    System.out.println("PASS: L139EntryPrereqAndWaitingLockTest (all 5 suites)");
+    testMazeZeroDpsStartsImmediatelyWithPrecomputedEligibility();
+    testHydratedDpsMazeStepDriftBlockedOnSetReady();
+    testMemberEntryValidatorRunsLockFree();
+    System.out.println("PASS: L139EntryPrereqAndWaitingLockTest (all 8 suites)");
   }
 }
