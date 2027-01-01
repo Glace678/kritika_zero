@@ -55,7 +55,10 @@ public final class FairPlayReportBridge {
   private static final double TELEMETRY_POSITION_SCALE = 0.01;
   private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
       new MotionFilter.Dynamics(32.0, 0.0, 10.0);
-  private static final double DEFAULT_MOTION_UPPER_BOUND = 200_000.0;
+  // Calibrated to enclose 600 units/s (6.0 m/s) omnidirectional reversals at 20-60fps with Vec.ZERO
+  // server acceleration (peak ~192) and 1.5x burst reversals (~252), while keeping teleports far above.
+  private static final double DEFAULT_MOTION_UPPER_BOUND = 300.0;
+  private static final double EXTREME_MOTION_TAIL_THRESHOLD = 1_000_000.0;
   private static final double DEFAULT_INTERVAL_MIN_SEC = 0.004;
   private static final double DEFAULT_INTERVAL_MAX_SEC = 2.0;
   private static volatile SplitCalibration defaultTelemetryCalibration;
@@ -345,6 +348,9 @@ public final class FairPlayReportBridge {
   }
 
   public static void clearArchivedTelemetry() {
+    synchronized (ACCOUNT_TELEMETRY) {
+      ACCOUNT_TELEMETRY.clear();
+    }
     synchronized (ARCHIVED_REVIEW_MONITORS) {
       ARCHIVED_REVIEW_MONITORS.clear();
     }
@@ -538,7 +544,7 @@ public final class FairPlayReportBridge {
             DEFAULT_AUTHORITY,
             MovementConsistencyValidator.Transition.WARP);
         if (state.telemetry != null) {
-          resyncTelemetryState(state, vec, Math.max(1L, nowMs) * 1_000_000L);
+          resyncTelemetryState(state, toTelemetryPosition(vec), Math.max(1L, nowMs) * 1_000_000L);
         }
         state.lastMovementSignal = Signal.OK;
         state.lastMovementViolationMs = 0L;
@@ -1477,14 +1483,36 @@ public final class FairPlayReportBridge {
     return anomaly;
   }
 
+  private static Vec toTelemetryPosition(Vec worldPos) {
+    return worldPos.scale(TELEMETRY_POSITION_SCALE);
+  }
+
+  private static boolean isFiniteVec(Vec pos) {
+    return pos != null
+        && Double.isFinite(pos.x())
+        && Double.isFinite(pos.y())
+        && Double.isFinite(pos.z());
+  }
+
+  private static void reanchorAfterExtremeMotion(SessionState state, Vec scaledPos, long eventNanos) {
+    if (state.telemetry == null || !isFiniteVec(scaledPos)) {
+      return;
+    }
+    if (state.telemetry.monitor().observations() < SequentialMonitor.HORIZON) {
+      state.telemetry.recordExtremeMotionTail();
+    }
+    resyncTelemetryState(state, scaledPos, eventNanos);
+  }
+
   private static Signal samplePositionTelemetry(
       Session session, SessionState state, Vec pos, long serverMs) {
     long nowMs = Math.max(1L, serverMs);
     long nowNanos = nowMs * 1_000_000L;
     long eventNanos = nowNanos;
     long receiptNanos = nowNanos;
+    Vec scaledPos = null;
     try {
-      Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
+      scaledPos = toTelemetryPosition(pos);
       if (state.telemetry == null) {
         ObservationStream retained = takeAccountTelemetry(session, nowMs);
         if (retained != null) {
@@ -1509,16 +1537,23 @@ public final class FairPlayReportBridge {
       long seq = ++state.telemetrySeq;
       MotionFilter.Frame frame =
           new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, scaledPos, Vec.ZERO);
-      state.telemetry.observeMotionOnly(frame);
+      Optional<MotionFilter.Innovation> innovation = state.telemetry.observeMotionOnly(frame);
       state.telemetryLastEventNanos = eventNanos;
       state.telemetryLastReceiptNanos = receiptNanos;
+      if (innovation.isPresent()
+          && innovation.get().squaredDistance() >= EXTREME_MOTION_TAIL_THRESHOLD) {
+        state.highRisk = true;
+        reanchorAfterExtremeMotion(state, scaledPos, eventNanos);
+      }
       return Signal.OK;
     } catch (ArithmeticException ex) {
       double intervalSec = Math.max(0.016, (eventNanos - state.telemetryLastEventNanos) * 1e-9);
       state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
       state.telemetryLastReceiptNanos = Math.max(state.telemetryLastReceiptNanos, receiptNanos);
       recordExtremeMotion(state, intervalSec, 0.0, 0.0, ex);
-      return recordTelemetryArithmeticAnomaly(state, ex);
+      Signal anomaly = recordTelemetryArithmeticAnomaly(state, ex);
+      reanchorAfterExtremeMotion(state, scaledPos, eventNanos);
+      return anomaly;
     } catch (IllegalArgumentException ex) {
       state.telemetryAnomalyCount++;
       state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
@@ -1783,7 +1818,7 @@ public final class FairPlayReportBridge {
     if (index <= lowIndex) {
       return 0.0;
     }
-    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * 10.0;
+    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * DEFAULT_MOTION_UPPER_BOUND;
   }
 
   private static double calibratedInterval(int index) {

@@ -8,6 +8,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.fairplay.telemetry.MotionFilter;
 import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
@@ -45,6 +46,9 @@ public final class FairPlayTelemetryBridgeRegression {
       verifyInv1ZeroFalsePositives();
       verifyInv2PauseHorizonAndClearPersistence();
       verifyInv3ExtremeTeleportClosure();
+      verifyWarpMetricScaleConsistency();
+      verifyActionTurnStrafeZeroFalsePositives();
+      verifyArithmeticExceptionReanchorNoCascade();
       verifyObservationStreamAndSnapshotAtomicity();
       verifyConcurrentSamplingAndReview();
       System.out.println("PASS FairPlayTelemetryBridgeRegression assertions=" + assertions);
@@ -239,6 +243,169 @@ public final class FairPlayTelemetryBridgeRegression {
       check(nextRes.isPresent(), "INV-3(b) subsequent normal frame accepted after epoch reset");
     } finally {
       FairPlayReportBridge.clear(sampleSession);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyWarpMetricScaleConsistency() {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    // (1) 合法传送至 SAFE_BOUNDS 边界 (100_000, 0, 0) 后静止 10 帧，零 DISCONTINUITY 且零复核
+    Session boundarySession = newSession("warp-boundary", 6001);
+    try {
+      Signal seed =
+          FairPlayReportBridge.checkPosition(
+              null, boundarySession, new float[] {0.0f, 0.0f, 0.0f}, 0L);
+      check(seed.allowedEvent(), "warp boundary seed allowed");
+      FairPlayReportBridge.recordWarp(boundarySession, new float[] {100_000.0f, 0.0f, 0.0f});
+      for (int i = 1; i <= 10; i++) {
+        Signal s =
+            FairPlayReportBridge.checkPosition(
+                null, boundarySession, new float[] {100_000.0f, 0.0f, 0.0f}, i * 16L);
+        check(
+            s.allowedEvent() && s.kind() == Signal.Kind.OK,
+            "warp(100_000) standstill frame " + i + " expected OK, got " + s);
+      }
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(boundarySession) == 0L,
+          "warp(100_000) standstill anomalyCount==0");
+      ReviewFamily.Report boundaryReport = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          boundaryReport.reviewStreams() == 0,
+          "warp(100_000) standstill reviewStreams==0, got " + boundaryReport);
+    } finally {
+      FairPlayReportBridge.clear(boundarySession);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+
+    // (2) 连续 12 次合法中等坐标传送 (1000..12000) 且每次传送后静止采样，零告警且零复核
+    Session chainSession = newSession("warp-chain", 6002);
+    try {
+      Signal seed =
+          FairPlayReportBridge.checkPosition(null, chainSession, new float[] {0.0f, 0.0f, 0.0f}, 0L);
+      check(seed.allowedEvent(), "warp chain seed allowed");
+      long clientMs = 16L;
+      for (int step = 1; step <= 12; step++) {
+        float x = step * 1000.0f;
+        FairPlayReportBridge.recordWarp(chainSession, new float[] {x, 0.0f, 0.0f});
+        for (int hold = 0; hold < 3; hold++) {
+          Signal s =
+              FairPlayReportBridge.checkPosition(
+                  null, chainSession, new float[] {x, 0.0f, 0.0f}, clientMs);
+          clientMs += 16L;
+          check(
+              s.allowedEvent() && s.kind() == Signal.Kind.OK,
+              "warp chain step=" + step + " hold=" + hold + " expected OK, got " + s);
+        }
+      }
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(chainSession) == 0L,
+          "warp chain anomalyCount==0");
+      ReviewFamily.Report chainReport = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          chainReport.reviewStreams() == 0,
+          "warp chain 12 warps reviewStreams==0, got " + chainReport);
+    } finally {
+      FairPlayReportBridge.clear(chainSession);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyActionTurnStrafeZeroFalsePositives() throws InterruptedException {
+    // 60fps (16ms/frame) 下 300 units/s (4.8u/frame) 与 600 units/s (9.6u/frame) 每 5 帧折返走位 200 帧
+    float[] stepsPerFrame = new float[] {4.8f, 9.6f};
+    for (int idx = 0; idx < stepsPerFrame.length; idx++) {
+      FairPlayReportBridge.clearArchivedTelemetry();
+      float step = stepsPerFrame[idx];
+      Session strafeSession = newSession("turn-strafe-" + idx, 6100 + idx);
+      try {
+        float x = 0.0f;
+        float dir = 1.0f;
+        int movementViolations = 0;
+        long startMs = System.currentTimeMillis();
+        for (int frame = 0; frame < 200; frame++) {
+          if (frame > 0) {
+            Thread.sleep(16L);
+            if (frame % 5 == 0) {
+              dir = -dir;
+            }
+            x += step * dir;
+          }
+          long clientMs = Math.max(frame * 16L, System.currentTimeMillis() - startMs);
+          Signal s =
+              FairPlayReportBridge.checkPosition(
+                  null, strafeSession, new float[] {x, 0.0f, 0.0f}, clientMs);
+          if (!s.allowedEvent()) {
+            movementViolations++;
+          }
+        }
+        check(
+            movementViolations == 0,
+            "60fps turn-strafe step=" + step + " expected 0 violations, got " + movementViolations);
+        check(
+            FairPlayReportBridge.telemetryAnomalyCount(strafeSession) == 0L,
+            "60fps turn-strafe step=" + step + " anomalyCount==0");
+        ReviewFamily.Report report = FairPlayReportBridge.reviewActiveTelemetry();
+        check(
+            report.reviewStreams() == 0,
+            "60fps turn-strafe step=" + step + " reviewStreams==0, got " + report);
+      } finally {
+        FairPlayReportBridge.clear(strafeSession);
+        FairPlayReportBridge.clearArchivedTelemetry();
+      }
+    }
+  }
+
+  private static void verifyArithmeticExceptionReanchorNoCascade() {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session session = newSession("ekf-reanchor", 6201);
+    try {
+      Signal seed =
+          FairPlayReportBridge.checkPosition(null, session, new float[] {0.0f, 0.0f, 0.0f}, 0L);
+      check(seed.allowedEvent(), "reanchor seed allowed");
+
+      // 注入超大有限坐标触发 EKF MAX_POSTERIOR_SPEED ArithmeticException
+      FairPlayReportBridge.checkPosition(null, session, new float[] {1.0e10f, 0.0f, 0.0f}, 16L);
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(session) == 1L,
+          "EKF ArithmeticException recorded exactly once on jump frame");
+      ReviewFamily.Report afterJump = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          afterJump.reviewStreams() > 0,
+          "EKF ArithmeticException triggers reviewStreams>0, got " + afterJump);
+
+      // 紧跟 5 帧原地静止采样，滤波器已重锚，不得级联触发新的 ArithmeticException/DISCONTINUITY(85)
+      for (int i = 1; i <= 5; i++) {
+        Signal s =
+            FairPlayReportBridge.checkPosition(
+                null, session, new float[] {1.0e10f, 0.0f, 0.0f}, 16L + i * 16L);
+        check(
+            s.kind() != Signal.Kind.DISCONTINUITY,
+            "post-exception standstill frame " + i + " must not cascade DISCONTINUITY, got " + s);
+      }
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(session) == 1L,
+          "post-exception standstill frames must not increment anomalyCount, got "
+              + FairPlayReportBridge.telemetryAnomalyCount(session));
+
+      // 随后合法传送回安全区静止，同样保持零新增异常且保留既有复核标记
+      FairPlayReportBridge.recordWarp(session, new float[] {0.0f, 0.0f, 0.0f});
+      for (int i = 1; i <= 5; i++) {
+        Signal s =
+            FairPlayReportBridge.checkPosition(
+                null, session, new float[] {0.0f, 0.0f, 0.0f}, 112L + i * 16L);
+        check(
+            s.allowedEvent() && s.kind() == Signal.Kind.OK,
+            "post-reanchor warp standstill frame " + i + " expected OK, got " + s);
+      }
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(session) == 1L,
+          "post-reanchor warp standstill anomalyCount stays 1");
+      ReviewFamily.Report afterRecovery = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          afterRecovery.reviewStreams() > 0,
+          "reanchor preserves existing monitor reviewStreams>0, got " + afterRecovery);
+    } finally {
+      FairPlayReportBridge.clear(session);
       FairPlayReportBridge.clearArchivedTelemetry();
     }
   }
