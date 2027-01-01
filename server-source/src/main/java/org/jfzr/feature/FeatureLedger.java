@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import org.jfzr.economy.TradeModels;
 
 /**
  * Writes a local-game wallet debit, delivery and receipt under the same SQLite writer reservation.
@@ -65,16 +66,18 @@ final class FeatureLedger {
     }
   }
 
-  private static Integer loadRoleClass(Connection connection, long account, long role)
+  private record RoleSnapshot(int roleClass, int roleLevel) {}
+
+  private static RoleSnapshot loadRoleSnapshot(Connection connection, long account, long role)
       throws SQLException {
-    try (var statement =
-            query(
-                connection,
-                "SELECT class_id FROM game_character WHERE id=? AND account_id=?",
-                role,
-                account);
+    boolean hasLevel = TradeModels.columnExists(connection, "game_character", "level");
+    String sql =
+        hasLevel
+            ? "SELECT class_id, COALESCE(level, 1) FROM game_character WHERE id=? AND account_id=?"
+            : "SELECT class_id, 1 FROM game_character WHERE id=? AND account_id=?";
+    try (var statement = query(connection, sql, role, account);
         var rows = statement.executeQuery()) {
-      return rows.next() ? rows.getInt(1) : null;
+      return rows.next() ? new RoleSnapshot(rows.getInt(1), rows.getInt(2)) : null;
     }
   }
 
@@ -116,27 +119,39 @@ final class FeatureLedger {
       long account,
       long role,
       String id,
-      CashShopCatalogPolicy.Offer offer)
+      CashShopCatalogPolicy.Offer offer,
+      int price,
+      long purchaseLogId,
+      LocalDateTime now)
       throws SQLException {
     if (offer.membership()) {
-      extend(connection, account, FeatureService.parseDays(offer.memo()), DailyGrants.now());
-    } else {
-      int slot = db.nextSlotIndex(connection, role, "PURCHASE");
-      int units = offer.units();
-      write(
-          connection,
-          "INSERT INTO"
-              + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
-              + "status,tab,slot_index,stack_count)"
-              + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?)",
-          role, offer.itemRowId(), offer.itemId(), id, slot, units);
-      String saved = """
-          SELECT 1 FROM character_cash_storage WHERE rowid=last_insert_rowid()
-          AND character_id=? AND item_row_id=? AND item_id IS ? AND product_id=?
-          AND status='STORED' AND tab='PURCHASE' AND slot_index=? AND stack_count=?
-          """;
-      requireSaved(connection, saved, role, offer.itemRowId(), offer.itemId(), id, slot, units);
+      extend(connection, account, FeatureService.parseDays(offer.memo()), now);
+      return;
     }
+    int slot = db.nextSlotIndex(connection, role, "PURCHASE");
+    int units = offer.units();
+    write(
+        connection,
+        "INSERT INTO"
+            + " character_cash_storage(character_id,item_row_id,item_id,product_id,"
+            + "status,tab,slot_index,stack_count,purchase_log_id)"
+            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?)",
+        role, offer.itemRowId(), offer.itemId(), id, slot, units, purchaseLogId);
+    long storageId = P12EntitlementTransactions.lastInsertRowId(connection);
+    if (storageId <= 0L) {
+      throw new SQLException("Missing inserted cash storage id");
+    }
+    String saved = """
+        SELECT 1 FROM character_cash_storage WHERE rowid=?
+        AND character_id=? AND item_row_id=? AND item_id IS ? AND product_id=?
+        AND status='STORED' AND tab='PURCHASE' AND slot_index=? AND stack_count=?
+        AND purchase_log_id=?
+        """;
+    requireSaved(
+        connection, saved, storageId, role, offer.itemRowId(), offer.itemId(), id, slot, units,
+        purchaseLogId);
+    CashShopStore.insertOrderMeta(
+        connection, storageId, purchaseLogId, account, role, id, price, price, 0);
   }
 
   private static FeatureService.Result validatePurchase(
@@ -146,7 +161,8 @@ final class FeatureLedger {
       long role,
       String id,
       CashShopCatalogPolicy.Offer offer,
-      int cash)
+      int cash,
+      LocalDateTime now)
       throws SQLException {
     if (offer == null) {
       return new FeatureService.Result(false, "NO_PRODUCT", "商品不存在", cash);
@@ -155,15 +171,19 @@ final class FeatureLedger {
       return new FeatureService.Result(false, "OFF_SHELF", "商品已下架", cash);
     }
     int roleClass = 0;
+    int roleLevel = 0;
+    boolean checkLevel = false;
     if (!offer.membership() || role > 0) {
-      Integer foundClass = loadRoleClass(connection, account, role);
-      if (foundClass == null) {
+      RoleSnapshot snapshot = loadRoleSnapshot(connection, account, role);
+      if (snapshot == null) {
         return new FeatureService.Result(false, "UNAVAILABLE", "角色不可用", cash);
       }
-      roleClass = foundClass;
+      roleClass = snapshot.roleClass();
+      roleLevel = snapshot.roleLevel();
+      checkLevel = true;
     }
     if (!CashShopCatalogPolicy.isOfferAvailable(
-        connection, offer, account, roleClass, DailyGrants.now())) {
+        connection, offer, account, role, roleClass, roleLevel, checkLevel, now)) {
       return new FeatureService.Result(false, "UNAVAILABLE", "商品不可用", cash);
     }
     int price = offer.effectivePrice();
@@ -185,22 +205,27 @@ final class FeatureLedger {
 
   static FeatureService.Result purchase(
       FeatureDb db, long account, long role, String id, int opcode, String requestKey) {
+    CashShopStore.ensureOrderBindingSchema(db.database());
+    P12EntitlementTransactions.ensurePointLedgerSchema(db.database());
+    LocalDateTime now = DailyGrants.now();
     try (var connection = db.database().open();
         var tx = new WriteTxn(connection)) {
       int cash = value(connection, "SELECT cash_point FROM account WHERE id=?", account);
       var offer = CashShopCatalogPolicy.loadOffer(db, connection, id);
-      var failure = validatePurchase(connection, db, account, role, id, offer, cash);
+      var failure = validatePurchase(connection, db, account, role, id, offer, cash, now);
       if (failure != null) {
         return failure;
       }
+      CashShopStore.ensurePurchaseRefundSchema(connection);
       int price = offer.effectivePrice();
       int cashAfter = cash - price;
       write(
           connection,
           "UPDATE account SET cash_point=cash_point-? WHERE id=? AND cash_point>=?",
           price, account, price);
-      deliverPurchasedProduct(connection, db, account, role, id, offer);
-      recordPurchase(connection, account, role, id, price, cashAfter);
+      long purchaseLogId = recordPurchase(connection, account, role, id, price, cashAfter, now);
+      deliverPurchasedProduct(connection, db, account, role, id, offer, price, purchaseLogId, now);
+      recordPointRebate(connection, purchaseLogId, account, role, id, price);
       requireSaved(connection, "SELECT 1 FROM account WHERE id=? AND cash_point=?",
           account, cashAfter);
       org.jfzr.economy.zenith.CashPointJournal.consume(
@@ -221,6 +246,23 @@ final class FeatureLedger {
     }
   }
 
+  private static void recordPointRebate(
+      Connection connection, long purchaseLogId, long account, long role, String id, int price)
+      throws SQLException {
+    if (price <= 0) {
+      return;
+    }
+    long oidProduct = P12EntitlementTransactions.resolveOidProduct(connection, id);
+    P12EntitlementTransactions.recordPointRebateInTx(
+        connection,
+        purchaseLogId,
+        account,
+        (int) role,
+        oidProduct,
+        price,
+        System.currentTimeMillis());
+  }
+
   private static void requireSaved(Connection connection, String sql, Object... args)
       throws SQLException {
     if (value(connection, sql, args) != 1) {
@@ -228,21 +270,38 @@ final class FeatureLedger {
     }
   }
 
-  private static void recordPurchase(
-      Connection connection, long account, long role, String id, int price, int cashAfter)
+  private static long recordPurchase(
+      Connection connection,
+      long account,
+      long role,
+      String id,
+      int price,
+      int cashAfter,
+      LocalDateTime now)
       throws SQLException {
-    write(
-        connection,
-        "INSERT INTO"
-            + " cash_purchase_log(account_id,character_id,product_id,price_point,cash_point_after,result)"
-            + " VALUES(?,?,?,?,?,'OK')",
-        account, role, id, price, cashAfter);
-    String saved = """
-        SELECT 1 FROM cash_purchase_log WHERE rowid=last_insert_rowid()
-        AND account_id=? AND character_id=? AND product_id=? AND price_point=?
-        AND cash_point_after=? AND result='OK'
-        """;
-    requireSaved(connection, saved, account, role, id, price, cashAfter);
+    long purchaseLogId =
+        CashShopStore.insertPurchaseLogInTx(
+            connection, account, role, id, price, cashAfter, "OK", price, 0, now);
+    if (purchaseLogId <= 0L) {
+      throw new SQLException("Missing inserted purchase_log_id");
+    }
+    if (TradeModels.columnExists(connection, "cash_purchase_log", "at")) {
+      String saved = """
+          SELECT 1 FROM cash_purchase_log WHERE rowid=?
+          AND account_id=? AND character_id=? AND product_id=? AND price_point=?
+          AND cash_point_after=? AND result='OK' AND at=?
+          """;
+      requireSaved(
+          connection, saved, purchaseLogId, account, role, id, price, cashAfter, now.format(DATE));
+    } else {
+      String saved = """
+          SELECT 1 FROM cash_purchase_log WHERE rowid=?
+          AND account_id=? AND character_id=? AND product_id=? AND price_point=?
+          AND cash_point_after=? AND result='OK'
+          """;
+      requireSaved(connection, saved, purchaseLogId, account, role, id, price, cashAfter);
+    }
+    return purchaseLogId;
   }
 
   static void extend(FeatureDb db, long account, int days) {
