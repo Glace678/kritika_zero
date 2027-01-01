@@ -19,6 +19,38 @@ final class CatalogProductSeeds {
     return Boolean.getBoolean(DEV_OVERRIDES_PROP);
   }
 
+  private static boolean shouldSeedSkeletonInProd(Connection connection, String source)
+      throws Exception {
+    try (PreparedStatement statement =
+        connection.prepareStatement(
+            "SELECT 1 FROM cash_product WHERE source = ? OR on_shelf = 1 OR source NOT IN"
+                + " ('CashOptionTable', 'CashConsume', 'ItemPackage', 'Accessory') LIMIT 1")) {
+      statement.setString(1, source);
+      try (ResultSet rows = statement.executeQuery()) {
+        return !rows.next();
+      }
+    }
+  }
+
+  private static int resolveSeedOnShelf(Connection connection, String source, String methodName)
+      throws Exception {
+    if (allowDevOverrides()) {
+      log.warn(
+          "[feature] 已启用开发覆盖开关 -D{}=true，{} 将以 on_shelf=1 写入",
+          DEV_OVERRIDES_PROP,
+          methodName);
+      return 1;
+    }
+    if (!shouldSeedSkeletonInProd(connection, source)) {
+      log.info(
+          "[feature] 生产安全模式跳过既有目录低价回退播种（{}），如需调试请设置 -D{}=true",
+          methodName,
+          DEV_OVERRIDES_PROP);
+      return -1;
+    }
+    return 0;
+  }
+
   static void applyCashOnlyUsable(Connection connection) throws Exception {
     if (!allowDevOverrides()) {
       log.info(
@@ -45,10 +77,18 @@ final class CatalogProductSeeds {
   }
 
   static void applyCashProductType(Connection connection) throws Exception {
+    boolean devOverrides = allowDevOverrides();
+    String sql;
+    if (devOverrides) {
+      log.warn(
+          "[feature] 已启用开发覆盖开关 -D{}=true，执行全表强制点券商品类型覆写（applyCashProductType）",
+          DEV_OVERRIDES_PROP);
+      sql = "UPDATE cash_product SET product_type = 1 WHERE product_type IS NULL OR product_type <> 1";
+    } else {
+      sql = "UPDATE cash_product SET product_type = 1 WHERE product_type IS NULL OR product_type = 0";
+    }
     try (Statement statement = connection.createStatement()) {
-      int executeUpdate =
-          statement.executeUpdate(
-              "UPDATE cash_product SET product_type = 1 WHERE product_type <> 1");
+      int executeUpdate = statement.executeUpdate(sql);
       if (executeUpdate > 0) {
         log.info(
             "[feature]"
@@ -140,41 +180,60 @@ final class CatalogProductSeeds {
   }
 
   static void seedConsumeProducts(Connection connection) throws Exception {
+    int onShelf = resolveSeedOnShelf(connection, "CashConsume", "seedConsumeProducts");
+    if (onShelf < 0) {
+      return;
+    }
     try (Statement statement = connection.createStatement()) {
       int changedRows =
           statement.executeUpdate(
               "INSERT OR IGNORE INTO cash_product(product_id, source, item_row_id, item_id,"
                   + " category, sub_category, price_point, on_shelf, purchase_limit, featured,"
                   + " memo, sort, category_id, product_tag) SELECT i.Id, 'CashConsume', i.row_id,"
-                  + " i.Id, 'CONSUME', '', 90, 1, 9999, 0, '', i.row_id, 102, 0 FROM ItemInfo i"
+                  + " i.Id, 'CONSUME', '', 90, "
+                  + onShelf
+                  + ", 9999, 0, '', i.row_id, 102, 0 FROM ItemInfo i"
                   + " WHERE i.src_file LIKE '%CashConsume%' AND i.Id IS NOT NULL");
       if (changedRows > 0) {
         log.info(
             "[feature] \u6d88\u8017\u54c1\u5546\u54c1\u5165\u5e93\uff1a{}"
-                + " \u884c\uff08category_id=102 CONSUME\uff09",
-            changedRows);
+                + " \u884c\uff08category_id=102 CONSUME, on_shelf={}\uff09",
+            changedRows,
+            onShelf);
       }
     }
   }
 
   static void seedPackageProducts(Connection connection) throws Exception {
+    boolean devOverrides = allowDevOverrides();
+    int onShelf = resolveSeedOnShelf(connection, "ItemPackage", "seedPackageProducts");
     try (Statement statement = connection.createStatement()) {
-      int changedRows =
-          statement.executeUpdate(
-              "INSERT OR IGNORE INTO cash_product(product_id, source, item_row_id, item_id,"
-                  + " category, sub_category, price_point, on_shelf, purchase_limit, featured,"
-                  + " memo, sort, category_id, product_tag) SELECT t.Id, 'ItemPackage', t.row_id,"
-                  + " t.Id, 'PACKAGE', '', 90, 1, 9999, 0, '', t.row_id, CASE WHEN t.Id LIKE"
-                  + " '%SET%' THEN 11 ELSE 202 END, 0 FROM ItemPackageInfo p JOIN ItemInfo t ON"
-                  + " t.Id = p.Id WHERE t.Id IS NOT NULL GROUP BY t.Id");
+      int changedRows = 0;
+      if (onShelf >= 0) {
+        changedRows =
+            statement.executeUpdate(
+                "INSERT OR IGNORE INTO cash_product(product_id, source, item_row_id, item_id,"
+                    + " category, sub_category, price_point, on_shelf, purchase_limit, featured,"
+                    + " memo, sort, category_id, product_tag) SELECT t.Id, 'ItemPackage', t.row_id,"
+                    + " t.Id, 'PACKAGE', '', 90, "
+                    + onShelf
+                    + ", 9999, 0, '', t.row_id, CASE WHEN t.Id LIKE"
+                    + " '%SET%' THEN 11 ELSE 202 END, 0 FROM ItemPackageInfo p JOIN ItemInfo t ON"
+                    + " t.Id = p.Id WHERE t.Id IS NOT NULL GROUP BY t.Id");
+      }
+      String setFilter =
+          devOverrides
+              ? "WHERE product_id IN (SELECT Id FROM ItemPackageInfo WHERE Id LIKE '%SET%')"
+              : "WHERE category_id = 0 AND product_id IN (SELECT Id FROM ItemPackageInfo WHERE Id"
+                  + " LIKE '%SET%')";
+      String pkgFilter =
+          devOverrides
+              ? "WHERE source = 'ItemPackage' AND category_id <> 11"
+              : "WHERE source = 'ItemPackage' AND category_id = 0";
       int executeUpdate =
-          statement.executeUpdate(
-              "UPDATE cash_product SET category_id = 11 WHERE product_id IN (SELECT Id FROM"
-                  + " ItemPackageInfo WHERE Id LIKE '%SET%')");
+          statement.executeUpdate("UPDATE cash_product SET category_id = 11 " + setFilter);
       int currentExecuteUpdate =
-          statement.executeUpdate(
-              "UPDATE cash_product SET category_id = 202 WHERE source = 'ItemPackage' AND"
-                  + " category_id <> 11");
+          statement.executeUpdate("UPDATE cash_product SET category_id = 202 " + pkgFilter);
       if (changedRows > 0 || executeUpdate > 0 || currentExecuteUpdate > 0) {
         log.info(
             "[feature] \u793c\u5305/\u5957\u88c5\uff1a\u65b0\u589e {} \u884c\uff1b\u5957\u88c5(11)"
@@ -185,20 +244,27 @@ final class CatalogProductSeeds {
   }
 
   static void seedAccessoryProducts(Connection connection) throws Exception {
+    int onShelf = resolveSeedOnShelf(connection, "Accessory", "seedAccessoryProducts");
+    if (onShelf < 0) {
+      return;
+    }
     try (Statement statement = connection.createStatement()) {
       int changedRows =
           statement.executeUpdate(
               "INSERT OR IGNORE INTO cash_product(product_id, source, item_row_id, item_id,"
                   + " category, sub_category, price_point, on_shelf, purchase_limit, featured,"
                   + " memo, sort, category_id, product_tag) SELECT i.Id, 'Accessory', i.row_id,"
-                  + " i.Id, 'ACCESSORY', i.EquipInfo_EquipPart, 90, 1, 9999, 0, '', i.row_id, 12, 0"
+                  + " i.Id, 'ACCESSORY', i.EquipInfo_EquipPart, 90, "
+                  + onShelf
+                  + ", 9999, 0, '', i.row_id, 12, 0"
                   + " FROM ItemInfo i WHERE i.EquipInfo_EquipPart IN"
                   + " ('FINGER','EAR','NECK','BELTACC') AND i.Id IS NOT NULL GROUP BY i.Id");
       if (changedRows > 0) {
         log.info(
             "[feature] \u9970\u54c1\u5546\u54c1\u5165\u5e93\uff1a{} \u884c\uff08category_id=12"
-                + " ACC\uff09",
-            changedRows);
+                + " ACC, on_shelf={}\uff09",
+            changedRows,
+            onShelf);
       }
     }
   }
@@ -219,6 +285,10 @@ final class CatalogProductSeeds {
   }
 
   static void seedProducts(Connection connection) throws Exception {
+    int onShelf = resolveSeedOnShelf(connection, "CashOptionTable", "seedProducts");
+    if (onShelf < 0) {
+      return;
+    }
     String text =
         "INSERT OR IGNORE INTO cash_product(product_id, source, cash_option_id, item_row_id,"
             + " item_id, category, sub_category, price_point, on_shelf, purchase_limit, featured,"
@@ -229,7 +299,9 @@ final class CatalogProductSeeds {
             + " 'TOP'   WHEN c.CashOptionId LIKE 'AvatarLOWERACC%' THEN 'UPPERACC'   WHEN"
             + " c.CashOptionId LIKE 'AvatarLOWER%' THEN 'LOWER'   WHEN c.CashOptionId LIKE"
             + " 'AvatarHAND%' THEN 'HANDS'   WHEN c.CashOptionId LIKE 'AvatarFOOT%' THEN 'SHOES'  "
-            + " WHEN c.CashOptionId LIKE 'AvatarBACK%' THEN 'BACK'   ELSE '' END, 1, 1, 0, 0, '',"
+            + " WHEN c.CashOptionId LIKE 'AvatarBACK%' THEN 'BACK'   ELSE '' END, 1, "
+            + onShelf
+            + ", 0, 0, '',"
             + " c.row_id FROM CashOptionTable c JOIN ItemInfo i ON i.row_id = c.Item_row_id WHERE"
             + " c.Item_row_id > 0";
 
@@ -238,8 +310,9 @@ final class CatalogProductSeeds {
       if (executeUpdate > 0) {
         log.info(
             "[feature] \u5546\u54c1\u79cd\u5b50\u5bfc\u5165 {}"
-                + " \u6761\uff08\u6e90\uff1aCashOptionTable\uff09",
-            executeUpdate);
+                + " \u6761\uff08\u6e90\uff1aCashOptionTable, on_shelf={}\uff09",
+            executeUpdate,
+            onShelf);
       }
     }
   }

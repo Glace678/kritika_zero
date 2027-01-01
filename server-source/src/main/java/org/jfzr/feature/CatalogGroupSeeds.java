@@ -55,7 +55,7 @@ final class CatalogGroupSeeds {
                   + " sub_category='BOTTOM' THEN 5 WHEN sub_category='HANDS' THEN 6 WHEN"
                   + " sub_category='SHOES' THEN 7 WHEN sub_category='UPPERACC' THEN 8 WHEN"
                   + " sub_category='BACK' THEN 9 WHEN sub_category='LOWER' THEN 10 WHEN"
-                  + " sub_category='ASSORTED' THEN 11 WHEN category='MEMBERSHIP' THEN 202 WHEN"
+                  + " sub_category='ASSORTED' THEN 11 WHEN category='MEMBERSHIP' THEN 301 WHEN"
                   + " category='PACKAGE' THEN 202 ELSE 101 END WHERE category_id = 0");
       if (changedRows > 0) {
         log.info(
