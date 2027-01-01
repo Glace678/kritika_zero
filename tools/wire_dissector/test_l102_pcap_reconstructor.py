@@ -468,6 +468,278 @@ class L102PcapReconstructorTests(unittest.TestCase):
                 first_line = json.loads(fp.readline())
                 self.assertTrue(REQUIRED_12_FIELDS.issubset(first_line.keys()))
 
+    # ------------------------------------------------------------------
+    # 7. Regressions: OOO FIN, OOO Gap Desync, Non-Standard Port, CLI stdout
+    # ------------------------------------------------------------------
+
+    def test_ooo_fin_empty_and_payload_and_wraparound_closes_session(self) -> None:
+        c_ip, s_ip = "10.2.0.1", "10.2.0.2"
+        c_port, s_port = 55100, rec.PORT_WORLD_STATUS
+
+        def mk_pkt(ts: int, src: str, dst: str, sp: int, dp: int, seq: int, flags: int, data: bytes = b"") -> tuple[int, bytes]:
+            return (
+                ts,
+                fix.wrap_link_layer(
+                    fix.build_ipv4_packet(src, dst, fix.build_tcp_segment(sp, dp, seq, 0, flags, data))
+                ),
+            )
+
+        # Case A: out-of-order empty FIN arrives before missing data segment
+        f1 = fix.build_wire_frame(0x0462, b"PART_ONE")
+        f2 = fix.build_wire_frame(0x0462, b"PART_TWO")
+        c_isn, s_isn = 1000, 2000
+        s_seq = s_isn + 1
+        pkts_empty_fin = [
+            mk_pkt(100, c_ip, s_ip, c_port, s_port, c_isn, rec.TCP_SYN),
+            mk_pkt(101, s_ip, c_ip, s_port, c_port, s_isn, rec.TCP_SYN | rec.TCP_ACK),
+            mk_pkt(105, s_ip, c_ip, s_port, c_port, s_seq, rec.TCP_ACK, f1),
+            # Empty FIN arrives out-of-order before f2
+            mk_pkt(110, s_ip, c_ip, s_port, c_port, s_seq + len(f1) + len(f2), rec.TCP_FIN | rec.TCP_ACK),
+            mk_pkt(111, c_ip, s_ip, c_port, s_port, c_isn + 1, rec.TCP_FIN | rec.TCP_ACK),
+            # Missing f2 fills the gap and should trigger FIN completion & session close
+            mk_pkt(115, s_ip, c_ip, s_port, c_port, s_seq + len(f1), rec.TCP_ACK, f2),
+        ]
+        engine_a = rec.StreamingPcapReconstructor(decode_table=self.decode_table, catalog=self.catalog)
+        out_a = io.StringIO()
+        for ts_ms, raw in pkts_empty_fin[:-1]:
+            seg = rec.parse_tcp_packet(ts_ms, rec.LINKTYPE_ETHERNET, raw, engine_a.stats)
+            assert seg is not None
+            engine_a._handle_tcp_segment(seg, out_a)
+        self.assertEqual(len(engine_a._sessions), 1)
+        active_sess = next(iter(engine_a._sessions.values()))
+        s2c_hs = active_sess.half_stream_for((s_ip, s_port))
+        self.assertFalse(s2c_hs.fin_seen)
+        self.assertEqual(s2c_hs.fin_seq, (s_seq + len(f1) + len(f2)) & 0xFFFFFFFF)
+
+        # Deliver missing f2: session must close immediately on both FINs
+        last_ts, last_raw = pkts_empty_fin[-1]
+        last_seg = rec.parse_tcp_packet(last_ts, rec.LINKTYPE_ETHERNET, last_raw, engine_a.stats)
+        assert last_seg is not None
+        engine_a._handle_tcp_segment(last_seg, out_a)
+        self.assertEqual(len(engine_a._sessions), 0)
+        self.assertTrue(s2c_hs.fin_seen)
+        recs_a = [json.loads(line) for line in out_a.getvalue().splitlines() if line.strip()]
+        self.assertEqual(engine_a.stats.anomalies, 0)
+        self.assertEqual([bytes.fromhex(r["payload_hex"]) for r in recs_a], [b"PART_ONE", b"PART_TWO"])
+
+        # Case B: out-of-order payload-bearing FIN across 32-bit sequence wraparound
+        s_isn_wrap = 0xFFFFFFE8
+        s_seq_wrap = (s_isn_wrap + 1) & 0xFFFFFFFF
+        f2_seq_wrap = (s_seq_wrap + len(f1)) & 0xFFFFFFFF
+        pkts_payload_fin = [
+            mk_pkt(200, c_ip, s_ip, c_port, s_port, 3000, rec.TCP_SYN),
+            mk_pkt(201, s_ip, c_ip, s_port, c_port, s_isn_wrap, rec.TCP_SYN | rec.TCP_ACK),
+            # f2 with TCP_FIN arrives out-of-order before f1 (crossing 0xFFFFFFFF -> 0x00000000)
+            mk_pkt(210, s_ip, c_ip, s_port, c_port, f2_seq_wrap, rec.TCP_FIN | rec.TCP_ACK, f2),
+            mk_pkt(211, c_ip, s_ip, c_port, s_port, 3001, rec.TCP_FIN | rec.TCP_ACK),
+            # Missing f1 arrives to fill the gap
+            mk_pkt(215, s_ip, c_ip, s_port, c_port, s_seq_wrap, rec.TCP_ACK, f1),
+        ]
+        engine_b = rec.StreamingPcapReconstructor(decode_table=self.decode_table, catalog=self.catalog)
+        out_b = io.StringIO()
+        for ts_ms, raw in pkts_payload_fin:
+            seg = rec.parse_tcp_packet(ts_ms, rec.LINKTYPE_ETHERNET, raw, engine_b.stats)
+            assert seg is not None
+            engine_b._handle_tcp_segment(seg, out_b)
+        self.assertEqual(len(engine_b._sessions), 0)
+        self.assertEqual(engine_b.stats.anomalies, 0)
+        recs_b = [json.loads(line) for line in out_b.getvalue().splitlines() if line.strip()]
+        self.assertEqual([bytes.fromhex(r["payload_hex"]) for r in recs_b], [b"PART_ONE", b"PART_TWO"])
+
+    def test_ooo_overflow_gap_updates_offset_and_emits_tcp_gap_desync(self) -> None:
+        enc_key, dec_key = 0x11223344, 0x55667788
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        way = fix.build_who_are_you_frame(gst=1, enc_key=enc_key, dec_key=dec_key)
+        c_frame1 = fix.build_wire_frame(0x712B, b"BEFORE_GAP", cipher=c2s_enc)
+        c_lost = fix.build_wire_frame(0x712B, b"LOST_IN_NETWORK_GAP_PAYLOAD", cipher=c2s_enc)
+        c_after1 = fix.build_wire_frame(0x712B, b"AFTER_GAP_FRAME_ONE", cipher=c2s_enc)
+        c_after2 = fix.build_wire_frame(0x712B, b"AFTER_GAP_FRAME_TWO", cipher=c2s_enc)
+        c_after3 = fix.build_wire_frame(0x712B, b"AFTER_GAP_FRAME_THREE", cipher=c2s_enc)
+
+        c_ip, s_ip = "10.3.0.1", "10.3.0.2"
+        c_port, s_port = 56000, rec.PORT_GATEWAY
+        seq_after1 = 1 + len(c_frame1) + len(c_lost)
+        seq_after2 = seq_after1 + len(c_after1)
+        seq_after3 = seq_after2 + len(c_after2)
+
+        pkts_enc = [
+            (100, fix.wrap_link_layer(fix.build_ipv4_packet(s_ip, c_ip, fix.build_tcp_segment(s_port, c_port, 1, 0, rec.TCP_ACK, way)))),
+            (110, fix.wrap_link_layer(fix.build_ipv4_packet(c_ip, s_ip, fix.build_tcp_segment(c_port, s_port, 1, 0, rec.TCP_ACK, c_frame1)))),
+            # Drop c_lost, send OOO frames exceeding max_ooo_bytes=32
+            (120, fix.wrap_link_layer(fix.build_ipv4_packet(c_ip, s_ip, fix.build_tcp_segment(c_port, s_port, seq_after1, 0, rec.TCP_ACK, c_after1)))),
+            (125, fix.wrap_link_layer(fix.build_ipv4_packet(c_ip, s_ip, fix.build_tcp_segment(c_port, s_port, seq_after2, 0, rec.TCP_ACK, c_after2)))),
+            # Subsequent frame after desync must not produce corrupted ciphertext output
+            (130, fix.wrap_link_layer(fix.build_ipv4_packet(c_ip, s_ip, fix.build_tcp_segment(c_port, s_port, seq_after3, 0, rec.TCP_ACK, c_after3)))),
+        ]
+        buf_enc = io.BytesIO()
+        fix.write_pcap(buf_enc, pkts_enc)
+        records, stats, _ = self._run_on_bytes(buf_enc.getvalue(), max_ooo_bytes=32)
+
+        self.assertEqual(stats.anomalies, 1)
+        self.assertEqual(len(records), 3)  # WhoAreYou + c_frame1 + TCP_GAP_DESYNC
+        self.assertEqual(records[0]["opcode_hex"], "0x945D")
+        self.assertEqual(records[1]["opcode_hex"], "0x712B")
+        self.assertEqual(bytes.fromhex(records[1]["payload_hex"]), b"BEFORE_GAP")
+        self.assertEqual(records[2]["error_code"], "TCP_GAP_DESYNC")
+        self.assertEqual(records[2]["dir"], "C2S")
+        self.assertEqual(records[2]["stream_offset"], len(c_frame1) + len(c_lost))
+
+        # Plaintext stream OOO overflow updates stream_offset accurately and continues decoding
+        p1 = fix.build_wire_frame(0x0462, b"PLAIN_BEFORE")
+        p_gap = 25
+        p2 = fix.build_wire_frame(0x0462, b"PLAIN_AFTER_ONE_123456")
+        p3 = fix.build_wire_frame(0x0462, b"PLAIN_AFTER_TWO_123456")
+        pkts_plain = [
+            (200, fix.wrap_link_layer(fix.build_ipv4_packet(s_ip, c_ip, fix.build_tcp_segment(rec.PORT_WORLD_STATUS, 56001, 1, 0, rec.TCP_ACK, p1)))),
+            (210, fix.wrap_link_layer(fix.build_ipv4_packet(s_ip, c_ip, fix.build_tcp_segment(rec.PORT_WORLD_STATUS, 56001, 1 + len(p1) + p_gap, 0, rec.TCP_ACK, p2)))),
+            (220, fix.wrap_link_layer(fix.build_ipv4_packet(s_ip, c_ip, fix.build_tcp_segment(rec.PORT_WORLD_STATUS, 56001, 1 + len(p1) + p_gap + len(p2), 0, rec.TCP_ACK, p3)))),
+        ]
+        buf_plain = io.BytesIO()
+        fix.write_pcap(buf_plain, pkts_plain)
+        plain_recs, plain_stats, _ = self._run_on_bytes(buf_plain.getvalue(), max_ooo_bytes=32)
+        self.assertEqual(plain_stats.anomalies, 1)
+        self.assertEqual(len(plain_recs), 4)
+        self.assertEqual(plain_recs[1]["error_code"], "OOO_BUFFER_OVERFLOW")
+        self.assertEqual(plain_recs[1]["stream_offset"], len(p1) + p_gap)
+        self.assertEqual(bytes.fromhex(plain_recs[2]["payload_hex"]), b"PLAIN_AFTER_ONE_123456")
+        self.assertEqual(bytes.fromhex(plain_recs[3]["payload_hex"]), b"PLAIN_AFTER_TWO_123456")
+
+    def test_nonstandard_port_early_c2s_before_whoareyou_and_plaintext_fallback(self) -> None:
+        custom_port = 19999
+        c_port = 57000
+        enc_key, dec_key = 0x13572468, 0x24681357
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+
+        way = fix.build_who_are_you_frame(gst=2, enc_key=enc_key, dec_key=dec_key)
+        c1 = fix.build_wire_frame(0x712B, b"EARLY_C2S_ONE", cipher=c2s_enc)
+        c2 = fix.build_wire_frame(0x712B, b"EARLY_C2S_TWO", cipher=c2s_enc)
+        c3 = fix.build_wire_frame(0x712B, b"POST_WAY_THREE", cipher=c2s_enc)
+        s1 = fix.build_wire_frame(0x07D5, b"S2C_REPLY_OK", cipher=s2c_enc)
+
+        # C2S encrypted 0x712B frames arrive BEFORE S2C WhoAreYou on non-standard port 19999
+        pkts = [
+            (1000, fix.wrap_link_layer(fix.build_ipv4_packet("10.9.0.2", "10.9.0.1", fix.build_tcp_segment(c_port, custom_port, 1, 0, rec.TCP_ACK, c1)))),
+            (1002, fix.wrap_link_layer(fix.build_ipv4_packet("10.9.0.2", "10.9.0.1", fix.build_tcp_segment(c_port, custom_port, 1 + len(c1), 0, rec.TCP_ACK, c2)))),
+            (1005, fix.wrap_link_layer(fix.build_ipv4_packet("10.9.0.1", "10.9.0.2", fix.build_tcp_segment(custom_port, c_port, 1, 0, rec.TCP_ACK, way)))),
+            (1010, fix.wrap_link_layer(fix.build_ipv4_packet("10.9.0.2", "10.9.0.1", fix.build_tcp_segment(c_port, custom_port, 1 + len(c1) + len(c2), 0, rec.TCP_ACK, c3)))),
+            (1015, fix.wrap_link_layer(fix.build_ipv4_packet("10.9.0.1", "10.9.0.2", fix.build_tcp_segment(custom_port, c_port, 1 + len(way), 0, rec.TCP_ACK, s1)))),
+        ]
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(stats.anomalies, 0)
+        self.assertEqual(len(records), 5)
+        self.assertEqual(records[0]["opcode_hex"], "0x945D")
+        self.assertEqual(records[0]["dir"], "S2C")
+        c2s_recs = [r for r in records if r["dir"] == "C2S"]
+        self.assertEqual(len(c2s_recs), 3)
+        self.assertEqual([r["opcode_hex"] for r in c2s_recs], ["0x712B", "0x712B", "0x712B"])
+        self.assertEqual(
+            [bytes.fromhex(r["payload_hex"]) for r in c2s_recs],
+            [b"EARLY_C2S_ONE", b"EARLY_C2S_TWO", b"POST_WAY_THREE"],
+        )
+        self.assertEqual(records[4]["dir"], "S2C")
+        self.assertEqual(bytes.fromhex(records[4]["payload_hex"]), b"S2C_REPLY_OK")
+
+        # Fallback: non-standard port with NO WhoAreYou (unidirectional EOF & bidirectional plaintext)
+        p_uni = fix.build_wire_frame(0x0462, b"UNI_PLAIN")
+        buf_uni = io.BytesIO()
+        fix.write_pcap(
+            buf_uni,
+            [(2000, fix.wrap_link_layer(fix.build_ipv4_packet("10.9.1.1", "10.9.1.2", fix.build_tcp_segment(57001, custom_port, 1, 0, rec.TCP_ACK, p_uni))))],
+        )
+        uni_recs, uni_stats, _ = self._run_on_bytes(buf_uni.getvalue())
+        self.assertEqual(uni_stats.anomalies, 0)
+        self.assertEqual(len(uni_recs), 1)
+        self.assertEqual(bytes.fromhex(uni_recs[0]["payload_hex"]), b"UNI_PLAIN")
+
+        p_a = fix.build_wire_frame(0x0462, b"BIDI_A")
+        p_b = fix.build_wire_frame(0x0462, b"BIDI_B")
+        buf_bidi = io.BytesIO()
+        fix.write_pcap(
+            buf_bidi,
+            [
+                (2100, fix.wrap_link_layer(fix.build_ipv4_packet("10.9.2.1", "10.9.2.2", fix.build_tcp_segment(57002, custom_port, 1, 0, rec.TCP_ACK, p_a)))),
+                (2105, fix.wrap_link_layer(fix.build_ipv4_packet("10.9.2.2", "10.9.2.1", fix.build_tcp_segment(custom_port, 57002, 1, 0, rec.TCP_ACK, p_b)))),
+            ],
+        )
+        bidi_recs, bidi_stats, _ = self._run_on_bytes(buf_bidi.getvalue())
+        self.assertEqual(bidi_stats.anomalies, 0)
+        self.assertEqual([bytes.fromhex(r["payload_hex"]) for r in bidi_recs], [b"BIDI_A", b"BIDI_B"])
+
+    def test_cli_diagram_does_not_pollute_stdout_jsonl(self) -> None:
+        way = fix.build_who_are_you_frame(gst=2)
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, rec.DEFAULT_SBOX_KEY)
+        q_frame = fix.build_wire_frame(0x04B2, b"CLI_TEST", cipher=c2s_enc)
+        pkts = [
+            (1000, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GAME, 61001, 1, 0, rec.TCP_ACK, way)))),
+            (1010, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.1", "10.0.0.2", fix.build_tcp_segment(61001, rec.PORT_GAME, 1, 0, rec.TCP_ACK, q_frame)))),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pcap_path = tmp / "cli_diag.pcap"
+            with pcap_path.open("wb") as fp:
+                fix.write_pcap(fp, pkts)
+
+            # JSONL to stdout + --diagram ascii (no --diagram-output): stdout must stay 100% pure JSONL
+            proc_ascii = subprocess.run(
+                [
+                    sys.executable,
+                    str(_THIS_DIR / "l102_pcap_reconstructor.py"),
+                    str(pcap_path),
+                    "--diagram", "ascii",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            stdout_lines = [line for line in proc_ascii.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(stdout_lines), 2)
+            for line in stdout_lines:
+                parsed = json.loads(line)
+                self.assertTrue(REQUIRED_12_FIELDS.issubset(parsed.keys()))
+            self.assertIn("=== Session", proc_ascii.stderr)
+            self.assertIn("[L102]", proc_ascii.stderr)
+
+            # JSONL to stdout + --diagram markdown (no --diagram-output): diagram goes to stderr
+            proc_md = subprocess.run(
+                [
+                    sys.executable,
+                    str(_THIS_DIR / "l102_pcap_reconstructor.py"),
+                    str(pcap_path),
+                    "--diagram", "markdown",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            md_stdout_lines = [line for line in proc_md.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(md_stdout_lines), 2)
+            for line in md_stdout_lines:
+                json.loads(line)
+            self.assertIn("```mermaid", proc_md.stderr)
+
+            # JSONL to file (-o) + --diagram ascii (no --diagram-output): diagram writes to stdout
+            out_jsonl = tmp / "out.jsonl"
+            proc_file = subprocess.run(
+                [
+                    sys.executable,
+                    str(_THIS_DIR / "l102_pcap_reconstructor.py"),
+                    str(pcap_path),
+                    "-o", str(out_jsonl),
+                    "--diagram", "ascii",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("=== Session", proc_file.stdout)
+            file_lines = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(file_lines), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
