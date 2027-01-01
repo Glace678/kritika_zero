@@ -67,7 +67,14 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py --build-dir /tmp/build-l
 
 1. 事务内（`P12WaveStateDao.runAtomic(true, ...)` 写锁临界区内）毫秒级权威时钟封盘判定（`close_at > 0` 且 `txNow < close_at` 且 `state == 'OPEN'`）。
 2. 轮次单向严格状态机：`OPEN -> CLOSED -> SETTLED`（禁止跳过 `CLOSED` 或提前开奖）以及 `OPEN/CLOSED -> VOID`（冻结退款快照）。
-3. 会话级 256 位环回滑动窗口 + 持久化 `l007_betting_idempotency(character_id, opcode, round_id, client_nonce)` 双层防重放。
+3. 会话级短窗指纹去重（默认 `2s` TTL、单会话上限 `64` 条，解耦全连接共享 8 位包尾序号回绕误杀）+ 64 位单调滑窗 + 持久化 `l007_betting_idempotency(character_id, opcode, round_id, client_nonce)` 时间桶幂等键（原生包默认 `5s` 时间桶）与分批 TTL 清理。
+
+### 防重放参数、索引与 TTL 清理说明
+
+- **Layer 1 在线短窗指纹去重**：`L007ReplayGuard.verifyEnvelopeWithWindow` 对在线会话（`session.channel() != null`）在 `EconomyEnvelope.body` 校验通过后，按 `(opcode, seqByte, body)` 哈希执行默认 `2_000ms` 短窗去重（单会话上限 `64` 条，惰性淘汰过期项并按最老淘汰），消除穿插 128~255 个非竞猜包或 8 位序号回绕 256 后的合法包误杀；`acceptSessionSeq`（64 位单调滑窗）与 `acceptEnvelopeByteSeq`（显式 `WRAPPED_BYTE_MAX_OFFSET = 128`）保持向后兼容。
+- **Layer 2 时间桶幂等键**：`handleBettingRequest`（`0x30A2`）与 `handleBettingReward`（`0xAB57`）改用 `buildTimeBucketPacketNonce`（默认 `5_000ms` 桶粒度，格式 `pkt:<seq>:b<bucket>:<sha256_8B>`），避免 8 位序号回绕叠加相同载荷造成永久主键碰撞；直接传入显式 `clientNonce` 的调用仍保持全生命周期唯一拦截。
+- **索引与分批 TTL 清理**：`ensureSchema` 幂等创建 `idx_l007_betting_idem_created_at(created_at)` 与 `idx_l007_betting_idem_round_id(round_id)`；在低频轮次状态转换（`openBettingRound`/`closeBettingRound`/`settleBettingRound`/`voidBettingRound`）的写事务内顺带执行 `purgeExpiredNoncesInTx`（默认保留 `24h`、`LIMIT 500`、硬上限 `2000`），不在 `placeBet`/`claimPayout` 热路径执行 `DELETE`。
+- **已知残余风险（零冲突隔离权衡）**：在不修改全局帧分发层的前提下，若上游网络层未做全连接序号防重放，攻击者在 `5s` 时间桶过期后重放已截获的 `0x30A2` 原生帧可能再次下注（受单轮 `MAX_BET_TICKETS_PER_ROUND = 10` 配额与角色金币余额约束）；`0xAB57` 领奖/退款在任意时刻均由票据状态 CAS（`PLACED -> CLAIMED/REFUNDED`）严格保证零双花。
 
 ## 2. 2 行路由挂载代码
 
@@ -90,7 +97,7 @@ if (opcode == OP_BETTING_REWARD) { return org.jfzr.expansion.l007.L007BettingRis
 ## 4. 校验与回滚
 
 - 编译验证：`JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py --build-dir /tmp/build-l007`
-- 安全回归：运行 `org.jfzr.expansion.l007.L007BettingCloseLockSecurityTest`
+- 安全回归：运行 `org.jfzr.expansion.l007.L007BettingCloseLockSecurityTest` 与 `org.jfzr.expansion.l007.L007ReplayGuardWraparoundTest`
 - 回滚方式：移除上述 2 行路由挂载即可恢复原 `P12EconomyService` 分派，独立表 `l007_betting_idempotency` 不影响存量表结构。
 
 ---
