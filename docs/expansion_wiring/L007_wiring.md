@@ -8,11 +8,12 @@
   1. 在 `RoleDynamicNativeCodec.java:L315` 将 `empty(wire, "PartyMiniGameCountInfoList", 52878);` 替换为 `intMap(wire, "PartyMiniGameCountInfoList");`。
   2. 在登录动态快照填充处写入 `dynamicInfo.put("PartyMiniGameCountInfoList", L007MiniGameProtocolSnapshot.toDynamicSnapshotEntries(ledger.queryCounts(characterId, nowMs)));`。
 
-## 2. `0x52B8` (`PartyMiniGameSystem::End`) 替换编码（2 行）
-- **目标文件**：`server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java:L1179`（原调用 `PartyMiniGameBroadcaster.encodeEnd` 处）
+## 2. `0x52B8` (`PartyMiniGameSystem::End`) 事务化落库与替换编码（2 行）
+- **目标文件**：`server-source/src/main/java/org/jfzr/pvp/PartyMiniGameService.java:L1179`（原调用 `PartyMiniGameBroadcaster.encodeEnd` 与 `updatePlayerSettlementRows` 处）
 - **接线动作**：
-  1. 结算完成时调用 `MatchSettlement settlement = L007MiniGameEasterEggSettler.settle(modeConfig, runRecords, nowMs);`。
-  2. 将 `Packet endPush = PartyMiniGameBroadcaster.encodeEnd(PartyMiniGameBroadcaster.END_TYPE_NORMAL);` 替换为 `Packet endPush = L007MiniGameProtocolSnapshot.encodeEndPacket(PartyMiniGameBroadcaster.END_TYPE_NORMAL, settlement);`。
+  1. 在结算 SQLite 写事务内调用 `CommittedMatchSettlement committed = L007EasterEggSettlementCommitter.settleAndCommitInConn(conn, matchId, modeConfig, runRecords, nowMs);`（原子写入 `l007_easter_egg_settlement_ledger`、`game_character.gold`、`economy_double_entry_journal` 及原版物品 `Event_Bind_EnhanceStone` 至 `character_inventory`，且对 `stepsTaken <= 0 && score == 0` 挂机角色强制 `AFK_INACTIVE` 归零、背包满自动降级）。
+  2. 将 `Packet endPush = PartyMiniGameBroadcaster.encodeEnd(PartyMiniGameBroadcaster.END_TYPE_NORMAL);` 替换为 `Packet endPush = L007MiniGameProtocolSnapshot.encodeEndPacket(PartyMiniGameBroadcaster.END_TYPE_NORMAL, committed.persistedSettlement());`，并将 `committed.syncedSlotsByChar()` 同步给在线玩家。
+- **硬约束（防双倍发金）**：主线接管 `L007EasterEggSettlementCommitter.settleAndCommitInConn(...)` 时，**必须关闭或替代**原 `PartyMiniGameService.updatePlayerSettlementRows` 中基于 `rewardForRank` 的金币入账逻辑，严禁叠加两套金币写入。
 
 ## 3. 跨日 `Asia/Shanghai 06:00` 推送 `0xE230` (`Reset`)（2 行）
 - **目标文件**：组队小游戏定时巡检入口（严禁修改 `DailyTimer.java`，复用小游戏自有调度循环）
@@ -165,11 +166,11 @@ org.jfzr.expansion.l007.L007PartyMiniGameBootstrap.install(gameContext, new org.
 ```
 
 该调用严格幂等，按以下顺序完成装配：
-1. 初始化逃逸防重置账本表 `l007_pmg_escape_ledger`（事务外幂等建表）；
+1. 初始化逃逸防重置账本表 `l007_pmg_escape_ledger` 与彩蛋结算幂等账本表 `l007_easter_egg_settlement_ledger`（均在事务外幂等建表）；
 2. 调用 `PartyMiniGameService.cleanupStaleMatchesOnStartup(dao, nowMillis)` 清理残留 `LOBBY`/`PLAYING` 僵尸局；
 3. 调用 `PartyMiniGameService.bindSessionWalletSync(ctx)` 绑定结算全员钱包同步；
 4. 调用 `PartyMiniGameService.bindOnlineSessionChecker(ctx)` 绑定在线会话检查；
-5. 调用 `PartyMiniGameService.setTileRewardPushHook(...)` 通过 `ctx.sendPacket` 推送真实格子道具包 `0x76AE`；
+5. **默认关闭冲突 `0x76AE` 推送钩子**：默认 `install(ctx, dao)` 显式调用 `PartyMiniGameService.setTileRewardPushHook(null)`，避免在 `{0, 6, 12, 18}` 格上与主线 `PartyMiniGameService.publishTileRewardIfEarned` 的虚假 `"Gold"` 广播发生双发冲突；**仅当次日主线切换至 `L007TileRewardEscrow` 并移除 `publishTileRewardIfEarned` 的虚假 `"Gold"` 广播后**，方可调用显式重载 `L007PartyMiniGameBootstrap.install(ctx, dao, 1000L, nowMillis, true)` 启用 `PartyMiniGameBroadcaster.broadcastToAll` 全房统一推送；
 6. 调用 `PartyMiniGameService.startTimeoutScheduler(dao, 1000L)` 启动 15s 回合超时 / 60s 大厅超时 / 180s 整局超时自动调度。
 
 **停机回收（可选，置于 `Bootstrap.run(...)` 的 `finally` 块中）**：

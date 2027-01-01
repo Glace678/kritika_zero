@@ -14,6 +14,7 @@ public final class L007MiniGameModeCatalog {
   public static final int MODE_TYPE_OBSTACLE_RACE = 1;
   public static final int MODE_TYPE_TEAM_COOP = 2;
   public static final int MODE_TYPE_TIME_ATTACK_SPRINT = 3;
+  public static final String EASTER_EGG_ITEM_ID = L007TileRewardEscrow.ENHANCE_STONE_ITEM_ID;
 
   public enum ModeKind {
     OBSTACLE_RACE,
@@ -80,7 +81,7 @@ public final class L007MiniGameModeCatalog {
           0L,
           1.0,
           500L,
-          "Item_MiniGame_ObstaclePerfect_Box",
+          EASTER_EGG_ITEM_ID,
           1,
           Set.of(4, 9, 14, 19),
           Set.of(3, 11, 17),
@@ -105,7 +106,7 @@ public final class L007MiniGameModeCatalog {
           0L,
           1.0,
           450L,
-          "Item_MiniGame_TeamCoop_Box",
+          EASTER_EGG_ITEM_ID,
           1,
           Set.of(13, 21),
           Set.of(7, 16),
@@ -130,7 +131,7 @@ public final class L007MiniGameModeCatalog {
           30_000L,
           1.5,
           600L,
-          "Item_MiniGame_TimeAttackPerfect_Box",
+          EASTER_EGG_ITEM_ID,
           1,
           Set.of(8, 16),
           Set.of(2, 6, 10, 14, 18, 22),

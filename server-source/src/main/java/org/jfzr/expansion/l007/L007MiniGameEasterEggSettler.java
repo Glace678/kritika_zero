@@ -8,7 +8,9 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.jfzr.expansion.l007.L007MiniGameModeCatalog.ModeConfig;
 import org.jfzr.expansion.l007.L007MiniGameModeCatalog.ModeKind;
 import org.jfzr.feature.DailyGrants;
@@ -18,6 +20,7 @@ public final class L007MiniGameEasterEggSettler {
   public static final long MIN_REWARD_DURATION_MS = PartyMiniGameService.MIN_REWARD_DURATION_MS;
   public static final long REWARD_COOLDOWN_MS = PartyMiniGameService.MINIGAME_REWARD_COOLDOWN_MS;
   public static final int DAILY_REWARD_LIMIT = PartyMiniGameService.DAILY_REWARD_MATCH_LIMIT;
+  public static final String REJECT_AFK_INACTIVE = "AFK_INACTIVE";
   private static final long PERFECT_BONUS_GOLD = 150L;
   private static final int PERFECT_BONUS_ACTIVITY = 100;
   private static final long TEAM_MILESTONE_BONUS_GOLD = 120L;
@@ -140,10 +143,11 @@ public final class L007MiniGameEasterEggSettler {
   public static MatchSettlement settle(ModeConfig mode, List<PlayerRunRecord> runs, long nowMs) {
     validateMatchInput(mode, runs);
     List<ScoredRun> sorted = sortScoredRuns(mode, runs);
-    int totalTeamScore = 0;
+    long totalTeamScoreLong = 0L;
     for (ScoredRun scored : sorted) {
-      totalTeamScore += scored.effectiveScore();
+      totalTeamScoreLong += scored.effectiveScore();
     }
+    int totalTeamScore = clampToNonNegativeInt(totalTeamScoreLong);
     boolean teamMilestoneReached =
         mode.kind() == ModeKind.TEAM_COOP && totalTeamScore >= mode.teamMilestoneScore();
     LocalDate businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMs));
@@ -159,6 +163,21 @@ public final class L007MiniGameEasterEggSettler {
       ModeConfig mode, ScoredRun scored, int rank, boolean teamMilestoneReached) {
     PlayerRunRecord run = scored.run();
     int score = scored.effectiveScore();
+    if (run.stepsTaken() <= 0 && score == 0) {
+      return new PlayerSettlement(
+          rank,
+          run.characterId(),
+          run.actorSerial(),
+          safeName(run.playerName()),
+          score,
+          run.finishTimeMs(),
+          0L,
+          0,
+          false,
+          List.of(),
+          true,
+          REJECT_AFK_INACTIVE);
+    }
     boolean perfect = isPerfectFinish(mode, run, teamMilestoneReached);
     AntiFarmGateResult gate = evaluateAntiFarmGate(run.gateContext());
     if (!gate.allowed()) {
@@ -177,7 +196,8 @@ public final class L007MiniGameEasterEggSettler {
           gate.rejectReason());
     }
     long gold = computeRewardGold(mode, rank, score, perfect, teamMilestoneReached);
-    int activityPoints = score + (perfect ? PERFECT_BONUS_ACTIVITY : 0);
+    long activityLong = (long) score + (perfect ? PERFECT_BONUS_ACTIVITY : 0L);
+    int activityPoints = clampToNonNegativeInt(activityLong);
     List<ChestGrant> chests = resolveEasterEggChests(mode, perfect);
     return new PlayerSettlement(
         rank,
@@ -236,14 +256,29 @@ public final class L007MiniGameEasterEggSettler {
   }
 
   private static int computeEffectiveScore(ModeConfig mode, PlayerRunRecord run) {
-    int base = Math.max(0, run.rawScore() + run.teamBonusScore());
+    long rawSum = (long) run.rawScore() + (long) run.teamBonusScore();
+    long base = Math.max(0L, rawSum);
     if (mode.kind() == ModeKind.TIME_ATTACK_SPRINT
         && run.reachedGoal()
         && run.finishTimeMs() > 0L
         && run.finishTimeMs() <= mode.sprintThresholdMs()) {
-      return (int) Math.round(base * mode.sprintMultiplier());
+      double scaled = base * mode.sprintMultiplier();
+      if (scaled >= Integer.MAX_VALUE) {
+        return Integer.MAX_VALUE;
+      }
+      return clampToNonNegativeInt(Math.round(scaled));
     }
-    return base;
+    return clampToNonNegativeInt(base);
+  }
+
+  private static int clampToNonNegativeInt(long value) {
+    if (value <= 0L) {
+      return 0;
+    }
+    if (value >= Integer.MAX_VALUE) {
+      return Integer.MAX_VALUE;
+    }
+    return (int) value;
   }
 
   private static long sortableFinishTime(long finishTimeMs) {
@@ -264,6 +299,26 @@ public final class L007MiniGameEasterEggSettler {
               + mode.maxPlayers()
               + "] for mode "
               + mode.modeCode());
+    }
+    Set<Integer> seenCharacterIds = new HashSet<>(runs.size() * 2);
+    for (PlayerRunRecord run : runs) {
+      validatePlayerRun(run, seenCharacterIds);
+    }
+  }
+
+  private static void validatePlayerRun(PlayerRunRecord run, Set<Integer> seenCharacterIds) {
+    if (run == null) {
+      throw new IllegalArgumentException("PlayerRunRecord must not be null");
+    }
+    if (run.characterId() <= 0) {
+      throw new IllegalArgumentException("characterId must be positive: " + run.characterId());
+    }
+    if (run.stepsTaken() < 0 || run.turnTimeoutCount() < 0 || run.obstacleHitCount() < 0) {
+      throw new IllegalArgumentException(
+          "Negative run counters for characterId=" + run.characterId());
+    }
+    if (!seenCharacterIds.add(run.characterId())) {
+      throw new IllegalArgumentException("Duplicate characterId in match: " + run.characterId());
     }
   }
 
