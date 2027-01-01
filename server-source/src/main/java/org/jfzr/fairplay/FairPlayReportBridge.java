@@ -54,8 +54,8 @@ public final class FairPlayReportBridge {
   public static final long MAX_MOBILITY_WINDOW_MS = 5_000L;
   private static final double TELEMETRY_POSITION_SCALE = 0.01;
   private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
-      new MotionFilter.Dynamics(32.0, 0.0, 10.0);
-  private static final double DEFAULT_MOTION_UPPER_BOUND = 200_000.0;
+      new MotionFilter.Dynamics(32.0, 0.0, 4000.0);
+  private static final double DEFAULT_MOTION_UPPER_BOUND = 16.0;
   private static final double DEFAULT_INTERVAL_MIN_SEC = 0.004;
   private static final double DEFAULT_INTERVAL_MAX_SEC = 2.0;
   private static volatile SplitCalibration defaultTelemetryCalibration;
@@ -538,7 +538,8 @@ public final class FairPlayReportBridge {
             DEFAULT_AUTHORITY,
             MovementConsistencyValidator.Transition.WARP);
         if (state.telemetry != null) {
-          resyncTelemetryState(state, vec, Math.max(1L, nowMs) * 1_000_000L);
+          resyncTelemetryState(
+              state, scaleTelemetryPosition(vec), Math.max(1L, nowMs) * 1_000_000L);
         }
         state.lastMovementSignal = Signal.OK;
         state.lastMovementViolationMs = 0L;
@@ -1477,6 +1478,10 @@ public final class FairPlayReportBridge {
     return anomaly;
   }
 
+  private static Vec scaleTelemetryPosition(Vec rawPos) {
+    return rawPos.scale(TELEMETRY_POSITION_SCALE);
+  }
+
   private static Signal samplePositionTelemetry(
       Session session, SessionState state, Vec pos, long serverMs) {
     long nowMs = Math.max(1L, serverMs);
@@ -1484,7 +1489,7 @@ public final class FairPlayReportBridge {
     long eventNanos = nowNanos;
     long receiptNanos = nowNanos;
     try {
-      Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
+      Vec scaledPos = scaleTelemetryPosition(pos);
       if (state.telemetry == null) {
         ObservationStream retained = takeAccountTelemetry(session, nowMs);
         if (retained != null) {
@@ -1783,7 +1788,7 @@ public final class FairPlayReportBridge {
     if (index <= lowIndex) {
       return 0.0;
     }
-    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * 10.0;
+    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * DEFAULT_MOTION_UPPER_BOUND;
   }
 
   private static double calibratedInterval(int index) {
