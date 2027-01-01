@@ -63,6 +63,8 @@ public final class L049LauncherAuthHardeningTest {
         testSuccessResetsAccountCounter(client, baseUrl, clockMs);
         testIpDimensionBackoff(client, baseUrl, clockMs);
         testBoundedBackoffTableCap(api, clockMs);
+        testActiveBackoffProtectedFromEviction(api, clockMs);
+        testFullLockSaturationPreservesExistingBackoffs(api, clockMs);
         testConcurrencySemaphoreAntiStarvation(client, baseUrl, clockMs);
       }
       System.out.println("L049_LAUNCHER_AUTH_HARDENING_OK");
@@ -280,6 +282,82 @@ public final class L049LauncherAuthHardeningTest {
         "Expired backoff entries evicted cleanly; ip=" + api.ipBackoffSize()
             + " acct=" + api.accountBackoffSize());
 
+    clockMs.addAndGet(LauncherApi.BACKOFF_IDLE_TTL_MS + 5_000L);
+  }
+
+  private static void testActiveBackoffProtectedFromEviction(LauncherApi api, AtomicLong clockMs) {
+    // 1) 锁定受害账号后注入超过 MAX_BACKOFF_ENTRIES 的虚假账号失败，验证 retryAfterSeconds 不归零
+    String victimAccount = "victim_backoff_acct";
+    String victimAccountIp = "198.51.100.10";
+    for (int i = 0; i < LauncherApi.ACCOUNT_FAILURE_THRESHOLD; i++) {
+      api.recordAuthFailure(victimAccountIp, victimAccount);
+    }
+    long retryBefore = api.checkRateLimitSeconds(victimAccountIp, victimAccount);
+    check(retryBefore > 0L, "受害账号触发退避后 retryAfterSeconds 应大于 0，实际=" + retryBefore);
+
+    int floodCount = LauncherApi.MAX_BACKOFF_ENTRIES + 512;
+    for (int i = 0; i < floodCount; i++) {
+      String fakeIp = "10.99." + ((i >> 8) & 255) + "." + (i & 255);
+      api.recordAuthFailure(fakeIp, "forged_evict_" + i);
+      check(api.accountBackoffSize() <= LauncherApi.MAX_BACKOFF_ENTRIES,
+          "accountBackoffSize 不得超过 4096，实际=" + api.accountBackoffSize());
+    }
+    long retryAfter = api.checkRateLimitSeconds(victimAccountIp, victimAccount);
+    check(retryAfter > 0L, "注入超额虚假账号后受害账号退避不得归零，实际=" + retryAfter);
+    check(api.accountBackoffSize() <= LauncherApi.MAX_BACKOFF_ENTRIES,
+        "accountBackoffSize 最终不得超过 4096，实际=" + api.accountBackoffSize());
+
+    // 2) 锁定受害 IP 后注入超过 MAX_BACKOFF_ENTRIES 的虚假 IP 失败，验证受害 IP 退避不被驱逐
+    String victimIp = "203.0.113.88";
+    for (int i = 0; i < LauncherApi.IP_FAILURE_THRESHOLD; i++) {
+      api.recordAuthFailure(victimIp, "ip_victim_acct_" + i);
+    }
+    long ipRetryBefore = api.checkRateLimitSeconds(victimIp, "clean_account");
+    check(ipRetryBefore > 0L, "受害 IP 触发退避后 retryAfterSeconds 应大于 0，实际=" + ipRetryBefore);
+
+    for (int i = 0; i < floodCount; i++) {
+      String fakeIp = "10.88." + ((i >> 8) & 255) + "." + (i & 255);
+      api.recordAuthFailure(fakeIp, "forged_ip_evict_" + i);
+      check(api.ipBackoffSize() <= LauncherApi.MAX_BACKOFF_ENTRIES,
+          "ipBackoffSize 不得超过 4096，实际=" + api.ipBackoffSize());
+    }
+    long ipRetryAfter = api.checkRateLimitSeconds(victimIp, "clean_account");
+    check(ipRetryAfter > 0L, "注入超额虚假 IP 后受害 IP 退避不得归零，实际=" + ipRetryAfter);
+
+    clockMs.addAndGet(LauncherApi.BACKOFF_IDLE_TTL_MS + 5_000L);
+  }
+
+  private static void testFullLockSaturationPreservesExistingBackoffs(
+      LauncherApi api, AtomicLong clockMs) {
+    // 将 accountBackoff 全部 4096 个槽位均打入活跃退避状态
+    for (int i = 0; i < LauncherApi.MAX_BACKOFF_ENTRIES; i++) {
+      String ip = "10.77." + ((i >> 8) & 255) + "." + (i & 255);
+      String acct = "sat_locked_" + i;
+      for (int attempt = 0; attempt < LauncherApi.ACCOUNT_FAILURE_THRESHOLD; attempt++) {
+        api.recordAuthFailure(ip, acct);
+      }
+    }
+    check(api.accountBackoffSize() == LauncherApi.MAX_BACKOFF_ENTRIES,
+        "全锁满容后 accountBackoffSize 应等于 4096，实际=" + api.accountBackoffSize());
+
+    // 注入新的未锁虚假账号失败，不得驱逐任何已锁账号且不超上限
+    for (int i = 0; i < 64; i++) {
+      api.recordAuthFailure("10.78.0." + i, "sat_overflow_" + i);
+      check(api.accountBackoffSize() == LauncherApi.MAX_BACKOFF_ENTRIES,
+          "全锁满容拒写新未锁项时 accountBackoffSize 应保持 4096");
+    }
+    int[] probeIndices = {0, 1, LauncherApi.MAX_BACKOFF_ENTRIES / 2, LauncherApi.MAX_BACKOFF_ENTRIES - 1};
+    for (int idx : probeIndices) {
+      String ip = "10.77." + ((idx >> 8) & 255) + "." + (idx & 255);
+      check(api.checkRateLimitSeconds(ip, "sat_locked_" + idx) > 0L,
+          "全锁满容后已锁槽位 " + idx + " 不得被驱逐");
+    }
+
+    // 过期后自动回收并恢复新键追踪
+    clockMs.addAndGet(LauncherApi.BACKOFF_IDLE_TTL_MS + 5_000L);
+    api.recordAuthFailure("192.0.2.99", "sat_recovered");
+    check(api.accountBackoffSize() == 1,
+        "全锁过期后应回收并恢复新键追踪，实际=" + api.accountBackoffSize());
     clockMs.addAndGet(LauncherApi.BACKOFF_IDLE_TTL_MS + 5_000L);
   }
 

@@ -933,6 +933,10 @@ public final class LauncherApi implements AutoCloseable {
   private static record Credential(String account, long expires) {}
 
   private static record BackoffState(int failures, long lockedUntilMs, long lastUpdatedMs) {
+    boolean isLocked(long nowMs) {
+      return nowMs < lockedUntilMs;
+    }
+
     boolean isExpired(long nowMs) {
       return nowMs >= lockedUntilMs && (nowMs - lastUpdatedMs) >= BACKOFF_IDLE_TTL_MS;
     }
@@ -972,6 +976,9 @@ public final class LauncherApi implements AutoCloseable {
         lockedUntilMs = nowMs + backoffMs;
       }
       evictIfNeeded(nowMs);
+      if (previous == null && this.entries.size() >= this.maxEntries) {
+        return;
+      }
       this.entries.put(key, new BackoffState(nextFailures, lockedUntilMs, nowMs));
     }
 
@@ -994,8 +1001,9 @@ public final class LauncherApi implements AutoCloseable {
       this.entries.values().removeIf(state -> state.isExpired(nowMs));
       Iterator<Map.Entry<String, BackoffState>> it = this.entries.entrySet().iterator();
       while (this.entries.size() >= this.maxEntries && it.hasNext()) {
-        it.next();
-        it.remove();
+        if (!it.next().getValue().isLocked(nowMs)) {
+          it.remove();
+        }
       }
     }
   }
