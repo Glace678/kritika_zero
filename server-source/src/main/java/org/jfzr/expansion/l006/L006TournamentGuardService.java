@@ -21,6 +21,7 @@ public final class L006TournamentGuardService {
   public static final int OP_S2C_UPDATE_TOURN_CANCEL = 0x2BB2;
 
   private static final String PHASE_REGISTRATION = "REGISTRATION";
+  private static final String PHASE_FINALS = "FINALS";
   private static final String STATE_WAITING = "WAITING";
   private static final String STATE_PLAYING = "PLAYING";
   private static final String STATE_SETTLED = "SETTLED";
@@ -69,8 +70,12 @@ public final class L006TournamentGuardService {
       return rejectForfeit(seasonId, roomSerial, leaverCharacterId, "INVALID_ARGUMENT");
     }
     long ts = normalizeNow(nowMs);
-    return dao.runAtomic(
-        true, conn -> handleFinalsForfeitInTxn(conn, seasonId, roomSerial, leaverCharacterId, ts));
+    try {
+      return dao.runAtomic(
+          true, conn -> handleFinalsForfeitInTxn(conn, seasonId, roomSerial, leaverCharacterId, ts));
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      return rejectForfeit(seasonId, roomSerial, leaverCharacterId, rejected.getMessage());
+    }
   }
 
   public static CrownResult crownWinnerAtomic(
@@ -89,11 +94,23 @@ public final class L006TournamentGuardService {
     if (dao == null || seasonId <= 0) {
       return null;
     }
-    return dao.runRead(conn -> L006TournamentStore.loadCrownLock(conn, seasonId));
+    return dao.runRead(conn -> loadCrownedWinnerInTxn(conn, seasonId));
   }
 
-  private static UpdateCancelResult handleUpdateCancelInTxn(
+  public static CrownLockRow loadCrownedWinnerInTxn(Connection conn, int seasonId)
+      throws SQLException {
+    if (conn == null || seasonId <= 0) {
+      return null;
+    }
+    return L006TournamentStore.loadCrownLock(conn, seasonId);
+  }
+
+  public static UpdateCancelResult handleUpdateCancelInTxn(
       Connection conn, int seasonId, int characterId, long nowMs) throws SQLException {
+    if (conn == null || seasonId <= 0 || characterId <= 0) {
+      return rejectCancel(PvpMatchService.TOURN_NONE, "INVALID_ARGUMENT");
+    }
+    long ts = normalizeNow(nowMs);
     L006TournamentStore.ensureCrownLockTable(conn);
     if (L006TournamentStore.loadCrownLock(conn, seasonId) != null) {
       return rejectCancel(PvpMatchService.TOURN_NONE, "SEASON_CROWNED");
@@ -116,7 +133,7 @@ public final class L006TournamentGuardService {
         || L006TournamentStore.hasActiveTournamentRoom(conn, characterId)) {
       return rejectCancel(entry.state(), "ACTIVE_MATCH_LOCKED");
     }
-    boolean updated = L006TournamentStore.cancelRegisteredEntry(conn, seasonId, characterId, nowMs);
+    boolean updated = L006TournamentStore.cancelRegisteredEntry(conn, seasonId, characterId, ts);
     if (!updated) {
       return rejectCancel(entry.state(), "CANCEL_CONFLICT");
     }
@@ -124,8 +141,12 @@ public final class L006TournamentGuardService {
         true, 0, PvpMatchService.TOURN_CANCELLED, "CANCELLED", encodeUpdateCancelS2c(true));
   }
 
-  private static ForfeitAdvanceResult handleFinalsForfeitInTxn(
+  public static ForfeitAdvanceResult handleFinalsForfeitInTxn(
       Connection conn, int seasonId, int roomSerial, int leaverId, long nowMs) throws SQLException {
+    if (conn == null || roomSerial <= 0 || leaverId <= 0) {
+      return rejectForfeit(seasonId, roomSerial, leaverId, "INVALID_ARGUMENT");
+    }
+    long ts = normalizeNow(nowMs);
     L006TournamentStore.ensureCrownLockTable(conn);
     RoomRow room = L006TournamentStore.loadRoom(conn, roomSerial);
     if (room == null || !PvpMatchService.MODE_TOURN_FINALS.equals(room.mode())) {
@@ -134,6 +155,9 @@ public final class L006TournamentGuardService {
     if (!STATE_WAITING.equals(room.state()) && !STATE_PLAYING.equals(room.state())) {
       return rejectForfeit(seasonId, roomSerial, leaverId, "ROOM_ALREADY_SETTLED");
     }
+    if (!L006TournamentStore.isRoomMember(conn, roomSerial, leaverId)) {
+      return rejectForfeit(seasonId, roomSerial, leaverId, "NOT_ROOM_MEMBER");
+    }
     MatchRow match = L006TournamentStore.loadFinalsMatchByRoom(conn, roomSerial);
     if (match == null || STATE_SETTLED.equals(match.state())) {
       return rejectForfeit(seasonId, roomSerial, leaverId, "MATCH_NOT_ACTIVE");
@@ -141,7 +165,7 @@ public final class L006TournamentGuardService {
     if (seasonId > 0 && match.seasonId() != seasonId) {
       return rejectForfeit(seasonId, roomSerial, leaverId, "SEASON_MISMATCH");
     }
-    return settleForfeitMatch(conn, match, roomSerial, leaverId, nowMs);
+    return settleForfeitMatch(conn, match, roomSerial, leaverId, ts);
   }
 
   private static ForfeitAdvanceResult settleForfeitMatch(
@@ -157,25 +181,36 @@ public final class L006TournamentGuardService {
     if (winnerId <= 0 || isBlank(winnerName)) {
       return rejectForfeit(match.seasonId(), roomSerial, leaverId, "INVALID_OPPONENT");
     }
-    L006TournamentStore.removeRoomMember(conn, roomSerial, leaverId);
-    L006TournamentStore.markRoomSettled(conn, roomSerial, nowMs);
     boolean settled = L006TournamentStore.settleFinalsMatch(
         conn, match.matchId(), winnerId, winnerName, !leaverIsRed, nowMs);
     if (!settled) {
       return rejectForfeit(match.seasonId(), roomSerial, leaverId, "MATCH_ALREADY_SETTLED");
     }
     int activeBefore = L006TournamentStore.countQualifiedFinalists(conn, match.seasonId());
-    L006TournamentStore.markEliminated(
-        conn, match.seasonId(), leaverId, Math.max(2, activeBefore), nowMs);
+    requireUpdated(
+        L006TournamentStore.markEliminated(
+            conn, match.seasonId(), leaverId, Math.max(2, activeBefore), nowMs),
+        "FORFEIT_LOSER_UPDATE_FAILED");
+    requireUpdated(
+        L006TournamentStore.clearEntryRoomSerial(conn, match.seasonId(), winnerId, nowMs),
+        "FORFEIT_WINNER_UPDATE_FAILED");
+    requireUpdated(
+        L006TournamentStore.removeRoomMember(conn, roomSerial, leaverId),
+        "FORFEIT_ROOM_MEMBER_DELETE_FAILED");
+    requireUpdated(
+        L006TournamentStore.markRoomSettled(conn, roomSerial, nowMs),
+        "FORFEIT_ROOM_SETTLE_FAILED");
     return advanceOrCrownAfterForfeit(conn, match, roomSerial, winnerId, winnerName, leaverId, nowMs);
   }
 
   private static ForfeitAdvanceResult advanceOrCrownAfterForfeit(
       Connection conn, MatchRow match, int roomSerial,
       int winnerId, String winnerName, int leaverId, long nowMs) throws SQLException {
+    String phase = L006TournamentStore.loadSchedulePhase(conn, match.seasonId());
+    int activePrelimOrReg = L006TournamentStore.countActivePrelimOrRegistered(conn, match.seasonId());
     int remaining = L006TournamentStore.countQualifiedFinalists(conn, match.seasonId());
     int unsettled = L006TournamentStore.countUnsettledMatches(conn, match.seasonId());
-    if (remaining <= 1 && unsettled == 0) {
+    if (PHASE_FINALS.equals(phase) && activePrelimOrReg == 0 && remaining == 1 && unsettled == 0) {
       CrownResult crown = crownWinnerInTxn(
           conn, match.seasonId(), match.roundNumber(), winnerId, winnerName, nowMs);
       return new ForfeitAdvanceResult(
@@ -190,9 +225,14 @@ public final class L006TournamentGuardService {
         nextRound, false, "FORFEIT_ADVANCED");
   }
 
-  private static CrownResult crownWinnerInTxn(
+  public static CrownResult crownWinnerInTxn(
       Connection conn, int seasonId, int roundNumber,
       int winnerId, String winnerName, long nowMs) throws SQLException {
+    if (conn == null || seasonId <= 0 || winnerId <= 0 || isBlank(winnerName)) {
+      return new CrownResult(false, false, seasonId, 0, "", "INVALID_WINNER");
+    }
+    long ts = normalizeNow(nowMs);
+    String cleanName = winnerName.trim();
     L006TournamentStore.ensureCrownLockTable(conn);
     CrownLockRow existing = L006TournamentStore.loadCrownLock(conn, seasonId);
     if (existing != null) {
@@ -202,24 +242,38 @@ public final class L006TournamentGuardService {
     if (L006TournamentStore.countUnsettledMatches(conn, seasonId) > 0) {
       return new CrownResult(false, false, seasonId, 0, "", "UNSETTLED_MATCHES_REMAIN");
     }
+    if (!PHASE_FINALS.equals(L006TournamentStore.loadSchedulePhase(conn, seasonId))) {
+      return new CrownResult(false, false, seasonId, 0, "", "PHASE_NOT_FINALS");
+    }
+    if (L006TournamentStore.countActivePrelimOrRegistered(conn, seasonId) > 0) {
+      return new CrownResult(false, false, seasonId, 0, "", "PRELIM_OR_REGISTERED_REMAIN");
+    }
     EntryRow entry = L006TournamentStore.loadEntry(conn, seasonId, winnerId);
     if (entry == null || !isCrownEligibleState(entry.state())) {
       return new CrownResult(false, false, seasonId, 0, "", "WINNER_NOT_ELIGIBLE");
     }
-    if (L006TournamentStore.countQualifiedFinalists(conn, seasonId) > 1) {
-      return new CrownResult(false, false, seasonId, 0, "", "MULTIPLE_CONTENDERS_REMAIN");
+    int remaining = L006TournamentStore.countQualifiedFinalists(conn, seasonId);
+    if (remaining != 1) {
+      String reason = remaining > 1 ? "MULTIPLE_CONTENDERS_REMAIN" : "NO_CONTENDERS_REMAIN";
+      return new CrownResult(false, false, seasonId, 0, "", reason);
     }
-    boolean claimed = L006TournamentStore.tryInsertCrownLock(conn, seasonId, winnerId, winnerName, nowMs);
+    boolean claimed = L006TournamentStore.tryInsertCrownLock(conn, seasonId, winnerId, cleanName, ts);
     if (!claimed) {
       CrownLockRow raced = L006TournamentStore.loadCrownLock(conn, seasonId);
       int oid = raced == null ? 0 : raced.winnerOid();
       String name = raced == null ? "" : raced.winnerName();
       return new CrownResult(false, true, seasonId, oid, name, "ALREADY_CROWNED");
     }
-    L006TournamentStore.markEntryWinner(conn, seasonId, winnerId, nowMs);
+    L006TournamentStore.markEntryWinner(conn, seasonId, winnerId, ts);
     L006TournamentStore.recordScheduleWinnerEnded(
-        conn, seasonId, roundNumber, winnerId, winnerName, nowMs);
-    return new CrownResult(true, false, seasonId, winnerId, winnerName, "CROWNED");
+        conn, seasonId, roundNumber, winnerId, cleanName, ts);
+    return new CrownResult(true, false, seasonId, winnerId, cleanName, "CROWNED");
+  }
+
+  private static void requireUpdated(boolean updated, String reason) {
+    if (!updated) {
+      throw new P12WaveStateDao.BusinessRejectionException(reason);
+    }
   }
 
   private static String resolveWinnerName(
