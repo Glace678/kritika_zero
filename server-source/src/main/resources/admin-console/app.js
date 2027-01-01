@@ -278,6 +278,11 @@ function renderLaboratoryForm(key, id, d, host) {
   };
 }
 
+function isBroadcastOwner(raw) {
+  const text = String(raw ?? '').trim();
+  return text !== '' && Number(text) === 0;
+}
+
 function appendLiveGmField(box, name, label, val, type = 'text', opts = null) {
   const l = el('label', label);
   const c = opts ? el('select') : el('input');
@@ -288,12 +293,17 @@ function appendLiveGmField(box, name, label, val, type = 'text', opts = null) {
     }
   } else {
     c.type = type;
-    if (val != null) {
+    if (type === 'checkbox') {
+      c.value = 'true';
+      c.checked = Boolean(val);
+      l.className = 'check';
+    } else if (val != null) {
       c.value = String(val);
     }
   }
   l.append(c);
   box.append(l);
+  return c;
 }
 
 function bindLiveGmCharacterFields(action, r0, addField) {
@@ -305,14 +315,26 @@ function bindLiveGmCharacterFields(action, r0, addField) {
       addField('cash_point', '点券', '', 'number');
       addField('vip_step', 'VIP', '', 'number');
       return true;
-    case 'send_mail':
-      addField('owner', '角色 ID (0=全服)', r0.id || 0, 'number');
+    case 'send_mail': {
+      const ownerInput = addField('owner', '角色 ID (0=全服)', r0.id || '', 'number');
+      ownerInput.required = true;
+      ownerInput.min = '0';
       addField('title', '标题', 'GM 发放奖励');
       addField('message', '正文', '自建服管理员发放');
       addField('gold', '金币', 0, 'number');
       addField('item', '物品 ID', '');
       addField('qty', '数量', 1, 'number');
+      const confirmBox =
+          addField('confirm_broadcast', '确认发送全服广播邮件（owner=0）', false, 'checkbox');
+      const syncBroadcastConfirm = () => {
+        if (!isBroadcastOwner(ownerInput.value)) {
+          confirmBox.checked = false;
+        }
+      };
+      ownerInput.addEventListener('input', syncBroadcastConfirm);
+      ownerInput.addEventListener('change', syncBroadcastConfirm);
       return true;
+    }
     case 'recall_mail':
       addField('mail_id', '邮件 ID', '', 'number');
       return true;
@@ -382,6 +404,27 @@ function liveChoices(key, isAdmin) {
   return specs[key];
 }
 
+function prepareGmPayload(form, action) {
+  const fd = new FormData(form);
+  fd.set('action', action);
+  if (action !== 'send_mail') {
+    return {fd};
+  }
+  fd.delete('confirm_broadcast');
+  const ownerRaw = String(fd.get('owner') ?? '').trim();
+  if (ownerRaw === '') {
+    return {error: '请填写目标角色 ID（全服广播请显式输入 0）'};
+  }
+  if (isBroadcastOwner(ownerRaw)) {
+    const confirmBox = form.elements.namedItem('confirm_broadcast');
+    if (!confirmBox?.checked) {
+      return {error: '发送全服广播邮件（owner=0）前必须勾选“确认发送全服广播邮件（owner=0）”'};
+    }
+    fd.set('confirm_broadcast', 'true');
+  }
+  return {fd};
+}
+
 function renderLiveGmPanel(key, id) {
   if (session?.mode !== 'read-write' || session.role === 'VIEWER') {
     return;
@@ -419,11 +462,14 @@ function renderLiveGmPanel(key, id) {
     if (id !== epoch) {
       return;
     }
+    const payload = prepareGmPayload(form, act.value);
+    if (payload.error) {
+      status.textContent = '执行失败：' + payload.error;
+      return;
+    }
     btn.disabled = true;
     try {
-      const fd = new FormData(form);
-      fd.set('action', act.value);
-      const res = await api('gm', fd);
+      const res = await api('gm', payload.fd);
       status.textContent = '执行成功：' + JSON.stringify(res);
       if (id === epoch) {
         setTimeout(() => view(), 300);

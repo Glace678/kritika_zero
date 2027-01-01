@@ -42,6 +42,7 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
     Path dir = Files.createTempDirectory("gm-mail-recall-char-edit-integrity-");
     try {
       verifyEmptyDbBatchRecall(dir);
+      verifyBroadcastMailRequiresExplicitConfirmation(dir);
       verifyMixedBatchRecallLedgerReconciliation(dir);
       verifyProtectedMailExcludedFromBatchRecall(dir);
       verifyChunkedLargeBatchRecall(dir);
@@ -77,6 +78,61 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
     }
   }
 
+  private static void verifyBroadcastMailRequiresExplicitConfirmation(Path dir) throws Exception {
+    Path dbFile = dir.resolve("broadcast-confirm-guard.db");
+    try (Database db = new Database(dbFile.toString());
+        SqliteWriteBatchEngine sql = new SqliteWriteBatchEngine(db, 5, 2)) {
+      db.applySchema();
+      seedThreeCharacters(db);
+      LiveGmOperator gm = new LiveGmOperator(db, new SessionManager(), sql);
+      Object adminLogin = createAdminLogin("admin", "SUPER_ADMIN");
+      Method execute = findExecuteMethod();
+
+      Throwable missingConfirm =
+          invokeExpectingFailure(
+              execute,
+              gm,
+              adminLogin,
+              Map.of("action", "send_mail", "owner", "0", "title", "NoConfirm", "gold", "500"));
+      ok(
+          missingConfirm instanceof IllegalArgumentException
+              && "broadcast_confirmation_required".equals(missingConfirm.getMessage()),
+          "broadcast send_mail without confirm_broadcast must throw broadcast_confirmation_required, got="
+              + missingConfirm);
+
+      Throwable falseConfirm =
+          invokeExpectingFailure(
+              execute,
+              gm,
+              adminLogin,
+              Map.of(
+                  "action",
+                  "send_mail",
+                  "owner",
+                  "0",
+                  "confirm_broadcast",
+                  "false",
+                  "title",
+                  "FalseConfirm",
+                  "gold",
+                  "500"));
+      ok(
+          falseConfirm instanceof IllegalArgumentException
+              && "broadcast_confirmation_required".equals(falseConfirm.getMessage()),
+          "broadcast send_mail with confirm_broadcast=false must throw broadcast_confirmation_required, got="
+              + falseConfirm);
+
+      try (var conn = db.open()) {
+        ok(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM track2_mail") == 0,
+            "rejected broadcast mail must not insert track2_mail rows");
+        ok(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_gm_mail_dispatches") == 0,
+            "rejected broadcast mail must not insert p9_gm_mail_dispatches rows");
+      }
+    }
+  }
+
   private static void verifyMixedBatchRecallLedgerReconciliation(Path dir) throws Exception {
     Path dbFile = dir.resolve("mixed-recall.db");
     try (Database db = new Database(dbFile.toString());
@@ -94,7 +150,16 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
                   gm,
                   adminLogin,
                   Map.of(
-                      "action", "send_mail", "owner", "0", "title", "BatchReward", "gold", "500"));
+                      "action",
+                      "send_mail",
+                      "owner",
+                      "0",
+                      "confirm_broadcast",
+                      "true",
+                      "title",
+                      "BatchReward",
+                      "gold",
+                      "500"));
       String batchId = String.valueOf(sendRes.get("batchId"));
       long milestone = -Long.parseLong(batchId.substring("mail_batch_".length()));
 
@@ -183,6 +248,8 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
                       "send_mail",
                       "owner",
                       "0",
+                      "confirm_broadcast",
+                      "true",
                       "title",
                       "ProtectedBatch",
                       "gold",
@@ -273,7 +340,17 @@ public final class GmMailRecallAndCharEditIntegrityRegression {
               execute.invoke(
                   gm,
                   adminLogin,
-                  Map.of("action", "send_mail", "owner", "0", "title", "BulkBatch", "gold", "10"));
+                  Map.of(
+                      "action",
+                      "send_mail",
+                      "owner",
+                      "0",
+                      "confirm_broadcast",
+                      "true",
+                      "title",
+                      "BulkBatch",
+                      "gold",
+                      "10"));
       String batchId = String.valueOf(sendRes.get("batchId"));
       long milestone = -Long.parseLong(batchId.substring("mail_batch_".length()));
 
