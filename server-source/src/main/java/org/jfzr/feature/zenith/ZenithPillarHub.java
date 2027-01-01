@@ -274,6 +274,9 @@ public final class ZenithPillarHub {
         if (this.detached) {
           return null;
         }
+        if (scanned == null) {
+          throw new IllegalStateException("exploration catalog scanner returned null");
+        }
         this.explorationCatalog = scanned;
         this.explorationState = ExplorationState.ACTIVE;
         return scanned;
