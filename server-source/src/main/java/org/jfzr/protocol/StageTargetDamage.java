@@ -28,6 +28,10 @@ final class StageTargetDamage {
   private static final long RANGE_LATENCY_MS = 300L;
   private static final long MAX_PLAYER_POSE_AGE_NANOS = 30_000_000_000L;
 
+  static long nowNanos() {
+    return nanoClock.getAsLong();
+  }
+
   static void setNanoClockForTest(LongSupplier clock) {
     nanoClock = clock == null ? System::nanoTime : clock;
   }
