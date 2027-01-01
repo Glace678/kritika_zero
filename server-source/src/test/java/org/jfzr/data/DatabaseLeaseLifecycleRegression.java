@@ -709,6 +709,8 @@ public final class DatabaseLeaseLifecycleRegression {
       }
       runOnLoop(loop, () -> runSelectQuery(db));
       expectCounts(db, 0, 1, 1, "回滚后事件循环后续读租约必须恢复正常复用");
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
     }
   }
 
