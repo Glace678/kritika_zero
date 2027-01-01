@@ -65,6 +65,22 @@ public final class L075_PatchManifestPathGuardTest {
         Files.createSymbolicLink(
             allowedRoot.resolve("broken.json"), outsideDir.resolve("does-not-exist.txt"));
 
+    Path outsideNestedDir = Files.createDirectories(outsideDir.resolve("c"));
+    Path outsideNestedManifest = outsideNestedDir.resolve("manifest.json");
+    Files.writeString(outsideNestedManifest, "{\"secret\":\"nested\"}", StandardCharsets.UTF_8);
+
+    Path nestedParentA = Files.createDirectories(allowedRoot.resolve("a"));
+    Path nestedAncestorSymB =
+        Files.createSymbolicLink(nestedParentA.resolve("sym_b"), outsideDir);
+    Path relIntraDirLink =
+        Files.createSymbolicLink(allowedRoot.resolve("rel-intra-dir"), Path.of("v1/release"));
+    Path relIntraLeafLink =
+        Files.createSymbolicLink(
+            allowedRoot.resolve("v1/rel-intra-leaf.json"), Path.of("../manifest.json"));
+    Path nestedRelIntraDirLink =
+        Files.createSymbolicLink(
+            nestedParentA.resolve("rel-sym-inner"), Path.of("../v1/release"));
+
     verifyValidCases(allowedRoot, validRootFile, validNestedFile, emptyFile, exactLimitFile);
     verifySymlinkRejections(
         allowedRoot,
@@ -74,8 +90,17 @@ public final class L075_PatchManifestPathGuardTest {
         intraRootDirLink,
         intraRootLeafLink,
         brokenLink);
+    verifyNestedAndRelativeSymlinkRejections(
+        allowedRoot,
+        sandbox,
+        nestedAncestorSymB,
+        relIntraDirLink,
+        relIntraLeafLink,
+        nestedRelIntraDirLink);
     verifyTraversalAndMalformedRejections(allowedRoot, sandbox, outsideSecret);
     verifyBoundaryAndFileTypeRejections(allowedRoot, sandbox, nestedDir, oversizedFile);
+    verifyResolveAllowedRoot(
+        allowedRoot, nestedDir, validRootFile, validNestedFile, ancestorSymlink, nestedAncestorSymB, sandbox);
   }
 
   private static void verifyValidCases(
@@ -213,6 +238,166 @@ public final class L075_PatchManifestPathGuardTest {
         sandbox,
         "absolute subdirectory");
     assertRejected("missing.json", allowedRoot, maxBytes, sandbox, "nonexistent file");
+  }
+
+  private static void verifyNestedAndRelativeSymlinkRejections(
+      Path allowedRoot,
+      Path sandbox,
+      Path nestedAncestorSymB,
+      Path relIntraDirLink,
+      Path relIntraLeafLink,
+      Path nestedRelIntraDirLink) {
+    long maxBytes = L075_PatchManifestPathGuard.DEFAULT_MAX_BYTES;
+
+    assertRejected(
+        "a/sym_b/c/manifest.json",
+        allowedRoot,
+        maxBytes,
+        sandbox,
+        "multi-level nested ancestor symlink rel");
+    assertRejected(
+        nestedAncestorSymB.resolve("c/manifest.json").toString(),
+        allowedRoot,
+        maxBytes,
+        sandbox,
+        "multi-level nested ancestor symlink abs");
+    assertRejected(
+        "rel-intra-dir/patch.idx",
+        allowedRoot,
+        maxBytes,
+        sandbox,
+        "relative intra-root dir symlink rel");
+    assertRejected(
+        relIntraDirLink.resolve("patch.idx").toString(),
+        allowedRoot,
+        maxBytes,
+        sandbox,
+        "relative intra-root dir symlink abs");
+    assertRejected(
+        "v1/rel-intra-leaf.json",
+        allowedRoot,
+        maxBytes,
+        sandbox,
+        "relative intra-root leaf symlink rel");
+    assertRejected(
+        relIntraLeafLink.toString(),
+        allowedRoot,
+        maxBytes,
+        sandbox,
+        "relative intra-root leaf symlink abs");
+    assertRejected(
+        "a/rel-sym-inner/patch.idx",
+        allowedRoot,
+        maxBytes,
+        sandbox,
+        "nested relative intra-root dir symlink rel");
+    assertRejected(
+        nestedRelIntraDirLink.resolve("patch.idx").toString(),
+        allowedRoot,
+        maxBytes,
+        sandbox,
+        "nested relative intra-root dir symlink abs");
+  }
+
+  private static void verifyResolveAllowedRoot(
+      Path allowedRoot,
+      Path nestedDir,
+      Path validRootFile,
+      Path validNestedFile,
+      Path ancestorSymlink,
+      Path nestedAncestorSymB,
+      Path sandbox)
+      throws IOException {
+    Path realAllowedRoot = allowedRoot.toRealPath();
+    Path realNestedDir = nestedDir.toRealPath();
+    Path realWorkDir = Path.of(".").toAbsolutePath().normalize().toRealPath();
+
+    assertEquals(
+        realAllowedRoot,
+        L075_PatchManifestPathGuard.resolveAllowedRoot(allowedRoot.toString(), sandbox),
+        "configured valid absolute root");
+    assertEquals(
+        realNestedDir,
+        L075_PatchManifestPathGuard.resolveAllowedRoot(nestedDir.toString(), allowedRoot),
+        "configured valid nested root");
+    assertEquals(
+        realAllowedRoot,
+        L075_PatchManifestPathGuard.resolveAllowedRoot(null, allowedRoot),
+        "null configuredRoot falls back to fallbackRoot");
+    assertEquals(
+        realAllowedRoot,
+        L075_PatchManifestPathGuard.resolveAllowedRoot("", allowedRoot),
+        "empty configuredRoot falls back to fallbackRoot");
+    assertEquals(
+        realAllowedRoot,
+        L075_PatchManifestPathGuard.resolveAllowedRoot("   ", allowedRoot),
+        "spaces-only configuredRoot falls back to fallbackRoot");
+    assertEquals(
+        realWorkDir,
+        L075_PatchManifestPathGuard.resolveAllowedRoot(null, null),
+        "null configuredRoot and null fallbackRoot falls back to working dir");
+
+    Path composedRoot =
+        L075_PatchManifestPathGuard.resolveAllowedRoot(allowedRoot.toString(), sandbox);
+    assertEquals(
+        validNestedFile.toRealPath(),
+        L075_PatchManifestPathGuard.resolveVerifiedManifest(
+            "v1/release/patch.idx", composedRoot, L075_PatchManifestPathGuard.DEFAULT_MAX_BYTES),
+        "resolveAllowedRoot composed with resolveVerifiedManifest");
+
+    assertRootRejected(
+        ancestorSymlink.toString(), allowedRoot, sandbox, "configured symlink root fails closed");
+    assertRootRejected(
+        nestedAncestorSymB.resolve("c").toString(),
+        allowedRoot,
+        sandbox,
+        "configured ancestor symlink root fails closed");
+    assertRootRejected(
+        sandbox.resolve("missing-configured-root").toString(),
+        allowedRoot,
+        sandbox,
+        "configured nonexistent root fails closed");
+    assertRootRejected(
+        validRootFile.toString(), allowedRoot, sandbox, "configured regular file root fails closed");
+    assertRootRejected(
+        allowedRoot + "/../outside-secret",
+        allowedRoot,
+        sandbox,
+        "configured root with .. traversal");
+    assertRootRejected(
+        "allowed\\patches", allowedRoot, sandbox, "configured root with backslash");
+    assertRootRejected(
+        allowedRoot + "\0", allowedRoot, sandbox, "configured root with NUL char");
+    assertRootRejected("\n", allowedRoot, sandbox, "configured root with newline control char");
+    assertRootRejected(
+        "r".repeat(L075_PatchManifestPathGuard.MAX_RAW_REF_LENGTH + 1),
+        allowedRoot,
+        sandbox,
+        "configured root exceeds max length");
+    assertRootRejected(
+        null, sandbox.resolve("missing-fallback"), sandbox, "nonexistent fallbackRoot rejected");
+    assertRootRejected(null, validRootFile, sandbox, "regular file fallbackRoot rejected");
+    assertRootRejected(null, ancestorSymlink, sandbox, "symlink fallbackRoot rejected");
+  }
+
+  private static void assertRootRejected(
+      String configuredRoot, Path fallbackRoot, Path sandbox, String label) {
+    try {
+      Path resolved = L075_PatchManifestPathGuard.resolveAllowedRoot(configuredRoot, fallbackRoot);
+      throw new AssertionError(label + ": expected rejection but resolved=" + resolved);
+    } catch (IllegalArgumentException ex) {
+      if (!L075_PatchManifestPathGuard.ERROR_CODE.equals(ex.getMessage())) {
+        throw new AssertionError(label + ": unexpected message=" + ex.getMessage());
+      }
+      if (ex.getCause() != null) {
+        throw new AssertionError(label + ": exception must not expose cause");
+      }
+      String msg = ex.getMessage();
+      if (msg.contains(sandbox.toString()) || msg.contains("/") || msg.contains("\\")) {
+        throw new AssertionError(label + ": error leaked host path=" + msg);
+      }
+      assertions++;
+    }
   }
 
   private static void assertEquals(Path expected, Path actual, String label) {

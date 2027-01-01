@@ -19,10 +19,35 @@ import java.nio.file.Path;
  */
 public final class L075_PatchManifestPathGuard {
   public static final String ERROR_CODE = "manifest_unavailable";
+  public static final String PATCH_ROOT_PROPERTY = "jfzr.p9.patchRoot";
   public static final long DEFAULT_MAX_BYTES = 16_777_216L;
   public static final int MAX_RAW_REF_LENGTH = 1024;
 
   private L075_PatchManifestPathGuard() {}
+
+  /**
+   * Resolves the allowed patch root directory from an optional configuration value or fallback.
+   *
+   * <p>When {@code configuredRoot} is non-blank, it is validated strictly and fails closed with
+   * {@value #ERROR_CODE} if malformed, missing, non-directory, or containing any symlink segment.
+   * When {@code configuredRoot} is null or spaces-only, {@code fallbackRoot} (or the normalized
+   * working directory if null) is validated under the same non-symlink directory contract.
+   */
+  public static Path resolveAllowedRoot(String configuredRoot, Path fallbackRoot) {
+    if (configuredRoot != null) {
+      if (hasControlChar(configuredRoot)) {
+        throw unavailable();
+      }
+      if (!configuredRoot.isBlank()) {
+        validateRootText(configuredRoot);
+        Path configuredPath = parseRawPath(configuredRoot);
+        rejectParentTraversal(configuredPath);
+        return verifyExistingNonSymlinkDirectory(configuredPath);
+      }
+    }
+    Path candidate = fallbackRoot != null ? fallbackRoot : Path.of(".");
+    return verifyExistingNonSymlinkDirectory(candidate);
+  }
 
   public static Path resolveVerifiedManifest(String rawRef, Path allowedRoot, long maxBytes) {
     validateInputs(rawRef, allowedRoot, maxBytes);
@@ -51,11 +76,39 @@ public final class L075_PatchManifestPathGuard {
     if (rawRef == null || rawRef.isBlank() || rawRef.length() > MAX_RAW_REF_LENGTH) {
       throw unavailable();
     }
-    if (rawRef.indexOf('\\') >= 0) {
+    if (rawRef.indexOf('\\') >= 0 || hasControlChar(rawRef)) {
       throw unavailable();
     }
-    boolean hasControl = rawRef.codePoints().anyMatch(cp -> cp == 0 || Character.isISOControl(cp));
-    if (hasControl) {
+  }
+
+  private static void validateRootText(String rootText) {
+    if (rootText.length() > MAX_RAW_REF_LENGTH || rootText.indexOf('\\') >= 0) {
+      throw unavailable();
+    }
+  }
+
+  private static boolean hasControlChar(String text) {
+    return text.codePoints().anyMatch(cp -> cp == 0 || Character.isISOControl(cp));
+  }
+
+  private static Path verifyExistingNonSymlinkDirectory(Path candidate) {
+    try {
+      Path normalized = candidate.toAbsolutePath().normalize();
+      Path cursor = normalized.getRoot();
+      if (cursor == null
+          || Files.isSymbolicLink(cursor)
+          || !Files.isDirectory(cursor, LinkOption.NOFOLLOW_LINKS)) {
+        throw unavailable();
+      }
+      for (Path segment : normalized) {
+        cursor = cursor.resolve(segment);
+        if (Files.isSymbolicLink(cursor)
+            || !Files.isDirectory(cursor, LinkOption.NOFOLLOW_LINKS)) {
+          throw unavailable();
+        }
+      }
+      return normalized.toRealPath();
+    } catch (IOException | SecurityException | IllegalArgumentException ex) {
       throw unavailable();
     }
   }

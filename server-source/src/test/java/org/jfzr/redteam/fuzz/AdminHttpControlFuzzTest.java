@@ -14,8 +14,10 @@ import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -53,11 +55,14 @@ public final class AdminHttpControlFuzzTest {
   private final List<ProbeResult> results = new ArrayList<>();
   private final int adminPort;
   private final int launcherPort;
+  private final String launcherAdminToken;
   private final Path tempDir;
 
-  private AdminHttpControlFuzzTest(int adminPort, int launcherPort, Path tempDir) {
+  private AdminHttpControlFuzzTest(
+      int adminPort, int launcherPort, String launcherAdminToken, Path tempDir) {
     this.adminPort = adminPort;
     this.launcherPort = launcherPort;
+    this.launcherAdminToken = launcherAdminToken;
     this.tempDir = tempDir;
   }
 
@@ -86,7 +91,7 @@ public final class AdminHttpControlFuzzTest {
               new AdminControlPlane(db, ctx.sessions(), 0, secrets, true);
           LauncherApi launcher = new LauncherApi(ctx)) {
         int lPort = extractLauncherPort(launcher);
-        var suite = new AdminHttpControlFuzzTest(admin.port(), lPort, tempDir);
+        var suite = new AdminHttpControlFuzzTest(admin.port(), lPort, launcher.adminToken(), tempDir);
         int positiveChecks = suite.verifyLegitimateFlows();
         suite.runFiveDimensionMatrix();
         int guardAssertions = L075_GuardsUnitTest.runAll(tempDir.resolve("guard-unit"));
@@ -133,7 +138,7 @@ public final class AdminHttpControlFuzzTest {
     AdminSession admin = adminLogin("admin", ADMIN_PASS);
     AdminSession viewer = adminLogin("viewer", VIEWER_PASS);
     runDim1AuthAndQuerySecret(admin, viewer);
-    runDim2PathSymlinkAndEncoding(admin);
+    runDim2PathSymlinkAndEncoding(admin, viewer);
     runDim3CrlfAndExceptionLeak(admin);
     runDim4BruteForceRateLimit();
     runDim5CsrfHeadersAndGetSideEffect(admin);
@@ -161,7 +166,8 @@ public final class AdminHttpControlFuzzTest {
         "GET /api/view?password=... status=" + qs.status);
   }
 
-  private void runDim2PathSymlinkAndEncoding(AdminSession admin) throws Exception {
+  private void runDim2PathSymlinkAndEncoding(AdminSession admin, AdminSession viewer)
+      throws Exception {
     HttpResp trav1 = sendRaw(adminPort, "GET", "/../../etc/passwd", adminBaseHeaders(null, null), "");
     HttpResp trav2 = adminGet("/api/view?view=inspect&manifest=../../etc/passwd", admin);
     record("P04", "D2-Path", "AdminControlPlane", true,
@@ -172,15 +178,27 @@ public final class AdminHttpControlFuzzTest {
     record("P05", "D2-Path", "AdminControlPlane", true, enc.status == 404,
         "rawPath /api/%73ession status=" + enc.status);
 
-    // F02: ConsoleData.patchSummary ancestor symlink escape
+    // F02: ConsoleData.patchSummary ancestor symlink escape (read-only VIEWER session)
     Path outsideDir = Files.createDirectories(tempDir.resolve("outside-secret-dir"));
-    Files.writeString(outsideDir.resolve("patch.json"), "{\"secret\":\"outside\"}");
+    String outsideContent = "{\"secret\":\"outside\"}";
+    Files.writeString(outsideDir.resolve("patch.json"), outsideContent);
+    String outsideSha256 =
+        HexFormat.of()
+            .formatHex(
+                MessageDigest.getInstance("SHA-256")
+                    .digest(outsideContent.getBytes(StandardCharsets.UTF_8)));
     Path symParent = Files.createSymbolicLink(tempDir.resolve("sym-ancestor"), outsideDir);
+    HttpResp symResp;
     System.setProperty("jfzr.p9.patchManifest", symParent.resolve("patch.json").toString());
-    HttpResp symResp = adminGet("/api/view?view=patches", admin);
-    System.clearProperty("jfzr.p9.patchManifest");
-    record("F02", "D2-Path", "ConsoleData", false, symResp.status == 400,
-        "ancestor symlink view=patches status=" + symResp.status + " body=" + snip(symResp.body));
+    try {
+      symResp = adminGet("/api/view?view=patches", viewer);
+    } finally {
+      System.clearProperty("jfzr.p9.patchManifest");
+    }
+    boolean leakedSha256 = symResp.body.contains(outsideSha256);
+    record("F02", "D2-Path", "ConsoleData", false, symResp.status == 400 && !leakedSha256,
+        "viewer ancestor symlink view=patches status=" + symResp.status
+            + " leakedSha256=" + leakedSha256 + " body=" + snip(symResp.body));
 
     // F03: LauncherApi percent-encoded route bypass
     HttpResp lEnc = sendRaw(launcherPort, "GET", "/api/%73tatus", launcherHeaders(false), "");
@@ -387,6 +405,7 @@ public final class AdminHttpControlFuzzTest {
     Map<String, String> h = new LinkedHashMap<>();
     h.put("Host", "127.0.0.1:" + launcherPort);
     h.put("X-JFZR-Control", LAUNCHER_KEY);
+    h.put(LauncherApi.ADMIN_TOKEN_HEADER, launcherAdminToken);
     if (form) {
       h.put("Content-Type", "application/x-www-form-urlencoded");
     }
