@@ -471,7 +471,7 @@ final class GmDataOperations {
   }
 
   static final class DeniedAuditThrottle {
-    private static final long WINDOW_NS = 60_000_000_000L;
+    private static final long DEFAULT_WINDOW_NS = 60_000_000_000L;
     private static final int DEFAULT_PER_KEY_LIMIT = 3;
     private static final int DEFAULT_GLOBAL_LIMIT = 30;
     private static final int MAX_KEYS = 4096;
@@ -487,6 +487,7 @@ final class GmDataOperations {
 
     private final int perKeyLimit;
     private final int globalLimit;
+    private final long windowNs;
     private final Object lock = new Object();
     private final ArrayDeque<Long> globalTimes;
     private final Map<String, SubjectWindow> bySubject =
@@ -498,15 +499,20 @@ final class GmDataOperations {
         };
 
     DeniedAuditThrottle() {
-      this(DEFAULT_PER_KEY_LIMIT, DEFAULT_GLOBAL_LIMIT);
+      this(DEFAULT_PER_KEY_LIMIT, DEFAULT_GLOBAL_LIMIT, DEFAULT_WINDOW_NS);
     }
 
     DeniedAuditThrottle(int perKeyLimit, int globalLimit) {
-      if (perKeyLimit <= 0 || globalLimit <= 0) {
+      this(perKeyLimit, globalLimit, DEFAULT_WINDOW_NS);
+    }
+
+    DeniedAuditThrottle(int perKeyLimit, int globalLimit, long windowNs) {
+      if (perKeyLimit <= 0 || globalLimit <= 0 || windowNs <= 0L) {
         throw new IllegalArgumentException("throttle_limits_must_be_positive");
       }
       this.perKeyLimit = perKeyLimit;
       this.globalLimit = globalLimit;
+      this.windowNs = windowNs;
       this.globalTimes = new ArrayDeque<>(globalLimit);
     }
 
@@ -528,8 +534,8 @@ final class GmDataOperations {
       }
     }
 
-    private static void pruneExpired(ArrayDeque<Long> timestamps, long nowNs) {
-      while (!timestamps.isEmpty() && nowNs - timestamps.peekFirst() >= WINDOW_NS) {
+    private void pruneExpired(ArrayDeque<Long> timestamps, long nowNs) {
+      while (!timestamps.isEmpty() && nowNs - timestamps.peekFirst() >= windowNs) {
         timestamps.removeFirst();
       }
     }
