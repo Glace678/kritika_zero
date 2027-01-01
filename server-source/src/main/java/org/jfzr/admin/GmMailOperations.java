@@ -24,6 +24,8 @@ final class GmMailOperations {
   private record SendOutcome(
       Map<String, Object> response, String quotaError, DeniedMailAudit deniedAudit) {}
 
+  private record RecallOutcome(Map<String, Object> response, boolean denied, String issuer) {}
+
   private final GmOperationServices services;
 
   GmMailOperations(GmOperationServices services) { this.services = services; }
@@ -599,44 +601,101 @@ final class GmMailOperations {
     check(dispatchUpdated == chunk.size(), "mail_not_recallable");
   }
 
+  private static String protectedBatchIssuer(
+      Connection connection, AdminAuth.Login user, long milestone) throws SQLException {
+    var issuers =
+        rows(
+            connection,
+            "SELECT DISTINCT actor FROM p9_gm_mail_dispatches "
+                + "WHERE batch_milestone=? AND recalled_at IS NULL ORDER BY actor ASC",
+            milestone);
+    if (issuers.isEmpty()) {
+      return "";
+    }
+    for (var row : issuers) {
+      Object rawActor = row.get("actor");
+      String issuer = rawActor == null ? "" : String.valueOf(rawActor).trim();
+      if (!GmEnforcementGuards.canOperatorRevokeIssuer(connection, user, issuer)) {
+        return issuer;
+      }
+    }
+    return null;
+  }
+
+  private static String protectedMailIssuer(
+      Connection connection, AdminAuth.Login user, long mailId) throws SQLException {
+    var dispatches =
+        rows(
+            connection,
+            "SELECT actor FROM p9_gm_mail_dispatches WHERE mail_id=? AND recalled_at IS NULL",
+            mailId);
+    if (dispatches.isEmpty()) {
+      return "";
+    }
+    Object rawActor = dispatches.getFirst().get("actor");
+    String issuer = rawActor == null ? "" : String.valueOf(rawActor).trim();
+    return GmEnforcementGuards.canOperatorRevokeIssuer(connection, user, issuer) ? null : issuer;
+  }
+
+  private RecallOutcome commitRecallMailBatch(
+      Connection connection, AdminAuth.Login user, String batchId, long milestone)
+      throws Exception {
+    GmDataOperations.ensureSchema(connection);
+    check(tableExists(connection, "track2_mail"), "mail_not_recallable");
+    List<Long> recalledMailIds = findRecallableBatchMailIds(connection, milestone);
+    check(!recalledMailIds.isEmpty(), "mail_not_recallable");
+    if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
+      String deniedIssuer = protectedBatchIssuer(connection, user, milestone);
+      if (deniedIssuer != null) {
+        return new RecallOutcome(null, true, deniedIssuer);
+      }
+    }
+    long recalledAt = now();
+    for (int start = 0; start < recalledMailIds.size(); start += RECALL_BATCH_CHUNK_SIZE) {
+      int end = Math.min(start + RECALL_BATCH_CHUNK_SIZE, recalledMailIds.size());
+      markRecallBatchChunk(connection, recalledMailIds.subList(start, end), milestone, recalledAt);
+    }
+    long auditId =
+        services.audit().append(
+            connection,
+            user,
+            "recall_mail",
+            "batch:" + batchId,
+            Map.of("deleted", 0, "batchId", batchId),
+            recallBatchAuditAfter(batchId, recalledMailIds),
+            null);
+    return new RecallOutcome(
+        Map.of(
+            "ok", true,
+            "action", "recall_mail",
+            "batchId", batchId,
+            "recalledCount", recalledMailIds.size(),
+            "auditId", auditId),
+        false,
+        null);
+  }
+
   private Map<String, Object> recallMailBatch(AdminAuth.Login user, String rawBatchId)
       throws Exception {
     String batchId = rawBatchId == null ? "" : rawBatchId.strip();
     long milestone = parseBatchMilestone(batchId);
-    return services.sql().write(
-        true,
-        connection -> {
-          GmDataOperations.ensureSchema(connection);
-          check(tableExists(connection, "track2_mail"), "mail_not_recallable");
-          List<Long> recalledMailIds = findRecallableBatchMailIds(connection, milestone);
-          check(!recalledMailIds.isEmpty(), "mail_not_recallable");
-          long recalledAt = now();
-          for (int start = 0; start < recalledMailIds.size(); start += RECALL_BATCH_CHUNK_SIZE) {
-            int end = Math.min(start + RECALL_BATCH_CHUNK_SIZE, recalledMailIds.size());
-            markRecallBatchChunk(connection, recalledMailIds.subList(start, end), milestone, recalledAt);
-          }
-          int recalledCount = recalledMailIds.size();
-          long auditId =
-              services.audit().append(
-                  connection,
-                  user,
-                  "recall_mail",
-                  "batch:" + batchId,
-                  Map.of("deleted", 0, "batchId", batchId),
-                  recallBatchAuditAfter(batchId, recalledMailIds),
-                  null);
-          return Map.of(
-              "ok",
-              true,
-              "action",
-              "recall_mail",
-              "batchId",
-              batchId,
-              "recalledCount",
-              recalledCount,
-              "auditId",
-              auditId);
-        });
+    RecallOutcome outcome =
+        services.sql().write(
+            true, connection -> commitRecallMailBatch(connection, user, batchId, milestone));
+    if (outcome.denied()) {
+      services.deniedAudit().record(
+          user,
+          "recall_mail_denied",
+          "batch:" + batchId,
+          Map.of("deleted", 0, "batchId", batchId),
+          Map.of(
+              "denied", true,
+              "reason", "protected_mail_issuer",
+              "batchId", batchId,
+              "issuer", outcome.issuer()));
+      throw new AdminAuth.Denied(403);
+    }
+    return outcome.response();
   }
 
 
@@ -688,6 +747,48 @@ final class GmMailOperations {
     }
   }
 
+  private RecallOutcome commitRecallMail(Connection connection, AdminAuth.Login user, long mailId)
+      throws Exception {
+    GmDataOperations.ensureSchema(connection);
+    check(tableExists(connection, "track2_mail"), "mail_not_recallable");
+    rejectEscrowMail(connection, mailId);
+    requireRecallableMail(connection, mailId);
+    if (user.role() != AdminAuth.Role.SUPER_ADMIN) {
+      String deniedIssuer = protectedMailIssuer(connection, user, mailId);
+      if (deniedIssuer != null) {
+        return new RecallOutcome(null, true, deniedIssuer);
+      }
+    }
+    int n =
+        update(
+            connection,
+            "UPDATE track2_mail SET deleted=1 "
+                + "WHERE id=? AND claimed=0 AND deleted=0 AND milestone<0 "
+                + "AND EXISTS (SELECT 1 FROM p9_gm_mail_dispatches "
+                + "WHERE mail_id=track2_mail.id AND recalled_at IS NULL)",
+            mailId);
+    check(n == 1, "mail_not_recallable");
+    update(
+        connection,
+        "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
+            + "WHERE mail_id=? AND recalled_at IS NULL",
+        now(),
+        mailId);
+    long auditId =
+        services.audit().append(
+            connection,
+            user,
+            "recall_mail",
+            "mail:" + mailId,
+            Map.of("deleted", 0),
+            Map.of("deleted", 1),
+            null);
+    return new RecallOutcome(
+        Map.of("ok", true, "action", "recall_mail", "mailId", mailId, "auditId", auditId),
+        false,
+        null);
+  }
+
   Map<String, Object> recallMail(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
     String rawBatchId = args.get("batch_id");
@@ -695,38 +796,17 @@ final class GmMailOperations {
       return recallMailBatch(user, rawBatchId);
     }
     long mailId = number(args, "mail_id", 1, Integer.MAX_VALUE);
-    return services.sql().write(
-        true,
-        connection -> {
-          GmDataOperations.ensureSchema(connection);
-          check(tableExists(connection, "track2_mail"), "mail_not_recallable");
-          rejectEscrowMail(connection, mailId);
-          requireRecallableMail(connection, mailId);
-          int n =
-              update(
-                  connection,
-                  "UPDATE track2_mail SET deleted=1 "
-                      + "WHERE id=? AND claimed=0 AND deleted=0 AND milestone<0 "
-                      + "AND EXISTS (SELECT 1 FROM p9_gm_mail_dispatches "
-                      + "WHERE mail_id=track2_mail.id AND recalled_at IS NULL)",
-                  mailId);
-          check(n == 1, "mail_not_recallable");
-          update(
-              connection,
-              "UPDATE p9_gm_mail_dispatches SET recalled_at=? "
-                  + "WHERE mail_id=? AND recalled_at IS NULL",
-              now(),
-              mailId);
-          long auditId =
-              services.audit().append(
-                  connection,
-                  user,
-                  "recall_mail",
-                  "mail:" + mailId,
-                  Map.of("deleted", 0),
-                  Map.of("deleted", 1),
-                  null);
-          return Map.of("ok", true, "action", "recall_mail", "mailId", mailId, "auditId", auditId);
-        });
+    RecallOutcome outcome =
+        services.sql().write(true, connection -> commitRecallMail(connection, user, mailId));
+    if (outcome.denied()) {
+      services.deniedAudit().record(
+          user,
+          "recall_mail_denied",
+          "mail:" + mailId,
+          Map.of("deleted", 0),
+          Map.of("denied", true, "reason", "protected_mail_issuer", "issuer", outcome.issuer()));
+      throw new AdminAuth.Denied(403);
+    }
+    return outcome.response();
   }
 }
