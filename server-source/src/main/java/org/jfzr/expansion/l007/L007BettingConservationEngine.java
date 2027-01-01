@@ -20,6 +20,7 @@ import org.jfzr.expansion.l007.L007BettingLedgerStore.PlannedTicket;
 import org.jfzr.expansion.l007.L007BettingLedgerStore.TicketRow;
 import org.jfzr.expansion.l007.L007BettingOddsAndOptionGuard.CappedPayoutQuote;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.redteam.guards.L073_BettingEscrowGuard;
 
 public final class L007BettingConservationEngine {
   public static final String SYSTEM_BETTING_FEE_ACCOUNT = "system:betting_fee";
@@ -368,24 +369,19 @@ public final class L007BettingConservationEngine {
       throw new BusinessRejectionException(
           "Betting pool balance insufficient on claim: " + poolBalance + " < " + amount);
     }
-    var ledger =
-        new UnifiedGameLedgerRepository(
-            conn, P12EconomyService.OP_BETTING_REWARD, "l007:bet:payout:" + roundId + ":" + characterId);
+    String requestKey = "l007:bet:payout:" + roundId + ":" + characterId;
     long currentGold = L007BettingLedgerStore.readCharacterGold(conn, characterId);
     if (amount <= (long) Integer.MAX_VALUE - currentGold) {
+      var ledger = new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REWARD, requestKey);
       long nextGold = L007BettingLedgerStore.adjustCharacterGold(conn, characterId, amount);
       long poolAfter = Math.subtractExact(poolBalance, amount);
-      ledger.transfer(
-          poolAccount,
-          UnifiedGameLedgerRepository.player(characterId),
-          "GOLD",
-          0L,
-          amount,
-          poolAfter,
-          nextGold);
+      ledger.transfer(poolAccount, UnifiedGameLedgerRepository.player(characterId), "GOLD", 0L, amount, poolAfter, nextGold);
       return false;
     }
-    return disburseViaMailFallback(conn, ledger, poolAccount, roundId, characterId, amount, poolBalance);
+    int mailOpcode =
+        L073_BettingEscrowGuard.resolveOrdinaryMailSettlementOpcode(P12EconomyService.OP_BETTING_REWARD);
+    var mailLedger = new UnifiedGameLedgerRepository(conn, mailOpcode, requestKey);
+    return disburseViaMailFallback(conn, mailLedger, poolAccount, roundId, characterId, amount, poolBalance);
   }
 
   private static boolean disburseViaMailFallback(

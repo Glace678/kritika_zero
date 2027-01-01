@@ -33,6 +33,7 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.redteam.guards.L073_BettingEscrowGuard;
 import org.jfzr.session.Session;
 
 public final class P12EconomyService {
@@ -323,8 +324,12 @@ public final class P12EconomyService {
   public static void settleBettingRound(P12WaveStateDao stateDao, int roundId, int winningOption, String winPlayer) {
     ensureBettingSchema(stateDao);
     stateDao.runAtomic(true, conn -> {
-      long[] pools = readPendingRoundPools(conn, roundId, winningOption);
       BettingRound round = loadBettingRoundById(conn, roundId);
+      String roundState = round == null ? "" : round.state();
+      long[] pools = readPendingRoundPools(conn, roundId, winningOption);
+      if (L073_BettingEscrowGuard.isVoidRefundOnly(roundState, winningOption)) {
+        pools[1] = 0L;
+      }
       if (round != null && TradeModels.tableExists(conn, "p12_betting_ticket")) {
         long distributable = computeDistributablePool(pools[0], round.feeBps());
         long plannedPayout = pools[1] == 0L ? pools[0] : distributable;
@@ -665,6 +670,12 @@ public final class P12EconomyService {
       return true;
     }
     int bettingType = (int) new PacketReader(body).u32();
+    try {
+      L073_BettingEscrowGuard.validateBetOption(bettingType);
+    } catch (IllegalArgumentException rejected) {
+      overrides.put("Result", 1);
+      return true;
+    }
     long stake = readBettingStake(body);
     if (stake <= 0L) {
       overrides.put("Result", 1);
@@ -683,6 +694,11 @@ public final class P12EconomyService {
   private static boolean placeBettingStakeAtomic(
       P12WaveStateDao stateDao, int characterId, int optionId, long stake) {
     if (stateDao == null || characterId <= 0 || stake <= 0L || stake > Integer.MAX_VALUE) {
+      return false;
+    }
+    try {
+      L073_BettingEscrowGuard.validateBetOption(optionId);
+    } catch (IllegalArgumentException rejected) {
       return false;
     }
     if (!enforceRuntimeArbitrageGuard(stateDao)) {
@@ -917,7 +933,9 @@ public final class P12EconomyService {
       if (poolBalance < payout) {
         throw new BusinessRejectionException("Insufficient betting pool balance");
       }
-      ledger = new UnifiedGameLedgerRepository(conn, OP_BETTING_REWARD, requestKey);
+      int mailSettlementOpcode =
+          L073_BettingEscrowGuard.resolveOrdinaryMailSettlementOpcode(OP_BETTING_REWARD);
+      ledger = new UnifiedGameLedgerRepository(conn, mailSettlementOpcode, requestKey);
     }
     long remaining = payout;
     int partIndex = 0;
@@ -998,7 +1016,8 @@ public final class P12EconomyService {
       long totalPool, long distributable, long winPool, long now)
       throws SQLException {
     long totalPayout = 0L;
-    boolean refundAll = winPool == 0L && totalPool > 0L;
+    boolean refundAll =
+        (winPool == 0L || L073_BettingEscrowGuard.isVoidRefundOnly("SETTLED", winOpt)) && totalPool > 0L;
     List<long[]> tickets = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(
         "SELECT ticket_id, option_id, stake FROM p12_betting_ticket"
@@ -1099,10 +1118,13 @@ public final class P12EconomyService {
   }
 
   private static long[] resolveSettledRoundPools(Connection conn, BettingRound round) throws SQLException {
-    if (round.settledTotalPool() >= 0L && round.settledWinPool() >= 0L) {
-      return new long[] {round.settledTotalPool(), round.settledWinPool()};
+    long[] pools = (round.settledTotalPool() >= 0L && round.settledWinPool() >= 0L)
+        ? new long[] {round.settledTotalPool(), round.settledWinPool()}
+        : readPendingRoundPools(conn, round.roundId(), round.winningOption());
+    if (L073_BettingEscrowGuard.isVoidRefundOnly(round.state(), round.winningOption())) {
+      pools[1] = 0L;
     }
-    return readPendingRoundPools(conn, round.roundId(), round.winningOption());
+    return pools;
   }
 
   private static BettingPoolSummary readBettingPoolInTx(Connection conn, int requestedRound, int characterId)

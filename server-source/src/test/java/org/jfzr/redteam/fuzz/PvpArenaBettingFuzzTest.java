@@ -14,6 +14,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -22,6 +23,9 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.expansion.l007.L007BettingConservationEngine;
+import org.jfzr.expansion.l007.L007BettingLifecycleEngine;
+import org.jfzr.expansion.l007.L007BettingRiskGateway;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
@@ -110,7 +114,7 @@ public final class PvpArenaBettingFuzzTest {
         + "(203,3,'Attacker',500000,1000,NULL,'')");
   }
 
-  /** P6 live probe: reproduces optionId=-1 sentinel hijack on unpatched server, then verifies guard blocks it. */
+  /** P6 live probe: verifies optionId <= 0 blocked at all entrypoints and legacy -1 tickets cannot hijack void rounds. */
   private static void probeP6NegativeOptionHijacksCancelPool(Database db, P12WaveStateDao dao) throws Exception {
     Session alice = makeSession(201, 1L, "Alice");
     Session bob = makeSession(202, 2L, "Bob");
@@ -119,57 +123,115 @@ public final class PvpArenaBettingFuzzTest {
     long bobBefore = goldOf(db, 202);
     long attackerBefore = goldOf(db, 203);
 
-    P12EconomyService.openBettingRound(dao, 7301, System.currentTimeMillis() + 60_000L, 0);
+    long now = System.currentTimeMillis();
+    long closeAt = now + 60_000L;
+    P12EconomyService.openBettingRound(dao, 7301, closeAt, 0);
     check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
         new PacketWriter().u32(1).u32(100_000).toByteArray())) == 0, "P6 Alice bets 100000 on opt1");
     check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
         new PacketWriter().u32(2).u32(49_995).toByteArray())) == 0, "P6 Bob bets 49995 on opt2");
-    check(resultCode(dispatch(db, attacker, P12EconomyService.OP_BETTING_REQUEST,
-        new PacketWriter().u32(-1).u32(5).toByteArray())) == 0,
-        "P6 unpatched server accepts malicious optionId=-1 stake=5");
 
-    // Cancel round using sentinel winningOption = -1
+    long ticketsBefore = queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 7301");
+    int[] badOptions = {-1, 0, Integer.MIN_VALUE};
+    for (int badOpt : badOptions) {
+      check(resultCode(dispatch(db, attacker, P12EconomyService.OP_BETTING_REQUEST,
+          new PacketWriter().u32(badOpt).u32(5).toByteArray())) == 1,
+          "P6 patched server rejects OP_BETTING_REQUEST optionId=" + badOpt);
+    }
+    System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
+    try {
+      for (int badOpt : badOptions) {
+        P12StockSaveBridge.StockActionResult bridgeRes =
+            P12StockSaveBridge.placeBettingStakeAtomic(dao, 203, 7301, badOpt, 5L);
+        check(bridgeRes.outcome() == P12StockSaveBridge.Outcome.REJECTED,
+            "P6 P12StockSaveBridge rejects optionId=" + badOpt);
+      }
+    } finally {
+      System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+    }
+    check(goldOf(db, 203) == attackerBefore, "P6 rejected malicious bets do not deduct gold");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 7301") == ticketsBefore,
+        "P6 rejected malicious bets do not insert p12_betting_ticket rows");
+
+    // Verify L007BettingRiskGateway also blocks optionId <= 0 in placeBet and handleBettingRequest
+    L007BettingRiskGateway riskGateway = new L007BettingRiskGateway();
+    for (int badOpt : badOptions) {
+      L007BettingRiskGateway.BetPlacementResult gwRes =
+          riskGateway.placeBet(dao, 203, null, badOpt, 5L, 1L, "nonce-" + badOpt);
+      check(!gwRes.accepted(), "P6 L007BettingRiskGateway.placeBet rejects optionId=" + badOpt);
+      Map<String, Object> gwOverrides = new HashMap<>();
+      riskGateway.handleBettingRequest(dao, 203, attacker,
+          new Packet(P12EconomyService.OP_BETTING_REQUEST,
+              new PacketWriter().u32(badOpt).u32(5).toByteArray()), gwOverrides);
+      check(Integer.valueOf(1).equals(gwOverrides.get("Result")),
+          "P6 L007BettingRiskGateway.handleBettingRequest rejects optionId=" + badOpt);
+    }
+
+    // Cancel round using sentinel winningOption = -1 -> 100% refund to honest players, pool returns to 0
     P12EconomyService.settleBettingRound(dao, 7301, -1, "");
-    check(Boolean.TRUE.equals(dispatch(db, attacker, P12EconomyService.OP_BETTING_REWARD, new byte[0])
-        .get("IsSucceeded")), "P6 attacker hijacks cancelled pool via -1 sentinel collision");
-    long attackerGain = goldOf(db, 203) - attackerBefore;
-    check(attackerGain == 149_995L,
-        "P6 reproduced: attacker net profit is 149995 gold (payout 150000 - stake 5)");
-    check(Boolean.FALSE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
-        .get("IsSucceeded")), "P6 reproduced: Alice receives 0 on cancelled round");
-    check(Boolean.FALSE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0])
-        .get("IsSucceeded")), "P6 reproduced: Bob receives 0 on cancelled round");
-    check(goldOf(db, 201) == aliceBefore - 100_000L && goldOf(db, 202) == bobBefore - 49_995L,
-        "P6 reproduced: honest bettors lost entire stake");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "P6 patched Alice refunded on void round");
+    check(Boolean.TRUE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "P6 patched Bob refunded on void round");
+    check(Boolean.FALSE.equals(dispatch(db, attacker, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "P6 attacker has no claimable ticket");
+    check(goldOf(db, 201) == aliceBefore && goldOf(db, 202) == bobBefore
+        && goldOf(db, 203) == attackerBefore, "P6 honest players receive 100% full refund");
+    long pool7301Net = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = 'betting:round:7301' AND side = 1 THEN delta_amount"
+            + " WHEN source_account = 'betting:round:7301' AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal");
+    check(pool7301Net == 0L, "P6 round 7301 pool balance returns to 0");
+    L073_BettingEscrowGuard.verifyPoolConservation(149_995L, 0L, 149_995L);
 
     // Guarded mitigation verification: L073 guard blocks optionId=-1 before insertion
-    long now = System.currentTimeMillis();
-    long closeAt = now + 60_000L;
     Set<Integer> validOptions = Set.of(1, 2);
     check(!L073_BettingEscrowGuard.isValidBetRequest("OPEN", now, closeAt, -1, 5L, validOptions),
         "L073 guard blocks optionId=-1");
     check(L073_BettingEscrowGuard.isVoidRefundOnly("VOIDED", -1),
         "L073 guard routes VOIDED round to full refund");
 
-    // With optionId=-1 blocked, a cancelled round refunds 100% of honest stakes with 0 conservation error
+    // Legacy residual option_id = -1 ticket fallback: even if DB has a legacy -1 PLACED ticket,
+    // settleBettingRound(dao, 7302, -1, "") forces settled_win_pool == 0 and refunds everyone.
     long aliceR2 = goldOf(db, 201);
     long bobR2 = goldOf(db, 202);
+    long attackerR2 = goldOf(db, 203);
     P12EconomyService.openBettingRound(dao, 7302, closeAt, 0);
     check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
-        new PacketWriter().u32(1).u32(100_000).toByteArray())) == 0, "P6-guarded Alice bets 100000");
+        new PacketWriter().u32(1).u32(100_000).toByteArray())) == 0, "P6-legacy Alice bets 100000");
     check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
-        new PacketWriter().u32(2).u32(49_995).toByteArray())) == 0, "P6-guarded Bob bets 49995");
+        new PacketWriter().u32(2).u32(49_995).toByteArray())) == 0, "P6-legacy Bob bets 49995");
+    // Seed a legacy option_id = -1 ticket and corresponding stake ledger transfer
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      try (Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET gold = gold - 5 WHERE id = 203");
+      }
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO p12_betting_ticket(character_id, round_id, option_id, stake, status, updated_at)"
+              + " VALUES(203, 7302, -1, 5, 'PLACED', ?)")) {
+        ps.setLong(1, now);
+        ps.executeUpdate();
+      }
+      var ledger = new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REQUEST, "bet:stake:7302:legacy");
+      ledger.transfer("character:203", "betting:round:7302", "GOLD", 0L, 5L, attackerR2 - 5L, 150_000L);
+      conn.commit();
+    }
     P12EconomyService.settleBettingRound(dao, 7302, -1, "");
+    check(queryLong(db, "SELECT settled_win_pool FROM p12_betting_round WHERE round_id = 7302") == 0L,
+        "P6-legacy settled_win_pool forced to 0 on void settlement");
+    check(Boolean.TRUE.equals(dispatch(db, attacker, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "P6-legacy attacker only refunded own stake");
     check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
-        .get("IsSucceeded")), "P6-guarded Alice refunded");
+        .get("IsSucceeded")), "P6-legacy Alice refunded");
     check(Boolean.TRUE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0])
-        .get("IsSucceeded")), "P6-guarded Bob refunded");
-    check(goldOf(db, 201) == aliceR2 && goldOf(db, 202) == bobR2,
-        "P6-guarded honest players receive 100% full refund");
-    L073_BettingEscrowGuard.verifyPoolConservation(149_995L, 0L, 149_995L);
+        .get("IsSucceeded")), "P6-legacy Bob refunded");
+    check(goldOf(db, 201) == aliceR2 && goldOf(db, 202) == bobR2 && goldOf(db, 203) == attackerR2,
+        "P6-legacy all players receive exact original stake refund with zero hijack");
+    L073_BettingEscrowGuard.verifyPoolConservation(150_000L, 0L, 150_000L);
   }
 
-  /** P5 live probe: reproduces 0xAB57 vs 0xA89C mail escrow lock, then verifies 0xA89C alignment unlocks claim. */
+  /** P5 live probe: verifies overflow payout mail books 0xA89C and claims cleanly across P12 and L007. */
   private static void probeP5MailOpcodeMismatchLockAndAlignment(Database db, P12WaveStateDao dao) throws Exception {
     Session alice = makeSession(201, 1L, "Alice");
     Session bob = makeSession(202, 2L, "Bob");
@@ -185,45 +247,82 @@ public final class PvpArenaBettingFuzzTest {
     exec(db, "UPDATE game_character SET gold = " + nearCap + " WHERE id = 201");
     check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
         .get("IsSucceeded")), "P5 overflow payout delivered via mail");
-    long lockedMailId = queryLong(db,
+    long mailId = queryLong(db,
         "SELECT mail_id FROM p4_mail_delivery WHERE owner = 201 AND source_key = ?",
         "betting:payout:7303:201:1");
-    check(lockedMailId > 0L, "P5 overflow mail id recorded");
+    check(mailId > 0L, "P5 overflow mail id recorded");
+    long bookedOpcode = queryLong(db,
+        "SELECT reason_opcode FROM economy_ledger_tx WHERE request_key = ?",
+        "bet:payout:7303:201");
+    check(bookedOpcode == 0xA89C,
+        "P5 patched overflow mail booked with reason_opcode 0xA89C (actual=0x"
+            + Long.toHexString(bookedOpcode) + ")");
 
-    // Player frees wallet headroom and attempts to claim the escrowed mail
+    // Player frees wallet headroom and claims the escrowed mail without SQLException
     exec(db, "UPDATE game_character SET gold = " + savedAliceGold + " WHERE id = 201");
     MailService mailService = new MailService(db);
-    boolean lockedByOpcodeMismatch = false;
-    try {
-      mailService.claim(201L, lockedMailId);
-    } catch (SQLException expected) {
-      lockedByOpcodeMismatch = expected.getMessage() != null
-          && expected.getMessage().contains("Invalid booked ordinary mail settlement");
-    }
-    check(lockedByOpcodeMismatch,
-        "P5 reproduced: 0xAB57 vs 0xA89C mismatch locks overflow payout mail with SQLException");
+    MailService.Claim p12Claim = mailService.claim(201L, mailId);
+    check(p12Claim.wallet() == savedAliceGold + 3000L && goldOf(db, 201) == savedAliceGold + 3000L,
+        "P5 patched P12 overflow mail claims cleanly with exact 3000 gold");
 
-    // Guarded alignment: resolveOrdinaryMailSettlementOpcode(0xAB57) -> 0xA89C allows MailService.claim to succeed
+    // Guard check: resolveOrdinaryMailSettlementOpcode(0xAB57) -> 0xA89C
     check(!L073_BettingEscrowGuard.isOrdinaryMailOpcodeAligned(P12EconomyService.OP_BETTING_REWARD),
         "L073 guard detects OP_BETTING_REWARD=0xAB57 mismatch");
     int alignedOpcode = L073_BettingEscrowGuard.resolveOrdinaryMailSettlementOpcode(
         P12EconomyService.OP_BETTING_REWARD);
     check(alignedOpcode == 0xA89C, "L073 guard resolves 0xAB57 to 0xA89C");
 
-    long alignedMailId;
-    try (Connection conn = db.open()) {
-      conn.setAutoCommit(false);
-      alignedMailId = MailService.deliverCurrencyMail(
-          conn, 201L, "betting:payout:7304:201:1", "竞猜奖金发放", "L073对齐测试",
-          3000, 0L, 0L, "竞猜系统", "BETTING");
-      var ledger = new UnifiedGameLedgerRepository(conn, alignedOpcode, "bet:payout:7304:201");
-      ledger.transfer("betting:round:7304", "escrow:mail:201:" + alignedMailId, "GOLD", 0L, 3000L, 0L, 3000L);
-      conn.commit();
-    }
-    long beforeClaim = goldOf(db, 201);
-    MailService.Claim claim = mailService.claim(201L, alignedMailId);
-    check(claim.wallet() == beforeClaim + 3000L && goldOf(db, 201) == beforeClaim + 3000L,
-        "P5-guarded: aligned 0xA89C mail claims cleanly with exact 3000 gold");
+    // L007BettingConservationEngine overflow payout mail -> 0xA89C & MailService.claim succeeds
+    long now = System.currentTimeMillis();
+    L007BettingConservationEngine.openRound(dao, 7304, now + 60_000L, 0, 100_000L, List.of(1, 2));
+    L007BettingConservationEngine.placeBet(dao, 201, 7304, 1, 1000L);
+    L007BettingConservationEngine.placeBet(dao, 202, 7304, 2, 2000L);
+    L007BettingConservationEngine.settleRound(dao, 7304, 1, "Alice", 100_000L);
+    long aliceBeforeL007Cons = goldOf(db, 201);
+    exec(db, "UPDATE game_character SET gold = " + nearCap + " WHERE id = 201");
+    L007BettingConservationEngine.ClaimOutcome consOutcome =
+        L007BettingConservationEngine.claimRoundOutcome(dao, 7304, 201);
+    check(consOutcome.usedMailFallback() && consOutcome.paidGold() == 3000L,
+        "L007BettingConservationEngine overflow payout used mail fallback for 3000 gold");
+    long consOpcode = queryLong(db,
+        "SELECT reason_opcode FROM economy_ledger_tx WHERE request_key = ?",
+        "l007:bet:payout:7304:201");
+    check(consOpcode == 0xA89C, "L007BettingConservationEngine overflow mail booked with 0xA89C");
+    long consMailId = queryLong(db,
+        "SELECT mail_id FROM p4_mail_delivery WHERE owner = 201 AND source_key = ?",
+        "l007:betting:payout:7304:201:1");
+    exec(db, "UPDATE game_character SET gold = " + aliceBeforeL007Cons + " WHERE id = 201");
+    MailService.Claim consClaim = mailService.claim(201L, consMailId);
+    check(consClaim.wallet() == aliceBeforeL007Cons + 3000L && goldOf(db, 201) == aliceBeforeL007Cons + 3000L,
+        "L007BettingConservationEngine overflow mail claims cleanly with exact 3000 gold");
+  }
+
+  /** Verifies L007BettingLedgerSupport void refund overflow mail books 0xA89C and claims cleanly. */
+  private static void probeL007VoidRefundOverflowMail(Database db, P12WaveStateDao dao) throws Exception {
+    Session alice = makeSession(201, 1L, "Alice");
+    long now = System.currentTimeMillis();
+    long nearCap = (long) Integer.MAX_VALUE - 10L;
+    L007BettingLifecycleEngine lifecycle = new L007BettingLifecycleEngine(dao, null);
+    lifecycle.openRound(7306, now, now + 60_000L, 0);
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(2500).toByteArray())) == 0, "L007 void refund Alice bets 2500");
+    lifecycle.voidRound(7306, "MATCH_CANCELLED", now + 1000L);
+    long aliceBeforeVoidMail = goldOf(db, 201);
+    exec(db, "UPDATE game_character SET gold = " + nearCap + " WHERE id = 201");
+    long refunded = lifecycle.claimVoidRefund(7306, 201, now + 2000L);
+    check(refunded == 2500L, "L007BettingLifecycleEngine void refund returned 2500");
+    String voidIdemKey = L007BettingLifecycleEngine.voidRefundIdemKey(7306, 201);
+    long voidOpcode = queryLong(db,
+        "SELECT reason_opcode FROM economy_ledger_tx WHERE request_key = ?", voidIdemKey);
+    check(voidOpcode == 0xA89C, "L007BettingLedgerSupport overflow void refund mail booked with 0xA89C");
+    long voidMailId = queryLong(db,
+        "SELECT mail_id FROM p4_mail_delivery WHERE owner = 201 AND source_key = ?",
+        voidIdemKey + ":1");
+    exec(db, "UPDATE game_character SET gold = " + aliceBeforeVoidMail + " WHERE id = 201");
+    MailService mailService = new MailService(db);
+    MailService.Claim voidClaim = mailService.claim(201L, voidMailId);
+    check(voidClaim.wallet() == aliceBeforeVoidMail + 2500L && goldOf(db, 201) == aliceBeforeVoidMail + 2500L,
+        "L007BettingLedgerSupport overflow void refund mail claims cleanly with exact 2500 gold");
   }
 
   /** P9 & P10 negative controls: closed/overflow bets and double-claim/double-refund remain 100% blocked. */
@@ -314,6 +413,7 @@ public final class PvpArenaBettingFuzzTest {
         probeP6NegativeOptionHijacksCancelPool(db, dao);
         probeP5MailOpcodeMismatchLockAndAlignment(db, dao);
         verifyNegativeControlsP9AndP10(db, dao);
+        probeL007VoidRefundOverflowMail(db, dao);
         runRandomizedConservationFuzz();
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
