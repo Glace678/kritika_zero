@@ -53,6 +53,8 @@ public final class L146GuildSkillResetAndArithmeticTest {
     Path dbPath = dir.resolve("reset-master-only.db");
     try (Database db = new Database(dbPath.toString())) {
       seedGuildDb(db);
+      exec(db, "ALTER TABLE game_character ADD COLUMN gold INTEGER NOT NULL DEFAULT 10000");
+      exec(db, "INSERT INTO guild_rule VALUES('GuildSkillResetGoldCost','500','test')");
       Session master = session(101, "MasterAcct");
       Session manager = session(102, "ManagerAcct");
       Session fakeMaster = session(106, "FakeMasterAcct");
@@ -65,7 +67,7 @@ public final class L146GuildSkillResetAndArithmeticTest {
       long expBefore = queryLong(db,
           "SELECT expiration_time_ms FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'");
 
-      // 副会长通过协议 0x78E9 与直接调用重置均被拒绝，且已学技能与有效期不变
+      // 副会长通过协议 0x78E9 与直接调用重置均被拒绝，且已学技能、有效期与金币均不变
       Packet mgrReset = dispatchP12(db, manager, 0x78E9, new byte[0]);
       Map<String, Object> mgrDec = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0x78E9), mgrReset.body());
       check(Long.valueOf(1L).equals(mgrDec.get("Result")), "manager 0x78E9 reset must fail with Result=1");
@@ -75,29 +77,37 @@ public final class L146GuildSkillResetAndArithmeticTest {
             && "ManagerChar".equals(directMgr.playerId()),
             "direct manager reset must fail with failLifecycle(actor)");
       }
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=102") == 10000L,
+          "manager gold must not be debited on rejected reset");
       assertSkillIntact(db, expBefore, "after manager reset attempt");
 
-      // 脏库场景 1：成员 grade='MASTER' 但并非 game_guild.master_character_id，拒绝重置
+      // 脏库场景 1：成员 grade='MASTER' 但并非 game_guild.master_character_id，拒绝重置且不扣金币
       Packet fakeReset = dispatchP12(db, fakeMaster, 0x78E9, new byte[0]);
       Map<String, Object> fakeDec = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0x78E9), fakeReset.body());
       check(Long.valueOf(1L).equals(fakeDec.get("Result")), "mismatched master_character_id must fail");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=106") == 10000L,
+          "fake master gold must not be debited on rejected reset");
       assertSkillIntact(db, expBefore, "after fake master reset attempt");
 
-      // 脏库场景 2：master_character_id 匹配但 grade 被篡改为 MANAGER，拒绝重置
+      // 脏库场景 2：master_character_id 匹配但 grade 被篡改为 MANAGER，拒绝重置且不扣金币
       exec(db, "UPDATE guild_member SET grade='MANAGER' WHERE character_id=101");
       try (Connection conn = db.open()) {
         GuildDao.SkillLifecycleResult degraded = SoloGuildProgress.resetGuildSkills(conn, 101L, "AlphaGuild", 1000L);
         check(degraded.result() == 1, "master with non-MASTER grade must fail");
       }
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 10000L,
+          "degraded master gold must not be debited on rejected reset");
       assertSkillIntact(db, expBefore, "after degraded master reset attempt");
 
-      // 恢复会长 grade='MASTER' 后可正常重置并返还 SP
+      // 恢复会长 grade='MASTER' 后可正常重置、扣除重置金币并返还 SP
       exec(db, "UPDATE guild_member SET grade='MASTER' WHERE character_id=101");
       Packet okReset = dispatchP12(db, master, 0x78E9, new byte[0]);
       Map<String, Object> okDec = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0x78E9), okReset.body());
       check(Long.valueOf(0L).equals(okDec.get("Result")), "true master reset succeeds");
       check(queryInt(db, "SELECT level FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'") == 0,
           "master reset clears skill level");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 9500L,
+          "true master reset debits configured gold cost");
       P12WaveRouter.shutdownBatchEngine(db);
     }
   }
