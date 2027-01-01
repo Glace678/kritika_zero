@@ -69,7 +69,9 @@ public final class AutoBattleForfeitAndReceiptRegression {
       verifyFullRoundStateAndRoomListIsPlaying(work.resolve("is-playing.db"));
       verifyMultiRoundCostProgression(work.resolve("multi-round.db"), work.resolve("res-multi"));
       verifyTeleportToVillageCleanup(work.resolve("teleport.db"));
-      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (12/12 passed)");
+      verifyTimeoutEndBattleNonceRotationPendingReceiptAndPush(work.resolve("timeout-end-receipt.db"));
+      verifyTimeoutEndBattleOnlinePushConsumesReceipt(work.resolve("timeout-end-push.db"));
+      System.out.println("PASS: AutoBattleForfeitAndReceiptRegression (15/15 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -561,6 +563,97 @@ public final class AutoBattleForfeitAndReceiptRegression {
           "TeleportToVillage by owner must leave 0 rooms");
       check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_seat")),
           "TeleportToVillage by owner must leave 0 seats");
+    }
+  }
+
+  private static void verifyTimeoutEndBattleNonceRotationPendingReceiptAndPush(Path dbPath)
+      throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = createAndJoinReady(dao, owner, guest);
+      String nonceBefore = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, owner, POSITIONED, EMPTY);
+      expireDeadline(db, roomId);
+
+      Map<String, Object> ownerReply = applyOk(dao, owner, OP_AUTOBATTLE_END, EMPTY);
+      String nonceAfter = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      check(nonceAfter != null && nonceAfter.matches("[0-9a-f]{32}") && !nonceAfter.equals(nonceBefore),
+          "timeout endBattle must rotate 32-hex battle_nonce: before=" + nonceBefore + " after=" + nonceAfter);
+      check(Integer.valueOf(0).equals(ownerReply.get("CurrentRound")), "owner CurrentRound=0");
+      check(Integer.valueOf(0).equals(ownerReply.get("WonTeamType")), "owner WonTeamType=0");
+      check("HeroOwner".equals(ownerReply.get("WonTeamPlayerId")), "owner WonTeamPlayerId=HeroOwner");
+      check(Boolean.TRUE.equals(ownerReply.get("IsRoomOwner")), "owner IsRoomOwner=true");
+      AutoBattleRooms.OpponentEndPush push =
+          (AutoBattleRooms.OpponentEndPush) ownerReply.get(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+      check(push != null && push.characterId() == 202 && push.battleId() > 0 && !push.goldSync(),
+          "timeout endBattle must set OpponentEndPush(202, battleId>0, goldSync=false): " + push);
+      check(Integer.valueOf(0).equals(push.replyFields().get("CurrentRound"))
+              && Integer.valueOf(0).equals(push.replyFields().get("WonTeamType"))
+              && "HeroOwner".equals(push.replyFields().get("WonTeamPlayerId"))
+              && Boolean.FALSE.equals(push.replyFields().get("IsRoomOwner")),
+          "push replyFields mismatch: " + push.replyFields());
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "guest pending receipt row must exist after timeout endBattle");
+      check(("SETTLED_PENDING:" + push.battleId())
+              .equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "guest seat must be SETTLED_PENDING:<battleId>");
+
+      Map<String, Object> guestReply = applyOk(dao, guest, OP_AUTOBATTLE_END, EMPTY);
+      check(!Boolean.TRUE.equals(guestReply.get("zenith.suppressUnresolvedReply")),
+          "guest timeout receipt claim must not suppress reply: " + guestReply);
+      check(Integer.valueOf(0).equals(guestReply.get("CurrentRound")), "guest CurrentRound=0");
+      check(Integer.valueOf(0).equals(guestReply.get("WonTeamType")), "guest WonTeamType=0");
+      check("HeroOwner".equals(guestReply.get("WonTeamPlayerId")), "guest WonTeamPlayerId=HeroOwner");
+      check(Boolean.FALSE.equals(guestReply.get("IsRoomOwner")), "guest IsRoomOwner=false");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "guest pending receipt must be cleared after claim");
+      check("WAITING".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "guest seat must reset to WAITING after claim");
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_battle_log")),
+          "timeout endBattle and receipt claim must keep single battle log");
+      assertRejected(dao, guest, OP_AUTOBATTLE_END, EMPTY,
+          "duplicate EndBattle after timeout receipt claim must be rejected");
+    }
+  }
+
+  private static void verifyTimeoutEndBattleOnlinePushConsumesReceipt(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = createAndJoinReady(dao, owner, guest);
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      expireDeadline(db, roomId);
+
+      Map<String, Object> ownerReply = applyOk(dao, owner, OP_AUTOBATTLE_END, EMPTY);
+      AutoBattleRooms.OpponentEndPush push =
+          (AutoBattleRooms.OpponentEndPush) ownerReply.get(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+      check(push != null && push.characterId() == 202 && push.battleId() > 0 && !push.goldSync(),
+          "expected OpponentEndPush for guest: " + push);
+      check(AutoBattleRooms.consumePendingReceiptForPush(dao, 202, push.battleId()),
+          "consumePendingReceiptForPush must consume timeout receipt");
+      check(!AutoBattleRooms.consumePendingReceiptForPush(dao, 202, push.battleId()),
+          "second consumePendingReceiptForPush must return false");
+      check("0".equals(scalar(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202")),
+          "pending receipt must be empty after online push consumption");
+      check("WAITING".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "guest seat must reset to WAITING after online push consumption");
+      check("1".equals(scalar(db, "SELECT count(*) FROM p14_auto_battle_log")),
+          "p14_auto_battle_log must contain exactly 1 record");
+    }
+  }
+
+  private static void expireDeadline(Database db, int roomId) throws Exception {
+    long expired = System.currentTimeMillis() - 1_000L;
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE p14_auto_room SET phase_deadline_at=" + expired + " WHERE id=" + roomId);
     }
   }
 

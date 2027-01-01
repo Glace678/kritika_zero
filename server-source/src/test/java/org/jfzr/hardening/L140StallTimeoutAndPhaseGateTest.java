@@ -111,10 +111,13 @@ public final class L140StallTimeoutAndPhaseGateTest {
       int roomId = createAndJoinReady(dao, owner, guest);
 
       // 场景 A：201 LOCKED, 202 READY -> 超时后 201 调用 ready(false) 判 202 负并回退大厅
+      String nonceBeforeA = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
       expireDeadline(db, roomId);
       applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {0});
+      String nonceAfterA = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkNonceRotated(nonceBeforeA, nonceAfterA, "ready(false) timeout must rotate battle_nonce");
       check("LOBBY".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
           "ready(false) after timeout must reset room to LOBBY");
       check(scalarLong(db, "SELECT phase_deadline_at FROM p14_auto_room WHERE id=" + roomId) == 0L,
@@ -138,14 +141,46 @@ public final class L140StallTimeoutAndPhaseGateTest {
       applyOk(dao, owner, POSITIONED, EMPTY);
       expireDeadline(db, roomId);
       Map<String, Object> endReply = applyOk(dao, owner, OP_AUTOBATTLE_END, EMPTY);
+      String nonceAfterB = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkNonceRotated(nonceAfterA, nonceAfterB, "endBattle timeout must rotate battle_nonce");
+      check(Integer.valueOf(0).equals(endReply.get("CurrentRound")),
+          "endBattle after positioning timeout must report CurrentRound=0: " + endReply);
       check(Integer.valueOf(0).equals(endReply.get("WonTeamType")),
           "endBattle after positioning timeout must report owner team win: " + endReply);
       check("HeroOwner".equals(endReply.get("WonTeamPlayerId")),
           "endBattle after positioning timeout must report HeroOwner: " + endReply);
+      check(Boolean.TRUE.equals(endReply.get("IsRoomOwner")),
+          "endBattle after positioning timeout must report IsRoomOwner=true: " + endReply);
+      AutoBattleRooms.OpponentEndPush push =
+          (AutoBattleRooms.OpponentEndPush) endReply.get(AutoBattleRooms.OPPONENT_END_PUSH_KEY);
+      check(push != null && push.characterId() == 202 && push.battleId() > 0 && !push.goldSync(),
+          "endBattle timeout must emit OpponentEndPush for guest without goldSync: " + push);
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202") == 1,
+          "endBattle timeout must persist guest pending receipt");
+      check(("SETTLED_PENDING:" + push.battleId())
+              .equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "endBattle timeout must mark guest seat SETTLED_PENDING");
       check(scalarInt(db,
           "SELECT count(*) FROM p14_auto_battle_log WHERE winner_id=201 AND loser_id=202"
               + " AND seed_hex='FORFEIT_TIMEOUT'") == 2,
           "positioning stall timeout must write FORFEIT_TIMEOUT log");
+
+      // 场景 B 续：202 补发 OP_AUTOBATTLE_END 领取超时战报并恢复 WAITING，随后进入场景 C
+      Map<String, Object> guestReceipt = applyOk(dao, guest, OP_AUTOBATTLE_END, EMPTY);
+      check(Integer.valueOf(0).equals(guestReceipt.get("CurrentRound")),
+          "guest timeout receipt must report CurrentRound=0: " + guestReceipt);
+      check(Integer.valueOf(0).equals(guestReceipt.get("WonTeamType")),
+          "guest timeout receipt must report owner team win: " + guestReceipt);
+      check("HeroOwner".equals(guestReceipt.get("WonTeamPlayerId")),
+          "guest timeout receipt must report HeroOwner: " + guestReceipt);
+      check(Boolean.FALSE.equals(guestReceipt.get("IsRoomOwner")),
+          "guest timeout receipt must report IsRoomOwner=false: " + guestReceipt);
+      check(!Boolean.TRUE.equals(guestReceipt.get("zenith.suppressUnresolvedReply")),
+          "guest timeout receipt must not suppress reply: " + guestReceipt);
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_pending_receipt WHERE character_id=202") == 0,
+          "guest pending receipt must be cleared after claim");
+      check("WAITING".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=202")),
+          "guest seat must reset to WAITING after claiming timeout receipt");
 
       // 场景 C：201 LOCKED, 202 READY -> 超时后 201 调用 kick 判 202 负并踢出挂机者
       applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
@@ -154,6 +189,8 @@ public final class L140StallTimeoutAndPhaseGateTest {
       applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
       expireDeadline(db, roomId);
       applyOk(dao, owner, KICK, kickBody("HeroGuest"));
+      String nonceAfterC = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkNonceRotated(nonceAfterB, nonceAfterC, "kick timeout must rotate battle_nonce");
       check(scalarInt(db, "SELECT count(*) FROM p14_auto_seat WHERE character_id=202") == 0,
           "kick after timeout must remove staller guest");
       check(scalarInt(db,
@@ -215,9 +252,13 @@ public final class L140StallTimeoutAndPhaseGateTest {
       applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
 
       // 双方均停留在 READY 超时 -> 无惩罚回退至 PHASE_LOBBY 与 WAITING，不写入胜负日志
+      String nonceBeforeReady = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
       expireDeadline(db, roomId);
       assertRejected(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true),
           "stale card select after mutual timeout must be rejected");
+      String nonceAfterReady = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkNonceRotated(nonceBeforeReady, nonceAfterReady,
+          "mutual READY timeout must rotate battle_nonce");
 
       check("LOBBY".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
           "mutual READY timeout must reset room phase to LOBBY");
@@ -240,6 +281,9 @@ public final class L140StallTimeoutAndPhaseGateTest {
       applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
       expireDeadline(db, roomId);
       applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {0});
+      String nonceAfterLocked = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkNonceRotated(nonceAfterReady, nonceAfterLocked,
+          "mutual LOCKED timeout must rotate battle_nonce");
       check("LOBBY".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
           "mutual LOCKED timeout must reset room phase to LOBBY");
       check("WAITING".equals(scalar(db, "SELECT state FROM p14_auto_seat WHERE character_id=201")),
@@ -436,6 +480,11 @@ public final class L140StallTimeoutAndPhaseGateTest {
 
   private static long scalarLong(Database db, String sql) throws Exception {
     return Long.parseLong(scalar(db, sql));
+  }
+
+  private static void checkNonceRotated(String before, String after, String message) {
+    check(after != null && after.matches("[0-9a-f]{32}") && !after.equals(before),
+        message + " (before=" + before + ", after=" + after + ")");
   }
 
   private static void check(boolean condition, String message) {
