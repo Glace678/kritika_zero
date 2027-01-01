@@ -119,14 +119,13 @@ public final class BankSync {
     int cat = (int) packetReader.u32();
     var snap = bank.initializeSnapshot(owner, cat);
     var st = snap.state();
-    var locks = bank.activeLocks(owner, cat);
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(clientSession, setBankCapacity(cat, st.capacity(), st.totalItems()));
       ctx.sendPacket(clientSession, setBankGold(cat, st.gold()));
       ctx.sendPacket(
           clientSession,
           setBankPageItems(cat, 0, snap.pageCapacity(), snap.pageItems(), snap.statuses(), true));
-      ctx.sendPacket(clientSession, initBankResult(0, cat, locks));
+      ctx.sendPacket(clientSession, initBankResult(0, cat, snap.locks()));
     }
   }
 

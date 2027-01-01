@@ -134,7 +134,8 @@ public final class BankService {
       BankState state,
       int pageCapacity,
       List<BankItem> pageItems,
-      Map<Long, BankItemStatusPreview> statuses) {}
+      Map<Long, BankItemStatusPreview> statuses,
+      List<InventoryActionDao.BankItemLock> locks) {}
 
   record PageSnapshot(
       int pageCapacity, List<BankItem> items, Map<Long, BankItemStatusPreview> statuses) {}
@@ -179,6 +180,10 @@ public final class BankService {
   }
 
   InitSnapshot initializeSnapshot(long characterId, int category) throws Exception {
+    return initializeSnapshot(characterId, category, System.currentTimeMillis());
+  }
+
+  InitSnapshot initializeSnapshot(long characterId, int category, long nowMillis) throws Exception {
     return EconomyTransaction.write(
         db,
         connection -> {
@@ -187,7 +192,9 @@ public final class BankService {
           var state = loadOrInit(connection, owner, category);
           var items = readPage(connection, owner, category, 0);
           var statuses = readBankStatusMap(connection, itemIds(items));
-          return new InitSnapshot(state, pageCapacity(0, state.capacity()), items, statuses);
+          var locks = InventoryActionDao.loadActiveBankLocks(connection, owner, category, nowMillis);
+          return new InitSnapshot(
+              state, pageCapacity(0, state.capacity()), items, statuses, locks);
         });
   }
 
