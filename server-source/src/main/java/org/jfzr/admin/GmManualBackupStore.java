@@ -240,26 +240,30 @@ final class GmManualBackupStore {
   }
 
   private static ScannedBackup readManifestEntry(Path path, String channel) throws Exception {
-    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+    try {
+      if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+        return null;
+      }
+      long size = Files.size(path);
+      if (size > MAX_INDEX_BYTES) {
+        return null;
+      }
+      String name = path.getFileName().toString();
+      if (!MANIFEST_PATTERN.matcher(name).matches()) {
+        return null;
+      }
+      String digest = hash(Files.readAllBytes(path));
+      long modified = Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis();
+      Map<String, Object> row =
+          Map.of(
+              "manifest", name,
+              "indexVerified", name.endsWith(digest + ".idx"),
+              "size", size,
+              "channel", channel);
+      return new ScannedBackup(modified, name, row);
+    } catch (java.nio.file.NoSuchFileException missing) {
       return null;
     }
-    long size = Files.size(path);
-    if (size > MAX_INDEX_BYTES) {
-      return null;
-    }
-    String name = path.getFileName().toString();
-    if (!MANIFEST_PATTERN.matcher(name).matches()) {
-      return null;
-    }
-    String digest = hash(Files.readAllBytes(path));
-    long modified = Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis();
-    Map<String, Object> row =
-        Map.of(
-            "manifest", name,
-            "indexVerified", name.endsWith(digest + ".idx"),
-            "size", size,
-            "channel", channel);
-    return new ScannedBackup(modified, name, row);
   }
 
   private static String hash(byte[] bytes) throws Exception {

@@ -293,8 +293,9 @@ final class ConsoleData {
               .toList();
       case "audit" -> auditView(role);
       case "bans" -> {
+        boolean activeOnly = "true".equalsIgnoreCase(query.getOrDefault("active", "false"));
         if (gm != null) {
-          yield gm.bans("true".equalsIgnoreCase(query.getOrDefault("active", "false")));
+          yield gm.bans(activeOnly);
         } else {
           yield sql.read(
               localConnection ->
@@ -303,7 +304,7 @@ final class ConsoleData {
                               "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_bans'")
                           == 0
                       ? List.of()
-                      : org.jfzr.fairplay.FairPlayBanStore.list(localConnection, false));
+                      : org.jfzr.fairplay.FairPlayBanStore.list(localConnection, activeOnly));
         }
       }
       case "catalog" -> gm != null ? gm.searchCatalog(query.getOrDefault("q", "")) : List.of();
