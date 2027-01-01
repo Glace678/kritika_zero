@@ -65,6 +65,59 @@ public final class CombatModifiersZenithBoundaryRegression {
         "timed buff expires at wrapped deadline while sentinel remains");
   }
 
+  private static void verifyFourArgPermanentSentinel() {
+    var mods = new CombatModifiers();
+    var base = Map.of("AttackPower", 1000.0);
+    mods.put("perm_4arg", Map.of("AttackPower", 500.0), Long.MAX_VALUE, -100L);
+    check(mods.apply(base, -50L).get("AttackPower") == 1500.0,
+        "4-arg put with Long.MAX_VALUE sentinel at now=-100L must remain active at now=-50L");
+    check(mods.apply(base, Long.MAX_VALUE).get("AttackPower") == 1500.0,
+        "4-arg put with Long.MAX_VALUE sentinel must remain active at Long.MAX_VALUE");
+    check(mods.apply(base, Long.MIN_VALUE).get("AttackPower") == 1500.0,
+        "4-arg put with Long.MAX_VALUE sentinel must survive Long.MAX_VALUE -> Long.MIN_VALUE wrap");
+  }
+
+  private static void verifyEmptyModifiersRateFloorClamp() {
+    var mods = new CombatModifiers();
+    var validBase = Map.of("AttackPower", 1000.0, "DamagePlusRate", -0.5);
+    check(mods.apply(validBase, 0L) == validBase,
+        "empty modifiers with in-bound DamagePlusRate must keep zero-copy fast path");
+
+    var outOfBoundsBase = Map.of(
+        "AttackPower", 1000.0,
+        "DamagePlusRate", -5.0,
+        "DamagePlusRateToBossMonster", -2.5);
+    var clamped = mods.apply(outOfBoundsBase, 0L);
+    check(clamped != outOfBoundsBase,
+        "empty modifiers with out-of-bound rate must allocate clamped copy");
+    check(clamped.get("DamagePlusRate") == -0.99,
+        "empty modifiers must clamp DamagePlusRate=-5.0 to -0.99, got " + clamped.get("DamagePlusRate"));
+    check(clamped.get("DamagePlusRateToBossMonster") == -0.99,
+        "empty modifiers must clamp DamagePlusRateToBossMonster=-2.5 to -0.99");
+    check(clamped.get("AttackPower") == 1000.0,
+        "empty modifiers clamp must preserve unrelated attributes");
+  }
+
+  private static void verifyPutPermanentInvalidDoesNotAdvanceClock() throws Exception {
+    var mods = new CombatModifiers();
+    mods.put("timed", Map.of("AttackPower", 200.0), 500L);
+    mods.apply(Map.of("AttackPower", 1000.0), 100L);
+
+    Field lastObservedField = CombatModifiers.class.getDeclaredField("lastObservedNow");
+    lastObservedField.setAccessible(true);
+    long before = lastObservedField.getLong(mods);
+    check(before == 100L, "baseline lastObservedNow must be 100L");
+
+    checkThrows(IllegalArgumentException.class,
+        () -> mods.putPermanent("bad_nan", Map.of("AttackPower", Double.NaN), 10_000L),
+        "putPermanent with NaN delta must throw IllegalArgumentException");
+    long after = lastObservedField.getLong(mods);
+    check(after == before,
+        "invalid putPermanent must not advance lastObservedNow (before=" + before + ", after=" + after + ")");
+    check(mods.apply(Map.of("AttackPower", 1000.0), 200L).get("AttackPower") == 1200.0,
+        "invalid putPermanent must not prune existing timed effect");
+  }
+
   private static void verifyPerKeyOverflowSaturation() {
     var mods = new CombatModifiers();
     var base = Map.of("AttackPower", 1000.0, "CustomOverflow", 0.0);
@@ -273,6 +326,9 @@ public final class CombatModifiersZenithBoundaryRegression {
       Path resourceRoot = synthetic != null ? synthetic : Path.of(args[0]);
       FormulaTables tables = FormulaTables.load(resourceRoot);
       verifySentinelAtNegativeNow();
+      verifyFourArgPermanentSentinel();
+      verifyEmptyModifiersRateFloorClamp();
+      verifyPutPermanentInvalidDoesNotAdvanceClock();
       verifyPerKeyOverflowSaturation();
       verifyDeterministicOrderAndRateBounds();
       verifyZenithImpactClamping(tables);
