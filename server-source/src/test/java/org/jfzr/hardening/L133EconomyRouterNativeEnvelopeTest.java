@@ -6,6 +6,7 @@ package org.jfzr.hardening;
 
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +14,7 @@ import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.AccountDao;
@@ -40,6 +42,8 @@ public final class L133EconomyRouterNativeEnvelopeTest {
   private static final int OP_IDENTIFY = 0x2845;
   private static final int OP_IDENTIFY_RESULT = 0x9B5E;
   private static final int OP_REBUY = 0xBF00;
+  private static final int OP_STAGE_ENTER = 0xD20F;
+  private static final int OP_STAGE_ENTER_MID = 0x67EE;
   private static final int OP_NOTICE = 3695;
   private static final int BLOCK_EXP_TAG = OpcodeHash.hash16("BlockExpiration");
   private static final String VENDOR = "Ep01CraftMerchant";
@@ -76,6 +80,7 @@ public final class L133EconomyRouterNativeEnvelopeTest {
         verifyRepairEnvelope(ctx, channel, session, actor.id());
         verifyIdentifyEnvelope(ctx, channel, session, actor.id());
         verifyRebuyEnvelope(ctx, channel, session, actor.id());
+        verifyStageOpcodeZeroSideEffectAndNullGuard(ctx, channel, session);
       } finally {
         channel.finishAndReleaseAll();
       }
@@ -188,6 +193,13 @@ public final class L133EconomyRouterNativeEnvelopeTest {
       require(channel.isOpen() && channel.isActive(), "截断 0xBF00 后连接必须保持存活");
     }
 
+    for (int stageOp : List.of(OP_STAGE_ENTER, OP_STAGE_ENTER_MID)) {
+      require(
+          !EconomyPacketRouter.tryHandle(ctx, session, new Packet(stageOp, new byte[0])),
+          "未注册切图操作码 0x" + Integer.toHexString(stageOp).toUpperCase() + " 应返回 false");
+      require(drain(channel).isEmpty(), "未注册切图操作码不得产生回包");
+    }
+
     require(EconomyPacketRouter.tryHandle(ctx, session, nativePacket(OP_REBUY, payload)), "合法 0xBF00 应被路由");
     List<Packet> ok = drain(channel);
     require(findOpcode(ok, OP_NOTICE) == null, "合法真实 CRC16 的 0xBF00 不得返回 3695 拒绝");
@@ -195,6 +207,42 @@ public final class L133EconomyRouterNativeEnvelopeTest {
     require(ack != null && Arrays.equals(ack.body(), new byte[8]), "合法 0xBF00 应返回 (0, 0)");
     require(queryGold(ctx.database(), charId) == 400L, "合法 0xBF00 应扣除 100 金币");
     require(countItem(ctx.database(), charId, "Sold_Item_01") == 1, "合法 0xBF00 应恢复已售物品");
+  }
+
+  private static void verifyStageOpcodeZeroSideEffectAndNullGuard(
+      GameContext ctx, EmbeddedChannel channel, Session session) throws Exception {
+    RebuyWire.publish(ctx, session, VENDOR);
+    drain(channel);
+    require(hasRebuyView(session), "publish 后应建立 RebuyWire 回购视图");
+
+    for (int stageOp : List.of(OP_STAGE_ENTER, OP_STAGE_ENTER_MID)) {
+      require(
+          !EconomyPacketRouter.tryHandle(ctx, session, new Packet(stageOp, new byte[0])),
+          "正常选角会话发送 0x" + Integer.toHexString(stageOp).toUpperCase() + " 应返回 false");
+      require(hasRebuyView(session), "正常选角会话发送未注册切图包后 RebuyWire 视图不得被清空");
+      require(drain(channel).isEmpty(), "正常选角会话发送未注册切图包不得产生回包");
+    }
+
+    session.revoke();
+    require(hasRebuyView(session), "撤销会话前 RebuyWire 视图应保持存在");
+    for (int stageOp : List.of(OP_STAGE_ENTER, OP_STAGE_ENTER_MID)) {
+      require(
+          !EconomyPacketRouter.tryHandle(ctx, session, new Packet(stageOp, new byte[0])),
+          "已撤销会话发送 0x" + Integer.toHexString(stageOp).toUpperCase() + " 应返回 false");
+      require(hasRebuyView(session), "已撤销会话发送未注册切图包后 RebuyWire 视图不得被清空");
+    }
+
+    Packet probePacket = new Packet(OP_STAGE_ENTER, new byte[0]);
+    require(!EconomyPacketRouter.tryHandle(null, session, probePacket), "ctx == null 应返回 false");
+    require(!EconomyPacketRouter.tryHandle(ctx, null, probePacket), "clientSession == null 应返回 false");
+    require(!EconomyPacketRouter.tryHandle(ctx, session, null), "packet == null 应返回 false");
+  }
+
+  private static boolean hasRebuyView(Session session) throws Exception {
+    Field viewField = RebuyWire.class.getDeclaredField("VIEW");
+    viewField.setAccessible(true);
+    Map<?, ?> view = (Map<?, ?>) viewField.get(null);
+    return view.containsKey(session);
   }
 
   private static void seedAdvertisedSale(GameContext ctx, Session session, long charId)
