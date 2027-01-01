@@ -1,9 +1,16 @@
-// 【模块职责】为回退交易状态机提供修订号锁、冷静期下限钳位、状态跃迁、自托管与在线连接 fail-closed 纯函数守卫。
-// 【上游入口与下游输出】供 P12SocialService、TradeOfferEdits、TradeEscrowBook、TradeSettlements 单行接线调用；违约抛出异常。
-// 【线程模型与不变量】无状态纯函数，线程安全；冷静期恒 >= 1000ms，在线连接永不静默降级至回退内存路径。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整状态白名单或冷却下限后，执行 build.py 与 TradeEscrowTamperFuzzTest 验证。
+// 【模块职责】为回退交易状态机提供修订号锁、冷静期下限钳位、状态跃迁、自托管、在线连接 fail-closed 及容量表列兼容守卫。
+// 【上游入口与下游输出】供 P12SocialService、TradeOfferEdits、TradeEscrowBook、TradeSettlements、StockInventoryTransactions 单行接线调用。
+// 【线程模型与不变量】无状态纯函数，线程安全；冷静期恒 >= 1000ms，PRAGMA 探测使用 try-with-resources 且不破坏外层事务。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整状态白名单或容量探测后，执行 build.py 与 L067_StockTradeSchemaCompatTest 验证。
 
 package org.jfzr.redteam.guards;
+
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import org.jfzr.data.dao.InventoryCapacityDao;
+import org.jfzr.data.dao.InventoryDao;
 
 /**
  * Pure, non-intrusive guard capsule closing the L067 security gap between the in-memory fallback
@@ -124,6 +131,46 @@ public final class L067_FallbackTradeStateGuard {
               + expectedStatus
               + " current="
               + currentStatus);
+    }
+  }
+
+  /**
+   * Probes {@code inventory_tab_map} via {@code PRAGMA table_info(inventory_tab_map)} to verify
+   * both the table and its {@code scope} column exist (case-insensitive). Uses try-with-resources
+   * and never alters the caller's transaction state.
+   */
+  public static boolean hasInventoryTabMapScopeColumn(Connection connection) throws SQLException {
+    if (connection == null) {
+      throw new IllegalArgumentException("Connection must not be null");
+    }
+    try (Statement statement = connection.createStatement();
+        ResultSet rows = statement.executeQuery("PRAGMA table_info(inventory_tab_map)")) {
+      while (rows.next()) {
+        if ("scope".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
+  /**
+   * Resolves tab capacity safely across both full and simplified schemas: delegates to {@link
+   * InventoryCapacityDao#capacity(Connection, long, int)} only when {@code inventory_tab_map.scope}
+   * is present, otherwise falls back to {@link InventoryDao#SLOT_COUNT}.
+   */
+  public static int resolveTabCapacitySafely(Connection connection, int characterId, int tab)
+      throws SQLException {
+    if (!hasInventoryTabMapScopeColumn(connection)) {
+      return InventoryDao.SLOT_COUNT;
+    }
+    try {
+      int capacity = InventoryCapacityDao.capacity(connection, characterId, tab);
+      return capacity > 0 ? capacity : InventoryDao.SLOT_COUNT;
+    } catch (SQLException failure) {
+      throw failure;
+    } catch (Exception failure) {
+      throw new SQLException("Failed to resolve inventory capacity", failure);
     }
   }
 }
