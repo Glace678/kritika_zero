@@ -2407,6 +2407,12 @@ public final class PhaseEPvpRaidRegression {
           && replies.get(2).opcode() == PartyMiniGameBroadcaster.S2C_CHANGED_EVENT_POINT,
           "OP_ACTION actor receives strict order: 55283 -> 30382 -> 39165, actual="
               + replies.stream().map(Packet::opcode).toList());
+      Map<String, Object> decTileReward = P12BinaryWireCodec.decodeS2c(
+          PartyMiniGameBroadcaster.S2C_TILE_REWARD, replies.get(1).body());
+      check("Event_Bind_EnhanceStone".equals(decTileReward.get("ItemId"))
+          && ((Number) decTileReward.get("Count")).longValue() == 1L
+          && ((Number) decTileReward.get("TilePosition")).longValue() == 6L,
+          "OP_ACTION 30382 carries Event_Bind_EnhanceStone instead of Gold, actual=" + decTileReward);
       check(directInbox.get(actorSess.id()).isEmpty(),
           "OP_ACTION actor receives 0 duplicate packets on broadcaster channel");
       List<Integer> mateActionOps = directInbox.get(mateSess.id()).stream().map(Packet::opcode).toList();
@@ -2674,7 +2680,7 @@ public final class PhaseEPvpRaidRegression {
       actorCh.finishAndReleaseAll();
       mateCh.finishAndReleaseAll();
       PartyMiniGameService.resetPacketSender();
-      PartyMiniGameService.setRoomWalletSyncHook(null);
+      PartyMiniGameService.bindSessionWalletSync(null);
       PartyMiniGameService.resetClock();
     }
   }

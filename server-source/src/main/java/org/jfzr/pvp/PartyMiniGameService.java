@@ -25,6 +25,7 @@ import java.util.function.LongSupplier;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.GoldSender;
 import org.jfzr.feature.P12StockSaveBridge;
@@ -92,6 +93,12 @@ public final class PartyMiniGameService {
   }
 
   @FunctionalInterface
+  public interface RoomInventorySyncHook {
+    void syncInventory(
+        long matchId, int characterId, List<P12StockSaveBridge.InventorySlotSync> syncedSlots);
+  }
+
+  @FunctionalInterface
   public interface TileRewardPushHook {
     void pushTileReward(long matchId, int characterId, TileRewardGrant grant, Packet packet);
   }
@@ -102,6 +109,7 @@ public final class PartyMiniGameService {
 
   private static volatile LongSupplier clockMillis = System::currentTimeMillis;
   private static volatile RoomWalletSyncHook roomWalletSyncHook;
+  private static volatile RoomInventorySyncHook roomInventorySyncHook;
   private static volatile TileRewardPushHook tileRewardPushHook;
   private static volatile IntPredicate onlineSessionChecker;
   private static final Object SCHEDULER_LOCK = new Object();
@@ -237,6 +245,10 @@ public final class PartyMiniGameService {
     roomWalletSyncHook = hook;
   }
 
+  public static void setRoomInventorySyncHook(RoomInventorySyncHook hook) {
+    roomInventorySyncHook = hook;
+  }
+
   public static void setTileRewardPushHook(TileRewardPushHook hook) {
     tileRewardPushHook = hook;
   }
@@ -248,6 +260,7 @@ public final class PartyMiniGameService {
   public static void bindSessionWalletSync(GameContext context) {
     if (context == null) {
       roomWalletSyncHook = null;
+      roomInventorySyncHook = null;
       return;
     }
     roomWalletSyncHook = (matchId, characterId, rewardGold) -> {
@@ -256,6 +269,53 @@ public final class PartyMiniGameService {
         GoldSender.sendVerbatim(context, target);
       }
     };
+    roomInventorySyncHook = (matchId, characterId, syncedSlots) -> {
+      if (syncedSlots == null || syncedSlots.isEmpty()) {
+        return;
+      }
+      Session target = findOnlineSession(context, characterId);
+      if (target != null) {
+        sendInventorySlotSyncs(context, target, characterId, syncedSlots);
+      }
+    };
+  }
+
+  private static void sendInventorySlotSyncs(
+      GameContext context,
+      Session target,
+      int characterId,
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {
+    if (context == null || target == null || characterId <= 0 || syncedSlots.isEmpty()) {
+      return;
+    }
+    List<FeatureDb.InvRow> rows = new FeatureDb(context.database()).inventory(characterId);
+    for (P12StockSaveBridge.InventorySlotSync slot : syncedSlots) {
+      if (slot == null) {
+        continue;
+      }
+      FeatureDb.InvRow current = findUnequippedRow(rows, slot.tab(), slot.slot());
+      if (slot.acquiredDelta() > 0) {
+        if (current != null) {
+          byte[] acquired = BackpackSender.buildAcquired(
+              new FeatureDb.InventoryChange(current, slot.acquiredDelta()));
+          context.sendPacket(target, new Packet(60812, acquired));
+        }
+        continue;
+      }
+      byte[] update = current == null
+          ? BackpackSender.buildEmpty(slot.tab(), slot.slot())
+          : BackpackSender.buildDefinition(current, current.count());
+      context.sendPacket(target, new Packet(60812, update));
+    }
+  }
+
+  private static FeatureDb.InvRow findUnequippedRow(List<FeatureDb.InvRow> rows, int tab, int slot) {
+    for (FeatureDb.InvRow row : rows) {
+      if (!row.equipped() && row.tab() == tab && row.slot() == slot) {
+        return row;
+      }
+    }
+    return null;
   }
 
   public static void bindOnlineSessionChecker(GameContext context) {
@@ -777,8 +837,9 @@ public final class PartyMiniGameService {
             dao, ACTIVITY_RANK_ID, row.characterId(), row.playerName(), row.score());
       }
     }
-    RoomWalletSyncHook hook = roomWalletSyncHook;
-    if (hook == null) {
+    RoomWalletSyncHook walletHook = roomWalletSyncHook;
+    RoomInventorySyncHook inventoryHook = roomInventorySyncHook;
+    if (walletHook == null && inventoryHook == null) {
       return;
     }
     IntPredicate onlineChecker = onlineSessionChecker;
@@ -786,9 +847,47 @@ public final class PartyMiniGameService {
       if (excludeWalletSyncCharacterId > 0 && row.characterId() == excludeWalletSyncCharacterId) {
         continue;
       }
-      if (row.rewardGold() > 0L && (onlineChecker == null || onlineChecker.test(row.characterId()))) {
-        hook.syncWallet(result.matchId(), row.characterId(), row.rewardGold());
+      if (onlineChecker != null && !onlineChecker.test(row.characterId())) {
+        continue;
       }
+      syncMemberWallet(walletHook, result.matchId(), row);
+      syncMemberInventory(inventoryHook, result, row.characterId());
+    }
+  }
+
+  private static void syncMemberWallet(
+      RoomWalletSyncHook hook, long matchId, PlayerFinalRow row) {
+    if (hook == null || row.rewardGold() <= 0L) {
+      return;
+    }
+    try {
+      hook.syncWallet(matchId, row.characterId(), row.rewardGold());
+    } catch (RuntimeException ex) {
+      log.warn(
+          "[minigame] room wallet sync failed: match={} char={}: {}",
+          matchId,
+          row.characterId(),
+          ex.getMessage());
+    }
+  }
+
+  private static void syncMemberInventory(
+      RoomInventorySyncHook hook, EndStageResult result, int characterId) {
+    if (hook == null) {
+      return;
+    }
+    List<P12StockSaveBridge.InventorySlotSync> syncedSlots = result.syncedSlotsFor(characterId);
+    if (syncedSlots.isEmpty()) {
+      return;
+    }
+    try {
+      hook.syncInventory(result.matchId(), characterId, syncedSlots);
+    } catch (RuntimeException ex) {
+      log.warn(
+          "[minigame] room inventory sync failed: match={} char={}: {}",
+          result.matchId(),
+          characterId,
+          ex.getMessage());
     }
   }
 
@@ -1236,12 +1335,6 @@ public final class PartyMiniGameService {
       overrides.put("NewPosition", (long) res.newPos());
       overrides.put("TimeOverCount", (long) res.timeOverCount());
       overrides.put("NextActorSerial", resolvePlayerSerial(matchId, res.nextActorId()));
-      if (!res.syncedSlots().isEmpty()) {
-        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, res.syncedSlots());
-      }
-      if (res.tileReward() != null) {
-        notifyTileReward(matchId, characterId, serial, res.tileReward());
-      }
       return new DispatchOutcome(
           matchId, PartyMiniGameBroadcaster.S2C_ACTION, res, null, res.deltaScore() > 0);
     }
@@ -1328,12 +1421,12 @@ public final class PartyMiniGameService {
 
   private static void publishTileRewardIfEarned(
       long matchId, int actorId, int serial, ActionResult action, Map<String, Object> overrides) {
-    if (action.deltaScore() <= 0 || action.newPos() % 3 != 0) {
+    TileRewardGrant grant = action.tileReward();
+    if (grant == null) {
       return;
     }
-    long count = action.newPos() % 6 == 0 ? 45L : 20L;
-    Packet rewardPush =
-        PartyMiniGameBroadcaster.encodeTileReward(serial, "Gold", count, action.newPos());
+    Packet rewardPush = PartyMiniGameBroadcaster.encodeTileReward(
+        serial, grant.itemId(), grant.count(), grant.tilePosition());
     PartyMiniGameBroadcaster.broadcastToOthers(matchId, actorId, rewardPush);
     enqueueActorPush(overrides, rewardPush);
   }
@@ -1595,17 +1688,6 @@ public final class PartyMiniGameService {
     return new DisconnectOutcome(matchId, state, playerName, 0, false);
   }
 
-  private static void notifyTileReward(
-      long matchId, int characterId, int serial, TileRewardGrant rawGrant) {
-    TileRewardPushHook hook = tileRewardPushHook;
-    if (hook == null) {
-      return;
-    }
-    TileRewardGrant grant = new TileRewardGrant(
-        serial, rawGrant.itemId(), rawGrant.count(), rawGrant.tilePosition());
-    hook.pushTileReward(matchId, characterId, grant, buildTileRewardPacket(grant));
-  }
-
   public static int cleanupStaleMatchesOnStartup(P12WaveStateDao dao, long nowMillis) {
     if (dao == null) {
       return 0;
@@ -1677,19 +1759,17 @@ public final class PartyMiniGameService {
           turnEvents,
           settledMatches);
     });
+    for (LobbyKickEvent event : batch.lobbyEvents()) {
+      publishLobbyKickEvent(event);
+    }
     for (long closedLobbyId : closedLobbyIds) {
       unregisterPlayerSerial(closedLobbyId, 0, true);
       PartyMiniGameBroadcaster.clearRoom(closedLobbyId);
-    }
-    for (LobbyKickEvent event : batch.lobbyEvents()) {
-      publishLobbyKickEvent(event);
     }
     for (TurnAdvanceEvent event : batch.turnEvents()) {
       publishTurnAdvanceEvent(event);
     }
     for (EndStageResult settled : batch.settledMatches()) {
-      unregisterPlayerSerial(settled.matchId(), 0, true);
-      PartyMiniGameBroadcaster.clearRoom(settled.matchId());
       publishTimeoutSettledMatch(dao, settled);
     }
     return batch.result();
