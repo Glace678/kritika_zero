@@ -796,10 +796,46 @@ public final class RouteExceptionIsolationRegression {
         stmt.execute(
             "CREATE TABLE game_character("
                 + "id INTEGER PRIMARY KEY, "
+                + "level INTEGER NOT NULL DEFAULT 60, "
                 + "gold INTEGER NOT NULL DEFAULT 0, "
                 + "dia INTEGER NOT NULL DEFAULT 0, "
                 + "updated_at TEXT)");
-        stmt.execute("INSERT INTO game_character(id, gold, dia) VALUES(" + actor.id() + ", 0, 0)");
+        stmt.execute(
+            "INSERT INTO game_character(id, level, gold, dia) VALUES(" + actor.id() + ", 60, 0, 0)");
+        stmt.execute("DROP TABLE IF EXISTS character_inventory");
+        stmt.execute(
+            "CREATE TABLE character_inventory("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+                + "item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+                + "tab INTEGER NOT NULL, item_row_id INTEGER NOT NULL, "
+                + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0, "
+                + "enhance_level INTEGER NOT NULL DEFAULT 0, durability REAL NOT NULL DEFAULT 100, "
+                + "grade TEXT NOT NULL DEFAULT 'NORMAL', option_choice TEXT NOT NULL DEFAULT '')");
+        stmt.execute("DROP TABLE IF EXISTS character_inventory_expansion");
+        stmt.execute(
+            "CREATE TABLE character_inventory_expansion("
+                + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+        stmt.execute("DROP TABLE IF EXISTS InventoryExtendLevelInfo");
+        stmt.execute(
+            "CREATE TABLE InventoryExtendLevelInfo("
+                + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+        stmt.execute(
+            "INSERT INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 24, 0)");
+        stmt.execute("DROP TABLE IF EXISTS inventory_tab_map");
+        stmt.execute(
+            "CREATE TABLE inventory_tab_map("
+                + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+        stmt.execute("INSERT INTO inventory_tab_map VALUES ('MATERIAL', 2, 'ROLE')");
+        stmt.execute("DROP TABLE IF EXISTS ItemInfo");
+        stmt.execute(
+            "CREATE TABLE ItemInfo("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+                + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+                + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+        stmt.execute(
+            "INSERT INTO ItemInfo VALUES (101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, 999, "
+                + "'RARE', 100.0)");
       }
       long now = System.currentTimeMillis();
       P12AttendanceRouletteService.configureEventWindow(
