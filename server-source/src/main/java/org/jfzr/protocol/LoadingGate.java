@@ -40,6 +40,7 @@ public final class LoadingGate {
   private String reason = "";
   private boolean expired;
   private boolean overflowed;
+  private long generation;
   private long bufferedBytes;
   private final List<byte[]> bodies = new ArrayList<>();
   private final List<Integer> ops = new ArrayList<>();
@@ -95,16 +96,20 @@ public final class LoadingGate {
   }
 
   public synchronized boolean open(String inputReason) {
-    if (MODE == LoadingGate.Mode.OFF || this.overflowed) {
+    if (MODE == LoadingGate.Mode.OFF || this.overflowed || this.expired) {
       return false;
     }
     if (this.isOpenLocked()) {
       log.info("[loading-gate] ·已在窗口内（{}），不重置起点", inputReason);
       return false;
     }
+    if (this.expired) {
+      return false;
+    }
     this.windowOpen = true;
     this.openedAt = System.currentTimeMillis();
     this.reason = inputReason == null ? "" : inputReason;
+    this.generation++;
     log.info("[loading-gate] ▼进入加载窗口（{}）策略={}", this.reason, MODE);
     return true;
   }
@@ -165,6 +170,15 @@ public final class LoadingGate {
 
   public synchronized boolean overflowed() {
     return this.overflowed;
+  }
+
+  public synchronized boolean isViolated() {
+    checkExpirationLocked();
+    return this.expired || this.overflowed;
+  }
+
+  public synchronized long generation() {
+    return this.generation;
   }
 
   public synchronized int bufferedFrames() {

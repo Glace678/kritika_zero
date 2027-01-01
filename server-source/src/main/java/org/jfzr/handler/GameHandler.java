@@ -191,6 +191,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         return;
       }
     } else if (packet.opcode() == OP_SWITCH_CHANNEL) {
+      clientSession.revoke();
       closeChannelQuietly(clientSession);
       return;
     }
@@ -509,7 +510,15 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return;
     }
     closeEvictedSessions(account, newSession, displacedSessions);
-    this.ctx.observeReturneeLogin(newSession);
+    try {
+      this.ctx.observeReturneeLogin(newSession);
+    } catch (Exception failure) {
+      log.warn(
+          "[Game] returnee login observation failed session={} account={}",
+          sessionId(newSession),
+          sessionAccount(newSession),
+          failure);
+    }
     dispatchPacketInBatch(newSession, switchPacket);
   }
 
@@ -794,6 +803,15 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (!ensureActiveOwner(session, "command", null)) {
       return;
     }
+    if (disconnectIfBanned(session, "command", null)) {
+      return;
+    }
+    var gate = session.gate();
+    if (gate != null && gate.isViolated()) {
+      closeLoadingGateViolation(
+          session, "command", null, gate.overflowed() ? "overflow" : "timeout");
+      return;
+    }
     if (raw == null || raw.isBlank()) {
       return;
     }
@@ -804,7 +822,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           session.account());
       return;
     }
-    if (session.gate() != null && session.gate().isOpen()) {
+    if (gate != null && gate.isOpen()) {
       if (this.loadingGateLogLimiter.tryAcquire(
           -1, System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
         log.warn(
@@ -853,8 +871,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       if (blockNonOwner(session, packet, target)) {
         return false;
       }
-      if (blockDuringLoading(session, packet, target)) {
-        return true;
+      if (blockOrDisconnectLoadingGate(session, packet, target)) {
+        return !session.isRevoked();
       }
       return recordUnregisteredOpcode(session, packet, target);
     }
@@ -865,12 +883,23 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     return !ensureActiveOwner(session, target.name(), packet);
   }
 
-  private boolean blockDuringLoading(Session session, Packet packet, Target<GameHandler> target) {
-    if (session.gate() != null && session.gate().isOpen() && !target.allowDuringLoading()) {
-      recordLoadingGateBlocked(session, packet, target);
-      return true;
+  private boolean disconnectIfBanned(Session session, String routeName, Packet packet) {
+    var activeBan =
+        org.jfzr.fairplay.FairPlayBanStore.checkLiveSessionBan(this.ctx.database(), session);
+    if (activeBan == null) {
+      return false;
     }
-    return false;
+    log.warn(
+        "[FairPlay] disconnected banned game session account={} charId={} route={} op={} banId={} reason={}",
+        session.account(),
+        session.characterId(),
+        routeName,
+        packet == null ? "none" : packet.opcodeHex(),
+        activeBan.get("id"),
+        activeBan.get("reason"));
+    session.revoke();
+    closeChannelQuietly(session);
+    return true;
   }
 
   private boolean ensureActiveOwner(Session session, String routeName, Packet packet) {
@@ -906,19 +935,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         && rejectIfSecondPasswordRequired(this, session, op, packet)) {
       return true;
     }
-    var activeBan =
-        org.jfzr.fairplay.FairPlayBanStore.checkLiveSessionBan(this.ctx.database(), session);
-    if (activeBan != null) {
-      log.warn(
-          "[FairPlay] disconnected banned game session account={} charId={} route={} op={} banId={} reason={}",
-          session.account(),
-          session.characterId(),
-          target.name(),
-          packet.opcodeHex(),
-          activeBan.get("id"),
-          activeBan.get("reason"));
-      session.revoke();
-      closeChannelQuietly(session);
+    if (disconnectIfBanned(session, target.name(), packet)) {
       return false;
     }
     if (target.requiresCharacter() && session.characterId() <= 0) {
@@ -934,32 +951,30 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (blockOrDisconnectLoadingGate(session, packet, target)) {
       return !session.isRevoked();
     }
-    if (blockDuringLoading(session, packet, target)) {
-      return true;
-    }
     ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());
     if (!scenePolicy.allows(session.villageEntry())) {
       recordSceneBlocked(session, packet, target, scenePolicy);
       return true;
     }
     checkRouteProtocolMessage(session, packet, target.name());
+    long gateGenBefore = session.gate() == null ? 0L : session.gate().generation();
     try {
       if (target.preparation() != Preparation.IMMEDIATE
           && session.characterId() > 0
           && !loadingOpen) {
         TownServiceRouter.notePosition(this, session, packet);
       }
-      if (solo && shouldClearRebuyBeforeStage(session, packet)) {
-        EconomyPacketRouter.beforeStage(session);
-      }
       if (target.preparation() == Preparation.SESSION) {
         SessionPreparation.prepareSession(this, session, packet);
+      }
+      if (solo && shouldClearRebuyBeforeStage(session, packet)) {
+        EconomyPacketRouter.beforeStage(session);
       }
       target.action().run(this, session, packet);
       clearConsecutiveRouteFailures(session);
       return true;
     } catch (Exception failure) {
-      handleRouteFailure(session, packet, target, loadingOpen, failure);
+      handleRouteFailure(session, packet, target, loadingOpen, gateGenBefore, failure);
       return false;
     }
   }
@@ -969,8 +984,11 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       Packet packet,
       Target<GameHandler> target,
       boolean gateWasOpen,
+      long gateGenBefore,
       Exception failure) {
-    if (!gateWasOpen && session.gate() != null && session.gate().isOpen()) {
+    if (session.gate() != null
+        && session.gate().isOpen()
+        && (!gateWasOpen || session.gate().generation() != gateGenBefore)) {
       session.gate().discard("route exception rollback");
     }
     logRouteFailure(session, packet, target, failure);
@@ -1161,7 +1179,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       return false;
     }
     boolean gateOpen = gate.isOpen();
-    if (gate.expired() || gate.overflowed()) {
+    if (gate.isViolated()) {
       closeLoadingGateViolation(session, packet, target, gate.overflowed() ? "overflow" : "timeout");
       return true;
     }
@@ -1174,14 +1192,20 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   private void closeLoadingGateViolation(
       Session session, Packet packet, Target<GameHandler> target, String reason) {
+    closeLoadingGateViolation(session, target == null ? "unknown" : target.name(), packet, reason);
+  }
+
+  private void closeLoadingGateViolation(
+      Session session, String routeName, Packet packet, String reason) {
     long hits = this.loadingGateViolations.incrementAndGet();
+    int op = packet == null ? -1 : packet.opcode();
     if (this.loadingGateViolationLogLimiter.tryAcquire(
-        packet.opcode(), System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
+        op, System.currentTimeMillis(), AUDIT_LOG_WINDOW_MS)) {
       log.warn(
           "[Game] closing session due to loading gate {} route={} op={} session={} account={} hits={}",
           reason,
-          target.name(),
-          packet.opcodeHex(),
+          routeName,
+          packet == null ? "none" : packet.opcodeHex(),
           sessionId(session),
           sessionAccount(session),
           hits);
