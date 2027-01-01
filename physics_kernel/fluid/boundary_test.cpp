@@ -78,6 +78,55 @@ void testSetCellRejections() {
     expectInvalidArgument([&]() { water.setCell(0, 0, -0.1, 0.0, 0.0); }, "negative depth");
     expectInvalidArgument([&]() { water.setCell(0, 0, 0.0, 0.1, 0.0); }, "dry zero depth qx!=0");
     expectInvalidArgument([&]() { water.setCell(0, 0, 1e-10, 0.0, 0.1); }, "dry tol depth qy!=0");
+    water.setCell(0, 0, 1e-10, 0.0, 0.0);
+    water.setCell(0, 1, 0.0, 0.0, 0.0);
+    water.setCell(1, 0, 0.5, 1.0, -0.5);
+    expectInvalidArgument([&]() { water.setCell(1, 0, 1e-5, 1e305, 0.0); }, "thin water extreme qx");
+    expectInvalidArgument([&]() { water.setCell(1, 0, 1e-5, 0.0, 1e305); }, "thin water extreme qy");
+    expectInvalidArgument([&]() { water.setCell(1, 0, 1e-5, 1e200, 0.0); }, "thin water kinetic overflow");
+    ShallowWater::Cell preserved = water.cell(1, 0);
+    check(preserved.depth == 0.5 && preserved.qx == 1.0 && preserved.qy == -0.5,
+            "rejected setCell preserves prior cell state");
+}
+
+void testImpulseAndDissipateBoundaries() {
+    const std::vector<double> bed(4, 0.0);
+    ShallowWater thin(2, 2, 0.5, 0.5, bed);
+    thin.setCell(0, 0, 1e-5, 0.0, 0.0);
+    expectInvalidArgument([&]() { thin.impulse(0, 0, 1e305, 0.0); }, "impulse thin water velocity overflow");
+    expectInvalidArgument([&]() { thin.impulse(0, 0, 1e200, 0.0); }, "impulse thin water kinetic overflow");
+    ShallowWater::Cell afterReject = thin.cell(0, 0);
+    check(afterReject.qx == 0.0 && afterReject.qy == 0.0, "rejected impulse preserves momentum");
+
+    ShallowWater high(2, 2, 0.5, 0.5, bed);
+    high.setCell(0, 0, 1e100, 1e160, 0.0);
+    double initialEnergy = high.energy(0.0);
+    check(std::isfinite(initialEnergy) && initialEnergy > 0.0, "high momentum energy finite positive");
+    double work = high.impulse(0, 0, 1e155, 0.0);
+    check(std::isfinite(work) && work > 0.0, "high momentum impulse finite positive");
+    double lost = high.dissipate(1.0, 0.5);
+    check(std::isfinite(lost) && lost > 0.0, "high momentum dissipate finite positive");
+    std::cout << "shallow_water high_momentum energy=" << std::hexfloat << initialEnergy
+              << " impulse=" << work << " dissipate=" << lost << std::defaultfloat << '\n';
+
+    ShallowWater::Cell beforeNoop = high.cell(0, 0);
+    double zeroDragLost = high.dissipate(0.0, 1.0);
+    check(zeroDragLost == 0.0, "dissipate factor==1 returns 0");
+    ShallowWater::Cell afterNoop = high.cell(0, 0);
+    check(afterNoop.qx == beforeNoop.qx && afterNoop.qy == beforeNoop.qy,
+            "dissipate factor==1 preserves momentum");
+
+    double extremeDragLost = high.dissipate(1e10, 1.0);
+    check(std::isfinite(extremeDragLost) && extremeDragLost > 0.0,
+            "dissipate factor==0 returns finite energy");
+    ShallowWater::Cell afterStop = high.cell(0, 0);
+    check(afterStop.qx == 0.0 && afterStop.qy == 0.0, "dissipate factor==0 zeroes momentum cleanly");
+
+    ShallowWater hugeDepth(2, 2, 2.0, 2.0, bed);
+    hugeDepth.setCell(0, 0, 1e200, 0.0, 0.0);
+    double clampedEnergy = hugeDepth.energy(0.0);
+    check(std::isfinite(clampedEnergy) && clampedEnergy == std::numeric_limits<double>::max(),
+            "overflowing energy clamps to max finite double");
 }
 
 void testValidBoundaries() {
@@ -104,6 +153,7 @@ int main() {
     testSpacingHelper();
     testConstructorRejections();
     testSetCellRejections();
+    testImpulseAndDissipateBoundaries();
     testValidBoundaries();
     std::cout << "shallow_water boundary_test PASS assertions=" << g_assertions << '\n';
     return 0;
