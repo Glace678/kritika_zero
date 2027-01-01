@@ -193,10 +193,27 @@ final class StageVisitRequests {
       overrides.put("ReadyState", 0);
       return;
     }
+    if (state > 0 && !canOnlineMarkRestartReady(clientSession)) {
+      overrides.put("Result", 1);
+      overrides.put("ReadyState", 0);
+      return;
+    }
     String label = state == 0 ? "CANCEL" : "READY";
     stateDao.upsertProgressionState(characterId, "stage_restart_ready", label, state);
     overrides.put("Result", 0);
     overrides.put("ReadyState", state);
+  }
+
+  private static boolean canOnlineMarkRestartReady(Session clientSession) {
+    if (clientSession == null || clientSession.channel() == null) {
+      return true;
+    }
+    if (!StageLobbyStateStore.isInCombatDungeon(clientSession)) {
+      return false;
+    }
+    var room = clientSession.stageRoom();
+    var combat = room == null ? null : room.combat();
+    return combat != null && combat.settlementDone();
   }
 
   private static void handleRequestRoleSelect(
