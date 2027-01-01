@@ -133,6 +133,7 @@ public final class PvpSpectatorFilterAndBroadcastRegression {
       verifyNettyOutboundOpcode(chC, PvpMatchService.OP_S2C_ALL_COUNTDOWN_END);
 
       verifyCombatLedgerExcludesSpectatorAndBroadcastsScore(dao, room, playerA, playerB, spectatorC, outsiderD, pushed);
+      verifyOnlineCombatScoreSingleBroadcast(dao, playerA, playerB, spectatorC, outsiderD, pushed);
     } finally {
       PvpMatchService.setPushListenerForTest(null);
       PvpMatchService.setOnlineSessionSupplier(List::of);
@@ -175,6 +176,29 @@ public final class PvpSpectatorFilterAndBroadcastRegression {
     var kill = PvpMatchService.recordCombatKill(dao, room, playerA, playerB, List.of(), now + 100L);
     check(kill.accepted() && kill.redScore() == 2 && kill.blueScore() == 0, "击杀后比分应为 2:0");
     verifyScorePushToRoom(pushed, playerA, playerB, spectatorC, outsiderD, 2, 0);
+  }
+
+  private static void verifyOnlineCombatScoreSingleBroadcast(
+      P12WaveStateDao dao, int playerA, int playerB, int spectatorC, int outsiderD,
+      Map<Integer, List<Packet>> pushed) {
+    long now = System.currentTimeMillis() + 200L;
+    // 在线击杀入口：A、B、观战者 C 各恰好收到 1 次 0xE131，房外 D 为 0 次（总推送数 3）
+    pushed.clear();
+    var onlineKill = PvpMatchService.onOnlineCombatKill(dao, playerA, playerB, List.of(), now);
+    check(onlineKill.accepted() && onlineKill.redScore() == 3 && onlineKill.blueScore() == 0,
+        "在线击杀后比分应为 3:0");
+    check(totalPushedCount(pushed) == 3,
+        "含观战者 3 人房单次 onOnlineCombatKill 推送总数必须为 3: " + totalPushedCount(pushed));
+    verifyScorePushToRoom(pushed, playerA, playerB, spectatorC, outsiderD, 3, 0);
+
+    // 在线回合结束入口：A、B、观战者 C 各恰好收到 1 次 0xE131，房外 D 为 0 次（总推送数 3）
+    pushed.clear();
+    var onlineRound = PvpMatchService.onOnlineRoundEnd(dao, playerA, now + 100L);
+    check(onlineRound.accepted() && onlineRound.redScore() == 4 && onlineRound.blueScore() == 0,
+        "在线回合结束后比分应为 4:0");
+    check(totalPushedCount(pushed) == 3,
+        "含观战者 3 人房单次 onOnlineRoundEnd 推送总数必须为 3: " + totalPushedCount(pushed));
+    verifyScorePushToRoom(pushed, playerA, playerB, spectatorC, outsiderD, 4, 0);
   }
 
   private static void verifyRankedRoomLeaveWithSpectatorAwardsCombatant(P12WaveStateDao dao)
@@ -257,12 +281,36 @@ public final class PvpSpectatorFilterAndBroadcastRegression {
       check(kill.accepted() && kill.redScore() == 1 && kill.blueScore() == 0, "1v1 击杀应记分 1:0");
       verifySingleScorePacket(pushed.get(playerA), 1, 0, "A");
       verifySingleScorePacket(pushed.get(playerB), 1, 0, "B");
+      verifyPureDuelOnlineScorePushes(dao, playerA, playerB, pushed);
     } finally {
       PvpMatchService.setPushListenerForTest(null);
       PvpMatchService.setOnlineSessionSupplier(List::of);
       chA.finishAndReleaseAll();
       chB.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyPureDuelOnlineScorePushes(
+      P12WaveStateDao dao, int playerA, int playerB, Map<Integer, List<Packet>> pushed) {
+    long now = System.currentTimeMillis() + 100L;
+    pushed.clear();
+    var onlineKill = PvpMatchService.onOnlineCombatKill(dao, playerA, playerB, List.of(), now);
+    check(onlineKill.accepted() && onlineKill.redScore() == 2 && onlineKill.blueScore() == 0,
+        "2 人房 onOnlineCombatKill 应记分 2:0");
+    check(totalPushedCount(pushed) == 2,
+        "2 人房单次 onOnlineCombatKill 推送计数必须严格等于 2: " + totalPushedCount(pushed));
+    verifySingleScorePacket(pushed.get(playerA), 2, 0, "DuelA-onlineKill");
+    verifySingleScorePacket(pushed.get(playerB), 2, 0, "DuelB-onlineKill");
+
+    pushed.clear();
+    var onlineRound = PvpMatchService.onOnlineRoundEnd(dao, playerA, now + 100L);
+    check(onlineRound.accepted() && onlineRound.settled()
+            && onlineRound.redScore() == 3 && onlineRound.blueScore() == 0,
+        "2 人房 onOnlineRoundEnd 应记分 3:0 并触发结算");
+    check(totalPushedCount(pushed) == 2,
+        "2 人房单次 onOnlineRoundEnd 推送计数必须严格等于 2: " + totalPushedCount(pushed));
+    verifySingleScorePacket(pushed.get(playerA), 3, 0, "DuelA-onlineRoundEnd");
+    verifySingleScorePacket(pushed.get(playerB), 3, 0, "DuelB-onlineRoundEnd");
   }
 
   private static void verifyScorePushToRoom(
@@ -294,6 +342,14 @@ public final class PvpSpectatorFilterAndBroadcastRegression {
     out.release();
     check(FrameCodec.peekOpcode(raw) == expectedOpcode,
         "Netty 推送帧 opcode 不匹配: " + FrameCodec.peekOpcode(raw));
+  }
+
+  private static int totalPushedCount(Map<Integer, List<Packet>> pushed) {
+    int total = 0;
+    for (List<Packet> packets : pushed.values()) {
+      total += packets.size();
+    }
+    return total;
   }
 
   private static int countOpcode(List<Packet> packets, int opcode) {
