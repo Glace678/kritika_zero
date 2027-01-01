@@ -126,7 +126,7 @@ public final class ConservativeAdvancement {
     private static boolean isStalled(double time, double nextTime, double duration,
                                      double distance, double clearance, double distanceTolerance) {
         double effectiveDistanceTolerance = Math.max(distanceTolerance,
-                Math.max(1.0, distance) * RELATIVE_ULP_GUARD);
+                distance * RELATIVE_ULP_GUARD);
         double minTimeStep = Math.max(time, Math.min(1.0, duration)) * RELATIVE_ULP_GUARD;
         return nextTime - time <= minTimeStep
                 || distance - clearance <= effectiveDistanceTolerance;

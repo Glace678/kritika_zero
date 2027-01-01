@@ -79,8 +79,7 @@ public final class Gjk {
                 bestNormal = normal;
             }
             double lower = Math.min(bestLower, upper);
-            double effectiveTolerance = Math.max(tolerance,
-                    Math.max(1.0, upper) * RELATIVE_ULP_GUARD);
+            double effectiveTolerance = Math.max(tolerance, upper * RELATIVE_ULP_GUARD);
             if (Double.isFinite(upper) && lower > 0 && upper - lower <= effectiveTolerance) {
                 return new Result(State.SEPARATED, upper, lower,
                         bestNormal, projected.feature(), iteration);

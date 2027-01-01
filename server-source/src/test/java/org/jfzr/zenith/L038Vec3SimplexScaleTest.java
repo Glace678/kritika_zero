@@ -6,6 +6,7 @@
 package org.jfzr.zenith;
 
 import java.util.List;
+import org.jfzr.physics.geometry.ConservativeAdvancement;
 import org.jfzr.physics.geometry.Convex;
 import org.jfzr.physics.geometry.Convex.Motion;
 import org.jfzr.physics.geometry.Gjk;
@@ -24,6 +25,7 @@ public final class L038Vec3SimplexScaleTest {
         testI03Gjk1e80Plane();
         testI04Gjk1e160Norm();
         testI05GjkSubnormalLine();
+        testMicroScaleConservativeAdvancement();
         testDegenerateSubnormalEdgeOnUnitScale();
         testConvexRadiiAndStaticScene();
         testZeroAndNonFiniteGuards();
@@ -98,6 +100,19 @@ public final class L038Vec3SimplexScaleTest {
         assertRelativeNear(result.lowerBound(), 4 * s, relTol, "I05 lowerBound at " + s);
         assertNear(result.normal().norm(), 1.0, relTol, "I05 normal unit at " + s);
         assertNear(result.normal().y(), 1.0, relTol, "I05 normal y at " + s);
+    }
+
+    private static void testMicroScaleConservativeAdvancement() {
+        double s = 1e-16;
+        Convex box = new Convex.Box(new Vec3(s, s, s));
+        Motion stationary = Motion.fixed(box, Vec3.ZERO);
+        Motion approaching = new Motion(box, new Vec3(10 * s, 0, 0),
+                new Vec3(-4 * s, 0, 0), Vec3.X, 0, 0);
+        ConservativeAdvancement.Result result = ConservativeAdvancement.firstContact(
+                stationary, approaching, 3.0, 1e-17, 1e-19);
+        assertTrue(result.mayContact(), "micro-scale CA expected contact/potential, got " + result);
+        assertTrue(result.time() > 0.0, "micro-scale CA stalled at t=0: " + result);
+        assertNear(result.time(), 1.975, 1e-6, "micro-scale CA contact time");
     }
 
     private static void testDegenerateSubnormalEdgeOnUnitScale() {

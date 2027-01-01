@@ -47,6 +47,10 @@ public record Vec3(double x, double y, double z) {
     }
 
     public double norm() {
+        double squared = normSquared();
+        if (squared >= SAFE_NORM_SQ_MIN && squared <= SAFE_NORM_SQ_MAX) {
+            return Math.sqrt(squared);
+        }
         double maxAbs = maxAbsComponent();
         if (maxAbs == 0) {
             return 0.0;
@@ -60,6 +64,10 @@ public record Vec3(double x, double y, double z) {
     }
 
     public Vec3 normalized() {
+        double squared = normSquared();
+        if (squared >= SAFE_NORM_SQ_MIN && squared <= SAFE_NORM_SQ_MAX) {
+            return times(1 / Math.sqrt(squared));
+        }
         double maxAbs = maxAbsComponent();
         if (maxAbs == 0) {
             throw new IllegalArgumentException("zero direction");
