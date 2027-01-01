@@ -6,6 +6,7 @@
 
 package org.jfzr.world.zenithboss;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -15,7 +16,6 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
-import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.NativeStructuredCodec;
 import org.jfzr.protocol.Packet;
@@ -35,7 +35,7 @@ public final class WorldBossGuildAndClaimRegression {
 
   private static void verifyGuildLeaderboardAggregationAndPagination() throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-guild-board-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       var emptyPage = WorldBossService.guildLeaderboardPage(db, 1L, 1, 10);
       check(emptyPage.items().isEmpty() && emptyPage.totalCount() == 0L && emptyPage.pageCount() == 0,
           "empty DB guild page must be empty");
@@ -96,13 +96,13 @@ public final class WorldBossGuildAndClaimRegression {
       }
       System.out.println("Case 1 (guild leaderboard aggregation, tie-break & pagination): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyPersonalLeaderboardPagination() throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-personal-page-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-23T11:00:00Z");
       var inst = WorldBossService.spawnInstance(db, 0, 1, "S", "N", 10_000L, t0, t0.plusSeconds(600), t0);
       long id = inst.instanceId();
@@ -130,14 +130,14 @@ public final class WorldBossGuildAndClaimRegression {
       check(Math.abs(pctSum - 100.0) < 1e-8, "personal sharePercent sum == 100%, got " + pctSum);
       System.out.println("Case 2 (personal leaderboard pagination & snapshot parity): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyGuildRankRewardAndAtomicRollback() throws Exception {
     WorldBossCatalog catalog = guildRewardCatalog();
     Path tmpDir = Files.createTempDirectory("wb-guild-reward-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-23T12:00:00Z");
       var inst = WorldBossService.spawnInstance(db, 0, 1, "S", "N", 1000L, t0, t0.plusSeconds(300), t0);
       long id = inst.instanceId();
@@ -185,14 +185,14 @@ public final class WorldBossGuildAndClaimRegression {
       check(inventoryItemCount(db, 102L, "Item_Guild1") == 0, "no guild item in solo inventory");
       System.out.println("Case 3 (guild rank reward & atomic rollback): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyHistoricalWindowSupersededRejection() throws Exception {
     WorldBossCatalog catalog = guildRewardCatalog();
     Path tmpDir = Files.createTempDirectory("wb-superseded-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       seedInventorySchema(db, 32);
       Instant t0 = Instant.parse("2026-12-23T14:00:00Z");
       var instA = WorldBossService.spawnInstance(db, 0, 1, "SA", "NA", 1000L, t0, t0.plusSeconds(300), t0);
@@ -226,13 +226,13 @@ public final class WorldBossGuildAndClaimRegression {
       }
       System.out.println("Case 4 (historical window superseded anti-replay): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyBossHpU32NoTruncation() throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-hp-u32-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-23T16:00:00Z");
       long maxHp = 1_000_000_000_000_000L; // 1e15
       var inst = WorldBossService.spawnInstance(db, 0, 20, "S20", "N20", maxHp, t0, t0.plusSeconds(600), t0);
@@ -249,7 +249,7 @@ public final class WorldBossGuildAndClaimRegression {
       assertDecodedBossHp(WorldBossQueries.rewardPacket(db, 101L, t0.plusSeconds(31)), 0L, "0 HP killed");
       System.out.println("Case 5 (32-bit BossHp basis-points no truncation): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
@@ -278,13 +278,8 @@ public final class WorldBossGuildAndClaimRegression {
     return rows.stream().mapToDouble(WorldBossService.DamageEntry::sharePercent).sum();
   }
 
-  private static boolean hasItem(List<WorldBossCatalog.Item> items, String itemId) {
+  static boolean hasItem(List<WorldBossCatalog.Item> items, String itemId) {
     return items.stream().anyMatch(item -> itemId.equals(item.id()));
-  }
-
-  private static Database openDb(Path tmpDir) {
-    return new Database(tmpDir.resolve("wb.db").toString(),
-        new SoloBalance(true, 0, 0, 0, 1, 150, 0));
   }
 
   private static void seedInventorySchema(Database db, int slotSize) throws SQLException {
@@ -319,27 +314,13 @@ public final class WorldBossGuildAndClaimRegression {
   }
 
   private static int claimCount(Database db, long instanceId, long charId) throws SQLException {
-    try (Connection conn = db.open();
-        var ps = conn.prepareStatement(
-            "SELECT count(*) FROM wb_reward_claims WHERE instance_id=? AND character_id=?")) {
-      ps.setLong(1, instanceId);
-      ps.setLong(2, charId);
-      try (var rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
-    }
+    return SqliteFixture.intOrZero(db, "SELECT count(*) FROM wb_reward_claims WHERE instance_id=? AND character_id=?",
+        instanceId, charId);
   }
 
   private static int inventoryItemCount(Database db, long charId, String itemId) throws SQLException {
-    try (Connection conn = db.open();
-        var ps = conn.prepareStatement(
-            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?")) {
-      ps.setLong(1, charId);
-      ps.setString(2, itemId);
-      try (var rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
-    }
+    return SqliteFixture.intOrZero(db, "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?",
+        charId, itemId);
   }
 
   private static int inventoryTotalRows(Database db, long charId) throws SQLException {
@@ -399,9 +380,37 @@ public final class WorldBossGuildAndClaimRegression {
     }
   }
 
-  private static void deleteTree(Path root) throws Exception {
-    try (var stream = Files.walk(root)) {
-      stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
+  static void seedRewardInventoryCatalog(Database db) throws Exception {
+    try (Connection conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1,"
+          + " name TEXT NOT NULL DEFAULT 'Hero', level INTEGER NOT NULL DEFAULT 60)");
+      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,name,level) VALUES"
+          + "(101,1,'Solo',60),(201,2,'P1',60),(202,3,'P2',60),(203,4,'P3',60),(204,5,'P4',60),(205,6,'P5',60),"
+          + "(301,7,'B1',60),(302,8,'B2',60)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0,"
+          + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+          + " grade TEXT DEFAULT 'LOW', durability REAL NOT NULL DEFAULT 100,"
+          + " stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0,"
+          + " tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT, expire_time TEXT)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT,"
+          + " InventoryTab TEXT, MaxStackCount INTEGER, MaxPossessionLimit INTEGER,"
+          + " Grade TEXT, EquipInfo_MaxDurability REAL)");
+      st.execute("INSERT INTO ItemInfo VALUES"
+          + "(1,'Item_Finish','CONSUME_TAB',99,0,'HIGH',100.0),"
+          + "(2,'Item_Pct10','CONSUME_TAB',99,0,'HIGH',100.0),"
+          + "(3,'Item_Pct50','CONSUME_TAB',99,0,'HIGH',100.0),"
+          + "(4,'Item_Pct100','CONSUME_TAB',99,0,'HIGH',100.0)");
     }
   }
 }

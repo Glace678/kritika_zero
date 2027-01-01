@@ -199,4 +199,48 @@ public final class WorldBossCatalogRegression {
         </WorldBossInfo></allm>
         """;
   }
+
+  static WorldBossCatalog buildPercentileCatalog(String percentBandsXml) {
+    String xml = """
+        <allm><WorldBossInfo>
+          <Enable value='true'/>
+          <Schedules>
+            <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
+            <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
+            <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
+            <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
+              <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
+          </Schedules>
+          <BossList>
+            <item><key value='0'/><value>
+              <Name value='s'/><Cautions value='s'/><StageId value='S'/><NpcId value='N'/>
+              <BackImagePath value=''/><BossImagePath value=''/>
+            </value></item>
+            <item><key value='1'/><value>
+              <Name value='s2'/><Cautions value='s2'/><StageId value='S2'/><NpcId value='N2'/>
+              <BackImagePath value=''/><BossImagePath value=''/>
+            </value></item>
+          </BossList>
+          <HpPerLevel><item><key value='1'/><value value='1000'/></item></HpPerLevel>
+          <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
+          <UpdateInterval value='1'/>
+          <RewardPerLevel><item>
+            <Range value='(1,1)'/><FinishRewardId value='FinishR'/>
+            <DamageRewards><item><key value='0'/><value value='FinishR'/></item></DamageRewards>
+            <GuildRankRewards><item><key value='1'/><value value='FinishR'/></item></GuildRankRewards>
+            <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='FinishR'/></item></PlayerRankRewards>
+            <PlayerRankPercentRewards>
+              %s
+            </PlayerRankPercentRewards>
+          </item></RewardPerLevel>
+          <RewardItems>
+            <item><key value='FinishR'/><value><key value='Item_Finish'/><value value='1'/></value></item>
+            <item><key value='Pct10'/><value><key value='Item_Pct10'/><value value='5'/></value></item>
+            <item><key value='Pct50'/><value><key value='Item_Pct50'/><value value='3'/></value></item>
+            <item><key value='Pct100'/><value><key value='Item_Pct100'/><value value='1'/></value></item>
+          </RewardItems>
+        </WorldBossInfo></allm>
+        """.formatted(percentBandsXml);
+    return WorldBossXml.read(xml.getBytes(StandardCharsets.UTF_8));
+  }
 }

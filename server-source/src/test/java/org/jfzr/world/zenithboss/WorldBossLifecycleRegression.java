@@ -6,17 +6,18 @@
 
 package org.jfzr.world.zenithboss;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
+import org.jfzr.testing.SqliteFixture;
+import static org.jfzr.world.zenithboss.WorldBossGuildAndClaimRegression.hasItem;
+import static org.jfzr.world.zenithboss.WorldBossGuildAndClaimRegression.seedRewardInventoryCatalog;
+import static org.jfzr.world.zenithboss.WorldBossCatalogRegression.buildPercentileCatalog;
+import static org.jfzr.world.zenithboss.WorldBossWireRegression.decodeReward;
+import org.jfzr.world.zenithboss.WorldBossWireRegression.RewardView;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Instant;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
-import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
@@ -32,12 +33,12 @@ public final class WorldBossLifecycleRegression {
     verifyPrecreateDoesNotShadowUnclaimedReward();
     verifyFinishedClaimableWithFuturePrecreate();
     verifyConflictingSameStartWindowRejected();
-    System.out.println("PASS WorldBossLifecycleRegression: all 5 cases verified");
+    System.out.println("PASS WorldBossLifecycleRegression: schedule, percentile, reward preview and restart contracts verified");
   }
 
   private static void verifyFuturePrecreateDoesNotExpireOrShadow() throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-precreate-");
-    try (Database db = openTempDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
       Instant tNow = t0.plusSeconds(15 * 60L);
       var instA = WorldBossService.spawnInstance(
@@ -65,13 +66,13 @@ public final class WorldBossLifecycleRegression {
           "running battle A accepts damage after future precreate");
       System.out.println("Case 1 (future precreate preserves active & no shadowing): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyOverlappingWindowRejected() throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-overlap-");
-    try (Database db = openTempDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
       Instant tEnd = t0.plusSeconds(30 * 60L);
       Instant tNow = t0.plusSeconds(10 * 60L);
@@ -102,13 +103,13 @@ public final class WorldBossLifecycleRegression {
           "spawnForWindow different bossIndex on same active window must fail");
       System.out.println("Case 2 (overlapping active window rejected): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyExpiredWindowRejected() throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-expired-");
-    try (Database db = openTempDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
       Instant tEnd = t0.plusSeconds(30 * 60L);
       expectIllegalArgument(() -> WorldBossService.spawnInstance(
@@ -122,7 +123,7 @@ public final class WorldBossLifecycleRegression {
       }
       System.out.println("Case 3 (expired historical window rejected): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
@@ -136,7 +137,7 @@ public final class WorldBossLifecycleRegression {
             + "<item><ConditionRange value='(51,100)'/><RewardId value='Pct100'/></item>");
 
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-pct-");
-    try (Database db = openTempDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       seedRewardInventoryCatalog(db);
       Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
 
@@ -176,24 +177,8 @@ public final class WorldBossLifecycleRegression {
 
       System.out.println("Case 4 (solo and small-sample percentile tiers): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
-  }
-
-  private record RewardView(
-      int result, long bossHp, int bossLevel, int points, int receivable, int claimed) {}
-
-  private static RewardView decodeReward(Packet packet) {
-    check(packet.opcode() == 0x9ED3 && packet.body().length == 18,
-        "unexpected reward packet opcode/length");
-    ByteBuffer buf = ByteBuffer.wrap(packet.body()).order(ByteOrder.LITTLE_ENDIAN);
-    return new RewardView(
-        buf.getInt(),
-        Integer.toUnsignedLong(buf.getInt()),
-        buf.getInt(),
-        buf.getInt(),
-        Byte.toUnsignedInt(buf.get()),
-        Byte.toUnsignedInt(buf.get()));
   }
 
   private static void verifyPrecreateDoesNotShadowUnclaimedReward() throws Exception {
@@ -207,7 +192,7 @@ public final class WorldBossLifecycleRegression {
   private static void verifyKilledUnclaimedSurvivesPrecreate(WorldBossCatalog catalog)
       throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-unclaimed-killed-");
-    try (Database db = openTempDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
       RewardView empty = decodeReward(WorldBossQueries.rewardPacket(db, 101L, t0));
       check(empty.bossHp() == 0L && empty.points() == 0 && empty.receivable() == 0 && empty.claimed() == 0,
@@ -235,12 +220,12 @@ public final class WorldBossLifecycleRegression {
           "killed unclaimed reward must not be shadowed by future precreate, got: " + beforeClaim);
 
       RewardView bystander = decodeReward(WorldBossQueries.rewardPacket(db, 201L, tQuery));
-      check(bystander.bossHp() == 1000L && bystander.points() == 0
+      check(bystander.bossHp() == 10_000L && bystander.points() == 0
           && bystander.receivable() == 0 && bystander.claimed() == 0,
           "non-participant must see future instance 2, got: " + bystander);
 
       RewardView zeroChar = decodeReward(WorldBossQueries.rewardPacket(db, 0L, tQuery));
-      check(zeroChar.bossHp() == 1000L && zeroChar.points() == 0
+      check(zeroChar.bossHp() == 10_000L && zeroChar.points() == 0
           && zeroChar.receivable() == 0 && zeroChar.claimed() == 0,
           "characterId=0 must fall back to future instance 2, got: " + zeroChar);
 
@@ -248,18 +233,18 @@ public final class WorldBossLifecycleRegression {
       check(claim.claimed(), "instance 1 reward claim must succeed");
 
       RewardView afterClaim = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tQuery));
-      check(afterClaim.bossHp() == 1000L && afterClaim.points() == 0
+      check(afterClaim.bossHp() == 10_000L && afterClaim.points() == 0
           && afterClaim.receivable() == 0 && afterClaim.claimed() == 0,
           "after claim, rewardPacket must fall back to future instance 2, got: " + afterClaim);
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyOverdueActiveUnclaimedSurvivesPrecreate(WorldBossCatalog catalog)
       throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-unclaimed-overdue-");
-    try (Database db = openTempDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       seedRewardInventoryCatalog(db);
       Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
       Instant tHit = t0.plusSeconds(300L);
@@ -282,7 +267,7 @@ public final class WorldBossLifecycleRegression {
       }
 
       RewardView overdue = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tAfterEnd));
-      check(overdue.bossHp() == 700L && overdue.points() == 500
+      check(overdue.bossHp() == 7_000L && overdue.points() == 500
           && overdue.receivable() == 1 && overdue.claimed() == 0,
           "overdue ACTIVE unclaimed reward must be surfaced, got: " + overdue);
 
@@ -290,12 +275,12 @@ public final class WorldBossLifecycleRegression {
       check(claim.claimed(), "overdue ACTIVE instance 1 reward claim must succeed");
 
       RewardView afterClaim = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tAfterEnd));
-      check(afterClaim.bossHp() == 1000L && afterClaim.points() == 0
+      check(afterClaim.bossHp() == 10_000L && afterClaim.points() == 0
           && afterClaim.receivable() == 0 && afterClaim.claimed() == 0,
           "after claiming overdue instance, rewardPacket must fall back to instance 2, got: "
               + afterClaim);
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
@@ -303,7 +288,7 @@ public final class WorldBossLifecycleRegression {
     WorldBossCatalog catalog = buildPercentileCatalog(
         "<item><ConditionRange value='(0,100)'/><RewardId value='Pct100'/></item>");
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-future-claim-");
-    try (Database db = openTempDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       seedRewardInventoryCatalog(db);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Instant t0 = Instant.parse("2026-12-23T10:00:00Z");
@@ -355,7 +340,7 @@ public final class WorldBossLifecycleRegression {
 
       // Also verify nearest future window wins when only future windows exist.
       Path futureOnlyDir = Files.createTempDirectory("wb-lifecycle-future-order-");
-      try (Database fdb = openTempDb(futureOnlyDir)) {
+      try (Database fdb = SqliteFixture.openStandardGameDb(futureOnlyDir.resolve("wb.db"))) {
         Instant fNow = Instant.parse("2026-12-24T10:00:00Z");
         var far = WorldBossService.spawnInstance(
             fdb, 0, 1, "Far", "NpcFar", 1000L, fNow.plusSeconds(7200), fNow.plusSeconds(7500), fNow);
@@ -367,17 +352,17 @@ public final class WorldBossLifecycleRegression {
               "when only future windows exist, nearest window_start must win");
         }
       } finally {
-        deleteTree(futureOnlyDir);
+        SqliteFixture.deleteOwnedTree(futureOnlyDir);
       }
       System.out.println("Case 5 (finished A claimable before future B, superseded at B.windowStart): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyConflictingSameStartWindowRejected() throws Exception {
     Path tmpDir = Files.createTempDirectory("wb-lifecycle-conflict-end-");
-    try (Database db = openTempDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-22T10:00:00Z");
       Instant tEnd = t0.plusSeconds(30 * 60L);
       Instant tExtended = tEnd.plusSeconds(900L);
@@ -428,95 +413,8 @@ public final class WorldBossLifecycleRegression {
       }
       System.out.println("Case 5 (conflicting same-start windowEnd rejected): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
-  }
-
-  private static WorldBossCatalog buildPercentileCatalog(String percentBandsXml) {
-    String xml = """
-        <allm><WorldBossInfo>
-          <Enable value='true'/>
-          <Schedules>
-            <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
-            <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
-            <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
-            <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
-              <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
-          </Schedules>
-          <BossList>
-            <item><key value='0'/><value>
-              <Name value='s'/><Cautions value='s'/><StageId value='S'/><NpcId value='N'/>
-              <BackImagePath value=''/><BossImagePath value=''/>
-            </value></item>
-            <item><key value='1'/><value>
-              <Name value='s2'/><Cautions value='s2'/><StageId value='S2'/><NpcId value='N2'/>
-              <BackImagePath value=''/><BossImagePath value=''/>
-            </value></item>
-          </BossList>
-          <HpPerLevel><item><key value='1'/><value value='1000'/></item></HpPerLevel>
-          <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
-          <UpdateInterval value='1'/>
-          <RewardPerLevel><item>
-            <Range value='(1,1)'/><FinishRewardId value='FinishR'/>
-            <DamageRewards><item><key value='0'/><value value='FinishR'/></item></DamageRewards>
-            <GuildRankRewards><item><key value='1'/><value value='FinishR'/></item></GuildRankRewards>
-            <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='FinishR'/></item></PlayerRankRewards>
-            <PlayerRankPercentRewards>
-              %s
-            </PlayerRankPercentRewards>
-          </item></RewardPerLevel>
-          <RewardItems>
-            <item><key value='FinishR'/><value><key value='Item_Finish'/><value value='1'/></value></item>
-            <item><key value='Pct10'/><value><key value='Item_Pct10'/><value value='5'/></value></item>
-            <item><key value='Pct50'/><value><key value='Item_Pct50'/><value value='3'/></value></item>
-            <item><key value='Pct100'/><value><key value='Item_Pct100'/><value value='1'/></value></item>
-          </RewardItems>
-        </WorldBossInfo></allm>
-        """.formatted(percentBandsXml);
-    return WorldBossXml.read(xml.getBytes(StandardCharsets.UTF_8));
-  }
-
-  private static boolean hasItem(List<WorldBossCatalog.Item> items, String itemId) {
-    return items.stream().anyMatch(item -> itemId.equals(item.id()));
-  }
-
-  private static void seedRewardInventoryCatalog(Database db) throws Exception {
-    try (Connection conn = db.open(); var st = conn.createStatement()) {
-      st.execute("CREATE TABLE IF NOT EXISTS game_character("
-          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1,"
-          + " name TEXT NOT NULL DEFAULT 'Hero', level INTEGER NOT NULL DEFAULT 60)");
-      st.execute("INSERT OR IGNORE INTO game_character(id,account_id,name,level) VALUES"
-          + "(101,1,'Solo',60),(201,2,'P1',60),(202,3,'P2',60),(203,4,'P3',60),(204,5,'P4',60),(205,6,'P5',60),"
-          + "(301,7,'B1',60),(302,8,'B2',60)");
-      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
-          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
-          + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0,"
-          + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
-          + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
-          + " grade TEXT DEFAULT 'LOW', durability REAL NOT NULL DEFAULT 100,"
-          + " stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0,"
-          + " tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT, expire_time TEXT)");
-      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
-          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
-      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
-          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
-      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
-      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
-      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
-      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT,"
-          + " InventoryTab TEXT, MaxStackCount INTEGER, MaxPossessionLimit INTEGER,"
-          + " Grade TEXT, EquipInfo_MaxDurability REAL)");
-      st.execute("INSERT INTO ItemInfo VALUES"
-          + "(1,'Item_Finish','CONSUME_TAB',99,0,'HIGH',100.0),"
-          + "(2,'Item_Pct10','CONSUME_TAB',99,0,'HIGH',100.0),"
-          + "(3,'Item_Pct50','CONSUME_TAB',99,0,'HIGH',100.0),"
-          + "(4,'Item_Pct100','CONSUME_TAB',99,0,'HIGH',100.0)");
-    }
-  }
-
-  private static Database openTempDb(Path tmpDir) throws Exception {
-    return new Database(
-        tmpDir.resolve("wb.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0));
   }
 
   @FunctionalInterface
@@ -548,9 +446,4 @@ public final class WorldBossLifecycleRegression {
     }
   }
 
-  private static void deleteTree(Path root) throws Exception {
-    try (var stream = Files.walk(root)) {
-      stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
-    }
-  }
 }

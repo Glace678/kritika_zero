@@ -17,8 +17,8 @@ import java.util.Map;
 import java.util.Optional;
 import org.jfzr.data.dao.RewardInventory;
 
-final class WorldBossRewards {
-  private static final int DEFAULT_FINISH_POINTS = 500;
+public final class WorldBossRewards {
+  public static final int FINISH_POINTS = 500;
   private static final int DEFAULT_BASE_POINTS = 100;
 
   private WorldBossRewards() {}
@@ -65,7 +65,7 @@ final class WorldBossRewards {
       throws SQLException, RewardInventory.Full {
     long instanceId = inst.instanceId();
     boolean isFinisher = inst.finishCharacterId() == characterId;
-    int finishBonus = isFinisher ? DEFAULT_FINISH_POINTS : 0;
+    int finishBonus = isFinisher ? FINISH_POINTS : 0;
     int totalPoints = computePoints(rank, isFinisher);
     long dealt = WorldBossService.playerDamage(conn, instanceId, characterId);
     long totalContributors = contributorCount(conn, instanceId);
@@ -83,17 +83,17 @@ final class WorldBossRewards {
       }
       throw new SQLException("World boss reward receipt was not written");
     }
-    grantInventoryItems(conn, characterId, items);
+    grantInventoryItems(conn, characterId, items, "World boss");
     return new WorldBossService.RewardClaimResult(
         true, false, "claimed", rank, finishBonus, totalPoints, items);
   }
 
-  static int computePoints(int rank, boolean isFinisher) {
+  public static int computePoints(int rank, boolean isFinisher) {
     if (rank <= 0) {
       return 0;
     }
     long rankBonus = Math.max(50L, 400L - (rank - 1L) * 50L);
-    int finishBonus = isFinisher ? DEFAULT_FINISH_POINTS : 0;
+    int finishBonus = isFinisher ? FINISH_POINTS : 0;
     return (int) (DEFAULT_BASE_POINTS + rankBonus + finishBonus);
   }
 
@@ -220,7 +220,7 @@ final class WorldBossRewards {
     return new WorldBossService.RewardClaimResult(false, already, reason, 0, 0, 0, List.of());
   }
 
-  private static List<WorldBossCatalog.Item> resolveItems(
+  public static List<WorldBossCatalog.Item> resolveItems(
       WorldBossCatalog catalog,
       int bossLevel,
       int rank,
@@ -251,6 +251,13 @@ final class WorldBossRewards {
     if (isFinisher && tier.finish() != null) {
       addRewardItem(out, catalog, tier.finish());
     }
+    addRankingItems(out, catalog, tier, rank, guildRank);
+    addDamageTierItem(out, catalog, tier, playerDamage, maxHp);
+    addPercentileItems(out, catalog, tier, rank, totalContributors);
+  }
+
+  public static void addRankingItems(List<WorldBossCatalog.Item> out, WorldBossCatalog catalog,
+      WorldBossCatalog.Rewards tier, int rank, int guildRank) {
     for (WorldBossCatalog.RankBand band : tier.rank()) {
       if (rank >= band.range().first() && rank <= band.range().last()) {
         addRewardItem(out, catalog, band.reward());
@@ -262,7 +269,10 @@ final class WorldBossRewards {
         addRewardItem(out, catalog, guildReward);
       }
     }
-    addDamageTierItem(out, catalog, tier, playerDamage, maxHp);
+  }
+
+  public static void addPercentileItems(List<WorldBossCatalog.Item> out, WorldBossCatalog catalog,
+      WorldBossCatalog.Rewards tier, int rank, long totalContributors) {
     if (rank >= 1 && totalContributors > 0L) {
       int percentile = (int) Math.min(100L, ((rank - 1L) * 100L) / totalContributors + 1L);
       for (WorldBossCatalog.RankBand band : tier.percentile()) {
@@ -273,7 +283,7 @@ final class WorldBossRewards {
     }
   }
 
-  private static void addDamageTierItem(
+  public static void addDamageTierItem(
       List<WorldBossCatalog.Item> out,
       WorldBossCatalog catalog,
       WorldBossCatalog.Rewards tier,
@@ -299,16 +309,17 @@ final class WorldBossRewards {
     }
   }
 
-  private static void addRewardItem(
+  public static void addRewardItem(
       List<WorldBossCatalog.Item> out, WorldBossCatalog catalog, String rewardId) {
+    if (rewardId == null) return;
     WorldBossCatalog.Item item = catalog.items().get(rewardId);
     if (item != null) {
       out.add(item);
     }
   }
 
-  private static void grantInventoryItems(
-      Connection conn, long characterId, List<WorldBossCatalog.Item> items)
+  public static void grantInventoryItems(
+      Connection conn, long characterId, List<WorldBossCatalog.Item> items, String failureContext)
       throws SQLException, RewardInventory.Full {
     for (WorldBossCatalog.Item item : items) {
       if (item.id() == null || item.id().isBlank() || item.quantity() <= 0) {
@@ -319,12 +330,12 @@ final class WorldBossRewards {
       } catch (RewardInventory.Full | SQLException | RuntimeException failure) {
         throw failure;
       } catch (Exception failure) {
-        throw new SQLException("World boss reward inventory grant failed", failure);
+        throw new SQLException(failureContext + " reward inventory grant failed", failure);
       }
     }
   }
 
-  private static String encodeItems(List<WorldBossCatalog.Item> items) {
+  public static String encodeItems(List<WorldBossCatalog.Item> items) {
     StringBuilder sb = new StringBuilder();
     for (int i = 0; i < items.size(); i++) {
       if (i > 0) {

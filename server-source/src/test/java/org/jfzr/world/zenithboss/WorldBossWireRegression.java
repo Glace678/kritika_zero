@@ -131,4 +131,20 @@ public final class WorldBossWireRegression {
       need(failure.getMessage() != null, "Unchecked failure");
     }
   }
+
+  record RewardView(
+      int result, long bossHp, int bossLevel, int points, int receivable, int claimed) {}
+
+  static RewardView decodeReward(Packet packet) {
+    need(packet.opcode() == 0x9ED3 && packet.body().length == 18,
+        "unexpected reward packet opcode/length");
+    ByteBuffer buf = ByteBuffer.wrap(packet.body()).order(ByteOrder.LITTLE_ENDIAN);
+    return new RewardView(
+        buf.getInt(),
+        Integer.toUnsignedLong(buf.getInt()),
+        buf.getInt(),
+        buf.getInt(),
+        Byte.toUnsignedInt(buf.get()),
+        Byte.toUnsignedInt(buf.get()));
+  }
 }

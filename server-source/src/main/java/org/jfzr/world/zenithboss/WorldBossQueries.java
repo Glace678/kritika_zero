@@ -121,7 +121,7 @@ public final class WorldBossQueries {
       Optional<WorldBossService.BossInstance> opt =
           WorldBossService.latestUnclaimedRewardInstance(conn, characterId, now);
       if (opt.isEmpty()) {
-        opt = WorldBossService.latestInstance(conn, now);
+        opt = WorldBossWindows.nextRewardPreview(conn, now);
       }
       if (opt.isEmpty()) {
         return Phase8EconomyCodec.worldBossRewardEmpty();

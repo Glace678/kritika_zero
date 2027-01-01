@@ -79,3 +79,6 @@ EquipmentMigration 在槽位字段齐全时安装四列索引；旧存档的 tab
 
 ### 消耗品来源与旧存档回归入口
 当前保留原有生产解析器，不以孤立组件耗时替代同机整机数据。已有定义也不等于来源可不做完整校验。 有管理员覆盖且后半段损坏的 UTF-8 BOM / UTF-16LE XML 不能写下迁移完成标记。python server-source/test.py --suite legacy-saves --resource-root [资源根] 在隔离 SQLite 中跑装备耐久、十代存档、背包两次启动；默认 recovery 及其网络选项不变。
+
+### 世界首领：展示窗口、奖励归属与血量单位
+WorldBossWindows 管活动期，WorldBossStandings 管榜单，WorldBossDamageStore 管伤害与结算。没有待领奖励的访客看当前或下一期，不会把上一期已击倒的首领当成预告；有资格且仍可领取的上期奖励先行。下一期已开启时，旧奖励按原协议返回 7。所有领奖路线复用 WorldBossRewards 的档次、物品顺序与入包规则，段位和数值不变。0x7C2B 与 0x9ED3 均以万分比表示血量；满血是 10000，不发原始生命值。

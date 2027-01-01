@@ -6,13 +6,13 @@
 
 package org.jfzr.world.zenithboss;
 
+import org.jfzr.testing.SqliteFixture;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
-import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.ConsumableUseDao;
 import org.jfzr.util.SlotKey;
@@ -33,7 +33,7 @@ public final class WorldBossRewardInventoryRegression {
   private static void verifyMissingTableDoesNotSwallowReward() throws Exception {
     WorldBossCatalog catalog = singleItemCatalog("Item_WB_Potion", 2);
     Path tmpDir = Files.createTempDirectory("wb-missing-table-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
       long instanceId = spawnAndKill(db, 101L, t0);
 
@@ -63,14 +63,14 @@ public final class WorldBossRewardInventoryRegression {
       check(inventoryRowCount(db, 101L, "Item_WB_Potion") == 1, "reward item persisted after retry");
       System.out.println("Case 1 (missing table rollback & retry): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyRealItemRowIdAndConsumableUseDao() throws Exception {
     WorldBossCatalog catalog = twoItemCatalog("Item_WB_Potion", 3, "Item_WB_Material", 5);
     Path tmpDir = Files.createTempDirectory("wb-consumable-join-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
       long instanceId = spawnAndKill(db, 101L, t0);
       seedAuthoritativeInventorySchema(db, 101L, 32);
@@ -124,14 +124,14 @@ public final class WorldBossRewardInventoryRegression {
               + useOutcome.code());
       System.out.println("Case 2 (real item_row_id, tab mapping & ConsumableUseDao): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyLowSlotReuseAndNoCrossTabCollision() throws Exception {
     WorldBossCatalog catalog = singleItemCatalog("Item_WB_Potion", 1);
     Path tmpDir = Files.createTempDirectory("wb-slot-reuse-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
       long instanceId = spawnAndKill(db, 101L, t0);
       seedAuthoritativeInventorySchema(db, 101L, 64);
@@ -162,14 +162,14 @@ public final class WorldBossRewardInventoryRegression {
       }
       System.out.println("Case 3 (low slot reuse & no cross-tab collision): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyInventoryFullRollbackAndRetry() throws Exception {
     WorldBossCatalog catalog = twoItemCatalog("Item_WB_A", 1, "Item_WB_B", 1);
     Path tmpDir = Files.createTempDirectory("wb-full-rollback-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
       long instanceId = spawnAndKill(db, 101L, t0);
       seedAuthoritativeInventorySchema(db, 101L, 4);
@@ -216,14 +216,14 @@ public final class WorldBossRewardInventoryRegression {
           "both reward items persisted on retry");
       System.out.println("Case 4 (inventory full atomic rollback & retry): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyGlobalSerialAllocatorMonotonic() throws Exception {
     WorldBossCatalog catalog = singleItemCatalog("Item_WB_Potion", 1);
     Path tmpDir = Files.createTempDirectory("wb-serial-monotonic-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
       long instanceId = spawnAndKill(db, 101L, t0);
       seedAuthoritativeInventorySchema(db, 101L, 32);
@@ -254,14 +254,14 @@ public final class WorldBossRewardInventoryRegression {
       }
       System.out.println("Case 5 (global serial allocator monotonic): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
   private static void verifyStackMergeRespectsGradeEnhanceAndStatusIsolation() throws Exception {
     WorldBossCatalog catalog = singleItemCatalog("Item_WB_Potion", 3);
     Path tmpDir = Files.createTempDirectory("wb-stack-isolation-");
-    try (Database db = openDb(tmpDir)) {
+    try (Database db = SqliteFixture.openStandardGameDb(tmpDir.resolve("wb.db"))) {
       Instant t0 = Instant.parse("2026-12-21T12:00:00Z");
       long instanceId = spawnAndKill(db, 101L, t0);
       seedAuthoritativeInventorySchema(db, 101L, 32);
@@ -294,7 +294,7 @@ public final class WorldBossRewardInventoryRegression {
       }
       System.out.println("Case 6 (grade/enhance/status isolation & legacy NULL grade merge): PASS");
     } finally {
-      deleteTree(tmpDir);
+      SqliteFixture.deleteOwnedTree(tmpDir);
     }
   }
 
@@ -305,11 +305,6 @@ public final class WorldBossRewardInventoryRegression {
       check(rs.next(), "missing row at slot " + slotIndex);
       return rs.getInt(1);
     }
-  }
-
-  private static Database openDb(Path tmpDir) {
-    return new Database(tmpDir.resolve("wb.db").toString(),
-        new SoloBalance(true, 0, 0, 0, 1, 150, 0));
   }
 
   private static long spawnAndKill(Database db, long characterId, Instant t0) throws SQLException {
@@ -365,26 +360,13 @@ public final class WorldBossRewardInventoryRegression {
   }
 
   private static int claimCount(Database db, long instanceId) throws SQLException {
-    try (Connection conn = db.open();
-        var ps = conn.prepareStatement("SELECT count(*) FROM wb_reward_claims WHERE instance_id=?")) {
-      ps.setLong(1, instanceId);
-      try (var rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
-    }
+    return SqliteFixture.intOrZero(db, "SELECT count(*) FROM wb_reward_claims WHERE instance_id=?", instanceId);
   }
 
   private static int inventoryRowCount(Database db, long characterId, String itemId)
       throws SQLException {
-    try (Connection conn = db.open();
-        var ps = conn.prepareStatement(
-            "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?")) {
-      ps.setLong(1, characterId);
-      ps.setString(2, itemId);
-      try (var rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : 0;
-      }
-    }
+    return SqliteFixture.intOrZero(db, "SELECT count(*) FROM character_inventory WHERE character_id=? AND item_id=?",
+        characterId, itemId);
   }
 
   private static WorldBossCatalog singleItemCatalog(String itemId, int qty) {
@@ -463,9 +445,4 @@ public final class WorldBossRewardInventoryRegression {
     }
   }
 
-  private static void deleteTree(Path root) throws Exception {
-    try (var stream = Files.walk(root)) {
-      stream.sorted((a, b) -> b.compareTo(a)).forEach(p -> p.toFile().delete());
-    }
-  }
 }

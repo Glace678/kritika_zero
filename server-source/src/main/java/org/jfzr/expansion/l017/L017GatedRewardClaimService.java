@@ -11,19 +11,16 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.world.zenithboss.WorldBossCatalog;
+import org.jfzr.world.zenithboss.WorldBossRewards;
 import org.jfzr.world.zenithboss.WorldBossService;
 
 public final class L017GatedRewardClaimService {
-  private static final int DEFAULT_FINISH_POINTS = 500;
-  private static final int DEFAULT_BASE_POINTS = 100;
 
   private L017GatedRewardClaimService() {}
 
@@ -119,7 +116,7 @@ public final class L017GatedRewardClaimService {
     var contributor = contributorOpt.get();
     int rank = contributor.rank();
     boolean isFinisher = contributor.isFinisher();
-    int finishBonus = isFinisher ? DEFAULT_FINISH_POINTS : 0;
+    int finishBonus = isFinisher ? WorldBossRewards.FINISH_POINTS : 0;
     int totalPoints = computePoints(rank, isFinisher);
     int guildRank = snapshot.effectiveGuildRankOf(contributor.guildId());
     List<WorldBossCatalog.Item> items = resolveItems(
@@ -131,18 +128,13 @@ public final class L017GatedRewardClaimService {
       }
       throw new SQLException("World boss reward receipt was not written");
     }
-    grantInventoryItems(conn, characterId, items);
+    WorldBossRewards.grantInventoryItems(conn, characterId, items, "World boss");
     return new WorldBossService.RewardClaimResult(
         true, false, "claimed", rank, finishBonus, totalPoints, items);
   }
 
   public static int computePoints(int rank, boolean isFinisher) {
-    if (rank <= 0) {
-      return 0;
-    }
-    long rankBonus = Math.max(50L, 400L - (rank - 1L) * 50L);
-    int finishBonus = isFinisher ? DEFAULT_FINISH_POINTS : 0;
-    return (int) (DEFAULT_BASE_POINTS + rankBonus + finishBonus);
+    return WorldBossRewards.computePoints(rank, isFinisher);
   }
 
   public static List<WorldBossCatalog.Item> resolveItems(
@@ -154,91 +146,9 @@ public final class L017GatedRewardClaimService {
       long playerDamage,
       long maxHp,
       long effectiveContributors) {
-    List<WorldBossCatalog.Item> out = new ArrayList<>();
-    WorldBossCatalog.Rewards tier = catalog == null ? null : catalog.tiers().get(bossLevel);
-    if (tier != null) {
-      addTierItems(out, catalog, tier, rank, guildRank, isFinisher, playerDamage, maxHp, effectiveContributors);
-    }
-    return List.copyOf(out);
-  }
-
-  private static void addTierItems(
-      List<WorldBossCatalog.Item> out,
-      WorldBossCatalog catalog,
-      WorldBossCatalog.Rewards tier,
-      int rank,
-      int guildRank,
-      boolean isFinisher,
-      long playerDamage,
-      long maxHp,
-      long effectiveContributors) {
-    if (isFinisher && tier.finish() != null) {
-      addRewardItem(out, catalog, tier.finish());
-    }
-    for (WorldBossCatalog.RankBand band : tier.rank()) {
-      if (rank >= band.range().first() && rank <= band.range().last()) {
-        addRewardItem(out, catalog, band.reward());
-      }
-    }
-    if (guildRank >= 1) {
-      String guildReward = tier.guild().get(guildRank);
-      if (guildReward != null) {
-        addRewardItem(out, catalog, guildReward);
-      }
-    }
-    addDamageTierItem(out, catalog, tier, playerDamage, maxHp);
-    addPercentileTierItems(out, catalog, tier, rank, effectiveContributors);
-  }
-
-  private static void addDamageTierItem(
-      List<WorldBossCatalog.Item> out,
-      WorldBossCatalog catalog,
-      WorldBossCatalog.Rewards tier,
-      long playerDamage,
-      long maxHp) {
-    if (maxHp <= 0L || tier.damage().isEmpty()) {
-      return;
-    }
-    int damagePercent = playerDamage >= maxHp
-        ? 100
-        : (int) Math.min(100L, (long) (((double) playerDamage * 100.0) / maxHp));
-    String matched = null;
-    int bestThreshold = -1;
-    for (Map.Entry<Integer, String> entry : tier.damage().entrySet()) {
-      int threshold = entry.getKey();
-      if (damagePercent >= threshold && threshold > bestThreshold) {
-        bestThreshold = threshold;
-        matched = entry.getValue();
-      }
-    }
-    if (matched != null) {
-      addRewardItem(out, catalog, matched);
-    }
-  }
-
-  private static void addPercentileTierItems(
-      List<WorldBossCatalog.Item> out,
-      WorldBossCatalog catalog,
-      WorldBossCatalog.Rewards tier,
-      int rank,
-      long effectiveContributors) {
-    int percentile = L017EffectiveContributionFilter.computePercentile(rank, effectiveContributors);
-    if (percentile <= 0) {
-      return;
-    }
-    for (WorldBossCatalog.RankBand band : tier.percentile()) {
-      if (percentile >= band.range().first() && percentile <= band.range().last()) {
-        addRewardItem(out, catalog, band.reward());
-      }
-    }
-  }
-
-  private static void addRewardItem(
-      List<WorldBossCatalog.Item> out, WorldBossCatalog catalog, String rewardId) {
-    WorldBossCatalog.Item item = catalog.items().get(rewardId);
-    if (item != null) {
-      out.add(item);
-    }
+    // Eligibility has already supplied the filtered denominator. The catalogue bands stay identical.
+    return WorldBossRewards.resolveItems(catalog, bossLevel, rank, guildRank, isFinisher,
+        playerDamage, maxHp, effectiveContributors);
   }
 
   private static void expireInstanceTx(Connection conn, long instanceId, long epochSec)
@@ -301,38 +211,10 @@ public final class L017GatedRewardClaimService {
       ps.setInt(3, rank);
       ps.setInt(4, finishBonus);
       ps.setInt(5, totalPoints);
-      ps.setString(6, encodeItems(items));
+      ps.setString(6, WorldBossRewards.encodeItems(items));
       ps.setLong(7, now.getEpochSecond());
       return ps.executeUpdate() > 0;
     }
-  }
-
-  private static void grantInventoryItems(
-      Connection conn, long characterId, List<WorldBossCatalog.Item> items)
-      throws SQLException, RewardInventory.Full {
-    for (WorldBossCatalog.Item item : items) {
-      if (item.id() == null || item.id().isBlank() || item.quantity() <= 0) {
-        continue;
-      }
-      try {
-        RewardInventory.give(conn, characterId, item.id(), item.quantity());
-      } catch (RewardInventory.Full | SQLException | RuntimeException failure) {
-        throw failure;
-      } catch (Exception failure) {
-        throw new SQLException("World boss reward inventory grant failed", failure);
-      }
-    }
-  }
-
-  private static String encodeItems(List<WorldBossCatalog.Item> items) {
-    StringBuilder sb = new StringBuilder();
-    for (int i = 0; i < items.size(); i++) {
-      if (i > 0) {
-        sb.append(',');
-      }
-      sb.append(items.get(i).id()).append(':').append(items.get(i).quantity());
-    }
-    return sb.toString();
   }
 
   private static WorldBossService.RewardClaimResult empty(String reason, boolean already) {

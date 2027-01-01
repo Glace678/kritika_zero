@@ -4,6 +4,11 @@
 // 【复核】如需覆盖多条语句的同一事务，应直接使用该用例的事务，而非本方法。
 package org.jfzr.testing;
 
+import org.jfzr.balance.SoloBalance;
+import java.util.Comparator;
+import java.nio.file.Path;
+import java.nio.file.Files;
+import java.io.IOException;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import org.jfzr.data.Database;
@@ -51,6 +56,23 @@ public final class SqliteFixture {
       }
       try (var row = statement.executeQuery()) {
         return row.next() ? column.read(row) : noRow;
+      }
+    }
+  }
+
+  public static int intOrZero(Database database, String sql, Object... args) throws SQLException {
+    return first(database, sql, args, 0, row -> row.getInt(1));
+  }
+
+  public static Database openStandardGameDb(Path file) {
+    return new Database(file.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0));
+  }
+
+  /** Only pass the temporary directory created by this fixture, after its SQLite connection closes. */
+  public static void deleteOwnedTree(Path root) throws IOException {
+    try (var stream = Files.walk(root)) {
+      for (Path file : stream.sorted(Comparator.reverseOrder()).toList()) {
+        Files.delete(file);
       }
     }
   }

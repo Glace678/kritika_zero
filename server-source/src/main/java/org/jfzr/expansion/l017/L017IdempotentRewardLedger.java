@@ -14,7 +14,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import org.jfzr.data.Database;
@@ -23,6 +22,7 @@ import org.jfzr.expansion.l017.L017AtomicFinisherArbiter.FinisherClaim;
 import org.jfzr.expansion.l017.L017RankSnapshotStore.SnapshotEntry;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.world.zenithboss.WorldBossCatalog;
+import org.jfzr.world.zenithboss.WorldBossRewards;
 import org.jfzr.world.zenithboss.WorldBossService;
 
 public final class L017IdempotentRewardLedger {
@@ -53,8 +53,6 @@ public final class L017IdempotentRewardLedger {
       List<WorldBossCatalog.Item> items,
       String rejectReason) {}
 
-  private static final int DEFAULT_BASE_POINTS = 100;
-  private static final int DEFAULT_FINISH_POINTS = 500;
 
   private L017IdempotentRewardLedger() {}
 
@@ -184,7 +182,7 @@ public final class L017IdempotentRewardLedger {
     if (!insertLedgerReceipt(conn, instanceId, characterId, channel, grant, now)) {
       return rejected(channel, "already_claimed", true);
     }
-    grantInventoryItems(conn, characterId, grant.items());
+    WorldBossRewards.grantInventoryItems(conn, characterId, grant.items(), "L017");
     return new ClaimResult(
         true, false, channel, "claimed",
         grant.rank(), grant.guildRank(), grant.rewardPoints(), grant.items());
@@ -218,7 +216,7 @@ public final class L017IdempotentRewardLedger {
     int guildRank = resolveFrozenGuildRank(conn, inst.instanceId(), snap.guildId());
     List<WorldBossCatalog.Item> items =
         resolveRankSettlementItems(catalog, tier, snap.rank(), guildRank, snap.totalParticipants());
-    int points = computeRankPoints(snap.rank());
+    int points = WorldBossRewards.computePoints(snap.rank(), false);
     return new ResolvedGrant(snap.rank(), guildRank, points, items, null);
   }
 
@@ -234,8 +232,8 @@ public final class L017IdempotentRewardLedger {
       return new ResolvedGrant(0, 0, 0, List.of(), "not_finisher");
     }
     List<WorldBossCatalog.Item> items = new ArrayList<>();
-    addRewardItem(items, catalog, tier.finish());
-    return new ResolvedGrant(0, 0, DEFAULT_FINISH_POINTS, List.copyOf(items), null);
+    WorldBossRewards.addRewardItem(items, catalog, tier.finish());
+    return new ResolvedGrant(0, 0, WorldBossRewards.FINISH_POINTS, List.copyOf(items), null);
   }
 
   private static int resolveFrozenGuildRank(
@@ -253,23 +251,8 @@ public final class L017IdempotentRewardLedger {
       WorldBossCatalog.Rewards tier,
       long playerDamage,
       long maxHp) {
-    if (maxHp <= 0L || tier.damage().isEmpty()) {
-      return List.of();
-    }
-    int damagePercent = playerDamage >= maxHp
-        ? 100
-        : (int) Math.min(100L, (long) (((double) playerDamage * 100.0) / maxHp));
-    String matched = null;
-    int bestThreshold = -1;
-    for (Map.Entry<Integer, String> entry : tier.damage().entrySet()) {
-      int threshold = entry.getKey();
-      if (damagePercent >= threshold && threshold > bestThreshold) {
-        bestThreshold = threshold;
-        matched = entry.getValue();
-      }
-    }
     List<WorldBossCatalog.Item> out = new ArrayList<>();
-    addRewardItem(out, catalog, matched);
+    WorldBossRewards.addDamageTierItem(out, catalog, tier, playerDamage, maxHp);
     return List.copyOf(out);
   }
 
@@ -280,42 +263,9 @@ public final class L017IdempotentRewardLedger {
       int guildRank,
       int totalParticipants) {
     List<WorldBossCatalog.Item> out = new ArrayList<>();
-    for (WorldBossCatalog.RankBand band : tier.rank()) {
-      if (rank >= band.range().first() && rank <= band.range().last()) {
-        addRewardItem(out, catalog, band.reward());
-      }
-    }
-    if (guildRank >= 1) {
-      addRewardItem(out, catalog, tier.guild().get(guildRank));
-    }
-    if (rank >= 1 && totalParticipants > 0) {
-      int percentile = (int) Math.min(100L, ((rank - 1L) * 100L) / totalParticipants + 1L);
-      for (WorldBossCatalog.RankBand band : tier.percentile()) {
-        if (percentile >= band.range().first() && percentile <= band.range().last()) {
-          addRewardItem(out, catalog, band.reward());
-        }
-      }
-    }
+    WorldBossRewards.addRankingItems(out, catalog, tier, rank, guildRank);
+    WorldBossRewards.addPercentileItems(out, catalog, tier, rank, totalParticipants);
     return List.copyOf(out);
-  }
-
-  private static void addRewardItem(
-      List<WorldBossCatalog.Item> out, WorldBossCatalog catalog, String rewardId) {
-    if (rewardId == null) {
-      return;
-    }
-    WorldBossCatalog.Item item = catalog.items().get(rewardId);
-    if (item != null) {
-      out.add(item);
-    }
-  }
-
-  private static int computeRankPoints(int rank) {
-    if (rank <= 0) {
-      return 0;
-    }
-    long rankBonus = Math.max(50L, 400L - (rank - 1L) * 50L);
-    return (int) (DEFAULT_BASE_POINTS + rankBonus);
   }
 
   private static boolean insertLedgerReceipt(
@@ -337,38 +287,10 @@ public final class L017IdempotentRewardLedger {
       ps.setInt(4, grant.rank());
       ps.setInt(5, grant.guildRank());
       ps.setInt(6, grant.rewardPoints());
-      ps.setString(7, encodeItems(grant.items()));
+      ps.setString(7, WorldBossRewards.encodeItems(grant.items()));
       ps.setLong(8, now.getEpochSecond());
       return ps.executeUpdate() == 1;
     }
-  }
-
-  private static void grantInventoryItems(
-      Connection conn, long characterId, List<WorldBossCatalog.Item> items)
-      throws SQLException, RewardInventory.Full {
-    for (WorldBossCatalog.Item item : items) {
-      if (item.id() == null || item.id().isBlank() || item.quantity() <= 0) {
-        continue;
-      }
-      try {
-        RewardInventory.give(conn, characterId, item.id(), item.quantity());
-      } catch (RewardInventory.Full | SQLException | RuntimeException failure) {
-        throw failure;
-      } catch (Exception failure) {
-        throw new SQLException("L017 reward inventory grant failed", failure);
-      }
-    }
-  }
-
-  private static String encodeItems(List<WorldBossCatalog.Item> items) {
-    StringBuilder sb = new StringBuilder();
-    for (int i = 0; i < items.size(); i++) {
-      if (i > 0) {
-        sb.append(',');
-      }
-      sb.append(items.get(i).id()).append(':').append(items.get(i).quantity());
-    }
-    return sb.toString();
   }
 
   private static ClaimResult rejected(
