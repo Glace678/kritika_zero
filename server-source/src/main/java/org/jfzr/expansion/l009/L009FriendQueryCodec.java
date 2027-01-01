@@ -20,7 +20,6 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
-import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.social.community.FriendQueries.BlockingRecord;
 import org.jfzr.social.community.FriendQueries.FriendApplyRecord;
 import org.jfzr.social.community.FriendQueries.FriendRecord;
@@ -37,6 +36,15 @@ public final class L009FriendQueryCodec {
   public static final int TYPE_FRIEND_APPLY_INFO = 17668;
   public static final int TYPE_BLOCKING_INFO = 25601;
   public static final int TYPE_RANK_INFO = 30264;
+
+  public static final int ARRAY_ITEM_HEADER_BYTES = 4;
+  public static final int FRIEND_INFOS_OUTER_BYTES = 44;
+  public static final int FRIEND_APPLY_INFOS_OUTER_BYTES = 20;
+  public static final int BLOCKING_LIST_OUTER_BYTES = 12;
+
+  private static final int FRIEND_INFO_FIXED_BYTES = 75;
+  private static final int FRIEND_APPLY_FIXED_BYTES = 41;
+  private static final int BLOCKING_INFO_FIXED_BYTES = 20;
 
   public static final int TAG_FRIENDS = OpcodeHash.hash16("Friends");
   public static final int TAG_MY_RANK_INFO = OpcodeHash.hash16("MyRankInfo");
@@ -114,12 +122,18 @@ public final class L009FriendQueryCodec {
       FriendRecord friend, Optional<OnlineCharacterPresence> live) {
     PacketWriter writer = new PacketWriter();
     writer.u64(friend.characterId());
-    writer.bytes(RoleListBuilder.wstr(safe(friend.characterName())));
-    writer.bytes(RoleListBuilder.wstr(live.map(OnlineCharacterPresence::channelId).orElse("")));
-    writer.bytes(RoleListBuilder.wstr(live.map(OnlineCharacterPresence::channelName).orElse("")));
-    writer.bytes(RoleListBuilder.wstr(live.map(OnlineCharacterPresence::currentStageId).orElse("")));
-    writer.bytes(RoleListBuilder.wstr(safe(friend.className())));
-    writer.bytes(RoleListBuilder.wstr(safe(friend.memo())));
+    writer.bytes(L009FriendQuotaAndFrameGuard.encodeSafeWstr(safe(friend.characterName())));
+    writer.bytes(
+        L009FriendQuotaAndFrameGuard.encodeSafeWstr(
+            live.map(OnlineCharacterPresence::channelId).orElse("")));
+    writer.bytes(
+        L009FriendQuotaAndFrameGuard.encodeSafeWstr(
+            live.map(OnlineCharacterPresence::channelName).orElse("")));
+    writer.bytes(
+        L009FriendQuotaAndFrameGuard.encodeSafeWstr(
+            live.map(OnlineCharacterPresence::currentStageId).orElse("")));
+    writer.bytes(L009FriendQuotaAndFrameGuard.encodeSafeWstr(safe(friend.className())));
+    writer.bytes(L009FriendQuotaAndFrameGuard.encodeSafeWstr(safe(friend.memo())));
     writer.u32(friend.level());
     writer.u8(live.isPresent() ? 1 : 0);
     writer.u8(live.map(OnlineCharacterPresence::inParty).orElse(false) ? 1 : 0);
@@ -140,8 +154,8 @@ public final class L009FriendQueryCodec {
     writer.u64(item.oidApply());
     writer.u64(item.accountId());
     writer.u64(item.characterId());
-    writer.bytes(RoleListBuilder.wstr(safe(item.characterName())));
-    writer.bytes(RoleListBuilder.wstr(safe(item.className())));
+    writer.bytes(L009FriendQuotaAndFrameGuard.encodeSafeWstr(safe(item.characterName())));
+    writer.bytes(L009FriendQuotaAndFrameGuard.encodeSafeWstr(safe(item.className())));
     writer.u32(item.level());
     writer.u8(0);
     writeDateTime(writer, TAG_DELETED_DATETIME, 0L);
@@ -152,11 +166,64 @@ public final class L009FriendQueryCodec {
     PacketWriter writer = new PacketWriter();
     writer.u64(item.oidBlock());
     writer.u64(item.characterId());
-    writer.bytes(RoleListBuilder.wstr(safe(item.characterName())));
-    writer.bytes(RoleListBuilder.wstr(safe(item.className())));
+    writer.bytes(L009FriendQuotaAndFrameGuard.encodeSafeWstr(safe(item.characterName())));
+    writer.bytes(L009FriendQuotaAndFrameGuard.encodeSafeWstr(safe(item.className())));
     writer.u32(item.level());
-    writer.bytes(RoleListBuilder.wstr(safe(item.memo())));
+    writer.bytes(L009FriendQuotaAndFrameGuard.encodeSafeWstr(safe(item.memo())));
     return writer.toByteArray();
+  }
+
+  public static int estimateFriendInfoItemBytes(
+      FriendRecord friend, Optional<OnlineCharacterPresence> live) {
+    return FRIEND_INFO_FIXED_BYTES
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(safe(friend.characterName()))
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(
+            live.map(OnlineCharacterPresence::channelId).orElse(""))
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(
+            live.map(OnlineCharacterPresence::channelName).orElse(""))
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(
+            live.map(OnlineCharacterPresence::currentStageId).orElse(""))
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(safe(friend.className()))
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(safe(friend.memo()));
+  }
+
+  public static int estimateFriendInfoArrayEntryBytes(
+      FriendRecord friend, Optional<OnlineCharacterPresence> live) {
+    return ARRAY_ITEM_HEADER_BYTES + estimateFriendInfoItemBytes(friend, live);
+  }
+
+  public static int estimateFriendApplyItemBytes(FriendApplyRecord item) {
+    return FRIEND_APPLY_FIXED_BYTES
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(safe(item.characterName()))
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(safe(item.className()));
+  }
+
+  public static int estimateFriendApplyArrayEntryBytes(FriendApplyRecord item) {
+    return ARRAY_ITEM_HEADER_BYTES + estimateFriendApplyItemBytes(item);
+  }
+
+  public static int estimateBlockingItemBytes(BlockingRecord item) {
+    return BLOCKING_INFO_FIXED_BYTES
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(safe(item.characterName()))
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(safe(item.className()))
+        + L009FriendQuotaAndFrameGuard.estimateWstrBytes(safe(item.memo()));
+  }
+
+  public static int estimateBlockingArrayEntryBytes(BlockingRecord item) {
+    return ARRAY_ITEM_HEADER_BYTES + estimateBlockingItemBytes(item);
+  }
+
+  public static String truncateUtf16Safely(String value, int maxCodeUnits) {
+    String text = safe(value);
+    int limit = Math.max(0, Math.min(maxCodeUnits, L009FriendQuotaAndFrameGuard.MAX_WSTR_CODE_UNITS - 1));
+    if (text.length() <= limit) {
+      return text;
+    }
+    int cut = limit;
+    if (cut > 0 && Character.isHighSurrogate(text.charAt(cut - 1))) {
+      cut--;
+    }
+    return text.substring(0, cut);
   }
 
   public static ContainerPayload toFriendContainerPayload(

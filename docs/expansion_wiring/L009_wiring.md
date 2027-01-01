@@ -452,10 +452,10 @@ if (gate.isSilentIntercept()) return new ApplyOutcome(0L, effectiveRegistId);
 ## 1. 模块范围与前置开关
 
 - 所属模块：`server-source/src/main/java/org/jfzr/expansion/l009/`
-  - `L009FriendQueryHandler`：接管 `0xA6B6` (`42678`)、`0x1803` (`6147`)、`0x2427` (`9255`) 只读查询
-  - `L009FriendQueryCodec`：原生数组 `ContainerPayload` 编码、Apple 微秒换算、`MyRankInfo` 与在线态字段补全
+  - `L009FriendQueryHandler`：接管 `0xA6B6` (`42678`)、`0x1803` (`6147`)、`0x2427` (`9255`) 只读查询；内建 `60,000B` 安全预算/`65,529B` 硬上限保护（`0x5D87` 超限时优先回填首片并在推送器就绪时补推 `0x3BF5`，`0x07F6`/`0x54EF` 依次平滑裁剪超长备注与截断尾部），编码或发包触发 `IllegalArgumentException` 时记 `WARN` 并下发 `result = 1` 空列表错误回包
+  - `L009FriendQueryCodec`：原生数组 `ContainerPayload` 编码、安全 `wstr`（u16 边界校验）、精确条目字节估算、Apple 微秒换算、`MyRankInfo` 与在线态字段补全
   - `L009SocialPushBootstrap`：装配 `P12SocialService` 推送器、在线态查询与上线通知钩子
-  - `L009BlockListPartialPusher`：`0x3BF5` (`15349` `PartialListBlockRequestInfo`) 黑名单分片推送（默认 50 条/片）
+  - `L009BlockListPartialPusher`：`0x3BF5` (`15349` `PartialListBlockRequestInfo`) 黑名单分片推送（单片上限 50 条且受 `65,529B` 动态字节预算约束，默认安全目标 `60,000B`）
 - 运行期回滚开关：`-Djfzr.l009.enabled=true`（默认开启；置为 `false` 立即一键回退，零数据库 schema 变更）
 
 ## 2. 路由挂载（`GameHandler.buildRoutes()`）
@@ -496,7 +496,7 @@ org.jfzr.expansion.l009.L009SocialPushBootstrap.install(ctx);
 // 触发 0x9E66 InitFriend、0x5538 BestFriendList、0x11B4 ChangeFriendInfo(OnLine=true)、0xFE6F UpdateBestFriendOnLine
 org.jfzr.expansion.l009.L009SocialPushBootstrap.onCharacterOnline(
     new org.jfzr.data.dao.P12WaveStateDao(ctx.database()), session);
-// 登录初始化按默认 50 条/片分片下发 0x3BF5 PartialListBlockRequestInfo
+// 登录初始化按单片上限 50 条且受 65,529B 动态字节预算约束分片下发 0x3BF5 PartialListBlockRequestInfo
 org.jfzr.expansion.l009.L009BlockListPartialPusher.pushAllForCharacter(
     new org.jfzr.data.dao.P12WaveStateDao(ctx.database()), session);
 ```
