@@ -86,7 +86,7 @@ public final class LiveGmOperator {
   // Owned SQLite setup, read models, ordinary backup and stored result data.
   static void ensureSchema(Connection connection) throws SQLException { GmDataOperations.ensureSchema(connection); }
   public List<Map<String, Object>> recentAudit() throws Exception {
-    return recentAudit(AdminAuth.Role.SUPER_ADMIN);
+    return recentAudit(AdminAuth.Role.VIEWER);
   }
   public List<Map<String, Object>> recentAudit(AdminAuth.Role role) throws Exception {
     return records.recentAudit(role == AdminAuth.Role.SUPER_ADMIN);

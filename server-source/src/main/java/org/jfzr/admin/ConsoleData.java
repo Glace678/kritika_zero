@@ -330,7 +330,7 @@ final class ConsoleData {
         return List.copyOf(history);
       }
     }
-    List<Map<String, Object>> auditRows = gm.recentAudit();
+    List<Map<String, Object>> auditRows = gm.recentAudit(role);
     if (role == AdminAuth.Role.SUPER_ADMIN) {
       return auditRows;
     }
