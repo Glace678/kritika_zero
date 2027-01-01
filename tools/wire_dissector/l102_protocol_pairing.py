@@ -394,9 +394,18 @@ class SessionFifoPairer:
         state.active_count += 1
         return rule
 
+    def _prune_by_s2c_heads(self, state: _SessionState, s2c_opcodes: tuple[int, ...]) -> None:
+        for s2c_op in s2c_opcodes:
+            queue = state.by_s2c.get(s2c_op)
+            while queue and queue[0].consumed:
+                queue.popleft()
+            if queue is not None and not queue:
+                state.by_s2c.pop(s2c_op, None)
+
     def _consume(self, state: _SessionState, req: PendingRequest) -> None:
         req.consumed = True
         state.active_count -= 1
+        self._prune_by_s2c_heads(state, req.s2c_opcodes)
 
     def _pop_matching_request(self, session_id: str, s2c_opcode: int, ts_ms: int) -> PendingRequest | None:
         state = self._sessions.get(session_id)
@@ -419,6 +428,7 @@ class SessionFifoPairer:
             queue.popleft()
             self._consume(state, head)
             return head
+        state.by_s2c.pop(s2c_opcode, None)
         return None
 
     def _expire_session_head(self, state: _SessionState, now_ms: int) -> None:
@@ -426,6 +436,7 @@ class SessionFifoPairer:
             head = state.chronological[0]
             if head.consumed:
                 state.chronological.popleft()
+                self._prune_by_s2c_heads(state, head.s2c_opcodes)
                 continue
             if now_ms - head.ts_ms <= self.timeout_ms:
                 break
@@ -439,6 +450,8 @@ class SessionFifoPairer:
             if not head.consumed:
                 self._consume(state, head)
                 self.evicted_count += 1
+            else:
+                self._prune_by_s2c_heads(state, head.s2c_opcodes)
 
     def pending_count(self, session_id: str) -> int:
         state = self._sessions.get(session_id)
