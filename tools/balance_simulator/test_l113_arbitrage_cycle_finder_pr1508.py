@@ -326,6 +326,87 @@ class TestCrossChannelAndScale(unittest.TestCase):
         expected_roi = (500.0 - (100.0 + 101.0 + 10.0)) / (100.0 + 101.0 + 10.0)
         self.assertAlmostEqual(arb_report.cycles[0].net_roi, expected_roi, places=6)
 
+    def test_2000_node_spfa_2hop_npc_spread_cycle_performance(self) -> None:
+        offers = [
+            NpcShopOffer(f"O_{i}", f"Item_{i}", buy_gold=100.0 + (i % 50), unit_sell_price=50.0)
+            for i in range(2000)
+        ]
+        offers[0] = NpcShopOffer("O_0", "Item_0", buy_gold=80.0, unit_sell_price=100.0)
+        report = audit_economy(EconomySnapshot(solo_mode=False, npc_offers=tuple(offers)))
+        self.assertGreaterEqual(report.node_count, 2000)
+        self.assertTrue(report.has_arbitrage)
+        self.assertEqual(len(report.cycles), 1)
+        cycle = report.cycles[0]
+        self.assertEqual(cycle.detector, "spfa_graph")
+        self.assertEqual(len(cycle.steps), 2)
+        self.assertAlmostEqual(cycle.net_roi, 0.25, places=6)
+        self.assertLessEqual(report.elapsed_seconds, 5.0)
+        self.assertLess(report.elapsed_seconds, 1.0)
+
+    def test_2001_node_6004_edge_spfa_4hop_cycle_performance(self) -> None:
+        offers = [
+            NpcShopOffer(f"O_{i}", f"Item_{i}", buy_gold=100.0 + (i % 50), unit_sell_price=50.0)
+            for i in range(2000)
+        ]
+        offers[10] = NpcShopOffer("O_10", "Item_10", buy_gold=100.0, unit_sell_price=50.0)
+        offers[12] = NpcShopOffer("O_12", "Item_12", buy_gold=100.0, unit_sell_price=60.0)
+        buybacks = [
+            BuyBackRule(f"BB_{i}", f"Item_{i}", count=1, unit_sell_price=50.0, buyback_total_gold=50.0)
+            for i in range(100, 1100)
+        ]
+        recipes = (
+            CraftRecipe("ARB", 9001, "Item_11", 2, {"Item_10": 1}, required_gold=0.0),
+            CraftRecipe("ARB", 9002, "Item_12", 1, {"Item_11": 1}, required_gold=0.0),
+            CraftRecipe("FAIR", 9003, "Item_21", 1, {"Item_20": 2}, required_gold=0.0),
+            CraftRecipe("FAIR", 9004, "Item_22", 1, {"Item_21": 2}, required_gold=0.0),
+        )
+        snapshot = EconomySnapshot(
+            solo_mode=False,
+            npc_offers=tuple(offers),
+            buyback_rules=tuple(buybacks),
+            craft_recipes=recipes,
+        )
+        report = audit_economy(snapshot)
+        self.assertEqual(report.node_count, 2001)
+        self.assertEqual(report.rate_edge_count, 6004)
+        self.assertTrue(report.has_arbitrage)
+        self.assertEqual(len(report.cycles), 1)
+        cycle = report.cycles[0]
+        self.assertEqual(cycle.detector, "spfa_graph")
+        self.assertEqual(len(cycle.steps), 4)
+        self.assertAlmostEqual(cycle.net_roi, 0.2, places=6)
+        self.assertLessEqual(report.elapsed_seconds, 5.0)
+        self.assertLess(report.elapsed_seconds, 1.0)
+
+    def test_spfa_multiple_independent_cycles_and_zero_weight_ignored(self) -> None:
+        offers = (
+            NpcShopOffer("O_0", "Item_0", buy_gold=80.0, unit_sell_price=100.0),
+            NpcShopOffer("O_1", "Item_1", buy_gold=100.0, unit_sell_price=50.0),
+            NpcShopOffer("O_2", "Item_2", buy_gold=100.0, unit_sell_price=50.0),
+            NpcShopOffer("O_3", "Item_3", buy_gold=100.0, unit_sell_price=65.0),
+            NpcShopOffer("O_4", "Item_4", buy_gold=100.0, unit_sell_price=50.0),
+        )
+        buybacks = (
+            BuyBackRule("BB_FAIR", "Item_4", count=1, unit_sell_price=50.0, buyback_total_gold=50.0),
+        )
+        recipes = (
+            CraftRecipe("ARB", 1, "Item_2", 2, {"Item_1": 1}, required_gold=0.0),
+            CraftRecipe("ARB", 2, "Item_3", 1, {"Item_2": 1}, required_gold=0.0),
+        )
+        report = audit_economy(
+            EconomySnapshot(
+                solo_mode=False,
+                npc_offers=offers,
+                buyback_rules=buybacks,
+                craft_recipes=recipes,
+            )
+        )
+        self.assertTrue(report.has_arbitrage)
+        spfa_cycles = [c for c in report.cycles if c.detector == "spfa_graph"]
+        self.assertEqual(len(spfa_cycles), 2)
+        rois = sorted(round(c.net_roi, 6) for c in spfa_cycles)
+        self.assertEqual(rois, [0.25, 0.3])
+
 
 if __name__ == "__main__":
     unittest.main()
