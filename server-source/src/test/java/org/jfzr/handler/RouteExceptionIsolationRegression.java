@@ -82,6 +82,8 @@ public final class RouteExceptionIsolationRegression {
       verifyConsecutiveExceptionCircuitBreaker(ctx, handler, actor);
       verifyPhase9InternalExceptionPropagatesToGameHandler(ctx, handler, actor);
       verifyLoadingGateTimeoutAndOverflowDisconnect(ctx, handler, actor);
+      verifyExpiredGateEscapeBlockedAndNoReopen(ctx, handler, actor);
+      verifyLoadingGateGenerationRollbackAndAllowedTransferRoutes(ctx, handler, actor);
 
       verifyEconomyTransientFailureReplies(ctx, handler, actor);
       verifyP12SyncFailureDoesNotFlushPartialReply(ctx, handler, actor);
@@ -898,6 +900,161 @@ public final class RouteExceptionIsolationRegression {
           "overflow must revoke and disconnect");
     } finally {
       overflowChannel.finishAndReleaseAll();
+    }
+  }
+
+  private static void forceExpireGate(org.jfzr.protocol.LoadingGate gate) throws Exception {
+    var openedAt = org.jfzr.protocol.LoadingGate.class.getDeclaredField("openedAt");
+    openedAt.setAccessible(true);
+    openedAt.setLong(
+        gate, System.currentTimeMillis() - org.jfzr.protocol.LoadingGate.TIMEOUT_MS - 50L);
+  }
+
+  private static void verifyExpiredGateEscapeBlockedAndNoReopen(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) throws Exception {
+    // 1) Expired gate rejects open() both after expiration is observed and on unobserved timeout.
+    var gate = new org.jfzr.protocol.LoadingGate();
+    require(gate.open("expire-reopen-check"), "fresh gate must open");
+    long gen1 = gate.generation();
+    require(gen1 == 1L, "first open must increment generation to 1, got " + gen1);
+    forceExpireGate(gate);
+    require(!gate.isOpen(), "expired gate must report closed");
+    require(gate.expired() && gate.isViolated(), "expired gate must report violated");
+    require(!gate.open("reopen-after-expire"), "expired gate must refuse open()");
+    require(gate.generation() == gen1, "refused open() must not increment generation");
+    require(!gate.isOpen(), "refused open() must keep gate closed");
+
+    var unobservedGate = new org.jfzr.protocol.LoadingGate();
+    require(unobservedGate.open("unobserved-expire"), "unobserved gate must open");
+    long unobservedGen = unobservedGate.generation();
+    forceExpireGate(unobservedGate);
+    require(!unobservedGate.open("reopen-unobserved"), "unobserved expired gate must refuse open()");
+    require(unobservedGate.expired() && unobservedGate.isViolated(), "unobserved expired gate must mark violated");
+    require(unobservedGate.generation() == unobservedGen, "unobserved refused open() must not increment generation");
+
+    // 2) Expired gate + slash / GM command must revoke and disconnect immediately.
+    for (String cmd : new String[] {"/s expired_escape", "/gm status"}) {
+      EmbeddedChannel slashChannel = new EmbeddedChannel();
+      Session slashSession = createSession(ctx, slashChannel, actor, "route-iso-exp-cmd-" + cmd);
+      try {
+        require(slashSession.gate().open("expired-cmd"), "gate must open");
+        forceExpireGate(slashSession.gate());
+        require(!slashSession.gate().isOpen() && slashSession.gate().expired(), "gate must be expired");
+        long violationsBefore = handler.loadingGateViolations();
+        handler.handleSlashOrGmCommand(slashSession, cmd);
+        require(slashSession.isRevoked(), "expired gate must revoke session on command " + cmd);
+        require(!slashChannel.isOpen(), "expired gate must close channel on command " + cmd);
+        require(drain(slashChannel).isEmpty(), "expired gate command must emit zero replies");
+        require(
+            handler.loadingGateViolations() == violationsBefore + 1,
+            "expired gate command must increment loadingGateViolations");
+      } finally {
+        ctx.sessions().remove(slashSession);
+        slashChannel.finishAndReleaseAll();
+      }
+    }
+
+    // 3) Expired gate + unregistered opcode must revoke and disconnect immediately.
+    EmbeddedChannel unregChannel = new EmbeddedChannel();
+    Session unregSession = createSession(ctx, unregChannel, actor, "route-iso-exp-unreg");
+    try {
+      require(unregSession.gate().open("expired-unreg"), "gate must open");
+      forceExpireGate(unregSession.gate());
+      require(!unregSession.gate().isOpen() && unregSession.gate().expired(), "gate must be expired");
+      ctx.unhandledOpcodes().remove(0xBEEF);
+      long violationsBefore = handler.loadingGateViolations();
+      long unregBefore = handler.unregisteredOpcodeHits();
+      handler.onPacket(unregSession, new Packet(0xBEEF, new byte[0]));
+      require(unregSession.isRevoked(), "expired gate must revoke session on unregistered opcode");
+      require(!unregChannel.isOpen(), "expired gate must close channel on unregistered opcode");
+      require(!ctx.unhandledOpcodes().contains(0xBEEF), "expired gate must not record unhandledOpcodes");
+      require(
+          handler.unregisteredOpcodeHits() == unregBefore,
+          "expired gate must not increment unregisteredOpcodeHits");
+      require(
+          handler.loadingGateViolations() == violationsBefore + 1,
+          "expired gate unregistered opcode must increment loadingGateViolations");
+    } finally {
+      ctx.sessions().remove(unregSession);
+      unregChannel.finishAndReleaseAll();
+    }
+
+    // 4) Duplicate OP_SWITCH_CHANNEL on bound session must revoke and close channel.
+    EmbeddedChannel dupSwitchCh = new EmbeddedChannel();
+    Session dupSwitchSession = createSession(ctx, dupSwitchCh, actor, "route-iso-dup-switch");
+    try {
+      handler.onPacket(dupSwitchSession, new Packet(OpcodeCatalog.OP_SWITCH_CHANNEL, new byte[0]));
+      require(dupSwitchSession.isRevoked(), "duplicate OP_SWITCH_CHANNEL must revoke session");
+      require(!dupSwitchCh.isOpen(), "duplicate OP_SWITCH_CHANNEL must close channel");
+    } finally {
+      ctx.sessions().remove(dupSwitchSession);
+      dupSwitchCh.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLoadingGateGenerationRollbackAndAllowedTransferRoutes(
+      GameContext ctx, GameHandler handler, CharacterDao.Character actor) {
+    require(OpcodeCatalog.isAllowedDuringLoading(0xD20F), "0xD20F must stay allowed during loading");
+    require(OpcodeCatalog.isAllowedDuringLoading(37951), "37951 (0x943F) must stay allowed during loading");
+
+    for (int op : new int[] {0xD20F, 37951}) {
+      EmbeddedChannel channel = new EmbeddedChannel();
+      Session session = createSession(ctx, channel, actor, "route-iso-gen-rb-" + op);
+      try {
+        require(session.gate().open("pre_existing_load"), "initial gate must open");
+        long genBefore = session.gate().generation();
+
+        // Healthy loading-allowed route must execute without blocking or disconnecting.
+        AtomicInteger healthyCalls = new AtomicInteger();
+        var healthyAllowed =
+            new Target<GameHandler>(
+                "test.loadingAllowedHealthy",
+                Preparation.POSITION,
+                (h, s, p) -> healthyCalls.incrementAndGet(),
+                true,
+                true);
+        long blockedBefore = handler.loadingGateBlockedHits();
+        long violationsBefore = handler.loadingGateViolations();
+        require(
+            handler.dispatchTarget(session, new Packet(op, new byte[0]), healthyAllowed, true),
+            "healthy loading-allowed route must succeed for op 0x" + Integer.toHexString(op));
+        require(healthyCalls.get() == 1, "healthy loading-allowed route must run");
+        require(
+            handler.loadingGateBlockedHits() == blockedBefore
+                && handler.loadingGateViolations() == violationsBefore,
+            "healthy loading-allowed route must not bump block or violation counters");
+        require(
+            session.gate().isOpen() && channel.isOpen() && !session.isRevoked(),
+            "healthy loading-allowed route must keep open gate and active session");
+
+        // Reopening a new generation during an open loading window and throwing must roll back.
+        var reopenAndBoom =
+            new Target<GameHandler>(
+                "test.loadingReopenBoom",
+                Preparation.POSITION,
+                (h, s, p) -> {
+                  s.gate().discard("switch_to_new_stage");
+                  require(s.gate().open("reopened_mid_route"), "new generation gate must open");
+                  throw new IllegalStateException("simulated failure after reopening gate");
+                },
+                true,
+                true);
+        boolean ok =
+            handler.dispatchTarget(session, new Packet(op, new byte[0]), reopenAndBoom, true);
+        require(!ok, "reopen-then-throw route must return false");
+        require(
+            session.gate().generation() == genBefore + 1,
+            "reopen must have advanced gate generation");
+        require(
+            !session.gate().isOpen(),
+            "generation change on route exception must roll back the newly opened gate");
+        require(
+            channel.isOpen() && !session.isRevoked(),
+            "single route exception rollback must not disconnect session");
+      } finally {
+        ctx.sessions().remove(session);
+        channel.finishAndReleaseAll();
+      }
     }
   }
 
