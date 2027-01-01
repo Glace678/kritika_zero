@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -68,19 +69,63 @@ public final class LocalizeImporter {
   }
 
   private static List<String> tableNames(Connection connection) throws SQLException {
-    var names = new ArrayList<String>();
+    var candidates = new ArrayList<String>();
     String sql =
         "SELECT name FROM sqlite_master WHERE type='table'"
             + " AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
             + " AND name NOT LIKE 'sdb\\_%' ESCAPE '\\'"
             + " AND name <> 'locale_text'"
+            + " AND name <> 'character_status_def'"
             + " ORDER BY name";
     try (var statement = connection.createStatement(); var tables = statement.executeQuery(sql)) {
       while (tables.next()) {
-        names.add(tables.getString(1));
+        candidates.add(tables.getString(1));
+      }
+    }
+    Set<String> mappedTables = loadMappedCatalogTables(connection);
+    var names = new ArrayList<String>();
+    for (String table : candidates) {
+      if (isStaticCatalogTable(connection, table, mappedTables)) {
+        names.add(table);
       }
     }
     return names;
+  }
+
+  private static Set<String> loadMappedCatalogTables(Connection connection) throws SQLException {
+    if (!hasTable(connection, "sdb_source_field_map")) {
+      return Set.of();
+    }
+    var mapped = new HashSet<String>();
+    String sql = "SELECT DISTINCT table_name FROM sdb_source_field_map";
+    try (var statement = connection.createStatement(); var rows = statement.executeQuery(sql)) {
+      while (rows.next()) {
+        String tableName = rows.getString(1);
+        if (tableName != null) {
+          mapped.add(normalizeAscii(tableName));
+        }
+      }
+    }
+    return mapped;
+  }
+
+  private static boolean isStaticCatalogTable(
+      Connection connection, String table, Set<String> mappedTables) throws SQLException {
+    if (mappedTables.contains(normalizeAscii(table))) {
+      return true;
+    }
+    List<String> columns = SdbRelationSql.columnsOf(connection, table);
+    return SdbRelationSql.hasColumn(columns, "row_id")
+        && SdbRelationSql.hasColumn(columns, "src_file");
+  }
+
+  private static String normalizeAscii(String text) {
+    var out = new StringBuilder(text.length());
+    for (int index = 0; index < text.length(); index++) {
+      char ch = text.charAt(index);
+      out.append(ch >= 'A' && ch <= 'Z' ? (char) (ch + ('a' - 'A')) : ch);
+    }
+    return out.toString();
   }
 
   private record TableResult(int columns, long rows) {}

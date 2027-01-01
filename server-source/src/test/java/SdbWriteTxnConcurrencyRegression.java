@@ -206,7 +206,7 @@ public final class SdbWriteTxnConcurrencyRegression {
     try (Database db = new Database(tempDir.resolve("localize_table_rollback.db").toString())) {
       exec(
           db,
-          "CREATE TABLE NoteTable (row_id INTEGER PRIMARY KEY, Name TEXT, Name_cn TEXT)",
+          "CREATE TABLE NoteTable (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT, Name_cn TEXT)",
           "INSERT INTO NoteTable(row_id, Name, Name_cn) VALUES(1, 'SHOP_NAME_KEY', NULL), (2, 'SHOP_NAME_KEY|STATUS_KEY', NULL)",
           "CREATE TRIGGER fail_piped_update BEFORE UPDATE ON NoteTable "
               + "WHEN OLD.row_id = 2 AND NEW.Name_cn IS NOT NULL "

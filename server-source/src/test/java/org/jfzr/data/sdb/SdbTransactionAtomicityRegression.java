@@ -59,8 +59,8 @@ public final class SdbTransactionAtomicityRegression {
   private static void verifyLocalizeAndCommitPreservesPrimaryFailure(Path dbPath) throws Exception {
     try (var db = new Database(dbPath.toString())) {
       try (Connection conn = db.open(); var stmt = conn.createStatement()) {
-        stmt.execute("CREATE TABLE locale_probe (Name TEXT, Name_cn TEXT)");
-        stmt.execute("INSERT INTO locale_probe VALUES ('Probe.ItemName', NULL)");
+        stmt.execute("CREATE TABLE locale_probe (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT, Name_cn TEXT)");
+        stmt.execute("INSERT INTO locale_probe VALUES (1, 'locale_probe.xml', 'Probe.ItemName', NULL)");
         stmt.execute(
             "CREATE TRIGGER trg_probe_rollback BEFORE UPDATE ON locale_probe BEGIN "
                 + "SELECT RAISE(ROLLBACK, 'forced_trigger_rollback'); END");
@@ -147,8 +147,8 @@ public final class SdbTransactionAtomicityRegression {
   private static void verifyMissingStatusDefsTable(Path dbPath) throws Exception {
     try (var db = new Database(dbPath.toString())) {
       try (Connection conn = db.open(); var stmt = conn.createStatement()) {
-        stmt.execute("CREATE TABLE item_demo (Name TEXT)");
-        stmt.execute("INSERT INTO item_demo VALUES ('Probe.ItemName')");
+        stmt.execute("CREATE TABLE item_demo (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT)");
+        stmt.execute("INSERT INTO item_demo VALUES (1, 'item_demo.xml', 'Probe.ItemName')");
       }
       var report = new LocalizeImporter(db).localizeAll();
       require(report.tables() == 1 && report.columns() == 1 && report.rowsFilled() == 1,
@@ -165,8 +165,8 @@ public final class SdbTransactionAtomicityRegression {
       try (Connection conn = db.open(); var stmt = conn.createStatement()) {
         stmt.execute("CREATE TABLE sdb_type_map (parent_type TEXT PRIMARY KEY, table_name TEXT)");
         stmt.execute("INSERT INTO sdb_type_map VALUES ('T', 'KEY_TEST')");
-        stmt.execute("CREATE TABLE item_demo (Name TEXT)");
-        stmt.execute("INSERT INTO item_demo VALUES ('KEY_TEST')");
+        stmt.execute("CREATE TABLE item_demo (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT)");
+        stmt.execute("INSERT INTO item_demo VALUES (1, 'item_demo.xml', 'KEY_TEST')");
       }
       var report = new LocalizeImporter(db).localizeAll();
       require(report.tables() == 1, "expected only item_demo localized, got: " + report);
@@ -188,13 +188,13 @@ public final class SdbTransactionAtomicityRegression {
         stmt.execute("INSERT INTO sdb_meta VALUES ('KEY_TEST')");
         stmt.execute("CREATE TABLE SDB_extra (Name TEXT)");
         stmt.execute("INSERT INTO SDB_extra VALUES ('KEY_TEST')");
-        stmt.execute("CREATE TABLE SdbDemo (Name TEXT)");
-        stmt.execute("INSERT INTO SdbDemo VALUES ('KEY_TEST')");
-        stmt.execute("CREATE TABLE SqliteDemo (Name TEXT)");
-        stmt.execute("INSERT INTO SqliteDemo VALUES ('KEY_TEST')");
+        stmt.execute("CREATE TABLE SdbDemo (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT)");
+        stmt.execute("INSERT INTO SdbDemo VALUES (1, 'sdb_demo.xml', 'KEY_TEST')");
+        stmt.execute("CREATE TABLE SqliteDemo (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT)");
+        stmt.execute("INSERT INTO SqliteDemo VALUES (1, 'sqlite_demo.xml', 'KEY_TEST')");
         stmt.execute(
-            "CREATE TABLE NormalDemo (id INTEGER PRIMARY KEY AUTOINCREMENT, Name TEXT)");
-        stmt.execute("INSERT INTO NormalDemo (Name) VALUES ('KEY_TEST')");
+            "CREATE TABLE NormalDemo (row_id INTEGER PRIMARY KEY AUTOINCREMENT, src_file TEXT, Name TEXT)");
+        stmt.execute("INSERT INTO NormalDemo (src_file, Name) VALUES ('normal_demo.xml', 'KEY_TEST')");
       }
       var report = new LocalizeImporter(db).localizeAll();
       require(
@@ -491,10 +491,10 @@ public final class SdbTransactionAtomicityRegression {
 
   private static void seedPipedRefreshTable(Database db) throws SQLException {
     try (Connection conn = db.open(); var stmt = conn.createStatement()) {
-      stmt.execute("CREATE TABLE piped_probe (row_id INTEGER PRIMARY KEY, Name TEXT, Desc TEXT)");
-      stmt.execute("INSERT INTO piped_probe VALUES (1, 'KEY_SINGLE', 'KEY_A|KEY_B')");
-      stmt.execute("INSERT INTO piped_probe VALUES (2, 'KEY_SINGLE', 'KEY_A|KEY_B')");
-      stmt.execute("INSERT INTO piped_probe VALUES (3, 'KEY_SINGLE', 'KEY_A|KEY_EXACT')");
+      stmt.execute("CREATE TABLE piped_probe (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT, Desc TEXT)");
+      stmt.execute("INSERT INTO piped_probe VALUES (1, 'piped_probe.xml', 'KEY_SINGLE', 'KEY_A|KEY_B')");
+      stmt.execute("INSERT INTO piped_probe VALUES (2, 'piped_probe.xml', 'KEY_SINGLE', 'KEY_A|KEY_B')");
+      stmt.execute("INSERT INTO piped_probe VALUES (3, 'piped_probe.xml', 'KEY_SINGLE', 'KEY_A|KEY_EXACT')");
     }
   }
 

@@ -165,6 +165,14 @@ public final class SdbCaseInsensitiveColumnRegression {
   private static void verifyLocalizeColumnCaseCollision(Path dbPath) throws Exception {
     try (var db = new Database(dbPath.toString())) {
       try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE sdb_source_field_map ("
+                + "table_name TEXT COLLATE NOCASE NOT NULL, "
+                + "raw_path TEXT NOT NULL, "
+                + "column_name TEXT COLLATE NOCASE NOT NULL, "
+                + "PRIMARY KEY(table_name, raw_path), UNIQUE(table_name, column_name))");
+        stmt.execute(
+            "INSERT INTO sdb_source_field_map VALUES ('ITEM_CASE_DEMO', 'Name', 'Name')");
         stmt.execute("CREATE TABLE item_case_demo (Name TEXT, Name_CN TEXT, Title TEXT)");
         stmt.execute("INSERT INTO item_case_demo VALUES ('Probe.ItemName', 'Probe.ExistingCnKey', 'Probe.ItemTitle')");
       }
