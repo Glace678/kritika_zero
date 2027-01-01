@@ -20,6 +20,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.economy.zenith.AuctionEscrow;
@@ -44,8 +45,10 @@ public final class L145AuctionOnlineAuditRollbackTest {
   public static void main(String[] args) throws Exception {
     Path root = Files.createTempDirectory("l145-auction-online-audit-");
     try {
-      verifyOnlineFullListingHardBlocks(root.resolve("full-listing.db"));
-      verifyOnlineEscrowMaterialHardBlocks(root.resolve("escrow-material.db"));
+      verifyOnlineFullListingHardBlocks(root.resolve("full-listing-direct.db"), false);
+      verifyOnlineFullListingHardBlocks(root.resolve("full-listing-batch.db"), true);
+      verifyOnlineEscrowMaterialHardBlocks(root.resolve("escrow-material-direct.db"), false);
+      verifyOnlineEscrowMaterialHardBlocks(root.resolve("escrow-material-batch.db"), true);
       verifyWriteTxnCommitClearsCallbacksAndThreadLocal(root.resolve("txn-commit-clear.db"));
       verifyWriteTxnRollbackCallbackFailureDoesNotMaskPrimary(root.resolve("txn-masking.db"));
       System.out.println("PASS L145AuctionOnlineAuditRollbackTest assertions=" + assertions);
@@ -54,10 +57,14 @@ public final class L145AuctionOnlineAuditRollbackTest {
     }
   }
 
-  private static void verifyOnlineFullListingHardBlocks(Path dbFile) throws Exception {
+  private static void verifyOnlineFullListingHardBlocks(Path dbFile, boolean useBatchLane)
+      throws Exception {
     String prevEnabled = System.getProperty("jfzr.p9.auction.enabled");
     System.setProperty("jfzr.p9.auction.enabled", "true");
-    try (Database db = new Database(dbFile.toString(), SoloBalance.from(new Properties()))) {
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(new Properties()));
+        SqliteWriteBatchEngine lane =
+            useBatchLane ? new SqliteWriteBatchEngine(db, 5, 2) : null) {
+      String mode = useBatchLane ? "[batch]" : "[direct]";
       seedOnlineAuctionSchema(db);
       Clock clock = Clock.fixed(Instant.ofEpochSecond(FIXED_EPOCH_SEC), ZoneOffset.UTC);
       String rootDir = dbFile.getParent().toString();
@@ -76,17 +83,17 @@ public final class L145AuctionOnlineAuditRollbackTest {
       long aliceMainGold0 = goldOf(db, 101L);
       long aliceAltGold0 = goldOf(db, 102L);
 
-      Phase9Endgame aliceAltGame = new Phase9Endgame(db, 102L, rootDir, clock);
+      Phase9Endgame aliceAltGame = new Phase9Endgame(db, 102L, rootDir, clock, lane);
       Packet sameAccReply =
           Phase9GameplayRouter.dispatch(
               aliceAltGame, wirePacket(0x3356, displayedId1, 1), null, 102, 10L);
-      check(statusOf(sameAccReply) == 1L, "同账号在线 0x3356 购买完整挂单必须返回 status=1");
+      check(statusOf(sameAccReply) == 1L, mode + "同账号在线 0x3356 购买完整挂单必须返回 status=1");
       check(
           goldOf(db, 101L) == aliceMainGold0 && goldOf(db, 102L) == aliceAltGold0,
-          "同账号硬拦截后双方金币必须完全回滚");
+          mode + "同账号硬拦截后双方金币必须完全回滚");
       check(
           "ACTIVE".equals(Phase9Auction.getListing(db, listing1.listingId()).status()),
-          "同账号硬拦截后挂单状态必须保持 ACTIVE");
+          mode + "同账号硬拦截后挂单状态必须保持 ACTIVE");
       check(
           scalar(
                   db,
@@ -95,17 +102,17 @@ public final class L145AuctionOnlineAuditRollbackTest {
                       + " AND buyer_id=102 AND blocked=1",
                   listing1.listingId())
               == 1L,
-          "同账号在线硬拦截必须在 p12_market_audit_log 中精准持久化 1 条 blocked=1 记录");
+          mode + "同账号在线硬拦截必须在 p12_market_audit_log 中精准持久化 1 条 blocked=1 记录");
 
       // 2. 先由不同账号 Bob 正常成交建立参考均价（2000 金币），再触发异常成交价硬拦截（20000 金币 = 10x >= 5.0）。
-      Phase9Endgame bobGame = new Phase9Endgame(db, 201L, rootDir, clock);
+      Phase9Endgame bobGame = new Phase9Endgame(db, 201L, rootDir, clock, lane);
       Packet baselineReply =
           Phase9GameplayRouter.dispatch(
               bobGame, wirePacket(0x3356, displayedId1, 1), null, 201, 11L);
-      check(statusOf(baselineReply) == 0L, "跨账号正常在线 0x3356 购买应成功建立参考价");
+      check(statusOf(baselineReply) == 0L, mode + "跨账号正常在线 0x3356 购买应成功建立参考价");
       check(
           "SOLD".equals(Phase9Auction.getListing(db, listing1.listingId()).status()),
-          "正常成交后挂单应变为 SOLD");
+          mode + "正常成交后挂单应变为 SOLD");
 
       var extremeListing =
           Phase9Auction.listItem(db, 101L, 0, 1, 1, 20000L, 1000L, 1, FIXED_EPOCH_SEC);
@@ -119,17 +126,17 @@ public final class L145AuctionOnlineAuditRollbackTest {
         Packet abnormalReply =
             Phase9GameplayRouter.dispatch(
                 bobGame, wirePacket(0x3356, extremeDisplayedId, 1), null, 201, 12L);
-        check(statusOf(abnormalReply) == 1L, "异常成交价在线 0x3356 购买必须返回 status=1");
+        check(statusOf(abnormalReply) == 1L, mode + "异常成交价在线 0x3356 购买必须返回 status=1");
       } finally {
         restoreProp(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, prevHardBlock);
       }
 
       check(
           goldOf(db, 201L) == bobGoldBefore && goldOf(db, 101L) == aliceGoldBefore,
-          "异常成交价硬拦截后买卖双方金币必须完全回滚");
+          mode + "异常成交价硬拦截后买卖双方金币必须完全回滚");
       check(
           "ACTIVE".equals(Phase9Auction.getListing(db, extremeListing.listingId()).status()),
-          "异常成交价硬拦截后挂单状态必须保持 ACTIVE");
+          mode + "异常成交价硬拦截后挂单状态必须保持 ACTIVE");
       check(
           scalar(
                   db,
@@ -138,16 +145,20 @@ public final class L145AuctionOnlineAuditRollbackTest {
                       + " AND seller_id=101 AND buyer_id=201 AND blocked=1",
                   extremeListing.listingId())
               == 1L,
-          "异常成交价在线硬拦截必须在 p12_market_audit_log 中精准持久化 1 条 blocked=1 记录");
+          mode + "异常成交价在线硬拦截必须在 p12_market_audit_log 中精准持久化 1 条 blocked=1 记录");
     } finally {
       restoreProp("jfzr.p9.auction.enabled", prevEnabled);
     }
   }
 
-  private static void verifyOnlineEscrowMaterialHardBlocks(Path dbFile) throws Exception {
+  private static void verifyOnlineEscrowMaterialHardBlocks(Path dbFile, boolean useBatchLane)
+      throws Exception {
     String prevEnabled = System.getProperty("jfzr.p9.auction.enabled");
     System.setProperty("jfzr.p9.auction.enabled", "true");
-    try (Database db = new Database(dbFile.toString(), SoloBalance.from(new Properties()))) {
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(new Properties()));
+        SqliteWriteBatchEngine lane =
+            useBatchLane ? new SqliteWriteBatchEngine(db, 5, 2) : null) {
+      String mode = useBatchLane ? "[batch]" : "[direct]";
       seedOnlineAuctionSchema(db);
       Clock clock = Clock.fixed(Instant.ofEpochSecond(FIXED_EPOCH_SEC), ZoneOffset.UTC);
       String rootDir = dbFile.getParent().toString();
@@ -172,17 +183,17 @@ public final class L145AuctionOnlineAuditRollbackTest {
       // 1. 同账号在线 0x3356 购买材料托管单（stockTrade 路径）
       long aliceMainGold0 = goldOf(db, 101L);
       long aliceAltGold0 = goldOf(db, 102L);
-      Phase9Endgame aliceAltGame = new Phase9Endgame(db, 102L, rootDir, clock);
+      Phase9Endgame aliceAltGame = new Phase9Endgame(db, 102L, rootDir, clock, lane);
       Packet sameAccReply =
           Phase9GameplayRouter.dispatch(
               aliceAltGame, wirePacket(0x3356, -normalOrder, 1), null, 102, 20L);
-      check(statusOf(sameAccReply) == 1L, "同账号在线 0x3356 购买材料托管单必须返回 status=1");
+      check(statusOf(sameAccReply) == 1L, mode + "同账号在线 0x3356 购买材料托管单必须返回 status=1");
       check(
           goldOf(db, 101L) == aliceMainGold0 && goldOf(db, 102L) == aliceAltGold0,
-          "材料托管同账号硬拦截后双方金币必须完全回滚");
+          mode + "材料托管同账号硬拦截后双方金币必须完全回滚");
       check(
           scalar(db, "SELECT qty FROM economy_auction_escrow WHERE oid=?", normalOrder) == 4L,
-          "材料托管同账号硬拦截后托管库存必须保持不变");
+          mode + "材料托管同账号硬拦截后托管库存必须保持不变");
       check(
           scalar(
                   db,
@@ -191,14 +202,14 @@ public final class L145AuctionOnlineAuditRollbackTest {
                       + " AND buyer_id=102 AND blocked=1",
                   normalOrder)
               == 1L,
-          "材料托管同账号在线硬拦截必须精准持久化 1 条 blocked=1 审计记录");
+          mode + "材料托管同账号在线硬拦截必须精准持久化 1 条 blocked=1 审计记录");
 
       // 2. Bob 正常购买 1 个建立 200 单价参考基线，随后购买 4000 单价（20x >= 5.0）触发硬拦截
-      Phase9Endgame bobGame = new Phase9Endgame(db, 201L, rootDir, clock);
+      Phase9Endgame bobGame = new Phase9Endgame(db, 201L, rootDir, clock, lane);
       Packet baselineReply =
           Phase9GameplayRouter.dispatch(
               bobGame, wirePacket(0x3356, -normalOrder, 1), null, 201, 21L);
-      check(statusOf(baselineReply) == 0L, "跨账号正常在线购买材料托管单应成功建立基线");
+      check(statusOf(baselineReply) == 0L, mode + "跨账号正常在线购买材料托管单应成功建立基线");
 
       long bobGoldBefore = goldOf(db, 201L);
       long aliceGoldBefore = goldOf(db, 101L);
@@ -208,17 +219,17 @@ public final class L145AuctionOnlineAuditRollbackTest {
         Packet abnormalReply =
             Phase9GameplayRouter.dispatch(
                 bobGame, wirePacket(0x3356, -extremeOrder, 1), null, 201, 22L);
-        check(statusOf(abnormalReply) == 1L, "材料托管异常成交价在线 0x3356 必须返回 status=1");
+        check(statusOf(abnormalReply) == 1L, mode + "材料托管异常成交价在线 0x3356 必须返回 status=1");
       } finally {
         restoreProp(P12MarketAudit.HARD_BLOCK_PRICE_RATIO_PROP, prevHardBlock);
       }
 
       check(
           goldOf(db, 201L) == bobGoldBefore && goldOf(db, 101L) == aliceGoldBefore,
-          "材料托管异常成交价硬拦截后双方金币必须完全回滚");
+          mode + "材料托管异常成交价硬拦截后双方金币必须完全回滚");
       check(
           scalar(db, "SELECT qty FROM economy_auction_escrow WHERE oid=?", extremeOrder) == 2L,
-          "材料托管异常成交价硬拦截后托管库存必须保持不变");
+          mode + "材料托管异常成交价硬拦截后托管库存必须保持不变");
       check(
           scalar(
                   db,
@@ -227,7 +238,7 @@ public final class L145AuctionOnlineAuditRollbackTest {
                       + " AND seller_id=101 AND buyer_id=201 AND blocked=1",
                   extremeOrder)
               == 1L,
-          "材料托管异常成交价在线硬拦截必须精准持久化 1 条 blocked=1 审计记录");
+          mode + "材料托管异常成交价在线硬拦截必须精准持久化 1 条 blocked=1 审计记录");
     } finally {
       restoreProp("jfzr.p9.auction.enabled", prevEnabled);
     }
