@@ -46,7 +46,7 @@ public final class L067_EscrowDeleteAndRecoveryGuard {
   /** Rejects soft-delete or physical purge if the character still holds any active escrow. */
   public static void assertCanDeleteOrPurge(Connection conn, long characterId) throws SQLException {
     Objects.requireNonNull(conn, "connection");
-    List<String> activeSources = EscrowGuard.listActiveEscrowSources(conn, characterId);
+    List<String> activeSources = listActiveEscrowSourcesSafely(conn, characterId);
     if (!activeSources.isEmpty()) {
       throw new IllegalStateException(
           "Cannot delete or purge character "
@@ -54,6 +54,56 @@ public final class L067_EscrowDeleteAndRecoveryGuard {
               + " while active escrow exists: "
               + String.join(", ", activeSources));
     }
+  }
+
+  /** Safely aggregates non-mail and mail escrow sources without mutating immutable lists. */
+  public static List<String> listActiveEscrowSourcesSafely(Connection conn, long characterId)
+      throws SQLException {
+    return mergeEscrowSources(
+        EscrowGuard.listActiveNonMailEscrowSources(conn, characterId),
+        hasUnclaimedTrack2Mail(conn, characterId),
+        hasUnclaimedP4MailDelivery(conn, characterId));
+  }
+
+  /** Side-effect-free merge helper that copies nonMailSources before appending mail markers. */
+  public static List<String> mergeEscrowSources(
+      List<String> nonMailSources, boolean hasTrack2Mail, boolean hasP4MailDelivery) {
+    var merged = new ArrayList<String>(Objects.requireNonNull(nonMailSources, "nonMailSources"));
+    if (hasTrack2Mail && !merged.contains("track2_mail")) {
+      merged.add("track2_mail");
+    }
+    if (hasP4MailDelivery && !merged.contains("p4_mail_delivery")) {
+      merged.add("p4_mail_delivery");
+    }
+    return List.copyOf(merged);
+  }
+
+  private static boolean hasUnclaimedTrack2Mail(Connection conn, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "track2_mail")) {
+      return false;
+    }
+    String baseSql = "SELECT 1 FROM track2_mail WHERE owner=? AND claimed=0 AND deleted=0 AND (gold>0 OR quantity>0) LIMIT 1";
+    if (existsByCharacter(conn, baseSql, characterId)) {
+      return true;
+    }
+    String metaSql = "SELECT 1 FROM track2_mail t JOIN mail_currency_meta m ON m.mail_id=t.id WHERE t.owner=? AND t.claimed=0 AND t.deleted=0 AND (m.dia>0 OR m.quartz>0) LIMIT 1";
+    if (TradeModels.tableExists(conn, "mail_currency_meta") && existsByCharacter(conn, metaSql, characterId)) {
+      return true;
+    }
+    String attachSql = "SELECT 1 FROM track2_mail t JOIN mail_attachments a ON a.mail_id=t.id WHERE t.owner=? AND t.claimed=0 AND t.deleted=0 AND a.state='HELD' LIMIT 1";
+    return TradeModels.tableExists(conn, "mail_attachments") && existsByCharacter(conn, attachSql, characterId);
+  }
+
+  private static boolean hasUnclaimedP4MailDelivery(Connection conn, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "p4_mail_delivery")) {
+      return false;
+    }
+    String sql = TradeModels.tableExists(conn, "track2_mail")
+        ? "SELECT 1 FROM p4_mail_delivery d LEFT JOIN track2_mail t ON t.id=d.mail_id WHERE d.owner=? AND (t.id IS NULL OR (t.claimed=0 AND t.deleted=0)) LIMIT 1"
+        : "SELECT 1 FROM p4_mail_delivery WHERE owner=? LIMIT 1";
+    return existsByCharacter(conn, sql, characterId);
   }
 
   /** Verifies both trade participants exist and are not soft-deleted (delete_at IS NULL). */
@@ -387,13 +437,8 @@ public final class L067_EscrowDeleteAndRecoveryGuard {
 
   private static void requireActiveCharacter(Connection conn, long characterId) throws SQLException {
     String sql = "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1";
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setLong(1, characterId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          throw new IllegalArgumentException("Inactive or deleted trade participant: " + characterId);
-        }
-      }
+    if (!existsByCharacter(conn, sql, characterId)) {
+      throw new IllegalArgumentException("Inactive or deleted trade participant: " + characterId);
     }
   }
 
@@ -405,7 +450,11 @@ public final class L067_EscrowDeleteAndRecoveryGuard {
   }
 
   private static boolean characterExists(Connection conn, long characterId) throws SQLException {
-    String sql = "SELECT 1 FROM game_character WHERE id=? LIMIT 1";
+    return existsByCharacter(conn, "SELECT 1 FROM game_character WHERE id=? LIMIT 1", characterId);
+  }
+
+  private static boolean existsByCharacter(Connection conn, String sql, long characterId)
+      throws SQLException {
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setLong(1, characterId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -430,31 +479,15 @@ public final class L067_EscrowDeleteAndRecoveryGuard {
 
   private static EscrowedItemSpec toSpec(EscrowedItem item) {
     return new EscrowedItemSpec(
-        item.itemUid(),
-        item.originUid(),
-        item.itemId(),
-        item.itemRowId(),
-        item.grade(),
-        item.durability(),
-        item.stackCount(),
-        item.enhanceLevel(),
-        item.optionChoice(),
-        item.tab(),
-        item.originSlot());
+        item.itemUid(), item.originUid(), item.itemId(), item.itemRowId(), item.grade(),
+        item.durability(), item.stackCount(), item.enhanceLevel(), item.optionChoice(),
+        item.tab(), item.originSlot());
   }
 
   private static EscrowedItemSpec withStackCount(EscrowedItemSpec spec, int stackCount) {
     return new EscrowedItemSpec(
-        spec.itemUid(),
-        spec.originUid(),
-        spec.itemId(),
-        spec.itemRowId(),
-        spec.grade(),
-        spec.durability(),
-        stackCount,
-        spec.enhanceLevel(),
-        spec.optionChoice(),
-        spec.tab(),
-        spec.originSlot());
+        spec.itemUid(), spec.originUid(), spec.itemId(), spec.itemRowId(), spec.grade(),
+        spec.durability(), stackCount, spec.enhanceLevel(), spec.optionChoice(),
+        spec.tab(), spec.originSlot());
   }
 }
