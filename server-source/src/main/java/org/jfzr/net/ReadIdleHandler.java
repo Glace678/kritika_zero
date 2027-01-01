@@ -90,6 +90,13 @@ public final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
     return TimeUnit.SECONDS.toMillis(resolvedSec);
   }
 
+  public static long resolvePreAuthDeadlineMs(Stage stage) {
+    if (stage == Stage.WORLD_STATUS) {
+      return 0L;
+    }
+    return resolvePreAuthDeadlineMs();
+  }
+
   public static long preAuthTimeoutCount() {
     return PRE_AUTH_TIMEOUT_COUNT.get();
   }
