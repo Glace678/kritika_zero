@@ -55,7 +55,7 @@ public final class L007BettingRiskGateway {
   }
 
   public L007BettingRiskGateway(LongSupplier wallClockMs) {
-    this(wallClockMs, new L007ReplayGuard());
+    this(wallClockMs, new L007ReplayGuard(wallClockMs));
   }
 
   public L007BettingRiskGateway(LongSupplier wallClockMs, L007ReplayGuard replayGuard) {
@@ -112,6 +112,7 @@ public final class L007BettingRiskGateway {
             throw new BusinessRejectionException("Betting round has historical tickets: " + roundId);
           }
           L007BettingStore.insertOpenRoundInTx(conn, roundId, feeBps, closeAtMillis, openAt);
+          replayGuard.purgeExpiredNoncesInTx(conn, openAt, L007ReplayGuard.DEFAULT_PURGE_BATCH_LIMIT);
           return null;
         });
   }
@@ -122,8 +123,12 @@ public final class L007BettingRiskGateway {
       return false;
     }
     ensureSchemas(stateDao);
-    return stateDao.runAtomic(
-        true, conn -> L007BettingStore.closeOpenRoundInTx(conn, roundId, wallClockMs.getAsLong()));
+    return stateDao.runAtomic(true, conn -> {
+      long txNow = wallClockMs.getAsLong();
+      boolean closed = L007BettingStore.closeOpenRoundInTx(conn, roundId, txNow);
+      replayGuard.purgeExpiredNoncesInTx(conn, txNow, L007ReplayGuard.DEFAULT_PURGE_BATCH_LIMIT);
+      return closed;
+    });
   }
 
   /** Settles a round strictly from CLOSED and only when close_at <= txNow. */
@@ -133,23 +138,22 @@ public final class L007BettingRiskGateway {
       throw new BusinessRejectionException("Invalid settlement parameters");
     }
     ensureSchemas(stateDao);
-    stateDao.runAtomic(
-        true,
-        conn -> {
-          long txNow = wallClockMs.getAsLong();
-          BettingRoundRow round = L007BettingStore.loadRoundById(conn, roundId);
-          if (round == null || !"CLOSED".equals(round.state())) {
-            throw new BusinessRejectionException("Round must be CLOSED before settlement: " + roundId);
-          }
-          if (round.closeAt() <= 0L || txNow < round.closeAt()) {
-            throw new BusinessRejectionException("Cannot settle before close_at: " + roundId);
-          }
-          long[] pools = L007BettingStore.readPendingRoundPools(conn, roundId, winningOption);
-          verifySettlementConservation(pools[0], pools[1], round.feeBps());
-          L007BettingStore.settleClosedRoundInTx(
-              conn, roundId, winningOption, winPlayer, pools[0], pools[1], txNow);
-          return null;
-        });
+    stateDao.runAtomic(true, conn -> {
+      long txNow = wallClockMs.getAsLong();
+      BettingRoundRow round = L007BettingStore.loadRoundById(conn, roundId);
+      if (round == null || !"CLOSED".equals(round.state())) {
+        throw new BusinessRejectionException("Round must be CLOSED before settlement: " + roundId);
+      }
+      if (round.closeAt() <= 0L || txNow < round.closeAt()) {
+        throw new BusinessRejectionException("Cannot settle before close_at: " + roundId);
+      }
+      long[] pools = L007BettingStore.readPendingRoundPools(conn, roundId, winningOption);
+      verifySettlementConservation(pools[0], pools[1], round.feeBps());
+      L007BettingStore.settleClosedRoundInTx(
+          conn, roundId, winningOption, winPlayer, pools[0], pools[1], txNow);
+      replayGuard.purgeExpiredNoncesInTx(conn, txNow, L007ReplayGuard.DEFAULT_PURGE_BATCH_LIMIT);
+      return null;
+    });
   }
 
   /** Voids a round strictly from OPEN/CLOSED -> VOID and freezes the refund pool snapshot. */
@@ -158,14 +162,13 @@ public final class L007BettingRiskGateway {
       throw new BusinessRejectionException("Invalid void round parameters");
     }
     ensureSchemas(stateDao);
-    stateDao.runAtomic(
-        true,
-        conn -> {
-          long txNow = wallClockMs.getAsLong();
-          long[] pools = L007BettingStore.readPendingRoundPools(conn, roundId, -1);
-          L007BettingStore.voidRoundInTx(conn, roundId, reason, pools[0], txNow);
-          return null;
-        });
+    stateDao.runAtomic(true, conn -> {
+      long txNow = wallClockMs.getAsLong();
+      long[] pools = L007BettingStore.readPendingRoundPools(conn, roundId, -1);
+      L007BettingStore.voidRoundInTx(conn, roundId, reason, pools[0], txNow);
+      replayGuard.purgeExpiredNoncesInTx(conn, txNow, L007ReplayGuard.DEFAULT_PURGE_BATCH_LIMIT);
+      return null;
+    });
   }
 
   /** Places a bet with in-tx clock sampling, dual-layer replay guard, and double-entry ledger. */
@@ -240,7 +243,8 @@ public final class L007BettingRiskGateway {
     int optionId = (int) new PacketReader(body).u32();
     long stake = L007ReplayGuard.readBettingStake(body, MAX_BET_STAKE);
     int seq = Math.max(0, L007ReplayGuard.extractEnvelopeSeq(clientSession, packet));
-    String nonce = L007ReplayGuard.buildPacketNonce(OP_BETTING_REQUEST, seq, body);
+    String nonce =
+        replayGuard.buildTimeBucketPacketNonce(OP_BETTING_REQUEST, seq, body, wallClockMs.getAsLong());
     BetPlacementResult result = placeBet(stateDao, characterId, null, optionId, stake, seq, nonce);
     if (!result.accepted()) {
       overrides.put("Result", 1);
@@ -270,7 +274,8 @@ public final class L007BettingRiskGateway {
       return true;
     }
     int seq = Math.max(0, L007ReplayGuard.extractEnvelopeSeq(clientSession, packet));
-    String nonce = L007ReplayGuard.buildPacketNonce(OP_BETTING_REWARD, seq, body);
+    String nonce =
+        replayGuard.buildTimeBucketPacketNonce(OP_BETTING_REWARD, seq, body, wallClockMs.getAsLong());
     PayoutClaimResult result = claimPayoutOrRefund(stateDao, characterId, null, 0, seq, nonce);
     if (!result.claimed() || result.payoutGold() <= 0L) {
       overrides.put("IsSucceeded", false);
@@ -316,17 +321,10 @@ public final class L007BettingRiskGateway {
         L007BettingStore.insertTicketInTx(conn, characterId, roundId, optionId, stake, txNow);
     String poolAccount = L007BettingStore.bettingPoolAccount(roundId);
     long poolAfter = Math.addExact(L007BettingStore.queryBettingPoolBalance(conn, poolAccount), stake);
-    var ledger =
-        new UnifiedGameLedgerRepository(
-            conn, OP_BETTING_REQUEST, "bet:stake:" + roundId + ":" + ticketId);
+    var ledger = new UnifiedGameLedgerRepository(
+        conn, OP_BETTING_REQUEST, "bet:stake:" + roundId + ":" + ticketId);
     ledger.transfer(
-        UnifiedGameLedgerRepository.player(characterId),
-        poolAccount,
-        "GOLD",
-        0L,
-        stake,
-        nextGold,
-        poolAfter);
+        UnifiedGameLedgerRepository.player(characterId), poolAccount, "GOLD", 0L, stake, nextGold, poolAfter);
     return new BetPlacementResult(true, ticketId, roundId, nextGold, "");
   }
 

@@ -1,7 +1,7 @@
-/* 【模块职责】提供 L007 竞猜双层防重放网关：会话级 256 位环回滑动窗口与事务内持久化幂等键。
- * 【上游入口与下游输出】由 L007BettingRiskGateway 调用；独占懒建表 l007_betting_idempotency 并写入唯一键。
- * 【线程模型与不变量】会话窗口按 Session 细粒度加锁，支持 64 位单调与 8 位环回序号；库级幂等键仅在写事务内原子占位。
- * 【安全修改指南（供人类与轻量 AI 阅读）】修改窗口位运算或主键字段后，运行 L007BettingCloseLockSecurityTest 验证交替序号与重连重放。
+/* 【模块职责】提供 L007 竞猜双层防重放网关：会话短窗指纹去重、64 位滑窗、时间桶持久化幂等键与分批 TTL 清理。
+ * 【上游入口与下游输出】由 L007BettingRiskGateway 调用；独占懒建表及索引 l007_betting_idempotency 并写入/清理唯一键。
+ * 【线程模型与不变量】会话去重窗与滑窗均按 Session 细粒度加锁，单会话指纹上限 64；库级幂等键占位与分批清理仅在写事务内执行。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改短窗去重、时间桶或 TTL 清理后，运行 L007BettingCloseLockSecurityTest 与 L007ReplayGuardWraparoundTest。
  */
 
 package org.jfzr.expansion.l007;
@@ -15,8 +15,12 @@ import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.WeakHashMap;
+import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.zenith.EconomyEnvelope;
@@ -24,11 +28,19 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.session.Session;
 
-/** Dual-layer anti-replay guard: 256-bit session sliding window + persistent DB idempotency key. */
+/** Dual-layer anti-replay guard: short-window fingerprint dedup + time-bucketed DB idempotency. */
 public final class L007ReplayGuard {
   public static final int WINDOW_BITS = 256;
   public static final String IDEMPOTENCY_TABLE = "l007_betting_idempotency";
+  public static final long DEFAULT_ENVELOPE_DEDUP_TTL_MS = 2_000L;
+  public static final long DEFAULT_NONCE_BUCKET_MS = 5_000L;
+  public static final long DEFAULT_NONCE_RETENTION_MS = 86_400_000L;
+  public static final int DEFAULT_PURGE_BATCH_LIMIT = 500;
+  public static final int MAX_SESSION_FINGERPRINTS = 64;
+
   private static final int WINDOW_WORDS = WINDOW_BITS / Long.SIZE;
+  private static final int WRAPPED_BYTE_MAX_OFFSET = 128;
+  private static final int MAX_PURGE_BATCH_LIMIT = 2_000;
   private static final String CREATE_IDEMPOTENCY_DDL =
       "CREATE TABLE IF NOT EXISTS "
           + IDEMPOTENCY_TABLE
@@ -40,18 +52,75 @@ public final class L007ReplayGuard {
           + "envelope_seq INTEGER NOT NULL DEFAULT 0,"
           + "created_at INTEGER NOT NULL,"
           + "PRIMARY KEY (character_id, opcode, round_id, client_nonce))";
+  private static final String CREATE_CREATED_AT_INDEX_DDL =
+      "CREATE INDEX IF NOT EXISTS idx_l007_betting_idem_created_at ON "
+          + IDEMPOTENCY_TABLE
+          + " (created_at)";
+  private static final String CREATE_ROUND_ID_INDEX_DDL =
+      "CREATE INDEX IF NOT EXISTS idx_l007_betting_idem_round_id ON "
+          + IDEMPOTENCY_TABLE
+          + " (round_id)";
   private static final String CLAIM_NONCE_SQL =
       "INSERT OR IGNORE INTO "
           + IDEMPOTENCY_TABLE
           + " (character_id, opcode, round_id, client_nonce, envelope_seq, created_at)"
           + " VALUES (?, ?, ?, ?, ?, ?)";
+  private static final String PURGE_EXPIRED_NONCES_SQL =
+      "DELETE FROM "
+          + IDEMPOTENCY_TABLE
+          + " WHERE rowid IN ("
+          + "SELECT rowid FROM "
+          + IDEMPOTENCY_TABLE
+          + " WHERE created_at < ? ORDER BY created_at ASC LIMIT ?)";
 
+  private final LongSupplier wallClockMs;
+  private final long envelopeDedupTtlMs;
+  private final long nonceBucketMs;
+  private final long nonceRetentionMs;
   private final Map<Session, SlidingWindow256> sessionWindows =
+      Collections.synchronizedMap(new WeakHashMap<>());
+  private final Map<Session, TimedEnvelopeDedup> sessionDedupWindows =
       Collections.synchronizedMap(new WeakHashMap<>());
   private final Map<Database, Boolean> schemaReady =
       Collections.synchronizedMap(new WeakHashMap<>());
 
-  /** Ensures l007_betting_idempotency exists in an independent committed transaction. */
+  public L007ReplayGuard() {
+    this(
+        System::currentTimeMillis,
+        DEFAULT_ENVELOPE_DEDUP_TTL_MS,
+        DEFAULT_NONCE_BUCKET_MS,
+        DEFAULT_NONCE_RETENTION_MS);
+  }
+
+  public L007ReplayGuard(LongSupplier wallClockMs) {
+    this(
+        wallClockMs,
+        DEFAULT_ENVELOPE_DEDUP_TTL_MS,
+        DEFAULT_NONCE_BUCKET_MS,
+        DEFAULT_NONCE_RETENTION_MS);
+  }
+
+  public L007ReplayGuard(
+      LongSupplier wallClockMs,
+      long envelopeDedupTtlMs,
+      long nonceBucketMs,
+      long nonceRetentionMs) {
+    this.wallClockMs = Objects.requireNonNull(wallClockMs, "wallClockMs");
+    if (envelopeDedupTtlMs <= 0L) {
+      throw new IllegalArgumentException("envelopeDedupTtlMs must be > 0");
+    }
+    if (nonceBucketMs <= 0L) {
+      throw new IllegalArgumentException("nonceBucketMs must be > 0");
+    }
+    if (nonceRetentionMs < nonceBucketMs) {
+      throw new IllegalArgumentException("nonceRetentionMs must be >= nonceBucketMs");
+    }
+    this.envelopeDedupTtlMs = envelopeDedupTtlMs;
+    this.nonceBucketMs = nonceBucketMs;
+    this.nonceRetentionMs = nonceRetentionMs;
+  }
+
+  /** Ensures l007_betting_idempotency and its indexes exist in an independent committed tx. */
   public void ensureSchema(P12WaveStateDao stateDao) {
     if (stateDao == null || stateDao.database() == null) {
       return;
@@ -69,6 +138,8 @@ public final class L007ReplayGuard {
           conn -> {
             try (Statement st = conn.createStatement()) {
               st.execute(CREATE_IDEMPOTENCY_DDL);
+              st.execute(CREATE_CREATED_AT_INDEX_DDL);
+              st.execute(CREATE_ROUND_ID_INDEX_DDL);
             }
             return null;
           });
@@ -85,7 +156,7 @@ public final class L007ReplayGuard {
     return window.acceptMonotonic(seq);
   }
 
-  /** Layer 1: Validates an 8-bit wrapping envelope sequence (0..255) against the 256-bit window. */
+  /** Layer 1: Validates an 8-bit wrapping envelope sequence (0..255) against the signed window. */
   public boolean acceptEnvelopeByteSeq(Session session, int seqByte) {
     if (session == null || seqByte < 0 || seqByte > 255) {
       return false;
@@ -94,7 +165,7 @@ public final class L007ReplayGuard {
     return window.acceptWrappedByte(seqByte);
   }
 
-  /** Validates native envelope framing and checks the 8-bit sequence against the 256-bit window. */
+  /** Validates native envelope framing and applies per-session short-window fingerprint dedup. */
   public byte[] verifyEnvelopeWithWindow(
       Session session, Packet packet, int minBytes, int maxBytes) {
     if (session == null || packet == null) {
@@ -107,7 +178,9 @@ public final class L007ReplayGuard {
     if (session.channel() != null) {
       byte[] raw = packet.body();
       int seqByte = Byte.toUnsignedInt(raw[raw.length - 3]);
-      if (!acceptEnvelopeByteSeq(session, seqByte)) {
+      String fingerprint = buildPacketNonce(packet.opcode(), seqByte, body);
+      long nowMs = wallClockMs.getAsLong();
+      if (!dedupFor(session).accept(fingerprint, nowMs, envelopeDedupTtlMs)) {
         return null;
       }
     }
@@ -154,8 +227,45 @@ public final class L007ReplayGuard {
     }
   }
 
+  /** Purges up to maxRows expired idempotency entries inside an existing write transaction. */
+  public int purgeExpiredNoncesInTx(Connection conn, long nowMillis, int maxRows)
+      throws SQLException {
+    if (conn == null) {
+      return 0;
+    }
+    long cutoff = nowMillis - nonceRetentionMs;
+    if (cutoff <= 0L) {
+      return 0;
+    }
+    int limit = Math.max(1, Math.min(maxRows, MAX_PURGE_BATCH_LIMIT));
+    try (PreparedStatement ps = conn.prepareStatement(PURGE_EXPIRED_NONCES_SQL)) {
+      ps.setLong(1, cutoff);
+      ps.setInt(2, limit);
+      return ps.executeUpdate();
+    }
+  }
+
+  /** Purges up to maxRows expired idempotency entries in an independent write transaction. */
+  public int purgeExpiredNonces(P12WaveStateDao stateDao, long nowMillis, int maxRows) {
+    if (stateDao == null) {
+      return 0;
+    }
+    ensureSchema(stateDao);
+    return stateDao.runAtomic(true, conn -> purgeExpiredNoncesInTx(conn, nowMillis, maxRows));
+  }
+
   /** Builds a deterministic packet nonce from opcode, envelope sequence, and payload body. */
   public static String buildPacketNonce(int opcode, int seq, byte[] body) {
+    return "pkt:" + seq + ":" + sha256Hex8(opcode, seq, body);
+  }
+
+  /** Builds a time-bucketed packet nonce to avoid permanent collisions across 8-bit wraparound. */
+  public String buildTimeBucketPacketNonce(int opcode, int seq, byte[] body, long nowMillis) {
+    long bucket = Math.floorDiv(nowMillis, nonceBucketMs);
+    return "pkt:" + seq + ":b" + bucket + ":" + sha256Hex8(opcode, seq, body);
+  }
+
+  private static String sha256Hex8(int opcode, int seq, byte[] body) {
     try {
       MessageDigest sha = MessageDigest.getInstance("SHA-256");
       sha.update((byte) (opcode >>> 8));
@@ -164,7 +274,7 @@ public final class L007ReplayGuard {
       if (body != null) {
         sha.update(body);
       }
-      return "pkt:" + seq + ":" + HexFormat.of().formatHex(sha.digest(), 0, 8);
+      return HexFormat.of().formatHex(sha.digest(), 0, 8);
     } catch (NoSuchAlgorithmException failure) {
       throw new IllegalStateException("SHA-256 unavailable", failure);
     }
@@ -193,16 +303,44 @@ public final class L007ReplayGuard {
     return stake > 0L && stake <= maxStake ? stake : 0L;
   }
 
-  /** Clears in-memory sliding window state for a session (for tests or explicit disconnect). */
+  /** Clears in-memory anti-replay state for a session (for tests or explicit disconnect). */
   public void resetSession(Session session) {
     if (session != null) {
       sessionWindows.remove(session);
+      sessionDedupWindows.remove(session);
     }
   }
 
   private SlidingWindow256 windowFor(Session session) {
     synchronized (sessionWindows) {
       return sessionWindows.computeIfAbsent(session, ignored -> new SlidingWindow256());
+    }
+  }
+
+  private TimedEnvelopeDedup dedupFor(Session session) {
+    synchronized (sessionDedupWindows) {
+      return sessionDedupWindows.computeIfAbsent(session, ignored -> new TimedEnvelopeDedup());
+    }
+  }
+
+  /** Bounded per-session short-window fingerprint deduplication cache with lazy TTL eviction. */
+  private static final class TimedEnvelopeDedup {
+    private final LinkedHashMap<String, Long> acceptedAt = new LinkedHashMap<>();
+
+    synchronized boolean accept(String fingerprint, long nowMs, long ttlMs) {
+      acceptedAt.entrySet().removeIf(entry -> nowMs - entry.getValue() >= ttlMs);
+      if (acceptedAt.containsKey(fingerprint)) {
+        return false;
+      }
+      if (acceptedAt.size() >= MAX_SESSION_FINGERPRINTS) {
+        Iterator<Map.Entry<String, Long>> eldest = acceptedAt.entrySet().iterator();
+        if (eldest.hasNext()) {
+          eldest.next();
+          eldest.remove();
+        }
+      }
+      acceptedAt.put(fingerprint, nowMs);
+      return true;
     }
   }
 
@@ -233,6 +371,7 @@ public final class L007ReplayGuard {
       return true;
     }
 
+    /** Accepts an 8-bit wrapped sequence using signed delta [-128, +127] (max backward offset 128). */
     synchronized boolean acceptWrappedByte(int seqByte) {
       int normalized = seqByte & 0xFF;
       if (!initialized) {
@@ -249,7 +388,7 @@ public final class L007ReplayGuard {
         return true;
       }
       int offset = -signedDelta;
-      if (offset >= WINDOW_BITS || isBitSet(offset)) {
+      if (offset > WRAPPED_BYTE_MAX_OFFSET || isBitSet(offset)) {
         return false;
       }
       setBit(offset);
