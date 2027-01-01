@@ -133,7 +133,8 @@ public final class FairPlayRiskRegistry {
     if (bucket != null) {
       synchronized (bucket) {
         if (account != null && !account.isBlank()) {
-          Entry acc = bucket.entries.remove(account.trim().toLowerCase(Locale.ROOT));
+          String normalizedAccount = account.trim().toLowerCase(Locale.ROOT);
+          Entry acc = bucket.entries.remove(normalizedAccount);
           if (acc != null) {
             acc.engine.resetState();
             removed = true;
@@ -148,6 +149,12 @@ public final class FairPlayRiskRegistry {
         }
         bucket.persistedKeys.remove(key);
       }
+    }
+    if (account != null && !account.isBlank()) {
+      FairPlayReportBridge.clearAccountHighRisk(account.trim().toLowerCase(Locale.ROOT));
+    }
+    if (characterId > 0) {
+      FairPlayReportBridge.clearAccountHighRisk("char:" + characterId);
     }
     if ((account != null && !account.isBlank()) || characterId > 0) {
       removed |= resetKey(db, key);
@@ -194,6 +201,7 @@ public final class FairPlayRiskRegistry {
     } else {
       return false;
     }
+    FairPlayReportBridge.clearAccountHighRisk(key);
     Bucket bucket = existingBucket(db);
     if (bucket == null) {
       return false;
@@ -208,7 +216,11 @@ public final class FairPlayRiskRegistry {
       return false;
     }
     String key = keyForTarget(targetType, targetValue);
-    return key != null && resetKey(db, key);
+    if (key == null) {
+      return false;
+    }
+    FairPlayReportBridge.clearAccountHighRisk(key);
+    return resetKey(db, key);
   }
 
   static boolean resetTargetForConnection(
@@ -220,6 +232,7 @@ public final class FairPlayRiskRegistry {
     if (key == null) {
       return false;
     }
+    FairPlayReportBridge.clearAccountHighRisk(key);
     Path connPath = sqlitePath(connection);
     if (connPath == null) {
       return false;
@@ -240,6 +253,7 @@ public final class FairPlayRiskRegistry {
   }
 
   private static boolean resetKey(Database db, String key) {
+    FairPlayReportBridge.clearAccountHighRisk(key);
     Bucket bucket;
     synchronized (TABLE) {
       bucket = TABLE.get(db);
