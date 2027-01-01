@@ -42,6 +42,8 @@ public final class StockIdentity {
       """;
   private static final String BY_ROW = "SELECT " + SERIAL
       + " FROM character_inventory WHERE id=? AND character_id=?";
+  private static final String COUNT_IN_INVENTORY =
+      "SELECT count(*) FROM character_inventory WHERE " + SERIAL + " = ?";
   private static final String CHECK_ROW = "SELECT count(*) FROM character_inventory "
       + "WHERE character_id=? AND " + SERIAL + "=? AND stack_count=? AND item_id=?";
 
@@ -77,6 +79,14 @@ public final class StockIdentity {
   public static void verify(Connection connection, long uid, int expected) throws SQLException {
     if (uid == 0 || countActiveCustody(connection, uid) != expected) {
       throw new BusinessRejectionException("Non-unique or absent stock identity");
+    }
+  }
+
+  public static void assertTransferredToCustody(Connection connection, long uid)
+      throws SQLException {
+    verify(connection, uid, 1);
+    if (scalar(connection, COUNT_IN_INVENTORY, uid) != 0) {
+      throw new BusinessRejectionException("Stock identity still present in character_inventory");
     }
   }
 

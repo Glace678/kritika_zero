@@ -137,9 +137,9 @@ public final class L135TownStackSaleBuybackTest {
     check(res.outcome() == Outcome.COMMITTED, "case1 0xFA1F batch sell committed");
     check(res.primaryId() == 1350L, "case1 batch sell total gold 600+750=1350");
     check(
-        scalar(obs, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key IS NULL")
-            == 1,
-        "case1 0xFA1F tx recorded with null request_key");
+        scalar(obs, "SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key LIKE 'town-full:sell:%'")
+            == 2,
+        "case1 0xFA1F txs recorded with per-ticket town-full:sell request_key");
 
     var buyBack = new BuyBackService(db);
     List<BuyBackService.Offer> offers = buyBack.list(OWNER, VENDOR);
