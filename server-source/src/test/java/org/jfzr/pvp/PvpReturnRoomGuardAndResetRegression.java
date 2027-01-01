@@ -111,6 +111,9 @@ public final class PvpReturnRoomGuardAndResetRegression {
     int prelimRoom2 = runPrelimMatch(dao, 7203, "TournC", 7204, "TournD", now + 1_000L);
     assertRoomReturnBlocked(db, dao, prelimRoom2, 7203, "TournC", "锦标赛预选房2");
 
+    check(PvpMatchService.openTournamentFinals(dao, 1, now + 1_500L).success(),
+        "预选赛结束后开启锦标赛决赛阶段");
+
     var join1 = PvpMatchService.joinTournamentFinalsRoom(dao, 1, 7201, "TournA");
     var join2 = PvpMatchService.joinTournamentFinalsRoom(dao, 1, 7203, "TournC");
     check(join1.success() && join2.success() && join2.room() != null, "锦标赛决赛房应创建并开战");

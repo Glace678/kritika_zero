@@ -187,6 +187,9 @@ public final class PvpTournamentStateMachineRegression {
     check("QUALIFIED_FINALS".equals(entryState(dao, 1001)), "Alpha qualified finals");
     check("QUALIFIED_FINALS".equals(entryState(dao, 1003)), "Gamma qualified finals");
     check("REGISTERED".equals(entryState(dao, 1002)), "Beta remains registered");
+    check(Integer.valueOf(1).equals(send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM).get("Result")),
+        "Alpha rejected from finals room before openTournamentFinals");
+    check(PvpMatchService.openTournamentFinals(dao, 1).success(), "open tournament finals");
 
     // 3. 决赛准入与 RoomInfo 载荷
     check(Integer.valueOf(1).equals(send(dao, 1002, "Beta", PvpMatchService.OP_JOIN_FINALS_ROOM).get("Result")),
@@ -331,6 +334,7 @@ public final class PvpTournamentStateMachineRegression {
     playPrelimPair(dao, 1001, "Alpha", 1002, "Beta");
     playPrelimPair(dao, 1003, "Gamma", 1004, "Delta");
     playPrelimPair(dao, 1003, "Gamma", 1004, "Delta");
+    check(PvpMatchService.openTournamentFinals(dao, 1).success(), "draw-suite open tournament finals");
 
     Map<String, Object> firstAlpha = send(dao, 1001, "Alpha", PvpMatchService.OP_JOIN_FINALS_ROOM);
     check(Integer.valueOf(0).equals(firstAlpha.get("Result")), "draw-suite Alpha enters finals room 1");
