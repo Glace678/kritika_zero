@@ -66,12 +66,100 @@ public final class P12PuzzleEventRegression {
       verifyExpiredPuzzleItemFiltering(tempDir.resolve("puzzle-expiry.db"));
       verifyAtomicRollbacks(dbPath);
       verifyMalformedRejection(dbPath);
+      verifyPuzzleAttendanceFailClosed(tempDir);
       System.out.println("{\"p12PuzzleAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(tempDir);
+    }
+  }
+
+  private static void verifyPuzzleAttendanceFailClosed(Path tempDir) throws Exception {
+    verifyPuzzleAttendanceFailClosedScenario(tempDir, "missing-inventory", false, true);
+    verifyPuzzleAttendanceFailClosedScenario(tempDir, "missing-iteminfo", true, false);
+  }
+
+  private static void verifyPuzzleAttendanceFailClosedScenario(
+      Path tempDir, String scenario, boolean withInventory, boolean withItemInfo)
+      throws Exception {
+    Path fcDb = tempDir.resolve("puzzle-attendance-fc-" + scenario + ".db");
+    int actorId = 9601;
+    try (Database database = new Database(fcDb.toString())) {
+      try {
+        try (Connection conn = database.open(); Statement st = conn.createStatement()) {
+          st.execute(
+              "CREATE TABLE game_character("
+                  + "id INTEGER PRIMARY KEY, name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 60, "
+                  + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+          st.execute("INSERT INTO game_character VALUES (" + actorId + ", 'PuzzleFc', 60, 1000, 0)");
+          if (withInventory) {
+            st.execute(
+                "CREATE TABLE character_inventory("
+                    + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                    + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+                    + "item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+                    + "tab INTEGER NOT NULL, item_row_id INTEGER NOT NULL, "
+                    + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0, "
+                    + "enhance_level INTEGER NOT NULL DEFAULT 0, durability REAL NOT NULL DEFAULT 100, "
+                    + "grade TEXT NOT NULL DEFAULT 'NORMAL', option_choice TEXT NOT NULL DEFAULT '')");
+          }
+          st.execute(
+              "CREATE TABLE character_inventory_expansion("
+                  + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+          st.execute(
+              "CREATE TABLE InventoryExtendLevelInfo("
+                  + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+          st.execute("INSERT INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 24, 0)");
+          st.execute(
+              "CREATE TABLE inventory_tab_map("
+                  + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+          st.execute("INSERT INTO inventory_tab_map VALUES ('MATERIAL', 2, 'ROLE')");
+          st.execute(
+              "CREATE TABLE ItemInfo("
+                  + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+                  + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+                  + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+          if (withItemInfo) {
+            st.execute(
+                "INSERT INTO ItemInfo VALUES (102, '"
+                    + P12PuzzleEventService.ATTENDANCE_REWARD_ITEM_ID
+                    + "', 'MATERIAL', 999, 0, 'NORMAL', 100.0)");
+          }
+        }
+        P12WaveStateDao dao = new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+        P12EventConfigStore.configureWindow(dao, "PUZZLE_FC", true, 0L, 0L);
+        Map<String, Object> overrides = new HashMap<>();
+        boolean rejected = false;
+        try {
+          P12PuzzleEventService.handleActivePuzzleAttendance(
+              dao,
+              actorId,
+              new Packet(
+                  P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE,
+                  RoleListBuilder.wstr("PUZZLE_FC")),
+              overrides);
+        } catch (BusinessRejectionException expected) {
+          rejected = true;
+        }
+        check(rejected, scenario + " 0xA5C7 throws BusinessRejectionException");
+        check(
+            !overrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            scenario + " 0xA5C7 writes no STOCK_INVENTORY_SYNC_KEY");
+        try (Connection conn = database.open();
+            PreparedStatement ps =
+                conn.prepareStatement("SELECT COUNT(*) FROM p12_puzzle_attendance");
+            ResultSet rs = ps.executeQuery()) {
+          check(rs.next() && rs.getInt(1) == 0, scenario + " 0xA5C7 rolls back p12_puzzle_attendance");
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(fcDb);
+      Files.deleteIfExists(Path.of(fcDb + "-wal"));
+      Files.deleteIfExists(Path.of(fcDb + "-shm"));
     }
   }
 

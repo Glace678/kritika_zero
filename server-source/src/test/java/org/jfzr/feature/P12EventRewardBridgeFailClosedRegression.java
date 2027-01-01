@@ -125,6 +125,9 @@ public final class P12EventRewardBridgeFailClosedRegression {
     P12OnTimeAndPeriodEventService.configureReward(dao, "evt_keep", 0, "Event_OnTime_Box", 1, 500L, 0);
     P12EventConfigStore.configureWindow(dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, true, 0L, 0L);
     P12EventConfigStore.configureWindow(dao, P12SocialActivityEventService.EVENT_KEY_RECOMMEND_FRIEND, true, 0L, 0L);
+    P12EventConfigStore.configureWindow(dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, 0L, 0L);
+    P12EventConfigStore.configureWindow(dao, P12ConfiguredEventService.SCHOOL_DEFAULT_KEY, true, 0L, 0L);
+    P12EventConfigStore.configureWindow(dao, "school:Campus", true, 0L, 0L);
     P12EventConfigStore.configureWindow(dao, P12PreventLeavingTimeAttackService.EVENT_KEY_PREVENT_LEAVING, true, 0L, 0L);
     P12PreventLeavingTimeAttackService.markReady(dao, CHAR_ACTOR, 3_600_000L, NOW_MS);
     P12BingoEventService.ensureSchema(db);

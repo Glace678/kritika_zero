@@ -189,6 +189,12 @@ public final class P12ConfiguredEventService {
     require(
         P12EventConfigStore.isEventActiveInTx(connection, configKey, nowMillis),
         "unregistered or inactive school attendance event");
+    P12EventRewardBridge.requireFullRewardSchemaInTx(connection);
+    P12EventRewardBridge.requireStockCharacterInTx(connection, characterId);
+    String usableItem =
+        P12EventRewardSupport.findFirstUsableItem(
+            connection, P12EventRewardSupport.DEFAULT_REWARD_ITEM);
+    require(!usableItem.isEmpty(), "school attendance reward item missing in catalog");
     CommunityIdentity actor = CommunityIdentity.owner(connection, session);
     require(actor.characterId() == characterId, "attendance owner changed");
     int attendCount =
@@ -197,32 +203,21 @@ public final class P12ConfiguredEventService {
     int dayTier = ((attendCount - 1) % 7) + 1;
     int itemQty = dayTier == 7 ? 3 : 1;
     long goldReward = 500L * dayTier;
-    List<FeatureDb.InventoryChange> changes = List.of();
-    String grantedItem = "";
-    int grantedQty = 0;
-    String usableItem =
-        P12EventRewardSupport.findFirstUsableItem(
-            connection, P12EventRewardSupport.DEFAULT_REWARD_ITEM);
-    if (!usableItem.isEmpty()) {
-      changes = P12EventRewardSupport.grantItemStrict(connection, characterId, usableItem, itemQty);
-      grantedItem = usableItem;
-      grantedQty = itemQty;
-    }
+    List<FeatureDb.InventoryChange> changes =
+        P12EventRewardSupport.grantItemStrict(connection, characterId, usableItem, itemQty);
     boolean goldUpdated =
         P12EventRewardSupport.grantGoldStrict(connection, characterId, goldReward);
-    if (!changes.isEmpty() || goldUpdated) {
-      P12EventRewardSupport.insertRewardLedger(
-          connection,
-          characterId,
-          opcode,
-          configKey,
-          0L,
-          1,
-          grantedItem,
-          grantedQty,
-          P12EventRewardSupport.STATUS_GRANTED,
-          nowMillis);
-    }
+    P12EventRewardSupport.insertRewardLedger(
+        connection,
+        characterId,
+        opcode,
+        configKey,
+        0L,
+        1,
+        usableItem,
+        itemQty,
+        P12EventRewardSupport.STATUS_GRANTED,
+        nowMillis);
     return new SchoolOutcome(attendCount, changes, goldUpdated);
   }
 

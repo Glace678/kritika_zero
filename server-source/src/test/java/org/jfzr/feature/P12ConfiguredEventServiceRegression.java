@@ -440,6 +440,67 @@ public final class P12ConfiguredEventServiceRegression {
     Files.deleteIfExists(dir);
   }
 
+  private static void testSchoolAttendanceFailClosedMissingInventoryAndCatalog() throws Exception {
+    verifySchoolAttendanceFailClosedScenario("missing-inventory", false, true);
+    verifySchoolAttendanceFailClosedScenario("missing-iteminfo", true, false);
+  }
+
+  private static void verifySchoolAttendanceFailClosedScenario(
+      String scenario, boolean withInventory, boolean withItemInfo) throws Exception {
+    Path dir = Files.createTempDirectory("p12-school-fc-" + scenario + "-");
+    Path dbPath = dir.resolve("school_fc.db");
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedFullSchema(db);
+        if (!withInventory) {
+          exec(db, "DROP TABLE character_inventory");
+        }
+        if (!withItemInfo) {
+          exec(db, "DELETE FROM ItemInfo WHERE Id = '" + P12EventRewardSupport.DEFAULT_REWARD_ITEM + "'");
+        }
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        Session alice = makeSession(101, 1001L, "Alice");
+        long now = System.currentTimeMillis();
+        P12EventConfigStore.configureWindow(
+            dao, P12ConfiguredEventService.SCHOOL_DEFAULT_KEY, true, now - 60_000L, now + 60_000L);
+        P12EventConfigStore.configureWindow(
+            dao, "school:Campus", true, now - 60_000L, now + 60_000L);
+        P12ConfiguredEventService service = new P12ConfiguredEventService(Clock.systemUTC());
+        long goldBefore = goldOf(db, 101);
+
+        boolean v1Rejected = false;
+        try {
+          service.handleSchoolAttendance(
+              dao, 101, alice, new Packet(P12EventSessionService.OP_SCHOOL_ATTENDANCE_V1, new byte[0]),
+              new LinkedHashMap<>());
+        } catch (P12WaveStateDao.BusinessRejectionException expected) {
+          v1Rejected = true;
+        }
+        check(v1Rejected, scenario + " 0xD634 throws BusinessRejectionException");
+
+        boolean v2Rejected = false;
+        try {
+          service.handleSchoolAttendance(
+              dao, 101, alice,
+              new Packet(P12EventSessionService.OP_SCHOOL_ATTENDANCE_V2, RoleListBuilder.wstr("Campus")),
+              new LinkedHashMap<>());
+        } catch (P12WaveStateDao.BusinessRejectionException expected) {
+          v2Rejected = true;
+        }
+        check(v2Rejected, scenario + " 0x8E56 throws BusinessRejectionException");
+        check(goldOf(db, 101) == goldBefore, scenario + " 0xD634/0x8E56 rolls back gold");
+        check(queryLong(db, "SELECT count(*) FROM p14_school_attendance") == 0,
+            scenario + " 0xD634/0x8E56 writes 0 p14_school_attendance rows");
+        check(queryLong(db, "SELECT count(*) FROM p12_event_reward_ledger") == 0,
+            scenario + " 0xD634/0x8E56 writes 0 p12_event_reward_ledger rows");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      deleteTempDb(dir, dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("p12-configured-events-");
     Path dbPath = dir.resolve("events.db");
@@ -460,6 +521,7 @@ public final class P12ConfiguredEventServiceRegression {
       deleteTempDb(dir, dbPath);
     }
     testLuckyDrawNoSilentLedgerOnly();
+    testSchoolAttendanceFailClosedMissingInventoryAndCatalog();
     System.out.println("{\"p12ConfiguredEventServiceAssertions\":" + CHECKS.get() + ",\"status\":\"PASS\"}");
   }
 }

@@ -19,8 +19,6 @@ import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
-import org.jfzr.data.dao.RewardInventory;
-import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.social.community.SocialBody;
@@ -550,8 +548,14 @@ public final class P12MinigameEventService {
       }
     }
     grantProgressAndGold(connection, characterId, REWARD_GENERIC, GENERIC_GOLD_REWARD, 1, nowMillis);
-    List<FeatureDb.InventoryChange> items = grantStockItemIfAvailable(
-        connection, characterId, REWARD_ITEM_GENERIC, 1);
+    List<FeatureDb.InventoryChange> items =
+        P12EventRewardBridge.grantRewardItemChangesInTx(
+            connection,
+            characterId,
+            REWARD_ITEM_GENERIC,
+            1,
+            null,
+            "inventory full for minigame reward");
     return new ClaimSync(true, items);
   }
 
@@ -572,8 +576,14 @@ public final class P12MinigameEventService {
         REWARD_ITEM_BUILDING, 1, BUILDING_EVENT_BONUS_GOLD, nowMillis);
     grantProgressAndGold(
         connection, characterId, REWARD_BUILDING, BUILDING_EVENT_BONUS_GOLD, 1, nowMillis);
-    List<FeatureDb.InventoryChange> items = grantStockItemIfAvailable(
-        connection, characterId, REWARD_ITEM_BUILDING, 1);
+    List<FeatureDb.InventoryChange> items =
+        P12EventRewardBridge.grantRewardItemChangesInTx(
+            connection,
+            characterId,
+            REWARD_ITEM_BUILDING,
+            1,
+            null,
+            "inventory full for minigame reward");
     return new ClaimSync(true, items);
   }
 
@@ -604,38 +614,6 @@ public final class P12MinigameEventService {
       if (stmt.executeUpdate() != 1) {
         throw new BusinessRejectionException("minigame reward already claimed today: " + gameType);
       }
-    }
-  }
-
-  private static List<FeatureDb.InventoryChange> grantStockItemIfAvailable(
-      Connection connection, int characterId, String itemId, int count) throws SQLException {
-    if (!P12StockSaveBridge.isEnabled()
-        || !TradeModels.tableExists(connection, "character_inventory")
-        || !TradeModels.tableExists(connection, "character_inventory_expansion")
-        || !TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
-        || !TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.tableExists(connection, "inventory_tab_map")) {
-      return List.of();
-    }
-    String sql =
-        "SELECT 1 FROM ItemInfo i JOIN inventory_tab_map m ON m.code = i.InventoryTab "
-            + "AND m.code <> 'PENDING' WHERE i.Id = ? LIMIT 1";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setString(1, itemId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next()) {
-          return List.of();
-        }
-      }
-    }
-    try {
-      return RewardInventory.give(connection, characterId, itemId, count);
-    } catch (RewardInventory.Full full) {
-      throw new BusinessRejectionException("inventory full for minigame reward");
-    } catch (SQLException sqlFailure) {
-      throw sqlFailure;
-    } catch (Exception failure) {
-      throw new BusinessRejectionException("minigame reward grant failed: " + failure.getMessage());
     }
   }
 

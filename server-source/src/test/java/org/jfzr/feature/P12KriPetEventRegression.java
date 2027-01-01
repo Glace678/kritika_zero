@@ -711,6 +711,13 @@ public final class P12KriPetEventRegression {
                   + "repeat_count INTEGER NOT NULL DEFAULT 0,"
                   + "PRIMARY KEY(owner, slot))");
         }
+        seedInventoryTable(database);
+        try (Connection connection = database.open();
+            Statement statement = connection.createStatement()) {
+          statement.execute(
+              "INSERT OR IGNORE INTO game_character(id, name, level, gold, dia) "
+                  + "VALUES (205, 'KriPetEve', 60, 0, 0)");
+        }
         Session eve = makeSession(205, "KriPetEve");
         P12WaveStateDao dao =
             new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
@@ -875,6 +882,41 @@ public final class P12KriPetEventRegression {
     }
   }
 
+  private static void verifyMissingInventoryFailClosed(Path tempDir) throws Exception {
+    Path fcDb = tempDir.resolve("kripet-missing-inventory.db");
+    int charId = 399;
+    try (Database database = new Database(fcDb.toString())) {
+      try {
+        P12WaveStateDao dao =
+            new P12WaveStateDao(database, P12WaveRouter.batchEngineFor(database));
+        P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, true, 0L, 0L);
+
+        Map<String, Object> feedOv = new LinkedHashMap<>();
+        P12KriPetEventService.useExpCard(dao, charId, new Packet(OP_FEED, feedBody(1, 1)), feedOv);
+        check(
+            asInt(feedOv, "Result") == P12KriPetEventService.RESULT_INVALID_REQUEST,
+            "missing character_inventory 0xF695 rejected with RESULT_INVALID_REQUEST");
+        check(
+            !feedOv.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
+            "missing character_inventory 0xF695 writes no STOCK_INVENTORY_SYNC_KEY");
+        try (Connection conn = database.open();
+            PreparedStatement ps =
+                conn.prepareStatement("SELECT COUNT(*) FROM p12_kripet_growth");
+            ResultSet rs = ps.executeQuery()) {
+          check(
+              rs.next() && rs.getInt(1) == 0,
+              "missing character_inventory 0xF695 writes 0 p12_kripet_growth rows");
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(database);
+      }
+    } finally {
+      Files.deleteIfExists(fcDb);
+      Files.deleteIfExists(Path.of(fcDb + "-wal"));
+      Files.deleteIfExists(Path.of(fcDb + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-kripet-regression-");
     Path dbPath = tempDir.resolve("kripet.db");
@@ -901,6 +943,7 @@ public final class P12KriPetEventRegression {
       verifyReloginAndRollback(dbPath);
       verifyRealEvolutionRewardAndFullBagRollback(tempDir);
       verifySlotExpireAndExpeditionHardening(tempDir);
+      verifyMissingInventoryFailClosed(tempDir);
       System.out.println("{\"p12KriPetAssertions\":" + assertions.get() + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);
