@@ -354,10 +354,7 @@ public final class AuctionEscrow {
     if (characterId <= 0L) {
       return false;
     }
-    String sql = TradeModels.columnExists(conn, "game_character", "delete_at")
-        ? "SELECT 1 FROM game_character WHERE id=? AND delete_at IS NULL LIMIT 1"
-        : "SELECT 1 FROM game_character WHERE id=? LIMIT 1";
-    try (var query = conn.prepareStatement(sql)) {
+    try (var query = conn.prepareStatement("SELECT 1 FROM game_character WHERE id=? LIMIT 1")) {
       query.setLong(1, characterId);
       try (var rows = query.executeQuery()) {
         return rows.next();
