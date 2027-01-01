@@ -609,6 +609,23 @@ public final class GuildCompetitionAndRankRegression {
       var stage2 = rounds.stream().filter(r -> "CompStage_02".equals(r.stageId())).findFirst().orElseThrow();
       require(stage2.attemptCount() == GuildCompetitionStore.MAX_STAGE_ATTEMPTS,
           "4th attempt rejected; attempt_count capped at 3");
+      int roundRowsBeforeForged = rounds.size();
+      byte[] forgedRound = new PacketWriter()
+          .bytes(RoleListBuilder.wstr("CompStage_02")).u32(999).toByteArray();
+      byte[] zeroRound = new PacketWriter()
+          .bytes(RoleListBuilder.wstr("CompStage_02")).u32(0).toByteArray();
+      byte[] forgedStage = new PacketWriter()
+          .bytes(RoleListBuilder.wstr("ForgedStage_XYZ")).u32(1).toByteArray();
+      for (byte[] badBody : List.of(forgedRound, zeroRound, forgedStage)) {
+        P12WaveRouter.dispatch(
+            db, session, new Packet(GuildExpeditionService.OP_GUILD_COMP_START_STAGE, badBody),
+            pkt -> {});
+      }
+      P12WaveRouter.flushBatchEngine(db);
+      var roundsAfterForged = GuildCompetitionStore.loadRounds(
+          conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, 100L);
+      require(roundsAfterForged.size() == roundRowsBeforeForged,
+          "forged roundNo=999/0 or unknown stageId must write 0 rows to guild_comp_round");
     }
     // Round 1 now has CompStage_01 (resultCode=1, myScore=120, oppScore=95) + CompStage_02 (resultCode=0).
     // Verify 0x2C44 RoundResults does NOT overwrite resultCode=1 with 0.

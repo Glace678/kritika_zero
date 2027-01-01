@@ -5,9 +5,13 @@
 package org.jfzr.pvp;
 
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -31,6 +35,12 @@ final class GuildCompetitionService {
   static final int RESULT_NO_AUTHORITY = 3;
   static final int RESULT_THRESHOLD_NOT_MET = 4;
   static final int RESULT_NOT_APPLIED = 5;
+  static final int RESULT_INVALID_REQUEST = 6;
+  static final String PROP_ALLOWED_STAGES = "jfzr.l072.comp.allowedStages";
+  static final Set<String> DEFAULT_ALLOWED_STAGES = Set.of(
+      "GuildCompStage01", "GuildCompStage02", "GuildCompStage03", "GuildCompStage04",
+      "CompStage_01", "CompStage_02", "CompStage_03", "CompStage_04",
+      "STAGE_COMP_01", "STAGE_COMP_02", "STAGE_COMP_03", "STAGE_BOSS_FINAL");
 
   private GuildCompetitionService() {}
 
@@ -138,6 +148,11 @@ final class GuildCompetitionService {
       if (actor.novice()) {
         return RESULT_NOVICE_GUILD;
       }
+      if (!GuildCompetitionStore.isValidStageAttempt(
+          conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, actor.guildId(),
+          req.roundNo(), req.stageId())) {
+        return RESULT_INVALID_REQUEST;
+      }
       boolean started = GuildCompetitionStore.recordStageAttempt(
           conn, GuildCompetitionStore.DEFAULT_SEASON_KEY, actor.guildId(),
           req.roundNo(), req.stageId());
@@ -149,6 +164,36 @@ final class GuildCompetitionService {
     overrides.put("Result", result);
     if (result == RESULT_OK && syncedGuildId[0] > 0L) {
       GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    }
+  }
+
+  static Set<String> loadAllowedStages(Connection conn) throws SQLException {
+    String configured = readRuleText(conn, "GuildCompetitionAllowedStages");
+    if (configured == null || configured.isBlank()) {
+      configured = System.getProperty(PROP_ALLOWED_STAGES);
+    }
+    if (configured == null || configured.isBlank()) {
+      return DEFAULT_ALLOWED_STAGES;
+    }
+    Set<String> parsed = new LinkedHashSet<>();
+    for (String token : configured.split(",")) {
+      String trimmed = token.trim();
+      if (!trimmed.isEmpty()) {
+        parsed.add(trimmed);
+      }
+    }
+    return parsed.isEmpty() ? DEFAULT_ALLOWED_STAGES : Set.copyOf(parsed);
+  }
+
+  private static String readRuleText(Connection conn, String key) throws SQLException {
+    if (conn == null || !PvpMatchService.hasTable(conn, "guild_rule")) {
+      return null;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT value FROM guild_rule WHERE key = ?")) {
+      ps.setString(1, key);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : null;
+      }
     }
   }
 

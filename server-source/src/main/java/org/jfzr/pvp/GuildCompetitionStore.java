@@ -11,8 +11,10 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.OpcodeHash;
+import org.jfzr.redteam.guards.L072_GuildRankingCompGuard;
 
 public final class GuildCompetitionStore {
   public static final String DEFAULT_SEASON_KEY = "CURRENT";
@@ -239,7 +241,7 @@ public final class GuildCompetitionStore {
   public static boolean recordStageAttempt(
       Connection conn, String seasonKey, long guildId, int roundNo, String stageId)
       throws SQLException {
-    if (stageId == null || stageId.isBlank()) {
+    if (!isValidStageAttempt(conn, seasonKey, guildId, roundNo, stageId)) {
       return false;
     }
     ensureSchema(conn);
@@ -248,7 +250,6 @@ public final class GuildCompetitionStore {
       return false;
     }
     long now = System.currentTimeMillis();
-    int safeRound = Math.max(1, roundNo);
     String sql = "INSERT INTO guild_comp_round(season_key,guild_id,opponent_guild_id,round_no,"
         + "stage_id,stage_hash,clear_time_ms,my_score,opponent_score,result_code,"
         + "victory_guild,history_note,attempt_count,updated_at) "
@@ -262,7 +263,7 @@ public final class GuildCompetitionStore {
       ps.setString(1, seasonKey);
       ps.setLong(2, guildId);
       ps.setLong(3, entry.opponentGuildId());
-      ps.setInt(4, safeRound);
+      ps.setInt(4, roundNo);
       ps.setString(5, stageId);
       ps.setInt(6, OpcodeHash.hash16(stageId));
       ps.setLong(7, now);
@@ -281,6 +282,38 @@ public final class GuildCompetitionStore {
       up.executeUpdate();
     }
     return true;
+  }
+
+  public static boolean isValidStageAttempt(
+      Connection conn, String seasonKey, long guildId, int roundNo, String stageId)
+      throws SQLException {
+    int maxRound = readRuleInt(
+        conn, "GuildCompetitionMaxRound", L072_GuildRankingCompGuard.DEFAULT_MAX_ROUND);
+    Set<String> allowedStages = GuildCompetitionService.loadAllowedStages(conn);
+    int existingAttempts = readExistingStageAttempts(conn, seasonKey, guildId, roundNo, stageId);
+    return L072_GuildRankingCompGuard.validateCompetitionAttempt(
+        existingAttempts, MAX_STAGE_ATTEMPTS, roundNo,
+        L072_GuildRankingCompGuard.DEFAULT_MIN_ROUND, maxRound, stageId, allowedStages);
+  }
+
+  private static int readExistingStageAttempts(
+      Connection conn, String seasonKey, long guildId, int roundNo, String stageId)
+      throws SQLException {
+    if (guildId <= 0L || stageId == null || !PvpMatchService.hasTable(conn, TABLE_ROUND)
+        || !hasColumn(conn, TABLE_ROUND, "attempt_count")) {
+      return 0;
+    }
+    String sql = "SELECT attempt_count FROM guild_comp_round "
+        + "WHERE season_key=? AND guild_id=? AND round_no=? AND stage_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, seasonKey);
+      ps.setLong(2, guildId);
+      ps.setInt(3, roundNo);
+      ps.setString(4, stageId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
+      }
+    }
   }
 
   private static boolean canStartStage(CompEntry entry) {

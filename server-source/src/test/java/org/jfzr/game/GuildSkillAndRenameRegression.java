@@ -144,6 +144,32 @@ public final class GuildSkillAndRenameRegression {
       check(queryInt(db, "SELECT buff_active FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'") == 1,
           "re-extend reactivates buff_active=1");
 
+      // 连续 100 次续期：必须封顶且不发生 long 溢出
+      long prevExp = expAfterReExtend;
+      for (int i = 0; i < 100; i++) {
+        dispatchP12(db, master, 0x3D31, wstr("GUILD_ATK_01"));
+        long curExp = queryLong(db,
+            "SELECT expiration_time_ms FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'");
+        long maxAllowed = System.currentTimeMillis()
+            + (long) SoloGuildProgress.MAX_SKILL_EXTENSION_CYCLES * GuildDao.DEFAULT_SKILL_DURATION_MS + 10_000L;
+        check(curExp >= prevExp && curExp > 0L && curExp <= maxAllowed
+            && curExp <= SoloGuildProgress.MAX_SAFE_APPLE_EPOCH_MS,
+            "100x extend must remain bounded and never overflow at iter=" + i);
+        prevExp = curExp;
+      }
+      long fixedNow = System.currentTimeMillis();
+      int rejectedAtCap = 0;
+      try (Connection conn = db.open()) {
+        for (int i = 0; i < 100; i++) {
+          var res = SoloGuildProgress.extendSkillExpiration(
+              conn, 101L, "AlphaGuild", "GUILD_ATK_01", fixedNow);
+          if (res.result() != 0) {
+            rejectedAtCap++;
+          }
+        }
+      }
+      check(rejectedAtCap >= 98, "100x fixed-clock extend must hit 3-cycle cap and reject excess calls");
+
       // 技能重置 0x78E9 -> 0x502E：清零并返还 UsedSp，可重新学习
       Packet resetReply = dispatchP12(db, master, 0x78E9, new byte[0]);
       check(resetReply != null && resetReply.opcode() == 0x502E, "0x78E9 emits 0x502E");

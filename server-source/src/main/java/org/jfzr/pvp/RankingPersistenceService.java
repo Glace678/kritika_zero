@@ -21,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.redteam.guards.L072_GuildRankingCompGuard;
 import org.jfzr.data.dao.TransactionRollback;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
@@ -701,24 +702,38 @@ public final class RankingPersistenceService {
     boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
     boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
     boolean hasSeason = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "season_key");
-    String sql = buildGuildRankBaseSql(hasComp, hasMembers, hasSeason)
+    boolean hasGuildId = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "guild_id");
+    String sql = buildGuildRankBaseSql(hasComp, hasMembers, hasSeason, hasGuildId)
         + " ORDER BY total_score DESC, g.level DESC, g.id ASC LIMIT ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      int idx = bindGuildScoreParams(ps, hasComp, hasMembers, hasSeason, mode, seasonKey);
+      int idx = bindGuildScoreParams(ps, hasComp, hasMembers, hasSeason, hasGuildId, mode, seasonKey);
       ps.setInt(idx, limit);
       return OrderedResults.read(ps, (row, rank) -> new GuildRankEntry(rank,
           row.getInt(1), row.getString(2), row.getInt(3), row.getString(4), row.getLong(5), row.getInt(6)));
     }
   }
 
-  private static String buildGuildRankBaseSql(boolean hasComp, boolean hasMembers, boolean hasSeason) {
+  private static String buildGuildRankBaseSql(
+      boolean hasComp, boolean hasMembers, boolean hasSeason, boolean hasGuildId) {
     String scoreJoin = "";
     String scoreCol = "0";
-    if (hasComp && hasMembers) {
+    if (hasComp && (hasGuildId || hasMembers)) {
       String seasonClause = hasSeason ? " AND c.season_key=?" : "";
-      scoreJoin = " LEFT JOIN (SELECT gm.guild_id, SUM(c.score) AS total_score "
-          + "FROM guild_member gm JOIN p12_guild_competition c ON c.character_id=gm.character_id "
-          + "WHERE c.mode=?" + seasonClause + " GROUP BY gm.guild_id) s ON s.guild_id=g.id";
+      if (hasGuildId) {
+        String groupExpr = hasMembers
+            ? L072_GuildRankingCompGuard.resolveCompGuildGroupExpr(true)
+            : "c.guild_id";
+        String memberJoin = hasMembers ? " LEFT JOIN guild_member gm ON gm.character_id=c.character_id" : "";
+        scoreJoin = " LEFT JOIN (SELECT " + groupExpr + " AS guild_id, SUM(c.score) AS total_score "
+            + "FROM p12_guild_competition c" + memberJoin
+            + " WHERE c.mode=?" + seasonClause + " AND " + groupExpr + ">0 "
+            + "GROUP BY " + groupExpr + ") s ON s.guild_id=g.id";
+      } else {
+        String groupExpr = L072_GuildRankingCompGuard.resolveCompGuildGroupExpr(false);
+        scoreJoin = " LEFT JOIN (SELECT " + groupExpr + " AS guild_id, SUM(c.score) AS total_score "
+            + "FROM guild_member gm JOIN p12_guild_competition c ON c.character_id=gm.character_id "
+            + "WHERE c.mode=?" + seasonClause + " GROUP BY " + groupExpr + ") s ON s.guild_id=g.id";
+      }
       scoreCol = "COALESCE(s.total_score, 0)";
     }
     String countJoin = hasMembers
@@ -733,9 +748,9 @@ public final class RankingPersistenceService {
 
   private static int bindGuildScoreParams(
       PreparedStatement ps, boolean hasComp, boolean hasMembers, boolean hasSeason,
-      String mode, String seasonKey) throws SQLException {
+      boolean hasGuildId, String mode, String seasonKey) throws SQLException {
     int idx = 1;
-    if (hasComp && hasMembers) {
+    if (hasComp && (hasGuildId || hasMembers)) {
       ps.setString(idx++, mode);
       if (hasSeason) {
         ps.setString(idx++, seasonKey);
@@ -1823,15 +1838,31 @@ public final class RankingPersistenceService {
 
   private static Map<Integer, Long> queryGuildWarPoints(Connection conn, String seasonKey)
       throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "p12_guild_competition")
-        || !PvpMatchService.hasTable(conn, "guild_member")) {
+    if (!PvpMatchService.hasTable(conn, "p12_guild_competition")) {
+      return Map.of();
+    }
+    boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
+    boolean hasGuildId = TradeModels.columnExists(conn, "p12_guild_competition", "guild_id");
+    if (!hasGuildId && !hasMembers) {
       return Map.of();
     }
     boolean hasSeason = TradeModels.columnExists(conn, "p12_guild_competition", "season_key");
     String seasonClause = hasSeason ? " AND c.season_key=?" : "";
-    String sql = "SELECT gm.guild_id, COALESCE(SUM(c.score), 0) "
-        + "FROM guild_member gm JOIN p12_guild_competition c ON c.character_id=gm.character_id "
-        + "WHERE c.mode=?" + seasonClause + " GROUP BY gm.guild_id";
+    String sql;
+    if (hasGuildId) {
+      String groupExpr = hasMembers
+          ? L072_GuildRankingCompGuard.resolveCompGuildGroupExpr(true)
+          : "c.guild_id";
+      String memberJoin = hasMembers ? " LEFT JOIN guild_member gm ON gm.character_id=c.character_id" : "";
+      sql = "SELECT " + groupExpr + " AS gid, COALESCE(SUM(c.score), 0) "
+          + "FROM p12_guild_competition c" + memberJoin
+          + " WHERE c.mode=?" + seasonClause + " AND " + groupExpr + ">0 GROUP BY gid";
+    } else {
+      String groupExpr = L072_GuildRankingCompGuard.resolveCompGuildGroupExpr(false);
+      sql = "SELECT " + groupExpr + ", COALESCE(SUM(c.score), 0) "
+          + "FROM guild_member gm JOIN p12_guild_competition c ON c.character_id=gm.character_id "
+          + "WHERE c.mode=?" + seasonClause + " GROUP BY " + groupExpr;
+    }
     Map<Integer, Long> points = new HashMap<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, MODE_GUILD_WAR_POINT);
@@ -1877,6 +1908,7 @@ public final class RankingPersistenceService {
     }
     boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
     boolean hasSeason = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "season_key");
+    boolean hasGuildId = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "guild_id");
     boolean hasChars = PvpMatchService.hasTable(conn, "game_character")
         && TradeModels.columnExists(conn, "game_character", "name");
     String nameCol = hasChars ? "COALESCE(ch.name, '')" : "''";
@@ -1884,9 +1916,10 @@ public final class RankingPersistenceService {
     String scoreCol = hasComp ? "COALESCE(c.score, 0)" : "0";
     String stageCol = hasComp ? "COALESCE(c.stage_cleared, 0)" : "0";
     String seasonClause = hasSeason ? " AND c.season_key=?" : "";
+    String guildClause = hasGuildId ? " AND (c.guild_id=0 OR c.guild_id=gm.guild_id)" : "";
     String compJoin = hasComp
         ? " LEFT JOIN p12_guild_competition c ON c.character_id=gm.character_id AND c.mode=?"
-            + seasonClause
+            + seasonClause + guildClause
         : "";
     String sql = "SELECT gm.character_id, " + nameCol + ", " + scoreCol + " AS score, "
         + stageCol + " AS stage_cleared FROM guild_member gm" + charJoin + compJoin
@@ -1964,13 +1997,14 @@ public final class RankingPersistenceService {
     }
     boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
     boolean hasSeason = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "season_key");
-    String baseSql = buildGuildRankBaseSql(hasComp, true, hasSeason);
+    boolean hasGuildId = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "guild_id");
+    String baseSql = buildGuildRankBaseSql(hasComp, true, hasSeason, hasGuildId);
     String sql = "SELECT rank_num, id, guild_id, level, notice_writer, total_score, member_cnt FROM ("
         + "SELECT ROW_NUMBER() OVER (ORDER BY total_score DESC, level DESC, id ASC) AS rank_num, "
         + "id, guild_id, level, notice_writer, total_score, member_cnt FROM (" + baseSql + ")"
         + ") WHERE id = ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      int idx = bindGuildScoreParams(ps, hasComp, true, hasSeason, mode, seasonKey);
+      int idx = bindGuildScoreParams(ps, hasComp, true, hasSeason, hasGuildId, mode, seasonKey);
       ps.setInt(idx, guildId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
@@ -2755,7 +2789,7 @@ public final class RankingPersistenceService {
       throws SQLException {
     boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
     boolean hasGuilds = PvpMatchService.hasTable(conn, "game_guild");
-    String guildExpr = hasMembers ? "COALESCE(gm.guild_id, d.guild_id)" : "d.guild_id";
+    String guildExpr = L072_GuildRankingCompGuard.resolveHistoricalWbGuildExpr(hasMembers);
     String joinClause = (hasMembers ? "LEFT JOIN guild_member gm ON gm.character_id=d.character_id " : "")
         + (hasGuilds ? "LEFT JOIN game_guild g ON g.id=" + guildExpr : "");
     String nameExpr = hasGuilds ? "COALESCE(g.guild_id, '')" : "''";
@@ -2786,20 +2820,26 @@ public final class RankingPersistenceService {
     if (characterId <= 0) {
       return 0L;
     }
+    String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          long historicalGuildId = rs.getLong(1);
+          if (historicalGuildId > 0L) {
+            return historicalGuildId;
+          }
+        }
+      }
+    }
     if (PvpMatchService.hasTable(conn, "guild_member")) {
       Integer memberGuild = loadCharacterGuildId(conn, characterId);
       if (memberGuild != null && memberGuild > 0) {
         return memberGuild;
       }
     }
-    String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
+    return 0L;
   }
 
   private static WbGuildRankRow findGuildRankRow(List<WbGuildRankRow> rows, long guildId) {

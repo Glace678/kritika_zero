@@ -18,6 +18,7 @@ import java.time.ZoneOffset;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +43,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L072_SiegeDonateBidGuard;
 import org.jfzr.session.Session;
 
 public final class GuildExpeditionService {
@@ -120,8 +122,9 @@ public final class GuildExpeditionService {
   public static final int DEFAULT_MAX_SIEGE_ZONE_ID = 1_000;
   public static final int DEFAULT_MAX_SIEGE_BID_POINT = 10_000_000;
   private static final int MAX_SINGLE_DONATE_POINT = DEFAULT_MAX_WEEKLY_DONATE_POINT;
-  public static final long SIEGE_DONATE_GOLD_PER_POINT = 100L;
-  public static final int MAX_WEEKLY_DONATE_POINT = 10_000;
+  public static final long SIEGE_DONATE_GOLD_PER_POINT = DEFAULT_DONATE_GOLD_PER_POINT;
+  public static final int MAX_WEEKLY_DONATE_POINT = DEFAULT_MAX_WEEKLY_DONATE_POINT;
+  private static final Set<Integer> DEFAULT_ALLOWED_SIEGE_ZONES = Set.of(101, 102, 103, 104, 105, 106);
   private static final int MAX_BANNED_SKILLS = 10;
   private static final int SIEGE_AUTHORITY_BIT = 1;
   private static final int NATIVE_TRAILER_BYTES = 3;
@@ -262,8 +265,7 @@ public final class GuildExpeditionService {
         + "attack_win_count INTEGER NOT NULL DEFAULT 0, "
         + "defence_win_count INTEGER NOT NULL DEFAULT 0, "
         + "weekly_donate_war_point INTEGER NOT NULL DEFAULT 0, "
-        + "weekly_donate_war_point_time INTEGER NOT NULL DEFAULT 0, "
-        + "weekly_donate_week_key TEXT NOT NULL DEFAULT '')",
+        + "weekly_donate_war_point_time INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS guild_siege_member_progress ("
         + "guild_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
         + "siege_coin INTEGER NOT NULL DEFAULT 0, "
@@ -271,7 +273,6 @@ public final class GuildExpeditionService {
         + "weekly_siege_point INTEGER NOT NULL DEFAULT 0, "
         + "weekly_donate_coin INTEGER NOT NULL DEFAULT 0, "
         + "weekly_cycle_key TEXT NOT NULL DEFAULT '', "
-        + "weekly_week_key TEXT NOT NULL DEFAULT '', "
         + "attended_zones TEXT NOT NULL DEFAULT '', PRIMARY KEY (guild_id, character_id))",
     "CREATE TABLE IF NOT EXISTS guild_siege_ban_skill ("
         + "guild_id INTEGER NOT NULL, cycle_key TEXT NOT NULL, "
@@ -342,25 +343,8 @@ public final class GuildExpeditionService {
         stmt.execute("ALTER TABLE guild_expedition_run ADD COLUMN week_key TEXT NOT NULL DEFAULT ''");
       }
     }
-    ensureTableColumn(
+    ensureColumn(
         conn, "guild_siege_member_progress", "weekly_cycle_key", "TEXT NOT NULL DEFAULT ''");
-  }
-
-  private static void ensureTableColumn(
-      Connection conn, String tableName, String columnName, String columnDef) throws SQLException {
-    try (Statement stmt = conn.createStatement();
-        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + tableName + ")")) {
-      while (rs.next()) {
-        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
-          return;
-        }
-      }
-    }
-    try (Statement stmt = conn.createStatement()) {
-      stmt.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDef);
-    }
-    ensureColumn(conn, "guild_siege_stats", "weekly_donate_week_key", "TEXT NOT NULL DEFAULT ''");
-    ensureColumn(conn, "guild_siege_member_progress", "weekly_week_key", "TEXT NOT NULL DEFAULT ''");
   }
 
   private static void ensureColumn(
@@ -2287,7 +2271,7 @@ public final class GuildExpeditionService {
             conn, DEFAULT_MAX_SIEGE_ZONE_ID, Integer.MAX_VALUE, "MaxSiegeZoneId", "SiegeMaxZoneId");
         int maxBidPoint = readGuildRulePositiveInt(
             conn, DEFAULT_MAX_SIEGE_BID_POINT, Integer.MAX_VALUE - 1, "MaxSiegeBidPoint", "SiegeMaxBidPoint");
-        if (zoneId > maxZoneId || bidPoint > maxBidPoint) {
+        if (zoneId > maxZoneId || bidPoint > maxBidPoint || !isAllowedSiegeZone(conn, zoneId)) {
           throw new BusinessRejectionException("INVALID_PARAM");
         }
         GuildMemberContext ctx = requireSiegeOfficer(conn, characterId);
@@ -2327,6 +2311,70 @@ public final class GuildExpeditionService {
       return 4;
     }
     return 2;
+  }
+
+  private static boolean isAllowedSiegeZone(Connection conn, int zoneId) throws SQLException {
+    if (zoneId <= 0) {
+      return false;
+    }
+    if (PvpMatchService.hasTable(conn, "guild_siege_zone")) {
+      try (PreparedStatement ps = conn.prepareStatement(
+          "SELECT 1 FROM guild_siege_zone WHERE zone_id=? LIMIT 1")) {
+        ps.setInt(1, zoneId);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            return true;
+          }
+        }
+      }
+    }
+    return configuredAllowedSiegeZones(conn).contains(zoneId);
+  }
+
+  private static Set<Integer> configuredAllowedSiegeZones(Connection conn) throws SQLException {
+    String raw = readGuildRuleText(conn, "SiegeAllowedZones", "AllowedSiegeZones");
+    if (raw == null || raw.isBlank()) {
+      raw = System.getProperty(L072_SiegeDonateBidGuard.PROP_ALLOWED_ZONES);
+    }
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_ALLOWED_SIEGE_ZONES;
+    }
+    Set<Integer> parsed = new HashSet<>();
+    for (String token : raw.split(",")) {
+      String trimmed = token.trim();
+      if (trimmed.isEmpty()) {
+        continue;
+      }
+      try {
+        int val = Integer.parseInt(trimmed);
+        if (val > 0) {
+          parsed.add(val);
+        }
+      } catch (NumberFormatException ignored) {
+        // Ignore malformed zone tokens and rely on valid whitelist entries.
+      }
+    }
+    return parsed.isEmpty() ? DEFAULT_ALLOWED_SIEGE_ZONES : parsed;
+  }
+
+  private static String readGuildRuleText(Connection conn, String... keys) throws SQLException {
+    if (keys.length == 0 || !PvpMatchService.hasTable(conn, "guild_rule")) {
+      return null;
+    }
+    try (PreparedStatement ps = conn.prepareStatement("SELECT value FROM guild_rule WHERE key=?")) {
+      for (String key : keys) {
+        ps.setString(1, key);
+        try (ResultSet rs = ps.executeQuery()) {
+          if (rs.next()) {
+            String value = rs.getString(1);
+            if (value != null && !value.isBlank()) {
+              return value;
+            }
+          }
+        }
+      }
+    }
+    return null;
   }
 
   public static long refundSiegeBids(
@@ -2506,8 +2554,8 @@ public final class GuildExpeditionService {
         int maxWeeklyDonate = readGuildRulePositiveInt(
             conn, DEFAULT_MAX_WEEKLY_DONATE_POINT, Integer.MAX_VALUE,
             "SiegeMaxWeeklyDonatePoint", "MaxWeeklyDonateSiegePoint");
-        long currentWeekly = readMemberWeeklyDonate(conn, ctx.guildId(), characterId, cycleKey);
-        if (currentWeekly + amount > maxWeeklyDonate) {
+        long currentWeekly = readMemberWeeklyDonate(conn, characterId, cycleKey);
+        if (amount > (long) maxWeeklyDonate - currentWeekly) {
           throw new BusinessRejectionException("DONATE_LIMIT_EXCEEDED");
         }
         long goldPerPoint = readGuildRulePositiveLong(
@@ -2555,17 +2603,14 @@ public final class GuildExpeditionService {
   }
 
   private static long readMemberWeeklyDonate(
-      Connection conn, int guildId, int characterId, String cycleKey) throws SQLException {
-    String sql = "SELECT weekly_donate_coin, weekly_cycle_key FROM guild_siege_member_progress "
-        + "WHERE guild_id=? AND character_id=?";
+      Connection conn, int characterId, String cycleKey) throws SQLException {
+    String sql = "SELECT COALESCE(SUM(weekly_donate_coin), 0) FROM guild_siege_member_progress "
+        + "WHERE character_id=? AND weekly_cycle_key=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, guildId);
-      ps.setInt(2, characterId);
+      ps.setInt(1, characterId);
+      ps.setString(2, cycleKey);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next() || !cycleKey.equals(rs.getString(2))) {
-          return 0L;
-        }
-        return Math.max(0L, rs.getLong(1));
+        return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
       }
     }
   }
@@ -2685,7 +2730,7 @@ public final class GuildExpeditionService {
         ensureSchema(conn);
         overrides.put("OidGuild", (long) ctx.guildId());
         if (!isZoneOccupiedByGuild(conn, zoneId, ctx.guildId())) {
-          throw new BusinessRejectionException("NOT_OCCUPIED");
+          throw new BusinessRejectionException("ZONE_NOT_OCCUPIED");
         }
         String attended = loadAttendedZones(conn, ctx.guildId(), characterId);
         if (!hasAttendedZone(attended, zoneId, cycleKey)) {

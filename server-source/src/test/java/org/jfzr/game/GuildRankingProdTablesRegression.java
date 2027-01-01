@@ -34,6 +34,7 @@ public final class GuildRankingProdTablesRegression {
       verifyBossProdTables(dir.resolve("boss_prod.db"));
       verifyMissingTablesSafety(dir.resolve("missing_tables.db"));
       verifyLegacyFallback(dir.resolve("legacy_fallback.db"));
+      verifyGuildTransferFreezeOnWbAndLegacy(dir.resolve("transfer_freeze.db"));
       System.out.println("PASS: GuildRankingProdTablesRegression");
     } finally {
       try (var walk = Files.walk(dir)) {
@@ -282,6 +283,76 @@ public final class GuildRankingProdTablesRegression {
             RankingPersistenceService.DEFAULT_SEASON_KEY, 5);
         check("BetaGuild".equals(bossTop.get(0).guildName()) && bossTop.get(0).totalScore() == 2500L,
             "legacy fallback 0xBFF5 reads p12_guild_competition when guild_boss_member_progress absent");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void verifyGuildTransferFreezeOnWbAndLegacy(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedBaseGuildTables(db);
+        try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+          // 1. World Boss damage log: char 101 dealt 500_000 in Guild 1, then moved to Guild 2;
+          //    char 201 is a legacy row (guild_id=0) in Guild 2 with 120_000 damage.
+          st.execute("CREATE TABLE wb_instances("
+              + "instance_id INTEGER PRIMARY KEY, boss_index INTEGER NOT NULL, "
+              + "boss_level INTEGER NOT NULL, max_hp INTEGER NOT NULL, current_hp INTEGER NOT NULL, "
+              + "status TEXT NOT NULL, window_start INTEGER NOT NULL, window_end INTEGER NOT NULL, "
+              + "finish_player_name TEXT NOT NULL DEFAULT '', finish_class_type INTEGER NOT NULL DEFAULT 0, "
+              + "killed_at INTEGER NOT NULL DEFAULT 0)");
+          long nowSec = System.currentTimeMillis() / 1000L;
+          st.execute("INSERT INTO wb_instances VALUES(1,1,70,1000000,380000,'ACTIVE',"
+              + (nowSec - 60) + "," + (nowSec + 3600) + ",'',0,0)");
+          st.execute("CREATE TABLE wb_damage_log("
+              + "instance_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
+              + "player_name TEXT NOT NULL, guild_id INTEGER NOT NULL DEFAULT 0, "
+              + "class_type INTEGER NOT NULL DEFAULT 1, total_damage INTEGER NOT NULL, "
+              + "updated_at INTEGER NOT NULL)");
+          st.execute("INSERT INTO wb_damage_log VALUES"
+              + "(1, 101, 'AlphaLead', 1, 1, 500000, 1000),"
+              + "(1, 201, 'BetaLead', 0, 1, 120000, 1001)");
+          // Transfer char 101 from Guild 1 to Guild 2
+          st.execute("UPDATE guild_member SET guild_id=2 WHERE character_id=101");
+
+          // 2. Legacy p12_guild_competition with guild_id column: char 101 scored 900 in Guild 1 before transfer
+          st.execute("CREATE TABLE p12_guild_competition("
+              + "character_id INTEGER NOT NULL, guild_id INTEGER NOT NULL DEFAULT 0, "
+              + "mode TEXT NOT NULL, score INTEGER NOT NULL, stage_cleared INTEGER NOT NULL DEFAULT 0, "
+              + "season_key TEXT NOT NULL DEFAULT 'CURRENT', updated_at INTEGER NOT NULL DEFAULT 0)");
+          st.execute("INSERT INTO p12_guild_competition VALUES"
+              + "(101, 1, 'COMPETITION', 900, 2, 'CURRENT', 1000),"
+              + "(201, 0, 'COMPETITION', 200, 1, 'CURRENT', 1001)");
+        }
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+
+        // Verify World Boss guild ranking via OP_WB_GUILD_RANK (0x0806)
+        java.util.Map<String, Object> wbOv = new java.util.LinkedHashMap<>();
+        RankingPersistenceService.handlePacket(
+            dao, 101, makeSession(101, "AlphaLead"),
+            new Packet(RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]), wbOv);
+        check(Long.valueOf(2L).equals(wbOv.get("TotalCount")),
+            "WB guild rank must keep both Guild 1 (historical) and Guild 2 (legacy fallback)");
+        var ranks = (org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload) wbOv.get("Ranks");
+        check(ranks != null && ranks.arrayItems().size() == 2, "WB guild rank has 2 entries");
+        PacketReader r0 = new PacketReader(ranks.arrayItems().get(0));
+        check(r0.u32() == 1L && r0.u64() == 1L && "AlphaGuild".equals(readWstr(r0)),
+            "Rank 1 must remain AlphaGuild (id=1) after char 101 transferred to BetaGuild");
+        r0.u32(); // level
+        check(r0.u64() == 500000L, "AlphaGuild WB damage must stay 500000 after transfer");
+        PacketReader r1 = new PacketReader(ranks.arrayItems().get(1));
+        check(r1.u32() == 2L && r1.u64() == 2L && "BetaGuild".equals(readWstr(r1)),
+            "Rank 2 must be BetaGuild (id=2) with legacy fallback row only");
+        r1.u32(); // level
+        check(r1.u64() == 120000L, "BetaGuild WB damage must be 120000 (never absorbing char 101)");
+
+        // Verify legacy p12_guild_competition keeps historical guild_id=1 for char 101
+        var legacyTop = RankingPersistenceService.guildLeaderboard(dao, 5);
+        check("AlphaGuild".equals(legacyTop.get(0).guildName()) && legacyTop.get(0).totalScore() == 900L,
+            "Legacy p12_guild_competition must keep 900 on AlphaGuild after transfer");
+        check("BetaGuild".equals(legacyTop.get(1).guildName()) && legacyTop.get(1).totalScore() == 200L,
+            "Legacy p12_guild_competition must only attribute 200 legacy fallback to BetaGuild");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
