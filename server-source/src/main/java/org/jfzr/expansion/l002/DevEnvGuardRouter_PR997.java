@@ -8,6 +8,7 @@ package org.jfzr.expansion.l002;
 import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
 import org.jfzr.data.Database;
@@ -196,14 +197,35 @@ public final class DevEnvGuardRouter_PR997 {
       Session session,
       L002WatchModeRegistry.RoomWatchPolicy policy,
       BiConsumer<Session, Packet> sender) {
-    L002WatchSnapshotBuilder.WatchSceneSnapshot snapshot =
-        L002WatchSnapshotBuilder.capture(policy.hostSession(), policy.expectedRoom());
+    AtomicReference<WatchHandleResult> syncResult = new AtomicReference<>();
+    L002WatchSnapshotBuilder.captureAsync(
+        policy.hostSession(),
+        policy.expectedRoom(),
+        snapshot ->
+            syncResult.set(finishWatchEnter(registry, session, policy, snapshot, sender)));
+    WatchHandleResult completed = syncResult.get();
+    return completed != null
+        ? completed
+        : new WatchHandleResult(true, L002WatchModeRegistry.RejectReason.NONE, null);
+  }
+
+  private static WatchHandleResult finishWatchEnter(
+      L002WatchModeRegistry registry,
+      Session session,
+      L002WatchModeRegistry.RoomWatchPolicy policy,
+      L002WatchSnapshotBuilder.WatchSceneSnapshot snapshot,
+      BiConsumer<Session, Packet> sender) {
     if (snapshot == null) {
       sendSafe(
           sender, session, L002WatchModeCodec.encodeWatchModeResult(policy.hostPlayerSerial(), false));
       return new WatchHandleResult(false, L002WatchModeRegistry.RejectReason.HOST_UNAVAILABLE, null);
     }
-    registry.bindSpectator(session, policy);
+    L002WatchModeRegistry.WatchBinding binding = registry.tryBindSpectator(session, policy);
+    if (binding == null) {
+      sendSafe(
+          sender, session, L002WatchModeCodec.encodeWatchModeResult(policy.hostPlayerSerial(), false));
+      return new WatchHandleResult(false, L002WatchModeRegistry.RejectReason.HOST_UNAVAILABLE, null);
+    }
     sendSafe(
         sender, session, L002WatchModeCodec.encodeWatchModeResult(policy.hostPlayerSerial(), true));
     sendSafe(

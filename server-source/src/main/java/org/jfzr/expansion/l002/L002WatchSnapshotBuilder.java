@@ -6,11 +6,15 @@
 package org.jfzr.expansion.l002;
 
 import io.netty.channel.Channel;
+import io.netty.channel.EventLoop;
+import io.netty.util.concurrent.FastThreadLocalThread;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.StageCombatState;
@@ -66,11 +70,20 @@ public final class L002WatchSnapshotBuilder {
       return null;
     }
     Channel channel = host.channel();
-    if (channel.isRegistered() && channel.eventLoop().inEventLoop()) {
-      return readOnOwnerLane(host, expectedRoom);
+    if (!channel.isRegistered()) {
+      return null;
+    }
+    if (channel.eventLoop().inEventLoop()) {
+      WatchSceneSnapshot[] holder = new WatchSceneSnapshot[1];
+      runCaptureOnOwnerLane(host, expectedRoom, snapshot -> holder[0] = snapshot);
+      return holder[0];
+    }
+    if (Thread.currentThread() instanceof FastThreadLocalThread) {
+      log.warn("[L002-Snapshot] refusing blocking cross-event-loop capture host={}", host.id());
+      return null;
     }
     CompletableFuture<WatchSceneSnapshot> future = new CompletableFuture<>();
-    expectedRoom.runOnOwner(() -> future.complete(readOnOwnerLane(host, expectedRoom)));
+    captureAsync(host, expectedRoom, future::complete);
     try {
       return future.get(Math.max(10L, timeoutMs), TimeUnit.MILLISECONDS);
     } catch (Exception ex) {
@@ -85,11 +98,44 @@ public final class L002WatchSnapshotBuilder {
     if (callback == null) {
       return;
     }
-    if (!isHostRoomConsistent(host, expectedRoom)) {
-      callback.accept(null);
+    AtomicBoolean completed = new AtomicBoolean(false);
+    Consumer<WatchSceneSnapshot> completeOnce = snapshot -> {
+      if (completed.compareAndSet(false, true)) {
+        callback.accept(snapshot);
+      }
+    };
+    if (!isHostRoomConsistent(host, expectedRoom) || !host.channel().isRegistered()) {
+      completeOnce.accept(null);
       return;
     }
-    expectedRoom.runOnOwner(() -> callback.accept(readOnOwnerLane(host, expectedRoom)));
+    EventLoop ownerLane = host.channel().eventLoop();
+    if (ownerLane.inEventLoop()) {
+      runCaptureOnOwnerLane(host, expectedRoom, completeOnce);
+      return;
+    }
+    try {
+      ownerLane.execute(() -> runCaptureOnOwnerLane(host, expectedRoom, completeOnce));
+    } catch (RejectedExecutionException rejected) {
+      log.warn("[L002-Snapshot] owner-lane execute rejected host={} error={}",
+          host.id(), rejected.getMessage());
+      completeOnce.accept(null);
+    }
+  }
+
+  private static void runCaptureOnOwnerLane(
+      Session host, StageRoom expectedRoom, Consumer<WatchSceneSnapshot> completeOnce) {
+    WatchSceneSnapshot[] holder = new WatchSceneSnapshot[1];
+    try {
+      if (isHostRoomConsistent(host, expectedRoom)) {
+        expectedRoom.runOnOwner(() -> holder[0] = readOnOwnerLane(host, expectedRoom));
+      }
+    } catch (RuntimeException ex) {
+      log.warn("[L002-Snapshot] owner-lane snapshot capture error host={} error={}",
+          host == null ? "null" : host.id(), ex.getMessage());
+      holder[0] = null;
+    } finally {
+      completeOnce.accept(holder[0]);
+    }
   }
 
   private static WatchSceneSnapshot readOnOwnerLane(Session host, StageRoom expectedRoom) {
