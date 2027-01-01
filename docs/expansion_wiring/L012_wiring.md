@@ -240,8 +240,8 @@ java -Xmx2g -cp "/tmp/l012-test-classes:server-source/build/classes:app/lib/*" \
 
 ## 1. 模块概述
 - 独立包路径：`org.jfzr.expansion.l012`
-  - `L012CardExpirationCodec`：统一 `account_login_redraw_card.expiration_time` 的 UTC ISO-8601 `TEXT` 读写、过期判定（兼容 `NULL` 旧数据）与 `Apple::DateTime` 微秒编码。
-  - `L012CardDrawStateMachine`：在单次 `WriteTxn` / `SqliteWriteBatchEngine` 即时写事务内接管 `0x135B`（`MakeRandomCard`）、`0xB5E2`（`RedrawCard`）、`0x9077`（`DecisionCard`）与 `0x1CDC`（`DecisionAllCard`），零新增 DDL。
+  - `L012CardExpirationCodec`：统一 `account_login_redraw_card.expiration_time` 的 UTC ISO-8601 `TEXT` 读写、SQL/Java 一致过期判定（兼容 `NULL` 与纯空白旧数据永不过期、剔除非法的非空文本、支持 `Z`/时区偏移换算 UTC）与非负钳位的 `Apple::DateTime` 微秒编码。
+  - `L012CardDrawStateMachine`：在单次 `WriteTxn` / `SqliteWriteBatchEngine` 即时写事务内接管 `0x135B`（`MakeRandomCard`）、`0xB5E2`（`RedrawCard`）、`0x9077`（`DecisionCard`）与 `0x1CDC`（`DecisionAllCard`），零新增 DDL；写操作前先惰性清理当前账号已过期与非法待定行，且 `0x135B` 在扣分前强制校验单账号活跃待定总数 `<= 64`（`MAX_PENDING_CARDS`），杜绝截断丢卡与大厅登录帧溢出。
   - `L012CardProtocolRouter`：协议入口与回包编码器，支持 JVM 开关 `-Djfzr.l012.cardDraw=false` 瞬时关闭。
 
 ## 2. 次日集成挂载（2 行注册代码）

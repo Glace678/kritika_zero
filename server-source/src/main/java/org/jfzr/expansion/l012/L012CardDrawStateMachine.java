@@ -26,6 +26,7 @@ import org.jfzr.protocol.OpcodeHash;
 
 public final class L012CardDrawStateMachine {
   public static final int MAX_DRAW_COUNT = 50;
+  public static final int MAX_PENDING_CARDS = 64;
   public static final int MAX_REDRAW_COUNT = 5;
   public static final int DRAW_POINT_COST = 3;
   public static final int REDRAW_POINT_COST = 1;
@@ -50,11 +51,17 @@ public final class L012CardDrawStateMachine {
       int count, Clock clock, RandomGenerator rng) throws Exception {
     require(db != null && characterId > 0 && count > 0 && count <= MAX_DRAW_COUNT);
     RandomGenerator effectiveRng = rng == null ? ThreadLocalRandom.current() : rng;
-    String expirationIso = L012CardExpirationCodec.defaultExpirationIso(clock);
+    Instant now = utcNow(clock);
+    String nowIso = L012CardExpirationCodec.formatUtcIso(now);
+    String expirationIso =
+        L012CardExpirationCodec.formatUtcIso(now.plus(L012CardExpirationCodec.DEFAULT_TTL));
     int totalCost = Math.multiplyExact(count, DRAW_POINT_COST);
 
     return runWrite(db, lane, connection -> {
       long accountId = resolveAccountId(connection, characterId);
+      purgeInactivePending(connection, accountId, nowIso);
+      int activeCount = countActivePending(connection, accountId, nowIso);
+      require(Math.addExact(activeCount, count) <= MAX_PENDING_CARDS);
       List<String> pool = loadCardPool(connection, requestedGrade);
       require(!pool.isEmpty());
       deductPoints(connection, characterId, totalCost);
@@ -74,6 +81,7 @@ public final class L012CardDrawStateMachine {
 
     return runWrite(db, lane, connection -> {
       long accountId = resolveAccountId(connection, characterId);
+      purgeInactivePending(connection, accountId, nowIso);
       PendingCard existing = findActivePending(connection, accountId, oidCard, now, nowIso);
       require(existing != null && existing.redrawCount() < MAX_REDRAW_COUNT);
       List<String> pool = loadCardPool(connection, null);
@@ -96,6 +104,7 @@ public final class L012CardDrawStateMachine {
 
     return runWrite(db, lane, connection -> {
       long accountId = resolveAccountId(connection, characterId);
+      purgeInactivePending(connection, accountId, nowIso);
       PendingCard pending = findActivePending(connection, accountId, oidCard, now, nowIso);
       require(pending != null);
       Map<Long, String> knownCards = loadCardHashMap(connection, null);
@@ -117,6 +126,7 @@ public final class L012CardDrawStateMachine {
 
     return runWrite(db, lane, connection -> {
       long accountId = resolveAccountId(connection, characterId);
+      purgeInactivePending(connection, accountId, nowIso);
       Map<Long, String> knownCards = loadCardHashMap(connection, grade);
       Map<Long, String> matched =
           collectMatchingPending(connection, accountId, now, nowIso, knownCards);
@@ -140,13 +150,13 @@ public final class L012CardDrawStateMachine {
           "SELECT oid_card,card_hash,expiration_time,redraw_count FROM account_login_redraw_card"
               + " WHERE account_id=(SELECT account_id FROM game_character WHERE id=?) AND "
               + L012CardExpirationCodec.SQL_ACTIVE_FILTER
-              + " ORDER BY oid_card LIMIT 64";
+              + " ORDER BY oid_card";
       List<PendingCard> rows = new ArrayList<>();
       try (PreparedStatement ps = connection.prepareStatement(sql)) {
         ps.setLong(1, characterId);
         ps.setString(2, nowIso);
         try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
+          while (rs.next() && rows.size() < MAX_PENDING_CARDS) {
             addIfActive(rows, rs, now);
           }
         }
@@ -290,6 +300,32 @@ public final class L012CardDrawStateMachine {
       ps.setLong(2, characterId);
       ps.setInt(3, cost);
       require(ps.executeUpdate() == 1);
+    }
+  }
+
+  private static void purgeInactivePending(Connection connection, long accountId, String nowIso)
+      throws SQLException {
+    String sql =
+        "DELETE FROM account_login_redraw_card WHERE account_id=? AND "
+            + L012CardExpirationCodec.SQL_INACTIVE_FILTER;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setString(2, nowIso);
+      ps.executeUpdate();
+    }
+  }
+
+  private static int countActivePending(Connection connection, long accountId, String nowIso)
+      throws SQLException {
+    String sql =
+        "SELECT count(*) FROM account_login_redraw_card WHERE account_id=? AND "
+            + L012CardExpirationCodec.SQL_ACTIVE_FILTER;
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      ps.setString(2, nowIso);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
     }
   }
 
