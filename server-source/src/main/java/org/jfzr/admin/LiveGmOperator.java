@@ -549,6 +549,21 @@ public final class LiveGmOperator {
           null);
       return new BanOutcome(-1L, Set.of());
     }
+    if (nonSuperAdmin) {
+      FairPlayBanStore.ensureSchema(connection);
+      String deniedIssuer = protectedActiveBanIssuer(connection, user, targetType, targetValue);
+      if (deniedIssuer != null) {
+        appendAudit(
+            connection,
+            user,
+            "ban_denied",
+            targetType + ":" + targetValue,
+            Map.of("active", 1),
+            Map.of("denied", true, "reason", "protected_ban_issuer", "issuer", deniedIssuer),
+            null);
+        return new BanOutcome(-1L, Set.of());
+      }
+    }
     Set<String> protectedAccounts =
         (nonSuperAdmin && "IP".equals(targetType))
             ? GmEnforcementGuards.loadProtectedSuperAdminAccounts(connection)
@@ -563,6 +578,101 @@ public final class LiveGmOperator {
         Map.of("banId", id, "duration", duration, "reason", reason),
         null);
     return new BanOutcome(id, protectedAccounts);
+  }
+
+  private static String protectedActiveBanIssuer(
+      Connection connection, AdminAuth.Login user, String targetType, String targetValue)
+      throws SQLException {
+    long nowSec = now();
+    List<Map<String, Object>> existing;
+    if ("IP".equals(targetType)) {
+      String primaryIp = normalizedIpForBanLookup(targetValue);
+      String alternateIp = alternateIpForBanLookup(primaryIp);
+      existing =
+          rows(
+              connection,
+              "SELECT actor FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type='IP' "
+                  + "AND (LOWER(target_value)=? OR LOWER(target_value)=?) "
+                  + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+              primaryIp,
+              alternateIp,
+              nowSec);
+    } else {
+      existing =
+          rows(
+              connection,
+              "SELECT actor FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type=? AND LOWER(target_value)=? "
+                  + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+              targetType,
+              targetValue.strip().toLowerCase(Locale.ROOT),
+              nowSec);
+    }
+    if (existing.isEmpty()) {
+      return null;
+    }
+    Object rawActor = existing.getFirst().get("actor");
+    String issuer = rawActor == null ? "" : String.valueOf(rawActor).trim();
+    return GmEnforcementGuards.canOperatorUnban(connection, user, issuer) ? null : issuer;
+  }
+
+  private static String normalizedIpForBanLookup(String targetValue) {
+    String canonical = GmEnforcementGuards.canonicalIpLiteral(targetValue);
+    if (canonical != null && !canonical.isEmpty()) {
+      return canonical.toLowerCase(Locale.ROOT);
+    }
+    return targetValue.strip().toLowerCase(Locale.ROOT);
+  }
+
+  private static String alternateIpForBanLookup(String canonicalIp) {
+    if (isValidIpv4(canonicalIp)) {
+      return "::ffff:" + canonicalIp;
+    }
+    if (canonicalIp.indexOf(':') >= 0) {
+      return compressExpandedIpv6(canonicalIp);
+    }
+    return canonicalIp;
+  }
+
+  private static String compressExpandedIpv6(String expanded) {
+    String[] parts = expanded.split(":", -1);
+    if (parts.length != 8) {
+      return expanded;
+    }
+    int bestStart = -1;
+    int bestLen = 0;
+    int runStart = -1;
+    for (int i = 0; i <= 8; i++) {
+      if (i < 8 && "0".equals(parts[i])) {
+        if (runStart < 0) {
+          runStart = i;
+        }
+      } else if (runStart >= 0) {
+        int runLen = i - runStart;
+        if (runLen >= 2 && runLen > bestLen) {
+          bestStart = runStart;
+          bestLen = runLen;
+        }
+        runStart = -1;
+      }
+    }
+    if (bestStart < 0) {
+      return expanded;
+    }
+    StringBuilder out = new StringBuilder(39);
+    for (int i = 0; i < 8; i++) {
+      if (i == bestStart) {
+        out.append("::");
+        i += bestLen - 1;
+        continue;
+      }
+      if (i > 0 && i != bestStart + bestLen) {
+        out.append(':');
+      }
+      out.append(parts[i]);
+    }
+    return out.toString();
   }
 
   private void recordEnforcementDenial(
