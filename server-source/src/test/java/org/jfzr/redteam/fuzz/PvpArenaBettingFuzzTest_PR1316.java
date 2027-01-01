@@ -65,21 +65,29 @@ public final class PvpArenaBettingFuzzTest_PR1316 {
         long goldBefore = readGold(database, CHAR_PROBE);
         check(goldBefore == INITIAL_GOLD, "探针初始金币为 1000");
 
-        // 1) 实弹复现 P7：现网未接线路径接受 stayMinutes=0 且不写双分录账本
-        Map<String, Object> unpatchedReply = P12WaveHandlers.applyBusinessLogic(
+        // 1) 验证 P7 修复：0x1B0B 现网路径已接入在村状态与服务端驻留时长校验，拒绝 0 分钟领奖且零发金
+        Map<String, Object> rejectedOutsideVillage = P12WaveHandlers.applyBusinessLogic(
             dao,
             probeSession,
             P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
             new Packet(
                 P12EventSessionService.OP_EVENT_PARKING_VILLAGE,
                 new PacketWriter().u32(0).toByteArray()));
-        long goldAfterUnpatched = readGold(database, CHAR_PROBE);
-        int ledgerRowsUnpatched = countJournalRowsSafe(database);
-        check(asInt(unpatchedReply, "Result") == 0, "P7 复现：现网接受 stayMinutes=0");
-        check(
-            goldAfterUnpatched == INITIAL_GOLD + P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD,
-            "P7 复现：0 分钟直接发放 +600 金币 (1000 -> 1600)");
-        check(ledgerRowsUnpatched == 0, "P7 复现：economy_double_entry_journal 写入 0 行");
+        check(asInt(rejectedOutsideVillage, "Result") == 1, "P7 修复：非村庄状态拒绝 0x1B0B 领奖");
+        probeSession.villageEntry(true);
+        probeSession.villageEnteredAtMillis(System.currentTimeMillis());
+        Map<String, Object> rejectedZeroStay = P12WaveHandlers.applyBusinessLogic(
+            dao,
+            probeSession,
+            P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+            new Packet(
+                P12EventSessionService.OP_EVENT_PARKING_VILLAGE,
+                new PacketWriter().u32(0).toByteArray()));
+        long goldAfterGuarded = readGold(database, CHAR_PROBE);
+        int ledgerRowsGuarded = countJournalRowsSafe(database);
+        check(asInt(rejectedZeroStay, "Result") == 1, "P7 修复：在村 0 分钟拒绝 0x1B0B 领奖");
+        check(goldAfterGuarded == INITIAL_GOLD, "P7 修复：0 分钟请求零发金 (保持 1000)");
+        check(ledgerRowsGuarded == 0, "P7 修复：拒绝路径不写入双分录账本 (0 行)");
 
         // 2) 验证 L073 守卫 100% 阻断同类 0 分钟请求与无账本提交
         long enteredAtMs = 1_735_500_000_000L;
@@ -104,7 +112,7 @@ public final class PvpArenaBettingFuzzTest_PR1316 {
               "event_parking_village",
               "p7-guarded:parking:" + CHAR_PROBE + ":2026-12-30",
               P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD,
-              goldAfterUnpatched + P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD);
+              goldAfterGuarded + P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD);
           check(committed, "L073 守卫双分录落账成功");
         }
         check(countJournalRowsSafe(database) == 2, "合法发奖产出双分录记录 (ledgerRows=2 > 0)");

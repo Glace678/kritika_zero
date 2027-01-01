@@ -518,6 +518,9 @@ public final class P12C11EventRoutesRegression {
   private static void verifyParkingVillage0x1B0B(Database database) throws Exception {
     P12WaveStateDao dao = new P12WaveStateDao(database);
     Session hero = makeSession(CHAR_HERO, 2001L, "HeroAcc");
+    long nowMs = System.currentTimeMillis();
+    hero.villageEntry(true);
+    hero.villageEnteredAtMillis(nowMs - 30L * 60_000L);
 
     Map<String, Object> inactive = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
@@ -527,13 +530,46 @@ public final class P12C11EventRoutesRegression {
     P12EventConfigStore.configureWindow(
         dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, true, 0L, 0L);
     long goldBefore = readGold(database, CHAR_HERO);
+
+    hero.villageEntry(false);
+    check(hero.villageEnteredAtMillis() == 0L, "0x1B0B leaving village clears timestamp");
+    Map<String, Object> notInVillage = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(60)));
+    check(intVal(notInVillage, "Result") == 1, "0x1B0B rejected outside village");
+    check(readGold(database, CHAR_HERO) == goldBefore, "0x1B0B outside village grants no gold");
+    check(countParkingVillageClaims(database, CHAR_HERO) == 0, "0x1B0B outside village writes no claim");
+
+    hero.villageEntry(true);
+    hero.villageEnteredAtMillis(System.currentTimeMillis());
+    Map<String, Object> zeroStayEmpty = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, new byte[0]));
+    check(intVal(zeroStayEmpty, "Result") == 1, "0x1B0B rejected at 0m empty body");
+    check(readGold(database, CHAR_HERO) == goldBefore, "0x1B0B 0m empty body grants no gold");
+    check(countParkingVillageClaims(database, CHAR_HERO) == 0, "0x1B0B 0m empty body writes no claim");
+
+    hero.villageEnteredAtMillis(System.currentTimeMillis() - 29L * 60_000L);
+    Map<String, Object> forgedStay = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(60)));
+    check(intVal(forgedStay, "Result") == 1, "0x1B0B rejects forged u32(60) under 30m");
+    check(readGold(database, CHAR_HERO) == goldBefore, "0x1B0B forged stay grants no gold");
+    check(countParkingVillageClaims(database, CHAR_HERO) == 0, "0x1B0B forged stay writes no claim");
+
+    hero.villageEnteredAtMillis(System.currentTimeMillis() - 30L * 60_000L);
     Map<String, Object> first = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
-        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)));
-    check(intVal(first, "Result") == 0, "0x1B0B active claim Result=0");
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, new byte[0]));
+    check(intVal(first, "Result") == 0, "0x1B0B active claim after 30m empty body Result=0");
     check(
         readGold(database, CHAR_HERO) == goldBefore + P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD,
         "0x1B0B granted gold");
+    check(countParkingVillageClaims(database, CHAR_HERO) == 1, "0x1B0B persisted one claim row");
+    check(
+        readLatestParkingStayMinutes(database, CHAR_HERO)
+            >= P12SocialActivityEventService.PARKING_VILLAGE_MIN_STAY_MINUTES,
+        "0x1B0B persisted authoritative stay_minutes >= 30");
 
     Map<String, Object> dup = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
@@ -541,9 +577,12 @@ public final class P12C11EventRoutesRegression {
     check(intVal(dup, "Result") == 1, "0x1B0B same-day duplicate rejected");
 
     long nextDayMs = ZonedDateTime.now(SHANGHAI).plusDays(1).withHour(7).toInstant().toEpochMilli();
+    hero.villageEntry(true);
+    hero.villageEnteredAtMillis(nextDayMs - 30L * 60_000L);
     Map<String, Object> nextDay = new LinkedHashMap<>();
     P12SocialActivityEventService.handleParkingVillage(
-        dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)),
+        dao, CHAR_HERO, hero,
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, new byte[0]),
         nextDay, nextDayMs);
     check(intVal(nextDay, "Result") == 0, "0x1B0B next 06:00 CST day succeeds");
   }
@@ -667,6 +706,39 @@ public final class P12C11EventRoutesRegression {
       ps.setString(2, itemId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int countParkingVillageClaims(Database database, int characterId) throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement checkTable = conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p12_parking_village_claim'")) {
+      try (ResultSet tableRs = checkTable.executeQuery()) {
+        if (!tableRs.next()) {
+          return 0;
+        }
+      }
+      try (PreparedStatement ps = conn.prepareStatement(
+          "SELECT COUNT(*) FROM p12_parking_village_claim WHERE character_id = ?")) {
+        ps.setInt(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next() ? rs.getInt(1) : 0;
+        }
+      }
+    }
+  }
+
+  private static int readLatestParkingStayMinutes(Database database, int characterId)
+      throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT stay_minutes FROM p12_parking_village_claim WHERE character_id = ? "
+                + "ORDER BY claimed_at DESC LIMIT 1")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "parking village claim row exists for " + characterId);
+        return rs.getInt(1);
       }
     }
   }
