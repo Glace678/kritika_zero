@@ -175,6 +175,7 @@ public final class LiveGmAndBanRegression {
       verifyBackupAuditFailClosedZeroDiskSideEffects(dir, sessions);
       verifyUnauthFloodDoesNotStarveAuthRbacAudit(dir, sessions);
       verifyLauncherFairPlayBanSingleActiveAndLogout(dir);
+      verifyNumericAccountIdLiveBanAndKick(dir);
 
     } finally {
       cleanFixture(dir);
@@ -8021,6 +8022,73 @@ public final class LiveGmAndBanRegression {
       restoreProperty("jfzr.launcher.key", prevKey);
       restoreProperty("jfzr.launcher.port", prevPort);
       restoreProperty("jfzr.launcher.enabled", prevEnabled);
+    }
+  }
+
+  private static void verifyNumericAccountIdLiveBanAndKick(Path dir) throws Exception {
+    Path dbPath = dir.resolve("numeric-account-id-live-ban.db");
+    try (Database numDb = new Database(dbPath.toString())) {
+      numDb.applySchema();
+      SessionManager liveSessions = new SessionManager();
+
+      EmbeddedChannel targetChannel = new EmbeddedChannel();
+      Session targetSession = new Session("num-live-1", targetChannel, Stage.GAME);
+      targetSession.account("num_ban_player");
+      targetSession.accountId(77L);
+      targetSession.characterId(701);
+      liveSessions.add(targetSession);
+
+      EmbeddedChannel blankAcctChannel = new EmbeddedChannel();
+      Session blankAcctSession = new Session("num-live-2", blankAcctChannel, Stage.GAME);
+      blankAcctSession.account("");
+      blankAcctSession.accountId(78L);
+      blankAcctSession.characterId(-1);
+      liveSessions.add(blankAcctSession);
+
+      try {
+        ok(
+            FairPlayBanStore.checkLiveSessionBan(numDb, targetSession) == null,
+            "unbanned numeric accountId session should pass checkLiveSessionBan");
+        ok(
+            FairPlayBanStore.checkLiveSessionBan(numDb, blankAcctSession) == null,
+            "unbanned blank-account numeric accountId session should pass checkLiveSessionBan");
+
+        try (var conn = numDb.open()) {
+          long banId =
+              FairPlayBanStore.ban(conn, "ACCOUNT", "77", 3600L, "numeric_live_ban", "gm_test");
+          ok(banId > 0L, "numeric accountId ban for 77 inserted");
+        }
+
+        Map<String, Object> active = FairPlayBanStore.checkLiveSessionBan(numDb, targetSession);
+        ok(
+            active != null && "77".equals(String.valueOf(active.get("target_value"))),
+            "checkLiveSessionBan must detect numeric accountId ban for targetSession");
+
+        int kicked = FairPlayBanStore.kickMatching(liveSessions, "ACCOUNT", "77");
+        ok(kicked == 1, "kickMatching(ACCOUNT, 77) must kick exactly 1 session, got " + kicked);
+        ok(targetSession.isRevoked(), "kickMatching(ACCOUNT, 77) must revoke targetSession");
+        ok(!targetChannel.isOpen(), "kickMatching(ACCOUNT, 77) must close targetChannel");
+        ok(
+            !blankAcctSession.isRevoked() && blankAcctChannel.isOpen(),
+            "kickMatching(ACCOUNT, 77) must not affect unrelated accountId=78 session");
+
+        try (var conn = numDb.open()) {
+          long banId2 =
+              FairPlayBanStore.ban(
+                  conn, "ACCOUNT", "78", 3600L, "numeric_blank_acct_ban", "gm_test");
+          ok(banId2 > 0L, "numeric accountId ban for 78 inserted");
+        }
+        Map<String, Object> activeBlank =
+            FairPlayBanStore.checkLiveSessionBan(numDb, blankAcctSession);
+        ok(
+            activeBlank != null && "78".equals(String.valueOf(activeBlank.get("target_value"))),
+            "checkLiveSessionBan must detect numeric accountId ban even when account string is blank");
+      } finally {
+        FairPlayBanStore.clearSessionRecheck(targetSession);
+        FairPlayBanStore.clearSessionRecheck(blankAcctSession);
+        targetChannel.close();
+        blankAcctChannel.close();
+      }
     }
   }
 
