@@ -19,6 +19,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -30,6 +31,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleProtocolDefaults;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.redteam.guards.L069_BattlePassGuard;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -172,6 +174,42 @@ final class P12CashShop {
       overrides.put(P12StockSaveBridge.STOCK_CASH_SYNC_KEY, Boolean.TRUE);
     } else {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
+  }
+
+  static void recordVipCashUsagePostCommit(
+      Database db, long characterId, long cashAmount, String txKey) {
+    if (db == null || characterId <= 0L || characterId > Integer.MAX_VALUE || cashAmount <= 0L) {
+      return;
+    }
+    recordVipCashUsagePostCommit(
+        new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db)),
+        (int) characterId,
+        cashAmount,
+        txKey);
+  }
+
+  static void recordVipCashUsagePostCommit(
+      P12WaveStateDao stateDao, int characterId, long cashAmount, String txKey) {
+    if (stateDao == null || characterId <= 0 || cashAmount <= 0L) {
+      return;
+    }
+    String safeTxKey = null;
+    if (txKey != null) {
+      String trimmed = txKey.trim();
+      if (!trimmed.isEmpty() && trimmed.length() <= 128) {
+        safeTxKey = trimmed;
+      }
+    }
+    try {
+      RankingPersistenceService.recordVipCashUsage(
+          stateDao, characterId, "", cashAmount, safeTxKey);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[cashshop] VIP ranking write failed char={} amount={}: {}",
+          characterId,
+          cashAmount,
+          failure.getMessage());
     }
   }
 

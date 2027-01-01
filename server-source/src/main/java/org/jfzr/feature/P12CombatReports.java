@@ -444,7 +444,10 @@ public final class P12CombatReports {
         }
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
-      case OP_UPDATE_DPS -> state.dpsUpdates++;
+      case OP_UPDATE_DPS -> {
+        state.dpsUpdates++;
+        recordDpsRankingFromUplink(db, body, session, nowMs);
+      }
 
       case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
       case OP_SWITCH_POPUP -> state.popupSwitchOn = true;
