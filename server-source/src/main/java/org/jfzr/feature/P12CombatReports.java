@@ -273,15 +273,17 @@ public final class P12CombatReports {
    *
    * <p><b>隔离警示：</b>底层委托 {@link P12ConditionalS2cCodec#encodeProjectileHit}（22 字节私服自定义
    * {@code HitInfoEntry}，非原版 109 字节 {@code Apple::Serializable::HitInfo}），<b>严禁直接向原版客户端发送</b>，
-   * 否则会导致客户端反序列化错位。生产热路径 {@code StageProjectileContact.java:L678-L686}
-   * 已默认阻断 22 字节下发，仅在显式开启 {@code -Djfzr.combat.allowLegacy22bProjectileHit=true}
+   * 否则会导致客户端反序列化错位。阶段 A 已在 {@code StageProjectileContact} 中将权威命中反馈解耦为
+   * {@code AuthoritativeHitFeedback} 并引入三态版本化门控
+   * {@code -Djfzr.combat.projectileHitFeedbackMode=OFF|LEGACY_22B_TEST_ONLY|NATIVE_109B}（默认 {@code OFF}）；
+   * 仅在显式配置 {@code LEGACY_22B_TEST_ONLY} 或兼容开关 {@code -Djfzr.combat.allowLegacy22bProjectileHit=true}
    * 时用于私服回环测试兼容。
    *
-   * <p><b>跨边界协作契约：</b>须由协议编解码组修改 {@code StageCombatWire.java:L21}、
-   * {@code P12ConditionalS2cCodec.java:L292} 与 {@code ConditionalEffectMessages.java:L61-L80}
-   * 实现原版 109 字节 {@code Apple::Serializable::HitInfo} 线格式后，再于
-   * {@code StageProjectileContact.java:L678-L686} 切换为 109 字节接口并移除 22 字节门控，
-   * 方可解除本方法隔离。
+   * <p><b>跨边界协作契约（阶段 B）：</b>须由协议编解码组经只读逆向与实包抓包核实 109 字节
+   * {@code Apple::Serializable::HitInfo} 完整字段表后，协同修改 {@code StageCombatWire}、
+   * {@code P12ConditionalS2cCodec}、{@code ConditionalEffectMessages} 与 {@code P12BinaryWireCodec}
+   * 实现原生 109 字节线格式与往返校验，再在 {@code StageProjectileContact} 接入已验证编码器并切换至
+   * {@code NATIVE_109B}，方可解除本方法隔离。
    *
    * @deprecated 仅限 22 字节私服回环测试边界，生产热路径已默认阻断，严禁向原版客户端下发。
    */

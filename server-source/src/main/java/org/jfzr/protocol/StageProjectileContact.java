@@ -5,10 +5,13 @@
 package org.jfzr.protocol;
 
 import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
+import java.util.function.Function;
 import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.NativeShotProfile;
 import org.jfzr.combat.NpcCombatStatsResolver;
@@ -29,6 +32,64 @@ final class StageProjectileContact {
   static final int FLAG_TOUGHNESS_BROKEN = 1 << 3;
   static final String ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP =
       "jfzr.combat.allowLegacy22bProjectileHit";
+  static final String PROJECTILE_HIT_FEEDBACK_MODE_PROP =
+      "jfzr.combat.projectileHitFeedbackMode";
+  private static final AtomicLong SUPPRESSED_PROJECTILE_HIT_COUNT = new AtomicLong();
+  private static volatile Function<AuthoritativeHitFeedback, Packet> native109bEncoder;
+
+  /**
+   * 0xCC65 ProjectileHit 版本化下发门控三态（阶段 A 解耦契约）：
+   * OFF 为默认安全态；LEGACY_22B_TEST_ONLY 仅用于私服 22 字节测试兼容；
+   * NATIVE_109B 仅在阶段 B 原生 109 字节编码器完成核实并注入后放行，否则 fail-closed 抑制。
+   */
+  enum ProjectileHitFeedbackMode {
+    OFF,
+    LEGACY_22B_TEST_ONLY,
+    NATIVE_109B
+  }
+
+  /**
+   * 协议无关的权威命中反馈不可变载体（阶段 A 解耦边界）。
+   * 承载目标/攻击者 serial、权威伤害、暴击/背击/破招/浮空/击杀/破韧状态与原始 hitFlags 位掩码，
+   * 使 {@link #finishProjectileContact} 与底层 22B/109B 编码格式彻底解耦。
+   */
+  record AuthoritativeHitFeedback(
+      int targetSerial,
+      int attackerSerial,
+      long damage,
+      boolean critical,
+      boolean backAttack,
+      boolean counter,
+      boolean airborne,
+      boolean kill,
+      boolean toughnessBroken,
+      int hitFlags) {
+    static AuthoritativeHitFeedback of(
+        int targetSerial,
+        int attackerSerial,
+        double authoritativeDamage,
+        boolean critical,
+        boolean backAttack,
+        boolean counter,
+        boolean airborne,
+        boolean kill,
+        boolean toughnessBroken) {
+      long clampedDamage =
+          Double.isFinite(authoritativeDamage) ? Math.max(0L, Math.round(authoritativeDamage)) : 0L;
+      int flags = encodeHitFlags(kill, counter, airborne, toughnessBroken);
+      return new AuthoritativeHitFeedback(
+          targetSerial,
+          attackerSerial,
+          clampedDamage,
+          critical,
+          backAttack,
+          counter,
+          airborne,
+          kill,
+          toughnessBroken,
+          flags);
+    }
+  }
   private static final long POSITION_MAX_AGE_NANOS = 2_000_000_000L;
   private static final double AIRBORNE_MIN_LIFT = 20.0;
   private static final double AIRBORNE_VERTICAL_REACH = 400.0;
@@ -730,21 +791,121 @@ final class StageProjectileContact {
     byte[] healthReply = StageCombatWire.buildChangeHpResult(
         targetSerial, remainingHealth, true, StageCombatState.OUTPUT.showUi(), attackerSerial);
     sendPacket.accept(59254, healthReply);
-    if (StageCombatState.OUTPUT.projectileHit() && isLegacy22bProjectileHitAllowed()) {
-      int hitFlags = encodeHitFlags(remainingHealth == 0.0, counter, airborne, toughnessBroken);
-      Packet hitPacket = P12ConditionalS2cCodec.encodeProjectileHit(
-          new P12ConditionalS2cCodec.ProjectileHitData(java.util.List.of(
-              new P12ConditionalS2cCodec.HitInfoEntry(
-                  targetSerial, attackerSerial,
-                  Math.max(0L, Math.round(authoritativeDamage)), critical, back, hitFlags))));
-      sendPacket.accept(hitPacket.opcode(), hitPacket.body());
-    }
+    AuthoritativeHitFeedback feedback =
+        AuthoritativeHitFeedback.of(
+            targetSerial,
+            attackerSerial,
+            authoritativeDamage,
+            critical,
+            back,
+            counter,
+            airborne,
+            remainingHealth == 0.0,
+            toughnessBroken);
+    dispatchProjectileHitFeedback(feedback, sendPacket);
     org.jfzr.practice.zenith.PracticeContacts.delivered(
         clientSession, fromPlayer, skill, now, authoritativeDamage, remainingHealth);
     if (targetSerial == clientSession.playerSerial() && hpBefore != 0 && remainingHealth == 0.0) {
       sendPacket.accept(ReviveCodec.PLAYER_DEAD, ReviveCodec.dead(targetSerial));
     }
     return true;
+  }
+
+  static ProjectileHitFeedbackMode resolveProjectileHitFeedbackMode() {
+    String rawMode = System.getProperty(PROJECTILE_HIT_FEEDBACK_MODE_PROP);
+    if (rawMode != null && !rawMode.isBlank()) {
+      String normalized = rawMode.trim().toUpperCase(Locale.ROOT);
+      return switch (normalized) {
+        case "OFF" -> ProjectileHitFeedbackMode.OFF;
+        case "LEGACY_22B_TEST_ONLY" -> ProjectileHitFeedbackMode.LEGACY_22B_TEST_ONLY;
+        case "NATIVE_109B" -> ProjectileHitFeedbackMode.NATIVE_109B;
+        default -> {
+          log.warn(
+              "[combat] 0xCC65 ProjectileHit 门控配置非法 mode={}，回退至 OFF", rawMode);
+          yield ProjectileHitFeedbackMode.OFF;
+        }
+      };
+    }
+    if (isLegacy22bProjectileHitAllowed()) {
+      return ProjectileHitFeedbackMode.LEGACY_22B_TEST_ONLY;
+    }
+    return ProjectileHitFeedbackMode.OFF;
+  }
+
+  static boolean isNative109bEncoderVerified() {
+    return native109bEncoder != null;
+  }
+
+  static long suppressedProjectileHitCount() {
+    return SUPPRESSED_PROJECTILE_HIT_COUNT.get();
+  }
+
+  static void setNative109bEncoderForTest(Function<AuthoritativeHitFeedback, Packet> encoder) {
+    native109bEncoder = encoder;
+  }
+
+  static void resetProjectileHitFeedbackStateForTest() {
+    native109bEncoder = null;
+    SUPPRESSED_PROJECTILE_HIT_COUNT.set(0L);
+  }
+
+  private static void dispatchProjectileHitFeedback(
+      AuthoritativeHitFeedback feedback, BiConsumer<Integer, byte[]> sendPacket) {
+    ProjectileHitFeedbackMode mode = resolveProjectileHitFeedbackMode();
+    if (!StageCombatState.OUTPUT.projectileHit()) {
+      recordSuppressedProjectileHit(mode, "output_disabled", feedback);
+      return;
+    }
+    switch (mode) {
+      case OFF -> recordSuppressedProjectileHit(mode, "gate_off", feedback);
+      case LEGACY_22B_TEST_ONLY -> {
+        Packet hitPacket = encodeLegacy22bProjectileHit(feedback);
+        sendPacket.accept(hitPacket.opcode(), hitPacket.body());
+      }
+      case NATIVE_109B -> dispatchNative109bProjectileHit(mode, feedback, sendPacket);
+    }
+  }
+
+  private static void dispatchNative109bProjectileHit(
+      ProjectileHitFeedbackMode mode,
+      AuthoritativeHitFeedback feedback,
+      BiConsumer<Integer, byte[]> sendPacket) {
+    Function<AuthoritativeHitFeedback, Packet> encoder = native109bEncoder;
+    if (encoder == null) {
+      recordSuppressedProjectileHit(mode, "native_109b_unverified", feedback);
+      return;
+    }
+    Packet hitPacket = encoder.apply(feedback);
+    if (hitPacket == null) {
+      recordSuppressedProjectileHit(mode, "native_109b_empty", feedback);
+      return;
+    }
+    sendPacket.accept(hitPacket.opcode(), hitPacket.body());
+  }
+
+  private static Packet encodeLegacy22bProjectileHit(AuthoritativeHitFeedback feedback) {
+    return P12ConditionalS2cCodec.encodeProjectileHit(
+        new P12ConditionalS2cCodec.ProjectileHitData(
+            java.util.List.of(
+                new P12ConditionalS2cCodec.HitInfoEntry(
+                    feedback.targetSerial(),
+                    feedback.attackerSerial(),
+                    feedback.damage(),
+                    feedback.critical(),
+                    feedback.backAttack(),
+                    feedback.hitFlags()))));
+  }
+
+  private static void recordSuppressedProjectileHit(
+      ProjectileHitFeedbackMode mode, String reason, AuthoritativeHitFeedback feedback) {
+    long suppressed = SUPPRESSED_PROJECTILE_HIT_COUNT.incrementAndGet();
+    log.info(
+        "[combat] 0xCC65 ProjectileHit 门控抑制 mode={} reason={} suppressedCount={} target={} attacker={}",
+        mode,
+        reason,
+        suppressed,
+        feedback.targetSerial(),
+        feedback.attackerSerial());
   }
 
   private static boolean isLegacy22bProjectileHitAllowed() {
