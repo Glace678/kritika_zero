@@ -14,7 +14,9 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
@@ -88,6 +90,8 @@ public final class WorldBossService {
     }
   }
 
+  record GuildMeta(String name, int level) {}
+
   public record PageResult<T>(
       List<T> items,
       int pageIndex,
@@ -159,10 +163,50 @@ public final class WorldBossService {
   }
 
   static boolean hasSchema(Connection conn) throws SQLException {
-    String sql = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='wb_instances'";
-    try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
-      return rs.next() && rs.getInt(1) == 1;
+    return hasTable(conn, "wb_instances");
+  }
+
+  static boolean hasTable(Connection conn, String tableName) throws SQLException {
+    String sql = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, tableName);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() && rs.getInt(1) == 1;
+      }
     }
+  }
+
+  static Map<Long, GuildMeta> loadGuildMeta(Connection conn, List<GuildDamageEntry> rows)
+      throws SQLException {
+    if (rows == null || rows.isEmpty() || !hasTable(conn, "game_guild")) {
+      return Map.of();
+    }
+    List<Long> ids = new ArrayList<>(rows.size());
+    for (GuildDamageEntry row : rows) {
+      if (row.guildId() > 0L) {
+        ids.add(row.guildId());
+      }
+    }
+    if (ids.isEmpty()) {
+      return Map.of();
+    }
+    String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+    String sql =
+        "SELECT id, COALESCE(guild_id, ''), COALESCE(level, 0) FROM game_guild WHERE id IN ("
+            + placeholders + ")";
+    Map<Long, GuildMeta> out = new HashMap<>(ids.size());
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < ids.size(); i++) {
+        ps.setLong(i + 1, ids.get(i));
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          String name = rs.getString(2);
+          out.put(rs.getLong(1), new GuildMeta(name == null ? "" : name, rs.getInt(3)));
+        }
+      }
+    }
+    return out;
   }
 
   public static long computeScaledDamage(
