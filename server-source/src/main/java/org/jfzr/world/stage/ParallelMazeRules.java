@@ -159,7 +159,17 @@ public record ParallelMazeRules(
       int verifiedAffixLevel,
       boolean verifiedIntrusionItem) {}
 
-  /** Read-only server verification of parallel-maze step, DPS gate, and client entry parameters. */
+  /**
+   * 仅用于历史兼容的平行迷宫入场校验重载（fail-open：{@code mazeStageExpected=false}、
+   * {@code maxUnlockedStep=Integer.MAX_VALUE}）。
+   * 生产进图必须改用 8 参 {@link #verifyEntry(StageReferences.Maze, String, boolean, int, int, int, boolean, long)}
+   * 并传入持久化已解锁层与 {@code mazeStageExpected}。
+   * 边界外待迁移生产调用方：{@code DungeonEntry}、{@code StageLobbyStateStore}、
+   * {@code PartyRuntimeService}、{@code L084_RechallengeGateGuard}。
+   *
+   * @deprecated 仅保留历史兼容，生产进图请使用 8 参 {@code verifyEntry} 重载。
+   */
+  @Deprecated
   public static EntryCheck verifyEntry(
       StageReferences.Maze maze,
       String stageId,
@@ -225,43 +235,96 @@ public record ParallelMazeRules(
     return new EntryCheck(true, "ok", step, requestedStep, 0, false);
   }
 
-  /** 根据迷宫规则推导角色初始默认解锁阶层上限（夹紧至合法配置阶层）。 */
+  /** 根据迷宫规则推导角色初始默认解锁阶层上限（按所属 Kind 区间夹紧至合法配置阶层）。 */
   public static int initialUnlockedStep(StageReferences.Maze maze) {
     if (maze == null || maze.steps().isEmpty()) {
       return 0;
     }
-    int minStep = Integer.MAX_VALUE;
-    for (int step : maze.steps()) {
-      if (step < minStep) {
-        minStep = step;
-      }
+    Set<Integer> scopedSteps = maze.steps();
+    if (hasKinds(maze)) {
+      Kind kind = resolveUniqueKind(maze.rules(), Collections.min(maze.steps()));
+      scopedSteps = stepsInKind(maze.steps(), kind);
     }
-    int base = maze.rules() == null ? 0 : maze.rules().baseClearStep();
-    if (base <= 0) {
-      return minStep;
-    }
-    return floorConfiguredStep(maze.steps(), base, minStep);
+    return initialUnlockedStepForPool(scopedSteps, maze.rules());
   }
 
-  /** 通关指定阶层后按规则计算下一解锁阶层上限（向下取最大合法配置阶层）。 */
+  /** 按指定迷宫类型（Kind）推导初始默认解锁阶层上限，确保多类型配置下初始层不混用。 */
+  public static int initialUnlockedStep(StageReferences.Maze maze, int kindId) {
+    if (maze == null || maze.steps().isEmpty()) {
+      return 0;
+    }
+    if (!hasKinds(maze)) {
+      throw new IllegalArgumentException("Parallel maze kinds not configured");
+    }
+    Kind kind = maze.rules().kinds().get(kindId);
+    if (kind == null) {
+      throw new IllegalArgumentException("Unknown parallel maze kind: " + kindId);
+    }
+    Set<Integer> scopedSteps = stepsInKind(maze.steps(), kind);
+    if (scopedSteps.isEmpty()) {
+      throw new IllegalArgumentException("No configured steps for parallel maze kind: " + kindId);
+    }
+    return initialUnlockedStepForPool(scopedSteps, maze.rules());
+  }
+
+  /** 通关指定阶层后按规则计算下一解锁阶层上限（校验已配置阶层并严格限定在所属 Kind 区间内）。 */
   public static int nextUnlockedStep(
       StageReferences.Maze maze, int clearedStep, boolean withinTimeLimit) {
     if (maze == null || maze.steps().isEmpty()) {
       return 0;
     }
-    int minStep = Integer.MAX_VALUE;
-    for (int step : maze.steps()) {
-      if (step < minStep) {
-        minStep = step;
-      }
+    if (!maze.steps().contains(clearedStep)) {
+      throw new IllegalArgumentException("Unconfigured parallel maze step: " + clearedStep);
+    }
+    Set<Integer> scopedSteps = maze.steps();
+    if (hasKinds(maze)) {
+      Kind kind = resolveUniqueKind(maze.rules(), clearedStep);
+      scopedSteps = stepsInKind(maze.steps(), kind);
     }
     int bonus = withinTimeLimit && maze.rules() != null ? maze.rules().bonusSteps() : 0;
-    long target = (long) Math.max(0, clearedStep) + 1L + bonus;
+    long target = (long) clearedStep + 1L + bonus;
     int clampedTarget = target > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) target;
-    return floorConfiguredStep(maze.steps(), clampedTarget, minStep);
+    return floorConfiguredStep(scopedSteps, clampedTarget, Collections.min(scopedSteps));
   }
 
-  private static int floorConfiguredStep(java.util.Set<Integer> steps, int target, int minStep) {
+  private static boolean hasKinds(StageReferences.Maze maze) {
+    return maze.rules() != null && maze.rules().kinds() != null && !maze.rules().kinds().isEmpty();
+  }
+
+  private static int initialUnlockedStepForPool(Set<Integer> scopedSteps, ParallelMazeRules rules) {
+    int poolMin = Collections.min(scopedSteps);
+    int base = rules == null ? 0 : rules.baseClearStep();
+    return base <= 0 ? poolMin : floorConfiguredStep(scopedSteps, base, poolMin);
+  }
+
+  private static Kind resolveUniqueKind(ParallelMazeRules rules, int step) {
+    Kind matched = null;
+    for (Kind kind : rules.kinds().values()) {
+      if (!kind.steps().contains(step)) {
+        continue;
+      }
+      if (matched != null) {
+        throw new IllegalArgumentException("Ambiguous parallel maze kind for step: " + step);
+      }
+      matched = kind;
+    }
+    if (matched == null) {
+      throw new IllegalArgumentException("Missing parallel maze kind for step: " + step);
+    }
+    return matched;
+  }
+
+  private static Set<Integer> stepsInKind(Set<Integer> steps, Kind kind) {
+    var scoped = new LinkedHashSet<Integer>();
+    for (int step : steps) {
+      if (kind.steps().contains(step)) {
+        scoped.add(step);
+      }
+    }
+    return scoped;
+  }
+
+  private static int floorConfiguredStep(Set<Integer> steps, int target, int minStep) {
     int best = minStep;
     for (int step : steps) {
       if (step <= target && step > best) {
