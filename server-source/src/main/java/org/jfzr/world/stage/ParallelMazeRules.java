@@ -8,8 +8,10 @@ package org.jfzr.world.stage;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -271,14 +273,32 @@ public record ParallelMazeRules(
     return best;
   }
 
+  private static String sectorKey(String sectorId) {
+    if (sectorId == null || sectorId.isBlank()) {
+      throw new IllegalArgumentException("Blank maze sector id");
+    }
+    return sectorId.trim().toLowerCase(Locale.ROOT);
+  }
+
+  public record ChoiceCheck(boolean allowed, String reason, StageGraph.Sector sector) {}
+
   public record Route(
       StageReferences.Maze maze, int step, String stage,
       List<StageGraph.Sector> choices, StageGraph.Sector boss) {
     public Route {
+      Objects.requireNonNull(maze, "maze");
+      Objects.requireNonNull(boss, "boss");
       choices = List.copyOf(choices);
-      if (choices.isEmpty() || !maze.rules().levels().containsKey(step)
-          || choices.stream().anyMatch(room -> room.id().equals(boss.id()))) {
+      String bossKey = sectorKey(boss.id());
+      if (choices.isEmpty() || !maze.rules().levels().containsKey(step)) {
         throw new IllegalArgumentException("Unverified maze route");
+      }
+      Set<String> seen = new HashSet<>();
+      for (StageGraph.Sector room : choices) {
+        String key = sectorKey(room.id());
+        if (key.equals(bossKey) || !seen.add(key)) {
+          throw new IllegalArgumentException("Unverified or duplicate maze route sector: " + room.id());
+        }
       }
     }
 
@@ -288,8 +308,12 @@ public record ParallelMazeRules(
 
     /**
      * 无状态静态抽样兼容入口，不追踪当前扇区、已访问集合或 Boss 单次进入锁定。
-     * 单局运行期必须通过 {@link #openSession()} 获取有状态 {@link RouteSession} 推进路线。
+     *
+     * @deprecated 单局运行期禁止继续调用无状态入口；请 {@code PartyDungeonSync}、
+     *     {@code L025ParallelMazeRuntime} 等边界外调用方迁移至 {@link #openSession()}
+     *     获取有状态 {@link RouteSession} 推进路线并执行分支校验。
      */
+    @Deprecated
     public StageGraph.Sector next(int confirmedPoints, RandomGenerator random) {
       if (confirmedPoints < 0) {
         throw new IllegalArgumentException("Negative maze points");
@@ -318,13 +342,15 @@ public record ParallelMazeRules(
   }
 
   /**
-   * 单局平行迷宫有状态路线会话推进器，追踪当前扇区、已访问普通扇区集合与 Boss 单次进入锁。
+   * 单局平行迷宫有状态路线会话推进器，追踪当前扇区、已访问普通扇区集合、积分单调上限与 Boss 单次进入锁。
    * 线程模型：本对象为单局有状态实例，非多线程共享对象，必须由单局事件循环或房间锁串行驱动，不得跨线程复用。
    */
   public static final class RouteSession {
     private final Route route;
     private StageGraph.Sector currentSector;
     private final LinkedHashSet<String> visitedSectorIds = new LinkedHashSet<>();
+    private final Set<String> visitedSectorKeys = new HashSet<>();
+    private int lastConfirmedPoints;
     private boolean bossEntered;
 
     private RouteSession(Route route) {
@@ -339,6 +365,10 @@ public record ParallelMazeRules(
       return Collections.unmodifiableSet(new LinkedHashSet<>(visitedSectorIds));
     }
 
+    public int lastConfirmedPoints() {
+      return lastConfirmedPoints;
+    }
+
     public boolean bossEntered() {
       return bossEntered;
     }
@@ -351,32 +381,80 @@ public record ParallelMazeRules(
       if (bossEntered) {
         throw new IllegalStateException("Parallel maze boss sector already entered");
       }
+      if (confirmedPoints < lastConfirmedPoints) {
+        throw new IllegalArgumentException(
+            "Confirmed maze points regressed: " + confirmedPoints + " < " + lastConfirmedPoints);
+      }
       if (confirmedPoints >= route.maze().openingPoints()) {
+        lastConfirmedPoints = confirmedPoints;
         bossEntered = true;
         currentSector = route.boss();
         return route.boss();
       }
       StageGraph.Sector selected = selectNormalSector(random);
+      lastConfirmedPoints = confirmedPoints;
       currentSector = selected;
       visitedSectorIds.add(selected.id());
+      visitedSectorKeys.add(sectorKey(selected.id()));
       return selected;
+    }
+
+    /** 只读校验客户端提交的下一扇区分支是否属于当前合法候选。 */
+    public ChoiceCheck verifyChoice(String requestedSectorId, int confirmedPoints) {
+      if (confirmedPoints < 0) {
+        return new ChoiceCheck(false, "negative maze points", null);
+      }
+      if (bossEntered) {
+        return new ChoiceCheck(false, "boss sector already entered", null);
+      }
+      if (confirmedPoints < lastConfirmedPoints) {
+        return new ChoiceCheck(false, "confirmed maze points regressed", null);
+      }
+      if (requestedSectorId == null || requestedSectorId.isBlank()) {
+        return new ChoiceCheck(false, "blank target sector", null);
+      }
+      String key = sectorKey(requestedSectorId);
+      boolean bossUnlocked = confirmedPoints >= route.maze().openingPoints();
+      if (key.equals(sectorKey(route.boss().id()))) {
+        return bossUnlocked
+            ? new ChoiceCheck(true, "ok", route.boss())
+            : new ChoiceCheck(false, "boss sector locked before opening points", null);
+      }
+      StageGraph.Sector candidate = findChoice(key);
+      if (candidate == null) {
+        return new ChoiceCheck(false, "sector not in route choices", null);
+      }
+      if (bossUnlocked) {
+        return new ChoiceCheck(false, "boss sector required after opening points", null);
+      }
+      if (visitedSectorKeys.contains(key)) {
+        return new ChoiceCheck(false, "normal sector already visited", null);
+      }
+      return new ChoiceCheck(true, "ok", candidate);
+    }
+
+    /** {@link #verifyChoice(String, int)} 的显式分支校验别名。 */
+    public ChoiceCheck verifyNextSector(String requestedSectorId, int confirmedPoints) {
+      return verifyChoice(requestedSectorId, confirmedPoints);
+    }
+
+    private StageGraph.Sector findChoice(String key) {
+      for (StageGraph.Sector sector : route.choices()) {
+        if (sectorKey(sector.id()).equals(key)) {
+          return sector;
+        }
+      }
+      return null;
     }
 
     private StageGraph.Sector selectNormalSector(RandomGenerator random) {
       List<StageGraph.Sector> unvisited = route.choices().stream()
-          .filter(sector -> !visitedSectorIds.contains(sector.id()))
+          .filter(sector -> !visitedSectorKeys.contains(sectorKey(sector.id())))
           .toList();
-      if (!unvisited.isEmpty()) {
-        return unvisited.get(random.nextInt(unvisited.size()));
+      if (unvisited.isEmpty()) {
+        throw new IllegalStateException("All normal maze sectors already visited");
       }
-      String currentId = currentSector == null ? null : currentSector.id();
-      List<StageGraph.Sector> fallback = route.choices().stream()
-          .filter(sector -> !sector.id().equals(currentId))
-          .toList();
-      if (fallback.isEmpty()) {
-        throw new IllegalStateException("No non-reentrant maze sector available");
-      }
-      return fallback.get(random.nextInt(fallback.size()));
+      return unvisited.get(random.nextInt(unvisited.size()));
     }
   }
 }
