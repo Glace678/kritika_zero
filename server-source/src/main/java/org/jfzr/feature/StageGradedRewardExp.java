@@ -75,16 +75,21 @@ final class StageGradedRewardExp {
       }
     }
     int afterLevel = beforeLevel;
-    long afterExp = Math.addExact(beforeExp, expDelta);
+    long appliedDelta =
+        beforeExp >= Long.MAX_VALUE - expDelta ? Long.MAX_VALUE - beforeExp : expDelta;
+    long afterExp = beforeExp + appliedDelta;
     if (hasLevel && TradeModels.tableExists(conn, "character_exp_curve")) {
       long[] leveled = advanceMinimalCurve(conn, beforeLevel, afterExp);
       afterLevel = (int) leveled[0];
       afterExp = leveled[1];
     }
-    persistMinimalCharacterExp(conn, characterId, hasLevel, afterLevel, afterExp);
+    boolean changed = appliedDelta > 0L || afterLevel != beforeLevel || afterExp != beforeExp;
+    if (changed) {
+      persistMinimalCharacterExp(conn, characterId, hasLevel, afterLevel, afterExp);
+    }
     CharacterProgressionDao.State before = new CharacterProgressionDao.State(beforeLevel, beforeExp, 0);
     CharacterProgressionDao.State after = new CharacterProgressionDao.State(afterLevel, afterExp, 0);
-    return new CharacterProgressionDao.Change(true, before, after, expDelta);
+    return new CharacterProgressionDao.Change(changed, before, after, appliedDelta);
   }
 
   private static long[] advanceMinimalCurve(Connection conn, int startLevel, long totalExp)

@@ -323,7 +323,7 @@ public final class StageGradedRewardStore {
     CharacterProgressionDao.Change expChange =
         StageGradedRewardExp.applyInTx(conn, characterId, stageId, targetTier, reward.expGranted());
     long actualExp =
-        expChange != null && expChange.applied() ? expChange.amount() : reward.expGranted();
+        expChange != null && expChange.applied() ? expChange.amount() : 0L;
     String actualItemId = changes.isEmpty() ? "" : reward.itemId();
     int actualItemCount = changes.isEmpty() ? 0 : reward.itemCount();
     insertRewardLedger(
