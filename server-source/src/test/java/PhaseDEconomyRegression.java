@@ -114,6 +114,7 @@ public final class PhaseDEconomyRegression {
       testMailReturnEscrowRolloverConservation();
       testOrdinaryMailMultiAssetDiaAndItemLedger();
       testCharacterDeleteEscrowGuardMailPurgeAndAuctionSkip();
+      testTradeRefundStackMergeSkipsBoundSlots();
     }
     testVanillaMailProtocolLoop();
     System.out.println("PASS PhaseDEconomyRegression checks=" + checks);
@@ -4026,6 +4027,114 @@ public final class PhaseDEconomyRegression {
       exec(db, "DELETE FROM track2_mail WHERE id=99001");
       check(scalar(db, "SELECT count(*) FROM track2_mail WHERE id=99001") == 0L,
           "Scenario D: delete succeeds after returnUnclaimedPlayerMailForCharacter liquidation");
+    }
+  }
+
+  private static void testTradeRefundStackMergeSkipsBoundSlots() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-trade-refund-bound-merge-");
+    try (Database db = new Database(dir.resolve("refund-bound-merge.db").toString(), SoloBalance.VANILLA)) {
+      initSchema(db);
+      exec(db, "ALTER TABLE character_inventory ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+      exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+          + "VALUES (18,'MagicStone','NONE','MATERIAL_TAB','040500',1,'LOW',99)");
+      var svc = new TradeTransactionService(db, java.time.Clock.systemUTC(), 0L);
+      var mail = new MailService(db);
+
+      // Scenario A: Mixed bound/unbound slots on cancelTrade must not merge tradable stack into bound slot 0.
+      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=3");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice,is_bound) VALUES "
+          + "(1,701,0,7001,0,'MagicStone',18,'LOW',0.0,3,0,3,0,NULL,1),"
+          + "(1,702,1,7002,0,'MagicStone',18,'LOW',0.0,10,0,3,0,NULL,0)");
+      long totalGold0 = scalar(db, "SELECT COALESCE(SUM(gold),0) FROM game_character");
+      long totalDia0 = scalar(db, "SELECT COALESCE(SUM(dia),0) FROM game_character");
+
+      String tidA = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+      svc.putItem(1L, tidA, 3, 1, 10, 7002L);
+      var cancelA = svc.cancelTrade(1L, tidA);
+      check("ROLLED_BACK".equals(cancelA.status()), "Scenario A: cancelTrade rolled back");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=1 AND item_id='MagicStone' AND is_bound=1") == 3L,
+          "Scenario A: bound MagicStone count remains 3");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=1 AND item_id='MagicStone' AND is_bound=0") == 10L,
+          "Scenario A: tradable MagicStone count remains 10");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=1 AND item_id='MagicStone'") == 13L,
+          "Scenario A: total MagicStone count conserved at 13");
+      check(scalar(db, "SELECT stack_count FROM character_inventory "
+          + "WHERE character_id=1 AND tab=3 AND slot_index=0 AND is_bound=1") == 3L,
+          "Scenario A: bound slot 0 untouched");
+
+      // Scenario A2: When another non-full unbound stack exists in slot 2, refund skips bound slot 0 and merges into slot 2.
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice,is_bound) VALUES "
+          + "(1,703,2,7003,0,'MagicStone',18,'LOW',0.0,5,0,3,0,NULL,0)");
+      int tradableSlot = (int) scalar(db, "SELECT slot_index FROM character_inventory "
+          + "WHERE character_id=1 AND tab=3 AND item_id='MagicStone' AND is_bound=0 AND stack_count=10");
+      long tradableUid = scalar(db, "SELECT item_serial FROM character_inventory "
+          + "WHERE character_id=1 AND tab=3 AND slot_index=" + tradableSlot);
+      String tidA2 = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+      svc.putItem(1L, tidA2, 3, tradableSlot, 10, tradableUid);
+      var cancelA2 = svc.cancelTrade(1L, tidA2);
+      check("ROLLED_BACK".equals(cancelA2.status()), "Scenario A2: cancelTrade rolled back");
+      check(scalar(db, "SELECT stack_count FROM character_inventory "
+          + "WHERE character_id=1 AND tab=3 AND slot_index=0 AND is_bound=1") == 3L,
+          "Scenario A2: bound slot 0 untouched when unbound target exists");
+      check(scalar(db, "SELECT stack_count FROM character_inventory "
+          + "WHERE character_id=1 AND tab=3 AND slot_index=2 AND is_bound=0") == 15L,
+          "Scenario A2: tradable refund merged into unbound slot 2");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=1 AND item_id='MagicStone'") == 18L,
+          "Scenario A2: total MagicStone count conserved at 18");
+
+      // Scenario B: Full bag with only bound MagicStone stack in slot 0 falls back to unbound system mail.
+      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=3");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice,is_bound) VALUES "
+          + "(1,710,0,7100,0,'MagicStone',18,'LOW',0.0,3,0,3,0,NULL,1),"
+          + "(1,711,1,7101,0,'MagicStone',18,'LOW',0.0,10,0,3,0,NULL,0)");
+      for (int slot = 2; slot < 32; slot++) {
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice,is_bound) "
+            + "VALUES(1," + (710 + slot) + "," + slot + "," + (7100 + slot)
+            + ",0,'Material_Ore_01',13,'LOW',0.0,99,0,3,0,NULL,0)");
+      }
+      String tidB = svc.beginOpenTrade(1L, 2L, "Bob").tradeId();
+      svc.putItem(1L, tidB, 3, 1, 10, 7101L);
+      // Occupy the vacated slot 1 so all 32 slots are full and only bound slot 0 has room for MagicStone.
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+          + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice,is_bound) "
+          + "VALUES(1,799,1,7199,0,'Material_Ore_01',13,'LOW',0.0,99,0,3,0,NULL,0)");
+      var cancelB = svc.cancelTrade(1L, tidB);
+      check("ROLLED_BACK".equals(cancelB.status()), "Scenario B: full-bag cancelTrade rolled back");
+      check(scalar(db, "SELECT stack_count FROM character_inventory "
+          + "WHERE character_id=1 AND tab=3 AND slot_index=0 AND is_bound=1") == 3L,
+          "Scenario B: full-bag refund did not merge into bound slot 0");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=1 AND item_id='MagicStone' AND is_bound=0") == 0L,
+          "Scenario B: no unbound MagicStone placed in full bag");
+      var inbox = mail.listDetailed(1L);
+      check(inbox.size() == 1 && "TRADE".equals(inbox.getFirst().mailKind())
+          && inbox.getFirst().attachments().size() == 1
+          && "MagicStone".equals(inbox.getFirst().attachments().getFirst().itemId())
+          && inbox.getFirst().attachments().getFirst().stackCount() == 10,
+          "Scenario B: 10 tradable MagicStone refunded via system mail");
+      // Free one slot and claim refund mail to confirm item arrives unbound and total is conserved.
+      exec(db, "DELETE FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=31");
+      mail.claimDetailed(1L, inbox.getFirst().message().id());
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=1 AND item_id='MagicStone' AND is_bound=1") == 3L,
+          "Scenario B: bound MagicStone stays 3 after mail claim");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=1 AND item_id='MagicStone' AND is_bound=0") == 10L,
+          "Scenario B: claimed mail MagicStone remains unbound (10)");
+      check(scalar(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
+          + "WHERE character_id=1 AND item_id='MagicStone'") == 13L,
+          "Scenario B: total MagicStone conserved at 13 after mail claim");
+      check(scalar(db, "SELECT COALESCE(SUM(gold),0) FROM game_character") == totalGold0
+          && scalar(db, "SELECT COALESCE(SUM(dia),0) FROM game_character") == totalDia0,
+          "Scenario A/B: cross-character gold and dia conserved");
     }
   }
 }

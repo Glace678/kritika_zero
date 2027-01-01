@@ -354,8 +354,13 @@ public final class TradeModels {
     if (maxStack <= 1) {
       return item.stackCount();
     }
+    boolean hasIsBound = columnExists(connection, "character_inventory", "is_bound");
+    String updateSql =
+        "UPDATE character_inventory SET stack_count=stack_count+? "
+            + "WHERE id=? AND character_id=? AND stack_count=? AND equipped=0"
+            + (hasIsBound ? " AND COALESCE(is_bound,0)=0" : "");
     int remaining = item.stackCount();
-    for (long[] target : findMergeTargets(connection, ownerId, item, maxStack)) {
+    for (long[] target : findMergeTargets(connection, ownerId, item, maxStack, hasIsBound)) {
       if (remaining <= 0) {
         break;
       }
@@ -365,10 +370,7 @@ public final class TradeModels {
       }
       int updated =
           EconomyTransaction.change(
-              connection,
-              "UPDATE character_inventory SET stack_count=stack_count+? "
-                  + "WHERE id=? AND character_id=? AND stack_count=? AND equipped=0",
-              add, target[0], ownerId, (int) target[1]);
+              connection, updateSql, add, target[0], ownerId, (int) target[1]);
       if (updated != 1) {
         throw new IllegalStateException("Inventory stack changed concurrently");
       }
@@ -393,13 +395,17 @@ public final class TradeModels {
   }
 
   private static List<long[]> findMergeTargets(
-      Connection connection, long ownerId, EscrowedItemSpec item, int maxStack) throws SQLException {
+      Connection connection, long ownerId, EscrowedItemSpec item, int maxStack, boolean hasIsBound)
+      throws SQLException {
+    String unboundFilter = hasIsBound ? "AND COALESCE(is_bound,0)=0 " : "";
     String sql =
         "SELECT id,stack_count FROM character_inventory "
             + "WHERE character_id=? AND tab=? AND equipped=0 AND slot_index>=0 "
             + "AND item_id=? AND item_row_id=? AND COALESCE(grade,'LOW')=? "
             + "AND COALESCE(enhance_level,0)=0 AND COALESCE(option_choice,'')=? "
-            + "AND expire_time IS NULL AND stack_count<? "
+            + "AND expire_time IS NULL "
+            + unboundFilter
+            + "AND stack_count<? "
             + "ORDER BY CASE "
             + "WHEN COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)),0),id)=? THEN 0 "
             + "WHEN slot_index=? THEN 1 ELSE 2 END, slot_index ASC, id ASC";
