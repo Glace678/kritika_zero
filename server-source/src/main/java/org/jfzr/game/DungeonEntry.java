@@ -24,6 +24,7 @@ import org.jfzr.protocol.StageLicenseCodec;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageEntryAccessGates;
 import org.jfzr.world.stage.StageEntryResourceTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -445,21 +446,26 @@ public final class DungeonEntry {
     var maze = game.stageInfos().catalog().references().maze();
     SoloEndgamePolicy.Mode endgameMode = db.solo().enabled()
         ? SoloEndgamePolicy.modeForStage(stageId, maze == null ? null : maze.id()) : null;
-    if (fatigueCost <= 0
-        && maxDaily <= 0
-        && endgameMode == null
-        && mazeCheck.step() == null
-        && beforeCommit == null) {
-      RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, Consumption.NONE));
-      return Consumption.NONE;
-    }
-    VipEffectsDao.Active vip = fatigueCost > 0
-        ? new VipEffectsDao(db).activeForCharacter(character.id()) : null;
-    LocalDate day = DailyGrants.businessDay();
-    var req = new StageEntryResourceTxn.Request(
-        character.id(), stageId, difficulty, originVillage, returnPoint, day, fatigueCost, vip,
-        maxDaily, endgameMode, game.config().effectiveResourceRoot(), maze, mazeCheck);
+    String resourceRoot = game.config().effectiveResourceRoot();
+    String raidRegionId = StageEntryAccessGates.resolveRaidRegion(resourceRoot, stageId);
     try {
+      if (fatigueCost <= 0
+          && maxDaily <= 0
+          && endgameMode == null
+          && mazeCheck.step() == null
+          && beforeCommit == null
+          && raidRegionId == null
+          && !StageEntryAccessGates.hasEventLimitRuleTable(db)) {
+        RECEIPTS.put(session, new EntryReceipt((int) character.id(), stageId, Consumption.NONE));
+        return Consumption.NONE;
+      }
+      VipEffectsDao.Active vip = fatigueCost > 0
+          ? new VipEffectsDao(db).activeForCharacter(character.id()) : null;
+      LocalDate day = DailyGrants.businessDay();
+      var req = new StageEntryResourceTxn.Request(
+          character.id(), stageId, difficulty, originVillage, returnPoint, day, fatigueCost, vip,
+          maxDaily, endgameMode, resourceRoot, maze, mazeCheck, 0,
+          character.accountId(), character.level(), raidRegionId);
       var out = StageEntryResourceTxn.execute(db, game.stageInfos(), req, beforeCommit);
       if (out == null) {
         return null;
