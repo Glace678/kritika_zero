@@ -205,11 +205,6 @@ final class FeatureLedger {
           account, cashAfter);
       org.jfzr.economy.zenith.CashPointJournal.consume(
           connection, opcode, requestKey, account, "cash_shop", price, 0L, cashAfter, 0L);
-      if (org.jfzr.economy.zenith.UnifiedGameLedgerRepository.enabled()) {
-        var ledger =
-            new org.jfzr.economy.zenith.UnifiedGameLedgerRepository(connection, opcode, requestKey);
-        ledger.consumeAccount(account, "cash_shop", "CASH_POINT", price, cashAfter);
-      }
       tx.commit();
       String message =
           offer.membership()

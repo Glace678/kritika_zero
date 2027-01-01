@@ -123,8 +123,18 @@ public final class StageGoldJournal {
     if (actual != expected || actual <= 0) {
       throw new SQLException("Unbalanced unified stage " + asset);
     }
-    var ledger = new UnifiedGameLedgerRepository(connection, opcode, keyPrefix + owner + ":" + run);
-    ledger.grantAccount(accountId, "stage_clear", asset, actual, after);
+    String requestKey = keyPrefix + owner + ":" + run;
+    if ("CASH_POINT".equals(asset)) {
+      CashPointJournal.credit(
+          connection, opcode, requestKey, accountId, "stage_clear", actual, 0L, after, 0L);
+      return;
+    }
+    if ("BOUND_CASH".equals(asset)) {
+      CashPointJournal.credit(
+          connection, opcode, requestKey, accountId, "stage_clear", 0L, actual, 0L, after);
+      return;
+    }
+    throw new SQLException("Unsupported unified stage asset " + asset);
   }
 
   private static void assertCharacterGold(Connection connection, long owner, long expectedGold)

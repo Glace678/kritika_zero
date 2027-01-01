@@ -518,6 +518,13 @@ public final class SoloGuildProgress {
         return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
             5, actor.id(), actor.playerName(), maxActiveExpiration(conn, actor.oid(), nowMs));
       }
+      org.jfzr.economy.zenith.GuildGoldJournal.recordExpense(
+          conn,
+          characterId,
+          org.jfzr.pvp.GuildExpeditionService.OP_EXTEND_GUILD_SKILL_EXPIRATION,
+          "guild_skill_extend",
+          null,
+          totalCost);
     }
     long extendMs = org.jfzr.data.dao.GuildDao.skillDurationMs(conn);
     long maxNewExp = 0L;
@@ -572,9 +579,18 @@ public final class SoloGuildProgress {
       return failLifecycle(null);
     }
     long resetCost = org.jfzr.data.dao.GuildDao.skillResetGoldCost(conn);
-    if (resetCost > 0L && !org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, resetCost)) {
-      return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
-          5, actor.id(), actor.playerName(), 0L);
+    if (resetCost > 0L) {
+      if (!org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, resetCost)) {
+        return new org.jfzr.data.dao.GuildDao.SkillLifecycleResult(
+            5, actor.id(), actor.playerName(), 0L);
+      }
+      org.jfzr.economy.zenith.GuildGoldJournal.recordExpense(
+          conn,
+          characterId,
+          org.jfzr.pvp.GuildExpeditionService.OP_RESET_GUILD_SKILL,
+          "guild_skill_reset",
+          null,
+          resetCost);
     }
     String sql = "UPDATE guild_skill_state SET level=0, sp_cost=0, expiration_time_ms=0, "
         + "buff_active=0, updated_at=? WHERE guild_id=?";
