@@ -196,6 +196,7 @@ public final class TradeModels {
       Connection connection, long ownerId, int tab, int preferredSlot) throws Exception {
     int capacity = InventoryDao.SLOT_COUNT;
     if (tableExists(connection, "inventory_tab_map")
+        && columnExists(connection, "inventory_tab_map", "scope")
         && tableExists(connection, "InventoryExtendLevelInfo")
         && tableExists(connection, "character_inventory_expansion")) {
       capacity = InventoryCapacityDao.capacity(connection, ownerId, tab);
