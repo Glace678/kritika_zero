@@ -1663,13 +1663,12 @@ public final class PartyMiniGameService {
     if (dao == null) {
       return new TimeoutSweepResult(0, 0, 0);
     }
-    List<Long> closedLobbyIds = new ArrayList<>();
     TimeoutSweepBatch batch = dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       List<LobbyKickEvent> lobbyEvents = new ArrayList<>();
       List<TurnAdvanceEvent> turnEvents = new ArrayList<>();
       List<EndStageResult> settledMatches = new ArrayList<>();
-      int lobbiesCleaned = sweepExpiredLobbies(conn, nowMillis, lobbyEvents, closedLobbyIds);
+      int lobbiesCleaned = sweepExpiredLobbies(conn, nowMillis, lobbyEvents);
       int[] playingCounts = sweepPlayingTimeouts(conn, nowMillis, turnEvents, settledMatches);
       return new TimeoutSweepBatch(
           new TimeoutSweepResult(lobbiesCleaned, playingCounts[0], playingCounts[1]),
@@ -1677,10 +1676,6 @@ public final class PartyMiniGameService {
           turnEvents,
           settledMatches);
     });
-    for (long closedLobbyId : closedLobbyIds) {
-      unregisterPlayerSerial(closedLobbyId, 0, true);
-      PartyMiniGameBroadcaster.clearRoom(closedLobbyId);
-    }
     for (LobbyKickEvent event : batch.lobbyEvents()) {
       publishLobbyKickEvent(event);
     }
@@ -1688,15 +1683,13 @@ public final class PartyMiniGameService {
       publishTurnAdvanceEvent(event);
     }
     for (EndStageResult settled : batch.settledMatches()) {
-      unregisterPlayerSerial(settled.matchId(), 0, true);
-      PartyMiniGameBroadcaster.clearRoom(settled.matchId());
       publishTimeoutSettledMatch(dao, settled);
     }
     return batch.result();
   }
 
   private static int sweepExpiredLobbies(
-      Connection conn, long nowMillis, List<LobbyKickEvent> lobbyEvents, List<Long> closedLobbyIds) throws SQLException {
+      Connection conn, long nowMillis, List<LobbyKickEvent> lobbyEvents) throws SQLException {
     long cutoff = nowMillis - DEFAULT_LOBBY_READY_TIMEOUT_SEC * 1000L;
     List<long[]> expiredLobbies = loadExpiredLobbies(conn, cutoff);
     int cleaned = 0;
@@ -1713,7 +1706,6 @@ public final class PartyMiniGameService {
       boolean lobbyClosed = remaining.isEmpty();
       if (lobbyClosed) {
         closeMatchWithoutReward(conn, matchId, nowMillis);
-        closedLobbyIds.add(matchId);
       } else {
         updateRemainingLobbyHostAndTimestamp(conn, matchId, hostId, remaining, nowMillis);
       }
@@ -1867,32 +1859,39 @@ public final class PartyMiniGameService {
     }
     long matchId = event.matchId();
     List<DepartedMember> departed = new ArrayList<>(event.removedMembers().size());
-    for (RemovedMember member : event.removedMembers()) {
-      int cachedSerial = resolvePlayerSerial(matchId, member.characterId());
-      Session removedSession = PartyMiniGameBroadcaster.unregister(matchId, member.characterId());
-      int departedSerial = removedSession != null && removedSession.playerSerial() > 0
-          ? removedSession.playerSerial()
-          : cachedSerial;
-      if (removedSession != null) {
-        PartyMiniGameBroadcaster.sendSafe(removedSession, PartyMiniGameBroadcaster.encodeKick());
+    try {
+      for (RemovedMember member : event.removedMembers()) {
+        int cachedSerial = resolvePlayerSerial(matchId, member.characterId());
+        Session removedSession = PartyMiniGameBroadcaster.unregister(matchId, member.characterId());
+        int departedSerial = removedSession != null && removedSession.playerSerial() > 0
+            ? removedSession.playerSerial()
+            : cachedSerial;
+        if (removedSession != null) {
+          PartyMiniGameBroadcaster.sendSafe(removedSession, PartyMiniGameBroadcaster.encodeKick());
+        }
+        unregisterPlayerSerial(matchId, member.characterId(), false);
+        departed.add(new DepartedMember(member.playerName(), departedSerial));
       }
-      unregisterPlayerSerial(matchId, member.characterId(), false);
-      departed.add(new DepartedMember(member.playerName(), departedSerial));
-    }
-    if (event.lobbyClosed()) {
-      Map<Integer, Session> residual = PartyMiniGameBroadcaster.clearRoom(matchId);
-      unregisterPlayerSerial(matchId, 0, true);
+      if (event.lobbyClosed()) {
+        Map<Integer, Session> residual = PartyMiniGameBroadcaster.clearRoom(matchId);
+        unregisterPlayerSerial(matchId, 0, true);
+        for (DepartedMember item : departed) {
+          Packet leavePush = PartyMiniGameBroadcaster.encodeLeave(
+              item.playerName(), item.actorSerial(), 0);
+          PartyMiniGameBroadcaster.deliverToMap(residual, 0, leavePush);
+        }
+        return;
+      }
       for (DepartedMember item : departed) {
         Packet leavePush = PartyMiniGameBroadcaster.encodeLeave(
             item.playerName(), item.actorSerial(), 0);
-        PartyMiniGameBroadcaster.deliverToMap(residual, 0, leavePush);
+        PartyMiniGameBroadcaster.broadcastToAll(matchId, leavePush);
       }
-      return;
-    }
-    for (DepartedMember item : departed) {
-      Packet leavePush = PartyMiniGameBroadcaster.encodeLeave(
-          item.playerName(), item.actorSerial(), 0);
-      PartyMiniGameBroadcaster.broadcastToAll(matchId, leavePush);
+    } finally {
+      if (event.lobbyClosed()) {
+        PartyMiniGameBroadcaster.clearRoom(matchId);
+        unregisterPlayerSerial(matchId, 0, true);
+      }
     }
   }
 
@@ -1915,18 +1914,23 @@ public final class PartyMiniGameService {
     if (settled == null || !settled.newlySettled()) {
       return;
     }
-    afterMatchSettled(dao, settled, 0);
     long matchId = settled.matchId();
-    Map<String, Object> stageFields = new LinkedHashMap<>();
-    stageFields.put("Rank", encodeRankPayload(matchId, settled.rankings()));
-    stageFields.put("IsFinalSector", true);
-    Packet stageReply = P12BinaryWireCodec.encodeS2c(
-        PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE, stageFields);
-    Packet endPush = PartyMiniGameBroadcaster.encodeEnd(PartyMiniGameBroadcaster.END_TYPE_NORMAL);
-    Map<Integer, Session> members = PartyMiniGameBroadcaster.clearRoom(matchId);
-    unregisterPlayerSerial(matchId, 0, true);
-    PartyMiniGameBroadcaster.deliverToMap(members, 0, stageReply);
-    PartyMiniGameBroadcaster.deliverToMap(members, 0, endPush);
+    try {
+      afterMatchSettled(dao, settled, 0);
+      Map<String, Object> stageFields = new LinkedHashMap<>();
+      stageFields.put("Rank", encodeRankPayload(matchId, settled.rankings()));
+      stageFields.put("IsFinalSector", true);
+      Packet stageReply = P12BinaryWireCodec.encodeS2c(
+          PartyMiniGameBroadcaster.S2C_END_EVENT_STAGE, stageFields);
+      Packet endPush = PartyMiniGameBroadcaster.encodeEnd(PartyMiniGameBroadcaster.END_TYPE_NORMAL);
+      Map<Integer, Session> members = PartyMiniGameBroadcaster.clearRoom(matchId);
+      unregisterPlayerSerial(matchId, 0, true);
+      PartyMiniGameBroadcaster.deliverToMap(members, 0, stageReply);
+      PartyMiniGameBroadcaster.deliverToMap(members, 0, endPush);
+    } finally {
+      PartyMiniGameBroadcaster.clearRoom(matchId);
+      unregisterPlayerSerial(matchId, 0, true);
+    }
   }
 
   public static void startTimeoutScheduler(P12WaveStateDao dao, long intervalMillis) {
