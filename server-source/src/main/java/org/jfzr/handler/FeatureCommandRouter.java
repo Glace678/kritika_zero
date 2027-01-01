@@ -94,8 +94,10 @@ final class FeatureCommandRouter {
       return;
     }
     boolean allowPreCharacterBinary =
-        OpcodeCatalog.isPreCharacterBinaryAllowed(packet.opcode())
-            && session.accountId() > 0L;
+        (OpcodeCatalog.isPreCharacterBinaryAllowed(packet.opcode()) && session.accountId() > 0L)
+            || (packet.opcode() == org.jfzr.feature.P12EventSessionService.OP_VALIDATE_CAPTCHA
+                && (session.accountId() > 0L
+                    || (session.account() != null && !session.account().isBlank())));
     if (session.characterId() <= 0 && !allowPreCharacterBinary) {
       return;
     }

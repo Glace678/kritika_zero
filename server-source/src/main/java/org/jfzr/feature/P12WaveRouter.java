@@ -151,11 +151,13 @@ public final class P12WaveRouter {
         || packet == null
         || clientSession.isRevoked()
         || !context.sessions().isActiveAccountOwner(clientSession)
-        || (clientSession.gate() != null && clientSession.gate().isOpen())
-        || clientSession.characterId() <= 0) {
+        || (clientSession.gate() != null && clientSession.gate().isOpen())) {
       return false;
     }
     int opcode = packet.opcode();
+    if (clientSession.characterId() <= 0 && !isPreCharacterCaptchaAllowed(opcode, clientSession)) {
+      return false;
+    }
     P12BinaryWireCodec.RouteSchema routeSchema = P12BinaryWireCodec.route(opcode);
     if (isRedlineOpcode(opcode) || isDirectOwnedOverlap(opcode) || routeSchema == null) {
       return false;
@@ -244,7 +246,9 @@ public final class P12WaveRouter {
       return false;
     }
     P12BinaryWireCodec.RouteSchema routeSchema = resolveRouteSchema(clientSession, packet);
-    if (routeSchema == null || clientSession.characterId() <= 0) {
+    if (routeSchema == null
+        || (clientSession.characterId() <= 0
+            && !isPreCharacterCaptchaAllowed(opcode, clientSession))) {
       return false;
     }
     if (clientSession.channel() != null && !isSceneAllowed(routeSchema, clientSession)) {
@@ -267,13 +271,15 @@ public final class P12WaveRouter {
     if (postSync != null) {
       postSync.collect(overrides);
     }
-    stateDao.recordHit(
-        characterId,
-        routeSchema.wave(),
-        routeSchema.systemName(),
-        routeSchema.c2sOpcode(),
-        routeSchema.s2cOpcode(),
-        packet.bodyLength());
+    if (characterId > 0) {
+      stateDao.recordHit(
+          characterId,
+          routeSchema.wave(),
+          routeSchema.systemName(),
+          routeSchema.c2sOpcode(),
+          routeSchema.s2cOpcode(),
+          packet.bodyLength());
+    }
     // Offline schema inspection serializes even an empty request. A live client must never see
     // unverified outcomes of a match where the native reply has no explicit failure field.
     boolean unresolved = Boolean.TRUE.equals(overrides.get("zenith.suppressUnresolvedReply"));
@@ -297,6 +303,13 @@ public final class P12WaveRouter {
     }
     emitPushPackets(clientSession, overrides, replySink);
     return true;
+  }
+
+  private static boolean isPreCharacterCaptchaAllowed(int opcode, Session clientSession) {
+    return opcode == P12EventSessionService.OP_VALIDATE_CAPTCHA
+        && clientSession != null
+        && (clientSession.accountId() > 0L
+            || (clientSession.account() != null && !clientSession.account().isBlank()));
   }
 
   private static void pushAutoBattleEndToOpponent(

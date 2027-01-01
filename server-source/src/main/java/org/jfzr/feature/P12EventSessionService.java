@@ -301,11 +301,21 @@ public final class P12EventSessionService {
   }
 
   public static boolean issueCaptchaChallenge(GameContext context, Session clientSession) {
-    if (context == null || clientSession == null || clientSession.characterId() <= 0) {
+    return issueCaptchaChallengeInternal(context, clientSession, false);
+  }
+
+  public static boolean reissueCaptchaChallenge(GameContext context, Session clientSession) {
+    return issueCaptchaChallengeInternal(context, clientSession, true);
+  }
+
+  private static boolean issueCaptchaChallengeInternal(
+      GameContext context, Session clientSession, boolean forceReissue) {
+    if (context == null
+        || clientSession == null
+        || !P12SessionCaptchaStore.hasIdentity(clientSession)) {
       return false;
     }
-    int characterId = clientSession.characterId();
-    if (P12SessionCaptchaStore.hasPending(characterId)) {
+    if (!forceReissue && P12SessionCaptchaStore.hasUnexpiredPending(clientSession)) {
       return false;
     }
     P12WaveStateDao stateDao =
@@ -313,7 +323,7 @@ public final class P12EventSessionService {
             ? null
             : new P12WaveStateDao(
                 context.database(), P12WaveRouter.batchEngineFor(context.database()));
-    Packet issuePacket = issueCaptchaChallenge(stateDao, characterId);
+    Packet issuePacket = P12SessionCaptchaStore.issueChallenge(stateDao, clientSession, null);
     if (clientSession.channel() != null && clientSession.channel().isActive()) {
       context.sendPacket(clientSession, issuePacket);
     }
@@ -324,16 +334,22 @@ public final class P12EventSessionService {
     return P12SessionCaptchaStore.hasPending(characterId);
   }
 
+  public static boolean hasPendingCaptcha(Session clientSession) {
+    return P12SessionCaptchaStore.hasPending(clientSession);
+  }
+
   public static void clearCaptchaState(int characterId) {
     P12SessionCaptchaStore.clearCharacter(characterId);
   }
 
   public static void setCaptchaClockForTest(LongSupplier customClock) {
     P12SessionCaptchaStore.setClockForTest(customClock);
+    org.jfzr.redteam.guards.L054_CaptchaGateGuard.setClockForTest(customClock);
   }
 
   public static void clearCaptchaStateForTest() {
     P12SessionCaptchaStore.clearAllForTest();
+    org.jfzr.redteam.guards.L054_CaptchaGateGuard.clearAllForTest();
   }
 
   public static int activeSecurityKeyboardSeed(Session clientSession) {
@@ -383,13 +399,15 @@ public final class P12EventSessionService {
       if ("SessionSystem".equals(systemName) && isPreCharacterSessionOpcode(opcode)) {
         boolean validActor =
             (characterId > 0 && characterId == clientSession.characterId())
-                || (characterId == 0
+                || (characterId <= 0
                     && clientSession.characterId() <= 0
                     && (clientSession.accountId() > 0L || !clientSession.account().isBlank()));
         SocialBody.require(validActor, "missing actor");
         packet = unwrapPreCharacterBusinessPacket(clientSession, packet);
         if (opcode == OP_CREATE_SECURITY_KB) {
           handleCreateSecurityKeyboard(clientSession, overrides);
+        } else if (opcode == OP_VALIDATE_CAPTCHA) {
+          P12SessionCaptchaStore.validate(stateDao, characterId, clientSession, packet, overrides);
         } else {
           handleSecondPassword(stateDao, characterId, clientSession, opcode, packet, overrides);
         }
@@ -455,7 +473,9 @@ public final class P12EventSessionService {
   }
 
   private static boolean isPreCharacterSessionOpcode(int opcode) {
-    return isSecondPasswordOpcode(opcode) || opcode == OP_CREATE_SECURITY_KB;
+    return isSecondPasswordOpcode(opcode)
+        || opcode == OP_CREATE_SECURITY_KB
+        || opcode == OP_VALIDATE_CAPTCHA;
   }
 
   private static Packet unwrapPreCharacterBusinessPacket(Session clientSession, Packet packet) {
