@@ -155,9 +155,14 @@ SQL_WRITE_TABLE_RE = re.compile(
     r"\b(?:"
     r"INSERT(?:\s+OR\s+\w+)?\s+INTO|"
     r"REPLACE\s+INTO|"
-    r"UPDATE(?:\s+OR\s+\w+)?|"
+    r"(?<!\bDO\s)UPDATE(?:\s+OR\s+\w+)?|"
     r"DELETE\s+FROM"
     r")\s+[`\"'\[]?([A-Za-z_]\w*)[`\"'\]]?",
+    re.IGNORECASE,
+)
+
+SQL_UPSERT_CLAUSE_RE = re.compile(
+    r"\bON\s+CONFLICT\b[^;]*?\bDO\s+(?:UPDATE\s+SET|UPDATE|NOTHING)\b",
     re.IGNORECASE,
 )
 
@@ -444,7 +449,8 @@ def analyze_sql_in_slice(raw_slice: str) -> tuple[list[str], int, int, bool, boo
     guarded_writes = 0
 
     for lit in literals:
-        matches = list(SQL_WRITE_TABLE_RE.finditer(lit))
+        scan_lit = SQL_UPSERT_CLAUSE_RE.sub(" ", lit)
+        matches = list(SQL_WRITE_TABLE_RE.finditer(scan_lit))
         if matches:
             write_count += len(matches)
             for m in matches:

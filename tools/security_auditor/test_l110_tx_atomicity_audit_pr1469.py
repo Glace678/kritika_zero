@@ -279,6 +279,99 @@ class TestL110TxAtomicityAudit(unittest.TestCase):
             ])
             self.assertEqual(rc_pass, 0)
 
+    def test_single_stmt_upsert_zero_false_positives_and_edge_cases(self) -> None:
+        # 1. L110Neg05SingleStmtUpsert 必须为 0 告警，且 20 个合成负样本误报率为 0%
+        neg05_report = scan_single_fixture("L110Neg05SingleStmtUpsert.java")
+        self.assertEqual(neg05_report["findings"], [])
+        for filename in NEGATIVE_FIXTURES:
+            rep = scan_single_fixture(filename)
+            self.assertEqual(
+                rep["findings"],
+                [],
+                f"合成负样本不应存在误报: {filename} -> {rep['findings']}",
+            )
+
+        # 2. 真实仓库单语句 UPSERT 代表案例应为 0 告警
+        wave_file = REPO_ROOT / "server-source/src/main/java/org/jfzr/data/dao/WaveMarketOrders.java"
+        wave_report = auditor.run_audit(REPO_ROOT, scan_dir=wave_file.parent)
+        wave_hits = [
+            f
+            for f in wave_report["findings"]
+            if f["class_name"] == "WaveMarketOrders" and f["method_name"] == "upsertTradeEscrow"
+        ]
+        self.assertEqual(wave_hits, [], f"WaveMarketOrders.upsertTradeEscrow 不应误报: {wave_hits}")
+
+        progress_hits = [
+            f
+            for f in wave_report["findings"]
+            if f["class_name"] == "CharacterProgressDao" and f["method_name"] == "upsert"
+        ]
+        self.assertEqual(progress_hits, [], f"CharacterProgressDao.upsert 不应误报: {progress_hits}")
+
+        # 3. 确认真实多语句写入与提前 return 仍 100% 检出
+        inv_hits = [
+            f
+            for f in wave_report["findings"]
+            if f["class_name"] == "InventoryDao"
+            and f["method_name"] == "put"
+            and f["rule_id"] == auditor.RULE_TOCTOU
+        ]
+        self.assertGreaterEqual(len(inv_hits), 1, "InventoryDao.put 多语句写入必须继续检出")
+        equip_hits = [
+            f
+            for f in wave_report["findings"]
+            if f["class_name"] == "EquipmentLoadoutSnapshot"
+            and f["method_name"] == "snapshot"
+            and f["rule_id"] == auditor.RULE_MANUAL_LEAK
+        ]
+        self.assertGreaterEqual(len(equip_hits), 1, "EquipmentLoadoutSnapshot.snapshot 必须继续检出")
+
+        # 4. 边界：跨行 DO\n  UPDATE 仍计为 1 条守卫写
+        tables_ml, w_ml, r_ml, _, guarded_ml = auditor.analyze_sql_in_slice(
+            'conn.prepareStatement("""INSERT INTO auction_fee_ledger(id, fee) VALUES(?, ?) '
+            'ON CONFLICT(id)\n  DO\n  UPDATE SET fee = excluded.fee""");'
+        )
+        self.assertEqual(tables_ml, ["auction_fee_ledger"])
+        self.assertEqual(w_ml, 1)
+        self.assertEqual(r_ml, 0)
+        self.assertTrue(guarded_ml)
+
+        # 5. 边界：同 SQL 字面量分号分隔的 UPSERT + UPDATE 仍计为 2 条并告警
+        tables_semi, w_semi, _, _, guarded_semi = auditor.analyze_sql_in_slice(
+            'st.execute("INSERT INTO auction_fee_ledger(id, fee) VALUES(1, 2) '
+            'ON CONFLICT(id) DO UPDATE SET fee=2; UPDATE game_character SET gold=gold-2 WHERE id=1");'
+        )
+        self.assertEqual(w_semi, 2)
+        self.assertEqual(tables_semi, ["auction_fee_ledger", "game_character"])
+        self.assertFalse(guarded_semi)
+
+        # 6. 边界：同方法两次独立 prepareStatement（UPSERT + UPDATE）仍触发 TOCTOU
+        two_stmt_java = """
+package org.jfzr.l110.fixtures;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import org.jfzr.data.Database;
+public final class UpsertPlusUpdateEdge {
+  public void upsertThenUpdate(Database db, long id, long fee) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps1 = conn.prepareStatement(
+            "INSERT INTO auction_fee_ledger(listing_id, fee_amount) VALUES(?, ?) "
+                + "ON CONFLICT(listing_id) DO UPDATE SET fee_amount = excluded.fee_amount");
+        PreparedStatement ps2 = conn.prepareStatement(
+            "UPDATE game_character SET gold = gold - ? WHERE id = ?")) {
+      ps1.executeUpdate();
+      ps2.executeUpdate();
+    }
+  }
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="l110_upsert_edge_") as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "UpsertPlusUpdateEdge.java").write_text(two_stmt_java, encoding="utf-8")
+            edge_report = auditor.run_audit(tmp_dir, scan_dir=tmp_dir)
+            edge_rules = {f["rule_id"] for f in edge_report["findings"]}
+            self.assertIn(auditor.RULE_TOCTOU, edge_rules)
+
 
 if __name__ == "__main__":
     unittest.main()

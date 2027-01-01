@@ -150,5 +150,104 @@ class L110CliReportTest(unittest.TestCase):
         self.assertEqual(json.loads(buf_safe.getvalue())["total"], 0)
 
 
+class L110DelegatedCommitHelperTest(unittest.TestCase):
+    def test_delegated_commit_or_rollback_helper_zero_findings(self) -> None:
+        source = """
+package org.jfzr.economy;
+import java.sql.*;
+public final class DelegatedTxSafe {
+  static String write(Database db) throws Exception {
+    String result;
+    try (Connection conn = db.open();
+        Statement tx = conn.createStatement()) {
+      tx.execute("BEGIN IMMEDIATE");
+      result = commitOrRollback(conn, tx);
+    } finally {
+      cleanup();
+    }
+    return result;
+  }
+
+  private static String commitOrRollback(Connection conn, Statement tx) throws Exception {
+    try {
+      String out = "ok";
+      tx.execute("COMMIT");
+      return out;
+    } catch (Exception | Error original) {
+      try {
+        tx.execute("ROLLBACK");
+      } catch (SQLException rollback) {
+        original.addSuppressed(rollback);
+      }
+      throw original;
+    }
+  }
+}
+"""
+        findings = audit.audit_source(source, "DelegatedTxSafe.java")
+        self.assertEqual(findings, [])
+
+    def test_early_return_before_delegated_commit_helper_still_detected(self) -> None:
+        source = """
+package org.jfzr.economy;
+import java.sql.*;
+public final class DelegatedTxEarlyReturn {
+  static String write(Database db, boolean invalid) throws Exception {
+    String result;
+    try (Connection conn = db.open();
+        Statement tx = conn.createStatement()) {
+      tx.execute("BEGIN IMMEDIATE");
+      if (invalid) {
+        return null;
+      }
+      result = commitOrRollback(conn, tx);
+    }
+    return result;
+  }
+
+  private static String commitOrRollback(Connection conn, Statement tx) throws Exception {
+    try {
+      tx.execute("COMMIT");
+      return "ok";
+    } catch (Exception original) {
+      tx.execute("ROLLBACK");
+      throw original;
+    }
+  }
+}
+"""
+        findings = audit.audit_source(source, "DelegatedTxEarlyReturn.java")
+        early_hits = [f for f in findings if f.rule_id == audit.RULE_EARLY_RETURN]
+        self.assertEqual(len(early_hits), 1)
+        self.assertEqual(early_hits[0].method_name, "write")
+        self.assertEqual(early_hits[0].line, 11)
+
+    def test_commit_only_helper_without_rollback_is_not_safe_terminator(self) -> None:
+        source = """
+package org.jfzr.economy;
+import java.sql.*;
+public final class CommitOnlyHelperUnsafe {
+  static String write(Database db) throws Exception {
+    String result;
+    try (Connection conn = db.open();
+        Statement tx = conn.createStatement()) {
+      tx.execute("BEGIN IMMEDIATE");
+      result = commitOnly(tx);
+    }
+    return result;
+  }
+
+  private static String commitOnly(Statement tx) throws Exception {
+    tx.execute("COMMIT");
+    return "ok";
+  }
+}
+"""
+        findings = audit.audit_source(source, "CommitOnlyHelperUnsafe.java")
+        rules = {f.rule_id for f in findings}
+        self.assertIn(audit.RULE_MISSING_ROLLBACK, rules)
+        self.assertIn(audit.RULE_EARLY_RETURN, rules)
+
+
 if __name__ == "__main__":
     unittest.main()
