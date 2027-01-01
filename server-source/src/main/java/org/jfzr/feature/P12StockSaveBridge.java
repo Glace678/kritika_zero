@@ -580,7 +580,7 @@ public final class P12StockSaveBridge {
         StockLedgerRows.adjustCharacterWallet(connection, character, -JEWEL_UPGRADE_GOLD_COST, 0L);
     int tier = StockLedgerRows.incrementProgressionInTx(
         connection, character, "jewel_upgrade_count", "UP", 1, now);
-    long uid = StockInventoryTransactions.upgradeOrGrantJewelInTx(connection, character, Math.min(10, tier));
+    long uid = org.jfzr.redteam.guards.L082_JewelUpgradeGuard.upgradeSingleUnexpiredJewelInTx(connection, character, Math.min(10, tier));
     if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(connection)) {
       var journal =
           new UnifiedGameLedgerRepository(

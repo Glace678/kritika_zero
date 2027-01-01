@@ -35,7 +35,7 @@ public final class JewelImprintCraftRaceTest_PR1234 {
 
   public static void main(String[] args) throws Exception {
     Path workDir = Files.createTempDirectory("l082-jewel-race-");
-    verifyStockProbe3ALiveExploit(workDir.resolve("probe3a-stock.db"));
+    verifyStockProbe3AExpiredRejected(workDir.resolve("probe3a-stock.db"));
     verifyGuardStackSplitOfTen(workDir.resolve("guard-split10.db"));
     verifyGuardExpiredRejectionAndMixedSkip(workDir.resolve("guard-expired.db"));
     verifyGuardInventoryFullRollback(workDir.resolve("guard-bag-full.db"));
@@ -45,22 +45,25 @@ public final class JewelImprintCraftRaceTest_PR1234 {
     System.out.println("PASS JewelImprintCraftRaceTest: all 7 L082 live & guard checks passed");
   }
 
-  private static void verifyStockProbe3ALiveExploit(Path dbPath) throws Exception {
+  private static void verifyStockProbe3AExpiredRejected(Path dbPath) throws Exception {
     try (Database db = openFixtureDb(dbPath, 1_000L)) {
       insertJewel(db, 1, 0, 1001L, "Jewel_Tier_1", 10, "2020-01-01 00:00:00");
       P12WaveStateDao dao = new P12WaveStateDao(db);
       var first = P12StockSaveBridge.upgradeJewelItemAtomic(dao, 1);
       var second = P12StockSaveBridge.upgradeJewelItemAtomic(dao, 1);
-      require(first.applied() && second.applied(), "Probe 3A stock calls should both commit");
+      require(
+          first.outcome() == P12StockSaveBridge.Outcome.REJECTED
+              && second.outcome() == P12StockSaveBridge.Outcome.REJECTED,
+          "Probe 3A stock calls on expired-only stack must both return Outcome.REJECTED");
       long tier1 = sumStack(db, 1, "Jewel_Tier_1");
       long tier2 = sumStack(db, 1, "Jewel_Tier_2");
       long goldSpent = 1_000L - queryGold(db, 1);
       System.out.printf(
-          "[Probe 3A Stock Live Repro] tier1=%d tier2=%d goldSpent=%d%n",
+          "[Probe 3A Stock Guarded] tier1=%d tier2=%d goldSpent=%d%n",
           tier1, tier2, goldSpent);
-      require(tier1 == 0L, "Probe 3A expected tier1=0, got " + tier1);
-      require(tier2 == 10L, "Probe 3A expected tier2=10, got " + tier2);
-      require(goldSpent == 500L, "Probe 3A expected goldSpent=500, got " + goldSpent);
+      require(tier1 == 10L, "Probe 3A expected tier1=10, got " + tier1);
+      require(tier2 == 0L, "Probe 3A expected tier2=0, got " + tier2);
+      require(goldSpent == 0L, "Probe 3A expected goldSpent=0, got " + goldSpent);
     }
   }
 
