@@ -9,14 +9,18 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.expansion.l013.L013CrestCurveTable.CrestMeta;
 import org.jfzr.expansion.l013.L013CrestCurveTable.EnhanceCost;
 import org.jfzr.expansion.l013.L013CrestCurveTable.GrowthCost;
 import org.jfzr.expansion.l013.L013CrestStore.ConsumedMaterial;
 import org.jfzr.expansion.l013.L013CrestStore.CrestState;
+import org.jfzr.feature.BackpackSender;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.GoldSender;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
@@ -43,9 +47,11 @@ public final class L013CrestAdvancementHandler {
   public static final Set<Integer> SUPPORTED_OPCODES =
       Set.of(OP_ENHANCE_CREST, OP_GROWTH_CREST, OP_GROWTH_RESET_CREST);
 
+  private static final int OP_SET_ITEM = 60812;
+  private static final int LOCK_STRIPES = 1024;
   private static final Logger LOG = LoggerFactory.getLogger(L013CrestAdvancementHandler.class);
-  private static final ConcurrentHashMap<Long, ReentrantLock> ACCOUNT_LOCKS =
-      new ConcurrentHashMap<>();
+  private static final ReentrantLock[] ACCOUNT_LOCKS = initLockStripes();
+  private static final AtomicLong ONLINE_SEQ = new AtomicLong();
 
   public record DispatchResult(
       int status,
@@ -69,12 +75,18 @@ public final class L013CrestAdvancementHandler {
     }
   }
 
+  private record MutationOutcome(
+      CrestState state, long goldSpent, long goldAfter, List<ConsumedMaterial> consumedMaterials) {}
+
   private record TxOutcome(
       long accountId,
       String crestId,
       int enhanceLevel,
       int[] slotGrowths,
-      long statusRevision) {}
+      long statusRevision,
+      long goldSpent,
+      long goldAfter,
+      List<ConsumedMaterial> consumedMaterials) {}
 
   private L013CrestAdvancementHandler() {}
 
@@ -99,14 +111,20 @@ public final class L013CrestAdvancementHandler {
     if (!ctx.database().solo().enabled() || session.characterId() <= 0) {
       return false;
     }
+    Phase9Wire.Request request = Phase9Wire.decode(packet);
+    Clock clock = Clock.systemUTC();
+    int op = request.shape().opcode();
+    String crestId = extractCrestId(op, request);
+    String requestKey = buildOnlineRequestKey(op, session.characterId(), crestId, clock);
     DispatchResult result =
-        dispatch(
+        dispatchDecoded(
             ctx.database(),
             ctx.config().resourceRoot(),
             session.characterId(),
-            packet,
-            Clock.systemUTC(),
-            null,
+            request,
+            crestId,
+            clock,
+            requestKey,
             ctx,
             session);
     if (result.reply() != null) {
@@ -138,12 +156,33 @@ public final class L013CrestAdvancementHandler {
       throw new IllegalArgumentException("Invalid L013 dispatch arguments");
     }
     Phase9Wire.Request request = Phase9Wire.decode(packet);
-    int op = request.shape().opcode();
-    String crestId = extractCrestId(op, request);
-    Clock effectiveClock = clock == null ? Clock.systemUTC() : clock;
+    String crestId = extractCrestId(request.shape().opcode(), request);
+    return dispatchDecoded(
+        db, resourceRoot, characterId, request, crestId, clock, requestKey, gameContext, session);
+  }
 
-    long lockKey = resolveLockKey(db, characterId);
-    ReentrantLock lock = ACCOUNT_LOCKS.computeIfAbsent(lockKey, ignored -> new ReentrantLock(true));
+  private static DispatchResult dispatchDecoded(
+      Database db,
+      String resourceRoot,
+      long characterId,
+      Phase9Wire.Request request,
+      String crestId,
+      Clock clock,
+      String requestKey,
+      GameContext gameContext,
+      Session session) {
+    int op = request.shape().opcode();
+    Clock effectiveClock = clock == null ? Clock.systemUTC() : clock;
+    long accountId;
+    try {
+      accountId = resolveLockAccountId(db, characterId);
+    } catch (RejectionException rejected) {
+      return failureResult(request, rejected.status, rejected.getMessage(), crestId);
+    } catch (SQLException sqlEx) {
+      LOG.error("[l013] lock resolution failed op=0x{} char={}", Integer.toHexString(op), characterId, sqlEx);
+      return failureResult(request, STATUS_INVALID_REQUEST, "Failed resolving account lock", crestId);
+    }
+    ReentrantLock lock = lockForAccount(accountId);
     lock.lock();
     try {
       TxOutcome outcome =
@@ -157,30 +196,15 @@ public final class L013CrestAdvancementHandler {
               outcome.statusRevision(),
               gameContext,
               session);
+      publishAssetSync(gameContext, session, characterId, outcome);
       Packet reply = encodeReply(request, STATUS_OK, outcome.crestId(), outcome.enhanceLevel(), outcome.slotGrowths());
       return new DispatchResult(
-          STATUS_OK,
-          "OK",
-          reply,
-          outcome.enhanceLevel(),
-          outcome.slotGrowths(),
-          outcome.statusRevision(),
-          signal);
+          STATUS_OK, "OK", reply, outcome.enhanceLevel(), outcome.slotGrowths(), outcome.statusRevision(), signal);
     } catch (RejectionException rejected) {
-      Packet reply = encodeReply(request, rejected.status, crestId, 0, new int[L013CrestCurveTable.SLOT_COUNT]);
-      return new DispatchResult(
-          rejected.status,
-          rejected.getMessage(),
-          reply,
-          0,
-          new int[L013CrestCurveTable.SLOT_COUNT],
-          0L,
-          null);
-    } catch (IllegalArgumentException badArg) {
+      return failureResult(request, rejected.status, rejected.getMessage(), crestId);
+    } catch (IllegalArgumentException | BusinessRejectionException badArg) {
       int code = classifyIllegalArgument(badArg.getMessage());
-      Packet reply = encodeReply(request, code, crestId, 0, new int[L013CrestCurveTable.SLOT_COUNT]);
-      return new DispatchResult(
-          code, badArg.getMessage(), reply, 0, new int[L013CrestCurveTable.SLOT_COUNT], 0L, null);
+      return failureResult(request, code, badArg.getMessage(), crestId);
     } catch (SQLException sqlEx) {
       LOG.error("[l013] sqlite error op=0x{} char={}", Integer.toHexString(op), characterId, sqlEx);
       throw new IllegalStateException("L013 transaction failed", sqlEx);
@@ -213,7 +237,7 @@ public final class L013CrestAdvancementHandler {
       CrestState before = L013CrestStore.loadState(conn, accountId, meta.crestId(), meta.starTier());
       long revBefore = L013StatusRevisionHook.readRevision(conn, characterId);
       long nowSec = clock.instant().getEpochSecond();
-      CrestState after =
+      MutationOutcome mutated =
           switch (op) {
             case OP_ENHANCE_CREST -> handleEnhance(conn, characterId, request, meta, before, requestKey, nowSec);
             case OP_GROWTH_CREST -> handleGrowth(conn, characterId, request, meta, before, requestKey, nowSec);
@@ -224,11 +248,20 @@ public final class L013CrestAdvancementHandler {
           L013StatusRevisionHook.ensureRevisionIncrementedInTxn(
               conn, accountId, characterId, revBefore);
       tx.commit();
-      return new TxOutcome(accountId, meta.crestId(), after.enhanceLevel(), after.slotGrowths(), rev);
+      CrestState after = mutated.state();
+      return new TxOutcome(
+          accountId,
+          meta.crestId(),
+          after.enhanceLevel(),
+          after.slotGrowths(),
+          rev,
+          mutated.goldSpent(),
+          mutated.goldAfter(),
+          mutated.consumedMaterials());
     }
   }
 
-  private static CrestState handleEnhance(
+  private static MutationOutcome handleEnhance(
       Connection conn,
       long characterId,
       Phase9Wire.Request request,
@@ -246,7 +279,7 @@ public final class L013CrestAdvancementHandler {
     List<Phase9Wire.Trace> traces = request.list(0);
     List<ConsumedMaterial> materials =
         L013CrestStore.consumeMaterials(
-            conn, characterId, traces, cost.materialCount(), cost.materialGlob());
+            conn, characterId, traces, cost.materialCount(), cost.materialGlob(), nowSec);
     long goldAfter = L013CrestStore.deductGold(conn, characterId, cost.goldCost());
     CrestState after =
         new CrestState(
@@ -260,10 +293,10 @@ public final class L013CrestAdvancementHandler {
     L013CrestStore.recordAudit(
         conn, characterId, OP_ENHANCE_CREST, requestKey, before, after,
         cost.goldCost(), goldAfter, matSummary, materials, 0, 0L, nowSec);
-    return after;
+    return new MutationOutcome(after, cost.goldCost(), goldAfter, materials);
   }
 
-  private static CrestState handleGrowth(
+  private static MutationOutcome handleGrowth(
       Connection conn,
       long characterId,
       Phase9Wire.Request request,
@@ -296,10 +329,10 @@ public final class L013CrestAdvancementHandler {
     L013CrestStore.recordAudit(
         conn, characterId, OP_GROWTH_CREST, requestKey, before, after,
         cost.goldCost(), goldAfter, matSummary, List.of(), cost.essenceCount(), essenceAfter, nowSec);
-    return after;
+    return new MutationOutcome(after, cost.goldCost(), goldAfter, List.of());
   }
 
-  private static CrestState handleReset(
+  private static MutationOutcome handleReset(
       Connection conn,
       long characterId,
       CrestMeta meta,
@@ -320,7 +353,7 @@ public final class L013CrestAdvancementHandler {
     L013CrestStore.recordAudit(
         conn, characterId, OP_GROWTH_RESET_CREST, requestKey, before, after,
         resetGold, goldAfter, "reset_growth", List.of(), 0, 0L, nowSec);
-    return after;
+    return new MutationOutcome(after, resetGold, goldAfter, List.of());
   }
 
   private static Packet encodeReply(
@@ -357,12 +390,66 @@ public final class L013CrestAdvancementHandler {
     return raw == null ? "" : raw;
   }
 
-  private static long resolveLockKey(Database db, long characterId) {
+  private static ReentrantLock[] initLockStripes() {
+    ReentrantLock[] locks = new ReentrantLock[LOCK_STRIPES];
+    for (int i = 0; i < LOCK_STRIPES; i++) {
+      locks[i] = new ReentrantLock(true);
+    }
+    return locks;
+  }
+
+  private static ReentrantLock lockForAccount(long accountId) {
+    return ACCOUNT_LOCKS[Long.hashCode(accountId) & (LOCK_STRIPES - 1)];
+  }
+
+  private static long resolveLockAccountId(Database db, long characterId) throws SQLException {
     try (Connection conn = db.open()) {
       long accountId = L013CrestStore.resolveAccountId(conn, characterId);
-      return accountId > 0 ? accountId : -characterId;
-    } catch (SQLException ex) {
-      return -characterId;
+      if (accountId <= 0) {
+        throw new RejectionException(STATUS_INVALID_REQUEST, "Unknown character: " + characterId);
+      }
+      return accountId;
+    }
+  }
+
+  private static String buildOnlineRequestKey(
+      int op, long characterId, String crestId, Clock clock) {
+    long epochBucket = clock.instant().getEpochSecond();
+    long seq = ONLINE_SEQ.incrementAndGet();
+    return "online:" + Integer.toHexString(op) + ":" + characterId + ":" + crestId
+        + ":" + epochBucket + ":" + seq;
+  }
+
+  private static DispatchResult failureResult(
+      Phase9Wire.Request request, int status, String reason, String crestId) {
+    int[] empty = new int[L013CrestCurveTable.SLOT_COUNT];
+    Packet reply = encodeReply(request, status, crestId, 0, empty);
+    return new DispatchResult(status, reason, reply, 0, empty, 0L, null);
+  }
+
+  private static void publishAssetSync(
+      GameContext ctx, Session session, long characterId, TxOutcome outcome) {
+    if (ctx == null || session == null || session.characterId() != characterId) {
+      return;
+    }
+    try {
+      if (!outcome.consumedMaterials().isEmpty()) {
+        try (Connection conn = ctx.database().open()) {
+          for (ConsumedMaterial mat : outcome.consumedMaterials()) {
+            FeatureDb.InvRow row = L013CrestStore.loadSlotRow(conn, characterId, mat.tab(), mat.slot());
+            byte[] payload =
+                row == null
+                    ? BackpackSender.buildEmpty(mat.tab(), mat.slot())
+                    : BackpackSender.buildCommittedDefinition(conn, row);
+            ctx.sendPacket(session, new Packet(OP_SET_ITEM, payload));
+          }
+        }
+      }
+      if (outcome.goldSpent() > 0L) {
+        GoldSender.send(ctx, session, outcome.goldAfter());
+      }
+    } catch (SQLException | RuntimeException ex) {
+      LOG.warn("[l013-sync] asset sync failed char={}: {}", characterId, ex.getMessage());
     }
   }
 
@@ -370,7 +457,7 @@ public final class L013CrestAdvancementHandler {
     if (message == null) {
       return STATUS_INVALID_REQUEST;
     }
-    if (message.startsWith("Duplicate L013 request replay")) {
+    if (message.startsWith("Duplicate L013 request replay") || message.contains("Duplicate settlement")) {
       return STATUS_DUPLICATE_REPLAY;
     }
     if (message.contains("Insufficient") || message.contains("Missing or invalid crest material") || message.contains("Material count mismatch")) {

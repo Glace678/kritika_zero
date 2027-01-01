@@ -13,7 +13,9 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.feature.FeatureDb;
 import org.jfzr.protocol.Phase9Wire;
 
 /** Package-internal SQLite persistence and double-entry audit helper for L013 crest advancement. */
@@ -29,7 +31,10 @@ final class L013CrestStore {
     }
   }
 
-  record ConsumedMaterial(long rowId, String itemId, int count, int remaining) {}
+  private record MaterialRow(long rowId, String itemId, int stackCount) {}
+
+  record ConsumedMaterial(
+      long rowId, long itemUid, int tab, int slot, String itemId, int count, int remaining) {}
 
   private L013CrestStore() {}
 
@@ -147,11 +152,8 @@ final class L013CrestStore {
   }
 
   static List<ConsumedMaterial> consumeMaterials(
-      Connection connection,
-      long characterId,
-      List<Phase9Wire.Trace> traces,
-      int expectedTotal,
-      String globPattern)
+      Connection connection, long characterId, List<Phase9Wire.Trace> traces,
+      int expectedTotal, String globPattern, long nowEpochSec)
       throws SQLException {
     if (traces == null || traces.isEmpty()) {
       throw new IllegalArgumentException("Missing enhance materials");
@@ -163,28 +165,34 @@ final class L013CrestStore {
       Phase9Wire.Trace trace = traces.get(i);
       validateTrace(trace, seenSlots);
       total = Math.addExact(total, trace.count());
-      consumed[i] = takeMaterialSlot(connection, characterId, trace, globPattern);
+      consumed[i] = takeMaterialSlot(connection, characterId, trace, globPattern, nowEpochSec);
     }
     if (total != expectedTotal) {
-      throw new IllegalArgumentException(
-          "Material count mismatch: got " + total + ", expected " + expectedTotal);
+      throw new IllegalArgumentException("Material count mismatch: got " + total + ", expected " + expectedTotal);
     }
     return List.of(consumed);
   }
 
-  static long deductGold(Connection connection, long characterId, long goldCost)
-      throws SQLException {
+  static long deductGold(Connection connection, long characterId, long goldCost) throws SQLException {
     if (goldCost < 0) {
       throw new IllegalArgumentException("Negative gold cost");
     }
-    if (goldCost == 0) {
-      return scalar(connection, "SELECT gold FROM game_character WHERE id=?", characterId);
+    if (goldCost > 0) {
+      String sql = "UPDATE game_character SET gold=gold-? WHERE id=? AND typeof(gold)='integer' AND gold>=?";
+      if (update(connection, sql, goldCost, characterId, goldCost) != 1) {
+        throw new IllegalArgumentException("Insufficient gold");
+      }
     }
-    String sql = "UPDATE game_character SET gold=gold-? WHERE id=? AND gold>=?";
-    if (update(connection, sql, goldCost, characterId, goldCost) != 1) {
-      throw new IllegalArgumentException("Insufficient gold");
+    long goldAfter = scalar(connection, "SELECT gold FROM game_character WHERE id=? AND typeof(gold)='integer'", characterId);
+    if (hasColumn(connection, "game_character", "dia")) {
+      long dia = scalar(connection, "SELECT dia FROM game_character WHERE id=?", characterId);
+      StockIdentity.assertWallet(connection, characterId, goldAfter, dia);
+    } else if (scalar(
+        connection, "SELECT count(*) FROM game_character WHERE id=? AND gold=? AND typeof(gold)='integer'",
+        characterId, goldAfter) != 1) {
+      throw new IllegalArgumentException("Wallet postcondition failed");
     }
-    return scalar(connection, "SELECT gold FROM game_character WHERE id=?", characterId);
+    return goldAfter;
   }
 
   static long deductEssence(Connection connection, long characterId, int essenceCost)
@@ -206,66 +214,32 @@ final class L013CrestStore {
   }
 
   static void recordAudit(
-      Connection connection,
-      long characterId,
-      int opcode,
-      String requestKey,
-      CrestState before,
-      CrestState after,
-      long goldSpent,
-      long goldAfter,
-      String materialSummary,
-      List<ConsumedMaterial> materials,
-      int essenceSpent,
-      long essenceAfter,
-      long nowEpochSec)
-      throws SQLException {
+      Connection connection, long characterId, int opcode, String requestKey,
+      CrestState before, CrestState after, long goldSpent, long goldAfter,
+      String materialSummary, List<ConsumedMaterial> materials,
+      int essenceSpent, long essenceAfter, long nowEpochSec) throws SQLException {
     if (requestKey != null && !requestKey.isBlank()) {
-      long dup =
-          scalar(
-              connection,
-              "SELECT count(*) FROM l013_crest_audit_log WHERE request_key=?",
-              requestKey);
+      long dup = scalar(connection, "SELECT count(*) FROM l013_crest_audit_log WHERE request_key=?", requestKey);
       if (dup > 0) {
         throw new IllegalArgumentException("Duplicate L013 request replay: " + requestKey);
       }
     }
     String sql =
-        "INSERT INTO l013_crest_audit_log("
-            + "account_id,character_id,opcode,crest_id,request_key,"
-            + "before_level,after_level,before_growth,after_growth,"
-            + "gold_spent,material_spent,created_at)"
+        "INSERT INTO l013_crest_audit_log(account_id,character_id,opcode,crest_id,request_key,"
+            + "before_level,after_level,before_growth,after_growth,gold_spent,material_spent,created_at)"
             + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)";
-    update(
-        connection,
-        sql,
-        after.accountId(),
-        characterId,
-        opcode,
-        after.crestId(),
-        (requestKey == null || requestKey.isBlank()) ? null : requestKey,
-        before.enhanceLevel(),
-        after.enhanceLevel(),
-        before.growthSummary(),
-        after.growthSummary(),
-        goldSpent,
-        materialSummary,
-        nowEpochSec);
+    String keyOrNull = (requestKey == null || requestKey.isBlank()) ? null : requestKey;
+    update(connection, sql, after.accountId(), characterId, opcode, after.crestId(), keyOrNull,
+        before.enhanceLevel(), after.enhanceLevel(), before.growthSummary(), after.growthSummary(),
+        goldSpent, materialSummary, nowEpochSec);
     postLedgerIfEnabled(
         connection, characterId, opcode, requestKey, goldSpent, goldAfter, materials, essenceSpent, essenceAfter);
   }
 
   private static void postLedgerIfEnabled(
-      Connection connection,
-      long characterId,
-      int opcode,
-      String requestKey,
-      long goldSpent,
-      long goldAfter,
-      List<ConsumedMaterial> materials,
-      int essenceSpent,
-      long essenceAfter)
-      throws SQLException {
+      Connection connection, long characterId, int opcode, String requestKey,
+      long goldSpent, long goldAfter, List<ConsumedMaterial> materials,
+      int essenceSpent, long essenceAfter) throws SQLException {
     if (!UnifiedGameLedgerRepository.enabled()) {
       return;
     }
@@ -273,31 +247,22 @@ final class L013CrestStore {
       return;
     }
     String ledgerKey = (requestKey == null || requestKey.isBlank()) ? null : "l013:" + requestKey;
-    UnifiedGameLedgerRepository ledger =
-        new UnifiedGameLedgerRepository(connection, opcode, ledgerKey);
+    UnifiedGameLedgerRepository ledger = new UnifiedGameLedgerRepository(connection, opcode, ledgerKey);
     if (goldSpent > 0) {
       ledger.consume(characterId, "crest_advancement", "GOLD", 0L, goldSpent, goldAfter);
     }
     if (materials != null) {
       for (ConsumedMaterial mat : materials) {
         ledger.consume(
-            characterId,
-            "crest_advancement",
-            UnifiedGameLedgerRepository.item(mat.itemId()),
-            mat.rowId(),
-            mat.count(),
-            mat.remaining());
+            characterId, "crest_advancement", UnifiedGameLedgerRepository.item(mat.itemId()),
+            mat.itemUid(), mat.count(), mat.remaining());
       }
     }
     if (essenceSpent > 0) {
       long essenceUid = 0x4C30313300000000L | (characterId & 0xFFFFFFFFL);
       ledger.consume(
-          characterId,
-          "crest_advancement",
-          UnifiedGameLedgerRepository.item("P9_Essence"),
-          essenceUid,
-          essenceSpent,
-          essenceAfter);
+          characterId, "crest_advancement", UnifiedGameLedgerRepository.item("P9_Essence"),
+          essenceUid, essenceSpent, essenceAfter);
     }
   }
 
@@ -316,46 +281,133 @@ final class L013CrestStore {
   }
 
   private static ConsumedMaterial takeMaterialSlot(
-      Connection connection, long characterId, Phase9Wire.Trace trace, String globPattern)
-      throws SQLException {
-    String sql =
-        "SELECT id, item_id, stack_count FROM character_inventory"
-            + " WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0"
-            + " AND stack_count>=? AND item_id GLOB ? AND coalesce(expire_time,'')=''";
-    long rowId;
-    String itemId;
-    int stackCount;
+      Connection connection, long characterId, Phase9Wire.Trace trace,
+      String globPattern, long nowEpochSec) throws SQLException {
+    MaterialRow row = selectMaterialRow(connection, characterId, trace, globPattern, nowEpochSec);
+    boolean hasSerial = hasSerialColumns(connection);
+    boolean enforceCustody = hasSerial && UnifiedGameLedgerRepository.enabled();
+    long itemUid = resolveItemUid(connection, characterId, row.rowId(), hasSerial, enforceCustody);
+    int remaining = row.stackCount() - trace.count();
+    String mutation =
+        remaining == 0
+            ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=? AND item_id=? AND equipped=0"
+            : "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=? AND stack_count=? AND item_id=? AND equipped=0";
+    int changed =
+        remaining == 0
+            ? update(connection, mutation, row.rowId(), characterId, row.stackCount(), row.itemId())
+            : update(connection, mutation, trace.count(), row.rowId(), characterId, row.stackCount(), row.itemId());
+    if (changed != 1) {
+      throw new IllegalArgumentException("Concurrent inventory modification on slot " + trace.slot());
+    }
+    if (enforceCustody) {
+      StockIdentity.assertStack(connection, characterId, itemUid, row.itemId(), remaining);
+    }
+    return new ConsumedMaterial(
+        row.rowId(), itemUid, trace.tab(), trace.slot(), row.itemId(), trace.count(), remaining);
+  }
+
+  private static MaterialRow selectMaterialRow(
+      Connection connection, long characterId, Phase9Wire.Trace trace,
+      String globPattern, long nowEpochSec) throws SQLException {
+    boolean useItemInfo =
+        tableExists(connection, "ItemInfo")
+            && hasColumn(connection, "character_inventory", "item_row_id")
+            && hasColumn(connection, "ItemInfo", "MaxStackCount");
+    boolean useNow = nowEpochSec > 0L;
+    String sql = buildMaterialSelectSql(useItemInfo, useNow);
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setInt(2, trace.tab());
       ps.setInt(3, trace.slot());
       ps.setInt(4, trace.count());
       ps.setString(5, globPattern);
+      if (useNow) {
+        ps.setLong(6, nowEpochSec);
+      }
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           throw new IllegalArgumentException("Missing or invalid crest material at slot " + trace.slot());
         }
-        rowId = rs.getLong(1);
-        itemId = rs.getString(2);
-        stackCount = rs.getInt(3);
+        MaterialRow row = new MaterialRow(rs.getLong(1), rs.getString(2), rs.getInt(3));
         if (rs.next()) {
           throw new IllegalArgumentException("Ambiguous inventory slot " + trace.slot());
         }
+        return row;
       }
     }
-    int remaining = stackCount - trace.count();
-    String mutation =
-        remaining == 0
-            ? "DELETE FROM character_inventory WHERE id=? AND character_id=? AND stack_count=?"
-            : "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=? AND stack_count=?";
-    int changed =
-        remaining == 0
-            ? update(connection, mutation, rowId, characterId, stackCount)
-            : update(connection, mutation, trace.count(), rowId, characterId, stackCount);
-    if (changed != 1) {
-      throw new IllegalArgumentException("Concurrent inventory modification on slot " + trace.slot());
+  }
+
+  private static String buildMaterialSelectSql(boolean useItemInfo, boolean useNow) {
+    String nowExpr = useNow ? "julianday(?,'unixepoch')" : "julianday('now')";
+    String join = useItemInfo ? " JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id" : "";
+    String maxStack =
+        useItemInfo
+            ? " AND i.MaxStackCount NOT GLOB '*[^0-9]*' AND length(i.MaxStackCount) BETWEEN 1 AND 10"
+                + " AND v.stack_count<=CAST(i.MaxStackCount AS INTEGER)"
+            : "";
+    return "SELECT v.id, v.item_id, v.stack_count FROM character_inventory v"
+        + join
+        + " WHERE v.character_id=? AND v.tab=? AND v.slot_index=? AND v.equipped=0"
+        + " AND v.stack_count>=? AND v.item_id GLOB ? AND typeof(v.stack_count)='integer'"
+        + maxStack
+        + " AND (trim(coalesce(v.expire_time,''))='' OR julianday(v.expire_time)>" + nowExpr + ")"
+        + " AND (SELECT count(*) FROM character_inventory t WHERE t.character_id=v.character_id"
+        + " AND t.tab=v.tab AND t.slot_index=v.slot_index AND t.equipped=0)=1";
+  }
+
+  private static long resolveItemUid(
+      Connection connection, long characterId, long rowId, boolean hasSerial, boolean enforceCustody)
+      throws SQLException {
+    if (enforceCustody) {
+      return StockIdentity.owned(connection, characterId, rowId);
     }
-    return new ConsumedMaterial(rowId, itemId, trace.count(), remaining);
+    if (!hasSerial) {
+      return rowId;
+    }
+    long serialUid =
+        scalar(
+            connection,
+            "SELECT ((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))"
+                + " FROM character_inventory WHERE id=? AND character_id=?",
+            rowId, characterId);
+    return serialUid != 0L ? serialUid : rowId;
+  }
+
+  static FeatureDb.InvRow loadSlotRow(Connection connection, long characterId, int tab, int slot)
+      throws SQLException {
+    String sql =
+        "SELECT id, item_row_id, item_id, stack_count, option_choice"
+            + " FROM character_inventory WHERE character_id=? AND tab=? AND slot_index=? AND equipped=0";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, tab);
+      ps.setInt(3, slot);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        FeatureDb.InvRow row =
+            new FeatureDb.InvRow(
+                rs.getLong(1), slot, tab, rs.getLong(2), rs.getString(3), rs.getInt(4), false, rs.getString(5));
+        if (rs.next()) {
+          throw new SQLException("Ambiguous inventory slot after commit: " + tab + ":" + slot);
+        }
+        return row;
+      }
+    }
+  }
+
+  private static boolean hasSerialColumns(Connection connection) throws SQLException {
+    return scalar(
+        connection,
+        "SELECT count(*) FROM pragma_table_info('character_inventory')"
+            + " WHERE name IN ('item_serial','item_serial_hi')") == 2L;
+  }
+
+  static boolean hasColumn(Connection connection, String tableName, String columnName)
+      throws SQLException {
+    return scalar(
+        connection, "SELECT count(*) FROM pragma_table_info('" + tableName + "') WHERE name=?", columnName) == 1L;
   }
 
   private static void mirrorTraits(Connection connection, long characterId, CrestState state)
