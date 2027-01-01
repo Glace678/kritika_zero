@@ -64,6 +64,14 @@ public final class P12TownConvenienceService {
 
   public static void ensureSchema(P12WaveStateDao stateDao) {
     P12TownParcelSupportService.ensureSchema(stateDao);
+    if (stateDao != null) {
+      stateDao.runAtomic(
+          true,
+          conn -> {
+            P12EquipGivenNamePolicy.ensureCostConfigSchema(conn);
+            return null;
+          });
+    }
   }
 
   static void handleSendParcelBox(

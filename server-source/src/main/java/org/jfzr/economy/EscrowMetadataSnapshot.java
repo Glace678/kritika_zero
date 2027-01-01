@@ -12,7 +12,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 
-final class EscrowMetadataSnapshot {
+public final class EscrowMetadataSnapshot {
   private static final String TABLE_ENCHANTS = "economy_escrow_enchants";
   private static final String TABLE_PITY = "economy_escrow_pity";
   private static final String[] SNAPSHOT_TABLES = {TABLE_ENCHANTS, TABLE_PITY};
@@ -58,7 +58,7 @@ final class EscrowMetadataSnapshot {
     EscrowExtendedMetadataSnapshot.ensureTables(connection);
   }
 
-  static void capture(Connection connection, long ownerId, long rowId, long escrowUid)
+  public static void capture(Connection connection, long ownerId, long rowId, long escrowUid)
       throws SQLException {
     ensureTables(connection);
     rejectExistingSnapshot(connection, escrowUid);
@@ -67,7 +67,7 @@ final class EscrowMetadataSnapshot {
     EscrowExtendedMetadataSnapshot.capture(connection, ownerId, rowId, escrowUid);
   }
 
-  static void restore(Connection connection, long ownerId, long newRowId, long itemUid)
+  public static void restore(Connection connection, long ownerId, long newRowId, long itemUid)
       throws SQLException {
     restoreEnchants(connection, ownerId, newRowId, itemUid);
     restorePity(connection, ownerId, newRowId, itemUid);
@@ -101,7 +101,7 @@ final class EscrowMetadataSnapshot {
     EscrowExtendedMetadataSnapshot.rekey(connection, oldUid, newUid);
   }
 
-  static void discard(Connection connection, long itemUid) throws SQLException {
+  public static void discard(Connection connection, long itemUid) throws SQLException {
     if (TradeModels.tableExists(connection, TABLE_ENCHANTS)) {
       EconomyTransaction.change(
           connection, "DELETE FROM economy_escrow_enchants WHERE item_uid=?", itemUid);

@@ -67,6 +67,7 @@ public final class FeatureSchema {
     SoloGuildProgress.schema(connection);
     Phase3Gear.revisions(connection);
     Phase4FeatureSchema.apply(connection);
+    P12EquipGivenNamePolicy.ensureCostConfigSchema(connection);
     FeatureStorageLayout.addColumns(connection);
     try (var inventory = connection.createStatement();
         var columns =
