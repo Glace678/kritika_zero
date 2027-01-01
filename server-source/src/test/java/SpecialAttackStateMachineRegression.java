@@ -6,12 +6,18 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -53,22 +59,33 @@ public final class SpecialAttackStateMachineRegression {
     db.applySchema();
     P12WaveStateDao stateDao = new P12WaveStateDao(db);
 
+    boolean awakeningAtomicOnly =
+        args != null && Arrays.asList(args).contains("--awakening-atomic-only");
     try {
-      verifyPreCommittedDdlAcrossRejection(stateDao);
-      verifyNormalLifecycleViaWave4(stateDao);
-      verifyNegativeTransitionsAndExpiry(stateDao);
-      verifyRoomTargetAndEmptyProbeGuards(stateDao);
-      verifyHardeningGuards(stateDao, tempDir);
-      verifyDeltaChargeStartRefreshExpiredInactivateAndReset(stateDao);
-      verifyLiveRouterRejections(db, stateDao);
-      verifyLiveRouterLifecycleAndCooldown(db, stateDao);
-      verifyOfflineEmptyProbeViaRouter(db);
-      verifyLegacyContractDirectCallCompat(db);
-      verifyEndToEndViaWaveRouter(db, stateDao);
-      verifyCrossRunAndVillageSessionIsolation(stateDao, tempDir);
-      verifyPhase8AwakeningGaugeBridge(stateDao);
-      verifyAwakeningDoubleSpendAndRollbackGuards(stateDao);
-      verifyCombatHitReportEndToEndBridge(db, stateDao);
+      if (awakeningAtomicOnly) {
+        verifySingleSourceDualGaugeDeduction(stateDao);
+        verifyConcurrentAwakeningAndSpecialAttackMutex(stateDao);
+        verifyAtomicConsumeRefundAndRollbackCompensation(db, stateDao);
+      } else {
+        verifyPreCommittedDdlAcrossRejection(stateDao);
+        verifyNormalLifecycleViaWave4(stateDao);
+        verifyNegativeTransitionsAndExpiry(stateDao);
+        verifyRoomTargetAndEmptyProbeGuards(stateDao);
+        verifyHardeningGuards(stateDao, tempDir);
+        verifyDeltaChargeStartRefreshExpiredInactivateAndReset(stateDao);
+        verifyLiveRouterRejections(db, stateDao);
+        verifyLiveRouterLifecycleAndCooldown(db, stateDao);
+        verifyOfflineEmptyProbeViaRouter(db);
+        verifyLegacyContractDirectCallCompat(db);
+        verifyEndToEndViaWaveRouter(db, stateDao);
+        verifyCrossRunAndVillageSessionIsolation(stateDao, tempDir);
+        verifyPhase8AwakeningGaugeBridge(stateDao);
+        verifyAwakeningDoubleSpendAndRollbackGuards(stateDao);
+        verifySingleSourceDualGaugeDeduction(stateDao);
+        verifyConcurrentAwakeningAndSpecialAttackMutex(stateDao);
+        verifyAtomicConsumeRefundAndRollbackCompensation(db, stateDao);
+        verifyCombatHitReportEndToEndBridge(db, stateDao);
+      }
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
     }
@@ -1462,6 +1479,328 @@ public final class SpecialAttackStateMachineRegression {
           "rejected 0x1B23 with forged target preserves 100L runtime gauge");
     } finally {
       Phase8GameplayRouter.clearAwakeningState(doubleSpendChar);
+      Phase8GameplayRouter.clearAwakeningState(rollbackChar);
+    }
+  }
+
+  private static void verifySingleSourceDualGaugeDeduction(P12WaveStateDao stateDao) {
+    int charBothFull = 305;
+    int charDbPartial = 306;
+    long t0 = 1_700_006_000_000L;
+    Phase8GameplayRouter.clearAwakeningState(charBothFull);
+    Phase8GameplayRouter.clearAwakeningState(charDbPartial);
+    try {
+      // 1) dbGauge=100, runtimeGauge=100 -> 0x1B23 deducts DB gauge only (100 -> 0), runtime stays 100
+      Session sessionA = boundSession(charBothFull, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, charBothFull, true);
+      SpecialAttackStateService.chargeGauge(stateDao, charBothFull, 100, t0);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(charBothFull, 100L);
+
+      SpecialAttackStateService.handle(
+          stateDao,
+          charBothFull,
+          sessionA,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0);
+      SessionSnapshot actA = SpecialAttackStateService.loadSnapshot(stateDao, charBothFull, t0);
+      check(
+          actA.state() == State.ACTIVATED && actA.gaugeValue() == 100,
+          "dual-gauge case A: 0x6AB1 keeps dbGauge=100");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(charBothFull) == 100L,
+          "dual-gauge case A: 0x6AB1 keeps runtimeGauge=100");
+
+      SpecialAttackStateService.handle(
+          stateDao,
+          charBothFull,
+          sessionA,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 500L);
+      SessionSnapshot startA =
+          SpecialAttackStateService.loadSnapshot(stateDao, charBothFull, t0 + 500L);
+      check(
+          startA.state() == State.STARTED
+              && startA.gaugeValue() == 0
+              && startA.triggerCount() == 1,
+          "dual-gauge case A: 0x1B23 deducts dbGauge 100 -> 0");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(charBothFull) == 100L,
+          "dual-gauge case A: 0x1B23 leaves runtimeGauge untouched at 100");
+
+      // 2) dbGauge=50, runtimeGauge=100 -> 0x1B23 keeps dbGauge=50, deducts runtimeGauge 100 -> 0
+      Session sessionB = boundSession(charDbPartial, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, charDbPartial, true);
+      SpecialAttackStateService.chargeGauge(stateDao, charDbPartial, 50, t0);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(charDbPartial, 100L);
+
+      SpecialAttackStateService.handle(
+          stateDao,
+          charDbPartial,
+          sessionB,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0);
+      SpecialAttackStateService.handle(
+          stateDao,
+          charDbPartial,
+          sessionB,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 500L);
+      SessionSnapshot startB =
+          SpecialAttackStateService.loadSnapshot(stateDao, charDbPartial, t0 + 500L);
+      check(
+          startB.state() == State.STARTED
+              && startB.gaugeValue() == 50
+              && startB.triggerCount() == 1,
+          "dual-gauge case B: 0x1B23 preserves dbGauge=50 when falling back to runtime gauge");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(charDbPartial) == 0L,
+          "dual-gauge case B: 0x1B23 deducts runtimeGauge 100 -> 0");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(charBothFull);
+      Phase8GameplayRouter.clearAwakeningState(charDbPartial);
+    }
+  }
+
+  private static void verifyConcurrentAwakeningAndSpecialAttackMutex(P12WaveStateDao stateDao)
+      throws Exception {
+    int rounds = 20;
+    long t0 = 1_700_007_000_000L;
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 0; round < rounds; round++) {
+        int charId = 310 + round;
+        Phase8GameplayRouter.clearAwakeningState(charId);
+        try {
+          Session session = boundSession(charId, PLAYER_SERIAL, MONSTER_SERIAL);
+          SpecialAttackStateService.setAwakened(stateDao, charId, true);
+          SpecialAttackStateService.chargeGauge(stateDao, charId, 0, t0);
+          Phase8GameplayRouter.chargeServerAwakeningGauge(charId, 1000L);
+          SpecialAttackStateService.handle(
+              stateDao,
+              charId,
+              session,
+              new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+              new LinkedHashMap<>(),
+              t0);
+
+          CountDownLatch ready = new CountDownLatch(2);
+          CountDownLatch go = new CountDownLatch(1);
+          AtomicReference<Throwable> awakeningErr = new AtomicReference<>();
+          AtomicReference<Throwable> specialErr = new AtomicReference<>();
+
+          Future<Boolean> awakeningFuture =
+              pool.submit(
+                  () -> {
+                    ready.countDown();
+                    go.await();
+                    try {
+                      Phase8GameplayRouter.validateAndConsumeAwakeningGauge(
+                          charId, true, 1000L, 0L, 1000L, 1000L);
+                      return true;
+                    } catch (Throwable err) {
+                      awakeningErr.set(err);
+                      return false;
+                    }
+                  });
+          Future<Boolean> specialFuture =
+              pool.submit(
+                  () -> {
+                    ready.countDown();
+                    go.await();
+                    try {
+                      SpecialAttackStateService.handle(
+                          stateDao,
+                          charId,
+                          session,
+                          new Packet(
+                              P12ProgressionMiscService.OP_SPECIAL_ATTACK_START,
+                              u32(MONSTER_SERIAL)),
+                          new LinkedHashMap<>(),
+                          t0 + 200L);
+                      return true;
+                    } catch (Throwable err) {
+                      specialErr.set(err);
+                      return false;
+                    }
+                  });
+
+          ready.await();
+          go.countDown();
+          boolean awakeningWon = awakeningFuture.get();
+          boolean specialWon = specialFuture.get();
+          check(
+              awakeningWon ^ specialWon,
+              "concurrent round " + round + ": exactly one of 0x4DF6 or 0x1B23 succeeds");
+
+          SessionSnapshot snap =
+              SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 200L);
+          if (awakeningWon) {
+            check(
+                specialErr.get() instanceof BusinessRejectionException
+                    && "insufficient special attack gauge".equals(specialErr.get().getMessage()),
+                "concurrent round " + round + ": losing 0x1B23 rejected for insufficient gauge");
+            check(
+                Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
+                "concurrent round " + round + ": 0x4DF6 win leaves runtimeGauge=0");
+            check(
+                snap.state() == State.ACTIVATED && snap.triggerCount() == 0,
+                "concurrent round " + round + ": losing 0x1B23 leaves session ACTIVATED");
+          } else {
+            check(
+                awakeningErr.get() instanceof IllegalArgumentException
+                    && "Awakening gauge below server threshold"
+                        .equals(awakeningErr.get().getMessage()),
+                "concurrent round " + round + ": losing 0x4DF6 rejected below threshold");
+            check(
+                Phase8GameplayRouter.serverAwakeningGauge(charId) == 900L,
+                "concurrent round " + round + ": 0x1B23 win leaves runtimeGauge=900");
+            check(
+                snap.state() == State.STARTED && snap.triggerCount() == 1,
+                "concurrent round " + round + ": winning 0x1B23 transitions session to STARTED");
+          }
+        } finally {
+          Phase8GameplayRouter.clearAwakeningState(charId);
+        }
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static void verifyAtomicConsumeRefundAndRollbackCompensation(
+      Database db, P12WaveStateDao stateDao) throws Exception {
+    int unitChar = 308;
+    int rollbackChar = 309;
+    long t0 = 1_700_008_000_000L;
+    Phase8GameplayRouter.clearAwakeningState(unitChar);
+    Phase8GameplayRouter.clearAwakeningState(rollbackChar);
+    try {
+      // 1) Boundary checks for tryConsumeServerAwakeningGauge & refundServerAwakeningGauge
+      check(
+          !Phase8GameplayRouter.tryConsumeServerAwakeningGauge(0, 100L),
+          "tryConsumeServerAwakeningGauge rejects characterId <= 0");
+      check(
+          !Phase8GameplayRouter.tryConsumeServerAwakeningGauge(unitChar, 0L),
+          "tryConsumeServerAwakeningGauge rejects cost <= 0");
+      check(
+          !Phase8GameplayRouter.tryConsumeServerAwakeningGauge(unitChar, 100L),
+          "tryConsumeServerAwakeningGauge rejects absent character state");
+
+      Phase8GameplayRouter.chargeServerAwakeningGauge(unitChar, 90L);
+      check(
+          !Phase8GameplayRouter.tryConsumeServerAwakeningGauge(unitChar, 100L),
+          "tryConsumeServerAwakeningGauge rejects insufficient balance (90 < 100)");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(unitChar) == 90L,
+          "rejected tryConsumeServerAwakeningGauge preserves 90L balance");
+
+      Phase8GameplayRouter.chargeServerAwakeningGauge(unitChar, 10L);
+      check(
+          Phase8GameplayRouter.tryConsumeServerAwakeningGauge(unitChar, 100L),
+          "tryConsumeServerAwakeningGauge succeeds at exact threshold (100 >= 100)");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(unitChar) == 0L,
+          "tryConsumeServerAwakeningGauge deducts 100 -> 0");
+
+      // Awakening active mode must reject tryConsumeServerAwakeningGauge even if gaugePoint >= cost
+      Phase8GameplayRouter.chargeServerAwakeningGauge(unitChar, 1000L);
+      Phase8GameplayRouter.validateAndConsumeAwakeningGauge(
+          unitChar, true, 1000L, 0L, 1000L, 1000L);
+      Phase8GameplayRouter.setServerAwakeningGauge(unitChar, 500L);
+      check(
+          !Phase8GameplayRouter.tryConsumeServerAwakeningGauge(unitChar, 100L),
+          "tryConsumeServerAwakeningGauge rejects while awakening mode is active");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(unitChar) == 500L,
+          "active-mode rejection leaves gaugePoint unchanged at 500L");
+
+      // refundServerAwakeningGauge boundary and cap checks
+      check(
+          Phase8GameplayRouter.refundServerAwakeningGauge(0, 100L) == 0L,
+          "refundServerAwakeningGauge ignores invalid characterId");
+      check(
+          Phase8GameplayRouter.refundServerAwakeningGauge(unitChar, 0L) == 500L,
+          "refundServerAwakeningGauge with non-positive amount keeps current gauge");
+      check(
+          Phase8GameplayRouter.refundServerAwakeningGauge(unitChar, 200L) == 700L,
+          "refundServerAwakeningGauge adds amount without clearing active mode");
+      check(
+          Phase8GameplayRouter.refundServerAwakeningGauge(unitChar, 900L) == 1000L,
+          "refundServerAwakeningGauge clamps at SERVER_MAX_AWAKENING_GAUGE (1000L)");
+      check(
+          Phase8GameplayRouter.refundServerAwakeningGauge(unitChar, Long.MAX_VALUE) == 1000L,
+          "refundServerAwakeningGauge clamps overflow-safely at 1000L");
+
+      // 2) SQLite transaction failure refunds pre-consumed runtime awakening gauge
+      Session rbSession = boundSession(rollbackChar, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, rollbackChar, true);
+      SpecialAttackStateService.chargeGauge(stateDao, rollbackChar, 0, t0);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(rollbackChar, 100L);
+      SpecialAttackStateService.handle(
+          stateDao,
+          rollbackChar,
+          rbSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0);
+
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TRIGGER fail_sa_start_rollback_test "
+                + "BEFORE UPDATE ON p12_special_attack_session "
+                + "WHEN NEW.character_id = " + rollbackChar + " AND NEW.state = 'STARTED' "
+                + "BEGIN SELECT RAISE(ABORT, 'simulated sqlite write failure'); END");
+      }
+      boolean failedAsExpected = false;
+      try {
+        SpecialAttackStateService.handle(
+            stateDao,
+            rollbackChar,
+            rbSession,
+            new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+            new LinkedHashMap<>(),
+            t0 + 200L);
+      } catch (IllegalStateException expected) {
+        failedAsExpected = true;
+      } finally {
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement()) {
+          st.execute("DROP TRIGGER IF EXISTS fail_sa_start_rollback_test");
+        }
+      }
+      check(failedAsExpected, "simulated SQLite failure aborted 0x1B23 transaction");
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(rollbackChar) == 100L,
+          "SQLite rollback refunded pre-consumed 100L runtime awakening gauge");
+      SessionSnapshot afterAbort =
+          SpecialAttackStateService.loadSnapshot(stateDao, rollbackChar, t0 + 200L);
+      check(
+          afterAbort.state() == State.ACTIVATED && afterAbort.triggerCount() == 0,
+          "SQLite rollback preserved ACTIVATED state and triggerCount=0");
+
+      // Retry after trigger removal succeeds normally
+      SpecialAttackStateService.handle(
+          stateDao,
+          rollbackChar,
+          rbSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 300L);
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(rollbackChar) == 0L,
+          "retry after rollback compensation consumes refunded 100L runtime gauge");
+      SessionSnapshot afterRetry =
+          SpecialAttackStateService.loadSnapshot(stateDao, rollbackChar, t0 + 300L);
+      check(
+          afterRetry.state() == State.STARTED && afterRetry.triggerCount() == 1,
+          "retry after rollback compensation transitions to STARTED");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(unitChar);
       Phase8GameplayRouter.clearAwakeningState(rollbackChar);
     }
   }
