@@ -1470,14 +1470,14 @@ public final class PetAndServantLifecycleService {
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Pet already has shape_id: " + newShapeId);
     }
-    deductOptionalGoldInTx(
+    TransformRules tr = rules.transformRules();
+    deductTransformCostInTx(
         connection,
         characterId,
-        rules.transformRules().changeShapeGoldCost(),
-        Reason.TRANSFORM_REQUIREMENT_NOT_MET);
-    deductOptionalMaterialInTx(
-        connection, characterId, rules.transformRules().changeShapeCost(),
-        rules.transformRules().zeroCostAllowed(), "changePetShape");
+        tr,
+        tr.changeShapeGoldCost(),
+        tr.changeShapeCost(),
+        "changePetShape");
     updatePetShapeInTx(connection, characterId, petSerial, newShapeId, now);
     upsertTransformStateInTx(
         connection,
@@ -1520,14 +1520,14 @@ public final class PetAndServantLifecycleService {
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Pet shape already matches base_shape_id for pet_serial: " + petSerial);
     }
-    deductOptionalGoldInTx(
+    TransformRules tr = rules.transformRules();
+    deductTransformCostInTx(
         connection,
         characterId,
-        rules.transformRules().restoreShapeGoldCost(),
-        Reason.TRANSFORM_REQUIREMENT_NOT_MET);
-    deductOptionalMaterialInTx(
-        connection, characterId, rules.transformRules().restoreShapeCost(),
-        rules.transformRules().zeroCostAllowed(), "restorePetShape");
+        tr,
+        tr.restoreShapeGoldCost(),
+        tr.restoreShapeCost(),
+        "restorePetShape");
     updatePetShapeInTx(connection, characterId, petSerial, current.baseShapeId(), now);
     upsertTransformStateInTx(
         connection,
@@ -1581,14 +1581,14 @@ public final class PetAndServantLifecycleService {
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Source pet has no talent_data to transfer: " + sourcePetSerial);
     }
-    deductOptionalGoldInTx(
+    TransformRules tr = rules.transformRules();
+    deductTransformCostInTx(
         connection,
         characterId,
-        rules.transformRules().talentTransferGoldCost(),
-        Reason.TRANSFORM_REQUIREMENT_NOT_MET);
-    deductOptionalMaterialInTx(
-        connection, characterId, rules.transformRules().transferTalentCost(),
-        rules.transformRules().zeroCostAllowed(), "transferPetTalent");
+        tr,
+        tr.talentTransferGoldCost(),
+        tr.transferTalentCost(),
+        "transferPetTalent");
     String transferredTalent = source.talentData();
     touchPetUpdatedAtInTx(connection, characterId, sourcePetSerial, now);
     touchPetUpdatedAtInTx(connection, characterId, targetPetSerial, now);
@@ -1643,9 +1643,9 @@ public final class PetAndServantLifecycleService {
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
     requireNotInExpedition(connection, characterId, current.petId(), petSerial);
-    deductOptionalMaterialInTx(
-        connection, characterId, rules.transformRules().reidentifyCost(),
-        rules.transformRules().zeroCostAllowed(), "reidentifyPet");
+    TransformRules tr = rules.transformRules();
+    deductTransformCostInTx(
+        connection, characterId, tr, 0L, tr.reidentifyCost(), "reidentifyPet");
     touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
     upsertTransformStateInTx(
         connection,
@@ -1697,11 +1697,13 @@ public final class PetAndServantLifecycleService {
     long now = nowEpochSeconds();
     PetInstance current = loadOwnedPetOrThrow(connection, characterId, petSerial);
     requireNotInExpedition(connection, characterId, current.petId(), petSerial);
-    deductOptionalGoldInTx(
-        connection, characterId, tr.rerollStatGoldCost(), Reason.TRANSFORM_REQUIREMENT_NOT_MET);
-    deductOptionalMaterialInTx(
-        connection, characterId, tr.changeStatusPercentageCost(),
-        tr.zeroCostAllowed(), "changePetStatusPercentage");
+    deductTransformCostInTx(
+        connection,
+        characterId,
+        tr,
+        tr.rerollStatGoldCost(),
+        tr.changeStatusPercentageCost(),
+        "changePetStatusPercentage");
     touchPetUpdatedAtInTx(connection, characterId, petSerial, now);
     upsertTransformStateInTx(
         connection,
@@ -3177,22 +3179,25 @@ public final class PetAndServantLifecycleService {
     }
   }
 
-  private static void deductOptionalMaterialInTx(
+  private static void deductTransformCostInTx(
       Connection connection,
       long characterId,
-      Optional<MaterialCost> cost,
-      boolean zeroCostAllowed,
+      TransformRules transformRules,
+      long goldCost,
+      Optional<MaterialCost> materialCost,
       String actionName)
       throws SQLException {
-    if (cost.isPresent()) {
-      MaterialCost material = cost.get();
-      deductInventoryItemInTx(connection, characterId, material.itemId(), material.count());
-      return;
-    }
-    if (!zeroCostAllowed) {
+    int materialCount = materialCost.map(MaterialCost::count).orElse(0);
+    if (!transformRules.isCostAuthorized(goldCost, materialCount)) {
       throw new LifecycleException(
           Reason.TRANSFORM_REQUIREMENT_NOT_MET,
           "Transform cost not configured (fail-closed) for " + actionName);
+    }
+    deductOptionalGoldInTx(
+        connection, characterId, goldCost, Reason.TRANSFORM_REQUIREMENT_NOT_MET);
+    if (materialCost.isPresent()) {
+      MaterialCost material = materialCost.get();
+      deductInventoryItemInTx(connection, characterId, material.itemId(), material.count());
     }
   }
 
