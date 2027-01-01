@@ -33,6 +33,7 @@ import org.jfzr.feature.CashCatalogQueries.CatalogProductRow;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
 import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
+import org.jfzr.redteam.guards.L083_GachaCashResetWindowGuard;
 
 final class P12EntitlementTransactions {
   private static final long DAY_MS = 86_400_000L;
@@ -2907,6 +2908,8 @@ final class P12EntitlementTransactions {
         || !TradeModels.tableExists(connection, "game_character")) {
       throw new BusinessRejectionException("Economy tables unavailable");
     }
+    long monotonicNow =
+        L083_GachaCashResetWindowGuard.requireActiveGachaEventInTx(connection, eventId, now);
     CatalogOffer offer =
         P12EntitlementCatalogGuard.lookupDirectPurchaseGachaResetOffer(connection, oidProduct);
     if (offer == null || offer.base().price() <= 0L || !offer.base().cashCurrency()) {
@@ -2938,7 +2941,7 @@ final class P12EntitlementTransactions {
         offer.base().price(),
         cashAfter);
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
-    refreshGachaBoardRowInTx(connection, characterId, eventId, now);
+    refreshGachaBoardRowInTx(connection, characterId, eventId, monotonicNow);
     return true;
   }
 

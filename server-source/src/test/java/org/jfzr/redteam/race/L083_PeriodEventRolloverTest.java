@@ -274,9 +274,9 @@ public final class L083_PeriodEventRolloverTest {
     return new int[] {ok.get(), rejected.get(), errors.get()};
   }
 
-  /** Reproduces the baseline Day-2 zero-online claim defect on unmodified service. */
-  private static void verifyBaselineDay2ZeroOnlineExploit(Path tempDir) throws Exception {
-    Path dbPath = tempDir.resolve("l083-baseline.db");
+  /** Verifies that the wired production service blocks Day-2 zero-online claims and allows Day-2 re-accumulation. */
+  private static void verifyWiredProductionDay2ZeroOnlineBlocked(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("l083-wired-prod.db");
     Instant day1 = ZonedDateTime.of(2026, 6, 1, 10, 0, 0, 0, CST).toInstant();
     MutableClock clock = new MutableClock(day1);
     P12OnTimeAndPeriodEventService service = new P12OnTimeAndPeriodEventService(clock);
@@ -285,15 +285,17 @@ public final class L083_PeriodEventRolloverTest {
       seedCharacter(db, actorId);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       setupEventAndDay1Online(dao, service, clock, actorId, day1);
-      check(queryGold(db, actorId) == 6000L, "baseline Day1 gold == 6000");
+      check(queryGold(db, actorId) == 6000L, "wired Day1 gold == 6000");
 
       clock.setInstant(ZonedDateTime.of(2026, 6, 2, 6, 0, 1, 0, CST).toInstant());
       int day2Result = callService(service, dao, actorId,
           P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD, wstrAndTierBody(EVENT_KEY, 0));
       long goldDay2 = queryGold(db, actorId);
-      check(day2Result == 0, "baseline reproduces Day2 zero-online Result=0");
-      check(goldDay2 == 11000L, "baseline reproduces Day2 leaked gold == 11000");
-      System.out.println("[L083-BASELINE] day2ZeroOnlineClaimResult=" + day2Result + " goldDay2=" + goldDay2);
+      check(day2Result == P12OnTimeAndPeriodEventService.RESULT_REJECTED,
+          "wired production service rejects Day2 zero-online claim (Result=1)");
+      check(goldDay2 == 6000L, "wired production service preserves Day2 gold == 6000");
+      check(queryClaimCount(db, actorId) == 1L, "wired production service preserves claims == 1");
+      System.out.println("[L083-WIRED-PROD] day2ZeroOnlineClaimResult=" + day2Result + " goldDay2=" + goldDay2);
     } finally {
       deleteDbFiles(dbPath);
     }
@@ -311,8 +313,8 @@ public final class L083_PeriodEventRolloverTest {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       setupEventAndDay1Online(dao, service, clock, actorId, day1);
       try (Connection conn = db.open()) {
-        check(!TradeModels.columnExists(conn, "p12_event_ontime_state", "business_day_cst"),
-            "legacy table initially lacks business_day_cst");
+        check(TradeModels.columnExists(conn, "p12_event_ontime_state", "business_day_cst"),
+            "wired Day1 service lazily migrated business_day_cst");
       }
 
       Instant day2Start = ZonedDateTime.of(2026, 6, 2, 6, 0, 1, 0, CST).toInstant();
@@ -426,7 +428,7 @@ public final class L083_PeriodEventRolloverTest {
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-l083-rollover-test-");
     try {
-      verifyBaselineDay2ZeroOnlineExploit(tempDir);
+      verifyWiredProductionDay2ZeroOnlineBlocked(tempDir);
       verifyCrossDayRolloverAndReAccumulation(tempDir);
       verifyWindowCloseToctouGuard(tempDir);
       verify32ThreadSameDayMixedSalvo(tempDir);

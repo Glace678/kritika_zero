@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.List;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb;
+import org.jfzr.redteam.guards.L083_PackageGachaCasGuard;
 import org.jfzr.util.SlotKey;
 
 public final class RewardInventory {
@@ -126,7 +127,7 @@ public final class RewardInventory {
         continue;
       }
       int taken = Math.min(remaining, row.count());
-      changes.add(new Removed(row, removeFromStack(connection, row, taken)));
+      changes.add(new Removed(row, removeFromStack(connection, owner, row, taken)));
       remaining -= taken;
     }
     if (remaining != 0) {
@@ -135,26 +136,15 @@ public final class RewardInventory {
     return changes;
   }
 
-  private static FeatureDb.InvRow removeFromStack(Connection connection, FeatureDb.InvRow row, int taken)
-      throws Exception {
-    if (taken == row.count()) {
-      try (var remove = connection.prepareStatement("DELETE FROM character_inventory WHERE id=?")) {
-        remove.setLong(1, row.id());
-        if (remove.executeUpdate() != 1) {
-          throw new java.sql.SQLException("Reward inventory removal was not persisted");
-        }
-      }
+  private static FeatureDb.InvRow removeFromStack(
+      Connection connection, long owner, FeatureDb.InvRow row, int taken) throws Exception {
+    int remaining =
+        L083_PackageGachaCasGuard.casDeductInventoryStack(connection, row.id(), owner, taken);
+    if (remaining == 0) {
       return null;
     }
-    try (var update = connection.prepareStatement("UPDATE character_inventory SET stack_count=stack_count-? WHERE id=?")) {
-      update.setInt(1, taken);
-      update.setLong(2, row.id());
-      if (update.executeUpdate() != 1) {
-        throw new java.sql.SQLException("Reward inventory removal was not persisted");
-      }
-    }
     return new FeatureDb.InvRow(row.id(), row.slot(), row.tab(), row.itemRowId(), row.itemId(),
-        row.count() - taken, false, row.optionChoice());
+        remaining, false, row.optionChoice());
   }
 
   public static long count(Connection connection, long countId, String countKey) throws Exception {

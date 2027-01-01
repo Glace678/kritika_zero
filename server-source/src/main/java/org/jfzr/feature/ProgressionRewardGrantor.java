@@ -21,6 +21,7 @@ import java.util.TreeSet;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.redteam.guards.L083_PackageGachaCasGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -384,19 +385,7 @@ public final class ProgressionRewardGrantor {
   }
 
   private static long addGold(Connection conn, long owner, long delta) throws SQLException {
-    long next = Math.addExact(readGold(conn, owner), delta);
-    if (next < 0L || next > Integer.MAX_VALUE) {
-      throw new IllegalArgumentException("Gold overflow during reward grant");
-    }
-    try (PreparedStatement ps =
-        conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
-      ps.setLong(1, next);
-      ps.setLong(2, owner);
-      if (ps.executeUpdate() != 1) {
-        throw new IllegalStateException("Character gold update failed");
-      }
-    }
-    return next;
+    return L083_PackageGachaCasGuard.casAddGold(conn, owner, delta);
   }
 
   private static boolean itemUsable(Connection conn, String itemId) throws SQLException {

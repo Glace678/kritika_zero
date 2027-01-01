@@ -24,6 +24,7 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L083_PeriodEventRolloverGuard;
 
 /** Independent state machine and reward service for the 9 Wave 5 OnTime/Period/Effective event routes. */
 public final class P12OnTimeAndPeriodEventService {
@@ -218,17 +219,23 @@ public final class P12OnTimeAndPeriodEventService {
       return;
     }
     ensureSchema(stateDao);
-    stateDao.runAtomic(true, conn -> {
-      OnTimeState prev = selectState(conn, characterId, req.eventKey());
-      long started = (prev != null && "ACTIVE".equals(prev.status()) && prev.startedAtMs() > 0L)
-          ? prev.startedAtMs() : now;
-      long acc = prev == null ? 0L : prev.accumulatedSeconds();
-      String kind = (preserveOnTimeKind && prev != null && "ONTIME".equals(prev.eventKind()))
-          ? "ONTIME" : defaultKind;
-      upsertState(conn, characterId, req.eventKey(), kind, "ACTIVE", started, acc, now);
-      return Boolean.TRUE;
-    });
-    overrides.put("Result", RESULT_OK);
+    try {
+      stateDao.runAtomic(true, conn -> {
+        L083_PeriodEventRolloverGuard.requireEventActiveInTx(conn, req.eventKey(), now);
+        L083_PeriodEventRolloverGuard.resolveDailyOnlineSecondsInTx(conn, characterId, req.eventKey(), now);
+        OnTimeState prev = selectState(conn, characterId, req.eventKey());
+        boolean keepActive = prev != null && "ACTIVE".equals(prev.status()) && prev.startedAtMs() > 0L;
+        long started = keepActive ? prev.startedAtMs() : now;
+        long acc = prev == null ? 0L : prev.accumulatedSeconds();
+        String kind = (preserveOnTimeKind && prev != null && "ONTIME".equals(prev.eventKind()))
+            ? "ONTIME" : defaultKind;
+        upsertState(conn, characterId, req.eventKey(), kind, "ACTIVE", started, acc, now);
+        return Boolean.TRUE;
+      });
+      overrides.put("Result", RESULT_OK);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", RESULT_REJECTED);
+    }
   }
 
   private void handleRequestOnTimeEvents(
@@ -290,11 +297,12 @@ public final class P12OnTimeAndPeriodEventService {
   private GrantSync endKeepConnectionInTx(
       Connection conn, int characterId, String eventKey, int rewardTier, String businessDay, long now)
       throws SQLException {
+    L083_PeriodEventRolloverGuard.requireEventActiveInTx(conn, eventKey, now);
+    long totalSec = L083_PeriodEventRolloverGuard.resolveDailyOnlineSecondsInTx(conn, characterId, eventKey, now);
     OnTimeState prev = selectState(conn, characterId, eventKey);
     if (prev == null || !"ACTIVE".equals(prev.status()) || prev.startedAtMs() <= 0L) {
       throw new BusinessRejectionException("no active keep-connection session");
     }
-    long totalSec = computeEffectiveOnlineSeconds(prev, now);
     upsertState(conn, characterId, eventKey, prev.eventKind(), "PAUSED", 0L, totalSec, now);
     EventRewardConfig reward = selectRewardConfig(conn, eventKey, rewardTier);
     if (reward == null || totalSec < reward.minOnlineSeconds()) {
@@ -309,12 +317,13 @@ public final class P12OnTimeAndPeriodEventService {
   private GrantSync claimRewardInTx(
       Connection conn, int characterId, String eventKey, int rewardTier, String businessDay, long now)
       throws SQLException {
+    L083_PeriodEventRolloverGuard.requireEventActiveInTx(conn, eventKey, now);
     EventRewardConfig reward = selectRewardConfig(conn, eventKey, rewardTier);
     if (reward == null) {
       throw new BusinessRejectionException("missing configured reward for " + eventKey);
     }
     if (reward.minOnlineSeconds() > 0
-        && computeEffectiveOnlineSeconds(selectState(conn, characterId, eventKey), now) < reward.minOnlineSeconds()) {
+        && L083_PeriodEventRolloverGuard.resolveDailyOnlineSecondsInTx(conn, characterId, eventKey, now) < reward.minOnlineSeconds()) {
       throw new BusinessRejectionException("online duration below threshold");
     }
     if (!tryInsertClaimRow(conn, characterId, reward, businessDay, now)) {
