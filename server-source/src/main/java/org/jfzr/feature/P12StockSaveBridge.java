@@ -20,6 +20,7 @@ import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.redteam.guards.L073_BettingEscrowGuard;
 
 /**
  * Feature-flagged, rollback-safe atomic bridge between Phase 12 Waves 1-5 economy/inventory/trade
@@ -290,6 +291,11 @@ public final class P12StockSaveBridge {
     if (!P12EconomyService.enforceRuntimeArbitrageGuard(stateDao)
         || stake <= 0L
         || stake > Integer.MAX_VALUE) {
+      return new StockActionResult(Outcome.REJECTED, 0L, 0L);
+    }
+    try {
+      L073_BettingEscrowGuard.validateBetOption(optionId);
+    } catch (IllegalArgumentException rejected) {
       return new StockActionResult(Outcome.REJECTED, 0L, 0L);
     }
     try {

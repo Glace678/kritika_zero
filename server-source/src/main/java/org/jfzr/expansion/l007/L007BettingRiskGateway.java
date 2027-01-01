@@ -21,6 +21,7 @@ import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.redteam.guards.L073_BettingEscrowGuard;
 import org.jfzr.session.Session;
 
 /** In-transaction millisecond close-lock and anti-replay risk gateway for L007 betting. */
@@ -170,20 +171,16 @@ public final class L007BettingRiskGateway {
 
   /** Places a bet with in-tx clock sampling, dual-layer replay guard, and double-entry ledger. */
   public BetPlacementResult placeBet(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session session,
-      int optionId,
-      long stake,
-      long seq,
-      String clientNonce) {
-    if (stateDao == null
-        || characterId <= 0
-        || stake <= 0L
-        || stake > MAX_BET_STAKE
-        || clientNonce == null
-        || clientNonce.isBlank()) {
+      P12WaveStateDao stateDao, int characterId, Session session, int optionId,
+      long stake, long seq, String clientNonce) {
+    if (stateDao == null || characterId <= 0 || stake <= 0L || stake > MAX_BET_STAKE
+        || clientNonce == null || clientNonce.isBlank()) {
       return BetPlacementResult.rejected("INVALID_REQUEST");
+    }
+    try {
+      L073_BettingEscrowGuard.validateBetOption(optionId);
+    } catch (IllegalArgumentException rejected) {
+      return BetPlacementResult.rejected("INVALID_OPTION");
     }
     if (session != null && !replayGuard.acceptSessionSeq(session, seq)) {
       return BetPlacementResult.rejected("SESSION_REPLAY");
@@ -222,11 +219,8 @@ public final class L007BettingRiskGateway {
 
   /** Protocol entrypoint for 0x30A2 BettingRequest. */
   public boolean handleBettingRequest(
-      P12WaveStateDao stateDao,
-      int characterId,
-      Session clientSession,
-      Packet packet,
-      Map<String, Object> overrides) {
+      P12WaveStateDao stateDao, int characterId, Session clientSession,
+      Packet packet, Map<String, Object> overrides) {
     if (!P12StockSaveBridge.isEnabled()) {
       overrides.put("Result", 1);
       return true;
@@ -238,6 +232,12 @@ public final class L007BettingRiskGateway {
       return true;
     }
     int optionId = (int) new PacketReader(body).u32();
+    try {
+      L073_BettingEscrowGuard.validateBetOption(optionId);
+    } catch (IllegalArgumentException rejected) {
+      overrides.put("Result", 1);
+      return true;
+    }
     long stake = L007ReplayGuard.readBettingStake(body, MAX_BET_STAKE);
     int seq = Math.max(0, L007ReplayGuard.extractEnvelopeSeq(clientSession, packet));
     String nonce = L007ReplayGuard.buildPacketNonce(OP_BETTING_REQUEST, seq, body);
