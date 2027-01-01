@@ -397,9 +397,9 @@ public final class Phase4TransportRegression {
   private static void halfPacketIdleAndBufferShrink() throws Exception {
     var sessions = new SessionManager();
     var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
-    var probe = new CountingStageHandler(Stage.GATEWAY, "player1");
+    var probe = new CountingStageHandler(Stage.GAME, "player1");
     var now = new AtomicLong();
-    var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe);
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe);
     var pipe = openFrozen(45, now, conn);
     try {
       byte[] stalledHeader = new byte[20_000];
@@ -856,15 +856,19 @@ public final class Phase4TransportRegression {
         new ConnectionHandler(sessions, codec, opcodes, Stage.WORLD_STATUS, handler, now::get);
     var channel = new EmbeddedChannel(inbound);
     try {
-      ByteBuf firstBatch = coalescedFrames(16, 8);
-      channel.writeInbound(firstBatch);
-      require(firstBatch.refCnt() == 0, "first batch ByteBuf leaked");
+      ByteBuf firstBatchA = coalescedFrames(8, 8);
+      ByteBuf firstBatchB = coalescedFrames(8, 8);
+      channel.writeInbound(firstBatchA);
+      channel.writeInbound(firstBatchB);
+      require(firstBatchA.refCnt() == 0 && firstBatchB.refCnt() == 0, "first batch ByteBuf leaked");
       require(dispatches.get() == 16 && channel.isActive(), "16 fps within WORLD_STATUS limit failed");
 
       now.addAndGet(TimeUnit.SECONDS.toNanos(1));
-      ByteBuf secondBatch = coalescedFrames(16, 8);
-      channel.writeInbound(secondBatch);
-      require(secondBatch.refCnt() == 0, "second batch ByteBuf leaked");
+      ByteBuf secondBatchA = coalescedFrames(8, 8);
+      ByteBuf secondBatchB = coalescedFrames(8, 8);
+      channel.writeInbound(secondBatchA);
+      channel.writeInbound(secondBatchB);
+      require(secondBatchA.refCnt() == 0 && secondBatchB.refCnt() == 0, "second batch ByteBuf leaked");
       require(dispatches.get() == 32 && channel.isActive(), "window reset after 1s failed");
 
       now.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
@@ -908,7 +912,10 @@ public final class Phase4TransportRegression {
       channel.writeInbound(burst);
       channel.runPendingTasks();
       require(burst.refCnt() == 0, "burst ByteBuf leaked");
-      require(dispatches.get() == 64, "expected 64 frames before per-read cap, got " + dispatches.get());
+      int expected = InboundRateLimiter.DEFAULT_MAX_FRAMES_PER_READ_UNAUTH;
+      require(
+          dispatches.get() == expected,
+          "expected " + expected + " frames before unauth per-read cap, got " + dispatches.get());
       require(!channel.isActive(), "per-read frame cap did not close channel");
       require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "per-read cap leaked state");
       System.out.printf(
@@ -1034,7 +1041,7 @@ public final class Phase4TransportRegression {
     var opcodes = OpcodeRegistry.load();
     require(!opcodes.contains(0xFFFF), "0xFFFF 不应注册在 OpcodeRegistry 中");
     byte[] unknownContainerBody =
-        new byte[] {(byte) 0xE0, (byte) 0x55, (byte) 0xFF, (byte) 0xFF, 0x00, 0x00};
+        FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0xFFFF, new byte[0]);
     byte[] frameBytes = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, 0x6101, unknownContainerBody);
 
     Logger connLogger = (Logger) LoggerFactory.getLogger(ConnectionHandler.class);
@@ -1187,13 +1194,15 @@ public final class Phase4TransportRegression {
       var probe = new CountingStageHandler(Stage.WORLD_STATUS);
       var now = new AtomicLong();
       var conn = new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, probe, now::get);
-      var pipe = openFrozen(15, now, conn);
+      var pipe = openFrozen(60, now, conn);
       try {
         advance(pipe, now, 10);
         ByteBuf buf = Unpooled.wrappedBuffer(hb);
         pipe.writeInbound(buf);
         require(buf.refCnt() == 0 && pipe.isActive(), "custom 20s maxLifetime closed prematurely at 10s");
-        advance(pipe, now, 10);
+        advance(pipe, now, 9);
+        require(pipe.isActive(), "custom 20s maxLifetime closed prematurely at 19s");
+        advance(pipe, now, 1);
         pipe.runPendingTasks();
         require(!pipe.isActive(), "custom 20s maxLifetime did not close at 20s");
         require(
@@ -1214,7 +1223,7 @@ public final class Phase4TransportRegression {
     var probe = new CountingStageHandler(Stage.WORLD_STATUS);
     var now = new AtomicLong();
     var conn = new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, probe, now::get);
-    var pipe = openFrozen(15, now, conn);
+    var pipe = openFrozen(60, now, conn);
     try {
       for (int i = 1; i <= 4; i++) {
         advance(pipe, now, 10);
@@ -1349,7 +1358,7 @@ public final class Phase4TransportRegression {
     var limiter = new InboundRateLimiter(Stage.WORLD_STATUS);
     long baseT = -500_000_000_000L;
     for (int i = 0; i < InboundRateLimiter.DEFAULT_MAX_PPS_WORLD_STATUS; i++) {
-      long ts = baseT + TimeUnit.MILLISECONDS.toNanos((i % 9) * 100L);
+      long ts = baseT + TimeUnit.MILLISECONDS.toNanos(i * 50L);
       require(limiter.tryConsumeFrame(ts), "same-second burst frame rejected prematurely at " + i);
     }
     require(
@@ -1365,10 +1374,16 @@ public final class Phase4TransportRegression {
         new ConnectionHandler(sessions, codec, opcodes, Stage.WORLD_STATUS, probe, now::get);
     var channel = new EmbeddedChannel(inbound);
     try {
-      ByteBuf burst = coalescedFrames(17, 8);
-      channel.writeInbound(burst);
+      ByteBuf burstA = coalescedFrames(8, 8);
+      ByteBuf burstB = coalescedFrames(8, 8);
+      ByteBuf overflow = coalescedFrames(1, 8);
+      channel.writeInbound(burstA);
+      channel.writeInbound(burstB);
+      channel.writeInbound(overflow);
       channel.runPendingTasks();
-      require(burst.refCnt() == 0, "negative-clock burst ByteBuf leaked");
+      require(
+          burstA.refCnt() == 0 && burstB.refCnt() == 0 && overflow.refCnt() == 0,
+          "negative-clock burst ByteBuf leaked");
       require(probe.packets.get() == 16, "expected 16 frames before burst reject, got " + probe.packets.get());
       require(!channel.isActive(), "negative-clock same-second burst did not close channel");
       require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "negative-clock burst leaked state");

@@ -30,41 +30,53 @@ public final class TcpEventLoopOwnershipRegression {
 
   public static void main(String[] args) throws Exception {
     if (args.length != 1) {
-      throw new IllegalArgumentException("Use boss, worker, bound-port or quota-and-idle");
+      throw new IllegalArgumentException("Use boss, worker, bound-port, quota-and-idle or all");
+    }
+    if (args[0].equals("all")) {
+      checkEphemeralPort();
+      runQuotaAndIdleSuite();
+      checkBorrowedOwnership(true);
+      checkBorrowedOwnership(false);
+      return;
     }
     if (args[0].equals("bound-port")) {
       checkEphemeralPort();
       return;
     }
     if (args[0].equals("quota-and-idle")) {
-      checkQuotaLimits();
-      checkPerIpDisabledAndGlobalLimit();
-      checkQuotaRejectWarnRateLimitLoopback();
-      checkReadIdleAndHeartbeatLoopback();
-      checkSlowDripLoopback();
-      checkUnauthenticatedControlFramesLoopback();
-      checkWorldStatusQuotaIsolationLoopback();
-      checkWorldStatusMaxLifetimeLoopback();
+      runQuotaAndIdleSuite();
       return;
     }
     boolean boss = args[0].equals("boss");
     if (!boss && !args[0].equals("worker")) {
       throw new IllegalArgumentException("Unknown ownership case");
     }
-    io.netty.channel.EventLoopGroup bossGroup = null;
-    io.netty.channel.EventLoopGroup workerGroup = null;
-    if (boss) {
-      bossGroup = TcpService.createSharedBoss();
-    } else {
-      workerGroup = TcpService.createSharedWorker();
-    }
+    checkBorrowedOwnership(boss);
+  }
+
+  private static void runQuotaAndIdleSuite() throws Exception {
+    checkQuotaLimits();
+    checkPerIpDisabledAndGlobalLimit();
+    checkQuotaRejectWarnRateLimitLoopback();
+    checkReadIdleAndHeartbeatLoopback();
+    checkSlowDripLoopback();
+    checkUnauthenticatedControlFramesLoopback();
+    checkWorldStatusQuotaIsolationLoopback();
+    checkWorldStatusMaxLifetimeLoopback();
+    checkWorldStatusNoPreAuthDeadlineLoopback();
+  }
+
+  private static void checkBorrowedOwnership(boolean boss) throws Exception {
+    io.netty.channel.EventLoopGroup bossGroup = boss ? TcpService.createSharedBoss() : null;
+    io.netty.channel.EventLoopGroup workerGroup = boss ? null : TcpService.createSharedWorker();
     var supplied = boss ? bossGroup : workerGroup;
+    String label = boss ? "boss" : "worker";
     try {
       try (var subject = new TcpService("127.0.0.1", 0, Stage.WORLD_STATUS, null, null, bossGroup, workerGroup)) {
         subject.start();
       }
       if (supplied.isShuttingDown()) {
-        throw new AssertionError("listener stopped borrowed " + args[0]);
+        throw new AssertionError("listener stopped borrowed " + label);
       }
       int result = supplied.next().submit(() -> 41 + 1).get(3, TimeUnit.SECONDS);
       if (result != 42) {
@@ -73,7 +85,7 @@ public final class TcpEventLoopOwnershipRegression {
     } finally {
       TcpService.shutdownGroup(supplied);
     }
-    System.out.println("BORROWED " + args[0] + " retained and released by its owner");
+    System.out.println("BORROWED " + label + " retained and released by its owner");
   }
 
   private static void checkEphemeralPort() throws Exception {
@@ -665,6 +677,62 @@ public final class TcpEventLoopOwnershipRegression {
       require(closedByServer, "WORLD_STATUS heartbeat socket was not closed on max lifetime");
       await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "WORLD_STATUS max-lifetime resources released");
       System.out.println("LOOPBACK world_status_max_lifetime_closed=true sessions=0 quota=0");
+    }
+  }
+
+  private static void checkWorldStatusNoPreAuthDeadlineLoopback() throws Exception {
+    String prevDeadline = System.getProperty(ReadIdleHandler.PROP_PRE_AUTH_DEADLINE_SEC);
+    System.setProperty(ReadIdleHandler.PROP_PRE_AUTH_DEADLINE_SEC, "3");
+    try {
+      require(
+          ReadIdleHandler.resolvePreAuthDeadlineMs(Stage.WORLD_STATUS) == 0L,
+          "WORLD_STATUS must disable pre-auth deadline");
+      require(
+          ReadIdleHandler.resolvePreAuthDeadlineMs(Stage.GATEWAY) == 3_000L
+              && ReadIdleHandler.resolvePreAuthDeadlineMs(Stage.GAME) == 3_000L,
+          "GATEWAY/GAME must retain configured pre-auth deadline");
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var handler = new CountingHandler(Stage.WORLD_STATUS);
+      var quota = new ConnectionQuota(10, 10);
+      long beforeTimeouts = ReadIdleHandler.preAuthTimeoutCount();
+      try (var service =
+          new TcpService(
+              "127.0.0.1", 0, Stage.WORLD_STATUS, handler, null, null, null, quota, 4_200L,
+              () -> new ConnectionHandler(
+                  sessions, codec, null, Stage.WORLD_STATUS, handler, System::nanoTime, 6_000L))) {
+        service.start();
+        long startMs = System.currentTimeMillis();
+        try (var sock = connect(service.port())) {
+          await(() -> sessions.size() == 1 && quota.activeGlobal() == 1, "WORLD_STATUS connected");
+          Thread.sleep(3_400L);
+          require(
+              sessions.size() == 1 && ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+              "WORLD_STATUS was prematurely closed by 3s pre-auth deadline");
+          sock.setSoTimeout(3_000);
+          require(sock.getInputStream().read() == -1, "WORLD_STATUS did not close on 4.2s read idle");
+        }
+        long elapsedMs = System.currentTimeMillis() - startMs;
+        require(elapsedMs >= 3_800L, "WORLD_STATUS closed too early at " + elapsedMs + "ms");
+        require(
+            ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+            "WORLD_STATUS incremented preAuthTimeoutCount");
+        await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "WORLD_STATUS released");
+        System.out.println(
+            "LOOPBACK world_status_no_pre_auth_deadline=true elapsedMs="
+                + elapsedMs
+                + " preAuthTimeoutDelta=0");
+      }
+    } finally {
+      restoreProperty(ReadIdleHandler.PROP_PRE_AUTH_DEADLINE_SEC, prevDeadline);
+    }
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
     }
   }
 

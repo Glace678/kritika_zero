@@ -289,7 +289,8 @@ public final class TcpService implements AutoCloseable {
     socket.pipeline().addLast("quotaRelease", new QuotaReleaseHandler(permit));
     long idleMs =
         readerIdleMillis > 0L ? readerIdleMillis : ReadIdleHandler.resolveIdleTimeoutMs(stage);
-    socket.pipeline().addLast("readIdle", new ReadIdleHandler(idleMs));
+    long preAuthDeadlineMs = ReadIdleHandler.resolvePreAuthDeadlineMs(stage);
+    socket.pipeline().addLast("readIdle", new ReadIdleHandler(idleMs, preAuthDeadlineMs));
     ConnectionHandler connectionHandler =
         handlerFactory != null ? handlerFactory.get() : new ConnectionHandler(ctx, stage, handler);
     socket.pipeline().addLast("connection", connectionHandler);
