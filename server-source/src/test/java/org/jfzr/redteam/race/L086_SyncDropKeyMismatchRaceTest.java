@@ -43,7 +43,6 @@ import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12PuzzleEventService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
-import org.jfzr.progression.social.EventRewardLedger;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.redteam.guards.L086_SyncAndKeyIsolationGuard;
@@ -357,7 +356,7 @@ public final class L086_SyncDropKeyMismatchRaceTest {
       boolean missingSchemaRejected = false;
       try (Connection conn = db.open()) {
         L086_SyncAndKeyIsolationGuard.requireGrantableLedgerInventory(
-            conn, actorId, EventRewardLedger.DEFAULT_REWARD_ITEM);
+            conn, actorId, "Event_Bind_EnhanceStone");
       } catch (BusinessRejectionException expected) {
         missingSchemaRejected = true;
       }
@@ -368,19 +367,19 @@ public final class L086_SyncDropKeyMismatchRaceTest {
       seedStockTables(db, actorId);
       try (Connection conn = db.open()) {
         L086_SyncAndKeyIsolationGuard.requireGrantableLedgerInventory(
-            conn, actorId, EventRewardLedger.DEFAULT_REWARD_ITEM);
+            conn, actorId, "Event_Bind_EnhanceStone");
       }
       check(true, "guard accepts grantable stock inventory schema");
 
       boolean ledgerOnlyRejected = false;
       try {
         L086_SyncAndKeyIsolationGuard.requireStrictGrantStatus(
-            EventRewardLedger.STATUS_LEDGER_ONLY, 0);
+            "LEDGER_ONLY", 0);
       } catch (BusinessRejectionException expected) {
         ledgerOnlyRejected = true;
       }
       check(ledgerOnlyRejected, "guard rejects STATUS_LEDGER_ONLY");
-      L086_SyncAndKeyIsolationGuard.requireStrictGrantStatus(EventRewardLedger.STATUS_GRANTED, 1);
+      L086_SyncAndKeyIsolationGuard.requireStrictGrantStatus("GRANTED", 1);
       check(true, "guard accepts STATUS_GRANTED with positive qty");
     } finally {
       deleteDbFiles(dbPath);

@@ -29,13 +29,12 @@ import org.jfzr.feature.P12AttendanceRouletteService;
 import org.jfzr.feature.P12PuzzleEventService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
-import org.jfzr.progression.social.EventRewardLedger;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
 /**
  * Zero-conflict guard capsule for L086 sync-drop, progress-key overwrite, puzzle config-key
- * mismatch, BattlePass 0xF95E push wiring, and legacy {@link EventRewardLedger} DDL/strictness.
+ * mismatch, BattlePass 0xF95E push wiring, and legacy {@code p12_event_reward_ledger} DDL/strictness.
  */
 public final class L086_SyncAndKeyIsolationGuard {
   public static final String CONTINUOUS_ATTEND_BASE_KEY = "continuous_attend";
@@ -211,9 +210,9 @@ public final class L086_SyncAndKeyIsolationGuard {
     }
   }
 
-  /** Rejects {@link EventRewardLedger#STATUS_LEDGER_ONLY} or non-positive reward quantities. */
+  /** Rejects {@code "LEDGER_ONLY"} or non-positive reward quantities. */
   public static void requireStrictGrantStatus(String grantStatus, int rewardQty) {
-    if (!EventRewardLedger.STATUS_GRANTED.equals(grantStatus) || rewardQty <= 0) {
+    if (!"GRANTED".equals(grantStatus) || rewardQty <= 0) {
       throw new BusinessRejectionException(
           "strict ledger guard rejected non-granted status: " + grantStatus);
     }
