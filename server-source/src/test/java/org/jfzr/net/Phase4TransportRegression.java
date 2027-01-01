@@ -397,9 +397,9 @@ public final class Phase4TransportRegression {
   private static void halfPacketIdleAndBufferShrink() throws Exception {
     var sessions = new SessionManager();
     var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
-    var probe = new CountingStageHandler(Stage.GATEWAY, "player1");
+    var probe = new CountingStageHandler(Stage.GAME, "player1");
     var now = new AtomicLong();
-    var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe);
+    var conn = new ConnectionHandler(sessions, codec, null, Stage.GAME, probe);
     var pipe = openFrozen(45, now, conn);
     try {
       byte[] stalledHeader = new byte[20_000];
@@ -557,7 +557,7 @@ public final class Phase4TransportRegression {
       var conn = new ConnectionHandler(sessions, codec, null, stage, probe, now::get);
       var pipe = openFrozen(45, now, conn);
       try {
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 4 && pipe.isActive(); i++) {
           advance(pipe, now, 10);
           ByteBuf buf = Unpooled.wrappedBuffer(hb);
           pipe.writeInbound(buf);
@@ -856,15 +856,19 @@ public final class Phase4TransportRegression {
         new ConnectionHandler(sessions, codec, opcodes, Stage.WORLD_STATUS, handler, now::get);
     var channel = new EmbeddedChannel(inbound);
     try {
-      ByteBuf firstBatch = coalescedFrames(16, 8);
-      channel.writeInbound(firstBatch);
-      require(firstBatch.refCnt() == 0, "first batch ByteBuf leaked");
+      for (int batch = 0; batch < 2; batch++) {
+        ByteBuf firstBatch = coalescedFrames(8, 8);
+        channel.writeInbound(firstBatch);
+        require(firstBatch.refCnt() == 0, "first batch ByteBuf leaked");
+      }
       require(dispatches.get() == 16 && channel.isActive(), "16 fps within WORLD_STATUS limit failed");
 
       now.addAndGet(TimeUnit.SECONDS.toNanos(1));
-      ByteBuf secondBatch = coalescedFrames(16, 8);
-      channel.writeInbound(secondBatch);
-      require(secondBatch.refCnt() == 0, "second batch ByteBuf leaked");
+      for (int batch = 0; batch < 2; batch++) {
+        ByteBuf secondBatch = coalescedFrames(8, 8);
+        channel.writeInbound(secondBatch);
+        require(secondBatch.refCnt() == 0, "second batch ByteBuf leaked");
+      }
       require(dispatches.get() == 32 && channel.isActive(), "window reset after 1s failed");
 
       now.addAndGet(TimeUnit.MILLISECONDS.toNanos(500));
@@ -908,7 +912,9 @@ public final class Phase4TransportRegression {
       channel.writeInbound(burst);
       channel.runPendingTasks();
       require(burst.refCnt() == 0, "burst ByteBuf leaked");
-      require(dispatches.get() == 64, "expected 64 frames before per-read cap, got " + dispatches.get());
+      require(
+          dispatches.get() == InboundRateLimiter.DEFAULT_MAX_FRAMES_PER_READ_UNAUTH,
+          "expected 8 frames before unauth per-read cap, got " + dispatches.get());
       require(!channel.isActive(), "per-read frame cap did not close channel");
       require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "per-read cap leaked state");
       System.out.printf(
@@ -1034,7 +1040,7 @@ public final class Phase4TransportRegression {
     var opcodes = OpcodeRegistry.load();
     require(!opcodes.contains(0xFFFF), "0xFFFF 不应注册在 OpcodeRegistry 中");
     byte[] unknownContainerBody =
-        new byte[] {(byte) 0xE0, (byte) 0x55, (byte) 0xFF, (byte) 0xFF, 0x00, 0x00};
+        FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0xFFFF, new byte[0]);
     byte[] frameBytes = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, 0x6101, unknownContainerBody);
 
     Logger connLogger = (Logger) LoggerFactory.getLogger(ConnectionHandler.class);
@@ -1187,7 +1193,7 @@ public final class Phase4TransportRegression {
       var probe = new CountingStageHandler(Stage.WORLD_STATUS);
       var now = new AtomicLong();
       var conn = new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, probe, now::get);
-      var pipe = openFrozen(15, now, conn);
+      var pipe = openFrozen(60, now, conn);
       try {
         advance(pipe, now, 10);
         ByteBuf buf = Unpooled.wrappedBuffer(hb);
@@ -1214,7 +1220,7 @@ public final class Phase4TransportRegression {
     var probe = new CountingStageHandler(Stage.WORLD_STATUS);
     var now = new AtomicLong();
     var conn = new ConnectionHandler(sessions, codec, null, Stage.WORLD_STATUS, probe, now::get);
-    var pipe = openFrozen(15, now, conn);
+    var pipe = openFrozen(60, now, conn);
     try {
       for (int i = 1; i <= 4; i++) {
         advance(pipe, now, 10);
@@ -1349,7 +1355,7 @@ public final class Phase4TransportRegression {
     var limiter = new InboundRateLimiter(Stage.WORLD_STATUS);
     long baseT = -500_000_000_000L;
     for (int i = 0; i < InboundRateLimiter.DEFAULT_MAX_PPS_WORLD_STATUS; i++) {
-      long ts = baseT + TimeUnit.MILLISECONDS.toNanos((i % 9) * 100L);
+      long ts = baseT + TimeUnit.MILLISECONDS.toNanos(i * 50L);
       require(limiter.tryConsumeFrame(ts), "same-second burst frame rejected prematurely at " + i);
     }
     require(
@@ -1365,10 +1371,15 @@ public final class Phase4TransportRegression {
         new ConnectionHandler(sessions, codec, opcodes, Stage.WORLD_STATUS, probe, now::get);
     var channel = new EmbeddedChannel(inbound);
     try {
-      ByteBuf burst = coalescedFrames(17, 8);
-      channel.writeInbound(burst);
+      for (int batch = 0; batch < 2; batch++) {
+        ByteBuf part = coalescedFrames(8, 8);
+        channel.writeInbound(part);
+        require(part.refCnt() == 0, "negative-clock burst part ByteBuf leaked");
+      }
+      ByteBuf overflow = coalescedFrames(1, 8);
+      channel.writeInbound(overflow);
       channel.runPendingTasks();
-      require(burst.refCnt() == 0, "negative-clock burst ByteBuf leaked");
+      require(overflow.refCnt() == 0, "negative-clock burst ByteBuf leaked");
       require(probe.packets.get() == 16, "expected 16 frames before burst reject, got " + probe.packets.get());
       require(!channel.isActive(), "negative-clock same-second burst did not close channel");
       require(sessions.size() == 0 && inbound.bufferedBytes() == 0, "negative-clock burst leaked state");
@@ -1376,6 +1387,186 @@ public final class Phase4TransportRegression {
       channel.finishAndReleaseAll();
     }
     System.out.println("negative_clock_burst_rejected=true");
+  }
+
+  private static void preAuthGameRateLimitAndAuthUpgrade() {
+    // 1) InboundRateLimiter(Stage.GAME, false) 预认证档与 markAuthenticated() 升档保留滑窗计数。
+    var limiter = new InboundRateLimiter(Stage.GAME, false);
+    long t0 = TimeUnit.SECONDS.toNanos(200);
+    require(
+        limiter.maxBytesPerSec() == InboundRateLimiter.DEFAULT_MAX_BPS_UNAUTH
+            && limiter.maxFramesPerSec() == InboundRateLimiter.DEFAULT_MAX_PPS_GATEWAY
+            && limiter.maxBurstFramesPer100Ms() == InboundRateLimiter.DEFAULT_MAX_BURST_GATEWAY
+            && limiter.maxFramesPerRead() == InboundRateLimiter.DEFAULT_MAX_FRAMES_PER_READ_UNAUTH,
+        "pre-auth GAME limiter thresholds mismatch");
+    for (int i = 0; i < 10; i++) {
+      require(limiter.tryConsumeFrame(t0), "pre-auth GAME frame rejected prematurely at " + i);
+    }
+    require(limiter.tryConsumeBytes(t0, 2048), "pre-auth GAME bytes rejected prematurely");
+    limiter.markAuthenticated();
+    require(
+        limiter.maxBytesPerSec() == InboundRateLimiter.DEFAULT_MAX_BPS
+            && limiter.maxFramesPerSec() == InboundRateLimiter.DEFAULT_MAX_PPS_GAME
+            && limiter.maxBurstFramesPer100Ms() == InboundRateLimiter.DEFAULT_MAX_BURST_GAME
+            && limiter.maxFramesPerRead() == InboundRateLimiter.DEFAULT_MAX_FRAMES_PER_READ_GAME,
+        "authenticated GAME limiter thresholds mismatch after markAuthenticated");
+    require(
+        limiter.windowFrames() == 10
+            && limiter.subWindowFrames() == 10
+            && limiter.windowBytes() == 2048,
+        "markAuthenticated must preserve in-window consumption counters");
+    limiter.reset(false);
+    require(
+        limiter.maxBytesPerSec() == InboundRateLimiter.DEFAULT_MAX_BPS_UNAUTH
+            && limiter.windowFrames() == 0
+            && limiter.windowBytes() == 0,
+        "reset(false) did not restore pre-auth thresholds and clear window");
+
+    var sessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    var opcodes = OpcodeRegistry.load();
+    var now = new AtomicLong(TimeUnit.SECONDS.toNanos(300));
+
+    // 2) 未认证 Stage.GAME 超过 16 KiB/s 立即断开并清理会话与缓冲。
+    var bpsProbe = new CountingStageHandler(Stage.GAME);
+    var bpsConn = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, bpsProbe, now::get);
+    var bpsPipe = new EmbeddedChannel(bpsConn);
+    try {
+      ByteBuf over16KiB = Unpooled.buffer(17 * 1024).writeZero(17 * 1024);
+      bpsPipe.writeInbound(over16KiB);
+      bpsPipe.runPendingTasks();
+      require(over16KiB.refCnt() == 0, "unauth GAME >16KiB ByteBuf leaked");
+      require(!bpsPipe.isActive(), "unauth GAME >16KiB/s did not close channel");
+      require(
+          sessions.size() == 0 && bpsConn.bufferedBytes() == 0 && bpsConn.accCapacity() == 0,
+          "unauth GAME >16KiB/s leaked session or buffer");
+    } finally {
+      bpsPipe.finishAndReleaseAll();
+    }
+
+    // 3) 未认证 Stage.GAME 超过 16 burst/100ms 立即断开并清理会话与缓冲。
+    var burstProbe = new CountingStageHandler(Stage.GAME);
+    var burstConn = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, burstProbe, now::get);
+    var burstPipe = new EmbeddedChannel(burstConn);
+    try {
+      for (int batch = 0; batch < 2; batch++) {
+        ByteBuf eight = coalescedFrames(8, 8);
+        burstPipe.writeInbound(eight);
+        require(eight.refCnt() == 0, "unauth GAME burst batch ByteBuf leaked");
+      }
+      require(
+          burstProbe.packets.get() == 16 && burstPipe.isActive(),
+          "unauth GAME should accept 16 frames within 100ms burst");
+      ByteBuf seventeenth = coalescedFrames(1, 8);
+      burstPipe.writeInbound(seventeenth);
+      burstPipe.runPendingTasks();
+      require(seventeenth.refCnt() == 0, "unauth GAME 17th frame ByteBuf leaked");
+      require(!burstPipe.isActive(), "unauth GAME 17th frame in 100ms did not close channel");
+      require(
+          burstProbe.packets.get() == 16
+              && sessions.size() == 0
+              && burstConn.bufferedBytes() == 0
+              && burstConn.accCapacity() == 0,
+          "unauth GAME burst disconnect leaked state");
+    } finally {
+      burstPipe.finishAndReleaseAll();
+    }
+
+    // 4) 同一 Stage.GAME 连接认证（设置 session.account）后升档至 256 KiB/s / 200 pps / 40 burst/100ms 正常放行。
+    var upgradeDispatches = new AtomicInteger();
+    StageHandler upgradeHandler =
+        new StageHandler() {
+          @Override
+          public Stage stage() {
+            return Stage.GAME;
+          }
+
+          @Override
+          public void onConnect(Session session) {}
+
+          @Override
+          public void onPacket(Session session, Packet packet) {
+            upgradeDispatches.incrementAndGet();
+            if (packet.opcode() == 0x6101) {
+              session.account("game_upgrade_player");
+            }
+          }
+        };
+    var upConn = new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, upgradeHandler, now::get);
+    var upPipe = new EmbeddedChannel(upConn);
+    try {
+      byte[] login = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6101, new byte[16]);
+      upPipe.writeInbound(Unpooled.wrappedBuffer(login));
+      require(upPipe.isActive() && upgradeDispatches.get() == 1, "GAME login frame failed");
+
+      // 认证后同一连接发送 40 KiB 单帧（> 16 KiB/s 未认证上限）与 30 帧突发（> 16 burst/100ms 未认证上限）均放行。
+      byte[] largePostAuth = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6102, new byte[40 * 1024]);
+      upPipe.writeInbound(Unpooled.wrappedBuffer(largePostAuth));
+      require(upPipe.isActive() && upgradeDispatches.get() == 2, "authenticated GAME rejected 40KiB frame");
+
+      for (int batch = 0; batch < 2; batch++) {
+        ByteBuf fifteen = coalescedFrames(15, 8);
+        upPipe.writeInbound(fifteen);
+        require(fifteen.refCnt() == 0, "post-auth burst ByteBuf leaked");
+      }
+      require(
+          upPipe.isActive() && upgradeDispatches.get() == 32 && sessions.size() == 1,
+          "authenticated GAME should allow 32 frames within 100ms burst, got " + upgradeDispatches.get());
+    } finally {
+      upPipe.finishAndReleaseAll();
+    }
+    require(sessions.size() == 0, "upgrade test leaked session on finish");
+    System.out.println("preauth_game_ratelimit_and_auth_upgrade=true");
+  }
+
+  private static void preAuthHeartbeatImmediatelyClosesGameAndGatewayOnly() {
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    byte[] normal = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x6101, new byte[8]);
+
+    for (Stage stage : new Stage[] {Stage.GAME, Stage.GATEWAY}) {
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var probe = new CountingStageHandler(stage);
+      var now = new AtomicLong();
+      var conn = new ConnectionHandler(sessions, codec, null, stage, probe, now::get);
+      var pipe = openFrozen(45, now, conn);
+      try {
+        ByteBuf sticky = Unpooled.buffer(hb.length + normal.length);
+        sticky.writeBytes(hb).writeBytes(normal);
+        pipe.writeInbound(sticky);
+        pipe.runPendingTasks();
+        require(sticky.refCnt() == 0, stage + " pre-auth heartbeat ByteBuf leaked");
+        require(!pipe.isActive(), stage + " did not immediately close on first pre-auth OP_HEARTBEAT");
+        require(
+            probe.packets.get() == 0
+                && sessions.size() == 0
+                && conn.bufferedBytes() == 0
+                && conn.accCapacity() == 0,
+            stage + " pre-auth heartbeat close leaked state or dispatched trailing frame");
+      } finally {
+        pipe.finishAndReleaseAll();
+      }
+    }
+
+    // WORLD_STATUS 仍仅忽略心跳，不立即断连，按 15s 读空闲断开。
+    var wsSessions = new SessionManager();
+    var wsCodec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var wsProbe = new CountingStageHandler(Stage.WORLD_STATUS);
+    var wsNow = new AtomicLong();
+    var wsConn = new ConnectionHandler(wsSessions, wsCodec, null, Stage.WORLD_STATUS, wsProbe, wsNow::get);
+    var wsPipe = openFrozen(15, wsNow, wsConn);
+    try {
+      ByteBuf wsHb = Unpooled.wrappedBuffer(hb);
+      wsPipe.writeInbound(wsHb);
+      require(wsHb.refCnt() == 0, "WORLD_STATUS heartbeat ByteBuf leaked");
+      require(wsPipe.isActive() && wsSessions.size() == 1, "WORLD_STATUS should not immediately close on heartbeat");
+      advance(wsPipe, wsNow, 15);
+      wsPipe.runPendingTasks();
+      require(!wsPipe.isActive() && wsSessions.size() == 0, "WORLD_STATUS did not close on read idle");
+    } finally {
+      wsPipe.finishAndReleaseAll();
+    }
+    System.out.println("preauth_heartbeat_immediate_close=true world_status_preserved=true");
   }
 
   public static void main(String[] args) throws Exception {
@@ -1409,5 +1600,7 @@ public final class Phase4TransportRegression {
     unknownContainerOpcodeWarnsOncePerSession();
     worldStatusQuotaIsolationAndNonPositiveFallback();
     worldStatusMaxLifetimeDisconnectsDespiteHeartbeatsAndFrames();
+    preAuthGameRateLimitAndAuthUpgrade();
+    preAuthHeartbeatImmediatelyClosesGameAndGatewayOnly();
   }
 }

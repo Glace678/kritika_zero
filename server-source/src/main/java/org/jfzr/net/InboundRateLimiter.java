@@ -41,10 +41,12 @@ public final class InboundRateLimiter {
   private static final int WINDOW_BUCKETS = 10;
   private static final long BUCKET_NANOS = TimeUnit.SECONDS.toNanos(1) / WINDOW_BUCKETS;
 
-  private final int maxFramesPerSec;
-  private final int maxBurstFramesPer100Ms;
-  private final int maxBytesPerSec;
-  private final int maxFramesPerRead;
+  private final Stage stage;
+  private boolean authenticated;
+  private int maxFramesPerSec;
+  private int maxBurstFramesPer100Ms;
+  private int maxBytesPerSec;
+  private int maxFramesPerRead;
   private final int maxAccBytes;
 
   private final int[] frameBuckets = new int[WINDOW_BUCKETS];
@@ -56,12 +58,20 @@ public final class InboundRateLimiter {
   private int windowBytes;
 
   public InboundRateLimiter(Stage stage) {
-    Stage effectiveStage = stage == null ? Stage.WORLD_STATUS : stage;
-    this.maxFramesPerSec = resolveMaxPps(effectiveStage);
-    this.maxBurstFramesPer100Ms = Math.min(resolveMaxBurst(effectiveStage), this.maxFramesPerSec);
-    this.maxBytesPerSec = resolveMaxBps(effectiveStage);
-    this.maxFramesPerRead = resolveMaxFramesPerRead(effectiveStage);
+    this(stage, stage == Stage.GAME);
+  }
+
+  public InboundRateLimiter(Stage stage, boolean authenticated) {
+    this.stage = stage == null ? Stage.WORLD_STATUS : stage;
     this.maxAccBytes = readPositiveInt(PROP_MAX_ACC_BYTES, DEFAULT_MAX_ACC_BYTES);
+    this.applyLimits(authenticated);
+  }
+
+  public void markAuthenticated() {
+    if (this.authenticated || this.stage != Stage.GAME) {
+      return;
+    }
+    this.applyLimits(true);
   }
 
   public void reset() {
@@ -72,6 +82,20 @@ public final class InboundRateLimiter {
     this.windowInitialized = false;
     this.windowFrames = 0;
     this.windowBytes = 0;
+  }
+
+  public void reset(boolean authenticated) {
+    this.reset();
+    this.applyLimits(authenticated);
+  }
+
+  private void applyLimits(boolean authState) {
+    this.authenticated = this.stage == Stage.GAME && authState;
+    this.maxFramesPerSec = resolveMaxPps(this.stage, this.authenticated);
+    this.maxBurstFramesPer100Ms =
+        Math.min(resolveMaxBurst(this.stage, this.authenticated), this.maxFramesPerSec);
+    this.maxBytesPerSec = resolveMaxBps(this.stage, this.authenticated);
+    this.maxFramesPerRead = resolveMaxFramesPerRead(this.stage, this.authenticated);
   }
 
   public boolean tryConsumeBytes(int bytes) {
@@ -178,32 +202,40 @@ public final class InboundRateLimiter {
     this.windowStartNanos += steps * BUCKET_NANOS;
   }
 
-  private static int resolveMaxPps(Stage stage) {
+  private static int resolveMaxPps(Stage stage, boolean authenticated) {
     return switch (stage) {
       case WORLD_STATUS -> readPositiveInt(PROP_MAX_PPS_WORLD_STATUS, DEFAULT_MAX_PPS_WORLD_STATUS);
       case GATEWAY -> readPositiveInt(PROP_MAX_PPS_GATEWAY, DEFAULT_MAX_PPS_GATEWAY);
-      case GAME -> readPositiveInt(PROP_MAX_PPS_GAME, DEFAULT_MAX_PPS_GAME);
+      case GAME ->
+          authenticated
+              ? readPositiveInt(PROP_MAX_PPS_GAME, DEFAULT_MAX_PPS_GAME)
+              : readPositiveInt(PROP_MAX_PPS_GATEWAY, DEFAULT_MAX_PPS_GATEWAY);
     };
   }
 
-  private static int resolveMaxBurst(Stage stage) {
+  private static int resolveMaxBurst(Stage stage, boolean authenticated) {
     return switch (stage) {
       case WORLD_STATUS -> readPositiveInt(PROP_MAX_BURST_WORLD_STATUS, DEFAULT_MAX_BURST_WORLD_STATUS);
       case GATEWAY -> readPositiveInt(PROP_MAX_BURST_GATEWAY, DEFAULT_MAX_BURST_GATEWAY);
-      case GAME -> readPositiveInt(PROP_MAX_BURST_GAME, DEFAULT_MAX_BURST_GAME);
+      case GAME ->
+          authenticated
+              ? readPositiveInt(PROP_MAX_BURST_GAME, DEFAULT_MAX_BURST_GAME)
+              : readPositiveInt(PROP_MAX_BURST_GATEWAY, DEFAULT_MAX_BURST_GATEWAY);
     };
   }
 
-  private static int resolveMaxBps(Stage stage) {
-    if (stage == Stage.GAME) {
+  private static int resolveMaxBps(Stage stage, boolean authenticated) {
+    if (stage == Stage.GAME && authenticated) {
       return readPositiveInt(PROP_MAX_BPS, DEFAULT_MAX_BPS);
     }
     return readPositiveInt(PROP_MAX_BPS_UNAUTH, DEFAULT_MAX_BPS_UNAUTH);
   }
 
-  private static int resolveMaxFramesPerRead(Stage stage) {
+  private static int resolveMaxFramesPerRead(Stage stage, boolean authenticated) {
     int fallback =
-        stage == Stage.GAME ? DEFAULT_MAX_FRAMES_PER_READ_GAME : DEFAULT_MAX_FRAMES_PER_READ_UNAUTH;
+        (stage == Stage.GAME && authenticated)
+            ? DEFAULT_MAX_FRAMES_PER_READ_GAME
+            : DEFAULT_MAX_FRAMES_PER_READ_UNAUTH;
     return readPositiveInt(PROP_MAX_FRAMES_PER_READ, fallback);
   }
 

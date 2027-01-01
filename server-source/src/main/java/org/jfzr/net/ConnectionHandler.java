@@ -129,7 +129,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.stage = inputStage;
     this.handler = stageHandler;
     this.nanoClock = clock;
-    this.rateLimiter = new InboundRateLimiter(inputStage);
+    this.rateLimiter = new InboundRateLimiter(inputStage, false);
     this.maxLifetimeMillis = resolveMaxLifetimeMillis(inputStage, worldStatusMaxLifetimeMillis);
   }
 
@@ -171,7 +171,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.idleWarned = false;
     this.additionalHeaderWarned = false;
     this.unknownContainerOpcodeWarned = false;
-    this.rateLimiter.reset();
+    this.rateLimiter.reset(false);
     this.session = new Session(this.sessions.nextId(), channelContext.channel(), this.stage);
     this.sessions.add(this.session);
     this.defaultAccCapacity =
@@ -458,6 +458,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   private void syncAuthenticationState() {
     if (!this.authenticated && !this.isPreAuthStage()) {
       this.authenticated = true;
+      this.rateLimiter.markAuthenticated();
       ReadIdleHandler.markAuthenticated(this.session.channel());
     }
   }
@@ -469,6 +470,13 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   private boolean handleHeartbeat(int frameLength) {
     if (this.isPreAuthStage()) {
+      if (this.stage != Stage.WORLD_STATUS) {
+        log.warn(
+            "[{}] 未认证会话收到心跳帧（0x73DE/op=0x0237，{}B）—— 断开连接",
+            this.session,
+            frameLength);
+        this.c_close("未认证心跳帧");
+      }
       return false;
     }
     if (WireDiagnostics.frames()) {
