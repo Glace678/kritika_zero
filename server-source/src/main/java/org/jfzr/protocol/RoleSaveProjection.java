@@ -21,10 +21,13 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.InventoryCapacityDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.expansion.l025.L025ParallelMazeStore;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.GuildSync;
 import org.jfzr.game.StageCombatPowerCalculator;
+import org.jfzr.progression.social.AbilityLedger;
 
 final class RoleSaveProjection {
   private final GameContext ctx;
@@ -216,7 +219,18 @@ final class RoleSaveProjection {
                 .calculate(classCodeOf, inputCharacter.level(), lookup);
     lookup2.put("VillageDps", identifier);
     lookup2.put("MaxVillageDps", identifier);
+    applyAbilityAndMazeDynamicOverrides(connection, (int) inputCharacter.id(), lookup2);
     return lookup2;
+  }
+
+  private static void applyAbilityAndMazeDynamicOverrides(
+      Connection connection, int characterId, Map<String, Object> dynamic) throws SQLException {
+    dynamic.put("EquipAbilities", AbilityLedger.loadEquippedDynamicEntries(connection, characterId));
+    if (characterId > 0
+        && (TradeModels.tableExists(connection, "l025_parallel_maze_progress")
+            || TradeModels.tableExists(connection, "l025_nightmare_progress"))) {
+      dynamic.putAll(L025ParallelMazeStore.buildRoleDynamicOverrides(connection, characterId));
+    }
   }
 
   private static Map<String, Object> staticValues(
