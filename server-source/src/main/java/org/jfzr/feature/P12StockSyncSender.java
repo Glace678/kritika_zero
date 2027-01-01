@@ -6,18 +6,25 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.combat.SkillBlessings;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.TownTravelSync;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
+import org.jfzr.protocol.ClassPromotionSync;
 import org.jfzr.protocol.EquipmentSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
+import org.jfzr.protocol.QuickSlotBuilder;
 import org.jfzr.session.Session;
 
 final class P12StockSyncSender {
@@ -30,6 +37,7 @@ final class P12StockSyncSender {
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
     private P12StockSaveBridge.VillageTravelSync villageTravel;
+    private P12StockSaveBridge.SkillTabSync skillTabSync;
     private long equipStatusRefreshTargetId;
 
     void collect(Map<String, Object> overrides) {
@@ -65,6 +73,10 @@ final class P12StockSyncSender {
           instanceof P12StockSaveBridge.VillageTravelSync travel) {
         villageTravel = travel;
       }
+      if (overrides.get(P12StockSaveBridge.SKILL_TAB_SYNC_KEY)
+          instanceof P12StockSaveBridge.SkillTabSync tabSync) {
+        skillTabSync = tabSync;
+      }
       collectEquipStatusRefresh(overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY));
     }
 
@@ -88,11 +100,83 @@ final class P12StockSyncSender {
           && clientSession.characterId() > 0) {
         refreshEquippedStatus(context, clientSession, equipStatusRefreshTargetId);
       }
+      if (skillTabSync != null && context != null && clientSession != null
+          && clientSession.characterId() > 0) {
+        publishSkillTabSync(context, clientSession, skillTabSync);
+      }
       if (villageTravel != null && context != null && clientSession != null) {
         TownTravelSync.completeVillageTravel(
             context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
       }
     }
+  }
+
+  private record ActiveSkillRow(String skillId, int level, Integer slotOrder) {}
+
+  private static void publishSkillTabSync(
+      GameContext context, Session clientSession, P12StockSaveBridge.SkillTabSync sync) {
+    int characterId = clientSession.characterId();
+    SkillBlessings.clearForCharacter(characterId);
+    List<ActiveSkillRow> activeSkills = loadActiveSkills(context, characterId);
+    int playerSerial = clientSession.playerSerial();
+    for (String removed : sync.removedSkills()) {
+      byte[] payload =
+          ClassPromotionSync.skillLevel(
+              context.database(), characterId, removed, 0, playerSerial, sync.newTab());
+      context.sendPacket(clientSession, new Packet(6821, payload));
+    }
+    for (ActiveSkillRow row : activeSkills) {
+      byte[] payload =
+          ClassPromotionSync.skillLevel(
+              context.database(), characterId, row.skillId(), row.level(), playerSerial, sync.newTab());
+      context.sendPacket(clientSession, new Packet(6821, payload));
+    }
+    for (int clearedSlot : sync.clearedQuickSlots()) {
+      byte[] payload = QuickSlotBuilder.build(clearedSlot, QuickSlotBuilder.TYPE_SKILL, null);
+      if (payload != null) {
+        context.sendPacket(clientSession, new Packet(6267, payload));
+      }
+    }
+    for (ActiveSkillRow row : activeSkills) {
+      if (row.slotOrder() != null && row.slotOrder() >= 1) {
+        byte[] payload =
+            QuickSlotBuilder.build(row.slotOrder(), QuickSlotBuilder.TYPE_SKILL, row.skillId());
+        if (payload != null) {
+          context.sendPacket(clientSession, new Packet(6267, payload));
+        }
+      }
+    }
+    CharacterDao.Character role = context.characters().findById((long) characterId);
+    if (role != null) {
+      context.sendRaw(
+          clientSession,
+          new Packet(
+              9317,
+              ProgressionSync.playerInfo(
+                  role.name(), ProgressionSync.SP, (long) sync.newSp(), (long) sync.oldSp(), 0)));
+    }
+    clientSession.actorStatusPublishedRevision(null);
+  }
+
+  private static List<ActiveSkillRow> loadActiveSkills(GameContext context, int characterId) {
+    List<ActiveSkillRow> rows = new ArrayList<>();
+    String sql =
+        "SELECT skill_id, level, slot_order FROM character_skill WHERE character_id = ? "
+            + "ORDER BY skill_id";
+    try (Connection conn = context.database().open();
+        PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      try (ResultSet rs = stmt.executeQuery()) {
+        while (rs.next()) {
+          Object rawSlot = rs.getObject(3);
+          Integer slotOrder = rawSlot == null ? null : rs.getInt(3);
+          rows.add(new ActiveSkillRow(rs.getString(1), rs.getInt(2), slotOrder));
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Load active skills for tab sync failed", failure);
+    }
+    return rows;
   }
 
   private static void refreshEquippedStatus(

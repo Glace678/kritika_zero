@@ -149,14 +149,21 @@ final class WaveCharacterState {
     return storage.runWrite(
         true,
         connection -> {
+          int updated;
           try (PreparedStatement statement = connection.prepareStatement(upsertSql)) {
             statement.setInt(1, characterId);
             statement.setString(2, productKey);
             statement.setInt(3, quantityDelta);
             statement.setLong(4, Math.max(0L, expiresAt));
             statement.setLong(5, nowMillis);
-            return updatedCount(statement);
+            updated = updatedCount(statement);
           }
+          if (org.jfzr.feature.P12ProgressionMiscService.isExtendSkillTabProductKey(productKey)
+              && (expiresAt <= 0L || expiresAt > nowMillis)) {
+            org.jfzr.feature.P12ProgressionMiscService.grantExtendSkillTab(
+                connection, characterId, nowMillis);
+          }
+          return updated;
         });
   }
 

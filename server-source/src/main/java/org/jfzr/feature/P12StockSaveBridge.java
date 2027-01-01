@@ -42,6 +42,7 @@ public final class P12StockSaveBridge {
   public static final String WEAR_SYNC_KEY = "__wear_sync";
   public static final String TELEPORT_VILLAGE_SYNC_KEY = "_p12TeleportVillageSync";
   public static final String STOCK_EQUIP_STATUS_REFRESH_KEY = "_p12StockEquipStatusRefresh";
+  public static final String SKILL_TAB_SYNC_KEY = "_p12SkillTabSync";
 
   static final long PET_ADOPT_GOLD_COST = 500L;
   static final long JEWEL_UPGRADE_GOLD_COST = 250L;
@@ -57,6 +58,14 @@ public final class P12StockSaveBridge {
   public record InventorySlotSync(int tab, int slot, int acquiredDelta) {}
 
   public record VillageTravelSync(String targetVillage, String startingSector) {}
+
+  public record SkillTabSync(
+      int oldTab,
+      int newTab,
+      int oldSp,
+      int newSp,
+      List<String> removedSkills,
+      List<Integer> clearedQuickSlots) {}
 
   public record StockActionResult(
       Outcome outcome, long primaryId, long secondaryValue, List<InventorySlotSync> syncedSlots) {
