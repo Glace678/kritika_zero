@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP037",
+  "checkpoint": "CP038",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-01T08:13:14.101503+00:00",
+  "utc": "2027-01-01T08:38:32.977300+00:00",
   "parents": {
-    "kritika_zero": "b2ae1674cc37a7514083402cd8ad26f30b5e21b8",
-    "kritika123": "1a3becfe37e8447e224dc55f118bee86d0460c0e"
+    "kritika_zero": "38302be0e641ab747cffb61ae64822245ff9191a",
+    "kritika123": "83ada832af7961d7761a5bd2a7ec56f8bd6d3329"
   },
   "previous_index": {
-    "server_commit": "b2ae1674cc37a7514083402cd8ad26f30b5e21b8",
+    "server_commit": "38302be0e641ab747cffb61ae64822245ff9191a",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "8bb0f87dac691dbb7ed1e89bf9d1875031f7ea449289a5d3821579ea6e88c368"
+    "sha256": "f1154dba7d76b9046361dbff000c1db110667306ee2b9bcb5dba9675025a3f0e"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,16 +19,146 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Owned Java ranking and C++ caption identities. No original game launch; partial historical coverage and missed performance gates remain explicit.",
+  "scope": "Owned code and real native/TCP checks only. No original JFZR, no complete M01–M24 or stage seven claim.",
   "current": {
+    "M10_candidate": {
+      "scope": "Normal full builds; true warm restart without restoring the DB between calls. One ordinary connection shared by three independent NPC catalog transactions vs three opens. Six closed first-party TCP checks plus one warmup on each side. No auth bypass, no hot-cache substitution. Normal first boot and 10-session RSS are separate criteria.",
+      "original_selection": "No output loss; separate JDBC transactions, no live connections after bootstrap. Only deploy if the same-host three-pair normal restart experiment improves median cmd→3 TCP ports by >=5%, wins >=2/3 pairs and short RSS within 5%, with three-store closed SQL receipts identical and per-stage rollback verified. Never use as a steady 10-user or complete M10 claim.",
+      "initial_db_sha": "7cac88c12d5c6b23dd0bf3f1861b230e540a295106f4091406fc08632eeb72b6",
+      "config_sha": "5248b52b2d5b123f667a58a4b632ff3668e0dd41a22085676988147ef3fafca0",
+      "three_paired_medians": {
+        "stock": {
+          "cmd_to_three_s": 3.148053600001731,
+          "jvm_to_three_s": 2.8867990970611572,
+          "short_idle_rss_B": 848015360,
+          "short_idle_private_B": 182386688
+        },
+        "candidate": {
+          "cmd_to_three_s": 3.2578785000077914,
+          "jvm_to_three_s": 2.976797103881836,
+          "short_idle_rss_B": 848424960,
+          "short_idle_private_B": 183996416
+        }
+      },
+      "candidate_wins": 1,
+      "deployed": false,
+      "M10_status": "not met",
+      "not_M12": "9 samples at 0.25s after startup, not the 5-minute 10-session steady memory gate",
+      "physical": {
+        "startup_and_shutdown_count": 8,
+        "same_12_closed_npc_stores": 12,
+        "different_jar_members": [
+          "org/jfzr/data/GameplayMigration$HotIndex.class",
+          "org/jfzr/data/GameplayMigration$ReturnSegment.class",
+          "org/jfzr/data/GameplayMigration.class",
+          "org/jfzr/data/MonsterLootCatalogMigration$NpcDefinition.class",
+          "org/jfzr/data/MonsterLootCatalogMigration.class",
+          "org/jfzr/data/MonsterLootMigration$RuleKey.class",
+          "org/jfzr/data/MonsterLootMigration.class",
+          "org/jfzr/data/NpcVitalMigration$HpKey.class",
+          "org/jfzr/data/NpcVitalMigration.class"
+        ],
+        "extra_jar_members": [
+          "org/jfzr/data/NpcCatalogMigrations$Import.class",
+          "org/jfzr/data/NpcCatalogMigrations.class"
+        ],
+        "unchanged_nested_javap_code_and_descriptors": {
+          "org.jfzr.data.GameplayMigration$HotIndex": "13e0af23bea68824cab23eb81f246be2a13df1ec4e6326b3e416b7f47eb6a20d",
+          "org.jfzr.data.GameplayMigration$ReturnSegment": "c91e7511e838a4d915bbecd361a659f8469f6692401f044a9149b16fb6b044e4",
+          "org.jfzr.data.MonsterLootCatalogMigration$NpcDefinition": "206fca92b901d963bedcccf1fb79b85888bf382a9e52b59db0023df78b0a2eca",
+          "org.jfzr.data.MonsterLootMigration$RuleKey": "e16197cc3364bf2966862836f6fa1b7b180c6bc75037eb583d2f4a1d0767b1ec",
+          "org.jfzr.data.NpcVitalMigration$HpKey": "7935496d2f0ffa0c3b078926dc8234b4bb020b938a7bb9018f3cf94ce2223958"
+        }
+      }
+    },
+    "M03_M09_owned_GM": {
+      "old_manifest": "Only command preview appeared in the prior GM shipping manifest. Compiling all old sources together had CS0102 for two duplicate members and CS0111 for duplicate EscapeJson. Snapshot and dry-run are distinct and were compared to individually compiled unchanged original implementations, not represented as shipping before.",
+      "new_manifest": "Single normal Microsoft .NET Framework 4.x x86 WinExe now includes all three first-party offline export features. No new network route, permission or admin action. Distinct historical escaping styles preserved byte-for-byte. Dry-run export hashes the exact same serialized string passed to the atomic writer, not a second read of the mutable report.",
+      "changed_paths": {
+        "gm_app/GM/GmAuditSnapshotModels.cs": "9cafc2d10855cf9461cc7df69b9acb02d01063d0d163e932448433567a3cab82",
+        "gm_app/GM/GmAuditSnapshots.cs": "6f339e32b28536a3dbbd53783d9a332437f4bae0ec57c6ff6d07a09313d56557",
+        "gm_app/GM/GmBatchCommandPreview.cs": "b3d1d72151e60182934c10baaebe90f4888ccf0b8c6eb3d6263a6a9b7afa5f63",
+        "gm_app/GM/GmBatchDryRunReports.cs": "4a1ce394bbea562282d9ab727ca50ad13d36b96b573e364dc1301fa98dfd6433",
+        "gm_app/GM/GmAuditText.cs": "ce49cee45f39433af2b637f403ea22fdd7474ce48768e3bbe55d6ef8c0fe9db7",
+        "gm_app/KritikaGM.sources": "433b3d086a8fce043e914efb521aaf2d574171691b3c5ebc9d6d0791ae2602ce",
+        "gm_app/GM/GmBatchAuditExporter_pr74.cs": null,
+        "gm_app/GM/GmBatchAuditExporter_pr81.cs": null,
+        "gm_app/GM/GmBatchAuditExporter_pr84.cs": null
+      },
+      "old_named_files_to_domain": {
+        "gm_app/GM/GmBatchAuditExporter_pr74.cs": "gm_app/GM/GmAuditSnapshots.cs",
+        "gm_app/GM/GmBatchAuditExporter_pr81.cs": "gm_app/GM/GmBatchCommandPreview.cs",
+        "gm_app/GM/GmBatchAuditExporter_pr84.cs": "gm_app/GM/GmBatchDryRunReports.cs"
+      },
+      "all_tracked_name_matches_client_before_after": [
+        8,
+        5
+      ],
+      "remaining_name_matches": [
+        "engine_physics_next/l159_abi_asan_tests_pr77.cpp",
+        "engine_physics_next/l159_abi_asan_tests_pr80.cpp",
+        "engine_physics_next/l159_abi_asan_tests_pr83.cpp",
+        "engine_physics_next/l160_simd_determinism_test_pr155.cpp",
+        "zenith/audio/l167_rt_audit_probe_pr164.cpp"
+      ],
+      "server_name_matches": 341,
+      "caution": "Names are hints, not a count of verified duplicate behavior or complete M03. Unrelated remaining PR sources were not deleted or renamed.",
+      "native": {
+        "same_ten_outputs_3_pairs": true,
+        "offered_modes": [
+          "preview",
+          "dry",
+          "snapshot"
+        ],
+        "legacy_absent_from_old_shipping": [
+          "dry",
+          "snapshot"
+        ],
+        "readable_final_ship_SHA256": "91bbf5322ff9c29e3d5a9b11f4f6d062e26deba6133f61ab81d71c6cd70d264f",
+        "final_normal_guide": {
+          "hWnd_observed": true,
+          "roles_status": "32 个原表职业",
+          "build_result_sha256": "8d4ba2450e4cf041274adb7357bfe9684228438c6eb7924b31dd755c543d1025",
+          "coach_result_sha256": "d21929f61a8f13c016b0e375e393a68ad44979cc843f92daba230ee2bef233ac",
+          "own_exit": 0,
+          "screens": [
+            {
+              "png": "registered-roles.png",
+              "sha256": "11eaa01365cbc18bac57bb0c3c3c71fbf4b4286b28bd9a0ab1ca6cae4cf8a8b6",
+              "width": 960,
+              "height": 605
+            },
+            {
+              "png": "build-list.png",
+              "sha256": "5f9a0b5bfb8992c154ff74fc627217dfa7cd16abbf98e59e830cce44d7dd8065",
+              "width": 960,
+              "height": 605
+            },
+            {
+              "png": "coach-result.png",
+              "sha256": "cada6cd56251b277d4897f883e5fe7361ad8e2cc341484f70afa8eafaa2ffb37",
+              "width": 960,
+              "height": 605
+            }
+          ]
+        }
+      }
+    },
+    "M23_positive_first_raid_page": {
+      "verified_in_cp038": false,
+      "work_status_as_of_seal": "3-candidate actual loopback role and directory",
+      "runs_started_as_of_seal": 5,
+      "objective_failure_reason": null,
+      "note": "No source adopted and no pass claimed in CP038. Continue separate whole-entry checks without duplicating completed measurements."
+    },
     "M04_M05_M08": {
       "before": {
         "main": {
-          "files": 1921,
-          "sloc": 478454,
-          "physical_lines": 540195,
-          "over_450_sloc": 137,
-          "ordered_count_list_sha256": "513f93a52d8ba431915c5d740723db2889d770d0b9f9cc2056c224a72b55bea4"
+          "files": 1931,
+          "sloc": 478422,
+          "physical_lines": 540229,
+          "over_450_sloc": 136,
+          "ordered_count_list_sha256": "51a94dc808e02387b8dca75807ed4b024c5bafec5a445e2987a9437b0d4f032e"
         },
         "test": {
           "files": 1433,
@@ -54,391 +184,26 @@
           "ordered_count_list_sha256": "4facfc6992edf609cd1f2f4b5a377eb04f41eb18056463267d6e46c999270883"
         }
       },
-      "main_delta_sloc": -32,
-      "test_delta_sloc": 0,
-      "targets": {
-        "main_max_sloc": 357265,
-        "test_max_sloc": 201320,
-        "test_max_files": 180
-      },
-      "ranking_facade_physical_before_after": [
-        2959,
-        396
-      ],
-      "note": "Existing public facade remains; 10 domain owners hold the formerly unrelated score, reward, snapshot and list responsibilities."
-    },
-    "owned_ranking": {
-      "methods": "Original attributed Java call graph for the active and unreachable fallback WorldBoss result/reward paths. Removed only unreachable private fallback pieces and redundant branches. Identical record layout/SQL/durable outcomes.",
-      "public_abi_types": [
-        "org.jfzr.pvp.RankingPersistenceService",
-        "org.jfzr.pvp.RankingPersistenceService$DpsRankEntry",
-        "org.jfzr.pvp.RankingPersistenceService$CombatPowerEntry",
-        "org.jfzr.pvp.RankingPersistenceService$GuildRankEntry",
-        "org.jfzr.pvp.RankingPersistenceService$TopRankerPair",
-        "org.jfzr.pvp.RankingPersistenceService$GuildExpeditionTopRankEntry",
-        "org.jfzr.pvp.RankingPersistenceService$GuildBossMemberEntry",
-        "org.jfzr.pvp.RankingPersistenceService$VipRankEntry"
-      ],
-      "abi_sha256": "ab5d4ad2bef055d758c532c8c7fd79d647a44a68f4c6b8dbacd3044e712fcc67",
-      "three_pairs": [
-        {
-          "pair": 1,
-          "side": "stock",
-          "cases": {
-            "ordinary-mentor-board": 0,
-            "guild-ranks": 0,
-            "wb-kill-and-claim": 0,
-            "weekly-archive": 0,
-            "reward-payload": 0,
-            "positive-ledger": 0
-          },
-          "persisted": {
-            "rank_dps_record": {
-              "n": 6,
-              "row_sha": "15d168fa6777c731f954c6dbab3b74cddc7a5247046bbb85b52942a0571491c6"
-            },
-            "rank_combat_power": {
-              "n": 3,
-              "row_sha": "b271d9b137d2169ce5a923aea70fa5cb998a5dcc9e6b4f8c29e7ff38757ce5d7"
-            },
-            "rank_vip_cash_record": {
-              "n": 3,
-              "row_sha": "a2cef1fd7d169b610d1b1f64ff432b80400bb55a1ccfae07cfe89ba92d007166"
-            },
-            "rank_vip_cash_tx": {
-              "n": 3,
-              "row_sha": "4f383de37ea957c86188ef990b42209c99298136562d6b356822c5787bac44d3"
-            }
-          }
-        },
-        {
-          "pair": 1,
-          "side": "candidate",
-          "cases": {
-            "ordinary-mentor-board": 0,
-            "guild-ranks": 0,
-            "wb-kill-and-claim": 0,
-            "weekly-archive": 0,
-            "reward-payload": 0,
-            "positive-ledger": 0
-          },
-          "persisted": {
-            "rank_dps_record": {
-              "n": 6,
-              "row_sha": "15d168fa6777c731f954c6dbab3b74cddc7a5247046bbb85b52942a0571491c6"
-            },
-            "rank_combat_power": {
-              "n": 3,
-              "row_sha": "b271d9b137d2169ce5a923aea70fa5cb998a5dcc9e6b4f8c29e7ff38757ce5d7"
-            },
-            "rank_vip_cash_record": {
-              "n": 3,
-              "row_sha": "a2cef1fd7d169b610d1b1f64ff432b80400bb55a1ccfae07cfe89ba92d007166"
-            },
-            "rank_vip_cash_tx": {
-              "n": 3,
-              "row_sha": "4f383de37ea957c86188ef990b42209c99298136562d6b356822c5787bac44d3"
-            }
-          }
-        },
-        {
-          "pair": 2,
-          "side": "candidate",
-          "cases": {
-            "ordinary-mentor-board": 0,
-            "guild-ranks": 0,
-            "wb-kill-and-claim": 0,
-            "weekly-archive": 0,
-            "reward-payload": 0,
-            "positive-ledger": 0
-          },
-          "persisted": {
-            "rank_dps_record": {
-              "n": 6,
-              "row_sha": "15d168fa6777c731f954c6dbab3b74cddc7a5247046bbb85b52942a0571491c6"
-            },
-            "rank_combat_power": {
-              "n": 3,
-              "row_sha": "b271d9b137d2169ce5a923aea70fa5cb998a5dcc9e6b4f8c29e7ff38757ce5d7"
-            },
-            "rank_vip_cash_record": {
-              "n": 3,
-              "row_sha": "a2cef1fd7d169b610d1b1f64ff432b80400bb55a1ccfae07cfe89ba92d007166"
-            },
-            "rank_vip_cash_tx": {
-              "n": 3,
-              "row_sha": "4f383de37ea957c86188ef990b42209c99298136562d6b356822c5787bac44d3"
-            }
-          }
-        },
-        {
-          "pair": 2,
-          "side": "stock",
-          "cases": {
-            "ordinary-mentor-board": 0,
-            "guild-ranks": 0,
-            "wb-kill-and-claim": 0,
-            "weekly-archive": 0,
-            "reward-payload": 0,
-            "positive-ledger": 0
-          },
-          "persisted": {
-            "rank_dps_record": {
-              "n": 6,
-              "row_sha": "15d168fa6777c731f954c6dbab3b74cddc7a5247046bbb85b52942a0571491c6"
-            },
-            "rank_combat_power": {
-              "n": 3,
-              "row_sha": "b271d9b137d2169ce5a923aea70fa5cb998a5dcc9e6b4f8c29e7ff38757ce5d7"
-            },
-            "rank_vip_cash_record": {
-              "n": 3,
-              "row_sha": "a2cef1fd7d169b610d1b1f64ff432b80400bb55a1ccfae07cfe89ba92d007166"
-            },
-            "rank_vip_cash_tx": {
-              "n": 3,
-              "row_sha": "4f383de37ea957c86188ef990b42209c99298136562d6b356822c5787bac44d3"
-            }
-          }
-        },
-        {
-          "pair": 3,
-          "side": "stock",
-          "cases": {
-            "ordinary-mentor-board": 0,
-            "guild-ranks": 0,
-            "wb-kill-and-claim": 0,
-            "weekly-archive": 0,
-            "reward-payload": 0,
-            "positive-ledger": 0
-          },
-          "persisted": {
-            "rank_dps_record": {
-              "n": 6,
-              "row_sha": "15d168fa6777c731f954c6dbab3b74cddc7a5247046bbb85b52942a0571491c6"
-            },
-            "rank_combat_power": {
-              "n": 3,
-              "row_sha": "b271d9b137d2169ce5a923aea70fa5cb998a5dcc9e6b4f8c29e7ff38757ce5d7"
-            },
-            "rank_vip_cash_record": {
-              "n": 3,
-              "row_sha": "a2cef1fd7d169b610d1b1f64ff432b80400bb55a1ccfae07cfe89ba92d007166"
-            },
-            "rank_vip_cash_tx": {
-              "n": 3,
-              "row_sha": "4f383de37ea957c86188ef990b42209c99298136562d6b356822c5787bac44d3"
-            }
-          }
-        },
-        {
-          "pair": 3,
-          "side": "candidate",
-          "cases": {
-            "ordinary-mentor-board": 0,
-            "guild-ranks": 0,
-            "wb-kill-and-claim": 0,
-            "weekly-archive": 0,
-            "reward-payload": 0,
-            "positive-ledger": 0
-          },
-          "persisted": {
-            "rank_dps_record": {
-              "n": 6,
-              "row_sha": "15d168fa6777c731f954c6dbab3b74cddc7a5247046bbb85b52942a0571491c6"
-            },
-            "rank_combat_power": {
-              "n": 3,
-              "row_sha": "b271d9b137d2169ce5a923aea70fa5cb998a5dcc9e6b4f8c29e7ff38757ce5d7"
-            },
-            "rank_vip_cash_record": {
-              "n": 3,
-              "row_sha": "a2cef1fd7d169b610d1b1f64ff432b80400bb55a1ccfae07cfe89ba92d007166"
-            },
-            "rank_vip_cash_tx": {
-              "n": 3,
-              "row_sha": "4f383de37ea957c86188ef990b42209c99298136562d6b356822c5787bac44d3"
-            }
-          }
-        }
-      ],
-      "normal_release_sha": {
-        "stock": "9571d950cb136a9330190e286f707fa6eaf7c4e75467ad1b36c578913dc4ab7b",
-        "candidate": "f0c7b8ae76370a85f7d84d9db34d1245c997da76931230d83e420550ac1a3133"
-      },
-      "shipping_user_entry": {
-        "start_rc": 0,
-        "ports": [
-          23331,
-          23332,
-          23333
-        ],
-        "stop_rc": 0,
-        "post_close": {
-          "counts": {
-            "account": 0,
-            "game_character": 6,
-            "character_inventory": 0,
-            "ItemInfo": 98796,
-            "SellItem": 5588,
-            "Quest": 3247,
-            "Npc": 4976,
-            "item_detail": 73938,
-            "quest_rule_definition": 2067,
-            "locale_text": 292721
-          },
-          "selected_persisted_state": {
-            "quest_rule_definition": {
-              "rows": 2067,
-              "sha": "99ebe15a6ad27e97e65af1b13737d7416112e7668b85c094ee8aa3648c02bb84"
-            },
-            "guild_rule": {
-              "rows": 17,
-              "sha": "c864f69b5bc5d08d9094e7e52b7e680534cbdfb83951cce734ab72d298f5548f"
-            },
-            "character_skill_reset_mark": {
-              "rows": 0,
-              "sha": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-            }
-          },
-          "schema_sha": "49df5bcf9f32a174cbfc96f0b58bbbf1d82655b7d91d842c4fb51172caa850c0"
-        }
-      },
-      "limits": [
-        "One unchanged stock full legacy world-boss/mentor scenario lacked the catalog seed. Its interrupted result was not accepted.",
-        "Another unchanged stock legacy assertion expects active Hp in basis points while current production returns remaining HP for this input. Unresolved. Only the ordinary actual kill/contribution/claim (Hp becomes zero), reward persistence, mentor board and named rank scenarios passed. No alteration to underlying test or deployed Hp units.",
-        "No whole M02/M23 claim. Positive cases are first-party JVM/SQLite, not original JFZR or a complete authenticated gameplay run."
-      ]
-    },
-    "M19_actual_candidate": {
-      "scope": "Original exported owned camera ABI, 2x144x64. Every frame including frame zero counted; genuine fresh processes, no warm-up, no change of labels, arithmetic, layout, input, threshold or clock.",
-      "selection": "Require identical positions/quads, actual serial property and registered cases; three measured production pairs. At least 5% median P95 benefit and two pair wins without adding spikes, or no spikes in all candidate runs vs stock spikes with non-worse median P95. No other tuning.",
-      "measured": [
-        {
-          "pair": 1,
-          "side": "stock",
-          "frames": 288,
-          "labels_per_frame": 64,
-          "spike_frames": [
-            0,
-            192,
-            197
-          ],
-          "p95_ns": 5400,
-          "max_ns": 22400,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        },
-        {
-          "pair": 1,
-          "side": "candidate",
-          "frames": 288,
-          "labels_per_frame": 64,
-          "spike_frames": [
-            0
-          ],
-          "p95_ns": 5400,
-          "max_ns": 19500,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        },
-        {
-          "pair": 2,
-          "side": "candidate",
-          "frames": 288,
-          "labels_per_frame": 64,
-          "spike_frames": [
-            0
-          ],
-          "p95_ns": 5600,
-          "max_ns": 15300,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        },
-        {
-          "pair": 2,
-          "side": "stock",
-          "frames": 288,
-          "labels_per_frame": 64,
-          "spike_frames": [
-            152
-          ],
-          "p95_ns": 5700,
-          "max_ns": 20200,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        },
-        {
-          "pair": 3,
-          "side": "stock",
-          "frames": 288,
-          "labels_per_frame": 64,
-          "spike_frames": [
-            0,
-            56
-          ],
-          "p95_ns": 4400,
-          "max_ns": 141000,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        },
-        {
-          "pair": 3,
-          "side": "candidate",
-          "frames": 288,
-          "labels_per_frame": 64,
-          "spike_frames": [],
-          "p95_ns": 5300,
-          "max_ns": 13100,
-          "collision_pairs": 0,
-          "outside_labels": 0,
-          "ordered_centres_quads_sha256": "917bd80a5deb3b1d955adbddd57f2ae23d86d14dffd003c5516da6cdf6213166"
-        }
-      ],
-      "p95_ns": {
-        "stock": [
-          5400,
-          5700,
-          4400
-        ],
-        "candidate": [
-          5400,
-          5600,
-          5300
-        ]
-      },
-      "spikes": {
-        "stock": 6,
-        "candidate": 2
-      },
-      "median_gain_pct": 0.0,
-      "paired_wins": 1,
-      "selected": false,
-      "claim": "No client source change from the experiment. Some first-frame spikes and some later ones in stock; candidate still spiked at frame zero. All registered and 256000 serial insert checks per process passed without removing a frame or changing the clock. Not M19 green."
+      "no_change_in_this_pair": true
     },
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "b2ae1674cc37a7514083402cd8ad26f30b5e21b8",
+          "sha": "38302be0e641ab747cffb61ae64822245ff9191a",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP036.bundle",
-          "bundle_sha256": "cf4de5e63a24571c3b6f3446951ca0f0a6133523460ebcb5ebb607b770405888",
-          "remote_readback_at": "2027-01-01T07:52:45.041166+00:00"
+          "bundle": "kritika_zero-CP037.bundle",
+          "bundle_sha256": "50909072912e3111b0dd8ef2bbe94fe1daaafa362b04fabceed091366666c898",
+          "remote_readback_at": "2027-01-01T08:13:39.689618+00:00"
         },
         "kritika123": {
-          "sha": "1a3becfe37e8447e224dc55f118bee86d0460c0e",
+          "sha": "83ada832af7961d7761a5bd2a7ec56f8bd6d3329",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP036.bundle",
-          "bundle_sha256": "652bd74e5e32572c519bd6ddd0987ba56562eb055520152eface6a85b5dff031",
-          "remote_readback_at": "2027-01-01T07:53:07.391994+00:00"
+          "bundle": "kritika123-CP037.bundle",
+          "bundle_sha256": "6da451e22d1fca57e66c6500d944187398059c3da89230bf7e0ab787ecca3f06",
+          "remote_readback_at": "2027-01-01T08:13:51.023478+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP037\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP038\\recovery.json",
       "documented_recovery_gap": {
         "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
         "to_client_remote_readback": "2027-01-01T06:48:23.461771+00:00",
@@ -453,338 +218,550 @@
         ],
         "matched_raw_receipts": {},
         "dedicated_validation_deliveries_exists": false,
-        "limitation": "Exact basename + size + SHA only; an empty log can be identical without providing a second copy of unique evidence. Code bundle never counted as proof of raw data. Nothing moved."
+        "limitation": "Only exact same basename, size and digest. No inference that a code bundle restores a live result; no new copies/moves."
       }
     }
   },
   "receipts": {
-    "cp037-caption-identities/1-candidate-gallery.log": {
-      "bytes": 735992,
-      "sha256": "d2d86d53053a19045a1703f5ee70e0059e0ca7bf36d71c2feba8e83bc4c635fd"
+    "cp038-fresh-raid/plan.json": {
+      "bytes": 926,
+      "sha256": "59cee04c755da6c33e4098abcb0270654f067758b1346c94c3a189077b8c9364"
     },
-    "cp037-caption-identities/1-candidate-property.log": {
-      "bytes": 8,
-      "sha256": "138c96e76e6c98e804af83e8de02263187edef1e83a2b26173f8112e73924565"
+    "cp038-gm-audit/1-candidate-dry.log": {
+      "bytes": 22,
+      "sha256": "0c51554491659c7ef7d76f8d5a11002cd02922e6994409aa305688feb66832f2"
     },
-    "cp037-caption-identities/1-candidate-registered.log": {
-      "bytes": 598,
-      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
+    "cp038-gm-audit/1-candidate-preview.log": {
+      "bytes": 26,
+      "sha256": "b232f8111b53cf2ce97d07892d609a742b64d8ee58f5a5a4bf70b5f0bfb10d59"
     },
-    "cp037-caption-identities/1-stock-gallery.log": {
-      "bytes": 735994,
-      "sha256": "5b0436ed9a638726faee3ce3b9ce72b3d4a6637b5de88e335df8cd69600a3bfd"
+    "cp038-gm-audit/1-candidate-snapshot.log": {
+      "bytes": 27,
+      "sha256": "20f863617b686c4446a1092531a74b1df1c8fe51a4a21ca9cea9387fde6f01ba"
     },
-    "cp037-caption-identities/1-stock-property.log": {
-      "bytes": 8,
-      "sha256": "138c96e76e6c98e804af83e8de02263187edef1e83a2b26173f8112e73924565"
+    "cp038-gm-audit/1-stock-dry.log": {
+      "bytes": 22,
+      "sha256": "0c51554491659c7ef7d76f8d5a11002cd02922e6994409aa305688feb66832f2"
     },
-    "cp037-caption-identities/1-stock-registered.log": {
-      "bytes": 598,
-      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
+    "cp038-gm-audit/1-stock-preview.log": {
+      "bytes": 26,
+      "sha256": "b232f8111b53cf2ce97d07892d609a742b64d8ee58f5a5a4bf70b5f0bfb10d59"
     },
-    "cp037-caption-identities/2-candidate-gallery.log": {
-      "bytes": 735992,
-      "sha256": "9821590cd03a05f18b1bde683a94eab52389907966e1d547be16970826a7d6ea"
+    "cp038-gm-audit/1-stock-snapshot.log": {
+      "bytes": 27,
+      "sha256": "20f863617b686c4446a1092531a74b1df1c8fe51a4a21ca9cea9387fde6f01ba"
     },
-    "cp037-caption-identities/2-candidate-property.log": {
-      "bytes": 8,
-      "sha256": "138c96e76e6c98e804af83e8de02263187edef1e83a2b26173f8112e73924565"
+    "cp038-gm-audit/2-candidate-dry.log": {
+      "bytes": 22,
+      "sha256": "0c51554491659c7ef7d76f8d5a11002cd02922e6994409aa305688feb66832f2"
     },
-    "cp037-caption-identities/2-candidate-registered.log": {
-      "bytes": 598,
-      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
+    "cp038-gm-audit/2-candidate-preview.log": {
+      "bytes": 26,
+      "sha256": "b232f8111b53cf2ce97d07892d609a742b64d8ee58f5a5a4bf70b5f0bfb10d59"
     },
-    "cp037-caption-identities/2-stock-gallery.log": {
-      "bytes": 735992,
-      "sha256": "36100401dbf8ba32fa83dd6face7ae76bc5bbf5abc9b7499f21e2e7db71fdbe0"
+    "cp038-gm-audit/2-candidate-snapshot.log": {
+      "bytes": 27,
+      "sha256": "20f863617b686c4446a1092531a74b1df1c8fe51a4a21ca9cea9387fde6f01ba"
     },
-    "cp037-caption-identities/2-stock-property.log": {
-      "bytes": 8,
-      "sha256": "138c96e76e6c98e804af83e8de02263187edef1e83a2b26173f8112e73924565"
+    "cp038-gm-audit/2-stock-dry.log": {
+      "bytes": 22,
+      "sha256": "0c51554491659c7ef7d76f8d5a11002cd02922e6994409aa305688feb66832f2"
     },
-    "cp037-caption-identities/2-stock-registered.log": {
-      "bytes": 598,
-      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
+    "cp038-gm-audit/2-stock-preview.log": {
+      "bytes": 26,
+      "sha256": "b232f8111b53cf2ce97d07892d609a742b64d8ee58f5a5a4bf70b5f0bfb10d59"
     },
-    "cp037-caption-identities/3-candidate-gallery.log": {
-      "bytes": 735991,
-      "sha256": "3d2f8b111ab9d960c0178e7c23f6e880d2577acc7e69705d610a5bc108d78221"
+    "cp038-gm-audit/2-stock-snapshot.log": {
+      "bytes": 27,
+      "sha256": "20f863617b686c4446a1092531a74b1df1c8fe51a4a21ca9cea9387fde6f01ba"
     },
-    "cp037-caption-identities/3-candidate-property.log": {
-      "bytes": 8,
-      "sha256": "138c96e76e6c98e804af83e8de02263187edef1e83a2b26173f8112e73924565"
+    "cp038-gm-audit/3-candidate-dry.log": {
+      "bytes": 22,
+      "sha256": "0c51554491659c7ef7d76f8d5a11002cd02922e6994409aa305688feb66832f2"
     },
-    "cp037-caption-identities/3-candidate-registered.log": {
-      "bytes": 598,
-      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
+    "cp038-gm-audit/3-candidate-preview.log": {
+      "bytes": 26,
+      "sha256": "b232f8111b53cf2ce97d07892d609a742b64d8ee58f5a5a4bf70b5f0bfb10d59"
     },
-    "cp037-caption-identities/3-stock-gallery.log": {
-      "bytes": 735994,
-      "sha256": "23eeba2be04395a7410f4bfff78b8153e27b1cb3cfe7d595a35213bc653a9687"
+    "cp038-gm-audit/3-candidate-snapshot.log": {
+      "bytes": 27,
+      "sha256": "20f863617b686c4446a1092531a74b1df1c8fe51a4a21ca9cea9387fde6f01ba"
     },
-    "cp037-caption-identities/3-stock-property.log": {
-      "bytes": 8,
-      "sha256": "138c96e76e6c98e804af83e8de02263187edef1e83a2b26173f8112e73924565"
+    "cp038-gm-audit/3-stock-dry.log": {
+      "bytes": 22,
+      "sha256": "0c51554491659c7ef7d76f8d5a11002cd02922e6994409aa305688feb66832f2"
     },
-    "cp037-caption-identities/3-stock-registered.log": {
-      "bytes": 598,
-      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
+    "cp038-gm-audit/3-stock-preview.log": {
+      "bytes": 26,
+      "sha256": "b232f8111b53cf2ce97d07892d609a742b64d8ee58f5a5a4bf70b5f0bfb10d59"
     },
-    "cp037-caption-identities/candidate-build-gallery.log": {
+    "cp038-gm-audit/3-stock-snapshot.log": {
+      "bytes": 27,
+      "sha256": "20f863617b686c4446a1092531a74b1df1c8fe51a4a21ca9cea9387fde6f01ba"
+    },
+    "cp038-gm-audit/applied.json": {
+      "bytes": 1442,
+      "sha256": "8a95c289b42e86334f98df1e06c969c432f3f7515b8f7cbcf78d20b7931ef8fa"
+    },
+    "cp038-gm-audit/candidate-normal-build.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp037-caption-identities/candidate-build-property.log": {
+    "cp038-gm-audit/dry-working.log": {
+      "bytes": 22,
+      "sha256": "0c51554491659c7ef7d76f8d5a11002cd02922e6994409aa305688feb66832f2"
+    },
+    "cp038-gm-audit/functional-witness-build.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp037-caption-identities/candidate-build-registered.log": {
+    "cp038-gm-audit/normal-guide-user-entry.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp037-caption-identities/compare.py": {
-      "bytes": 6867,
-      "sha256": "5b099f37a8b8d61e30ed12b53c91d73964fbfbafbf31498ba504ca799e936325"
-    },
-    "cp037-caption-identities/compiler-version.log": {
-      "bytes": 285,
-      "sha256": "d6a7134c6e0f1b549d8f687e1b3edf8f70db6c9a43d345e0bdd7e7189961a822"
-    },
-    "cp037-caption-identities/result.json": {
-      "bytes": 7775,
-      "sha256": "3321c0fe532a530e5d9bc55ee8ef579803a0f53f2a506f3d6ebbc4061e034881"
-    },
-    "cp037-caption-identities/serial-check.cpp": {
-      "bytes": 1202,
-      "sha256": "51e56b8f4553478367f209fa1d8f47520a8d28c2448068d89e7b64fd2ed58e53"
-    },
-    "cp037-caption-identities/stock-build-gallery.log": {
+    "cp038-gm-audit/normal-stock.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp037-caption-identities/stock-build-property.log": {
+    "cp038-gm-audit/old-dry-library.log": {
+      "bytes": 1922,
+      "sha256": "94ff6157bfa95422dd7af3fd246a2a99ef1aa752d37ee56c07a2748ab90c0507"
+    },
+    "cp038-gm-audit/old-snapshot-library.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp037-caption-identities/stock-build-registered.log": {
+    "cp038-gm-audit/plan.json": {
+      "bytes": 1986,
+      "sha256": "61a049e5f15f7543518c309f1c2fe966d19897117a183de3030626a2683d6ad4"
+    },
+    "cp038-gm-audit/preview-working.log": {
+      "bytes": 26,
+      "sha256": "b232f8111b53cf2ce97d07892d609a742b64d8ee58f5a5a4bf70b5f0bfb10d59"
+    },
+    "cp038-gm-audit/private-preflight.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp037-owned-sloc/current.json": {
-      "bytes": 863,
-      "sha256": "d05271de772e6533c78351c7f40681dcae856411fee19a05e3ecc53d589a34f1"
+    "cp038-gm-audit/result.json": {
+      "bytes": 8683,
+      "sha256": "487af230f0ca50a09467e838ffacb643ec47657f927008c655198782f8e52230"
     },
-    "cp037-ranking/applied.json": {
-      "bytes": 2557,
-      "sha256": "99e779e986a3bebdbda893964fcbc71a4e96e3dfeed2df1982fba7d2c33926b9"
+    "cp038-gm-audit/ship-readable/1-candidate-dry/digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
     },
-    "cp037-ranking/converged.json": {
-      "bytes": 6223,
-      "sha256": "c316d6f2218bfb7e752d73aab825056eb365da60240e49ae5ad9bd3dc6fd88ff"
+    "cp038-gm-audit/ship-readable/1-candidate-dry/dry.json": {
+      "bytes": 464,
+      "sha256": "296b464b1a38b0ec7da17886507653b014667e202cab501ef660b69c7391b95a"
     },
-    "cp037-ranking/normal/1037-station-start.log": {
+    "cp038-gm-audit/ship-readable/1-candidate-dry/dry.txt": {
+      "bytes": 310,
+      "sha256": "54ff3059c0f3d0decbc9545a0da0eb10061e1260e0c0dd121bd24e087f15ecdb"
+    },
+    "cp038-gm-audit/ship-readable/1-candidate-dry/saved-digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/1-candidate-dry/saved-report.json": {
+      "bytes": 466,
+      "sha256": "e7b3b28fa7ab8e0476848cd5bbfcf8c82981b970a38b1e0c7dbdbba3a8e5d3d5"
+    },
+    "cp038-gm-audit/ship-readable/1-candidate-preview/empty.json": {
+      "bytes": 85,
+      "sha256": "acfc5e34de08133736372e56494759859c2b2154746ca2ef31725b271120c6d1"
+    },
+    "cp038-gm-audit/ship-readable/1-candidate-preview/preview.json": {
+      "bytes": 246,
+      "sha256": "14f2d66e2311bf3ce09e759cbecab0cd825c44c5f01148dded069704fef820c7"
+    },
+    "cp038-gm-audit/ship-readable/1-candidate-snapshot/empty-snapshot.json": {
+      "bytes": 367,
+      "sha256": "bef90aaf4386142f4c667f84f85d8daa7c424341ae8ec4e2d025091bdf7a5894"
+    },
+    "cp038-gm-audit/ship-readable/1-candidate-snapshot/saved-snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/1-candidate-snapshot/snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-dry/digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-dry/dry.json": {
+      "bytes": 464,
+      "sha256": "296b464b1a38b0ec7da17886507653b014667e202cab501ef660b69c7391b95a"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-dry/dry.txt": {
+      "bytes": 310,
+      "sha256": "54ff3059c0f3d0decbc9545a0da0eb10061e1260e0c0dd121bd24e087f15ecdb"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-dry/saved-digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-dry/saved-report.json": {
+      "bytes": 466,
+      "sha256": "e7b3b28fa7ab8e0476848cd5bbfcf8c82981b970a38b1e0c7dbdbba3a8e5d3d5"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-preview/empty.json": {
+      "bytes": 85,
+      "sha256": "acfc5e34de08133736372e56494759859c2b2154746ca2ef31725b271120c6d1"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-preview/preview.json": {
+      "bytes": 246,
+      "sha256": "14f2d66e2311bf3ce09e759cbecab0cd825c44c5f01148dded069704fef820c7"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-snapshot/empty-snapshot.json": {
+      "bytes": 367,
+      "sha256": "bef90aaf4386142f4c667f84f85d8daa7c424341ae8ec4e2d025091bdf7a5894"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-snapshot/saved-snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/1-stock-snapshot/snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-dry/digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-dry/dry.json": {
+      "bytes": 464,
+      "sha256": "296b464b1a38b0ec7da17886507653b014667e202cab501ef660b69c7391b95a"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-dry/dry.txt": {
+      "bytes": 310,
+      "sha256": "54ff3059c0f3d0decbc9545a0da0eb10061e1260e0c0dd121bd24e087f15ecdb"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-dry/saved-digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-dry/saved-report.json": {
+      "bytes": 466,
+      "sha256": "e7b3b28fa7ab8e0476848cd5bbfcf8c82981b970a38b1e0c7dbdbba3a8e5d3d5"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-preview/empty.json": {
+      "bytes": 85,
+      "sha256": "acfc5e34de08133736372e56494759859c2b2154746ca2ef31725b271120c6d1"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-preview/preview.json": {
+      "bytes": 246,
+      "sha256": "14f2d66e2311bf3ce09e759cbecab0cd825c44c5f01148dded069704fef820c7"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-snapshot/empty-snapshot.json": {
+      "bytes": 367,
+      "sha256": "bef90aaf4386142f4c667f84f85d8daa7c424341ae8ec4e2d025091bdf7a5894"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-snapshot/saved-snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/2-candidate-snapshot/snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-dry/digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-dry/dry.json": {
+      "bytes": 464,
+      "sha256": "296b464b1a38b0ec7da17886507653b014667e202cab501ef660b69c7391b95a"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-dry/dry.txt": {
+      "bytes": 310,
+      "sha256": "54ff3059c0f3d0decbc9545a0da0eb10061e1260e0c0dd121bd24e087f15ecdb"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-dry/saved-digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-dry/saved-report.json": {
+      "bytes": 466,
+      "sha256": "e7b3b28fa7ab8e0476848cd5bbfcf8c82981b970a38b1e0c7dbdbba3a8e5d3d5"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-preview/empty.json": {
+      "bytes": 85,
+      "sha256": "acfc5e34de08133736372e56494759859c2b2154746ca2ef31725b271120c6d1"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-preview/preview.json": {
+      "bytes": 246,
+      "sha256": "14f2d66e2311bf3ce09e759cbecab0cd825c44c5f01148dded069704fef820c7"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-snapshot/empty-snapshot.json": {
+      "bytes": 367,
+      "sha256": "bef90aaf4386142f4c667f84f85d8daa7c424341ae8ec4e2d025091bdf7a5894"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-snapshot/saved-snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/2-stock-snapshot/snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-dry/digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-dry/dry.json": {
+      "bytes": 464,
+      "sha256": "296b464b1a38b0ec7da17886507653b014667e202cab501ef660b69c7391b95a"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-dry/dry.txt": {
+      "bytes": 310,
+      "sha256": "54ff3059c0f3d0decbc9545a0da0eb10061e1260e0c0dd121bd24e087f15ecdb"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-dry/saved-digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-dry/saved-report.json": {
+      "bytes": 466,
+      "sha256": "e7b3b28fa7ab8e0476848cd5bbfcf8c82981b970a38b1e0c7dbdbba3a8e5d3d5"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-preview/empty.json": {
+      "bytes": 85,
+      "sha256": "acfc5e34de08133736372e56494759859c2b2154746ca2ef31725b271120c6d1"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-preview/preview.json": {
+      "bytes": 246,
+      "sha256": "14f2d66e2311bf3ce09e759cbecab0cd825c44c5f01148dded069704fef820c7"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-snapshot/empty-snapshot.json": {
+      "bytes": 367,
+      "sha256": "bef90aaf4386142f4c667f84f85d8daa7c424341ae8ec4e2d025091bdf7a5894"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-snapshot/saved-snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/3-candidate-snapshot/snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-dry/digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-dry/dry.json": {
+      "bytes": 464,
+      "sha256": "296b464b1a38b0ec7da17886507653b014667e202cab501ef660b69c7391b95a"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-dry/dry.txt": {
+      "bytes": 310,
+      "sha256": "54ff3059c0f3d0decbc9545a0da0eb10061e1260e0c0dd121bd24e087f15ecdb"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-dry/saved-digest.txt": {
+      "bytes": 64,
+      "sha256": "f8c26e8de6dfc94d7487a3687d3c402863a3ba88c1b7d5a00929f37a8559f01b"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-dry/saved-report.json": {
+      "bytes": 466,
+      "sha256": "e7b3b28fa7ab8e0476848cd5bbfcf8c82981b970a38b1e0c7dbdbba3a8e5d3d5"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-preview/empty.json": {
+      "bytes": 85,
+      "sha256": "acfc5e34de08133736372e56494759859c2b2154746ca2ef31725b271120c6d1"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-preview/preview.json": {
+      "bytes": 246,
+      "sha256": "14f2d66e2311bf3ce09e759cbecab0cd825c44c5f01148dded069704fef820c7"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-snapshot/empty-snapshot.json": {
+      "bytes": 367,
+      "sha256": "bef90aaf4386142f4c667f84f85d8daa7c424341ae8ec4e2d025091bdf7a5894"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-snapshot/saved-snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/3-stock-snapshot/snapshot.json": {
+      "bytes": 796,
+      "sha256": "1edebb4843f35615572050345dbe0807ccce98719cf86cf6d598a80ab0fc71c3"
+    },
+    "cp038-gm-audit/ship-readable/applied.json": {
+      "bytes": 1442,
+      "sha256": "0b577e54e35958e3f7849406018fed182936bb124b0522dbe8b48c38ed043e75"
+    },
+    "cp038-gm-audit/ship-readable/candidate-build.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp038-gm-audit/ship-readable/state.json": {
+      "bytes": 1276,
+      "sha256": "2e096df2111ed4f78c4089b347c76714b28fadc046cde4fa53312a6ff744fbea"
+    },
+    "cp038-gm-audit/ship-readable/ui/build-list.png": {
+      "bytes": 22083,
+      "sha256": "5f9a0b5bfb8992c154ff74fc627217dfa7cd16abbf98e59e830cce44d7dd8065"
+    },
+    "cp038-gm-audit/ship-readable/ui/coach-result.png": {
+      "bytes": 46290,
+      "sha256": "cada6cd56251b277d4897f883e5fe7361ad8e2cc341484f70afa8eafaa2ffb37"
+    },
+    "cp038-gm-audit/ship-readable/ui/native-guide.json": {
+      "bytes": 1495,
+      "sha256": "2219cdde6747c0978d25af29f8058a776886ec61418643f3d8169741ce81c829"
+    },
+    "cp038-gm-audit/ship-readable/ui/registered-roles.png": {
+      "bytes": 18863,
+      "sha256": "11eaa01365cbc18bac57bb0c3c3c71fbf4b4286b28bd9a0ab1ca6cae4cf8a8b6"
+    },
+    "cp038-gm-audit/ship-readable/working-build.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp038-gm-audit/shipping-build.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp038-gm-audit/shipping-contracts.json": {
+      "bytes": 1203,
+      "sha256": "21664a4060d89b56b7c256b1e558e05a31ff6fa796943437d3dd522fb84119a2"
+    },
+    "cp038-gm-audit/snapshot-working.log": {
+      "bytes": 27,
+      "sha256": "20f863617b686c4446a1092531a74b1df1c8fe51a4a21ca9cea9387fde6f01ba"
+    },
+    "cp038-gm-audit/stock-normal-build.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp038-gm-audit/unchanged-all.log": {
+      "bytes": 896,
+      "sha256": "eebd097225ef8bfdc04b6fffffe2152b2f73db821ce656d1c449a9a536681c16"
+    },
+    "cp038-npc-startup/0-candidate-start.log": {
       "bytes": 46,
-      "sha256": "90c32becf2635a56a594481f779fc570dfdd85fbcee77d9c9be7ce168b9373a2"
+      "sha256": "c44e5d3b0256f4723a06c4c25e1ff04697a266778b7f76019bfcb0d13be8c593"
     },
-    "cp037-ranking/normal/1037-station-stop.log": {
+    "cp038-npc-startup/0-candidate-stop.log": {
       "bytes": 25,
       "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
     },
-    "cp037-ranking/normal/CP037-ordinary-entry.json": {
-      "bytes": 2790,
-      "sha256": "7c812e20b6fe1a43f949264837a24ffef7dfda4ab176bd72521f024e7c67b3e7"
+    "cp038-npc-startup/0-stock-start.log": {
+      "bytes": 46,
+      "sha256": "fd714e55d9b7acbbbf90173e6b8f810c2b1cae4af935314592eb60fcf2230166"
     },
-    "cp037-ranking/normal/candidate-public.log": {
-      "bytes": 15715,
-      "sha256": "ab5d4ad2bef055d758c532c8c7fd79d647a44a68f4c6b8dbacd3044e712fcc67"
+    "cp038-npc-startup/0-stock-stop.log": {
+      "bytes": 25,
+      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
     },
-    "cp037-ranking/normal/release-build.log": {
-      "bytes": 129,
-      "sha256": "be13a4f461331a372105724093ee8789380ee04b47467c61d42c06e450f9a929"
+    "cp038-npc-startup/1-candidate-start.log": {
+      "bytes": 45,
+      "sha256": "54c06939d5a91779adf75d8f659548fb7b04b793f02132e9fcd99b26be381f3a"
     },
-    "cp037-ranking/normal/result.json": {
-      "bytes": 1421,
-      "sha256": "874371a270b605911b67fb053d1f2942eada6896d8909e07ab06cb48ff83d5ad"
+    "cp038-npc-startup/1-candidate-stop.log": {
+      "bytes": 25,
+      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
     },
-    "cp037-ranking/normal/stock-public.log": {
-      "bytes": 15715,
-      "sha256": "ab5d4ad2bef055d758c532c8c7fd79d647a44a68f4c6b8dbacd3044e712fcc67"
+    "cp038-npc-startup/1-stock-start.log": {
+      "bytes": 46,
+      "sha256": "e8ebc7ec4fadbb1276b02364c8409c2335938d328f3c10fe33a1b6c830653c31"
     },
-    "cp037-ranking/ordinary-final/result.json": {
-      "bytes": 2160,
-      "sha256": "6089e88f3c0329920dc167d99bde61cd442c4fa50129209ebee2fdbff381dbf8"
+    "cp038-npc-startup/1-stock-stop.log": {
+      "bytes": 25,
+      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
     },
-    "cp037-ranking/plan.json": {
-      "bytes": 6677,
-      "sha256": "3aed8512020a223921bf3b17d93e0422f2b5d49d8a1f7faf84ce89a36e22dbd4"
+    "cp038-npc-startup/2-candidate-start.log": {
+      "bytes": 46,
+      "sha256": "d7d5177ea2beec458157d612afb559549b6141a3558fe55d2a3a21935ac5f9cc"
     },
-    "cp037-ranking/positive-contracts/1-candidate-guild-ranks.log": {
-      "bytes": 1900,
-      "sha256": "98a460affdc1229b54691e6dd07413a9cad1b5b50cb8c6839af8840124875dcd"
+    "cp038-npc-startup/2-candidate-stop.log": {
+      "bytes": 25,
+      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
     },
-    "cp037-ranking/positive-contracts/1-candidate-ordinary-mentor-board.log": {
-      "bytes": 548,
-      "sha256": "deb33c597296a84d4efb7cfa086f46be8bcf34d80572a6b36e33ba7a7bbe7bc1"
+    "cp038-npc-startup/2-stock-start.log": {
+      "bytes": 46,
+      "sha256": "e6550bc9e079fbab30792ec2eca4483061212157a6adcffc9c58263dc526d042"
     },
-    "cp037-ranking/positive-contracts/1-candidate-positive-ledger.log": {
-      "bytes": 433,
-      "sha256": "ff36176520c49a061bfabf3c1d8857a6952d45d474b8799f09fda565ce60c13b"
+    "cp038-npc-startup/2-stock-stop.log": {
+      "bytes": 25,
+      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
     },
-    "cp037-ranking/positive-contracts/1-candidate-reward-payload.log": {
-      "bytes": 205,
-      "sha256": "b679fe167f814b5f13e764e8d1e74a315bc4f27febca651e02346876345f3fbe"
+    "cp038-npc-startup/3-candidate-start.log": {
+      "bytes": 45,
+      "sha256": "4d4889293b25e58de5b760396c785519161639ff7a1aae47600a42e13826e548"
     },
-    "cp037-ranking/positive-contracts/1-candidate-wb-kill-and-claim.log": {
-      "bytes": 443,
-      "sha256": "1eca51ed48b47fc016075b076a9d99d055e86dfeda2cf6bb469e9e36e6ed541c"
+    "cp038-npc-startup/3-candidate-stop.log": {
+      "bytes": 25,
+      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
     },
-    "cp037-ranking/positive-contracts/1-candidate-weekly-archive.log": {
-      "bytes": 408,
-      "sha256": "b4372b9adeaf65b0b98b417e705726b25ee12253f92b5f8976557e6182f342c3"
+    "cp038-npc-startup/3-stock-start.log": {
+      "bytes": 46,
+      "sha256": "dbdd26008277fa31adb4c9586ce7ec07424074f2fee82b3f06143e3ce6add06a"
     },
-    "cp037-ranking/positive-contracts/1-stock-guild-ranks.log": {
-      "bytes": 1880,
-      "sha256": "93e381bec5e55e0a5bdd788e50317c46fd0c7b2dc112cc956592267eb2d5d338"
+    "cp038-npc-startup/3-stock-stop.log": {
+      "bytes": 25,
+      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
     },
-    "cp037-ranking/positive-contracts/1-stock-ordinary-mentor-board.log": {
-      "bytes": 544,
-      "sha256": "7ddbf428eacbb2356067677d0228a4e2bd9573fec7418cc006095ab185e6309c"
+    "cp038-npc-startup/candidate-GameplayMigration$HotIndex.log": {
+      "bytes": 2263,
+      "sha256": "13e0af23bea68824cab23eb81f246be2a13df1ec4e6326b3e416b7f47eb6a20d"
     },
-    "cp037-ranking/positive-contracts/1-stock-positive-ledger.log": {
-      "bytes": 425,
-      "sha256": "a4fdee2eb4f1e9176b4954594ebf525c0182fe29b04a9a4277c10c7ce16f8113"
+    "cp038-npc-startup/candidate-GameplayMigration$ReturnSegment.log": {
+      "bytes": 2642,
+      "sha256": "c91e7511e838a4d915bbecd361a659f8469f6692401f044a9149b16fb6b044e4"
     },
-    "cp037-ranking/positive-contracts/1-stock-reward-payload.log": {
-      "bytes": 202,
-      "sha256": "ebf8f021ddf008a8df4027d1e6fa3d171f80ed9f209bc78785bc8b5f643f8d61"
+    "cp038-npc-startup/candidate-MonsterLootCatalogMigration$NpcDefinition.log": {
+      "bytes": 2498,
+      "sha256": "206fca92b901d963bedcccf1fb79b85888bf382a9e52b59db0023df78b0a2eca"
     },
-    "cp037-ranking/positive-contracts/1-stock-wb-kill-and-claim.log": {
-      "bytes": 435,
-      "sha256": "cfeca99b5fbe4df6c2df9d4c62fc8bdc4639c4b2c9db51550c90c9e68276651a"
+    "cp038-npc-startup/candidate-MonsterLootMigration$RuleKey.log": {
+      "bytes": 2454,
+      "sha256": "e16197cc3364bf2966862836f6fa1b7b180c6bc75037eb583d2f4a1d0767b1ec"
     },
-    "cp037-ranking/positive-contracts/1-stock-weekly-archive.log": {
-      "bytes": 402,
-      "sha256": "789bb1b4a2c09470091b6a539ce9a3255236d6781774f230443b0ec9071a4db8"
+    "cp038-npc-startup/candidate-NpcVitalMigration$HpKey.log": {
+      "bytes": 1850,
+      "sha256": "7935496d2f0ffa0c3b078926dc8234b4bb020b938a7bb9018f3cf94ce2223958"
     },
-    "cp037-ranking/positive-contracts/2-candidate-guild-ranks.log": {
-      "bytes": 1900,
-      "sha256": "fbf3a496dbc70b497b9e554f9621b60f9cab2068f473cf2f4e7ed4d265f6b31d"
+    "cp038-npc-startup/candidate-build.log": {
+      "bytes": 128,
+      "sha256": "86df45213733aa5f013633cc38d061363f288cb38293d67efd814a8e02ba72fc"
     },
-    "cp037-ranking/positive-contracts/2-candidate-ordinary-mentor-board.log": {
-      "bytes": 548,
-      "sha256": "de61ec69fccf99758a12193308e3bc749a1d6a7e8b368bfd6f0970ad28febf46"
+    "cp038-npc-startup/plan.json": {
+      "bytes": 1678,
+      "sha256": "eedb2b4a516b95ecc27df8cff87aa328fe19482ce778db19d458c7f6684f054d"
     },
-    "cp037-ranking/positive-contracts/2-candidate-positive-ledger.log": {
-      "bytes": 433,
-      "sha256": "d7b22f6da9c7c90dbbff8fde31b41f747809bfdc4b29712cb7aef9488a3f79ab"
+    "cp038-npc-startup/preflight-additional-nested-debug.json": {
+      "bytes": 4264,
+      "sha256": "5b53d97afee0698cf8ecd42f22f127aee49dd07515fd6365cb296996502f5ba9"
     },
-    "cp037-ranking/positive-contracts/2-candidate-reward-payload.log": {
-      "bytes": 206,
-      "sha256": "afd6d5fdac229f99209a43f6b4265692004ffa6b32141a1f77d76ed1bc1beea6"
+    "cp038-npc-startup/result.json": {
+      "bytes": 31692,
+      "sha256": "28dba0980145fba2c014a087cdd0ea55511f8dea644048c57b52d0251429cc01"
     },
-    "cp037-ranking/positive-contracts/2-candidate-wb-kill-and-claim.log": {
-      "bytes": 443,
-      "sha256": "c286b638133006ed6c6c7167867e63a50e21121f9c608a5b3b9e2ca34483f977"
+    "cp038-npc-startup/stock-GameplayMigration$HotIndex.log": {
+      "bytes": 2263,
+      "sha256": "13e0af23bea68824cab23eb81f246be2a13df1ec4e6326b3e416b7f47eb6a20d"
     },
-    "cp037-ranking/positive-contracts/2-candidate-weekly-archive.log": {
-      "bytes": 408,
-      "sha256": "ecef347809a265d0899ed449344796d2ac8000fca5b9a85167b3e4cd2ecf1535"
+    "cp038-npc-startup/stock-GameplayMigration$ReturnSegment.log": {
+      "bytes": 2642,
+      "sha256": "c91e7511e838a4d915bbecd361a659f8469f6692401f044a9149b16fb6b044e4"
     },
-    "cp037-ranking/positive-contracts/2-stock-guild-ranks.log": {
-      "bytes": 1880,
-      "sha256": "95af9cf570d36abdd48a2a0ab34280020054c982ff1266c44604a299a3810841"
+    "cp038-npc-startup/stock-MonsterLootCatalogMigration$NpcDefinition.log": {
+      "bytes": 2498,
+      "sha256": "206fca92b901d963bedcccf1fb79b85888bf382a9e52b59db0023df78b0a2eca"
     },
-    "cp037-ranking/positive-contracts/2-stock-ordinary-mentor-board.log": {
-      "bytes": 544,
-      "sha256": "ee08a4031e50fd49e64a60064070fe1786893a3956fe1d404b1abe51f9125e3a"
+    "cp038-npc-startup/stock-MonsterLootMigration$RuleKey.log": {
+      "bytes": 2454,
+      "sha256": "e16197cc3364bf2966862836f6fa1b7b180c6bc75037eb583d2f4a1d0767b1ec"
     },
-    "cp037-ranking/positive-contracts/2-stock-positive-ledger.log": {
-      "bytes": 425,
-      "sha256": "99071ac21d1121dbebe13b8b6faeac20d26b8a0fcabbcac2e0dca092313a5bd2"
+    "cp038-npc-startup/stock-NpcVitalMigration$HpKey.log": {
+      "bytes": 1850,
+      "sha256": "7935496d2f0ffa0c3b078926dc8234b4bb020b938a7bb9018f3cf94ce2223958"
     },
-    "cp037-ranking/positive-contracts/2-stock-reward-payload.log": {
-      "bytes": 202,
-      "sha256": "b9ae45bf92952cd993208abe73fd31d53fa1fc2f6b0233476110cd1750889760"
-    },
-    "cp037-ranking/positive-contracts/2-stock-wb-kill-and-claim.log": {
-      "bytes": 435,
-      "sha256": "c2725b90b8b6dbd2d90520ddf3df9975ae6b00f06098a18538962b7b9e9bd279"
-    },
-    "cp037-ranking/positive-contracts/2-stock-weekly-archive.log": {
-      "bytes": 402,
-      "sha256": "275ed20e60abc94b1eae3b70cd25defa39265a951856f285eed1ee445a5a4e2f"
-    },
-    "cp037-ranking/positive-contracts/3-candidate-guild-ranks.log": {
-      "bytes": 1900,
-      "sha256": "0ab94cf9a0962a5035420f5c1e72ebb03dacc0bf77b12862a2a1cd51bfbd8736"
-    },
-    "cp037-ranking/positive-contracts/3-candidate-ordinary-mentor-board.log": {
-      "bytes": 548,
-      "sha256": "e6a53c610d75e4a908dae0bd3ce9bc5f988ed8579b4d16e593ac96f74a1b53bd"
-    },
-    "cp037-ranking/positive-contracts/3-candidate-positive-ledger.log": {
-      "bytes": 433,
-      "sha256": "5f7f49c374f0bde635811c575ac77413e9bfd5ce53107d250c96f5a40937593d"
-    },
-    "cp037-ranking/positive-contracts/3-candidate-reward-payload.log": {
-      "bytes": 205,
-      "sha256": "bcc657f69dfec3423d431f37069d49f56e67eb7c634f12490e4ff74186b522ec"
-    },
-    "cp037-ranking/positive-contracts/3-candidate-wb-kill-and-claim.log": {
-      "bytes": 443,
-      "sha256": "7ecf8d6bfa10e850abcf737a5bafd61ebd860378e6b9b24cbc65cb742281a86a"
-    },
-    "cp037-ranking/positive-contracts/3-candidate-weekly-archive.log": {
-      "bytes": 408,
-      "sha256": "aecb0aff2258f220233726fc2cf5b96a3056f23e7673cbe123b600a359410a27"
-    },
-    "cp037-ranking/positive-contracts/3-stock-guild-ranks.log": {
-      "bytes": 1884,
-      "sha256": "f925bd25e2528344dce9eabd106fee94c57e39769c34aaa4ff1308f5b1a6189d"
-    },
-    "cp037-ranking/positive-contracts/3-stock-ordinary-mentor-board.log": {
-      "bytes": 544,
-      "sha256": "7e0db0910c896566b1b6db109afef1f369112f54cd062973cd565ef1401a41bf"
-    },
-    "cp037-ranking/positive-contracts/3-stock-positive-ledger.log": {
-      "bytes": 425,
-      "sha256": "a9ac4c85104647e5f569f0dbe5fa3a5f59b302831e624c2dddd41dd14036379f"
-    },
-    "cp037-ranking/positive-contracts/3-stock-reward-payload.log": {
-      "bytes": 201,
-      "sha256": "e4860841e038d5ac509b3ffddfe4011f03a13da1db111c656d36f3fb9ea524d6"
-    },
-    "cp037-ranking/positive-contracts/3-stock-wb-kill-and-claim.log": {
-      "bytes": 435,
-      "sha256": "fb9f25fbe90125dfc217499cec95b1b6376499b4cb1e342cb5c722b1dab92544"
-    },
-    "cp037-ranking/positive-contracts/3-stock-weekly-archive.log": {
-      "bytes": 403,
-      "sha256": "c7531db66442be45fe9b740d561d97bfaa6102f3da883ad3fd42e081fa175bea"
-    },
-    "cp037-ranking/positive-contracts/candidate-public.log": {
-      "bytes": 15715,
-      "sha256": "ab5d4ad2bef055d758c532c8c7fd79d647a44a68f4c6b8dbacd3044e712fcc67"
-    },
-    "cp037-ranking/positive-contracts/result.json": {
-      "bytes": 7444,
-      "sha256": "b9f16674c1d27abaec3112669f00cb0cd90063828c548ee82f13cfe5b41d9026"
-    },
-    "cp037-ranking/positive-contracts/stock-public.log": {
-      "bytes": 15715,
-      "sha256": "ab5d4ad2bef055d758c532c8c7fd79d647a44a68f4c6b8dbacd3044e712fcc67"
-    },
-    "cp037-ranking/positive-contracts/strict-registered.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp037-ranking/prepared-normal/result.json": {
-      "bytes": 1808,
-      "sha256": "895a44031db7fd17c82514c2ca211f69cdb972e8cad8fe25b0246cd8f2dd046a"
-    },
-    "cp037-ranking/strict-converged.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    "cp038-npc-startup/stock-build.log": {
+      "bytes": 124,
+      "sha256": "7d19924ed4c9f5aba47c80d7c04e38711ee8cd728984179b70e59ef87a121055"
     }
   }
 }
