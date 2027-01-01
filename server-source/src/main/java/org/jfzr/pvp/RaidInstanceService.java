@@ -1511,6 +1511,10 @@ public final class RaidInstanceService {
       RaidInstanceStore.transferLeader(
           conn, active, new RaidInstanceStore.NextLeader(target.characterId(), target.accountId()),
           System.currentTimeMillis());
+      RaidInstanceStore.KickVoteRecord vote = RaidInstanceStore.loadKickVote(conn, active);
+      if (vote != null && vote.targetId() == target.characterId()) {
+        RaidInstanceStore.deleteKickVote(conn, active);
+      }
       out[0] = active;
       out[1] = target.accountId();
       return null;
@@ -1594,6 +1598,11 @@ public final class RaidInstanceService {
       if (!"IN_PROGRESS".equals(detail.state())) {
         return null;
       }
+      RaidInstanceStore.MemberDetail actor =
+          RaidInstanceStore.loadMemberDetail(conn, active, actorId);
+      if (actor == null || actor.isDelayed()) {
+        return null;
+      }
       long now = System.currentTimeMillis();
       RaidInstanceStore.KickVoteRecord existing = RaidInstanceStore.loadKickVote(conn, active);
       if (existing != null && existing.expiresAt() > now) {
@@ -1602,7 +1611,7 @@ public final class RaidInstanceService {
       if (existing != null) {
         RaidInstanceStore.deleteKickVote(conn, active);
       }
-      if (RaidInstanceStore.countMembers(conn, active) < 3) {
+      if (RaidInstanceStore.loadOnlineMemberIds(conn, active).size() < 3) {
         return null;
       }
       RaidInstanceStore.upsertKickVote(
@@ -1653,6 +1662,7 @@ public final class RaidInstanceService {
       }
       if (vote.expiresAt() <= now
           || detail == null || !"IN_PROGRESS".equals(detail.state())
+          || detail.leaderId() == vote.targetId()
           || !RaidInstanceStore.isMember(conn, active, vote.targetId())) {
         RaidInstanceStore.deleteKickVote(conn, active);
         return null;
@@ -1660,7 +1670,7 @@ public final class RaidInstanceService {
       if (voterId == vote.targetId()) {
         return null;
       }
-      Set<Integer> eligibleSet = new LinkedHashSet<>(RaidInstanceStore.loadMemberIds(conn, active));
+      Set<Integer> eligibleSet = new LinkedHashSet<>(RaidInstanceStore.loadOnlineMemberIds(conn, active));
       eligibleSet.remove(vote.targetId());
       if (!eligibleSet.contains(voterId)) {
         return null;
@@ -1823,6 +1833,7 @@ public final class RaidInstanceService {
       String name = profile != null && profile.playerName() != null ? profile.playerName() : "";
       boolean wasLeader = id == detail.leaderId();
       RaidInstanceStore.removeMember(conn, active, id);
+      RaidInstanceStore.pruneKickVoteOnMemberExit(conn, active, id);
       removed.add(new RemovedMemberInfo(id, name, wasLeader));
       if (wasLeader) {
         leaderRemoved = true;
