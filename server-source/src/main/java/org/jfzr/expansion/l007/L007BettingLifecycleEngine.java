@@ -160,12 +160,20 @@ public final class L007BettingLifecycleEngine implements AutoCloseable {
   /** Transitions all {@code OPEN} rounds with {@code close_at <= nowMillis} to {@code CLOSED}. */
   public List<Integer> closeDueRounds(long nowMillis) {
     L007BettingLedgerSupport.ensureRoundTable(stateDao);
+    boolean hasDue =
+        stateDao.runRead(conn -> L007BettingLedgerSupport.hasDueOpenRoundsInTx(conn, nowMillis));
+    if (!hasDue) {
+      return List.of();
+    }
     return stateDao.runAtomic(true, conn -> closeDueRoundsInTx(conn, nowMillis));
   }
 
   /** Authoritatively settles a round and pushes {@code 0x00A7(IsAcquireable=true)} to winners. */
   public SettlementOutcome settleRound(
       int roundId, int winningOption, String winPlayer, long nowMillis) {
+    if (winningOption < 0) {
+      throw new BusinessRejectionException("Invalid winningOption: " + winningOption);
+    }
     L007BettingLedgerSupport.ensureRoundTable(stateDao);
     SettlementOutcome outcome =
         stateDao.runAtomic(
@@ -199,8 +207,17 @@ public final class L007BettingLifecycleEngine implements AutoCloseable {
         stateDao.runAtomic(
             true, conn -> claimVoidRefundInTx(conn, roundId, characterId, nowMillis));
     if (refunded > 0L && pushSink != null) {
-      L007BettingProtocolHandler.pushRewardStatusAfterClaim(
-          stateDao, characterId, packet -> pushSink.accept(characterId, packet));
+      try {
+        L007BettingProtocolHandler.pushRewardStatusAfterClaim(
+            stateDao, characterId, packet -> pushSink.accept(characterId, packet));
+      } catch (RuntimeException failure) {
+        log.warn(
+            "L007 void refund post-commit push failed: roundId={}, charId={}, err={}",
+            roundId,
+            characterId,
+            failure.getMessage(),
+            failure);
+      }
     }
     return refunded;
   }
@@ -215,9 +232,18 @@ public final class L007BettingLifecycleEngine implements AutoCloseable {
     }
     LinkedHashMap<Integer, Long> refundedByChar = new LinkedHashMap<>(characters.size());
     for (int charId : characters) {
-      long amount = claimVoidRefund(roundId, charId, nowMillis);
-      if (amount > 0L) {
-        refundedByChar.put(charId, amount);
+      try {
+        long amount = claimVoidRefund(roundId, charId, nowMillis);
+        if (amount > 0L) {
+          refundedByChar.put(charId, amount);
+        }
+      } catch (RuntimeException failure) {
+        log.warn(
+            "L007 void refund skipped character: roundId={}, charId={}, err={}",
+            roundId,
+            charId,
+            failure.getMessage(),
+            failure);
       }
     }
     return Collections.unmodifiableMap(refundedByChar);
@@ -225,6 +251,7 @@ public final class L007BettingLifecycleEngine implements AutoCloseable {
 
   /** Loads the current state snapshot of a betting round, or {@code null} if absent. */
   public RoundStateSnapshot loadRound(int roundId) {
+    L007BettingLedgerSupport.ensureRoundTable(stateDao);
     return stateDao.runRead(conn -> L007BettingLedgerSupport.loadRoundInTx(conn, roundId));
   }
 
@@ -299,6 +326,9 @@ public final class L007BettingLifecycleEngine implements AutoCloseable {
   private static SettlementOutcome settleRoundInTx(
       Connection conn, int roundId, int winningOption, String winPlayer, long nowMillis)
       throws SQLException {
+    if (winningOption < 0) {
+      throw new BusinessRejectionException("Invalid winningOption: " + winningOption);
+    }
     RoundStateSnapshot round = L007BettingLedgerSupport.loadRoundInTx(conn, roundId);
     if (round == null) {
       throw new BusinessRejectionException("Betting round not found: " + roundId);
