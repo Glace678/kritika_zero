@@ -5,6 +5,7 @@
 
 package org.jfzr.hardening;
 
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -22,6 +23,7 @@ import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.zenith.AuctionEscrow;
 import org.jfzr.feature.P12MarketAudit;
 import org.jfzr.feature.Phase9Auction;
@@ -48,6 +50,7 @@ public final class L145AuctionOnlineAuditRollbackTest {
       verifyOnlineEscrowMaterialHardBlocks(root.resolve("escrow-material.db"));
       verifyWriteTxnCommitClearsCallbacksAndThreadLocal(root.resolve("txn-commit-clear.db"));
       verifyWriteTxnRollbackCallbackFailureDoesNotMaskPrimary(root.resolve("txn-masking.db"));
+      verifyStockTradeUnwrapsNestedAuditBlocks();
       System.out.println("PASS L145AuctionOnlineAuditRollbackTest assertions=" + assertions);
     } finally {
       deleteTree(root);
@@ -316,6 +319,38 @@ public final class L145AuctionOnlineAuditRollbackTest {
               == 1L,
           "前序回调失败后，后续回滚审计回调仍应完成持久化");
     }
+  }
+
+  private static void verifyStockTradeUnwrapsNestedAuditBlocks() throws Exception {
+    Class<?> marketClass = Class.forName("org.jfzr.feature.AuctionMarket");
+    Method unwrapOrWrap =
+        marketClass.getDeclaredMethod("unwrapAuditBlockOrWrap", BusinessRejectionException.class);
+    unwrapOrWrap.setAccessible(true);
+
+    P12MarketAudit.SameAccountTradeException sameAcc =
+        new P12MarketAudit.SameAccountTradeException("AUCTION_ESCROW", 77L, 101L, 102L);
+    BusinessRejectionException wrappedSame = new BusinessRejectionException("wrapped same-account");
+    wrappedSame.initCause(sameAcc);
+    Object unwrappedSame = unwrapOrWrap.invoke(null, wrappedSame);
+    check(unwrappedSame == sameAcc, "BusinessRejectionException 嵌套 SameAccountTradeException 必须直接解包返回");
+
+    P12MarketAudit.AbnormalPriceBlockedException abnormal =
+        new P12MarketAudit.AbnormalPriceBlockedException(
+            "AUCTION_ESCROW", 88L, 101L, 201L, "Material_Ore_01", 4000L, 200L, 20.0);
+    BusinessRejectionException wrappedAbnormal =
+        new BusinessRejectionException("wrapped abnormal-price");
+    wrappedAbnormal.initCause(new RuntimeException("intermediate", abnormal));
+    Object unwrappedAbnormal = unwrapOrWrap.invoke(null, wrappedAbnormal);
+    check(
+        unwrappedAbnormal == abnormal,
+        "BusinessRejectionException 多层嵌套 AbnormalPriceBlockedException 必须直接解包返回");
+
+    BusinessRejectionException plainRejected = new BusinessRejectionException("plain rejection");
+    Object wrappedPlain = unwrapOrWrap.invoke(null, plainRejected);
+    check(
+        wrappedPlain instanceof IllegalArgumentException
+            && ((IllegalArgumentException) wrappedPlain).getCause() == plainRejected,
+        "非风控类 BusinessRejectionException 仍应包装为 IllegalArgumentException");
   }
 
   private static void seedOnlineAuctionSchema(Database db) throws Exception {
