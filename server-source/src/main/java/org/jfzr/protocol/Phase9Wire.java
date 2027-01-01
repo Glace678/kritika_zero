@@ -133,9 +133,20 @@ public final class Phase9Wire {
     return parse(packet.opcode(), NativeRequestEnvelope.payload(packet, 0, 16384));
   }
 
+  public static Shape resolveSpec(int op, byte[] body) {
+    if (!supports(op)) {
+      return null;
+    }
+    if (op == 0x4498 && body != null && body.length == 8) {
+      return BY_OPCODE[0x4496];
+    }
+    return BY_OPCODE[op];
+  }
+
   public static Request parse(int op, byte[] bytes) {
-    valid(supports(op) && bytes.length <= 16384);
-    Shape shape = BY_OPCODE[op];
+    valid(bytes != null && bytes.length <= 16384);
+    Shape shape = resolveSpec(op, bytes);
+    valid(shape != null);
     var packetReader = new PacketReader(bytes);
     var fields = new ArrayList<Object>();
     try {
