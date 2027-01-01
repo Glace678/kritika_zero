@@ -128,21 +128,30 @@ public final class GuildCompetitionWire {
 
   public static StartStageRequest parseStartStageRequest(byte[] body) {
     if (body == null || body.length < 4) {
-      return new StartStageRequest(1, "GuildCompStage01");
+      return new StartStageRequest(1, GuildCompetitionStore.DEFAULT_STAGE_ID);
     }
     PacketReader reader = new PacketReader(body);
     String firstStr = tryReadWideString(reader);
     if (firstStr != null && !firstStr.isBlank()) {
-      int roundNo = reader.remaining() >= 4 ? (int) Math.max(1L, reader.u32()) : 1;
-      return new StartStageRequest(roundNo, firstStr);
+      int roundNo = reader.remaining() >= 4
+          ? normalizeProtocolRoundNo(reader.u32())
+          : 1;
+      return new StartStageRequest(roundNo, firstStr.trim());
     }
     PacketReader alt = new PacketReader(body);
-    int roundNo = (int) Math.max(1L, alt.u32());
+    int roundNo = normalizeProtocolRoundNo(alt.u32());
     String stageId = tryReadWideString(alt);
     if (stageId == null || stageId.isBlank()) {
-      stageId = "GuildCompStage01";
+      stageId = GuildCompetitionStore.DEFAULT_STAGE_ID;
     }
-    return new StartStageRequest(roundNo, stageId);
+    return new StartStageRequest(roundNo, stageId.trim());
+  }
+
+  private static int normalizeProtocolRoundNo(long rawRoundNo) {
+    if (rawRoundNo < 1L || rawRoundNo > GuildCompetitionStore.HARD_MAX_ROUNDS) {
+      return 0;
+    }
+    return (int) rawRoundNo;
   }
 
   public static StageRankFilter parseStageRankFilter(byte[] body) {
