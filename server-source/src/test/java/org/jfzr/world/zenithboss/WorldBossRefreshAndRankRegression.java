@@ -14,7 +14,9 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.crypto.CryptorFactory;
@@ -28,6 +30,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.pvp.RaidInstanceService;
+import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.util.SlotKey;
@@ -42,7 +45,8 @@ public final class WorldBossRefreshAndRankRegression {
     verifyDamageRewardAntiFakeSuccessAndAuthoritativeClaim();
     verifyPureFutureScheduledRefresh();
     verifyExpiredUpdateTimeAndHighHpBasisPoints();
-    System.out.println("PASS WorldBossRefreshAndRankRegression: all 6 suites passed");
+    verifyConsolidatedRankingRoutesDefectsFixed();
+    System.out.println("PASS WorldBossRefreshAndRankRegression: all 7 suites passed");
   }
 
   private static void verifyRefreshWorldBossEmptyActiveAndOverdue() throws Exception {
@@ -619,6 +623,165 @@ public final class WorldBossRefreshAndRankRegression {
         </WorldBossInfo></allm>
         """.formatted(itemId, qty, itemId, qty);
     return WorldBossXml.read(xml.getBytes(StandardCharsets.UTF_8));
+  }
+
+  private record DecodedGuildRow(
+      long rank, long guildId, String name, long level, long damage, long members) {}
+
+  private static void verifyConsolidatedRankingRoutesDefectsFixed() throws Exception {
+    Path tmpDir = Files.createTempDirectory("wb-rank-consolidated-");
+    try (Database db = openDb(tmpDir)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Instant now = Instant.now();
+      Instant pastStart = now.minusSeconds(1200);
+      Instant pastEnd = now.minusSeconds(600);
+      var inst1 = WorldBossService.spawnInstance(
+          db, 5, 70, "StagePast", "NpcPast", 2_000L, pastStart, pastEnd, pastStart);
+
+      // Guild 10: total 1000, MIN(updated_at)=pastStart+10, MAX(updated_at)=pastStart+50.
+      // Guild 20: total 1000, MIN(updated_at)=pastStart+20, MAX(updated_at)=pastStart+30.
+      // Authoritative MAX(updated_at) ASC puts Guild 20 (#1) ahead of Guild 10 (#2).
+      WorldBossService.recordDamage(
+          db, inst1.instanceId(), 101L, "G10_A", 10L, 1, 500L, pastStart.plusSeconds(10));
+      WorldBossService.recordDamage(
+          db, inst1.instanceId(), 201L, "G20_A", 20L, 2, 500L, pastStart.plusSeconds(20));
+      WorldBossService.recordDamage(
+          db, inst1.instanceId(), 202L, "G20_B", 20L, 3, 500L, pastStart.plusSeconds(30));
+      var kill = WorldBossService.recordDamage(
+          db, inst1.instanceId(), 102L, "G10_B", 10L, 4, 500L, pastStart.plusSeconds(50));
+      check(kill.killedNow(), "inst1 killed");
+
+      // Pre-create future scheduled window inst2 (ACTIVE, window_start > now).
+      WorldBossService.spawnInstance(
+          db, 5, 70, "StageFuture", "NpcFuture", 2_000L,
+          now.plusSeconds(1800), now.plusSeconds(2400), now);
+
+      // Player 101 switches to guild 99 in guild_member after battle; snapshot guild_id=10 must hold.
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE guild_member(character_id INTEGER PRIMARY KEY, guild_id INTEGER)");
+        st.execute("INSERT INTO guild_member VALUES(101, 99),(102, 10),(201, 20),(202, 20)");
+      }
+
+      // 1) Without game_guild table AND with future inst2 present:
+      // 0x0547, 0x1032, 0x0806, 0x8C25 via RankingPersistenceService must all return inst1 data.
+      Map<String, Object> indivOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 101, null, new Packet(RankingPersistenceService.OP_WB_INDIV_RANK, new byte[0]), indivOv);
+      var indivDec = roundTripRankPage(WorldBossQueries.OP_WB_INDIV_RANK, indivOv, false);
+      check(Long.valueOf(4L).equals(indivDec.get("TotalCount"))
+          && Long.valueOf(4L).equals(indivDec.get("RanksCount")),
+          "0x0547 returns inst1 (4 players) despite future inst2");
+
+      Map<String, Object> myOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 101, null, new Packet(RankingPersistenceService.OP_WB_INDIV_MY, new byte[0]), myOv);
+      var myDec = roundTripRankPage(WorldBossQueries.OP_WB_INDIV_MY, myOv, false);
+      check(Long.valueOf(1L).equals(myDec.get("PageIndex"))
+          && Long.valueOf(4L).equals(myDec.get("TotalCount")),
+          "0x1032 returns inst1 self page despite future inst2");
+
+      Map<String, Object> guildOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 101, null, new Packet(RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]), guildOv);
+      List<DecodedGuildRow> guildsNoTable = decodeGuildPageRows(guildOv);
+      check(guildsNoTable.size() == 2, "0x0806 returns 2 guilds without game_guild table");
+      check(guildsNoTable.get(0).rank() == 1L && guildsNoTable.get(0).guildId() == 20L
+          && "".equals(guildsNoTable.get(0).name()) && guildsNoTable.get(0).level() == 0L
+          && guildsNoTable.get(0).damage() == 1000L && guildsNoTable.get(0).members() == 2L,
+          "0x0806 #1 is guild 20 (MAX updated_at tie-break, empty name/level without game_guild)");
+      check(guildsNoTable.get(1).rank() == 2L && guildsNoTable.get(1).guildId() == 10L
+          && "".equals(guildsNoTable.get(1).name()) && guildsNoTable.get(1).level() == 0L
+          && guildsNoTable.get(1).damage() == 1000L && guildsNoTable.get(1).members() == 2L,
+          "0x0806 #2 is guild 10 (snapshot guild_id ignores char 101 guild switch)");
+
+      Map<String, Object> contribOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 101, null, new Packet(RankingPersistenceService.OP_WB_CONTRIB, new byte[0]), contribOv);
+      List<DecodedGuildRow> contribGuildsNoTable = decodeContribGuildRows(contribOv);
+      check(contribGuildsNoTable.size() == 2
+          && contribGuildsNoTable.get(0).guildId() == 20L
+          && contribGuildsNoTable.get(1).guildId() == 10L,
+          "0x8C25 returns matching guild order without game_guild table");
+
+      // 2) Cross-check 0xB010 and WorldBossRewards.guildContributionRank consistency.
+      Map<String, Object> resOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 101, null, new Packet(RankingPersistenceService.OP_WB_RESULT, new byte[0]), resOv);
+      var resDec = roundTrip(WorldBossQueries.OP_WB_RESULT, resOv);
+      check(Long.valueOf(2L).equals(resDec.get("Rank_14"))
+          && Long.valueOf(2L).equals(resDec.get("TotalRank_15"))
+          && Long.valueOf(1000L).equals(resDec.get("Contribute_16")),
+          "0xB010 for char 101 matches snapshot guild 10 rank #2");
+      try (Connection conn = db.open()) {
+        check(WorldBossRewards.guildContributionRank(conn, inst1.instanceId(), 20L) == 1,
+            "WorldBossRewards.guildContributionRank guild 20 == 1");
+        check(WorldBossRewards.guildContributionRank(conn, inst1.instanceId(), 10L) == 2,
+            "WorldBossRewards.guildContributionRank guild 10 == 2");
+      }
+
+      // 3) When optional game_guild table exists, guild name and level are populated cleanly.
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_guild(id INTEGER PRIMARY KEY, guild_id TEXT, level INTEGER)");
+        st.execute("INSERT INTO game_guild VALUES(10,'IronWing',7),(20,'DawnBlade',9)");
+      }
+      Map<String, Object> guildNamedOv = new LinkedHashMap<>();
+      RankingPersistenceService.handlePacket(
+          dao, 101, null, new Packet(RankingPersistenceService.OP_WB_GUILD_RANK, new byte[0]), guildNamedOv);
+      List<DecodedGuildRow> guildsNamed = decodeGuildPageRows(guildNamedOv);
+      check(guildsNamed.size() == 2
+          && "DawnBlade".equals(guildsNamed.get(0).name()) && guildsNamed.get(0).level() == 9L
+          && "IronWing".equals(guildsNamed.get(1).name()) && guildsNamed.get(1).level() == 7L,
+          "0x0806 enriches guild name and level when game_guild exists");
+
+      System.out.println("Suite 7 (consolidated RankingPersistenceService routes & 3 defect fixes): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static List<DecodedGuildRow> decodeGuildPageRows(Map<String, Object> overrides) {
+    var schema = P12BinaryWireCodec.route(WorldBossQueries.OP_WB_GUILD_RANK);
+    Packet encoded = P12BinaryWireCodec.encodeReply(schema, overrides);
+    PacketReader reader = new PacketReader(encoded.body());
+    check(reader.u32() == 0L, "0x0806 Result=0");
+    reader.u32();
+    reader.u32();
+    reader.u32();
+    List<DecodedGuildRow> rows = readGuildRows(reader);
+    check(reader.remaining() == 0, "0x0806 trailing bytes");
+    return rows;
+  }
+
+  private static List<DecodedGuildRow> decodeContribGuildRows(Map<String, Object> overrides) {
+    var schema = P12BinaryWireCodec.route(WorldBossQueries.OP_WB_CONTRIB);
+    Packet encoded = P12BinaryWireCodec.encodeReply(schema, overrides);
+    PacketReader reader = new PacketReader(encoded.body());
+    reader.u32();
+    readRankArrayCount(reader, false);
+    List<DecodedGuildRow> rows = readGuildRows(reader);
+    check(reader.remaining() == 0, "0x8C25 trailing bytes");
+    return rows;
+  }
+
+  private static List<DecodedGuildRow> readGuildRows(PacketReader reader) {
+    reader.u16();
+    check(reader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG, "guild array tag");
+    long count = reader.u32();
+    List<DecodedGuildRow> out = new ArrayList<>();
+    for (long i = 0; i < count; i++) {
+      reader.u16();
+      check(reader.u16() == WorldBossRankRoutes.GUILD_RANK_ELEM_TYPE16, "guild elem type16");
+      long rank = reader.u32();
+      long guildId = reader.u64();
+      int units = reader.u16();
+      byte[] raw = reader.bytes(units * 2);
+      String name = new String(raw, 0, Math.max(0, raw.length - 2), StandardCharsets.UTF_16LE);
+      long level = reader.u32();
+      long damage = reader.u64();
+      long members = reader.u32();
+      out.add(new DecodedGuildRow(rank, guildId, name, level, damage, members));
+    }
+    return out;
   }
 
   private static void check(boolean ok, String msg) {
