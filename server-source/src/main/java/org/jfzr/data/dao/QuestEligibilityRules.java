@@ -10,10 +10,13 @@ import java.sql.ResultSet;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Locale;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.world.quest.QuestNpcScope;
 
-final class QuestEligibilityRules {
+public final class QuestEligibilityRules {
+  private QuestEligibilityRules() {}
+
   static QuestRuntimeDao.Role role(Connection inputConnection, long roleId)
       throws Exception {
     QuestRuntimeDao.Role currentRole;
@@ -74,15 +77,15 @@ final class QuestEligibilityRules {
     return day.isBefore(legacyMonday) ? null : day.with(DayOfWeek.MONDAY).toString();
   }
 
-  static String cycle(
+  public static String cycle(
       Connection inputConnection, long cycleId, QuestRulesDao.Rule inputRule) throws Exception {
     return cycle(inputConnection, cycleId, inputRule, DailyGrants.businessDay());
   }
 
-  static String cycle(
+  public static String cycle(
       Connection inputConnection, long cycleId, QuestRulesDao.Rule inputRule, LocalDate day)
       throws Exception {
-    String currentCategory = inputRule.category();
+    String currentCategory = normalizeCategory(inputRule.category());
 
     return switch (currentCategory) {
       case "DAILY", "LIMIT_DAILY" -> day.toString();
@@ -97,6 +100,36 @@ final class QuestEligibilityRules {
                   inputRule.id()));
       default -> "once";
     };
+  }
+
+  /**
+   * 供 0x64AD（接取道具申请）复用的权威前置资格校验：复用职业、等级、周期/重复上限、前置/互斥任务与关卡许可证校验，
+   * 刻意跳过 AcceptCondition/Items 持有量门槛并允许 AcceptingItems 节点。
+   * 当 AcceptCondition/Level 为空时与主线 roleConditionFailure 契约一致，不以 rule.level() 隐式拦挡。
+   */
+  public static String acceptingItemEligibilityFailure(
+      Connection db, long owner, QuestRulesDao.Rule rule, String cycle, LocalDate day)
+      throws Exception {
+    if (rule == null) {
+      return "UNKNOWN_QUEST";
+    }
+    LocalDate effectiveDay = day == null ? DailyGrants.businessDay() : day;
+    String effectiveCycle = cycle == null ? cycle(db, owner, rule, effectiveDay) : cycle;
+    String roleFailure = roleConditionFailure(db, owner, rule, false);
+    if (!roleFailure.isEmpty()) {
+      return roleFailure;
+    }
+    String cycleFailure = cycleHistoryFailure(db, owner, rule, effectiveCycle, effectiveDay, true);
+    if (!cycleFailure.isEmpty()) {
+      return cycleFailure;
+    }
+    var accept = rule.accept();
+    String historyFailure = questHistoryFailure(db, owner, accept, true);
+    if (!historyFailure.isEmpty()) {
+      return historyFailure;
+    }
+    String licenseFailure = licenseRequirementsFailure(db, owner, accept);
+    return licenseFailure.isEmpty() ? unsupportedAcceptConditionFailure(accept, true) : licenseFailure;
   }
 
   static boolean eligible(
@@ -201,12 +234,24 @@ final class QuestEligibilityRules {
   private static String cycleHistoryFailure(
       Connection db, long owner, QuestRulesDao.Rule rule, String cycle, LocalDate day)
       throws Exception {
+    return cycleHistoryFailure(db, owner, rule, cycle, day, false);
+  }
+
+  private static String cycleHistoryFailure(
+      Connection db,
+      long owner,
+      QuestRulesDao.Rule rule,
+      String cycle,
+      LocalDate day,
+      boolean includeUnarchivedCompleted)
+      throws Exception {
     boolean blockAfterComplete =
         "once".equals(cycle) || truth(rule.accept().value("InacceptableWhenCompleted"));
-    if (blockAfterComplete && hasHistory(db, owner, rule.id())) {
+    if (blockAfterComplete
+        && hasCompletedOrArchived(db, owner, rule.id(), includeUnarchivedCompleted)) {
       return "QUEST_ALREADY_COMPLETED";
     }
-    if ("REPEAT".equals(rule.category()) && repeatLimitReached(rule, cycle)) {
+    if ("REPEAT".equals(normalizeCategory(rule.category())) && repeatLimitReached(rule, cycle)) {
       return "QUEST_REPEAT_LIMIT";
     }
     if (hasCompletedCycle(db, owner, rule, cycle, day)) {
@@ -223,13 +268,32 @@ final class QuestEligibilityRules {
     if (number(db, completed, owner, rule.id(), cycle) > 0) {
       return true;
     }
-    if (!"WEEKLY".equals(rule.category())) {
+    if (!"WEEKLY".equals(normalizeCategory(rule.category()))) {
       return false;
     }
     String legacyCycle = legacyWeeklyCycle(day);
     return legacyCycle != null
         && !legacyCycle.equals(cycle)
         && number(db, completed, owner, rule.id(), legacyCycle) > 0;
+  }
+
+  private static String normalizeCategory(String category) {
+    return category == null ? "" : category.trim().toUpperCase(Locale.ROOT);
+  }
+
+  private static boolean hasCompletedOrArchived(
+      Connection db, long owner, String questId, boolean includeUnarchivedCompleted)
+      throws Exception {
+    if (hasHistory(db, owner, questId)) {
+      return true;
+    }
+    if (!includeUnarchivedCompleted) {
+      return false;
+    }
+    String sql =
+        "SELECT EXISTS(SELECT 1 FROM character_quest WHERE character_id=? AND quest_id=?"
+            + " AND state='COMPLETED')";
+    return number(db, sql, owner, questId) != 0;
   }
 
   private static boolean repeatLimitReached(QuestRulesDao.Rule rule, String cycle) {
@@ -277,29 +341,38 @@ final class QuestEligibilityRules {
 
   static String questHistoryFailure(Connection db, long owner, QuestRulesDao.Value accept)
       throws Exception {
+    return questHistoryFailure(db, owner, accept, false);
+  }
+
+  private static String questHistoryFailure(
+      Connection db, long owner, QuestRulesDao.Value accept, boolean includeUnarchivedCompleted)
+      throws Exception {
     for (String prior : accept.child("PrecedingQuests").strings()) {
-      if (!hasHistory(db, owner, prior)) {
+      if (!hasCompletedOrArchived(db, owner, prior, includeUnarchivedCompleted)) {
         return "PRECEDING_QUEST_REQUIRED|" + prior;
       }
     }
     var alternatives = accept.child("PrecedingQuestsTypeOr").strings();
-    if (!alternatives.isEmpty() && !hasAnyHistory(db, owner, alternatives)) {
+    if (!alternatives.isEmpty()
+        && !hasAnyHistory(db, owner, alternatives, includeUnarchivedCompleted)) {
       return "PRECEDING_QUEST_OR_REQUIRED|" + String.join(",", alternatives);
     }
     String active = "SELECT COUNT(*) FROM character_quest WHERE character_id=? AND quest_id=?"
         + " AND state IN ('ACCEPTED','COMPLETABLE')";
     for (String other : accept.child("InacceptableQuests").strings()) {
-      if (hasHistory(db, owner, other) || number(db, active, owner, other) > 0) {
+      if (hasCompletedOrArchived(db, owner, other, includeUnarchivedCompleted)
+          || number(db, active, owner, other) > 0) {
         return "EXCLUSIVE_QUEST_ACTIVE|" + other;
       }
     }
     return "";
   }
 
-  private static boolean hasAnyHistory(Connection db, long owner, List<String> alternatives)
+  private static boolean hasAnyHistory(
+      Connection db, long owner, List<String> alternatives, boolean includeUnarchivedCompleted)
       throws Exception {
     for (String alternative : alternatives) {
-      if (hasHistory(db, owner, alternative)) {
+      if (hasCompletedOrArchived(db, owner, alternative, includeUnarchivedCompleted)) {
         return true;
       }
     }
@@ -313,6 +386,12 @@ final class QuestEligibilityRules {
         return "ACCEPT_ITEM_REQUIRED|" + item.getKey() + "|" + item.getValue();
       }
     }
+    String licenseFailure = licenseRequirementsFailure(db, owner, accept);
+    return licenseFailure.isEmpty() ? unsupportedAcceptConditionFailure(accept, false) : licenseFailure;
+  }
+
+  private static String licenseRequirementsFailure(
+      Connection db, long owner, QuestRulesDao.Value accept) throws Exception {
     String license = "SELECT COUNT(*) FROM character_stage_license WHERE character_id=?"
         + " AND stage_id=? AND difficulty=?";
     for (var required : accept.child("Licenses").pairs().entrySet()) {
@@ -320,7 +399,15 @@ final class QuestEligibilityRules {
         return "ACCEPT_LICENSE_REQUIRED|" + required.getKey() + "|" + required.getValue();
       }
     }
+    return "";
+  }
+
+  private static String unsupportedAcceptConditionFailure(
+      QuestRulesDao.Value accept, boolean allowAcceptingItems) {
     for (var condition : accept.children()) {
+      if (allowAcceptingItems && "AcceptingItems".equals(condition.name())) {
+        continue;
+      }
       if (!QuestRuntimeDao.KNOWN_ACCEPT_FIELDS.contains(condition.name())
           && QuestRuntimeDao.meaningful(condition)) {
         return "ACCEPT_CONDITION_UNSUPPORTED|" + condition.name();
