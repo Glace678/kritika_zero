@@ -10,6 +10,7 @@ import static org.jfzr.economy.zenith.UnifiedGameLedgerRepository.scalar;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Set;
 import org.jfzr.data.Database;
 
 public final class TownStackSaleJournal {
@@ -67,7 +68,8 @@ public final class TownStackSaleJournal {
       if (!stockOk || afterGold != Math.addExact(beforeGold, proceeds)) {
         throw new SQLException("Merchant sale state diverged");
       }
-      StockIdentity.assertStack(db, owner, before.uid(), before.item(), remaining);
+      StockIdentity.assertBagStack(
+          db, owner, before.uid(), before.item(), remaining, Set.of(StockIdentity.MERCHANT_SALE_TABLE));
       StockIdentity.assertWallet(db, owner, afterGold, dia);
       String asset = UnifiedGameLedgerRepository.item(before.item());
       var lot = new Lot(owner, vendor, ticket, before.uid(), before.item(), units, proceeds, full);
