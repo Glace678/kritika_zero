@@ -37,9 +37,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
-import org.jfzr.world.zenithboss.WorldBossCatalog;
 import org.jfzr.world.zenithboss.WorldBossQueries;
-import org.jfzr.world.zenithboss.WorldBossRankRoutes;
 import org.jfzr.world.zenithboss.WorldBossService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -118,7 +116,6 @@ public final class RankingPersistenceService {
 
   private static final int DEFAULT_WB_PAGE_SIZE = 10;
   private static final int MAX_WB_PAGE_SIZE = 100;
-  private static final long DOTNET_EPOCH_OFFSET_SECONDS = 62_135_596_800L;
 
   // 骑士团赛季归档名次默认分档金币奖励（无外部配表前的单一权威入口）
   public static final long KIRENOS_REWARD_GOLD_RANK_1 = 500_000L;
@@ -132,13 +129,6 @@ public final class RankingPersistenceService {
           + "season_key TEXT NOT NULL, character_id INTEGER NOT NULL, "
           + "claimed_rank INTEGER NOT NULL, claimed_at INTEGER NOT NULL, "
           + "PRIMARY KEY (season_key, character_id))";
-
-  private static final String WB_REWARD_CLAIMS_DDL =
-      "CREATE TABLE IF NOT EXISTS wb_reward_claims ("
-          + "instance_id INTEGER NOT NULL, character_id INTEGER NOT NULL, "
-          + "rank_pos INTEGER NOT NULL, finish_bonus INTEGER NOT NULL, "
-          + "reward_points INTEGER NOT NULL, reward_items TEXT NOT NULL, "
-          + "claimed_at INTEGER NOT NULL, PRIMARY KEY(instance_id, character_id))";
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS rank_dps_record ("
@@ -240,14 +230,7 @@ public final class RankingPersistenceService {
 
   private record WbInstanceRow(
       long instanceId, int bossIndex, int bossLevel, long maxHp, long currentHp, String status,
-      long windowEndEpoch, String finishPlayerName, int finishClassType, long killedAtEpoch) {
-    boolean claimableAt(Instant now) {
-      if ("KILLED".equals(status) || "EXPIRED".equals(status)) {
-        return true;
-      }
-      return "ACTIVE".equals(status) && now.getEpochSecond() >= windowEndEpoch;
-    }
-  }
+      long windowEndEpoch, String finishPlayerName, int finishClassType, long killedAtEpoch) {}
 
   private record WbIndivRankRow(
       int rank, long characterId, String playerName, long guildId, int classType, long totalDamage) {}
@@ -797,14 +780,6 @@ public final class RankingPersistenceService {
     }
     if (op == OP_WB_CONTRIB) {
       fillWorldBossContribution(dao, packet.body(), overrides);
-      return;
-    }
-    if (op == OP_WB_RESULT) {
-      fillWorldBossResult(dao, characterId, overrides);
-      return;
-    }
-    if (op == OP_WB_DMG_REWARD) {
-      handleWorldBossDamageReward(dao, characterId, overrides);
       return;
     }
     if (op == OP_MENTOR_TOP100 || op == OP_MENTOR_MY) {
@@ -2170,105 +2145,6 @@ public final class RankingPersistenceService {
     }
   }
 
-  private static void fillWorldBossResult(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    putEmptyWbResult(overrides);
-    try (Connection conn = dao.database().open()) {
-      WbInstanceRow inst = queryLatestWbInstance(conn, Instant.now());
-      if (inst == null) {
-        return;
-      }
-      long hpPercent = inst.maxHp() > 0L
-          ? Math.min(100L, Math.max(0L, (inst.currentHp() * 100L) / inst.maxHp()))
-          : 0L;
-      long updateEpoch = inst.killedAtEpoch() > 0L ? inst.killedAtEpoch() : inst.windowEndEpoch();
-      overrides.put("Index", (long) inst.bossIndex());
-      overrides.put("Level", (long) inst.bossLevel());
-      overrides.put("HpPercent", hpPercent);
-      overrides.put("PlayerName", inst.finishPlayerName());
-      overrides.put("ClassType", inst.finishClassType());
-      overrides.put("IsOvercome", "KILLED".equals(inst.status()));
-      overrides.put("UpdateTime", toDotNetTicks(updateEpoch));
-
-      long indivTotal = countWbContributors(conn, inst.instanceId());
-      int indivRank = queryWbIndividualRank(conn, inst.instanceId(), characterId);
-      long indivDmg = queryWbPlayerDamage(conn, inst.instanceId(), characterId);
-      overrides.put("Rank_10", (long) indivRank);
-      overrides.put("TotalRank_11", indivTotal);
-      overrides.put("Contribute_12", indivDmg);
-
-      if (PvpMatchService.hasTable(conn, "game_guild")) {
-        List<WbGuildRankRow> guilds = queryWbGuildRanks(conn, inst.instanceId());
-        long guildId = resolvePlayerGuildIdForWb(conn, inst.instanceId(), characterId);
-        WbGuildRankRow mine = findGuildRankRow(guilds, guildId);
-        overrides.put("Rank_14", mine == null ? 0L : (long) mine.rank());
-        overrides.put("TotalRank_15", (long) guilds.size());
-        overrides.put("Contribute_16", mine == null ? 0L : mine.totalDamage());
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to query world boss result", failure);
-    }
-  }
-
-  private static void handleWorldBossDamageReward(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    overrides.put("Result", 1);
-    overrides.put("Hp", 0L);
-    if (characterId <= 0) {
-      return;
-    }
-    Instant now = Instant.now();
-    WbInstanceRow inst;
-    long playerDamage;
-    boolean hasClaimsTable;
-    try (Connection conn = dao.database().open()) {
-      inst = queryLatestWbInstance(conn, now);
-      if (inst == null) {
-        return;
-      }
-      long hpClamped = Math.min(Math.max(0L, inst.currentHp()), 0xFFFF_FFFFL);
-      overrides.put("Hp", hpClamped);
-      if (!inst.claimableAt(now)) {
-        overrides.put("Result", 2);
-        return;
-      }
-      playerDamage = queryWbPlayerDamage(conn, inst.instanceId(), characterId);
-      if (playerDamage <= 0L) {
-        overrides.put("Result", 3);
-        return;
-      }
-      hasClaimsTable = PvpMatchService.hasTable(conn, "wb_reward_claims");
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to inspect world boss reward eligibility", failure);
-    }
-    WorldBossCatalog catalog = WorldBossRankRoutes.loadConfiguredCatalog().orElse(null);
-    if (catalog == null || !catalog.enabled()) {
-      overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
-      return;
-    }
-    if (!hasClaimsTable) {
-      dao.runAtomic(true, conn -> {
-        try (Statement stmt = conn.createStatement()) {
-          stmt.execute(WB_REWARD_CLAIMS_DDL);
-        }
-        return null;
-      });
-    }
-    try {
-      WorldBossService.RewardClaimResult claim =
-          WorldBossQueries.claimReward(dao.database(), inst.instanceId(), characterId, catalog, now);
-      if (claim.claimed()) {
-        overrides.put("Result", 0);
-      } else if ("catalog_unavailable".equals(claim.reason())) {
-        overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
-      } else {
-        overrides.put("Result", claim.alreadyClaimed() ? 4 : 1);
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to claim world boss reward", failure);
-    }
-  }
-
   private static void fillMentorRankOverrides(
       P12WaveStateDao dao, int characterId, boolean top100, Map<String, Object> overrides) {
     overrides.put("Result", 0);
@@ -2711,21 +2587,6 @@ public final class RankingPersistenceService {
     }
   }
 
-  private static long queryWbPlayerDamage(
-      Connection conn, long instanceId, int characterId) throws SQLException {
-    if (characterId <= 0) {
-      return 0L;
-    }
-    String sql = "SELECT total_damage FROM wb_damage_log WHERE instance_id=? AND character_id=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
   private static List<WbIndivRankRow> queryWbIndividualPage(
       Connection conn, long instanceId, int limit, long offset) throws SQLException {
     if (limit <= 0 || offset < 0L) {
@@ -2753,19 +2614,16 @@ public final class RankingPersistenceService {
 
   private static List<WbGuildRankRow> queryWbGuildRanks(Connection conn, long instanceId)
       throws SQLException {
-    boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
     boolean hasGuilds = PvpMatchService.hasTable(conn, "game_guild");
-    String guildExpr = hasMembers ? "COALESCE(gm.guild_id, d.guild_id)" : "d.guild_id";
-    String joinClause = (hasMembers ? "LEFT JOIN guild_member gm ON gm.character_id=d.character_id " : "")
-        + (hasGuilds ? "LEFT JOIN game_guild g ON g.id=" + guildExpr : "");
+    String joinClause = hasGuilds ? "LEFT JOIN game_guild g ON g.id=d.guild_id " : "";
     String nameExpr = hasGuilds ? "COALESCE(g.guild_id, '')" : "''";
     String levelExpr = hasGuilds ? "COALESCE(g.level, 0)" : "0";
-    String sql = "SELECT " + guildExpr + " AS gid, " + nameExpr + ", " + levelExpr + ", "
+    String sql = "SELECT d.guild_id, " + nameExpr + ", " + levelExpr + ", "
         + "SUM(d.total_damage) AS total_damage, COUNT(DISTINCT d.character_id) AS member_cnt "
-        + "FROM wb_damage_log d " + joinClause + " "
-        + "WHERE d.instance_id=? AND d.total_damage>0 AND " + guildExpr + ">0 "
-        + "GROUP BY gid, " + nameExpr + ", " + levelExpr + " "
-        + "ORDER BY total_damage DESC, MIN(d.updated_at) ASC, gid ASC";
+        + "FROM wb_damage_log d " + joinClause
+        + "WHERE d.instance_id=? AND d.total_damage>0 AND d.guild_id>0 "
+        + "GROUP BY d.guild_id, " + nameExpr + ", " + levelExpr + " "
+        + "ORDER BY total_damage DESC, MAX(d.updated_at) ASC, d.guild_id ASC";
     List<WbGuildRankRow> out = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
@@ -2779,39 +2637,6 @@ public final class RankingPersistenceService {
       }
     }
     return List.copyOf(out);
-  }
-
-  private static long resolvePlayerGuildIdForWb(
-      Connection conn, long instanceId, int characterId) throws SQLException {
-    if (characterId <= 0) {
-      return 0L;
-    }
-    if (PvpMatchService.hasTable(conn, "guild_member")) {
-      Integer memberGuild = loadCharacterGuildId(conn, characterId);
-      if (memberGuild != null && memberGuild > 0) {
-        return memberGuild;
-      }
-    }
-    String sql = "SELECT guild_id FROM wb_damage_log WHERE instance_id=? AND character_id=? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, instanceId);
-      ps.setLong(2, characterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static WbGuildRankRow findGuildRankRow(List<WbGuildRankRow> rows, long guildId) {
-    if (guildId <= 0L) {
-      return null;
-    }
-    for (WbGuildRankRow row : rows) {
-      if (row.guildId() == guildId) {
-        return row;
-      }
-    }
-    return null;
   }
 
   private static ContainerPayload encodeWbIndividualRanks(List<WbIndivRankRow> rows) {
@@ -2888,22 +2713,6 @@ public final class RankingPersistenceService {
     overrides.put("Ranks", ContainerPayload.arrayOf(List.of(), 0));
   }
 
-  private static void putEmptyWbResult(Map<String, Object> overrides) {
-    overrides.put("Index", 0L);
-    overrides.put("Level", 0L);
-    overrides.put("HpPercent", 0L);
-    overrides.put("PlayerName", "");
-    overrides.put("ClassType", 0);
-    overrides.put("IsOvercome", Boolean.FALSE);
-    overrides.put("UpdateTime", 0L);
-    overrides.put("Rank_10", 0L);
-    overrides.put("TotalRank_11", 0L);
-    overrides.put("Contribute_12", 0L);
-    overrides.put("Rank_14", 0L);
-    overrides.put("TotalRank_15", 0L);
-    overrides.put("Contribute_16", 0L);
-  }
-
   private static int clampWbPageSize(int requested) {
     if (requested <= 0) {
       return DEFAULT_WB_PAGE_SIZE;
@@ -2948,12 +2757,5 @@ public final class RankingPersistenceService {
       return false;
     }
     return STAGE_GROUP_PATTERN.matcher(seasonKey).matches();
-  }
-
-  private static long toDotNetTicks(long epochSeconds) {
-    if (epochSeconds <= 0L) {
-      return 0L;
-    }
-    return (epochSeconds + DOTNET_EPOCH_OFFSET_SECONDS) * 10_000_000L;
   }
 }

@@ -618,19 +618,19 @@ public final class WorldBossMentorKirenosRankRegression {
         List<DecodedWbGuild> tieGuilds = readWbGuildArray(tieGuildReader);
         check(tieGuildReader.remaining() == 0 && tieGuilds.size() == 2,
             "0x0806 tie-break 2 guilds");
-        check(tieGuilds.get(0).rank() == 1L && tieGuilds.get(0).guildId() == 100L
-            && "EarlyLowLvl".equals(tieGuilds.get(0).name()) && tieGuilds.get(0).damage() == 50000L,
-            "0x0806 tie-break rank1=EarlyLowLvl (MIN(updated_at)=1000)");
-        check(tieGuilds.get(1).rank() == 2L && tieGuilds.get(1).guildId() == 200L
-            && "LateHighLvl".equals(tieGuilds.get(1).name()) && tieGuilds.get(1).damage() == 50000L,
-            "0x0806 tie-break rank2=LateHighLvl (MIN(updated_at)=2000)");
+        check(tieGuilds.get(0).rank() == 1L && tieGuilds.get(0).guildId() == 200L
+            && "LateHighLvl".equals(tieGuilds.get(0).name()) && tieGuilds.get(0).damage() == 50000L,
+            "0x0806 tie-break rank1=LateHighLvl (MAX(updated_at)=2000)");
+        check(tieGuilds.get(1).rank() == 2L && tieGuilds.get(1).guildId() == 100L
+            && "EarlyLowLvl".equals(tieGuilds.get(1).name()) && tieGuilds.get(1).damage() == 50000L,
+            "0x0806 tie-break rank2=EarlyLowLvl (MAX(updated_at)=3000)");
 
         Map<String, Object> earlyResult = dispatchAndDecode(
             clampDb, earlyActor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
         Map<String, Object> lateResult = dispatchAndDecode(
             clampDb, lateActor, RankingPersistenceService.OP_WB_RESULT, new byte[0]);
-        check(asLong(earlyResult, "Rank_14") == 1L && asLong(lateResult, "Rank_14") == 2L,
-            "0xB010 guild rank matches 0x0806 on tie (EarlyLowLvl=1, LateHighLvl=2)");
+        check(asLong(lateResult, "Rank_14") == 1L && asLong(earlyResult, "Rank_14") == 2L,
+            "0xB010 guild rank matches 0x0806 on tie (LateHighLvl=1, EarlyLowLvl=2)");
       } finally {
         P12WaveRouter.shutdownBatchEngine(clampDb);
       }
