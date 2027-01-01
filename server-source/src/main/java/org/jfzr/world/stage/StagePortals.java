@@ -16,8 +16,28 @@ import org.jfzr.world.stage.StageGraph.Endpoint;
 
 public final class StagePortals {
   public static final double DEFAULT_GATE_RADIUS = 2.0;
+  public static final double DEFAULT_GATE_REACH_TOLERANCE = 4.5;
 
   private StagePortals() {}
+
+  /** 检查关卡图是否包含指定扇区与传送门的静态二维坐标几何。 */
+  public static boolean hasGateGeometry(StageGraph stage, String sectorId, String gateId) {
+    if (stage == null || sectorId == null || gateId == null) {
+      return false;
+    }
+    var sector = stage.sectors().get(sectorId);
+    if (sector == null) {
+      return false;
+    }
+    var gate = sector.gates().get(gateId);
+    return gate != null && gate.position() != null;
+  }
+
+  /** 使用默认过门近距容差校验坐标是否位于指定传送门的可达二维半径内。 */
+  public static boolean withinGateReach(
+      StageGraph stage, String sectorId, String gateId, double x, double z) {
+    return withinGateReach(stage, sectorId, gateId, x, z, DEFAULT_GATE_REACH_TOLERANCE);
+  }
 
   /** 校验坐标是否位于指定传送门的可达二维半径（门半径与容差之和）内；缺省或零半径按安全正容差兜底。 */
   public static boolean withinGateReach(

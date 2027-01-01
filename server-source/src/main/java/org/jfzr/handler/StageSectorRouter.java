@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Arrays;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.MonsterExperienceSync;
@@ -23,6 +24,7 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.util.Hex;
+import org.jfzr.world.stage.StagePortals;
 import static org.jfzr.handler.GameHandler.log;
 
 public final class StageSectorRouter {
@@ -126,6 +128,9 @@ public final class StageSectorRouter {
           clientSession.characterId(), stageId, sectorId, gateId);
       return;
     }
+    if (event.stepIn() && !withinGateReach(game, clientSession, stageId, sectorId, gateId, "0x75AA")) {
+      return;
+    }
     long charId = clientSession.characterId();
     String effect = resolveLocationEffect(game, stageId, sectorId, gateId);
     WarpGateState state = new WarpGateState(
@@ -155,10 +160,36 @@ public final class StageSectorRouter {
       return false;
     }
     var stageGraph = game.ctx.stageInfos().catalog().stage(lookupStage);
-    if (org.jfzr.world.stage.StagePortals.hasGate(stageGraph, lookupSector, gateId)) {
+    if (StagePortals.hasGate(stageGraph, lookupSector, gateId)) {
       return true;
     }
     return hasStaticWarpGate(game, lookupStage, lookupSector, gateId);
+  }
+
+  private static boolean withinGateReach(
+      GameHandler game, Session session, String stageId, String sectorId, String gateId, String op) {
+    String lookupStage = stageId;
+    String lookupSector = sectorId;
+    var room = session.stageRoom().combat();
+    if (room.hasTower()) {
+      var source = room.tower().source();
+      lookupStage = source.stage();
+      lookupSector = source.sector();
+    }
+    var stageGraph = game.ctx.stageInfos().catalog().stage(lookupStage);
+    if (!StagePortals.hasGateGeometry(stageGraph, lookupSector, gateId)) {
+      log.warn("[Game] Missing static gate geometry for {} fallback charId={} stageId={} sectorId={} gateId={}",
+          op, session.characterId(), lookupStage, lookupSector, gateId);
+      return true;
+    }
+    float[] pos = session.scenePosition();
+    if (pos == null || pos.length < 3
+        || !StagePortals.withinGateReach(stageGraph, lookupSector, gateId, pos[0], pos[2])) {
+      log.warn("[Game] Rejected remote warp {} charId={} stageId={} sectorId={} gateId={} pos={}",
+          op, session.characterId(), lookupStage, lookupSector, gateId, Arrays.toString(pos));
+      return false;
+    }
+    return true;
   }
 
   private static boolean hasStaticWarpGate(
@@ -286,6 +317,9 @@ public final class StageSectorRouter {
     var room = session.stageRoom().combat();
     var tower = room.hasTower() ? room.tower() : null;
     if (tower != null) {
+      if (!withinGateReach(game, session, stage, sector, gate, "0xD753")) {
+        return;
+      }
       advanceTower(game, session, room, tower, gate);
       return;
     }
@@ -294,6 +328,9 @@ public final class StageSectorRouter {
       log.debug("[Game] Gate {} held at {}/{}: reason={}, alive={}, pending={}, entry={}",
           gate, stage, sector, reason, room.sectorAliveCount(), room.pendingAliveCount(),
           room.sectorEntryGeneration());
+      return;
+    }
+    if (!withinGateReach(game, session, stage, sector, gate, "0xD753")) {
       return;
     }
     var previous = session.stageRoom().transfers().previous(session, gate);
