@@ -442,6 +442,300 @@ public final class PartyLifecycleObserverAndMazeRegression {
     }
   }
 
+  /** 判据 6：生产带 stage 前缀清图键可结算通关并持久化解锁 step=2，且 reconcileActiveRunLocked 可提前锁存。 */
+  private static void testPrefixedBossClearKeyAndEarlyLatch() throws Exception {
+    StageReferences.Maze maze = makeMazeConfig(1, 0);
+    Path tmpDir = Files.createTempDirectory("party-maze-prefixed-");
+    Path dbPath = tmpDir.resolve("party_maze_prefixed.db");
+    try (Database db = new Database(dbPath.toString())) {
+      PartyMazeProgressStore store = new PartyMazeProgressStore(db);
+      SessionManager sm = new SessionManager();
+      AtomicLong clockNs = new AtomicLong(80_000_000_000L);
+      AtomicLong clockMs = new AtomicLong(8_000_000L);
+      Map<Integer, String> hashToId = Map.of(30001, "ParallelMaze_Stage", 30002, "MazeSourceStage");
+      PartyRuntimeService parties =
+          new PartyRuntimeService(
+              sm,
+              new RoomInviteLobbyService(),
+              st -> true,
+              (peer, pkt) -> {},
+              null,
+              hashToId,
+              maze,
+              null,
+              PartyRuntimeService.buildMazeEligibility(maze, store, s -> 50_000L),
+              PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+              clockNs::get,
+              clockMs::get,
+              null,
+              store,
+              false);
+
+      Session alice = makeSession(sm, 201, "AlicePrefixed", "TownA");
+      int serial =
+          parties
+              .createParty(alice, "PrefixedMaze", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+              .party()
+              .partySerial();
+      check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+      check(parties.startEnterWaiting(alice, 1).status() == Status.OK, "step=1 allowed");
+
+      alice.dungeonRunId("maze-prefixed-1");
+      alice.villageEntry(false);
+      alice.currentStage("MazeSourceStage");
+      alice.combatSector("S2");
+      clockNs.addAndGet(2_000_000_000L);
+      clockMs.addAndGet(2_000L);
+      parties.tickMaintenance();
+
+      // 生产格式：stage + "/" + bossSectorId
+      alice.clearedSectors().add("MazeSourceStage/BossSector");
+      check(
+          PartyRuntimeService.matchesClearedSector(
+              alice.clearedSectors(), "MazeSourceStage", "BossSector"),
+          "matchesClearedSector recognizes stage/sector format");
+      check(
+          PartyRuntimeService.matchesClearedSector(Set.of("OtherStage/BossSector"), "MazeSourceStage", "BossSector"),
+          "matchesClearedSector recognizes /sector suffix");
+      check(
+          PartyRuntimeService.matchesClearedSector(Set.of("BossSector"), "MazeSourceStage", "BossSector"),
+          "matchesClearedSector retains bare sector compatibility");
+
+      // 在下一次 tick 前通过 startEnterWaiting 触发 reconcileActiveRunLocked，提前锁存 bossClearedObserved
+      parties.startEnterWaiting(alice, 1);
+      check(
+          parties.dungeonSync().isMazeBossClearedObserved(serial),
+          "reconcileActiveRunLocked latched bossClearedObserved for prefixed key");
+
+      // 模拟回城清空 clearedSectors
+      alice.clearedSectors().clear();
+      alice.dungeonRunId(null);
+      alice.villageEntry(true);
+      alice.currentStage("TownA");
+      clockNs.addAndGet(2_000_000_000L);
+      clockMs.addAndGet(2_000L);
+      check(parties.tickMaintenance() == 1, "prefixed clear run settled on return to town");
+      var settledSnap = parties.dungeonSync().getMazeRunSnapshot(serial);
+      check(settledSnap != null && settledSnap.cleared(), "prefixed key settled cleared=true");
+
+      PartyMazeProgressStore reloaded = new PartyMazeProgressStore(db);
+      check(reloaded.maxUnlockedStep(201, maze) == 2, "prefixed clear persisted step=2 in SQLite");
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath.toString() + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath.toString() + "-shm"));
+      Files.deleteIfExists(tmpDir);
+    }
+  }
+
+  /** 判据 7：多人分处 S2/S3 静止超过 30 分钟不发生异扇区乒乓且正常触发 STALE_IDLE_TIMEOUT 回收。 */
+  private static void testDifferentSectorsAntiPingPongAndIdleTimeout() {
+    StageReferences.Maze baseMaze = makeMazeConfig(1, 0);
+    StageReferences.Branch threeSectorBranch =
+        new StageReferences.Branch("MazeSourceStage", "BossSector", List.of("S1", "S2", "S3"), Set.of());
+    StageReferences.Maze maze =
+        new StageReferences.Maze(
+            baseMaze.id(),
+            baseMaze.seconds(),
+            baseMaze.openingPoints(),
+            List.of(threeSectorBranch),
+            baseMaze.steps(),
+            baseMaze.rules());
+
+    SessionManager sm = new SessionManager();
+    AtomicLong clockNs = new AtomicLong(100_000_000_000L);
+    AtomicLong clockMs = new AtomicLong(10_000_000L);
+    Map<Integer, String> hashToId = Map.of(30001, "ParallelMaze_Stage", 30002, "MazeSourceStage");
+    PartyRuntimeService parties =
+        new PartyRuntimeService(
+            sm,
+            new RoomInviteLobbyService(),
+            st -> true,
+            (peer, pkt) -> {},
+            null,
+            hashToId,
+            maze,
+            null,
+            s -> new PartyRuntimeService.MemberMazeEligibility(50_000L, 3),
+            PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+            clockNs::get,
+            clockMs::get);
+    List<String> abortedReasons = new ArrayList<>();
+    parties.setDungeonEventListener(
+        new PartyDungeonSync.DungeonEventListener() {
+          @Override
+          public void onRunAborted(PartyDungeonSync.RunSnapshot run, String reason) {
+            abortedReasons.add(reason);
+          }
+        });
+
+    Session alice = makeSession(sm, 301, "AliceSplit", "TownA");
+    Session bob = makeSession(sm, 302, "BobSplit", "TownA");
+    int serial =
+        parties
+            .createParty(alice, "SplitParty", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+            .party()
+            .partySerial();
+    check(parties.invite(alice, "BobSplit").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.setReady(bob, true).status() == Status.OK, "Bob ready");
+    check(parties.startEnterWaiting(alice, 1).status() == Status.OK, "maze run started");
+
+    alice.dungeonRunId("maze-split-1");
+    alice.villageEntry(false);
+    alice.currentStage("MazeSourceStage");
+    alice.combatSector("S2");
+    bob.dungeonRunId("maze-split-1");
+    bob.villageEntry(false);
+    bob.currentStage("MazeSourceStage");
+    bob.combatSector("S3");
+
+    // 前两次 2 秒 tick 依次观测到队长 S2 与队员 S3
+    for (int i = 0; i < 2; i++) {
+      clockNs.addAndGet(2_000_000_000L);
+      clockMs.addAndGet(2_000L);
+      parties.tickMaintenance();
+    }
+    var afterInitialSnap = parties.dungeonSync().getMazeRunSnapshot(serial);
+    check(afterInitialSnap != null, "maze snapshot present after initial sector observation");
+    int stableStageIndex = afterInitialSnap.currentStageIndex();
+    check(stableStageIndex == 2, "expected stage index 2 after observing S2 and S3, got " + stableStageIndex);
+
+    // 连续每 2 秒 tick 超过 RUN_MAX_IDLE_TTL_NS（30 分钟 = 900 次 2 秒 tick）
+    int totalIdleTicks = (int) (PartyModels.RUN_MAX_IDLE_TTL_NS / 2_000_000_000L) + 2;
+    boolean reclaimed = false;
+    for (int i = 0; i < totalIdleTicks; i++) {
+      clockNs.addAndGet(2_000_000_000L);
+      clockMs.addAndGet(2_000L);
+      int events = parties.tickMaintenance();
+      var snap = parties.dungeonSync().getMazeRunSnapshot(serial);
+      check(
+          snap != null && snap.currentStageIndex() == stableStageIndex,
+          "currentStageIndex must not ping-pong during idle ticks");
+      if (!parties.dungeonSync().hasActiveRun(serial)) {
+        check(events >= 1, "reclaim tick reports termination event");
+        reclaimed = true;
+        break;
+      }
+    }
+    check(reclaimed, "split-sector idle maze run must be reclaimed by STALE_IDLE_TIMEOUT");
+    check(
+        abortedReasons.equals(List.of("STALE_IDLE_TIMEOUT")),
+        "expected single STALE_IDLE_TIMEOUT abort, got: " + abortedReasons);
+  }
+
+  /** 判据 8：普通扇区清空按原版规则累计积分并开放 Boss，RouteSession 锁定单次 Boss 进入且单扇区耗尽安全返回 null。 */
+  private static void testMazeScoringBossUnlockAndSingleSectorExhaustion() {
+    StageReferences.Maze maze = makeMazeConfig(1, 0);
+    SessionManager sm = new SessionManager();
+    AtomicLong clockNs = new AtomicLong(200_000_000_000L);
+    AtomicLong clockMs = new AtomicLong(20_000_000L);
+    Map<Integer, String> hashToId = Map.of(30001, "ParallelMaze_Stage", 30002, "MazeSourceStage");
+    PartyRuntimeService parties =
+        new PartyRuntimeService(
+            sm,
+            new RoomInviteLobbyService(),
+            st -> true,
+            (peer, pkt) -> {},
+            null,
+            hashToId,
+            maze,
+            null,
+            s -> new PartyRuntimeService.MemberMazeEligibility(50_000L, 3),
+            PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+            clockNs::get,
+            clockMs::get);
+
+    Session alice = makeSession(sm, 401, "AliceScore", "TownA");
+    int serial =
+        parties
+            .createParty(alice, "ScoreParty", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+            .party()
+            .partySerial();
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+    check(parties.startEnterWaiting(alice, 1).status() == Status.OK, "maze run started");
+
+    alice.dungeonRunId("maze-score-1");
+    alice.villageEntry(false);
+    alice.currentStage("MazeSourceStage");
+    alice.combatSector("S1");
+
+    // 清空 S1 -> 按 clearPoints=50 计分，尚未达 openingPoints=100
+    alice.clearedSectors().add("MazeSourceStage/S1");
+    clockNs.addAndGet(2_000_000_000L);
+    clockMs.addAndGet(2_000L);
+    parties.tickMaintenance();
+    var afterS1 = parties.dungeonSync().getMazeRunSnapshot(serial);
+    check(
+        afterS1 != null && afterS1.confirmedPoints() == 50 && !afterS1.bossUnlocked(),
+        "clearing S1 grants clearPoints=50, got: " + (afterS1 == null ? "null" : afterS1.confirmedPoints()));
+
+    // 重复 tick 不应重复计分
+    clockNs.addAndGet(2_000_000_000L);
+    clockMs.addAndGet(2_000L);
+    parties.tickMaintenance();
+    var afterRepeat = parties.dungeonSync().getMazeRunSnapshot(serial);
+    check(afterRepeat != null && afterRepeat.confirmedPoints() == 50, "already-cleared S1 not double-counted");
+
+    // 清空 S2 -> 再得 clearPoints=50，总计 100 >= openingPoints=100，开放并进入 BossSector
+    alice.clearedSectors().add("MazeSourceStage/S2");
+    clockNs.addAndGet(2_000_000_000L);
+    clockMs.addAndGet(2_000L);
+    parties.tickMaintenance();
+    var afterS2 = parties.dungeonSync().getMazeRunSnapshot(serial);
+    check(
+        afterS2 != null
+            && afterS2.confirmedPoints() == 100
+            && afterS2.bossUnlocked()
+            && "BossSector".equals(afterS2.currentSectorId()),
+        "clearing S2 reaches openingPoints=100 and enters BossSector");
+
+    // Boss 单次进入锁：重复进入 Boss 或随机推进均返回 null
+    check(
+        parties.dungeonSync().advanceMazeStage(serial, "BossSector", 0, clockMs.get() + 1_000L) == null,
+        "boss sector cannot be re-entered explicitly");
+    check(
+        parties.dungeonSync().advanceMazeStage(serial, null, 0, clockMs.get() + 2_000L) == null,
+        "boss sector cannot be re-entered via RouteSession.next");
+
+    // 验证单扇区配置耗尽时安全返回 null 而不抛出异常
+    StageReferences.Branch singleBranch =
+        new StageReferences.Branch("MazeSourceStage", "BossSector", List.of("OnlyS1"), Set.of());
+    StageReferences.Maze singleMaze =
+        new StageReferences.Maze(
+            maze.id(), maze.seconds(), maze.openingPoints(), List.of(singleBranch), maze.steps(), maze.rules());
+    SessionManager sm2 = new SessionManager();
+    PartyRuntimeService singleSvc =
+        new PartyRuntimeService(
+            sm2,
+            new RoomInviteLobbyService(),
+            st -> true,
+            (peer, pkt) -> {},
+            null,
+            hashToId,
+            singleMaze,
+            null,
+            s -> new PartyRuntimeService.MemberMazeEligibility(50_000L, 3),
+            PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+            clockNs::get,
+            clockMs::get);
+    Session solo = makeSession(sm2, 402, "SoloExhaust", "TownA");
+    int singleSerial =
+        singleSvc
+            .createParty(solo, "SingleSector", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+            .party()
+            .partySerial();
+    check(singleSvc.setReady(solo, true).status() == Status.OK, "solo ready");
+    check(singleSvc.startEnterWaiting(solo, 1).status() == Status.OK, "single-sector maze started");
+    check(
+        singleSvc.dungeonSync().advanceMazeStage(singleSerial, null, 20, clockMs.get() + 1_000L) != null,
+        "first draw on single-sector route succeeds");
+    check(
+        singleSvc.dungeonSync().advanceMazeStage(singleSerial, null, 20, clockMs.get() + 2_000L) == null,
+        "second normal draw on single-sector route safely returns null on IllegalStateException");
+  }
+
   public static void main(String[] args) throws Exception {
     testFastClearWithinFiveMinutesDoesNotLockParty();
     testTouchMemberInDungeonSetsObservedFlag();
@@ -449,6 +743,9 @@ public final class PartyLifecycleObserverAndMazeRegression {
     testTrulyStuckRunAbortedAfterThirtyMinutes();
     testMazeEligibilityAndProgressPersistence();
     testCompositeListenersAndObserverLifecycle();
-    System.out.println("PASS: PartyLifecycleObserverAndMazeRegression (all 6 cases)");
+    testPrefixedBossClearKeyAndEarlyLatch();
+    testDifferentSectorsAntiPingPongAndIdleTimeout();
+    testMazeScoringBossUnlockAndSingleSectorExhaustion();
+    System.out.println("PASS: PartyLifecycleObserverAndMazeRegression (all 9 cases)");
   }
 }

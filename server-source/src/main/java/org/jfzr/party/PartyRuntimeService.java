@@ -106,7 +106,7 @@ public final class PartyRuntimeService implements AutoCloseable {
   private record ActiveRunDisconnectOutcome(
       PartySnapshot graceSnap, PartyDungeonSync.RunTermination runTermination) {}
 
-  private record MazeAdvanceTask(int partySerial, String nextSector, long nowMs) {}
+  private record MazeAdvanceTask(int partySerial, String nextSector, int gainedPoints, long nowMs) {}
 
   private record MazeSettleTask(int partySerial, boolean cleared, long nowMs) {}
 
@@ -1597,7 +1597,7 @@ public final class PartyRuntimeService implements AutoCloseable {
     p.enterWaiting = true;
     p.enterWaitingStartedAtNs = nowNs;
     p.parallelMazeStep = parallelMazeStep;
-    EnterCompletion completed = tryCompleteEnterWaitingLocked(p);
+    EnterCompletion completed = tryCompleteEnterWaitingLocked(p, precomputed);
     PartySnapshot snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
     return new StartEnterOutcome(snap, pruned, completed, null, false, p.serial);
   }
@@ -1727,12 +1727,28 @@ public final class PartyRuntimeService implements AutoCloseable {
         session.receivedFrames(), session.combatHits(), session.combatSector(), clearedCount);
   }
 
+  static boolean matchesClearedSector(
+      Set<String> cleared, String expectedStage, String sectorId) {
+    return PartyDungeonSync.matchesClearedSector(cleared, expectedStage, sectorId);
+  }
+
+  private static String resolveExpectedMazeStage(String branchStage, Session session) {
+    if (branchStage != null && !branchStage.isBlank()) {
+      return branchStage;
+    }
+    return session == null ? null : session.currentStage();
+  }
+
   static PartyDungeonSync.RunTermination reconcileActiveRunLocked(
       PartyState state, MutableParty p, long nowNs) {
     if (p == null || !state.dungeonSync.hasActiveRun(p.serial)) {
       return null;
     }
     String launchVillage = state.dungeonSync.launchVillage(p.serial);
+    String bossSectorId = state.dungeonSync.mazeBossSectorId(p.serial);
+    String branchStage = state.dungeonSync.mazeBranchStage(p.serial);
+    boolean bossCleared =
+        bossSectorId != null && state.dungeonSync.isMazeBossClearedObserved(p.serial);
     int onlineCount = 0;
     int offlineGraceCount = 0;
     boolean anyInDungeon = false;
@@ -1747,6 +1763,15 @@ public final class PartyRuntimeService implements AutoCloseable {
         continue;
       }
       onlineCount++;
+      if (bossSectorId != null
+          && !bossCleared
+          && matchesClearedSector(
+              session.clearedSectors(),
+              resolveExpectedMazeStage(branchStage, session),
+              bossSectorId)) {
+        state.dungeonSync.markMazeBossClearedObserved(p.serial);
+        bossCleared = true;
+      }
       boolean inDungeon = isMemberSessionInDungeon(session, launchVillage);
       if (hasActiveDungeonRun(session)) {
         anyHasRunId = true;
@@ -1922,7 +1947,8 @@ public final class PartyRuntimeService implements AutoCloseable {
       state.broadcast(snap, PartyModels.encodeCancelWaiting(), -1);
     }
     for (MazeAdvanceTask adv : mazeAdvances) {
-      state.dungeonSync.advanceMazeStage(adv.partySerial(), adv.nextSector(), 0, adv.nowMs());
+      state.dungeonSync.advanceMazeStage(
+          adv.partySerial(), adv.nextSector(), adv.gainedPoints(), adv.nowMs());
     }
     int settledCount = 0;
     for (MazeSettleTask settle : mazeSettlements) {
@@ -1967,34 +1993,45 @@ public final class PartyRuntimeService implements AutoCloseable {
       List<MazeSettleTask> mazeSettlements) {
     String launchVillage = state.dungeonSync.launchVillage(p.serial);
     String bossSectorId = state.dungeonSync.mazeBossSectorId(p.serial);
-    PartyDungeonSync.MazeRunSnapshot mazeSnap = state.dungeonSync.getMazeRunSnapshot(p.serial);
+    String branchStage = state.dungeonSync.mazeBranchStage(p.serial);
     boolean anyInDungeon = false;
     boolean bossCleared = state.dungeonSync.isMazeBossClearedObserved(p.serial);
-    String observedSector = null;
+    int gainedPoints = 0;
+    String leaderSector = null;
+    String fallbackSector = null;
     for (MutableMember m : p.members.values()) {
       Session session = state.findSessionByCharId(m.charId);
       if (session == null) {
         continue;
       }
       Set<String> cleared = session.clearedSectors();
-      if (bossSectorId != null && cleared != null && cleared.contains(bossSectorId)) {
+      String expectedStage = resolveExpectedMazeStage(branchStage, session);
+      if (bossSectorId != null
+          && !bossCleared
+          && matchesClearedSector(cleared, expectedStage, bossSectorId)) {
         state.dungeonSync.markMazeBossClearedObserved(p.serial);
         bossCleared = true;
       }
-      if (isMemberSessionInDungeon(session, launchVillage)) {
-        anyInDungeon = true;
-        String sector = session.combatSector();
-        if (observedSector == null
-            && sector != null
-            && !sector.isBlank()
-            && (mazeSnap == null || !sector.equals(mazeSnap.currentSectorId()))) {
-          observedSector = sector;
-        }
+      gainedPoints +=
+          state.dungeonSync.collectNewlyClearedMazePoints(p.serial, cleared, expectedStage, nowMs);
+      if (!isMemberSessionInDungeon(session, launchVillage)) {
+        continue;
+      }
+      anyInDungeon = true;
+      String sector = session.combatSector();
+      if (!state.dungeonSync.isUnvisitedMazeSector(p.serial, sector)) {
+        continue;
+      }
+      if (m.charId == p.leaderCharId && leaderSector == null) {
+        leaderSector = sector;
+      } else if (fallbackSector == null) {
+        fallbackSector = sector;
       }
     }
     if (anyInDungeon) {
-      if (observedSector != null) {
-        mazeAdvances.add(new MazeAdvanceTask(p.serial, observedSector, nowMs));
+      String observedSector = leaderSector != null ? leaderSector : fallbackSector;
+      if (observedSector != null || gainedPoints > 0) {
+        mazeAdvances.add(new MazeAdvanceTask(p.serial, observedSector, gainedPoints, nowMs));
       }
       return false;
     }
@@ -2100,6 +2137,11 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   private EnterCompletion tryCompleteEnterWaitingLocked(MutableParty p) {
+    return tryCompleteEnterWaitingLocked(p, Map.of());
+  }
+
+  private EnterCompletion tryCompleteEnterWaitingLocked(
+      MutableParty p, Map<Integer, MemberMazeEligibility> precomputed) {
     if (!p.enterWaiting || p.members.isEmpty()) {
       return null;
     }
@@ -2128,7 +2170,7 @@ public final class PartyRuntimeService implements AutoCloseable {
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, false);
     }
     if (!validateAllMembersForEnterLocked(p)
-        || validateMazeEntryLocked(p, p.parallelMazeStep, Map.of()) != null
+        || validateMazeEntryLocked(p, p.parallelMazeStep, precomputed) != null
         || validateAllMembersEntryPrereqsLocked(p, p.parallelMazeStep) != null) {
       resetEnterWaitingLocked(p);
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, true);
