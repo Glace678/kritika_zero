@@ -48,6 +48,12 @@ public final class SessionManager {
 
   /** A serial belongs to this server and stays stable throughout its active character selection. */
   public synchronized int sceneSerial(Session owner) {
+    if (owner == null || !owner.isLive()) {
+      if (owner != null) {
+        evictDeadSession(owner);
+      }
+      throw new IllegalStateException("Cannot allocate scene serial for inactive session");
+    }
     int assigned = owner.playerSerial();
     if (assigned != 0) {
       return assigned;
@@ -151,11 +157,8 @@ public final class SessionManager {
       return null;
     }
     if (!owner.isLive()) {
-      boolean removed = this.activeGameByAccount.remove(key, owner);
-      this.sessions.remove(owner.id(), owner);
-      if (removed) {
-        return null;
-      }
+      evictDeadSession(owner);
+      this.activeGameByAccount.remove(key, owner);
       Session current = this.activeGameByAccount.get(key);
       return current != null && current.isLive() ? current : null;
     }
@@ -175,8 +178,8 @@ public final class SessionManager {
       return false;
     }
     if (!owner.isLive()) {
+      evictDeadSession(owner);
       this.activeGameByAccount.remove(key, owner);
-      this.sessions.remove(owner.id(), owner);
       return false;
     }
     return owner == session;
@@ -220,8 +223,11 @@ public final class SessionManager {
       targets.add(owner);
     }
     for (Session session : targets) {
+      this.sessions.remove(session.id(), session);
       session.revoke();
+      releaseAccountOwnership(session);
       this.activeGameByAccount.remove(key, session);
+      session.leaveStageRoom();
       closeChannelQuietly(session);
     }
     return targets.size();
@@ -249,7 +255,18 @@ public final class SessionManager {
   }
 
   public Session get(String getKey) {
-    return this.sessions.get(getKey);
+    if (getKey == null) {
+      return null;
+    }
+    Session found = this.sessions.get(getKey);
+    if (found == null) {
+      return null;
+    }
+    if (!found.isLive()) {
+      evictDeadSession(found);
+      return null;
+    }
+    return found;
   }
 
   public Collection<Session> all() {
@@ -303,10 +320,12 @@ public final class SessionManager {
   }
 
   private void evictDeadSession(Session dead) {
-    this.sessions.remove(dead.id(), dead);
-    if (!dead.account().isBlank()) {
-      this.activeGameByAccount.remove(dead.account(), dead);
+    if (dead == null) {
+      return;
     }
+    this.sessions.remove(dead.id(), dead);
+    releaseAccountOwnership(dead);
+    dead.leaveStageRoom();
   }
 
   private boolean reapSession(Session session) {
@@ -327,6 +346,7 @@ public final class SessionManager {
     for (Map.Entry<String, Session> entry : this.activeGameByAccount.entrySet()) {
       Session owner = entry.getValue();
       if (!owner.isLive()) {
+        evictDeadSession(owner);
         this.activeGameByAccount.remove(entry.getKey(), owner);
       }
     }

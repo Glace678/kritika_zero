@@ -5,8 +5,10 @@
 package org.jfzr.hardening;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -17,6 +19,7 @@ import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.jfzr.session.StageRoom;
 
 public final class L141AccountOwnershipTest {
   private static final int STRESS_THREADS = 32;
@@ -34,6 +37,9 @@ public final class L141AccountOwnershipTest {
     testConcurrentClaimAndRevokeStress();
     testAccountRenameAndClearNoOrphanKey();
     testConcurrentClaimAndRenameNoOrphanKey();
+    testMixedCaseLazyEvictionCleansOwnershipAndRoom();
+    testRevokeAccountSessionsAndSingleRevokeCleanup();
+    testGetAndSceneSerialRejectDeadSessions();
     System.out.println("PASS L141AccountOwnershipTest checks=" + checks);
   }
 
@@ -305,6 +311,139 @@ public final class L141AccountOwnershipTest {
       }
     } finally {
       pool.shutdownNow();
+    }
+  }
+
+  private static Map<?, ?> activeGameMap(SessionManager manager) throws Exception {
+    Field f = SessionManager.class.getDeclaredField("activeGameByAccount");
+    f.setAccessible(true);
+    return (Map<?, ?>) f.get(manager);
+  }
+
+  private static Object sessionField(Session session, String name) throws Exception {
+    Field f = Session.class.getDeclaredField(name);
+    f.setAccessible(true);
+    return f.get(session);
+  }
+
+  private static void testMixedCaseLazyEvictionCleansOwnershipAndRoom() throws Exception {
+    assertMixedCaseEvictedBy("mc-all", m -> m.all());
+    assertMixedCaseEvictedBy("mc-stage", m -> m.byStage(Stage.GAME));
+    assertMixedCaseEvictedBy(
+        "mc-serial",
+        m -> {
+          EmbeddedChannel peerCh = new EmbeddedChannel();
+          try {
+            Session peer = new Session("mc-peer", peerCh, Stage.GAME);
+            m.add(peer);
+            m.sceneSerial(peer);
+            m.remove(peer);
+          } finally {
+            peerCh.finishAndReleaseAll();
+          }
+        });
+  }
+
+  private static void assertMixedCaseEvictedBy(
+      String id, java.util.function.Consumer<SessionManager> trigger) throws Exception {
+    SessionManager manager = new SessionManager();
+    EmbeddedChannel ch = new EmbeddedChannel();
+    try {
+      Session dead = new Session(id, ch, Stage.GAME);
+      dead.account("Alice");
+      StageRoom initialRoom = dead.stageRoom();
+      manager.add(dead);
+      check(manager.claimAccountOwnership(dead) == null, id + ": mixed-case Alice claims ownership");
+      ch.close().syncUninterruptibly();
+
+      trigger.accept(manager);
+      check(manager.size() == 0, id + ": sessions map empty after eviction");
+      check(activeGameMap(manager).isEmpty(), id + ": activeGameByAccount empty after eviction");
+      check(sessionField(dead, "ownedManager") == null, id + ": ownedManager unbound on eviction");
+      check(sessionField(dead, "ownedAccountKey") == null, id + ": ownedAccountKey unbound");
+      check(initialRoom.waveSerials().isRetired(), id + ": StageRoom retired on eviction");
+    } finally {
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void testRevokeAccountSessionsAndSingleRevokeCleanup() throws Exception {
+    SessionManager manager = new SessionManager();
+    EmbeddedChannel ch1 = new EmbeddedChannel();
+    EmbeddedChannel ch2 = new EmbeddedChannel();
+    try {
+      Session s1 = new Session("rev-acct-1", ch1, Stage.GAME);
+      s1.account("Alice");
+      StageRoom room1 = s1.stageRoom();
+      manager.add(s1);
+      manager.claimAccountOwnership(s1);
+
+      int revoked = manager.revokeAccountSessions("Alice");
+      check(revoked >= 1, "revokeAccountSessions returns >= 1");
+      check(manager.size() == 0, "revokeAccountSessions removes session from sessions map");
+      check(manager.get(s1.id()) == null, "get() returns null after revokeAccountSessions");
+      check(activeGameMap(manager).isEmpty(), "activeGameByAccount empty after revokeAccountSessions");
+      check(room1.waveSerials().isRetired(), "StageRoom retired by revokeAccountSessions");
+      check(!ch1.isOpen(), "channel closed by revokeAccountSessions");
+
+      Session s2 = new Session("rev-single-2", ch2, Stage.GAME);
+      s2.account("Bob");
+      StageRoom room2 = s2.stageRoom();
+      s2.revoke();
+      check(room2.waveSerials().isRetired(), "Session.revoke() retires StageRoom");
+      s2.leaveStageRoom();
+      check(room2.waveSerials().isRetired(), "repeated leaveStageRoom() remains idempotent");
+    } finally {
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+    }
+  }
+
+  private static void testGetAndSceneSerialRejectDeadSessions() throws Exception {
+    SessionManager manager = new SessionManager();
+    EmbeddedChannel chClosed = new EmbeddedChannel();
+    EmbeddedChannel chRevoked = new EmbeddedChannel();
+    try {
+      Session closed = new Session("dead-closed", chClosed, Stage.GAME);
+      closed.account("Carol");
+      StageRoom closedRoom = closed.stageRoom();
+      manager.add(closed);
+      manager.claimAccountOwnership(closed);
+      chClosed.close().syncUninterruptibly();
+
+      check(manager.get(closed.id()) == null, "get() filters closed-channel session");
+      check(manager.size() == 0, "get() evicts closed-channel session");
+      check(activeGameMap(manager).isEmpty(), "get() clears activeGameByAccount for dead session");
+      check(closedRoom.waveSerials().isRetired(), "get() retires StageRoom of dead session");
+      assertSceneSerialRejected(manager, closed, "closed-channel session");
+
+      Session revoked = new Session("dead-revoked", chRevoked, Stage.GAME);
+      revoked.account("Dave");
+      manager.add(revoked);
+      manager.claimAccountOwnership(revoked);
+      revoked.revoke();
+
+      check(manager.get(revoked.id()) == null, "get() filters revoked session");
+      check(manager.size() == 0, "get() evicts revoked session");
+      assertSceneSerialRejected(manager, revoked, "revoked session");
+      assertSceneSerialRejected(manager, null, "null session");
+    } finally {
+      chClosed.finishAndReleaseAll();
+      chRevoked.finishAndReleaseAll();
+    }
+  }
+
+  private static void assertSceneSerialRejected(
+      SessionManager manager, Session dead, String label) {
+    boolean threw = false;
+    try {
+      manager.sceneSerial(dead);
+    } catch (IllegalStateException expected) {
+      threw = true;
+    }
+    check(threw, "sceneSerial() must reject " + label);
+    if (dead != null) {
+      check(dead.playerSerial() == 0, "rejected " + label + " must keep playerSerial == 0");
     }
   }
 }
