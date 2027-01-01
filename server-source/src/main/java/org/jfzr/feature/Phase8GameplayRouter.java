@@ -313,6 +313,62 @@ public final class Phase8GameplayRouter {
     return updated == null ? 0L : updated.gaugePoint();
   }
 
+  public static boolean tryConsumeServerAwakeningGauge(int characterId, long cost) {
+    if (characterId <= 0 || cost <= 0L) {
+      return false;
+    }
+    long nowMs = System.currentTimeMillis();
+    boolean[] consumed = {false};
+    AWAKENING_GAUGES.compute(
+        characterId,
+        (id, prev) -> {
+          if (prev == null) {
+            return null;
+          }
+          boolean activeNow =
+              prev.modeActive() && (prev.expiresAtMs() <= 0L || nowMs < prev.expiresAtMs());
+          if (activeNow || prev.gaugePoint() < cost) {
+            return prev;
+          }
+          consumed[0] = true;
+          return new AwakeningRuntimeState(
+              prev.gaugePoint() - cost,
+              prev.modeActive(),
+              prev.activatedAtMs(),
+              prev.expiresAtMs(),
+              prev.gaugeIndex(),
+              prev.boundStage(),
+              prev.boundRunId());
+        });
+    return consumed[0];
+  }
+
+  public static long refundServerAwakeningGauge(int characterId, long amount) {
+    if (characterId <= 0 || amount <= 0L) {
+      return serverAwakeningGauge(characterId);
+    }
+    AwakeningRuntimeState updated =
+        AWAKENING_GAUGES.compute(
+            characterId,
+            (id, prev) -> {
+              AwakeningRuntimeState base = prev == null ? AwakeningRuntimeState.EMPTY : prev;
+              long cur = base.gaugePoint();
+              long next =
+                  amount >= SERVER_MAX_AWAKENING_GAUGE - cur
+                      ? SERVER_MAX_AWAKENING_GAUGE
+                      : cur + amount;
+              return new AwakeningRuntimeState(
+                  next,
+                  base.modeActive(),
+                  base.activatedAtMs(),
+                  base.expiresAtMs(),
+                  base.gaugeIndex(),
+                  base.boundStage(),
+                  base.boundRunId());
+            });
+    return updated.gaugePoint();
+  }
+
   public static long applyAuthoritativeDeadlyGaugeReport(
       int characterId, long reportedOld, long reportedNew, long maxStep) {
     if (characterId <= 0
