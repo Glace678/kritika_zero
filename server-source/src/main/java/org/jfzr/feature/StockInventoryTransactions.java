@@ -481,12 +481,27 @@ final class StockInventoryTransactions {
   private static long allocateInventoryUidInTx(Connection connection) throws SQLException {
     long invMax = queryMaxInventoryUid(connection);
     long escrowMax = queryMaxEscrowUid(connection);
-    long floor = Math.max(invMax, escrowMax);
-    long next = UID_SEQUENCE.accumulateAndGet(floor, (current, dbMax) -> Math.max(current, dbMax) + 1L);
-    if (next <= 0L || next >= SPLIT_UID_FLOOR) {
+    long recoveryMax = queryMaxRecoveryUid(connection);
+    long floor = Math.max(Math.max(invMax, escrowMax), recoveryMax);
+    long next = advanceUidSequence(floor);
+    syncItemSerialSeqInTx(connection, next);
+    return next;
+  }
+
+  private static long advanceUidSequence(long floor) {
+    try {
+      return UID_SEQUENCE.accumulateAndGet(
+          floor,
+          (current, dbMax) -> {
+            long candidate = Math.addExact(Math.max(current, dbMax), 1L);
+            if (candidate <= 0L || candidate >= SPLIT_UID_FLOOR) {
+              throw new BusinessRejectionException("Inventory UID space exhausted");
+            }
+            return candidate;
+          });
+    } catch (ArithmeticException overflow) {
       throw new BusinessRejectionException("Inventory UID space exhausted");
     }
-    return next;
   }
 
   private static long queryMaxInventoryUid(Connection connection) throws SQLException {
@@ -519,27 +534,83 @@ final class StockInventoryTransactions {
     "economy_escrow_star_engrave",
     "economy_escrow_star_engrave_pieces",
     "economy_escrow_base_status",
-    "economy_escrow_dice_reforge"
+    "economy_escrow_dice_reforge",
+    "economy_escrow_given_name"
   };
 
   private static long queryMaxEscrowUid(Connection connection) throws SQLException {
     long maxUid = 0L;
     for (String table : ESCROW_UID_TABLES) {
-      if (TradeModels.tableExists(connection, table)) {
-        maxUid = Math.max(maxUid, queryMaxItemUid(connection, table));
+      if (TradeModels.tableExists(connection, table)
+          && TradeModels.columnExists(connection, table, "item_uid")) {
+        maxUid = Math.max(maxUid, queryMaxBoundedColumn(connection, table, "item_uid"));
       }
     }
     return maxUid;
   }
 
-  private static long queryMaxItemUid(Connection connection, String table) throws SQLException {
+  private static long queryMaxRecoveryUid(Connection connection) throws SQLException {
+    long maxUid = queryMaxSerialPair(connection, "p14_salvage_recovery", "item_serial", "item_serial_hi");
+    if (TradeModels.tableExists(connection, "p14_salvage_recovery")
+        && TradeModels.columnExists(connection, "p14_salvage_recovery", "uid")) {
+      maxUid = Math.max(maxUid, queryMaxBoundedColumn(connection, "p14_salvage_recovery", "uid"));
+    }
+    maxUid = Math.max(maxUid, queryMaxSerialPair(connection, "track2_merchant_sale", "serial_lo", "serial_hi"));
+    if (TradeModels.tableExists(connection, "item_serial_seq")
+        && TradeModels.columnExists(connection, "item_serial_seq", "next_serial")) {
+      maxUid = Math.max(maxUid, queryMaxBoundedColumn(connection, "item_serial_seq", "next_serial"));
+    }
+    return maxUid;
+  }
+
+  private static long queryMaxSerialPair(
+      Connection connection, String table, String loColumn, String hiColumn) throws SQLException {
+    if (!TradeModels.tableExists(connection, table)
+        || !TradeModels.columnExists(connection, table, loColumn)) {
+      return 0L;
+    }
+    boolean hasHi = TradeModels.columnExists(connection, table, hiColumn);
+    String serialExpr =
+        hasHi
+            ? "((COALESCE(" + hiColumn + ", 0) << 32) | (" + loColumn + " & 4294967295))"
+            : "(" + loColumn + " & 4294967295)";
     String sql =
-        "SELECT COALESCE(MAX(item_uid), 0) FROM " + table + " WHERE item_uid > 0 AND item_uid < ?";
+        "SELECT COALESCE(MAX(uid), 0) FROM (SELECT " + serialExpr + " AS uid FROM " + table + ") "
+            + "WHERE uid > 0 AND uid < ?";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setLong(1, SPLIT_UID_FLOOR);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next() ? rows.getLong(1) : 0L;
       }
+    }
+  }
+
+  private static long queryMaxBoundedColumn(Connection connection, String table, String column)
+      throws SQLException {
+    String sql =
+        "SELECT COALESCE(MAX(" + column + "), 0) FROM " + table + " WHERE " + column + " > 0 AND " + column + " < ?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, SPLIT_UID_FLOOR);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next() ? rows.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static void syncItemSerialSeqInTx(Connection connection, long allocatedUid)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "item_serial_seq")
+        || !TradeModels.columnExists(connection, "item_serial_seq", "id")
+        || !TradeModels.columnExists(connection, "item_serial_seq", "next_serial")) {
+      return;
+    }
+    long nextSerial = Math.addExact(allocatedUid, 1L);
+    String upsertSql =
+        "INSERT INTO item_serial_seq(id, next_serial) VALUES(1, ?) "
+            + "ON CONFLICT(id) DO UPDATE SET next_serial = MAX(item_serial_seq.next_serial, excluded.next_serial)";
+    try (PreparedStatement upsert = connection.prepareStatement(upsertSql)) {
+      upsert.setLong(1, nextSerial);
+      upsert.executeUpdate();
     }
   }
 }
