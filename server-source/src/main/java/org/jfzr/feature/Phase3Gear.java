@@ -131,7 +131,14 @@ public final class Phase3Gear {
   }
 
   private static List<Worn> worn(Connection connection, long cid) throws SQLException {
+    return worn(connection, cid, true);
+  }
+
+  private static List<Worn> worn(Connection connection, long cid, boolean activeOnly)
+      throws SQLException {
     var wornList = new ArrayList<Worn>();
+    String expireCondition =
+        activeOnly ? WardrobeStatusBonuses.activeExpireCondition(connection, "v") : "";
     try (var findP =
         connection.prepareStatement(
             "SELECT"
@@ -143,7 +150,7 @@ public final class Phase3Gear {
                 + " v.character_id=f.character_id AND v.equipped=1 JOIN ItemInfo i ON"
                 + " i.row_id=v.item_row_id AND i.Id=v.item_id LEFT JOIN p4_avatar_visibility p ON"
                 + " p.character_id=f.character_id AND p.tab=f.tab AND p.slot=f.slot WHERE"
-                + " f.character_id=? ORDER BY f.tab,f.slot")) {
+                + " f.character_id=?" + expireCondition + " ORDER BY f.tab,f.slot")) {
       findP.setLong(1, cid);
       try (var rows = findP.executeQuery()) {
         while (rows.next()) {
@@ -282,8 +289,8 @@ public final class Phase3Gear {
     }
     verifyWearCandidate(connection, characterId, item, tab, part, bagName);
     String sql = "UPDATE character_inventory SET equipped=1,slot_key=0,slot_index=-1 WHERE id=? AND"
-        + " character_id=? AND equipped=0 AND tab=? AND slot_index=? AND"
-        + " (coalesce(expire_time,'')='' OR julianday(expire_time)>julianday('now'))";
+        + " character_id=? AND equipped=0 AND tab=? AND slot_index=?"
+        + WardrobeStatusBonuses.activeExpireCondition(connection, "");
     try (var markEquipped = connection.prepareStatement(sql)) {
       markEquipped.setLong(1, item.id());
       markEquipped.setLong(2, characterId);
@@ -326,7 +333,7 @@ public final class Phase3Gear {
         throw new IllegalArgumentException("Inventory capacity exceeded");
       }
       var item = bag(connection, characterId, bagTab, bagSlot);
-      var old = worn(connection, characterId).stream()
+      var old = worn(connection, characterId, false).stream()
           .filter(worn -> worn.tab() == tab && worn.slot() == slot)
           .findFirst().orElse(null);
       if (equip) {

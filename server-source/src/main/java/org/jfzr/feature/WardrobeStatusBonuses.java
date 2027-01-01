@@ -176,12 +176,22 @@ public final class WardrobeStatusBonuses {
     }
     String column =
         tableAlias == null || tableAlias.isBlank() ? "expire_time" : tableAlias + ".expire_time";
-    return " AND (trim(coalesce("
-        + column
-        + ",''), ' ' || char(9) || char(10) || char(13))=''"
-        + " OR julianday("
-        + column
-        + ") > julianday('now'))";
+    String trimmed =
+        "trim(coalesce(" + column + ",''), ' ' || char(9) || char(10) || char(13))";
+    return " AND (CASE"
+        + " WHEN " + trimmed + "='' THEN 1"
+        + " WHEN " + trimmed + " GLOB '-[0-9]*'"
+        + " AND substr(" + trimmed + ", 2) NOT GLOB '*[^0-9]*' THEN 1"
+        + " WHEN " + trimmed + " GLOB '[0-9]*'"
+        + " AND " + trimmed + " NOT GLOB '*[^0-9]*' THEN"
+        + " CASE"
+        + " WHEN CAST(" + trimmed + " AS INTEGER) <= 0 THEN 1"
+        + " WHEN CAST(" + trimmed + " AS INTEGER) >= 100000000000"
+        + " THEN julianday(CAST(" + trimmed + " AS REAL) / 1000.0, 'unixepoch') > julianday('now')"
+        + " ELSE julianday(CAST(" + trimmed + " AS REAL), 'unixepoch') > julianday('now')"
+        + " END"
+        + " ELSE julianday(" + trimmed + ") > julianday('now')"
+        + " END = 1)";
   }
 
   private static Set<Long> queryActiveInstances(
