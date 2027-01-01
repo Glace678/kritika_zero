@@ -13,6 +13,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.NativeShotProfile;
@@ -42,6 +44,7 @@ public final class StageProjectileContactAuthorityRegression {
       testMovingProjectileMinFlightTime(resourceRoot, engine);
       testLegitimateMeleeAndMonsterCounterAttack(resourceRoot, engine);
       testLegacy22bProjectileHitGateDefaultOffAndOptIn(resourceRoot, engine);
+      testAuthoritativeHitFeedbackCarrierAndThreeStateGate(resourceRoot, engine);
 
       testSectorGenerationResetsContactLedger(resourceRoot, engine);
       testCatalogAndNativeShotProfileContracts(resourceRoot);
@@ -151,15 +154,20 @@ public final class StageProjectileContactAuthorityRegression {
 
   private static void testLegacy22bProjectileHitGateDefaultOffAndOptIn(
       Path root, DamageFormulaEngine engine) {
-    String prev = System.getProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+    String prevLegacy = System.getProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+    String prevMode = System.getProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP);
+    long hitStepNanos = StageTargetDamage.MIN_INTERVAL_NANOS + 1_000_000L;
+    AtomicLong clock = new AtomicLong(System.nanoTime());
+    StageTargetDamage.setNanoClockForTest(clock::get);
+    StageProjectileContact.resetProjectileHitFeedbackStateForTest();
     try {
       StageCombatState room = createRoom(root, engine);
-      Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
+      Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f}, clock.get());
       int npcSerial = 6001;
       registerMonster(room, session, npcSerial, new float[] {200.0f, 0.0f, 0.0f});
-      long now = System.nanoTime();
 
       // Default (unset): emits 0xE776 ChangeHpResult and blocks legacy 22B 0xCC65.
+      System.clearProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP);
       System.clearProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
       List<Packet> defaultPackets = new ArrayList<>();
       boolean okDefault =
@@ -176,7 +184,7 @@ public final class StageProjectileContactAuthorityRegression {
               true,
               true,
               true,
-              now,
+              clock.get(),
               150.0);
       require(okDefault, "default finishProjectileContact succeeds");
       require(
@@ -186,7 +194,8 @@ public final class StageProjectileContactAuthorityRegression {
           defaultPackets.stream().noneMatch(p -> p.opcode() == OPCODE_PROJECTILE_HIT),
           "default finishProjectileContact must not emit 0xCC65 (52325)");
 
-      // Explicit false: still blocks legacy 22B 0xCC65.
+      // Explicit false: still blocks legacy 22B 0xCC65 after legal rate-guard interval.
+      clock.addAndGet(hitStepNanos);
       System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "false");
       List<Packet> falsePackets = new ArrayList<>();
       boolean okFalse =
@@ -203,7 +212,7 @@ public final class StageProjectileContactAuthorityRegression {
               false,
               false,
               false,
-              now + 1L,
+              clock.get(),
               100.0);
       require(okFalse, "explicit false finishProjectileContact succeeds");
       require(
@@ -214,6 +223,7 @@ public final class StageProjectileContactAuthorityRegression {
           "explicit false finishProjectileContact must not emit 0xCC65");
 
       // Explicit opt-in true: emits both 0xE776 and 22B 0xCC65 with intact hitFlags.
+      clock.addAndGet(hitStepNanos);
       System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "true");
       List<Packet> optInPackets = new ArrayList<>();
       boolean okOptIn =
@@ -230,7 +240,7 @@ public final class StageProjectileContactAuthorityRegression {
               true,
               true,
               true,
-              now + 2L,
+              clock.get(),
               800.0);
       require(okOptIn, "opt-in lethal finishProjectileContact succeeds");
       require(
@@ -257,47 +267,255 @@ public final class StageProjectileContactAuthorityRegression {
               && entry.backAttack()
               && (entry.hitFlags() & expectedFlags) == expectedFlags,
           "opt-in 0xCC65 entry fields and hitFlags match contract");
+      require(
+          StageProjectileContact.suppressedProjectileHitCount() == 2L,
+          "default + explicit-false suppressed count must be 2, got "
+              + StageProjectileContact.suppressedProjectileHitCount());
       passed++;
     } finally {
-      if (prev == null) {
-        System.clearProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
-      } else {
-        System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, prev);
-      }
+      StageTargetDamage.resetNanoClockForTest();
+      StageProjectileContact.resetProjectileHitFeedbackStateForTest();
+      restoreProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, prevLegacy);
+      restoreProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP, prevMode);
+    }
+  }
+
+  private static void testAuthoritativeHitFeedbackCarrierAndThreeStateGate(
+      Path root, DamageFormulaEngine engine) {
+    String prevLegacy = System.getProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+    String prevMode = System.getProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP);
+    long hitStepNanos = StageTargetDamage.MIN_INTERVAL_NANOS + 1_000_000L;
+    AtomicLong clock = new AtomicLong(System.nanoTime());
+    StageTargetDamage.setNanoClockForTest(clock::get);
+    StageProjectileContact.resetProjectileHitFeedbackStateForTest();
+    try {
+      // 1. Immutable feedback carrier preserves all combat flags and clamps invalid damage.
+      var sample =
+          StageProjectileContact.AuthoritativeHitFeedback.of(
+              7001, PLAYER_SERIAL, 345.6, true, true, true, true, true, true);
+      int allFlags =
+          StageProjectileContact.FLAG_KILL
+              | StageProjectileContact.FLAG_COUNTER
+              | StageProjectileContact.FLAG_AIRBORNE
+              | StageProjectileContact.FLAG_TOUGHNESS_BROKEN;
+      require(
+          sample.targetSerial() == 7001
+              && sample.attackerSerial() == PLAYER_SERIAL
+              && sample.damage() == 346L
+              && sample.critical()
+              && sample.backAttack()
+              && sample.counter()
+              && sample.airborne()
+              && sample.kill()
+              && sample.toughnessBroken()
+              && sample.hitFlags() == allFlags,
+          "AuthoritativeHitFeedback carrier preserves all authoritative fields and hitFlags");
+      var clamped =
+          StageProjectileContact.AuthoritativeHitFeedback.of(
+              7001, PLAYER_SERIAL, Double.NaN, false, false, false, false, false, false);
+      require(clamped.damage() == 0L && clamped.hitFlags() == 0, "non-finite damage clamps to 0");
+
+      // 2. Mode resolution: default OFF, explicit OFF overrides legacy prop, unknown fails closed.
+      System.clearProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP);
+      System.clearProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+      require(
+          StageProjectileContact.resolveProjectileHitFeedbackMode()
+              == StageProjectileContact.ProjectileHitFeedbackMode.OFF,
+          "unset mode defaults to OFF");
+      require(!StageProjectileContact.isNative109bEncoderVerified(), "Phase A native 109B unverified");
+
+      System.setProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, "true");
+      System.setProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP, "OFF");
+      require(
+          StageProjectileContact.resolveProjectileHitFeedbackMode()
+              == StageProjectileContact.ProjectileHitFeedbackMode.OFF,
+          "explicit OFF overrides legacy 22B opt-in");
+
+      System.setProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP, "INVALID_MODE");
+      require(
+          StageProjectileContact.resolveProjectileHitFeedbackMode()
+              == StageProjectileContact.ProjectileHitFeedbackMode.OFF,
+          "unrecognized mode fails closed to OFF");
+
+      StageCombatState room = createRoom(root, engine);
+      Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f}, clock.get());
+      int npcSerial = 7001;
+      registerMonster(room, session, npcSerial, new float[] {200.0f, 0.0f, 0.0f});
+      room.monsterHp(npcSerial, 5000.0);
+
+      // 3. NATIVE_109B without verified encoder fails closed (0xE776 only, 0xCC65 suppressed).
+      System.clearProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP);
+      System.setProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP, "NATIVE_109B");
+      List<Packet> unverifiedPackets = new ArrayList<>();
+      boolean okUnverified =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> unverifiedPackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              true,
+              false,
+              true,
+              true,
+              clock.get(),
+              200.0);
+      require(okUnverified, "unverified NATIVE_109B finishProjectileContact succeeds");
+      require(
+          unverifiedPackets.stream().anyMatch(p -> p.opcode() == OPCODE_CHANGE_HP),
+          "unverified NATIVE_109B still emits 0xE776");
+      require(
+          unverifiedPackets.stream().noneMatch(p -> p.opcode() == OPCODE_PROJECTILE_HIT),
+          "unverified NATIVE_109B must suppress 0xCC65");
+      require(
+          StageProjectileContact.suppressedProjectileHitCount() == 1L,
+          "unverified NATIVE_109B increments suppressed count");
+
+      // 4. Explicit LEGACY_22B_TEST_ONLY mode emits 22B 0xCC65 without legacy prop.
+      clock.addAndGet(hitStepNanos);
+      System.setProperty(
+          StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP, "LEGACY_22B_TEST_ONLY");
+      List<Packet> legacyModePackets = new ArrayList<>();
+      boolean okLegacyMode =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> legacyModePackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              false,
+              true,
+              true,
+              false,
+              clock.get(),
+              120.0);
+      require(okLegacyMode, "LEGACY_22B_TEST_ONLY finishProjectileContact succeeds");
+      Packet legacyHit =
+          legacyModePackets.stream()
+              .filter(p -> p.opcode() == OPCODE_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      require(legacyHit != null, "LEGACY_22B_TEST_ONLY emits 22B 0xCC65");
+      var decodedLegacy = P12ConditionalS2cCodec.decodeProjectileHit(legacyHit.body());
+      require(
+          decodedLegacy.hits().size() == 1
+              && decodedLegacy.hits().get(0).damage() == 120L
+              && decodedLegacy.hits().get(0).backAttack()
+              && (decodedLegacy.hits().get(0).hitFlags() & StageProjectileContact.FLAG_COUNTER) != 0,
+          "LEGACY_22B_TEST_ONLY preserves authoritative fields");
+
+      // 5. NATIVE_109B with verified encoder receives complete AuthoritativeHitFeedback carrier.
+      clock.addAndGet(hitStepNanos);
+      AtomicReference<StageProjectileContact.AuthoritativeHitFeedback> captured =
+          new AtomicReference<>();
+      StageProjectileContact.setNative109bEncoderForTest(
+          feedback -> {
+            captured.set(feedback);
+            return new Packet(OPCODE_PROJECTILE_HIT, new byte[109]);
+          });
+      System.setProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP, "NATIVE_109B");
+      List<Packet> nativePackets = new ArrayList<>();
+      boolean okNative =
+          StageProjectileContact.finishProjectileContact(
+              room,
+              session,
+              (op, body) -> nativePackets.add(new Packet(op, body)),
+              npcSerial,
+              PLAYER_SERIAL,
+              true,
+              npcSerial,
+              null,
+              true,
+              true,
+              true,
+              true,
+              clock.get(),
+              300.0);
+      require(okNative, "verified NATIVE_109B finishProjectileContact succeeds");
+      Packet nativeHit =
+          nativePackets.stream()
+              .filter(p -> p.opcode() == OPCODE_PROJECTILE_HIT)
+              .findFirst()
+              .orElse(null);
+      require(
+          nativeHit != null && nativeHit.body().length == 109,
+          "verified NATIVE_109B emits 109B packet via injected encoder");
+      var seen = captured.get();
+      require(
+          seen != null
+              && seen.targetSerial() == npcSerial
+              && seen.attackerSerial() == PLAYER_SERIAL
+              && seen.damage() == 300L
+              && seen.critical()
+              && seen.backAttack()
+              && seen.counter()
+              && seen.airborne()
+              && !seen.kill()
+              && (seen.hitFlags()
+                      & (StageProjectileContact.FLAG_COUNTER | StageProjectileContact.FLAG_AIRBORNE))
+                  == (StageProjectileContact.FLAG_COUNTER | StageProjectileContact.FLAG_AIRBORNE),
+          "verified NATIVE_109B encoder receives complete AuthoritativeHitFeedback carrier");
+      passed++;
+    } finally {
+      StageTargetDamage.resetNanoClockForTest();
+      StageProjectileContact.resetProjectileHitFeedbackStateForTest();
+      restoreProperty(StageProjectileContact.ALLOW_LEGACY_22B_PROJECTILE_HIT_PROP, prevLegacy);
+      restoreProperty(StageProjectileContact.PROJECTILE_HIT_FEEDBACK_MODE_PROP, prevMode);
+    }
+  }
+
+  private static void restoreProperty(String key, String prev) {
+    if (prev == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, prev);
     }
   }
 
   private static void testSectorGenerationResetsContactLedger(Path root, DamageFormulaEngine engine)
       throws Exception {
-    StageCombatState room = createRoom(root, engine);
-    Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
-    registerMonster(room, session, 6001, new float[] {200.0f, 0.0f, 0.0f});
-    room.monsterHp(6001, 10_000.0);
-    long t0 = System.nanoTime();
-    List<Integer> opcodes = new ArrayList<>();
+    long hitStepNanos = StageTargetDamage.MIN_INTERVAL_NANOS + 1_000_000L;
+    AtomicLong damageClock = new AtomicLong(System.nanoTime());
+    StageTargetDamage.setNanoClockForTest(() -> damageClock.addAndGet(hitStepNanos));
+    try {
+      StageCombatState room = createRoom(root, engine);
+      Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
+      registerMonster(room, session, 6001, new float[] {200.0f, 0.0f, 0.0f});
+      room.monsterHp(6001, 10_000.0);
+      long t0 = System.nanoTime();
+      List<Integer> opcodes = new ArrayList<>();
 
-    for (int i = 0; i < StageProjectileContact.MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW; i++) {
-      require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "melee hit " + (i + 1) + " allowed");
+      for (int i = 0; i < StageProjectileContact.MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW; i++) {
+        require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "melee hit " + (i + 1) + " allowed");
+      }
+      require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "4th melee hit in same window blocked");
+
+      installCastWindow(room.casts, "PIERCE_TWO", 303L, 4);
+      require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 1 allowed");
+      require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 2 allowed");
+      require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 3 blocked before reset");
+
+      room.sectors.entryGeneration++;
+      room.casts.clearWindow();
+      registerMonster(room, session, 6002, new float[] {200.0f, 0.0f, 0.0f});
+      require(
+          invokeValidatedHit(room, session, 6002, true, t0, opcodes),
+          "melee window resets after sector entryGeneration increment");
+
+      installCastWindow(room.casts, "PIERCE_TWO", 303L, 2);
+      require(
+          invokeValidatedHit(room, session, 6002, true, t0, opcodes),
+          "cast ledger resets after sector entryGeneration increment");
+      passed++;
+    } finally {
+      StageTargetDamage.resetNanoClockForTest();
     }
-    require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "4th melee hit in same window blocked");
-
-    installCastWindow(room.casts, "PIERCE_TWO", 303L, 4);
-    require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 1 allowed");
-    require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 2 allowed");
-    require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 3 blocked before reset");
-
-    room.sectors.entryGeneration++;
-    room.casts.clearWindow();
-    registerMonster(room, session, 6002, new float[] {200.0f, 0.0f, 0.0f});
-    require(
-        invokeValidatedHit(room, session, 6002, true, t0, opcodes),
-        "melee window resets after sector entryGeneration increment");
-
-    installCastWindow(room.casts, "PIERCE_TWO", 303L, 2);
-    require(
-        invokeValidatedHit(room, session, 6002, true, t0, opcodes),
-        "cast ledger resets after sector entryGeneration increment");
-    passed++;
   }
 
   private static void testCatalogAndNativeShotProfileContracts(Path root) throws Exception {
