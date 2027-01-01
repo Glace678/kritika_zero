@@ -6,6 +6,7 @@
 package org.jfzr.redteam.guards;
 
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -15,6 +16,11 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
+import java.util.Properties;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
@@ -29,8 +35,10 @@ public final class L091_AuctionWashTradeGuard {
 
   public static final String WARN_PRICE_RATIO_PROP = "jfzr.l091.warnPriceRatio";
   public static final String HARD_BLOCK_PRICE_RATIO_PROP = "jfzr.l091.hardBlockPriceRatio";
+  public static final String MIN_WASH_BLOCK_GOLD_PROP = "jfzr.l091.minWashBlockGold";
   public static final double DEFAULT_WARN_PRICE_RATIO = 5.0;
   public static final double DEFAULT_HARD_BLOCK_PRICE_RATIO = 15.0;
+  public static final long DEFAULT_MIN_WASH_BLOCK_GOLD = 5_000L;
   public static final int MEDIAN_WINDOW_SIZE = 20;
 
   private static final long CONCENTRATION_WINDOW_MS = 10L * 60L * 1000L;
@@ -38,12 +46,40 @@ public final class L091_AuctionWashTradeGuard {
   private static final int CONCENTRATION_ESCALATE_HITS = 3;
   private static final int WARN_SIGNAL_WEIGHT = 35;
   private static final int HARD_BLOCK_SIGNAL_WEIGHT = 100;
+  private static final int SYNC_AUDIT_BUSY_TIMEOUT_MS = 50;
+  private static final int FLUSH_AUDIT_BUSY_TIMEOUT_MS = 300;
+  private static final int MAX_PENDING_AUDITS = 1024;
+  private static final int MAX_AUDIT_RETRIES = 25;
+  private static final long AUDIT_RETRY_DELAY_MS = 20L;
 
   public enum Verdict { ALLOW, WARN, HARD_BLOCK }
 
   public record ItemAnchorHint(String grade, int enhanceLevel, long catalogBasePrice) {
     public static final ItemAnchorHint NONE = new ItemAnchorHint("", 0, 0L);
   }
+
+  public record CollusionContext(
+      String sellerIp, String buyerIp, String sellerDeviceId, String buyerDeviceId,
+      String sellerStudioTag, String buyerStudioTag, long listingToBuyMs) {
+    public static final CollusionContext NONE = new CollusionContext("", "", "", "", "", "", -1L);
+
+    public boolean hasCollusionSignal() {
+      boolean linked = sameNonBlank(sellerIp, buyerIp)
+          || sameNonBlank(sellerDeviceId, buyerDeviceId)
+          || sameNonBlank(sellerStudioTag, buyerStudioTag);
+      return linked && (listingToBuyMs < 0L || listingToBuyMs <= 10_000L);
+    }
+
+    private static boolean sameNonBlank(String a, String b) {
+      return a != null && b != null && !a.isBlank() && a.trim().equalsIgnoreCase(b.trim());
+    }
+  }
+
+  public record BlockedAuditRecord(
+      String channel, long refId, long sellerId, long buyerId, String itemId,
+      long unitPrice, long referencePrice, double deviationRatio, String reason, long settledAt) {}
+
+  private record PendingAudit(String jdbcUrl, BlockedAuditRecord record, int attempts) {}
 
   public record Evaluation(
       Verdict verdict, long unitPrice, long referencePrice, double deviationRatio,
@@ -62,12 +98,39 @@ public final class L091_AuctionWashTradeGuard {
 
   private static final Object TRACKER_LOCK = new Object();
   private static final Deque<SuspiciousEvent> SUSPICIOUS_WINDOW = new ArrayDeque<>();
+  private static final Object AUDIT_QUEUE_LOCK = new Object();
+  private static final Object AUDIT_FLUSH_LOCK = new Object();
+  private static final Deque<PendingAudit> PENDING_AUDITS = new ArrayDeque<>();
+  private static volatile Consumer<BlockedAuditRecord> blockedAuditCallback;
+  private static final ScheduledExecutorService AUDIT_FLUSHER =
+      Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "l091-audit-flusher");
+        t.setDaemon(true);
+        return t;
+      });
 
   private L091_AuctionWashTradeGuard() {}
 
   public static void clearConcentrationState() {
     synchronized (TRACKER_LOCK) {
       SUSPICIOUS_WINDOW.clear();
+    }
+  }
+
+  public static void setBlockedAuditCallback(Consumer<BlockedAuditRecord> callback) {
+    blockedAuditCallback = callback;
+  }
+
+  public static long minWashBlockGold() {
+    String raw = System.getProperty(MIN_WASH_BLOCK_GOLD_PROP);
+    if (raw == null || raw.isBlank()) {
+      return DEFAULT_MIN_WASH_BLOCK_GOLD;
+    }
+    try {
+      long parsed = Long.parseLong(raw.trim());
+      return parsed >= 0L ? parsed : DEFAULT_MIN_WASH_BLOCK_GOLD;
+    } catch (NumberFormatException ignored) {
+      return DEFAULT_MIN_WASH_BLOCK_GOLD;
     }
   }
 
@@ -106,14 +169,23 @@ public final class L091_AuctionWashTradeGuard {
       Connection conn, String channel, long refId, long sellerId, long buyerId,
       String itemId, long grossPrice, int quantity, long settledAt, boolean allowHardBlock,
       ItemAnchorHint hint) throws SQLException {
+    return guardAuctionDeal(
+        conn, channel, refId, sellerId, buyerId, itemId, grossPrice, quantity,
+        settledAt, allowHardBlock, hint, CollusionContext.NONE);
+  }
+
+  public static Evaluation guardAuctionDeal(
+      Connection conn, String channel, long refId, long sellerId, long buyerId,
+      String itemId, long grossPrice, int quantity, long settledAt, boolean allowHardBlock,
+      ItemAnchorHint hint, CollusionContext collusion) throws SQLException {
     if (conn == null || itemId == null || itemId.isBlank() || grossPrice <= 0L) {
       return new Evaluation(Verdict.ALLOW, 0L, 0L, 1.0, 0.0, "skipped", Signal.OK, Signal.OK);
     }
-    P12MarketAudit.ensureAuditSchema(conn);
     int safeQty = Math.max(1, quantity);
     long unitPrice = Math.max(1L, grossPrice / safeQty);
     Evaluation eval = evaluate(
-        conn, channel, refId, sellerId, buyerId, itemId, unitPrice, settledAt, allowHardBlock, hint);
+        conn, channel, refId, sellerId, buyerId, itemId, unitPrice, settledAt,
+        allowHardBlock, hint, collusion);
     if (eval.blocked()) {
       handleBlockedDeal(conn, channel, refId, sellerId, buyerId, itemId, settledAt, eval);
       throw new P12MarketAudit.AbnormalPriceBlockedException(
@@ -126,8 +198,12 @@ public final class L091_AuctionWashTradeGuard {
       P12MarketAudit.recordAuditEventInTx(
           conn, "ABNORMAL_PRICE", channel, refId, sellerId, buyerId, itemId,
           eval.unitPrice(), eval.referencePrice(), eval.deviationRatio(), false, eval.reason(), settledAt);
-    } else {
+    } else if (computeDownwardRatio(unitPrice, eval.referencePrice()) < warnPriceRatio()) {
+      P12MarketAudit.ensureAuditSchema(conn);
       recordAcceptedDealHistory(conn, channel, refId, itemId, unitPrice, safeQty, sellerId, buyerId, settledAt);
+    } else {
+      LOG.info("[l091-guard] event=LOW_PRICE_FIRESALE_ALLOW channel={} refId={} item={} unit={} ref={}",
+          channel, refId, itemId, eval.unitPrice(), eval.referencePrice());
     }
     return eval;
   }
@@ -151,46 +227,66 @@ public final class L091_AuctionWashTradeGuard {
       Connection conn, String channel, long refId, long sellerId, long buyerId,
       String itemId, long unitPrice, long settledAt, boolean allowHardBlock, ItemAnchorHint hint)
       throws SQLException {
+    return evaluate(
+        conn, channel, refId, sellerId, buyerId, itemId, unitPrice, settledAt,
+        allowHardBlock, hint, CollusionContext.NONE);
+  }
+
+  public static Evaluation evaluate(
+      Connection conn, String channel, long refId, long sellerId, long buyerId,
+      String itemId, long unitPrice, long settledAt, boolean allowHardBlock, ItemAnchorHint hint,
+      CollusionContext collusion) throws SQLException {
     ItemAnchorHint resolvedHint = resolveItemHint(conn, refId, itemId, hint);
     long referencePrice = resolveReferencePrice(conn, itemId, resolvedHint);
-    double deviationRatio = computeDeviationRatio(unitPrice, referencePrice);
+    double upwardRatio = computeUpwardRatio(unitPrice, referencePrice);
+    double downwardRatio = computeDownwardRatio(unitPrice, referencePrice);
     double warnRatio = warnPriceRatio();
     double blockRatio = hardBlockPriceRatio();
     double concentration = 0.0;
-    if (deviationRatio >= warnRatio) {
+    if (upwardRatio >= warnRatio) {
       concentration = recordAndScoreConcentration(
-          normalizeEpochMs(settledAt), sellerId, buyerId, itemId, deviationRatio);
+          normalizeEpochMs(settledAt), sellerId, buyerId, itemId, upwardRatio);
     }
     return buildEvaluation(
-        unitPrice, referencePrice, deviationRatio, concentration, warnRatio, blockRatio, allowHardBlock);
+        unitPrice, referencePrice, upwardRatio, downwardRatio, concentration,
+        warnRatio, blockRatio, allowHardBlock, collusion);
   }
 
   private static Evaluation buildEvaluation(
-      long unitPrice, long referencePrice, double deviationRatio, double concentration,
-      double warnRatio, double blockRatio, boolean allowHardBlock) {
-    if (allowHardBlock && deviationRatio >= blockRatio) {
+      long unitPrice, long referencePrice, double upwardRatio, double downwardRatio,
+      double concentration, double warnRatio, double blockRatio, boolean allowHardBlock,
+      CollusionContext collusion) {
+    long minGold = minWashBlockGold();
+    if (allowHardBlock && upwardRatio >= blockRatio && unitPrice >= minGold) {
       Signal sig = new Signal(
           Signal.Kind.CURRENCY, HARD_BLOCK_SIGNAL_WEIGHT, unitPrice, referencePrice * blockRatio, true);
       return new Evaluation(
-          Verdict.HARD_BLOCK, unitPrice, referencePrice, deviationRatio, concentration,
-          "hard-blocked by L091 median/catalog price ceiling", sig, sig);
+          Verdict.HARD_BLOCK, unitPrice, referencePrice, upwardRatio, concentration,
+          "hard-blocked by L091 upward median/catalog price ceiling", sig, sig);
     }
-    if (allowHardBlock && deviationRatio >= warnRatio && concentration >= 1.0) {
+    if (allowHardBlock && upwardRatio >= warnRatio && concentration >= 1.0 && unitPrice >= minGold) {
       Signal sig = new Signal(
           Signal.Kind.CURRENCY, HARD_BLOCK_SIGNAL_WEIGHT, unitPrice, referencePrice * warnRatio, true);
       return new Evaluation(
-          Verdict.HARD_BLOCK, unitPrice, referencePrice, deviationRatio, concentration,
+          Verdict.HARD_BLOCK, unitPrice, referencePrice, upwardRatio, concentration,
           "hard-blocked by L091 cross-account wash-trade concentration", sig, sig);
     }
-    if (deviationRatio >= warnRatio) {
+    if (upwardRatio >= warnRatio) {
       Signal sig = new Signal(
           Signal.Kind.CURRENCY, WARN_SIGNAL_WEIGHT, unitPrice, referencePrice * warnRatio, false);
       return new Evaluation(
-          Verdict.WARN, unitPrice, referencePrice, deviationRatio, concentration,
-          "price deviation exceeded L091 warning threshold", sig, sig);
+          Verdict.WARN, unitPrice, referencePrice, upwardRatio, concentration,
+          "upward price deviation exceeded L091 warning threshold", sig, sig);
+    }
+    if (downwardRatio >= blockRatio && collusion != null && collusion.hasCollusionSignal()) {
+      Signal sig = new Signal(
+          Signal.Kind.CURRENCY, WARN_SIGNAL_WEIGHT, downwardRatio, blockRatio, false);
+      return new Evaluation(
+          Verdict.WARN, unitPrice, referencePrice, upwardRatio, concentration,
+          "low-price dump snipe collusion alert", sig, sig);
     }
     return new Evaluation(
-        Verdict.ALLOW, unitPrice, referencePrice, deviationRatio, concentration,
+        Verdict.ALLOW, unitPrice, referencePrice, upwardRatio, concentration,
         "within normal price corridor", Signal.OK, Signal.OK);
   }
 
@@ -223,11 +319,134 @@ public final class L091_AuctionWashTradeGuard {
         "[l091-guard] event=WASH_TRADE_BLOCK channel={} refId={} seller={} buyer={} item={} unit={} ref={} ratio={} conc={}",
         channel, refId, sellerId, buyerId, itemId,
         eval.unitPrice(), eval.referencePrice(), eval.deviationRatio(), eval.concentrationScore());
+    BlockedAuditRecord record = new BlockedAuditRecord(
+        channel, refId, sellerId, buyerId, itemId, eval.unitPrice(),
+        eval.referencePrice(), eval.deviationRatio(), eval.reason(), settledAt);
+    notifyAuditCallback(record);
     if (conn.getAutoCommit()) {
       P12MarketAudit.recordAuditEventInTx(
           conn, "ABNORMAL_PRICE", channel, refId, sellerId, buyerId, itemId,
           eval.unitPrice(), eval.referencePrice(), eval.deviationRatio(), true, eval.reason(), settledAt);
+      return;
     }
+    persistBlockedAuditOutOfTx(conn, record);
+  }
+
+  private static void notifyAuditCallback(BlockedAuditRecord record) {
+    Consumer<BlockedAuditRecord> callback = blockedAuditCallback;
+    if (callback == null) {
+      return;
+    }
+    try {
+      callback.accept(record);
+    } catch (RuntimeException failure) {
+      LOG.warn("[l091-guard] blocked audit callback failed refId={}: {}", record.refId(), failure.getMessage());
+    }
+  }
+
+  private static void persistBlockedAuditOutOfTx(Connection conn, BlockedAuditRecord record) {
+    String url = extractFileSqliteUrl(conn);
+    if (url == null) {
+      logAuditFallback("non-file-sqlite", record);
+      return;
+    }
+    if (writeAuditOnIndependentConn(url, record, SYNC_AUDIT_BUSY_TIMEOUT_MS)) {
+      return;
+    }
+    enqueueDeferredAudit(url, record);
+  }
+
+  private static String extractFileSqliteUrl(Connection conn) {
+    try {
+      String url = conn.getMetaData().getURL();
+      if (url == null || !url.startsWith("jdbc:sqlite:") || url.contains(":memory:")) {
+        return null;
+      }
+      return url;
+    } catch (SQLException failure) {
+      LOG.warn("[l091-guard] failed to inspect jdbc url for out-of-tx audit: {}", failure.getMessage());
+      return null;
+    }
+  }
+
+  private static boolean writeAuditOnIndependentConn(String url, BlockedAuditRecord r, int timeoutMs) {
+    Properties props = new Properties();
+    props.setProperty("busy_timeout", Integer.toString(timeoutMs));
+    try (Connection auditConn = DriverManager.getConnection(url, props)) {
+      auditConn.setAutoCommit(true);
+      P12MarketAudit.recordAuditEventInTx(
+          auditConn, "ABNORMAL_PRICE", r.channel(), r.refId(), r.sellerId(), r.buyerId(),
+          r.itemId(), r.unitPrice(), r.referencePrice(), r.deviationRatio(), true, r.reason(), r.settledAt());
+      return true;
+    } catch (SQLException failure) {
+      LOG.debug("[l091-guard] out-of-tx audit write deferred refId={}: {}", r.refId(), failure.getMessage());
+      return false;
+    }
+  }
+
+  private static void enqueueDeferredAudit(String url, BlockedAuditRecord record) {
+    synchronized (AUDIT_QUEUE_LOCK) {
+      if (PENDING_AUDITS.size() >= MAX_PENDING_AUDITS) {
+        PendingAudit dropped = PENDING_AUDITS.removeFirst();
+        logAuditFallback("queue-overflow", dropped.record());
+      }
+      PENDING_AUDITS.addLast(new PendingAudit(url, record, 1));
+    }
+    AUDIT_FLUSHER.schedule(L091_AuctionWashTradeGuard::flushPendingAudits, AUDIT_RETRY_DELAY_MS, TimeUnit.MILLISECONDS);
+  }
+
+  public static int flushPendingAudits() {
+    synchronized (AUDIT_FLUSH_LOCK) {
+      List<PendingAudit> batch = drainPendingQueue();
+      if (batch.isEmpty()) {
+        return 0;
+      }
+      int flushed = 0;
+      List<PendingAudit> retry = new ArrayList<>();
+      for (PendingAudit item : batch) {
+        if (writeAuditOnIndependentConn(item.jdbcUrl(), item.record(), FLUSH_AUDIT_BUSY_TIMEOUT_MS)) {
+          flushed++;
+        } else if (item.attempts() < MAX_AUDIT_RETRIES) {
+          retry.add(new PendingAudit(item.jdbcUrl(), item.record(), item.attempts() + 1));
+        } else {
+          logAuditFallback("max-retries-exceeded", item.record());
+        }
+      }
+      requeueRetries(retry);
+      return flushed;
+    }
+  }
+
+  private static List<PendingAudit> drainPendingQueue() {
+    synchronized (AUDIT_QUEUE_LOCK) {
+      if (PENDING_AUDITS.isEmpty()) {
+        return List.of();
+      }
+      List<PendingAudit> batch = new ArrayList<>(PENDING_AUDITS);
+      PENDING_AUDITS.clear();
+      return batch;
+    }
+  }
+
+  private static void requeueRetries(List<PendingAudit> retry) {
+    if (retry.isEmpty()) {
+      return;
+    }
+    synchronized (AUDIT_QUEUE_LOCK) {
+      for (PendingAudit item : retry) {
+        if (PENDING_AUDITS.size() < MAX_PENDING_AUDITS) {
+          PENDING_AUDITS.addLast(item);
+        }
+      }
+    }
+    AUDIT_FLUSHER.schedule(L091_AuctionWashTradeGuard::flushPendingAudits, AUDIT_RETRY_DELAY_MS, TimeUnit.MILLISECONDS);
+  }
+
+  private static void logAuditFallback(String cause, BlockedAuditRecord r) {
+    LOG.error(
+        "[l091-guard] event=AUDIT_PERSIST_FALLBACK cause={} channel={} refId={} seller={} buyer={} item={} unit={} ref={} ratio={}",
+        cause, r.channel(), r.refId(), r.sellerId(), r.buyerId(),
+        r.itemId(), r.unitPrice(), r.referencePrice(), r.deviationRatio());
   }
 
   public static long queryMedianDealPrice(Connection conn, String itemId) throws SQLException {
@@ -386,10 +605,12 @@ public final class L091_AuctionWashTradeGuard {
     return Math.min(100.0, 2.75 * Math.pow(1.5, overSeven));
   }
 
-  private static double computeDeviationRatio(long unitPrice, long referencePrice) {
-    long safeRef = Math.max(1L, referencePrice);
-    long safeUnit = Math.max(1L, unitPrice);
-    return Math.max((double) safeUnit / (double) safeRef, (double) safeRef / (double) safeUnit);
+  private static double computeUpwardRatio(long unitPrice, long referencePrice) {
+    return (double) Math.max(1L, unitPrice) / (double) Math.max(1L, referencePrice);
+  }
+
+  private static double computeDownwardRatio(long unitPrice, long referencePrice) {
+    return (double) Math.max(1L, referencePrice) / (double) Math.max(1L, unitPrice);
   }
 
   private static double recordAndScoreConcentration(

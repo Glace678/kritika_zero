@@ -14,24 +14,32 @@ import java.util.Objects;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.EconomyAndProtocolValidator;
+import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.fairplay.Signal;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Zero-conflict defensive capsule for L091 mechanical cadence variance collapse and periodic
  * LOOT/QUEST gold-farm detection.
  */
 public final class L091_CadenceAndLootGuard {
+  private static final Logger LOG = LoggerFactory.getLogger(L091_CadenceAndLootGuard.class);
+
   public static final int DEFAULT_WINDOW_SIZE = 30;
   public static final int DEFAULT_MIN_SAMPLES = 24;
   public static final int DEFAULT_MAX_TRACKED = 10_000;
-  public static final double DEFAULT_CADENCE_CV_THRESHOLD = 0.03;
-  public static final double DEFAULT_LOOT_CV_THRESHOLD = 0.06;
-  public static final double DEFAULT_MAX_DIFF_ENTROPY_BITS = 2.5;
+  public static final double DEFAULT_CADENCE_CV_THRESHOLD = 0.08;
+  public static final double DEFAULT_LOOT_CV_THRESHOLD = 0.10;
+  public static final double DEFAULT_MAX_DIFF_ENTROPY_BITS = 3.2;
   public static final long DEFAULT_PHASE_TOLERANCE_MS = 500L;
   public static final long DEFAULT_SYNC_HORIZON_MS = 120_000L;
   public static final int DEFAULT_SYNC_CLUSTER_MIN = 3;
+  private static final double JOINT_CADENCE_MAX_CV = 0.11;
+  private static final double PHASE_SYNC_MAX_CV = 0.12;
+  private static final double HARD_PHASE_CV_CEILING = 0.04;
   private static final int MAX_PHASE_EVENTS = 2048;
 
   private static final L091_CadenceAndLootGuard SHARED = new L091_CadenceAndLootGuard();
@@ -299,10 +307,21 @@ public final class L091_CadenceAndLootGuard {
     }
 
     boolean enoughSamples = n >= config.minSamples();
-    boolean mechanicalCadence =
+    boolean lowJitterCadence =
         enoughSamples
             && intervalCv < config.cadenceCvThreshold()
             && diffEntropy <= config.maxDiffEntropyBits();
+    boolean jointCadenceLoot =
+        enoughSamples
+            && intervalCv < Math.max(config.cadenceCvThreshold(), JOINT_CADENCE_MAX_CV)
+            && diffEntropy <= config.maxDiffEntropyBits() + 0.3
+            && lootRates.length >= config.minSamples()
+            && lootCv < config.lootCvThreshold();
+    boolean independentPhaseSync =
+        enoughSamples
+            && syncCluster >= config.syncClusterMin()
+            && intervalCv < Math.max(config.cadenceCvThreshold(), PHASE_SYNC_MAX_CV);
+    boolean mechanicalCadence = lowJitterCadence || jointCadenceLoot || independentPhaseSync;
     boolean mechanicalLoot =
         mechanicalCadence
             && lootRates.length >= config.minSamples()
@@ -327,14 +346,13 @@ public final class L091_CadenceAndLootGuard {
     }
     boolean phaseSynced = metrics.syncClusterSize() >= config.syncClusterMin();
     int phaseBonus = phaseSynced ? 15 : 0;
+    boolean hard = phaseSynced && metrics.intervalCv() < HARD_PHASE_CV_CEILING;
     if (metrics.mechanicalLoot()) {
       int weight = Math.min(100, 85 + phaseBonus);
-      boolean hard = phaseSynced && metrics.intervalCv() < 0.01;
       return new Signal(
           Signal.Kind.CURRENCY, weight, metrics.lootRateCv(), config.lootCvThreshold(), hard);
     }
     int weight = Math.min(100, 75 + phaseBonus);
-    boolean hard = phaseSynced && metrics.intervalCv() < 0.01;
     return new Signal(
         Signal.Kind.RATE, weight, metrics.intervalCv(), config.cadenceCvThreshold(), hard);
   }
@@ -351,7 +369,30 @@ public final class L091_CadenceAndLootGuard {
     }
     FairPlayEnforcementEngine engine =
         FairPlayRiskRegistry.engineFor(db, account, characterId, policy);
-    return engine.assessMonotonic(characterId, nowMs, signal);
+    FairPlayEnforcementEngine.Decision decision =
+        engine.assessMonotonic(characterId, nowMs, signal);
+    FairPlayRiskRegistry.persist(db, account, characterId, engine);
+    enforcePersistentBanIfNeeded(db, account, decision);
+    return decision;
+  }
+
+  private static void enforcePersistentBanIfNeeded(
+      Database db, String account, FairPlayEnforcementEngine.Decision decision) {
+    if (decision == null || db.isReadOnlySnapshot()) {
+      return;
+    }
+    FairPlayEnforcementEngine.Grade grade = decision.grade();
+    if (grade != FairPlayEnforcementEngine.Grade.AUTO_SUSPEND
+        && grade != FairPlayEnforcementEngine.Grade.QUARANTINE) {
+      return;
+    }
+    try {
+      FairPlayBanStore.enforceDecision(db, null, decision, account, "", true);
+    } catch (Exception failure) {
+      LOG.warn(
+          "[l091-cadence] Failed to persist ban decision account={} owner={} grade={}: {}",
+          account, decision.owner(), grade, failure.getMessage());
+    }
   }
 
   private static double[] meanAndStddev(double[] values) {
