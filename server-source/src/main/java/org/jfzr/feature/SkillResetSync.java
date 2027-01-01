@@ -21,6 +21,7 @@ import org.jfzr.combat.SkillBlessings;
 import org.jfzr.data.dao.*;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
+import org.jfzr.redteam.guards.L089_AwakeningPointConservationGuard;
 import org.jfzr.session.Session;
 
 /**
@@ -466,6 +467,18 @@ final class SkillResetSync {
     }
   }
 
+  private static boolean hasAwakeningPointColumn(Connection connection) throws SQLException {
+    try (var query = connection.prepareStatement("PRAGMA table_info(Skill)");
+        var rows = query.executeQuery()) {
+      while (rows.next()) {
+        if ("SkillDetailInfo_AwakeningPointToLearn".equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+
   private static Result reset(
       Connection connection,
       PreparedStatement query,
@@ -488,6 +501,10 @@ final class SkillResetSync {
     restorePaidSkillLevels(connection, characterId, history, cleared);
     synchronizedLevels(connection, characterId, history.levels());
     int after = Math.addExact(history.before(), history.refund());
+    if (hasAwakeningPointColumn(connection)) {
+      L089_AwakeningPointConservationGuard.refundAndVerifyInReset(
+          connection, characterId, history.high());
+    }
     recordRefund(connection, characterId, after, history.high());
     consumeStone(connection, characterId, stone);
     return new Result(stone, history.before(), after, history.levels(), cleared);
