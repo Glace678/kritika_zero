@@ -541,7 +541,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           account,
           newSession.id(),
           oldSession.id());
-      closeChannelQuietly(oldSession);
+      runEvictStep("close_channel", account, oldSession, () -> closeChannelQuietly(oldSession));
     }
   }
 
@@ -1301,7 +1301,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       this.pendingHandovers.remove(accountKey, session);
       boolean removedActive = this.activeGameSessions.remove(accountKey, session);
       boolean owned = this.ctx.sessions().releaseAccountOwnership(session);
-      boolean shouldCleanSharedState = owned && session.tryMarkSharedStateCleaned();
+      boolean shouldCleanSharedState = (owned || removedActive) && session.tryMarkSharedStateCleaned();
       if ((removedActive || owned) && !session.switchPending()) {
         this.ctx.loginFrames().revokeSwitchTickets(session.account());
       }

@@ -108,7 +108,6 @@ final class SessionGatewayRouter {
         entry,
         account,
         session.id());
-    detachCharacterRuntime(game, session, false);
     session.revoke();
     if (account != null && !account.isBlank()) {
       game.ctx.loginFrames().revokeSwitchTickets(account);
@@ -116,6 +115,8 @@ final class SessionGatewayRouter {
     }
     if (session.channel() != null) {
       session.channel().close();
+    } else {
+      game.onDisconnect(session);
     }
     return true;
   }
