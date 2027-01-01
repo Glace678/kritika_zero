@@ -95,7 +95,15 @@ public final class MerchantRecoveryVault {
         || Math.addExact(EconomyTransaction.wallet(connection, sale.owner()), sale.price()) != wallet) {
       throw new SQLException("Merchant recovery sale projection or balance diverged");
     }
-    StockIdentity.assertStack(connection, sale.owner(), saved.uid(), saved.item().itemId(), 0);
+    if (SalvageVaultSnapshot.count(connection, """
+        SELECT count(*) FROM character_inventory
+        WHERE id=? OR ((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295))=?
+        """, saved.item().id(), saved.uid()) != 0) {
+      throw new SQLException("Sold equipment row still exists in character_inventory");
+    }
+    // 7 表托管计数在此刻恒为 2（1 份在 p14_salvage_recovery + 1 份在 track2_merchant_sale was_full=1）；
+    // 注：若 TownShopSync 启用统一账本 TownStackSaleJournal.settle，后者位于 L134 文件锁外，需由对应维护赛道协同适配。
+    StockIdentity.verify(connection, saved.uid(), 2);
     cleanupSoldCompanionRows(connection, sale.owner(), saved.item().id());
     SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
         INSERT INTO p14_merchant_recovery(ticket,legacy_sale,vendor,price) VALUES(?,?,?,?)
@@ -246,8 +254,6 @@ public final class MerchantRecoveryVault {
     var ledger = new UnifiedGameLedgerRepository(connection, REBUY, key);
     ledger.consume(owner, ACCOUNT, "GOLD", 0, entry.price(), wallet);
     ledger.grant(owner, ACCOUNT, itemAsset, item.uid(), 1, 1);
-    SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
-        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", entry.ticket(), owner));
     return new BuyBackService.Restored(item.item().id(), item.item().tab(), item.item().slot(), wallet);
   }
 

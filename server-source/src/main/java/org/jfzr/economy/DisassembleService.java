@@ -111,9 +111,8 @@ public final class DisassembleService {
       }
       journal.beforeRewards(rewards);
     }
-    if (vault) {
-      retainRecoverableEquipment(connection, owner, inputs, itemOutputs);
-    }
+    List<SalvageRecoveryVault.Staged> stagedVault =
+        vault ? stageRecoverableEquipment(connection, owner, inputs, itemOutputs) : List.of();
     long wallet = EconomyTransaction.gold(connection, owner, -(long) fee);
     // 保持先发材料后删装备的既有事务顺序；低位序列唯一性现由持久化单调序列器 item_serial_seq 保证。
     List<FeatureDb.InventoryChange> grants = new ArrayList<>();
@@ -123,6 +122,9 @@ public final class DisassembleService {
     consumeEquipment(connection, owner, inputs);
     if (journal != null) {
       journal.settle(fee, wallet, rewards, grants);
+    }
+    for (var staged : stagedVault) {
+      SalvageRecoveryVault.persist(connection, staged);
     }
     return new Result(wallet, fee, slots, List.copyOf(grants));
   }
@@ -149,15 +151,17 @@ public final class DisassembleService {
     }
   }
 
-  private static void retainRecoverableEquipment(
+  private static List<SalvageRecoveryVault.Staged> stageRecoverableEquipment(
       Connection connection, long owner, List<Input> inputs, Map<Long, Map<String, Integer>> itemOutputs)
       throws SQLException {
+    var staged = new ArrayList<SalvageRecoveryVault.Staged>(inputs.size());
     for (var input : inputs) {
       Map<String, Integer> output = itemOutputs.get(input.id());
       // 启用保险箱要求单机模式；逐物冻结额外材料的实际归还数量。
       output.merge("Event_Bind_EnhanceStone", 1, Math::addExact);
-      SalvageRecoveryVault.store(connection, owner, input.id(), input.fee(), output);
+      staged.add(SalvageRecoveryVault.stage(connection, owner, input.id(), input.fee(), output));
     }
+    return staged;
   }
 
   private static void consumeEquipment(Connection connection, long owner, List<Input> inputs) throws SQLException {
