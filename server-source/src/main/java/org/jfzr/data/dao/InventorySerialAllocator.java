@@ -13,8 +13,21 @@ import java.sql.SQLException;
 import org.jfzr.economy.zenith.StockIdentity;
 
 public final class InventorySerialAllocator {
+  public static final long MAX_LOW_SERIAL = 0xFFFFFFFFL;
+  public static final long SPLIT_UID_FLOOR_GUARD = 0x5000000000000000L;
   private static final long BASE_FLOOR = 0L;
-  private static final long MAX_LOW_SERIAL = 0xFFFFFFFFL;
+  private static final String[] EXTENDED_ESCROW_METADATA_TABLES = {
+    "economy_escrow_enchants",
+    "economy_escrow_pity",
+    "economy_escrow_dye",
+    "economy_escrow_instance_status",
+    "economy_escrow_jewel_sockets",
+    "economy_escrow_star_engrave",
+    "economy_escrow_star_engrave_pieces",
+    "economy_escrow_base_status",
+    "economy_escrow_dice_reforge",
+    "economy_escrow_given_name"
+  };
 
   private static final String CREATE_TABLE = """
       CREATE TABLE IF NOT EXISTS item_serial_seq (
@@ -140,10 +153,24 @@ public final class InventorySerialAllocator {
       return true;
     }
     long uid = (serialHi << 32) | (serialLo & MAX_LOW_SERIAL);
-    return existsByUid(connection, "economy_auction_escrow", ESCROW_UID_EXISTS_SQL, uid)
+    if (existsByUid(connection, "economy_auction_escrow", ESCROW_UID_EXISTS_SQL, uid)
         || existsByUid(connection, "mail_attachments", MAIL_ATTACHMENT_UID_EXISTS_SQL, uid)
         || existsByUid(connection, "trade_escrow_items", TRADE_ESCROW_UID_EXISTS_SQL, uid)
-        || existsByUid(connection, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid);
+        || existsByUid(connection, "auction_listings", AUCTION_LISTING_UID_EXISTS_SQL, uid)) {
+      return true;
+    }
+    return existsInExtendedEscrowMetadata(connection, uid);
+  }
+
+  private static boolean existsInExtendedEscrowMetadata(Connection connection, long uid)
+      throws SQLException {
+    for (String table : EXTENDED_ESCROW_METADATA_TABLES) {
+      String sql = "SELECT EXISTS(SELECT 1 FROM " + table + " WHERE item_uid=?)";
+      if (existsByUid(connection, table, sql, uid)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean existsByPair(
@@ -214,10 +241,24 @@ public final class InventorySerialAllocator {
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "trade_escrow_items", MAX_TRADE_ESCROW));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "auction_listings", MAX_AUCTION_LISTINGS));
     maxExisting = Math.max(maxExisting, maxIfTableExists(connection, "track2_merchant_sale", MAX_MERCHANT_SALE));
+    maxExisting = Math.max(maxExisting, maxInExtendedEscrowMetadata(connection));
     if (maxExisting < 0L || maxExisting >= MAX_LOW_SERIAL) {
       return MAX_LOW_SERIAL + 1L;
     }
     return maxExisting + 1L;
+  }
+
+  private static long maxInExtendedEscrowMetadata(Connection connection) throws SQLException {
+    long maxExisting = 0L;
+    for (String table : EXTENDED_ESCROW_METADATA_TABLES) {
+      String sql =
+          "SELECT COALESCE(MAX(item_uid), 0) FROM "
+              + table
+              + " WHERE item_uid BETWEEN 0 AND "
+              + MAX_LOW_SERIAL;
+      maxExisting = Math.max(maxExisting, maxIfTableExists(connection, table, sql));
+    }
+    return maxExisting;
   }
 
   private static long maxIfTableExists(Connection connection, String table, String sql)
