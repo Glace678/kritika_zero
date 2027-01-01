@@ -223,6 +223,19 @@ public final class L025HiddenFloorAndBuffPoolTest {
 
       L025SyncChaosTowerGuard guard = new L025SyncChaosTowerGuard();
       long clearTs = System.currentTimeMillis();
+      var enterCtx =
+          new L025SyncChaosTowerGuard.SyncContext(
+              "run-f20-dedup",
+              L025SyncChaosTowerGuard.ChangeType.SYNC_ENTER,
+              202604,
+              decision.bossType(),
+              3,
+              20,
+              120L,
+              100,
+              4,
+              0L,
+              onlinePlayers);
       var syncCtx =
           new L025SyncChaosTowerGuard.SyncContext(
               "run-f20-dedup",
@@ -237,6 +250,16 @@ public final class L025HiddenFloorAndBuffPoolTest {
               clearTs,
               onlinePlayers);
 
+      // 未进层直接清场必须被状态机拦截
+      var prematureClear = guard.emitIfAllowed(leader, syncCtx);
+      check(!prematureClear.emitted() && "OUT_OF_ORDER_REJECTED".equals(prematureClear.status()),
+          "未先发 SYNC_ENTER 直接发第 20 层 SYNC_CLEAR 必须返回 OUT_OF_ORDER_REJECTED");
+
+      // 先正常进第 20 层
+      var enterEmit = guard.emitIfAllowed(leader, enterCtx);
+      check(enterEmit.emitted() && "EMITTED".equals(enterEmit.status()),
+          "第 20 层 SYNC_ENTER 必须先成功发出");
+
       // 模拟 StageTowerSession.checkTowerClear 发送第 1 次 SYNC_CLEAR
       var emit1 = guard.emitIfAllowed(leader, syncCtx);
       // 模拟 ChaosTower.prepareSettlement 发送第 2 次 SYNC_CLEAR
@@ -248,10 +271,15 @@ public final class L025HiddenFloorAndBuffPoolTest {
       check(emit1.context().players().size() == 2, "同步上下文必须保留真实在线队伍列表");
 
       List<byte[]> frames = drainSyncBodies(leaderChannel);
-      check(frames.size() == 1, "第 20 层清场线上严格只能发出 1 帧 0x73D2，实际=" + frames.size());
+      check(frames.size() == 2, "第 20 层进层与清场线上严格只能发出 2 帧 0x73D2，实际=" + frames.size());
+
+      NativeWireCodec.Decoded enterDecoded =
+          NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, frames.get(0));
+      check(asLong(enterDecoded.values(), "ChangeType") == ChaosTower.SYNC_ENTER,
+          "第 1 帧 ChangeType 必须为 SYNC_ENTER");
 
       NativeWireCodec.Decoded decoded =
-          NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, frames.get(0));
+          NativeStructuredCodec.decode(ChaosTower.OP_SYNC_CHAOS_TOWER, frames.get(1));
       check(asLong(decoded.values(), "ChangeType") == ChaosTower.SYNC_CLEAR, "ChangeType 必须为 SYNC_CLEAR");
       Map<String, Object> info = asMap(decoded.values(), "Info");
       check(asLong(info, "Season") == 202604L, "Season 必须填写真实赛季而非占位 1");
