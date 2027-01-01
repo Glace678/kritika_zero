@@ -106,6 +106,7 @@ public final class PhaseDEconomyRegression {
       testRecoveryIsolatesSingleCorruptSession(db);
       testCrossChannelUidCollisionSnapshotRekey();
       org.jfzr.economy.TradeFullBagMailUidCollisionRegression.runAll();
+      org.jfzr.economy.TradeMergeBoundIsolationRegression.runAll();
       testEscrowExtendedMetadataRoundTrip();
       testWalletCapCurrencyRefundFallback();
       testSoftDeletedTradeRefundMailKindAndGuards();
