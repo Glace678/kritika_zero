@@ -101,12 +101,12 @@ public final class FairPlayReportBridge {
   private static final Object CHAR_ECONOMY_LOCK = new Object();
   private static final Map<Database, ConcurrentHashMap<Long, CharacterEconomyState>>
       CHARACTER_ECONOMY_STATES = new WeakHashMap<>();
-  private static final ConcurrentHashMap<Database, Consumer<Session>> CAPTCHA_ISSUERS =
-      new ConcurrentHashMap<>();
+  private static final Map<Database, Consumer<Session>> CAPTCHA_ISSUERS =
+      Collections.synchronizedMap(new WeakHashMap<>());
   private static final Map<Database, FairPlayEnforcementEngine.Policy> LAST_VALID_POLICIES =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final int POLICY_READ_MAX_ATTEMPTS = 3;
-  static final int STATE_MAX_ENTRIES = 16_384;
+  static final int STATE_MAX_ENTRIES = MAX_STATES;
   private static final long STATE_CLEANUP_INTERVAL_MS = 60L * 1000L;
   private static final AtomicLong LAST_STATE_CLEANUP_MS = new AtomicLong();
   private static final AtomicLong SIGNAL_RECORD_FAILURES = new AtomicLong();
@@ -1811,18 +1811,22 @@ public final class FairPlayReportBridge {
     double quarantine = Double.NaN;
     double suspend = Double.NaN;
     for (int attempt = 0; attempt < POLICY_READ_MAX_ATTEMPTS; attempt++) {
+      Map<String, Double> snapshot;
       try {
-        observe = ServerTuning.factor(db, "observe");
-        correct = ServerTuning.factor(db, "correct");
-        quarantine = ServerTuning.factor(db, "quarantine");
-        suspend = ServerTuning.factor(db, "suspend");
+        snapshot = ServerTuning.snapshot(db);
+        if (snapshot == null) {
+          continue;
+        }
+        observe = snapshot.getOrDefault("observe", 30.0);
+        correct = snapshot.getOrDefault("correct", 60.0);
+        quarantine = snapshot.getOrDefault("quarantine", 85.0);
+        suspend = snapshot.getOrDefault("suspend", 100.0);
       } catch (Exception ex) {
         log.warn("[fairplay] policy threshold read error on attempt {}: {}", attempt + 1, ex.getMessage());
         continue;
       }
       if (isValidPolicyThresholds(observe, correct, quarantine, suspend)) {
-        FairPlayEnforcementEngine.Policy policy =
-            new FairPlayEnforcementEngine.Policy(observe, correct, quarantine, suspend, 30000);
+        FairPlayEnforcementEngine.Policy policy = policyFromSnapshot(snapshot);
         LAST_VALID_POLICIES.put(db, policy);
         return policy;
       }

@@ -97,10 +97,20 @@ public final class CombatConsistencyValidator {
   }
 
   public Signal cast(int skill, long at, long cooldown, long cost) {
-    return cast(skill, at, cooldown, cost, 0L);
+    return castInternal(skill, at, cooldown, cost, 0L, false);
   }
 
   public Signal cast(int skill, long at, long cooldown, long cost, long jitterToleranceMs) {
+    return castInternal(skill, at, cooldown, cost, jitterToleranceMs, true);
+  }
+
+  private Signal castInternal(
+      int skill,
+      long at,
+      long cooldown,
+      long cost,
+      long jitterToleranceMs,
+      boolean explicitJitter) {
     if (at < 0
         || cooldown < 0
         || cost < 0
@@ -113,11 +123,15 @@ public final class CombatConsistencyValidator {
     long expected = ready.getOrDefault(skill, 0L);
     long early = expected > at ? expected - at : 0L;
     if (early > 0L) {
-      long baseGrace =
-          maxJitterGraceMs > 0L
-              ? Math.min(maxJitterGraceMs, (long) (cooldown * MAX_GRACE_COOLDOWN_RATIO))
-              : Math.min(DEFAULT_COOLDOWN_JITTER_MS, cooldown / 10L);
-      long effectiveGrace = Math.max(baseGrace, jitterToleranceMs);
+      long effectiveGrace;
+      if (explicitJitter) {
+        effectiveGrace = Math.min(jitterToleranceMs, (long) (cooldown * MAX_GRACE_COOLDOWN_RATIO));
+      } else {
+        effectiveGrace =
+            maxJitterGraceMs > 0L
+                ? Math.min(maxJitterGraceMs, (long) (cooldown * MAX_GRACE_COOLDOWN_RATIO))
+                : Math.min(DEFAULT_COOLDOWN_JITTER_MS, cooldown / 10L);
+      }
       if (early > effectiveGrace || (maxEarlyDebtMs > 0L && exceedsDebtBudget(skill, at, early))) {
         return issue(COOLDOWN, 60, early, effectiveGrace);
       }
