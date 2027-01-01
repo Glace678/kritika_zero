@@ -255,11 +255,14 @@ LC_ALL=C.UTF-8 java -Xmx512m \
 ## 1. 模块清单（200 路零冲突写锁交付物）
 
 - `server-source/src/main/java/org/jfzr/expansion/l006/L006TournamentGuardService.java`
-  - 公开原子守卫入口：`handleUpdateCancel`、`handleFinalsForfeitAndAdvance`、`crownWinnerAtomic`、`loadCrownedWinner`、`encodeUpdateCancelS2c`、`decodeUpdateCancelS2c`。
+  - 公开 `P12WaveStateDao` 级原子守卫入口：`handleUpdateCancel`、`handleFinalsForfeitAndAdvance`、`crownWinnerAtomic`、`loadCrownedWinner`、`encodeUpdateCancelS2c`、`decodeUpdateCancelS2c`。
+  - 公开 `Connection` 级事务内重载：`handleUpdateCancelInTxn(Connection, ...)`、`handleFinalsForfeitInTxn(Connection, ...)`、`crownWinnerInTxn(Connection, ...)`、`loadCrownedWinnerInTxn(Connection, ...)`。
 - `server-source/src/main/java/org/jfzr/expansion/l006/L006TournamentStore.java`
-  - 内部 SQLite 事务读写辅助，托管独立唯一冠军锁表 `l006_tourn_crown_lock`。
+  - 内部 SQLite 事务读写辅助，托管独立唯一冠军锁表 `l006_tourn_crown_lock`，支持预赛/报名剩余人数统计（`countActivePrelimOrRegistered`）与奇数晋级树轮空对齐配对。
 - `server-source/src/test/java/L006TournamentAntiCheatTest.java`
   - 5 组独立反作弊回归 + 16 线程并发加冕/取消交错压测。
+- `server-source/src/test/java/org/jfzr/expansion/L006FinalsBracketGuardTest.java`
+  - 覆盖预赛期禁误加冕、奇数晋级树轮空自动配对、成员校验与原子回滚、以及外层 `runAtomic` 内调用 `Connection` 重载无死锁提交。
 
 ## 2. 独立锁表 Schema
 
@@ -275,6 +278,8 @@ CREATE TABLE IF NOT EXISTS l006_tourn_crown_lock (
 ```
 
 ## 3. 核心路由接入点（集成阶段按需挂载）
+
+> **事务重入禁令（必读）**：SQLite `BEGIN IMMEDIATE` 单写事务不可在同一线程内嵌套重入。凡外层已持有 `dao.runAtomic(...)` 事务连接 `Connection conn` 的调用点（如 `PvpMatchService.leaveActiveRoomAtomic`、`PvpMatchService.advanceOrCrownWinner`），**必须调用 `Connection` 级重载**（`handleFinalsForfeitInTxn(conn, ...)`、`crownWinnerInTxn(conn, ...)`、`handleUpdateCancelInTxn(conn, ...)`），**严禁**在 `runAtomic` 回调内部再次调用 `dao` 级方法，否则会触发 SQLite `BEGIN IMMEDIATE` 自死锁或 `SQLITE_BUSY`。
 
 ### 3.1 `PvpPacketHandler.java` — 拦截 `0x65F4` (`OP_TOURN_UPDATE_CANCEL`) 并下发 S2C `0x2BB2`
 
@@ -298,27 +303,29 @@ if (op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
 ### 3.2 `PvpMatchService.java` — 决赛 `WAITING`/`PLAYING` 离房/断线自动弃权推进
 
 定位 `PvpMatchService.leaveActiveRoomAtomic` (原 L889-930)：
-当 `MODE_TOURN_FINALS.equals(room.mode())` 且 `room.state()` 为 `WAITING` 或 `PLAYING` 时，委托至：
+该方法已在外部 `dao.runAtomic` 事务内持有 `Connection conn`。当 `MODE_TOURN_FINALS.equals(room.mode())` 且 `room.state()` 为 `WAITING` 或 `PLAYING` 时，**必须**委托至 `Connection` 级重载：
 
 ```java
-L006TournamentGuardService.handleFinalsForfeitAndAdvance(
-    dao, seasonId, roomSerial, characterId, System.currentTimeMillis());
+L006TournamentGuardService.handleFinalsForfeitInTxn(
+    conn, seasonId, roomSerial, characterId, System.currentTimeMillis());
 ```
 
-无论对手是否已进入决赛房（即使 `WAITING` 态房内仅 1 人），均依据 `pvp_tournament_match` 原子判离房者 `ELIMINATED`、将房间与对局置为 `SETTLED`、推进对手进入下一轮并自动配对（或若为最终场且无未结算对局则直接原子加冕）。
+（仅在事务外独立入口中才调用 `handleFinalsForfeitAndAdvance(dao, ...)`。）
+入口先校验 `leaverId` 确为 `pvp_room_member` 成员，再按“先结算 `pvp_tournament_match` 与更新胜败方状态（含胜者 `room_serial = 0`）-> 再移除房内成员并置房间 `SETTLED`”顺序落盘；任意关键写返回 0 行将抛出 `P12WaveStateDao.BusinessRejectionException` 触发完整回滚。同轮未配对人数不足 2 人时自动对齐上一轮轮空晋级者至 `maxRound` 配对，避免奇数决赛树卡死。
 
 ### 3.3 `PvpMatchService.java` & `PvpMatchViews.java` — 唯一冠军原子加冕与 `0x658E` 查询
 
-1. 定位 `PvpMatchService.advanceOrCrownWinner` (原 L1339-1354)：当 `remaining <= 1` 时改为调用：
+1. 定位 `PvpMatchService.advanceOrCrownWinner` (原 L1339-1354)：该方法同样位于外部 `dao.runAtomic` 事务内，当 `remaining <= 1` 时**必须**调用 `Connection` 级重载：
 
 ```java
-L006TournamentGuardService.crownWinnerAtomic(
-    dao, seasonId, round, winnerId, winnerName, now);
+L006TournamentGuardService.crownWinnerInTxn(
+    conn, seasonId, round, winnerId, winnerName, now);
 ```
 
-该方法在单一 `BEGIN IMMEDIATE` 写事务内核验无未结算对局、以 `INSERT OR IGNORE` 抢占 `l006_tourn_crown_lock(season_id)` 主键，严格阻断双冠军与空冠军脏写。
+（仅在事务外独立入口中才调用 `crownWinnerAtomic(dao, ...)`。）
+加冕门禁严格要求 `pvp_tournament_schedule.phase == 'FINALS'`、`countActivePrelimOrRegistered == 0`、`remaining == 1` 且 `unsettled == 0`，以 `INSERT OR IGNORE` 抢占 `l006_tourn_crown_lock(season_id)` 主键，阻断预赛期误加冕、双冠军与空冠军脏写。
 
-2. 定位 `PvpMatchViews` 的 `OP_TOURN_WINNER (0x658E)` 查询路径：优先读取 `L006TournamentGuardService.loadCrownedWinner(dao, seasonId)` 作为权威冠军来源。
+2. 定位 `PvpMatchViews` 的 `OP_TOURN_WINNER (0x658E)` 查询路径：优先读取 `L006TournamentGuardService.loadCrownedWinner(dao, seasonId)`（事务内可调用 `loadCrownedWinnerInTxn(conn, seasonId)`）作为权威冠军来源。
 
 ## 4. 验证命令
 
@@ -327,10 +334,14 @@ JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
 javac --release 21 -encoding UTF-8 \
   -cp "server-source/build/server.jar:app/lib/*" \
   -d server-source/build/test-classes \
-  server-source/src/test/java/L006TournamentAntiCheatTest.java
+  server-source/src/test/java/L006TournamentAntiCheatTest.java \
+  server-source/src/test/java/org/jfzr/expansion/L006FinalsBracketGuardTest.java
 java -Xmx256m \
   -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
   L006TournamentAntiCheatTest
+java -Xmx256m \
+  -cp "server-source/build/test-classes:server-source/build/server.jar:app/lib/*" \
+  org.jfzr.expansion.L006FinalsBracketGuardTest
 ```
 
 ---

@@ -145,6 +145,8 @@ public final class L006TournamentAntiCheatTest {
     qualifyPlayer(dao, season, 3002, "FinB", 3102, "Dum2");
     qualifyPlayer(dao, season, 3003, "FinC", 3103, "Dum3");
     qualifyPlayer(dao, season, 3004, "FinD", 3104, "Dum4");
+    PvpMatchService.configureTournamentSchedule(dao, season, "FINALS", now - 60_000L, now + 600_000L, 1);
+    execSql(dao, "UPDATE pvp_tournament_entry SET state='ELIMINATED' WHERE season_id=1 AND state='REGISTERED'");
 
     // Verify 2 Round-1 matches were paired
     check(queryInt(dao, "SELECT COUNT(*) FROM pvp_tournament_match WHERE season_id=1 AND round_number=1") == 2,
