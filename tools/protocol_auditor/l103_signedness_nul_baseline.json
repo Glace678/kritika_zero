@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "baseline_commit": "c76e293b7",
+  "key_fields": [
+    "relative_path",
+    "method_name",
+    "defect_class",
+    "target_type"
+  ],
+  "summary": {
+    "SIGNED_EXTENSION_LOSS": 6,
+    "WIDE_STRING_MISSING_NUL_CHECK": 4
+  },
+  "entries": [
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/P12ValueFields.java",
+      "method_name": "readField",
+      "defect_class": "SIGNED_EXTENSION_LOSS",
+      "target_type": "i8",
+      "repro_hex": "FF",
+      "fix_contract": "Split case \"i8\" from \"u8\" and sign-extend via (byte) reader.u8() so wire 0xFF decodes to -1 instead of 255."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/P12ValueFields.java",
+      "method_name": "readField",
+      "defect_class": "SIGNED_EXTENSION_LOSS",
+      "target_type": "i16",
+      "repro_hex": "FF FF",
+      "fix_contract": "Split case \"i16\" from \"u16\" and sign-extend via (short) reader.u16() so wire 0xFFFF decodes to -1 instead of 65535."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/P12ValueFields.java",
+      "method_name": "readField",
+      "defect_class": "SIGNED_EXTENSION_LOSS",
+      "target_type": "i32",
+      "repro_hex": "FF FF FF FF",
+      "fix_contract": "Split case \"i32\" from \"u32\" and sign-extend via (int) reader.u32() so wire 0xFFFFFFFF decodes to -1 instead of 4294967295."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/PvpMatchViews.java",
+      "method_name": "readTypedField",
+      "defect_class": "SIGNED_EXTENSION_LOSS",
+      "target_type": "i8",
+      "repro_hex": "FF",
+      "fix_contract": "Split case \"i8\" from \"u8\" and sign-extend via (byte) reader.u8() so wire 0xFF decodes to -1 instead of 255."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/PvpMatchViews.java",
+      "method_name": "readTypedField",
+      "defect_class": "SIGNED_EXTENSION_LOSS",
+      "target_type": "i16",
+      "repro_hex": "FF FF",
+      "fix_contract": "Split case \"i16\" from \"u16\" and sign-extend via (short) reader.u16() so wire 0xFFFF decodes to -1 instead of 65535."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/PvpMatchViews.java",
+      "method_name": "readTypedField",
+      "defect_class": "SIGNED_EXTENSION_LOSS",
+      "target_type": "i32",
+      "repro_hex": "FF FF FF FF",
+      "fix_contract": "Split case \"i32\" from \"u32\" and sign-extend via (int) reader.u32() so wire 0xFFFFFFFF decodes to -1 instead of 4294967295."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/expansion/l016/WarpGatePacketParser.java",
+      "method_name": "readPrefixedUtf16",
+      "defect_class": "WIDE_STRING_MISSING_NUL_CHECK",
+      "target_type": "utf16le_wstring",
+      "repro_hex": "02 00 41 00 42 00",
+      "fix_contract": "Validate trailing UTF-16LE NUL terminator (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) and reject unterminated wire payloads like 02 00 41 00 42 00."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/handler/StageSectorRouter.java",
+      "method_name": "readPrefixedUtf16",
+      "defect_class": "WIDE_STRING_MISSING_NUL_CHECK",
+      "target_type": "utf16le_wstring",
+      "repro_hex": "02 00 41 00 42 00",
+      "fix_contract": "Validate trailing UTF-16LE NUL terminator (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) and reject unterminated wire payloads like 02 00 41 00 42 00."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/net/aoi/VillageMotionFields.java",
+      "method_name": "readWString",
+      "defect_class": "WIDE_STRING_MISSING_NUL_CHECK",
+      "target_type": "utf16le_wstring",
+      "repro_hex": "02 00 41 00 42 00",
+      "fix_contract": "Validate trailing UTF-16LE NUL terminator (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) before slicing raw.length - 2."
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/PvpMatchViews.java",
+      "method_name": "readWstr",
+      "defect_class": "WIDE_STRING_MISSING_NUL_CHECK",
+      "target_type": "utf16le_wstring",
+      "repro_hex": "02 00 41 00 42 00",
+      "fix_contract": "Validate trailing UTF-16LE NUL terminator (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) before slicing raw.length - 2."
+    }
+  ]
+}
