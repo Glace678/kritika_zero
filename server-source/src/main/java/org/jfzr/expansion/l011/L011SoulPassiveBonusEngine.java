@@ -106,13 +106,28 @@ public final class L011SoulPassiveBonusEngine {
     return 1.0 + ENHANCE_STEP_RATE * clamped;
   }
 
+  public static String normalizeGradeKey(String grade) {
+    if (grade == null || grade.isBlank()) {
+      return "LOW";
+    }
+    return switch (grade.trim().toUpperCase(Locale.ROOT)) {
+      case "MYTH", "MYTHIC" -> "MYTH";
+      case "LEGEND", "LEGENDARY", "EPIC" -> "LEGEND";
+      case "RARE", "UNIQUE" -> "RARE";
+      case "HIGH" -> "HIGH";
+      case "MIDDLE", "MAGIC", "UNCOMMON" -> "MIDDLE";
+      case "LOW", "NORMAL", "COMMON" -> "LOW";
+      default -> "LOW";
+    };
+  }
+
   public static Map<String, Double> gradeBaseStats(String grade) {
-    String normalized = grade == null ? "" : grade.trim().toUpperCase(Locale.ROOT);
-    return switch (normalized) {
+    return switch (normalizeGradeKey(grade)) {
       case "MYTH" -> Map.of("AttackPower", 320.0, "CriticalRating", 160.0);
-      case "LEGEND", "EPIC" -> Map.of("AttackPower", 220.0, "CriticalRating", 110.0);
+      case "LEGEND" -> Map.of("AttackPower", 220.0, "CriticalRating", 110.0);
       case "RARE" -> Map.of("AttackPower", 140.0, "CriticalRating", 70.0);
-      case "MIDDLE", "MAGIC" -> Map.of("AttackPower", 80.0, "CriticalRating", 40.0);
+      case "HIGH" -> Map.of("AttackPower", 110.0, "CriticalRating", 55.0);
+      case "MIDDLE" -> Map.of("AttackPower", 80.0, "CriticalRating", 40.0);
       default -> Map.of("AttackPower", 40.0, "CriticalRating", 20.0);
     };
   }
