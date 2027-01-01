@@ -111,11 +111,11 @@ class TestProtocolPairing(unittest.TestCase):
     def test_three_layer_pairing_coverage_and_counts(self) -> None:
         stats = self.table.coverage_stats(self.catalog)
         self.assertEqual(stats["total_c2s"], 699)
-        self.assertEqual(stats["p12_reply_total"], 369)
-        self.assertEqual(stats["p12_stateful_ack_total"], 113)
-        self.assertEqual(stats["layer1_reply_in_catalog"], 344)
-        self.assertGreaterEqual(stats["coverage_ratio"], 0.78)
-        self.assertGreaterEqual(stats["paired_c2s"], 546)
+        self.assertEqual(stats["p12_reply_total"], 375)
+        self.assertEqual(stats["p12_stateful_ack_total"], 114)
+        self.assertEqual(stats["layer1_reply_in_catalog"], 350)
+        self.assertGreaterEqual(stats["coverage_ratio"], 0.7839)
+        self.assertEqual(stats["paired_c2s"], 548)
 
     def test_layer2_core_session_rules_and_one_way(self) -> None:
         expected_layer2 = {
@@ -157,9 +157,9 @@ class TestProtocolPairing(unittest.TestCase):
     def test_shared_s2c_fifo_disambiguation_all_three_groups(self) -> None:
         pairer = SessionFifoPairer(self.catalog, self.table)
         shared_cases = [
-            (0xD2B4, 0x17F1, 0xF27F),
-            (0x8073, 0xC215, 0xE252),
             (0xB03F, 0x4040, 0x8796),
+            (0xBF8A, 0x1299, 0xB685),
+            (0xE727, 0x385F, 0xB11E),
         ]
         seq = 1
         for idx, (s2c_op, first_c2s, second_c2s) in enumerate(shared_cases):
@@ -232,6 +232,22 @@ class TestProtocolPairing(unittest.TestCase):
         filtered = list(annotate_jsonl_lines(lines, pairer, name_filter="BestFriendRequestCancel"))
         self.assertEqual(len(filtered), 1)
         self.assertEqual(filtered[0].opcode, 0x06D8)
+
+        # Reconstructor JSONL schema compatibility (opcode_hex/dir + unknown A->B/B->A passthrough + negative RTT)
+        reconstructor_lines = [
+            json.dumps({"session_id": "j2", "seq": 1, "ts_ms": 1000, "opcode_hex": "0x712B", "dir": "C2S"}),
+            json.dumps({"session_id": "j2", "seq": 2, "ts_ms": 985, "opcode_hex": "0x57B6", "dir": "S2C"}),
+            json.dumps({"session_id": "j2", "seq": 3, "ts_ms": 1010, "opcode_hex": "0x0462", "dir": "A->B"}),
+            json.dumps({"session_id": "j2", "seq": 4, "ts_ms": 1020, "opcode_hex": "0x021F", "dir": "B->A"}),
+        ]
+        compat_pairer = SessionFifoPairer(self.catalog, self.table)
+        annotated = list(annotate_jsonl_lines(reconstructor_lines, compat_pairer))
+        self.assertEqual(len(annotated), 4)
+        self.assertEqual(annotated[1].rtt_ms, -15)
+        self.assertEqual(annotated[2].direction, "A->B")
+        self.assertEqual(annotated[2].route_mode, "unknown_direction")
+        self.assertEqual(annotated[3].direction, "B->A")
+        self.assertEqual(annotated[3].route_mode, "unknown_direction")
         self.assertEqual(main(["--stats"]), 0)
 
     def test_multi_session_benchmark_accuracy_and_memory(self) -> None:
@@ -255,12 +271,12 @@ class TestProtocolPairing(unittest.TestCase):
 
 
 _BENCHMARK_PAIRS: tuple[tuple[int, int], ...] = (
-    (0x17F1, 0xD2B4), (0xF27F, 0xD2B4),
-    (0xC215, 0x8073), (0xE252, 0x8073),
+    (0x17F1, 0x0B44), (0xF27F, 0xD2B4),
+    (0xC215, 0x8073), (0xE252, 0x2F13),
     (0x4040, 0xB03F), (0x8796, 0xB03F),
     (0x712B, 0x57B6), (0xF707, 0x7E0B),
-    (0x1299, 0xBF8A), (0x80EA, 0x0867),
-    (0x7D77, 0xEF48),
+    (0x1299, 0xBF8A), (0xB685, 0xBF8A),
+    (0x80EA, 0x0867), (0x7D77, 0xEF48),
 )
 
 

@@ -122,8 +122,32 @@ class OpcodeCatalog:
             )
         return cls(entries)
 
+    @classmethod
+    def load_csv(cls, path: Path | str | None = None) -> "OpcodeCatalog":
+        csv_path = Path(path) if path is not None else DEFAULT_OPCODES_CSV
+        return cls.from_csv(csv_path)
+
     def lookup(self, opcode: int | str, direction: str) -> OpcodeEntry | None:
         return self._entries.get((parse_opcode(opcode), normalize_direction(direction)))
+
+    def lookup_safe(self, opcode: int | str, direction: str | None) -> OpcodeEntry | None:
+        op_int = parse_opcode(opcode)
+        if direction is not None:
+            key = direction.strip().upper()
+            if key in _DIR_MAP:
+                return self._entries.get((op_int, _DIR_MAP[key]))
+        items = self._by_opcode.get(op_int)
+        if items and len(items) == 1:
+            return items[0]
+        return None
+
+    def contains(self, opcode: int, direction: str | None = None) -> bool:
+        if direction is None:
+            return opcode in self._by_opcode
+        key = direction.strip().upper()
+        if key in _DIR_MAP:
+            return (opcode, _DIR_MAP[key]) in self._entries
+        return opcode in self._by_opcode
 
     def lookup_s2c_by_name(self, system: str, short_name: str) -> list[OpcodeEntry]:
         return list(self._s2c_by_sys_msg.get((system, short_name), ()))
@@ -275,6 +299,30 @@ class PairingTable:
     def c2s_rules_for_s2c(self, s2c_opcode: int) -> list[PairingRule]:
         return list(self._s2c_reverse.get(s2c_opcode, ()))
 
+    def contains(self, opcode: int, direction: str | None = None) -> bool:
+        if direction is None:
+            return opcode in self._rules or opcode in self._s2c_reverse
+        key = direction.strip().upper()
+        norm = _DIR_MAP.get(key)
+        if norm == "C2S":
+            return opcode in self._rules
+        if norm == "S2C":
+            return opcode in self._s2c_reverse
+        return opcode in self._rules or opcode in self._s2c_reverse
+
+    def fallback_info(self, opcode: int, direction: str) -> tuple[str, str] | None:
+        key = direction.strip().upper()
+        norm = _DIR_MAP.get(key)
+        if norm == "C2S":
+            rule = self._rules.get(opcode)
+            if rule is not None and rule.system:
+                return rule.system, f"{rule.system}::{rule.c2s_name}"
+        elif norm == "S2C":
+            rules = self._s2c_reverse.get(opcode)
+            if rules and rules[0].system:
+                return rules[0].system, f"{rules[0].system}::{rules[0].c2s_name}"
+        return None
+
     def coverage_stats(self, catalog: OpcodeCatalog) -> dict[str, int | float]:
         c2s_ops = {entry.opcode for entry in catalog.iter_direction("C2S")}
         matched = [self._rules[op] for op in c2s_ops if op in self._rules]
@@ -414,8 +462,6 @@ class SessionFifoPairer:
                 self._consume(state, head)
                 self.expired_count += 1
                 continue
-            if delta < 0:
-                return None
             queue.popleft()
             self._consume(state, head)
             return head
@@ -459,6 +505,35 @@ class SessionFifoPairer:
         return unpaired
 
 
+def _passthrough_unknown_direction(
+    rec: dict[str, object],
+    raw_opcode: int | str,
+    raw_dir: str,
+    catalog: OpcodeCatalog,
+) -> AnnotatedFrame:
+    op_int = parse_opcode(raw_opcode)
+    entry = catalog.lookup_safe(op_int, raw_dir)
+    name = entry.primary_name if entry is not None else str(rec.get("opcode_name") or f"UNKNOWN_0x{op_int:04X}")
+    aliases = entry.aliases if entry is not None else ()
+    system = entry.system if entry is not None else str(rec.get("system") or "Unknown")
+    return AnnotatedFrame(
+        str(rec["session_id"]),
+        int(rec["seq"]),
+        int(rec["ts_ms"]),
+        op_int,
+        raw_dir.strip(),
+        name,
+        aliases,
+        system,
+        None,
+        "unknown_direction",
+        None,
+        None,
+        None,
+        None,
+    )
+
+
 def annotate_jsonl_lines(
     lines: Iterable[str],
     pairer: SessionFifoPairer,
@@ -470,13 +545,19 @@ def annotate_jsonl_lines(
         if not raw_line.strip():
             continue
         rec = json.loads(raw_line)
-        frame = pairer.process_frame(
-            str(rec["session_id"]), int(rec["seq"]), int(rec["ts_ms"]), rec["opcode"], str(rec["direction"]),
-        )
+        raw_opcode = rec["opcode"] if "opcode" in rec else rec["opcode_hex"]
+        raw_dir = str(rec["direction"] if "direction" in rec else rec["dir"])
+        if raw_dir.strip().upper() in _DIR_MAP:
+            frame = pairer.process_frame(
+                str(rec["session_id"]), int(rec["seq"]), int(rec["ts_ms"]), raw_opcode, raw_dir,
+            )
+            entry = pairer.catalog.lookup(frame.opcode, frame.direction)
+        else:
+            frame = _passthrough_unknown_direction(rec, raw_opcode, raw_dir, pairer.catalog)
+            entry = pairer.catalog.lookup_safe(frame.opcode, frame.direction)
         if name_filter is None and system_filter is None:
             yield frame
             continue
-        entry = pairer.catalog.lookup(frame.opcode, frame.direction)
         if entry is not None and entry.matches(name_query=name_filter, system_query=system_filter):
             yield frame
 

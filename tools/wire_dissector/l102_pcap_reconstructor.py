@@ -7,8 +7,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
-import csv
 from dataclasses import dataclass, field
 import hashlib
 import io
@@ -19,6 +17,19 @@ import socket
 import struct
 import sys
 from typing import BinaryIO, Iterator, TextIO
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+import l102_lzma_unpacker as lzma_unpacker  # noqa: E402
+from l102_protocol_pairing import (  # noqa: E402
+    DEFAULT_MAX_PENDING,
+    DEFAULT_TIMEOUT_MS,
+    OpcodeCatalog,
+    PairingTable,
+    SessionFifoPairer,
+)
 
 # Protocol & Wire Constants (aligned with FrameCodec.java, WhoAreYou.java, config.properties)
 HASH_NETSTREAM = 0x55E0  # 21984
@@ -69,7 +80,6 @@ DEFAULT_MAX_OOO_BYTES = 256 * 1024
 DEFAULT_MAX_OOO_SEGMENTS = 128
 DEFAULT_IDLE_TIMEOUT_MS = 300_000
 IDLE_SWEEP_INTERVAL = 4096
-MAX_PENDING_RTT_PER_OP = 64
 MAX_DIAGRAM_EVENTS = 20_000
 
 _DEFAULT_RESOURCES_DIR = (
@@ -141,97 +151,6 @@ class SboxStreamCipher:
                 row += 1
             k = (k + span) & 0xFFFFFFFF
         self.counter = k
-
-
-class ProtocolCatalog:
-    """Read-only lookup tables loaded from opcodes.csv and p12_wire_schemas.tsv."""
-
-    def __init__(
-        self,
-        opcodes_path: Path | None = None,
-        schemas_path: Path | None = None,
-    ) -> None:
-        self.by_op_dir: dict[tuple[int, str], str] = {}
-        self.by_op: dict[int, str] = {}
-        self.op_system: dict[int, str] = {}
-        self.c2s_to_s2c: dict[int, int] = {}
-        self.known_opcodes: set[int] = {OP_WHO_ARE_YOU, OP_HEARTBEAT}
-
-        # Built-in transport/handshake names
-        self.by_op_dir[(OP_WHO_ARE_YOU, "S2C")] = "WhoAreYou"
-        self.by_op[OP_WHO_ARE_YOU] = "WhoAreYou"
-        self.op_system[OP_WHO_ARE_YOU] = "Handshake"
-        self.by_op[OP_HEARTBEAT] = "Heartbeat"
-        self.op_system[OP_HEARTBEAT] = "SessionSystem"
-
-        if opcodes_path and opcodes_path.is_file():
-            self._load_opcodes_csv(opcodes_path)
-        if schemas_path and schemas_path.is_file():
-            self._load_schemas_tsv(schemas_path)
-
-    def _load_opcodes_csv(self, path: Path) -> None:
-        with path.open("r", encoding="utf-8") as fp:
-            reader = csv.reader(fp)
-            for row in reader:
-                if not row or row[0].lstrip().startswith("#") or len(row) < 3:
-                    continue
-                op = int(row[0].strip(), 0)
-                full_name = row[1].strip()
-                direction = row[2].strip().upper()
-                self.known_opcodes.add(op)
-                self.by_op_dir[(op, direction)] = full_name
-                self.by_op.setdefault(op, full_name)
-                system = _extract_system_from_fullname(full_name)
-                if system:
-                    self.op_system.setdefault(op, system)
-
-    def _load_schemas_tsv(self, path: Path) -> None:
-        with path.open("r", encoding="utf-8") as fp:
-            for line in fp:
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.rstrip("\r\n").split("\t")
-                if len(parts) < 6:
-                    continue
-                c2s_op = int(parts[0])
-                s2c_op = int(parts[1])
-                system = parts[3].strip()
-                c2s_msg = parts[4].strip()
-                s2c_msg = parts[5].strip()
-                if c2s_op:
-                    self.known_opcodes.add(c2s_op)
-                    if system:
-                        self.op_system[c2s_op] = system
-                    if c2s_msg and c2s_msg != "NONE":
-                        self.by_op_dir.setdefault((c2s_op, "C2S"), f"{system}::{c2s_msg}")
-                        self.by_op.setdefault(c2s_op, f"{system}::{c2s_msg}")
-                if s2c_op:
-                    self.known_opcodes.add(s2c_op)
-                    if system:
-                        self.op_system[s2c_op] = system
-                    if s2c_msg and s2c_msg != "NONE":
-                        self.by_op_dir.setdefault((s2c_op, "S2C"), f"{system}::{s2c_msg}")
-                        self.by_op.setdefault(s2c_op, f"{system}::{s2c_msg}")
-                if c2s_op and s2c_op:
-                    self.c2s_to_s2c[c2s_op] = s2c_op
-
-    def opcode_name(self, opcode: int, direction: str) -> str:
-        name = self.by_op_dir.get((opcode, direction))
-        if name:
-            return name
-        return self.by_op.get(opcode, "UNKNOWN")
-
-    def system_name(self, opcode: int) -> str:
-        return self.op_system.get(opcode, "")
-
-
-def _extract_system_from_fullname(full_name: str) -> str:
-    parts = full_name.split("::")
-    if len(parts) >= 4:
-        return parts[-2]
-    if len(parts) == 2:
-        return parts[0]
-    return ""
 
 
 # ---------------------------------------------------------------------------
@@ -557,7 +476,7 @@ class FilterConfig:
     anomalies_only: bool = False
     max_payload_hex_bytes: int | None = None
 
-    def matches(self, record: dict, system_name: str) -> bool:
+    def matches(self, record: dict, system_name: str, systems: tuple[str, ...] = ()) -> bool:
         if self.anomalies_only and "error_code" not in record:
             return False
         ts_ms = record["ts_ms"]
@@ -572,9 +491,12 @@ class FilterConfig:
             if not op_match:
                 return False
         if self.systems:
-            sys_low = system_name.lower()
+            candidate_systems = {system_name.lower()} | {sys_item.lower() for sys_item in systems}
             name_low = record["opcode_name"].lower()
-            if not any(s in sys_low or s in name_low for s in self.systems):
+            if not any(
+                any(s in cand for cand in candidate_systems) or s in name_low
+                for s in self.systems
+            ):
                 return False
         return True
 
@@ -738,25 +660,6 @@ def _try_parse_who_are_you(frame: bytes | bytearray) -> tuple[int, int, int] | N
     return gst, enc_key, dec_key
 
 
-def _unwrap_compressed_container(frame: bytearray, catalog: ProtocolCatalog) -> tuple[int, bytes] | None:
-    """Exact port of FrameCodec.unwrapContainer(byte[]) for 0x73DE container frames."""
-    if len(frame) < 12:
-        return None
-    stream_hash = frame[2] | (frame[3] << 8)
-    opcode = frame[4] | (frame[5] << 8)
-    if stream_hash != HASH_COMPRESSED or opcode == OP_HEARTBEAT:
-        return None
-    limit = len(frame) - 4
-    for offset in range(6, limit + 1):
-        if frame[offset] == 0xE0 and frame[offset + 1] == 0x55:
-            if offset + 4 > len(frame):
-                return None
-            inner_op = frame[offset + 2] | (frame[offset + 3] << 8)
-            if inner_op in catalog.known_opcodes:
-                return inner_op, bytes(frame[offset + 4 :])
-    return None
-
-
 class TcpSession:
     """Bidirectional Kritika Zero session state machine for one TCP connection generation."""
 
@@ -774,7 +677,6 @@ class TcpSession:
         "frame_seq",
         "last_activity_ms",
         "has_data_or_syn",
-        "pending_rtt",
     )
 
     def __init__(
@@ -797,7 +699,6 @@ class TcpSession:
         self.frame_seq: int = 0
         self.last_activity_ms: int = ts_ms
         self.has_data_or_syn: bool = False
-        self.pending_rtt: dict[int, deque[int]] = {}
         self._detect_role_by_port()
 
     def _detect_role_by_port(self) -> None:
@@ -843,7 +744,6 @@ class TcpSession:
     def clear(self) -> None:
         self.stream_a_to_b.clear_buffers()
         self.stream_b_to_a.clear_buffers()
-        self.pending_rtt.clear()
 
 
 class StreamingPcapReconstructor:
@@ -852,16 +752,26 @@ class StreamingPcapReconstructor:
     def __init__(
         self,
         decode_table: SboxTable,
-        catalog: ProtocolCatalog,
+        catalog: OpcodeCatalog,
+        pairing_table: PairingTable | None = None,
         filters: FilterConfig | None = None,
         max_ooo_bytes: int = DEFAULT_MAX_OOO_BYTES,
         max_ooo_segments: int = DEFAULT_MAX_OOO_SEGMENTS,
         idle_timeout_ms: int = DEFAULT_IDLE_TIMEOUT_MS,
         diagram_mode: str | None = None,
         diagram_session: str | None = None,
+        pairing_timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        max_pending_per_session: int = DEFAULT_MAX_PENDING,
     ) -> None:
         self.decode_table = decode_table
         self.catalog = catalog
+        self.pairing_table = pairing_table if pairing_table is not None else PairingTable.build(catalog)
+        self.pairer = SessionFifoPairer(
+            self.catalog,
+            self.pairing_table,
+            timeout_ms=pairing_timeout_ms,
+            max_pending_per_session=max_pending_per_session,
+        )
         self.filters = filters or FilterConfig()
         self.max_ooo_bytes = max_ooo_bytes
         self.max_ooo_segments = max_ooo_segments
@@ -1019,6 +929,7 @@ class StreamingPcapReconstructor:
             if hs.available_bytes() < total_len:
                 break
 
+            frame_offset = hs.stream_offset
             frame = bytearray(buf[pos : pos + total_len])
             hs.buf_pos += total_len
             hs.stream_offset += total_len
@@ -1043,38 +954,40 @@ class StreamingPcapReconstructor:
                 hs.cipher.transform_in_place(frame, CRYPT_OFFSET, total_len - CRYPT_OFFSET)
 
             direction = session.direction_for(src_ep)
-            opcode = frame[4] | (frame[5] << 8)
-            payload = bytes(frame[6:])
+            outer_opcode = frame[4] | (frame[5] << 8)
+            frame_bytes = bytes(frame)
+            inner_op, inner_body, _, _ = lzma_unpacker.unwrap_0x73de_container(
+                frame_bytes, self.catalog, direction=direction, extra_known=self.pairing_table,
+            )
+            if inner_op is not None and inner_body is not None:
+                opcode, payload = inner_op, inner_body
+            else:
+                opcode, payload = outer_opcode, frame_bytes[HEADER_LEN:]
 
-            if stream_hash == HASH_COMPRESSED and opcode != OP_HEARTBEAT:
-                unwrapped = _unwrap_compressed_container(frame, self.catalog)
-                if unwrapped is not None:
-                    opcode, payload = unwrapped
-
+            lzma_result = lzma_unpacker.decode_lzma_payload(
+                opcode, payload, stream_offset=frame_offset,
+            )
             self._emit_decoded_frame(
-                session, ts_ms, direction, stream_hash, opcode, total_len, payload, output_fp
+                session, ts_ms, direction, stream_hash, opcode, total_len, payload, output_fp,
+                lzma_result=lzma_result,
             )
 
         return handshake_just_done
 
-    def _compute_rtt(self, session: TcpSession, direction: str, opcode: int, ts_ms: int) -> int | None:
-        if direction == "C2S":
-            expected_s2c = self.catalog.c2s_to_s2c.get(opcode)
-            if expected_s2c:
-                q = session.pending_rtt.get(expected_s2c)
-                if q is None:
-                    q = deque()
-                    session.pending_rtt[expected_s2c] = q
-                if len(q) >= MAX_PENDING_RTT_PER_OP:
-                    q.popleft()
-                q.append(ts_ms)
-            return None
-        if direction == "S2C":
-            q = session.pending_rtt.get(opcode)
-            if q:
-                req_ts = q.popleft()
-                return max(0, ts_ms - req_ts)
-        return None
+    def _resolve_metadata(self, opcode: int, direction: str) -> tuple[str, str, tuple[str, ...]]:
+        entry = self.catalog.lookup_safe(opcode, direction)
+        if entry is not None:
+            return entry.primary_name, entry.system, entry.systems
+        if opcode == OP_HEARTBEAT:
+            return "Heartbeat", "SessionSystem", ("SessionSystem",)
+        if opcode == OP_WHO_ARE_YOU:
+            return "WhoAreYou", "Handshake", ("Handshake",)
+        if opcode in lzma_unpacker.EVENT_CONFIG_OPCODES and direction != "C2S":
+            return f"EventSystem::{lzma_unpacker.EVENT_CONFIG_OPCODES[opcode]}", "EventSystem", ("EventSystem",)
+        p12_info = self.pairing_table.fallback_info(opcode, direction)
+        if p12_info is not None:
+            return p12_info[1], p12_info[0], (p12_info[0],)
+        return "UNKNOWN", "Unknown", ()
 
     def _emit_decoded_frame(
         self,
@@ -1086,17 +999,34 @@ class StreamingPcapReconstructor:
         wire_len: int,
         payload: bytes,
         output_fp: TextIO,
+        lzma_result: lzma_unpacker.LzmaDecodeResult | None = None,
     ) -> None:
         session.frame_seq += 1
         self.stats.frames_decoded += 1
-        opcode_name = self.catalog.opcode_name(opcode, direction)
-        system_name = self.catalog.system_name(opcode)
-        rtt_ms = self._compute_rtt(session, direction, opcode, ts_ms)
-        hex_bytes = payload
-        if self.filters.max_payload_hex_bytes is not None:
-            hex_bytes = payload[: self.filters.max_payload_hex_bytes]
+        opcode_name, system_name, systems = self._resolve_metadata(opcode, direction)
+        annotated = (
+            self.pairer.process_frame(session.session_id, session.frame_seq, ts_ms, opcode, direction)
+            if direction in ("C2S", "S2C")
+            else None
+        )
+        rtt_ms = annotated.rtt_ms if annotated is not None else None
 
-        record = {
+        if lzma_result is not None and lzma_result.ok:
+            effective_payload = lzma_result.raw_payload
+            plain_len = len(effective_payload)
+        elif lzma_result is not None:
+            effective_payload = payload
+            plain_len = 0
+            self.stats.anomalies += 1
+        else:
+            effective_payload = payload
+            plain_len = len(effective_payload)
+
+        hex_bytes = effective_payload
+        if self.filters.max_payload_hex_bytes is not None:
+            hex_bytes = effective_payload[: self.filters.max_payload_hex_bytes]
+
+        record: dict[str, object] = {
             "session_id": session.session_id,
             "seq": session.frame_seq,
             "ts_ms": ts_ms,
@@ -1105,12 +1035,30 @@ class StreamingPcapReconstructor:
             "opcode_hex": f"0x{opcode:04X}",
             "opcode_name": opcode_name,
             "wire_len": wire_len,
-            "plain_len": len(payload),
+            "plain_len": plain_len,
             "rtt_ms": rtt_ms,
-            "payload_sha256": hashlib.sha256(payload).hexdigest(),
+            "payload_sha256": hashlib.sha256(effective_payload).hexdigest(),
             "payload_hex": hex_bytes.hex(),
+            "system": system_name,
         }
-        self._write_if_matched(record, system_name, output_fp)
+        if annotated is not None:
+            if annotated.pairing_layer is not None:
+                record["pairing_layer"] = annotated.pairing_layer
+            if annotated.paired_c2s_seq is not None:
+                record["paired_c2s_seq"] = annotated.paired_c2s_seq
+            if annotated.paired_c2s_opcode is not None:
+                record["paired_c2s_opcode"] = f"0x{annotated.paired_c2s_opcode:04X}"
+        if rtt_ms is not None and rtt_ms < 0:
+            record["clock_rollback"] = True
+        if lzma_result is not None:
+            record["lzma_format"] = lzma_result.format_kind
+            if lzma_result.ok:
+                record["lzma_compressed_len"] = lzma_result.compressed_len
+            elif lzma_result.error is not None:
+                record["error_code"] = lzma_result.error.error_code
+                record["stream_offset"] = lzma_result.error.stream_offset
+                record["error_message"] = lzma_result.error.message
+        self._write_if_matched(record, system_name, output_fp, systems)
 
     def _emit_anomaly(
         self,
@@ -1146,8 +1094,10 @@ class StreamingPcapReconstructor:
         }
         self._write_if_matched(record, "Anomaly", output_fp)
 
-    def _write_if_matched(self, record: dict, system_name: str, output_fp: TextIO) -> None:
-        if not self.filters.matches(record, system_name):
+    def _write_if_matched(
+        self, record: dict, system_name: str, output_fp: TextIO, systems: tuple[str, ...] = (),
+    ) -> None:
+        if not self.filters.matches(record, system_name, systems):
             return
         self.stats.frames_emitted += 1
         output_fp.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
@@ -1189,6 +1139,7 @@ class StreamingPcapReconstructor:
                     output_fp,
                     stream_hash=stream_hash,
                 )
+        self.pairer.close_session(session.session_id)
         session.clear()
 
     def _evict_idle_sessions(self, now_ms: int, output_fp: TextIO) -> None:
@@ -1325,12 +1276,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     decode_table = SboxTable.from_file(args.sbox_decode)
-    catalog = ProtocolCatalog(args.opcodes, args.schemas)
+    catalog = OpcodeCatalog.from_csv(args.opcodes)
+    pairing_table = PairingTable.build(catalog, args.schemas)
     filters = _parse_filter_config(args)
 
     engine = StreamingPcapReconstructor(
         decode_table=decode_table,
         catalog=catalog,
+        pairing_table=pairing_table,
         filters=filters,
         max_ooo_bytes=args.max_ooo_bytes,
         idle_timeout_ms=args.idle_timeout_ms,
