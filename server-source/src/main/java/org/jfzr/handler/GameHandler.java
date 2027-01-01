@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.economy.EconomyPacketRouter;
+import org.jfzr.expansion.l023.L023AuthoritativeStyleTracker;
 import org.jfzr.feature.EquipmentActions;
 import org.jfzr.feature.FeatureHandler;
 import org.jfzr.feature.InventoryActions;
@@ -43,6 +44,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
 import org.jfzr.protocol.PlayerManagement;
+import org.jfzr.protocol.StageCombatCoordinator;
 import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.pvp.PvpMatchService;
@@ -1367,6 +1369,70 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
 
   public static void clearStageLoadedMark(Session session) {
     StageLoadRouter.clearLoadedMark(session);
+  }
+
+  /**
+   * 消费房间权威连击更新并同步至 L023AuthoritativeStyleTracker，不发送未核实客户端 opcode。
+   */
+  public static L023AuthoritativeStyleTracker.StyleSnapshot syncComboUpdate(Session clientSession) {
+    return syncComboUpdate(clientSession, System.nanoTime());
+  }
+
+  public static L023AuthoritativeStyleTracker.StyleSnapshot syncComboUpdate(
+      Session clientSession, long nowNanos) {
+    return syncComboUpdate(clientSession, L023AuthoritativeStyleTracker.shared(), nowNanos);
+  }
+
+  public static L023AuthoritativeStyleTracker.StyleSnapshot syncComboUpdate(
+      Session clientSession, L023AuthoritativeStyleTracker tracker, long nowNanos) {
+    if (clientSession == null
+        || tracker == null
+        || clientSession.villageEntry()
+        || clientSession.stageRoom() == null
+        || clientSession.stageRoom().combat() == null) {
+      return L023AuthoritativeStyleTracker.StyleSnapshot.empty();
+    }
+    var combat = clientSession.stageRoom().combat();
+    var drainedSnapshot = StageCombatCoordinator.drainComboUpdate(combat, nowNanos);
+    var events = StageCombatCoordinator.drainComboEvents(combat);
+    if (drainedSnapshot == null && events.isEmpty()) {
+      return tracker.snapshot(clientSession, nowNanos);
+    }
+    L023AuthoritativeStyleTracker.StyleSnapshot latest = null;
+    for (StageCombatCoordinator.ComboEvent event : events) {
+      latest = applyComboEventToStyleTracker(clientSession, tracker, event);
+    }
+    return latest != null ? latest : tracker.snapshot(clientSession, nowNanos);
+  }
+
+  private static L023AuthoritativeStyleTracker.StyleSnapshot applyComboEventToStyleTracker(
+      Session clientSession,
+      L023AuthoritativeStyleTracker tracker,
+      StageCombatCoordinator.ComboEvent event) {
+    if (event.playerDamaged()) {
+      return tracker.recordSessionDamaged(clientSession, event.damage(), event.timestampNanos());
+    }
+    return tracker.recordAuthoritativeHit(
+        new L023AuthoritativeStyleTracker.CombatHitSignal(
+            clientSession.characterId(),
+            clientSession.dungeonRunId(),
+            clientSession.villageEntry(),
+            resolveComboSkillCode(event.skillId()),
+            event.damage(),
+            event.airborne(),
+            event.toughnessBroken(),
+            event.counter(),
+            event.back(),
+            event.exSkill(),
+            event.timestampNanos()));
+  }
+
+  private static int resolveComboSkillCode(String skillId) {
+    if (skillId == null || skillId.isBlank()) {
+      return L023AuthoritativeStyleTracker.BASIC_ATTACK_SKILL_CODE;
+    }
+    int hash = skillId.trim().hashCode() & 0x7FFFFFFF;
+    return hash <= L023AuthoritativeStyleTracker.BASIC_ATTACK_SKILL_CODE ? hash + 100 : hash;
   }
 
   static record EntryRoute(String stage, String sector, boolean village) {}

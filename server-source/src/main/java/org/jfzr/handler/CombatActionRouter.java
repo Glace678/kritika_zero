@@ -578,6 +578,7 @@ public final class CombatActionRouter {
         verifiedToPlayer,
         MonsterAiScheduler.latestAttackWindowSnapshot(clientSession.playerSerial()));
     org.jfzr.combat.CombatFeedbackSync.flush(game.ctx, clientSession);
+    GameHandler.syncComboUpdate(clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterLootSync.drain(game.ctx, clientSession);
     MonsterExperienceSync.drain(game.ctx, clientSession);
@@ -611,6 +612,7 @@ public final class CombatActionRouter {
     if (claim < 0) {
       return;
     }
+    GameHandler.syncComboUpdate(clientSession);
 
     var tower = state.tower();
     if (tower != null) {

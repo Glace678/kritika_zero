@@ -19,6 +19,7 @@ import java.util.function.Consumer;
 import org.jfzr.admin.AdminControlPlane;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.combat.BuffTickScheduler;
+import org.jfzr.combat.ai.MonsterAiCounterWindowBridge;
 import org.jfzr.combat.ai.MonsterAiScheduler;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -125,6 +126,10 @@ public final class ServerListenerRun implements AutoCloseable {
     this.closeStepListener = listener;
   }
 
+  MonsterAiScheduler aiScheduler() {
+    return aiScheduler;
+  }
+
   void start(boolean endgame, boolean buff, boolean ai,
       boolean auctionExpiry, long auctionExpiryIntervalSec) throws Exception {
     registerShutdownHookOnce();
@@ -169,7 +174,8 @@ public final class ServerListenerRun implements AutoCloseable {
     }
     if (ai) {
       aiScheduler = new MonsterAiScheduler(() -> MonsterAiScheduler.TargetSnapshot.NONE,
-          null, this::broadcast);
+          new MonsterAiCounterWindowBridge(() -> context.sessions().byStage(Stage.GAME)),
+          this::broadcast);
       aiScheduler.start();
     }
     if (auctionExpiry) {

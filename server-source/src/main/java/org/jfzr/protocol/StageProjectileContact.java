@@ -714,7 +714,16 @@ final class StageProjectileContact {
       toughnessBroken =
           (toughnessAfter != null && toughnessAfter.broken()) || isBroken(room, npcSerial, now);
       emitToughnessEdgeAndCleanup(room, npcSerial, toughnessAfter, remainingHealth, sendPacket);
-      StageCombatCoordinator.recordPlayerHit(room, now);
+      StageCombatCoordinator.recordPlayerHit(
+          room,
+          now,
+          skill == null ? null : skill.skillId(),
+          authoritativeDamage,
+          airborne,
+          toughnessBroken,
+          counter,
+          back,
+          exHit);
       if (remainingHealth == 0.0) {
         StageCombatCoordinator.updateNpcCounterWindow(room, npcSerial, false, 0L);
       }
@@ -724,7 +733,8 @@ final class StageProjectileContact {
       }
     } else if (targetSerial == clientSession.playerSerial()
         && (hpBefore < 0.0 || remainingHealth < hpBefore)) {
-      StageCombatCoordinator.recordPlayerDamaged(room);
+      double taken = hpBefore > 0.0 ? Math.max(0.0, hpBefore - remainingHealth) : authoritativeDamage;
+      StageCombatCoordinator.recordPlayerDamaged(room, taken, now);
     }
 
     byte[] healthReply = StageCombatWire.buildChangeHpResult(
