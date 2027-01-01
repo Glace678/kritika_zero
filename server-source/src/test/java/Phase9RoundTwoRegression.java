@@ -312,7 +312,8 @@ public final class Phase9RoundTwoRegression {
     }
     check(submit(second, 0x3356, lot, 1).body()[0] == 0, "buyer success");
     check(scalar("SELECT gold FROM game_character WHERE id=2") == 75, "buyer debit once");
-    check(scalar("SELECT gold FROM game_character WHERE id=1") == gold + 25, "seller credit once");
+    long expectedNet = 25L - Phase9Auction.calculateFee(25L, Phase9Auction.feeBps());
+    check(scalar("SELECT gold FROM game_character WHERE id=1") == gold + expectedNet, "seller credit once");
     check(
         scalar("SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_A'")
             == 1,

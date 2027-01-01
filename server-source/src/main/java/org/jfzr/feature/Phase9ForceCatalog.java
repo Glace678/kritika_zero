@@ -375,12 +375,13 @@ final class Phase9ForceCatalog {
       return;
     }
 
-    if (one(
-            connection,
-            "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=? AND slot=?",
-            owner,
-            index)
-        > 0) {
+    if (locked
+        && one(
+                connection,
+                "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=? AND slot=?",
+                owner,
+                index)
+            > 0) {
       return;
     }
 
@@ -391,12 +392,12 @@ final class Phase9ForceCatalog {
       value = rng.nextInt((int) band.floor, (int) band.ceiling + 1);
     }
 
-    exec(
-        connection,
-        "INSERT OR IGNORE INTO p9_cube_roll(owner,slot,name,value) VALUES(?,?,?,?)",
-        owner,
-        index,
-        band.key,
-        value);
+    String upsertSql =
+        locked
+            ? "INSERT OR IGNORE INTO p9_cube_roll(owner,slot,name,value) VALUES(?,?,?,?)"
+            : "INSERT INTO p9_cube_roll(owner,slot,name,value) VALUES(?,?,?,?)"
+                + " ON CONFLICT(owner,slot) DO UPDATE SET"
+                + " name=excluded.name,value=excluded.value";
+    exec(connection, upsertSql, owner, index, band.key, value);
   }
 }

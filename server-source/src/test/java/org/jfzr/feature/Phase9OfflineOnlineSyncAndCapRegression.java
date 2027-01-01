@@ -258,12 +258,20 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
   }
 
   private static Session makeSession(
-      String id, EmbeddedChannel ch, long accountId, String account, int characterId) {
+      GameContext ctx,
+      String id,
+      EmbeddedChannel ch,
+      long accountId,
+      String account,
+      int characterId) {
     Session s = new Session(id, ch, Stage.GAME);
     s.accountId(accountId);
     s.account(account);
     s.characterId(characterId);
     s.playerSerial(characterId * 10);
+    s.villageEntry(true);
+    ctx.sessions().add(s);
+    ctx.sessions().claimAccountOwnership(s);
     return s;
   }
 
@@ -271,20 +279,21 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
       GameContext ctx, Database db, MutableClock clock) throws Exception {
     long t0 = clock.epochSec;
     EmbeddedChannel chInit = new EmbeddedChannel();
+    Session sInit = makeSession(ctx, "p9-near-init", chInit, 1L, "acc1", 11);
     try {
-      Session sInit = makeSession("p9-near-init", chInit, 1L, "acc1", 11);
       Phase9GameplayRouter.onSessionActivated(ctx, sInit, null, clock);
       List<Packet> initFrames = drainPackets(chInit);
       check(initFrames.isEmpty(), "first-time init sends no gold or inventory sync packets");
     } finally {
+      ctx.sessions().remove(sInit);
       chInit.finishAndReleaseAll();
     }
 
     exec(db, "INSERT INTO p9_goods(owner,item,n) VALUES(11,'Material_LegacyGem',3)");
     clock.epochSec = t0 + 1800L; // 30 minutes = 300 theoretical gold, cap allows 47
     EmbeddedChannel ch = new EmbeddedChannel();
+    Session s = makeSession(ctx, "p9-near-cap", ch, 1L, "acc1", 11);
     try {
-      Session s = makeSession("p9-near-cap", ch, 1L, "acc1", 11);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
           scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483647L,
@@ -333,6 +342,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
                   p -> p.opcode() == OPCODE_GOLD_SYNC || p.opcode() == OPCODE_INVENTORY_DEF),
           "subsequent handle emits no duplicate gold or inventory sync packets");
     } finally {
+      ctx.sessions().remove(s);
       ch.finishAndReleaseAll();
     }
   }
@@ -347,8 +357,8 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
     clock.epochSec = t0 + 1800L;
 
     EmbeddedChannel ch = new EmbeddedChannel();
+    Session s = makeSession(ctx, "p9-full-cap", ch, 2L, "acc2", 12);
     try {
-      Session s = makeSession("p9-full-cap", ch, 2L, "acc2", 12);
       check(
           Phase9GameplayRouter.handle(ctx, s, wirePacket(0x402B), null, clock),
           "full-cap first handle succeeds without rollback loop");
@@ -401,6 +411,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
                   p -> p.opcode() == OPCODE_GOLD_SYNC || p.opcode() == OPCODE_INVENTORY_DEF),
           "second handle emits no duplicate sync packets");
     } finally {
+      ctx.sessions().remove(s);
       ch.finishAndReleaseAll();
     }
   }
@@ -416,8 +427,8 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
     clock.epochSec = t0 + 1800L;
 
     EmbeddedChannel ch = new EmbeddedChannel();
+    Session s = makeSession(ctx, "p9-normal-switch", ch, 3L, "acc3", 13);
     try {
-      Session s = makeSession("p9-normal-switch", ch, 3L, "acc3", 13);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
           scalar(db, "SELECT gold FROM game_character WHERE id=13") == 5300L,
@@ -448,6 +459,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
           frames15.stream().noneMatch(p -> p.opcode() == OPCODE_INVENTORY_DEF),
           "switched character with no redeemed goods receives no 0xED8C packet");
     } finally {
+      ctx.sessions().remove(s);
       ch.finishAndReleaseAll();
     }
   }
@@ -476,8 +488,8 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
     clock.epochSec = t0 + 600L; // 10 min = 100 gold
 
     EmbeddedChannel ch = new EmbeddedChannel();
+    Session s = makeSession(ctx, "p9-fullbag", ch, 4L, "acc4", 14);
     try {
-      Session s = makeSession("p9-fullbag", ch, 4L, "acc4", 14);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
           scalar(db, "SELECT gold FROM game_character WHERE id=14") == 1100L,
@@ -493,6 +505,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
           frames.stream().noneMatch(p -> p.opcode() == OPCODE_INVENTORY_DEF),
           "rolled-back SAVEPOINT batch emits zero 0xED8C packets");
     } finally {
+      ctx.sessions().remove(s);
       ch.finishAndReleaseAll();
     }
   }

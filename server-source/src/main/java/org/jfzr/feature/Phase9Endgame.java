@@ -267,6 +267,10 @@ public final class Phase9Endgame {
     Phase9ForceActivities.save(this, hash);
   }
 
+  public void discardForce(int hash) throws Exception {
+    Phase9ForceActivities.discard(this, hash);
+  }
+
   public int enhance(int type) throws Exception {
     return Phase9ForceActivities.enhance(this, type);
   }

@@ -239,10 +239,11 @@ public final class LoopG08ForceSystemRegression {
     check(game.count("Force_Powder") == 1, "洗练 _HIGH 消耗 1 个 Force_Powder");
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore - 300,
         "洗练 _HIGH 消耗 300 金币");
-    Phase9ForceActivities.discard(game, f1);
+    game.discardForce(f1);
     Map<String, Double> afterDiscard = Phase9ForceActivities.aggregateActiveStats(db, 1L, root);
     check(Math.abs(afterDiscard.getOrDefault("AttackPower", 0.0) - 10.0) < 1e-6, "放弃后保留原 AttackPower=10");
     check(Math.abs(afterDiscard.getOrDefault("CritRate", 0.0) - 0.50) < 1e-6, "放弃后保留原 CritRate=0.50");
+    rejects(() -> game.discardForce(f1), "通过 Phase9Endgame.discardForce 重复放弃应拒绝");
   }
 
   private static void testResourceRootFallbackAndXmlWhitelist(
