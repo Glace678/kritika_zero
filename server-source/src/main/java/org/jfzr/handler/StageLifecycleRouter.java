@@ -92,10 +92,10 @@ final class StageLifecycleRouter {
     }
   }
 
-  static void cancelActiveTradeOnSceneChange(GameHandler game, Session session, String reason) {
+  static boolean cancelActiveTradeOnSceneChange(GameHandler game, Session session, String reason) {
     if (game == null || game.ctx == null || game.ctx.database() == null
         || session == null || session.characterId() <= 0) {
-      return;
+      return true;
     }
     try {
       var cancelled =
@@ -109,12 +109,14 @@ final class StageLifecycleRouter {
             cancelled.status(),
             reason);
       }
+      return true;
     } catch (Exception failure) {
       log.warn(
           "[trade] scene-change cancel failed char={} reason={}: {}",
           session.characterId(),
           reason,
           failure.getMessage());
+      return false;
     }
   }
 
@@ -191,6 +193,10 @@ final class StageLifecycleRouter {
     }
     boolean entered = false;
     try {
+      if (!cancelActiveTradeOnSceneChange(game, clientSession, "stage-enter-mid-pre-commit")) {
+        rejectEntry(game, clientSession, "active trade cancel failed");
+        return;
+      }
       org.jfzr.combat.ChaosTower[] preparedTower = new org.jfzr.combat.ChaosTower[1];
       Runnable beforeDebit = buildChaosTowerPrebuilder(game, clientSession, request, preparedTower);
       EntryTxnState state = new EntryTxnState();
