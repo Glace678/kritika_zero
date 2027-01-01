@@ -688,7 +688,7 @@ public final class P12SessionSecurityAndLogoffRegression {
     }
   }
 
-  private static void testGatewayPreAuthBanSkipsPbkdf2(GameContext ctx) {
+  private static void testGatewayPreAuthBanSkipsPbkdf2(GameContext ctx) throws Exception {
     AtomicInteger submittedToPbkdf2 = new AtomicInteger();
     ExecutorService countingPool =
         new ThreadPoolExecutor(
@@ -706,17 +706,6 @@ public final class P12SessionSecurityAndLogoffRegression {
         };
     try {
       GatewayHandler gateway = new GatewayHandler(ctx, countingPool, new LoginRateLimiter());
-      EmbeddedChannel acctCh = channelWithRemoteIp("198.51.100.1");
-      try {
-        Session acctSess = new Session("gw-preban-acct", acctCh, Stage.GATEWAY);
-        gateway.onPacket(acctSess, buildGatewayLogonPacket("Banned_Acct", "ValidPass#2026"));
-        check(submittedToPbkdf2.get() == 0, "已封禁账号必须在触发 PBKDF2 前被拦截");
-        check(acctSess.isRevoked() && !acctCh.isActive(), "已封禁账号登录必须立即 revoke 并断开连接");
-        check(acctSess.account().isEmpty(), "已封禁账号不得绑定 session");
-      } finally {
-        acctCh.finishAndReleaseAll();
-      }
-
       EmbeddedChannel ipCh = channelWithRemoteIp("203.0.113.77");
       try {
         Session ipSess = new Session("gw-preban-ip", ipCh, Stage.GATEWAY);
@@ -726,6 +715,18 @@ public final class P12SessionSecurityAndLogoffRegression {
         check(ipSess.account().isEmpty(), "已封禁 IP 不得绑定 session");
       } finally {
         ipCh.finishAndReleaseAll();
+      }
+
+      EmbeddedChannel acctCh = channelWithRemoteIp("198.51.100.1");
+      try {
+        Session acctSess = new Session("gw-preban-acct", acctCh, Stage.GATEWAY);
+        gateway.onPacket(acctSess, buildGatewayLogonPacket("Banned_Acct", "ValidPass#2026"));
+        awaitEmbeddedGatewayLogon(acctCh, acctSess);
+        check(submittedToPbkdf2.get() == 1, "账号级 FairPlay 封禁须在完成 PBKDF2 后统一拦截以防时序枚举");
+        check(acctSess.isRevoked() && !acctCh.isActive(), "已封禁账号登录必须 revoke 并断开连接");
+        check(acctSess.account().isEmpty(), "已封禁账号不得绑定 session");
+      } finally {
+        acctCh.finishAndReleaseAll();
       }
     } finally {
       countingPool.shutdownNow();

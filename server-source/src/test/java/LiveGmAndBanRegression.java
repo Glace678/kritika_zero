@@ -2266,13 +2266,19 @@ public final class LiveGmAndBanRegression {
       ctor.setAccessible(true);
       ctx = ctor.newInstance(config, handlerDb);
 
-      // 1) GatewayHandler: banned account logon revokes session immediately and blocks follow-up packets
+      // 1) GatewayHandler: banned account logon revokes session post-auth and blocks follow-up packets
       GatewayHandler gatewayHandler = new GatewayHandler(ctx);
       EmbeddedChannel gwCh = new EmbeddedChannel();
       try {
         Session gwSession = new Session("gw-ban-1", gwCh, Stage.GATEWAY);
         gatewayHandler.onPacket(gwSession, buildLogonPacket("banned_gw", "TestPass#2026"));
-        ok(gwSession.isRevoked(), "GatewayHandler sets session revoked immediately on activeBan");
+        long banDeadline = System.nanoTime() + 5_000_000_000L;
+        while (System.nanoTime() < banDeadline && !gwSession.isRevoked() && gwCh.isOpen()) {
+          gwCh.runPendingTasks();
+          Thread.sleep(10L);
+        }
+        gwCh.runPendingTasks();
+        ok(gwSession.isRevoked(), "GatewayHandler sets session revoked on activeBan");
         ok(!gwCh.isOpen(), "GatewayHandler closes channel on activeBan");
         drainOutbound(gwCh);
 
