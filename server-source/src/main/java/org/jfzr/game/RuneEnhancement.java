@@ -27,8 +27,11 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.game.EnhanceSync.ConsumedRune;
 import org.jfzr.game.EnhanceSync.RuneEnhanceResult;
 import org.jfzr.util.InventoryTabIndex;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class RuneEnhancement {
+  private static final Logger log = LoggerFactory.getLogger(RuneEnhancement.class);
   static final int MAX_PROTECTION_RUNES_PER_ATTEMPT = 1;
   static final int MAX_BONUS_RUNES_PER_ATTEMPT = 8;
   static final int MAX_RUNE_BONUS_BPS = 2500;
@@ -129,24 +132,45 @@ final class RuneEnhancement {
 
   private static int readPriorMisses(
       Connection conn, long owner, long targetId, int curEnh, int legacyMisses) throws SQLException {
+    if (curEnh < 0 || curEnh > 20 || legacyMisses < 0 || legacyMisses > 10) {
+      throw new IllegalArgumentException("Inconsistent pity progress");
+    }
     if (!TradeModels.tableExists(conn, "economy_enhance_pity")) {
-      if (legacyMisses < 0 || legacyMisses > 10) {
-        throw new IllegalArgumentException("Inconsistent pity progress");
-      }
       return legacyMisses;
     }
     long gearUid = StockIdentity.owned(conn, owner, targetId);
+    long value = queryPityMisses(conn, targetId, gearUid, curEnh, legacyMisses);
+    if (value < 0 || value > 100) {
+      throw new IllegalArgumentException("Inconsistent pity progress");
+    }
+    if (Math.min(value, 10) == legacyMisses) {
+      return (int) value;
+    }
+    if (value < legacyMisses) {
+      int maxMisses = curEnh < 15 ? EnhancementPrd.profile(curEnh).cap() - 1 : 100;
+      int reconciled = Math.min((int) Math.max(value, legacyMisses), maxMisses);
+      log.warn(
+          "Reconciled rune enhancement pity upward: owner={}, instanceId={}, itemUid={}, level={}, "
+              + "pity={}, legacy={}, reconciled={}",
+          owner, targetId, gearUid, curEnh, value, legacyMisses, reconciled);
+      return reconciled;
+    }
+    log.warn(
+        "Preserving rune enhancement pity without downgrade: owner={}, instanceId={}, itemUid={}, "
+            + "level={}, pity={}, legacy={}",
+        owner, targetId, gearUid, curEnh, value, legacyMisses);
+    return (int) value;
+  }
+
+  private static long queryPityMisses(
+      Connection conn, long targetId, long gearUid, int curEnh, int fallback) throws SQLException {
     String sql = "SELECT misses FROM economy_enhance_pity WHERE instance_id=? AND item_uid=? AND level=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, targetId);
       ps.setLong(2, gearUid);
       ps.setInt(3, curEnh);
       try (ResultSet rs = ps.executeQuery()) {
-        long value = rs.next() ? rs.getLong(1) : legacyMisses;
-        if (value < 0 || value > 100 || Math.min(value, 10) != legacyMisses) {
-          throw new IllegalArgumentException("Inconsistent pity progress");
-        }
-        return (int) value;
+        return rs.next() ? rs.getLong(1) : fallback;
       }
     }
   }
