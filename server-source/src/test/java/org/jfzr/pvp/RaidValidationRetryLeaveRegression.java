@@ -492,7 +492,7 @@ public final class RaidValidationRetryLeaveRegression {
         partyOv);
     check(Integer.valueOf(1).equals(partyOv.get("Result")), "SetRaidParty rejected in IN_PROGRESS");
 
-    // 3) FAILED retry cleans raid_stage_state, raid_kick_vote, is_delayed, logout_time_ms
+    // 3) FAILED retry cleans raid_stage_state and raid_kick_vote while preserving delayed member state
     check(RaidInstanceService.advancePhase(dao, guardRaid, 1, 50, "S1") == 2, "guardRaid advanced to phase 2");
     try (Connection conn = dao.database().open(); Statement st = conn.createStatement()) {
       st.execute("UPDATE raid_member SET is_delayed=1, logout_time_ms=98765 WHERE raid_serial="
@@ -505,8 +505,8 @@ public final class RaidValidationRetryLeaveRegression {
         "guardRaid failed");
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_stage_state WHERE raid_serial=" + guardRaid) > 0,
         "stale raid_stage_state exists before retry");
-    check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 1,
-        "stale raid_kick_vote exists before retry");
+    check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 0,
+        "failRaid already cleared stale raid_kick_vote");
     check(Integer.valueOf(0).equals(
         sendSimpleOp(dao, 401, RaidInstanceService.OP_START_RAID).get("Result")),
         "leader OP_START_RAID retried FAILED raid");
@@ -516,9 +516,12 @@ public final class RaidValidationRetryLeaveRegression {
         "retry cleared raid_stage_state");
     check(queryInt(dao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + guardRaid) == 0,
         "retry cleared raid_kick_vote");
-    check(queryInt(dao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + guardRaid
-        + " AND (is_delayed<>0 OR logout_time_ms<>0)") == 0,
-        "retry cleared is_delayed and logout_time_ms");
+    check(queryInt(dao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + guardRaid
+        + " AND character_id=402") == 1,
+        "retry preserved delayed member is_delayed=1");
+    check(queryInt(dao, "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + guardRaid
+        + " AND character_id=402") == 98765,
+        "retry preserved delayed member logout_time_ms");
   }
 
   private static Map<String, Object> sendCreateRaid(

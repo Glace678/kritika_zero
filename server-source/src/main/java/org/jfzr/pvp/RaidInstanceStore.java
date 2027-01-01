@@ -547,9 +547,15 @@ final class RaidInstanceStore {
         return false;
       }
     }
-    String resetSql = "UPDATE raid_member SET damage_dealt=0, is_ready=0, in_waiting_village=0, "
-        + "member_state=1, is_delayed=0, logout_time_ms=0 WHERE raid_serial=?";
-    try (PreparedStatement ps = conn.prepareStatement(resetSql)) {
+    String resetOnlineSql = "UPDATE raid_member SET damage_dealt=0, is_ready=0, "
+        + "in_waiting_village=0, member_state=1 WHERE raid_serial=? AND is_delayed=0";
+    try (PreparedStatement ps = conn.prepareStatement(resetOnlineSql)) {
+      ps.setInt(1, raidSerial);
+      ps.executeUpdate();
+    }
+    String resetDelayedSql = "UPDATE raid_member SET damage_dealt=0, is_ready=0, "
+        + "in_waiting_village=0 WHERE raid_serial=? AND is_delayed=1";
+    try (PreparedStatement ps = conn.prepareStatement(resetDelayedSql)) {
       ps.setInt(1, raidSerial);
       ps.executeUpdate();
     }
@@ -755,6 +761,21 @@ final class RaidInstanceStore {
   static List<Integer> loadMemberIds(Connection conn, int raidSerial) throws SQLException {
     List<Integer> ids = new ArrayList<>();
     String sql = "SELECT character_id FROM raid_member WHERE raid_serial=? "
+        + "ORDER BY joined_at ASC, character_id ASC";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, raidSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          ids.add(rs.getInt(1));
+        }
+      }
+    }
+    return List.copyOf(ids);
+  }
+
+  static List<Integer> loadOnlineMemberIds(Connection conn, int raidSerial) throws SQLException {
+    List<Integer> ids = new ArrayList<>();
+    String sql = "SELECT character_id FROM raid_member WHERE raid_serial=? AND is_delayed=0 "
         + "ORDER BY joined_at ASC, character_id ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
@@ -1290,7 +1311,7 @@ final class RaidInstanceStore {
 
   static NextLeader findNextOnlineMember(Connection conn, int raidSerial) throws SQLException {
     String sql = "SELECT character_id, account_id FROM raid_member "
-        + "WHERE raid_serial=? ORDER BY is_delayed ASC, joined_at ASC, character_id ASC LIMIT 1";
+        + "WHERE raid_serial=? AND is_delayed=0 ORDER BY joined_at ASC, character_id ASC LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {
@@ -1591,7 +1612,7 @@ final class RaidInstanceStore {
     if (vote == null) {
       return;
     }
-    if (vote.targetId() == characterId) {
+    if (vote.targetId() == characterId || vote.initiatorId() == characterId) {
       deleteKickVote(conn, raidSerial);
       return;
     }
