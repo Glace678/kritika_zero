@@ -937,12 +937,12 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (blockDuringLoading(session, packet, target)) {
       return true;
     }
+    checkRouteProtocolMessage(session, packet, target.name());
     ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());
     if (!scenePolicy.allows(session.villageEntry())) {
       recordSceneBlocked(session, packet, target, scenePolicy);
       return true;
     }
-    checkRouteProtocolMessage(session, packet, target.name());
     try {
       if (target.preparation() != Preparation.IMMEDIATE
           && session.characterId() > 0
