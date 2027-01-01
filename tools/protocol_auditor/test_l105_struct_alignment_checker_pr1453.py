@@ -35,6 +35,7 @@ EXPECTED_WRITE_BEFORE_SITES = {
 EXPECTED_SAFE_BASELINE_FILES = (
     "NativeScalarCodec.java",
     "NpcSpawnReader.java",
+    "P12ValueFields.java",
     "PromotionTrialSync.java",
     "LootPositionCodec.java",
     "Phase9Wire.java",
@@ -105,6 +106,53 @@ final class SafeFloatControls {
 '''
 
 
+DECOY_CHECK_MUTATIONS_JAVA = """
+package org.jfzr.protocol.synthetic;
+
+final class DecoyCheckMutations {
+  static float readDecoyLocal(int bits, float other) {
+    float target = Float.intBitsToFloat(bits);
+    if (!Float.isFinite(other)) {
+      throw new IllegalArgumentException();
+    }
+    return target;
+  }
+
+  static float readDecoyDirectReturn(int bits, float other) {
+    if (!Float.isFinite(other)) {
+      throw new IllegalArgumentException();
+    }
+    return Float.intBitsToFloat(bits);
+  }
+
+  static int writeDecoyBefore(float target, float other) {
+    if (!Float.isFinite(other)) {
+      throw new IllegalArgumentException();
+    }
+    return Float.floatToRawIntBits(target);
+  }
+
+  static long writeDoubleDecoyBefore(double target, double other) {
+    if (!Double.isFinite(other)) {
+      throw new IllegalArgumentException();
+    }
+    return Double.doubleToRawLongBits(target);
+  }
+
+  static int writeDecoyMasksWriteBefore(float target, float other) {
+    if (!Float.isFinite(other)) {
+      throw new IllegalArgumentException();
+    }
+    int bits = Float.floatToRawIntBits(target);
+    if (!Float.isFinite(target)) {
+      throw new IllegalArgumentException();
+    }
+    return bits;
+  }
+}
+"""
+
+
 class L105FloatHazardBaselineTests(unittest.TestCase):
     """验证真实 org/jfzr/protocol 基线的 100% 检出与 0% 误报。"""
 
@@ -114,12 +162,12 @@ class L105FloatHazardBaselineTests(unittest.TestCase):
         findings = hazards["findings"]
 
         self.assertEqual(report["checker"], "L105")
-        self.assertEqual(report["unprotected_float_count"], 20)
+        self.assertEqual(report["unprotected_float_count"], 17)
         self.assertEqual(report["write_before_validate_count"], 3)
-        self.assertEqual(hazards["unprotected_float_count"], 20)
+        self.assertEqual(hazards["unprotected_float_count"], 17)
         self.assertEqual(hazards["write_before_validate_count"], 3)
         self.assertEqual(hazards["total_float_bit_calls"], 37)
-        self.assertEqual(hazards["protected_float_count"], 14)
+        self.assertEqual(hazards["protected_float_count"], 17)
 
         write_before = {
             (item["file"], item["line"], item["validation_line"])
@@ -133,9 +181,8 @@ class L105FloatHazardBaselineTests(unittest.TestCase):
             for item in findings
             if item["risk_type"] == RISK_UNVALIDATED
         }
-        self.assertEqual(len(unvalidated_files), 13)
+        self.assertEqual(len(unvalidated_files), 12)
         self.assertIn("PacketWriter.java", unvalidated_files)
-        self.assertIn("P12ValueFields.java", unvalidated_files)
         self.assertIn("NpcSpawnWriter.java", unvalidated_files)
         self.assertIn("StatusBundleCodec.java", unvalidated_files)
 
@@ -247,6 +294,75 @@ final class WriteBeforeCheckMutations {
         self.assertEqual(result["total_calls"], 6)
         self.assertEqual(result["protected_count"], 6)
         self.assertEqual(result["findings"], [])
+
+    def test_local_var_passed_to_same_file_finite_wrapper_is_protected(self) -> None:
+        java_source = """
+package org.jfzr.protocol.synthetic;
+
+import java.util.ArrayList;
+import java.util.List;
+
+final class LocalWrapperFlow {
+  private static List<Float> readVec(int[] raw, String fieldName) {
+    List<Float> components = new ArrayList<>();
+    for (int index = 0; index < raw.length; index++) {
+      float component = Float.intBitsToFloat(raw[index]);
+      components.add(requireFiniteFloat(component, fieldName + "[" + index + "]"));
+    }
+    return components;
+  }
+
+  private static double readWrappedDouble(long bits, String fieldName) {
+    double value = Double.longBitsToDouble(bits);
+    return requireFiniteDouble(value, fieldName);
+  }
+
+  private static double wrongPrecisionWrapper(long bits, float other, String fieldName) {
+    double value = Double.longBitsToDouble(bits);
+    requireFiniteFloat(other, fieldName);
+    return value;
+  }
+
+  private static float requireFiniteFloat(float value, String fieldName) {
+    if (!Float.isFinite(value)) {
+      throw new IllegalArgumentException(fieldName);
+    }
+    return value;
+  }
+
+  private static double requireFiniteDouble(double value, String fieldName) {
+    if (!Double.isFinite(value)) {
+      throw new IllegalArgumentException(fieldName);
+    }
+    return value;
+  }
+}
+"""
+        result = audit_java_source(java_source, "LocalWrapperFlow.java")
+        self.assertEqual(result["total_calls"], 3)
+        self.assertEqual(result["protected_count"], 2)
+        self.assertEqual(len(result["findings"]), 1)
+        self.assertEqual(result["findings"][0]["method"], "wrongPrecisionWrapper")
+        self.assertEqual(result["findings"][0]["risk_type"], RISK_UNVALIDATED)
+
+    def test_decoy_finite_check_in_same_method_does_not_mask_unvalidated_or_write_before(
+        self,
+    ) -> None:
+        result = audit_java_source(DECOY_CHECK_MUTATIONS_JAVA, "DecoyCheckMutations.java")
+        self.assertEqual(result["total_calls"], 5)
+        self.assertEqual(result["protected_count"], 0)
+        findings_by_method = {item["method"]: item for item in result["findings"]}
+        self.assertEqual(len(findings_by_method), 5)
+        for name in (
+            "readDecoyLocal",
+            "readDecoyDirectReturn",
+            "writeDecoyBefore",
+            "writeDoubleDecoyBefore",
+        ):
+            self.assertEqual(findings_by_method[name]["risk_type"], RISK_UNVALIDATED)
+        write_before = findings_by_method["writeDecoyMasksWriteBefore"]
+        self.assertEqual(write_before["risk_type"], RISK_WRITE_BEFORE_CHECK)
+        self.assertGreater(write_before["validation_line"], write_before["line"])
 
     def test_cli_writes_json_report_and_honors_fail_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

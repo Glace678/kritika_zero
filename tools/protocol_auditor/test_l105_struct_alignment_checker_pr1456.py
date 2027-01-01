@@ -76,14 +76,14 @@ def _write_fixture(root: Path, files: dict[str, str]) -> Path:
 class L105PrimitiveContractMatrixTests(unittest.TestCase):
     """Verify baseline and synthetic mutation detection for L105 primitive contracts."""
 
-    def test_baseline_detects_all_three_primitive_contract_divergences(self) -> None:
+    def test_baseline_detects_primitive_contract_divergences_and_consistent_bool8(self) -> None:
         started = time.perf_counter()
         report = checker.run_audit(PROTOCOL_DIR, REPO_ROOT)
         elapsed = time.perf_counter() - started
         self.assertLessEqual(elapsed, 8.0)
 
         self.assertEqual(report["status"], "divergent")
-        self.assertEqual(report["divergence_count"], 3)
+        self.assertEqual(report["divergence_count"], 2)
         matrix = report["primitive_contract_matrix"]
         dims = matrix["dimensions"]
 
@@ -93,8 +93,8 @@ class L105PrimitiveContractMatrixTests(unittest.TestCase):
         narrow_hits = {(e["codec"], e["line"], e["value"]) for e in narrow_dim["entries"]}
         self.assertIn(("NativeStructuredCodec", 235, "ISO_8859_1"), narrow_hits)
         self.assertIn(("NativeStructuredCodec", 255, "ISO_8859_1"), narrow_hits)
-        self.assertIn(("P12ValueFields", 157, "ISO_8859_1"), narrow_hits)
-        self.assertIn(("P12ValueFields", 172, "ISO_8859_1"), narrow_hits)
+        self.assertIn(("P12ValueFields", 215, "ISO_8859_1"), narrow_hits)
+        self.assertIn(("P12ValueFields", 230, "ISO_8859_1"), narrow_hits)
         self.assertIn(("RoleOtherPlayerNativeCodec", 159, "UTF_8"), narrow_hits)
         self.assertIn(("RoleOtherPlayerNativeCodec", 172, "UTF_8"), narrow_hits)
         self.assertIn(("EncryptedStatusNativeCodec", 60, "UTF_8"), narrow_hits)
@@ -108,17 +108,17 @@ class L105PrimitiveContractMatrixTests(unittest.TestCase):
         }
         self.assertIn(("NativeScalarCodec", 68, 32766, 32766), wstring_hits)
         self.assertIn(("NativeScalarCodec", 215, 32766, 32767), wstring_hits)
-        self.assertIn(("NativeWireCodec", 270, 65534, 65534), wstring_hits)
+        self.assertIn(("NativeWireCodec", 295, 65534, 65534), wstring_hits)
         self.assertIn(("NpcSpawnFieldRules", 36, 65534, 65534), wstring_hits)
 
         bool_dim = dims["bool8_value_range"]
-        self.assertEqual(bool_dim["status"], "divergent")
-        self.assertEqual(bool_dim["distinct_values"], ["0..1", "0..255"])
+        self.assertEqual(bool_dim["status"], "consistent")
+        self.assertEqual(bool_dim["distinct_values"], ["0..1"])
         bool_hits = {(e["codec"], e["line"], e["value"]) for e in bool_dim["entries"]}
         self.assertIn(("NativeScalarCodec", 182, "0..1"), bool_hits)
-        self.assertIn(("P12ValueFields", 150, "0..1"), bool_hits)
+        self.assertIn(("P12ValueFields", 191, "0..1"), bool_hits)
         self.assertIn(("ItemPrimitiveCollections", 143, "0..1"), bool_hits)
-        self.assertIn(("NativeWireCodec", 211, "0..255"), bool_hits)
+        self.assertIn(("NativeWireCodec", 234, "0..1"), bool_hits)
 
     def test_consistent_synthetic_codecs_report_zero_divergences(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -238,6 +238,64 @@ class L105PrimitiveContractMatrixTests(unittest.TestCase):
                 self.assertEqual(bool_dim["status"], "divergent")
                 self.assertEqual(bool_dim["distinct_values"], ["0..1", "0..255"])
 
+    def test_strict_bool8_long_literals_classified_as_strict(self) -> None:
+        strict_checks = [
+            "if (currentInteger != 0L && currentInteger != 1L) { throw new IllegalArgumentException(); }",
+            "if (currentInteger != 1L && currentInteger != 0L) { throw new IllegalArgumentException(); }",
+            "if (currentInteger > 1L) { throw new IllegalArgumentException(); }",
+            "if (currentInteger >= 2L) { throw new IllegalArgumentException(); }",
+            "if (currentInteger <= 1L) { return currentInteger; }",
+        ]
+        for idx, check_stmt in enumerate(strict_checks):
+            codec_name = f"StrictLongWire{idx}"
+            src = (
+                "package org.jfzr.protocol;\n"
+                f"final class {codec_name} {{\n"
+                "  long bool8(String key) {\n"
+                "    long currentInteger = this.integer(key, 1, false);\n"
+                f"    {check_stmt}\n"
+                "    return currentInteger;\n"
+                "  }\n"
+                "}\n"
+            )
+            with TemporaryDirectory() as tmp:
+                proto_dir = _write_fixture(
+                    Path(tmp),
+                    {"CodecA.java": CONSISTENT_CODEC_A, f"{codec_name}.java": src},
+                )
+                report = checker.run_audit(proto_dir, Path(tmp))
+                bool_dim = report["primitive_contract_matrix"]["dimensions"]["bool8_value_range"]
+                self.assertEqual(bool_dim["status"], "consistent")
+                self.assertEqual(bool_dim["distinct_values"], ["0..1"])
+                hits = [e for e in bool_dim["entries"] if e["codec"] == codec_name]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0]["line"], 5)
+                self.assertEqual(hits[0]["value"], "0..1")
+
+    def test_cross_variable_bool8_long_literals_not_treated_as_strict(self) -> None:
+        cross_var_src = (
+            "package org.jfzr.protocol;\n"
+            "final class CrossVarWire {\n"
+            "  long bool8(String key, long other) {\n"
+            "    long currentInteger = this.integer(key, 1, false);\n"
+            "    if (currentInteger != 0L && other != 1L) { throw new IllegalArgumentException(); }\n"
+            "    return currentInteger;\n"
+            "  }\n"
+            "}\n"
+        )
+        with TemporaryDirectory() as tmp:
+            proto_dir = _write_fixture(
+                Path(tmp),
+                {"CodecA.java": CONSISTENT_CODEC_A, "CrossVarWire.java": cross_var_src},
+            )
+            report = checker.run_audit(proto_dir, Path(tmp))
+            bool_dim = report["primitive_contract_matrix"]["dimensions"]["bool8_value_range"]
+            self.assertEqual(bool_dim["status"], "divergent")
+            self.assertEqual(bool_dim["distinct_values"], ["0..1", "0..255"])
+            hits = [e for e in bool_dim["entries"] if e["codec"] == "CrossVarWire"]
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["value"], "0..255")
+
     def test_non_narrow_utf8_and_comments_do_not_cause_false_positives(self) -> None:
         noise_codec = """package org.jfzr.protocol;
 import java.io.InputStreamReader;
@@ -280,7 +338,7 @@ final class NoiseCodec {
             )
             self.assertEqual(exit_code, 1)
             payload = json.loads(out_path.read_text(encoding="utf-8"))
-            self.assertEqual(payload["divergence_count"], 3)
+            self.assertEqual(payload["divergence_count"], 2)
             self.assertIn("primitive_contract_matrix", payload)
 
 
