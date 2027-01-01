@@ -70,19 +70,15 @@ public final class SdbImporter {
     String sourceName = realRoot.relativize(files.getFirst()).toString().replace('\\', '/');
     SdbImportRows committedRows = rows.snapshot();
     try (var connection = db.open()) {
-      try (var tx = new WriteTxn(connection)) {
-        createImportMetadataTables(connection);
-        var factory = sourceFactory(limits);
-        for (Path file : files) {
-          sourceName = realRoot.relativize(file).toString().replace('\\', '/');
+      var factory = sourceFactory(limits);
+      for (Path file : files) {
+        sourceName = realRoot.relativize(file).toString().replace('\\', '/');
+        try (var tx = new WriteTxn(connection)) {
+          createImportMetadataTables(connection);
           importFile(connection, realRoot, file, sourceName, factory, manifest);
-          connection.commit();
+          tx.commit();
           committedRows = rows.snapshot();
         }
-      } catch (Exception failure) {
-        rows = committedRows;
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
       }
     } catch (Exception failure) {
       rows = committedRows;
@@ -330,8 +326,9 @@ public final class SdbImporter {
         openRecords.push(child);
         entries.add(child);
       } else if (record != null) {
-        record.row.append(pathKey(record.fieldPath), value);
-        enforceFieldLimit(record.row);
+        String field = pathKey(record.fieldPath);
+        int fieldLength = record.row.append(field, value);
+        enforceFieldLimits(record.row, field, fieldLength);
       }
     }
 
@@ -339,19 +336,24 @@ public final class SdbImporter {
         throws XMLStreamException {
       Deque<String> deque = record.fieldPath;
       if (value != null) {
-        String prefix = deque.isEmpty() ? "" : pathKey(deque) + "/";
-        record.row.put(prefix + localName, value);
-        enforceFieldLimit(record.row);
+        String field = deque.isEmpty() ? localName : pathKey(deque) + "/" + localName;
+        int fieldLength = record.row.put(field, value);
+        enforceFieldLimits(record.row, field, fieldLength);
         deque.push("\u0000skip:" + localName);
       } else {
         deque.push(localName);
       }
     }
 
-    private void enforceFieldLimit(Row row) throws XMLStreamException {
-      if (row.cols.size() > limits.maxFieldsPerRow()) {
+    private void enforceFieldLimits(Row row, String field, int fieldLength)
+        throws XMLStreamException {
+      if (row.fieldCount() > limits.maxFieldsPerRow()) {
         throw new XMLStreamException(
-            "SDB 单行字段数超出上限: " + row.cols.size() + " > " + limits.maxFieldsPerRow());
+            "SDB 单行字段数超出上限: " + row.fieldCount() + " > " + limits.maxFieldsPerRow());
+      }
+      if (fieldLength > limits.maxFieldChars()) {
+        throw new XMLStreamException(
+            "SDB 单字段长度超出上限 (" + field + "): " + fieldLength + " > " + limits.maxFieldChars());
       }
     }
 

@@ -25,7 +25,8 @@ record SdbImportLimits(
     long maxFileBytes,
     int maxElementDepth,
     int maxRecordsPerFile,
-    int maxFieldsPerRow) {
+    int maxFieldsPerRow,
+    int maxFieldChars) {
 
   static final int DEFAULT_MAX_DIRECTORY_DEPTH = 16;
   static final int DEFAULT_MAX_XML_FILES = 4_096;
@@ -33,6 +34,7 @@ record SdbImportLimits(
   static final int DEFAULT_MAX_ELEMENT_DEPTH = 64;
   static final int DEFAULT_MAX_RECORDS_PER_FILE = 500_000;
   static final int DEFAULT_MAX_FIELDS_PER_ROW = 1_000;
+  static final int DEFAULT_MAX_FIELD_CHARS = 1_024 * 1_024;
   private static final int READ_BUFFER_SIZE = 64 * 1024;
 
   static final SdbImportLimits DEFAULT =
@@ -42,7 +44,8 @@ record SdbImportLimits(
           DEFAULT_MAX_FILE_BYTES,
           DEFAULT_MAX_ELEMENT_DEPTH,
           DEFAULT_MAX_RECORDS_PER_FILE,
-          DEFAULT_MAX_FIELDS_PER_ROW);
+          DEFAULT_MAX_FIELDS_PER_ROW,
+          DEFAULT_MAX_FIELD_CHARS);
 
   SdbImportLimits {
     if (maxDirectoryDepth <= 0
@@ -50,7 +53,8 @@ record SdbImportLimits(
         || maxFileBytes <= 0L
         || maxElementDepth <= 0
         || maxRecordsPerFile <= 0
-        || maxFieldsPerRow <= 0) {
+        || maxFieldsPerRow <= 0
+        || maxFieldChars <= 0) {
       throw new IllegalArgumentException("SDB 导入上限参数必须全部为正数");
     }
   }

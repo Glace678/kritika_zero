@@ -45,22 +45,50 @@ final class SdbImportRows {
 
   static final class Row {
     final String type;
-    final LinkedHashMap<String, String> cols = new LinkedHashMap<>();
+    private final LinkedHashMap<String, CharSequence> cols = new LinkedHashMap<>();
 
     Row(String inputType) {
       this.type = inputType;
     }
 
-    void put(String field, String value) {
-      if (value != null) {
-        cols.putIfAbsent(field, value);
+    int put(String field, String value) {
+      if (value == null) {
+        return 0;
       }
+      CharSequence current = cols.putIfAbsent(field, value);
+      return current == null ? value.length() : current.length();
     }
 
-    void append(String field, String value) {
-      if (value != null) {
-        cols.merge(field, value, (previous, next) -> previous + "|" + next);
+    int append(String field, String value) {
+      if (value == null) {
+        return 0;
       }
+      CharSequence existing = cols.get(field);
+      if (existing == null) {
+        cols.put(field, value);
+        return value.length();
+      }
+      if (existing instanceof StringBuilder builder) {
+        builder.append('|').append(value);
+        return builder.length();
+      }
+      StringBuilder builder = new StringBuilder(existing.length() + 1 + value.length());
+      builder.append(existing).append('|').append(value);
+      cols.put(field, builder);
+      return builder.length();
+    }
+
+    Set<String> fieldKeys() {
+      return Collections.unmodifiableSet(cols.keySet());
+    }
+
+    int fieldCount() {
+      return cols.size();
+    }
+
+    String valueOf(String field) {
+      CharSequence value = cols.get(field);
+      return value == null ? null : value.toString();
     }
   }
 
@@ -203,7 +231,7 @@ final class SdbImportRows {
     var added = new ArrayList<String>();
     var fieldColumns = new LinkedHashMap<String, String>();
 
-    for (String raw : row.cols.keySet()) {
+    for (String raw : row.fieldKeys()) {
       String column = columnFor(connection, table, raw, columns);
       fieldColumns.put(raw, column);
       if (columns.add(column)) {
@@ -243,7 +271,7 @@ final class SdbImportRows {
     int index = 5;
     for (var entry : fields.entrySet()) {
       String normalized = SdbScalarOverrides.normalizeImportedValue(table, entry.getValue(),
-          row.cols.get(entry.getKey()));
+          row.valueOf(entry.getKey()));
       insert.setString(index++, normalized);
     }
     try (var result = insert.executeQuery()) {

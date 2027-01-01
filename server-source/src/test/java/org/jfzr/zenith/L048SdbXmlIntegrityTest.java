@@ -54,6 +54,9 @@ public final class L048SdbXmlIntegrityTest {
       verifyDeepNestingRejected(workspace, "depth-2500", 2500);
       verifyOversizedFileRejected(workspace);
       verifyExcessiveFieldsPerRowRejected(workspace);
+      verifyLargeArrayFieldLinearPerformance(workspace);
+      verifyArrayDelimiterAndEmptyValueSemantics(workspace);
+      verifyOversizedFieldCharsRejected(workspace);
       verifyExcessiveRecordsPerFileRejected(workspace);
       verifyExcessiveDirectoryDepthRejected(workspace);
       verifyManifestFileChecks(workspace);
@@ -150,6 +153,104 @@ public final class L048SdbXmlIntegrityTest {
           failure.getCause() instanceof XMLStreamException,
           "wide row: expected XMLStreamException cause, got " + failure.getCause());
       assertNoResidue(db, "WideRow", "wide-row");
+    }
+  }
+
+  private static void verifyLargeArrayFieldLinearPerformance(Path workspace) throws Exception {
+    Path dir = Files.createDirectory(workspace.resolve("large-array-src"));
+    int itemCount = 50_000;
+    var xml = new StringBuilder(itemCount * 22 + 128);
+    var expected = new StringBuilder(itemCount * 6);
+    xml.append("<root><item type=\"Trial::LargeArray\"><Id value=\"arr1\"/><Tags>");
+    for (int i = 0; i < itemCount; i++) {
+      String token = "v" + i;
+      xml.append("<item value=\"").append(token).append("\"/>");
+      if (i > 0) {
+        expected.append('|');
+      }
+      expected.append(token);
+    }
+    xml.append("</Tags></item></root>");
+    Files.writeString(dir.resolve("large-array.xml"), xml.toString(), StandardCharsets.UTF_8);
+
+    try (var db = new Database(workspace.resolve("large-array.db").toString())) {
+      long startedNanos = System.nanoTime();
+      new SdbImporter(db).importAll(dir);
+      long elapsedMs = (System.nanoTime() - startedNanos) / 1_000_000L;
+      String actual = querySingleString(db, "SELECT \"Tags\" FROM \"LargeArray\" WHERE \"Id\"='arr1'");
+      require(expected.toString().equals(actual), "50k array field content mismatch");
+      require(elapsedMs < 1_500L, "50k array import too slow (expected O(N)): " + elapsedMs + " ms");
+      requireZeroLeases(db, "large-array");
+    }
+  }
+
+  private static void verifyArrayDelimiterAndEmptyValueSemantics(Path workspace) throws Exception {
+    Path dir = Files.createDirectory(workspace.resolve("array-delim-src"));
+    String xml =
+        "<root><item type=\"Trial::ArraySemantics\"><Id value=\"sem1\"/>"
+            + "<Single><item value=\"only\"/></Single>"
+            + "<LeadEmpty><item value=\"\"/><item value=\"a\"/></LeadEmpty>"
+            + "<TrailEmpty><item value=\"a\"/><item value=\"\"/></TrailEmpty>"
+            + "<BothEmpty><item value=\"\"/><item value=\"\"/></BothEmpty>"
+            + "<IgnoreNull><item/><item value=\"x\"/><item/></IgnoreNull>"
+            + "<PutThenAppend value=\"first\"/><PutThenAppend><item value=\"second\"/></PutThenAppend>"
+            + "<AppendThenPut><item value=\"kept\"/></AppendThenPut><AppendThenPut value=\"ignored\"/>"
+            + "</item></root>";
+    Files.writeString(dir.resolve("array-sem.xml"), xml, StandardCharsets.UTF_8);
+
+    try (var db = new Database(workspace.resolve("array-delim.db").toString())) {
+      new SdbImporter(db).importAll(dir);
+      require("only".equals(querySingleString(db, "SELECT \"Single\" FROM \"ArraySemantics\"")), "Single mismatch");
+      require("|a".equals(querySingleString(db, "SELECT \"LeadEmpty\" FROM \"ArraySemantics\"")), "LeadEmpty mismatch");
+      require("a|".equals(querySingleString(db, "SELECT \"TrailEmpty\" FROM \"ArraySemantics\"")), "TrailEmpty mismatch");
+      require("|".equals(querySingleString(db, "SELECT \"BothEmpty\" FROM \"ArraySemantics\"")), "BothEmpty mismatch");
+      require("x".equals(querySingleString(db, "SELECT \"IgnoreNull\" FROM \"ArraySemantics\"")), "IgnoreNull mismatch");
+      require(
+          "first|second".equals(querySingleString(db, "SELECT \"PutThenAppend\" FROM \"ArraySemantics\"")),
+          "PutThenAppend mismatch");
+      require(
+          "kept".equals(querySingleString(db, "SELECT \"AppendThenPut\" FROM \"ArraySemantics\"")),
+          "AppendThenPut mismatch");
+      requireZeroLeases(db, "array-delim");
+    }
+  }
+
+  private static void verifyOversizedFieldCharsRejected(Path workspace) throws Exception {
+    Path arrDir = Files.createDirectory(workspace.resolve("oversized-array-field-src"));
+    String chunk = "a".repeat(1_024);
+    var arrXml = new StringBuilder(1_050_000);
+    arrXml.append("<root><item type=\"Trial::HugeField\"><Tags>");
+    for (int i = 0; i < 1_025; i++) {
+      arrXml.append("<item value=\"").append(chunk).append("\"/>");
+    }
+    arrXml.append("</Tags></item></root>");
+    Files.writeString(arrDir.resolve("huge-array.xml"), arrXml.toString(), StandardCharsets.UTF_8);
+
+    try (var db = new Database(workspace.resolve("oversized-array-field.db").toString())) {
+      IllegalStateException failure = expectThrows(IllegalStateException.class, () -> {
+        new SdbImporter(db).importAll(arrDir);
+      });
+      require(
+          failure.getCause() instanceof XMLStreamException,
+          "oversized array field: expected XMLStreamException cause, got " + failure.getCause());
+      assertNoResidue(db, "HugeField", "oversized-array-field");
+    }
+
+    Path scalarDir = Files.createDirectory(workspace.resolve("oversized-scalar-field-src"));
+    String scalarXml =
+        "<root><item type=\"Trial::HugeField\"><Payload value=\""
+            + "b".repeat(1_024 * 1_024 + 1)
+            + "\"/></item></root>";
+    Files.writeString(scalarDir.resolve("huge-scalar.xml"), scalarXml, StandardCharsets.UTF_8);
+
+    try (var db = new Database(workspace.resolve("oversized-scalar-field.db").toString())) {
+      IllegalStateException failure = expectThrows(IllegalStateException.class, () -> {
+        new SdbImporter(db).importAll(scalarDir);
+      });
+      require(
+          failure.getCause() instanceof XMLStreamException,
+          "oversized scalar field: expected XMLStreamException cause, got " + failure.getCause());
+      assertNoResidue(db, "HugeField", "oversized-scalar-field");
     }
   }
 
@@ -315,6 +416,15 @@ public final class L048SdbXmlIntegrityTest {
         var stmt = conn.createStatement();
         var rs = stmt.executeQuery("SELECT count(*) FROM \"" + table + "\"")) {
       return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static String querySingleString(Database db, String sql) throws SQLException {
+    try (var conn = db.open();
+        var stmt = conn.createStatement();
+        var rs = stmt.executeQuery(sql)) {
+      require(rs.next(), "expected query result for: " + sql);
+      return rs.getString(1);
     }
   }
 
