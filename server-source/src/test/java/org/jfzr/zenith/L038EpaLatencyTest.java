@@ -42,6 +42,9 @@ public final class L038EpaLatencyTest {
         Vec3 nearConcentric = new Vec3(0.05, 0.02, 0.01);
         checkTimedBracketCase("sphere-near-concentric", sphere, Vec3.ZERO,
                 sphere, nearConcentric, STRICT_TOL, 2.0 - nearConcentric.norm());
+        Vec3 i09Offset = new Vec3(0.01, 0.02, 0.03);
+        checkTimedBracketCase("sphere-i09-near-concentric", sphere, Vec3.ZERO,
+                sphere, i09Offset, STRICT_TOL, 2.0 - i09Offset.norm());
     }
 
     private static void verifyLargeOverlappingCapsules() {
