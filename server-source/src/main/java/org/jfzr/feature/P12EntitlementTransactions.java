@@ -32,6 +32,7 @@ import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.feature.CashCatalogQueries.CatalogProductRow;
 import org.jfzr.feature.P12EntitlementCatalogGuard.BuyerIdentity;
 import org.jfzr.feature.P12EntitlementCatalogGuard.CatalogOffer;
+import org.jfzr.feature.P12EntitlementCatalogGuard.DirectPurchaseSpec;
 import org.jfzr.feature.P12EntitlementCatalogGuard.PeriodPackageSpec;
 
 final class P12EntitlementTransactions {
@@ -1537,6 +1538,19 @@ final class P12EntitlementTransactions {
     }
   }
 
+  private static long resolveEffectiveDurationMs(
+      int opcode, long requestedOidProduct, CatalogOffer offer, long requestedDurationMs) {
+    if (opcode != P12EconomyService.OP_CASHSHOP_VIP_BOOST || !offer.fromDirectCatalog()) {
+      return requestedDurationMs;
+    }
+    long specOid = requestedOidProduct > 0L ? requestedOidProduct : offer.oidProduct();
+    DirectPurchaseSpec spec = P12EntitlementCatalogGuard.directSpecFor(opcode, specOid);
+    if (spec == null || spec.durationDays() <= 0) {
+      throw new BusinessRejectionException("Invalid VIP boost direct catalog duration");
+    }
+    return spec.durationDays() * DAY_MS;
+  }
+
   private static long resolveEffectiveExpiresAt(
       Connection connection,
       long accountId,
@@ -1666,6 +1680,8 @@ final class P12EntitlementTransactions {
     if (offer == null || offer.base().price() <= 0L) {
       throw new BusinessRejectionException("Unconfigured cash shop entitlement");
     }
+    long effectiveDurationMs =
+        resolveEffectiveDurationMs(opcode, oidProduct, offer, durationMs);
     BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
     verifySessionAccountOwnershipInTx(connection, buyer.accountId(), expectedAccount);
     P12EntitlementCatalogGuard.validateOfferConstraints(
@@ -1687,7 +1703,7 @@ final class P12EntitlementTransactions {
             entitlementKey,
             quotaRule,
             expiresAt,
-            durationMs,
+            effectiveDurationMs,
             now);
     int quantity = upsertEntitlementInTx(connection, characterId, entitlementKey, effectiveExpiresAt);
     if (quotaRule != null) {
