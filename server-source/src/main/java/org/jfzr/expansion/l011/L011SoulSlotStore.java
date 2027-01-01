@@ -369,6 +369,7 @@ public final class L011SoulSlotStore {
     if (slot >= 0) {
       exec(conn, "DELETE FROM l011_soul_slot_meta WHERE owner=? AND slot_index=?", owner, slot);
     }
+    L011SoulOptionStore.deleteOptions(conn, owner, oid);
     return true;
   }
 

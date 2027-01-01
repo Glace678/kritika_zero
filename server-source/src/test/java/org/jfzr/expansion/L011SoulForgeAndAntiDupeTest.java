@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,6 +35,8 @@ import org.jfzr.expansion.l011.L011SoulForgeTables.CombineRule;
 import org.jfzr.expansion.l011.L011SoulForgeTables.EnhanceRule;
 import org.jfzr.expansion.l011.L011SoulForgeTables.Grade;
 import org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard;
+import org.jfzr.expansion.l011.L011SoulOptionStore;
+import org.jfzr.expansion.l011.L011SoulOptionStore.SoulOption;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9WireSoulInventory;
 
@@ -72,7 +75,9 @@ public final class L011SoulForgeAndAntiDupeTest {
       try (Database db = new Database(dbPath, new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
         seedSchema(db);
         testEnhanceSuccessFailurePityAndRollback(db);
+        testDisassembleBeforeOptionsTableExists(db);
         testCombineCrossKindPityLockAndValidation(db);
+        testCombineOptionGenerationRollbackAndOrphanCleanup(db);
         testLockAndDisassembleProtection(db);
         testConcurrentEnhanceVsDisassemble(db, true, 20);
         testConcurrentEnhanceVsDisassemble(db, false, 10);
@@ -286,6 +291,104 @@ public final class L011SoulForgeAndAntiDupeTest {
         "disassembled soul deleted");
     check(scalar(db, "SELECT count(*) FROM l011_soul_lock WHERE owner=102 AND oid=" + oid) == 0,
         "lock row cleaned after disassemble");
+  }
+
+  private static void testDisassembleBeforeOptionsTableExists(Database db) throws Exception {
+    long owner = 102L;
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='l011_soul_options'")
+            == 0,
+        "l011_soul_options table not yet installed on minimal DB");
+    L011SoulForgeService service =
+        new L011SoulForgeService(
+            db, new L011SoulLockAndConcurrencyGuard(), new ScriptedRandom(0L), FIXED_CLOCK);
+    long oid = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Low_A", 0, true, 60);
+    DisassembleResult res = service.disassembleSouls(owner, List.of(oid));
+    check(res.disassembledOids().size() == 1, "disassemble succeeds without l011_soul_options table");
+  }
+
+  private static void testCombineOptionGenerationRollbackAndOrphanCleanup(Database db)
+      throws Exception {
+    long owner = 102L;
+    L011SoulLockAndConcurrencyGuard guard = new L011SoulLockAndConcurrencyGuard();
+    L011SoulOptionStore.install(db);
+
+    long m1 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_A", 0, true, 70);
+    long m2 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_B", 0, true, 71);
+    long m3 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_A", 0, true, 72);
+    long keep = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_B", 0, true, 73);
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, m1, "MIDDLE", new Random(11L));
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, m2, "MIDDLE", new Random(12L));
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, m3, "MIDDLE", new Random(13L));
+    List<SoulOption> keepOpts =
+        L011SoulOptionStore.identifyAndPersistOptions(db, owner, keep, "MIDDLE", new Random(14L));
+    long optionCountBefore =
+        scalar(db, "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner);
+
+    // 1. Insufficient gold rollback keeps p9_souls and l011_soul_options intact
+    L011SoulForgeService winService =
+        new L011SoulForgeService(db, guard, new ScriptedRandom(0L), FIXED_CLOCK);
+    long savedGold = goldOf(db, owner);
+    execSql(db, "UPDATE game_character SET gold=1 WHERE id=" + owner);
+    rejects(() -> winService.combineSouls(owner, List.of(m1, m2, m3)), "reject combine low gold");
+    check(
+        scalar(db, "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner)
+            == optionCountBefore,
+        "insufficient gold rollback preserves l011_soul_options");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=" + owner + " AND oid IN ("
+                + m1 + "," + m2 + "," + m3 + ")") == 3,
+        "insufficient gold rollback preserves material p9_souls");
+    execSql(db, "UPDATE game_character SET gold=" + savedGold + " WHERE id=" + owner);
+
+    // 2. Combine 3 identified MIDDLE -> HIGH: 2-3 new options, 0 orphans for m1/m2/m3
+    CombineResult highRes = winService.combineSouls(owner, List.of(m1, m2, m3));
+    check(highRes.identified() && highRes.outputGrade() == Grade.HIGH, "MIDDLE upgraded to HIGH");
+    List<SoulOption> highOpts = L011SoulOptionStore.loadOptions(db, owner, highRes.createdOid());
+    check(
+        highOpts.size() >= 2 && highOpts.size() <= 3,
+        "HIGH combined soul generated 2-3 options, got=" + highOpts.size());
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner
+                    + " AND oid IN (" + m1 + "," + m2 + "," + m3 + ")")
+            == 0,
+        "consumed material options cleaned with 0 orphans");
+    check(
+        L011SoulOptionStore.loadOptions(db, owner, keep).equals(keepOpts),
+        "unrelated soul options untouched");
+
+    // 3. Mixed unidentified material: output identified=0 and 0 options, consumed options cleaned
+    long u1 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_A", 0, true, 74);
+    long u2 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_B", 0, false, 75);
+    long u3 = Phase9WireSoulInventory.storeSoulAtSlot(db, owner, "Soul_Mid_A", 0, true, 76);
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, u1, "MIDDLE", new Random(21L));
+    L011SoulOptionStore.identifyAndPersistOptions(db, owner, u3, "MIDDLE", new Random(23L));
+    CombineResult unidRes = winService.combineSouls(owner, List.of(u1, u2, u3));
+    check(!unidRes.identified(), "mixed materials produce unidentified soul");
+    check(
+        L011SoulOptionStore.loadOptions(db, owner, unidRes.createdOid()).isEmpty(),
+        "unidentified combined soul has 0 options");
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner
+                    + " AND oid IN (" + u1 + "," + u2 + "," + u3 + ")")
+            == 0,
+        "mixed combine cleaned identified materials' options");
+
+    // 4. Disassembling a soul with options cleans its l011_soul_options rows
+    winService.disassembleSouls(owner, List.of(highRes.createdOid(), keep, unidRes.createdOid()));
+    check(
+        scalar(
+                db,
+                "SELECT count(*) FROM l011_soul_options WHERE owner=" + owner
+                    + " AND oid IN (" + highRes.createdOid() + "," + keep + ")")
+            == 0,
+        "forge disassemble cleaned l011_soul_options with 0 orphans");
   }
 
   private static void testConcurrentEnhanceVsDisassemble(

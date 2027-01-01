@@ -226,6 +226,7 @@ public final class L011SoulLockAndConcurrencyGuard_PR996 {
       throws SQLException {
     exec(connection, "DELETE FROM l011_soul_lock WHERE owner=? AND oid=?", owner, oid);
     exec(connection, "DELETE FROM l011_soul_pity WHERE owner=? AND oid=?", owner, oid);
+    L011SoulOptionStore.deleteOptions(connection, owner, oid);
   }
 
   public int readEnhancePityInTxn(Connection connection, long owner, long oid) throws SQLException {
