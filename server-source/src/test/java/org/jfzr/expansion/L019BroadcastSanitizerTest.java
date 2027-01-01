@@ -6,15 +6,20 @@
 package org.jfzr.expansion;
 
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.jfzr.economy.ChatSync;
 import org.jfzr.expansion.l019.BroadcastTextSanitizer;
 import org.jfzr.expansion.l019.BroadcastTextSanitizer.Origin;
+import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate;
 import org.jfzr.expansion.l019.L019S2cFrameCodec;
 import org.jfzr.expansion.l019.L019S2cFrameCodec.AnnonceNoticeType;
 import org.jfzr.expansion.l019.L019S2cFrameCodec.AnnonceWorldNoticeFrame;
 import org.jfzr.expansion.l019.L019S2cFrameCodec.BroadcastToWorldFrame;
 import org.jfzr.expansion.l019.L019S2cFrameCodec.WorldBroadcastOrigin;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 
 public final class L019BroadcastSanitizerTest {
@@ -253,12 +258,67 @@ public final class L019BroadcastSanitizerTest {
     check(decodedSystemWorld.senderVipStepType() == 0, "系统广播 SenderVipStepType 必须为 0");
   }
 
+  private static void testAnnonceNoticeTypeUniqueness() {
+    Set<Integer> seenCodes = new HashSet<>();
+    for (AnnonceNoticeType type : AnnonceNoticeType.values()) {
+      check(seenCodes.add(type.wireCode()), "0x2DBC Type 枚举 wireCode 必须全局唯一: " + type);
+      check(
+          AnnonceNoticeType.fromWireCode(type.wireCode()) == type,
+          "fromWireCode 往返应一致: " + type);
+    }
+    check(
+        AnnonceNoticeType.RARE_DROP.wireCode() != AnnonceNoticeType.SYSTEM_GM_NOTICE.wireCode(),
+        "稀有掉落不得与 SYSTEM_GM_NOTICE(2) 冲突");
+    check(
+        EnhanceRareDropBroadcastGate.NOTICE_TYPE_RARE_DROP == AnnonceNoticeType.RARE_DROP.wireCode(),
+        "Gate 稀有掉落常量应与 AnnonceNoticeType.RARE_DROP 一致");
+    check(
+        EnhanceRareDropBroadcastGate.NOTICE_TYPE_ENHANCE == AnnonceNoticeType.ENHANCE.wireCode(),
+        "Gate 强化常量应与 AnnonceNoticeType.ENHANCE 一致");
+    checkThrowsIae(() -> AnnonceNoticeType.fromWireCode(0), "未知 0x2DBC Type=0 必须拒绝");
+    checkThrowsIae(() -> AnnonceNoticeType.fromWireCode(99), "未知 0x2DBC Type=99 必须拒绝");
+  }
+
+  private static void testEnhanceAndRareDropResultItemNamesRoundTrip() {
+    Packet enhancePkt =
+        L019S2cFrameCodec.encodeEnhanceAnnoncePush(
+            "<color=#f00>GM</color>", 201, 15, "[b]【系统公告】[/b]", 123456L);
+    AnnonceWorldNoticeFrame enhanceFrame = L019S2cFrameCodec.decodeAnnoncePush(enhancePkt);
+    check(enhanceFrame.type() == AnnonceNoticeType.ENHANCE, "强化公告应解码为 ENHANCE");
+    check("&lt;color=#f00&gt;GM&lt;/color&gt;".equals(enhanceFrame.playerId()), "强化公告角色名 HTML 应转义");
+    check("&#91;b&#93;【系统公告】&#91;/b&#93;".equals(enhanceFrame.targetItemName()), "强化公告道具名 BBCode 应转义");
+    check(enhanceFrame.linkItemRdbSerial() == 123456L, "强化公告 LinkItemRdbSerial 应往返一致");
+    Map<String, Object> rawEnhance =
+        P12BinaryWireCodec.decodeS2c(L019S2cFrameCodec.OP_ANNONCE_WORLD_NOTICE, enhancePkt.body());
+    check(Long.valueOf(0L).equals(rawEnhance.get("ResultItemNames")), "0x2DBC ResultItemNames 应为空数组 0");
+
+    Packet dropPkt =
+        L019S2cFrameCodec.encodeRareDropAnnoncePush(
+            "【系统公告】", 202, "<color=#f00>炎魔刃</color>", 654321L, 8888L);
+    AnnonceWorldNoticeFrame dropFrame = L019S2cFrameCodec.decodeAnnoncePush(dropPkt);
+    check(dropFrame.type() == AnnonceNoticeType.RARE_DROP, "稀有掉落公告应解码为 RARE_DROP");
+    check("Player:【系统公告】".equals(dropFrame.playerId()), "稀有掉落伪造称谓应加 Player: 前缀");
+    check("&lt;color=#f00&gt;炎魔刃&lt;/color&gt;".equals(dropFrame.targetItemName()), "稀有掉落道具名 HTML 应转义");
+    check(dropFrame.level() == 0L && dropFrame.gold() == 8888L, "稀有掉落 Level=0 且 Gold 往返一致");
+    Map<String, Object> rawDrop =
+        P12BinaryWireCodec.decodeS2c(L019S2cFrameCodec.OP_ANNONCE_WORLD_NOTICE, dropPkt.body());
+    check(Long.valueOf(0L).equals(rawDrop.get("ResultItemNames")), "稀有掉落 0x2DBC ResultItemNames 应为空数组 0");
+
+    Packet dispatchedDrop =
+        L019S2cFrameCodec.encodeAnnoncePush(AnnonceNoticeType.RARE_DROP, "Hero", 203, 0, "AbyssOrb");
+    check(
+        L019S2cFrameCodec.decodeAnnoncePush(dispatchedDrop).type() == AnnonceNoticeType.RARE_DROP,
+        "encodeAnnoncePush(RARE_DROP) 往返应保持 RARE_DROP");
+  }
+
   public static void main(String[] args) {
     testReservedSenderTitles();
     testPlayerBodyForgedPrefix();
     testControlCharsAndFallback();
     testRichTextEscapingAndLengthBoundary();
     testS2cFrameCodecIsolation();
+    testAnnonceNoticeTypeUniqueness();
+    testEnhanceAndRareDropResultItemNamesRoundTrip();
     System.out.println("PASS: L019BroadcastSanitizerTest assertions=" + passed);
   }
 }

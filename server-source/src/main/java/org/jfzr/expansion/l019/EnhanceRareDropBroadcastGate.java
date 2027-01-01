@@ -30,9 +30,11 @@ public final class EnhanceRareDropBroadcastGate {
   public static final int MIN_ENHANCE_LEVEL = 15;
   public static final int OP_WORLD_NOTICE_BY_USER = 0x2DBC;
   public static final int OP_BROADCAST_TO_WORLD = ChatSync.OP_BROADCAST_TO_WORLD;
-  public static final int NOTICE_TYPE_ENHANCE = 1;
-  public static final int NOTICE_TYPE_RARE_DROP = 2;
-  public static final String DEFAULT_WORLD_CHANNEL = "WORLD";
+  public static final int NOTICE_TYPE_ENHANCE =
+      L019S2cFrameCodec.AnnonceNoticeType.ENHANCE.wireCode();
+  public static final int NOTICE_TYPE_RARE_DROP =
+      L019S2cFrameCodec.AnnonceNoticeType.RARE_DROP.wireCode();
+  public static final String DEFAULT_WORLD_CHANNEL = L019S2cFrameCodec.SYSTEM_CHANNEL_NAME;
   public static final String RARE_THRESHOLD_GRADE = "RARE";
   public static final int MAX_PLAYER_NAME_CODE_POINTS = 32;
   public static final int MAX_ITEM_NAME_CODE_POINTS = 64;
@@ -93,7 +95,6 @@ public final class EnhanceRareDropBroadcastGate {
 
   private final BroadcastRateLimiter limiter;
   private final Set<String> rareDropGrades;
-  private final String worldChannel;
 
   public EnhanceRareDropBroadcastGate() {
     this(
@@ -132,8 +133,6 @@ public final class EnhanceRareDropBroadcastGate {
         charCapacity, charRefillNanos, globalCapacity, globalRefillNanos,
         maxCharacterBuckets, nanoClock);
     this.rareDropGrades = normalizeGradeSet(rareDropGrades);
-    String sanitizedChannel = BroadcastWireCodec.sanitizeText(worldChannel, 32);
-    this.worldChannel = sanitizedChannel.isEmpty() ? DEFAULT_WORLD_CHANNEL : sanitizedChannel;
   }
 
   public static EnhanceRareDropBroadcastGate shared() {
@@ -178,7 +177,7 @@ public final class EnhanceRareDropBroadcastGate {
     }
     String playerName = BroadcastWireCodec.sanitizePlayerName(event.playerName(), event.characterId());
     List<Packet> packets = BroadcastWireCodec.buildEnhancePackets(
-        worldChannel, playerName, event.targetLevel(), itemName, event.itemSerial());
+        playerName, event.targetLevel(), itemName, event.itemSerial());
     return new BroadcastResult(Decision.ALLOWED, packets, 0);
   }
 
@@ -201,7 +200,7 @@ public final class EnhanceRareDropBroadcastGate {
     }
     String playerName = BroadcastWireCodec.sanitizePlayerName(event.playerName(), event.characterId());
     List<Packet> packets = BroadcastWireCodec.buildRareDropPackets(
-        worldChannel, playerName, itemName, event.itemSerial(), event.gold());
+        playerName, itemName, event.itemSerial(), event.gold());
     return new BroadcastResult(Decision.ALLOWED, packets, 0);
   }
 

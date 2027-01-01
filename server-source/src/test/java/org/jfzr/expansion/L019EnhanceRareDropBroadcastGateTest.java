@@ -18,6 +18,11 @@ import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.BroadcastResult;
 import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.Decision;
 import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.EnhanceEvent;
 import org.jfzr.expansion.l019.EnhanceRareDropBroadcastGate.RareDropEvent;
+import org.jfzr.expansion.l019.L019S2cFrameCodec;
+import org.jfzr.expansion.l019.L019S2cFrameCodec.AnnonceNoticeType;
+import org.jfzr.expansion.l019.L019S2cFrameCodec.AnnonceWorldNoticeFrame;
+import org.jfzr.expansion.l019.L019S2cFrameCodec.BroadcastToWorldFrame;
+import org.jfzr.expansion.l019.L019S2cFrameCodec.WorldBroadcastOrigin;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -49,6 +54,8 @@ public final class L019EnhanceRareDropBroadcastGateTest {
     testRareDropGate();
     testDualLayerTokenBucketAndLruBounds();
     testWireRoundTripAndSanitization();
+    testRedTeamRichTextEscaping();
+    testRedTeamTitleSpoofing();
     testBroadcastDispatchAndExceptionIsolation();
     System.out.println("L019EnhanceRareDropBroadcastGateTest PASSED (" + passed + " checks)");
   }
@@ -225,18 +232,22 @@ public final class L019EnhanceRareDropBroadcastGateTest {
     Packet enhanceNotice = enhanceRes.packets().get(0);
     Map<String, Object> decodedNotice =
         P12BinaryWireCodec.decodeS2c(EnhanceRareDropBroadcastGate.OP_WORLD_NOTICE_BY_USER, enhanceNotice.body());
-    checkEquals(1L, decodedNotice.get("Type"), "0x2DBC Type=1 for enhance");
+    checkEquals((long) AnnonceNoticeType.ENHANCE.wireCode(), decodedNotice.get("Type"),
+        "0x2DBC Type=ENHANCE for enhance");
     checkEquals("HeroOne", decodedNotice.get("PlayerID"), "0x2DBC PlayerID sanitized");
     checkEquals(16L, decodedNotice.get("Level"), "0x2DBC Level=16");
     checkEquals("ChaosBlade+X", decodedNotice.get("TargetItemName"), "0x2DBC TargetItemName sanitized");
     checkEquals(0L, decodedNotice.get("ResultItemNames"), "0x2DBC ResultItemNames empty array");
     checkEquals(9876543210123L, decodedNotice.get("LinkItemRdbSerial"), "0x2DBC LinkItemRdbSerial matches");
     checkEquals(0L, decodedNotice.get("Gold"), "0x2DBC Gold=0 for enhance");
+    AnnonceWorldNoticeFrame enhanceTyped = L019S2cFrameCodec.decodeAnnoncePush(enhanceNotice);
+    checkEquals(AnnonceNoticeType.ENHANCE, enhanceTyped.type(), "L019S2cFrameCodec decodes ENHANCE");
 
     Packet enhanceWorld = enhanceRes.packets().get(1);
     Map<String, Object> decodedWorld =
         P12BinaryWireCodec.decodeS2c(EnhanceRareDropBroadcastGate.OP_BROADCAST_TO_WORLD, enhanceWorld.body());
-    checkEquals("WORLD", decodedWorld.get("ChannelName"), "0x4E4A ChannelName=WORLD");
+    checkEquals(L019S2cFrameCodec.SYSTEM_CHANNEL_NAME, decodedWorld.get("ChannelName"),
+        "0x4E4A ChannelName=SYSTEM_NOTICE");
     checkEquals("HeroOne", decodedWorld.get("PlayerId"), "0x4E4A PlayerId sanitized");
     String worldMsg = (String) decodedWorld.get("Message");
     check(worldMsg.contains("HeroOne") && worldMsg.contains("ChaosBlade+X") && worldMsg.contains("+16"),
@@ -244,20 +255,108 @@ public final class L019EnhanceRareDropBroadcastGateTest {
     check(!hasDisallowedChars(worldMsg), "0x4E4A Message has no control/format/line-separator chars");
     checkEquals("", decodedWorld.get("PremiumType"), "0x4E4A PremiumType empty");
     checkEquals(0L, decodedWorld.get("SenderVipStepType"), "0x4E4A SenderVipStepType=0");
+    BroadcastToWorldFrame worldTyped = L019S2cFrameCodec.decodeBroadcastToWorld(enhanceWorld);
+    checkEquals(WorldBroadcastOrigin.SYSTEM_NOTICE, worldTyped.origin(),
+        "L019S2cFrameCodec decodes SYSTEM_NOTICE origin");
 
     // Rare drop event round-trip
     BroadcastResult dropRes = gate.evaluateRareDrop(new RareDropEvent(
         6002, "Dropper\nKing", 555666777L, "DROP_01", "Mythic\u2029Orb", "MYTH", 77777L));
     checkEquals(Decision.ALLOWED, dropRes.decision(), "rare drop allowed");
+    Packet dropNotice = dropRes.packets().get(0);
     Map<String, Object> decodedDropNotice = P12BinaryWireCodec.decodeS2c(
-        EnhanceRareDropBroadcastGate.OP_WORLD_NOTICE_BY_USER, dropRes.packets().get(0).body());
-    checkEquals(2L, decodedDropNotice.get("Type"), "0x2DBC Type=2 for rare drop");
+        EnhanceRareDropBroadcastGate.OP_WORLD_NOTICE_BY_USER, dropNotice.body());
+    checkEquals((long) AnnonceNoticeType.RARE_DROP.wireCode(), decodedDropNotice.get("Type"),
+        "0x2DBC Type=RARE_DROP for rare drop");
+    check(
+        !Long.valueOf(AnnonceNoticeType.SYSTEM_GM_NOTICE.wireCode()).equals(decodedDropNotice.get("Type")),
+        "0x2DBC rare drop Type must not conflict with SYSTEM_GM_NOTICE(2)");
     checkEquals("DropperKing", decodedDropNotice.get("PlayerID"), "0x2DBC drop PlayerID sanitized");
     checkEquals(0L, decodedDropNotice.get("Level"), "0x2DBC drop Level=0");
     checkEquals("MythicOrb", decodedDropNotice.get("TargetItemName"), "0x2DBC drop TargetItemName sanitized");
     checkEquals(0L, decodedDropNotice.get("ResultItemNames"), "0x2DBC drop ResultItemNames empty");
     checkEquals(555666777L, decodedDropNotice.get("LinkItemRdbSerial"), "0x2DBC drop serial matches");
     checkEquals(77777L, decodedDropNotice.get("Gold"), "0x2DBC drop Gold matches");
+    checkEquals(AnnonceNoticeType.RARE_DROP, L019S2cFrameCodec.decodeAnnoncePush(dropNotice).type(),
+        "L019S2cFrameCodec decodes RARE_DROP");
+    BroadcastToWorldFrame dropWorldTyped =
+        L019S2cFrameCodec.decodeBroadcastToWorld(dropRes.packets().get(1));
+    checkEquals(WorldBroadcastOrigin.SYSTEM_NOTICE, dropWorldTyped.origin(),
+        "rare drop 0x4E4A must use SYSTEM_NOTICE");
+    checkEquals(L019S2cFrameCodec.SYSTEM_CHANNEL_NAME, dropWorldTyped.channelName(),
+        "rare drop 0x4E4A ChannelName=SYSTEM_NOTICE");
+  }
+
+  private static void testRedTeamRichTextEscaping() {
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    // 即使构造器传入旧 WORLD 通道，0x4E4A 仍必须强制走 SYSTEM_NOTICE 系统通道
+    var gate = new EnhanceRareDropBroadcastGate(
+        10, Duration.ofSeconds(30).toNanos(),
+        20, Duration.ofSeconds(3).toNanos(),
+        4096, EnhanceRareDropBroadcastGate.DEFAULT_RARE_GRADES, "WORLD", clock::get);
+
+    // 1) +15 强化路径：HTML/BBCode 富文本注入 100% 转义且无二次转义
+    BroadcastResult enhanceInject = gate.evaluateEnhance(new EnhanceEvent(
+        7001, "<color=#f00>GM</color>", 1001L, "EQ_RED", "[b]【系统公告】[/b]", "MYTH", 15, true,
+        STANDARD_GRADES));
+    checkEquals(Decision.ALLOWED, enhanceInject.decision(), "rich-text enhance sanitized and allowed");
+    AnnonceWorldNoticeFrame enhNotice = L019S2cFrameCodec.decodeAnnoncePush(enhanceInject.packets().get(0));
+    checkEquals(AnnonceNoticeType.ENHANCE, enhNotice.type(), "enhance 0x2DBC Type=ENHANCE");
+    checkEquals("&lt;color=#f00&gt;GM&lt;/color&gt;", enhNotice.playerId(), "enhance PlayerID escaped");
+    checkEquals("&#91;b&#93;【系统公告】&#91;/b&#93;", enhNotice.targetItemName(), "enhance TargetItemName escaped");
+    BroadcastToWorldFrame enhWorld = L019S2cFrameCodec.decodeBroadcastToWorld(enhanceInject.packets().get(1));
+    checkEquals(L019S2cFrameCodec.SYSTEM_CHANNEL_NAME, enhWorld.channelName(), "enhance 0x4E4A strictly SYSTEM_NOTICE");
+    checkEquals("&lt;color=#f00&gt;GM&lt;/color&gt;", enhWorld.playerId(), "enhance 0x4E4A PlayerId not double-escaped");
+    check(!hasRawMarkup(enhWorld.message()) && !hasDisallowedChars(enhWorld.message()),
+        "enhance 0x4E4A Message has no raw HTML/BBCode or control chars");
+    check(!enhWorld.message().contains("&amp;lt;") && !enhWorld.message().contains("&amp;#91;"),
+        "enhance 0x4E4A Message must not double-escape entities");
+
+    // 2) 稀有掉落路径：HTML/BBCode 富文本注入 100% 转义且 Type!=2
+    BroadcastResult dropInject = gate.evaluateRareDrop(new RareDropEvent(
+        7002, "[b]【系统公告】[/b]", 1002L, "DROP_RED", "<color=#f00>GM</color>", "LEGEND", 999L));
+    checkEquals(Decision.ALLOWED, dropInject.decision(), "rich-text rare drop sanitized and allowed");
+    AnnonceWorldNoticeFrame dropNotice = L019S2cFrameCodec.decodeAnnoncePush(dropInject.packets().get(0));
+    checkEquals(AnnonceNoticeType.RARE_DROP, dropNotice.type(), "rare drop 0x2DBC Type=RARE_DROP");
+    check(dropNotice.type().wireCode() != 2, "rare drop 0x2DBC Type must not be 2");
+    checkEquals("&#91;b&#93;【系统公告】&#91;/b&#93;", dropNotice.playerId(), "rare drop PlayerID escaped");
+    checkEquals("&lt;color=#f00&gt;GM&lt;/color&gt;", dropNotice.targetItemName(), "rare drop TargetItemName escaped");
+    BroadcastToWorldFrame dropWorld = L019S2cFrameCodec.decodeBroadcastToWorld(dropInject.packets().get(1));
+    checkEquals(L019S2cFrameCodec.SYSTEM_CHANNEL_NAME, dropWorld.channelName(), "rare drop 0x4E4A strictly SYSTEM_NOTICE");
+    check(!hasRawMarkup(dropWorld.message()) && !hasDisallowedChars(dropWorld.message()),
+        "rare drop 0x4E4A Message has no raw HTML/BBCode or control chars");
+  }
+
+  private static void testRedTeamTitleSpoofing() {
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    var gate = new EnhanceRareDropBroadcastGate(
+        10, Duration.ofSeconds(30).toNanos(),
+        20, Duration.ofSeconds(3).toNanos(),
+        4096, EnhanceRareDropBroadcastGate.DEFAULT_RARE_GRADES, "WORLD", clock::get);
+
+    // 1) 角色名冒充中英文系统称谓：强制加 Player: 隔离前缀
+    for (String spoofed : List.of("【系统公告】", "GM", "［系 统］\n")) {
+      BroadcastResult spoofEnhance = gate.evaluateEnhance(new EnhanceEvent(
+          7003, spoofed, 1003L, "EQ_1", "DragonBlade", "LEGEND", 15, true, STANDARD_GRADES));
+      checkEquals(Decision.ALLOWED, spoofEnhance.decision(), "spoofed enhance sender isolated: " + spoofed);
+      AnnonceWorldNoticeFrame f = L019S2cFrameCodec.decodeAnnoncePush(spoofEnhance.packets().get(0));
+      BroadcastToWorldFrame w = L019S2cFrameCodec.decodeBroadcastToWorld(spoofEnhance.packets().get(1));
+      check(f.playerId().startsWith("Player:") && w.playerId().startsWith("Player:"),
+          "spoofed sender must be prefixed with Player:: " + spoofed);
+      checkEquals(L019S2cFrameCodec.SYSTEM_CHANNEL_NAME, w.channelName(), "spoofed enhance uses SYSTEM_NOTICE");
+    }
+
+    // 2) 道具名携带伪造系统前缀或保留称谓：100% 拦截
+    for (String forgedItem : List.of("【系统公告】免费发奖", "GM", "SYSTEM: click")) {
+      BroadcastResult badEnh = gate.evaluateEnhance(new EnhanceEvent(
+          7004, "NormalPlayer", 1004L, "EQ_BAD", forgedItem, "LEGEND", 15, true, STANDARD_GRADES));
+      checkEquals(Decision.REJECTED_INVALID_PAYLOAD, badEnh.decision(),
+          "forged enhance itemName rejected: " + forgedItem);
+      BroadcastResult badDrop = gate.evaluateRareDrop(new RareDropEvent(
+          7004, "NormalPlayer", 1005L, "DROP_BAD", forgedItem, "LEGEND", 0L));
+      checkEquals(Decision.REJECTED_INVALID_PAYLOAD, badDrop.decision(),
+          "forged rare drop itemName rejected: " + forgedItem);
+    }
   }
 
   private static void testBroadcastDispatchAndExceptionIsolation() {
@@ -311,6 +410,10 @@ public final class L019EnhanceRareDropBroadcastGateTest {
         ec.finishAndReleaseAll();
       }
     }
+  }
+
+  private static boolean hasRawMarkup(String text) {
+    return text.contains("<") || text.contains(">") || text.contains("[") || text.contains("]");
   }
 
   private static boolean hasDisallowedChars(String text) {
