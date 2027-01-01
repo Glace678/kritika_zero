@@ -46,6 +46,7 @@ public final class L015AppearanceCollectionTest {
       testActivationCooldownAndExpiryCleanup(db);
       testLegacySelectionReadOnlyMigration(db);
       testWornVisualExpiryFilter(db);
+      testLoginSyncBundlePreservesActiveFlag();
     } finally {
       deleteRecursively(tempDir);
     }
@@ -346,6 +347,47 @@ public final class L015AppearanceCollectionTest {
     check(
         filtered.size() == 1 && "Avatar_Valid_Coat".equals(filtered.getFirst().id()),
         "expired p3_worn visual filtered out while valid item kept");
+  }
+
+  private static void testLoginSyncBundlePreservesActiveFlag() {
+    AppearanceSlot inactiveSlot =
+        new AppearanceSlot(
+            101L, 0, 0, "Transform_Inactive_01", false, BASE_NOW + 600L, BASE_NOW + 30L, BASE_NOW);
+    SyncSnapshot inactiveSnapshot =
+        new SyncSnapshot(
+            List.of("Transform_Inactive_01"),
+            List.of(),
+            List.of(inactiveSlot),
+            inactiveSlot,
+            BASE_NOW + 600L,
+            BASE_NOW + 30L);
+    List<Packet> inactiveBundle =
+        L015AppearanceSyncCodec.encodeLoginSyncBundle(inactiveSnapshot, 7788);
+    check(inactiveBundle.size() == 2, "login sync bundle emits 0xE093 and 0x7E74");
+    Packet inactiveChange = inactiveBundle.get(1);
+    check(
+        inactiveChange.body().length > 8 && inactiveChange.body()[8] == 0,
+        "active=false slot encodes byte offset 8 as 0 in login sync bundle");
+    ParsedChangeReply parsedInactive = parseChangeReply(inactiveChange);
+    check(parsedInactive.active() == 0, "parsed 0x7E74 active flag is 0 for inactive slot");
+
+    AppearanceSlot activeSlot =
+        new AppearanceSlot(
+            101L, 0, 0, "Transform_Active_01", true, BASE_NOW + 600L, BASE_NOW + 30L, BASE_NOW);
+    SyncSnapshot activeSnapshot =
+        new SyncSnapshot(
+            List.of("Transform_Active_01"),
+            List.of(),
+            List.of(activeSlot),
+            activeSlot,
+            BASE_NOW + 600L,
+            BASE_NOW + 30L);
+    List<Packet> activeBundle =
+        L015AppearanceSyncCodec.encodeLoginSyncBundle(activeSnapshot, 7788);
+    Packet activeChange = activeBundle.get(1);
+    check(
+        activeChange.body().length > 8 && activeChange.body()[8] == 1,
+        "active=true slot encodes byte offset 8 as 1 in login sync bundle");
   }
 
   private record ParsedChangeReply(

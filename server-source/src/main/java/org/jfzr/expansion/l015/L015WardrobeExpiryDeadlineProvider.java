@@ -17,15 +17,22 @@ import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 
 public final class L015WardrobeExpiryDeadlineProvider {
+  private static final String EXPIRE_TIME_EPOCH_MS_EXPR =
+      "CAST((julianday(v.expire_time) - 2440587.5) * 86400000.0 AS INTEGER)";
+
   private static final String EARLIEST_WORN_BONUS_EXPIRY_SQL =
-      "SELECT MIN(CAST((julianday(v.expire_time) - 2440587.5) * 86400000.0 AS INTEGER))"
+      "SELECT MIN("
+          + EXPIRE_TIME_EPOCH_MS_EXPR
+          + ")"
           + " FROM p3_worn w"
           + " JOIN character_inventory v ON v.id = w.instance AND v.character_id = w.character_id"
           + " WHERE w.character_id = ?"
           + " AND w.tab IN (1, 3)"
           + " AND v.equipped = 1"
           + " AND trim(coalesce(v.expire_time, ''), ' ' || char(9) || char(10) || char(13)) <> ''"
-          + " AND julianday(v.expire_time) > julianday('now')";
+          + " AND "
+          + EXPIRE_TIME_EPOCH_MS_EXPR
+          + " > ?";
 
   private static final String ACTIVE_TIMED_WORN_INSTANCES_SQL =
       "SELECT w.instance"
@@ -35,11 +42,18 @@ public final class L015WardrobeExpiryDeadlineProvider {
           + " AND w.tab IN (1, 3)"
           + " AND v.equipped = 1"
           + " AND trim(coalesce(v.expire_time, ''), ' ' || char(9) || char(10) || char(13)) <> ''"
-          + " AND julianday(v.expire_time) > julianday('now')";
+          + " AND "
+          + EXPIRE_TIME_EPOCH_MS_EXPR
+          + " > ?";
 
   private L015WardrobeExpiryDeadlineProvider() {}
 
   public static long earliestWornBonusExpiryMs(Database db, long characterId) throws SQLException {
+    return earliestWornBonusExpiryMs(db, characterId, System.currentTimeMillis());
+  }
+
+  public static long earliestWornBonusExpiryMs(Database db, long characterId, long nowEpochMs)
+      throws SQLException {
     Objects.requireNonNull(db, "Database must not be null");
     if (characterId <= 0L) {
       return Long.MAX_VALUE;
@@ -48,12 +62,17 @@ public final class L015WardrobeExpiryDeadlineProvider {
       if (!hasRequiredSchema(conn)) {
         return Long.MAX_VALUE;
       }
-      return queryEarliestExpiryMs(conn, characterId);
+      return queryEarliestExpiryMs(conn, characterId, nowEpochMs);
     }
   }
 
   public static Set<Long> activeTimedWornBonusInstances(Database db, long characterId)
       throws SQLException {
+    return activeTimedWornBonusInstances(db, characterId, System.currentTimeMillis());
+  }
+
+  public static Set<Long> activeTimedWornBonusInstances(
+      Database db, long characterId, long nowEpochMs) throws SQLException {
     Objects.requireNonNull(db, "Database must not be null");
     if (characterId <= 0L) {
       return Set.of();
@@ -62,12 +81,19 @@ public final class L015WardrobeExpiryDeadlineProvider {
       if (!hasRequiredSchema(conn)) {
         return Set.of();
       }
-      return queryActiveTimedInstances(conn, characterId);
+      return queryActiveTimedInstances(conn, characterId, nowEpochMs);
     }
   }
 
   public static boolean hasExpiredWornBonusInstance(
       Database db, long characterId, Set<Long> cachedTimedInstances) throws SQLException {
+    return hasExpiredWornBonusInstance(
+        db, characterId, cachedTimedInstances, System.currentTimeMillis());
+  }
+
+  public static boolean hasExpiredWornBonusInstance(
+      Database db, long characterId, Set<Long> cachedTimedInstances, long nowEpochMs)
+      throws SQLException {
     Objects.requireNonNull(db, "Database must not be null");
     if (characterId <= 0L || cachedTimedInstances == null || cachedTimedInstances.isEmpty()) {
       return false;
@@ -76,7 +102,8 @@ public final class L015WardrobeExpiryDeadlineProvider {
       if (!hasRequiredSchema(conn)) {
         return false;
       }
-      int stillActive = countStillActiveInstances(conn, characterId, cachedTimedInstances);
+      int stillActive =
+          countStillActiveInstances(conn, characterId, cachedTimedInstances, nowEpochMs);
       return stillActive < cachedTimedInstances.size();
     }
   }
@@ -87,9 +114,11 @@ public final class L015WardrobeExpiryDeadlineProvider {
         && TradeModels.columnExists(conn, "character_inventory", "expire_time");
   }
 
-  private static long queryEarliestExpiryMs(Connection conn, long characterId) throws SQLException {
+  private static long queryEarliestExpiryMs(Connection conn, long characterId, long nowEpochMs)
+      throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(EARLIEST_WORN_BONUS_EXPIRY_SQL)) {
       ps.setLong(1, characterId);
+      ps.setLong(2, nowEpochMs);
       try (ResultSet rows = ps.executeQuery()) {
         if (rows.next() && rows.getObject(1) != null) {
           return rows.getLong(1);
@@ -99,11 +128,12 @@ public final class L015WardrobeExpiryDeadlineProvider {
     return Long.MAX_VALUE;
   }
 
-  private static Set<Long> queryActiveTimedInstances(Connection conn, long characterId)
-      throws SQLException {
+  private static Set<Long> queryActiveTimedInstances(
+      Connection conn, long characterId, long nowEpochMs) throws SQLException {
     var ids = new LinkedHashSet<Long>();
     try (PreparedStatement ps = conn.prepareStatement(ACTIVE_TIMED_WORN_INSTANCES_SQL)) {
       ps.setLong(1, characterId);
+      ps.setLong(2, nowEpochMs);
       try (ResultSet rows = ps.executeQuery()) {
         while (rows.next()) {
           ids.add(rows.getLong(1));
@@ -114,7 +144,8 @@ public final class L015WardrobeExpiryDeadlineProvider {
   }
 
   private static int countStillActiveInstances(
-      Connection conn, long characterId, Set<Long> instanceIds) throws SQLException {
+      Connection conn, long characterId, Set<Long> instanceIds, long nowEpochMs)
+      throws SQLException {
     String placeholders = String.join(",", Collections.nCopies(instanceIds.size(), "?"));
     String sql =
         "SELECT COUNT(DISTINCT w.instance)"
@@ -124,13 +155,16 @@ public final class L015WardrobeExpiryDeadlineProvider {
             + " AND w.tab IN (1, 3)"
             + " AND v.equipped = 1"
             + " AND (trim(coalesce(v.expire_time, ''), ' ' || char(9) || char(10) || char(13)) = ''"
-            + " OR julianday(v.expire_time) > julianday('now'))"
+            + " OR "
+            + EXPIRE_TIME_EPOCH_MS_EXPR
+            + " > ?)"
             + " AND w.instance IN ("
             + placeholders
             + ")";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
-      int index = 2;
+      ps.setLong(2, nowEpochMs);
+      int index = 3;
       for (long instanceId : instanceIds) {
         ps.setLong(index++, instanceId);
       }
