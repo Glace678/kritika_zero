@@ -100,10 +100,8 @@ class TestL110RealServerSources(unittest.TestCase):
     def test_character_appearance_save_preset_detected_high(self) -> None:
         report = _audit_single(SERVER_JAVA / "org/jfzr/feature/CharacterAppearanceService.java")
         hits = [f for f in report.high_or_critical() if f.method_name == "savePreset"]
-        self.assertEqual(len(hits), 1)
-        self.assertEqual(hits[0].rule_id, "CROSS_CONNECTION_TOCTOU")
-        self.assertIn(hits[0].severity, {"CRITICAL", "HIGH"})
-        self.assertIn("p5_appearance_preset", hits[0].tables)
+        # R4 已将 savePreset 迁移至单连接 WriteTxn，验证不再误报高危 TOCTOU
+        self.assertEqual(hits, [])
 
     def test_stage_settlement_history_save_receipt_detected_high(self) -> None:
         report = _audit_single(SERVER_JAVA / "org/jfzr/data/dao/StageSettlementHistory.java")
@@ -168,9 +166,22 @@ class TestL110AssetTablesAndCli(unittest.TestCase):
             self.assertFalse(l110.is_asset_table(tbl), f"Unexpected asset table: {tbl}")
 
     def test_cli_json_report_and_exit_code(self) -> None:
+        pr1474_fixtures = (
+            "PositiveCrossConnGoldToctou.java",
+            "PositiveAutocommitDeleteInsert.java",
+            "PositiveNoTxnBalanceDeduct.java",
+            "NegativeSingleStmtGuard.java",
+            "NegativeWriteTxnRecheck.java",
+        )
         with tempfile.TemporaryDirectory() as tmpdir:
+            iso_dir = Path(tmpdir) / "fixtures"
+            iso_dir.mkdir()
+            for fname in pr1474_fixtures:
+                (iso_dir / fname).write_text(
+                    (FIXTURES_DIR / fname).read_text(encoding="utf-8"), encoding="utf-8"
+                )
             out_json = Path(tmpdir) / "l110_report.json"
-            exit_code = l110.main(["--root", str(FIXTURES_DIR), "--json", str(out_json), "--fail-on-high"])
+            exit_code = l110.main(["--root", str(iso_dir), "--json", str(out_json), "--fail-on-high"])
             self.assertEqual(exit_code, 1)
             payload = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(payload["scanned_files"], 5)
