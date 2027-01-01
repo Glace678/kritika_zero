@@ -19,7 +19,9 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.ContractAndLuckyService.LuckyRankRow;
 import org.jfzr.protocol.P12BinaryWireCodec;
+import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -427,6 +429,8 @@ public final class P12LuckyWave2E2ERegression {
         verifyEmptyDbSchemaAndFailClosed(tempDir);
         verifyZeroByteFixNotFreeAndDailyReset(tempDir);
         verifySingleEngineParity(db, alice);
+        verifyCrossRoundIsolationAndUnifiedRanks(tempDir);
+        verifyRerollRewardGoldAndSync(tempDir);
 
         System.out.println("{\"p12LuckyWave2E2EAssertions\":" + assertions + ",\"status\":\"PASS\"}");
       } finally {
@@ -465,6 +469,11 @@ public final class P12LuckyWave2E2ERegression {
       check(Boolean.FALSE.equals(rankNum.fields().get("SyncUI"))
           && Boolean.FALSE.equals(rankLan.fields().get("SyncUI")),
           "empty DB rank queries return SyncUI=false");
+      check(Integer.valueOf(0).equals(rankNum.fields().get("Count"))
+          && ((List<?>) rankNum.fields().get("Rows")).isEmpty()
+          && Integer.valueOf(0).equals(rankLan.fields().get("Count"))
+          && ((List<?>) rankLan.fields().get("Rows")).isEmpty(),
+          "empty DB rank queries return empty Rows and Count=0");
       exec(emptyDb, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
           + " VALUES(1, 1, 99, 100, 200, 5, 1)");
       var allowed = ContractAndLuckyService.handleLuckyOp(
@@ -528,5 +537,165 @@ public final class P12LuckyWave2E2ERegression {
     int[][] board = readAffixBoardMap(rr, TAG_BOARD_DATA);
     check(board.length == 4 && board[0][2] == 1 && board[1][2] == 1 && board[2][2] == 0 && board[3][2] == 0,
         "P12WaveRouter 0xCD42 shares exact affix_lock_mask=0b0011 with handleLuckyOp");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyRankRowsMatchAuthoritative(
+      ContractAndLuckyService.ActionResult rankRes, boolean lantern, int expectedSize, String label) {
+    check(rankRes.accepted() && Boolean.TRUE.equals(rankRes.fields().get("SyncUI")), label + " SyncUI=true");
+    List<LuckyRankRow> rows = (List<LuckyRankRow>) rankRes.fields().get("Rows");
+    List<P12EconomyService.LuckyRankEntry> entries =
+        (List<P12EconomyService.LuckyRankEntry>) rankRes.fields().get("_luckyRankEntries");
+    ContainerPayload payload =
+        (ContainerPayload) rankRes.fields().get(lantern ? "LuckyLanternRanks" : "LuckyNumbersRanks");
+    check(rows.size() == expectedSize && Integer.valueOf(expectedSize).equals(rankRes.fields().get("Count")),
+        label + " Rows/Count=" + expectedSize);
+    check(entries.size() == expectedSize && payload.arrayItems().size() == expectedSize,
+        label + " wire rank count=" + expectedSize);
+    for (int i = 0; i < expectedSize; i++) {
+      check(rows.get(i).characterId() == entries.get(i).characterId()
+          && rows.get(i).rank() == entries.get(i).rank()
+          && rows.get(i).drawCount() == entries.get(i).drawCount(),
+          label + " row " + i + " matches authoritative entry order");
+    }
+  }
+
+  private static void verifyInactiveEmptyRank(
+      Database db, long charId, long now, String label) throws Exception {
+    for (int op : new int[] {
+      ContractAndLuckyService.OP_LUCKY_RANK_INFO, ContractAndLuckyService.OP_LUCKY_LANTERN_RANK
+    }) {
+      boolean lantern = op == ContractAndLuckyService.OP_LUCKY_LANTERN_RANK;
+      var res = ContractAndLuckyService.handleLuckyOp(db, charId, op, 0, now);
+      check(res.accepted() && Boolean.FALSE.equals(res.fields().get("SyncUI")), label + " SyncUI=false");
+      check(Integer.valueOf(0).equals(res.fields().get("Count"))
+          && ((List<?>) res.fields().get("Rows")).isEmpty(), label + " Rows empty and Count=0");
+      ContainerPayload payload =
+          (ContainerPayload) res.fields().get(lantern ? "LuckyLanternRanks" : "LuckyNumbersRanks");
+      check(payload.arrayItems().isEmpty(), label + " wire ranks empty");
+    }
+  }
+
+  private static void verifyCrossRoundIsolationAndUnifiedRanks(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("round-isolation.db");
+    long now = 1_781_000_000L;
+    try (Database db = new Database(dbPath.toString())) {
+      seedFullStockSchema(db);
+      ContractAndLuckyService.ensureSchema(db);
+      exec(db, "DELETE FROM p12_lucky_config");
+      exec(db, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+          + " VALUES(1, 1, 100, 100, 200, 100, 1)");
+
+      // Round 1: Alice draws x2 & lanterns x2, Bob draws x1 & lanterns x1
+      check(ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now).accepted(), "r1 alice draw 1");
+      check(ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 1).accepted(), "r1 alice draw 2");
+      check(ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, 0, now + 2).accepted(), "r1 alice lantern 1");
+      check(ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, 0, now + 3).accepted(), "r1 alice lantern 2");
+      check(ContractAndLuckyService.handleLuckyOp(db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 4).accepted(), "r1 bob draw 1");
+      check(ContractAndLuckyService.handleLuckyOp(db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, 0, now + 5).accepted(), "r1 bob lantern 1");
+      check(queryLong(db, "SELECT round_id FROM e2_lucky_state WHERE character_id=101") == 1L, "r1 alice state round_id=1");
+      check(queryLong(db, "SELECT COUNT(*) FROM e2_lucky_history WHERE character_id=101 AND round_id=1") == 4L, "r1 alice history round_id=1");
+
+      verifyRankRowsMatchAuthoritative(
+          ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_RANK_INFO, 0, now + 6),
+          false, 2, "r1 0x59DC");
+      verifyRankRowsMatchAuthoritative(
+          ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_LANTERN_RANK, 0, now + 6),
+          true, 2, "r1 0xCA27");
+
+      // Switch to Round 2
+      exec(db, "UPDATE p12_lucky_config SET active=0 WHERE round_id=1");
+      exec(db, "INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+          + " VALUES(2, 1, 100, 100, 200, 100, 1)");
+      verifyRankRowsMatchAuthoritative(
+          ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_RANK_INFO, 0, now + 7),
+          false, 0, "r2 empty 0x59DC");
+      check(ContractAndLuckyService.luckyLeaderboard(db, false, 10).isEmpty()
+          && ContractAndLuckyService.luckyLeaderboard(db, true, 10).isEmpty(),
+          "r2 luckyLeaderboard ignores r1 rows");
+
+      // Round 2 first draw resets draw_count, score, lantern counters, and isolates history
+      var r2Draw = ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 10);
+      check(r2Draw.accepted(), "r2 alice draw 1 accepted");
+      check(Long.valueOf(1L).equals(r2Draw.fields().get("LuckyCount")), "r2 alice draw LuckyCount=1");
+      check(r2Draw.fields().get("Score").equals(r2Draw.fields().get("Gain")), "r2 alice draw Score equals Gain");
+      ContainerPayload r2Hist = (ContainerPayload) r2Draw.fields().get("LuckyNumbersHistroys");
+      check(r2Hist.arrayItems().size() == 1, "r2 alice LuckyNumbersHistroys only contains r2 entry");
+      check(queryLong(db, "SELECT round_id FROM e2_lucky_state WHERE character_id=101") == 2L, "r2 alice state round_id=2");
+
+      var r2Lantern = ContractAndLuckyService.handleLuckyOp(
+          db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, 0, now + 11);
+      check(r2Lantern.accepted(), "r2 alice lantern 1 accepted");
+      check(Long.valueOf(1L).equals(r2Lantern.fields().get("LuckyCount")), "r2 alice lantern LuckyCount=1");
+      check(r2Lantern.fields().get("Score").equals(r2Lantern.fields().get("Gain")), "r2 alice lantern Score equals Gain");
+      ContainerPayload r2Success = (ContainerPayload) r2Lantern.fields().get("SuccessCounts");
+      long r2SuccessSum = 0L;
+      for (byte[] item : r2Success.arrayItems()) {
+        r2SuccessSum += new PacketReader(item).u32();
+      }
+      check(r2Success.arrayItems().size() == 4 && r2SuccessSum == 1L, "r2 alice SuccessCounts sum=1");
+      ContainerPayload r2LanHist = (ContainerPayload) r2Lantern.fields().get("DrawResults");
+      check(r2LanHist.arrayItems().size() == 1, "r2 alice DrawResults only contains r2 entry");
+
+      // Bob also participates in Round 2 -> verify unified 2-player ranks
+      check(ContractAndLuckyService.handleLuckyOp(db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 12).accepted(), "r2 bob draw 1");
+      check(ContractAndLuckyService.handleLuckyOp(db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN, 0, now + 13).accepted(), "r2 bob lantern 1");
+      verifyRankRowsMatchAuthoritative(
+          ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_RANK_INFO, 0, now + 14),
+          false, 2, "r2 0x59DC");
+      verifyRankRowsMatchAuthoritative(
+          ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_LANTERN_RANK, 0, now + 14),
+          true, 2, "r2 0xCA27");
+
+      // Deactivated config (active=0) returns empty rank
+      exec(db, "UPDATE p12_lucky_config SET active=0 WHERE round_id=2");
+      verifyInactiveEmptyRank(db, 101L, now + 15, "active=0");
+
+      // Reactivate Round 2, then 0x57F3 single-character expire returns empty rank for Alice
+      exec(db, "UPDATE p12_lucky_config SET active=1 WHERE round_id=2");
+      check(ContractAndLuckyService.handleLuckyOp(
+          db, 101L, ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED, 0, now + 16).accepted(), "r2 alice 0x57F3");
+      verifyInactiveEmptyRank(db, 101L, now + 17, "0x57F3 expired");
+    }
+  }
+
+  private static void verifyRerollRewardGoldAndSync(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("reroll-gold.db");
+    long now = 1_782_000_000L;
+    try (Database db = new Database(dbPath.toString())) {
+      seedFullStockSchema(db);
+      ContractAndLuckyService.ensureSchema(db);
+      exec(db, "INSERT INTO ItemInfo VALUES(9301, '" + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID
+          + "', 'CONSUME_TAB', 99, 0, 'NORMAL', 0)");
+      exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab)"
+          + " VALUES(101, 1, 0, 77001, '" + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "', 9301, 5, 0, 1)");
+
+      // Case 1: gold-only reward (reward_item_id='' & reward_qty=0 & reward_gold=750)
+      exec(db, "INSERT OR REPLACE INTO e2_lucky_config VALUES('REROLL_AFFIX', '"
+          + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "', 1, '', 0, 750)");
+      long goldBefore1 = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+      var res1 = ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, 1, now);
+      check(res1.accepted(), "0xCD42 gold-only reward accepted");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldBefore1 + 750L,
+          "0xCD42 gold-only reward credits +750 gold");
+      check(Boolean.TRUE.equals(res1.fields().get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "0xCD42 gold-only reward sets STOCK_GOLD_SYNC_KEY=true");
+
+      // Case 2: item + gold composite reward
+      exec(db, "INSERT OR REPLACE INTO e2_lucky_config VALUES('REROLL_AFFIX', '"
+          + ContractAndLuckyService.DEFAULT_REROLL_AFFIX_TOKEN_ID + "', 1, 'Lucky_Affix_Reroll_Bonus', 2, 1250)");
+      long goldBefore2 = queryLong(db, "SELECT gold FROM game_character WHERE id=101");
+      var res2 = ContractAndLuckyService.handleLuckyOp(db, 101L, ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, 1, now + 1);
+      check(res2.accepted(), "0xCD42 item+gold reward accepted");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == goldBefore2 + 1250L,
+          "0xCD42 item+gold reward credits +1250 gold");
+      check(Boolean.TRUE.equals(res2.fields().get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+          "0xCD42 item+gold reward sets STOCK_GOLD_SYNC_KEY=true");
+      check(queryLong(db, "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory"
+          + " WHERE character_id=101 AND item_id='Lucky_Affix_Reroll_Bonus'") == 2L,
+          "0xCD42 item+gold reward grants 2 Lucky_Affix_Reroll_Bonus");
+      check(res2.fields().get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> items && !items.isEmpty(),
+          "0xCD42 item+gold reward populates STOCK_ITEMS_SYNC_KEY");
+    }
   }
 }

@@ -1,5 +1,5 @@
 /* 【模块职责】承载 LuckyNumbersSystem 8 条协议的单一权威状态机、活动窗口与日限次、双轨扣费、4 槽锁词条、满包发邮与原生回包编码。
- * 【上游入口与下游输出】由 ContractAndLuckyService.handlePacket / handleLuckyOp / handleWave2Lucky 统一委派；读写 p12_lucky_*、e2_lucky_*、RewardInventory 与 MailService。
+ * 【上游入口与下游输出】由 ContractAndLuckyService.handlePacket / handleLuckyOp 统一委派；读写 p12_lucky_*、e2_lucky_*、RewardInventory 与 MailService。
  * 【线程模型与不变量】所有写操作在单写事务(WriteTxn)内原子提交；未配置 fail-closed、满包无邮箱表或余额不足时整单回滚零扣费。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变动奖励池、锁词条或协议布局后运行 P12LuckyWave2E2ERegression、P12LuckyNumbersC11Regression、LoopG11LuckyClosureRegression 与 ContractAndLuckyGuardRegression。
  */
@@ -133,7 +133,7 @@ final class ContractLuckyEngine {
       if (isEventExpiredInTx(conn, charId, cfg.roundId())) {
         return new ActionResult(false, "event_expired", Map.of("Result", 1, "EventActive", false));
       }
-      ensureLuckyStateRow(conn, charId, nowEpoch);
+      ensureLuckyStateRow(conn, charId, cfg.roundId(), nowEpoch);
       ActionResult result = dispatchWriteInTx(conn, charId, cfg, opcode, packet, nowEpoch, nowMillis);
       if (result.accepted()) {
         tx.commit();
@@ -188,7 +188,7 @@ final class ContractLuckyEngine {
       boolean active = windowOpen && cfg != null && !isEventExpiredInTx(conn, characterId, cfg.roundId());
       List<P12EconomyService.LuckyRankEntry> ranks =
           active ? loadLeaderboardInTx(conn, cfg.roundId(), lantern, 20) : List.of();
-      List<LuckyRankRow> rows = ContractAndLuckyService.queryLeaderboardInTx(conn, lantern, 20);
+      List<LuckyRankRow> rows = active ? toLuckyRankRows(ranks) : List.of();
       Map<String, Object> fields = new LinkedHashMap<>();
       fields.put("Result", 0);
       fields.put("SyncUI", active);
@@ -203,6 +203,19 @@ final class ContractLuckyEngine {
     }
   }
 
+  private static List<LuckyRankRow> toLuckyRankRows(List<P12EconomyService.LuckyRankEntry> ranks) {
+    if (ranks.isEmpty()) {
+      return List.of();
+    }
+    List<LuckyRankRow> rows = new ArrayList<>(ranks.size());
+    for (P12EconomyService.LuckyRankEntry entry : ranks) {
+      int bestNum = (int) Math.min(Integer.MAX_VALUE, Math.max(0L, entry.bestNumber()));
+      rows.add(new LuckyRankRow(
+          entry.rank(), entry.characterId(), bestNum, entry.drawCount(), bestNum));
+    }
+    return List.copyOf(rows);
+  }
+
   private static ActionResult handleEventExpired(
       Database db, int characterId, long nowEpoch, long nowMillis) throws SQLException {
     try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
@@ -214,13 +227,13 @@ final class ContractLuckyEngine {
         return new ActionResult(true, "expired", fields);
       }
       ContractAndLuckySchema.ensure(conn);
-      ensureLuckyStateRow(conn, characterId, nowEpoch);
       boolean hasWindow = hasEventConfigRowInTx(conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS);
       boolean windowOpen = !hasWindow
           || P12EventConfigStore.isEventActiveInTx(
               conn, ContractAndLuckyService.EVENT_KEY_LUCKY_NUMBERS, nowMillis);
       cfg = windowOpen ? resolveLuckyConfig(conn, hasWindow) : cfg;
       int expiredRound = cfg != null ? cfg.roundId() : -1;
+      ensureLuckyStateRow(conn, characterId, Math.max(0, expiredRound), nowEpoch);
       int currentActive = readInt(conn, "SELECT event_active FROM e2_lucky_state WHERE character_id=?", characterId);
       int prevExpiredRound = readInt(
           conn, "SELECT expired_round_id FROM e2_lucky_affix_state WHERE character_id=?", characterId);
@@ -322,9 +335,10 @@ final class ContractLuckyEngine {
     RewardSpec reward = resolveDrawRewardSpec(conn, cfg, opcode, drawn, myLuckyNumber, tier, actionCfg);
     ContractAndLuckyService.exec(
         conn,
-        "INSERT INTO e2_lucky_history(character_id, kind, drawn_number, success_tier,"
-            + " reward_item_id, reward_qty, reward_gold, created_at) VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT INTO e2_lucky_history(character_id, round_id, kind, drawn_number, success_tier,"
+            + " reward_item_id, reward_qty, reward_gold, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
         characterId,
+        cfg.roundId(),
         actionKey,
         drawn,
         tier,
@@ -378,7 +392,8 @@ final class ContractLuckyEngine {
       out.put("Score", score);
       out.put("LuckyCount", (long) drawCount);
       out.put("Numbers", encodeU32Array(List.of(drawn)));
-      out.put("LuckyNumbersHistroys", encodeHistoryPayloadInTx(conn, characterId, "DRAW", LUCKY_HISTORY_TYPE16));
+      out.put("LuckyNumbersHistroys",
+          encodeHistoryPayloadInTx(conn, characterId, cfg.roundId(), "DRAW", LUCKY_HISTORY_TYPE16));
       out.put("LuckyNumbersRanks", encodeLuckyRankPayload(ranks, false));
     } else {
       int lanternCount = readInt(conn, "SELECT lantern_draws FROM e2_lucky_state WHERE character_id=?", characterId);
@@ -386,7 +401,8 @@ final class ContractLuckyEngine {
       out.put("Score", score);
       out.put("LuckyCount", (long) lanternCount);
       out.put("SuccessCounts", encodeU32Array(lanternCounts));
-      out.put("DrawResults", encodeHistoryPayloadInTx(conn, characterId, "LANTERN", LUCKY_LANTERN_RESULT_TYPE16));
+      out.put("DrawResults",
+          encodeHistoryPayloadInTx(conn, characterId, cfg.roundId(), "LANTERN", LUCKY_LANTERN_RESULT_TYPE16));
       out.put("Ranks", encodeLuckyRankPayload(ranks, true));
     }
     return out;
@@ -414,6 +430,7 @@ final class ContractLuckyEngine {
     PaymentResult payment = new PaymentResult(false, List.of());
     List<FeatureDb.InventoryChange> granted = List.of();
     RewardSpec reward = null;
+    boolean rewardGoldGranted = false;
 
     if (isFix) {
       int nextMask = parseFixMask(packet);
@@ -456,6 +473,9 @@ final class ContractLuckyEngine {
       if (reward != null && !reward.itemId().isBlank() && reward.quantity() > 0) {
         granted = grantLuckyRewardInTx(conn, characterId, cfg.roundId(), opcode, rerolls, reward, nowEpoch);
       }
+      if (reward != null && reward.rewardGold() > 0L) {
+        rewardGoldGranted = P12EventRewardSupport.grantGoldStrict(conn, characterId, reward.rewardGold());
+      }
     }
 
     saveAffixStateInTx(
@@ -463,7 +483,7 @@ final class ContractLuckyEngine {
         recvBoth, recvStage, recvLevel, nowEpoch, nowMillis);
     Map<String, Object> out = buildAffixReply(
         !isFix, rerollType, slots, lockMask, rerolls, rewardRerolls,
-        recvBoth, recvStage, recvLevel, nowMillis, payment, reward, granted);
+        recvBoth, recvStage, recvLevel, nowMillis, payment, reward, granted, rewardGoldGranted);
     return new ActionResult(true, "ok", out);
   }
 
@@ -579,7 +599,8 @@ final class ContractLuckyEngine {
       long nowMillis,
       PaymentResult payment,
       RewardSpec reward,
-      List<FeatureDb.InventoryChange> granted) {
+      List<FeatureDb.InventoryChange> granted,
+      boolean rewardGoldGranted) {
     boolean isFixed = lockMask != 0;
     Map<String, Object> boardInfo = new LinkedHashMap<>();
     boardInfo.put("IsFixed", isFixed);
@@ -601,7 +622,7 @@ final class ContractLuckyEngine {
     out.put("AffixLockMask", lockMask);
     out.put("AffixSeed", slots[0]);
     out.put("AffixSlots", List.of(slots[0], slots[1], slots[2], slots[3]));
-    if (payment.goldCharged()) {
+    if (payment.goldCharged() || rewardGoldGranted) {
       P12EventRewardBridge.markGoldSync(out);
     }
     P12EventRewardBridge.markInventorySync(out, payment.removedSlots());
@@ -733,10 +754,16 @@ final class ContractLuckyEngine {
       Connection conn, LuckyConfig cfg, boolean bothJackpot, int seed, LuckyActionCfg actionCfg)
       throws SQLException {
     if (actionCfg.explicit() || cfg.tokenOnly()) {
-      if (actionCfg.rewardItemId() == null || actionCfg.rewardItemId().isBlank() || actionCfg.rewardQty() <= 0) {
+      boolean hasItem =
+          actionCfg.rewardItemId() != null
+              && !actionCfg.rewardItemId().isBlank()
+              && actionCfg.rewardQty() > 0;
+      if (!hasItem && actionCfg.rewardGold() <= 0L) {
         return null;
       }
-      return new RewardSpec(actionCfg.rewardItemId(), actionCfg.rewardQty(), bothJackpot ? 3 : 1, actionCfg.rewardGold());
+      String safeItemId = hasItem ? actionCfg.rewardItemId() : "";
+      int safeQty = hasItem ? actionCfg.rewardQty() : 0;
+      return new RewardSpec(safeItemId, safeQty, bothJackpot ? 3 : 1, actionCfg.rewardGold());
     }
     RewardSpec configured = loadConfiguredPoolReward(
         conn, cfg.roundId(), ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX, seed);
@@ -973,6 +1000,11 @@ final class ContractLuckyEngine {
     return null;
   }
 
+  static Integer findActiveRoundIdInTx(Connection conn) throws SQLException {
+    LuckyConfig cfg = loadActiveLuckyConfig(conn);
+    return cfg != null ? cfg.roundId() : null;
+  }
+
   private static LuckyConfig loadActiveLuckyConfig(Connection conn) throws SQLException {
     if (!TradeModels.tableExists(conn, "p12_lucky_config")) {
       return null;
@@ -1183,13 +1215,24 @@ final class ContractLuckyEngine {
     return lantern ? ContractAndLuckyService.MAX_LANTERN_DRAWS : ContractAndLuckyService.MAX_LUCKY_DRAWS;
   }
 
-  private static void ensureLuckyStateRow(Connection conn, int characterId, long nowEpoch)
-      throws SQLException {
+  private static void ensureLuckyStateRow(
+      Connection conn, int characterId, int roundId, long nowEpoch) throws SQLException {
     ContractAndLuckyService.exec(
         conn,
-        "INSERT OR IGNORE INTO e2_lucky_state(character_id, updated_at) VALUES(?, ?)",
+        "INSERT OR IGNORE INTO e2_lucky_state(character_id, round_id, updated_at) VALUES(?, ?, ?)",
         characterId,
+        roundId,
         nowEpoch);
+    ContractAndLuckyService.exec(
+        conn,
+        "UPDATE e2_lucky_state SET round_id=?, score=0, draw_count=0,"
+            + " lantern_score=0, lantern_draws=0, lantern_success_counts='0,0,0,0',"
+            + " event_active=1, updated_at=?"
+            + " WHERE character_id=? AND round_id<>?",
+        roundId,
+        nowEpoch,
+        characterId,
+        roundId);
   }
 
   private static void insertLuckyRowInTx(
@@ -1246,14 +1289,16 @@ final class ContractLuckyEngine {
   }
 
   private static ContainerPayload encodeHistoryPayloadInTx(
-      Connection conn, int characterId, String kind, int elemType16) throws SQLException {
+      Connection conn, int characterId, int roundId, String kind, int elemType16)
+      throws SQLException {
     List<byte[]> items = new ArrayList<>();
     String sql = "SELECT history_id, drawn_number, success_tier, created_at FROM e2_lucky_history"
-        + " WHERE character_id = ? AND kind = ? ORDER BY history_id DESC LIMIT ?";
+        + " WHERE character_id = ? AND round_id = ? AND kind = ? ORDER BY history_id DESC LIMIT ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
-      ps.setString(2, kind);
-      ps.setInt(3, MAX_HISTORY_ENTRIES);
+      ps.setInt(2, roundId);
+      ps.setString(3, kind);
+      ps.setInt(4, MAX_HISTORY_ENTRIES);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           items.add(new PacketWriter()

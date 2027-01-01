@@ -85,30 +85,6 @@ public final class ContractAndLuckyService {
     return ContractLuckyEngine.loadLeaderboard(db, lantern, limit);
   }
 
-  static boolean handleWave2Lucky(
-      Database db, int characterId, Packet packet, Map<String, Object> overrides) {
-    if (packet == null || !isLuckyOpcode(packet.opcode())) {
-      return false;
-    }
-    if (db == null || characterId <= 0) {
-      overrides.put("Result", 1);
-      return true;
-    }
-    try {
-      ActionResult res =
-          ContractLuckyEngine.handleWave2Packet(
-              db, characterId, packet, System.currentTimeMillis() / 1000L);
-      overrides.put("Result", res.accepted() ? 0 : 1);
-      overrides.putAll(res.fields());
-      return true;
-    } catch (SQLException failure) {
-      throw new IllegalStateException(
-          "ContractAndLuckyService failed for lucky opcode=0x"
-              + Integer.toHexString(packet.opcode()),
-          failure);
-    }
-  }
-
   public static void ensureSchema(Database db) throws SQLException {
     if (Boolean.TRUE.equals(SCHEMA_READY.get(db))) {
       return;
@@ -210,10 +186,19 @@ public final class ContractAndLuckyService {
     }
     String scoreCol = lantern ? "lantern_score" : "score";
     String drawCol = lantern ? "lantern_draws" : "draw_count";
+    Integer activeRoundId = ContractLuckyEngine.findActiveRoundIdInTx(conn);
+    boolean filterRound =
+        activeRoundId != null && TradeModels.columnExists(conn, "e2_lucky_state", "round_id");
     String sql = "SELECT character_id," + scoreCol + "," + drawCol + ",lucky_number FROM e2_lucky_state"
-        + " WHERE " + drawCol + ">0 ORDER BY " + scoreCol + " DESC, updated_at ASC, character_id ASC LIMIT ?";
+        + " WHERE " + drawCol + ">0" + (filterRound ? " AND round_id=?" : "")
+        + " ORDER BY " + scoreCol + " DESC, updated_at ASC, character_id ASC LIMIT ?";
     try (var query = conn.prepareStatement(sql)) {
-      query.setInt(1, limit);
+      if (filterRound) {
+        query.setInt(1, activeRoundId);
+        query.setInt(2, limit);
+      } else {
+        query.setInt(1, limit);
+      }
       return rankedRows(query);
     }
   }

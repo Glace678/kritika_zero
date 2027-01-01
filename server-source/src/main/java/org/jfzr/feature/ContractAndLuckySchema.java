@@ -20,6 +20,7 @@ final class ContractAndLuckySchema {
           + "expires_at INTEGER NOT NULL CHECK(expires_at > 0), updated_at INTEGER NOT NULL,"
           + "PRIMARY KEY(character_id, contract_id))");
       st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_state (character_id INTEGER PRIMARY KEY,"
+          + "round_id INTEGER NOT NULL DEFAULT 0,"
           + "lucky_number INTEGER NOT NULL DEFAULT 7 CHECK(lucky_number BETWEEN 1 AND 99),"
           + "score INTEGER NOT NULL DEFAULT 0 CHECK(score >= 0),"
           + "draw_count INTEGER NOT NULL DEFAULT 0 CHECK(draw_count >= 0),"
@@ -65,6 +66,7 @@ final class ContractAndLuckySchema {
           + "reward_gold INTEGER NOT NULL DEFAULT 0)");
       st.execute("CREATE TABLE IF NOT EXISTS e2_lucky_history ("
           + "history_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + "round_id INTEGER NOT NULL DEFAULT 0,"
           + "kind TEXT NOT NULL, drawn_number INTEGER NOT NULL,"
           + "success_tier INTEGER NOT NULL DEFAULT 0,"
           + "reward_item_id TEXT NOT NULL DEFAULT '', reward_qty INTEGER NOT NULL DEFAULT 0,"
@@ -108,6 +110,8 @@ final class ContractAndLuckySchema {
   }
 
   private static void ensureLuckyColumns(Connection conn) throws SQLException {
+    addColumnIfMissing(conn, "e2_lucky_state", "round_id", "INTEGER NOT NULL DEFAULT 0");
+    addColumnIfMissing(conn, "e2_lucky_history", "round_id", "INTEGER NOT NULL DEFAULT 0");
     addColumnIfMissing(conn, "e2_lucky_state", "affix_lock_mask", "INTEGER NOT NULL DEFAULT 0");
     addColumnIfMissing(conn, "e2_lucky_state", "affix_slots", "TEXT NOT NULL DEFAULT ''");
     addColumnIfMissing(conn, "e2_lucky_state", "reroll_count", "INTEGER NOT NULL DEFAULT 0");
