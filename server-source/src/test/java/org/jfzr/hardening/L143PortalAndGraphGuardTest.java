@@ -287,6 +287,7 @@ public final class L143PortalAndGraphGuardTest {
           <TimeAttackGroup value="GroupA"/>
           <Condition>
             <MissionType value="CLEAR_STAGE"/>
+            <StageIds><item value="STG_01"/></StageIds>
             <LevelRange value="(1,70)"/>
             <SpentFatigue value="0"/>
             <LimitHour value="2"/>
