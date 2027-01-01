@@ -5,13 +5,17 @@
 package org.jfzr.net.aoi;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.protocol.StageLifecycleNativeCodec;
@@ -321,12 +325,231 @@ public final class AoiStaleCleanupRegression {
     }
   }
 
+  private static Object readField(Object target, String name) {
+    try {
+      Field field = target.getClass().getDeclaredField(name);
+      field.setAccessible(true);
+      return field.get(target);
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError("failed to read field " + name, e);
+    }
+  }
+
+  private static void invokeReconcileStalePeer(VillagePositionStream stream, Session peer) {
+    try {
+      Method method = VillagePositionStream.class.getDeclaredMethod("reconcileStalePeer", Session.class);
+      method.setAccessible(true);
+      method.invoke(stream, peer);
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError("failed to invoke reconcileStalePeer", e);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertGhostAbsentFromAllTables(
+      VillagePositionStream stream, Session ghost, String context) {
+    SpatialAoiGrid<Session> mg = (SpatialAoiGrid<Session>) readField(stream, "movementGrid");
+    Map<?, ?> ms = (Map<?, ?>) readField(stream, "motionStates");
+    Map<?, ?> ft = (Map<?, ?>) readField(stream, "fanoutThrottles");
+    Map<?, ?> active = (Map<?, ?>) readField(stream, "active");
+    boolean inMg = mg.contains(ghost);
+    boolean inMs = ms.containsKey(ghost);
+    boolean inFt = ft.containsKey(ghost);
+    boolean inActive = active.containsKey(ghost);
+    require(
+        !inMg && !inMs && !inFt && !inActive,
+        context
+            + ": stale ghost leaked handles ghostInMg="
+            + inMg
+            + " ghostInMs="
+            + inMs
+            + " ghostInFt="
+            + inFt
+            + " ghostInActive="
+            + inActive);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void disconnectedWithoutForgetLeavesZeroStaleHandles() {
+    SessionManager registry = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            registry,
+            (target, packet) -> ((EmbeddedChannel) target.channel()).writeOutbound(packet),
+            clock::get,
+            10.0);
+    try {
+      Session mover = villageSession(registry, 1, 10f, 2f, 10f);
+      Session nearGhost = villageSession(registry, 2, 15f, 2f, 10f);
+      Session farGhost = villageSession(registry, 3, 2000f, 2f, 2000f);
+      Session farObserver = villageSession(registry, 4, 2010f, 2f, 2000f);
+      Session directGhost = villageSession(registry, 5, 18f, 2f, 10f);
+      all.add(mover);
+      all.add(nearGhost);
+      all.add(farGhost);
+      all.add(farObserver);
+      all.add(directGhost);
+
+      introducePair(stream, mover, nearGhost);
+      introducePair(stream, farObserver, farGhost);
+      introducePair(stream, mover, directGhost);
+
+      clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+      require(
+          stream.onMovementUplink(
+                  nearGhost,
+                  VillagePositionStream.encodePositionSync(
+                      nearGhost.playerSerial(), new float[] {16f, 2f, 10f}, 1))
+              > 0,
+          "nearGhost initial uplink must deliver");
+      require(
+          stream.onMovementUplink(
+                  farGhost,
+                  VillagePositionStream.encodePositionSync(
+                      farGhost.playerSerial(), new float[] {2001f, 2f, 2000f}, 1))
+              > 0,
+          "farGhost initial uplink must deliver");
+      require(
+          stream.onMovementUplink(
+                  directGhost,
+                  VillagePositionStream.encodePositionSync(
+                      directGhost.playerSerial(), new float[] {19f, 2f, 10f}, 1))
+              > 0,
+          "directGhost initial uplink must deliver");
+
+      Map<?, ?> ms = (Map<?, ?>) readField(stream, "motionStates");
+      Map<?, ?> ft = (Map<?, ?>) readField(stream, "fanoutThrottles");
+      require(
+          ms.containsKey(nearGhost) && ft.containsKey(nearGhost),
+          "nearGhost should populate motionStates and fanoutThrottles before disconnect");
+      require(
+          ms.containsKey(farGhost) && ft.containsKey(farGhost),
+          "farGhost should populate motionStates and fanoutThrottles before disconnect");
+      require(
+          ms.containsKey(directGhost) && ft.containsKey(directGhost),
+          "directGhost should populate motionStates and fanoutThrottles before disconnect");
+
+      // Path A: reconcileStalePeer directly on disconnected peer without calling forget()
+      registry.remove(directGhost);
+      ((EmbeddedChannel) directGhost.channel()).finishAndReleaseAll();
+      invokeReconcileStalePeer(stream, directGhost);
+      assertGhostAbsentFromAllTables(stream, directGhost, "reconcileStalePeer");
+
+      // Path B: ensureMovementGridSynced cleans both nearby and far disconnected peers
+      registry.remove(nearGhost);
+      ((EmbeddedChannel) nearGhost.channel()).finishAndReleaseAll();
+      registry.remove(farGhost);
+      ((EmbeddedChannel) farGhost.channel()).finishAndReleaseAll();
+
+      clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+      stream.onMovementUplink(
+          mover,
+          VillagePositionStream.encodePositionSync(
+              mover.playerSerial(), new float[] {11f, 2f, 10f}, 2));
+
+      assertGhostAbsentFromAllTables(stream, nearGhost, "ensureMovementGridSynced-near");
+      assertGhostAbsentFromAllTables(stream, farGhost, "ensureMovementGridSynced-far");
+    } finally {
+      closeChannels(all);
+    }
+  }
+
+  private static void concurrentForgetAndMovementUplinkLeavesZeroGhosts() {
+    SessionManager registry = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(registry, (target, packet) -> {}, clock::get, 10.0);
+    try {
+      Session observer = villageSession(registry, 1, 10f, 2f, 10f);
+      all.add(observer);
+      AtomicReference<Throwable> failure = new AtomicReference<>();
+
+      for (int round = 0; round < 120; round++) {
+        int serial = 100 + round;
+        Session mover = villageSession(registry, serial, 12f, 2f, 10f);
+        all.add(mover);
+        introducePair(stream, observer, mover);
+        clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+        Packet warmup =
+            VillagePositionStream.encodePositionSync(serial, new float[] {12.5f, 2f, 10f}, 1);
+        require(stream.onMovementUplink(mover, warmup) == 1, "warmup uplink must deliver");
+
+        Packet posPkt =
+            VillagePositionStream.encodePositionSync(serial, new float[] {13.0f, 2f, 10f}, 2);
+        Packet dirPkt =
+            VillagePositionStream.encodeDirectionSync(
+                serial, new float[] {13.2f, 2f, 10f}, (short) 100, (short) 0, (short) 10, (short) 0);
+        Packet actPkt =
+            VillagePositionStream.encodeActionSync(
+                serial,
+                new VillagePositionStream.ActionSync(
+                    serial, 1, 100, Map.of(), 13.4f, 2f, 10f,
+                    (short) 100, (short) 0, (short) 0, (short) 0,
+                    Float.floatToRawIntBits(1.0f), 1, 0, Float.floatToRawIntBits(0.0f), false));
+
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        Thread uplinkThread =
+            new Thread(
+                () -> {
+                  try {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(60));
+                    stream.onMovementUplink(mover, posPkt);
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(60));
+                    stream.onMovementUplink(mover, dirPkt);
+                    clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(60));
+                    stream.onMovementUplink(mover, actPkt);
+                  } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                  }
+                },
+                "uplink-race-" + round);
+
+        Thread forgetThread =
+            new Thread(
+                () -> {
+                  try {
+                    barrier.await(5, TimeUnit.SECONDS);
+                    registry.remove(mover);
+                    ((EmbeddedChannel) mover.channel()).finishAndReleaseAll();
+                    stream.forget(mover);
+                  } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                  }
+                },
+                "forget-race-" + round);
+
+        uplinkThread.start();
+        forgetThread.start();
+        try {
+          uplinkThread.join(5000);
+          forgetThread.join(5000);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError("interrupted during concurrent forget test", e);
+        }
+        require(!uplinkThread.isAlive() && !forgetThread.isAlive(), "race threads did not finish");
+        if (failure.get() != null) {
+          throw new AssertionError("concurrent forget/uplink threw exception", failure.get());
+        }
+        assertGhostAbsentFromAllTables(stream, mover, "concurrent-round-" + round);
+      }
+    } finally {
+      closeChannels(all);
+    }
+  }
+
   public static void main(String[] args) {
     reclaimAfter512StaleLeave();
     multiRoundStaleChurn();
     active512CapacityProtection();
     spatialScenesReadAndPeriodicSweep();
     spatialScenesCrossTownEviction();
-    System.out.println("PASS: AoiStaleCleanupRegression (512 reclaim + 3x256 churn + 512 active guard + Scenes sweep + cross-town eviction)");
+    disconnectedWithoutForgetLeavesZeroStaleHandles();
+    concurrentForgetAndMovementUplinkLeavesZeroGhosts();
+    System.out.println("PASS: AoiStaleCleanupRegression (512 reclaim + 3x256 churn + 512 active guard + Scenes sweep + cross-town eviction + stale handle zero-leak + concurrent forget race)");
   }
 }
