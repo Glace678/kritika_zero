@@ -3606,6 +3606,124 @@ public final class PhaseDEconomyRegression {
         "3-arg isTradable rejects NONE when instanceBound=true");
     testTradeInstanceBoundColumnGuard();
     testTradeRejectModifiedBoeSwitchWithoutColumn();
+    testFallbackPutItemInstanceBoundAndModifiedBoeGuard();
+  }
+
+  private static void testFallbackPutItemInstanceBoundAndModifiedBoeGuard() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-fallback-put-bound-");
+    try (Database db = new Database(dir.resolve("fallback-bound.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "ALTER TABLE character_inventory ADD COLUMN is_bound INTEGER NOT NULL DEFAULT 0");
+        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+            + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,is_bound) VALUES "
+            + "(1,501,10,9301,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,1),"
+            + "(1,502,11,9302,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,1),"
+            + "(1,503,12,9303,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0,0)");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        String tid = P12SocialService.currentTrade(1).tradeId();
+        Map<String, Object> boeOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 10, 1)), boeOut);
+        check(Integer.valueOf(1).equals(boeOut.get("Result")),
+            "fallback OP_TRADE_PUT_ITEM rejects is_bound=1 BOE (uid=9301)");
+        var stateAfterBoe = P12SocialService.currentTrade(1);
+        check(stateAfterBoe != null && stateAfterBoe.itemsA().isEmpty()
+            && "OPEN".equals(stateAfterBoe.status()),
+            "is_bound=1 BOE rejected without mutating itemsA or entering ESCROW");
+        check(scalar(db, "SELECT count(*) FROM p12_trade_escrow WHERE trade_id='" + tid
+            + "' AND state='OPEN' AND items_a=''") == 1L,
+            "is_bound=1 BOE rejection does not persist ESCROW");
+        Map<String, Object> noneOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 11, 1)), noneOut);
+        check(Integer.valueOf(1).equals(noneOut.get("Result")),
+            "fallback OP_TRADE_PUT_ITEM rejects is_bound=1 NONE (uid=9302)");
+        var stateAfterNone = P12SocialService.currentTrade(1);
+        check(stateAfterNone != null && stateAfterNone.itemsA().isEmpty()
+            && "OPEN".equals(stateAfterNone.status()),
+            "is_bound=1 NONE rejected without mutating itemsA or entering ESCROW");
+        Map<String, Object> legalOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 12, 1)), legalOut);
+        check(!Integer.valueOf(1).equals(legalOut.get("Result")),
+            "fallback OP_TRADE_PUT_ITEM allows is_bound=0 BOE (uid=9303)");
+        var stateAfterLegal = P12SocialService.currentTrade(1);
+        check(stateAfterLegal != null && stateAfterLegal.itemsA().contains(9303L)
+            && "ESCROW".equals(stateAfterLegal.status()),
+            "is_bound=0 BOE enters ESCROW");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+    try (Database db = new Database(dir.resolve("fallback-mod-boe.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MarketCategory,ItemLevel,Grade,MaxStackCount) "
+            + "VALUES (17,'Boe_Blade_01','BIND_ON_EQUIP','EQUIPMENT_TAB','010101',60,'RARE',1)");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) VALUES "
+            + "(1,601,10,9401,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,5),"
+            + "(1,602,11,9402,0,'Boe_Blade_01',17,'RARE',100.0,1,0,0,0)");
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        var dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        System.setProperty(TradeModels.REJECT_MODIFIED_BOE_PROP, "true");
+        try {
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+          dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+          Map<String, Object> enhOut = new HashMap<>();
+          P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+              new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 10, 1)), enhOut);
+          check(Integer.valueOf(1).equals(enhOut.get("Result")),
+              "fallback OP_TRADE_PUT_ITEM rejects enhanced BOE when rejectModifiedBoe=true");
+          var stateAfterEnh = P12SocialService.currentTrade(1);
+          check(stateAfterEnh != null && stateAfterEnh.itemsA().isEmpty()
+              && "OPEN".equals(stateAfterEnh.status()),
+              "enhanced BOE rejected without mutating itemsA or entering ESCROW");
+          Map<String, Object> plainOut = new HashMap<>();
+          P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+              new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 11, 1)), plainOut);
+          check(!Integer.valueOf(1).equals(plainOut.get("Result")),
+              "fallback OP_TRADE_PUT_ITEM allows unenhanced BOE without is_bound column");
+          var stateAfterPlain = P12SocialService.currentTrade(1);
+          check(stateAfterPlain != null && stateAfterPlain.itemsA().contains(9402L)
+              && "ESCROW".equals(stateAfterPlain.status()),
+              "unenhanced BOE enters ESCROW without is_bound column");
+          dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+        } finally {
+          System.clearProperty(TradeModels.REJECT_MODIFIED_BOE_PROP);
+        }
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
+        dispatchFallback(db, bob, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+        Map<String, Object> clearOut = new HashMap<>();
+        P12SocialService.handleWave3(dao, 1, alice, "TradeSystem",
+            new Packet(P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, 10, 1)), clearOut);
+        check(!Integer.valueOf(1).equals(clearOut.get("Result"))
+            && P12SocialService.currentTrade(1).itemsA().contains(9401L),
+            "clearing rejectModifiedBoe allows enhanced BOE in fallback OP_TRADE_PUT_ITEM");
+        dispatchFallback(db, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+    Method append3 = Class.forName("org.jfzr.feature.TradeOfferEdits")
+        .getDeclaredMethod("appendEscrowItem", P12SocialService.TradeEscrowState.class, boolean.class, long.class);
+    append3.setAccessible(true);
+    var inMemoryOpen = new P12SocialService.TradeEscrowState(
+        "tr-mem-only-stub", 1, 2, "Bob", 0L, 0L, 0L, 0L, Set.of(), Set.of(), "OPEN");
+    var inMemoryAfter = (P12SocialService.TradeEscrowState) append3.invoke(null, inMemoryOpen, false, 9999L);
+    check("ESCROW".equals(inMemoryAfter.status()) && inMemoryAfter.itemsA().contains(9999L),
+        "pure in-memory appendEscrowItem safely skips DB check");
   }
 
   private static void testTradeInstanceBoundColumnGuard() throws Exception {

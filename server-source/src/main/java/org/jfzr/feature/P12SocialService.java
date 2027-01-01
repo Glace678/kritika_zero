@@ -444,11 +444,16 @@ public final class P12SocialService {
         overrides.put("Result", 1);
         return existing;
       }
+      TradeEscrowState updated =
+          TradeOfferEdits.appendEscrowItem(stateDao, existing, isPartner, itemUid);
+      if (updated == existing) {
+        overrides.put("Result", 1);
+        return existing;
+      }
       if (strict) {
         int quantity = P12WireDecoders.readIntAt(body, 12);
         QUANTITIES.computeIfAbsent(id, unused -> new ConcurrentHashMap<>()).put(itemUid, quantity);
       }
-      TradeEscrowState updated = TradeOfferEdits.appendEscrowItem(existing, isPartner, itemUid);
       snapshot[0] = updated;
       return updated;
     });
