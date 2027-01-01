@@ -23,8 +23,19 @@ public final class PromotionTrialSyncRegression {
   private static final String TRIAL_STAGE = "FixtureTrialStage";
   private static final String MENTOR_NPC = "FixtureMentor";
   private static final String TRAINER_NPC = "FixtureTrainer";
+  private static final String TRIAL_QUEST = "FixturePromotionTrial";
+  private static final int CHARACTER_ID = 7001;
   private static final int PLAYER_SERIAL = 9001;
   private static final int MASTER_SERIAL = 1001;
+  private static final String TRIAL_RULE_XML =
+      "<item><AcceptNpc value=\""
+          + TRAINER_NPC
+          + "\"/><CompleteNpc value=\""
+          + TRAINER_NPC
+          + "\"/><AcceptCondition><Classes><item value=\"FixtureBase\"/></Classes></AcceptCondition>"
+          + "<StageIds><item value=\""
+          + TRIAL_STAGE
+          + "\"/></StageIds><CompleteReward><ChangeClass value=\"FixtureAdvanced\"/></CompleteReward></item>";
 
   public static void main(String[] args) throws Exception {
     Path workDir = Files.createTempDirectory("promotion-trial-sync-test-");
@@ -76,6 +87,43 @@ public final class PromotionTrialSyncRegression {
               + "','"
               + TRAINER_NPC
               + "','fixture')");
+      seedTrialEligibilityFixtures(connection, sql);
+    }
+  }
+
+  private static void seedTrialEligibilityFixtures(
+      java.sql.Connection connection, java.sql.Statement sql) throws Exception {
+    sql.execute(
+        "CREATE TABLE IF NOT EXISTS ClassInfo("
+            + "row_id INT,Id TEXT,ClassType TEXT,ActionListId TEXT,IsCreateableClass TEXT,DefaultSkills TEXT)");
+    sql.execute(
+        "CREATE TABLE IF NOT EXISTS character_class_change("
+            + "character_id INT,quest_id TEXT,old_class TEXT,new_class TEXT)");
+    sql.execute(
+        "CREATE TABLE IF NOT EXISTS promotion_local_npc("
+            + "quest_id TEXT,stage_id TEXT,npc_id TEXT,source TEXT)");
+    sql.execute(
+        "CREATE TABLE IF NOT EXISTS quest_rule_definition("
+            + "quest_id TEXT PRIMARY KEY,category TEXT,level INT,definition_xml TEXT)");
+    sql.execute("INSERT OR REPLACE INTO account(id,login,password_hash) VALUES(1,'trial_fixture','')");
+    sql.execute(
+        "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+            + " VALUES(" + CHARACTER_ID + ",1,0,'TrialHero',1,15,0)");
+    sql.execute(
+        "INSERT OR REPLACE INTO ClassInfo VALUES(1,'FixtureBase','1','FixtureBase','true','')");
+    sql.execute(
+        "INSERT OR REPLACE INTO promotion_local_npc VALUES('"
+            + TRIAL_QUEST + "','" + TRIAL_STAGE + "','" + TRAINER_NPC + "','fixture')");
+    sql.execute(
+        "INSERT OR REPLACE INTO character_quest(character_id,quest_id,state) VALUES("
+            + CHARACTER_ID + ",'" + TRIAL_QUEST + "','ACCEPTED')");
+    try (var ps = connection.prepareStatement(
+        "INSERT OR REPLACE INTO quest_rule_definition VALUES(?,?,?,?)")) {
+      ps.setString(1, TRIAL_QUEST);
+      ps.setString(2, "CLASS");
+      ps.setInt(3, 15);
+      ps.setString(4, TRIAL_RULE_XML);
+      ps.executeUpdate();
     }
   }
 
@@ -196,6 +244,7 @@ public final class PromotionTrialSyncRegression {
 
   private static Session trialSession(EmbeddedChannel channel, boolean markMentor) {
     Session session = new Session("promotion-trial-fixture", channel, Stage.GAME);
+    session.characterId(CHARACTER_ID);
     session.playerSerial(PLAYER_SERIAL);
     session.villageEntry(false);
     session.currentStage(TRIAL_STAGE);
