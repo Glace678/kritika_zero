@@ -23,21 +23,26 @@ public final class PackageUseService {
 
   private PackageUseService() {}
 
+  static byte[] buildUsedWithDelta(FeatureDb.InvRow before, int remaining) {
+    byte[] used = ConsumableUseCodec.used(before, remaining);
+    int consumed = Math.max(0, before.count() - remaining);
+    int delta = -consumed;
+    for (int index = 0; index < 4; index++) {
+      used[used.length - 12 + index] = (byte) (delta >>> 8 * index);
+    }
+    return used;
+  }
+
   private static void publishOpenedPackage(
       GameContext gameContext, Session clientSession, ConsumableUseDao.Outcome outcome) {
-    byte[] used = ConsumableUseCodec.used(outcome.before(), outcome.remaining());
-    int currentCount = outcome.before().count() - outcome.remaining();
-
-    for (int index = 0; index < 4; index++) {
-      used[used.length - 12 + index] = (byte) (-currentCount >>> 8 * index);
-    }
-
-    gameContext.sendPacket(clientSession, new Packet(60812, used));
+    gameContext.sendPacket(
+        clientSession,
+        new Packet(60812, buildUsedWithDelta(outcome.before(), outcome.remaining())));
 
     for (RewardInventory.Removed removed : outcome.consumedItems()) {
       int remaining = removed.after() == null ? 0 : removed.after().count();
       gameContext.sendPacket(
-          clientSession, new Packet(60812, ConsumableUseCodec.used(removed.before(), remaining)));
+          clientSession, new Packet(60812, buildUsedWithDelta(removed.before(), remaining)));
     }
 
     if (outcome.walletGoldAfter() != null) {

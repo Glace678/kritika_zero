@@ -197,7 +197,9 @@ final class ProgressionGiftBoxesRegression {
     PhaseDProgressionRegression.check(inv.size() == 3,
         "PackageUseService sends box + key slot + reward 60812 (got=" + inv.size() + ")");
     assertSlotSync(inv.get(0), 1L, 3L, 0L);
+    assertSlotDelta(inv.get(0), -1);
     assertSlotSync(inv.get(1), 1L, 2L, 1L);
+    assertSlotDelta(inv.get(1), -2);
     PhaseDProgressionRegression.check(gold.size() == 1, "PackageUseService sends one 9317 gold packet");
     PhaseDProgressionRegression.check("4600".equals(NativeScalarCodec.decode(gold.getFirst()).get("Value")),
         "PackageUseService gold packet carries 4600");
@@ -417,5 +419,17 @@ final class ProgressionGiftBoxesRegression {
       PhaseDProgressionRegression.check(((Number) itemInfo.get("StackCount")).longValue() == expectedStack,
           "60812 remaining StackCount mismatch");
     }
+  }
+
+  private static void assertSlotDelta(Packet packet, int expectedDelta) {
+    byte[] body = packet.body();
+    PhaseDProgressionRegression.check(body.length >= 12, "60812 payload length >= 12");
+    int offset = body.length - 12;
+    int rawDelta = (body[offset] & 0xFF)
+        | ((body[offset + 1] & 0xFF) << 8)
+        | ((body[offset + 2] & 0xFF) << 16)
+        | ((body[offset + 3] & 0xFF) << 24);
+    PhaseDProgressionRegression.check(rawDelta == expectedDelta,
+        "60812 raw delta mismatch: expected=" + expectedDelta + " got=" + rawDelta);
   }
 }
