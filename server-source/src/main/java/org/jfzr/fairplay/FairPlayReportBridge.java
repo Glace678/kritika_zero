@@ -11,6 +11,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Clock;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -34,6 +35,7 @@ import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.fairplay.telemetry.SequentialMonitor;
 import org.jfzr.fairplay.telemetry.SplitCalibration;
+import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
@@ -565,7 +567,9 @@ public final class FairPlayReportBridge {
         Vec vec = new Vec(pos[0], pos[1], pos[2]);
         Vec prevAccepted = validator.lastAccepted();
         double ground = Double.isNaN(state.lastGroundedY) ? vec.y() : state.lastGroundedY;
-        MovementConsistencyValidator.Authority authority = resolveAuthority(state, nowMs);
+        MovementConsistencyValidator.Authority authority =
+            resolveMoveSpeedAuthority(
+                db, session, resolveAuthority(state, nowMs), Map.of(), Clock.systemUTC());
         MovementConsistencyValidator.Transition transition = resolveTransition(state, nowMs);
         signal = validator.observe(nowMs, clientMs, vec, ground, authority, transition);
         if (signal.allowedEvent()
@@ -1691,6 +1695,35 @@ public final class FairPlayReportBridge {
       return DEFAULT_AUTHORITY;
     }
     return state.mobilityAuthority == null ? DEFAULT_AUTHORITY : state.mobilityAuthority;
+  }
+
+  public static MovementConsistencyValidator.Authority resolveMoveSpeedAuthority(
+      Database db,
+      Session session,
+      MovementConsistencyValidator.Authority baseAuthority,
+      Map<String, Float> staticSpeedMultipliers,
+      Clock clock) {
+    MovementConsistencyValidator.Authority effective =
+        baseAuthority == null ? DEFAULT_AUTHORITY : baseAuthority;
+    if (db == null || session == null) {
+      return effective;
+    }
+    float multiplier =
+        VehicleValidationService.queryMoveSpeedMultiplier(
+            db, session, staticSpeedMultipliers, clock);
+    if (!Float.isFinite(multiplier)
+        || multiplier <= 0.0f
+        || multiplier == VehicleValidationService.DEFAULT_MOVE_SPEED_MULTIPLIER) {
+      return effective;
+    }
+    return new MovementConsistencyValidator.Authority(
+        effective.base() * multiplier,
+        effective.buff(),
+        effective.sprint(),
+        effective.skill(),
+        effective.jump(),
+        effective.floatMs(),
+        effective.gravity());
   }
 
   private static MovementConsistencyValidator.Transition resolveTransition(

@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.handler.StageLifecycleRouter;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
 
@@ -98,6 +99,21 @@ public final class Phase8GameplayRouter {
     }
 
     if (!WearSync.selected(ctx, clientSession)) {
+      return true;
+    }
+    if (StageLifecycleRouter.isEntryInProgress(clientSession)) {
+      LOG.warn(
+          "[Phase8] blocked during stage entry opcode=0x{} char={}",
+          Integer.toHexString(op).toUpperCase(),
+          clientSession.characterId());
+      if (op == OP_RIDE_VEHICLE) {
+        ctx.sendPacket(
+            clientSession,
+            VehicleValidationService.buildRidePacket(
+                VehicleValidationService.RESULT_SCENE_FORBIDDEN,
+                clientSession.playerSerial(),
+                0));
+      }
       return true;
     }
     if (!isSceneAllowed(op, clientSession)) {
