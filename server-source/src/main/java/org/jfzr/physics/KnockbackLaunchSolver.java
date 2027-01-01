@@ -65,14 +65,13 @@ public final class KnockbackLaunchSolver {
       if (!Double.isFinite(factor) || !Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
         throw new IllegalArgumentException("mass");
       }
-      return new Exchange(new Vec(dx, dy, dz), momentum.scale(1.0 - share));
+      Vec candidate = new Vec(dx, dy, dz);
+      if (candidate.length() <= MAX_LAUNCH_SPEED) {
+        return new Exchange(candidate, momentum.scale(1.0 - share));
+      }
     }
 
-    Vec deltaVelocity =
-        new Vec(
-            (momentum.x() / momentumLen) * MAX_LAUNCH_SPEED,
-            (momentum.y() / momentumLen) * MAX_LAUNCH_SPEED,
-            (momentum.z() / momentumLen) * MAX_LAUNCH_SPEED);
+    Vec deltaVelocity = momentum.normalizeOrZero().scale(MAX_LAUNCH_SPEED);
     Vec absorbed = momentum.minus(deltaVelocity.scale(mass));
     return new Exchange(deltaVelocity, absorbed);
   }
@@ -186,10 +185,6 @@ public final class KnockbackLaunchSolver {
   }
 
   private static Vec clampSpeed(Vec velocity, double maxSpeed) {
-    double speed = velocity.length();
-    if (speed <= maxSpeed || speed == 0.0) {
-      return velocity;
-    }
-    return velocity.scale(maxSpeed / speed);
+    return velocity.clampMagnitude(maxSpeed);
   }
 }

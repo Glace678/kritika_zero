@@ -166,9 +166,43 @@ public final class L037KnockbackJuggleTest {
     check(rejectedNegativeJuggle, "负数 juggleCount 必须被拒绝");
   }
 
+  private static void testExtremeCubeOverflowAndSmallMassClamping() {
+    double expectedAxis = KnockbackLaunchSolver.MAX_LAUNCH_SPEED / Math.sqrt(3.0);
+    Vec cube15 = new Vec(1.5e308, 1.5e308, 1.5e308);
+    Vec cubeMax = new Vec(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE);
+
+    for (Vec cube : new Vec[] {cube15, cubeMax}) {
+      for (double mass : new double[] {1.0, 2e306}) {
+        Exchange ex = KnockbackLaunchSolver.impact(cube, mass, false, true);
+        close(ex.deltaVelocity().length(), KnockbackLaunchSolver.MAX_LAUNCH_SPEED, 1e-9, "极值立方动量速度严格上限");
+        close(ex.deltaVelocity().x(), expectedAxis, 1e-9, "极值立方动量等轴 x 分量");
+        close(ex.deltaVelocity().y(), expectedAxis, 1e-9, "极值立方动量等轴 y 分量");
+        close(ex.deltaVelocity().z(), expectedAxis, 1e-9, "极值立方动量等轴 z 分量");
+        check(Double.isFinite(ex.absorbed().length()), "极值立方动量吸收量必须有限");
+      }
+    }
+
+    Exchange smallMass = KnockbackLaunchSolver.impact(new Vec(50.0, 0.0, 0.0), 0.25, false, true);
+    close(smallMass.deltaVelocity().x(), 100.0, 1e-9, "小质量超限速度精确钳制为 100");
+    close(smallMass.deltaVelocity().length(), 100.0, 1e-9, "小质量超限模长为 100");
+    close(smallMass.absorbed().x(), 25.0, 1e-9, "小质量超限动量守恒吸收量");
+
+    Motion extremeStart = new Motion(new Vec(0.0, 1.0, 0.0), cube15, 0.0, false);
+    Motion downHit = KnockbackLaunchSolver.applyAirHit(extremeStart, new Vec(0.0, -10.0, 0.0), 1.0, false, true);
+    check(
+        downHit.velocity().length() <= KnockbackLaunchSolver.MAX_LAUNCH_SPEED + 1e-9,
+        "applyAirHit 极端初速下压分支必须 <= 100.0 m/s，实际=" + downHit.velocity().length());
+
+    Motion upHit = KnockbackLaunchSolver.applyAirHit(extremeStart, new Vec(0.0, 10.0, 0.0), 1.0, false, true);
+    check(
+        upHit.velocity().length() <= KnockbackLaunchSolver.MAX_LAUNCH_SPEED + 1e-9,
+        "applyAirHit 极端初速挑空分支必须 <= 100.0 m/s，实际=" + upHit.velocity().length());
+  }
+
   public static void main(String[] args) {
     testKb04HundredMicroKnockbacksLand();
     testKb05ExtremeMomentumSpeedCap();
+    testExtremeCubeOverflowAndSmallMassClamping();
     testHeightCapTriggersRecoveryProtection();
     testFirstLaunchAndThreeHitComboFeel();
     testFallGravityScalingAndBounds();

@@ -250,11 +250,38 @@ public final class L037PhysicsWorldSanitizationTest {
         "clear() resets all actor timestamps");
   }
 
+  private static void extremeCubeImpulseClamping() {
+    double expectedAxis = ServerPhysicsWorld.MAX_IMPULSE_SPEED / Math.sqrt(3.0);
+
+    Vec cube15 = ServerPhysicsWorld.clampImpulse(new Vec(1.5e308, 1.5e308, 1.5e308));
+    check(
+        Math.abs(cube15.length() - ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9,
+        "1.5e308 cube impulse strictly clamped to 64 m/s");
+    check(
+        Math.abs(cube15.x() - expectedAxis) < 1e-9
+            && Math.abs(cube15.y() - expectedAxis) < 1e-9
+            && Math.abs(cube15.z() - expectedAxis) < 1e-9,
+        "1.5e308 cube impulse preserves equal-axis direction 64/sqrt(3)");
+
+    Vec cubeMax =
+        ServerPhysicsWorld.clampImpulse(
+            new Vec(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE));
+    check(
+        Math.abs(cubeMax.length() - ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9,
+        "MAX_VALUE cube impulse strictly clamped to 64 m/s");
+    check(
+        Math.abs(cubeMax.x() - expectedAxis) < 1e-9
+            && Math.abs(cubeMax.y() - expectedAxis) < 1e-9
+            && Math.abs(cubeMax.z() - expectedAxis) < 1e-9,
+        "MAX_VALUE cube impulse preserves equal-axis direction 64/sqrt(3)");
+  }
+
   public static void main(String[] args) {
     nullVectorGuards();
     sanitizeNonFiniteVectors();
     monotonicTimestampGuard();
     areaContactImpulseClamping();
+    extremeCubeImpulseClamping();
     boundedWorldInterceptsExtremeCoordinates();
     removeAndClearStateIsolation();
     System.out.println("L037PhysicsWorldSanitizationTest PASS assertions=" + assertions);
