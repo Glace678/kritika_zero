@@ -278,8 +278,8 @@ public final class StageRankingHardeningRegression {
     StageRankingStore.StageRankPage found = StageRankingStore.searchPlayer(
         dao, StageRankingStore.BOARD_ARENA, 999_999, mixedCase, 25);
     int expectedPage = (255 / 25) + 1;
-    check(found.pageIndex() == expectedPage && found.entries().size() <= 25,
-        "searchPlayer returns exact page for mixed-case name");
+    check(found.pageIndex() == expectedPage && found.entries().isEmpty(),
+        "searchPlayer returns exact pageIndex without redundant full-page query");
     check(found.targetEntry() != null && found.targetEntry().rank() == target.rank()
         && found.targetEntry().characterId() == target.characterId() && !found.targetIsSelf(),
         "searchPlayer returns exact competition rank");
@@ -291,11 +291,9 @@ public final class StageRankingHardeningRegression {
         db, caller, P12CombatStageService.OP_SEARCH_ARENA_RANK, RoleListBuilder.wstr(mixedCase));
     check(asInt(wireHit, "Result") == 0 && asLong(wireHit, "RankNumber") == target.rank()
         && target.playerName().equals(wireHit.get("PlayerId"))
-        && !wireHit.containsKey("Top100RankList"),
+        && !wireHit.containsKey("Top100RankList")
+        && !wireHit.containsKey("UpdateDateTime"),
         "0x17F1 S2C 2884 wire search case-insensitive hit");
-    long arenaTicks = asLong(wireHit, "UpdateDateTime");
-    check(isDotNetTicksRange(arenaTicks),
-        "0x17F1 UpdateDateTime uses .NET 100ns ticks magnitude: " + arenaTicks);
 
     StageRankingStore.StageRankPage miss = StageRankingStore.searchPlayer(
         dao, StageRankingStore.BOARD_ARENA, 10_001, "NoSuchHero_XYZ", 20);
@@ -306,11 +304,23 @@ public final class StageRankingHardeningRegression {
         db, caller, P12CombatStageService.OP_SEARCH_ARENA_RANK,
         RoleListBuilder.wstr("NoSuchHero_XYZ"));
     check(asInt(wireMiss, "Result") == 1 && asLong(wireMiss, "RankNumber") == 0L
-        && asLong(wireMiss, "UpdateDateTime") == 0L
-        && !wireMiss.containsKey("Top100RankList"),
-        "0x17F1 S2C 2884 missing player returns Result=1 RankNumber=0 UpdateDateTime=0");
+        && !wireMiss.containsKey("Top100RankList")
+        && !wireMiss.containsKey("UpdateDateTime"),
+        "0x17F1 S2C 2884 missing player returns Result=1 RankNumber=0");
 
-    // Monster wave search via 0xE252
+    Map<String, Object> arenaList = dispatchAndDecode(
+        db, caller, P12CombatStageService.OP_REQUEST_ARENA_RANK,
+        new PacketWriter().u32(1).u32(10).toByteArray());
+    long arenaTicks = asLong(arenaList, "UpdateDateTime");
+    check(isDotNetTicksRange(arenaTicks),
+        "0xF27F UpdateDateTime uses .NET 100ns ticks magnitude: " + arenaTicks);
+    Session unrankedCaller = makeSession(999_999, "UnrankedHero");
+    Map<String, Object> unrankedArenaList = dispatchAndDecode(
+        db, unrankedCaller, P12CombatStageService.OP_REQUEST_ARENA_RANK, new byte[0]);
+    check(asLong(unrankedArenaList, "UpdateDateTime") == 0L,
+        "0xF27F unranked player UpdateDateTime is 0");
+
+    // Monster wave search via 0xE252 and list via 0xC215
     check(P12BinaryWireCodec.route(P12CombatStageService.OP_SEARCH_MONSTER_WAVE_RANK).s2cOpcode() == 12051,
         "0xE252 maps to native S2C 12051");
     check(StageRankingStore.recordMonsterWaveClear(
@@ -320,11 +330,15 @@ public final class StageRankingHardeningRegression {
         RoleListBuilder.wstr("wavemaster"));
     check(asInt(waveHit, "Result") == 0 && asLong(waveHit, "RankNumber") == 1L
         && "WaveMaster".equals(waveHit.get("PlayerId"))
-        && !waveHit.containsKey("Top100RankList"),
+        && !waveHit.containsKey("Top100RankList")
+        && !waveHit.containsKey("UpdateDateTime"),
         "0xE252 S2C 12051 wire search case-insensitive hit");
-    long waveTicks = asLong(waveHit, "UpdateDateTime");
+    Session waveCaller = makeSession(20_001, "WaveMaster");
+    Map<String, Object> waveList = dispatchAndDecode(
+        db, waveCaller, P12CombatStageService.OP_MONSTER_WAVE_RANK, new byte[0]);
+    long waveTicks = asLong(waveList, "UpdateDateTime");
     check(isDotNetTicksRange(waveTicks),
-        "0xE252 UpdateDateTime uses .NET 100ns ticks magnitude: " + waveTicks);
+        "0xC215 UpdateDateTime uses .NET 100ns ticks magnitude: " + waveTicks);
   }
 
   private static void verifyRecordClearBoundsAndClearTimeSemantics(P12WaveStateDao dao) {
