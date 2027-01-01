@@ -6,6 +6,7 @@
 
 package org.jfzr.protocol;
 
+import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
@@ -19,6 +20,7 @@ import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -86,6 +88,7 @@ public final class LoginBusinessFrames {
     this.accounts = gameContext.accounts();
     this.returneeExpiryZone = LobbyAccountViews.returneeExpiryZone(db, config);
     this.onlinePlayers = () -> gameContext.sessions().byStage(Stage.GAME).size();
+    FairPlayBanStore.addAccountBanListener(createAccountBanListener(this));
   }
 
   public LoginBusinessFrames(
@@ -99,6 +102,74 @@ public final class LoginBusinessFrames {
     this.accounts = Objects.requireNonNull(accountDao);
     this.onlinePlayers = Objects.requireNonNull(intSupplier);
     this.returneeExpiryZone = LobbyAccountViews.returneeExpiryZone(db, config);
+    FairPlayBanStore.addAccountBanListener(createAccountBanListener(this));
+  }
+
+  private static Consumer<String> createAccountBanListener(LoginBusinessFrames frames) {
+    WeakReference<LoginBusinessFrames> ref = new WeakReference<>(frames);
+    return new Consumer<>() {
+      @Override
+      public void accept(String target) {
+        LoginBusinessFrames owner = ref.get();
+        if (owner == null) {
+          FairPlayBanStore.removeAccountBanListener(this);
+          return;
+        }
+        owner.onAccountBanned(target);
+      }
+    };
+  }
+
+  private void onAccountBanned(String target) {
+    if (target == null || target.isBlank()) {
+      return;
+    }
+    this.tickets.revokeAccount(target);
+    try {
+      AccountDao.Account byLogin = this.accounts.findByLogin(target);
+      if (byLogin != null && byLogin.login() != null && !byLogin.login().isBlank()) {
+        this.tickets.revokeAccount(byLogin.login());
+      }
+      long numericAccountId = parsePositiveLong(target);
+      if (numericAccountId > 0L) {
+        String loginById = resolveLoginById(numericAccountId);
+        if (loginById != null && !loginById.isBlank()) {
+          this.tickets.revokeAccount(loginById);
+        }
+      }
+    } catch (RuntimeException | SQLException failure) {
+      log.debug("[Gateway] Account ban listener lookup skipped target={}: {}", target, failure.getMessage());
+    }
+  }
+
+  private String resolveLoginById(long accountId) throws SQLException {
+    try (Connection connection = this.db.open();
+        PreparedStatement select =
+            connection.prepareStatement("SELECT login FROM account WHERE id = ?")) {
+      select.setLong(1, accountId);
+      try (ResultSet rows = select.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
+  }
+
+  private static long parsePositiveLong(String text) {
+    String trimmed = text.trim();
+    if (trimmed.isEmpty() || trimmed.length() > 19) {
+      return -1L;
+    }
+    for (int i = 0; i < trimmed.length(); i++) {
+      char c = trimmed.charAt(i);
+      if (c < '0' || c > '9') {
+        return -1L;
+      }
+    }
+    try {
+      long parsed = Long.parseLong(trimmed);
+      return parsed > 0L ? parsed : -1L;
+    } catch (NumberFormatException ignored) {
+      return -1L;
+    }
   }
 
   public Packet byIndex(Session clientSession, int byIndexIndex) {
@@ -423,6 +494,14 @@ public final class LoginBusinessFrames {
     return "";
   }
 
+  private boolean hasActiveFairPlayBan(AccountDao.Account row, String remoteIp) {
+    if (FairPlayBanStore.activeBan(this.db, row.login(), 0L, remoteIp) != null) {
+      return true;
+    }
+    return row.id() > 0L
+        && FairPlayBanStore.activeBan(this.db, Long.toString(row.id()), 0L, "") != null;
+  }
+
   public AccountDao.Account resolveActiveAccount(Session session) {
     if (session == null || session.isRevoked()) {
       return null;
@@ -436,7 +515,7 @@ public final class LoginBusinessFrames {
       return null;
     }
     String remoteIp = extractRemoteIp(session);
-    if (org.jfzr.fairplay.FairPlayBanStore.activeBan(this.db, row.login(), 0L, remoteIp) != null) {
+    if (hasActiveFairPlayBan(row, remoteIp)) {
       return null;
     }
     return row;
@@ -558,7 +637,7 @@ public final class LoginBusinessFrames {
         return false;
       }
       String remoteIp = extractRemoteIp(session);
-      if (org.jfzr.fairplay.FairPlayBanStore.activeBan(this.db, row.login(), 0L, remoteIp) != null) {
+      if (hasActiveFairPlayBan(row, remoteIp)) {
         session.revoke();
         this.tickets.revokeAccount(row.login());
         return false;

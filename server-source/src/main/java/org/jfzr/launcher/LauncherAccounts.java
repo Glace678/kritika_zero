@@ -34,7 +34,7 @@ public final class LauncherAccounts {
     }
   }
 
-  private record AccountRow(String passwordHash, boolean banned) {}
+  private record AccountRow(long id, String passwordHash, boolean banned) {}
 
   private final Database db;
 
@@ -83,7 +83,6 @@ public final class LauncherAccounts {
         || inputAuthenticateKey.length() > 128) {
       return invalidCredentials();
     }
-    boolean fairPlayBanned = FairPlayBanStore.activeBan(this.db, authenticateKey, 0L, "") != null;
     AccountRow row = findAccount(authenticateKey);
     if (row == null) {
       verifyDummyPbkdf2(inputAuthenticateKey);
@@ -93,23 +92,32 @@ public final class LauncherAccounts {
     if (!passwordOk) {
       return invalidCredentials();
     }
-    if (row.banned() || fairPlayBanned) {
+    if (row.banned() || isFairPlayBanned(authenticateKey, row.id())) {
       return new AuthOutcome(AuthStatus.ACCOUNT_BANNED, ACCOUNT_BANNED_MESSAGE);
     }
     return new AuthOutcome(AuthStatus.OK, "");
+  }
+
+  private boolean isFairPlayBanned(String login, long accountId) {
+    String canonical = login.trim().toLowerCase(Locale.ROOT);
+    if (FairPlayBanStore.activeBan(this.db, canonical, 0L, "") != null) {
+      return true;
+    }
+    return accountId > 0L
+        && FairPlayBanStore.activeBan(this.db, Long.toString(accountId), 0L, "") != null;
   }
 
   private AccountRow findAccount(String login) throws SQLException {
     try (Connection connection = this.db.open();
         PreparedStatement findAccount =
             connection.prepareStatement(
-                "SELECT password_hash,banned FROM account WHERE LOWER(login)=?")) {
+                "SELECT id,password_hash,banned FROM account WHERE LOWER(login)=?")) {
       findAccount.setString(1, login.toLowerCase(Locale.ROOT));
       try (ResultSet rows = findAccount.executeQuery()) {
         if (!rows.next()) {
           return null;
         }
-        return new AccountRow(rows.getString(1), rows.getInt(2) != 0);
+        return new AccountRow(rows.getLong(1), rows.getString(2), rows.getInt(3) != 0);
       }
     }
   }
