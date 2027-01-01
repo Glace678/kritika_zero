@@ -170,6 +170,29 @@ public final class MonsterLootSync {
     }
   }
 
+  static String peekIntrusionDrop(
+      org.jfzr.data.Database database, Session clientSession, String defeatedNpcId) {
+    if (database == null
+        || clientSession == null
+        || clientSession.characterId() <= 0
+        || defeatedNpcId == null
+        || defeatedNpcId.isBlank()) {
+      return "";
+    }
+    P12WaveStateDao stateDao = new P12WaveStateDao(database);
+    StageLobbyStateStore.IntrusionRunRecord record =
+        StageLobbyStateStore.loadRunIntrusionRecord(
+            stateDao, clientSession.characterId(), clientSession);
+    if (record == null
+        || !record.triggered()
+        || !defeatedNpcId.equals(record.npcId())
+        || record.dropId() == null
+        || record.dropId().isBlank()) {
+      return "";
+    }
+    return record.dropId();
+  }
+
   public static String resolveAndConsumeIntrusionDrop(
       org.jfzr.data.Database database, Session clientSession, String defeatedNpcId) {
     if (database == null || clientSession == null || clientSession.characterId() <= 0) {
@@ -183,17 +206,29 @@ public final class MonsterLootSync {
   private static void publishLootDeath(GameContext gameContext, Session clientSession,
       MonsterLootDao monsterLootDao, int number, String questNpcId, float[] floatArray) {
     try {
-      String intrusionDropId =
-          resolveAndConsumeIntrusionDrop(gameContext.database(), clientSession, questNpcId);
-      List currentEntries = monsterLootDao.death((long) clientSession.characterId(),
-          clientSession.dungeonRunId(), clientSession.currentStage(),
+      String pendingIntrusionDropId =
+          peekIntrusionDrop(gameContext.database(), clientSession, questNpcId);
+      List<MonsterLootDao.Ground> currentEntries = monsterLootDao.death(
+          (long) clientSession.characterId(),
+          clientSession.dungeonRunId(),
+          clientSession.currentStage(),
           gameContext.stageLicenses().difficulty(clientSession.dungeonDifficulty()),
-          clientSession.combatSector(), number, questNpcId,
-          floatArray[0], floatArray[1], floatArray[2]);
+          clientSession.combatSector(),
+          number,
+          questNpcId,
+          floatArray[0],
+          floatArray[1],
+          floatArray[2],
+          pendingIntrusionDropId);
+      String consumedIntrusionDropId = "";
+      if (!pendingIntrusionDropId.isEmpty()) {
+        consumedIntrusionDropId =
+            resolveAndConsumeIntrusionDrop(gameContext.database(), clientSession, questNpcId);
+      }
       emit(gameContext, clientSession, currentEntries);
       log.info("[loot] CN death run={} sector={} npc={} serial={} drops={} intrusionDrop={}",
           clientSession.dungeonRunId(), clientSession.combatSector(),
-          questNpcId, number, currentEntries.size(), intrusionDropId);
+          questNpcId, number, currentEntries.size(), consumedIntrusionDropId);
     } catch (Exception failure) {
       log.error("[loot] CN drop configuration failed stage={} npc={}",
           clientSession.currentStage(), questNpcId, failure);
