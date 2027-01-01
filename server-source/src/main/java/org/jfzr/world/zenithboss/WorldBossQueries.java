@@ -121,6 +121,9 @@ public final class WorldBossQueries {
     try (Connection conn = db.open()) {
       Optional<WorldBossService.BossInstance> opt =
           WorldBossService.latestUnclaimedRewardInstance(conn, characterId, now);
+      if (opt.isPresent() && WorldBossRewards.isSuperseded(conn, opt.get(), now)) {
+        opt = Optional.empty();
+      }
       if (opt.isEmpty()) {
         opt = WorldBossService.latestInstance(conn, now);
       }

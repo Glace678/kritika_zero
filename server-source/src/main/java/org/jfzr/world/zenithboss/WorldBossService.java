@@ -960,8 +960,16 @@ public final class WorldBossService {
   }
 
   static boolean hasSupersededUnclaimedContribution(
-      Connection conn, long latestInstanceId, long characterId, Instant now) throws SQLException {
-    if (!hasSchema(conn) || characterId <= 0L || latestInstanceId <= 0L) {
+      Connection conn, BossInstance latest, long characterId, Instant now) throws SQLException {
+    if (!hasSchema(conn) || latest == null || now == null || characterId <= 0L) {
+      return false;
+    }
+    long nowSec = now.getEpochSecond();
+    boolean latestStartedOrEnded =
+        latest.windowStartEpoch() <= nowSec
+            || "KILLED".equals(latest.status())
+            || "EXPIRED".equals(latest.status());
+    if (!latestStartedOrEnded) {
       return false;
     }
     String sql =
@@ -969,16 +977,28 @@ public final class WorldBossService {
             + " JOIN wb_instances i ON i.instance_id=d.instance_id"
             + " LEFT JOIN wb_reward_claims c"
             + " ON c.instance_id=d.instance_id AND c.character_id=d.character_id"
-            + " WHERE d.character_id=? AND d.total_damage>0 AND d.instance_id<?"
+            + " WHERE d.character_id=? AND d.total_damage>0"
+            + " AND i.instance_id<>? AND i.window_start<?"
             + " AND c.character_id IS NULL"
             + " AND (i.status IN ('KILLED','EXPIRED') OR i.window_end<=?) LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
-      ps.setLong(2, latestInstanceId);
-      ps.setLong(3, now.getEpochSecond());
+      ps.setLong(2, latest.instanceId());
+      ps.setLong(3, latest.windowStartEpoch());
+      ps.setLong(4, nowSec);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
     }
+  }
+
+  static boolean hasSupersededUnclaimedContribution(
+      Connection conn, long latestInstanceId, long characterId, Instant now) throws SQLException {
+    if (!hasSchema(conn) || latestInstanceId <= 0L || characterId <= 0L || now == null) {
+      return false;
+    }
+    Optional<BossInstance> latest = findById(conn, latestInstanceId);
+    return latest.isPresent()
+        && hasSupersededUnclaimedContribution(conn, latest.get(), characterId, now);
   }
 }
