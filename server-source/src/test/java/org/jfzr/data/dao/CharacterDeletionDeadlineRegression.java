@@ -12,11 +12,13 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.List;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.data.Database;
+import org.jfzr.economy.MailService;
 
 public final class CharacterDeletionDeadlineRegression {
   private CharacterDeletionDeadlineRegression() {}
@@ -31,22 +33,25 @@ public final class CharacterDeletionDeadlineRegression {
     Path lifecycleFixture = workDir.resolve("character-deletion-lifecycle.fixture.db");
     Path boundaryFixture = workDir.resolve("character-deletion-boundary.fixture.db");
     Path shadowingFixture = workDir.resolve("character-deletion-shadowing.fixture.db");
+    Path mailRollbackFixture = workDir.resolve("character-deletion-mail-rollback.fixture.db");
     try {
       checkDeadlineStates(fixture);
       checkMissingTableFault(missingTableFixture);
       checkLifecycleTransitionsAndPurge(lifecycleFixture);
       checkBoundaryAndConcurrentRace(boundaryFixture);
       checkSameAccountCooldownAndShadowingDisambiguation(shadowingFixture);
+      checkMailReturnAndZeroRowSavepointRollback(mailRollbackFixture);
       System.out.println(
           "CHARACTER_DELETION_DEADLINE_OK: null, blank, missing, future, past, malformed, "
               + "missing-table, lifecycle, purge, 8-slot-reclaim, boundary, concurrent-race, "
-              + "same-account-cooldown, shadowing-disambiguation");
+              + "same-account-cooldown, shadowing-disambiguation, mail-return, zero-row-rollback");
     } finally {
       deleteDbFiles(fixture);
       deleteDbFiles(missingTableFixture);
       deleteDbFiles(lifecycleFixture);
       deleteDbFiles(boundaryFixture);
       deleteDbFiles(shadowingFixture);
+      deleteDbFiles(mailRollbackFixture);
       if (ownDir) {
         Files.deleteIfExists(workDir);
       }
@@ -415,6 +420,118 @@ public final class CharacterDeletionDeadlineRegression {
       require(dao.isDeletePendingById(original.id()), "旧软删角色按 ID 判定 isDeletePendingById 必须为 true");
       require(!dao.isDeleteExpiredById(original.id()), "旧软删角色未到期时 isDeleteExpiredById 必须为 false");
       require(dao.deleteRemainingSecondsById(original.id()) > 0L, "旧软删角色剩余删除秒数必须大于 0");
+    }
+  }
+
+  private static void checkMailReturnAndZeroRowSavepointRollback(Path fixture) throws Exception {
+    try (var db = new Database(fixture.toString())) {
+      db.applySchema();
+      ensureMailDeliverySchema(db);
+      AccountDao accounts = new AccountDao(db);
+      CharacterDao dao = new CharacterDao(db);
+      MailService mailSvc = new MailService(db);
+
+      long senderAccId = accounts.findOrCreate("mail_sender_acc", "").id();
+      long targetAccId = accounts.findOrCreate("mail_target_acc", "").id();
+      long blockedAccId = accounts.findOrCreate("mail_blocked_acc", "").id();
+
+      CharacterDao.Character sender = dao.create(senderAccId, 0, "MailSender", 1);
+      CharacterDao.Character expiredTarget = dao.create(targetAccId, 0, "MailExpired", 1);
+      CharacterDao.Character blockedTarget = dao.create(blockedAccId, 0, "MailBlocked", 1);
+      CharacterDao.Character siblingTarget = dao.create(blockedAccId, 1, "MailSibling", 1);
+      require(
+          sender != null && expiredTarget != null && blockedTarget != null && siblingTarget != null,
+          "seed mail rollback characters failed");
+      grantGold(db, sender.id(), 1000);
+
+      // 场景 1：已到期角色持有未领玩家邮件时，purgeExpiredByLogin 物理删除角色并退回 1 封 MAIL_RETURN
+      mailSvc.sendMail(sender.id(), "MailExpired", "RefundTest", "10g", 10L, 0L, 0L, List.of());
+      String past = LocalDateTime.now().minusHours(2).toString();
+      setDeleteAt(db, expiredTarget.id(), past);
+
+      int purged = dao.purgeExpiredByLogin("mail_target_acc");
+      require(purged == 1, "到期角色含未领邮件时 purgeExpiredByLogin 必须返回 1，实际=" + purged);
+      require(dao.findByName("mail_target_acc", "MailExpired") == null, "已到期角色行必须被物理删除");
+      var returnsAfterNormal = mailSvc.listDetailed(sender.id());
+      require(
+          returnsAfterNormal.size() == 1 && "MAIL_RETURN".equals(returnsAfterNormal.getFirst().mailKind()),
+          "寄件人必须收到 1 封 MAIL_RETURN 退信，实际=" + returnsAfterNormal.size());
+
+      // 场景 2：构造 delete.executeUpdate() == 0（触发器拦截删除），保存点必须回滚退信，且不影响同批另一已到期角色
+      mailSvc.sendMail(sender.id(), "MailBlocked", "BlockedTest", "20g", 20L, 0L, 0L, List.of());
+      mailSvc.sendMail(sender.id(), "MailSibling", "SiblingTest", "30g", 30L, 0L, 0L, List.of());
+      setDeleteAt(db, blockedTarget.id(), past);
+      setDeleteAt(db, siblingTarget.id(), past);
+
+      installIgnoreDeleteTrigger(db, blockedTarget.id());
+      int blockedBatchPurged = dao.purgeExpiredByLogin("mail_blocked_acc");
+      require(
+          blockedBatchPurged == 1,
+          "零行拦截角色应跳过且同批另一到期角色仍应清理，预期返回 1，实际=" + blockedBatchPurged);
+      require(
+          dao.findByName("mail_blocked_acc", "MailBlocked") != null,
+          "被触发器拦截删除的到期角色必须保留");
+      require(
+          dao.findByName("mail_blocked_acc", "MailSibling") == null,
+          "同账号未受拦截的另一到期角色必须正常物理删除");
+      require(
+          countActiveUnclaimedMails(db, blockedTarget.id()) == 1,
+          "零行删除回滚后，被拦截角色的未领邮件必须保持原状（deleted=0）");
+      var returnsAfterBlocked = mailSvc.listDetailed(sender.id());
+      require(
+          returnsAfterBlocked.size() == 2
+              && returnsAfterBlocked.stream().allMatch(m -> "MAIL_RETURN".equals(m.mailKind()))
+              && returnsAfterBlocked.stream().noneMatch(m -> m.message().title().contains("BlockedTest")),
+          "零行删除不得产生 BlockedTest 的半提交退信，实际退信数=" + returnsAfterBlocked.size());
+
+      // 再次针对仅剩的被拦截角色调用 purgeExpiredByLogin，验证严格返回 0 且无半提交退信
+      int zeroPurged = dao.purgeExpiredByLogin("mail_blocked_acc");
+      require(zeroPurged == 0, "仅剩被拦截角色时 purgeExpiredByLogin 必须返回 0，实际=" + zeroPurged);
+      require(
+          countActiveUnclaimedMails(db, blockedTarget.id()) == 1,
+          "重复零行删除回滚后未领邮件仍必须保持原状");
+      require(
+          mailSvc.listDetailed(sender.id()).size() == 2,
+          "重复零行删除不得追加半提交退信");
+    }
+  }
+
+  private static void ensureMailDeliverySchema(Database db) throws SQLException {
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      new P12WaveStateDao(db).ensureSchema(conn);
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p4_mail_delivery("
+              + "owner INTEGER NOT NULL REFERENCES game_character(id) ON DELETE CASCADE,"
+              + "source_key TEXT NOT NULL,"
+              + "mail_id INTEGER NOT NULL UNIQUE REFERENCES track2_mail(id) ON DELETE CASCADE,"
+              + "PRIMARY KEY(owner,source_key))");
+    }
+  }
+
+  private static void grantGold(Database db, long charId, long gold) throws SQLException {
+    try (var conn = db.open();
+        var ps = conn.prepareStatement("UPDATE game_character SET gold = ? WHERE id = ?")) {
+      ps.setLong(1, gold);
+      ps.setLong(2, charId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static void installIgnoreDeleteTrigger(Database db, long blockedCharId) throws SQLException {
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute(
+          "CREATE TRIGGER trg_block_purge_row BEFORE DELETE ON game_character "
+              + "WHEN OLD.id = " + blockedCharId + " BEGIN SELECT RAISE(IGNORE); END");
+    }
+  }
+
+  private static int countActiveUnclaimedMails(Database db, long ownerId) throws SQLException {
+    String sql = "SELECT COUNT(*) FROM track2_mail WHERE owner = ? AND deleted = 0 AND claimed = 0";
+    try (var conn = db.open(); var ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, ownerId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
     }
   }
 
