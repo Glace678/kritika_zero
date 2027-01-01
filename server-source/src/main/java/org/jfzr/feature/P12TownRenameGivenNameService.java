@@ -19,6 +19,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -189,16 +190,17 @@ final class P12TownRenameGivenNameService {
     if (Boolean.TRUE.equals(GIVEN_NAME_SCHEMA_READY.get(db))) {
       return;
     }
-    boolean triggerReady =
+    boolean fullyReady =
         stateDao.runAtomic(
             true,
             conn -> {
               try (Statement st = conn.createStatement()) {
                 st.execute(CREATE_EQUIP_GIVEN_NAME_SQL);
               }
-              return ensureInventoryDeleteTrigger(conn);
+              return ensureInventoryDeleteTrigger(conn)
+                  && InventoryActionDao.allActiveEscrowTablesExist(conn);
             });
-    if (triggerReady) {
+    if (fullyReady) {
       GIVEN_NAME_SCHEMA_READY.put(db, Boolean.TRUE);
     }
   }
@@ -214,18 +216,36 @@ final class P12TownRenameGivenNameService {
         hasSerialHi
             ? "((OLD.item_serial & 4294967295) | (COALESCE(OLD.item_serial_hi, 0) << 32))"
             : "(OLD.item_serial & 4294967295)";
+    String escrowExcludes =
+        InventoryActionDao.buildActiveEscrowExcludeSql(conn, "OLD.character_id", serialExpr);
     String triggerSql =
-        "CREATE TRIGGER IF NOT EXISTS "
+        "CREATE TRIGGER "
             + EQUIP_GIVEN_NAME_DELETE_TRIGGER
             + " AFTER DELETE ON character_inventory BEGIN "
             + "DELETE FROM p12_equipment_given_name "
             + "WHERE character_id = OLD.character_id AND item_serial = "
             + serialExpr
+            + escrowExcludes
             + "; END";
+    String existingSql = loadTriggerSql(conn, EQUIP_GIVEN_NAME_DELETE_TRIGGER);
+    if (triggerSql.equals(existingSql)) {
+      return true;
+    }
     try (Statement st = conn.createStatement()) {
+      st.execute("DROP TRIGGER IF EXISTS " + EQUIP_GIVEN_NAME_DELETE_TRIGGER);
       st.execute(triggerSql);
     }
     return true;
+  }
+
+  private static String loadTriggerSql(Connection conn, String triggerName) throws SQLException {
+    String sql = "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, triggerName);
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next() ? rows.getString(1) : null;
+      }
+    }
   }
 
   private static InventorySlotSync executeRenameTx(

@@ -46,6 +46,7 @@ public final class TownRenameAndEquipGivenNameRegression {
         testEquipGivenNamePersistenceAndAppearance(db);
         testEquipGivenNameRejectionsAndRollback(db);
         testEquipGivenNameOrphanCleanup(db);
+        testEquipGivenNameOrphanCleanupPreservesActiveEscrows(db);
         P12WaveRouter.shutdownBatchEngine(db);
       }
       Path fullSyncDbPath = tmpDir.resolve("town-full-sync.db");
@@ -432,6 +433,258 @@ public final class TownRenameAndEquipGivenNameRegression {
     check(queryInt(db,
         "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id=1 AND item_serial=55555") == 0,
         "InventoryActionDao.cleanupInventoryAuxTablesInTx swept orphan given name row");
+  }
+
+  private static void testEquipGivenNameOrphanCleanupPreservesActiveEscrows(Database db)
+      throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(db);
+    long salvageSerial = (2L << 32) | 88001L;
+    long merchantSerial = (3L << 32) | 88002L;
+    long mailItemSerial = 88003L;
+    long mailOriginSerial = 88004L;
+    long tradeSerial = 88005L;
+    long auctionSerial = 88006L;
+    long ledgerAuctionSerial = 88007L;
+
+    long merchantPartialSerial = 88101L;
+    long mailClaimedSerial = 88102L;
+    long tradeSettledSerial = 88103L;
+    long auctionExpiredSerial = 88104L;
+    long orphanSerial = 55555L;
+
+    dao.runAtomic(
+        true,
+        conn -> {
+          seedEscrowTablesAndFixtures(
+              conn,
+              salvageSerial,
+              merchantSerial,
+              mailItemSerial,
+              mailOriginSerial,
+              tradeSerial,
+              auctionSerial,
+              ledgerAuctionSerial,
+              merchantPartialSerial,
+              mailClaimedSerial,
+              tradeSettledSerial,
+              auctionExpiredSerial,
+              orphanSerial);
+          InventoryActionDao.consumeInventoryStackInTx(conn, 1, 1, 10, 1);
+          InventoryActionDao.deleteItemAuxRowsInTx(conn, 1L, 302L);
+          try (PreparedStatement ps =
+              conn.prepareStatement(
+                  "DELETE FROM character_inventory WHERE id = 302 AND character_id = 1")) {
+            ps.executeUpdate();
+          }
+          return null;
+        });
+
+    assertGivenNameExists(db, 1L, salvageSerial, "p14_salvage_recovery active 64-bit serial");
+    assertGivenNameExists(db, 1L, merchantSerial, "track2_merchant_sale was_full=1 64-bit serial");
+    assertGivenNameExists(db, 1L, mailItemSerial, "mail_attachments HELD item_uid");
+    assertGivenNameExists(db, 1L, mailOriginSerial, "mail_attachments HELD origin_uid");
+    assertGivenNameExists(db, 1L, tradeSerial, "trade_escrow_items HELD");
+    assertGivenNameExists(db, 1L, auctionSerial, "auction_listings ACTIVE");
+    assertGivenNameExists(db, 1L, ledgerAuctionSerial, "economy_auction_escrow active");
+
+    assertGivenNameAbsent(db, 1L, merchantPartialSerial, "track2_merchant_sale was_full=0");
+    assertGivenNameAbsent(db, 1L, mailClaimedSerial, "mail_attachments CLAIMED");
+    assertGivenNameAbsent(db, 1L, tradeSettledSerial, "trade_escrow_items SETTLED");
+    assertGivenNameAbsent(db, 1L, auctionExpiredSerial, "auction_listings EXPIRED");
+    assertGivenNameAbsent(db, 1L, orphanSerial, "true orphan serial 55555");
+
+    // Refresh delete trigger after escrow tables exist and verify direct DELETE protection.
+    P12TownConvenienceService.ensureEquipGivenNameSchema(dao);
+    long unescrowedSerial = 88205L;
+    dao.runAtomic(
+        true,
+        conn -> {
+          try (Statement st = conn.createStatement()) {
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+                    + "VALUES(303, 1, 33, 12, 88001, 2, 'Weapon_Blade_01', 301, 1, 0, 1)");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+                    + "VALUES(304, 1, 34, 13, 88002, 3, 'Weapon_Blade_01', 301, 1, 0, 1)");
+            st.execute(
+                "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+                    + "VALUES(305, 1, 35, 14, 88205, 0, 'Weapon_Blade_01', 301, 1, 0, 1)");
+            st.execute(
+                "INSERT INTO p12_equipment_given_name(character_id, item_serial, given_name, updated_at) "
+                    + "VALUES(1, " + unescrowedSerial + ", '无托管直删剑', 1000)");
+            st.execute("DELETE FROM character_inventory WHERE id IN (303, 304, 305)");
+          }
+          return null;
+        });
+
+    assertGivenNameExists(db, 1L, salvageSerial, "trigger preserved p14_salvage_recovery serial");
+    assertGivenNameExists(db, 1L, merchantSerial, "trigger preserved track2_merchant_sale serial");
+    assertGivenNameAbsent(db, 1L, unescrowedSerial, "trigger cleaned unescrowed direct DELETE");
+
+    // Verify fallback path when p14_salvage_recovery lacks item_serial_hi column.
+    Path legacyDir = Files.createTempDirectory("jfzr-legacy-salvage-");
+    try (Database legacyDb = new Database(legacyDir.resolve("legacy.db").toString())) {
+      P12WaveStateDao legacyDao = new P12WaveStateDao(legacyDb);
+      legacyDao.runAtomic(
+          true,
+          conn -> {
+            try (Statement st = conn.createStatement()) {
+              st.execute(
+                  "CREATE TABLE character_inventory ("
+                      + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, "
+                      + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
+                      + "item_serial INTEGER NOT NULL, item_id TEXT NOT NULL, "
+                      + "item_row_id INTEGER NOT NULL, stack_count INTEGER NOT NULL, "
+                      + "equipped INTEGER NOT NULL, tab INTEGER NOT NULL)");
+              st.execute(
+                  "CREATE TABLE p12_equipment_given_name ("
+                      + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
+                      + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+                      + "PRIMARY KEY (character_id, item_serial))");
+              st.execute(
+                  "CREATE TABLE p14_salvage_recovery ("
+                      + "ticket INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+                      + "item_serial INTEGER NOT NULL)");
+              st.execute("INSERT INTO p14_salvage_recovery(character_id, item_serial) VALUES(1, 99101)");
+              st.execute(
+                  "INSERT INTO p12_equipment_given_name VALUES(1, 99101, '旧回收刻名', 1000)");
+              st.execute(
+                  "INSERT INTO p12_equipment_given_name VALUES(1, 55555, '旧孤儿刻名', 1000)");
+              st.execute(
+                  "INSERT INTO character_inventory VALUES(1, 1, 0, 0, 99199, 'Scroll', 1, 1, 0, 1)");
+            }
+            InventoryActionDao.consumeInventoryStackInTx(conn, 1, 1, 0, 1);
+            return null;
+          });
+      assertGivenNameExists(legacyDb, 1L, 99101L, "legacy p14_salvage_recovery without item_serial_hi");
+      assertGivenNameAbsent(legacyDb, 1L, 55555L, "legacy orphan serial 55555");
+      P12WaveRouter.shutdownBatchEngine(legacyDb);
+    } finally {
+      deleteTree(legacyDir);
+    }
+  }
+
+  private static void seedEscrowTablesAndFixtures(
+      Connection conn,
+      long salvageSerial,
+      long merchantSerial,
+      long mailItemSerial,
+      long mailOriginSerial,
+      long tradeSerial,
+      long auctionSerial,
+      long ledgerAuctionSerial,
+      long merchantPartialSerial,
+      long mailClaimedSerial,
+      long tradeSettledSerial,
+      long auctionExpiredSerial,
+      long orphanSerial)
+      throws java.sql.SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p14_salvage_recovery ("
+              + "ticket INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL, item_serial_hi INTEGER)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS track2_merchant_sale ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL, "
+              + "was_full INTEGER NOT NULL, serial_lo INTEGER NOT NULL, serial_hi INTEGER NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS mail_attachments ("
+              + "attach_id INTEGER PRIMARY KEY AUTOINCREMENT, item_uid INTEGER NOT NULL, "
+              + "origin_uid INTEGER NOT NULL, state TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS trade_escrow_items ("
+              + "escrow_id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, "
+              + "item_uid INTEGER NOT NULL, origin_uid INTEGER NOT NULL, state TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS auction_listings ("
+              + "listing_id INTEGER PRIMARY KEY AUTOINCREMENT, seller_id INTEGER NOT NULL, "
+              + "item_uid INTEGER NOT NULL, origin_uid INTEGER NOT NULL, status TEXT NOT NULL)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS economy_auction_escrow ("
+              + "oid INTEGER PRIMARY KEY, seller INTEGER NOT NULL, "
+              + "item_uid INTEGER NOT NULL UNIQUE, origin_uid INTEGER NOT NULL)");
+
+      st.execute(
+          "INSERT INTO p14_salvage_recovery(character_id, item_serial, item_serial_hi) VALUES(1, 88001, 2)");
+      st.execute(
+          "INSERT INTO track2_merchant_sale(owner, was_full, serial_lo, serial_hi) VALUES(1, 1, 88002, 3)");
+      st.execute(
+          "INSERT INTO track2_merchant_sale(owner, was_full, serial_lo, serial_hi) VALUES(1, 0, 88101, 0)");
+      st.execute(
+          "INSERT INTO mail_attachments(item_uid, origin_uid, state) VALUES(88003, 88003, 'HELD')");
+      st.execute(
+          "INSERT INTO mail_attachments(item_uid, origin_uid, state) VALUES(99004, 88004, 'HELD')");
+      st.execute(
+          "INSERT INTO mail_attachments(item_uid, origin_uid, state) VALUES(88102, 88102, 'CLAIMED')");
+      st.execute(
+          "INSERT INTO trade_escrow_items(owner_id, item_uid, origin_uid, state) VALUES(1, 88005, 88005, 'HELD')");
+      st.execute(
+          "INSERT INTO trade_escrow_items(owner_id, item_uid, origin_uid, state) VALUES(1, 88103, 88103, 'SETTLED')");
+      st.execute(
+          "INSERT INTO auction_listings(seller_id, item_uid, origin_uid, status) VALUES(1, 88006, 88006, 'ACTIVE')");
+      st.execute(
+          "INSERT INTO auction_listings(seller_id, item_uid, origin_uid, status) VALUES(1, 88104, 88104, 'EXPIRED')");
+      st.execute(
+          "INSERT INTO economy_auction_escrow(oid, seller, item_uid, origin_uid) VALUES(1, 1, 88007, 88007)");
+
+      long[] allSerials = {
+        salvageSerial,
+        merchantSerial,
+        mailItemSerial,
+        mailOriginSerial,
+        tradeSerial,
+        auctionSerial,
+        ledgerAuctionSerial,
+        merchantPartialSerial,
+        mailClaimedSerial,
+        tradeSettledSerial,
+        auctionExpiredSerial,
+        orphanSerial
+      };
+      try (PreparedStatement ps =
+          conn.prepareStatement(
+              "INSERT INTO p12_equipment_given_name(character_id, item_serial, given_name, updated_at) "
+                  + "VALUES(1, ?, ?, 2000)")) {
+        for (long serial : allSerials) {
+          ps.setLong(1, serial);
+          ps.setString(2, "刻名_" + serial);
+          ps.executeUpdate();
+        }
+      }
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES(301, 1, 31, 10, 88901, 0, 'Test_Equip_GivenName_Scroll', 203, 1, 0, 1)");
+      st.execute(
+          "INSERT INTO character_inventory(id, character_id, slot_key, slot_index, item_serial, item_serial_hi, item_id, item_row_id, stack_count, equipped, tab) "
+              + "VALUES(302, 1, 32, 11, 88902, 0, 'Test_Equip_GivenName_Scroll', 203, 1, 0, 1)");
+    }
+  }
+
+  private static void assertGivenNameExists(Database db, long charId, long serial, String label)
+      throws Exception {
+    check(
+        queryInt(
+                db,
+                "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id="
+                    + charId
+                    + " AND item_serial="
+                    + serial)
+            == 1,
+        "kept given name for " + label);
+  }
+
+  private static void assertGivenNameAbsent(Database db, long charId, long serial, String label)
+      throws Exception {
+    check(
+        queryInt(
+                db,
+                "SELECT COUNT(*) FROM p12_equipment_given_name WHERE character_id="
+                    + charId
+                    + " AND item_serial="
+                    + serial)
+            == 0,
+        "cleaned given name for " + label);
   }
 
   private static void seedSchemaAndFixtures(Database db) throws Exception {
