@@ -245,6 +245,7 @@ public final class L015AppearanceAoiBroadcastTest {
     session.currentStage(currentStage);
     session.combatSector(sector);
     session.scenePosition(pos);
+    session.identityFrameSent(true);
     manager.add(session);
     return session;
   }
