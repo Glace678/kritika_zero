@@ -74,15 +74,22 @@ public final class L092_AuctionSniperBotWarfareTest_PR1259 {
       long aliceMainGold0 = goldOf(db, 101L);
       long aliceAltGold0 = goldOf(db, 102L);
 
-      // 1) Baseline wire 0x3356 through unwired router: rejected (status=1), audit row lost (0)
+      // 1) Trunk wire 0x3356: rejected (status=1) and SAME_ACCOUNT_BLOCK audit persisted on rollback
       Phase9Endgame altGame = new EndgameFactory(db, tmpDir).forChar(102L);
       Packet reply =
           Phase9GameplayRouter.dispatch(altGame, wire0x3356(displayedOid, 1), null, 102, 1L);
-      check(reply != null && replyStatus(reply) == 1L, "unwired 0x3356 same-account returns status=1");
+      check(reply != null && replyStatus(reply) == 1L, "wire 0x3356 same-account returns status=1");
       check(
           queryLong(db, "SELECT count(*) FROM p12_market_audit_log WHERE event_type='SAME_ACCOUNT_BLOCK'")
-              == 0L,
-          "baseline unwired 0x3356 loses SAME_ACCOUNT_BLOCK audit row");
+              >= 1L,
+          "trunk wire 0x3356 persists SAME_ACCOUNT_BLOCK audit row on rollback");
+      long auditRowsBeforeGuard =
+          queryLong(
+              db,
+              "SELECT count(*) FROM p12_market_audit_log WHERE event_type='SAME_ACCOUNT_BLOCK'"
+                  + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101"
+                  + " AND buyer_id=102 AND blocked=1",
+              listing.listingId());
 
       // 2) Guarded in-tx execution (conn.getAutoCommit() == false) + out-of-tx audit补记
       BuyoutGuardResult guarded =
@@ -112,7 +119,7 @@ public final class L092_AuctionSniperBotWarfareTest_PR1259 {
                       + " AND channel='AUCTION_BUYOUT' AND ref_id=? AND seller_id=101"
                       + " AND buyer_id=102 AND blocked=1",
                   listing.listingId())
-              == 1L,
+              == auditRowsBeforeGuard + 1L,
           "SAME_ACCOUNT_BLOCK audit row 100% persisted after tx rollback");
       check(goldOf(db, 101L) == aliceMainGold0 && goldOf(db, 102L) == aliceAltGold0,
           "zero gold movement after same-account wash rejection");
