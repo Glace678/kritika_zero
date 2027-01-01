@@ -365,6 +365,12 @@ def _format_finding(
 
 def audit_java_source(source: str, rel_file: str) -> dict[str, object]:
     """对单份 Java 源码执行浮点位转换静态审计并返回明细与计数。"""
+    if FLOAT_BIT_CALL_RE.search(source) is None:
+        return {
+            "total_calls": 0,
+            "protected_count": 0,
+            "findings": [],
+        }
     masked = mask_java_source(source)
     scopes = extract_method_scopes(masked)
     wrappers = collect_finite_wrappers(masked, scopes)
@@ -410,23 +416,13 @@ def audit_java_source(source: str, rel_file: str) -> dict[str, object]:
     }
 
 
-def audit_java_directory(
-    target_dir: Path, base_dir: Path | None = None
-) -> dict[str, object]:
-    """递归扫描目录下全部 .java 文件，汇总浮点风险统计与明细。"""
-    resolved_target = target_dir.resolve()
-    resolved_base = base_dir.resolve() if base_dir else resolved_target
-    java_files = sorted(resolved_target.rglob("*.java"))
+def audit_java_sources(file_sources: list[tuple[str, str]]) -> dict[str, object]:
+    """对已读取的 (rel_file, source) 列表汇总浮点风险统计与明细，避免重复磁盘读取。"""
     all_findings: list[dict[str, object]] = []
     total_calls = 0
     protected_count = 0
 
-    for java_file in java_files:
-        try:
-            rel_file = java_file.relative_to(resolved_base).as_posix()
-        except ValueError:
-            rel_file = java_file.as_posix()
-        source = java_file.read_text(encoding="utf-8")
+    for rel_file, source in file_sources:
         result = audit_java_source(source, rel_file)
         total_calls += int(result["total_calls"])
         protected_count += int(result["protected_count"])
@@ -441,7 +437,7 @@ def audit_java_directory(
     )
 
     return {
-        "scanned_files": len(java_files),
+        "scanned_files": len(file_sources),
         "total_float_bit_calls": total_calls,
         "protected_float_count": protected_count,
         "unprotected_float_count": unprotected_count,
@@ -452,3 +448,22 @@ def audit_java_directory(
         },
         "findings": all_findings,
     }
+
+
+def audit_java_directory(
+    target_dir: Path, base_dir: Path | None = None
+) -> dict[str, object]:
+    """递归扫描目录下全部 .java 文件，汇总浮点风险统计与明细。"""
+    resolved_target = target_dir.resolve()
+    resolved_base = base_dir.resolve() if base_dir else resolved_target
+    java_files = sorted(resolved_target.rglob("*.java"))
+    file_sources: list[tuple[str, str]] = []
+
+    for java_file in java_files:
+        try:
+            rel_file = java_file.relative_to(resolved_base).as_posix()
+        except ValueError:
+            rel_file = java_file.as_posix()
+        file_sources.append((rel_file, java_file.read_text(encoding="utf-8")))
+
+    return audit_java_sources(file_sources)

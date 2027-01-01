@@ -14,7 +14,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from l105_float_hazard_audit import audit_java_directory
+from l105_struct_alignment_checker import run_float_hazard_audit
 
 DEFAULT_PROTOCOL_REL = Path("server-source/src/main/java/org/jfzr/protocol")
 
@@ -26,34 +26,14 @@ def default_repo_root() -> Path:
 def run_l105_audit(
     target_dir: Path | None = None, repo_root: Path | None = None
 ) -> dict[str, object]:
-    """执行 L105 静态校验并返回包含 float_hazards 节点的完整报告字典。"""
+    """兼容转发至主入口统一的浮点安全审计子引擎，返回含 float_hazards 的完整报告字典。"""
     resolved_root = (repo_root or default_repo_root()).resolve()
     resolved_target = (
         target_dir.resolve()
         if target_dir is not None
         else (resolved_root / DEFAULT_PROTOCOL_REL).resolve()
     )
-    float_report = audit_java_directory(resolved_target, base_dir=resolved_root)
-    try:
-        target_display = resolved_target.relative_to(resolved_root).as_posix()
-    except ValueError:
-        target_display = resolved_target.as_posix()
-
-    return {
-        "checker": "L105",
-        "target_dir": target_display,
-        "scanned_files": float_report["scanned_files"],
-        "unprotected_float_count": float_report["unprotected_float_count"],
-        "write_before_validate_count": float_report["write_before_validate_count"],
-        "float_hazards": {
-            "total_float_bit_calls": float_report["total_float_bit_calls"],
-            "protected_float_count": float_report["protected_float_count"],
-            "unprotected_float_count": float_report["unprotected_float_count"],
-            "write_before_validate_count": float_report["write_before_validate_count"],
-            "by_risk_type": float_report["by_risk_type"],
-            "findings": float_report["findings"],
-        },
-    }
+    return run_float_hazard_audit(resolved_target, repo_root=resolved_root)
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

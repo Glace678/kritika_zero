@@ -412,23 +412,16 @@ def _summarize_dimension(dimension_key: str, entries: list[dict]) -> tuple[dict,
     return dim_report, divergence
 
 
-def _scan_protocol_files(
-    java_files: list[Path], repo_root: Path | None
+def _scan_protocol_sources(
+    file_sources: list[tuple[str, str, str]],
 ) -> dict[str, list[dict]]:
     narrow_direct: list[dict] = []
     narrow_deleg: list[dict] = []
     wstring_entries: list[dict] = []
     bool_direct: list[dict] = []
     bool_deleg: list[dict] = []
-    for java_path in java_files:
-        source = java_path.read_text(encoding="utf-8")
-        rel_path = (
-            java_path.relative_to(repo_root).as_posix()
-            if repo_root is not None and java_path.is_relative_to(repo_root)
-            else java_path.as_posix()
-        )
+    for codec_name, rel_path, source in file_sources:
         methods = extract_java_methods(source)
-        codec_name = java_path.stem
         n_dir, n_del = scan_narrow_string_charsets(codec_name, rel_path, methods)
         narrow_direct.extend(n_dir)
         narrow_deleg.extend(n_del)
@@ -443,12 +436,11 @@ def _scan_protocol_files(
     }
 
 
-def build_primitive_contract_matrix(
-    protocol_dir: Path, repo_root: Path | None = None
+def build_primitive_contract_matrix_from_sources(
+    file_sources: list[tuple[str, str, str]],
 ) -> dict:
-    """Scan all Java files in protocol_dir and build the L105 primitive contract matrix."""
-    java_files = sorted(protocol_dir.glob("*.java"))
-    raw_dimensions = _scan_protocol_files(java_files, repo_root)
+    """Build the L105 primitive contract matrix from pre-read (codec_name, rel_path, source) tuples."""
+    raw_dimensions = _scan_protocol_sources(file_sources)
     dimensions: dict[str, dict] = {}
     divergences: list[dict] = []
     for key, entries in raw_dimensions.items():
@@ -458,7 +450,7 @@ def build_primitive_contract_matrix(
             divergences.append(divergence)
     return {
         "schema_version": SCHEMA_VERSION,
-        "scanned_files_count": len(java_files),
+        "scanned_files_count": len(file_sources),
         "dimensions": dimensions,
         "divergences": divergences,
         "summary": {
@@ -468,3 +460,19 @@ def build_primitive_contract_matrix(
             "total_entries": sum(len(d["entries"]) for d in dimensions.values()),
         },
     }
+
+
+def build_primitive_contract_matrix(
+    protocol_dir: Path, repo_root: Path | None = None
+) -> dict:
+    """Scan all Java files in protocol_dir and build the L105 primitive contract matrix."""
+    java_files = sorted(protocol_dir.rglob("*.java"))
+    file_sources: list[tuple[str, str, str]] = []
+    for java_path in java_files:
+        rel_path = (
+            java_path.relative_to(repo_root).as_posix()
+            if repo_root is not None and java_path.is_relative_to(repo_root)
+            else java_path.as_posix()
+        )
+        file_sources.append((java_path.stem, rel_path, java_path.read_text(encoding="utf-8")))
+    return build_primitive_contract_matrix_from_sources(file_sources)

@@ -99,9 +99,11 @@ def _classify_alignment(skip_bytes: int) -> tuple[bool, bool, bool, str]:
     return aligned_2, aligned_4, aligned_8, "unaligned"
 
 
-def audit_magic_skips(source: str, file_path: str) -> list[SkipFinding]:
+def audit_magic_skips(
+    source: str, file_path: str, cleaned: str | None = None
+) -> list[SkipFinding]:
     """提取全部常量 skip(N) 调用并输出 2/4/8 字节对齐分级与布局表核对要求。"""
-    clean_source = strip_comments_and_strings(source)
+    clean_source = cleaned if cleaned is not None else strip_comments_and_strings(source)
     raw_lines = source.splitlines()
     findings: list[SkipFinding] = []
 
@@ -234,9 +236,11 @@ def _is_byte_extract_shift(stmt_text: str, rhs_operand: str) -> bool:
     return False
 
 
-def audit_signed_shifts(source: str, file_path: str) -> list[ShiftFinding]:
+def audit_signed_shifts(
+    source: str, file_path: str, cleaned: str | None = None
+) -> list[ShiftFinding]:
     """精准匹配字节提取表达式中的带符号右移 >>，排除泛型与对称符号扩展。"""
-    clean_source = strip_comments_and_strings(source)
+    clean_source = cleaned if cleaned is not None else strip_comments_and_strings(source)
     raw_lines = source.splitlines()
     findings: list[ShiftFinding] = []
 

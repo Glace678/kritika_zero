@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import pathlib
@@ -18,6 +19,36 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
 from typing import Any
+
+_AUDITOR_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _AUDITOR_DIR not in sys.path:
+    sys.path.insert(0, _AUDITOR_DIR)
+
+from l105_endian_rules import EndianFinding, audit_bytebuffer_endian  # noqa: E402
+from l105_float_hazard_audit import (  # noqa: E402
+    RISK_UNVALIDATED,
+    RISK_WRITE_BEFORE_CHECK,
+    audit_java_directory as audit_float_hazards_in_directory,
+    audit_java_source as audit_float_hazards_in_source,
+)
+from l105_java_lexer import strip_comments_and_strings  # noqa: E402
+from l105_primitive_contract_matrix import (  # noqa: E402
+    build_primitive_contract_matrix,
+    build_primitive_contract_matrix_from_sources,
+)
+from l105_skip_shift_rules import (  # noqa: E402
+    ShiftFinding,
+    SkipFinding,
+    audit_magic_skips,
+    audit_signed_shifts,
+)
+from l105_xray_layout import (  # noqa: E402
+    OPAQUE_UNPROVEN,
+    apple_hash16,
+    build_protocol_xray,
+    classify_unsupported_reason,
+    inspect_custom_hud_offsets_passthrough,
+)
 
 # Wire compact layout specification: (min_bytes, is_variable)
 WIRE_SCALAR_SPEC: dict[str, tuple[int, bool]] = {
@@ -85,6 +116,8 @@ class FieldSpec:
     scalar_type: str = ""
     type_tag: str = ""
     native_type: str = ""
+    wire_offset: int | None = None
+    wire_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -211,6 +244,8 @@ def build_xray_card(
 def _xml_child_fields(elem: ET.Element) -> list[FieldSpec]:
     specs: list[FieldSpec] = []
     for child in elem.findall("field"):
+        wire_offset_raw = child.attrib.get("wireOffset")
+        wire_bytes_raw = child.attrib.get("wireBytes")
         specs.append(
             FieldSpec(
                 name=child.attrib.get("name", ""),
@@ -218,6 +253,8 @@ def _xml_child_fields(elem: ET.Element) -> list[FieldSpec]:
                 scalar_type=child.attrib.get("type", ""),
                 type_tag=child.attrib.get("typeTag", ""),
                 native_type=child.attrib.get("nativeType", ""),
+                wire_offset=int(wire_offset_raw) if wire_offset_raw is not None else None,
+                wire_bytes=int(wire_bytes_raw) if wire_bytes_raw is not None else None,
             )
         )
     return specs
@@ -430,35 +467,43 @@ def _strip_java_comments_and_strings(line: str) -> str:
     return no_str.split("//", 1)[0]
 
 
-def audit_java_source(filename: str, source_text: str) -> list[Finding]:
-    """Static audit of a single Java protocol codec source file across 5 defect categories."""
+def audit_java_source(
+    filename: str,
+    source_text: str,
+    cleaned: str | None = None,
+    float_result: dict[str, Any] | None = None,
+) -> list[Finding]:
+    """Static audit of a single Java protocol codec source file across defect categories."""
     findings: list[Finding] = []
     lines = source_text.splitlines()
-    has_float_bits = bool(
-        re.search(
-            r"\b(?:Float\.(?:intBitsToFloat|floatToRawIntBits|floatToIntBits)"
-            r"|Double\.(?:longBitsToDouble|doubleToRawLongBits|doubleToLongBits))\b",
-            source_text,
-        )
-    )
-    has_finite_guard = bool(
-        re.search(r"\b(?:Float\.isFinite|Double\.isFinite|finite\s*\()\b", source_text)
-    )
-    is_low_level_writer = pathlib.Path(filename).name == "PacketWriter.java"
 
-    if has_float_bits and not has_finite_guard and not is_low_level_writer:
+    # Call-site IEEE-754 float safety audit (replaces file-level L105-FLOAT-001 & PacketWriter exemption)
+    float_audit = (
+        float_result
+        if float_result is not None
+        else audit_float_hazards_in_source(source_text, filename)
+    )
+    for item in float_audit["findings"]:
+        is_write_before = item["risk_type"] == RISK_WRITE_BEFORE_CHECK
         findings.append(
             Finding(
-                rule_id="L105-FLOAT-001",
+                rule_id="L105-FLOAT-002" if is_write_before else "L105-FLOAT-001",
                 category="non_finite_float",
                 severity="error",
-                location=filename,
-                message="Raw IEEE-754 bit conversion without Float.isFinite/Double.isFinite guard",
+                location=f"{filename}:{item['line']}",
+                message=str(item["detail"]),
+                evidence=str(item["api"]),
             )
         )
 
+    cleaned_lines = cleaned.splitlines() if cleaned is not None else None
+
     for line_no, raw_line in enumerate(lines, 1):
-        code = _strip_java_comments_and_strings(raw_line)
+        code = (
+            cleaned_lines[line_no - 1]
+            if cleaned_lines is not None and line_no <= len(cleaned_lines)
+            else _strip_java_comments_and_strings(raw_line)
+        )
         if not code.strip():
             continue
         loc = f"{filename}:{line_no}"
@@ -546,9 +591,11 @@ def audit_java_source(filename: str, source_text: str) -> list[Finding]:
                 )
             )
 
-        # 4. Explicit cursor skip / padding drift
-        if re.search(r"\bskipBytes\s*\(\s*[1-9]\d*\s*\)", code) or re.search(
-            r"\b(?:this\.)?pos\s*\+=\s*[1-9]\d*\s*;[^\n]*\bpad", raw_line, re.IGNORECASE
+        # 4. Explicit cursor skip / padding drift (includes cursor.skip(N), this.skip(N), skipBytes(N))
+        if (
+            re.search(r"\bskipBytes\s*\(\s*[1-9]\d*\s*\)", code)
+            or re.search(r"(?<![\w$])(?:[\w$]+\s*\.\s*)?skip\s*\(\s*(?:0[xX][0-9a-fA-F]+|[1-9]\d*)\s*\)", code)
+            or re.search(r"\b(?:this\.)?pos\s*\+=\s*[1-9]\d*\s*;[^\n]*\bpad", raw_line, re.IGNORECASE)
         ):
             findings.append(
                 Finding(
@@ -578,21 +625,22 @@ def audit_java_source(filename: str, source_text: str) -> list[Finding]:
 
 
 def scan_java_codecs(protocol_dir: pathlib.Path) -> tuple[list[dict[str, Any]], list[Finding]]:
-    """Scan all target Java protocol codec files under protocol_dir."""
+    """Scan all Java protocol files under protocol_dir (full rglob coverage)."""
     scanned_files: list[dict[str, Any]] = []
     all_findings: list[Finding] = []
     if not protocol_dir.exists():
         return scanned_files, all_findings
-    for path in sorted(protocol_dir.glob("*.java")):
-        if not JAVA_CODEC_PATTERN.match(path.name):
-            continue
+    for path in sorted(protocol_dir.rglob("*.java")):
         source = path.read_text(encoding="utf-8")
-        file_findings = audit_java_source(path.name, source)
+        cleaned = strip_comments_and_strings(source)
+        rel_name = path.relative_to(protocol_dir).as_posix()
+        file_findings = audit_java_source(rel_name, source, cleaned=cleaned)
         all_findings.extend(file_findings)
         scanned_files.append(
             {
-                "file": path.name,
+                "file": rel_name,
                 "lines": len(source.splitlines()),
+                "is_core_codec": bool(JAVA_CODEC_PATTERN.match(path.name)),
                 "finding_count": len(file_findings),
                 "status": "clean" if not file_findings else "flagged",
             }
@@ -728,8 +776,417 @@ def audit_layout_contract(sample: dict[str, Any]) -> list[Finding]:
     return findings
 
 
+def _find_custom_hud_writer(opaque_slots: list[dict[str, Any]]) -> str | None:
+    for slot in opaque_slots:
+        if slot.get("native_type") == "Apple::CustomHudOffset":
+            writer = slot.get("writer")
+            return str(writer) if writer is not None else None
+    return None
+
+
+def audit_schema_typetag_and_opaque(
+    schema_path: pathlib.Path,
+    role_codec_path: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Run l105_xray_layout to recompute hash16(nativeType) and collect OPAQUE_UNPROVEN blindspots."""
+    protocols = ET.parse(schema_path).getroot().findall("protocol")
+    xray_cards: list[dict[str, Any]] = []
+    typetag_drift: list[dict[str, Any]] = []
+    opaque_slots: list[dict[str, Any]] = []
+    total_objects = 0
+    for proto in protocols:
+        card = build_protocol_xray(proto)
+        xray_cards.append(card)
+        total_objects += int(card["object_count"])
+        typetag_drift.extend(card["typetag_drift"])
+        opaque_slots.extend(card["opaque_slots"])
+    hud_writer = _find_custom_hud_writer(opaque_slots)
+    hud_passthrough = (
+        inspect_custom_hud_offsets_passthrough(role_codec_path, schema_writer=hud_writer)
+        if role_codec_path is not None
+        else None
+    )
+    reason_counts = dict(sorted(Counter(slot["reason_category"] for slot in opaque_slots).items()))
+    unsupported_opcodes = sorted({int(slot["opcode"]) for slot in opaque_slots})
+    summary = {
+        "schema_path": schema_path.as_posix(),
+        "total_protocols": len(protocols),
+        "total_object_nodes": total_objects,
+        "matched_object_nodes": total_objects - len(typetag_drift),
+        "typetag_drift_count": len(typetag_drift),
+        "unsupported_slot_count": len(opaque_slots),
+        "unsupported_protocol_count": len(unsupported_opcodes),
+        "reason_categories": reason_counts,
+        "custom_hud_offsets_passthrough_detected": hud_passthrough is not None,
+    }
+    return {
+        "summary": summary,
+        "typetag_drift": typetag_drift,
+        "opaque_unproven_slots": {
+            "status": OPAQUE_UNPROVEN,
+            "unsupported_count": len(opaque_slots),
+            "unsupported_protocol_count": len(unsupported_opcodes),
+            "unsupported_opcodes": unsupported_opcodes,
+            "reason_categories": reason_counts,
+            "slots": opaque_slots,
+            "custom_hud_offsets_passthrough": hud_passthrough,
+        },
+        "xray_cards": xray_cards,
+    }
+
+
+def _render_drift_table(drifts: list[dict[str, Any]]) -> list[str]:
+    if not drifts:
+        return ["- 无 typeTag 漂移。"]
+    rows = [
+        "| Opcode | 协议类 | 字段路径 | nativeType | XML typeTag | hash16 复算 | Writer | 处置策略 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for item in drifts:
+        rows.append(
+            f"| `{item['opcode']}` | `{item['native_class']}` | `{item['field_path']}` "
+            f"| `{item['native_type']}` | `{item['xml_type_tag']}` | `{item['expected_hash16']}` "
+            f"| `{item['writer'] or '-'}` | `{item['action']}` |"
+        )
+    return rows
+
+
+def _render_reason_summary(reason_categories: dict[str, int]) -> list[str]:
+    rows = ["| 原因分类 | 数量 |", "| --- | --- |"]
+    for category, count in reason_categories.items():
+        rows.append(f"| `{category}` | `{count}` |")
+    return rows
+
+
+def _render_hud_boundary(hud: dict[str, Any] | None) -> list[str]:
+    if hud is None:
+        return ["- 未提供或未检出 `RolePlayerInfoNativeCodec.customHudOffsets` 透传边界。"]
+    return [
+        f"- 标注状态：`{hud['status']}`（已中止分支固定偏移累加）",
+        f"- 源码位置：`{hud['source_file']}` L{hud['line_start']}-L{hud['line_end']}",
+        f"- 涉及 Opcode：`{hud['opcodes']}`，元素类型 `{hud['value_native_type']}`"
+        f"（`hash16={hud['value_type_tag']}`，Writer=`{hud['writer'] or '-'}`）",
+        f"- 读取保护原文：`{hud['reason']}`",
+        f"- 写入透传字段：`{hud['passthrough_input_field']}`（{hud['write_behavior']}）",
+    ]
+
+
+def _render_opaque_slots_table(slots: list[dict[str, Any]]) -> list[str]:
+    if not slots:
+        return ["- 无 unsupported 盲区槽位。"]
+    rows = [
+        "| # | Opcode | 字段路径 | nativeType | Writer | 原因分类 | Reason 原文 | 状态 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for idx, slot in enumerate(slots, start=1):
+        rows.append(
+            f"| {idx} | `{slot['opcode']}` | `{slot['field_path']}` | `{slot['native_type']}` "
+            f"| `{slot['writer'] or '-'}` | `{slot['reason_category']}` "
+            f"| `{slot['reason']}` | `{slot['status']}` |"
+        )
+    return rows
+
+
+def render_xray_markdown(report: dict[str, Any]) -> str:
+    """Render typeTag drift and OPAQUE_UNPROVEN byte-layout X-ray report as Markdown."""
+    section = report["typetag_and_opaque"] if "typetag_and_opaque" in report else report
+    summary = section["summary"]
+    drifts = section["typetag_drift"]
+    opaque_section = section["opaque_unproven_slots"]
+    lines = [
+        "# L105 协议字节布局 X 光卡与 typeTag 复算报告",
+        "",
+        "## 1. 总览",
+        f"- 协议总数：`{summary['total_protocols']}`",
+        f"- `object` 节点总数：`{summary['total_object_nodes']}`"
+        f"（吻合 `{summary['matched_object_nodes']}`，漂移 `{summary['typetag_drift_count']}`）",
+        f"- `OPAQUE_UNPROVEN` 未证实槽位：`{summary['unsupported_slot_count']}` 处"
+        f"（涉及 `{summary['unsupported_protocol_count']}` 条协议）",
+        f"- `CustomHudOffsets` 原始字节透传边界："
+        f"`{'已检出' if summary['custom_hud_offsets_passthrough_detected'] else '未检出'}`",
+        "",
+        "## 2. typeTag 漂移清单（`typetag_drift`，只读告警）",
+    ]
+    lines.extend(_render_drift_table(drifts))
+    lines.extend(["", "## 3. 未证实盲区原因分类（`opaque_unproven_slots`）"])
+    lines.extend(_render_reason_summary(opaque_section["reason_categories"]))
+    lines.extend(["", "## 4. CustomHudOffsets 原始字节透传边界"])
+    lines.extend(_render_hud_boundary(opaque_section["custom_hud_offsets_passthrough"]))
+    lines.extend(
+        ["", f"## 5. 全部 {opaque_section['unsupported_count']} 处 unsupported 盲区清单"]
+    )
+    lines.extend(_render_opaque_slots_table(opaque_section["slots"]))
+    return "\n".join(lines) + "\n"
+
+
+def run_float_hazard_audit(
+    target_dir: pathlib.Path,
+    repo_root: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Run call-site IEEE-754 float hazard audit on target_dir (shared by main & pr1453 shim)."""
+    resolved_target = target_dir.resolve()
+    resolved_root = repo_root.resolve() if repo_root is not None else resolved_target
+    float_report = audit_float_hazards_in_directory(resolved_target, base_dir=resolved_root)
+    try:
+        target_display = resolved_target.relative_to(resolved_root).as_posix()
+    except ValueError:
+        target_display = resolved_target.as_posix()
+    return {
+        "checker": "L105",
+        "target_dir": target_display,
+        "scanned_files": float_report["scanned_files"],
+        "unprotected_float_count": float_report["unprotected_float_count"],
+        "write_before_validate_count": float_report["write_before_validate_count"],
+        "float_hazards": {
+            "total_float_bit_calls": float_report["total_float_bit_calls"],
+            "protected_float_count": float_report["protected_float_count"],
+            "unprotected_float_count": float_report["unprotected_float_count"],
+            "write_before_validate_count": float_report["write_before_validate_count"],
+            "by_risk_type": float_report["by_risk_type"],
+            "findings": float_report["findings"],
+        },
+    }
+
+
+def run_primitive_contract_audit(
+    protocol_dir: pathlib.Path,
+    repo_root: pathlib.Path | None = None,
+    checker_name: str = "l105_struct_alignment_checker_pr1456",
+) -> dict[str, Any]:
+    """Run cross-codec primitive contract matrix audit (shared by main & pr1456 shim)."""
+    resolved_dir = protocol_dir.resolve()
+    if not resolved_dir.is_dir():
+        raise FileNotFoundError(f"Protocol directory does not exist: {resolved_dir}")
+    resolved_root = repo_root.resolve() if repo_root is not None else None
+    matrix = build_primitive_contract_matrix(resolved_dir, resolved_root)
+    divergences = matrix["divergences"]
+    protocol_label = (
+        resolved_dir.relative_to(resolved_root).as_posix()
+        if resolved_root is not None and resolved_dir.is_relative_to(resolved_root)
+        else resolved_dir.as_posix()
+    )
+    return {
+        "checker": checker_name,
+        "protocol_dir": protocol_label,
+        "status": "divergent" if divergences else "consistent",
+        "divergence_count": len(divergences),
+        "divergences": divergences,
+        "primitive_contract_matrix": matrix,
+    }
+
+
+def audit_endian_skip_shift_source(
+    source: str,
+    file_path: str,
+    cleaned: str | None = None,
+) -> tuple[list[EndianFinding], list[SkipFinding], list[ShiftFinding]]:
+    """Run endian, magic-skip, and signed-shift rules sharing a single lexer cleaning pass."""
+    clean_source = cleaned if cleaned is not None else strip_comments_and_strings(source)
+    return (
+        audit_bytebuffer_endian(source, file_path, cleaned=clean_source),
+        audit_magic_skips(source, file_path, cleaned=clean_source),
+        audit_signed_shifts(source, file_path, cleaned=clean_source),
+    )
+
+
+def _build_wire_layout_sample(
+    entity_id: str,
+    name: str,
+    fields: list[FieldSpec],
+) -> dict[str, Any]:
+    sample_fields: list[dict[str, Any]] = []
+    observed_fields: list[dict[str, Any]] = []
+    obs_offset = 0
+    for field in fields:
+        w_sz, _, _, _ = _field_specs(field)
+        f_off = field.wire_offset if field.wire_offset is not None else obs_offset
+        f_bytes = field.wire_bytes if field.wire_bytes is not None else w_sz
+        sample_fields.append(
+            {
+                "name": field.name,
+                "kind": field.kind,
+                "type": field.scalar_type,
+                "type_tag": field.type_tag,
+            }
+        )
+        obs_entry: dict[str, Any] = {
+            "name": field.name,
+            "wire_offset": f_off,
+            "wire_bytes": f_bytes,
+        }
+        if field.kind == "date" and field.type_tag:
+            obs_entry["type_tag"] = int(field.type_tag)
+        observed_fields.append(obs_entry)
+        obs_offset = f_off + f_bytes
+    return {
+        "audit_kind": "wire_layout",
+        "id": entity_id,
+        "name": name,
+        "fields": sample_fields,
+        "observed_fields": observed_fields,
+    }
+
+
+def _audit_schema_and_skip_layout_contracts(
+    structured_records: list[dict[str, Any]],
+    nested_object_records: list[dict[str, Any]],
+    scalar_records: list[dict[str, Any]],
+    magic_skips: list[SkipFinding],
+) -> tuple[list[Finding], list[Finding]]:
+    """Feed schema wire/DateTime contracts and Java fixed-skip samples into audit_layout_contract()."""
+    schema_layout_findings: list[Finding] = []
+    for rec in structured_records:
+        if rec["fields"]:
+            sample = _build_wire_layout_sample(
+                f"xml:opcode:{rec['opcode']}", rec["native_class"], rec["fields"]
+            )
+            schema_layout_findings.extend(audit_layout_contract(sample))
+    for rec in nested_object_records:
+        if rec["fields"]:
+            sample = _build_wire_layout_sample(
+                f"xml:object:{rec['opcode']}:{rec['path']}",
+                rec["native_type"] or rec["path"],
+                rec["fields"],
+            )
+            schema_layout_findings.extend(audit_layout_contract(sample))
+    for rec in scalar_records:
+        if rec["fields"]:
+            sample = _build_wire_layout_sample(
+                f"scalar:opcode:{rec['opcode']}", rec["class_name"], rec["fields"]
+            )
+            schema_layout_findings.extend(audit_layout_contract(sample))
+
+    skip_layout_findings: list[Finding] = []
+    for item in magic_skips:
+        sample = {
+            "audit_kind": "wire_layout",
+            "id": f"java_skip:{item.file}:{item.line}",
+            "name": f"{item.file}:L{item.line}",
+            "fields": [
+                {"name": "cursor_before_skip", "kind": "scalar", "type": "u8"},
+                {"name": "field_after_skip", "kind": "scalar", "type": "u8"},
+            ],
+            "observed_fields": [
+                {"name": "cursor_before_skip", "wire_offset": 0, "wire_bytes": 1},
+                {
+                    "name": "field_after_skip",
+                    "wire_offset": 1 + item.skip_bytes,
+                    "wire_bytes": 1,
+                },
+            ],
+        }
+        skip_layout_findings.extend(audit_layout_contract(sample))
+    return schema_layout_findings, skip_layout_findings
+
+
+def _scan_java_repository_once(
+    java_proto_dir: pathlib.Path,
+    repo_root: pathlib.Path,
+) -> tuple[
+    list[dict[str, Any]],
+    list[Finding],
+    dict[str, Any],
+    dict[str, Any],
+    dict[str, Any],
+    list[SkipFinding],
+]:
+    """Single-read, single-clean pass across all protocol Java files for all Java sub-engines."""
+    java_files = sorted(java_proto_dir.rglob("*.java")) if java_proto_dir.exists() else []
+    scanned_java_files: list[dict[str, Any]] = []
+    java_findings: list[Finding] = []
+    primitive_sources: list[tuple[str, str, str]] = []
+    float_findings_all: list[dict[str, Any]] = []
+    float_total_calls = 0
+    float_protected_count = 0
+    all_endian: list[EndianFinding] = []
+    all_skips: list[SkipFinding] = []
+    all_shifts: list[ShiftFinding] = []
+
+    for path in java_files:
+        source = path.read_text(encoding="utf-8")
+        cleaned = strip_comments_and_strings(source)
+        proto_rel = path.relative_to(java_proto_dir).as_posix()
+        try:
+            repo_rel = path.relative_to(repo_root).as_posix()
+        except ValueError:
+            repo_rel = path.as_posix()
+
+        primitive_sources.append((path.stem, repo_rel, source))
+
+        float_res = audit_float_hazards_in_source(source, repo_rel)
+        float_total_calls += int(float_res["total_calls"])
+        float_protected_count += int(float_res["protected_count"])
+        float_findings_all.extend(float_res["findings"])
+
+        endian_hits, skip_hits, shift_hits = audit_endian_skip_shift_source(
+            source, proto_rel, cleaned=cleaned
+        )
+        all_endian.extend(endian_hits)
+        all_skips.extend(skip_hits)
+        all_shifts.extend(shift_hits)
+
+        file_findings = audit_java_source(
+            proto_rel, source, cleaned=cleaned, float_result=float_res
+        )
+        java_findings.extend(file_findings)
+        scanned_java_files.append(
+            {
+                "file": proto_rel,
+                "lines": len(source.splitlines()),
+                "is_core_codec": bool(JAVA_CODEC_PATTERN.match(path.name)),
+                "finding_count": len(file_findings),
+                "status": "clean" if not file_findings else "flagged",
+            }
+        )
+
+    float_findings_all.sort(key=lambda item: (item["file"], item["line"], item["api"]))
+    unprotected_float = sum(
+        1 for item in float_findings_all if item["risk_type"] == RISK_UNVALIDATED
+    )
+    write_before_float = sum(
+        1 for item in float_findings_all if item["risk_type"] == RISK_WRITE_BEFORE_CHECK
+    )
+    float_hazards_section: dict[str, Any] = {
+        "scanned_files": len(java_files),
+        "total_float_bit_calls": float_total_calls,
+        "protected_float_count": float_protected_count,
+        "unprotected_float_count": unprotected_float,
+        "write_before_validate_count": write_before_float,
+        "by_risk_type": {
+            RISK_UNVALIDATED: unprotected_float,
+            RISK_WRITE_BEFORE_CHECK: write_before_float,
+        },
+        "findings": float_findings_all,
+    }
+
+    primitive_matrix = build_primitive_contract_matrix_from_sources(primitive_sources)
+    primitive_matrix["status"] = "divergent" if primitive_matrix["divergences"] else "consistent"
+    primitive_matrix["divergence_count"] = len(primitive_matrix["divergences"])
+
+    unaligned_skips = sum(1 for item in all_skips if item.alignment_tier == "unaligned")
+    endian_skip_shift_section: dict[str, Any] = {
+        "files_scanned": len(java_files),
+        "bb_numeric_be_count": len(all_endian),
+        "magic_skips_count": len(all_skips),
+        "signed_shift_byte_extract_count": len(all_shifts),
+        "unaligned_skips_count": unaligned_skips,
+        "bb_numeric_be": [asdict(item) for item in all_endian],
+        "magic_skips": [asdict(item) for item in all_skips],
+        "signed_shift_byte_extract": [asdict(item) for item in all_shifts],
+    }
+
+    return (
+        scanned_java_files,
+        java_findings,
+        float_hazards_section,
+        primitive_matrix,
+        endian_skip_shift_section,
+        all_skips,
+    )
+
+
 def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
-    """Run full L105 audit on the repository and return JSON-serializable report dictionary."""
+    """Run unified L105 audit across all four sub-engines and return JSON-serializable report."""
     t0 = time.perf_counter()
     res_dir = repo_root / "server-source" / "src" / "main" / "resources"
     xml_path = res_dir / "native_structured_schema.xml"
@@ -737,6 +1194,7 @@ def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
     p12_path = res_dir / "p12_s2c_catalog.tsv"
     pad_doc_path = repo_root / "tools" / "P14_PAD_CATALOG.md"
     java_proto_dir = repo_root / "server-source" / "src" / "main" / "java" / "org" / "jfzr" / "protocol"
+    role_codec_path = java_proto_dir / "RolePlayerInfoNativeCodec.java"
 
     structured_records, nested_object_records = parse_structured_schema(xml_path)
     scalar_records, scalar_row_count = parse_scalar_schema(scalar_path)
@@ -797,16 +1255,56 @@ def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
     nested_total_padding_bytes = sum(c["msvc_x86_total_padding"] for c in nested_padded_cards)
 
     schema_findings = cross_check_scalar_vs_structured(scalar_records, structured_records)
-    scanned_java_files, java_findings = scan_java_codecs(java_proto_dir)
+    typetag_and_opaque = audit_schema_typetag_and_opaque(
+        xml_path, role_codec_path=role_codec_path if role_codec_path.is_file() else None
+    )
+    (
+        scanned_java_files,
+        java_findings,
+        float_hazards_section,
+        primitive_matrix,
+        endian_skip_shift_section,
+        all_skips,
+    ) = _scan_java_repository_once(java_proto_dir, repo_root)
+
+    schema_layout_findings, skip_layout_findings = _audit_schema_and_skip_layout_contracts(
+        structured_records, nested_object_records, scalar_records, all_skips
+    )
+    layout_contract_findings = schema_layout_findings + skip_layout_findings
 
     xml_opcodes = {rec["opcode"] for rec in structured_records}
     scalar_opcodes = {rec["opcode"] for rec in scalar_records}
     p12_opcodes = set(p12_catalog.keys())
 
+    typetag_drift_warning_count = int(typetag_and_opaque["summary"]["typetag_drift_count"])
+    opaque_unproven_slot_count = int(typetag_and_opaque["summary"]["unsupported_slot_count"])
+    float_hazard_count = int(float_hazards_section["unprotected_float_count"]) + int(
+        float_hazards_section["write_before_validate_count"]
+    )
+    primitive_divergence_count = int(primitive_matrix["divergence_count"])
+    endian_skip_shift_finding_count = (
+        int(endian_skip_shift_section["bb_numeric_be_count"])
+        + int(endian_skip_shift_section["magic_skips_count"])
+        + int(endian_skip_shift_section["signed_shift_byte_extract_count"])
+    )
+    java_non_dup_finding_count = sum(
+        1
+        for f in java_findings
+        if f.rule_id not in ("L105-FLOAT-001", "L105-FLOAT-002", "L105-PAD-001")
+    )
+    blocking_finding_count = (
+        len(schema_findings)
+        + len(schema_layout_findings)
+        + java_non_dup_finding_count
+        + float_hazard_count
+        + primitive_divergence_count
+        + endian_skip_shift_finding_count
+    )
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     return {
         "tool": "l105_struct_alignment_checker",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "repo_root": str(repo_root.resolve()),
         "elapsed_ms": elapsed_ms,
         "summary": {
@@ -825,11 +1323,25 @@ def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
             "xray_coverage_ratio": 1.0 if (xml_cards and scalar_cards) else 0.0,
             "java_codecs_scanned": len(scanned_java_files),
             "schema_finding_count": len(schema_findings),
+            "layout_contract_finding_count": len(layout_contract_findings),
+            "schema_layout_contract_finding_count": len(schema_layout_findings),
             "java_finding_count": len(java_findings),
-            "total_finding_count": len(schema_findings) + len(java_findings),
+            "float_hazard_count": float_hazard_count,
+            "primitive_divergence_count": primitive_divergence_count,
+            "endian_skip_shift_finding_count": endian_skip_shift_finding_count,
+            "typetag_drift_warning_count": typetag_drift_warning_count,
+            "opaque_unproven_slot_count": opaque_unproven_slot_count,
+            "readonly_warning_count": typetag_drift_warning_count,
+            "blocking_finding_count": blocking_finding_count,
+            "total_finding_count": blocking_finding_count,
         },
         "p14_pad_catalog_clarification": p14_pad_clarification,
         "schema_cross_check_findings": [asdict(f) for f in schema_findings],
+        "layout_contract_findings": [asdict(f) for f in layout_contract_findings],
+        "typetag_and_opaque": typetag_and_opaque,
+        "float_hazards": float_hazards_section,
+        "primitive_contract_matrix": primitive_matrix,
+        "endian_skip_shift": endian_skip_shift_section,
         "java_static_audit": {
             "protocol_dir": str(java_proto_dir),
             "scanned_files": scanned_java_files,
@@ -845,14 +1357,15 @@ def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Pure-stdlib L105 cross-ABI struct alignment, endianness, and padding checker."
+        description="Pure-stdlib L105 unified cross-ABI struct alignment, endianness, and protocol auditor."
     )
     parser.add_argument("--repo", default=".", help="Path to kritika_zero repository root.")
     parser.add_argument("--json-out", default="", help="Optional path to write full JSON report.")
+    parser.add_argument("--xray-out", default="", help="Optional path to write Markdown X-ray card.")
     parser.add_argument(
         "--fail-on-finding",
         action="store_true",
-        help="Exit non-zero if any schema or Java static audit finding is detected.",
+        help="Exit non-zero if any blocking schema, layout, or Java static audit finding is detected.",
     )
     args = parser.parse_args(argv)
 
@@ -864,13 +1377,20 @@ def main(argv: list[str] | None = None) -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+    if args.xray_out:
+        xray_path = pathlib.Path(args.xray_out)
+        xray_path.parent.mkdir(parents=True, exist_ok=True)
+        xray_path.write_text(render_xray_markdown(report), encoding="utf-8")
+
     s = report["summary"]
     print(
         f"[L105] xml={s['xml_protocol_count']} nested_objects={s['nested_object_count']} "
         f"scalar={s['scalar_protocol_count']} p12={s['p12_s2c_catalog_count']} "
-        f"msvc_x86_padded={s['xml_msvc_x86_padded_protocol_count']}({s['xml_msvc_x86_total_padding_bytes']}B) "
-        f"java_codecs={s['java_codecs_scanned']} findings={s['total_finding_count']} "
-        f"elapsed_ms={report['elapsed_ms']}"
+        f"java_codecs={s['java_codecs_scanned']} "
+        f"float={s['float_hazard_count']} primitive_div={s['primitive_divergence_count']} "
+        f"endian_skip_shift={s['endian_skip_shift_finding_count']} "
+        f"typetag_warn={s['typetag_drift_warning_count']} opaque={s['opaque_unproven_slot_count']} "
+        f"findings={s['total_finding_count']} elapsed_ms={report['elapsed_ms']}"
     )
     if args.fail_on_finding and s["total_finding_count"] > 0:
         return 1
