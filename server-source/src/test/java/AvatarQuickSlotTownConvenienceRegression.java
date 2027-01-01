@@ -1029,10 +1029,11 @@ public final class AvatarQuickSlotTownConvenienceRegression {
               + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT,"
               + " ActionListId TEXT, StageDefaultActionId TEXT, VillageDefaultActionId TEXT,"
               + " DefaultCustomizing_SelectedSkinColorIndex INTEGER DEFAULT 0,"
-              + " BaseStatusId TEXT DEFAULT '', DefaultQuest TEXT DEFAULT '')");
+              + " BaseStatusId TEXT DEFAULT '', DefaultQuest TEXT DEFAULT '',"
+              + " EquipCategories TEXT DEFAULT '')");
       st.execute(
           "INSERT OR REPLACE INTO ClassInfo VALUES"
-              + "(1,'WARRIOR','1','WarriorAction','Idle','VillageIdle',0,'','')");
+              + "(1,'WARRIOR','1','WarriorAction','Idle','VillageIdle',0,'','','AVATAR_CLASS_1|AVATAR_ALL')");
       st.execute(
           "CREATE TABLE IF NOT EXISTS ItemInfo("
               + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT,"
@@ -1043,13 +1044,17 @@ public final class AvatarQuickSlotTownConvenienceRegression {
               + " MaxPossessionLimit INTEGER DEFAULT 0, src_file TEXT DEFAULT '',"
               + " EquipInfo_BaseStatusId TEXT DEFAULT '',"
               + " EquipInfo_PetInfoId TEXT DEFAULT '',"
-              + " EquipInfo_EquipmentSetInfoId TEXT DEFAULT '')");
+              + " EquipInfo_EquipmentSetInfoId TEXT DEFAULT '',"
+              + " EquipInfo_EquipCategory TEXT DEFAULT '',"
+              + " EquipInfo_LimitLevel TEXT DEFAULT '',"
+              + " StatusCondition_key TEXT DEFAULT '')");
       st.execute(
           "INSERT OR REPLACE INTO ItemInfo(row_id,Id,InventoryTab,EquipInfo_EquipPart,"
-              + "EquipInfo_Status_key,EquipInfo_Status_value) VALUES"
-              + "(1,'AVATAR_FACE_A','AVATAR_TAB','FACE','AttackPower','50.0'),"
-              + "(2,'AVATAR_HEAD_A','AVATAR_TAB','HEAD','AttackPower','120.0'),"
-              + "(3,'AVATAR_BACK_LOCKED','AVATAR_TAB','BACK','AttackPower','80.0')");
+              + "EquipInfo_Status_key,EquipInfo_Status_value,"
+              + "EquipInfo_EquipCategory,EquipInfo_LimitLevel,StatusCondition_key) VALUES"
+              + "(1,'AVATAR_FACE_A','AVATAR_TAB','FACE','AttackPower','50.0','AVATAR_CLASS_1','(1,70)',''),"
+              + "(2,'AVATAR_HEAD_A','AVATAR_TAB','HEAD','AttackPower','120.0','AVATAR_CLASS_1','(1,70)',''),"
+              + "(3,'AVATAR_BACK_LOCKED','AVATAR_TAB','BACK','AttackPower','80.0','AVATAR_CLASS_1','(1,70)','')");
       st.execute("INSERT OR REPLACE INTO account(id,login,password_hash) VALUES(10,'SyncAcc','')");
       st.execute(
           "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
@@ -1141,6 +1146,8 @@ public final class AvatarQuickSlotTownConvenienceRegression {
       hero.playerSerial(20101);
       hero.villageEntry(true);
       hero.combatPlayerHp(1000.0);
+      ctx.sessions().add(hero);
+      ctx.sessions().claimAccountOwnership(hero);
 
       // Register slot 0 -> FACE (in bag), slot 1 -> HEAD (currently in p3_worn tab=1)
       List<Packet> reg0 =
@@ -1196,6 +1203,18 @@ public final class AvatarQuickSlotTownConvenienceRegression {
       check(hasOpcode(equipBagOut, 8730), "valid 0x951F WearSync emits 0x221A (8730) status bundle");
       String revAfterBagEquip = hero.actorStatusPublishedRevision();
       check(revAfterBagEquip != null && !revAfterBagEquip.isEmpty(), "actorStatusPublishedRevision set after equip");
+
+      // Idempotent re-equip of already-worn slot 0 emits no redundant 60812 or WearSync frames
+      List<Packet> idempotentOut =
+          tryHandleAndDrain(
+              ctx, hero, ch, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT, encodeEquipReq(0));
+      check(decodeEquipResult(findOpcode(idempotentOut, 0x1E1F)) == 0, "idempotent 0x951F returns Result=0");
+      check(!hasOpcode(idempotentOut, 60812)
+              && !hasOpcode(idempotentOut, 56648)
+              && !hasOpcode(idempotentOut, 48117)
+              && !hasOpcode(idempotentOut, 16326)
+              && !hasOpcode(idempotentOut, 8730),
+          "idempotent 0x951F with no wear change emits zero 60812/WearSync frames");
 
       // PR1-C: Move attribute avatar from p3_worn tab=1 -> empty tab=2 (syncedSlots empty, wearChanged=true!)
       List<Packet> moveTabOut =
