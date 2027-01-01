@@ -14,7 +14,7 @@ import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import org.jfzr.expansion.l025.L025ParallelMazeRuntime_PR1403;
-import org.jfzr.expansion.l025.L025ParallelMazeStore_PR1403;
+import org.jfzr.expansion.l025.L025ParallelMazeStore;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.RoleDynamicNativeCodec;
 import org.jfzr.protocol.RoleProtocolDefaults;
@@ -38,6 +38,8 @@ public final class L025ParallelMazeRuntimeTest {
       testTimeoutPenaltyAndReplayIdempotency(jdbcUrl, maze);
       testOverflowSafetyAndDiscontinuousTypeTwo(jdbcUrl, maze);
       testReopenPersistenceAndNativeCodecRoundTrip(jdbcUrl);
+      testCallerTransaction(jdbcUrl, maze);
+      testUnfinishedProgressWrite(jdbcUrl, maze);
       System.out.println("L025ParallelMazeRuntimeTest PASS: " + assertions + " assertions");
     } finally {
       Files.deleteIfExists(dbPath);
@@ -46,9 +48,8 @@ public final class L025ParallelMazeRuntimeTest {
 
   private static void testRouteAdvanceSecretBossAndInTimeClear(
       String jdbcUrl, StageReferences.Maze maze) throws Exception {
-    L025ParallelMazeStore_PR1403 store = new L025ParallelMazeStore_PR1403();
     var policy = new L025ParallelMazeRuntime_PR1403.SecretBossPolicy(40, 1.0, "_SECRET", "BUNDLE_SECRET_01");
-    L025ParallelMazeRuntime_PR1403 runtime = new L025ParallelMazeRuntime_PR1403(store, policy);
+    L025ParallelMazeRuntime_PR1403 runtime = new L025ParallelMazeRuntime_PR1403(policy);
     ParallelMazeRules.Route route = buildRoute(maze, 5);
     Random rng = new Random(42L);
     long startNs = 1_000_000_000L;
@@ -101,9 +102,8 @@ public final class L025ParallelMazeRuntimeTest {
 
   private static void testTimeoutPenaltyAndReplayIdempotency(
       String jdbcUrl, StageReferences.Maze maze) throws Exception {
-    L025ParallelMazeStore_PR1403 store = new L025ParallelMazeStore_PR1403();
     var policy = new L025ParallelMazeRuntime_PR1403.SecretBossPolicy(50, 0.0, "_SECRET", "");
-    L025ParallelMazeRuntime_PR1403 runtime = new L025ParallelMazeRuntime_PR1403(store, policy);
+    L025ParallelMazeRuntime_PR1403 runtime = new L025ParallelMazeRuntime_PR1403(policy);
     ParallelMazeRules.Route route = buildRoute(maze, 10);
     Random rng = new Random(7L);
     long startNs = 5_000_000_000L;
@@ -131,7 +131,7 @@ public final class L025ParallelMazeRuntimeTest {
       check(replayInMem.totalAbilityPoint() == 13, "abilityPoint unchanged after in-memory replay");
 
       // Simulated restart replay with fresh runtime instance (run not in memory)
-      L025ParallelMazeRuntime_PR1403 restarted = new L025ParallelMazeRuntime_PR1403(store, policy);
+      L025ParallelMazeRuntime_PR1403 restarted = new L025ParallelMazeRuntime_PR1403(policy);
       var replayRestart = restarted.settleRunAtomic(conn, 1001, "run-timeout-1", true, lateNs);
       check(!replayRestart.newlySettled(), "post-restart replay blocked by SQLite PK");
       check(replayRestart.abilityPointGranted() == 0, "post-restart replay grants 0 ability points");
@@ -142,8 +142,7 @@ public final class L025ParallelMazeRuntimeTest {
 
   private static void testOverflowSafetyAndDiscontinuousTypeTwo(
       String jdbcUrl, StageReferences.Maze maze) throws Exception {
-    L025ParallelMazeStore_PR1403 store = new L025ParallelMazeStore_PR1403();
-    L025ParallelMazeRuntime_PR1403 runtime = new L025ParallelMazeRuntime_PR1403(store);
+    L025ParallelMazeRuntime_PR1403 runtime = new L025ParallelMazeRuntime_PR1403();
     ParallelMazeRules.Route route = buildRoute(maze, 105);
     Random rng = new Random(99L);
     long startNs = 10_000_000_000L;
@@ -159,16 +158,15 @@ public final class L025ParallelMazeRuntimeTest {
       var settled = runtime.settleRunAtomic(conn, 1001, "run-type1-overflow", true, startNs + 10_000_000_000L);
       check(settled.newlySettled() && settled.mazeTypeKey() == 1, "type 1 settled");
       check(settled.maxClearStep() == 105 && settled.totalAbilityPoint() == 10, "type 1 progress saved");
-      store.upsertNightmareProgress(conn, 1001, 12, 2, System.currentTimeMillis());
+      L025ParallelMazeStore.advanceNightmareProgress(conn, 1001, 12, 2, System.currentTimeMillis());
     }
   }
 
   @SuppressWarnings("unchecked")
   private static void testReopenPersistenceAndNativeCodecRoundTrip(String jdbcUrl) throws Exception {
     // Open brand-new connection (simulating full server restart)
-    L025ParallelMazeStore_PR1403 freshStore = new L025ParallelMazeStore_PR1403();
     try (Connection reopened = DriverManager.getConnection(jdbcUrl)) {
-      Map<String, Object> overrides = freshStore.buildRoleDynamicOverrides(reopened, 1001);
+      Map<String, Object> overrides = L025ParallelMazeStore.buildRoleDynamicOverrides(reopened, 1001);
       List<Map<String, Object>> mazeInfos = (List<Map<String, Object>>) overrides.get("ParallelMazeInfos");
       check(mazeInfos.size() == 2, "both discontinuous mazeTypeKeys restored after SQLite reopen");
       check(((Long) mazeInfos.get(0).get("Key")) == 0L, "first entry Key=0");
@@ -204,12 +202,67 @@ public final class L025ParallelMazeRuntimeTest {
           "RoleDynamicNativeCodec decoded NightmareStageSpecificInfo matches");
 
       // Verify default Nightmare fallback (-1, -1) for character with no rows
-      Map<String, Object> emptyOverrides = freshStore.buildRoleDynamicOverrides(reopened, 9999);
+      Map<String, Object> emptyOverrides = L025ParallelMazeStore.buildRoleDynamicOverrides(reopened, 9999);
       Map<String, Object> emptyNightmare =
           (Map<String, Object>) emptyOverrides.get("NightmareStageSpecificInfo");
       check(((Long) emptyNightmare.get("ClearFloorNumber")) == -1L
           && ((Long) emptyNightmare.get("RetryCount")) == -1L,
           "default NightmareStageSpecificInfo is -1/-1");
+    }
+  }
+
+  private static void testCallerTransaction(String jdbcUrl, StageReferences.Maze maze) throws Exception {
+    var runtime = new L025ParallelMazeRuntime_PR1403();
+    var route = buildRoute(maze, 5);
+    String runId = "caller-owned-maze";
+    int owner = 1011;
+    long start = 1_000_000_000L;
+    runtime.bindRun(runId, owner, route, start);
+    runtime.advanceSector(runId, 100, new Random(93L));
+    try (Connection conn = DriverManager.getConnection(jdbcUrl)) {
+      conn.setAutoCommit(false);
+      var provisional = runtime.settleRunAtomic(conn, owner, runId, true, start + 60_000_000_000L);
+      check(provisional.newlySettled(), "valid settlement joins the caller transaction");
+      conn.rollback();
+      check(L025ParallelMazeStore.findRunSettlement(conn, owner, runId) == null,
+          "cancelling the caller transaction leaves no durable receipt");
+      var retry = runtime.settleRunAtomic(conn, owner, runId, true, start + 60_000_000_000L);
+      check(retry.newlySettled() && retry.totalAbilityPoint() == 10, "cancelled clear can be completed again");
+      conn.commit();
+    }
+    try (Connection reopened = DriverManager.getConnection(jdbcUrl)) {
+      var replay = runtime.settleRunAtomic(reopened, owner, runId, true, start + 60_000_000_000L);
+      check(!replay.newlySettled() && replay.totalAbilityPoint() == 10, "committed clear only pays once");
+    }
+  }
+
+  private static void testUnfinishedProgressWrite(String jdbcUrl, StageReferences.Maze maze) throws Exception {
+    var runtime = new L025ParallelMazeRuntime_PR1403();
+    var route = buildRoute(maze, 5);
+    String runId = "maze-storage-retry";
+    int owner = 1012;
+    runtime.bindRun(runId, owner, route, 0L);
+    runtime.advanceSector(runId, 100, new Random(94L));
+    try (Connection conn = DriverManager.getConnection(jdbcUrl); var sql = conn.createStatement()) {
+      conn.setAutoCommit(false);
+      L025ParallelMazeStore.upsertNightmareProgress(conn, owner, 8, 2, 4200L);
+      sql.execute("""
+          CREATE TEMP TRIGGER unavailable_maze_progress BEFORE INSERT ON l025_parallel_maze_progress
+          BEGIN SELECT RAISE(ABORT, 'maze progress temporarily unavailable'); END
+          """);
+      try {
+        runtime.settleRunAtomic(conn, owner, runId, true, 60_000_000_000L);
+        throw new AssertionError("a failed progress write cannot yield a completed settlement");
+      } catch (java.sql.SQLException failure) {
+        check(failure.getMessage().contains("maze progress temporarily unavailable"), "original storage error reported");
+      }
+      check(L025ParallelMazeStore.findRunSettlement(conn, owner, runId) == null, "unfinished settlement has no receipt");
+      check(L025ParallelMazeStore.loadNightmareProgress(conn, owner).updatedAt() == 4200L,
+          "unrelated caller write survives a failed settlement");
+      sql.execute("DROP TRIGGER unavailable_maze_progress");
+      var complete = runtime.settleRunAtomic(conn, owner, runId, true, 60_000_000_000L);
+      check(complete.newlySettled() && complete.totalAbilityPoint() == 10, "restored storage completes original clear");
+      conn.commit();
     }
   }
 

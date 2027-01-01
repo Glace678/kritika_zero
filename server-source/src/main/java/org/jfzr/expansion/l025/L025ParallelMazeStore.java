@@ -10,6 +10,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -76,6 +77,47 @@ public final class L025ParallelMazeStore {
   public record NightmareProgress(
       int characterId, int clearFloorNumber, int retryCount, long updatedAt) {}
 
+  @FunctionalInterface
+  interface Settlement<T> {
+    T apply() throws SQLException;
+  }
+
+  /** A lobby-owned transaction survives a failed maze settlement; only the maze's work rolls back. */
+  static <T> T inSettlement(Connection conn, Settlement<T> operation) throws SQLException {
+    boolean own = conn.getAutoCommit();
+    Savepoint start = null;
+    if (own) {
+      conn.setAutoCommit(false);
+    } else {
+      start = conn.setSavepoint();
+    }
+    try {
+      T result = operation.apply();
+      if (own) {
+        conn.commit();
+      } else {
+        conn.releaseSavepoint(start);
+      }
+      return result;
+    } catch (SQLException | RuntimeException failure) {
+      try {
+        if (own) {
+          conn.rollback();
+        } else {
+          conn.rollback(start);
+          conn.releaseSavepoint(start);
+        }
+      } catch (SQLException rollbackFailure) {
+        failure.addSuppressed(rollbackFailure);
+      }
+      throw failure;
+    } finally {
+      if (own) {
+        conn.setAutoCommit(true);
+      }
+    }
+  }
+
   public static void ensureSchema(Connection conn) throws SQLException {
     Objects.requireNonNull(conn, "conn");
     try (Statement st = conn.createStatement()) {
@@ -102,6 +144,24 @@ public final class L025ParallelMazeStore {
             characterId, mazeTypeKey, rs.getInt(1), rs.getInt(2), rs.getLong(3));
       }
     }
+  }
+
+  /** Settle one clear: never replace the best step with an earlier step, or exceed the point cap. */
+  static MazeProgress awardMazeProgress(
+      Connection conn, int characterId, int mazeTypeKey, int clearedStep, int points, int cap,
+      long updatedAt) throws SQLException {
+    if (clearedStep < 0 || points < 0 || cap <= 0) {
+      throw new IllegalArgumentException("Invalid maze progress update parameters");
+    }
+    MazeProgress previous = loadMazeProgress(conn, characterId, mazeTypeKey);
+    int step = Math.max(previous.maxClearStep(), clearedStep);
+    int ability = cappedPoints(previous.abilityPoint(), points, cap);
+    upsertMazeProgress(conn, characterId, mazeTypeKey, step, ability, updatedAt);
+    return new MazeProgress(characterId, mazeTypeKey, step, ability, updatedAt);
+  }
+
+  static int cappedPoints(int base, int delta, int cap) {
+    return (int) Math.clamp((long) base + delta, 0L, (long) cap);
   }
 
   public static List<MazeProgress> loadAllMazeProgress(Connection conn, int characterId)
@@ -226,6 +286,34 @@ public final class L025ParallelMazeStore {
               characterId, DEFAULT_NIGHTMARE_FLOOR, DEFAULT_NIGHTMARE_RETRY, 0L);
         }
         return new NightmareProgress(characterId, rs.getInt(1), rs.getInt(2), rs.getLong(3));
+      }
+    }
+  }
+
+  /** Keep the furthest floor; retries and timestamp belong to the current run. */
+  public static NightmareProgress advanceNightmareProgress(
+      Connection conn, int characterId, int floor, int retries, long updatedAt) throws SQLException {
+    validateCharacterId(characterId);
+    ensureSchema(conn);
+    String sql = """
+        INSERT INTO l025_nightmare_progress(character_id, clear_floor_number, retry_count, updated_at)
+        VALUES(?, ?, ?, ?)
+        ON CONFLICT(character_id) DO UPDATE SET
+          clear_floor_number = MAX(clear_floor_number, excluded.clear_floor_number),
+          retry_count = excluded.retry_count,
+          updated_at = excluded.updated_at
+        RETURNING clear_floor_number
+        """;
+    try (PreparedStatement update = conn.prepareStatement(sql)) {
+      update.setInt(1, characterId);
+      update.setInt(2, floor);
+      update.setInt(3, retries);
+      update.setLong(4, updatedAt);
+      try (ResultSet row = update.executeQuery()) {
+        if (!row.next()) {
+          throw new SQLException("Maze floor update returned no progress for character " + characterId);
+        }
+        return new NightmareProgress(characterId, row.getInt(1), retries, updatedAt);
       }
     }
   }

@@ -1,5 +1,5 @@
 /* 【模块职责】维护平行迷宫局内路线绑定、安全防溢出积分推进、秘境 Boss 彩蛋判定与原子幂等结算。
- * 【上游入口与下游输出】入图/过扇区/结算调用本运行时；下游读写 L025ParallelMazeStore_PR1403 并复用 ParallelMazeRules。
+ * 【上游入口与下游输出】入图/过扇区/结算调用本运行时；下游读写 L025ParallelMazeStore 并复用 ParallelMazeRules。
  * 【线程模型与不变量】ConcurrentHashMap 配合单局锁串行推进；不猜测道具积分，结算单事务提交并按 (character_id, run_id) 幂等。
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更推进或结算规则后运行 build.py 与 L025ParallelMazeRuntimeTest。
  */
@@ -9,11 +9,9 @@ package org.jfzr.expansion.l025;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.random.RandomGenerator;
 import org.jfzr.world.stage.ParallelMazeRules;
@@ -76,7 +74,6 @@ public final class L025ParallelMazeRuntime_PR1403 {
     final ParallelMazeRules.Route route;
     final long startedAtNanos;
     final long stageHashByParallelMaze;
-    final Set<Integer> settledCharacters = new HashSet<>();
     int confirmedPoints;
     int sectorsCleared;
     String currentSectorId;
@@ -103,16 +100,14 @@ public final class L025ParallelMazeRuntime_PR1403 {
     }
   }
 
-  private final L025ParallelMazeStore_PR1403 store;
   private final SecretBossPolicy secretBossPolicy;
   private final ConcurrentHashMap<String, ActiveRun> activeRuns = new ConcurrentHashMap<>();
 
-  public L025ParallelMazeRuntime_PR1403(L025ParallelMazeStore_PR1403 store) {
-    this(store, SecretBossPolicy.defaults());
+  public L025ParallelMazeRuntime_PR1403() {
+    this(SecretBossPolicy.defaults());
   }
 
-  public L025ParallelMazeRuntime_PR1403(L025ParallelMazeStore_PR1403 store, SecretBossPolicy secretBossPolicy) {
-    this.store = Objects.requireNonNull(store, "store");
+  public L025ParallelMazeRuntime_PR1403(SecretBossPolicy secretBossPolicy) {
     this.secretBossPolicy = Objects.requireNonNull(secretBossPolicy, "secretBossPolicy");
   }
 
@@ -168,7 +163,7 @@ public final class L025ParallelMazeRuntime_PR1403 {
     }
     ActiveRun run = requireActiveRun(runId);
     synchronized (run) {
-      int nextPoints = L025ParallelMazeStore_PR1403.safeAddCapped(
+      int nextPoints = L025ParallelMazeStore.cappedPoints(
           run.confirmedPoints, gainedPoints, Integer.MAX_VALUE);
       run.confirmedPoints = nextPoints;
       run.sectorsCleared++;
@@ -218,24 +213,20 @@ public final class L025ParallelMazeRuntime_PR1403 {
     if (characterId <= 0) {
       throw new IllegalArgumentException("characterId must be positive");
     }
-    store.ensureSchema(conn);
-    var existing = store.findSettlement(conn, characterId, runId);
+    L025ParallelMazeStore.ensureSchema(conn);
+    var existing = L025ParallelMazeStore.findRunSettlement(conn, characterId, runId);
     if (existing != null) {
       return buildReplayResult(conn, existing);
     }
     ActiveRun run = requireActiveRun(runId);
     synchronized (run) {
-      if (run.settledCharacters.contains(characterId)) {
-        return buildReplayResult(
-            conn, Objects.requireNonNull(store.findSettlement(conn, characterId, runId)));
-      }
       return executeSettlementTxn(conn, run, characterId, cleared, completedAtNanos);
     }
   }
 
   public Map<String, Object> buildRoleDynamicOverrides(Connection conn, int characterId)
       throws SQLException {
-    return store.buildRoleDynamicOverrides(conn, characterId);
+    return L025ParallelMazeStore.buildRoleDynamicOverrides(conn, characterId);
   }
 
   private SettlementResult executeSettlementTxn(
@@ -245,79 +236,66 @@ public final class L025ParallelMazeRuntime_PR1403 {
     boolean timedOut = run.route.timedOut(elapsedNanos);
     double rewardRate = cleared ? run.route.rewardRate(elapsedNanos) : 0.0;
     ParallelMazeRules rules = run.route.maze().rules();
-    int abilityGranted = 0;
-    if (cleared) {
-      abilityGranted = timedOut ? rules.latePoints() : rules.clearPoints();
-    }
+    int clearAward = timedOut ? rules.latePoints() : rules.clearPoints();
+    int abilityGranted = cleared ? clearAward : 0;
     long nowMs = System.currentTimeMillis();
-    var record = new L025ParallelMazeStore_PR1403.SettlementRecord(
+    var record = new L025ParallelMazeStore.RunSettlementRecord(
         characterId, run.runId, run.route.step(), run.confirmedPoints,
         timedOut, rewardRate, run.secretBossCleared, nowMs);
-    boolean manageTxn = conn.getAutoCommit();
-    if (manageTxn) {
-      conn.setAutoCommit(false);
-    }
-    try {
-      return commitOrReplay(conn, run, record, cleared, abilityGranted, rules, manageTxn);
-    } catch (SQLException | RuntimeException ex) {
-      rollbackQuietly(conn, manageTxn, ex);
-      throw ex;
-    } finally {
-      if (manageTxn) {
-        conn.setAutoCommit(true);
-      }
-    }
+    requireRewardRecord(record);
+    return L025ParallelMazeStore.inSettlement(conn,
+        () -> settleOrReplay(conn, run, record, cleared, abilityGranted, rules));
   }
 
-  private SettlementResult commitOrReplay(
-      Connection conn, ActiveRun run, L025ParallelMazeStore_PR1403.SettlementRecord record,
-      boolean cleared, int abilityGranted, ParallelMazeRules rules, boolean manageTxn)
+  private SettlementResult settleOrReplay(
+      Connection conn, ActiveRun run, L025ParallelMazeStore.RunSettlementRecord record,
+      boolean cleared, int abilityGranted, ParallelMazeRules rules)
       throws SQLException {
-    if (!store.insertSettlementIdempotent(conn, record)) {
-      if (manageTxn) {
-        conn.rollback();
-      }
+    if (!L025ParallelMazeStore.tryInsertRunSettlement(conn, record)) {
       return buildReplayResult(conn, Objects.requireNonNull(
-          store.findSettlement(conn, record.characterId(), run.runId)));
+          L025ParallelMazeStore.findRunSettlement(conn, record.characterId(), run.runId)));
     }
     var progress = persistProgressOnClear(
         conn, run, record.characterId(), cleared, abilityGranted, rules, record.settledAt());
-    if (manageTxn) {
-      conn.commit();
-    }
-    run.settledCharacters.add(record.characterId());
     List<DropGrant> drops = collectClearDrops(run, cleared, record.rewardRate());
-    int totalAbility = progress == null ? 0 : progress.abilityPoint();
-    int maxStep = progress == null ? 0 : progress.maxClearStep();
     return new SettlementResult(
         record.characterId(), run.runId, run.mazeTypeKey, run.route.step(), cleared, true,
         run.confirmedPoints, record.timedOut(), record.rewardRate(), abilityGranted,
-        totalAbility, maxStep, run.secretBossCleared, drops);
+        progress.abilityPoint(), progress.maxClearStep(), run.secretBossCleared, drops);
   }
 
-  private L025ParallelMazeStore_PR1403.MazeProgress persistProgressOnClear(
+  private L025ParallelMazeStore.MazeProgress persistProgressOnClear(
       Connection conn, ActiveRun run, int characterId, boolean cleared,
       int abilityGranted, ParallelMazeRules rules, long nowMs) throws SQLException {
     if (!cleared) {
-      return store.loadMazeProgressForType(conn, characterId, run.mazeTypeKey);
+      return L025ParallelMazeStore.loadMazeProgress(conn, characterId, run.mazeTypeKey);
     }
-    return store.upsertMazeProgress(
+    return L025ParallelMazeStore.awardMazeProgress(
         conn, characterId, run.mazeTypeKey, run.route.step(),
         abilityGranted, rules.maximumPoints(), nowMs);
   }
 
+  private static void requireRewardRecord(L025ParallelMazeStore.RunSettlementRecord record) {
+    if (record.characterId() <= 0 || record.runId() == null || record.runId().isBlank()
+        || record.step() <= 0) {
+      throw new IllegalArgumentException("Invalid maze settlement identity");
+    }
+    if (record.confirmedPoints() < 0 || !Double.isFinite(record.rewardRate()) || record.rewardRate() < 0) {
+      throw new IllegalArgumentException("Invalid maze settlement metrics");
+    }
+  }
+
   private SettlementResult buildReplayResult(
-      Connection conn, L025ParallelMazeStore_PR1403.SettlementRecord persisted) throws SQLException {
+      Connection conn, L025ParallelMazeStore.RunSettlementRecord persisted) throws SQLException {
+    requireRewardRecord(persisted);
     ActiveRun run = activeRuns.get(persisted.runId());
     int mazeTypeKey = run == null ? -1 : run.mazeTypeKey;
     int totalAbility = 0;
     int maxStep = 0;
     if (mazeTypeKey >= 0) {
-      var progress = store.loadMazeProgressForType(conn, persisted.characterId(), mazeTypeKey);
-      if (progress != null) {
-        totalAbility = progress.abilityPoint();
-        maxStep = progress.maxClearStep();
-      }
+      var progress = L025ParallelMazeStore.loadMazeProgress(conn, persisted.characterId(), mazeTypeKey);
+      totalAbility = progress.abilityPoint();
+      maxStep = progress.maxClearStep();
     }
     return new SettlementResult(
         persisted.characterId(), persisted.runId(), mazeTypeKey, persisted.step(),
@@ -394,17 +372,6 @@ public final class L025ParallelMazeRuntime_PR1403 {
   private static void requireRunId(String runId) {
     if (runId == null || runId.isBlank()) {
       throw new IllegalArgumentException("runId must not be blank");
-    }
-  }
-
-  private static void rollbackQuietly(Connection conn, boolean manageTxn, Exception primary) {
-    if (!manageTxn) {
-      return;
-    }
-    try {
-      conn.rollback();
-    } catch (SQLException rollbackEx) {
-      primary.addSuppressed(rollbackEx);
     }
   }
 }

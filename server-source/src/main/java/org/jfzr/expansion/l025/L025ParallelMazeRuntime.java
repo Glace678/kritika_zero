@@ -8,7 +8,6 @@ package org.jfzr.expansion.l025;
 
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.sql.Savepoint;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -179,25 +178,10 @@ public final class L025ParallelMazeRuntime {
       Connection conn, int characterId, RunSnapshotForSettlement snap,
       boolean cleared, boolean timedOut, double rewardRate, long settledAtMillis)
       throws SQLException {
-    boolean originalAutoCommit = conn.getAutoCommit();
-    Savepoint savepoint = originalAutoCommit ? null : conn.setSavepoint("l025_settle");
-    if (originalAutoCommit) {
-      conn.setAutoCommit(false);
-    }
-    try {
+    return L025ParallelMazeStore.inSettlement(conn, () -> {
       L025ParallelMazeStore.ensureSchema(conn);
-      SettlementResult result = settleInsideTransaction(
-          conn, characterId, snap, cleared, timedOut, rewardRate, settledAtMillis);
-      commitOrRelease(conn, originalAutoCommit, savepoint);
-      return result;
-    } catch (SQLException | RuntimeException ex) {
-      rollbackSettlement(conn, originalAutoCommit, savepoint);
-      throw ex;
-    } finally {
-      if (originalAutoCommit) {
-        conn.setAutoCommit(true);
-      }
-    }
+      return settleInsideTransaction(conn, characterId, snap, cleared, timedOut, rewardRate, settledAtMillis);
+    });
   }
 
   private SettlementResult settleInsideTransaction(
@@ -305,28 +289,6 @@ public final class L025ParallelMazeRuntime {
           run.drawnBuffs.add(buff);
         }
       }
-    }
-  }
-
-  private static void commitOrRelease(
-      Connection conn, boolean originalAutoCommit, Savepoint savepoint) throws SQLException {
-    if (originalAutoCommit) {
-      conn.commit();
-      return;
-    }
-    if (savepoint != null) {
-      conn.releaseSavepoint(savepoint);
-    }
-  }
-
-  private static void rollbackSettlement(
-      Connection conn, boolean originalAutoCommit, Savepoint savepoint) throws SQLException {
-    if (originalAutoCommit) {
-      conn.rollback();
-      return;
-    }
-    if (savepoint != null) {
-      conn.rollback(savepoint);
     }
   }
 
