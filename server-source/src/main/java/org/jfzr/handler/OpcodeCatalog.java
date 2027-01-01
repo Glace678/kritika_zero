@@ -6,7 +6,7 @@ package org.jfzr.handler;
 
 import org.jfzr.protocol.P12BinaryWireCodec;
 
-final class OpcodeCatalog {
+public final class OpcodeCatalog {
   enum ScenePolicy {
     ANY,
     TOWN_ONLY,
@@ -154,7 +154,7 @@ final class OpcodeCatalog {
     return isPreCharacterBinaryAllowed(opcode);
   }
 
-  static boolean isPreCharacterBinaryAllowed(int opcode) {
+  public static boolean isPreCharacterBinaryAllowed(int opcode) {
     return isPreCharacterSecondPassword(opcode) || isPreCharacterSelectSlot(opcode);
   }
 
