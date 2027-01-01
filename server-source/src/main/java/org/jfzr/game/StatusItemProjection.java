@@ -32,6 +32,7 @@ import org.jfzr.feature.JewelSocketService;
 import org.jfzr.feature.ReforgeDiceService;
 import org.jfzr.feature.StarEngraveRuleCatalog;
 import org.jfzr.feature.StarEngraveService;
+import org.jfzr.feature.WardrobeStatusBonuses;
 import org.jfzr.game.PlayerStatusCalculator.Metadata;
 import org.jfzr.protocol.P12ItemWireHelper;
 import org.slf4j.Logger;
@@ -253,6 +254,10 @@ final class StatusItemProjection {
   static long nextExpiryEpochMs(Database db, long characterId, Phase3Gear.Revision rev,
       List<TitleSelection.SelectedDetail> titles) throws Exception {
     long earliest = earliestEquippedExpiryMs(db, characterId);
+    long wardrobeExpiry = WardrobeStatusBonuses.earliestActiveExpiryMs(db, characterId);
+    if (wardrobeExpiry > 0L) {
+      earliest = Math.min(earliest, wardrobeExpiry);
+    }
     for (TitleSelection.SelectedDetail detail : titles) {
       if (detail.expiresAt() > 0L) {
         earliest = Math.min(earliest, detail.expiresAt() * 1000L);
