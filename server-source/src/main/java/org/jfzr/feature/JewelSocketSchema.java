@@ -41,7 +41,8 @@ final class JewelSocketSchema {
   private volatile boolean jewelCommitted;
 
   record InventoryItemRow(
-      long id, int tab, int slotIndex, String itemId, int stackCount, String expireTime) {}
+      long id, int tab, int slotIndex, String itemId, int stackCount, String expireTime,
+      boolean equipped) {}
 
   private JewelSocketSchema() {}
 
@@ -197,7 +198,7 @@ final class JewelSocketSchema {
     String expireCol = hasExpire ? ", expire_time" : ", NULL";
     String tabFilter = hasTab ? "AND tab = ? " : "";
     String eqFilter = requireUnequipped ? "AND equipped = 0 " : "";
-    String sql = "SELECT id, item_id, stack_count" + expireCol
+    String sql = "SELECT id, item_id, stack_count, equipped" + expireCol
         + " FROM character_inventory WHERE character_id = ? " + tabFilter
         + "AND slot_index = ? " + eqFilter + "LIMIT 2";
     try (PreparedStatement query = conn.prepareStatement(sql)) {
@@ -213,7 +214,8 @@ final class JewelSocketSchema {
         }
         int resolvedTab = hasTab ? tab : 0;
         InventoryItemRow row = new InventoryItemRow(
-            rows.getLong(1), resolvedTab, slot, rows.getString(2), rows.getInt(3), rows.getString(4));
+            rows.getLong(1), resolvedTab, slot, rows.getString(2), rows.getInt(3),
+            rows.getString(5), rows.getInt(4) != 0);
         if (rows.next() || row.stackCount() < 1 || isExpired(row.expireTime())) {
           throw new BusinessRejectionException("Ambiguous, empty, or expired inventory item");
         }

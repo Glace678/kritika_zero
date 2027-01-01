@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -41,7 +42,8 @@ final class BaseStatusProgressionService {
       float value,
       long blockExpirationMs,
       boolean goldSpent,
-      List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
+      List<P12StockSaveBridge.InventorySlotSync> syncedSlots,
+      long equipStatusRefreshTargetId) {}
 
   static void handleIncrease(
       P12WaveStateDao stateDao,
@@ -155,6 +157,30 @@ final class BaseStatusProgressionService {
     if (result.syncedSlots() != null && !result.syncedSlots().isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, result.syncedSlots());
     }
+    if (result.equipStatusRefreshTargetId() > 0L) {
+      overrides.put(
+          P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY,
+          result.equipStatusRefreshTargetId());
+    }
+  }
+
+  private static MutationResult buildMutationResult(
+      String statusId,
+      float value,
+      long blockExpirationMs,
+      boolean goldSpent,
+      List<P12StockSaveBridge.InventorySlotSync> materialSlots,
+      OwnedEquipment target) {
+    if (target.equipped()) {
+      return new MutationResult(
+          statusId, value, blockExpirationMs, goldSpent, materialSlots, target.instanceId());
+    }
+    LinkedHashSet<P12StockSaveBridge.InventorySlotSync> merged = new LinkedHashSet<>(materialSlots);
+    if (target.slotIndex() >= 0) {
+      merged.add(new P12StockSaveBridge.InventorySlotSync(target.tab(), target.slotIndex(), 0));
+    }
+    return new MutationResult(
+        statusId, value, blockExpirationMs, goldSpent, List.copyOf(merged), 0L);
   }
 
   private static boolean isIsolatedCompatibilityMode(P12WaveStateDao stateDao, Session session) {
@@ -213,7 +239,7 @@ final class BaseStatusProgressionService {
     BaseStatusPersistence.upsertState(
         conn, characterId, instanceId, statusId, nextVal, steps + 1, overridesCount, blockExp, nowMs);
     BaseStatusPersistence.syncInstanceStatus(conn, instanceId, statusId, nextVal);
-    return new MutationResult(statusId, nextVal, blockExp, goldSpent, syncedSlots);
+    return buildMutationResult(statusId, nextVal, blockExp, goldSpent, syncedSlots, target);
   }
 
   private static MutationResult executeOverrideTx(
@@ -256,7 +282,8 @@ final class BaseStatusProgressionService {
         conn, characterId, instanceId, overrideRule.statusId(), nextVal,
         steps, nextOverrides, blockExp, nowMs);
     BaseStatusPersistence.syncInstanceStatus(conn, instanceId, overrideRule.statusId(), nextVal);
-    return new MutationResult(overrideRule.statusId(), nextVal, blockExp, goldSpent, syncedSlots);
+    return buildMutationResult(
+        overrideRule.statusId(), nextVal, blockExp, goldSpent, syncedSlots, target);
   }
 
   private static MutationResult executeChangeTx(
@@ -299,7 +326,8 @@ final class BaseStatusProgressionService {
         conn, characterId, instanceId, targetRule.statusId(), nextVal,
         steps, overridesCount, nextBlockExp, nowMs);
     BaseStatusPersistence.syncInstanceStatus(conn, instanceId, targetRule.statusId(), nextVal);
-    return new MutationResult(targetRule.statusId(), nextVal, nextBlockExp, goldSpent, syncedSlots);
+    return buildMutationResult(
+        targetRule.statusId(), nextVal, nextBlockExp, goldSpent, syncedSlots, target);
   }
 
   private static Map<String, BaseStatusRule> requireTierRules(

@@ -52,6 +52,7 @@ public final class JewelSocketServiceRegression {
       verifyOnlineEnvelopedFullLifecycle();
       verifyOnlineEmptyCombineAndTamperedEnvelopeRejected();
       verifyInventorySlotSyncAndWire60812();
+      verifyEquippedTargetStatusRefresh();
       verifyOnlineP12GuardsAndEmptyCc18Block();
       verifyOnlineEnvelopeValidation();
       verifySingleStackOverwriteAndStrictOccupiedUpgrade();
@@ -1583,6 +1584,8 @@ public final class JewelSocketServiceRegression {
         st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, ItemLevel, EquipInfo_EquipPart) "
             + "VALUES (1, 'Weapon_Test_01', 'EQUIPMENT_TAB', 60, 'WEAPON')");
         st.execute("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
         st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
             + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
             + "value REAL NOT NULL, source TEXT NOT NULL)");
@@ -1597,12 +1600,14 @@ public final class JewelSocketServiceRegression {
 
       Session online = new Session("jewel-online-501", channel, Stage.GAME);
       online.characterId(501);
+      online.playerSerial(501);
       online.account("SyncHero");
       online.villageEntry(true);
       online.combatPlayerHp(100.0);
+      ctx.sessions().claimAccountOwnership(online);
       P12WaveStateDao dao = new P12WaveStateDao(db);
 
-      // 1. 0x0459 partial deduction (3 -> 2) via P12WaveRouter.tryHandle emits 60812 remaining=2
+      // 1. 0x0459 partial deduction (3 -> 2) via P12WaveRouter.tryHandle emits 60812 for material + target equip
       drainPackets(channel);
       check(P12WaveRouter.tryHandle(ctx, online, new Packet(
           P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
@@ -1610,10 +1615,11 @@ public final class JewelSocketServiceRegression {
               JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0), 1))),
           "0x0459 partial tryHandle succeeds");
       List<Packet> makePartial = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-      check(makePartial.size() == 1, "0x0459 partial emits 1 60812 frame");
+      check(makePartial.size() == 2, "0x0459 partial emits 2 60812 frames (material + target equip)");
       assertSlotSync60812(makePartial.get(0), MATERIAL_TAB, 0, 2);
+      assertSlotSync60812(makePartial.get(1), EQUIP_TAB, 0, 1);
 
-      // 2. 0x0459 full depletion (2 -> deleted) emits 60812 empty slot
+      // 2. 0x0459 full depletion (2 -> deleted) emits 60812 for empty material slot + target equip
       drainPackets(channel);
       check(P12WaveRouter.tryHandle(ctx, online, new Packet(
           P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
@@ -1621,10 +1627,11 @@ public final class JewelSocketServiceRegression {
               JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 1, MATERIAL_TAB, 0), 2))),
           "0x0459 full depletion tryHandle succeeds");
       List<Packet> makeEmpty = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-      check(makeEmpty.size() == 1, "0x0459 depletion emits 1 60812 frame");
+      check(makeEmpty.size() == 2, "0x0459 depletion emits 2 60812 frames (material + target equip)");
       assertSlotSync60812(makeEmpty.get(0), MATERIAL_TAB, 0, 0);
+      assertSlotSync60812(makeEmpty.get(1), EQUIP_TAB, 0, 1);
 
-      // 3. 0x8CA4 upgrade socket (1 -> deleted) emits 60812 empty slot
+      // 3. 0x8CA4 upgrade socket (1 -> deleted) emits 60812 for empty material slot + target equip
       drainPackets(channel);
       check(P12WaveRouter.tryHandle(ctx, online, new Packet(
           P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
@@ -1632,8 +1639,9 @@ public final class JewelSocketServiceRegression {
               JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1), 3))),
           "0x8CA4 tryHandle succeeds");
       List<Packet> upFrames = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-      check(upFrames.size() == 1, "0x8CA4 emits 1 60812 frame");
+      check(upFrames.size() == 2, "0x8CA4 emits 2 60812 frames (material + target equip)");
       assertSlotSync60812(upFrames.get(0), MATERIAL_TAB, 1, 0);
+      assertSlotSync60812(upFrames.get(1), EQUIP_TAB, 0, 1);
 
       // 4. 0xCC18 combine into new free slot (JEWEL_TAB, 1)
       drainPackets(channel);
@@ -1674,7 +1682,7 @@ public final class JewelSocketServiceRegression {
           .equals(sameSlotOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
           "same-slot combine deduplicates consumed slot and includes granted slot");
 
-      // 7. 0xF1D8 insert jewel (3 -> 2) syncs only jewel slot, never equipment slot
+      // 7. 0xF1D8 insert jewel (3 -> 2) syncs jewel slot + unequipped target equipment slot
       drainPackets(channel);
       check(P12WaveRouter.tryHandle(ctx, online, new Packet(
           P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
@@ -1682,10 +1690,11 @@ public final class JewelSocketServiceRegression {
               JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 1), 7))),
           "0xF1D8 insert tryHandle succeeds");
       List<Packet> insFrames = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
-      check(insFrames.size() == 1, "0xF1D8 emits 1 60812 frame (jewel slot only)");
+      check(insFrames.size() == 2, "0xF1D8 emits 2 60812 frames (jewel slot + target equip)");
       assertSlotSync60812(insFrames.get(0), JEWEL_TAB, 1, 2);
+      assertSlotSync60812(insFrames.get(1), EQUIP_TAB, 0, 1);
 
-      // 8. Failure rollback emits no STOCK_INVENTORY_SYNC_KEY and zero 60812 frames
+      // 8. Failure rollback emits no STOCK_INVENTORY_SYNC_KEY / STOCK_EQUIP_STATUS_REFRESH_KEY and zero 60812 frames
       Map<String, Object> failOverrides = new LinkedHashMap<>();
       JewelSocketService.makeJewelSocket(dao, 501, online, new Packet(
           P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
@@ -1694,6 +1703,8 @@ public final class JewelSocketServiceRegression {
       check(Integer.valueOf(1).equals(failOverrides.get("Result")), "failed 0x0459 returns Result=1");
       check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
           "failed 0x0459 omits STOCK_INVENTORY_SYNC_KEY");
+      check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY),
+          "failed 0x0459 omits STOCK_EQUIP_STATUS_REFRESH_KEY");
       drainPackets(channel);
       P12WaveRouter.tryHandle(ctx, online, new Packet(
           P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
@@ -1708,13 +1719,190 @@ public final class JewelSocketServiceRegression {
     }
   }
 
+  private static void verifyEquippedTargetStatusRefresh() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-jewel-equip-refresh-");
+    Path dbPath = dir.resolve("equip-refresh.db");
+    Path xmlRoot = writeXmlFixture(dir);
+    JewelRuleCatalog.setTestOverride(JewelRuleCatalog.loadFromDirectory(xmlRoot));
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString());
+        GameContext ctx = openGameContext(dbPath, db)) {
+      seedStockTables(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("DROP TABLE game_character");
+        st.execute("CREATE TABLE game_character("
+            + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 1, slot_index INTEGER NOT NULL DEFAULT 0, "
+            + "name TEXT DEFAULT 'EquipHero', class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60, "
+            + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+            + "part_head INTEGER DEFAULT 0, part_upper INTEGER DEFAULT 0, part_lower INTEGER DEFAULT 0, "
+            + "part_hand INTEGER DEFAULT 0, part_foot INTEGER DEFAULT 0, part_face INTEGER DEFAULT 0, part_eye INTEGER DEFAULT 0, "
+            + "color_head INTEGER DEFAULT 0, color_upper INTEGER DEFAULT 0, color_lower INTEGER DEFAULT 0, "
+            + "color_hand INTEGER DEFAULT 0, color_foot INTEGER DEFAULT 0, color_face INTEGER DEFAULT 0, color_eye INTEGER DEFAULT 0, "
+            + "updated_at TEXT)");
+        st.execute("ALTER TABLE character_inventory ADD COLUMN enhance_level INTEGER NOT NULL DEFAULT 0");
+        st.execute("ALTER TABLE character_inventory ADD COLUMN option_choice TEXT");
+        st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, ItemLevel INTEGER, EquipInfo_EquipPart TEXT, "
+            + "EquipInfo_BaseStatusId TEXT, src_file TEXT, EquipInfo_Status_key TEXT, EquipInfo_Status_value TEXT, "
+            + "EquipInfo_MaxDurability TEXT)");
+        st.execute("INSERT INTO ItemInfo(row_id, Id, InventoryTab, ItemLevel, EquipInfo_EquipPart) "
+            + "VALUES (20, 'Weapon_Test_01', 'EQUIPMENT_TAB', 60, 'WEAPON')");
+        st.execute("CREATE TABLE IF NOT EXISTS item_detail("
+            + "equip_id INTEGER PRIMARY KEY, item_def_id TEXT, item_level INTEGER, grade TEXT, "
+            + "attack_power REAL, src_file TEXT)");
+        st.execute("INSERT INTO item_detail(equip_id, item_def_id, item_level, grade, attack_power, src_file) "
+            + "VALUES (20, 'Weapon_Test_01', 60, 'MIDDLE', 120.0, 'Item.xml')");
+        st.execute("CREATE TABLE IF NOT EXISTS character_equipment("
+            + "character_id INTEGER NOT NULL, slot TEXT NOT NULL, equip_id INTEGER NOT NULL, "
+            + "instance_id INTEGER, source TEXT, updated_at TEXT DEFAULT CURRENT_TIMESTAMP, "
+            + "PRIMARY KEY(character_id, slot))");
+        st.execute("CREATE TABLE IF NOT EXISTS weapon_display_config("
+            + "equip_id INTEGER PRIMARY KEY, panel_attack_power REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS DefaultStatusData("
+            + "row_id INTEGER PRIMARY KEY, Key TEXT, StatusType TEXT, Range TEXT)");
+        st.execute("INSERT INTO DefaultStatusData(row_id, Key, StatusType, Range) "
+            + "VALUES (1, 'AttackPower', 'Float', ''), (2, 'MaxHp', 'Float', ''), (3, 'AttackSpeed', 'Float', '')");
+        st.execute("CREATE TABLE IF NOT EXISTS ClassInfo("
+            + "row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT, BaseStatusId TEXT DEFAULT 'STR')");
+        st.execute("INSERT OR IGNORE INTO ClassInfo(row_id, ClassType, Id, BaseStatusId) "
+            + "VALUES (1, '1', 'WARRIOR', 'STR')");
+        st.execute("CREATE TABLE IF NOT EXISTS class_actor_status_default("
+            + "class_id TEXT, status_key TEXT, status_type TEXT, value TEXT)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_effect_status("
+            + "status_key TEXT, status_value REAL, vip_step TEXT, step_level INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_level_rule("
+            + "level INTEGER, min_point INTEGER, tier TEXT, sub INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS vip_scene_step_enum(tier TEXT PRIMARY KEY, wire_value INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS account_vip("
+            + "account_id INTEGER, membership_expire INTEGER, vip_point INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS character_quest_permanent_stat("
+            + "character_id INTEGER, status_key TEXT, value INTEGER)");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_setting(key TEXT PRIMARY KEY, value TEXT)");
+        st.execute("INSERT INTO stage_combat_power_setting(key, value) VALUES "
+            + "('attack_factor', '1.0'), ('critical_BaseProbability', '0.05'), "
+            + "('critical_DeltaPerValueDiff', '0.01'), ('critical_Max', '1.0'), ('critical_Min', '0.0'), "
+            + "('percent', '100.0'), ('primary_linear', '1.0'), ('primary_step', '10.0'), ('primary_step_bonus', '0.0')");
+        st.execute("CREATE TABLE IF NOT EXISTS stage_combat_power_critical_requirement("
+            + "level INTEGER, required_rating REAL)");
+        st.execute("INSERT INTO stage_combat_power_critical_requirement(level, required_rating) VALUES (60, 100.0)");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
+        st.execute("CREATE TABLE IF NOT EXISTS equipment_instance_status("
+            + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
+            + "value REAL NOT NULL, source TEXT NOT NULL)");
+      }
+      insertCharacter(db, 502, "EquipHero", 50_000L);
+      long equipRowId = insertItem(db, 502, EQUIP_TAB, 0, "Weapon_Test_01", 1, 1);
+      insertItem(db, 502, MATERIAL_TAB, 0, "Mat_Drill_01", 2, 0);
+      insertItem(db, 502, MATERIAL_TAB, 1, "Mat_Polish_01", 2, 0);
+      insertItem(db, 502, JEWEL_TAB, 0, "Jewel_Ruby_Lv2", 2, 0);
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "INSERT INTO character_equipment(character_id, slot, equip_id, instance_id, source) "
+                  + "VALUES (502, 'MAIN_WEAPON', 20, ?, 'TEST')")) {
+        ps.setLong(1, equipRowId);
+        ps.executeUpdate();
+      }
+      Session online = new Session("jewel-equip-502", channel, Stage.GAME);
+      online.characterId(502);
+      online.playerSerial(502);
+      online.account("EquipHero");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
+      ctx.sessions().claimAccountOwnership(online);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // 1. 0x0459 on equipped weapon sets STOCK_EQUIP_STATUS_REFRESH_KEY and omits weapon from STOCK_INVENTORY_SYNC_KEY
+      Map<String, Object> makeOverrides = new LinkedHashMap<>();
+      JewelSocketService.makeJewelSocket(dao, 502, online, new Packet(
+          P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_MAKE_JEWEL_SOCKET,
+              JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 0), 1)), makeOverrides);
+      check(Integer.valueOf(0).equals(makeOverrides.get("Result")), "equipped 0x0459 succeeds");
+      check(Long.valueOf(equipRowId).equals(makeOverrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY)),
+          "equipped 0x0459 sets STOCK_EQUIP_STATUS_REFRESH_KEY");
+      check(List.of(new InventorySlotSync(MATERIAL_TAB, 0, 0))
+          .equals(makeOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
+          "equipped 0x0459 only puts material slot in STOCK_INVENTORY_SYNC_KEY");
+      drainPackets(channel);
+      P12StockSyncSender.PostCommitSync postSync1 = new P12StockSyncSender.PostCommitSync();
+      postSync1.collect(makeOverrides);
+      postSync1.flush(ctx, online);
+      List<Packet> frames1 = drainPackets(channel);
+      check(frames1.stream().filter(p -> p.opcode() == 19427).count() == 1L,
+          "equipped 0x0459 flush emits 19427 EquipmentSync.delta");
+      check(frames1.stream().filter(p -> p.opcode() == 8730).count() == 1L,
+          "equipped 0x0459 flush emits 8730 ActorEquipmentStatusSync");
+      check(frames1.stream().filter(p -> p.opcode() == 60812).count() == 1L,
+          "equipped 0x0459 flush emits only 1 60812 frame (material slot)");
+
+      // 2. 0x8CA4 upgrade socket on equipped weapon
+      Map<String, Object> upOverrides = new LinkedHashMap<>();
+      JewelSocketService.upgradeJewelSocket(dao, 502, online, new Packet(
+          P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_UPGRADE_JEWEL_SOCKET,
+              JewelSocketService.encodeSocketRequest(EQUIP_TAB, 0, 0, MATERIAL_TAB, 1), 2)), upOverrides);
+      check(Integer.valueOf(0).equals(upOverrides.get("Result")), "equipped 0x8CA4 succeeds");
+      check(Long.valueOf(equipRowId).equals(upOverrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY)),
+          "equipped 0x8CA4 sets STOCK_EQUIP_STATUS_REFRESH_KEY");
+      check(List.of(new InventorySlotSync(MATERIAL_TAB, 1, 0))
+          .equals(upOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
+          "equipped 0x8CA4 only puts material slot in STOCK_INVENTORY_SYNC_KEY");
+      online.actorStatusPublishedRevision(null);
+      drainPackets(channel);
+      P12StockSyncSender.PostCommitSync postSync2 = new P12StockSyncSender.PostCommitSync();
+      postSync2.collect(upOverrides);
+      postSync2.flush(ctx, online);
+      List<Packet> frames2 = drainPackets(channel);
+      check(frames2.stream().filter(p -> p.opcode() == 19427).count() == 1L,
+          "equipped 0x8CA4 flush emits 19427 EquipmentSync.delta");
+      check(frames2.stream().filter(p -> p.opcode() == 8730).count() == 1L,
+          "equipped 0x8CA4 flush emits 8730 ActorEquipmentStatusSync");
+      check(frames2.stream().filter(p -> p.opcode() == 60812).count() == 1L,
+          "equipped 0x8CA4 flush emits only 1 60812 frame (material slot)");
+
+      // 3. 0xF1D8 insert jewel on equipped weapon
+      Map<String, Object> insOverrides = new LinkedHashMap<>();
+      JewelSocketService.insertJewelItem(dao, 502, online, new Packet(
+          P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+          wrapNativeEnvelope(P12InventoryTransformService.OP_INSERT_JEWEL_ITEM,
+              JewelSocketService.encodeInsertRequest(EQUIP_TAB, 0, 0, JEWEL_TAB, 0), 3)), insOverrides);
+      check(Integer.valueOf(0).equals(insOverrides.get("Result")), "equipped 0xF1D8 succeeds");
+      check(Long.valueOf(equipRowId).equals(insOverrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY)),
+          "equipped 0xF1D8 sets STOCK_EQUIP_STATUS_REFRESH_KEY");
+      check(List.of(new InventorySlotSync(JEWEL_TAB, 0, 0))
+          .equals(insOverrides.get(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY)),
+          "equipped 0xF1D8 only puts jewel slot in STOCK_INVENTORY_SYNC_KEY");
+      online.actorStatusPublishedRevision(null);
+      drainPackets(channel);
+      P12StockSyncSender.PostCommitSync postSync3 = new P12StockSyncSender.PostCommitSync();
+      postSync3.collect(insOverrides);
+      postSync3.flush(ctx, online);
+      List<Packet> frames3 = drainPackets(channel);
+      check(frames3.stream().filter(p -> p.opcode() == 19427).count() == 1L,
+          "equipped 0xF1D8 flush emits 19427 EquipmentSync.delta");
+      check(frames3.stream().filter(p -> p.opcode() == 8730).count() == 1L,
+          "equipped 0xF1D8 flush emits 8730 ActorEquipmentStatusSync");
+      check(frames3.stream().filter(p -> p.opcode() == 60812).count() == 1L,
+          "equipped 0xF1D8 flush emits only 1 60812 frame (jewel slot)");
+    } finally {
+      channel.finishAndReleaseAll();
+      JewelRuleCatalog.clearTestOverride();
+      cleanupDir(dir);
+    }
+  }
+
   private static GameContext openGameContext(Path dbPath, Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute("CREATE TABLE IF NOT EXISTS character_quest("
           + "character_id INTEGER, quest_id TEXT, on_notice INTEGER NOT NULL DEFAULT 0, notice_order INTEGER)");
     }
     String prevDb = System.getProperty("jfzr.db.path");
+    String prevResource = System.getProperty("jfzr.resource.root");
     System.setProperty("jfzr.db.path", dbPath.toString());
+    if (prevResource == null && Files.isDirectory(Path.of("../resource-minimal"))) {
+      System.setProperty("jfzr.resource.root", Path.of("../resource-minimal").toAbsolutePath().normalize().toString());
+    }
     try {
       var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
       ctor.setAccessible(true);
@@ -1724,6 +1912,11 @@ public final class JewelSocketServiceRegression {
         System.clearProperty("jfzr.db.path");
       } else {
         System.setProperty("jfzr.db.path", prevDb);
+      }
+      if (prevResource == null) {
+        System.clearProperty("jfzr.resource.root");
+      } else {
+        System.setProperty("jfzr.resource.root", prevResource);
       }
     }
   }

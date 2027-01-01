@@ -8,6 +8,7 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -42,7 +43,8 @@ public final class JewelSocketService {
   private record CombineJewelRequest(
       int jewelTab, int jewelSlot, int materialTab, int materialSlot) {}
 
-  private record MutationOutcome(long goldCost, List<InventorySlotSync> syncedSlots) {}
+  private record MutationOutcome(
+      long goldCost, List<InventorySlotSync> syncedSlots, long equipStatusRefreshTargetId) {}
 
   private record CombineOutcome(
       String outputJewelId, int outputCount, long goldCost, List<InventorySlotSync> syncedSlots) {}
@@ -187,7 +189,8 @@ public final class JewelSocketService {
       P12WaveStateDao.SqlWriteWork<MutationOutcome> work) {
     try {
       MutationOutcome outcome = stateDao.runAtomic(true, work);
-      publishSync(overrides, outcome.goldCost(), outcome.syncedSlots());
+      publishSync(
+          overrides, outcome.goldCost(), outcome.syncedSlots(), outcome.equipStatusRefreshTargetId());
       overrides.put("Result", 0);
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
@@ -196,12 +199,36 @@ public final class JewelSocketService {
 
   private static void publishSync(
       Map<String, Object> overrides, long goldCost, List<InventorySlotSync> syncedSlots) {
+    publishSync(overrides, goldCost, syncedSlots, 0L);
+  }
+
+  private static void publishSync(
+      Map<String, Object> overrides,
+      long goldCost,
+      List<InventorySlotSync> syncedSlots,
+      long equipStatusRefreshTargetId) {
     if (goldCost > 0L) {
       overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
     }
     if (!syncedSlots.isEmpty()) {
       overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, syncedSlots);
     }
+    if (equipStatusRefreshTargetId > 0L) {
+      overrides.put(
+          P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY, equipStatusRefreshTargetId);
+    }
+  }
+
+  private static MutationOutcome buildTargetOutcome(
+      long goldCost, List<InventorySlotSync> materialSlots, InventoryItemRow equip) {
+    if (equip.equipped()) {
+      return new MutationOutcome(goldCost, materialSlots, equip.id());
+    }
+    LinkedHashSet<InventorySlotSync> merged = new LinkedHashSet<>(materialSlots);
+    if (equip.slotIndex() >= 0) {
+      merged.add(new InventorySlotSync(equip.tab(), equip.slotIndex(), 0));
+    }
+    return new MutationOutcome(goldCost, List.copyOf(merged), 0L);
   }
 
   private static boolean handleNonStockMode(
@@ -250,7 +277,7 @@ public final class JewelSocketService {
     String secondary = req.socketIndex() == 1 ? rule.initialShapeId() : current.secondarySocketShapeId();
     JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount() + 1,
         primary, secondary, current.primaryJewelId(), current.secondaryJewelId());
-    return new MutationOutcome(rule.goldCost(), synced);
+    return buildTargetOutcome(rule.goldCost(), synced, equip);
   }
 
   private static MutationOutcome applyUpgradeSocketInTx(
@@ -277,7 +304,7 @@ public final class JewelSocketService {
     String secondary = req.socketIndex() == 1 ? rule.toShapeId() : current.secondarySocketShapeId();
     JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount(),
         primary, secondary, current.primaryJewelId(), current.secondaryJewelId());
-    return new MutationOutcome(rule.goldCost(), synced);
+    return buildTargetOutcome(rule.goldCost(), synced, equip);
   }
 
   private static MutationOutcome applyInsertJewelInTx(
@@ -305,8 +332,8 @@ public final class JewelSocketService {
     String secondaryJewel = req.socketIndex() == 1 ? jewel.itemId() : current.secondaryJewelId();
     JewelSocketSchema.upsertSocketState(conn, characterId, equip.id(), current.socketCount(),
         current.primarySocketShapeId(), current.secondarySocketShapeId(), primaryJewel, secondaryJewel);
-    return new MutationOutcome(
-        spec.insertGoldCost(), List.of(new InventorySlotSync(jewel.tab(), jewel.slotIndex(), 0)));
+    return buildTargetOutcome(
+        spec.insertGoldCost(), List.of(new InventorySlotSync(jewel.tab(), jewel.slotIndex(), 0)), equip);
   }
 
   private static CombineOutcome applyCombineInTx(
