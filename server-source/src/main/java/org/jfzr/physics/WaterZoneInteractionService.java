@@ -114,6 +114,10 @@ public final class WaterZoneInteractionService {
   public record Sample(Vec point, Vec velocity, long time, long emitted, Zone zone) {}
 
   public static final class Grid {
+    public static final int MAX_ZONE_BUCKETS = 16_384;
+    public static final int MAX_TOTAL_BUCKET_ENTRIES = 262_144;
+    public static final int MAX_ZONES_PER_BUCKET = 64;
+
     private final Map<String, Map<Long, List<Zone>>> buckets = new HashMap<>();
 
     private final List<Zone> source;
@@ -133,7 +137,8 @@ public final class WaterZoneInteractionService {
 
     public Grid(List<Zone> zones) {
       source = List.copyOf(zones);
-      for (Zone currentZone : zones) {
+      long totalBucketEntries = 0L;
+      for (Zone currentZone : source) {
         var map = buckets.computeIfAbsent(currentZone.map(), inputText -> new HashMap<>());
         int x0 = Integer.MAX_VALUE,
             x1 = Integer.MIN_VALUE,
@@ -146,14 +151,27 @@ public final class WaterZoneInteractionService {
           z0 = Math.min(z0, y);
           z1 = Math.max(z1, y);
         }
-        if ((1L + x1 - x0) * (1L + z1 - z0) > 16384) {
+        long zoneBuckets = (1L + x1 - x0) * (1L + z1 - z0);
+        if (zoneBuckets > MAX_ZONE_BUCKETS) {
           throw new IllegalArgumentException("navigation area too large");
         }
+        if (totalBucketEntries + zoneBuckets > MAX_TOTAL_BUCKET_ENTRIES) {
+          throw new IllegalArgumentException("navigation grid bucket budget exceeded");
+        }
+        totalBucketEntries += zoneBuckets;
+        indexZone(map, currentZone, x0, x1, z0, z1);
+      }
+    }
 
-        for (int x = x0; x <= x1; x++) {
-          for (int y = z0; y <= z1; y++) {
-            map.computeIfAbsent(key(x, y), k -> new ArrayList<>(2)).add(currentZone);
+    private static void indexZone(
+        Map<Long, List<Zone>> map, Zone currentZone, int x0, int x1, int z0, int z1) {
+      for (int x = x0; x <= x1; x++) {
+        for (int y = z0; y <= z1; y++) {
+          var bucket = map.computeIfAbsent(key(x, y), k -> new ArrayList<>(2));
+          if (bucket.size() >= MAX_ZONES_PER_BUCKET) {
+            throw new IllegalArgumentException("navigation bucket overlap limit exceeded");
           }
+          bucket.add(currentZone);
         }
       }
     }
