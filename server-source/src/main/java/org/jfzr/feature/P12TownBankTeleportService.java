@@ -13,11 +13,13 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.LongSupplier;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.game.TownTravelSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 
@@ -25,8 +27,6 @@ final class P12TownBankTeleportService {
   private P12TownBankTeleportService() {}
 
   private record TeleportPlan(String targetVillage, String startingSector) {}
-
-  private record CashOptionRule(String cashOptionId, String statusKey, double statusValue, String equipPart) {}
 
   private record CashOptionOutcome(
       List<P12StockSaveBridge.InventorySlotSync> syncedSlots,
@@ -127,7 +127,33 @@ final class P12TownBankTeleportService {
       Session clientSession,
       int fixedNpcHash,
       Map<String, Object> overrides) {
+    return shopTeleportVillage(
+        stateDao,
+        characterId,
+        clientSession,
+        fixedNpcHash,
+        System::nanoTime,
+        TownTravelSync.configuredCooldownMillis(),
+        overrides);
+  }
+
+  /** Testable overload matching TownTravelSync's monotonic clock and cooldown guard contract. */
+  public static boolean shopTeleportVillage(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int fixedNpcHash,
+      LongSupplier monotonicNanosClock,
+      long cooldownMillis,
+      Map<String, Object> overrides) {
     if (!passesOnlineGuard(stateDao, characterId, clientSession)) {
+      overrides.put("Result", 1);
+      return false;
+    }
+    long nowNanos =
+        monotonicNanosClock == null ? System.nanoTime() : monotonicNanosClock.getAsLong();
+    if (TownTravelSync.isInTransit(clientSession)
+        || TownTravelSync.isOnTravelCooldown(clientSession, nowNanos, cooldownMillis)) {
       overrides.put("Result", 1);
       return false;
     }
@@ -136,10 +162,14 @@ final class P12TownBankTeleportService {
       overrides.put("Result", 1);
       return false;
     }
+    String currentStage = clientSession.currentStage();
     try {
       TeleportPlan plan =
           stateDao.runAtomic(
-              true, connection -> executeShopTeleportInTx(connection, characterId, visibleNpc));
+              true,
+              connection ->
+                  executeShopTeleportInTx(connection, characterId, visibleNpc, currentStage));
+      clientSession.recordTownTravelNanos(nowNanos);
       overrides.put("Result", 0);
       overrides.put(
           P12StockSaveBridge.TELEPORT_VILLAGE_SYNC_KEY,
@@ -222,8 +252,12 @@ final class P12TownBankTeleportService {
   }
 
   private static TeleportPlan executeShopTeleportInTx(
-      Connection connection, int characterId, String visibleNpc) throws SQLException {
+      Connection connection, int characterId, String visibleNpc, String currentStage)
+      throws SQLException {
     String targetVillage = resolveShopTargetVillage(connection, visibleNpc);
+    if (targetVillage.equals(currentStage)) {
+      throw new BusinessRejectionException("Character already in target village: " + targetVillage);
+    }
     String startingSector = verifyVillageAndStartingSector(connection, targetVillage);
     verifyVillageLicense(connection, characterId, targetVillage);
     persistVillageProgress(connection, characterId, targetVillage);
@@ -349,8 +383,12 @@ final class P12TownBankTeleportService {
     if (consumed.rowId() == targetInstanceId) {
       throw new BusinessRejectionException("Cash option item cannot target itself");
     }
-    CashOptionRule rule = loadCashOptionRule(connection, consumed.itemId(), cashOptionId);
-    verifyTargetEquipPart(connection, characterId, targetInstanceId, rule.equipPart());
+    String targetItemId =
+        P12CashOptionRuleLoader.loadTargetItemId(connection, characterId, targetInstanceId);
+    P12CashOptionRuleLoader.CashOptionRule rule =
+        P12CashOptionRuleLoader.loadRule(connection, consumed.itemId(), targetItemId, cashOptionId);
+    P12CashOptionRuleLoader.verifyTargetEquipPart(
+        connection, characterId, targetInstanceId, rule.equipPart());
     InventoryActionDao.CashOptionTarget target =
         InventoryActionDao.applyCashOptionStatusInTx(
             connection, characterId, targetInstanceId, rule.cashOptionId(),
@@ -373,70 +411,5 @@ final class P12TownBankTeleportService {
       synced.add(new P12StockSaveBridge.InventorySlotSync(target.tab(), target.slot(), 0));
     }
     return new CashOptionOutcome(List.copyOf(synced), target.equipped(), target.instanceId());
-  }
-
-  private static CashOptionRule loadCashOptionRule(
-      Connection connection, String cashItemId, String requestedOptionId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "CashOptionTable")
-        || !TradeModels.tableExists(connection, "CashOption")) {
-      throw new BusinessRejectionException("CashOption SDB tables unavailable");
-    }
-    if (!TradeModels.columnExists(connection, "CashOption", "StatusKey")
-        || !TradeModels.columnExists(connection, "CashOption", "StatusValue")) {
-      throw new BusinessRejectionException("CashOption status columns unavailable");
-    }
-    boolean hasEquipPart = TradeModels.columnExists(connection, "CashOption", "EquipPart");
-    String partCol = hasEquipPart ? ", o.EquipPart" : ", ''";
-    String sql =
-        "SELECT o.Id, o.StatusKey, o.StatusValue"
-            + partCol
-            + " FROM CashOptionTable c "
-            + "JOIN CashOption o ON o.Id = c.CashOptionId "
-            + "WHERE c.Id = ? AND o.Id = ? LIMIT 1";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setString(1, cashItemId);
-      query.setString(2, requestedOptionId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Cash item does not match CashOption rule");
-        }
-        String key = rows.getString(2);
-        double value = rows.getDouble(3);
-        String equipPart = rows.getString(4);
-        if (key == null || key.isBlank() || !Double.isFinite(value)) {
-          throw new BusinessRejectionException("Malformed CashOption status definition");
-        }
-        return new CashOptionRule(rows.getString(1), key.trim(), value, equipPart == null ? "" : equipPart.trim());
-      }
-    }
-  }
-
-  private static void verifyTargetEquipPart(
-      Connection connection, int characterId, long targetInstanceId, String requiredPart)
-      throws SQLException {
-    if (requiredPart.isEmpty()) {
-      return;
-    }
-    if (!TradeModels.tableExists(connection, "ItemInfo")
-        || !TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipPart")) {
-      throw new BusinessRejectionException("ItemInfo equip part metadata unavailable");
-    }
-    String sql =
-        "SELECT i.EquipInfo_EquipPart FROM character_inventory v "
-            + "JOIN ItemInfo i ON i.row_id = v.item_row_id AND i.Id = v.item_id "
-            + "WHERE v.id = ? AND v.character_id = ? LIMIT 1";
-    try (PreparedStatement query = connection.prepareStatement(sql)) {
-      query.setLong(1, targetInstanceId);
-      query.setInt(2, characterId);
-      try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Target item metadata missing");
-        }
-        String actual = rows.getString(1);
-        if (actual == null || !requiredPart.equalsIgnoreCase(actual.trim())) {
-          throw new BusinessRejectionException("Target equipment part does not match CashOption");
-        }
-      }
-    }
   }
 }

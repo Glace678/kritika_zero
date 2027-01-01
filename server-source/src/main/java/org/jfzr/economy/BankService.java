@@ -661,10 +661,13 @@ public final class BankService {
           var state = loadOrInit(connection, owner, category);
           requireUnlockedPage(page, state.capacity());
           var existing = readPage(connection, owner, category, page);
+          long nowMillis = System.currentTimeMillis();
           // readPage is ordered by slot. Each target is empty or already holds this same item.
           for (int nextSlot = 0; nextSlot < existing.size(); nextSlot++) {
             BankItem item = existing.get(nextSlot);
             if (item.slot() != nextSlot) {
+              InventoryActionDao.requireBankItemUnlockedInTx(
+                  connection, owner, category, item.id(), nowMillis);
               compactSlot(connection, owner, category, item, nextSlot);
             }
           }

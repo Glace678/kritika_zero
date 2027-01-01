@@ -17,6 +17,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.P12ContentCatalogDao;
@@ -220,6 +221,14 @@ public final class P12TownConvenienceService {
       Map<String, Object> overrides) {
     return P12TownBankTeleportService.shopTeleportVillage(
         stateDao, characterId, clientSession, fixedNpcHash, overrides);
+  }
+
+  public static boolean shopTeleportVillage(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, int fixedNpcHash,
+      LongSupplier monotonicNanosClock, long cooldownMillis, Map<String, Object> overrides) {
+    return P12TownBankTeleportService.shopTeleportVillage(
+        stateDao, characterId, clientSession, fixedNpcHash, monotonicNanosClock, cooldownMillis,
+        overrides);
   }
 
   public static boolean applyCashOption(

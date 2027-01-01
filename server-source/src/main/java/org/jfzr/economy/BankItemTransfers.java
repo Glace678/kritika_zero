@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import org.jfzr.data.dao.InventoryActionDao;
 import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.BankLedgerRows.ExtAttrRow;
@@ -744,6 +745,10 @@ final class BankItemTransfers {
           "UPDATE p8_bank_item SET owner_id=?,category=?,page=?,slot=? WHERE id=?",
           to.owner(), to.category(), to.page(), to.slot(), source.id());
       requireAffected(moved, 1);
+      if (from.owner() != to.owner() || from.category() != to.category()) {
+        InventoryActionDao.syncBankItemLockOwnerInTx(
+            connection, source.id(), to.owner(), to.category());
+      }
       return new MoveResult(source, null, null, to.read(connection));
     }
     if (hasBankStatus(connection, source.id()) || hasBankExtAttrs(connection, source.id())) {
