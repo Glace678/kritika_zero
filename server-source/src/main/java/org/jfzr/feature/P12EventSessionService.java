@@ -55,9 +55,12 @@ public final class P12EventSessionService {
   public static final int MAX_SESSION_TELEMETRY_PAYLOAD_BYTES = 4096;
   private static final int MAX_WIRE_STRING_LEN = 65_534;
   private static final String LEGACY_SAVED_PLACEHOLDER = "SAVED";
+  public static final int MAX_SESSION_HEARTBEATS = 16_384;
+  private static final long SESSION_HEARTBEAT_TTL_MS = 10L * 60L * 1000L;
   private record SessionHeartbeatState(long lastAliveAtMs, long aliveCount) {}
   private static final ConcurrentHashMap<Integer, SessionHeartbeatState> SESSION_HEARTBEATS =
       new ConcurrentHashMap<>();
+  private static volatile LongSupplier heartbeatClockMs = System::currentTimeMillis;
   public static final int OP_CREATE_SECOND_PWD = 0x22E7;
   public static final int OP_DELETE_SECOND_PWD_RESET = 0x3B22;
   public static final int OP_RESET_SECOND_PWD = 0x6995;
@@ -190,8 +193,34 @@ public final class P12EventSessionService {
     return state == null ? 0L : state.aliveCount();
   }
 
+  public static void clearHeartbeatState(int characterId) {
+    if (characterId > 0) {
+      SESSION_HEARTBEATS.remove(characterId);
+    }
+  }
+
+  public static int trackedHeartbeatCount() {
+    return SESSION_HEARTBEATS.size();
+  }
+
+  public static void setHeartbeatClockForTest(LongSupplier customClock) {
+    heartbeatClockMs = customClock == null ? System::currentTimeMillis : customClock;
+  }
+
   public static void clearHeartbeatStateForTest() {
     SESSION_HEARTBEATS.clear();
+  }
+
+  public static void onSessionDisconnect(Session clientSession, boolean clearCharacterState) {
+    if (clientSession == null) {
+      return;
+    }
+    clearSecurityKeyboardSeed(clientSession);
+    if (clearCharacterState && clientSession.characterId() > 0) {
+      int characterId = clientSession.characterId();
+      clearCaptchaState(characterId);
+      clearHeartbeatState(characterId);
+    }
   }
 
   public static boolean loadNewbieExpired(P12WaveStateDao stateDao, int characterId) {
@@ -362,6 +391,10 @@ public final class P12EventSessionService {
     }
   }
 
+  public static int trackedSecurityKeyboardSeedCount() {
+    return SECURITY_KB_SEEDS.size();
+  }
+
   public static void setSecurityKeyboardClockForTest(LongSupplier customClock) {
     securityKbClockMs = customClock == null ? System::currentTimeMillis : customClock;
   }
@@ -439,10 +472,6 @@ public final class P12EventSessionService {
       Map<String, Object> overrides) {
     if (handleSecondPassword(stateDao, characterId, clientSession, opcode, packet, overrides)) {
       return;
-    }
-    if (opcode == OP_LOGOFF && clientSession != null) {
-      clientSession.secondPasswordAuthenticated(false);
-      clearSecurityKeyboardSeed(clientSession);
     }
     if (characterId <= 0) {
       return;
@@ -622,11 +651,44 @@ public final class P12EventSessionService {
           packet.bodyLength());
       return;
     }
-    long nowMs = System.currentTimeMillis();
+    long nowMs = heartbeatClockMs.getAsLong();
+    if (!SESSION_HEARTBEATS.containsKey(characterId)) {
+      evictSessionHeartbeatsIfOversized(nowMs);
+    }
     SESSION_HEARTBEATS.compute(
         characterId,
         (id, previous) ->
             new SessionHeartbeatState(nowMs, previous == null ? 1L : previous.aliveCount() + 1L));
+  }
+
+  private static void evictSessionHeartbeatsIfOversized(long nowMs) {
+    if (SESSION_HEARTBEATS.size() < MAX_SESSION_HEARTBEATS) {
+      return;
+    }
+    long staleCutoffMs = nowMs - SESSION_HEARTBEAT_TTL_MS;
+    SESSION_HEARTBEATS.entrySet().removeIf(entry -> entry.getValue().lastAliveAtMs() < staleCutoffMs);
+    if (SESSION_HEARTBEATS.size() < MAX_SESSION_HEARTBEATS) {
+      return;
+    }
+    Integer oldestKey = null;
+    long oldestAtMs = Long.MAX_VALUE;
+    for (var entry : SESSION_HEARTBEATS.entrySet()) {
+      long ts = entry.getValue().lastAliveAtMs();
+      if (ts < oldestAtMs) {
+        oldestAtMs = ts;
+        oldestKey = entry.getKey();
+      }
+    }
+    if (oldestKey != null) {
+      SESSION_HEARTBEATS.remove(oldestKey);
+    }
+    int toRemove = SESSION_HEARTBEATS.size() - MAX_SESSION_HEARTBEATS + 1;
+    var iterator = SESSION_HEARTBEATS.keySet().iterator();
+    while (toRemove > 0 && iterator.hasNext()) {
+      iterator.next();
+      iterator.remove();
+      toRemove--;
+    }
   }
 
   private static void handleOnNewbieExpired(
