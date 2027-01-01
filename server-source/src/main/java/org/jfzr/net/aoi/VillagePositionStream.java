@@ -643,6 +643,7 @@ public final class VillagePositionStream {
     }
     float[] anchor = copyPoint(pos);
     state.lastAcceptedPos = anchor;
+    state.pullbackArmed = true;
     state.lastAcceptedNanos = clock.getAsLong();
     state.rejectedStreak = 0;
     session.scenePosition(anchor.clone());
@@ -672,8 +673,7 @@ public final class VillagePositionStream {
     float[] anchor = null;
     if (state != null && state.sameContext(sender) && validPoint(state.lastAcceptedPos)) {
       anchor = state.lastAcceptedPos;
-    } else if (canBroadcast(sender)
-        && (state == null || state.sceneIdentity != sender.sceneIdentity())) {
+    } else if (state == null || state.sceneIdentity != sender.sceneIdentity()) {
       float[] identityAnchor = sceneIdentityAnchor(sender);
       if (identityAnchor != null) {
         state = seedAnchor(sender, state, false, identityAnchor, clock.getAsLong());
@@ -688,6 +688,9 @@ public final class VillagePositionStream {
     Seat actor = existing(sender);
     if (actor != null) {
       refresh(actor);
+    }
+    if (!state.pullbackArmed) {
+      return null;
     }
     state.rejectedStreak++;
     long now = clock.getAsLong();
@@ -860,6 +863,7 @@ public final class VillagePositionStream {
       state = ensureMotionState(sender, state, sameCtx);
     }
     state.lastAcceptedPos = copyPoint(pos);
+    state.pullbackArmed = true;
     state.rejectedStreak = 0;
     recordAcceptedStamp(state, now, kind, stamp);
     return true;
