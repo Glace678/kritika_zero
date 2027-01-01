@@ -1042,14 +1042,38 @@ public final class VillagePositionStream {
         allIndexed = false;
       }
     }
-    if (movementGrid.size() > indexedGameCount) {
-      movementGrid.removeIf(
-          peer -> peer == null || peer.stage() != Stage.GAME || sessions.get(peer.id()) != peer);
-    }
+    reclaimDetachedMovementPeers(indexedGameCount);
     lastPendingCheckNanos = clock.getAsLong();
     allGameSessionsIndexed = allIndexed;
     lastSyncedGameCount = gameCount;
     lastSyncedGameHash = gameHash;
+  }
+
+  private void reclaimDetachedMovementPeers(int indexedGameCount) {
+    if (movementGrid.size() > indexedGameCount) {
+      ArrayList<Session> detached = new ArrayList<>();
+      movementGrid.removeIf(
+          peer -> {
+            if (peer == null) {
+              return true;
+            }
+            if (isDetachedSession(peer)) {
+              detached.add(peer);
+              return true;
+            }
+            return peer.stage() != Stage.GAME;
+          });
+      for (Session peer : detached) {
+        forget(peer);
+      }
+    }
+    motionStates.keySet().removeIf(this::isDetachedSession);
+    fanoutThrottles.keySet().removeIf(this::isDetachedSession);
+    fanoutTimestamps.keySet().removeIf(this::isDetachedSession);
+  }
+
+  private boolean isDetachedSession(Session peer) {
+    return peer == null || sessions.get(peer.id()) != peer;
   }
 
   private void promoteReadyPendingSessions() {
@@ -1210,8 +1234,7 @@ public final class VillagePositionStream {
       return;
     }
     if (sessions.get(peer.id()) != peer) {
-      movementGrid.remove(peer);
-      allGameSessionsIndexed = false;
+      forget(peer);
       return;
     }
     indexMovementPeer(peer, true);

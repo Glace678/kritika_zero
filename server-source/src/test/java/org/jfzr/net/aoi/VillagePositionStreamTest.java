@@ -243,11 +243,175 @@ public final class VillagePositionStreamTest {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static Map<Session, ?> readSessionMap(VillagePositionStream stream, String fieldName)
+      throws Exception {
+    Field field = VillagePositionStream.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return (Map<Session, ?>) field.get(stream);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static SpatialAoiGrid<Session> readMovementGrid(VillagePositionStream stream)
+      throws Exception {
+    Field field = VillagePositionStream.class.getDeclaredField("movementGrid");
+    field.setAccessible(true);
+    return (SpatialAoiGrid<Session>) field.get(stream);
+  }
+
+  private static void sendLegitPosition(VillagePositionStream stream, Session session, float x, int ts) {
+    Packet pkt = VillagePositionStream.encodePositionSync(
+        session.playerSerial(), new float[] {x, 0f, 0f}, ts);
+    VillageReturnSync.notePosition(session, pkt);
+    stream.onMovementUplink(session, pkt);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testDetachedSessionsPurgedOnColdSyncPreservingLiveSessions() throws Exception {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    VillagePositionStream stream = new VillagePositionStream(
+        sm, (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        clock::get, 10.0);
+
+    List<Session> all = new ArrayList<>();
+    List<Session> stale = new ArrayList<>();
+    for (int i = 1; i <= 10; i++) {
+      Session s = makeVillageSession(sm, i, "TownA", "Square", i * 2f, 0f, 0f);
+      stale.add(s);
+      all.add(s);
+    }
+    Session motionOnlyStale = makeVillageSession(sm, 11, "TownA", "Square", 25f, 0f, 0f);
+    Session observerA = makeVillageSession(sm, 101, "TownA", "Square", 0f, 0f, 0f);
+    Session observerB = makeVillageSession(sm, 102, "TownA", "Square", 5f, 0f, 0f);
+    Session transitioningLive = makeVillageSession(sm, 103, "TownA", "Square", 8f, 0f, 0f);
+    all.addAll(List.of(motionOnlyStale, observerA, observerB, transitioningLive));
+
+    try {
+      for (int i = 0; i < stale.size(); i++) {
+        sendLegitPosition(stream, stale.get(i), i * 2f + 1f, 10 + i);
+      }
+      sendLegitPosition(stream, transitioningLive, 9f, 30);
+      transitioningLive.identityFrameSent(false);
+      motionOnlyStale.identityFrameSent(false);
+      stream.syncAuthoritativePosition(motionOnlyStale, new float[] {25f, 0f, 0f});
+      Map<Session, long[]> timestamps =
+          (Map<Session, long[]>) readSessionMap(stream, "fanoutTimestamps");
+      timestamps.put(stale.get(0), new long[] {clock.get()});
+
+      for (Session s : stale) {
+        sm.remove(s);
+      }
+      sm.remove(motionOnlyStale);
+      rx.clear();
+      clock.addAndGet(100_000_000L);
+
+      Packet liveMove = VillagePositionStream.encodePositionSync(
+          observerA.playerSerial(), new float[] {1f, 0f, 0f}, 100);
+      VillageReturnSync.notePosition(observerA, liveMove);
+      int delivered = stream.onMovementUplink(observerA, liveMove);
+
+      SpatialAoiGrid<Session> grid = readMovementGrid(stream);
+      Map<Session, ?> motionStates = readSessionMap(stream, "motionStates");
+      Map<Session, ?> throttles = readSessionMap(stream, "fanoutThrottles");
+
+      check(delivered == 1, "在线观察者移动应正常向另一在线观察者广播");
+      check(rx.containsKey(102) && rx.get(102).size() == 1, "observerB 应收到 1 条广播");
+      for (Session s : stale) {
+        check(!grid.contains(s), "失活会话不应残留在 movementGrid");
+        check(!motionStates.containsKey(s), "失活会话不应残留在 motionStates");
+        check(!throttles.containsKey(s), "失活会话不应残留在 fanoutThrottles");
+        check(!timestamps.containsKey(s), "失活会话不应残留在 fanoutTimestamps");
+      }
+      check(!motionStates.containsKey(motionOnlyStale), "仅存在于 motionStates 的失活会话也应被清理");
+      check(motionStates.containsKey(observerA), "在线观察者 motionStates 不得被误清");
+      check(motionStates.containsKey(transitioningLive), "仍在 SessionManager 中的跨图在线会话 motionStates 不得被误清");
+    } finally {
+      closeSessions(all.toArray(new Session[0]));
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testReconcileStalePeerCallsForgetForDetachedSession() throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    VillagePositionStream stream = new VillagePositionStream(
+        sm, (peer, pkt) -> {}, clock::get, 10.0);
+
+    Session observer = makeVillageSession(sm, 1, "TownA", "Square", 0f, 0f, 0f);
+    Session peer = makeVillageSession(sm, 2, "TownA", "Square", 10f, 0f, 0f);
+    try {
+      stream.introduced(observer, peer, peer.sceneIdentity(), peer.scenePosition(), peer.sceneDirection());
+      sendLegitPosition(stream, peer, 12f, 10);
+      Map<Session, long[]> timestamps =
+          (Map<Session, long[]>) readSessionMap(stream, "fanoutTimestamps");
+      timestamps.put(peer, new long[] {clock.get()});
+      sm.remove(peer);
+
+      Method reconcile = VillagePositionStream.class.getDeclaredMethod("reconcileStalePeer", Session.class);
+      reconcile.setAccessible(true);
+      reconcile.invoke(stream, peer);
+
+      check(!readMovementGrid(stream).contains(peer), "reconcileStalePeer 后 movementGrid 不得残留");
+      check(!readSessionMap(stream, "motionStates").containsKey(peer), "reconcileStalePeer 后 motionStates 不得残留");
+      check(!readSessionMap(stream, "fanoutThrottles").containsKey(peer), "reconcileStalePeer 后 fanoutThrottles 不得残留");
+      check(!timestamps.containsKey(peer), "reconcileStalePeer 后 fanoutTimestamps 不得残留");
+      check(!readSessionMap(stream, "active").containsKey(peer), "reconcileStalePeer 后 active 不得残留");
+    } finally {
+      closeSessions(observer, peer);
+    }
+  }
+
+  private static void testSec04R4DeepProbe2SingleLiveTenStale() throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    VillagePositionStream stream = new VillagePositionStream(
+        sm, (peer, pkt) -> {}, clock::get, 10.0);
+
+    List<Session> all = new ArrayList<>();
+    List<Session> stale = new ArrayList<>();
+    for (int i = 1; i <= 10; i++) {
+      Session s = makeVillageSession(sm, i, "TownA", "Square", i * 2f, 0f, 0f);
+      stale.add(s);
+      all.add(s);
+    }
+    Session live = makeVillageSession(sm, 100, "TownA", "Square", 0f, 0f, 0f);
+    all.add(live);
+    try {
+      for (int i = 0; i < stale.size(); i++) {
+        sendLegitPosition(stream, stale.get(i), i * 2f + 1f, 10 + i);
+      }
+      for (Session s : stale) {
+        sm.remove(s);
+      }
+      clock.addAndGet(100_000_000L);
+      sendLegitPosition(stream, live, 1f, 50);
+
+      int gridSize = readMovementGrid(stream).size();
+      int motionSize = readSessionMap(stream, "motionStates").size();
+      int throttleSize = readSessionMap(stream, "fanoutThrottles").size();
+      int timestampSize = readSessionMap(stream, "fanoutTimestamps").size();
+      System.out.printf(
+          "Sec04R4DeepProbe PROBE-2: liveSessions=%d movementGrid=%d motionStates=%d fanoutThrottles=%d fanoutTimestamps=%d%n",
+          sm.byStage(Stage.GAME).size(), gridSize, motionSize, throttleSize, timestampSize);
+      check(gridSize == 1, "PROBE-2 movementGrid 必须为 1，实际=" + gridSize);
+      check(motionSize == 1, "PROBE-2 motionStates 必须为 1，实际=" + motionSize);
+      check(throttleSize <= 1, "PROBE-2 fanoutThrottles 必须 <= 1，实际=" + throttleSize);
+      check(timestampSize == 0, "PROBE-2 fanoutTimestamps 必须为 0，实际=" + timestampSize);
+    } finally {
+      closeSessions(all.toArray(new Session[0]));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testFirstPacketTeleportAfterPreHookPollutionRejectedAndRolledBack();
     testTownSwitchFirstPacketTeleportRejectedAndRolledBack();
     testLegitimateFirstPacketBroadcastsNormally();
     testRefreshRejectsOutOfBoundsAndNanWithoutUpdatingFrame();
+    testDetachedSessionsPurgedOnColdSyncPreservingLiveSessions();
+    testReconcileStalePeerCallsForgetForDetachedSession();
+    testSec04R4DeepProbe2SingleLiveTenStale();
     System.out.println("PASS: VillagePositionStreamTest");
   }
 }
