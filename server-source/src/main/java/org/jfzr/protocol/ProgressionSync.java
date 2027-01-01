@@ -6,9 +6,12 @@
 
 package org.jfzr.protocol;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.feature.P12SocialActivityEventService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.game.GameContext;
@@ -218,7 +221,37 @@ public final class ProgressionSync {
         ActorEquipmentStatusSync.publish(gameContext, clientSession);
         StageLicenseSync.publish(gameContext, clientSession);
         notifyMentorLevelUp(gameContext, character.id(), state.level(), currentState.level());
+        notifyLevelReserve(
+            gameContext, clientSession, character.id(), state.level(), currentState.level());
       }
+    }
+  }
+
+  private static void notifyLevelReserve(
+      GameContext gameContext, Session clientSession, long characterId, int oldLevel, int newLevel) {
+    if (newLevel <= oldLevel
+        || characterId <= 0L
+        || characterId > Integer.MAX_VALUE
+        || gameContext == null
+        || gameContext.database() == null) {
+      return;
+    }
+    try {
+      P12WaveStateDao stateDao =
+          new P12WaveStateDao(
+              gameContext.database(), P12WaveRouter.batchEngineFor(gameContext.database()));
+      Map<String, Object> syncOverrides = new LinkedHashMap<>();
+      if (P12SocialActivityEventService.onCharacterLevelUp(
+          stateDao, (int) characterId, newLevel, syncOverrides)) {
+        P12SocialActivityEventService.flushLevelUpRewardSync(
+            gameContext, clientSession, syncOverrides);
+      }
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[event] level-reserve auto-claim hook failed char={} level={}: {}",
+          characterId,
+          newLevel,
+          failure.getMessage());
     }
   }
 

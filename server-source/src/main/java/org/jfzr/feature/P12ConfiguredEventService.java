@@ -146,6 +146,9 @@ public final class P12ConfiguredEventService {
     long recipientOid = body.oid();
     int requestedCount = body.positive();
     body.done();
+    require(
+        recipientOid > 0L && recipientOid != characterId,
+        "self or invalid present recipient prohibited");
     require(requestedCount <= MAX_CLIENT_REQUEST_COUNT, "requested count exceeds server limit");
     long nowMillis = clock.millis();
     require(
@@ -161,8 +164,11 @@ public final class P12ConfiguredEventService {
                     connection, characterId, recipientOid, requestedCount, businessDay, nowMillis));
     overrides.put("TargetOidPlayer", recipientOid);
     overrides.put("ReceiveCount", outcome.receiveCount());
-    if (outcome.targetOwner() == characterId) {
-      P12EventRewardSupport.applyStockSyncOverrides(overrides, outcome.changes(), false);
+    if (outcome.changes() != null && !outcome.changes().isEmpty()) {
+      overrides.put(
+          P12StockSaveBridge.STOCK_TARGET_ITEMS_SYNC_KEY,
+          new P12StockSaveBridge.TargetItemsSync(
+              outcome.targetOwner(), List.copyOf(outcome.changes())));
     }
   }
 
@@ -310,6 +316,9 @@ public final class P12ConfiguredEventService {
       long nowMillis)
       throws SQLException {
     require(
+        recipientOid > 0L && recipientOid != characterId,
+        "self or invalid present recipient prohibited");
+    require(
         P12EventConfigStore.isEventActiveInTx(connection, PRESENT_READY_EVENT_KEY, nowMillis),
         "present ready event inactive");
     int usedToday =
@@ -332,9 +341,8 @@ public final class P12ConfiguredEventService {
         "daily event limit reached");
     P12EventRewardSupport.incrementProgress(
         connection, characterId, PRESENT_READY_EVENT_KEY, grantCount, nowMillis);
-    long targetOwner = recipientOid > 0L ? recipientOid : characterId;
     return deliverPresentRewardInTx(
-        connection, characterId, recipientOid, targetOwner, grantCount, nowMillis);
+        connection, characterId, recipientOid, recipientOid, grantCount, nowMillis);
   }
 
   private PresentOutcome deliverPresentRewardInTx(
