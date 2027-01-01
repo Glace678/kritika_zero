@@ -271,6 +271,14 @@ public final class P12CombatStageService {
   }
 
   public static boolean hasGmPrivilege(P12WaveStateDao stateDao, Session clientSession) {
+    return org.jfzr.redteam.guards.L074_GmAuthorityGuard.hasActiveGmPrivilege(
+        stateDao == null ? null : stateDao.database(),
+        clientSession,
+        null,
+        () -> hasBaseGmPrivilege(stateDao, clientSession));
+  }
+
+  private static boolean hasBaseGmPrivilege(P12WaveStateDao stateDao, Session clientSession) {
     if (clientSession == null) {
       return false;
     }

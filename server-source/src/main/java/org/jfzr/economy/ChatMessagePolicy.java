@@ -32,10 +32,6 @@ final class ChatMessagePolicy {
   static final int MAX_SENDER_NAME_CODE_POINTS = 32;
   static final int MAX_SENDER_NAME_UTF8_BYTES = 128;
   private static final int MAX_SENDER_NAME_RAW_LENGTH = 256;
-  private static final Set<String> RESERVED_SENDER_TITLES =
-      Set.of("system", "guide", "perf", "room", "gm", "admin", "notice");
-  private static final String DECORATIVE_PREFIX_CHARS =
-      " \t[]【】()（）{}<>《》「」『』〈〉［］:：-_—·•*|/!！";
   private static final long NORMAL_WINDOW = Duration.ofSeconds(5).toNanos();
   private static final long MEGAPHONE_WINDOW = Duration.ofSeconds(10).toNanos();
   private static final long MEGAPHONE_REJECT_WINDOW = Duration.ofSeconds(5).toNanos();
@@ -263,25 +259,7 @@ final class ChatMessagePolicy {
   }
 
   private static boolean isReservedSenderTitle(String value) {
-    String folded = value.toLowerCase(Locale.ROOT);
-    int start = 0;
-    while (start < folded.length() && DECORATIVE_PREFIX_CHARS.indexOf(folded.charAt(start)) >= 0) {
-      start++;
-    }
-    String core = folded.substring(start);
-    for (String reserved : RESERVED_SENDER_TITLES) {
-      if (core.startsWith(reserved)) {
-        int nextIdx = reserved.length();
-        if (nextIdx == core.length()) {
-          return true;
-        }
-        char next = core.charAt(nextIdx);
-        if (next < 'a' || next > 'z') {
-          return true;
-        }
-      }
-    }
-    return false;
+    return org.jfzr.redteam.guards.L074_GmAuthorityGuard.isReservedSenderTitleStrict(value);
   }
 
   static String escapeMarkup(String value) {
