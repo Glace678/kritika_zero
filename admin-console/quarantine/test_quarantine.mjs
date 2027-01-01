@@ -279,6 +279,121 @@ async function testQuarantineWorkbenchFlow() {
   assert.equal(offlineCheck.summary.ok, true);
 }
 
+async function testAdversarialTailTruncation() {
+  const emptyExported = exportAuditChainJson([], { exportedAtUtc: '2026-12-30T04:00:00.000Z' });
+  const emptyReport = await verifyAuditChainJson(emptyExported);
+  assert.equal(emptyReport.valid, true);
+  assert.deepEqual(emptyReport.errors, []);
+
+  const twoEntries = (await buildSampleAuditChain()).slice(0, 2);
+  const exported = exportAuditChainJson(twoEntries, { exportedAtUtc: '2026-12-30T04:01:00.000Z' });
+  const truncatedDoc = parseAuditChainJson(exported);
+  truncatedDoc.entries.pop();
+
+  const report = await verifyAuditChainJson(JSON.stringify(truncatedDoc));
+  assert.equal(report.valid, false);
+  assert.equal(typeof report.first_corrupted_index, 'number');
+  const countErr = report.errors.find((e) => e.code === VERIFY_ERROR_CODES.ENVELOPE_COUNT_MISMATCH);
+  const tailErr = report.errors.find((e) => e.code === VERIFY_ERROR_CODES.ENVELOPE_TAIL_HASH_MISMATCH);
+  assert.ok(countErr, 'Expected ENVELOPE_COUNT_MISMATCH on tail truncation');
+  assert.equal(countErr.expected, 2);
+  assert.equal(countErr.actual, 1);
+  assert.ok(tailErr, 'Expected ENVELOPE_TAIL_HASH_MISMATCH on tail truncation');
+  assert.equal(tailErr.expected, twoEntries[1].entry_hash);
+  assert.equal(tailErr.actual, twoEntries[0].entry_hash);
+
+  const emptyTruncatedDoc = parseAuditChainJson(exported);
+  emptyTruncatedDoc.entries = [];
+  const emptyTruncatedReport = await verifyAuditChainJson(JSON.stringify(emptyTruncatedDoc));
+  assert.equal(emptyTruncatedReport.valid, false);
+  assert.ok(emptyTruncatedReport.errors.some((e) => e.code === VERIFY_ERROR_CODES.ENVELOPE_COUNT_MISMATCH));
+  assert.ok(emptyTruncatedReport.errors.some((e) => e.code === VERIFY_ERROR_CODES.ENVELOPE_TAIL_HASH_MISMATCH));
+}
+
+async function testAdversarialEnvelopeMetadataTamper() {
+  const baseline = (await buildSampleAuditChain()).slice(0, 2);
+  const baseDoc = parseAuditChainJson(exportAuditChainJson(baseline));
+
+  const badCounts = [
+    { value: 99, expectInvalidEnvelope: false },
+    { value: -1, expectInvalidEnvelope: true },
+    { value: 1.5, expectInvalidEnvelope: true },
+    { value: '2', expectInvalidEnvelope: true },
+    { value: undefined, expectInvalidEnvelope: true },
+  ];
+  for (const testCase of badCounts) {
+    const doc = deepClone(baseDoc);
+    if (testCase.value === undefined) {
+      delete doc.total_entries;
+    } else {
+      doc.total_entries = testCase.value;
+    }
+    const report = await verifyAuditChainJson(JSON.stringify(doc));
+    assert.equal(report.valid, false);
+    const countErr = report.errors.find((e) => e.code === VERIFY_ERROR_CODES.ENVELOPE_COUNT_MISMATCH);
+    assert.ok(countErr);
+    assert.equal(countErr.actual, 2);
+    if (testCase.expectInvalidEnvelope) {
+      assert.ok(report.errors.some((e) => e.code === VERIFY_ERROR_CODES.INVALID_ENVELOPE));
+    }
+  }
+
+  const badHashes = [
+    { value: 'a'.repeat(64), expectInvalidEnvelope: false },
+    { value: 'A'.repeat(64), expectInvalidEnvelope: true },
+    { value: 'not-a-hash', expectInvalidEnvelope: true },
+    { value: undefined, expectInvalidEnvelope: true },
+  ];
+  for (const testCase of badHashes) {
+    const doc = deepClone(baseDoc);
+    if (testCase.value === undefined) {
+      delete doc.tail_hash;
+    } else {
+      doc.tail_hash = testCase.value;
+    }
+    const report = await verifyAuditChainJson(JSON.stringify(doc));
+    assert.equal(report.valid, false);
+    const tailErr = report.errors.find((e) => e.code === VERIFY_ERROR_CODES.ENVELOPE_TAIL_HASH_MISMATCH);
+    assert.ok(tailErr);
+    assert.equal(tailErr.actual, baseline[1].entry_hash);
+    if (testCase.expectInvalidEnvelope) {
+      assert.ok(report.errors.some((e) => e.code === VERIFY_ERROR_CODES.INVALID_ENVELOPE));
+    }
+  }
+}
+
+async function testAdversarialUnexpectedEntryFields() {
+  const baseline = (await buildSampleAuditChain()).slice(0, 3);
+  const injected = deepClone(baseline);
+  injected[1].forged_note = 'approved_by_ghost_admin';
+  injected[1].override_flag = true;
+
+  const directReport = await verifyAuditChain(injected);
+  assert.equal(directReport.valid, false);
+  assert.equal(directReport.first_corrupted_index, 1);
+  const directErr = directReport.errors.find((e) => e.code === VERIFY_ERROR_CODES.UNEXPECTED_ENTRY_FIELDS);
+  assert.ok(directErr, 'Expected UNEXPECTED_ENTRY_FIELDS from verifyAuditChain');
+  assert.equal(directErr.seq, 2);
+  assert.deepEqual(directErr.actual, ['forged_note', 'override_flag']);
+
+  const exportedDoc = parseAuditChainJson(exportAuditChainJson(baseline));
+  exportedDoc.entries[1].forged_note = 'forged_offline_comment';
+  const jsonReport = await verifyAuditChainJson(JSON.stringify(exportedDoc));
+  assert.equal(jsonReport.valid, false);
+  assert.equal(jsonReport.first_corrupted_index, 1);
+  const jsonErr = jsonReport.errors.find((e) => e.code === VERIFY_ERROR_CODES.UNEXPECTED_ENTRY_FIELDS);
+  assert.ok(jsonErr, 'Expected UNEXPECTED_ENTRY_FIELDS from verifyAuditChainJson');
+  assert.equal(jsonErr.seq, 2);
+  assert.deepEqual(jsonErr.actual, ['forged_note']);
+
+  const missingFieldChain = deepClone(baseline).slice(0, 1);
+  delete missingFieldChain[0].reviewer;
+  missingFieldChain[0].entry_hash = await computeEntryHash(missingFieldChain[0]);
+  const missingReport = await verifyAuditChain(missingFieldChain);
+  assert.equal(missingReport.valid, false);
+  assert.ok(missingReport.errors.some((e) => e.code === VERIFY_ERROR_CODES.INVALID_ENTRY));
+}
+
 async function runAllTests() {
   const tests = [
     ['testGenesisAndValidChain', testGenesisAndValidChain],
@@ -287,6 +402,9 @@ async function runAllTests() {
     ['testDeletionAndAdjacentSwapDetection', testDeletionAndAdjacentSwapDetection],
     ['testExportAndOfflineReimportVerification', testExportAndOfflineReimportVerification],
     ['testQuarantineWorkbenchFlow', testQuarantineWorkbenchFlow],
+    ['testAdversarialTailTruncation', testAdversarialTailTruncation],
+    ['testAdversarialEnvelopeMetadataTamper', testAdversarialEnvelopeMetadataTamper],
+    ['testAdversarialUnexpectedEntryFields', testAdversarialUnexpectedEntryFields],
   ];
 
   for (const [name, fn] of tests) {

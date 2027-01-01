@@ -20,8 +20,25 @@ export const VERIFY_ERROR_CODES = Object.freeze({
   PREV_HASH_MISMATCH: 'PREV_HASH_MISMATCH',
   ENTRY_HASH_MISMATCH: 'ENTRY_HASH_MISMATCH',
   INVALID_ENTRY: 'INVALID_ENTRY',
+  UNEXPECTED_ENTRY_FIELDS: 'UNEXPECTED_ENTRY_FIELDS',
   GENESIS_HASH_MISMATCH: 'GENESIS_HASH_MISMATCH',
+  INVALID_ENVELOPE: 'INVALID_ENVELOPE',
+  ENVELOPE_COUNT_MISMATCH: 'ENVELOPE_COUNT_MISMATCH',
+  ENVELOPE_TAIL_HASH_MISMATCH: 'ENVELOPE_TAIL_HASH_MISMATCH',
 });
+
+export const ALLOWED_ENTRY_KEYS = Object.freeze([
+  'action_payload',
+  'entry_hash',
+  'operator',
+  'prev_hash',
+  'reviewer',
+  'seq',
+  'ts_utc',
+]);
+
+const ALLOWED_ENTRY_KEY_SET = new Set(ALLOWED_ENTRY_KEYS);
+const HEX_64_PATTERN = /^[0-9a-f]{64}$/;
 
 let nodeCryptoPromise = null;
 
@@ -193,11 +210,26 @@ function recordError(errors, index, seq, code, expected, actual) {
   errors.push({ index, seq, code, expected, actual });
 }
 
+function validateEntryKeys(entry, index, errors) {
+  const entryKeys = Object.keys(entry);
+  const seq = entry.seq ?? null;
+  const unexpectedKeys = entryKeys.filter((key) => !ALLOWED_ENTRY_KEY_SET.has(key)).sort();
+  if (unexpectedKeys.length > 0) {
+    recordError(errors, index, seq, VERIFY_ERROR_CODES.UNEXPECTED_ENTRY_FIELDS, ALLOWED_ENTRY_KEYS, unexpectedKeys);
+  }
+  const entryKeySet = new Set(entryKeys);
+  const hasAllRequired = ALLOWED_ENTRY_KEYS.every((key) => entryKeySet.has(key));
+  if (!hasAllRequired) {
+    recordError(errors, index, seq, VERIFY_ERROR_CODES.INVALID_ENTRY, ALLOWED_ENTRY_KEYS, entryKeys.slice().sort());
+  }
+}
+
 async function verifySingleEntry(entry, index, expectedPrevHash, errors) {
-  if (!entry || typeof entry !== 'object') {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     recordError(errors, index, null, VERIFY_ERROR_CODES.INVALID_ENTRY, 'object', String(entry));
     return null;
   }
+  validateEntryKeys(entry, index, errors);
   const expectedSeq = index + 1;
   if (entry.seq !== expectedSeq) {
     recordError(errors, index, entry.seq, VERIFY_ERROR_CODES.SEQ_MISMATCH, expectedSeq, entry.seq);
@@ -272,29 +304,71 @@ export function parseAuditChainJson(jsonText) {
     throw new TypeError('parseAuditChainJson expects a JSON string');
   }
   const parsed = JSON.parse(jsonText);
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.entries)) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.entries)) {
     throw new Error('Invalid audit chain JSON: missing entries array');
   }
   return parsed;
 }
 
-export async function verifyAuditChainJson(jsonText) {
-  const doc = parseAuditChainJson(jsonText);
-  const report = await verifyAuditChain(doc.entries);
+function getEntrySeq(entry) {
+  if (entry && typeof entry === 'object') {
+    return entry.seq ?? null;
+  }
+  return null;
+}
+
+function isValidTailHashFormat(value) {
+  return typeof value === 'string' && HEX_64_PATTERN.test(value);
+}
+
+function validateEnvelopeCount(doc, report, tailIndex, tailSeq) {
+  if (!Number.isSafeInteger(doc.total_entries) || doc.total_entries < 0) {
+    recordError(report.errors, tailIndex, tailSeq, VERIFY_ERROR_CODES.INVALID_ENVELOPE, 'non-negative safe integer total_entries', doc.total_entries);
+  }
+  if (doc.total_entries !== doc.entries.length) {
+    recordError(report.errors, tailIndex, tailSeq, VERIFY_ERROR_CODES.ENVELOPE_COUNT_MISMATCH, doc.total_entries, doc.entries.length);
+  }
+}
+
+function validateEnvelopeTailHash(doc, report, tailIndex, tailSeq) {
+  if (!isValidTailHashFormat(doc.tail_hash)) {
+    recordError(report.errors, tailIndex, tailSeq, VERIFY_ERROR_CODES.INVALID_ENVELOPE, '64-char lowercase hex tail_hash', doc.tail_hash);
+  }
+  if (doc.tail_hash !== report.tail_hash) {
+    recordError(report.errors, tailIndex, tailSeq, VERIFY_ERROR_CODES.ENVELOPE_TAIL_HASH_MISMATCH, doc.tail_hash, report.tail_hash);
+  }
+}
+
+function validateEnvelopeMetadata(doc, report) {
+  const firstEntry = doc.entries.length > 0 ? doc.entries[0] : null;
+  const tailIndex = doc.entries.length > 0 ? doc.entries.length - 1 : 0;
+  const lastEntry = doc.entries.length > 0 ? doc.entries[tailIndex] : null;
+  const tailSeq = getEntrySeq(lastEntry);
+
   if (doc.genesis_hash !== GENESIS_HASH) {
-    const firstEntry = doc.entries.length > 0 ? doc.entries[0] : null;
-    const firstSeq = firstEntry && typeof firstEntry === 'object' ? firstEntry.seq ?? null : null;
-    const genesisError = {
+    report.errors.unshift({
       index: 0,
-      seq: firstSeq,
+      seq: getEntrySeq(firstEntry),
       code: VERIFY_ERROR_CODES.GENESIS_HASH_MISMATCH,
       expected: GENESIS_HASH,
       actual: doc.genesis_hash,
-    };
-    report.errors.unshift(genesisError);
-    report.valid = false;
+    });
     report.first_corrupted_index = 0;
   }
+  validateEnvelopeCount(doc, report, tailIndex, tailSeq);
+  validateEnvelopeTailHash(doc, report, tailIndex, tailSeq);
+  if (report.errors.length > 0) {
+    report.valid = false;
+    if (report.first_corrupted_index === null) {
+      report.first_corrupted_index = report.errors[0].index;
+    }
+  }
+}
+
+export async function verifyAuditChainJson(jsonText) {
+  const doc = parseAuditChainJson(jsonText);
+  const report = await verifyAuditChain(doc.entries);
+  validateEnvelopeMetadata(doc, report);
   return {
     ...report,
     chain_version: doc.chain_version ?? null,
