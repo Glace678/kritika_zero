@@ -193,10 +193,10 @@ public final class WorldBossRankRoutes {
     try (Connection conn = db.open()) {
       opt = WorldBossService.latestInstance(conn, now);
       if (opt.isPresent()) {
-        long id = opt.get().instanceId();
-        hasLatestDamage = WorldBossService.playerDamage(conn, id, characterId) > 0L;
+        WorldBossService.BossInstance latest = opt.get();
+        hasLatestDamage = WorldBossService.playerDamage(conn, latest.instanceId(), characterId) > 0L;
         superseded = WorldBossService.hasSupersededUnclaimedContribution(
-            conn, id, characterId, now);
+            conn, latest, characterId, now);
       }
     }
     if (opt.isEmpty()) {
@@ -204,8 +204,8 @@ public final class WorldBossRankRoutes {
       return;
     }
     WorldBossService.BossInstance inst = opt.get();
-    long clampedHp = Math.min(inst.currentHp(), 0xFFFF_FFFFL);
-    overrides.put("Hp", clampedHp);
+    long encodedHp = WorldBossQueries.encodeBossHpU32(inst.currentHp(), inst.maxHp());
+    overrides.put("Hp", encodedHp);
     WorldBossCatalog activeCatalog = catalog != null ? catalog : loadConfiguredCatalog().orElse(null);
     if (activeCatalog == null || !activeCatalog.enabled()) {
       overrides.put("Result", WorldBossQueries.ERR_CATALOG_UNAVAILABLE);
@@ -215,16 +215,25 @@ public final class WorldBossRankRoutes {
       WorldBossService.RewardClaimResult res =
           WorldBossService.claimReward(db, inst.instanceId(), characterId, activeCatalog, now);
       if (res.claimed()) {
-        putClaimResult(overrides, WorldBossQueries.RESULT_OK, clampedHp);
-      } else if ("no_contribution".equals(res.reason()) && superseded) {
-        putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, clampedHp);
+        putClaimResult(overrides, WorldBossQueries.RESULT_OK, encodedHp);
+      } else if (isSupersededClaimReason(res.reason(), hasLatestDamage, superseded)) {
+        putClaimResult(overrides, WorldBossQueries.ERR_WINDOW_SUPERSEDED, encodedHp);
       } else {
-        putClaimResult(overrides, mapClaimResultCode(res), clampedHp);
+        putClaimResult(overrides, mapClaimResultCode(res), encodedHp);
       }
     } catch (SQLException | IllegalArgumentException failure) {
       log.warn("WorldBoss reward claim failed char={} inst={}", characterId, inst.instanceId(), failure);
-      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, clampedHp);
+      putClaimResult(overrides, WorldBossQueries.ERR_INTERNAL, encodedHp);
     }
+  }
+
+  private static boolean isSupersededClaimReason(
+      String reason, boolean hasLatestDamage, boolean superseded) {
+    if (!superseded) {
+      return false;
+    }
+    return "no_contribution".equals(reason)
+        || ("not_finished".equals(reason) && !hasLatestDamage);
   }
 
   private static int mapClaimResultCode(WorldBossService.RewardClaimResult res) {
@@ -269,17 +278,16 @@ public final class WorldBossRankRoutes {
       }
       WorldBossService.BossInstance inst = opt.get();
       long instanceId = inst.instanceId();
-      long hpPercent = inst.maxHp() > 0L
-          ? Math.min(100L, Math.max(0L, (inst.currentHp() * 100L) / inst.maxHp()))
-          : 0L;
+      long hpPercent = encodeHpPercent(inst.currentHp(), inst.maxHp());
       long updateEpoch = inst.killedAtEpoch() > 0L ? inst.killedAtEpoch() : inst.windowEndEpoch();
+      long updateTicks = updateEpoch > 0L ? WorldBossQueries.toDotNetTicks(updateEpoch) : 0L;
       overrides.put("Index", (long) inst.bossIndex());
       overrides.put("Level", (long) inst.bossLevel());
       overrides.put("HpPercent", hpPercent);
       overrides.put("PlayerName", inst.finishPlayerName() == null ? "" : inst.finishPlayerName());
       overrides.put("ClassType", inst.finishClassType());
       overrides.put("IsOvercome", "KILLED".equals(inst.status()));
-      overrides.put("UpdateTime", WorldBossQueries.toDotNetTicks(updateEpoch));
+      overrides.put("UpdateTime", updateTicks);
       overrides.put("Rank_10", (long) WorldBossRewards.contributionRank(conn, instanceId, characterId));
       overrides.put("TotalRank_11", WorldBossService.contributorCount(conn, instanceId));
       overrides.put("Contribute_12", WorldBossService.playerDamage(conn, instanceId, characterId));
@@ -395,7 +403,11 @@ public final class WorldBossRankRoutes {
   }
 
   public static Optional<WorldBossCatalog> loadConfiguredCatalog() {
-    Optional<Path> rootOpt = resolveResourceRoot();
+    return loadConfiguredCatalog(null);
+  }
+
+  public static Optional<WorldBossCatalog> loadConfiguredCatalog(String configuredResourceRoot) {
+    Optional<Path> rootOpt = resolveResourceRoot(configuredResourceRoot);
     if (rootOpt.isEmpty()) {
       log.warn("WorldBoss catalog unavailable: resource root is not configured");
       return Optional.empty();
@@ -411,13 +423,20 @@ public final class WorldBossRankRoutes {
         return snapshot.catalog();
       }
       Optional<WorldBossCatalog> loaded = loadCatalogFromRoot(normalized);
-      cachedCatalog = new CatalogSnapshot(normalized, loaded);
+      if (loaded.isPresent() && loaded.get().enabled()) {
+        cachedCatalog = new CatalogSnapshot(normalized, loaded);
+      } else if (snapshot != null && normalized.equals(snapshot.root())) {
+        cachedCatalog = null;
+      }
       return loaded;
     }
   }
 
-  private static Optional<Path> resolveResourceRoot() {
-    String raw = System.getProperty("jfzr.resourceRoot");
+  private static Optional<Path> resolveResourceRoot(String configuredResourceRoot) {
+    String raw = configuredResourceRoot;
+    if (raw == null || raw.isBlank()) {
+      raw = System.getProperty("jfzr.resourceRoot");
+    }
     if (raw == null || raw.isBlank()) {
       raw = System.getProperty("jfzr.resource.root");
     }
@@ -438,6 +457,17 @@ public final class WorldBossRankRoutes {
       log.warn("WorldBoss resource root path invalid ({}): {}", raw, failure.getMessage());
       return Optional.empty();
     }
+  }
+
+  static long encodeHpPercent(long currentHp, long maxHp) {
+    if (currentHp <= 0L || maxHp <= 0L) {
+      return 0L;
+    }
+    if (currentHp >= maxHp) {
+      return 100L;
+    }
+    long scaled = (long) (((double) currentHp * 100.0) / maxHp);
+    return Math.max(1L, Math.min(99L, scaled));
   }
 
   private static Optional<WorldBossCatalog> loadCatalogFromRoot(Path normalized) {
@@ -514,6 +544,7 @@ public final class WorldBossRankRoutes {
       case "already_claimed" -> WorldBossQueries.ERR_ALREADY_CLAIMED;
       case "inventory_full" -> WorldBossQueries.ERR_INVENTORY_FULL;
       case "window_superseded" -> WorldBossQueries.ERR_WINDOW_SUPERSEDED;
+      case "catalog_unavailable" -> WorldBossQueries.ERR_CATALOG_UNAVAILABLE;
       default -> WorldBossQueries.ERR_INTERNAL;
     };
   }

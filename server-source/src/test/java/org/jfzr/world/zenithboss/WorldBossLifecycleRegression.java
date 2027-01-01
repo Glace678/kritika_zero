@@ -235,22 +235,23 @@ public final class WorldBossLifecycleRegression {
           "killed unclaimed reward must not be shadowed by future precreate, got: " + beforeClaim);
 
       RewardView bystander = decodeReward(WorldBossQueries.rewardPacket(db, 201L, tQuery));
-      check(bystander.bossHp() == 1000L && bystander.points() == 0
+      check(bystander.bossHp() == 0L && bystander.points() == 0
           && bystander.receivable() == 0 && bystander.claimed() == 0,
-          "non-participant must see future instance 2, got: " + bystander);
+          "non-participant before inst2.windowStart sees finished inst1, got: " + bystander);
 
       RewardView zeroChar = decodeReward(WorldBossQueries.rewardPacket(db, 0L, tQuery));
-      check(zeroChar.bossHp() == 1000L && zeroChar.points() == 0
+      check(zeroChar.bossHp() == 0L && zeroChar.points() == 0
           && zeroChar.receivable() == 0 && zeroChar.claimed() == 0,
-          "characterId=0 must fall back to future instance 2, got: " + zeroChar);
+          "characterId=0 before inst2.windowStart falls back to finished inst1, got: " + zeroChar);
 
       var claim = WorldBossService.claimReward(db, inst1.instanceId(), 101L, catalog, tQuery);
       check(claim.claimed(), "instance 1 reward claim must succeed");
 
       RewardView afterClaim = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tQuery));
-      check(afterClaim.bossHp() == 1000L && afterClaim.points() == 0
-          && afterClaim.receivable() == 0 && afterClaim.claimed() == 0,
-          "after claim, rewardPacket must fall back to future instance 2, got: " + afterClaim);
+      check(afterClaim.bossHp() == 0L && afterClaim.points() == 1000
+          && afterClaim.receivable() == 0 && afterClaim.claimed() == 1,
+          "after claim before inst2.windowStart, rewardPacket reflects claimed inst1, got: "
+              + afterClaim);
     } finally {
       deleteTree(tmpDir);
     }
@@ -282,17 +283,18 @@ public final class WorldBossLifecycleRegression {
       }
 
       RewardView overdue = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tAfterEnd));
-      check(overdue.bossHp() == 700L && overdue.points() == 500
+      check(overdue.bossHp() == 7_000L && overdue.points() == 500
           && overdue.receivable() == 1 && overdue.claimed() == 0,
-          "overdue ACTIVE unclaimed reward must be surfaced, got: " + overdue);
+          "overdue ACTIVE unclaimed reward must be surfaced with basis-point BossHp, got: "
+              + overdue);
 
       var claim = WorldBossService.claimReward(db, inst1.instanceId(), 101L, catalog, tAfterEnd);
       check(claim.claimed(), "overdue ACTIVE instance 1 reward claim must succeed");
 
       RewardView afterClaim = decodeReward(WorldBossQueries.rewardPacket(db, 101L, tAfterEnd));
-      check(afterClaim.bossHp() == 1000L && afterClaim.points() == 0
-          && afterClaim.receivable() == 0 && afterClaim.claimed() == 0,
-          "after claiming overdue instance, rewardPacket must fall back to instance 2, got: "
+      check(afterClaim.bossHp() == 7_000L && afterClaim.points() == 500
+          && afterClaim.receivable() == 0 && afterClaim.claimed() == 1,
+          "after claiming overdue inst1 before inst2.windowStart, rewardPacket reflects claimed inst1, got: "
               + afterClaim);
     } finally {
       deleteTree(tmpDir);

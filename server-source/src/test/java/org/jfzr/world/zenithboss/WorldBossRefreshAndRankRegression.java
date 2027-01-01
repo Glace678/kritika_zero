@@ -42,7 +42,8 @@ public final class WorldBossRefreshAndRankRegression {
     verifyDamageRewardAntiFakeSuccessAndAuthoritativeClaim();
     verifyPureFutureScheduledRefresh();
     verifyExpiredUpdateTimeAndHighHpBasisPoints();
-    System.out.println("PASS WorldBossRefreshAndRankRegression: all 6 suites passed");
+    verifyBoundaryHpPercentSupersededWindowAndRewardFallback();
+    System.out.println("PASS WorldBossRefreshAndRankRegression: all 7 suites passed");
   }
 
   private static void verifyRefreshWorldBossEmptyActiveAndOverdue() throws Exception {
@@ -437,6 +438,181 @@ public final class WorldBossRefreshAndRankRegression {
           "0x7C2B WorldBossRankRoutes must encode Hp=5000, got " + routeClaimDec);
 
       System.out.println("Suite 6 (0xB010 stable UpdateTime & 1e15 HP basis-point 0x7C2B/0x9ED3): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyBoundaryHpPercentSupersededWindowAndRewardFallback() throws Exception {
+    WorldBossCatalog catalog = singleItemCatalog("Item_WB_Boundary", 1);
+    String multiLevelXml = """
+        <allm><WorldBossInfo>
+          <Enable value='true'/>
+          <Schedules>
+            <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
+            <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
+            <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
+            <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
+              <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
+          </Schedules>
+          <BossList><item><key value='0'/><value>
+            <Name value='s'/><Cautions value='s'/><StageId value='S'/><NpcId value='N'/>
+            <BackImagePath value=''/><BossImagePath value=''/>
+          </value></item></BossList>
+          <HpPerLevel>
+            <item><key value='1'/><value value='1000'/></item>
+            <item><key value='2'/><value value='2000'/></item>
+            <item><key value='3'/><value value='3000'/></item>
+            <item><key value='4'/><value value='4000'/></item>
+            <item><key value='5'/><value value='10000'/></item>
+          </HpPerLevel>
+          <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
+          <UpdateInterval value='1'/>
+          <RewardPerLevel><item>
+            <Range value='(1,5)'/><FinishRewardId value='FinishR'/>
+            <DamageRewards><item><key value='0'/><value value='FinishR'/></item></DamageRewards>
+            <GuildRankRewards><item><key value='1'/><value value='FinishR'/></item></GuildRankRewards>
+            <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='FinishR'/></item></PlayerRankRewards>
+            <PlayerRankPercentRewards><item><ConditionRange value='(0,100)'/><RewardId value='FinishR'/></item></PlayerRankPercentRewards>
+          </item></RewardPerLevel>
+          <RewardItems>
+            <item><key value='FinishR'/><value><key value='Item_WB_Boundary'/><value value='1'/></value></item>
+          </RewardItems>
+        </WorldBossInfo></allm>
+        """;
+    WorldBossCatalog multiLevelCatalog = WorldBossXml.read(multiLevelXml.getBytes(StandardCharsets.UTF_8));
+    Path tmpDir = Files.createTempDirectory("wb-boundary-");
+    try (Database db = openDb(tmpDir)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Instant t0 = Instant.parse("2026-12-27T10:00:00Z");
+
+      // 1) 0xB010 HpPercent overflow safety (Long.MAX_VALUE / 2) and residual HP lower bound (1 / 10_000).
+      check(WorldBossRankRoutes.encodeHpPercent(Long.MAX_VALUE / 2L, Long.MAX_VALUE) == 50L,
+          "encodeHpPercent must not overflow for Long.MAX_VALUE / 2");
+      check(WorldBossRankRoutes.encodeHpPercent(1L, 10_000L) == 1L,
+          "encodeHpPercent must keep 1% lower bound for non-zero residual HP");
+      check(WorldBossRankRoutes.encodeHpPercent(0L, 10_000L) == 0L,
+          "encodeHpPercent must return 0 for zero HP");
+
+      var bigHp = WorldBossService.spawnInstance(
+          db, 0, 1, "StageBig", "NpcBig", Long.MAX_VALUE, t0, t0.plusSeconds(600), t0);
+      try (Connection conn = db.open();
+          var ps = conn.prepareStatement("UPDATE wb_instances SET current_hp=?, window_end=0 WHERE instance_id=?")) {
+        ps.setLong(1, Long.MAX_VALUE / 2L);
+        ps.setLong(2, bigHp.instanceId());
+        ps.executeUpdate();
+      }
+      Packet resReq = new Packet(WorldBossQueries.OP_WB_RESULT, new byte[0]);
+      Map<String, Object> bigOv = new LinkedHashMap<>();
+      WorldBossQueries.handleRankSystemPacket(dao, 101, null, resReq, bigOv, catalog, t0.plusSeconds(10));
+      var bigDec = roundTrip(WorldBossQueries.OP_WB_RESULT, bigOv);
+      check(Long.valueOf(50L).equals(bigDec.get("HpPercent")),
+          "0xB010 HpPercent for Long.MAX_VALUE/2 must be 50, got " + bigDec.get("HpPercent"));
+      check(Long.valueOf(0L).equals(bigDec.get("UpdateTime")),
+          "0xB010 UpdateTime must be 0 when updateEpoch <= 0, got " + bigDec.get("UpdateTime"));
+
+      try (Connection conn = db.open();
+          var ps = conn.prepareStatement("UPDATE wb_instances SET max_hp=10000, current_hp=1 WHERE instance_id=?")) {
+        ps.setLong(1, bigHp.instanceId());
+        ps.executeUpdate();
+      }
+      Map<String, Object> tinyOv = new LinkedHashMap<>();
+      WorldBossQueries.handleRankSystemPacket(dao, 101, null, resReq, tinyOv, catalog, t0.plusSeconds(10));
+      var tinyDec = roundTrip(WorldBossQueries.OP_WB_RESULT, tinyOv);
+      check(Long.valueOf(1L).equals(tinyDec.get("HpPercent")),
+          "0xB010 HpPercent for 1/10000 must preserve 1% lower bound, got " + tinyDec.get("HpPercent"));
+
+      // 2) Non-monotonic instance_id vs window_start + 0x9ED3 fallback to latestInstance.
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.executeUpdate("DELETE FROM wb_instances");
+      }
+      Instant oldStart = t0;
+      Instant oldEnd = t0.plusSeconds(300);
+      Instant newStart = t0.plusSeconds(600);
+      Instant newEnd = t0.plusSeconds(900);
+      // Spawn newer window FIRST (smaller instance_id) and older window SECOND (larger instance_id).
+      var newer = WorldBossService.spawnInstance(
+          db, 0, 5, "StageNew", "NpcNew", 10_000L, newStart, newEnd, t0);
+      var older = WorldBossService.spawnInstance(
+          db, 0, 1, "StageOld", "NpcOld", 1_000L, oldStart, oldEnd, oldStart);
+      check(older.instanceId() > newer.instanceId(), "fixture must have non-monotonic instance_id");
+      WorldBossService.recordDamage(db, older.instanceId(), 701L, "Hero701", 0L, 1, 1_000L, oldStart.plusSeconds(10));
+
+      Instant atNew = newStart.plusSeconds(30);
+      try (Connection conn = db.open()) {
+        var olderLoaded = WorldBossService.findById(conn, older.instanceId()).orElseThrow();
+        var latestLoaded = WorldBossService.latestInstance(conn, atNew).orElseThrow();
+        check(latestLoaded.instanceId() == newer.instanceId(), "latestInstance at newStart+30 must be newer");
+        check(WorldBossRewards.isSuperseded(conn, olderLoaded, atNew),
+            "isSuperseded must be true for older window_start even with larger instance_id");
+        check(WorldBossService.hasSupersededUnclaimedContribution(conn, latestLoaded, 701L, atNew),
+            "hasSupersededUnclaimedContribution must agree with isSuperseded by window_start");
+      }
+      Packet claimReq = new Packet(WorldBossQueries.OP_WB_DMG_REWARD, new byte[0]);
+      assertClaimCode(dao, 701, claimReq, multiLevelCatalog, atNew, WorldBossQueries.ERR_WINDOW_SUPERSEDED);
+
+      // 0x9ED3 must fall back to newer latestInstance (bossLevel=5, BossHp=10000, points=0, receivable=0).
+      Packet rewPkt = WorldBossQueries.rewardPacket(db, 701L, atNew);
+      var rewDec = NativeStructuredCodec.decode(0x9ED3, rewPkt.body());
+      check(Long.valueOf(5L).equals(rewDec.values().get("Level")),
+          "superseded 0x9ED3 must fall back to latest Level=5, got " + rewDec.values());
+      check(Long.valueOf(10_000L).equals(rewDec.values().get("BossHp")),
+          "superseded 0x9ED3 must fall back to latest BossHp=10000, got " + rewDec.values());
+      check(Long.valueOf(0L).equals(rewDec.values().get("RewardPoint")),
+          "superseded 0x9ED3 must report RewardPoint=0 for non-participant of latest, got " + rewDec.values());
+      check(Long.valueOf(0L).equals(rewDec.values().get("IsReceivable")),
+          "superseded 0x9ED3 must report IsReceivable=0, got " + rewDec.values());
+      check(Long.valueOf(0L).equals(rewDec.values().get("IsRankRewardReceived")),
+          "superseded 0x9ED3 must report IsRankRewardReceived=0, got " + rewDec.values());
+
+      // 3) loadConfiguredCatalog(configuredResourceRoot) prefers runtime configured path over system properties.
+      Path runtimeRes = tmpDir.resolve("runtime-res");
+      Path xmlPath = runtimeRes.resolve("Common/Database/WorldBossInfo_CN.xml");
+      Files.createDirectories(xmlPath.getParent());
+      Files.writeString(xmlPath, """
+          <allm><WorldBossInfo>
+            <Enable value='true'/>
+            <Schedules>
+              <item><key value='Monday'/><value/></item><item><key value='Tuesday'/><value/></item>
+              <item><key value='Wednesday'/><value/></item><item><key value='Thursday'/><value/></item>
+              <item><key value='Friday'/><value/></item><item><key value='Sunday'/><value/></item>
+              <item><key value='Saturday'/><value><item><StartHourMinute value='(21,45)'/>
+                <PlayTime value='300'/><NeedMembers value='1'/></item></value></item>
+            </Schedules>
+            <BossList><item><key value='0'/><value>
+              <Name value='s'/><Cautions value='s'/><StageId value='S'/><NpcId value='N'/>
+              <BackImagePath value=''/><BossImagePath value=''/>
+            </value></item></BossList>
+            <HpPerLevel><item><key value='1'/><value value='1000'/></item></HpPerLevel>
+            <DamageDivideFactor value='200'/><ElementalBonusRate value='1'/><PhysicalBonusRate value='1'/>
+            <UpdateInterval value='1'/>
+            <RewardPerLevel><item>
+              <Range value='(1,1)'/><FinishRewardId value='FinishR'/>
+              <DamageRewards><item><key value='0'/><value value='FinishR'/></item></DamageRewards>
+              <GuildRankRewards><item><key value='1'/><value value='FinishR'/></item></GuildRankRewards>
+              <PlayerRankRewards><item><ConditionRange value='(1,10)'/><RewardId value='FinishR'/></item></PlayerRankRewards>
+              <PlayerRankPercentRewards><item><ConditionRange value='(0,100)'/><RewardId value='FinishR'/></item></PlayerRankPercentRewards>
+            </item></RewardPerLevel>
+            <RewardItems>
+              <item><key value='FinishR'/><value><key value='Item_Runtime'/><value value='1'/></value></item>
+            </RewardItems>
+          </WorldBossInfo></allm>
+          """, StandardCharsets.UTF_8);
+      String prevProp = System.getProperty("jfzr.resourceRoot");
+      try {
+        System.setProperty("jfzr.resourceRoot", tmpDir.resolve("missing-prop-dir").toString());
+        var loaded = WorldBossRankRoutes.loadConfiguredCatalog(runtimeRes.toString());
+        check(loaded.isPresent() && loaded.get().enabled()
+            && loaded.get().items().containsKey("FinishR"),
+            "loadConfiguredCatalog(configuredRoot) must prefer runtime config over system property");
+      } finally {
+        if (prevProp == null) {
+          System.clearProperty("jfzr.resourceRoot");
+        } else {
+          System.setProperty("jfzr.resourceRoot", prevProp);
+        }
+      }
+      System.out.println("Suite 7 (0xB010 HpPercent bounds, non-monotonic window_start, 0x9ED3 fallback & runtime root): PASS");
     } finally {
       deleteTree(tmpDir);
     }
