@@ -120,6 +120,12 @@ public final class StageSectorRouter {
     if (stageId == null || stageId.isBlank() || sectorId == null || sectorId.isBlank()) {
       return;
     }
+    if (org.jfzr.world.stage.StageWaveRuntime.isDungeonPlayerDead(clientSession)) {
+      log.debug(
+          "[Game] Rejected warp gate 0x75AA (player dead) char={} stage={} sector={} gate={}",
+          clientSession.characterId(), stageId, sectorId, gateId);
+      return;
+    }
     if (!isValidWarpGate(game, clientSession, stageId, sectorId, gateId)) {
       log.debug(
           "[Game] Rejected invalid warp gate 0x75AA char={} stage={} sector={} gate={}",
@@ -283,6 +289,12 @@ public final class StageSectorRouter {
       log.debug("[Game] Ignoring incomplete sector request: stage={}, sector={}, gate={}", stage, sector, gate);
       return;
     }
+    if (org.jfzr.world.stage.StageWaveRuntime.isDungeonPlayerDead(session)) {
+      log.debug(
+          "[Game] Denied sector change 0xD753 (player dead) char={} stage={} sector={} gate={}",
+          session.characterId(), stage, sector, gate);
+      return;
+    }
     var room = session.stageRoom().combat();
     var tower = room.hasTower() ? room.tower() : null;
     if (tower != null) {
@@ -324,7 +336,9 @@ public final class StageSectorRouter {
 
   private static void advanceTower(GameHandler game, Session clientSession,
       org.jfzr.protocol.StageCombatState room, org.jfzr.combat.ChaosTower tower, String gateName) {
-    if (!room.towerMayAdvance() || !tower.advance(gateName)) {
+    if (org.jfzr.world.stage.StageWaveRuntime.isDungeonPlayerDead(clientSession)
+        || !room.towerMayAdvance()
+        || !tower.advance(gateName)) {
       return;
     }
 

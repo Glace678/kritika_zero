@@ -153,7 +153,12 @@ final class StageLifecycleRouter {
     index.game("stage.clear", StageClearRewards::handle, OP_STAGE_CLEAR);
     index.game(
         "stage.tower",
-        (h, s, p) -> s.stageRoom().combat().claimTowerBuff(p.body()),
+        (h, s, p) -> {
+          if (s == null || org.jfzr.world.stage.StageWaveRuntime.isDungeonPlayerDead(s)) {
+            return;
+          }
+          s.stageRoom().combat().claimTowerBuff(p.body());
+        },
         OP_STAGE_TOWER);
     index.game("stage.wave", CombatActionRouter::onRequestAdditionalNpcPop, OP_STAGE_WAVE);
     index.game("stage.warp", StageSectorRouter::onEnterPopStageWarpGate, OP_STAGE_WARP);
