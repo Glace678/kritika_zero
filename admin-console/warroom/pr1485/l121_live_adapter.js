@@ -3,6 +3,15 @@
 // 【线程/不变量】严禁发起任何写请求；绝不将 JVM GC 延迟混标为 FairPlay 延迟；缺失 previous 必标部分校验。
 // 【修改验证入口】运行 node admin-console/warroom/test_warroom.mjs 验证双形态与 401/403/429 降级。
 
+import {
+  GENESIS_HASH,
+  SOURCE_SHAPES,
+  buildForensicsBundlePayload,
+  buildSessionMemoryPayload,
+  normalizeEvidenceRecord,
+  sha256Hex,
+} from '../l121_evidence_verifier.js';
+
 export const FAIRPLAY_LATENCY_NA_LABEL = 'N/A（后端未暴露 FairPlay 延迟指标）';
 export const WORLD_SAMPLE_CAP = 200;
 
@@ -20,65 +29,44 @@ export function classifyAlertFamily(category) {
   return 'ECONOMY';
 }
 
-function parseDetailTuple(detail) {
-  if (Array.isArray(detail)) {
-    return detail;
+function resolveAdapterSourceShape(verifierShape, hasPrevious) {
+  if (!hasPrevious) {
+    return 'sqlite-fallback';
   }
-  if (typeof detail === 'string' && detail.trim().startsWith('[')) {
-    try {
-      const parsed = JSON.parse(detail);
-      return Array.isArray(parsed) ? parsed : null;
-    } catch (err) {
-      return { parseError: String(err.message || err) };
-    }
+  if (verifierShape === SOURCE_SHAPES.FORENSICS_BUNDLE) {
+    return 'forensics-bundle';
   }
-  return null;
-}
-
-function pickNumericField(directValue, tuple, index) {
-  if (directValue !== undefined && directValue !== null) {
-    return Number(directValue);
-  }
-  if (Array.isArray(tuple) && tuple.length > index) {
-    return Number(tuple[index]);
-  }
-  return null;
-}
-
-function pickHardFlag(directValue, tuple) {
-  if (directValue !== undefined) {
-    return Boolean(directValue);
-  }
-  if (Array.isArray(tuple) && tuple.length > 2) {
-    return Boolean(tuple[2]);
-  }
-  return false;
+  return 'memory-ring';
 }
 
 export function normalizeFairPlayRow(raw) {
-  const tuple = parseDetailTuple(raw.detail);
-  const hasPrevious = typeof raw.previous === 'string' && raw.previous.length > 0;
-  const observed = pickNumericField(raw.observed, tuple, 0);
-  const allowance = pickNumericField(raw.allowance, tuple, 1);
-  const hard = pickHardFlag(raw.hard, tuple);
-
-  const category = String(raw.category || 'UNKNOWN').toUpperCase();
+  const safeRaw = raw && typeof raw === 'object' ? raw : {};
+  const detailInput = Array.isArray(safeRaw.detail) ? JSON.stringify(safeRaw.detail) : safeRaw.detail;
+  const normalized = normalizeEvidenceRecord({ ...safeRaw, detail: detailInput });
+  const hasPrevious = Boolean(normalized.previous);
+  const category = String(safeRaw.category || 'UNKNOWN').toUpperCase();
   return {
-    id: raw.id,
-    at: Number(raw.at || 0),
-    owner: raw.owner,
+    id: safeRaw.id,
+    at: Number(safeRaw.at || 0),
+    owner: safeRaw.owner,
     category,
     family: classifyAlertFamily(category),
-    observed,
-    allowance,
-    hard,
-    score: Number(raw.score || 0),
-    verdict: String(raw.verdict || 'OBSERVE').toUpperCase(),
-    previous: hasPrevious ? raw.previous : null,
-    digest: raw.digest ? String(raw.digest) : null,
-    detail: raw.detail !== undefined ? raw.detail : null,
+    observed: normalized.observed,
+    allowance: normalized.allowance,
+    hard: normalized.hard,
+    detailVersion: normalized.detailVersion,
+    weight: normalized.weight,
+    account: normalized.account,
+    ip: normalized.ip,
+    banId: normalized.banId,
+    parseWarning: normalized.parseWarning,
+    score: Number(safeRaw.score || 0),
+    verdict: String(safeRaw.verdict || 'OBSERVE').toUpperCase(),
+    previous: normalized.previous,
+    digest: normalized.digest,
+    detail: normalized.detail,
     chainContinuity: hasPrevious ? 'FULL_MEMORY_RING' : 'PARTIAL_DB_FALLBACK',
-    sourceShape: hasPrevious ? 'memory-ring' : 'sqlite-fallback',
+    sourceShape: resolveAdapterSourceShape(normalized.sourceShape, hasPrevious),
   };
 }
 
@@ -127,25 +115,6 @@ export function normalizeTelemetryRows(rows) {
   };
 }
 
-function bytesToHex(buffer) {
-  const bytes = new Uint8Array(buffer);
-  let hex = '';
-  for (const b of bytes) {
-    hex += b.toString(16).padStart(2, '0');
-  }
-  return hex;
-}
-
-async function sha256Hex(text) {
-  const subtle = globalThis.crypto && globalThis.crypto.subtle;
-  if (!subtle || typeof TextEncoder === 'undefined') {
-    return null;
-  }
-  const encoded = new TextEncoder().encode(text);
-  const digest = await subtle.digest('SHA-256', encoded);
-  return bytesToHex(digest);
-}
-
 export async function verifyEvidenceChain(entry, allEntries) {
   if (!entry) {
     return { status: 'EMPTY', verified: false, label: '未选中证据记录', computedDigest: null };
@@ -162,43 +131,34 @@ export async function verifyEvidenceChain(entry, allEntries) {
   const prevMatch = Array.isArray(allEntries)
     ? allEntries.find(item => item && item.digest === entry.previous)
     : null;
-  const isGenesis = /^0{64}$/.test(entry.previous);
-  const linkageOk = isGenesis || Boolean(prevMatch);
-
-  const canonical = JSON.stringify({
-    id: entry.id,
-    at: entry.at,
-    owner: entry.owner,
-    category: entry.category,
-    observed: entry.observed,
-    allowance: entry.allowance,
-    verdict: entry.verdict,
-    score: entry.score,
-    previous: entry.previous,
-  });
-  const computedDigest = await sha256Hex(canonical);
+  const linkageOk = entry.previous === GENESIS_HASH || Boolean(prevMatch);
+  const payload =
+    typeof entry.detail === 'string'
+      ? buildForensicsBundlePayload(entry)
+      : buildSessionMemoryPayload(entry);
+  const computedDigest = await sha256Hex(payload);
   const exactMatch = Boolean(computedDigest && entry.digest && computedDigest === entry.digest);
 
-  if (exactMatch && linkageOk) {
+  if (!linkageOk) {
     return {
-      status: 'VERIFIED_SHA256',
-      verified: true,
-      label: 'WebCrypto SHA-256 与前序链连续性校验通过',
+      status: 'CHAIN_GAP',
+      verified: false,
+      label: '窗口截断或链断裂（当前 100 条窗口内未命中前序摘要）',
       computedDigest,
     };
   }
-  if (linkageOk) {
+  if (!exactMatch) {
     return {
-      status: 'LINK_VERIFIED',
-      verified: true,
-      label: '前序哈希链连续性一致（Java 浮点序列化差异，已附 WebCrypto 摘要）',
+      status: 'DIGEST_MISMATCH',
+      verified: false,
+      label: 'SHA-256 摘要不匹配（记录内容与落库摘要不一致，疑似篡改）',
       computedDigest,
     };
   }
   return {
-    status: 'CHAIN_GAP',
-    verified: false,
-    label: '窗口截断或链断裂（当前 100 条窗口内未命中前序摘要）',
+    status: 'VERIFIED_SHA256',
+    verified: true,
+    label: 'WebCrypto SHA-256 与前序链连续性校验通过',
     computedDigest,
   };
 }

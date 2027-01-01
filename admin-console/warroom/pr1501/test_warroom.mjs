@@ -262,6 +262,54 @@ pconn.close()
     assert.equal(chainCheck.valid, true, `exported evidence chain invalid: ${chainCheck.reason}`);
     assert.equal(chainCheck.checkedCount, 2);
 
+    // R4 v2 SQLite DB export + verifyEvidenceHashChain pass & tamper detection
+    const v2DbPath = path.join(tmpDir, "v2_fixture.db");
+    const v2OutPath = path.join(tmpDir, "v2_bundle.json");
+    const seedV2Python = `
+import hashlib, json, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+cur = conn.cursor()
+cur.execute("""
+CREATE TABLE p9_fairplay_evidence (
+  id INTEGER PRIMARY KEY, at INTEGER NOT NULL, owner INTEGER NOT NULL,
+  category TEXT NOT NULL, score REAL NOT NULL, verdict TEXT NOT NULL,
+  detail TEXT NOT NULL, previous TEXT NOT NULL, digest TEXT UNIQUE NOT NULL
+)""")
+prev = "0" * 64
+rows = [
+  (1, 1735600001000, 90001, "SPEED", 42.0, "OBSERVE",
+   json.dumps({"v":2,"observed":1420.5,"allowed":1000.0,"hard":False,"weight":42.0,"account":"cheater_01","ip":"203.0.113.9","ban_id":0}, separators=(",",":"))),
+  (2, 1735600002000, 90001, "SPEED", 100.0, "AUTO_SUSPEND",
+   json.dumps({"v":2,"observed":15000.0,"allowed":1000.0,"hard":True,"weight":100.0,"account":"cheater_01","ip":"203.0.113.9","ban_id":77}, separators=(",",":"))),
+]
+for idx, at, owner, cat, score, verdict, detail in rows:
+    payload = json.dumps(["v2", at, owner, cat, score, verdict, detail, prev], separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    cur.execute(
+        "INSERT INTO p9_fairplay_evidence(id,at,owner,category,score,verdict,detail,previous,digest) VALUES(?,?,?,?,?,?,?,?,?)",
+        (idx, at, owner, cat, score, verdict, detail, prev, digest),
+    )
+    prev = digest
+conn.commit()
+conn.close()
+`;
+    execFileSync("python3", ["-c", seedV2Python, v2DbPath], { stdio: "pipe" });
+    fs.chmodSync(v2DbPath, 0o444);
+    execFileSync("python3", [EXPORTER_SCRIPT, "--db", v2DbPath, "--out", v2OutPath], { stdio: "pipe" });
+    const exportedV2 = JSON.parse(fs.readFileSync(v2OutPath, "utf-8"));
+    const v2Validation = validateForensicsBundle(exportedV2);
+    assert.equal(v2Validation.valid, true, `v2 bundle invalid: ${v2Validation.errors.join(", ")}`);
+    const v2ChainOk = await verifyEvidenceHashChain(v2Validation.bundle.evidenceChain);
+    assert.equal(v2ChainOk.valid, true, `exported v2 chain failed: ${v2ChainOk.reason}`);
+    assert.equal(v2ChainOk.checkedCount, 2);
+    assert.equal(v2ChainOk.headDigest, v2Validation.bundle.evidenceChain[1].digest);
+
+    const v2Tampered = structuredClone(v2Validation.bundle.evidenceChain);
+    v2Tampered[1].detail = v2Tampered[1].detail.replace('"ban_id":77', '"ban_id":99');
+    const v2ChainBad = await verifyEvidenceHashChain(v2Tampered);
+    assert.equal(v2ChainBad.valid, false, "tampered v2 evidence chain must fail");
+    assert.equal(v2ChainBad.brokenIndex, 1);
+
     // Partial schema DB must not crash and must record missing tables
     execFileSync("python3", [EXPORTER_SCRIPT, "--db", partialDbPath, "--out", partialOutPath], { stdio: "pipe" });
     const partialBundle = JSON.parse(fs.readFileSync(partialOutPath, "utf-8"));

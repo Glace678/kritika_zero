@@ -3,8 +3,18 @@
 // 【线程模型与不变量】纯无状态模块，零网络写请求，哈希序列化严格对齐 AdminSupport.json 与 FairPlayEnforcementEngine。
 // 【安全修改指南】修改字段映射或验真逻辑后运行 node admin-console/warroom/test_warroom.mjs 验证。
 
+import {
+  GENESIS_HASH,
+  VERIFY_STATUS,
+  buildForensicsBundlePayload,
+  isV2Detail,
+  serializeAdminSupportJson,
+  sha256Hex,
+  verifyEvidenceChain,
+} from "../l121_evidence_verifier.js";
+
 export const CONTRACT_VERSION = "l121-forensics-bundle/v1";
-const GENESIS_HASH = "0".repeat(64);
+export { sha256Hex };
 
 function toFiniteNumber(value, fallback = 0) {
   const num = Number(value);
@@ -34,21 +44,6 @@ function toCleanString(value, fallback = "") {
   return String(value);
 }
 
-function escapeAdminJsonString(text) {
-  let out = '"';
-  for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
-    if (code === 0x22 || code === 0x5c) {
-      out += "\\" + text[i];
-    } else if (code < 0x20 || code === 0x3c || code === 0x3e || code === 0x26) {
-      out += "\\u" + code.toString(16).padStart(4, "0");
-    } else {
-      out += text[i];
-    }
-  }
-  return out + '"';
-}
-
 export function formatJavaDouble(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) {
@@ -62,55 +57,33 @@ export function formatJavaDouble(value) {
 }
 
 export function adminJsonStringify(value) {
-  if (value === null || value === undefined) {
-    return "null";
-  }
-  if (typeof value === "boolean" || typeof value === "number") {
-    return String(value);
-  }
-  if (Array.isArray(value)) {
-    return "[" + value.map(adminJsonStringify).join(",") + "]";
-  }
-  if (typeof value === "object") {
-    const parts = Object.entries(value).map(
-      ([k, v]) => escapeAdminJsonString(String(k)) + ":" + adminJsonStringify(v)
-    );
-    return "{" + parts.join(",") + "}";
-  }
-  return escapeAdminJsonString(String(value));
-}
-
-function buildEvidencePayload(row, prevHash, useJavaDouble) {
-  const scoreToken = useJavaDouble ? formatJavaDouble(row.score) : String(toFiniteNumber(row.score));
-  const items = [
-    String(Math.trunc(toFiniteNumber(row.at))),
-    String(Math.trunc(toFiniteNumber(row.owner))),
-    escapeAdminJsonString(toCleanString(row.category)),
-    scoreToken,
-    escapeAdminJsonString(toCleanString(row.verdict)),
-    escapeAdminJsonString(toCleanString(row.detail)),
-    escapeAdminJsonString(prevHash),
-  ];
-  return "[" + items.join(",") + "]";
-}
-
-export async function sha256Hex(text) {
-  const subtle = globalThis.crypto && globalThis.crypto.subtle;
-  if (!subtle) {
-    throw new Error("WebCrypto crypto.subtle is unavailable in this runtime");
-  }
-  const bytes = new TextEncoder().encode(text);
-  const digestBuf = await subtle.digest("SHA-256", bytes);
-  const view = new Uint8Array(digestBuf);
-  let hex = "";
-  for (let i = 0; i < view.length; i += 1) {
-    hex += view[i].toString(16).padStart(2, "0");
-  }
-  return hex;
+  return serializeAdminSupportJson(value);
 }
 
 export async function computeEvidenceDigest(row, prevHash, useJavaDouble = true) {
-  const payload = buildEvidencePayload(row, prevHash, useJavaDouble);
+  const detailText = toCleanString(row.detail);
+  const record = {
+    at: Math.trunc(toFiniteNumber(row.at)),
+    owner: Math.trunc(toFiniteNumber(row.owner)),
+    category: toCleanString(row.category),
+    score: toFiniteNumber(row.score),
+    verdict: toCleanString(row.verdict),
+    detail: detailText,
+    previous: toCleanString(prevHash),
+  };
+  if (useJavaDouble) {
+    return sha256Hex(buildForensicsBundlePayload(record));
+  }
+  const rawFields = [
+    record.at,
+    record.owner,
+    record.category,
+    record.score,
+    record.verdict,
+    detailText,
+    record.previous,
+  ];
+  const payload = serializeAdminSupportJson(isV2Detail(detailText) ? ["v2", ...rawFields] : rawFields);
   return sha256Hex(payload);
 }
 
@@ -118,26 +91,33 @@ export async function verifyEvidenceHashChain(evidenceChain) {
   if (!Array.isArray(evidenceChain)) {
     return { valid: false, checkedCount: 0, brokenIndex: 0, reason: "evidenceChain is not an array", headDigest: "" };
   }
-  const sorted = [...evidenceChain].sort((a, b) => toFiniteNumber(a.id) - toFiniteNumber(b.id));
-  let prev = GENESIS_HASH;
-  for (let i = 0; i < sorted.length; i += 1) {
-    const row = sorted[i];
-    if (toCleanString(row.previous) !== prev) {
-      return { valid: false, checkedCount: i, brokenIndex: i, reason: "previous digest mismatch", headDigest: prev };
-    }
-    const expectedJava = await computeEvidenceDigest(row, prev, true);
-    const actual = toCleanString(row.digest);
-    if (actual === expectedJava) {
-      prev = actual;
-      continue;
-    }
-    const expectedRaw = await computeEvidenceDigest(row, prev, false);
-    if (actual !== expectedRaw) {
-      return { valid: false, checkedCount: i, brokenIndex: i, reason: "digest mismatch", headDigest: prev };
-    }
-    prev = actual;
+  if (evidenceChain.length === 0) {
+    return { valid: true, checkedCount: 0, brokenIndex: -1, reason: "ok", headDigest: GENESIS_HASH };
   }
-  return { valid: true, checkedCount: sorted.length, brokenIndex: -1, reason: "ok", headDigest: prev };
+  const report = await verifyEvidenceChain({ evidenceChain });
+  if (report.status === VERIFY_STATUS.VERIFIED) {
+    const last = report.records[report.records.length - 1];
+    return {
+      valid: true,
+      checkedCount: report.checkedCount,
+      brokenIndex: -1,
+      reason: "ok",
+      headDigest: last && last.digest ? last.digest : GENESIS_HASH,
+    };
+  }
+  const missingPrevIdx = report.records.findIndex((rec) => !rec.previous);
+  const isFallback = report.status === VERIFY_STATUS.PARTIAL_DB_FALLBACK && missingPrevIdx >= 0;
+  const brokenIndex = isFallback
+    ? missingPrevIdx
+    : Math.min(report.checkedCount, Math.max(0, report.records.length - 1));
+  const prevRecord = brokenIndex > 0 ? report.records[brokenIndex - 1] : null;
+  return {
+    valid: false,
+    checkedCount: isFallback ? brokenIndex : report.checkedCount,
+    brokenIndex,
+    reason: report.reason,
+    headDigest: prevRecord && prevRecord.digest ? prevRecord.digest : GENESIS_HASH,
+  };
 }
 
 function normalizeAuditEvent(item, index) {

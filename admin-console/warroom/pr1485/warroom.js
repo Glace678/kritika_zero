@@ -230,26 +230,39 @@ async function openEvidenceDrawer(state, alertList, id) {
 
   const kv = $('drawer-kv');
   clearNode(kv);
+  const hardLabel = entry.hard === null || entry.hard === undefined ? 'N/A' : String(entry.hard);
   const fields = [
     ['证据编号', `#${entry.id}`],
     ['发生时间', formatEpoch(entry.at)],
     ['归属账号', String(entry.owner)],
     ['检测类别', `${entry.category} (${entry.family})`],
     ['观测 / 阈值', `${entry.observed ?? 'N/A'} / ${entry.allowance ?? 'N/A'}`],
+    ['强阻断 (hard)', hardLabel],
     ['风险分值', `${Number(entry.score || 0).toFixed(2)} (${entry.verdict})`],
     ['数据形态', entry.sourceShape],
     ['链连续性', entry.chainContinuity],
   ];
+  if (entry.detailVersion === 2) {
+    fields.push(
+      ['v2 权重', entry.weight ?? 'N/A'],
+      ['v2 账号 / IP', `${entry.account || '-'} / ${entry.ip || '-'}`],
+      ['v2 封禁 ID', entry.banId ?? 'N/A'],
+    );
+  }
   for (const [k, v] of fields) {
     kv.appendChild(createEl('div', 'kv-key', k));
-    kv.appendChild(createEl('div', 'kv-val', v));
+    kv.appendChild(createEl('div', 'kv-val', String(v)));
   }
 
   setText($('drawer-prev-hash'), entry.previous || '缺失（SQLite p9_fairplay_evidence 回退视图未返回 previous）');
   setText($('drawer-curr-hash'), entry.digest || 'N/A');
   setText($('drawer-verify-status'), '正在执行浏览器端 WebCrypto SHA-256 校验…');
   const result = await verifyEvidenceChain(entry, state.fairplay);
-  setText($('drawer-verify-status'), `[${result.status}] ${result.label}`);
+  const mismatchNote =
+    result.status === 'DIGEST_MISMATCH' && result.computedDigest
+      ? `（预期摘要 ${result.computedDigest.slice(0, 12)}…）`
+      : '';
+  setText($('drawer-verify-status'), `[${result.status}] ${result.label}${mismatchNote}`);
 }
 
 function createAlertList(state) {
