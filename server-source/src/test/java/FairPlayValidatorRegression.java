@@ -780,6 +780,61 @@ public final class FairPlayValidatorRegression {
       FairPlayReportBridge.clear(slopeSession);
     }
 
+    // PoC2 回归：原地 dx=0, dz=0 连续 2000 次 +0.05 微步爬升不得零告警到达 Y=100.0，必须触发 FLIGHT
+    Session microClimbSession = new Session("fp-poc2-micro-climb", null, null);
+    microClimbSession.characterId(9006);
+    microClimbSession.account("micro_climb_attacker");
+    microClimbSession.playerSerial(9006);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(
+                  null, microClimbSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "PoC2 微步爬升基线通过");
+      Signal microClimbSignal = Signal.OK;
+      int microClimbStep = 0;
+      for (int i = 1; i <= 2000; i++) {
+        microClimbSignal =
+            FairPlayReportBridge.checkPosition(
+                null, microClimbSession, new float[] {0f, i * 0.05f, 0f}, 1000L + i * 50L);
+        if (!microClimbSignal.allowedEvent()) {
+          microClimbStep = i;
+          break;
+        }
+      }
+      check(
+          microClimbSignal.kind() == FLIGHT && microClimbStep > 0 && microClimbStep < 2000,
+          "PoC2 原地 2000 次 +0.05 微步爬升必须在到达 Y=100 前触发 FLIGHT");
+    } finally {
+      FairPlayReportBridge.clear(microClimbSession);
+    }
+
+    // PoC2 对照：合法斜坡微步（dx=0.2, dy=0.05）+ 平台平稳段 0 误报
+    Session microSlopeSession = new Session("fp-poc2-micro-slope", null, null);
+    microSlopeSession.characterId(9007);
+    microSlopeSession.account("micro_slope_legit");
+    microSlopeSession.playerSerial(9007);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(
+                  null, microSlopeSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "PoC2 合法微步斜坡基线通过");
+      for (int i = 1; i <= 120; i++) {
+        Signal step =
+            FairPlayReportBridge.checkPosition(
+                null, microSlopeSession, new float[] {i * 0.2f, i * 0.05f, 0f}, 1000L + i * 50L);
+        check(step.allowedEvent(), "PoC2 合法斜坡微步不应误报 step=" + i);
+      }
+      check(
+          FairPlayReportBridge.checkPosition(
+                  null, microSlopeSession, new float[] {25.0f, 6.0f, 0f}, 7100L)
+              .allowedEvent(),
+          "PoC2 合法斜坡登顶平走不应误报");
+    } finally {
+      FairPlayReportBridge.clear(microSlopeSession);
+    }
+
     // Case 2D：世界单位重力下 y=5000 悬停首包即触发 FLIGHT
     Session hoverSession = new Session("fp-case2d-hover", null, null);
     hoverSession.characterId(9003);
@@ -866,6 +921,51 @@ public final class FairPlayValidatorRegression {
       } else {
         System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
       }
+    }
+
+    // PoC3 回归：MaxHp=MaxMp=10000 下 50% + 64x(+1) 冲刷在第二轮必触发 HP/RESOURCE，且正常分时恢复返回 OK
+    Session floodSession = new Session("fp-poc3-recovery-flood", null, null);
+    floodSession.characterId(9008);
+    floodSession.account("recovery_flood_attacker");
+    floodSession.playerSerial(9008);
+    floodSession.actorStatusValues(Map.of("MaxHp", 10_000.0, "MaxMp", 10_000.0));
+    floodSession.combatPlayerHp(1_000.0);
+    floodSession.combatPlayerMp(1_000.0);
+    try {
+      long passedHp = 0L;
+      Signal hpFirst = FairPlayReportBridge.checkHeal(null, floodSession, 9008L, 5_000L, false);
+      check(hpFirst == Signal.OK, "PoC3 HP 首轮 50% 大额恢复通过");
+      passedHp += 5_000L;
+      for (int i = 0; i < 64; i++) {
+        Signal micro = FairPlayReportBridge.checkHeal(null, floodSession, 9008L, 1L, false);
+        check(micro == Signal.OK, "PoC3 HP 微量冲刷包 " + i + " 未超窗放行");
+        passedHp += 1L;
+      }
+      Signal hpSecond = FairPlayReportBridge.checkHeal(null, floodSession, 9008L, 5_000L, false);
+      check(hpSecond.kind() == HP, "PoC3 HP 64x(+1) 冲刷后第二轮 50% 恢复必须触发 HP");
+      check(passedHp <= 10_000L, "PoC3 HP 5s 长窗总通过量不得超过 10000");
+
+      long passedMp = 0L;
+      Signal mpFirst = FairPlayReportBridge.checkMpDelta(null, floodSession, 9008, 5_000);
+      check(mpFirst == Signal.OK, "PoC3 MP 首轮 50% 大额恢复通过");
+      passedMp += 5_000L;
+      for (int i = 0; i < 64; i++) {
+        Signal micro = FairPlayReportBridge.checkMpDelta(null, floodSession, 9008, 1);
+        check(micro == Signal.OK, "PoC3 MP 微量冲刷包 " + i + " 未超窗放行");
+        passedMp += 1L;
+      }
+      Signal mpSecond = FairPlayReportBridge.checkMpDelta(null, floodSession, 9008, 5_000);
+      check(mpSecond.kind() == RESOURCE, "PoC3 MP 64x(+1) 冲刷后第二轮 50% 恢复必须触发 RESOURCE");
+      check(passedMp <= 10_000L, "PoC3 MP 5s 长窗总通过量不得超过 10000");
+
+      // 对照：超过 1s 突发窗后，在 5s 总量上限内的正常分时回血/回蓝返回 OK
+      Thread.sleep(1_150L);
+      Signal hpSpaced = FairPlayReportBridge.checkHeal(null, floodSession, 9008L, 4_000L, false);
+      Signal mpSpaced = FairPlayReportBridge.checkMpDelta(null, floodSession, 9008, 4_000);
+      check(hpSpaced == Signal.OK, "PoC3 对照：跨 1s 突发窗合法分时回血返回 OK");
+      check(mpSpaced == Signal.OK, "PoC3 对照：跨 1s 突发窗合法分时回蓝返回 OK");
+    } finally {
+      FairPlayReportBridge.clear(floodSession);
     }
   }
 

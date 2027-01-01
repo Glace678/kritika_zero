@@ -63,9 +63,9 @@ public final class FairPlayReportBridge {
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
   private static final long RECOVERY_BURST_WINDOW_MS = 1_000L;
   private static final long RECOVERY_LONG_WINDOW_MS = 5_000L;
+  private static final long RECOVERY_BUCKET_MS = 100L;
   private static final double MAX_BURST_RECOVERY_RATIO = 0.60;
   private static final double MAX_LONG_RECOVERY_RATIO = 1.00;
-  private static final int MAX_RECOVERY_SAMPLES = 64;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
@@ -112,30 +112,52 @@ public final class FairPlayReportBridge {
   private static final AtomicLong SIGNAL_RECORD_FAILURES = new AtomicLong();
 
   private static final double GROUND_CONTACT_EPSILON = 0.3;
-  private static final double GROUND_CONFIRM_DY_EPSILON = 0.05;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
   private static final double MAX_CONTINUOUS_SLOPE_GAIN_Y = 6.0;
   private static final double MAX_UNSUPPORTED_AIR_HEIGHT = 50.0;
 
   private record ResourceSample(long atMs, long amount) {}
 
-  private record RecoverySample(long atMs, long amount) {}
+  private static final class RecoveryBucket {
+    final long bucketStartMs;
+    long amount;
+
+    RecoveryBucket(long bucketStartMs, long amount) {
+      this.bucketStartMs = bucketStartMs;
+      this.amount = amount;
+    }
+  }
 
   private static final class RecoveryWindow {
-    private final ArrayDeque<RecoverySample> samples = new ArrayDeque<>();
+    private final ArrayDeque<RecoveryBucket> buckets = new ArrayDeque<>();
     private long longTotal;
 
+    private static long bucketStart(long atMs) {
+      return Math.floorDiv(atMs, RECOVERY_BUCKET_MS) * RECOVERY_BUCKET_MS;
+    }
+
     void prune(long nowMs) {
-      while (!samples.isEmpty() && nowMs - samples.peekFirst().atMs() > RECOVERY_LONG_WINDOW_MS) {
-        longTotal -= samples.removeFirst().amount();
+      long currentBucket = bucketStart(nowMs);
+      boolean pruned = false;
+      while (!buckets.isEmpty()
+          && currentBucket - buckets.peekFirst().bucketStartMs > RECOVERY_LONG_WINDOW_MS) {
+        RecoveryBucket expired = buckets.removeFirst();
+        if (longTotal != Long.MAX_VALUE) {
+          longTotal -= expired.amount;
+        }
+        pruned = true;
+      }
+      if (pruned && longTotal == Long.MAX_VALUE) {
+        recomputeLongTotal();
       }
     }
 
     long burstSum(long nowMs) {
+      long currentBucket = bucketStart(nowMs);
       long sum = 0L;
-      for (RecoverySample sample : samples) {
-        if (nowMs - sample.atMs() <= RECOVERY_BURST_WINDOW_MS) {
-          sum = saturatingAdd(sum, sample.amount());
+      for (RecoveryBucket bucket : buckets) {
+        if (currentBucket - bucket.bucketStartMs <= RECOVERY_BURST_WINDOW_MS) {
+          sum = saturatingAdd(sum, bucket.amount);
         }
       }
       return sum;
@@ -146,16 +168,27 @@ public final class FairPlayReportBridge {
     }
 
     void clear() {
-      samples.clear();
+      buckets.clear();
       longTotal = 0L;
     }
 
     void record(long nowMs, long amount) {
-      if (samples.size() >= MAX_RECOVERY_SAMPLES) {
-        longTotal -= samples.removeFirst().amount();
+      long bucketMs = bucketStart(nowMs);
+      RecoveryBucket tail = buckets.peekLast();
+      if (tail != null && bucketMs <= tail.bucketStartMs) {
+        tail.amount = saturatingAdd(tail.amount, amount);
+      } else {
+        buckets.addLast(new RecoveryBucket(bucketMs, amount));
       }
-      samples.addLast(new RecoverySample(nowMs, amount));
       longTotal = saturatingAdd(longTotal, amount);
+    }
+
+    private void recomputeLongTotal() {
+      long sum = 0L;
+      for (RecoveryBucket bucket : buckets) {
+        sum = saturatingAdd(sum, bucket.amount);
+      }
+      longTotal = sum;
     }
   }
 
@@ -1894,7 +1927,7 @@ public final class FairPlayReportBridge {
       return;
     }
     double stepDy = current.y() - prevAccepted.y();
-    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= GROUND_CONFIRM_DY_EPSILON) {
+    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= 0.0) {
       state.lastGroundedY = current.y();
       state.continuousSlopeGainY = 0.0;
       return;
@@ -1904,10 +1937,16 @@ public final class FairPlayReportBridge {
     if (stepDy > 0.0
         && dy > 0.0
         && dy <= MAX_SLOPE_STEP_Y
+        && planar > 0.0
         && planar >= dy * 2.0
+        && planar >= stepDy * 2.0
         && state.continuousSlopeGainY + stepDy <= MAX_CONTINUOUS_SLOPE_GAIN_Y) {
       state.continuousSlopeGainY += stepDy;
       state.lastGroundedY = current.y();
+      return;
+    }
+    if (stepDy > 0.0 && stepDy <= MAX_SLOPE_STEP_Y && planar < stepDy * 2.0) {
+      state.continuousSlopeGainY += stepDy;
     }
   }
 
