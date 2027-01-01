@@ -300,6 +300,21 @@ public final class ZenithCastBoundaryRegression {
       rejectNonFinite(engine,
           new Actor(1, true, "PLAYER", Map.of("AttackPower", Double.MAX_VALUE, "DamagePlusRate", Double.MAX_VALUE)),
           baseTarget, Attack.ORDINARY);
+      var highAtkZeroEffective = new Actor(1, true, "PLAYER",
+          Map.of("AttackPower", 100000d, "DamagePlusRate", -1.0d));
+      require(engine.roll(highAtkZeroEffective, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
+          "高攻面板叠加 DamagePlusRate=-1.0 必须归零并统一保底为 1L");
+      var negFlatAttacker = new Actor(1, true, "PLAYER",
+          Map.of("AttackPower", 1000d, "DamagePlus", -5000d, "TierAttackPower", -2000d));
+      require(engine.roll(negFlatAttacker, baseTarget, Attack.ORDINARY, 0, 1).amount() == 1L,
+          "负向 DamagePlus 与 TierAttackPower 导致非正有效攻击力时必须保底为 1L");
+      rejectNonFinite(engine,
+          new Actor(1, true, "PLAYER", Map.of("AttackPower", Double.MAX_VALUE, "DamagePlusRate", -Double.MAX_VALUE)),
+          baseTarget, Attack.ORDINARY);
+      rejectNonFinite(engine,
+          new Actor(1, true, "PLAYER",
+              Map.of("AttackPower", 1000d, "TierAttackPower", -Double.MAX_VALUE, "TierAdjustmentRate", 2.0d)),
+          baseTarget, Attack.ORDINARY);
 
       checkOrdinaryFormulaBoundaries(tables);
     } finally {
