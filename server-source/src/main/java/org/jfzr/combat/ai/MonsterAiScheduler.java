@@ -65,9 +65,15 @@ public final class MonsterAiScheduler implements AutoCloseable {
 
   private static final int MAX_TRACKED_TARGETS = 64;
   private static final AtomicLong ATTACK_WINDOW_SEQ = new AtomicLong();
+  private static final AtomicLong SHARD_ROOM_SEQ = new AtomicLong();
   private static final Object ACTIVE_LOCK = new Object();
   private static final Set<MonsterAiScheduler> ACTIVE_SCHEDULERS =
       Collections.newSetFromMap(new WeakHashMap<>());
+
+  private static final class SharedAiGuardHolder {
+    static final org.jfzr.redteam.guards.L096_AiShardedLifecycleGuard INSTANCE =
+        new org.jfzr.redteam.guards.L096_AiShardedLifecycleGuard();
+  }
 
   private final Object attackWindowLock = new Object();
   private final LinkedHashMap<Integer, TrackedWindow> attackWindows =
@@ -110,6 +116,8 @@ public final class MonsterAiScheduler implements AutoCloseable {
   private volatile boolean resumeFromCursor;
   private final AtomicInteger threadSeq = new AtomicInteger(1);
   private final AtomicBoolean running = new AtomicBoolean(false);
+  private final String shardRoomId = "monster-ai-room-" + SHARD_ROOM_SEQ.incrementAndGet();
+  private volatile boolean shardedActive;
   private volatile ScheduledExecutorService executor;
   private volatile ScheduledFuture<?> task;
 
@@ -210,22 +218,24 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   private synchronized void startWhenPopulated() {
-    if (!running.get() || executor != null || !hasLivingActor()) {
+    if (!running.get() || shardedActive || executor != null || !hasLivingActor()) {
       return;
     }
-    ScheduledExecutorService pool =
-        Executors.newScheduledThreadPool(threadCount, this::newDaemonThread);
-    this.executor = pool;
-    this.task =
-        pool.scheduleAtFixedRate(
-            () -> safeScheduledTick(pool), tickIntervalMs, tickIntervalMs, TimeUnit.MILLISECONDS);
+    shardedActive = true;
+    SharedAiGuardHolder.INSTANCE.attachRunningRoom(shardRoomId, this);
   }
 
   public void stop() {
     ScheduledExecutorService pool;
+    boolean wasSharded;
     synchronized (this) {
       running.set(false);
+      wasSharded = shardedActive;
+      shardedActive = false;
       pool = detachTimer();
+    }
+    if (wasSharded) {
+      SharedAiGuardHolder.INSTANCE.detachRoomNow(shardRoomId);
     }
     clearAttackWindows();
     if (pool != null) {
@@ -238,6 +248,28 @@ public final class MonsterAiScheduler implements AutoCloseable {
       }
     }
     outbox.clear();
+  }
+
+  /** Called by {@link org.jfzr.redteam.guards.L096_AiShardedLifecycleGuard} on wipe retirement. */
+  public void onShardAutoRetired() {
+    shardedActive = false;
+    pruneDeadBrains();
+    detachActiveScheduler();
+    if (running.get() && hasLivingActor()) {
+      startWhenPopulated();
+    }
+  }
+
+  private void pruneDeadBrains() {
+    for (var entry : brains.entrySet()) {
+      boolean dead;
+      synchronized (entry.getValue().brain) {
+        dead = entry.getValue().brain.isDead();
+      }
+      if (dead) {
+        unregister(entry.getKey());
+      }
+    }
   }
 
   // Called only under the scheduler lock. Never wait for a worker while holding it.
@@ -267,6 +299,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (executor != owner || hasLivingActor()) {
       return;
     }
+    pruneDeadBrains();
     detachTimer();
     detachActiveScheduler();
     owner.shutdown(); // The last tick retires itself without interrupting an observer.
@@ -317,7 +350,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
     if (alive) {
       attachActiveSchedulerIfTracked();
     }
-    if (running.get() && executor == null) {
+    if (running.get() && !shardedActive && executor == null) {
       startWhenPopulated();
     }
     return true;
@@ -354,6 +387,19 @@ public final class MonsterAiScheduler implements AutoCloseable {
     }
     tickCursor = 0;
     resumeFromCursor = false;
+    ScheduledExecutorService pool;
+    boolean wasSharded;
+    synchronized (this) {
+      wasSharded = shardedActive;
+      shardedActive = false;
+      pool = detachTimer();
+    }
+    if (wasSharded) {
+      SharedAiGuardHolder.INSTANCE.detachRoomNow(shardRoomId);
+    }
+    if (pool != null) {
+      pool.shutdown();
+    }
     clearAttackWindows();
     outbox.clear();
   }
@@ -380,30 +426,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   public static AttackWindowSnapshot latestAttackWindowSnapshot(int targetSerial) {
-    if (targetSerial <= 0) {
-      return AttackWindowSnapshot.EMPTY;
-    }
-    List<MonsterAiScheduler> snapshot;
-    synchronized (ACTIVE_LOCK) {
-      if (ACTIVE_SCHEDULERS.isEmpty()) {
-        return AttackWindowSnapshot.EMPTY;
-      }
-      snapshot = new ArrayList<>(ACTIVE_SCHEDULERS);
-    }
-    TrackedWindow best = TrackedWindow.EMPTY;
-    boolean bestLiving = false;
-    for (MonsterAiScheduler scheduler : snapshot) {
-      TrackedWindow candidate = scheduler.trackedAttackWindow(targetSerial);
-      if (candidate.snapshot().hitWindowCount() <= 0L) {
-        continue;
-      }
-      boolean living = scheduler.hasLivingActor();
-      if (isPreferredWindow(candidate, living, best, bestLiving)) {
-        best = candidate;
-        bestLiving = living;
-      }
-    }
-    return best.snapshot();
+    return org.jfzr.redteam.guards.L096_CombatLockFreeGuard.latestSnapshot(targetSerial);
   }
 
   private static boolean isPreferredWindow(
@@ -431,6 +454,7 @@ public final class MonsterAiScheduler implements AutoCloseable {
       attackWindows.put(
           targetSerial, new TrackedWindow(new AttackWindowSnapshot(targetSerial, count, firstMs, lastMs), seq));
     }
+    org.jfzr.redteam.guards.L096_CombatLockFreeGuard.recordWindow(targetSerial, nowMs);
     synchronized (ACTIVE_LOCK) {
       ACTIVE_SCHEDULERS.add(this);
     }
@@ -449,14 +473,26 @@ public final class MonsterAiScheduler implements AutoCloseable {
   }
 
   private void detachActiveScheduler() {
+    List<Integer> targets;
+    synchronized (attackWindowLock) {
+      targets = attackWindows.isEmpty() ? List.of() : List.copyOf(attackWindows.keySet());
+    }
+    if (!targets.isEmpty()) {
+      org.jfzr.redteam.guards.L096_CombatLockFreeGuard.clearRoom(targets);
+    }
     synchronized (ACTIVE_LOCK) {
       ACTIVE_SCHEDULERS.remove(this);
     }
   }
 
   private void clearAttackWindows() {
+    List<Integer> targets;
     synchronized (attackWindowLock) {
+      targets = attackWindows.isEmpty() ? List.of() : List.copyOf(attackWindows.keySet());
       attackWindows.clear();
+    }
+    if (!targets.isEmpty()) {
+      org.jfzr.redteam.guards.L096_CombatLockFreeGuard.clearRoom(targets);
     }
     detachActiveScheduler();
   }

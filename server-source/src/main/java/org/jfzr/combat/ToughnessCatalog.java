@@ -49,15 +49,18 @@ final class ToughnessCatalog {
     }
 
     Tables current() throws Exception {
-      var bytes = Source.read(root);
-      var cached = last.get();
-      if (cached != null && cached.content().matches(bytes)) {
-        return cached;
-      }
-      // Parse exact bytes outside ACTIVE's lock. Never publish failed or partially parsed rows.
-      var parsed = parseTables(bytes);
-      last.compareAndSet(cached, parsed);
-      return parsed;
+      return org.jfzr.redteam.guards.L096_CombatHotpathCacheGuard.lookupToughnessXml(
+          root,
+          bundle ->
+              parseTablesUnchecked(new Source(bundle.levels(), bundle.types(), bundle.icons())));
+    }
+  }
+
+  private static Tables parseTablesUnchecked(Source source) {
+    try {
+      return parseTables(source);
+    } catch (Exception ex) {
+      throw new IllegalStateException("Invalid toughness SDB", ex);
     }
   }
 

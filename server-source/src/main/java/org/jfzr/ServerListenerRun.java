@@ -389,6 +389,8 @@ public final class ServerListenerRun implements AutoCloseable {
       closeStep("combat-reports-buff-unbind",
           () -> org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(null));
     }
+    closeStep("buff-partition-guard",
+        org.jfzr.redteam.guards.L096_BuffPartitionGuard.defaultInstance()::close);
     ScheduledExecutorService trade = tradeExpiryScheduler;
     tradeExpiryScheduler = null;
     if (trade != null) {

@@ -231,6 +231,9 @@ final class SessionEncounterActors {
   void leaveStageRoom() {
     var departing = stageRoom;
     departing.retireDeparting();
+    org.jfzr.redteam.guards.L096_BuffPartitionGuard.defaultInstance()
+        .onRoomDestroyed(departing, owner);
+    org.jfzr.feature.P12CombatReports.clearSessionBuffsAndFloors(owner, System.currentTimeMillis());
     synchronized (actorLock) {
       if (this.stageRoom == departing) {
         this.stageRoom = new StageRoom(owner);

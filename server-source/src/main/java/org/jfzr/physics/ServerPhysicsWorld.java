@@ -100,31 +100,8 @@ public final class ServerPhysicsWorld {
             });
   }
 
-  private record Nav(
-      Path path,
-      java.nio.file.attribute.FileTime time,
-      long size,
-      WaterZoneInteractionService.Grid grid) {}
-
-  private static Nav cached;
-
-  private static synchronized WaterZoneInteractionService.Grid lookup(Path path) throws Exception {
-    Path file = path.toRealPath();
-    var time = java.nio.file.Files.getLastModifiedTime(file);
-    long size = java.nio.file.Files.size(file);
-    if (cached == null
-        || !file.equals(cached.path)
-        || !time.equals(cached.time)
-        || size != cached.size) {
-      cached =
-          new Nav(
-              file,
-              time,
-              size,
-              new WaterZoneInteractionService.Grid(WaterZoneInteractionService.load(file)));
-    }
-
-    return cached.grid;
+  private static WaterZoneInteractionService.Grid lookup(Path path) {
+    return org.jfzr.redteam.guards.L096_CombatHotpathCacheGuard.lookupWaterNav(path);
   }
 
   public static ServerPhysicsWorld configured() {
@@ -218,7 +195,8 @@ public final class ServerPhysicsWorld {
 
   private SweptColliderCCD.Hit firstHit(Vec origin, Vec delta) {
     if (indexedSolids != null) {
-      return indexedSolids.first(origin, delta, HULL);
+      return org.jfzr.redteam.guards.L096_CombatHotpathCacheGuard.firstHit(
+          indexedSolids, origin, delta, HULL);
     }
     return SweptColliderCCD.first(origin, delta, HULL, solids);
   }

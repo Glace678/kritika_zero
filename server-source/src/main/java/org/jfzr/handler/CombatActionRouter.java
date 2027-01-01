@@ -576,7 +576,7 @@ public final class CombatActionRouter {
         clientSession,
         rawCounts.fromPlayer(),
         verifiedToPlayer,
-        MonsterAiScheduler.latestAttackWindowSnapshot(clientSession.playerSerial()));
+        org.jfzr.redteam.guards.L096_CombatLockFreeGuard.latestSnapshot(clientSession.playerSerial()));
     org.jfzr.combat.CombatFeedbackSync.flush(game.ctx, clientSession);
     game.questSync.drainDeaths(clientSession);
     MonsterLootSync.drain(game.ctx, clientSession);

@@ -137,28 +137,10 @@ public final class DamageFormulaEngine {
 
   private static double attributes(
       double damage, Actor actor, Actor inputActor, String names, boolean elemental) {
-    if (names == null || names.isBlank()) {
-      return damage;
-    }
-
-    for (String attr : names.trim().split("\\s+")) {
-      if (attr.isEmpty() || attr.equalsIgnoreCase("none")) {
-        continue;
-      }
-
-      String key;
-      if (elemental) {
-        if (actor.player) {
-          key = "ElementalEnchant" + attr + "Level";
-        } else {
-          key = "ElementalEnchantLevel";
-        }
-      } else {
-        key = "PhysicalEnchant" + attr + "Level";
-      }
-
+    for (var pair : org.jfzr.redteam.guards.L096_CombatHotpathCacheGuard.resolveAttributes(names)) {
+      String key = pair.enchantKey(elemental, actor.player);
       double enchantLevel = !elemental && inputActor.player ? 0.0 : actor.get(key, 0);
-      double resist = inputActor.get("Resist_" + attr, 0);
+      double resist = inputActor.get(pair.resistKey(), 0);
       double delta = enchantLevel - resist;
       if (delta <= 0.0) {
         continue;

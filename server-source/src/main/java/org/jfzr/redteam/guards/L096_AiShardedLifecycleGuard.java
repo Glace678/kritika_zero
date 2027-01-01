@@ -47,11 +47,13 @@ public final class L096_AiShardedLifecycleGuard implements AutoCloseable {
   private static final class RoomEntry {
     final String roomId;
     final MonsterAiScheduler scheduler;
+    final boolean stopOnRetire;
     boolean retired;
 
-    RoomEntry(String roomId, MonsterAiScheduler scheduler) {
+    RoomEntry(String roomId, MonsterAiScheduler scheduler, boolean stopOnRetire) {
       this.roomId = roomId;
       this.scheduler = scheduler;
+      this.stopOnRetire = stopOnRetire;
     }
   }
 
@@ -119,7 +121,7 @@ public final class L096_AiShardedLifecycleGuard implements AutoCloseable {
     }
     int shardIdx = shardIndexFor(roomId);
     Shard shard = shards[shardIdx];
-    RoomEntry next = new RoomEntry(roomId, scheduler);
+    RoomEntry next = new RoomEntry(roomId, scheduler, true);
     RoomEntry previous = shard.rooms.put(roomId, next);
     if (previous != null && previous.scheduler != scheduler) {
       retireEntry(shard, previous);
@@ -130,6 +132,55 @@ public final class L096_AiShardedLifecycleGuard implements AutoCloseable {
     }
     ensureShardLoopStarted(shard);
     return shardIdx;
+  }
+
+  /**
+   * Attaches a {@link MonsterAiScheduler} that is already running via shared shard delegation
+   * without recursively stopping it; auto-retirement notifies {@code onShardAutoRetired()}.
+   */
+  public int attachRunningRoom(String roomId, MonsterAiScheduler scheduler) {
+    validateRoomId(roomId);
+    if (scheduler == null) {
+      throw new IllegalArgumentException("scheduler must not be null");
+    }
+    ensureOpen();
+    int shardIdx = shardIndexFor(roomId);
+    Shard shard = shards[shardIdx];
+    RoomEntry next = new RoomEntry(roomId, scheduler, false);
+    RoomEntry previous = shard.rooms.put(roomId, next);
+    if (previous != null && previous.scheduler != scheduler) {
+      retireEntry(shard, previous);
+    }
+    if (closed.get()) {
+      retireEntry(shard, next);
+      throw new IllegalStateException("L096_AiShardedLifecycleGuard is closed");
+    }
+    ensureShardLoopStarted(shard);
+    return shardIdx;
+  }
+
+  /**
+   * Synchronously detaches a delegated room from its shard without recursively invoking
+   * {@code clear()} or {@code close()} on the scheduler.
+   */
+  public boolean detachRoomNow(String roomId) {
+    if (roomId == null || roomId.isBlank()) {
+      return false;
+    }
+    Shard shard = shards[shardIndexFor(roomId)];
+    RoomEntry entry = shard.rooms.remove(roomId);
+    if (entry == null) {
+      return false;
+    }
+    synchronized (entry) {
+      if (entry.retired) {
+        return false;
+      }
+      entry.retired = true;
+      shard.rooms.remove(entry.roomId, entry);
+      retiredRooms.incrementAndGet();
+      return true;
+    }
   }
 
   /**
@@ -262,8 +313,12 @@ public final class L096_AiShardedLifecycleGuard implements AutoCloseable {
     }
     entry.retired = true;
     shard.rooms.remove(entry.roomId, entry);
-    entry.scheduler.clear();
-    entry.scheduler.close();
+    if (entry.stopOnRetire) {
+      entry.scheduler.clear();
+      entry.scheduler.close();
+    } else {
+      entry.scheduler.onShardAutoRetired();
+    }
     retiredRooms.incrementAndGet();
     return true;
   }
