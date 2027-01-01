@@ -46,14 +46,23 @@ public final class SalvageRecoveryVault {
     SalvageVaultSnapshot.ensureCapacity(connection, owner, count);
   }
 
-  static void store(Connection connection, long owner, long instance, int fee, Map<String, Integer> output)
+  record Staged(SalvageVaultSnapshot.PreparedSnapshot snapshot, Map<String, Integer> output) {}
+
+  static Staged stage(Connection connection, long owner, long instance, int fee, Map<String, Integer> output)
       throws SQLException {
     if (output.isEmpty()) {
       throw new IllegalArgumentException("No proven original salvage output");
     }
-    long ticket = SalvageVaultSnapshot.capture(connection, owner, instance, fee);
     for (var item : output.entrySet()) {
       verifyMaterial(connection, item.getKey());
+    }
+    var snapshot = SalvageVaultSnapshot.prepareCapture(connection, owner, instance, fee);
+    return new Staged(snapshot, Map.copyOf(output));
+  }
+
+  static void persist(Connection connection, Staged staged) throws SQLException {
+    long ticket = SalvageVaultSnapshot.persistCaptured(connection, staged.snapshot());
+    for (var item : staged.output().entrySet()) {
       SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection, """
           INSERT INTO p14_salvage_recovery_return(ticket,item_id,qty) VALUES(?,?,?)
           """, ticket, item.getKey(), item.getValue()));
@@ -126,8 +135,6 @@ public final class SalvageRecoveryVault {
     SalvageVaultSnapshot.restore(connection, ticket);
     String asset = UnifiedGameLedgerRepository.item(ticket.item().itemId());
     ledger.grant(owner, LEDGER_ACCOUNT, asset, ticket.uid(), 1, 1);
-    SalvageVaultSnapshot.requireOne(EconomyTransaction.change(connection,
-        "DELETE FROM p14_salvage_recovery WHERE ticket=? AND character_id=?", id, owner));
     return new Recovered(ticket.item(), gold, changed);
   }
 
