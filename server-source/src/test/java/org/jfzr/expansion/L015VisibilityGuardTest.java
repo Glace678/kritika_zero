@@ -39,6 +39,7 @@ public final class L015VisibilityGuardTest {
   public static void main(String[] args) throws Exception {
     testStrictValidatorRejectsDuplicatesAndBounds();
     testRateLimiterControlledClockIsolationAndEviction();
+    testRateLimiterAccountKeyFallbackRollbackAndBoundaryEviction();
     testEndToEndPipelineGuardAndSingleSnapshot();
     System.out.println("PASS L015VisibilityGuardTest checks=" + checks);
   }
@@ -134,6 +135,98 @@ public final class L015VisibilityGuardTest {
     require(evicted >= 1, "evictSession removes buckets for disconnected session");
   }
 
+  private static void testRateLimiterAccountKeyFallbackRollbackAndBoundaryEviction() {
+    // 1. sessionKey priority: acctId > acct (normalized) > char > sid
+    Session sAcctId = new Session("sess-1", null, Stage.GAME);
+    sAcctId.account("  MixedCase_Acc ");
+    sAcctId.accountId(42L);
+    sAcctId.characterId(101);
+    require(
+        "acctId:42".equals(L015VisibilityRateLimiter.sessionKey(sAcctId)),
+        "sessionKey prioritizes positive accountId");
+
+    Session sReconnect = new Session("sess-2", null, Stage.GAME);
+    sReconnect.account("mixedcase_acc");
+    sReconnect.accountId(42L);
+    sReconnect.characterId(102);
+    require(
+        L015VisibilityRateLimiter.sessionKey(sAcctId)
+            .equals(L015VisibilityRateLimiter.sessionKey(sReconnect)),
+        "same accountId across reconnect and character switch maps to identical key");
+
+    Session sAcctName = new Session("sess-3", null, Stage.GAME);
+    sAcctName.account("  MixedCase_Acc ");
+    sAcctName.characterId(101);
+    require(
+        "acct:mixedcase_acc".equals(L015VisibilityRateLimiter.sessionKey(sAcctName)),
+        "sessionKey falls back to normalized account name when accountId absent");
+
+    Session sCharOnly = new Session("sess-4", null, Stage.GAME);
+    sCharOnly.characterId(205);
+    require(
+        "char:205".equals(L015VisibilityRateLimiter.sessionKey(sCharOnly)),
+        "sessionKey falls back to characterId when account info absent");
+
+    Session sSidOnly = new Session("sess-5", null, Stage.GAME);
+    require(
+        "sid:sess-5".equals(L015VisibilityRateLimiter.sessionKey(sSidOnly)),
+        "sessionKey falls back to sid when account and characterId absent");
+
+    // 2. Clock rollback: 10s -> 5s -> 9s (4s elapsed at 1.0/s) recovers exhausted bucket
+    AtomicLong rollbackClock = new AtomicLong(10L * NANOS_PER_SECOND);
+    L015VisibilityRateLimiter rollbackLimiter =
+        new L015VisibilityRateLimiter(5, 1.0, 16, rollbackClock::get);
+    String acctKey = L015VisibilityRateLimiter.sessionKey(sAcctId);
+    for (int i = 0; i < 5; i++) {
+      require(rollbackLimiter.tryAcquire(acctKey), "burst request " + (i + 1) + " allowed");
+    }
+    require(!rollbackLimiter.tryAcquire(acctKey), "6th burst request rejected");
+
+    rollbackClock.set(5L * NANOS_PER_SECOND);
+    require(
+        !rollbackLimiter.tryAcquire(acctKey),
+        "clock rollback aligns baseline without granting free tokens");
+
+    rollbackClock.set(9L * NANOS_PER_SECOND);
+    require(
+        rollbackLimiter.tryAcquire(acctKey),
+        "exhausted bucket recovers after 4s post-rollback progression");
+
+    // evictSession cleans sid fallback but preserves account-level bucket
+    String sidKey = L015VisibilityRateLimiter.sessionKey(sSidOnly);
+    require(rollbackLimiter.tryAcquire(sidKey), "sid fallback bucket created");
+    require(rollbackLimiter.evictSession("sess-5") == 1, "evictSession removes sid fallback key");
+    require(rollbackLimiter.evictSession("sess-1") == 0, "evictSession preserves acctId bucket");
+
+    // 3. Constant Long.MAX_VALUE clock with maxEntries=2 stays strictly bounded
+    L015VisibilityRateLimiter maxLongLimiter =
+        new L015VisibilityRateLimiter(5, 1.0, 2, () -> Long.MAX_VALUE);
+    require(maxLongLimiter.tryAcquire("acctId:1"), "Long.MAX_VALUE insert key 1");
+    require(maxLongLimiter.tryAcquire("acctId:2"), "Long.MAX_VALUE insert key 2");
+    require(maxLongLimiter.tryAcquire("acctId:3"), "Long.MAX_VALUE insert key 3");
+    require(
+        maxLongLimiter.activeBucketCount() <= 2,
+        "activeBucketCount stays <= maxEntries under constant Long.MAX_VALUE clock");
+
+    // 4. nanoTime signed wrap-around (Long.MAX_VALUE - 10 -> Long.MIN_VALUE + 5 -> +20)
+    AtomicLong wrapClock = new AtomicLong(Long.MAX_VALUE - 10L);
+    L015VisibilityRateLimiter wrapLimiter =
+        new L015VisibilityRateLimiter(5, 1.0, 2, wrapClock::get);
+    require(wrapLimiter.tryAcquire("acctId:old"), "wrap insert oldest key");
+    wrapClock.set(Long.MIN_VALUE + 5L);
+    require(wrapLimiter.tryAcquire("acctId:newer"), "wrap insert newer key across overflow");
+    wrapClock.set(Long.MIN_VALUE + 20L);
+    require(wrapLimiter.tryAcquire("acctId:newest"), "wrap insert 3rd key evicts oldest");
+    require(wrapLimiter.activeBucketCount() <= 2, "wrap-around eviction keeps count <= 2");
+    // Exhaust acctId:newer remaining 4 tokens; if it survived eviction, 5th call rejects
+    for (int i = 0; i < 4; i++) {
+      require(wrapLimiter.tryAcquire("acctId:newer"), "newer bucket survived wrap eviction");
+    }
+    require(
+        !wrapLimiter.tryAcquire("acctId:newer"),
+        "newer bucket kept exhausted state proving oldest bucket was evicted");
+  }
+
   private static void testEndToEndPipelineGuardAndSingleSnapshot() throws Exception {
     Path tmpDir = Files.createTempDirectory("l015-vis-guard-");
     String prevRoot = System.getProperty("jfzr.resourceRoot");
@@ -154,7 +247,7 @@ public final class L015VisibilityGuardTest {
           verifySingleSnapshotAndDuplicateReject(ctx, db);
           verifyRepeatedAndAlternating0x78A0(ctx, db);
           verifyRepeatedAndAlternating0x3F91(ctx, db);
-          verifyCharacterSwitchQuotaIsolation(ctx);
+          verifyAccountQuotaSharedAcrossCharacterSwitchAndReconnect(ctx);
         }
       }
     } finally {
@@ -314,36 +407,61 @@ public final class L015VisibilityGuardTest {
     }
   }
 
-  private static void verifyCharacterSwitchQuotaIsolation(GameContext ctx) {
+  private static void verifyAccountQuotaSharedAcrossCharacterSwitchAndReconnect(GameContext ctx) {
     AtomicLong clock = new AtomicLong(200_000_000_000L);
     L015VisibilityRateLimiter limiter = new L015VisibilityRateLimiter(clock::get);
     L015VisibilityCommitPipeline pipeline = new L015VisibilityCommitPipeline(limiter, null);
 
-    EmbeddedChannel channel = new EmbeddedChannel();
+    EmbeddedChannel channel1 = new EmbeddedChannel();
+    EmbeddedChannel channel2 = new EmbeddedChannel();
     try {
-      Session session = createSelectedSession(ctx, channel, "sess-switch", "l015_acc", 10L, 101);
+      Session session1 = createSelectedSession(ctx, channel1, "sess-switch-1", "l015_acc", 10L, 101);
       // Exhaust all 5 burst tokens on character 101
       for (int i = 0; i < 6; i++) {
         pipeline.handleEquipmentVisibility(
-            ctx, session, equipmentVisibilityPacket(List.of(Map.entry(16, i % 2))));
+            ctx, session1, equipmentVisibilityPacket(List.of(Map.entry(16, i % 2))));
       }
-      require(pipeline.rateLimitedCount() == 1, "char 101 exhausted burst quota");
+      require(pipeline.rateLimitedCount() == 1, "char 101 exhausted burst quota on 6th request");
 
-      // Switch to character 102 on same session -> must have fresh quota
-      session.selectCharacter(ctx.characters().findById(102));
-      session.playerSerial(102);
-      session.villageEntry(true);
-      long writesBefore = pipeline.writeCommitCount();
+      // Switch to character 102 on same session -> shares account bucket, must still be rate-limited
+      session1.selectCharacter(ctx.characters().findById(102));
+      session1.playerSerial(102);
+      session1.villageEntry(true);
+      long writesBeforeSwitch = pipeline.writeCommitCount();
+      long limitedBeforeSwitch = pipeline.rateLimitedCount();
       pipeline.handleEquipmentVisibility(
-          ctx, session, equipmentVisibilityPacket(List.of(Map.entry(16, 1))));
+          ctx, session1, equipmentVisibilityPacket(List.of(Map.entry(16, 1))));
       require(
-          pipeline.writeCommitCount() == writesBefore + 1,
-          "char 102 has fresh quota after character switch");
+          pipeline.writeCommitCount() == writesBeforeSwitch
+              && pipeline.rateLimitedCount() == limitedBeforeSwitch + 1,
+          "char 102 shares account quota and cannot bypass rate limit via character switch");
 
-      pipeline.onSessionDisconnect(session);
-      require(limiter.activeBucketCount() == 0, "disconnect evicts all buckets for session");
+      // Disconnect session1 and reconnect with a brand-new Session for same account -> still blocked
+      pipeline.onSessionDisconnect(session1);
+      require(
+          limiter.activeBucketCount() == 1,
+          "disconnect does not drop account-level bucket to prevent reconnect bypass");
+
+      Session session2 = createSelectedSession(ctx, channel2, "sess-switch-2", "l015_acc", 10L, 101);
+      long writesBeforeReconnect = pipeline.writeCommitCount();
+      long limitedBeforeReconnect = pipeline.rateLimitedCount();
+      pipeline.handleEquipmentVisibility(
+          ctx, session2, equipmentVisibilityPacket(List.of(Map.entry(16, 1))));
+      require(
+          pipeline.writeCommitCount() == writesBeforeReconnect
+              && pipeline.rateLimitedCount() == limitedBeforeReconnect + 1,
+          "reconnected session shares account bucket and cannot bypass rate limit");
+
+      // After refill interval, reconnected session is allowed again
+      clock.addAndGet(NANOS_PER_SECOND);
+      pipeline.handleEquipmentVisibility(
+          ctx, session2, equipmentVisibilityPacket(List.of(Map.entry(16, 1))));
+      require(
+          pipeline.writeCommitCount() == writesBeforeReconnect + 1,
+          "reconnected session resumes normally after token refill");
     } finally {
-      channel.finishAndReleaseAll();
+      channel1.finishAndReleaseAll();
+      channel2.finishAndReleaseAll();
     }
   }
 
