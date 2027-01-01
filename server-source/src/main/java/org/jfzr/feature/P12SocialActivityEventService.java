@@ -25,6 +25,8 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L073_EventRewardLedgerGuard;
+import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
 
 /** Social and ranking activity event handlers for Wave 5 (0xD347, 0x69A9, 0x1B0B, 0x6326). */
@@ -37,6 +39,7 @@ public final class P12SocialActivityEventService {
   public static final String REWARD_ITEM_PARKING_VILLAGE = "Event_Bind_EnhanceStone";
   public static final String REWARD_ITEM_RECOMMEND_FRIEND = "Event_Bind_EnhanceStone";
   public static final long PARKING_VILLAGE_GOLD_REWARD = 600L;
+  public static final int PARKING_VILLAGE_MIN_STAY_MINUTES = 30;
   public static final long RECOMMEND_FRIEND_GOLD_REWARD = 1_000L;
   public static final int TOP_RANK_LIMIT = 10;
   public static final int NEAR_RANK_RADIUS = 2;
@@ -110,6 +113,7 @@ public final class P12SocialActivityEventService {
   public static boolean handle(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
@@ -123,7 +127,7 @@ public final class P12SocialActivityEventService {
       return true;
     }
     if (opcode == P12EventSessionService.OP_EVENT_PARKING_VILLAGE) {
-      handleParkingVillage(stateDao, characterId, packet, overrides, nowMillis);
+      handleParkingVillage(stateDao, characterId, clientSession, packet, overrides, nowMillis);
       return true;
     }
     if (opcode == P12EventSessionService.OP_EVENT_RECOMMEND_FRIEND) {
@@ -178,11 +182,19 @@ public final class P12SocialActivityEventService {
   static void handleParkingVillage(
       P12WaveStateDao stateDao,
       int characterId,
+      Session clientSession,
       Packet packet,
       Map<String, Object> overrides,
       long nowMillis) {
-    SocialBody.require(characterId > 0 && packet != null, "invalid parking village actor");
-    int stayMinutes = parseOptionalInt(packet.body(), 0, 1440, "parking village stay");
+    SocialBody.require(
+        clientSession != null && characterId > 0 && characterId == clientSession.characterId()
+            && packet != null,
+        "invalid parking village actor");
+    parseOptionalInt(packet.body(), 0, 1440, "parking village stay");
+    SocialBody.require(
+        clientSession.villageEntry(), "parking village claim requires character in village");
+    int stayMinutes = L073_EventRewardLedgerGuard.computeAuthoritativeStayMinutes(
+        clientSession.villageEnteredAtMillis(), nowMillis, PARKING_VILLAGE_MIN_STAY_MINUTES);
     requireActive(stateDao, EVENT_KEY_PARKING_VILLAGE, nowMillis);
     ensureSchemaCommitted(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
