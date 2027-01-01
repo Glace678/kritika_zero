@@ -188,15 +188,22 @@ public final class SoloGuildProgress {
       return new Progress(0, "", 0, 0);
     }
 
-    try (var connection = database.open();
-        var findGameGuild =
-            connection.prepareStatement(
-                "SELECT"
-                    + " coalesce(x.xp,0),r.skill,g.level,r.sp,k.SkillDetailInfo_MaxLevel,"
-                    + "k.SkillDetailInfo_SpToLearn"
-                    + " FROM game_guild g CROSS JOIN p3_guild_rule r JOIN Skill k ON"
-                    + " k.src_file='Skill/Guild.xml' AND k.Id=r.skill LEFT JOIN p3_guild_xp x ON"
-                    + " x.gid=g.id WHERE g.id=? AND g.novice=0")) {
+    try (var connection = database.open()) {
+      return queryProgress(connection, oid);
+    } catch (SQLException sqlFailure) {
+      throw new IllegalStateException("Guild progress", sqlFailure);
+    }
+  }
+
+  private static Progress queryProgress(Connection connection, long oid) throws SQLException {
+    try (var findGameGuild =
+        connection.prepareStatement(
+            "SELECT"
+                + " coalesce(x.xp,0),r.skill,g.level,r.sp,k.SkillDetailInfo_MaxLevel,"
+                + "k.SkillDetailInfo_SpToLearn"
+                + " FROM game_guild g CROSS JOIN p3_guild_rule r JOIN Skill k ON"
+                + " k.src_file='Skill/Guild.xml' AND k.Id=r.skill LEFT JOIN p3_guild_xp x ON"
+                + " x.gid=g.id WHERE g.id=? AND g.novice=0")) {
       findGameGuild.setLong(1, oid);
       try (var rs = findGameGuild.executeQuery()) {
         if (!rs.next()) {
@@ -213,8 +220,6 @@ public final class SoloGuildProgress {
                 : 0;
         return new Progress(rs.getInt(1), rs.getString(2), rank, Math.multiplyExact(rank, cost));
       }
-    } catch (SQLException sqlFailure) {
-      throw new IllegalStateException("Guild progress", sqlFailure);
     }
   }
 
@@ -248,7 +253,7 @@ public final class SoloGuildProgress {
       throws SQLException {
     List<org.jfzr.data.dao.GuildDao.SkillStateRow> active = new ArrayList<>();
     for (var row : rows) {
-      if (row.level() > 0 && row.buffActive() && row.expirationTimeMs() > nowMs) {
+      if (row.level() > 0 && row.buffActive() && row.expirationTimeMs() > 0L && row.expirationTimeMs() > nowMs) {
         active.add(row);
       }
     }
@@ -262,25 +267,6 @@ public final class SoloGuildProgress {
       }
     }
     return Map.copyOf(result);
-  }
-
-  private static void appendSkillBonuses(
-      Connection connection, String skillId, int rank, Map<String, Double> result)
-      throws SQLException {
-    try (var findSkill =
-        connection.prepareStatement(
-            "SELECT t.SkillLevelRange,v.Id,v.IncreaseType,v.Value FROM Skill k JOIN"
-                + " IncreaseStatusInfo t ON t._parent_table='Skill' AND"
-                + " t._parent_row_id=CAST(k.row_id AS TEXT) JOIN IncreaseStatus v ON"
-                + " v._parent_table='IncreaseStatusInfo' AND v._parent_row_id=CAST(t.row_id AS"
-                + " TEXT) WHERE k.src_file='Skill/Guild.xml' AND k.Id=?")) {
-      findSkill.setString(1, skillId);
-      try (var currentRows = findSkill.executeQuery()) {
-        while (currentRows.next()) {
-          mergeGuildBonus(currentRows, rank, result);
-        }
-      }
-    }
   }
 
   private static void appendSkillBonuses(
@@ -352,64 +338,25 @@ public final class SoloGuildProgress {
     }
 
     try (var connection = database.open()) {
-      if (!org.jfzr.data.dao.GuildDao.hasTable(connection, "guild_member")) {
+      long gid = findFormalGuildId(connection, cid);
+      if (gid <= 0L) {
         return Map.of();
-      }
-      long gid;
-      try (var findGuildMember =
-          connection.prepareStatement("SELECT guild_id FROM guild_member WHERE character_id=?")) {
-        findGuildMember.setLong(1, cid);
-        try (var rows = findGuildMember.executeQuery()) {
-          if (!rows.next()) {
-            return Map.of();
-          }
-          gid = rows.getLong(1);
-        }
       }
       List<org.jfzr.data.dao.GuildDao.SkillStateRow> skillStates =
           org.jfzr.data.dao.GuildDao.readSkillStates(connection, gid);
       if (skillStates != null) {
-        return activeSkillStateBonuses(connection, skillStates, nowMs);
+        return activeSkillBonuses(connection, skillStates, nowMs);
       }
       if (catalog(database) == null || !database.solo().enabled()) {
         return Map.of();
       }
-      var currentProgress = get(database, gid);
-      if (currentProgress.rank == 0) {
-        return Map.of();
-      }
-      var rows = org.jfzr.data.dao.GuildDao.readSkillStates(connection, gid);
-      if (rows != null) {
-        return activeSkillBonuses(connection, rows, nowMs);
-      }
-      if (catalog(database) == null || !database.solo().enabled()) {
-        return Map.of();
-      }
+      var currentProgress = queryProgress(connection, gid);
       return currentProgress.rank == 0
           ? Map.of()
           : rankedGuildBonuses(connection, currentProgress);
     } catch (SQLException sqlFailure) {
       throw new IllegalStateException("Guild panel", sqlFailure);
     }
-  }
-
-  private static Map<String, Double> activeSkillStateBonuses(
-      Connection connection, List<org.jfzr.data.dao.GuildDao.SkillStateRow> rows, long nowMs)
-      throws SQLException {
-    if (!org.jfzr.data.dao.GuildDao.hasTable(connection, "Skill")
-        || !org.jfzr.data.dao.GuildDao.hasTable(connection, "IncreaseStatusInfo")
-        || !org.jfzr.data.dao.GuildDao.hasTable(connection, "IncreaseStatus")) {
-      return Map.of();
-    }
-    var result = new TreeMap<String, Double>();
-    for (var row : rows) {
-      boolean active = row.level() > 0 && row.buffActive()
-          && (row.expirationTimeMs() == 0L || row.expirationTimeMs() > nowMs);
-      if (active) {
-        appendSkillBonuses(connection, row.skillId(), row.level(), result);
-      }
-    }
-    return Map.copyOf(result);
   }
 
   public record SkillSnapshot(
