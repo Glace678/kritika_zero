@@ -95,42 +95,6 @@ final class WaveCharacterState {
     }
   }
 
-  static boolean updateAnonymity(org.jfzr.data.Database db, long accountId, boolean anonymous) {
-    if (db == null || accountId <= 0L) {
-      return false;
-    }
-    try (var connection = db.open();
-        var write = org.jfzr.feature.WriteTxn.withFiveSecondWait(connection)) {
-      if (!org.jfzr.economy.TradeModels.tableExists(connection, "account_login_profile")) {
-        return false;
-      }
-      boolean hasAccountTable = org.jfzr.economy.TradeModels.tableExists(connection, "account");
-      String sql =
-          hasAccountTable
-              ? "INSERT INTO account_login_profile(account_id,is_anonymity) SELECT ?,? WHERE "
-                  + "EXISTS(SELECT 1 FROM account WHERE id=?) "
-                  + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity"
-              : "INSERT INTO account_login_profile(account_id,is_anonymity) VALUES(?,?) "
-                  + "ON CONFLICT(account_id) DO UPDATE SET is_anonymity=excluded.is_anonymity";
-      int updated;
-      try (PreparedStatement upsert = connection.prepareStatement(sql)) {
-        upsert.setLong(1, accountId);
-        upsert.setInt(2, anonymous ? 1 : 0);
-        if (hasAccountTable) {
-          upsert.setLong(3, accountId);
-        }
-        updated = upsert.executeUpdate();
-      }
-      if (updated <= 0) {
-        return false;
-      }
-      write.commit();
-      return true;
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Update account anonymity failed", failure);
-    }
-  }
-
   static int grantEntitlement(
       P12WaveStateDao storage,
       int characterId, String productKey, int quantityDelta, long expiresAt) {
