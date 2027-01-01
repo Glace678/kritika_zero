@@ -193,6 +193,49 @@ public final class DamageFormulaEngineElementalOverflowRegression {
         "npc negative enchant vs 1e20 resist must not wrap around, got: " + npcUnderflowSafe);
   }
 
+  private static void verifyIceShieldNonFinitePassthrough(DamageFormulaEngine engine) {
+    Actor boss = new Actor(1, false, "BOSS", Map.of("AttackPower", 100.0));
+
+    // Underflow to -Infinity via PlayerRageModeValue scaling must pass through applyIceShield and throw
+    Actor rageUnderflowPlayer = new Actor(1, true, "PLAYER", Map.of(
+        "IceShield_RemainArmor", 10.0,
+        "DamageMinusFromBossMonster", Double.MAX_VALUE,
+        "PlayerRageModeValue", 2.0));
+    rejectOverflow(
+        () -> engine.roll(boss, rageUnderflowPlayer, Attack.ORDINARY, 1.0, 1.0),
+        "NPC -> Player -Infinity underflow with IceShield via PlayerRageModeValue");
+
+    // Underflow to -Infinity directly inside adjustNpcDamage (doom armor + flat boss reduction)
+    Actor doomUnderflowPlayer = new Actor(1, true, "PLAYER", Map.of(
+        "IceShield_RemainArmor", 10.0,
+        "DamageMinusFromBossMonster", Double.MAX_VALUE,
+        "IsDoomDesert", 1.0,
+        "Armor", Double.MAX_VALUE));
+    rejectOverflow(
+        () -> engine.roll(boss, doomUnderflowPlayer, Attack.ORDINARY, 1.0, 1.0),
+        "NPC -> Player -Infinity underflow with IceShield via doom reduction");
+
+    // Finite negative intermediate damage (-50.0) must still floor to 1L without throwing
+    Actor finiteNegPlayer = new Actor(1, true, "PLAYER", Map.of(
+        "IceShield_RemainArmor", 10.0,
+        "DamageMinusFromBossMonster", 150.0));
+    var finiteNegResult = engine.roll(boss, finiteNegPlayer, Attack.ORDINARY, 1.0, 1.0);
+    require(finiteNegResult.amount() == 1L,
+        "finite negative damage with IceShield must floor to 1L, got: " + finiteNegResult);
+
+    // Normal finite damage with IceShield partial absorption (100 - 10 = 90)
+    Actor shieldedPlayer = new Actor(1, true, "PLAYER", Map.of("IceShield_RemainArmor", 10.0));
+    var absorbedResult = engine.roll(boss, shieldedPlayer, Attack.ORDINARY, 1.0, 1.0);
+    require(absorbedResult.amount() == 90L,
+        "normal finite damage with IceShield=10 must absorb to 90L, got: " + absorbedResult);
+
+    // Normal finite damage fully absorbed by IceShield must keep 1L floor
+    Actor lowAttackBoss = new Actor(1, false, "BOSS", Map.of("AttackPower", 10.0));
+    var floorResult = engine.roll(lowAttackBoss, shieldedPlayer, Attack.ORDINARY, 1.0, 1.0);
+    require(floorResult.amount() == 1L,
+        "fully absorbed finite damage with IceShield=10 must keep 1L floor, got: " + floorResult);
+  }
+
   public static void main(String[] args) throws Exception {
     Path supplied = args.length >= 1 ? Path.of(args[0]) : null;
     Path tempRoot = null;
@@ -210,7 +253,8 @@ public final class DamageFormulaEngineElementalOverflowRegression {
       verifyPositiveEnchantExtremeNegativeResist(engine);
       verifyPhysicalAttributePath(engine);
       verifyNormalMultiAttributeZeroRegression(engine);
-      System.out.println("PASS DamageFormulaEngineElementalOverflowRegression: 4/4 suites");
+      verifyIceShieldNonFinitePassthrough(engine);
+      System.out.println("PASS DamageFormulaEngineElementalOverflowRegression: 5/5 suites");
     } finally {
       if (tempRoot != null) {
         deleteTree(tempRoot);

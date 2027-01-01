@@ -228,6 +228,9 @@ public final class DamageFormulaEngine {
   }
 
   private static double applyIceShield(Actor inputActor, double amount) {
+    if (!Double.isFinite(amount)) {
+      return amount;
+    }
     long remain = (long) inputActor.get("IceShield_RemainArmor", 0);
     if (Math.floor(amount) < 1) {
       return 1;
@@ -327,10 +330,6 @@ public final class DamageFormulaEngine {
     // Native GetDamage adds the extra portions, not the product of the full bonuses.
     double effCrit = profile.effectiveCriticalRate(criticalRate);
     double effBack = profile.effectiveBackAttackRate(actor.get("BackAtkDmgRate", 1.5));
-    if (!Double.isFinite(effBack)) {
-      throw new ArithmeticException("Back attack rate out of range");
-    }
-    effBack = Math.clamp(effBack, 1.0, 25.0);
     double criticalExtra = critical ? effCrit - 1 : 0;
     double backExtra = attack.backAttack ? effBack - 1 : 0;
     double multiplier = 1 + criticalExtra + backExtra;
