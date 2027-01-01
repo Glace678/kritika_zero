@@ -11,6 +11,7 @@ import static org.jfzr.world.stage.StageXml.*;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.DriverManager;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -41,6 +42,13 @@ public final class SpecialTimeAttackCatalog {
       tabs = List.copyOf(tabs);
       if (hours <= 0 || tier <= 0 || minimumLevel < 1 || maximumLevel < minimumLevel || spentFatigue < 0) {
         throw new IllegalArgumentException("Invalid special time-attack window or range");
+      }
+      if ((mission == Mission.START_STAGE || mission == Mission.CLEAR_STAGE)
+          && stages.isEmpty() && tabs.isEmpty()) {
+        throw new IllegalArgumentException("Stage mission requires at least one stage or tab");
+      }
+      if (mission == Mission.FATIGUE && spentFatigue <= 0) {
+        throw new IllegalArgumentException("Fatigue mission requires positive spentFatigue");
       }
     }
 
@@ -95,6 +103,9 @@ public final class SpecialTimeAttackCatalog {
         throw new IllegalArgumentException("Invalid special time-attack rule");
       }
       next = List.copyOf(next);
+      if (new HashSet<>(next).size() != next.size()) {
+        throw new IllegalArgumentException("Duplicate next rule ID in special time-attack rule");
+      }
       buffs = List.copyOf(buffs);
       items = List.copyOf(items);
     }
@@ -133,11 +144,11 @@ public final class SpecialTimeAttackCatalog {
   }
 
   public boolean hasLoadedSources() {
-    return xmlRows + binaryRows > 0;
+    return loaded();
   }
 
   public void requireLoadedSources() {
-    if (!hasLoadedSources()) {
+    if (!loaded()) {
       throw new IllegalStateException(
           "SpecialTimeAttackInfo sources missing: neither XML nor binary database loaded");
     }
@@ -171,6 +182,10 @@ public final class SpecialTimeAttackCatalog {
     return load(root, stageList, parser, false);
   }
 
+  static SpecialTimeAttackCatalog loadStrict(Path root, Path stageList, StageXml parser) throws Exception {
+    return load(root, stageList, parser, true);
+  }
+
   static SpecialTimeAttackCatalog load(Path root, Path stageList, StageXml parser, boolean strict)
       throws Exception {
     if (root == null) {
@@ -201,14 +216,6 @@ public final class SpecialTimeAttackCatalog {
     }
     LoadStatus status = resolveStatus(xml.size(), binary.size());
     return new SpecialTimeAttackCatalog(xml.isEmpty() ? binary : xml, xml.size(), binary.size(), status);
-  }
-
-  static SpecialTimeAttackCatalog loadRequired(Path root, Path stageList, StageXml parser) throws Exception {
-    SpecialTimeAttackCatalog catalog = load(root, stageList, parser);
-    if (!catalog.loaded()) {
-      throw new IllegalStateException("Missing SpecialTimeAttackInfo XML and DB sources");
-    }
-    return catalog;
   }
 
   private static LoadStatus resolveStatus(int xmlCount, int binaryCount) {

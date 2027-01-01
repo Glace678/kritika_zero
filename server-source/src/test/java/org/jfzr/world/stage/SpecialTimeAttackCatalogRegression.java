@@ -23,37 +23,51 @@ public final class SpecialTimeAttackCatalogRegression {
   private SpecialTimeAttackCatalogRegression() {}
 
   public static void main(String[] args) throws Exception {
-    verifyLoadStatusAndRequired();
+    verifyLoadStatusAndStrict();
     verifyConditionConstructionAndMatchesStage();
     verifyRuleConstructionInvariants();
     verifyMatchesActivity();
+    verifyMalformedXmlRejected();
     System.out.println("SPECIAL_TIME_ATTACK_CATALOG_REGRESSION OK");
   }
 
-  private static void verifyLoadStatusAndRequired() throws Exception {
+  private static void verifyLoadStatusAndStrict() throws Exception {
     Path tempDir = Files.createTempDirectory("sta-catalog-reg-");
     try {
       StageXml parser = new StageXml();
       SpecialTimeAttackCatalog missing = SpecialTimeAttackCatalog.load(tempDir, null, parser);
       require(!missing.loaded(), "空目录 load 应返回 loaded() == false");
+      require(!missing.hasLoadedSources(), "空目录 hasLoadedSources() 应与 loaded() 一致为 false");
       require(missing.loadStatus() == LoadStatus.MISSING_SOURCES, "空目录 loadStatus 应为 MISSING_SOURCES");
       require(missing.rules().isEmpty() && missing.xmlRows() == 0 && missing.binaryRows() == 0,
           "空目录应返回 0 规则");
+      expectThrows(IllegalStateException.class,
+          missing::requireLoadedSources,
+          "空目录调用 requireLoadedSources 必须抛出 IllegalStateException");
 
       expectThrows(IllegalStateException.class,
-          () -> SpecialTimeAttackCatalog.loadRequired(tempDir, null, parser),
-          "空目录调用 loadRequired 必须抛出 IllegalStateException");
+          () -> SpecialTimeAttackCatalog.loadStrict(tempDir, null),
+          "空目录调用 loadStrict(root, stageList) 必须抛出 IllegalStateException");
+      expectThrows(IllegalStateException.class,
+          () -> SpecialTimeAttackCatalog.loadStrict(tempDir, null, parser),
+          "空目录调用 loadStrict(root, stageList, parser) 必须抛出 IllegalStateException");
 
       Path preventLeave = Files.createDirectories(tempDir.resolve("PreventLeave"));
       Files.writeString(preventLeave.resolve("SpecialTimeAttackInfo.xml"), minimalXml());
       SpecialTimeAttackCatalog xmlOnly = SpecialTimeAttackCatalog.load(tempDir, null, parser);
-      require(xmlOnly.loaded(), "XML 存在时 loaded() 应为 true");
+      require(xmlOnly.loaded() && xmlOnly.hasLoadedSources(), "XML 存在时 loaded() 与 hasLoadedSources() 应为 true");
       require(xmlOnly.loadStatus() == LoadStatus.XML_ONLY, "仅 XML 存在时 loadStatus 应为 XML_ONLY");
       require(xmlOnly.xmlRows() == 1 && xmlOnly.binaryRows() == 0, "XML 行数统计应为 1");
+      xmlOnly.requireLoadedSources();
 
-      SpecialTimeAttackCatalog requiredLoaded = SpecialTimeAttackCatalog.loadRequired(tempDir, null, parser);
-      require(requiredLoaded.loaded() && requiredLoaded.loadStatus() == LoadStatus.XML_ONLY,
-          "XML 存在时 loadRequired 应正常返回");
+      SpecialTimeAttackCatalog strictLoaded = SpecialTimeAttackCatalog.loadStrict(tempDir, null, parser);
+      require(strictLoaded.loaded() && strictLoaded.hasLoadedSources()
+          && strictLoaded.loadStatus() == LoadStatus.XML_ONLY,
+          "XML 存在时 loadStrict(root, stageList, parser) 应正常返回");
+      SpecialTimeAttackCatalog strictPublic = SpecialTimeAttackCatalog.loadStrict(tempDir, null);
+      require(strictPublic.loaded() && strictPublic.hasLoadedSources()
+          && strictPublic.loadStatus() == LoadStatus.XML_ONLY,
+          "XML 存在时 loadStrict(root, stageList) 应正常返回");
     } finally {
       deleteRecursively(tempDir);
     }
@@ -70,14 +84,15 @@ public final class SpecialTimeAttackCatalogRegression {
         () -> new Condition(Mission.CLEAR_STAGE, List.of(), List.of(""), 0, 1, 1, 1, 70),
         "tabs 含空白元素必须拒绝");
 
+    expectThrows(IllegalArgumentException.class,
+        () -> new Condition(Mission.CLEAR_STAGE, List.of(), List.of(), 0, 2, 1, 10, 60),
+        "CLEAR_STAGE 空 stages 且空 tabs 构造 Condition 必须抛 IllegalArgumentException");
+    expectThrows(IllegalArgumentException.class,
+        () -> new Condition(Mission.START_STAGE, List.of(), List.of(), 0, 2, 1, 10, 60),
+        "START_STAGE 空 stages 且空 tabs 构造 Condition 必须抛 IllegalArgumentException");
+
     StageGraph stageA = dummyStage("StageA");
     StageGraph stageB = dummyStage("StageB");
-
-    Condition emptyWildcard = new Condition(Mission.CLEAR_STAGE, List.of(), List.of(), 0, 2, 1, 10, 60);
-    require(!emptyWildcard.matchesStage(Mission.CLEAR_STAGE, stageA, null, 20, 0),
-        "空 stages 且空 tabs 不得通配任意关卡");
-    require(!emptyWildcard.matchesStage(Mission.CLEAR_STAGE, stageA, "TAB_1", 20, 0),
-        "空 stages 且空 tabs 即使传入 confirmedTab 也不得放行");
 
     Condition stageOnly = new Condition(Mission.CLEAR_STAGE, List.of("StageA"), List.of(), 0, 2, 1, 10, 60);
     require(stageOnly.matchesStage(Mission.CLEAR_STAGE, stageA, null, 20, 0), "显式 stages 应正常匹配目标关卡");
@@ -122,9 +137,16 @@ public final class SpecialTimeAttackCatalogRegression {
     expectThrows(IllegalArgumentException.class,
         () -> new Rule("R1", "Name", "Desc", "Group1", List.of(" "), validCond, emptyAwards, emptyAwards),
         "next 含空白 ID 构造 Rule 必须抛 IllegalArgumentException");
+    expectThrows(IllegalArgumentException.class,
+        () -> new Rule("R1", "Name", "Desc", "Group1", List.of("R2", "R2"), validCond, emptyAwards, emptyAwards),
+        "next 含重复 ID 构造 Rule 必须抛 IllegalArgumentException");
+    expectThrows(IllegalArgumentException.class,
+        () -> new Rule("R1", "Name", "Desc", "Group1", List.of("R2", "R3", "R2"), validCond, emptyAwards, emptyAwards),
+        "next 含非相邻重复 ID 构造 Rule 必须抛 IllegalArgumentException");
 
-    Rule valid = new Rule("R1", "Name", "Desc", "Group1", List.of("R2"), validCond, emptyAwards, emptyAwards);
-    require("R1".equals(valid.id()) && "Group1".equals(valid.group()), "合法 Rule 应正常构造");
+    Rule valid = new Rule("R1", "Name", "Desc", "Group1", List.of("R2", "R3"), validCond, emptyAwards, emptyAwards);
+    require("R1".equals(valid.id()) && "Group1".equals(valid.group()) && valid.next().size() == 2,
+        "合法 Rule 应正常构造");
   }
 
   private static void verifyMatchesActivity() {
@@ -140,9 +162,12 @@ public final class SpecialTimeAttackCatalogRegression {
     require(!fatigue.matchesActivity(Mission.FATIGUE, 20, 20, twoHours), "达到上限时间窗口应拒绝");
     require(!fatigue.matchesActivity(null, 20, 20, 0), "null action 应拒绝");
 
-    Condition zeroFatigueConfig = new Condition(Mission.FATIGUE, List.of(), List.of(), 0, 2, 1, 10, 50);
-    require(!zeroFatigueConfig.matchesActivity(Mission.FATIGUE, 10, 20, 0),
-        "FATIGUE 配置 spentFatigue == 0 时应拒绝");
+    expectThrows(IllegalArgumentException.class,
+        () -> new Condition(Mission.FATIGUE, List.of(), List.of(), 0, 2, 1, 10, 50),
+        "FATIGUE 配置 spentFatigue == 0 构造 Condition 必须抛 IllegalArgumentException");
+    expectThrows(IllegalArgumentException.class,
+        () -> new Condition(Mission.FATIGUE, List.of(), List.of(), -5, 2, 1, 10, 50),
+        "FATIGUE 配置 spentFatigue < 0 构造 Condition 必须抛 IllegalArgumentException");
 
     for (Mission nonStage : List.of(Mission.ENHANCE, Mission.MARKET, Mission.FISHING, Mission.AUTOHUNTING)) {
       Condition noCost = new Condition(nonStage, List.of(), List.of(), 0, 1, 1, 1, 70);
@@ -159,6 +184,66 @@ public final class SpecialTimeAttackCatalogRegression {
     Condition clearStage = new Condition(Mission.CLEAR_STAGE, List.of("StageA"), List.of(), 0, 1, 1, 1, 70);
     require(!startStage.matchesActivity(Mission.START_STAGE, 0, 10, 0), "START_STAGE 必须被 matchesActivity 拒绝");
     require(!clearStage.matchesActivity(Mission.CLEAR_STAGE, 0, 10, 0), "CLEAR_STAGE 必须被 matchesActivity 拒绝");
+  }
+
+  private static void verifyMalformedXmlRejected() throws Exception {
+    Path tempDir = Files.createTempDirectory("sta-catalog-bad-xml-");
+    try {
+      Path preventLeave = Files.createDirectories(tempDir.resolve("PreventLeave"));
+      Path xmlFile = preventLeave.resolve("SpecialTimeAttackInfo.xml");
+
+      Files.writeString(xmlFile, xmlWith("CLEAR_STAGE", "", "", "0", ""));
+      expectThrows(IllegalArgumentException.class,
+          () -> SpecialTimeAttackCatalog.loadStrict(tempDir, null),
+          "XML 中 CLEAR_STAGE 空 StageIds+空 StageTabTypes 必须被拒绝");
+
+      Files.writeString(xmlFile, xmlWith("START_STAGE", "", "", "0", ""));
+      expectThrows(IllegalArgumentException.class,
+          () -> SpecialTimeAttackCatalog.loadStrict(tempDir, null),
+          "XML 中 START_STAGE 空 StageIds+空 StageTabTypes 必须被拒绝");
+
+      Files.writeString(xmlFile, xmlWith("FATIGUE", "", "", "0", ""));
+      expectThrows(IllegalArgumentException.class,
+          () -> SpecialTimeAttackCatalog.loadStrict(tempDir, null),
+          "XML 中 FATIGUE SpentFatigue==0 必须被拒绝");
+
+      Files.writeString(xmlFile, xmlWith("FATIGUE", "", "", "10", "<item value=\"TA_2\"/><item value=\"TA_2\"/>"));
+      expectThrows(IllegalArgumentException.class,
+          () -> SpecialTimeAttackCatalog.loadStrict(tempDir, null),
+          "XML 中重复 NextTimeAttackList ID 必须被拒绝");
+    } finally {
+      deleteRecursively(tempDir);
+    }
+  }
+
+  private static String xmlWith(
+      String missionType, String stages, String tabs, String fatigue, String nextItems) {
+    return """
+        <allm>
+          <SpecialTimeAttackInfo>
+            <item>
+              <Id value="TA_BAD_1"/>
+              <Name value="Bad Mission"/>
+              <Desc value="Malformed"/>
+              <TimeAttackGroup value="GROUP_A"/>
+              <NextTimeAttackList>%s</NextTimeAttackList>
+              <Condition>
+                <MissionType value="%s"/>
+                <StageIds>%s</StageIds>
+                <StageTabTypes>%s</StageTabTypes>
+                <SpentFatigue value="%s"/>
+                <LimitHour value="2"/>
+                <TimeAttackLevel value="1"/>
+                <LevelRange value="(10,60)"/>
+              </Condition>
+              <Reward>
+                <RewardBuffs/>
+                <RewardItems/>
+              </Reward>
+            </item>
+          </SpecialTimeAttackInfo>
+        </allm>
+        """.formatted(nextItems, missionType, stages, tabs, fatigue);
   }
 
   private static StageGraph dummyStage(String id) {
