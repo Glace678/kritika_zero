@@ -31,8 +31,7 @@ import org.jfzr.session.Stage;
 public final class L047SceneSmugglingMatrixTest {
   private static final int OPCODE_SPACE = 1 << 16;
   private static final int[] LOADING_WHITELIST = {
-    65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761,
-    0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C
+    65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C
   };
   private static final int[] SECOND_PWD_BINARY = {
     0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B
@@ -188,7 +187,7 @@ public final class L047SceneSmugglingMatrixTest {
     EconomyPacketRouter.register((domain, scope, req, codes) -> recordGroup(groups, allCodes, domain, codes));
 
     check(groups.size() == 10, "expected 10 RequestGroup domains, got " + groups.size());
-    check(allCodes.size() == 56, "expected 56 RequestGroup opcodes, got " + allCodes.size());
+    check(allCodes.size() == 53, "expected 53 RequestGroup opcodes, got " + allCodes.size());
 
     int verifiedCells = 0;
     for (var entry : groups.entrySet()) {
@@ -199,7 +198,7 @@ public final class L047SceneSmugglingMatrixTest {
         verifiedCells += verifyTargetMatrix(op, target, expectedAllowedPhases(domain, op), sessions);
       }
     }
-    check(verifiedCells == 56 * 5, "expected 280 RequestGroup matrix cells, got " + verifiedCells);
+    check(verifiedCells == 53 * 5, "expected 265 RequestGroup matrix cells, got " + verifiedCells);
   }
 
   private static void recordGroup(
@@ -217,6 +216,15 @@ public final class L047SceneSmugglingMatrixTest {
         || "economy.order".equals(domain)) {
       return Set.of(ScenePhase.TOWN);
     }
+    if ("progression.gameplay".equals(domain)) {
+      if (op == 0x4DF6) {
+        return Set.of(ScenePhase.DUNGEON);
+      }
+      if (op == 0x1089 || op == 0x2D1E || op == 0xD823 || op == 0xDE4F || op == 0x1C9A) {
+        return Set.of(ScenePhase.TOWN);
+      }
+      return Set.of(ScenePhase.TOWN, ScenePhase.DUNGEON);
+    }
     if ("gateway.settings".equals(domain) && op == 0x80EA) {
       return Set.of(ScenePhase.LOBBY, ScenePhase.TOWN, ScenePhase.DUNGEON);
     }
@@ -225,21 +233,37 @@ public final class L047SceneSmugglingMatrixTest {
 
   private static void testKeyCrossSceneSmugglingMatrix(
       UnifiedOpcodeDispatcher<GameHandler> dispatcher, Map<ScenePhase, Session> sessions) {
-    int[] townOnlyOps = {0xEE28, 0xE760, 0xC660, 0xE61E, 0x2878, 0xBE87, 0xE036, 0x3356, 0x3C1B};
+    int[] townOnlyOps = {
+      0xEE28, 0xE760, 0xE61E, 0x2878, 0xBE87, 0xE036, 0x3356, 0x3C1B, 0xFA1F, 0x1089
+    };
     for (int op : townOnlyOps) {
       verifyTargetMatrix(op, dispatcher.resolve(op, true, true), Set.of(ScenePhase.TOWN), sessions);
     }
 
-    int[] dungeonOnlyOps = {0xA99E, 0xA6B8, 0x04B1, 0xBF61, 0x0968, 0x3BBF, 0x1B1D, 0xD753, 0x825B};
+    verifyTargetMatrix(
+        0xC660,
+        dispatcher.resolve(0xC660, true, true),
+        Set.of(ScenePhase.TOWN, ScenePhase.DUNGEON),
+        sessions);
+
+    int[] dungeonOnlyOps = {
+      0xA99E, 0xA6B8, 0x04B1, 0xBF61, 0x0968, 0x3BBF, 0x1B1D, 0xD753, 0x825B, 0x4214, 0x4DF6
+    };
     for (int op : dungeonOnlyOps) {
       verifyTargetMatrix(op, dispatcher.resolve(op, true, true), Set.of(ScenePhase.DUNGEON), sessions);
     }
 
-    int[] lobbyOrPreAuthOps = {52247, 36015, 14686, 27262};
-    Set<ScenePhase> lobbyOrPreAuth = Set.of(ScenePhase.PRE_AUTH, ScenePhase.LOBBY);
-    for (int op : lobbyOrPreAuthOps) {
-      verifyTargetMatrix(op, dispatcher.resolve(op, true, true), lobbyOrPreAuth, sessions);
+    int[] lobbyOnlyOps = {52247, 36015, 14686, 27262, 58300};
+    Set<ScenePhase> lobbyOnly = Set.of(ScenePhase.LOBBY);
+    for (int op : lobbyOnlyOps) {
+      verifyTargetMatrix(op, dispatcher.resolve(op, true, true), lobbyOnly, sessions);
     }
+
+    verifyTargetMatrix(
+        46725,
+        dispatcher.resolve(46725, true, true),
+        Set.of(ScenePhase.PRE_AUTH, ScenePhase.LOBBY),
+        sessions);
 
     Set<ScenePhase> authNoLoading = Set.of(ScenePhase.LOBBY, ScenePhase.TOWN, ScenePhase.DUNGEON);
     for (int op : SECOND_PWD_BINARY) {

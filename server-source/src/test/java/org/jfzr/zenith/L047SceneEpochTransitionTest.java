@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】新增切图阶段或读条白名单时同步补充本回归用例。
 package org.jfzr.zenith;
 
+import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -26,8 +27,10 @@ import org.jfzr.session.Stage;
 
 public final class L047SceneEpochTransitionTest {
   private static final int[] VANILLA_LOADING_ALLOWED = {
-    65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761,
-    0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C
+    65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C
+  };
+  private static final int[] BANNED_LOADING_OPCODES = {
+    4761, 0xD102, 0xF707, 46725, 58300, 0x97DB
   };
 
   private static final int OP_STAGE_CLEAR = 15295;
@@ -36,6 +39,9 @@ public final class L047SceneEpochTransitionTest {
   private static final int OP_ECONOMY_SHOP_2878 = 0x2878;
   private static final int OP_ECONOMY_SHOP_BE87 = 0xBE87;
   private static final int OP_ECONOMY_ENHANCE = 0xE61E;
+  private static final int OP_TOWN_TRAVEL_EE28 = 0xEE28;
+  private static final int OP_DUNGEON_COMBAT_A99E = 0xA99E;
+  private static final int OP_ACCOUNT_OPTION_QUERY = 0x80EA;
 
   private static int checks;
 
@@ -54,13 +60,21 @@ public final class L047SceneEpochTransitionTest {
     SceneTransitionGate gate = new SceneTransitionGate();
     Session session = new Session("s-lifecycle", null, Stage.GAME);
 
-    // Stage 1: LOGIN
+    // Stage 1: LOGIN (blank account must be denied with UNAUTHENTICATED)
     SceneEpochToken loginToken = gate.snapshotToken(session);
     check(loginToken.isValid(), "login token valid");
     check(loginToken.phase() == ScenePhase.LOGIN, "initial phase is LOGIN");
+    TransitionDecision unauthSwitch =
+        gate.validateInFlight(session, loginToken.epoch(), ScenePolicy.forOpcode(46725, false));
     check(
-        gate.validateInFlight(session, loginToken.epoch(), ScenePolicy.forOpcode(46725, false)).allowed(),
-        "login switch-channel allowed");
+        !unauthSwitch.allowed() && unauthSwitch.reason() == DenyReason.UNAUTHENTICATED,
+        "blank-account switch-channel rejected as UNAUTHENTICATED");
+    TransitionDecision unauthOption =
+        gate.validateInFlight(
+            session, loginToken.epoch(), ScenePolicy.forOpcode(OP_ACCOUNT_OPTION_QUERY, false));
+    check(
+        !unauthOption.allowed() && unauthOption.reason() == DenyReason.UNAUTHENTICATED,
+        "blank-account 0x80EA rejected as UNAUTHENTICATED");
 
     // Stage 2: LOGIN -> CHARACTER_SELECT
     SceneEpochToken beginCharSelect = gate.beginTransition(session, ScenePhase.CHARACTER_SELECT);
@@ -173,13 +187,23 @@ public final class L047SceneEpochTransitionTest {
     check(loadingToken.transitioning(), "token marks transitioning");
     check(loadingToken.phase() == ScenePhase.LOADING, "phase is LOADING during transition");
 
-    // 1) All 14 vanilla loading-allowed opcodes must pass with current loading epoch.
-    check(VANILLA_LOADING_ALLOWED.length == 14, "vanilla loading allowlist has exactly 14 opcodes");
+    // 1) All 8 authoritative loading-allowed opcodes must pass with current loading epoch.
+    check(VANILLA_LOADING_ALLOWED.length == 8, "vanilla loading allowlist has exactly 8 opcodes");
     for (int op : VANILLA_LOADING_ALLOWED) {
       check(SceneTransitionGate.isLoadingAllowedOpcode(op), "vanilla loading opcode recognized: " + op);
       TransitionDecision allowed =
           gate.validateInFlight(session, loadingToken.epoch(), ScenePolicy.forOpcode(op, true));
       check(allowed.allowed(), "vanilla loading opcode must pass during LOADING: " + op);
+    }
+
+    // 1b) All 6 previously-drifted gateway opcodes must be rejected during LOADING.
+    for (int op : BANNED_LOADING_OPCODES) {
+      check(!SceneTransitionGate.isLoadingAllowedOpcode(op), "banned opcode not in loading allowlist: " + op);
+      TransitionDecision denied =
+          gate.validateInFlight(session, loadingToken.epoch(), ScenePolicy.forOpcode(op, false));
+      check(
+          !denied.allowed() && denied.reason() == DenyReason.TRANSITION_IN_PROGRESS,
+          "banned opcode must fail TRANSITION_IN_PROGRESS during LOADING: " + op);
     }
 
     // 2) Smuggled dungeon clear, reward, pickup, and town trade/enhance must be 100% rejected.
@@ -424,12 +448,172 @@ public final class L047SceneEpochTransitionTest {
     check(leakGate.trackedSessionCount() == withExplicit - 1, "clearSession immediately evicts entry");
   }
 
+  private static void testNonLoadingPhaseTransitionSync() {
+    SceneTransitionGate gate = new SceneTransitionGate();
+    Session session = new Session("s-nonloading-sync", null, Stage.GAME);
+    session.account("tester06");
+    session.characterId(6001);
+    session.villageEntry(false);
+    session.currentStage("Stage_06_01");
+    session.dungeonRunId("run-6001");
+    session.playerSerial(6601);
+
+    SceneEpochToken dungeonToken = gate.snapshotToken(session);
+    check(dungeonToken.phase() == ScenePhase.DUNGEON, "initial non-loading phase is DUNGEON");
+
+    // Passive DUNGEON -> VILLAGE switch without beginTransition/LOADING.
+    session.villageEntry(true);
+    session.dungeonRunId(null);
+    session.currentStage("Village_01");
+    SceneEpochToken villageToken = gate.snapshotToken(session);
+    check(villageToken.epoch() > dungeonToken.epoch(), "epoch incremented on passive scene switch");
+    check(villageToken.phase() == ScenePhase.VILLAGE, "phase immediately synced to VILLAGE");
+
+    TransitionDecision dungeonDenied =
+        gate.validateInFlight(
+            session,
+            villageToken.epoch(),
+            ScenePolicy.forOpcode(OP_DUNGEON_COMBAT_A99E, true, ScenePhase.DUNGEON));
+    check(
+        !dungeonDenied.allowed() && dungeonDenied.reason() == DenyReason.PHASE_MISMATCH,
+        "dungeon packet 0xA99E rejected after passive switch to VILLAGE");
+
+    TransitionDecision townAllowed =
+        gate.validateInFlight(
+            session,
+            villageToken.epoch(),
+            ScenePolicy.forOpcode(OP_TOWN_TRAVEL_EE28, true, ScenePhase.VILLAGE));
+    check(townAllowed.allowed(), "town packet 0xEE28 allowed after passive switch to VILLAGE");
+  }
+
+  private static void testDualFlagDungeonPrecedence() {
+    SceneTransitionGate gate = new SceneTransitionGate();
+    Session session = new Session("s-dual-flag", null, Stage.GAME);
+    session.account("tester07");
+    session.characterId(7001);
+    session.villageEntry(true);
+    session.dungeonRunId("run-stale");
+
+    SceneEpochToken token = gate.snapshotToken(session);
+    check(token.phase() == ScenePhase.DUNGEON, "gate inferPhase prioritizes dungeonRunId over villageEntry");
+    check(
+        SceneOwnership.resolvePhase(session) == SceneOwnership.ScenePhase.DUNGEON,
+        "SceneOwnership.resolvePhase prioritizes dungeonRunId over villageEntry");
+  }
+
+  private static void testLoadingAllowlistMatchesOpcodeCatalog() throws Exception {
+    Class<?> catalog = Class.forName("org.jfzr.handler.OpcodeCatalog");
+    Method isAllowed = catalog.getDeclaredMethod("isAllowedDuringLoading", int.class);
+    isAllowed.setAccessible(true);
+    int allowedCount = 0;
+    for (int op = 0; op < (1 << 16); op++) {
+      boolean catalogAllowed = (Boolean) isAllowed.invoke(null, op);
+      boolean gateAllowed = SceneTransitionGate.isLoadingAllowedOpcode(op);
+      check(
+          gateAllowed == catalogAllowed,
+          String.format(
+              "loading allowlist mismatch for op=0x%04X gate=%b catalog=%b",
+              op, gateAllowed, catalogAllowed));
+      if (gateAllowed) {
+        allowedCount++;
+      }
+    }
+    check(allowedCount == 8, "expected exactly 8 loading-allowed opcodes, got " + allowedCount);
+  }
+
+  private static void testConcurrentEvictAndValidateInFlight() throws Exception {
+    SceneTransitionGate gate = new SceneTransitionGate();
+    Session session = new Session("s-evict-race", null, Stage.GAME);
+    session.account("tester08");
+    session.characterId(8001);
+    session.villageEntry(true);
+    session.currentStage("Village_01");
+    session.playerSerial(8808);
+
+    SceneEpochToken first = gate.snapshotToken(session);
+    gate.evict(session);
+    AtomicLong evictedEpoch = new AtomicLong(first.epoch());
+    AtomicLong liveEpoch = new AtomicLong(gate.snapshotToken(session).epoch());
+    AtomicInteger orphanedAccepts = new AtomicInteger(0);
+    CountDownLatch startLatch = new CountDownLatch(1);
+    ExecutorService pool = Executors.newFixedThreadPool(6);
+    try {
+      List<Future<?>> futures = new ArrayList<>();
+      futures.add(
+          pool.submit(
+              () -> {
+                try {
+                  startLatch.await();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  return;
+                }
+                for (int i = 0; i < 2000; i++) {
+                  SceneEpochToken current = gate.snapshotToken(session);
+                  liveEpoch.set(current.epoch());
+                  gate.evict(session);
+                  evictedEpoch.set(current.epoch());
+                  SceneEpochToken fresh = gate.snapshotToken(session);
+                  liveEpoch.set(fresh.epoch());
+                }
+              }));
+
+      for (int t = 0; t < 4; t++) {
+        futures.add(
+            pool.submit(
+                () -> {
+                  try {
+                    startLatch.await();
+                  } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                  }
+                  ScenePolicy policy = ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true);
+                  for (int i = 0; i < 3000; i++) {
+                    long stale = evictedEpoch.get();
+                    TransitionDecision decision = gate.validateInFlight(session, stale, policy);
+                    if (decision.allowed()) {
+                      orphanedAccepts.incrementAndGet();
+                    }
+                  }
+                }));
+      }
+
+      futures.add(
+          pool.submit(
+              () -> {
+                try {
+                  startLatch.await();
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  return;
+                }
+                ScenePolicy policy = ScenePolicy.forOpcode(OP_ECONOMY_SHOP_2878, true);
+                for (int i = 0; i < 3000; i++) {
+                  gate.validateInFlight(session, liveEpoch.get(), policy);
+                }
+              }));
+
+      startLatch.countDown();
+      for (Future<?> f : futures) {
+        f.get();
+      }
+      check(orphanedAccepts.get() == 0, "concurrent evict + validateInFlight had 0 orphaned accepts");
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testSixStageMonotonicLifecycle();
     testLoadingWindowSmugglingAndVanillaAllowlist();
     testPassiveFingerprintDriftAndCharacterSwitch();
     testFailClosedAndSceneOwnershipIntegration();
     testConcurrentTransitionsAndLeakSafety();
+    testNonLoadingPhaseTransitionSync();
+    testDualFlagDungeonPrecedence();
+    testLoadingAllowlistMatchesOpcodeCatalog();
+    testConcurrentEvictAndValidateInFlight();
     System.out.println("L047SceneEpochTransitionTest PASSED checks=" + checks);
   }
 }

@@ -19,12 +19,6 @@ public final class SceneTransitionGate {
   private static final int OP_STAGE_ENTER_MID = 53775;
   private static final int OP_RETURN_VILLAGE = 37951;
   private static final int OP_REQUEST_SERVER_TIME = 43611;
-  private static final int OP_REQUEST_SWITCH_CHANNEL = 4761;
-  private static final int OP_GATEWAY_SELECTION_D102 = 0xD102;
-  private static final int OP_GATEWAY_SELECTION_F707 = 0xF707;
-  private static final int OP_SWITCH_CHANNEL = 46725;
-  private static final int OP_LIST_PLAYERS = 58300;
-  private static final int OP_GATEWAY_COMMAND = 0x97DB;
   private static final int OP_LOGOFF = 0x7B9C;
 
   public enum ScenePhase {
@@ -41,6 +35,7 @@ public final class SceneTransitionGate {
     NONE,
     NULL_SESSION,
     SESSION_REVOKED,
+    UNAUTHENTICATED,
     STALE_SCENE_EPOCH,
     TRANSITION_IN_PROGRESS,
     CHARACTER_REQUIRED,
@@ -146,6 +141,7 @@ public final class SceneTransitionGate {
     ScenePhase phase;
     ScenePhase targetPhase;
     boolean transitioning;
+    boolean evicted;
     SceneFingerprint lastFingerprint;
 
     SessionState(long initialEpoch, ScenePhase initialPhase, SceneFingerprint initialFingerprint) {
@@ -169,44 +165,54 @@ public final class SceneTransitionGate {
           OP_STAGE_ENTER_MID,
           OP_RETURN_VILLAGE,
           OP_REQUEST_SERVER_TIME,
-          OP_REQUEST_SWITCH_CHANNEL,
-          OP_GATEWAY_SELECTION_D102,
-          OP_GATEWAY_SELECTION_F707,
-          OP_SWITCH_CHANNEL,
-          OP_LIST_PLAYERS,
-          OP_GATEWAY_COMMAND,
           OP_LOGOFF -> true;
       default -> false;
     };
   }
 
   public SceneEpochToken snapshotToken(Session session) {
-    if (session == null || session.isRevoked()) {
-      evict(session);
+    if (session == null) {
       return SceneEpochToken.INVALID;
     }
-    SessionState state = stateFor(session);
-    synchronized (state) {
-      syncFingerprintLocked(state, session);
-      boolean inTransition = state.transitioning || state.lastFingerprint.gateOpen();
-      return new SceneEpochToken(state.epoch, state.phase, inTransition, state.lastFingerprint);
+    while (true) {
+      if (session.isRevoked()) {
+        evict(session);
+        return SceneEpochToken.INVALID;
+      }
+      SessionState state = stateFor(session);
+      synchronized (state) {
+        if (state.evicted) {
+          continue;
+        }
+        syncFingerprintLocked(state, session);
+        boolean inTransition = state.transitioning || state.lastFingerprint.gateOpen();
+        return new SceneEpochToken(state.epoch, state.phase, inTransition, state.lastFingerprint);
+      }
     }
   }
 
   public SceneEpochToken beginTransition(Session session, ScenePhase target) {
-    if (session == null || session.isRevoked()) {
-      evict(session);
+    if (session == null) {
       return SceneEpochToken.INVALID;
     }
-    SessionState state = stateFor(session);
-    synchronized (state) {
-      SceneFingerprint current = SceneFingerprint.capture(session);
-      state.epoch = nextEpoch();
-      state.transitioning = true;
-      state.targetPhase = target != null ? target : ScenePhase.LOADING;
-      state.phase = ScenePhase.LOADING;
-      state.lastFingerprint = current;
-      return new SceneEpochToken(state.epoch, state.phase, true, current);
+    while (true) {
+      if (session.isRevoked()) {
+        evict(session);
+        return SceneEpochToken.INVALID;
+      }
+      SessionState state = stateFor(session);
+      synchronized (state) {
+        if (state.evicted) {
+          continue;
+        }
+        SceneFingerprint current = SceneFingerprint.capture(session);
+        state.epoch = nextEpoch();
+        state.transitioning = true;
+        state.targetPhase = target != null ? target : ScenePhase.LOADING;
+        state.phase = ScenePhase.LOADING;
+        state.lastFingerprint = current;
+        return new SceneEpochToken(state.epoch, state.phase, true, current);
+      }
     }
   }
 
@@ -215,20 +221,28 @@ public final class SceneTransitionGate {
   }
 
   public SceneEpochToken commitTransition(Session session, ScenePhase committedPhase) {
-    if (session == null || session.isRevoked()) {
-      evict(session);
+    if (session == null) {
       return SceneEpochToken.INVALID;
     }
-    SessionState state = stateFor(session);
-    synchronized (state) {
-      SceneFingerprint current = SceneFingerprint.capture(session);
-      state.epoch = nextEpoch();
-      state.transitioning = false;
-      state.phase = resolveCommittedPhase(committedPhase, state.targetPhase, current);
-      state.targetPhase = null;
-      state.lastFingerprint = current;
-      boolean gateStillOpen = current.gateOpen();
-      return new SceneEpochToken(state.epoch, state.phase, gateStillOpen, current);
+    while (true) {
+      if (session.isRevoked()) {
+        evict(session);
+        return SceneEpochToken.INVALID;
+      }
+      SessionState state = stateFor(session);
+      synchronized (state) {
+        if (state.evicted) {
+          continue;
+        }
+        SceneFingerprint current = SceneFingerprint.capture(session);
+        state.epoch = nextEpoch();
+        state.transitioning = false;
+        state.phase = resolveCommittedPhase(committedPhase, state.targetPhase, current);
+        state.targetPhase = null;
+        state.lastFingerprint = current;
+        boolean gateStillOpen = current.gateOpen();
+        return new SceneEpochToken(state.epoch, state.phase, gateStillOpen, current);
+      }
     }
   }
 
@@ -246,6 +260,14 @@ public final class SceneTransitionGate {
     ScenePolicy effective = policy != null ? policy : ScenePolicy.STRICT_DEFAULT;
     SessionState state = stateFor(session);
     synchronized (state) {
+      if (state.evicted) {
+        return TransitionDecision.deny(
+            DenyReason.STALE_SCENE_EPOCH,
+            state.epoch,
+            packetEpoch,
+            state.phase,
+            state.transitioning || state.lastFingerprint.gateOpen());
+      }
       return evaluateLocked(state, session, packetEpoch, effective);
     }
   }
@@ -263,7 +285,12 @@ public final class SceneTransitionGate {
       return;
     }
     synchronized (states) {
-      states.remove(session);
+      SessionState removed = states.remove(session);
+      if (removed != null) {
+        synchronized (removed) {
+          removed.evicted = true;
+        }
+      }
     }
   }
 
@@ -288,6 +315,11 @@ public final class SceneTransitionGate {
     if (inTransition && !policy.allowDuringLoading()) {
       return TransitionDecision.deny(
           DenyReason.TRANSITION_IN_PROGRESS, state.epoch, packetEpoch, state.phase, true);
+    }
+    String account = session.account();
+    if (account == null || account.isBlank()) {
+      return TransitionDecision.deny(
+          DenyReason.UNAUTHENTICATED, state.epoch, packetEpoch, state.phase, inTransition);
     }
     if (policy.requiresCharacter() && session.characterId() <= 0) {
       return TransitionDecision.deny(
@@ -318,7 +350,9 @@ public final class SceneTransitionGate {
     if (!current.equals(state.lastFingerprint)) {
       state.epoch = nextEpoch();
       state.lastFingerprint = current;
-      if (!state.transitioning && !current.gateOpen() && state.phase == ScenePhase.LOADING) {
+      if (state.transitioning || current.gateOpen()) {
+        state.phase = ScenePhase.LOADING;
+      } else {
         state.phase = inferPhase(current);
       }
     }
@@ -340,19 +374,22 @@ public final class SceneTransitionGate {
   }
 
   private static ScenePhase inferPhase(SceneFingerprint fp) {
+    if (fp.account().isBlank()) {
+      return ScenePhase.LOGIN;
+    }
     if (fp.gateOpen()) {
       return ScenePhase.LOADING;
-    }
-    if (fp.account().isEmpty()) {
-      return ScenePhase.LOGIN;
     }
     if (fp.characterId() <= 0) {
       return ScenePhase.CHARACTER_SELECT;
     }
+    if (!fp.dungeonRunId().isBlank()) {
+      return ScenePhase.DUNGEON;
+    }
     if (fp.villageEntry()) {
       return ScenePhase.VILLAGE;
     }
-    if (!fp.dungeonRunId().isEmpty() || !fp.currentStage().isEmpty()) {
+    if (!fp.currentStage().isBlank()) {
       return ScenePhase.DUNGEON;
     }
     return ScenePhase.CHARACTER_SELECT;
