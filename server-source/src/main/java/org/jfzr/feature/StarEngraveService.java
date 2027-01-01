@@ -20,6 +20,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.DoubleSupplier;
+import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -196,6 +197,7 @@ public final class StarEngraveService {
 
   private static MakePieceOutcome applyMakePieceInTx(
       Connection conn, int characterId, MakePieceRequest request, long nowMillis) throws SQLException {
+    assertNoActiveTradeEscrowInTx(conn, characterId);
     if (!hasStockTables(conn)) {
       return new MakePieceOutcome(1, false, false, List.of());
     }
@@ -237,6 +239,7 @@ public final class StarEngraveService {
 
   private static LevelUpOutcome applyLevelUpInTx(
       Connection conn, int characterId, LevelUpRequest request, long nowMillis) throws SQLException {
+    assertNoActiveTradeEscrowInTx(conn, characterId);
     if (!hasStockTables(conn)) {
       return new LevelUpOutcome(1, false, List.of());
     }
@@ -304,6 +307,15 @@ public final class StarEngraveService {
     }
     long itemRowId = new PacketReader(payload).u64();
     return itemRowId > 0L ? new LevelUpRequest(itemRowId) : null;
+  }
+
+  private static void assertNoActiveTradeEscrowInTx(Connection conn, int characterId)
+      throws SQLException {
+    try {
+      EnhanceService.assertNoActiveTradeEscrow(conn, characterId);
+    } catch (IllegalArgumentException blocked) {
+      throw new BusinessRejectionException(blocked.getMessage());
+    }
   }
 
   private static boolean hasStockTables(Connection conn) throws SQLException {

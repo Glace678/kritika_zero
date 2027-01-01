@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -235,6 +236,7 @@ public final class JewelSocketService {
   private static MutationOutcome applyMakeSocketInTx(
       Connection conn, int characterId, SocketOpRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
+    assertNoActiveTradeEscrowInTx(conn, characterId);
     requireStockCharacter(conn, characterId);
     InventoryItemRow equip = loadSingleStackEquipment(conn, characterId, req.equipTab(), req.equipSlot());
     JewelRuleCatalog.SocketRule rule = rules.findSocketRule(equip.itemId(), req.socketIndex());
@@ -256,6 +258,7 @@ public final class JewelSocketService {
   private static MutationOutcome applyUpgradeSocketInTx(
       Connection conn, int characterId, SocketOpRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
+    assertNoActiveTradeEscrowInTx(conn, characterId);
     requireStockCharacter(conn, characterId);
     InventoryItemRow equip = loadSingleStackEquipment(conn, characterId, req.equipTab(), req.equipSlot());
     ItemSocketState current = readOrDefaultState(conn, characterId, equip.id());
@@ -283,6 +286,7 @@ public final class JewelSocketService {
   private static MutationOutcome applyInsertJewelInTx(
       Connection conn, int characterId, InsertJewelRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
+    assertNoActiveTradeEscrowInTx(conn, characterId);
     requireStockCharacter(conn, characterId);
     InventoryItemRow equip = loadSingleStackEquipment(conn, characterId, req.equipTab(), req.equipSlot());
     InventoryItemRow jewel = JewelSocketSchema.loadOwnedItem(
@@ -312,6 +316,7 @@ public final class JewelSocketService {
   private static CombineOutcome applyCombineInTx(
       Connection conn, int characterId, CombineJewelRequest req, JewelRuleCatalog.Rules rules)
       throws SQLException {
+    assertNoActiveTradeEscrowInTx(conn, characterId);
     requireStockCharacter(conn, characterId);
     InventoryItemRow input = JewelSocketSchema.loadOwnedItem(
         conn, characterId, req.jewelTab(), req.jewelSlot(), true, true);
@@ -419,6 +424,15 @@ public final class JewelSocketService {
       return false;
     }
     return spec.compatibleEquipIds().isEmpty() || spec.compatibleEquipIds().contains(equipItemId);
+  }
+
+  private static void assertNoActiveTradeEscrowInTx(Connection conn, int characterId)
+      throws SQLException {
+    try {
+      EnhanceService.assertNoActiveTradeEscrow(conn, characterId);
+    } catch (IllegalArgumentException blocked) {
+      throw new BusinessRejectionException(blocked.getMessage());
+    }
   }
 
   private static void requireStockCharacter(Connection conn, int characterId) throws SQLException {

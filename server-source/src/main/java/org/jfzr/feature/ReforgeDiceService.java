@@ -18,6 +18,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
@@ -189,6 +190,7 @@ public final class ReforgeDiceService {
     return stateDao.runAtomic(
         true,
         connection -> {
+          assertNoActiveTradeEscrowInTx(connection, characterId);
           verifyStockTablesAndOwner(connection, characterId);
           TargetDice target = resolveTargetDice(connection, characterId, request);
           DiceRule rule = catalog.matchDice(target.itemId());
@@ -210,6 +212,15 @@ public final class ReforgeDiceService {
               connection, characterId, target.instanceId(), rolled, existing.maxReforgeCount() + 1, nowMillis);
           return new ReforgeOutcome(rolled, rule.goldCost() > 0L, syncedSlots);
         });
+  }
+
+  private static void assertNoActiveTradeEscrowInTx(Connection connection, int characterId)
+      throws SQLException {
+    try {
+      EnhanceService.assertNoActiveTradeEscrow(connection, characterId);
+    } catch (IllegalArgumentException blocked) {
+      throw new BusinessRejectionException(blocked.getMessage());
+    }
   }
 
   private static void verifyStockTablesAndOwner(Connection connection, int characterId)
