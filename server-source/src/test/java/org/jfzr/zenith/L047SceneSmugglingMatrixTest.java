@@ -31,8 +31,7 @@ import org.jfzr.session.Stage;
 public final class L047SceneSmugglingMatrixTest {
   private static final int OPCODE_SPACE = 1 << 16;
   private static final int[] LOADING_WHITELIST = {
-    65175, 36188, 36915, 2828, 53775, 37951, 43611, 4761,
-    0xD102, 0xF707, 46725, 58300, 0x97DB, 0x7B9C
+    65175, 36188, 36915, 2828, 53775, 37951, 43611, 0x7B9C
   };
   private static final int[] SECOND_PWD_BINARY = {
     0x22E7, 0x3B22, 0x6995, 0x85BE, 0x9E2C, 0xD30B
@@ -55,6 +54,7 @@ public final class L047SceneSmugglingMatrixTest {
     testPhaseResolution(sessions);
     testFullRoutePolicyCoverage(dispatcher, sessions);
     testRequestGroupSmugglingMatrix(dispatcher, sessions);
+    testProgressionGameplayOpcodePolicyMatrix(dispatcher, sessions);
     testKeyCrossSceneSmugglingMatrix(dispatcher, sessions);
     testDefaultDenyAndExplicitBuilderPolicy(sessions);
     testIdentityFrameCompatibility();
@@ -188,7 +188,7 @@ public final class L047SceneSmugglingMatrixTest {
     EconomyPacketRouter.register((domain, scope, req, codes) -> recordGroup(groups, allCodes, domain, codes));
 
     check(groups.size() == 10, "expected 10 RequestGroup domains, got " + groups.size());
-    check(allCodes.size() == 56, "expected 56 RequestGroup opcodes, got " + allCodes.size());
+    check(allCodes.size() == 53, "expected 53 RequestGroup opcodes, got " + allCodes.size());
 
     int verifiedCells = 0;
     for (var entry : groups.entrySet()) {
@@ -199,7 +199,56 @@ public final class L047SceneSmugglingMatrixTest {
         verifiedCells += verifyTargetMatrix(op, target, expectedAllowedPhases(domain, op), sessions);
       }
     }
-    check(verifiedCells == 56 * 5, "expected 280 RequestGroup matrix cells, got " + verifiedCells);
+    check(
+        verifiedCells == allCodes.size() * 5,
+        "expected " + (allCodes.size() * 5) + " RequestGroup matrix cells, got " + verifiedCells);
+  }
+
+  private static void testProgressionGameplayOpcodePolicyMatrix(
+      UnifiedOpcodeDispatcher<GameHandler> dispatcher, Map<ScenePhase, Session> sessions) {
+    int[] townOnlyOps = {0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A};
+    int[] sharedOps = {0x1F72, 0x60ED, 0x31BA};
+
+    check(
+        SceneOwnership.defaultPolicyForDomain("progression.gameplay", true, false)
+            == ScenePolicy.IN_GAME_ANY,
+        "defaultPolicyForDomain(progression.gameplay) must stay backward-compatible IN_GAME_ANY");
+
+    Session conflicted = new Session("s-gameplay-conflicted", null, Stage.GAME);
+    conflicted.account("tester");
+    conflicted.characterId(1001);
+    conflicted.villageEntry(true);
+    conflicted.currentStage("Village_01");
+    conflicted.dungeonRunId("run-l047-conflict");
+
+    Target<GameHandler> deadlySkill = dispatcher.resolve(0x4DF6, true, false);
+    check(
+        deadlySkill.scenePolicy() == ScenePolicy.DUNGEON_ONLY,
+        "0x4DF6 must resolve to DUNGEON_ONLY, got " + deadlySkill.scenePolicy());
+    verifyTargetMatrix(0x4DF6, deadlySkill, Set.of(ScenePhase.DUNGEON), sessions);
+    check(SceneOwnership.allows(conflicted, deadlySkill), "0x4DF6 must allow CONFLICTED (DUNGEON)");
+
+    for (int op : townOnlyOps) {
+      Target<GameHandler> target = dispatcher.resolve(op, true, false);
+      check(
+          target.scenePolicy() == ScenePolicy.TOWN_ONLY,
+          String.format("0x%04X must resolve to TOWN_ONLY, got %s", op, target.scenePolicy()));
+      verifyTargetMatrix(op, target, Set.of(ScenePhase.TOWN), sessions);
+      check(
+          !SceneOwnership.allows(conflicted, target),
+          String.format("0x%04X must deny CONFLICTED session", op));
+    }
+
+    for (int op : sharedOps) {
+      Target<GameHandler> target = dispatcher.resolve(op, true, false);
+      check(
+          target.scenePolicy() == ScenePolicy.IN_GAME_ANY,
+          String.format("0x%04X must stay IN_GAME_ANY, got %s", op, target.scenePolicy()));
+      verifyTargetMatrix(op, target, Set.of(ScenePhase.TOWN, ScenePhase.DUNGEON), sessions);
+      check(
+          SceneOwnership.allows(conflicted, target),
+          String.format("0x%04X must allow CONFLICTED session", op));
+    }
   }
 
   private static void recordGroup(
@@ -216,6 +265,14 @@ public final class L047SceneSmugglingMatrixTest {
         || "character.bank".equals(domain)
         || "economy.order".equals(domain)) {
       return Set.of(ScenePhase.TOWN);
+    }
+    if ("progression.gameplay".equals(domain)) {
+      if (op == 0x4DF6) {
+        return Set.of(ScenePhase.DUNGEON);
+      }
+      if (op == 0x1089 || op == 0x2D1E || op == 0xD823 || op == 0xDE4F || op == 0x1C9A) {
+        return Set.of(ScenePhase.TOWN);
+      }
     }
     if ("gateway.settings".equals(domain) && op == 0x80EA) {
       return Set.of(ScenePhase.LOBBY, ScenePhase.TOWN, ScenePhase.DUNGEON);

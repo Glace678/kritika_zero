@@ -47,7 +47,7 @@ public final class RequestGroup {
       return switch (this) {
         case ANY -> true;
         case TOWN_ONLY -> isTownScene(session);
-        case DUNGEON_ONLY -> !isTownScene(session);
+        case DUNGEON_ONLY -> isDungeonScene(session);
         case DENY_ALL -> false;
       };
     }
@@ -56,6 +56,21 @@ public final class RequestGroup {
       String runId = session.dungeonRunId();
       return session.villageEntry() && (runId == null || runId.isBlank());
     }
+
+    private static boolean isDungeonScene(Session session) {
+      if (session.isRevoked() || session.characterId() <= 0) {
+        return false;
+      }
+      String runId = session.dungeonRunId();
+      if (runId != null && !runId.isBlank()) {
+        return true;
+      }
+      if (session.villageEntry()) {
+        return false;
+      }
+      String stage = session.currentStage();
+      return stage != null && !stage.isBlank();
+    }
   }
 
   public static ScenePolicy policyFor(String domain) {
@@ -63,6 +78,21 @@ public final class RequestGroup {
       return ScenePolicy.DENY_ALL;
     }
     return DOMAIN_POLICIES.getOrDefault(domain.trim(), ScenePolicy.DENY_ALL);
+  }
+
+  public static ScenePolicy policyFor(String domain, int opcode) {
+    if (domain == null || domain.isBlank()) {
+      return ScenePolicy.DENY_ALL;
+    }
+    String normalized = domain.trim();
+    if ("progression.gameplay".equals(normalized)) {
+      return switch (opcode) {
+        case 0x4DF6 -> ScenePolicy.DUNGEON_ONLY;
+        case 0x1089, 0x2D1E, 0xD823, 0xDE4F, 0x1C9A -> ScenePolicy.TOWN_ONLY;
+        default -> policyFor(normalized);
+      };
+    }
+    return policyFor(normalized);
   }
 
   @FunctionalInterface
@@ -101,8 +131,8 @@ public final class RequestGroup {
       }
       validateCodes(codes);
       String normalizedDomain = domain.trim();
-      Binding binding = new Binding(normalizedDomain, action, policyFor(normalizedDomain));
       for (int code : codes) {
+        Binding binding = new Binding(normalizedDomain, action, policyFor(normalizedDomain, code));
         solo[code] = binding;
         if (scope == UnifiedOpcodeDispatcher.Scope.ALL) {
           standard[code] = binding;
