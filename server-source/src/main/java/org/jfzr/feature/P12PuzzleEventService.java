@@ -520,9 +520,18 @@ public final class P12PuzzleEventService {
 
   private static InventorySlotSync stackExistingRewardInTx(
       Connection connection, int characterId, String itemId, int quantity) throws SQLException {
+    if (quantity <= 0) {
+      throw new BusinessRejectionException("Invalid puzzle reward quantity");
+    }
+    int maxStack = resolveMaxStackCountInTx(connection, itemId);
+    if (quantity > maxStack) {
+      return null;
+    }
+    int maxBefore = maxStack - quantity;
     String findSql =
         "SELECT id, tab, slot_index FROM character_inventory "
             + "WHERE character_id = ? AND item_id = ? AND equipped = 0 AND slot_index >= 0 "
+            + "AND stack_count >= 0 AND stack_count <= ? "
             + "ORDER BY tab, slot_index, id LIMIT 1";
     long rowId = -1L;
     int tab = 0;
@@ -530,6 +539,7 @@ public final class P12PuzzleEventService {
     try (PreparedStatement query = connection.prepareStatement(findSql)) {
       query.setInt(1, characterId);
       query.setString(2, itemId);
+      query.setInt(3, maxBefore);
       try (ResultSet rows = query.executeQuery()) {
         if (rows.next()) {
           rowId = rows.getLong(1);
@@ -543,17 +553,47 @@ public final class P12PuzzleEventService {
     }
     String updateSql =
         "UPDATE character_inventory SET stack_count = stack_count + ? "
-            + "WHERE id = ? AND character_id = ?";
+            + "WHERE id = ? AND character_id = ? AND stack_count >= 0 AND stack_count <= ?";
     try (PreparedStatement update = connection.prepareStatement(updateSql)) {
       update.setInt(1, quantity);
       update.setLong(2, rowId);
       update.setInt(3, characterId);
+      update.setInt(4, maxBefore);
       return update.executeUpdate() == 1 ? new InventorySlotSync(tab, slotIndex, quantity) : null;
+    }
+  }
+
+  private static int resolveMaxStackCountInTx(Connection connection, String itemId)
+      throws SQLException {
+    if (itemId == null
+        || itemId.isBlank()
+        || !TradeModels.tableExists(connection, "ItemInfo")
+        || !TradeModels.columnExists(connection, "ItemInfo", "MaxStackCount")
+        || !TradeModels.columnExists(connection, "ItemInfo", "Id")) {
+      return Integer.MAX_VALUE;
+    }
+    String sql = "SELECT MaxStackCount FROM ItemInfo WHERE Id = ? LIMIT 1";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setString(1, itemId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return Integer.MAX_VALUE;
+        }
+        long raw = rows.getLong(1);
+        if (raw <= 0L) {
+          return 1;
+        }
+        return (int) Math.min(raw, (long) Integer.MAX_VALUE);
+      }
     }
   }
 
   private static InventorySlotSync insertNewRewardStackInTx(
       Connection connection, int characterId, String itemId, int quantity) throws SQLException {
+    int maxStack = resolveMaxStackCountInTx(connection, itemId);
+    if (quantity <= 0 || quantity > maxStack) {
+      throw new BusinessRejectionException("Puzzle reward quantity exceeds max stack count");
+    }
     Set<Integer> used = loadUsedSlotsInTx(connection, characterId, 0);
     int freeSlot = -1;
     for (int slot = 0; slot < InventoryDao.SLOT_COUNT; slot++) {

@@ -643,18 +643,26 @@ public final class GuildExpeditionService {
   private static void upsertContribution(
       Connection conn, long runId, int characterId, String playerName, long effective, long now)
       throws SQLException {
+    long safeDamage = Math.max(0L, effective);
+    long clearPts = Math.max(1L, safeDamage / 100L);
+    long maxDamageBefore = Long.MAX_VALUE - safeDamage;
+    long maxClearBefore = Long.MAX_VALUE - clearPts;
     String upsert = "INSERT INTO guild_expedition_contrib(run_id,character_id,player_name,"
         + "damage_dealt,clear_points,diamonds_awarded,updated_at) VALUES(?,?,?,?,?,0,?) "
         + "ON CONFLICT(run_id,character_id) DO UPDATE SET "
-        + "damage_dealt=damage_dealt+excluded.damage_dealt, "
-        + "clear_points=clear_points+excluded.clear_points, updated_at=excluded.updated_at";
+        + "damage_dealt=CASE WHEN damage_dealt > ? THEN 9223372036854775807 "
+        + "ELSE damage_dealt+excluded.damage_dealt END, "
+        + "clear_points=CASE WHEN clear_points > ? THEN 9223372036854775807 "
+        + "ELSE clear_points+excluded.clear_points END, updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(upsert)) {
       ps.setLong(1, runId);
       ps.setInt(2, characterId);
       ps.setString(3, playerName == null ? "" : playerName);
-      ps.setLong(4, effective);
-      ps.setLong(5, Math.max(1L, effective / 100L));
+      ps.setLong(4, safeDamage);
+      ps.setLong(5, clearPts);
       ps.setLong(6, now);
+      ps.setLong(7, maxDamageBefore);
+      ps.setLong(8, maxClearBefore);
       ps.executeUpdate();
     }
   }
@@ -1549,19 +1557,28 @@ public final class GuildExpeditionService {
 
   private static void creditExpeditionWallet(
       Connection conn, int characterId, long diamonds, long now) throws SQLException {
-    if (diamonds <= 0L) {
+    if (diamonds == 0L) {
       return;
     }
+    if (diamonds < 0L || diamonds > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Expedition wallet diamond overflow");
+    }
+    int safeDiamonds = (int) diamonds;
+    int maxBefore = Integer.MAX_VALUE - safeDiamonds;
     String sql = "INSERT INTO guild_expedition_wallet(character_id,diamonds,updated_at) "
         + "VALUES(?,?,?) ON CONFLICT(character_id) DO UPDATE SET "
-        + "diamonds=diamonds+excluded.diamonds, updated_at=excluded.updated_at";
+        + "diamonds=diamonds+excluded.diamonds, updated_at=excluded.updated_at "
+        + "WHERE guild_expedition_wallet.diamonds >= 0 AND guild_expedition_wallet.diamonds <= ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
-      ps.setLong(2, diamonds);
+      ps.setInt(2, safeDiamonds);
       ps.setLong(3, now);
-      ps.executeUpdate();
+      ps.setInt(4, maxBefore);
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Expedition wallet diamond overflow");
+      }
     }
-    PvpMatchStore.creditWalletIfPresent(conn, characterId, 0L, diamonds);
+    PvpMatchStore.creditWalletIfPresent(conn, characterId, 0L, safeDiamonds);
   }
 
   private static long computeGuildExpeditionRank(Connection conn, long myPoints)
@@ -1617,16 +1634,24 @@ public final class GuildExpeditionService {
 
   private static long depositGuildTreasuryDiaAtomic(
       Connection conn, int guildId, long amount, long nowMs) throws SQLException {
+    if (amount <= 0L) {
+      throw new BusinessRejectionException("Invalid treasury deposit");
+    }
     ensureSchema(conn);
     long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    long maxBefore = Long.MAX_VALUE - amount;
     String sql = "INSERT INTO guild_treasury_dia(guild_id,balance,updated_at) VALUES(?,?,?) "
         + "ON CONFLICT(guild_id) DO UPDATE SET balance=balance+excluded.balance, "
-        + "updated_at=excluded.updated_at";
+        + "updated_at=excluded.updated_at "
+        + "WHERE guild_treasury_dia.balance >= 0 AND guild_treasury_dia.balance <= ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, guildId);
       ps.setLong(2, amount);
       ps.setLong(3, ts);
-      ps.executeUpdate();
+      ps.setLong(4, maxBefore);
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Guild treasury balance would overflow");
+      }
     }
     return readTreasuryBalance(conn, guildId);
   }
@@ -1924,14 +1949,19 @@ public final class GuildExpeditionService {
 
   private static long creditCharacterDia(Connection conn, int targetCharacterId, long amount)
       throws SQLException {
+    if (amount <= 0L || amount > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("DIA_OVERFLOW");
+    }
     if (!PvpMatchService.hasTable(conn, "game_character")) {
       throw new BusinessRejectionException("TARGET_NOT_FOUND");
     }
+    int safeAmount = (int) amount;
+    int maxBefore = Integer.MAX_VALUE - safeAmount;
     try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE game_character SET dia = dia + ? WHERE id = ? AND dia + ? <= 2147483647")) {
-      ps.setLong(1, amount);
+        "UPDATE game_character SET dia = dia + ? WHERE id = ? AND dia >= 0 AND dia <= ?")) {
+      ps.setInt(1, safeAmount);
       ps.setInt(2, targetCharacterId);
-      ps.setLong(3, amount);
+      ps.setInt(3, maxBefore);
       if (ps.executeUpdate() != 1) {
         throw new BusinessRejectionException("TARGET_NOT_FOUND");
       }
@@ -2399,15 +2429,23 @@ public final class GuildExpeditionService {
 
   private static void creditGuildSiegePoint(Connection conn, int guildId, long delta)
       throws SQLException {
-    if (delta <= 0L) {
+    if (delta == 0L) {
       return;
     }
+    if (delta < 0L) {
+      throw new BusinessRejectionException("Invalid guild siege point delta");
+    }
+    long maxBefore = Long.MAX_VALUE - delta;
     String sql = "INSERT INTO guild_siege_stats(guild_id,point) VALUES(?,?) "
-        + "ON CONFLICT(guild_id) DO UPDATE SET point=point+excluded.point";
+        + "ON CONFLICT(guild_id) DO UPDATE SET point=point+excluded.point "
+        + "WHERE guild_siege_stats.point >= 0 AND guild_siege_stats.point <= ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, guildId);
       ps.setLong(2, delta);
-      ps.executeUpdate();
+      ps.setLong(3, maxBefore);
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Guild siege point would overflow");
+      }
     }
   }
 
@@ -2572,22 +2610,38 @@ public final class GuildExpeditionService {
 
   private static void creditGuildSiegeDonate(
       Connection conn, int guildId, int amount, long nowSec, String cycleKey) throws SQLException {
+    if (amount <= 0) {
+      throw new BusinessRejectionException("Invalid guild siege donate amount");
+    }
+    long maxBefore = Long.MAX_VALUE - (long) amount;
     boolean sameWeek = isGuildDonateSameCycle(conn, guildId, cycleKey);
     String weeklyExpr = sameWeek
         ? "weekly_donate_war_point+excluded.weekly_donate_war_point"
         : "excluded.weekly_donate_war_point";
+    String weeklyGuard = sameWeek
+        ? " AND guild_siege_stats.weekly_donate_war_point >= 0"
+            + " AND guild_siege_stats.weekly_donate_war_point <= ?"
+        : "";
     String statsSql = "INSERT INTO guild_siege_stats("
         + "guild_id,point,weekly_donate_war_point,weekly_donate_war_point_time) "
         + "VALUES(?,?,?,?) ON CONFLICT(guild_id) DO UPDATE SET "
         + "point=point+excluded.point, "
         + "weekly_donate_war_point=" + weeklyExpr + ", "
-        + "weekly_donate_war_point_time=excluded.weekly_donate_war_point_time";
+        + "weekly_donate_war_point_time=excluded.weekly_donate_war_point_time "
+        + "WHERE guild_siege_stats.point >= 0 AND guild_siege_stats.point <= ?"
+        + weeklyGuard;
     try (PreparedStatement ps = conn.prepareStatement(statsSql)) {
       ps.setInt(1, guildId);
       ps.setInt(2, amount);
       ps.setInt(3, amount);
       ps.setLong(4, nowSec);
-      ps.executeUpdate();
+      ps.setLong(5, maxBefore);
+      if (sameWeek) {
+        ps.setLong(6, maxBefore);
+      }
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Guild siege donate point would overflow");
+      }
     }
   }
 
@@ -2609,6 +2663,10 @@ public final class GuildExpeditionService {
   private static void creditMemberSiegeDonate(
       Connection conn, int guildId, int characterId, int amount, String cycleKey)
       throws SQLException {
+    if (amount <= 0) {
+      throw new BusinessRejectionException("Invalid member siege donate amount");
+    }
+    long maxBefore = Long.MAX_VALUE - (long) amount;
     String memberSql = "INSERT INTO guild_siege_member_progress("
         + "guild_id,character_id,total_siege_point,weekly_siege_point,"
         + "weekly_donate_coin,weekly_cycle_key) "
@@ -2618,7 +2676,11 @@ public final class GuildExpeditionService {
         + "THEN weekly_siege_point+excluded.weekly_siege_point ELSE excluded.weekly_siege_point END, "
         + "weekly_donate_coin=CASE WHEN weekly_cycle_key=excluded.weekly_cycle_key "
         + "THEN weekly_donate_coin+excluded.weekly_donate_coin ELSE excluded.weekly_donate_coin END, "
-        + "weekly_cycle_key=excluded.weekly_cycle_key";
+        + "weekly_cycle_key=excluded.weekly_cycle_key "
+        + "WHERE total_siege_point >= 0 AND total_siege_point <= ? "
+        + "AND (weekly_cycle_key <> excluded.weekly_cycle_key "
+        + "OR (weekly_siege_point >= 0 AND weekly_siege_point <= ? "
+        + "AND weekly_donate_coin >= 0 AND weekly_donate_coin <= ?))";
     try (PreparedStatement ps = conn.prepareStatement(memberSql)) {
       ps.setInt(1, guildId);
       ps.setInt(2, characterId);
@@ -2626,7 +2688,12 @@ public final class GuildExpeditionService {
       ps.setInt(4, amount);
       ps.setInt(5, amount);
       ps.setString(6, cycleKey);
-      ps.executeUpdate();
+      ps.setLong(7, maxBefore);
+      ps.setLong(8, maxBefore);
+      ps.setLong(9, maxBefore);
+      if (ps.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Member siege point would overflow");
+      }
     }
   }
 
@@ -2704,11 +2771,13 @@ public final class GuildExpeditionService {
           }
         }
         String creditSql = "UPDATE guild_siege_member_progress "
-            + "SET siege_coin=siege_coin+? WHERE guild_id=? AND character_id=?";
+            + "SET siege_coin=siege_coin+? WHERE guild_id=? AND character_id=? "
+            + "AND siege_coin >= 0 AND siege_coin <= ?";
         try (PreparedStatement ps = conn.prepareStatement(creditSql)) {
           ps.setLong(1, SIEGE_REWARD_COINS);
           ps.setInt(2, ctx.guildId());
           ps.setInt(3, characterId);
+          ps.setLong(4, Long.MAX_VALUE - SIEGE_REWARD_COINS);
           if (ps.executeUpdate() != 1) {
             throw new BusinessRejectionException("NOT_ATTENDED");
           }
@@ -3263,19 +3332,23 @@ public final class GuildExpeditionService {
   private static void creditBossProgress(
       Connection conn, int guildId, int characterId, long deltaPts, int clearedStage, long nowMs)
       throws SQLException {
+    long safeDelta = Math.max(0L, deltaPts);
+    long maxBefore = Long.MAX_VALUE - safeDelta;
     String sql = "INSERT INTO guild_boss_member_progress("
         + "guild_id,character_id,boss_point,rewarded_level,highest_cleared_stage_level,"
         + "last_reward_reacquisitionable,updated_at) VALUES(?,?,?,0,?,0,?) "
         + "ON CONFLICT(guild_id,character_id) DO UPDATE SET "
-        + "boss_point=boss_point+excluded.boss_point, "
+        + "boss_point=CASE WHEN boss_point > ? THEN 9223372036854775807 "
+        + "ELSE boss_point+excluded.boss_point END, "
         + "highest_cleared_stage_level=MAX(highest_cleared_stage_level,excluded.highest_cleared_stage_level), "
         + "updated_at=excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, guildId);
       ps.setInt(2, characterId);
-      ps.setLong(3, deltaPts);
+      ps.setLong(3, safeDelta);
       ps.setInt(4, clearedStage);
       ps.setLong(5, nowMs);
+      ps.setLong(6, maxBefore);
       ps.executeUpdate();
     }
   }

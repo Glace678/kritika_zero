@@ -74,13 +74,16 @@ public final class PvpCombatLedger {
     if (attacker == null || defender == null || attacker.team() == defender.team()) {
       return CombatMutation.rejected();
     }
+    long maxBefore = Long.MAX_VALUE - damageAmount;
     String sql = "INSERT INTO pvp_match_member_stats(room_serial,character_id,damage_dealt) "
         + "VALUES(?,?,?) ON CONFLICT(room_serial,character_id) DO UPDATE SET "
-        + "damage_dealt=damage_dealt+excluded.damage_dealt";
+        + "damage_dealt=CASE WHEN damage_dealt > ? THEN 9223372036854775807 "
+        + "ELSE damage_dealt+excluded.damage_dealt END";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, roomSerial);
       ps.setInt(2, attackerId);
       ps.setLong(3, damageAmount);
+      ps.setLong(4, maxBefore);
       ps.executeUpdate();
     }
     long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();

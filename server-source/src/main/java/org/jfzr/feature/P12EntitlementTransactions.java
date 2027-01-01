@@ -1900,16 +1900,22 @@ final class P12EntitlementTransactions {
 
   static int incrementProgressionInTx(
       Connection connection, int characterId, String stateKey, int delta) throws SQLException {
+    if (delta < 0) {
+      throw new BusinessRejectionException("Invalid progression delta");
+    }
     long now = System.currentTimeMillis();
+    int maxBefore = Integer.MAX_VALUE - delta;
     String upsert =
         "INSERT INTO p12_progression_state(character_id, state_key, state_value, level_value, updated_at)"
             + " VALUES(?, ?, 'EXP', ?, ?) ON CONFLICT(character_id, state_key) DO UPDATE SET"
-            + " level_value = level_value + excluded.level_value, updated_at = excluded.updated_at";
+            + " level_value = CASE WHEN level_value > ? THEN 2147483647"
+            + " ELSE level_value + excluded.level_value END, updated_at = excluded.updated_at";
     try (PreparedStatement stmt = connection.prepareStatement(upsert)) {
       stmt.setInt(1, characterId);
       stmt.setString(2, stateKey);
       stmt.setInt(3, delta);
       stmt.setLong(4, now);
+      stmt.setInt(5, maxBefore);
       stmt.executeUpdate();
     }
     try (PreparedStatement lookup =
@@ -2658,12 +2664,21 @@ final class P12EntitlementTransactions {
 
   private static long creditAccountCashPointInTx(
       Connection connection, long accountId, long deltaPoints) throws SQLException {
-    try (PreparedStatement stmt =
-        connection.prepareStatement("UPDATE account SET cash_point = cash_point + ? WHERE id = ?")) {
-      stmt.setLong(1, deltaPoints);
+    if (deltaPoints <= 0L || deltaPoints > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Account cash balance would overflow");
+    }
+    int safeDelta = (int) deltaPoints;
+    int maxBefore = Integer.MAX_VALUE - safeDelta;
+    String sql =
+        "UPDATE account SET cash_point = cash_point + ?"
+            + " WHERE id = ? AND cash_point >= 0 AND cash_point <= ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, safeDelta);
       stmt.setLong(2, accountId);
+      stmt.setInt(3, maxBefore);
       if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Account not found for rebate credit");
+        throw new BusinessRejectionException(
+            "Account cash balance would overflow or account not found");
       }
     }
     return readAccountCashPoint(connection, accountId);

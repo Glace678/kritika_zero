@@ -160,18 +160,23 @@ final class P12TownParcelSupportService {
         stmt.execute(EXP_SUPPORT_STATE_DDL);
       }
     }
+    long maxPointBefore = Long.MAX_VALUE - pointDelta;
+    int maxReceivableBefore = Integer.MAX_VALUE - receivableDelta;
     String sql =
         "INSERT INTO p12_exp_support_state "
             + "(character_id, point, received_count, receivable_count, updated_at) "
             + "VALUES (?, ?, 0, ?, ?) ON CONFLICT(character_id) DO UPDATE SET "
-            + "point = point + excluded.point, "
-            + "receivable_count = receivable_count + excluded.receivable_count, "
+            + "point = CASE WHEN point > ? THEN 9223372036854775807 ELSE point + excluded.point END, "
+            + "receivable_count = CASE WHEN receivable_count > ? THEN 2147483647 "
+            + "ELSE receivable_count + excluded.receivable_count END, "
             + "updated_at = excluded.updated_at";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setLong(2, pointDelta);
       ps.setInt(3, receivableDelta);
       ps.setLong(4, nowMillis);
+      ps.setLong(5, maxPointBefore);
+      ps.setInt(6, maxReceivableBefore);
       ps.executeUpdate();
     }
   }
