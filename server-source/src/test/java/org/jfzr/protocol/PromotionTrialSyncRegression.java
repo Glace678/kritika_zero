@@ -23,6 +23,11 @@ public final class PromotionTrialSyncRegression {
   private static final String TRIAL_STAGE = "FixtureTrialStage";
   private static final String MENTOR_NPC = "FixtureMentor";
   private static final String TRAINER_NPC = "FixtureTrainer";
+  private static final String TRIAL_QUEST = "FixturePromotion";
+  private static final String PRIOR_QUEST = "FixturePriorQuest";
+  private static final String BASE_CLASS = "FixtureBase";
+  private static final int ELIGIBLE_CHARACTER_ID = 101;
+  private static final int INELIGIBLE_CHARACTER_ID = 102;
   private static final int PLAYER_SERIAL = 9001;
   private static final int MASTER_SERIAL = 1001;
 
@@ -40,6 +45,7 @@ public final class PromotionTrialSyncRegression {
       seedPromotionMentorRule(context);
       verifyReplayDedupMentorAndDefaults(context);
       verifyNonMentorMasterRejected(context);
+      verifyIneligibleSessionsRejected(context);
       verifyActionSanitization(context);
     }
     System.out.println("PROMOTION_TRIAL_SYNC_REGRESSION passed=true");
@@ -69,6 +75,19 @@ public final class PromotionTrialSyncRegression {
               + "stage_id TEXT,npc_id TEXT,trainer_id TEXT,source TEXT,"
               + "PRIMARY KEY(stage_id,npc_id,trainer_id))");
       sql.execute(
+          "CREATE TABLE IF NOT EXISTS ClassInfo("
+              + "row_id INT,Id TEXT,ClassType TEXT,ActionListId TEXT,"
+              + "IsCreateableClass TEXT,DefaultSkills TEXT)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS character_class_change("
+              + "character_id INT,quest_id TEXT,old_class TEXT,new_class TEXT)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS promotion_local_npc("
+              + "quest_id TEXT,stage_id TEXT,npc_id TEXT,source TEXT)");
+      sql.execute(
+          "CREATE TABLE IF NOT EXISTS quest_rule_definition("
+              + "quest_id TEXT PRIMARY KEY,category TEXT,level INT,definition_xml TEXT)");
+      sql.execute(
           "INSERT OR REPLACE INTO promotion_trial_mentor VALUES('"
               + TRIAL_STAGE
               + "','"
@@ -76,7 +95,57 @@ public final class PromotionTrialSyncRegression {
               + "','"
               + TRAINER_NPC
               + "','fixture')");
+      seedTrialEligibilityFixtures(sql);
     }
+  }
+
+  private static void seedTrialEligibilityFixtures(java.sql.Statement sql) throws Exception {
+    sql.execute("INSERT OR REPLACE INTO account(id,login,password_hash) VALUES(10,'trial_sync','')");
+    sql.execute(
+        "INSERT OR REPLACE INTO ClassInfo VALUES(1,'"
+            + BASE_CLASS
+            + "','1','"
+            + BASE_CLASS
+            + "','true','')");
+    sql.execute(
+        "INSERT OR REPLACE INTO promotion_local_npc VALUES('"
+            + TRIAL_QUEST
+            + "','"
+            + TRIAL_STAGE
+            + "','"
+            + TRAINER_NPC
+            + "','fixture')");
+    String ruleXml =
+        "<item><AcceptNpc value=\""
+            + TRAINER_NPC
+            + "\"/><CompleteNpc value=\""
+            + TRAINER_NPC
+            + "\"/><AcceptCondition><Classes><item value=\""
+            + BASE_CLASS
+            + "\"/></Classes><PrecedingQuests><item value=\""
+            + PRIOR_QUEST
+            + "\"/></PrecedingQuests></AcceptCondition><StageIds><item value=\""
+            + TRIAL_STAGE
+            + "\"/></StageIds></item>";
+    sql.execute(
+        "INSERT OR REPLACE INTO quest_rule_definition VALUES('"
+            + TRIAL_QUEST
+            + "','CLASS',15,'"
+            + ruleXml
+            + "')");
+    sql.execute(
+        "INSERT OR REPLACE INTO game_character(id,account_id,slot_index,name,class_id,level,gold)"
+            + " VALUES("
+            + ELIGIBLE_CHARACTER_ID
+            + ",10,0,'EligibleChar',1,15,0),("
+            + INELIGIBLE_CHARACTER_ID
+            + ",10,1,'IneligibleChar',1,15,0)");
+    sql.execute(
+        "INSERT OR REPLACE INTO character_quest(character_id,quest_id,state) VALUES("
+            + ELIGIBLE_CHARACTER_ID
+            + ",'"
+            + TRIAL_QUEST
+            + "','ACCEPTED')");
   }
 
   private static void verifyReplayDedupMentorAndDefaults(GameContext context) {
@@ -139,6 +208,28 @@ public final class PromotionTrialSyncRegression {
     }
   }
 
+  private static void verifyIneligibleSessionsRejected(GameContext context) {
+    assertRejectedSummon(context, -1, "invalid characterId <= 0");
+    assertRejectedSummon(context, INELIGIBLE_CHARACTER_ID, "ineligible character");
+  }
+
+  private static void assertRejectedSummon(GameContext context, int characterId, String label) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = trialSession(channel, characterId, true);
+      int beforeSerial = session.stageRoom().combat().nextWaveSerial();
+      byte[] payload =
+          encodeCreateNpcByClient(MASTER_SERIAL, 1, TRAINER_NPC, "NPC", 0, 0, 0, 0, 1, "Stand_01");
+      PromotionTrialSync.createNpc(context, session, payload);
+      require(drainPackets(channel).isEmpty(), label + " must not emit 0x6D54");
+      require(!session.hasQuestNpc(TRAINER_NPC), label + " must not register questNpc");
+      int afterSerial = session.stageRoom().combat().nextWaveSerial();
+      require(afterSerial == beforeSerial + 1, label + " must not consume waveSerial");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
   private static void verifyActionSanitization(GameContext context) {
     String exactLimit = "A".repeat(64);
     String tooLong = "A".repeat(65);
@@ -195,7 +286,15 @@ public final class PromotionTrialSyncRegression {
   }
 
   private static Session trialSession(EmbeddedChannel channel, boolean markMentor) {
+    return trialSession(channel, ELIGIBLE_CHARACTER_ID, markMentor);
+  }
+
+  private static Session trialSession(
+      EmbeddedChannel channel, int characterId, boolean markMentor) {
     Session session = new Session("promotion-trial-fixture", channel, Stage.GAME);
+    if (characterId > 0) {
+      session.characterId(characterId);
+    }
     session.playerSerial(PLAYER_SERIAL);
     session.villageEntry(false);
     session.currentStage(TRIAL_STAGE);
