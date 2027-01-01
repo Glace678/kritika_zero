@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.physics.fluid.ShallowWater;
 import org.jfzr.physics.geometry.Bounds3;
 import org.jfzr.physics.geometry.Bounds3.Sweep;
 import org.jfzr.physics.geometry.SahBvh;
@@ -24,6 +25,8 @@ public final class L036PhysicsKernelBoundaryTest {
         verifyJavaInvalidInputs();
         verifyJavaValidEdgeCases();
         verifyNativeBoundaryContract();
+        double[] javaHighMomentum = verifyJavaFluidBoundaries();
+        verifyNativeFluidBoundaryContract(javaHighMomentum);
         System.out.println("L036_PHYSICS_KERNEL_BOUNDARY_OK");
     }
 
@@ -78,6 +81,98 @@ public final class L036PhysicsKernelBoundaryTest {
         } finally {
             deleteRecursively(tempDir);
         }
+    }
+
+    private static double[] verifyJavaFluidBoundaries() {
+        double[] bed = new double[4];
+        ShallowWater thin = new ShallowWater(2, 2, 0.5, 0.5, bed);
+        expectIllegalArg(() -> thin.setCell(0, 0, 1e-5, 1e305, 0.0), "Java thin water extreme qx");
+        expectIllegalArg(() -> thin.setCell(0, 0, 1e-5, 0.0, 1e305), "Java thin water extreme qy");
+        expectIllegalArg(() -> thin.setCell(0, 0, 1e-5, 1e200, 0.0), "Java thin water kinetic overflow");
+        thin.setCell(0, 0, 1e-5, 0.0, 0.0);
+        expectIllegalArg(() -> thin.impulse(0, 0, 1e305, 0.0), "Java thin water impulse overflow");
+        expectIllegalArg(() -> thin.impulse(0, 0, 1e200, 0.0), "Java thin water impulse kinetic overflow");
+
+        ShallowWater high = new ShallowWater(2, 2, 0.5, 0.5, bed);
+        high.setCell(0, 0, 1e100, 1e160, 0.0);
+        double energy = high.energy(0.0);
+        double work = high.impulse(0, 0, 1e155, 0.0);
+        double lost = high.dissipate(1.0, 0.5);
+        require(Double.isFinite(energy) && energy > 0.0, "Java high momentum energy must be finite positive");
+        require(Double.isFinite(work) && work > 0.0, "Java high momentum impulse must be finite positive");
+        require(Double.isFinite(lost) && lost > 0.0, "Java high momentum dissipate must be finite positive");
+        require(high.dissipate(0.0, 1.0) == 0.0, "Java dissipate factor==1 must return 0");
+        double extremeLost = high.dissipate(1e10, 1.0);
+        require(Double.isFinite(extremeLost) && extremeLost > 0.0, "Java dissipate factor==0 must be finite");
+        require(high.cell(0, 0).qx() == 0.0 && high.cell(0, 0).qy() == 0.0, "Java dissipate factor==0 zeroes q");
+        return new double[] {energy, work, lost};
+    }
+
+    private static void verifyNativeFluidBoundaryContract(double[] javaHighMomentum) throws Exception {
+        Path repoRoot = resolveRepoRoot();
+        Path fluidSource = repoRoot.resolve("physics_kernel/fluid/boundary_test.cpp");
+        Path tempDir = Files.createTempDirectory("l036-fluid-boundary-");
+        try {
+            Path binary = tempDir.resolve("fluid-boundary-test");
+            List<String> compileCmd = buildFluidCompileCommand(fluidSource, binary);
+            String compileOut = runProcess(compileCmd, repoRoot);
+            require(Files.isExecutable(binary), "native fluid binary not created: " + compileOut);
+
+            String runOut = runProcess(List.of(binary.toString()), repoRoot);
+            require(runOut.contains("shallow_water boundary_test PASS"), "unexpected native fluid output: " + runOut);
+            double[] cppHighMomentum = parseHighMomentumLine(runOut);
+            verifyUlpParity("energy", javaHighMomentum[0], cppHighMomentum[0]);
+            verifyUlpParity("impulse", javaHighMomentum[1], cppHighMomentum[1]);
+            verifyUlpParity("dissipate", javaHighMomentum[2], cppHighMomentum[2]);
+        } finally {
+            deleteRecursively(tempDir);
+        }
+    }
+
+    private static List<String> buildFluidCompileCommand(Path fluidSource, Path binary) {
+        String cxx = System.getenv("CXX");
+        String compiler = (cxx == null || cxx.isBlank()) ? "g++" : cxx;
+        return List.of(
+                compiler,
+                "-std=c++20",
+                "-O1",
+                "-fsanitize=address,undefined",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                fluidSource.toString(),
+                "-o",
+                binary.toString());
+    }
+
+    private static double[] parseHighMomentumLine(String runOut) {
+        for (String line : runOut.split("\\R")) {
+            if (!line.startsWith("shallow_water high_momentum ")) {
+                continue;
+            }
+            String[] tokens = line.trim().split("\\s+");
+            double energy = parseTaggedDouble(tokens, "energy=");
+            double impulse = parseTaggedDouble(tokens, "impulse=");
+            double dissipate = parseTaggedDouble(tokens, "dissipate=");
+            return new double[] {energy, impulse, dissipate};
+        }
+        throw new AssertionError("Missing shallow_water high_momentum summary line in:\n" + runOut);
+    }
+
+    private static double parseTaggedDouble(String[] tokens, String prefix) {
+        for (String token : tokens) {
+            if (token.startsWith(prefix)) {
+                return Double.parseDouble(token.substring(prefix.length()));
+            }
+        }
+        throw new AssertionError("Missing token with prefix: " + prefix);
+    }
+
+    private static void verifyUlpParity(String label, double javaValue, double cppValue) {
+        double tolerance = 4.0 * Math.ulp(javaValue);
+        double diff = Math.abs(javaValue - cppValue);
+        require(Double.isFinite(cppValue) && diff <= tolerance,
+                label + " ULP mismatch: java=" + javaValue + " cpp=" + cppValue + " diff=" + diff);
     }
 
     private static List<String> buildCompileCommand(Path geometryDir, Path binary) {
