@@ -5,12 +5,11 @@
 
 package org.jfzr.balance.equilibrium;
 
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.balance.BalanceSafeFiles;
 
 /**
  * Typed input snapshot for the advisory career model. Gold is in native units; timing is
@@ -103,27 +102,28 @@ public record CareerInputs(List<Clear> route, List<Gear> equipment) {
     }
 
     public static CareerInputs read(Path directory) throws IOException {
+        BalanceSafeFiles.requireRegularDirectory(directory);
         List<Clear> route = new ArrayList<>();
         List<Gear> gear = new ArrayList<>();
-        try (BufferedReader rows = Files.newBufferedReader(directory.resolve("route.tsv"))) {
-            String expected = "level\tachieved\tstage\tstageLevel\txp\tlow\thigh\tprobability"
-                + "\tdraws\tbonus\tstones\tseconds";
-            if (!expected.equals(rows.readLine())) {
-                throw new IllegalArgumentException("Unrecognized route TSV header");
-            }
-            for (String line = rows.readLine(); line != null; line = rows.readLine()) {
-                route.add(parseClear(line.split("\t", -1)));
-            }
+        List<String> routeLines = BalanceSafeFiles.readBoundedUtf8Lines(
+            directory.resolve("route.tsv"), BalanceSafeFiles.MAX_TSV_BYTES, BalanceSafeFiles.MAX_TSV_LINES);
+        String expectedRouteHeader = "level\tachieved\tstage\tstageLevel\txp\tlow\thigh\tprobability"
+            + "\tdraws\tbonus\tstones\tseconds";
+        if (routeLines.isEmpty() || !expectedRouteHeader.equals(routeLines.get(0))) {
+            throw new IllegalArgumentException("Unrecognized route TSV header");
         }
-        try (BufferedReader rows = Files.newBufferedReader(directory.resolve("gear.tsv"))) {
-            String expected = "itemLevel\ttarget\tgrade\titem\tsamples\tsalvageGold"
-                + "\trepairFixtureGold\tsalvageStones";
-            if (!expected.equals(rows.readLine())) {
-                throw new IllegalArgumentException("Unrecognized gear TSV header");
-            }
-            for (String line = rows.readLine(); line != null; line = rows.readLine()) {
-                gear.add(parseGear(line.split("\t", -1)));
-            }
+        for (int index = 1; index < routeLines.size(); index++) {
+            route.add(parseClear(routeLines.get(index).split("\t", -1)));
+        }
+        List<String> gearLines = BalanceSafeFiles.readBoundedUtf8Lines(
+            directory.resolve("gear.tsv"), BalanceSafeFiles.MAX_TSV_BYTES, BalanceSafeFiles.MAX_TSV_LINES);
+        String expectedGearHeader = "itemLevel\ttarget\tgrade\titem\tsamples\tsalvageGold"
+            + "\trepairFixtureGold\tsalvageStones";
+        if (gearLines.isEmpty() || !expectedGearHeader.equals(gearLines.get(0))) {
+            throw new IllegalArgumentException("Unrecognized gear TSV header");
+        }
+        for (int index = 1; index < gearLines.size(); index++) {
+            gear.add(parseGear(gearLines.get(index).split("\t", -1)));
         }
         return new CareerInputs(route, gear);
     }
