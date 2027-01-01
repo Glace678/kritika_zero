@@ -36,7 +36,8 @@ public final class L039PinchPointBypassTest {
         verifyConstrainedDelaunayKeepFacesPinchBlocked();
         verifyLegitimateInteriorVertexFanAndBoundaryTangency();
         verifyDetourAvoidsPinchPoint();
-        System.out.println("L039PinchPointBypassTest passed: all 6 scenarios verified");
+        verifyLegitimatePinchEndpointMovementAndMultiSegmentIsolation();
+        System.out.println("L039PinchPointBypassTest passed: all 7 scenarios verified");
     }
 
     /** 用例 1：2x2 棋盘格对角穿越必须被拦截。 */
@@ -157,6 +158,40 @@ public final class L039PinchPointBypassTest {
         require(path.size() > 2, "有外部走廊时 ShortestPath 必须绕行而非直穿夹点");
         require(!path.contains(point(1, 1)), "绕行路径不得借夹点顶点偷渡");
         require(PathSafety.hasClearance(mesh, path, 0), "合法绕行路径必须通过零半径净空校验");
+        require(!PathSafety.hasClearance(mesh, List.of(start, point(1, 1), finish), 0),
+            "存在外部走廊时仍必须拒绝经夹点两段折返偷渡");
+    }
+
+    /** 用例 7：抵达或离开夹点角点的合法单格移动与驻留必须放行，多段跨夹点偷渡必须拦截。 */
+    private static void verifyLegitimatePinchEndpointMovementAndMultiSegmentIsolation() {
+        NavigationMesh mesh = checkerboardMesh();
+        Point2 lower = point(0.5, 0.5);
+        Point2 pinch = point(1.0, 1.0);
+        Point2 upper = point(1.5, 1.5);
+
+        require(PathSafety.segmentInDomain(mesh, lower, pinch), "合法抵达夹点角点 (0.5,0.5)->(1,1) 必须返回 true");
+        require(PathSafety.segmentInDomain(mesh, pinch, upper), "合法离开夹点角点 (1,1)->(1.5,1.5) 必须返回 true");
+        require(PathSafety.segmentInDomain(mesh, pinch, pinch), "夹点角点驻留 (1,1)->(1,1) 必须返回 true");
+        require(ShortestPath.find(mesh, lower, pinch).equals(List.of(lower, pinch)),
+            "ShortestPath((0.5,0.5)->(1,1)) 必须返回 [(0.5,0.5), (1,1)]");
+        require(ShortestPath.find(mesh, pinch, upper).equals(List.of(pinch, upper)),
+            "ShortestPath((1,1)->(1.5,1.5)) 必须返回 [(1,1), (1.5,1.5)]");
+        require(ShortestPath.find(mesh, pinch, pinch).equals(List.of(pinch)),
+            "ShortestPath((1,1)->(1,1)) 必须返回 [(1,1)]");
+
+        require(PathSafety.hasClearance(mesh, List.of(lower, pinch), 0), "零半径净空必须允许合法抵达夹点角点");
+        require(PathSafety.hasClearance(mesh, List.of(pinch, upper), 0), "零半径净空必须允许合法离开夹点角点");
+        require(PathSafety.hasClearance(mesh, List.of(pinch), 0), "零半径净空必须允许夹点角点驻留");
+        require(PathSafety.hasClearance(mesh, List.of(lower, pinch, lower), 0), "同一连通分量内贴角折返必须放行");
+
+        require(!PathSafety.segmentInDomain(mesh, lower, upper), "2x2 棋盘格直穿 (0.5,0.5)->(1.5,1.5) 仍必须拒绝");
+        require(ShortestPath.find(mesh, lower, upper).isEmpty(), "2x2 棋盘格跨夹点寻路 (0.5,0.5)->(1.5,1.5) 仍必须为空");
+        require(!PathSafety.hasClearance(mesh, List.of(lower, pinch, upper), 0),
+            "两段经夹点偷渡 (0.5,0.5)->(1,1)->(1.5,1.5) 必须被拒绝");
+        require(!PathSafety.hasClearance(mesh, List.of(lower, pinch, pinch, upper), 0),
+            "在夹点驻留后再跨格偷渡 (0.5,0.5)->(1,1)->(1,1)->(1.5,1.5) 必须被拒绝");
+        require(!PathSafety.hasClearance(mesh, List.of(pinch, upper, pinch, lower), 0),
+            "从夹点进入上格后再经夹点偷渡至下格必须被拒绝");
     }
 
     private static NavigationMesh checkerboardMesh() {
