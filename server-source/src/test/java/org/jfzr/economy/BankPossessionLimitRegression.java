@@ -17,8 +17,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.EquipmentDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.protocol.InventoryItemBusiness;
 
 public final class BankPossessionLimitRegression {
   private BankPossessionLimitRegression() {}
@@ -32,6 +34,7 @@ public final class BankPossessionLimitRegression {
       verifyConcurrentTakeAndReplayConservation(tmpDir.resolve("case4_concurrent_take.sqlite"));
       verifySharedBankMoveToEmptySlot(tmpDir.resolve("case5_shared_move_empty.sqlite"));
       verifySharedBankSwapWithPersonalBank(tmpDir.resolve("case6_shared_swap.sqlite"));
+      verifyPersonalBankSwapWithSharedBank(tmpDir.resolve("case6b_personal_swap.sqlite"));
       verifySharedBankTakeCountsPersonalBank(tmpDir.resolve("case7_shared_take.sqlite"));
       verifyConcurrentSharedMoveAndMove(tmpDir.resolve("case8a_concurrent_move_move.sqlite"));
       verifyConcurrentSharedMoveAndTake(tmpDir.resolve("case8b_concurrent_move_take.sqlite"));
@@ -361,6 +364,70 @@ public final class BankPossessionLimitRegression {
     }
   }
 
+  private static void verifyPersonalBankSwapWithSharedBank(Path dbFile) throws Exception {
+    try (Database db = openDb(dbFile)) {
+      seedBase(db);
+      var bank = new BankService(db);
+      bank.initialize(101, 0);
+      bank.initialize(101, 1);
+      bank.initialize(102, 0);
+
+      giveInTxn(db, 101, "LimitedRelic", 1);
+      exec(
+          db,
+          "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,"
+              + "enhance_level,grade,durability,option_choice) VALUES"
+              + "(101,0,0,0,200,'LimitedRelic',1,0,'EPIC',100,''),"
+              + "(101,0,0,1,203,'UnlimitedGem',1,0,'RARE',100,''),"
+              + "(101,0,0,2,201,'UniqueCrest',1,3,'LEGEND',80,'OPT_A'),"
+              + "(102,0,0,0,200,'LimitedRelic',2,0,'EPIC',100,''),"
+              + "(1,1,0,0,200,'LimitedRelic',1,0,'EPIC',100,''),"
+              + "(1,1,0,1,201,'UniqueCrest',1,5,'MYTHIC',95,'OPT_B'),"
+              + "(1,1,0,2,201,'UniqueCrest',2,0,'EPIC',100,'')");
+
+      // 异物品反向互换：角色 101 已持有 2/2 LimitedRelic，不得通过个人仓->共享仓互换超限。
+      List<String> beforeDiffSwap = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 0, 0, 1, 1, 1, 0, 0),
+          "Bank move exceeds max possession limit",
+          "personal->shared different-item swap exceeding cap=2 must reject");
+      require(snapshot(db).equals(beforeDiffSwap), "rejected personal->shared diff swap must not mutate");
+
+      // 部分堆叠互换必须在持有上限校验前抛出 Partial swap unsupported（目标槽 2 的 UniqueCrest=2 本身亦超限）。
+      List<String> beforePartialSwap = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(102, 0, 0, 0, 1, 1, 0, 2),
+          "Partial swap unsupported",
+          "personal->shared partial swap must reject before possession limit check");
+      require(snapshot(db).equals(beforePartialSwap), "rejected personal->shared partial swap must not mutate");
+
+      // 同物品等量反向互换（1 - 1 + 1 <= 1）放行并保留双方属性。
+      var equalSwap = bank.moveItem(101, 0, 0, 2, 1, 1, 0, 1);
+      require(equalSwap.fromAfter().enhanceLevel() == 5
+              && "MYTHIC".equals(equalSwap.fromAfter().grade())
+              && "OPT_B".equals(equalSwap.fromAfter().optionChoice()),
+          "personal->shared equal swap must preserve incoming attributes in personal bank");
+      require(equalSwap.toAfter().enhanceLevel() == 3
+              && "LEGEND".equals(equalSwap.toAfter().grade())
+              && "OPT_A".equals(equalSwap.toAfter().optionChoice()),
+          "personal->shared equal swap must preserve outgoing attributes in shared bank");
+
+      // 同物品减量反向互换（2 - 2 + 1 = 1 <= 2）放行。
+      var reduceSwap = bank.moveItem(102, 0, 0, 0, 2, 1, 0, 0);
+      require(reduceSwap.fromAfter().stackCount() == 1 && reduceSwap.toAfter().stackCount() == 2,
+          "personal->shared reducing same-item swap must succeed");
+
+      // 同物品增量反向互换（1 - 1 + 2 = 2 > 1）被拒且零变更。
+      List<String> beforeIncreaseSwap = snapshot(db);
+      expectIllegalArgument(
+          () -> bank.moveItem(101, 0, 0, 2, 1, 1, 0, 2),
+          "Bank move exceeds max possession limit",
+          "personal->shared increasing same-item swap exceeding limit=1 must reject");
+      require(snapshot(db).equals(beforeIncreaseSwap), "rejected personal->shared increase swap must not mutate");
+      System.out.println("  [OK] Case 6b: personal->shared swaps (diff/partial/equal/reduce/increase) pass");
+    }
+  }
+
   private static void verifySharedBankTakeCountsPersonalBank(Path dbFile) throws Exception {
     try (Database db = openDb(dbFile)) {
       seedBase(db);
@@ -601,6 +668,7 @@ public final class BankPossessionLimitRegression {
 
   private static void seedBase(Database db) throws Exception {
     db.applySchema();
+    InventoryItemBusiness.bind(db, new EquipmentDao(db));
     exec(
         db,
         """
@@ -619,12 +687,21 @@ public final class BankPossessionLimitRegression {
             enhance_level INTEGER NOT NULL DEFAULT 0,
             grade TEXT NOT NULL DEFAULT '',
             durability REAL NOT NULL DEFAULT 0,
-            option_choice TEXT NOT NULL DEFAULT ''
+            option_choice TEXT NOT NULL DEFAULT '',
+            expire_time TEXT NOT NULL DEFAULT ''
         )
         """,
+        "CREATE TABLE IF NOT EXISTS item_detail("
+            + "equip_id INTEGER PRIMARY KEY, item_def_id TEXT, item_level INTEGER, grade TEXT, "
+            + "equip_category TEXT, equip_part TEXT, base_status_id TEXT, attack_power REAL, src_file TEXT)",
+        "CREATE TABLE IF NOT EXISTS equipment_instance_status("
+            + "instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, "
+            + "value REAL NOT NULL, source TEXT NOT NULL DEFAULT '', "
+            + "PRIMARY KEY(instance_id, kind, status_key))",
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,MaxStackCount INTEGER,"
             + "MaxPossessionLimit INTEGER,Grade TEXT,InventoryTab TEXT,BindType TEXT,"
-            + "EquipInfo_MaxDurability REAL)",
+            + "EquipInfo_MaxDurability REAL,ItemLevel INTEGER,EquipInfo_EquipPart TEXT,"
+            + "src_file TEXT,EquipInfo_Status_key TEXT,EquipInfo_Status_value TEXT)",
         "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,code TEXT NOT NULL)",
         "CREATE TABLE character_inventory_expansion("
             + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER NOT NULL DEFAULT 0)",
