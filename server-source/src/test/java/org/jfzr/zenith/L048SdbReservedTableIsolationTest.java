@@ -34,7 +34,14 @@ public final class L048SdbReservedTableIsolationTest {
           "Evil::SQLITE_master",
           "Evil::LOCALE_TEXT",
           "Evil::Character_Status_Def",
-          "Evil::sdb\u200b_pwn");
+          "Evil::sdb\u200b_pwn",
+          "Evil::p12_content_shop_item",
+          "Evil::P12_Content_Shop_Item",
+          "Evil::character_inventory",
+          "Evil::account",
+          "Evil::Account",
+          "Evil::l025_chaos_tower_rank",
+          "Evil::v_shop");
 
   private L048SdbReservedTableIsolationTest() {}
 
@@ -129,6 +136,17 @@ public final class L048SdbReservedTableIsolationTest {
         !tableExists(db, "character_status_def"),
         "character_status_def should not be created by " + evilType);
     expect(!tableExists(db, "sqlite_pwn"), "sqlite_pwn should not be created by " + evilType);
+    expect(
+        !tableExists(db, "p12_content_shop_item"),
+        "p12_content_shop_item should not be created by " + evilType);
+    expect(
+        !tableExists(db, "character_inventory"),
+        "character_inventory should not be created by " + evilType);
+    expect(!tableExists(db, "account"), "account should not be created by " + evilType);
+    expect(
+        !tableExists(db, "l025_chaos_tower_rank"),
+        "l025_chaos_tower_rank should not be created by " + evilType);
+    expect(!tableExists(db, "v_shop"), "v_shop should not be created by " + evilType);
     expectZeroLeases(db, "reserved rejection " + evilType);
   }
 
