@@ -10,6 +10,7 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import org.jfzr.session.Stage;
 import org.slf4j.Logger;
@@ -40,6 +41,7 @@ public final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
   private long lastReadNanos;
   private ScheduledFuture<?> timeoutFuture;
   private ScheduledFuture<?> preAuthDeadlineFuture;
+  private BooleanSupplier authProbe;
   private boolean authenticated;
   private boolean destroyed;
 
@@ -154,6 +156,23 @@ public final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
     }
   }
 
+  void bindAuthProbe(BooleanSupplier probe) {
+    this.authProbe = probe;
+    if (!this.authenticated && !this.destroyed && probe != null && probe.getAsBoolean()) {
+      this.markAuthenticated();
+    }
+  }
+
+  static void bindAuthProbe(Channel channel, BooleanSupplier probe) {
+    if (channel == null) {
+      return;
+    }
+    ReadIdleHandler handler = channel.pipeline().get(ReadIdleHandler.class);
+    if (handler != null) {
+      handler.bindAuthProbe(probe);
+    }
+  }
+
   void markAuthenticated() {
     this.authenticated = true;
     if (this.preAuthDeadlineFuture != null) {
@@ -162,7 +181,7 @@ public final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
     }
   }
 
-  static void markAuthenticated(Channel channel) {
+  public static void markAuthenticated(Channel channel) {
     if (channel == null) {
       return;
     }
@@ -205,6 +224,10 @@ public final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
     if (this.destroyed || this.authenticated || !ctx.channel().isOpen()) {
       return;
     }
+    if (this.authProbe != null && this.authProbe.getAsBoolean()) {
+      this.markAuthenticated();
+      return;
+    }
     long count = PRE_AUTH_TIMEOUT_COUNT.incrementAndGet();
     log.warn(
         "[readIdle] 预认证截止超时 ({}ms, total={}) remote={} —— 强制断开",
@@ -238,6 +261,7 @@ public final class ReadIdleHandler extends ChannelInboundHandlerAdapter {
 
   private void destroy() {
     this.destroyed = true;
+    this.authProbe = null;
     if (this.timeoutFuture != null) {
       this.timeoutFuture.cancel(false);
       this.timeoutFuture = null;

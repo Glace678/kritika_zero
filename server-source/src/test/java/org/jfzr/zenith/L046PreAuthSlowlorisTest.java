@@ -329,12 +329,191 @@ public final class L046PreAuthSlowlorisTest {
     System.out.println("L046_case4_authenticated_cancels_deadline_and_full_buffer=PASS");
   }
 
+  // 场景 5：异步登录在 onPacket 返回后延迟写入 session.account("alice")：
+  // 5a) 静默超过 10s（推进至 12s）由 ReadIdleHandler 实时探针兜底不断线；
+  // 5b) 仅发心跳推进至 12s 不断线且恢复完整 40KB 缓冲上限；
+  // 5c) 出站写登录响应帧立即解除预认证定时并超过 12s 不断线；
+  // 5d) 反向对照：未设置账号的 GATEWAY 连接即使收到出站握手包并周期发心跳，10s 仍强断。
+  private static void testAsyncAuthSyncAndUnauthControl() {
+    byte[] loginFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, OP_LOGIN_SIM, new byte[16]);
+    byte[] hb = FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+    byte[] postAuthFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, OP_PROBE_SIM, new byte[8_192]);
+
+    // 5a) 异步设置账号后完全静默至 12s（无心跳、无出站写），依赖 authProbe 实时重检不断线，45s 读空闲仍生效。
+    {
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var probe = new AsyncAuthProbeHandler(Stage.GATEWAY);
+      var now = new AtomicLong();
+      var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe, now::get);
+      long beforeTimeouts = ReadIdleHandler.preAuthTimeoutCount();
+      var pipe = openFrozen(45, 10, now, conn);
+      try {
+        advance(pipe, now, 1);
+        pipe.writeInbound(Unpooled.wrappedBuffer(loginFrame));
+        require(probe.lastSession != null && probe.lastSession.account().isEmpty(), "async login should not auth synchronously");
+
+        // 模拟 authExecutor 在第 2 秒完成后回到 EventLoop 写入账号（无出站写、客户端静默）。
+        advance(pipe, now, 1);
+        probe.lastSession.account("alice");
+
+        // 推进至总计 12s（跨越 10s 预认证硬截止），连接必须保持活跃且 preAuthTimeoutCount 增量为 0。
+        advance(pipe, now, 10);
+        require(pipe.isActive() && sessions.size() == 1, "async-auth silent session killed by 10s pre-auth deadline");
+        require(
+            ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+            "async-auth silent session incremented preAuthTimeoutCount");
+
+        // 仍受 45s 正常读空闲保护：上次有效入站在 t=1s，推进 33s（总计 45s）存活，再推进 1s（总计 46s）断开。
+        advance(pipe, now, 33);
+        require(pipe.isActive(), "async-auth silent session closed before 45s read idle");
+        advance(pipe, now, 1);
+        require(!pipe.isActive() && sessions.size() == 0, "async-auth silent session did not close at 45s read idle");
+      } finally {
+        pipe.finishAndReleaseAll();
+      }
+    }
+
+    // 5b) 异步设置账号后客户端仅发心跳推进至 12s，不断线、心跳续命且 4 KiB 缓冲上限解除。
+    {
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var probe = new AsyncAuthProbeHandler(Stage.GATEWAY);
+      var now = new AtomicLong();
+      var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe, now::get);
+      long beforeTimeouts = ReadIdleHandler.preAuthTimeoutCount();
+      var pipe = openFrozen(45, 10, now, conn);
+      try {
+        advance(pipe, now, 1);
+        pipe.writeInbound(Unpooled.wrappedBuffer(loginFrame));
+        advance(pipe, now, 1);
+        probe.lastSession.account("alice");
+
+        // 每 3 秒仅发心跳，推进至总计 14s（跨越 10s 截止点）。
+        for (int step = 0; step < 4; step++) {
+          advance(pipe, now, 3);
+          ByteBuf hbBuf = Unpooled.wrappedBuffer(hb);
+          pipe.writeInbound(hbBuf);
+          require(hbBuf.refCnt() == 0, "async-auth heartbeat ByteBuf leaked");
+          require(pipe.isActive(), "async-auth heartbeat session closed at step " + step);
+        }
+        require(
+            ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+            "async-auth heartbeat session incremented preAuthTimeoutCount");
+
+        // 8KB 帧（> 4096B 预认证上限，且在 GATEWAY 16KB/s 速率上限内）应被放行。
+        pipe.writeInbound(Unpooled.wrappedBuffer(postAuthFrame));
+        require(pipe.isActive() && probe.packets.get() == 2, "async-auth session rejected 8KB post-auth frame");
+      } finally {
+        pipe.finishAndReleaseAll();
+      }
+    }
+
+    // 5c) 异步设置账号后下发登录响应批（出站 write()），立即同步认证状态，静默至 12s 不断线。
+    {
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var probe = new AsyncAuthProbeHandler(Stage.GATEWAY);
+      var now = new AtomicLong();
+      var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe, now::get);
+      long beforeTimeouts = ReadIdleHandler.preAuthTimeoutCount();
+      var pipe = openFrozen(45, 10, now, conn);
+      try {
+        advance(pipe, now, 1);
+        pipe.writeInbound(Unpooled.wrappedBuffer(loginFrame));
+        advance(pipe, now, 1);
+        probe.lastSession.account("alice");
+
+        // 模拟 GatewayHandler.completeAuthenticatedLogOn() 下发登录响应。
+        pipe.writeAndFlush(Unpooled.wrappedBuffer(new byte[] {0x06, 0x00, 0x01, 0x02, 0x03, 0x04}));
+        ByteBuf outbound = pipe.readOutbound();
+        require(outbound != null, "expected outbound login response frame");
+        outbound.release();
+
+        // 推进至总计 12s（跨越 10s 截止点），连接保持活跃且 preAuthTimeoutCount 增量为 0。
+        advance(pipe, now, 10);
+        require(pipe.isActive() && sessions.size() == 1, "async-auth outbound-write session killed at 10s");
+        require(
+            ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts,
+            "async-auth outbound-write session incremented preAuthTimeoutCount");
+      } finally {
+        pipe.finishAndReleaseAll();
+      }
+    }
+
+    // 5d) 反向对照：未设置账号的 GATEWAY 连接即使收到出站写并周期发心跳，10s 仍强断且计数 +1。
+    {
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var probe = new AsyncAuthProbeHandler(Stage.GATEWAY);
+      var now = new AtomicLong();
+      var conn = new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, probe, now::get);
+      long beforeTimeouts = ReadIdleHandler.preAuthTimeoutCount();
+      var pipe = openFrozen(45, 10, now, conn);
+      try {
+        // 模拟服务端下发 WhoAreYou 握手包，不应误判为已认证。
+        pipe.writeAndFlush(Unpooled.wrappedBuffer(new byte[] {0x06, 0x00, 0x10, 0x20, 0x30, 0x40}));
+        ByteBuf outbound = pipe.readOutbound();
+        require(outbound != null, "expected outbound handshake frame");
+        outbound.release();
+
+        for (int sec = 1; sec <= 9; sec++) {
+          advance(pipe, now, 1);
+          ByteBuf hbBuf = Unpooled.wrappedBuffer(hb);
+          pipe.writeInbound(hbBuf);
+          require(hbBuf.refCnt() == 0, "unauth heartbeat ByteBuf leaked");
+          require(pipe.isActive(), "unauth GATEWAY closed before 10s at sec " + sec);
+        }
+        advance(pipe, now, 1);
+        require(!pipe.isActive(), "unauth GATEWAY survived past 10s pre-auth deadline via heartbeats");
+        require(
+            ReadIdleHandler.preAuthTimeoutCount() == beforeTimeouts + 1,
+            "unauth GATEWAY did not increment preAuthTimeoutCount");
+        require(
+            sessions.size() == 0 && conn.accCapacity() == 0 && conn.bufferedBytes() == 0,
+            "unauth GATEWAY close leaked session or acc");
+      } finally {
+        pipe.finishAndReleaseAll();
+      }
+    }
+    System.out.println("L046_case5_async_auth_sync_and_unauth_control=PASS");
+  }
+
   private static void restoreProperty(String key, String previous) {
     if (previous == null) {
       System.clearProperty(key);
     } else {
       System.setProperty(key, previous);
     }
+  }
+
+  private static final class AsyncAuthProbeHandler implements StageHandler.DisconnectObserver {
+    private final Stage stage;
+    private final AtomicInteger packets = new AtomicInteger();
+    private Session lastSession;
+
+    private AsyncAuthProbeHandler(Stage stage) {
+      this.stage = stage;
+    }
+
+    @Override
+    public Stage stage() {
+      return stage;
+    }
+
+    @Override
+    public void onConnect(Session session) {
+      this.lastSession = session;
+    }
+
+    @Override
+    public void onPacket(Session session, Packet packet) {
+      this.lastSession = session;
+      this.packets.incrementAndGet();
+    }
+
+    @Override
+    public void onDisconnect(Session session) {}
   }
 
   private static final class ProbeStageHandler implements StageHandler.DisconnectObserver {
@@ -372,6 +551,7 @@ public final class L046PreAuthSlowlorisTest {
     testPreAuthSlowDripDeadlineAndAccCap();
     testReaderIdleSafeFallbackAndForcedInstall();
     testAuthenticatedCancelsDeadlineAndRestoresFullBuffer();
+    testAsyncAuthSyncAndUnauthControl();
     System.out.println("L046PreAuthSlowlorisTest ALL PASS");
   }
 }

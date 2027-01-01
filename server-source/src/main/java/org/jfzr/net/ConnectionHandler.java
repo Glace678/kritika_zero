@@ -5,8 +5,9 @@
 package org.jfzr.net;
 
 import io.netty.buffer.ByteBuf;
+import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelPromise;
 import io.netty.util.ReferenceCountUtil;
 import io.netty.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -23,7 +24,7 @@ import org.jfzr.util.Hex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
+public final class ConnectionHandler extends ChannelDuplexHandler {
   private static final Logger log = LoggerFactory.getLogger(ConnectionHandler.class);
   public static final int PRE_AUTH_MAX_ACC_BYTES = 4096;
   static final String PROP_WORLD_STATUS_MAX_LIFETIME_SEC = "jfzr.net.worldStatusMaxLifetimeSec";
@@ -183,6 +184,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     this.accLen = 0;
     this.lastRxAtNanos = this.nanoClock.getAsLong();
     log.info("[{}] 客户端接入 {}", this.stage.label(), this.session.remote());
+    ReadIdleHandler.bindAuthProbe(
+        channelContext.channel(),
+        this.stage == Stage.WORLD_STATUS ? null : this::isSessionAuthenticated);
     this.handler.onConnect(this.session);
     this.syncAuthenticationState();
     if (!this.closed) {
@@ -243,6 +247,9 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
       if (!this.isDispatchOpen()) {
         this.discardBuffered();
         return;
+      }
+      if (!this.authenticated) {
+        this.syncAuthenticationState();
       }
       int readableBytes = inputBuffer.readableBytes();
       if (readableBytes <= 0) {
@@ -455,11 +462,30 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
         && (this.session == null || this.session.account().isEmpty());
   }
 
+  private boolean isSessionAuthenticated() {
+    return !this.closed
+        && this.session != null
+        && !this.session.isRevoked()
+        && !this.isPreAuthStage();
+  }
+
   private void syncAuthenticationState() {
-    if (!this.authenticated && !this.isPreAuthStage()) {
+    if (this.authenticated || this.closed || this.session == null) {
+      return;
+    }
+    if (!this.isPreAuthStage()) {
       this.authenticated = true;
       ReadIdleHandler.markAuthenticated(this.session.channel());
     }
+  }
+
+  @Override
+  public void write(ChannelHandlerContext channelContext, Object message, ChannelPromise promise)
+      throws Exception {
+    if (!this.authenticated) {
+      this.syncAuthenticationState();
+    }
+    channelContext.write(message, promise);
   }
 
   private int effectiveMaxAccBytes() {
@@ -468,6 +494,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
   }
 
   private boolean handleHeartbeat(int frameLength) {
+    this.syncAuthenticationState();
     if (this.isPreAuthStage()) {
       return false;
     }
