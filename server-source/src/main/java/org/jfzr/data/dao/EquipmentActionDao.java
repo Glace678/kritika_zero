@@ -18,6 +18,7 @@ import org.jfzr.data.Database;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.EquipmentActionCodec;
+import org.jfzr.redteam.guards.L063_EquipmentIdentificationGuard;
 import org.jfzr.util.SlotKey;
 
 public final class EquipmentActionDao {
@@ -262,6 +263,8 @@ public final class EquipmentActionDao {
           throw new IllegalArgumentException("Equipment part mismatch");
         }
         validateRequirements(rows, validateKey);
+        L063_EquipmentIdentificationGuard.requireIdentifiedForEquip(
+            connection, validateId, invRow.id());
         String bindType = rows.getString(7);
         return bindType != null && "BIND_ON_EQUIP".equalsIgnoreCase(bindType.trim());
       }
