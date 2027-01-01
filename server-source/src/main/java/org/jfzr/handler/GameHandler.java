@@ -323,6 +323,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         this.pendingHandovers.put(accountKey, clientSession);
       }
       this.ctx.loginFrames().revokeSwitchTickets(account);
+      this.ctx.sessions().revokeAccountSessions(account, Stage.GATEWAY);
     }
     closeEvictedSessions(accountKey, clientSession, syncEvicted);
     if (asyncEvicted.isEmpty()) {

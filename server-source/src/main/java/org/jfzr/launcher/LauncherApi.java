@@ -318,17 +318,23 @@ public final class LauncherApi implements AutoCloseable {
     if (sessionToken == null || sessionToken.isEmpty()) {
       return;
     }
+    String accountToRevoke;
     synchronized (this.credentialLock) {
       LauncherApi.Credential removed = this.sessions.remove(sessionToken);
       if (removed == null) {
         return;
       }
-      String canonical = normalizeAccount(removed.account());
+      accountToRevoke = removed.account();
+      String canonical = normalizeAccount(accountToRevoke);
       this.accountSessions.remove(canonical, sessionToken);
       String oldTicket = this.localLaunches.remove(canonical);
       if (oldTicket != null) {
         this.tickets.remove(oldTicket);
       }
+    }
+    if (this.ctx != null) {
+      this.ctx.loginFrames().revokeSwitchTickets(accountToRevoke);
+      this.ctx.sessions().revokeAccountSessions(accountToRevoke);
     }
   }
 
