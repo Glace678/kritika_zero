@@ -568,8 +568,8 @@ public final class SoloGuildProgress {
   public static org.jfzr.data.dao.GuildDao.SkillLifecycleResult resetGuildSkills(
       Connection conn, long characterId, String requestedGuildId, long nowMs) throws SQLException {
     var actor = org.jfzr.data.dao.GuildDao.loadOfficerGuild(conn, characterId, requestedGuildId);
-    if (actor == null) {
-      return failLifecycle(null);
+    if (actor == null || actor.master() != characterId || !"MASTER".equals(actor.grade())) {
+      return failLifecycle(actor);
     }
     long resetCost = org.jfzr.data.dao.GuildDao.skillResetGoldCost(conn);
     if (resetCost > 0L && !org.jfzr.data.dao.GuildDao.debitCharacterGold(conn, characterId, resetCost)) {
