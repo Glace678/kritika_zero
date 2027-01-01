@@ -433,14 +433,28 @@ final class ConsoleData {
                         + "ORDER BY id DESC LIMIT 100"));
   }
 
-  private static HashedFile hashBoundedRegularFile(Path file, long maxBytes) throws Exception {
-    if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+  private static Path requireRealRegularFile(Path file) throws Exception {
+    Path normalized;
+    try {
+      normalized = org.jfzr.redteam.guards.L075_PathSymlinkGuard.assertNoAncestorSymlink(file);
+    } catch (IllegalArgumentException rejected) {
+      throw new IllegalArgumentException("manifest_unavailable", rejected);
+    }
+    if (!Files.isRegularFile(normalized, LinkOption.NOFOLLOW_LINKS)) {
       throw new IllegalArgumentException("file_unavailable");
     }
+    if (!normalized.equals(normalized.toRealPath())) {
+      throw new IllegalArgumentException("manifest_unavailable");
+    }
+    return normalized;
+  }
+
+  private static HashedFile hashBoundedRegularFile(Path file, long maxBytes) throws Exception {
+    Path normalized = requireRealRegularFile(file);
     MessageDigest digest = MessageDigest.getInstance("SHA-256");
     byte[] buffer = new byte[8192];
     long totalBytes = 0L;
-    try (var in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+    try (var in = Files.newInputStream(normalized, LinkOption.NOFOLLOW_LINKS)) {
       int read;
       while ((read = in.read(buffer)) != -1) {
         totalBytes += read;
@@ -449,6 +463,9 @@ final class ConsoleData {
         }
         digest.update(buffer, 0, read);
       }
+    }
+    if (!normalized.equals(normalized.toRealPath())) {
+      throw new IllegalArgumentException("manifest_unavailable");
     }
     return new HashedFile(HexFormat.of().formatHex(digest.digest()), totalBytes);
   }
