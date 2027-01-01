@@ -291,7 +291,17 @@ public final class JewelRuleCatalog {
       long gold = parseLong(field(entry, "GoldCost"), -1L);
       String outputId = field(entry, "OutputJewelId");
       int outputCount = parseInt(field(entry, "OutputCount"), 0);
-      int outputTab = resolveOutputTab(field(entry, "OutputTab"));
+      String rawOutputTab = field(entry, "OutputTab");
+      int outputTab;
+      try {
+        outputTab = resolveOutputTab(rawOutputTab);
+      } catch (IllegalArgumentException ex) {
+        log.warn(
+            "Skipping jewel combine recipe {} with invalid OutputTab '{}'",
+            recipeId.isEmpty() ? inputId : recipeId,
+            rawOutputTab);
+        continue;
+      }
       if (inputId.isEmpty() || outputId.isEmpty() || inputCount <= 0 || outputCount <= 0
           || matCount < 0 || gold < 0L) {
         continue;
@@ -305,13 +315,13 @@ public final class JewelRuleCatalog {
 
   private static int resolveOutputTab(String raw) {
     if (raw == null || raw.isEmpty()) {
-      return InventoryTabIndex.of("JEWEL_TAB");
+      return InventoryTabIndex.ofStrict("JEWEL_TAB");
     }
     int parsed = parseInt(raw, -1);
-    if (parsed >= 0 && parsed < InventoryTabIndex.TAB_COUNT) {
+    if (InventoryTabIndex.isValidNamedTab(parsed)) {
       return parsed;
     }
-    return InventoryTabIndex.of(raw.toUpperCase(Locale.ROOT));
+    return InventoryTabIndex.ofStrict(raw);
   }
 
   private static Element readOptionalXml(Path dbDir, String relativePath) {

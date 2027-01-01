@@ -23,7 +23,7 @@ import org.jfzr.util.InventoryTabIndex;
 
 public final class EnhanceSync {
   private static final int MAX_RUNE_ENTRIES = 8;
-  private static final int EQUIPMENT_TAB = InventoryTabIndex.of("EQUIPMENT_TAB");
+  private static final int EQUIPMENT_TAB = InventoryTabIndex.ofStrict("EQUIPMENT_TAB");
 
   public record ConsumedRune(long inventoryId, int tab, int slot, String itemId, int usedCount, int remaining) {}
 
@@ -80,8 +80,8 @@ public final class EnhanceSync {
       int targetScope = (int) reader.u32();
       int protectByte = reader.u8();
       if (protectByte > 1
-          || materialTab < -1
-          || materialTab >= InventoryTabIndex.TAB_COUNT
+          || !InventoryTabIndex.isValidNamedTab(tab)
+          || (materialTab != -1 && !InventoryTabIndex.isValidNamedTab(materialTab))
           || targetScope < -1
           || targetScope > 1) {
         return null;
@@ -312,9 +312,10 @@ public final class EnhanceSync {
       throws SQLException {
     if (db == null
         || characterId <= 0
-        || tab < 0
+        || !InventoryTabIndex.isValidNamedTab(tab)
         || (!worn && tab != EQUIPMENT_TAB)
         || slot < 0
+        || (materialTab != -1 && !InventoryTabIndex.isValidNamedTab(materialTab))
         || stoneSlot < 0
         || stoneId == null
         || stoneId.isBlank()) {
