@@ -23,6 +23,9 @@ public final class GuildMigration {
   private static final List<String> GUILD_FIELDS = List.of(
       "DefaultMaxGuildMember", "CostToCreateGuild", "GuildCreatableLevel", "MaxGuildIdLength",
       "MaxPromotion", "MaxApplicantCount", "MaxNoticeTitle", "MaxNoticeContent");
+  private static final String DEFAULT_SKILL_EXTEND_GOLD = "10000";
+  private static final String DEFAULT_SKILL_RESET_GOLD = "20000";
+  private static final String DEFAULT_RENAME_GOLD = "50000";
 
   private GuildMigration() {}
 
@@ -153,7 +156,30 @@ public final class GuildMigration {
     rules.add(new Rule("novice_notice_content", locale(connection, novice.value("NoticeDesc")), translated));
     rules.add(new Rule("novice_join_level", "1", "user/T10 (overrides client minimum 3)"));
     rules.add(new Rule("novice_leave_level", "50", "user/T10"));
+    rules.add(feeRule(guild, "guild_skill_extend_gold", DEFAULT_SKILL_EXTEND_GOLD,
+        "CostToExtendGuildSkill", "GuildSkillExtendGoldCost"));
+    rules.add(feeRule(guild, "guild_skill_reset_gold", DEFAULT_SKILL_RESET_GOLD,
+        "CostToResetGuildSkill", "GuildSkillResetGoldCost"));
+    rules.add(feeRule(guild, "guild_rename_gold", DEFAULT_RENAME_GOLD,
+        "CostToChangeGuildId", "CostToRenameGuild", "GuildRenameGoldCost"));
     saveMissingRules(connection, rules);
+  }
+
+  private static Rule feeRule(
+      QuestRulesDao.Value guild, String key, String fallback, String... xmlFields) {
+    for (String xmlField : xmlFields) {
+      String raw = guild.value(xmlField);
+      if (raw != null && !raw.isBlank()) {
+        try {
+          if (Long.parseLong(raw.trim()) > 0L) {
+            return new Rule(key, raw.trim(), "GuildInfo.xml");
+          }
+        } catch (NumberFormatException ignored) {
+          // Fall back to default when XML value is non-numeric.
+        }
+      }
+    }
+    return new Rule(key, fallback, "guild/default");
   }
 
   private static void reconcileNoviceGuild(Statement statement) throws SQLException {

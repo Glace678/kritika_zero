@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.GuildDao;
@@ -23,14 +24,21 @@ import org.jfzr.protocol.GuildCodec;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.pvp.GuildRankStore;
 import org.jfzr.session.Session;
 
 public final class GuildSync {
+  private record GoldSyncKey(String dbKey, long guildId) {}
+
+  private record PendingGoldSync(long characterId, long oldGold, long newGold) {}
+
   private static final Map<Database, GameContext> CONTEXTS =
       Collections.synchronizedMap(new WeakHashMap<>());
+  private static final ConcurrentHashMap<GoldSyncKey, PendingGoldSync> PENDING_GOLD_SYNCS =
+      new ConcurrentHashMap<>();
 
   private GuildSync() {}
 
@@ -151,7 +159,7 @@ public final class GuildSync {
         "IsNoviceGuild",
         inputGuild != null && inputGuild.novice() ? 1L : 0L,
         "GuildCompetition",
-        GuildRankStore.readGuildCompetitionPoints(
+        clampedCompetitionPoints(
             gameContext.database(), inputGuild == null ? 0L : inputGuild.oid()),
         "Siege",
         siege.stats(),
@@ -183,8 +191,9 @@ public final class GuildSync {
       overlayMemberSiege(context.database(), member.guild(), member.character(), fields);
       fields.put(
           "WeeklyContributionWarPoint",
-          GuildRankStore.readMemberWeeklyWarPoint(
-              context.database(), member.guild(), member.character()));
+          clampU31(
+              GuildRankStore.readMemberWeeklyWarPoint(
+                  context.database(), member.guild(), member.character())));
       long bossPoint = clampU31(
           new GuildDao(context.database()).bossPoint(member.guild(), member.character()));
       fields.put("BossPoint", bossPoint);
@@ -329,15 +338,34 @@ public final class GuildSync {
     refreshGuild(gameContext, guildOid);
   }
 
+  public static void recordPendingGoldSync(
+      Connection conn, long guildId, long characterId, long oldGold, long newGold) {
+    if (conn == null || guildId <= 0L || characterId <= 0L) {
+      return;
+    }
+    try {
+      String url = conn.getMetaData().getURL();
+      if (url != null && !url.isBlank()) {
+        PENDING_GOLD_SYNCS.put(
+            new GoldSyncKey(url, guildId), new PendingGoldSync(characterId, oldGold, newGold));
+      }
+    } catch (SQLException ignored) {
+      // Best-effort post-commit sync key capture.
+    }
+  }
+
   public static void refreshGuild(Database database, long refreshGuildId) {
     GameContext ctx = database == null ? null : CONTEXTS.get(database);
     if (ctx != null && refreshGuildId > 0L) {
       refreshGuild(ctx, refreshGuildId);
+    } else if (database != null && refreshGuildId > 0L) {
+      PENDING_GOLD_SYNCS.remove(goldSyncKey(database, refreshGuildId));
     }
   }
 
   public static void refreshGuild(GameContext gameContext, long refreshGuildId) {
     registerContext(gameContext);
+    flushPendingGoldSync(gameContext, refreshGuildId);
     var dao = new GuildDao(gameContext.database());
     for (Session member : gameContext.sessions().all()) {
       if (member.characterId() <= 0) {
@@ -587,6 +615,40 @@ public final class GuildSync {
         return rs.next();
       }
     }
+  }
+
+  private static GoldSyncKey goldSyncKey(Database database, long guildId) {
+    return new GoldSyncKey("jdbc:sqlite:" + database.file(), guildId);
+  }
+
+  private static void flushPendingGoldSync(GameContext gameContext, long guildId) {
+    if (gameContext == null || gameContext.database() == null || guildId <= 0L) {
+      return;
+    }
+    PendingGoldSync pending = PENDING_GOLD_SYNCS.remove(goldSyncKey(gameContext.database(), guildId));
+    if (pending == null) {
+      return;
+    }
+    CharacterDao.Character character = gameContext.characters().findById(pending.characterId());
+    if (character == null) {
+      return;
+    }
+    Packet goldPacket = new Packet(
+        9317,
+        ProgressionSync.playerInfo(
+            character.name(), 3, character.gold(), pending.oldGold(), 0));
+    for (Session session : gameContext.sessions().all()) {
+      if ((long) session.characterId() == pending.characterId()) {
+        gameContext.sendRaw(session, goldPacket);
+      }
+    }
+  }
+
+  private static Map<String, Object> clampedCompetitionPoints(Database database, long guildId) {
+    Map<String, Object> raw = GuildRankStore.readGuildCompetitionPoints(database, guildId);
+    long ratingPoint = clampU31(raw.get("RatingPoint") instanceof Number n ? n.longValue() : 0L);
+    long warPoint = clampU31(raw.get("WarPoint") instanceof Number n ? n.longValue() : 0L);
+    return m("RatingPoint", ratingPoint, "WarPoint", warPoint);
   }
 
   public static long clampU31(long value) {
