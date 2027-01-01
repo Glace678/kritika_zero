@@ -26,6 +26,7 @@ final class P12StockSyncSender {
   static final class PostCommitSync {
     private boolean walletDirty;
     private boolean cashDirty;
+    private boolean wearDirty;
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
@@ -65,6 +66,9 @@ final class P12StockSyncSender {
           instanceof P12StockSaveBridge.VillageTravelSync travel) {
         villageTravel = travel;
       }
+      if (Boolean.TRUE.equals(overrides.remove(P12StockSaveBridge.WEAR_SYNC_KEY))) {
+        wearDirty = true;
+      }
       collectEquipStatusRefresh(overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY));
     }
 
@@ -78,6 +82,13 @@ final class P12StockSyncSender {
 
     void flush(GameContext context, Session clientSession) {
       syncAfterCommit(context, clientSession, walletDirty, cashDirty, syncedSlots);
+      if (wearDirty
+          && context != null
+          && clientSession != null
+          && clientSession.channel() != null
+          && WearSync.selected(context, clientSession)) {
+        WearSync.publish(context, clientSession);
+      }
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
       }
