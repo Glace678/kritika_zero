@@ -6,6 +6,7 @@
 package org.jfzr.data;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -150,6 +151,11 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
       children.add(localStatement);
       return statement(localStatement, localStatement instanceof java.sql.PreparedStatement, key);
     }
+    if (currentName.equals("getMetaData") && owner.isReadOnlySnapshot()) {
+      reusable = false;
+      DatabaseMetaData meta = (DatabaseMetaData) call(physical, method, args);
+      return meta == null ? null : wrapMetaData(meta);
+    }
     if (!currentName.equals("getAutoCommit")
         && !currentName.equals("isValid")
         && !currentName.equals("isReadOnly")) {
@@ -212,6 +218,60 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
     return prepared
         ? proxy(java.sql.PreparedStatement.class, guard)
         : proxy(Statement.class, guard);
+  }
+
+  private DatabaseMetaData wrapMetaData(DatabaseMetaData metaData) {
+    return proxy(
+        DatabaseMetaData.class,
+        (mh, mm, ma) -> {
+          String mn = mm.getName();
+          if (mm.getDeclaringClass() == Object.class) {
+            return identity(mh, mn, ma);
+          }
+          live();
+          if (mn.equals("getConnection")) {
+            return connection;
+          }
+          if (mn.equals("unwrap")) {
+            throw rejectReadOnlySql("Read-only snapshot does not allow DatabaseMetaData.unwrap");
+          }
+          Object result = call(metaData, mm, ma);
+          return result instanceof ResultSet rs ? wrapMetaDataResultSet(rs) : result;
+        });
+  }
+
+  private ResultSet wrapMetaDataResultSet(ResultSet rs) {
+    boolean[] rsClosed = {false};
+    return proxy(
+        ResultSet.class,
+        (rh, rm, ra) -> {
+          String rn = rm.getName();
+          if (rm.getDeclaringClass() == Object.class) {
+            return identity(rh, rn, ra);
+          }
+          boolean stale = done || rsClosed[0];
+          if (rn.equals("isClosed")) {
+            return stale || rs.isClosed();
+          }
+          if (rn.equals("close")) {
+            if (stale) {
+              return null;
+            }
+            rsClosed[0] = true;
+            return call(rs, rm, ra);
+          }
+          live();
+          if (stale) {
+            throw new SQLException("Result set lease is closed");
+          }
+          if (rn.equals("getStatement")) {
+            return null;
+          }
+          if (rn.equals("unwrap")) {
+            throw rejectReadOnlySql("Read-only snapshot does not allow ResultSet.unwrap");
+          }
+          return call(rs, rm, ra);
+        });
   }
 
   private final class Guard implements java.lang.reflect.InvocationHandler {
@@ -313,8 +373,13 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
         clean = false;
       }
 
-      if (currentName.equals("unwrap")
-          || currentName.equals("setQueryTimeout")
+      if (currentName.equals("unwrap")) {
+        clean = false;
+        reusable = false;
+        if (owner.isReadOnlySnapshot()) {
+          throw rejectReadOnlySql("Read-only snapshot does not allow Statement.unwrap");
+        }
+      } else if (currentName.equals("setQueryTimeout")
           || currentName.equals("closeOnCompletion")
           || currentName.endsWith("Batch")) {
         reusable = false;
@@ -385,6 +450,9 @@ final class DatabaseLease implements java.lang.reflect.InvocationHandler {
             if (rn.equals("unwrap")) {
               clean = false;
               reusable = false;
+              if (owner.isReadOnlySnapshot()) {
+                throw rejectReadOnlySql("Read-only snapshot does not allow ResultSet.unwrap");
+              }
             }
             return call(rs, rm, ra);
           });
