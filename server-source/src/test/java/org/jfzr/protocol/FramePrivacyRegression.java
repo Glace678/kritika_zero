@@ -17,10 +17,20 @@ public final class FramePrivacyRegression {
   private static final int[] ALL_SENSITIVE_OPCODES = {
     // 原有 11 个敏感操作码
     0x712B, 0x57B6, 0x706C, 0xB685, 0x80EA, 0xF969, 0x0867, 0x9CCC, 0xCB66, 0x3096, 0x28F6,
-    // 新增 4 个二级密码操作码（OP_CREATE/CHANGE/AUTH/DELETE_SECOND_PWD）
+    // 二级密码操作码（创建/修改/校验/删除）
     0x22E7, 0x85BE, 0x9E2C, 0xD30B,
-    // 新增 3 个邮件操作码（MailSend / MailList S2C / MailList C2S）
-    0x59D4, 0x95D3, 0xF150
+    // 邮件操作码（MailSend / MailList S2C / MailList C2S）
+    0x59D4, 0x95D3, 0xF150,
+    // 验证码签发与校验（IssueCaptcha / ValidateCaptcha C2S & S2C）
+    0x8A67, 0xABA7, 0xAA4C,
+    // 安全键盘请求与种子（RequestCreateSecurityKeyboard S2C & C2S）
+    0x12FF, 0x841D,
+    // OTP 登录与 WhoAreYou 握手密钥
+    0xADFC, 0x945D,
+    // 二级密码重置与取消（RequestResetSecondPassword / DeleteSecondPasswordByReset）
+    0x6995, 0x3B22,
+    // 邮件发送回执（MailSend S2C）
+    0xE628
   };
 
   private FramePrivacyRegression() {}
@@ -33,7 +43,7 @@ public final class FramePrivacyRegression {
   }
 
   private static void verifySensitiveOpcodes() {
-    assertEquals(18, ALL_SENSITIVE_OPCODES.length, "敏感操作码总数应为 18");
+    assertEquals(28, ALL_SENSITIVE_OPCODES.length, "敏感操作码总数应为 28");
     byte[] secretPayload = "SecondPwd#2026-SecretMail".getBytes(StandardCharsets.UTF_8);
 
     withDiagnosticsFrames(
@@ -45,6 +55,10 @@ public final class FramePrivacyRegression {
                 "[redacted]",
                 FramePrivacy.preview(op, secretPayload),
                 "开启诊断时敏感明文应脱敏: " + hexOp(op));
+            assertEquals(
+                "[redacted]",
+                FramePrivacy.preview(op, new byte[0]),
+                "开启诊断时敏感空数组负载应脱敏: " + hexOp(op));
             assertEquals(
                 "[redacted]",
                 FramePrivacy.preview(op, null),
@@ -60,6 +74,10 @@ public final class FramePrivacyRegression {
                 "[redacted]",
                 FramePrivacy.preview(op, secretPayload),
                 "关闭诊断时敏感明文仍应返回 [redacted]: " + hexOp(op));
+            assertEquals(
+                "[redacted]",
+                FramePrivacy.preview(op, new byte[0]),
+                "关闭诊断时敏感空数组负载仍应返回 [redacted]: " + hexOp(op));
             assertEquals(
                 "[redacted]",
                 FramePrivacy.preview(op, null),
