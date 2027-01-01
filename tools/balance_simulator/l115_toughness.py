@@ -40,6 +40,8 @@ def toughness_native_loss(
     for token in (physical or "").strip().split():
         if token and token.upper() != "NONE":
             amount *= float(values.get(f"TG_PhysicalDmgRate_{token.upper()}", 1.0))
+    if not math.isfinite(amount) or amount <= 0.0:
+        return 0.0
     armor = float(values.get("TG_SetArmor", 0.0))
     if armor > 0.0:
         amount = max(0.1, amount - armor)

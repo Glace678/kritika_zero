@@ -51,6 +51,8 @@ def _reference_java_native_loss(
 ) -> float:
     """独立对照 ToughnessDamageFormula.nativeLoss 运算顺序。"""
     amount = rate * 100.0 * element * physical
+    if not math.isfinite(amount) or amount <= 0.0:
+        return 0.0
     if armor > 0.0:
         amount = max(0.1, amount - armor)
     if ignored > 0.0 and amount <= ignored:
@@ -125,26 +127,59 @@ def test_audit_non_finite_injection_100_percent_detection(bad_values, bad_hits) 
 
 
 def test_audit_negative_rate_armor_inversion_100_percent_detection() -> None:
-    """边界审计 2：负元素/物理倍率在 TG_SetArmor > 0 时反转为 +0.1 必须 100% 检出。"""
+    """边界审计 2：PR #788 早退后负倍率扣韧为 0.0，仍检出配置告警并标注旧版护甲反演风险。"""
     values = {
         "TG_SetArmor": "20",
         "TG_ElementalDmgRate_FIRE": "-1.5",
         "TG_PhysicalDmgRate_SMASH": "-2.0",
     }
     fire_hit = ToughnessHit(1, 0, 1.0, 100.0, element="FIRE", physical="NONE", hit_type=HitType.SKILL)
-    # 复现服务端原生漏洞：-150 - 20 = -170，经 max(0.1, -170) 反转为 +0.1
-    assert native_loss(values, fire_hit) == pytest.approx(0.1, rel=1e-9)
+    # 对齐 PR #788 ToughnessDamageFormula.nativeLoss：负倍率在护甲扣减前早退返回 0.0
+    assert native_loss(values, fire_hit) == 0.0
 
     issues = audit_negative_rate_inversion(values, [fire_hit])
     codes = {item.code for item in issues}
     assert "NEGATIVE_RATE_CONFIG" in codes
     assert "NEGATIVE_RATE_ARMOR_INVERSION" in codes
+    cfg = [item for item in issues if item.code == "NEGATIVE_RATE_CONFIG"]
+    assert all(item.severity == "ERROR" for item in cfg)
     inv = [item for item in issues if item.code == "NEGATIVE_RATE_ARMOR_INVERSION"]
-    assert all(item.details["inverted_loss"] == pytest.approx(0.1) for item in inv)
+    assert len(inv) == 3
+    assert all(item.severity == "WARNING" for item in inv)
+    assert all(item.details["actual_loss"] == 0.0 for item in inv)
+    assert all(item.details["legacy_inverted_loss"] == pytest.approx(0.1) for item in inv)
+    assert all(item.details["server_guarded"] is True for item in inv)
 
     # 正常正倍率应零告警
     clean_values = {"TG_SetArmor": "20", "TG_ElementalDmgRate_FIRE": "1.2", "TG_PhysicalDmgRate_SMASH": "0.8"}
     assert audit_negative_rate_inversion(clean_values, [fire_hit]) == []
+
+
+def test_native_loss_early_return_and_positive_armor_floor() -> None:
+    """验证 PR #788 非正/非有限早退以及正倍率下的护甲保底 0.1、忽略阈值、上限与 CRASH 乘区。"""
+    neg_values = {"TG_ElementalDmgRate_FIRE": "-1.0", "TG_SetArmor": "10.0"}
+    fire_hit = ToughnessHit(1, 0, 1.0, 100.0, element="FIRE", physical="NONE", hit_type=HitType.SKILL)
+    assert native_loss(neg_values, fire_hit) == 0.0
+
+    zero_rate_values = {"TG_ElementalDmgRate_FIRE": "0.0", "TG_SetArmor": "10.0"}
+    assert native_loss(zero_rate_values, fire_hit) == 0.0
+
+    armor_only = {"TG_SetArmor": "10.0"}
+    assert native_loss(armor_only, ToughnessHit(2, 0, 0.0, 100.0, element="FIRE")) == 0.0
+    assert native_loss(armor_only, ToughnessHit(3, 0, -0.5, 100.0, element="FIRE")) == 0.0
+    assert native_loss(armor_only, ToughnessHit(4, 0, float("nan"), 100.0, element="FIRE")) == 0.0
+    assert native_loss(armor_only, ToughnessHit(5, 0, float("inf"), 100.0, element="FIRE")) == 0.0
+    assert native_loss({"TG_ElementalDmgRate_FIRE": "1e308", "TG_SetArmor": "10.0"}, ToughnessHit(6, 0, 10.0, 100.0, element="FIRE")) == 0.0
+
+    # 正倍率下 0 < amount <= armor 仍走 max(0.1, amount - armor) 返回 0.1
+    small_positive = ToughnessHit(7, 0, 0.05, 100.0, element="FIRE", hit_type=HitType.SKILL)
+    assert native_loss({"TG_ElementalDmgRate_FIRE": "1.0", "TG_SetArmor": "10.0"}, small_positive) == pytest.approx(0.1)
+
+    # 忽略阈值、上限与 CRASH 乘区保持不变
+    assert native_loss({"TG_SetArmor": "10.0", "TG_SetIgnoreLessDmg": "0.1"}, small_positive) == 0.0
+    crash_hit = ToughnessHit(8, 0, 1.0, 100.0, element="FIRE", hit_type=HitType.CRASH)
+    crash_values = {"TG_SetArmor": "10.0", "TG_SetMaxDmg": "50.0", "TG_SuperArmorCrashRate": "2.0"}
+    assert native_loss(crash_values, crash_hit) == pytest.approx(100.0)
 
 
 @pytest.mark.parametrize(

@@ -171,9 +171,15 @@ def audit_non_finite_injection(
             continue
         if issues:
             continue
+        raw_amount = (
+            hit.skill_rate
+            * 100.0
+            * attribute_rate(values, "TG_ElementalDmgRate_", hit.element)
+            * attribute_rate(values, "TG_PhysicalDmgRate_", hit.physical)
+        )
         n_loss = native_loss(values, hit)
         f_loss = fallback_loss(active_policy.feedback, hit)
-        if not (math.isfinite(n_loss) and math.isfinite(f_loss)):
+        if not (math.isfinite(raw_amount) and math.isfinite(n_loss) and math.isfinite(f_loss)):
             issues.append(
                 BoundaryIssue("TOUGHNESS_NON_FINITE", "ERROR", f"hits[{idx}]", "扣韧计算溢出为 NaN/Inf")
             )
@@ -184,7 +190,7 @@ def audit_negative_rate_inversion(
     values: Mapping[str, str],
     hits: Sequence[ToughnessHit] = (),
 ) -> list[BoundaryIssue]:
-    """边界审计 2：检出负元素/物理/破防倍率，以及 TG_SetArmor > 0 时的 +0.1 反转扣韧。"""
+    """边界审计 2：检出负元素/物理/破防倍率，并在 TG_SetArmor > 0 时标注旧版护甲反演风险（服务端已早退防护）。"""
     armor = _safe_float(values.get("TG_SetArmor"), 0.0)
     armor_val = 0.0 if armor is None else armor
     issues = _audit_negative_rate_keys(values, armor_val)
@@ -205,16 +211,28 @@ def _audit_negative_rate_keys(values: Mapping[str, str], armor: float) -> list[B
         )
         if armor > 0.0 and key.startswith(RATE_PREFIXES):
             loss = native_loss(values, _probe_hit_for_rate_key(key))
-            if loss > 0.0:
-                issues.append(
-                    BoundaryIssue(
-                        "NEGATIVE_RATE_ARMOR_INVERSION",
-                        "ERROR",
-                        key,
-                        f"负倍率 {key}={val} 经护甲 TG_SetArmor={armor} 反转为正向扣韧 +{loss}",
-                        {"rate": val, "armor": armor, "inverted_loss": loss},
-                    )
+            guarded = loss <= 0.0
+            severity = "WARNING" if guarded else "ERROR"
+            msg = (
+                f"负倍率 {key}={val} 搭配护甲 TG_SetArmor={armor} 存在旧版护甲反演风险（服务端已早退防护，当前扣韧={loss}）"
+                if guarded
+                else f"负倍率 {key}={val} 经护甲 TG_SetArmor={armor} 反转为正向扣韧 +{loss}"
+            )
+            issues.append(
+                BoundaryIssue(
+                    "NEGATIVE_RATE_ARMOR_INVERSION",
+                    severity,
+                    key,
+                    msg,
+                    {
+                        "rate": val,
+                        "armor": armor,
+                        "actual_loss": loss,
+                        "legacy_inverted_loss": 0.1,
+                        "server_guarded": guarded,
+                    },
                 )
+            )
     return issues
 
 
@@ -232,16 +250,28 @@ def _audit_negative_hit_inversions(
         if e_rate is None or p_rate is None or (e_rate * p_rate) >= 0.0:
             continue
         loss = native_loss(values, hit)
-        if loss > 0.0:
-            issues.append(
-                BoundaryIssue(
-                    "NEGATIVE_RATE_ARMOR_INVERSION",
-                    "ERROR",
-                    f"hits[{idx}]",
-                    f"命中向量触发负倍率护甲保底反转为 +{loss}",
-                    {"element_rate": e_rate, "physical_rate": p_rate, "inverted_loss": loss},
-                )
+        guarded = loss <= 0.0
+        severity = "WARNING" if guarded else "ERROR"
+        msg = (
+            f"命中向量含负倍率且 TG_SetArmor={armor} > 0，存在旧版护甲反演风险（服务端已早退防护，当前扣韧={loss}）"
+            if guarded
+            else f"命中向量触发负倍率护甲保底反转为 +{loss}"
+        )
+        issues.append(
+            BoundaryIssue(
+                "NEGATIVE_RATE_ARMOR_INVERSION",
+                severity,
+                f"hits[{idx}]",
+                msg,
+                {
+                    "element_rate": e_rate,
+                    "physical_rate": p_rate,
+                    "actual_loss": loss,
+                    "legacy_inverted_loss": 0.1,
+                    "server_guarded": guarded,
+                },
             )
+        )
     return issues
 
 
