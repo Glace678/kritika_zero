@@ -14,13 +14,17 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
 import org.jfzr.feature.CollectionPassiveService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
@@ -41,7 +45,13 @@ public final class L013CrestCurveTable {
   };
   private static final double[] SLOT_UNIT_BONUS = {6.0, 4.0, 0.0025, 35.0};
 
-  private static final Map<Path, Map<String, Integer>> XML_STAR_CACHE = new ConcurrentHashMap<>();
+  private static final Logger LOG = LoggerFactory.getLogger(L013CrestCurveTable.class);
+
+  private record XmlCrestCatalog(Set<String> knownCrests, Map<String, Integer> explicitStars) {
+    static final XmlCrestCatalog EMPTY = new XmlCrestCatalog(Set.of(), Map.of());
+  }
+
+  private static final Map<Path, XmlCrestCatalog> XML_CATALOG_CACHE = new ConcurrentHashMap<>();
 
   public record CrestMeta(
       String crestId, int starTier, int maxEnhanceLevel, int maxSlotGrowth, long resetGoldCost) {}
@@ -166,10 +176,13 @@ public final class L013CrestCurveTable {
     if (crestId == null || crestId.isBlank() || !crestId.equals(crestId.strip())) {
       throw new IllegalArgumentException("Invalid crestId");
     }
-    Map<String, Integer> xmlStars = loadXmlStars(resourceRoot);
-    Integer star = xmlStars.get(crestId);
+    XmlCrestCatalog xmlCatalog = loadXmlCatalog(resourceRoot);
+    Integer star = xmlCatalog.explicitStars().get(crestId);
     if (star == null && connection != null) {
       star = resolveStarFromItemInfo(connection, crestId);
+    }
+    if (star == null && isKnownInCatalogue(resourceRoot, xmlCatalog, crestId)) {
+      star = MIN_STAR;
     }
     if (star == null) {
       throw new IllegalArgumentException("Unknown crestId: " + crestId);
@@ -184,23 +197,41 @@ public final class L013CrestCurveTable {
   }
 
   public static Map<String, Integer> loadXmlStars(String resourceRoot) {
-    if (resourceRoot == null || resourceRoot.isBlank()) {
-      return Map.of();
-    }
-    Path key = Path.of(resourceRoot).toAbsolutePath().normalize();
-    return XML_STAR_CACHE.computeIfAbsent(key, L013CrestCurveTable::parseXmlStars);
+    return loadXmlCatalog(resourceRoot).explicitStars();
   }
 
   public static void clearCache() {
-    XML_STAR_CACHE.clear();
+    XML_CATALOG_CACHE.clear();
   }
 
-  private static Map<String, Integer> parseXmlStars(Path root) {
+  private static XmlCrestCatalog loadXmlCatalog(String resourceRoot) {
+    if (resourceRoot == null || resourceRoot.isBlank()) {
+      return XmlCrestCatalog.EMPTY;
+    }
+    Path key = Path.of(resourceRoot).toAbsolutePath().normalize();
+    return XML_CATALOG_CACHE.computeIfAbsent(key, L013CrestCurveTable::parseXmlCatalog);
+  }
+
+  private static boolean isKnownInCatalogue(
+      String resourceRoot, XmlCrestCatalog xmlCatalog, String crestId) {
+    if (xmlCatalog.knownCrests().contains(crestId)) {
+      return true;
+    }
+    for (var entry : CollectionPassiveService.catalog(resourceRoot).values()) {
+      if (entry.category() == CollectionPassiveService.Category.CREST
+          && entry.registrations().contains(crestId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static XmlCrestCatalog parseXmlCatalog(Path root) {
     // Trigger CollectionPassiveService validation so malformed crest catalogs are consistently handled.
     CollectionPassiveService.catalog(root.toString());
     Path xmlPath = root.resolve("Common/Database/CrestCollectionInfo_CN.xml");
     if (!Files.isRegularFile(xmlPath)) {
-      return Map.of();
+      return XmlCrestCatalog.EMPTY;
     }
     try {
       String xml = readXmlText(xmlPath);
@@ -208,33 +239,48 @@ public final class L013CrestCurveTable {
       Element info = firstChild(doc.getDocumentElement(), "CrestCollectionInfo");
       Element crests = info == null ? null : firstChild(info, "Crests");
       if (crests == null) {
-        return Map.of();
+        return XmlCrestCatalog.EMPTY;
       }
-      Map<String, Integer> map = new LinkedHashMap<>();
+      Set<String> known = new LinkedHashSet<>();
+      Map<String, Integer> stars = new LinkedHashMap<>();
       for (Node n = crests.getFirstChild(); n != null; n = n.getNextSibling()) {
         if (n instanceof Element item && "item".equals(item.getTagName())) {
-          addCrestStarEntry(item, map);
+          addCrestStarEntry(item, known, stars);
         }
       }
-      return Collections.unmodifiableMap(map);
+      return new XmlCrestCatalog(
+          Collections.unmodifiableSet(known), Collections.unmodifiableMap(stars));
     } catch (Exception ex) {
       throw new IllegalStateException("Failed parsing CrestCollectionInfo_CN.xml", ex);
     }
   }
 
-  private static void addCrestStarEntry(Element item, Map<String, Integer> out) {
+  private static void addCrestStarEntry(
+      Element item, Set<String> knownOut, Map<String, Integer> starsOut) {
     Element keyEl = firstChild(item, "key");
     Element valEl = firstChild(item, "value");
     if (keyEl == null || valEl == null) {
       return;
     }
     String id = keyEl.getAttribute("value");
-    String raw = valEl.getAttribute("value");
-    if (id == null || id.isBlank() || raw == null || raw.isBlank()) {
+    if (id == null || id.isBlank()) {
       return;
     }
-    int parsed = Integer.parseInt(raw.trim());
-    out.put(id.strip(), clampStar(parsed));
+    String normalizedId = id.strip();
+    knownOut.add(normalizedId);
+    String raw = valEl.getAttribute("value");
+    if (raw == null || raw.isBlank()) {
+      return;
+    }
+    try {
+      int parsed = Integer.parseInt(raw.trim());
+      starsOut.put(normalizedId, clampStar(parsed));
+    } catch (NumberFormatException ex) {
+      LOG.warn(
+          "[l013] ignoring non-integer crest star value for crestId='{}': '{}'",
+          normalizedId,
+          raw);
+    }
   }
 
   private static Integer resolveStarFromItemInfo(Connection connection, String crestId)
@@ -242,9 +288,15 @@ public final class L013CrestCurveTable {
     if (!tableExists(connection, "ItemInfo")) {
       return null;
     }
+    boolean hasUseEffect = columnExists(connection, "ItemInfo", "UsableInfo_UseEffect");
     String sql =
-        "SELECT Grade FROM ItemInfo WHERE UsableInfo_Params_key='CrestId'"
-            + " AND UsableInfo_Params_value=? ORDER BY rowid LIMIT 1";
+        hasUseEffect
+            ? "SELECT Grade FROM ItemInfo WHERE UsableInfo_Params_key='CrestId'"
+                + " AND UsableInfo_Params_value=?"
+                + " AND (UsableInfo_UseEffect='REGISTER_CREST' OR coalesce(UsableInfo_UseEffect,'')='')"
+                + " ORDER BY CASE WHEN UsableInfo_UseEffect='REGISTER_CREST' THEN 0 ELSE 1 END, rowid LIMIT 1"
+            : "SELECT Grade FROM ItemInfo WHERE UsableInfo_Params_key='CrestId'"
+                + " AND UsableInfo_Params_value=? ORDER BY rowid LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setString(1, crestId);
       try (ResultSet rs = ps.executeQuery()) {
@@ -274,6 +326,17 @@ public final class L013CrestCurveTable {
     String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setString(1, name);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean columnExists(Connection connection, String table, String column)
+      throws SQLException {
+    String sql = "SELECT 1 FROM pragma_table_info('" + table + "') WHERE name=? LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setString(1, column);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }

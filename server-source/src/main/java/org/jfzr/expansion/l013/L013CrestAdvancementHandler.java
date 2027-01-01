@@ -206,7 +206,12 @@ public final class L013CrestAdvancementHandler {
       if (accountId <= 0) {
         throw new RejectionException(STATUS_INVALID_REQUEST, "Unknown character: " + characterId);
       }
-      CrestMeta meta = L013CrestCurveTable.resolveMeta(conn, resourceRoot, crestId);
+      CrestMeta meta;
+      try {
+        meta = L013CrestCurveTable.resolveMeta(conn, resourceRoot, crestId);
+      } catch (IllegalArgumentException invalidCrest) {
+        throw new RejectionException(STATUS_INVALID_REQUEST, invalidCrest.getMessage());
+      }
       if (!L013CrestStore.ownsCrest(conn, accountId, characterId, meta.crestId())) {
         throw new RejectionException(STATUS_NOT_OWNED, "Crest not owned: " + meta.crestId());
       }
