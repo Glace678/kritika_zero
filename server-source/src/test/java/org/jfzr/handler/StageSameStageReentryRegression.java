@@ -19,11 +19,14 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.combat.SkillBlessings;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.StageInfoDao;
+import org.jfzr.feature.P12CombatReports;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.VerifiedPracticeEntry;
@@ -86,7 +89,8 @@ public final class StageSameStageReentryRegression {
       verifyOutOfOrderFirstRoundLoadGated(ctx, handler, session, channel);
       verifyOutOfOrderSectorChangeLoadGated(ctx, handler, session, channel);
       verifyVillageStageLoadedIdempotency(handler, session, channel);
-      System.out.println("PASS StageSameStageReentryRegression all 18 scenarios verified");
+      verifyReturnVillageGateAndUnifiedExitCleanup(ctx, handler, session, channel, db);
+      System.out.println("PASS StageSameStageReentryRegression all 19 scenarios verified");
     } finally {
       channel.finishAndReleaseAll();
       if (ctx != null) {
@@ -274,14 +278,24 @@ public final class StageSameStageReentryRegression {
     diffLoadOps.addAll(dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
     require(!diffLoadOps.contains(0xF704), "0xD20F difficulty switch must not replay gated 0xF704: " + diffLoadOps);
 
-    // Scenario 5c: Open LoadingGate with suspended 0xF704 frame, then 0x943F ReturnVillage.
+    // Scenario 5c: Open LoadingGate with suspended 0xF704 frame, then 0x943F ReturnVillage must be rejected.
     require(session.gate().open("test-sector-return"), "LoadingGate must open before return village");
     require(session.gate().intercept(0xF704, new byte[] {9, 10, 11, 12}), "0xF704 must be intercepted");
-    dispatch(handler, session, channel, new Packet(0x943F, new byte[0]));
-    require(!session.gate().isOpen(), "0x943F return village must discard LoadingGate");
+    List<Integer> blockedReturnOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(blockedReturnOps.contains(3695) && !blockedReturnOps.contains(0x2B67),
+        "0x943F during open LoadingGate must reject with 3695 and no 0x2B67: " + blockedReturnOps);
+    require(session.gate().isOpen(), "rejected 0x943F must keep LoadingGate open");
+    require(!session.villageEntry(), "rejected 0x943F must keep session in dungeon");
+    session.gate().discard("cleanup-before-legal-return");
+    List<Integer> legalReturnOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(legalReturnOps.contains(0x2B67), "legal 0x943F after gate closed must emit 0x2B67: " + legalReturnOps);
+    require(session.gate().isOpen(), "legal 0x943F must open LoadingGate for village transition");
     List<Integer> returnLoadOps = dispatchAndCollectOpcodes(handler, session, channel, new Packet(0xFE97, new byte[0]));
     returnLoadOps.addAll(dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x9033, new byte[0])));
-    require(!returnLoadOps.contains(0xF704), "0x943F return village must not replay gated 0xF704: " + returnLoadOps);
+    require(!session.gate().isOpen(), "0xFE97/0x9033 must close LoadingGate after legal 0x943F");
+    require(!returnLoadOps.contains(0xF704), "0x943F return village must not replay stale 0xF704: " + returnLoadOps);
   }
 
   private static void verifyCombatAndPracticeStateIsolatedOnReentry(
@@ -589,6 +603,7 @@ public final class StageSameStageReentryRegression {
     ActorEquipmentStatusSync.publish(ctx, session);
     require(session.combatPlayerHp() == expectedMaxHp,
         "village 0.0 HP must self-heal to MaxHp=" + expectedMaxHp + ", got " + session.combatPlayerHp());
+    completeStageLoad(handler, session, channel);
   }
 
   private static void verifyReturnVillageFullCleanupAndTutorialGateIsolation(
@@ -598,6 +613,7 @@ public final class StageSameStageReentryRegression {
     session.villageEntry(true);
     session.currentStage(VILLAGE);
     dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
     require(!session.villageEntry() && session.dungeonRunId() != null, "precondition: in dungeon");
 
     StageRoom dirtyRoom = session.stageRoom();
@@ -665,6 +681,7 @@ public final class StageSameStageReentryRegression {
     channel.advanceTimeBy(1, TimeUnit.SECONDS);
     channel.runScheduledPendingTasks();
     require(!staleTimerFired.get(), "0x943F must cancel old StageRoom pending deferEntryTail timer");
+    completeStageLoad(handler, session, channel);
   }
 
   private static void verifyConsecutiveRestartIsolationAndFirstSectorCombat(
@@ -1055,6 +1072,136 @@ public final class StageSameStageReentryRegression {
     require(countOpcode(returnVillageOps, 0x305A) == 1,
         "first 0x9033 after ReturnVillage must emit 0x305A VillageLoadEnd once, got " + returnVillageOps);
     require(session.villageCSent(), "0x9033 after ReturnVillage must set villageCSent=true");
+  }
+
+  private static void verifyReturnVillageGateAndUnifiedExitCleanup(
+      GameContext ctx, GameHandler handler, Session session, EmbeddedChannel channel, Database db)
+      throws Exception {
+    // Precondition: session is in village with LoadingGate closed and ENTRY_IN_PROGRESS free.
+    require(session.villageEntry() && session.dungeonRunId() == null,
+        "precondition: session must be in village before in-village 0x943F check");
+    require(!session.gate().isOpen() && !isEntryInProgress(session),
+        "precondition: LoadingGate closed and ENTRY_IN_PROGRESS free");
+
+    // 1. Already in village -> 0x943F rejected with 3695, no 0x2B67, enter_count unchanged.
+    long enterCountBeforeTown = queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1");
+    List<Integer> townRejectOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(townRejectOps.contains(3695) && !townRejectOps.contains(0x2B67),
+        "in-village 0x943F must reject with 3695 and no 0x2B67: " + townRejectOps);
+    require(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == enterCountBeforeTown,
+        "in-village 0x943F must not increment character_progress.enter_count");
+    require(!isEntryInProgress(session), "in-village rejected 0x943F must not leak ENTRY_IN_PROGRESS");
+
+    // Enter dungeon cleanly.
+    dispatch(handler, session, channel, startStage(STAGE, DIFF_NORMAL, true, false));
+    completeStageLoad(handler, session, channel);
+    String runId = session.dungeonRunId();
+    require(!session.villageEntry() && runId != null && !runId.isBlank(),
+        "precondition: must be in loaded dungeon");
+    long enterCountInDungeon = queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1");
+
+    // 2. ENTRY_IN_PROGRESS already held -> 0x943F rejected with 3695, lock NOT released, enter_count unchanged.
+    require(StageLifecycleRouter.tryAcquireEntry(session), "precondition: acquire ENTRY_IN_PROGRESS");
+    List<Integer> lockRejectOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(lockRejectOps.contains(3695) && !lockRejectOps.contains(0x2B67),
+        "0x943F while ENTRY_IN_PROGRESS must reject with 3695 and no 0x2B67: " + lockRejectOps);
+    require(isEntryInProgress(session), "rejected 0x943F must NOT release another transition's ENTRY_IN_PROGRESS");
+    require(!session.villageEntry() && runId.equals(session.dungeonRunId()),
+        "rejected 0x943F while ENTRY_IN_PROGRESS must preserve dungeon state");
+    require(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == enterCountInDungeon,
+        "rejected 0x943F while ENTRY_IN_PROGRESS must not increment enter_count");
+    StageLifecycleRouter.clearEntryInProgress(session);
+
+    // 3. LoadingGate open with buffered frame -> 0x943F rejected with 3695, buffered frame NOT discarded, enter_count unchanged.
+    require(session.gate().open("in-flight-sector-change"), "precondition: open LoadingGate");
+    require(session.gate().intercept(0xF704, new byte[] {42, 43, 44, 45}),
+        "precondition: intercept 0xF704 in LoadingGate");
+    List<Integer> gateRejectOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(gateRejectOps.contains(3695) && !gateRejectOps.contains(0x2B67),
+        "0x943F while LoadingGate open must reject with 3695 and no 0x2B67: " + gateRejectOps);
+    require(session.gate().isOpen() && session.gate().bufferedFrames() == 1,
+        "rejected 0x943F must preserve open LoadingGate and its buffered frame");
+    require(!isEntryInProgress(session), "gate-rejected 0x943F must release its own ENTRY_IN_PROGRESS");
+    require(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == enterCountInDungeon,
+        "gate-rejected 0x943F must not increment enter_count");
+    session.gate().discard("cleanup-test-gate");
+
+    // 4. Legal ReturnVillage: lock held until 0xFE97 + full MP/entrySector/RUN_START_NANOS/Buff/Floor/G12 cleanup.
+    BuffTickScheduler buffs = new BuffTickScheduler(null, null);
+    P12CombatReports.bindDefaultBuffScheduler(buffs);
+    long nowMs = System.currentTimeMillis();
+    buffs.applyBuff(
+        session.playerSerial(),
+        session.playerSerial(),
+        new BuffTickScheduler.BuffSpec(
+            "TEST_RETURN_BUFF", "GENERAL", 1, 1, 60_000L, 1_000L, 0.0, 0.0, Map.of(), true, false),
+        nowMs);
+    buffs.addFloor(
+        new BuffTickScheduler.FloorEffect(
+            session.playerSerial(), 9001, "TEST_RETURN_FLOOR",
+            1.0F, 0.0F, 1.0F, 0.0F, 0.0F, 1.0F, nowMs + 60_000L, true));
+    session.combatPlayerMp(123.5);
+    session.entrySector(START_SECTOR);
+    StageG12LifecycleBridge.onSectorRenewed(db, session, 1);
+    long roomNumber = StageG12LifecycleBridge.resolveWatchableRoomNumber(session, session.characterId());
+    require("ACTIVE".equals(queryString(db, "SELECT state FROM g12_watchable_stage_room WHERE room_number=" + roomNumber)),
+        "precondition: G12 watchable room must be ACTIVE");
+    require(StageLifecycleRouter.runStartNanos(session, runId) != null,
+        "precondition: RUN_START_NANOS must be present before ReturnVillage");
+    require(!buffs.activeBuffs(session.playerSerial(), nowMs).isEmpty(),
+        "precondition: player must have active buff before ReturnVillage");
+    require(buffs.activeFloors(nowMs).stream().anyMatch(f -> f.ownerSerial() == session.playerSerial()),
+        "precondition: player must have active floor before ReturnVillage");
+
+    List<Integer> legalOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(legalOps.contains(0x2B67), "legal 0x943F must emit 0x2B67: " + legalOps);
+    require(session.villageEntry() && session.dungeonRunId() == null,
+        "legal 0x943F must transition to village and clear dungeonRunId");
+    require(isEntryInProgress(session),
+        "legal 0x943F must keep ENTRY_IN_PROGRESS held until 0xFE97/0x9033");
+    require(session.combatPlayerMp() == -1.0,
+        "legal 0x943F must reset combatPlayerMp to -1.0, got " + session.combatPlayerMp());
+    require(session.entrySector() == null,
+        "legal 0x943F must clear entrySector to null, got " + session.entrySector());
+    require(StageLifecycleRouter.runStartNanos(session, runId) == null,
+        "legal 0x943F must clear RUN_START_NANOS");
+    require(buffs.activeBuffs(session.playerSerial(), nowMs).isEmpty(),
+        "legal 0x943F must clear player's active buffs");
+    require(buffs.activeFloors(nowMs).stream().noneMatch(f -> f.ownerSerial() == session.playerSerial()),
+        "legal 0x943F must clear player's active floors");
+    require("CLOSED".equals(queryString(db, "SELECT state FROM g12_watchable_stage_room WHERE room_number=" + roomNumber)),
+        "legal 0x943F must close G12 watchable room");
+
+    // Duplicate 0x943F before 0xFE97 must be rejected without releasing ENTRY_IN_PROGRESS or incrementing enter_count.
+    long enterCountAfterReturn = queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1");
+    List<Integer> dupOps =
+        dispatchAndCollectOpcodes(handler, session, channel, new Packet(0x943F, new byte[0]));
+    require(dupOps.contains(3695) && !dupOps.contains(0x2B67),
+        "duplicate 0x943F before 0xFE97 must reject with 3695 and no 0x2B67: " + dupOps);
+    require(isEntryInProgress(session), "duplicate 0x943F must not release ENTRY_IN_PROGRESS");
+    require(queryLong(db, "SELECT enter_count FROM character_progress WHERE character_id=1") == enterCountAfterReturn,
+        "duplicate 0x943F must not increment enter_count");
+
+    // Client sends 0xFE97 -> ENTRY_IN_PROGRESS released.
+    dispatch(handler, session, channel, new Packet(0xFE97, new byte[0]));
+    require(!isEntryInProgress(session), "0xFE97 after ReturnVillage must release ENTRY_IN_PROGRESS");
+    dispatch(handler, session, channel, new Packet(0x9033, new byte[0]));
+  }
+
+  private static long queryLong(Database db, String sql) throws Exception {
+    try (Connection c = db.open(); Statement s = c.createStatement(); var rs = s.executeQuery(sql)) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private static String queryString(Database db, String sql) throws Exception {
+    try (Connection c = db.open(); Statement s = c.createStatement(); var rs = s.executeQuery(sql)) {
+      return rs.next() ? rs.getString(1) : null;
+    }
   }
 
   private static boolean hasLoadedMark(Session session) throws Exception {

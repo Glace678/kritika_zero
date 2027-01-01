@@ -17,8 +17,10 @@ import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.Phase8GameplayRouter;
+import org.jfzr.feature.StageG12LifecycleBridge;
 import org.jfzr.feature.VehicleValidationService;
 import org.jfzr.game.DungeonEntry;
 import org.jfzr.game.MonsterLootSync;
@@ -28,6 +30,7 @@ import org.jfzr.game.TutorialProgressSync;
 import org.jfzr.game.VillageReturnSync;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.ServerFrameCatalog;
 import org.jfzr.protocol.StageLicenseCodec;
 import org.jfzr.protocol.StartStagePacket;
@@ -360,36 +363,68 @@ final class StageLifecycleRouter {
   }
 
   static void onReturnVillage(GameHandler game, Session clientSession, Packet packet) {
-    boolean leavingDungeon =
-        !clientSession.villageEntry() || clientSession.dungeonRunId() != null;
-    StageRoom previousRoom = clientSession.stageRoom();
-    TownServiceRouter.onReturnVillage(game, clientSession, packet);
-    if (leavingDungeon
-        && clientSession.villageEntry()
-        && clientSession.dungeonRunId() == null) {
-      clientSession.combatPlayerHp(-1.0);
-      clientSession.combatHits(0);
-    }
-    if (!clientSession.villageEntry()
-        || clientSession.dungeonRunId() != null
-        || clientSession.stageRoom() == previousRoom) {
+    if (!isSessionChannelActive(clientSession)) {
+      log.warn(
+          "[dungeon-return] rejected 0x943F ReturnVillage char={} stage={} reason=session_channel_inactive",
+          clientSession == null ? 0 : clientSession.characterId(),
+          clientSession == null ? null : clientSession.currentStage());
       return;
     }
-    if (previousRoom != null) {
-      previousRoom.transfers().cancel();
+    if (!tryAcquireEntry(clientSession)) {
+      log.warn(
+          "[dungeon-return] rejected 0x943F ReturnVillage char={} stage={} reason=entry_in_progress",
+          clientSession.characterId(),
+          clientSession.currentStage());
+      game.ctx.sendPacket(
+          clientSession, new Packet(3695, RoleListBuilder.wstr("场景正在切换，请稍后再试")));
+      return;
     }
-    cancelActiveTradeOnSceneChange(game, clientSession, "return-village");
-    clientSession.monsterDeathOpenedDoor(false);
-    clientSession.pendingSpawnBodies(null);
-    clientSession.loadRound(0);
-    clientSession.tutorialASent(false);
-    clientSession.round1TailSent(false);
-    clientSession.postEnterSent(false);
-    clientSession.nextStageEntry(false);
-    StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
-    DungeonEntry.clearReceipt(clientSession);
-    StageLoadRouter.clearLoadedMark(clientSession);
-    clearEntryInProgress(clientSession);
+    boolean returned = false;
+    try {
+      boolean leavingDungeon =
+          !clientSession.villageEntry() || clientSession.dungeonRunId() != null;
+      StageRoom previousRoom = clientSession.stageRoom();
+      if (!TownServiceRouter.onReturnVillage(game, clientSession, packet)) {
+        return;
+      }
+      returned = true;
+      if (leavingDungeon
+          && clientSession.villageEntry()
+          && clientSession.dungeonRunId() == null) {
+        clientSession.combatPlayerHp(-1.0);
+        clientSession.combatPlayerMp(-1.0);
+        clientSession.combatHits(0);
+      }
+      recordRunStartNanos(clientSession, null, 0L);
+      P12CombatReports.clearSessionBuffsAndFloors(clientSession, System.currentTimeMillis());
+      if (previousRoom != null && clientSession.stageRoom() != previousRoom) {
+        previousRoom.transfers().cancel();
+      }
+      cancelActiveTradeOnSceneChange(game, clientSession, "return-village");
+      clientSession.monsterDeathOpenedDoor(false);
+      clientSession.pendingSpawnBodies(null);
+      clientSession.loadRound(0);
+      clientSession.tutorialASent(false);
+      clientSession.round1TailSent(false);
+      clientSession.postEnterSent(false);
+      clientSession.nextStageEntry(false);
+      StageWarpPresence.clearCharacter(game.ctx.database(), clientSession);
+      DungeonEntry.clearReceipt(clientSession);
+      StageLoadRouter.clearLoadedMark(clientSession);
+      try {
+        StageG12LifecycleBridge.onStageEnded(game.ctx.database(), clientSession);
+      } catch (RuntimeException watchCloseFailure) {
+        log.warn(
+            "[dungeon-return] ReturnVillage committed; watchable room close failed stage={} char={}",
+            clientSession.currentStage(),
+            clientSession.characterId(),
+            watchCloseFailure);
+      }
+    } finally {
+      if (!returned) {
+        clearEntryInProgress(clientSession);
+      }
+    }
   }
   static void resetRunCombatState(Session clientSession, boolean toVillage, String nextRunId) {
     clientSession.resetQuestActors();

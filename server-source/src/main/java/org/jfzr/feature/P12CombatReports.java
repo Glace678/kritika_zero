@@ -455,7 +455,7 @@ public final class P12CombatReports {
     return true;
   }
 
-  static void clearSessionBuffsAndFloors(Session session, long nowMs) {
+  public static void clearSessionBuffsAndFloors(Session session, long nowMs) {
     if (session == null || session.playerSerial() <= 0) {
       return;
     }
