@@ -8,7 +8,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from fractions import Fraction
 import math
-from typing import Literal, Sequence
+from pathlib import Path
+import sys
+from typing import Any, Literal, Sequence
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
 
 from l113_formula_extractor import DualTrackFormulaEvaluator, PricingMode
 
@@ -371,3 +377,53 @@ def find_arbitrage_cycles(
         unique_cycles.values(),
         key=lambda item: (item.hop_count, -item.net_return, item.affected_config_keys),
     )
+
+
+UNIFIED_CHANNELS = (
+    "npc_trade",
+    "buyback",
+    "crafting",
+    "disassemble",
+    "enhance",
+    "enchant_reforge",
+    "direct_exchange",
+)
+
+
+def run_unified_audit(
+    repo_root: str | Path = ".",
+    sqlite_db: str | Path | None = None,
+    xml_dir: str | Path | None = None,
+    *,
+    economy_spec: Any = None,
+    economy_snapshot: Any = None,
+    shop_offers: Sequence[ShopOffer] | None = None,
+    discrete_specs: Sequence[DiscreteTradeSpec] | None = None,
+    rational_edges: Sequence[ExchangeEdge] | None = None,
+    pricing_mode: PricingMode = "vanilla",
+) -> dict[str, Any]:
+    """统一门面入口：同时编排 PR #1503、PR #1508 与 PR #1491 三引擎并去重汇总。"""
+    from l113_unified_facade import run_unified_audit as _run_unified_audit
+
+    return _run_unified_audit(
+        repo_root=repo_root,
+        sqlite_db=sqlite_db,
+        xml_dir=xml_dir,
+        economy_spec=economy_spec,
+        economy_snapshot=economy_snapshot,
+        shop_offers=shop_offers,
+        discrete_specs=discrete_specs,
+        rational_edges=rational_edges,
+        pricing_mode=pricing_mode,
+    )
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    """统一 L113 CLI 主入口，支持脚本直跑与 python3 -m 模块调用。"""
+    from l113_unified_facade import run_cli as _run_cli
+
+    return _run_cli(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_cli())
