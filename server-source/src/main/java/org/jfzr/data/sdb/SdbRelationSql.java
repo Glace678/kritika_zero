@@ -67,7 +67,9 @@ public final class SdbRelationSql {
 
   private static List<String> tables(Connection connection) throws SQLException {
     var result = new ArrayList<String>();
-    String sql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
+    String sql =
+        "SELECT name FROM sqlite_master WHERE type='table'"
+            + " AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name";
     try (var statement = connection.createStatement(); var rows = statement.executeQuery(sql)) {
       while (rows.next()) {
         result.add(rows.getString(1));
