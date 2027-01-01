@@ -23,6 +23,7 @@ public final class EquilibriumNanGuardRegression {
 
     public static void main(String[] arguments) {
         testDenseLuNonFiniteGuards();
+        testDenseLuConditionEstimatorGuards();
         testRevisedSimplexIllConditionedRejection();
         testEconomyPlanBandAndDecodeGates();
         testEconomyPlanCertificateAndTailGates();
@@ -47,6 +48,31 @@ public final class EquilibriumNanGuardRegression {
         double[][] overflowElimination = {{1e308, 1e308}, {-1e308, 1e308}};
         fails(ArithmeticException.class, () -> new DenseLu(overflowElimination),
             "DenseLu 消元阶段溢出为 Infinity 时必须抛出 ArithmeticException");
+    }
+
+    private static void testDenseLuConditionEstimatorGuards() {
+        double[][] cond2e12Aligned = {{1.0, 1.0}, {1.0, 1.0 + 2e-12}};
+        fails(IllegalArgumentException.class, () -> new DenseLu(cond2e12Aligned),
+            "DenseLu 构造期必须拦截 κ_∞ ≈ 2.0e12 的 2×2 病态矩阵（无论右端项是否对齐大奇异方向）");
+
+        int size = 48;
+        double[][] kahanUnitPivot = new double[size][size];
+        for (int row = 0; row < size; row++) {
+            kahanUnitPivot[row][row] = 1.0;
+            for (int column = row + 1; column < size; column++) {
+                kahanUnitPivot[row][column] = -1.0;
+            }
+        }
+        fails(IllegalArgumentException.class, () -> new DenseLu(kahanUnitPivot),
+            "DenseLu 构造期必须拦截 48×48 全 1 主元上三角 Kahan 类病态矩阵（κ_∞ ≈ 6.7e15）");
+
+        DenseLu scalar = new DenseLu(new double[][]{{42.0}});
+        double[] scalarSolution = scalar.solve(new double[]{84.0});
+        check(Math.abs(scalarSolution[0] - 2.0) <= 1e-12, "1×1 退化良态矩阵构造与求解必须正常通过");
+
+        EnhancementChain.Moments moments = new EnhancementChain(70, 5).analyze();
+        check(Double.isFinite(moments.attempts()) && moments.inverseResidual() < 1e-12,
+            "EnhancementChain 良态矩阵必须通过构造期条件数估计门禁");
     }
 
     private static void testRevisedSimplexIllConditionedRejection() {
