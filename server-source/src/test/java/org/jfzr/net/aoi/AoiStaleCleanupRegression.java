@@ -305,8 +305,8 @@ public final class AoiStaleCleanupRegression {
           first.size() == 1 && first.contains(stayPeer),
           "candidates must exclude peers whose town or combatSector changed, got " + first.size());
       require(
-          scenes.size() == 3,
-          "same-cell cross-town and cross-sector peers must be evicted immediately (size=3), got "
+          scenes.size() == 5,
+          "same-cell cross-town and cross-sector peers must be reindexed to their new space (size=5), got "
               + scenes.size());
 
       for (int call = 2; call <= 64; call++) {
@@ -314,8 +314,24 @@ public final class AoiStaleCleanupRegression {
         require(peers.size() == 1 && peers.contains(stayPeer), "expected only stayPeer on call " + call);
       }
       require(
-          scenes.size() == 2,
-          "periodic sweep must evict far-cell cross-town peer (size=2), got " + scenes.size());
+          scenes.size() == 4,
+          "periodic sweep must evict only far-cell cross-town peer (size=4), got " + scenes.size());
+
+      Session townBViewer = villageSession(registry, 6, 35f, 2f, 10f);
+      townBViewer.currentStage("TownB");
+      all.add(townBViewer);
+      Collection<Session> townBPeers = scenes.candidates(townBViewer, registry);
+      require(
+          townBPeers.size() == 1 && townBPeers.contains(townSwitcher),
+          "reindexed townSwitcher must be visible in TownB/Square, got " + townBPeers.size());
+
+      Session marketViewer = villageSession(registry, 7, 45f, 2f, 10f);
+      marketViewer.combatSector("Market");
+      all.add(marketViewer);
+      Collection<Session> marketPeers = scenes.candidates(marketViewer, registry);
+      require(
+          marketPeers.size() == 1 && marketPeers.contains(sectorSwitcher),
+          "reindexed sectorSwitcher must be visible in TownA/Market, got " + marketPeers.size());
     } finally {
       closeChannels(all);
     }
