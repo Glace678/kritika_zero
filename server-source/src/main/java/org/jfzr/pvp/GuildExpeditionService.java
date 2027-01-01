@@ -4,7 +4,6 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】改动分钻或结算规则后运行 PhaseEPvpRaidRegression。
 package org.jfzr.pvp;
 
-import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -17,7 +16,6 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.AbstractMap;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -394,7 +392,7 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static boolean hasAliveCharacterGuard(Connection conn) throws SQLException {
+  static boolean hasAliveCharacterGuard(Connection conn) throws SQLException {
     return PvpMatchService.hasTable(conn, "game_character")
         && hasColumn(conn, "game_character", "delete_at");
   }
@@ -623,31 +621,21 @@ public final class GuildExpeditionService {
     }
     long now = System.currentTimeMillis();
     String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(now));
-    List<MemberShare> raw = loadRawContributions(conn, runId, guildId, stageHash, weekKey);
+    List<MemberShare> raw = GuildExpeditionRewards.loadRawContributions(conn, runId, guildId, stageHash, weekKey);
     long totalDamage = raw.stream().mapToLong(MemberShare::damageDealt).reduce(0L, Math::addExact);
     if (raw.isEmpty() || totalDamage <= 0L) {
-      if (loadHistoricalDamage(conn, runId) <= 0L) {
+      if (GuildExpeditionRewards.loadHistoricalDamage(conn, runId) <= 0L) {
         throw new BusinessRejectionException("No damage contributors to split diamonds");
       }
       GuildExpeditionWrites.closeRun(conn, runId, 0L, now);
       return new DiamondSplitResult(runId, 0L, 0L, List.of());
     }
-    List<MemberShare> shares = computeHamiltonSplit(raw, totalDamage, diamondPool);
+    List<MemberShare> shares = GuildExpeditionRewards.computeHamiltonSplit(raw, totalDamage, diamondPool);
     for (MemberShare share : shares) {
-      awardMemberShare(conn, runId, guildId, stageHash, weekKey, share, now);
+      GuildExpeditionRewards.awardMemberShare(conn, runId, guildId, stageHash, weekKey, share, now);
     }
     GuildExpeditionWrites.closeRun(conn, runId, diamondPool, now);
     return new DiamondSplitResult(runId, diamondPool, totalDamage, shares);
-  }
-
-  private static long loadHistoricalDamage(Connection conn, long runId) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT COALESCE(SUM(damage_dealt),0) FROM guild_expedition_contrib WHERE run_id=?")) {
-      ps.setLong(1, runId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
   }
 
   private static void requireGuildOfficer(Connection conn, int guildId, int actorCharacterId)
@@ -678,46 +666,6 @@ public final class GuildExpeditionService {
       }
     }
     return false;
-  }
-
-  private static void awardMemberShare(
-      Connection conn, long runId, int guildId, int stageHash, String weekKey,
-      MemberShare share, long now) throws SQLException {
-    GuildExpeditionWrites.writeShare(conn, runId, share, now);
-    if (share.diamonds() == 0L) {
-      return;
-    }
-    GuildExpeditionWrites.recordClaim(conn, runId, guildId, stageHash, weekKey, share.characterId(), now);
-    GuildExpeditionWrites.creditWallet(conn, share.characterId(), share.diamonds(), now);
-  }
-
-  private static List<MemberShare> computeHamiltonSplit(
-      List<MemberShare> raw, long totalDamage, long diamondPool) {
-    record Remainder(int index, long rem, long dmg, int charId) {}
-    long[] floors = new long[raw.size()];
-    long allocated = 0L;
-    List<Remainder> rems = new ArrayList<>(raw.size());
-    for (int i = 0; i < raw.size(); i++) {
-      MemberShare m = raw.get(i);
-      BigInteger prod = BigInteger.valueOf(diamondPool).multiply(BigInteger.valueOf(m.damageDealt()));
-      BigInteger[] qr = prod.divideAndRemainder(BigInteger.valueOf(totalDamage));
-      floors[i] = qr[0].longValueExact();
-      allocated += floors[i];
-      rems.add(new Remainder(i, qr[1].longValueExact(), m.damageDealt(), m.characterId()));
-    }
-    long leftover = diamondPool - allocated;
-    rems.sort(Comparator.comparingLong(Remainder::rem).reversed()
-        .thenComparing(Comparator.comparingLong(Remainder::dmg).reversed())
-        .thenComparingInt(Remainder::charId));
-    for (int i = 0; i < leftover; i++) {
-      floors[rems.get(i).index()]++;
-    }
-    List<MemberShare> result = new ArrayList<>(raw.size());
-    for (int i = 0; i < raw.size(); i++) {
-      MemberShare m = raw.get(i);
-      result.add(new MemberShare(m.characterId(), m.playerName(), m.damageDealt(), floors[i]));
-    }
-    return result;
   }
 
   public static long walletDiamonds(P12WaveStateDao dao, int characterId) {
@@ -781,7 +729,7 @@ public final class GuildExpeditionService {
       return;
     }
     if (op == OP_GUILD_GET_SIEGE_ENTRY) {
-      handleGetSiegeEntry(dao, characterId, body, overrides);
+      GuildSiegeBoard.fill(dao, characterId, body, overrides);
       return;
     }
     if (op == OP_GUILD_DONATE_SIEGE_POINT) {
@@ -1115,39 +1063,6 @@ public final class GuildExpeditionService {
         return true;
       }
     }
-  }
-
-  private static List<MemberShare> loadRawContributions(
-      Connection conn, long runId, int guildId, int stageHash, String weekKey)
-      throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "guild_member")) {
-      throw new BusinessRejectionException("Guild membership table unavailable");
-    }
-    String aliveJoin = hasAliveCharacterGuard(conn)
-        ? "INNER JOIN game_character ch ON ch.id = c.character_id "
-            + "AND (ch.delete_at IS NULL OR trim(ch.delete_at) = '') "
-        : "";
-    List<MemberShare> list = new ArrayList<>();
-    String sql = "SELECT c.character_id, c.player_name, c.damage_dealt "
-        + "FROM guild_expedition_contrib c "
-        + "INNER JOIN guild_member gm ON gm.character_id = c.character_id AND gm.guild_id = ? "
-        + aliveJoin
-        + "WHERE c.run_id=? AND c.damage_dealt>0 "
-        + "AND NOT EXISTS (SELECT 1 FROM guild_expedition_claim_lock l "
-        + "WHERE l.character_id = c.character_id AND l.stage_hash = ? AND l.week_key = ?) "
-        + "ORDER BY c.character_id ASC";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, guildId);
-      ps.setLong(2, runId);
-      ps.setInt(3, stageHash);
-      ps.setString(4, weekKey);
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          list.add(new MemberShare(rs.getInt(1), rs.getString(2), rs.getLong(3), 0L));
-        }
-      }
-    }
-    return list;
   }
 
   private static long computeGuildExpeditionRank(Connection conn, long myPoints)
@@ -1697,7 +1612,7 @@ public final class GuildExpeditionService {
     return P12BinaryWireCodec.ContainerPayload.mapOf(entries);
   }
 
-  private static byte[] int32Le(int value) {
+  static byte[] int32Le(int value) {
     return new byte[] {
       (byte) (value & 0xFF),
       (byte) ((value >>> 8) & 0xFF),
@@ -2032,40 +1947,6 @@ public final class GuildExpeditionService {
       ps.setInt(2, zoneId);
       ps.setInt(3, guildId);
       ps.executeUpdate();
-    }
-  }
-
-  private static void handleGetSiegeEntry(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
-    int zoneFilter = (body != null && body.length >= 4) ? readLeInt(body, 0) : 0;
-    long nowSec = System.currentTimeMillis() / 1000L;
-    String cycleKey = siegeCycleKey(nowSec * 1000L);
-    try (Connection conn = dao.database().open()) {
-      overrides.put("OidGuild", lookupReadOnlyGuildId(conn, characterId));
-      boolean hasZones = PvpMatchService.hasTable(conn, "guild_siege_zone");
-      boolean hasBids = PvpMatchService.hasTable(conn, "guild_siege_bid");
-      if (!hasZones && !hasBids) {
-        overrides.put("RedTeamList", ContainerPayload.mapOf(List.of()));
-        overrides.put("BlueTeamList", ContainerPayload.mapOf(List.of()));
-        overrides.put("History", ContainerPayload.mapOf(List.of()));
-        overrides.put("ElapsedCurrentStepSeconds", 0.0F);
-        return;
-      }
-      long[] earliestSec = {Long.MAX_VALUE};
-      List<Map.Entry<byte[], byte[]>> blue = hasZones
-          ? readZoneMapEntries(conn, zoneFilter, true, earliestSec) : List.of();
-      List<Map.Entry<byte[], byte[]>> history = hasZones
-          ? readZoneMapEntries(conn, zoneFilter, false, earliestSec) : List.of();
-      List<Map.Entry<byte[], byte[]>> red = hasBids
-          ? readTopBidEntries(conn, cycleKey, zoneFilter, earliestSec) : List.of();
-      float elapsed = earliestSec[0] == Long.MAX_VALUE
-          ? 0.0F : (float) Math.max(0L, nowSec - earliestSec[0]);
-      overrides.put("RedTeamList", ContainerPayload.mapOf(red));
-      overrides.put("BlueTeamList", ContainerPayload.mapOf(blue));
-      overrides.put("History", ContainerPayload.mapOf(history));
-      overrides.put("ElapsedCurrentStepSeconds", elapsed);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to read siege entry", failure);
     }
   }
 
@@ -2456,7 +2337,7 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static long lookupReadOnlyGuildId(Connection conn, int characterId) throws SQLException {
+  static long lookupReadOnlyGuildId(Connection conn, int characterId) throws SQLException {
     if (characterId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
       return 0L;
     }
@@ -2489,66 +2370,6 @@ public final class GuildExpeditionService {
       ps.setInt(1, guildId);
       ps.executeUpdate();
     }
-  }
-
-  private static List<Map.Entry<byte[], byte[]>> readZoneMapEntries(
-      Connection conn, int zoneFilter, boolean occupiedOnly, long[] earliestSec)
-      throws SQLException {
-    String sql = occupiedOnly
-        ? "SELECT zone_id, owner_guild_id, occupied_at FROM guild_siege_zone "
-            + "WHERE state='OCCUPIED'" + (zoneFilter > 0 ? " AND zone_id=?" : "")
-            + " ORDER BY zone_id ASC"
-        : "SELECT zone_id, owner_guild_id, occupied_at FROM guild_siege_zone"
-            + (zoneFilter > 0 ? " WHERE zone_id=?" : "")
-            + " ORDER BY zone_id ASC";
-    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      if (zoneFilter > 0) {
-        ps.setInt(1, zoneFilter);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          int zId = rs.getInt(1);
-          int gId = rs.getInt(2);
-          long ts = rs.getLong(3);
-          if (ts > 0L && ts < earliestSec[0]) {
-            earliestSec[0] = ts;
-          }
-          entries.add(Map.entry(encodeU32(zId), encodeU32(gId)));
-        }
-      }
-    }
-    return entries;
-  }
-
-  private static List<Map.Entry<byte[], byte[]>> readTopBidEntries(
-      Connection conn, String cycleKey, int zoneFilter, long[] earliestSec) throws SQLException {
-    String sql = "SELECT zone_id, guild_id, updated_at FROM guild_siege_bid "
-        + "WHERE cycle_key=?" + (zoneFilter > 0 ? " AND zone_id=?" : "")
-        + " ORDER BY zone_id ASC, bid_point DESC, updated_at ASC";
-    Map<Integer, Integer> topByZone = new LinkedHashMap<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, cycleKey);
-      if (zoneFilter > 0) {
-        ps.setInt(2, zoneFilter);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) {
-          int zId = rs.getInt(1);
-          int gId = rs.getInt(2);
-          long ts = rs.getLong(3);
-          if (ts > 0L && ts < earliestSec[0]) {
-            earliestSec[0] = ts;
-          }
-          topByZone.putIfAbsent(zId, gId);
-        }
-      }
-    }
-    List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(topByZone.size());
-    for (Map.Entry<Integer, Integer> e : topByZone.entrySet()) {
-      entries.add(Map.entry(encodeU32(e.getKey()), encodeU32(e.getValue())));
-    }
-    return entries;
   }
 
   private static String loadAttendedZones(Connection conn, int guildId, int characterId)
@@ -2741,15 +2562,11 @@ public final class GuildExpeditionService {
     return sb.toString();
   }
 
-  private static int readLeInt(byte[] body, int offset) {
+  static int readLeInt(byte[] body, int offset) {
     return (body[offset] & 0xFF)
         | ((body[offset + 1] & 0xFF) << 8)
         | ((body[offset + 2] & 0xFF) << 16)
         | ((body[offset + 3] & 0xFF) << 24);
-  }
-
-  private static byte[] encodeU32(int value) {
-    return new PacketWriter().u32(Integer.toUnsignedLong(value)).toByteArray();
   }
 
   public static long bossPoint(P12WaveStateDao dao, long guildId, long characterId) {

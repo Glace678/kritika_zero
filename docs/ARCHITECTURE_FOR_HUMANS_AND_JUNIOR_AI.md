@@ -97,3 +97,6 @@ StageDynamicEventPushCodec 负责七种 Boss 消息和六种隐藏波次/召唤�
 
 ### 背包启动顺序与事务边界
 GameplayMigration 用 InventoryStartupStep.applyAll 按技能、直购、扩容、宠物、装备顺序拿同一个连接。每一步单独提交；失败只回滚当步并中断之后的步骤。独立调用这五个迁移仍会自行打开和关闭连接。EquipmentClassDefaultsRegression.java 同时保留原来的两个测试主类入口。
+
+### 公会占城榜与远征奖励
+GuildExpeditionService 仍是对外入口。GuildSiegeBoard 用一次分区查询构建占领和历史列表，再处理投标；区名比较由原数据库执行。GuildExpeditionRewards 按贡献和角色顺序分配余数，乘法可能溢出时用 BigInteger 精确计算，不改变奖励总额。
