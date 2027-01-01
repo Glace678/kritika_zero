@@ -742,6 +742,274 @@ public final class MentorSecurityRegression {
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
   }
 
+  private record PushRecord(long targetId, int opcode, Map<String, Object> fields) {}
+
+  private static void testNegotiatedBreakCooldownAndPushes(
+      Database db, P12WaveStateDao dao, MutableClock clock) throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(30,'neg_m_acc','',0),(31,'neg_p1_acc','',0),(32,'neg_p2_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(30,30,0,'NegMentor',1,70,10000,NULL),"
+            + "(31,31,0,'NegPupil1',2,30,5000,NULL),"
+            + "(32,32,0,'NegPupil2',2,35,5000,NULL)");
+    Session mentor = makeSession(30, 30L, "neg_m_acc");
+    Session pupil1 = makeSession(31, 31L, "neg_p1_acc");
+    Session pupil2 = makeSession(32, 32L, "neg_p2_acc");
+
+    long regId = P12FriendMentorService.registerMentor(dao, 30L, "NegMentor", 0, "N", "Hi");
+    long bindingId = P12FriendMentorService.applyMentor(dao, regId, 30L, 31L);
+    check(P12FriendMentorService.replyMentor(dao, 30L, bindingId, true), "accept NegPupil1");
+
+    List<PushRecord> pushes = new ArrayList<>();
+    P12FriendMentorService.setPushHook((t, op, f) -> pushes.add(new PushRecord(t, op, f)));
+    try {
+      // 1. 0x1A76 negotiate break -> pushes 48288 to online opponent using indexed keys (no OidPlayer_22 pollution)
+      pushes.clear();
+      check(
+          accepted(
+              dispatch(
+                  db,
+                  pupil1,
+                  P12FriendMentorService.OP_BREAK_MENTOR,
+                  new PacketWriter()
+                      .u32(P12FriendMentorService.BREAK_REQUEST_NEGOTIATE)
+                      .u64(bindingId)
+                      .toByteArray())),
+          "0x1A76 negotiate break accepted");
+      check(pushes.size() == 1, "0x1A76 negotiate emits 1 push to opponent");
+      PushRecord negPush = pushes.get(0);
+      check(
+          negPush.targetId() == 30L
+              && negPush.opcode() == P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
+          "0x1A76 negotiate pushes 48288 to mentor");
+      Map<String, Object> negDec =
+          P12BinaryWireCodec.decodeS2c(
+              P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
+              P12BinaryWireCodec.encodeS2c(
+                      P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, negPush.fields())
+                  .body());
+      check("MENTOR".equals(negDec.get("Type")), "negotiate push Type=MENTOR");
+      check(((Number) negDec.get("OidPlayer")).longValue() == 31L, "negotiate push Opponent OidPlayer=31");
+      check(((Number) negDec.get("OidPlayer_22")).longValue() == 0L, "negotiate push Enrollment OidPlayer_22 unpolluted");
+      check(((Number) negDec.get("OidRequest")).longValue() == bindingId, "negotiate push BreakRequest OidRequest");
+      check(((Number) negDec.get("OidPlayer_35")).longValue() == 31L, "negotiate push BreakRequest OidPlayer_35=31");
+      check(
+          ((Number) negDec.get("ExpireDate")).longValue()
+              == P12FriendMentorService.toAppleMicros(
+                  clock.epochSec + P12FriendMentorService.BREAK_NEGOTIATE_WINDOW_SECONDS),
+          "negotiate push BreakRequest ExpireDate matches 24h window");
+
+      // 2. Rejected 0xA7D6 (self-agree) emits ZERO pushes
+      pushes.clear();
+      check(
+          !accepted(
+              dispatch(
+                  db,
+                  pupil1,
+                  P12FriendMentorService.OP_BREAK_MENTOR_AGREE,
+                  new PacketWriter().u64(bindingId).u8(1).toByteArray())),
+          "self-agree rejected");
+      check(pushes.isEmpty(), "rejected 0xA7D6 emits 0 pushes");
+
+      // 3. 0xA7D6 agree -> BROKEN + 24h unbind cooldown for BOTH + no penalty + 48288 push to requester
+      pushes.clear();
+      check(
+          accepted(
+              dispatch(
+                  db,
+                  mentor,
+                  P12FriendMentorService.OP_BREAK_MENTOR_AGREE,
+                  new PacketWriter().u64(bindingId).u8(1).toByteArray())),
+          "0xA7D6 agree accepted");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", bindingId)
+              == 1L,
+          "0xA7D6 agree transitions binding to BROKEN");
+      check(
+          scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (30,31)") == 0L,
+          "0xA7D6 agree writes no force-break penalty");
+      check(
+          scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=30")
+                  == clock.epochSec + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS
+              && scalar(db, "SELECT cooldown_until FROM p12_mentor_cooldown WHERE character_id=31")
+                  == clock.epochSec + P12FriendMentorService.UNBIND_COOLDOWN_SECONDS,
+          "0xA7D6 agree records 24h cooldown for both mentor and apprentice");
+      check(pushes.size() == 1, "0xA7D6 agree emits 1 push to requester");
+      PushRecord agreePush = pushes.get(0);
+      check(
+          agreePush.targetId() == 31L
+              && agreePush.opcode() == P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
+          "0xA7D6 agree pushes 48288 to requester");
+      Map<String, Object> agreeDec =
+          P12BinaryWireCodec.decodeS2c(
+              P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
+              P12BinaryWireCodec.encodeS2c(
+                      P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, agreePush.fields())
+                  .body());
+      check(
+          "NONE".equals(agreeDec.get("Type"))
+              && ((Number) agreeDec.get("OidPlayer")).longValue() == 0L
+              && ((Number) agreeDec.get("OidPlayer_22")).longValue() == 0L
+              && ((Number) agreeDec.get("OidRequest")).longValue() == 0L
+              && ((Number) agreeDec.get("OidPlayer_35")).longValue() == 0L,
+          "0xA7D6 agree push clears mentor state without field pollution");
+
+      // 4. Both sides blocked from re-binding during 24h cooldown, allowed after expiry
+      expectRejectCode(
+          () -> P12FriendMentorService.applyMentor(dao, regId, 30L, 31L),
+          "mentor_unbind_cooldown_active",
+          "immediate re-apply after 0xA7D6 agree rejected");
+      expectRejectCode(
+          () -> P12FriendMentorService.applyMentor(dao, regId, 30L, 32L),
+          "mentor_unbind_cooldown_active",
+          "mentor cooldown blocks new apprentice apply within 24h");
+      clock.epochSec += P12FriendMentorService.UNBIND_COOLDOWN_SECONDS - 1;
+      expectRejectCode(
+          () -> P12FriendMentorService.applyMentor(dao, regId, 30L, 31L),
+          "mentor_unbind_cooldown_active",
+          "re-apply still blocked 1s before 0xA7D6 cooldown expiry");
+      clock.epochSec += 1;
+      long binding2 = P12FriendMentorService.applyMentor(dao, regId, 30L, 32L);
+      check(P12FriendMentorService.replyMentor(dao, 30L, binding2, true), "re-bind succeeds after 24h");
+
+      // 5. 0x1A76 force break -> pushes 48288 cleared state to opponent
+      pushes.clear();
+      check(
+          accepted(
+              dispatch(
+                  db,
+                  pupil2,
+                  P12FriendMentorService.OP_BREAK_MENTOR,
+                  new PacketWriter()
+                      .u32(P12FriendMentorService.BREAK_REQUEST_FORCE)
+                      .u64(binding2)
+                      .toByteArray())),
+          "0x1A76 force break accepted");
+      check(pushes.size() == 1, "0x1A76 force break emits 1 push to opponent");
+      check(
+          pushes.get(0).targetId() == 30L
+              && pushes.get(0).opcode() == P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
+          "0x1A76 force break pushes 48288 to mentor");
+    } finally {
+      P12FriendMentorService.setPushHook(null);
+    }
+  }
+
+  private static void testAutoGraduationOnlinePushes(Database db, P12WaveStateDao dao)
+      throws Exception {
+    exec(
+        db,
+        "INSERT INTO account(id,login,password_hash,banned) VALUES "
+            + "(40,'gp_m_acc','',0),(41,'gp_p1_acc','',0),(42,'gp_p2_acc','',0)");
+    exec(
+        db,
+        "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,delete_at) VALUES "
+            + "(40,40,0,'GradPushMentor',1,70,20000,NULL),"
+            + "(41,41,0,'GradPushPupil1',2,59,3000,NULL),"
+            + "(42,42,0,'GradPushPupil2',2,59,4000,NULL)");
+    long regId = P12FriendMentorService.registerMentor(dao, 40L, "GradPushMentor", 0, "G", "Hi");
+    long b1 = P12FriendMentorService.applyMentor(dao, regId, 40L, 41L);
+    long b2 = P12FriendMentorService.applyMentor(dao, regId, 40L, 42L);
+    check(P12FriendMentorService.replyMentor(dao, 40L, b1, true), "accept GradPushPupil1");
+    check(P12FriendMentorService.replyMentor(dao, 40L, b2, true), "accept GradPushPupil2");
+
+    List<PushRecord> pushes = new ArrayList<>();
+    P12FriendMentorService.setPushHook((t, op, f) -> pushes.add(new PushRecord(t, op, f)));
+    try {
+      // 1. onApprenticeLevelUp rollback (wallet cap) emits 0 pushes
+      P12FriendMentorService.recordMilestone(dao, b1, P12FriendMentorService.GRADUATION_POINTS);
+      exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=41");
+      pushes.clear();
+      check(!P12SocialService.onApprenticeLevelUp(dao, 41L, 60), "wallet cap defers level-up graduation");
+      check(pushes.isEmpty(), "rolled-back level-up graduation emits 0 pushes");
+
+      // 2. Restore gold -> onApprenticeLevelUp commits and pushes 9317 + 48288 to BOTH
+      exec(db, "UPDATE game_character SET gold=3000 WHERE id=41");
+      pushes.clear();
+      check(P12SocialService.onApprenticeLevelUp(dao, 41L, 60), "level-up auto-graduation succeeds");
+      long expectedMentorGold1 = 20000L + P12FriendMentorService.GRADUATION_GOLD;
+      long expectedPupil1Gold = 3000L + P12FriendMentorService.GRADUATION_GOLD;
+      verifyGraduationPushPair(pushes, 40L, "GradPushMentor", expectedMentorGold1, 1, 41L, "GradPushPupil1", expectedPupil1Gold);
+
+      // 3. onPartyStageCleared commits graduation and pushes 9317 + 48288 to BOTH; replay emits 0
+      exec(db, "UPDATE game_character SET level=60 WHERE id=42");
+      P12FriendMentorService.recordMilestone(dao, b2, P12FriendMentorService.GRADUATION_POINTS - 10);
+      pushes.clear();
+      check(
+          P12SocialService.onPartyStageCleared(dao, List.of(40L, 42L), 10, "grad-push-clear-1") == 1,
+          "party stage clear triggers auto-graduation");
+      long expectedMentorGold2 = expectedMentorGold1 + P12FriendMentorService.GRADUATION_GOLD;
+      long expectedPupil2Gold = 4000L + P12FriendMentorService.GRADUATION_GOLD;
+      verifyGraduationPushPair(pushes, 40L, "GradPushMentor", expectedMentorGold2, 2, 42L, "GradPushPupil2", expectedPupil2Gold);
+
+      pushes.clear();
+      check(
+          P12SocialService.onPartyStageCleared(dao, List.of(40L, 42L), 10, "grad-push-clear-1") == 0,
+          "duplicate clearKey returns 0");
+      check(pushes.isEmpty(), "duplicate clearKey emits 0 pushes");
+    } finally {
+      P12FriendMentorService.setPushHook(null);
+    }
+  }
+
+  private static void verifyGraduationPushPair(
+      List<PushRecord> pushes,
+      long mentorId,
+      String mentorName,
+      long expectedMentorGold,
+      int expectedGradCount,
+      long apprenticeId,
+      String apprenticeName,
+      long expectedApprenticeGold) {
+    check(pushes.size() == 4, "graduation emits 4 pushes (9317+48288 for both), got " + pushes.size());
+    PushRecord mGold = findPush(pushes, mentorId, P12FriendMentorService.S2C_PLAYER_INFO_CHANGE);
+    PushRecord mInfo = findPush(pushes, mentorId, P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE);
+    PushRecord pGold = findPush(pushes, apprenticeId, P12FriendMentorService.S2C_PLAYER_INFO_CHANGE);
+    PushRecord pInfo = findPush(pushes, apprenticeId, P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE);
+    check(
+        mentorName.equals(mGold.fields().get("PlayerId"))
+            && Long.toString(expectedMentorGold).equals(mGold.fields().get("Value")),
+        "mentor 9317 gold sync matches latest DB gold");
+    check(
+        apprenticeName.equals(pGold.fields().get("PlayerId"))
+            && Long.toString(expectedApprenticeGold).equals(pGold.fields().get("Value")),
+        "apprentice 9317 gold sync matches latest DB gold");
+    Map<String, Object> mDec =
+        P12BinaryWireCodec.decodeS2c(
+            P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
+            P12BinaryWireCodec.encodeS2c(
+                    P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, mInfo.fields())
+                .body());
+    Map<String, Object> pDec =
+        P12BinaryWireCodec.decodeS2c(
+            P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE,
+            P12BinaryWireCodec.encodeS2c(
+                    P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE, pInfo.fields())
+                .body());
+    check(
+        ((Number) mDec.get("GraduateCount")).intValue() == expectedGradCount
+            && ((Number) mDec.get("OidPlayer_22")).longValue() == 0L,
+        "mentor 48288 GraduateCount updated cleanly");
+    check(
+        Boolean.TRUE.equals(pDec.get("IsGraduated"))
+            && mentorName.equals(pDec.get("GraduateMentorName"))
+            && ((Number) pDec.get("OidPlayer_22")).longValue() == 0L,
+        "apprentice 48288 IsGraduated=true with GraduateMentorName");
+  }
+
+  private static PushRecord findPush(List<PushRecord> pushes, long targetId, int opcode) {
+    for (PushRecord r : pushes) {
+      if (r.targetId() == targetId && r.opcode() == opcode) {
+        return r;
+      }
+    }
+    throw new AssertionError("Missing push target=" + targetId + " opcode=" + opcode);
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("mentor-sec-reg-");
     Path dbPath = dir.resolve("mentor-sec.db");
@@ -756,6 +1024,8 @@ public final class MentorSecurityRegression {
         testTargetedBreakDeleteAndCooldown(db, dao, clock);
         testMentorGraduationRollingWindowCap(db, dao, clock);
         testApplyListPendingOnlyAndBoardReplies(db, dao, clock);
+        testNegotiatedBreakCooldownAndPushes(db, dao, clock);
+        testAutoGraduationOnlinePushes(db, dao);
         System.out.println("PASS: MentorSecurityRegression assertions=" + assertions);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);

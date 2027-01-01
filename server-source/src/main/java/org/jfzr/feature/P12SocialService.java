@@ -284,7 +284,13 @@ public final class P12SocialService {
    */
   public static boolean onApprenticeLevelUp(
       P12WaveStateDao stateDao, long apprenticeId, int currentLevel) {
-    return P12FriendMentorService.onApprenticeLevelUp(stateDao, apprenticeId, currentLevel);
+    MentorGraduation.GraduatedPair graduated =
+        P12FriendMentorService.onApprenticeLevelUpGraduated(stateDao, apprenticeId, currentLevel);
+    if (graduated == null) {
+      return false;
+    }
+    P12FriendMentorService.emitGraduationPushes(stateDao, java.util.List.of(graduated));
+    return true;
   }
 
   /**
@@ -301,8 +307,13 @@ public final class P12SocialService {
       Collection<Long> memberCharacterIds,
       int pointsDelta,
       String clearKey) {
-    return P12FriendMentorService.onPartyStageCleared(
-        stateDao, memberCharacterIds, pointsDelta, clearKey);
+    P12FriendMentorService.PartyStageClearOutcome outcome =
+        P12FriendMentorService.onPartyStageClearedWithGraduations(
+            stateDao, memberCharacterIds, pointsDelta, clearKey);
+    if (!outcome.graduatedPairs().isEmpty()) {
+      P12FriendMentorService.emitGraduationPushes(stateDao, outcome.graduatedPairs());
+    }
+    return outcome.advanced();
   }
 
   // Normal currency/item business starts after the transport decoded its request.
