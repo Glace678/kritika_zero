@@ -183,7 +183,12 @@ final class EventConfigXmlReader {
     if (!text.startsWith("(") || !text.endsWith(")")) {
       throw invalid("XML int2");
     }
-    return EventConfigLiterals.integerVector(text.substring(1, text.length() - 1), currentShape.size());
+    List<Long> components =
+        EventConfigLiterals.integerVector(text.substring(1, text.length() - 1), currentShape.size());
+    for (Long component : components) {
+      integer(component);
+    }
+    return components;
   }
 
   private static Object readXmlScalar(
