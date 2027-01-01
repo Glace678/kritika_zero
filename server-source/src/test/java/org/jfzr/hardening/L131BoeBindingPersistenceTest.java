@@ -136,6 +136,11 @@ public final class L131BoeBindingPersistenceTest {
   private static void verifyWithoutIsBoundColumn(Path dbPath) throws Exception {
     try (Database db = new Database(dbPath.toString())) {
       seedSchema(db, false);
+      try (Connection conn = db.open()) {
+        require(
+            !org.jfzr.economy.TradeModels.columnExists(conn, "character_inventory", "is_bound"),
+            "legacy schema should initially lack is_bound column");
+      }
       var dao = new EquipmentActionDao(db);
       exec(
           db,
@@ -145,12 +150,19 @@ public final class L131BoeBindingPersistenceTest {
 
       var equipped = dao.change(1, new EquipmentActionCodec.Request("BASIC", 0, "EQUIPMENT_TAB", 0), true);
       require(equipped.equippedInstance() == 501L, "legacy schema BOE equip must succeed");
-      require(scalar(db, "SELECT equipped FROM character_inventory WHERE id=501") == 1,
-          "legacy schema BOE helm not marked equipped");
+      try (Connection conn = db.open()) {
+        require(
+            org.jfzr.economy.TradeModels.columnExists(conn, "character_inventory", "is_bound"),
+            "legacy schema BOE equip must auto-add is_bound column");
+      }
+      assertEquippedAndBound(
+          db, 501L, 1, 1, "legacy schema BOE equip must persist equipped=1 and is_bound=1");
+      assertEquippedAndBound(
+          db, 502L, 0, 0, "unequipped legacy row must default is_bound=0");
 
       dao.change(1, new EquipmentActionCodec.Request("BASIC", 0, "EQUIPMENT_TAB", 0), false);
-      require(scalar(db, "SELECT equipped FROM character_inventory WHERE id=501") == 0,
-          "legacy schema BOE helm not unequipped");
+      assertEquippedAndBound(
+          db, 501L, 0, 1, "legacy schema BOE unequip must preserve is_bound=1");
 
       var pair =
           dao.equipPair(
@@ -158,9 +170,10 @@ public final class L131BoeBindingPersistenceTest {
               new EquipmentActionDao.PairSlot(0, 501L),
               new EquipmentActionDao.PairSlot(1, 502L));
       require(pair.size() == 2, "legacy schema equipPair must succeed");
-      require(scalar(db, "SELECT equipped FROM character_inventory WHERE id=501") == 1
-              && scalar(db, "SELECT equipped FROM character_inventory WHERE id=502") == 1,
-          "legacy schema equipPair did not mark both items equipped");
+      assertEquippedAndBound(
+          db, 501L, 1, 1, "legacy schema equipPair must keep first BOE item (1,1)");
+      assertEquippedAndBound(
+          db, 502L, 1, 1, "legacy schema equipPair must mark second BOE item (1,1)");
     }
   }
 
@@ -228,15 +241,6 @@ public final class L131BoeBindingPersistenceTest {
       throw new AssertionError(message + " (unexpected cause: " + failure.getCause() + ")", failure);
     }
     throw new AssertionError(message + " (succeeded unexpectedly)");
-  }
-
-  private static long scalar(Database db, String query) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement();
-        var rs = st.executeQuery(query)) {
-      require(rs.next(), "missing scalar row for: " + query);
-      return rs.getLong(1);
-    }
   }
 
   private static void exec(Database db, String... statements) throws Exception {
