@@ -415,7 +415,14 @@ public final class VillagePositionStream {
     }
     indexMovementPeer(session);
     Seat actor = existing(session);
-    if (actor == null || !refresh(actor)) {
+    if (actor == null) {
+      return;
+    }
+    if (!refresh(actor)) {
+      if (existing(session) == actor && position != null) {
+        grid.evictFarForActorAt(
+            actor.slot, position[0] / unitsPerMetre, position[2] / unitsPerMetre);
+      }
       return;
     }
     grid.evictFarForActor(actor.slot);
@@ -552,8 +559,6 @@ public final class VillagePositionStream {
     }
     sender.scenePosition(pos);
     recordVillageReturnPosition(sender, pos);
-    indexMovementPeer(sender);
-    changed(sender);
     int budget = prepareMovementFanout(sender, OP_POSITION_SYNC);
     if (budget <= 0) {
       return 0;
@@ -612,8 +617,6 @@ public final class VillagePositionStream {
     }
     sender.scenePosition(pos);
     recordVillageReturnPosition(sender, pos);
-    indexMovementPeer(sender);
-    changed(sender);
     int budget = prepareMovementFanout(sender, OP_ACTION_SYNC);
     if (budget <= 0) {
       return 0;
