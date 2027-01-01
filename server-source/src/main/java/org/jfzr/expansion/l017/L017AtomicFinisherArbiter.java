@@ -83,15 +83,19 @@ public final class L017AtomicFinisherArbiter {
     AtomicLong[] acquiredLock = new AtomicLong[1];
     CombatArbitrationResult result;
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
-      result = arbitrateInTxn(
-          conn, instanceId, characterId, safeName, guildId, classType, rawDamage, now,
-          acquiredLock);
-      tx.commit();
-    } catch (SQLException | RuntimeException failure) {
-      if (acquiredLock[0] != null) {
-        acquiredLock[0].compareAndSet(characterId, 0L);
+      try {
+        result = arbitrateInTxn(
+            conn, instanceId, characterId, safeName, guildId, classType, rawDamage, now,
+            acquiredLock);
+        if (shouldCommitCombatResult(result)) {
+          tx.commit();
+        }
+      } catch (SQLException | RuntimeException failure) {
+        if (acquiredLock[0] != null) {
+          acquiredLock[0].compareAndSet(characterId, 0L);
+        }
+        throw failure;
       }
-      throw failure;
     }
     if (result.finisherWon() && result.finisherClaim().isPresent()) {
       gloryBroadcastHook.onFinisherCrowned(result.finisherClaim().get());
@@ -138,6 +142,11 @@ public final class L017AtomicFinisherArbiter {
     return fatal;
   }
 
+  private static boolean shouldCommitCombatResult(CombatArbitrationResult result) {
+    return result.applied()
+        || ("outside_window".equals(result.reason()) && "EXPIRED".equals(result.status()));
+  }
+
   private static CombatArbitrationResult rejectedResult(
       String reason, long remainingHp, String status) {
     return new CombatArbitrationResult(
@@ -167,22 +176,47 @@ public final class L017AtomicFinisherArbiter {
     FinisherClaim claim = new FinisherClaim(
         instanceId, characterId, playerName == null ? "" : playerName,
         guildId, classType, killedAt.getEpochSecond());
-    boolean inserted = false;
+    FinisherArbitrationResult outcome;
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
-      L017Schema.ensureFinisherTable(conn);
-      inserted = insertFinisherClaim(conn, claim);
-      if (!inserted) {
-        syncCasAfterLoss(conn, lock, instanceId, characterId);
+      try {
+        outcome = claimFinisherInTxn(conn, lock, claim);
+        if (outcome.won()) {
+          tx.commit();
+        }
+      } catch (SQLException | RuntimeException failure) {
+        lock.compareAndSet(characterId, 0L);
+        throw failure;
       }
-      tx.commit();
-    } catch (SQLException | RuntimeException failure) {
-      lock.compareAndSet(characterId, 0L);
-      throw failure;
     }
-    if (!inserted) {
+    if (outcome.won() && outcome.claim().isPresent()) {
+      gloryBroadcastHook.onFinisherCrowned(outcome.claim().get());
+    }
+    return outcome;
+  }
+
+  private static FinisherArbitrationResult claimFinisherInTxn(
+      Connection conn, AtomicLong lock, FinisherClaim claim) throws SQLException {
+    long instanceId = claim.instanceId();
+    long characterId = claim.characterId();
+    Optional<WorldBossService.BossInstance> opt = WorldBossService.findById(conn, instanceId);
+    if (opt.isEmpty()) {
+      lock.compareAndSet(characterId, 0L);
+      return new FinisherArbitrationResult(false, "not_found", Optional.empty());
+    }
+    WorldBossService.BossInstance inst = opt.get();
+    if (!"KILLED".equals(inst.status())) {
+      lock.compareAndSet(characterId, 0L);
+      return new FinisherArbitrationResult(false, "not_killed", Optional.empty());
+    }
+    if (inst.finishCharacterId() != characterId) {
+      syncCasAfterLoss(conn, lock, instanceId, characterId);
+      return new FinisherArbitrationResult(false, "not_finisher", Optional.empty());
+    }
+    L017Schema.ensureFinisherTable(conn);
+    if (!insertFinisherClaim(conn, claim)) {
+      syncCasAfterLoss(conn, lock, instanceId, characterId);
       return new FinisherArbitrationResult(false, "already_claimed_db", Optional.empty());
     }
-    gloryBroadcastHook.onFinisherCrowned(claim);
     return new FinisherArbitrationResult(true, "finisher_crowned", Optional.of(claim));
   }
 
@@ -300,7 +334,8 @@ public final class L017AtomicFinisherArbiter {
         inst.instanceId(), characterId, playerName, guildId, classType, sec);
     if (!insertFinisherClaim(conn, claim)) {
       return new CombatArbitrationResult(
-          false, false, false, "already_claimed_db", 0L, 0L, "KILLED", Optional.empty());
+          false, false, false, "already_claimed_db", 0L, inst.currentHp(),
+          inst.status(), Optional.empty());
     }
     upsertDamage(conn, inst.instanceId(), characterId, playerName, guildId, classType,
         applied, now.toEpochMilli());

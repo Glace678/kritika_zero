@@ -170,8 +170,13 @@ public final class L017IdempotentRewardLedger {
     if (!inst.claimableAt(now)) {
       return rejected(channel, "not_finished", false);
     }
-    L017Schema.ensureRewardLedgerTable(conn);
+    if (isSuperseded(conn, inst, now)) {
+      return rejected(channel, "expired_window", false);
+    }
     if (hasClaimed(conn, instanceId, characterId, channel)) {
+      return rejected(channel, "already_claimed", true);
+    }
+    if (isBlockedByLegacyClaim(conn, instanceId, characterId, channel)) {
       return rejected(channel, "already_claimed", true);
     }
     if (!L017RankSnapshotStore.isFrozen(conn, instanceId)) {
@@ -181,6 +186,10 @@ public final class L017IdempotentRewardLedger {
     if (grant.rejectReason() != null) {
       return rejected(channel, grant.rejectReason(), false);
     }
+    if (!hasGrantableItems(grant.items())) {
+      return rejected(channel, "empty_reward", false);
+    }
+    L017Schema.ensureRewardLedgerTable(conn);
     if (!insertLedgerReceipt(conn, instanceId, characterId, channel, grant, now)) {
       return rejected(channel, "already_claimed", true);
     }
@@ -202,7 +211,7 @@ public final class L017IdempotentRewardLedger {
       return new ResolvedGrant(0, 0, 0, List.of(), "tier_not_found");
     }
     if (channel == RewardChannel.FINISHER_EASTER_EGG) {
-      return resolveFinisherGrant(conn, inst.instanceId(), characterId, catalog, tier);
+      return resolveFinisherGrant(conn, inst, characterId, catalog, tier);
     }
     Optional<SnapshotEntry> playerSnap =
         L017RankSnapshotStore.individualRank(conn, inst.instanceId(), characterId);
@@ -223,19 +232,71 @@ public final class L017IdempotentRewardLedger {
   }
 
   private static ResolvedGrant resolveFinisherGrant(
-      Connection conn,
-      long instanceId,
-      long characterId,
-      WorldBossCatalog catalog,
-      WorldBossCatalog.Rewards tier)
-      throws SQLException {
-    Optional<FinisherClaim> claim = L017AtomicFinisherArbiter.findFinisher(conn, instanceId);
+      Connection conn, WorldBossService.BossInstance inst, long characterId,
+      WorldBossCatalog catalog, WorldBossCatalog.Rewards tier) throws SQLException {
+    if (!"KILLED".equals(inst.status())) {
+      return new ResolvedGrant(0, 0, 0, List.of(), "not_killed");
+    }
+    if (inst.finishCharacterId() != characterId) {
+      return new ResolvedGrant(0, 0, 0, List.of(), "not_finisher");
+    }
+    Optional<FinisherClaim> claim = L017AtomicFinisherArbiter.findFinisher(conn, inst.instanceId());
     if (claim.isEmpty() || claim.get().characterId() != characterId) {
       return new ResolvedGrant(0, 0, 0, List.of(), "not_finisher");
+    }
+    if (L017RankSnapshotStore.individualRank(conn, inst.instanceId(), characterId).isEmpty()) {
+      return new ResolvedGrant(0, 0, 0, List.of(), "no_contribution");
     }
     List<WorldBossCatalog.Item> items = new ArrayList<>();
     addRewardItem(items, catalog, tier.finish());
     return new ResolvedGrant(0, 0, DEFAULT_FINISH_POINTS, List.copyOf(items), null);
+  }
+
+  private static boolean isSuperseded(
+      Connection conn, WorldBossService.BossInstance inst, Instant now) throws SQLException {
+    if (inst == null || now == null || !L017Schema.tableExists(conn, "wb_instances")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM wb_instances WHERE instance_id <> ? AND window_start > ?"
+        + " AND (window_start <= ? OR status IN ('KILLED', 'EXPIRED')) LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, inst.instanceId());
+      ps.setLong(2, inst.windowStartEpoch());
+      ps.setLong(3, now.getEpochSecond());
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean isBlockedByLegacyClaim(
+      Connection conn, long instanceId, long characterId, RewardChannel channel)
+      throws SQLException {
+    if ((channel != RewardChannel.DAMAGE_TIER && channel != RewardChannel.RANK_SETTLEMENT)
+        || instanceId <= 0L || characterId <= 0L
+        || !L017Schema.tableExists(conn, "wb_reward_claims")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM wb_reward_claims WHERE instance_id=? AND character_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean hasGrantableItems(List<WorldBossCatalog.Item> items) {
+    if (items == null || items.isEmpty()) {
+      return false;
+    }
+    for (WorldBossCatalog.Item item : items) {
+      if (item != null && item.id() != null && !item.id().isBlank() && item.quantity() > 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static int resolveFrozenGuildRank(
