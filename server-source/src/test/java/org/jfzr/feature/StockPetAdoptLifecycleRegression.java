@@ -112,6 +112,16 @@ public final class StockPetAdoptLifecycleRegression {
       checkExpeditionViews(pets, connection, serial, true);
       statement.execute("UPDATE p9_explore_pet_binding SET pet_serial=" + serial + ", state='FINISHED'");
       checkExpeditionViews(pets, connection, serial, false);
+      try (var sold = connection.prepareStatement(
+          "DELETE FROM character_inventory WHERE character_id=? AND item_serial=?")) {
+        sold.setLong(1, CHAR_ID);
+        sold.setLong(2, serial);
+        require(sold.executeUpdate() == 1, "已领养宠物的物品应当真实存在");
+      }
+      require(pets.listPetsInTx(connection, CHAR_ID).isEmpty()
+              && pets.listPetProjectionsInTx(connection, CHAR_ID).isEmpty()
+              && pets.queryPetProjectionInTx(connection, CHAR_ID, serial).isEmpty(),
+          "物品已离开而绑定仍在时，普通与远征名单都不能显示旧宠物");
       connection.rollback();
     }
   }

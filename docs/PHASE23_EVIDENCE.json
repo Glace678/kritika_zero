@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP039",
+  "checkpoint": "CP040",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-01T08:54:52.992690+00:00",
+  "utc": "2027-01-01T09:07:57.743900+00:00",
   "parents": {
-    "kritika_zero": "22d23fe6aede5582cb15e63d7d793e336221b674",
-    "kritika123": "36de5f29d6808f5c9a9cdf50fad9d54faad2ec4e"
+    "kritika_zero": "18ea90d154aca3e4e4e00316d5ab58789c420319",
+    "kritika123": "4aafdec356e3049f166e81e5cd667f702c893c01"
   },
   "previous_index": {
-    "server_commit": "22d23fe6aede5582cb15e63d7d793e336221b674",
+    "server_commit": "18ea90d154aca3e4e4e00316d5ab58789c420319",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "554c2684d6067c8d15b71c5a5a439af88abe4cef3e6b23aec40f4d935d8f36c8"
+    "sha256": "7a1917c231e6a102d4050e53512eb13c733fdd77f59f4063df903e2f88a24fc1"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,469 +19,116 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Own-source ordinary gameplay, native cloth and Edge results, not full M01–M24/Stage7. Third-party JFZR remains untouched.",
+  "scope": "Own-source normal pet rosters and real Windows x64 quiet-tail/allocator checks, not full M01–M24/Stage7. Third-party JFZR remains untouched.",
   "current": {
-    "M23_first_raid_page": {
-      "scope": "Independent CP037 release vs one pre-listener migration plus the ordinary first-party journey check. Same fully supplied local live XML/Lua directory; identical previously approved empty-player static projection. One new account and its own character created through normal first-party launcher/login during this run; all subsequent pairs use its official login/ticket. No manual installation of raid schema, role grants, custom level or inserted accounts/raids. Compare actual TCP payload, startup-only DDL, write-free ordinary query and closed DB. Not the entire A–F gameplay suite.",
-      "tested_parent": {
-        "tested_parent": "38302be0e641ab747cffb61ae64822245ff9191a",
-        "actual_adoption_parent": "22d23fe6aede5582cb15e63d7d793e336221b674",
-        "only_between": [
-          "docs/ARCHITECTURE_FOR_HUMANS_AND_JUNIOR_AI.md",
-          "docs/PHASE23_EVIDENCE.json"
-        ],
-        "unchanged_inputs": {
-          "server-source/src/main/java/org/jfzr/feature/FeatureSchema.java": "aabccd04d94174987ea4a5cc0df60be3d989b3ad",
-          "server-source/tools/single_journey_e2e.py": "735d015592e85faa588a503627bc18ac297bf772"
-        }
-      },
-      "actual_two_releases": {
-        "stock": "f0c7b8ae76370a85f7d84d9db34d1245c997da76931230d83e420550ac1a3133",
-        "candidate": "48d10c218648f30930319b0b038f23588735a5401a30f0dfa58e6456e25dce93"
-      },
-      "single_changed_release_member": [
-        "org/jfzr/feature/FeatureSchema.class"
+    "M14_pet_rosters": {
+      "state": "Component improved, not zero. Other transaction paths and all 18 systems not certified.",
+      "scope": "owned SQLite 144 ordinary pet fixtures per layout plus 420 inventory rows, native JDBC and release service; not M14 or TCP/gameplay",
+      "prior_jar": "31a3f00b7cc8b14d7ebfdd3a0cc8ee97cb262dfc99844b719a7425ed89ed6230",
+      "release_jar": "7566c2f9141a7cb30c7d8e49988e1c2217105bd7280e33b32fe0713621a24887",
+      "build_changed": [
+        "org/jfzr/feature/PetAndServantLifecycleService$InventoryStack.class",
+        "org/jfzr/feature/PetAndServantLifecycleService$LevelProgress.class",
+        "org/jfzr/feature/PetAndServantLifecycleService.class"
       ],
-      "immutable_seed": "88ee5f32294f0d15c360a1f0c6ac32dd3742fa0008cf9a69056d44e0ba4ee3fb",
-      "runs": [
+      "new_owner": [
+        "org/jfzr/feature/PetRosterInventory.class"
+      ],
+      "unchanged_public_descriptors": 18,
+      "conditions": {
+        "ms_wins": 2,
+        "median_reduction_pct": 10,
+        "metadata_reduction_pct": 75,
+        "same_row_bytes": true
+      },
+      "layouts": [
+        "row id only",
+        "single serial",
+        "split 64-bit signed low/high"
+      ],
+      "fixtures_per_layout": {
+        "p19_pet_instance": 144,
+        "character_inventory": 528,
+        "p19_pet_inventory_link": 126
+      },
+      "visible_per_layout": 54,
+      "fixture_note": "Includes live, expired, out-of-inventory/sold, zero quantity, wrong slot/owner, truly unbound historical and bound missing-item cases. Illustrative measurement is not player data.",
+      "three_pairs_7_repeated_two_rosters_per_layout": [
         {
-          "pair": 1,
-          "side": "stock",
-          "normal_authenticated_role": true,
-          "wire_sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
-          "wire_bytes": 17,
-          "decoded": [
-            0,
-            37753,
-            14652,
-            0,
-            0,
-            0
-          ],
-          "first_party_ordinary_journey_check": false,
-          "schema_before_and_after_read": {
-            "rows": {},
-            "schema_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-            "member_columns": []
+          "stock": {
+            "ns": 881833000,
+            "metadata_statements": 4695,
+            "layout_row_sha": {
+              "id": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "low": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "high": "34f40d15b557cd0a5ac941506b976119c07a80c07873f35e774f44878c338bfd"
+            }
           },
-          "durable_after_stop": true
+          "new": {
+            "ns": 304750500,
+            "metadata_statements": 21,
+            "layout_row_sha": {
+              "id": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "low": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "high": "34f40d15b557cd0a5ac941506b976119c07a80c07873f35e774f44878c338bfd"
+            }
+          }
         },
         {
-          "pair": 1,
-          "side": "candidate",
-          "normal_authenticated_role": true,
-          "wire_sha256": "15b414aef0427c1d7e647c9f8ae05754118ee243996401df3ca3556b4452abd5",
-          "wire_bytes": 17,
-          "decoded": [
-            1,
-            37753,
-            14652,
-            0,
-            1,
-            0
-          ],
-          "first_party_ordinary_journey_check": true,
-          "schema_before_and_after_read": {
-            "rows": {
-              "raid_entry_rule": 0,
-              "raid_instance": 0,
-              "raid_join_invite": 0,
-              "raid_join_requester": 0,
-              "raid_kick_vote": 0,
-              "raid_loot_log": 0,
-              "raid_member": 0,
-              "raid_stage_state": 0,
-              "raid_weekly_lockout": 0
-            },
-            "schema_sha256": "5bb2fec9b751b00f876e9595ccc68b139b1646df089dd1305ea37d6296db4606",
-            "member_columns": [
-              "raid_serial",
-              "character_id",
-              "account_id",
-              "player_name",
-              "class_type",
-              "level",
-              "party_index",
-              "is_ready",
-              "in_waiting_village",
-              "member_state",
-              "damage_dealt",
-              "joined_at",
-              "is_leader",
-              "is_delayed",
-              "logout_time_ms",
-              "village_dps",
-              "over_power"
-            ]
+          "stock": {
+            "ns": 739416400,
+            "metadata_statements": 4695,
+            "layout_row_sha": {
+              "id": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "low": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "high": "34f40d15b557cd0a5ac941506b976119c07a80c07873f35e774f44878c338bfd"
+            }
           },
-          "durable_after_stop": true
+          "new": {
+            "ns": 314243400,
+            "metadata_statements": 21,
+            "layout_row_sha": {
+              "id": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "low": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "high": "34f40d15b557cd0a5ac941506b976119c07a80c07873f35e774f44878c338bfd"
+            }
+          }
         },
         {
-          "pair": 2,
-          "side": "candidate",
-          "normal_authenticated_role": true,
-          "wire_sha256": "15b414aef0427c1d7e647c9f8ae05754118ee243996401df3ca3556b4452abd5",
-          "wire_bytes": 17,
-          "decoded": [
-            1,
-            37753,
-            14652,
-            0,
-            1,
-            0
-          ],
-          "first_party_ordinary_journey_check": true,
-          "schema_before_and_after_read": {
-            "rows": {
-              "raid_entry_rule": 0,
-              "raid_instance": 0,
-              "raid_join_invite": 0,
-              "raid_join_requester": 0,
-              "raid_kick_vote": 0,
-              "raid_loot_log": 0,
-              "raid_member": 0,
-              "raid_stage_state": 0,
-              "raid_weekly_lockout": 0
-            },
-            "schema_sha256": "5bb2fec9b751b00f876e9595ccc68b139b1646df089dd1305ea37d6296db4606",
-            "member_columns": [
-              "raid_serial",
-              "character_id",
-              "account_id",
-              "player_name",
-              "class_type",
-              "level",
-              "party_index",
-              "is_ready",
-              "in_waiting_village",
-              "member_state",
-              "damage_dealt",
-              "joined_at",
-              "is_leader",
-              "is_delayed",
-              "logout_time_ms",
-              "village_dps",
-              "over_power"
-            ]
+          "stock": {
+            "ns": 782132800,
+            "metadata_statements": 4695,
+            "layout_row_sha": {
+              "id": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "low": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "high": "34f40d15b557cd0a5ac941506b976119c07a80c07873f35e774f44878c338bfd"
+            }
           },
-          "durable_after_stop": true
-        },
-        {
-          "pair": 2,
-          "side": "stock",
-          "normal_authenticated_role": true,
-          "wire_sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
-          "wire_bytes": 17,
-          "decoded": [
-            0,
-            37753,
-            14652,
-            0,
-            0,
-            0
-          ],
-          "first_party_ordinary_journey_check": false,
-          "schema_before_and_after_read": {
-            "rows": {},
-            "schema_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-            "member_columns": []
-          },
-          "durable_after_stop": true
-        },
-        {
-          "pair": 3,
-          "side": "stock",
-          "normal_authenticated_role": true,
-          "wire_sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
-          "wire_bytes": 17,
-          "decoded": [
-            0,
-            37753,
-            14652,
-            0,
-            0,
-            0
-          ],
-          "first_party_ordinary_journey_check": false,
-          "schema_before_and_after_read": {
-            "rows": {},
-            "schema_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-            "member_columns": []
-          },
-          "durable_after_stop": true
-        },
-        {
-          "pair": 3,
-          "side": "candidate",
-          "normal_authenticated_role": true,
-          "wire_sha256": "15b414aef0427c1d7e647c9f8ae05754118ee243996401df3ca3556b4452abd5",
-          "wire_bytes": 17,
-          "decoded": [
-            1,
-            37753,
-            14652,
-            0,
-            1,
-            0
-          ],
-          "first_party_ordinary_journey_check": true,
-          "schema_before_and_after_read": {
-            "rows": {
-              "raid_entry_rule": 0,
-              "raid_instance": 0,
-              "raid_join_invite": 0,
-              "raid_join_requester": 0,
-              "raid_kick_vote": 0,
-              "raid_loot_log": 0,
-              "raid_member": 0,
-              "raid_stage_state": 0,
-              "raid_weekly_lockout": 0
-            },
-            "schema_sha256": "5bb2fec9b751b00f876e9595ccc68b139b1646df089dd1305ea37d6296db4606",
-            "member_columns": [
-              "raid_serial",
-              "character_id",
-              "account_id",
-              "player_name",
-              "class_type",
-              "level",
-              "party_index",
-              "is_ready",
-              "in_waiting_village",
-              "member_state",
-              "damage_dealt",
-              "joined_at",
-              "is_leader",
-              "is_delayed",
-              "logout_time_ms",
-              "village_dps",
-              "over_power"
-            ]
-          },
-          "durable_after_stop": true
+          "new": {
+            "ns": 313068300,
+            "metadata_statements": 21,
+            "layout_row_sha": {
+              "id": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "low": "622d5207c7b013545111212baacd9224f2e0df26441711b76da68e1f7271d43d",
+              "high": "34f40d15b557cd0a5ac941506b976119c07a80c07873f35e774f44878c338bfd"
+            }
+          }
         }
       ],
-      "status": "New ordinary registered character selected, 3/3 previous failure page, 3/3 candidate success page=1 total=0, from a new normal schema install. Nine empty business tables before accepting; no grants; reads did not mutate them; persisted on stop. Does not prove a raid join, settlement, original client, or 7/7 gameplay domains."
-    },
-    "owned_pet_roster": {
-      "scope": "Existing shop adoption/reopen and independently seeded closed SQLite pet rows. Same-machine three paired JVMs per entry; stock-vs-candidate single pet, active slot, ordered full roster, legacy transform defaults and real persistent tables. Owned P12 entry is a regression, not a full TCP gate. No game binary or external network.",
-      "release": {
-        "step": "archive and full build",
-        "original": "48d10c218648f30930319b0b038f23588735a5401a30f0dfa58e6456e25dce93",
-        "begin": "2027-01-01T08:44:05.901043+00:00",
-        "tested_parents": {
-          "ref": "22d23fe6aede5582cb15e63d7d793e336221b674",
-          "includes_verified_raid_migration": "48d10c218648f30930319b0b038f23588735a5401a30f0dfa58e6456e25dce93"
-        },
-        "candidate": "31a3f00b7cc8b14d7ebfdd3a0cc8ee97cb262dfc99844b719a7425ed89ed6230",
-        "changed": [
-          "org/jfzr/feature/PetAndServantLifecycleService$InventoryStack.class",
-          "org/jfzr/feature/PetAndServantLifecycleService$LevelProgress.class",
-          "org/jfzr/feature/PetAndServantLifecycleService.class"
-        ],
-        "added": [
-          "org/jfzr/feature/PetExpeditionBindings.class",
-          "org/jfzr/feature/PetInstanceRows.class"
-        ],
-        "public_descriptors": 18,
-        "public_sha256": "7b232cc3b77a5504e2c4fae1a755f79b47de7917e3a787203e3ba6f688669906",
-        "complete": true,
-        "end": "2027-01-01T08:44:54.368694+00:00"
-      },
-      "paired_old_mismatches_each": 8,
-      "paired_new_mismatches_each": 0,
-      "cases_per_arm": 14,
-      "failed_old_cases": [
-        "owner_character_id-collection-active",
-        "owner_character_id-returned",
-        "owner-returned",
-        "character_id-collection-active",
-        "character_id-returned",
-        "serial-only-finished",
-        "legacy-pet-layout",
-        "ordinary-reopen"
+      "median_ms": [
+        782.1328,
+        313.0683
       ],
-      "checks": [
-        "list vs single",
-        "active pet vs known serial",
-        "legacy and transformed rows incl percentages",
-        "own shop adoption, feeding, evolution and database reopen",
-        "five closed-table hashes identical across all six arms"
-      ],
-      "stable_closed_rows": {
-        "p19_pet_instance": "1efb36548255084a38f325863be75eeba98fa6b3de2f64f6e69c6d12eaed557d",
-        "p19_pet_transform_state": "e29963a61f4fa8106b06884dbf8899ad2cf231d4a641c3ebf4a96528c500cf1f",
-        "p19_pet_inventory_link": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-        "p19_servant_ride_state": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-        "p9_explore_pet_binding": "02459799c99ba69c336d1ee858176cde508a960e09f478b6d3f02ae1815f6786"
-      },
-      "not_a_claim": "Not a whole-server performance result. Raw per-arm results stay on disk. Java standard library public descriptors remain identical; two private debug classes are not represented as additional gameplay changes."
+      "median_reduction_percent": 59.9724880480655,
+      "faster_pairs": 3,
+      "enhanced_normal_shop_regression": "Receipt for all 6 released JVM runs: ordinary shop purchase/adoption, feed, advance, reopen, unlinked old and finished expedition, sold item hidden. Partial-schema real SQL errors propagate. No prices, pet XP, wire behavior or inventory numbers changed."
     },
     "normal_shipping_entry": {
-      "scope": "Normal working release, real full runtime resources and authorized pre-run empty-account isolated warmed station (six synthetic migration roles). Fresh schema install and idempotent restart with same durable catalog. Once each start/stop for functional checks, not M10/M12 timing.",
-      "jar_sha": "31a3f00b7cc8b14d7ebfdd3a0cc8ee97cb262dfc99844b719a7425ed89ed6230",
-      "seed_sha256": "7cac88c12d5c6b23dd0bf3f1861b230e540a295106f4091406fc08632eeb72b6",
-      "resource": "D:\\KritikaWork\\runtime_data\\Resource",
-      "db_list": "f945c5e7502c987f01f3d60ecde2911667728c14ba41bee1e7014e4b03aaeb3e",
-      "init_lua": "5db68a32ac31d41b10cc780e92854dc8432aca445093556c88eff71cfb64e939",
-      "input_state": {
-        "counts": {
-          "account": 0,
-          "game_character": 6,
-          "character_inventory": 0,
-          "ItemInfo": 98796,
-          "SellItem": 5588,
-          "Quest": 3247,
-          "Npc": 4976,
-          "item_detail": 73938,
-          "quest_rule_definition": 2067,
-          "locale_text": 292721
-        },
-        "selected_persisted_state": {
-          "quest_rule_definition": {
-            "rows": 2067,
-            "sha": "99ebe15a6ad27e97e65af1b13737d7416112e7668b85c094ee8aa3648c02bb84"
-          },
-          "guild_rule": {
-            "rows": 17,
-            "sha": "c864f69b5bc5d08d9094e7e52b7e680534cbdfb83951cce734ab72d298f5548f"
-          },
-          "character_skill_reset_mark": {
-            "rows": 0,
-            "sha": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-          }
-        }
-      },
-      "runs": [
-        {
-          "side": "candidate",
-          "pair": 1039,
-          "at": "2027-01-01T08:53:44.858397+00:00",
-          "cmd_to_three_s": 16.962550199998077,
-          "jvm_to_three_s": 16.689332485198975,
-          "pid": 22256,
-          "start_rc": 0,
-          "ports_actually_connected": [
-            23331,
-            23332,
-            23333
-          ],
-          "short_idle_rss_samples_B": [
-            599048192,
-            588738560,
-            588738560,
-            588738560,
-            588738560,
-            588804096,
-            588804096,
-            588804096,
-            588804096
-          ],
-          "short_idle_rss_B": 588804096,
-          "short_idle_private_B": 175411200,
-          "normal_stage_log": "schema_ms=104 equipment_ms=3065 gameplay_ms=4323 features_ms=7127 cleanup_ms=25",
-          "stop_rc": 0,
-          "remaining_listeners": {},
-          "post_close": {
-            "counts": {
-              "account": 0,
-              "game_character": 6,
-              "character_inventory": 0,
-              "ItemInfo": 98796,
-              "SellItem": 5588,
-              "Quest": 3247,
-              "Npc": 4976,
-              "item_detail": 73938,
-              "quest_rule_definition": 2067,
-              "locale_text": 292721
-            },
-            "selected_persisted_state": {
-              "quest_rule_definition": {
-                "rows": 2067,
-                "sha": "99ebe15a6ad27e97e65af1b13737d7416112e7668b85c094ee8aa3648c02bb84"
-              },
-              "guild_rule": {
-                "rows": 17,
-                "sha": "c864f69b5bc5d08d9094e7e52b7e680534cbdfb83951cce734ab72d298f5548f"
-              },
-              "character_skill_reset_mark": {
-                "rows": 0,
-                "sha": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-              }
-            }
-          }
-        },
-        {
-          "side": "candidate",
-          "pair": 2039,
-          "at": "2027-01-01T08:54:09.681150+00:00",
-          "cmd_to_three_s": 3.1176085000042804,
-          "jvm_to_three_s": 2.840190887451172,
-          "pid": 20460,
-          "start_rc": 0,
-          "ports_actually_connected": [
-            23331,
-            23332,
-            23333
-          ],
-          "short_idle_rss_samples_B": [
-            736055296,
-            736055296,
-            736055296,
-            736055296,
-            736055296,
-            736083968,
-            736083968,
-            736083968,
-            736083968
-          ],
-          "short_idle_rss_B": 736055296,
-          "short_idle_private_B": 175505408,
-          "normal_stage_log": "schema_ms=75 equipment_ms=132 gameplay_ms=1035 features_ms=40 cleanup_ms=17",
-          "stop_rc": 0,
-          "remaining_listeners": {},
-          "post_close": {
-            "counts": {
-              "account": 0,
-              "game_character": 6,
-              "character_inventory": 0,
-              "ItemInfo": 98796,
-              "SellItem": 5588,
-              "Quest": 3247,
-              "Npc": 4976,
-              "item_detail": 73938,
-              "quest_rule_definition": 2067,
-              "locale_text": 292721
-            },
-            "selected_persisted_state": {
-              "quest_rule_definition": {
-                "rows": 2067,
-                "sha": "99ebe15a6ad27e97e65af1b13737d7416112e7668b85c094ee8aa3648c02bb84"
-              },
-              "guild_rule": {
-                "rows": 17,
-                "sha": "c864f69b5bc5d08d9094e7e52b7e680534cbdfb83951cce734ab72d298f5548f"
-              },
-              "character_skill_reset_mark": {
-                "rows": 0,
-                "sha": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-              }
-            }
-          }
-        }
-      ],
-      "installed_empty_tables": [
-        "raid_entry_rule",
-        "raid_instance",
-        "raid_join_invite",
-        "raid_join_requester",
-        "raid_kick_vote",
-        "raid_loot_log",
-        "raid_member",
-        "raid_stage_state",
-        "raid_weekly_lockout"
-      ],
-      "empty_counts": {
+      "status": "Pass: existing normal start-server.cmd, real full XML/Lua input, three real local TCP connections, normal stop. Readiness/empty-account station only, not authenticated dungeon or a performance gate.",
+      "scope": "Normal working release, real full runtime resources and authorized pre-run empty-account isolated warmed station (six synthetic migration roles). One ordinary start, three real TCP connections, normal stop and persisted relevant catalog, not M10/M12 timing or pet-specific TCP proof.",
+      "normal_runs": 1,
+      "jar_sha": "7566c2f9141a7cb30c7d8e49988e1c2217105bd7280e33b32fe0713621a24887",
+      "enrollment_tables_empty": {
         "raid_entry_rule": 0,
         "raid_instance": 0,
         "raid_join_invite": 0,
@@ -492,109 +139,145 @@
         "raid_stage_state": 0,
         "raid_weekly_lockout": 0
       },
-      "complete": true,
-      "after_second_restart_same_schema": true
+      "receipt": "cp040-pet-inventory/shipping.json"
     },
-    "M20": {
-      "scope": "Real Edge, actual ordinary W09 20 s plus all user-visible F9 levels, guard action, CSV/JSON, fresh lesson, unchanged native owner. Three paired alternated releases; every candidate P95 <=0.08 ms for M20. Adopt component only if median >=5% faster, >=2/3 pairs faster, same reports/visible graph/text contracts, no projected-time shift.",
-      "platform": "Native Edge 159.0.4402.78 headless, software GPU. 20 seconds, first-party Java ordinary guard+report roundtrip. Timed code never moved out of paint.",
-      "physical_20s_samples": [
+    "M03_M21_audio": {
+      "scope": "Synthetic diagnostic single frequencies, single modeled strike response and silence, no device, asset, soundtrack or 3D client. Windows x64 proper GNU ABI; no 32-bit/ARM/TSan proof.",
+      "compiler": "g++ (MinGW-W64 x86_64-ucrt-posix-seh, built by Brecht Sanders, r3) 16.2.0",
+      "old_native_ordinary_reported_noinstrument_as_zero": true,
+      "old_real_win64_wrap_link_exit": 1,
+      "native_win64_cpp_new_symbols": [
+        "_Znwy",
+        "_Znay"
+      ],
+      "ordinary_current_uninstrumented": "null, not a zero count",
+      "default_allocation_controls": [
+        "malloc",
+        "calloc",
+        "realloc",
+        "scalar new",
+        "array new"
+      ],
+      "native_three_pairs": [
         {
-          "pair": 1,
-          "side": "stock",
-          "steady_seconds": 20,
-          "samples": 91,
-          "p95_ms": 0.10500000417232513,
-          "Edge": "159.0.4402.78",
-          "screenshot": "1d036d8157ae3922d07ee43d7091a37413292a29cb4ec43594b354ddd2a32277",
-          "report": "94c05a0e3fe7bc9c4129321bbcbd019af0529435d6e5fdcf2377d1d5530ae77c",
-          "time": "2027-01-01T08:40:27.057375+00:00"
+          "stock": {
+            "silent_ratio": 0.9743,
+            "finite_subnormal_counts": [
+              0,
+              0,
+              0
+            ],
+            "MXCSR": true
+          },
+          "new": {
+            "silent_ratio": 0.9763,
+            "finite_subnormal_counts": [
+              0,
+              0,
+              0
+            ],
+            "MXCSR": true
+          },
+          "measured_allocations": 0,
+          "positive_controls": 5
         },
         {
-          "pair": 1,
-          "side": "candidate",
-          "steady_seconds": 20,
-          "samples": 89,
-          "p95_ms": 0.09999999403953552,
-          "Edge": "159.0.4402.78",
-          "screenshot": "00969616350bc82c4d9f8a506d5a021cfafafd7ee7114525df85007356e10020",
-          "report": "0eaed921824952f9a1b47ff40d12b3c0fcabd98d59bf8c5f770f3c2f5f0139fd",
-          "time": "2027-01-01T08:40:53.994642+00:00"
+          "new": {
+            "silent_ratio": 1.0203,
+            "finite_subnormal_counts": [
+              0,
+              0,
+              0
+            ],
+            "MXCSR": true
+          },
+          "stock": {
+            "silent_ratio": 0.9724,
+            "finite_subnormal_counts": [
+              0,
+              0,
+              0
+            ],
+            "MXCSR": true
+          },
+          "measured_allocations": 0,
+          "positive_controls": 5
         },
         {
-          "pair": 2,
-          "side": "candidate",
-          "steady_seconds": 20,
-          "samples": 90,
-          "p95_ms": 0.10000000894069672,
-          "Edge": "159.0.4402.78",
-          "screenshot": "882e301ed550bc51c935ad9a24d1b0cef14f9c59833b6056cd8eb35c9f67a443",
-          "report": "19de53ec8ff9ab45f9c10a60d1e6523a5c0e644c5dc435a96da3d17830cb6769",
-          "time": "2027-01-01T08:41:21.124282+00:00"
-        },
-        {
-          "pair": 2,
-          "side": "stock",
-          "steady_seconds": 20,
-          "samples": 91,
-          "p95_ms": 0.10000000894069672,
-          "Edge": "159.0.4402.78",
-          "screenshot": "b6d2257a323f44fbd3a75b89c9063b933d512d3efd87eae527b8a61ac80d0c04",
-          "report": "e1849e05ef2fdbf291ef44035963d5a995b8875bbcf4b8b6113d5e3a91dc6ff4",
-          "time": "2027-01-01T08:41:48.914951+00:00"
-        },
-        {
-          "pair": 3,
-          "side": "stock",
-          "steady_seconds": 20,
-          "samples": 91,
-          "p95_ms": 0.10500000417232513,
-          "Edge": "159.0.4402.78",
-          "screenshot": "47fc2a85bd9f660779b513e8327af54cfab01ea2a027388857c9371a3128596f",
-          "report": "d7b0a6941bb42b159263009020ecfe09dcab37d516d72cb7630821dae1b944cb",
-          "time": "2027-01-01T08:42:16.716462+00:00"
-        },
-        {
-          "pair": 3,
-          "side": "candidate",
-          "steady_seconds": 20,
-          "samples": 90,
-          "p95_ms": 0.0949999988079071,
-          "Edge": "159.0.4402.78",
-          "screenshot": "65ae1db5f6b4fda58ead0366673822acd817da97d7785be014e7cf6dbcd6206b",
-          "report": "64286e3f0f1ccb80db248780d0b7d136a62f0754c3644c802ad69dcba462915a",
-          "time": "2027-01-01T08:42:43.756795+00:00"
+          "stock": {
+            "silent_ratio": 0.9773,
+            "finite_subnormal_counts": [
+              0,
+              0,
+              0
+            ],
+            "MXCSR": true
+          },
+          "new": {
+            "silent_ratio": 0.9763,
+            "finite_subnormal_counts": [
+              0,
+              0,
+              0
+            ],
+            "MXCSR": true
+          },
+          "measured_allocations": 0,
+          "positive_controls": 5
         }
       ],
-      "frozen_UI_checks": {
-        "charged_updates": 40,
-        "same_rgba": "93c5453dd5d5d433f6defc538cf2ee119b52b166484dc320b5db2bbe0eaa2d40",
-        "three_levels_and_all_string_cells_exact": true
+      "native_shipping_worktree": {
+        "complete": true,
+        "source": "actual owned feature working tree, native MinGW PE x64",
+        "binary_sha": "6cd2c0e17962fee5062407967d2399319efb90a30e5b3214c777e8b5869b18b4",
+        "default": {
+          "mixer_energy": 1689.501759,
+          "roombus_energy": 364.789088,
+          "callback_allocations": 0,
+          "allocation_controls": 5,
+          "status": "ok"
+        },
+        "decay": {
+          "room_active_median_ns": 101600,
+          "room_silent_400_799_median_ns": 103000,
+          "room_silent_ratio": 1.0138,
+          "filter_subnormals": 0,
+          "beat_subnormals": 0,
+          "biquad_subnormals": 0,
+          "mxcsr_preserved": true
+        }
       },
-      "values": {
-        "stock": [
-          0.10500000417232513,
-          0.10000000894069672,
-          0.10500000417232513
-        ],
-        "candidate": [
-          0.09999999403953552,
-          0.10000000894069672,
-          0.0949999988079071
-        ]
-      },
-      "median": {
-        "stock": 0.10500000417232513,
-        "candidate": 0.09999999403953552
-      },
-      "paired_wins": 2,
-      "threshold_ms": 0.08,
-      "deployed": false,
-      "status": "Median over three improved less than predeclared 5%; every candidate remained above official 0.08 ms. Do not adopt."
+      "new_entry": "l167_rt_audit_probe --decay, older PR-only main removed; regular build and allocation-instrumented build use same sources.",
+      "limitation": [
+        "physical sound device",
+        "TSan",
+        "Windows x86/ARM run",
+        "M21 all physics/48k WAV"
+      ]
     },
     "M04_M05_M08": {
-      "scope": "CP039 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
-      "after": {
+      "target_sloc": {
+        "main_max": 357265,
+        "test_max": 201320,
+        "test_file_max": 180
+      },
+      "current": {
+        "main": {
+          "files": 1934,
+          "sloc": 478353,
+          "physical_lines": 540192,
+          "over_450_sloc": 136,
+          "ordered_count_list_sha256": "87ff574af41ce5f5279e962ab98daaa29bd7b52b42cf5cc8beb4dd6abdbcf63f"
+        },
+        "test": {
+          "files": 1433,
+          "sloc": 513799,
+          "physical_lines": 576941,
+          "over_450_sloc": 253,
+          "ordered_count_list_sha256": "87bb1f020980df6e82e429b49e19017912b5544c0f71469d4564221841fadd98"
+        }
+      },
+      "previous": {
         "main": {
           "files": 1933,
           "sloc": 478310,
@@ -610,165 +293,26 @@
           "ordered_count_list_sha256": "08604e65d3b9e366e80df04f822cc6e1ace67f044869ecc83875ea2dc33cb8b0"
         }
       },
-      "before": {
-        "main": {
-          "files": 1931,
-          "sloc": 478422,
-          "physical_lines": 540229,
-          "over_450_sloc": 136,
-          "ordered_count_list_sha256": "51a94dc808e02387b8dca75807ed4b024c5bafec5a445e2987a9437b0d4f032e"
-        },
-        "test": {
-          "files": 1433,
-          "sloc": 513766,
-          "physical_lines": 576906,
-          "over_450_sloc": 253,
-          "ordered_count_list_sha256": "4facfc6992edf609cd1f2f4b5a377eb04f41eb18056463267d6e46c999270883"
-        }
-      },
-      "test_delta_reason": "The existing shop-adoption/reopen test now asserts both a collection-only active expedition and a finished one. No test scenario removed to meet the line target.",
-      "status": "M04/M05 not met: not <=357265 main or <=201320 test with <=180 files; giant-count not zero."
-    },
-    "M03_native_cloth_entry": {
-      "scope": "Windows machine checks actual default native entry and --matrix plus two independently compiled scalar/AVX2 DLLs. Numeric-only reference is the old raw numeric guard block excised verbatim because the old complete POSIX entry could not compile on Windows. No force-passed original dual DLL claim. Different host architectures, Unix and phones untested.",
-      "modules": {
-        "ref": "36de5f29d6808f5c9a9cdf50fad9d54faad2ec4e",
-        "actual_OS_AVX2_available": true,
-        "builds": {
-          "avx2": {
-            "flags": "-O3 -std=c++20 -Wall -Wextra -Werror -fPIC -mavx2",
-            "strict": "-ffp-contract=off -fno-fast-math -fno-associative-math",
-            "path": "D:\\KritikaWork\\p23-validation\\cp039-l160\\avx2\\kritika_physics_next.dll",
-            "sha256": "2f968a6b68e689c68952c8117b5ac6e626bfc04c29eca733a874028d16b92db6"
-          },
-          "scalar": {
-            "flags": "-O3 -std=c++20 -Wall -Wextra -Werror -fPIC -DZENITH_FORCE_SCALAR",
-            "strict": "-ffp-contract=off -fno-fast-math -fno-associative-math",
-            "path": "D:\\KritikaWork\\p23-validation\\cp039-l160\\scalar\\kritika_physics_next.dll",
-            "sha256": "86e4dbabf674bb07d3b035155796e9847e710624aa326f50b30863657e2a29b6"
-          }
-        },
-        "original_portability_compile_exit": 1,
-        "old_output_excerpt": "D:\\疾风之刃\\kritika123\\engine_physics_next\\l160_simd_determinism_test_pr155.cpp:14:10: fatal error: dlfcn.h: No such file or directory\n   14 | #include <dlfcn.h>\n      |          ^~~~~~~~~\ncompilation terminated.\n",
-        "complete": true
-      },
-      "four_compiler_modes": [
-        {
-          "round": 1,
-          "flags": [
-            "-O0"
-          ],
-          "order": [
-            "stock",
-            "candidate"
-          ],
-          "original_default_output": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee",
-          "old_numeric_block_and_new_output": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d",
-          "numeric_hash": "0x959dd636a10588e5",
-          "two_actual_modules": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104",
-          "fps": [
-            30,
-            60,
-            120,
-            144,
-            240
-          ],
-          "candidate_exe": "728f695a8d2b5c323a33b8ee30eb127cb12aff9f7fd956bf2e1bc97bbbe0cde5"
-        },
-        {
-          "round": 2,
-          "flags": [
-            "-O2"
-          ],
-          "order": [
-            "candidate",
-            "stock"
-          ],
-          "original_default_output": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee",
-          "old_numeric_block_and_new_output": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d",
-          "numeric_hash": "0x959dd636a10588e5",
-          "two_actual_modules": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104",
-          "fps": [
-            30,
-            60,
-            120,
-            144,
-            240
-          ],
-          "candidate_exe": "4a1b3a57d5f638b5055e85654649901678a0c175160f89f899d3ed5d480aeb2e"
-        },
-        {
-          "round": 3,
-          "flags": [
-            "-O3"
-          ],
-          "order": [
-            "stock",
-            "candidate"
-          ],
-          "original_default_output": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee",
-          "old_numeric_block_and_new_output": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d",
-          "numeric_hash": "0x959dd636a10588e5",
-          "two_actual_modules": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104",
-          "fps": [
-            30,
-            60,
-            120,
-            144,
-            240
-          ],
-          "candidate_exe": "0b75ae08f27af5953e09f0b03b0bae3378f08975165438edd4c07f33d72a02ca"
-        },
-        {
-          "round": 4,
-          "flags": [
-            "-O3",
-            "-mfma"
-          ],
-          "order": [
-            "candidate",
-            "stock"
-          ],
-          "original_default_output": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee",
-          "old_numeric_block_and_new_output": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d",
-          "numeric_hash": "0x959dd636a10588e5",
-          "two_actual_modules": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104",
-          "fps": [
-            30,
-            60,
-            120,
-            144,
-            240
-          ],
-          "candidate_exe": "4a700c1c1caf5c057c1647052f6cb1fbdedc460298a1d671c37558c95fef3d4e"
-        }
-      ],
-      "wide_paths": "verified two distinct local module file digests and identical complete numerical result",
-      "same_file_pair_rejected": true,
-      "core_moved_verbatim": {
-        "verbatim_numeric_core": "50fa76d283204630e39e1679678e4db97fdb8f6857760beca808d024a087f2bb",
-        "whole_unnamed_pose_and_step_contracts": "926bb44a8edc7b82d40ca60e5af3fa5df4f0a75410f2c0afda7b448b9ef5b11e"
-      },
-      "compatibility": "Same default native text/convex hash across builds; same old separate 12-case numeric control; AVX2 and scalar actual different DLLs pass 30/60/120/144/240 and 500ms/50m/finite checks. No Linux/phone witness. Only one duplicate-named driver eliminated."
+      "state": "Not met. 136 production Java files over 450 effective lines; native source consolidation does not change Java SLOC."
     },
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "22d23fe6aede5582cb15e63d7d793e336221b674",
+          "sha": "18ea90d154aca3e4e4e00316d5ab58789c420319",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP038.bundle",
-          "bundle_sha256": "ac6cace234d0570769d8774a22d5755f191717c1214e77add1211520cbefcb67",
-          "remote_readback_at": "2027-01-01T08:38:47.856901+00:00"
+          "bundle": "kritika_zero-CP039.bundle",
+          "bundle_sha256": "2b0024199221f9d446d0a7a7f06754bc991f829150cac6fb8fe68ab996a8bb93",
+          "remote_readback_at": "2027-01-01T08:55:16.934041+00:00"
         },
         "kritika123": {
-          "sha": "36de5f29d6808f5c9a9cdf50fad9d54faad2ec4e",
+          "sha": "4aafdec356e3049f166e81e5cd667f702c893c01",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP038.bundle",
-          "bundle_sha256": "fd88b0a4d0fb1f2d65e809e2ff9bb38393738f26768fd6e02d7c3b4e670aedbb",
-          "remote_readback_at": "2027-01-01T08:38:57.535865+00:00"
+          "bundle": "kritika123-CP039.bundle",
+          "bundle_sha256": "39a4c9691c50a66402c68f2d3d7a1f72c139711c71792df2322528cedf882da3",
+          "remote_readback_at": "2027-01-01T08:55:27.438646+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP039\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP040\\recovery.json",
       "documented_recovery_gap": {
         "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
         "to_client_remote_readback": "2027-01-01T06:48:23.461771+00:00",
@@ -788,459 +332,291 @@
     }
   },
   "receipts": {
-    "checkpoints/CP038/pair-receipt.json": {
+    "checkpoints/CP039/pair-receipt.json": {
       "bytes": 1520,
-      "sha256": "9701be98480e7d05442a8b3d6fdd664e71cc366be81173afe4134a91251fbd7e"
+      "sha256": "5245f7f2d9b5017ae5df4329453a5c2095417d4194de120d3f281581930b859e"
     },
-    "checkpoints/CP038/recovery.json": {
-      "bytes": 25525,
-      "sha256": "8bbdb0d1eecf23555dda32f54fac2c4a6d03b6292648200fea6342179df7c614"
+    "checkpoints/CP039/recovery.json": {
+      "bytes": 20483,
+      "sha256": "f7a99c3883db48068636992f3d489864081989b88a9a8b1605975a255914242d"
     },
-    "cp038-fresh-raid/1-candidate-wire.bin": {
-      "bytes": 17,
-      "sha256": "15b414aef0427c1d7e647c9f8ae05754118ee243996401df3ca3556b4452abd5"
-    },
-    "cp038-fresh-raid/1-stock-wire.bin": {
-      "bytes": 17,
-      "sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
-    },
-    "cp038-fresh-raid/2-candidate-wire.bin": {
-      "bytes": 17,
-      "sha256": "15b414aef0427c1d7e647c9f8ae05754118ee243996401df3ca3556b4452abd5"
-    },
-    "cp038-fresh-raid/2-stock-wire.bin": {
-      "bytes": 17,
-      "sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
-    },
-    "cp038-fresh-raid/3-candidate-wire.bin": {
-      "bytes": 17,
-      "sha256": "15b414aef0427c1d7e647c9f8ae05754118ee243996401df3ca3556b4452abd5"
-    },
-    "cp038-fresh-raid/3-stock-wire.bin": {
-      "bytes": 17,
-      "sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a"
-    },
-    "cp038-fresh-raid/applied.json": {
-      "bytes": 467,
-      "sha256": "e6294c361e173ef3446fa0ba9280b8f3799ed9d87c3a8abde21b473141b336c7"
-    },
-    "cp038-fresh-raid/normal-full-release.log": {
-      "bytes": 127,
-      "sha256": "0b1ef1c1e4c69ea0556bd1d1af96401615d66cb4d818feef18acfddfd6dc0ad3"
-    },
-    "cp038-fresh-raid/plan.json": {
-      "bytes": 926,
-      "sha256": "59cee04c755da6c33e4098abcb0270654f067758b1346c94c3a189077b8c9364"
-    },
-    "cp038-fresh-raid/result.json": {
-      "bytes": 7151,
-      "sha256": "c7156154517a120ffecfc83e807ba18f05b5a033b30cc9a1d304cb8d743c1400"
-    },
-    "cp038-fresh-raid/verified-adoption-parent.json": {
-      "bytes": 495,
-      "sha256": "b39abd31cfb929a5cbaa6fc527524d6975eaecae4409efaf3c923d0aac905c51"
-    },
-    "cp039-edge-hud/0-candidate/browser.json": {
-      "bytes": 3307,
-      "sha256": "46b1d6c5f81e7d9de4ab16c4f166a3a8c243a38c749dcaaa58fdf7ecdd110c2d"
-    },
-    "cp039-edge-hud/0-candidate/operator-report.csv": {
-      "bytes": 125,
-      "sha256": "6a9e0dde4ee1e11fb1836da39261ecb786918caba2250b183cbaf384db5a9554"
-    },
-    "cp039-edge-hud/0-candidate/operator-report.json": {
-      "bytes": 2068,
-      "sha256": "048002f54e6dd96caf38d17ecbd2a4e4168e331c074a472e86505584042e2827"
-    },
-    "cp039-edge-hud/0-candidate/telemetry-hud.png": {
-      "bytes": 62544,
-      "sha256": "c03fb467699202d25f60cafcf8251ba4997eacefdcb178fda7deba3328dfbf5c"
-    },
-    "cp039-edge-hud/0-stock/browser.json": {
-      "bytes": 3347,
-      "sha256": "c778af4c2e18d82ab330beb790f798d128c03a2c841ebdf2a7253616f7a30f59"
-    },
-    "cp039-edge-hud/0-stock/operator-report.csv": {
+    "cp040-audio/1-new-callback.log": {
       "bytes": 124,
-      "sha256": "66a9729c2296ac381e40975e5e804a0f3fe591e67e899edff11996507bf592e8"
+      "sha256": "0f4981bfe778045980e5c72364c14644a468fee1b521f6e88fbd89037480c831"
     },
-    "cp039-edge-hud/0-stock/operator-report.json": {
-      "bytes": 2105,
-      "sha256": "e02b71ff5e2fdbca4f1f76d77088e6eeb68c55747e270d3886e78d07cb89a2ef"
+    "cp040-audio/1-new-decay.log": {
+      "bytes": 186,
+      "sha256": "35c6a972e9b3f1ddd836619c90fe48bcc95f4b14a8cfb487257ca63f3417914b"
     },
-    "cp039-edge-hud/0-stock/telemetry-hud.png": {
-      "bytes": 57684,
-      "sha256": "9c50660ae82921d649ba7e966354245f7c9d6536acbe06576aa68e1b7743c6c1"
+    "cp040-audio/1-positive-wrapped.log": {
+      "bytes": 121,
+      "sha256": "cad302fa7ac15d6d5e655f1ada27ded08ce9d5c2d204b90c70675cff211e0889"
     },
-    "cp039-edge-hud/1-candidate/browser.json": {
-      "bytes": 9802,
-      "sha256": "0eaed921824952f9a1b47ff40d12b3c0fcabd98d59bf8c5f770f3c2f5f0139fd"
+    "cp040-audio/1-stock-callback.log": {
+      "bytes": 97,
+      "sha256": "4a8ed633f6383158ac7dc2ffe65a6f2b87b09aa684dd90344397b7d23f72520a"
     },
-    "cp039-edge-hud/1-candidate/operator-report.csv": {
-      "bytes": 944,
-      "sha256": "af1286fc4284df6dc3a5574e3f1731299861d0d391eac9b3795e8c2d1277170c"
+    "cp040-audio/1-stock-decay.log": {
+      "bytes": 186,
+      "sha256": "d1ce7fcc04cd84bccc97457870ac577b022f7c20e05a4dd3b2fccd4971370e87"
     },
-    "cp039-edge-hud/1-candidate/operator-report.json": {
-      "bytes": 7887,
-      "sha256": "96d6c2ad6b0acefeeddb22984d97257e289ad98fba6d9639c10d522301e7e154"
+    "cp040-audio/2-new-callback.log": {
+      "bytes": 124,
+      "sha256": "412fc1caa2b06f24a730ee8d6d73c25053c2429800e513dfcc05daa2831137d9"
     },
-    "cp039-edge-hud/1-candidate/telemetry-hud.png": {
-      "bytes": 62190,
-      "sha256": "00969616350bc82c4d9f8a506d5a021cfafafd7ee7114525df85007356e10020"
+    "cp040-audio/2-new-decay.log": {
+      "bytes": 187,
+      "sha256": "19e1ee6752e138c0bcc8e51ba29516852abeeab358d599518f92d80d1b2c6b9c"
     },
-    "cp039-edge-hud/1-stock/browser.json": {
-      "bytes": 10168,
-      "sha256": "94c05a0e3fe7bc9c4129321bbcbd019af0529435d6e5fdcf2377d1d5530ae77c"
+    "cp040-audio/2-positive-wrapped.log": {
+      "bytes": 121,
+      "sha256": "5ecfef494d202198ad35f7b845d6c92c69c634ef915dabe6feb5f8d8529abd34"
     },
-    "cp039-edge-hud/1-stock/operator-report.csv": {
-      "bytes": 1099,
-      "sha256": "f4df2a3b411da9ab6c10c551253a56f7265214bdd429a480562cee5195270a32"
+    "cp040-audio/2-stock-callback.log": {
+      "bytes": 97,
+      "sha256": "1d2b43668d3739cbf7605f8aa39b487489f85eb365ddbb47017b18bbd1fc2793"
     },
-    "cp039-edge-hud/1-stock/operator-report.json": {
-      "bytes": 8226,
-      "sha256": "f1b83386e8a710dd20a52b5115f060f93a5869812cb3c9832488926e4d0796ac"
+    "cp040-audio/2-stock-decay.log": {
+      "bytes": 186,
+      "sha256": "ef0d95fb42a9c96a1eef63778dd42e291f0b669dad7b8501741f0d296351a965"
     },
-    "cp039-edge-hud/1-stock/telemetry-hud.png": {
-      "bytes": 62589,
-      "sha256": "1d036d8157ae3922d07ee43d7091a37413292a29cb4ec43594b354ddd2a32277"
+    "cp040-audio/3-new-callback.log": {
+      "bytes": 124,
+      "sha256": "8eb9202ce5b4ab1ed32336b0dd1f1894ea62d828c005071ba5f4018abe91ee6e"
     },
-    "cp039-edge-hud/2-candidate/browser.json": {
-      "bytes": 9873,
-      "sha256": "19de53ec8ff9ab45f9c10a60d1e6523a5c0e644c5dc435a96da3d17830cb6769"
+    "cp040-audio/3-new-decay.log": {
+      "bytes": 186,
+      "sha256": "35c6a972e9b3f1ddd836619c90fe48bcc95f4b14a8cfb487257ca63f3417914b"
     },
-    "cp039-edge-hud/2-candidate/operator-report.csv": {
-      "bytes": 992,
-      "sha256": "fefeb520148535c0b3496f6b07b851cd62e3299cc2a1a65688d44387e4450c57"
+    "cp040-audio/3-positive-wrapped.log": {
+      "bytes": 121,
+      "sha256": "9cd8994e4bfd2fd76c0e466271fbbaafcba9e2ce5c0af15890634e1010b8ea98"
     },
-    "cp039-edge-hud/2-candidate/operator-report.json": {
-      "bytes": 7955,
-      "sha256": "e0356d61e54d4076f9bb566a424305c3eefe43caa776891dff222fc1e76fa6c4"
+    "cp040-audio/3-stock-callback.log": {
+      "bytes": 97,
+      "sha256": "8917d56a345d171851b7b067a2ec7942b67f593afd0433b7d9b42f7fd4180d2e"
     },
-    "cp039-edge-hud/2-candidate/telemetry-hud.png": {
-      "bytes": 62533,
-      "sha256": "882e301ed550bc51c935ad9a24d1b0cef14f9c59833b6056cd8eb35c9f67a443"
+    "cp040-audio/3-stock-decay.log": {
+      "bytes": 186,
+      "sha256": "8f7d82eacd8c4ff5b6cf9c1e16ce422146dbbadb57c8cfedc08bc3e1272a12cf"
     },
-    "cp039-edge-hud/2-stock/browser.json": {
-      "bytes": 10005,
-      "sha256": "e1849e05ef2fdbf291ef44035963d5a995b8875bbcf4b8b6113d5e3a91dc6ff4"
+    "cp040-audio/applied.json": {
+      "bytes": 374,
+      "sha256": "388e264787a43d34186dcf823357a64935c2c4146fe4cae809c65ebb423c1b99"
     },
-    "cp039-edge-hud/2-stock/operator-report.csv": {
-      "bytes": 945,
-      "sha256": "59cfd6d8339eb2e2d5fbed58dd94bc815b162431e2add10349b56b2d0de33a12"
-    },
-    "cp039-edge-hud/2-stock/operator-report.json": {
-      "bytes": 8063,
-      "sha256": "947bfeeed8d7c3f94d051a158f0b18febfe4fcfcf4374bdcda75632d2f0bc26d"
-    },
-    "cp039-edge-hud/2-stock/telemetry-hud.png": {
-      "bytes": 57921,
-      "sha256": "b6d2257a323f44fbd3a75b89c9063b933d512d3efd87eae527b8a61ac80d0c04"
-    },
-    "cp039-edge-hud/3-candidate/browser.json": {
-      "bytes": 9823,
-      "sha256": "64286e3f0f1ccb80db248780d0b7d136a62f0754c3644c802ad69dcba462915a"
-    },
-    "cp039-edge-hud/3-candidate/operator-report.csv": {
-      "bytes": 958,
-      "sha256": "3b388497d0238f523c9b93502c20e45e48f292e380f5b26b3209bc8c4f48257c"
-    },
-    "cp039-edge-hud/3-candidate/operator-report.json": {
-      "bytes": 7905,
-      "sha256": "3e3a9460dc77270635c7b18bdf4299017f62f8d0b7c7d50e0e004f97f141e546"
-    },
-    "cp039-edge-hud/3-candidate/telemetry-hud.png": {
-      "bytes": 62431,
-      "sha256": "65ae1db5f6b4fda58ead0366673822acd817da97d7785be014e7cf6dbcd6206b"
-    },
-    "cp039-edge-hud/3-stock/browser.json": {
-      "bytes": 9999,
-      "sha256": "d7b0a6941bb42b159263009020ecfe09dcab37d516d72cb7630821dae1b944cb"
-    },
-    "cp039-edge-hud/3-stock/operator-report.csv": {
-      "bytes": 944,
-      "sha256": "f9cd1cf1dff0f9de5ba9164c0a31b443cfde53219c223ef953b6c1246798a9e7"
-    },
-    "cp039-edge-hud/3-stock/operator-report.json": {
-      "bytes": 8058,
-      "sha256": "e07a77580bf2f109d4a24a46e1a526b684b9a06c8c5c371ed3bf05f0a25137bc"
-    },
-    "cp039-edge-hud/3-stock/telemetry-hud.png": {
-      "bytes": 62477,
-      "sha256": "47fc2a85bd9f660779b513e8327af54cfab01ea2a027388857c9371a3128596f"
-    },
-    "cp039-edge-hud/display-equivalence.json": {
-      "bytes": 28600,
-      "sha256": "f5b13800d5792e0e1f084019b37d13462e42c84b888261945265f9ef44eb509e"
-    },
-    "cp039-edge-hud/inputs.json": {
-      "bytes": 746,
-      "sha256": "85e2da91ee0165db5b2659e106d5c7ade4eb63800e342446d80de78d7f0caa87"
-    },
-    "cp039-edge-hud/result.json": {
-      "bytes": 5581,
-      "sha256": "8c6292cba2870712fb7795e7fa9ecaaff0e4e3adec79265fcb35367af3d209bc"
-    },
-    "cp039-edge-hud/witness-javac.log": {
+    "cp040-audio/build-new-default.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp039-l160/1-actual-dual.log": {
-      "bytes": 736,
-      "sha256": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104"
-    },
-    "cp039-l160/1-make-run.log": {
-      "bytes": 1311,
-      "sha256": "85f6d0e5d3b3e301905fd063c7f8abf08cc918cd31169777ff7919465754a882"
-    },
-    "cp039-l160/1-new-default.log": {
-      "bytes": 95,
-      "sha256": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee"
-    },
-    "cp039-l160/1-new-numeric.log": {
-      "bytes": 425,
-      "sha256": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d"
-    },
-    "cp039-l160/1-old-default.log": {
-      "bytes": 95,
-      "sha256": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee"
-    },
-    "cp039-l160/1-old-numeric.log": {
-      "bytes": 425,
-      "sha256": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d"
-    },
-    "cp039-l160/1-ordinary-make.log": {
-      "bytes": 820,
-      "sha256": "5db674a1c9e25c58232fa66edb48d88f39897f898b92b6f3ce40628a8ccfd4f5"
-    },
-    "cp039-l160/2-actual-dual.log": {
-      "bytes": 736,
-      "sha256": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104"
-    },
-    "cp039-l160/2-make-run.log": {
-      "bytes": 1311,
-      "sha256": "7fdcf95a9781cb3cf37dd2d5d29673f01e2f9f0da5566d1cfd7768b30e2cf3b2"
-    },
-    "cp039-l160/2-new-default.log": {
-      "bytes": 95,
-      "sha256": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee"
-    },
-    "cp039-l160/2-new-numeric.log": {
-      "bytes": 425,
-      "sha256": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d"
-    },
-    "cp039-l160/2-old-default.log": {
-      "bytes": 95,
-      "sha256": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee"
-    },
-    "cp039-l160/2-old-numeric.log": {
-      "bytes": 425,
-      "sha256": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d"
-    },
-    "cp039-l160/3-actual-dual.log": {
-      "bytes": 736,
-      "sha256": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104"
-    },
-    "cp039-l160/3-make-run.log": {
-      "bytes": 1311,
-      "sha256": "60631e1fe63bfd59ff11a1c8f1b6f9e198200e09a1a1f3d46aed1dd8806c7583"
-    },
-    "cp039-l160/3-new-default.log": {
-      "bytes": 95,
-      "sha256": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee"
-    },
-    "cp039-l160/3-new-numeric.log": {
-      "bytes": 425,
-      "sha256": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d"
-    },
-    "cp039-l160/3-old-default.log": {
-      "bytes": 95,
-      "sha256": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee"
-    },
-    "cp039-l160/3-old-numeric.log": {
-      "bytes": 425,
-      "sha256": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d"
-    },
-    "cp039-l160/4-actual-dual.log": {
-      "bytes": 736,
-      "sha256": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104"
-    },
-    "cp039-l160/4-make-run.log": {
-      "bytes": 1317,
-      "sha256": "09020f324bc7c56e12b72016b4b6ae1c0cce346f254dd2432b88e59ab03c09be"
-    },
-    "cp039-l160/4-new-default.log": {
-      "bytes": 95,
-      "sha256": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee"
-    },
-    "cp039-l160/4-new-numeric.log": {
-      "bytes": 425,
-      "sha256": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d"
-    },
-    "cp039-l160/4-old-default.log": {
-      "bytes": 95,
-      "sha256": "e1bdccf03e0343aaeb92152c5e9edc202e913c6613e3ed5bb5919056cb0572ee"
-    },
-    "cp039-l160/4-old-numeric.log": {
-      "bytes": 425,
-      "sha256": "8760650ce386d8ec6bd45db8abb5b25462131da02acfbf61867b7b79a254821d"
-    },
-    "cp039-l160/applied.json": {
-      "bytes": 645,
-      "sha256": "8703d99327cdf62320006678a6e44c5672c99f5723f2c5c805beadba24a29b6b"
-    },
-    "cp039-l160/build-avx2.log": {
-      "bytes": 713,
-      "sha256": "4dd947ebc70d143a1109526686f8868574e2f3587c08f7cac4185e52422d9b86"
-    },
-    "cp039-l160/build-scalar.log": {
-      "bytes": 732,
-      "sha256": "65c5d356d2cb8ab8ef51f4f19fbcf2a9acdf6de99f1960008f8d4f6728efc2f5"
-    },
-    "cp039-l160/first-make-diagnostic.json": {
-      "bytes": 545,
-      "sha256": "bd08352734323374a6d3825d9ea396d4c52560c9d14869c60f979eeeaf151db5"
-    },
-    "cp039-l160/libs.json": {
-      "bytes": 1153,
-      "sha256": "137c34b20b6a67e9c820d0060574795bccadba728805258e5407886d123a3719"
-    },
-    "cp039-l160/old-windows-original-compile.log": {
-      "bytes": 218,
-      "sha256": "7b920ae244b6288f74bee3d73895d472088fb10d1e8dbedad0ea2c34a2c16b82"
-    },
-    "cp039-l160/plan.json": {
-      "bytes": 1873,
-      "sha256": "22250dfb8a36835eeb1dc296598a802442233e5cd724d3a04056e532f585e30c"
-    },
-    "cp039-l160/result.json": {
-      "bytes": 3832,
-      "sha256": "34771a67e13da041266eef23e776aa49d4218b671e39fd7f7beef4ecb01a8fe9"
-    },
-    "cp039-l160/same-module-not-a-pair.log": {
-      "bytes": 471,
-      "sha256": "6e9311c5629d9d0364b8f3dee4e6e91b93800637d2e1a4a78176f355e696830f"
-    },
-    "cp039-l160/shipping-working-result.json": {
-      "bytes": 321,
-      "sha256": "8c2a74317069c4751404d8333230c97726db97009b7ca0716e30d7b84e09a0f8"
-    },
-    "cp039-l160/shipping-worktree.log": {
-      "bytes": 1307,
-      "sha256": "f6b8badba2c4fbdb4fc4249b7536d1de3f83dc50a4a92e18f30c29dd5ae1715c"
-    },
-    "cp039-l160/wide-same-name-two-physical-dlls.log": {
-      "bytes": 736,
-      "sha256": "1bc9e50dacd93f6a992863045c1a845662cbe1023bf8fc7d64ffe45b4a034104"
-    },
-    "cp039-owned-sloc/counter.log": {
+    "cp040-audio/build-new-wrapped.log": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp039-owned-sloc/current.json": {
+    "cp040-audio/build-old-decay.log": {
+      "bytes": 514,
+      "sha256": "98365d7c9dcf023be8902cd34ae7cf64d9e92a33304c0fb888f60925c24130f5"
+    },
+    "cp040-audio/build-old-default.log": {
+      "bytes": 496,
+      "sha256": "a9541da3951a61ee640e5f6a0ec505dd2e3cd7d028b55d0614b88a3a4d785778"
+    },
+    "cp040-audio/build-stock-decay.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp040-audio/build-stock-default.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp040-audio/gxx-compiler.log": {
+      "bytes": 281,
+      "sha256": "0e12276f5990fd9c371a9b08fa2cef94706fdb8078f4f41a6a864c70485390f7"
+    },
+    "cp040-audio/old-coordinator.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp040-audio/old-win64-wrapped-with-real-symbols.log": {
+      "bytes": 1421,
+      "sha256": "0e581729d5e9a087e984949a0157759dc2b84e3ca420e6edd040fcc3ee9a6df5"
+    },
+    "cp040-audio/old.json": {
+      "bytes": 136,
+      "sha256": "b916806ca92edcc72f22fe3a77ce72c7edfcd3886425c871352d9639f0787032"
+    },
+    "cp040-audio/old.py": {
+      "bytes": 1111,
+      "sha256": "8c35c3d10fc1b3cac65888bfb248066a0c7c192a3e49edbeab3cbe8270d20b7e"
+    },
+    "cp040-audio/plan.json": {
+      "bytes": 845,
+      "sha256": "127ac048a8f20d88c67e17fa56505b0615c3199c062cb2099fb6e62f9048e15d"
+    },
+    "cp040-audio/prepare.py": {
+      "bytes": 6818,
+      "sha256": "8635b0340fb7f59a5540591fb0f4e101679f4069df7a0aeda6fcdda7dd417e61"
+    },
+    "cp040-audio/shipping-build.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp040-audio/shipping-coordinator.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp040-audio/shipping-decay.log": {
+      "bytes": 187,
+      "sha256": "0b41d12fb30c39c631344af9df55ac9069731dc5c5a3af9db626730d9ed692ed"
+    },
+    "cp040-audio/shipping-ordinary.log": {
+      "bytes": 121,
+      "sha256": "ba95972a737bf893b9448eec4cee62e4eaaa793d49d0e5765d704a9c6dfe30ae"
+    },
+    "cp040-audio/shipping.json": {
+      "bytes": 606,
+      "sha256": "4a5060edabc39234ff1b4bda219e03b1692599448bafe76626f319465b38cde9"
+    },
+    "cp040-audio/shipping.py": {
+      "bytes": 1183,
+      "sha256": "eea990a7e673d6bc511ab50616f2c39faffc2b349f0806f0ca11d97dec3dd703"
+    },
+    "cp040-audio/size-symbols.log": {
+      "bytes": 52,
+      "sha256": "46959331dc5db82a390fe25cbdec25623e4fd59b704704cba7ac466d5f90047e"
+    },
+    "cp040-audio/stock-new-symbols-build.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp040-audio/stock-new-symbols.log": {
+      "bytes": 52,
+      "sha256": "46959331dc5db82a390fe25cbdec25623e4fd59b704704cba7ac466d5f90047e"
+    },
+    "cp040-audio/unknown-mode.log": {
+      "bytes": 38,
+      "sha256": "d885edd50e9b408839495078c654e66cac1334aeb0518ba0fb46de06d5a873d5"
+    },
+    "cp040-audio/verify-coordinator.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp040-audio/verify.json": {
+      "bytes": 8827,
+      "sha256": "0f0608dabf12b337cf9f71dfb8730e585ab3d81c4ff3394482bcf418217307f0"
+    },
+    "cp040-audio/verify.py": {
+      "bytes": 3704,
+      "sha256": "727ab24d4b746ab3d2b2df2e2e6ec39510a74497950929a9669173479b98299b"
+    },
+    "cp040-owned-sloc/counter.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp040-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "0fcf64ddb6476bd5cefe58e09415c46796c4b7c2c10f04fe9c6349a6b8cd1a09"
+      "sha256": "95f0e717b2833b6bb4bc2e2e96a72da556d05480c396661dd53af93d30b2f7ba"
     },
-    "cp039-pet-views/1-candidate-adopt.log": {
-      "bytes": 1944,
-      "sha256": "b7d631d51239f9d37267cfa0256e8af4fa0999c89b55c99e7c1055ab71c8caad"
+    "cp040-pet-inventory/RosterProfile.java": {
+      "bytes": 5986,
+      "sha256": "ebd5ddc7386d48b4400705bd7efa114d71d0192db0459f8f23f08569052557f4"
     },
-    "cp039-pet-views/1-candidate-views.log": {
-      "bytes": 1111,
-      "sha256": "09e897f442a696b70f0d5a228b78396ac982af1ae952261c171bf2dad53c05b2"
+    "cp040-pet-inventory/applied.json": {
+      "bytes": 718,
+      "sha256": "34b2b505cbb640470d3ac8259c186028d2fc33ecf5c4c4db1a181a8c80944d65"
     },
-    "cp039-pet-views/1-stock-adopt.log": {
-      "bytes": 1333,
-      "sha256": "d5f19e8f4a19505fee6d72b3e83498f61dd35981c5b1fde4d0a3122c46408c84"
+    "cp040-pet-inventory/compile-profile.log": {
+      "bytes": 1,
+      "sha256": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"
     },
-    "cp039-pet-views/1-stock-views.log": {
-      "bytes": 1095,
-      "sha256": "1ff0e3761ca68456849dba6c5b71a53629e790a70545d7ff2b35f4c12b198f04"
+    "cp040-pet-inventory/measure.json": {
+      "bytes": 12495,
+      "sha256": "373ecf53103a3b693b6652cff392860b7ea665a76ec68e417485880a7274109b"
     },
-    "cp039-pet-views/1039-candidate-start.log": {
-      "bytes": 46,
-      "sha256": "bbdc4f487024c1f3016ef75fe61af65ecb52d4448aec5d9425b1d5062d518269"
+    "cp040-pet-inventory/measure.py": {
+      "bytes": 4374,
+      "sha256": "316060ae994fd9f70d4d7e6508dfbf08f4bdfa0d93b85ff27a8524399596b5f8"
     },
-    "cp039-pet-views/1039-candidate-stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp039-pet-views/2-candidate-adopt.log": {
-      "bytes": 1944,
-      "sha256": "f34b670e7b21e8b383b8903f9e2d8b3c19eabe06864e0c394c5b2888df2e7b54"
-    },
-    "cp039-pet-views/2-candidate-views.log": {
-      "bytes": 1111,
-      "sha256": "6c6ba754c6fae546058067b455466a0ae28a32b62c83e98075c2ae6a22415084"
-    },
-    "cp039-pet-views/2-stock-adopt.log": {
-      "bytes": 1330,
-      "sha256": "b1bd9f6c292e1edee056f94841c0c7dd445156f4c4af8788d7609dc90c25149e"
-    },
-    "cp039-pet-views/2-stock-views.log": {
-      "bytes": 1095,
-      "sha256": "98c2599868f5e7775fcee4ea35e7cead3f8270f378c14e33aecadd893ba099f7"
-    },
-    "cp039-pet-views/2039-candidate-start.log": {
-      "bytes": 46,
-      "sha256": "2c62fbfbaea0f7097c3826727d8f49794eb744924a8f2f57f81511bf308d82ae"
-    },
-    "cp039-pet-views/2039-candidate-stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp039-pet-views/3-candidate-adopt.log": {
-      "bytes": 1940,
-      "sha256": "0906dc0911220bad580e0ddfcdcee50280e3ee5fc75e43d4b85489af88bc0a9c"
-    },
-    "cp039-pet-views/3-candidate-views.log": {
-      "bytes": 1111,
-      "sha256": "ad96147655fe7f51140ab30a5536b5b299abed1dce871c86e6ba5876be881d24"
-    },
-    "cp039-pet-views/3-stock-adopt.log": {
-      "bytes": 1330,
-      "sha256": "964dfeab2230fe4aedad66e2ecb3e0b936dcbaf8b3e13c6cb40635a540fc2923"
-    },
-    "cp039-pet-views/3-stock-views.log": {
-      "bytes": 1095,
-      "sha256": "da88ecd58346bfd3264f42eeefd7bdd7612d414c12ea54dd6a14a5b331110613"
-    },
-    "cp039-pet-views/applied.json": {
-      "bytes": 872,
-      "sha256": "44f8413103e7d9a41a9fd4943c4b17e825e2c524ef1e78bd07ea82216ddfea6c"
-    },
-    "cp039-pet-views/compile-ordinary.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp039-pet-views/new-public.log": {
+    "cp040-pet-inventory/new-public.log": {
       "bytes": 44525,
       "sha256": "7b232cc3b77a5504e2c4fae1a755f79b47de7917e3a787203e3ba6f688669906"
     },
-    "cp039-pet-views/normal-full-build.log": {
-      "bytes": 126,
-      "sha256": "d02753b5e695026829f921bbf2dac450de0503b75ab3a313380317caa2cf066d"
+    "cp040-pet-inventory/normal-full-build.log": {
+      "bytes": 130,
+      "sha256": "6f0bee7a57c295c0d511a6f6cd8956633ef364e8e0f9c48d53f85c51d72c694a"
     },
-    "cp039-pet-views/original-check-diagnostic.json": {
-      "bytes": 727,
-      "sha256": "77732afb460277158800fe6f6aebab2679c7a20fa7c5becd492dec95993f3130"
+    "cp040-pet-inventory/pair-1-new-profile.log": {
+      "bytes": 1361,
+      "sha256": "2f9a9c984e0aa9e5abbf1ff84073f9f7b807ab23906261290ee916357b721552"
     },
-    "cp039-pet-views/plan.json": {
-      "bytes": 1413,
-      "sha256": "66ad0335d66f87d275d24a0de3fac341d27e1d5ecd8a9f321ee98a21b1c1eecb"
+    "cp040-pet-inventory/pair-1-new-real-shop.log": {
+      "bytes": 1963,
+      "sha256": "84d3ef035428ae6a355de7a9748c7c98153ee721e299f7bec03cd5ce5672ed2b"
     },
-    "cp039-pet-views/release.json": {
-      "bytes": 984,
-      "sha256": "6f7ae24964072cf47f567190add4bdc386e73edf988d97ec7a5d46876a62c316"
+    "cp040-pet-inventory/pair-1-stock-profile.log": {
+      "bytes": 1397,
+      "sha256": "e3924f8bd7c1b8cecb114c3b8082f1d38791de4a4722f6baee8291fdbc5b60c3"
     },
-    "cp039-pet-views/result.json": {
-      "bytes": 21901,
-      "sha256": "059391259ecc939dff917d7734c80dc43eee4e7dd0b591d2ba23af4b4d6ae07a"
+    "cp040-pet-inventory/pair-1-stock-real-shop.log": {
+      "bytes": 1973,
+      "sha256": "90e4097d2f9fcc45bc22700577e82e836c47e88b7f6475090c335e6cbde3f159"
     },
-    "cp039-pet-views/shipping.json": {
-      "bytes": 5540,
-      "sha256": "1cc5d75f8cfdc2fc31c7aa5cf934e0e3365cf29a876b302b20ea77056a899885"
+    "cp040-pet-inventory/pair-2-new-profile.log": {
+      "bytes": 1361,
+      "sha256": "51b38e1a2e049e2b2fcaaa78e525e4c6f1e002839c635e9cc9af00c4463e751c"
     },
-    "cp039-pet-views/stock-public.log": {
+    "cp040-pet-inventory/pair-2-new-real-shop.log": {
+      "bytes": 1967,
+      "sha256": "6abc12a49b9b7ab6c8219ff20db1f42f76b9294cd3ad9b733dae272a1e640cc8"
+    },
+    "cp040-pet-inventory/pair-2-stock-profile.log": {
+      "bytes": 1397,
+      "sha256": "691b23fe988af996a98fa099bff4d150bbd8ff6e6bc9bd363edda3f2df94a056"
+    },
+    "cp040-pet-inventory/pair-2-stock-real-shop.log": {
+      "bytes": 1979,
+      "sha256": "55b4a05c55a8f2a546a74fc5467ac2960321a4e58b3dc8e86a7a993f727476d3"
+    },
+    "cp040-pet-inventory/pair-3-new-profile.log": {
+      "bytes": 1361,
+      "sha256": "c82020112d673127d03f3fe73578dd22a7f331d013e7b0d89ed2f80c4ffaf3db"
+    },
+    "cp040-pet-inventory/pair-3-new-real-shop.log": {
+      "bytes": 1965,
+      "sha256": "74cd092d0785123e416dbe9bcfade7e5677c16e464d8cdbd445ecc233c66b17c"
+    },
+    "cp040-pet-inventory/pair-3-stock-profile.log": {
+      "bytes": 1397,
+      "sha256": "004263c4ef4d4079c472f85e3563a988c68a884c96568f485a1b5b42afb1fdbc"
+    },
+    "cp040-pet-inventory/pair-3-stock-real-shop.log": {
+      "bytes": 1975,
+      "sha256": "e6cb171f9114d7206e3c554b859b3d2b0d72318ec440f2b6695c812ff33f78b4"
+    },
+    "cp040-pet-inventory/plan.json": {
+      "bytes": 1289,
+      "sha256": "7c219bf8087793208c4d4d45a3856dc27cb8c86b9884c8019431b4505c6a83a7"
+    },
+    "cp040-pet-inventory/prepare.py": {
+      "bytes": 5213,
+      "sha256": "4f0d0f8bb860b04fbe36be57cf7d71f6f2d37758432133f5644ea7ab8b6ce664"
+    },
+    "cp040-pet-inventory/release.json": {
+      "bytes": 933,
+      "sha256": "24f70e4ae2ab7a35cae2bccf76d7f7d097b5e4a6ce1bc366d21a4471f025ec2f"
+    },
+    "cp040-pet-inventory/release.py": {
+      "bytes": 2782,
+      "sha256": "2ea00d1a5443aca140238890805b960045d8a85813f3b0a71d26c908c15c6427"
+    },
+    "cp040-pet-inventory/shipping.json": {
+      "bytes": 3835,
+      "sha256": "17265b96cc7079ece1cd4f872e431356ac9ff7b6a19a97412d6b3a1c47d0f31e"
+    },
+    "cp040-pet-inventory/shipping.py": {
+      "bytes": 3187,
+      "sha256": "6961a82fe2dcf2d39e5402d13c0a1aa57869326809967b6e4d5237aeb09dd6e8"
+    },
+    "cp040-pet-inventory/stock-public.log": {
       "bytes": 44525,
       "sha256": "7b232cc3b77a5504e2c4fae1a755f79b47de7917e3a787203e3ba6f688669906"
     }

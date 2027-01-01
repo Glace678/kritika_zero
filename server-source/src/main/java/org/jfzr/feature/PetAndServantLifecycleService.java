@@ -2211,22 +2211,20 @@ public final class PetAndServantLifecycleService {
       return List.of();
     }
     boolean hasTransform = tableExists(connection, TABLE_PET_TRANSFORM_STATE);
+    var stock = PetRosterInventory.read(connection);
     String sql = PetInstanceRows.select(hasTransform)
-        + " WHERE p.character_id = ? ORDER BY p.pet_serial ASC";
-    List<PetInstance> candidates = new ArrayList<>();
+        + " WHERE p.character_id = ?" + stock.where() + " ORDER BY p.pet_serial ASC";
+    List<PetInstance> result = new ArrayList<>();
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, rules.transformRules().defaultStatusPercentage());
       ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          candidates.add(PetInstanceRows.read(rs));
+          PetInstance pet = PetInstanceRows.read(rs);
+          if (stock.visible(connection, characterId, pet.petSerial())) {
+            result.add(pet);
+          }
         }
-      }
-    }
-    List<PetInstance> result = new ArrayList<>(candidates.size());
-    for (PetInstance pet : candidates) {
-      if (isPetInventoryAliveInTx(connection, characterId, pet.petSerial())) {
-        result.add(pet);
       }
     }
     return List.copyOf(result);
@@ -2348,9 +2346,10 @@ public final class PetAndServantLifecycleService {
     }
     boolean hasTransform = tableExists(connection, TABLE_PET_TRANSFORM_STATE);
     var bindings = PetExpeditionBindings.read(connection);
+    var stock = PetRosterInventory.read(connection);
     String sql = PetInstanceRows.withExpedition(hasTransform, bindings)
-        + " WHERE p.character_id = ? ORDER BY p.pet_serial ASC";
-    List<PetProjection> candidates = new ArrayList<>();
+        + " WHERE p.character_id = ?" + stock.where() + " ORDER BY p.pet_serial ASC";
+    List<PetProjection> result = new ArrayList<>();
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, rules.transformRules().defaultStatusPercentage());
       ps.setLong(2, characterId);
@@ -2358,14 +2357,10 @@ public final class PetAndServantLifecycleService {
         while (rs.next()) {
           PetInstance pet = PetInstanceRows.read(rs);
           boolean onExpedition = PetExpeditionBindings.rosterMatch(rs.getInt(15), pet.petId());
-          candidates.add(PetProjection.from(pet, onExpedition));
+          if (stock.visible(connection, characterId, pet.petSerial())) {
+            result.add(PetProjection.from(pet, onExpedition));
+          }
         }
-      }
-    }
-    List<PetProjection> result = new ArrayList<>(candidates.size());
-    for (PetProjection projection : candidates) {
-      if (isPetInventoryAliveInTx(connection, characterId, projection.petSerial())) {
-        result.add(projection);
       }
     }
     return List.copyOf(result);
@@ -3165,21 +3160,7 @@ public final class PetAndServantLifecycleService {
   }
 
   private static String inventoryExpireClause(Connection connection) throws SQLException {
-    return TradeModels.columnExists(connection, "character_inventory", "expire_time")
-        ? " AND (COALESCE(expire_time, '') = '' OR julianday(expire_time) > julianday('now'))"
-        : "";
-  }
-
-  private static String buildPetSerialMatchClause(boolean hasSerial, boolean hasSerialHi) {
-    if (!hasSerial) {
-      return "id = ?";
-    }
-    if (hasSerialHi) {
-      return "((COALESCE(item_serial_hi, 0) = 0 AND COALESCE(item_serial, 0) = 0 AND id = ?)"
-          + " OR (COALESCE(item_serial_hi, 0) = 0 AND item_serial = ?)"
-          + " OR ((COALESCE(item_serial_hi, 0) << 32) | (item_serial & 4294967295)) = ?)";
-    }
-    return "((COALESCE(item_serial, 0) = 0 AND id = ?) OR item_serial = ?)";
+    return PetRosterInventory.expiry(TradeModels.columnExists(connection, "character_inventory", "expire_time"));
   }
 
   private static void bindPetSerialParams(
@@ -3214,8 +3195,8 @@ public final class PetAndServantLifecycleService {
     boolean hasSerialHi =
         hasSerial && TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
     String sql =
-        "SELECT 1 FROM character_inventory WHERE "
-            + buildPetSerialMatchClause(hasSerial, hasSerialHi)
+        "SELECT 1 FROM character_inventory i WHERE "
+            + PetRosterInventory.parameterMatch(hasSerial, hasSerialHi)
             + " LIMIT 1";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       bindPetSerialParams(ps, 1, petSerial, hasSerial, hasSerialHi);
@@ -3234,8 +3215,8 @@ public final class PetAndServantLifecycleService {
     boolean hasSerialHi =
         hasSerial && TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
     String sql =
-        "SELECT 1 FROM character_inventory WHERE character_id = ? AND "
-            + buildPetSerialMatchClause(hasSerial, hasSerialHi)
+        "SELECT 1 FROM character_inventory i WHERE character_id = ? AND "
+            + PetRosterInventory.parameterMatch(hasSerial, hasSerialHi)
             + " AND slot_index >= 0 AND stack_count > 0"
             + inventoryExpireClause(connection)
             + " LIMIT 1";
