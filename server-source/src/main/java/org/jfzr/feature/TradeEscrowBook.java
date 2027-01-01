@@ -21,18 +21,14 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
-import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
-import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeTransactionService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12SocialService.TradeEscrowState;
@@ -69,7 +65,9 @@ public final class TradeEscrowBook {
   static final ConcurrentHashMap<String, ConcurrentHashMap<Long, Integer>> QUANTITIES =
       new ConcurrentHashMap<>();
   static final ConcurrentHashMap<String, P12WaveStateDao> TRADE_DAOS = new ConcurrentHashMap<>();
-  private static final ThreadLocal<ResolvedSessionActor> RESOLVED_ACTOR = new ThreadLocal<>();
+  static final Set<String> IN_FLIGHT_COMMITS = ConcurrentHashMap.newKeySet();
+  static final long LAZY_EXPIRE_INTERVAL_MS = 30_000L;
+  static final AtomicLong LAST_LAZY_EXPIRE_MS = new AtomicLong(0L);
 
   private static final String[][] EXT_META_QUERIES = {
       {"character_item_enchants",
@@ -87,8 +85,6 @@ public final class TradeEscrowBook {
       {"solo_enhance_blessing",
           "SELECT misses FROM solo_enhance_blessing WHERE instance_id=? AND character_id=?"},
   };
-
-  private record ResolvedSessionActor(String tradeId, int partyId) {}
 
   private record ItemDigestRow(
       long rowId, long canonicalUid, String itemId, long itemRowId, String grade, int stackCount,
@@ -114,7 +110,8 @@ public final class TradeEscrowBook {
     Set<Long> copyB = Set.copyOf(partnerItems);
     TradeEscrowState[] accepted = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-      if ("LOCKED".equals(existing.status()) || "COMMITTED".equals(existing.status())) {
+      if ("LOCKED".equals(existing.status()) || "COMMITTED".equals(existing.status())
+          || "COMMITTING".equals(existing.status())) {
         return existing;
       }
       for (Long uid : copyB) {
@@ -122,9 +119,6 @@ public final class TradeEscrowBook {
           return existing;
         }
       }
-      FIRST_APPROVER.remove(id);
-      OFFER_UPDATED_MS.put(id, System.currentTimeMillis());
-      bumpVersion(id);
       invalidateOfferLock(id);
       TradeEscrowState updated = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
           partnerId, existing.targetName(), existing.gold(), existing.dia(), partnerGold,
@@ -162,10 +156,37 @@ public final class TradeEscrowBook {
     }
   }
 
+  static boolean tryRegisterNewTrade(TradeEscrowState escrow) {
+    if (escrow == null) {
+      return false;
+    }
+    String tradeId = escrow.tradeId();
+    TRADES_BY_ID.put(tradeId, escrow);
+    if (escrow.initiatorId() > 0 && CHAR_TO_TRADE.putIfAbsent(escrow.initiatorId(), tradeId) != null) {
+      TRADES_BY_ID.remove(tradeId, escrow);
+      return false;
+    }
+    if (escrow.targetName() != null && !escrow.targetName().isEmpty()
+        && PENDING_BY_TARGET.putIfAbsent(escrow.targetName(), tradeId) != null) {
+      if (escrow.initiatorId() > 0) {
+        CHAR_TO_TRADE.remove(escrow.initiatorId(), tradeId);
+      }
+      TRADES_BY_ID.remove(tradeId, escrow);
+      return false;
+    }
+    OFFER_VERSION.put(tradeId, 0);
+    TRADE_TOUCHED_MS.put(tradeId, System.currentTimeMillis());
+    if (escrow.partnerId() > 0) {
+      CHAR_TO_TRADE.put(escrow.partnerId(), tradeId);
+    }
+    return true;
+  }
+
   static void invalidateOfferLock(String tradeId) {
     if (tradeId == null || tradeId.isEmpty()) {
       return;
     }
+    bumpVersion(tradeId);
     FIRST_APPROVER.remove(tradeId);
     LOCKED_SNAPSHOT_HASH.remove(tradeId);
     OFFER_UPDATED_MS.put(tradeId, System.currentTimeMillis());
@@ -190,9 +211,56 @@ public final class TradeEscrowBook {
     }
   }
 
-  static void removeTrade(TradeEscrowState escrow) {
-    TRADES_BY_ID.remove(escrow.tradeId(), escrow);
+  static boolean removeTrade(TradeEscrowState escrow) {
+    if (escrow == null || !TRADES_BY_ID.remove(escrow.tradeId(), escrow)) {
+      return false;
+    }
     removeTradeIndex(escrow);
+    return true;
+  }
+
+  static boolean removeTrade(P12WaveStateDao stateDao, TradeEscrowState escrow) {
+    if (!removeTrade(escrow)) {
+      return false;
+    }
+    if (stateDao != null) {
+      long nowMs = System.currentTimeMillis();
+      stateDao.runAtomic(true, connection -> rollbackIdsInTx(
+          connection, ROLLBACK_BY_ID_SQL, List.of(escrow.tradeId()), nowMs, false, 0L));
+    }
+    return true;
+  }
+
+  static void finishInFlightCommit(TradeEscrowState escrow) {
+    if (escrow == null) {
+      return;
+    }
+    try {
+      TRADES_BY_ID.remove(escrow.tradeId());
+      removeTradeIndex(escrow);
+    } finally {
+      IN_FLIGHT_COMMITS.remove(escrow.tradeId());
+    }
+  }
+
+  static int expireStaleTradesIfDue(P12WaveStateDao stateDao, long nowMs) {
+    if (stateDao == null) {
+      return 0;
+    }
+    long last = LAST_LAZY_EXPIRE_MS.get();
+    if (last > 0L && nowMs - last < LAZY_EXPIRE_INTERVAL_MS) {
+      return 0;
+    }
+    if (!LAST_LAZY_EXPIRE_MS.compareAndSet(last, nowMs)) {
+      return 0;
+    }
+    try {
+      long ttlMs = Math.max(1_000L, TradeTransactionService.openTtlSec() * 1000L);
+      return expireStaleTrades(stateDao, nowMs, ttlMs);
+    } catch (RuntimeException failure) {
+      log.warn("[trade] lazy stale trade expiry failed: {}", failure.getMessage());
+      return 0;
+    }
   }
 
   /**
@@ -315,7 +383,10 @@ public final class TradeEscrowBook {
       throws SQLException {
     while (rows.next()) {
       String tradeId = rows.getString(1);
-      if (tradeId != null && (!skipActive || !TRADES_BY_ID.containsKey(tradeId))) {
+      if (tradeId == null || IN_FLIGHT_COMMITS.contains(tradeId)) {
+        continue;
+      }
+      if (!skipActive || !TRADES_BY_ID.containsKey(tradeId)) {
         ids.add(tradeId);
       }
     }
@@ -340,11 +411,13 @@ public final class TradeEscrowBook {
 
   private static void purgeExpiredTradesFromMemory(List<String> expiredIds, long cutoffMs) {
     for (String tradeId : expiredIds) {
-      removeTradeById(tradeId);
+      if (!IN_FLIGHT_COMMITS.contains(tradeId)) {
+        removeTradeById(tradeId);
+      }
     }
     cleanupMemoryIndices(expiredIds);
     for (String tradeId : List.copyOf(TRADES_BY_ID.keySet())) {
-      if (TRADE_DAOS.containsKey(tradeId)) {
+      if (TRADE_DAOS.containsKey(tradeId) || IN_FLIGHT_COMMITS.contains(tradeId)) {
         continue;
       }
       if (isMemoryTradeStale(tradeId, cutoffMs)) {
@@ -374,9 +447,15 @@ public final class TradeEscrowBook {
       return;
     }
     Set<String> idSet = new HashSet<>(tradeIds);
+    idSet.removeAll(IN_FLIGHT_COMMITS);
+    if (idSet.isEmpty()) {
+      return;
+    }
     for (String tradeId : idSet) {
       FIRST_APPROVER.remove(tradeId);
       OFFER_UPDATED_MS.remove(tradeId);
+      OFFER_VERSION.remove(tradeId);
+      LOCKED_SNAPSHOT_HASH.remove(tradeId);
       QUANTITIES.remove(tradeId);
       TRADE_DAOS.remove(tradeId);
       TRADE_TOUCHED_MS.remove(tradeId);
@@ -409,7 +488,8 @@ public final class TradeEscrowBook {
       if (existing.initiatorId() != charId && existing.partnerId() != charId) {
         return existing;
       }
-      if ("COMMITTED".equals(existing.status()) || "ROLLED_BACK".equals(existing.status())) {
+      if ("COMMITTED".equals(existing.status()) || "ROLLED_BACK".equals(existing.status())
+          || "COMMITTING".equals(existing.status()) || IN_FLIGHT_COMMITS.contains(id)) {
         return existing;
       }
       daoHolder[0] = TRADE_DAOS.get(id);
@@ -435,7 +515,6 @@ public final class TradeEscrowBook {
     ensureRecoveredOnce(stateDao);
     String directId = CHAR_TO_TRADE.get(partyId);
     if (directId != null && TRADES_BY_ID.containsKey(directId)) {
-      RESOLVED_ACTOR.set(new ResolvedSessionActor(directId, partyId));
       return directId;
     }
     String matchedKey = findPendingTargetKey(stateDao, partyId, actorName);
@@ -456,25 +535,10 @@ public final class TradeEscrowBook {
       if (joinedHolder[0] != null) {
         PENDING_BY_TARGET.remove(matchedKey, pendingId);
         CHAR_TO_TRADE.put(partyId, pendingId);
-        RESOLVED_ACTOR.set(new ResolvedSessionActor(pendingId, partyId));
         return pendingId;
       }
     }
-    RESOLVED_ACTOR.remove();
     return "";
-  }
-
-  static int consumeResolvedPartyId(String tradeId) {
-    ResolvedSessionActor actor = RESOLVED_ACTOR.get();
-    RESOLVED_ACTOR.remove();
-    if (actor == null || tradeId == null || !tradeId.equals(actor.tradeId())) {
-      return 0;
-    }
-    return actor.partyId();
-  }
-
-  static void clearResolvedActor() {
-    RESOLVED_ACTOR.remove();
   }
 
   private static String findPendingTargetKey(
