@@ -23,9 +23,9 @@ import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.PvpMatchService;
-import org.jfzr.pvp.RankingPersistenceService;
 import org.jfzr.pvp.RankingPersistenceService.GuildBossMemberEntry;
 import org.jfzr.pvp.RankingPersistenceService.GuildRankEntry;
+import org.jfzr.pvp.RankingPersistenceService;
 
 public final class L004GuildRankQuery {
   private static final int MAX_WAR_POINT_BATCH = L004PageGuard.MAX_PAGE_SIZE + 1;
@@ -381,7 +381,7 @@ public final class L004GuildRankQuery {
     return List.copyOf(out);
   }
 
-  private static String buildGuildRankBaseSql(
+  public static String buildGuildRankBaseSql(
       boolean hasComp, boolean hasMembers, boolean hasSeason) {
     String scoreJoin = "";
     String scoreCol = "0";

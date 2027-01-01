@@ -58,3 +58,6 @@ SQLite 测试夹具的 longOrZero、longOrMinusOne、intOrMinusOne、textOrNull�
 
 ### 启动迁移中的延迟事务
 迁移步骤已取得连接时，用 MigrationTransaction.run 把原有 SQL 放在一次 JDBC 延迟事务内。成功只提交一次；失败保留原异常后回滚，回滚失败作为附带原因。不要用它替换需要 BEGIN IMMEDIATE 的业务写事务，也不要包住会提前提交或返回的旧迁移。
+
+### 排行榜为什么保留一个入口
+RankingPersistenceService 保留现有公开记录和入口。先按业务分发，再到计分、赛季、榜单查询、工会或领奖等对应实现。世界首领奖励只走正常领奖服务，不在排行榜里复制另一份发奖逻辑；活跃首领的 Hp 和 HpPercent 不等同，不能只为匹配旧测试而互换。

@@ -219,7 +219,7 @@ public final class L004WorldBossRankQuery {
     }
   }
 
-  private static long countContributors(Connection conn, long instanceId) throws SQLException {
+  public static long countContributors(Connection conn, long instanceId) throws SQLException {
     String sql = "SELECT COUNT(*) FROM wb_damage_log WHERE instance_id=? AND total_damage>0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, instanceId);
@@ -229,7 +229,7 @@ public final class L004WorldBossRankQuery {
     }
   }
 
-  private static int queryIndividualRank(Connection conn, long instanceId, int characterId)
+  public static int queryIndividualRank(Connection conn, long instanceId, int characterId)
       throws SQLException {
     if (characterId <= 0) {
       return 0;
