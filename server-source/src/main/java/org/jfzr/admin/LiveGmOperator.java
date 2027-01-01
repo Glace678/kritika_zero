@@ -512,11 +512,17 @@ public final class LiveGmOperator {
     if (outcome.banId() < 0) {
       throw new AdminAuth.Denied(403);
     }
-    int kicked =
-        (user.role() != AdminAuth.Role.SUPER_ADMIN && "IP".equals(targetType))
-            ? GmEnforcementGuards.kickNonProtectedIpSessions(
-                sessions, targetValue, outcome.protectedAccounts())
-            : FairPlayBanStore.kickMatching(sessions, targetType, targetValue);
+    FairPlayBanStore.notifyCommittedBanChange(db, targetType, targetValue);
+    int kicked = 0;
+    if (user.role() != AdminAuth.Role.SUPER_ADMIN && "IP".equals(targetType)) {
+      for (SessionManager manager : FairPlayBanStore.boundSessionManagers(db, sessions)) {
+        kicked +=
+            GmEnforcementGuards.kickNonProtectedIpSessions(
+                manager, targetValue, outcome.protectedAccounts());
+      }
+    } else {
+      kicked = FairPlayBanStore.kickBoundSessions(db, sessions, targetType, targetValue);
+    }
     return Map.of(
         "ok", true,
         "action", "ban",
@@ -638,6 +644,7 @@ public final class LiveGmOperator {
           Map.of("denied", true, "reason", "protected_ban_issuer", "issuer", outcome.issuer()));
       throw new AdminAuth.Denied(403);
     }
+    FairPlayBanStore.notifyCommittedUnban(db);
     return outcome.response();
   }
 

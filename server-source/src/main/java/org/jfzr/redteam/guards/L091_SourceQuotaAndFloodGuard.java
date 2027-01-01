@@ -13,6 +13,7 @@ import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.WriteTxn;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -392,9 +393,12 @@ public final class L091_SourceQuotaAndFloodGuard {
     if (!config.autoBanIp() || state.ipBanned || state.violations < config.violationBanThreshold()) {
       return;
     }
-    try (var conn = fairPlayDb.open()) {
+    try (var conn = fairPlayDb.open();
+        var txn = WriteTxn.withFiveSecondWait(conn)) {
       FairPlayBanStore.ban(
           conn, "IP", ip, config.ipBanDurationSeconds(), "l091:" + reason, "l091-source-guard");
+      txn.commit();
+      FairPlayBanStore.notifyCommittedBanChange(fairPlayDb, "IP", ip);
       state.ipBanned = true;
     } catch (Exception failure) {
       log.warn("[L091] Failed to persist short IP ban for ip={} reason={}", ip, reason, failure);

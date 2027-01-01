@@ -357,6 +357,7 @@ public final class SecurityEnforcementCoordinator implements AutoCloseable {
         banId = FairPlayBanStore.ban(conn, "IP", id.ip(), duration, reason, "l001-coordinator");
         txn.commit();
       }
+      FairPlayBanStore.notifyCommittedBanChange(db, "IP", id.ip());
     }
     SessionObservations.add(db, decision);
     return banId;

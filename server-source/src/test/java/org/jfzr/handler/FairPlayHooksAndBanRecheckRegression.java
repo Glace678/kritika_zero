@@ -7,7 +7,9 @@ package org.jfzr.handler;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.SocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -20,9 +22,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.jfzr.admin.LiveGmOperator;
+import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -32,6 +37,8 @@ import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.fairplay.Signal;
+import org.jfzr.feature.WriteTxn;
+import org.jfzr.feature.zenith.EndlessRiftSessionService;
 import org.jfzr.game.GameContext;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
@@ -65,6 +72,9 @@ public final class FairPlayHooksAndBanRecheckRegression {
       testCurrencyHooksPostCommitAndRollback(db);
       testProtocolScenePhaseDetection(ctx, gameHandler);
       testCrossContainerInventoryOidCollision(dir);
+      testLiveAccountTableBanBlocksGameHandler(ctx, db, gameHandler);
+      testGmBanMultiSessionManagerKickAndSuperAdminIpGuard(db);
+      testUncommittedWriteTxnZeroEpochBypass(db);
 
       System.out.println("PASS FairPlayHooksAndBanRecheckRegression checks=" + checks);
     } finally {
@@ -208,6 +218,12 @@ public final class FairPlayHooksAndBanRecheckRegression {
       check(gameSession.isRevoked() && !gameCh.isOpen(), "banned game session revoked and closed");
 
       // Gateway fallback recheck via raw SQL insert (no banEpoch bump) + short liveBanRecheckMs
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR IGNORE INTO account(login,password_hash,publisher,banned) "
+                + "VALUES('live_recheck_gw','h','tencent',0)");
+      }
       Session gwSession = new Session("live-gw-1", gwCh, Stage.GATEWAY);
       gwSession.account("live_recheck_gw");
       ctx.sessions().add(gwSession);
@@ -436,12 +452,205 @@ public final class FairPlayHooksAndBanRecheckRegression {
     }
   }
 
+  private static void testLiveAccountTableBanBlocksGameHandler(
+      GameContext ctx, Database db, GameHandler gameHandler) throws Exception {
+    System.setProperty("jfzr.p9.liveBanRecheckMs", "30000");
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "INSERT INTO account(id,login,password_hash,publisher,banned) "
+              + "VALUES(8101,'acct_ban_live','h','tencent',0)");
+    }
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Session session = new Session("acct-ban-live-1", ch, Stage.GAME);
+    session.account("acct_ban_live");
+    session.characterId(8101);
+    ctx.sessions().add(session);
+    ctx.sessions().claimAccountOwnership(session);
+    try {
+      Method handlePacket =
+          GameHandler.class.getDeclaredMethod("handlePacket", Session.class, Packet.class);
+      handlePacket.setAccessible(true);
+      Packet riftStatus = new Packet(EndlessRiftSessionService.OP_RIFT_STATUS, new byte[0]);
+
+      boolean beforeReply = (boolean) handlePacket.invoke(gameHandler, session, riftStatus);
+      check(beforeReply, "OP_RIFT_STATUS succeeds before account.banned=1");
+      check(!session.isRevoked() && ch.isOpen(), "session stays open before account.banned=1");
+
+      try (Connection conn = db.open();
+          PreparedStatement ps =
+              conn.prepareStatement("UPDATE account SET banned=1 WHERE LOWER(login)=?")) {
+        ps.setString(1, "acct_ban_live");
+        ps.executeUpdate();
+      }
+      FairPlayBanStore.clearSessionRecheck(session);
+
+      boolean afterReply = (boolean) handlePacket.invoke(gameHandler, session, riftStatus);
+      check(!afterReply, "OP_RIFT_STATUS returns false after account.banned=1");
+      check(session.isRevoked(), "session is revoked after account.banned=1");
+      check(!ch.isOpen(), "channel is closed after account.banned=1");
+    } finally {
+      FairPlayBanStore.clearSessionRecheck(session);
+      gameHandler.onDisconnect(session);
+      ctx.sessions().remove(session);
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static void testGmBanMultiSessionManagerKickAndSuperAdminIpGuard(Database db)
+      throws Exception {
+    SessionManager gmSessions = new SessionManager();
+    SessionManager gameSessions = new SessionManager();
+    FairPlayBanStore.bindSessions(db, gmSessions);
+    FairPlayBanStore.bindSessions(db, gameSessions);
+
+    EmbeddedChannel gmCh = new EmbeddedChannel();
+    EmbeddedChannel gameCh = new EmbeddedChannel();
+    EmbeddedChannel gmIpCh = channelWithRemoteIp("203.0.113.77", 40001);
+    EmbeddedChannel gamePlayerIpCh = channelWithRemoteIp("203.0.113.77", 40002);
+    EmbeddedChannel gameSuperIpCh = channelWithRemoteIp("203.0.113.77", 40003);
+
+    try (SqliteWriteBatchEngine sql = new SqliteWriteBatchEngine(db, 5, 2)) {
+      LiveGmOperator gm = new LiveGmOperator(db, gmSessions, sql);
+      try {
+        Session s1 = new Session("gm-multi-1", gmCh, Stage.GATEWAY);
+        s1.account("multi_gm_target");
+        gmSessions.add(s1);
+
+        Session s2 = new Session("game-multi-1", gameCh, Stage.GAME);
+        s2.account("multi_gm_target");
+        s2.characterId(8201);
+        gameSessions.add(s2);
+
+        Map<String, Object> banRes =
+            invokeGmExecute(
+                gm,
+                "admin",
+                "SUPER_ADMIN",
+                Map.of(
+                    "action", "ban",
+                    "target_type", "ACCOUNT",
+                    "target_value", "multi_gm_target",
+                    "duration", "3600",
+                    "reason", "multi_mgr_test"));
+        check(Boolean.TRUE.equals(banRes.get("ok")), "GM account ban succeeds");
+        check(((Number) banRes.get("kicked")).intValue() == 2, "GM account ban kicks both managers");
+        check(s1.isRevoked() && !gmCh.isOpen(), "gmSessions s1 revoked and closed");
+        check(s2.isRevoked() && !gameCh.isOpen(), "gameSessions s2 revoked and closed");
+
+        Session gmNormalIp = new Session("gm-ip-norm", gmIpCh, Stage.GATEWAY);
+        gmNormalIp.account("ip_norm_gm");
+        gmSessions.add(gmNormalIp);
+
+        Session gameNormalIp = new Session("game-ip-norm", gamePlayerIpCh, Stage.GAME);
+        gameNormalIp.account("ip_norm_game");
+        gameNormalIp.characterId(8202);
+        gameSessions.add(gameNormalIp);
+
+        Session gameSuperIp = new Session("game-ip-super", gameSuperIpCh, Stage.GAME);
+        gameSuperIp.account("admin");
+        gameSuperIp.characterId(8203);
+        gameSessions.add(gameSuperIp);
+
+        Map<String, Object> ipBanRes =
+            invokeGmExecute(
+                gm,
+                "regular_gm",
+                "GM_OPERATOR",
+                Map.of(
+                    "action", "ban",
+                    "target_type", "IP",
+                    "target_value", "203.0.113.77",
+                    "duration", "3600",
+                    "reason", "ip_guard_test"));
+        check(Boolean.TRUE.equals(ipBanRes.get("ok")), "non-super-admin IP ban succeeds");
+        check(
+            gmNormalIp.isRevoked() && !gmIpCh.isOpen(),
+            "non-super-admin IP ban kicks gmSessions normal user");
+        check(
+            gameNormalIp.isRevoked() && !gamePlayerIpCh.isOpen(),
+            "non-super-admin IP ban kicks gameSessions normal user");
+        check(
+            !gameSuperIp.isRevoked() && gameSuperIpCh.isOpen(),
+            "non-super-admin IP ban preserves protected super-admin session on bound gameSessions");
+      } finally {
+        gm.close();
+      }
+    } finally {
+      FairPlayBanStore.unbindSessions(db, gmSessions);
+      FairPlayBanStore.unbindSessions(db, gameSessions);
+      gmCh.finishAndReleaseAll();
+      gameCh.finishAndReleaseAll();
+      gmIpCh.finishAndReleaseAll();
+      gamePlayerIpCh.finishAndReleaseAll();
+      gameSuperIpCh.finishAndReleaseAll();
+    }
+  }
+
+  private static void testUncommittedWriteTxnZeroEpochBypass(Database db) throws Exception {
+    System.setProperty("jfzr.p9.liveBanRecheckMs", "30000");
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Session session = new Session("txn-race-1", ch, Stage.GAME);
+    session.account("txn_race_acct");
+    session.characterId(8301);
+    try (Connection conn = db.open();
+        WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+      long banId =
+          FairPlayBanStore.ban(conn, "ACCOUNT", "txn_race_acct", 3600L, "txn_race_test", "gm");
+      check(banId > 0L, "uncommitted WriteTxn ban returns banId");
+
+      // Concurrent check before commit via another connection sees uncommitted clean state.
+      Map<String, Object> beforeCommit = FairPlayBanStore.checkLiveSessionBan(db, session);
+      check(beforeCommit == null, "checkLiveSessionBan before commit returns null");
+
+      txn.commit();
+      FairPlayBanStore.notifyCommittedBanChange(db, "ACCOUNT", "txn_race_acct");
+
+      // Without clearing cache and within 30s window, checkLiveSessionBan must immediately see ban.
+      Map<String, Object> afterCommit = FairPlayBanStore.checkLiveSessionBan(db, session);
+      check(
+          afterCommit != null,
+          "checkLiveSessionBan immediately sees committed ban without 30s cache bypass");
+    } finally {
+      FairPlayBanStore.clearSessionRecheck(session);
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> invokeGmExecute(
+      LiveGmOperator gm, String user, String roleName, Map<String, String> args) throws Exception {
+    Class<?> authClass = Class.forName("org.jfzr.admin.AdminAuth");
+    Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+    Class<?> loginClass = Class.forName("org.jfzr.admin.AdminAuth$Login");
+    Object role = Enum.valueOf((Class<Enum>) roleClass, roleName);
+    Constructor<?> loginCtor =
+        loginClass.getDeclaredConstructor(
+            String.class, roleClass, String.class, long.class, String.class);
+    loginCtor.setAccessible(true);
+    Object login = loginCtor.newInstance(user, role, "csrf-test", Long.MAX_VALUE, "127.0.0.1");
+    Method execute =
+        LiveGmOperator.class.getDeclaredMethod("execute", loginClass, Map.class);
+    execute.setAccessible(true);
+    return (Map<String, Object>) execute.invoke(gm, login, args);
+  }
+
+  private static EmbeddedChannel channelWithRemoteIp(String ip, int port) {
+    return new EmbeddedChannel() {
+      @Override
+      protected SocketAddress remoteAddress0() {
+        return new InetSocketAddress(ip, port);
+      }
+    };
+  }
+
   private static HttpResponse<String> postForm(
       HttpClient http, int port, String controlKey, String path, String body) throws Exception {
     HttpRequest req =
         HttpRequest.newBuilder()
             .uri(URI.create("http://127.0.0.1:" + port + path))
             .header("X-JFZR-Control", controlKey)
+            .header("Content-Type", "application/x-www-form-urlencoded")
             .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
             .build();
     return http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
