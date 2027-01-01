@@ -24,6 +24,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.arena.PvpCombatLedger;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries;
 import org.jfzr.pvp.arena.PvpWirePayloads;
+import org.jfzr.redteam.guards.L073_PvpSettlementGuard;
 import org.jfzr.session.Session;
 
 final class PvpPacketHandler {
@@ -969,15 +970,36 @@ final class PvpPacketHandler {
         return false;
       }
       PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
-      if (meta == null || !"PLAYING".equals(meta.state())) {
+      if (meta == null) {
         return false;
       }
-      int winner = PvpMatchStore.findOpponentInRoom(conn, room, loserId);
-      if (winner <= 0) {
+      PvpMatchStore.ForfeitGuardContext ctx =
+          PvpMatchStore.loadForfeitGuardContext(conn, room, loserId);
+      long now = System.currentTimeMillis();
+      long elapsedMs = ctx.combatStartedAt() > 0L ? Math.max(0L, now - ctx.combatStartedAt()) : 0L;
+      if (!ctx.isCombatant()
+          || !L073_PvpSettlementGuard.validateGiveUp(
+              meta.state(),
+              ctx.countdownCompleted(),
+              elapsedMs,
+              L073_PvpSettlementGuard.DEFAULT_MIN_FORFEIT_MS,
+              ctx.distinctTeamCount()).allowed()) {
         return false;
       }
-      PvpMatchService.recordResult(
-          conn, room, meta.ranked(), winner, loserId, false, System.currentTimeMillis());
+      if (ctx.remainingTeamsExcluding() != 1
+          || ctx.winners().isEmpty()
+          || ctx.losers().isEmpty()) {
+        return false;
+      }
+      int primaryWinner = ctx.winners().getFirst();
+      if (ctx.winners().size() > 1 || ctx.losers().size() > 1) {
+        PvpMatchService.recordTeamResult(
+            conn, room, meta.ranked(), ctx.winners(), ctx.losers(),
+            primaryWinner, loserId, false, now);
+      } else {
+        PvpMatchService.recordResult(
+            conn, room, meta.ranked(), primaryWinner, loserId, false, now);
+      }
       return true;
     });
   }
