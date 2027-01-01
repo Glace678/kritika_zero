@@ -4,6 +4,9 @@
 // 【安全修改指南】新增纹章星级、词条或协议字段时须同步扩展本用例并保持全部断言通过。
 package org.jfzr.expansion;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -15,6 +18,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -26,6 +30,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.expansion.l013.L013CrestAdvancementHandler;
@@ -40,6 +45,7 @@ import org.jfzr.expansion.l013.L013StatusRevisionHook;
 import org.jfzr.expansion.l013.L013StatusRevisionHook.SyncSignal;
 import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.Phase9Endgame;
+import org.jfzr.game.GameContext;
 import org.jfzr.game.PlayerStatusCalculator;
 import org.jfzr.game.StageCombatPowerCalculator;
 import org.jfzr.protocol.OpcodeHash;
@@ -47,6 +53,8 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.Phase8EconomyCodec;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class L013CrestAdvancementTest {
   private static final Clock FIXED_CLOCK =
@@ -74,6 +82,8 @@ public final class L013CrestAdvancementTest {
         testPerSlotGrowthAndPaidResetZeroDrift(db, root);
         testConcurrentReplayEnhanceAndGrowth(db, root);
       }
+      testStockIdentityLedgerAndExpiry(tmp, tmp.toString());
+      testHandleOnlineSyncAndRequestKey(tmp, tmp.toString());
       System.out.println("PASS L013CrestAdvancementTest assertions=" + assertions);
     } finally {
       L013StatusRevisionHook.clearListeners();
@@ -443,6 +453,343 @@ public final class L013CrestAdvancementTest {
         scalar(db, "SELECT count(*) FROM l013_crest_audit_log WHERE request_key='same-replay-key'")
             == 1,
         "audit log recorded replay key exactly once");
+  }
+
+  private static void testStockIdentityLedgerAndExpiry(Path tmp, String root) throws Exception {
+    SoloBalance solo = new SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    try (Database db = new Database(tmp.resolve("l013-stock.db").toString(), solo)) {
+      seedFullStockDatabase(db);
+      L013CrestAdvancementHandler.install(db);
+
+      // 1. Real 64-bit serial UID: rowId=77, item_serial_hi=123, item_serial=456789 -> 528281434197
+      long expectedSerialUid = (123L << 32) | (456789L & 0xFFFFFFFFL);
+      check(expectedSerialUid == 528281434197L, "expected serial uid arithmetic");
+      EnhanceCost lv0Cost = L013CrestCurveTable.enhanceCost(1, 0);
+      DispatchResult serialRes =
+          L013CrestAdvancementHandler.dispatch(
+              db,
+              root,
+              1L,
+              buildEnhancePacket(
+                  List.of(new Phase9Wire.Trace(3, 1, lv0Cost.materialCount())), "Crest_Star1"),
+              FIXED_CLOCK,
+              "serial-uid-check");
+      check(serialRes.succeeded(), "enhance with real 64-bit serial material succeeded");
+      long journalUid =
+          scalar(
+              db,
+              "SELECT item_uid FROM economy_double_entry_journal"
+                  + " WHERE asset_type='ITEM:Material_Crest_NormalGrowth' AND side=-1"
+                  + " ORDER BY tx_id DESC, pair_no DESC LIMIT 1");
+      check(
+          journalUid == 528281434197L,
+          "ledger item_uid must equal 528281434197, got " + journalUid);
+
+      // 2. Unexpired timed material (expire_time > FIXED_CLOCK) allowed
+      EnhanceCost lv1Cost = L013CrestCurveTable.enhanceCost(1, 1);
+      long timedBefore =
+          scalar(
+              db,
+              "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=3");
+      DispatchResult timedOk =
+          L013CrestAdvancementHandler.dispatch(
+              db,
+              root,
+              1L,
+              buildEnhancePacket(
+                  List.of(new Phase9Wire.Trace(3, 3, lv1Cost.materialCount())), "Crest_Star1"),
+              FIXED_CLOCK,
+              "timed-unexpired-ok");
+      check(timedOk.succeeded(), "unexpired timed material accepted");
+      check(
+          scalar(
+                  db,
+                  "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=3")
+              == timedBefore - lv1Cost.materialCount(),
+          "unexpired timed material deducted");
+
+      // 3. Expired timed material (expire_time <= FIXED_CLOCK) rejected with 0 deduction
+      EnhanceCost lv2Cost = L013CrestCurveTable.enhanceCost(1, 2);
+      long expiredBefore =
+          scalar(
+              db,
+              "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=4");
+      long goldBeforeExpired = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+      DispatchResult expiredRejected =
+          L013CrestAdvancementHandler.dispatch(
+              db,
+              root,
+              1L,
+              buildEnhancePacket(
+                  List.of(new Phase9Wire.Trace(3, 4, lv2Cost.materialCount())), "Crest_Star1"),
+              FIXED_CLOCK,
+              "timed-expired-deny");
+      check(!expiredRejected.succeeded(), "expired timed material rejected");
+      check(
+          scalar(
+                  db,
+                  "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=4")
+              == expiredBefore,
+          "expired material 0 stack deducted");
+      check(
+          scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeExpired,
+          "expired material 0 gold deducted");
+
+      // 4. Escrowed material in economy_auction_escrow rejected by StockIdentity.owned
+      long escrowedUid = (456L << 32) | (789012L & 0xFFFFFFFFL);
+      execSql(
+          db,
+          "INSERT INTO economy_auction_escrow(item_uid) VALUES(" + escrowedUid + ")");
+      long escrowBefore =
+          scalar(
+              db,
+              "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=5");
+      long goldBeforeEscrow = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+      DispatchResult escrowRejected =
+          L013CrestAdvancementHandler.dispatch(
+              db,
+              root,
+              1L,
+              buildEnhancePacket(
+                  List.of(new Phase9Wire.Trace(3, 5, lv2Cost.materialCount())), "Crest_Star1"),
+              FIXED_CLOCK,
+              "escrowed-material-deny");
+      check(!escrowRejected.succeeded(), "escrowed material rejected by StockIdentity");
+      check(
+          scalar(
+                  db,
+                  "SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=5")
+              == escrowBefore,
+          "escrowed material 0 stack deducted");
+      check(
+          scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeEscrow,
+          "escrowed material 0 gold deducted");
+    }
+  }
+
+  private static void testHandleOnlineSyncAndRequestKey(Path tmp, String root) throws Exception {
+    Path dbPath = tmp.resolve("l013-online.db");
+    SoloBalance solo = new SoloBalance(true, 0, 0, 0, 1, 150, 0);
+    ServerConfig config = buildTestConfig(dbPath, Path.of(root));
+    Database db = new Database(dbPath.toString(), solo);
+    GameContext ctx = null;
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      db.applySchema();
+      execSql(
+          db,
+          "CREATE TABLE IF NOT EXISTS ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL,"
+              + " MaxStackCount TEXT NOT NULL DEFAULT '9999',"
+              + " EquipInfo_MaxDurability TEXT DEFAULT '100',"
+              + " ItemLevel TEXT DEFAULT '1', EquipInfo_EquipPart TEXT DEFAULT '',"
+              + " src_file TEXT DEFAULT '', EquipInfo_Status_key TEXT DEFAULT '',"
+              + " EquipInfo_Status_value TEXT DEFAULT '')");
+      execSql(
+          db,
+          "CREATE TABLE IF NOT EXISTS item_detail("
+              + "equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
+      execSql(
+          db,
+          "CREATE TABLE IF NOT EXISTS equipment_instance_status("
+              + "instance_id INTEGER, kind TEXT, status_key TEXT, value REAL)");
+      execSql(
+          db,
+          "INSERT INTO ItemInfo(row_id,Id,MaxStackCount,EquipInfo_MaxDurability)"
+              + " VALUES(101,'Material_Crest_NormalGrowth','9999','100')");
+      execSql(
+          db,
+          "CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+              + " slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL,"
+              + " item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0,"
+              + " item_id TEXT NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+              + " grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100,"
+              + " stack_count INTEGER NOT NULL, equipped INTEGER DEFAULT 0,"
+              + " enhance_level INTEGER NOT NULL DEFAULT 0, option_choice TEXT,"
+              + " expire_time TEXT DEFAULT '', tab INTEGER NOT NULL DEFAULT 0)");
+      execSql(
+          db,
+          "CREATE TABLE IF NOT EXISTS p4_account_collection("
+              + "account_id INTEGER NOT NULL, category TEXT NOT NULL,"
+              + " collection_id TEXT NOT NULL, PRIMARY KEY(account_id,category,collection_id))");
+      execSql(
+          db,
+          "CREATE TABLE IF NOT EXISTS p3_status_revision("
+              + "character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0)");
+      L013CrestAdvancementHandler.install(db);
+      ctx = constructContext(config, db);
+
+      Session session = new Session(ctx.sessions().nextId(), channel, Stage.GAME);
+      long accountId = ctx.accounts().findOrCreate("l013_online_tester", "").id();
+      session.account("l013_online_tester");
+      session.accountId(accountId);
+      var role = ctx.characters().create(accountId, 0, "OnlineCrestHero", 1);
+      check(role != null, "created online test character");
+      session.selectCharacter(role);
+      ctx.sessions().add(session);
+
+      long charId = role.id();
+      execSql(db, "UPDATE game_character SET gold=5000000, dia=100 WHERE id=" + charId);
+      execSql(
+          db,
+          "INSERT INTO p4_account_collection VALUES(" + accountId + ",'CREST','Crest_Star1')");
+      execSql(
+          db,
+          "INSERT INTO character_inventory("
+              + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_id,item_row_id,grade,durability,stack_count,equipped,enhance_level,expire_time,tab)"
+              + " VALUES(88,"
+              + charId
+              + ",301,1,654321,321,'Material_Crest_NormalGrowth',101,'LOW',100,50,0,0,'',3)");
+      drainPackets(channel);
+
+      EnhanceCost cost = L013CrestCurveTable.enhanceCost(1, 0);
+      Packet req =
+          buildEnhancePacket(
+              List.of(new Phase9Wire.Trace(3, 1, cost.materialCount())), "Crest_Star1");
+      boolean handled = L013CrestAdvancementHandler.handleOnline(ctx, session, req);
+      check(handled, "handleOnline returned true");
+
+      List<Packet> outbound = drainPackets(channel);
+      boolean hasEnhanceReply = outbound.stream().anyMatch(p -> p.opcode() == 0x6AE5);
+      boolean hasSetItem = outbound.stream().anyMatch(p -> p.opcode() == 60812);
+      boolean hasGoldSync = outbound.stream().anyMatch(p -> p.opcode() == 9317);
+      check(hasEnhanceReply, "handleOnline sent 0x6AE5 enhance reply");
+      check(hasSetItem, "handleOnline sent 60812 SetItem slot update");
+      check(hasGoldSync, "handleOnline sent 9317 gold sync");
+
+      long nonNullKeyCount =
+          scalar(
+              db,
+              "SELECT count(*) FROM l013_crest_audit_log"
+                  + " WHERE character_id="
+                  + charId
+                  + " AND request_key IS NOT NULL AND trim(request_key)<>''");
+      check(nonNullKeyCount == 1, "handleOnline persisted non-null request_key in audit log");
+    } finally {
+      channel.finishAndReleaseAll();
+      if (ctx != null) {
+        ctx.close();
+      } else {
+        db.close();
+      }
+    }
+  }
+
+  private static void seedFullStockDatabase(Database db) throws Exception {
+    for (String sql :
+        List.of(
+            "CREATE TABLE account(id INTEGER PRIMARY KEY,login TEXT UNIQUE NOT NULL)",
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY,account_id INTEGER NOT NULL,"
+                + "slot_index INTEGER DEFAULT 0,name TEXT UNIQUE NOT NULL,class_id INTEGER DEFAULT 1,"
+                + "level INTEGER DEFAULT 60,gold INTEGER DEFAULT 10000000,dia INTEGER DEFAULT 0,delete_at TEXT)",
+            "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT NOT NULL,"
+                + "MaxStackCount TEXT NOT NULL DEFAULT '9999',EquipInfo_MaxDurability TEXT DEFAULT '100')",
+            "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "character_id INTEGER NOT NULL,slot_key INTEGER NOT NULL DEFAULT 0,"
+                + "slot_index INTEGER NOT NULL,item_serial INTEGER NOT NULL DEFAULT 0,"
+                + "item_serial_hi INTEGER NOT NULL DEFAULT 0,item_id TEXT NOT NULL,"
+                + "item_row_id INTEGER NOT NULL DEFAULT 0,grade TEXT DEFAULT 'LOW',"
+                + "durability REAL DEFAULT 100,stack_count INTEGER NOT NULL,equipped INTEGER DEFAULT 0,"
+                + "enhance_level INTEGER NOT NULL DEFAULT 0,option_choice TEXT,"
+                + "expire_time TEXT DEFAULT '',tab INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE economy_auction_escrow(item_uid INTEGER NOT NULL)",
+            "CREATE TABLE p4_account_collection(account_id INTEGER NOT NULL,category TEXT NOT NULL,"
+                + "collection_id TEXT NOT NULL,PRIMARY KEY(account_id,category,collection_id))",
+            "CREATE TABLE p3_status_revision(character_id INTEGER PRIMARY KEY,revision INTEGER NOT NULL DEFAULT 0)",
+            "INSERT INTO account VALUES(10, 'l013_stock_tester')",
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold,dia)"
+                + " VALUES(1, 10, 0, 'StockHero', 1, 60, 10000000, 50)",
+            "INSERT INTO ItemInfo(row_id,Id,MaxStackCount,EquipInfo_MaxDurability)"
+                + " VALUES(101,'Material_Crest_NormalGrowth','9999','100')",
+            "INSERT INTO p4_account_collection VALUES(10,'CREST','Crest_Star1')",
+            // rowId=77, serial=(123, 456789) -> 528281434197
+            "INSERT INTO character_inventory("
+                + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,stack_count,equipped,expire_time,tab)"
+                + " VALUES(77,1,301,1,456789,123,'Material_Crest_NormalGrowth',101,50,0,'',3)",
+            // slot 3: unexpired timed material (> 2025-10-09 08:53:20 UTC)
+            "INSERT INTO character_inventory("
+                + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,stack_count,equipped,expire_time,tab)"
+                + " VALUES(78,1,303,3,222222,124,'Material_Crest_NormalGrowth',101,50,0,'2099-01-01 00:00:00',3)",
+            // slot 4: expired timed material (< 2025-10-09 08:53:20 UTC)
+            "INSERT INTO character_inventory("
+                + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,stack_count,equipped,expire_time,tab)"
+                + " VALUES(79,1,304,4,333333,125,'Material_Crest_NormalGrowth',101,50,0,'2020-01-01 00:00:00',3)",
+            // slot 5: material that will be placed into economy_auction_escrow
+            "INSERT INTO character_inventory("
+                + "id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,stack_count,equipped,expire_time,tab)"
+                + " VALUES(80,1,305,5,789012,456,'Material_Crest_NormalGrowth',101,50,0,'',3)")) {
+      execSql(db, sql);
+    }
+    Phase9Endgame.install(db);
+  }
+
+  private static ServerConfig buildTestConfig(Path dbPath, Path resourceDir) {
+    return new ServerConfig(
+        "127.0.0.1",
+        39038,
+        39036,
+        39035,
+        dbPath.toString(),
+        resourceDir.toString(),
+        ServerConfig.FrameMode.FRAMED,
+        4096,
+        "test",
+        "COMFORTABLE",
+        "127.0.0.1",
+        "INFO",
+        false,
+        65389,
+        false,
+        false,
+        "13",
+        false,
+        6,
+        8,
+        30,
+        15,
+        false,
+        "",
+        new SoloBalance(true, 0, 0, 0, 1, 150, 0));
+  }
+
+  private static GameContext constructContext(ServerConfig config, Database database)
+      throws Exception {
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, database);
+  }
+
+  private static List<Packet> drainPackets(EmbeddedChannel channel) {
+    channel.runPendingTasks();
+    var packets = new ArrayList<Packet>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (!(msg instanceof ByteBuf buf)) {
+        continue;
+      }
+      try {
+        byte[] bytes = new byte[buf.readableBytes()];
+        buf.readBytes(bytes);
+        for (int offset = 0; offset + 6 <= bytes.length; ) {
+          int length = (bytes[offset] & 255) | ((bytes[offset + 1] & 255) << 8);
+          if (length < 6 || length > bytes.length - offset) {
+            break;
+          }
+          int opcode = (bytes[offset + 4] & 255) | ((bytes[offset + 5] & 255) << 8);
+          packets.add(new Packet(opcode, Arrays.copyOfRange(bytes, offset + 6, offset + length)));
+          offset += length;
+        }
+      } finally {
+        buf.release();
+      }
+    }
+    return packets;
   }
 
   private static void verifyZeroDrift(
