@@ -84,10 +84,11 @@ public final class ZenithPillarHub {
               prev.tripCount(),
               "native_abi_v" + actual);
         }
+        int retainedExpected = expected > 0 ? expected : prev.expectedAbiVersion();
         String reason = "abi_mismatch(expected=" + expected + ",actual=" + actual + ")";
         return new NativeKernelSnapshot(
             NativeKernelMode.CIRCUIT_OPEN_FALLBACK,
-            expected,
+            retainedExpected,
             actual,
             reason,
             prev.tripCount() + 1,
@@ -348,15 +349,15 @@ public final class ZenithPillarHub {
     String expDetail = isDetached ? "detached" : explorationDetail(expState);
     String p21Status = isDetached ? "DETACHED" : pillar21Status();
     String p21Detail = pillar21Detail();
-    String nativeStatus = nativeSnap.mode().name();
+    String nativeStatus = isDetached ? "DETACHED" : nativeSnap.mode().name();
     List<Map<String, Object>> rows = new ArrayList<>(23);
     addRow(rows, "I", "Architecture & Maintainability", managedStatus, p1Detail);
     addRow(rows, "II", "Open Boundary & Effect Autofill", expStatus, expDetail);
     addRow(rows, "III", "Sub-second Streaming & Preload", managedStatus, "CHD+StagePreloadCache");
     addRow(rows, "IV", "240Hz Curl VFX & Hitstop", nativeStatus,
-        nativePhysicsDetail("terrain_sparks.dll+hitstop", nativeSnap));
+        nativePhysicsDetail("terrain_sparks.dll+hitstop", nativeSnap, isDetached));
     addRow(rows, "V", "Next-Gen Physics & Cloth", nativeStatus,
-        nativePhysicsDetail("kritika_phys_next.dll+AVX2", nativeSnap));
+        nativePhysicsDetail("kritika_phys_next.dll+AVX2", nativeSnap, isDetached));
     addRow(rows, "VI", "HD Mesh Remaster & DQS", "CLIENT_PIPELINE", "Oct16+QEM8+DQS CLI");
     addRow(rows, "VII", "Optics Super-Res & Cel", "CLIENT_SHADER", "HLSL+TAA+Cel+Shadow");
     addRow(rows, "VIII", "Hardware MPC & Profiles", "CLIENT_RUNTIME", "MPC Frame Pacing Tuner");
@@ -393,10 +394,13 @@ public final class ZenithPillarHub {
     return base + ",errors=" + pillar21LoadErrors;
   }
 
-  private static String nativePhysicsDetail(String prefix, NativeKernelSnapshot snap) {
-    return prefix + " | mode=" + snap.mode().name() + ",abi=" + snap.detectedAbiVersion() + "/"
-        + snap.expectedAbiVersion() + ",trips=" + snap.tripCount() + ",reason="
-        + snap.fallbackReason() + ",path=" + snap.authoritativePath();
+  private static String nativePhysicsDetail(
+      String prefix, NativeKernelSnapshot snap, boolean isDetached) {
+    String statePrefix = isDetached ? "detached | " : "";
+    return statePrefix + prefix + " | mode=" + snap.mode().name() + ",abi="
+        + snap.detectedAbiVersion() + "/" + snap.expectedAbiVersion() + ",trips="
+        + snap.tripCount() + ",reason=" + snap.fallbackReason() + ",path="
+        + snap.authoritativePath();
   }
 
   private static String errorSummary(Throwable error) {
