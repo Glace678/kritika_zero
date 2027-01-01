@@ -64,11 +64,12 @@ public final class L099_BatchBackpressureGuardTest {
         }
       }
       System.out.printf(
-          "[D1-Overflow-Baseline] total=%d queueFullDropped=%d engineErrors=%d%n",
+          "[D1-Overflow-WiredEngine] total=%d queueFullDropped=%d engineErrors=%d%n",
           totalWrites, baselineDropped, engine.errors());
-      assertTrue(
-          baselineDropped > 0,
-          "Expected baseline SqliteWriteBatchEngine to drop writes under 2300 burst");
+      assertEquals(
+          0,
+          baselineDropped,
+          "Expected wired SqliteWriteBatchEngine to drop 0 writes under 2300 burst");
     }
 
     // 2. Verify L099_SqliteBatchBackpressureGuard achieves 0 drops under 3000ms lock hold.
@@ -143,12 +144,12 @@ public final class L099_BatchBackpressureGuardTest {
       }
       locker.join();
       System.out.printf(
-          "[D2-BatchAbort-Baseline] batch=%d busyBatchAborted=%d engineErrors=%d%n",
+          "[D2-BatchAbort-WiredEngine] batch=%d busyBatchAborted=%d engineErrors=%d%n",
           batchSize, aborted, engine.errors());
-      assertTrue(aborted >= 64, "Expected baseline batch abort under SQLITE_BUSY");
-      assertTrue(
-          engine.errors() < aborted,
-          "Expected baseline engine.errors() to under-count aborted batch items");
+      assertEquals(
+          0,
+          aborted,
+          "Expected wired SqliteWriteBatchEngine to recover all 128 batch items under SQLITE_BUSY");
     }
 
     // 2. Verify capsule retries with Full-Jitter + binary split and drops 0 items.

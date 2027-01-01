@@ -10,6 +10,8 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.data.Database;
+import org.jfzr.redteam.guards.L099_SqliteRetryTxGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -37,12 +39,15 @@ public final class WriteTxn implements AutoCloseable {
     CURRENT.set(this);
   }
 
-  /** Ordinary game writes wait up to five seconds for SQLite's writer before starting. */
+  /** Ordinary game writes reuse Database.open()'s 5s busy_timeout without re-issuing PRAGMA. */
   public static WriteTxn withFiveSecondWait(Connection connection) throws SQLException {
-    try (var settings = connection.createStatement()) {
-      settings.execute("PRAGMA busy_timeout=5000");
-    }
     return new WriteTxn(connection);
+  }
+
+  /** Runs a replayable SQLite write transaction with bounded Full-Jitter busy retry. */
+  public static <T> T runWithRetry(Database db, L099_SqliteRetryTxGuard.SqlCallable<T> body)
+      throws SQLException {
+    return L099_SqliteRetryTxGuard.runWriteWithRetry(db, body);
   }
 
   /** Registers a post-rollback callback on the current thread's active WriteTxn. */

@@ -141,7 +141,24 @@ public final class L099_SqliteRetryTxGuard {
   public static void ensureLedgerSchemaOnce(Database db, Connection conn) throws SQLException {
     Objects.requireNonNull(db, "db");
     Objects.requireNonNull(conn, "conn");
-    Path key = normalizeKey(db);
+    ensureLedgerSchemaByKey(normalizeKey(db), conn);
+  }
+
+  /**
+   * 仅凭已打开的 SQLite 连接解析规范化路径并缓存账本 Schema 安装状态（供 UnifiedGameLedgerRepository 直接接入）。
+   * 若首次安装发生在 WriteTxn 内，回滚时会自动失效缓存；若处于无 WriteTxn 托管的手动事务则不写入全局缓存。
+   */
+  public static void ensureLedgerSchemaOnce(Connection conn) throws SQLException {
+    Objects.requireNonNull(conn, "conn");
+    Path key = resolveConnectionKey(conn);
+    if (key == null) {
+      invokeLedgerSchemaInstall(conn);
+      return;
+    }
+    ensureLedgerSchemaByKey(key, conn);
+  }
+
+  private static void ensureLedgerSchemaByKey(Path key, Connection conn) throws SQLException {
     if (INSTALLED_LEDGER_DBS.contains(key)) {
       return;
     }
@@ -151,8 +168,39 @@ public final class L099_SqliteRetryTxGuard {
         return;
       }
       invokeLedgerSchemaInstall(conn);
-      INSTALLED_LEDGER_DBS.add(key);
-      recordTentativeInstall(key);
+      boolean rollbackTracked = registerSchemaRollbackGuard(key);
+      if (rollbackTracked || conn.getAutoCommit()) {
+        INSTALLED_LEDGER_DBS.add(key);
+      }
+    }
+  }
+
+  private static boolean registerSchemaRollbackGuard(Path key) {
+    boolean tracked = false;
+    List<Path> current = TENTATIVE_SCHEMA_KEYS.get();
+    if (current != null) {
+      current.add(key);
+      tracked = true;
+    }
+    if (WriteTxn.onRollback(ignored -> INSTALLED_LEDGER_DBS.remove(key))) {
+      tracked = true;
+    }
+    return tracked;
+  }
+
+  private static Path resolveConnectionKey(Connection conn) {
+    try {
+      String url = conn.getMetaData().getURL();
+      if (url == null || !url.startsWith("jdbc:sqlite:")) {
+        return null;
+      }
+      String raw = url.substring("jdbc:sqlite:".length());
+      if (raw.isEmpty() || raw.startsWith(":") || raw.startsWith("file:")) {
+        return null;
+      }
+      return Path.of(raw).toAbsolutePath().normalize();
+    } catch (Exception ignored) {
+      return null;
     }
   }
 

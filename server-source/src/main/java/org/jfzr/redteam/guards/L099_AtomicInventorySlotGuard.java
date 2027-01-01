@@ -9,6 +9,7 @@ package org.jfzr.redteam.guards;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.util.IdentityHashMap;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.Callable;
@@ -17,6 +18,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.feature.WriteTxn;
 import org.sqlite.SQLiteErrorCode;
+import org.sqlite.SQLiteException;
 
 public final class L099_AtomicInventorySlotGuard {
   public static final int DEFAULT_MAX_ATTEMPTS = 8;
@@ -75,7 +77,7 @@ public final class L099_AtomicInventorySlotGuard {
       int stackCount) {
     Objects.requireNonNull(connectionOpener, "connectionOpener");
     validateInputs(maxAttempts, baseBackoffMs, stackCount);
-    SQLException lastBusy = null;
+    Throwable lastBusy = null;
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
         executeAtomicReplace(
@@ -99,9 +101,21 @@ public final class L099_AtomicInventorySlotGuard {
           sleepBackoff(attempt, baseBackoffMs);
         }
       } catch (RuntimeException runtimeFailure) {
-        throw runtimeFailure;
+        if (!isSqliteBusy(runtimeFailure)) {
+          throw runtimeFailure;
+        }
+        lastBusy = runtimeFailure;
+        if (attempt < maxAttempts) {
+          sleepBackoff(attempt, baseBackoffMs);
+        }
       } catch (Exception otherFailure) {
-        throw wrapWriteFailure(characterId, slotIndex, otherFailure);
+        if (!isSqliteBusy(otherFailure)) {
+          throw wrapWriteFailure(characterId, slotIndex, otherFailure);
+        }
+        lastBusy = otherFailure;
+        if (attempt < maxAttempts) {
+          sleepBackoff(attempt, baseBackoffMs);
+        }
       }
     }
     throw new IllegalStateException(
@@ -186,22 +200,43 @@ public final class L099_AtomicInventorySlotGuard {
     }
   }
 
-  static boolean isSqliteBusy(SQLException failure) {
-    SQLException current = failure;
-    while (current != null) {
-      if (matchesBusyCodeOrMessage(current)) {
-        return true;
-      }
-      current = current.getNextException();
+  public static boolean isSqliteBusy(Throwable failure) {
+    if (failure == null) {
+      return false;
     }
-    return false;
+    var visited = new IdentityHashMap<Throwable, Boolean>();
+    return matchesBusyChain(failure, visited, 0);
   }
 
-  private static boolean matchesBusyCodeOrMessage(SQLException failure) {
-    int baseCode = failure.getErrorCode() & 0xFF;
-    if (baseCode == SQLiteErrorCode.SQLITE_BUSY.code
-        || baseCode == SQLiteErrorCode.SQLITE_LOCKED.code) {
+  private static boolean matchesBusyChain(
+      Throwable current, IdentityHashMap<Throwable, Boolean> visited, int depth) {
+    if (current == null || depth >= 16 || visited.put(current, Boolean.TRUE) != null) {
+      return false;
+    }
+    if (matchesBusyCodeOrMessage(current)) {
       return true;
+    }
+    if (current instanceof SQLException sqlEx
+        && matchesBusyChain(sqlEx.getNextException(), visited, depth + 1)) {
+      return true;
+    }
+    return matchesBusyChain(current.getCause(), visited, depth + 1);
+  }
+
+  private static boolean matchesBusyCodeOrMessage(Throwable failure) {
+    if (failure instanceof SQLException sqlEx) {
+      int baseCode = sqlEx.getErrorCode() & 0xFF;
+      if (baseCode == SQLiteErrorCode.SQLITE_BUSY.code
+          || baseCode == SQLiteErrorCode.SQLITE_LOCKED.code) {
+        return true;
+      }
+      if (sqlEx instanceof SQLiteException sqliteEx) {
+        int resultBase = sqliteEx.getResultCode().code & 0xFF;
+        if (resultBase == SQLiteErrorCode.SQLITE_BUSY.code
+            || resultBase == SQLiteErrorCode.SQLITE_LOCKED.code) {
+          return true;
+        }
+      }
     }
     String message = failure.getMessage();
     if (message == null) {

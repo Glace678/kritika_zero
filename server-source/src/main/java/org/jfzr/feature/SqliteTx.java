@@ -5,7 +5,9 @@
 package org.jfzr.feature;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.function.Predicate;
+import org.jfzr.redteam.guards.L099_SqliteRetryTxGuard;
 
 final class SqliteTx {
   private SqliteTx() {}
@@ -15,17 +17,53 @@ final class SqliteTx {
     T apply(Connection connection) throws Exception;
   }
 
+  private static final class RejectedResultException extends RuntimeException {
+    final Object value;
+
+    RejectedResultException(Object value) {
+      super(null, null, false, false);
+      this.value = value;
+    }
+  }
+
+  private static final class CheckedWorkException extends RuntimeException {
+    final Exception original;
+
+    CheckedWorkException(Exception original) {
+      super(null, original, false, false);
+      this.original = original;
+    }
+  }
+
   static <T> T withTransaction(Connection connection, Work<T> work) throws Exception {
     return withTransaction(connection, work, result -> true);
   }
 
-  static <T> T withTransaction(Connection connection, Work<T> work, Predicate<T> accepted) throws Exception {
-    try (var tx = new WriteTxn(connection)) {
-      T result = work.apply(connection);
-      if (accepted.test(result)) {
-        tx.commit();
-      }
-      return result;
+  @SuppressWarnings("unchecked")
+  static <T> T withTransaction(Connection connection, Work<T> work, Predicate<T> accepted)
+      throws Exception {
+    try {
+      return L099_SqliteRetryTxGuard.runWriteWithRetry(
+          connection,
+          conn -> {
+            T result;
+            try {
+              result = work.apply(conn);
+            } catch (SQLException | RuntimeException failure) {
+              throw failure;
+            } catch (Exception checked) {
+              throw new CheckedWorkException(checked);
+            }
+            if (!accepted.test(result)) {
+              throw new RejectedResultException(result);
+            }
+            return result;
+          },
+          L099_SqliteRetryTxGuard.RetryPolicy.DEFAULT);
+    } catch (RejectedResultException rejected) {
+      return (T) rejected.value;
+    } catch (CheckedWorkException wrapped) {
+      throw wrapped.original;
     }
   }
 }
