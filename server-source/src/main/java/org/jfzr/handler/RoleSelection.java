@@ -296,14 +296,21 @@ final class RoleSelection {
     if (clientSession == null || clientSession.characterId() <= 0) {
       return;
     }
-    P12WaveStateDao prefDao =
-        new P12WaveStateDao(
-            game.ctx.database(), P12WaveRouter.batchEngineFor(game.ctx.database()));
-    String playerName = currentName(game, clientSession);
-    for (Packet prefPacket :
-        P12EventSessionService.buildEntryPreferencePackets(
-            prefDao, clientSession.characterId(), playerName)) {
-      StagePresentationFrames.sendCapturedPacket(game, clientSession, prefPacket);
+    try {
+      P12WaveStateDao prefDao =
+          new P12WaveStateDao(
+              game.ctx.database(), P12WaveRouter.batchEngineFor(game.ctx.database()));
+      String playerName = currentName(game, clientSession);
+      for (Packet prefPacket :
+          P12EventSessionService.buildEntryPreferencePackets(
+              prefDao, clientSession.characterId(), playerName)) {
+        StagePresentationFrames.sendCapturedPacket(game, clientSession, prefPacket);
+      }
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] session preference restoration failed char={}: {}",
+          clientSession.characterId(),
+          failure.getMessage());
     }
   }
 

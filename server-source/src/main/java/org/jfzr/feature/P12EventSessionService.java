@@ -264,31 +264,80 @@ public final class P12EventSessionService {
       return List.of();
     }
     List<Packet> packets = new ArrayList<>(2);
+    Packet optionPacket = buildPlayerOptionEntryPacket(stateDao, characterId, playerName);
+    if (optionPacket != null) {
+      packets.add(optionPacket);
+    }
+    Packet customCutMenuPacket = buildCustomCutMenuEntryPacket(stateDao, characterId);
+    if (customCutMenuPacket != null) {
+      packets.add(customCutMenuPacket);
+    }
+    return List.copyOf(packets);
+  }
+
+  private static Packet buildPlayerOptionEntryPacket(
+      P12WaveStateDao stateDao, int characterId, String playerName) {
     byte[] playerOption =
         P12SessionPreferenceStore.unwrapNarrowStringPayload(
             loadPlayerOption(stateDao, characterId));
-    if (playerOption.length > 0 && playerOption.length <= MAX_WIRE_STRING_LEN) {
-      String compressedOption = new String(playerOption, StandardCharsets.ISO_8859_1);
-      packets.add(
-          P12BinaryWireCodec.encodeS2c(
-              S2C_PLAYER_OPTION,
-              Map.of(
-                  "OidPlayer",
-                  (long) characterId,
-                  "PlayerId",
-                  playerName == null ? "" : playerName,
-                  "CompressedOption",
-                  compressedOption,
-                  "Result",
-                  0)));
+    if (playerOption.length == 0 || playerOption.length > MAX_WIRE_STRING_LEN) {
+      return null;
     }
+    if (containsZeroByte(playerOption)) {
+      log.warn(
+          "Skipping 0xB554 PlayerOption entry packet with embedded NUL for character={} bytes={}",
+          characterId,
+          playerOption.length);
+      return null;
+    }
+    String compressedOption = new String(playerOption, StandardCharsets.ISO_8859_1);
+    try {
+      return P12BinaryWireCodec.encodeS2c(
+          S2C_PLAYER_OPTION,
+          Map.of(
+              "OidPlayer",
+              (long) characterId,
+              "PlayerId",
+              playerName == null ? "" : playerName,
+              "CompressedOption",
+              compressedOption,
+              "Result",
+              0));
+    } catch (IllegalArgumentException failure) {
+      log.warn(
+          "Skipping invalid 0xB554 PlayerOption entry packet for character={} bytes={}: {}",
+          characterId,
+          playerOption.length,
+          failure.getMessage());
+      return null;
+    }
+  }
+
+  private static Packet buildCustomCutMenuEntryPacket(P12WaveStateDao stateDao, int characterId) {
     String customCutMenu = loadCustomCutMenu(stateDao, characterId);
-    if (!customCutMenu.isEmpty()) {
-      packets.add(
-          P12BinaryWireCodec.encodeS2c(
-              S2C_SYNC_CUSTOM_CUT_MENU, Map.of("CustomCutMenu", customCutMenu)));
+    if (customCutMenu.isEmpty()) {
+      return null;
     }
-    return List.copyOf(packets);
+    try {
+      return P12BinaryWireCodec.encodeS2c(
+          S2C_SYNC_CUSTOM_CUT_MENU, Map.of("CustomCutMenu", customCutMenu));
+    } catch (IllegalArgumentException failure) {
+      log.warn(
+          "Skipping invalid 0xE9D9 CustomCutMenu entry packet for character={} chars={}: {}",
+          characterId,
+          customCutMenu.length(),
+          failure.getMessage());
+      return null;
+    }
+  }
+
+  private static boolean containsZeroByte(byte[] data) {
+    for (byte value : data) {
+      if (value == 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public static Packet issueCaptchaChallenge(P12WaveStateDao stateDao, int characterId) {
