@@ -4,10 +4,15 @@
 // 【修改指南】修改通道数或头部布局须同步升级版本，并通过 L034ReplayCodecSecurityTest 验证往返与异常边界。
 package org.jfzr.feature.replay;
 
+import java.io.EOFException;
 import java.io.IOException;
-import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -43,60 +48,125 @@ public final class ReplayBlockDecoder {
   public static DecodedReplay decode(Path archive, Path compressor) throws IOException {
     Objects.requireNonNull(archive, "archive path required");
     Objects.requireNonNull(compressor, "compressor path required");
-    if (!Files.isRegularFile(archive)) {
+    Path normalized = archive.toAbsolutePath().normalize();
+    Path parent = normalized.getParent();
+    Path fileName = normalized.getFileName();
+    if (parent == null || fileName == null) {
       throw new IOException("kd2 archive file not found");
     }
-    long fileSize = Files.size(archive);
-    if (fileSize < HEADER_BYTES + 4L || fileSize > MAX_ARCHIVE_BYTES) {
-      throw new IOException("kd2 archive size out of bounds");
+    Path realParent = resolveRealDirectory(parent, "kd2 archive parent must be a real directory");
+    Path candidate = realParent.resolve(fileName).normalize();
+    if (!realParent.equals(candidate.getParent())) {
+      throw new IOException("kd2 archive file not found");
     }
-    Path scratch = Files.createTempDirectory("p18-decode-");
-    try {
-      var zstd = new ReplayCompression(compressor, scratch);
-      return decodeWithCompression(archive, fileSize, zstd);
-    } finally {
-      cleanupScratch(scratch);
+    Path realArchive = verifyRegularArchiveNoFollow(candidate, realParent);
+    return decodeVerifiedArchive(realArchive, compressor);
+  }
+
+  public static DecodedReplay decodeInRoot(Path archiveRoot, Path archive, Path compressor)
+      throws IOException {
+    Objects.requireNonNull(archiveRoot, "archive root required");
+    Objects.requireNonNull(archive, "archive path required");
+    Objects.requireNonNull(compressor, "compressor path required");
+    Path realRoot = resolveRealDirectory(archiveRoot, "kd2 archive root must be a real directory");
+    Path normalized = archive.toAbsolutePath().normalize();
+    Path parent = normalized.getParent();
+    Path fileName = normalized.getFileName();
+    if (parent == null || fileName == null) {
+      throw new IOException("kd2 archive path escapes root");
+    }
+    Path realParent = resolveRealDirectory(parent, "kd2 archive parent must be a real directory");
+    if (!realRoot.equals(realParent)) {
+      throw new IOException("kd2 archive path escapes root");
+    }
+    Path candidate = realRoot.resolve(fileName).normalize();
+    if (!realRoot.equals(candidate.getParent()) || !candidate.startsWith(realRoot)) {
+      throw new IOException("kd2 archive path escapes root");
+    }
+    Path realArchive = verifyRegularArchiveNoFollow(candidate, realRoot);
+    return decodeVerifiedArchive(realArchive, compressor);
+  }
+
+  private static Path resolveRealDirectory(Path directory, String errorMessage) throws IOException {
+    Path normalized = directory.toAbsolutePath().normalize();
+    if (Files.isSymbolicLink(normalized)
+        || !Files.isDirectory(normalized, LinkOption.NOFOLLOW_LINKS)) {
+      throw new IOException(errorMessage);
+    }
+    return normalized.toRealPath();
+  }
+
+  private static Path verifyRegularArchiveNoFollow(Path candidate, Path expectedParent)
+      throws IOException {
+    BasicFileAttributes attrs =
+        Files.readAttributes(candidate, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      throw new IOException("kd2 archive file not found");
+    }
+    Path realArchive = candidate.toRealPath();
+    if (!realArchive.equals(candidate) || !expectedParent.equals(realArchive.getParent())) {
+      throw new IOException("kd2 archive path escapes root");
+    }
+    return realArchive;
+  }
+
+  private static DecodedReplay decodeVerifiedArchive(Path realArchive, Path compressor)
+      throws IOException {
+    try (FileChannel channel =
+        FileChannel.open(realArchive, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+      long fileSize = channel.size();
+      if (fileSize < HEADER_BYTES + 4L || fileSize > MAX_ARCHIVE_BYTES) {
+        throw new IOException("kd2 archive size out of bounds");
+      }
+      Path scratch = Files.createTempDirectory("p18-decode-");
+      try {
+        var zstd = new ReplayCompression(compressor, scratch);
+        return decodeWithCompression(channel, fileSize, zstd);
+      } finally {
+        cleanupScratch(scratch);
+      }
     }
   }
 
   private static DecodedReplay decodeWithCompression(
-      Path archive, long fileSize, ReplayCompression zstd) throws IOException {
-    try (var raf = new RandomAccessFile(archive.toFile(), "r")) {
-      Header header = parseHeader(raf, fileSize);
-      List<BlockEntry> entries = parseIndex(raf, header);
-      int[][][] allFrames = new int[header.frames()][][];
-      int cursor = 0;
-      for (BlockEntry entry : entries) {
-        int[][][] blockFrames = readAndDecodeBlock(raf, zstd, header.tracks(), entry);
-        System.arraycopy(blockFrames, 0, allFrames, cursor, blockFrames.length);
-        cursor += blockFrames.length;
-      }
-      if (cursor != header.frames()) {
-        throw new IOException("kd2 decoded frame count mismatch");
-      }
-      return new DecodedReplay(header, allFrames);
+      FileChannel channel, long fileSize, ReplayCompression zstd) throws IOException {
+    Header header = parseHeader(channel, fileSize);
+    List<BlockEntry> entries = parseIndex(channel, header);
+    int[][][] allFrames = new int[header.frames()][][];
+    int cursor = 0;
+    for (BlockEntry entry : entries) {
+      int[][][] blockFrames = readAndDecodeBlock(channel, zstd, header.tracks(), entry);
+      System.arraycopy(blockFrames, 0, allFrames, cursor, blockFrames.length);
+      cursor += blockFrames.length;
     }
+    if (cursor != header.frames()) {
+      throw new IOException("kd2 decoded frame count mismatch");
+    }
+    return new DecodedReplay(header, allFrames);
   }
 
-  private static Header parseHeader(RandomAccessFile raf, long fileSize) throws IOException {
+  private static Header parseHeader(FileChannel channel, long fileSize) throws IOException {
+    ByteBuffer buf = ByteBuffer.allocate(HEADER_BYTES);
+    readFully(channel, 0L, buf);
+    buf.flip();
     byte[] magic = new byte[FILE_MAGIC.length];
-    raf.readFully(magic);
+    buf.get(magic);
     if (!Arrays.equals(magic, FILE_MAGIC)) {
       throw new IOException("invalid kd2 file magic");
     }
-    int sourceOrd = raf.readUnsignedByte();
+    int sourceOrd = Byte.toUnsignedInt(buf.get());
     MatchReplayArchiveService.Source[] sources = MatchReplayArchiveService.Source.values();
     if (sourceOrd >= sources.length) {
       throw new IOException("invalid kd2 source ordinal");
     }
-    int tracks = raf.readUnsignedByte();
-    int rate = raf.readUnsignedShort();
-    int channels = raf.readUnsignedByte();
-    int reserved = raf.readUnsignedByte();
-    int span = raf.readUnsignedShort();
-    int totalFrames = raf.readInt();
-    int blockCount = raf.readInt();
-    long indexOffset = raf.readLong();
+    int tracks = Byte.toUnsignedInt(buf.get());
+    int rate = Short.toUnsignedInt(buf.getShort());
+    int channels = Byte.toUnsignedInt(buf.get());
+    int reserved = Byte.toUnsignedInt(buf.get());
+    int span = Short.toUnsignedInt(buf.getShort());
+    int totalFrames = buf.getInt();
+    int blockCount = buf.getInt();
+    long indexOffset = buf.getLong();
     validateHeaderFields(
         tracks, rate, channels, reserved, span, totalFrames, blockCount, indexOffset, fileSize);
     return new Header(
@@ -135,17 +205,25 @@ public final class ReplayBlockDecoder {
     }
   }
 
-  private static List<BlockEntry> parseIndex(RandomAccessFile raf, Header header)
+  private static List<BlockEntry> parseIndex(FileChannel channel, Header header)
       throws IOException {
-    raf.seek(header.indexOffset());
-    if (raf.readInt() != INDEX_MAGIC) {
+    ByteBuffer magicBuf = ByteBuffer.allocate(4);
+    readFully(channel, header.indexOffset(), magicBuf);
+    magicBuf.flip();
+    if (magicBuf.getInt() != INDEX_MAGIC) {
       throw new IOException("invalid kd2 index magic");
     }
     var entries = new ArrayList<BlockEntry>(header.blockCount());
+    ByteBuffer entryBuf = ByteBuffer.allocate(INDEX_ENTRY_BYTES);
+    long position = header.indexOffset() + 4L;
     long minOffset = HEADER_BYTES;
     long totalFrames = 0;
     for (int i = 0; i < header.blockCount(); i++) {
-      BlockEntry entry = readIndexEntry(raf, header, minOffset);
+      entryBuf.clear();
+      readFully(channel, position, entryBuf);
+      entryBuf.flip();
+      position += INDEX_ENTRY_BYTES;
+      BlockEntry entry = readIndexEntry(entryBuf, header, minOffset);
       entries.add(entry);
       minOffset = entry.offset() + entry.compressed();
       totalFrames += entry.frames();
@@ -159,14 +237,14 @@ public final class ReplayBlockDecoder {
     return entries;
   }
 
-  private static BlockEntry readIndexEntry(RandomAccessFile raf, Header header, long minOffset)
+  private static BlockEntry readIndexEntry(ByteBuffer buf, Header header, long minOffset)
       throws IOException {
-    long offset = raf.readLong();
-    int compressed = raf.readInt();
-    int raw = raf.readInt();
-    int crc = raf.readInt();
-    int frames = raf.readUnsignedShort();
-    int reserved = raf.readUnsignedShort();
+    long offset = buf.getLong();
+    int compressed = buf.getInt();
+    int raw = buf.getInt();
+    int crc = buf.getInt();
+    int frames = Short.toUnsignedInt(buf.getShort());
+    int reserved = Short.toUnsignedInt(buf.getShort());
     if (reserved != 0) {
       throw new IOException("kd2 index entry reserved bytes non-zero");
     }
@@ -187,11 +265,10 @@ public final class ReplayBlockDecoder {
   }
 
   private static int[][][] readAndDecodeBlock(
-      RandomAccessFile raf, ReplayCompression zstd, int tracks, BlockEntry entry)
+      FileChannel channel, ReplayCompression zstd, int tracks, BlockEntry entry)
       throws IOException {
     byte[] compressed = new byte[entry.compressed()];
-    raf.seek(entry.offset());
-    raf.readFully(compressed);
+    readFully(channel, entry.offset(), ByteBuffer.wrap(compressed));
     byte[] raw = zstd.decompress(compressed, entry.raw());
     var crc = new CRC32();
     crc.update(raw);
@@ -199,6 +276,18 @@ public final class ReplayBlockDecoder {
       throw new IOException("kd2 block crc32 mismatch");
     }
     return decodeBlock(raw, tracks, entry.frames());
+  }
+
+  private static void readFully(FileChannel channel, long position, ByteBuffer dst)
+      throws IOException {
+    long offset = position;
+    while (dst.hasRemaining()) {
+      int read = channel.read(dst, offset);
+      if (read < 0) {
+        throw new EOFException("unexpected end of kd2 archive");
+      }
+      offset += read;
+    }
   }
 
   public static int[][][] decodeBlock(byte[] raw, int tracks, int expectedFrames)
