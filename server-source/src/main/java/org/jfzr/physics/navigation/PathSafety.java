@@ -8,8 +8,10 @@ package org.jfzr.physics.navigation;
 import java.math.BigDecimal;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -28,14 +30,38 @@ public final class PathSafety {
     }
 
     public static boolean segmentInDomain(NavigationMesh mesh, Point2 start, Point2 finish) {
+        return !reachableFinishFaces(mesh, start, finish, null).isEmpty();
+    }
+
+    static Set<Triangle> reachableFinishFaces(NavigationMesh mesh, Point2 start, Point2 finish,
+                                              Collection<Triangle> allowedStartFaces) {
         Map<Triangle, Interval> intervals = collectFaceIntervals(mesh, start, finish);
-        List<Triangle> startFaces = facesAtEndpoint(intervals, Fraction.ZERO);
+        List<Triangle> startFaces = filterAllowedFaces(facesAtEndpoint(intervals, Fraction.ZERO), allowedStartFaces);
         List<Triangle> finishFaces = facesAtEndpoint(intervals, Fraction.ONE);
         if (startFaces.isEmpty() || finishFaces.isEmpty()) {
-            return false;
+            return Set.of();
         }
-        Set<Triangle> reachable = reachableFaces(mesh, intervals, startFaces.getFirst());
-        return reachable.containsAll(startFaces) && reachable.containsAll(finishFaces);
+        Set<Triangle> reachable = reachableFaces(mesh, intervals, startFaces);
+        Set<Triangle> reachedFinish = new LinkedHashSet<>();
+        for (Triangle face : finishFaces) {
+            if (reachable.contains(face)) {
+                reachedFinish.add(face);
+            }
+        }
+        return Set.copyOf(reachedFinish);
+    }
+
+    private static List<Triangle> filterAllowedFaces(List<Triangle> candidates, Collection<Triangle> allowedFaces) {
+        if (allowedFaces == null) {
+            return candidates;
+        }
+        List<Triangle> filtered = new ArrayList<>();
+        for (Triangle face : candidates) {
+            if (allowedFaces.contains(face)) {
+                filtered.add(face);
+            }
+        }
+        return filtered;
     }
 
     private static Map<Triangle, Interval> collectFaceIntervals(NavigationMesh mesh, Point2 start, Point2 finish) {
@@ -63,11 +89,14 @@ public final class PathSafety {
     }
 
     private static Set<Triangle> reachableFaces(NavigationMesh mesh, Map<Triangle, Interval> intervals,
-                                                Triangle seed) {
+                                                Collection<Triangle> seeds) {
         Set<Triangle> visited = new HashSet<>();
         ArrayDeque<Triangle> queue = new ArrayDeque<>();
-        visited.add(seed);
-        queue.add(seed);
+        for (Triangle seed : seeds) {
+            if (visited.add(seed)) {
+                queue.addLast(seed);
+            }
+        }
         while (!queue.isEmpty()) {
             enqueueAdjacentFaces(mesh, intervals, queue.removeFirst(), visited, queue);
         }
@@ -154,10 +183,16 @@ public final class PathSafety {
         if (!Double.isFinite(radius) || radius < 0 || path.isEmpty()) {
             throw new IllegalArgumentException("Radius and path must be valid");
         }
-        for (int index = 0; index < path.size(); index++) {
-            Point2 start = path.get(Math.max(0, index - 1));
+        Point2 first = path.getFirst();
+        Set<Triangle> activeFaces = reachableFinishFaces(mesh, first, first, null);
+        if (activeFaces.isEmpty() || !clearsWalls(mesh, first, first, radius)) {
+            return false;
+        }
+        for (int index = 1; index < path.size(); index++) {
+            Point2 start = path.get(index - 1);
             Point2 finish = path.get(index);
-            if (!segmentInDomain(mesh, start, finish) || !clearsWalls(mesh, start, finish, radius)) {
+            activeFaces = reachableFinishFaces(mesh, start, finish, activeFaces);
+            if (activeFaces.isEmpty() || !clearsWalls(mesh, start, finish, radius)) {
                 return false;
             }
         }

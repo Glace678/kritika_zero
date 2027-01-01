@@ -36,7 +36,10 @@ public final class L039PinchPointBypassTest {
         verifyConstrainedDelaunayKeepFacesPinchBlocked();
         verifyLegitimateInteriorVertexFanAndBoundaryTangency();
         verifyDetourAvoidsPinchPoint();
-        System.out.println("L039PinchPointBypassTest passed: all 6 scenarios verified");
+        verifyPinchPointEndpointsAllowedInSameSector();
+        verifySameSectorBounceAllowedAndCrossSectorBlocked();
+        verifyPinchPointStartDetoursAroundHoleInSameSector();
+        System.out.println("L039PinchPointBypassTest passed: all 9 scenarios verified");
     }
 
     /** 用例 1：2x2 棋盘格对角穿越必须被拦截。 */
@@ -157,6 +160,76 @@ public final class L039PinchPointBypassTest {
         require(path.size() > 2, "有外部走廊时 ShortestPath 必须绕行而非直穿夹点");
         require(!path.contains(point(1, 1)), "绕行路径不得借夹点顶点偷渡");
         require(PathSafety.hasClearance(mesh, path, 0), "合法绕行路径必须通过零半径净空校验");
+    }
+
+    /** 用例 7：2x2 棋盘格左下格贴夹点进入、离开与原地停驻必须全部放行。 */
+    private static void verifyPinchPointEndpointsAllowedInSameSector() {
+        NavigationMesh mesh = checkerboardMesh();
+        Point2 insideSw = point(0.2, 0.2);
+        Point2 pinch = point(1.0, 1.0);
+
+        require(PathSafety.segmentInDomain(mesh, insideSw, pinch), "左下格贴夹点进入应通过 segmentInDomain");
+        require(PathSafety.segmentInDomain(mesh, pinch, insideSw), "从夹点离开进入左下格应通过 segmentInDomain");
+        require(PathSafety.segmentInDomain(mesh, pinch, pinch), "夹点原地停驻应通过 segmentInDomain");
+
+        require(PathSafety.hasClearance(mesh, List.of(insideSw, pinch), 0), "左下格贴夹点进入应通过 hasClearance");
+        require(PathSafety.hasClearance(mesh, List.of(pinch, insideSw), 0), "从夹点离开进入左下格应通过 hasClearance");
+        require(PathSafety.hasClearance(mesh, List.of(pinch, pinch), 0), "夹点原地停驻应通过 hasClearance");
+
+        require(ShortestPath.find(mesh, insideSw, pinch).equals(List.of(insideSw, pinch)),
+            "左下格贴夹点进入 ShortestPath 应返回 2 点路径");
+        require(ShortestPath.find(mesh, pinch, insideSw).equals(List.of(pinch, insideSw)),
+            "从夹点离开进入左下格 ShortestPath 应返回 2 点路径");
+        require(ShortestPath.find(mesh, pinch, pinch).equals(List.of(pinch)),
+            "夹点原地停驻 ShortestPath 应返回 1 点路径");
+    }
+
+    /** 用例 8：同扇区经夹点折返必须放行，跨扇区两段及停驻后再跨扇区偷渡必须继续拦截。 */
+    private static void verifySameSectorBounceAllowedAndCrossSectorBlocked() {
+        NavigationMesh mesh = checkerboardMesh();
+        Point2 swA = point(0.2, 0.2);
+        Point2 swB = point(0.8, 0.2);
+        Point2 pinch = point(1.0, 1.0);
+        Point2 ne = point(1.8, 1.8);
+
+        require(PathSafety.hasClearance(mesh, List.of(swA, pinch, swB), 0),
+            "同扇区经夹点折返应通过 hasClearance");
+        require(!PathSafety.hasClearance(mesh, List.of(swA, pinch, ne), 0),
+            "跨扇区经夹点两段折线偷渡必须被 hasClearance 拒绝");
+        require(!PathSafety.hasClearance(mesh, List.of(pinch, swA, pinch, ne), 0),
+            "夹点起点进入左下格后再经夹点跨扇区偷渡必须被 hasClearance 拒绝");
+        require(!PathSafety.hasClearance(mesh, List.of(swA, pinch, pinch, ne), 0),
+            "进入夹点原地停驻后再跨扇区偷渡必须被 hasClearance 拒绝");
+    }
+
+    /** 用例 9：从夹点出发绕过洞口到达同扇区非直视终点的 ShortestPath 必须可达且通过净空校验。 */
+    private static void verifyPinchPointStartDetoursAroundHoleInSameSector() {
+        List<Point2> exterior = List.of(point(0, 0), point(10, 0), point(10, 10), point(0, 10));
+        List<Point2> hole = List.of(point(2, 2), point(4, 2), point(4, 4), point(2, 4));
+        Point2 pinch = point(5, 5);
+        List<Edge> crossConstraints = List.of(
+            new Edge(point(0, 5), pinch),
+            new Edge(pinch, point(10, 5)),
+            new Edge(point(5, 0), pinch),
+            new Edge(pinch, point(5, 10)));
+        NavigationMesh full = ConstrainedDelaunay.build(exterior, List.of(hole), crossConstraints);
+        NavigationMesh pinchedWithHole = full.keepFaces(triangle -> {
+            Point2 c = triangle.centroid();
+            return (c.x() < 5.0 && c.y() < 5.0) || (c.x() > 5.0 && c.y() > 5.0);
+        });
+        Point2 swHiddenTarget = point(1, 1);
+        Point2 neTarget = point(8, 8);
+
+        require(!PathSafety.segmentInDomain(pinchedWithHole, pinch, swHiddenTarget),
+            "夹点到洞口对侧目标不应直线可见");
+        List<Point2> detour = ShortestPath.find(pinchedWithHole, pinch, swHiddenTarget);
+        require(detour.size() > 2, "从夹点出发绕过洞口到达同扇区非直视终点应返回多段绕行路径");
+        require(detour.getFirst().equals(pinch) && detour.getLast().equals(swHiddenTarget),
+            "绕行路径起终点必须与查询一致");
+        require(PathSafety.hasClearance(pinchedWithHole, detour, 0),
+            "夹点出发绕洞路径必须通过零半径净空校验");
+        require(ShortestPath.find(pinchedWithHole, swHiddenTarget, neTarget).isEmpty(),
+            "存在洞口的双扇区夹点仍不得允许跨扇区寻路");
     }
 
     private static NavigationMesh checkerboardMesh() {
