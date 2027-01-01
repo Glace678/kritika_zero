@@ -939,6 +939,7 @@ public final class VillagePositionStream {
     }
     float[] pos = session.scenePosition();
     if (!canBroadcast(session)
+        || !validPoint(pos)
         || (!session.villageEntry() && session.stageRoom() == null)) {
       if (movementGrid.contains(session)) {
         movementGrid.remove(session);
