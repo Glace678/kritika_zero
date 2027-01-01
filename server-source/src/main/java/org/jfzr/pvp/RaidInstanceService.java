@@ -1148,180 +1148,6 @@ public final class RaidInstanceService {
     }
   }
 
-  private static void handleUnregisterRequester(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
-    if (characterId <= 0) {
-      overrides.put("Result", 1);
-      return;
-    }
-    int raidSerial = body.length >= 4 ? (int) new PacketReader(body).u32() : -1;
-    int deleted = dao.runAtomic(true, conn -> {
-      if (!PvpMatchService.hasTable(conn, "raid_join_requester")) {
-        return 0;
-      }
-      return RaidInstanceStore.deleteJoinRequesterCount(conn, characterId, raidSerial);
-    });
-    overrides.put("Result", deleted > 0 ? 0 : 1);
-  }
-
-  private static void handleRequestJoinRaid(
-      P12WaveStateDao dao, int characterId, long accountId, String account,
-      byte[] body, Map<String, Object> overrides) {
-    int raidSerial = body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
-    int classType = body.length >= 8 ? (int) new PacketReader(body, 4).u32() : 1;
-    if (characterId <= 0 || raidSerial <= 0) {
-      overrides.put("RaidSerial", raidSerial);
-      overrides.put("Result", 1);
-      overrides.put("ConditionResult", 1);
-      return;
-    }
-    String wk = weekKey(Instant.now());
-    RaidInstanceStore.RaidDetail detail = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
-      RaidInstanceStore.RaidDetail raid = RaidInstanceStore.loadRaidDetail(conn, raidSerial);
-      if (raid == null || !"RECRUITING".equals(raid.state()) || !raid.isRecruit()) {
-        return null;
-      }
-      if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0
-          || RaidInstanceStore.isLockedOut(conn, characterId, raid.regionId(), wk)) {
-        return null;
-      }
-      if (RaidInstanceStore.countMembers(conn, raidSerial) >= resolveMaxMembers(raid.regionId())) {
-        return null;
-      }
-      int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
-      RaidInstanceStore.upsertJoinRequester(
-          conn, raidSerial, characterId, accountId, account, raid.regionId(),
-          lvl, classType, System.currentTimeMillis());
-      return raid;
-    });
-    overrides.put("RaidSerial", raidSerial);
-    overrides.put("Result", detail != null ? 0 : 1);
-    overrides.put("ConditionResult", detail != null ? 0 : 1);
-    overrides.put("PlayerId", account);
-    overrides.put("OidPlayer", (long) characterId);
-    overrides.put("OidAccount", accountId);
-    overrides.put("ClassType", classType);
-    if (detail != null) {
-      overrides.put("RegionId", detail.regionId());
-      overrides.put("CurrentStep", (long) detail.currentPhase());
-    }
-  }
-
-  private static void handleInviteRequester(
-      P12WaveStateDao dao, int leaderId, long leaderAccountId, String leaderName,
-      byte[] body, Map<String, Object> overrides) {
-    int targetId = readTargetId(body);
-    if (leaderId <= 0 || targetId <= 0 || targetId == leaderId) {
-      overrides.put("Result", 1);
-      overrides.put("ConditionResult", 1);
-      return;
-    }
-    String wk = weekKey(Instant.now());
-    RaidInstanceStore.RaidDetail raid = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
-      int active = RaidInstanceStore.findActiveRaid(conn, leaderId);
-      if (active <= 0) {
-        return null;
-      }
-      RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
-      if (detail == null || detail.leaderId() != leaderId || !"RECRUITING".equals(detail.state())) {
-        return null;
-      }
-      RaidInstanceStore.RequesterRecord seeker = RaidInstanceStore.loadJoinRequester(conn, 0, targetId);
-      if (seeker == null) {
-        seeker = RaidInstanceStore.loadJoinRequester(conn, active, targetId);
-      }
-      if (seeker == null || RaidInstanceStore.findActiveRaid(conn, targetId) > 0
-          || RaidInstanceStore.isLockedOut(conn, targetId, detail.regionId(), wk)) {
-        return null;
-      }
-      if (RaidInstanceStore.countMembers(conn, active) >= resolveMaxMembers(detail.regionId())) {
-        return null;
-      }
-      long now = System.currentTimeMillis();
-      RaidInstanceStore.upsertJoinInvite(
-          conn, active, targetId, leaderId, leaderAccountId, leaderName,
-          detail.regionId(), now, now + INVITE_TTL_MS);
-      return detail;
-    });
-    if (raid != null) {
-      emitEvent(RaidEventType.INVITED, raid.raidSerial(), leaderId, targetId, raid.regionId());
-    }
-    overrides.put("RaidSerial", raid != null ? raid.raidSerial() : 0);
-    overrides.put("Result", raid != null ? 0 : 1);
-    overrides.put("ConditionResult", raid != null ? 0 : 1);
-    overrides.put("PlayerId", leaderName);
-    overrides.put("OidPlayer", (long) leaderId);
-    overrides.put("OidAccount", leaderAccountId);
-    if (raid != null) {
-      overrides.put("RegionId", raid.regionId());
-      overrides.put("CurrentStep", (long) raid.currentPhase());
-    }
-  }
-
-  private static void handleAnswerJoinRaid(
-      P12WaveStateDao dao, int leaderId, byte[] body, Map<String, Object> overrides) {
-    int[] parsed = readTargetAndFlag(body);
-    int targetId = parsed[0];
-    int answerType = parsed[1];
-    if (leaderId <= 0 || targetId <= 0 || answerType < 0) {
-      overrides.put("Result", 1);
-      return;
-    }
-    boolean accept = answerType != 0;
-    RaidInstanceStore.RequesterRecord req = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
-      int active = RaidInstanceStore.findActiveRaid(conn, leaderId);
-      if (active <= 0) {
-        return null;
-      }
-      RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
-      if (detail == null || detail.leaderId() != leaderId || !"RECRUITING".equals(detail.state())) {
-        return null;
-      }
-      RaidInstanceStore.RequesterRecord found = RaidInstanceStore.loadJoinRequester(conn, active, targetId);
-      if (found != null && !accept) {
-        RaidInstanceStore.deleteJoinRequesterCount(conn, targetId, active);
-      }
-      return found;
-    });
-    if (req == null) {
-      overrides.put("Result", 1);
-      return;
-    }
-    if (!accept) {
-      overrides.put("Result", 0);
-      overrides.put("AnswerType", 0);
-      overrides.put("RaidSerial", req.raidSerial());
-      overrides.put("AcceptedOidPlayer", 0L);
-      return;
-    }
-    String wk = weekKey(Instant.now());
-    boolean joined = joinRaid(
-        dao, req.raidSerial(), req.characterId(), req.accountId(), req.playerName(), req.classType(), wk);
-    if (!joined) {
-      overrides.put("Result", 1);
-      overrides.put("RaidSerial", req.raidSerial());
-      return;
-    }
-    dao.runAtomic(true, conn -> {
-      RaidInstanceStore.deleteJoinRequester(conn, req.characterId());
-      RaidInstanceStore.deleteAllInvitesForCharacter(conn, req.characterId());
-      return null;
-    });
-    overrides.put("Result", 0);
-    overrides.put("AnswerType", 1);
-    overrides.put("RaidSerial", req.raidSerial());
-    overrides.put("AcceptedOidPlayer", (long) req.characterId());
-    overrides.put("OidPlayer", (long) req.characterId());
-    overrides.put("OidAccount", req.accountId());
-    overrides.put("PlayerId", req.playerName());
-    overrides.put("ClassType", req.classType());
-    overrides.put("Level", (long) req.level());
-    overrides.put("MemberState", 1);
-  }
-
   private static void handleAnswerRequesterInvite(
       P12WaveStateDao dao, int characterId, long accountId, String account,
       byte[] body, Map<String, Object> overrides) {
@@ -1411,76 +1237,6 @@ public final class RaidInstanceService {
     overrides.put("ClassType", added != null ? added.classType() : 1);
     overrides.put("Level", added != null ? (long) added.level() : 1L);
     overrides.put("MemberState", added != null ? added.wireMemberState() : 1);
-  }
-
-  private static boolean handleManagementPackets(
-      P12WaveStateDao dao, int characterId, long accountId, String account,
-      int op, byte[] body, Map<String, Object> overrides) {
-    if (op == OP_EDIT_RAID) {
-      handleEditRaid(dao, characterId, body, overrides);
-      return true;
-    }
-    if (op == OP_CHANGE_LEADER) {
-      handleChangeLeader(dao, characterId, body, overrides);
-      return true;
-    }
-    if (op == OP_SET_RAID_PARTY) {
-      handleSetRaidParty(dao, characterId, body, overrides);
-      return true;
-    }
-    if (op == OP_KICK_MEMBER) {
-      handleKickMember(dao, characterId, body, overrides);
-      return true;
-    }
-    if (op == OP_ANSWER_KICK) {
-      handleAnswerKick(dao, characterId, body, overrides);
-      return true;
-    }
-    if (op == OP_CANCEL_KICK) {
-      handleCancelKick(dao, characterId, overrides);
-      return true;
-    }
-    if (op == OP_REMOVE_TIMEOUT) {
-      handleRemoveTimeoutMembers(dao, characterId, body, overrides);
-      return true;
-    }
-    if (op == OP_AUTO_JOIN_DELAY) {
-      handleAutoJoinDelay(dao, characterId, body, overrides);
-      return true;
-    }
-    if (op == OP_UPDATE_MEMBER_INFO) {
-      handleUpdateMemberInfo(dao, characterId, body, overrides);
-      return true;
-    }
-    return false;
-  }
-
-  private static void handleEditRaid(
-      P12WaveStateDao dao, int actorId, byte[] body, Map<String, Object> overrides) {
-    String title = PvpPacketHandler.tryReadWideString(body, 0);
-    if (actorId <= 0 || title.isEmpty() || title.length() > MAX_TITLE_LENGTH) {
-      overrides.put("Result", 1);
-      overrides.put("Title", "");
-      overrides.put("IsRecruit", false);
-      return;
-    }
-    boolean isRecruit = readTrailingBoolAfterWstr(body, true);
-    int updatedRaid = dao.runAtomic(true, conn -> {
-      RaidInstanceStore.ensureSchema(conn);
-      int active = RaidInstanceStore.findActiveRaid(conn, actorId);
-      if (active <= 0) {
-        return 0;
-      }
-      boolean ok = RaidInstanceStore.editRaid(
-          conn, active, actorId, title, isRecruit, System.currentTimeMillis());
-      return ok ? active : 0;
-    });
-    if (updatedRaid > 0) {
-      emitEvent(RaidEventType.EDITED, updatedRaid, actorId, 0, title);
-    }
-    overrides.put("Result", updatedRaid > 0 ? 0 : 1);
-    overrides.put("Title", updatedRaid > 0 ? title : "");
-    overrides.put("IsRecruit", updatedRaid > 0 && isRecruit);
   }
 
   private static void handleChangeLeader(
@@ -1937,41 +1693,6 @@ public final class RaidInstanceService {
     overrides.put("Result", rejoinedSerial > 0 ? 0 : 1);
     overrides.put("RaidSerial", rejoinedSerial);
     overrides.put("OidPlayer", rejoinedSerial > 0 ? (long) characterId : 0L);
-  }
-
-  private static void handleRequestSimpleInfo(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
-    int reqSerial = body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
-    try (Connection conn = dao.database().open()) {
-      if (!hasRaidTable(conn)) {
-        overrides.put("Result", 1);
-        overrides.put("Serial", 0);
-        overrides.put("Title", "");
-        return;
-      }
-      int targetSerial = reqSerial > 0 ? reqSerial : RaidInstanceStore.findActiveRaid(conn, characterId);
-      if (targetSerial <= 0) {
-        overrides.put("Result", 1);
-        overrides.put("Serial", 0);
-        overrides.put("Title", "");
-        return;
-      }
-      RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, targetSerial);
-      if (detail == null) {
-        overrides.put("Result", 1);
-        overrides.put("Serial", 0);
-        overrides.put("Title", "");
-        return;
-      }
-      List<RaidInstanceStore.MemberDetail> members = RaidInstanceStore.loadMemberDetails(conn, targetSerial);
-      overrides.put("Result", 0);
-      overrides.put("Serial", detail.raidSerial());
-      overrides.put("Title", detail.title());
-      overrides.put("Members", encodeMembersPayload(members));
-      overrides.put("MemberCount", members.size());
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to load raid simple info", failure);
-    }
   }
 
   private static void handleUpdateMemberInfo(
@@ -2473,7 +2194,7 @@ public final class RaidInstanceService {
       case OP_UPDATE_MEMBER_INFO -> handleUpdateMemberInfo(dao, characterId, body, overrides);
       case OP_REQ_SIMPLE_INFO -> handleSimpleInfoOpcode(dao, body, overrides);
       case OP_REG_REQUESTER -> handleRegisterRequester(dao, characterId, accountId, account, body, overrides);
-      case OP_UNREG_REQUESTER -> handleUnregisterRequester(dao, characterId, body, overrides);
+      case OP_UNREG_REQUESTER -> handleUnregisterRequesterOpcode(dao, characterId, body, overrides);
       case OP_REQ_JOIN_RAID -> handleRequestJoinRaidOpcode(dao, characterId, accountId, account, body, overrides);
       case OP_INVITE_REQUESTER -> handleInviteRequesterOpcode(dao, characterId, accountId, account, body, overrides);
       case OP_ANSWER_REQUESTER -> handleAnswerRequesterInvite(dao, characterId, accountId, account, body, overrides);
@@ -2507,119 +2228,6 @@ public final class RaidInstanceService {
     overrides.put("Title", ok && req.valid() ? req.title() : "");
     overrides.put("IsRecruit", ok && req.valid() && req.isRecruit());
     overrides.put("BlockExpiration", 0L);
-  }
-
-  private static void handleKickOpcode(
-      P12WaveStateDao dao, int characterId, int op, byte[] body, Map<String, Object> overrides) {
-    RaidWire.TargetPlayerReq req = RaidWire.decodeTargetPlayer(body);
-    boolean ok = req.valid() && dao.runAtomic(true, conn -> {
-      if (!hasRaidTable(conn)) {
-        return false;
-      }
-      int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
-      if (active <= 0) {
-        return false;
-      }
-      if (op == OP_KICK_MEMBER) {
-        return RaidInstanceStore.kickMember(conn, active, characterId, (int) req.oidPlayer());
-      }
-      RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
-      return info != null && info.leaderId() == characterId
-          && RaidInstanceStore.isMember(conn, active, (int) req.oidPlayer());
-    });
-    overrides.put("Result", ok ? 0 : 1);
-    overrides.put("OidPlayer", req.valid() ? req.oidPlayer() : 0L);
-  }
-
-  private static void handleAnswerKickOpcode(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
-    RaidWire.KickVoteReq req = RaidWire.decodeKickVote(body);
-    boolean ok = req.valid() && dao.runAtomic(true, conn -> {
-      if (!hasRaidTable(conn)) {
-        return false;
-      }
-      int active = RaidInstanceStore.findActiveRaid(conn, characterId);
-      if (active <= 0 || !RaidInstanceStore.isMember(conn, active, (int) req.oidPlayer())) {
-        return false;
-      }
-      if (req.voteResult() == 1) {
-        RaidInstanceStore.kickMember(conn, active, characterId, (int) req.oidPlayer());
-      }
-      return true;
-    });
-    overrides.put("Result", ok ? 0 : 1);
-    overrides.put("VoteResult", ok ? req.voteResult() : 0);
-    overrides.put("OidPlayer", req.valid() ? req.oidPlayer() : 0L);
-  }
-
-  private static void handleSetPartyOpcode(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
-    RaidWire.SetPartyReq req = RaidWire.decodeSetParty(body);
-    boolean ok = req.valid() && dao.runAtomic(true, conn -> {
-      if (!hasRaidTable(conn)) {
-        return false;
-      }
-      int active = RaidInstanceStore.findActiveRaid(conn, characterId);
-      RaidInstanceStore.RaidStateInfo info = active > 0 ? RaidInstanceStore.loadRaidStateInfo(conn, active) : null;
-      return info != null && info.leaderId() == characterId && "RECRUITING".equals(info.state())
-          && RaidInstanceStore.updateMemberParty(conn, active, (int) req.oidPlayer(), req.newPartyType());
-    });
-    overrides.put("Result", ok ? 0 : 1);
-    overrides.put("NewPartyType", ok ? (long) req.newPartyType() : 0L);
-    overrides.put("OidPlayer", req.valid() ? req.oidPlayer() : 0L);
-  }
-
-  private static void handleChangeLeaderOpcode(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
-    RaidWire.TargetPlayerReq req = RaidWire.decodeTargetPlayer(body);
-    int[] serialOut = {0};
-    long newLeaderAccount = !req.valid() ? 0L : dao.runAtomic(true, conn -> {
-      if (!hasRaidTable(conn)) {
-        return 0L;
-      }
-      int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
-      if (active <= 0) {
-        return 0L;
-      }
-      serialOut[0] = active;
-      return RaidInstanceStore.changeLeaderByTarget(
-          conn, active, characterId, req.oidPlayer(), System.currentTimeMillis());
-    });
-    overrides.put("Result", newLeaderAccount > 0L ? 0 : 1);
-    overrides.put("RaidSerial", serialOut[0]);
-    overrides.put("ChangeLeaderOidAccount", newLeaderAccount);
-  }
-
-  private static void handleRemoveTimeoutOpcode(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
-    RaidWire.SerialReq req = RaidWire.decodeOptionalSerial(body);
-    int[] serialOut = {0};
-    List<Integer> removed = !req.valid() ? List.of() : dao.runAtomic(true, conn -> {
-      if (!hasRaidTable(conn)) {
-        return List.of();
-      }
-      int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
-      if (active <= 0) {
-        return List.of();
-      }
-      serialOut[0] = active;
-      return RaidInstanceStore.removeTimeoutMembers(conn, active, System.currentTimeMillis());
-    });
-    overrides.put("RaidSerial", serialOut[0]);
-    overrides.put("TimeoutMembers", RaidWire.encodeTimeoutMembers(removed));
-  }
-
-  private static void handleUpdateMemberInfoOpcode(
-      P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
-    RaidWire.SerialReq req = RaidWire.decodeOptionalSerial(body);
-    List<RaidInstanceStore.MemberRow> members = !req.valid() ? List.of() : dao.runAtomic(false, conn -> {
-      if (!hasRaidTable(conn)) {
-        return List.of();
-      }
-      int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
-      return active > 0 ? RaidInstanceStore.loadMembers(conn, active) : List.of();
-    });
-    overrides.put("UpdateMemberInfos", RaidWire.encodeMembers(members));
   }
 
   private static void handleSimpleInfoOpcode(
@@ -2752,7 +2360,8 @@ public final class RaidInstanceService {
           }
           int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
           RaidInstanceStore.RaidDetail detail = active > 0 ? RaidInstanceStore.loadRaidDetail(conn, active) : null;
-          if (detail == null || detail.leaderId() != characterId || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || SoloRaidDirector.normalizeRegionId(detail.regionId()) == null) {
+          String detailRegion = detail != null ? SoloRaidDirector.normalizeRegionId(detail.regionId()) : null;
+          if (detail == null || detail.leaderId() != characterId || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || detailRegion == null) {
             return RaidActionResult.fail(Math.max(0, active), COND_INVALID_STATE, "Raid is not recruiting");
           }
           int targetId = (int) req.oidPlayer();
@@ -2770,6 +2379,16 @@ public final class RaidInstanceService {
             return RaidActionResult.fail(active, reqCheck.conditionResult(), reqCheck.message());
           }
           RaidInstanceStore.ensureSchema(conn);
+          RaidInstanceStore.RequesterRecord seeker = RaidInstanceStore.loadJoinRequester(conn, 0, targetId);
+          String seekerRegion = seeker != null ? SoloRaidDirector.normalizeRegionId(seeker.regionId()) : null;
+          if (seeker == null || !detailRegion.equals(seekerRegion)) {
+            seeker = RaidInstanceStore.loadJoinRequester(conn, active, targetId);
+            seekerRegion = seeker != null ? SoloRaidDirector.normalizeRegionId(seeker.regionId()) : null;
+          }
+          if (seeker == null || !detailRegion.equals(seekerRegion)) {
+            return RaidActionResult.fail(
+                active, COND_INVALID_STATE, "Target is not registered as a join requester for this region");
+          }
           long now = System.currentTimeMillis();
           RaidInstanceStore.upsertJoinInvite(
               conn, active, targetId, characterId, accountId, account,
@@ -2883,9 +2502,11 @@ public final class RaidInstanceService {
             addedOut[0] = RaidInstanceStore.loadMember(conn, raidSerial, targetId);
             snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);
           }
-          RaidInstanceStore.deleteJoinRequester(conn, targetId, raidSerial, detail.regionId());
           if (req.answerType() == 1) {
+            RaidInstanceStore.deleteJoinRequester(conn, targetId);
             RaidInstanceStore.deleteAllInvitesForCharacter(conn, targetId);
+          } else {
+            RaidInstanceStore.deleteJoinRequester(conn, targetId, raidSerial, detail.regionId());
           }
           return RaidActionResult.ok(raidSerial);
         });
