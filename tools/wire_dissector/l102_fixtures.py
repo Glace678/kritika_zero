@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
+import lzma
 from pathlib import Path
 import socket
 import struct
@@ -17,7 +19,8 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-import l102_pcap_reconstructor as rec
+import l102_lzma_unpacker as lzma_unpacker  # noqa: E402
+import l102_pcap_reconstructor as rec  # noqa: E402
 
 DEFAULT_SERVER_TIME = 4915326323185448665
 
@@ -73,6 +76,72 @@ def build_compressed_container_frame(
     """Build a 0x73DE container frame wrapping an inner 0x55E0 opcode+body."""
     container_body = prefix + struct.pack("<HH", rec.HASH_NETSTREAM, inner_opcode) + inner_body
     return build_wire_frame(outer_opcode, container_body, stream_hash=rec.HASH_COMPRESSED, cipher=cipher)
+
+
+def build_event_config_lzma_body(
+    opcode: int,
+    raw_payload: bytes,
+    props: lzma_unpacker.LzmaProperties | None = None,
+    trailing: bytes = b"",
+    bare: bool = False,
+) -> bytes:
+    """Build an EventConfigurationCodec Raw LZMA payload body."""
+    active_props = props or lzma_unpacker.LOBBY_PREF_PROPS
+    comp_bytes = lzma.compress(raw_payload, format=lzma.FORMAT_RAW, filters=[active_props.to_filter()])
+    buf = (
+        struct.pack("<HI", lzma_unpacker.EVENT_CONFIG_BUFFER_MAGIC, len(comp_bytes))
+        + comp_bytes
+        + struct.pack("<II", len(comp_bytes), len(raw_payload))
+        + active_props.encode()
+        + trailing
+    )
+    if bare:
+        return buf
+    field_name = lzma_unpacker.EVENT_CONFIG_OPCODES[opcode]
+    prefix = struct.pack(
+        "<HHH",
+        lzma_unpacker.opcode_hash16(field_name),
+        lzma_unpacker.EVENT_CONFIG_TYPE_TAG,
+        lzma_unpacker.BUFFER_FIELD_TAG,
+    )
+    return prefix + buf
+
+
+def build_event_config_lzma_frame(
+    opcode: int,
+    raw_payload: bytes,
+    props: lzma_unpacker.LzmaProperties | None = None,
+    trailing: bytes = b"",
+    bare: bool = False,
+    cipher: rec.SboxStreamCipher | None = None,
+) -> bytes:
+    """Build a full wire frame carrying an EventConfigurationCodec Raw LZMA payload."""
+    body = build_event_config_lzma_body(opcode, raw_payload, props=props, trailing=trailing, bare=bare)
+    return build_wire_frame(opcode, body, stream_hash=rec.HASH_NETSTREAM, cipher=cipher)
+
+
+def build_lobby_pref_lzma_body(opcode: int, raw_payload: bytes) -> bytes:
+    """Build a LobbyPreferenceData Base64 Raw LZMA body for 0x80EA (C2S) or 0x0867 (S2C)."""
+    comp_bytes = lzma.compress(
+        raw_payload,
+        format=lzma.FORMAT_RAW,
+        filters=[lzma_unpacker.LOBBY_PREF_PROPS.to_filter()],
+    )
+    envelope = f"{base64.b64encode(comp_bytes).decode('ascii')}|{len(comp_bytes)}|{len(raw_payload)}"
+    text_bytes = envelope.encode("ascii") + b"\x00"
+    if opcode == lzma_unpacker.OP_ACCOUNT_OPTION_C2S:
+        return struct.pack("<H", len(text_bytes)) + text_bytes
+    return struct.pack("<QH", 10001, len(text_bytes)) + text_bytes + struct.pack("<BI", 1, 7)
+
+
+def build_lobby_pref_lzma_frame(
+    opcode: int,
+    raw_payload: bytes,
+    cipher: rec.SboxStreamCipher | None = None,
+) -> bytes:
+    """Build a full wire frame carrying a LobbyPreferenceData Base64 Raw LZMA payload."""
+    body = build_lobby_pref_lzma_body(opcode, raw_payload)
+    return build_wire_frame(opcode, body, stream_hash=rec.HASH_NETSTREAM, cipher=cipher)
 
 
 # ---------------------------------------------------------------------------
@@ -297,6 +366,8 @@ class BenchmarkManifest:
     expected_decoded_frames: int
     expected_anomalies: int
     expected_retransmits: int
+    expected_lzma_frames: int = 0
+    expected_paired_s2c: int = 0
 
 
 def generate_streaming_benchmark_pcap(
@@ -309,20 +380,31 @@ def generate_streaming_benchmark_pcap(
 
     Includes:
     - Gateway (39036) and Game (39035) encrypted sessions with WhoAreYou handshake
-    - Out-of-order TCP segments
-    - TCP retransmissions
-    - 0x73DE compressed container frames
-    - Intentional truncated half-frames on selected sessions
+    - Layer 2 core session pairs (0x712B->0x57B6 LogOn, 0x80EA->0x0867 Base64-LZMA AccountOption)
+    - Layer 1 (16916->23712) and Layer 3 (0x321F->0xAC10) request/response pairs
+    - Real EventConfigurationCodec Raw LZMA frames (0x6C70, 0x8F12) & 0x73DE containers
+    - Out-of-order TCP segments, TCP retransmissions, and truncated half-frames
     """
     bytes_per_session = max(64 * 1024, target_size_bytes // num_sessions)
     pkt_hdr_struct = struct.Struct("<IIII")
     payload_chunk_body = bytes((i & 0xFF) for i in range(1380))
     compressed_inner_body = b"Z" * 1320
 
+    # Pre-compress real Raw LZMA payloads once to keep 100 MB generation fast
+    event_raw_6c70 = (b"event-config-benchmark-6c70|" * 80)
+    event_body_6c70 = build_event_config_lzma_body(0x6C70, event_raw_6c70)
+    event_raw_8f12 = (b"period-event-benchmark-8f12|" * 80)
+    event_body_8f12 = build_event_config_lzma_body(0x8F12, event_raw_8f12, trailing=struct.pack("<I", 7))
+    pref_raw = '{"bgmVolume":80,"cameraShake":true,"bench":true}'.encode("utf-16le")
+    pref_c2s_body = build_lobby_pref_lzma_body(lzma_unpacker.OP_ACCOUNT_OPTION_C2S, pref_raw)
+    pref_s2c_body = build_lobby_pref_lzma_body(lzma_unpacker.OP_ACCOUNT_OPTION_S2C, pref_raw)
+
     total_written = 0
     expected_decoded = 0
     expected_anomalies = 0
     expected_retransmits = 0
+    expected_lzma = 0
+    expected_paired_s2c = 0
     ts_ms = 1_700_000_000_000
 
     with target_path.open("wb", buffering=1024 * 1024) as fp:
@@ -368,25 +450,48 @@ def generate_streaming_benchmark_pcap(
             expected_decoded += 1
             ts_ms += 2
 
+            # Layer 2 core session handshake: 0x712B -> 0x57B6 (LogOn) and 0x80EA -> 0x0867 (Base64-LZMA AccountOption)
+            for req_op, req_body, rsp_op, rsp_body, is_lzma in (
+                (0x712B, b"LOGON_REQ", 0x57B6, b"LOGON_RSP", False),
+                (lzma_unpacker.OP_ACCOUNT_OPTION_C2S, pref_c2s_body, lzma_unpacker.OP_ACCOUNT_OPTION_S2C, pref_s2c_body, True),
+            ):
+                cf = build_wire_frame(req_op, req_body, cipher=c2s_enc)
+                emit_pkt(ts_ms, wrap_link_layer(build_ipv4_packet(client_ip, server_ip, build_tcp_segment(client_port, server_port, c_seq, s_seq, rec.TCP_ACK, cf))))
+                c_seq = (c_seq + len(cf)) & 0xFFFFFFFF
+                ts_ms += 3
+                sf = build_wire_frame(rsp_op, rsp_body, cipher=s2c_enc)
+                emit_pkt(ts_ms, wrap_link_layer(build_ipv4_packet(server_ip, client_ip, build_tcp_segment(server_port, client_port, s_seq, c_seq, rec.TCP_ACK, sf))))
+                s_seq = (s_seq + len(sf)) & 0xFFFFFFFF
+                expected_decoded += 2
+                expected_paired_s2c += 1
+                if is_lzma:
+                    expected_lzma += 2
+                ts_ms += 2
+
             sess_start_bytes = total_written
             frame_idx = 0
             while (total_written - sess_start_bytes) < bytes_per_session:
-                # 1) C2S normal encrypted 0x55E0 frame (RollDice c2s_op=16916 -> s2c_op=23712)
-                c_frame = build_wire_frame(16916, payload_chunk_body, cipher=c2s_enc)
+                # Alternate Layer 1 (16916->23712) and Layer 3 (0x321F->0xAC10) pairs
+                if (frame_idx & 7) == 3:
+                    c2s_op, s2c_op = 0x321F, 0xAC10
+                else:
+                    c2s_op, s2c_op = 16916, 23712
+
+                c_frame = build_wire_frame(c2s_op, payload_chunk_body, cipher=c2s_enc)
                 c_pkt = wrap_link_layer(build_ipv4_packet(client_ip, server_ip, build_tcp_segment(client_port, server_port, c_seq, s_seq, rec.TCP_ACK, c_frame)))
                 c_seq = (c_seq + len(c_frame)) & 0xFFFFFFFF
 
-                # 2) S2C frame: every 8th iteration emit a 0x73DE compressed container frame
+                # S2C frame: every 8th iteration emit a 0x73DE compressed container frame
                 if (frame_idx & 7) == 0:
-                    s_frame = build_compressed_container_frame(23712, compressed_inner_body, cipher=s2c_enc)
+                    s_frame = build_compressed_container_frame(s2c_op, compressed_inner_body, cipher=s2c_enc)
                 else:
-                    s_frame = build_wire_frame(23712, payload_chunk_body, cipher=s2c_enc)
+                    s_frame = build_wire_frame(s2c_op, payload_chunk_body, cipher=s2c_enc)
                 s_pkt = wrap_link_layer(build_ipv4_packet(server_ip, client_ip, build_tcp_segment(server_port, client_port, s_seq, c_seq, rec.TCP_ACK, s_frame)))
                 s_seq = (s_seq + len(s_frame)) & 0xFFFFFFFF
 
                 # Every 16th iteration: inject an out-of-order pair on C2S (2nd frame before 1st)
                 if (frame_idx & 15) == 5:
-                    c_frame2 = build_wire_frame(16916, payload_chunk_body, cipher=c2s_enc)
+                    c_frame2 = build_wire_frame(c2s_op, payload_chunk_body, cipher=c2s_enc)
                     c_pkt2 = wrap_link_layer(build_ipv4_packet(client_ip, server_ip, build_tcp_segment(client_port, server_port, c_seq, s_seq, rec.TCP_ACK, c_frame2)))
                     c_seq = (c_seq + len(c_frame2)) & 0xFFFFFFFF
                     emit_pkt(ts_ms, c_pkt2)
@@ -405,6 +510,18 @@ def generate_streaming_benchmark_pcap(
                 ts_ms += 2
                 emit_pkt(ts_ms, s_pkt)
                 expected_decoded += 1
+                expected_paired_s2c += 1
+
+                # Every 32nd iteration: inject real EventConfigurationCodec Raw LZMA S2C frame (0x6C70 / 0x8F12)
+                if (frame_idx & 31) == 0:
+                    ev_op, ev_body = (0x6C70, event_body_6c70) if ((frame_idx >> 5) & 1) == 0 else (0x8F12, event_body_8f12)
+                    ev_frame = build_wire_frame(ev_op, ev_body, cipher=s2c_enc)
+                    ev_pkt = wrap_link_layer(build_ipv4_packet(server_ip, client_ip, build_tcp_segment(server_port, client_port, s_seq, c_seq, rec.TCP_ACK, ev_frame)))
+                    s_seq = (s_seq + len(ev_frame)) & 0xFFFFFFFF
+                    emit_pkt(ts_ms, ev_pkt)
+                    expected_decoded += 1
+                    expected_lzma += 1
+
                 ts_ms += 1
                 frame_idx += 1
 
@@ -431,4 +548,6 @@ def generate_streaming_benchmark_pcap(
         expected_decoded_frames=expected_decoded,
         expected_anomalies=expected_anomalies,
         expected_retransmits=expected_retransmits,
+        expected_lzma_frames=expected_lzma,
+        expected_paired_s2c=expected_paired_s2c,
     )

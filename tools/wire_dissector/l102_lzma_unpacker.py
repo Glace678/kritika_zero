@@ -13,6 +13,13 @@ from dataclasses import dataclass, field
 import lzma
 from pathlib import Path
 import struct
+import sys
+
+_THIS_DIR = Path(__file__).resolve().parent
+if str(_THIS_DIR) not in sys.path:
+    sys.path.insert(0, str(_THIS_DIR))
+
+from l102_protocol_pairing import DEFAULT_OPCODES_CSV, OpcodeCatalog  # noqa: E402
 
 HEADER_LEN = 6
 MIN_FRAME_LEN = 6
@@ -52,8 +59,6 @@ ERR_UNKNOWN_STREAM_HASH = "ERR_UNKNOWN_STREAM_HASH"
 ERR_LZMA_BOMB_LIMIT = "ERR_LZMA_BOMB_LIMIT"
 ERR_LZMA_PROPS_INVALID = "ERR_LZMA_PROPS_INVALID"
 ERR_LZMA_CORRUPT = "ERR_LZMA_CORRUPT"
-
-DEFAULT_OPCODES_CSV = Path(__file__).resolve().parents[2] / "server-source/src/main/resources/opcodes.csv"
 
 
 @dataclass(frozen=True)
@@ -139,60 +144,6 @@ def opcode_hash16(name: str) -> int:
 BUFFER_FIELD_TAG = opcode_hash16("Buffer")
 
 
-class OpcodeCatalog:
-    """按方向索引 opcodes.csv 的只读目录，供 0x73DE 容器解包做合法性校验。"""
-
-    def __init__(
-        self,
-        c2s: frozenset[int] = frozenset(),
-        s2c: frozenset[int] = frozenset(),
-        other: frozenset[int] = frozenset(),
-    ) -> None:
-        self.c2s = c2s
-        self.s2c = s2c
-        self.all_opcodes = c2s | s2c | other
-
-    @classmethod
-    def load_csv(cls, path: Path | str | None = None) -> OpcodeCatalog:
-        csv_path = Path(path) if path is not None else DEFAULT_OPCODES_CSV
-        buckets: dict[str, set[int]] = {"C2S": set(), "S2C": set(), "OTHER": set()}
-        with csv_path.open("r", encoding="utf-8") as handle:
-            for raw_line in handle:
-                parsed = _parse_opcode_csv_row(raw_line)
-                if parsed is not None:
-                    opcode, direction = parsed
-                    key = direction if direction in ("C2S", "S2C") else "OTHER"
-                    buckets[key].add(opcode)
-        return cls(frozenset(buckets["C2S"]), frozenset(buckets["S2C"]), frozenset(buckets["OTHER"]))
-
-    def contains(self, opcode: int, direction: str | None = None) -> bool:
-        if direction is None:
-            return opcode in self.all_opcodes
-        norm = direction.upper()
-        if norm == "C2S":
-            return opcode in self.c2s
-        if norm == "S2C":
-            return opcode in self.s2c
-        return opcode in self.all_opcodes
-
-
-def _parse_opcode_csv_row(raw_line: str) -> tuple[int, str] | None:
-    line = raw_line.strip()
-    if not line or line.startswith("#"):
-        return None
-    fields = line.split(",", 4)
-    if len(fields) < 2:
-        return None
-    code_text = fields[0].strip()
-    if not code_text or code_text.upper() == "TBD":
-        return None
-    opcode = int(code_text, 0)
-    if opcode < 0 or opcode > MAX_FRAME_LEN:
-        return None
-    direction = fields[2].strip().upper() if len(fields) > 2 else ""
-    return opcode, direction
-
-
 def parse_lzma_properties(raw: bytes, stream_offset: int = 0) -> LzmaProperties:
     """严格校验 5 字节 Raw LZMA 属性块，非法参数在调用 lzma 前立即拦截。"""
     if len(raw) != 5:
@@ -210,10 +161,28 @@ def parse_lzma_properties(raw: bytes, stream_offset: int = 0) -> LzmaProperties:
     return LzmaProperties(lc=lc, lp=lp, pb=pb, dict_size=dict_size)
 
 
+def _is_known_inner_opcode(
+    inner_opcode: int,
+    catalog: OpcodeCatalog,
+    direction: str | None,
+    extra_known: object | None,
+) -> bool:
+    if catalog.contains(inner_opcode, direction):
+        return True
+    if extra_known is not None and extra_known.contains(inner_opcode, direction):
+        return True
+    if inner_opcode in EVENT_CONFIG_OPCODES and (
+        direction is None or direction.strip().upper() not in ("C2S", "TOSERVER")
+    ):
+        return True
+    return False
+
+
 def unwrap_0x73de_container(
     frame: bytes,
     catalog: OpcodeCatalog,
     direction: str | None = None,
+    extra_known: object | None = None,
 ) -> tuple[int | None, bytes | None, int | None, bool]:
     """对齐 FrameCodec.unwrapContainer 与 ConnectionHandler.dispatchDecoded 解包 0x73DE。"""
     if len(frame) < MIN_CONTAINER_LEN:
@@ -226,7 +195,7 @@ def unwrap_0x73de_container(
         if frame[offset] != 0xE0 or frame[offset + 1] != 0x55:
             continue
         inner_opcode = struct.unpack_from("<H", frame, offset + 2)[0]
-        if not catalog.contains(inner_opcode, direction):
+        if not _is_known_inner_opcode(inner_opcode, catalog, direction, extra_known):
             return None, None, offset, True
         return inner_opcode, frame[offset + 4 :], offset, False
     return None, None, None, False

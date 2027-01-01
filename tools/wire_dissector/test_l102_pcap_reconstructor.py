@@ -21,7 +21,14 @@ if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
 import l102_fixtures as fix
+import l102_lzma_unpacker as lzma_unpacker
 import l102_pcap_reconstructor as rec
+from l102_protocol_pairing import (
+    OpcodeCatalog,
+    PairingTable,
+    SessionFifoPairer,
+    annotate_jsonl_lines,
+)
 
 RESOURCES_DIR = _THIS_DIR.parents[1] / "server-source" / "src" / "main" / "resources"
 SBOX_DECODE_PATH = RESOURCES_DIR / "sbox_decode.bin"
@@ -52,7 +59,8 @@ class L102PcapReconstructorTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.decode_table = rec.SboxTable.from_file(SBOX_DECODE_PATH)
         cls.encode_table = rec.SboxTable.from_file(SBOX_ENCODE_PATH)
-        cls.catalog = rec.ProtocolCatalog(OPCODES_PATH, SCHEMAS_PATH)
+        cls.catalog = OpcodeCatalog.from_csv(OPCODES_PATH)
+        cls.pairing_table = PairingTable.build(cls.catalog, SCHEMAS_PATH)
 
     def _run_on_bytes(
         self,
@@ -64,6 +72,7 @@ class L102PcapReconstructorTests(unittest.TestCase):
         engine = rec.StreamingPcapReconstructor(
             decode_table=self.decode_table,
             catalog=self.catalog,
+            pairing_table=self.pairing_table,
             filters=filters,
             max_ooo_bytes=max_ooo_bytes,
             diagram_mode=diagram_mode,
@@ -463,10 +472,195 @@ class L102PcapReconstructorTests(unittest.TestCase):
             self.assertEqual(emitted, manifest.expected_decoded_frames + manifest.expected_anomalies)
             self.assertLessEqual(peak_rss_mb, 128.0, f"Peak RSS {peak_rss_mb:.2f} MB exceeded 128 MB cap")
 
-            # Spot-check first & last JSONL lines for valid JSON & 12 mandatory fields
+            # Spot-check JSONL lines for valid JSON, 12 mandatory fields, LZMA decode & 3-layer pairing
+            lzma_ok_count = 0
+            layers_seen: set[int] = set()
             with out_jsonl.open("r", encoding="utf-8") as fp:
                 first_line = json.loads(fp.readline())
                 self.assertTrue(REQUIRED_12_FIELDS.issubset(first_line.keys()))
+                for raw_line in fp:
+                    if '"lzma_format"' in raw_line:
+                        item = json.loads(raw_line)
+                        self.assertNotIn("error_code", item)
+                        self.assertGreater(item["plain_len"], 0)
+                        lzma_ok_count += 1
+                    elif '"pairing_layer":2' in raw_line:
+                        layers_seen.add(2)
+                    elif '"pairing_layer":3' in raw_line:
+                        layers_seen.add(3)
+                    elif '"pairing_layer":1' in raw_line:
+                        layers_seen.add(1)
+            self.assertEqual(lzma_ok_count, manifest.expected_lzma_frames)
+            self.assertEqual(layers_seen, {1, 2, 3})
+
+    # ------------------------------------------------------------------
+    # 7. Unified LZMA Unpacking, 3-Layer Pairing, Direction & Pipeline
+    # ------------------------------------------------------------------
+
+    def test_e2e_raw_lzma_base64_lzma_and_corrupt_offset(self) -> None:
+        enc_key, dec_key = 0x22334455, 0x66778899
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+
+        way = fix.build_who_are_you_frame(gst=1, enc_key=enc_key, dec_key=dec_key)
+        raw_6c70 = b"EVENT_CONFIG_6C70_PLAINTEXT_" * 15
+        raw_8f12 = b"PERIOD_EVENT_8F12_PLAINTEXT_" * 12
+        raw_af4d = b"NPC_RENDER_AF4D_DOUBLE_LAYER_" * 10
+        raw_pref = '{"bgmVolume":75,"lang":"zh-CN"}'.encode("utf-16le")
+
+        c_pref = fix.build_lobby_pref_lzma_frame(0x80EA, raw_pref, cipher=c2s_enc)
+        s_pref = fix.build_lobby_pref_lzma_frame(0x0867, raw_pref, cipher=s2c_enc)
+        s_6c70 = fix.build_event_config_lzma_frame(0x6C70, raw_6c70, cipher=s2c_enc)
+        s_8f12 = fix.build_event_config_lzma_frame(0x8F12, raw_8f12, trailing=b"\x09\x00\x00\x00", cipher=s2c_enc)
+        af4d_body = fix.build_event_config_lzma_body(0xAF4D, raw_af4d)
+        s_af4d_73de = fix.build_compressed_container_frame(0xAF4D, af4d_body, cipher=s2c_enc)
+
+        # Corrupt 0x6C70 LZMA frame followed by a normal frame
+        corrupt_offset = len(way) + len(s_pref) + len(s_6c70) + len(s_8f12) + len(s_af4d_73de)
+        s_corrupt = fix.build_wire_frame(0x6C70, b"\x00\x01\x02\x03", cipher=s2c_enc)
+        s_after = fix.build_wire_frame(0x0462, b"STILL_ALIVE", cipher=s2c_enc)
+
+        s_seq = 1
+        pkts = [
+            (100, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GATEWAY, 51000, s_seq, 0, rec.TCP_ACK, way)))),
+            (110, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.1", "10.0.0.2", fix.build_tcp_segment(51000, rec.PORT_GATEWAY, 1, 0, rec.TCP_ACK, c_pref)))),
+            (128, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GATEWAY, 51000, s_seq + len(way), 0, rec.TCP_ACK, s_pref + s_6c70 + s_8f12 + s_af4d_73de + s_corrupt + s_after)))),
+        ]
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, stats, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(stats.anomalies, 1)
+        self.assertEqual(len(records), 8)
+        by_op = [(r["opcode_hex"], r) for r in records]
+        # 0x80EA C2S Base64-LZMA
+        r_80ea = by_op[1][1]
+        self.assertEqual(r_80ea["opcode_hex"], "0x80EA")
+        self.assertEqual(r_80ea["plain_len"], len(raw_pref))
+        self.assertEqual(r_80ea["payload_sha256"], hashlib.sha256(raw_pref).hexdigest())
+        self.assertEqual(bytes.fromhex(r_80ea["payload_hex"]), raw_pref)
+        # 0x0867 S2C Base64-LZMA + Layer 2 RTT pairing
+        r_0867 = by_op[2][1]
+        self.assertEqual(r_0867["opcode_hex"], "0x0867")
+        self.assertEqual(r_0867["plain_len"], len(raw_pref))
+        self.assertEqual(r_0867["payload_sha256"], hashlib.sha256(raw_pref).hexdigest())
+        self.assertEqual(r_0867["rtt_ms"], 18)
+        self.assertEqual(r_0867["pairing_layer"], 2)
+        # 0x6C70, 0x8F12, 0xAF4D (double-layer 0x73DE + LZMA)
+        for rec_item, expected_raw in ((by_op[3][1], raw_6c70), (by_op[4][1], raw_8f12), (by_op[5][1], raw_af4d)):
+            self.assertEqual(rec_item["plain_len"], len(expected_raw))
+            self.assertEqual(rec_item["payload_sha256"], hashlib.sha256(expected_raw).hexdigest())
+            self.assertEqual(bytes.fromhex(rec_item["payload_hex"]), expected_raw)
+        # Corrupt LZMA error code & exact byte offset, subsequent frame intact
+        r_bad = by_op[6][1]
+        self.assertEqual(r_bad["error_code"], lzma_unpacker.ERR_LZMA_CORRUPT)
+        self.assertEqual(r_bad["stream_offset"], corrupt_offset)
+        self.assertEqual(r_bad["plain_len"], 0)
+        self.assertEqual(bytes.fromhex(by_op[7][1]["payload_hex"]), b"STILL_ALIVE")
+
+    def test_e2e_three_layer_pairing_and_negative_rtt_clock_rollback(self) -> None:
+        enc_key, dec_key = rec.DEFAULT_SBOX_KEY, rec.DEFAULT_SBOX_KEY
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+
+        way = fix.build_who_are_you_frame(gst=1, enc_key=enc_key, dec_key=dec_key)
+        # Layer 2: 0x712B -> 0x57B6 (LogOn)
+        c_logon = fix.build_wire_frame(0x712B, b"LOGON", cipher=c2s_enc)
+        s_logon = fix.build_wire_frame(0x57B6, b"LOGON_OK", cipher=s2c_enc)
+        # Layer 3: 0x321F -> 0xAC10 (CashShopSystem::ListCustomPackage) with clock rollback
+        c_l3 = fix.build_wire_frame(0x321F, b"L3_REQ", cipher=c2s_enc)
+        s_l3 = fix.build_wire_frame(0xAC10, b"L3_RSP", cipher=s2c_enc)
+
+        pkts = [
+            (1000, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GATEWAY, 52000, 1, 0, rec.TCP_ACK, way)))),
+            (1010, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.1", "10.0.0.2", fix.build_tcp_segment(52000, rec.PORT_GATEWAY, 1, 0, rec.TCP_ACK, c_logon)))),
+            (1042, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GATEWAY, 52000, 1 + len(way), 0, rec.TCP_ACK, s_logon)))),
+            (2000, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.1", "10.0.0.2", fix.build_tcp_segment(52000, rec.PORT_GATEWAY, 1 + len(c_logon), 0, rec.TCP_ACK, c_l3)))),
+            (1985, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GATEWAY, 52000, 1 + len(way) + len(s_logon), 0, rec.TCP_ACK, s_l3)))),
+        ]
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, _, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(len(records), 5)
+        self.assertEqual(records[2]["opcode_hex"], "0x57B6")
+        self.assertEqual(records[2]["rtt_ms"], 32)
+        self.assertEqual(records[2]["pairing_layer"], 2)
+        self.assertEqual(records[4]["opcode_hex"], "0xAC10")
+        self.assertEqual(records[4]["rtt_ms"], -15)
+        self.assertEqual(records[4]["pairing_layer"], 3)
+        self.assertTrue(records[4].get("clock_rollback"))
+
+    def test_direction_sensitive_0x021f_and_system_filter(self) -> None:
+        enc_key, dec_key = rec.DEFAULT_SBOX_KEY, rec.DEFAULT_SBOX_KEY
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+        way = fix.build_who_are_you_frame(gst=2, enc_key=enc_key, dec_key=dec_key)
+        c_021f = fix.build_wire_frame(0x021F, b"GUILD_C2S", cipher=c2s_enc)
+        s_021f = fix.build_wire_frame(0x021F, b"STAGE_S2C", cipher=s2c_enc)
+
+        pkts = [
+            (1000, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GAME, 53000, 1, 0, rec.TCP_ACK, way)))),
+            (1100, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.1", "10.0.0.2", fix.build_tcp_segment(53000, rec.PORT_GAME, 1, 0, rec.TCP_ACK, c_021f)))),
+            (1200, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GAME, 53000, 1 + len(way), 0, rec.TCP_ACK, s_021f)))),
+        ]
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        all_records, _, _ = self._run_on_bytes(buf.getvalue())
+        self.assertEqual(all_records[1]["dir"], "C2S")
+        self.assertEqual(all_records[1]["system"], "GuildSystem")
+        self.assertIn("ReceiveSiegeReward", all_records[1]["opcode_name"])
+        self.assertEqual(all_records[2]["dir"], "S2C")
+        self.assertEqual(all_records[2]["system"], "StageSystem")
+        self.assertIn("LicenseSet", all_records[2]["opcode_name"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            pcap_path = tmp / "dir_021f.pcap"
+            out_jsonl = tmp / "stage_only.jsonl"
+            pcap_path.write_bytes(buf.getvalue())
+            rc = rec.main([str(pcap_path), "-o", str(out_jsonl), "--system", "StageSystem"])
+            self.assertEqual(rc, 0)
+            filtered = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(filtered), 1)
+            self.assertEqual(filtered[0]["dir"], "S2C")
+            self.assertEqual(filtered[0]["opcode_hex"], "0x021F")
+            self.assertEqual(filtered[0]["system"], "StageSystem")
+
+    def test_pipeline_compat_with_protocol_pairing_annotate_jsonl(self) -> None:
+        enc_key, dec_key = rec.DEFAULT_SBOX_KEY, rec.DEFAULT_SBOX_KEY
+        c2s_enc = rec.SboxStreamCipher(self.encode_table, enc_key)
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+        way = fix.build_who_are_you_frame(gst=1, enc_key=enc_key, dec_key=dec_key)
+        c_logon = fix.build_wire_frame(0x712B, b"LOGON", cipher=c2s_enc)
+        s_logon = fix.build_wire_frame(0x57B6, b"LOGON_OK", cipher=s2c_enc)
+        # Unknown direction plaintext frame on non-standard port (A->B)
+        plain_unknown_dir = fix.build_wire_frame(0x0462, b"PING_AB")
+
+        pkts = [
+            (1000, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GATEWAY, 54000, 1, 0, rec.TCP_ACK, way)))),
+            (1010, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.1", "10.0.0.2", fix.build_tcp_segment(54000, rec.PORT_GATEWAY, 1, 0, rec.TCP_ACK, c_logon)))),
+            (1035, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GATEWAY, 54000, 1 + len(way), 0, rec.TCP_ACK, s_logon)))),
+            (1050, fix.wrap_link_layer(fix.build_ipv4_packet("10.1.0.1", "10.1.0.2", fix.build_tcp_segment(45000, 46000, 1, 0, rec.TCP_ACK, plain_unknown_dir)))),
+        ]
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        engine = rec.StreamingPcapReconstructor(
+            decode_table=self.decode_table,
+            catalog=self.catalog,
+            pairing_table=self.pairing_table,
+        )
+        out = io.StringIO()
+        engine.process_stream(io.BytesIO(buf.getvalue()), out)
+        jsonl_lines = [line for line in out.getvalue().splitlines() if line.strip()]
+
+        pairer = SessionFifoPairer(self.catalog, self.pairing_table)
+        annotated = list(annotate_jsonl_lines(jsonl_lines, pairer))
+        self.assertEqual(len(annotated), 4)
+        self.assertEqual(annotated[2].opcode, 0x57B6)
+        self.assertEqual(annotated[2].rtt_ms, 25)
+        self.assertEqual(annotated[3].direction, "A->B")
+        self.assertEqual(annotated[3].route_mode, "unknown_direction")
 
 
 if __name__ == "__main__":
