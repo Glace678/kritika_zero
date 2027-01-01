@@ -6,8 +6,17 @@
 
 package org.jfzr.data.dao;
 
+import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
+import java.util.HashSet;
+import java.util.Set;
 import org.jfzr.data.Database;
+import org.jfzr.feature.DailyGrants;
+import org.jfzr.feature.FeaturePackets;
 
 /** An exact death ordinal can debit a character only once, including duplicate packets. */
 public final class ReviveDao {
@@ -20,6 +29,10 @@ public final class ReviveDao {
   public record Receipt(boolean allowed, int freeLeft, int daily, int owned) {}
 
   public Receipt claim(long id, String run, long death) {
+    return claim(id, run, death, DailyGrants.businessDay());
+  }
+
+  public Receipt claim(long id, String run, long death, LocalDate businessDay) {
     if (id < 1 || run == null || run.isBlank() || death < 1) {
       return new Receipt(false, 0, 0, 0);
     }
@@ -28,7 +41,7 @@ public final class ReviveDao {
         var tx = connection.createStatement()) {
       tx.execute("BEGIN IMMEDIATE");
       try {
-        return executeClaim(connection, tx, id, run, death);
+        return executeClaim(connection, tx, id, run, death, businessDay);
       } catch (Exception failure) {
         TransactionRollback.statement(tx, failure);
         throw failure;
@@ -41,10 +54,16 @@ public final class ReviveDao {
   private record Balances(int daily, int owned) {}
 
   private Receipt executeClaim(
-      java.sql.Connection connection, java.sql.Statement tx, long id, String run, long death)
+      Connection connection,
+      java.sql.Statement tx,
+      long id,
+      String run,
+      long death,
+      LocalDate businessDay)
       throws SQLException {
     int freeTotal = db.solo().enabled() ? 2 : 0;
     int freeUsed = countUsedAllowance(connection, id, run);
+    refreshDailyQuotaIfStale(connection, id, businessDay);
     Balances balances = readBalances(connection, id);
     int daily = balances.daily(), owned = balances.owned();
     String source = selectReviveSource(freeUsed, freeTotal, daily, owned);
@@ -79,6 +98,96 @@ public final class ReviveDao {
     }
     tx.execute("COMMIT");
     return new Receipt(true, Math.max(0, freeTotal - freeUsed), daily, owned);
+  }
+
+  private static void refreshDailyQuotaIfStale(
+      Connection connection, long id, LocalDate businessDay) throws SQLException {
+    if (businessDay == null) {
+      return;
+    }
+    Set<String> columns = tableColumns(connection, "game_character");
+    if (!columns.contains("revive_daily_date")) {
+      return;
+    }
+    LocalDate recordedDay = readRecordedReviveDay(connection, id, columns.contains("daily_time"));
+    if (recordedDay == null || !recordedDay.isBefore(businessDay)) {
+      return;
+    }
+    try (var update =
+        connection.prepareStatement(
+            "UPDATE game_character SET revive_stone_daily=?, revive_daily_date=? WHERE id=?")) {
+      update.setInt(1, DailyGrants.DAILY_REVIVE);
+      update.setString(2, businessDay.toString());
+      update.setLong(3, id);
+      if (update.executeUpdate() != 1) {
+        throw new IllegalStateException("Unknown revive owner");
+      }
+    }
+  }
+
+  private static Set<String> tableColumns(Connection connection, String tableName)
+      throws SQLException {
+    Set<String> cols = new HashSet<>();
+    try (var query = connection.prepareStatement("SELECT name FROM pragma_table_info(?)")) {
+      query.setString(1, tableName);
+      try (var rows = query.executeQuery()) {
+        while (rows.next()) {
+          cols.add(rows.getString(1));
+        }
+      }
+    }
+    return cols;
+  }
+
+  private static LocalDate readRecordedReviveDay(
+      Connection connection, long id, boolean hasDailyTime) throws SQLException {
+    String sql =
+        hasDailyTime
+            ? "SELECT revive_daily_date, daily_time FROM game_character WHERE id=?"
+            : "SELECT revive_daily_date FROM game_character WHERE id=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, id);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return null;
+        }
+        String dailyDateRaw = rows.getString(1);
+        String dailyTimeRaw = hasDailyTime ? rows.getString(2) : null;
+        return parseRecordedDay(dailyDateRaw, dailyTimeRaw);
+      }
+    }
+  }
+
+  private static LocalDate parseRecordedDay(String dailyDateRaw, String dailyTimeRaw) {
+    LocalDate marker = parseLocalDateOrNull(dailyDateRaw);
+    LocalDate legacy = parseDailyTimeBusinessDayOrNull(dailyTimeRaw);
+    if (marker == null) {
+      return legacy;
+    }
+    if (legacy != null && marker.isBefore(legacy)) {
+      return legacy;
+    }
+    return marker;
+  }
+
+  private static LocalDate parseLocalDateOrNull(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    try {
+      return LocalDate.parse(raw.trim());
+    } catch (DateTimeParseException ignored) {
+      return null;
+    }
+  }
+
+  private static LocalDate parseDailyTimeBusinessDayOrNull(String raw) {
+    try {
+      LocalDateTime stamp = FeaturePackets.parseExpire(raw);
+      return stamp == null ? null : DailyGrants.businessDay(stamp);
+    } catch (DateTimeException ignored) {
+      return null;
+    }
   }
 
   private static int countUsedAllowance(java.sql.Connection connection, long id, String run)

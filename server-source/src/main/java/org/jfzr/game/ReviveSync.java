@@ -11,6 +11,8 @@ import org.jfzr.feature.GoldSender;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageWaveEngine;
 
 public final class ReviveSync {
   public static void handle(GameContext ctx, Session clientSession, byte[] bytes) {
@@ -40,6 +42,11 @@ public final class ReviveSync {
       return;
     }
 
+    if (isStageHardFailed(ctx, clientSession)) {
+      ctx.sendPacket(clientSession, new Packet(3695, RoleListBuilder.wstr("当前副本已失败，无法复活。")));
+      return;
+    }
+
     var receipt =
         new ReviveDao(ctx.database())
             .claim(
@@ -53,6 +60,26 @@ public final class ReviveSync {
     publishReviveSuccess(ctx, clientSession, role.name(), resources, receipt);
   }
 
+  private static boolean isStageHardFailed(GameContext ctx, Session clientSession) {
+    if (clientSession.stageRoom().waves().hardFailure(clientSession)
+        != StageWaveEngine.Reason.READY) {
+      return true;
+    }
+    if (clientSession.stageRoom().combat().hasTower()
+        || ctx.stageInfos() == null
+        || ctx.stageInfos().catalog() == null) {
+      return false;
+    }
+    String stageId = clientSession.currentStage();
+    if (stageId == null || stageId.isBlank()) {
+      return false;
+    }
+    StageGraph graph = ctx.stageInfos().catalog().stage(stageId);
+    return graph != null
+        && graph.fatalPlayerDeaths() > 0
+        && clientSession.stageRoom().metrics().deathCount() >= graph.fatalPlayerDeaths();
+  }
+
   private static void publishReviveSuccess(
       GameContext ctx,
       Session clientSession,
@@ -61,7 +88,6 @@ public final class ReviveSync {
       ReviveDao.Receipt receipt) {
     P12CombatReports.authorizeRebirth(clientSession);
     long remaining = (long) receipt.freeLeft() + receipt.daily() + receipt.owned();
-    P12CombatReports.authorizeRebirth(clientSession);
     ctx.sendRaw(
         clientSession,
         new Packet(
