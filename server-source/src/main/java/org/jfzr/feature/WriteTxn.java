@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.redteam.guards.L093_SavepointAutoCommitGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,13 +26,20 @@ public final class WriteTxn implements AutoCloseable {
   }
 
   private final Connection connection;
+  private final Boolean initialAutoCommit;
   private final WriteTxn previous;
   private boolean active;
   private List<SqlConnectionConsumer> rollbackCallbacks;
 
   public WriteTxn(Connection connection) throws SQLException {
     this.connection = connection;
-    execute("BEGIN IMMEDIATE");
+    this.initialAutoCommit = captureAutoCommit(connection);
+    try {
+      execute("BEGIN IMMEDIATE");
+    } catch (Throwable failure) {
+      restoreAutoCommit(failure);
+      throw failure;
+    }
     this.active = true;
     this.previous = CURRENT.get();
     CURRENT.set(this);
@@ -93,6 +101,25 @@ public final class WriteTxn implements AutoCloseable {
     }
   }
 
+  private static Boolean captureAutoCommit(Connection connection) throws SQLException {
+    if (connection == null) {
+      return null;
+    }
+    try {
+      return connection.getAutoCommit();
+    } catch (UnsupportedOperationException ignored) {
+      return null;
+    }
+  }
+
+  private void restoreAutoCommit(Throwable primaryFailure) throws SQLException {
+    if (initialAutoCommit == null) {
+      return;
+    }
+    L093_SavepointAutoCommitGuard.restoreAutoCommitIfDrifted(
+        connection, initialAutoCommit, primaryFailure);
+  }
+
   public void commit() throws SQLException {
     if (!active) {
       throw new SQLException("Already finished");
@@ -102,6 +129,7 @@ public final class WriteTxn implements AutoCloseable {
     active = false;
     rollbackCallbacks = null;
     restoreCurrent();
+    restoreAutoCommit(null);
   }
 
   public void rollback() throws SQLException {
@@ -110,12 +138,17 @@ public final class WriteTxn implements AutoCloseable {
     }
     List<SqlConnectionConsumer> callbacks = detachCallbacks();
     boolean rolledBack = false;
+    Throwable primary = null;
     try {
       execute("ROLLBACK");
       rolledBack = true;
+    } catch (Throwable failure) {
+      primary = failure;
+      throw failure;
     } finally {
       active = false;
       restoreCurrent();
+      restoreAutoCommit(primary);
     }
     if (rolledBack && callbacks != null) {
       runRollbackCallbacks(callbacks);

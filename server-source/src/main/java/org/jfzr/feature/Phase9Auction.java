@@ -31,6 +31,7 @@ public final class Phase9Auction {
   private static final int MAX_FEE_BPS = 5000;
   static final int MAX_ACTIVE_LISTINGS = 32;
   private static final int MATERIAL_EXPIRY_BATCH_LIMIT = 100;
+  private static final int MATERIAL_EXPIRY_MAX_BATCHES = 200;
   private static final int PRICE_HISTORY_WINDOW = 20;
   private static final String AUCTION_SENDER = "拍卖行";
   private static final String[] ESCROW_METADATA_SNAPSHOT_TABLES = {
@@ -619,7 +620,8 @@ public final class Phase9Auction {
         page = expiredAfter(readConn, nowSec, cursor);
       }
       if (page.isEmpty()) {
-        returned += AuctionEscrow.expireListings(db, nowSec, MATERIAL_EXPIRY_BATCH_LIMIT);
+        returned += drainExpiredMaterialEscrow(db, nowSec);
+        returned += drainExpiredLegacyTrades(db, nowSec);
         sweepExpiredCashExchangeSafely(db, nowSec);
         if (won > 0) {
           P12MarketAudit.clearArbitrageCache(db);
@@ -632,6 +634,125 @@ public final class Phase9Auction {
         returned += outcome.returned();
         won += outcome.won();
         fees += outcome.fee();
+      }
+    }
+  }
+
+  private record LegacyExpired(long oid, long owner, String item, int qty) {}
+
+  private static int drainExpiredMaterialEscrow(Database db, long nowSec) throws SQLException {
+    int totalReturned = 0;
+    for (int batch = 0; batch < MATERIAL_EXPIRY_MAX_BATCHES; batch++) {
+      int batchReturned = AuctionEscrow.expireListings(db, nowSec, MATERIAL_EXPIRY_BATCH_LIMIT);
+      totalReturned += batchReturned;
+      if (batchReturned < MATERIAL_EXPIRY_BATCH_LIMIT) {
+        break;
+      }
+    }
+    return totalReturned;
+  }
+
+  private static int drainExpiredLegacyTrades(Database db, long nowSec) throws SQLException {
+    int totalReturned = 0;
+    long afterOid = 0L;
+    for (int batch = 0; batch < MATERIAL_EXPIRY_MAX_BATCHES; batch++) {
+      List<Long> oids = loadExpiredLegacyOids(db, nowSec, afterOid, MATERIAL_EXPIRY_BATCH_LIMIT);
+      if (oids.isEmpty()) {
+        break;
+      }
+      for (long oid : oids) {
+        afterOid = oid;
+        totalReturned += settleLegacyCandidateSafely(db, oid, nowSec);
+      }
+      if (oids.size() < MATERIAL_EXPIRY_BATCH_LIMIT) {
+        break;
+      }
+    }
+    return totalReturned;
+  }
+
+  private static List<Long> loadExpiredLegacyOids(
+      Database db, long nowSec, long afterOid, int limit) throws SQLException {
+    try (Connection readConn = db.open()) {
+      if (!TradeModels.tableExists(readConn, "p9_trades")) {
+        return List.of();
+      }
+      boolean hasEscrow = TradeModels.tableExists(readConn, "economy_auction_escrow");
+      String sql = hasEscrow
+          ? "SELECT t.oid FROM p9_trades t WHERE t.qty>0 AND t.expires<=? AND t.oid>? "
+              + "AND NOT EXISTS (SELECT 1 FROM economy_auction_escrow e WHERE e.oid=t.oid) "
+              + "ORDER BY t.oid LIMIT ?"
+          : "SELECT t.oid FROM p9_trades t WHERE t.qty>0 AND t.expires<=? AND t.oid>? "
+              + "ORDER BY t.oid LIMIT ?";
+      var oids = new ArrayList<Long>();
+      try (PreparedStatement ps = readConn.prepareStatement(sql)) {
+        ps.setLong(1, nowSec);
+        ps.setLong(2, afterOid);
+        ps.setInt(3, limit);
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            oids.add(rs.getLong(1));
+          }
+        }
+      }
+      return oids;
+    }
+  }
+
+  private static int settleLegacyCandidateSafely(Database db, long oid, long nowSec) {
+    try {
+      return TradeModels.runImmediate(db, conn -> settleSingleLegacyExpired(conn, oid, nowSec));
+    } catch (Exception failure) {
+      log.warn("Legacy p9_trades expiry settlement failed: oid={} reason={}",
+          oid, failure.getMessage(), failure);
+      return 0;
+    }
+  }
+
+  private static int settleSingleLegacyExpired(Connection conn, long oid, long nowSec)
+      throws Exception {
+    LegacyExpired row = loadExpiredLegacyRow(conn, oid, nowSec);
+    if (row == null) {
+      return 0;
+    }
+    int deleted = exec(
+        conn,
+        "DELETE FROM p9_trades WHERE oid=? AND owner=? AND qty=? AND expires<=?",
+        row.oid(), row.owner(), row.qty(), nowSec);
+    if (deleted != 1) {
+      return 0;
+    }
+    if (!characterExists(conn, row.owner())) {
+      log.warn("Legacy p9_trades expired for missing seller: oid={} owner={} item={} qty={}",
+          row.oid(), row.owner(), row.item(), row.qty());
+      return 0;
+    }
+    Phase9MarketActivities.deliverPurchasedItem(
+        conn,
+        row.owner(),
+        "auction:legacy-expire:" + row.oid(),
+        row.item(),
+        row.qty(),
+        "拍卖到期退回",
+        "您的拍卖物品已到期未售出，请及时领取。");
+    return 1;
+  }
+
+  private static LegacyExpired loadExpiredLegacyRow(Connection conn, long oid, long nowSec)
+      throws SQLException {
+    boolean hasEscrow = TradeModels.tableExists(conn, "economy_auction_escrow");
+    String sql = hasEscrow
+        ? "SELECT t.owner,t.item,t.qty FROM p9_trades t WHERE t.oid=? AND t.qty>0 AND t.expires<=? "
+            + "AND NOT EXISTS (SELECT 1 FROM economy_auction_escrow e WHERE e.oid=t.oid)"
+        : "SELECT t.owner,t.item,t.qty FROM p9_trades t WHERE t.oid=? AND t.qty>0 AND t.expires<=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, oid);
+      ps.setLong(2, nowSec);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        return new LegacyExpired(oid, rs.getLong(1), rs.getString(2), rs.getInt(3));
       }
     }
   }
@@ -742,9 +863,6 @@ public final class Phase9Auction {
       MailService.deliverEscrowedItem(
           conn, listing.sellerId(), "auction:expire:" + listing.listingId(), "拍卖到期退回",
           returnContent, 0, 0L, 0L, AUCTION_SENDER, "AUCTION", mailSafe);
-      log.warn("Auction expired orphan bidder reservation: listingId={} sellerId={} bidderId={} itemUid={} reservedBid={}",
-          listing.listingId(), listing.sellerId(), listing.currentBidderId(),
-          mailSafe.itemUid(), listing.currentBid());
       return new SingleOutcome(1, 0, 0L, blockedAudit);
     }
     discardEscrowMetadata(conn, listing.itemUid());
