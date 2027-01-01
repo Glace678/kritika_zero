@@ -21,11 +21,27 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 
 final class SdbImportRows {
   static final int MAX_CACHED_STATEMENTS = 128;
   private static final List<String> PARENT_COLUMNS = List.of("_parent_type", "_parent_row_id", "_ordinal");
-  private static final Set<String> RESERVED_TABLES = Set.of("locale_text", "character_status_def");
+  private static final Pattern STAGE_OR_LOOP_PREFIX = Pattern.compile("^(?:p\\d+|l\\d{3})_");
+  private static final Set<String> RESERVED_TABLES =
+      Set.of(
+          "account", "locale_text", "observed_frame", "import_meta", "opcode_registry",
+          "feature_state", "fatigue_rule", "session_value_import", "weapon_display_config",
+          "legacy_equipment_alias", "pending_reidentify_options", "tutorial_progress_marker",
+          "ui_tutorial_notice_policy", "chat_audit_log", "party_maze_progress");
+  private static final List<String> RESERVED_PREFIXES =
+      List.of(
+          "sqlite_", "sdb_", "v_", "account_", "auction_", "battle_pass_", "boss_avatar_",
+          "cash_", "character_", "class_", "consumable_", "direct_purchase_", "dye_point_",
+          "e2_", "economy_", "equipment_", "g12_", "game_", "gameplay_", "guild_",
+          "input_command_", "inventory_", "item_", "login_", "mail_", "minigame_",
+          "monster_", "npc_", "progression_", "promotion_", "protocol_", "pvp_", "quest_",
+          "raid_", "rank_", "rift_", "role_", "sector_", "skill_", "solo_", "stage_",
+          "track2_", "trade_", "vip_", "wb_");
   private final Map<String, LinkedHashSet<String>> schema = new LinkedHashMap<>();
   private final Map<String, Integer> rowCount = new LinkedHashMap<>();
   private final Map<String, String> sourceOf = new LinkedHashMap<>();
@@ -95,9 +111,21 @@ final class SdbImportRows {
       }
     }
     String key = asciiKey(table);
-    if (key.startsWith("sqlite_") || key.startsWith("sdb_") || RESERVED_TABLES.contains(key)) {
+    if (isReservedTargetName(key)) {
       throw new IllegalArgumentException("Reserved SDB target table name is forbidden: " + table);
     }
+  }
+
+  private static boolean isReservedTargetName(String key) {
+    if (RESERVED_TABLES.contains(key) || STAGE_OR_LOOP_PREFIX.matcher(key).find()) {
+      return true;
+    }
+    for (String prefix : RESERVED_PREFIXES) {
+      if (key.startsWith(prefix)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static String asciiKey(String name) {
@@ -184,22 +212,22 @@ final class SdbImportRows {
     validateTargetTableName(proposed);
     // SQLite treats ASCII case variants as one physical table. All state for
     // both spellings must therefore share one key, including the source stamp check.
-    String table = canonicalTables.computeIfAbsent(asciiKey(proposed), ignored -> proposed);
+    String tableKey = asciiKey(proposed);
+    String table = canonicalTables.getOrDefault(tableKey, proposed);
+    boolean firstVisit = !this.createdTables.contains(table);
+    List<String> existingColumns = firstVisit ? probeExistingColumns(connection, table) : List.of();
+    if (firstVisit && !existingColumns.isEmpty()) {
+      requireSdbTableShape(table, existingColumns);
+    }
+
+    canonicalTables.putIfAbsent(tableKey, table);
+    this.createdTables.add(table);
     var columns =
         this.schema.computeIfAbsent(table, ignored -> new LinkedHashSet<>());
     this.sourceOf.putIfAbsent(table, sourceFile);
-
     columns.addAll(PARENT_COLUMNS);
+    columns.addAll(existingColumns);
 
-    boolean firstVisit = this.createdTables.add(table);
-    if (firstVisit) {
-      try (Statement probe = connection.createStatement();
-          ResultSet declared = probe.executeQuery("PRAGMA table_info(" + quote(table) + ")")) {
-        while (declared.next()) {
-          columns.add(declared.getString("name"));
-        }
-      }
-    }
     var added = new ArrayList<String>();
     var fieldColumns = new LinkedHashMap<String, String>();
 
@@ -211,11 +239,41 @@ final class SdbImportRows {
       }
     }
 
-    ensureRowTableShape(connection, table, firstVisit, columns, added);
+    ensureRowTableShape(connection, table, firstVisit && existingColumns.isEmpty(), columns, added);
 
     checkLegacyCatalogRows(connection, table, sourceFile);
     return insertCatalogRow(connection, statements, row, sourceFile, parentType,
         parentId, ordinal, table, fieldColumns);
+  }
+
+  private static List<String> probeExistingColumns(Connection connection, String table)
+      throws SQLException {
+    var existing = new ArrayList<String>();
+    try (Statement probe = connection.createStatement();
+        ResultSet declared = probe.executeQuery("PRAGMA table_info(" + quote(table) + ")")) {
+      while (declared.next()) {
+        existing.add(declared.getString("name"));
+      }
+    }
+    return existing;
+  }
+
+  private static void requireSdbTableShape(String table, List<String> existingColumns) {
+    boolean hasRowId = false;
+    boolean hasSrcFile = false;
+    for (String col : existingColumns) {
+      String key = asciiKey(col);
+      if ("row_id".equals(key)) {
+        hasRowId = true;
+      } else if ("src_file".equals(key)) {
+        hasSrcFile = true;
+      }
+    }
+    if (!hasRowId || !hasSrcFile) {
+      throw new IllegalArgumentException(
+          "Existing non-SDB table cannot be written by SDB import (missing row_id or src_file): "
+              + table);
+    }
   }
 
   private long insertCatalogRow(
@@ -261,13 +319,13 @@ final class SdbImportRows {
   }
 
   private static void ensureRowTableShape(
-      Connection connection, String table, boolean firstVisit, LinkedHashSet<String> columns, List<String> added)
+      Connection connection, String table, boolean createTable, LinkedHashSet<String> columns, List<String> added)
       throws SQLException {
-    if (!firstVisit && added.isEmpty()) {
+    if (!createTable && added.isEmpty()) {
       return;
     }
     try (Statement ddl = connection.createStatement()) {
-      if (firstVisit && !columns.contains("row_id")) {
+      if (createTable) {
         StringBuilder create =
             new StringBuilder(
                 "CREATE TABLE IF NOT EXISTS "
