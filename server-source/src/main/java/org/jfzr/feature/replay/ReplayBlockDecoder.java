@@ -23,6 +23,9 @@ public final class ReplayBlockDecoder {
   static final int MAX_FRAMES = 432000;
   static final int MAX_BLOCKS = 432000;
   static final long MAX_ARCHIVE_BYTES = 144L * 1024 * 1024;
+  public static final long DEFAULT_MAX_DECODED_HEAP_BYTES = 64L * 1024 * 1024;
+  private static final long ARRAY_HEADER_BYTES = 16L;
+  private static final long REFERENCE_BYTES = 8L;
 
   public record Header(
       MatchReplayArchiveService.Source source,
@@ -36,11 +39,68 @@ public final class ReplayBlockDecoder {
 
   public record DecodedReplay(Header header, int[][][] frames) {}
 
+  @FunctionalInterface
+  public interface BlockConsumer {
+    void accept(Header header, int blockIndex, int startFrame, int[][][] blockFrames)
+        throws IOException;
+  }
+
+  @FunctionalInterface
+  private interface ArchiveAction<T> {
+    T run(RandomAccessFile raf, long fileSize, ReplayCompression zstd) throws IOException;
+  }
+
   private record BlockEntry(long offset, int compressed, int raw, int crc, int frames) {}
 
   private ReplayBlockDecoder() {}
 
+  public static long estimateDecodedHeapBytes(int frames, int tracks) {
+    if (frames < 0 || tracks < 0) {
+      throw new IllegalArgumentException("frames and tracks must be non-negative");
+    }
+    try {
+      long outerBytes = align8(Math.addExact(ARRAY_HEADER_BYTES, Math.multiplyExact((long) frames, REFERENCE_BYTES)));
+      long trackRefsBytes =
+          align8(Math.addExact(ARRAY_HEADER_BYTES, Math.multiplyExact((long) tracks, REFERENCE_BYTES)));
+      long channelArrayBytes =
+          align8(ARRAY_HEADER_BYTES + (long) ReplayBlockEncoder.CHANNELS * Integer.BYTES);
+      long perFrameBytes =
+          Math.addExact(trackRefsBytes, Math.multiplyExact((long) tracks, channelArrayBytes));
+      return Math.addExact(outerBytes, Math.multiplyExact((long) frames, perFrameBytes));
+    } catch (ArithmeticException overflow) {
+      return Long.MAX_VALUE;
+    }
+  }
+
   public static DecodedReplay decode(Path archive, Path compressor) throws IOException {
+    return decode(archive, compressor, DEFAULT_MAX_DECODED_HEAP_BYTES);
+  }
+
+  public static DecodedReplay decode(Path archive, Path compressor, long maxDecodedHeapBytes)
+      throws IOException {
+    requirePositiveHeapBudget(maxDecodedHeapBytes);
+    return withArchive(
+        archive,
+        compressor,
+        (raf, fileSize, zstd) -> decodeWithCompression(raf, fileSize, zstd, maxDecodedHeapBytes));
+  }
+
+  public static Header decodeBlocks(Path archive, Path compressor, BlockConsumer consumer)
+      throws IOException {
+    Objects.requireNonNull(consumer, "block consumer required");
+    return withArchive(
+        archive,
+        compressor,
+        (raf, fileSize, zstd) -> {
+          Header header = parseHeader(raf, fileSize);
+          List<BlockEntry> entries = parseIndex(raf, header);
+          streamBlocks(raf, header, entries, zstd, DEFAULT_MAX_DECODED_HEAP_BYTES, consumer);
+          return header;
+        });
+  }
+
+  private static <T> T withArchive(Path archive, Path compressor, ArchiveAction<T> action)
+      throws IOException {
     Objects.requireNonNull(archive, "archive path required");
     Objects.requireNonNull(compressor, "compressor path required");
     if (!Files.isRegularFile(archive)) {
@@ -53,28 +113,58 @@ public final class ReplayBlockDecoder {
     Path scratch = Files.createTempDirectory("p18-decode-");
     try {
       var zstd = new ReplayCompression(compressor, scratch);
-      return decodeWithCompression(archive, fileSize, zstd);
+      try (var raf = new RandomAccessFile(archive.toFile(), "r")) {
+        return action.run(raf, fileSize, zstd);
+      }
     } finally {
       cleanupScratch(scratch);
     }
   }
 
   private static DecodedReplay decodeWithCompression(
-      Path archive, long fileSize, ReplayCompression zstd) throws IOException {
-    try (var raf = new RandomAccessFile(archive.toFile(), "r")) {
-      Header header = parseHeader(raf, fileSize);
-      List<BlockEntry> entries = parseIndex(raf, header);
-      int[][][] allFrames = new int[header.frames()][][];
-      int cursor = 0;
-      for (BlockEntry entry : entries) {
-        int[][][] blockFrames = readAndDecodeBlock(raf, zstd, header.tracks(), entry);
-        System.arraycopy(blockFrames, 0, allFrames, cursor, blockFrames.length);
-        cursor += blockFrames.length;
-      }
-      if (cursor != header.frames()) {
-        throw new IOException("kd2 decoded frame count mismatch");
-      }
-      return new DecodedReplay(header, allFrames);
+      RandomAccessFile raf, long fileSize, ReplayCompression zstd, long maxDecodedHeapBytes)
+      throws IOException {
+    Header header = parseHeader(raf, fileSize);
+    List<BlockEntry> entries = parseIndex(raf, header);
+    if (estimateDecodedHeapBytes(header.frames(), header.tracks()) > maxDecodedHeapBytes) {
+      throw new IOException("kd2 decoded heap budget exceeded");
+    }
+    int[][][] allFrames = new int[header.frames()][][];
+    int[] cursor = {0};
+    streamBlocks(
+        raf,
+        header,
+        entries,
+        zstd,
+        maxDecodedHeapBytes,
+        (h, blockIndex, startFrame, blockFrames) -> {
+          System.arraycopy(blockFrames, 0, allFrames, startFrame, blockFrames.length);
+          cursor[0] += blockFrames.length;
+        });
+    if (cursor[0] != header.frames()) {
+      throw new IOException("kd2 decoded frame count mismatch");
+    }
+    return new DecodedReplay(header, allFrames);
+  }
+
+  private static void streamBlocks(
+      RandomAccessFile raf,
+      Header header,
+      List<BlockEntry> entries,
+      ReplayCompression zstd,
+      long blockHeapBudget,
+      BlockConsumer consumer)
+      throws IOException {
+    int startFrame = 0;
+    for (int blockIndex = 0; blockIndex < entries.size(); blockIndex++) {
+      BlockEntry entry = entries.get(blockIndex);
+      int[][][] blockFrames =
+          readAndDecodeBlock(raf, zstd, header.tracks(), entry, blockHeapBudget);
+      consumer.accept(header, blockIndex, startFrame, blockFrames);
+      startFrame += blockFrames.length;
+    }
+    if (startFrame != header.frames()) {
+      throw new IOException("kd2 decoded frame count mismatch");
     }
   }
 
@@ -187,7 +277,11 @@ public final class ReplayBlockDecoder {
   }
 
   private static int[][][] readAndDecodeBlock(
-      RandomAccessFile raf, ReplayCompression zstd, int tracks, BlockEntry entry)
+      RandomAccessFile raf,
+      ReplayCompression zstd,
+      int tracks,
+      BlockEntry entry,
+      long maxDecodedHeapBytes)
       throws IOException {
     byte[] compressed = new byte[entry.compressed()];
     raf.seek(entry.offset());
@@ -198,11 +292,17 @@ public final class ReplayBlockDecoder {
     if ((int) crc.getValue() != entry.crc()) {
       throw new IOException("kd2 block crc32 mismatch");
     }
-    return decodeBlock(raw, tracks, entry.frames());
+    return decodeBlock(raw, tracks, entry.frames(), maxDecodedHeapBytes);
   }
 
   public static int[][][] decodeBlock(byte[] raw, int tracks, int expectedFrames)
       throws IOException {
+    return decodeBlock(raw, tracks, expectedFrames, DEFAULT_MAX_DECODED_HEAP_BYTES);
+  }
+
+  public static int[][][] decodeBlock(
+      byte[] raw, int tracks, int expectedFrames, long maxDecodedHeapBytes) throws IOException {
+    requirePositiveHeapBudget(maxDecodedHeapBytes);
     if (raw == null || raw.length < 1 || raw.length > ReplayCompression.MAX_RAW_BLOCK_BYTES) {
       throw new IOException("kd2 raw block size out of bounds");
     }
@@ -211,6 +311,9 @@ public final class ReplayBlockDecoder {
     }
     if (expectedFrames < 1 || expectedFrames > 0xFFFF) {
       throw new IOException("kd2 expected frame count out of range");
+    }
+    if (estimateDecodedHeapBytes(expectedFrames, tracks) > maxDecodedHeapBytes) {
+      throw new IOException("kd2 decoded heap budget exceeded");
     }
     int[][] state = new int[tracks][ReplayBlockEncoder.CHANNELS];
     int[][][] result = new int[expectedFrames][][];
@@ -224,6 +327,16 @@ public final class ReplayBlockDecoder {
       throw new IOException("kd2 block has trailing bytes");
     }
     return result;
+  }
+
+  private static void requirePositiveHeapBudget(long maxDecodedHeapBytes) {
+    if (maxDecodedHeapBytes < 1L) {
+      throw new IllegalArgumentException("maxDecodedHeapBytes must be positive");
+    }
+  }
+
+  private static long align8(long bytes) {
+    return Math.addExact(bytes, 7L) & ~7L;
   }
 
   private static void decodeFrame(
