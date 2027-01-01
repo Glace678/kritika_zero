@@ -530,8 +530,34 @@ public final class BattlePassRewardService {
   }
 
   static SeasonConfig resolveActiveSeason(Connection conn) throws SQLException {
-    return org.jfzr.redteam.guards.L069_BattlePassGuard.resolveActiveUnexpiredSeason(
-        conn, System.currentTimeMillis() / 1000L);
+    long nowEpoch = System.currentTimeMillis() / 1000L;
+    SeasonConfig base = L069_BattlePassGuard.resolveActiveUnexpiredSeason(conn, nowEpoch);
+    if (base == null || !TradeModels.tableExists(conn, "battle_pass_season")) {
+      return base;
+    }
+    boolean hasWindowCols = hasSeasonWindowColumns(conn);
+    String sql =
+        hasWindowCols
+            ? "SELECT started_at, ends_at, updated_at FROM battle_pass_season WHERE season_id = ?"
+            : "SELECT updated_at FROM battle_pass_season WHERE season_id = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, base.seasonId());
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return base;
+        }
+        long startedAt = hasWindowCols ? rs.getLong(1) : 0L;
+        long endsAt = hasWindowCols ? rs.getLong(2) : 0L;
+        long updatedAt = hasWindowCols ? rs.getLong(3) : rs.getLong(1);
+        long startEpoch = resolveWindowStart(startedAt, updatedAt, nowEpoch);
+        long endEpoch = resolveWindowEnd(endsAt, startEpoch);
+        if (endEpoch <= nowEpoch || endEpoch <= startEpoch) {
+          return null;
+        }
+        return new SeasonConfig(
+            base.seasonId(), base.maxStep(), base.maxGrade(), startEpoch, endEpoch);
+      }
+    }
   }
 
   private static int readClaimedDailyPoints(

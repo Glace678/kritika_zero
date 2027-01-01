@@ -129,6 +129,7 @@ public final class BattlePassRoyalAndReturnRegression {
     testRoyalActivationBindsActiveSeasonAndRejectsNoActiveSeason();
     testCrossSeasonEntitlementIsolationRepurchaseAndInactiveSeasonPurchaseReject();
     testCrossSeasonEntitlementAndDailyPointsIsolation();
+    testExpiredShortSeasonWithRecentUpdatedAtRejected();
   }
 
   private void testUnpaidRoyalRejected() throws Exception {
@@ -1271,6 +1272,63 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows("SELECT cash_point FROM account WHERE id=125") == cashBefore,
         "inactive season 0xE58D does not deduct cash_point");
+  }
+
+  private void testExpiredShortSeasonWithRecentUpdatedAtRejected() throws Exception {
+    long nowSec = System.currentTimeMillis() / 1000L;
+    long nowMillis = nowSec * 1000L;
+
+    BattlePassRewardService.configureSeason(dao, "S1", false, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S2", true, 50, 2);
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "UPDATE battle_pass_season SET started_at=?, ends_at=?, updated_at=? "
+                    + "WHERE season_id='S2'")) {
+      ps.setLong(1, nowSec - 3_600L);
+      ps.setLong(2, nowSec - 100L);
+      ps.setLong(3, nowSec);
+      ps.executeUpdate();
+    }
+
+    BattlePassRewardService.SeasonConfig active =
+        dao.runAtomic(false, BattlePassRewardService::resolveActiveSeason);
+    check(
+        active == null,
+        "resolveActiveSeason must return null when ends_at < now even if updated_at == now");
+
+    Session expiredUser = offlineSession(125, 1025);
+    dao.grantEntitlement(125, "battle_pass:S2:9100", 1, nowMillis + 86_400_000L);
+
+    byte[] freeStep1 = new PacketWriter().u32(1).u32(1).toByteArray();
+    Map<String, Object> rewardOut = invokeDirect(expiredUser, 125, OP_REWARD, freeStep1);
+    check(
+        intVal(rewardOut, "Result") == BattlePassRewardService.RESULT_SEASON_INACTIVE
+            && Boolean.FALSE.equals(rewardOut.get("RewardGranted")),
+        "expired short-season 0x9ECF must return RESULT_SEASON_INACTIVE");
+
+    Map<String, Object> royalOut = decodeSingleReply(expiredUser, OP_ROYAL, EMPTY);
+    check(intVal(royalOut, "Result") == 1, "expired short-season 0xF250 must return Result=1");
+    check(
+        longVal(royalOut, "RoyalPlayerSerial") == 0L,
+        "expired short-season 0xF250 must return RoyalPlayerSerial=0");
+
+    long cashBefore = countRows("SELECT cash_point FROM account WHERE id=125");
+    byte[] buyBody = new PacketWriter().u32(9101).toByteArray();
+    Map<String, Object> buyOut = new LinkedHashMap<>();
+    P12EconomyService.handleWave2(
+        dao,
+        125,
+        expiredUser,
+        "CashShopSystem",
+        new Packet(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody),
+        buyOut);
+    check(
+        intVal(buyOut, "Result") == 1 && intVal(buyOut, "OidProduct") == 0,
+        "expired short-season 0xE58D must return Result=1 and OidProduct=0");
+    check(
+        countRows("SELECT cash_point FROM account WHERE id=125") == cashBefore,
+        "expired short-season 0xE58D must not deduct cash_point");
   }
 
   private void execUpdate(String sql, Long longParam) throws Exception {
