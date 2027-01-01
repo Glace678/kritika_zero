@@ -167,9 +167,19 @@ public final class DyePointService {
   }
 
   public static void purchase(GameContext gameContext, Session clientSession, Packet packet) {
+    if (gameContext == null || clientSession == null) {
+      return;
+    }
     SessionValuesDao.DyePurchase dyePurchase;
     long accountId;
     try {
+      if (packet == null
+          || clientSession.isRevoked()
+          || gameContext.sessions() == null
+          || !gameContext.sessions().isActiveAccountOwner(clientSession)
+          || !WearSync.selected(gameContext, clientSession)) {
+        throw new IllegalArgumentException("No active selected role");
+      }
       long product = DyePointCodec.product(packet.body());
       accountId = gameContext.features().resolveAccountId(clientSession);
       dyePurchase =

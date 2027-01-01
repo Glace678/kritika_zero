@@ -185,14 +185,21 @@ public final class StockPetExpeditions {
     }
     Map<String, List<Reward>> rewards = rewardTables(child(rules, "RewardTable"));
     Map<Integer, Area> areas = areas(child(rules, "Areas"), rewards);
+    if (areas.isEmpty()) {
+      throw new IllegalArgumentException("expedition catalog has no areas");
+    }
     int repeatFactor = integer(rules, "RepeatFactor");
     if (repeatFactor < 0) {
       throw new IllegalArgumentException("invalid repeat factor");
     }
+    String specialClaimItem = field(rules, "ReceiveSpecialRewardNeedItem");
+    if (specialClaimItem.isBlank()) {
+      throw new IllegalArgumentException("missing special claim item");
+    }
     return new Catalog(
         Map.copyOf(areas),
         Map.copyOf(rewards),
-        field(rules, "ReceiveSpecialRewardNeedItem"),
+        specialClaimItem,
         costs(child(rules, "ReceiveSpecialRewardNeedItemCount")),
         repeatFactor);
   }
@@ -204,7 +211,12 @@ public final class StockPetExpeditions {
   private static Map<String, Integer> costs(Element rows) {
     Map<String, Integer> result = new LinkedHashMap<>();
     for (Element r : children(rows, "item")) {
-      if (result.put(field(r, "key"), integer(r, "value")) != null) {
+      String grade = field(r, "key");
+      int cost = integer(r, "value");
+      if (grade.isBlank() || cost < 0) {
+        throw new IllegalArgumentException("invalid special claim cost");
+      }
+      if (result.put(grade, cost) != null) {
         throw new IllegalArgumentException("duplicate grade cost");
       }
     }
@@ -226,10 +238,15 @@ public final class StockPetExpeditions {
               integer(r, "NeedCharm"),
               field(r, "RewardTableId"),
               field(r, "Name"));
-      if (area.durationMinutes <= 0
-          || !rewards.containsKey(area.rewardTable)
-          || result.put(id, area) != null) {
+      if (area.durationMinutes <= 0 || area.needCharm < 0) {
+        throw new IllegalArgumentException("invalid area parameters for area " + id);
+      }
+      List<Reward> areaRewards = rewards.get(area.rewardTable);
+      if (areaRewards == null || result.put(id, area) != null) {
         throw new IllegalArgumentException("invalid native area/reward linkage");
+      }
+      if (areaRewards.isEmpty()) {
+        throw new IllegalArgumentException("empty reward table for area " + id);
       }
     }
     return result;
