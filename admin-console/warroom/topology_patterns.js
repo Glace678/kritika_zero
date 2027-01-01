@@ -1,12 +1,15 @@
-// 【模块职责】识别黑金资金拓扑中的星型归集、闭环洗金（Tarjan SCC + 有界环）与溢价拍卖边。
-// 【上游入口与下游输出】接收 topology_layout 构建的图状态与市场审计事件，写入边/节点模式位掩码与识别汇总。
-// 【线程模型与不变量】纯确定性同步算法，采用迭代式 Tarjan 避免深图栈溢出，零外部依赖。
-// 【安全修改指南】调整模式阈值后运行 node admin-console/warroom/test_warroom.mjs 验证 100% 召回与精度。
+// 【职责】识别黑金资金拓扑中的星型归集、闭环洗金（Tarjan SCC + 有界预算环）与溢价拍卖边。
+// 【上下游】接收 topology_layout 构建的图状态与市场审计事件，写入边/节点模式位掩码与识别汇总。
+// 【线程/不变量】采用迭代式 Tarjan 避免深图栈溢出，DFS 施加步数与环数预算上限防止稠密团阻塞主线程。
+// 【修改验证入口】运行 node --test admin-console/warroom/test_warroom.mjs 验证 100% 召回与稠密团保护。
 
 export const EDGE_NORMAL = 0;
 export const EDGE_STAR = 1;
 export const EDGE_CYCLE = 2;
 export const EDGE_AUCTION = 4;
+
+const DEFAULT_MAX_DFS_STEPS = 50000;
+const DEFAULT_MAX_CYCLES = 500;
 
 function buildAdjacency(nodeCount, edgeSrc, edgeDst) {
   const adj = Array.from({ length: nodeCount }, () => []);
@@ -78,24 +81,42 @@ function findStronglyConnectedComponents(nodeCount, adj) {
   return sccs;
 }
 
-function collectBoundedCycleEdges(sccs, adj, maxCycleLen, edgeMask, nodeMask) {
+function collectBoundedCycleEdges(sccs, adj, maxCycleLen, edgeMask, nodeMask, budget) {
   const cycleNodeSet = new Set();
   const cycleEdgeSet = new Set();
+  let dfsSteps = 0;
+  let foundCycles = 0;
+  let budgetExhausted = false;
 
   for (const comp of sccs) {
+    if (budgetExhausted) {
+      break;
+    }
     const memberSet = new Set(comp);
     for (const start of comp) {
+      if (budgetExhausted) {
+        break;
+      }
       const visited = new Set([start]);
       const pathEdges = [];
       const dfs = (u, depth) => {
-        if (depth > maxCycleLen) {
+        if (budgetExhausted || depth > maxCycleLen) {
+          return;
+        }
+        dfsSteps += 1;
+        if (dfsSteps > budget.maxDfsSteps || foundCycles >= budget.maxCycles) {
+          budgetExhausted = true;
           return;
         }
         for (const step of adj[u]) {
+          if (budgetExhausted) {
+            return;
+          }
           if (!memberSet.has(step.to)) {
             continue;
           }
           if (step.to === start && depth >= 3) {
+            foundCycles += 1;
             for (const idx of pathEdges) {
               cycleEdgeSet.add(idx);
               edgeMask[idx] |= EDGE_CYCLE;
@@ -105,6 +126,10 @@ function collectBoundedCycleEdges(sccs, adj, maxCycleLen, edgeMask, nodeMask) {
             for (const n of visited) {
               cycleNodeSet.add(n);
               nodeMask[n] |= EDGE_CYCLE;
+            }
+            if (foundCycles >= budget.maxCycles) {
+              budgetExhausted = true;
+              return;
             }
             continue;
           }
@@ -120,18 +145,18 @@ function collectBoundedCycleEdges(sccs, adj, maxCycleLen, edgeMask, nodeMask) {
       dfs(start, 1);
     }
   }
-  return { cycleNodeSet, cycleEdgeSet };
+  return { cycleNodeSet, cycleEdgeSet, budgetExhausted, dfsSteps, foundCycles };
 }
 
 function indexAbnormalAuditEvents(auditEvents, minRatio) {
   const byRef = new Set();
   const byTriple = new Set();
   for (const evt of auditEvents || []) {
-    const isAbnormal = evt.eventType === "ABNORMAL_PRICE" || Number(evt.deviationRatio) >= minRatio;
+    const isAbnormal = evt.eventType === 'ABNORMAL_PRICE' || Number(evt.deviationRatio) >= minRatio;
     if (!isAbnormal) {
       continue;
     }
-    const ch = String(evt.channel || "").toUpperCase();
+    const ch = String(evt.channel || '').toUpperCase();
     if (evt.refId > 0) {
       byRef.add(`${ch}#${evt.refId}`);
     }
@@ -147,11 +172,14 @@ export function detectBlackGoldPatterns(state, marketAuditEvents = [], options =
   const starMinAmount = options.starMinAmount ?? 1000000;
   const maxCycleLen = options.maxCycleLen ?? 6;
   const auctionMinRatio = options.auctionMinRatio ?? 5.0;
+  const budget = {
+    maxDfsSteps: Math.max(100, options.maxDfsSteps ?? DEFAULT_MAX_DFS_STEPS),
+    maxCycles: Math.max(1, options.maxCycles ?? DEFAULT_MAX_CYCLES),
+  };
 
   state.edgeMask.fill(0);
   state.nodeMask.fill(0);
 
-  // 1. Star aggregation detection
   const starHubIndices = new Set();
   for (let i = 0; i < state.nodeCount; i += 1) {
     if (state.inDegree[i] >= starMinInDegree && state.inAmount[i] >= starMinAmount) {
@@ -169,28 +197,27 @@ export function detectBlackGoldPatterns(state, marketAuditEvents = [], options =
     }
   }
 
-  // 2. Laundering cycle detection (Tarjan SCC + bounded cycle length 3..6)
   const adj = buildAdjacency(state.nodeCount, state.edgeSrc, state.edgeDst);
   const sccs = findStronglyConnectedComponents(state.nodeCount, adj);
-  const { cycleNodeSet, cycleEdgeSet } = collectBoundedCycleEdges(
+  const cycleRes = collectBoundedCycleEdges(
     sccs,
     adj,
     maxCycleLen,
     state.edgeMask,
-    state.nodeMask
+    state.nodeMask,
+    budget,
   );
 
-  // 3. Overpriced auction edge detection
   const auditIdx = indexAbnormalAuditEvents(marketAuditEvents, auctionMinRatio);
   const auctionEdgeIds = [];
   for (let e = 0; e < state.edgeCount; e += 1) {
     const meta = state.edges[e];
-    const ch = String(meta.channel || "").toUpperCase();
+    const ch = String(meta.channel || '').toUpperCase();
     const refKey = `${ch}#${meta.refId}`;
     const tripleKey = `${meta.src}->${meta.dst}:${meta.itemId}`;
     const ratioHit = Number(meta.deviationRatio) >= auctionMinRatio;
     const matched = meta.abnormalPrice || ratioHit || auditIdx.byRef.has(refKey) || auditIdx.byTriple.has(tripleKey);
-    if (ch === "AUCTION" && matched) {
+    if (ch === 'AUCTION' && matched) {
       state.edgeMask[e] |= EDGE_AUCTION;
       state.nodeMask[state.edgeSrc[e]] |= EDGE_AUCTION;
       state.nodeMask[state.edgeDst[e]] |= EDGE_AUCTION;
@@ -198,7 +225,6 @@ export function detectBlackGoldPatterns(state, marketAuditEvents = [], options =
     }
   }
 
-  // Elevate node taint for pattern-flagged accounts
   for (let i = 0; i < state.nodeCount; i += 1) {
     if (starHubIndices.has(i)) {
       state.taint[i] = Math.max(state.taint[i], 0.95);
@@ -212,8 +238,9 @@ export function detectBlackGoldPatterns(state, marketAuditEvents = [], options =
   return {
     starHubIds: [...starHubIndices].map((idx) => state.nodeIds[idx]),
     starEdgeIds,
-    cycleNodeIds: [...cycleNodeSet].map((idx) => state.nodeIds[idx]),
-    cycleEdgeIds: [...cycleEdgeSet].map((idx) => state.edges[idx].edgeId),
+    cycleNodeIds: [...cycleRes.cycleNodeSet].map((idx) => state.nodeIds[idx]),
+    cycleEdgeIds: [...cycleRes.cycleEdgeSet].map((idx) => state.edges[idx].edgeId),
     auctionEdgeIds,
+    budgetExhausted: cycleRes.budgetExhausted,
   };
 }

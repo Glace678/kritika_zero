@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# 【模块职责】以 SQLite 严格只读 URI 模式导出市场审计、成交与 FairPlay 证据表为 l121-forensics-bundle/v1。
-# 【上游入口与下游输出】读取离线 SQLite 快照文件，输出供 warroom 前端消费的版本化 JSON 取证包。
-# 【线程模型与不变量】单进程只读执行，严禁任何写语句或 PRAGMA 写模式，缺失表降级为空数组并记录。
-# 【安全修改指南】仅使用 Python 标准库；修改后运行 node admin-console/warroom/test_warroom.mjs 回归。
+# 【职责】以 SQLite 严格只读 URI 模式导出市场审计、成交与 FairPlay 证据表为 l121-forensics-bundle/v1。
+# 【上下游】读取离线 SQLite 快照文件，输出供 warroom 前端消费的版本化 JSON 取证包。
+# 【线程/不变量】单进程只读执行，严禁任何写语句或 PRAGMA 写模式，缺失表降级为空数组并记录。
+# 【修改验证入口】仅使用 Python 标准库；修改后运行 node --test admin-console/warroom/test_warroom.mjs 回归。
 
 import argparse
 import json
@@ -156,6 +156,8 @@ def fetch_bans(conn: sqlite3.Connection, tables: set[str]) -> list[dict]:
             "id": int(row["id"]),
             "createdAt": int(row["created_at"]),
             "expiresAt": int(row["expires_at"]),
+            "target_type": str(row["target_type"]),
+            "target_value": str(row["target_value"]),
             "targetType": str(row["target_type"]),
             "targetValue": str(row["target_value"]),
             "reason": str(row["reason"]),
@@ -183,6 +185,7 @@ def export_readonly_bundle(db_path: Path) -> dict:
 
     active_bans = sum(1 for item in bans if item["active"])
     return {
+        "schema": CONTRACT_VERSION,
         "schemaVersion": CONTRACT_VERSION,
         "source": {
             "kind": "sqlite_readonly_snapshot",

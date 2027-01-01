@@ -290,6 +290,7 @@ function verifyFallbackOnly(ordered, parseWarnings) {
     if (typeof rec.digest !== 'string' || !HEX_64_PATTERN.test(rec.digest)) {
       return {
         status: VERIFY_STATUS.BROKEN,
+        verified: false,
         sourceShape: SOURCE_SHAPES.SQLITE_FALLBACK,
         checkedCount: i,
         brokenRecordId: rec.id,
@@ -304,6 +305,7 @@ function verifyFallbackOnly(ordered, parseWarnings) {
   }
   return {
     status: VERIFY_STATUS.PARTIAL_DB_FALLBACK,
+    verified: false,
     sourceShape: SOURCE_SHAPES.SQLITE_FALLBACK,
     checkedCount: ordered.length,
     brokenRecordId: null,
@@ -345,6 +347,7 @@ export async function verifyEvidenceChain(input, options = {}) {
   if (ordered.length === 0) {
     return {
       status: VERIFY_STATUS.VERIFIED,
+      verified: true,
       sourceShape: SOURCE_SHAPES.SESSION_MEMORY,
       checkedCount: 0,
       brokenRecordId: null,
@@ -368,6 +371,7 @@ export async function verifyEvidenceChain(input, options = {}) {
   if (!firstCheck.ok) {
     return {
       status: VERIFY_STATUS.BROKEN,
+      verified: false,
       sourceShape: dominantShape,
       checkedCount: 0,
       brokenRecordId: ordered[0].id,
@@ -385,6 +389,7 @@ export async function verifyEvidenceChain(input, options = {}) {
     if (i > 0 && rec.previous !== ordered[i - 1].digest) {
       return {
         status: VERIFY_STATUS.BROKEN,
+        verified: false,
         sourceShape: dominantShape,
         checkedCount: i,
         brokenRecordId: rec.id,
@@ -404,6 +409,7 @@ export async function verifyEvidenceChain(input, options = {}) {
     if (computed !== rec.digest) {
       return {
         status: VERIFY_STATUS.BROKEN,
+        verified: false,
         sourceShape: dominantShape,
         checkedCount: i,
         brokenRecordId: rec.id,
@@ -420,6 +426,7 @@ export async function verifyEvidenceChain(input, options = {}) {
   const windowNote = windowTruncated ? '（100 条滑动窗口已截断早期记录，首条锚定有效 64 位前驱哈希）' : '';
   return {
     status: VERIFY_STATUS.VERIFIED,
+    verified: true,
     sourceShape: dominantShape,
     checkedCount: ordered.length,
     brokenRecordId: null,

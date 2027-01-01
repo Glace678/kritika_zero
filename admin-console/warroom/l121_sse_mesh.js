@@ -1,18 +1,24 @@
 // 【职责】维护同源多标签页 BroadcastChannel 主从租约，保证仅由唯一 Leader 打开上游 SSE。
 // 【上下游】被 l121_live_adapter.js 组合使用；在无 BroadcastChannel 环境自动退化为单实例模式。
-// 【不变量】任一时刻最多 1 个 Leader 持有 SSE；心跳 2s、超时 6s 自动接管，关闭前广播 leader_bye。
-// 【验证入口】执行 node --test admin-console/warroom/test_warroom.mjs 验证双实例单 SSE 复用。
+// 【线程/不变量】任一时刻最多 1 个 Leader 持有 SSE；leader_bye 接管引入随机抖动防多标签建连风暴。
+// 【修改验证入口】执行 node --test admin-console/warroom/test_warroom.mjs 验证单 SSE 复用与抖动接管。
 
 export const CHANNEL_NAME = 'l121-warroom-sse-v1';
+
+const DEFAULT_FAILOVER_MIN_MS = 80;
+const DEFAULT_FAILOVER_MAX_MS = 320;
 
 export class L121SseMesh {
   constructor(options) {
     this.tabId = options.tabId;
     this.BroadcastChannelImpl = options.BroadcastChannelImpl;
-    this.now = options.now;
-    this.heartbeatMs = options.heartbeatMs;
-    this.leaseTimeoutMs = options.leaseTimeoutMs;
-    this.electionDelayMs = options.electionDelayMs;
+    this.now = options.now || (() => Date.now());
+    this.rng = options.random || Math.random;
+    this.heartbeatMs = options.heartbeatMs ?? 2000;
+    this.leaseTimeoutMs = options.leaseTimeoutMs ?? 6000;
+    this.electionDelayMs = options.electionDelayMs ?? 120;
+    this.failoverMinMs = options.failoverMinMs ?? DEFAULT_FAILOVER_MIN_MS;
+    this.failoverMaxMs = options.failoverMaxMs ?? DEFAULT_FAILOVER_MAX_MS;
     this.onBecomeLeader = options.onBecomeLeader;
     this.onBecomeFollower = options.onBecomeFollower;
     this.onStepDown = options.onStepDown;
@@ -25,6 +31,7 @@ export class L121SseMesh {
     this.lastLeaderBeat = 0;
     this.heartbeatTimer = null;
     this.leaseTimer = null;
+    this.failoverTimer = null;
     this.active = false;
   }
 
@@ -97,13 +104,33 @@ export class L121SseMesh {
       return;
     }
     if (msg.type === 'leader_bye' && this.role === 'FOLLOWER') {
-      this.leaderId = null;
-      this._enterLeader();
+      this._scheduleJitteredFailover();
     }
+  }
+
+  _scheduleJitteredFailover() {
+    this.leaderId = null;
+    if (this.failoverTimer !== null) {
+      clearTimeout(this.failoverTimer);
+      this.failoverTimer = null;
+    }
+    const span = Math.max(0, this.failoverMaxMs - this.failoverMinMs);
+    const delayMs = this.failoverMinMs + Math.floor(this.rng() * (span + 1));
+    this.failoverTimer = setTimeout(() => {
+      this.failoverTimer = null;
+      if (!this.active || this.role !== 'FOLLOWER' || this.leaderId !== null) {
+        return;
+      }
+      this._enterLeader();
+    }, delayMs);
   }
 
   _handleLeaderSignal(msg) {
     const incomingId = msg.leaderId || msg.tabId;
+    if (this.failoverTimer !== null) {
+      clearTimeout(this.failoverTimer);
+      this.failoverTimer = null;
+    }
     if (this.role === 'LEADER' && incomingId < this.tabId) {
       this._clearTimers();
       this.onStepDown();
@@ -139,8 +166,7 @@ export class L121SseMesh {
         return;
       }
       if (this.now() - this.lastLeaderBeat > this.leaseTimeoutMs) {
-        this.leaderId = null;
-        this._enterLeader();
+        this._scheduleJitteredFailover();
       }
     }, checkMs);
   }
@@ -163,6 +189,10 @@ export class L121SseMesh {
     if (this.leaseTimer !== null) {
       clearInterval(this.leaseTimer);
       this.leaseTimer = null;
+    }
+    if (this.failoverTimer !== null) {
+      clearTimeout(this.failoverTimer);
+      this.failoverTimer = null;
     }
   }
 }

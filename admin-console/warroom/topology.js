@@ -1,15 +1,15 @@
-// 【模块职责】纯 Canvas 2D 分层批渲染黑金资金拓扑引擎，提供缩放平移、LOD 与退化帧率护栏。
-// 【上游入口与下游输出】对外暴露 createTopologyEngine 与 mountTopology，消费契约包并回调选中节点事件。
-// 【线程模型与不变量】无框架依赖、零外部请求、不触碰外部视口 DOM；连续 10 帧 >20ms 自动降级保 >=50 FPS。
-// 【安全修改指南】修改渲染批次或交互后运行 test_warroom.mjs 与 1920x1080 无头 Chrome 帧率验收。
+// 【职责】纯 Canvas 2D 分层批渲染黑金资金拓扑引擎，支持拖拽平移、光标缩放与空闲 rAF 休眠。
+// 【上下游】对外暴露 createTopologyEngine 与 mountTopology，消费契约包并回调选中节点与指标。
+// 【线程/不变量】每帧 beginPath <= 10 次；休眠且非脏时停止 rAF 空转；ResizeObserver 缓存尺寸。
+// 【修改验证入口】运行 node --test admin-console/warroom/test_warroom.mjs 及无头 Chrome 帧率验收。
 
-import { normalizeForensicsBundle } from "./l121_forensics_contract.js";
+import { CONTRACT_VERSION, normalizeForensicsBundle } from './l121_forensics_contract.js';
 import {
   EDGE_AUCTION,
   EDGE_CYCLE,
   EDGE_STAR,
   detectBlackGoldPatterns,
-} from "./topology_patterns.js";
+} from './topology_patterns.js';
 import {
   applyGraphFilter,
   createGraphState,
@@ -17,20 +17,28 @@ import {
   rebuildSpatialGrid,
   stepForceLayout,
   wakeLayout,
-} from "./topology_layout.js";
+} from './topology_layout.js';
 
 const COLORS = {
-  bg: "#0b1115",
-  edgeNormal: "rgba(116, 152, 166, 0.22)",
-  edgeStar: "rgba(255, 184, 77, 0.88)",
-  edgeCycle: "rgba(255, 77, 141, 0.92)",
-  edgeAuction: "rgba(44, 230, 255, 0.92)",
-  nodeLow: "#537784",
-  nodeMid: "#e5a93c",
-  nodeHigh: "#ff5c72",
-  nodeSelected: "#acf6a5",
-  labelText: "#eef6f8",
+  bg: '#09101d',
+  edgeNormal: 'rgba(116, 152, 166, 0.22)',
+  edgeStar: 'rgba(255, 184, 77, 0.88)',
+  edgeCycle: 'rgba(255, 77, 141, 0.92)',
+  edgeAuction: 'rgba(44, 230, 255, 0.92)',
+  nodeLow: '#537784',
+  nodeMid: '#e5a93c',
+  nodeHigh: '#ff5c72',
+  nodeSelected: '#acf6a5',
+  labelText: '#eef6f8',
 };
+
+const EMPTY_BUNDLE = Object.freeze({
+  schemaVersion: CONTRACT_VERSION,
+  evidenceChain: [],
+  marketAuditEvents: [],
+  fundTopologyEdges: [],
+  bans: [],
+});
 
 function drawEdgeBatch(ctx, state, indices, strokeStyle, lineWidth, bounds, drawArrows, stride = 1) {
   if (indices.length === 0) {
@@ -134,7 +142,7 @@ function drawLodLabels(ctx, state, bounds, zoom, selectedIdx, hoveredIdx) {
   const showAll = zoom >= 1.45;
   ctx.font = `${Math.max(10, Math.min(13, 12 / zoom))}px ui-monospace, monospace`;
   ctx.fillStyle = COLORS.labelText;
-  ctx.textBaseline = "middle";
+  ctx.textBaseline = 'middle';
 
   if (showAll) {
     let drawn = 0;
@@ -161,13 +169,13 @@ function drawLodLabels(ctx, state, bounds, zoom, selectedIdx, hoveredIdx) {
 }
 
 export function createTopologyEngine(rawBundle, options = {}) {
-  const bundle = normalizeForensicsBundle(rawBundle);
+  const bundle = normalizeForensicsBundle(rawBundle || EMPTY_BUNDLE);
   const state = createGraphState(bundle, options);
   const patterns = detectBlackGoldPatterns(state, bundle.marketAuditEvents, options);
 
   const camera = { x: 0, y: 0, zoom: 0.42 };
   const highlightFlags = { star: true, cycle: true, auction: true };
-  let filter = { taintThreshold: 0, accountId: "", hops: 1, onlyPatterns: false };
+  let filter = { taintThreshold: 0, accountId: '', hops: 1, onlyPatterns: false };
   let selectedIdx = -1;
   let hoveredIdx = -1;
   let degraded = false;
@@ -176,8 +184,6 @@ export function createTopologyEngine(rawBundle, options = {}) {
   let fps = 60;
   let avgFrameMs = 8;
   const frameSamples = [];
-
-  // Pre-partition edge batches whenever filter or highlight toggles change
   const batches = { normal: [], star: [], cycle: [], auction: [] };
 
   function rebuildBatches() {
@@ -243,7 +249,7 @@ export function createTopologyEngine(rawBundle, options = {}) {
     }
     const accountId = state.nodeIds[nodeIndex];
     const evidence = bundle.evidenceChain.filter((item) => String(item.owner) === accountId);
-    const bans = bundle.bans.filter((item) => String(item.targetValue) === accountId);
+    const bans = bundle.bans.filter((item) => String(item.target_value ?? item.targetValue) === accountId);
     const relatedEdges = [];
     for (let e = 0; e < state.edgeCount; e += 1) {
       if (state.edgeSrc[e] === nodeIndex || state.edgeDst[e] === nodeIndex) {
@@ -291,8 +297,8 @@ export function createTopologyEngine(rawBundle, options = {}) {
 
   function render(ctx, width, height, dpr = 1) {
     const invZoom = 1 / camera.zoom;
-    const halfW = (width * 0.5) * invZoom + 40;
-    const halfH = (height * 0.5) * invZoom + 40;
+    const halfW = width * 0.5 * invZoom + 40;
+    const halfH = height * 0.5 * invZoom + 40;
     const bounds = {
       minX: camera.x - halfW,
       maxX: camera.x + halfW,
@@ -334,6 +340,7 @@ export function createTopologyEngine(rawBundle, options = {}) {
     setFilter,
     setHighlights,
     getNodeDetails,
+    getHoveredNode: () => hoveredIdx,
     selectNode(idx) {
       selectedIdx = idx;
       return getNodeDetails(idx);
@@ -370,56 +377,84 @@ export function createTopologyEngine(rawBundle, options = {}) {
 }
 
 export function mountTopology(canvas, rawBundle, callbacks = {}) {
-  const ctx = canvas.getContext("2d", { alpha: false });
-  const engine = createTopologyEngine(rawBundle, callbacks.options || {});
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const win = typeof window !== 'undefined' ? window : globalThis;
+  const reqRaf = typeof win.requestAnimationFrame === 'function' ? win.requestAnimationFrame.bind(win) : (fn) => setTimeout(() => fn(performance.now()), 16);
+  const cancelRaf = typeof win.cancelAnimationFrame === 'function' ? win.cancelAnimationFrame.bind(win) : clearTimeout;
+
+  let engine = createTopologyEngine(rawBundle || EMPTY_BUNDLE, callbacks.options || {});
   let dirty = true;
   let rafId = 0;
+  let rafRunning = false;
+  let destroyed = false;
   let dragging = false;
   let draggedNode = -1;
   let lastX = 0;
   let lastY = 0;
   let lastFrameTs = performance.now();
+  let cachedWidth = canvas.width || 640;
+  let cachedHeight = canvas.height || 360;
+  let cachedLeft = 0;
+  let cachedTop = 0;
+  let cachedDpr = 1;
 
-  const origSetFilter = engine.setFilter;
-  engine.setFilter = (next) => {
-    dirty = true;
-    return origSetFilter(next);
-  };
-  const origSetHighlights = engine.setHighlights;
-  engine.setHighlights = (next) => {
-    dirty = true;
-    return origSetHighlights(next);
-  };
-
-  function screenToWorld(clientX, clientY) {
-    const rect = canvas.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
-    const wx = (sx - rect.width * 0.5) / engine.camera.zoom + engine.camera.x;
-    const wy = (sy - rect.height * 0.5) / engine.camera.zoom + engine.camera.y;
-    return { wx, wy };
+  function ensureRunning() {
+    if (destroyed || rafRunning) {
+      return;
+    }
+    rafRunning = true;
+    lastFrameTs = performance.now();
+    rafId = reqRaf(frame);
   }
 
-  function resize() {
-    const rect = canvas.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const w = Math.max(1, Math.round(rect.width * dpr));
-    const h = Math.max(1, Math.round(rect.height * dpr));
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
+  function updateCachedRect() {
+    const rect = typeof canvas.getBoundingClientRect === 'function'
+      ? canvas.getBoundingClientRect()
+      : { width: canvas.width || 640, height: canvas.height || 360, left: 0, top: 0 };
+    cachedDpr = Math.min(win.devicePixelRatio || 1, 2);
+    cachedWidth = Math.max(1, rect.width || canvas.width || 640);
+    cachedHeight = Math.max(1, rect.height || canvas.height || 360);
+    cachedLeft = rect.left || 0;
+    cachedTop = rect.top || 0;
+    const pixelW = Math.max(1, Math.round(cachedWidth * cachedDpr));
+    const pixelH = Math.max(1, Math.round(cachedHeight * cachedDpr));
+    if (canvas.width !== pixelW || canvas.height !== pixelH) {
+      canvas.width = pixelW;
+      canvas.height = pixelH;
     }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    if (ctx && typeof ctx.setTransform === 'function') {
+      ctx.setTransform(cachedDpr, 0, 0, cachedDpr, 0, 0);
+    }
+    dirty = true;
+    ensureRunning();
+  }
+
+  function screenToWorld(clientX, clientY) {
+    const sx = clientX - cachedLeft;
+    const sy = clientY - cachedTop;
+    const wx = (sx - cachedWidth * 0.5) / engine.camera.zoom + engine.camera.x;
+    const wy = (sy - cachedHeight * 0.5) / engine.camera.zoom + engine.camera.y;
+    return { wx, wy, sx, sy };
   }
 
   function onWheel(event) {
     event.preventDefault();
+    const before = screenToWorld(event.clientX, event.clientY);
     const factor = event.deltaY < 0 ? 1.14 : 0.88;
-    engine.camera.zoom = Math.max(0.12, Math.min(6.0, engine.camera.zoom * factor));
+    const nextZoom = Math.max(0.12, Math.min(6.0, engine.camera.zoom * factor));
+    engine.camera.zoom = nextZoom;
+    engine.camera.x = before.wx - (before.sx - cachedWidth * 0.5) / nextZoom;
+    engine.camera.y = before.wy - (before.sy - cachedHeight * 0.5) / nextZoom;
     dirty = true;
+    ensureRunning();
   }
 
   function onPointerDown(event) {
+    if (typeof canvas.getBoundingClientRect === 'function') {
+      const rect = canvas.getBoundingClientRect();
+      cachedLeft = rect.left || 0;
+      cachedTop = rect.top || 0;
+    }
     const { wx, wy } = screenToWorld(event.clientX, event.clientY);
     const hit = engine.pick(wx, wy, 18 / Math.max(engine.camera.zoom, 0.35));
     dragging = true;
@@ -430,7 +465,8 @@ export function mountTopology(canvas, rawBundle, callbacks = {}) {
       engine.state.pinnedNode = hit;
       const details = engine.selectNode(hit);
       dirty = true;
-      if (typeof callbacks.onSelect === "function") {
+      ensureRunning();
+      if (typeof callbacks.onSelect === 'function') {
         callbacks.onSelect(details);
       }
     } else {
@@ -438,15 +474,36 @@ export function mountTopology(canvas, rawBundle, callbacks = {}) {
     }
   }
 
-  function onPointerMove(event) {
-    const { wx, wy } = screenToWorld(event.clientX, event.clientY);
-    if (!dragging) {
-      const hit = engine.pick(wx, wy, 16 / Math.max(engine.camera.zoom, 0.35));
+  function onCanvasPointerMove(event) {
+    if (dragging) {
+      return;
+    }
+    const { wx, wy, sx, sy } = screenToWorld(event.clientX, event.clientY);
+    if (sx < 0 || sy < 0 || sx > cachedWidth || sy > cachedHeight) {
+      return;
+    }
+    const hit = engine.pick(wx, wy, 16 / Math.max(engine.camera.zoom, 0.35));
+    if (hit !== engine.getHoveredNode()) {
       engine.setHoveredNode(hit);
       dirty = true;
+      ensureRunning();
+    }
+  }
+
+  function onCanvasPointerLeave() {
+    if (!dragging && engine.getHoveredNode() !== -1) {
+      engine.setHoveredNode(-1);
+      dirty = true;
+      ensureRunning();
+    }
+  }
+
+  function onWindowPointerMove(event) {
+    if (!dragging) {
       return;
     }
     if (draggedNode >= 0) {
+      const { wx, wy } = screenToWorld(event.clientX, event.clientY);
       engine.moveNode(draggedNode, wx, wy);
     } else {
       const dx = event.clientX - lastX;
@@ -454,9 +511,10 @@ export function mountTopology(canvas, rawBundle, callbacks = {}) {
       engine.camera.x -= dx / engine.camera.zoom;
       engine.camera.y -= dy / engine.camera.zoom;
     }
-    dirty = true;
     lastX = event.clientX;
     lastY = event.clientY;
+    dirty = true;
+    ensureRunning();
   }
 
   function onPointerUp() {
@@ -466,6 +524,10 @@ export function mountTopology(canvas, rawBundle, callbacks = {}) {
   }
 
   function frame(now) {
+    if (destroyed) {
+      rafRunning = false;
+      return;
+    }
     const dt = now - lastFrameTs;
     lastFrameTs = now;
     const workStart = performance.now();
@@ -473,40 +535,104 @@ export function mountTopology(canvas, rawBundle, callbacks = {}) {
       engine.step();
       dirty = true;
     }
-    if (dirty) {
-      const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      engine.render(ctx, rect.width || canvas.width, rect.height || canvas.height, dpr);
+    if (dirty && ctx) {
+      engine.render(ctx, cachedWidth, cachedHeight, cachedDpr);
       dirty = false;
     }
     const workMs = performance.now() - workStart;
     engine.recordFrameDuration(dt, workMs);
-    if (typeof callbacks.onMetrics === "function") {
+    if (typeof callbacks.onMetrics === 'function') {
       callbacks.onMetrics(engine.getMetrics());
     }
-    rafId = requestAnimationFrame(frame);
+    if (engine.state.sleeping && !dirty) {
+      rafRunning = false;
+      rafId = 0;
+      return;
+    }
+    rafId = reqRaf(frame);
   }
 
-  for (let i = 0; i < 35; i += 1) {
-    engine.step();
+  function initBundle(nextBundle) {
+    engine = createTopologyEngine(nextBundle || EMPTY_BUNDLE, callbacks.options || {});
+    for (let i = 0; i < 35 && !engine.state.sleeping; i += 1) {
+      engine.step();
+    }
+    dirty = true;
+    ensureRunning();
+    return engine;
   }
-  resize();
-  window.addEventListener("resize", resize);
-  canvas.addEventListener("wheel", onWheel, { passive: false });
-  canvas.addEventListener("pointerdown", onPointerDown);
-  window.addEventListener("pointermove", onPointerMove);
-  window.addEventListener("pointerup", onPointerUp);
-  rafId = requestAnimationFrame(frame);
+
+  let resizeObserver = null;
+  if (typeof win.ResizeObserver === 'function') {
+    resizeObserver = new win.ResizeObserver(() => updateCachedRect());
+    resizeObserver.observe(canvas);
+  } else if (typeof win.addEventListener === 'function') {
+    win.addEventListener('resize', updateCachedRect);
+  }
+
+  if (typeof canvas.addEventListener === 'function') {
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onCanvasPointerMove);
+    canvas.addEventListener('pointerleave', onCanvasPointerLeave);
+  }
+  if (typeof win.addEventListener === 'function') {
+    win.addEventListener('pointermove', onWindowPointerMove);
+    win.addEventListener('pointerup', onPointerUp);
+  }
+
+  initBundle(rawBundle || EMPTY_BUNDLE);
+  updateCachedRect();
 
   return {
-    engine,
+    get engine() {
+      return engine;
+    },
+    setBundle(nextBundle) {
+      return initBundle(nextBundle);
+    },
+    clear() {
+      return initBundle(EMPTY_BUNDLE);
+    },
+    setFilter(next) {
+      const res = engine.setFilter(next);
+      dirty = true;
+      ensureRunning();
+      return res;
+    },
+    setHighlights(next) {
+      engine.setHighlights(next);
+      dirty = true;
+      ensureRunning();
+    },
+    resetView() {
+      engine.camera.x = 0;
+      engine.camera.y = 0;
+      engine.camera.zoom = 0.42;
+      engine.selectNode(-1);
+      dirty = true;
+      ensureRunning();
+    },
+    isRafRunning: () => rafRunning,
     destroy() {
-      cancelAnimationFrame(rafId);
-      window.removeEventListener("resize", resize);
-      canvas.removeEventListener("wheel", onWheel);
-      canvas.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("pointermove", onPointerMove);
-      window.removeEventListener("pointerup", onPointerUp);
+      destroyed = true;
+      rafRunning = false;
+      cancelRaf(rafId);
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+      } else if (typeof win.removeEventListener === 'function') {
+        win.removeEventListener('resize', updateCachedRect);
+      }
+      if (typeof canvas.removeEventListener === 'function') {
+        canvas.removeEventListener('wheel', onWheel);
+        canvas.removeEventListener('pointerdown', onPointerDown);
+        canvas.removeEventListener('pointermove', onCanvasPointerMove);
+        canvas.removeEventListener('pointerleave', onCanvasPointerLeave);
+      }
+      if (typeof win.removeEventListener === 'function') {
+        win.removeEventListener('pointermove', onWindowPointerMove);
+        win.removeEventListener('pointerup', onPointerUp);
+      }
     },
   };
 }
