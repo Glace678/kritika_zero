@@ -55,6 +55,8 @@ public final class FairPlayReportBridge {
   private static final double TELEMETRY_POSITION_SCALE = 0.01;
   private static final MotionFilter.Dynamics TELEMETRY_DYNAMICS =
       new MotionFilter.Dynamics(32.0, 0.0, 10.0);
+  private static final long MAX_TELEMETRY_FUTURE_JUMP_NANOS = 300_000_000_000L;
+  private static final int MAX_IDENTICAL_FALLBACK_WINDOWS = 16;
   private static final double DEFAULT_MOTION_UPPER_BOUND = 200_000.0;
   private static final double DEFAULT_INTERVAL_MIN_SEC = 0.004;
   private static final double DEFAULT_INTERVAL_MAX_SEC = 2.0;
@@ -180,6 +182,12 @@ public final class FairPlayReportBridge {
     long telemetrySeq;
     long telemetryLastEventNanos;
     long telemetryLastReceiptNanos;
+    long telemetryLastAcceptedWallMs;
+    long telemetryLastFallbackSeq = Long.MIN_VALUE;
+    long telemetryLastFallbackEventNanos = Long.MIN_VALUE;
+    long telemetryLastFallbackReceiptNanos = Long.MIN_VALUE;
+    ObservationStream.Window telemetryLastFallbackWindow;
+    int telemetryIdenticalFallbackCount;
     long telemetryAnomalyCount;
     long telemetryExtremeJumps;
     long protocolMessageSeq;
@@ -347,6 +355,9 @@ public final class FairPlayReportBridge {
   public static void clearArchivedTelemetry() {
     synchronized (ARCHIVED_REVIEW_MONITORS) {
       ARCHIVED_REVIEW_MONITORS.clear();
+    }
+    synchronized (ACCOUNT_TELEMETRY) {
+      ACCOUNT_TELEMETRY.clear();
     }
   }
 
@@ -1066,7 +1077,17 @@ public final class FairPlayReportBridge {
                   defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
         }
         try {
-          result = state.telemetry.add(frame, sample);
+          if (isFutureTelemetryTimestamp(state, frame, nowMs)) {
+            recordFallbackWindow(state, frame, sample);
+          } else {
+            result = state.telemetry.add(frame, sample);
+            if (result.isPresent() || state.telemetry.lastObserveReanchored()) {
+              state.telemetryLastAcceptedWallMs = nowMs;
+              resetFallbackWindowDedup(state);
+            } else {
+              recordFallbackWindow(state, frame, sample);
+            }
+          }
         } catch (ArithmeticException ex) {
           recordExtremeMotion(
               state, sample.interval(), sample.damageRate(), sample.goldRate(), ex);
@@ -1756,6 +1777,67 @@ public final class FairPlayReportBridge {
     resetTelemetryClock(state, safeNowNanos);
   }
 
+  private static boolean isFutureTelemetryTimestamp(
+      SessionState state, MotionFilter.Frame frame, long nowMs) {
+    if (frame.receiptNanos() - frame.eventNanos() > MAX_TELEMETRY_FUTURE_JUMP_NANOS) {
+      return true;
+    }
+    if (state.telemetry == null || state.telemetry.lastReceiptNanos() < 0L) {
+      return false;
+    }
+    long wallElapsedNanos = 0L;
+    if (state.telemetryLastAcceptedWallMs > 0L && nowMs > state.telemetryLastAcceptedWallMs) {
+      long wallElapsedMs = nowMs - state.telemetryLastAcceptedWallMs;
+      long maxWallMs = (Long.MAX_VALUE - MAX_TELEMETRY_FUTURE_JUMP_NANOS) / 1_000_000L;
+      wallElapsedNanos = Math.min(wallElapsedMs, maxWallMs) * 1_000_000L;
+    }
+    long maxAllowedJumpNanos = MAX_TELEMETRY_FUTURE_JUMP_NANOS + wallElapsedNanos;
+    long prevEventNanos = state.telemetry.lastEventNanos();
+    long prevReceiptNanos = state.telemetry.lastReceiptNanos();
+    boolean eventFutureJump =
+        prevEventNanos >= 0L
+            && frame.eventNanos() > prevEventNanos
+            && (frame.eventNanos() - prevEventNanos) > maxAllowedJumpNanos;
+    boolean receiptFutureJump =
+        frame.receiptNanos() > prevReceiptNanos
+            && (frame.receiptNanos() - prevReceiptNanos) > maxAllowedJumpNanos;
+    return eventFutureJump || receiptFutureJump;
+  }
+
+  private static void recordFallbackWindow(
+      SessionState state, MotionFilter.Frame frame, ObservationStream.Window sample) {
+    if (state.telemetry == null
+        || state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
+      return;
+    }
+    boolean sameFallback =
+        frame.sequence() == state.telemetryLastFallbackSeq
+            && frame.eventNanos() == state.telemetryLastFallbackEventNanos
+            && frame.receiptNanos() == state.telemetryLastFallbackReceiptNanos
+            && sample.equals(state.telemetryLastFallbackWindow);
+    if (sameFallback) {
+      if (state.telemetryIdenticalFallbackCount >= MAX_IDENTICAL_FALLBACK_WINDOWS) {
+        return;
+      }
+      state.telemetryIdenticalFallbackCount++;
+    } else {
+      state.telemetryLastFallbackSeq = frame.sequence();
+      state.telemetryLastFallbackEventNanos = frame.eventNanos();
+      state.telemetryLastFallbackReceiptNanos = frame.receiptNanos();
+      state.telemetryLastFallbackWindow = sample;
+      state.telemetryIdenticalFallbackCount = 1;
+    }
+    state.telemetry.addWindowOnly(sample);
+  }
+
+  private static void resetFallbackWindowDedup(SessionState state) {
+    state.telemetryLastFallbackSeq = Long.MIN_VALUE;
+    state.telemetryLastFallbackEventNanos = Long.MIN_VALUE;
+    state.telemetryLastFallbackReceiptNanos = Long.MIN_VALUE;
+    state.telemetryLastFallbackWindow = null;
+    state.telemetryIdenticalFallbackCount = 0;
+  }
+
   private static SplitCalibration defaultCalibration() {
     SplitCalibration cached = defaultTelemetryCalibration;
     if (cached != null) {
@@ -1764,12 +1846,13 @@ public final class FairPlayReportBridge {
     synchronized (FairPlayReportBridge.class) {
       if (defaultTelemetryCalibration == null) {
         SplitCalibration.Trainer trainer = new SplitCalibration.Trainer("default");
-        int innerSpan = SplitCalibration.SIZE - 2 * SplitCalibration.TAIL_RANK + 1;
         for (int i = 0; i < SplitCalibration.SIZE; i++) {
-          double u = (i + 1.0) / (SplitCalibration.SIZE + 1.0);
           trainer.add(
               new SplitCalibration.Reading(
-                  calibratedMotion(i), calibratedInterval(i), u * 5000.0, u * 1000.0));
+                  calibratedMotion(i),
+                  calibratedInterval(i),
+                  calibratedDamageRate(i),
+                  calibratedGoldRate(i)));
         }
         defaultTelemetryCalibration = trainer.freeze();
       }
@@ -1778,12 +1861,24 @@ public final class FairPlayReportBridge {
   }
 
   private static double calibratedMotion(int index) {
+    return calibratedNonNegativeRate(index, 10.0);
+  }
+
+  private static double calibratedDamageRate(int index) {
+    return calibratedNonNegativeRate(index, 5000.0);
+  }
+
+  private static double calibratedGoldRate(int index) {
+    return calibratedNonNegativeRate(index, 1000.0);
+  }
+
+  private static double calibratedNonNegativeRate(int index, double highValue) {
     int lowIndex = SplitCalibration.TAIL_RANK - 1;
     int highIndex = SplitCalibration.SIZE - SplitCalibration.TAIL_RANK;
     if (index <= lowIndex) {
       return 0.0;
     }
-    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * 10.0;
+    return ((index - lowIndex) / (double) (highIndex - lowIndex)) * highValue;
   }
 
   private static double calibratedInterval(int index) {
