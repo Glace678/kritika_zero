@@ -14,6 +14,7 @@ public final class DenseLu {
     private static final double MIN_RELATIVE_PIVOT = 1e-12;
     private static final double MAX_RELATIVE_RESIDUAL = 1e-10;
     private static final double MAX_CONDITION_NUMBER = 1e12;
+    private static final int CONDITION_ESTIMATE_ITERATIONS = 5;
     private final double[][] original;
     private final double[][] factors;
     private final int[] permutation;
@@ -39,6 +40,7 @@ public final class DenseLu {
             eliminate(column);
         }
         matrixInfNorm = infinityNorm(original);
+        validateConditionNumber();
     }
 
     private double copyAndMeasureScale(double[][] matrix, int size) {
@@ -134,6 +136,13 @@ public final class DenseLu {
             throw new IllegalArgumentException("RHS dimension mismatch");
         }
         double rhsNorm = maxAbsFinite(rhs, "Non-finite RHS value");
+        double[] solution = solveRaw(rhs);
+        verifySolution(rhs, solution, rhsNorm);
+        return solution;
+    }
+
+    private double[] solveRaw(double[] rhs) {
+        int size = factors.length;
         double[] solution = new double[size];
         for (int row = 0; row < size; row++) {
             double value = rhs[permutation[row]];
@@ -156,8 +165,153 @@ public final class DenseLu {
             }
             solution[row] = solved;
         }
-        verifySolution(rhs, solution, rhsNorm);
         return solution;
+    }
+
+    private double[] solveTransposeRaw(double[] rhs) {
+        int size = factors.length;
+        double[] intermediate = new double[size];
+        for (int row = 0; row < size; row++) {
+            double value = rhs[row];
+            for (int column = 0; column < row; column++) {
+                value -= factors[column][row] * intermediate[column];
+            }
+            double solved = value / factors[row][row];
+            if (!Double.isFinite(solved)) {
+                throw new ArithmeticException("Non-finite transpose linear system solution");
+            }
+            intermediate[row] = solved;
+        }
+        for (int row = size - 1; row >= 0; row--) {
+            double value = intermediate[row];
+            for (int column = row + 1; column < size; column++) {
+                value -= factors[column][row] * intermediate[column];
+            }
+            if (!Double.isFinite(value)) {
+                throw new ArithmeticException("Non-finite transpose linear system solution");
+            }
+            intermediate[row] = value;
+        }
+        double[] solution = new double[size];
+        for (int row = 0; row < size; row++) {
+            solution[permutation[row]] = intermediate[row];
+        }
+        return solution;
+    }
+
+    private void validateConditionNumber() {
+        int size = factors.length;
+        if (size == 1) {
+            return;
+        }
+        double invInfNormEstimate;
+        try {
+            invInfNormEstimate = estimateInverseInfNorm(size);
+        } catch (ArithmeticException overflow) {
+            throw new IllegalArgumentException("Linear system condition number exceeded threshold", overflow);
+        }
+        double estimatedCondition = matrixInfNorm * invInfNormEstimate;
+        if (!Double.isFinite(estimatedCondition) || estimatedCondition > MAX_CONDITION_NUMBER) {
+            throw new IllegalArgumentException("Linear system condition number exceeded threshold");
+        }
+    }
+
+    private double estimateInverseInfNorm(int size) {
+        double[] probe = new double[size];
+        double initialWeight = 1.0 / size;
+        for (int index = 0; index < size; index++) {
+            probe[index] = initialWeight;
+        }
+        double[] x = solveTransposeRaw(probe);
+        double bestEstimate = oneNorm(x);
+        if (!Double.isFinite(bestEstimate)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        for (int iteration = 0; iteration < CONDITION_ESTIMATE_ITERATIONS; iteration++) {
+            double[] signs = signVector(x);
+            double[] z = solveRaw(signs);
+            int maxIndex = argMaxAbs(z);
+            double zMax = Math.abs(z[maxIndex]);
+            double zDotProbe = dot(z, probe);
+            if (!Double.isFinite(zMax) || !Double.isFinite(zDotProbe)) {
+                return Double.POSITIVE_INFINITY;
+            }
+            if (zMax <= zDotProbe) {
+                break;
+            }
+            probe = unitBasis(size, maxIndex);
+            x = solveTransposeRaw(probe);
+            double candidate = oneNorm(x);
+            if (!Double.isFinite(candidate)) {
+                return Double.POSITIVE_INFINITY;
+            }
+            if (candidate <= bestEstimate) {
+                break;
+            }
+            bestEstimate = candidate;
+        }
+        return Math.max(bestEstimate, alternatingProbeEstimate(size));
+    }
+
+    private double alternatingProbeEstimate(int size) {
+        double[] probe = new double[size];
+        double probeNorm = 0.0;
+        double denom = size - 1.0;
+        for (int index = 0; index < size; index++) {
+            double sign = (index & 1) == 0 ? 1.0 : -1.0;
+            double entry = sign * (1.0 + index / denom);
+            probe[index] = entry;
+            probeNorm += Math.abs(entry);
+        }
+        double[] x = solveTransposeRaw(probe);
+        double xNorm = oneNorm(x);
+        if (!Double.isFinite(xNorm)) {
+            return Double.POSITIVE_INFINITY;
+        }
+        return xNorm / probeNorm;
+    }
+
+    private static double oneNorm(double[] values) {
+        double sum = 0.0;
+        for (double value : values) {
+            sum += Math.abs(value);
+        }
+        return sum;
+    }
+
+    private static double[] signVector(double[] values) {
+        double[] signs = new double[values.length];
+        for (int index = 0; index < values.length; index++) {
+            signs[index] = values[index] >= 0.0 ? 1.0 : -1.0;
+        }
+        return signs;
+    }
+
+    private static int argMaxAbs(double[] values) {
+        int bestIndex = 0;
+        double bestAbs = Math.abs(values[0]);
+        for (int index = 1; index < values.length; index++) {
+            double candidate = Math.abs(values[index]);
+            if (candidate > bestAbs) {
+                bestAbs = candidate;
+                bestIndex = index;
+            }
+        }
+        return bestIndex;
+    }
+
+    private static double dot(double[] left, double[] right) {
+        double sum = 0.0;
+        for (int index = 0; index < left.length; index++) {
+            sum += left[index] * right[index];
+        }
+        return sum;
+    }
+
+    private static double[] unitBasis(int size, int index) {
+        double[] basis = new double[size];
+        basis[index] = 1.0;
+        return basis;
     }
 
     private void verifySolution(double[] rhs, double[] solution, double rhsNorm) {

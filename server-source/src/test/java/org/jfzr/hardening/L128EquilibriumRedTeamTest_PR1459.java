@@ -78,9 +78,23 @@ public final class L128EquilibriumRedTeamTest_PR1459 {
             {0.0, 0.0, 1e-4, 1.0},
             {0.0, 0.0, 0.0, 1e-4}
         };
-        DenseLu chainedLu = new DenseLu(chainedIllConditioned);
-        fails(IllegalArgumentException.class, () -> chainedLu.solve(new double[]{0.0, 0.0, 0.0, 1.0}),
-            "单步主元未触发阈值但条件数超过 1e12 的病态系统必须在 solve 阶段被拦截");
+        fails(IllegalArgumentException.class, () -> new DenseLu(chainedIllConditioned),
+            "单步主元未触发阈值但条件数超过 1e12 的病态系统必须在构造期被拦截");
+
+        double[][] cond2e12 = {{1.0, 1.0}, {1.0, 1.0 + 2e-12}};
+        fails(IllegalArgumentException.class, () -> new DenseLu(cond2e12),
+            "条件数约 2.0e12 的 2×2 病态矩阵必须在构造期被拦截");
+
+        int size = 48;
+        double[][] kahanUnitPivot = new double[size][size];
+        for (int row = 0; row < size; row++) {
+            kahanUnitPivot[row][row] = 1.0;
+            for (int column = row + 1; column < size; column++) {
+                kahanUnitPivot[row][column] = -1.0;
+            }
+        }
+        fails(IllegalArgumentException.class, () -> new DenseLu(kahanUnitPivot),
+            "48×48 全 1 主元上三角 Kahan 类病态矩阵（κ_∞ ≈ 6.7e15）必须在构造期被拦截");
     }
 
     private static void testZeroRhsAndWellConditionedConsistency() {
