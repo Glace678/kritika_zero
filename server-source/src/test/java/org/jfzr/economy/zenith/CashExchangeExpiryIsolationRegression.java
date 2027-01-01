@@ -5,11 +5,12 @@
 
 package org.jfzr.economy.zenith;
 
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+import static org.jfzr.testing.SqliteFixture.textOrEmpty;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -51,28 +52,6 @@ public final class CashExchangeExpiryIsolationRegression {
   private static void exec(Database db, String sql) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(sql);
-    }
-  }
-
-  private static long queryLong(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static String queryString(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : "";
-      }
     }
   }
 
@@ -169,7 +148,7 @@ public final class CashExchangeExpiryIsolationRegression {
         + " WHEN NEW.order_id = " + badId + " AND NEW.status = 'EXPIRED'"
         + " BEGIN SELECT RAISE(ABORT, 'simulated poisoned cash exchange order'); END");
 
-    long orphanBefore = queryLong(db,
+    long orphanBefore = longOrZero(db,
         "SELECT COALESCE(SUM(balance), 0) FROM economy_system_account"
             + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
 
@@ -177,35 +156,35 @@ public final class CashExchangeExpiryIsolationRegression {
     check(expired == 3, "bad order isolated; all 3 healthy orders expired in same batch");
 
     // 1. Bad order remained LISTED with escrow untouched (not silently marked terminal).
-    check("LISTED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", badId)),
+    check("LISTED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", badId)),
         "bad order remains LISTED");
-    check("LISTED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", badId)),
+    check("LISTED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", badId)),
         "bad order meta remains LISTED");
-    check(queryLong(db, "SELECT gold FROM economy_cash_escrow WHERE order_id=?", badId) == 500L,
+    check(longOrZero(db, "SELECT gold FROM economy_cash_escrow WHERE order_id=?", badId) == 500L,
         "bad order escrow intact");
 
     // 2. Normal expired order refunded directly to wallet.
-    check("EXPIRED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", normalId)),
+    check("EXPIRED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", normalId)),
         "normal order marked EXPIRED");
-    check("EXPIRED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", normalId)),
+    check("EXPIRED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", normalId)),
         "normal meta marked EXPIRED");
-    check(queryLong(db, "SELECT gold FROM game_character WHERE id=202") == 50_000L,
+    check(longOrZero(db, "SELECT gold FROM game_character WHERE id=202") == 50_000L,
         "normal seller wallet refunded 700 gold");
 
     // 3. Full-wallet seller expired order fell back to MailService.
-    check("EXPIRED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", fullId)),
+    check("EXPIRED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", fullId)),
         "full-wallet order marked EXPIRED");
-    check(queryLong(db, "SELECT gold FROM game_character WHERE id=203") == NEAR_CAP_GOLD,
+    check(longOrZero(db, "SELECT gold FROM game_character WHERE id=203") == NEAR_CAP_GOLD,
         "full-wallet seller gold stayed capped");
-    check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=203 AND gold=1000 AND claimed=0") == 1L,
+    check(longOrZero(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=203 AND gold=1000 AND claimed=0") == 1L,
         "full-wallet seller received unclaimed 1000 gold mail");
 
     // 4. Deleted seller expired order forfeited via CashEscrow.forfeitOrphan.
-    check("EXPIRED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", orphanId)),
+    check("EXPIRED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", orphanId)),
         "orphan order marked EXPIRED");
-    check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orphanId) == 0L,
+    check(longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orphanId) == 0L,
         "orphan escrow removed");
-    long orphanAfter = queryLong(db,
+    long orphanAfter = longOrZero(db,
         "SELECT COALESCE(SUM(balance), 0) FROM economy_system_account"
             + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
     check(orphanAfter - orphanBefore == 1200L, "orphan escrow credited 1200 gold to system:orphan_escrow");
@@ -225,11 +204,11 @@ public final class CashExchangeExpiryIsolationRegression {
         "bad order skipped while inside failure cooldown window");
     check(P12EconomyService.expireCashExchangeOrders(dao, baseMs + 2_000L) == 1,
         "bad order expires cleanly after root cause fixed and cooldown elapsed");
-    check(queryLong(db, "SELECT gold FROM game_character WHERE id=201") == 50_000L,
+    check(longOrZero(db, "SELECT gold FROM game_character WHERE id=201") == 50_000L,
         "bad order seller refunded 500 gold after recovery");
-    check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L,
+    check(longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L,
         "all escrow rows cleared");
-    check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+    check(longOrZero(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
         + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
         "double-entry journal strictly balanced");
   }
@@ -249,9 +228,9 @@ public final class CashExchangeExpiryIsolationRegression {
         dao, 205, buyId, "bridge-buy:" + buyId, 40L).applied(),
         "bridge buy settled order");
     // Confirm stale LISTED meta rows exist from legacy bridge path.
-    check("LISTED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", cancelId)),
+    check("LISTED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", cancelId)),
         "legacy bridge cancel left meta LISTED");
-    check("LISTED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", buyId)),
+    check("LISTED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", buyId)),
         "legacy bridge buy left meta LISTED");
 
     // Any write attempt against p12_cash_exchange_order during sweep must fail if candidates were not filtered.
@@ -271,12 +250,12 @@ public final class CashExchangeExpiryIsolationRegression {
     var first = P12StockSaveBridge.registerQuotedGoldAtomic(dao, 202, 250L, 25L, baseSec * 1_000L);
     check(first.applied(), "periodic test order 1 registered");
     long firstId = first.primaryId();
-    long goldBeforeFirst = queryLong(db, "SELECT gold FROM game_character WHERE id=202");
+    long goldBeforeFirst = longOrZero(db, "SELECT gold FROM game_character WHERE id=202");
 
     Phase9Auction.settleExpiredListings(db, baseSec + 10L);
-    check("EXPIRED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", firstId)),
+    check("EXPIRED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", firstId)),
         "Phase9Auction periodic tick expired stale cash exchange order");
-    check(queryLong(db, "SELECT gold FROM game_character WHERE id=202") == goldBeforeFirst + 250L,
+    check(longOrZero(db, "SELECT gold FROM game_character WHERE id=202") == goldBeforeFirst + 250L,
         "periodic tick refunded 250 gold to seller");
 
     // Second order within 5s rate-limit window should wait until interval elapses.
@@ -284,11 +263,11 @@ public final class CashExchangeExpiryIsolationRegression {
     check(second.applied(), "periodic test order 2 registered");
     long secondId = second.primaryId();
     Phase9Auction.settleExpiredListings(db, baseSec + 11L);
-    check("LISTED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", secondId)),
+    check("LISTED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", secondId)),
         "periodic sweep rate-limited within 5s interval");
 
     Phase9Auction.settleExpiredListings(db, baseSec + 20L);
-    check("EXPIRED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", secondId)),
+    check("EXPIRED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", secondId)),
         "periodic sweep runs again after 5s interval elapses");
   }
 

@@ -105,7 +105,7 @@ final class PvpMatchViews {
       return PvpMatchService.DEFAULT_SEASON_ID;
     }
     try (Connection conn = dao.database().open()) {
-      return PvpMatchStore.readActiveSeasonIdReadOnly(conn);
+      return PvpSeasonStore.readActiveSeasonIdReadOnly(conn);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read active PvP season", failure);
     }
@@ -119,7 +119,7 @@ final class PvpMatchViews {
       if (!PvpMatchService.hasTable(conn, "pvp_player_rating")) {
         return RankListSnapshot.empty();
       }
-      int seasonId = PvpMatchStore.readActiveSeasonIdReadOnly(conn);
+      int seasonId = PvpSeasonStore.readActiveSeasonIdReadOnly(conn);
       List<PvpRankRow> topRanks = queryTopRanks(conn, seasonId, PACKET_PAGE_SIZE);
       long updateTimeMs = queryLatestUpdateMs(conn, seasonId);
       PvpRankRow myRow = characterId > 0 ? queryPersonalRank(conn, seasonId, characterId) : null;
@@ -260,7 +260,7 @@ final class PvpMatchViews {
       if (!PvpMatchService.hasTable(conn, "pvp_player_rating")) {
         return new Summary(0, 0, 0);
       }
-      int seasonId = PvpMatchStore.readActiveSeasonIdReadOnly(conn);
+      int seasonId = PvpSeasonStore.readActiveSeasonIdReadOnly(conn);
       try (PreparedStatement query = conn.prepareStatement(sql)) {
         query.setInt(1, seasonId);
         query.setInt(2, PACKET_PAGE_SIZE);
@@ -293,7 +293,7 @@ final class PvpMatchViews {
       if (!PvpMatchService.hasTable(conn, "pvp_player_rating")) {
         return List.of();
       }
-      int seasonId = PvpMatchStore.readActiveSeasonIdReadOnly(conn);
+      int seasonId = PvpSeasonStore.readActiveSeasonIdReadOnly(conn);
       return queryLeaderboard(conn, seasonId, limit);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to load PvP leaderboard", failure);
@@ -340,7 +340,7 @@ final class PvpMatchViews {
       if (!PvpMatchService.hasTable(conn, "pvp_player_rating")) {
         return null;
       }
-      boolean hasPeak = PvpMatchStore.hasColumn(conn, "pvp_player_rating", "peak_rating");
+      boolean hasPeak = PvpSchemaStore.hasColumn(conn, "pvp_player_rating", "peak_rating");
       String peakCol = hasPeak ? "peak_rating" : "rating";
       String sql = "SELECT season_id, character_id, player_name, rating, " + peakCol
           + ", deviation, volatility, wins, losses, draws, streak, max_streak, "
@@ -465,7 +465,7 @@ final class PvpMatchViews {
           || !PvpMatchService.hasTable(conn, "pvp_room_member")) {
         return false;
       }
-      return PvpMatchStore.findActiveRoom(conn, characterId) > 0;
+      return PvpRoomJoinStore.findActiveRoom(conn, characterId) > 0;
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to check active PvP room membership", failure);
     }
@@ -508,7 +508,7 @@ final class PvpMatchViews {
       }
     }
     if (PvpMatchService.hasTable(conn, "pvp_room_member")) {
-      return PvpMatchStore.findActiveRoom(conn, characterId);
+      return PvpRoomJoinStore.findActiveRoom(conn, characterId);
     }
     return 0;
   }
@@ -577,7 +577,7 @@ final class PvpMatchViews {
     if (!PvpMatchService.hasTable(conn, "pvp_room_member")) {
       return new TeamWatchSummary("", "", 0, 0);
     }
-    boolean hasEntryOrder = PvpMatchStore.hasColumn(conn, "pvp_room_member", "entry_order");
+    boolean hasEntryOrder = PvpSchemaStore.hasColumn(conn, "pvp_room_member", "entry_order");
     String orderClause = hasEntryOrder
         ? "ORDER BY team ASC, CASE WHEN entry_order > 0 THEN 0 ELSE 1 END ASC, "
             + "entry_order ASC, slot_index ASC, character_id ASC"
@@ -660,7 +660,7 @@ final class PvpMatchViews {
     boolean eliminatedFinals = false;
     boolean tournCancel = false;
     try (Connection conn = dao.database().open()) {
-      TournamentSchedule schedule = PvpMatchStore.loadTournamentSchedule(conn, seasonId);
+      TournamentSchedule schedule = PvpTournamentStore.loadTournamentSchedule(conn, seasonId);
       if (schedule != null && "CANCELLED".equals(schedule.phase())) {
         tournCancel = true;
       }
@@ -763,7 +763,7 @@ final class PvpMatchViews {
     boolean isPrev = false;
     try (Connection conn = dao.database().open()) {
       matches = loadSeasonMatches(conn, seasonId);
-      TournamentSchedule schedule = PvpMatchStore.loadTournamentSchedule(conn, seasonId);
+      TournamentSchedule schedule = PvpTournamentStore.loadTournamentSchedule(conn, seasonId);
       if (schedule != null && "ENDED".equals(schedule.phase())) {
         isPrev = true;
       }
@@ -865,7 +865,7 @@ final class PvpMatchViews {
         }
       }
       if (winnerName.isEmpty()) {
-        TournamentSchedule schedule = PvpMatchStore.loadTournamentSchedule(conn, seasonId);
+        TournamentSchedule schedule = PvpTournamentStore.loadTournamentSchedule(conn, seasonId);
         if (schedule != null && schedule.winnerCharacterId() > 0) {
           winnerName = schedule.winnerPlayerName();
         }
@@ -883,7 +883,7 @@ final class PvpMatchViews {
     if (!PvpMatchService.hasTable(conn, "pvp_tournament_entry")) {
       return List.of();
     }
-    boolean hasFinalsCols = PvpMatchStore.hasColumn(conn, "pvp_tournament_entry", "finals_round");
+    boolean hasFinalsCols = PvpSchemaStore.hasColumn(conn, "pvp_tournament_entry", "finals_round");
     String sql = hasFinalsCols
         ? "SELECT season_id,character_id,player_name,state,prelim_wins,prelim_losses,"
             + "reward_claimed,finals_round,finals_rank,room_serial,updated_at "
@@ -896,7 +896,7 @@ final class PvpMatchViews {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, seasonId);
       ps.setInt(2, limit);
-      return OrderedResults.read(ps, (row, pos) -> PvpMatchStore.readTournamentEntry(row));
+      return OrderedResults.read(ps, (row, pos) -> PvpTournamentStore.readTournamentEntry(row));
     }
   }
 
@@ -905,7 +905,7 @@ final class PvpMatchViews {
     if (!PvpMatchService.hasTable(conn, "pvp_tournament_entry")) {
       return null;
     }
-    boolean hasFinalsCols = PvpMatchStore.hasColumn(conn, "pvp_tournament_entry", "finals_round");
+    boolean hasFinalsCols = PvpSchemaStore.hasColumn(conn, "pvp_tournament_entry", "finals_round");
     String sql = hasFinalsCols
         ? "SELECT season_id,character_id,player_name,state,prelim_wins,prelim_losses,"
             + "reward_claimed,finals_round,finals_rank,room_serial,updated_at "
@@ -917,7 +917,7 @@ final class PvpMatchViews {
       ps.setInt(1, seasonId);
       ps.setInt(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? PvpMatchStore.readTournamentEntry(rs) : null;
+        return rs.next() ? PvpTournamentStore.readTournamentEntry(rs) : null;
       }
     }
   }
@@ -925,7 +925,7 @@ final class PvpMatchViews {
   private static List<TournamentEntry> loadFinalistEntries(Connection conn, int seasonId)
       throws SQLException {
     if (!PvpMatchService.hasTable(conn, "pvp_tournament_entry")
-        || !PvpMatchStore.hasColumn(conn, "pvp_tournament_entry", "finals_round")) {
+        || !PvpSchemaStore.hasColumn(conn, "pvp_tournament_entry", "finals_round")) {
       return List.of();
     }
     String sql = "SELECT season_id,character_id,player_name,state,prelim_wins,prelim_losses,"
@@ -936,7 +936,7 @@ final class PvpMatchViews {
         + "finals_round DESC, prelim_wins DESC, character_id ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, seasonId);
-      return OrderedResults.read(ps, (row, pos) -> PvpMatchStore.readTournamentEntry(row));
+      return OrderedResults.read(ps, (row, pos) -> PvpTournamentStore.readTournamentEntry(row));
     }
   }
 
@@ -954,7 +954,7 @@ final class PvpMatchViews {
       }
     }
     if (round == 0) {
-      TournamentSchedule schedule = PvpMatchStore.loadTournamentSchedule(conn, seasonId);
+      TournamentSchedule schedule = PvpTournamentStore.loadTournamentSchedule(conn, seasonId);
       if (schedule != null) {
         round = schedule.currentRound();
       }
@@ -973,7 +973,7 @@ final class PvpMatchViews {
         + "FROM pvp_tournament_match WHERE season_id=? ORDER BY round_number ASC, slot_index ASC";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, seasonId);
-      return OrderedResults.read(ps, (row, pos) -> PvpMatchStore.readTournamentMatch(row));
+      return OrderedResults.read(ps, (row, pos) -> PvpTournamentStore.readTournamentMatch(row));
     }
   }
 
@@ -992,7 +992,7 @@ final class PvpMatchViews {
         ps.setInt(3, characterId);
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
-            return PvpMatchStore.readTournamentMatch(rs);
+            return PvpTournamentStore.readTournamentMatch(rs);
           }
         }
       }
@@ -1004,7 +1004,7 @@ final class PvpMatchViews {
     try (PreparedStatement ps = conn.prepareStatement(seasonSql)) {
       ps.setInt(1, seasonId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? PvpMatchStore.readTournamentMatch(rs) : null;
+        return rs.next() ? PvpTournamentStore.readTournamentMatch(rs) : null;
       }
     }
   }
@@ -1087,7 +1087,7 @@ final class PvpMatchViews {
           || !PvpMatchService.hasTable(conn, "pvp_room_member")) {
         return List.of();
       }
-      Set<String> cols = PvpMatchStore.existingColumns(conn, "pvp_room");
+      Set<String> cols = PvpSchemaStore.existingColumns(conn, "pvp_room");
       String secretExpr = cols.contains("is_secret") ? "r.is_secret" : "0";
       String maskExpr = cols.contains("closed_slots_mask") ? "r.closed_slots_mask" : "0";
       String stateClause = waitingOnly ? "r.state='WAITING'" : "r.state IN ('WAITING','PLAYING')";
@@ -1125,7 +1125,7 @@ final class PvpMatchViews {
       return "PVP_CH_1";
     }
     try (Connection conn = dao.database().open()) {
-      return PvpMatchStore.readPlayerChannelId(conn, characterId);
+      return PvpMatchmakingStore.readPlayerChannelId(conn, characterId);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read PvP player channel", failure);
     }
@@ -1190,7 +1190,7 @@ final class PvpMatchViews {
       Connection conn, Map<String, Integer> channelNumbers,
       Map<String, Set<Integer>> channelPlayers, Map<String, Integer> channelRooms)
       throws SQLException {
-    Set<String> cols = PvpMatchStore.existingColumns(conn, "pvp_room");
+    Set<String> cols = PvpSchemaStore.existingColumns(conn, "pvp_room");
     String channelExpr = cols.contains("channel_id") ? "r.channel_id" : "'PVP_CH_1'";
     String sql = "SELECT " + channelExpr + " AS ch_id, r.room_serial, m.character_id "
         + "FROM pvp_room r LEFT JOIN pvp_room_member m ON m.room_serial=r.room_serial "
@@ -1239,7 +1239,7 @@ final class PvpMatchViews {
       Set<Integer> busyChars = loadBusyRoomCharacters(conn);
       boolean hasRatings = PvpMatchService.hasTable(conn, "pvp_player_rating");
       int seasonId = hasRatings
-          ? PvpMatchStore.readActiveSeasonIdReadOnly(conn)
+          ? PvpSeasonStore.readActiveSeasonIdReadOnly(conn)
           : PvpMatchService.DEFAULT_SEASON_ID;
       List<InviteCandidate> candidates = new ArrayList<>();
       Set<Integer> seen = new HashSet<>();

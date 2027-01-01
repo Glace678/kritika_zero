@@ -5,13 +5,15 @@
  */
 package org.jfzr.pvp;
 
+import static org.jfzr.testing.SqliteFixture.intOrMinusOne;
+import static org.jfzr.testing.SqliteFixture.textOrEmpty;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -161,7 +163,7 @@ public final class PvpRoomLifecycleRegression {
             RoleListBuilder.wstr("LobbyOnline"));
         check("HostAlpha".equals(invRes.get("InviterId")) && "SecretClanArena".equals(invRes.get("Title")),
             "InvitePlayer reply populated: " + invRes);
-        check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_invite WHERE room_serial=? AND target_name='LobbyOnline'",
+        check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_room_invite WHERE room_serial=? AND target_name='LobbyOnline'",
             roomSerial) == 1, "invite persisted in pvp_room_invite");
         ByteBuf inviteBuf = nettyCh.readOutbound();
         check(inviteBuf != null, "LobbyOnline received InvitePlayer 0x4066 push");
@@ -192,7 +194,7 @@ public final class PvpRoomLifecycleRegression {
       // 8. Slot close: close slots 2 and 3 -> third player gets ROOM_FULL; reopen slot 2 -> third joins!
       sendRouted(db, host, PvpMatchService.OP_SLOT_CLOSE, new PacketWriter().u32(2).u8(1).toByteArray());
       sendRouted(db, host, PvpMatchService.OP_SLOT_CLOSE, new PacketWriter().u32(3).u8(1).toByteArray());
-      check(queryInt(db, "SELECT closed_slots_mask FROM pvp_room WHERE room_serial=?", roomSerial) == 0b1100,
+      check(intOrMinusOne(db, "SELECT closed_slots_mask FROM pvp_room WHERE room_serial=?", roomSerial) == 0b1100,
           "slots 2 and 3 closed in DB");
       Map<String, Object> fullJoin = sendRouted(db, third, PvpMatchService.OP_JOIN_ROOM, okJoinBody);
       check("ROOM_FULL".equals(fullJoin.get("Result")), "closed slots cause ROOM_FULL: " + fullJoin);
@@ -217,10 +219,10 @@ public final class PvpRoomLifecycleRegression {
 
       // 9. Transfer host to GuestBeta -> DB host_id updated; old host cannot edit room, new host can.
       sendRouted(db, guest, PvpMatchService.OP_CHANGE_LEADER, RoleListBuilder.wstr("HostAlpha")); // non-host no-op
-      check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", roomSerial) == 8101,
+      check(intOrMinusOne(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", roomSerial) == 8101,
           "non-host cannot transfer leader");
       sendRouted(db, host, PvpMatchService.OP_CHANGE_LEADER, RoleListBuilder.wstr("GuestBeta"));
-      check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", roomSerial) == 8102,
+      check(intOrMinusOne(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", roomSerial) == 8102,
           "host transferred to GuestBeta");
 
       // 10. Ready -> Start match -> Watcher joins PLAYING room as spectator -> Forfeit settles match.
@@ -238,16 +240,16 @@ public final class PvpRoomLifecycleRegression {
           "spectator joined PLAYING room: " + watched);
 
       sendRouted(db, host, PvpMatchService.OP_GIVE_UP, EMPTY);
-      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+      check("SETTLED".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
           "room SETTLED after forfeit");
 
       // 11. RequestReturnRoom resets SETTLED -> WAITING, clears ready/scores, and allows match 2!
       sendRouted(db, guest, PvpMatchService.OP_RETURN_ROOM, EMPTY);
-      check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+      check("WAITING".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
           "room reset to WAITING after RequestReturnRoom");
-      check(queryInt(db, "SELECT is_playing FROM pvp_room WHERE room_serial=?", roomSerial) == 0,
+      check(intOrMinusOne(db, "SELECT is_playing FROM pvp_room WHERE room_serial=?", roomSerial) == 0,
           "is_playing reset to 0");
-      check(queryInt(db, "SELECT SUM(is_ready) FROM pvp_room_member WHERE room_serial=?", roomSerial) == 0,
+      check(intOrMinusOne(db, "SELECT SUM(is_ready) FROM pvp_room_member WHERE room_serial=?", roomSerial) == 0,
           "all member is_ready reset to 0");
 
       // Start match 2 fails before ready, succeeds after ready!
@@ -256,7 +258,7 @@ public final class PvpRoomLifecycleRegression {
       sendRouted(db, host, PvpMatchService.OP_READY, EMPTY);
       Map<String, Object> start2 = sendRouted(db, guest, PvpMatchService.OP_START_PVP, EMPTY);
       check(((Number) start2.get("Result")).intValue() == 0, "match 2 started after RequestReturnRoom");
-      check("PLAYING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+      check("PLAYING".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
           "room is PLAYING in match 2");
     } finally {
       nettyCh.finishAndReleaseAll();
@@ -328,20 +330,20 @@ public final class PvpRoomLifecycleRegression {
       int rankedRoom = q2.roomSerial();
       var settled = PvpMatchService.settleMatch(dao, rankedRoom, 8301, 8302, false);
       check(settled.matchId() > 0L, "ranked match settled");
-      int p1RatingBefore = queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301);
-      int p2RatingBefore = queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8302);
-      int historyBefore = queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom);
+      int p1RatingBefore = intOrMinusOne(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301);
+      int p2RatingBefore = intOrMinusOne(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8302);
+      int historyBefore = intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom);
 
       Map<String, Object> ret1 = sendDirect(dao, p1, PvpMatchService.OP_RETURN_ROOM, EMPTY);
       Map<String, Object> ret2 = sendDirect(dao, p2, PvpMatchService.OP_RETURN_ROOM, EMPTY);
       check(((Number) ret1.get("Result")).intValue() == 1, "ranked winner OP_RETURN_ROOM rejected");
       check(((Number) ret2.get("Result")).intValue() == 1, "ranked loser OP_RETURN_ROOM rejected");
-      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", rankedRoom)),
+      check("SETTLED".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", rankedRoom)),
           "ranked room remains SETTLED");
-      check(queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301) == p1RatingBefore
-          && queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8302) == p2RatingBefore,
+      check(intOrMinusOne(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301) == p1RatingBefore
+          && intOrMinusOne(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8302) == p2RatingBefore,
           "ranked ratings unchanged");
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom) == historyBefore,
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom) == historyBefore,
           "ranked match history unchanged");
 
       // 纵深防重：即使强行改回 PLAYING，recordResult 仍依据已有历史拒绝重复入账
@@ -355,11 +357,11 @@ public final class PvpRoomLifecycleRegression {
             conn, rankedRoom, true, 8301, 8302, false, System.currentTimeMillis());
         check(dup.matchId() == 0L, "recordResult rejects duplicate ranked settlement");
       }
-      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", rankedRoom)),
+      check("SETTLED".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", rankedRoom)),
           "duplicate ranked room re-settled");
-      check(queryInt(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301) == p1RatingBefore,
+      check(intOrMinusOne(db, "SELECT rating FROM pvp_player_rating WHERE character_id=?", 8301) == p1RatingBefore,
           "duplicate ranked settlement leaves rating unchanged");
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom) == historyBefore,
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", rankedRoom) == historyBefore,
           "duplicate ranked settlement leaves history unchanged");
 
       // 公会攻城房结算后同样禁止 OP_RETURN_ROOM 复活
@@ -367,14 +369,14 @@ public final class PvpRoomLifecycleRegression {
       int siegeRoom;
       try (Connection conn = db.open()) {
         long now = System.currentTimeMillis();
-        siegeRoom = PvpMatchStore.insertRoom(conn, "GuildSiege-1", 8303, "GUILD_SIEGE", "GUILD_SIEGE",
+        siegeRoom = PvpRoomJoinStore.insertRoom(conn, "GuildSiege-1", 8303, "GUILD_SIEGE", "GUILD_SIEGE",
             "Arena01", 2, 3, false, false, now);
-        PvpMatchStore.upsertRoomMember(conn, siegeRoom, 8303, "SiegeHero", 1, 0, false, 0, now);
-        PvpMatchStore.markRoomSettled(conn, siegeRoom, now);
+        PvpRoomJoinStore.upsertRoomMember(conn, siegeRoom, 8303, "SiegeHero", 1, 0, false, 0, now);
+        PvpSeasonStore.markRoomSettled(conn, siegeRoom, now);
       }
       Map<String, Object> siegeRet = sendDirect(dao, siegePlayer, PvpMatchService.OP_RETURN_ROOM, EMPTY);
       check(((Number) siegeRet.get("Result")).intValue() == 1, "GUILD_SIEGE OP_RETURN_ROOM rejected");
-      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", siegeRoom)),
+      check("SETTLED".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", siegeRoom)),
           "GUILD_SIEGE room remains SETTLED");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
@@ -397,7 +399,7 @@ public final class PvpRoomLifecycleRegression {
       sendRouted(db, opp, PvpMatchService.OP_READY, EMPTY);
       sendRouted(db, host, PvpMatchService.OP_START_PVP, EMPTY);
       sendRouted(db, opp, PvpMatchService.OP_GIVE_UP, EMPTY);
-      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", r1)),
+      check("SETTLED".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", r1)),
           "R1 settled");
 
       // 写入三张残局状态表模拟上一局残留数据
@@ -418,18 +420,18 @@ public final class PvpRoomLifecycleRegression {
 
       Map<String, Object> retR1 = sendDirect(dao, host, PvpMatchService.OP_RETURN_ROOM, EMPTY);
       check(((Number) retR1.get("Result")).intValue() == 0, "host returned to custom room R1");
-      check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", r1)),
+      check("WAITING".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", r1)),
           "R1 reset to WAITING");
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?", r1, 8402) == 0,
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?", r1, 8402) == 0,
           "busy opponent pruned from R1");
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room r JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_room r JOIN pvp_room_member m ON m.room_serial=r.room_serial "
           + "WHERE m.character_id=? AND r.state<>'SETTLED'", 8402) == 1,
           "opponent belongs to only one active room (R2)");
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_member_stats WHERE room_serial=?", r1) == 0,
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_match_member_stats WHERE room_serial=?", r1) == 0,
           "pvp_match_member_stats cleared for R1");
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_round_state WHERE room_serial=?", r1) == 0,
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_room_round_state WHERE room_serial=?", r1) == 0,
           "pvp_room_round_state cleared for R1");
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_countdown WHERE room_serial=?", r1) == 0,
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_room_countdown WHERE room_serial=?", r1) == 0,
           "pvp_room_countdown cleared for R1");
 
       // 原房主离开进入新房后，由另一历史成员返房应同步移交 host_id
@@ -442,9 +444,9 @@ public final class PvpRoomLifecycleRegression {
       check(((Number) c3.get("RoomSerial")).intValue() > 0, "old host entered new room R3");
       Map<String, Object> guestRet = sendDirect(dao, guest2, PvpMatchService.OP_RETURN_ROOM, EMPTY);
       check(((Number) guestRet.get("Result")).intValue() == 0, "guest2 returned to R1");
-      check(queryInt(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", r1) == 8403,
+      check(intOrMinusOne(db, "SELECT host_id FROM pvp_room WHERE room_serial=?", r1) == 8403,
           "host_id transferred to guest2 when old host was pruned");
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?", r1, 8401) == 0,
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_room_member WHERE room_serial=? AND character_id=?", r1, 8401) == 0,
           "old host pruned from R1");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
@@ -467,7 +469,7 @@ public final class PvpRoomLifecycleRegression {
       sendRouted(db, opp, PvpMatchService.OP_READY, EMPTY);
       sendRouted(db, host, PvpMatchService.OP_START_PVP, EMPTY);
       sendRouted(db, opp, PvpMatchService.OP_GIVE_UP, EMPTY);
-      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+      check("SETTLED".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
           "custom room settled before queue test");
 
       // 用例 D：调用者入队后发送 OP_RETURN_ROOM 被拒绝
@@ -475,7 +477,7 @@ public final class PvpRoomLifecycleRegression {
       check(!queued.matched() && "QUEUED".equals(queued.status()), "caller entered match queue");
       Map<String, Object> ret = sendDirect(dao, host, PvpMatchService.OP_RETURN_ROOM, EMPTY);
       check(((Number) ret.get("Result")).intValue() == 1, "queued caller OP_RETURN_ROOM rejected");
-      check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+      check("SETTLED".equals(textOrEmpty(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
           "room remains SETTLED when caller is queued");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
@@ -511,28 +513,6 @@ public final class PvpRoomLifecycleRegression {
     }
     check(replies.size() == 1, "single reply for 0x" + Integer.toHexString(opcode));
     return PvpMatchService.decodeRoomReply(route, replies.getFirst().body());
-  }
-
-  private static int queryInt(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : -1;
-      }
-    }
-  }
-
-  private static String queryStr(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : "";
-      }
-    }
   }
 
   private static void check(boolean condition, String label) {

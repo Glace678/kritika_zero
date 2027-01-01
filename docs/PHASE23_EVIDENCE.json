@@ -1,79 +1,105 @@
 {
   "phase": 23,
-  "checkpoint": "CP034",
+  "checkpoint": "CP035",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-01T07:11:31.989689+00:00",
+  "utc": "2027-01-01T07:32:53.034965+00:00",
   "parents": {
-    "kritika_zero": "84f77fcdd1f36a8e7c9771ad765d50b27d00795a",
-    "kritika123": "96292453b69c55816790d108074fc045d5d80f3f"
+    "kritika_zero": "0de354496bdcf3525f3e400a08707d8dd7f87437",
+    "kritika123": "635cbdb458ae727f1bdc6f741281b56329a5e5b6"
   },
   "previous_index": {
-    "server_commit": "84f77fcdd1f36a8e7c9771ad765d50b27d00795a",
+    "server_commit": "0de354496bdcf3525f3e400a08707d8dd7f87437",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "19605ca531b2496149990c80e4e533b214bc77b0675c9f982a69cdab84d468f8"
+    "sha256": "5c57d75f35938e23c3de6e5e2a52a1704ca000332e55900c040d58dd51aa9b30"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
     "sha256": "1f3129764a4152915c7dcb6857ed649c1574d7a0efbab22f9ec5d2dfa2dc55da",
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
-  "scope": "Self-owned production Java/C#/Python across both branches. Do not promote scope, component measurements, preserved false-fresh-raid reply, simulation, or native window screenshots to all-gates status. No original client run, no changes to main.",
+  "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
+  "scope": "Self-owned ordinary SQL/Java/Python changes. No third-party game run, no changes to main; no final acceptance or higher-scope speed claims. A preexisting combined guild assertion and failed unseeded TCP path remain open.",
   "current": {
-    "prior_dual_backup": {
-      "kritika_zero": {
-        "sha": "84f77fcdd1f36a8e7c9771ad765d50b27d00795a",
-        "utc": "2027-01-01T06:48:13.252361+00:00",
-        "bundle_sha256": "adfb1aa484781e6c4daea104052b8e3a119674f8772c9e785f17bb955f7e7aa4"
+    "M03_M08_PvP_persistence": {
+      "old_physical": 2794,
+      "new_physical": {
+        "PvpSchemaStore": 352,
+        "PvpMatchStore": 357,
+        "PvpSeasonStore": 273,
+        "PvpRoomJoinStore": 346,
+        "PvpRoundStore": 293,
+        "PvpMatchmakingStore": 165,
+        "PvpSiegeStore": 440,
+        "PvpRoomControlStore": 411,
+        "PvpTournamentStore": 272
       },
-      "kritika123": {
-        "sha": "96292453b69c55816790d108074fc045d5d80f3f",
-        "utc": "2027-01-01T06:48:23.461771+00:00",
-        "bundle_sha256": "42e8d41b8d7e19c6c26ac4b9e65ebe1df845c4f267d8b8cfeb160901ad2c6003"
-      }
+      "semantic_owner_files": 9,
+      "dropped_unreferenced": [
+        "findLatestSettledRoom",
+        "hasTournamentOrRankedEntry"
+      ],
+      "deleted_declaration_lines": 27,
+      "internal_attributed_rebindings": 33,
+      "public_API_binary_descriptors_comparison": {
+        "classes": [
+          "org.jfzr.pvp.PvpMatchService",
+          "org.jfzr.pvp.PvpPacketHandler",
+          "org.jfzr.pvp.PartyMiniGameService",
+          "org.jfzr.pvp.PvpMatchStore$ActiveRoomInfo",
+          "org.jfzr.pvp.PvpMatchStore$ChannelSwitchState",
+          "org.jfzr.pvp.PvpMatchStore$CountdownTally",
+          "org.jfzr.pvp.PvpMatchStore$EntrySelectOutcome",
+          "org.jfzr.pvp.PvpMatchStore$JoinOutcome",
+          "org.jfzr.pvp.PvpMatchStore$ListTypeOutcome",
+          "org.jfzr.pvp.PvpMatchStore$QueuedOpponent",
+          "org.jfzr.pvp.PvpMatchStore$RoomMemberRow",
+          "org.jfzr.pvp.PvpMatchStore$RoomMeta",
+          "org.jfzr.pvp.PvpMatchStore$RoomSnapshot",
+          "org.jfzr.pvp.PvpMatchStore$RoundState",
+          "org.jfzr.pvp.PvpMatchStore$SiegeJoinOutcome",
+          "org.jfzr.pvp.PvpMatchStore$SiegeKickOutcome",
+          "org.jfzr.pvp.PvpMatchStore$TournamentEntry",
+          "org.jfzr.pvp.PvpMatchStore$TournamentMatch",
+          "org.jfzr.pvp.PvpMatchStore$TournamentSchedule"
+        ],
+        "api_sha": "976b1c3751f9e280d0156482aa437859dfb480af2e38e4739a93433dd5db72b1"
+      },
+      "full_release": {
+        "normal_build_rc": 0,
+        "sha256": "5b213ed98a567003d8b7f177067583dc57eb5aa5b7ff0b746f9de98c67215f0f",
+        "bytes": 17934869,
+        "ordinary_build_log": "BUILD OK: 1920 sources, 5700 classes\nD:\\KritikaWork\\p23-validation\\cp035-ship-pvp\\full-build\\server.jar\n"
+      },
+      "three_alternating_pairs": {
+        "unchanged_normal_checks_per_arm": 15,
+        "reopened_real_sqlite_tournament_and_finals_draw": true,
+        "projected_tables_per_db": [
+          [
+            "game_character",
+            "pvp_player_rating",
+            "pvp_room",
+            "pvp_room_member",
+            "pvp_tournament_entry",
+            "pvp_tournament_match",
+            "pvp_tournament_schedule"
+          ],
+          [
+            "game_character",
+            "pvp_player_rating",
+            "pvp_room",
+            "pvp_room_member",
+            "pvp_tournament_entry",
+            "pvp_tournament_match",
+            "pvp_tournament_schedule"
+          ]
+        ],
+        "integrity_ok": true
+      },
+      "scope": "Normal domain coverage only; separate mixed siege group failed its guild-authority assertion in the original CP034 release and is not counted as a pass."
     },
-    "M04_M08_raid_storage": {
-      "ordinary_primary": "1733 physical lines -> 7 data-owner types; direct same-package communication, no replacement facades.",
-      "physical_by_owner": {
-        "RaidEntryStore": 289,
-        "RaidInstanceStore": 182,
-        "RaidRosterStore": 290,
-        "RaidStageStore": 276,
-        "RaidLeadershipStore": 200,
-        "RaidApplicationStore": 258,
-        "RaidVoteStore": 103
-      },
-      "old_unused_package_methods_removed": 11,
-      "private_helpers_with_only_removed_callers_removed": 2,
-      "whole_prior_release_constant_pools": 5687,
-      "flattened_duplicate_eight_field_join_row": true,
-      "selector_zero_contracts_left_distinct": true,
-      "same_game_service_and_wire_class_bytes": 13,
-      "full_build": "1912 sources, 5692 classes",
-      "jar_sha256": "2c64d517ea2300d68cf9b33464a634da1f7bcf8648aa77d0b3da76f04d7b43e9",
-      "three_ordinary_fixture_pairs": {
-        "identical_persisted_projections": 9,
-        "read_only_and_lifecycle": true,
-        "individual_old_new_layouts": 16,
-        "refund_loot_and_recruitment_behavior_retained": true
-      },
-      "java_SLOC_before": {
-        "main": {
-          "files": 1906,
-          "sloc": 478624,
-          "physical_lines": 540298,
-          "over_450_sloc": 139,
-          "ordered_count_list_sha256": "a3917241b0affaa040fd90d684d58c1c2fc34c7eb77e9f3bba39d1a55a8723bf"
-        },
-        "test": {
-          "files": 1433,
-          "sloc": 513989,
-          "physical_lines": 577133,
-          "over_450_sloc": 254,
-          "ordered_count_list_sha256": "fd67f5f246c2355d8d004ce30a8b57e90c91404b2114f70d26c21ce9aa53fc19"
-        }
-      },
-      "java_SLOC_current": {
+    "M04_M05_M08": {
+      "before": {
         "main": {
           "files": 1912,
           "sloc": 478466,
@@ -89,400 +115,318 @@
           "ordered_count_list_sha256": "fd67f5f246c2355d8d004ce30a8b57e90c91404b2114f70d26c21ce9aa53fc19"
         }
       },
-      "frozen_thresholds_not_met": {
-        "M04_Java_main_max": 357265,
-        "M05_Java_test_max": 201320,
-        "M05_test_files_max": 180
-      },
-      "fixture_preflight": "The first stock compile picked up two newly rebound package-private test callers; 0 workload was executed and no passing result claimed. Corrected with side-specific original/feature test sourcepaths before six paired runs."
-    },
-    "M16_real_ordinary_TCP_not_full_gate": {
-      "one_normally_registered_account_and_role": [
-        1,
-        1
-      ],
-      "first_normal_stage": "Ep01Stage01",
-      "reused_same_owned_credentials_without_retry_or_bypass": true,
-      "six_physical_replies": 6,
-      "sha256": "823deb98b90d5fa90f7497bc1ab3c666ed0d6481a41609a5a744353951617f7a",
-      "reply_opcode": "0x6AC6",
-      "bytes": 17,
-      "success_flag_false_in_all_six": true,
-      "reason": "The untouched private fresh schema has no raid_instance table. The documented read-only server route returns IsSuccess=false without creating tables; this proves wire equivalence, not successful populated raid listing, combat or 50 players."
-    },
-    "owned_guide_builder": {
-      "ordinary_controller": "kritika_ctl.py build-book --database-dir actual Common/Database --static-db owned static-only snapshot",
-      "full_index_bytes": 17391616,
-      "full_physical_sha256": "542750b024921c48bcb78720f33ea356363eb75ad54ceed15708f8f50734e09a",
-      "source_digest": "005f5b3e36bc2da6b3dd98c8f2452485f734db4929b47ef48e9ff7538de72317",
-      "reference_roles": 32,
-      "matched_five_registered_tables": {
-        "native_class": {
-          "registered_xml_rows": 32,
-          "registered_static_rows": 32,
-          "xml_only_rows": 0,
-          "static_only_rows": 0,
-          "verified_distinct_preset_ids": 32
+      "after_worktree": {
+        "main": {
+          "files": 1920,
+          "sloc": 478533,
+          "physical_lines": 540278,
+          "over_450_sloc": 137,
+          "ordered_count_list_sha256": "e5b7c4fa9184aa021544ce1f3c043a2e90d86c96cf7e835f57705786ebf93163"
         },
-        "skill": {
-          "registered_xml_rows": 982,
-          "registered_static_rows": 982,
-          "xml_only_rows": 0,
-          "static_only_rows": 0,
-          "verified_distinct_preset_ids": 177
-        },
-        "item": {
-          "registered_xml_rows": 96881,
-          "registered_static_rows": 96881,
-          "xml_only_rows": 0,
-          "static_only_rows": 0,
-          "verified_distinct_preset_ids": 43
-        },
-        "native_set": {
-          "registered_xml_rows": 750,
-          "registered_static_rows": 750,
-          "xml_only_rows": 0,
-          "static_only_rows": 0,
-          "verified_distinct_preset_ids": 3
-        },
-        "imprint": {
-          "registered_xml_rows": 677,
-          "registered_static_rows": 677,
-          "xml_only_rows": 0,
-          "static_only_rows": 0,
-          "verified_distinct_preset_ids": 47
+        "test": {
+          "files": 1433,
+          "sloc": 513766,
+          "physical_lines": 576906,
+          "over_450_sloc": 253,
+          "ordered_count_list_sha256": "4facfc6992edf609cd1f2f4b5a377eb04f41eb18056463267d6e46c999270883"
         }
       },
-      "component_scope": "Native catalog comparison only; do not infer whole-builder/whole-server timing. Three fresh, alternating Python pairs.",
-      "medians": {
+      "main_delta_sloc": 67,
+      "test_delta_sloc": -223,
+      "targets": {
+        "main_max_sloc": 357265,
+        "test_max_sloc": 201320,
+        "test_max_files": 180
+      },
+      "production_over450_delta": -1,
+      "note": "Readable module imports and explicit owners increase main SLOC in this batch; never claim a production SLOC win. Test file count remains 1433."
+    },
+    "M05_fixture_SQL": {
+      "source_classes": 14,
+      "duplicate_methods": 25,
+      "attributed_calls": 391,
+      "matched_SQL_observations": 150,
+      "previous_rows_null_or_missing_distinctions": 5,
+      "real_domain_methods_per_test_arm": 14,
+      "source_strict_javac": {
+        "strict_lints": "--release 21 -Xlint:all -Werror",
+        "rc": {
+          "original": 0,
+          "candidate": 0
+        },
+        "files_in_working_plan": 15,
+        "methods": 25,
+        "callsites": 391
+      },
+      "legacy_homestead": "Original strict compile deprecated API warning; kept untouched instead of hiding the warning. No unique business assertions deleted."
+    },
+    "M17_first_party_SBF4": {
+      "what_changed": "Use plain (kind, value) binding in the writer and independent reader, bounded immutable XML context transitions, avoid unrelated native text owner work. No changes to schema inference or the strict refusal policy.",
+      "ten_actual_documents_bytes": 202783219,
+      "three_pair_medians": {
         "stock": {
-          "component_s": 0.5320022000087192,
-          "own_peak_ws": 83173376
+          "elapsed_s": 42.90416200000618,
+          "parent_peak_rss_B": 638767104,
+          "group_peak_rss_B": 650366976
         },
         "candidate": {
-          "component_s": 0.4670283000014024,
-          "own_peak_ws": 44249088
+          "elapsed_s": 38.36014839999552,
+          "parent_peak_rss_B": 638246912,
+          "group_peak_rss_B": 649830400
         }
       },
-      "seven_multiset_shape_controls": true,
-      "full_worktree_controller_identical": true
-    },
-    "owned_native_WinForms": {
-      "source_sizes": {
-        "gm_app/GM/GmApiClient.cs": 392,
-        "gm_app/GM/GmConnectionWindow.cs": 214,
-        "kritika_test/tools/KritikaLauncher.cs": 382,
-        "kritika_test/tools/Launcher/EntryCommands.cs": 98
-      },
-      "unchanged_manifest_validation_body": true,
-      "official_build": "Independent original/feature builds via Windows .NET Framework and direct final worktree build.",
-      "ordinary_GM_error_labels": 6,
-      "roles": "32 个原表职业",
-      "native_current_role_skills": "该职业 70 级可诊断的单段技能：18",
-      "build_result_sha": "8d4ba2450e4cf041274adb7357bfe9684228438c6eb7924b31dd755c543d1025",
-      "coach_result_sha": "d21929f61a8f13c016b0e375e393a68ad44979cc843f92daba230ee2bef233ac",
-      "setting_controls": 19,
-      "cancel_saved_nothing": true,
-      "reopened_XML_SHA": "a08869ca9b74e372f4d2ea344396de2bfcf60258858349549e4c8b21c255b0f0",
-      "settings_and_guide_first_party_screens": [
-        "registered-roles.png",
-        "build-list.png",
-        "coach-result.png",
-        "settings-balanced.png",
-        "settings-reopened.png"
-      ],
-      "ordinary_paths": "KritikaGM.exe --guides + normal Java; KritikaLauncher.exe --settings only. Colors/PNG exact equality across different runs is not claimed."
-    },
-    "M17_XML_chunk_candidate_rejected": {
-      "unchanged_production": true,
-      "scope": "10 real XML 202783219 bytes, six fresh arms with identical read-only results. No new full 4653 file trial when the sampling cut missed.",
-      "medians": {
-        "stock": {
-          "elapsed_s": 43.728980100000626,
-          "parent_peak_rss_B": 635981824,
-          "group_peak_rss_B": 647307264
+      "sample_canonical_results": "0824d22b8f7bb4571721c3f99320a189551233265ca4a4a9e8762d8e1b45c682",
+      "full_normal_worktree_controller": {
+        "ordinary_entry": "tools/kritika_ctl.py build-turbo --audit-only --jobs 2",
+        "actual_windows_exit": 1,
+        "original_working_input": true,
+        "input_count": 4653,
+        "totals": {
+          "verified": 4124,
+          "needs_source_contract": 491,
+          "plain_xml": 6,
+          "not_compiled": 32
         },
-        "candidate": {
-          "elapsed_s": 43.72322420000273,
-          "parent_peak_rss_B": 608759808,
-          "group_peak_rss_B": 620122112
+        "normalized_sha": "0ad314c5eb60ec69a741ed7792006f1f10ad367cf0e46284c4bdd43f1ea91d10",
+        "exact_copy_of_frozen_report": true
+      },
+      "fresh_physical_compiled_and_independently_read": {
+        "verified": 7,
+        "plain_xml": 1,
+        "seven_file_outputs_identical": true,
+        "batch_receipt_sha": "6d12e142d0af59cce8f43389cb7a68fdc3941c4fb540fe7a5e2df8a03dde4179",
+        "independent_readback_sha": "76ed8447022791b65d83ddd129ac655f2f3971479860c19146450bc7458986bb"
+      },
+      "native_controls": 9,
+      "scope": "Sample speedup only. All 4653 audit records exact; 491 missing source contracts and 32 refused, so full M17 does not pass. Separate full physical staging command has its own eventual receipt, not counted by this audit."
+    },
+    "M23_TCP": {
+      "CP034_fresh_directory": "See prior immutable CP034 index; false reply is not populated gameplay.",
+      "fresh_normal_create_experiment_at_CP035": "One registered level-one role; first stock arm stopped at an assertion. Post-close isolated DB has one level-one character, zero raid schema and no raid rows. No 429; no successful directory-on-creation evidence.",
+      "separate_ready_schema": "A new clearly labeled station uses standard production schema installation, real launcher tickets, and only an empty directory; report only once verified."
+    },
+    "M24_recovery": {
+      "last_verified_parent": {
+        "kritika_zero": {
+          "sha": "0de354496bdcf3525f3e400a08707d8dd7f87437",
+          "branch": "refs/heads/feat/p23-astra-ultimate-perf",
+          "bundle": "kritika_zero-CP034.bundle",
+          "bundle_sha256": "fa1f56fec4661cfbf660edbd58e9b5cd9944bc112e2434cf3993535125c79a21",
+          "remote_readback_at": "2027-01-01T07:11:54.496757+00:00"
+        },
+        "kritika123": {
+          "sha": "635cbdb458ae727f1bdc6f741281b56329a5e5b6",
+          "branch": "refs/heads/feat/p23-astra-ultimate-client",
+          "bundle": "kritika123-CP034.bundle",
+          "bundle_sha256": "696860040a8a1869b920980818f3e67bb013bc0247345e51b7f69773fdac87da",
+          "remote_readback_at": "2027-01-01T07:12:05.095200+00:00"
         }
       },
-      "threshold_not_relaxed": true
-    },
-    "M10_M11_equipment_diagnostic_only": {
-      "real_eligible_equipment_rows": 73938,
-      "existing_declared_row_id": "INTEGER PRIMARY KEY",
-      "plans": {
-        "stock": [
-          "SEARCH ItemInfo USING COVERING INDEX idx_iteminfo_equipment_definition (Id>?)",
-          "CORRELATED SCALAR SUBQUERY 1",
-          "SEARCH cached USING INTEGER PRIMARY KEY (rowid=?)"
-        ],
-        "stock_order": [
-          "SEARCH ItemInfo USING COVERING INDEX idx_iteminfo_equipment_definition (Id>?)",
-          "CORRELATED SCALAR SUBQUERY 1",
-          "SEARCH cached USING INTEGER PRIMARY KEY (rowid=?)",
-          "USE TEMP B-TREE FOR ORDER BY"
-        ],
-        "new_index_unordered": [
-          "SEARCH ItemInfo USING COVERING INDEX idx_iteminfo_equipment_definition (Id>?)",
-          "CORRELATED SCALAR SUBQUERY 1",
-          "SEARCH cached USING INTEGER PRIMARY KEY (rowid=?)"
-        ],
-        "new_index_ordered": [
-          "SCAN ItemInfo USING INDEX idx_equipment_source_row",
-          "CORRELATED SCALAR SUBQUERY 1",
-          "SEARCH cached USING INTEGER PRIMARY KEY (rowid=?)"
-        ]
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP035\\recovery.json",
+      "receipt_root": "D:\\KritikaWork\\p23-validation",
+      "raw_receipt_location_hashes": "See receipts in this index, with path, file length, and SHA-256. Incremental Git bundles restore committed source/index, not these external raw receipts.",
+      "documented_recovery_gap": {
+        "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
+        "to_client_remote_readback": "2027-01-01T06:48:23.461771+00:00",
+        "elapsed_between_observed_readbacks_s": 37234.273442,
+        "reason": "Preview-limit interruption. Wall interval between observations only, not exact stopped time or compute duration. M24 must retain exception."
       },
-      "three_fresh_connection_medians_ms_sql_only": {
-        "stock": 62.997999993967824,
-        "candidate": 39.235000003827736
-      },
-      "private_index_initial_create_ms_single_diagnostic": 5593.25419999368,
-      "no_extra_index_alternatives_ms_pilot": {
-        "baseline": 70.04210000741296,
-        "sorted_once": 133.13149999885354,
-        "row_merge": 95.50100000342354,
-        "joined_pk": 60.39759999839589
-      },
-      "not_installed_in_worktree": "Although an ordered sparse index improved the isolated read (~24ms), its observed build cost exceeded five seconds; requires a defensible startup A/B including cold and warm. No formal savings claimed."
+      "second_copy_check": {
+        "looked_in": [
+          "D:\\疾风之刃\\kritika_zero\\docs",
+          "D:\\疾风之刃\\kritika123\\docs",
+          "D:\\KritikaWork\\p23-validation\\deliveries"
+        ],
+        "dedicated_validation_deliveries_exists": false,
+        "matched_raw_receipts": {},
+        "not_claimed": "No inferred second raw backup. The intermediate index is separately stored in server docs and validation root; that is not a second copy of each raw report. No data moved."
+      }
     }
   },
-  "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
   "receipts": {
-    "cp034-raid-store-partitions/plan.json": {
-      "sha256": "fe9ce2a3b896984b230b3bde0dff39cfa12cc05fe58edd5678526e5250cf246a",
-      "bytes": 2548
+    "cp035-pvp-store/source-partitions.json": {
+      "bytes": 8614,
+      "sha256": "400794b204f07acc6852871f886bdd693dd17b16fe4985f48c1f432eb24c2f3c"
     },
-    "cp034-raid-store-partitions/members.tsv": {
-      "sha256": "60fe077f4734d4e724972b94d2a07940caeeec74435fff6e17435cde4a6b4587",
-      "bytes": 5591
+    "cp035-pvp-store/reference-use.json": {
+      "bytes": 23423,
+      "sha256": "de78dc8189a5720830b205f32806073bc83d5b233042f6ce789b349dd0f95b6a"
     },
-    "cp034-raid-store-partitions/uses.tsv": {
-      "sha256": "a2906c8a65b0f151bf89871b5060db69d1ddfc41682e92c88fa708650674849f",
-      "bytes": 9551
+    "cp035-pvp-store/references-all.tsv": {
+      "bytes": 17516,
+      "sha256": "d9530ff0a2ee13ef9ab3428fd15d49e2cb3ea5a172771e45ca0426a45768400c"
     },
-    "cp034-raid-store-partitions/reference-use.json": {
-      "sha256": "2530348158b0447abb12a8ebd7e9fb79e688025d97b4b9472d148363e21d8d54",
-      "bytes": 33777
+    "cp035-pvp-store/decls-all.tsv": {
+      "bytes": 9112,
+      "sha256": "06fbdc48298020455deba427cc63d7da24446c25c524e09cf8dbc2a18eecab7d"
     },
-    "cp034-raid-store-partitions/source-partitions.json": {
-      "sha256": "28f0d2dead1f2781d2f46f3bf6eb50cbc33b67cff8afa2d2e75bce05480bffea",
-      "bytes": 9397
+    "cp035-pvp-store/plan.json": {
+      "bytes": 3644,
+      "sha256": "0a50d7b3764929f6e8b50f5a56a1ee0ac1333406952d3b5571cbc906d039832c"
     },
-    "cp034-raid-store-partitions/compile.log": {
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "bytes": 0
+    "cp035-pvp-store/compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp034-raid-store-partitions/public-binary-compatibility.json": {
-      "sha256": "eeecc77b57c651762201207055e38f8c3620789908858ec9ab67fac4a5aa17e5",
-      "bytes": 2594
+    "cp035-pvp-store/applied.json": {
+      "bytes": 7144,
+      "sha256": "df5366c5c753715e3884b1d15b749e73ed8ee3b9e65c1d4961da90bf3ef3ac2f"
     },
-    "cp034-raid-store-partitions/roster-and-request-compatibility.json": {
-      "sha256": "74d0666d66f938c73bf9585e74b5b886c335c7030efa4ae4be40942d2e81cda1",
-      "bytes": 435
+    "cp035-pvp-store/compose-and-build.py": {
+      "bytes": 2636,
+      "sha256": "e6f7f8ece526450716092a5a477acb46be5feafe4bbb19a9fa14e3388a3d3826"
     },
-    "cp034-raid-store-partitions/normal/pairs.json": {
-      "sha256": "3517b0ab1a8d9d20f0807baf858b0e4a7e3c12809e5fcf6ba0aa3c99292f9e3e",
-      "bytes": 482
+    "cp035-pvp-store/prior-suite-finding.json": {
+      "bytes": 438,
+      "sha256": "ee070d2da03988a059ae1739b526bc46f05d244f96cf11c50e0ee8a5c7077d00"
     },
-    "cp034-raid-store-partitions/normal-sidebound/pairs.json": {
-      "sha256": "c0a5187d14c915c2623b0fb0336e748c3f7b9c43746b38898750bf77b25ecb89",
-      "bytes": 10451
+    "cp035-pvp-store/replay/result.json": {
+      "bytes": 4149,
+      "sha256": "940f3db50915b2467c9e7f5107264e45dedc9c91d80fb8653a712e2181b02c39"
     },
-    "cp034-raid-store-partitions/normal-sidebound/run.py": {
-      "sha256": "64f32dba621ce98028458818df2d7e9df075b5890d75727939603e0f7b245434",
-      "bytes": 3624
+    "cp035-pvp-store/replay-ordinary/result.json": {
+      "bytes": 34819,
+      "sha256": "b90b5e768e5a573ea1c08f48c4a541ffd2a69a3b24d7d217a59ee5fcadd762d2"
     },
-    "cp034-raid-store-partitions/compat.py": {
-      "sha256": "f84355a7b57c475eaa0982641a455fde911c07d65f1cd6a4410a5a2074856208",
-      "bytes": 3188
+    "cp035-pvp-store/replay-ordinary/stock-api.log": {
+      "bytes": 35749,
+      "sha256": "976b1c3751f9e280d0156482aa437859dfb480af2e38e4739a93433dd5db72b1"
     },
-    "cp034-raid-store-partitions/prepare.py": {
-      "sha256": "862e90b16fb234ead5fdc922142642a16d7476d72b618cd07e85f1b7e94d53b6",
-      "bytes": 9923
+    "cp035-pvp-store/replay-ordinary/candidate-api.log": {
+      "bytes": 35749,
+      "sha256": "976b1c3751f9e280d0156482aa437859dfb480af2e38e4739a93433dd5db72b1"
     },
-    "cp034-raid-lifecycle/results.json": {
-      "sha256": "8aefa89bcf3f762da45926675413fd8ae8df3b53cf1899c5a6aa1d3efa85dcaa",
-      "bytes": 11616
+    "cp035-pvp-store/ordinary-final-replay.py": {
+      "bytes": 5993,
+      "sha256": "3482de2b08916d3c1644945dc84cbb305cd47a342010aa6522ddca5e3fd0f576"
     },
-    "cp034-owned-raid-tcp/normal-tcp.json": {
-      "sha256": "be8f3a220a3d8d663a57d04ed93cbc0f333aa594827fe01a9d1c327972f5fb4e",
-      "bytes": 3117
+    "cp035-normal-fixture-inventory/selected.json": {
+      "bytes": 7435,
+      "sha256": "a125b45559d2d7629d9f31f44f3b1001700b9ed6937ed7eab89e19d396af2bb0"
     },
-    "cp034-owned-raid-tcp/run.py": {
-      "sha256": "c85f9367ba7d32d798323721811804db574cfca4cb2d4fa7a3ed1e9b2bd4a4b2",
-      "bytes": 5265
+    "cp035-normal-fixture-inventory/links.tsv": {
+      "bytes": 33691,
+      "sha256": "5bebbcafc8852784be02e184e5488086846becfc927f9319e7bae7d07df950e6"
     },
-    "cp034-ship-store/build.log": {
-      "sha256": "1496b5c1426a5dfa07f1f6a12c1a557db034e919d8afdac1fe4ceb205061f646",
-      "bytes": 108
+    "cp035-normal-fixture-inventory/eligible.json": {
+      "bytes": 5716,
+      "sha256": "fe20ff0d12b4f18aef7318455bc94dd04bdd089b82601760bf102f6a9f115087"
     },
-    "cp033-owned-sloc/after-immutable.json": {
-      "sha256": "001c449b84a2ac41f0a149891b6ddda4e9f3ac6297d266843bc6c0b714a922a6",
-      "bytes": 767
+    "cp035-normal-fixture-inventory/strict-both.json": {
+      "bytes": 152,
+      "sha256": "aa4b50891c13e8faf95fd11a3dec2a57cc4019d087b8e2427b8bc0d1c34e2fae"
     },
-    "cp034-owned-sloc/current.json": {
-      "sha256": "a12a4aa7e0e846108da9fab8abe34ee63b487c0917ba2e84beadaed09c542cd3",
-      "bytes": 863
+    "cp035-normal-fixture-inventory/original-compile.log": {
+      "bytes": 314,
+      "sha256": "3acd69137d91f5d06529c7dc18bf4c9210d2699512f4b34c57df9feb1a28513d"
     },
-    "cp034-guide-catalog/contract.json": {
-      "sha256": "02948b8af74b7e17c29578b28fe3ce8f2ede90033727551611222a87cde17906",
-      "bytes": 1389
+    "cp035-normal-fixture-inventory/original-strict.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp034-guide-catalog/row-work.py": {
-      "sha256": "6115f06312519dac274252498f1894d902b98a5d19cdb5c62fa0a5daac806f6f",
-      "bytes": 2556
+    "cp035-normal-fixture-inventory/candidate-strict.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp034-guide-catalog/guide-compare.json": {
-      "sha256": "d3a8ea7f0512e3553361f9a53990a54b7559386966524a081817e4f79fc7ad51",
-      "bytes": 3749
+    "cp035-normal-fixture-inventory/normal-results/pairs.json": {
+      "bytes": 7900,
+      "sha256": "0a89f9dc239a636d707123dbc6804e80cdf2fdd26f17ffa345843084697bae1b"
     },
-    "cp034-guide-catalog/initial-normal-controller.log": {
-      "sha256": "bffaa42005bb3853cf6bb1105fa4479d9a1b6138cda20042f556c0e8f756d9f6",
-      "bytes": 3037
+    "cp035-normal-fixture-inventory/run-games.py": {
+      "bytes": 4182,
+      "sha256": "b1970e635caefdb642528c21529458a868e4fcddf18ef7c00ae6439ea911ef8a"
     },
-    "cp034-guide-catalog/candidate-normal-controller.log": {
-      "sha256": "bffaa42005bb3853cf6bb1105fa4479d9a1b6138cda20042f556c0e8f756d9f6",
-      "bytes": 3037
+    "cp035-normal-fixture-inventory/ReadScalarContracts.java": {
+      "bytes": 1411,
+      "sha256": "f0b3e728152c87e6e390356c7ed781c577bee57ef8d0c89a6709c24145f96d64"
     },
-    "cp034-guide-catalog/final-working-controller.log": {
-      "sha256": "bffaa42005bb3853cf6bb1105fa4479d9a1b6138cda20042f556c0e8f756d9f6",
-      "bytes": 3037
+    "cp035-sbf4-field-plan/sample.json": {
+      "bytes": 2062,
+      "sha256": "6c97ae2f46b7615994718f2bfbb2efd9945ea7919797251c867cead66ef71d82"
     },
-    "cp034-guide-catalog/final-cli-rechecked.json": {
-      "sha256": "a6f16abb39cd9cfd3dc5bd2117e2fcb29e3182db730f54f786efbc95031893bf",
-      "bytes": 1491
+    "cp035-sbf4-field-plan/sample-retry/pairs.json": {
+      "bytes": 2480,
+      "sha256": "8ebb3eff3023f4bb90eab1c9099b15daf290b0a4fa0db04dda31c8afdb2e3a30"
     },
-    "cp034-guide-catalog/working-adoption.json": {
-      "sha256": "1c4a960940038863cf5a76e2167a5eaac77ac5fe0260fe003e8e139255f61284",
-      "bytes": 475
+    "cp035-sbf4-field-plan/full/decision.json": {
+      "bytes": 1014,
+      "sha256": "ceea4f8a3df98ea36d17676f14c7b73efeb453ffca45403c1070cf753a6a3ed0"
     },
-    "cp034-native-entry/native-plan.json": {
-      "sha256": "a9386247d4acb87a5ea1793932925b63a7d4f36d603fd27d9f17e894b9fa8317",
-      "bytes": 1904
+    "cp035-sbf4-field-plan/full/candidate.json": {
+      "bytes": 2595032,
+      "sha256": "2f84577b15296f65cf1083957ff73317b8e4492eaa135814c9299a0084a3f8e3"
     },
-    "cp034-native-entry/native-ui-pair.json": {
-      "sha256": "761bb79295b44e24de6a1091ca0af22f26ce86506bef8446bebda1be7c9992fb",
-      "bytes": 767
+    "cp035-sbf4-field-plan/new-physical/decision.json": {
+      "bytes": 4044,
+      "sha256": "26703e572f41c852cb0de9ad48eed0b230317325f39c51dbd439a46743502b39"
     },
-    "cp034-native-entry/native-build-results.json": {
-      "sha256": "e4b7cd62ad8553236f54f6ce9f3b225565845197abe49ce83882e66b574e0d1e",
-      "bytes": 179
+    "cp035-sbf4-field-plan/new-physical/stock-batch.json": {
+      "bytes": 2760,
+      "sha256": "6d12e142d0af59cce8f43389cb7a68fdc3941c4fb540fe7a5e2df8a03dde4179"
     },
-    "cp034-native-entry/ordinary-error-labels.json": {
-      "sha256": "1a4b40f41090128156730aebda4c1cf596694f0cf9ae281150bc043301002f4c",
-      "bytes": 273
+    "cp035-sbf4-field-plan/new-physical/candidate-batch.json": {
+      "bytes": 2760,
+      "sha256": "6d12e142d0af59cce8f43389cb7a68fdc3941c4fb540fe7a5e2df8a03dde4179"
     },
-    "cp034-native-entry/working-adoption.json": {
-      "sha256": "752aab37cc2d5444c48923e66dfe3565e228e19934fb74e69391a1fdb0c1ba04",
-      "bytes": 7957
+    "cp035-sbf4-field-plan/new-physical/stock-independent.json": {
+      "bytes": 3030,
+      "sha256": "76ed8447022791b65d83ddd129ac655f2f3971479860c19146450bc7458986bb"
     },
-    "cp034-native-entry/gui-final-worktree/native-guide.json": {
-      "sha256": "10e338a6f40b0587569f0f92965dd89faed765ca5d6c0c66119feef465da7a17",
-      "bytes": 1496
+    "cp035-sbf4-field-plan/new-physical/candidate-independent.json": {
+      "bytes": 3030,
+      "sha256": "76ed8447022791b65d83ddd129ac655f2f3971479860c19146450bc7458986bb"
     },
-    "cp034-native-entry/gui-final-worktree/native-settings.json": {
-      "sha256": "dd1eed80960bd3c177ffef03f354854273fc1e43cdd7cc467eaa18a6d32bf660",
-      "bytes": 2595
+    "cp035-sbf4-field-plan/applied/sources.json": {
+      "bytes": 1224,
+      "sha256": "5a37e96fe056826e4a15ef8aaa43d21f94a6185805c221c5084f121b7c37c287"
     },
-    "cp034-native-entry/gui-final-worktree/official-build.log": {
-      "sha256": "c85b85280e282d9f72ede7781f603f5f241cf0a6a58f2e83d62b7f8e5f3b3de5",
-      "bytes": 83
+    "cp035-sbf4-field-plan/applied/normal-controller.log": {
+      "bytes": 272,
+      "sha256": "d408defeb671a79180a0bddb3581234e678dc28bbc845fc9cf0c4f3927e7a9cc"
     },
-    "cp034-xml-feed/plan.json": {
-      "sha256": "116cbd2b90a48df3357b04964a50e748851f15c1f70314d32d403704688ea1fb",
-      "bytes": 1393
+    "cp035-sbf4-field-plan/applied/full-result.json": {
+      "bytes": 423,
+      "sha256": "8b90f8162f0a265794ecae97c13a946f68550307f10f0118bddd09cbc9b6334f"
     },
-    "cp034-xml-feed/sample.json": {
-      "sha256": "6c97ae2f46b7615994718f2bfbb2efd9945ea7919797251c867cead66ef71d82",
-      "bytes": 2062
+    "cp035-sbf4-field-plan/applied/all-corpus-report.json": {
+      "bytes": 2595032,
+      "sha256": "2f84577b15296f65cf1083957ff73317b8e4492eaa135814c9299a0084a3f8e3"
     },
-    "cp034-xml-feed/sample-retry/pairs.json": {
-      "sha256": "d3b563ab69f62694b7eb46ce23430666da8171b8a69faf2744959d2b7edc1b2e",
-      "bytes": 2484
+    "cp035-sbf4-field-plan/applied/native-controls.json": {
+      "bytes": 740,
+      "sha256": "9ce5aab3ac00aaeae0ba56f7364f836233e1f2df44f4eafec1037792c2457e69"
     },
-    "cp034-xml-feed/full-retry/decision.json": {
-      "sha256": "0105ac1008b6d04b0f0f1a2ae6f6e56b3be84639051c2854f9341ad21fb11f56",
-      "bytes": 370
+    "cp035-raid-list/normal-tcp.json": {
+      "bytes": 1253,
+      "sha256": "91eb927ea9d3dd2ad974b7985da65196195a9be5d0eb84c6ad4fc8d679de3512"
     },
-    "cp034-equipment-readiness/index-probe.json": {
-      "sha256": "8bd64940ac5962985848126184076a780370c6a4146870e494f3b0eb0f97f0a2",
-      "bytes": 4097
+    "cp035-ship-pvp/release.json": {
+      "bytes": 271,
+      "sha256": "3f20c27936a1519324b25b20eb0d126e7021aa0702a21f481c1c0b7f4c82e0bb"
     },
-    "cp034-equipment-readiness/physical-sql-plans.json": {
-      "sha256": "e3715df07d43da78b858e046416d8be0e013fccc61eb4bd936073abe6247f207",
-      "bytes": 2466
+    "cp035-ship-pvp/build.log": {
+      "bytes": 106,
+      "sha256": "b0a2a530366eef6cfbe4970c6480e9869b87b64ff8d3b4b7d0a4decd224e698b"
     },
-    "cp034-equipment-readiness/no-index-variants.json": {
-      "sha256": "8100c335df2f286c656c307ba7e1bea9f497265e8d50032b49991c4c5373070f",
-      "bytes": 2489
+    "cp034-owned-sloc/after-immutable.json": {
+      "bytes": 767,
+      "sha256": "4eb24d8350c4a236805e53cced8dc3ae0f877def2e0405bfb45bb2ad16bb27e0"
     },
-    "cp034-sbf4-component-profile/rank.txt": {
-      "sha256": "4f3916ca703fc7ff73fb964019d6e290a1b265170c0caeb315fb2e8167d94203",
-      "bytes": 5226
+    "cp035-owned-sloc/current.json": {
+      "bytes": 863,
+      "sha256": "c723ff03dcf33a2a215a73c549433e1250bfd8a167821636b7321121121a97bd"
     },
-    "cp034-native-entry/gui-stock/build-list.png": {
-      "sha256": "96121ae4db6cda033cbdcfe617d8a1ee591074d38670231b7d22069fd642a2a3",
-      "bytes": 22136
+    "checkpoints/CP032/pair-receipt.json": {
+      "bytes": 1520,
+      "sha256": "3151e302f059b35b76fde5b9eeb2c003294afcf1e17398adef97085c9bdba74e"
     },
-    "cp034-native-entry/gui-stock/coach-result.png": {
-      "sha256": "f6c55f1dada8cbe3a03212d416e91dc3a55c6332656104ff4a32cf4972beac28",
-      "bytes": 46343
+    "checkpoints/CP033/pair-receipt.json": {
+      "bytes": 1520,
+      "sha256": "5e55a089c4787a2941b1e350b84dcf90ab73343c1cdc1769d207540588aa0b4d"
     },
-    "cp034-native-entry/gui-stock/registered-roles.png": {
-      "sha256": "f99cd5854fbf4377458ac2a781050228c45d2198cf7fdb2afaf8c1ed7b2eb5ee",
-      "bytes": 18942
-    },
-    "cp034-native-entry/gui-stock/settings-balanced.png": {
-      "sha256": "3bd1875d679331c53384723cbff5c35f07e87286d852ee9b0709536eba573f91",
-      "bytes": 13127
-    },
-    "cp034-native-entry/gui-stock/settings-reopened.png": {
-      "sha256": "e22b8e4bba12dfc762d593fcb40d196383a82e7ffa42ee43719a2faa1f69be3e",
-      "bytes": 13268
-    },
-    "cp034-native-entry/gui-candidate/build-list.png": {
-      "sha256": "167f900f0ec2b23314ebbf7e8e9249734e900ac50bb417e846dcf13f5fdeba1d",
-      "bytes": 22166
-    },
-    "cp034-native-entry/gui-candidate/coach-result.png": {
-      "sha256": "65ded0545722b73d4a69125e02942b04cc92213c1504dfa692403df4ab4ac272",
-      "bytes": 46316
-    },
-    "cp034-native-entry/gui-candidate/registered-roles.png": {
-      "sha256": "f99cd5854fbf4377458ac2a781050228c45d2198cf7fdb2afaf8c1ed7b2eb5ee",
-      "bytes": 18942
-    },
-    "cp034-native-entry/gui-candidate/settings-balanced.png": {
-      "sha256": "3bd1875d679331c53384723cbff5c35f07e87286d852ee9b0709536eba573f91",
-      "bytes": 13127
-    },
-    "cp034-native-entry/gui-candidate/settings-reopened.png": {
-      "sha256": "e22b8e4bba12dfc762d593fcb40d196383a82e7ffa42ee43719a2faa1f69be3e",
-      "bytes": 13268
-    },
-    "cp034-native-entry/gui-final-worktree/build-list.png": {
-      "sha256": "167f900f0ec2b23314ebbf7e8e9249734e900ac50bb417e846dcf13f5fdeba1d",
-      "bytes": 22166
-    },
-    "cp034-native-entry/gui-final-worktree/coach-result.png": {
-      "sha256": "65ded0545722b73d4a69125e02942b04cc92213c1504dfa692403df4ab4ac272",
-      "bytes": 46316
-    },
-    "cp034-native-entry/gui-final-worktree/registered-roles.png": {
-      "sha256": "86e0ac30f07100478eca2c436109c177004abdf9c01ba46c0b2d7529c26e335a",
-      "bytes": 18956
-    },
-    "cp034-native-entry/gui-final-worktree/settings-balanced.png": {
-      "sha256": "3bd1875d679331c53384723cbff5c35f07e87286d852ee9b0709536eba573f91",
-      "bytes": 13127
-    },
-    "cp034-native-entry/gui-final-worktree/settings-reopened.png": {
-      "sha256": "e22b8e4bba12dfc762d593fcb40d196383a82e7ffa42ee43719a2faa1f69be3e",
-      "bytes": 13268
+    "checkpoints/CP034/pair-receipt.json": {
+      "bytes": 1520,
+      "sha256": "25ab1b205735a1916adfcc1dac37c3ef2b12154cfa8bf0c892e14b9606dd6739"
     }
   }
 }

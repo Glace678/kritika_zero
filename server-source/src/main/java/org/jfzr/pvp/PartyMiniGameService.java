@@ -328,7 +328,7 @@ public final class PartyMiniGameService {
         return activeMatch;
       }
       long now = nowMillis();
-      long accountId = PvpMatchStore.resolveAccountId(conn, characterId);
+      long accountId = PvpMatchmakingStore.resolveAccountId(conn, characterId);
       if (accountId > 0L && hasSameAccountActiveMatch(conn, characterId, accountId)) {
         return 0L;
       }
@@ -898,7 +898,7 @@ public final class PartyMiniGameService {
     Set<Long> seenAccounts = new HashSet<>();
     boolean hasSameAccountPlayers = false;
     for (int i = 0; i < ordered.size(); i++) {
-      long accountId = PvpMatchStore.resolveAccountId(conn, ordered.get(i).characterId());
+      long accountId = PvpMatchmakingStore.resolveAccountId(conn, ordered.get(i).characterId());
       accountIds[i] = accountId;
       if (accountId > 0L && !seenAccounts.add(accountId)) {
         hasSameAccountPlayers = true;

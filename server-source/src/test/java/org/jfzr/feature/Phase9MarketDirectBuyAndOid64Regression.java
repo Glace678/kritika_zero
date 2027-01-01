@@ -4,11 +4,11 @@
 // 【修改后的验证入口】运行 python3 server-source/build.py 并执行 org.jfzr.feature.Phase9MarketDirectBuyAndOid64Regression。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.longOrMinusOne;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -40,18 +40,6 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static long scalar(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : -1L;
-      }
-    }
   }
 
   private static void exec(Database db, String sql) throws Exception {
@@ -208,21 +196,21 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
             .filter(o -> "Material_Ore".equals(o.item()))
             .findFirst()
             .orElseThrow();
-    long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
-    long stockBefore = scalar(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id());
+    long goldBefore = longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2");
+    long stockBefore = longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id());
 
     Packet rBuy =
         Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, botOffer.id(), 2), null, 2, 4L);
     check(rBuy != null && rBuy.opcode() == 0x5380, "0x3356 returns 0x5380");
     check(new PacketReader(rBuy.body()).u32() == 0L, "0x3356 bot buy status=0");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == goldBefore - botOffer.price() * 2L,
+        longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2") == goldBefore - botOffer.price() * 2L,
         "0x3356 deducts exact gold");
     check(
-        scalar(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id()) == stockBefore - 2L,
+        longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id()) == stockBefore - 2L,
         "0x3356 decrements bot market stock");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_Ore'")
             == 2L,
@@ -234,9 +222,9 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
         db,
         "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_id,item_row_id,stack_count,equipped,tab) "
             + "VALUES (2,1,1,777,'Material_Blocker',2,1,0,3)");
-    long goldBeforeFull = scalar(db, "SELECT gold FROM game_character WHERE id=2");
-    long stockBeforeFull = scalar(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id());
-    long ordersBeforeFull = scalar(db, "SELECT count(*) FROM p9_orders WHERE owner=2");
+    long goldBeforeFull = longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2");
+    long stockBeforeFull = longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id());
+    long ordersBeforeFull = longOrMinusOne(db, "SELECT count(*) FROM p9_orders WHERE owner=2");
 
     // Buying 9 Material_Ore needs 8 to top up slot 0 (maxStack=10) + 1 new slot -> bag full -> mail fallback!
     Packet rFull =
@@ -244,22 +232,22 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     check(rFull != null && rFull.opcode() == 0x5380, "0x3356 full-bag returns 0x5380");
     check(new PacketReader(rFull.body()).u32() == 0L, "0x3356 full-bag succeeds via system mail fallback");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == goldBeforeFull - botOffer.price() * 9L,
+        longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2") == goldBeforeFull - botOffer.price() * 9L,
         "0x3356 full-bag deducts exact gold");
     check(
-        scalar(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id()) == stockBeforeFull - 9L,
+        longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", botOffer.id()) == stockBeforeFull - 9L,
         "0x3356 full-bag decrements market stock");
     check(
-        scalar(db, "SELECT count(*) FROM p9_orders WHERE owner=2") == ordersBeforeFull + 1L,
+        longOrMinusOne(db, "SELECT count(*) FROM p9_orders WHERE owner=2") == ordersBeforeFull + 1L,
         "0x3356 full-bag records deterministic p9_orders");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_Ore'")
             == 2L,
         "0x3356 full-bag rolls back partial stack top-up before mail delivery");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id "
                     + "WHERE m.owner=2 AND a.item_id='Material_Ore' AND a.state='HELD'")
@@ -291,10 +279,10 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
         "INSERT INTO p9_trades(oid,owner,item,qty,price,expires) VALUES "
             + "(55,1,'Material_Ore',15,100," + expires + "),"
             + "(56,1,'Material_Ore',4,100," + expires + ")");
-    long buyerGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
-    long sellerGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long buyerGoldBefore = longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2");
+    long sellerGoldBefore = longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1");
     long buyerMailBefore =
-        scalar(
+        longOrMinusOne(
             db,
             "SELECT coalesce(sum(stack_count),0) FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id "
                 + "WHERE m.owner=2 AND a.item_id='Material_Ore' AND a.state='HELD'");
@@ -305,18 +293,18 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     check(rFullBuy != null && rFullBuy.opcode() == 0x5380, "non-stock 0x3356 full-bag returns 0x5380");
     check(new PacketReader(rFullBuy.body()).u32() == 0L, "non-stock 0x3356 full-bag falls back to mail");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore - 900L,
+        longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore - 900L,
         "non-stock full-bag deducts buyer gold");
     long expectedLegacyNet = 900L - Phase9Auction.calculateFee(900L, Phase9Auction.feeBps());
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=1")
+        longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1")
             == sellerGoldBefore + expectedLegacyNet,
         "non-stock full-bag credits seller net gold after fee");
     check(
-        scalar(db, "SELECT qty FROM p9_trades WHERE oid=55") == 6L,
+        longOrMinusOne(db, "SELECT qty FROM p9_trades WHERE oid=55") == 6L,
         "non-stock full-bag decrements p9_trades qty");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id "
                     + "WHERE m.owner=2 AND a.item_id='Material_Ore' AND a.state='HELD'")
@@ -329,7 +317,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     check(rBuyOk != null && rBuyOk.opcode() == 0x5380 && new PacketReader(rBuyOk.body()).u32() == 0L,
         "non-stock 0x3356 buy succeeds directly to inventory");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='Material_Ore'")
             == 5L,
@@ -348,9 +336,9 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
             && rCancelFull.opcode() == 0xE8AD
             && new PacketReader(rCancelFull.body()).u32() == 0L,
         "non-stock 0x9E6C full-bag returns status=0 via mail fallback");
-    check(scalar(db, "SELECT count(*) FROM p9_trades WHERE oid=55") == 0L, "oid=55 removed on cancel");
+    check(longOrMinusOne(db, "SELECT count(*) FROM p9_trades WHERE oid=55") == 0L, "oid=55 removed on cancel");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id "
                     + "WHERE m.owner=1 AND a.item_id='Material_Ore' AND a.state='HELD'")
@@ -366,9 +354,9 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
             && rCancelOk.opcode() == 0xE8AD
             && new PacketReader(rCancelOk.body()).u32() == 0L,
         "non-stock 0x9E6C succeeds directly to seller inventory");
-    check(scalar(db, "SELECT count(*) FROM p9_trades WHERE oid=56") == 0L, "p9_trades removed");
+    check(longOrMinusOne(db, "SELECT count(*) FROM p9_trades WHERE oid=56") == 0L, "p9_trades removed");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_Ore'")
             == 4L,
@@ -384,7 +372,7 @@ public final class Phase9MarketDirectBuyAndOid64Regression {
     seller.buy(botOffer.id(), 1, UUID.randomUUID());
     check(seller.count("Material_Ore") == 0L, "buy() no longer leaves items in p9_goods");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=1 AND item_id='Material_Ore'")
             == 5L,

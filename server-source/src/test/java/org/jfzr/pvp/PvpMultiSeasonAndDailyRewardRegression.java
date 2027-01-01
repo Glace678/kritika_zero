@@ -5,11 +5,14 @@
  */
 package org.jfzr.pvp;
 
+import static org.jfzr.testing.SqliteFixture.intOrMinusOne;
+import static org.jfzr.testing.SqliteFixture.longOrMinusOne;
+import static org.jfzr.testing.SqliteFixture.textOrEmpty;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -26,28 +29,6 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
   private static void check(boolean condition, String message) {
     if (!condition) {
       throw new AssertionError("FAILED: " + message);
-    }
-  }
-
-  private static int queryInt(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : -1;
-      }
-    }
-  }
-
-  private static long queryLong(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : -1L;
-      }
     }
   }
 
@@ -94,7 +75,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       }
 
       // Verify composite PK (season_id, character_id)
-      int pkCols = queryInt(db,
+      int pkCols = intOrMinusOne(db,
           "SELECT COUNT(*) FROM pragma_table_info('pvp_player_rating') WHERE pk > 0");
       check(pkCols == 2, "expected 2 composite PK columns, got " + pkCols);
 
@@ -138,7 +119,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       var reward1Dup = PvpMatchService.claimSeasonReward(dao, 101, 1);
       check(reward1.claimed() && reward1.goldReward() > 0L && !reward1Dup.claimed(),
           "season 1 reward claimed once idempotently: " + reward1);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == reward1.goldReward(),
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=101") == reward1.goldReward(),
           "season 1 gold credited once");
 
       // Season 2 soft reset ratings match formula and stay >= 0
@@ -158,7 +139,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       check(!s2q1.matched() && s2q2.matched(), "season 2 match paired");
       var s2Settle = PvpMatchService.settleMatch(dao, s2q2.roomSerial(), 101, 102, false, rotateTime + 1000L);
       check(s2Settle.winnerAfter() > s2Settle.winnerBefore(), "season 2 rating updated");
-      check(queryInt(db, "SELECT season_id FROM pvp_match_history WHERE match_id=?", s2Settle.matchId()) == 2,
+      check(intOrMinusOne(db, "SELECT season_id FROM pvp_match_history WHERE match_id=?", s2Settle.matchId()) == 2,
           "season 2 match history tagged with season_id=2");
       var s1StillIntact = PvpMatchService.playerSeasonRating(dao, 101, 1);
       check(s1StillIntact.rating() == s1AceAfterLoss.rating() && s1StillIntact.wins() == 20,
@@ -175,7 +156,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       s101.account("DiamondAce");
       Map<String, Object> tournOut = new LinkedHashMap<>();
       PvpMatchService.handlePacket(dao, 101, s101, new Packet(PvpMatchService.OP_APPLY_TOURN, new byte[0]), tournOut);
-      check(queryInt(db, "SELECT COUNT(*) FROM pvp_tournament_entry WHERE season_id=2 AND character_id=101") == 1,
+      check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_tournament_entry WHERE season_id=2 AND character_id=101") == 1,
           "OP_APPLY_TOURN registered under active season 2");
     } finally {
       Files.deleteIfExists(dbFile);
@@ -211,7 +192,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
           && !p202M1.participationClaimed() && !p202M1.firstWinClaimed()
           && p202M1.totalRewardGold() == 0L && p202M1.totalRewardPoints() == 0,
           "loser progress recorded without pre-claim: " + p202M1);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=201") == 0L,
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=201") == 0L,
           "201 wallet unchanged before explicit claim");
 
       // First claim for 201 credits participation + first win to game_character.gold; replay returns 0
@@ -223,7 +204,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       check(!claim201Dup.claimed() && claim201Dup.grantedGold() == 0L
           && claim201Dup.totalRewardGold() == expectedBothGold,
           "201 second claim idempotent: " + claim201Dup);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=201") == expectedBothGold,
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=201") == expectedBothGold,
           "201 wallet credited exactly once");
 
       // 202 claims participation only after Match 1 loss
@@ -232,7 +213,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
           && claim202Part.grantedGold() == PvpMatchService.DAILY_PARTICIPATION_GOLD
           && claim202Part.grantedPoints() == PvpMatchService.DAILY_PARTICIPATION_POINTS,
           "202 claimed participation only: " + claim202Part);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=202")
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=202")
           == PvpMatchService.DAILY_PARTICIPATION_GOLD, "202 wallet credited participation gold");
 
       // Match 2 on Day 1: 202 beats 201 -> 202 unlocks first-win only; 201 gets no duplicate reward
@@ -249,7 +230,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
           && claim202Win.totalRewardGold() == expectedBothGold
           && claim202Win.totalRewardPoints() == expectedBothPts,
           "202 claimed first-win without duplicate participation: " + claim202Win);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=202") == expectedBothGold,
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=202") == expectedBothGold,
           "202 wallet total equals participation + first win");
 
       // Match 3 on Day 1: 202 wins again -> neither receives extra daily rewards
@@ -262,10 +243,10 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
 
       // Same-account custom room (201 & 203 share account 2001) must NOT grant daily progress
       try (Connection conn = db.open()) {
-        int dirtyRoom = PvpMatchStore.insertRoom(
+        int dirtyRoom = PvpRoomJoinStore.insertRoom(
             conn, "SelfFarm", 201, "1V1", "1V1", "Arena01", 2, 3, false, true, day1);
-        PvpMatchStore.upsertRoomMember(conn, dirtyRoom, 201, "Alpha", 1, 0, true);
-        PvpMatchStore.upsertRoomMember(conn, dirtyRoom, 203, "Alt", 2, 1, true);
+        PvpRoomJoinStore.upsertRoomMember(conn, dirtyRoom, 201, "Alpha", 1, 0, true);
+        PvpRoomJoinStore.upsertRoomMember(conn, dirtyRoom, 203, "Alt", 2, 1, true);
         PvpMatchService.recordResult(conn, dirtyRoom, false, 203, 201, false, day1 + 180_000L);
       }
       var p203 = PvpMatchService.dailyPvpProgress(dao, 203, day1);
@@ -284,7 +265,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       var p201Day1Check = PvpMatchService.dailyPvpProgress(dao, 201, day1);
       check(p201Day2Claim.claimed() && p201Day2Claim.grantedGold() == expectedBothGold,
           "next day refreshes daily rewards: " + p201Day2Claim);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=201") == expectedBothGold * 2L,
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=201") == expectedBothGold * 2L,
           "201 wallet credited again on day 2");
       check("2026-12-29".equals(p201Day1Check.dayKey()) && p201Day1Check.matchesPlayed() == 3,
           "previous day ledger preserved: " + p201Day1Check);
@@ -303,7 +284,7 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
       check(claim1.claimed() && claim1.grantedGold() == expectedBothGold
           && claim1.grantedPoints() == expectedBothPts && !claim2.claimed() && claim2.grantedGold() == 0L,
           "claimDailyPvpReward grants once and blocks replay: " + claim1 + " / " + claim2);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=204") == expectedBothGold,
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=204") == expectedBothGold,
           "wallet credited exactly once for 204");
     } finally {
       Files.deleteIfExists(dbFile);
@@ -330,17 +311,6 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
     Map<String, Object> out = new LinkedHashMap<>();
     PvpMatchService.handlePacket(dao, charId, session, new Packet(opcode, new byte[0]), out);
     return out;
-  }
-
-  private static String queryString(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : "";
-      }
-    }
   }
 
   private static void verifyCrossSeasonRankInviteScoreBoardAndPrelim(Path dir) throws Exception {
@@ -440,15 +410,15 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
     int prelimRoom1 = ((Number) p1.get("RoomSerial")).intValue();
     check(prelimRoom1 > 0, "Season 2 prelim match 1 paired");
     PvpMatchService.settleMatch(dao, prelimRoom1, 301, 302, false, nowMs);
-    check("REGISTERED".equals(queryString(db,
+    check("REGISTERED".equals(textOrEmpty(db,
         "SELECT state FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301")),
         "Season 2 prelim winner returned to REGISTERED");
-    check(queryInt(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 1
-        && queryInt(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 0,
+    check(intOrMinusOne(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 1
+        && intOrMinusOne(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 0,
         "Season 2 prelim winner wins=1 and room_serial=0");
-    check("REGISTERED".equals(queryString(db,
+    check("REGISTERED".equals(textOrEmpty(db,
         "SELECT state FROM pvp_tournament_entry WHERE season_id=2 AND character_id=302"))
-        && queryInt(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=302") == 0,
+        && intOrMinusOne(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=302") == 0,
         "Season 2 prelim loser returned to REGISTERED with room_serial=0");
 
     // 预赛第 2 场继续匹配并结算：301 晋级 QUALIFIED_FINALS 且 room_serial=0
@@ -457,10 +427,10 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
     int prelimRoom2 = ((Number) p2.get("RoomSerial")).intValue();
     check(prelimRoom2 > 0 && prelimRoom2 != prelimRoom1, "Season 2 prelim match 2 paired");
     PvpMatchService.settleMatch(dao, prelimRoom2, 301, 302, false, nowMs + 60_000L);
-    check("QUALIFIED_FINALS".equals(queryString(db,
+    check("QUALIFIED_FINALS".equals(textOrEmpty(db,
         "SELECT state FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301"))
-        && queryInt(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 2
-        && queryInt(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 0,
+        && intOrMinusOne(db, "SELECT prelim_wins FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 2
+        && intOrMinusOne(db, "SELECT room_serial FROM pvp_tournament_entry WHERE season_id=2 AND character_id=301") == 0,
         "Season 2 prelim winner promoted to QUALIFIED_FINALS with wins=2 and room_serial=0");
   }
 

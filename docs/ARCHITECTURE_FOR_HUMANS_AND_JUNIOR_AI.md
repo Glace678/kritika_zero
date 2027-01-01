@@ -49,3 +49,9 @@ RaidTables 维护 9 张表和旧成员的 5 列。P12WaveStateDao.runRaidAtomic 
 ### 称号续期与 SQLite 夹具
 
 TitleLifecycle 把到期秒数限制在可转有符号毫秒的范围，TitleSelection 写入真实元数据；RoleSnapshotProjector 单独负责 8002 和 0x23b5 的到期微秒投影。运行 LoopG09TitleSnapshotCombatPowerRegression 和 L149TitleSaturationAndCleanupTest，两边单位不要混用。普通 SQLite 回归可复用 SqliteFixture.executeSql；跨语句事务仍由该场景自己控制。
+
+### PvP 房间存储怎么找
+
+PvpSchemaStore 管建表和旧赛季迁移；加入与排座在 PvpRoomJoinStore，倒计时、分队和开局在 PvpRoundStore，换频道与配对在 PvpMatchmakingStore。观战、房间设置和席位控制在 PvpRoomControlStore；评分与赛季在 PvpSeasonStore，锦标赛在 PvpTournamentStore，攻城在 PvpSiegeStore。PvpMatchStore 保留跨模块返回类型、每日领奖、钱包和结算归房。调用方沿用原事务，别在子模块再打开写事务。
+
+SQLite 测试夹具的 longOrZero、longOrMinusOne、intOrMinusOne、textOrNull、textOrEmpty 说的是“无记录”时的结果。返回的条目本身可能含 SQL NULL，不能将其当成无记录，也不能把真正的查询错误转换为零。

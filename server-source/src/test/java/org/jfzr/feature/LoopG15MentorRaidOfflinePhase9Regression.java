@@ -5,13 +5,14 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+import static org.jfzr.testing.SqliteFixture.textOrNull;
+
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -107,18 +108,6 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     throw new AssertionError("Expected BusinessRejectionException(" + expectedCode + "): " + msg);
   }
 
-  private static long scalar(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
   private static void exec(Database db, String sql) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement()) {
@@ -159,7 +148,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     db.applySchema();
     Phase9Endgame.install(db);
     check(
-        scalar(
+        longOrZero(
                 db,
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_offline_settlement'")
             == 1L,
@@ -190,8 +179,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
 
     // 1. Bilateral milestone reward + reserved key guard + case-insensitive anti-rebind dedup
     P12FriendMentorService.recordMilestone(dao, b1, 50);
-    long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=1");
-    long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    long mGold0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=1");
+    long pGold0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=2");
     expectBusinessReject(
         () -> MentorGraduation.claimMilestoneReward(dao, b1, "GRADUATION", 50, 1000L, 2),
         "reserved_milestone_id",
@@ -220,12 +209,12 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         !MentorGraduation.claimMilestoneReward(dao, b1, " ms_50 ", 50, 1000L, 2),
         "padded lowercase ms_50 on same binding rejected");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=1") == mGold0 + 1000L
-            && scalar(db, "SELECT gold FROM game_character WHERE id=2") == pGold0 + 1000L,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == mGold0 + 1000L
+            && longOrZero(db, "SELECT gold FROM game_character WHERE id=2") == pGold0 + 1000L,
         "milestone gold credited once to both");
     check(
-        scalar(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'") == 2L
-            && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
+        longOrZero(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'") == 2L
+            && longOrZero(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
         "milestone essence credited once to both");
 
     // Break and re-bind same pair -> cooldown blocks immediate re-apply; after cooldown expires cannot re-claim MS_50
@@ -261,12 +250,12 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         !MentorGraduation.claimMilestoneReward(dao, b2, "MS_LEGACY", 50, 1000L, 2),
         "legacy lowercase claim row blocks uppercase replay");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=1") == mGold0 + 1000L
-            && scalar(db, "SELECT gold FROM game_character WHERE id=2") == pGold0 + 1000L,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == mGold0 + 1000L
+            && longOrZero(db, "SELECT gold FROM game_character WHERE id=2") == pGold0 + 1000L,
         "re-bound case-variant attempts do not grant extra gold");
     check(
-        scalar(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'") == 2L
-            && scalar(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
+        longOrZero(db, "SELECT n FROM p9_goods WHERE owner=1 AND item='P9_Essence'") == 2L
+            && longOrZero(db, "SELECT n FROM p9_goods WHERE owner=2 AND item='P9_Essence'") == 2L,
         "re-bound case-variant attempts do not grant extra essence");
 
     // 2. Graduation requires apprentice level >= 60, then rollback on gold cap, then success
@@ -274,8 +263,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         !MentorGraduation.claim(dao, b2),
         "apprentice below level 60 cannot bypass graduation level gate");
     exec(db, "UPDATE game_character SET level=60 WHERE id=2");
-    long mGoldBeforeGrad = scalar(db, "SELECT gold FROM game_character WHERE id=1");
-    long pGoldBeforeGrad = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    long mGoldBeforeGrad = longOrZero(db, "SELECT gold FROM game_character WHERE id=1");
+    long pGoldBeforeGrad = longOrZero(db, "SELECT gold FROM game_character WHERE id=2");
     exec(
         db,
         "UPDATE game_character SET level=60, gold="
@@ -283,7 +272,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             + " WHERE id=2");
     expectReject(() -> MentorGraduation.claim(dao, b2), "gold cap rolls back graduation");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=1") == mGoldBeforeGrad,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == mGoldBeforeGrad,
         "mentor gold rolled back on pupil cap");
     exec(db, "UPDATE game_character SET gold=" + pGoldBeforeGrad + " WHERE id=2");
     check(MentorGraduation.claim(dao, b2), "graduation succeeds after restoring gold room");
@@ -304,7 +293,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         !MentorGraduation.autoGraduateOnLevelUp(dao, 3, 59),
         "level 59 does not auto-graduate");
     exec(db, "UPDATE game_character SET level=60 WHERE id=3");
-    long m2GoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=8");
+    long m2GoldBefore = longOrZero(db, "SELECT gold FROM game_character WHERE id=8");
     check(
         !MentorGraduation.autoGraduateOnLevelUp(dao, 3, 60),
         "level 60 with 0 milestone points does not auto-graduate");
@@ -312,14 +301,14 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         !MentorGraduation.checkAutoGraduation(dao, 3),
         "checkAutoGraduation with 0 milestone points returns false");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=8") == m2GoldBefore,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=8") == m2GoldBefore,
         "0-milestone level-60 check grants no mentor gold");
     P12FriendMentorService.recordMilestone(dao, bLevel, P12FriendMentorService.GRADUATION_POINTS);
     check(
         MentorGraduation.autoGraduateOnLevelUp(dao, 3, 60),
         "level 60 with required milestones triggers auto-graduation");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=8")
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=8")
             == m2GoldBefore + P12FriendMentorService.GRADUATION_GOLD,
         "auto-graduation grants mentor gold");
     check(
@@ -511,10 +500,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       check(Integer.valueOf(1).equals(negOverrides.get("Result")), "characterId=-3 sets Result=1");
       check(PartyAndRankActivity.currentPartyRoster(-3) == null, "characterId=-3 not cached in PARTY_ROSTERS");
       check(
-          scalar(db, "SELECT COUNT(*) FROM p12_party_roster WHERE leader_id <= 0") == 0L,
+          longOrZero(db, "SELECT COUNT(*) FROM p12_party_roster WHERE leader_id <= 0") == 0L,
           "characterId <= 0 writes zero rows to p12_party_roster");
       check(
-          scalar(db, "SELECT COUNT(*) FROM p12_player_preferences WHERE character_id <= 0") == 0L,
+          longOrZero(db, "SELECT COUNT(*) FROM p12_player_preferences WHERE character_id <= 0") == 0L,
           "characterId <= 0 writes zero rows to p12_player_preferences");
 
       // 3. Multi-activity score accumulation does not overwrite PARTY_ROSTERS minigameScore
@@ -701,7 +690,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     SoloRaidDirector.failPhase(dao, 17, "RgRd05", "2026-W26");
     expectRejectCode(() -> SoloRaidDirector.startRun(dao, 17, "RgRd05", 1, "2026-W26"),
         "solo_raid_phases_mismatch", "FAILED restart rejects altered maxPhases=1");
-    check(scalar(db, "SELECT max_phases FROM p9_solo_raid_progress "
+    check(longOrZero(db, "SELECT max_phases FROM p9_solo_raid_progress "
             + "WHERE character_id=17 AND region_id='RgRd05' AND week_key='2026-W26'") == 3L,
         "FAILED rejected restart preserves DB max_phases=3");
     var sameRestart = SoloRaidDirector.startRun(dao, 17, "RgRd05", 3, "2026-W26");
@@ -718,7 +707,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           "empty DB isWeeklyLocked returns false");
       check(SoloRaidDirector.queryRunState(emptyDao, 1, "RgRd01", "2026-W27") == null,
           "empty DB queryRunState returns null");
-      check(scalar(emptyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
+      check(longOrZero(emptyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN "
               + "('p9_solo_raid_progress','p9_solo_raid_weekly_lock','raid_weekly_lockout')") == 0L,
           "read-only queries create zero raid tables on empty DB");
     } finally {
@@ -797,7 +786,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         && afterFull.currentPhase() == afterFull.maxPhases() && !afterFull.weeklyLocked(),
         "full-bag rollback keeps IN_PROGRESS at maxPhases");
     check(!SoloRaidDirector.isWeeklyLocked(dao, 7, "RgRd02", "2026-W21")
-        && scalar(db, "SELECT COUNT(*) FROM p9_solo_raid_weekly_lock "
+        && longOrZero(db, "SELECT COUNT(*) FROM p9_solo_raid_weekly_lock "
             + "WHERE character_id=7 AND region_id='RgRd02' AND week_key='2026-W21'") == 0L,
         "full-bag rollback leaves zero weekly lock rows");
     check(countSoloItem(db, 7, "SoloRaidCore") == 0L && countSoloItem(db, 7, "SoloRaidRelic") == 0L,
@@ -829,7 +818,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     Phase9Endgame game = new Phase9Endgame(db, 1, dir.toString(), clock);
 
     // 1. Offline duration cap (72h -> capped at 24h)
-    long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long goldBefore = longOrZero(db, "SELECT gold FROM game_character WHERE id=1");
     long logout72hAgo = clock.epochSec - 72L * 3600L;
     var capped = Phase9Offline.settleOffline(game, logout72hAgo);
     check(!capped.clockRollbackDetected(), "normal forward settlement");
@@ -840,7 +829,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             * Phase9Offline.GOLD_PER_MINUTE;
     check(capped.goldGranted() == expectedMaxGold, "gold matches 24h cap");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore + expectedMaxGold,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore + expectedMaxGold,
         "offline gold committed");
 
     // 2. Same timestamp replay -> 0 gold
@@ -935,8 +924,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && cdReader.remaining() == 0,
         "petition cooldown rejection returns Result=1 and real RemainTime(i32)=60-(now-lastCreated)");
     check(
-        scalar(db, "SELECT accepted FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 1
-            && scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 2,
+        longOrZero(db, "SELECT accepted FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 1
+            && longOrZero(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xC50F) == 2,
         "router statistics match accepted/denied counts");
 
     // RegisterItemCollection (0xE990) wire-valid negative tab/slot returns 0x39E2 status=1
@@ -959,7 +948,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           "0xE990 negative tab 0x39E2 CollectionIdHash equals ItemHash.of(\"Pet1\")");
     }
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 1,
+        longOrZero(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 1,
         "0xE990 negative tab increments denied");
 
     Packet negSlotCollect = wirePacket(0xE990, "Pet1", "Pup", "", "Pup", 0, -1);
@@ -979,7 +968,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           "0xE990 negative slot 0x39E2 CollectionIdHash equals ItemHash.of(\"Pet1\")");
     }
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 2,
+        longOrZero(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE990) == 2,
         "0xE990 negative slot increments denied");
 
     // Empty collectionId on 0xE990 and 0x12A6 falls back to CollectionIdHash=0 without throwing
@@ -1052,7 +1041,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     Packet badSave = wirePacket(0xE6AA, 999999);
     check(Phase9GameplayRouter.dispatch(game, badSave, null, 1, 103L) == null, "invalid 0xE6AA silent");
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE6AA) == 1,
+        longOrZero(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xE6AA) == 1,
         "invalid 0xE6AA denied recorded");
 
     // Fishing cancel returns typed reply
@@ -1095,7 +1084,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
 
     // 1. Zero and negative timestamps rejected without gold change or settlement row
     Phase9Endgame zeroGame = new Phase9Endgame(db, 2, dir.toString(), clock);
-    long char2GoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
+    long char2GoldBefore = longOrZero(db, "SELECT gold FROM game_character WHERE id=2");
     expectReject(
         () -> {
           try {
@@ -1119,10 +1108,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         },
         "negative lastLogoutEpochSec rejected");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == char2GoldBefore,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=2") == char2GoldBefore,
         "rejected zero/negative timestamp does not change gold");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=2") == 0L,
+        longOrZero(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=2") == 0L,
         "rejected zero/negative timestamp writes no settlement row");
 
     // Future logout timestamp triggers rollback and writes no row
@@ -1133,12 +1122,12 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && futureRes.settledAtEpochSec() == t0 + 300L,
         "future logout timestamp treated as rollback");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=2") == 0L,
+        longOrZero(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=2") == 0L,
         "future logout timestamp writes no settlement row");
 
     // 2. 4x45s (180s) sub-minute settlements + rollback after first sub-minute settle
     Phase9Endgame subMinuteGame = new Phase9Endgame(db, 3, dir.toString(), clock);
-    long char3GoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=3");
+    long char3GoldBefore = longOrZero(db, "SELECT gold FROM game_character WHERE id=3");
     long totalGold = 0L;
 
     clock.epochSec = t0 + 45L;
@@ -1150,10 +1139,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && step1.settledAtEpochSec() == t0,
         "first 45s settle grants 0 without advancing reward watermark");
     check(
-        scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=3") == 0L
-            && scalar(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=3")
+        longOrZero(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=3") == 0L
+            && longOrZero(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=3")
                 == t0 + 45L
-            && scalar(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=3")
+            && longOrZero(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=3")
                 == 0L,
         "sub-minute settle records high_water_at without claiming seconds");
 
@@ -1196,11 +1185,11 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
 
     check(totalGold == 30L, "4x45s total gold granted equals 30");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=3") == char3GoldBefore + 30L,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=3") == char3GoldBefore + 30L,
         "4x45s DB gold delta equals 30");
     check(
-        scalar(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=3") == 180L
-            && scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=3")
+        longOrZero(db, "SELECT total_claimed_seconds FROM p9_offline_settlement WHERE owner=3") == 180L
+            && longOrZero(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=3")
                 == t0 + 180L,
         "4x45s claimed seconds and last_settle_at equal 180s");
 
@@ -1243,8 +1232,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         },
         "gold cap overflow aborts offline settlement");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=5") == 2147483647L
-            && scalar(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=5") == 0L,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=5") == 2147483647L
+            && longOrZero(db, "SELECT COUNT(*) FROM p9_offline_settlement WHERE owner=5") == 0L,
         "gold cap overflow rolls back settlement watermark write");
   }
 
@@ -1357,7 +1346,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     ServerConfig config = testRouterConfig(dir.resolve("g15.db"), resourceRoot, db.solo());
     try (GameContext ctx = openTestGameContext(config, db, resourceRoot)) {
       // 1. First-time character (char 6) initializes watermark without phantom gold
-      long char6Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=6");
+      long char6Gold0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=6");
       EmbeddedChannel ch1 = new EmbeddedChannel();
       try {
         Session s1 = new Session("g15-p9-s1", ch1, Stage.GAME);
@@ -1370,11 +1359,11 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             Phase9GameplayRouter.handle(ctx, s1, wirePacket(0x402B), null, clock),
             "first session handle accepted");
         check(
-            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0,
+            longOrZero(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0,
             "first-time character receives 0 phantom offline gold");
         check(
-            scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=6") == t0
-                && scalar(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=6")
+            longOrZero(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=6") == t0
+                && longOrZero(db, "SELECT high_water_at FROM p9_offline_settlement WHERE owner=6")
                     == t0,
             "first-time character initializes last_settle_at and high_water_at");
         var initSummary = Phase9GameplayRouter.sessionActiveSummary(s1, 6);
@@ -1417,22 +1406,22 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
             "relog session handle accepted");
         check(
-            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0 + 300L,
+            longOrZero(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0 + 300L,
             "30-minute offline auto-settles 300 gold");
         check(
-            scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=6")
+            longOrZero(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=6")
                 == t0 + 1800L,
             "last_settle_at updated to t0 + 1800");
         check(
-            scalar(
+            longOrZero(
                     db,
                     "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
                         + "WHERE character_id=6 AND item_id='Material_LegacyGem'")
                 == 5L,
             "legacy p9_goods item auto-redeemed into character_inventory");
         check(
-            scalar(db, "SELECT n FROM p9_goods WHERE owner=6 AND item='Material_LegacyGem'") == 0L
-                && scalar(db, "SELECT n FROM p9_goods WHERE owner=6 AND item='P9_Essence'") == 4L,
+            longOrZero(db, "SELECT n FROM p9_goods WHERE owner=6 AND item='Material_LegacyGem'") == 0L
+                && longOrZero(db, "SELECT n FROM p9_goods WHERE owner=6 AND item='P9_Essence'") == 4L,
             "redeemed item decremented to 0 while P9_Essence preserved");
         var relogSummary = Phase9GameplayRouter.sessionActiveSummary(s2, 6);
         check(
@@ -1450,14 +1439,14 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             Phase9GameplayRouter.handle(ctx, s2, wirePacket(0x402B), null, clock),
             "same-session second request accepted");
         check(
-            scalar(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0 + 300L,
+            longOrZero(db, "SELECT gold FROM game_character WHERE id=6") == char6Gold0 + 300L,
             "same-session subsequent request is idempotent and grants no duplicate gold");
       } finally {
         ch2.finishAndReleaseAll();
       }
 
       // 4. Full bag preserves legacy p9_goods without blocking offline gold settlement (char 7)
-      long char7Gold0 = scalar(db, "SELECT gold FROM game_character WHERE id=7");
+      long char7Gold0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=7");
       clock.epochSec = t0;
       try (Connection conn = db.open()) {
         var init7 = Phase9Offline.touchAndSettleOnSessionActive(conn, 7L, t0);
@@ -1491,10 +1480,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             Phase9GameplayRouter.handle(ctx, s3, wirePacket(0x402B), null, clock),
             "full-bag session handle accepted");
         check(
-            scalar(db, "SELECT gold FROM game_character WHERE id=7") == char7Gold0 + 300L,
+            longOrZero(db, "SELECT gold FROM game_character WHERE id=7") == char7Gold0 + 300L,
             "full bag does not block 300 offline gold settlement");
         check(
-            scalar(db, "SELECT n FROM p9_goods WHERE owner=7 AND item='Equip_SingleSlot'") == 2L,
+            longOrZero(db, "SELECT n FROM p9_goods WHERE owner=7 AND item='Equip_SingleSlot'") == 2L,
             "full bag preserves legacy p9_goods without data loss");
         var fullBagSummary = Phase9GameplayRouter.sessionActiveSummary(s3, 7);
         check(
@@ -1522,7 +1511,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           },
           "MAX_GOLD overflow rolls back touchAndSettleOnSessionActive");
       check(
-          scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=7")
+          longOrZero(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=7")
               == t0 + 1800L,
           "MAX_GOLD rollback preserves previous last_settle_at");
 
@@ -1530,7 +1519,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       Phase9Offline.dispatch(
           char7Game, new String[] {"7", "offline", Long.toString(t0 + 1800L)});
       check(
-          scalar(db, "SELECT gold FROM game_character WHERE id=7") == 5100L,
+          longOrZero(db, "SELECT gold FROM game_character WHERE id=7") == 5100L,
           "CLI offline subcommand remains compatible and grants 100 gold for 10 minutes");
     }
   }
@@ -1595,7 +1584,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       check(FriendLedger.isBlockedBetweenAccounts(conn, 1001L, 1002L), "bidirectional block A->B");
       check(FriendLedger.isBlockedBetweenAccounts(conn, 1002L, 1001L), "bidirectional block B->A");
     }
-    long bindingsBefore = scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id IN (101,104)");
+    long bindingsBefore = longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id IN (101,104)");
     expectBlockedByMentor(
         () -> P12FriendMentorService.applyMentor(dao, aliceAltReg, 104, 102),
         "Bob applyMentor to AliceAlt rejected");
@@ -1606,7 +1595,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     callFriendSystem(dao, bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAliceAlt, false);
     callFriendSystem(dao, bobAlt, P12FriendMentorService.OP_APPLY_MENTOR, applyAliceAlt, false);
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id IN (101,104)") == bindingsBefore,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE mentor_id IN (101,104)") == bindingsBefore,
         "blocked applyMentor inserted no binding");
 
     // 1b. Soft-deleting blocked(102) or blocker(101) keeps applyMentor & replyMentor blocked
@@ -1621,7 +1610,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
                 + "VALUES(" + aliceAltReg + ",104,105,'PENDING',0,0,1)");
         long softDelPendingId =
-            scalar(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=104 AND apprentice_id=105 AND status='PENDING'");
+            longOrZero(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=104 AND apprentice_id=105 AND status='PENDING'");
         check(
             !P12FriendMentorService.replyMentor(dao, 104, softDelPendingId, true),
             "replyMentor rejected while blocked after soft-delete id=" + deletedId);
@@ -1640,11 +1629,11 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         callFriendSystem(dao, bob, P12FriendMentorService.OP_APPLY_MENTOR, applyAlice, true);
     long pendingId = ((Number) applied.get("OidApply")).longValue();
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='PENDING'", pendingId) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='PENDING'", pendingId) == 1,
         "pending mentor application created");
     callFriendSystem(dao, bob, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Alice"), true);
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", pendingId) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", pendingId) == 1,
         "OP_ADD_BLOCKING broke pending mentor application");
     check(
         !P12FriendMentorService.replyMentor(dao, 101, pendingId, true),
@@ -1656,7 +1645,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         new PacketWriter().u64(pendingId).u8(1).toByteArray(),
         false);
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", pendingId) == 0,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", pendingId) == 0,
         "blocked pending application never becomes ACTIVE");
 
     // 3. Legacy pre-existing PENDING row while blocked in either direction -> replyMentor returns false
@@ -1665,12 +1654,12 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
             + "VALUES(" + aliceReg + ",101,102,'PENDING',0,0,1)");
     long legacyPendingId =
-        scalar(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=101 AND apprentice_id=102 AND status='PENDING'");
+        longOrZero(db, "SELECT id FROM p12_mentor_binding WHERE mentor_id=101 AND apprentice_id=102 AND status='PENDING'");
     check(
         !P12FriendMentorService.replyMentor(dao, 101, legacyPendingId, true),
         "legacy PENDING binding rejected by replyMentor while blocked");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='PENDING'", legacyPendingId) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='PENDING'", legacyPendingId) == 1,
         "legacy PENDING binding not promoted to ACTIVE");
     exec(db, "UPDATE p12_mentor_binding SET status='BROKEN' WHERE id=" + legacyPendingId);
 
@@ -1686,7 +1675,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         new PacketWriter().u64(restoredApplyId).u8(1).toByteArray(),
         true);
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", restoredApplyId) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", restoredApplyId) == 1,
         "unblocking restores normal mentor apply and accept");
 
     // 5. Blocking breaks ACTIVE mentor binding while preserving historical GRADUATED binding
@@ -1695,29 +1684,17 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         "INSERT INTO p12_mentor_binding(regist_id,mentor_id,apprentice_id,status,milestone_points,graduation_claimed,updated_at) "
             + "VALUES(" + aliceAltReg + ",104,105,'GRADUATED',100,1,1)");
     long graduatedId =
-        scalar(
+        longOrZero(
             db,
             "SELECT id FROM p12_mentor_binding WHERE mentor_id=104 AND apprentice_id=105 AND status='GRADUATED' ORDER BY id DESC LIMIT 1");
     callFriendSystem(dao, alice, P12FriendMentorService.OP_ADD_BLOCKING, RoleListBuilder.wstr("Bob"), true);
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", restoredApplyId) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='BROKEN'", restoredApplyId) == 1,
         "OP_ADD_BLOCKING broke ACTIVE mentor binding");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED'", graduatedId) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED'", graduatedId) == 1,
         "OP_ADD_BLOCKING preserved historical GRADUATED mentor binding");
     callFriendSystem(dao, alice, P12FriendMentorService.OP_DELETE_BLOCKING, RoleListBuilder.wstr("Bob"), true);
-  }
-
-  private static String scalarText(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : null;
-      }
-    }
   }
 
   private static Map<String, Object> decodeFriendReply(
@@ -1760,8 +1737,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     long stageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 202);
     check(P12FriendMentorService.replyMentor(dao, 201, stageBind, true), "bind StagePupil");
     exec(db, "UPDATE game_character SET level=60 WHERE id=202");
-    long mGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
-    long pGold0 = scalar(db, "SELECT gold FROM game_character WHERE id=202");
+    long mGold0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=201");
+    long pGold0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=202");
     check(
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-1") == 1,
         "first stage-inst-1 advances 1 mentor pair");
@@ -1769,45 +1746,45 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-1") == 0,
         "duplicate stage-inst-1 is idempotent and returns 0");
     check(
-        scalar(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", stageBind) == 50L,
+        longOrZero(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", stageBind) == 50L,
         "milestone_points incremented once to 50");
     // Level < 60 apprentice reaches 100 milestone points on stage clear -> points saved, NOT graduated
     check(
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 50, "stage-inst-2") == 1,
         "second stage-inst-2 advances pair to 100");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", stageBind) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", stageBind) == 1,
         "low-level apprentice cannot bypass GRADUATION_LEVEL on party stage clear");
     exec(db, "UPDATE game_character SET level=60 WHERE id=202");
     check(
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 202L), 10, "stage-inst-3") == 1,
         "stage clear after apprentice reaches level 60 auto-graduates");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", stageBind) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", stageBind) == 1,
         "stage clear auto-graduation transitioned binding to GRADUATED");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGold0 + P12FriendMentorService.GRADUATION_GOLD
-            && scalar(db, "SELECT gold FROM game_character WHERE id=202") == pGold0 + P12FriendMentorService.GRADUATION_GOLD,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=201") == mGold0 + P12FriendMentorService.GRADUATION_GOLD
+            && longOrZero(db, "SELECT gold FROM game_character WHERE id=202") == pGold0 + P12FriendMentorService.GRADUATION_GOLD,
         "stage clear auto-graduation credited 10000 gold to both");
     check(
-        scalar(db, "SELECT n FROM p9_goods WHERE owner=201 AND item='P9_Essence'") == P12FriendMentorService.GRADUATION_ESSENCE
-            && scalar(db, "SELECT n FROM p9_goods WHERE owner=202 AND item='P9_Essence'") == P12FriendMentorService.GRADUATION_ESSENCE,
+        longOrZero(db, "SELECT n FROM p9_goods WHERE owner=201 AND item='P9_Essence'") == P12FriendMentorService.GRADUATION_ESSENCE
+            && longOrZero(db, "SELECT n FROM p9_goods WHERE owner=202 AND item='P9_Essence'") == P12FriendMentorService.GRADUATION_ESSENCE,
         "stage clear auto-graduation credited 5 P9_Essence to both");
 
     // Stage clear graduation wallet-cap isolation: points persist, graduation rolls back cleanly
     long capStageBind = P12FriendMentorService.applyMentor(dao, mentorReg, 201, 206);
     check(P12FriendMentorService.replyMentor(dao, 201, capStageBind, true), "bind CapStagePupil");
-    long mGoldCap0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    long mGoldCap0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=201");
     exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=206");
     check(
         P12SocialService.onPartyStageCleared(dao, List.of(201L, 206L), 100, "stage-cap-1") == 1,
         "stage clear with full wallet does not throw and still records milestone");
     check(
-        scalar(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", capStageBind) == 100L
-            && scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", capStageBind) == 1,
+        longOrZero(db, "SELECT milestone_points FROM p12_mentor_binding WHERE id=?", capStageBind) == 100L
+            && longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", capStageBind) == 1,
         "stage clear graduation rolled back via savepoint while preserving 100 points");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldCap0,
+        longOrZero(db, "SELECT gold FROM game_character WHERE id=201") == mGoldCap0,
         "mentor gold unchanged when stage clear graduation hits wallet cap");
     exec(db, "UPDATE game_character SET gold=5000 WHERE id=206");
     check(P12FriendMentorService.claimGraduation(dao, capStageBind), "graduation succeeds after freeing wallet");
@@ -1820,22 +1797,22 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         !P12SocialService.onApprenticeLevelUp(dao, 203, 59),
         "level 59 onApprenticeLevelUp returns false");
     exec(db, "UPDATE game_character SET level=60, gold=" + Integer.MAX_VALUE + " WHERE id=203");
-    long mGoldLvl0 = scalar(db, "SELECT gold FROM game_character WHERE id=201");
+    long mGoldLvl0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=201");
     check(
         !P12SocialService.onApprenticeLevelUp(dao, 203, 60),
         "level 60 with full wallet returns false without throwing");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", levelBind) == 1
-            && scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLvl0,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE' AND graduation_claimed=0", levelBind) == 1
+            && longOrZero(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLvl0,
         "wallet cap preserves ACTIVE state and rolls back mentor gold");
     exec(db, "UPDATE game_character SET gold=5000 WHERE id=203");
     check(
         P12SocialService.onApprenticeLevelUp(dao, 203, 60),
         "level 60 succeeds after clearing wallet space");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", levelBind) == 1
-            && scalar(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLvl0 + P12FriendMentorService.GRADUATION_GOLD
-            && scalar(db, "SELECT gold FROM game_character WHERE id=203") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", levelBind) == 1
+            && longOrZero(db, "SELECT gold FROM game_character WHERE id=201") == mGoldLvl0 + P12FriendMentorService.GRADUATION_GOLD
+            && longOrZero(db, "SELECT gold FROM game_character WHERE id=203") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
         "level-up facade graduates binding and credits both");
     check(
         !P12SocialService.onApprenticeLevelUp(dao, 203, 60),
@@ -1862,12 +1839,12 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && !Boolean.TRUE.equals(blockedOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
         "lazy fallback with full wallet does not block query or mark gold sync");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", lazyBind) == 1,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", lazyBind) == 1,
         "lazy fallback with full wallet keeps binding ACTIVE");
 
     // Clear wallet -> lazy fallback triggers graduation and marks STOCK_GOLD_SYNC_KEY
     exec(db, "UPDATE game_character SET gold=5000 WHERE id=204");
-    long mGoldLazy0 = scalar(db, "SELECT gold FROM game_character WHERE id=208");
+    long mGoldLazy0 = longOrZero(db, "SELECT gold FROM game_character WHERE id=208");
     Map<String, Object> lazyOverrides =
         P12WaveHandlers.applyBusinessLogic(
             dao,
@@ -1879,9 +1856,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
             && Boolean.TRUE.equals(lazyOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
         "lazy fallback triggers graduation and sets STOCK_GOLD_SYNC_KEY");
     check(
-        scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", lazyBind) == 1
-            && scalar(db, "SELECT gold FROM game_character WHERE id=208") == mGoldLazy0 + P12FriendMentorService.GRADUATION_GOLD
-            && scalar(db, "SELECT gold FROM game_character WHERE id=204") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
+        longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", lazyBind) == 1
+            && longOrZero(db, "SELECT gold FROM game_character WHERE id=208") == mGoldLazy0 + P12FriendMentorService.GRADUATION_GOLD
+            && longOrZero(db, "SELECT gold FROM game_character WHERE id=204") == 5000L + P12FriendMentorService.GRADUATION_GOLD,
         "lazy fallback graduates binding and credits gold");
     Map<String, Object> replayOverrides =
         P12WaveHandlers.applyBusinessLogic(
@@ -1909,7 +1886,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
               routerReplies::add);
       check(dispatched && !routerReplies.isEmpty(), "P12WaveRouter dispatched OP_MENTOR_APPLY_LIST");
       check(
-          scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", routerBind) == 1,
+          longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='GRADUATED' AND graduation_claimed=1", routerBind) == 1,
           "P12WaveRouter lazy fallback auto-graduated level-60 apprentice");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
@@ -2151,9 +2128,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(((Number) regDecoded.get("TimeType")).intValue() == 2, "RegistMentor TimeType == 2");
     check(((Number) regDecoded.get("ExpiredTime")).longValue() > 0L, "RegistMentor ExpiredTime > 0");
     check(
-        "Veteran Carry".equals(scalarText(db, "SELECT title FROM p12_mentor_registration WHERE id=?", regId))
-            && "Daily raid runs".equals(scalarText(db, "SELECT message FROM p12_mentor_registration WHERE id=?", regId))
-            && scalar(db, "SELECT time_type FROM p12_mentor_registration WHERE id=?", regId) == 2L,
+        "Veteran Carry".equals(textOrNull(db, "SELECT title FROM p12_mentor_registration WHERE id=?", regId))
+            && "Daily raid runs".equals(textOrNull(db, "SELECT message FROM p12_mentor_registration WHERE id=?", regId))
+            && longOrZero(db, "SELECT time_type FROM p12_mentor_registration WHERE id=?", regId) == 2L,
         "RegistMentor persisted custom title, message, timeType");
 
     // Seed ClassInfo table and verify real ClassInfo.Id resolution
@@ -2189,16 +2166,16 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
     check(((Number) applyDecoded.get("TimeType")).intValue() == 3, "ApplyMentor TimeType == 3");
     check(((Number) applyDecoded.get("ExpiredTime")).longValue() > 0L, "ApplyMentor ExpiredTime > 0");
     check(
-        "Eager Pupil".equals(scalarText(db, "SELECT title FROM p12_mentor_binding WHERE id=?", applyId1))
-            && "Active nightly".equals(scalarText(db, "SELECT message FROM p12_mentor_binding WHERE id=?", applyId1))
-            && scalar(db, "SELECT time_type FROM p12_mentor_binding WHERE id=?", applyId1) == 3L,
+        "Eager Pupil".equals(textOrNull(db, "SELECT title FROM p12_mentor_binding WHERE id=?", applyId1))
+            && "Active nightly".equals(textOrNull(db, "SELECT message FROM p12_mentor_binding WHERE id=?", applyId1))
+            && longOrZero(db, "SELECT time_type FROM p12_mentor_binding WHERE id=?", applyId1) == 3L,
         "ApplyMentor persisted custom title, message, timeType");
 
     // 3. ReplyMentorApply (0xBF03): short 8-byte body rejected, explicit reject -> BROKEN, explicit accept -> ACTIVE
     callFriendSystem(
         dao, master, P12FriendMentorService.OP_REPLY_MENTOR, new PacketWriter().u64(applyId1).toByteArray(), false);
     check(
-        "PENDING".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", applyId1)),
+        "PENDING".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", applyId1)),
         "8-byte short ReplyMentorApply rejected and binding stays PENDING");
     callFriendSystem(
         dao,
@@ -2207,7 +2184,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
         new PacketWriter().u64(applyId1).u8(0).toByteArray(),
         true);
     check(
-        "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", applyId1)),
+        "BROKEN".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", applyId1)),
         "explicit reject ReplyMentorApply transitions binding to BROKEN");
 
     List<String> pushEvents = new java.util.ArrayList<>();
@@ -2223,7 +2200,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           new PacketWriter().u64(activeBindingId).u8(1).toByteArray(),
           true);
       check(
-          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "ACTIVE".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
           "explicit accept ReplyMentorApply transitions binding to ACTIVE");
       check(
           pushEvents.contains("201:" + P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE)
@@ -2239,10 +2216,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       Map<String, Object> postDecoded =
           decodeFriendReply(dao, master, P12FriendMentorService.OP_MENTOR_BOARD_POST, boardPost, true);
       check(((Number) postDecoded.get("Result")).intValue() == 0, "MentorBoardPosting accepted");
-      long postId = scalar(db, "SELECT id FROM p12_mentor_board WHERE author_id=201 AND parent_id=0 ORDER BY id DESC LIMIT 1");
+      long postId = longOrZero(db, "SELECT id FROM p12_mentor_board WHERE author_id=201 AND parent_id=0 ORDER BY id DESC LIMIT 1");
       check(
-          "LF Apprentice".equals(scalarText(db, "SELECT title FROM p12_mentor_board WHERE id=?", postId))
-              && "Need active mage for dungeons".equals(scalarText(db, "SELECT content FROM p12_mentor_board WHERE id=?", postId)),
+          "LF Apprentice".equals(textOrNull(db, "SELECT title FROM p12_mentor_board WHERE id=?", postId))
+              && "Need active mage for dungeons".equals(textOrNull(db, "SELECT content FROM p12_mentor_board WHERE id=?", postId)),
           "MentorBoardPosting persisted real title and content");
 
       byte[] badReply =
@@ -2253,7 +2230,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       callFriendSystem(dao, pupil2, P12FriendMentorService.OP_MENTOR_BOARD_REPLY, goodReply, true);
       check(
           "I am interested!".equals(
-              scalarText(db, "SELECT content FROM p12_mentor_board WHERE parent_id=? AND author_id=203", postId)),
+              textOrNull(db, "SELECT content FROM p12_mentor_board WHERE parent_id=? AND author_id=203", postId)),
           "MentorBoardPostingReply persisted real content");
 
       // 5. DeleteMentorInfo (0x1190): only cancels regist or PENDING apply, never breaks ACTIVE binding
@@ -2265,7 +2242,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       callFriendSystem(
           dao, pupil1, P12FriendMentorService.OP_DELETE_MENTOR, new PacketWriter().u64(0L).u64(activeBindingId).toByteArray(), false);
       check(
-          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "ACTIVE".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
           "DeleteMentorInfo cannot break ACTIVE binding");
       // Master deletes own registration -> ACTIVE binding remains ACTIVE, OidRegist == regId, OidApply == 0
       Map<String, Object> delReg =
@@ -2275,9 +2252,9 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
           ((Number) delReg.get("OidRegist")).longValue() == regId
               && ((Number) delReg.get("OidApply")).longValue() == 0L,
           "DeleteMentorInfo returns real OidRegist and OidApply=0");
-      check(scalar(db, "SELECT active FROM p12_mentor_registration WHERE id=?", regId) == 0L, "registration deactivated");
+      check(longOrZero(db, "SELECT active FROM p12_mentor_registration WHERE id=?", regId) == 0L, "registration deactivated");
       check(
-          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "ACTIVE".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
           "DeleteMentorInfo leaves ACTIVE binding untouched");
       // Pupil2 cancels own PENDING apply -> OidApply == pendingApply2, OidRegist == 0
       Map<String, Object> delApply =
@@ -2288,7 +2265,7 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
               && ((Number) delApply.get("OidApply")).longValue() == pendingApply2,
           "DeleteMentorInfo returns real OidApply and OidRegist=0");
       check(
-          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", pendingApply2)),
+          "BROKEN".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", pendingApply2)),
           "DeleteMentorInfo canceled PENDING application");
 
       // 6. BreakMentor (0x1A76) + BreakMentorAgreeRequest (0xA7D6): negotiate -> deny -> re-negotiate -> agree -> force break
@@ -2301,8 +2278,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
               && ((Number) negResp.get("PenaltyExpireTime")).longValue() == 0L,
           "negotiate BreakMentor returns RequestType=1 and PenaltyExpireTime=0");
       check(
-          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId))
-              && scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeBindingId) == 202L,
+          "ACTIVE".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId))
+              && longOrZero(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeBindingId) == 202L,
           "negotiate BreakMentor keeps ACTIVE and records break_requester_id");
       // Requester cannot self-agree
       callFriendSystem(
@@ -2312,8 +2289,8 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       callFriendSystem(
           dao, master, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(0).toByteArray(), true);
       check(
-          "ACTIVE".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId))
-              && scalar(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeBindingId) == 0L,
+          "ACTIVE".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId))
+              && longOrZero(db, "SELECT break_requester_id FROM p12_mentor_binding WHERE id=?", activeBindingId) == 0L,
           "BreakMentorAgreeRequest deny clears request and keeps ACTIVE");
       check(
           pushEvents.contains("202:" + P12FriendMentorService.S2C_OPPONENT_MENTORING_BREAK_DENIED),
@@ -2323,10 +2300,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       callFriendSystem(
           dao, master, P12FriendMentorService.OP_BREAK_MENTOR_AGREE, new PacketWriter().u64(activeBindingId).u8(1).toByteArray(), true);
       check(
-          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
+          "BROKEN".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", activeBindingId)),
           "BreakMentorAgreeRequest agree transitions binding to BROKEN");
       check(
-          scalar(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (201,202)") == 0L,
+          longOrZero(db, "SELECT COUNT(*) FROM p12_mentor_penalty WHERE character_id IN (201,202)") == 0L,
           "negotiated break incurs no penalty");
 
       // Re-register & re-bind, then force break -> writes p12_mentor_penalty and blocks during cooldown
@@ -2347,10 +2324,10 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
               && ((Number) forceResp.get("PenaltyExpireTime")).longValue() > 0L,
           "force BreakMentor returns RequestType=2 and non-zero PenaltyExpireTime");
       check(
-          "BROKEN".equals(scalarText(db, "SELECT status FROM p12_mentor_binding WHERE id=?", binding2)),
+          "BROKEN".equals(textOrNull(db, "SELECT status FROM p12_mentor_binding WHERE id=?", binding2)),
           "force BreakMentor sets binding to BROKEN");
       check(
-          scalar(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=202") > Instant.now().getEpochSecond(),
+          longOrZero(db, "SELECT penalty_expire_at FROM p12_mentor_penalty WHERE character_id=202") > Instant.now().getEpochSecond(),
           "force BreakMentor persisted active penalty cooldown");
       // During penalty cooldown, pupil1 cannot register or apply
       callFriendSystem(dao, pupil1, P12FriendMentorService.OP_REGIST_MENTOR, validRegist, false);
@@ -2374,11 +2351,11 @@ public final class LoopG15MentorRaidOfflinePhase9Regression {
       P12FriendMentorService.ensureMentorSchema(conn);
       P12FriendMentorService.ensureMentorSchema(conn);
       check(
-          scalar(legacyDb, "SELECT COUNT(*) FROM pragma_table_info('p12_mentor_binding') "
+          longOrZero(legacyDb, "SELECT COUNT(*) FROM pragma_table_info('p12_mentor_binding') "
               + "WHERE name IN ('break_requester_id','break_requested_at','break_expires_at','title','message','time_type')") == 6L,
           "legacy p12_mentor_binding migrated idempotently with all 6 columns");
       check(
-          scalar(legacyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_mentor_penalty'") == 1L,
+          longOrZero(legacyDb, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p12_mentor_penalty'") == 1L,
           "legacy migration created p12_mentor_penalty table");
     }
     }

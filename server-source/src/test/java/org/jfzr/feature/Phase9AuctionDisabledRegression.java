@@ -5,11 +5,11 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.longOrMinusOne;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -37,18 +37,6 @@ public final class Phase9AuctionDisabledRegression {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static long scalar(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : -1L;
-      }
-    }
   }
 
   private static void exec(Database db, String sql) throws Exception {
@@ -255,7 +243,7 @@ public final class Phase9AuctionDisabledRegression {
     check(r3894 != null && r3894.opcode() == 0x930F && statusAt(r3894, 0) == 1L,
         "0x3894 returns 0x930F status=1 when auction disabled");
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0x3894) == 1L,
+        longOrMinusOne(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0x3894) == 1L,
         "0x3894 denied stat incremented");
 
     Packet p4498 =
@@ -279,7 +267,7 @@ public final class Phase9AuctionDisabledRegression {
     check(rB1CA != null && rB1CA.opcode() == 0x2FAA && statusAt(rB1CA, 8) == 1L,
         "0xB1CA returns 0x2FAA status=1 when auction disabled");
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xB1CA) == 1L,
+        longOrMinusOne(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0xB1CA) == 1L,
         "0xB1CA denied stat incremented");
     Packet rB1caBot =
         Phase9GameplayRouter.dispatch(sellerGame, wirePacket(0xB1CA, 101L), null, 1, 13L);
@@ -299,26 +287,26 @@ public final class Phase9AuctionDisabledRegression {
     check(r7373 != null && r7373.opcode() == 0x2887 && statusAt(r7373, 0) == 1L,
         "0x7373 returns 0x2887 status=1 when auction disabled");
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0x7373) == 1L,
+        longOrMinusOne(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0x7373) == 1L,
         "0x7373 denied stat incremented");
 
-    long buyerGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=2");
-    long sellerGoldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long buyerGoldBefore = longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2");
+    long sellerGoldBefore = longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1");
     Packet r3356Neg =
         Phase9GameplayRouter.dispatch(buyerGame, wirePacket(0x3356, -1L, 2), null, 2, 15L);
     check(r3356Neg != null && r3356Neg.opcode() == 0x5380 && statusAt(r3356Neg, 0) == 1L,
         "legacy 0x3356 negative OID returns 0x5380 status=1 when auction disabled");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore,
+        longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore,
         "buyer gold unchanged on disabled legacy buy");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=1") == sellerGoldBefore,
+        longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1") == sellerGoldBefore,
         "seller gold unchanged on disabled legacy buy");
     check(
-        scalar(db, "SELECT qty FROM p9_trades WHERE oid=1") == 5L,
+        longOrMinusOne(db, "SELECT qty FROM p9_trades WHERE oid=1") == 5L,
         "legacy p9_trades qty unchanged");
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=2 AND op=?", 0x3356) == 1L,
+        longOrMinusOne(db, "SELECT denied FROM p9_wire_statistics WHERE owner=2 AND op=?", 0x3356) == 1L,
         "legacy 0x3356 denied stat incremented");
 
     Packet r9E6C =
@@ -326,10 +314,10 @@ public final class Phase9AuctionDisabledRegression {
     check(r9E6C != null && r9E6C.opcode() == 0xE8AD && statusAt(r9E6C, 0) == 1L,
         "legacy 0x9E6C negative OID returns 0xE8AD status=1 when auction disabled");
     check(
-        scalar(db, "SELECT count(*) FROM p9_trades WHERE oid=2") == 1L,
+        longOrMinusOne(db, "SELECT count(*) FROM p9_trades WHERE oid=2") == 1L,
         "legacy p9_trades row still exists after disabled cancel");
     check(
-        scalar(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0x9E6C) == 1L,
+        longOrMinusOne(db, "SELECT denied FROM p9_wire_statistics WHERE owner=1 AND op=?", 0x9E6C) == 1L,
         "legacy 0x9E6C denied stat incremented");
 
     boolean directThrew = false;
@@ -352,13 +340,13 @@ public final class Phase9AuctionDisabledRegression {
     check(r3356Pos != null && r3356Pos.opcode() == 0x5380 && statusAt(r3356Pos, 0) == 0L,
         "positive OID 0x3356 bot market buy still succeeds when auction disabled");
     check(
-        scalar(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore - 50L,
+        longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2") == buyerGoldBefore - 50L,
         "buyer gold deducted for bot market buy");
     check(
-        scalar(db, "SELECT stock FROM p9_market WHERE oid=101") == 4L,
+        longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=101") == 4L,
         "bot market stock decremented");
     check(
-        scalar(
+        longOrMinusOne(
                 db,
                 "SELECT coalesce(sum(stack_count),0) FROM character_inventory WHERE character_id=2 AND item_id='bot_herb'")
             == 1L,

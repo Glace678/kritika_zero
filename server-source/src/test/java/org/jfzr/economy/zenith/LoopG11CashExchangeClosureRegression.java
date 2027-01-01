@@ -5,6 +5,9 @@
 
 package org.jfzr.economy.zenith;
 
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+import static org.jfzr.testing.SqliteFixture.textOrEmpty;
+
 import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
@@ -54,28 +57,6 @@ public final class LoopG11CashExchangeClosureRegression {
   private static void exec(Database db, String sql) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
       st.execute(sql);
-    }
-  }
-
-  private static long queryLong(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static String queryString(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : "";
-      }
     }
   }
 
@@ -195,13 +176,13 @@ public final class LoopG11CashExchangeClosureRegression {
   }
 
   private static long totalGold(Database db) throws Exception {
-    long players = queryLong(db, "SELECT COALESCE(SUM(gold), 0) FROM game_character");
-    long escrow = queryLong(db, "SELECT COALESCE(SUM(gold), 0) FROM economy_cash_escrow");
+    long players = longOrZero(db, "SELECT COALESCE(SUM(gold), 0) FROM game_character");
+    long escrow = longOrZero(db, "SELECT COALESCE(SUM(gold), 0) FROM economy_cash_escrow");
     return players + escrow;
   }
 
   private static long totalDia(Database db) throws Exception {
-    return queryLong(db, "SELECT COALESCE(SUM(dia), 0) FROM game_character");
+    return longOrZero(db, "SELECT COALESCE(SUM(dia), 0) FROM game_character");
   }
 
   private static void verifyMultiPartialFillsToCompletion(Database db, P12WaveStateDao dao) throws Exception {
@@ -217,7 +198,7 @@ public final class LoopG11CashExchangeClosureRegression {
     long orderId = ((Number) reg.get("CashExchangeSerial")).longValue();
     check(orderId > 0L, "register 1000 gold / 100 dia creates order");
     check(wallet(db, 201)[0] == 9000L, "seller escrowed 1000 gold");
-    check("LISTED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
+    check("LISTED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
         "meta recorded LISTED atomically on register");
 
     // 1st partial buy: Buyer A buys 300 gold / 30 dia
@@ -226,7 +207,7 @@ public final class LoopG11CashExchangeClosureRegression {
     check(((Number) buy1.get("Result")).intValue() == 0, "1st partial buy (300/30) succeeds");
     check(wallet(db, 202)[0] == 10300L && wallet(db, 202)[1] == 470L, "Buyer A wallet updated after 1st partial");
     check(wallet(db, 201)[1] == 530L, "Seller received 30 dia after 1st partial");
-    check(queryLong(db, "SELECT remaining_gold FROM p12_cash_exchange_meta WHERE order_id=?", orderId) == 700L,
+    check(longOrZero(db, "SELECT remaining_gold FROM p12_cash_exchange_meta WHERE order_id=?", orderId) == 700L,
         "meta remaining_gold=700 after 1st partial");
     check(totalGold(db) == goldStart && totalDia(db) == diaStart, "conservation holds after 1st partial");
 
@@ -236,9 +217,9 @@ public final class LoopG11CashExchangeClosureRegression {
     check(((Number) buy2.get("Result")).intValue() == 0, "2nd partial buy (300/30) succeeds with unique ledger key");
     check(wallet(db, 203)[0] == 10300L && wallet(db, 203)[1] == 470L, "Buyer B wallet updated after 2nd partial");
     check(wallet(db, 201)[1] == 560L, "Seller received 60 dia cumulative after 2nd partial");
-    check(queryLong(db, "SELECT remaining_gold FROM p12_cash_exchange_meta WHERE order_id=?", orderId) == 400L,
+    check(longOrZero(db, "SELECT remaining_gold FROM p12_cash_exchange_meta WHERE order_id=?", orderId) == 400L,
         "meta remaining_gold=400 after 2nd partial");
-    check(queryLong(db, "SELECT gold FROM economy_cash_escrow WHERE order_id=?", orderId) == 400L,
+    check(longOrZero(db, "SELECT gold FROM economy_cash_escrow WHERE order_id=?", orderId) == 400L,
         "escrow gold=400 after 2nd partial");
     check(totalGold(db) == goldStart && totalDia(db) == diaStart, "conservation holds after 2nd partial");
 
@@ -248,25 +229,25 @@ public final class LoopG11CashExchangeClosureRegression {
     check(((Number) buy3.get("Result")).intValue() == 0, "final buy (400/40) clears remaining order");
     check(wallet(db, 204)[0] == 10400L && wallet(db, 204)[1] == 460L, "Buyer C wallet updated after final buy");
     check(wallet(db, 201)[0] == 9000L && wallet(db, 201)[1] == 600L, "Seller final wallet exact (9000 gold, 600 dia)");
-    check("MATCHED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", orderId)),
+    check("MATCHED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", orderId)),
         "order status is MATCHED after final buy");
-    check("MATCHED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
+    check("MATCHED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
         "meta status is MATCHED after final buy");
-    check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
+    check(longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
         "escrow cleared after final buy");
     check(totalGold(db) == goldStart && totalDia(db) == diaStart, "strict total gold & dia conservation after full fill");
 
     // Expired sweep must not overwrite MATCHED terminal meta
     long futureMs = System.currentTimeMillis() + 100_000_000L;
     check(P12EconomyService.expireCashExchangeOrders(dao, futureMs) == 0, "expire sweep skips MATCHED order");
-    check("MATCHED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
+    check("MATCHED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
         "MATCHED meta preserved after expire sweep");
 
     // Even if meta were stale LISTED/PARTIAL while order is already MATCHED, expire sweep must NOT overwrite it
     exec(db, "UPDATE p12_cash_exchange_meta SET status='PARTIAL', expires_at=1 WHERE order_id=" + orderId);
     check(P12EconomyService.expireCashExchangeOrders(dao, futureMs) == 0,
         "expire sweep returns 0 when order row already MATCHED");
-    check("PARTIAL".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
+    check("PARTIAL".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
         "expire sweep does NOT overwrite meta to EXPIRED when order update affects 0 rows");
     exec(db, "UPDATE p12_cash_exchange_meta SET status='MATCHED' WHERE order_id=" + orderId);
   }
@@ -289,15 +270,15 @@ public final class LoopG11CashExchangeClosureRegression {
         new PacketWriter().u64(order2).toByteArray());
     check(((Number) cancel.get("Result")).intValue() == 0, "cancel after partial succeeds");
     check(wallet(db, 201)[0] == sellerGoldBeforeCancel + 700L, "cancel refunds exact remaining 700 gold");
-    check("CANCELLED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", order2)),
+    check("CANCELLED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", order2)),
         "order2 status is CANCELLED");
-    check("CANCELLED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", order2)),
+    check("CANCELLED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", order2)),
         "order2 meta status is CANCELLED");
 
     // Expire sweep must not overwrite CANCELLED order
     long futureMs = System.currentTimeMillis() + 100_000_000L;
     check(P12EconomyService.expireCashExchangeOrders(dao, futureMs) == 0, "expire sweep skips CANCELLED order");
-    check("CANCELLED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", order2)),
+    check("CANCELLED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", order2)),
         "CANCELLED meta preserved after expire sweep");
 
     // Register 1000/100 -> partial buy 400/40 -> expire sweeps exact remaining 600 (not 1000)
@@ -314,14 +295,14 @@ public final class LoopG11CashExchangeClosureRegression {
     check(swept == 1, "expired 1 partial stale order");
     check(wallet(db, 201)[0] == sellerGoldBeforeExpire + 600L,
         "expiry refunds authoritative 600 escrowed gold, ignoring stale meta remaining_gold");
-    check("EXPIRED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", order3)),
+    check("EXPIRED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", order3)),
         "order3 status is EXPIRED");
-    check("EXPIRED".equals(queryString(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", order3)),
+    check("EXPIRED".equals(textOrEmpty(db, "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", order3)),
         "order3 meta status is EXPIRED");
     check(totalGold(db) == goldTotalBefore && totalDia(db) == diaTotalBefore,
         "strict total gold & dia conservation after cancel + partial expiry");
-    check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L, "all escrow rows settled");
-    check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+    check(longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow") == 0L, "all escrow rows settled");
+    check(longOrZero(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
         + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
         "double-entry journal strictly balanced");
   }
@@ -354,7 +335,7 @@ public final class LoopG11CashExchangeClosureRegression {
   }
 
   private static void assertLedgerBalanced(Database db, String label) throws Exception {
-    check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+    check(longOrZero(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
         + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L, label);
   }
 
@@ -378,13 +359,13 @@ public final class LoopG11CashExchangeClosureRegression {
       check(((Number) cancel.get("Result")).intValue() == 0,
           "0x057A full-wallet unregister returns Result=0 via mail fallback");
       check(wallet(db, 201)[0] == nearCapGold, "seller wallet unchanged on full-wallet unregister");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
           "escrow cleared after full-wallet unregister");
-      long mailId = queryLong(db,
+      long mailId = longOrZero(db,
           "SELECT id FROM track2_mail WHERE owner=201 AND gold=1000 ORDER BY id DESC LIMIT 1");
       check(mailId > 0L, "track2_mail created 1000-gold refund mail on unregister overflow");
       String mailAcct = "escrow:mail:201:" + mailId;
-      check(queryLong(db,
+      check(longOrZero(db,
           "SELECT COUNT(*) FROM economy_double_entry_journal"
               + " WHERE source_account=? AND sink_account=? AND asset_type='GOLD' AND delta_amount=1000",
           "exchange:" + orderId, mailAcct) == 1L,
@@ -435,35 +416,35 @@ public final class LoopG11CashExchangeClosureRegression {
           "buyer wallet unchanged after soft-deleted seller buy rejection");
 
       // (a) Expiry sweep delivers CASH_EXCHANGE refund mail for soft-deleted grace-period seller
-      long orphanBefore = queryLong(db,
+      long orphanBefore = longOrZero(db,
           "SELECT COALESCE(balance, 0) FROM economy_system_account"
               + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
       long futureMs = System.currentTimeMillis() + 100_000_000L;
       int swept = P12EconomyService.expireCashExchangeOrders(dao, futureMs);
       check(swept == 1, "expired soft-deleted seller order swept");
-      check("EXPIRED".equals(queryString(db,
+      check("EXPIRED".equals(textOrEmpty(db,
           "SELECT status FROM p12_cash_exchange_order WHERE order_id=?", orderId)),
           "soft-deleted seller order marked EXPIRED");
-      check("EXPIRED".equals(queryString(db,
+      check("EXPIRED".equals(textOrEmpty(db,
           "SELECT status FROM p12_cash_exchange_meta WHERE order_id=?", orderId)),
           "soft-deleted seller meta marked EXPIRED");
       check(wallet(db, 201)[0] == sellerGoldBefore, "soft-deleted seller gold frozen until mail claim");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 0L,
           "escrow cleared after soft-deleted seller expiry mail refund");
-      long orphanAfterSoftDel = queryLong(db,
+      long orphanAfterSoftDel = longOrZero(db,
           "SELECT COALESCE(balance, 0) FROM economy_system_account"
               + " WHERE account='system:orphan_escrow' AND asset='GOLD'");
       check(orphanAfterSoftDel == orphanBefore,
           "system:orphan_escrow unchanged for soft-deleted seller expiry");
-      check(queryLong(db,
+      check(longOrZero(db,
           "SELECT COUNT(*) FROM track2_mail WHERE owner=201 AND gold=1000 AND claimed=0 AND deleted=0") == 1L,
           "track2_mail created 1 unclaimed 1000-gold refund mail for soft-deleted seller");
-      long mailId = queryLong(db,
+      long mailId = longOrZero(db,
           "SELECT mail_id FROM p4_mail_delivery WHERE owner=201 AND source_key=?",
           "cash_exchange:expire:" + orderId);
       check(mailId > 0L, "p4_mail_delivery recorded idempotent cash_exchange:expire source_key");
       String mailAcct = "escrow:mail:201:" + mailId;
-      check(queryLong(db,
+      check(longOrZero(db,
           "SELECT COUNT(*) FROM economy_double_entry_journal"
               + " WHERE source_account=? AND sink_account=? AND asset_type='GOLD' AND delta_amount=1000",
           "exchange:" + orderId, mailAcct) == 1L,
@@ -488,11 +469,11 @@ public final class LoopG11CashExchangeClosureRegression {
       exec(db, "DELETE FROM game_character WHERE id=203");
       int sweptHard = P12EconomyService.expireCashExchangeOrders(dao, futureMs);
       check(sweptHard == 1, "expired hard-deleted seller order swept");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", hardOrderId) == 0L,
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", hardOrderId) == 0L,
           "escrow cleared after hard-deleted seller orphan forfeiture");
-      check(queryLong(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=203") == 0L,
+      check(longOrZero(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=203") == 0L,
           "no refund mail delivered for hard-deleted seller");
-      check(queryLong(db,
+      check(longOrZero(db,
           "SELECT balance FROM economy_system_account WHERE account='system:orphan_escrow' AND asset='GOLD'")
           == orphanBefore + 1000L, "system:orphan_escrow credited 1000 GOLD for hard-deleted seller");
       assertLedgerBalanced(db, "double-entry journal balanced after hard-deleted seller orphan forfeiture");
@@ -534,7 +515,7 @@ public final class LoopG11CashExchangeClosureRegression {
           null, dao, 202, orderId, "buy_gold:" + orderId, 1000L, 100L, System.currentTimeMillis());
       check(outcome == P12StockSaveBridge.Outcome.REJECTED,
           "direct buyFullOrderAtomic rejects expired order in-tx");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 1L,
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_cash_escrow WHERE order_id=?", orderId) == 1L,
           "escrow preserved after expired full-buy tx rollback");
 
       // Dispatching 0xCB21 on expired order also returns Result=1
@@ -581,12 +562,12 @@ public final class LoopG11CashExchangeClosureRegression {
       check(buyerAAfter[0] == buyerABefore[0] + 1000L && buyerAAfter[1] == buyerABefore[1] - 100L,
           "buyerA received 1000 gold and paid 100 dia");
       check(wallet(db, 201)[1] == nearCapDia, "seller dia wallet unchanged when overflowed to mail");
-      long fullMailId = queryLong(db,
+      long fullMailId = longOrZero(db,
           "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
               + " WHERE m.owner=201 AND m.gold=0 AND c.dia=100 AND c.mail_kind='CASH_EXCHANGE'"
               + " ORDER BY m.id DESC LIMIT 1");
       check(fullMailId > 0L, "mail_currency_meta recorded dia=100 CASH_EXCHANGE mail on full buy");
-      check(queryLong(db,
+      check(longOrZero(db,
           "SELECT COUNT(*) FROM economy_double_entry_journal"
               + " WHERE source_account='character:202' AND sink_account=? AND asset_type='DIA' AND delta_amount=100",
           "escrow:mail:201:" + fullMailId) == 1L,
@@ -604,12 +585,12 @@ public final class LoopG11CashExchangeClosureRegression {
       long[] buyerBAfter = wallet(db, 203);
       check(buyerBAfter[0] == buyerBBefore[0] + 400L && buyerBAfter[1] == buyerBBefore[1] - 40L,
           "buyerB received 400 gold and paid 40 dia");
-      long partialMailId = queryLong(db,
+      long partialMailId = longOrZero(db,
           "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
               + " WHERE m.owner=201 AND m.gold=0 AND c.dia=40 AND c.mail_kind='CASH_EXCHANGE'"
               + " ORDER BY m.id DESC LIMIT 1");
       check(partialMailId > 0L, "mail_currency_meta recorded dia=40 CASH_EXCHANGE mail on partial buy");
-      check(queryLong(db,
+      check(longOrZero(db,
           "SELECT COUNT(*) FROM economy_double_entry_journal"
               + " WHERE source_account='character:203' AND sink_account=? AND asset_type='DIA' AND delta_amount=40",
           "escrow:mail:201:" + partialMailId) == 1L,
@@ -759,7 +740,7 @@ public final class LoopG11CashExchangeClosureRegression {
   }
 
   private static long accountGoldNet(Database db, String account) throws Exception {
-    return queryLong(db,
+    return longOrZero(db,
         "SELECT COALESCE(SUM(CASE WHEN sink_account=? AND side=1 THEN delta_amount"
             + " WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END), 0)"
             + " FROM economy_double_entry_journal WHERE asset_type='GOLD' AND item_uid=0",
@@ -767,7 +748,7 @@ public final class LoopG11CashExchangeClosureRegression {
   }
 
   private static long accountDiaNet(Database db, String account) throws Exception {
-    return queryLong(db,
+    return longOrZero(db,
         "SELECT COALESCE(SUM(CASE WHEN sink_account=? AND side=1 THEN delta_amount"
             + " WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END), 0)"
             + " FROM economy_double_entry_journal WHERE asset_type='DIA' AND item_uid=0",
@@ -803,7 +784,7 @@ public final class LoopG11CashExchangeClosureRegression {
       exec(db, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 1000) + " WHERE id=201");
       check(P12EconomyService.expireCashExchangeOrders(dao, futureMs) == 1,
           "case A: expired order routed to mail on wallet overflow");
-      long mailA = queryLong(db,
+      long mailA = longOrZero(db,
           "SELECT mail_id FROM p4_mail_delivery WHERE owner=201 AND source_key=?",
           "cash_exchange:expire:" + orderA);
       check(mailA > 0L, "case A: expiry mail delivered");
@@ -817,7 +798,7 @@ public final class LoopG11CashExchangeClosureRegression {
           "case A: seller wallet net change equals character:201 ledger net change (0)");
       check(accountGoldNet(db, "escrow:mail:201:" + mailA) == 0L,
           "case A: escrow:mail:<seller>:<mailId> net zeroed after claim");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?",
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?",
           "ordinary-mail:claim:201:" + mailA) == 1L,
           "case A: ordinary-mail:claim ledger tx recorded");
 
@@ -829,7 +810,7 @@ public final class LoopG11CashExchangeClosureRegression {
       exec(db, "UPDATE game_character SET gold=" + (Integer.MAX_VALUE - 1000) + " WHERE id=201");
       check(P12EconomyService.expireCashExchangeOrders(dao, futureMs) == 1,
           "case B: expired order routed to mail on wallet overflow");
-      long mailB = queryLong(db,
+      long mailB = longOrZero(db,
           "SELECT mail_id FROM p4_mail_delivery WHERE owner=201 AND source_key=?",
           "cash_exchange:expire:" + orderB);
       check(mailB > 0L && accountGoldNet(db, "escrow:mail:201:" + mailB) == 5000L,
@@ -842,18 +823,18 @@ public final class LoopG11CashExchangeClosureRegression {
           "case B: escrow:mail:<seller>:<mailId> net zeroed after liquidation");
       check(accountGoldNet(db, "system:orphan_escrow") - orphanBefore == 5000L,
           "case B: system:orphan_escrow increased by +5000");
-      check(queryLong(db,
+      check(longOrZero(db,
           "SELECT COUNT(*) FROM economy_double_entry_journal WHERE source_account=?",
           "escrow:mail:orphan:201:" + mailB) == 0L,
           "case B: did not use mismatched escrow:mail:orphan account");
 
       // Case C: unbooked normal system gold mail claims without error and without escrow journal
       exec(db, "UPDATE game_character SET gold=10000 WHERE id=201");
-      long journalBeforeC = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+      long journalBeforeC = longOrZero(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
       long sysMailId = mail.deliver(201L, "sys:reward:plain-1", "SystemReward", "Plain gold", 777, "", 0);
       mail.claimDetailed(201L, sysMailId);
       check(wallet(db, 201)[0] == 10777L, "case C: unbooked system mail credited wallet");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBeforeC,
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBeforeC,
           "case C: unbooked system mail wrote no spurious escrow settlement");
 
       // Case D: already-settled or untrusted-opcode escrow proof is rejected
@@ -883,7 +864,7 @@ public final class LoopG11CashExchangeClosureRegression {
       }
       check(rejectedBad, "case D: untrusted-opcode escrow proof blocks claim");
       check(wallet(db, 201)[0] == walletBeforeBad, "case D: blocked claim rolled back wallet");
-      check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+      check(longOrZero(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
           + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
           "all mail-escrow journal pairs strictly balanced");
     } finally {
@@ -917,7 +898,7 @@ public final class LoopG11CashExchangeClosureRegression {
       Map<String, Object> buyClaim = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
           new PacketWriter().u64(orderClaim).u32(1000).u32(500).toByteArray());
       check(((Number) buyClaim.get("Result")).intValue() == 0, "0xCB21 满钱包钻石转信成交成功");
-      long diaMailId = queryLong(db,
+      long diaMailId = longOrZero(db,
           "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
               + " WHERE m.owner=201 AND m.gold=0 AND c.dia=500 AND c.mail_kind='CASH_EXCHANGE'"
               + " ORDER BY m.id DESC LIMIT 1");
@@ -931,7 +912,7 @@ public final class LoopG11CashExchangeClosureRegression {
           "领取 0xCB21 钻石邮件后 escrow:mail DIA 净额归零");
       check(accountDiaNet(db, "character:201") - sellerDiaNetBefore == 500L,
           "领取 0xCB21 钻石邮件后 character:201 DIA 账本增量等于 +500");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?",
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?",
           "ordinary-mail:claim:201:" + diaMailId) == 1L,
           "领取 0xCB21 钻石邮件写入 ordinary-mail:claim 分录");
 
@@ -956,7 +937,7 @@ public final class LoopG11CashExchangeClosureRegression {
       Map<String, Object> buyLiq = dispatch(db, buyer, P12EconomyService.OP_CASH_EXCHANGE_BUY_GOLD,
           new PacketWriter().u64(orderLiq).u32(1000).u32(300).toByteArray());
       check(((Number) buyLiq.get("Result")).intValue() == 0, "0xCB21 清算用例钻石转信成交成功");
-      long liqMailId = queryLong(db,
+      long liqMailId = longOrZero(db,
           "SELECT m.id FROM track2_mail m JOIN mail_currency_meta c ON c.mail_id=m.id"
               + " WHERE m.owner=201 AND m.gold=0 AND c.dia=300 AND c.mail_kind='CASH_EXCHANGE'"
               + " ORDER BY m.id DESC LIMIT 1");
@@ -970,19 +951,19 @@ public final class LoopG11CashExchangeClosureRegression {
           "清算后 escrow:mail DIA 净额归零");
       check(accountDiaNet(db, "system:orphan_escrow") - orphanDiaBefore == 300L,
           "清算后 system:orphan_escrow DIA 增加 +300");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal WHERE source_account=?",
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_double_entry_journal WHERE source_account=?",
           "escrow:mail:orphan:201:" + liqMailId) == 0L,
           "清算未写入错配的 escrow:mail:orphan 借方分录");
 
       // 3) 普通无托管系统 DIA 邮件仍可正常领取且不写多余分录
       exec(db, "UPDATE game_character SET dia=200 WHERE id=201");
-      long journalBeforePlainDia = queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
+      long journalBeforePlainDia = longOrZero(db, "SELECT COUNT(*) FROM economy_double_entry_journal");
       long plainDiaMailId = TradeModels.runImmediate(db, conn -> MailService.deliverCurrencyMail(
           conn, 201L, "sys:reward:plain-dia-1", "系统点券奖励", "无托管点券奖励",
           0, 123L, 0L, "系统", "SYSTEM"));
       mail.claimDetailed(201L, plainDiaMailId);
       check(wallet(db, 201)[1] == 323L, "普通无托管系统 DIA 邮件正常入账 +123");
-      check(queryLong(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBeforePlainDia,
+      check(longOrZero(db, "SELECT COUNT(*) FROM economy_double_entry_journal") == journalBeforePlainDia,
           "普通无托管系统 DIA 邮件不新增复式分录");
 
       // 4) 三元组防伪拦截：跨资产错配与自买自卖均拒绝并回滚实表与 claimed 状态
@@ -993,7 +974,7 @@ public final class LoopG11CashExchangeClosureRegression {
       assertForgedProofRejected(db, mail, 201L, "sys:forged:cb21-self", 0, 250L,
           0xCB21, "character:201", "DIA", 250, "0xCB21 自买自卖伪造被拦截");
 
-      check(queryLong(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
+      check(longOrZero(db, "SELECT COUNT(*) FROM (SELECT tx_id,pair_no FROM economy_double_entry_journal"
           + " GROUP BY tx_id,pair_no HAVING count(*)<>2 OR sum(delta_amount)<>0)") == 0L,
           "DIA 托管与防伪用例结束后全库双录严格借贷配平");
     } finally {
@@ -1038,7 +1019,7 @@ public final class LoopG11CashExchangeClosureRegression {
     long[] walletAfter = wallet(db, (int) recipient);
     check(walletAfter[0] == walletBefore[0] && walletAfter[1] == walletBefore[1],
         label + "：实表钱包已回滚");
-    check(queryLong(db, "SELECT claimed FROM track2_mail WHERE id=?", mailId) == 0L,
+    check(longOrZero(db, "SELECT claimed FROM track2_mail WHERE id=?", mailId) == 0L,
         label + "：track2_mail.claimed 已回滚为 0");
   }
 

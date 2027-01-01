@@ -5,11 +5,12 @@
  */
 package org.jfzr.pvp.arena;
 
+import static org.jfzr.testing.SqliteFixture.intOrMinusOne;
+import static org.jfzr.testing.SqliteFixture.textOrNull;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
@@ -74,17 +75,6 @@ public final class PvpScoringLedgerRegression {
     return PvpWirePayloads.decodeScoreBoardReply(reply.body());
   }
 
-  private static int queryInt(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : -1;
-      }
-    }
-  }
-
   @SuppressWarnings("unchecked")
   private static void verifyEmptyBoardAndRankList(Database db) throws Exception {
     Session ghost = makeSession(5999, "GhostUnranked");
@@ -125,7 +115,7 @@ public final class PvpScoringLedgerRegression {
     Map<String, Object> forgeWin = new java.util.LinkedHashMap<>();
     PvpMatchService.handlePacket(dao, 5101, alpha, new Packet(PvpMatchService.OP_WIN_SUBSTAGE, EMPTY), forgeWin);
     check(Integer.valueOf(1).equals(forgeWin.get("Result")), "forged OP_WIN_SUBSTAGE returns Result=1");
-    check(queryInt(db, "SELECT score FROM pvp_room_member WHERE room_serial=? AND character_id=?", room, 5101) == 0,
+    check(intOrMinusOne(db, "SELECT score FROM pvp_room_member WHERE room_serial=? AND character_id=?", room, 5101) == 0,
         "forged score packets did not mutate score");
 
     // Alive player cannot revive
@@ -184,11 +174,11 @@ public final class PvpScoringLedgerRegression {
     check(kill3.accepted() && kill3.settled() && kill3.settlement() != null, "kill 3 auto-settled match");
     check(kill3.redScore() == 3 && kill3.mvpCharacterId() == 5101, "final score 3-0 and MVP=5101");
     check(kill3.settlement().winnerAfter() > kill3.settlement().winnerBefore(), "ranked winner gained points");
-    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+    check("SETTLED".equals(textOrNull(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
         "room state is SETTLED");
-    check(queryInt(db, "SELECT winner_score FROM pvp_match_history WHERE room_serial=?", room) == 3,
+    check(intOrMinusOne(db, "SELECT winner_score FROM pvp_match_history WHERE room_serial=?", room) == 3,
         "history recorded winner_score=3");
-    check(queryInt(db, "SELECT mvp_id FROM pvp_match_history WHERE room_serial=?", room) == 5101,
+    check(intOrMinusOne(db, "SELECT mvp_id FROM pvp_match_history WHERE room_serial=?", room) == 5101,
         "history recorded mvp_id=5101");
 
     // Post-settlement combat events rejected
@@ -229,7 +219,7 @@ public final class PvpScoringLedgerRegression {
     check(((List<PvpRankRow>) bystanderRank.get("MyRankList")).isEmpty(), "bystander MyRankList empty");
     check(((Map<String, PvpModeRecord>) bystanderRank.get("PvpRecordInfos")).isEmpty(),
         "bystander PvpRecordInfos empty");
-    check(queryInt(db, "SELECT COUNT(*) FROM pvp_player_rating WHERE character_id=?", 5103) == 0,
+    check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_player_rating WHERE character_id=?", 5103) == 0,
         "read-only OP_RANK_LIST did not create row for bystander");
   }
 
@@ -283,27 +273,16 @@ public final class PvpScoringLedgerRegression {
     byte[] watchBody = new PacketWriter().u32(room).u16(0).u8(1).toByteArray();
     Packet watchReply = dispatchRaw(db, makeSession(100, "LowIdWatcher"), PvpMatchService.OP_JOIN_ROOM, watchBody);
     check(watchReply != null, "low-id spectator join reply received");
-    check(queryInt(db, "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?",
+    check(intOrMinusOne(db, "SELECT list_type FROM pvp_room_member WHERE room_serial=? AND character_id=?",
         room, 100) == 1, "low-id spectator joined with list_type=1");
 
     long now = System.currentTimeMillis();
     var subWin = PvpMatchService.recordAuthoritativeSubstageWin(dao, room, 5301, now);
     check(subWin.accepted() && subWin.settled(), "substage win settled room with spectator");
-    check(queryInt(db, "SELECT winner_id FROM pvp_match_history WHERE room_serial=?", room) == 5301,
+    check(intOrMinusOne(db, "SELECT winner_id FROM pvp_match_history WHERE room_serial=?", room) == 5301,
         "history winner_id is 5301");
-    check(queryInt(db, "SELECT loser_id FROM pvp_match_history WHERE room_serial=?", room) == 5302,
+    check(intOrMinusOne(db, "SELECT loser_id FROM pvp_match_history WHERE room_serial=?", room) == 5302,
         "history loser_id must be real opponent 5302, not low-id spectator 100");
-  }
-
-  private static String queryStr(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : null;
-      }
-    }
   }
 
   public static void main(String[] args) throws Exception {

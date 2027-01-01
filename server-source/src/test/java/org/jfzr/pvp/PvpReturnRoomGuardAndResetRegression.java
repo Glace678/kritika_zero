@@ -4,11 +4,12 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更回房逻辑、积分板或 MVP 查询后运行本回归与全量 PVP 回归。
 package org.jfzr.pvp;
 
+import static org.jfzr.testing.SqliteFixture.intOrMinusOne;
+import static org.jfzr.testing.SqliteFixture.textOrNull;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -73,9 +74,9 @@ public final class PvpReturnRoomGuardAndResetRegression {
       var res = PvpMatchService.recordCombatKill(dao, room, 7101, 7102, List.of(), now + i * 10L);
       check(res.accepted(), "排位击杀应被接受: " + i);
     }
-    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+    check("SETTLED".equals(textOrNull(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
         "排位房结算后应为 SETTLED");
-    int ratingAfter1 = queryInt(db,
+    int ratingAfter1 = intOrMinusOne(db,
         "SELECT rating FROM pvp_player_rating WHERE character_id=? ORDER BY season_id DESC LIMIT 1",
         7101);
     check(ratingAfter1 > 1500, "排位胜者积分应增长: " + ratingAfter1);
@@ -85,12 +86,12 @@ public final class PvpReturnRoomGuardAndResetRegression {
     check(((Number) retAlpha.get("Result")).intValue() != 0, "排位房主回房应返回非零错误码: " + retAlpha);
     check(((Number) retBeta.get("Result")).intValue() != 0, "排位房客回房应返回非零错误码: " + retBeta);
     dispatchRaw(db, alpha, PvpMatchService.OP_RETURN_ROOM, EMPTY);
-    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+    check("SETTLED".equals(textOrNull(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
         "排位房被拒回房后状态应保持 SETTLED");
     check(!PvpMatchService.startRoom(dao, 7101).started(), "排位房结算后禁止再次 startRoom");
-    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 1,
+    check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 1,
         "排位房历史战绩应保持 1 条");
-    int ratingAfterReject = queryInt(db,
+    int ratingAfterReject = intOrMinusOne(db,
         "SELECT rating FROM pvp_player_rating WHERE character_id=? ORDER BY season_id DESC LIMIT 1",
         7101);
     check(ratingAfterReject == ratingAfter1, "排位房被拒后积分不得二次刷分");
@@ -131,11 +132,11 @@ public final class PvpReturnRoomGuardAndResetRegression {
   private static void assertRoomReturnBlocked(
       Database db, P12WaveStateDao dao, int roomSerial, int actorId, String actorName, String label)
       throws Exception {
-    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+    check("SETTLED".equals(textOrNull(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
         label + "结算后应为 SETTLED");
     Map<String, Object> reply = invokeReturnRoom(dao, makeSession(actorId, actorName));
     check(((Number) reply.get("Result")).intValue() != 0, label + "调用 OP_RETURN_ROOM 必须返回错误码: " + reply);
-    check("SETTLED".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
+    check("SETTLED".equals(textOrNull(db, "SELECT state FROM pvp_room WHERE room_serial=?", roomSerial)),
         label + "回房被拒后必须保持 SETTLED");
     check(!PvpMatchService.startRoom(dao, actorId).started(), label + "结算后禁止再次 startRoom");
   }
@@ -197,17 +198,17 @@ public final class PvpReturnRoomGuardAndResetRegression {
 
   private static void assertRoomTransientTablesCleared(Database db, int room, int expectedHistory)
       throws Exception {
-    check("WAITING".equals(queryStr(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
+    check("WAITING".equals(textOrNull(db, "SELECT state FROM pvp_room WHERE room_serial=?", room)),
         "回房后状态应为 WAITING");
-    check(queryInt(db, "SELECT red_score + blue_score FROM pvp_room WHERE room_serial=?", room) == 0,
+    check(intOrMinusOne(db, "SELECT red_score + blue_score FROM pvp_room WHERE room_serial=?", room) == 0,
         "回房后红蓝比分应归零");
-    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_member_stats WHERE room_serial=?", room) == 0,
+    check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_match_member_stats WHERE room_serial=?", room) == 0,
         "回房后 pvp_match_member_stats 必须清空");
-    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_round_state WHERE room_serial=?", room) == 0,
+    check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_room_round_state WHERE room_serial=?", room) == 0,
         "回房后 pvp_room_round_state 必须清空");
-    check(queryInt(db, "SELECT COUNT(*) FROM pvp_room_countdown WHERE room_serial=?", room) == 0,
+    check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_room_countdown WHERE room_serial=?", room) == 0,
         "回房后 pvp_room_countdown 必须清空");
-    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == expectedHistory,
+    check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == expectedHistory,
         "pvp_match_history 永久历史战绩不得被删除");
   }
 
@@ -237,7 +238,7 @@ public final class PvpReturnRoomGuardAndResetRegression {
     Map<String, Object> settledMvp2 = dispatchDecoded(db, red, PvpMatchService.OP_MVP);
     check("CustomBlue".equals(settledMvp2.get("MvpId")),
         "第二局结算后 OP_MVP 必须为 CustomBlue: " + settledMvp2);
-    check(queryInt(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 2,
+    check(intOrMinusOne(db, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=?", room) == 2,
         "两局结算后 pvp_match_history 应保留 2 条历史记录");
   }
 
@@ -283,31 +284,9 @@ public final class PvpReturnRoomGuardAndResetRegression {
     return PvpWirePayloads.decodeScoreBoardReply(reply.body());
   }
 
-  private static int queryInt(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : -1;
-      }
-    }
-  }
-
-  private static String queryStr(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : null;
-      }
-    }
-  }
-
   private static String queryStrUnchecked(Database db, String sql, Object... args) {
     try {
-      return queryStr(db, sql, args);
+      return textOrNull(db, sql, args);
     } catch (Exception ex) {
       throw new IllegalStateException(ex);
     }

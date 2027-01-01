@@ -134,19 +134,19 @@ final class PvpPacketHandler {
 
     PvpMatchViews.RoomSnapshot created = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      if (PvpMatchStore.hasActiveRoomOtherThan(conn, characterId, 0)
-          || PvpMatchStore.isQueued(conn, characterId)) {
+      if (PvpRoomJoinStore.hasActiveRoomOtherThan(conn, characterId, 0)
+          || PvpRoomJoinStore.isQueued(conn, characterId)) {
         return null;
       }
       long now = System.currentTimeMillis();
-      PvpMatchStore.ensurePlayerRating(conn, characterId, name, now);
-      String channelId = PvpMatchStore.readPlayerChannelId(conn, characterId);
-      int roomSerial = PvpMatchStore.insertRoom(conn, finalName, characterId, finalType, finalType,
+      PvpSeasonStore.ensurePlayerRating(conn, characterId, name, now);
+      String channelId = PvpMatchmakingStore.readPlayerChannelId(conn, characterId);
+      int roomSerial = PvpRoomJoinStore.insertRoom(conn, finalName, characterId, finalType, finalType,
           finalMap, cap, targetScore, false, false, password, secret, isTrial, channelId, now);
       if (roomSerial <= 0) {
         return null;
       }
-      PvpMatchStore.upsertRoomMember(conn, roomSerial, characterId, name, 1, 0, false, 0, now);
+      PvpRoomJoinStore.upsertRoomMember(conn, roomSerial, characterId, name, 1, 0, false, 0, now);
       return PvpMatchViews.loadRoomSnapshot(conn, roomSerial);
     });
 
@@ -179,7 +179,7 @@ final class PvpPacketHandler {
     record JoinView(PvpMatchStore.JoinOutcome outcome, PvpMatchViews.RoomSnapshot snapshot) {}
     JoinView view = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      PvpMatchStore.JoinOutcome outcome = PvpMatchStore.joinRoomDetailed(
+      PvpMatchStore.JoinOutcome outcome = PvpRoomJoinStore.joinRoomDetailed(
           conn, (int) roomNo, characterId, name, password, watch, preferredTeam);
       PvpMatchViews.RoomSnapshot snap = outcome.joined()
           ? PvpMatchViews.loadRoomSnapshot(conn, (int) roomNo) : null;
@@ -215,11 +215,11 @@ final class PvpPacketHandler {
 
     PvpMatchViews.RoomSnapshot updated = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
+      int room = PvpRoomJoinStore.findActiveRoom(conn, characterId);
       if (room <= 0) {
         return null;
       }
-      boolean ok = PvpMatchStore.updateRoomInfo(conn, room, characterId, battleType, mapId,
+      boolean ok = PvpRoomControlStore.updateRoomInfo(conn, room, characterId, battleType, mapId,
           fightEndScore, roomName, password, secretOpt, System.currentTimeMillis());
       return ok ? PvpMatchViews.loadRoomSnapshot(conn, room) : null;
     });
@@ -242,8 +242,8 @@ final class PvpPacketHandler {
         ? (int) new PacketReader(body).u32() : 0;
     boolean ok = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
-      return room > 0 && PvpMatchStore.changeLeader(
+      int room = PvpRoomJoinStore.findActiveRoom(conn, characterId);
+      return room > 0 && PvpRoomControlStore.changeLeader(
           conn, room, characterId, targetName, targetId, System.currentTimeMillis());
     });
     overrides.put("Result", ok ? 0 : 1);
@@ -258,11 +258,11 @@ final class PvpPacketHandler {
     int reqSlot = c.remaining() >= 4 ? (int) c.nextU32(-1L) : -1;
     PvpMatchStore.ListTypeOutcome outcome = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
+      int room = PvpRoomJoinStore.findActiveRoom(conn, characterId);
       if (room <= 0) {
         return new PvpMatchStore.ListTypeOutcome(false, 0, 0, 0);
       }
-      return PvpMatchStore.changeListType(conn, room, characterId, listType, reqTeam, reqSlot);
+      return PvpRoomControlStore.changeListType(conn, room, characterId, listType, reqTeam, reqSlot);
     });
     overrides.put("PlayerId", name);
     overrides.put("Type", outcome.listType());
@@ -278,8 +278,8 @@ final class PvpPacketHandler {
     Boolean closeFlag = c.remaining() >= 1 ? c.nextBool(true) : null;
     boolean ok = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
-      return room > 0 && PvpMatchStore.setSlotClosed(
+      int room = PvpRoomJoinStore.findActiveRoom(conn, characterId);
+      return room > 0 && PvpRoomControlStore.setSlotClosed(
           conn, room, characterId, slotIndex, closeFlag, System.currentTimeMillis());
     });
     overrides.put("Result", ok ? 0 : 1);
@@ -291,8 +291,8 @@ final class PvpPacketHandler {
     String targetName = tryReadWideString(body, 0);
     PvpMatchViews.RoomSnapshot roomSnap = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
-      if (room <= 0 || !PvpMatchStore.recordInvite(
+      int room = PvpRoomJoinStore.findActiveRoom(conn, characterId);
+      if (room <= 0 || !PvpRoomControlStore.recordInvite(
           conn, room, characterId, name, targetName, System.currentTimeMillis())) {
         return null;
       }
@@ -561,7 +561,7 @@ final class PvpPacketHandler {
     if (op == PvpMatchService.OP_ENTRY_TIMEOUT) {
       boolean ok = dao.runAtomic(true, conn -> {
         PvpMatchService.ensureSchema(conn);
-        return PvpMatchStore.fillEntryOrderTimeout(conn, characterId);
+        return PvpRoomControlStore.fillEntryOrderTimeout(conn, characterId);
       });
       overrides.put("Result", ok ? 0 : 1);
       return true;
@@ -579,7 +579,7 @@ final class PvpPacketHandler {
     if (characterId > 0) {
       switched = dao.runAtomic(true, conn -> {
         PvpMatchService.ensureSchema(conn);
-        return PvpMatchStore.switchPlayerChannel(
+        return PvpMatchmakingStore.switchPlayerChannel(
             conn, characterId, name, target.channelId(), target.channelNumber(),
             System.currentTimeMillis());
       });
@@ -692,7 +692,7 @@ final class PvpPacketHandler {
     boolean isWatch = parsed[2] != 0L;
     PvpMatchStore.SiegeJoinOutcome outcome = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      return PvpMatchStore.joinSiegeEntry(
+      return PvpSiegeStore.joinSiegeEntry(
           conn, zoneIndex, guildId, characterId, name, isWatch, System.currentTimeMillis());
     });
     overrides.put("Result", outcome.ok() ? 0 : 1);
@@ -722,7 +722,7 @@ final class PvpPacketHandler {
     String finalTarget = targetPlayerId;
     PvpMatchStore.SiegeKickOutcome outcome = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      return PvpMatchStore.kickSiegeEntry(
+      return PvpSiegeStore.kickSiegeEntry(
           conn, finalZone, finalGuild, characterId, finalTarget, System.currentTimeMillis());
     });
     overrides.put("Result", outcome.ok() ? 0 : 1);
@@ -735,7 +735,7 @@ final class PvpPacketHandler {
     int zoneIndex = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : -1;
     boolean ok = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      return PvpMatchStore.leaveSiegeEntry(conn, zoneIndex, characterId, System.currentTimeMillis());
+      return PvpSiegeStore.leaveSiegeEntry(conn, zoneIndex, characterId, System.currentTimeMillis());
     });
     overrides.put("Result", ok ? 0 : 1);
   }
@@ -763,7 +763,7 @@ final class PvpPacketHandler {
     boolean ok = false;
     if (characterId > 0) {
       try (Connection conn = dao.database().open()) {
-        ok = PvpMatchStore.refreshSiegeState(conn, zoneIndex, characterId);
+        ok = PvpSiegeStore.refreshSiegeState(conn, zoneIndex, characterId);
       } catch (SQLException failure) {
         throw new IllegalStateException("Failed to refresh guild siege state", failure);
       }
@@ -803,7 +803,7 @@ final class PvpPacketHandler {
     int entryNumber = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
     PvpMatchStore.EntrySelectOutcome outcome = dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      return PvpMatchStore.selectEntryOrder(conn, characterId, entryNumber);
+      return PvpRoomControlStore.selectEntryOrder(conn, characterId, entryNumber);
     });
     String playerId = outcome.playerId().isEmpty() ? name : outcome.playerId();
     overrides.put("PlayerId", playerId);
@@ -881,7 +881,7 @@ final class PvpPacketHandler {
     }
     return dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, actorId);
+      int room = PvpRoomJoinStore.findActiveRoom(conn, actorId);
       if (room <= 0) {
         return false;
       }
@@ -901,7 +901,7 @@ final class PvpPacketHandler {
   private static void updateMemberReady(P12WaveStateDao dao, int characterId, boolean ready) {
     dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, characterId);
+      int room = PvpRoomJoinStore.findActiveRoom(conn, characterId);
       if (room <= 0) {
         return null;
       }
@@ -964,15 +964,15 @@ final class PvpPacketHandler {
   private static boolean settleForfeit(P12WaveStateDao dao, int loserId) {
     return dao.runAtomic(true, conn -> {
       PvpMatchService.ensureSchema(conn);
-      int room = PvpMatchStore.findActiveRoom(conn, loserId);
+      int room = PvpRoomJoinStore.findActiveRoom(conn, loserId);
       if (room <= 0) {
         return false;
       }
-      PvpMatchStore.RoomMeta meta = PvpMatchStore.loadRoomMeta(conn, room);
+      PvpMatchStore.RoomMeta meta = PvpRoundStore.loadRoomMeta(conn, room);
       if (meta == null || !"PLAYING".equals(meta.state())) {
         return false;
       }
-      int winner = PvpMatchStore.findOpponentInRoom(conn, room, loserId);
+      int winner = PvpRoomJoinStore.findOpponentInRoom(conn, room, loserId);
       if (winner <= 0) {
         return false;
       }

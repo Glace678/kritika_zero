@@ -5,11 +5,12 @@
  */
 package org.jfzr.pvp;
 
+import static org.jfzr.testing.SqliteFixture.longOrMinusOne;
+import static org.jfzr.testing.SqliteFixture.textOrNull;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -64,20 +65,20 @@ public final class PvpRewardChannelTrialTeamRegression {
           && !before.participationClaimed() && !before.firstWinClaimed()
           && before.totalRewardGold() == 0L,
           "结算后未领奖前标志必须为 0: " + before);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=9101") == 100L,
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=9101") == 100L,
           "未领奖前钱包余额不应变化");
 
       var first = PvpMatchService.claimDailyPvpReward(dao, 9101, now);
       check(first.claimed() && first.participationClaimed() && first.firstWinClaimed()
           && first.grantedGold() == expectedWinTotal,
           "首次领奖应返回 claimed=true 且金额完整: " + first);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=9101") == 100L + expectedWinTotal,
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=9101") == 100L + expectedWinTotal,
           "game_character.gold 必须真实增加与返回金额一致");
 
       var second = PvpMatchService.claimDailyPvpReward(dao, 9101, now);
       check(!second.claimed() && second.grantedGold() == 0L,
           "重复领奖必须幂等返回 claimed=false 且金币为 0: " + second);
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=9101") == 100L + expectedWinTotal,
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=9101") == 100L + expectedWinTotal,
           "重复领奖不得改变钱包余额");
     } finally {
       Files.deleteIfExists(dbFile);
@@ -154,7 +155,7 @@ public final class PvpRewardChannelTrialTeamRegression {
           .u32(3).u32(2).toByteArray();
       Map<String, Object> created = sendRouted(db, s, PvpMatchService.OP_CREATE_ROOM, createBody);
       int roomSerial = ((Number) created.get("RoomSerial")).intValue();
-      check("PVP_CH_4".equals(queryStr(db, "SELECT channel_id FROM pvp_room WHERE room_serial=?", roomSerial)),
+      check("PVP_CH_4".equals(textOrNull(db, "SELECT channel_id FROM pvp_room WHERE room_serial=?", roomSerial)),
           "创建房间继承房主当前频道 PVP_CH_4");
 
       // 0xB539 RequestReturnChannel -> 返回默认大厅频道 PVP_CH_1，校验全部 p12_wire_schemas.tsv 字段
@@ -259,7 +260,7 @@ public final class PvpRewardChannelTrialTeamRegression {
       // 加入 1 名观战者（list_type=1），结算时必须被排除
       check(PvpMatchService.joinWatchRoom(dao, room, 9405, "Spec"), "观战者加入");
       try (Connection conn = db.open()) {
-        PvpMatchStore.upsertRoomMember(conn, room, 9405, "Spec", 0, -1, false, 1, System.currentTimeMillis());
+        PvpRoomJoinStore.upsertRoomMember(conn, room, 9405, "Spec", 0, -1, false, 1, System.currentTimeMillis());
       }
       sendDirect(dao, r2, PvpMatchService.OP_READY);
       sendDirect(dao, b1, PvpMatchService.OP_READY);
@@ -340,28 +341,6 @@ public final class PvpRewardChannelTrialTeamRegression {
       return PvpMatchService.decodeRoomReply(route, replies.getFirst().body());
     }
     return P12BinaryWireCodec.decodeReply(route, replies.getFirst().body());
-  }
-
-  private static long queryLong(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : -1L;
-      }
-    }
-  }
-
-  private static String queryStr(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getString(1) : null;
-      }
-    }
   }
 
   private static void check(boolean condition, String message) {

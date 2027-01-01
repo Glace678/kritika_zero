@@ -4,11 +4,12 @@
 // 【修改后的验证入口】执行 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py 后编译并运行 org.jfzr.feature.Phase9ExpiredTakeAndMarketBucketRegression。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.longOrMinusOne;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -60,18 +61,6 @@ public final class Phase9ExpiredTakeAndMarketBucketRegression {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static long scalar(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : -1L;
-      }
-    }
   }
 
   private static void exec(Database db, String sql, Object... args) throws Exception {
@@ -177,9 +166,9 @@ public final class Phase9ExpiredTakeAndMarketBucketRegression {
       check(
           status(Phase9GameplayRouter.dispatch(game, wirePacket(0x4496, 2, 1), null, 1, 3L)) == 1L,
           "0x4496 拒绝 expire_time==now 的魂石");
-      check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=1") == 0L, "被拒请求未生成魂魄");
+      check(longOrMinusOne(db, "SELECT count(*) FROM p9_souls WHERE owner=1") == 0L, "被拒请求未生成魂魄");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT sum(stack_count) FROM character_inventory WHERE character_id=1 AND slot_index IN (0,1,2)")
               == 6L,
@@ -191,14 +180,14 @@ public final class Phase9ExpiredTakeAndMarketBucketRegression {
             Phase9GameplayRouter.dispatch(game, wirePacket(0x4496, slot, 1), null, 1, 10L + slot);
         check(reply != null && status(reply) == 0L, "0x4496 放行合法/永久槽位 slot=" + slot);
         check(
-            scalar(
+            longOrMinusOne(
                     db,
                     "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=?",
                     slot)
                 == 1L,
             "合法槽位堆叠精确减 1 slot=" + slot);
       }
-      check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=1") == 4L, "合法消耗共生成 4 个魂魄");
+      check(longOrMinusOne(db, "SELECT count(*) FROM p9_souls WHERE owner=1") == 4L, "合法消耗共生成 4 个魂魄");
     }
   }
 
@@ -231,7 +220,7 @@ public final class Phase9ExpiredTakeAndMarketBucketRegression {
               == 1L,
           "0x2267 经 materials() 拒绝非法 expire_time 材料");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(v),0) FROM p9_traits WHERE owner=1 AND k='enhance:Crest_Test'")
               == 0L,
@@ -246,16 +235,16 @@ public final class Phase9ExpiredTakeAndMarketBucketRegression {
               == 0L,
           "0x2267 经 materials() 放行未过期与永久材料");
       check(
-          scalar(db, "SELECT v FROM p9_traits WHERE owner=1 AND k='enhance:Crest_Test'") == 3L,
+          longOrMinusOne(db, "SELECT v FROM p9_traits WHERE owner=1 AND k='enhance:Crest_Test'") == 3L,
           "合法强化累计精确为 3");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=12")
               == 2L,
           "未过期材料堆叠减 1");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=13")
               == 1L,
@@ -274,12 +263,12 @@ public final class Phase9ExpiredTakeAndMarketBucketRegression {
       Packet reply = Phase9GameplayRouter.dispatch(game, wirePacket(0x4496, 0, 1), null, 1, 30L);
       check(reply != null && status(reply) == 0L, "无 expire_time 列旧表调用 take() 正常成功");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT stack_count FROM character_inventory WHERE character_id=1 AND slot_index=0")
               == 1L,
           "旧表堆叠正常扣减");
-      check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=1") == 1L, "旧表正常生成魂魄");
+      check(longOrMinusOne(db, "SELECT count(*) FROM p9_souls WHERE owner=1") == 1L, "旧表正常生成魂魄");
     }
   }
 
@@ -351,10 +340,10 @@ public final class Phase9ExpiredTakeAndMarketBucketRegression {
       // 同秒内第 2 次重放必须被拒，金币/库存/背包仅扣发 1 次
       Packet buy2 = Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, oid, 1), null, 1, 41L);
       check(buy2 != null && buy2.opcode() == 0x5380 && status(buy2) == 1L, "同秒内第 2 次重放被拒");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 950L, "同秒重放未重复扣金币");
-      check(scalar(db, "SELECT stock FROM p9_market WHERE oid=?", oid) == 9L, "同秒重放未重复扣库存");
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1") == 950L, "同秒重放未重复扣金币");
+      check(longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", oid) == 9L, "同秒重放未重复扣库存");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=1 AND item_id='Material_Test_Ore'")
@@ -365,10 +354,10 @@ public final class Phase9ExpiredTakeAndMarketBucketRegression {
       clock.sec += 1L;
       Packet buy3 = Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, oid, 1), null, 1, 42L);
       check(buy3 != null && buy3.opcode() == 0x5380 && status(buy3) == 0L, "+1s 后连续购买成功");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 900L, "累计扣款精确为 2 次");
-      check(scalar(db, "SELECT stock FROM p9_market WHERE oid=?", oid) == 8L, "累计扣库存精确为 2 次");
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1") == 900L, "累计扣款精确为 2 次");
+      check(longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", oid) == 8L, "累计扣库存精确为 2 次");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=1 AND item_id='Material_Test_Ore'")

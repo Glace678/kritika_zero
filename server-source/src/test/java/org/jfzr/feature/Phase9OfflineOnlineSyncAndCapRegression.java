@@ -5,13 +5,13 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -67,18 +67,6 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static long scalar(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
   }
 
   private static void exec(Database db, String sql) throws Exception {
@@ -287,14 +275,14 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
       Session s = makeSession("p9-near-cap", ch, 1L, "acc1", 11);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
-          scalar(db, "SELECT gold FROM game_character WHERE id=11") == 2147483647L,
+          longOrZero(db, "SELECT gold FROM game_character WHERE id=11") == 2147483647L,
           "near-cap gold caps accurately at 2147483647");
       check(
-          scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=11")
+          longOrZero(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=11")
               == t0 + 1800L,
           "near-cap last_settle_at advances to now");
       check(
-          scalar(
+          longOrZero(
                   db,
                   "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=11 AND item_id='Material_LegacyGem'")
@@ -353,14 +341,14 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
           Phase9GameplayRouter.handle(ctx, s, wirePacket(0x402B), null, clock),
           "full-cap first handle succeeds without rollback loop");
       check(
-          scalar(db, "SELECT gold FROM game_character WHERE id=12") == 2147483647L,
+          longOrZero(db, "SELECT gold FROM game_character WHERE id=12") == 2147483647L,
           "full-cap gold remains 2147483647");
       check(
-          scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=12")
+          longOrZero(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=12")
               == t0 + 1800L,
           "full-cap watermark advances to now");
       check(
-          scalar(
+          longOrZero(
                   db,
                   "SELECT COALESCE(SUM(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=12 AND item_id='Material_LegacyGem'")
@@ -388,11 +376,11 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
           Phase9GameplayRouter.handle(ctx, s, wirePacket(0x402B), null, clock),
           "full-cap second handle accepted");
       check(
-          scalar(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=12")
+          longOrZero(db, "SELECT last_settle_at FROM p9_offline_settlement WHERE owner=12")
               == t0 + 1800L,
           "second handle hits cache without re-running settlement transaction");
       check(
-          scalar(db, "SELECT n FROM p9_goods WHERE owner=12 AND item='Material_LegacyGem'") == 1L,
+          longOrZero(db, "SELECT n FROM p9_goods WHERE owner=12 AND item='Material_LegacyGem'") == 1L,
           "second handle does not re-run legacy goods redemption in same session");
       List<Packet> secondFrames = drainPackets(ch);
       check(
@@ -420,7 +408,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
       Session s = makeSession("p9-normal-switch", ch, 3L, "acc3", 13);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
-          scalar(db, "SELECT gold FROM game_character WHERE id=13") == 5300L,
+          longOrZero(db, "SELECT gold FROM game_character WHERE id=13") == 5300L,
           "normal 30-min offline grants 300 gold");
       List<Packet> frames13 = drainPackets(ch);
       List<Packet> gold13 = frames13.stream().filter(p -> p.opcode() == OPCODE_GOLD_SYNC).toList();
@@ -436,7 +424,7 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
       s.characterId(15);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
-          scalar(db, "SELECT gold FROM game_character WHERE id=15") == 2300L,
+          longOrZero(db, "SELECT gold FROM game_character WHERE id=15") == 2300L,
           "character switch on same session settles new character independently");
       List<Packet> frames15 = drainPackets(ch);
       List<Packet> gold15 = frames15.stream().filter(p -> p.opcode() == OPCODE_GOLD_SYNC).toList();
@@ -480,10 +468,10 @@ public final class Phase9OfflineOnlineSyncAndCapRegression {
       Session s = makeSession("p9-fullbag", ch, 4L, "acc4", 14);
       Phase9GameplayRouter.onSessionActivated(ctx, s, null, clock);
       check(
-          scalar(db, "SELECT gold FROM game_character WHERE id=14") == 1100L,
+          longOrZero(db, "SELECT gold FROM game_character WHERE id=14") == 1100L,
           "full bag still grants 100 offline gold");
       check(
-          scalar(db, "SELECT n FROM p9_goods WHERE owner=14 AND item='Equip_SingleSlot'") == 2L,
+          longOrZero(db, "SELECT n FROM p9_goods WHERE owner=14 AND item='Equip_SingleSlot'") == 2L,
           "full bag preserves unredeemed p9_goods");
       List<Packet> frames = drainPackets(ch);
       check(

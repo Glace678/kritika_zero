@@ -4,11 +4,12 @@
 // 【修改后的验证入口】运行 python3 server-source/build.py 后编译并执行 org.jfzr.feature.Phase9MarketDeliveryIdempotencyRegression。
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.longOrMinusOne;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -60,18 +61,6 @@ public final class Phase9MarketDeliveryIdempotencyRegression {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static long scalar(Database db, String sql, Object... args) throws Exception {
-    try (Connection conn = db.open();
-        PreparedStatement ps = conn.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : -1L;
-      }
-    }
   }
 
   private static void exec(Database db, String sql, Object... args) throws Exception {
@@ -177,23 +166,23 @@ public final class Phase9MarketDeliveryIdempotencyRegression {
           51L,
           10);
       Phase9Endgame buyer = new Phase9Endgame(db, 1L, dir.toString(), clock);
-      long goldBefore = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+      long goldBefore = longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1");
       Packet reply = Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, oid, 1), null, 1, 1L);
       check(reply != null && reply.opcode() == 0x5380 && status(reply) == 0L, "PROBE3 buy ok");
-      long goldAfter = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+      long goldAfter = longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1");
       check(goldAfter - goldBefore == -51L, "PROBE3 goldDelta == -51");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=1 AND item_id='Material_Test_Ore'")
               == 1L,
           "PROBE3 character_inventory received Material_Test_Ore x1");
       check(
-          scalar(db, "SELECT count(*) FROM p9_goods WHERE owner=1 AND item='Material_Test_Ore'")
+          longOrMinusOne(db, "SELECT count(*) FROM p9_goods WHERE owner=1 AND item='Material_Test_Ore'")
               == 0L,
           "PROBE3 p9_goods delta == 0");
-      check(scalar(db, "SELECT stock FROM p9_market WHERE oid=?", oid) == 9L, "PROBE3 stock -1");
+      check(longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", oid) == 9L, "PROBE3 stock -1");
     }
   }
 
@@ -228,22 +217,22 @@ public final class Phase9MarketDeliveryIdempotencyRegression {
       Phase9Endgame buyer = new Phase9Endgame(db, 1L, dir.toString(), clock);
       Packet reply = Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, oid, 1), null, 1, 2L);
       check(reply != null && status(reply) == 0L, "full-bag buy succeeds via mail fallback");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 949L, "full-bag gold -51");
-      check(scalar(db, "SELECT count(*) FROM p9_goods WHERE owner=1") == 0L, "full-bag p9_goods=0");
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1") == 949L, "full-bag gold -51");
+      check(longOrMinusOne(db, "SELECT count(*) FROM p9_goods WHERE owner=1") == 0L, "full-bag p9_goods=0");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT count(*) FROM character_inventory "
                       + "WHERE character_id=1 AND item_id='Material_Test_Ore'")
               == 0L,
           "full-bag inventory unchanged before mail claim");
       long mailId =
-          scalar(
+          longOrMinusOne(
               db,
               "SELECT id FROM track2_mail WHERE owner=1 AND item='Material_Test_Ore' AND quantity=1");
       check(mailId > 0L, "full-bag created system mail");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT count(*) FROM mail_attachments "
                       + "WHERE mail_id=? AND item_id='Material_Test_Ore' AND stack_count=1 AND state='HELD'",
@@ -256,14 +245,14 @@ public final class Phase9MarketDeliveryIdempotencyRegression {
           "DELETE FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0");
       new MailService(db).claim(1L, mailId);
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=1 AND item_id='Material_Test_Ore'")
               == 1L,
           "claimed mail delivered Material_Test_Ore x1 to inventory");
       check(
-          scalar(db, "SELECT count(*) FROM mail_attachments WHERE mail_id=? AND state='CLAIMED'", mailId)
+          longOrMinusOne(db, "SELECT count(*) FROM mail_attachments WHERE mail_id=? AND state='CLAIMED'", mailId)
               == 1L,
           "mail attachment marked CLAIMED");
     }
@@ -291,10 +280,10 @@ public final class Phase9MarketDeliveryIdempotencyRegression {
       // Immediate retry in same bucket must be rejected without double debit
       Packet retry = Phase9GameplayRouter.dispatch(buyer1, wirePacket(0x3356, oid, 1), null, 1, 4L);
       check(retry != null && status(retry) == 1L, "duplicate buy in same bucket rejected");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 949L, "no double gold debit");
-      check(scalar(db, "SELECT stock FROM p9_market WHERE oid=?", oid) == 9L, "no double stock cut");
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1") == 949L, "no double gold debit");
+      check(longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", oid) == 9L, "no double stock cut");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=1 AND item_id='Material_Test_Ore'")
@@ -304,16 +293,16 @@ public final class Phase9MarketDeliveryIdempotencyRegression {
       // Different character in same bucket succeeds
       Packet other = Phase9GameplayRouter.dispatch(buyer2, wirePacket(0x3356, oid, 1), null, 2, 5L);
       check(other != null && status(other) == 0L, "other character buy succeeds in same bucket");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 949L, "buyer2 debited once");
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=2") == 949L, "buyer2 debited once");
 
       // Same character after idempotency bucket advances succeeds
       clock.sec += Phase9MarketActivities.ONLINE_IDEMPOTENCY_BUCKET_SECONDS;
       Packet nextWindow =
           Phase9GameplayRouter.dispatch(buyer1, wirePacket(0x3356, oid, 1), null, 1, 6L);
       check(nextWindow != null && status(nextWindow) == 0L, "buy succeeds after bucket advances");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 898L, "second window debit");
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1") == 898L, "second window debit");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=1 AND item_id='Material_Test_Ore'")
@@ -348,8 +337,8 @@ public final class Phase9MarketDeliveryIdempotencyRegression {
           status(Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, overflowOid, 13), null, 1, 9L))
               == 1L,
           "qty > 12 rejected");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 1000L, "gold untouched");
-      check(scalar(db, "SELECT stock FROM p9_market WHERE oid=?", overflowOid) == 10L, "stock untouched");
+      check(longOrMinusOne(db, "SELECT gold FROM game_character WHERE id=1") == 1000L, "gold untouched");
+      check(longOrMinusOne(db, "SELECT stock FROM p9_market WHERE oid=?", overflowOid) == 10L, "stock untouched");
     }
   }
 
@@ -390,33 +379,33 @@ public final class Phase9MarketDeliveryIdempotencyRegression {
           Phase9GameplayRouter.dispatch(
               seller, wirePacket(0x7373, "Ore", 3, 0, 50L, 0, 3), null, 1, 10L);
       check(reg != null && status(reg) == 0L, "legacy register ok");
-      long oid = scalar(db, "SELECT oid FROM p9_trades WHERE owner=1");
+      long oid = longOrMinusOne(db, "SELECT oid FROM p9_trades WHERE owner=1");
 
       // Buy 2 units via legacy fallback
       Packet buy =
           Phase9GameplayRouter.dispatch(buyer, wirePacket(0x3356, -oid, 2), null, 2, 11L);
       check(buy != null && status(buy) == 0L, "legacy buy ok");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=2 AND item_id='Material_Test_Ore'")
               == 2L,
           "legacy buy delivered to buyer character_inventory");
-      check(scalar(db, "SELECT count(*) FROM p9_goods") == 0L, "legacy buy p9_goods == 0");
+      check(longOrMinusOne(db, "SELECT count(*) FROM p9_goods") == 0L, "legacy buy p9_goods == 0");
 
       // Cancel remaining 1 unit via legacy fallback
       Packet cancel =
           Phase9GameplayRouter.dispatch(seller, wirePacket(0x9E6C, -oid), null, 1, 12L);
       check(cancel != null && status(cancel) == 0L, "legacy cancel ok");
       check(
-          scalar(
+          longOrMinusOne(
                   db,
                   "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
                       + "WHERE character_id=1 AND item_id='Material_Test_Ore'")
               == 3L,
           "legacy cancel returned to seller character_inventory");
-      check(scalar(db, "SELECT count(*) FROM p9_goods") == 0L, "legacy cancel p9_goods == 0");
+      check(longOrMinusOne(db, "SELECT count(*) FROM p9_goods") == 0L, "legacy cancel p9_goods == 0");
     }
   }
 
