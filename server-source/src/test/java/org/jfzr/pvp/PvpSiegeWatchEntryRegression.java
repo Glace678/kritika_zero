@@ -263,7 +263,7 @@ public final class PvpSiegeWatchEntryRegression {
   private static void verifySiegeRefreshReadOnlySecurity(
       Database db, P12WaveStateDao dao, Session left301, Session rival303, Session watcher305)
       throws Exception {
-    Session outsider = sessionFor(306, "Outsider306");
+    Session outsider = sessionFor(399, "Outsider399");
     byte[] inflatePayload = new PacketWriter().u32(2).u64(5001L).u32(1000000).u32(99).toByteArray();
     byte[] wipePayload = new PacketWriter().u32(2).u64(5001L).u32(-2000000000).u32(0).toByteArray();
     byte[] fakeRowPayload = new PacketWriter().u32(9).u64(9999L).u32(500).u32(3).toByteArray();
@@ -288,10 +288,10 @@ public final class PvpSiegeWatchEntryRegression {
         "mismatched zone refresh must return Result=1");
 
     // 3. 5001 公会活跃参战者发送 +500/step=5 仅做只读校验，不改变积分与阶段
-    Session active5001 = sessionFor(307, "GuildActive307");
+    Session active5001 = sessionFor(309, "GuildActive309");
     check(Long.valueOf(0L).equals(
         dispatchDecoded(db, active5001, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 0))
-            .get("Result")), "307 joined guild 5001 zone 2");
+            .get("Result")), "309 joined guild 5001 zone 2");
     byte[] memberTamper = new PacketWriter().u32(2).u64(5001L).u32(500).u32(5).toByteArray();
     dispatchStateful(db, active5001, PvpMatchService.OP_REFRESH_SIEGE, memberTamper);
     check(handleRefreshSiegeResult(dao, active5001, memberTamper) == 0,
@@ -446,7 +446,7 @@ public final class PvpSiegeWatchEntryRegression {
       st.execute("INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES"
           + "(301,5001,'MASTER',1),(302,5001,'NORMAL',1),(304,5001,'NORMAL',1),"
           + "(305,5001,'NORMAL',1),(306,5001,'MANAGER',1),(308,5001,'NORMAL',1),"
-          + "(303,5002,'MASTER',1)");
+          + "(309,5001,'NORMAL',1),(303,5002,'MASTER',1)");
       st.execute("INSERT INTO guild_management_authority(guild_id,authority_key,granted_mask,updated_at) "
           + "VALUES(5001,'SIEGE',0,1)");
     }

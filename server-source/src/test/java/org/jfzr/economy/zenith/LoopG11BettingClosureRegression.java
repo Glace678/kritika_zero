@@ -64,6 +64,7 @@ public final class LoopG11BettingClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -834,6 +835,7 @@ public final class LoopG11BettingClosureRegression {
       onlineAlice.accountId(1L);
       onlineAlice.playerSerial(1010);
       onlineAlice.account("Alice");
+      onlineAlice.villageEntry(true);
       byte[] p8 = new PacketWriter().u32(1).u32(100).toByteArray();
       byte[] p12 = new PacketWriter().u32(1).u32(0).u32(200).toByteArray();
       byte[] p16 = new PacketWriter().u32(1).u32(0).u64(300L).toByteArray();
