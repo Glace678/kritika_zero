@@ -38,6 +38,8 @@ public final class GuildDao {
   static final String ALIVE_CHARACTER_PREDICATE = "delete_at IS NULL";
   private static final WeakHashMap<Database, Boolean> DELETE_AT_COLUMN_CACHE =
       new WeakHashMap<>();
+  private static final WeakHashMap<Database, Boolean> PENDING_INDEX_CACHE =
+      new WeakHashMap<>();
   private static final ThreadLocal<Database> ACTIVE_DATABASE = new ThreadLocal<>();
   private static final AtomicLong DELETE_AT_PROBE_COUNT = new AtomicLong();
   private static final String DDL_SKILL_STATE =
@@ -50,6 +52,12 @@ public final class GuildDao {
       "CREATE TABLE IF NOT EXISTS guild_rename_cooldown("
           + "guild_id INTEGER PRIMARY KEY, last_renamed_at INTEGER NOT NULL, "
           + "block_expiration_ms INTEGER NOT NULL)";
+  private static final String DDL_INDEX_APPLICATION_CHARACTER =
+      "CREATE INDEX IF NOT EXISTS idx_guild_application_character"
+          + " ON guild_application(character_id)";
+  private static final String DDL_INDEX_INVITATION_CHARACTER =
+      "CREATE INDEX IF NOT EXISTS idx_guild_invitation_character"
+          + " ON guild_invitation(character_id)";
 
   final Database db;
 
@@ -169,6 +177,7 @@ public final class GuildDao {
   }
 
   <T> T transaction(GuildDao.Work<T> work) {
+    ensurePendingCharacterIndexes(db);
     Database previous = ACTIVE_DATABASE.get();
     ACTIVE_DATABASE.set(db);
     try (Connection connection = db.open(); var tx = new org.jfzr.feature.WriteTxn(connection)) {
@@ -183,6 +192,60 @@ public final class GuildDao {
       } else {
         ACTIVE_DATABASE.set(previous);
       }
+    }
+  }
+
+  static void ensurePendingCharacterIndexes(Database database) {
+    if (database == null || database.isReadOnlySnapshot() || isPendingIndexCached(database)) {
+      return;
+    }
+    try (Connection connection = database.open();
+        var tx = new org.jfzr.feature.WriteTxn(connection)) {
+      boolean ready = ensurePendingCharacterIndexes(database, connection);
+      tx.commit();
+      if (ready) {
+        markPendingIndexCached(database);
+      }
+    } catch (Exception failure) {
+      throw new IllegalStateException("Guild pending index initialization failed", failure);
+    }
+  }
+
+  static boolean ensurePendingCharacterIndexes(Database database, Connection connection)
+      throws SQLException {
+    if (connection == null || connection.isReadOnly()) {
+      return false;
+    }
+    if (database != null && database.isReadOnlySnapshot()) {
+      return false;
+    }
+    boolean hasApplication = hasTable(connection, "guild_application")
+        && hasColumn(connection, "guild_application", "character_id");
+    boolean hasInvitation = hasTable(connection, "guild_invitation")
+        && hasColumn(connection, "guild_invitation", "character_id");
+    if (!hasApplication && !hasInvitation) {
+      return false;
+    }
+    try (Statement statement = connection.createStatement()) {
+      if (hasApplication) {
+        statement.execute(DDL_INDEX_APPLICATION_CHARACTER);
+      }
+      if (hasInvitation) {
+        statement.execute(DDL_INDEX_INVITATION_CHARACTER);
+      }
+    }
+    return hasApplication && hasInvitation;
+  }
+
+  private static boolean isPendingIndexCached(Database database) {
+    synchronized (PENDING_INDEX_CACHE) {
+      return Boolean.TRUE.equals(PENDING_INDEX_CACHE.get(database));
+    }
+  }
+
+  private static void markPendingIndexCached(Database database) {
+    synchronized (PENDING_INDEX_CACHE) {
+      PENDING_INDEX_CACHE.put(database, Boolean.TRUE);
     }
   }
 
