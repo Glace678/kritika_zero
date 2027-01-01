@@ -53,6 +53,7 @@ public final class L012PendingDrawClosureTest {
         testAppleDateTimeByteParityWithLobbyAccountViews(db);
         testAntiCheatEmptyPoolForgedSeqCrossAccountAndBounds(db);
       }
+      assertions += L012PendingDrawCapAndExpiryTest.runAll();
       System.out.println("PASS L012PendingDrawClosureTest assertions=" + assertions);
     } finally {
       try (var stream = Files.walk(tmpDir)) {

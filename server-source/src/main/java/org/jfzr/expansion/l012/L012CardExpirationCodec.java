@@ -7,20 +7,30 @@ package org.jfzr.expansion.l012;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.Objects;
-import org.jfzr.feature.FeaturePackets;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.PacketWriter;
 
 public final class L012CardExpirationCodec {
   public static final Duration DEFAULT_TTL = Duration.ofHours(24);
+  private static final String SQL_TRIMMED_EXPIRATION =
+      "trim(expiration_time, ' ' || char(9, 10, 11, 12, 13))";
   public static final String SQL_ACTIVE_FILTER =
-      "(expiration_time IS NULL OR replace(expiration_time, ' ', 'T') > ?)";
+      "(expiration_time IS NULL OR "
+          + SQL_TRIMMED_EXPIRATION
+          + " = '' OR ("
+          + SQL_TRIMMED_EXPIRATION
+          + " GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' AND coalesce(datetime("
+          + SQL_TRIMMED_EXPIRATION
+          + ") > datetime(?), 0)))";
+  public static final String SQL_INACTIVE_FILTER = "NOT " + SQL_ACTIVE_FILTER;
 
   private static final DateTimeFormatter UTC_ISO_SECONDS = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
 
@@ -42,15 +52,27 @@ public final class L012CardExpirationCodec {
     return formatUtcIso(effective.instant().plus(DEFAULT_TTL));
   }
 
-  public static LocalDateTime parse(String rawExpiration) {
+  public static Instant parseUtcInstant(String rawExpiration) {
     if (rawExpiration == null || rawExpiration.isBlank()) {
       return null;
     }
+    String normalized = rawExpiration.trim().replace(' ', 'T');
     try {
-      return FeaturePackets.parseExpire(rawExpiration);
+      if (normalized.length() == 10) {
+        return LocalDate.parse(normalized).atStartOfDay().toInstant(ZoneOffset.UTC);
+      }
+      if (hasZoneOrOffset(normalized)) {
+        return OffsetDateTime.parse(normalized).toInstant();
+      }
+      return LocalDateTime.parse(normalized).toInstant(ZoneOffset.UTC);
     } catch (DateTimeParseException invalid) {
       return null;
     }
+  }
+
+  public static LocalDateTime parse(String rawExpiration) {
+    Instant instant = parseUtcInstant(rawExpiration);
+    return instant == null ? null : LocalDateTime.ofInstant(instant, ZoneOffset.UTC);
   }
 
   public static boolean isActive(String rawExpiration, Instant now) {
@@ -58,12 +80,11 @@ public final class L012CardExpirationCodec {
     if (rawExpiration == null || rawExpiration.isBlank()) {
       return true;
     }
-    LocalDateTime expiry = parse(rawExpiration);
+    Instant expiry = parseUtcInstant(rawExpiration);
     if (expiry == null) {
       return false;
     }
-    LocalDateTime utcNow = LocalDateTime.ofInstant(now, ZoneOffset.UTC).truncatedTo(ChronoUnit.SECONDS);
-    return expiry.isAfter(utcNow);
+    return expiry.truncatedTo(ChronoUnit.SECONDS).isAfter(now.truncatedTo(ChronoUnit.SECONDS));
   }
 
   public static boolean isExpired(String rawExpiration, Clock clock) {
@@ -76,7 +97,7 @@ public final class L012CardExpirationCodec {
     if (expiry == null) {
       return 0L;
     }
-    return LoginProtocolCodec.appleMicroseconds(expiry);
+    return Math.max(0L, LoginProtocolCodec.appleMicroseconds(expiry));
   }
 
   public static PacketWriter writeAppleDateTime(
@@ -87,5 +108,16 @@ public final class L012CardExpirationCodec {
         .fieldTag(fieldTag)
         .fieldTag("Apple::DateTime")
         .u64(toAppleMicroseconds(rawExpiration));
+  }
+
+  private static boolean hasZoneOrOffset(String normalized) {
+    if (normalized.endsWith("Z")) {
+      return true;
+    }
+    int tIndex = normalized.indexOf('T');
+    if (tIndex < 0) {
+      return false;
+    }
+    return normalized.indexOf('+', tIndex) >= 0 || normalized.indexOf('-', tIndex) >= 0;
   }
 }
