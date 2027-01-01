@@ -155,7 +155,7 @@ public final class EnhanceService {
       throws SQLException {
     int bonus = Math.max(0, runeBonusBps);
     if (!soloEnabled) {
-      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 1L, 10000L);
+      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 0L, 10000L);
       return new RollResult(rng.nextInt(10000) < chanceBps, chanceBps);
     }
     int chanceBps = resolveSoloEnhanceChanceBps(curEnh, misses, bonus, usePrd);
@@ -297,8 +297,8 @@ public final class EnhanceService {
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
             double raw = rs.getDouble(1);
-            if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
-              return Math.max(1, EnhanceItemCatalog.rateToBps(col, raw));
+            if (!rs.wasNull()) {
+              return parseSdbEnhanceChanceBps(raw, level);
             }
           }
         }
@@ -803,42 +803,7 @@ public final class EnhanceService {
   }
 
   static boolean matchesStrictRange(String rawRange, int value) {
-    if (rawRange == null || rawRange.isBlank()) {
-      return true;
-    }
-    String cleaned = rawRange.trim().replace("(", "").replace(")", "").replace(" ", "");
-    if (cleaned.isEmpty()) {
-      return false;
-    }
-    String[] parts = cleaned.split("[,~\\-]", -1);
-    if (parts.length == 1) {
-      return parseSingleRangeValue(parts[0], value);
-    }
-    if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
-      return false;
-    }
-    try {
-      int min = Integer.parseInt(parts[0]);
-      int max = Integer.parseInt(parts[1]);
-      if (min < 0 || max < 0 || (max > 0 && min > max)) {
-        return false;
-      }
-      if (min == 0 && max == 0) {
-        return true;
-      }
-      return value >= min && (max <= 0 || value <= max);
-    } catch (NumberFormatException ex) {
-      return false;
-    }
-  }
-
-  private static boolean parseSingleRangeValue(String token, int value) {
-    try {
-      int exact = Integer.parseInt(token);
-      return exact >= 0 && value == exact;
-    } catch (NumberFormatException ex) {
-      return false;
-    }
+    return EnhanceItemCatalog.matchesRange(rawRange, value);
   }
 
   private static boolean matchesStrictEnhanceRange(Map<String, String> params, int curEnh) {
@@ -971,15 +936,7 @@ public final class EnhanceService {
         continue;
       }
       try {
-        double val = Double.parseDouble(raw);
-        if (val <= 0.0) {
-          return 0;
-        }
-        if (key.endsWith("bps") || val > 100.0) {
-          return (int) Math.min(10000L, Math.round(val));
-        }
-        double scaled = val <= 1.0 ? val * 10000.0 : val * 100.0;
-        return (int) Math.min(10000L, Math.round(scaled));
+        return EnhanceItemCatalog.rateToBps(key, Double.parseDouble(raw));
       } catch (NumberFormatException ex) {
         return 0;
       }
