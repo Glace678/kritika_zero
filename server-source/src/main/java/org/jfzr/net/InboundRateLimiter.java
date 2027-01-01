@@ -41,11 +41,22 @@ public final class InboundRateLimiter {
   private static final int WINDOW_BUCKETS = 10;
   private static final long BUCKET_NANOS = TimeUnit.SECONDS.toNanos(1) / WINDOW_BUCKETS;
 
-  private final int maxFramesPerSec;
-  private final int maxBurstFramesPer100Ms;
-  private final int maxBytesPerSec;
-  private final int maxFramesPerRead;
+  private final Stage stage;
+  private final int preAuthMaxFramesPerSec;
+  private final int preAuthMaxBurstFramesPer100Ms;
+  private final int preAuthMaxBytesPerSec;
+  private final int preAuthMaxFramesPerRead;
+  private final int authMaxFramesPerSec;
+  private final int authMaxBurstFramesPer100Ms;
+  private final int authMaxBytesPerSec;
+  private final int authMaxFramesPerRead;
   private final int maxAccBytes;
+
+  private int maxFramesPerSec;
+  private int maxBurstFramesPer100Ms;
+  private int maxBytesPerSec;
+  private int maxFramesPerRead;
+  private boolean authenticated;
 
   private final int[] frameBuckets = new int[WINDOW_BUCKETS];
   private final int[] byteBuckets = new int[WINDOW_BUCKETS];
@@ -56,12 +67,50 @@ public final class InboundRateLimiter {
   private int windowBytes;
 
   public InboundRateLimiter(Stage stage) {
-    Stage effectiveStage = stage == null ? Stage.WORLD_STATUS : stage;
-    this.maxFramesPerSec = resolveMaxPps(effectiveStage);
-    this.maxBurstFramesPer100Ms = Math.min(resolveMaxBurst(effectiveStage), this.maxFramesPerSec);
-    this.maxBytesPerSec = resolveMaxBps(effectiveStage);
-    this.maxFramesPerRead = resolveMaxFramesPerRead(effectiveStage);
+    this.stage = stage == null ? Stage.WORLD_STATUS : stage;
+    this.authMaxFramesPerSec = resolveMaxPps(this.stage);
+    this.authMaxBurstFramesPer100Ms =
+        Math.min(resolveMaxBurst(this.stage), this.authMaxFramesPerSec);
+    this.authMaxBytesPerSec = resolveMaxBps(this.stage);
+    this.authMaxFramesPerRead = resolveMaxFramesPerRead(this.stage);
+    if (this.stage == Stage.GAME) {
+      this.preAuthMaxFramesPerSec =
+          Math.min(resolveMaxPps(Stage.GATEWAY), this.authMaxFramesPerSec);
+      this.preAuthMaxBurstFramesPer100Ms =
+          Math.min(
+              Math.min(resolveMaxBurst(Stage.GATEWAY), this.authMaxBurstFramesPer100Ms),
+              this.preAuthMaxFramesPerSec);
+      this.preAuthMaxBytesPerSec =
+          Math.min(resolveMaxBps(Stage.GATEWAY), this.authMaxBytesPerSec);
+      this.preAuthMaxFramesPerRead =
+          Math.min(resolveMaxFramesPerRead(Stage.GATEWAY), this.authMaxFramesPerRead);
+    } else {
+      this.preAuthMaxFramesPerSec = this.authMaxFramesPerSec;
+      this.preAuthMaxBurstFramesPer100Ms = this.authMaxBurstFramesPer100Ms;
+      this.preAuthMaxBytesPerSec = this.authMaxBytesPerSec;
+      this.preAuthMaxFramesPerRead = this.authMaxFramesPerRead;
+    }
     this.maxAccBytes = readPositiveInt(PROP_MAX_ACC_BYTES, DEFAULT_MAX_ACC_BYTES);
+    this.applyPreAuthTier();
+  }
+
+  public void promoteAuthenticated() {
+    if (this.authenticated || this.stage != Stage.GAME) {
+      return;
+    }
+    this.authenticated = true;
+    this.maxFramesPerSec = this.authMaxFramesPerSec;
+    this.maxBurstFramesPer100Ms = this.authMaxBurstFramesPer100Ms;
+    this.maxBytesPerSec = this.authMaxBytesPerSec;
+    this.maxFramesPerRead = this.authMaxFramesPerRead;
+  }
+
+  private void applyPreAuthTier() {
+    this.authenticated = false;
+    this.maxFramesPerSec = this.preAuthMaxFramesPerSec;
+    this.maxBurstFramesPer100Ms = this.preAuthMaxBurstFramesPer100Ms;
+    this.maxBytesPerSec = this.preAuthMaxBytesPerSec;
+    this.maxFramesPerRead = this.preAuthMaxFramesPerRead;
   }
 
   public void reset() {
@@ -72,6 +121,7 @@ public final class InboundRateLimiter {
     this.windowInitialized = false;
     this.windowFrames = 0;
     this.windowBytes = 0;
+    this.applyPreAuthTier();
   }
 
   public boolean tryConsumeBytes(int bytes) {
@@ -100,10 +150,10 @@ public final class InboundRateLimiter {
 
   public boolean tryConsumeFrame(long nowNanos) {
     this.advanceWindow(nowNanos);
-    if (this.windowFrames + 1 > this.maxFramesPerSec) {
+    if (this.windowFrames >= this.maxFramesPerSec) {
       return false;
     }
-    if (this.frameBuckets[this.currentBucketSlot] + 1 > this.maxBurstFramesPer100Ms) {
+    if (this.frameBuckets[this.currentBucketSlot] >= this.maxBurstFramesPer100Ms) {
       return false;
     }
     this.frameBuckets[this.currentBucketSlot]++;

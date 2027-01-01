@@ -459,6 +459,7 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
     if (!this.authenticated && !this.isPreAuthStage()) {
       this.authenticated = true;
       ReadIdleHandler.markAuthenticated(this.session.channel());
+      this.rateLimiter.promoteAuthenticated();
     }
   }
 
@@ -469,6 +470,13 @@ public final class ConnectionHandler extends ChannelInboundHandlerAdapter {
 
   private boolean handleHeartbeat(int frameLength) {
     if (this.isPreAuthStage()) {
+      if (this.stage == Stage.GAME) {
+        log.warn(
+            "[{}] 未认证 GAME 会话收到心跳帧（len={}）—— 断开连接",
+            this.session,
+            frameLength);
+        this.c_close("未认证游戏服心跳");
+      }
       return false;
     }
     if (WireDiagnostics.frames()) {

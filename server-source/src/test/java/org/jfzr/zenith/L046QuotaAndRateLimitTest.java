@@ -23,6 +23,7 @@ import org.jfzr.handler.StageHandler;
 import org.jfzr.net.ConnectionHandler;
 import org.jfzr.net.ConnectionQuota;
 import org.jfzr.net.InboundRateLimiter;
+import org.jfzr.net.ReadIdleHandler;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.OpcodeRegistry;
 import org.jfzr.protocol.Packet;
@@ -40,6 +41,7 @@ public final class L046QuotaAndRateLimitTest {
     verifyStageIsolationProtectsGame();
     verifyRateLimiterNegativeBytesAndSubWindowAndRollback();
     verifyConnectionHandlerStickyPacketAndUnauthBytes();
+    verifyGamePreAuthRateTierHeartbeatCloseAndPromotion();
     System.out.println("L046_QUOTA_AND_RATE_LIMIT_TEST=PASS");
   }
 
@@ -222,6 +224,12 @@ public final class L046QuotaAndRateLimitTest {
 
   private static void verifyRateLimiterNegativeBytesAndSubWindowAndRollback() {
     InboundRateLimiter gameLimiter = new InboundRateLimiter(Stage.GAME);
+    require(
+        gameLimiter.maxBytesPerSec() == InboundRateLimiter.DEFAULT_MAX_BPS_UNAUTH
+            && gameLimiter.maxFramesPerSec() == InboundRateLimiter.DEFAULT_MAX_PPS_GATEWAY
+            && gameLimiter.maxBurstFramesPer100Ms() == InboundRateLimiter.DEFAULT_MAX_BURST_GATEWAY,
+        "unauth GAME limiter did not start at pre-auth tier");
+    gameLimiter.promoteAuthenticated();
     long t0 = TimeUnit.SECONDS.toNanos(100);
     require(gameLimiter.tryConsumeBytes(t0, 1024), "initial valid bytes rejected");
     require(!gameLimiter.tryConsumeBytes(t0, -1), "negative bytes (-1) must be rejected");
@@ -329,6 +337,186 @@ public final class L046QuotaAndRateLimitTest {
       wsChannel.finishAndReleaseAll();
     }
     System.out.println("check6_connection_handler_sticky_and_unauth_bps=ok");
+  }
+
+  private static void verifyGamePreAuthRateTierHeartbeatCloseAndPromotion() {
+    // 1) InboundRateLimiter(Stage.GAME) 预认证初始档位、提档幂等且保留当前窗口计数、reset 回退预认证档位。
+    InboundRateLimiter limiter = new InboundRateLimiter(Stage.GAME);
+    long t0 = TimeUnit.SECONDS.toNanos(200);
+    require(
+        limiter.maxBytesPerSec() == InboundRateLimiter.DEFAULT_MAX_BPS_UNAUTH,
+        "pre-auth GAME maxBps != 16KiB/s: " + limiter.maxBytesPerSec());
+    require(
+        limiter.maxFramesPerSec() == InboundRateLimiter.DEFAULT_MAX_PPS_GATEWAY,
+        "pre-auth GAME maxPps != 32: " + limiter.maxFramesPerSec());
+    require(
+        limiter.maxBurstFramesPer100Ms() == InboundRateLimiter.DEFAULT_MAX_BURST_GATEWAY,
+        "pre-auth GAME maxBurst != 16: " + limiter.maxBurstFramesPer100Ms());
+    require(
+        limiter.maxFramesPerRead() == InboundRateLimiter.DEFAULT_MAX_FRAMES_PER_READ_UNAUTH,
+        "pre-auth GAME maxFramesPerRead != 8: " + limiter.maxFramesPerRead());
+    require(limiter.tryConsumeBytes(t0, 16 * 1024), "pre-auth GAME 16KiB exact should pass");
+    require(!limiter.tryConsumeBytes(t0, 1), "pre-auth GAME 16KiB+1B must be rejected");
+    for (int i = 0; i < InboundRateLimiter.DEFAULT_MAX_BURST_GATEWAY; i++) {
+      require(limiter.tryConsumeFrame(t0), "pre-auth GAME burst frame rejected at " + i);
+    }
+    require(!limiter.tryConsumeFrame(t0), "pre-auth GAME 17th frame in 100ms must be rejected");
+
+    // 提档幂等，且必须保留当前窗口已消耗的 16KiB 与 16 帧计数（不赠送额度）。
+    limiter.promoteAuthenticated();
+    limiter.promoteAuthenticated();
+    require(
+        limiter.maxBytesPerSec() == InboundRateLimiter.DEFAULT_MAX_BPS,
+        "promoted GAME maxBps != 256KiB/s: " + limiter.maxBytesPerSec());
+    require(
+        limiter.maxFramesPerSec() == InboundRateLimiter.DEFAULT_MAX_PPS_GAME,
+        "promoted GAME maxPps != 200: " + limiter.maxFramesPerSec());
+    require(
+        limiter.maxBurstFramesPer100Ms() == InboundRateLimiter.DEFAULT_MAX_BURST_GAME,
+        "promoted GAME maxBurst != 40: " + limiter.maxBurstFramesPer100Ms());
+    require(
+        limiter.maxFramesPerRead() == InboundRateLimiter.DEFAULT_MAX_FRAMES_PER_READ_GAME,
+        "promoted GAME maxFramesPerRead != 16: " + limiter.maxFramesPerRead());
+    require(
+        limiter.windowBytes() == 16 * 1024 && limiter.windowFrames() == 16,
+        "promoteAuthenticated cleared existing window counters");
+    require(
+        limiter.tryConsumeBytes(t0, InboundRateLimiter.DEFAULT_MAX_BPS - 16 * 1024),
+        "promoted GAME remaining byte quota rejected");
+    require(!limiter.tryConsumeBytes(t0, 1), "promoted GAME byte quota exceeded should fail");
+    for (int i = 16; i < InboundRateLimiter.DEFAULT_MAX_BURST_GAME; i++) {
+      require(limiter.tryConsumeFrame(t0), "promoted GAME remaining burst frame rejected at " + i);
+    }
+    require(!limiter.tryConsumeFrame(t0), "promoted GAME 41st frame in 100ms must be rejected");
+    limiter.reset();
+    require(
+        limiter.maxBytesPerSec() == InboundRateLimiter.DEFAULT_MAX_BPS_UNAUTH
+            && limiter.maxFramesPerSec() == InboundRateLimiter.DEFAULT_MAX_PPS_GATEWAY
+            && limiter.maxBurstFramesPer100Ms() == InboundRateLimiter.DEFAULT_MAX_BURST_GATEWAY,
+        "reset() did not revert GAME limiter to pre-auth tier");
+
+    SessionManager sessions = new SessionManager();
+    FrameCodec codec = new FrameCodec(FrameCodec.Mode.FRAMED, 256);
+    OpcodeRegistry opcodes = OpcodeRegistry.load();
+    byte[] heartbeatFrame =
+        FrameCodec.packetBuffer(FrameCodec.HASH_COMPRESSED, FrameCodec.OP_HEARTBEAT, new byte[0]);
+
+    // 2) 未认证 Stage.GAME 连接：超过 16 KiB/s 立即断开。
+    AtomicLong clock1 = new AtomicLong(TimeUnit.SECONDS.toNanos(100));
+    AtomicInteger unauthGameDispatches = new AtomicInteger();
+    ConnectionHandler unauthByteHandler =
+        new ConnectionHandler(
+            sessions,
+            codec,
+            opcodes,
+            Stage.GAME,
+            countingHandler(Stage.GAME, "", unauthGameDispatches),
+            clock1::get);
+    EmbeddedChannel unauthByteChannel = new EmbeddedChannel(unauthByteHandler);
+    try {
+      ByteBuf over16KiB = Unpooled.buffer(17 * 1024).writeZero(17 * 1024);
+      unauthByteChannel.writeInbound(over16KiB);
+      unauthByteChannel.runPendingTasks();
+      require(over16KiB.refCnt() == 0, "unauth GAME over-16KiB ByteBuf leaked");
+      require(!unauthByteChannel.isActive(), "unauth GAME >16KiB/s did not disconnect");
+      require(
+          unauthByteHandler.bufferedBytes() == 0 && sessions.size() == 0,
+          "unauth GAME byte-cap leaked state");
+    } finally {
+      unauthByteChannel.finishAndReleaseAll();
+    }
+
+    // 3) 未认证 Stage.GAME 连接：收到伪造心跳帧立即关闭通道。
+    AtomicLong clock2 = new AtomicLong(TimeUnit.SECONDS.toNanos(100));
+    AtomicInteger unauthHbDispatches = new AtomicInteger();
+    ConnectionHandler unauthHbHandler =
+        new ConnectionHandler(
+            sessions,
+            codec,
+            opcodes,
+            Stage.GAME,
+            countingHandler(Stage.GAME, "", unauthHbDispatches),
+            clock2::get);
+    EmbeddedChannel unauthHbChannel = new EmbeddedChannel(unauthHbHandler);
+    try {
+      ByteBuf hbBuf = Unpooled.wrappedBuffer(heartbeatFrame);
+      unauthHbChannel.writeInbound(hbBuf);
+      unauthHbChannel.runPendingTasks();
+      require(hbBuf.refCnt() == 0, "unauth GAME heartbeat ByteBuf leaked");
+      require(!unauthHbChannel.isActive(), "unauth GAME heartbeat did not close channel");
+      require(
+          unauthHbHandler.bufferedBytes() == 0 && sessions.size() == 0,
+          "unauth GAME heartbeat close leaked state");
+    } finally {
+      unauthHbChannel.finishAndReleaseAll();
+    }
+
+    // 4) Stage.GAME 经首包认证后自动提档：支持 >16 KiB/s 与 40 帧/100ms 突发，且已认证心跳正常保活。
+    AtomicLong clock3 = new AtomicLong(TimeUnit.SECONDS.toNanos(100));
+    AtomicInteger authDispatches = new AtomicInteger();
+    int opAuthSim = 0x6201;
+    StageHandler authOnSwitchHandler =
+        new StageHandler() {
+          @Override
+          public Stage stage() {
+            return Stage.GAME;
+          }
+
+          @Override
+          public void onConnect(Session session) {}
+
+          @Override
+          public void onPacket(Session session, Packet packet) {
+            authDispatches.incrementAndGet();
+            if (packet.opcode() == opAuthSim) {
+              session.account("promoted_player");
+            }
+          }
+        };
+    ConnectionHandler authHandler =
+        new ConnectionHandler(sessions, codec, opcodes, Stage.GAME, authOnSwitchHandler, clock3::get);
+    EmbeddedChannel authChannel = new EmbeddedChannel();
+    authChannel.freezeTime();
+    authChannel
+        .pipeline()
+        .addLast(
+            "readIdle",
+            new ReadIdleHandler(
+                TimeUnit.SECONDS.toNanos(45), TimeUnit.SECONDS.toNanos(10), clock3::get));
+    authChannel.pipeline().addLast("connection", authHandler);
+    authChannel.pipeline().fireChannelActive();
+    try {
+      // 未认证首包（切线鉴权）体积远低于 16 KiB，正常通过并触发 syncAuthenticationState() 提档。
+      byte[] authFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opAuthSim, new byte[64]);
+      authChannel.writeInbound(Unpooled.wrappedBuffer(authFrame));
+      require(authDispatches.get() == 1 && authChannel.isActive(), "GAME auth packet failed");
+
+      // 提档后可接受 32 KiB 帧（> 16 KiB 预认证上限，远低于 256 KiB/s 满额上限）。
+      byte[] largeAuthFrame =
+          FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, 0x0001, new byte[32 * 1024]);
+      authChannel.writeInbound(Unpooled.wrappedBuffer(largeAuthFrame));
+      require(
+          authDispatches.get() == 2 && authChannel.isActive(),
+          "promoted GAME connection rejected 32KiB frame");
+
+      // 推进 30s 后发送已认证心跳，确认保活且刷新 45s 读空闲。
+      clock3.addAndGet(TimeUnit.SECONDS.toNanos(30));
+      authChannel.advanceTimeBy(30, TimeUnit.SECONDS);
+      authChannel.runScheduledPendingTasks();
+      ByteBuf authHb = Unpooled.wrappedBuffer(heartbeatFrame);
+      authChannel.writeInbound(authHb);
+      require(authHb.refCnt() == 0, "auth GAME heartbeat ByteBuf leaked");
+      require(authChannel.isActive(), "auth GAME heartbeat closed channel");
+
+      // 再推进 30s（总计 60s > 45s），因心跳刷新了读空闲，连接应仍保持活跃。
+      clock3.addAndGet(TimeUnit.SECONDS.toNanos(30));
+      authChannel.advanceTimeBy(30, TimeUnit.SECONDS);
+      authChannel.runScheduledPendingTasks();
+      require(authChannel.isActive(), "auth GAME heartbeat did not refresh read idle");
+    } finally {
+      authChannel.finishAndReleaseAll();
+    }
+    System.out.println("check7_game_preauth_tier_heartbeat_and_promotion=ok");
   }
 
   private static StageHandler countingHandler(Stage stage, String account, AtomicInteger counter) {
