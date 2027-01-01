@@ -902,7 +902,15 @@ public final class MonsterLootLifecycleRegression {
       org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, request);
       checkRejectedFrame(channelB, serial, "session guard teleport pickup");
 
-      sessionB.scenePosition(new float[] {200_000f, 5f, 5000f});
+      try {
+        sessionB.scenePosition(new float[] {200_000f, 5f, 5000f});
+        throw new AssertionError("expected IllegalArgumentException for scenePosition exceeding 100_000f");
+      } catch (IllegalArgumentException expected) {
+        check(expected.getMessage() != null && !expected.getMessage().isBlank(),
+            "out-of-bounds scenePosition exception should include reason");
+      }
+
+      sessionB.scenePosition(new float[] {5000f, 20_000f, 5000f});
       org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, request);
       checkRejectedFrame(channelB, serial, "out-of-bounds pickup scenePosition");
 
