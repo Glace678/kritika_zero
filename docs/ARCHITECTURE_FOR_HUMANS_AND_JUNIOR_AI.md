@@ -38,14 +38,12 @@ ResourceXmlText 只识别 BOM 和默认 UTF-8。图鉴保留原前缀/替换语�
 
 SaleSchedule 统一按周几、时段和跨午夜边界判断是否开售。RewardItemCatalog 读取原物品与分页映射，不把 PENDING 或缺失表当作可投放。签到轮盘在同一事务里发金币、入包、写签到日与流水；真实库存或物品不可用时不占用当天次数，修复后可重试。
 
-### CP030：团队副本服务与消息读写
+### 团队副本：从玩家动作定位
 
-RaidInstanceService 仍负责队伍筛选、成员、准备、阶段和每周结算。RaidPackets 只读写这条现役路径的请求与回包；公开 RaidWire 常量和字符串读取接口保留。要改结算请看服务，不要在消息编解码层写库。此轮核对了五类普通现有场景的九表结果，不等于全部三端口系统验收。
+建团/开战、申请审批、邀请、伤害进度、周锁和掉落分别看 RaidFormation、RaidApplications、RaidInvitations、RaidCombatProgress、RaidLootSettlement。RaidDirectory 读大厅，RaidPackets 只编解码，不替服务写库；全局招募不等于向某团发申请。
 
-### CP031：沿玩家动作定位团队副本实现
+RaidTables 维护 9 张表和旧成员的 5 列。P12WaveStateDao.runRaidAtomic 只在提交后共享已核实的表版本。团队成员列表和单个成员共用 RaidInstanceStore 的一次带索引查询；老库缺输出、战力或登出时间时照旧给零，普通查询不建表。
 
-RaidInstanceService 只保留公开协议、结果和值班路由。建团和开战看 RaidFormation，申请和审批看 RaidApplications，邀请看 RaidInvitations；伤害与进度看 RaidCombatProgress，周锁与奖励看 RaidLootSettlement。RaidDirectory 读取大厅，不为了空队伍列表建表。全局招募仅表示愿意入队，不等于向任意一支队伍提交申请。
+### 称号续期与 SQLite 夹具
 
-### CP032：团队副本首写建表与事务回滚
-
-RaidTables 集中维护 9 张表和旧成员表的 5 列。原本以建表开始的写操作走 P12WaveStateDao.runRaidAtomic：事务内比较 SQLite 自身版本，必要时补列，只在写事务确已提交后共享结果。普通查询不建表，失败回滚不算已迁移；新数据库或实际 ALTER 会重新校验。要改伤害和结算，仍去 RaidCombatProgress 和 RaidLootSettlement。
+TitleLifecycle 把到期秒数限制在可转有符号毫秒的范围，TitleSelection 写入真实元数据；RoleSnapshotProjector 单独负责 8002 和 0x23b5 的到期微秒投影。运行 LoopG09TitleSnapshotCombatPowerRegression 和 L149TitleSaturationAndCleanupTest，两边单位不要混用。普通 SQLite 回归可复用 SqliteFixture.executeSql；跨语句事务仍由该场景自己控制。

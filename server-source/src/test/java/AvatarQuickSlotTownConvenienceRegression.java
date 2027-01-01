@@ -4,6 +4,8 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更 P12TownConvenienceService 或 P12InventoryTransformService 后运行 java -ea AvatarQuickSlotTownConvenienceRegression。
  */
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import io.netty.channel.embedded.EmbeddedChannel;
 
 import io.netty.buffer.ByteBuf;
@@ -166,13 +168,6 @@ public final class AvatarQuickSlotTownConvenienceRegression {
     return ((Number) decoded.get("Result")).intValue();
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
   private static long queryLong(Database db, String sql) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement();
@@ -202,19 +197,19 @@ public final class AvatarQuickSlotTownConvenienceRegression {
   }
 
   private static void seedTestSchema(Database db) throws Exception {
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS account ("
             + "id INTEGER PRIMARY KEY, login TEXT NOT NULL, cash_point INTEGER NOT NULL DEFAULT 0,"
             + " banned INTEGER NOT NULL DEFAULT 0)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS game_character ("
             + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, name TEXT NOT NULL,"
             + " level INTEGER NOT NULL DEFAULT 60, class_id INTEGER NOT NULL DEFAULT 1,"
             + " gold INTEGER NOT NULL DEFAULT 100000, dia INTEGER NOT NULL DEFAULT 0,"
             + " delete_at TEXT, updated_at TEXT)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS cash_product ("
             + "product_id TEXT PRIMARY KEY, oid_product INTEGER NOT NULL DEFAULT 0,"
@@ -222,12 +217,12 @@ public final class AvatarQuickSlotTownConvenienceRegression {
             + " on_shelf INTEGER NOT NULL DEFAULT 1, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
             + " is_gold_usable INTEGER NOT NULL DEFAULT 0, purchase_limit INTEGER NOT NULL DEFAULT 0,"
             + " account_max_quantity INTEGER NOT NULL DEFAULT 0)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS cash_purchase_log ("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER, character_id INTEGER,"
             + " product_id TEXT, price_point INTEGER, cash_point_after INTEGER, result TEXT)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS ItemInfo ("
             + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL UNIQUE,"
@@ -235,16 +230,16 @@ public final class AvatarQuickSlotTownConvenienceRegression {
             + " EquipInfo_EquipCategory TEXT NOT NULL DEFAULT '',"
             + " EquipInfo_LimitLevel TEXT NOT NULL DEFAULT '',"
             + " StatusCondition_key TEXT NOT NULL DEFAULT '')");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS ClassInfo ("
             + "ClassType INTEGER NOT NULL, EquipCategories TEXT NOT NULL)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS inventory_tab_map ("
             + "tab_value INTEGER PRIMARY KEY, scope TEXT NOT NULL, code TEXT NOT NULL,"
             + " name_cn TEXT NOT NULL, evidence TEXT)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS character_inventory ("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
@@ -253,47 +248,47 @@ public final class AvatarQuickSlotTownConvenienceRegression {
             + " item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0,"
             + " stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0,"
             + " expire_time TEXT, tab INTEGER NOT NULL DEFAULT 0)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS p3_worn ("
             + "character_id INTEGER NOT NULL, tab INTEGER NOT NULL, slot INTEGER NOT NULL,"
             + " instance INTEGER NOT NULL UNIQUE, visible INTEGER NOT NULL DEFAULT 1,"
             + " PRIMARY KEY(character_id, tab, slot))");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS equipment_slot_map ("
             + "tab_index INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
             + " enabled INTEGER NOT NULL DEFAULT 1, required_unlock TEXT DEFAULT '',"
             + " PRIMARY KEY(tab_index, slot_index))");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS character_quest_equip_unlock ("
             + "character_id INTEGER NOT NULL, equip_part TEXT NOT NULL,"
             + " PRIMARY KEY(character_id, equip_part))");
 
-    exec(
+    executeSql(
         db,
         "INSERT OR REPLACE INTO inventory_tab_map VALUES"
             + "(0,'ROLE','EQUIPMENT_TAB','Equip','test'),"
             + "(4,'AVATAR','AVATAR_TAB','Avatar','test')");
-    exec(
+    executeSql(
         db,
         "INSERT OR REPLACE INTO account(id,login,cash_point,banned) VALUES"
             + "(1,'AliceAcc',1000,0),(2,'PoorAcc',50,0)");
-    exec(
+    executeSql(
         db,
         "INSERT OR REPLACE INTO game_character(id,account_id,name,level,class_id,gold,dia,delete_at,updated_at) VALUES"
             + "(101,1,'Alice',60,1,100000,0,NULL,'now'),(102,2,'Bob',60,1,100000,0,NULL,'now')");
-    exec(
+    executeSql(
         db,
         "INSERT OR REPLACE INTO cash_product"
             + "(product_id,oid_product,price_point,discount_price,on_shelf,is_cash_usable,is_gold_usable,purchase_limit,account_max_quantity) "
             + "VALUES('entitlement_fd93',2001,200,0,1,1,0,0,0)");
-    exec(
+    executeSql(
         db,
         "INSERT OR REPLACE INTO ClassInfo(ClassType,EquipCategories) VALUES"
             + "(1,'AVATAR_CLASS_1|AVATAR_ALL')");
-    exec(
+    executeSql(
         db,
         "INSERT OR REPLACE INTO ItemInfo"
             + "(row_id,Id,InventoryTab,EquipInfo_EquipPart,EquipInfo_EquipCategory,EquipInfo_LimitLevel,StatusCondition_key) VALUES"
@@ -406,7 +401,7 @@ public final class AvatarQuickSlotTownConvenienceRegression {
     insertInv(db, 101, 4, 1, serialHead, "AVATAR_HEAD_A", 2, 0);
     insertInv(db, 101, 4, -1, serialOldFace, "AVATAR_FACE_OLD", 3, 1);
     long oldFaceInst = queryLong(db, "SELECT id FROM character_inventory WHERE item_id='AVATAR_FACE_OLD'");
-    exec(db, "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(101,2,0," + oldFaceInst + ",1)");
+    executeSql(db, "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(101,2,0," + oldFaceInst + ",1)");
 
     Map<Integer, Long> submitted = new LinkedHashMap<>();
     submitted.put(0, serialFace);
@@ -470,8 +465,8 @@ public final class AvatarQuickSlotTownConvenienceRegression {
         "displaced AVATAR_FACE_OLD placed in vacated bag slot 0");
 
     // Delete AVATAR_HEAD_A (simulating sold/deleted item) and re-trigger 0x951F
-    exec(db, "DELETE FROM p3_worn WHERE instance=" + headInst);
-    exec(db, "DELETE FROM character_inventory WHERE id=" + headInst);
+    executeSql(db, "DELETE FROM p3_worn WHERE instance=" + headInst);
+    executeSql(db, "DELETE FROM character_inventory WHERE id=" + headInst);
     int partialRes =
         decodeEquipResult(
             dispatchPacket(
@@ -485,7 +480,7 @@ public final class AvatarQuickSlotTownConvenienceRegression {
     // Locked target slot rejected with rollback
     long serialBack = (1L << 32) | 1005L;
     insertInv(db, 101, 4, 2, serialBack, "AVATAR_BACK_LOCKED", 5, 0);
-    exec(db, "INSERT OR REPLACE INTO equipment_slot_map(tab_index,slot_index,enabled,required_unlock) VALUES(2,5,1,'BACK_UNLOCK')");
+    executeSql(db, "INSERT OR REPLACE INTO equipment_slot_map(tab_index,slot_index,enabled,required_unlock) VALUES(2,5,1,'BACK_UNLOCK')");
     DecodedRegistReply regBack =
         decodeRegistReply(
             dispatchPacket(
@@ -630,7 +625,7 @@ public final class AvatarQuickSlotTownConvenienceRegression {
         "p12_avatar_quickslot unchanged after qualification-rejected 0x2483");
 
     // 2) Pre-seeded legacy quickslots with unqualified entries rejected or filtered on 0x951F
-    exec(db, "INSERT OR REPLACE INTO p12_avatar_quickslot(character_id,slot_index,part_slot,item_serial,updated_at) "
+    executeSql(db, "INSERT OR REPLACE INTO p12_avatar_quickslot(character_id,slot_index,part_slot,item_serial,updated_at) "
         + "VALUES (101,2,0," + serialWrongClassFace + ",1),"
         + "(101,3,0," + serialMinLv65 + ",1),"
         + "(101,4,0," + serialStatusCond + ",1)");
@@ -655,7 +650,7 @@ public final class AvatarQuickSlotTownConvenienceRegression {
         "character_inventory unchanged after rejected legacy 0x951F");
 
     // Mixed slot (valid face + cross-class head): equips valid part, purges invalid part
-    exec(db, "INSERT OR REPLACE INTO p12_avatar_quickslot(character_id,slot_index,part_slot,item_serial,updated_at) "
+    executeSql(db, "INSERT OR REPLACE INTO p12_avatar_quickslot(character_id,slot_index,part_slot,item_serial,updated_at) "
         + "VALUES (101,5,0," + serialValidFace + ",1),(101,5,1," + serialWrongClassHead + ",1)");
     check(decodeEquipResult(dispatchPacket(db, alice, P12InventoryTransformService.OP_EQUIP_AVATAR_QUICKSLOT,
             encodeEquipReq(5))) == 0,
@@ -712,13 +707,13 @@ public final class AvatarQuickSlotTownConvenienceRegression {
     Path missingDir = Files.createTempDirectory("jfzr-avatar-qs-missing-schema-");
     Database missingDb = new Database(missingDir.resolve("missing.db").toString());
     try {
-      exec(missingDb, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT)");
-      exec(missingDb, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
-      exec(missingDb, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, "
+      executeSql(missingDb, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT)");
+      executeSql(missingDb, "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT, EquipInfo_EquipPart TEXT)");
+      executeSql(missingDb, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER, "
           + "slot_key INTEGER, slot_index INTEGER, item_serial INTEGER, item_serial_hi INTEGER DEFAULT 0, "
           + "item_id TEXT, item_row_id INTEGER DEFAULT 0, stack_count INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, "
           + "expire_time TEXT, tab INTEGER DEFAULT 4)");
-      exec(missingDb, "CREATE TABLE p3_worn(character_id INTEGER, tab INTEGER, slot INTEGER, instance INTEGER, visible INTEGER DEFAULT 1)");
+      executeSql(missingDb, "CREATE TABLE p3_worn(character_id INTEGER, tab INTEGER, slot INTEGER, instance INTEGER, visible INTEGER DEFAULT 1)");
       Session tempAlice = makeSession(101, 10001, "AliceAcc");
       DecodedRegistReply missingReg =
           decodeRegistReply(
@@ -1131,7 +1126,7 @@ public final class AvatarQuickSlotTownConvenienceRegression {
       long headInst =
           queryLong(db, "SELECT id FROM character_inventory WHERE character_id=201 AND item_id='AVATAR_HEAD_A'");
       // Place AVATAR_HEAD_A in attribute avatar slot (tab=1, slot=1) with tab=2 slot=1 empty
-      exec(db, "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(201,1,1," + headInst + ",1)");
+      executeSql(db, "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES(201,1,1," + headInst + ",1)");
 
       EmbeddedChannel ch = new EmbeddedChannel();
       Session hero = new Session("sync-hero", ch, Stage.GAME);
@@ -1221,7 +1216,7 @@ public final class AvatarQuickSlotTownConvenienceRegression {
               && !hasOpcode(emptySlotOut, 16326) && !hasOpcode(emptySlotOut, 8730),
           "empty quickslot failure emits zero WearSync frames");
 
-      exec(db, "INSERT OR REPLACE INTO equipment_slot_map(tab_index,slot_index,enabled,required_unlock) VALUES(2,5,1,'BACK_UNLOCK')");
+      executeSql(db, "INSERT OR REPLACE INTO equipment_slot_map(tab_index,slot_index,enabled,required_unlock) VALUES(2,5,1,'BACK_UNLOCK')");
       tryHandleAndDrain(
           ctx, hero, ch, P12InventoryTransformService.OP_REGIST_AVATAR_QUICKSLOT,
           encodeRegistReq(2, Map.of(5, serialLocked)));

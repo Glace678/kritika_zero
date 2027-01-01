@@ -3,6 +3,8 @@
 // 【线程模型与不变量】单线程隔离临时库，不修改生产存档，结束后自动清理临时目录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建后用 javac + java 直接执行，全项 PASS 方可交付。
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -39,13 +41,6 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     }
   }
 
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
   private static long queryLong(Database db, String sql) throws Exception {
     try (Connection conn = db.open();
         Statement st = conn.createStatement();
@@ -65,12 +60,12 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
   }
 
   private static void seedTitleSchema(Database db) throws Exception {
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, delete_at TEXT)");
-    exec(db, "INSERT INTO game_character(id, delete_at) VALUES(1, NULL),(2, NULL)");
-    exec(
+    executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, delete_at TEXT)");
+    executeSql(db, "INSERT INTO game_character(id, delete_at) VALUES(1, NULL),(2, NULL)");
+    executeSql(
         db,
         "CREATE TABLE quest_title_definition(title_id TEXT PRIMARY KEY, definition_xml TEXT NOT NULL)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE character_quest_title("
             + "oid INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -78,7 +73,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
             + "title_id TEXT NOT NULL,"
             + "source_quest TEXT NOT NULL,"
             + "UNIQUE(character_id, title_id))");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE p4_selected_title("
             + "character_id INTEGER NOT NULL,"
@@ -86,26 +81,26 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
             + "oid INTEGER NOT NULL REFERENCES character_quest_title(oid) ON DELETE CASCADE,"
             + "PRIMARY KEY(character_id, slot),"
             + "UNIQUE(character_id, oid))");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE TitleSubGroupInfo(row_id INT, Id TEXT, TitleList TEXT, src_file TEXT)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE TitleGroupInfo(row_id INT, Id TEXT, TitleSubGroupList TEXT, src_file TEXT)");
-    exec(
+    executeSql(
         db,
         "INSERT INTO TitleSubGroupInfo VALUES(1,'SG_1','Title_Perm|Title_Timed|Title_Other','Title/TitleSubGroupInfo_CN.xml')");
-    exec(
+    executeSql(
         db,
         "INSERT INTO TitleGroupInfo VALUES(1,'G_1','SG_1','Title/TitleGroupInfo_CN.xml')");
-    exec(
+    executeSql(
         db,
         "INSERT INTO quest_title_definition VALUES('Title_Perm',"
             + "'<item><Status type=\"associative_array\">"
             + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"120\"/></item>"
             + "<item type=\"pair\"><key value=\"Strength\"/><value value=\"25\"/></item>"
             + "</Status></item>')");
-    exec(
+    executeSql(
         db,
         "INSERT INTO quest_title_definition VALUES('Title_Timed',"
             + "'<item><EventOptionList type=\"array\">"
@@ -118,13 +113,13 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
             + "<Status type=\"associative_array\">"
             + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"20\"/></item>"
             + "</Status></item>')");
-    exec(
+    executeSql(
         db,
         "INSERT INTO quest_title_definition VALUES('Title_Other',"
             + "'<item><Status type=\"associative_array\">"
             + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"50\"/></item>"
             + "</Status></item>')");
-    exec(
+    executeSql(
         db,
         "INSERT INTO character_quest_title(character_id, title_id, source_quest) VALUES"
             + "(1, 'Title_Perm', 'Q1'),"
@@ -142,7 +137,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
 
     try (Database db = openSoloDb(dbPath)) {
       seedTitleSchema(db);
-      exec(
+      executeSql(
           db,
           "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
               + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
@@ -220,7 +215,13 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       //    (e) Overflow clamp on huge duration.
       long clamped =
           TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, timedExpiry + 600L);
-      check(clamped == Long.MAX_VALUE, "renewal addition must clamp instead of overflowing");
+      check(
+          clamped == Long.MAX_VALUE / 1000L,
+          "renewal expiry must remain convertible to signed milliseconds");
+      check(
+          queryLong(db, "SELECT expires_at FROM character_quest_title_meta WHERE character_id=1"
+              + " AND title_id='Title_Timed'") == clamped,
+          "the same millisecond-safe expiry must persist after renewal");
       //    (f) Upgrading timed title to permanent with duration=0.
       long upgraded = TitleSelection.renewAt(db, 1L, "Title_Timed", 0L, timedExpiry + 600L);
       check(upgraded == 0L, "duration=0 renewal must upgrade timed title to permanent");
@@ -234,20 +235,20 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
 
     try (Database db = openSoloDb(dbPath)) {
       seedTitleSchema(db);
-      exec(
+      executeSql(
           db,
           "INSERT INTO quest_title_definition VALUES('Title_EmptyPeriod',"
               + "'<item><PeriodOption/><Status type=\"associative_array\">"
               + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"10\"/></item>"
               + "</Status></item>')");
-      exec(db, "INSERT INTO game_character(id, delete_at) VALUES(3, '2026-01-01 00:00:00')");
-      exec(
+      executeSql(db, "INSERT INTO game_character(id, delete_at) VALUES(3, '2026-01-01 00:00:00')");
+      executeSql(
           db,
           "INSERT INTO character_quest_title(character_id, title_id, source_quest) VALUES"
               + "(1, 'Title_EmptyPeriod', 'Q4'),"
               + "(3, 'Title_Perm', 'Q5'),"
               + "(3, 'Title_Timed', 'Q6')");
-      exec(
+      executeSql(
           db,
           "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
               + " VALUES(3, 'Title_Timed', 'Rare_Drop_05', "
@@ -297,7 +298,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       TitleSelection.setAt(db, 1L, 1, "Title_Timed", baseNow);
 
       // 3. Explicit duration=0 upgrade on missing-meta relative timed title still upgrades to permanent.
-      exec(
+      executeSql(
           db,
           "DELETE FROM character_quest_title_meta WHERE character_id=1 AND title_id='Title_Timed'");
       check(
@@ -319,7 +320,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
 
     // 5. Non-solo mode rejects renewAt without writing to DB.
     try (Database nonSoloDb = openNonSoloDb(dbPath)) {
-      exec(
+      executeSql(
           nonSoloDb,
           "DELETE FROM character_quest_title_meta WHERE character_id=1 AND title_id='Title_Timed'");
       boolean nonSoloRejected = false;
@@ -365,22 +366,22 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     // Part B: Full native tables parity + high-tier overflow safety
     Path fullDbPath = tempDir.resolve("cp-full.db");
     try (Database db = openSoloDb(fullDbPath)) {
-      exec(
+      executeSql(
           db,
           "CREATE TABLE stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
-      exec(
+      executeSql(
           db,
           "INSERT INTO stage_combat_power_setting VALUES"
               + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
               + "('primary_step_bonus',0.03),('attack_factor',1.0),"
               + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
               + "('critical_Min',0.0),('critical_Max',6.0)");
-      exec(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
-      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
-      exec(
+      executeSql(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
+      executeSql(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
+      executeSql(
           db,
           "CREATE TABLE stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
-      exec(
+      executeSql(
           db,
           "INSERT INTO stage_combat_power_critical_requirement VALUES(1, 1000.0),(70, 2200.0)");
 
@@ -462,8 +463,8 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     // Missing attack_factor + 2 extra unrelated keys + dirty rows must still report usedFallback = true.
     Path missingKeyDbPath = tempDir.resolve("cp-missing-key.db");
     try (Database db = openSoloDb(missingKeyDbPath)) {
-      exec(db, "CREATE TABLE stage_combat_power_setting(key TEXT, value REAL)");
-      exec(
+      executeSql(db, "CREATE TABLE stage_combat_power_setting(key TEXT, value REAL)");
+      executeSql(
           db,
           "INSERT INTO stage_combat_power_setting VALUES"
               + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
@@ -472,12 +473,12 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + "('critical_Min',0.0),('critical_Max',6.0),"
               + "('extra_unused_1',42.0),('extra_unused_2',99.0),"
               + "(NULL,1.0),('attack_factor',9e999)");
-      exec(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
-      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
-      exec(
+      executeSql(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
+      executeSql(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
+      executeSql(
           db,
           "CREATE TABLE stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
-      exec(db, "INSERT INTO stage_combat_power_critical_requirement VALUES(70, 2200.0)");
+      executeSql(db, "INSERT INTO stage_combat_power_critical_requirement VALUES(70, 2200.0)");
 
       var calc = new StageCombatPowerCalculator(db);
       var bd =
@@ -501,18 +502,18 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     // preventing 0-crit characters from inflating to 2x combat power.
     Path missingCritDbPath = tempDir.resolve("cp-missing-crit-table.db");
     try (Database db = openSoloDb(missingCritDbPath)) {
-      exec(
+      executeSql(
           db,
           "CREATE TABLE stage_combat_power_setting(key TEXT PRIMARY KEY, value REAL NOT NULL)");
-      exec(
+      executeSql(
           db,
           "INSERT INTO stage_combat_power_setting VALUES"
               + "('percent',100.0),('primary_step',20.0),('primary_linear',0.0005),"
               + "('primary_step_bonus',0.03),('attack_factor',1.0),"
               + "('critical_BaseProbability',1.0),('critical_DeltaPerValueDiff',1.0),"
               + "('critical_Min',0.0),('critical_Max',6.0)");
-      exec(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
-      exec(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
+      executeSql(db, "CREATE TABLE ClassInfo(row_id INT, Id TEXT, BaseStatusId TEXT)");
+      executeSql(db, "INSERT INTO ClassInfo VALUES(1, 'WARRIOR', 'Strength')");
 
       var calc = new StageCombatPowerCalculator(db);
       Map<String, Double> zeroCritStats =
@@ -553,7 +554,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
           "level > 150 must clamp to level 150 (required=3000.0)");
 
       // Empty stage_combat_power_critical_requirement table also falls back to positive curve.
-      exec(
+      executeSql(
           db,
           "CREATE TABLE stage_combat_power_critical_requirement(level INTEGER PRIMARY KEY, required_rating REAL NOT NULL)");
       var emptyCritTable = calc.calculateBreakdown("WARRIOR", 70, zeroCritStats);
@@ -573,15 +574,15 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
 
     try (Database db = openSoloDb(dbPath)) {
       seedTitleSchema(db);
-      exec(db, "CREATE TABLE quest_equip_part_enum(name TEXT PRIMARY KEY, wire_value INT)");
-      exec(
+      executeSql(db, "CREATE TABLE quest_equip_part_enum(name TEXT PRIMARY KEY, wire_value INT)");
+      executeSql(
           db,
           "CREATE TABLE character_quest_equip_unlock(character_id INT, equip_part TEXT, source_quest TEXT, PRIMARY KEY(character_id, equip_part))");
-      exec(db, "INSERT INTO quest_equip_part_enum VALUES('DICE',19),('BELT',20)");
-      exec(
+      executeSql(db, "INSERT INTO quest_equip_part_enum VALUES('DICE',19),('BELT',20)");
+      executeSql(
           db,
           "INSERT INTO character_quest_equip_unlock VALUES(1,'DICE','Q1'),(1,'BELT','Q2')");
-      exec(
+      executeSql(
           db,
           "CREATE TABLE p4_daily_mission("
               + "owner INTEGER NOT NULL, mission TEXT NOT NULL, period TEXT NOT NULL,"
@@ -594,7 +595,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               .atTime(8, 0)
               .atZone(ZoneId.of("Asia/Shanghai"))
               .toEpochSecond();
-      exec(
+      executeSql(
           db,
           "INSERT INTO p4_daily_mission VALUES(1,'M1','"
               + bizDay
@@ -603,7 +604,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + ","
               + claimedToday
               + ",3)");
-      exec(
+      executeSql(
           db,
           "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
               + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
@@ -690,7 +691,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       // Active owned titles filter excludes expired titles.
       var activeBefore = RoleSnapshotProjector.activeOwnedTitles(reloginDb, 1L, now);
       check(activeBefore.size() == 2, "both permanent and unexpired timed titles must be active");
-      exec(
+      executeSql(
           reloginDb,
           "UPDATE character_quest_title_meta SET expires_at="
               + pastExpiry
@@ -808,14 +809,14 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     long now = 1_760_000_000L;
     try (Database db = openSoloDb(saturatedDbPath)) {
       seedTitleSchema(db);
-      exec(
+      executeSql(
           db,
           "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
               + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
               + (now + 3600L)
               + ")");
       long saturated = TitleSelection.renewAt(db, 1L, "Title_Timed", Long.MAX_VALUE, now);
-      check(saturated == Long.MAX_VALUE, "renewAt must saturate to Long.MAX_VALUE");
+      check(saturated == Long.MAX_VALUE / 1000L, "renewed expiry must fit signed milliseconds");
       TitleSelection.setAt(db, 1L, 0, "Title_Timed", now);
 
       var selectedWire = RoleSnapshotProjector.selectedTitleValuesAt(db, 1L, now);
@@ -848,7 +849,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     Path noMetaDbPath = tempDir.resolve("no-meta-table.db");
     try (Database db = openSoloDb(noMetaDbPath)) {
       seedTitleSchema(db);
-      exec(db, "DROP TABLE character_quest_title_meta");
+      executeSql(db, "DROP TABLE character_quest_title_meta");
       var views = RoleSnapshotProjector.activeOwnedTitleViews(db, 1L, now);
       var legacyTitles = RoleSnapshotProjector.activeOwnedTitles(db, 1L, now);
       check(
@@ -883,7 +884,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     // cross-midnight business day (2026-12-30) queried at Thursday 01:00 Asia/Shanghai.
     Path dbPath = tempDir.resolve("daily-business-day.db");
     try (Database db = openSoloDb(dbPath)) {
-      exec(
+      executeSql(
           db,
           "CREATE TABLE p4_daily_mission("
               + "owner INTEGER NOT NULL, mission TEXT NOT NULL, period TEXT NOT NULL,"
@@ -897,7 +898,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       long sameBusinessDayAfterMidnight =
           ZonedDateTime.of(2026, 12, 31, 0, 30, 0, 0, shanghai).toEpochSecond();
 
-      exec(
+      executeSql(
           db,
           "INSERT INTO p4_daily_mission VALUES"
               + "(1,'M_PREV','2026-12-23',"
@@ -958,7 +959,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
               + early);
 
       // Verify DayPoint cap at 5L.
-      exec(
+      executeSql(
           db,
           "INSERT INTO p4_daily_mission VALUES(1,'M_DAY3','2026-12-30',"
               + sameBusinessDayAfterMidnight
@@ -1018,19 +1019,19 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
     long now = 1_765_000_000L;
     try (Database db = openSoloDb(dbPath)) {
       seedTitleSchema(db);
-      exec(
+      executeSql(
           db,
           "CREATE TABLE p3_status_revision("
               + "character_id INTEGER PRIMARY KEY REFERENCES game_character(id) ON DELETE CASCADE,"
               + "revision INTEGER NOT NULL)");
-      exec(
+      executeSql(
           db,
           "CREATE TABLE account_vip("
               + "account_id INTEGER PRIMARY KEY,"
               + "vip_point INTEGER,"
               + "membership_expire TEXT)");
-      exec(db, "ALTER TABLE game_character ADD COLUMN account_id INTEGER DEFAULT 1");
-      exec(
+      executeSql(db, "ALTER TABLE game_character ADD COLUMN account_id INTEGER DEFAULT 1");
+      executeSql(
           db,
           "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
               + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
@@ -1079,18 +1080,18 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
 
     try (Database db = openSoloDb(dbPath)) {
       seedTitleSchema(db);
-      exec(
+      executeSql(
           db,
           "INSERT INTO quest_title_definition VALUES('Title_Timed_2',"
               + "'<item><PeriodOption><Days value=\"3\"/>"
               + "<Status type=\"associative_array\">"
               + "<item type=\"pair\"><key value=\"AttackPower\"/><value value=\"40\"/></item>"
               + "</Status></PeriodOption></item>')");
-      exec(
+      executeSql(
           db,
           "INSERT INTO character_quest_title(character_id, title_id, source_quest)"
               + " VALUES(1, 'Title_Timed_2', 'Q7')");
-      exec(
+      executeSql(
           db,
           "INSERT INTO character_quest_title_meta(character_id, title_id, event_options, expires_at)"
               + " VALUES(1, 'Title_Timed', 'Rare_Drop_05', "
@@ -1111,7 +1112,7 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
       // Case 1: Slot 0 has expired Title_Timed; concurrent writer replaces slot 0 with Title_Perm
       // while bonusSummary is between its read-only pre-check and WriteTxn.
       TitleSelection.setAt(db, 1L, 0, "Title_Timed", baseNow);
-      exec(
+      executeSql(
           db,
           "UPDATE character_quest_title_meta SET expires_at="
               + expiredAt
@@ -1142,8 +1143,8 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
 
       // Case 2: Slot 0 has expired Title_Timed; concurrent writer renews Title_Timed before
       // bonusSummary enters WriteTxn.
-      exec(db, "DELETE FROM p4_selected_title WHERE character_id=1");
-      exec(
+      executeSql(db, "DELETE FROM p4_selected_title WHERE character_id=1");
+      executeSql(
           db,
           "INSERT INTO p4_selected_title(character_id, slot, oid) VALUES(1, 0, " + timedOid + ")");
       var case2Summary =
@@ -1172,15 +1173,15 @@ public final class LoopG09TitleSnapshotCombatPowerRegression {
 
       // Case 3: Slot 0 & slot 1 are both expired; concurrent writer replaces slot 0 with Title_Perm
       // while slot 1 remains expired. Only slot 1 should be deleted.
-      exec(db, "DELETE FROM p4_selected_title WHERE character_id=1");
-      exec(
+      executeSql(db, "DELETE FROM p4_selected_title WHERE character_id=1");
+      executeSql(
           db,
           "UPDATE character_quest_title_meta SET expires_at="
               + (baseNow + 3600L)
               + " WHERE character_id=1 AND title_id IN ('Title_Timed','Title_Timed_2')");
       TitleSelection.setAt(db, 1L, 0, "Title_Timed", baseNow);
       TitleSelection.setAt(db, 1L, 1, "Title_Timed_2", baseNow);
-      exec(
+      executeSql(
           db,
           "UPDATE character_quest_title_meta SET expires_at="
               + expiredAt

@@ -3,6 +3,8 @@
 // 【线程模型与不变量】单线程隔离库执行；不修改真实存档，不依赖外部资产目录。
 // 【安全修改指南（供人类与轻量 AI 阅读）】修改 EquipmentLoadoutSnapshot.normalizeIfNeeded() 后必须运行本测试确认全部场景通过。
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -57,7 +59,7 @@ public final class Loop15ImprintingSnapshotRegression {
           "穿戴后印记实例 equipped 应为 1");
 
       // 安装防误写触发器，验证常规 snapshot() 不触发对 character_inventory 的写事务。
-      execSql(
+      executeSql(
           db,
           "CREATE TRIGGER block_inv_update BEFORE UPDATE ON character_inventory"
               + " BEGIN SELECT RAISE(ABORT, 'unexpected inventory write during snapshot'); END");
@@ -65,7 +67,7 @@ public final class Loop15ImprintingSnapshotRegression {
       dao.snapshot(CHAR_ID);
       dao.snapshot(CHAR_ID);
       new EquipmentDao(db, "").snapshot(CHAR_ID);
-      execSql(db, "DROP TRIGGER block_inv_update");
+      executeSql(db, "DROP TRIGGER block_inv_update");
 
       require(
           queryInt(db, "SELECT equipped FROM character_inventory WHERE id=" + boundInstanceId) == 1,
@@ -151,7 +153,7 @@ public final class Loop15ImprintingSnapshotRegression {
   private static void verifyMinimalDbWithoutImprintingTable(Path dbPath) throws Exception {
     try (Database db = new Database(dbPath.toString())) {
       seedBaseSchema(db);
-      execSql(
+      executeSql(
           db,
           "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
               + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
@@ -169,7 +171,7 @@ public final class Loop15ImprintingSnapshotRegression {
     try (Database db = new Database(dbPath.toString())) {
       seedBaseSchema(db);
       seedEquipmentNormalizationSchema(db);
-      execSql(
+      executeSql(
           db,
           "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
               + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
@@ -185,11 +187,11 @@ public final class Loop15ImprintingSnapshotRegression {
 
       // 同时存在待归一化的普通装备槽位（instance_id IS NULL）与真正的孤立 equipped=1 行，
       // 强制 snapshot() 进入 prepareInstances() -> clearStaleEquipped()。
-      execSql(
+      executeSql(
           db,
           "INSERT INTO character_equipment(character_id,slot,equip_id,instance_id,source)"
               + " VALUES(101,'MAIN_WEAPON',10,NULL,'test-unnormalized')");
-      execSql(
+      executeSql(
           db,
           "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
               + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
@@ -221,7 +223,7 @@ public final class Loop15ImprintingSnapshotRegression {
   private static void verifyEnsureDefaultsPreservesImprinting(
       Database db, EquipmentDao dao, long boundInstanceId) throws Exception {
     // 验证 EquipmentSlots.ensureDefaults -> prepareInstances -> clearStaleEquipped 路径。
-    execSql(
+    executeSql(
         db,
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
@@ -239,7 +241,7 @@ public final class Loop15ImprintingSnapshotRegression {
   private static void verifyImprintingInventoryGuardrails(Path dbPath) throws Exception {
     try (Database db = new Database(dbPath.toString())) {
       seedBaseSchema(db);
-      execSql(
+      executeSql(
           db,
           "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,"
               + "item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,"
@@ -254,13 +256,13 @@ public final class Loop15ImprintingSnapshotRegression {
       Phase8GameplayRouter.updateImprintingCoins(db, CHAR_ID, 100);
 
       // 模拟异常漂移：已绑定 p8_imprinting_slot 的库存行被改写为 equipped=0, slot_index=-1。
-      execSql(
+      executeSql(
           db,
           "UPDATE character_inventory SET equipped=0, slot_index=-1 WHERE id=" + boundInstanceId);
       assertDriftedBoundRowRejected(db, boundInstanceId, "equipped=0, slot_index=-1");
 
       // 纵深验证：即便 slot_index 被漂移为非负，只要仍被 p8_imprinting_slot 引用也必须被拦截。
-      execSql(
+      executeSql(
           db,
           "UPDATE character_inventory SET equipped=0, slot_index=0 WHERE id=" + boundInstanceId);
       assertDriftedBoundRowRejected(db, boundInstanceId, "equipped=0, slot_index=0");
@@ -384,13 +386,6 @@ public final class Loop15ImprintingSnapshotRegression {
       st.execute(
           "INSERT INTO ImprintingInfo(Id, BigImprintingTag) VALUES"
               + "('Imp_Small_A', ''), ('Imp_Small_B', '')");
-    }
-  }
-
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 

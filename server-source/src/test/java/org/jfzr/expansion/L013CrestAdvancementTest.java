@@ -4,6 +4,8 @@
 // 【安全修改指南】新增纹章星级、词条或协议字段时须同步扩展本用例并保持全部断言通过。
 package org.jfzr.expansion;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -284,7 +286,7 @@ public final class L013CrestAdvancementTest {
 
     // Paid reset (0x70E6) with insufficient gold rejected
     long savedGold = scalar(db, "SELECT gold FROM game_character WHERE id=1");
-    execSql(db, "UPDATE game_character SET gold=100 WHERE id=1");
+    executeSql(db, "UPDATE game_character SET gold=100 WHERE id=1");
     DispatchResult poorReset =
         L013CrestAdvancementHandler.dispatch(
             db, root, 1L, buildResetPacket("Crest_Star1"), FIXED_CLOCK, "reset-poor");
@@ -294,7 +296,7 @@ public final class L013CrestAdvancementTest {
     check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 100, "poor reset 0 gold spent");
 
     // Restore gold and execute paid reset (0x70E6)
-    execSql(db, "UPDATE game_character SET gold=" + savedGold + " WHERE id=1");
+    executeSql(db, "UPDATE game_character SET gold=" + savedGold + " WHERE id=1");
     long revBeforeReset = revision(db, 1L);
     long resetCost = L013CrestCurveTable.resetGoldCost(1);
     DispatchResult resetOk =
@@ -333,7 +335,7 @@ public final class L013CrestAdvancementTest {
   private static void testConcurrentReplayEnhanceAndGrowth(Database db, String root)
       throws Exception {
     // Prepare Crest_Star2 (2-star: maxEnhanceLevel=7, maxSlotGrowth=15) at enhance_level=6, slot0=14
-    execSql(
+    executeSql(
         db,
         "INSERT OR REPLACE INTO l013_crest_advancement("
             + "account_id,character_id,crest_id,star_tier,enhance_level,"
@@ -658,10 +660,10 @@ public final class L013CrestAdvancementTest {
             "INSERT INTO character_inventory(character_id,tab,slot_index,item_id,stack_count) VALUES"
                 + "(1,3,1,'Material_Crest_NormalGrowth',200),"
                 + "(1,3,2,'Material_Crest_AdvancedGrowth',200)")) {
-      execSql(db, sql);
+      executeSql(db, sql);
     }
     Phase9Endgame.install(db);
-    execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES(1,'P9_Essence',500)");
+    executeSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES(1,'P9_Essence',500)");
     CollectionPassiveService.invalidateAll();
   }
 
@@ -671,13 +673,6 @@ public final class L013CrestAdvancementTest {
         "SELECT coalesce((SELECT revision FROM p3_status_revision WHERE character_id="
             + characterId
             + "),0)");
-  }
-
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static long scalar(Database db, String sql) throws Exception {

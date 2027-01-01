@@ -6,6 +6,8 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -120,9 +122,9 @@ public final class StockPetAdoptLifecycleRegression {
   private static void verifyConfiguredJackpotGradesAndCustomSatiety() throws Exception {
     Path dbPath = Files.createTempFile("p19-adopt-jackpot-rules-", ".db");
     try (Database db = openStockDatabase(dbPath)) {
-      exec(db, "INSERT INTO p12_content_item_price(item_id,source_xml,grade,item_level,sell_price,buy_price,can_sell) "
+      executeSql(db, "INSERT INTO p12_content_item_price(item_id,source_xml,grade,item_level,sell_price,buy_price,can_sell) "
           + "VALUES ('P12_Pet_88','test.xml','LEGEND',1,0,500,0)");
-      exec(db, "INSERT INTO p12_content_shop_item(shop_entry_id,shop_id,output_item_id,category,price,stack_count,source_xml) "
+      executeSql(db, "INSERT INTO p12_content_shop_item(shop_entry_id,shop_id,output_item_id,category,price,stack_count,source_xml) "
           + "VALUES ('pet:88','fixture','P12_Pet_88','PET',500,1,'test.xml')");
       LifecycleRules customRules =
           new LifecycleRules(
@@ -155,13 +157,13 @@ public final class StockPetAdoptLifecycleRegression {
     try (Database db = openStockDatabase(dbPath)) {
       PetAndServantLifecycleService.ensureSchema(db);
       P12WaveStateDao dao = new P12WaveStateDao(db);
-      exec(db, "CREATE TRIGGER fail_pet_abort BEFORE INSERT ON p19_pet_instance "
+      executeSql(db, "CREATE TRIGGER fail_pet_abort BEFORE INSERT ON p19_pet_instance "
           + "BEGIN SELECT RAISE(ABORT, 'pet_instance_fail'); END");
       assertThrows(() -> P12StockSaveBridge.adoptPetFromShopAtomic(dao, CHAR_ID, 47), "p19_pet_instance ABORT 异常不得被吞掉");
       assertCleanStateAfterRollback(db);
-      exec(db, "DROP TRIGGER fail_pet_abort");
+      executeSql(db, "DROP TRIGGER fail_pet_abort");
 
-      exec(db, "CREATE TRIGGER fail_pet_ignore BEFORE INSERT ON p19_pet_instance BEGIN SELECT RAISE(IGNORE); END");
+      executeSql(db, "CREATE TRIGGER fail_pet_ignore BEFORE INSERT ON p19_pet_instance BEGIN SELECT RAISE(IGNORE); END");
       boolean caughtLifecycle = false;
       try {
         P12StockSaveBridge.adoptPetFromShopAtomic(dao, CHAR_ID, 47);
@@ -217,21 +219,21 @@ public final class StockPetAdoptLifecycleRegression {
   private static Database openStockDatabase(Path dbPath) throws Exception {
     Database db = new Database(dbPath.toString(), SoloBalance.VANILLA);
     P12ContentCatalogDao.applyContentSchema(db);
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT, account_id INTEGER NOT NULL, "
+    executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, name TEXT, account_id INTEGER NOT NULL, "
         + "level INTEGER NOT NULL DEFAULT 60, gold INTEGER NOT NULL, dia INTEGER NOT NULL, updated_at TEXT, delete_at TEXT)");
-    exec(db, "INSERT INTO game_character(id, name, account_id, level, gold, dia) VALUES (1, 'AdoptAlice', 101, 60, 1000000, 10000)");
-    exec(db, "CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
-    exec(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
-    exec(db, "INSERT INTO InventoryExtendLevelInfo(ExpandLevel, SlotSize, CashInventoryNumber, src_file) "
+    executeSql(db, "INSERT INTO game_character(id, name, account_id, level, gold, dia) VALUES (1, 'AdoptAlice', 101, 60, 1000000, 10000)");
+    executeSql(db, "CREATE TABLE character_inventory_expansion(character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+    executeSql(db, "CREATE TABLE InventoryExtendLevelInfo(ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+    executeSql(db, "INSERT INTO InventoryExtendLevelInfo(ExpandLevel, SlotSize, CashInventoryNumber, src_file) "
         + "VALUES (1, 32, 0, 'GeneralInfo_CN.xml')");
-    exec(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+    executeSql(db, "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
         + "slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
         + "item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL, item_row_id INTEGER DEFAULT 0, "
         + "grade TEXT NOT NULL DEFAULT 'RARE', durability REAL NOT NULL DEFAULT 100.0, stack_count INTEGER NOT NULL, "
         + "equipped INTEGER NOT NULL DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0)");
-    exec(db, "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL)");
-    exec(db, "INSERT INTO inventory_tab_map(tab_value, code, scope) VALUES (6, 'PET_TAB', 'ROLE')");
-    exec(db, "INSERT INTO p12_content_shop_item(shop_entry_id, shop_id, output_item_id, category, price, stack_count, source_xml) "
+    executeSql(db, "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY, code TEXT NOT NULL, scope TEXT NOT NULL)");
+    executeSql(db, "INSERT INTO inventory_tab_map(tab_value, code, scope) VALUES (6, 'PET_TAB', 'ROLE')");
+    executeSql(db, "INSERT INTO p12_content_shop_item(shop_entry_id, shop_id, output_item_id, category, price, stack_count, source_xml) "
         + "VALUES ('pet:47', 'fixture', 'P12_Pet_47', 'PET', 500, 1, 'test.xml')");
     return db;
   }
@@ -271,13 +273,6 @@ public final class StockPetAdoptLifecycleRegression {
     session.accountId(101L);
     session.characterId(charId);
     return session;
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static long queryLong(Database db, String sql) throws Exception {

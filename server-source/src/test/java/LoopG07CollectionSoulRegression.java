@@ -3,6 +3,8 @@
 // 【线程模型与不变量】单线程按域验证；严禁扣卡不升星、重复领奖、缓存脏读、灵魂越界或回滚资产丢失。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 G07 业务时同步扩展正反例；运行前先执行 python3 server-source/build.py。
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -63,13 +65,6 @@ public final class LoopG07CollectionSoulRegression {
         var rs = st.executeQuery(sql)) {
       check(rs.next(), "missing row for " + sql);
       return rs.getLong(1);
-    }
-  }
-
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 
@@ -157,53 +152,53 @@ public final class LoopG07CollectionSoulRegression {
   }
 
   private static void seedSchema(Database db) throws Exception {
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
             + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
             + " gold INTEGER NOT NULL DEFAULT 50000)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT,"
             + " character_id INTEGER NOT NULL, item_id TEXT NOT NULL,"
             + " stack_count INTEGER NOT NULL DEFAULT 1, slot_index INTEGER DEFAULT 0,"
             + " tab INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE p4_account_collection (account_id INTEGER NOT NULL,"
             + " category TEXT NOT NULL, collection_id TEXT NOT NULL,"
             + " PRIMARY KEY(account_id,category,collection_id))");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE account_login_card (account_id INTEGER NOT NULL, card_id TEXT NOT NULL,"
             + " count INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 0,"
             + " win_count INTEGER NOT NULL DEFAULT 0, draw_count INTEGER NOT NULL DEFAULT 0,"
             + " lose_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,card_id))");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE account_login_redraw_card (account_id INTEGER NOT NULL,"
             + " oid_card INTEGER NOT NULL, card_hash INTEGER NOT NULL, expiration_time TEXT,"
             + " redraw_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,oid_card))");
-    execSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
-    execSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT)");
-    execSql(
+    executeSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
+    executeSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT)");
+    executeSql(
         db,
         "CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT,"
             + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
     Phase9Endgame.install(db);
-    execSql(db, "INSERT INTO account VALUES (1,'alice'),(2,'bob')");
-    execSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000),(102,2,'HeroB',60,50000)");
-    execSql(db, "INSERT INTO RandomCardInfo VALUES ('Card_Alpha','LOW'),('Card_Beta','RARE')");
-    execSql(db, "INSERT INTO SoulInfo VALUES ('Soul_Fire','MIDDLE'),('Soul_Ice','RARE')");
-    execSql(
+    executeSql(db, "INSERT INTO account VALUES (1,'alice'),(2,'bob')");
+    executeSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000),(102,2,'HeroB',60,50000)");
+    executeSql(db, "INSERT INTO RandomCardInfo VALUES ('Card_Alpha','LOW'),('Card_Beta','RARE')");
+    executeSql(db, "INSERT INTO SoulInfo VALUES ('Soul_Fire','MIDDLE'),('Soul_Ice','RARE')");
+    executeSql(
         db,
         "INSERT INTO ItemInfo(Id,Grade,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
             + " ('Item_Soul_Fire','MIDDLE','SoulId','Soul_Fire'),"
             + " ('Crest_Item_A','MIDDLE','CrestId','Crest_A')");
-    execSql(
+    executeSql(
         db,
         "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab) VALUES"
             + " (101,'Item_Pet_1',1,10,1),(101,'Item_Pet_2',1,11,1),(101,'Item_Pet_3',1,12,1),"
@@ -234,13 +229,13 @@ public final class LoopG07CollectionSoulRegression {
         "wrong consume count for level 1->2");
 
     // Atomic rollback test: fail deck summary refresh mid-transaction -> neither count nor level changes
-    execSql(
+    executeSql(
         db,
         "CREATE TRIGGER abort_deck_summary BEFORE INSERT ON p9_card_deck_summary"
             + " BEGIN SELECT RAISE(ABORT,'simulated summary failure'); END");
     rejects(() -> Phase9WireCardCollection.upgradeCardStar(db, 1L, "Card_Alpha", 2, root),
         "star upgrade rollback on summary failure");
-    execSql(db, "DROP TRIGGER abort_deck_summary");
+    executeSql(db, "DROP TRIGGER abort_deck_summary");
     check(scalar(db, "SELECT count FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 5
             && scalar(db, "SELECT level FROM account_login_card WHERE account_id=1 AND card_id='Card_Alpha'") == 1,
         "card count and star level fully rolled back");
@@ -281,7 +276,7 @@ public final class LoopG07CollectionSoulRegression {
         "unknown card id not persisted");
 
     // 0x135B random card mint with empty text and grade filter; 0x7151 still requires exact Id
-    execSql(db, "INSERT INTO p9_traits(owner,k,v) VALUES(101,'points',20) ON CONFLICT(owner,k) DO UPDATE SET v=v+20");
+    executeSql(db, "INSERT INTO p9_traits(owner,k,v) VALUES(101,'points',20) ON CONFLICT(owner,k) DO UPDATE SET v=v+20");
     long totalBeforeRandom = scalar(db, "SELECT coalesce(sum(count),0) FROM account_login_card WHERE account_id=1");
     Packet emptyRandomCard = Phase9GameplayRouter.dispatch(game, wirePacket(0x135B, "", 1), null, 1, 2L);
     check(emptyRandomCard.body()[0] == 0, "0x135B empty text mints random card");
@@ -323,7 +318,7 @@ public final class LoopG07CollectionSoulRegression {
         "milestone below threshold");
 
     // Register 2/4 = 50% with combined atomic milestone payout rollback check
-    execSql(
+    executeSql(
         db,
         "CREATE TRIGGER abort_milestone_goods BEFORE INSERT ON p9_goods"
             + " BEGIN SELECT RAISE(ABORT,'simulated payout failure'); END");
@@ -331,7 +326,7 @@ public final class LoopG07CollectionSoulRegression {
         () -> Phase9WireEquipmentCollections.registerEntryAndClaimMilestones(
             db, root, 101L, Category.PET, "PetSet2", List.of(m50), 1000L),
         "combined register + milestone rollback on payout failure");
-    execSql(db, "DROP TRIGGER abort_milestone_goods");
+    executeSql(db, "DROP TRIGGER abort_milestone_goods");
     check(scalar(db, "SELECT count(*) FROM p4_account_collection WHERE account_id=1 AND collection_id='PetSet2'") == 0
             && scalar(db, "SELECT count(*) FROM p9_goods WHERE owner=101 AND item='P9_Essence'") == 0,
         "registration and milestone reward rolled back together");
@@ -387,7 +382,7 @@ public final class LoopG07CollectionSoulRegression {
     check(Double.valueOf(200.0).equals(b5.get("MaxHp")), "new collection entry reflected immediately");
 
     // Direct SQL write to p4_account_collection (simulating external writer) -> fingerprint detects change
-    execSql(db, "INSERT INTO p4_account_collection VALUES (1,'PET','PetSet4')");
+    executeSql(db, "INSERT INTO p4_account_collection VALUES (1,'PET','PetSet4')");
     Map<String, Double> b6 = CollectionPassiveService.bonuses(db, root, 101L);
     check(Double.valueOf(30.0).equals(b6.get("Defense")),
         "direct DB mutation auto-detected without stale cache");
@@ -401,12 +396,12 @@ public final class LoopG07CollectionSoulRegression {
 
   private static void testMultiCharacterAccountCacheSharing(Database db, String root)
       throws Exception {
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS p3_status_revision"
             + " (character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0)");
-    execSql(db, "INSERT INTO game_character VALUES (103,1,'HeroA2',60,50000)");
-    execSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES (101, 1), (103, 99)");
+    executeSql(db, "INSERT INTO game_character VALUES (103,1,'HeroA2',60,50000)");
+    executeSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES (101, 1), (103, 99)");
     CollectionPassiveService.invalidateAccount(1L);
 
     Map<String, Double> baseline = CollectionPassiveService.bonuses(db, root, 101L);
@@ -425,12 +420,12 @@ public final class LoopG07CollectionSoulRegression {
 
   private static void testCardDeckStatusRevisionInvalidation(Database db, String root)
       throws Exception {
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS account_vip"
             + " (account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0,"
             + " membership_expire TEXT)");
-    execSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES (101, 1), (102, 5), (103, 99)");
+    executeSql(db, "INSERT OR REPLACE INTO p3_status_revision VALUES (101, 1), (102, 5), (103, 99)");
 
     // 1. 装配卡组：同账号全部角色 p3_status_revision 递增，Phase3Gear.revision() 变化，其他账号不受影响
     Phase3Gear.Revision rev101BeforeEquip = Phase3Gear.revision(db, 101L);
@@ -480,7 +475,7 @@ public final class LoopG07CollectionSoulRegression {
 
     // 3. 触发器覆盖 p9_card_deck_summary 直接 UPDATE / DELETE
     long revBeforeUpdate = Phase3Gear.revision(db, 101L).sequence();
-    execSql(
+    executeSql(
         db,
         "UPDATE p9_card_deck_summary SET stat_value=stat_value+1"
             + " WHERE account_id=1 AND stat_key='total_wins'");
@@ -488,9 +483,9 @@ public final class LoopG07CollectionSoulRegression {
     check(revAfterUpdate > revBeforeUpdate, "直接 UPDATE p9_card_deck_summary 触发修订号递增");
 
     // 4. 兜底路径：旧库无触发器时，recordBattleOutcome / upgradeCardStar 仍通过 persistSummary 同事务推进修订号
-    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_INSERT");
-    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_UPDATE");
-    execSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_DELETE");
+    executeSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_INSERT");
+    executeSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_UPDATE");
+    executeSql(db, "DROP TRIGGER IF EXISTS p9_rev_card_deck_summary_DELETE");
     long rev101BeforeFallback = Phase3Gear.revision(db, 101L).sequence();
     long rev103BeforeFallback = Phase3Gear.revision(db, 103L).sequence();
     Phase9WireCardCollection.recordBattleOutcome(
@@ -502,14 +497,14 @@ public final class LoopG07CollectionSoulRegression {
 
     // 5. 事务回滚原子性：汇总写入失败回滚时 p3_status_revision 不漂移
     long revBeforeAbort = Phase3Gear.revision(db, 101L).sequence();
-    execSql(
+    executeSql(
         db,
         "CREATE TRIGGER abort_deck_rev_check BEFORE INSERT ON p9_card_deck_summary"
             + " BEGIN SELECT RAISE(ABORT,'simulated revision rollback'); END");
     rejects(
         () -> Phase9WireCardCollection.equipDeckSlot(db, 1L, 0, "Card_Alpha", root, 3001L),
         "卡组汇总写入失败应触发事务回滚");
-    execSql(db, "DROP TRIGGER abort_deck_rev_check");
+    executeSql(db, "DROP TRIGGER abort_deck_rev_check");
     check(
         Phase3Gear.revision(db, 101L).sequence() == revBeforeAbort,
         "卡组写事务回滚后 p3_status_revision 保持原值不漂移");
@@ -517,8 +512,8 @@ public final class LoopG07CollectionSoulRegression {
 
   private static void testDeckSummaryEqualSumSubstitution(Database db, String root)
       throws Exception {
-    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
-    execSql(
+    executeSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    executeSql(
         db,
         "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
             + " VALUES (1,'AttackPower',20.0,1)");
@@ -528,8 +523,8 @@ public final class LoopG07CollectionSoulRegression {
         "initial deck summary AttackPower=20 merged with pet AttackPower=25");
 
     // Equal count (1) and equal sum (20.0) key substitution without explicit invalidation
-    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
-    execSql(
+    executeSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    executeSql(
         db,
         "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
             + " VALUES (1,'MagicPower',20.0,1)");
@@ -539,8 +534,8 @@ public final class LoopG07CollectionSoulRegression {
         "equal-sum deck stat key swap detected without stale read");
 
     // Equal count (2) and equal sum (20.0) value redistribution without explicit invalidation
-    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
-    execSql(
+    executeSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    executeSql(
         db,
         "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
             + " VALUES (1,'AttackPower',10.0,1),(1,'MagicPower',10.0,1)");
@@ -548,8 +543,8 @@ public final class LoopG07CollectionSoulRegression {
     check(Double.valueOf(35.0).equals(split1.get("AttackPower"))
             && Double.valueOf(10.0).equals(split1.get("MagicPower")),
         "two-stat deck summary applied");
-    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
-    execSql(
+    executeSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    executeSql(
         db,
         "INSERT INTO p9_card_deck_summary(account_id,stat_key,stat_value,is_static_stat)"
             + " VALUES (1,'AttackPower',15.0,1),(1,'MagicPower',5.0,1)");
@@ -559,7 +554,7 @@ public final class LoopG07CollectionSoulRegression {
         "equal-sum value redistribution detected without stale read");
 
     // Clean up synthetic deck summary rows so downstream tests see clean state
-    execSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
+    executeSql(db, "DELETE FROM p9_card_deck_summary WHERE account_id=1 AND is_static_stat=1");
   }
 
   private static void testCacheSqlExceptionContract(String root) throws Exception {
@@ -567,9 +562,9 @@ public final class LoopG07CollectionSoulRegression {
     try (Database errDb =
         new Database(
             errDir.resolve("err.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
-      execSql(errDb, "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER)");
-      execSql(errDb, "INSERT INTO game_character VALUES (201, 10)");
-      execSql(errDb, "CREATE TABLE p9_card_deck_summary (broken_col INTEGER)");
+      executeSql(errDb, "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER)");
+      executeSql(errDb, "INSERT INTO game_character VALUES (201, 10)");
+      executeSql(errDb, "CREATE TABLE p9_card_deck_summary (broken_col INTEGER)");
 
       boolean threw = false;
       try {
@@ -580,13 +575,13 @@ public final class LoopG07CollectionSoulRegression {
       check(threw, "SQLException throws IllegalStateException instead of returning empty map");
 
       // Repair schema -> cache must not have been polluted with an empty result
-      execSql(errDb, "DROP TABLE p9_card_deck_summary");
-      execSql(
+      executeSql(errDb, "DROP TABLE p9_card_deck_summary");
+      executeSql(
           errDb,
           "CREATE TABLE p9_card_deck_summary (account_id INTEGER NOT NULL,"
               + " stat_key TEXT NOT NULL, stat_value REAL NOT NULL,"
               + " is_static_stat INTEGER NOT NULL DEFAULT 1)");
-      execSql(errDb, "INSERT INTO p9_card_deck_summary VALUES (10, 'AttackPower', 7.0, 1)");
+      executeSql(errDb, "INSERT INTO p9_card_deck_summary VALUES (10, 'AttackPower', 7.0, 1)");
       Map<String, Double> recovered = CollectionPassiveService.bonuses(errDb, root, 201L);
       check(Double.valueOf(7.0).equals(recovered.get("AttackPower")),
           "failed query did not pollute cache and recovered cleanly after DB fix");
@@ -630,13 +625,13 @@ public final class LoopG07CollectionSoulRegression {
 
     // Disassemble validation & rollback
     rejects(() -> Phase9WireSoulInventory.disassembleSouls(db, 101L, List.of(s0, s0)), "duplicate oid in batch");
-    execSql(
+    executeSql(
         db,
         "CREATE TRIGGER abort_soul_essence BEFORE UPDATE ON p9_goods"
             + " BEGIN SELECT RAISE(ABORT,'simulated essence failure'); END");
     rejects(() -> Phase9WireSoulInventory.disassembleSouls(db, 101L, List.of(s0, s1)),
         "disassemble rollback on essence credit failure");
-    execSql(db, "DROP TRIGGER abort_soul_essence");
+    executeSql(db, "DROP TRIGGER abort_soul_essence");
     check(scalar(db, "SELECT count(*) FROM p9_souls WHERE owner=101") == 3
             && Phase9WireSoulInventory.listSlots(db, 101L).size() == 3,
         "zero soul loss or slot drift on rollback");
@@ -702,36 +697,36 @@ public final class LoopG07CollectionSoulRegression {
   }
 
   private static void seedExtendedSchema(Database db) throws Exception {
-    execSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
-    execSql(
+    executeSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+    executeSql(
         db,
         "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
             + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
             + " gold INTEGER NOT NULL DEFAULT 50000)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT,"
             + " character_id INTEGER NOT NULL, item_id TEXT NOT NULL,"
             + " stack_count INTEGER NOT NULL DEFAULT 1, slot_index INTEGER DEFAULT 0,"
             + " tab INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, expire_time TEXT)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE p4_account_collection (account_id INTEGER NOT NULL,"
             + " category TEXT NOT NULL, collection_id TEXT NOT NULL,"
             + " PRIMARY KEY(account_id,category,collection_id))");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT,"
             + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
     Phase9Endgame.install(db);
-    execSql(db, "INSERT INTO account VALUES (1,'alice')");
-    execSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000)");
-    execSql(
+    executeSql(db, "INSERT INTO account VALUES (1,'alice')");
+    executeSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000)");
+    executeSql(
         db,
         "INSERT INTO ItemInfo(Id,Grade,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
             + " ('Crest_Item_A','MIDDLE','CrestId','Crest_A'),"
             + " ('Crest_Item_B','MIDDLE','CrestId','Crest_B')");
-    execSql(
+    executeSql(
         db,
         "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab,equipped,expire_time)"
             + " VALUES"
@@ -740,7 +735,7 @@ public final class LoopG07CollectionSoulRegression {
             + " (101,'Item_Pet_Eq',1,10,1,1,NULL),"
             + " (101,'Item_Pet_Exp',1,11,1,0,'2000-01-01 00:00:00'),"
             + " (101,'Item_Pet_Ok',1,12,1,0,'2099-01-01 00:00:00')");
-    execSql(db, "INSERT INTO p4_account_collection VALUES (1,'TRANSFORM','Transform_Hero')");
+    executeSql(db, "INSERT INTO p4_account_collection VALUES (1,'TRANSFORM','Transform_Hero')");
   }
 
   private static void testFallbackCrestSyncValidationAndAppearanceBounds(Path tmpDir)
@@ -839,16 +834,16 @@ public final class LoopG07CollectionSoulRegression {
 
   private static void testSoulSlotBackfillEnhanceAndSynthesis(Database db, String root)
       throws Exception {
-    execSql(db, "INSERT OR REPLACE INTO game_character VALUES (103,1,'HeroC',60,50000),(104,2,'HeroD',60,50000)");
-    execSql(db, "DELETE FROM character_inventory WHERE character_id IN (103,104)");
-    execSql(db, "DELETE FROM p9_goods WHERE owner IN (103,104)");
-    execSql(db, "DELETE FROM p9_souls WHERE owner IN (103,104)");
-    execSql(
+    executeSql(db, "INSERT OR REPLACE INTO game_character VALUES (103,1,'HeroC',60,50000),(104,2,'HeroD',60,50000)");
+    executeSql(db, "DELETE FROM character_inventory WHERE character_id IN (103,104)");
+    executeSql(db, "DELETE FROM p9_goods WHERE owner IN (103,104)");
+    executeSql(db, "DELETE FROM p9_souls WHERE owner IN (103,104)");
+    executeSql(
         db,
         "INSERT INTO character_inventory(character_id,item_id,stack_count,slot_index,tab)"
             + " VALUES (103,'Item_Soul_Fire',10,22,1)");
-    execSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (103,'P9_Essence',20)");
-    execSql(
+    executeSql(db, "INSERT INTO p9_goods(owner,item,n) VALUES (103,'P9_Essence',20)");
+    executeSql(
         db,
         "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES (103,'Soul_Fire',0,0,0)");
     long legacyOid = scalar(db, "SELECT oid FROM p9_souls WHERE owner=103");
@@ -872,7 +867,7 @@ public final class LoopG07CollectionSoulRegression {
         "0x4496 backfills legacy soul and syncs all 3 slots");
 
     // Untracked soul backfilled before storeSoulAtSlot checks target slot occupancy
-    execSql(
+    executeSql(
         db,
         "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES (103,'Soul_Fire',0,0,0)");
     rejects(() -> Phase9WireSoulInventory.storeSoulAtSlot(db, 103L, "Soul_Fire", 0, false, 3),
@@ -937,7 +932,7 @@ public final class LoopG07CollectionSoulRegression {
 
     // 256 historical untracked souls: read-only projection returns 256, 257th write rejected
     for (int i = 0; i < Phase9WireSoulInventory.MAX_SOUL_CAPACITY; i++) {
-      execSql(
+      executeSql(
           db,
           "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES (104,'Soul_Fire',0,0,0)");
     }

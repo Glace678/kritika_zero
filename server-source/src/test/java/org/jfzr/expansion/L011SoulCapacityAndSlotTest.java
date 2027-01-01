@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整 L011 容量/分页策略后同步增补正反例并执行全量编译与回归。
 package org.jfzr.expansion;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -28,13 +30,6 @@ public final class L011SoulCapacityAndSlotTest {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static long scalar(Database db, String sql) throws Exception {
@@ -66,14 +61,14 @@ public final class L011SoulCapacityAndSlotTest {
   }
 
   private static void seedSchema(Database db) throws Exception {
-    execSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
-    execSql(
+    executeSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+    executeSql(
         db,
         "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
             + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
             + " gold INTEGER NOT NULL DEFAULT 50000)");
-    execSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT)");
-    execSql(
+    executeSql(db, "CREATE TABLE SoulInfo (Id TEXT, Grade TEXT)");
+    executeSql(
         db,
         "CREATE TABLE p12_progression_state ("
             + "character_id INTEGER NOT NULL,"
@@ -83,15 +78,15 @@ public final class L011SoulCapacityAndSlotTest {
             + "updated_at INTEGER NOT NULL,"
             + "PRIMARY KEY (character_id, state_key))");
     Phase9Endgame.install(db);
-    execSql(db, "INSERT INTO account VALUES (1,'u1'),(2,'u2'),(3,'u3'),(4,'u4')");
-    execSql(
+    executeSql(db, "INSERT INTO account VALUES (1,'u1'),(2,'u2'),(3,'u3'),(4,'u4')");
+    executeSql(
         db,
         "INSERT INTO game_character VALUES"
             + " (101,1,'HeroDefault',60,50000),"
             + " (102,2,'HeroExpanded',60,50000),"
             + " (103,3,'HeroLegacy',60,50000),"
             + " (104,4,'HeroClamp',60,50000)");
-    execSql(db, "INSERT INTO SoulInfo VALUES ('Soul_Fire','MIDDLE'),('Soul_Ice','RARE')");
+    executeSql(db, "INSERT INTO SoulInfo VALUES ('Soul_Fire','MIDDLE'),('Soul_Ice','RARE')");
   }
 
   private static void testDefaultCapacity16AndRejection(Database db) throws Exception {
@@ -130,7 +125,7 @@ public final class L011SoulCapacityAndSlotTest {
 
   private static void testExpansionTo24DeltaFallbackAndClamp(Database db) throws Exception {
     long owner = 102L;
-    execSql(
+    executeSql(
         db,
         "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
             + " VALUES(102,'soul_capacity','SYNC',24,1000)");
@@ -158,7 +153,7 @@ public final class L011SoulCapacityAndSlotTest {
 
     // 回退 soul_capacity_delta 与上下界钳制验证
     long clampOwner = 104L;
-    execSql(
+    executeSql(
         db,
         "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
             + " VALUES(104,'soul_capacity_delta','DELTA',8,1000)");
@@ -166,7 +161,7 @@ public final class L011SoulCapacityAndSlotTest {
         L011SoulCapacityPolicy.resolveUnlockedCapacity(db, clampOwner) == 24,
         "缺失 soul_capacity 时回退 16 + soul_capacity_delta = 24");
 
-    execSql(
+    executeSql(
         db,
         "INSERT INTO p12_progression_state(character_id,state_key,state_value,level_value,updated_at)"
             + " VALUES(104,'soul_capacity','DIRTY',999,2000)");
@@ -174,7 +169,7 @@ public final class L011SoulCapacityAndSlotTest {
         L011SoulCapacityPolicy.resolveUnlockedCapacity(db, clampOwner) == 256,
         "超上限脏数据 999 钳制为 256");
 
-    execSql(
+    executeSql(
         db,
         "UPDATE p12_progression_state SET level_value=4 WHERE character_id=104 AND state_key='soul_capacity'");
     check(
@@ -186,7 +181,7 @@ public final class L011SoulCapacityAndSlotTest {
     long owner = 103L;
     // 预置 20 颗历史灵魂石（但未扩容，unlockedCapacity = 16）
     for (int i = 0; i < 20; i++) {
-      execSql(
+      executeSql(
           db,
           "INSERT INTO p9_souls(owner,kind,identified,equipped,lvl) VALUES(103,'Soul_Fire',1,"
               + (i == 0 ? 1 : 0)

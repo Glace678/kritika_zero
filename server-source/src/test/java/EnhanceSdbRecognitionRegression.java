@@ -3,6 +3,8 @@
  * 【线程模型与不变量】所有用例仅操作临时目录数据库，结束自动清理；拒收场景不得改动金币、装备等级或道具堆叠。
  * 【安全修改指南（供人类与轻量 AI 阅读）】新增 SDB 识别规则或约束字段时在此补充正反例与精简库回退断言。
  */
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -103,7 +105,7 @@ public final class EnhanceSdbRecognitionRegression {
   }
 
   private static void verifySdbProtectionAndRubyRunes(Database db) throws Exception {
-    exec(db, "UPDATE character_inventory SET enhance_level=10 WHERE id=10");
+    executeSql(db, "UPDATE character_inventory SET enhance_level=10 WHERE id=10");
     var tg10Fail =
         EnhanceSync.applyWithRunes(
             db, 1, 0, 0, 1, "EnhanceStone_2", Map.of(4, 1), true, new FixedRng(9999), List.of());
@@ -114,7 +116,7 @@ public final class EnhanceSdbRecognitionRegression {
             && tg10Fail.attempt().level() == 10,
         "TG10 fuse protects +10 weapon on failure");
 
-    exec(db, "UPDATE character_inventory SET enhance_level=11 WHERE id=10");
+    executeSql(db, "UPDATE character_inventory SET enhance_level=11 WHERE id=10");
     expectIllegalArg(
         () -> applyRune(db, 0, 0, 1, "EnhanceStone_2", Map.of(4, 1), true),
         "TG10 fuse must reject +11 weapon outside (10,10) range");
@@ -126,7 +128,7 @@ public final class EnhanceSdbRecognitionRegression {
         towerBead.protectedApplied() && !towerBead.downgraded() && towerBead.bonusBps() == 0,
         "trial tower protection bead protects +11 weapon without bonus bps");
 
-    exec(db, "UPDATE character_inventory SET enhance_level=15 WHERE id=11");
+    executeSql(db, "UPDATE character_inventory SET enhance_level=15 WHERE id=11");
     var rubyOk =
         EnhanceSync.applyWithRunes(
             db,
@@ -159,7 +161,7 @@ public final class EnhanceSdbRecognitionRegression {
         cnRubyOk.bonusBps() == 1200 && cnRubyOk.attempt().improved() && cnRubyOk.attempt().level() == 17,
         "CN_Cash_RubyRune_01_Bind reads 12 -> 1200 bps dynamically from SDB");
 
-    exec(db, "UPDATE character_inventory SET enhance_level=10 WHERE id=10");
+    executeSql(db, "UPDATE character_inventory SET enhance_level=10 WHERE id=10");
     expectIllegalArg(
         () -> applyRune(db, 0, 0, 1, "EnhanceStone_2", Map.of(6, 1), false),
         "RubyRune restricted to (15,16) must reject +10 weapon");
@@ -202,14 +204,14 @@ public final class EnhanceSdbRecognitionRegression {
   private static void testFailClosedAndRateUnitMonotonicity(Path dir) throws Exception {
     Path dbPath = dir.resolve("fail-closed-rates.db");
     try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
-      exec(
+      executeSql(
           db,
           "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
               + " EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT,"
               + " UsableInfo_UseEffect TEXT, UsableInfo_Params_key TEXT,"
               + " UsableInfo_Params_value TEXT, UsableInfo_TargetLimitItemLevel TEXT)");
-      exec(db, "CREATE TABLE EnhanceInfo(EnhanceLevel INTEGER PRIMARY KEY, SuccessRate REAL)");
-      exec(
+      executeSql(db, "CREATE TABLE EnhanceInfo(EnhanceLevel INTEGER PRIMARY KEY, SuccessRate REAL)");
+      executeSql(
           db,
           "INSERT INTO ItemInfo VALUES"
               + "(101,'EnhanceStone_BadRange','CONSUME_TAB','','','40','ENHANCE','','','10'),"
@@ -235,7 +237,7 @@ public final class EnhanceSdbRecognitionRegression {
               + "(123,'Rune_Rate100','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','100.0','(0, 0)'),"
               + "(124,'Rune_Rate150','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','150.0','(0, 0)'),"
               + "(125,'Rune_Bps750','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','BonusBps','750','(0, 0)')");
-      exec(
+      executeSql(
           db,
           "INSERT INTO EnhanceInfo VALUES(1, 1.0), (2, 2.0), (3, 50.0), (4, 100.0), (5, 150.0)");
 
@@ -351,7 +353,7 @@ public final class EnhanceSdbRecognitionRegression {
   }
 
   private static void seedFailClosedFixtures(Database db) throws Exception {
-    exec(
+    executeSql(
         db,
         "INSERT INTO ItemInfo VALUES"
             + "(40,'Sword_Lv70','EQUIPMENT_TAB','MAIN_WEAPON','true','70','','','',''),"
@@ -371,7 +373,7 @@ public final class EnhanceSdbRecognitionRegression {
             + "'SuccessRate','0.20','(0, 0)'),"
             + "(51,'CN_Cash_RubyRune_MatTab','MATERIAL_TAB','','','65','ENHANCE_ADD_RATE',"
             + "'AddSuccessRate','0.15','(0, 0)')");
-    exec(
+    executeSql(
         db,
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level,expire_time)"
@@ -481,19 +483,19 @@ public final class EnhanceSdbRecognitionRegression {
     Path dbPath = dir.resolve("minimal-fallback.db");
     Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()));
     try {
-      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
-      exec(
+      executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
+      executeSql(
           db,
           "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, EquipInfo_EquipPart TEXT,"
               + " EnhanceInfo_Enable TEXT, ItemLevel TEXT)");
-      exec(
+      executeSql(
           db,
           "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT,"
               + " slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT,"
               + " item_row_id INT, stack_count INT, equipped INT, tab INT, enhance_level INT DEFAULT 0)");
-      exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
-      exec(db, "INSERT INTO game_character VALUES(1, 500000)");
-      exec(
+      executeSql(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+      executeSql(db, "INSERT INTO game_character VALUES(1, 500000)");
+      executeSql(
           db,
           "INSERT INTO ItemInfo VALUES"
               + "(1,'Sword_Min','MAIN_WEAPON','true','40'),"
@@ -501,7 +503,7 @@ public final class EnhanceSdbRecognitionRegression {
               + "(3,'CN_Enhance_DestroyShield_TG10_01_Bind','','','40'),"
               + "(4,'CN_Cash_RubyRune_01_Bind','','','40'),"
               + "(5,'Reidentify_Lock_Protect_Stone','','','40')");
-      exec(
+      executeSql(
           db,
           "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
               + "item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level) VALUES"
@@ -587,22 +589,22 @@ public final class EnhanceSdbRecognitionRegression {
   }
 
   private static void seedFullSdbSchema(Database db) throws Exception {
-    exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
-    exec(
+    executeSql(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, gold INTEGER NOT NULL)");
+    executeSql(
         db,
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
             + " EquipInfo_EquipPart TEXT, EnhanceInfo_Enable TEXT, ItemLevel TEXT,"
             + " UsableInfo_UseEffect TEXT, UsableInfo_Params_key TEXT,"
             + " UsableInfo_Params_value TEXT, UsableInfo_TargetLimitItemLevel TEXT)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INT,"
             + " slot_key INT, slot_index INT, item_serial INT, item_serial_hi INT, item_id TEXT,"
             + " item_row_id INT, stack_count INT, equipped INT, tab INT,"
             + " enhance_level INT DEFAULT 0, expire_time TEXT DEFAULT '')");
-    exec(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
-    exec(db, "INSERT INTO game_character VALUES(1, 5000000)");
-    exec(
+    executeSql(db, "CREATE TABLE solo_enhance_blessing(instance_id INT PRIMARY KEY, character_id INT, misses INT)");
+    executeSql(db, "INSERT INTO game_character VALUES(1, 5000000)");
+    executeSql(
         db,
         "INSERT INTO ItemInfo VALUES"
             + "(1,'Sword_Lv40','EQUIPMENT_TAB','MAIN_WEAPON','true','40','','','',''),"
@@ -627,7 +629,7 @@ public final class EnhanceSdbRecognitionRegression {
             + "'ItemPackageId','PKG_RUNE','(0, 0)'),"
             + "(30,'CN_EnhanceStone_Fix10_100Per_01_Bind','CONSUME_TAB','','','40','FIXED_ENHANCE',"
             + "'TargetEnhanceLevel','10','(1, 70)')");
-    exec(
+    executeSql(
         db,
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,"
             + "item_serial_hi,item_id,item_row_id,stack_count,equipped,tab,enhance_level,expire_time)"
@@ -684,13 +686,6 @@ public final class EnhanceSdbRecognitionRegression {
       rejected = true;
     }
     check(rejected, message);
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static long queryLong(Database db, String sql) throws Exception {

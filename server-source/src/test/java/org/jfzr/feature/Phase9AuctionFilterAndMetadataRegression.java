@@ -5,11 +5,12 @@
 
 package org.jfzr.feature;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -56,13 +57,6 @@ public final class Phase9AuctionFilterAndMetadataRegression {
       throw new AssertionError("FAIL: " + msg);
     }
     assertions++;
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
   }
 
   private static Packet signed(int opcode, byte[] payload) {
@@ -180,23 +174,23 @@ public final class Phase9AuctionFilterAndMetadataRegression {
     try (Connection conn = db.open()) {
       EnchantService.ensureSchema(conn);
     }
-    exec(db, "INSERT INTO account(id,login,password_hash) VALUES (1,'seller','')");
-    exec(
+    executeSql(db, "INSERT INTO account(id,login,password_hash) VALUES (1,'seller','')");
+    executeSql(
         db,
         "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES "
             + "(1,1,0,'BladeSmith',1,70,50000)");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS ItemInfo ("
             + "row_id INTEGER PRIMARY KEY, Id TEXT, MarketCategory TEXT, ItemLevel INTEGER,"
             + " Grade TEXT, BindType TEXT, InventoryTab TEXT)");
-    exec(
+    executeSql(
         db,
         "INSERT INTO ItemInfo(row_id,Id,MarketCategory,ItemLevel,Grade,BindType,InventoryTab) VALUES "
             + "(10,'Weapon_Blade_01','Weapon',70,'RARE','NONE','EQUIP_TAB'),"
             + "(11,'Weapon_Blade_02','Weapon',65,'HIGH','NONE','EQUIP_TAB'),"
             + "(12,'bot_herb','Material',10,'LOW','NONE','MATERIAL_TAB')");
-    exec(
+    executeSql(
         db,
         "CREATE TABLE IF NOT EXISTS character_inventory ("
             + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
@@ -205,20 +199,20 @@ public final class Phase9AuctionFilterAndMetadataRegression {
             + "grade TEXT DEFAULT 'LOW', durability REAL DEFAULT 100, stack_count INTEGER DEFAULT 1,"
             + "equipped INTEGER DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0,"
             + "option_choice TEXT, expire_time TEXT, tab INTEGER NOT NULL DEFAULT 0)");
-    exec(
+    executeSql(
         db,
         "INSERT INTO character_inventory(id,character_id,slot_key,slot_index,item_serial,item_serial_hi,"
             + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
             + "(100,1,1,0,70001,0,'Weapon_Blade_01',10,'RARE',87.5,1,0,0,12,'AttackPower=150|CriticalRate=12.5|MaxHp'),"
             + "(101,1,2,1,70002,0,'Weapon_Blade_02',11,'HIGH',60.0,1,0,0,3,'DefensePower=40')");
-    exec(
+    executeSql(
         db,
         "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
             + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) VALUES "
             + "(1,100,0,'Enchant_Attack_Rare','Enchant_Attack_Rare','RARE','AttackPower','PLUS',45.0,0.0,0,1740000000),"
             + "(1,100,1,'Enchant_Crit_High','Enchant_Crit_High','HIGH','CriticalRate','PLUS',8.5,0.0,0,1740000000)");
     long epoch = FIXED_EPOCH_SEC / 1800L;
-    exec(
+    executeSql(
         db,
         "INSERT INTO p9_market(oid,epoch,item,price,stock) VALUES "
             + "(201," + epoch + ",'bot_herb',50,5)");

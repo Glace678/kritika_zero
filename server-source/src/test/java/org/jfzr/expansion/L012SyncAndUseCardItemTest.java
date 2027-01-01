@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 L012 钩子或 0x4FBB 规则后须先构建 server.jar 再运行本测试。
 package org.jfzr.expansion;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -56,13 +58,6 @@ public final class L012SyncAndUseCardItemTest {
         var rs = st.executeQuery(sql)) {
       check(rs.next(), "missing scalar row for " + sql);
       return rs.getLong(1);
-    }
-  }
-
-  private static void execSql(Database db, String sql) throws Exception {
-    try (Connection conn = db.open();
-        Statement st = conn.createStatement()) {
-      st.execute(sql);
     }
   }
 
@@ -199,13 +194,13 @@ public final class L012SyncAndUseCardItemTest {
     L012UseCardItemHandler handler = new L012UseCardItemHandler(hook, fixedClock);
 
     // 准备 ItemInfo 参数映射与背包测试样本
-    execSql(
+    executeSql(
         db,
         "INSERT INTO ItemInfo(row_id,Id,Grade,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
             + " (1,'Item_Pack_Alpha','LOW','CardId','Card_Alpha'),"
             + " (2,'Item_Pack_Beta','RARE','RandomCardId','Card_Beta'),"
             + " (3,'Item_Pack_Broken','LOW','CardId','Card_NotInRandomInfo')");
-    execSql(
+    executeSql(
         db,
         "INSERT INTO character_inventory(id,character_id,item_id,stack_count,slot_index,tab,"
             + "equipped,expire_time) VALUES"
@@ -333,37 +328,37 @@ public final class L012SyncAndUseCardItemTest {
   }
 
   private static void seedSchema(Database db) throws Exception {
-    execSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
-    execSql(
+    executeSql(db, "CREATE TABLE account (id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL)");
+    executeSql(
         db,
         "CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
             + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60,"
             + " gold INTEGER NOT NULL DEFAULT 50000)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE character_inventory (id INTEGER PRIMARY KEY AUTOINCREMENT,"
             + " character_id INTEGER NOT NULL, item_id TEXT NOT NULL,"
             + " stack_count INTEGER NOT NULL DEFAULT 1, slot_index INTEGER DEFAULT 0,"
             + " tab INTEGER DEFAULT 1, equipped INTEGER DEFAULT 0, expire_time TEXT)");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE p4_account_collection (account_id INTEGER NOT NULL,"
             + " category TEXT NOT NULL, collection_id TEXT NOT NULL,"
             + " PRIMARY KEY(account_id,category,collection_id))");
-    execSql(
+    executeSql(
         db,
         "CREATE TABLE account_login_card (account_id INTEGER NOT NULL, card_id TEXT NOT NULL,"
             + " count INTEGER NOT NULL DEFAULT 0, level INTEGER NOT NULL DEFAULT 0,"
             + " win_count INTEGER NOT NULL DEFAULT 0, draw_count INTEGER NOT NULL DEFAULT 0,"
             + " lose_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account_id,card_id))");
-    execSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
-    execSql(
+    executeSql(db, "CREATE TABLE RandomCardInfo (Id TEXT, Grade TEXT)");
+    executeSql(
         db,
         "CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT,"
             + " UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
     Phase9Endgame.install(db);
-    execSql(db, "INSERT INTO account VALUES (1,'alice')");
-    execSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000)");
-    execSql(db, "INSERT INTO RandomCardInfo VALUES ('Card_Alpha','LOW'),('Card_Beta','RARE')");
+    executeSql(db, "INSERT INTO account VALUES (1,'alice')");
+    executeSql(db, "INSERT INTO game_character VALUES (101,1,'HeroA',60,50000)");
+    executeSql(db, "INSERT INTO RandomCardInfo VALUES ('Card_Alpha','LOW'),('Card_Beta','RARE')");
   }
 }

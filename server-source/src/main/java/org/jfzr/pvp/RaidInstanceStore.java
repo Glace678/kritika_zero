@@ -999,27 +999,25 @@ final class RaidInstanceStore {
         rs.getLong(11), rs.getLong(12), rs.getInt(13));
   }
 
-  private static String memberSelectColumns(Connection conn) throws SQLException {
-    String dpsCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "village_dps")
-        ? "village_dps" : "0";
-    String opCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "over_power")
-        ? "over_power" : "0";
-    String logoutCol = org.jfzr.economy.TradeModels.columnExists(conn, "raid_member", "logout_time_ms")
-        ? "logout_time_ms" : "0";
-    return "raid_serial,character_id,account_id,player_name,class_type,level,"
-        + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at,"
-        + dpsCol + "," + opCol + "," + logoutCol;
-  }
+  // SQLite keeps the first column with a given name in a subquery. Real historical
+  // fields come first; the three zero aliases fill only fields missing from old rosters.
+  private static final String MEMBER_ROSTER_SELECT =
+      "SELECT raid_serial,character_id,account_id,player_name,class_type,level,"
+          + "party_index,is_ready,in_waiting_village,member_state,damage_dealt,joined_at,"
+          + "village_dps,over_power,logout_time_ms "
+          + "FROM (SELECT raid_member.*, 0 AS village_dps, 0 AS over_power,"
+          + " 0 AS logout_time_ms FROM raid_member)";
 
   static List<MemberRow> loadMembers(Connection conn, int raidSerial) throws SQLException {
-    String sql = "SELECT " + memberSelectColumns(conn)
-        + " FROM raid_member WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
+    String sql = MEMBER_ROSTER_SELECT
+        + " WHERE raid_serial=? ORDER BY joined_at ASC, character_id ASC";
     List<MemberRow> members = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {
+        MemberColumns columns = MemberColumns.from(rs);
         while (rs.next()) {
-          members.add(readMemberRow(rs));
+          members.add(columns.read(rs));
         }
       }
     }
@@ -1027,22 +1025,34 @@ final class RaidInstanceStore {
   }
 
   static MemberRow loadMember(Connection conn, int raidSerial, int characterId) throws SQLException {
-    String sql = "SELECT " + memberSelectColumns(conn)
-        + " FROM raid_member WHERE raid_serial=? AND character_id=?";
+    String sql = MEMBER_ROSTER_SELECT
+        + " WHERE raid_serial=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       ps.setInt(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? readMemberRow(rs) : null;
+        return rs.next() ? MemberColumns.from(rs).read(rs) : null;
       }
     }
   }
 
-  private static MemberRow readMemberRow(ResultSet rs) throws SQLException {
-    return new MemberRow(
-        rs.getInt(1), rs.getInt(2), rs.getLong(3), rs.getString(4), rs.getInt(5), rs.getInt(6),
-        rs.getInt(7), rs.getInt(8) != 0, rs.getInt(9) != 0, rs.getInt(10), rs.getLong(11),
-        rs.getLong(12), rs.getLong(13), rs.getInt(14), rs.getLong(15));
+  private record MemberColumns(boolean dps, boolean power, boolean logout) {
+    static MemberColumns from(ResultSet rows) throws SQLException {
+      // Old schemas matched the declared name exactly, not SQLite's case-insensitive spelling.
+      var names = rows.getMetaData();
+      return new MemberColumns(
+          "village_dps".equals(names.getColumnLabel(13)),
+          "over_power".equals(names.getColumnLabel(14)),
+          "logout_time_ms".equals(names.getColumnLabel(15)));
+    }
+
+    MemberRow read(ResultSet row) throws SQLException {
+      return new MemberRow(
+          row.getInt(1), row.getInt(2), row.getLong(3), row.getString(4), row.getInt(5), row.getInt(6),
+          row.getInt(7), row.getInt(8) != 0, row.getInt(9) != 0, row.getInt(10), row.getLong(11),
+          row.getLong(12), dps ? row.getLong(13) : 0, power ? row.getInt(14) : 0,
+          logout ? row.getLong(15) : 0);
+    }
   }
 
   static boolean updateRaidMeta(
