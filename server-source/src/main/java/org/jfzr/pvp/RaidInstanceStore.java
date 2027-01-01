@@ -321,14 +321,20 @@ final class RaidInstanceStore {
 
   static boolean addMemberDamage(Connection conn, int raidSerial, int characterId, long damage)
       throws SQLException {
-    String sql = "UPDATE raid_member SET damage_dealt = damage_dealt + ? "
+    if (damage <= 0L) {
+      return false;
+    }
+    long maxBefore = Long.MAX_VALUE - damage;
+    String sql = "UPDATE raid_member SET damage_dealt = CASE "
+        + "WHEN damage_dealt > ? THEN 9223372036854775807 ELSE damage_dealt + ? END "
         + "WHERE raid_serial=? AND character_id=? "
         + "AND EXISTS (SELECT 1 FROM raid_instance WHERE raid_serial=? AND state='IN_PROGRESS')";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, damage);
-      ps.setInt(2, raidSerial);
-      ps.setInt(3, characterId);
-      ps.setInt(4, raidSerial);
+      ps.setLong(1, maxBefore);
+      ps.setLong(2, damage);
+      ps.setInt(3, raidSerial);
+      ps.setInt(4, characterId);
+      ps.setInt(5, raidSerial);
       return ps.executeUpdate() == 1;
     }
   }

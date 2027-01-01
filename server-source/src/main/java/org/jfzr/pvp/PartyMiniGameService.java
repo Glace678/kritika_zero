@@ -711,16 +711,20 @@ public final class PartyMiniGameService {
       }
     }
     long lapMs = Math.max(1L, nowMillis - startedAt);
-    long limitMs = Math.max(1000L, limitSec * 1000L);
-    int speedBonus = lapMs < limitMs ? (int) ((limitMs - lapMs) / 1000L) : 0;
+    long limitMs = limitSec <= 0 ? 1000L : Math.max(1000L, (long) limitSec * 1000L);
+    long rawBonus = lapMs < limitMs ? (limitMs - lapMs) / 1000L : 0L;
+    int speedBonus = (int) Math.min((long) Integer.MAX_VALUE, Math.max(0L, rawBonus));
+    int maxScoreBefore = Integer.MAX_VALUE - speedBonus;
     try (PreparedStatement up = conn.prepareStatement(
-        "UPDATE minigame_player SET lap_time_ms=?, score=score+?, updated_at=? "
+        "UPDATE minigame_player SET lap_time_ms=?, "
+            + "score=CASE WHEN score > ? THEN 2147483647 ELSE score+? END, updated_at=? "
             + "WHERE match_id=? AND character_id=? AND lap_time_ms=0")) {
       up.setLong(1, lapMs);
-      up.setInt(2, speedBonus);
-      up.setLong(3, nowMillis);
-      up.setLong(4, matchId);
-      up.setInt(5, characterId);
+      up.setInt(2, maxScoreBefore);
+      up.setInt(3, speedBonus);
+      up.setLong(4, nowMillis);
+      up.setLong(5, matchId);
+      up.setInt(6, characterId);
       if (up.executeUpdate() != 1) {
         throw new BusinessRejectionException("Player goal already recorded: " + characterId);
       }
