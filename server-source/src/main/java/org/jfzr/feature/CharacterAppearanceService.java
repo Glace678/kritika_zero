@@ -18,10 +18,13 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
+import org.jfzr.util.TextSanitizer;
 
 /** Aggregates immutable character appearance views, quick presets, and AOI observer snapshots. */
 public final class CharacterAppearanceService {
   public static final int MAX_PRESETS = 8;
+  private static final int MAX_PRESET_NAME_CODE_POINTS = 32;
+  private static final int MAX_PRESET_NAME_UTF8_BYTES = MAX_PRESET_NAME_CODE_POINTS * 3;
   private static final String PRESET_TABLE = "p5_appearance_preset";
   private static final String CREATE_PRESET_TABLE_SQL =
       """
@@ -344,11 +347,13 @@ public final class CharacterAppearanceService {
   }
 
   private static String normalizePresetName(String name) {
-    if (name == null) {
+    if (name == null || TextSanitizer.hasDisallowedCodePoint(name)) {
       throw new IllegalArgumentException("Invalid appearance preset name");
     }
     String trimmed = name.trim();
-    if (trimmed.isEmpty() || trimmed.length() > 32) {
+    if (trimmed.isEmpty()
+        || !TextSanitizer.isValidText(
+            trimmed, MAX_PRESET_NAME_CODE_POINTS, MAX_PRESET_NAME_UTF8_BYTES)) {
       throw new IllegalArgumentException("Invalid appearance preset name");
     }
     return trimmed;
