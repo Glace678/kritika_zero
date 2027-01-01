@@ -467,13 +467,7 @@ public final class Database implements AutoCloseable {
       if (!characterColumns.isEmpty() && !characterColumns.contains("delete_at")) {
         statement.execute("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
       }
-      ensureCatalogIndex(
-          connection,
-          "game_character",
-          java.util.Set.of("name", "delete_at"),
-          "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name"
-              + " ON game_character(name) WHERE delete_at IS NULL");
-      ensureCaseInsensitiveActiveCharacterNameIndex(connection);
+      ensureUniqueIndexes(connection);
       ensureCatalogIndex(
           connection,
           "ClassInfo",
@@ -496,27 +490,65 @@ public final class Database implements AutoCloseable {
     }
   }
 
-  private static void ensureCaseInsensitiveActiveCharacterNameIndex(Connection connection)
+  private static void ensureUniqueIndexes(Connection connection) throws SQLException {
+    ensureUniqueIndexWithConflictGuard(
+        connection,
+        "account",
+        java.util.Set.of("login"),
+        "idx_account_login_nocase",
+        "SELECT LOWER(login), COUNT(*) FROM account GROUP BY LOWER(login) HAVING COUNT(*) > 1"
+            + " LIMIT 1",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_account_login_nocase ON account(LOWER(login))",
+        "存量账号大小写重名冲突");
+    ensureUniqueIndexWithConflictGuard(
+        connection,
+        "game_character",
+        java.util.Set.of("name", "delete_at"),
+        "idx_character_active_name",
+        "SELECT name, COUNT(*) FROM game_character WHERE delete_at IS NULL GROUP BY name"
+            + " HAVING COUNT(*) > 1 LIMIT 1",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name"
+            + " ON game_character(name) WHERE delete_at IS NULL",
+        "存量活跃角色重名冲突");
+    ensureUniqueIndexWithConflictGuard(
+        connection,
+        "game_character",
+        java.util.Set.of("name", "delete_at"),
+        "idx_character_active_name_nocase",
+        "SELECT LOWER(name), COUNT(*) FROM game_character WHERE delete_at IS NULL"
+            + " GROUP BY LOWER(name) HAVING COUNT(*) > 1 LIMIT 1",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name_nocase"
+            + " ON game_character(LOWER(name)) WHERE delete_at IS NULL",
+        "存量活跃角色大小写重名冲突");
+  }
+
+  private static void ensureUniqueIndexWithConflictGuard(
+      Connection connection,
+      String table,
+      java.util.Set<String> neededColumns,
+      String indexName,
+      String conflictQuery,
+      String createIndexSql,
+      String conflictSummary)
       throws SQLException {
-    if (!catalogColumns(connection, "game_character").containsAll(java.util.Set.of("name", "delete_at"))) {
+    if (!catalogColumns(connection, table).containsAll(neededColumns)) {
       return;
     }
-    String conflictSql =
-        "SELECT LOWER(name), COUNT(*) FROM game_character WHERE delete_at IS NULL "
-            + "GROUP BY LOWER(name) HAVING COUNT(*) > 1 LIMIT 1";
-    try (Statement statement = connection.createStatement();
-        ResultSet rows = statement.executeQuery(conflictSql)) {
-      if (rows.next()) {
-        log.warn(
-            "跳过创建 idx_character_active_name_nocase：检测到存量活跃角色大小写重名冲突"
-                + " (sample='{}', count={})，增量冲突仍由应用层 LOWER(name) 查重拦截",
-            rows.getString(1),
-            rows.getInt(2));
-        return;
+    try (Statement statement = connection.createStatement()) {
+      try (ResultSet rows = statement.executeQuery(conflictQuery)) {
+        if (rows.next()) {
+          log.warn(
+              "跳过创建唯一索引 {} (table={})：检测到{} (sample='{}', count={})；"
+                  + "增量冲突由应用层查重拦截，清理存量冲突后重启将自动补建唯一索引",
+              indexName,
+              table,
+              conflictSummary,
+              rows.getString(1),
+              rows.getInt(2));
+          return;
+        }
       }
-      statement.execute(
-          "CREATE UNIQUE INDEX IF NOT EXISTS idx_character_active_name_nocase"
-              + " ON game_character(LOWER(name)) WHERE delete_at IS NULL");
+      statement.execute(createIndexSql);
     }
   }
 
