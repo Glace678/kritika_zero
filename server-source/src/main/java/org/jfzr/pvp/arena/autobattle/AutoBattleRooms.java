@@ -27,6 +27,7 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.PvpMatchService;
+import org.jfzr.redteam.guards.L073_AutoBattleStateGuard;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
@@ -542,6 +543,7 @@ public final class AutoBattleRooms {
     body.done();
     String stage = AutoBattleRules.configured().stage(stageId);
     store.requireFree(actor.characterId());
+    L073_AutoBattleStateGuard.requireCanEnterOrCreateRoom(store.hasPendingReceipt(actor.characterId()));
     String sql = """
         INSERT INTO p14_auto_room(title,stage_id,owner_id,cost,battle_nonce) VALUES(?,?,?,?,?)
         ON CONFLICT(owner_id) DO NOTHING RETURNING id
@@ -557,6 +559,7 @@ public final class AutoBattleRooms {
     require(body.u16() == 1 && body.u16() == 0, "only public rooms are supported");
     body.done();
     store.requireFree(actor.characterId());
+    L073_AutoBattleStateGuard.requireCanEnterOrCreateRoom(store.hasPendingReceipt(actor.characterId()));
     RoomSql.Room room = store.room(number);
     require(room.seats().size() == 1, "room full");
     RoomSql.Seat owner = room.seats().getFirst();
@@ -614,7 +617,8 @@ public final class AutoBattleRooms {
       require(member.owner() && guest.name().equals(requested),
           "not the room owner or wrong target");
       require(!committed, "cannot kick after match committed");
-      require(!isPendingState(guest.state()) && !store.hasPendingReceipt(guest.character()),
+      require(!isPendingState(guest.state())
+              && !store.hasPendingReceiptForRoom(guest.character(), room.number()),
           "cannot kick with pending settlement receipt");
     }
     if (!kick && committed) {

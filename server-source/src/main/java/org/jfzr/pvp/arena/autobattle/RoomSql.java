@@ -504,6 +504,11 @@ final class RoomSql {
     return findPendingReceipt(characterId) != null;
   }
 
+  boolean hasPendingReceiptForRoom(int characterId, int roomId) throws SQLException {
+    PendingReceipt pending = findPendingReceipt(characterId);
+    return pending != null && pending.roomId() == roomId;
+  }
+
   void deletePendingReceipt(int characterId) throws SQLException {
     if (!hasTable("p14_auto_pending_receipt")) {
       return;
