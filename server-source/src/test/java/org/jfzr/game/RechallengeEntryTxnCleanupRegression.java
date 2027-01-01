@@ -18,6 +18,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +31,7 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.combat.BuffTickScheduler;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.MonsterLootDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.P12CombatReports;
@@ -51,6 +53,7 @@ public final class RechallengeEntryTxnCleanupRegression {
   private static final String STAGE_DAILY = "TestStageDaily";
   private static final String STAGE_MAZE = "TestStageMaze";
   private static final String STAGE_ENDGAME = "WorldBoss_Rech_01";
+  private static final String STAGE_EVENT_VAULT = "Event_GoldVault";
   private static final String TICKET_ID = "Item_Maze_Ticket_01";
   private static int assertions;
 
@@ -69,6 +72,7 @@ public final class RechallengeEntryTxnCleanupRegression {
       verifyOnlineGatesAndMissingTableFailClosed();
       verifyConcurrentRechallengeAntiReplay();
       verifyUniqueRunKeyAndCrossSubsystemCleanup();
+      verifyEventLimitRechallengeLinkage();
       System.out.println("RECHALLENGE_ENTRY_TXN_CLEANUP_REGRESSION OK (" + assertions + " assertions)");
     } finally {
       P12WaveRouter.shutdownAllBatchEngines();
@@ -113,17 +117,28 @@ public final class RechallengeEntryTxnCleanupRegression {
     P12WaveStateDao dao = new P12WaveStateDao(db);
     EmbeddedChannel ch = new EmbeddedChannel();
     Session hero = newOnlineSession("rech-daily", ch, 101, 9101L, 5101, STAGE_DAILY);
+    hero.dungeonRunId("daily-run-101");
+    seedGroundLootRow(db, 101, "daily-run-101", "Sector01", "Item_Test_Drop");
+    check(
+        !new MonsterLootDao(db).ground(101L, "daily-run-101", "Sector01").isEmpty(),
+        "ground loot exists for old runKey before 0xBDD4");
+    hero.combatPlayerHp(0.0);
     dao.upsertProgressionState(101, "stage_restart_ready", "READY", 1);
     var room1 = hero.stageRoom();
     check(rechallengeResult(ctx, hero) == 0, "daily maxDaily=1 allows first 0xBDD4");
     check(hero.stageRoom() != room1, "first daily 0xBDD4 resets room");
     check(queryFatigueSpent(db, 101) == 2, "first daily 0xBDD4 deducts 2 fatigue");
+    check(
+        new MonsterLootDao(db).ground(101L, "daily-run-101", "Sector01").isEmpty(),
+        "MonsterLootSync.purgeRunIfChanged purges old runKey ground loot on 0xBDD4");
 
+    hero.combatPlayerHp(0.0);
     dao.upsertProgressionState(101, "stage_restart_ready", "READY", 1);
     var room2 = hero.stageRoom();
     check(rechallengeResult(ctx, hero) == 1, "second 0xBDD4 rejected when maxDaily=1 exhausted");
     check(hero.stageRoom() == room2, "rejected daily 0xBDD4 does not reset room");
     check(queryFatigueSpent(db, 101) == 2, "rejected daily 0xBDD4 rolls back fatigue");
+    StageLobbyStateStore.forgetSession(101);
     ch.finishAndReleaseAll();
   }
 
@@ -131,15 +146,18 @@ public final class RechallengeEntryTxnCleanupRegression {
     P12WaveStateDao dao = new P12WaveStateDao(db);
     EmbeddedChannel ch = new EmbeddedChannel();
     Session hero = newOnlineSession("rech-endgame", ch, 102, 9102L, 5102, STAGE_ENDGAME);
+    hero.combatPlayerHp(0.0);
     dao.upsertProgressionState(102, "stage_restart_ready", "READY", 1);
     check(rechallengeResult(ctx, hero) == 0, "first SoloEndgame 0xBDD4 allowed within limit=1");
     check(queryFatigueSpent(db, 102) == 2, "first SoloEndgame 0xBDD4 deducts 2 fatigue");
 
+    hero.combatPlayerHp(0.0);
     dao.upsertProgressionState(102, "stage_restart_ready", "READY", 1);
     var roomBefore = hero.stageRoom();
     check(rechallengeResult(ctx, hero) == 1, "second SoloEndgame 0xBDD4 rejected at limit=1");
     check(hero.stageRoom() == roomBefore, "rejected SoloEndgame 0xBDD4 preserves room");
     check(queryFatigueSpent(db, 102) == 2, "rejected SoloEndgame 0xBDD4 rolls back fatigue");
+    StageLobbyStateStore.forgetSession(102);
     ch.finishAndReleaseAll();
   }
 
@@ -149,6 +167,7 @@ public final class RechallengeEntryTxnCleanupRegression {
     EmbeddedChannel ch = new EmbeddedChannel();
     Session hero = newOnlineSession("rech-maze", ch, 103, 9103L, 5103, STAGE_MAZE);
     hero.dungeonDifficulty(1);
+    hero.combatPlayerHp(0.0);
 
     // Case 1: has gold (500) & fatigue, but 0 tickets -> rejected, gold & fatigue untouched
     dao.upsertProgressionState(103, "stage_restart_ready", "READY", 1);
@@ -181,6 +200,7 @@ public final class RechallengeEntryTxnCleanupRegression {
         "successful maze 0xBDD4 deducts 100 gold, 1 ticket, and 2 fatigue atomically");
 
     // Case 4: ticket now exhausted -> rejected again without touching gold or fatigue
+    hero.combatPlayerHp(0.0);
     dao.upsertProgressionState(103, "stage_restart_ready", "READY", 1);
     var roomAfter = hero.stageRoom();
     check(rechallengeResult(ctx, hero) == 1, "maze 0xBDD4 rejected after ticket consumed");
@@ -188,6 +208,7 @@ public final class RechallengeEntryTxnCleanupRegression {
             && queryGold(db, 103) == 400L
             && queryFatigueSpent(db, 103) == 2,
         "exhausted ticket rejects without mutating room, gold, or fatigue");
+    StageLobbyStateStore.forgetSession(103);
     ch.finishAndReleaseAll();
   }
 
@@ -199,33 +220,64 @@ public final class RechallengeEntryTxnCleanupRegression {
       seedBasicFatigueTables(db, 201, 20);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Session hero = newOnlineSession("rech-gates", ch, 201, 9201L, 5201, "Ep01Village01");
+      hero.combatPlayerHp(0.0);
       dao.upsertProgressionState(201, "stage_restart_ready", "READY", 1);
 
-      // 1. Town rejected even with stage_restart_ready=1
+      // 1. Town rejected even with stage_restart_ready=1 and HP=0
       check(dispatchRechallengeResult(db, hero) == 1, "online 0xBDD4 rejected in town");
       check(queryFatigueSpent(db, 201) == 0, "town rejection deducts no fatigue");
 
-      // 2. Combat dungeon but NOT settled and stage_restart_ready=0 -> rejected
+      // 2. Combat dungeon NOT settled and alive: both 0x2A96(1) and 0xBDD4 rejected even if stage_restart_ready=1
       hero.currentStage("Ep05Stage01");
+      hero.dungeonRunId("unsettled-run-201");
+      hero.combatPlayerHp(100.0);
       dao.upsertProgressionState(201, "stage_restart_ready", "RESET", 0);
       var unsettledRoom = hero.stageRoom();
+      Map<String, Object> badReady =
+          dispatchAndDecode(
+              db, hero, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(1).toByteArray());
+      check(
+          ((Number) badReady.get("Result")).intValue() == 1
+              && ((Number) badReady.get("ReadyState")).intValue() == 0
+              && dao.loadProgressionLevel(201, "stage_restart_ready", 0) == 0,
+          "online 0x2A96(1) rejected when room unsettled and player alive");
+      dao.upsertProgressionState(201, "stage_restart_ready", "READY", 1);
       check(dispatchRechallengeResult(db, hero) == 1,
-          "online 0xBDD4 rejected when room unsettled and stage_restart_ready=0");
-      check(hero.stageRoom() == unsettledRoom && queryFatigueSpent(db, 201) == 0,
-          "unsettled rejection preserves room and fatigue");
+          "online 0xBDD4 rejected when room unsettled and player alive even with stage_restart_ready=1");
+      check(hero.stageRoom() == unsettledRoom
+              && "unsettled-run-201".equals(hero.dungeonRunId())
+              && queryFatigueSpent(db, 201) == 0,
+          "unsettled rejection preserves room, dungeonRunId, and fatigue");
 
       // 3. Settled combat room allows 0xBDD4 even with stage_restart_ready=0
+      dao.upsertProgressionState(201, "stage_restart_ready", "RESET", 0);
       bindBossSectorForSettlement(hero, dir);
       hero.stageRoom().combat().setBossSerial(9902);
-      hero.stageRoom().combat().onActorDestroyed(hero, 9902);
+      hero.stageRoom().combat().onMonsterDeath(hero, 9902);
       check(hero.stageRoom().combat().settlementDone(), "combat room marked settled");
       check(dispatchRechallengeResult(db, hero) == 0,
           "online 0xBDD4 allowed when combat room is settled");
       check(hero.stageRoom() != unsettledRoom && queryFatigueSpent(db, 201) == 2,
           "settled 0xBDD4 resets room and deducts fatigue");
 
+      // 3b. Explicit death terminal state (combatPlayerHp == 0.0) allows 0x2A96(1) and 0xBDD4
+      hero.combatPlayerHp(0.0);
+      Map<String, Object> deadReady =
+          dispatchAndDecode(
+              db, hero, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(1).toByteArray());
+      check(
+          ((Number) deadReady.get("Result")).intValue() == 0
+              && ((Number) deadReady.get("ReadyState")).intValue() == 1,
+          "online 0x2A96(1) allowed when player is dead (combatPlayerHp == 0.0)");
+      var roomBeforeDeathRech = hero.stageRoom();
+      check(dispatchRechallengeResult(db, hero) == 0,
+          "online 0xBDD4 allowed when player is dead (combatPlayerHp == 0.0)");
+      check(hero.stageRoom() != roomBeforeDeathRech && queryFatigueSpent(db, 201) == 4,
+          "death-state 0xBDD4 resets room and deducts fatigue");
+
       // 4. Missing character_fatigue table -> online Fail-Closed
       execSql(db, "DROP TABLE character_fatigue");
+      hero.combatPlayerHp(0.0);
       dao.upsertProgressionState(201, "stage_restart_ready", "READY", 1);
       var roomBeforeDrop = hero.stageRoom();
       check(dispatchRechallengeResult(db, hero) == 1,
@@ -233,6 +285,7 @@ public final class RechallengeEntryTxnCleanupRegression {
       check(hero.stageRoom() == roomBeforeDrop,
           "missing fatigue table rejection preserves room");
     } finally {
+      StageLobbyStateStore.forgetSession(201);
       ch.finishAndReleaseAll();
       deleteRecursive(dir);
     }
@@ -247,6 +300,7 @@ public final class RechallengeEntryTxnCleanupRegression {
       seedBasicFatigueTables(db, 301, 2); // Only enough fatigue (2) for 1 rechallenge (cost=2)
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Session hero = newOnlineSession("rech-conc", ch, 301, 9301L, 5301, "Ep05Stage01");
+      hero.combatPlayerHp(0.0);
       dao.upsertProgressionState(301, "stage_restart_ready", "READY", 1);
 
       CountDownLatch ready = new CountDownLatch(2);
@@ -340,16 +394,23 @@ public final class RechallengeEntryTxnCleanupRegression {
       check(!testBuffs.activeBuffs(5401, nowMs).isEmpty() && !testBuffs.activeFloors(nowMs).isEmpty(),
           "buff and floor active before rechallenge");
 
-      // 4. Open active hunting session in g12_npc_hunting_session
-      StageEventLimitStore.configureStageLimitRule(dao, "Ep05Stage01", 5, 10, true, 1);
-      byte[] startEventBody = new PacketWriter().bytes(RoleListBuilder.wstr("Ep05Stage01")).toByteArray();
+      // 4. Open active hunting session via StageInfo fallback (non-event-rule stage)
+      byte[] startEventBody =
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_START_EVENT_STAGE,
+              new PacketWriter().bytes(RoleListBuilder.wstr("Ep05Stage01")).toByteArray(),
+              1);
       Map<String, Object> ev1 =
           dispatchAndDecode(db, hero, P12CombatStageService.OP_START_EVENT_STAGE, startEventBody);
       check(Boolean.TRUE.equals(ev1.get("IsValidationPass")), "hunting session opened before rechallenge");
 
-      // 5. Execute legal 0xBDD4 rechallenge
+      // 5. Execute legal 0xBDD4 rechallenge (death terminal state)
+      hero.combatPlayerHp(0.0);
       dao.upsertProgressionState(401, "stage_restart_ready", "READY", 1);
       check(dispatchRechallengeResult(db, hero) == 0, "cleanup test 0xBDD4 succeeds");
+      check(
+          StageLobbyStateStore.isRechallengeLockTracked(401),
+          "RECHALLENGE_LOCKS tracks characterId after 0xBDD4");
 
       // Verify new unique dungeonRunId & non-colliding runKey
       String newRunId = hero.dungeonRunId();
@@ -383,15 +444,143 @@ public final class RechallengeEntryTxnCleanupRegression {
           "run 2 0x2997 intrusion succeeds without colliding with run 1");
       check(countIntrusionRows(db, 401) == 2,
           "g12_stage_intrusion_run holds 2 distinct run_key rows across rechallenge");
+
+      // Verify forgetSession removes RECHALLENGE_LOCKS entry
+      StageLobbyStateStore.forgetSession(401);
+      check(
+          !StageLobbyStateStore.isRechallengeLockTracked(401),
+          "forgetSession removes characterId from RECHALLENGE_LOCKS");
     } finally {
+      StageLobbyStateStore.forgetSession(401);
       P12CombatReports.bindDefaultBuffScheduler(new BuffTickScheduler(null, null));
       ch.finishAndReleaseAll();
       deleteRecursive(dir);
     }
   }
 
+  private static void verifyEventLimitRechallengeLinkage() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-rech-event-");
+    Database db = new Database(dir.resolve("event.db").toString(), new SoloBalance(true, 0, 0, 0, 1, 1, 0));
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Instant fixedNow = Instant.parse("2026-12-30T10:00:00Z");
+    StageEventLimitStore.useClock(Clock.fixed(fixedNow, ZoneOffset.UTC));
+    try {
+      seedBasicFatigueTables(db, 501, 20);
+      execSql(db,
+          "CREATE TABLE IF NOT EXISTS StageInfo (Id TEXT PRIMARY KEY, StageType TEXT, MaxDailyPlayCount TEXT)",
+          "INSERT OR REPLACE INTO StageInfo(Id, StageType, MaxDailyPlayCount) VALUES('"
+              + STAGE_EVENT_VAULT
+              + "', 'STAGE', '0')");
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      StageEventLimitStore.configureStageLimitRule(dao, STAGE_EVENT_VAULT, 2, 10, true, 1);
+
+      Session hero = newOnlineSession("rech-event", ch, 501, 9501L, 5501, STAGE_EVENT_VAULT);
+      hero.dungeonRunId("event-run-501-1");
+
+      // 1. First entry via 0x81A0 consumes 1/2 daily quota
+      byte[] startBody =
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_START_EVENT_STAGE,
+              new PacketWriter().bytes(RoleListBuilder.wstr(STAGE_EVENT_VAULT)).toByteArray(),
+              1);
+      Map<String, Object> startReply =
+          dispatchAndDecode(db, hero, P12CombatStageService.OP_START_EVENT_STAGE, startBody);
+      check(Boolean.TRUE.equals(startReply.get("IsValidationPass")), "0x81A0 consumes first Event_GoldVault entry");
+      var snap1 = StageEventLimitStore.listAccountLimits(dao, 9501L, fixedNow);
+      check(
+          snap1.dailyUsed().getOrDefault(STAGE_EVENT_VAULT, 0) == 1
+              && "ACTIVE".equals(queryHuntingState(db, 501)),
+          "after 0x81A0 daily usage=1 and hunting session ACTIVE");
+
+      // 2. Second entry via 0xBDD4 (solo zero fatigue, MaxDailyPlayCount=0) consumes 2/2 daily quota
+      hero.combatPlayerHp(0.0);
+      var roomBeforeRech1 = hero.stageRoom();
+      check(dispatchRechallengeResult(db, hero) == 0, "first Event_GoldVault 0xBDD4 succeeds");
+      var snap2 = StageEventLimitStore.listAccountLimits(dao, 9501L, fixedNow);
+      check(
+          hero.stageRoom() != roomBeforeRech1
+              && !"event-run-501-1".equals(hero.dungeonRunId())
+              && snap2.dailyUsed().getOrDefault(STAGE_EVENT_VAULT, 0) == 2
+              && snap2.weeklyUsed().getOrDefault(STAGE_EVENT_VAULT, 0) == 2
+              && "ACTIVE".equals(queryHuntingState(db, 501)),
+          "Event_GoldVault 0xBDD4 increments usage to 2 and keeps new hunting session ACTIVE");
+
+      // 3. Third entry via 0xBDD4 rejected because daily limit=2 exhausted
+      hero.combatPlayerHp(0.0);
+      var roomBeforeRech2 = hero.stageRoom();
+      String runBeforeRech2 = hero.dungeonRunId();
+      check(dispatchRechallengeResult(db, hero) == 1, "third Event_GoldVault 0xBDD4 rejected at limit=2");
+      var snap3 = StageEventLimitStore.listAccountLimits(dao, 9501L, fixedNow);
+      check(
+          hero.stageRoom() == roomBeforeRech2
+              && runBeforeRech2.equals(hero.dungeonRunId())
+              && snap3.dailyUsed().getOrDefault(STAGE_EVENT_VAULT, 0) == 2,
+          "rejected Event_GoldVault 0xBDD4 preserves room, runId, and usage=2");
+
+      StageLobbyStateStore.forgetSession(501);
+      check(!StageLobbyStateStore.isRechallengeLockTracked(501), "forgetSession clears lock for event hero");
+    } finally {
+      StageLobbyStateStore.forgetSession(501);
+      StageEventLimitStore.resetClock();
+      P12WaveRouter.shutdownBatchEngine(db);
+      ch.finishAndReleaseAll();
+      deleteRecursive(dir);
+    }
+  }
+
+  private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    body[payload.length] = (byte) sequence;
+    byte[] frame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
+    int checksum = 0;
+    for (int offset = 0; offset < frame.length - 2; offset++) {
+      checksum ^= Byte.toUnsignedInt(frame[offset]) << 8;
+      for (int bit = 0; bit < Byte.SIZE; bit++) {
+        int poly = (checksum & 0x8000) == 0 ? 0 : 0x8005;
+        checksum = ((checksum << 1) ^ poly) & 0xFFFF;
+      }
+    }
+    body[payload.length + 1] = (byte) (checksum >>> 8);
+    body[payload.length + 2] = (byte) checksum;
+    return body;
+  }
+
+  private static void seedGroundLootRow(
+      Database db, int charId, String runId, String sector, String itemId) throws Exception {
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS monster_ground_loot("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+            + "run_id TEXT NOT NULL, sector_id TEXT NOT NULL, npc_serial INTEGER NOT NULL, "
+            + "ordinal INTEGER NOT NULL, run_serial INTEGER, item_id TEXT NOT NULL, "
+            + "quantity INTEGER NOT NULL, gold INTEGER NOT NULL, grade TEXT NOT NULL, "
+            + "status_xml TEXT NOT NULL, x REAL NOT NULL, y REAL NOT NULL, z REAL NOT NULL, "
+            + "npc_rank INTEGER NOT NULL, enhance_level INTEGER NOT NULL DEFAULT 0, "
+            + "state TEXT NOT NULL DEFAULT 'GROUND', "
+            + "inventory_id INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+        "CREATE TABLE IF NOT EXISTS monster_ground_status("
+            + "loot_id INTEGER NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL, "
+            + "source TEXT NOT NULL DEFAULT 'monster-loot', PRIMARY KEY(loot_id, status_key))",
+        "CREATE TABLE IF NOT EXISTS monster_loot_death("
+            + "character_id INTEGER NOT NULL, run_id TEXT NOT NULL, sector_id TEXT NOT NULL, "
+            + "npc_serial INTEGER NOT NULL, PRIMARY KEY(character_id, run_id, sector_id, npc_serial))",
+        "INSERT INTO monster_ground_loot("
+            + "character_id, run_id, sector_id, npc_serial, ordinal, item_id, quantity, gold, "
+            + "grade, status_xml, x, y, z, npc_rank, state"
+            + ") VALUES("
+            + charId
+            + ", '"
+            + runId
+            + "', '"
+            + sector
+            + "', 9901, 0, '"
+            + itemId
+            + "', 1, 0, 'NORMAL', '', 0.0, 0.0, 0.0, 0, 'GROUND')");
+  }
+
   private static int rechallengeResult(GameContext ctx, Session session) {
     EmbeddedChannel ch = (EmbeddedChannel) session.channel();
+    ctx.sessions().claimAccountOwnership(session);
     while (ch.readOutbound() != null) {
       // drain
     }
@@ -428,7 +617,7 @@ public final class RechallengeEntryTxnCleanupRegression {
 
   private static Session newOnlineSession(
       String id, EmbeddedChannel ch, int charId, long accountId, int serial, String stage) {
-    Session s = new Session(id, ch, null);
+    Session s = new Session(id, ch, org.jfzr.session.Stage.GAME);
     s.characterId(charId);
     s.accountId(accountId);
     s.playerSerial(serial);

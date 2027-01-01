@@ -557,6 +557,118 @@ public final class StageEventLimitStore {
     }
   }
 
+  enum RechallengeEventLimitStatus {
+    NOT_CONFIGURED,
+    ALLOWED,
+    REJECTED
+  }
+
+  static boolean hasConfiguredEventLimitRule(Connection conn, String stageContext)
+      throws SQLException {
+    if (conn == null || stageContext == null || stageContext.isBlank()) {
+      return false;
+    }
+    return loadExplicitRule(conn, stageContext.trim()) != null;
+  }
+
+  static RechallengeEventLimitStatus precheckEventLimitForRechallenge(
+      P12WaveStateDao dao, int characterId, Session clientSession, String stageContext) {
+    if (dao == null
+        || dao.database() == null
+        || characterId <= 0
+        || stageContext == null
+        || stageContext.isBlank()) {
+      return RechallengeEventLimitStatus.NOT_CONFIGURED;
+    }
+    String trimmed = stageContext.trim();
+    Instant now = clock.instant();
+    String today = dayKey(now);
+    String thisWeek = weekKey(now);
+    try (Connection conn = dao.database().open()) {
+      LimitRule rule = loadExplicitRule(conn, trimmed);
+      if (rule == null) {
+        return RechallengeEventLimitStatus.NOT_CONFIGURED;
+      }
+      if (!rule.enabled() || !meetsCharacterLevel(conn, characterId, rule.minLevel())) {
+        return RechallengeEventLimitStatus.REJECTED;
+      }
+      long accountId = resolveAccountIdSafe(conn, clientSession, characterId);
+      if (accountId == UNRESOLVED_ACCOUNT_ID) {
+        return RechallengeEventLimitStatus.REJECTED;
+      }
+      if (!tableExists(conn, "g12_account_stage_limit_usage")) {
+        return RechallengeEventLimitStatus.ALLOWED;
+      }
+      if (isQuotaExhausted(conn, accountId, rule, today, thisWeek)) {
+        return RechallengeEventLimitStatus.REJECTED;
+      }
+      return RechallengeEventLimitStatus.ALLOWED;
+    } catch (SQLException failure) {
+      log.warn(
+          "[event-stage] rechallenge precheck failed char={} stage={}: {}",
+          characterId,
+          trimmed,
+          failure.getMessage());
+      return RechallengeEventLimitStatus.REJECTED;
+    }
+  }
+
+  static boolean tryConsumeEventLimitForRechallenge(
+      P12WaveStateDao dao, int characterId, Session clientSession, String stageContext) {
+    if (dao == null
+        || dao.database() == null
+        || characterId <= 0
+        || stageContext == null
+        || stageContext.isBlank()) {
+      return false;
+    }
+    String trimmed = stageContext.trim();
+    Instant now = clock.instant();
+    String today = dayKey(now);
+    String thisWeek = weekKey(now);
+    long nowMs = now.toEpochMilli();
+    return Boolean.TRUE.equals(
+        dao.runAtomic(
+            true,
+            conn -> {
+              LimitRule rule = loadExplicitRule(conn, trimmed);
+              if (rule == null) {
+                return true;
+              }
+              ensureSchema(conn);
+              if (!rule.enabled() || !meetsCharacterLevel(conn, characterId, rule.minLevel())) {
+                return false;
+              }
+              long accountId = resolveAccountIdSafe(conn, clientSession, characterId);
+              if (accountId == UNRESOLVED_ACCOUNT_ID) {
+                return false;
+              }
+              if (isQuotaExhausted(conn, accountId, rule, today, thisWeek)) {
+                return false;
+              }
+              String canonicalKey = rule.stageKey();
+              archiveHuntingSessionState(conn, characterId, STATE_ENDED, nowMs);
+              incrementUsage(conn, accountId, canonicalKey, PERIOD_DAILY, today, nowMs);
+              incrementUsage(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek, nowMs);
+              openHuntingSession(conn, characterId, canonicalKey, nowMs);
+              incrementProgressionLevelAtomic(
+                  conn, characterId, "event_stage_runs", canonicalKey, 1, nowMs);
+              return true;
+            }));
+  }
+
+  private static boolean isQuotaExhausted(
+      Connection conn, long accountId, LimitRule rule, String today, String thisWeek)
+      throws SQLException {
+    String canonicalKey = rule.stageKey();
+    int dailyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_DAILY, today);
+    if (rule.dailyLimit() > 0 && dailyUsed >= rule.dailyLimit()) {
+      return true;
+    }
+    int weeklyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek);
+    return rule.weeklyLimit() > 0 && weeklyUsed >= rule.weeklyLimit();
+  }
+
   private static boolean tryConsumeEventEntryAtomic(
       Connection conn,
       long accountId,
@@ -573,15 +685,10 @@ public final class StageEventLimitStore {
         || hasActiveHuntingSession(conn, characterId, clientSession, nowMs)) {
       return false;
     }
+    if (isQuotaExhausted(conn, accountId, rule, today, thisWeek)) {
+      return false;
+    }
     String canonicalKey = rule.stageKey();
-    int dailyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_DAILY, today);
-    if (rule.dailyLimit() > 0 && dailyUsed >= rule.dailyLimit()) {
-      return false;
-    }
-    int weeklyUsed = loadUsageCount(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek);
-    if (rule.weeklyLimit() > 0 && weeklyUsed >= rule.weeklyLimit()) {
-      return false;
-    }
     incrementUsage(conn, accountId, canonicalKey, PERIOD_DAILY, today, nowMs);
     incrementUsage(conn, accountId, canonicalKey, PERIOD_WEEKLY, thisWeek, nowMs);
     openHuntingSession(conn, characterId, canonicalKey, nowMs);
@@ -589,7 +696,10 @@ public final class StageEventLimitStore {
     return true;
   }
 
-  private static LimitRule loadRule(Connection conn, String stageKey) throws SQLException {
+  private static LimitRule loadExplicitRule(Connection conn, String stageKey) throws SQLException {
+    if (!tableExists(conn, "g12_account_stage_limit_rule")) {
+      return null;
+    }
     String sql =
         "SELECT stage_key, daily_limit, weekly_limit, enabled, min_level "
             + "FROM g12_account_stage_limit_rule "
@@ -604,6 +714,14 @@ public final class StageEventLimitStore {
               rs.getString(1), rs.getInt(2), rs.getInt(3), rs.getInt(4) != 0, rs.getInt(5));
         }
       }
+    }
+    return null;
+  }
+
+  private static LimitRule loadRule(Connection conn, String stageKey) throws SQLException {
+    LimitRule explicit = loadExplicitRule(conn, stageKey);
+    if (explicit != null) {
+      return explicit;
     }
     String stageInfoKey = lookupRegisteredStageInStageInfo(conn, stageKey);
     if (stageInfoKey != null) {

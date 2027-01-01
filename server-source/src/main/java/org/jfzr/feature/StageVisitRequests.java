@@ -10,8 +10,15 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Clock;
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,6 +34,7 @@ import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.w3c.dom.Element;
+import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 import static org.jfzr.feature.P12CombatStageService.OP_ADD_ACTION_COMMAND;
 import static org.jfzr.feature.P12CombatStageService.OP_AVAILABLE_START_STAGE;
@@ -189,6 +197,13 @@ final class StageVisitRequests {
     }
     int state = readIntAt(body, 0);
     if (state < 0 || state > 2) {
+      overrides.put("Result", 1);
+      overrides.put("ReadyState", 0);
+      return;
+    }
+    if (state > 0
+        && StageLobbyStateStore.isOnlineSession(clientSession)
+        && !StageLobbyStateStore.isOnlineCombatTerminalState(clientSession)) {
       overrides.put("Result", 1);
       overrides.put("ReadyState", 0);
       return;
@@ -451,7 +466,12 @@ final class StageVisitRequests {
     }
     String stageId = clientSession.currentStage().trim();
     String requestedId = packet == null ? "" : tryReadWideString(packet.body()).trim();
-    IntrusionRule rule = loadIntrusionRule(stateDao, stageId, requestedId);
+    if (!requestedId.isEmpty() && !isValidMapIdentifier(requestedId)) {
+      overrides.put("Result", 1);
+      return;
+    }
+    IntrusionRule rule =
+        loadIntrusionRule(stateDao, stageId, requestedId, StageLobbyStateStore.currentClock());
     if (rule == null || rule.npcId().isBlank() || !Double.isFinite(rule.probability()) || rule.probability() <= 0.0) {
       overrides.put("Result", 1);
       return;
@@ -493,7 +513,7 @@ final class StageVisitRequests {
   }
 
   private static IntrusionRule loadIntrusionRule(
-      P12WaveStateDao stateDao, String stageId, String requestedId) {
+      P12WaveStateDao stateDao, String stageId, String requestedId, Clock activeClock) {
     try (Connection conn = stateDao.database().open()) {
       for (String table : INTRUSION_CONFIG_TABLES) {
         if (!StageLobbyStateStore.tableExists(conn, table)) {
@@ -505,7 +525,7 @@ final class StageVisitRequests {
         }
       }
       if (StageLobbyStateStore.tableExists(conn, "login_configuration_definition")) {
-        return queryLoginEventIntrusion(conn, requestedId);
+        return queryLoginEventIntrusion(conn, stageId, requestedId, activeClock);
       }
       return null;
     } catch (SQLException failure) {
@@ -579,14 +599,15 @@ final class StageVisitRequests {
     }
   }
 
-  private static IntrusionRule queryLoginEventIntrusion(Connection conn, String requestedId)
-      throws SQLException {
+  private static IntrusionRule queryLoginEventIntrusion(
+      Connection conn, String stageId, String requestedId, Clock activeClock) throws SQLException {
     String sql =
         "SELECT definition_xml FROM login_configuration_definition "
             + "WHERE definition_xml LIKE '%EventIntrusion%' ORDER BY ordinal";
     try (PreparedStatement ps = conn.prepareStatement(sql); ResultSet rs = ps.executeQuery()) {
       while (rs.next()) {
-        IntrusionRule parsed = parseEventIntrusionXml(rs.getString(1), requestedId);
+        IntrusionRule parsed =
+            parseEventIntrusionXml(rs.getString(1), stageId, requestedId, activeClock);
         if (parsed != null) {
           return parsed;
         }
@@ -595,8 +616,9 @@ final class StageVisitRequests {
     }
   }
 
-  private static IntrusionRule parseEventIntrusionXml(String xml, String requestedId) {
-    if (xml == null || xml.isBlank()) {
+  private static IntrusionRule parseEventIntrusionXml(
+      String xml, String stageId, String requestedId, Clock activeClock) {
+    if (xml == null || xml.isBlank() || stageId == null || stageId.isBlank()) {
       return null;
     }
     Element root;
@@ -606,20 +628,141 @@ final class StageVisitRequests {
       log.warn("[intrusion] failed to parse EventIntrusion XML: {}", failure.getMessage());
       return null;
     }
-    NodeList infos = root.getElementsByTagName("EventIntrusionInfos");
-    for (int i = 0; i < infos.getLength(); i++) {
-      if (!(infos.item(i) instanceof Element container)) {
+    List<Element> eventScopes = collectEventConfigScopes(root);
+    for (Element eventScope : eventScopes) {
+      if (!isWithinEventSchedule(eventScope, activeClock)) {
         continue;
       }
-      IntrusionRule rule = extractIntrusionFromContainer(container, requestedId);
-      if (rule != null) {
-        return rule;
+      NodeList infos = eventScope.getElementsByTagName("EventIntrusionInfos");
+      for (int i = 0; i < infos.getLength(); i++) {
+        if (!(infos.item(i) instanceof Element container)) {
+          continue;
+        }
+        IntrusionRule rule =
+            extractIntrusionFromContainer(eventScope, container, stageId, requestedId);
+        if (rule != null) {
+          return rule;
+        }
       }
     }
     return null;
   }
 
-  private static IntrusionRule extractIntrusionFromContainer(Element container, String requestedId) {
+  private static List<Element> collectEventConfigScopes(Element root) {
+    if ("EventConfiguration".equals(root.getTagName())) {
+      return List.of(root);
+    }
+    NodeList configs = root.getElementsByTagName("EventConfiguration");
+    List<Element> scopes = new ArrayList<>();
+    for (int i = 0; i < configs.getLength(); i++) {
+      if (configs.item(i) instanceof Element elem) {
+        scopes.add(elem);
+      }
+    }
+    return scopes.isEmpty() ? List.of(root) : scopes;
+  }
+
+  private static boolean isWithinEventSchedule(Element eventScope, Clock activeClock) {
+    Clock effectiveClock = activeClock == null ? Clock.systemUTC() : activeClock;
+    ZoneId zone = effectiveClock.getZone();
+    Instant start = parseXmlDateTimeTag(eventScope, "StartDateTime", zone);
+    Instant end = parseXmlDateTimeTag(eventScope, "EndDateTime", zone);
+    if (start == null || end == null || end.isBefore(start)) {
+      return false;
+    }
+    Instant now = effectiveClock.instant();
+    return !now.isBefore(start) && !now.isAfter(end);
+  }
+
+  private static Instant parseXmlDateTimeTag(Element parent, String tagName, ZoneId zone) {
+    NodeList nodes = parent.getElementsByTagName(tagName);
+    for (int i = 0; i < nodes.getLength(); i++) {
+      if (nodes.item(i) instanceof Element elem) {
+        return parseXmlDateTimeElement(elem, zone);
+      }
+    }
+    return null;
+  }
+
+  private static Instant parseXmlDateTimeElement(Element elem, ZoneId zone) {
+    String raw = readDirectElementTextOrValue(elem);
+    if (!raw.isEmpty()) {
+      return parseDateTimeString(raw, zone);
+    }
+    String yearRaw = readXmlTagValue(elem, "Year");
+    String monthRaw = readXmlTagValue(elem, "Month");
+    String dateRaw = readXmlTagValue(elem, "Date");
+    if (dateRaw.isEmpty()) {
+      dateRaw = readXmlTagValue(elem, "Day");
+    }
+    if (yearRaw.isEmpty() || monthRaw.isEmpty() || dateRaw.isEmpty()) {
+      return null;
+    }
+    String hourRaw = readXmlTagValue(elem, "Hour");
+    String minuteRaw = readXmlTagValue(elem, "Minute");
+    String secondRaw = readXmlTagValue(elem, "Second");
+    try {
+      int year = Integer.parseInt(yearRaw);
+      int month = Integer.parseInt(monthRaw);
+      int day = Integer.parseInt(dateRaw);
+      int hour = hourRaw.isEmpty() ? 0 : Integer.parseInt(hourRaw);
+      int minute = minuteRaw.isEmpty() ? 0 : Integer.parseInt(minuteRaw);
+      int second = secondRaw.isEmpty() ? 0 : Integer.parseInt(secondRaw);
+      return LocalDateTime.of(year, month, day, hour, minute, second).atZone(zone).toInstant();
+    } catch (NumberFormatException | DateTimeException invalid) {
+      return null;
+    }
+  }
+
+  private static Instant parseDateTimeString(String raw, ZoneId zone) {
+    try {
+      return Instant.parse(raw);
+    } catch (DateTimeException ignored) {
+      // fall through to offset/local datetime formats
+    }
+    try {
+      return OffsetDateTime.parse(raw).toInstant();
+    } catch (DateTimeException ignored) {
+      // fall through to local datetime formats
+    }
+    try {
+      LocalDateTime local = FeaturePackets.parseExpire(raw);
+      return local == null ? null : local.atZone(zone).toInstant();
+    } catch (DateTimeException invalid) {
+      return null;
+    }
+  }
+
+  private static String readDirectElementTextOrValue(Element elem) {
+    String attr = elem.getAttribute("value");
+    if (attr != null && !attr.isBlank()) {
+      return attr.trim();
+    }
+    if (hasChildElement(elem)) {
+      return "";
+    }
+    String text = elem.getTextContent();
+    return text == null ? "" : text.trim();
+  }
+
+  private static boolean hasChildElement(Element elem) {
+    NodeList children = elem.getChildNodes();
+    for (int i = 0; i < children.getLength(); i++) {
+      if (children.item(i).getNodeType() == Node.ELEMENT_NODE) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static IntrusionRule extractIntrusionFromContainer(
+      Element eventScope, Element container, String stageId, String requestedId) {
+    Set<String> containerStages = collectAllowedStages(container);
+    Set<String> allowedStages =
+        containerStages.isEmpty() ? collectAllowedStages(eventScope) : containerStages;
+    if (allowedStages.isEmpty() || !allowedStages.contains(stageId)) {
+      return null;
+    }
     String groupId = readXmlTagValue(container, "EventIntrusionId");
     if (!requestedId.isEmpty() && !requestedId.equals(groupId)) {
       return null;
@@ -632,6 +775,51 @@ final class StageVisitRequests {
     double rateValue = parseDoubleOrZero(readXmlTagValue(container, "RateValue"));
     double effectiveProb = rateValue > 0.0 ? groupProb * rateValue : groupProb;
     return new IntrusionRule(npcId, groupId, effectiveProb);
+  }
+
+  private static Set<String> collectAllowedStages(Element scope) {
+    Set<String> stages = new LinkedHashSet<>();
+    collectSingleTagValues(scope, "StageId", stages);
+    collectListTagValues(scope, "Stages", stages);
+    collectListTagValues(scope, "StageList", stages);
+    return stages;
+  }
+
+  private static void collectSingleTagValues(Element scope, String tagName, Set<String> target) {
+    NodeList nodes = scope.getElementsByTagName(tagName);
+    for (int i = 0; i < nodes.getLength(); i++) {
+      if (nodes.item(i) instanceof Element elem) {
+        addStageTokens(readDirectElementTextOrValue(elem), target);
+      }
+    }
+  }
+
+  private static void collectListTagValues(Element scope, String tagName, Set<String> target) {
+    NodeList nodes = scope.getElementsByTagName(tagName);
+    for (int i = 0; i < nodes.getLength(); i++) {
+      if (!(nodes.item(i) instanceof Element listElem)) {
+        continue;
+      }
+      addStageTokens(readDirectElementTextOrValue(listElem), target);
+      NodeList items = listElem.getElementsByTagName("item");
+      for (int j = 0; j < items.getLength(); j++) {
+        if (items.item(j) instanceof Element itemElem) {
+          addStageTokens(readDirectElementTextOrValue(itemElem), target);
+        }
+      }
+    }
+  }
+
+  private static void addStageTokens(String raw, Set<String> target) {
+    if (raw == null || raw.isBlank()) {
+      return;
+    }
+    for (String part : raw.split(",")) {
+      String token = part.trim();
+      if (!token.isEmpty()) {
+        target.add(token);
+      }
+    }
   }
 
   private static String readXmlTagValue(Element parent, String tagName) {

@@ -32,6 +32,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.data.dao.VipEffectsDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.game.MonsterLootSync;
 import org.jfzr.handler.GameHandler;
 import org.jfzr.net.WriteBatchScope;
 import org.jfzr.protocol.FrameCodec;
@@ -193,6 +194,10 @@ public final class StageLobbyStateStore {
     clock = Clock.systemUTC();
   }
 
+  static Clock currentClock() {
+    return clock;
+  }
+
   public static void observeSession(Session session) {
     if (session != null && session.characterId() > 0) {
       TRACKED_HOST_SESSIONS.put(session.characterId(), session);
@@ -203,12 +208,17 @@ public final class StageLobbyStateStore {
     if (characterId > 0) {
       TRACKED_HOST_SESSIONS.remove(characterId);
       VILLAGE_DPS_WARN_AT.remove(characterId);
+      RECHALLENGE_LOCKS.remove(characterId);
       unregisterSpectator(characterId);
     }
   }
 
   public static boolean isHostSessionTracked(int characterId) {
     return characterId > 0 && TRACKED_HOST_SESSIONS.containsKey(characterId);
+  }
+
+  public static boolean isRechallengeLockTracked(int characterId) {
+    return characterId > 0 && RECHALLENGE_LOCKS.containsKey(characterId);
   }
 
   public static Set<Integer> spectatorsForRoom(long roomNumber) {
@@ -629,13 +639,19 @@ public final class StageLobbyStateStore {
     }
   }
 
+  private record RechallengeResourceOutcome(boolean allowed, boolean eventSessionRenewed) {
+    private static RechallengeResourceOutcome rejected() {
+      return new RechallengeResourceOutcome(false, false);
+    }
+  }
+
   private static void handleRequestRechallengeLocked(
       GameContext context,
       P12WaveStateDao dao,
       int characterId,
       Session clientSession,
       Map<String, Object> overrides) {
-    if (!passesOnlineRechallengeGate(dao, characterId, clientSession)) {
+    if (!passesOnlineRechallengeGate(clientSession)) {
       overrides.put("Result", 1);
       return;
     }
@@ -645,33 +661,36 @@ public final class StageLobbyStateStore {
       return;
     }
     String oldRunKey = resolveStageRunKey(clientSession);
-    if (!tryConsumeRechallengeResources(context, dao, characterId, clientSession, stageContext)) {
+    RechallengeResourceOutcome outcome =
+        tryConsumeRechallengeResources(context, dao, characterId, clientSession, stageContext);
+    if (!outcome.allowed()) {
       overrides.put("Result", 1);
       return;
     }
-    resetSessionCombatRoomForRechallenge(dao, characterId, clientSession, oldRunKey);
+    resetSessionCombatRoomForRechallenge(
+        context, dao, characterId, clientSession, oldRunKey, outcome.eventSessionRenewed());
     dao.upsertProgressionState(characterId, "stage_restart_ready", "RESET", 0);
     dao.incrementProgressionLevel(characterId, "stage_rechallenges", stageContext, 1);
     overrides.put("Result", 0);
   }
 
-  private static boolean passesOnlineRechallengeGate(
-      P12WaveStateDao dao, int characterId, Session clientSession) {
-    if (!isOnlineSession(clientSession)) {
-      return true;
-    }
+  static boolean isOnlineCombatTerminalState(Session clientSession) {
     if (!isInCombatDungeon(clientSession)) {
       return false;
     }
     var room = clientSession.stageRoom();
     StageCombatState combat = room == null ? null : room.combat();
-    if (combat != null && combat.settlementDone()) {
-      return true;
-    }
-    return dao.loadProgressionLevel(characterId, "stage_restart_ready", 0) > 0;
+    return (combat != null && combat.settlementDone()) || clientSession.combatPlayerHp() == 0.0;
   }
 
-  private static boolean tryConsumeRechallengeResources(
+  private static boolean passesOnlineRechallengeGate(Session clientSession) {
+    if (!isOnlineSession(clientSession)) {
+      return true;
+    }
+    return isOnlineCombatTerminalState(clientSession);
+  }
+
+  private static RechallengeResourceOutcome tryConsumeRechallengeResources(
       GameContext context,
       P12WaveStateDao dao,
       int characterId,
@@ -680,20 +699,37 @@ public final class StageLobbyStateStore {
     boolean online = isOnlineSession(clientSession);
     Database db = dao.database();
     if (db == null) {
-      return !online;
+      return new RechallengeResourceOutcome(!online, false);
     }
     FatiguePrecheck precheck = inspectFatigueTables(dao, characterId, clientSession, stageContext);
     if (!precheck.shouldEnforce()) {
-      return true;
+      return consumeEventLimitOnlyIfConfigured(dao, characterId, clientSession, stageContext);
     }
     if (!precheck.characterValid()) {
-      return false;
+      return RechallengeResourceOutcome.rejected();
     }
     return executeUnifiedRechallengeTxn(
         context, dao, db, characterId, clientSession, stageContext, precheck);
   }
 
-  private static boolean executeUnifiedRechallengeTxn(
+  private static RechallengeResourceOutcome consumeEventLimitOnlyIfConfigured(
+      P12WaveStateDao dao, int characterId, Session clientSession, String stageContext) {
+    StageEventLimitStore.RechallengeEventLimitStatus status =
+        StageEventLimitStore.precheckEventLimitForRechallenge(
+            dao, characterId, clientSession, stageContext);
+    if (status == StageEventLimitStore.RechallengeEventLimitStatus.NOT_CONFIGURED) {
+      return new RechallengeResourceOutcome(true, false);
+    }
+    if (status == StageEventLimitStore.RechallengeEventLimitStatus.REJECTED) {
+      return RechallengeResourceOutcome.rejected();
+    }
+    boolean consumed =
+        StageEventLimitStore.tryConsumeEventLimitForRechallenge(
+            dao, characterId, clientSession, stageContext);
+    return new RechallengeResourceOutcome(consumed, consumed);
+  }
+
+  private static RechallengeResourceOutcome executeUnifiedRechallengeTxn(
       GameContext context,
       P12WaveStateDao dao,
       Database db,
@@ -707,15 +743,58 @@ public final class StageLobbyStateStore {
     ParallelMazeRules.EntryCheck mazeCheck =
         verifyRechallengeMaze(context, clientSession, characterId, stageContext, maze);
     if (!mazeCheck.allowed()) {
-      return false;
+      return RechallengeResourceOutcome.rejected();
     }
+    StageEventLimitStore.RechallengeEventLimitStatus eventStatus =
+        StageEventLimitStore.precheckEventLimitForRechallenge(
+            dao, characterId, clientSession, stageContext);
+    if (eventStatus == StageEventLimitStore.RechallengeEventLimitStatus.REJECTED) {
+      return RechallengeResourceOutcome.rejected();
+    }
+    boolean hasEventRule = eventStatus == StageEventLimitStore.RechallengeEventLimitStatus.ALLOWED;
     int maxDaily = resolveMaxDailyPlayCount(db, stageContext);
     SoloEndgamePolicy.Mode endgameMode = db.solo().enabled()
         ? SoloEndgamePolicy.modeForStage(stageContext, maze == null ? null : maze.id())
         : null;
-    if (precheck.cost() <= 0 && maxDaily <= 0 && endgameMode == null && mazeCheck.step() == null) {
-      return true;
+    boolean needsEntryTxn =
+        precheck.cost() > 0 || maxDaily > 0 || endgameMode != null || mazeCheck.step() != null;
+    if (!needsEntryTxn && !hasEventRule) {
+      return new RechallengeResourceOutcome(true, false);
     }
+    if (needsEntryTxn && !runStageEntryResourceTxn(
+        context, dao, db, stageInfos, characterId, clientSession, stageContext,
+        precheck, maxDaily, endgameMode, maze, mazeCheck)) {
+      return RechallengeResourceOutcome.rejected();
+    }
+    if (!hasEventRule) {
+      return new RechallengeResourceOutcome(true, false);
+    }
+    boolean eventConsumed =
+        StageEventLimitStore.tryConsumeEventLimitForRechallenge(
+            dao, characterId, clientSession, stageContext);
+    if (!eventConsumed) {
+      log.warn(
+          "[rechallenge] event limit consume rejected after precheck char={} stage={}",
+          characterId,
+          stageContext);
+      return RechallengeResourceOutcome.rejected();
+    }
+    return new RechallengeResourceOutcome(true, true);
+  }
+
+  private static boolean runStageEntryResourceTxn(
+      GameContext context,
+      P12WaveStateDao dao,
+      Database db,
+      StageInfoDao stageInfos,
+      int characterId,
+      Session clientSession,
+      String stageContext,
+      FatiguePrecheck precheck,
+      int maxDaily,
+      SoloEndgamePolicy.Mode endgameMode,
+      StageReferences.Maze maze,
+      ParallelMazeRules.EntryCheck mazeCheck) {
     VipEffectsDao.Active vip = precheck.cost() > 0
         ? resolveVipForFatigue(dao, characterId, precheck.hasCharacterTable())
         : null;
@@ -878,7 +957,12 @@ public final class StageLobbyStateStore {
   }
 
   private static void resetSessionCombatRoomForRechallenge(
-      P12WaveStateDao dao, int characterId, Session clientSession, String oldRunKey) {
+      GameContext context,
+      P12WaveStateDao dao,
+      int characterId,
+      Session clientSession,
+      String oldRunKey,
+      boolean eventSessionRenewed) {
     long nowMs = System.currentTimeMillis();
     if (clientSession != null) {
       clearRechallengeTransfersAndGate(clientSession);
@@ -903,11 +987,15 @@ public final class StageLobbyStateStore {
       clientSession.combatHits(0);
       clientSession.monsterDeathOpenedDoor(false);
       clientSession.combatBossSector(false);
-      clientSession.dungeonRunId("rechallenge:" + characterId + ":" + UUID.randomUUID());
+      String newRunId = "rechallenge:" + characterId + ":" + UUID.randomUUID();
+      clientSession.dungeonRunId(newRunId);
       clientSession.dungeonRunStartedAtMillis(nowMs);
       P12CombatReports.clearSessionBuffsAndFloors(clientSession, nowMs);
+      MonsterLootSync.purgeRunIfChanged(context, characterId, oldRunKey, newRunId);
     }
-    StageEventLimitStore.abortActiveHuntingSessionIfPresent(dao, characterId, nowMs);
+    if (!eventSessionRenewed) {
+      StageEventLimitStore.abortActiveHuntingSessionIfPresent(dao, characterId, nowMs);
+    }
     clearTransformStateForRechallenge(dao, characterId, oldRunKey);
   }
 
@@ -1176,7 +1264,7 @@ public final class StageLobbyStateStore {
         characterId, key, Long.toString(value), (int) Math.min(Integer.MAX_VALUE, value));
   }
 
-  private static boolean isOnlineSession(Session session) {
+  static boolean isOnlineSession(Session session) {
     return session != null && session.channel() != null;
   }
 
