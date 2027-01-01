@@ -281,7 +281,7 @@ public final class L149BaseStatusProgressionTest {
       Map<String, Object> ovrReply =
           dispatchDecode(
               db, session, P12InventoryTransformService.OP_OVERRIDE_BASE_STATUS, overrideSlotBody(0, 3, 1, 10));
-      check(asInt(ovrReply.get("Result")) != 0, "存在重复 stoneItemId XML 时 0x3161 必须 fail-closed 拒绝");
+      check(asInt(ovrReply.get("Result")) == 1, "存在重复 stoneItemId XML 时 0x3161 必须 fail-closed 返回 Result=1");
       check(queryLong(db, "SELECT gold FROM game_character WHERE id = " + CHAR_ID) == goldBefore, "fail-closed 拒绝不得扣金币");
     } finally {
       System.setProperty("jfzr.resourceRoot", validRoot.toString());
