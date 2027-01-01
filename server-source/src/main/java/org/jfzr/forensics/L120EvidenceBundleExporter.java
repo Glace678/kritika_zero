@@ -5,6 +5,9 @@
 
 package org.jfzr.forensics;
 
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -87,7 +90,109 @@ public final class L120EvidenceBundleExporter {
       int redactedFieldCount,
       String chainHash) {}
 
+  public record UnifiedExportResult(
+      L120EvidenceBundleModels_PR1444.EvidenceBundle sourceBundle,
+      L120BundleIntegrity.SealedBundle sealedBundle,
+      L120PiiRedactor.RedactionMode redactionMode,
+      int redactedFieldCount) {
+    public String canonicalJson() {
+      return sealedBundle.canonicalJson();
+    }
+
+    public byte[] canonicalBytes() {
+      return sealedBundle.canonicalBytes();
+    }
+
+    public Map<String, String> sectionHashes() {
+      return sealedBundle.sectionHashes();
+    }
+
+    public String rootChainHash() {
+      return sealedBundle.rootChainHash();
+    }
+
+    public String hmacSha256() {
+      return sealedBundle.hmacSha256();
+    }
+  }
+
   private L120EvidenceBundleExporter() {}
+
+  public static UnifiedExportResult exportUnified(
+      Connection readOnlyConnection,
+      L120EvidenceBundleModels_PR1444.CaseRequest request,
+      L120EvidenceBundleModels_PR1444.ExportInputs inputs,
+      long exportedAtMs)
+      throws SQLException {
+    L120PiiRedactor.RedactionMode mode =
+        request != null
+                && request.redactionMode() != L120EvidenceBundleModels_PR1444.RedactionMode.NONE
+            ? L120PiiRedactor.RedactionMode.APPEAL_REDACTED
+            : L120PiiRedactor.RedactionMode.INTERNAL_FULL;
+    return exportUnified(readOnlyConnection, request, inputs, exportedAtMs, mode);
+  }
+
+  public static UnifiedExportResult exportUnified(
+      Connection readOnlyConnection,
+      L120EvidenceBundleModels_PR1444.CaseRequest request,
+      L120EvidenceBundleModels_PR1444.ExportInputs inputs,
+      long exportedAtMs,
+      L120PiiRedactor.RedactionMode mode)
+      throws SQLException {
+    Objects.requireNonNull(request, "request");
+    Objects.requireNonNull(mode, "mode");
+    L120PiiRedactor.RedactionContext ctx =
+        new L120PiiRedactor.RedactionContext(
+            request.caseId(),
+            request.caseId(),
+            request.accountId(),
+            request.characterId(),
+            mode,
+            false);
+    return exportUnified(readOnlyConnection, request, inputs, exportedAtMs, ctx);
+  }
+
+  public static UnifiedExportResult exportUnified(
+      Connection readOnlyConnection,
+      L120EvidenceBundleModels_PR1444.CaseRequest request,
+      L120EvidenceBundleModels_PR1444.ExportInputs inputs,
+      long exportedAtMs,
+      L120PiiRedactor.RedactionContext redactionContext)
+      throws SQLException {
+    Objects.requireNonNull(readOnlyConnection, "readOnlyConnection");
+    Objects.requireNonNull(request, "request");
+    L120PiiRedactor.RedactionContext effectiveCtx =
+        redactionContext != null
+            ? redactionContext
+            : L120PiiRedactor.RedactionContext.internalFull(
+                request.caseId(), request.accountId(), request.characterId());
+
+    L120EvidenceBundleModels_PR1444.EvidenceBundle sourceBundle =
+        L120EvidenceBundleExporter_PR1444.export(readOnlyConnection, request, inputs, exportedAtMs);
+    Map<String, Object> rawSections =
+        L120EvidenceBundleCodec_PR1444.toCanonicalPayloadMap(sourceBundle);
+    L120PiiRedactor.RedactionResult redaction = L120PiiRedactor.redact(rawSections, effectiveCtx);
+
+    Map<String, Object> sealedInput = new LinkedHashMap<>(redaction.redactedSections());
+    @SuppressWarnings("unchecked")
+    Map<String, Object> metaCopy =
+        new LinkedHashMap<>((Map<String, Object>) sealedInput.get("meta"));
+    metaCopy.put("piiRedactionMode", redaction.mode().name());
+    metaCopy.put("redactedFieldCount", redaction.redactedFieldCount());
+    sealedInput.put("meta", metaCopy);
+
+    L120BundleIntegrity.SealedBundle sealed =
+        L120BundleIntegrity.sealBundle(sealedInput, request.hmacKey());
+    return new UnifiedExportResult(
+        sourceBundle, sealed, redaction.mode(), redaction.redactedFieldCount());
+  }
+
+  public static L120EvidenceBundleModels_WT6.VerificationReport verifyAndReplay(
+      String bundleJson, String hmacKey, FairPlayEnforcementEngine.Policy baselinePolicy) {
+    byte[] keyBytes =
+        (hmacKey == null || hmacKey.isEmpty()) ? null : hmacKey.getBytes(StandardCharsets.UTF_8);
+    return L120EvidenceBundleVerifier.verifyAndReplay(bundleJson, keyBytes, baselinePolicy);
+  }
 
   public static String exportJson(
       EvidenceCase evidenceCase, L120PiiRedactor.RedactionMode mode) {

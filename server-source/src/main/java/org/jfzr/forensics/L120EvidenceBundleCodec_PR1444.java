@@ -15,7 +15,6 @@ import java.util.Map;
 import java.util.Objects;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
-import org.jfzr.admin.AdminSupport;
 import org.jfzr.forensics.L120EvidenceBundleModels_PR1444.*;
 
 /** Canonical Map/JSON serialization, redaction, and SHA-256/HMAC integrity codec for L120. */
@@ -24,7 +23,18 @@ public final class L120EvidenceBundleCodec_PR1444 {
 
   public static String toJson(EvidenceBundle bundle) {
     Objects.requireNonNull(bundle, "bundle");
-    return AdminSupport.json(toCanonicalMap(bundle));
+    return L120CanonicalJson.toCanonicalJson(toCanonicalMap(bundle));
+  }
+
+  public static L120BundleIntegrity.SealedBundle sealBundle(
+      EvidenceBundle bundle, String hmacKey) {
+    Objects.requireNonNull(bundle, "bundle");
+    return L120BundleIntegrity.sealBundle(toCanonicalPayloadMap(bundle), hmacKey);
+  }
+
+  public static L120BundleIntegrity.VerificationResult verifySealedJson(
+      String bundleJson, String hmacKey) {
+    return L120BundleIntegrity.verifyBundle(bundleJson, hmacKey);
   }
 
   public static Map<String, Object> toCanonicalPayloadMap(EvidenceBundle bundle) {
@@ -53,23 +63,36 @@ public final class L120EvidenceBundleCodec_PR1444 {
 
   public static boolean verifyIntegrity(EvidenceBundle bundle, String hmacKey) {
     Objects.requireNonNull(bundle, "bundle");
-    String payloadJson = AdminSupport.json(toCanonicalPayloadMap(bundle));
-    String expectedDigest = sha256Hex(payloadJson);
-    if (!constantTimeEquals(expectedDigest, bundle.meta().bundleDigestSha256())) {
+    String safeKey = hmacKey == null ? "" : hmacKey;
+    Map<String, Object> sections = toCanonicalPayloadMap(bundle);
+    L120BundleIntegrity.SealedBundle recomputed =
+        L120BundleIntegrity.sealBundle(sections, safeKey);
+    Map<String, Object> candidate = new LinkedHashMap<>(sections);
+    Map<String, Object> integrity = new LinkedHashMap<>();
+    integrity.put("schemaVersion", bundle.meta().schemaVersion());
+    integrity.put("sectionHashes", recomputed.sectionHashes());
+    integrity.put("rootChainHash", bundle.meta().bundleDigestSha256());
+    if (!bundle.meta().hmacSha256().isEmpty()) {
+      integrity.put("hmacSha256", bundle.meta().hmacSha256());
+    }
+    candidate.put(L120BundleIntegrity.INTEGRITY_SECTION, integrity);
+    L120BundleIntegrity.VerificationResult result =
+        L120BundleIntegrity.verifyBundle(L120CanonicalJson.toCanonicalJson(candidate), safeKey);
+    if (!result.valid()) {
       return false;
     }
-    String safeKey = hmacKey == null ? "" : hmacKey;
     if (safeKey.isEmpty()) {
       return bundle.meta().hmacSha256().isEmpty();
     }
-    String expectedHmac = hmacSha256Hex(payloadJson, safeKey);
-    return constantTimeEquals(expectedHmac, bundle.meta().hmacSha256());
+    return result.hmacVerified();
   }
 
   static EvidenceBundle signBundle(EvidenceBundle unsignedBundle, String hmacKey) {
-    String payloadJson = AdminSupport.json(toCanonicalPayloadMap(unsignedBundle));
-    String digest = sha256Hex(payloadJson);
-    String hmac = hmacKey.isEmpty() ? "" : hmacSha256Hex(payloadJson, hmacKey);
+    String safeKey = hmacKey == null ? "" : hmacKey;
+    L120BundleIntegrity.SealedBundle sealed =
+        L120BundleIntegrity.sealBundle(toCanonicalPayloadMap(unsignedBundle), safeKey);
+    String digest = sealed.rootChainHash();
+    String hmac = sealed.hmacSha256() == null ? "" : sealed.hmacSha256();
     BundleMeta oldMeta = unsignedBundle.meta();
     BundleMeta signedMeta =
         new BundleMeta(
@@ -256,11 +279,7 @@ public final class L120EvidenceBundleCodec_PR1444 {
   }
 
   private static String sha256Hex(String payload) {
-    try {
-      return AdminSupport.sha(payload);
-    } catch (GeneralSecurityException ex) {
-      throw new IllegalStateException("SHA-256 unavailable", ex);
-    }
+    return L120BundleIntegrity.sha256Hex(payload.getBytes(StandardCharsets.UTF_8));
   }
 
   private static String hmacSha256Hex(String payload, String key) {
