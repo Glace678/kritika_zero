@@ -103,6 +103,9 @@ final class P12TownParcelSupportService {
   private record ParcelRequest(String targetPlayer, int tabIndex, int slotIndex, boolean valid) {}
   private record SlotRequest(int tabIndex, int slotIndex, boolean present, boolean valid) {}
   private record SummonSnapshot(int prepTab, int prepSlot, String prepItemId, int summonCount) {}
+  private record ParcelCommit(
+      P12StockSaveBridge.InventorySlotSync senderSync,
+      P12StockSaveBridge.TargetInventorySlotSync recipientSync) {}
   private record ExpSupportCommit(
       long point,
       int received,
@@ -190,9 +193,11 @@ final class P12TownParcelSupportService {
       return;
     }
     try {
-      var sync = stateDao.runAtomic(true, conn -> sendParcelInTx(conn, characterId, req, System.currentTimeMillis()));
+      ParcelCommit commit =
+          stateDao.runAtomic(true, conn -> sendParcelInTx(conn, characterId, req, System.currentTimeMillis()));
       overrides.put("Result", 0);
-      overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, List.of(sync));
+      overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, List.of(commit.senderSync()));
+      overrides.put(P12StockSaveBridge.STOCK_TARGET_INVENTORY_SYNC_KEY, List.of(commit.recipientSync()));
     } catch (BusinessRejectionException rejected) {
       log.debug("[town-parcel] Rejected characterId={}: {}", characterId, rejected.getMessage());
       overrides.put("Result", 1);
@@ -269,6 +274,7 @@ final class P12TownParcelSupportService {
     }
     if (mode != TableMode.STOCK_AUTHORITATIVE || characterId <= 0 || (req.present() && !req.valid())) {
       overrides.put("Result", 1);
+      putSummonFailurePush(stateDao, characterId, session, overrides);
       return;
     }
     try {
@@ -285,7 +291,21 @@ final class P12TownParcelSupportService {
     } catch (BusinessRejectionException rejected) {
       log.debug("[town-summon] Rejected characterId={}: {}", characterId, rejected.getMessage());
       overrides.put("Result", 1);
+      putSummonFailurePush(stateDao, characterId, session, overrides);
     }
+  }
+
+  private static void putSummonFailurePush(
+      P12WaveStateDao stateDao, int characterId, Session session, Map<String, Object> overrides) {
+    if (session == null
+        || session.channel() == null
+        || !session.villageEntry()
+        || session.characterId() <= 0
+        || session.combatPlayerHp() <= 0.0) {
+      return;
+    }
+    String playerId = resolvePlayerId(stateDao, characterId, session);
+    overrides.put(SUMMON_NPC_PUSH_KEY, buildSummonNpcByItemPush(1, 0L, 0L, playerId, ""));
   }
 
   public static Packet buildExpSupportCountChangedPush(long newRewardReceivableCount) {
@@ -314,7 +334,7 @@ final class P12TownParcelSupportService {
     return P12BinaryWireCodec.encodeS2c(S2C_SUMMON_NPC_BY_ITEM, values);
   }
 
-  private static P12StockSaveBridge.InventorySlotSync sendParcelInTx(
+  private static ParcelCommit sendParcelInTx(
       Connection conn, int characterId, ParcelRequest req, long nowMillis) throws SQLException {
     requireCharacterExists(conn, characterId);
     int targetCharacterId = resolveTargetCharacterIdInTx(conn, characterId, req.targetPlayer());
@@ -323,12 +343,85 @@ final class P12TownParcelSupportService {
     if (rule == null || slot.stackCount() < rule.consumeCount()) {
       throw new BusinessRejectionException("Parcel box rule missing or insufficient stack: " + slot.itemId());
     }
+    validateParcelItemEligibleInTx(conn, slot);
     ItemMeta meta = resolveItemMetaInTx(conn, slot.itemId());
     deductSlotInTx(conn, characterId, slot, rule.consumeCount());
     var granted = StockInventoryTransactions.grantInventoryItemWithSlotInTx(
         conn, targetCharacterId, slot.itemId(), meta.rowId(), meta.grade(), rule.consumeCount(), slot.tab(), 0);
     persistParcelDeliveryInTx(conn, characterId, targetCharacterId, req, slot, meta, rule, granted.uid(), nowMillis);
-    return new P12StockSaveBridge.InventorySlotSync(slot.tab(), req.slotIndex(), 0);
+    var senderSync = new P12StockSaveBridge.InventorySlotSync(slot.tab(), req.slotIndex(), 0);
+    var recipientSync = new P12StockSaveBridge.TargetInventorySlotSync(
+        targetCharacterId,
+        new P12StockSaveBridge.InventorySlotSync(granted.tab(), granted.slot(), rule.consumeCount()));
+    return new ParcelCommit(senderSync, recipientSync);
+  }
+
+  private static void validateParcelItemEligibleInTx(Connection conn, SlotItem slot)
+      throws SQLException {
+    validateNotExpiredInTx(conn, slot);
+    validateNotInstanceBoundInTx(conn, slot);
+    validateItemInfoBindTypeInTx(conn, slot.itemId());
+  }
+
+  private static void validateNotExpiredInTx(Connection conn, SlotItem slot) throws SQLException {
+    if (!TradeModels.columnExists(conn, "character_inventory", "expire_time")) {
+      return;
+    }
+    String sql =
+        "SELECT CASE WHEN COALESCE(trim(expire_time), '') = '' THEN 0 "
+            + "WHEN julianday(expire_time) > julianday('now') THEN 0 ELSE 1 END "
+            + "FROM character_inventory WHERE id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, slot.rowId());
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getInt(1) != 0) {
+          throw new BusinessRejectionException("Expired item cannot be sent by parcel: " + slot.itemId());
+        }
+      }
+    }
+  }
+
+  private static void validateNotInstanceBoundInTx(Connection conn, SlotItem slot) throws SQLException {
+    if (!TradeModels.columnExists(conn, "character_inventory", "is_bound")) {
+      return;
+    }
+    String sql = "SELECT COALESCE(is_bound, 0) FROM character_inventory WHERE id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, slot.rowId());
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next() && rs.getInt(1) != 0) {
+          throw new BusinessRejectionException("Bound item instance cannot be sent by parcel: " + slot.itemId());
+        }
+      }
+    }
+  }
+
+  private static void validateItemInfoBindTypeInTx(Connection conn, String itemId) throws SQLException {
+    if (!TradeModels.tableExists(conn, "ItemInfo")
+        || !TradeModels.columnExists(conn, "ItemInfo", "BindType")) {
+      return;
+    }
+    String sql = "SELECT BindType FROM ItemInfo WHERE Id = ? ORDER BY row_id LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return;
+        }
+        String bindType = rs.getString(1);
+        if (!isParcelBindTypeAllowed(bindType)) {
+          throw new BusinessRejectionException("Item BindType forbids parcel transfer: " + itemId + " (" + bindType + ")");
+        }
+      }
+    }
+  }
+
+  private static boolean isParcelBindTypeAllowed(String bindType) {
+    if (bindType == null || bindType.isBlank()) {
+      return false;
+    }
+    String normalized = bindType.trim();
+    return "NONE".equalsIgnoreCase(normalized) || "BIND_ON_EQUIP".equalsIgnoreCase(normalized);
   }
 
   private static int resolveTargetCharacterIdInTx(
