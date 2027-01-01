@@ -194,6 +194,14 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       closeChannelQuietly(clientSession);
       return;
     }
+    if (isPendingHandover(clientSession)) {
+      log.debug(
+          "[Game] dropped packet during pending handover op={} session={} account={}",
+          packet == null ? "none" : packet.opcodeHex(),
+          sessionId(clientSession),
+          sessionAccount(clientSession));
+      return;
+    }
     dispatchPacketInBatch(clientSession, packet);
   }
 
@@ -321,6 +329,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         completeOwnershipRegistration(accountKey, clientSession, syncEvicted);
       } else {
         this.pendingHandovers.put(accountKey, clientSession);
+        setChannelAutoRead(clientSession, false);
       }
       this.ctx.loginFrames().revokeSwitchTickets(account);
     }
@@ -508,9 +517,74 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       closeChannelQuietly(newSession);
       return;
     }
-    closeEvictedSessions(account, newSession, displacedSessions);
-    this.ctx.observeReturneeLogin(newSession);
-    dispatchPacketInBatch(newSession, switchPacket);
+    try {
+      closeEvictedSessions(account, newSession, displacedSessions);
+      this.ctx.observeReturneeLogin(newSession);
+      dispatchPacketInBatch(newSession, switchPacket);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] async handover completion failed session={} account={}",
+          sessionId(newSession),
+          account,
+          failure);
+      revokeAndCleanupFailedHandover(account, newSession);
+      return;
+    }
+    if (!newSession.isRevoked() && isChannelActive(newSession)) {
+      resumeChannelRead(newSession);
+    }
+  }
+
+  private void revokeAndCleanupFailedHandover(String account, Session newSession) {
+    newSession.revoke();
+    synchronized (accountLock(account)) {
+      this.pendingHandovers.remove(account, newSession);
+      this.activeGameSessions.remove(account, newSession);
+      if (this.ctx != null && this.ctx.sessions() != null) {
+        this.ctx.sessions().releaseAccountOwnership(newSession);
+      }
+    }
+    closeChannelQuietly(newSession);
+  }
+
+  private boolean isPendingHandover(Session clientSession) {
+    if (clientSession == null) {
+      return false;
+    }
+    String accountKey = SessionManager.accountKey(clientSession.account());
+    return !accountKey.isEmpty() && this.pendingHandovers.get(accountKey) == clientSession;
+  }
+
+  static void setChannelAutoRead(Session session, boolean autoRead) {
+    if (session == null || session.channel() == null || session.channel().config() == null) {
+      return;
+    }
+    try {
+      session.channel().config().setAutoRead(autoRead);
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] setAutoRead({}) failed session={} account={} error={}",
+          autoRead,
+          sessionId(session),
+          sessionAccount(session),
+          failure.getMessage());
+    }
+  }
+
+  private static void resumeChannelRead(Session session) {
+    if (session == null || session.channel() == null) {
+      return;
+    }
+    setChannelAutoRead(session, true);
+    try {
+      session.channel().read();
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] channel read resume failed session={} account={} error={}",
+          sessionId(session),
+          sessionAccount(session),
+          failure.getMessage());
+    }
   }
 
   private void abortPendingHandover(String account, Session newSession) {
@@ -541,7 +615,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
           account,
           newSession.id(),
           oldSession.id());
-      closeChannelQuietly(oldSession);
+      runEvictStep("close_channel", account, oldSession, () -> closeChannelQuietly(oldSession));
     }
   }
 
@@ -595,8 +669,17 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   }
 
   static void closeChannelQuietly(Session clientSession) {
-    if (clientSession != null && clientSession.channel() != null) {
+    if (clientSession == null || clientSession.channel() == null) {
+      return;
+    }
+    try {
       clientSession.channel().close();
+    } catch (RuntimeException failure) {
+      log.warn(
+          "[Game] close channel failed session={} account={} error={}",
+          sessionId(clientSession),
+          sessionAccount(clientSession),
+          failure.getMessage());
     }
   }
   private static final UnifiedOpcodeDispatcher<GameHandler> UPLINKS = buildRoutes();
