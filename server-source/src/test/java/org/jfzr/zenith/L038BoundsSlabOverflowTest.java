@@ -7,6 +7,9 @@ package org.jfzr.zenith;
 
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.physics.ServerPhysicsWorld;
+import org.jfzr.physics.SweptColliderCCD;
+import org.jfzr.physics.Vec;
 import org.jfzr.physics.geometry.Bounds3;
 import org.jfzr.physics.geometry.Bounds3.Sweep;
 import org.jfzr.physics.geometry.SahBvh;
@@ -27,6 +30,7 @@ public final class L038BoundsSlabOverflowTest {
         testStationaryZeroVelocityCases();
         testSubnormalSpeedWithOverflow();
         testRegularCoordinatesAndParity();
+        testServerPhysicsWorld16ObstacleDiagonalXzParity();
         System.out.println("L038BoundsSlabOverflowTest passed");
     }
 
@@ -142,6 +146,56 @@ public final class L038BoundsSlabOverflowTest {
             throw new AssertionError("次正规正向速度跨零应返回 +Infinity，实际=" + entry);
         }
         assertMiss(List.of(wall), slowPos, "次正规速度跨零未命中");
+
+        // 多轴次正规速度跨零（XZ / XYZ）同样不得下溢为 0 误命中
+        Sweep slowDiagXz = new Sweep(
+                new Vec3(-1e308, 0, -1e308),
+                new Vec3(Double.MIN_VALUE, 0, Double.MIN_VALUE),
+                Vec3.ZERO,
+                2.0);
+        double diagEntry = wall.entryTime(slowDiagXz, 2.0);
+        if (diagEntry != Double.POSITIVE_INFINITY) {
+            throw new AssertionError("次正规 XZ 多轴速度跨零应返回 +Infinity，实际=" + diagEntry);
+        }
+        assertMiss(List.of(wall), slowDiagXz, "次正规 XZ 多轴速度跨零未命中");
+    }
+
+    private static void testServerPhysicsWorld16ObstacleDiagonalXzParity() {
+        int wallId = 100;
+        SweptColliderCCD.Box targetWall = new SweptColliderCCD.Box(
+                wallId, new Vec(2.0, 0.0, -5.0), new Vec(3.0, 3.0, 5.0));
+        List<SweptColliderCCD.Box> scalarBoxes = buildRoomObstacles(targetWall, 14);
+        List<SweptColliderCCD.Box> bvhBoxes = buildRoomObstacles(targetWall, 15);
+        ServerPhysicsWorld scalarWorld = new ServerPhysicsWorld(true, scalarBoxes, List.of(), false, e -> {});
+        ServerPhysicsWorld bvhWorld = new ServerPhysicsWorld(true, bvhBoxes, List.of(), false, e -> {});
+        Vec start = new Vec(0.0, 1.0, 0.0);
+        Vec end = new Vec(5.0, 1.0, 5.0);
+        if (!scalarWorld.blocked(start, end) || !bvhWorld.blocked(start, end)) {
+            throw new AssertionError("15/16 障碍物房间水平 XZ 斜向移动应被墙体阻挡");
+        }
+        scalarWorld.observe(1, "room", start, 1_000_000L);
+        bvhWorld.observe(1, "room", start, 1_000_000L);
+        ServerPhysicsWorld.Response scalarResp = scalarWorld.observe(1, "room", end, 2_000_000L);
+        ServerPhysicsWorld.Response bvhResp = bvhWorld.observe(1, "room", end, 2_000_000L);
+        if (scalarResp.hit() != wallId || bvhResp.hit() != wallId) {
+            throw new AssertionError("16 障碍物房间水平 XZ 斜向命中不符: scalar=" + scalarResp + " bvh=" + bvhResp);
+        }
+        if (bvhResp.position().x() >= 2.0
+                || Math.abs(bvhResp.position().x() - scalarResp.position().x()) > EPS
+                || Math.abs(bvhResp.position().z() - scalarResp.position().z()) > EPS) {
+            throw new AssertionError("16 障碍物房间水平 XZ 停位与标量路径不一致: scalar="
+                    + scalarResp.position() + " bvh=" + bvhResp.position());
+        }
+    }
+
+    private static List<SweptColliderCCD.Box> buildRoomObstacles(SweptColliderCCD.Box targetWall, int fillers) {
+        List<SweptColliderCCD.Box> list = new ArrayList<>(fillers + 1);
+        list.add(targetWall);
+        for (int i = 0; i < fillers; i++) {
+            double base = 20.0 + i * 3.0;
+            list.add(new SweptColliderCCD.Box(200 + i, new Vec(base, 0.0, base), new Vec(base + 1.0, 2.0, base + 1.0)));
+        }
+        return list;
     }
 
     private static void testRegularCoordinatesAndParity() {
