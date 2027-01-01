@@ -73,9 +73,13 @@ public final class Epa {
         if (gjk.lowerBound() > 0) {
             return new Result(State.SEPARATED, 0, 0, gjk.normal(), 0, 0, 0, 0);
         }
-        List<Vec3> seed = seed(support, gjk.simplex());
+        List<Vec3> simplex = gjk.simplex();
+        if (simplex == null || simplex.isEmpty()) {
+            return noInteriorSeed();
+        }
+        List<Vec3> seed = seed(support, simplex);
         if (seed == null) {
-            return new Result(State.NO_INTERIOR_SEED, 0, Double.POSITIVE_INFINITY, Vec3.ZERO, 0, 0, 0, 0);
+            return noInteriorSeed();
         }
         Hull hull = Hull.create(seed);
         if (hull == null) {
@@ -112,9 +116,8 @@ public final class Epa {
         if (simplex.size() < 3) {
             return GRID_DIRECTIONS;
         }
-        Vec3 anchor = simplex.getFirst();
-        Vec3 normal = simplex.get(1).minus(anchor).cross(simplex.get(2).minus(anchor));
-        if (!(normal.normSquared() > 0)) {
+        Vec3 normal = scaledUnitNormal(simplex.getFirst(), simplex.get(1), simplex.get(2));
+        if (normal == null) {
             return GRID_DIRECTIONS;
         }
         List<Vec3> directions = new ArrayList<>(2 + GRID_DIRECTIONS.size());
@@ -139,6 +142,9 @@ public final class Epa {
     }
 
     private static List<Vec3> tetraWithNewTip(List<Vec3> vertices) {
+        if (vertices == null || vertices.size() < 4) {
+            return null;
+        }
         int tip = vertices.size() - 1;
         Vec3 fourth = vertices.get(tip);
         for (int first = 0; first < tip - 2; first++) {
@@ -211,7 +217,7 @@ public final class Epa {
                 Face nearest = nearestFace();
                 Vec3 point = support.sample(nearest.normal);
                 double supportProjection = point.dot(nearest.normal);
-                if (Double.isNaN(supportProjection)) {
+                if (!Double.isFinite(supportProjection)) {
                     return result(State.UNRESOLVED, nearest, Double.POSITIVE_INFINITY);
                 }
                 double upper = Math.max(nearest.distance, supportProjection);
@@ -366,7 +372,7 @@ public final class Epa {
         private Face outwardFace(int first, int second, int third) {
             Face face = face(first, second, third);
             if (face == null) {
-                throw new IllegalArgumentException("degenerate EPA seed");
+                return null;
             }
             if (face.distance < 0) {
                 return face(first, third, second);
@@ -376,12 +382,15 @@ public final class Epa {
 
         private Face face(int first, int second, int third) {
             Vec3 anchor = vertices.get(first);
-            Vec3 normal = vertices.get(second).minus(anchor).cross(vertices.get(third).minus(anchor));
-            if (!(normal.normSquared() > 0)) {
+            Vec3 unit = scaledUnitNormal(anchor, vertices.get(second), vertices.get(third));
+            if (unit == null) {
                 return null;
             }
-            Vec3 unit = normal.normalized();
-            return new Face(first, second, third, unit, unit.dot(anchor));
+            double distance = unit.dot(anchor);
+            if (!Double.isFinite(distance)) {
+                return null;
+            }
+            return new Face(first, second, third, unit, distance);
         }
 
         private Result result(State state, Face face, double upper) {
@@ -459,6 +468,19 @@ public final class Epa {
         }
         vertices.add(from);
         return true;
+    }
+
+    private static Vec3 scaledUnitNormal(Vec3 anchor, Vec3 second, Vec3 third) {
+        double maxAbs = Math.max(maxComponentAbs(anchor),
+                Math.max(maxComponentAbs(second), maxComponentAbs(third)));
+        if (!(maxAbs > 0)) {
+            return null;
+        }
+        int shift = -Math.getExponent(maxAbs) - 1;
+        Vec3 sa = scaleVector(anchor, shift);
+        Vec3 sb = scaleVector(second, shift);
+        Vec3 sc = scaleVector(third, shift);
+        return normalizeScaled(sb.minus(sa).cross(sc.minus(sa)));
     }
 
     private static double maxComponentAbs(Vec3 v) {
