@@ -23,8 +23,11 @@ import org.jfzr.feature.BaseStatusXmlCatalog.OverrideRule;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class BaseStatusProgressionService {
+  private static final Logger log = LoggerFactory.getLogger(BaseStatusProgressionService.class);
   private static final int MAX_VALID_TAB = 255;
 
   private BaseStatusProgressionService() {}
@@ -49,7 +52,8 @@ final class BaseStatusProgressionService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)
+        || isIsolatedCompatibilityMode(stateDao, clientSession)) {
       overrides.put("Result", 1);
       return;
     }
@@ -57,7 +61,7 @@ final class BaseStatusProgressionService {
     TargetSlot req = decodeIncreaseRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
+    if (req == null || baseRuleCatalog.isEmpty()) {
       overrides.put("Result", 1);
       return;
     }
@@ -81,7 +85,8 @@ final class BaseStatusProgressionService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)
+        || isIsolatedCompatibilityMode(stateDao, clientSession)) {
       overrides.put("Result", 1);
       return;
     }
@@ -89,9 +94,18 @@ final class BaseStatusProgressionService {
     OverrideRequest req = decodeOverrideRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    Map<String, OverrideRule> overrideRules =
-        BaseStatusXmlCatalog.loadOverrideRules(stateDao.database());
-    if (req == null || baseRuleCatalog.isEmpty() || overrideRules.isEmpty() || characterId <= 0) {
+    Map<String, OverrideRule> overrideRules;
+    try {
+      overrideRules = BaseStatusXmlCatalog.loadOverrideRules(stateDao.database());
+    } catch (IllegalStateException invalidCatalog) {
+      log.warn(
+          "[base-status] Rejecting 0x3161 due to invalid override catalog for characterId={}: {}",
+          characterId,
+          invalidCatalog.getMessage());
+      overrides.put("Result", 1);
+      return;
+    }
+    if (req == null || baseRuleCatalog.isEmpty() || overrideRules.isEmpty()) {
       overrides.put("Result", 1);
       return;
     }
@@ -118,18 +132,16 @@ final class BaseStatusProgressionService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    if (isIsolatedCompatibilityMode(stateDao, clientSession)) {
-      String statusId = P12WireDecoders.tryReadWideStringAt(packet.body(), 12);
-      String safeId = statusId.isEmpty() ? "STR" : statusId;
-      overrides.put("ChangedBaseStatusId", safeId);
-      stateDao.upsertProgressionState(characterId, "base_status_id", safeId, 1);
+    if (!isEntryAllowed(stateDao, characterId, clientSession, packet)
+        || isIsolatedCompatibilityMode(stateDao, clientSession)) {
+      overrides.put("Result", 1);
       return;
     }
     byte[] body = EconomyEnvelope.body(clientSession, packet, 16, 512);
     ChangeRequest req = decodeChangeRequest(body);
     Map<String, Map<String, BaseStatusRule>> baseRuleCatalog =
         BaseStatusXmlCatalog.loadBaseStatusRules(stateDao.database());
-    if (req == null || baseRuleCatalog.isEmpty() || characterId <= 0) {
+    if (req == null || baseRuleCatalog.isEmpty()) {
       overrides.put("Result", 1);
       return;
     }
@@ -146,6 +158,17 @@ final class BaseStatusProgressionService {
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", 1);
     }
+  }
+
+  private static boolean isEntryAllowed(
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet) {
+    return stateDao != null
+        && stateDao.database() != null
+        && characterId > 0
+        && clientSession != null
+        && packet != null
+        && P12StockSaveBridge.isEnabled()
+        && clientSession.characterId() == characterId;
   }
 
   private static void publishStockSync(Map<String, Object> overrides, MutationResult result) {
@@ -249,7 +272,7 @@ final class BaseStatusProgressionService {
         consumeOverrideStone(
             conn, characterId, instanceId, req, stoneItemId, overrideRule.materialCount());
     BaseStatusState current = BaseStatusPersistence.loadState(conn, characterId, instanceId);
-    int steps = current != null ? current.increaseSteps() : 0;
+    int steps = nextVal >= targetBaseRule.maxValue() ? targetBaseRule.maxSteps() : 0;
     int nextOverrides = (current != null ? current.overrideCount() : 0) + 1;
     long blockExp = current != null ? current.blockExpirationMs() : 0L;
     BaseStatusPersistence.upsertState(
@@ -284,7 +307,8 @@ final class BaseStatusProgressionService {
     if (targetRule.cooldownMs() <= 0L || nowMs > Long.MAX_VALUE - targetRule.cooldownMs()) {
       throw new BusinessRejectionException("Base status change cooldown overflow");
     }
-    if (current != null && targetRule.statusId().equals(current.baseStatusId())) {
+    String currentStatusId = resolveCurrentStatusId(current, tierRules);
+    if (targetRule.statusId().equals(currentStatusId)) {
       throw new BusinessRejectionException("Base status already active");
     }
     long nextBlockExp = nowMs + targetRule.cooldownMs();
