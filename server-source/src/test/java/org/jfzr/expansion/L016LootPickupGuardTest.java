@@ -1,19 +1,26 @@
-// 【模块职责】确定性验证 L016 消耗型拾取令牌桶与权威坐标写入门控的红队拦截与正向放行逻辑。
-// 【上游入口与下游输出】直接驱动 L016LootMotionTokenBucket、L016AuthoritativePositionGate 与 VillagePositionStream，断言坐标一致性、风控计数与拾取授权。
-// 【线程模型与不变量】单线程确定性合成时钟，全内存无数据库副作用；验证 0ms 连发必拦截、超速拒收不覆写、正常移动与合法换区重置 100% 放行。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整令牌桶速率或拾取半径阈值时同步更新本回归用例的攻防边界断言。
+// 【模块职责】确定性验证 L016 消耗型拾取令牌桶、全三类移动包权威坐标写入门控、主干流同步回滚、拾取零信任与过渡桥接的红队拦截与正向放行逻辑。
+// 【上游入口与下游输出】直接驱动 L016LootMotionTokenBucket、L016AuthoritativePositionGate、L016AuthoritativeTransitionBridge 与 VillagePositionStream，断言坐标一致性、风控上报与会话隔离。
+// 【线程模型与不变量】单线程确定性合成时钟，全内存无数据库副作用；验证 0ms 连发必拦截、三类移动包统一管控、主干流同步回滚、拾取无基线拒绝与稳定会话键隔离。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整令牌桶速率、拾取半径或门控顺序时同步更新本回归用例的攻防边界断言。
 
 package org.jfzr.expansion;
 
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.Arrays;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.expansion.l016.L016AuthoritativePositionGate;
 import org.jfzr.expansion.l016.L016AuthoritativePositionGate.CommitVerdict;
 import org.jfzr.expansion.l016.L016AuthoritativePositionGate.RiskSummary;
+import org.jfzr.expansion.l016.L016AuthoritativeTransitionBridge;
 import org.jfzr.expansion.l016.L016LootMotionTokenBucket;
 import org.jfzr.expansion.l016.L016LootMotionTokenBucket.BucketSnapshot;
 import org.jfzr.expansion.l016.L016LootMotionTokenBucket.StepVerdict;
+import org.jfzr.expansion.l016.L016MovementAndLocationGate;
+import org.jfzr.expansion.l016.L016SecretRoomBarrierRegistry;
+import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.SessionObservations;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.net.aoi.VillagePositionStream;
 import org.jfzr.protocol.Packet;
@@ -36,20 +43,39 @@ public final class L016LootPickupGuardTest {
 
   private static Session makeDungeonSession(
       SessionManager sessions, int charId, float x, float y, float z) {
+    return makeDungeonSession(sessions, "l016-" + charId, charId, x, y, z);
+  }
+
+  private static Session makeDungeonSession(
+      SessionManager sessions, String sessionId, int charId, float x, float y, float z) {
     EmbeddedChannel channel = new EmbeddedChannel();
-    Session session = new Session("l016-" + charId, channel, Stage.GAME);
+    Session session = new Session(sessionId, channel, Stage.GAME);
+    session.account("acc_" + sessionId);
     session.characterId(charId);
     session.playerSerial(1000 + charId);
     session.villageEntry(false);
     session.currentStage("Stg_Secret_01");
     session.combatSector("Sector_01");
+    session.dungeonRunId("run-" + sessionId);
     session.identityFrameSent(true);
     session.sceneIdentity(
         new RoleBusinessFrames.Scene(
             1000 + charId, 1, 1, "Stg_Secret_01", x, y, z, 0f, 0f, 1f, 1f, 1f, 1f, charId, false, false));
     session.scenePosition(new float[] {x, y, z});
     sessions.add(session);
+    FairPlayReportBridge.clear(session);
     return session;
+  }
+
+  private static long countGeometryObservationsFor(long ownerId) {
+    long count = 0L;
+    for (Map<String, Object> row : SessionObservations.list(null)) {
+      if (Long.valueOf(ownerId).equals(row.get("owner"))
+          && Signal.Kind.GEOMETRY.equals(row.get("category"))) {
+        count++;
+      }
+    }
+    return count;
   }
 
   private static void testRedTeamZeroMsMicroStepBurstAndRemotePickup() {
@@ -115,6 +141,7 @@ public final class L016LootPickupGuardTest {
     check(
         "PICKUP_HORIZONTAL_BUCKET_EXHAUSTED".equals(risk.lastReason()),
         "last risk reason should reflect exhausted horizontal bucket, got " + risk.lastReason());
+    FairPlayReportBridge.clear(attacker);
   }
 
   private static void testRedTeamZeroMsVerticalBurst() {
@@ -156,28 +183,247 @@ public final class L016LootPickupGuardTest {
         Arrays.equals(P12CombatReports.stateOf(player).lastPosition, legalPos),
         "P12CombatReports recorded legal position");
 
-    float[] speedHackPos = new float[] {2500.0f, 0f, 0f};
-    Packet hackPkt = VillagePositionStream.encodePositionSync(player.playerSerial(), speedHackPos, 101);
-    CommitVerdict blocked = gate.dispatchAndCommit(player, stream, hackPkt, speedHackPos, 101L, ms);
-    check(!blocked.committed(), "overspeed uplink rejected by VillagePositionStream must not commit");
+    // 1. Stream-level rejection (250u exceeds VillagePositionStream burst=150u, within L016 bucket=450u)
+    float[] streamOverspeedPos = new float[] {300.0f, 0f, 0f};
+    Packet streamHackPkt =
+        VillagePositionStream.encodePositionSync(player.playerSerial(), streamOverspeedPos, 101);
+    CommitVerdict streamBlocked =
+        gate.dispatchAndCommit(player, stream, streamHackPkt, streamOverspeedPos, 101L, ms);
+    check(!streamBlocked.committed(), "stream-rejected overspeed must not commit");
     check(
-        "MOVEMENT_STREAM_REJECTED".equals(blocked.reason()),
-        "expected MOVEMENT_STREAM_REJECTED, got " + blocked.reason());
+        "MOVEMENT_STREAM_REJECTED".equals(streamBlocked.reason()),
+        "expected MOVEMENT_STREAM_REJECTED, got " + streamBlocked.reason());
     check(
         Arrays.equals(player.scenePosition(), legalPos),
-        "session.scenePosition must stay at (50,0,0) after overspeed rejection");
+        "session.scenePosition must stay at (50,0,0) after stream rejection");
+
+    // 2. Bucket pre-check rejection (2500u exceeds bucket=450u before stream)
+    float[] speedHackPos = new float[] {2500.0f, 0f, 0f};
+    Packet hackPkt = VillagePositionStream.encodePositionSync(player.playerSerial(), speedHackPos, 102);
+    CommitVerdict blocked = gate.dispatchAndCommit(player, stream, hackPkt, speedHackPos, 102L, ms);
+    check(!blocked.committed(), "bucket-rejected overspeed must not commit");
+    check(
+        "HORIZONTAL_BUCKET_EXHAUSTED".equals(blocked.reason()),
+        "expected HORIZONTAL_BUCKET_EXHAUSTED, got " + blocked.reason());
+    check(
+        Arrays.equals(player.scenePosition(), legalPos),
+        "session.scenePosition must stay at (50,0,0) after bucket rejection");
     check(
         Arrays.equals(P12CombatReports.stateOf(player).lastPosition, legalPos),
         "P12CombatReports must not overwrite lastPosition with rejected coordinates");
-    check(gate.rejectionCount(key) == 1L, "rejection count incremented to 1");
+    check(gate.rejectionCount(key) == 2L, "rejection count incremented to 2");
 
     CommitVerdict explicitReject =
-        gate.commitIfAccepted(key, player, new float[] {3000.0f, 0f, 0f}, 102L, ms + 10L, false);
+        gate.commitIfAccepted(key, player, new float[] {3000.0f, 0f, 0f}, 103L, ms + 10L, false);
     check(!explicitReject.committed(), "explicit movementAccepted=false must reject");
     check(
         Arrays.equals(player.scenePosition(), legalPos),
         "session.scenePosition preserved on explicit rejection");
-    check(gate.rejectionCount(key) == 2L, "rejection count incremented to 2");
+    check(gate.rejectionCount(key) == 3L, "rejection count incremented to 3");
+    FairPlayReportBridge.clear(player);
+  }
+
+  private static void testAllThreeOpcodesStreamSyncAndRepeatedCoordRejection() {
+    SessionManager sessions = new SessionManager();
+    AtomicLong nanoClock = new AtomicLong(5_000_000_000L);
+    VillagePositionStream stream =
+        new VillagePositionStream(sessions, (peer, pkt) -> {}, nanoClock::get, 10.0);
+    L016LootMotionTokenBucket bucket = new L016LootMotionTokenBucket();
+    L016AuthoritativePositionGate gate = new L016AuthoritativePositionGate(bucket);
+
+    Session player = makeDungeonSession(sessions, 304, 0f, 0f, 0f);
+    long ms = 40_000L;
+
+    // 1. 0xA8B2 OP_POSITION_SYNC legal
+    float[] p1 = new float[] {40f, 0f, 0f};
+    Packet pktPos = VillagePositionStream.encodePositionSync(player.playerSerial(), p1, 200);
+    check(gate.dispatchAndCommit(null, player, stream, pktPos, ms).committed(),
+        "0xA8B2 legal step committed");
+
+    // 2. Repeated coordinate (40,0,0) with regressed timestamp (190 < 200) -> MUST NOT false-accept!
+    Packet pktRepeatBadTs = VillagePositionStream.encodePositionSync(player.playerSerial(), p1, 190);
+    CommitVerdict repeatBlocked = gate.dispatchAndCommit(null, player, stream, pktRepeatBadTs, ms + 10L);
+    check(!repeatBlocked.committed(),
+        "repeated coordinate with regressed timestamp must be rejected");
+    check("MOVEMENT_STREAM_REJECTED".equals(repeatBlocked.reason()),
+        "expected MOVEMENT_STREAM_REJECTED on regressed timestamp, got " + repeatBlocked.reason());
+
+    // 3. 0x66DC OP_ACTION_SYNC legal & overspeed rollback
+    nanoClock.addAndGet(500_000_000L);
+    ms += 500L;
+    float[] p2 = new float[] {80f, 0f, 0f};
+    Packet pktActionOk =
+        VillagePositionStream.encodeActionSync(
+            player.playerSerial(),
+            new VillagePositionStream.ActionSync(
+                player.playerSerial(), 1, 10, Map.of(), p2[0], p2[1], p2[2],
+                (short) 1, (short) 0, (short) 1, (short) 0,
+                Float.floatToRawIntBits(1.0f), 0, 0, Float.floatToRawIntBits(0.5f), false));
+    check(gate.dispatchAndCommit(null, player, stream, pktActionOk, ms).committed(),
+        "0x66DC legal action sync committed");
+    check(Arrays.equals(player.scenePosition(), p2), "scenePosition updated by 0x66DC");
+
+    Packet pktActionHack =
+        VillagePositionStream.encodeActionSync(
+            player.playerSerial(),
+            new VillagePositionStream.ActionSync(
+                player.playerSerial(), 2, 10, Map.of(), 3000f, 0f, 0f,
+                (short) 1, (short) 0, (short) 1, (short) 0,
+                Float.floatToRawIntBits(2.0f), 0, 1, Float.floatToRawIntBits(0.5f), false));
+    CommitVerdict actionBlocked = gate.dispatchAndCommit(null, player, stream, pktActionHack, ms);
+    check(!actionBlocked.committed(), "0x66DC overspeed rejected");
+    check(Arrays.equals(player.scenePosition(), p2),
+        "0x66DC rejection synced rollback to (80,0,0)");
+
+    // 4. 0x1379 OP_DIRECTION_SYNC legal & overspeed rollback
+    nanoClock.addAndGet(500_000_000L);
+    ms += 500L;
+    float[] p3 = new float[] {120f, 0f, 0f};
+    Packet pktDirOk =
+        VillagePositionStream.encodeDirectionSync(
+            player.playerSerial(), p3, (short) 1, (short) 0, (short) 1, (short) 0);
+    check(gate.dispatchAndCommit(null, player, stream, pktDirOk, ms).committed(),
+        "0x1379 legal direction sync committed");
+    check(Arrays.equals(player.scenePosition(), p3), "scenePosition updated by 0x1379");
+
+    Packet pktDirHack =
+        VillagePositionStream.encodeDirectionSync(
+            player.playerSerial(), new float[] {4000f, 0f, 0f}, (short) 1, (short) 0, (short) 1, (short) 0);
+    CommitVerdict dirBlocked = gate.dispatchAndCommit(null, player, stream, pktDirHack, ms);
+    check(!dirBlocked.committed(), "0x1379 overspeed rejected");
+    check(Arrays.equals(player.scenePosition(), p3),
+        "0x1379 rejection synced rollback to (120,0,0)");
+
+    // Verify VillagePositionStream authoritative position stayed synced at p3 by taking a legal step from p3
+    nanoClock.addAndGet(500_000_000L);
+    ms += 500L;
+    float[] p4 = new float[] {150f, 0f, 0f};
+    Packet pktAfterRollback = VillagePositionStream.encodePositionSync(player.playerSerial(), p4, 300);
+    check(gate.dispatchAndCommit(null, player, stream, pktAfterRollback, ms).committed(),
+        "subsequent legal step from synced rollback anchor (120->150) commits cleanly");
+    FairPlayReportBridge.clear(player);
+  }
+
+  private static void testZeroTrustUnanchoredPickupAndTransitionBridge() {
+    SessionManager sessions = new SessionManager();
+    AtomicLong nanoClock = new AtomicLong(10_000_000_000L);
+    VillagePositionStream stream =
+        new VillagePositionStream(sessions, (peer, pkt) -> {}, nanoClock::get, 10.0);
+    L016LootMotionTokenBucket bucket = new L016LootMotionTokenBucket();
+    L016AuthoritativePositionGate posGate = new L016AuthoritativePositionGate(bucket);
+    L016MovementAndLocationGate moveGate =
+        L016MovementAndLocationGate.fromRegistry(L016SecretRoomBarrierRegistry.defaultRegistry());
+    L016AuthoritativeTransitionBridge bridge =
+        new L016AuthoritativeTransitionBridge(moveGate, posGate);
+
+    Session player = makeDungeonSession(sessions, 305, 80f, 0f, 0f);
+    player.currentStage(L016SecretRoomBarrierRegistry.DEFAULT_STAGE_ID);
+    player.combatSector(L016SecretRoomBarrierRegistry.DEFAULT_SECTOR_ID);
+    long key = L016LootMotionTokenBucket.sessionKeyOf(player);
+    long ms = 50_000L;
+
+    // 1. No authoritative baseline -> isPickupAuthorized MUST strictly return false!
+    float[] chestPos = new float[] {80f, 0f, 0f};
+    boolean unanchoredPickup =
+        posGate.isPickupAuthorized(
+            null,
+            player,
+            chestPos,
+            chestPos,
+            ms,
+            L016AuthoritativePositionGate.DEFAULT_PICKUP_RADIUS,
+            L016AuthoritativePositionGate.DEFAULT_PICKUP_VERTICAL);
+    check(!unanchoredPickup, "pickup without authoritative baseline must strictly fail closed");
+    check("PICKUP_NO_AUTHORITATIVE_BASELINE".equals(posGate.riskSummary(key).lastReason()),
+        "expected PICKUP_NO_AUTHORITATIVE_BASELINE, got " + posGate.riskSummary(key).lastReason());
+
+    // 2. Use L016AuthoritativeTransitionBridge.onSectorTransition -> seeds both gates & stream!
+    bridge.onSectorTransition(
+        player,
+        stream,
+        L016SecretRoomBarrierRegistry.DEFAULT_STAGE_ID,
+        L016SecretRoomBarrierRegistry.DEFAULT_SECTOR_ID,
+        new float[] {70f, 0f, 0f},
+        ms);
+    check(moveGate.preCheckMovement(null, player, new float[] {80f, 0f, 0f}, ms + 100L),
+        "movement passes after transition bridge anchor sync");
+    Packet legalMove =
+        VillagePositionStream.encodePositionSync(player.playerSerial(), new float[] {80f, 0f, 0f}, 10);
+    check(posGate.dispatchAndCommit(null, player, stream, legalMove, ms + 100L).committed(),
+        "position gate commits legal step after transition bridge");
+    check(
+        posGate.isPickupAuthorized(
+            null,
+            player,
+            new float[] {80f, 0f, 0f},
+            new float[] {90f, 0f, 0f},
+            ms + 120L,
+            L016AuthoritativePositionGate.DEFAULT_PICKUP_RADIUS,
+            L016AuthoritativePositionGate.DEFAULT_PICKUP_VERTICAL),
+        "nearby pickup passes 100% after transition bridge");
+
+    // 3. Disconnect cleanup clears both gates
+    bridge.onSessionDisconnect(player, player.dungeonRunId());
+    check(bucket.lastAcceptedPosition(key) == null, "transition bridge disconnect cleared position gate");
+    check(moveGate.gatekeeper().lastVerifiedAnchor(player, L016SecretRoomBarrierRegistry.DEFAULT_STAGE_ID).isEmpty(),
+        "transition bridge disconnect cleared wallclip gate");
+    FairPlayReportBridge.clear(player);
+  }
+
+  private static void testFairPlayReportingStableKeysAndBoundedEviction() {
+    AtomicLong monoNanos = new AtomicLong(20_000_000_000L);
+    L016LootMotionTokenBucket bucket =
+        new L016LootMotionTokenBucket(450.0, 1280.0, 300.0, 600.0, 2.0, 6, 60_000L, monoNanos::get);
+    L016AuthoritativePositionGate gate =
+        new L016AuthoritativePositionGate(bucket, monoNanos::get, 1_000L, 6, 60_000L);
+    SessionManager sessions = new SessionManager();
+
+    // 1. Rejection triggers FairPlayReportBridge.recordGeometryViolation
+    Session attacker = makeDungeonSession(sessions, "sess-fp-306", 306, 0f, 0f, 0f);
+    long beforeObs = countGeometryObservationsFor(306L);
+    gate.isPickupAuthorized(
+        null, attacker, new float[] {0f, 0f, 0f}, new float[] {0f, 0f, 0f}, 60_000L, 450.0, 300.0);
+    check(countGeometryObservationsFor(306L) == beforeObs + 1L,
+        "rejection triggered FairPlayReportBridge.recordGeometryViolation");
+    check(FairPlayReportBridge.lastSignal(attacker).kind() == Signal.Kind.GEOMETRY,
+        "FairPlay lastSignal is GEOMETRY");
+
+    // 2. Stable sessionKeyOf before and after characterId assignment (no key split)
+    Session preLoad = new Session("sess-stable-conn", new EmbeddedChannel(), Stage.GAME);
+    long keyBeforeLoad = L016LootMotionTokenBucket.sessionKeyOf(preLoad);
+    preLoad.characterId(777);
+    long keyAfterLoad = L016LootMotionTokenBucket.sessionKeyOf(preLoad);
+    check(keyBeforeLoad == keyAfterLoad,
+        "sessionKeyOf must remain identical before and after characterId load");
+
+    // 3. Reconnect / kick isolation: two connections for same characterId have distinct keys
+    Session oldConn = makeDungeonSession(sessions, "sess-conn-old", 888, 0f, 0f, 0f);
+    Session newConn = makeDungeonSession(sessions, "sess-conn-new", 888, 100f, 0f, 0f);
+    long oldKey = L016LootMotionTokenBucket.sessionKeyOf(oldConn);
+    long newKey = L016LootMotionTokenBucket.sessionKeyOf(newConn);
+    check(oldKey != newKey, "reconnect connections for same charId must have distinct keys");
+    gate.resetAuthoritativePosition(oldConn, new float[] {0f, 0f, 0f}, 60_000L);
+    gate.resetAuthoritativePosition(newConn, new float[] {100f, 0f, 0f}, 60_000L);
+    gate.clearSession(oldConn);
+    check(bucket.lastAcceptedPosition(oldKey) == null, "old connection cleared");
+    check(Arrays.equals(bucket.lastAcceptedPosition(newKey), new float[] {100f, 0f, 0f}),
+        "clearing old kicked connection must not wipe new connection state");
+
+    // 4. Bounded eviction for buckets & riskStates
+    for (int i = 0; i < 15; i++) {
+      monoNanos.addAndGet(1_000_000L);
+      long k = 9000L + i;
+      bucket.resetAuthoritativePosition(k, new float[] {i, 0f, 0f}, 60_000L + i);
+      gate.commitIfAccepted(k, null, new float[] {i, 0f, 0f}, i, 60_000L + i, false);
+    }
+    check(bucket.trackedSessionCount() <= 6 && bucket.trackedSessionCount() > 0,
+        "bucket map bounded to <= 6, got " + bucket.trackedSessionCount());
+    check(gate.trackedRiskStateCount() <= 6 && gate.trackedRiskStateCount() > 0,
+        "riskStates map bounded to <= 6, got " + gate.trackedRiskStateCount());
+
+    FairPlayReportBridge.clear(attacker);
+    FairPlayReportBridge.clear(oldConn);
+    FairPlayReportBridge.clear(newConn);
   }
 
   private static void testTimeMonotonicityAndInvalidCoordinates() {
@@ -244,6 +490,7 @@ public final class L016LootPickupGuardTest {
             L016AuthoritativePositionGate.DEFAULT_PICKUP_VERTICAL);
     check(canPickup, "legitimate nearby drop pickup must pass 100%");
     check(gate.rejectionCount(key) == 0L, "normal play must have zero false-positive rejections");
+    FairPlayReportBridge.clear(player);
   }
 
   private static void testAuthoritativeTeleportResetAndSessionCleanup() {
@@ -287,12 +534,16 @@ public final class L016LootPickupGuardTest {
     check(bucket.trackedSessionCount() == 0, "clearSession removes session bucket");
     check(bucket.lastAcceptedPosition(key) == null, "cleared session has no baseline");
     check(gate.rejectionCount(key) == 0L, "cleared session has no lingering risk state");
+    FairPlayReportBridge.clear(player);
   }
 
   public static void main(String[] args) {
     testRedTeamZeroMsMicroStepBurstAndRemotePickup();
     testRedTeamZeroMsVerticalBurst();
     testOverspeedRollbackBlocksPositionOverwrite();
+    testAllThreeOpcodesStreamSyncAndRepeatedCoordRejection();
+    testZeroTrustUnanchoredPickupAndTransitionBridge();
+    testFairPlayReportingStableKeysAndBoundedEviction();
     testTimeMonotonicityAndInvalidCoordinates();
     testNormalMovementDashAndPickupPass();
     testAuthoritativeTeleportResetAndSessionCleanup();

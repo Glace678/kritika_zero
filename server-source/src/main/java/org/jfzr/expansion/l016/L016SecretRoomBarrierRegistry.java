@@ -27,6 +27,9 @@ public final class L016SecretRoomBarrierRegistry {
   public static final String DEFAULT_SECTOR_ID = "Sector_Secret_01";
   public static final String DEFAULT_PREREQUISITE_KEY = "l016:secret_door_01";
 
+  public static final double DEFAULT_CAP_THICKNESS = 2.0;
+  public static final double DEFAULT_CAP_OVERHANG = 1.0;
+
   public record SecretRoomDefinition(
       String roomId,
       String stageId,
@@ -43,21 +46,106 @@ public final class L016SecretRoomBarrierRegistry {
       prerequisiteKey = requireText(prerequisiteKey, "prerequisiteKey");
       Objects.requireNonNull(roomVolume, "roomVolume");
       sealedDoors = List.copyOf(Objects.requireNonNull(sealedDoors, "sealedDoors"));
-      staticWalls = List.copyOf(Objects.requireNonNull(staticWalls, "staticWalls"));
+      staticWalls = ensureSixSidedEnclosure(roomVolume, sealedDoors, Objects.requireNonNull(staticWalls, "staticWalls"));
     }
 
+    /**
+     * Checks whether {@code point} intersects this secret room volume inflated by {@link #HULL},
+     * closing boundary-grazing and Y-axis clipping gaps.
+     */
     public boolean containsPoint(Vec point) {
       if (point == null) {
         return false;
       }
       Vec min = roomVolume.min();
       Vec max = roomVolume.max();
-      return point.x() >= min.x()
-          && point.x() <= max.x()
-          && point.y() >= min.y()
-          && point.y() <= max.y()
-          && point.z() >= min.z()
-          && point.z() <= max.z();
+      return point.x() >= min.x() - HULL.x()
+          && point.x() <= max.x() + HULL.x()
+          && point.y() >= min.y() - HULL.y()
+          && point.y() <= max.y() + HULL.y()
+          && point.z() >= min.z() - HULL.z()
+          && point.z() <= max.z() + HULL.z();
+    }
+
+    public boolean hasTopAndBottomCaps() {
+      return hasCeilingCap(roomVolume, staticWalls) && hasFloorCap(roomVolume, staticWalls);
+    }
+
+    private static List<SweptColliderCCD.Box> ensureSixSidedEnclosure(
+        SweptColliderCCD.Box volume,
+        List<SweptColliderCCD.Box> doors,
+        List<SweptColliderCCD.Box> walls) {
+      List<SweptColliderCCD.Box> completed = new ArrayList<>(walls.size() + 2);
+      int maxId = Math.max(0, volume.id());
+      for (SweptColliderCCD.Box door : doors) {
+        Objects.requireNonNull(door, "sealedDoor");
+        maxId = Math.max(maxId, door.id());
+      }
+      for (SweptColliderCCD.Box wall : walls) {
+        Objects.requireNonNull(wall, "staticWall");
+        completed.add(wall);
+        maxId = Math.max(maxId, wall.id());
+      }
+      Vec min = volume.min();
+      Vec max = volume.max();
+      if (!hasCeilingCap(volume, completed)) {
+        maxId++;
+        completed.add(
+            new SweptColliderCCD.Box(
+                maxId,
+                new Vec(min.x() - DEFAULT_CAP_OVERHANG, max.y(), min.z() - DEFAULT_CAP_OVERHANG),
+                new Vec(
+                    max.x() + DEFAULT_CAP_OVERHANG,
+                    max.y() + DEFAULT_CAP_THICKNESS,
+                    max.z() + DEFAULT_CAP_OVERHANG)));
+      }
+      if (!hasFloorCap(volume, completed)) {
+        maxId++;
+        completed.add(
+            new SweptColliderCCD.Box(
+                maxId,
+                new Vec(
+                    min.x() - DEFAULT_CAP_OVERHANG,
+                    min.y() - DEFAULT_CAP_THICKNESS,
+                    min.z() - DEFAULT_CAP_OVERHANG),
+                new Vec(max.x() + DEFAULT_CAP_OVERHANG, min.y(), max.z() + DEFAULT_CAP_OVERHANG)));
+      }
+      return List.copyOf(completed);
+    }
+
+    private static boolean hasCeilingCap(
+        SweptColliderCCD.Box volume, List<SweptColliderCCD.Box> walls) {
+      Vec min = volume.min();
+      Vec max = volume.max();
+      for (SweptColliderCCD.Box wall : walls) {
+        if (coversFootprint(wall, min, max)
+            && wall.min().y() <= max.y() + 1e-6
+            && wall.max().y() >= max.y()) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private static boolean hasFloorCap(
+        SweptColliderCCD.Box volume, List<SweptColliderCCD.Box> walls) {
+      Vec min = volume.min();
+      Vec max = volume.max();
+      for (SweptColliderCCD.Box wall : walls) {
+        if (coversFootprint(wall, min, max)
+            && wall.max().y() >= min.y() - 1e-6
+            && wall.min().y() <= min.y()) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    private static boolean coversFootprint(SweptColliderCCD.Box box, Vec min, Vec max) {
+      return box.min().x() <= min.x() + 1e-6
+          && box.max().x() >= max.x() - 1e-6
+          && box.min().z() <= min.z() + 1e-6
+          && box.max().z() >= max.z() - 1e-6;
     }
   }
 
@@ -106,6 +194,39 @@ public final class L016SecretRoomBarrierRegistry {
 
   public boolean hasBarriers(String stageId, String sectorId) {
     return !barriersFor(stageId, sectorId).isEmpty();
+  }
+
+  public int sectorCount() {
+    return roomsBySector.size();
+  }
+
+  public int roomCount() {
+    int total = 0;
+    for (List<SecretRoomDefinition> list : roomsBySector.values()) {
+      total += list.size();
+    }
+    return total;
+  }
+
+  public List<SecretRoomDefinition> allDefinitions() {
+    List<SecretRoomDefinition> all = new ArrayList<>();
+    for (List<SecretRoomDefinition> list : roomsBySector.values()) {
+      all.addAll(list);
+    }
+    return List.copyOf(all);
+  }
+
+  public L016SecretRoomBarrierRegistry merge(L016SecretRoomBarrierRegistry other) {
+    if (other == null || other.roomsBySector.isEmpty()) {
+      return this;
+    }
+    if (this.roomsBySector.isEmpty()) {
+      return other;
+    }
+    List<SecretRoomDefinition> combined = new ArrayList<>(this.roomCount() + other.roomCount());
+    combined.addAll(this.allDefinitions());
+    combined.addAll(other.allDefinitions());
+    return new L016SecretRoomBarrierRegistry(combined);
   }
 
   /**

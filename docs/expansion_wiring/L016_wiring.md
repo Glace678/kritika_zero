@@ -4,29 +4,37 @@
 
 本模块位于独立包 `org.jfzr.expansion.l016`，严格遵守零冲突硬文件锁，不修改任何存量共享 `.java` 文件，也不依赖 `-Djfzr.p9.physics` 或 `-Djfzr.p9.enforceReports` 系统开关。
 
-- `L016SecretRoomBarrierRegistry`：不可变只读密室空间与障碍物注册表，复用 `org.jfzr.physics.SweptColliderCCD.Box`、`Vec` 与 `HULL = new Vec(0.2, 0.35, 0.2)`。
-- `L016WallclipGatekeeper`：按 `(runKey, sessionId)` 隔离的前置状态机与四段式穿墙拦截核心守卫（边界检查 → 冷却窗与高风险阻断 → 单步位移与 `SweptColliderCCD.first` 连续扫描 → 未解锁密室点包含兜底），违规时保持锚点不变、进入冷却惩罚窗并节流调用 `FairPlayReportBridge.recordGeometryViolation`。
-- `L016MovementAndLocationGate`：面向总路由的统一前置门面，所有异常在门面边界隔离，绝不向 Netty EventLoop 抛出未捕获异常。
+- `L016SecretRoomBarrierRegistry` & `L016StageBarrierLoader`：不可变只读六面封闭密室空间与障碍物注册表（自动补齐顶底封盖与 `HULL = new Vec(0.2, 0.35, 0.2)` 胶囊体膨胀判定），支持从外部只读屏障配置文件（`-Djfzr.l016.barrierConfig`）与 `UniversalStageCatalog` 只读关卡元数据数据驱动加载，并通过 `StagePortals.spawn` 解析权威出生点。
+- `L016WallclipGatekeeper`：按 `(runKey, sessionId)` 隔离的零信任冷启动门禁与穿墙拦截核心守卫（边界检查 → 单调时钟冷却窗 → 冷启动权威锚点/出生点扫掠或单步位移 + `SweptColliderCCD.first` 连续扫描 → 未解锁密室点包含兜底），违规时保持锚点不变、进入冷却惩罚窗并按单调时钟节流调用 `FairPlayReportBridge.recordGeometryViolation`；状态表与解锁表均受有界容量与单调时钟 TTL 惰性淘汰保护。
+- `L016MovementAndLocationGate`：面向总路由的统一前置门面，全条目严审 `0x1E82` 及全部三类移动上行，屏障扇区内空解码/serial 异常/运行时异常默认 Fail-Closed，所有异常在门面边界隔离，绝不向 Netty EventLoop 抛出未捕获异常。
+- `L016AuthoritativeTransitionBridge`：进扇区、切区、权威传送/复活与断线清理的一站式联动桥接（**强前置必接项**）。
 
 ---
 
-## 2. 次日合入总路由 2 行最小注册代码
+## 2. 次日合入总路由唯一推荐接线顺序（零冲突去重）
 
-### 位置 1：`GameHandler.java:L548`（`TownServiceRouter.notePosition` 调用之前）
+> **统一执行顺序（严禁颠倒）**：
+> 1. **进扇区 / 切区 / 复活（强前置必接）**：调用 `L016AuthoritativeTransitionBridge.shared().onSectorTransition(...)` 或 `onAuthoritativeWarp(...)`，同步刷新 `L016MovementAndLocationGate`、`L016AuthoritativePositionGate` 与 `VillagePositionStream` 的权威出生点锚点。
+> 2. **移动上行前置门控（`0xA8B2` / `0x66DC` / `0x1379` / `0x1E82`）**：在 `GameHandler.dispatchTarget`（`L947`）调用 `TownServiceRouter.notePosition` 之前执行 `L016MovementAndLocationGate.preCheckPacket(...)`，拒收时直接 `return true;` 短路该包（保持连接活跃、不触发断线）。
+> 3. **AOI 移动流与权威坐标门控（`0xA8B2` / `0x66DC` / `0x1379`）**：在 `GameHandler.checkAndDispatchAoiMovement`（`L737-L743`）统一经由 `L016AuthoritativePositionGate.shared().dispatchAndCommit(...)` 先执行令牌桶预检、再投递 `VillagePositionStream.onMovementUplink`，拒收时同步调用 `VillagePositionStream.syncAuthoritativePosition` 回滚。
+> 4. **位置条件触发门控（`0xD67A`）**：在 `FeatureCommandRouter.onLocationConditionAchieve`（`L260`）入口执行 `L016MovementAndLocationGate.allowLocationTrigger(...)`，未解锁密室或处于冷却窗时直接 `return;` 阻断。
+> 5. **断线 / 换角 / 副本结束清理（强前置必接）**：在 `GameHandler.onDisconnect`（`L1287`）调用 `L016AuthoritativeTransitionBridge.shared().onSessionDisconnect(session)`，副本结束时调用 `onRunEnded(runKey)`。
 
-在 `server-source/src/main/java/org/jfzr/handler/GameHandler.java` 的 `dispatchTarget` 方法中，第 548 行 `if (target.preparation() != Preparation.IMMEDIATE)` 之前插入：
+### 位置 1：`GameHandler.java:L947`（`dispatchTarget` 方法 `L899`，`TownServiceRouter.notePosition` `L950` 调用之前）
+
+在 `server-source/src/main/java/org/jfzr/handler/GameHandler.java` 的 `boolean dispatchTarget(...)` 方法中，第 947 行 `if (target.preparation() != Preparation.IMMEDIATE` 之前插入（注意 `dispatchTarget` 返回类型为 `boolean`，必须 `return true;` 而非 `return;`）：
 
 ```java
 if (!org.jfzr.expansion.l016.L016MovementAndLocationGate.preCheckPacket(this.ctx.database(), session, packet)) {
-  return;
+  return true;
 }
 ```
 
-**作用**：在移动类数据包进入 `TownServiceRouter.notePosition`（`EncounterGeometry` 与 `StageWaveRuntime.onValidatedPosition`）之前优先执行 L016 密室门禁与 `SweptColliderCCD` 穿墙扫描，从执行顺序上根除 `GameHandler.java:L549` 先于 `L557` 的 TOCTOU 倒挂。非移动包、城镇会话及未注册密室的普通扇区直接快速放行（零行为变化）。
+**作用**：在 `0xA8B2`/`0x66DC`/`0x1379`/`0x1E82` 移动类数据包进入 `TownServiceRouter.notePosition`（`L950`）之前优先执行 L016 冷启动锚点核验、`0x1E82` 全条目严审与六面封闭 `SweptColliderCCD` 穿墙扫描，根除 TOCTOU 倒挂。非移动包、城镇会话及未注册密室的普通扇区直接快速放行（零行为变化）。
 
-### 位置 2：`FeatureCommandRouter.java:L210`（`onLocationConditionAchieve` 入口）
+### 位置 2：`FeatureCommandRouter.java:L260`（`onLocationConditionAchieve` 入口，路由注册位于 `L67`）
 
-在 `server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java` 的 `onLocationConditionAchieve`（`0xD67A`）方法第一行插入：
+在 `server-source/src/main/java/org/jfzr/handler/FeatureCommandRouter.java` 的 `onLocationConditionAchieve`（`0xD67A`，第 260 行）方法第一行插入：
 
 ```java
 if (!org.jfzr.expansion.l016.L016MovementAndLocationGate.allowLocationTrigger(game.ctx.database(), clientSession, packet)) {
@@ -34,11 +42,11 @@ if (!org.jfzr.expansion.l016.L016MovementAndLocationGate.allowLocationTrigger(ga
 }
 ```
 
-**作用**：对 `0xD67A` 独立核验当前锚点、密室前置解锁状态与违规冷却时间窗，彻底封堵未解锁密室的抢跑触发。
+**作用**：对 `0xD67A` 独立核验当前锚点、密室前置解锁状态与单调时钟违规冷却窗，彻底封堵未解锁密室的抢跑触发。
 
 ---
 
-## 3. 公开方法签名速查
+## 3. 公开方法签名速查与强前置必接生命周期
 
 ### `org.jfzr.expansion.l016.L016MovementAndLocationGate`
 
@@ -47,6 +55,10 @@ if (!org.jfzr.expansion.l016.L016MovementAndLocationGate.allowLocationTrigger(ga
 public static boolean preCheckPacket(Database db, Session session, Packet packet);
 public static boolean allowLocationTrigger(Database db, Session session, Packet packet);
 public static L016MovementAndLocationGate defaultGate();
+public static void installDefaultRegistry(L016SecretRoomBarrierRegistry registry);
+public static void installDefaultRegistry(
+    L016SecretRoomBarrierRegistry registry,
+    L016WallclipGatekeeper.SpawnAnchorResolver spawnResolver);
 
 // 实例门面方法
 public boolean preCheckMovement(Database db, Session session, float[] pos, long nowMs);
@@ -54,19 +66,45 @@ public boolean allowLocationEvent(Database db, Session session, String stageId, 
 public void markPrerequisiteUnlocked(String runKey, String prerequisiteKey);
 public void syncAuthorizedAnchor(Session session, String stageId, String sectorId, float[] spawnPos, long nowMs);
 public void clearSession(Session session);
+public void clearRun(String runKey);
 ```
 
-### 建议配套生命周期调用（可选扩展）
+### 强前置必接项（冷启动零信任必须配套接线）
 
-- 机关解锁暗门 / 击破隐藏雕像时：调用 `L016MovementAndLocationGate.defaultGate().markPrerequisiteUnlocked(session.dungeonRunId(), prerequisiteKey)`。
-- 合法切区 / 复活传送时：调用 `L016MovementAndLocationGate.defaultGate().syncAuthorizedAnchor(session, stageId, sectorId, spawnPos, System.currentTimeMillis())`。
-- 会话断线 / 换角清理时：调用 `L016MovementAndLocationGate.defaultGate().clearSession(session)`。
+> **重要**：由于 L016 已启用冷启动零信任（无权威锚点且无出生点回调时直接拒绝首包并返回 `DENY_UNANCHORED_COLD_START` / `PICKUP_NO_AUTHORITATIVE_BASELINE`），以下过渡桥接调用属于**强前置必接项**（非可选扩展）：
+
+1. **启动期数据驱动加载真实副本屏障与出生点解析器**：
+   ```java
+   var registry = org.jfzr.expansion.l016.L016StageBarrierLoader.loadCombined(
+       barrierConfigPath, stageCatalog, true);
+   var spawnResolver = org.jfzr.expansion.l016.L016StageBarrierLoader.spawnResolverFromCatalog(stageCatalog);
+   org.jfzr.expansion.l016.L016MovementAndLocationGate.installDefaultRegistry(registry, spawnResolver);
+   ```
+2. **进扇区 / 切区 / 复活传送时（必须调用）**：
+   ```java
+   org.jfzr.expansion.l016.L016AuthoritativeTransitionBridge.shared()
+       .onSectorTransition(session, villagePositions, stageId, sectorId, spawnPos, System.currentTimeMillis());
+   // 或权威传送 / 复活：
+   org.jfzr.expansion.l016.L016AuthoritativeTransitionBridge.shared()
+       .onAuthoritativeWarp(session, villagePositions, stageId, sectorId, warpPos, System.currentTimeMillis());
+   ```
+3. **机关解锁暗门 / 击破隐藏雕像时**：
+   ```java
+   org.jfzr.expansion.l016.L016MovementAndLocationGate.defaultGate()
+       .markPrerequisiteUnlocked(session.dungeonRunId(), prerequisiteKey);
+   ```
+4. **会话断线 / 换角 / 副本结束清理时（必须调用）**：
+   ```java
+   org.jfzr.expansion.l016.L016AuthoritativeTransitionBridge.shared().onSessionDisconnect(session);
+   // 副本结束时同步回收 runUnlockedKeys：
+   org.jfzr.expansion.l016.L016AuthoritativeTransitionBridge.shared().onRunEnded(runKey);
+   ```
 
 ---
 
 ## 4. 一键回滚指引
 
-如需紧急回滚，**仅需移除上述 2 行接线调用**（`GameHandler.java:L548` 与 `FeatureCommandRouter.java:L210`）并重新编译发布即可瞬间退回基线行为：
+如需紧急回滚，**仅需移除上述接线调用**（`GameHandler.java:L947`、`GameHandler.java:L737-L743`、`FeatureCommandRouter.java:L260` 与过渡桥接点，并保持 `-Djfzr.l016.barrierConfig` 为空）并重新编译发布即可瞬间退回基线行为：
 - 无需修改任何数据库表结构。
 - 无需改动任何存量业务类或配置项。
 - `org.jfzr.expansion.l016` 包内类无主动副作用，未接线时不会影响任何既有路由逻辑。
@@ -433,10 +471,10 @@ import org.jfzr.expansion.l016.L016LocationEventDispatcher;
 
 本文档记录 L016 扩展模块在主干解除写锁后的最小接线步骤（2 行核心接入 + 合法瞬移重置与登出清理挂点）。
 
-## 1. `GameHandler.java#L423-L428`（权威坐标写入门控）
+## 1. `GameHandler.java#L737-L743`（`checkAndDispatchAoiMovement`，全三类移动上行权威坐标门控）
 
 ### 当前代码（漏洞点）
-`GameHandler` 丢弃 `villagePositions.onMovementUplink(session, packet)` 的超速拒收与回滚结果，无条件调用 `P12CombatReports.recordVerifiedPositionSync` 将被拒坐标写回 `session.scenePosition`：
+`GameHandler.checkAndDispatchAoiMovement`（`L672-L744`）丢弃 `villagePositions.onMovementUplink(session, packet)` 的超速拒收与回滚结果，无条件调用 `P12CombatReports.recordVerifiedPositionSync` 将被拒坐标写回 `session.scenePosition`，且仅覆盖 `0xA8B2` 未统一管控 `0x66DC`/`0x1379`：
 
 ```java
     if (villagePositions != null) {
@@ -447,40 +485,45 @@ import org.jfzr.expansion.l016.L016LocationEventDispatcher;
     }
 ```
 
-### 次日接线（2 行替换）
-在 `OP_POSITION_SYNC` 分支交由 `L016AuthoritativePositionGate.shared().dispatchAndCommit(...)` 统一执行移动上行与权威坐标门控提交（其余移动操作码仍走 `villagePositions.onMovementUplink`）：
+### 次日接线（全三类移动包统一替换）
+将 `OP_POSITION_SYNC`（`0xA8B2`）、`OP_ACTION_SYNC`（`0x66DC`）与 `OP_DIRECTION_SYNC`（`0x1379`）统一交由 `L016AuthoritativePositionGate.shared().dispatchAndCommit(...)` 执行前置令牌桶核验、主干流投递与 `VillagePositionStream.syncAuthoritativePosition` 同步回滚：
 
 ```java
-    if (opcode == org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC && validDecode) {
+    if (org.jfzr.net.aoi.VillagePositionStream.isMovementUplink(opcode) && validDecode) {
       org.jfzr.expansion.l016.L016AuthoritativePositionGate.shared()
-          .dispatchAndCommit(session, villagePositions, packet, pos, clientTs, System.currentTimeMillis());
+          .dispatchAndCommit(db, session, villagePositions, packet, pos, clientTs, System.currentTimeMillis());
     } else if (villagePositions != null) {
       villagePositions.onMovementUplink(session, packet);
     }
 ```
 
-> 说明：`dispatchAndCommit` 在调用 `villagePositions.onMovementUplink(session, packet)` 后，通过比对 `session.scenePosition()` 与 `pos` 精准区分“单人副本合法放行（`fanout == 0`）”与“超速拒收触发 `rollbackToLastAccepted`”，并在内部叠加 `L016LootMotionTokenBucket` 校验；任一环节拒收均禁止调用 `recordVerifiedPositionSync` 并记录 FairPlay 风控摘要。
+> 说明：`dispatchAndCommit` 先校验包完整性、单调时间戳与 `L016LootMotionTokenBucket` 预算，再投递 `villagePositions.onMovementUplink(session, packet)`，彻底废弃 `samePoint` 猜测逻辑；任一环节拒收均显式调用 `VillagePositionStream.syncAuthoritativePosition(session, lastAccepted)` 同步回滚 `motionStates` 与 `session.scenePosition`，禁止调用 `recordVerifiedPositionSync`，并按单调时钟节流调用 `FairPlayReportBridge.recordGeometryViolation(db, session)`。
 
-## 2. `MonsterLootSync.java#L351-L366`（拾取步进令牌桶校验）
+> **双桶参数协调说明**：R4 主干 `VillagePositionStream` 内置更严的移动令牌桶（`burst=150u, maxSpeed=350u/s`），`L016LootMotionTokenBucket` 定位为拾取防吸箱与二次兜底预算（默认 `burstH=450u, speedH=1280u/s, burstV=300u, speedV=600u/s`），并支持通过 JVM 系统属性 `-Djfzr.l016.bucket.maxBurstHorizontal` / `maxSpeedHorizontal` / `maxBurstVertical` / `maxSpeedVertical` / `maxRefillDt` 校准，避免正常副本位移因双桶错配被误杀。
+
+## 2. `MonsterLootSync.java#L379-L397` 与 `#L433-L456`（拾取步进令牌桶校验）
 
 ### 当前代码（漏洞点）
-`observePlayerPosition` 与 `isPickupMotionAuthorized` 调用 `isPlayerStepPlausible`，每帧无条件叠加 `450.0` 水平 / `300.0` 垂直突发距离，缺少消耗型令牌桶扣减：
+`observePlayerPosition`（`L379-L397`）与 `isPickupMotionAuthorized`（`L433-L456`）缺乏与 `L016AuthoritativePositionGate` 统一的零信任基线与拾取令牌桶联动：
 
 ```java
     synchronized (guard) {
-      if (guard.lastPlayerPos != null
-          && !isPlayerStepPlausible(guard.lastPlayerPos, guard.lastPlayerMs, candidate, nowMs)) {
-        log.warn("[loot-position] Rejected player teleport observation char={} dist={}",
-            session.characterId(), planarDistance(guard.lastPlayerPos, candidate));
+      if (guard.lastPlayerPos == null) {
+        guard.lastPlayerPos = candidate.clone();
+        guard.lastPlayerMs = nowMs;
+        guard.horizontalBudget = MAX_PLAYER_BURST_HORIZONTAL;
+        guard.verticalBudget = MAX_PLAYER_BURST_VERTICAL;
         return;
       }
-      guard.lastPlayerPos = candidate.clone();
-      guard.lastPlayerMs = nowMs;
+      if (!consumePlayerStep(guard, candidate, nowMs)) {
+        log.warn("[loot-position] Rejected player teleport observation char={} dist={}",
+            session.characterId(), planarDistance(guard.lastPlayerPos, candidate));
+      }
     }
 ```
 
 ### 次日接线（2 行委托）
-1. 在 `MonsterLootSync.observePlayerPosition`（`#L351-L366`）中委托 `L016LootMotionTokenBucket.shared().verifyAndConsumeStep(...)`：
+1. 在 `MonsterLootSync.observePlayerPosition`（`#L379-L397`）中委托 `L016LootMotionTokenBucket.shared().verifyAndConsumeStep(...)`：
 
 ```java
     long sessionKey = org.jfzr.expansion.l016.L016LootMotionTokenBucket.sessionKeyOf(session);
@@ -490,31 +533,32 @@ import org.jfzr.expansion.l016.L016LocationEventDispatcher;
     }
 ```
 
-2. 在 `MonsterLootSync.isPickupMotionAuthorized`（`#L409-L416`）中使用只读预览 `previewStep` 替代无令牌桶的 `isPlayerStepPlausible`：
+2. 在 `MonsterLootSync.isPickupMotionAuthorized`（`#L433-L456`）中委托 `L016AuthoritativePositionGate.shared().isPickupAuthorized(...)`（缺失权威基线时严格返回 `false` 并记 `PICKUP_NO_AUTHORITATIVE_BASELINE`）：
 
 ```java
-    long sessionKey = org.jfzr.expansion.l016.L016LootMotionTokenBucket.sessionKeyOf(session);
-    if (!org.jfzr.expansion.l016.L016LootMotionTokenBucket.shared().previewStep(sessionKey, position, nowMs).accepted()) {
+    if (!org.jfzr.expansion.l016.L016AuthoritativePositionGate.shared()
+        .isPickupAuthorized(null, session, position, position, nowMs,
+            org.jfzr.expansion.l016.L016AuthoritativePositionGate.DEFAULT_PICKUP_RADIUS,
+            org.jfzr.expansion.l016.L016AuthoritativePositionGate.DEFAULT_PICKUP_VERTICAL)) {
       return false;
     }
 ```
 
-## 3. 合法换区 / 复活传送重置与登出会话清理挂点
+## 3. 强前置必接：合法换区 / 复活传送重置与登出会话清理挂点
 
-### 3.1 换区、复活、服务端权威瞬移重置
-在服务端执行合法传送门换区、切图、复活重置玩家坐标处（与 `VillagePositionStream.syncAuthoritativePosition` / `FairPlayReportBridge.recordWarp` 同挂点）调用：
+### 3.1 换区、复活、服务端权威瞬移重置（强前置必接）
+在服务端执行合法进扇区、传送门换区、切图、复活重置玩家坐标处（与 `VillagePositionStream.syncAuthoritativePosition` / `FairPlayReportBridge.recordWarp` 同挂点）统一调用：
 
 ```java
-org.jfzr.expansion.l016.L016AuthoritativePositionGate.shared()
-    .resetAuthoritativePosition(session, authoritativePos, System.currentTimeMillis());
+org.jfzr.expansion.l016.L016AuthoritativeTransitionBridge.shared()
+    .onSectorTransition(session, villagePositions, stageId, sectorId, authoritativePos, System.currentTimeMillis());
 ```
 
-### 3.2 登出 / 断线内存清理
-在 `GameHandler.onDisconnect(Session session)`（`#L683-L703`）或 `cleanupOnlineModesOnDisconnect(Session session)`（`#L705-L724`）中调用，防止长期运行内存泄漏：
+### 3.2 登出 / 断线内存清理（强前置必接）
+在 `GameHandler.onDisconnect(Session session)`（`#L1287-L1313`）或 `cleanupOnlineModesOnDisconnect(Session session)`（`#L1315-L1345`）中调用（`sessionKeyOf` 已按 `session.id()` 隔离，顶号清理旧连接不会误清新建连接状态）：
 
 ```java
-org.jfzr.expansion.l016.L016AuthoritativePositionGate.shared()
-    .clearSession(org.jfzr.expansion.l016.L016LootMotionTokenBucket.sessionKeyOf(session));
+org.jfzr.expansion.l016.L016AuthoritativeTransitionBridge.shared().onSessionDisconnect(session);
 ```
 
 ## 4. 接线后验证命令

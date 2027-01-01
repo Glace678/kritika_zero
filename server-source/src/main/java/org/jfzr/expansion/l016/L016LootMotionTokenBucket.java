@@ -1,11 +1,19 @@
-// 【模块职责】维护按会话隔离的水平与垂直消耗型拾取移动令牌桶，拦截 0ms 连发微步推进。
+// 【模块职责】维护按会话稳定标识隔离的有界水平与垂直消耗型拾取移动令牌桶，拦截 0ms 连发微步推进并支持系统属性参数校准。
 // 【上游入口与下游输出】供 MonsterLootSync 与 L016AuthoritativePositionGate 校验步进、预览拾取位置与执行权威瞬移重置。
-// 【线程模型与不变量】纯内存 ConcurrentHashMap 按会话锁隔离，无 SQLite I/O，不阻塞 Netty 事件循环；时间增量严格钳位单调递增。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整突发上限或速率后复跑 L016LootPickupGuardTest 与 MovementValidationIsolationTest。
+// 【线程模型与不变量】纯内存有界 ConcurrentHashMap + 单调时钟 TTL 惰性淘汰，按会话锁隔离，无 SQLite I/O，不阻塞 Netty 事件循环。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整突发上限、速率或系统属性键后复跑 L016LootPickupGuardTest 与 MovementValidationIsolationTest。
 
 package org.jfzr.expansion.l016;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import org.jfzr.fairplay.FairPlayReportBridge;
 import org.jfzr.session.Session;
 
@@ -15,6 +23,17 @@ public final class L016LootMotionTokenBucket {
   public static final double DEFAULT_MAX_BURST_VERTICAL = 300.0;
   public static final double DEFAULT_MAX_SPEED_VERTICAL = 600.0;
   public static final double MAX_REFILL_DT = 2.0;
+  public static final int DEFAULT_MAX_SESSIONS = 8_192;
+  public static final long DEFAULT_ENTRY_TTL_MS = 30L * 60_000L;
+
+  public static final String PROP_MAX_BURST_HORIZONTAL = "jfzr.l016.bucket.maxBurstHorizontal";
+  public static final String PROP_MAX_SPEED_HORIZONTAL = "jfzr.l016.bucket.maxSpeedHorizontal";
+  public static final String PROP_MAX_BURST_VERTICAL = "jfzr.l016.bucket.maxBurstVertical";
+  public static final String PROP_MAX_SPEED_VERTICAL = "jfzr.l016.bucket.maxSpeedVertical";
+  public static final String PROP_MAX_REFILL_DT = "jfzr.l016.bucket.maxRefillDt";
+
+  private static final WeakHashMap<Session, Long> FALLBACK_SESSION_KEYS = new WeakHashMap<>();
+  private static final AtomicLong FALLBACK_KEY_SEQ = new AtomicLong((1L << 62) + 1L);
 
   private static final L016LootMotionTokenBucket SHARED = new L016LootMotionTokenBucket();
 
@@ -23,6 +42,9 @@ public final class L016LootMotionTokenBucket {
   private final double maxBurstVertical;
   private final double maxSpeedVertical;
   private final double maxRefillDt;
+  private final int maxSessions;
+  private final long entryTtlNanos;
+  private final LongSupplier monotonicNanosSource;
   private final ConcurrentHashMap<Long, SessionBucket> buckets = new ConcurrentHashMap<>();
 
   public record StepVerdict(
@@ -46,20 +68,25 @@ public final class L016LootMotionTokenBucket {
     double horizontalTokens;
     double verticalTokens;
     long rejectedSteps;
+    volatile long lastAccessMonoNanos;
 
-    SessionBucket(double initialHorizontal, double initialVertical) {
+    SessionBucket(double initialHorizontal, double initialVertical, long nowMonoNanos) {
       this.horizontalTokens = initialHorizontal;
       this.verticalTokens = initialVertical;
+      this.lastAccessMonoNanos = nowMonoNanos;
     }
   }
 
   public L016LootMotionTokenBucket() {
     this(
-        DEFAULT_MAX_BURST_HORIZONTAL,
-        DEFAULT_MAX_SPEED_HORIZONTAL,
-        DEFAULT_MAX_BURST_VERTICAL,
-        DEFAULT_MAX_SPEED_VERTICAL,
-        MAX_REFILL_DT);
+        readPositiveProperty(PROP_MAX_BURST_HORIZONTAL, DEFAULT_MAX_BURST_HORIZONTAL),
+        readPositiveProperty(PROP_MAX_SPEED_HORIZONTAL, DEFAULT_MAX_SPEED_HORIZONTAL),
+        readPositiveProperty(PROP_MAX_BURST_VERTICAL, DEFAULT_MAX_BURST_VERTICAL),
+        readPositiveProperty(PROP_MAX_SPEED_VERTICAL, DEFAULT_MAX_SPEED_VERTICAL),
+        readPositiveProperty(PROP_MAX_REFILL_DT, MAX_REFILL_DT),
+        DEFAULT_MAX_SESSIONS,
+        DEFAULT_ENTRY_TTL_MS,
+        System::nanoTime);
   }
 
   public L016LootMotionTokenBucket(
@@ -68,41 +95,79 @@ public final class L016LootMotionTokenBucket {
       double maxBurstVertical,
       double maxSpeedVertical,
       double maxRefillDt) {
+    this(
+        maxBurstHorizontal,
+        maxSpeedHorizontal,
+        maxBurstVertical,
+        maxSpeedVertical,
+        maxRefillDt,
+        DEFAULT_MAX_SESSIONS,
+        DEFAULT_ENTRY_TTL_MS,
+        System::nanoTime);
+  }
+
+  public L016LootMotionTokenBucket(
+      double maxBurstHorizontal,
+      double maxSpeedHorizontal,
+      double maxBurstVertical,
+      double maxSpeedVertical,
+      double maxRefillDt,
+      int maxSessions,
+      long entryTtlMs,
+      LongSupplier monotonicNanosSource) {
     requirePositiveFinite(maxBurstHorizontal, "maxBurstHorizontal");
     requirePositiveFinite(maxSpeedHorizontal, "maxSpeedHorizontal");
     requirePositiveFinite(maxBurstVertical, "maxBurstVertical");
     requirePositiveFinite(maxSpeedVertical, "maxSpeedVertical");
     requirePositiveFinite(maxRefillDt, "maxRefillDt");
+    if (maxSessions <= 0) {
+      throw new IllegalArgumentException("maxSessions must be positive");
+    }
+    if (entryTtlMs <= 0L) {
+      throw new IllegalArgumentException("entryTtlMs must be positive");
+    }
     this.maxBurstHorizontal = maxBurstHorizontal;
     this.maxSpeedHorizontal = maxSpeedHorizontal;
     this.maxBurstVertical = maxBurstVertical;
     this.maxSpeedVertical = maxSpeedVertical;
     this.maxRefillDt = maxRefillDt;
+    this.maxSessions = maxSessions;
+    this.entryTtlNanos = Math.multiplyExact(entryTtlMs, 1_000_000L);
+    this.monotonicNanosSource =
+        monotonicNanosSource == null ? System::nanoTime : monotonicNanosSource;
   }
 
   public static L016LootMotionTokenBucket shared() {
     return SHARED;
   }
 
+  /**
+   * Derives a stable per-connection isolation key from {@link Session#id()} so keys never split
+   * before/after character load and reconnect/kick evictions never clear the new connection's
+   * state.
+   */
   public static long sessionKeyOf(Session session) {
     if (session == null) {
       return 0L;
     }
-    int charId = session.characterId();
-    if (charId > 0) {
-      return charId;
+    String sessionId = session.id();
+    if (sessionId != null && !sessionId.isBlank()) {
+      return hashSessionId(sessionId);
     }
-    return Integer.toUnsignedLong(System.identityHashCode(session)) | (1L << 62);
+    synchronized (FALLBACK_SESSION_KEYS) {
+      return FALLBACK_SESSION_KEYS.computeIfAbsent(
+          session, ignored -> FALLBACK_KEY_SEQ.getAndIncrement());
+    }
   }
 
   public StepVerdict verifyAndConsumeStep(long sessionKey, float[] candidate, long nowMs) {
     if (!isValidPoint(candidate)) {
       return new StepVerdict(false, "INVALID_POSITION", Double.NaN, Double.NaN, 0.0, 0.0);
     }
-    SessionBucket bucket =
-        buckets.computeIfAbsent(
-            sessionKey, ignored -> new SessionBucket(maxBurstHorizontal, maxBurstVertical));
+    long nowMono = monotonicNanosSource.getAsLong();
+    SessionBucket bucket = bucketFor(sessionKey, nowMono);
     synchronized (bucket) {
+      bucket.lastAccessMonoNanos = nowMono;
       if (bucket.lastAcceptedPos == null) {
         bucket.lastAcceptedPos = copyPoint(candidate);
         bucket.lastAcceptedMs = nowMs;
@@ -122,7 +187,9 @@ public final class L016LootMotionTokenBucket {
     if (bucket == null) {
       return new StepVerdict(true, "NO_BASELINE", 0.0, 0.0, maxBurstHorizontal, maxBurstVertical);
     }
+    long nowMono = monotonicNanosSource.getAsLong();
     synchronized (bucket) {
+      bucket.lastAccessMonoNanos = nowMono;
       if (bucket.lastAcceptedPos == null) {
         return new StepVerdict(true, "NO_BASELINE", 0.0, 0.0, maxBurstHorizontal, maxBurstVertical);
       }
@@ -134,10 +201,10 @@ public final class L016LootMotionTokenBucket {
     if (!isValidPoint(pos)) {
       return;
     }
-    SessionBucket bucket =
-        buckets.computeIfAbsent(
-            sessionKey, ignored -> new SessionBucket(maxBurstHorizontal, maxBurstVertical));
+    long nowMono = monotonicNanosSource.getAsLong();
+    SessionBucket bucket = bucketFor(sessionKey, nowMono);
     synchronized (bucket) {
+      bucket.lastAccessMonoNanos = nowMono;
       bucket.lastAcceptedPos = copyPoint(pos);
       bucket.lastAcceptedMs = nowMs;
       bucket.horizontalTokens = maxBurstHorizontal;
@@ -147,6 +214,12 @@ public final class L016LootMotionTokenBucket {
 
   public void clearSession(long sessionKey) {
     buckets.remove(sessionKey);
+  }
+
+  public void clearSession(Session session) {
+    if (session != null) {
+      buckets.remove(sessionKeyOf(session));
+    }
   }
 
   public float[] lastAcceptedPosition(long sessionKey) {
@@ -177,6 +250,38 @@ public final class L016LootMotionTokenBucket {
 
   public int trackedSessionCount() {
     return buckets.size();
+  }
+
+  private SessionBucket bucketFor(long sessionKey, long nowMonoNanos) {
+    SessionBucket existing = buckets.get(sessionKey);
+    if (existing != null) {
+      existing.lastAccessMonoNanos = nowMonoNanos;
+      return existing;
+    }
+    if (buckets.size() >= maxSessions) {
+      evictBuckets(nowMonoNanos);
+    }
+    return buckets.computeIfAbsent(
+        sessionKey, ignored -> new SessionBucket(maxBurstHorizontal, maxBurstVertical, nowMonoNanos));
+  }
+
+  private void evictBuckets(long nowMonoNanos) {
+    buckets
+        .entrySet()
+        .removeIf(e -> (nowMonoNanos - e.getValue().lastAccessMonoNanos) >= entryTtlNanos);
+    int excess = buckets.size() - maxSessions + 1;
+    if (excess <= 0) {
+      return;
+    }
+    List<Map.Entry<Long, Long>> snapshot = new ArrayList<>(buckets.size());
+    for (Map.Entry<Long, SessionBucket> entry : buckets.entrySet()) {
+      snapshot.add(Map.entry(entry.getKey(), entry.getValue().lastAccessMonoNanos));
+    }
+    snapshot.sort(Comparator.comparingLong(Map.Entry::getValue));
+    int toRemove = Math.min(excess, snapshot.size());
+    for (int i = 0; i < toRemove; i++) {
+      buckets.remove(snapshot.get(i).getKey());
+    }
   }
 
   private StepVerdict evaluateLocked(
@@ -220,6 +325,35 @@ public final class L016LootMotionTokenBucket {
     }
     double dtSec = (nowMs - previousMs) / 1000.0;
     return Math.min(maxRefillDt, Math.max(0.0, dtSec));
+  }
+
+  private static long hashSessionId(String sessionId) {
+    byte[] bytes = sessionId.getBytes(StandardCharsets.UTF_8);
+    long h = 0xcbf29ce484222325L;
+    for (byte b : bytes) {
+      h ^= (b & 0xffL);
+      h *= 0x100000001b3L;
+    }
+    // SplitMix64 finalizer for strong avalanche across short/similar session IDs.
+    h ^= (h >>> 30);
+    h *= 0xbf58476d1ce4e5b9L;
+    h ^= (h >>> 27);
+    h *= 0x94d049bb133111ebL;
+    h ^= (h >>> 31);
+    return h == 0L ? 1L : h;
+  }
+
+  private static double readPositiveProperty(String key, double fallback) {
+    String raw = System.getProperty(key);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      double parsed = Double.parseDouble(raw.trim());
+      return Double.isFinite(parsed) && parsed > 0.0 ? parsed : fallback;
+    } catch (NumberFormatException ignored) {
+      return fallback;
+    }
   }
 
   private static boolean isValidPoint(float[] pos) {

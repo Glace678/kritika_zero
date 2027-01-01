@@ -1,16 +1,20 @@
-// 【模块职责】执行 L016 密室前置状态机、单步瞬移拦截、SweptColliderCCD 连续穿墙扫描与违规冷却风控闭环。
+// 【模块职责】执行 L016 密室前置状态机、冷启动零信任锚定、单步瞬移拦截、SweptColliderCCD 连续穿墙扫描与单调时钟违规冷却风控闭环。
 // 【上游入口与下游输出】L016MovementAndLocationGate 提交移动与 0xD67A 请求；输出 GateResult 并向 FairPlayReportBridge 上报 GEOMETRY 违规。
-// 【线程模型与不变量】按 (runKey, sessionId) 隔离会话状态，使用 ConcurrentHashMap 与单会话 synchronized 串行读写；默认强制生效，不依赖 P9 开关。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整四段校验顺序、冷却窗或节流间隔后必须运行 L016WallclipGatekeeperTest。
+// 【线程模型与不变量】按 (runKey, sessionId) 隔离会话状态，使用有界 ConcurrentHashMap + 单调时钟 TTL 惰性淘汰与单会话 synchronized 串行读写；默认强制生效，不依赖 P9 开关。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整冷启动锚定、单调时钟节流或容量上限后必须运行 L016WallclipGatekeeperTest。
 
 package org.jfzr.expansion.l016;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l016.L016SecretRoomBarrierRegistry.SecretRoomDefinition;
 import org.jfzr.fairplay.FairPlayReportBridge;
@@ -31,12 +35,25 @@ public final class L016WallclipGatekeeper {
   public static final double DEFAULT_STEP_TOLERANCE = 60.0;
   public static final long DEFAULT_VIOLATION_COOLDOWN_MS = 3_000L;
   public static final long DEFAULT_REPORT_THROTTLE_MS = 1_000L;
+  public static final int DEFAULT_MAX_SESSION_STATES = 8_192;
+  public static final int DEFAULT_MAX_RUN_UNLOCKED_KEYS = 4_096;
+  public static final long DEFAULT_ENTRY_TTL_MS = 30L * 60_000L;
   private static final double MAX_DT_SECONDS = 1.0;
+
+  /**
+   * Read-only callback for resolving an authoritative sector spawn anchor (e.g. via {@code
+   * StagePortals.spawn}) when a session has no previously verified anchor in the sector.
+   */
+  @FunctionalInterface
+  public interface SpawnAnchorResolver {
+    float[] resolveSpawn(Session session, String stageId, String sectorId);
+  }
 
   public enum GateDecision {
     ALLOW,
     DENY_INVALID_COORDS,
     DENY_COOLDOWN,
+    DENY_UNANCHORED_COLD_START,
     DENY_WALLCLIP,
     DENY_LOCKED_ROOM;
 
@@ -67,11 +84,29 @@ public final class L016WallclipGatekeeper {
     String stageId = "";
     String sectorId = "";
     Vec lastVerifiedAnchor;
-    long lastSampleMs;
+    long lastSampleEffectiveMs;
     final Set<String> unlockedPrerequisites = new HashSet<>();
-    long cooldownUntilMs = Long.MIN_VALUE;
+    long cooldownUntilEffectiveMs = Long.MIN_VALUE;
     boolean hasReported;
-    long lastReportMs;
+    long lastReportEffectiveMs;
+    boolean clockInitialized;
+    long effectiveMs;
+    long lastParamMs;
+    long lastMonoMs;
+    volatile long lastAccessMonoNanos;
+
+    SessionGateState(long nowMonoNanos) {
+      this.lastAccessMonoNanos = nowMonoNanos;
+    }
+  }
+
+  private static final class RunUnlockEntry {
+    final Set<String> keys = ConcurrentHashMap.newKeySet();
+    volatile long lastAccessMonoNanos;
+
+    RunUnlockEntry(long nowMonoNanos) {
+      this.lastAccessMonoNanos = nowMonoNanos;
+    }
   }
 
   private final L016SecretRoomBarrierRegistry registry;
@@ -79,9 +114,15 @@ public final class L016WallclipGatekeeper {
   private final double stepTolerance;
   private final long violationCooldownMs;
   private final long reportThrottleMs;
+  private final SpawnAnchorResolver spawnAnchorResolver;
+  private final LongSupplier monotonicNanosSource;
+  private final int maxSessionStates;
+  private final int maxRunUnlockedKeys;
+  private final long entryTtlNanos;
   private final ConcurrentHashMap<String, SessionGateState> sessionStates =
       new ConcurrentHashMap<>();
-  private final ConcurrentHashMap<String, Set<String>> runUnlockedKeys = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, RunUnlockEntry> runUnlockedKeys =
+      new ConcurrentHashMap<>();
 
   public L016WallclipGatekeeper(L016SecretRoomBarrierRegistry registry) {
     this(
@@ -89,7 +130,27 @@ public final class L016WallclipGatekeeper {
         DEFAULT_MAX_SPEED_PER_SEC,
         DEFAULT_STEP_TOLERANCE,
         DEFAULT_VIOLATION_COOLDOWN_MS,
-        DEFAULT_REPORT_THROTTLE_MS);
+        DEFAULT_REPORT_THROTTLE_MS,
+        null,
+        System::nanoTime,
+        DEFAULT_MAX_SESSION_STATES,
+        DEFAULT_MAX_RUN_UNLOCKED_KEYS,
+        DEFAULT_ENTRY_TTL_MS);
+  }
+
+  public L016WallclipGatekeeper(
+      L016SecretRoomBarrierRegistry registry, SpawnAnchorResolver spawnAnchorResolver) {
+    this(
+        registry,
+        DEFAULT_MAX_SPEED_PER_SEC,
+        DEFAULT_STEP_TOLERANCE,
+        DEFAULT_VIOLATION_COOLDOWN_MS,
+        DEFAULT_REPORT_THROTTLE_MS,
+        spawnAnchorResolver,
+        System::nanoTime,
+        DEFAULT_MAX_SESSION_STATES,
+        DEFAULT_MAX_RUN_UNLOCKED_KEYS,
+        DEFAULT_ENTRY_TTL_MS);
   }
 
   public L016WallclipGatekeeper(
@@ -98,6 +159,30 @@ public final class L016WallclipGatekeeper {
       double stepTolerance,
       long violationCooldownMs,
       long reportThrottleMs) {
+    this(
+        registry,
+        maxSpeedPerSec,
+        stepTolerance,
+        violationCooldownMs,
+        reportThrottleMs,
+        null,
+        System::nanoTime,
+        DEFAULT_MAX_SESSION_STATES,
+        DEFAULT_MAX_RUN_UNLOCKED_KEYS,
+        DEFAULT_ENTRY_TTL_MS);
+  }
+
+  public L016WallclipGatekeeper(
+      L016SecretRoomBarrierRegistry registry,
+      double maxSpeedPerSec,
+      double stepTolerance,
+      long violationCooldownMs,
+      long reportThrottleMs,
+      SpawnAnchorResolver spawnAnchorResolver,
+      LongSupplier monotonicNanosSource,
+      int maxSessionStates,
+      int maxRunUnlockedKeys,
+      long entryTtlMs) {
     this.registry = Objects.requireNonNull(registry, "registry");
     if (!Double.isFinite(maxSpeedPerSec) || maxSpeedPerSec <= 0.0) {
       throw new IllegalArgumentException("maxSpeedPerSec must be positive");
@@ -108,14 +193,34 @@ public final class L016WallclipGatekeeper {
     if (violationCooldownMs < 0L || reportThrottleMs < 0L) {
       throw new IllegalArgumentException("cooldown and throttle must be non-negative");
     }
+    if (maxSessionStates <= 0 || maxRunUnlockedKeys <= 0) {
+      throw new IllegalArgumentException("capacity limits must be positive");
+    }
+    if (entryTtlMs <= 0L) {
+      throw new IllegalArgumentException("entryTtlMs must be positive");
+    }
     this.maxSpeedPerSec = maxSpeedPerSec;
     this.stepTolerance = stepTolerance;
     this.violationCooldownMs = violationCooldownMs;
     this.reportThrottleMs = reportThrottleMs;
+    this.spawnAnchorResolver = spawnAnchorResolver;
+    this.monotonicNanosSource =
+        monotonicNanosSource == null ? System::nanoTime : monotonicNanosSource;
+    this.maxSessionStates = maxSessionStates;
+    this.maxRunUnlockedKeys = maxRunUnlockedKeys;
+    this.entryTtlNanos = Math.multiplyExact(entryTtlMs, 1_000_000L);
   }
 
   public L016SecretRoomBarrierRegistry registry() {
     return registry;
+  }
+
+  public int trackedSessionStateCount() {
+    return sessionStates.size();
+  }
+
+  public int trackedRunCount() {
+    return runUnlockedKeys.size();
   }
 
   public GateResult evaluateMovement(
@@ -132,9 +237,15 @@ public final class L016WallclipGatekeeper {
     if (isBlank(runKey) || isBlank(prerequisiteKey)) {
       return;
     }
-    runUnlockedKeys
-        .computeIfAbsent(runKey, ignored -> ConcurrentHashMap.newKeySet())
-        .add(prerequisiteKey);
+    long nowMono = monotonicNanosSource.getAsLong();
+    RunUnlockEntry existing = runUnlockedKeys.get(runKey);
+    if (existing == null && runUnlockedKeys.size() >= maxRunUnlockedKeys) {
+      evictRunUnlockedKeys(nowMono);
+    }
+    RunUnlockEntry entry =
+        runUnlockedKeys.computeIfAbsent(runKey, ignored -> new RunUnlockEntry(nowMono));
+    entry.lastAccessMonoNanos = nowMono;
+    entry.keys.add(prerequisiteKey);
   }
 
   public void syncAuthorizedAnchor(
@@ -142,14 +253,17 @@ public final class L016WallclipGatekeeper {
     if (session == null || !FairPlayReportBridge.isWithinBounds(spawnPos)) {
       return;
     }
+    long nowMono = monotonicNanosSource.getAsLong();
     String runKey = resolveRunKey(session, stageId);
-    SessionGateState state = stateFor(runKey, session);
+    SessionGateState state = stateFor(runKey, session, nowMono);
     synchronized (state) {
+      long effectiveNowMs = advanceEffectiveClock(state, nowMs, nowMono);
       state.stageId = safeText(stageId);
       state.sectorId = safeText(sectorId);
       state.lastVerifiedAnchor = new Vec(spawnPos[0], spawnPos[1], spawnPos[2]);
-      state.lastSampleMs = nowMs;
-      syncUnlockedKeys(runKey, state);
+      state.lastSampleEffectiveMs = effectiveNowMs;
+      state.lastAccessMonoNanos = nowMono;
+      syncUnlockedKeys(runKey, state, nowMono);
     }
   }
 
@@ -195,11 +309,15 @@ public final class L016WallclipGatekeeper {
     if (session == null || session.villageEntry() || !registry.hasBarriers(stageId, sectorId)) {
       return GateResult.allow();
     }
+    long nowMono = monotonicNanosSource.getAsLong();
     String runKey = resolveRunKey(session, stageId);
-    SessionGateState state = stateFor(runKey, session);
+    SessionGateState state = stateFor(runKey, session, nowMono);
     synchronized (state) {
-      syncUnlockedKeys(runKey, state);
-      return evaluateLocked(db, session, state, stageId, sectorId, pos, nowMs, advanceAnchor);
+      state.lastAccessMonoNanos = nowMono;
+      long effectiveNowMs = advanceEffectiveClock(state, nowMs, nowMono);
+      syncUnlockedKeys(runKey, state, nowMono);
+      return evaluateLocked(
+          db, session, state, stageId, sectorId, pos, effectiveNowMs, advanceAnchor);
     }
   }
 
@@ -210,34 +328,38 @@ public final class L016WallclipGatekeeper {
       String stageId,
       String sectorId,
       float[] pos,
-      long nowMs,
+      long effectiveNowMs,
       boolean advanceAnchor) {
     if (!FairPlayReportBridge.isWithinBounds(pos)) {
-      return rejectWithPenalty(db, session, state, GateDecision.DENY_INVALID_COORDS, "", -1, nowMs);
+      return rejectWithPenalty(
+          db, session, state, GateDecision.DENY_INVALID_COORDS, "", -1, effectiveNowMs);
     }
     Vec target = new Vec(pos[0], pos[1], pos[2]);
-    if (nowMs < state.cooldownUntilMs) {
-      return rejectDuringCooldown(db, session, state, nowMs);
+    if (effectiveNowMs < state.cooldownUntilEffectiveMs) {
+      return rejectDuringCooldown(db, session, state, effectiveNowMs);
     }
-    Optional<SecretRoomDefinition> lockedRoom =
-        registry.findLockedRoomContaining(stageId, sectorId, target, state.unlockedPrerequisites);
-    if (lockedRoom.isPresent() && FairPlayReportBridge.isHighRisk(session)) {
-      return rejectWithPenalty(
-          db, session, state, GateDecision.DENY_LOCKED_ROOM, lockedRoom.get().roomId(), -1, nowMs);
-    }
-    GateResult sweepFailure = checkDisplacementAndSweep(db, session, state, stageId, sectorId, target, nowMs);
+    GateResult sweepFailure =
+        checkDisplacementAndSweep(db, session, state, stageId, sectorId, target, effectiveNowMs);
     if (sweepFailure != null) {
       return sweepFailure;
     }
+    Optional<SecretRoomDefinition> lockedRoom =
+        registry.findLockedRoomContaining(stageId, sectorId, target, state.unlockedPrerequisites);
     if (lockedRoom.isPresent()) {
       return rejectWithPenalty(
-          db, session, state, GateDecision.DENY_LOCKED_ROOM, lockedRoom.get().roomId(), -1, nowMs);
+          db,
+          session,
+          state,
+          GateDecision.DENY_LOCKED_ROOM,
+          lockedRoom.get().roomId(),
+          -1,
+          effectiveNowMs);
     }
     if (advanceAnchor) {
       state.stageId = stageId;
       state.sectorId = sectorId;
       state.lastVerifiedAnchor = target;
-      state.lastSampleMs = Math.max(state.lastSampleMs, nowMs);
+      state.lastSampleEffectiveMs = Math.max(state.lastSampleEffectiveMs, effectiveNowMs);
     }
     return GateResult.allow();
   }
@@ -249,32 +371,75 @@ public final class L016WallclipGatekeeper {
       String stageId,
       String sectorId,
       Vec target,
-      long nowMs) {
+      long effectiveNowMs) {
     boolean sameSector = stageId.equals(state.stageId) && sectorId.equals(state.sectorId);
-    if (!sameSector || state.lastVerifiedAnchor == null) {
-      return null;
+    Vec origin;
+    double maxAllowedStep;
+    if (sameSector && state.lastVerifiedAnchor != null) {
+      origin = state.lastVerifiedAnchor;
+      long dtMs = Math.max(0L, effectiveNowMs - state.lastSampleEffectiveMs);
+      double dtSec = Math.min(dtMs / 1000.0, MAX_DT_SECONDS);
+      maxAllowedStep = dtSec * maxSpeedPerSec + stepTolerance;
+    } else {
+      origin = resolveColdStartSpawn(session, stageId, sectorId);
+      if (origin == null) {
+        return rejectWithPenalty(
+            db, session, state, GateDecision.DENY_UNANCHORED_COLD_START, "", -1, effectiveNowMs);
+      }
+      maxAllowedStep = stepTolerance;
     }
-    Vec delta = target.minus(state.lastVerifiedAnchor);
-    long dtMs = Math.max(0L, nowMs - state.lastSampleMs);
-    double dtSec = Math.min(dtMs / 1000.0, MAX_DT_SECONDS);
-    double maxAllowedStep = dtSec * maxSpeedPerSec + stepTolerance;
+    Vec delta = target.minus(origin);
     if (delta.length() > maxAllowedStep) {
-      return rejectWithPenalty(db, session, state, GateDecision.DENY_WALLCLIP, "", -1, nowMs);
+      return rejectWithPenalty(
+          db, session, state, GateDecision.DENY_WALLCLIP, "", -1, effectiveNowMs);
     }
     List<SweptColliderCCD.Box> barriers =
         registry.activeClosedBarriers(stageId, sectorId, state.unlockedPrerequisites);
     SweptColliderCCD.Hit hit =
-        SweptColliderCCD.first(
-            state.lastVerifiedAnchor, delta, L016SecretRoomBarrierRegistry.HULL, barriers);
+        SweptColliderCCD.first(origin, delta, L016SecretRoomBarrierRegistry.HULL, barriers);
     if (hit != null) {
-      return rejectWithPenalty(db, session, state, GateDecision.DENY_WALLCLIP, "", hit.id(), nowMs);
+      return rejectWithPenalty(
+          db, session, state, GateDecision.DENY_WALLCLIP, "", hit.id(), effectiveNowMs);
     }
     return null;
   }
 
+  private Vec resolveColdStartSpawn(Session session, String stageId, String sectorId) {
+    if (spawnAnchorResolver == null) {
+      return null;
+    }
+    try {
+      float[] spawn = spawnAnchorResolver.resolveSpawn(session, stageId, sectorId);
+      if (!FairPlayReportBridge.isWithinBounds(spawn)) {
+        return null;
+      }
+      return new Vec(spawn[0], spawn[1], spawn[2]);
+    } catch (RuntimeException failure) {
+      log.warn("[l016] spawn anchor resolver error: {}", failure.getMessage());
+      return null;
+    }
+  }
+
+  private long advanceEffectiveClock(SessionGateState state, long paramNowMs, long nowMonoNanos) {
+    long monoMs = nowMonoNanos / 1_000_000L;
+    if (!state.clockInitialized) {
+      state.clockInitialized = true;
+      state.effectiveMs = Math.max(0L, paramNowMs);
+      state.lastParamMs = paramNowMs;
+      state.lastMonoMs = monoMs;
+      return state.effectiveMs;
+    }
+    long monoDeltaMs = Math.max(0L, monoMs - state.lastMonoMs);
+    long paramDeltaMs = Math.max(0L, paramNowMs - state.lastParamMs);
+    state.effectiveMs += Math.max(monoDeltaMs, paramDeltaMs);
+    state.lastParamMs = paramNowMs;
+    state.lastMonoMs = monoMs;
+    return state.effectiveMs;
+  }
+
   private GateResult rejectDuringCooldown(
-      Database db, Session session, SessionGateState state, long nowMs) {
-    boolean reported = reportIfAllowed(db, session, state, nowMs);
+      Database db, Session session, SessionGateState state, long effectiveNowMs) {
+    boolean reported = reportIfAllowed(db, session, state, effectiveNowMs);
     return GateResult.deny(GateDecision.DENY_COOLDOWN, "", -1, reported);
   }
 
@@ -285,22 +450,22 @@ public final class L016WallclipGatekeeper {
       GateDecision decision,
       String roomId,
       int hitBoxId,
-      long nowMs) {
-    long nextCooldown = nowMs + violationCooldownMs;
-    if (nextCooldown > state.cooldownUntilMs) {
-      state.cooldownUntilMs = nextCooldown;
+      long effectiveNowMs) {
+    long nextCooldown = effectiveNowMs + violationCooldownMs;
+    if (nextCooldown > state.cooldownUntilEffectiveMs) {
+      state.cooldownUntilEffectiveMs = nextCooldown;
     }
-    boolean reported = reportIfAllowed(db, session, state, nowMs);
+    boolean reported = reportIfAllowed(db, session, state, effectiveNowMs);
     return GateResult.deny(decision, roomId, hitBoxId, reported);
   }
 
   private boolean reportIfAllowed(
-      Database db, Session session, SessionGateState state, long nowMs) {
-    if (state.hasReported && (nowMs - state.lastReportMs) < reportThrottleMs) {
+      Database db, Session session, SessionGateState state, long effectiveNowMs) {
+    if (state.hasReported && (effectiveNowMs - state.lastReportEffectiveMs) < reportThrottleMs) {
       return false;
     }
     state.hasReported = true;
-    state.lastReportMs = nowMs;
+    state.lastReportEffectiveMs = effectiveNowMs;
     try {
       FairPlayReportBridge.recordGeometryViolation(db, session);
       return true;
@@ -310,16 +475,63 @@ public final class L016WallclipGatekeeper {
     }
   }
 
-  private void syncUnlockedKeys(String runKey, SessionGateState state) {
-    Set<String> unlocked = runUnlockedKeys.get(runKey);
-    if (unlocked != null && !unlocked.isEmpty()) {
-      state.unlockedPrerequisites.addAll(unlocked);
+  private void syncUnlockedKeys(String runKey, SessionGateState state, long nowMonoNanos) {
+    RunUnlockEntry entry = runUnlockedKeys.get(runKey);
+    if (entry != null && !entry.keys.isEmpty()) {
+      entry.lastAccessMonoNanos = nowMonoNanos;
+      state.unlockedPrerequisites.addAll(entry.keys);
     }
   }
 
-  private SessionGateState stateFor(String runKey, Session session) {
+  private SessionGateState stateFor(String runKey, Session session, long nowMonoNanos) {
     String key = stateKey(runKey, resolveSessionId(session));
-    return sessionStates.computeIfAbsent(key, ignored -> new SessionGateState());
+    SessionGateState existing = sessionStates.get(key);
+    if (existing != null) {
+      existing.lastAccessMonoNanos = nowMonoNanos;
+      return existing;
+    }
+    if (sessionStates.size() >= maxSessionStates) {
+      evictSessionStates(nowMonoNanos);
+    }
+    return sessionStates.computeIfAbsent(key, ignored -> new SessionGateState(nowMonoNanos));
+  }
+
+  private void evictSessionStates(long nowMonoNanos) {
+    sessionStates
+        .entrySet()
+        .removeIf(e -> (nowMonoNanos - e.getValue().lastAccessMonoNanos) >= entryTtlNanos);
+    int excess = sessionStates.size() - maxSessionStates + 1;
+    if (excess <= 0) {
+      return;
+    }
+    List<Map.Entry<String, Long>> snapshot = new ArrayList<>(sessionStates.size());
+    for (Map.Entry<String, SessionGateState> entry : sessionStates.entrySet()) {
+      snapshot.add(Map.entry(entry.getKey(), entry.getValue().lastAccessMonoNanos));
+    }
+    snapshot.sort(Comparator.comparingLong(Map.Entry::getValue));
+    int toRemove = Math.min(excess, snapshot.size());
+    for (int i = 0; i < toRemove; i++) {
+      sessionStates.remove(snapshot.get(i).getKey());
+    }
+  }
+
+  private void evictRunUnlockedKeys(long nowMonoNanos) {
+    runUnlockedKeys
+        .entrySet()
+        .removeIf(e -> (nowMonoNanos - e.getValue().lastAccessMonoNanos) >= entryTtlNanos);
+    int excess = runUnlockedKeys.size() - maxRunUnlockedKeys + 1;
+    if (excess <= 0) {
+      return;
+    }
+    List<Map.Entry<String, Long>> snapshot = new ArrayList<>(runUnlockedKeys.size());
+    for (Map.Entry<String, RunUnlockEntry> entry : runUnlockedKeys.entrySet()) {
+      snapshot.add(Map.entry(entry.getKey(), entry.getValue().lastAccessMonoNanos));
+    }
+    snapshot.sort(Comparator.comparingLong(Map.Entry::getValue));
+    int toRemove = Math.min(excess, snapshot.size());
+    for (int i = 0; i < toRemove; i++) {
+      runUnlockedKeys.remove(snapshot.get(i).getKey());
+    }
   }
 
   private static String stateKey(String runKey, String sessionId) {
