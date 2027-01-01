@@ -71,7 +71,7 @@ public final class BattlePassRoyalAndReturnRegression {
       st.execute(
           "INSERT OR IGNORE INTO ItemInfo VALUES("
               + "1,'Event_Bind_EnhanceStone','MATERIAL_TAB',999,999,'NORMAL',0,'','1','','','')");
-      for (int id = 101; id <= 125; id++) {
+      for (int id = 101; id <= 126; id++) {
         st.execute(
             "INSERT INTO account(id,login,cash_point) VALUES(" + id + ",'bp_user_" + id + "',2000)");
         st.execute(
@@ -129,6 +129,7 @@ public final class BattlePassRoyalAndReturnRegression {
     testRoyalActivationBindsActiveSeasonAndRejectsNoActiveSeason();
     testCrossSeasonEntitlementIsolationRepurchaseAndInactiveSeasonPurchaseReject();
     testCrossSeasonEntitlementAndDailyPointsIsolation();
+    testOnlineCashShopBattlePassPurchaseEmitsSyncPush();
   }
 
   private void testUnpaidRoyalRejected() throws Exception {
@@ -1271,6 +1272,47 @@ public final class BattlePassRoyalAndReturnRegression {
     check(
         countRows("SELECT cash_point FROM account WHERE id=125") == cashBefore,
         "inactive season 0xE58D does not deduct cash_point");
+  }
+
+  private void testOnlineCashShopBattlePassPurchaseEmitsSyncPush() throws Exception {
+    ensureDailyMissionTable();
+    long nowSec = System.currentTimeMillis() / 1000L;
+    BattlePassRewardService.configureSeason(dao, "S1", true, 50, 2);
+    BattlePassRewardService.configureSeason(dao, "S2", false, 50, 2);
+    execUpdate(
+        "UPDATE battle_pass_season SET started_at=?, ends_at=" + (nowSec + 86_400L)
+            + " WHERE season_id='S1'",
+        nowSec - 120L);
+    insertDailyMission(126L, "s1_online_buy_daily", "2026-12-30", nowSec - 60L, nowSec - 30L, 250);
+
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session onlineBuyer = onlineSession(126, 1026, channel);
+      onlineBuyer.villageEntry(true);
+      byte[] buyBody = new PacketWriter().u32(9099).toByteArray();
+      List<Packet> emitted =
+          dispatch(onlineBuyer, P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS, buyBody);
+      check(
+          emitted.size() == 2,
+          "online 0xE58D must emit purchase reply + 0xF95E, got " + emitted.size());
+      P12BinaryWireCodec.RouteSchema route =
+          P12BinaryWireCodec.route(P12EconomyService.OP_CASHSHOP_BUY_BATTLE_PASS);
+      check(emitted.get(0).opcode() == route.s2cOpcode(), "first frame must be 0xE58D S2C reply");
+      Map<String, Object> buyReply = P12BinaryWireCodec.decodeReply(route, emitted.get(0).body());
+      check(intVal(buyReply, "OidProduct") == 9099, "online 0xE58D reply OidProduct=9099");
+      check(
+          emitted.get(1).opcode() == BattlePassRewardService.S2C_SYNC_BATTLE_PASS,
+          "second frame must be 0xF95E SyncBattlePass");
+      verifySyncBattlePassWire(emitted.get(1).body(), 250L, 2L, Map.of(), 126L);
+      check(
+          countRows(
+                  "SELECT unlocked_step FROM battle_pass_progress "
+                      + "WHERE character_id=126 AND season_id='S1'")
+              == 2,
+          "online 0xE58D syncs daily points into unlocked_step=2");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
   }
 
   private void execUpdate(String sql, Long longParam) throws Exception {

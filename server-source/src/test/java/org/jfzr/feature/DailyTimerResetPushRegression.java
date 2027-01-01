@@ -8,9 +8,13 @@ import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -23,11 +27,15 @@ import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.QuestAuxiliaryDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.NativeScalarCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -62,6 +70,7 @@ public final class DailyTimerResetPushRegression {
         ctx = constructContext(config, db);
         verifySessionIsolationAndBoundaryPushes(ctx, resourceDir);
         verifyLoginAchievementPush(ctx, resourceDir);
+        verifyDailyClaimSyncsBattlePassAndPushesOrder(ctx, resourceDir);
         verifyOnlineExpiredTitleSweep(ctx);
         verifySchedulerShutdownStopsSweep();
       } finally {
@@ -168,6 +177,8 @@ public final class DailyTimerResetPushRegression {
       expect(pts[0] == 2 && pts[1] == 2,
           "DailyGrants.onLogin 0x0069 should push non-zero dayPoint=2 weekPoint=2, got "
               + Arrays.toString(pts));
+      Packet loginBp = findAfterOpcode(loginPackets, 0x0069, BattlePassRewardService.S2C_SYNC_BATTLE_PASS);
+      expect(loginBp != null, "DailyGrants.onLogin did not push 0xF95E after 0x0069");
 
       // Verify push failure during onLogin is isolated and does not block login.
       Session faulty = registerSession(ctx, faultyLoginChannel, "login-faulty", "异常登录");
@@ -187,6 +198,94 @@ public final class DailyTimerResetPushRegression {
       faultyLoginChannel.finishAndReleaseAll();
       loginChannel.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyDailyClaimSyncsBattlePassAndPushesOrder(
+      GameContext ctx, Path resourceDir) throws Exception {
+    var channel = new EmbeddedChannel();
+    try {
+      P12WaveStateDao stateDao = new P12WaveStateDao(ctx.database());
+      long nowSec = System.currentTimeMillis() / 1000L;
+      BattlePassRewardService.configureSeason(stateDao, "S1", true, 50, 2);
+      try (Connection conn = ctx.database().open();
+          PreparedStatement ps =
+              conn.prepareStatement(
+                  "UPDATE battle_pass_season SET started_at=?, ends_at=? WHERE season_id='S1'")) {
+        ps.setLong(1, nowSec - 120L);
+        ps.setLong(2, nowSec + 86_400L);
+        ps.executeUpdate();
+      }
+
+      Session session = registerSession(ctx, channel, "daily-bp-claim", "战令日常角色");
+      long roleId = session.characterId();
+      var rules = DailyMissionRules.load(resourceDir);
+      var svc = new DailyMissionService(ctx.database(), rules, Clock.systemUTC());
+      expect(svc.accept(roleId, "Daily_BP_100"), "accept Daily_BP_100");
+      svc.record(roleId, "ev_bp_100", DailyMissionRules.Event.STAGE_CLEAR, "Stage_BP");
+      drainPackets(channel);
+
+      Packet claimPkt = buildDailyClaimPacket(2, List.of("Daily_BP_100"));
+      expect(DailyMissionSync.tryHandle(ctx, session, claimPkt), "0xD3DA must be handled");
+      List<Packet> packets = drainPackets(channel);
+
+      int idxComplete = indexOfOpcode(packets, 0x5584);
+      int idxAch = indexOfOpcode(packets, 0x0069);
+      int idxBp = indexOfOpcode(packets, BattlePassRewardService.S2C_SYNC_BATTLE_PASS);
+      expect(idxComplete >= 0, "0xD3DA must push 0x5584");
+      expect(idxAch > idxComplete, "0x0069 must follow 0x5584");
+      expect(idxBp > idxAch, "0xF95E must follow 0x0069");
+
+      PacketReader bpReader = new PacketReader(packets.get(idxBp).body());
+      expect(bpReader.u16() == 16655 && bpReader.u16() == 17110, "0xF95E Info header");
+      long bpPoints = bpReader.u32();
+      expect(bpPoints == 100L, "0xF95E Bp must reflect claimed 100 points, got " + bpPoints);
+
+      try (Connection conn = ctx.database().open();
+          PreparedStatement ps =
+              conn.prepareStatement(
+                  "SELECT unlocked_step FROM battle_pass_progress "
+                      + "WHERE character_id=? AND season_id='S1'")) {
+        ps.setLong(1, roleId);
+        try (ResultSet rs = ps.executeQuery()) {
+          expect(rs.next() && rs.getInt(1) == 1, "battle_pass_progress.unlocked_step must advance to 1");
+        }
+      }
+      ctx.sessions().remove(session);
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static Packet buildDailyClaimPacket(int missionType, List<String> ids) {
+    var writer = new PacketWriter().u32(missionType).fieldTag("CompleteIds").u16(14652).u32(ids.size());
+    for (String id : ids) {
+      writer.bytes(RoleListBuilder.wstr(id));
+    }
+    byte[] payload = writer.toByteArray();
+    var body = ByteBuffer.allocate(payload.length + 3).order(ByteOrder.LITTLE_ENDIAN);
+    body.put(payload).put((byte) 40);
+    int length = FrameCodec.HEADER_LEN + body.capacity();
+    var input = ByteBuffer.allocate(length - 2).order(ByteOrder.LITTLE_ENDIAN);
+    input.putShort((short) length).putShort((short) FrameCodec.HASH_NETSTREAM).putShort((short) 0xD3DA);
+    input.put(body.array(), 0, body.position());
+    int check = 0;
+    for (byte data : input.array()) {
+      check ^= (data & 255) << 8;
+      for (int i = 0; i < 8; i++) {
+        check = ((check << 1) ^ ((check & 32768) == 0 ? 0 : 0x8005)) & 65535;
+      }
+    }
+    body.put((byte) (check >>> 8)).put((byte) check);
+    return new Packet(0xD3DA, body.array());
+  }
+
+  private static int indexOfOpcode(List<Packet> packets, int opcode) {
+    for (int i = 0; i < packets.size(); i++) {
+      if (packets.get(i).opcode() == opcode) {
+        return i;
+      }
+    }
+    return -1;
   }
 
   private static void verifyOnlineExpiredTitleSweep(GameContext ctx) throws Exception {
@@ -472,6 +571,14 @@ public final class DailyTimerResetPushRegression {
               <StageConditions><item><key value="Stage_A"/><value><ClearCount value="1"/></value></item></StageConditions>
             </CompleteCondition>
             <CompleteReward><Gold value="50"/><DailyTodoAchievementPoint value="2"/></CompleteReward>
+          </item>
+          <item><Id value="Daily_BP_100"/><MissionType value="REPEAT"/><ResetType value="DAILY"/>
+            <AcceptCondition><Enable value="true"/><Level value="1"/></AcceptCondition>
+            <ExcludeCondition><Enable value="false"/></ExcludeCondition>
+            <CompleteCondition><DetailConditionCompleteType value="OR"/><StageClearCount value="1"/>
+              <StageConditions><item><key value="Stage_BP"/><value><ClearCount value="1"/></value></item></StageConditions>
+            </CompleteCondition>
+            <CompleteReward><Gold value="50"/><DailyTodoAchievementPoint value="100"/></CompleteReward>
           </item>
         </DailyTodoInfo></allm>
         """);
