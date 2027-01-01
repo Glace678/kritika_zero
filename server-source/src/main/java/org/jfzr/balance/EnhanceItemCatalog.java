@@ -80,7 +80,7 @@ public final class EnhanceItemCatalog {
     if (itemId == null || itemId.isBlank()) {
       return false;
     }
-    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, true);
+    ItemMeta meta = readItemMeta(conn, itemRowId, itemId, itemRowId >= 0);
     if (meta == null) {
       return isOfficialEnhanceStoneId(itemId);
     }
@@ -415,7 +415,14 @@ public final class EnhanceItemCatalog {
       return 0;
     }
     String normKey = key == null ? "" : key.trim().toLowerCase(Locale.ROOT);
-    double scaled = normKey.endsWith("bps") ? val : val * 100.0;
+    double scaled;
+    if (normKey.endsWith("bps")) {
+      scaled = val;
+    } else if (val < 1.0) {
+      scaled = val * 10000.0;
+    } else {
+      scaled = val * 100.0;
+    }
     return (int) Math.clamp(Math.round(scaled), 0L, 10000L);
   }
 
@@ -461,22 +468,22 @@ public final class EnhanceItemCatalog {
       cleaned = cleaned.substring(1, cleaned.length() - 1);
     }
     String[] parts = cleaned.replaceAll("\\s+", "").split("[,~\\-]", -1);
+    if (parts.length == 1) {
+      int exact = parseNonNegativeInt(parts[0]);
+      return exact >= 0 && value == exact;
+    }
     if (parts.length != 2) {
       return false;
     }
-    try {
-      int min = Integer.parseInt(parts[0]);
-      int max = Integer.parseInt(parts[1]);
-      if (min < 0 || max < 0 || (max > 0 && min > max)) {
-        return false;
-      }
-      if (min == 0 && max == 0) {
-        return true;
-      }
-      return value >= min && (max <= 0 || value <= max);
-    } catch (NumberFormatException ex) {
+    int min = parseNonNegativeInt(parts[0]);
+    int max = parseNonNegativeInt(parts[1]);
+    if (min < 0 || max < 0 || min > max) {
       return false;
     }
+    if (min == 0 && max == 0) {
+      return true;
+    }
+    return value >= min && value <= max;
   }
 
   private static int parseNonNegativeInt(String raw) {
