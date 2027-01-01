@@ -186,7 +186,6 @@ public final class FairPlayReportBridge {
     long lastServerMs;
     long lastClientMs;
     long lastDecisionMs;
-    volatile long lastAccessMs;
     volatile long lastTouchMs;
     volatile WeakReference<Session> sessionRef;
     MovementConsistencyValidator.Transition mobilityTransition =
@@ -201,7 +200,6 @@ public final class FairPlayReportBridge {
     volatile long lastMovementViolationMs = 0L;
 
     SessionState(long nowMs) {
-      this.lastAccessMs = nowMs;
       this.lastTouchMs = nowMs;
     }
 
@@ -210,7 +208,6 @@ public final class FairPlayReportBridge {
     }
 
     void touch(Session session, long nowMs) {
-      this.lastAccessMs = nowMs;
       this.lastTouchMs = nowMs;
       if (session != null) {
         WeakReference<Session> ref = this.sessionRef;
@@ -232,12 +229,6 @@ public final class FairPlayReportBridge {
       return session.channel() != null && !session.channel().isOpen();
     }
   }
-
-  private record MonitorCandidate(
-      SequentialMonitor monitor, boolean review, double minP, int maxStat, boolean highRisk) {}
-
-  private record StateEvictCandidate(
-      String key, SessionState state, boolean highRisk, long lastAccessMs) {}
 
   private FairPlayReportBridge() {}
 
@@ -1196,25 +1187,6 @@ public final class FairPlayReportBridge {
     }
   }
 
-  private static MonitorCandidate snapshotMonitorCandidate(SessionState state) {
-    synchronized (state) {
-      if (state.telemetry == null) {
-        return null;
-      }
-      SequentialMonitor monitor = state.telemetry.monitor();
-      if (monitor.observations() <= 0) {
-        return null;
-      }
-      double minP = 1.0;
-      int maxStat = Integer.MIN_VALUE;
-      for (SequentialMonitor.Trace trace : monitor.traces()) {
-        minP = Math.min(minP, trace.p());
-        maxStat = Math.max(maxStat, Math.max(trace.wald(), trace.page()));
-      }
-      return new MonitorCandidate(monitor, monitor.review(), minP, maxStat, state.highRisk);
-    }
-  }
-
   private static Signal evaluateHeal(
       Session session, SessionState state, long nowMs, long deltaHp, boolean dead) {
     if (dead || deltaHp <= 0L) {
@@ -1358,13 +1330,6 @@ public final class FairPlayReportBridge {
             failure.getMessage());
       }
       SessionObservations.add(db, decision);
-    }
-  }
-
-  private static void revokeAndClose(Session session) {
-    session.revoke();
-    if (session.channel() != null) {
-      session.channel().close();
     }
   }
 
@@ -1629,23 +1594,6 @@ public final class FairPlayReportBridge {
         it.remove();
       } else {
         break;
-      }
-    }
-  }
-
-  private static void collectActiveMonitorSnapshots(
-      Set<SequentialMonitor> seen,
-      List<List<SequentialMonitor.Trace>> reviewed,
-      List<List<SequentialMonitor.Trace>> normal) {
-    for (SessionState state : STATES.values()) {
-      synchronized (state) {
-        if (state.telemetry == null) {
-          continue;
-        }
-        SequentialMonitor monitor = state.telemetry.monitor();
-        if (monitor.observations() > 0 && seen.add(monitor)) {
-          (monitor.review() ? reviewed : normal).add(monitor.traces());
-        }
       }
     }
   }
@@ -2038,7 +1986,6 @@ public final class FairPlayReportBridge {
   static void touchStateForTest(Session session, long touchMs) {
     SessionState state = STATES.get(sessionKey(session));
     if (state != null) {
-      state.lastAccessMs = touchMs;
       state.lastTouchMs = touchMs;
     }
   }

@@ -128,16 +128,6 @@ public final class MovementConsistencyValidator {
     return wrappedDelta >= 0L && wrappedDelta <= U32_WRAP_MARGIN_MS;
   }
 
-  private static long clientAdvance(long origin, long current, boolean wrapped) {
-    if (current >= origin) {
-      return current - origin;
-    }
-    if (wrapped || (origin < U32_WRAP_MOD && current < U32_WRAP_MOD)) {
-      return (current + U32_WRAP_MOD) - origin;
-    }
-    return current - origin;
-  }
-
   private Signal evaluateRollback(long at, long client) {
     long rollback = lastClient - client;
     if (rollback > MAX_CLOCK_ROLLBACK_MS) {

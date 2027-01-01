@@ -520,23 +520,6 @@ public final class FairPlayRiskRegistry {
     }
   }
 
-  private static String selectOverflowVictim(Bucket bucket, long nowMs) {
-    String victimKey = null;
-    double lowestScore = Double.POSITIVE_INFINITY;
-    for (var item : bucket.entries.entrySet()) {
-      FairPlayEnforcementEngine engine = item.getValue().engine;
-      if (!engine.hasActiveRisk(nowMs)) {
-        return item.getKey();
-      }
-      double riskScore = engine.currentRiskScore(nowMs);
-      if (riskScore < lowestScore) {
-        lowestScore = riskScore;
-        victimKey = item.getKey();
-      }
-    }
-    return victimKey;
-  }
-
   private static void evictLowRisk(
       Bucket bucket, long nowMs, int maxEntries, boolean zeroScoreOnly) {
     var iterator = bucket.entries.entrySet().iterator();
