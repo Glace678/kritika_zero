@@ -24,10 +24,7 @@ public final class WorldBalanceAudit {
           "WorldBalanceAudit <catalog.db> <actual-config.properties>");
     }
 
-    Properties props = new Properties();
-    try (var in = java.nio.file.Files.newInputStream(Path.of(args[1]))) {
-      props.load(in);
-    }
+    Properties props = BalanceSafeFiles.loadProperties(Path.of(args[1]));
     WorldTuning worldTuning = WorldTuning.from(props);
     String url =
         "jdbc:sqlite:"

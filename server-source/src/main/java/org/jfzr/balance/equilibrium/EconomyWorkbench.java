@@ -7,12 +7,11 @@ package org.jfzr.balance.equilibrium;
 
 import java.io.BufferedWriter;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import org.jfzr.balance.BalanceSafeFiles;
 import org.jfzr.balance.WorldTuning;
 
 /**
@@ -44,13 +43,11 @@ public final class EconomyWorkbench {
             seed = Long.decode(arguments[4]);
         }
         CareerInputs inputs = CareerInputs.read(catalog);
-        Properties config = new Properties();
-        try (var stream = Files.newInputStream(configuration)) {
-            config.load(stream);
-        }
+        Properties config = BalanceSafeFiles.loadProperties(configuration);
         int pity = configInt(config, "loot.pity-limit");
         int bias = configInt(config, "loot.smart-percent");
         WorldTuning.validateLootTuning(bias, pity);
+        BalanceSafeFiles.validateOutputDirectoryPath(output);
         long planningStart = System.nanoTime();
         EconomyPlan.Plan plan = EconomyPlan.solve(inputs, pity, bias);
         long simulationStart = System.nanoTime();
@@ -61,9 +58,9 @@ public final class EconomyWorkbench {
         if (careers == REQUIRED_CAREERS && seed == PRIMARY_SEED) {
             checkPrimaryRun(report);
         }
-        Files.createDirectories(output);
-        writeReport(output, plan, report, simulationStart - planningStart, end - simulationStart);
-        writeLinearEvidence(output, plan.audit(), plan.certificate());
+        Path validatedOutput = BalanceSafeFiles.prepareOutputDirectory(output);
+        writeReport(validatedOutput, plan, report, simulationStart - planningStart, end - simulationStart);
+        writeLinearEvidence(validatedOutput, plan.audit(), plan.certificate());
     }
 
     public static int validateCareers(int careers) {
@@ -297,7 +294,7 @@ public final class EconomyWorkbench {
     }
 
     private static BufferedWriter newWriter(Path path) throws IOException {
-        return Files.newBufferedWriter(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+        return BalanceSafeFiles.newCreateNewUtf8Writer(path);
     }
 
     public static void writeRow(BufferedWriter writer, Object... cells) throws IOException {
