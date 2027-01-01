@@ -302,7 +302,8 @@ final class SalvageVaultSnapshot {
 
   static void checkDestination(Connection connection, Ticket stored) throws Exception {
     var item = stored.item();
-    StockIdentity.verify(connection, stored.uid(), 0);
+    StockIdentity.verifyExcluding(
+        connection, stored.uid(), 0, Set.of(StockIdentity.SALVAGE_RECOVERY_TABLE));
     rejectReferenced(connection, item.id(), stored.uid());
     if (item.slot() < 0 || item.slot() >= InventoryCapacityDao.capacity(connection, stored.owner(), item.tab())
         || count(connection, "SELECT count(*) FROM character_inventory WHERE id=?", item.id()) != 0
@@ -334,7 +335,13 @@ final class SalvageVaultSnapshot {
     restorePity(connection, stored);
     restoreEnchants(connection, stored);
     restoreSockets(connection, stored);
-    StockIdentity.assertStack(connection, stored.owner(), stored.uid(), stored.item().itemId(), 1);
+    StockIdentity.assertBagStack(
+        connection,
+        stored.owner(),
+        stored.uid(),
+        stored.item().itemId(),
+        1,
+        Set.of(StockIdentity.SALVAGE_RECOVERY_TABLE));
     if (!Arrays.equals(stored.nativeBytes(), nativeEncoding(connection, stored.item(), hasExpireTime))) {
       throw new IllegalArgumentException("Native inventory encoding changed; restore rolled back");
     }
@@ -444,7 +451,9 @@ final class SalvageVaultSnapshot {
     var props = hasExpireTime
         ? InventoryItemBusiness.inventory(connection, row, 1)
         : legacyInventoryProps(connection, row);
-    if (!"".equals(props.get("PrimaryJewelId")) || !"".equals(props.get("SecondaryJewelId"))
+    boolean hasJewels = !"".equals(props.get("PrimaryJewelId"))
+        || !"".equals(props.get("SecondaryJewelId"));
+    if ((hasJewels && !TradeModels.tableExists(connection, "p12_item_jewel_sockets"))
         || !List.of().equals(props.get("IdentifiedOptions"))) {
       throw new IllegalArgumentException("Uncertified native jewel/identify payload");
     }

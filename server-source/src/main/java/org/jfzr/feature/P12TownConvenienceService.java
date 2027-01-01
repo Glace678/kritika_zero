@@ -466,7 +466,10 @@ public final class P12TownConvenienceService {
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
     int remaining = slotRow.stackCount() - sellCount;
-    StockIdentity.assertStack(connection, ctx.characterId(), uid, slotRow.itemId(), remaining);
+    Set<String> excluded =
+        ctx.canBuyBack() ? Set.of(StockIdentity.MERCHANT_SALE_TABLE) : Set.of();
+    StockIdentity.assertBagStack(
+        connection, ctx.characterId(), uid, slotRow.itemId(), remaining, excluded);
     journal.consume(
         ctx.characterId(),
         "shop",

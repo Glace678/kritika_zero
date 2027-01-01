@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.FeatureDb;
 
@@ -55,7 +56,13 @@ public final class DisassemblyJournal {
     }
     ledger.consume(owner, "salvage", "GOLD", 0, fee, wallet);
     for (var input : removed) {
-      StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0);
+      StockIdentity.assertBagStack(
+          connection,
+          owner,
+          input.uid(),
+          input.key(),
+          0,
+          Set.of(StockIdentity.SALVAGE_RECOVERY_TABLE));
       ledger.consume(owner, "salvage", item(input.key()), input.uid(), 1, 0);
     }
     var totals = new HashMap<String, Integer>();

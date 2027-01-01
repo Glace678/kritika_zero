@@ -24,15 +24,19 @@ public final class StockIdentity {
       COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)),0),id)
       """;
   private static final String REQUIRED_TABLE = "character_inventory";
+  public static final String SALVAGE_RECOVERY_TABLE = "p14_salvage_recovery";
+  public static final String MERCHANT_SALE_TABLE = "track2_merchant_sale";
+  public static final Set<String> ARCHIVE_TABLES =
+      Set.of(SALVAGE_RECOVERY_TABLE, MERCHANT_SALE_TABLE);
   private static final List<CustodyTable> CUSTODY_TABLES = List.of(
       new CustodyTable(REQUIRED_TABLE, SERIAL + " = ?1"),
       new CustodyTable("economy_auction_escrow", "item_uid = ?1"),
       new CustodyTable("auction_listings", "status = 'ACTIVE' AND item_uid = ?1"),
       new CustodyTable("mail_attachments", "state = 'HELD' AND item_uid = ?1"),
       new CustodyTable("trade_escrow_items", "state = 'HELD' AND item_uid = ?1"),
-      new CustodyTable("p14_salvage_recovery",
+      new CustodyTable(SALVAGE_RECOVERY_TABLE,
           "((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)) = ?1"),
-      new CustodyTable("track2_merchant_sale",
+      new CustodyTable(MERCHANT_SALE_TABLE,
           "was_full = 1 AND ((COALESCE(serial_hi,0)<<32) | (serial_lo & 4294967295)) = ?1"));
   private static final String EXISTING_TABLES_SQL = """
       SELECT name FROM sqlite_master WHERE type='table' AND name IN (
@@ -54,6 +58,12 @@ public final class StockIdentity {
   }
 
   public static long countActiveCustody(Connection connection, long uid) throws SQLException {
+    return countActiveCustodyExcluding(connection, uid, Set.of());
+  }
+
+  public static long countActiveCustodyExcluding(
+      Connection connection, long uid, Set<String> excludedArchiveTables) throws SQLException {
+    validateExcludedArchiveTables(excludedArchiveTables);
     Set<String> existing = existingCustodyTables(connection);
     if (!existing.contains(REQUIRED_TABLE)) {
       throw new SQLException("Missing required table: " + REQUIRED_TABLE);
@@ -61,7 +71,7 @@ public final class StockIdentity {
     var sql = new StringBuilder("SELECT ");
     boolean first = true;
     for (CustodyTable entry : CUSTODY_TABLES) {
-      if (!existing.contains(entry.name())) {
+      if (!existing.contains(entry.name()) || excludedArchiveTables.contains(entry.name())) {
         continue;
       }
       if (!first) {
@@ -75,8 +85,26 @@ public final class StockIdentity {
   }
 
   public static void verify(Connection connection, long uid, int expected) throws SQLException {
-    if (uid == 0 || countActiveCustody(connection, uid) != expected) {
+    verifyExcluding(connection, uid, expected, Set.of());
+  }
+
+  public static void verifyExcluding(
+      Connection connection, long uid, int expected, Set<String> excludedArchiveTables)
+      throws SQLException {
+    validateExcludedArchiveTables(excludedArchiveTables);
+    if (uid == 0 || countActiveCustodyExcluding(connection, uid, excludedArchiveTables) != expected) {
       throw new BusinessRejectionException("Non-unique or absent stock identity");
+    }
+  }
+
+  private static void validateExcludedArchiveTables(Set<String> excludedArchiveTables) {
+    if (excludedArchiveTables == null) {
+      throw new IllegalArgumentException("Excluded archive table set must not be null");
+    }
+    for (String table : excludedArchiveTables) {
+      if (table == null || !ARCHIVE_TABLES.contains(table)) {
+        throw new IllegalArgumentException("Only archive custody tables may be excluded: " + table);
+      }
     }
   }
 
@@ -93,8 +121,19 @@ public final class StockIdentity {
 
   public static void assertStack(
       Connection connection, long owner, long uid, String item, int remaining) throws SQLException {
+    assertBagStack(connection, owner, uid, item, remaining, Set.of());
+  }
+
+  public static void assertBagStack(
+      Connection connection,
+      long owner,
+      long uid,
+      String item,
+      int remaining,
+      Set<String> excludedArchiveTables)
+      throws SQLException {
     int expected = remaining > 0 ? 1 : 0;
-    verify(connection, uid, expected);
+    verifyExcluding(connection, uid, expected, excludedArchiveTables);
     if (remaining < 0 || scalar(connection, CHECK_ROW, owner, uid, remaining, item) != expected) {
       throw new BusinessRejectionException("Stock count or owner diverged");
     }
