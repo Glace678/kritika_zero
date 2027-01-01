@@ -56,6 +56,7 @@ public final class ServerListenerRun implements AutoCloseable {
   private volatile MonsterAiScheduler aiScheduler;
   private volatile AuctionExpiryScheduler auctionExpiryScheduler;
   private volatile ScheduledExecutorService tradeExpiryScheduler;
+  private volatile org.jfzr.redteam.guards.L099_WalCheckpointWatchdogGuard walWatchdog;
   private volatile LauncherApi launcher;
   private volatile org.jfzr.admin.AdminControlPlane console;
   private volatile LocalControl control;
@@ -140,7 +141,8 @@ public final class ServerListenerRun implements AutoCloseable {
     listeners.add(new TcpService(config.bindAddress(), config.gatewayPort(), Stage.GATEWAY,
         new GatewayHandler(context), context, boss, worker));
     if (endgame && context.database().solo().enabled()) {
-      lane = new SqliteWriteBatchEngine(context.database(), 5, 2);
+      lane = org.jfzr.redteam.guards.L099_SqliteBatchBackpressureGuard.sharedEngineFor(
+          context.database(), 5, 2);
     }
     listeners.add(new TcpService(config.bindAddress(), config.gamePort(), Stage.GAME,
         new GameHandler(context, lane), context, boss, worker));
@@ -186,6 +188,9 @@ public final class ServerListenerRun implements AutoCloseable {
     });
     tradeExpiryScheduler.scheduleWithFixedDelay(
         () -> sweepStaleTrades(pendingTtl, openTtl), 30L, 30L, TimeUnit.SECONDS);
+    walWatchdog =
+        org.jfzr.redteam.guards.L099_WalCheckpointWatchdogGuard.startDefaultIfEnabled(
+            context.database());
   }
 
   private void sweepStaleTrades(long pendingTtl, long openTtl) {
@@ -394,6 +399,11 @@ public final class ServerListenerRun implements AutoCloseable {
     if (trade != null) {
       closeStep("trade-expiry-scheduler", () -> stopTradeExpiryScheduler(trade));
     }
+    var watchdog = walWatchdog;
+    walWatchdog = null;
+    if (watchdog != null) {
+      closeStep("wal-checkpoint-watchdog", watchdog::close);
+    }
   }
 
   private static void stopTradeExpiryScheduler(ScheduledExecutorService scheduler) {
@@ -407,12 +417,13 @@ public final class ServerListenerRun implements AutoCloseable {
   }
 
   private void releaseLane() {
-    SqliteWriteBatchEngine currentLane = lane;
-    if (currentLane == null) {
+    lane = null;
+    if (context == null || context.database() == null) {
       return;
     }
     try {
-      currentLane.close();
+      org.jfzr.redteam.guards.L099_SqliteBatchBackpressureGuard.releaseSharedEngine(
+          context.database());
     } catch (java.sql.SQLException laneCloseFailure) {
       log.warn("P9 lane close", laneCloseFailure);
     }

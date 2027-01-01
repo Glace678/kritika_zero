@@ -85,22 +85,18 @@ public final class P12WaveRouter {
     if (database == null) {
       return null;
     }
-    SqliteWriteBatchEngine toClose = null;
-    SqliteWriteBatchEngine current;
     synchronized (BATCH_LOCK) {
       Set<EventExecutorGroup> groups = HOOKED_GROUPS.get(database);
       if (groups != null && !groups.isEmpty()) {
         groups.removeIf(EventExecutorGroup::isTerminated);
         if (groups.isEmpty()) {
-          toClose = FAST_ENGINES.remove(database);
+          FAST_ENGINES.remove(database);
           FAST_DAOS.remove(database);
           HOOKED_GROUPS.remove(database);
         }
       }
-      current = FAST_ENGINES.get(database);
+      return FAST_ENGINES.get(database);
     }
-    closeQuietly(toClose);
-    return current;
   }
 
   public static void flushBatchEngine(Database database) {
@@ -117,30 +113,29 @@ public final class P12WaveRouter {
     if (database == null) {
       return;
     }
-    SqliteWriteBatchEngine engine;
     synchronized (BATCH_LOCK) {
-      engine = FAST_ENGINES.remove(database);
+      FAST_ENGINES.remove(database);
       FAST_DAOS.remove(database);
       HOOKED_GROUPS.remove(database);
     }
-    closeQuietly(engine);
+    releaseSharedQuietly(database);
   }
 
   public static void shutdownAllBatchEngines() {
-    List<SqliteWriteBatchEngine> engines;
+    List<Database> databases;
     synchronized (BATCH_LOCK) {
       if (FAST_ENGINES.isEmpty()) {
         HOOKED_GROUPS.clear();
         FAST_DAOS.clear();
         return;
       }
-      engines = new ArrayList<>(FAST_ENGINES.values());
+      databases = new ArrayList<>(FAST_ENGINES.keySet());
       FAST_ENGINES.clear();
       FAST_DAOS.clear();
       HOOKED_GROUPS.clear();
     }
-    for (SqliteWriteBatchEngine engine : engines) {
-      closeQuietly(engine);
+    for (Database database : databases) {
+      releaseSharedQuietly(database);
     }
   }
 
@@ -460,38 +455,8 @@ public final class P12WaveRouter {
 
   private static SqliteWriteBatchEngine createOffLoopBatchEngine(Database database)
       throws SQLException {
-    if (ThreadExecutorMap.currentExecutor() == null) {
-      return new SqliteWriteBatchEngine(database, BATCH_WINDOW_MS, BATCH_READER_COUNT);
-    }
-    AtomicReference<SqliteWriteBatchEngine> created = new AtomicReference<>();
-    AtomicReference<Throwable> error = new AtomicReference<>();
-    Thread initThread =
-        Thread.ofPlatform()
-            .name("p12-wal-init")
-            .daemon(true)
-            .start(
-                () -> {
-                  try {
-                    created.set(
-                        new SqliteWriteBatchEngine(database, BATCH_WINDOW_MS, BATCH_READER_COUNT));
-                  } catch (Throwable failure) {
-                    error.set(failure);
-                  }
-                });
-    try {
-      initThread.join();
-    } catch (InterruptedException interrupted) {
-      Thread.currentThread().interrupt();
-      throw new SQLException("Interrupted initializing SqliteWriteBatchEngine", interrupted);
-    }
-    Throwable failure = error.get();
-    if (failure instanceof SQLException sqlEx) {
-      throw sqlEx;
-    }
-    if (failure != null) {
-      throw new SQLException("Failed to initialize off-loop SqliteWriteBatchEngine", failure);
-    }
-    return created.get();
+    return org.jfzr.redteam.guards.L099_SqliteBatchBackpressureGuard.sharedEngineFor(
+        database, BATCH_WINDOW_MS, BATCH_READER_COUNT);
   }
 
   private static void attachGroupShutdownLocked(Database database, Channel channel) {
@@ -513,19 +478,17 @@ public final class P12WaveRouter {
   }
 
   private static void onGroupTerminated(Database database, EventExecutorGroup terminatedGroup) {
-    SqliteWriteBatchEngine toClose = null;
     synchronized (BATCH_LOCK) {
       Set<EventExecutorGroup> groups = HOOKED_GROUPS.get(database);
       if (groups != null) {
         groups.remove(terminatedGroup);
         if (groups.isEmpty()) {
-          toClose = FAST_ENGINES.remove(database);
+          FAST_ENGINES.remove(database);
           FAST_DAOS.remove(database);
           HOOKED_GROUPS.remove(database);
         }
       }
     }
-    closeQuietly(toClose);
   }
 
   private static void installJvmShutdownHook() {
@@ -608,14 +571,14 @@ public final class P12WaveRouter {
     return table;
   }
 
-  private static void closeQuietly(SqliteWriteBatchEngine engine) {
-    if (engine == null) {
+  private static void releaseSharedQuietly(Database database) {
+    if (database == null) {
       return;
     }
     try {
-      engine.close();
+      org.jfzr.redteam.guards.L099_SqliteBatchBackpressureGuard.releaseSharedEngine(database);
     } catch (Exception failure) {
-      log.debug("[p12] SqliteWriteBatchEngine close ignored: {}", failure.getMessage());
+      log.debug("[p12] Shared SqliteWriteBatchEngine release ignored: {}", failure.getMessage());
     }
   }
 }

@@ -299,7 +299,7 @@ public final class AdminControlPlane implements AutoCloseable {
     this.trustedProxy = trustedProxy;
     allowed = Cidr.parse(allowCidr);
     auth = new AdminAuth(secrets);
-    engine = new SqliteWriteBatchEngine(db, 8, 3);
+    engine = org.jfzr.redteam.guards.L099_SqliteBatchBackpressureGuard.sharedEngineFor(db, 8, 3);
     gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost, auth, sharedGuardian) : null;
     data = new ConsoleData(db, sessions, engine, observed, gm);
     try {
@@ -315,7 +315,6 @@ public final class AdminControlPlane implements AutoCloseable {
       if (gm != null) {
         gm.close();
       }
-      engine.close();
       readWatchdog.shutdownNow();
       tasks.shutdownNow();
       throw err;
@@ -896,6 +895,5 @@ public final class AdminControlPlane implements AutoCloseable {
     if (gm != null) {
       gm.close();
     }
-    engine.close();
   }
 }

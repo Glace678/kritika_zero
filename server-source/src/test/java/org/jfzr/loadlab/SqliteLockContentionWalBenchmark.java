@@ -179,6 +179,7 @@ public final class SqliteLockContentionWalBenchmark {
     Path dbPath = workDir.resolve("prodmix-" + mode.name().toLowerCase(Locale.ROOT) + ".db");
     try (Database db = new Database(dbPath.toString())) {
       db.applySchema();
+      ensureCharacterInventoryTable(db);
       SqliteWriteBatchEngine shared = L099_SqliteBatchBackpressureGuard.sharedEngineFor(db, 5, 4);
       L099_WalCheckpointWatchdogGuard watchdog =
           L099_WalCheckpointWatchdogGuard.startDefaultIfEnabled(db);
@@ -205,6 +206,31 @@ public final class SqliteLockContentionWalBenchmark {
         }
         L099_SqliteBatchBackpressureGuard.releaseSharedEngine(db);
       }
+    }
+  }
+
+  private static void ensureCharacterInventoryTable(Database db) throws SQLException {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+              + "character_id INTEGER NOT NULL,"
+              + "slot_key INTEGER NOT NULL,"
+              + "slot_index INTEGER NOT NULL,"
+              + "item_serial INTEGER NOT NULL,"
+              + "item_serial_hi INTEGER DEFAULT 0,"
+              + "item_id TEXT NOT NULL,"
+              + "item_row_id INTEGER DEFAULT 0,"
+              + "grade TEXT DEFAULT 'LOW',"
+              + "durability REAL DEFAULT 100,"
+              + "stack_count INTEGER DEFAULT 1,"
+              + "equipped INTEGER DEFAULT 0,"
+              + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+              + "created_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+              + "option_choice TEXT,"
+              + "expire_time TEXT,"
+              + "tab INTEGER NOT NULL DEFAULT 0)");
     }
   }
 

@@ -11,13 +11,18 @@ import java.util.concurrent.atomic.*;
 import java.util.function.Consumer;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
+import org.jfzr.redteam.guards.L099_SqliteBatchBackpressureGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** One writer, bounded backlog, separate query-only WAL readers. No result before COMMIT. */
 public final class SqliteWriteBatchEngine implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(SqliteWriteBatchEngine.class);
-  private static final long[] BUSY_RETRY_DELAYS_MS = {15L, 30L, 60L, 120L};
+  private static final long BACKPRESSURE_WAIT_MS = 15_000L;
+  private static final int MAX_BUSY_RETRIES = 12;
+  private static final int SPLIT_TRIGGER_ATTEMPTS = 3;
+  private static final long BASE_RETRY_DELAY_MS = 10L;
+  private static final long MAX_RETRY_DELAY_MS = 400L;
   @FunctionalInterface
   public interface Job<T> {
     T run(Connection connection) throws Exception;
@@ -35,6 +40,11 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       this.fn = fn;
       this.urgent = urgent;
       this.onCommit = onCommit;
+    }
+
+    void resetAttempt() {
+      value = null;
+      failure = null;
     }
 
     void run(Connection connection) throws Exception {
@@ -113,11 +123,11 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     return bad.sum();
   }
 
-  public synchronized <T> CompletableFuture<T> submit(boolean immediate, Job<T> fn) {
+  public <T> CompletableFuture<T> submit(boolean immediate, Job<T> fn) {
     return submit(immediate, fn, null);
   }
 
-  public synchronized <T> CompletableFuture<T> submit(
+  public <T> CompletableFuture<T> submit(
       boolean immediate, Job<T> fn, Consumer<T> onCommit) {
     var work = new Work<>(fn, immediate, onCommit);
     if (stopped.get()) {
@@ -127,9 +137,11 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       bad.increment();
       work.future.completeExceptionally(
           new IllegalStateException("WAL batch writer failed", workerFailure));
-    } else if (!queue.offer(work)) {
+    } else if (!L099_SqliteBatchBackpressureGuard.offerWithBackpressure(
+        queue, work, stopped::get, BACKPRESSURE_WAIT_MS)) {
       bad.increment();
-      work.future.completeExceptionally(new RejectedExecutionException("WAL queue full"));
+      work.future.completeExceptionally(
+          new RejectedExecutionException("WAL queue backpressure timeout"));
     }
 
     return work.future;
@@ -364,55 +376,75 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       try {
         return new WriteTxn(ensureWriter());
       } catch (SQLException failure) {
-        if (!shouldRetryBusy(failure, attempt)) {
+        if (!shouldRetryBusy(failure, attempt, MAX_BUSY_RETRIES)) {
           throw failure;
         }
-        sleepBeforeRetry(BUSY_RETRY_DELAYS_MS[attempt], failure);
+        sleepBeforeRetry(
+            L099_SqliteBatchBackpressureGuard.computeFullJitterDelayMs(
+                attempt, BASE_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS),
+            failure);
         attempt++;
       }
     }
   }
 
-  private boolean shouldRetryBusy(SQLException failure, int attempt) {
-    if (attempt >= BUSY_RETRY_DELAYS_MS.length
+  private boolean shouldRetryBusy(Throwable failure, int attempt, int retryLimit) {
+    if (attempt >= retryLimit
         || stopped.get()
         || Thread.currentThread().isInterrupted()) {
       return false;
     }
-    return isBusyOrLocked(failure);
+    return L099_SqliteBatchBackpressureGuard.isBusyOrLocked(failure);
   }
 
-  private static boolean isBusyOrLocked(SQLException failure) {
-    int primaryCode = failure.getErrorCode() & 0xFF;
-    if (primaryCode == 5 || primaryCode == 6) {
-      return true;
-    }
-    String message = failure.getMessage();
-    if (message == null) {
-      return false;
-    }
-    String lower = message.toLowerCase(Locale.ROOT);
-    return lower.contains("sqlite_busy")
-        || lower.contains("sqlite_locked")
-        || lower.contains("database is locked")
-        || lower.contains("database table is locked");
-  }
-
-  private static void sleepBeforeRetry(long delayMs, SQLException cause) throws SQLException {
+  private static void sleepBeforeRetry(long delayMs, Throwable cause) {
     try {
       Thread.sleep(delayMs);
     } catch (InterruptedException interrupted) {
       Thread.currentThread().interrupt();
       cause.addSuppressed(interrupted);
-      throw cause;
     }
   }
 
   private void apply(List<Work<?>> items) {
+    int retryLimit =
+        items.size() > 1 ? Math.min(MAX_BUSY_RETRIES, SPLIT_TRIGGER_ATTEMPTS) : MAX_BUSY_RETRIES;
+    int attempt = 0;
+    while (true) {
+      Throwable problem = executeBatchOnce(items);
+      if (problem == null) {
+        return;
+      }
+      if (shouldRetryBusy(problem, attempt, retryLimit)) {
+        sleepBeforeRetry(
+            L099_SqliteBatchBackpressureGuard.computeFullJitterDelayMs(
+                attempt++, BASE_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS),
+            problem);
+        continue;
+      }
+      if (L099_SqliteBatchBackpressureGuard.isBusyOrLocked(problem) && items.size() > 1) {
+        int mid = items.size() / 2;
+        apply(new ArrayList<>(items.subList(0, mid)));
+        apply(new ArrayList<>(items.subList(mid, items.size())));
+        return;
+      }
+      bad.add(items.size());
+      for (var job : items) {
+        job.abortBatch(problem);
+        job.done();
+      }
+      return;
+    }
+  }
+
+  private Throwable executeBatchOnce(List<Work<?>> items) {
     WriteTxn tx = null;
     Statement statement = null;
     Connection connection = null;
     boolean committed = false;
+    for (var job : items) {
+      job.resetAttempt();
+    }
     try {
       tx = beginBatchTxn();
       connection = writer;
@@ -423,26 +455,23 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
       tx.commit();
       committed = true;
       commits.increment();
-      committed = true;
+      return null;
     } catch (Throwable problem) {
       if (!committed) {
         rollbackQuietly(tx, problem);
-        bad.increment();
         recoverWriterAfterFailure();
-        for (var job : items) {
-          job.abortBatch(problem);
-        }
-      } else {
-        log.warn("Post-commit failure in SQLite batch engine; keeping committed result", problem);
+        return problem;
       }
+      log.warn("Post-commit failure in SQLite batch engine; keeping committed result", problem);
+      return null;
     } finally {
       cleanupBatchResources(statement, connection, committed);
-    }
-    if (committed) {
-      runCommitCallbacks(items);
-    }
-    for (var job : items) {
-      job.done();
+      if (committed) {
+        runCommitCallbacks(items);
+        for (var job : items) {
+          job.done();
+        }
+      }
     }
   }
 
@@ -537,8 +566,11 @@ public final class SqliteWriteBatchEngine implements AutoCloseable {
     try {
       job.run(connection);
     } catch (Exception rejected) {
-      job.failure = rejected;
       rollbackRequest(transaction, rejected);
+      if (L099_SqliteBatchBackpressureGuard.isBusyOrLocked(rejected)) {
+        throw rejected;
+      }
+      job.failure = rejected;
       recordSqlFailure(rejected);
     } catch (Throwable fatal) {
       rollbackFatal(transaction, fatal);
