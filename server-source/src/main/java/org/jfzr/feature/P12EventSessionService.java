@@ -7,8 +7,6 @@
 package org.jfzr.feature;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -437,15 +435,9 @@ public final class P12EventSessionService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    if (handleSecondPassword(stateDao, characterId, clientSession, opcode, packet, overrides)) {
-      return;
-    }
     if (opcode == OP_LOGOFF && clientSession != null) {
       clientSession.secondPasswordAuthenticated(false);
       clearSecurityKeyboardSeed(clientSession);
-    }
-    if (characterId <= 0) {
-      return;
     }
     if (opcode == OP_VALIDATE_CAPTCHA) {
       P12SessionCaptchaStore.validate(stateDao, characterId, clientSession, packet, overrides);
@@ -1049,11 +1041,6 @@ public final class P12EventSessionService {
     return false;
   }
 
-  private static boolean constantTimeEquals(String expected, String actual) {
-    return MessageDigest.isEqual(
-        expected.getBytes(StandardCharsets.UTF_8), actual.getBytes(StandardCharsets.UTF_8));
-  }
-
   private static int parseNonNegativeInt(String raw) {
     if (raw == null || raw.isEmpty() || raw.length() > 9) {
       return 0;
@@ -1076,19 +1063,5 @@ public final class P12EventSessionService {
       }
     }
     return Long.parseLong(raw);
-  }
-
-  private static String sha256Hex(String input) {
-    try {
-      MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      byte[] raw = digest.digest(input.getBytes(StandardCharsets.UTF_8));
-      StringBuilder builder = new StringBuilder(raw.length * 2);
-      for (byte value : raw) {
-        builder.append(String.format("%02x", value));
-      }
-      return builder.toString();
-    } catch (NoSuchAlgorithmException failure) {
-      throw new IllegalStateException("SHA-256 unavailable", failure);
-    }
   }
 }

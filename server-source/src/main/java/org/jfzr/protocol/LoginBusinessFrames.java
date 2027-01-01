@@ -6,16 +6,12 @@
 
 package org.jfzr.protocol;
 
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -24,7 +20,6 @@ import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.InputCommandMigration;
 import org.jfzr.data.dao.AccountDao;
-import org.jfzr.data.dao.AccountOptionDao;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.fairplay.FairPlayBanStore;
@@ -40,36 +35,6 @@ import org.slf4j.LoggerFactory;
 
 public final class LoginBusinessFrames {
   private static final Logger log = LoggerFactory.getLogger(LoginBusinessFrames.class);
-  private static final RawLzmaCodec.Properties OPTION_LZMA =
-      new RawLzmaCodec.Properties(3, 0, 2, 16384);
-  private static final String SANITIZE_OP_SQL =
-      """
-      SELECT
-        CASE WHEN json_valid(?) = 1 AND json_type(?, '$.OP') = 'array' THEN
-          (SELECT group_concat(COALESCE(json_extract(value, '$.Name'), ''), ',')
-           FROM json_each(?, '$.OP')
-           WHERE type = 'object'
-             AND (LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) = 'secondpassword_notuse'
-                  OR LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) LIKE 'secondpassword\\_%' ESCAPE '\\'))
-        END,
-        CASE WHEN json_valid(?) = 1 AND json_type(?, '$.OP') = 'array' THEN
-          json_set(
-            ?,
-            '$.OP',
-            json(COALESCE((
-              SELECT json_group_array(
-                CASE WHEN type IN ('object', 'array') THEN json(value) ELSE value END
-              )
-              FROM json_each(?, '$.OP')
-              WHERE NOT (type = 'object'
-                AND (LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) = 'secondpassword_notuse'
-                     OR LOWER(TRIM(COALESCE(json_extract(value, '$.Name'), ''))) LIKE 'secondpassword\\_%' ESCAPE '\\'))
-            ), '[]'))
-          )
-        ELSE ? END
-      """;
-
-  private record SanitizedOptions(String json, String strippedKeys) {}
 
   private final GameContext ctx;
   private final Database db;
@@ -271,7 +236,7 @@ public final class LoginBusinessFrames {
               optionJson,
               option.reset(),
               0,
-              RawLzmaCodec.compressor(OPTION_LZMA)));
+              RawLzmaCodec.compressor(LobbyPreferenceData.OPTION_LZMA)));
     } catch (SQLException failure) {
       throw new IllegalStateException("Cannot read account options", failure);
     }
@@ -302,70 +267,7 @@ public final class LoginBusinessFrames {
       throw new IllegalArgumentException("Account option owner differs from session");
     }
 
-    String decoded = decodeAccountOptionJson(input);
-    try (var connection = this.db.open()) {
-      SanitizedOptions sanitized = sanitizeSecurityOptions(connection, decoded);
-      if (sanitized.strippedKeys() != null) {
-        log.warn(
-            "[Gateway] Stripped reserved AccountOption keys accountId={} keys={}",
-            account,
-            sanitized.strippedKeys());
-      }
-      AccountOptionDao.update(connection, account, sanitized.json());
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Cannot persist account options", failure);
-    }
-  }
-
-  private static String decodeAccountOptionJson(PacketReader input) {
-    int length = input.u16();
-    if (length < 2 || length != input.remaining()) {
-      throw new IllegalArgumentException("Invalid account option length");
-    }
-    byte[] encoded = input.bytes(length);
-    if (encoded[length - 1] != 0) {
-      throw new IllegalArgumentException("Missing account option terminator");
-    }
-    String[] parts = new String(encoded, 0, length - 1, StandardCharsets.US_ASCII).split("\\|", -1);
-    if (parts.length != 3) {
-      throw new IllegalArgumentException("Invalid account option compression envelope");
-    }
-    byte[] compressed = Base64.getDecoder().decode(parts[0]);
-    int inputBytes = Integer.parseInt(parts[1]);
-    int outputBytes = Integer.parseInt(parts[2]);
-    if (inputBytes <= 0 || inputBytes != compressed.length || outputBytes < 2 || (outputBytes & 1) != 0) {
-      throw new IllegalArgumentException("Invalid account option sizes");
-    }
-    byte[] json =
-        RawLzmaCodec.decompressSized(
-            compressed,
-            OPTION_LZMA,
-            outputBytes,
-            LobbyPreferenceData.MAX_ACCOUNT_OPTION_BYTES,
-            LobbyPreferenceData.MAX_ACCOUNT_OPTION_EXPANSION_RATIO);
-    try {
-      return StandardCharsets.UTF_16LE.newDecoder().decode(ByteBuffer.wrap(json)).toString();
-    } catch (CharacterCodingException failure) {
-      throw new IllegalArgumentException("Malformed UTF-16 account options", failure);
-    }
-  }
-
-  private static SanitizedOptions sanitizeSecurityOptions(Connection connection, String json)
-      throws SQLException {
-    try (var query = connection.prepareStatement(SANITIZE_OP_SQL)) {
-      for (int i = 1; i <= 8; i++) {
-        query.setString(i, json);
-      }
-      try (var rows = query.executeQuery()) {
-        if (!rows.next()) {
-          return new SanitizedOptions(json, null);
-        }
-        String stripped = rows.getString(1);
-        return stripped == null
-            ? new SanitizedOptions(json, null)
-            : new SanitizedOptions(rows.getString(2), stripped);
-      }
-    }
+    LobbyPreferenceData.save(this.db, account, input);
   }
 
   private String resolveAuthoritativeOptionJson(Connection connection, long account, String json)
@@ -382,7 +284,8 @@ public final class LoginBusinessFrames {
     if (!configured) {
       return json;
     }
-    SanitizedOptions sanitized = sanitizeSecurityOptions(connection, json);
+    LobbyPreferenceData.SanitizedOptions sanitized =
+        LobbyPreferenceData.sanitizeSecurityOptions(connection, json);
     if (sanitized.strippedKeys() == null) {
       return json;
     }
