@@ -4,6 +4,10 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整 ConnectionRateLimiter 或 TcpService 接入逻辑后必须全量通过本回归。
 package org.jfzr.net;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
@@ -24,6 +28,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
+import org.slf4j.LoggerFactory;
 
 public final class ConnectionRateLimiterRegression {
   private ConnectionRateLimiterRegression() {}
@@ -34,6 +39,10 @@ public final class ConnectionRateLimiterRegression {
     multiIpCapacityAndTtlEvictionBounded();
     stageIsolationAndPropertyOverrides();
     normalLoginAndNatPlayersAllowed();
+    ipv6Prefix64RotationSharesBucket();
+    ipv4MappedIpv6MergesWithIpv4Bucket();
+    globalCpsFallbackBlocksMultiSourceFlood();
+    rateLimitRejectWarnThrottledOnLoopback();
     System.out.println("CONNECTION_RATE_LIMITER_REGRESSION=PASS");
   }
 
@@ -251,6 +260,239 @@ public final class ConnectionRateLimiterRegression {
     }
     shared.clear();
     System.out.println("nat_shared_ip_normal_login_ok=true");
+  }
+
+  private static void ipv6Prefix64RotationSharesBucket() {
+    var now = new AtomicLong(10_000_000L);
+    // 极小 maxEntries=4，若按 /128 归桶则 16 个同 /64 地址轮转会不断触发 LRU 淘汰并重置 burst。
+    var limiter = new ConnectionRateLimiter(2, 4, 4, TimeUnit.SECONDS.toNanos(60), now::get);
+    int allowed = 0;
+    int blocked = 0;
+    for (int i = 1; i <= 16; i++) {
+      String addr = i == 1 ? "[2001:0db8:0001:0002::1%eth0]" : ("2001:db8:1:2::" + Integer.toHexString(i));
+      ConnectionRateLimiter.Decision decision = limiter.tryAcquire(Stage.GATEWAY, addr);
+      if (i == 1) {
+        require(
+            "2001:db8:1:2:0:0:0:1".equals(decision.remoteIp()),
+            "Decision.remoteIp should retain normalized IPv6, got " + decision.remoteIp());
+      }
+      if (decision.allowed()) {
+        allowed++;
+      } else {
+        require(
+            ConnectionRateLimiter.REASON_RATE_LIMITED.equals(decision.reason()),
+            "expected per-ip rate limit reason, got " + decision.reason());
+        blocked++;
+      }
+    }
+    require(allowed == 4 && blocked == 12, "same /64 rotation should allow 4 and block 12, got " + allowed + "/" + blocked);
+    require(limiter.trackedEntries() == 1, "same /64 addresses must share 1 bucket, got " + limiter.trackedEntries());
+
+    // 不同 /64 前缀拥有独立桶。
+    require(limiter.tryAcquire(Stage.GATEWAY, "2001:db8:1:3::1").allowed(), "distinct /64 prefix should be allowed");
+    require(limiter.trackedEntries() == 2, "distinct /64 prefix should add 2nd bucket, got " + limiter.trackedEntries());
+
+    // 异常 IPv6 字符串不抛异常并安全回退。
+    require(
+        "bad::ipv6::addr".equals(ConnectionRateLimiter.bucketKeyIp("bad::ipv6::addr")),
+        "malformed IPv6 should fall back without throwing");
+    require(
+        "10.0.0.1".equals(ConnectionRateLimiter.bucketKeyIp("::ffff:10.0.0.1")),
+        "IPv4-mapped IPv6 must never collapse into 0:0:0:0::/64");
+    System.out.println("ipv6_prefix64_rotation_shared_bucket_ok=true trackedEntries=" + limiter.trackedEntries());
+  }
+
+  private static void ipv4MappedIpv6MergesWithIpv4Bucket() {
+    var now = new AtomicLong(20_000_000L);
+    var limiter = new ConnectionRateLimiter(2, 3, 16, TimeUnit.SECONDS.toNanos(60), now::get);
+
+    var d1 = limiter.tryAcquire(Stage.GATEWAY, "10.0.0.1");
+    var d2 = limiter.tryAcquire(Stage.GATEWAY, "::ffff:10.0.0.1");
+    var d3 = limiter.tryAcquire(Stage.GATEWAY, "[::ffff:10.0.0.1]");
+    var d4 = limiter.tryAcquire(Stage.GATEWAY, "10.0.0.1");
+
+    require(d1.allowed() && "10.0.0.1".equals(d1.remoteIp()), "IPv4 first acquire failed");
+    require(d2.allowed() && "10.0.0.1".equals(d2.remoteIp()), "IPv4-mapped second acquire failed");
+    require(d3.allowed() && "10.0.0.1".equals(d3.remoteIp()), "bracketed IPv4-mapped third acquire failed");
+    require(
+        !d4.allowed() && ConnectionRateLimiter.REASON_RATE_LIMITED.equals(d4.reason()),
+        "4th acquire across IPv4 and IPv4-mapped must be blocked");
+    require(limiter.trackedEntries() == 1, "IPv4 and ::ffff:IPv4 must merge into 1 bucket, got " + limiter.trackedEntries());
+    System.out.println("ipv4_mapped_ipv6_merged_bucket_ok=true trackedEntries=" + limiter.trackedEntries());
+  }
+
+  private static void globalCpsFallbackBlocksMultiSourceFlood() {
+    var now = new AtomicLong(-5_000_000_000L);
+    var limiter =
+        new ConnectionRateLimiter(
+            10, 20, 5, 10, 64, TimeUnit.SECONDS.toNanos(60), now::get);
+
+    int allowed = 0;
+    int globalBlocked = 0;
+    for (int i = 1; i <= 20; i++) {
+      var decision = limiter.tryAcquire(Stage.GATEWAY, "198.51.100." + i);
+      if (decision.allowed()) {
+        allowed++;
+      } else {
+        require(
+            ConnectionRateLimiter.REASON_GLOBAL_RATE_LIMITED.equals(decision.reason()),
+            "expected global rate limit reason, got " + decision.reason());
+        require(
+            decision.maxCps() == 5 && decision.maxBurst() == 10,
+            "expected global limits in decision, got " + decision.maxCps() + "/" + decision.maxBurst());
+        globalBlocked++;
+      }
+    }
+    require(allowed == 10 && globalBlocked == 10, "expected 10 allowed and 10 global-blocked, got " + allowed + "/" + globalBlocked);
+    // 不同 Stage 拥有独立全局桶。
+    require(limiter.tryAcquire(Stage.GAME, "198.51.101.1").allowed(), "GAME global bucket should be isolated from GATEWAY");
+
+    // 时钟回拨不补全局桶，推进 1 秒后精确补充 5 个全局令牌。
+    now.addAndGet(-TimeUnit.SECONDS.toNanos(3));
+    require(!limiter.tryAcquire(Stage.GATEWAY, "198.51.102.1").allowed(), "clock rollback refilled global bucket");
+    now.addAndGet(TimeUnit.SECONDS.toNanos(4));
+    for (int i = 1; i <= 5; i++) {
+      require(limiter.tryAcquire(Stage.GATEWAY, "198.51.103." + i).allowed(), "1s global refill missing token " + i);
+    }
+    var afterRefill = limiter.tryAcquire(Stage.GATEWAY, "198.51.103.6");
+    require(
+        !afterRefill.allowed() && ConnectionRateLimiter.REASON_GLOBAL_RATE_LIMITED.equals(afterRefill.reason()),
+        "global bucket refilled more than globalCps tokens");
+
+    // 单 IP 超速拒绝不得消耗全局令牌。
+    var isolated =
+        new ConnectionRateLimiter(1, 2, 10, 5, 64, TimeUnit.SECONDS.toNanos(60), now::get);
+    require(isolated.tryAcquire(Stage.GATEWAY, "203.0.113.10").allowed(), "attacker 1 failed");
+    require(isolated.tryAcquire(Stage.GATEWAY, "203.0.113.10").allowed(), "attacker 2 failed");
+    for (int i = 0; i < 10; i++) {
+      var denied = isolated.tryAcquire(Stage.GATEWAY, "203.0.113.10");
+      require(!denied.allowed() && ConnectionRateLimiter.REASON_RATE_LIMITED.equals(denied.reason()), "attacker should hit per-ip limit");
+    }
+    for (int i = 1; i <= 3; i++) {
+      require(isolated.tryAcquire(Stage.GATEWAY, "203.0.113." + (20 + i)).allowed(), "per-ip rejections drained global tokens at " + i);
+    }
+
+    // 动态属性覆盖与 <= 0 关闭全局兜底。
+    String prevGlobalCps = System.getProperty(ConnectionRateLimiter.PROP_MAX_GLOBAL_CPS);
+    String prevGlobalBurst = System.getProperty(ConnectionRateLimiter.PROP_MAX_GLOBAL_BURST);
+    try {
+      System.setProperty(ConnectionRateLimiter.PROP_MAX_GLOBAL_CPS, "2");
+      System.setProperty(ConnectionRateLimiter.PROP_MAX_GLOBAL_BURST, "3");
+      ConnectionRateLimiter shared = ConnectionRateLimiter.shared();
+      shared.clear();
+      for (int i = 1; i <= 3; i++) {
+        require(shared.tryAcquire(Stage.WORLD_STATUS, "192.0.2." + i).allowed(), "shared global override failed at " + i);
+      }
+      var globalDenied = shared.tryAcquire(Stage.WORLD_STATUS, "192.0.2.4");
+      require(
+          !globalDenied.allowed() && ConnectionRateLimiter.REASON_GLOBAL_RATE_LIMITED.equals(globalDenied.reason()),
+          "shared global override did not block 4th IP");
+
+      System.setProperty(ConnectionRateLimiter.PROP_MAX_GLOBAL_CPS, "0");
+      require(shared.tryAcquire(Stage.WORLD_STATUS, "192.0.2.5").allowed(), "global <= 0 did not disable global fallback");
+      shared.clear();
+    } finally {
+      restoreProperty(ConnectionRateLimiter.PROP_MAX_GLOBAL_CPS, prevGlobalCps);
+      restoreProperty(ConnectionRateLimiter.PROP_MAX_GLOBAL_BURST, prevGlobalBurst);
+    }
+    System.out.println("global_cps_fallback_ok=true");
+  }
+
+  private static void rateLimitRejectWarnThrottledOnLoopback() throws Exception {
+    Logger tcpLogger = (Logger) LoggerFactory.getLogger(TcpService.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    tcpLogger.addAppender(appender);
+    try {
+      var warnClock = new AtomicLong(-1_000_000_000L);
+      var limiterClock = new AtomicLong(1_000_000L);
+      var sessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var handler = new CountingHandler(Stage.GATEWAY);
+      var quota = new ConnectionQuota(64, 64);
+      var rateLimiter = new ConnectionRateLimiter(1, 2, 16, TimeUnit.SECONDS.toNanos(60), limiterClock::get);
+
+      try (var service =
+          new TcpService(
+              "127.0.0.1",
+              0,
+              Stage.GATEWAY,
+              handler,
+              null,
+              null,
+              null,
+              quota,
+              rateLimiter,
+              TimeUnit.SECONDS.toMillis(5),
+              () -> new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, handler),
+              warnClock::get,
+              TcpService.QUOTA_REJECT_WARN_WINDOW_NANOS)) {
+        service.start();
+        int port = service.port();
+
+        // 先消耗 2 个初始突发令牌。
+        try (var ok1 = new Socket();
+            var ok2 = new Socket()) {
+          ok1.connect(new InetSocketAddress("127.0.0.1", port), 1000);
+          ok2.connect(new InetSocketAddress("127.0.0.1", port), 1000);
+          await(() -> handler.connects.get() == 2 && quota.activeGlobal() == 2, "initial burst accepted");
+        }
+        await(() -> sessions.size() == 0 && quota.activeGlobal() == 0, "initial burst released");
+
+        // 连续 15 次超速建连在 5 秒窗口内仅输出 1 条 WARN（抑制 14 条）。
+        for (int i = 0; i < 15; i++) {
+          connectAndExpectImmediateClose(port, "burst reject index=" + i);
+        }
+        List<ILoggingEvent> warns = rateLimitRejectWarns(appender.list);
+        require(warns.size() == 1, "5s window with 15 rate-limit rejects should emit 1 WARN, got " + warns.size());
+
+        // 跨零点推进 4 秒（不足 5 秒窗口），仍应抑制（累计抑制 15 条）。
+        warnClock.addAndGet(TimeUnit.SECONDS.toNanos(4));
+        connectAndExpectImmediateClose(port, "4s still suppressed");
+        require(
+            rateLimitRejectWarns(appender.list).size() == 1,
+            "WARN emitted before 5s window elapsed");
+
+        // 再推进 1 秒（满 5 秒窗口），输出第 2 条 WARN 并附带 suppressed=15。
+        warnClock.addAndGet(TimeUnit.SECONDS.toNanos(1));
+        connectAndExpectImmediateClose(port, "5s next window");
+        warns = rateLimitRejectWarns(appender.list);
+        require(warns.size() == 2, "expected 2nd WARN after 5s window, got " + warns.size());
+        String secondMsg = warns.get(1).getFormattedMessage();
+        require(
+            secondMsg.contains("suppressed=15"),
+            "expected suppressed=15 in 2nd WARN, got " + secondMsg);
+
+        // 再推进 5 秒窗口，确认抑制计数已清零。
+        warnClock.addAndGet(TimeUnit.SECONDS.toNanos(5));
+        connectAndExpectImmediateClose(port, "next clean window");
+        warns = rateLimitRejectWarns(appender.list);
+        require(warns.size() == 3, "expected 3rd WARN after next 5s window, got " + warns.size());
+        require(
+            !warns.get(2).getFormattedMessage().contains("suppressed="),
+            "suppressed count was not reset after previous flush: " + warns.get(2).getFormattedMessage());
+
+        require(sessions.size() == 0 && quota.activeGlobal() == 0, "quota or session leaked after throttled rejects");
+      }
+      System.out.println("rate_limit_reject_warn_throttled_ok=true burst15_warns=1 suppressed=15");
+    } finally {
+      tcpLogger.detachAppender(appender);
+      appender.stop();
+    }
+  }
+
+  private static void connectAndExpectImmediateClose(int port, String label) throws IOException {
+    try (var rejected = new Socket()) {
+      rejected.connect(new InetSocketAddress("127.0.0.1", port), 1000);
+      rejected.setSoTimeout(2000);
+      require(rejected.getInputStream().read() == -1, "rate-limited socket not closed: " + label);
+    }
+  }
+
+  private static List<ILoggingEvent> rateLimitRejectWarns(List<ILoggingEvent> events) {
+    return events.stream()
+        .filter(e -> e.getLevel() == Level.WARN && e.getFormattedMessage().contains("拒绝超速建连"))
+        .toList();
   }
 
   private static void restoreProperty(String key, String previous) {

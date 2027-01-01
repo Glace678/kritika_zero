@@ -5,6 +5,7 @@
 package org.jfzr.net;
 
 import io.netty.channel.Channel;
+import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -27,6 +28,8 @@ final class ConnectionRateLimiter {
   static final String PROP_MAX_BURST_GAME = "jfzr.net.maxConnectBurstPerIp.game";
   static final String PROP_MAX_ENTRIES = "jfzr.net.connectRateMaxEntries";
   static final String PROP_IDLE_TTL_SECONDS = "jfzr.net.connectRateIdleTtlSeconds";
+  static final String PROP_MAX_GLOBAL_CPS = "jfzr.net.maxGlobalConnectsPerSec";
+  static final String PROP_MAX_GLOBAL_BURST = "jfzr.net.maxGlobalConnectBurst";
 
   static final int DEFAULT_CPS_WORLD_STATUS = 10;
   static final int DEFAULT_BURST_WORLD_STATUS = 20;
@@ -34,24 +37,30 @@ final class ConnectionRateLimiter {
   static final int DEFAULT_BURST_GATEWAY = 20;
   static final int DEFAULT_CPS_GAME = 16;
   static final int DEFAULT_BURST_GAME = 32;
+  static final int DEFAULT_GLOBAL_CPS = 200;
+  static final int DEFAULT_GLOBAL_BURST = 400;
   static final int DEFAULT_MAX_ENTRIES = 16_384;
   static final int DEFAULT_IDLE_TTL_SECONDS = 60;
 
   static final String REASON_OK = "ok";
   static final String REASON_DISABLED = "disabled";
   static final String REASON_RATE_LIMITED = "connect_rate_limit";
+  static final String REASON_GLOBAL_RATE_LIMITED = "global_connect_rate_limit";
 
   private static final long NANOS_PER_SEC = TimeUnit.SECONDS.toNanos(1L);
   private static final ConnectionRateLimiter SHARED =
-      new ConnectionRateLimiter(true, 0, 0, DEFAULT_MAX_ENTRIES, 0L, System::nanoTime);
+      new ConnectionRateLimiter(true, 0, 0, 0, 0, DEFAULT_MAX_ENTRIES, 0L, System::nanoTime);
 
   private final boolean dynamicLimits;
   private final int fixedCps;
   private final int fixedBurst;
+  private final int fixedGlobalCps;
+  private final int fixedGlobalBurst;
   private final int fixedMaxEntries;
   private final long fixedIdleTtlNanos;
   private final LongSupplier clock;
   private final LinkedHashMap<BucketKey, BucketState> buckets = new LinkedHashMap<>(64, 0.75f, true);
+  private final EnumMap<Stage, BucketState> globalBuckets = new EnumMap<>(Stage.class);
 
   ConnectionRateLimiter(int maxCps, int maxBurst) {
     this(maxCps, maxBurst, DEFAULT_MAX_ENTRIES, TimeUnit.SECONDS.toNanos(DEFAULT_IDLE_TTL_SECONDS), System::nanoTime);
@@ -63,19 +72,34 @@ final class ConnectionRateLimiter {
 
   ConnectionRateLimiter(
       int maxCps, int maxBurst, int maxEntries, long idleTtlNanos, LongSupplier clock) {
-    this(false, maxCps, maxBurst, maxEntries, idleTtlNanos, clock);
+    this(false, maxCps, maxBurst, 0, 0, maxEntries, idleTtlNanos, clock);
+  }
+
+  ConnectionRateLimiter(
+      int maxCps,
+      int maxBurst,
+      int maxGlobalCps,
+      int maxGlobalBurst,
+      int maxEntries,
+      long idleTtlNanos,
+      LongSupplier clock) {
+    this(false, maxCps, maxBurst, maxGlobalCps, maxGlobalBurst, maxEntries, idleTtlNanos, clock);
   }
 
   private ConnectionRateLimiter(
       boolean dynamicLimits,
       int fixedCps,
       int fixedBurst,
+      int fixedGlobalCps,
+      int fixedGlobalBurst,
       int fixedMaxEntries,
       long fixedIdleTtlNanos,
       LongSupplier clock) {
     this.dynamicLimits = dynamicLimits;
     this.fixedCps = fixedCps;
     this.fixedBurst = fixedBurst;
+    this.fixedGlobalCps = fixedGlobalCps;
+    this.fixedGlobalBurst = fixedGlobalBurst;
     this.fixedMaxEntries = fixedMaxEntries > 0 ? fixedMaxEntries : DEFAULT_MAX_ENTRIES;
     this.fixedIdleTtlNanos = fixedIdleTtlNanos;
     this.clock = clock == null ? System::nanoTime : clock;
@@ -102,8 +126,19 @@ final class ConnectionRateLimiter {
     long nowNanos = clock.getAsLong();
     evictExpired(nowNanos, currentIdleTtlNanos());
 
+    int globalCps = resolveGlobalCps();
+    int globalBurst = resolveGlobalBurst();
+    BucketState globalBucket = null;
+    if (globalCps > 0 && globalBurst > 0) {
+      globalBucket = getOrRefillGlobalBucket(targetStage, nowNanos, globalCps, globalBurst);
+      if (globalBucket.nanoTokens < NANOS_PER_SEC) {
+        return new Decision(
+            false, REASON_GLOBAL_RATE_LIMITED, targetStage, ip, globalCps, globalBurst);
+      }
+    }
+
     long maxNanoTokens = (long) burst * NANOS_PER_SEC;
-    BucketKey key = new BucketKey(targetStage, ip);
+    BucketKey key = new BucketKey(targetStage, bucketKeyIp(ip));
     BucketState bucket = buckets.get(key);
     if (bucket == null) {
       evictToCapacity(currentMaxEntries() - 1);
@@ -120,7 +155,26 @@ final class ConnectionRateLimiter {
       return new Decision(false, REASON_RATE_LIMITED, targetStage, ip, cps, burst);
     }
     bucket.nanoTokens -= NANOS_PER_SEC;
+    if (globalBucket != null) {
+      globalBucket.nanoTokens -= NANOS_PER_SEC;
+    }
     return new Decision(true, REASON_OK, targetStage, ip, cps, burst);
+  }
+
+  private BucketState getOrRefillGlobalBucket(
+      Stage stage, long nowNanos, int globalCps, int globalBurst) {
+    long maxGlobalNanoTokens = (long) globalBurst * NANOS_PER_SEC;
+    BucketState globalBucket = globalBuckets.get(stage);
+    if (globalBucket == null) {
+      globalBucket = new BucketState(maxGlobalNanoTokens, nowNanos);
+      globalBuckets.put(stage, globalBucket);
+      return globalBucket;
+    }
+    refillBucket(globalBucket, nowNanos, globalCps, maxGlobalNanoTokens);
+    if (elapsedNanos(nowNanos, globalBucket.lastSeenNanos) > 0L) {
+      globalBucket.lastSeenNanos = nowNanos;
+    }
+    return globalBucket;
   }
 
   synchronized int trackedEntries() {
@@ -129,6 +183,7 @@ final class ConnectionRateLimiter {
 
   synchronized void clear() {
     buckets.clear();
+    globalBuckets.clear();
   }
 
   private void evictExpired(long nowNanos, long idleTtlNanos) {
@@ -220,6 +275,22 @@ final class ConnectionRateLimiter {
     return readLimitInt(stageProp, PROP_MAX_BURST, fallback);
   }
 
+  private int resolveGlobalCps() {
+    if (!dynamicLimits) {
+      return fixedGlobalCps;
+    }
+    Integer parsed = parseIntProperty(PROP_MAX_GLOBAL_CPS);
+    return parsed != null ? parsed : DEFAULT_GLOBAL_CPS;
+  }
+
+  private int resolveGlobalBurst() {
+    if (!dynamicLimits) {
+      return fixedGlobalBurst;
+    }
+    Integer parsed = parseIntProperty(PROP_MAX_GLOBAL_BURST);
+    return parsed != null ? parsed : DEFAULT_GLOBAL_BURST;
+  }
+
   private int currentMaxEntries() {
     if (!dynamicLimits) {
       return fixedMaxEntries;
@@ -269,10 +340,67 @@ final class ConnectionRateLimiter {
   }
 
   private static String normalizeIp(String remoteIp) {
-    if (remoteIp == null || remoteIp.isBlank()) {
+    return ConnectionQuota.normalizeIp(remoteIp);
+  }
+
+  static String bucketKeyIp(String normalizedIp) {
+    if (normalizedIp == null || normalizedIp.isBlank()) {
       return "unknown";
     }
-    return remoteIp;
+    if (normalizedIp.indexOf(':') < 0) {
+      return normalizedIp;
+    }
+    String[] groups = normalizedIp.split(":", -1);
+    if (groups.length != 8) {
+      String canonical = ConnectionQuota.normalizeIp(normalizedIp);
+      if (canonical.indexOf(':') < 0) {
+        return canonical;
+      }
+      groups = canonical.split(":", -1);
+      if (groups.length != 8) {
+        return canonical;
+      }
+    }
+    return formatIpv6Prefix64(groups, normalizedIp);
+  }
+
+  private static String formatIpv6Prefix64(String[] groups, String fallback) {
+    int[] parsed = new int[8];
+    for (int i = 0; i < 8; i++) {
+      int value = parseHex16(groups[i]);
+      if (value < 0) {
+        return fallback;
+      }
+      parsed[i] = value;
+    }
+    if (parsed[0] == 0
+        && parsed[1] == 0
+        && parsed[2] == 0
+        && parsed[3] == 0
+        && parsed[4] == 0
+        && parsed[5] == 0xFFFF) {
+      return ConnectionQuota.normalizeIp(fallback);
+    }
+    return Integer.toHexString(parsed[0])
+        + ":"
+        + Integer.toHexString(parsed[1])
+        + ":"
+        + Integer.toHexString(parsed[2])
+        + ":"
+        + Integer.toHexString(parsed[3])
+        + "::/64";
+  }
+
+  private static int parseHex16(String token) {
+    if (token.isEmpty() || token.length() > 4) {
+      return -1;
+    }
+    try {
+      int val = Integer.parseInt(token, 16);
+      return (val >= 0 && val <= 0xFFFF) ? val : -1;
+    } catch (NumberFormatException ignored) {
+      return -1;
+    }
   }
 
   private record BucketKey(Stage stage, String remoteIp) {}
