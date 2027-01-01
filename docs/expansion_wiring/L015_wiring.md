@@ -338,12 +338,17 @@ if (org.jfzr.expansion.l015.L015AppearanceCollectionHandler.supportsOpcode(input
 ```
 
 ### 2.2 登录与切图自动到期清理及 `0xE093` 初始同步钩子
-在角色登录激活（`Phase9GameplayRouter.settleSessionIfNeeded` 或 `SessionGatewayRouter` 选角进城）及切图切换时插入 1 行生命周期同步与清理调用：
+在角色登录激活（`Phase9GameplayRouter.settleSessionIfNeeded(GameContext ctx, Session clientSession, Phase9Endgame game)`）时，统一调用免受检异常包装方法 `syncOnLoginSilently`（内部封装 `loadLoginSyncSnapshot` + `L015AppearanceSyncCodec.encodeLoginSyncBundle`，遇 `SQLException` 记录 WARN 并降级返回空列表，不阻断登录），并使用宿主真实时间源 `game.now()`（返回 `long` epoch 秒）：
 
 ```java
-var l015Snap = org.jfzr.expansion.l015.L015AppearanceCollectionHandler.loadLoginSyncSnapshot(ctx.database(), clientSession.characterId(), clock.instant().getEpochSecond());
-org.jfzr.expansion.l015.L015AppearanceSyncCodec.encodeLoginSyncBundle(l015Snap, clientSession.playerSerial()).forEach(p -> ctx.sendPacket(clientSession, p));
+// 在 Phase9GameplayRouter.settleSessionIfNeeded 末尾（pushOfflineSettlementSync 之后）插入：
+org.jfzr.expansion.l015.L015AppearanceCollectionHandler
+    .syncOnLoginSilently(
+        ctx.database(), clientSession.characterId(), clientSession.playerSerial(), game.now())
+    .forEach(p -> ctx.sendPacket(clientSession, p));
 ```
+
+> 若挂载在无 `Phase9Endgame game` 参数的选角进城入口（如 `SessionGatewayRouter`），将时间参数替换为 `java.time.Instant.now().getEpochSecond()` 即可。
 
 - 场景层（`StageRoom`）AOI 广播与 `p3_worn` 外观投影过滤按需消费：
   - 切图清理：`L015AppearanceCollectionHandler.purgeExpiredOnLifecycle(db, characterId, nowEpochSec)`
@@ -428,7 +433,7 @@ visibilityPipeline.onSessionDisconnect(session);
 | --- | --- |
 | `server-source/src/main/java/org/jfzr/expansion/l015/L015AppearanceBroadcastCodec.java` | 编码原版 `0x58AE`（`SetOtherPlayerVisibleAvatar`）与 `0xA68F`（`SetOtherPlayerEquipment`） |
 | `server-source/src/main/java/org/jfzr/expansion/l015/L015SafeAoiNeighborFilter.java` | 前置村庄/坐标/场景守卫，阻断 `SpatialAoiGrid.Scenes.candidates` 的全服 `Stage.GAME` 回退 |
-| `server-source/src/main/java/org/jfzr/expansion/l015/L015AppearanceBroadcastCoordinator.java` | 外观变更后置协调器，封装异常隔离与邻域扇出 |
+| `server-source/src/main/java/org/jfzr/expansion/l015/L015AppearanceBroadcastCoordinator_PR1028.java` | 外观变更后置协调器，封装异常隔离与邻域扇出 |
 | `server-source/src/test/java/org/jfzr/expansion/L015AppearanceAoiBroadcastTest.java` | 协议字节往返、AOI 边界隔离与端到端协调验证 |
 
 ## 2. 挂载前置条件
@@ -441,7 +446,7 @@ visibilityPipeline.onSessionDisconnect(session);
 挂载位置：`server-source/src/main/java/org/jfzr/feature/P4FeatureRouter.java`（紧接 `WearSync.publish(context, session);` 之后）
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastVisibility(
+org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator_PR1028.broadcastVisibility(
     context, aoiScenes, session);
 ```
 
@@ -449,7 +454,7 @@ org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastVisibility(
 挂载位置：`server-source/src/main/java/org/jfzr/feature/FeatureHandler.java`（紧接 `WearSync.publish(ctx, clientSession);` 之后）
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastVisibility(
+org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator_PR1028.broadcastVisibility(
     ctx, aoiScenes, clientSession);
 ```
 
@@ -457,19 +462,26 @@ org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastVisibility(
 挂载位置：`server-source/src/main/java/org/jfzr/feature/DyePointService.java`（紧接 `WearSync.publish(ctx, clientSession);` 之后，位于 `reply(ctx, clientSession, 0);` 之前）
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.broadcastEquipment(
+org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator_PR1028.broadcastEquipment(
     ctx, aoiScenes, clientSession);
 ```
 
-### 3.4 `0x951F` 快捷换装 — `P12TownAvatarQuickSlotService.handleEquipAvatarQuickSlot`（或 `P12WaveRouter` 成功回执后置钩子）
-挂载位置：`server-source/src/main/java/org/jfzr/feature/P12TownAvatarQuickSlotService.java`（事务提交成功、`overrides.put("Result", 0);` 之后）
+### 3.4 `0x951F` 快捷换装 — 外层 `P12WaveRouter` 成功回执后置钩子
+挂载位置：**严禁**挂载在仅含 5 参数 `(stateDao, characterId, clientSession, packet, overrides)`、无 `GameContext`/`SpatialAoiGrid.Scenes` 的 `P12TownAvatarQuickSlotService.handleEquipAvatarQuickSlot` 内部；必须限定在持有 `GameContext context` 与 `SpatialAoiGrid.Scenes aoiScenes` 的外层 `server-source/src/main/java/org/jfzr/feature/P12WaveRouter.java` 成功回执后置钩子（`dispatchInternal` / `dispatchAndSync` 中 `postSync.flush(context, clientSession)` 附近），并统一复用 `P12TownAvatarQuickSlotService` 已写入的 `P12StockSaveBridge.WEAR_SYNC_KEY`：
 
 ```java
-org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator.onQuickSlotEquipped(
-    ctx, aoiScenes, clientSession);
+// 外层 P12WaveRouter 成功回执后置钩子（已持有 GameContext context、SpatialAoiGrid.Scenes aoiScenes、Session clientSession）：
+if (packet.opcode() == 0x951F
+    && Boolean.TRUE.equals(overrides.get(P12StockSaveBridge.WEAR_SYNC_KEY))) {
+  // 若 P12StockSyncSender.PostCommitSync 尚未消费 WEAR_SYNC_KEY 执行本人 WearSync.publish：
+  org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator_PR1028.onQuickSlotEquipped(
+      context, aoiScenes, clientSession);
+  // 若 P12StockSyncSender.PostCommitSync 已统一消费 WEAR_SYNC_KEY 执行 WearSync.publish，
+  // 则改为仅调用 broadcastEquipment(context, aoiScenes, clientSession)，避免重复执行 WearSync.publish。
+}
 ```
 
-> 说明：`onQuickSlotEquipped` 会先在异常隔离块内补齐本人 `WearSync.publish(ctx, clientSession)`，再向同场景 3x3 AOI 有效邻居广播 `0xA68F`；操作者自身不会收到自身的 `0x58AE`/`0xA68F`。
+> 说明：须确保单次 `0x951F` 换装仅触发一次 `WearSync.publish`（复用 `P12StockSaveBridge.WEAR_SYNC_KEY` 统一门控，切勿同时在 `PostCommitSync` 与 `onQuickSlotEquipped` 重复下发本人外观快照）；`0xA68F` 仅扇出至同场景 3x3 AOI 有效邻居，操作者自身不会收到自身的 `0x58AE`/`0xA68F`。
 
 ## 4. 一键回滚说明
 
