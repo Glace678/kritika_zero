@@ -15,12 +15,8 @@ namespace {
 constexpr int binsPerAxis = 16;
 constexpr int targetLeafSize = 4;
 
-bool isFiniteVec(const Vec& vec) {
-    return std::isfinite(vec.x) && std::isfinite(vec.y) && std::isfinite(vec.z);
-}
-
 void validateBounds(const Bounds& bounds) {
-    if (!isFiniteVec(bounds.min) || !isFiniteVec(bounds.max)) {
+    if (!isFinite(bounds.min) || !isFinite(bounds.max)) {
         throw std::invalid_argument("non-finite bounds");
     }
     if (bounds.min.x > bounds.max.x || bounds.min.y > bounds.max.y || bounds.min.z > bounds.max.z) {
@@ -29,8 +25,8 @@ void validateBounds(const Bounds& bounds) {
 }
 
 void validateSweep(const Sweep& sweep) {
-    if (!isFiniteVec(sweep.origin) || !isFiniteVec(sweep.velocity)
-            || !isFiniteVec(sweep.halfExtent) || !std::isfinite(sweep.duration)) {
+    if (!isFinite(sweep.origin) || !isFinite(sweep.velocity)
+            || !isFinite(sweep.halfExtent) || !std::isfinite(sweep.duration)) {
         throw std::invalid_argument("non-finite sweep");
     }
     if (sweep.duration < 0 || sweep.halfExtent.x < 0 || sweep.halfExtent.y < 0 || sweep.halfExtent.z < 0) {
@@ -39,7 +35,10 @@ void validateSweep(const Sweep& sweep) {
 }
 
 int binIndex(double centroid, double min, double span) {
-    const double scaled = ((centroid - min) / span) * binsPerAxis;
+    const bool halfScaled = span < 0.0;
+    const double effectiveSpan = halfScaled ? -span : span;
+    const double offset = halfScaled ? (centroid * 0.5 - min) : (centroid - min);
+    const double scaled = (offset / effectiveSpan) * binsPerAxis;
     if (!std::isfinite(scaled) || scaled <= 0.0) {
         return 0;
     }
@@ -47,6 +46,104 @@ int binIndex(double centroid, double min, double span) {
         return binsPerAxis - 1;
     }
     return std::clamp(static_cast<int>(scaled), 0, binsPerAxis - 1);
+}
+
+double overflowSafeArea(const Bounds& bounds) {
+    const double hx = bounds.max.x * 0.5 - bounds.min.x * 0.5;
+    const double hy = bounds.max.y * 0.5 - bounds.min.y * 0.5;
+    const double hz = bounds.max.z * 0.5 - bounds.min.z * 0.5;
+    int positiveAxes = 0;
+    if (hx > 0.0) {
+        positiveAxes++;
+    }
+    if (hy > 0.0) {
+        positiveAxes++;
+    }
+    if (hz > 0.0) {
+        positiveAxes++;
+    }
+    if (positiveAxes < 2) {
+        return 0.0;
+    }
+    const double quarterArea = 2.0 * ((hx * hy + hy * hz) + hz * hx);
+    if (std::isfinite(quarterArea)) {
+        return quarterArea * 4.0;
+    }
+    return infinity;
+}
+
+double maxHalfExtent(const Bounds& bounds) {
+    const double hx = bounds.max.x * 0.5 - bounds.min.x * 0.5;
+    const double hy = bounds.max.y * 0.5 - bounds.min.y * 0.5;
+    const double hz = bounds.max.z * 0.5 - bounds.min.z * 0.5;
+    return std::max(hx, std::max(hy, hz));
+}
+
+double normalizedArea(const Bounds& bounds, double halfScale) {
+    const double nx = (bounds.max.x * 0.5 - bounds.min.x * 0.5) / halfScale;
+    const double ny = (bounds.max.y * 0.5 - bounds.min.y * 0.5) / halfScale;
+    const double nz = (bounds.max.z * 0.5 - bounds.min.z * 0.5) / halfScale;
+    return 2.0 * ((nx * ny + ny * nz) + nz * nx);
+}
+
+double areaScaleFor(const Bounds& bounds, double parentArea, int count) {
+    if (std::isfinite(parentArea) && std::isfinite(count * parentArea)) {
+        return 0.0;
+    }
+    return maxHalfExtent(bounds);
+}
+
+double effectiveArea(const Bounds& bounds, double areaScale) {
+    return areaScale > 0.0 ? normalizedArea(bounds, areaScale) : bounds.area();
+}
+
+double safeDivide(double numerator, double denominator, double rawDenominator) {
+    if (denominator != 0.0) {
+        return numerator / denominator;
+    }
+    if (numerator == 0.0) {
+        return 0.0;
+    }
+    return (numerator > 0.0) == (rawDenominator > 0.0) ? infinity : -infinity;
+}
+
+template <typename Primitive>
+double centroidHalfSpan(const std::vector<Primitive>& primitives, int start, int end, int axis) {
+    double minCenter = infinity;
+    double maxCenter = -infinity;
+    for (int i = start; i < end; i++) {
+        double center = primitives[i].bounds.centroid(axis);
+        minCenter = std::min(minCenter, center);
+        maxCenter = std::max(maxCenter, center);
+    }
+    double halfSpan = maxCenter * 0.5 - minCenter * 0.5;
+    if (halfSpan > 0.0) {
+        return halfSpan;
+    }
+    return maxCenter > minCenter ? std::numeric_limits<double>::min() : 0.0;
+}
+
+template <typename Primitive>
+int medianPartition(std::vector<Primitive>& primitives, int start, int end) {
+    int bestAxis = -1;
+    double bestHalfSpan = 0.0;
+    for (int axis = 0; axis < 3; axis++) {
+        double halfSpan = centroidHalfSpan(primitives, start, end, axis);
+        if (halfSpan > bestHalfSpan) {
+            bestHalfSpan = halfSpan;
+            bestAxis = axis;
+        }
+    }
+    if (bestAxis < 0) {
+        return -1;
+    }
+    std::sort(primitives.begin() + start, primitives.begin() + end,
+              [bestAxis](const Primitive& a, const Primitive& b) {
+                  double ca = a.bounds.centroid(bestAxis);
+                  double cb = b.bounds.centroid(bestAxis);
+                  return ca != cb ? ca < cb : a.id < b.id;
+              });
+    return start + ((end - start) / 2);
 }
 
 struct Bin {
@@ -68,14 +165,20 @@ struct Bin {
 // Match Bounds::entryTime's closed interval operations exactly, but read XYZ fields directly.
 // Use this only for tree nodes: the primitive oracle and scan retain their existing path.
 inline bool clipNodeAxis(double minimum, double maximum, double halfExtent,
-                         double origin, double speed, double& entry, double& exit) {
-    const double low = minimum - halfExtent;
-    const double high = maximum + halfExtent;
-    if (speed == 0) {
-        return !(origin < low || origin > high);
+                         double origin, double rawSpeed, double& entry, double& exit) {
+    double lowDiff = (minimum - halfExtent) - origin;
+    double highDiff = (maximum + halfExtent) - origin;
+    double speed = rawSpeed;
+    if (!std::isfinite(lowDiff) || !std::isfinite(highDiff)) {
+        lowDiff = minimum * 0.25 - halfExtent * 0.25 - origin * 0.25;
+        highDiff = maximum * 0.25 + halfExtent * 0.25 - origin * 0.25;
+        speed = rawSpeed * 0.25;
     }
-    const double first = (low - origin) / speed;
-    const double second = (high - origin) / speed;
+    if (rawSpeed == 0.0) {
+        return !(lowDiff > 0.0 || highDiff < 0.0);
+    }
+    const double first = safeDivide(lowDiff, speed, rawSpeed);
+    const double second = safeDivide(highDiff, speed, rawSpeed);
     entry = std::max(entry, std::min(first, second));
     exit = std::min(exit, std::max(first, second));
     return !(entry > exit);
@@ -106,7 +209,11 @@ double Bounds::area() const {
     double x = max.x - min.x;
     double y = max.y - min.y;
     double z = max.z - min.z;
-    return 2 * ((x * y + y * z) + z * x);
+    double result = 2.0 * ((x * y + y * z) + z * x);
+    if (std::isfinite(result)) {
+        return result;
+    }
+    return overflowSafeArea(*this);
 }
 
 double Bounds::centroid(int axis) const {
@@ -117,21 +224,8 @@ double Bounds::entryTime(const Sweep& sweep, double limit) const {
     double entry = 0;
     double exit = limit;
     for (int axis = 0; axis < 3; axis++) {
-        double low = min.axis(axis) - sweep.halfExtent.axis(axis);
-        double high = max.axis(axis) + sweep.halfExtent.axis(axis);
-        double origin = sweep.origin.axis(axis);
-        double speed = sweep.velocity.axis(axis);
-        if (speed == 0) {
-            if (origin < low || origin > high) {
-                return infinity;
-            }
-            continue;
-        }
-        double first = (low - origin) / speed;
-        double second = (high - origin) / speed;
-        entry = std::max(entry, std::min(first, second));
-        exit = std::min(exit, std::max(first, second));
-        if (entry > exit) {
+        if (!clipNodeAxis(min.axis(axis), max.axis(axis), sweep.halfExtent.axis(axis),
+                          sweep.origin.axis(axis), sweep.velocity.axis(axis), entry, exit)) {
             return infinity;
         }
     }
@@ -169,9 +263,12 @@ void SahBvh::build() {
 void SahBvh::splitNode(int nodeIndex, std::vector<int>& pending) {
     Node node = nodes_[nodeIndex];
     int count = node.end - node.start;
-    if (count <= targetLeafSize || node.bounds.area() == 0) {
+    double parentArea = node.bounds.area();
+    if (count <= targetLeafSize || parentArea == 0.0) {
         return;
     }
+    double areaScale = areaScaleFor(node.bounds, parentArea, count);
+    double effectiveParentArea = effectiveArea(node.bounds, areaScale);
     Split best;
     for (int axis = 0; axis < 3; axis++) {
         Split candidate = bestSplit(node, axis);
@@ -179,12 +276,21 @@ void SahBvh::splitNode(int nodeIndex, std::vector<int>& pending) {
             best = candidate;
         }
     }
-    if (best.axis < 0 || best.cost >= count * node.bounds.area()) {
-        return;
-    }
-    int middle = partition(node, best);
-    if (middle == node.start || middle == node.end) {
-        throw std::logic_error("SAH partition does not match bin counts");
+    int middle = -1;
+    bool scaleUnderflow = areaScale > 0.0 && effectiveParentArea == 0.0;
+    if (best.axis < 0 || scaleUnderflow) {
+        middle = medianPartition(primitives_, node.start, node.end);
+        if (middle < 0) {
+            return;
+        }
+    } else {
+        if (best.cost >= count * effectiveParentArea) {
+            return;
+        }
+        middle = partition(node, best);
+        if (middle == node.start || middle == node.end) {
+            throw std::logic_error("SAH partition does not match bin counts");
+        }
     }
     int left = static_cast<int>(nodes_.size());
     int right = left + 1;
@@ -214,13 +320,20 @@ SahBvh::Split SahBvh::bestSplit(const Node& node, int axis) const {
     }
     double span = max - min;
     Split best;
-    if (!(span > 0)) {
+    if (!(span > 0.0)) {
         return best;
     }
+    bool halfScaled = !std::isfinite(span);
+    double binMin = halfScaled ? min * 0.5 : min;
+    double binSpan = halfScaled ? (max * 0.5 - binMin) : span;
+    if (!(binSpan > 0.0)) {
+        return best;
+    }
+    double encodedSpan = halfScaled ? -binSpan : binSpan;
     std::array<Bin, binsPerAxis> bins{};
     for (int index = node.start; index < node.end; index++) {
         const Bounds& bounds = primitives_[index].bounds;
-        bins[binIndex(bounds.centroid(axis), min, span)].append(bounds, 1);
+        bins[binIndex(bounds.centroid(axis), binMin, encodedSpan)].append(bounds, 1);
     }
     std::array<Bin, binsPerAxis> suffix{};
     Bin right;
@@ -229,14 +342,17 @@ SahBvh::Split SahBvh::bestSplit(const Node& node, int axis) const {
         right.append(bins[bin].bounds, bins[bin].count);
     }
     Bin left;
-    double parentArea = node.bounds.area();
+    int count = node.end - node.start;
+    double areaScale = areaScaleFor(node.bounds, node.bounds.area(), count);
+    double parentArea = effectiveArea(node.bounds, areaScale);
     for (int bin = 0; bin < binsPerAxis - 1; bin++) {
         left.append(bins[bin].bounds, bins[bin].count);
         right = suffix[bin];
         if (left.count != 0 && right.count != 0) {
-            double cost = left.count * left.bounds.area() + right.count * right.bounds.area();
+            double cost = left.count * effectiveArea(left.bounds, areaScale)
+                    + right.count * effectiveArea(right.bounds, areaScale);
             if (parentArea + cost < best.cost) {
-                best = {axis, bin, min, span, parentArea + cost};
+                best = {axis, bin, binMin, encodedSpan, parentArea + cost};
             }
         }
     }
