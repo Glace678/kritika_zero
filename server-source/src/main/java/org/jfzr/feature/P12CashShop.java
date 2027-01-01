@@ -625,6 +625,7 @@ final class P12CashShop {
         overrides.put("Result", 1);
         return true;
       }
+      overrides.put("Result", 0);
       overrides.put("PremiumPlayerSlot", (long) purchased.quantity());
       markWalletSync(overrides, purchased);
       return true;
@@ -894,6 +895,22 @@ final class P12CashShop {
       stmt.setString(2, candidate.format(VIP_EXPIRE_FMT));
       stmt.executeUpdate();
     }
+  }
+
+  static long readAccountVipMembershipExpireMs(Connection conn, long accountId)
+      throws SQLException {
+    if (accountId <= 0L || !TradeModels.tableExists(conn, "account_vip")) {
+      return 0L;
+    }
+    Set<String> cols = P12EntitlementCatalogGuard.loadColumns(conn, "account_vip");
+    if (!cols.contains("membership_expire")) {
+      return 0L;
+    }
+    LocalDateTime existing = readAccountVipExpire(conn, accountId, "membership_expire");
+    if (existing == null) {
+      return 0L;
+    }
+    return existing.atZone(DailyGrants.ZONE).toInstant().toEpochMilli();
   }
 
   static long readAccountVipBoostExpireMs(Connection conn, long accountId) throws SQLException {

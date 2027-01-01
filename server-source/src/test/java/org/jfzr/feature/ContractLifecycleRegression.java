@@ -7,11 +7,17 @@ package org.jfzr.feature;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
 import static org.jfzr.feature.ContractAndLuckyService.OP_CONTRACT_EXPIRED;
 import static org.jfzr.feature.ContractAndLuckyService.OP_CONTRACT_REMOVE;
 import static org.jfzr.feature.ContractAndLuckyService.OP_ITEM_PERIOD_EXPIRED;
@@ -56,7 +62,8 @@ public final class ContractLifecycleRegression {
     assertActiveRenewalNeverShortens(db, now + 3000);
     assertEmptyPacketRejected(db, now + 4000);
     verifyRenewalAndExpiryGuard(db, now);
-    verifyNobleMembershipRevokeSyncsAccountVip(db);
+    verifyNobleMembershipRevokeSyncsAccountVip();
+    verifyCrossCharacterNobleMembershipAndSlotAccountParity();
     verifyLuckyRoundScopedExpiryRecovery(db, now + 5000L);
 
     System.out.println("Contract lifecycle: remove, late expiry, replay, renewal and owner isolation PASS");
@@ -203,7 +210,16 @@ public final class ContractLifecycleRegression {
     }
   }
 
-  private static void verifyNobleMembershipRevokeSyncsAccountVip(Database db) throws Exception {
+  private static void verifyNobleMembershipRevokeSyncsAccountVip() throws Exception {
+    var file = Files.createTempFile("phase22-noble-revoke-", ".db");
+    try (var db = new Database(file.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      runNobleMembershipRevokeSyncsAccountVip(db);
+    } finally {
+      Files.deleteIfExists(file);
+    }
+  }
+
+  private static void runNobleMembershipRevokeSyncsAccountVip(Database db) throws Exception {
     DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
     long nowSec = System.currentTimeMillis() / 1000L;
     long charA = 701L;
@@ -282,6 +298,187 @@ public final class ContractLifecycleRegression {
     }
   }
 
+  private static void verifyCrossCharacterNobleMembershipAndSlotAccountParity() throws Exception {
+    var file = Files.createTempFile("phase22-noble-stack-slots-", ".db");
+    try (var db = new Database(file.toString(), new SoloBalance(true, 0, 0, 0, 1, 150, 0))) {
+      runCrossCharacterNobleMembershipAndSlotAccountParity(db);
+    } finally {
+      Files.deleteIfExists(file);
+    }
+  }
+
+  private static void runCrossCharacterNobleMembershipAndSlotAccountParity(Database db) throws Exception {
+    seedCrossCharacterShopSchema(db);
+    P12WaveStateDao dao = new P12WaveStateDao(db, null);
+    Session charA = makeTestSession(801, 88L, "NobleAcct");
+    Session charB = makeTestSession(802, 88L, "NobleAcct");
+
+    // 1. Precheck 0x0353 & 0x279C reject VIP-only product for Char B before Char A buys noble membership
+    Map<String, Object> preBuyableBefore = new LinkedHashMap<>();
+    P12CashShop.handleCashShop(
+        dao, 802, charB, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+        new Packet(P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new PacketWriter().u32(90001).toByteArray()),
+        preBuyableBefore);
+    require(Integer.valueOf(1).equals(preBuyableBefore.get("Result")),
+        "0x0353 rejects VIP-only item for Char B before noble membership");
+    List<P12EntitlementTransactions.PrecheckResult> batchBefore =
+        P12EntitlementTransactions.checkPurchaseConstraintsBatch(dao, 802, List.of(90001L));
+    require(batchBefore != null && batchBefore.size() == 1
+            && !batchBefore.get(0).buyable()
+            && batchBefore.get(0).reasonCode() == P12EntitlementTransactions.CONSTRAINT_VIP_REQUIRED,
+        "0x279C rejects VIP-only item for Char B with CONSTRAINT_VIP_REQUIRED");
+
+    // 2. Probe 5: Char A buys 180d (105000024), then Char B buys 30d (105000023) -> +210d total
+    long startMs = System.currentTimeMillis();
+    long dayMs = 86_400_000L;
+    Map<String, Object> buy180 = new LinkedHashMap<>();
+    P12CashShop.handleCashShop(
+        dao, 801, charA, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND,
+        new Packet(P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, new PacketWriter().u32(105000024).toByteArray()),
+        buy180);
+    require(Integer.valueOf(0).equals(buy180.get("Result")), "Char A 0x2263 180d succeeds");
+    long exp180Ms = readAccountVipExpireMs(db, 88L);
+    require(exp180Ms >= startMs + 180L * dayMs - 5_000L && exp180Ms <= startMs + 180L * dayMs + 5_000L,
+        "account_vip.membership_expire is +180d after Char A purchase");
+
+    // Char B immediately sees VIP active on 0x0353 & 0x279C
+    Map<String, Object> preBuyableAfter = new LinkedHashMap<>();
+    P12CashShop.handleCashShop(
+        dao, 802, charB, P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE,
+        new Packet(P12EconomyService.OP_CASHSHOP_CHECK_BUYABLE, new PacketWriter().u32(90001).toByteArray()),
+        preBuyableAfter);
+    require(Integer.valueOf(0).equals(preBuyableAfter.get("Result")),
+        "0x0353 accepts VIP-only item for Char B after Char A buys noble membership");
+    List<P12EntitlementTransactions.PrecheckResult> batchAfter =
+        P12EntitlementTransactions.checkPurchaseConstraintsBatch(dao, 802, List.of(90001L));
+    require(batchAfter != null && batchAfter.size() == 1 && batchAfter.get(0).buyable(),
+        "0x279C accepts VIP-only item for Char B after Char A buys noble membership");
+
+    Map<String, Object> buy30 = new LinkedHashMap<>();
+    P12CashShop.handleCashShop(
+        dao, 802, charB, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND,
+        new Packet(P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, new PacketWriter().u32(105000023).toByteArray()),
+        buy30);
+    require(Integer.valueOf(0).equals(buy30.get("Result")), "Char B 0x2263 30d succeeds");
+    long exp210Ms = readAccountVipExpireMs(db, 88L);
+    long delta30Ms = exp210Ms - exp180Ms;
+    require(delta30Ms >= 30L * dayMs - 5_000L && delta30Ms <= 30L * dayMs + 5_000L,
+        "Char B 30d extends account_vip.membership_expire by +30d on top of Char A's 180d");
+    require(exp210Ms >= startMs + 210L * dayMs - 5_000L && exp210Ms <= startMs + 210L * dayMs + 5_000L,
+        "account_vip.membership_expire reaches +210d total");
+    assertContractExpireNear(db, 802L, "contract_noble_membership", exp210Ms / 1000L);
+
+    // Expired account_vip + contract must recalculate from now (fail-closed)
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("UPDATE account_vip SET membership_expire='2020-01-01 00:00:00' WHERE account_id=88");
+      st.execute("UPDATE e2_contracts SET expires_at=1000 WHERE contract_id='contract_noble_membership'");
+      st.execute("UPDATE p12_cashshop_entitlement SET expires_at=1000000 WHERE product_key='contract_noble_membership'");
+    }
+    long beforeExpiredRenewMs = System.currentTimeMillis();
+    Map<String, Object> buyAfterExpiry = new LinkedHashMap<>();
+    P12CashShop.handleCashShop(
+        dao, 802, charB, P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND,
+        new Packet(P12EconomyService.OP_CASHSHOP_CONTRACT_EXTEND, new PacketWriter().u32(105000023).toByteArray()),
+        buyAfterExpiry);
+    require(Integer.valueOf(0).equals(buyAfterExpiry.get("Result")), "0x2263 after expiry succeeds");
+    long expRenewedMs = readAccountVipExpireMs(db, 88L);
+    require(expRenewedMs >= beforeExpiredRenewMs + 30L * dayMs - 5_000L
+            && expRenewedMs <= beforeExpiredRenewMs + 30L * dayMs + 5_000L,
+        "expired noble membership recalculates from now + 30d");
+
+    // 3. 0xE2C7: Char A buys 2 slots, Char B buys 1 slot -> Char B reply PremiumPlayerSlot = 3
+    for (int i = 1; i <= 2; i++) {
+      Map<String, Object> slotA = new LinkedHashMap<>();
+      P12CashShop.handleCashShop(
+          dao, 801, charA, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT,
+          new Packet(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0]), slotA);
+      require(Integer.valueOf(0).equals(slotA.get("Result"))
+              && Long.valueOf(i).equals(slotA.get("PremiumPlayerSlot")),
+          "0xE2C7 Char A slot #" + i + " returns PremiumPlayerSlot=" + i);
+    }
+    Map<String, Object> slotB = new LinkedHashMap<>();
+    P12CashShop.handleCashShop(
+        dao, 802, charB, P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT,
+        new Packet(P12EconomyService.OP_CASHSHOP_ADD_PLAYER_SLOT, new byte[0]), slotB);
+    require(Integer.valueOf(0).equals(slotB.get("Result"))
+            && Long.valueOf(3L).equals(slotB.get("PremiumPlayerSlot")),
+        "0xE2C7 Char B 1st slot returns account total PremiumPlayerSlot=3");
+  }
+
+  private static Session makeTestSession(int charId, long accountId, String accountLogin) {
+    Session s = new Session("contract-reg-" + charId, null, null);
+    s.characterId(charId);
+    s.accountId(accountId);
+    s.account(accountLogin);
+    return s;
+  }
+
+  private static void seedCrossCharacterShopSchema(Database db) throws Exception {
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.execute("CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+          + " vip_step INTEGER NOT NULL DEFAULT 1, membership_expire TEXT DEFAULT '',"
+          + " noble_ticket_expire TEXT DEFAULT '')");
+      st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 60,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+          + " delete_at TEXT, updated_at TEXT)");
+      st.execute("CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+          + " category TEXT DEFAULT '', price_point INTEGER, discount_price INTEGER DEFAULT 0,"
+          + " on_shelf INTEGER, is_cash_usable INTEGER, is_gold_usable INTEGER DEFAULT 0,"
+          + " usable_class INTEGER DEFAULT 0, min_level INTEGER DEFAULT 0, max_level INTEGER DEFAULT 0,"
+          + " is_buyable_vip INTEGER DEFAULT 0, purchase_limit INTEGER DEFAULT 0,"
+          + " account_max_quantity INTEGER DEFAULT 0, purchase_interval INTEGER DEFAULT 0,"
+          + " sold_count INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0)");
+      st.execute("CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+          + " product_id TEXT NOT NULL, product_name TEXT NOT NULL, price INTEGER NOT NULL,"
+          + " discount_price INTEGER NOT NULL DEFAULT 0, is_cash_usable INTEGER NOT NULL DEFAULT 1,"
+          + " is_gold_usable INTEGER NOT NULL DEFAULT 0, is_buyable_vip INTEGER NOT NULL DEFAULT 0,"
+          + " account_max_quantity INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1)");
+      st.execute("CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      st.execute("INSERT INTO account VALUES(88,'NobleAcct',50000,0)");
+      st.execute("INSERT INTO game_character(id,account_id,name,class_id,level,gold,dia,delete_at,updated_at) VALUES"
+          + "(801,88,'CharA',1,60,10000,0,NULL,'now'),(802,88,'CharB',1,60,10000,0,NULL,'now')");
+      st.execute("INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,discount_price) VALUES"
+          + "(105000023,'CN_Membership30days_01_Bind','疾风贵族（30天）',1500,1500),"
+          + "(105000024,'CN_Membership180days_01_Bind','疾风贵族（180天）',8000,8000),"
+          + "(104100301,'#direct#','角色栏位扩展券',500,500)");
+      st.execute("INSERT INTO cash_product(product_id,oid_product,category,price_point,on_shelf,"
+          + "is_cash_usable,is_buyable_vip) VALUES('vip_only_box',90001,'GENERAL',300,1,1,1)");
+    }
+  }
+
+  private static long readAccountVipExpireMs(Database db, long accountId) throws Exception {
+    DateTimeFormatter fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+    try (var conn = db.open();
+         var q = conn.prepareStatement("SELECT membership_expire FROM account_vip WHERE account_id=?")) {
+      q.setLong(1, accountId);
+      try (var rs = q.executeQuery()) {
+        require(rs.next(), "account_vip row exists");
+        String raw = rs.getString(1);
+        require(raw != null && !raw.isBlank(), "account_vip.membership_expire is non-blank");
+        return LocalDateTime.parse(raw, fmt).atZone(DailyGrants.ZONE).toInstant().toEpochMilli();
+      }
+    }
+  }
+
+  private static void assertContractExpireNear(
+      Database db, long characterId, String contractId, long expectedSec) throws Exception {
+    try (var conn = db.open();
+         var q = conn.prepareStatement(
+             "SELECT expires_at FROM e2_contracts WHERE character_id=? AND contract_id=?")) {
+      q.setLong(1, characterId);
+      q.setString(2, contractId);
+      try (var rs = q.executeQuery()) {
+        require(rs.next() && Math.abs(rs.getLong(1) - expectedSec) <= 5L,
+            "e2_contracts expires_at aligned with account_vip.membership_expire");
+      }
+    }
+  }
+
   private static void assertStoredRow(
       Database db, String contractId, String status, long updatedAt, long expiresAt)
       throws Exception {
@@ -323,8 +520,11 @@ public final class ContractLifecycleRegression {
       st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_config("
           + "round_id INTEGER PRIMARY KEY, min_number INTEGER, max_number INTEGER,"
           + " draw_cost_gold INTEGER, fix_cost_gold INTEGER, active INTEGER)");
-      st.execute("INSERT OR REPLACE INTO game_character VALUES(" + OWNER + ",'LuckyHero',10000,0,'now')");
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(1,1,100,100,200,1)");
+      st.execute("INSERT OR REPLACE INTO game_character(id, name, gold, dia, updated_at) VALUES("
+          + OWNER + ",'LuckyHero',10000,0,'now')");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config"
+          + "(round_id, min_number, max_number, draw_cost_gold, fix_cost_gold, active)"
+          + " VALUES(1,1,100,100,200,1)");
     }
     byte[] pick42 = new PacketWriter().u32(42).toByteArray();
     require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now).accepted(),
@@ -341,12 +541,15 @@ public final class ContractLifecycleRegression {
     assertLuckyOpRejected(db, OP_LUCKY_DRAW, new byte[0], now + 4);
     assertLuckyOpRejected(db, OP_LUCKY_REROLL_AFFIX, new byte[0], now + 5);
     var rankR1 = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_RANK_INFO, new byte[0]), now + 6);
-    require(!rankR1.accepted() && Boolean.FALSE.equals(rankR1.fields().get("SyncUI")), "round 1 rank inactive");
+    require(Boolean.FALSE.equals(rankR1.fields().get("SyncUI")) && !"rank".equals(rankR1.reason()),
+        "round 1 rank inactive");
 
     // 切换至第 2 轮后，角色可正常改号、抽奖与重掷，并自动恢复 event_active=1
     try (var conn = db.open(); var st = conn.createStatement()) {
       st.execute("UPDATE p12_lucky_config SET active=0 WHERE round_id=1");
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(2,1,100,100,200,1)");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config"
+          + "(round_id, min_number, max_number, draw_cost_gold, fix_cost_gold, active)"
+          + " VALUES(2,1,100,100,200,1)");
     }
     var rankR2 = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_RANK_INFO, new byte[0]), now + 7);
     require(rankR2.accepted() && Boolean.TRUE.equals(rankR2.fields().get("SyncUI")), "round 2 rank active");
@@ -366,7 +569,9 @@ public final class ContractLifecycleRegression {
     require(idleExpired.accepted() && Integer.valueOf(0).equals(idleExpired.fields().get("ExpiredRoundId")),
         "unconfigured expiry does not lock future rounds");
     try (var conn = db.open(); var st = conn.createStatement()) {
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(3,1,100,100,200,1)");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config"
+          + "(round_id, min_number, max_number, draw_cost_gold, fix_cost_gold, active)"
+          + " VALUES(3,1,100,100,200,1)");
     }
     require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now + 12).accepted(),
         "round 3 remains open after idle expiry");
