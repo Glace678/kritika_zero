@@ -28,6 +28,7 @@ public final class L146GuildSkillExtendTest {
       verifyScenario2BatchPartialFill(dir);
       verifyScenario3DirtyDbExtremeTimestamps(dir);
       verifyLearnSkillExtremeNowProtection(dir);
+      verifyScenario5PreFilteredGoldDebit(dir);
     } finally {
       deleteTree(dir);
     }
@@ -163,6 +164,72 @@ public final class L146GuildSkillExtendTest {
     }
   }
 
+  private static void verifyScenario5PreFilteredGoldDebit(Path dir) throws Exception {
+    Path dbPath = dir.resolve("scenario5-prefilter-debit.db");
+    long extendMs = GuildDao.DEFAULT_SKILL_DURATION_MS;
+    long capMs = BASE_NOW_MS + 3L * extendMs;
+    long unitCost = 500L;
+    try (Database db = new Database(dbPath.toString());
+        Connection conn = db.open()) {
+      seedGuildDb(conn);
+      try (Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE game_character ADD COLUMN gold INTEGER NOT NULL DEFAULT 0");
+        st.execute("INSERT INTO guild_rule(key,value,source) VALUES('"
+            + GuildDao.RULE_SKILL_EXTEND_GOLD_COST + "','" + unitCost + "','test')");
+      }
+      setCharacterGold(conn, 101L, 1200L);
+      check(SoloGuildProgress.learnSkill(conn, 101L, "AlphaGuild", "GUILD_ATK_01", BASE_NOW_MS).result() == 0,
+          "learn skill A for debit test");
+      check(SoloGuildProgress.learnSkill(conn, 101L, "AlphaGuild", "GUILD_DEF_01", BASE_NOW_MS).result() == 0,
+          "learn skill B for debit test");
+
+      // Skill A is already at 3-cycle cap; Skill B is at 1 cycle (extendable)
+      setExpiration(conn, 10L, "GUILD_ATK_01", capMs, 1);
+      try (PreparedStatement ps = conn.prepareStatement(
+          "UPDATE guild_skill_state SET updated_at=? WHERE guild_id=?")) {
+        ps.setLong(1, BASE_NOW_MS - 1000L);
+        ps.setLong(2, 10L);
+        ps.executeUpdate();
+      }
+      long atkUpdatedBefore = queryUpdatedAt(conn, 10L, "GUILD_ATK_01");
+
+      // Mixed batch: 1 capped + 1 extendable -> debits exactly 1 unit (500), leaves A untouched, extends B
+      var mixed = SoloGuildProgress.extendSkillExpiration(conn, 101L, "AlphaGuild", "", BASE_NOW_MS);
+      check(mixed.result() == 0, "mixed batch extend succeeds");
+      check(queryCharacterGold(conn, 101L) == 700L, "mixed batch debits only 1 unit cost (1200 -> 700)");
+      check(queryExpiration(conn, 10L, "GUILD_ATK_01") == capMs, "capped skill A expiration unchanged");
+      check(queryUpdatedAt(conn, 10L, "GUILD_ATK_01") == atkUpdatedBefore, "capped skill A updated_at unchanged");
+      check(queryExpiration(conn, 10L, "GUILD_DEF_01") == BASE_NOW_MS + 2L * extendMs,
+          "extendable skill B extended by 1 cycle");
+
+      // Insufficient gold: B still extendable, gold=499 < 500 -> returns code 5 and does not mutate DB
+      setCharacterGold(conn, 101L, 499L);
+      long defExpBefore = queryExpiration(conn, 10L, "GUILD_DEF_01");
+      long defUpdatedBefore = queryUpdatedAt(conn, 10L, "GUILD_DEF_01");
+      var poor = SoloGuildProgress.extendSkillExpiration(conn, 101L, "AlphaGuild", "", BASE_NOW_MS);
+      check(poor.result() == 5, "insufficient gold returns result code 5");
+      check(queryCharacterGold(conn, 101L) == 499L, "insufficient gold leaves character gold unchanged");
+      check(queryExpiration(conn, 10L, "GUILD_DEF_01") == defExpBefore,
+          "insufficient gold leaves skill expiration unchanged");
+      check(queryUpdatedAt(conn, 10L, "GUILD_DEF_01") == defUpdatedBefore,
+          "insufficient gold leaves skill updated_at unchanged");
+
+      // All skills at cap: zero gold debited, non-zero non-5 error code, DB unchanged
+      setCharacterGold(conn, 101L, 1000L);
+      setExpiration(conn, 10L, "GUILD_DEF_01", capMs, 1);
+      long defCapUpdatedBefore = queryUpdatedAt(conn, 10L, "GUILD_DEF_01");
+      var allCapped = SoloGuildProgress.extendSkillExpiration(conn, 101L, "AlphaGuild", "", BASE_NOW_MS);
+      check(allCapped.result() != 0 && allCapped.result() != 5,
+          "all-capped batch returns non-zero cap failure code distinct from insufficient gold (5)");
+      check(allCapped.expirationTimeMs() == capMs, "all-capped batch returns current cap expiration");
+      check(queryCharacterGold(conn, 101L) == 1000L, "all-capped batch debits 0 gold");
+      check(queryExpiration(conn, 10L, "GUILD_ATK_01") == capMs, "all-capped keeps skill A at cap");
+      check(queryExpiration(conn, 10L, "GUILD_DEF_01") == capMs, "all-capped keeps skill B at cap");
+      check(queryUpdatedAt(conn, 10L, "GUILD_DEF_01") == defCapUpdatedBefore,
+          "all-capped leaves skill B updated_at unchanged");
+    }
+  }
+
   private static void seedGuildDb(Connection conn) throws Exception {
     try (Statement st = conn.createStatement()) {
       st.execute("CREATE TABLE guild_rule(key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT NOT NULL)");
@@ -224,6 +291,24 @@ public final class L146GuildSkillExtendTest {
       ps.setString(2, skillId);
       try (ResultSet rs = ps.executeQuery()) {
         check(rs.next(), "expected skill row " + skillId);
+        return rs.getLong(1);
+      }
+    }
+  }
+
+  private static void setCharacterGold(Connection conn, long characterId, long gold) throws Exception {
+    try (PreparedStatement ps = conn.prepareStatement("UPDATE game_character SET gold=? WHERE id=?")) {
+      ps.setLong(1, gold);
+      ps.setLong(2, characterId);
+      ps.executeUpdate();
+    }
+  }
+
+  private static long queryCharacterGold(Connection conn, long characterId) throws Exception {
+    try (PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "expected character row " + characterId);
         return rs.getLong(1);
       }
     }
