@@ -9,14 +9,17 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.TreeSet;
 import org.jfzr.data.Database;
 import org.jfzr.feature.SoloGuildProgress;
 import org.jfzr.protocol.NativeRequestEnvelope;
 import org.jfzr.protocol.Packet;
+import org.jfzr.pvp.RaidInstanceService;
 
 public final class L005ExpeditionQueryHandler {
   public static final int OP_CLEAR_INFO_REQ = 0x7C2A;
@@ -30,6 +33,16 @@ public final class L005ExpeditionQueryHandler {
   public static final int OP_TOP_RANK_LIST_RES_CATALOG_ALIAS = 0x3987;
 
   private static final int MAX_TOP_RANK_ROWS = 20;
+  private static final int MAX_CLEAR_STAGE_ROWS = 100;
+  private static final int MAX_CLEAR_PLAYER_ROWS = 100;
+
+  public static final String STAGE_HASH_PREFIX = "stage_hash:";
+  public static final Map<Integer, String> KNOWN_STAGE_IDS = Map.of(
+      9401, "GuildExpedition_Stage01",
+      9402, "GuildExpedition_Stage02",
+      9403, "GuildExpedition_Stage03",
+      9404, "GuildExpedition_Stage04",
+      9405, "GuildExpedition_Stage05");
 
   private L005ExpeditionQueryHandler() {}
 
@@ -105,8 +118,31 @@ public final class L005ExpeditionQueryHandler {
     return L005ExpeditionWireCodec.decodeTopRankList(body);
   }
 
+  public static String formatStageId(int stageHash) {
+    return formatStageId(stageHash, null);
+  }
+
+  public static String formatStageId(int stageHash, Map<Integer, String> customStageIds) {
+    if (customStageIds != null) {
+      String custom = customStageIds.get(stageHash);
+      if (custom != null && !custom.isBlank()) {
+        return custom;
+      }
+    }
+    String known = KNOWN_STAGE_IDS.get(stageHash);
+    if (known != null) {
+      return known;
+    }
+    return STAGE_HASH_PREFIX + Integer.toUnsignedString(stageHash);
+  }
+
   public static ClearInfoSnapshot queryClearInfo(
       Database database, long characterId, boolean guildScope) {
+    return queryClearInfo(database, characterId, guildScope, null);
+  }
+
+  public static ClearInfoSnapshot queryClearInfo(
+      Database database, long characterId, boolean guildScope, String weekKey) {
     if (characterId <= 0L) {
       return new ClearInfoSnapshot(0L, List.of(), List.of(), 0L, guildScope);
     }
@@ -114,83 +150,120 @@ public final class L005ExpeditionQueryHandler {
       if (!hasExpeditionTables(conn)) {
         return new ClearInfoSnapshot(0L, List.of(), List.of(), 0L, guildScope);
       }
+      boolean hasWeekKey = hasColumn(conn, "guild_expedition_run", "week_key");
+      String safeWeek = resolveWeekKey(weekKey);
       if (guildScope) {
         int guildId = resolveActiveGuildId(conn, characterId);
         if (guildId <= 0) {
           return new ClearInfoSnapshot(0L, List.of(), List.of(), 0L, true);
         }
-        return loadGuildClearInfo(conn, guildId);
+        return loadGuildClearInfo(conn, guildId, safeWeek, hasWeekKey);
       }
-      return loadPersonalClearInfo(conn, characterId);
+      if (isCharacterSoftDeleted(conn, characterId)) {
+        return new ClearInfoSnapshot(0L, List.of(), List.of(), 0L, false);
+      }
+      return loadPersonalClearInfo(conn, characterId, safeWeek, hasWeekKey);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read expedition clear info", failure);
     }
   }
 
   public static TopRankSnapshot queryTopRankList(Database database) {
+    return queryTopRankList(database, null);
+  }
+
+  public static TopRankSnapshot queryTopRankList(Database database, String weekKey) {
     try (Connection conn = database.open()) {
       if (!hasExpeditionTables(conn)) {
         return new TopRankSnapshot(0L, List.of(), 0L);
       }
+      boolean hasWeekKey = hasColumn(conn, "guild_expedition_run", "week_key");
+      String safeWeek = resolveWeekKey(weekKey);
       boolean hasGuild = hasTable(conn, "game_guild") && hasColumn(conn, "game_guild", "guild_id");
+      boolean hasLevel = hasGuild && hasColumn(conn, "game_guild", "level");
       boolean hasNovice = hasGuild && hasColumn(conn, "game_guild", "novice");
       boolean hasMaster = hasGuild && hasColumn(conn, "game_guild", "master_character_id");
-      boolean hasCharName = hasMaster
-          && hasTable(conn, "game_character")
-          && hasColumn(conn, "game_character", "name");
-      return loadTopRanks(conn, hasGuild, hasNovice, hasMaster, hasCharName);
+      boolean hasChar = hasTable(conn, "game_character");
+      boolean hasCharName = hasMaster && hasChar && hasColumn(conn, "game_character", "name");
+      boolean hasCharDeleteAt = hasCharName && hasColumn(conn, "game_character", "delete_at");
+      return loadTopRanks(
+          conn, safeWeek, hasWeekKey, hasGuild, hasLevel, hasNovice, hasMaster,
+          hasCharName, hasCharDeleteAt);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read expedition top rank list", failure);
     }
   }
 
-  private static ClearInfoSnapshot loadGuildClearInfo(Connection conn, int guildId)
-      throws SQLException {
+  private static ClearInfoSnapshot loadGuildClearInfo(
+      Connection conn, int guildId, String weekKey, boolean hasWeekKey) throws SQLException {
+    String andWeek = hasWeekKey ? " AND r.week_key = ?" : "";
     String stageSql = "SELECT DISTINCT r.stage_hash, "
         + "CASE WHEN r.completed_at > 0 THEN r.completed_at ELSE r.started_at END "
         + "FROM guild_expedition_run r "
-        + "WHERE r.guild_id = ? AND r.settled = 1 AND r.state = 'CLEARED'";
+        + "WHERE r.guild_id = ? AND r.settled = 1 AND r.state = 'CLEARED'" + andWeek
+        + " ORDER BY r.stage_hash ASC LIMIT ?";
     TreeSet<String> stageIds = new TreeSet<>();
     long latestMs = 0L;
     try (PreparedStatement ps = conn.prepareStatement(stageSql)) {
-      ps.setInt(1, guildId);
+      int idx = 1;
+      ps.setInt(idx++, guildId);
+      if (hasWeekKey) {
+        ps.setString(idx++, weekKey);
+      }
+      ps.setInt(idx, MAX_CLEAR_STAGE_ROWS);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          stageIds.add(Integer.toString(rs.getInt(1)));
+          stageIds.add(formatStageId(rs.getInt(1)));
           latestMs = Math.max(latestMs, rs.getLong(2));
         }
       }
     }
-    List<ClearPlayerRow> players = loadGuildClearPlayers(conn, guildId);
+    List<ClearPlayerRow> players = loadGuildClearPlayers(conn, guildId, weekKey, hasWeekKey);
     return new ClearInfoSnapshot(
         0L, List.copyOf(stageIds), players, SoloGuildProgress.toAppleMicros(latestMs), true);
   }
 
-  private static List<ClearPlayerRow> loadGuildClearPlayers(Connection conn, int guildId)
-      throws SQLException {
+  private static List<ClearPlayerRow> loadGuildClearPlayers(
+      Connection conn, int guildId, String weekKey, boolean hasWeekKey) throws SQLException {
+    boolean hasDeleteAt = hasTable(conn, "game_character")
+        && hasColumn(conn, "game_character", "delete_at");
+    String joinChar = hasDeleteAt
+        ? "LEFT JOIN game_character ch ON ch.id = c.character_id " : "";
+    String activeChar = hasDeleteAt
+        ? "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '') " : "";
+    String andWeek = hasWeekKey ? "AND r.week_key = ? " : "";
     String sql = "SELECT c.character_id, MAX(c.player_name), "
         + "COALESCE(SUM(c.clear_points), 0) AS pts, COALESCE(SUM(c.damage_dealt), 0) AS dmg "
         + "FROM guild_expedition_run r "
         + "INNER JOIN guild_expedition_contrib c ON c.run_id = r.run_id "
+        + joinChar
         + "WHERE r.guild_id = ? AND r.settled = 1 AND r.state = 'CLEARED' "
-        + "GROUP BY c.character_id ORDER BY pts DESC, dmg DESC, c.character_id ASC";
-    return readClearPlayerRows(conn, sql, guildId);
+        + andWeek + activeChar
+        + "GROUP BY c.character_id ORDER BY pts DESC, dmg DESC, c.character_id ASC LIMIT ?";
+    return readClearPlayerRows(conn, sql, guildId, hasWeekKey ? weekKey : null, MAX_CLEAR_PLAYER_ROWS);
   }
 
-  private static ClearInfoSnapshot loadPersonalClearInfo(Connection conn, long characterId)
-      throws SQLException {
+  private static ClearInfoSnapshot loadPersonalClearInfo(
+      Connection conn, long characterId, String weekKey, boolean hasWeekKey) throws SQLException {
+    String andWeek = hasWeekKey ? " AND r.week_key = ?" : "";
     String stageSql = "SELECT DISTINCT r.stage_hash, "
         + "CASE WHEN r.completed_at > 0 THEN r.completed_at ELSE r.started_at END "
         + "FROM guild_expedition_run r "
         + "INNER JOIN guild_expedition_contrib c ON c.run_id = r.run_id "
-        + "WHERE c.character_id = ? AND r.settled = 1 AND r.state = 'CLEARED'";
+        + "WHERE c.character_id = ? AND r.settled = 1 AND r.state = 'CLEARED'" + andWeek
+        + " ORDER BY r.stage_hash ASC LIMIT ?";
     TreeSet<String> stageIds = new TreeSet<>();
     long latestMs = 0L;
     try (PreparedStatement ps = conn.prepareStatement(stageSql)) {
-      ps.setLong(1, characterId);
+      int idx = 1;
+      ps.setLong(idx++, characterId);
+      if (hasWeekKey) {
+        ps.setString(idx++, weekKey);
+      }
+      ps.setInt(idx, MAX_CLEAR_STAGE_ROWS);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          stageIds.add(Integer.toString(rs.getInt(1)));
+          stageIds.add(formatStageId(rs.getInt(1)));
           latestMs = Math.max(latestMs, rs.getLong(2));
         }
       }
@@ -199,18 +272,24 @@ public final class L005ExpeditionQueryHandler {
         + "COALESCE(SUM(c.clear_points), 0) AS pts, COALESCE(SUM(c.damage_dealt), 0) AS dmg "
         + "FROM guild_expedition_run r "
         + "INNER JOIN guild_expedition_contrib c ON c.run_id = r.run_id "
-        + "WHERE c.character_id = ? AND r.settled = 1 AND r.state = 'CLEARED' "
-        + "GROUP BY c.character_id";
-    List<ClearPlayerRow> players = readClearPlayerRows(conn, playerSql, characterId);
+        + "WHERE c.character_id = ? AND r.settled = 1 AND r.state = 'CLEARED'" + andWeek
+        + " GROUP BY c.character_id LIMIT ?";
+    List<ClearPlayerRow> players =
+        readClearPlayerRows(conn, playerSql, characterId, hasWeekKey ? weekKey : null, 1);
     return new ClearInfoSnapshot(
         0L, List.copyOf(stageIds), players, SoloGuildProgress.toAppleMicros(latestMs), false);
   }
 
   private static List<ClearPlayerRow> readClearPlayerRows(
-      Connection conn, String sql, long filterId) throws SQLException {
+      Connection conn, String sql, long filterId, String weekKey, int limit) throws SQLException {
     List<ClearPlayerRow> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, filterId);
+      int idx = 1;
+      ps.setLong(idx++, filterId);
+      if (weekKey != null) {
+        ps.setString(idx++, weekKey);
+      }
+      ps.setInt(idx, limit);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           String name = rs.getString(2);
@@ -223,74 +302,85 @@ public final class L005ExpeditionQueryHandler {
   }
 
   private static TopRankSnapshot loadTopRanks(
-      Connection conn, boolean hasGuild, boolean hasNovice, boolean hasMaster, boolean hasCharName)
+      Connection conn, String weekKey, boolean hasWeekKey, boolean hasGuild, boolean hasLevel,
+      boolean hasNovice, boolean hasMaster, boolean hasCharName, boolean hasCharDeleteAt)
       throws SQLException {
-    String sql = buildTopRankSql(hasGuild, hasNovice, hasMaster, hasCharName);
-    List<RankRow> rows = new ArrayList<>();
+    String sql = buildTopRankSql(
+        hasWeekKey, hasGuild, hasLevel, hasNovice, hasMaster, hasCharName, hasCharDeleteAt);
+    List<RankRow> rows = new ArrayList<>(MAX_TOP_RANK_ROWS);
     long latestMs = 0L;
-    try (PreparedStatement ps = conn.prepareStatement(sql);
-        ResultSet rs = ps.executeQuery()) {
-      long rank = 1L;
-      while (rs.next() && rows.size() < MAX_TOP_RANK_ROWS) {
-        String gName = rs.getString(2);
-        String mName = rs.getString(5);
-        rows.add(new RankRow(
-            rank++,
-            rs.getLong(1),
-            gName == null ? "" : gName,
-            rs.getLong(3),
-            rs.getLong(4),
-            mName == null ? "" : mName,
-            rs.getLong(6),
-            rs.getLong(7),
-            rs.getLong(8)));
-        latestMs = Math.max(latestMs, rs.getLong(9));
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      int idx = 1;
+      if (hasWeekKey) {
+        ps.setString(idx++, weekKey);
+        ps.setString(idx++, weekKey);
+      }
+      ps.setInt(idx, MAX_TOP_RANK_ROWS);
+      try (ResultSet rs = ps.executeQuery()) {
+        long rank = 1L;
+        while (rs.next()) {
+          String gName = rs.getString(2);
+          String mName = rs.getString(5);
+          rows.add(new RankRow(
+              rank++,
+              rs.getLong(1),
+              gName == null ? "" : gName,
+              rs.getLong(3),
+              rs.getLong(4),
+              mName == null ? "" : mName,
+              rs.getLong(6),
+              rs.getLong(7),
+              rs.getLong(8)));
+          latestMs = Math.max(latestMs, rs.getLong(9));
+        }
       }
     }
     return new TopRankSnapshot(0L, List.copyOf(rows), SoloGuildProgress.toAppleMicros(latestMs));
   }
 
-  private static String buildTopRankSql(
-      boolean hasGuild, boolean hasNovice, boolean hasMaster, boolean hasCharName) {
-    String guildNameExpr = hasGuild ? "COALESCE(g.guild_id, agg.guild_name)" : "agg.guild_name";
-    String guildLevelExpr = hasGuild ? "COALESCE(g.level, 0)" : "0";
-    String masterOidExpr = hasMaster ? "COALESCE(g.master_character_id, 0)" : "0";
-    String masterNameExpr = hasCharName ? "COALESCE(ch.name, '')" : "''";
-    // INNER JOIN game_guild 自动排除已解散公会的历史远征残留行。
-    String joinGuild = hasGuild ? "INNER JOIN game_guild g ON g.id = agg.guild_id " : "";
-    String joinChar = hasCharName ? "LEFT JOIN game_character ch ON ch.id = g.master_character_id " : "";
-    String whereActive = hasNovice ? "WHERE g.novice = 0 " : "";
-    return "SELECT agg.guild_id, " + guildNameExpr + ", " + guildLevelExpr + ", "
-        + masterOidExpr + ", " + masterNameExpr + ", "
-        + "agg.join_members, agg.total_points, agg.total_clear_sec, agg.latest_ts "
-        + "FROM ("
-        + "  SELECT r.guild_id, MAX(r.guild_name) AS guild_name, "
-        + "    (SELECT COUNT(DISTINCT c2.character_id) FROM guild_expedition_run r2 "
-        + "      INNER JOIN guild_expedition_contrib c2 ON c2.run_id = r2.run_id "
-        + "      WHERE r2.guild_id = r.guild_id AND r2.settled = 1 AND r2.state = 'CLEARED') AS join_members, "
-        + "    COALESCE(SUM(c.run_points), 0) AS total_points, "
-        + "    COALESCE(SUM(r.clear_time_sec), 0) AS total_clear_sec, "
-        + "    MAX(CASE WHEN r.completed_at > 0 THEN r.completed_at ELSE r.started_at END) AS latest_ts "
-        + "  FROM guild_expedition_run r "
-        + "  LEFT JOIN (SELECT run_id, COALESCE(SUM(clear_points), 0) AS run_points "
-        + "    FROM guild_expedition_contrib GROUP BY run_id) c ON c.run_id = r.run_id "
-        + "  WHERE r.settled = 1 AND r.state = 'CLEARED' "
-        + "  GROUP BY r.guild_id"
-        + ") agg "
-        + joinGuild + joinChar + whereActive
-        + "ORDER BY agg.total_points DESC, "
-        + "CASE WHEN agg.total_clear_sec > 0 THEN agg.total_clear_sec ELSE 2147483647 END ASC, "
-        + "agg.guild_id ASC";
+  static String buildTopRankSql(
+      boolean hasWeekKey, boolean hasGuild, boolean hasLevel, boolean hasNovice,
+      boolean hasMaster, boolean hasCharName, boolean hasCharDeleteAt) {
+    return L005ExpeditionRankSql.buildTopRankSql(
+        hasWeekKey, hasGuild, hasLevel, hasNovice, hasMaster, hasCharName, hasCharDeleteAt);
+  }
+
+  private static String resolveWeekKey(String weekKey) {
+    if (weekKey != null && !weekKey.isBlank()) {
+      return weekKey;
+    }
+    return RaidInstanceService.weekKey(Instant.now());
+  }
+
+  private static boolean isCharacterSoftDeleted(Connection conn, long characterId)
+      throws SQLException {
+    if (!hasTable(conn, "game_character") || !hasColumn(conn, "game_character", "delete_at")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM game_character WHERE id = ? "
+        + "AND delete_at IS NOT NULL AND trim(delete_at) != '' LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static int resolveActiveGuildId(Connection conn, long characterId) throws SQLException {
     if (!hasTable(conn, "guild_member")) {
       return 0;
     }
-    String sql = hasTable(conn, "game_guild")
-        ? "SELECT m.guild_id FROM guild_member m INNER JOIN game_guild g ON g.id = m.guild_id "
-            + "WHERE m.character_id = ? LIMIT 1"
-        : "SELECT guild_id FROM guild_member WHERE character_id = ? LIMIT 1";
+    boolean hasGuild = hasTable(conn, "game_guild");
+    boolean hasDeleteAt = hasTable(conn, "game_character")
+        && hasColumn(conn, "game_character", "delete_at");
+    String joinGuild = hasGuild ? "INNER JOIN game_guild g ON g.id = m.guild_id " : "";
+    String joinChar = hasDeleteAt ? "LEFT JOIN game_character ch ON ch.id = m.character_id " : "";
+    String activeChar = hasDeleteAt
+        ? "AND (ch.id IS NULL OR ch.delete_at IS NULL OR trim(ch.delete_at) = '') " : "";
+    String sql = "SELECT m.guild_id FROM guild_member m "
+        + joinGuild + joinChar
+        + "WHERE m.character_id = ? " + activeChar + "LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {

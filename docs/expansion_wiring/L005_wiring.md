@@ -285,7 +285,8 @@ if (org.jfzr.expansion.l005.L005ExpeditionRouter.tryHandle(context, session, pac
 ```
 
 挂载后行为：
-- `0x7C2A` 与 `0xD84B` 不再落入 `NativeStructuredCodec.absentState(...)` 静态空回包，而是由 `L005ExpeditionQueryHandler` 只读查询 `guild_expedition_run` 与 `guild_expedition_contrib` 真实已结算数据。
+- `0x7C2A` 与 `0xD84B` 不再落入 `NativeStructuredCodec.absentState(...)` 静态空回包，而是由 `L005ExpeditionQueryHandler` 只读查询 `guild_expedition_run` 与 `guild_expedition_contrib` 当前周（`week_key`）真实已结算数据，且全部 SQL 强制 `LIMIT` 并过滤 `delete_at`。
+- 未导出原生子结构安全开关：`L005ExpeditionWireCodec` 默认关闭未验证子结构写入（`ClearPlayers`/`TopRankList` 返回空集合并保留 `Result`/`ClearStageIds`/`UpdateTime`/`IsGuildClearInfo`/`LastUpdatedTime` 顶层已验证字段），避免实机客户端因 `017cb2d0`/`01824600` 布局不符闪退；仅在开启 `-Djfzr.l005.experimentalUnverifiedSubstructs=true` 或显式调用带布尔参数的重载时输出元素体。
 - `P4FeatureRouter.guarded(...)` 继续统一捕获非法 `guildScope`（如 `guildScope=2`）或非法 3 字节包尾抛出的 `IllegalArgumentException`，保持原有拒绝语义不变。
 - 其他所有 `P4ReadOnlyQueries` 只读查询（如 `0xA135`、`0x2F1A`、WorldBoss 查询等）完全不受影响。
 
@@ -345,15 +346,15 @@ L005ExpeditionAntiFarmGuard.upsertDamageOnly(conn, runId, characterId, playerNam
 L005ExpeditionAntiFarmGuard.finalizeSettledClearPoints(conn, runId, guildId, stageHash, weekKey, now);
 ```
 
-### 接线 2：有界排行榜与 `stageHash` 白名单风控
+### 接线 2：有界排行榜与 `stageHash` 校验风控
 
-将 `GuildExpeditionService.java` 的榜单分发（`L736-L747`：`0x2773`、`0x6E65`、`0xD65A`）委派到 `L005BoundedExpeditionRankQuery`：
+将 `GuildExpeditionService.java` 的榜单分发（`L736-L747`：`0x2773`、`0x6E65`、`0xD65A`）委派到 `L005BoundedExpeditionRankQuery`（默认传 `null` 允许全部非零 32 位正负 `stageHash` 并自动剥离 3 字节 `NativeRequestEnvelope` 校验尾；仅在需要收紧关卡集合时显式传入非空白名单）：
 
 ```java
 // 0x2773 / 0x6E65 / 0xD65A 入口委派：
-L005BoundedExpeditionRankQuery.fillMyRankListOverrides(dao, characterId, packet, null, L005BoundedExpeditionRankQuery.DEFAULT_ALLOWED_STAGE_HASHES, overrides);
-L005BoundedExpeditionRankQuery.fillMyRankInfoOverrides(dao, characterId, packet, null, L005BoundedExpeditionRankQuery.DEFAULT_ALLOWED_STAGE_HASHES, overrides);
-L005BoundedExpeditionRankQuery.fillStageTopRecordOverrides(dao, packet, null, L005BoundedExpeditionRankQuery.DEFAULT_ALLOWED_STAGE_HASHES, overrides);
+L005BoundedExpeditionRankQuery.fillMyRankListOverrides(dao, characterId, packet, null, null, overrides);
+L005BoundedExpeditionRankQuery.fillMyRankInfoOverrides(dao, characterId, packet, null, null, overrides);
+L005BoundedExpeditionRankQuery.fillStageTopRecordOverrides(dao, packet, null, null, overrides);
 ```
 
 ## 3. 接线后验证命令

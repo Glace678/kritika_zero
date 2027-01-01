@@ -23,6 +23,7 @@ import org.jfzr.expansion.l005.L005BoundedExpeditionRankQuery.GuildRankRow;
 import org.jfzr.expansion.l005.L005BoundedExpeditionRankQuery.StageRankQueryResult;
 import org.jfzr.expansion.l005.L005ExpeditionAntiFarmGuard;
 import org.jfzr.expansion.l005.L005ExpeditionAntiFarmGuard.AntiFarmSettlementOutcome;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -53,8 +54,10 @@ public final class L005ExpeditionAntiFarmTest {
       testInvalidStageHashRejectedBeforeSql(dao);
       testHistoricalWeekIsolated(db);
       testMassiveGuildTableLimitTruncation(db, dao);
+      testNativeTrailerAndFlexibleStageHash(db, dao);
+      testRank101OutsideTop100AndGuards(db, dao);
 
-      System.out.println("PASS: L005ExpeditionAntiFarmTest (all 7 red-team scenarios passed)");
+      System.out.println("PASS: L005ExpeditionAntiFarmTest (all 9 red-team scenarios passed)");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
@@ -324,6 +327,216 @@ public final class L005ExpeditionAntiFarmTest {
     ContainerPayload stagePayload = (ContainerPayload) stageTop.get("TopRecordList");
     require(stagePayload != null && stagePayload.arrayItems().size() == 20,
         "0xD65A TopRecordList payload must be bounded to 20 items");
+  }
+
+  private static void testNativeTrailerAndFlexibleStageHash(Database db, P12WaveStateDao dao)
+      throws Exception {
+    // Default validation rejects 0 and allows non-zero positive & negative 32-bit hashes
+    require(!L005BoundedExpeditionRankQuery.isValidStageHash(0), "stageHash=0 must be rejected");
+    require(!L005BoundedExpeditionRankQuery.isValidStageHash(0, null), "stageHash=0 rejected (null)");
+    require(!L005BoundedExpeditionRankQuery.isValidStageHash(0, Set.of(0)), "stageHash=0 rejected even if in set");
+    require(L005BoundedExpeditionRankQuery.isValidStageHash(-1), "negative stageHash=-1 allowed by default");
+    require(L005BoundedExpeditionRankQuery.isValidStageHash(Integer.MIN_VALUE, null), "MIN_VALUE allowed when null");
+    require(L005BoundedExpeditionRankQuery.isValidStageHash(777, Set.of()), "777 allowed when empty set");
+    require(L005BoundedExpeditionRankQuery.isValidStageHash(9001), "9001 allowed by default");
+
+    int charId = 2501;
+    insertCharacter(db, charId, "TrailerHero");
+    int guildId = insertGuild(db, "TrailerGuild", charId, 6);
+    insertMember(db, charId, guildId, "MASTER");
+    String trailerWeek = "2026-W49";
+    int negStage = -9001;
+    try (Connection conn = db.open()) {
+      seedSettledRun(conn, guildId, "TrailerGuild", negStage, trailerWeek, charId, "TrailerHero", 3000L);
+      seedSettledRun(conn, guildId, "TrailerGuild", 777, trailerWeek, charId, "TrailerHero", 2000L);
+      seedSettledRun(conn, guildId, "TrailerGuild", 9001, trailerWeek, charId, "TrailerHero", 1000L);
+
+      StageRankQueryResult negRes =
+          L005BoundedExpeditionRankQuery.queryStageTopBoard(conn, negStage, trailerWeek, 20);
+      require(negRes.ok() && negRes.rows().size() == 1 && negRes.rows().get(0).clearPoint() == 30L,
+          "negative stageHash query must succeed with default whitelist");
+      StageRankQueryResult s777 =
+          L005BoundedExpeditionRankQuery.queryStageTopBoard(conn, 777, trailerWeek, 20, null);
+      require(s777.ok() && s777.rows().size() == 1 && s777.rows().get(0).clearPoint() == 20L,
+          "stageHash=777 query must succeed");
+      StageRankQueryResult s9001 =
+          L005BoundedExpeditionRankQuery.queryStageTopBoard(conn, 9001, trailerWeek, 20, Set.of());
+      require(s9001.ok() && s9001.rows().size() == 1 && s9001.rows().get(0).clearPoint() == 10L,
+          "stageHash=9001 query must succeed");
+    }
+
+    // 3-byte NativeRequestEnvelope trailer: body.length == 3 (empty payload + 3-byte trailer)
+    Packet p2773EmptyTrailer = withTrailer(GuildExpeditionService.OP_MY_RANK_LIST, new byte[0]);
+    require(p2773EmptyTrailer.body().length == 3, "empty + 3-byte trailer length == 3");
+    Map<String, Object> r2773 = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillMyRankListOverrides(
+        dao, charId, p2773EmptyTrailer, trailerWeek, null, r2773);
+    require(Integer.valueOf(L005BoundedExpeditionRankQuery.RESULT_OK).equals(r2773.get("Result")),
+        "0x2773 with 3-byte trailer must return Result=0");
+    require(Long.valueOf(60L).equals(r2773.get("ClearPoint")),
+        "0x2773 with 3-byte trailer must return real ClearPoint=60");
+
+    Packet p6e65EmptyTrailer = withTrailer(GuildExpeditionService.OP_MY_RANK_INFO, new byte[0]);
+    require(p6e65EmptyTrailer.body().length == 3, "0x6E65 empty + 3-byte trailer length == 3");
+    Map<String, Object> r6e65 = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillMyRankInfoOverrides(
+        dao, charId, p6e65EmptyTrailer, trailerWeek, null, r6e65);
+    require(Integer.valueOf(L005BoundedExpeditionRankQuery.RESULT_OK).equals(r6e65.get("Result")),
+        "0x6E65 with 3-byte trailer must return Result=0");
+    require(Long.valueOf(1L).equals(r6e65.get("RankNumber"))
+        && Long.valueOf(60L).equals(r6e65.get("TotalPoint")),
+        "0x6E65 with 3-byte trailer must return RankNumber=1 and TotalPoint=60");
+
+    // 4 + 3 = 7-byte trailer with negative stageHash and 777
+    byte[] negPayload = new PacketWriter().u32(negStage).toByteArray();
+    Packet p2773StageTrailer = withTrailer(GuildExpeditionService.OP_MY_RANK_LIST, negPayload);
+    require(p2773StageTrailer.body().length == 7, "stageHash + 3-byte trailer length == 7");
+    Map<String, Object> r2773Stage = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillMyRankListOverrides(
+        dao, charId, p2773StageTrailer, trailerWeek, null, r2773Stage);
+    require(Integer.valueOf(L005BoundedExpeditionRankQuery.RESULT_OK).equals(r2773Stage.get("Result")),
+        "0x2773 with 7-byte negative stageHash trailer must succeed");
+
+    Packet p6e65StageTrailer = withTrailer(
+        GuildExpeditionService.OP_MY_RANK_INFO, new PacketWriter().u32(777).toByteArray());
+    require(p6e65StageTrailer.body().length == 7, "0x6E65 4+3 trailer length == 7");
+    Map<String, Object> r6e65Stage = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillMyRankInfoOverrides(
+        dao, charId, p6e65StageTrailer, trailerWeek, null, r6e65Stage);
+    require(Integer.valueOf(L005BoundedExpeditionRankQuery.RESULT_OK).equals(r6e65Stage.get("Result")),
+        "0x6E65 with 7-byte stageHash=777 trailer must succeed");
+
+    Packet pD65aStageTrailer = withTrailer(GuildExpeditionService.OP_STAGE_TOP_RECORDS, negPayload);
+    Map<String, Object> rD65a = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillStageTopRecordOverrides(
+        dao, pD65aStageTrailer, trailerWeek, null, rD65a);
+    require(Integer.valueOf(L005BoundedExpeditionRankQuery.RESULT_OK).equals(rD65a.get("Result"))
+        && Integer.valueOf(negStage).equals(rD65a.get("StageHash")),
+        "0xD65A with 7-byte negative stageHash trailer must succeed");
+
+    // Malformed 3-byte trailer (bad CRC) must still be rejected
+    Packet bad3 = new Packet(GuildExpeditionService.OP_MY_RANK_INFO, new byte[] {1, 0, 0});
+    Map<String, Object> rBad = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillMyRankInfoOverrides(dao, charId, bad3, trailerWeek, null, rBad);
+    require(Integer.valueOf(L005BoundedExpeditionRankQuery.RESULT_INVALID_STAGE_HASH).equals(rBad.get("Result")),
+        "malformed 3-byte trailer must be rejected");
+  }
+
+  private static void testRank101OutsideTop100AndGuards(Database db, P12WaveStateDao dao)
+      throws Exception {
+    String sql = L005BoundedExpeditionRankQuery.buildBoundedRankSql(true, false);
+    require(sql.contains("g.novice = 0"), "SQL must filter g.novice = 0");
+    require(sql.contains("r.state = 'CLEARED'"), "SQL must filter r.state = 'CLEARED'");
+    require(sql.contains("m.join_members, m.total_points"), "SQL must have complete GROUP BY");
+
+    String rankWeek = "2026-W50";
+    int rank101CharId = 0;
+    int rank101GuildId = 0;
+    try (Connection conn = db.open()) {
+      conn.setAutoCommit(false);
+      // Seed 105 formal guilds: i=105 has 1050 pts (rank #1), ..., i=5 has 50 pts (rank #101)
+      for (int i = 1; i <= 105; i++) {
+        int charId = 4000 + i;
+        String cname = "Rank105Hero" + i;
+        String gname = "Rank105Guild" + i;
+        insertCharacterConn(conn, charId, cname);
+        int gid = insertGuildConn(conn, gname, charId, 5);
+        insertMemberConn(conn, charId, gid, "MASTER");
+        seedSettledRun(conn, gid, gname, STAGE_ALPHA, rankWeek, charId, cname, (long) i * 1000L);
+        if (i == 5) {
+          rank101CharId = charId;
+          rank101GuildId = gid;
+        }
+      }
+      // Seed a novice guild with huge points (9999900 dmg) -> must be excluded from rank!
+      int noviceChar = 4990;
+      insertCharacterConn(conn, noviceChar, "NoviceHighHero");
+      int noviceGuild;
+      try (PreparedStatement ps = conn.prepareStatement(
+          "INSERT INTO game_guild(guild_id, master_character_id, level, novice) VALUES(?,?,?,1)",
+          Statement.RETURN_GENERATED_KEYS)) {
+        ps.setString(1, "NoviceHighGuild");
+        ps.setInt(2, noviceChar);
+        ps.setInt(3, 5);
+        ps.executeUpdate();
+        try (ResultSet rs = ps.getGeneratedKeys()) {
+          require(rs.next(), "novice guild key");
+          noviceGuild = rs.getInt(1);
+        }
+      }
+      insertMemberConn(conn, noviceChar, noviceGuild, "MASTER");
+      seedSettledRun(conn, noviceGuild, "NoviceHighGuild", STAGE_ALPHA, rankWeek, noviceChar, "NoviceHighHero", 9_999_900L);
+      conn.commit();
+
+      GuildRankRow row101 =
+          L005BoundedExpeditionRankQuery.queryMyRankInfo(conn, rank101GuildId, rankWeek, 100);
+      require(row101 != null && row101.rankNumber() == 101L && row101.clearPoint() == 50L,
+          "rank #101 guild must return exact rank=101 and points=50, got " + row101);
+      require(L005BoundedExpeditionRankQuery.queryMyRankInfo(conn, noviceGuild, rankWeek, 100) == null,
+          "novice guild must not appear in formal expedition rank");
+    }
+
+    // 0x6E65 with 3-byte trailer for rank #101 guild
+    Map<String, Object> r6e65 = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillMyRankInfoOverrides(
+        dao, rank101CharId, withTrailer(GuildExpeditionService.OP_MY_RANK_INFO, new byte[0]),
+        rankWeek, null, r6e65);
+    require(Long.valueOf(101L).equals(r6e65.get("RankNumber"))
+        && Long.valueOf(50L).equals(r6e65.get("TotalPoint")),
+        "0x6E65 for rank #101 must return RankNumber=101 and TotalPoint=50, got " + r6e65);
+
+    // 0x2773 with 3-byte trailer for rank #101 guild
+    Map<String, Object> r2773 = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillMyRankListOverrides(
+        dao, rank101CharId, withTrailer(GuildExpeditionService.OP_MY_RANK_LIST, new byte[0]),
+        rankWeek, null, r2773);
+    require(Long.valueOf(101L).equals(r2773.get("RankNumber"))
+        && Long.valueOf(50L).equals(r2773.get("ClearPoint")),
+        "0x2773 for rank #101 must return RankNumber=101 and ClearPoint=50");
+
+    // Soft-deleted character must be excluded by resolveActiveCharacterGuildId
+    exec(db, "UPDATE game_character SET delete_at = '2026-12-31T00:00:00Z' WHERE id = " + rank101CharId);
+    Map<String, Object> deletedRes = new LinkedHashMap<>();
+    L005BoundedExpeditionRankQuery.fillMyRankInfoOverrides(
+        dao, rank101CharId, withTrailer(GuildExpeditionService.OP_MY_RANK_INFO, new byte[0]),
+        rankWeek, null, deletedRes);
+    require(Long.valueOf(0L).equals(deletedRes.get("RankNumber"))
+        && Long.valueOf(0L).equals(deletedRes.get("OidGuild")),
+        "soft-deleted character must receive zeroed rank info");
+  }
+
+  private static Packet withTrailer(int opcode, byte[] payload) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    body[payload.length] = 1;
+    int crc = computeNativeChecksum(opcode, body);
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static int computeNativeChecksum(int opcode, byte[] body) {
+    int total = FrameCodec.HEADER_LEN + body.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int[] table = new int[256];
+    for (int i = 0; i < table.length; i++) {
+      int v = i << 8;
+      for (int bit = 0; bit < 8; bit++) {
+        v = ((v << 1) ^ ((v & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+      table[i] = v;
+    }
+    int value = stepCrc(table, stepCrc(table, stepCrc(table, stepCrc(table,
+        stepCrc(table, stepCrc(table, 0, total), total >>> 8), stream), stream >>> 8),
+        opcode), opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      value = stepCrc(table, value, body[i]);
+    }
+    return value;
+  }
+
+  private static int stepCrc(int[] table, int value, int input) {
+    return ((value << 8) & 0xFFFF) ^ table[(value >>> 8) ^ (input & 0xFF)];
   }
 
   private static void setupTables(Database db) throws Exception {
