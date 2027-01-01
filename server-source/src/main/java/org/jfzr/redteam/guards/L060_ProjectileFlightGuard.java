@@ -8,7 +8,7 @@ import java.util.Set;
 import org.jfzr.combat.NativeShotProfile;
 
 public final class L060_ProjectileFlightGuard {
-  public static final int MAX_MELEE_FALLBACK_HITS_PER_WINDOW = 1;
+  public static final int MAX_MELEE_FALLBACK_HITS_PER_WINDOW = 3;
   public static final long MELEE_WINDOW_NANOS = 100_000_000L;
   public static final double DEFAULT_CAST_LIFETIME_SEC = 5.0;
   public static final double MAX_CAST_LIFETIME_SEC = 15.0;
@@ -46,25 +46,54 @@ public final class L060_ProjectileFlightGuard {
       double distanceToTarget,
       double maxMeleeRange,
       int meleeHitsInWindow) {
+    boolean requiresProjectileSerial =
+        !Double.isFinite(maxMeleeRange)
+            || maxMeleeRange <= 0.0
+            || distanceToTarget > maxMeleeRange;
+    return verifyCastAndProjectileBinding(
+        hasActiveCast,
+        requiresProjectileSerial,
+        projectileSerial,
+        activeProjectileSerials,
+        distanceToTarget,
+        maxMeleeRange,
+        meleeHitsInWindow);
+  }
+
+  public static FlightVerdict verifyCastAndProjectileBinding(
+      boolean hasActiveCast,
+      boolean requiresProjectileSerial,
+      int projectileSerial,
+      Set<Integer> activeProjectileSerials,
+      double distanceToTarget,
+      double maxMeleeRange,
+      int meleeHitsInWindow) {
     if (!Double.isFinite(distanceToTarget) || distanceToTarget < 0.0) {
       return FlightVerdict.reject("INVALID_DISTANCE", 0L, 0L);
     }
     if (hasActiveCast) {
-      return verifyActiveCastSerial(projectileSerial, activeProjectileSerials);
+      return verifyActiveCastSerial(
+          requiresProjectileSerial, projectileSerial, activeProjectileSerials);
     }
     return verifyUnregisteredMeleeFallback(distanceToTarget, maxMeleeRange, meleeHitsInWindow);
   }
 
   private static FlightVerdict verifyActiveCastSerial(
-      int projectileSerial, Set<Integer> activeProjectileSerials) {
+      boolean requiresProjectileSerial,
+      int projectileSerial,
+      Set<Integer> activeProjectileSerials) {
+    if (activeProjectileSerials != null
+        && activeProjectileSerials.size() > MAX_TRACKED_PROJECTILE_SERIALS) {
+      return FlightVerdict.reject("TRACKED_PROJECTILE_CAPACITY_EXCEEDED", 0L, 0L);
+    }
     if (projectileSerial == 0) {
-      return FlightVerdict.allow("ACTIVE_CAST_ZERO_SERIAL", 0L, 0L);
+      if (requiresProjectileSerial) {
+        return FlightVerdict.reject("MISSING_PROJECTILE_SERIAL", 0L, 0L);
+      }
+      return FlightVerdict.allow("ACTIVE_CAST_NON_PROJECTILE_OK", 0L, 0L);
     }
     if (activeProjectileSerials == null || activeProjectileSerials.isEmpty()) {
       return FlightVerdict.reject("UNREGISTERED_PROJECTILE_SERIAL", 0L, 0L);
-    }
-    if (activeProjectileSerials.size() > MAX_TRACKED_PROJECTILE_SERIALS) {
-      return FlightVerdict.reject("TRACKED_PROJECTILE_CAPACITY_EXCEEDED", 0L, 0L);
     }
     if (!activeProjectileSerials.contains(projectileSerial)) {
       return FlightVerdict.reject("UNBOUND_PROJECTILE_SERIAL", 0L, 0L);
@@ -118,8 +147,14 @@ public final class L060_ProjectileFlightGuard {
     if (targetDistance <= NativeShotProfile.MELEE_CONTACT_OFFSET) {
       return FlightVerdict.allow("MELEE_CONTACT_OFFSET_OK", elapsedNanos, 0L);
     }
-    if (!Double.isFinite(speed) || speed <= 0.0) {
-      return FlightVerdict.reject("MISSING_PROJECTILE_SPEED_FOR_RANGED_HIT", elapsedNanos, 0L);
+    if (!Double.isFinite(speed)) {
+      return FlightVerdict.reject("INVALID_PROJECTILE_SPEED", elapsedNanos, 0L);
+    }
+    if (speed <= 0.0) {
+      if (targetDistance > MAX_CONSERVATIVE_RANGE) {
+        return FlightVerdict.reject("INSTANT_AOE_OUT_OF_RANGE", elapsedNanos, 0L);
+      }
+      return FlightVerdict.allow("INSTANT_AOE_FLIGHT_EXEMPT", elapsedNanos, 0L);
     }
     double effectiveSpeed = Math.max(speed, MIN_ENFORCED_PROJECTILE_SPEED);
     long clampedTolerance = Math.max(0L, Math.min(toleranceNanos, FLIGHT_LATENCY_TOLERANCE_NANOS));
@@ -129,6 +164,38 @@ public final class L060_ProjectileFlightGuard {
       return FlightVerdict.reject("FLIGHT_TIME_TOO_SHORT", elapsedNanos, requiredNanos);
     }
     return FlightVerdict.allow("FLIGHT_TIME_OK", elapsedNanos, requiredNanos);
+  }
+
+  public static FlightVerdict verifyInstantAoeContact(
+      long castStartNanos,
+      long nowNanos,
+      long castExpiryNanos,
+      double targetDistance,
+      double maxRange,
+      int consumedHits,
+      int maxPierce) {
+    if (!Double.isFinite(targetDistance) || targetDistance < 0.0) {
+      return FlightVerdict.reject("INVALID_TARGET_DISTANCE", 0L, 0L);
+    }
+    if (nowNanos < castStartNanos) {
+      return FlightVerdict.reject("NEGATIVE_ELAPSED_FLIGHT_TIME", 0L, 0L);
+    }
+    long elapsedNanos = nowNanos - castStartNanos;
+    if (isCastExpired(nowNanos, castExpiryNanos)) {
+      return FlightVerdict.reject("CAST_WINDOW_EXPIRED", elapsedNanos, 0L);
+    }
+    double effectiveMaxRange =
+        (Double.isFinite(maxRange) && maxRange > 0.0)
+            ? Math.min(maxRange, MAX_CONSERVATIVE_RANGE)
+            : DEFAULT_CONSERVATIVE_RANGE;
+    if (targetDistance > effectiveMaxRange) {
+      return FlightVerdict.reject("INSTANT_AOE_OUT_OF_RANGE", elapsedNanos, 0L);
+    }
+    int effectiveMaxPierce = maxPierce > 0 ? Math.min(maxPierce, MAX_CONSERVATIVE_PIERCE) : 1;
+    if (consumedHits < 0 || consumedHits >= effectiveMaxPierce) {
+      return FlightVerdict.reject("INSTANT_AOE_HIT_LIMIT_EXCEEDED", elapsedNanos, 0L);
+    }
+    return FlightVerdict.allow("INSTANT_AOE_CONTACT_OK", elapsedNanos, 0L);
   }
 
   public static boolean shouldRejectUntrustedPosition(
@@ -153,23 +220,23 @@ public final class L060_ProjectileFlightGuard {
       double lifeB,
       int pierceB,
       double rangeB) {
-    double mergedSpeed = selectConservativePositiveDouble(speedA, speedB, 0.0, MAX_CONSERVATIVE_SPEED);
+    double mergedSpeed = selectMaxLegalPositiveDouble(speedA, speedB, 0.0, MAX_CONSERVATIVE_SPEED);
     double mergedLife =
-        selectConservativePositiveDouble(
+        selectMaxLegalPositiveDouble(
             lifeA, lifeB, DEFAULT_CAST_LIFETIME_SEC, MAX_CAST_LIFETIME_SEC);
-    int mergedPierce = selectConservativePierce(pierceA, pierceB);
+    int mergedPierce = selectMaxLegalPierce(pierceA, pierceB);
     double mergedRange =
-        selectConservativePositiveDouble(
+        selectMaxLegalPositiveDouble(
             rangeA, rangeB, DEFAULT_CONSERVATIVE_RANGE, MAX_CONSERVATIVE_RANGE);
     return new BoundCastSpec(mergedSpeed, mergedLife, mergedPierce, mergedRange);
   }
 
-  private static double selectConservativePositiveDouble(
+  private static double selectMaxLegalPositiveDouble(
       double a, double b, double fallback, double maxCap) {
     boolean validA = Double.isFinite(a) && a > 0.0;
     boolean validB = Double.isFinite(b) && b > 0.0;
     if (validA && validB) {
-      return Math.min(Math.min(a, b), maxCap);
+      return Math.min(Math.max(a, b), maxCap);
     }
     if (validA) {
       return Math.min(a, maxCap);
@@ -180,11 +247,11 @@ public final class L060_ProjectileFlightGuard {
     return fallback;
   }
 
-  private static int selectConservativePierce(int pierceA, int pierceB) {
+  private static int selectMaxLegalPierce(int pierceA, int pierceB) {
     boolean validA = pierceA > 0;
     boolean validB = pierceB > 0;
     if (validA && validB) {
-      return Math.min(Math.min(pierceA, pierceB), MAX_CONSERVATIVE_PIERCE);
+      return Math.min(Math.max(pierceA, pierceB), MAX_CONSERVATIVE_PIERCE);
     }
     if (validA) {
       return Math.min(pierceA, MAX_CONSERVATIVE_PIERCE);
@@ -211,11 +278,23 @@ public final class L060_ProjectileFlightGuard {
         !verifyCastAndProjectileBinding(true, 999, active, 800.0, 350.0, 0).allowed(),
         "unbound active projectile serial should be rejected");
     require(
+        !verifyCastAndProjectileBinding(true, 0, active, 800.0, 350.0, 0).allowed(),
+        "ranged active cast with zero projectileSerial must be rejected");
+    require(
+        verifyCastAndProjectileBinding(true, false, 0, active, 800.0, 350.0, 0).allowed(),
+        "explicit non-projectile instant cast with zero serial should pass");
+    require(
         verifyCastAndProjectileBinding(false, 0, active, 200.0, 350.0, 0).allowed(),
         "first unregistered melee within range should pass");
     require(
-        !verifyCastAndProjectileBinding(false, 0, active, 200.0, 350.0, 1).allowed(),
-        "second unregistered melee in window should be rejected");
+        verifyCastAndProjectileBinding(false, 0, active, 200.0, 350.0, 1).allowed(),
+        "second unregistered melee cleave target in window should pass");
+    require(
+        verifyCastAndProjectileBinding(false, 0, active, 200.0, 350.0, 2).allowed(),
+        "third unregistered melee cleave target in window should pass");
+    require(
+        !verifyCastAndProjectileBinding(false, 0, active, 200.0, 350.0, 3).allowed(),
+        "fourth unregistered melee in window should be rejected");
     require(
         !verifyCastAndProjectileBinding(false, 0, active, 500.0, 350.0, 0).allowed(),
         "out-of-range unregistered melee should be rejected");
@@ -247,10 +326,26 @@ public final class L060_ProjectileFlightGuard {
         verifyAbsoluteFlightTime(
             start, start + 1_150_000_000L, 1200.0, 1000.0, FLIGHT_LATENCY_TOLERANCE_NANOS);
     require(validFar.allowed(), "valid 1150ms ranged contact should pass");
-    FlightVerdict zeroSpeedRanged =
+    FlightVerdict zeroSpeedAoe =
         verifyAbsoluteFlightTime(
-            start, start + 500_000_000L, 600.0, 0.0, FLIGHT_LATENCY_TOLERANCE_NANOS);
-    require(!zeroSpeedRanged.allowed(), "zero-speed ranged hit must be rejected");
+            start, start + 10_000_000L, 600.0, 0.0, FLIGHT_LATENCY_TOLERANCE_NANOS);
+    require(zeroSpeedAoe.allowed(), "zero-speed instant/AoE ranged hit within range should pass");
+    FlightVerdict zeroSpeedTooFar =
+        verifyAbsoluteFlightTime(
+            start,
+            start + 10_000_000L,
+            MAX_CONSERVATIVE_RANGE + 1.0,
+            0.0,
+            FLIGHT_LATENCY_TOLERANCE_NANOS);
+    require(!zeroSpeedTooFar.allowed(), "zero-speed instant/AoE beyond max range must be rejected");
+    FlightVerdict aoeContractOk =
+        verifyInstantAoeContact(
+            start, start + 50_000_000L, start + 2_000_000_000L, 900.0, 1500.0, 2, 5);
+    require(aoeContractOk.allowed(), "instant AoE within range/window/pierce should pass");
+    FlightVerdict aoeContractHitLimit =
+        verifyInstantAoeContact(
+            start, start + 50_000_000L, start + 2_000_000_000L, 900.0, 1500.0, 5, 5);
+    require(!aoeContractHitLimit.allowed(), "instant AoE exceeding hit limit must be rejected");
     FlightVerdict meleeOffset =
         verifyAbsoluteFlightTime(
             start, start, NativeShotProfile.MELEE_CONTACT_OFFSET, 0.0, FLIGHT_LATENCY_TOLERANCE_NANOS);
@@ -268,12 +363,19 @@ public final class L060_ProjectileFlightGuard {
         !shouldRejectUntrustedPosition(false, false, 500_000_000L),
         "fresh validated position should be accepted");
 
-    BoundCastSpec merged =
-        conservativeMergeSpec(1000.0, 2.0, 3, 1200.0, 5000.0, 99.0, 200, 99_000.0);
-    require(merged.speed() == 1000.0, "conservative merge should pick smaller positive speed");
-    require(merged.lifeTimeSec() == 2.0, "conservative merge should not inflate lifetime");
-    require(merged.maxPierce() == 3, "conservative merge should not inflate pierce");
-    require(merged.maxRange() == 1200.0, "conservative merge should not inflate range");
+    BoundCastSpec legitMulti =
+        conservativeMergeSpec(1000.0, 2.0, 3, 1200.0, 2400.0, 4.5, 8, 2500.0);
+    require(legitMulti.speed() == 2400.0, "merge should pick max legal speed");
+    require(legitMulti.lifeTimeSec() == 4.5, "merge should pick max legal lifetime");
+    require(legitMulti.maxPierce() == 8, "merge should pick max legal pierce");
+    require(legitMulti.maxRange() == 2500.0, "merge should pick max legal range");
+
+    BoundCastSpec clamped =
+        conservativeMergeSpec(1000.0, 2.0, 3, 1200.0, 99_000.0, 99.0, 200, 99_000.0);
+    require(clamped.speed() == MAX_CONSERVATIVE_SPEED, "merge speed must respect hard cap");
+    require(clamped.lifeTimeSec() == MAX_CAST_LIFETIME_SEC, "merge lifetime must respect hard cap");
+    require(clamped.maxPierce() == MAX_CONSERVATIVE_PIERCE, "merge pierce must respect hard cap");
+    require(clamped.maxRange() == MAX_CONSERVATIVE_RANGE, "merge range must respect hard cap");
   }
 
   private static void require(boolean condition, String message) {
