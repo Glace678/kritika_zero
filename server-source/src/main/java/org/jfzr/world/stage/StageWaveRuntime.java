@@ -43,6 +43,29 @@ public final class StageWaveRuntime {
     return matchedSnapshot(session) != null;
   }
 
+  public StageWaveEngine.Reason hardFailure(Session session) {
+    if (session == null || session.villageEntry() || session.stageRoom().combat().hasTower()) {
+      return StageWaveEngine.Reason.READY;
+    }
+    var current = matchedSnapshot(session);
+    if (current == null) {
+      return StageWaveEngine.Reason.READY;
+    }
+    var bound = current.binding();
+    var room = session.stageRoom();
+    var defeated = room.combat().defeatedWaveNpcCounts(session);
+    if (session.clearedSectors().contains(bound.stage() + "/" + bound.sector())) {
+      return StageWaveEngine.failureWithoutDeadline(
+          bound.definition(), room.metrics().deathCount(), defeated);
+    }
+    return StageWaveEngine.failure(
+        bound.definition(),
+        bound.sector(),
+        System.nanoTime() - bound.started(),
+        room.metrics().deathCount(),
+        defeated);
+  }
+
   public boolean needsClearCheck(Session session) {
     if (session == null || session.villageEntry() || session.stageRoom().combat().hasTower()) {
       return false;
