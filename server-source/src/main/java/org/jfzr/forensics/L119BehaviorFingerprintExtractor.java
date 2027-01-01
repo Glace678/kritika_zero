@@ -30,7 +30,10 @@ public final class L119BehaviorFingerprintExtractor {
   public static final int FFT_SAMPLE_STEP_MS = 100;
   public static final double FFT_SAMPLE_RATE_HZ = 10.0;
   public static final int FFT_WINDOW_SIZE = 256;
+  private static final int MIN_FFT_WINDOW_EVENTS = 8;
+  private static final int MIN_FFT_OCCUPIED_BINS = 4;
   private static final int HOURS_PER_DAY = 24;
+  private static final long SECONDS_PER_HOUR = 3_600L;
   private static final double SUBHARMONIC_RATIO_THRESHOLD = 0.75;
 
   private L119BehaviorFingerprintExtractor() {}
@@ -78,6 +81,8 @@ public final class L119BehaviorFingerprintExtractor {
   private record IaiStats(double meanMs, double varianceMs, double entropyBits) {}
 
   private record HourlyStats(double[] normalizedVector, double continuousActiveRatio) {}
+
+  private record WindowBounds(int left, int right) {}
 
   public static BehaviorFingerprint extract(long accountId, List<ActionEvent> events) {
     return extract(accountId, events, ZoneOffset.UTC);
@@ -181,56 +186,82 @@ public final class L119BehaviorFingerprintExtractor {
   }
 
   private static FftPeak computeFftPeak(List<ActionEvent> sorted) {
-    if (sorted.size() < 2) {
+    if (sorted.size() < MIN_FFT_WINDOW_EVENTS) {
       return new FftPeak(0.0, 0.0, 0.0, 0.0, 0);
     }
-    long windowStartMs = selectDensestWindowStart(sorted);
+    long spanMs = (long) FFT_WINDOW_SIZE * FFT_SAMPLE_STEP_MS;
+    WindowBounds bounds = selectDensestWindowBounds(sorted, spanMs);
+    if (bounds.right() - bounds.left() < MIN_FFT_WINDOW_EVENTS) {
+      return new FftPeak(0.0, 0.0, 0.0, 0.0, 0);
+    }
+    long firstTs = sorted.get(bounds.left()).timestampMs();
+    long lastTs = sorted.get(bounds.right() - 1).timestampMs();
+    long clusterSpanMs = Math.max(0L, lastTs - firstTs);
+    long windowStartMs = firstTs - Math.max(0L, spanMs - clusterSpanMs) / 2L;
     double[] real = new double[FFT_WINDOW_SIZE];
     double[] imag = new double[FFT_WINDOW_SIZE];
-    for (ActionEvent event : sorted) {
-      long offset = event.timestampMs() - windowStartMs;
-      if (offset >= 0L) {
-        long sampleIndex = offset / FFT_SAMPLE_STEP_MS;
-        if (sampleIndex < FFT_WINDOW_SIZE) {
-          real[(int) sampleIndex] += 1.0;
-        }
-      }
+    int occupiedBins = populateCenteredBins(sorted, bounds, windowStartMs, real);
+    if (occupiedBins < MIN_FFT_OCCUPIED_BINS) {
+      return new FftPeak(0.0, 0.0, 0.0, 0.0, 0);
     }
     removeDcAndApplyHannWindow(real);
     fftInPlace(real, imag);
     return detectDominantPeak(real, imag);
   }
 
-  private static long selectDensestWindowStart(List<ActionEvent> sorted) {
-    long spanMs = (long) FFT_WINDOW_SIZE * FFT_SAMPLE_STEP_MS;
-    long bestStart = sorted.get(0).timestampMs();
-    int bestCount = 0;
+  private static int populateCenteredBins(
+      List<ActionEvent> sorted, WindowBounds bounds, long windowStartMs, double[] real) {
+    int occupiedBins = 0;
+    for (int i = bounds.left(); i < bounds.right(); i++) {
+      long offset = sorted.get(i).timestampMs() - windowStartMs;
+      long sampleIndex = offset / FFT_SAMPLE_STEP_MS;
+      if (offset >= 0L && sampleIndex < FFT_WINDOW_SIZE) {
+        int idx = (int) sampleIndex;
+        if (real[idx] == 0.0) {
+          occupiedBins++;
+        }
+        real[idx] += 1.0;
+      }
+    }
+    return occupiedBins;
+  }
+
+  private static WindowBounds selectDensestWindowBounds(List<ActionEvent> sorted, long spanMs) {
+    int bestLeft = 0;
+    int bestRight = 0;
     int right = 0;
     for (int left = 0; left < sorted.size(); left++) {
       long limit = sorted.get(left).timestampMs() + spanMs;
       while (right < sorted.size() && sorted.get(right).timestampMs() < limit) {
         right++;
       }
-      int count = right - left;
-      if (count > bestCount) {
-        bestCount = count;
-        bestStart = sorted.get(left).timestampMs();
+      if (right - left > bestRight - bestLeft) {
+        bestLeft = left;
+        bestRight = right;
       }
     }
-    return bestStart;
+    return new WindowBounds(bestLeft, bestRight);
   }
 
   private static void removeDcAndApplyHannWindow(double[] signal) {
+    double mean = computeMean(signal);
+    int n = signal.length;
+    for (int i = 0; i < n; i++) {
+      double hann = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * (i + 0.5) / n));
+      signal[i] = (signal[i] - mean) * hann;
+    }
+    double windowedMean = computeMean(signal);
+    for (int i = 0; i < n; i++) {
+      signal[i] -= windowedMean;
+    }
+  }
+
+  private static double computeMean(double[] signal) {
     double sum = 0.0;
     for (double value : signal) {
       sum += value;
     }
-    double mean = sum / signal.length;
-    double denom = signal.length - 1.0;
-    for (int i = 0; i < signal.length; i++) {
-      double hann = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * i / denom));
-      signal[i] = (signal[i] - mean) * hann;
-    }
+    return sum / signal.length;
   }
 
   static void fftInPlace(double[] real, double[] imag) {
@@ -371,23 +402,38 @@ public final class L119BehaviorFingerprintExtractor {
     for (int h = 0; h < HOURS_PER_DAY; h++) {
       vector[h] = counts[h] / total;
     }
-    int maxRun = longestCircularActiveRun(counts);
+    int maxRun = longestConsecutiveEpochHourRun(sorted, zoneOffset);
     return new HourlyStats(vector, (double) maxRun / HOURS_PER_DAY);
   }
 
-  private static int longestCircularActiveRun(int[] counts) {
-    int maxRun = 0;
+  private static int longestConsecutiveEpochHourRun(
+      List<ActionEvent> sorted, ZoneOffset zoneOffset) {
+    if (sorted.isEmpty()) {
+      return 0;
+    }
+    long offsetSeconds = zoneOffset.getTotalSeconds();
+    long prevHour = Long.MIN_VALUE;
+    boolean hasPrev = false;
     int currentRun = 0;
-    for (int step = 0; step < HOURS_PER_DAY * 2; step++) {
-      if (counts[step % HOURS_PER_DAY] > 0) {
-        currentRun = Math.min(HOURS_PER_DAY, currentRun + 1);
-        if (currentRun > maxRun) {
-          maxRun = currentRun;
-        }
+    int maxRun = 0;
+    for (ActionEvent event : sorted) {
+      long epochHour =
+          Math.floorDiv(Math.floorDiv(event.timestampMs(), 1000L) + offsetSeconds, SECONDS_PER_HOUR);
+      if (!hasPrev) {
+        currentRun = 1;
+        hasPrev = true;
+      } else if (epochHour == prevHour) {
+        continue;
+      } else if (epochHour == prevHour + 1L) {
+        currentRun++;
       } else {
-        currentRun = 0;
+        currentRun = 1;
+      }
+      prevHour = epochHour;
+      if (currentRun > maxRun) {
+        maxRun = currentRun;
       }
     }
-    return maxRun;
+    return Math.min(HOURS_PER_DAY, maxRun);
   }
 }

@@ -34,6 +34,8 @@ public final class L119BotClusterCorrelatorTest {
     testHumanHighEntropyFingerprint();
     testTrigramSimilarityAndHourlyHeatmap();
     testEdgeCasesEmptySingleAndWrapAround();
+    testSparseHumanZeroFftGate();
+    testMultiDaySingleLoginDoesNotFoldContinuousHours();
     testReadOnlySnapshotRejectsWritableConnection();
     testReadOnlySnapshotFullAndDegradedReads();
     System.out.println("PASS L119BotClusterCorrelatorTest (" + assertions + " assertions)");
@@ -173,6 +175,55 @@ public final class L119BotClusterCorrelatorTest {
         Math.abs(wrapFp.continuousActiveHourRatio() - (4.0 / 24.0)) < 1e-9,
         "跨零点连续 4 小时活跃（22,23,0,1）应正确回绕计算为 4/24，实际: " + wrapFp.continuousActiveHourRatio());
     assertTrue(wrapFp.trigramCounts().size() == 2, "乱序输入排序后应提取 2 个 3-gram");
+  }
+
+  private static void testSparseHumanZeroFftGate() {
+    long baseMs = 1_760_000_000_000L;
+    List<ActionEvent> twoEvents5Min =
+        List.of(
+            new ActionEvent(baseMs, L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER),
+            new ActionEvent(baseMs + 300_000L, L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER));
+    BehaviorFingerprint fp5Min = L119BehaviorFingerprintExtractor.extract(4101L, twoEvents5Min);
+    assertTrue(
+        fp5Min.fftPeak().peakToAverageRatio() == 0.0 && fp5Min.fftPeak().dominantBin() == 0,
+        "2 事件相隔 5 分钟应被门控为零峰，实际: " + fp5Min.fftPeak());
+
+    List<ActionEvent> twoEvents0Ms =
+        List.of(
+            new ActionEvent(baseMs, L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER),
+            new ActionEvent(baseMs, L119BehaviorFingerprintExtractor.ACTION_DUNGEON_EXIT));
+    BehaviorFingerprint fp0Ms = L119BehaviorFingerprintExtractor.extract(4102L, twoEvents0Ms);
+    assertTrue(
+        fp0Ms.fftPeak().peakToAverageRatio() == 0.0 && fp0Ms.fftPeak().dominantBin() == 0,
+        "2 事件 0ms 间隔应被门控为零峰，实际: " + fp0Ms.fftPeak());
+
+    Random rng = new Random(20261231L);
+    List<ActionEvent> twentyEventsSparse = new ArrayList<>(20);
+    long ts = baseMs;
+    for (int i = 0; i < 20; i++) {
+      twentyEventsSparse.add(
+          new ActionEvent(ts, L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER));
+      ts += 180_000L + rng.nextInt(300_001);
+    }
+    BehaviorFingerprint fpSparse =
+        L119BehaviorFingerprintExtractor.extract(4103L, twentyEventsSparse);
+    assertTrue(
+        fpSparse.fftPeak().peakToAverageRatio() == 0.0 && fpSparse.fftPeak().dominantBin() == 0,
+        "20 事件 3-8 分钟间隔稀疏人类应被门控为零峰，实际: " + fpSparse.fftPeak());
+  }
+
+  private static void testMultiDaySingleLoginDoesNotFoldContinuousHours() {
+    long dayStartMs = 1_760_054_400_000L; // 2025-10-10T00:00:00Z
+    List<ActionEvent> events = new ArrayList<>(24);
+    for (int day = 0; day < 24; day++) {
+      long ts = dayStartMs + day * 24L * 3_600_000L + day * 3_600_000L;
+      events.add(new ActionEvent(ts, L119BehaviorFingerprintExtractor.ACTION_DUNGEON_ENTER));
+    }
+    BehaviorFingerprint fp = L119BehaviorFingerprintExtractor.extract(4104L, events);
+    assertTrue(
+        Math.abs(fp.continuousActiveHourRatio() - (1.0 / 24.0)) < 1e-9,
+        "24 天每天 1 次顺延 1 小时登录的连续活跃占比应为 1/24，实际: "
+            + fp.continuousActiveHourRatio());
   }
 
   private static void testReadOnlySnapshotRejectsWritableConnection() throws Exception {
