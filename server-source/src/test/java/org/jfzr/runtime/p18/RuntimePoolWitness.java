@@ -117,25 +117,29 @@ public final class RuntimePoolWitness {
 
   private static void verifyLeaseStaleGenerationAndOwnership(ArenaPacketPool p) {
     var l4 = p.tryBorrowLease();
-    p.release(l4.buffer());
+    if (l4 == null) {
+      throw new AssertionError("l4 lease expected");
+    }
+    l4.buffer()[0][0] = 4242;
+    long rejectedBefore = p.rejectedDoubleReleases();
+    expectThrows(IllegalStateException.class, () -> p.release(l4.buffer()));
+    if (l4.buffer()[0][0] != 4242
+        || p.activeLeases() != 1
+        || p.rejectedDoubleReleases() != rejectedBefore + 1L) {
+      throw new AssertionError("legacy release must not disturb active Lease slot");
+    }
+    l4.close();
+
     var l5 = p.tryBorrowLease();
     if (l5 == null) {
-      throw new AssertionError("slot should be re-borrowed after raw release");
+      throw new AssertionError("slot should be re-borrowed after l4.close()");
     }
     expectThrows(IllegalStateException.class, () -> p.release(l4));
+    l4.close();
     if (p.tryBorrowLease() != null) {
-      throw new AssertionError("stale release(l4) must not free active l5 slot");
+      throw new AssertionError("stale release(l4)/l4.close() must not free active l5 slot");
     }
     l5.close();
-
-    var l6 = p.tryBorrowLease();
-    p.release(l6.buffer());
-    var l7 = p.tryBorrowLease();
-    l6.close();
-    if (p.tryBorrowLease() != null) {
-      throw new AssertionError("stale l6.close() must not free active l7 slot");
-    }
-    l7.close();
 
     expectThrows(IllegalArgumentException.class, () -> p.release((ArenaPacketPool.Lease) null));
     var other = new ArenaPacketPool(1, 2, 11);
