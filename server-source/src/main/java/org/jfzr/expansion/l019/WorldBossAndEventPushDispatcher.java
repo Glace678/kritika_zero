@@ -270,12 +270,12 @@ public final class WorldBossAndEventPushDispatcher implements AutoCloseable {
     if ("KILLED".equals(effective) || "EXPIRED".equals(effective)) {
       return effective;
     }
-    if (!"ACTIVE".equals(effective)) {
-      return null;
-    }
     long nowSec = now.getEpochSecond();
-    if (nowSec >= inst.windowStartEpoch()) {
-      return "ACTIVE";
+    if ("ACTIVE".equals(effective)) {
+      return nowSec >= inst.windowStartEpoch() ? "ACTIVE" : null;
+    }
+    if (!"SCHEDULED".equals(effective) || nowSec >= inst.windowStartEpoch()) {
+      return null;
     }
     long remaining = inst.windowStartEpoch() - nowSec;
     for (long threshold : warningThresholdsSec) {
