@@ -128,6 +128,9 @@ final class ImprintingCoins {
     if (owner <= 0L) {
       throw new IllegalArgumentException("Invalid imprinting owner");
     }
+    if (delta == Integer.MIN_VALUE) {
+      throw new IllegalArgumentException("Invalid imprinting coin delta");
+    }
     try (var connection = db.open();
         var txn = new WriteTxn(connection)) {
       ProgressionSchema.ensureSchema(connection);
