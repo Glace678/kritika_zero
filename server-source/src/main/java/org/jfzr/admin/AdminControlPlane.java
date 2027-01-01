@@ -174,7 +174,7 @@ public final class AdminControlPlane implements AutoCloseable {
     check(isValidIpv4(bind), "bind_host");
     String allowCidr = resolveAllowCidr(bind);
     String adminHost = resolveAdminHost(bind);
-    PublicOrigin publicOrigin = resolvePublicOrigin(bind, adminHost, secureCookie);
+    PublicOrigin publicOrigin = resolvePublicOrigin(adminHost, secureCookie);
     Cidr trustedProxy = resolveTrustedProxyCidr();
     var secrets = new HashMap<String, char[]>();
     for (String name : List.of("admin", "operator", "viewer")) {
@@ -217,24 +217,23 @@ public final class AdminControlPlane implements AutoCloseable {
   }
 
   private static String resolveAdminHost(String bind) {
-    if (!"0.0.0.0".equals(bind)) {
+    String rawHost = System.getProperty("jfzr.p9.adminHost");
+    if (rawHost == null || rawHost.isBlank()) {
+      check(!"0.0.0.0".equals(bind), "admin_host_required");
       return null;
     }
-    String rawHost = System.getProperty("jfzr.p9.adminHost");
-    check(rawHost != null && !rawHost.isBlank(), "admin_host_required");
     String host = rawHost.strip();
     check(isValidHost(host), "admin_host");
-    return host;
+    return host.toLowerCase(Locale.ROOT);
   }
 
-  private static PublicOrigin resolvePublicOrigin(
-      String bind, String adminHost, boolean secureCookie) {
+  private static PublicOrigin resolvePublicOrigin(String adminHost, boolean secureCookie) {
     String rawOrigin = System.getProperty("jfzr.p9.adminPublicOrigin");
     if (rawOrigin == null || rawOrigin.isBlank()) {
       return null;
     }
     PublicOrigin origin = parsePublicOrigin(rawOrigin.strip(), secureCookie);
-    if ("0.0.0.0".equals(bind) && adminHost != null) {
+    if (adminHost != null) {
       check(origin.host().equals(adminHost.toLowerCase(Locale.ROOT)), "admin_public_origin");
     }
     return origin;
@@ -533,7 +532,7 @@ public final class AdminControlPlane implements AutoCloseable {
         return;
       }
       try {
-        dispatch(httpExchange);
+        dispatch(httpExchange, peerAddr);
       } catch (ReadTimeoutException ex) {
         httpExchange.close();
       } catch (AdminAuth.Denied ex) {
@@ -561,15 +560,18 @@ public final class AdminControlPlane implements AutoCloseable {
     httpExchange.getResponseBody().write(bytes);
   }
 
-  private boolean isAllowedDirectHostName(String normalizedHost) {
+  private boolean isAllowedDirectHostName(String normalizedHost, String peerAddr) {
     if ("127.0.0.1".equals(bindHost)) {
-      return "127.0.0.1".equals(normalizedHost) || "localhost".equals(normalizedHost);
+      return "127.0.0.1".equals(normalizedHost)
+          || "localhost".equals(normalizedHost)
+          || (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)));
     }
     if ("0.0.0.0".equals(bindHost)) {
       return (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)))
-          || "127.0.0.1".equals(normalizedHost);
+          || ("127.0.0.1".equals(peerAddr) && "127.0.0.1".equals(normalizedHost));
     }
-    return normalizedHost.equals(bindHost.toLowerCase(Locale.ROOT));
+    return normalizedHost.equals(bindHost.toLowerCase(Locale.ROOT))
+        || (adminHost != null && normalizedHost.equals(adminHost.toLowerCase(Locale.ROOT)));
   }
 
   private boolean matchesPublicOriginHost(HostPort parsed) {
@@ -582,13 +584,13 @@ public final class AdminControlPlane implements AutoCloseable {
     return parsed.port() == publicOrigin.port();
   }
 
-  private boolean isAllowedHost(String host) {
+  private boolean isAllowedHost(String host, String peerAddr) {
     HostPort parsed = parseHostPort(host);
     if (parsed == null) {
       return false;
     }
     if (parsed.port() == port()) {
-      if (isAllowedDirectHostName(parsed.host())) {
+      if (isAllowedDirectHostName(parsed.host(), peerAddr)) {
         return true;
       }
       if (publicOrigin != null && parsed.host().equals(publicOrigin.host())) {
@@ -598,7 +600,7 @@ public final class AdminControlPlane implements AutoCloseable {
     if (matchesPublicOriginHost(parsed)) {
       return true;
     }
-    if (publicOrigin == null && secureCookie && isAllowedDirectHostName(parsed.host())) {
+    if (publicOrigin == null && secureCookie && isAllowedDirectHostName(parsed.host(), peerAddr)) {
       return parsed.port() == -1 || parsed.port() == 443;
     }
     return false;
@@ -621,6 +623,7 @@ public final class AdminControlPlane implements AutoCloseable {
     }
     if (secureCookie) {
       return "https".equals(parsedOrigin.scheme())
+          && origin.equalsIgnoreCase(parsedOrigin.canonicalOrigin())
           && (parsedOrigin.port() == 443
               || (parsedHost.port() != -1 && parsedOrigin.port() == parsedHost.port()));
     }
@@ -637,12 +640,12 @@ public final class AdminControlPlane implements AutoCloseable {
     return base;
   }
 
-  private void dispatch(HttpExchange httpExchange) throws Exception {
+  private void dispatch(HttpExchange httpExchange, String peerAddr) throws Exception {
     String addr = resolveClientAddress(httpExchange);
     var headers = httpExchange.getRequestHeaders();
     String host = headers.getFirst("Host");
     String origin = headers.getFirst("Origin");
-    boolean hostOk = isAllowedHost(host);
+    boolean hostOk = isAllowedHost(host, peerAddr);
     if (!hostOk || !isAllowedOrigin(origin, host)) {
       recordDenial(
           GmDataOperations.DenialTier.UNAUTH,

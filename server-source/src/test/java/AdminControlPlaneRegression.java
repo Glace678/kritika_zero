@@ -1249,14 +1249,14 @@ public final class AdminControlPlaneRegression {
           "loopback secureCookie rejects unauthorized Host");
 
       String ipLogin =
-          rawHttpPost(boundPort, "127.0.0.1", "https://127.0.0.1", "/api/login", loginBody);
+          rawHttpPost(boundPort, "/api/login", "127.0.0.1", "https://127.0.0.1", loginBody);
       check(
           ipLogin.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(ipLogin, "; secure"),
           "POST /api/login with Host: 127.0.0.1 + Origin: https://127.0.0.1 succeeds with Secure cookie");
 
       String hostLogin =
           rawHttpPost(
-              boundPort, "admin.example.com", "https://admin.example.com", "/api/login", loginBody);
+              boundPort, "/api/login", "admin.example.com", "https://admin.example.com", loginBody);
       check(
           hostLogin.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(hostLogin, "; secure"),
           "POST /api/login with Host: admin.example.com + Origin: https://admin.example.com succeeds");
@@ -1270,9 +1270,9 @@ public final class AdminControlPlaneRegression {
       String host443Login =
           rawHttpPost(
               boundPort,
+              "/api/login",
               "admin.example.com:443",
               "https://admin.example.com",
-              "/api/login",
               loginBody);
       check(
           host443Login.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(host443Login, "; secure"),
@@ -1280,24 +1280,24 @@ public final class AdminControlPlaneRegression {
 
       check(
           rawHttpPost(
-                  boundPort, "127.0.0.1", "https://evil.example.com", "/api/login", loginBody)
+                  boundPort, "/api/login", "127.0.0.1", "https://evil.example.com", loginBody)
               .startsWith("HTTP/1.1 403"),
           "cross-origin https://evil.example.com rejected with 403");
       check(
           rawHttpPost(
                   boundPort,
+                  "/api/login",
                   "admin.example.com",
                   "http://admin.example.com",
-                  "/api/login",
                   loginBody)
               .startsWith("HTTP/1.1 403"),
           "plaintext http origin rejected with 403");
       check(
           rawHttpPost(
                   boundPort,
+                  "/api/login",
                   "admin.example.com:443",
                   "https://admin.example.com:443",
-                  "/api/login",
                   loginBody)
               .startsWith("HTTP/1.1 403"),
           "explicit :443 in Origin rejected with 403 after normalization");
@@ -1345,7 +1345,7 @@ public final class AdminControlPlaneRegression {
           "0.0.0.0 secureCookie accepts portless adminHost");
       check(
           rawHttpPost(
-                  boundPort, "127.0.0.1:443", "https://127.0.0.1", "/api/login", loginBody)
+                  boundPort, "/api/login", "127.0.0.1:443", "https://127.0.0.1", loginBody)
               .startsWith("HTTP/1.1 200"),
           "0.0.0.0 secureCookie accepts 127.0.0.1:443 + https://127.0.0.1");
       check(
@@ -1456,10 +1456,14 @@ public final class AdminControlPlaneRegression {
             String.class,
             String.class,
             String.class,
-            boolean.class);
+            boolean.class,
+            org.jfzr.admin.AdminSupport.PublicOrigin.class,
+            org.jfzr.admin.AdminSupport.Cidr.class,
+            org.jfzr.data.SaveGuardianService.class);
     ctor.setAccessible(true);
     return ctor.newInstance(
-        db, sessions, 0, secrets, null, null, false, "127.0.0.1", allowCidr, null, false);
+        db, sessions, 0, secrets, null, null, false, "127.0.0.1", allowCidr, null, false, null,
+        null, null);
   }
 
   private static void verifyCidrEarlyRejectWithoutSlotConsumption(
