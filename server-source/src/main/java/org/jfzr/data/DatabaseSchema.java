@@ -44,9 +44,7 @@ final class DatabaseSchema {
 
   private static void installSchema(Connection connection, String text) throws SQLException {
     try (Statement statement = connection.createStatement()) {
-      for (String sql : SqlScript.statements(text)) {
-        statement.execute(sql);
-      }
+      Database.executeStatements(statement, text);
 
       org.jfzr.data.dao.CharacterDao.installSlotEntitlements(statement);
 

@@ -100,3 +100,6 @@ GameplayMigration 用 InventoryStartupStep.applyAll 按技能、直购、扩容�
 
 ### 公会占城榜与远征奖励
 GuildExpeditionService 仍是对外入口。GuildSiegeBoard 用一次分区查询构建占领和历史列表，再处理投标；区名比较由原数据库执行。GuildExpeditionRewards 按贡献和角色顺序分配余数，乘法可能溢出时用 BigInteger 精确计算，不改变奖励总额。
+
+### 静态 SQL 安装与任务拓扑
+Database.executeStatements 只供自有脚本调用，沿用 SqlScript 对引号、注释和触发器的完整解析。P12 安装只在读入口统一换行，保持 Windows 上原有 SQLite 结构文本不变；业务表和事务仍由调用方管理。QuestCatalogInspector export-topology 只写新建的诊断库，来源摘要由调用方独立提供，不能当作任务可接取证明。

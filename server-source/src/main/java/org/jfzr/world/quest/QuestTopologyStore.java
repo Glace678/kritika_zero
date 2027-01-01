@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import org.jfzr.data.Database;
 
 final class QuestTopologyStore {
   private static final int APPLICATION = 0x4a465a51;
@@ -66,9 +67,7 @@ final class QuestTopologyStore {
       try (var sql = connection.createStatement()) {
         sql.execute("PRAGMA application_id = " + APPLICATION);
         sql.execute("PRAGMA user_version = " + VERSION);
-        for (String statement : SCHEMA.strip().split(";")) {
-          sql.execute(statement);
-        }
+        Database.executeStatements(sql, SCHEMA);
       }
       try (var sources = connection.prepareStatement("INSERT INTO source_file VALUES(?,?)")) {
         for (var row : new TreeMap<>(topology.sources()).entrySet()) {

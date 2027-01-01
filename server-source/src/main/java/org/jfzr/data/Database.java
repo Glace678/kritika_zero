@@ -442,6 +442,13 @@ public final class Database implements AutoCloseable {
     DatabaseSchema.applySql(this, text);
   }
 
+  /** Execute a first-party schema with SQLite literals, comments, and trigger bodies intact. */
+  public static void executeStatements(Statement statement, String sql) throws SQLException {
+    for (String command : SqlScript.statements(sql)) {
+      statement.execute(command);
+    }
+  }
+
   static List<String> splitStatements(String sql) {
     return SqlScript.statements(sql);
   }

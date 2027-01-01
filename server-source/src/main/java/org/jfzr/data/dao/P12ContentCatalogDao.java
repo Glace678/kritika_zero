@@ -61,29 +61,14 @@ public final class P12ContentCatalogDao {
 
   /** Applies idempotent {@code /p12_content_schema.sql} DDL to an isolated database. */
   public static void applyContentSchema(Database targetDatabase) {
-    String sqlText = loadResourceSql("/p12_content_schema.sql");
+    // The P12 installer historically stores LF in sqlite_schema, including on Windows.
+    String sqlText = loadResourceSql("/p12_content_schema.sql").replace("\r\n", "\n").replace('\r', '\n');
     try (Connection connection = targetDatabase.open();
         Statement statement = connection.createStatement()) {
-      for (String rawStatement : sqlText.split(";")) {
-        String cleaned = stripCommentLines(rawStatement);
-        if (!cleaned.isEmpty()) {
-          statement.execute(cleaned);
-        }
-      }
+      Database.executeStatements(statement, sqlText);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to apply p12_content_schema.sql", failure);
     }
-  }
-
-  private static String stripCommentLines(String block) {
-    StringBuilder builder = new StringBuilder();
-    for (String line : block.split("\\R")) {
-      String trimmed = line.trim();
-      if (!trimmed.isEmpty() && !trimmed.startsWith("--")) {
-        builder.append(line).append('\n');
-      }
-    }
-    return builder.toString().trim();
   }
 
   /**
