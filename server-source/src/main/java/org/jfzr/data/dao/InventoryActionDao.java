@@ -456,6 +456,7 @@ public final class InventoryActionDao {
         || !TradeModels.tableExists(connection, "character_inventory")) {
       throw new BusinessRejectionException("Invalid inventory consumption state");
     }
+    requireConsumeSlotWithinCapacity(connection, characterId, tab, slot);
     String sql =
         "SELECT id, item_id, stack_count FROM character_inventory "
             + "WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0 LIMIT 2";
@@ -495,6 +496,31 @@ public final class InventoryActionDao {
           rowId, characterId);
     }
     return new ConsumedItem(rowId, itemId, tab, slot, remaining);
+  }
+
+  private static void requireConsumeSlotWithinCapacity(
+      Connection connection, int characterId, int tab, int slot) throws SQLException {
+    if (!TradeModels.tableExists(connection, "inventory_tab_map")) {
+      return;
+    }
+    int capacity = resolveConsumeTabCapacity(connection, characterId, tab);
+    if (capacity <= 0 || slot >= capacity) {
+      throw new BusinessRejectionException("Invalid inventory tab or slot outside capacity");
+    }
+  }
+
+  private static int resolveConsumeTabCapacity(
+      Connection connection, int characterId, int tab) throws SQLException {
+    try {
+      return InventoryCapacityDao.capacity(connection, characterId, tab);
+    } catch (SQLException sqlFailure) {
+      throw sqlFailure;
+    } catch (BusinessRejectionException rejection) {
+      throw rejection;
+    } catch (Exception validationFailure) {
+      throw new BusinessRejectionException(
+          "Invalid inventory tab or capacity state: " + validationFailure.getMessage());
+    }
   }
 
   private static void cleanupInventoryAuxTablesInTx(

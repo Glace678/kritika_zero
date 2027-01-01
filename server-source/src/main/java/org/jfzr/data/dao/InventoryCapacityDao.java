@@ -90,14 +90,25 @@ public final class InventoryCapacityDao {
   }
 
   public static int capacity(Connection connection, long characterId, int tab) throws Exception {
-    String sql = "SELECT scope FROM inventory_tab_map WHERE tab_value=? AND code<>'PENDING'";
+    if (tab < 0) {
+      return 0;
+    }
+    String sql = "SELECT scope FROM inventory_tab_map WHERE tab_value=?"
+        + " AND code IS NOT NULL AND TRIM(code)<>'' AND UPPER(TRIM(code))<>'PENDING' LIMIT 1";
     try (var query = connection.prepareStatement(sql)) {
       query.setInt(1, tab);
       try (var rows = query.executeQuery()) {
-        if (!rows.next() || !rows.getString(1).equals("ROLE")) {
-          return FeatureConfig.INVENTORY_CAP;
+        if (!rows.next()) {
+          return 0;
         }
-        return state(connection, characterId).slots();
+        String scope = rows.getString(1);
+        if (scope == null || scope.isBlank()) {
+          return 0;
+        }
+        if ("ROLE".equalsIgnoreCase(scope.trim())) {
+          return state(connection, characterId).slots();
+        }
+        return Math.max(0, FeatureConfig.INVENTORY_CAP);
       }
     }
   }
