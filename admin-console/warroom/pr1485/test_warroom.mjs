@@ -301,11 +301,16 @@ async function runAdapterDegradationAndTelemetryTest() {
     }
   }
 
+  const requestedUrls = [];
   const world200 = Array.from({ length: 200 }, (_, i) => ({ id: i + 1, stage: 'village', frames: 100 }));
   const adapterViewer = new LiveReadOnlyAdapter({
     fetchImpl: async url => {
+      requestedUrls.push(url);
       if (url === '/api/session') {
         return { ok: true, status: 200, json: async () => ({ user: 'viewer1', role: 'VIEWER', mode: 'read-only' }) };
+      }
+      if (url === '/api/events') {
+        return { ok: false, status: 429, json: async () => ({ error: 'busy' }) };
       }
       if (url.includes('view=fairplay') || url.includes('view=bans') || url.includes('view=telemetry')) {
         return { ok: false, status: 403, json: async () => ({ error: 'access_denied' }) };
@@ -327,10 +332,11 @@ async function runAdapterDegradationAndTelemetryTest() {
   assert.equal(okViewer, true);
   assert.equal(received[0].fairplayDenied, true);
   assert.equal(received[0].worldCapped, true);
-  assert.ok(statuses403.some(s => s.code === 403));
+  assert.ok(!requestedUrls.some(u => u.includes('view=fairplay') || u.includes('view=bans') || u.includes('view=telemetry')));
 
   openedEs.onerror();
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(openedEs.closed, true);
   assert.ok(statuses403.some(s => s.code === 429));
 
   adapterViewer.stop();
