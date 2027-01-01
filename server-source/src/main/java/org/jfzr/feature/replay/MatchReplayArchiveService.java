@@ -110,14 +110,33 @@ public final class MatchReplayArchiveService implements AutoCloseable {
   }
 
   public static Path resolveReplayPath(Path archiveRoot, String replayId) throws IOException {
+    Path candidate = resolveCandidateInRoot(archiveRoot, replayId);
+    if (targetExistsOrSymlink(candidate)) {
+      throw new IOException("new replay target required");
+    }
+    return candidate;
+  }
+
+  public static Path resolveExistingReplayPath(Path archiveRoot, String replayId)
+      throws IOException {
+    Path candidate = resolveCandidateInRoot(archiveRoot, replayId);
+    BasicFileAttributes attrs =
+        Files.readAttributes(candidate, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      throw new IOException("existing regular replay archive required");
+    }
+    if (!candidate.toRealPath().equals(candidate)) {
+      throw new IOException("replay path escapes archive root");
+    }
+    return candidate;
+  }
+
+  private static Path resolveCandidateInRoot(Path archiveRoot, String replayId) throws IOException {
     String fileName = validateReplayId(replayId);
     Path realRoot = resolveRealDirectory(archiveRoot);
     Path candidate = realRoot.resolve(fileName).normalize();
     if (!realRoot.equals(candidate.getParent()) || !candidate.startsWith(realRoot)) {
       throw new IOException("replay path escapes archive root");
-    }
-    if (targetExistsOrSymlink(candidate)) {
-      throw new IOException("new replay target required");
     }
     return candidate;
   }
@@ -324,6 +343,14 @@ public final class MatchReplayArchiveService implements AutoCloseable {
   public static ReplayBlockDecoder.DecodedReplay readArchive(Path archive, Path compressor)
       throws IOException {
     return ReplayBlockDecoder.decode(archive, compressor);
+  }
+
+  public static ReplayBlockDecoder.DecodedReplay readArchiveInRoot(
+      Path archiveRoot, String replayId, Path compressor) throws IOException {
+    Objects.requireNonNull(compressor, "compressor path required");
+    Path resolvedArchive = resolveExistingReplayPath(archiveRoot, replayId);
+    return ReplayBlockDecoder.decodeInRoot(
+        resolvedArchive.getParent(), resolvedArchive, compressor);
   }
 
   @Override

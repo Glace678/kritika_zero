@@ -44,6 +44,7 @@ public final class L034ReplayCodecSecurityTest {
       verifyDecompressionBombAndTimeout(root, validZstd, bombZstd, trailingZstd, hangZstd);
       verifyEncoderBoundsAndUnsignedMask();
       verifyKd2RoundTripAndTamperRejection(root, validZstd);
+      verifyControlledRootAndSymlinkRejection(root, validZstd);
       verifyDecodeBlockVarintBoundaries();
       System.out.println("L034_REPLAY_CODEC_SECURITY_OK");
     } finally {
@@ -221,6 +222,117 @@ public final class L034ReplayCodecSecurityTest {
     byte[] validBytes = Files.readAllBytes(kd2);
     int indexOffset = (int) decoded.header().indexOffset();
     verifyTamperedFiles(root, validZstd, validBytes, indexOffset);
+  }
+
+  private static void verifyControlledRootAndSymlinkRejection(Path root, Path validZstd)
+      throws Exception {
+    Path tmpDir = Path.of(System.getProperty("java.io.tmpdir"));
+    long decodeDirsBefore = countDecodeScratchDirs(tmpDir);
+
+    Path archiveRoot = Files.createDirectory(root.resolve("controlled-root"));
+    Path outsideDir = Files.createDirectory(root.resolve("outside-dir"));
+    int[][][] input = buildSyntheticFrames(5, 2);
+
+    Path validArchive;
+    try (var svc =
+        MatchReplayArchiveService.openInRoot(
+            archiveRoot, "valid", validZstd, MatchReplayArchiveService.Source.AUTHORIZED_MATCH, 2, 2)) {
+      for (int[][] frame : input) {
+        svc.append(frame);
+      }
+      validArchive = svc.seal();
+    }
+    Path outsideArchive = outsideDir.resolve("outside.kd2");
+    Files.copy(validArchive, outsideArchive);
+
+    ReplayBlockDecoder.DecodedReplay inRootDecoded =
+        MatchReplayArchiveService.readArchiveInRoot(archiveRoot, "valid", validZstd);
+    assertFramesEqual(input, inRootDecoded.frames());
+    ReplayBlockDecoder.DecodedReplay compatDecoded =
+        MatchReplayArchiveService.readArchive(validArchive, validZstd);
+    assertFramesEqual(input, compatDecoded.frames());
+
+    verifySymlinkRejections(root, archiveRoot, outsideArchive, validZstd);
+    verifyTraversalAndMissingTargetRejections(archiveRoot, outsideArchive, validZstd);
+    assertTrue(
+        countDecodeScratchDirs(tmpDir) == decodeDirsBefore,
+        "p18-decode-* temporary directories leaked after rejected reads");
+  }
+
+  private static void verifySymlinkRejections(
+      Path root, Path archiveRoot, Path outsideArchive, Path validZstd) throws Exception {
+    Path symlinkInsideRoot =
+        Files.createSymbolicLink(archiveRoot.resolve("escape_link.kd2"), outsideArchive);
+    Path danglingLink =
+        Files.createSymbolicLink(
+            archiveRoot.resolve("dangling_link.kd2"), root.resolve("no-such.kd2"));
+    Path symlinkRootDir = Files.createSymbolicLink(root.resolve("symlink-root"), archiveRoot);
+
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveRoot, "escape_link", validZstd),
+        "readArchiveInRoot must reject symlink pointing outside root");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchive(symlinkInsideRoot, validZstd),
+        "readArchive must reject symlink archive");
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decode(symlinkInsideRoot, validZstd),
+        "ReplayBlockDecoder.decode must reject symlink archive");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveRoot, "dangling_link", validZstd),
+        "readArchiveInRoot must reject dangling symlink");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchive(danglingLink, validZstd),
+        "readArchive must reject dangling symlink");
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decode(danglingLink, validZstd),
+        "ReplayBlockDecoder.decode must reject dangling symlink");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchiveInRoot(symlinkRootDir, "valid", validZstd),
+        "readArchiveInRoot must reject symlink archiveRoot");
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decode(symlinkRootDir.resolve("valid.kd2"), validZstd),
+        "ReplayBlockDecoder.decode must reject symlink parent directory");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchive(symlinkRootDir.resolve("valid.kd2"), validZstd),
+        "readArchive must reject symlink parent directory");
+  }
+
+  private static void verifyTraversalAndMissingTargetRejections(
+      Path archiveRoot, Path outsideArchive, Path validZstd) throws Exception {
+    Files.createDirectory(archiveRoot.resolve("dir_target.kd2"));
+    for (String badId : new String[] {"../outside", "foo/bar", "..", ""}) {
+      expectThrows(
+          IOException.class,
+          () -> MatchReplayArchiveService.readArchiveInRoot(archiveRoot, badId, validZstd),
+          "readArchiveInRoot must reject invalid replayId: " + badId);
+    }
+    expectThrows(
+        IOException.class,
+        () -> ReplayBlockDecoder.decodeInRoot(archiveRoot, outsideArchive, validZstd),
+        "decodeInRoot must reject archive outside controlled root");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveRoot, "missing", validZstd),
+        "readArchiveInRoot must reject missing target");
+    expectThrows(
+        IOException.class,
+        () -> MatchReplayArchiveService.readArchiveInRoot(archiveRoot, "dir_target", validZstd),
+        "readArchiveInRoot must reject directory target");
+  }
+
+  private static long countDecodeScratchDirs(Path tmpDir) throws IOException {
+    try (var entries = Files.list(tmpDir)) {
+      return entries.filter(p -> p.getFileName().toString().startsWith("p18-decode-")).count();
+    }
   }
 
   private static void verifyTamperedFiles(
