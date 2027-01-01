@@ -7,6 +7,8 @@
 package org.jfzr.expansion.l003;
 
 import java.sql.Connection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -102,6 +104,7 @@ public final class L003SkillMigrationEngine {
           refund.apAfter(),
           resetMarkLastId,
           stripped.removedSkills(),
+          stripped.removedSkillOids(),
           initialized.grantedSkills(),
           initialized.protocolSkillOids(),
           stripped.clearedItemQuickSlots());
@@ -142,9 +145,23 @@ public final class L003SkillMigrationEngine {
       int apAfter,
       long resetMarkLastId,
       List<String> removedSkills,
+      Map<String, Long> removedSkillOids,
       List<String> grantedSkills,
       Map<String, Long> protocolSkillOids,
-      int clearedItemQuickSlots) {}
+      int clearedItemQuickSlots) {
+    public Result {
+      removedSkills = removedSkills == null ? List.of() : List.copyOf(removedSkills);
+      removedSkillOids =
+          removedSkillOids == null
+              ? Map.of()
+              : Collections.unmodifiableMap(new LinkedHashMap<>(removedSkillOids));
+      grantedSkills = grantedSkills == null ? List.of() : List.copyOf(grantedSkills);
+      protocolSkillOids =
+          protocolSkillOids == null
+              ? Map.of()
+              : Collections.unmodifiableMap(new LinkedHashMap<>(protocolSkillOids));
+    }
+  }
 
   public enum Reason {
     LOCK_BUSY,
