@@ -5,8 +5,6 @@
 
 package org.jfzr.physics;
 
-import java.util.Objects;
-
 public final class KnockbackLaunchSolver {
   public static final double MAX_LAUNCH_SPEED = 100.0;
   public static final double MAX_AIR_HEIGHT = 6.0;
@@ -25,8 +23,8 @@ public final class KnockbackLaunchSolver {
       int juggleCount,
       boolean recoveryProtected) {
     public Motion {
-      Objects.requireNonNull(position, "position");
-      Objects.requireNonNull(velocity, "velocity");
+      requireNonNullArg(position, "position");
+      requireNonNullArg(velocity, "velocity");
       if (!Double.isFinite(hold) || hold < 0.0 || hold > 1.0) {
         throw new IllegalArgumentException("hold");
       }
@@ -47,7 +45,7 @@ public final class KnockbackLaunchSolver {
   private KnockbackLaunchSolver() {}
 
   public static Exchange impact(Vec momentum, double mass, boolean armored, boolean broken) {
-    Objects.requireNonNull(momentum, "momentum");
+    requireNonNullArg(momentum, "momentum");
     if (!Double.isFinite(mass) || mass < MIN_MASS) {
       throw new IllegalArgumentException("mass");
     }
@@ -65,21 +63,21 @@ public final class KnockbackLaunchSolver {
       if (!Double.isFinite(factor) || !Double.isFinite(dx) || !Double.isFinite(dy) || !Double.isFinite(dz)) {
         throw new IllegalArgumentException("mass");
       }
-      return new Exchange(new Vec(dx, dy, dz), momentum.scale(1.0 - share));
+      Vec candidate = new Vec(dx, dy, dz);
+      if (candidate.length() <= MAX_LAUNCH_SPEED) {
+        return new Exchange(candidate, momentum.scale(1.0 - share));
+      }
     }
 
     Vec deltaVelocity =
-        new Vec(
-            (momentum.x() / momentumLen) * MAX_LAUNCH_SPEED,
-            (momentum.y() / momentumLen) * MAX_LAUNCH_SPEED,
-            (momentum.z() / momentumLen) * MAX_LAUNCH_SPEED);
+        momentum.normalizeOrZero().scale(MAX_LAUNCH_SPEED).clampMagnitude(MAX_LAUNCH_SPEED);
     Vec absorbed = momentum.minus(deltaVelocity.scale(mass));
     return new Exchange(deltaVelocity, absorbed);
   }
 
   public static Motion applyAirHit(
       Motion current, Vec momentum, double mass, boolean armored, boolean broken) {
-    Objects.requireNonNull(current, "current");
+    requireNonNullArg(current, "current");
     Vec dv = impact(momentum, mass, armored, broken).deltaVelocity();
 
     if (current.recoveryProtected()) {
@@ -94,7 +92,8 @@ public final class KnockbackLaunchSolver {
           current.position(), nextVelocity, hold, apex, current.juggleCount(), false);
     }
 
-    int nextJuggle = current.juggleCount() + 1;
+    int nextJuggle =
+        current.juggleCount() >= MAX_JUGGLE_COUNT ? MAX_JUGGLE_COUNT : current.juggleCount() + 1;
     if (nextJuggle >= MAX_JUGGLE_COUNT || current.position().y() >= MAX_AIR_HEIGHT) {
       return protectMotion(current, nextJuggle);
     }
@@ -111,39 +110,44 @@ public final class KnockbackLaunchSolver {
       double dy, double up, double hold, double move, boolean apex, boolean recovery) {}
 
   public static Motion tick(Motion motion, double dt) {
-    Objects.requireNonNull(motion, "motion");
+    requireNonNullArg(motion, "motion");
     if (!(dt > 0.0 && dt <= 0.1)) {
       throw new IllegalArgumentException("physics step");
     }
 
+    Vec pos = motion.position();
     Vec v = motion.velocity();
     int juggleCount = motion.juggleCount();
     boolean recovery =
         motion.recoveryProtected()
             || juggleCount >= MAX_JUGGLE_COUNT
-            || motion.position().y() >= MAX_AIR_HEIGHT;
+            || pos.y() >= MAX_AIR_HEIGHT;
     boolean apex = recovery || motion.apexReached();
     double hold = recovery ? 0.0 : motion.hold();
     double up = recovery ? Math.min(v.y(), 0.0) : v.y();
 
     RiseStep step =
         !apex && up > 0.0
-            ? advanceRise(motion.position().y(), up, hold, dt, juggleCount)
+            ? advanceRise(pos.y(), up, hold, dt, juggleCount)
             : new RiseStep(0.0, up, hold, dt, apex, recovery);
 
     double still = Math.min(step.hold(), step.move());
     double nextHold = step.hold() - still;
     double fallTime = step.move() - still;
     double fallGravity = fallGravityFor(juggleCount);
-    double dy = step.dy() + step.up() * fallTime - 0.5 * fallGravity * fallTime * fallTime;
-    double nextUp = step.up() - fallGravity * fallTime;
+    double dy = finiteClamp(step.dy() + step.up() * fallTime - 0.5 * fallGravity * fallTime * fallTime);
+    double nextUp = finiteClamp(step.up() - fallGravity * fallTime);
 
     double attenuation = Math.exp(-4.5 * dt);
-    Vec dp =
-        new Vec(v.x() * (1.0 - attenuation) / 4.5, dy, v.z() * (1.0 - attenuation) / 4.5);
-    Vec nextVelocity = new Vec(v.x() * attenuation, nextUp, v.z() * attenuation);
+    double horizFactor = (1.0 - attenuation) / 4.5;
+    double dx = finiteClamp(v.x() * horizFactor);
+    double dz = finiteClamp(v.z() * horizFactor);
+    Vec nextPosition =
+        new Vec(saturateAdd(pos.x(), dx), saturateAdd(pos.y(), dy), saturateAdd(pos.z(), dz));
+    Vec nextVelocity =
+        new Vec(finiteClamp(v.x() * attenuation), nextUp, finiteClamp(v.z() * attenuation));
     return new Motion(
-        motion.position().add(dp), nextVelocity, nextHold, step.apex(), juggleCount, step.recovery());
+        nextPosition, nextVelocity, nextHold, step.apex(), juggleCount, step.recovery());
   }
 
   private static RiseStep advanceRise(
@@ -151,9 +155,15 @@ public final class KnockbackLaunchSolver {
     double rise = Math.min(dt, up / BASE_RISE_GRAVITY);
     double riseDy = up * rise - 0.5 * BASE_RISE_GRAVITY * rise * rise;
     if (startY + riseDy >= MAX_AIR_HEIGHT) {
-      double remainingHeight = MAX_AIR_HEIGHT - startY;
-      double disc = Math.max(0.0, up * up - 2.0 * BASE_RISE_GRAVITY * remainingHeight);
-      double tCap = Math.min(rise, (up - Math.sqrt(disc)) / BASE_RISE_GRAVITY);
+      double remainingHeight = Math.max(0.0, MAX_AIR_HEIGHT - startY);
+      double ratio = (2.0 * BASE_RISE_GRAVITY * remainingHeight) / up;
+      double q = ratio / up;
+      double root = q >= 1.0 ? 0.0 : Math.sqrt(1.0 - q);
+      double tCap = (2.0 * remainingHeight) / (up * (1.0 + root));
+      if (!Double.isFinite(tCap)) {
+        tCap = 0.0;
+      }
+      tCap = Math.min(rise, Math.max(0.0, tCap));
       return new RiseStep(remainingHeight, 0.0, 0.0, dt - tCap, true, true);
     }
 
@@ -166,12 +176,13 @@ public final class KnockbackLaunchSolver {
   }
 
   private static Motion protectMotion(Motion current, int juggleCount) {
+    int clampedJuggle = Math.min(Math.max(0, juggleCount), MAX_JUGGLE_COUNT);
     Vec clampedVelocity =
         new Vec(
             current.velocity().x(),
             Math.min(current.velocity().y(), 0.0),
             current.velocity().z());
-    return new Motion(current.position(), clampedVelocity, 0.0, true, juggleCount, true);
+    return new Motion(current.position(), clampedVelocity, 0.0, true, clampedJuggle, true);
   }
 
   private static double apexHoldFor(int juggleCount) {
@@ -182,14 +193,32 @@ public final class KnockbackLaunchSolver {
   }
 
   private static double fallGravityFor(int juggleCount) {
-    return BASE_FALL_GRAVITY * (1.0 + FALL_GRAVITY_JUGGLE_STEP * juggleCount);
+    int effective = Math.min(Math.max(0, juggleCount), MAX_JUGGLE_COUNT);
+    return BASE_FALL_GRAVITY * (1.0 + FALL_GRAVITY_JUGGLE_STEP * effective);
   }
 
   private static Vec clampSpeed(Vec velocity, double maxSpeed) {
-    double speed = velocity.length();
-    if (speed <= maxSpeed || speed == 0.0) {
-      return velocity;
+    return velocity.clampMagnitude(maxSpeed);
+  }
+
+  private static <T> T requireNonNullArg(T value, String name) {
+    if (value == null) {
+      throw new IllegalArgumentException(name);
     }
-    return velocity.scale(maxSpeed / speed);
+    return value;
+  }
+
+  private static double finiteClamp(double value) {
+    if (Double.isFinite(value)) {
+      return value;
+    }
+    if (Double.isNaN(value)) {
+      return 0.0;
+    }
+    return value > 0.0 ? Double.MAX_VALUE : -Double.MAX_VALUE;
+  }
+
+  private static double saturateAdd(double a, double b) {
+    return finiteClamp(a + b);
   }
 }
