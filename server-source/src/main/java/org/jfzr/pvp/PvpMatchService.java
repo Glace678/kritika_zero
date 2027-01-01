@@ -805,28 +805,33 @@ public final class PvpMatchService {
         recipients);
   }
 
-  private static MatchSettlement recordTeamResult(
+  static MatchSettlement recordTeamResult(
       Connection conn, int roomSerial, boolean ranked,
       List<Integer> rawWinners, List<Integer> rawLosers,
       int primaryWinnerId, int primaryLoserId, boolean draw, long now) throws SQLException {
     List<Integer> winners = orderWithPrimaryFirst(rawWinners, primaryWinnerId);
     List<Integer> losers = orderWithPrimaryFirst(rawLosers, primaryLoserId);
     int seasonId = PvpMatchStore.activeSeasonId(conn);
-    boolean sameAccount = hasCrossTeamSameAccount(conn, winners, losers);
+    PvpMatchStore.RoomMeta roomMeta = PvpMatchStore.loadRoomMeta(conn, roomSerial);
     int leadWinner = winners.isEmpty() ? primaryWinnerId : winners.getFirst();
     int leadLoser = losers.isEmpty() ? primaryLoserId : losers.getFirst();
-    if (ranked && sameAccount) {
-      int wRating = PvpMatchStore.readRatingPoints(conn, seasonId, leadWinner);
-      int lRating = PvpMatchStore.readRatingPoints(conn, seasonId, leadLoser);
-      PvpMatchStore.markRoomSettled(conn, roomSerial, now);
-      return new MatchSettlement(0L, roomSerial, leadWinner, leadLoser, draw,
-          wRating, wRating, lRating, lRating, tierForRating(wRating), tierForRating(lRating));
+    if (isDuplicateSettlement(conn, roomSerial, ranked, roomMeta)) {
+      return rejectedSettlement(conn, seasonId, roomSerial, leadWinner, leadLoser, draw, now, roomMeta);
+    }
+    boolean trialOrMissing = roomMeta == null || roomMeta.trial();
+    boolean effectiveRanked = ranked && !trialOrMissing;
+    boolean sameAccount = hasCrossTeamSameAccount(conn, winners, losers);
+    if (effectiveRanked && sameAccount) {
+      return rejectedSettlement(conn, seasonId, roomSerial, leadWinner, leadLoser, draw, now, roomMeta);
+    }
+    if (!PvpMatchStore.markRoomSettled(conn, roomSerial, now)) {
+      return rejectedSettlement(conn, seasonId, roomSerial, leadWinner, leadLoser, draw, now, roomMeta);
     }
     Map<Integer, int[]> ratingChanges = settleTeamRatings(
-        conn, roomSerial, seasonId, ranked, winners, losers, draw, now);
+        conn, roomSerial, seasonId, effectiveRanked, winners, losers, draw, now);
     long primaryMatchId = insertTeamMatchHistory(
         conn, roomSerial, seasonId, winners, losers, ratingChanges, draw, now);
-    if (!sameAccount) {
+    if (!trialOrMissing && !sameAccount) {
       String day = dayKey(now);
       for (int winnerId : winners) {
         PvpMatchStore.recordDailyMatchProgress(conn, day, winnerId, !draw, now);
@@ -835,7 +840,6 @@ public final class PvpMatchService {
         PvpMatchStore.recordDailyMatchProgress(conn, day, loserId, false, now);
       }
     }
-    PvpMatchStore.markRoomSettled(conn, roomSerial, now);
     int[] leadW = ratingChanges.getOrDefault(leadWinner, new int[] {PracticeRating.START, PracticeRating.START});
     int[] leadL = ratingChanges.getOrDefault(leadLoser, new int[] {PracticeRating.START, PracticeRating.START});
     return new MatchSettlement(primaryMatchId, roomSerial, leadWinner, leadLoser, draw,
@@ -1311,7 +1315,7 @@ public final class PvpMatchService {
       PvpMatchStore.removeRoomMember(conn, roomSerial, characterId);
       int nextHost = PvpMatchStore.findNextHostInRoom(conn, roomSerial);
       if (nextHost <= 0) {
-        PvpMatchStore.markRoomSettled(conn, roomSerial, now);
+        PvpMatchStore.markEmptyRoomClosed(conn, roomSerial, now);
       } else if (room.hostId() == characterId) {
         PvpMatchStore.updateRoomHost(conn, roomSerial, nextHost, now);
         PvpMatchStore.ensureTeam1PresentForHost(conn, roomSerial, nextHost);

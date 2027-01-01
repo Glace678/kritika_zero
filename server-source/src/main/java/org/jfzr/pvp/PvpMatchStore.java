@@ -17,6 +17,7 @@ import java.util.Locale;
 import java.util.Set;
 import org.jfzr.pvp.arena.PracticeRating;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries;
+import org.jfzr.redteam.guards.L073_PvpSettlementGuard;
 
 final class PvpMatchStore {
   static final String[] SCHEMA_DDL = {
@@ -146,6 +147,15 @@ final class PvpMatchStore {
   record RoundState(int roundNumber, int stageHash, int startedAtSec, boolean countdownCompleted) {}
 
   record CountdownTally(int roundNumber, int completedCount, int activeCount, boolean allCompleted) {}
+
+  record ForfeitGuardContext(
+      boolean isCombatant,
+      boolean countdownCompleted,
+      long combatStartedAt,
+      int distinctTeamCount,
+      int remainingTeamsExcluding,
+      List<Integer> winners,
+      List<Integer> losers) {}
 
   record TournamentEntry(
       int seasonId, int characterId, String playerName, String state,
@@ -968,6 +978,76 @@ final class PvpMatchStore {
     }
   }
 
+  static ForfeitGuardContext loadForfeitGuardContext(
+      Connection conn, int roomSerial, int loserId) throws SQLException {
+    int loserTeam = findCombatantTeam(conn, roomSerial, loserId);
+    if (loserTeam <= 0) {
+      return new ForfeitGuardContext(false, false, 0L, 0, 0, List.of(), List.of());
+    }
+    long[] timing = loadRoundTiming(conn, roomSerial);
+    int distinctTeams = countDistinctTeams(conn, roomSerial);
+    int remainingTeams = countRemainingTeamsExcluding(conn, roomSerial, loserId);
+    int winnerTeam = findOpponentTeam(conn, roomSerial, loserTeam);
+    List<Integer> losers = listTeamMemberIds(conn, roomSerial, loserTeam);
+    List<Integer> winners = winnerTeam > 0
+        ? listTeamMemberIds(conn, roomSerial, winnerTeam)
+        : List.of();
+    return new ForfeitGuardContext(
+        true, timing[0] != 0L, timing[1], distinctTeams, remainingTeams, winners, losers);
+  }
+
+  private static int findCombatantTeam(Connection conn, int roomSerial, int characterId)
+      throws SQLException {
+    String sql = "SELECT team FROM pvp_room_member "
+        + "WHERE room_serial=? AND character_id=? AND list_type=0 LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static long[] loadRoundTiming(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT countdown_completed, combat_started_at "
+        + "FROM pvp_room_round_state WHERE room_serial=?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new long[] {0L, 0L};
+        }
+        return new long[] {rs.getInt(1), rs.getLong(2)};
+      }
+    }
+  }
+
+  private static int countDistinctTeams(Connection conn, int roomSerial) throws SQLException {
+    String sql = "SELECT COUNT(DISTINCT team) FROM pvp_room_member "
+        + "WHERE room_serial=? AND list_type=0";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int findOpponentTeam(Connection conn, int roomSerial, int loserTeam)
+      throws SQLException {
+    String sql = "SELECT team FROM pvp_room_member "
+        + "WHERE room_serial=? AND list_type=0 AND team<>? "
+        + "ORDER BY slot_index ASC, character_id ASC LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, roomSerial);
+      ps.setInt(2, loserTeam);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
   static java.util.Map<Integer, String> loadParticipantNames(Connection conn, int roomSerial)
       throws SQLException {
     java.util.Map<Integer, String> names = new java.util.LinkedHashMap<>();
@@ -1242,9 +1322,19 @@ final class PvpMatchStore {
         addGold, addPoints, nextTotalGold, nextTotalPoints);
   }
 
-  static void markRoomSettled(Connection conn, int roomSerial, long now) throws SQLException {
+  static boolean markRoomSettled(Connection conn, int roomSerial, long now) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE pvp_room SET is_playing=0, state='SETTLED', updated_at=? WHERE room_serial=?")) {
+        L073_PvpSettlementGuard.SQL_MARK_ROOM_SETTLED_ATOMIC)) {
+      ps.setLong(1, now);
+      ps.setInt(2, roomSerial);
+      return ps.executeUpdate() > 0;
+    }
+  }
+
+  static void markEmptyRoomClosed(Connection conn, int roomSerial, long now) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "UPDATE pvp_room SET is_playing=0, state='SETTLED', updated_at=? "
+            + "WHERE room_serial=? AND state IN ('WAITING','PLAYING')")) {
       ps.setLong(1, now);
       ps.setInt(2, roomSerial);
       ps.executeUpdate();
@@ -1787,7 +1877,7 @@ final class PvpMatchStore {
     }
     int nextHost = findNextHostInRoom(conn, roomSerial);
     if (nextHost <= 0) {
-      markRoomSettled(conn, roomSerial, now);
+      markEmptyRoomClosed(conn, roomSerial, now);
     } else if (room.hostId() == characterId) {
       updateRoomHost(conn, roomSerial, nextHost, now);
     }
