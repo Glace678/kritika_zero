@@ -96,7 +96,10 @@
       "dispatchTarget(",
       "isActiveAccountOwner(",
       "claimSwitch(",
-      "OP_LOGON"
+      "OP_LOGON",
+      "isAuthenticated(",
+      "hasRole(",
+      "hasPermission("
     ],
     "http_guard_tokens": [
       "auth.validate(",

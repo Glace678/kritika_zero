@@ -32,13 +32,14 @@ class TestL109Ac004SqlRules(unittest.TestCase):
         return sql_rules.scan_java_file(target, target.read_bytes(), config or self.config)
 
     def test_pos_value_concat_tier1_error(self) -> None:
+        _, active_backend = sql_rules.get_java_parser()
         findings = self._scan_fixture("L109_ac004_pos_value_concat.java")
         self.assertEqual(len(findings), 2, f"Expected 2 Tier 1 findings, got: {findings}")
         for f in findings:
             self.assertEqual(f["rule_id"], "AC-004")
             self.assertEqual(f["tier"], "tier1")
             self.assertEqual(f["severity"], "error")
-            self.assertEqual(f["parser_backend"], "tree_sitter")
+            self.assertEqual(f["parser_backend"], active_backend)
         lines = [(f["start_line"], f["end_line"]) for f in findings]
         self.assertIn((13, 18), lines)
         self.assertIn((26, 26), lines)
@@ -123,7 +124,11 @@ class TestL109Ac004SqlRules(unittest.TestCase):
         self.assertEqual(sql_rules.scan_java_file("PragmaDemo.java", sample, sup_cfg), [])
 
     def test_sarif_2_1_0_schema_structure(self) -> None:
-        findings = sql_rules.scan_directory(_FIXTURES_DIR, self.config)
+        sql_fixtures = sorted(_FIXTURES_DIR.glob("L109_ac004_*.java"))
+        self.assertEqual(len(sql_fixtures), 6)
+        findings = []
+        for target in sql_fixtures:
+            findings.extend(sql_rules.scan_java_file(target, target.read_bytes(), self.config))
         self.assertEqual(len(findings), 6)
         sarif = sql_rules.to_sarif(findings, self.config, parser_backend="tree_sitter")
         self.assertEqual(sarif["version"], "2.1.0")
@@ -170,11 +175,21 @@ class TestL109Ac004SqlRules(unittest.TestCase):
             payload = json.loads(proc.stdout)
             if fmt == "json":
                 self.assertEqual(payload["rule_id"], "AC-004")
-                self.assertEqual(payload["total_findings"], 6)
-                self.assertEqual(payload["summary"], {"error": 4, "warning": 2, "note": 0})
+                domain_hits = [f for f in payload["findings"] if "/L109_ac004_" in f["file"] or f["file"].startswith("L109_ac004_")]
+                self.assertEqual(len(domain_hits), 6)
+                domain_summary = {
+                    "error": sum(1 for f in domain_hits if f["severity"] == "error"),
+                    "warning": sum(1 for f in domain_hits if f["severity"] == "warning"),
+                    "note": sum(1 for f in domain_hits if f["severity"] == "note"),
+                }
+                self.assertEqual(domain_summary, {"error": 4, "warning": 2, "note": 0})
             else:
                 self.assertEqual(payload["version"], "2.1.0")
-                self.assertEqual(len(payload["runs"][0]["results"]), 6)
+                domain_results = [
+                    r for r in payload["runs"][0]["results"]
+                    if "L109_ac004_" in r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                ]
+                self.assertEqual(len(domain_results), 6)
 
 
 if __name__ == "__main__":

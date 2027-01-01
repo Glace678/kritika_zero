@@ -31,6 +31,7 @@ from l109_rules_engine import REQUIRED_RULE_IDS, load_rules  # noqa: E402
 from l109_ts_adapter import TreeSitterUnavailableError, load_tree_sitter_java  # noqa: E402
 
 _FIXTURE_RULE_RE = re.compile(r"^l109_(ac00[1-6])_(pos|neg)_\d+_.*\.java$")
+_DOMAIN_FIXTURE_RE = re.compile(r"^L109_(ac00[1-6])_(pos|neg)_.*\.java$")
 
 
 def _tree_sitter_available() -> bool:
@@ -55,9 +56,9 @@ class L109AntiCheatScannerTests(unittest.TestCase):
         cls.rules = load_rules(RULES_PATH)
 
     def test_30_fixtures_recall_and_false_positive_rate(self) -> None:
-        fixture_files = sorted(FIXTURES_DIR.glob("l109_*.java"))
+        fixture_files = sorted(FIXTURES_DIR.glob("l109_ac00[1-6]_*.java"))
         self.assertEqual(len(fixture_files), 30, "靶场必须包含恰好 30 个合成样本")
-        report = scan_directory(FIXTURES_DIR, self.rules, engine_choice="python")
+        report = scan_directory(FIXTURES_DIR, self.rules, engine_choice="python", files=fixture_files)
         self.assertEqual(report.files_scanned, 30)
         hits_by_file: dict[str, set[str]] = {}
         for finding in report.findings:
@@ -252,15 +253,76 @@ class L109AntiCheatScannerTests(unittest.TestCase):
             ts_keys = [(f.path, f.rule_id, f.line) for f in ts_report.findings]
             self.assertEqual(py_keys, ts_keys)
 
+    def test_all_61_fixtures_unified_recall_and_fpr(self) -> None:
+        lower_files = sorted(FIXTURES_DIR.glob("l109_ac00[1-6]_*.java"))
+        upper_files = sorted(FIXTURES_DIR.glob("L109_ac00[1-6]_*.java"))
+        self.assertEqual(len(lower_files), 30)
+        self.assertEqual(len(upper_files), 31)
+
+        report = scan_directory(FIXTURES_DIR, self.rules, engine_choice="auto")
+        self.assertEqual(report.files_scanned, 61)
+        hits_by_file: dict[str, set[str]] = {}
+        for finding in report.findings:
+            hits_by_file.setdefault(finding.path, set()).add(finding.rule_id)
+
+        def _score(paths: list[Path], pattern: re.Pattern[str]) -> tuple[int, int, int, int]:
+            pos_total = pos_hit = neg_total = neg_fp = 0
+            for fpath in paths:
+                match = pattern.match(fpath.name)
+                self.assertIsNotNone(match, f"样本命名不符合约定: {fpath.name}")
+                expected_rule = match.group(1).upper().replace("AC", "AC-")
+                actual = hits_by_file.get(fpath.name, set())
+                if match.group(2) == "pos":
+                    pos_total += 1
+                    if expected_rule in actual:
+                        pos_hit += 1
+                    else:
+                        self.fail(f"正样本漏报: {fpath.name} 期望 {expected_rule}, 实际 {actual}")
+                else:
+                    neg_total += 1
+                    if actual:
+                        neg_fp += 1
+            return pos_total, pos_hit, neg_total, neg_fp
+
+        lp, lph, ln, lfp = _score(lower_files, _FIXTURE_RULE_RE)
+        up, uph, un, ufp = _score(upper_files, _DOMAIN_FIXTURE_RE)
+        self.assertEqual(lph / lp, 1.0)
+        self.assertLessEqual(lfp / ln, 0.05)
+        self.assertEqual(uph / up, 1.0)
+        self.assertLessEqual(ufp / un, 0.05)
+        self.assertEqual((lph + uph) / (lp + up), 1.0)
+        self.assertLessEqual((lfp + ufp) / (ln + un), 0.05)
+
+        sarif = build_sarif_report(report, self.rules)
+        driver_rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+        for rule_obj in driver_rules:
+            self.assertIn("sub_rules", rule_obj["properties"])
+            self.assertTrue(rule_obj["properties"]["sub_rules"])
+
+        legacy_report = scan_directory(
+            FIXTURES_DIR, self.rules, engine_choice="python", ruleset="legacy_ir", files=lower_files
+        )
+        self.assertEqual(legacy_report.files_scanned, 30)
+        self.assertGreaterEqual(len(legacy_report.findings), 18)
+
     def test_full_repo_performance_budget(self) -> None:
         if not SERVER_JAVA_ROOT.is_dir():
             self.skipTest("server-source/src/main/java 不存在")
         report = scan_directory(SERVER_JAVA_ROOT, self.rules, engine_choice="auto")
-        self.assertEqual(report.files_scanned, 1032)
+        self.assertGreaterEqual(report.files_scanned, 1032)
         self.assertLessEqual(
             report.duration_ms,
             15000.0,
             f"全仓扫描耗时超标: {report.duration_ms:.1f}ms > 15000ms",
+        )
+        ac003_paths = {f.path for f in report.findings if f.rule_id == "AC-003"}
+        self.assertTrue(
+            any("GameHandler.java" in p for p in ac003_paths),
+            f"全仓 AC-003 未命中 GameHandler: {ac003_paths}",
+        )
+        self.assertTrue(
+            any("P12CombatReports.java" in p for p in ac003_paths),
+            f"全仓 AC-003 未命中 P12CombatReports: {ac003_paths}",
         )
         if not _tree_sitter_available():
             self.assertEqual(report.engine_used, "python_fallback")

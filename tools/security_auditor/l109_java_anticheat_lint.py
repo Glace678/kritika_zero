@@ -28,6 +28,7 @@ from l109_reporters import (
 )
 from l109_rules_engine import RuleMeta, RulesConfigError, evaluate_file_ir, load_rules
 from l109_ts_adapter import TreeSitterUnavailableError, load_tree_sitter_java, parse_java_tree_sitter
+from l109_unified_dispatch import scan_files_unified
 
 DEFAULT_RULES_PATH = Path(__file__).resolve().parent / "l109_rules_pr1468.json"
 
@@ -78,16 +79,21 @@ def scan_directory(
     engine_choice: str = "auto",
     baseline_path: Path | None = None,
     as_of: date | None = None,
+    ruleset: str = "unified",
+    files: Sequence[Path] | None = None,
 ) -> ScanReport:
     start = time.perf_counter()
     effective_date = as_of or datetime.now(timezone.utc).date()
     engine_used, ts_parser = resolve_engine(engine_choice)
-    java_files = collect_java_files(root)
+    java_files = list(files) if files is not None else collect_java_files(root)
     base_dir = root.parent if root.is_file() else root
-    all_findings: list[Finding] = []
-    for java_file in java_files:
-        all_findings.extend(scan_file(java_file, base_dir, rules, engine_used, ts_parser))
-    all_findings.sort(key=lambda f: (f.path, f.line, f.column, f.rule_id))
+    if ruleset == "legacy_ir":
+        all_findings: list[Finding] = []
+        for java_file in java_files:
+            all_findings.extend(scan_file(java_file, base_dir, rules, engine_used, ts_parser))
+        all_findings.sort(key=lambda f: (f.path, f.line, f.column, f.rule_id))
+    else:
+        all_findings = scan_files_unified(java_files, base_dir, rules, engine_used)
     baseline_errors = []
     if baseline_path is not None:
         entries, baseline_errors = load_baseline(baseline_path, effective_date)
@@ -118,6 +124,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("auto", "tree_sitter", "python"),
         default="auto",
         help="解析引擎模式：auto（默认优先 tree_sitter 失败回退）、tree_sitter、python",
+    )
+    parser.add_argument(
+        "--ruleset",
+        choices=("unified", "legacy_ir"),
+        default="unified",
+        help="规则编排模式：unified（默认统一调度领域引擎）或 legacy_ir（旧 IR 回滚路径）",
     )
     parser.add_argument(
         "--rules",
@@ -151,7 +163,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         as_of_date = parse_iso_date(args.as_of, "--as-of") if args.as_of else None
         rules = load_rules(Path(args.rules))
         baseline_path = Path(args.baseline) if args.baseline else None
-        report = scan_directory(root, rules, args.engine, baseline_path, as_of_date)
+        report = scan_directory(
+            root, rules, args.engine, baseline_path, as_of_date, ruleset=args.ruleset
+        )
     except (RulesConfigError, BaselineConfigError, TreeSitterUnavailableError, ValueError) as exc:
         print(f"[L109] 配置/引擎错误: {exc}", file=sys.stderr)
         return 2
