@@ -4,8 +4,16 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -16,9 +24,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.jfzr.admin.AdminControlPlane;
+import org.jfzr.admin.AdminSupport;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 
 /**
  * Targeted regression suite for FairPlay policy torn-read fallback, fail-closed disconnect on DB
@@ -39,6 +51,9 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyLiveGmUnbanAtomicSameConnectionNoDeadlockAndRollback();
+    verifyCharacterBanNormalizationAndValidation();
+    verifyLiveBanRecheckZeroAndNegativeImmediateDbLookup();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -464,9 +479,309 @@ public final class FairPlayHardeningRegression {
     }
   }
 
+  private static void verifyLiveGmUnbanAtomicSameConnectionNoDeadlockAndRollback()
+      throws Exception {
+    Path dir = Files.createTempDirectory("fp-unban-atomic-");
+    Path dbPath = dir.resolve("unban-atomic.sqlite");
+    FairPlayEnforcementEngine.Policy policy = FairPlayEnforcementEngine.Policy.standard();
+    long nowMs = System.currentTimeMillis();
+    try {
+      long banId;
+      try (Database db = new Database(dbPath.toString())) {
+        db.applySchema();
+        FairPlayEnforcementEngine engine =
+            FairPlayRiskRegistry.engineFor(db, "poc2_cheater", 9001L, policy);
+        FairPlayEnforcementEngine.Decision decision =
+            engine.assessMonotonic(9001L, nowMs, Signal.issue(Signal.Kind.GEOMETRY, 90, 100.0, 1.0));
+        check(
+            decision.grade() == FairPlayEnforcementEngine.Grade.QUARANTINE
+                || decision.grade() == FairPlayEnforcementEngine.Grade.AUTO_SUSPEND,
+            "poc2_cheater reaches high-risk enforcement grade");
+        FairPlayRiskRegistry.persist(db, "poc2_cheater", 9001L, engine);
+        banId = FairPlayBanStore.enforceDecision(db, null, decision, "poc2_cheater", "", true);
+        check(banId > 0L, "poc2_cheater ban persisted");
+
+        try (Connection conn = db.open()) {
+          check(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key='poc2_cheater'")
+                  == 1L,
+              "persisted risk row exists before GM unban");
+        }
+
+        var secrets = Map.of("admin", "Adm1n-Strong#2026!FairPlay".toCharArray());
+        var sessions = new SessionManager();
+        try (var plane = new AdminControlPlane(db, sessions, 0, secrets, true)) {
+          String base = "http://127.0.0.1:" + plane.port();
+          HttpClient http = HttpClient.newHttpClient();
+          HttpResponse<String> loginRes =
+              postForm(
+                  http,
+                  base + "/api/login",
+                  null,
+                  null,
+                  "user=admin&password="
+                      + URLEncoder.encode("Adm1n-Strong#2026!FairPlay", StandardCharsets.UTF_8));
+          check(loginRes.statusCode() == 200, "admin login succeeded");
+          String cookie = extractCookie(loginRes);
+          String csrf = extractJsonString(loginRes.body(), "csrf");
+          check(cookie != null && csrf != null, "admin cookie and csrf issued");
+
+          long startNs = System.nanoTime();
+          HttpResponse<String> unbanRes =
+              postForm(
+                  http,
+                  base + "/api/gm",
+                  cookie,
+                  csrf,
+                  "action=unban&ban_id=" + banId);
+          long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+          check(
+              unbanRes.statusCode() == 200 && unbanRes.body().contains("\"ok\":true"),
+              "GM unban succeeded: " + unbanRes.statusCode() + " " + unbanRes.body());
+          check(
+              elapsedMs < 1000L,
+              "GM unban completes without 5050ms SQLITE_BUSY deadlock, elapsedMs=" + elapsedMs);
+          System.out.println("PoC2_GM_UNBAN_ELAPSED_MS=" + elapsedMs);
+        }
+
+        try (Connection conn = db.open()) {
+          long remaining =
+              AdminSupport.scalar(
+                  conn,
+                  "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key='poc2_cheater'");
+          check(remaining == 0L, "persisted risk rows after GM unban must be 0, got=" + remaining);
+        }
+        check(
+            FairPlayRiskRegistry.size(db) == 0,
+            "in-memory FairPlayRiskRegistry cleared after GM unban");
+      }
+
+      // Restart with fresh Database: risk score must be 0.0 / PASS.
+      try (Database restarted = new Database(dbPath.toString())) {
+        FairPlayEnforcementEngine restored =
+            FairPlayRiskRegistry.engineFor(restarted, "poc2_cheater", 9001L, policy);
+        FairPlayEnforcementEngine.Decision clean =
+            restored.assessMonotonic(9001L, nowMs + 60_000L, Signal.OK);
+        check(
+            clean.score() == 0.0 && clean.grade() == FairPlayEnforcementEngine.Grade.PASS,
+            "restarted account recovers score=0.0 PASS, got=" + clean.score() + "/" + clean.grade());
+
+        // Seed another high-risk ban, then simulate restart where memory bucket is empty before unban.
+        FairPlayEnforcementEngine.Decision d2 =
+            restored.assessMonotonic(9001L, nowMs + 61_000L, Signal.issue(Signal.Kind.GEOMETRY, 90, 100.0, 1.0));
+        FairPlayRiskRegistry.persist(restarted, "poc2_cheater", 9001L, restored);
+        banId = FairPlayBanStore.enforceDecision(restarted, null, d2, "poc2_cheater", "", true);
+        check(banId > 0L, "second ban persisted before restart");
+      }
+
+      try (Database emptyBucketDb = new Database(dbPath.toString())) {
+        try (Connection conn = emptyBucketDb.open();
+            WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+          check(
+              FairPlayBanStore.unban(emptyBucketDb, conn, banId, "gm"),
+              "unban with explicit db and empty memory bucket succeeds");
+          txn.commit();
+        }
+        try (Connection conn = emptyBucketDb.open()) {
+          check(
+              AdminSupport.scalar(
+                      conn,
+                      "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key='poc2_cheater'")
+                  == 0L,
+              "empty-bucket unban still deletes persisted risk row atomically");
+        }
+
+        // Failure propagation: SQL error deleting risk row must propagate and roll back outer txn.
+        FairPlayEnforcementEngine eng3 =
+            FairPlayRiskRegistry.engineFor(emptyBucketDb, "poc2_rollback", 9002L, policy);
+        FairPlayEnforcementEngine.Decision d3 =
+            eng3.assessMonotonic(9002L, nowMs + 70_000L, Signal.issue(Signal.Kind.GEOMETRY, 90, 100.0, 1.0));
+        FairPlayRiskRegistry.persist(emptyBucketDb, "poc2_rollback", 9002L, eng3);
+        long rbBanId =
+            FairPlayBanStore.enforceDecision(emptyBucketDb, null, d3, "poc2_rollback", "", true);
+        try (Connection conn = emptyBucketDb.open();
+            var stmt = conn.createStatement()) {
+          stmt.execute(
+              "CREATE TRIGGER inject_risk_delete_fail BEFORE DELETE ON p9_fairplay_risk_state "
+                  + "BEGIN SELECT RAISE(ABORT, 'injected_risk_delete_failure'); END");
+        }
+        boolean propagated = false;
+        try (Connection conn = emptyBucketDb.open();
+            WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
+          FairPlayBanStore.unban(emptyBucketDb, conn, rbBanId, "gm");
+          txn.commit();
+        } catch (SQLException expected) {
+          propagated = expected.getMessage().contains("injected_risk_delete_failure");
+        }
+        check(propagated, "SQLException during same-connection risk delete propagates to caller");
+        check(
+            FairPlayBanStore.activeBan(emptyBucketDb, "poc2_rollback", 9002L, "") != null,
+            "outer transaction rollback keeps ban active when risk delete fails");
+        check(
+            FairPlayRiskRegistry.size(emptyBucketDb) >= 1,
+            "memory bucket preserved when persisted risk delete fails");
+      }
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyCharacterBanNormalizationAndValidation() throws Exception {
+    Path dir = Files.createTempDirectory("fp-char-norm-");
+    Path dbPath = dir.resolve("char-norm.sqlite");
+    EmbeddedChannel ch101 = new EmbeddedChannel();
+    EmbeddedChannel ch202 = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString())) {
+      long ban101;
+      long ban202;
+      try (Connection conn = db.open()) {
+        ban101 = FairPlayBanStore.ban(conn, "CHARACTER", "0101", 3600L, "leading_zero", "gm");
+        ban202 = FairPlayBanStore.ban(conn, "CHARACTER", "+202", 3600L, "plus_prefix", "gm");
+        check(ban101 > 0L && ban202 > 0L, "normalized CHARACTER bans persisted");
+
+        var rows101 =
+            AdminSupport.rows(conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", ban101);
+        var rows202 =
+            AdminSupport.rows(conn, "SELECT target_value FROM p9_fairplay_bans WHERE id=?", ban202);
+        check("101".equals(rows101.getFirst().get("target_value")), "0101 persisted as 101");
+        check("202".equals(rows202.getFirst().get("target_value")), "+202 persisted as 202");
+
+        for (String invalid : new String[] {"0", "-1", "abc", "101abc", "", "9223372036854775808"}) {
+          boolean rejected = false;
+          try {
+            FairPlayBanStore.ban(conn, "CHARACTER", invalid, 3600L, "bad_char", "gm");
+          } catch (IllegalArgumentException expected) {
+            rejected = true;
+          }
+          check(rejected, "invalid CHARACTER target rejected: " + invalid);
+        }
+        check(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_bans") == 2L,
+            "invalid CHARACTER targets wrote no DB rows");
+      }
+
+      check(
+          FairPlayBanStore.activeBan(db, "", 101L, "") != null,
+          "activeBan hits 101 for ban(CHARACTER, 0101)");
+      check(
+          FairPlayBanStore.activeBan(db, "", 202L, "") != null,
+          "activeBan hits 202 for ban(CHARACTER, +202)");
+
+      SessionManager sessions = new SessionManager();
+      Session s101 = newSession("char-101", 101, "acct101", 5101, ch101);
+      Session s202 = newSession("char-202", 202, "acct202", 5202, ch202);
+      sessions.add(s101);
+      sessions.add(s202);
+      check(
+          FairPlayBanStore.kickMatching(sessions, "CHARACTER", "0101") == 1
+              && s101.isRevoked()
+              && !ch101.isOpen(),
+          "kickMatching(CHARACTER, 0101) kicks character 101");
+      check(
+          FairPlayBanStore.kickMatching(sessions, "CHARACTER", "+202") == 1
+              && s202.isRevoked()
+              && !ch202.isOpen(),
+          "kickMatching(CHARACTER, +202) kicks character 202");
+      check(
+          FairPlayBanStore.kickMatching(sessions, "CHARACTER", "not_a_number") == 0,
+          "kickMatching ignores invalid CHARACTER target safely");
+    } finally {
+      ch101.close();
+      ch202.close();
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyLiveBanRecheckZeroAndNegativeImmediateDbLookup() throws Exception {
+    Path dir = Files.createTempDirectory("fp-recheck-zero-");
+    Path dbPath = dir.resolve("recheck-zero.sqlite");
+    String prevRecheck = System.getProperty("jfzr.p9.liveBanRecheckMs");
+    EmbeddedChannel ch0 = new EmbeddedChannel();
+    EmbeddedChannel chNeg = new EmbeddedChannel();
+    try (Database db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open()) {
+        FairPlayBanStore.ensureSchema(conn);
+      }
+      for (String propVal : new String[] {"0", "-5"}) {
+        System.setProperty("jfzr.p9.liveBanRecheckMs", propVal);
+        String acct = "ext_recheck_" + propVal.replace('-', 'n');
+        EmbeddedChannel ch = "0".equals(propVal) ? ch0 : chNeg;
+        Session session = newSession("recheck-" + propVal, 701, acct, 7701, ch);
+        try {
+          check(
+              FairPlayBanStore.checkLiveSessionBan(db, session) == null,
+              "initial live ban check is clean for liveBanRecheckMs=" + propVal);
+          long lookupsBefore = FairPlayBanStore.liveBanRecheckDbLookups();
+          try (Connection conn = db.open()) {
+            AdminSupport.update(
+                conn,
+                "INSERT INTO p9_fairplay_bans(created_at,expires_at,target_type,target_value,reason,actor,active) "
+                    + "VALUES(?,0,'ACCOUNT',?,'external_sql_ban','ext',1)",
+                System.currentTimeMillis() / 1000L,
+                acct);
+          }
+          Map<String, Object> hit = FairPlayBanStore.checkLiveSessionBan(db, session);
+          long lookupsAfter = FairPlayBanStore.liveBanRecheckDbLookups();
+          check(
+              hit != null && acct.equals(hit.get("target_value")),
+              "external SQL ban detected immediately on next packet when liveBanRecheckMs=" + propVal);
+          check(
+              lookupsAfter == lookupsBefore + 1L,
+              "liveBanRecheckMs=" + propVal + " performs DB lookup on every check");
+        } finally {
+          FairPlayBanStore.clearSessionRecheck(session);
+        }
+      }
+    } finally {
+      if (prevRecheck == null) {
+        System.clearProperty("jfzr.p9.liveBanRecheckMs");
+      } else {
+        System.setProperty("jfzr.p9.liveBanRecheckMs", prevRecheck);
+      }
+      ch0.close();
+      chNeg.close();
+      deleteTree(dir);
+    }
+  }
+
+  private static HttpResponse<String> postForm(
+      HttpClient httpClient, String url, String cookie, String csrf, String body) throws Exception {
+    var builder =
+        HttpRequest.newBuilder(URI.create(url))
+            .header("Content-Type", "application/x-www-form-urlencoded");
+    if (cookie != null && !cookie.isEmpty()) {
+      builder.header("Cookie", cookie);
+    }
+    if (csrf != null) {
+      builder.header("X-P9-CSRF", csrf);
+    }
+    return httpClient.send(
+        builder.POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+        HttpResponse.BodyHandlers.ofString());
+  }
+
+  private static String extractCookie(HttpResponse<String> response) {
+    String sc = response.headers().firstValue("Set-Cookie").orElse("");
+    int semi = sc.indexOf(';');
+    return semi > 0 ? sc.substring(0, semi) : sc;
+  }
+
+  private static String extractJsonString(String json, String key) {
+    String pat = "\"" + key + "\":\"";
+    int idx = json.indexOf(pat);
+    if (idx < 0) {
+      return null;
+    }
+    int start = idx + pat.length();
+    int end = json.indexOf('"', start);
+    return end < 0 ? null : json.substring(start, end);
+  }
+
   private static Session newSession(
       String id, int charId, String account, int serial, EmbeddedChannel channel) {
-    Session session = new Session(id, channel, null);
+    Session session = new Session(id, channel, org.jfzr.session.Stage.GAME);
     session.characterId(charId);
     session.account(account);
     session.playerSerial(serial);

@@ -128,6 +128,11 @@ public final class FairPlayRiskRegistry {
       return false;
     }
     String key = identityKey(account, characterId);
+    try {
+      deletePersistedRisk(db, key);
+    } catch (SQLException failure) {
+      log.warn("[FairPlay] 重置账号风险快照失败 key={}: {}", key, failure.getMessage());
+    }
     Bucket bucket = existingBucket(db);
     boolean removed = false;
     if (bucket != null) {
@@ -149,77 +154,66 @@ public final class FairPlayRiskRegistry {
         bucket.persistedKeys.remove(key);
       }
     }
-    if ((account != null && !account.isBlank()) || characterId > 0) {
-      removed |= resetKey(db, key);
-    }
-    deletePersistedRisk(db, key);
     return removed;
   }
 
-  private static void deletePersistedRisk(Database db, String key) {
-    if (db.isReadOnlySnapshot()) {
+  static void deletePersistedRisk(Connection conn, String key) throws SQLException {
+    deletePersistedRisk(conn, null, key);
+  }
+
+  private static void deletePersistedRisk(Connection conn, Database db, String key)
+      throws SQLException {
+    if (conn == null || key == null || key.isEmpty()) {
       return;
     }
-    try {
-      synchronized (writeLock(db)) {
-        try (Connection connection = db.open()) {
-          if (!hasRiskTable(db, connection)) {
-            return;
-          }
-          try (WriteTxn txn = WriteTxn.withFiveSecondWait(connection)) {
-            update(connection, "DELETE FROM p9_fairplay_risk_state WHERE account_key=?", key);
-            txn.commit();
-          }
+    if (db != null && db.isReadOnlySnapshot()) {
+      return;
+    }
+    boolean present = db != null ? hasRiskTable(db, conn) : scalar(conn, TABLE_PRESENCE_SQL) > 0;
+    if (!present) {
+      return;
+    }
+    update(conn, "DELETE FROM p9_fairplay_risk_state WHERE account_key=?", key);
+  }
+
+  private static void deletePersistedRisk(Database db, String key) throws SQLException {
+    if (db == null || db.isReadOnlySnapshot()) {
+      return;
+    }
+    synchronized (writeLock(db)) {
+      try (Connection connection = db.open()) {
+        if (!hasRiskTable(db, connection)) {
+          return;
+        }
+        try (WriteTxn txn = WriteTxn.withFiveSecondWait(connection)) {
+          update(connection, "DELETE FROM p9_fairplay_risk_state WHERE account_key=?", key);
+          txn.commit();
         }
       }
-    } catch (SQLException failure) {
-      log.warn("[FairPlay] 重置账号风险快照失败 key={}: {}", key, failure.getMessage());
     }
   }
 
-  static boolean resetByTarget(Database db, String targetType, String targetValue) {
-    if (db == null || targetType == null || targetValue == null) {
-      return false;
-    }
-    String type = targetType.trim().toUpperCase(Locale.ROOT);
-    String val = targetValue.trim();
-    if (val.isEmpty()) {
-      return false;
-    }
-    String key;
-    if ("ACCOUNT".equals(type)) {
-      key = val.toLowerCase(Locale.ROOT);
-    } else if ("CHARACTER".equals(type)) {
-      key = "char:" + val;
-    } else {
-      return false;
-    }
-    Bucket bucket = existingBucket(db);
-    if (bucket == null) {
-      return false;
-    }
-    synchronized (bucket) {
-      return bucket.entries.remove(key) != null;
-    }
-  }
-
-  static boolean resetTarget(Database db, String targetType, String targetValue) {
-    if (db == null || targetType == null || targetValue == null) {
-      return false;
-    }
-    String key = keyForTarget(targetType, targetValue);
-    return key != null && resetKey(db, key);
-  }
-
-  static boolean resetTargetForConnection(
-      Connection connection, String targetType, String targetValue) {
-    if (connection == null || targetType == null || targetValue == null) {
+  static boolean resetTarget(Connection conn, Database db, String targetType, String targetValue)
+      throws SQLException {
+    if ((conn == null && db == null) || targetType == null || targetValue == null) {
       return false;
     }
     String key = keyForTarget(targetType, targetValue);
     if (key == null) {
       return false;
     }
+    if (conn != null) {
+      deletePersistedRisk(conn, db, key);
+    } else {
+      deletePersistedRisk(db, key);
+    }
+    if (db != null) {
+      return clearMemoryKey(db, key);
+    }
+    return clearMemoryKeyForConnection(conn, key);
+  }
+
+  private static boolean clearMemoryKeyForConnection(Connection connection, String key) {
     Path connPath = sqlitePath(connection);
     if (connPath == null) {
       return false;
@@ -227,23 +221,22 @@ public final class FairPlayRiskRegistry {
     List<Database> matched = new ArrayList<>();
     synchronized (TABLE) {
       for (Database db : TABLE.keySet()) {
-        if (db != null && db.file() != null && connPath.equals(db.file().toAbsolutePath().normalize())) {
+        if (db != null
+            && db.file() != null
+            && connPath.equals(db.file().toAbsolutePath().normalize())) {
           matched.add(db);
         }
       }
     }
     boolean any = false;
     for (Database db : matched) {
-      any |= resetKey(db, key);
+      any |= clearMemoryKey(db, key);
     }
     return any;
   }
 
-  private static boolean resetKey(Database db, String key) {
-    Bucket bucket;
-    synchronized (TABLE) {
-      bucket = TABLE.get(db);
-    }
+  private static boolean clearMemoryKey(Database db, String key) {
+    Bucket bucket = existingBucket(db);
     if (bucket == null) {
       return false;
     }
@@ -252,7 +245,6 @@ public final class FairPlayRiskRegistry {
       removed = bucket.entries.remove(key);
       bucket.persistedKeys.remove(key);
     }
-    deletePersistedRisk(db, key);
     if (removed != null) {
       removed.engine.reset();
       return true;
@@ -328,8 +320,8 @@ public final class FairPlayRiskRegistry {
     }
     if ("CHARACTER".equals(type) && !value.isEmpty()) {
       try {
-        long charId = Long.parseLong(value);
-        return charId > 0 ? "char:" + charId : null;
+        long charId = Long.parseUnsignedLong(value);
+        return charId > 0L ? "char:" + charId : null;
       } catch (NumberFormatException ignored) {
         return null;
       }
