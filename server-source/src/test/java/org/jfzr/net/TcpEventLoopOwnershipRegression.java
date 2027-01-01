@@ -30,27 +30,45 @@ public final class TcpEventLoopOwnershipRegression {
 
   public static void main(String[] args) throws Exception {
     if (args.length != 1) {
-      throw new IllegalArgumentException("Use boss, worker, bound-port or quota-and-idle");
+      throw new IllegalArgumentException("Use boss, worker, bound-port, quota-and-idle or all");
+    }
+    if (args[0].equals("all")) {
+      checkBorrowedGroup(true);
+      checkBorrowedGroup(false);
+      checkEphemeralPort();
+      runQuotaAndIdleChecks();
+      return;
     }
     if (args[0].equals("bound-port")) {
       checkEphemeralPort();
       return;
     }
     if (args[0].equals("quota-and-idle")) {
-      checkQuotaLimits();
-      checkPerIpDisabledAndGlobalLimit();
-      checkQuotaRejectWarnRateLimitLoopback();
-      checkReadIdleAndHeartbeatLoopback();
-      checkSlowDripLoopback();
-      checkUnauthenticatedControlFramesLoopback();
-      checkWorldStatusQuotaIsolationLoopback();
-      checkWorldStatusMaxLifetimeLoopback();
+      runQuotaAndIdleChecks();
       return;
     }
     boolean boss = args[0].equals("boss");
     if (!boss && !args[0].equals("worker")) {
       throw new IllegalArgumentException("Unknown ownership case");
     }
+    checkBorrowedGroup(boss);
+  }
+
+  private static void runQuotaAndIdleChecks() throws Exception {
+    checkQuotaLimits();
+    checkPerIpDisabledAndGlobalLimit();
+    checkQuotaRejectWarnRateLimitLoopback();
+    checkGatewayStageLimitProtectsGameLoopback();
+    checkReadIdleAndHeartbeatLoopback();
+    checkSlowDripLoopback();
+    checkUnauthenticatedControlFramesLoopback();
+    checkWorldStatusQuotaIsolationLoopback();
+    checkWithHandlerFactoryWorldStatusIsolationLoopback();
+    checkWorldStatusMaxLifetimeLoopback();
+  }
+
+  private static void checkBorrowedGroup(boolean boss) throws Exception {
+    String label = boss ? "boss" : "worker";
     io.netty.channel.EventLoopGroup bossGroup = null;
     io.netty.channel.EventLoopGroup workerGroup = null;
     if (boss) {
@@ -64,7 +82,7 @@ public final class TcpEventLoopOwnershipRegression {
         subject.start();
       }
       if (supplied.isShuttingDown()) {
-        throw new AssertionError("listener stopped borrowed " + args[0]);
+        throw new AssertionError("listener stopped borrowed " + label);
       }
       int result = supplied.next().submit(() -> 41 + 1).get(3, TimeUnit.SECONDS);
       if (result != 42) {
@@ -73,7 +91,7 @@ public final class TcpEventLoopOwnershipRegression {
     } finally {
       TcpService.shutdownGroup(supplied);
     }
-    System.out.println("BORROWED " + args[0] + " retained and released by its owner");
+    System.out.println("BORROWED " + label + " retained and released by its owner");
   }
 
   private static void checkEphemeralPort() throws Exception {
@@ -139,20 +157,20 @@ public final class TcpEventLoopOwnershipRegression {
   private static void checkPerIpDisabledAndGlobalLimit() throws Exception {
     var sessions = new SessionManager();
     var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
-    var handler = new CountingHandler(Stage.GATEWAY);
+    var handler = new CountingHandler(Stage.GAME);
     var quota = new ConnectionQuota(2, 0);
     try (var service =
         new TcpService(
             "127.0.0.1",
             0,
-            Stage.GATEWAY,
+            Stage.GAME,
             handler,
             null,
             null,
             null,
             quota,
             TimeUnit.SECONDS.toMillis(10),
-            () -> new ConnectionHandler(sessions, codec, null, Stage.GATEWAY, handler))) {
+            () -> new ConnectionHandler(sessions, codec, null, Stage.GAME, handler))) {
       service.start();
       int port = service.port();
       try (var s1 = connect(port);
@@ -226,20 +244,22 @@ public final class TcpEventLoopOwnershipRegression {
       appender.list.clear();
       var clock = new AtomicLong(-1_000_000_000L);
       var clockSessions = new SessionManager();
-      var clockHandler = new CountingHandler(Stage.GATEWAY);
+      var clockHandler = new CountingHandler(Stage.GAME);
       var clockQuota = new ConnectionQuota(2, 2);
+      var clockRateLimiter = new ConnectionRateLimiter(100, 100);
       try (var service =
           new TcpService(
               "127.0.0.1",
               0,
-              Stage.GATEWAY,
+              Stage.GAME,
               clockHandler,
               null,
               null,
               null,
               clockQuota,
+              clockRateLimiter,
               TimeUnit.SECONDS.toMillis(10),
-              () -> new ConnectionHandler(clockSessions, codec, null, Stage.GATEWAY, clockHandler),
+              () -> new ConnectionHandler(clockSessions, codec, null, Stage.GAME, clockHandler),
               clock::get,
               TcpService.QUOTA_REJECT_WARN_WINDOW_NANOS)) {
         service.start();
@@ -292,6 +312,109 @@ public final class TcpEventLoopOwnershipRegression {
     return events.stream()
         .filter(e -> e.getLevel() == Level.WARN && e.getFormattedMessage().contains("拒绝超额连接"))
         .toList();
+  }
+
+  private static void checkGatewayStageLimitProtectsGameLoopback() throws Exception {
+    Logger tcpLogger = (Logger) LoggerFactory.getLogger(TcpService.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    tcpLogger.addAppender(appender);
+    var gwSessions = new SessionManager();
+    var gameSessions = new SessionManager();
+    var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+    var gwHandler = new CountingHandler(Stage.GATEWAY);
+    var gameHandler = new CountingHandler(Stage.GAME);
+    var sharedQuota = new ConnectionQuota(10, 10);
+    var rateLimiter = new ConnectionRateLimiter(100, 100);
+    require(sharedQuota.maxEntryStage() == 3, "expected maxEntryStage=3 for global=10");
+    try (var gwService =
+            new TcpService(
+                "127.0.0.1",
+                0,
+                Stage.GATEWAY,
+                gwHandler,
+                null,
+                null,
+                null,
+                sharedQuota,
+                rateLimiter,
+                TimeUnit.SECONDS.toMillis(10),
+                () -> new ConnectionHandler(gwSessions, codec, null, Stage.GATEWAY, gwHandler));
+        var gameService =
+            new TcpService(
+                "127.0.0.1",
+                0,
+                Stage.GAME,
+                gameHandler,
+                null,
+                null,
+                null,
+                sharedQuota,
+                rateLimiter,
+                TimeUnit.SECONDS.toMillis(10),
+                () -> new ConnectionHandler(gameSessions, codec, null, Stage.GAME, gameHandler))) {
+      gwService.start();
+      gameService.start();
+      List<Socket> gwSockets = new java.util.ArrayList<>();
+      List<Socket> gameSockets = new java.util.ArrayList<>();
+      try {
+        for (int i = 0; i < 3; i++) {
+          gwSockets.add(connect(gwService.port()));
+        }
+        await(
+            () ->
+                gwSessions.size() == 3
+                    && sharedQuota.activeGlobal() == 3
+                    && sharedQuota.activeEntryStage() == 3
+                    && gwHandler.connects.get() == 3,
+            "3 GATEWAY connections accepted");
+        try (var rejectedGw = connect(gwService.port())) {
+          rejectedGw.setSoTimeout(2000);
+          require(rejectedGw.getInputStream().read() == -1, "4th GATEWAY socket was not rejected");
+        }
+        require(gwHandler.connects.get() == 3, "rejected GATEWAY socket reached onConnect");
+        await(
+            () ->
+                quotaRejectWarns(appender.list).stream()
+                    .anyMatch(e -> e.getFormattedMessage().contains("reason=stage_limit")),
+            "stage_limit reject warn logged");
+
+        for (int i = 0; i < 7; i++) {
+          gameSockets.add(connect(gameService.port()));
+        }
+        await(
+            () ->
+                gameSessions.size() == 7
+                    && sharedQuota.activeGlobal() == 10
+                    && sharedQuota.activeEntryStage() == 3
+                    && gameHandler.connects.get() == 7,
+            "7 GAME connections accepted after GATEWAY stage_limit");
+        try (var rejectedGame = connect(gameService.port())) {
+          rejectedGame.setSoTimeout(2000);
+          require(rejectedGame.getInputStream().read() == -1, "8th GAME socket was not rejected at global_limit");
+        }
+        require(gameHandler.connects.get() == 7, "over-global GAME socket reached onConnect");
+      } finally {
+        for (Socket s : gwSockets) {
+          s.close();
+        }
+        for (Socket s : gameSockets) {
+          s.close();
+        }
+      }
+      await(
+          () ->
+              gwSessions.size() == 0
+                  && gameSessions.size() == 0
+                  && sharedQuota.activeGlobal() == 0
+                  && sharedQuota.activeEntryStage() == 0
+                  && sharedQuota.activeForIp("127.0.0.1") == 0,
+          "shared gateway/game quota permits released");
+      System.out.println("LOOPBACK gateway_stage_limit=3 game_protected=7 released=0");
+    } finally {
+      tcpLogger.detachAppender(appender);
+      appender.stop();
+    }
   }
 
   private static void checkReadIdleAndHeartbeatLoopback() throws Exception {
@@ -591,6 +714,74 @@ public final class TcpEventLoopOwnershipRegression {
             "isolated quota pools released");
       }
       System.out.println("LOOPBACK world_status_quota_isolated=true gateway_unblocked=true released=0");
+    } finally {
+      if (prevWsGlobal == null) {
+        System.clearProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL);
+      } else {
+        System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, prevWsGlobal);
+      }
+      if (prevWsPerIp == null) {
+        System.clearProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP);
+      } else {
+        System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP, prevWsPerIp);
+      }
+    }
+  }
+
+  private static void checkWithHandlerFactoryWorldStatusIsolationLoopback() throws Exception {
+    String prevWsGlobal = System.getProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL);
+    String prevWsPerIp = System.getProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP);
+    System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL, "4");
+    System.setProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_PER_IP, "4");
+    try {
+      var wsSessions = new SessionManager();
+      var codec = new FrameCodec(FrameCodec.Mode.FRAMED, 4096);
+      var wsHandler = new CountingHandler(Stage.WORLD_STATUS);
+      try (var wsService =
+          TcpService.withHandlerFactory(
+              "127.0.0.1",
+              0,
+              Stage.WORLD_STATUS,
+              wsHandler,
+              () -> new ConnectionHandler(wsSessions, codec, null, Stage.WORLD_STATUS, wsHandler))) {
+        require(
+            wsService.quota() == ConnectionQuota.worldStatus(),
+            "withHandlerFactory(WORLD_STATUS) must bind ConnectionQuota.worldStatus()");
+        require(
+            ConnectionQuota.worldStatus().maxEntryStage() == 4,
+            "WORLD_STATUS_SHARED must not apply 35% entry cap");
+        wsService.start();
+        List<Socket> sockets = new java.util.ArrayList<>();
+        try {
+          for (int i = 0; i < 4; i++) {
+            sockets.add(connect(wsService.port()));
+          }
+          await(
+              () ->
+                  wsSessions.size() == 4
+                      && ConnectionQuota.worldStatus().activeGlobal() == 4
+                      && ConnectionQuota.shared().activeGlobal() == 0
+                      && wsHandler.connects.get() == 4,
+              "withHandlerFactory WORLD_STATUS full 4/4 capacity");
+          try (var rejected = connect(wsService.port())) {
+            rejected.setSoTimeout(2000);
+            require(rejected.getInputStream().read() == -1, "5th WORLD_STATUS socket was not rejected");
+          }
+          require(wsHandler.connects.get() == 4, "rejected WORLD_STATUS socket reached onConnect");
+        } finally {
+          for (Socket s : sockets) {
+            s.close();
+          }
+        }
+        await(
+            () ->
+                wsSessions.size() == 0
+                    && ConnectionQuota.worldStatus().activeGlobal() == 0
+                    && ConnectionQuota.worldStatus().activeEntryStage() == 0
+                    && ConnectionQuota.worldStatus().activeForIp("127.0.0.1") == 0,
+            "withHandlerFactory WORLD_STATUS quota permits released");
+      }
+      System.out.println("LOOPBACK with_handler_factory_world_status_isolated=true full_capacity=4 released=0");
     } finally {
       if (prevWsGlobal == null) {
         System.clearProperty(ConnectionQuota.PROP_WORLD_STATUS_MAX_GLOBAL);
