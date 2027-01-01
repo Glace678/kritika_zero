@@ -209,6 +209,7 @@ public final class PackageGachaClaimRaceTest {
     ExecutorService pool = Executors.newFixedThreadPool(THREADS);
     Database db = new Database(dbPath.toString());
     try {
+      seedStockTablesForPeriodAndLevel(db, 4001, 60, 1000L);
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
       P12AttendanceRouletteService service = new P12AttendanceRouletteService(FIXED_CLOCK);
       P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);

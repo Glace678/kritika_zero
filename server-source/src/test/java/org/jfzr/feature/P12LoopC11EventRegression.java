@@ -311,8 +311,14 @@ public final class P12LoopC11EventRegression {
           wstrAndTierBody("EVT_PERIOD_1", 0)), "Result") == 1, "0x566E same CST business day rejected");
       check(queryGold(db, actorId) == 3250L, "duplicate claims did not change gold");
 
-      // 8. Cross 06:00 CST boundary -> reclaim succeeds on new business day.
+      // 8. Cross 06:00 CST boundary -> zero-online 0x0AC7 rejected by rollover guard; re-accumulating
+      //    120s on the new business day succeeds, while 0-second 0x566E succeeds immediately.
       clock.setInstant(ZonedDateTime.of(2026, 6, 2, 6, 0, 1, 0, CST).toInstant());
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+          wstrAndTierBody("EVT_ONTIME_1", 1)), "Result") == 1, "0x0AC7 next CST business day zero-online rejected");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_START_KEEP_CONNECTION_EVENT,
+          wstrBody("EVT_ONTIME_1")), "Result") == 0, "Day2 0x3243 restarted");
+      clock.advanceSeconds(120);
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
           wstrAndTierBody("EVT_ONTIME_1", 1)), "Result") == 0, "0x0AC7 next CST business day succeeds");
       check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REQUEST_PERIOD_EVENTS_REWARD,

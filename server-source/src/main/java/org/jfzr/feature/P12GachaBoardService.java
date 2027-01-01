@@ -27,6 +27,7 @@ import org.jfzr.feature.P12GachaBoardCodec.PickRequest;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L083_PackageGachaCasGuard;
 
 public final class P12GachaBoardService {
   public static final int DEFAULT_BOARD_SIZE = 16;
@@ -125,6 +126,7 @@ public final class P12GachaBoardService {
               + "reward_level INTEGER NOT NULL, item_id TEXT NOT NULL, "
               + "item_stack_count INTEGER NOT NULL, grant_mode TEXT NOT NULL, created_at INTEGER NOT NULL)");
     }
+    L083_PackageGachaCasGuard.ensureGachaLedgerUniqueIndex(connection);
   }
 
   /** 0xE93B GetGachaBoard: read-only board query; never mutates the database. */
@@ -234,8 +236,8 @@ public final class P12GachaBoardService {
     CellEntry cell = board.cells().get(chosenIndex);
     List<InventorySlotSync> synced = new ArrayList<>();
     synced.addAll(deductTicketInTx(conn, characterId, rejection));
-    int nextMask = board.openedMask() | (1 << chosenIndex);
-    updateOpenedMaskInTx(conn, characterId, eventId, nextMask, now);
+    L083_PackageGachaCasGuard.casOpenGachaCell(
+        conn, characterId, eventId, board.resetCount(), chosenIndex, now);
     String grantMode = grantRewardInTx(conn, characterId, cell, rejection, synced);
     recordRewardLedgerInTx(conn, characterId, eventId, board.resetCount(), cell, grantMode, now, rejection);
     return new PickOutcome(cell, synced);
@@ -432,20 +434,6 @@ public final class P12GachaBoardService {
       stmt.setInt(7, board.maxResetCount());
       stmt.setString(8, P12GachaBoardCodec.encodeCellsJson(board.cells()));
       stmt.setLong(9, now);
-      stmt.executeUpdate();
-    }
-  }
-
-  private static void updateOpenedMaskInTx(
-      Connection conn, int characterId, String eventId, int openedMask, long now) throws SQLException {
-    String sql =
-        "UPDATE " + TABLE_BOARD + " SET opened_mask = ?, updated_at = ? "
-            + "WHERE character_id = ? AND event_id = ?";
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setInt(1, openedMask);
-      stmt.setLong(2, now);
-      stmt.setInt(3, characterId);
-      stmt.setString(4, eventId);
       stmt.executeUpdate();
     }
   }
