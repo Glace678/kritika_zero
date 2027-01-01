@@ -157,6 +157,67 @@ public final class ToughnessRegression {
     registerBoundsFallback();
   }
 
+  private static void nativeImmunityAndBasicCap() {
+    var fullImmuneFields =
+        Map.of(
+            "TG_PhysicalDmgRate_SLASH", "0",
+            "TG_PhysicalDmgRate_SMASH", "0",
+            "TG_PhysicalDmgRate_PIERCE", "0",
+            "TG_ElementalDmgRate_DARK", "0",
+            "TG_ElementalDmgRate_ICE", "0",
+            "TG_ElementalDmgRate_FIRE", "0",
+            "TG_ElementalDmgRate_POISON", "0",
+            "TG_ElementalDmgRate_ELEC", "0");
+    var fullImmuneBoss = ToughnessEngine.fixture(POLICY, 501, 250, true, fullImmuneFields);
+    long t = 1_000_000_000L;
+    for (int i = 0; i < 3; i++) {
+      fullImmuneBoss.accepted(501, null, 1.0, false, t + i * HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS);
+    }
+    var fullSnap = fullImmuneBoss.snapshot(501, t + 3 * HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS);
+    check(fullSnap != null && fullSnap.current() == 250.0 && !fullSnap.broken(),
+        "全物理/元素免疫原生 Boss 受 3 次 1 HP 普攻后韧性保持满值且不破防");
+
+    var physFullImmune =
+        Map.of(
+            "TG_PhysicalDmgRate_SLASH", "0",
+            "TG_PhysicalDmgRate_SMASH", "0",
+            "TG_PhysicalDmgRate_PIERCE", "0");
+    var noneHit = new ToughnessEngine.Hit(51, 0, 1.0, 10, "NONE", "NONE", ToughnessEngine.HitType.BASIC, false);
+    check(ToughnessDamageFormula.nativeLoss(physFullImmune, noneHit) == 0.0,
+        "全物理免疫目标对仅含 NONE 的空属性命中削韧应为 0");
+
+    var doubleNegative = Map.of("TG_ElementalDmgRate_FIRE", "-1.0", "TG_ElementalDmgRate_ICE", "-1.0");
+    var fireIceSkill =
+        new ToughnessEngine.Hit(52, 0, 1.0, 100, "FIRE ICE", "NONE", ToughnessEngine.HitType.SKILL, false);
+    check(ToughnessDamageFormula.nativeLoss(doubleNegative, fireIceSkill) == 0.0,
+        "双负属性标签 FIRE ICE 必须短路为 0 而非负负得正");
+    var negBoss = ToughnessEngine.fixture(POLICY, 502, 300, true, doubleNegative);
+    check(!negBoss.hit(502, fireIceSkill, t), "双负属性标签 FIRE ICE 技能命中应返回 false");
+    check(negBoss.snapshot(502, t).current() == 300.0, "双负属性标签 FIRE ICE 命中后韧性不变");
+
+    var mixedNegative = Map.of("TG_ElementalDmgRate_FIRE", "-1.0", "TG_ElementalDmgRate_ICE", "2.0");
+    check(ToughnessDamageFormula.nativeLoss(mixedNegative, fireIceSkill) == 0.0,
+        "含任一负倍率的多属性标签必须短路为 0");
+
+    var plainNativeBoss = ToughnessEngine.fixture(POLICY, 503, 250, true, Map.of());
+    for (int i = 0; i < 3; i++) {
+      plainNativeBoss.accepted(503, null, 1.0, false, t + i * HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS);
+    }
+    var plainSnap = plainNativeBoss.snapshot(503, t + 3 * HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS);
+    check(plainSnap != null && Math.abs(plainSnap.current() - 247.0) < 1e-9 && !plainSnap.broken(),
+        "无免疫表原生 Boss 受 3 次 1 HP 普攻应按实际伤害封顶为 3.0 而非 300.0 破防");
+    plainNativeBoss.accepted(503, null, 500.0, false, t + 4 * HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS);
+    var highSnap = plainNativeBoss.snapshot(503, t + 4 * HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS);
+    check(highSnap != null && Math.abs(highSnap.current() - 147.0) < 1e-9,
+        "高伤害普攻仍受原生公式 100.0 上限约束");
+
+    var singleFireImmune = Map.of("TG_ElementalDmgRate_FIRE", "0.0");
+    var purePhysical =
+        new ToughnessEngine.Hit(53, 0, 1.0, 50, "NONE", "SMASH", ToughnessEngine.HitType.SKILL, false);
+    check(ToughnessDamageFormula.nativeLoss(singleFireImmune, purePhysical) == 100.0,
+        "仅单属性火免疫目标对无元素物理技能保持正常削韧");
+  }
+
   private static void registerBoundsFallback() throws Exception {
     Path dir = Files.createTempDirectory("toughness-register-bounds-");
     try {
@@ -618,6 +679,7 @@ public final class ToughnessRegression {
     lifecycle();
     nativeElementalAndNullSafety();
     immunityArmorAndDurationBounds();
+    nativeImmunityAndBasicCap();
     wraparound();
     batch();
     tuning();

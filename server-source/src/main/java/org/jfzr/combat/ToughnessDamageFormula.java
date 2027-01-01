@@ -5,6 +5,7 @@
 
 package org.jfzr.combat;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import org.jfzr.balance.SingleplayerBalanceProfile.FeedbackTuning;
@@ -12,6 +13,21 @@ import org.jfzr.combat.ToughnessEngine.Hit;
 import org.jfzr.combat.ToughnessEngine.HitType;
 
 final class ToughnessDamageFormula {
+  private static final String ELEMENTAL_PREFIX = "TG_ElementalDmgRate_";
+  private static final String PHYSICAL_PREFIX = "TG_PhysicalDmgRate_";
+  private static final List<String> ELEMENTAL_KEYS =
+      List.of(
+          "TG_ElementalDmgRate_DARK",
+          "TG_ElementalDmgRate_ICE",
+          "TG_ElementalDmgRate_FIRE",
+          "TG_ElementalDmgRate_POISON",
+          "TG_ElementalDmgRate_ELEC");
+  private static final List<String> PHYSICAL_KEYS =
+      List.of(
+          "TG_PhysicalDmgRate_SLASH",
+          "TG_PhysicalDmgRate_SMASH",
+          "TG_PhysicalDmgRate_PIERCE");
+
   private ToughnessDamageFormula() {}
 
   static double typeFactor(FeedbackTuning feedbackTuning, HitType type) {
@@ -23,24 +39,69 @@ final class ToughnessDamageFormula {
     };
   }
 
+  private static double emptyAttributeRate(Map<String, String> values, String prefix) {
+    if (values == null || values.isEmpty()) {
+      return 1.0;
+    }
+    List<String> requiredKeys;
+    if (ELEMENTAL_PREFIX.equals(prefix)) {
+      requiredKeys = ELEMENTAL_KEYS;
+    } else if (PHYSICAL_PREFIX.equals(prefix)) {
+      requiredKeys = PHYSICAL_KEYS;
+    } else {
+      return 1.0;
+    }
+    for (String key : requiredKeys) {
+      String raw = values.get(key);
+      if (raw == null || raw.isBlank()) {
+        return 1.0;
+      }
+      if (ToughnessCatalog.number(values, key, 1.0) > 0.0) {
+        return 1.0;
+      }
+    }
+    for (Map.Entry<String, String> entry : values.entrySet()) {
+      if (!entry.getKey().startsWith(prefix)) {
+        continue;
+      }
+      String raw = entry.getValue();
+      if (raw == null || raw.isBlank()) {
+        continue;
+      }
+      if (ToughnessCatalog.number(values, entry.getKey(), 1.0) > 0.0) {
+        return 1.0;
+      }
+    }
+    return 0.0;
+  }
+
   private static double attributeRate(Map<String, String> values, String prefix, String names) {
     if (names == null || names.isBlank()) {
-      return 1;
+      return emptyAttributeRate(values, prefix);
     }
-    double rate = 1;
+    double rate = 1.0;
+    boolean hasAttribute = false;
     for (String token : names.trim().split("\\s+")) {
       if (token.isEmpty() || token.equalsIgnoreCase("NONE")) {
         continue;
       }
-      rate *= ToughnessCatalog.number(values, prefix + token.toUpperCase(Locale.ROOT), 1);
+      hasAttribute = true;
+      double factor = ToughnessCatalog.number(values, prefix + token.toUpperCase(Locale.ROOT), 1.0);
+      if (!Double.isFinite(factor) || factor <= 0.0) {
+        return 0.0;
+      }
+      rate *= factor;
+    }
+    if (!hasAttribute) {
+      return emptyAttributeRate(values, prefix);
     }
     return rate;
   }
 
   static double nativeLoss(Map<String, String> values, Hit hit) {
     double amount = hit.skillRate() * 100;
-    amount *= attributeRate(values, "TG_ElementalDmgRate_", hit.element());
-    amount *= attributeRate(values, "TG_PhysicalDmgRate_", hit.physical());
+    amount *= attributeRate(values, ELEMENTAL_PREFIX, hit.element());
+    amount *= attributeRate(values, PHYSICAL_PREFIX, hit.physical());
     if (!Double.isFinite(amount) || amount <= 0) {
       return 0;
     }
