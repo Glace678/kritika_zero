@@ -325,14 +325,32 @@ public final class NativeItemCodec {
       String secondarySocketShapeId,
       String primaryJewelId,
       String secondaryJewelId,
-      P12ItemWireHelper.StarEngraveData starEngraveData) {
-    public static final ItemExtensions EMPTY = new ItemExtensions("", "", "", "", null);
+      P12ItemWireHelper.StarEngraveData starEngraveData,
+      List<Map<String, Object>> eventOptions) {
+    public static final ItemExtensions EMPTY =
+        new ItemExtensions("", "", "", "", null, List.of());
 
     public ItemExtensions {
       primarySocketShapeId = primarySocketShapeId == null ? "" : primarySocketShapeId;
       secondarySocketShapeId = secondarySocketShapeId == null ? "" : secondarySocketShapeId;
       primaryJewelId = primaryJewelId == null ? "" : primaryJewelId;
       secondaryJewelId = secondaryJewelId == null ? "" : secondaryJewelId;
+      eventOptions = eventOptions == null ? List.of() : List.copyOf(eventOptions);
+    }
+
+    public ItemExtensions(
+        String primarySocketShapeId,
+        String secondarySocketShapeId,
+        String primaryJewelId,
+        String secondaryJewelId,
+        P12ItemWireHelper.StarEngraveData starEngraveData) {
+      this(
+          primarySocketShapeId,
+          secondarySocketShapeId,
+          primaryJewelId,
+          secondaryJewelId,
+          starEngraveData,
+          List.of());
     }
 
     public boolean hasSocketShapes() {
@@ -401,9 +419,10 @@ public final class NativeItemCodec {
               .toList());
 
       for (String text : List.of("EnhanceFactors", "IncreaseStatusList", "Categories",
-          "EventOptions", "SpecialEventOptions", "IdentifiedOptions", "Essences", "DyePartColors")) {
+          "SpecialEventOptions", "IdentifiedOptions", "Essences", "DyePartColors")) {
         orderedLookup.put(text, List.of());
       }
+      orderedLookup.put("EventOptions", ext.eventOptions());
       orderedLookup.put("Enchants", enchants == null ? List.of() : List.copyOf(enchants));
       orderedLookup.put("EnhanceLevel", Long.valueOf(0L));
 

@@ -23,6 +23,7 @@ import org.jfzr.economy.EnchantService;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.feature.JewelSocketService;
+import org.jfzr.feature.ReforgeDiceService;
 import org.jfzr.feature.StarEngraveService;
 
 public final class InventoryItemBusiness {
@@ -72,13 +73,27 @@ public final class InventoryItemBusiness {
 
   public record P12Batch(
       Map<Long, JewelSocketService.ItemSocketState> sockets,
-      Map<Long, P12ItemWireHelper.StarEngraveData> starEngraves) {
-    public static final P12Batch EMPTY = new P12Batch(Map.of(), Map.of());
+      Map<Long, P12ItemWireHelper.StarEngraveData> starEngraves,
+      Map<Long, Map<Integer, String>> diceEventOptions) {
+    public static final P12Batch EMPTY = new P12Batch(Map.of(), Map.of(), Map.of());
+
+    public P12Batch {
+      sockets = sockets == null ? Map.of() : sockets;
+      starEngraves = starEngraves == null ? Map.of() : starEngraves;
+      diceEventOptions = diceEventOptions == null ? Map.of() : diceEventOptions;
+    }
+
+    public P12Batch(
+        Map<Long, JewelSocketService.ItemSocketState> sockets,
+        Map<Long, P12ItemWireHelper.StarEngraveData> starEngraves) {
+      this(sockets, starEngraves, Map.of());
+    }
 
     NativeItemCodec.ItemExtensions forItem(long inventoryRowId) {
       JewelSocketService.ItemSocketState sock = sockets.get(inventoryRowId);
       P12ItemWireHelper.StarEngraveData star = starEngraves.get(inventoryRowId);
-      return toExtensions(sock, star);
+      Map<Integer, String> diceOpts = diceEventOptions.get(inventoryRowId);
+      return toExtensions(sock, star, diceOpts);
     }
   }
 
@@ -101,7 +116,8 @@ public final class InventoryItemBusiness {
     }
     return new P12Batch(
         JewelSocketService.loadCharacterSocketStates(connection, characterId),
-        StarEngraveService.loadCharacterStarEngraveData(connection, characterId));
+        StarEngraveService.loadCharacterStarEngraveData(connection, characterId),
+        ReforgeDiceService.loadCharacterDiceEventOptions(connection, characterId));
   }
 
   public static Map<String, Object> empty() {
@@ -245,12 +261,20 @@ public final class InventoryItemBusiness {
         JewelSocketService.loadItemSocketStateByRowId(connection, inventoryRowId).orElse(null);
     P12ItemWireHelper.StarEngraveData star =
         StarEngraveService.loadStarEngraveDataByRowId(connection, inventoryRowId).orElse(null);
-    return toExtensions(sock, star);
+    Map<Integer, String> diceOpts =
+        ReforgeDiceService.loadDiceEventOptionsByRowId(connection, inventoryRowId);
+    return toExtensions(sock, star, diceOpts);
   }
 
   private static NativeItemCodec.ItemExtensions toExtensions(
-      JewelSocketService.ItemSocketState sock, P12ItemWireHelper.StarEngraveData star) {
-    if (sock == null && star == null) {
+      JewelSocketService.ItemSocketState sock,
+      P12ItemWireHelper.StarEngraveData star,
+      Map<Integer, String> diceOpts) {
+    List<Map<String, Object>> eventOptions =
+        (diceOpts == null || diceOpts.isEmpty())
+            ? List.of()
+            : ReforgeDiceService.toWireEventOptions(diceOpts);
+    if (sock == null && star == null && eventOptions.isEmpty()) {
       return NativeItemCodec.ItemExtensions.EMPTY;
     }
     return new NativeItemCodec.ItemExtensions(
@@ -258,7 +282,8 @@ public final class InventoryItemBusiness {
         sock == null ? "" : sock.secondarySocketShapeId(),
         sock == null ? "" : sock.primaryJewelId(),
         sock == null ? "" : sock.secondaryJewelId(),
-        star);
+        star,
+        eventOptions);
   }
 
   private static Map<String, Float> readEnhanceFactors(Connection connection, long instance)

@@ -96,4 +96,28 @@ final class ReforgeDiceSchema {
     }
     return Collections.unmodifiableMap(result);
   }
+
+  static Map<Integer, String> loadDiceEventOptionsByInstanceId(
+      Connection connection, long instanceId) throws SQLException {
+    if (connection == null || instanceId <= 0L
+        || !TradeModels.tableExists(connection, "p12_dice_reforge_state")) {
+      return Map.of();
+    }
+    String sql =
+        "SELECT option_slot, event_option_id FROM p12_dice_reforge_state "
+            + "WHERE instance_id = ? ORDER BY option_slot ASC";
+    LinkedHashMap<Integer, String> result = new LinkedHashMap<>();
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, instanceId);
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          String optionId = rows.getString(2);
+          if (optionId != null && !optionId.isBlank()) {
+            result.put(rows.getInt(1), optionId);
+          }
+        }
+      }
+    }
+    return result.isEmpty() ? Map.of() : Collections.unmodifiableMap(result);
+  }
 }
