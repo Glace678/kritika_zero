@@ -7,7 +7,9 @@ package org.jfzr.zenith;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.jfzr.physics.navigation.ConstrainedDelaunay;
 import org.jfzr.physics.navigation.Funnel;
@@ -16,6 +18,7 @@ import org.jfzr.physics.navigation.NavigationMesh.Edge;
 import org.jfzr.physics.navigation.NavigationMesh.Triangle;
 import org.jfzr.physics.navigation.PathSafety;
 import org.jfzr.physics.navigation.Point2;
+import org.jfzr.physics.navigation.TerrainNavigation;
 import org.jfzr.physics.navigation.WaterNavigation;
 
 public final class L039FunnelCorridorTest {
@@ -29,6 +32,7 @@ public final class L039FunnelCorridorTest {
         rejectNullAndExistingInvalidCorridors();
         verifySingleTriangleCorridor();
         verifySimpleMultiSegmentAndDoglegCorridors();
+        verifyWaterNavigationDryWetBoundaryCorridorIsSimple();
         System.out.println("L039FunnelCorridorTest PASS");
     }
 
@@ -155,6 +159,35 @@ public final class L039FunnelCorridorTest {
             "Dogleg corridor must turn at reflex corner (2, 2): " + pulled);
         require(PathSafety.hasClearance(doglegMesh, pulled, 0),
             "Pulled dogleg path must remain inside walkable domain");
+    }
+
+    private static void verifyWaterNavigationDryWetBoundaryCorridorIsSimple() {
+        TerrainNavigation.Tile shallowTile = new TerrainNavigation.Tile(point(0, 0), point(10, 10));
+        TerrainNavigation.Tile dryTile = new TerrainNavigation.Tile(point(0, 10), point(10, 20));
+        WaterNavigation.Surface shallowWater = new WaterNavigation.Surface(1.0, 10.0, 2.0);
+        WaterNavigation.Surface dryLand = new WaterNavigation.Surface(0.0, 0.0, 2.0);
+        TerrainNavigation terrain = TerrainNavigation.fromCells(List.of(
+            new TerrainNavigation.Cell(shallowTile, shallowWater),
+            new TerrainNavigation.Cell(dryTile, dryLand)));
+
+        Point2 start = point(1.0, 9.5);
+        Point2 goal = point(8.0, 9.5);
+        List<WaterNavigation.Route> routes = terrain.route(start, goal, 1.0, 2.0, 0.0);
+        require(!routes.isEmpty(), "Dry/shallow-water boundary query must return at least one route");
+
+        NavigationMesh traversable = terrain.traversableMesh(2.0);
+        for (WaterNavigation.Route route : routes) {
+            Set<Triangle> seen = HashSet.newHashSet(route.corridor().size());
+            for (Triangle face : route.corridor()) {
+                require(seen.add(face),
+                    "WaterNavigation corridor must not repeat triangles: " + route.corridor());
+            }
+            require(route.path().getFirst().equals(start) && route.path().getLast().equals(goal),
+                "Route path endpoints must match query: " + route.path());
+            List<Point2> pulled = Funnel.pull(route.corridor(), start, goal);
+            require(PathSafety.hasClearance(traversable, pulled, 0.0),
+                "Funnel-pulled path must pass PathSafety clearance: " + pulled);
+        }
     }
 
     private static void reject(Runnable operation, String message) {
