@@ -173,7 +173,8 @@ public final class BankSync {
       throw new IllegalArgumentException("Invalid IsTransportToAcBank flag");
     }
 
-    var snap = bank.putItemWithSnapshot(owner, fromTab, fromSlot, count, toCat, toPage, toSlot);
+    var snap =
+        bank.putItemWithSnapshot(owner, fromTab, fromSlot, count, toCat, toPage, toSlot, true);
     var res = snap.result();
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(
@@ -207,7 +208,8 @@ public final class BankSync {
         fromSlot = (int) packetReader3.u32(),
         count = (int) packetReader3.u32();
     int toTab = (int) packetReader3.u32(), toSlot = (int) packetReader3.u32();
-    var snap = bank.takeItemWithSnapshot(owner, fromCat, fromPage, fromSlot, count, toTab, toSlot);
+    var snap =
+        bank.takeItemWithSnapshot(owner, fromCat, fromPage, fromSlot, count, toTab, toSlot, true);
     var res = snap.result();
     if (EconomySession.same(clientSession, owner)) {
       ctx.sendPacket(clientSession, new Packet(60812, res.bagDefinition()));
