@@ -12,13 +12,18 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.economy.TradeTransactionService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12ConditionalS2cCodec;
+import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class L067_TradeBilateralSyncGuard {
+  private static final Logger log = LoggerFactory.getLogger(L067_TradeBilateralSyncGuard.class);
   public static final int S2C_TRADE_CANCEL = 15596;
   public static final int S2C_TRADE_BEGIN = 21893;
   public static final int S2C_TRADE_BEGIN_RESULT = 26749;
@@ -224,16 +229,45 @@ public final class L067_TradeBilateralSyncGuard {
       throw new IllegalArgumentException("DiaFee cannot exceed totalGrossDia");
     }
     long diaToGive = totalGrossDia - diaFee;
+    Map<String, Object> fields = buildSecondConfirmFields(confirmerName, diaToGive, diaFee);
+    List<PeerPushCommand> pushes =
+        buildPeerPush(peerCharacterId, S2C_TRADE_SECOND_CONFIRM, fields, SyncDirective.BOTH);
+    return new BilateralSyncPlan(
+        TradeOp.SECOND_CONFIRM, actorCharacterId, fields, SyncDirective.BOTH, pushes);
+  }
+
+  public static BilateralSyncPlan planSecondConfirmBilateral(
+      long actorCharacterId,
+      long peerCharacterId,
+      String confirmerName,
+      long actorOfferedDia,
+      long peerOfferedDia) {
+    if (actorOfferedDia < 0L || peerOfferedDia < 0L) {
+      throw new IllegalArgumentException("Offered Dia values must be non-negative");
+    }
+    long actorIncomingFee = TradeTransactionService.calculateDiaFee(peerOfferedDia);
+    long actorNetDia = peerOfferedDia - actorIncomingFee;
+    long peerIncomingFee = TradeTransactionService.calculateDiaFee(actorOfferedDia);
+    long peerNetDia = actorOfferedDia - peerIncomingFee;
+    Map<String, Object> actorFields =
+        buildSecondConfirmFields(confirmerName, actorNetDia, actorIncomingFee);
+    Map<String, Object> peerFields =
+        buildSecondConfirmFields(confirmerName, peerNetDia, peerIncomingFee);
+    List<PeerPushCommand> pushes =
+        buildPeerPush(peerCharacterId, S2C_TRADE_SECOND_CONFIRM, peerFields, SyncDirective.BOTH);
+    return new BilateralSyncPlan(
+        TradeOp.SECOND_CONFIRM, actorCharacterId, actorFields, SyncDirective.BOTH, pushes);
+  }
+
+  private static Map<String, Object> buildSecondConfirmFields(
+      String confirmerName, long diaToGive, long diaFee) {
     Map<String, Object> fields = new LinkedHashMap<>();
     fields.put("Confirmer", safeName(confirmerName));
     fields.put("Result", 0);
     fields.put("DiaToGive", clampU32(diaToGive));
     fields.put("DiaFee", clampU32(diaFee));
     validateSecondConfirmOverrides(fields);
-    List<PeerPushCommand> pushes =
-        buildPeerPush(peerCharacterId, S2C_TRADE_SECOND_CONFIRM, fields, SyncDirective.BOTH);
-    return new BilateralSyncPlan(
-        TradeOp.SECOND_CONFIRM, actorCharacterId, fields, SyncDirective.BOTH, pushes);
+    return fields;
   }
 
   public static BilateralSyncPlan planCancel(long actorCharacterId, long peerCharacterId) {
@@ -261,33 +295,129 @@ public final class L067_TradeBilateralSyncGuard {
       validateSecondConfirmOverrides(plan.actorOverrides());
     }
     overrides.putAll(plan.actorOverrides());
-    if (plan.actorSync().needGoldSync()) {
-      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-    }
-    if (plan.actorSync().needInventorySync()) {
-      overrides.put(TRADE_INVENTORY_SYNC_FLAG_KEY, Boolean.TRUE);
-    }
+    applySyncFlags(plan.actorSync(), overrides);
     overrides.put(TRADE_BILATERAL_PLAN_KEY, plan);
+  }
+
+  public static void applyPeerPushToOverrides(
+      PeerPushCommand push, Map<String, Object> peerOverrides) {
+    Objects.requireNonNull(push, "push");
+    Objects.requireNonNull(peerOverrides, "peerOverrides");
+    if (push.s2cOpcode() == S2C_TRADE_SECOND_CONFIRM) {
+      validateSecondConfirmOverrides(push.payloadFields());
+    }
+    peerOverrides.putAll(push.payloadFields());
+    applySyncFlags(push.peerSync(), peerOverrides);
+  }
+
+  private static void applySyncFlags(SyncDirective sync, Map<String, Object> target) {
+    if (sync.needGoldSync()) {
+      target.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+    }
+    if (sync.needInventorySync()) {
+      target.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, Boolean.TRUE);
+      target.put(TRADE_INVENTORY_SYNC_FLAG_KEY, Boolean.TRUE);
+    }
   }
 
   public static int dispatchPeerPushes(
       BilateralSyncPlan plan, P12SocialService.SocialPacketPusher pusher) {
+    return dispatchPeerPushes(plan, pusher, null);
+  }
+
+  public static int dispatchPeerPushes(
+      BilateralSyncPlan plan,
+      P12SocialService.SocialPacketPusher pusher,
+      P12SocialService.SocialPresenceLookup presenceLookup) {
     if (plan == null || pusher == null || plan.peerPushes().isEmpty()) {
       return 0;
     }
     int sent = 0;
     for (PeerPushCommand push : plan.peerPushes()) {
-      if (push.peerCharacterId() <= 0L || push.peerCharacterId() > Integer.MAX_VALUE) {
-        continue;
+      if (dispatchSinglePush(push, pusher, presenceLookup)) {
+        sent++;
       }
-      if (!P12BinaryWireCodec.supportsS2c(push.s2cOpcode())) {
-        continue;
-      }
-      Packet encoded = P12BinaryWireCodec.encodeS2c(push.s2cOpcode(), push.payloadFields());
-      pusher.pushToCharacter((int) push.peerCharacterId(), encoded.opcode(), encoded.body());
-      sent++;
     }
     return sent;
+  }
+
+  private static boolean dispatchSinglePush(
+      PeerPushCommand push,
+      P12SocialService.SocialPacketPusher pusher,
+      P12SocialService.SocialPresenceLookup presenceLookup) {
+    if (push.peerCharacterId() <= 0L || push.peerCharacterId() > Integer.MAX_VALUE) {
+      return false;
+    }
+    int peerCharId = (int) push.peerCharacterId();
+    if (presenceLookup != null && presenceLookup.findOnlineCharacter(peerCharId).isEmpty()) {
+      return false;
+    }
+    try {
+      Packet encoded = encodePeerPush(push);
+      if (encoded == null) {
+        return false;
+      }
+      pusher.pushToCharacter(peerCharId, encoded.opcode(), encoded.body());
+      return true;
+    } catch (RuntimeException failure) {
+      log.warn("[trade] peer push degraded char={} op=0x{}: {}",
+          peerCharId, Integer.toHexString(push.s2cOpcode()), failure.getMessage());
+      return false;
+    }
+  }
+
+  public static long offeredDiaForCharacter(
+      List<TradeModels.TradeCurrency> currencies, long characterId) {
+    if (currencies == null || characterId <= 0L) {
+      return 0L;
+    }
+    long total = 0L;
+    for (TradeModels.TradeCurrency row : currencies) {
+      if (row != null && row.ownerId() == characterId && "DIA".equals(row.asset())) {
+        total += Math.max(0L, row.amount());
+      }
+    }
+    return total;
+  }
+
+  private static int resolvePutItemHash(Map<String, Object> fields, long itemUid, int qty) {
+    int itemHash = readIntField(fields, "ItemHash", 0);
+    if (itemHash == 0 && (itemUid != 0L || qty > 0)) {
+      int derived = (int) (itemUid & 0x7FFF_FFFFL);
+      return derived == 0 ? 1 : derived;
+    }
+    return itemHash;
+  }
+
+  public static Packet encodePeerPush(PeerPushCommand push) {
+    Objects.requireNonNull(push, "push");
+    int opcode = push.s2cOpcode();
+    if (P12BinaryWireCodec.supportsS2c(opcode)) {
+      return P12BinaryWireCodec.encodeS2c(opcode, push.payloadFields());
+    }
+    if (opcode == S2C_TRADE_PUT_ITEM) {
+      Map<String, Object> fields = push.payloadFields();
+      int result = readIntField(fields, "Result", 0);
+      int slot = readIntField(fields, "Slot", 0);
+      int qty = readIntField(fields, "Quantity", 1);
+      long itemUid = readLongField(fields, "ItemUid", 0L);
+      int itemHash = resolvePutItemHash(fields, itemUid, qty);
+      P12ItemWireHelper.ItemData item =
+          P12ItemWireHelper.ItemData.basic(itemHash, itemUid, qty, "", 0.0F, 0.0F);
+      return P12ConditionalS2cCodec.encodeItemResult(
+          S2C_TRADE_PUT_ITEM, new P12ConditionalS2cCodec.ItemResultData(result, item, 0L, slot));
+    }
+    return null;
+  }
+
+  private static int readIntField(Map<String, Object> fields, String key, int fallback) {
+    Object val = fields.get(key);
+    return val instanceof Number num ? num.intValue() : fallback;
+  }
+
+  private static long readLongField(Map<String, Object> fields, String key, long fallback) {
+    Object val = fields.get(key);
+    return val instanceof Number num ? num.longValue() : fallback;
   }
 
   public static boolean hasRequiredSecondConfirmFields(Map<String, Object> overrides) {
