@@ -111,6 +111,13 @@ public final class StageSectorRouter {
     if (gateId.isBlank() || clientSession.characterId() <= 0) {
       return;
     }
+    if (event.stepIn()
+        && (isDeadInCombat(clientSession) || StageLifecycleRouter.isEntryInProgress(clientSession))) {
+      log.warn("[Game] StepInWarpGate denied: char={} stage={} sector={} gate={} dead={} entry={}",
+          clientSession.characterId(), clientSession.currentStage(), clientSession.combatSector(),
+          gateId, isDeadInCombat(clientSession), StageLifecycleRouter.isEntryInProgress(clientSession));
+      return;
+    }
     CharacterDao.Character character = CombatActionRouter.charOf(game, clientSession);
     if (character == null || character.name() == null || character.name().isBlank()) {
       return;
@@ -272,8 +279,27 @@ public final class StageSectorRouter {
     return "WARP_GATE:" + gateId;
   }
 
+  static boolean isDeadInCombat(Session session) {
+    return session != null && !session.villageEntry() && session.combatPlayerHp() == 0.0;
+  }
+
   static void onChangeSector(GameHandler game, Session session, Packet packet) {
     if (!GameHandler.SECTOR_SWITCH_ENABLED) {
+      return;
+    }
+    if (!StageLifecycleRouter.isSessionChannelActive(session)) {
+      log.warn("[Game] ChangeSector denied (session channel inactive): char={}",
+          session == null ? 0 : session.characterId());
+      return;
+    }
+    if (StageLifecycleRouter.isEntryInProgress(session)) {
+      log.warn("[Game] ChangeSector denied (stage entry in progress): char={} stage={}",
+          session.characterId(), session.currentStage());
+      return;
+    }
+    if (isDeadInCombat(session)) {
+      log.warn("[Game] ChangeSector denied (player dead): char={} stage={} sector={}",
+          session.characterId(), session.currentStage(), session.combatSector());
       return;
     }
     String stage = session.currentStage();
@@ -289,6 +315,12 @@ public final class StageSectorRouter {
       advanceTower(game, session, room, tower, gate);
       return;
     }
+    routeStandardSectorGate(game, session, room, stage, sector, gate);
+  }
+
+  private static void routeStandardSectorGate(
+      GameHandler game, Session session, org.jfzr.protocol.StageCombatState room,
+      String stage, String sector, String gate) {
     var reason = session.stageRoom().waves().passage(session, room, stage, sector);
     if (reason != org.jfzr.world.stage.StageWaveRuntime.Passage.READY) {
       log.debug("[Game] Gate {} held at {}/{}: reason={}, alive={}, pending={}, entry={}",
