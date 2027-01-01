@@ -200,6 +200,9 @@ public final class MatchReplayArchiveService implements AutoCloseable {
       }
       byte[] raw = encoder.bytes();
       byte[] compressed = zstd.compress(raw);
+      if (!zstd.isWithinExpansionLimit(compressed.length, raw.length)) {
+        throw new IOException("replay block expansion ratio exceeds decoder limit");
+      }
       CRC32 crc = new CRC32();
       crc.update(raw);
       long trailerBytes = INDEX_TRAILER_HEADER_BYTES + INDEX_ENTRY_BYTES * (index.size() + 1L);

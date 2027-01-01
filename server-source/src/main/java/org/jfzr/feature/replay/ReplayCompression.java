@@ -16,14 +16,22 @@ final class ReplayCompression {
   static final int MAX_RAW_BLOCK_BYTES = 1048576;
   static final int MAX_COMPRESSED_BLOCK_BYTES = 1100000;
   static final int MIN_COMPRESSED_BLOCK_BYTES = 4;
-  static final int DEFAULT_MAX_EXPANSION_RATIO = 32;
-  static final int MIN_EXPANSION_FLOOR_BYTES = 4096;
+  static final int DEFAULT_MAX_EXPANSION_RATIO = 512;
+  static final int MIN_EXPANSION_FLOOR_BYTES = 65536;
   private static final int STREAM_BUFFER_BYTES = 8192;
   private static final long PROCESS_TIMEOUT_SECONDS = 6;
 
   private final Path program, scratch, input, output;
+  private final int maxExpansionRatio;
 
   ReplayCompression(Path executable, Path scratch) throws IOException {
+    this(executable, scratch, DEFAULT_MAX_EXPANSION_RATIO);
+  }
+
+  ReplayCompression(Path executable, Path scratch, int maxExpansionRatio) throws IOException {
+    if (maxExpansionRatio < 1) {
+      throw new IllegalArgumentException("maxExpansionRatio must be >= 1");
+    }
     program = executable.toRealPath();
     if (!Files.isRegularFile(program) || !Files.isExecutable(program)) {
       throw new IOException("standard zstd required");
@@ -31,6 +39,31 @@ final class ReplayCompression {
     this.scratch = scratch;
     input = scratch.resolve("block.raw");
     output = scratch.resolve("block.zst");
+    this.maxExpansionRatio = maxExpansionRatio;
+  }
+
+  static long expansionLimitBytes(int compressedBytes, int maxExpansionRatio) {
+    if (compressedBytes < 1 || maxExpansionRatio < 1) {
+      throw new IllegalArgumentException("positive compressedBytes and maxExpansionRatio required");
+    }
+    return Math.max(
+        (long) MIN_EXPANSION_FLOOR_BYTES, (long) compressedBytes * (long) maxExpansionRatio);
+  }
+
+  static boolean isWithinExpansionLimit(
+      int compressedBytes, int rawBytes, int maxExpansionRatio) {
+    if (compressedBytes < MIN_COMPRESSED_BLOCK_BYTES
+        || compressedBytes > MAX_COMPRESSED_BLOCK_BYTES
+        || rawBytes < 1
+        || rawBytes > MAX_RAW_BLOCK_BYTES
+        || maxExpansionRatio < 1) {
+      return false;
+    }
+    return rawBytes <= expansionLimitBytes(compressedBytes, maxExpansionRatio);
+  }
+
+  boolean isWithinExpansionLimit(int compressedBytes, int rawBytes) {
+    return isWithinExpansionLimit(compressedBytes, rawBytes, maxExpansionRatio);
   }
 
   static boolean hasZstdMagic(byte[] data) {
@@ -67,10 +100,7 @@ final class ReplayCompression {
 
   byte[] decompress(byte[] compressed, int expectedRawBytes) throws IOException {
     validateDecompressArgs(compressed, expectedRawBytes);
-    long ratioLimit =
-        Math.max(
-            (long) MIN_EXPANSION_FLOOR_BYTES,
-            (long) compressed.length * DEFAULT_MAX_EXPANSION_RATIO);
+    long ratioLimit = expansionLimitBytes(compressed.length, maxExpansionRatio);
     int rawLimit = Math.min(expectedRawBytes, MAX_RAW_BLOCK_BYTES);
     int hardLimit = (int) Math.min((long) rawLimit, ratioLimit);
     Path decInput = Files.createTempFile(scratch, "dec-", ".zst");

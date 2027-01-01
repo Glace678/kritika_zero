@@ -27,6 +27,7 @@ public final class L034ReplayCodecSecurityTest {
     Path root = Files.createTempDirectory("l034-replay-security-");
     try {
       Path validZstd = writeStub(root, "valid-zstd.sh", validZstdScript());
+      Path zlibZstd = writeStub(root, "zlib-zstd.py", zlibZstdScript());
       Path forgedZstd = writeStub(root, "forged-zstd.sh", "#!/bin/sh\nprintf 'NOTZ'\n");
       Path bombZstd =
           writeStub(
@@ -44,6 +45,8 @@ public final class L034ReplayCodecSecurityTest {
       verifyDecompressionBombAndTimeout(root, validZstd, bombZstd, trailingZstd, hangZstd);
       verifyEncoderBoundsAndUnsignedMask();
       verifyKd2RoundTripAndTamperRejection(root, validZstd);
+      verifyHighCompressionRoundTrip(root, zlibZstd);
+      verifyWriteSideExpansionLimitRejected(root);
       verifyDecodeBlockVarintBoundaries();
       System.out.println("L034_REPLAY_CODEC_SECURITY_OK");
     } finally {
@@ -60,6 +63,21 @@ public final class L034ReplayCodecSecurityTest {
         + "done\n"
         + "printf '\\050\\265\\057\\375'\n"
         + "exec cat \"$6\"\n";
+  }
+
+  private static String zlibZstdScript() {
+    return "#!/usr/bin/env python3\n"
+        + "import sys, zlib\n"
+        + "MAGIC = b'\\x28\\xb5\\x2f\\xfd'\n"
+        + "path = sys.argv[-1]\n"
+        + "with open(path, 'rb') as f:\n"
+        + "    data = f.read()\n"
+        + "if '-d' in sys.argv[1:]:\n"
+        + "    if not data.startswith(MAGIC):\n"
+        + "        sys.exit(1)\n"
+        + "    sys.stdout.buffer.write(zlib.decompress(data[4:]))\n"
+        + "else:\n"
+        + "    sys.stdout.buffer.write(MAGIC + zlib.compress(data, 6))\n";
   }
 
   private static Path writeStub(Path dir, String name, String content) throws IOException {
@@ -105,6 +123,18 @@ public final class L034ReplayCodecSecurityTest {
         IOException.class,
         () -> invokeDecompress(bombComp, largePayload, 1_048_576),
         "1 MiB hard cap bomb must be aborted");
+
+    byte[] tinyPayload = new byte[512];
+    System.arraycopy(ZSTD_MAGIC, 0, tinyPayload, 0, 4);
+    IOException ratioError =
+        expectThrowsReturning(
+            IOException.class,
+            () -> invokeDecompress(bombComp, tinyPayload, 1_048_576),
+            "2048x expansion bomb must trip expansion ratio circuit breaker");
+    assertTrue(
+        ratioError.getMessage() != null
+            && ratioError.getMessage().contains("zstd expansion ratio exceeded"),
+        "expected expansion ratio error message, got: " + ratioError.getMessage());
 
     byte[] badMagic = {'N', 'O', 'T', 'Z', 1, 2, 3, 4};
     Object validComp = newReplayCompression(validZstd, scratch);
@@ -221,6 +251,92 @@ public final class L034ReplayCodecSecurityTest {
     byte[] validBytes = Files.readAllBytes(kd2);
     int indexOffset = (int) decoded.header().indexOffset();
     verifyTamperedFiles(root, validZstd, validBytes, indexOffset);
+  }
+
+  private static void verifyHighCompressionRoundTrip(Path root, Path zlibZstd) throws Exception {
+    Path kd2 = root.resolve("high-compression.kd2");
+    int tracks = 16;
+    int rate = 120;
+    int totalFrames = 600;
+    int[][][] input = buildUniformMotionFrames(totalFrames, tracks);
+
+    try (var svc =
+        new MatchReplayArchiveService(
+            kd2, zlibZstd, MatchReplayArchiveService.Source.AUTHORIZED_MATCH, rate, tracks)) {
+      for (int f = 0; f < totalFrames; f++) {
+        svc.append(input[f]);
+      }
+      svc.seal();
+    }
+
+    ReplayBlockDecoder.DecodedReplay decoded = MatchReplayArchiveService.readArchive(kd2, zlibZstd);
+    assertTrue(
+        decoded.header().tracks() == tracks
+            && decoded.header().rate() == rate
+            && decoded.header().frames() == totalFrames
+            && decoded.header().blockCount() == 1,
+        "high-compression KD2 header mismatch");
+    assertFramesEqual(input, decoded.frames());
+  }
+
+  private static int[][][] buildUniformMotionFrames(int totalFrames, int tracks) {
+    int[][][] input = new int[totalFrames][tracks][11];
+    for (int f = 0; f < totalFrames; f++) {
+      for (int t = 0; t < tracks; t++) {
+        int[] row = input[f][t];
+        row[0] = t * 1000 + f * 5;
+        row[1] = f * 2;
+        row[2] = t * 500 - f * 3;
+        row[3] = (f * 30 + t * 100) % 36000;
+        row[4] = (f % 60 == 0) ? (100 + t) : 0;
+        row[5] = 5000 - (f % 100);
+        row[6] = 1000 - (f % 50) * 2;
+        row[7] = 500;
+        row[8] = (f % 60 == 0) ? 25 : 0;
+        row[9] = (f % 120 == 0) ? 1 : 0;
+        row[10] = (f % 60 == 0) ? 25 : 0;
+      }
+    }
+    return input;
+  }
+
+  private static void verifyWriteSideExpansionLimitRejected(Path root) throws Exception {
+    Path dir = Files.createDirectory(root.resolve("write-ratio-guard"));
+    Path tinyZstd =
+        writeStub(dir, "tiny-zstd.sh", "#!/bin/sh\nprintf '\\050\\265\\057\\375ABCD'\n");
+    Path target = dir.resolve("extreme.kd2");
+    int tracks = 16;
+    int rate = 120;
+    int[][] sample = new int[tracks][11];
+    IOException error = null;
+    try (var svc =
+        new MatchReplayArchiveService(
+            target, tinyZstd, MatchReplayArchiveService.Source.CONTROLLED_FIXTURE, rate, tracks)) {
+      for (int f = 0; f < 600; f++) {
+        for (int t = 0; t < tracks; t++) {
+          for (int c = 0; c < 11; c++) {
+            sample[t][c] = (f * 131 + t * 17 + c * 7) * ((f & 1) == 0 ? 1 : -1);
+          }
+        }
+        try {
+          svc.append(sample);
+        } catch (IOException e) {
+          error = e;
+          break;
+        }
+      }
+    }
+    assertTrue(error != null, "extreme expansion ratio block must be rejected on write");
+    assertTrue(
+        error.getMessage() != null
+            && error.getMessage().contains("replay block expansion ratio exceeds decoder limit"),
+        "unexpected write-side expansion error: " + error.getMessage());
+    assertTrue(!Files.exists(target), "rejected extreme-ratio archive must not be published");
+    try (var entries = Files.list(dir)) {
+      long leaked =
+          entries.filter(p -> p.getFileName().toString().startsWith(".p18-record-")).count();
+      assertTrue(leaked == 0, "leaked .p18-record-* directory after write-side rejection");
+    }
   }
 
   private static void verifyTamperedFiles(
@@ -388,11 +504,16 @@ public final class L034ReplayCodecSecurityTest {
   private static void expectThrows(
       Class<? extends Throwable> expected, ThrowingRunnable action, String message)
       throws Exception {
+    expectThrowsReturning(expected, action, message);
+  }
+
+  private static <T extends Throwable> T expectThrowsReturning(
+      Class<T> expected, ThrowingRunnable action, String message) throws Exception {
     try {
       action.run();
     } catch (Throwable t) {
       if (expected.isInstance(t)) {
-        return;
+        return expected.cast(t);
       }
       throw new AssertionError(message + " (unexpected exception: " + t + ")", t);
     }
