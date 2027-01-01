@@ -66,28 +66,12 @@ public final class L009MentorLoginHydrator {
               return null;
             }
             CommunityIdentity actor = CommunityIdentity.owner(conn, session);
-            L009MentorSnapshotEncoder.MentorSnapshot initial =
-                L009MentorSnapshotEncoder.querySnapshot(conn, actor.characterId(), now, false);
-            if (initial.activeBinding() == null) {
-              return initial;
-            }
-            long oppId =
-                initial.activeBinding().mentorId() == actor.characterId()
-                    ? initial.activeBinding().apprenticeId()
-                    : initial.activeBinding().mentorId();
-            boolean oppOnline = L009MentorPushBootstrap.isCharacterOnline(oppId);
-            if (!oppOnline) {
-              return initial;
-            }
-            return new L009MentorSnapshotEncoder.MentorSnapshot(
-                initial.characterId(),
-                initial.activeBinding(),
-                initial.opponent(),
-                true,
-                initial.penaltyExpireAt(),
-                initial.graduateCount(),
-                initial.graduated(),
-                initial.nowEpochSeconds());
+            return L009MentorSnapshotEncoder.querySnapshotForTarget(
+                conn,
+                actor.characterId(),
+                now,
+                0L,
+                L009MentorPushBootstrap::isCharacterOnline);
           });
     } catch (RuntimeException failure) {
       log.warn(
