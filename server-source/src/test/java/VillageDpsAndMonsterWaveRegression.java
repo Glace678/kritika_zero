@@ -30,6 +30,7 @@ import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.protocol.TownCombatPowerSync;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class VillageDpsAndMonsterWaveRegression {
   private static int assertions;
@@ -53,7 +54,7 @@ public final class VillageDpsAndMonsterWaveRegression {
   }
 
   private static Session makeOnlineSession(EmbeddedChannel channel, int charId, String name) {
-    Session session = new Session("vdps-on-" + charId, channel, null);
+    Session session = new Session("vdps-on-" + charId, channel, Stage.GAME);
     session.characterId(charId);
     session.accountId(charId);
     session.playerSerial(charId * 10);
@@ -410,6 +411,7 @@ public final class VillageDpsAndMonsterWaveRegression {
     EmbeddedChannel channel = new EmbeddedChannel();
     try (GameContext ctx = ctor.newInstance(cfg, db)) {
       Session online = makeOnlineSession(channel, 802, "TownDummyHero");
+      ctx.sessions().claimAccountOwnership(online);
       online.currentStage("Ep01Village01");
       long existingPeak = P12CombatStageService.peakVillageDps(dao, 802);
       check(existingPeak > 0L, "在线降级测试前已有有效历史峰值");

@@ -6,7 +6,7 @@
 22599	22599	1	ActionSystem	TempResponse	TempResponse	reply	0x0149BC30	0x01889970	TickCount|i32|0|0
 33611	0	1	ActionSystem	ResetCoolDown	NONE	stateful_ack	none	none	NONE
 38427	0	1	ActionSystem	ReduceCooldowns	NONE	stateful_ack	none	none	NONE
-53235	0	1	ActionSystem	SetSkillInfiniteMode	NONE	stateful_ack	none	none	NONE
+29341	0	1	ActionSystem	SetSkillInfiniteMode	NONE	stateful_ack	none	none	NONE
 57595	0	1	ActionSystem	IgnoreCoolDown	NONE	stateful_ack	none	none	NONE
 10717	25831	4	ActorSystem	PressInteractiveNpc	PressInteractiveNpc	reply	0x0157E3E0	0x01ee7b50	Result|i32|0|0;NpcSerial|i32|0|0;ActivateOwner|i32|0|0
 11690	34108	4	ActorSystem	ExpireReturn	ExpireReturn	reply	0x0157F840	0x01ecc1f0	PlayerSerial|i32|0|0;BenefitType|wstring|0|0
