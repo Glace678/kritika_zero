@@ -31,6 +31,8 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
     total += testFullWalletCurrencyMailFallback();
     total += testFullBagCancelItemMailFallback();
     total += testExpiredItemMailSettlementAndLiquidation();
+    total += testSoftDeleteExpiryMailReturnAndRecovery();
+    total += testHardDeleteExpiryForfeitsToOrphanEscrow();
     total += testConcurrentBuyAndCancelMutex();
     System.out.printf("PASS AuctionEscrowTaxAndMailFallbackRegression checks=%d%n", total);
   }
@@ -247,6 +249,71 @@ public final class AuctionEscrowTaxAndMailFallbackRegression {
           "清算后 system:orphan_escrow 物品净额增加 +3");
       fx.check(fx.value("SELECT count(*) FROM economy_double_entry_journal WHERE source_account=?",
           "escrow:mail:orphan:1:" + liqMailId) == 0L, "清算未写入错配的 escrow:mail:orphan 借方分录");
+      assertBalancedJournal(fx);
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int testSoftDeleteExpiryMailReturnAndRecovery() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      String asset = "ITEM:" + LedgerFixture.MATERIAL;
+      fx.insert(1, 3, 0, 920001L, 1, 5);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 1000L, 0, 5) == 0, "卖家挂牌 5 个材料成功");
+      long oid = fx.value("SELECT oid FROM p9_trades");
+
+      // 卖家进入软删除冷静期：其他买家买断应被拒，资金与托管数量不变
+      fx.exec("UPDATE game_character SET delete_at='2026-01-01' WHERE id=1");
+      fx.check(fx.market(fx.marketB, 0x3356, -oid, 5) != 0, "软删除冷静期内应拒绝买家买断");
+      fx.wallet(1, 1_000_000L, 10_000L);
+      fx.wallet(2, 1_000_000L, 10_000L);
+      fx.check(fx.value("SELECT qty FROM economy_auction_escrow WHERE oid=?", oid) == 5L, "拒单后托管数量保持 5");
+
+      // 挂单到期：退回系统邮件保留资产，不得没收至 system:orphan_escrow
+      fx.check(AuctionEscrow.expireListings(fx.db, 1_900_000_000L, 10) == 1, "软删除卖家挂单到期应退邮 1 笔");
+      fx.check(fx.value("SELECT count(*) FROM p9_trades") == 0L, "到期后 p9_trades 清空");
+      fx.check(fx.value("SELECT count(*) FROM economy_auction_escrow") == 0L, "到期后托管记录清空");
+      long mailId = fx.value("SELECT mail_id FROM mail_attachments WHERE item_uid=920001 AND state='HELD'");
+      fx.check(fx.value("SELECT stack_count FROM mail_attachments WHERE mail_id=? AND item_uid=920001", mailId) == 5L,
+          "退回邮件附件应保留 5 个原 UID 材料");
+      fx.check(fx.value("SELECT count(*) FROM mail_currency_meta WHERE mail_id=? AND mail_kind='AUCTION'", mailId) == 1L,
+          "到期退回邮件类型应为 AUCTION");
+      fx.check(accountItemNet(fx, "escrow:mail:1:" + mailId, asset, 920001L) == 5L, "邮件托管账本应持有 +5");
+      fx.check(accountItemNet(fx, "system:orphan_escrow", asset, 920001L) == 0L, "软删除冷静期不得没收至 orphan_escrow");
+      fx.check(StockIdentity.countActiveCustody(fx.observer, 920001L) == 1L, "退邮后原 UID 活跃托管数为 1");
+
+      // 冷静期内恢复角色并领取退回邮件，原 UID 完整回归背包且资产守恒
+      fx.exec("UPDATE game_character SET delete_at=NULL WHERE id=1");
+      var claim = new MailService(fx.db).claim(1L, mailId);
+      fx.check(claim.grants().size() == 1 && claim.grants().getFirst().added() == 5, "恢复角色领取退邮应恢复 5 个材料");
+      StockIdentity.assertStack(fx.observer, 1L, 920001L, LedgerFixture.MATERIAL, 5);
+      fx.check(StockIdentity.countActiveCustody(fx.observer, 920001L) == 1L, "领取后原 UID 活跃托管数为 1");
+      fx.check(accountItemNet(fx, "escrow:mail:1:" + mailId, asset, 920001L) == 0L, "领取后邮件托管净额归零");
+      fx.check(accountItemNet(fx, "system:orphan_escrow", asset, 920001L) == 0L, "全程 orphan_escrow 增量为 0");
+      assertBalancedJournal(fx);
+      fx.audit();
+      return fx.checks();
+    }
+  }
+
+  private static int testHardDeleteExpiryForfeitsToOrphanEscrow() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      installMailTables(fx);
+      fx.exec("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      String asset = "ITEM:" + LedgerFixture.MATERIAL;
+      fx.insert(1, 3, 0, 920002L, 1, 5);
+      fx.check(fx.market(fx.marketA, 0x7373, "mat", 3, 0, 1000L, 0, 5) == 0, "硬删除对照卖家挂牌 5 个材料成功");
+
+      // 角色物理硬删除后挂单到期：准确没收至 system:orphan_escrow 且不发邮件
+      fx.exec("DELETE FROM game_character WHERE id=1");
+      fx.check(AuctionEscrow.expireListings(fx.db, 1_900_000_000L, 10) == 0, "硬删除卖家到期 returned 应为 0");
+      fx.check(fx.value("SELECT count(*) FROM p9_trades") == 0L, "硬删除到期后 p9_trades 清空");
+      fx.check(fx.value("SELECT count(*) FROM economy_auction_escrow") == 0L, "硬删除到期后托管记录清空");
+      fx.check(fx.value("SELECT count(*) FROM track2_mail WHERE owner=1") == 0L, "硬删除到期不应创建退回邮件");
+      fx.check(accountItemNet(fx, "system:orphan_escrow", asset, 920002L) == 5L, "硬删除到期应没收 +5 至 orphan_escrow");
+      fx.check(StockIdentity.countActiveCustody(fx.observer, 920002L) == 0L, "没收后原 UID 活跃托管数为 0");
       assertBalancedJournal(fx);
       fx.audit();
       return fx.checks();
