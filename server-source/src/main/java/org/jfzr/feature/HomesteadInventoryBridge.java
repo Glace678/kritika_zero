@@ -339,12 +339,111 @@ final class HomesteadInventoryBridge {
     throw new IllegalArgumentException("No valid fishing bait available");
   }
 
+  static boolean hasConsumableItem(
+      Connection connection, long owner, String itemId, long nowEpochSeconds)
+      throws SQLException {
+    if (owner <= 0 || itemId == null || itemId.isBlank()) {
+      return false;
+    }
+    Set<String> cols = inventoryColumns(connection);
+    if (cols.isEmpty()
+        || !cols.contains("character_id")
+        || !cols.contains("item_id")
+        || !cols.contains("stack_count")) {
+      return false;
+    }
+    return findConsumableRow(connection, cols, owner, itemId, 1, -1, nowEpochSeconds) != null;
+  }
+
   static boolean consumeAnySeed(
-      Connection connection, long owner, String plantId, String seedItemId) throws SQLException {
-    if (consumeItemById(connection, owner, seedItemId, 1)) {
+      Connection connection, long owner, String plantId, String seedItemId, long nowEpochSeconds)
+      throws SQLException {
+    if (consumeItemById(connection, owner, seedItemId, 1, nowEpochSeconds)) {
       return true;
     }
-    return consumeItemById(connection, owner, plantId, 1);
+    return consumeItemById(connection, owner, plantId, 1, nowEpochSeconds);
+  }
+
+  static void consumePlantFoodAtSlot(
+      Connection connection,
+      long owner,
+      int tab,
+      int slotIndex,
+      int count,
+      long nowEpochSeconds)
+      throws SQLException {
+    Phase9Endgame.require(owner > 0 && tab >= 0 && slotIndex >= 0 && count > 0);
+    Set<String> cols = inventoryColumns(connection);
+    Phase9Endgame.require(
+        cols.contains("character_id")
+            && cols.contains("item_id")
+            && cols.contains("stack_count"));
+    boolean hasTab = cols.contains("tab");
+    boolean hasSlot = cols.contains("slot_index");
+    boolean useNow = cols.contains("expire_time") && nowEpochSeconds > 0L;
+    String sql = buildPlantFoodSlotQuery(cols, hasTab, hasSlot, useNow);
+    StackRow target =
+        findPlantFoodRow(
+            connection,
+            sql,
+            owner,
+            tab,
+            slotIndex,
+            count,
+            hasTab,
+            hasSlot,
+            useNow,
+            nowEpochSeconds);
+    Phase9Endgame.require(target != null);
+    deductRow(connection, target, count);
+  }
+
+  private static String buildPlantFoodSlotQuery(
+      Set<String> cols, boolean hasTab, boolean hasSlot, boolean useNow) {
+    return "SELECT rowid,item_id,stack_count FROM character_inventory WHERE character_id=?"
+        + (hasTab ? " AND tab=?" : "")
+        + (hasSlot ? " AND slot_index=?" : "")
+        + (cols.contains("equipped") ? " AND equipped=0" : "")
+        + " AND stack_count>=?"
+        + expireClause(cols, useNow)
+        + " ORDER BY rowid"
+        + (hasSlot ? " LIMIT 1" : "");
+  }
+
+  private static StackRow findPlantFoodRow(
+      Connection connection,
+      String sql,
+      long owner,
+      int tab,
+      int slotIndex,
+      int count,
+      boolean hasTab,
+      boolean hasSlot,
+      boolean useNow,
+      long nowEpochSeconds)
+      throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      int idx = 1;
+      ps.setLong(idx++, owner);
+      if (hasTab) {
+        ps.setInt(idx++, tab);
+      }
+      if (hasSlot) {
+        ps.setInt(idx++, slotIndex);
+      }
+      ps.setInt(idx++, count);
+      if (useNow) {
+        ps.setLong(idx, nowEpochSeconds);
+      }
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          if (Phase9HomesteadActivities.isPlantFoodItem(rs.getString(2))) {
+            return new StackRow(rs.getLong(1), rs.getInt(3));
+          }
+        }
+      }
+    }
+    return null;
   }
 
   static String consumeBaitAtSlot(Connection connection, long owner, int slotIndex)
