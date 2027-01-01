@@ -26,10 +26,14 @@ public record QuestSummonRequirement(int count, String approvedStage) {
 
   /** Only call for a row with absent Type, Key and Value. Empty ordinary fields are not SQL NULL. */
   public static Optional<QuestSummonRequirement> read(String amount, String stage) {
-    if (amount == null || !singleStage(stage) || !amount.matches("[1-9][0-9]*")) {
+    if (amount == null || !singleStage(stage) || !amount.matches("[1-9][0-9]*") || amount.length() > 10) {
       return Optional.empty();
     }
-    return Optional.of(new QuestSummonRequirement(Integer.parseInt(amount), stage));
+    long parsed = Long.parseLong(amount);
+    if (parsed > Integer.MAX_VALUE) {
+      return Optional.empty();
+    }
+    return Optional.of(new QuestSummonRequirement((int) parsed, stage));
   }
 
   /** No broad match on a stage or an NPC: other missions can require a specific ID in this same stage. */

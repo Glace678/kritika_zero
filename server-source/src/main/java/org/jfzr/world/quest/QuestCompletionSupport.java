@@ -19,6 +19,7 @@ public final class QuestCompletionSupport {
   public static final Set<String> STAGE_FIELDS = Set.of(
       "EnterCount", "ClearCount", "ClearAllSector", "Multikills", "Chains", "GotHitBySpecificNpcs");
   public static final Set<String> SUPPORTED_NPC_TYPES = Set.of("ID", "RANK", "RACE", "GROUP");
+  private static final Set<String> TYPED_NPC_FIELDS = Set.of("Type", "Key", "Value", "ApprovedStages");
   private static final Set<String> TRIVIAL_TEXT = Set.of("", "0", "false", "NONE", "(0, 0)", "(0,0)");
   private static final Pattern ATTRIBUTE_KEY = Pattern.compile("[A-Za-z0-9_.-]+");
 
@@ -56,6 +57,9 @@ public final class QuestCompletionSupport {
     if ("StageConditions".equals(name)) {
       return unsupportedStageConditions(field);
     }
+    if ("StageEnterCount".equals(name)) {
+      return !field.children().isEmpty() || !isNonNegativeInt32(field.text()) ? name : "";
+    }
     if (!COMPLETION_FIELDS.contains(name) && meaningful(field)) {
       return name;
     }
@@ -64,7 +68,8 @@ public final class QuestCompletionSupport {
 
   private static String unsupportedNpcConditions(QuestRulesDao.Rule rule, QuestRulesDao.Value field) {
     for (QuestRulesDao.Value objective : field.children()) {
-      if (objective.number(QuestSummonRequirement.FIELD, 0L) > 0) {
+      String summonText = objective.value(QuestSummonRequirement.FIELD);
+      if (!summonText.isBlank() && !"0".equals(summonText)) {
         if (QuestSummonRequirement.find(rule).isEmpty()) {
           return "NpcConditions";
         }
@@ -78,11 +83,24 @@ public final class QuestCompletionSupport {
         continue;
       }
       String kind = rawType.toUpperCase(Locale.ROOT);
-      if (!SUPPORTED_NPC_TYPES.contains(kind) || !validNpcKey(kind, objective.value("Key"))) {
+      if (!SUPPORTED_NPC_TYPES.contains(kind)
+          || !validNpcKey(kind, objective.value("Key"))
+          || !objective.child("Value").children().isEmpty()
+          || !isPositiveInt32(objective.value("Value"))
+          || hasUnexpectedTypedNpcField(objective)) {
         return "NpcConditions";
       }
     }
     return "";
+  }
+
+  private static boolean hasUnexpectedTypedNpcField(QuestRulesDao.Value objective) {
+    for (QuestRulesDao.Value child : objective.children()) {
+      if (!TYPED_NPC_FIELDS.contains(child.name()) && meaningful(child)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean hasUnexpectedEmptyTypeField(QuestRulesDao.Value objective) {
@@ -121,6 +139,12 @@ public final class QuestCompletionSupport {
   private static String unsupportedStageValue(QuestRulesDao.Value stageValue) {
     for (QuestRulesDao.Value field : stageValue.children()) {
       String name = field.name();
+      if ("EnterCount".equals(name) || "ClearCount".equals(name)) {
+        if (!field.children().isEmpty() || !isNonNegativeInt32(field.text())) {
+          return name;
+        }
+        continue;
+      }
       if ("GotHitBySpecificNpcs".equals(name)) {
         if (hasSpecificNpcHitCondition(field)) {
           return name;
@@ -132,6 +156,32 @@ public final class QuestCompletionSupport {
       }
     }
     return "";
+  }
+
+  private static boolean isPositiveInt32(String text) {
+    return parseNonNegativeInt32(text) > 0;
+  }
+
+  private static boolean isNonNegativeInt32(String text) {
+    return text != null && (text.isEmpty() || parseNonNegativeInt32(text) >= 0);
+  }
+
+  private static int parseNonNegativeInt32(String text) {
+    if (text == null || text.isEmpty()) {
+      return -1;
+    }
+    long value = 0L;
+    for (int i = 0; i < text.length(); i++) {
+      char ch = text.charAt(i);
+      if (ch < '0' || ch > '9') {
+        return -1;
+      }
+      value = value * 10L + (ch - '0');
+      if (value > Integer.MAX_VALUE) {
+        return -1;
+      }
+    }
+    return (int) value;
   }
 
   private static boolean hasSpecificNpcHitCondition(QuestRulesDao.Value gotHit) {
