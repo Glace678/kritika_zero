@@ -902,7 +902,22 @@ public final class MonsterLootLifecycleRegression {
       org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, request);
       checkRejectedFrame(channelB, serial, "session guard teleport pickup");
 
-      sessionB.scenePosition(new float[] {200_000f, 5f, 5000f});
+      boolean outOfBoundsRejected = false;
+      try {
+        sessionB.scenePosition(new float[] {200_000f, 5f, 5000f});
+      } catch (IllegalArgumentException expected) {
+        outOfBoundsRejected = expected.getMessage() != null
+            && expected.getMessage().contains("Scene coordinate out of world bounds");
+      }
+      check(outOfBoundsRejected, "out-of-bounds scenePosition write must be rejected");
+      checkPositionEquals(
+          sessionB.scenePosition(),
+          5000f,
+          5f,
+          5000f,
+          "out-of-bounds scenePosition write must not mutate prior coordinates");
+
+      sessionB.scenePosition(new float[] {5000f, 20_000f, 5000f});
       org.jfzr.game.MonsterLootSync.pickup(ctx, quests, sessionB, request);
       checkRejectedFrame(channelB, serial, "out-of-bounds pickup scenePosition");
 
