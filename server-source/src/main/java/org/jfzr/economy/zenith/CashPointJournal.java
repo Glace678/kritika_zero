@@ -99,18 +99,22 @@ public final class CashPointJournal {
       return;
     }
     validateArgs(opcode, accountId, sink, cashCost, boundCost, cashAfter, boundAfter);
+    rejectDuplicateRequestKey(connection, requestKey);
     assertAccountBalances(connection, accountId, cashCost, boundCost, cashAfter, boundAfter);
     install(connection);
     long timestamp = System.currentTimeMillis();
     long txId = openTx(connection, timestamp, opcode, requestKey);
+    var mainLedger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
     String source = "account:" + accountId;
     String target = "system:" + sink;
     int pair = 0;
     if (cashCost > 0) {
       postLeg(connection, txId, timestamp, opcode, source, target, "CASH", cashCost, cashAfter, ++pair);
+      mainLedger.consumeAccount(accountId, sink, "CASH_POINT", cashCost, cashAfter);
     }
     if (boundCost > 0) {
       postLeg(connection, txId, timestamp, opcode, source, target, "BOUND_CASH", boundCost, boundAfter, ++pair);
+      mainLedger.consumeAccount(accountId, sink, "BOUND_CASH", boundCost, boundAfter);
     }
   }
 
@@ -129,19 +133,38 @@ public final class CashPointJournal {
       return;
     }
     validateCreditArgs(opcode, accountId, sourceSystem, cashCredit, boundCredit, cashAfter, boundAfter);
+    rejectDuplicateRequestKey(connection, requestKey);
     assertAccountBalances(connection, accountId, cashCredit, boundCredit, cashAfter, boundAfter);
     install(connection);
     long timestamp = System.currentTimeMillis();
     long txId = openTx(connection, timestamp, opcode, requestKey);
+    var mainLedger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
     String source = "system:" + sourceSystem;
     String target = "account:" + accountId;
     int pair = 0;
     if (cashCredit > 0) {
       postCreditLeg(connection, txId, timestamp, opcode, source, target, "CASH", cashCredit, cashAfter, ++pair);
+      mainLedger.grantAccount(accountId, sourceSystem, "CASH_POINT", cashCredit, cashAfter);
     }
     if (boundCredit > 0) {
       postCreditLeg(
           connection, txId, timestamp, opcode, source, target, "BOUND_CASH", boundCredit, boundAfter, ++pair);
+      mainLedger.grantAccount(accountId, sourceSystem, "BOUND_CASH", boundCredit, boundAfter);
+    }
+  }
+
+  private static void rejectDuplicateRequestKey(Connection connection, String requestKey)
+      throws SQLException {
+    if (requestKey == null) {
+      return;
+    }
+    if (StockIdentity.table(connection, "economy_ledger_tx")
+        && scalar(connection, "SELECT count(*) FROM economy_ledger_tx WHERE request_key=?", requestKey) != 0) {
+      throw new BusinessRejectionException("Duplicate settlement");
+    }
+    if (StockIdentity.table(connection, "economy_cash_ledger_tx")
+        && scalar(connection, "SELECT count(*) FROM economy_cash_ledger_tx WHERE request_key=?", requestKey) != 0) {
+      throw new BusinessRejectionException("Duplicate cash settlement");
     }
   }
 

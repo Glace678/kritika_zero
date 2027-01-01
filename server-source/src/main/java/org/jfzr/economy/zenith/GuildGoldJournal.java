@@ -26,4 +26,19 @@ public final class GuildGoldJournal {
     var ledger = new UnifiedGameLedgerRepository(connection, CREATE_GUILD, "guild:creation:gold:" + guild);
     ledger.consume(owner, "guild_creation", "GOLD", 0, cost, after);
   }
+
+  public static void recordExpense(
+      Connection connection, long owner, int opcode, String sink, String requestKey, long cost)
+      throws SQLException {
+    if (!UnifiedGameLedgerRepository.enabled() || cost <= 0L) {
+      return;
+    }
+    String sql = "SELECT gold FROM game_character WHERE id=? AND typeof(gold)='integer'";
+    long after = scalar(connection, sql, owner);
+    if (after < 0L) {
+      throw new SQLException("Unbalanced guild gold expense");
+    }
+    var ledger = new UnifiedGameLedgerRepository(connection, opcode, requestKey);
+    ledger.consume(owner, sink, "GOLD", 0L, cost, after);
+  }
 }

@@ -668,8 +668,17 @@ public final class GuildDao {
       return new RenameResult(4, actor.id(), existingBlock);
     }
     long renameCost = renameGoldCost(conn);
-    if (renameCost > 0L && !debitCharacterGold(conn, characterId, renameCost)) {
-      return new RenameResult(6, actor.id(), existingBlock);
+    if (renameCost > 0L) {
+      if (!debitCharacterGold(conn, characterId, renameCost)) {
+        return new RenameResult(6, actor.id(), existingBlock);
+      }
+      org.jfzr.economy.zenith.GuildGoldJournal.recordExpense(
+          conn,
+          characterId,
+          org.jfzr.pvp.GuildExpeditionService.OP_CHANGE_GUILD_ID,
+          "guild_rename",
+          null,
+          renameCost);
     }
     try (PreparedStatement up = conn.prepareStatement("UPDATE game_guild SET guild_id=? WHERE id=?")) {
       up.setString(1, newGuildId);
