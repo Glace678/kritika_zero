@@ -13,7 +13,10 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -58,6 +61,10 @@ public final class StageLobbyStateStore {
   public static final String KEY_VILLAGE_DPS_PEAK = "village_dps_peak";
   public static final String KEY_VILLAGE_DPS_SESSION = "village_dps_session";
   public static final long WATCHABLE_ROOM_TTL_MS = 30L * 60L * 1000L;
+  public static final int MAX_TRANSFORMS_PER_MONSTER = 1;
+  public static final long TRANSFORM_RATE_WINDOW_MS = 5_000L;
+  public static final int MAX_TRANSFORMS_PER_WINDOW = 6;
+  private static final int MAX_TRACKED_TRANSFORM_RUNS = 4_096;
   public static final int DEFAULT_RECHALLENGE_FATIGUE_COST = 1;
   public static final String INTRUSION_MISSED_DROP_ID = "__MISSED__";
   public static final int S2C_WATCH_LOAD_END = 27408;
@@ -78,6 +85,8 @@ public final class StageLobbyStateStore {
   private static final ConcurrentHashMap<Integer, Session> SPECTATOR_SESSIONS =
       new ConcurrentHashMap<>();
   private static final ConcurrentHashMap<Integer, ReentrantLock> RECHALLENGE_LOCKS =
+      new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, TransformRunGuard> TRANSFORM_RUN_GUARDS =
       new ConcurrentHashMap<>();
 
   private static final String[] SCHEMA_DDL = {
@@ -174,6 +183,16 @@ public final class StageLobbyStateStore {
 
   private record StaticNpcLookup(boolean catalogPresent, NpcTransformProfile profile) {}
 
+  private static final class TransformRunGuard {
+    final Deque<Long> requestTimestamps = new ArrayDeque<>();
+    final Map<Integer, Integer> monsterTransformCounts = new HashMap<>();
+    volatile long lastAccessMs;
+
+    TransformRunGuard(long nowMs) {
+      this.lastAccessMs = nowMs;
+    }
+  }
+
   public static void ensureSchema(Connection conn) throws SQLException {
     try (Statement stmt = conn.createStatement()) {
       for (String ddl : SCHEMA_DDL) {
@@ -204,6 +223,8 @@ public final class StageLobbyStateStore {
       TRACKED_HOST_SESSIONS.remove(characterId);
       VILLAGE_DPS_WARN_AT.remove(characterId);
       unregisterSpectator(characterId);
+      String prefix = characterId + ":";
+      TRANSFORM_RUN_GUARDS.keySet().removeIf(key -> key.startsWith(prefix));
     }
   }
 
@@ -417,23 +438,30 @@ public final class StageLobbyStateStore {
       rejectTransformMonster(overrides);
       return;
     }
-    StaticNpcLookup staticLookup = lookupStaticNpcProfile(dao, npcId);
-    boolean liveSession = clientSession.channel() != null;
-    if (staticLookup.catalogPresent() && staticLookup.profile() == null) {
+    String runSessionKey = buildTransformRunKey(characterId, clientSession);
+    long nowMs = clock.millis();
+    if (!tryAcquireTransformRateQuota(runSessionKey, nowMs)) {
       rejectTransformMonster(overrides);
       return;
     }
-    if (!staticLookup.catalogPresent() && liveSession) {
+    StaticNpcLookup staticLookup = lookupStaticNpcProfile(dao, npcId);
+    boolean liveSession = clientSession.channel() != null;
+    if (!isStaticTransformTargetAllowed(staticLookup, liveSession)) {
       rejectTransformMonster(overrides);
       return;
     }
     int targetSerial =
-        resolveTransformTargetSerial(dao, clientSession, npcId, staticLookup, liveSession);
+        resolveTransformTargetSerial(
+            dao, clientSession, runSessionKey, npcId, staticLookup, liveSession);
     if (targetSerial < 0) {
       rejectTransformMonster(overrides);
       return;
     }
-    applyTransformMonster(dao, characterId, clientSession, targetSerial, npcId, staticLookup.profile(), movePos);
+    applyTransformMonster(
+        dao, characterId, clientSession, targetSerial, npcId, staticLookup.profile(), movePos);
+    if (targetSerial > 0) {
+      recordMonsterTransform(runSessionKey, targetSerial, nowMs);
+    }
     overrides.put("IsValiationPass", true);
     overrides.put("IsMovePosition", movePos);
     overrides.put("NpcId", npcId);
@@ -1604,25 +1632,103 @@ public final class StageLobbyStateStore {
     }
   }
 
+  private static boolean isStaticTransformTargetAllowed(
+      StaticNpcLookup staticLookup, boolean liveSession) {
+    if (!staticLookup.catalogPresent()) {
+      return !liveSession;
+    }
+    return hasValidStaticMaxHp(staticLookup.profile());
+  }
+
+  private static boolean hasValidStaticMaxHp(NpcTransformProfile profile) {
+    return profile != null && Double.isFinite(profile.maxHp()) && profile.maxHp() > 0.0;
+  }
+
+  private static String buildTransformRunKey(int characterId, Session clientSession) {
+    return characterId + ":" + resolveStageRunKey(clientSession);
+  }
+
+  private static boolean tryAcquireTransformRateQuota(String runSessionKey, long nowMs) {
+    pruneStaleTransformGuards(nowMs);
+    TransformRunGuard guard =
+        TRANSFORM_RUN_GUARDS.computeIfAbsent(runSessionKey, ignored -> new TransformRunGuard(nowMs));
+    synchronized (guard) {
+      while (!guard.requestTimestamps.isEmpty()) {
+        long oldest = guard.requestTimestamps.peekFirst();
+        if (nowMs - oldest < TRANSFORM_RATE_WINDOW_MS) {
+          break;
+        }
+        guard.requestTimestamps.pollFirst();
+      }
+      guard.lastAccessMs = nowMs;
+      if (guard.requestTimestamps.size() >= MAX_TRANSFORMS_PER_WINDOW) {
+        return false;
+      }
+      guard.requestTimestamps.addLast(nowMs);
+      return true;
+    }
+  }
+
+  private static void pruneStaleTransformGuards(long nowMs) {
+    if (TRANSFORM_RUN_GUARDS.size() <= MAX_TRACKED_TRANSFORM_RUNS) {
+      return;
+    }
+    long cutoff = nowMs - WATCHABLE_ROOM_TTL_MS;
+    TRANSFORM_RUN_GUARDS.entrySet().removeIf(entry -> entry.getValue().lastAccessMs < cutoff);
+    if (TRANSFORM_RUN_GUARDS.size() > MAX_TRACKED_TRANSFORM_RUNS) {
+      long windowCutoff = nowMs - TRANSFORM_RATE_WINDOW_MS;
+      TRANSFORM_RUN_GUARDS
+          .entrySet()
+          .removeIf(
+              entry -> {
+                TransformRunGuard g = entry.getValue();
+                synchronized (g) {
+                  return g.monsterTransformCounts.isEmpty() && g.lastAccessMs < windowCutoff;
+                }
+              });
+    }
+  }
+
+  private static boolean hasReachedMonsterTransformLimit(String runSessionKey, int serial) {
+    TransformRunGuard guard = TRANSFORM_RUN_GUARDS.get(runSessionKey);
+    if (guard == null) {
+      return false;
+    }
+    synchronized (guard) {
+      return guard.monsterTransformCounts.getOrDefault(serial, 0) >= MAX_TRANSFORMS_PER_MONSTER;
+    }
+  }
+
+  private static void recordMonsterTransform(String runSessionKey, int serial, long nowMs) {
+    TransformRunGuard guard =
+        TRANSFORM_RUN_GUARDS.computeIfAbsent(runSessionKey, ignored -> new TransformRunGuard(nowMs));
+    synchronized (guard) {
+      guard.lastAccessMs = nowMs;
+      guard.monsterTransformCounts.merge(serial, 1, Integer::sum);
+    }
+  }
+
+  private static String resolveCurrentMonsterNpcId(Session clientSession, int serial) {
+    if (isCombatReadable(clientSession)) {
+      String transformed = clientSession.stageRoom().combat().transformedForm(serial);
+      if (transformed != null && !transformed.isBlank()) {
+        return transformed;
+      }
+    }
+    return clientSession.questNpcId(serial);
+  }
+
   private static int resolveTransformTargetSerial(
       P12WaveStateDao dao,
       Session clientSession,
+      String runSessionKey,
       String npcId,
       StaticNpcLookup staticLookup,
       boolean liveSession) {
     List<Integer> alive = collectAliveCombatSerials(clientSession);
     if (!alive.isEmpty()) {
-      try (Connection conn = dao.database().open()) {
-        for (int serial : alive) {
-          String sourceNpcId = clientSession.questNpcId(serial);
-          if (isAllowedTransformMapping(conn, sourceNpcId, npcId, staticLookup.profile())) {
-            return serial;
-          }
-        }
-        return -1;
-      } catch (SQLException failure) {
-        throw new IllegalStateException("Failed to verify monster transform mapping", failure);
-      }
+      return findEligibleAliveTransformSerial(
+          dao, clientSession, runSessionKey, alive, npcId, staticLookup.profile());
     }
     boolean roomHasTrackedMonsters = hasTrackedCombatMonsters(clientSession);
     if (liveSession || staticLookup.catalogPresent() || roomHasTrackedMonsters) {
@@ -1631,27 +1737,81 @@ public final class StageLobbyStateStore {
     return 0;
   }
 
+  private static int findEligibleAliveTransformSerial(
+      P12WaveStateDao dao,
+      Session clientSession,
+      String runSessionKey,
+      List<Integer> alive,
+      String targetNpcId,
+      NpcTransformProfile targetProfile) {
+    if (!hasValidStaticMaxHp(targetProfile)) {
+      return -1;
+    }
+    try (Connection conn = dao.database().open()) {
+      for (int serial : alive) {
+        if (hasReachedMonsterTransformLimit(runSessionKey, serial)) {
+          continue;
+        }
+        String currentNpcId = resolveCurrentMonsterNpcId(clientSession, serial);
+        if (!isAllowedTransformMapping(conn, currentNpcId, targetNpcId, targetProfile)) {
+          continue;
+        }
+        if (isNonDegradingTransformTarget(conn, clientSession, serial, currentNpcId, targetProfile)) {
+          return serial;
+        }
+      }
+      return -1;
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to verify monster transform mapping", failure);
+    }
+  }
+
   private static boolean isAllowedTransformMapping(
-      Connection conn, String sourceNpcId, String targetNpcId, NpcTransformProfile targetProfile)
+      Connection conn, String currentNpcId, String targetNpcId, NpcTransformProfile targetProfile)
       throws SQLException {
-    if (sourceNpcId == null || sourceNpcId.isBlank() || targetNpcId == null || targetNpcId.isBlank()) {
+    if (currentNpcId == null || currentNpcId.isBlank() || targetNpcId == null || targetNpcId.isBlank()) {
       return false;
     }
-    if (sourceNpcId.equals(targetNpcId)) {
-      return true;
+    if (currentNpcId.equals(targetNpcId)) {
+      return false;
     }
     String targetBase = targetProfile == null ? "" : targetProfile.baseNpcId();
-    if (!targetBase.isBlank() && sourceNpcId.equals(targetBase)) {
+    if (!targetBase.isBlank() && currentNpcId.equals(targetBase)) {
       return true;
     }
-    NpcTransformProfile sourceProfile = lookupStaticNpcProfileOnConn(conn, sourceNpcId);
-    if (sourceProfile != null && !sourceProfile.baseNpcId().isBlank()) {
-      if (targetNpcId.equals(sourceProfile.baseNpcId())
-          || (!targetBase.isBlank() && sourceProfile.baseNpcId().equals(targetBase))) {
-        return true;
+    return hasExplicitTransformWhitelist(conn, currentNpcId, targetNpcId);
+  }
+
+  private static boolean isNonDegradingTransformTarget(
+      Connection conn,
+      Session clientSession,
+      int serial,
+      String currentNpcId,
+      NpcTransformProfile targetProfile)
+      throws SQLException {
+    if (!hasValidStaticMaxHp(targetProfile)) {
+      return false;
+    }
+    double liveMaxHp = 0.0;
+    if (isCombatReadable(clientSession)) {
+      double currentMax = clientSession.stageRoom().combat().monsterMaxHp(serial);
+      if (Double.isFinite(currentMax) && currentMax > 0.0) {
+        liveMaxHp = currentMax;
       }
     }
-    return hasExplicitTransformWhitelist(conn, sourceNpcId, targetNpcId);
+    NpcTransformProfile sourceProfile = lookupStaticNpcProfileOnConn(conn, currentNpcId);
+    double sourceStaticMaxHp = 0.0;
+    if (sourceProfile != null && Double.isFinite(sourceProfile.maxHp()) && sourceProfile.maxHp() > 0.0) {
+      sourceStaticMaxHp = sourceProfile.maxHp();
+    }
+    double baselineMaxHp = Math.max(liveMaxHp, sourceStaticMaxHp);
+    if (targetProfile.maxHp() < baselineMaxHp) {
+      return false;
+    }
+    if (sourceProfile != null && sourceProfile.level() > 0 && targetProfile.level() > 0) {
+      return targetProfile.level() >= sourceProfile.level();
+    }
+    return true;
   }
 
   private static NpcTransformProfile lookupStaticNpcProfileOnConn(Connection conn, String npcId)

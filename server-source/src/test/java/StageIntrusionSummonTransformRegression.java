@@ -8,6 +8,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -71,12 +74,17 @@ public final class StageIntrusionSummonTransformRegression {
   }
 
   private static void spawnAliveMonster(Session session, int slot, int serial, String npcId) {
+    spawnAliveMonsterWithHp(session, slot, serial, npcId, 1200L, 1200.0);
+  }
+
+  private static void spawnAliveMonsterWithHp(
+      Session session, int slot, int serial, String npcId, long maxHp, double curHp) {
     session.questNpc(serial, npcId);
     StageCombatState combat = session.stageRoom().combat();
     byte[] createBody =
-        StageCombatState.buildCreatePopInfoNpc(slot, serial, session.playerSerial(), 1200L, 1200L);
+        StageCombatState.buildCreatePopInfoNpc(slot, serial, session.playerSerial(), maxHp, maxHp);
     combat.noteFrame(session, slot + 1, 0xF704, createBody);
-    combat.monsterHp(serial, 1200.0);
+    combat.monsterHp(serial, curHp);
   }
 
   private static void verifyTownAndNonDungeonRejections(Database db, P12WaveStateDao dao) {
@@ -486,6 +494,203 @@ public final class StageIntrusionSummonTransformRegression {
     }
   }
 
+  private static void verifyTransformGuardsAndRateLimits(Database db, P12WaveStateDao dao)
+      throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO NamedNpc VALUES ('Named_WeakShadow01', 'Boss_Goblin01', 'NAMED', 800.0)");
+      st.execute("INSERT INTO NpcInfo VALUES ('Mob_ZeroHpTarget', 'NORMAL', 20, 0.0)");
+      st.execute("INSERT INTO NpcInfo VALUES ('Mob_LowLevelHighHp', 'NORMAL', 5, 4000.0)");
+      st.execute("INSERT INTO NpcInfo VALUES ('Mob_Slime03', 'NORMAL', 20, 5000.0)");
+      st.execute("INSERT INTO NpcTransformInfo VALUES ('Mob_Slime01', 'Mob_ZeroHpTarget')");
+      st.execute("INSERT INTO NpcTransformInfo VALUES ('Mob_Slime01', 'Mob_LowLevelHighHp')");
+      st.execute("INSERT INTO NpcTransformInfo VALUES ('Mob_Slime02', 'Mob_Slime03')");
+    }
+
+    verifyReverseAndSiblingDowngradeRejected(db, dao);
+    verifyMissingMaxHpAndStrengthDowngradeRejected(db, dao);
+    verifySelfAndSecondTransformRejected(db, dao);
+    verifyTransformSessionRateLimit(db, dao);
+  }
+
+  private static void verifyReverseAndSiblingDowngradeRejected(Database db, P12WaveStateDao dao) {
+    Session hero = makeOfflineSession(8111, 51011, "GuardDowngradeHero");
+    hero.currentStage("Ep01Stage06");
+    hero.dungeonRunId("run-guard-downgrade-001");
+    spawnAliveMonsterWithHp(hero, 0, 900401, "Named_Shadow01", 6000L, 4200.0);
+    StageCombatState combat = hero.stageRoom().combat();
+
+    // 1. Named_Shadow01 -> Boss_Goblin01 反向降级必须被拒绝且血量与持久化状态不变
+    byte[] reverseBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Boss_Goblin01")).u8(1).toByteArray();
+    Map<String, Object> reverseReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, reverseBody);
+    check(
+        Boolean.FALSE.equals(reverseReply.get("IsValiationPass"))
+            && Boolean.FALSE.equals(reverseReply.get("IsMovePosition"))
+            && "".equals(reverseReply.get("NpcId"))
+            && Math.abs(combat.monsterMaxHp(900401) - 6000.0) < 0.01
+            && Math.abs(combat.monsterHp(900401) - 4200.0) < 0.01
+            && StageLobbyStateStore.loadActiveTransform(dao, 8111, hero) == null,
+        "0xD509 rejects reverse Named_Shadow01 -> Boss_Goblin01 downgrade without mutating HP");
+
+    // 2. 同 BaseNpcId 弱兄弟 Named_Shadow01 (6000 HP) -> Named_WeakShadow01 (800 HP) 被拒绝
+    byte[] weakSiblingBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Named_WeakShadow01")).u8(0).toByteArray();
+    Map<String, Object> weakSiblingReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, weakSiblingBody);
+    check(
+        Boolean.FALSE.equals(weakSiblingReply.get("IsValiationPass"))
+            && Math.abs(combat.monsterMaxHp(900401) - 6000.0) < 0.01
+            && Math.abs(combat.monsterHp(900401) - 4200.0) < 0.01
+            && StageLobbyStateStore.loadActiveTransform(dao, 8111, hero) == null,
+        "0xD509 rejects same-BaseNpcId weak sibling Named_Shadow01 -> Named_WeakShadow01");
+  }
+
+  private static void verifyMissingMaxHpAndStrengthDowngradeRejected(
+      Database db, P12WaveStateDao dao) {
+    Session hero = makeOfflineSession(8112, 51012, "GuardStrengthHero");
+    hero.currentStage("Ep01Stage06");
+    hero.dungeonRunId("run-guard-strength-001");
+    spawnAliveMonsterWithHp(hero, 0, 900402, "Mob_Slime01", 1200L, 900.0);
+    StageCombatState combat = hero.stageRoom().combat();
+
+    // 3. 目标 MaxHp = 0（缺失静态血量）被拒绝，不得触发下游 1000.0 HP 回退
+    byte[] zeroHpBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Mob_ZeroHpTarget")).u8(0).toByteArray();
+    Map<String, Object> zeroHpReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, zeroHpBody);
+    check(
+        Boolean.FALSE.equals(zeroHpReply.get("IsValiationPass"))
+            && Math.abs(combat.monsterMaxHp(900402) - 1200.0) < 0.01
+            && Math.abs(combat.monsterHp(900402) - 900.0) < 0.01
+            && StageLobbyStateStore.loadActiveTransform(dao, 8112, hero) == null,
+        "0xD509 rejects target with missing static MaxHp (0) and prevents 1000.0 HP fallback");
+
+    // 4a. 双方均声明正 Level 且目标等级低于源形态等级 -> 拒绝
+    byte[] lowLevelBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Mob_LowLevelHighHp")).u8(0).toByteArray();
+    Map<String, Object> lowLevelReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, lowLevelBody);
+    check(
+        Boolean.FALSE.equals(lowLevelReply.get("IsValiationPass"))
+            && Math.abs(combat.monsterMaxHp(900402) - 1200.0) < 0.01
+            && StageLobbyStateStore.loadActiveTransform(dao, 8112, hero) == null,
+        "0xD509 rejects target whose static Level is lower than source static Level");
+
+    // 4b. 目标 MaxHp (3000) 低于当前房间 monsterMaxHp (4500) -> 拒绝
+    Session boostedHero = makeOfflineSession(8113, 51013, "GuardLiveHpHero");
+    boostedHero.currentStage("Ep01Stage06");
+    boostedHero.dungeonRunId("run-guard-livehp-001");
+    spawnAliveMonsterWithHp(boostedHero, 0, 900403, "Mob_Slime01", 4500L, 4500.0);
+    byte[] slime2Body =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(0).toByteArray();
+    Map<String, Object> liveHpDowngradeReply =
+        dispatchAndDecode(db, boostedHero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2Body);
+    check(
+        Boolean.FALSE.equals(liveHpDowngradeReply.get("IsValiationPass"))
+            && Math.abs(boostedHero.stageRoom().combat().monsterMaxHp(900403) - 4500.0) < 0.01
+            && StageLobbyStateStore.loadActiveTransform(dao, 8113, boostedHero) == null,
+        "0xD509 rejects target whose static MaxHp is lower than live monsterMaxHp");
+  }
+
+  private static void verifySelfAndSecondTransformRejected(Database db, P12WaveStateDao dao) {
+    Session hero = makeOfflineSession(8114, 51014, "GuardSingleMonsterHero");
+    hero.currentStage("Ep01Stage06");
+    hero.dungeonRunId("run-guard-repeat-001");
+    spawnAliveMonsterWithHp(hero, 0, 900404, "Mob_Slime01", 1200L, 600.0);
+    StageCombatState combat = hero.stageRoom().combat();
+
+    // 5a. 同形态自变身 Mob_Slime01 -> Mob_Slime01 被拒绝
+    byte[] selfBody =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime01")).u8(0).toByteArray();
+    Map<String, Object> selfReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, selfBody);
+    check(
+        Boolean.FALSE.equals(selfReply.get("IsValiationPass"))
+            && Math.abs(combat.monsterHp(900404) - 600.0) < 0.01,
+        "0xD509 rejects self-transform Mob_Slime01 -> Mob_Slime01");
+
+    // 首次合法白名单变身 Mob_Slime01 -> Mob_Slime02 成功
+    byte[] slime2Body =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(0).toByteArray();
+    Map<String, Object> firstReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2Body);
+    check(
+        Boolean.TRUE.equals(firstReply.get("IsValiationPass"))
+            && Math.abs(combat.monsterMaxHp(900404) - 3000.0) < 0.01,
+        "0xD509 allows first valid whitelisted transform for monster 900404");
+
+    // 5b. 同一只怪物第二次合法变身 Mob_Slime02 -> Mob_Slime03 被单怪上限拒绝
+    byte[] slime3Body =
+        new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime03")).u8(0).toByteArray();
+    Map<String, Object> secondReply =
+        dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime3Body);
+    check(
+        Boolean.FALSE.equals(secondReply.get("IsValiationPass"))
+            && Math.abs(combat.monsterMaxHp(900404) - 3000.0) < 0.01
+            && "Mob_Slime02".equals(
+                StageLobbyStateStore.resolveCombatTransformNpcId(dao, 8114, hero, 900404)),
+        "0xD509 rejects second transform on the same monster after MAX_TRANSFORMS_PER_MONSTER");
+  }
+
+  private static void verifyTransformSessionRateLimit(Database db, P12WaveStateDao dao) {
+    long baseMillis = 1_800_000_000_000L;
+    try {
+      StageLobbyStateStore.useClock(Clock.fixed(Instant.ofEpochMilli(baseMillis), ZoneOffset.UTC));
+      Session hero = makeOfflineSession(8115, 51015, "GuardRateLimitHero");
+      hero.currentStage("Ep01Stage06");
+      hero.dungeonRunId("run-guard-ratelimit-001");
+      int totalMonsters = StageLobbyStateStore.MAX_TRANSFORMS_PER_WINDOW + 2;
+      for (int i = 0; i < totalMonsters; i++) {
+        spawnAliveMonsterWithHp(hero, i, 900500 + i, "Mob_Slime01", 1200L, 1200.0);
+      }
+
+      byte[] slime2Body =
+          new PacketWriter().bytes(RoleListBuilder.wstr("Mob_Slime02")).u8(0).toByteArray();
+      for (int i = 0; i < StageLobbyStateStore.MAX_TRANSFORMS_PER_WINDOW; i++) {
+        Map<String, Object> okReply =
+            dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2Body);
+        check(
+            Boolean.TRUE.equals(okReply.get("IsValiationPass")),
+            "0xD509 accepts request #" + (i + 1) + " within rate limit window");
+      }
+
+      // 6. 同一滑窗内超过 MAX_TRANSFORMS_PER_WINDOW 的高频请求被拒绝
+      Map<String, Object> rateLimitedReply =
+          dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2Body);
+      int transformedBeforeWindowReset = 0;
+      for (int i = 0; i < totalMonsters; i++) {
+        if (Math.abs(hero.stageRoom().combat().monsterMaxHp(900500 + i) - 3000.0) < 0.01) {
+          transformedBeforeWindowReset++;
+        }
+      }
+      check(
+          Boolean.FALSE.equals(rateLimitedReply.get("IsValiationPass"))
+              && transformedBeforeWindowReset == StageLobbyStateStore.MAX_TRANSFORMS_PER_WINDOW,
+          "0xD509 rejects high-frequency transform exceeding session sliding window");
+
+      // 推进时钟超出滑窗后恢复放行
+      StageLobbyStateStore.useClock(
+          Clock.fixed(
+              Instant.ofEpochMilli(baseMillis + StageLobbyStateStore.TRANSFORM_RATE_WINDOW_MS + 1L),
+              ZoneOffset.UTC));
+      Map<String, Object> recoveredReply =
+          dispatchAndDecode(db, hero, P12CombatStageService.OP_TRANSFORM_MONSTER, slime2Body);
+      int transformedAfterWindowReset = 0;
+      for (int i = 0; i < totalMonsters; i++) {
+        if (Math.abs(hero.stageRoom().combat().monsterMaxHp(900500 + i) - 3000.0) < 0.01) {
+          transformedAfterWindowReset++;
+        }
+      }
+      check(
+          Boolean.TRUE.equals(recoveredReply.get("IsValiationPass"))
+              && transformedAfterWindowReset == StageLobbyStateStore.MAX_TRANSFORMS_PER_WINDOW + 1,
+          "0xD509 accepts transform again after sliding window elapses");
+    } finally {
+      StageLobbyStateStore.resetClock();
+    }
+  }
+
   private static void verifyLiveSessionFailClosedWithoutNpcTable(Path liveDbPath) throws Exception {
     EmbeddedChannel channel = new EmbeddedChannel();
     try (Database db = new Database(liveDbPath.toString())) {
@@ -530,6 +735,7 @@ public final class StageIntrusionSummonTransformRegression {
         verifyRenewNpcSummon(db, dao);
         verifyTransformMonsterWithNpcCatalog(db, dao);
         verifyLiveSessionTransformSpoofBlocked(db, dao);
+        verifyTransformGuardsAndRateLimits(db, dao);
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
