@@ -30,6 +30,48 @@ import org.jfzr.protocol.RoleListBuilder;
 public final class RaidManagementRegression {
   private RaidManagementRegression() {}
 
+  public static void main(String[] args) throws Exception {
+    Path dir = Files.createTempDirectory("raid-mgmt-standalone-");
+    Path dbPath = dir.resolve("raid_mgmt.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedStandaloneFixture(db);
+      run(new P12WaveStateDao(db), dir);
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void seedStandaloneFixture(Database db) throws Exception {
+    try (Connection c = db.open(); Statement st = c.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS game_character("
+          + "id INTEGER PRIMARY KEY, level INTEGER NOT NULL DEFAULT 70,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT OR IGNORE INTO game_character(id, level, gold, dia) VALUES"
+          + "(7001,70,0,0),(7101,70,0,0),(7201,70,0,0),(7202,70,0,0),(7203,70,0,0),(7204,70,0,0),(7205,70,0,0),"
+          + "(7301,70,0,0),(7302,70,0,0),(7303,70,0,0),(7304,70,0,0),(7305,70,0,0),(7399,70,0,0),"
+          + "(7401,70,0,0),(7402,70,0,0),(7403,70,0,0),(7501,70,0,0),(7502,70,0,0),(7601,70,0,0),(7602,70,0,0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory_expansion("
+          + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo("
+          + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
+      st.execute("CREATE TABLE IF NOT EXISTS inventory_tab_map(code TEXT, tab_value INTEGER, scope TEXT)");
+      st.execute("INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
+      st.execute("CREATE TABLE IF NOT EXISTS ItemInfo("
+          + "row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+          + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+      st.execute("INSERT OR REPLACE INTO ItemInfo VALUES(701,'RgRd02Core','CONSUME_TAB',99,0,'HIGH',0)");
+      st.execute("CREATE TABLE IF NOT EXISTS character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " slot_key INTEGER NOT NULL, slot_index INTEGER NOT NULL, item_serial INTEGER NOT NULL,"
+          + " item_serial_hi INTEGER NOT NULL DEFAULT 0, item_id TEXT NOT NULL,"
+          + " item_row_id INTEGER NOT NULL DEFAULT 0, grade TEXT DEFAULT 'LOW',"
+          + " durability REAL NOT NULL DEFAULT 0, stack_count INTEGER DEFAULT 1,"
+          + " equipped INTEGER DEFAULT 0, tab INTEGER NOT NULL DEFAULT 0, option_choice TEXT)");
+    }
+  }
+
   public static void run(P12WaveStateDao dao, Path tempDir) throws Exception {
     verifyEmptyDbJoinListReadOnly(tempDir);
     verifyLegacySchemaMigration(tempDir);
@@ -41,7 +83,8 @@ public final class RaidManagementRegression {
     verifyCombatCallbacksXmlMetadataAndEvents(dao, tempDir);
     verifyApprovalHardeningAndEntryGates(tempDir);
     verifyKickVoteHardeningAndCleanup(tempDir);
-    System.out.println("PASS: RaidManagementRegression (all 9 suites passed)");
+    verifyKickVoteAndDisconnectInvariants(tempDir);
+    System.out.println("PASS: RaidManagementRegression (all 11 suites passed)");
   }
 
   private static void verifyEmptyDbJoinListReadOnly(Path tempDir) throws Exception {
@@ -942,6 +985,214 @@ public final class RaidManagementRegression {
     } finally {
       Files.deleteIfExists(dbPath);
     }
+  }
+
+  private static void verifyKickVoteAndDisconnectInvariants(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("raid_kick_disconnect_invariants.db");
+    try (Database db = new Database(dbPath.toString())) {
+      P12WaveStateDao testDao = new P12WaveStateDao(db);
+      String wk = RaidInstanceService.weekKey(Instant.now());
+      verifyLeaderTransferCancelsKickVoteAndGuardsAnswer(db, testDao, wk);
+      verifyOnlineDenominatorAndDelayedVoterGuard(testDao, wk);
+      verifyTimeoutRemovalPrunesKickVote(testDao, wk);
+      verifyLastOnlineLeaderLeaveFailsRaid(testDao, wk);
+      verifyFailedRetryPreservesDelayedState(db, testDao, wk);
+    } finally {
+      Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void verifyLeaderTransferCancelsKickVoteAndGuardsAnswer(
+      Database db, P12WaveStateDao testDao, String wk) throws Exception {
+    // 1) 3人进行中团本（A=8401团长、B=8402、C=8403），B发起踢C后A转让团长给C -> 投票立即取消
+    int raid = RaidInstanceService.createRaid(testDao, 8401, 84010L, "LeadA", "LeaderGuard", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(testDao, raid, 8402, 84020L, "MemB", 2, wk), "8402 joined");
+    check(RaidInstanceService.joinRaid(testDao, raid, 8403, 84030L, "MemC", 3, wk), "8403 joined");
+    check(RaidInstanceService.startRaid(testDao, raid, 8401, wk), "leader guard raid started");
+
+    check(Integer.valueOf(0).equals(
+        dispatch(testDao, 8402, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8403L)).get("Result")),
+        "B initiated kick vote against C");
+    check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + raid) == 1L,
+        "active kick vote persisted before leader transfer");
+
+    Map<String, Object> transferOv = dispatch(
+        testDao, 8401, RaidInstanceService.OP_CHANGE_LEADER, u64Bytes(8403L));
+    check(Integer.valueOf(0).equals(transferOv.get("Result")), "A transferred leader to C");
+    check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + raid) == 0L,
+        "kick vote targeting new leader C cleared atomically");
+    check(Integer.valueOf(1).equals(
+        dispatch(testDao, 8401, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}).get("Result")),
+        "A AnswerKick rejected after leader transfer cleared vote");
+    check(Integer.valueOf(1).equals(
+        dispatch(testDao, 8402, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}).get("Result")),
+        "B AnswerKick rejected after leader transfer cleared vote");
+    check(scalarLong(testDao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 8403L,
+        "leader_id remains C");
+    check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8403") == 1L, "new leader C still in raid");
+
+    // 2) 直接在数据库构造针对当前团长C的活跃投票，AnswerKick 必须拒绝并删除投票，绝不移出团长
+    long now = System.currentTimeMillis();
+    try (Connection conn = db.open()) {
+      RaidInstanceStore.upsertKickVote(
+          conn, raid, 8402, 8403, "8402", "", now, now + 60_000L);
+    }
+    check(Integer.valueOf(1).equals(
+        dispatch(testDao, 8401, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}).get("Result")),
+        "AnswerKick targeting current leader C rejected");
+    check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + raid) == 0L,
+        "stale vote targeting leader C deleted by AnswerKick guard");
+    check(scalarLong(testDao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) == 8403L,
+        "leader C preserved after AnswerKick guard");
+    check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8403") == 1L, "leader C not removed by AnswerKick");
+
+    dispatch(testDao, 8401, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+    dispatch(testDao, 8402, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+    dispatch(testDao, 8403, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+  }
+
+  private static void verifyOnlineDenominatorAndDelayedVoterGuard(
+      P12WaveStateDao testDao, String wk) throws Exception {
+    // 4人进行中团本（1人断线，3人在线）：断线者不能发起/参与投票，在线分母=2，2名在线同意即通过
+    int raid = RaidInstanceService.createRaid(testDao, 8501, 85010L, "OnA", "OnlineVote", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(testDao, raid, 8502, 85020L, "OnB", 2, wk), "8502 joined");
+    check(RaidInstanceService.joinRaid(testDao, raid, 8503, 85030L, "OnC", 3, wk), "8503 joined");
+    check(RaidInstanceService.joinRaid(testDao, raid, 8504, 85040L, "OffD", 4, wk), "8504 joined");
+    check(RaidInstanceService.startRaid(testDao, raid, 8501, wk), "4-member online vote raid started");
+
+    long now = System.currentTimeMillis();
+    check(RaidInstanceService.markMemberDelayed(testDao, raid, 8504, now - 5_000L), "8504 marked delayed");
+    check(Integer.valueOf(1).equals(
+        dispatch(testDao, 8504, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8503L)).get("Result")),
+        "delayed member cannot initiate kick vote");
+
+    check(Integer.valueOf(0).equals(
+        dispatch(testDao, 8501, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8503L)).get("Result")),
+        "online leader initiated kick vote against online member 8503 with 3 online members");
+    check(Integer.valueOf(1).equals(
+        dispatch(testDao, 8504, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1}).get("Result")),
+        "delayed member vote rejected");
+
+    Map<String, Object> passOv = dispatch(
+        testDao, 8502, RaidInstanceService.OP_ANSWER_KICK, new byte[] {1});
+    check(Integer.valueOf(0).equals(passOv.get("Result"))
+        && Integer.valueOf(1).equals(passOv.get("VoteResult")),
+        "2/2 online voters passed kick vote despite 1 delayed member");
+    check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8503") == 0L, "8503 kicked by online majority");
+
+    // 剩余3人（8501、8502在线，8504断线）：在线不足3人，发起踢人投票必须拒绝
+    check(Integer.valueOf(1).equals(
+        dispatch(testDao, 8501, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8502L)).get("Result")),
+        "kick vote rejected when only 2 of 3 members are online");
+    check(Integer.valueOf(1).equals(
+        dispatch(testDao, 8501, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8504L)).get("Result")),
+        "kick vote against delayed member also rejected when online count < 3");
+
+    dispatch(testDao, 8501, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+    dispatch(testDao, 8502, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+  }
+
+  private static void verifyTimeoutRemovalPrunesKickVote(
+      P12WaveStateDao testDao, String wk) throws Exception {
+    // 场景1：目标超时被 OP_REMOVE_TIMEOUT 移出 -> raid_kick_vote 同步清理
+    int raid1 = RaidInstanceService.createRaid(testDao, 8601, 86010L, "TmA", "TimeoutTarget", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(testDao, raid1, 8602, 86020L, "TmB", 2, wk), "8602 joined");
+    check(RaidInstanceService.joinRaid(testDao, raid1, 8603, 86030L, "TmC", 3, wk), "8603 joined");
+    check(RaidInstanceService.startRaid(testDao, raid1, 8601, wk), "timeout target raid started");
+    check(Integer.valueOf(0).equals(
+        dispatch(testDao, 8602, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8603L)).get("Result")),
+        "8602 initiated vote against 8603");
+    long now = System.currentTimeMillis();
+    check(RaidInstanceService.markMemberDelayed(testDao, raid1, 8603, now - 200_000L), "8603 timed out");
+    Map<String, Object> rmTarget = dispatch(
+        testDao, 8601, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(180_000L));
+    check(Integer.valueOf(0).equals(rmTarget.get("Result"))
+        && Integer.valueOf(1).equals(rmTarget.get("RemovedCount")), "timed-out target 8603 removed");
+    check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + raid1) == 0L,
+        "raid_kick_vote cleared when target removed by OP_REMOVE_TIMEOUT");
+    dispatch(testDao, 8601, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+    dispatch(testDao, 8602, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+
+    // 场景2：投票发起者超时被 OP_REMOVE_TIMEOUT 移出 -> raid_kick_vote 同步清理
+    int raid2 = RaidInstanceService.createRaid(testDao, 8611, 86110L, "TiA", "TimeoutInit", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(testDao, raid2, 8612, 86120L, "TiB", 2, wk), "8612 joined");
+    check(RaidInstanceService.joinRaid(testDao, raid2, 8613, 86130L, "TiC", 3, wk), "8613 joined");
+    check(RaidInstanceService.startRaid(testDao, raid2, 8611, wk), "timeout initiator raid started");
+    check(Integer.valueOf(0).equals(
+        dispatch(testDao, 8612, RaidInstanceService.OP_KICK_MEMBER, u64Bytes(8613L)).get("Result")),
+        "8612 initiated vote against 8613");
+    check(RaidInstanceService.markMemberDelayed(testDao, raid2, 8612, now - 200_000L), "8612 timed out");
+    Map<String, Object> rmInit = dispatch(
+        testDao, 8611, RaidInstanceService.OP_REMOVE_TIMEOUT, u64Bytes(180_000L));
+    check(Integer.valueOf(0).equals(rmInit.get("Result"))
+        && Integer.valueOf(1).equals(rmInit.get("RemovedCount")), "timed-out initiator 8612 removed");
+    check(scalarLong(testDao, "SELECT COUNT(*) FROM raid_kick_vote WHERE raid_serial=" + raid2) == 0L,
+        "raid_kick_vote cleared when initiator removed by OP_REMOVE_TIMEOUT");
+    dispatch(testDao, 8611, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+    dispatch(testDao, 8613, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+  }
+
+  private static void verifyLastOnlineLeaderLeaveFailsRaid(
+      P12WaveStateDao testDao, String wk) throws Exception {
+    // 2人进行中团本（8701在线为团长、8702断线）：最后在线团长非延迟离团 -> 团本转 FAILED，不把团长交给8702
+    int raid = RaidInstanceService.createRaid(testDao, 8701, 87010L, "LastL", "LastOnlineFail", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(testDao, raid, 8702, 87020L, "OffM", 2, wk), "8702 joined");
+    check(RaidInstanceService.startRaid(testDao, raid, 8701, wk), "last online raid started");
+    check(RaidInstanceService.markMemberDelayed(testDao, raid, 8702, System.currentTimeMillis() - 5_000L),
+        "8702 marked delayed");
+
+    Map<String, Object> leaveOv = dispatch(
+        testDao, 8701, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
+    check(Integer.valueOf(0).equals(leaveOv.get("Result")), "last online leader left raid");
+    check("FAILED".equals(scalarString(testDao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "raid transitioned to FAILED when last online member left");
+    check(scalarLong(testDao, "SELECT leader_id FROM raid_instance WHERE raid_serial=" + raid) != 8702L,
+        "leader_id not transferred to delayed member 8702");
+  }
+
+  private static void verifyFailedRetryPreservesDelayedState(
+      Database db, P12WaveStateDao testDao, String wk) throws Exception {
+    // 构造 FAILED 团本（含1名 is_delayed=1, logout_time_ms > 0 成员），团长重试后保留断线标记
+    int raid = RaidInstanceService.createRaid(testDao, 8801, 88010L, "RetL", "RetryDelayed", "RgRd01", 2);
+    check(RaidInstanceService.joinRaid(testDao, raid, 8802, 88020L, "RetOff", 2, wk), "8802 joined");
+    check(RaidInstanceService.startRaid(testDao, raid, 8801, wk), "retry delayed raid started");
+    check(RaidInstanceService.recordMemberDamage(testDao, raid, 8801, 4000L), "8801 damage");
+    check(RaidInstanceService.recordMemberDamage(testDao, raid, 8802, 2500L), "8802 damage");
+    check(Boolean.TRUE.equals(
+        dispatch(testDao, 8801, RaidInstanceService.OP_RAID_FAIL, new byte[0]).get("IsSuccess")),
+        "raid failed");
+
+    long logoutTs = System.currentTimeMillis() - 30_000L;
+    try (Connection conn = db.open(); PreparedStatement ps = conn.prepareStatement(
+        "UPDATE raid_member SET is_delayed=1, logout_time_ms=?, member_state=0 "
+            + "WHERE raid_serial=? AND character_id=8802")) {
+      ps.setLong(1, logoutTs);
+      ps.setInt(2, raid);
+      ps.executeUpdate();
+    }
+
+    check(RaidInstanceService.retryFailedRaid(testDao, raid, 8801), "leader retryFailedRaid succeeded");
+    check("RECRUITING".equals(scalarString(testDao, "SELECT state FROM raid_instance WHERE raid_serial=" + raid)),
+        "retried raid transitioned to RECRUITING");
+    check(scalarLong(testDao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8802") == 1L, "delayed member kept is_delayed=1 after retry");
+    check(scalarLong(testDao, "SELECT logout_time_ms FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8802") == logoutTs, "delayed member kept original logout_time_ms after retry");
+    check(scalarLong(testDao, "SELECT member_state FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8802") == 0L, "delayed member kept disconnected member_state=0 after retry");
+    check(scalarLong(testDao, "SELECT damage_dealt FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8802") == 0L, "delayed member damage_dealt zeroed after retry");
+    check(scalarLong(testDao, "SELECT is_delayed FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8801") == 0L, "online leader kept is_delayed=0 after retry");
+    check(scalarLong(testDao, "SELECT member_state FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8801") == 1L, "online leader kept member_state=1 after retry");
+    check(scalarLong(testDao, "SELECT damage_dealt FROM raid_member WHERE raid_serial=" + raid
+        + " AND character_id=8801") == 0L, "online leader damage_dealt zeroed after retry");
+
+    dispatch(testDao, 8801, RaidInstanceService.OP_LEAVE_RAID, new byte[] {0});
   }
 
   private static String scalarString(P12WaveStateDao dao, String sql) throws Exception {
