@@ -12,6 +12,7 @@ import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
@@ -20,6 +21,10 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -67,8 +72,11 @@ public final class L147VehicleTownPvpGateTest {
       verifyNonVillageStageBlocked(ctx, db, channels);
       verifyNonBlankDungeonRunIdBlocked(ctx, db, channels);
       verifyActivePvpSiegeTournamentMountBlocked(ctx, db, channels);
+      verifyInTxnToctouReCheckRejectsMount(db, dbPath);
       verifyMountedMoveSpeedAndRestoreBlockedInPvp(ctx, db, channels);
       verifyRecoveryAfterPvpSettled(ctx, db, channels);
+      verifyTournamentScheduledPendingAllowed(ctx, db, channels);
+      verifyRestoreRideStateZeroWriteTxn(db, dbPath, root);
       verifyMissingPvpTablesSilentDegradation(root);
 
       System.out.println("L147VehicleTownPvpGateTest PASS assertions=" + assertions);
@@ -176,13 +184,25 @@ public final class L147VehicleTownPvpGateTest {
     assertAllMountPathsBlocked(ctx, db, rider, riderCh, peerCh, bikeHash, "guild_siege JOINED");
     execSql(db, "DELETE FROM pvp_guild_siege_entry");
 
-    // 3. pvp_tournament_match active (red/blue & PLAYING/IN_PROGRESS/ACTIVE)
+    // 3. pvp_tournament_match active (red/blue & IN_ROOM/PLAYING/IN_PROGRESS/ACTIVE)
     execSql(
         db,
         "INSERT INTO pvp_tournament_match(match_id, red_character_id, blue_character_id, state) "
             + "VALUES (1, "
             + CHAR_ID
-            + ", 999, 'PLAYING')");
+            + ", 999, 'IN_ROOM')");
+    assertAllMountPathsBlocked(ctx, db, rider, riderCh, peerCh, bikeHash, "tournament red IN_ROOM");
+    execSql(
+        db,
+        "UPDATE pvp_tournament_match SET red_character_id=999, blue_character_id="
+            + CHAR_ID
+            + ", state='IN_ROOM' WHERE match_id=1");
+    assertAllMountPathsBlocked(ctx, db, rider, riderCh, peerCh, bikeHash, "tournament blue IN_ROOM");
+    execSql(
+        db,
+        "UPDATE pvp_tournament_match SET red_character_id="
+            + CHAR_ID
+            + ", blue_character_id=999, state='PLAYING' WHERE match_id=1");
     assertAllMountPathsBlocked(ctx, db, rider, riderCh, peerCh, bikeHash, "tournament red PLAYING");
     execSql(db, "UPDATE pvp_tournament_match SET state='IN_PROGRESS' WHERE match_id=1");
     assertAllMountPathsBlocked(ctx, db, rider, riderCh, peerCh, bikeHash, "tournament IN_PROGRESS");
@@ -291,7 +311,27 @@ public final class L147VehicleTownPvpGateTest {
     check("0:0:".equals(readRideState(db, CHAR_ID)), "restoreRideState cleared DB in guild siege");
     execSql(db, "DELETE FROM pvp_guild_siege_entry");
 
-    // Re-mount and test tournament match
+    // Re-mount and test tournament match (IN_ROOM production state)
+    VehicleValidationService.validateAndBuild(
+        db, CHAR_ID, RIDER_SERIAL, bikeHash, true, true, FIXED_CLOCK);
+    execSql(
+        db,
+        "INSERT INTO pvp_tournament_match(match_id, red_character_id, blue_character_id, state) "
+            + "VALUES (2, 888, "
+            + CHAR_ID
+            + ", 'IN_ROOM')");
+    assertAllMoveSpeedOverloadsReturnOne(db, rider, "tournament IN_ROOM");
+    var restoredTourneyInRoom =
+        VehicleValidationService.restoreRideState(db, CHAR_ID, RIDER_SERIAL, FIXED_CLOCK);
+    check(
+        restoredTourneyInRoom.allowed() && restoredTourneyInRoom.vehicleHash() == 0,
+        "restoreRideState dismounts in tournament IN_ROOM");
+    check(
+        "0:0:".equals(readRideState(db, CHAR_ID)),
+        "restoreRideState cleared DB in tournament IN_ROOM");
+    execSql(db, "DELETE FROM pvp_tournament_match");
+
+    // Re-mount and test tournament match (legacy ACTIVE state)
     VehicleValidationService.validateAndBuild(
         db, CHAR_ID, RIDER_SERIAL, bikeHash, true, true, FIXED_CLOCK);
     execSql(
@@ -382,6 +422,156 @@ public final class L147VehicleTownPvpGateTest {
         "settled PVP 4-arg speed multiplier restored");
 
     clearSessions(ctx, channels);
+  }
+
+  private static void verifyInTxnToctouReCheckRejectsMount(Database db, Path dbPath)
+      throws Exception {
+    int bikeHash = (int) OpcodeHash.hash(BIKE_ID);
+    execSql(db, "DELETE FROM p14_vehicle_ride_state", "DELETE FROM pvp_tournament_match");
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try (Connection lockConn = openLockConnection(dbPath)) {
+      try (Statement st = lockConn.createStatement()) {
+        st.execute(
+            "INSERT INTO pvp_tournament_match(match_id, red_character_id, blue_character_id, state) "
+                + "VALUES (40, "
+                + CHAR_ID
+                + ", 777, 'IN_ROOM')");
+      }
+      Future<VehicleValidationService.RideOutcome> pendingMount =
+          pool.submit(
+              () ->
+                  VehicleValidationService.validateAndBuild(
+                      db, CHAR_ID, RIDER_SERIAL, bikeHash, true, true, FIXED_CLOCK));
+      Thread.sleep(150L);
+      commitQuietly(lockConn);
+      VehicleValidationService.RideOutcome outcome = pendingMount.get(5, TimeUnit.SECONDS);
+      check(
+          !outcome.allowed() && outcome.result() == VehicleValidationService.RESULT_SCENE_FORBIDDEN,
+          "in-txn TOCTOU re-check rejects mount when IN_ROOM commits before WriteTxn");
+      check(
+          "NONE".equals(readRideState(db, CHAR_ID)),
+          "in-txn TOCTOU rejection performs 0 DB writes");
+    } finally {
+      pool.shutdownNow();
+      execSql(db, "DELETE FROM pvp_tournament_match");
+    }
+  }
+
+  private static void verifyTournamentScheduledPendingAllowed(
+      GameContext ctx, Database db, List<EmbeddedChannel> channels) throws Exception {
+    int bikeHash = (int) OpcodeHash.hash(BIKE_ID);
+    EmbeddedChannel riderCh = newChannel(channels);
+    Session rider = registerSession(ctx, riderCh, CHAR_ID, RIDER_SERIAL, VILLAGE_STAGE, true, null);
+    execSql(db, "DELETE FROM p14_vehicle_ride_state", "DELETE FROM pvp_tournament_match");
+
+    for (String nonActiveState : new String[] {"SCHEDULED", "PENDING", "SETTLED"}) {
+      execSql(
+          db,
+          "DELETE FROM p14_vehicle_ride_state",
+          "DELETE FROM pvp_tournament_match",
+          "INSERT INTO pvp_tournament_match(match_id, red_character_id, blue_character_id, state) "
+              + "VALUES (50, "
+              + CHAR_ID
+              + ", 777, '"
+              + nonActiveState
+              + "')");
+      check(
+          VehicleValidationService.isAuthorizedTownSession(db, rider),
+          "tournament state=" + nonActiveState + " keeps town session authorized");
+      var mounted =
+          VehicleValidationService.validateAndBuild(
+              db, CHAR_ID, RIDER_SERIAL, bikeHash, true, true, FIXED_CLOCK);
+      check(mounted.allowed(), "tournament state=" + nonActiveState + " allows town mount");
+      check(
+          Math.abs(
+                  VehicleValidationService.queryMoveSpeedMultiplier(
+                          db, rider, SPEED_MAP, FIXED_CLOCK)
+                      - 1.45f)
+              < 1e-6f,
+          "tournament state=" + nonActiveState + " preserves town speed multiplier");
+    }
+
+    execSql(db, "DELETE FROM pvp_tournament_match");
+    clearSessions(ctx, channels);
+  }
+
+  private static void verifyRestoreRideStateZeroWriteTxn(Database db, Path dbPath, Path root)
+      throws Exception {
+    int bikeHash = (int) OpcodeHash.hash(BIKE_ID);
+
+    // 1. Fresh DB without p14_vehicle_ride_state: restoreRideState must not open WriteTxn or create table.
+    Path freshDbPath = root.resolve("restore-readonly-fresh.db");
+    try (Database freshDb = new Database(freshDbPath.toString())) {
+      freshDb.applySchema();
+      try (Connection lockConn = openLockConnection(freshDbPath)) {
+        var restored =
+            VehicleValidationService.restoreRideState(freshDb, CHAR_ID, RIDER_SERIAL, FIXED_CLOCK);
+        check(
+            restored.allowed() && restored.vehicleHash() == 0,
+            "fresh DB restoreRideState succeeds under write lock");
+        rollbackQuietly(lockConn);
+      }
+      check(
+          !hasTable(freshDb, "p14_vehicle_ride_state"),
+          "fresh DB restoreRideState does not create p14_vehicle_ride_state");
+    }
+
+    // 2. Unmounted character on existing DB: zero WriteTxn under active write lock.
+    execSql(db, "DELETE FROM p14_vehicle_ride_state", "DELETE FROM pvp_tournament_match");
+    try (Connection lockConn = openLockConnection(dbPath)) {
+      var restoredMissing =
+          VehicleValidationService.restoreRideState(db, CHAR_ID, RIDER_SERIAL, FIXED_CLOCK);
+      check(
+          restoredMissing.allowed() && restoredMissing.vehicleHash() == 0,
+          "unmounted (no row) restoreRideState succeeds under write lock");
+      rollbackQuietly(lockConn);
+    }
+
+    // 3. Validly mounted character on existing DB: zero WriteTxn under active write lock.
+    var mounted =
+        VehicleValidationService.validateAndBuild(
+            db, CHAR_ID, RIDER_SERIAL, bikeHash, true, true, FIXED_CLOCK);
+    check(mounted.allowed(), "mount before readonly restore check");
+    try (Connection lockConn = openLockConnection(dbPath)) {
+      var restoredValid =
+          VehicleValidationService.restoreRideState(db, CHAR_ID, RIDER_SERIAL, FIXED_CLOCK);
+      check(
+          restoredValid.allowed() && restoredValid.vehicleHash() == bikeHash,
+          "validly mounted restoreRideState succeeds under write lock");
+      rollbackQuietly(lockConn);
+    }
+  }
+
+  private static Connection openLockConnection(Path dbPath) throws Exception {
+    Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath.toAbsolutePath());
+    try (Statement st = conn.createStatement()) {
+      st.execute("BEGIN IMMEDIATE");
+    }
+    return conn;
+  }
+
+  private static void commitQuietly(Connection conn) throws Exception {
+    try (Statement st = conn.createStatement()) {
+      st.execute("COMMIT");
+    }
+  }
+
+  private static void rollbackQuietly(Connection conn) throws Exception {
+    try (Statement st = conn.createStatement()) {
+      st.execute("ROLLBACK");
+    }
+  }
+
+  private static boolean hasTable(Database db, String tableName) throws Exception {
+    try (Connection conn = db.open();
+        var ps =
+            conn.prepareStatement(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1")) {
+      ps.setString(1, tableName);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private static void verifyMissingPvpTablesSilentDegradation(Path root) throws Exception {
@@ -554,6 +744,7 @@ public final class L147VehicleTownPvpGateTest {
     s.dungeonRunId(dungeonRunId);
     s.combatPlayerHp(1000.0);
     ctx.sessions().add(s);
+    ctx.sessions().claimAccountOwnership(s);
     return s;
   }
 

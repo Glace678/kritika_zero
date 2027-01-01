@@ -240,9 +240,9 @@ final class VehicleRideStore {
     }
   }
 
-  private static boolean hasActiveTournamentMatch(Connection connection, long characterId)
+  static boolean hasActiveTournamentMatch(Connection connection, long characterId)
       throws SQLException {
-    if (!hasTable(connection, "pvp_tournament_match")) {
+    if (connection == null || characterId <= 0 || !hasTable(connection, "pvp_tournament_match")) {
       return false;
     }
     String sql =
@@ -250,7 +250,7 @@ final class VehicleRideStore {
         SELECT 1
         FROM pvp_tournament_match
         WHERE (red_character_id = ? OR blue_character_id = ?)
-          AND UPPER(COALESCE(state, '')) IN ('PLAYING', 'IN_PROGRESS', 'ACTIVE')
+          AND UPPER(TRIM(COALESCE(state, ''))) IN ('IN_ROOM', 'PLAYING', 'IN_PROGRESS', 'ACTIVE')
         LIMIT 1
         """;
     try (PreparedStatement ps = connection.prepareStatement(sql)) {

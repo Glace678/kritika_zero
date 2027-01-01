@@ -148,21 +148,31 @@ public final class VehicleValidationService {
       if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
         return new RideExecution(rejected(RESULT_SCENE_FORBIDDEN, playerSerial, vehicleHash), false);
       }
-      try (WriteTxn txn = new WriteTxn(connection)) {
-        VehicleRideStore.ensureSchema(connection);
-        Optional<String> ownedVehicleId =
-            VehicleRideStore.resolveOwnedVehicleId(connection, characterId, vehicleHash, now, true);
-        if (ownedVehicleId.isEmpty()) {
-          txn.rollback();
-          return new RideExecution(rejected(RESULT_NOT_OWNED, playerSerial, vehicleHash), false);
-        }
-        VehicleRideStore.saveRideState(
-            connection, characterId, vehicleHash, ownedVehicleId.get(), true, now);
-        txn.commit();
-        return new RideExecution(mountedOutcome(playerSerial, vehicleHash), true);
-      }
+      return mountInTxn(connection, characterId, playerSerial, vehicleHash, now);
     } catch (SQLException ex) {
       throw new IllegalStateException("Failed to validate and persist vehicle ride state", ex);
+    }
+  }
+
+  private static RideExecution mountInTxn(
+      Connection connection, long characterId, int playerSerial, int vehicleHash, long now)
+      throws SQLException {
+    try (WriteTxn txn = new WriteTxn(connection)) {
+      if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
+        txn.rollback();
+        return new RideExecution(rejected(RESULT_SCENE_FORBIDDEN, playerSerial, vehicleHash), false);
+      }
+      VehicleRideStore.ensureSchema(connection);
+      Optional<String> ownedVehicleId =
+          VehicleRideStore.resolveOwnedVehicleId(connection, characterId, vehicleHash, now, true);
+      if (ownedVehicleId.isEmpty()) {
+        txn.rollback();
+        return new RideExecution(rejected(RESULT_NOT_OWNED, playerSerial, vehicleHash), false);
+      }
+      VehicleRideStore.saveRideState(
+          connection, characterId, vehicleHash, ownedVehicleId.get(), true, now);
+      txn.commit();
+      return new RideExecution(mountedOutcome(playerSerial, vehicleHash), true);
     }
   }
 
@@ -176,31 +186,48 @@ public final class VehicleValidationService {
       return rejected(RESULT_NOT_OWNED, playerSerial, 0);
     }
     long now = nowEpochSeconds(clock);
-    try (Connection connection = db.open();
-        WriteTxn txn = new WriteTxn(connection)) {
-      VehicleRideStore.ensureSchema(connection);
+    try (Connection connection = db.open()) {
+      if (!VehicleRideStore.hasTable(connection, "p14_vehicle_ride_state")) {
+        return dismountedOutcome(playerSerial);
+      }
       VehicleRideStore.RideStateRow state = VehicleRideStore.loadRideState(connection, characterId);
       if (state == null || !state.mounted() || state.vehicleHash() == 0) {
-        txn.commit();
         return dismountedOutcome(playerSerial);
       }
-      if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
-        VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
-        txn.commit();
-        return dismountedOutcome(playerSerial);
-      }
-      Optional<String> owned =
-          VehicleRideStore.resolveOwnedVehicleId(
-              connection, characterId, state.vehicleHash(), now, true);
-      if (owned.isPresent()) {
-        txn.commit();
+      if (isMountedStateValid(connection, characterId, state.vehicleHash(), now)) {
         return mountedOutcome(playerSerial, state.vehicleHash());
+      }
+      return clearInvalidRideStateInTxn(connection, characterId, playerSerial, now);
+    } catch (SQLException ex) {
+      throw new IllegalStateException("Failed to restore vehicle ride state", ex);
+    }
+  }
+
+  private static boolean isMountedStateValid(
+      Connection connection, long characterId, int vehicleHash, long now) throws SQLException {
+    if (VehicleRideStore.isInActivePvpOrSiege(connection, characterId)) {
+      return false;
+    }
+    return VehicleRideStore.resolveOwnedVehicleId(connection, characterId, vehicleHash, now, true)
+        .isPresent();
+  }
+
+  private static RideOutcome clearInvalidRideStateInTxn(
+      Connection connection, long characterId, int playerSerial, long now) throws SQLException {
+    try (WriteTxn txn = new WriteTxn(connection)) {
+      VehicleRideStore.RideStateRow latest =
+          VehicleRideStore.loadRideState(connection, characterId);
+      if (latest == null || !latest.mounted() || latest.vehicleHash() == 0) {
+        txn.rollback();
+        return dismountedOutcome(playerSerial);
+      }
+      if (isMountedStateValid(connection, characterId, latest.vehicleHash(), now)) {
+        txn.rollback();
+        return mountedOutcome(playerSerial, latest.vehicleHash());
       }
       VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
       txn.commit();
       return dismountedOutcome(playerSerial);
-    } catch (SQLException ex) {
-      throw new IllegalStateException("Failed to restore vehicle ride state", ex);
     }
   }
 
@@ -419,18 +446,6 @@ public final class VehicleValidationService {
       throws SQLException {
     return VehicleRideStore.resolveOwnedVehicleId(
         connection, characterId, vehicleHash, nowEpochSeconds);
-  }
-
-  private static RideOutcome dismountInTxn(
-      Connection connection, WriteTxn txn, long characterId, int playerSerial, long now)
-      throws SQLException {
-    VehicleRideStore.RideStateRow current =
-        VehicleRideStore.loadRideState(connection, characterId);
-    if (current != null && current.mounted()) {
-      VehicleRideStore.saveRideState(connection, characterId, 0, "", false, now);
-    }
-    txn.commit();
-    return dismountedOutcome(playerSerial);
   }
 
   private static long nowEpochSeconds(Clock clock) {
