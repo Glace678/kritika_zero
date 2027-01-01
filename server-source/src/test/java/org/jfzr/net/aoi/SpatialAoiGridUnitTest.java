@@ -275,6 +275,56 @@ public final class SpatialAoiGridUnitTest {
     }
   }
 
+  private static void verifyNullPositionVillageSessionReturnsEmptyAndRecovers() {
+    var manager = new SessionManager();
+    var scenes = new SpatialAoiGrid.Scenes();
+    Session viewer = villageSession(manager, 41, 0f, 0f);
+    Session sameTownPeer = villageSession(manager, 42, 50f, 0f);
+    Session otherTownPeer = villageSession(manager, 43, 50f, 0f);
+    Session dungeonPeer = villageSession(manager, 44, 50f, 0f);
+    viewer.currentStage("V01");
+    sameTownPeer.currentStage("V01");
+    otherTownPeer.currentStage("V02");
+    dungeonPeer.villageEntry(false);
+    dungeonPeer.currentStage("Stg_01_01");
+    try {
+      scenes.update(viewer);
+      scenes.update(sameTownPeer);
+      scenes.update(otherTownPeer);
+      scenes.update(dungeonPeer);
+      require(
+          scenes.candidates(viewer, manager).size() == 1
+              && scenes.candidates(viewer, manager).contains(sameTownPeer),
+          "同镇合法坐标查询应命中同镇邻居");
+
+      viewer.scenePosition(null);
+      Collection<Session> nullPosCandidates = scenes.candidates(viewer, manager);
+      require(
+          nullPosCandidates.isEmpty(),
+          "空坐标村庄会话查询必须返回空集合，不得回退全服 Stage.GAME，实际="
+              + nullPosCandidates.size());
+      require(
+          scenes.candidates(sameTownPeer, manager).isEmpty(),
+          "空坐标村庄会话查询后应清理其旧网格槽位");
+      require(
+          scenes.candidates(null, manager).isEmpty(),
+          "null 会话查询应安全返回空集合");
+
+      Collection<Session> dungeonCandidates = scenes.candidates(dungeonPeer, manager);
+      require(
+          dungeonCandidates.size() == 4,
+          "非村庄会话应保留 Stage.GAME 回退路径，实际=" + dungeonCandidates.size());
+
+      viewer.scenePosition(new float[] {0f, 0f, 0f});
+      Collection<Session> recovered = scenes.candidates(viewer, manager);
+      require(
+          recovered.size() == 1 && recovered.contains(sameTownPeer),
+          "恢复有效坐标后同镇查询应正常命中且零误杀");
+    } finally {
+      closeAll(viewer, sameTownPeer, otherTownPeer, dungeonPeer);
+    }
+  }
+
   public static void main(String[] args) {
     verifyDefaultScaleRecallAndFiltering();
     verifyExplicitOneToOneScale();
@@ -284,6 +334,7 @@ public final class SpatialAoiGridUnitTest {
     verifyMatchesSpace();
     verifyMatchesSpaceContract();
     verifyCrossTownSpaceDriftFilteredAndSwept();
+    verifyNullPositionVillageSessionReturnsEmptyAndRecovers();
     System.out.println("SpatialAoiGridUnitTest OK");
   }
 }

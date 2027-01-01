@@ -328,12 +328,12 @@ public final class L015AppearanceAoiBroadcastTest {
           L015SafeAoiNeighborFilter.findNeighbors(scenes, actor, manager).isEmpty(),
           "non-village actor must return empty list and never fallback");
 
-      // Prove pre-guard blocks fallback when scenePosition is null
+      // Verify SpatialAoiGrid.Scenes.candidates and pre-guard both block fallback when scenePosition is null
       actor.villageEntry(true);
       actor.scenePosition(null);
       check(
-          scenes.candidates(actor, manager).size() > 1,
-          "raw SpatialAoiGrid.candidates falls back when scenePosition is null");
+          scenes.candidates(actor, manager).isEmpty(),
+          "SpatialAoiGrid.candidates must return empty list when village scenePosition is null");
       check(
           L015SafeAoiNeighborFilter.findNeighbors(scenes, actor, manager).isEmpty(),
           "null scenePosition actor must return empty list and never fallback");

@@ -249,8 +249,7 @@ public final class SpatialAoiGrid<T> {
           && session.villageEntry()
           && session.characterId() > 0
           && session.currentStage() != null
-          && !session.currentStage().isBlank()
-          && grid.matchesSpace(session, session.currentStage(), session.combatSector());
+          && !session.currentStage().isBlank();
     }
 
     private static boolean sameVillageSpace(Session first, Session second) {
@@ -259,8 +258,15 @@ public final class SpatialAoiGrid<T> {
     }
 
     public Collection<Session> candidates(Session clientSession, SessionManager manager) {
-      if (!clientSession.villageEntry() || clientSession.scenePosition() == null) {
+      if (clientSession == null) {
+        return List.of();
+      }
+      if (!clientSession.villageEntry()) {
         return manager.byStage(Stage.GAME);
+      }
+      if (clientSession.scenePosition() == null) {
+        grid.remove(clientSession);
+        return List.of();
       }
 
       update(clientSession);
