@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.List;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.redteam.guards.L074_IdentityLifecycleGuard;
 
 /**
  * Declarative cross-table redundant character-name synchronization executed inside the atomic
@@ -73,23 +74,7 @@ final class P12CharacterRenameTableSync {
             conn, "p12_friend_relation", "character_id", "target_name", "relation_type", "updated_at")) {
       return;
     }
-    execUpdate(
-        conn,
-        "DELETE FROM p12_friend_relation WHERE target_name = ? AND relation_type <> 'BEST_FRIEND' "
-            + "AND EXISTS (SELECT 1 FROM p12_friend_relation dup "
-            + "WHERE dup.character_id = p12_friend_relation.character_id "
-            + "AND dup.target_name = ? "
-            + "AND dup.relation_type = p12_friend_relation.relation_type "
-            + "AND dup.relation_type <> 'BEST_FRIEND')",
-        oldName,
-        newName);
-    execUpdate(
-        conn,
-        "UPDATE p12_friend_relation SET target_name = ?, updated_at = ? "
-            + "WHERE target_name = ? AND relation_type <> 'BEST_FRIEND'",
-        newName,
-        nowMillis,
-        oldName);
+    L074_IdentityLifecycleGuard.resolveRenameRelationMerge(conn, oldName, newName, nowMillis);
   }
 
   private static void syncMentorRegistration(

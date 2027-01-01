@@ -221,7 +221,7 @@ public final class L074_IdentityLifecycleGuard {
     String sql =
         "UPDATE p12_friend_relation "
             + "SET relation_type = 'BLOCKED', memo = '', updated_at = ? "
-            + "WHERE target_name = ? AND relation_type != 'BLOCKED' "
+            + "WHERE target_name = ? AND relation_type NOT IN ('BLOCKED', 'BEST_FRIEND') "
             + "AND EXISTS (SELECT 1 FROM p12_friend_relation old_rel "
             + "WHERE old_rel.character_id = p12_friend_relation.character_id "
             + "AND old_rel.target_name = ? AND old_rel.relation_type = 'BLOCKED')";
@@ -237,7 +237,8 @@ public final class L074_IdentityLifecycleGuard {
       throws SQLException {
     String sql =
         "DELETE FROM p12_friend_relation "
-            + "WHERE target_name = ? AND EXISTS (SELECT 1 FROM p12_friend_relation dup "
+            + "WHERE target_name = ? AND relation_type != 'BEST_FRIEND' "
+            + "AND EXISTS (SELECT 1 FROM p12_friend_relation dup "
             + "WHERE dup.character_id = p12_friend_relation.character_id AND dup.target_name = ?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, oldName);
@@ -249,7 +250,8 @@ public final class L074_IdentityLifecycleGuard {
   private static int renameRemainingOldRows(
       Connection conn, String oldName, String newName, long now) throws SQLException {
     String sql =
-        "UPDATE p12_friend_relation SET target_name = ?, updated_at = ? WHERE target_name = ?";
+        "UPDATE p12_friend_relation SET target_name = ?, updated_at = ? "
+            + "WHERE target_name = ? AND relation_type != 'BEST_FRIEND'";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, newName);
       ps.setLong(2, now);

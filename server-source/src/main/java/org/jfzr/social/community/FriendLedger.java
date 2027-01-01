@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import org.jfzr.redteam.guards.L074_IdentityLifecycleGuard;
 
 public final class FriendLedger {
   static final String BEST = "BEST_FRIEND";
@@ -119,32 +120,8 @@ public final class FriendLedger {
 
   public static boolean isBlockedBetweenAccounts(
       Connection connection, long accountA, long accountB) throws SQLException {
-    return isAccountBlockedBy(connection, accountA, accountB)
-        || isAccountBlockedBy(connection, accountB, accountA);
-  }
-
-  private static boolean isBlocked(
-      Connection connection,
-      long blockerAccountId,
-      int blockerCharacterId,
-      long blockedAccountId,
-      int blockedCharacterId)
-      throws SQLException {
-    String sql = """
-        SELECT 1 FROM game_character blocker
-        JOIN p12_friend_relation rel ON rel.character_id=blocker.id AND rel.relation_type='BLOCKED'
-        JOIN game_character blocked ON blocked.account_id=? AND blocked.delete_at IS NULL
-          AND (?=0 OR blocked.id=?)
-        WHERE blocker.account_id=? AND blocker.delete_at IS NULL AND (?=0 OR blocker.id=?)
-          AND rel.target_name=blocked.name
-        LIMIT 1
-        """;
-    try (PreparedStatement statement = prepare(
-            connection, sql, blockedAccountId, blockedCharacterId, blockedCharacterId,
-            blockerAccountId, blockerCharacterId, blockerCharacterId);
-        ResultSet rows = statement.executeQuery()) {
-      return rows.next();
-    }
+    return L074_IdentityLifecycleGuard.isBlockedBetweenAccountsIgnoreSoftDelete(
+        connection, accountA, accountB);
   }
 
   long insertOnce(String name, String kind) throws SQLException {
