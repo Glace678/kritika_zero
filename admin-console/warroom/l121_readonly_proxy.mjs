@@ -1,7 +1,7 @@
-// 【职责】提供零依赖本地同源只读网关，托管 warroom 静态资产并物理拦截全部写请求与敏感端点。
+// 【职责】提供零依赖本地同源只读网关，托管 admin-console/warroom 静态资产并物理拦截全部写请求与敏感端点。
 // 【上下游】上游连接 AdminControlPlane（127.0.0.1:<port>）；下游向同源浏览器提供静态文件与只读 API。
-// 【不变量】仅放行 GET/HEAD 及 /api/session|/api/events|/api/view；下游断开 SSE 即时销毁上游请求；不记录 Cookie。
-// 【验证入口】执行 node --test admin-console/warroom/test_warroom.mjs 验证 405 阻断、SSE 槽位释放与静态安全头。
+// 【线程/不变量】仅放行 GET/HEAD 及 /api/session|/api/events|/api/view；下游断开 SSE 即时销毁上游请求；不记录 Cookie。
+// 【修改验证入口】执行 node --test admin-console/warroom/test_warroom.mjs 验证 405 阻断、SSE 槽位释放与静态安全头。
 
 import http from 'node:http';
 import fs from 'node:fs';

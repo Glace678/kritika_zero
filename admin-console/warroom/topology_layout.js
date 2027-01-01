@@ -1,7 +1,7 @@
-// 【模块职责】管理面向数据的 TypedArray 图状态、空间哈希网格斥力布局、O(1) 拾取与多维筛选。
-// 【上游入口与下游输出】由 topology.js 驱动步进与筛选，输出节点坐标、可见性掩码与拾取命中索引。
-// 【线程模型与不变量】步进热路径零堆对象分配；空间网格与节点坐标同步更新，确保拾取与暴力查询 100% 一致。
-// 【安全修改指南】调整网格尺寸或斥力参数后运行 node admin-console/warroom/test_warroom.mjs 检查耗时与拾取精度。
+// 【职责】管理面向数据的 TypedArray 图状态、空间哈希网格斥力布局、O(1) 拾取与多维筛选。
+// 【上下游】由 topology.js 驱动步进与筛选，输出节点坐标、可见性掩码与拾取命中索引。
+// 【线程/不变量】步进热路径零堆对象分配；空间网格与节点坐标同步更新，buildHopSubset 采用 O(1) 位掩码。
+// 【修改验证入口】运行 node --test admin-console/warroom/test_warroom.mjs 检查布局耗时与拾取精度。
 
 const GRID_BUCKETS = 4096;
 const GRID_MASK = GRID_BUCKETS - 1;
@@ -50,7 +50,6 @@ export function createGraphState(bundle, options = {}) {
   const visibleNode = new Uint8Array(nodeCount).fill(1);
   const visibleEdge = new Uint8Array(edgeCount).fill(1);
 
-  // Deterministic golden-angle spiral initial placement to prevent overlap singularity
   const goldenAngle = 2.399963229728653;
   for (let i = 0; i < nodeCount; i += 1) {
     const radius = 26 * Math.sqrt(i + 1);
@@ -108,7 +107,7 @@ export function createGraphState(bundle, options = {}) {
     cooling: 0.965,
     sleepThreshold: 0.15,
     kineticEnergy: 100.0,
-    sleeping: false,
+    sleeping: nodeCount === 0,
     stepCount: 0,
     pinnedNode: -1,
   };
@@ -129,6 +128,10 @@ export function rebuildSpatialGrid(state) {
 }
 
 export function wakeLayout(state, temperature = 0.65) {
+  if (state.nodeCount === 0) {
+    state.sleeping = true;
+    return;
+  }
   state.sleeping = false;
   if (state.temperature < temperature) {
     state.temperature = temperature;
@@ -156,13 +159,11 @@ export function stepForceLayout(state) {
 
   rebuildSpatialGrid(state);
 
-  const repulsionCutoff = cellSize;
-  const repulsionCutoffSq = repulsionCutoff * repulsionCutoff;
+  const repulsionCutoffSq = cellSize * cellSize;
   const repulsionStrength = 950.0;
   const maxNeighborsPerNode = 18;
   const temp = state.temperature;
 
-  // 1. Spatial-grid local repulsion
   for (let i = 0; i < nodeCount; i += 1) {
     const xi = x[i];
     const yi = y[i];
@@ -195,7 +196,6 @@ export function stepForceLayout(state) {
     vy[i] = (vy[i] + fy * temp) * 0.82;
   }
 
-  // 2. Edge spring attraction
   const idealLength = 68.0;
   const springK = 0.012 * temp;
   for (let e = 0; e < edgeCount; e += 1) {
@@ -213,7 +213,6 @@ export function stepForceLayout(state) {
     vy[d] -= py;
   }
 
-  // 3. Center gravity + integration + kinetic energy
   const gravity = 0.0055 * temp;
   const maxStep = 24.0;
   let energy = 0;
@@ -244,7 +243,6 @@ export function stepForceLayout(state) {
     energy += nvx * nvx + nvy * nvy;
   }
 
-  // Gently remove net centroid drift when no node is pinned
   if (state.pinnedNode < 0) {
     const shiftX = (sumX / nodeCount) * 0.25;
     const shiftY = (sumY / nodeCount) * 0.25;
@@ -298,23 +296,28 @@ export function pickNodeInGrid(state, worldX, worldY, hitRadius) {
 
 function buildHopSubset(state, anchorIndex, hops) {
   const allowed = new Uint8Array(state.nodeCount);
+  let frontierMask = new Uint8Array(state.nodeCount);
   allowed[anchorIndex] = 1;
-  let frontier = [anchorIndex];
+  frontierMask[anchorIndex] = 1;
+
   for (let h = 0; h < hops; h += 1) {
-    const nextFrontier = [];
+    const nextFrontierMask = new Uint8Array(state.nodeCount);
+    let added = 0;
     for (let e = 0; e < state.edgeCount; e += 1) {
       const s = state.edgeSrc[e];
       const d = state.edgeDst[e];
-      if (allowed[s] === 1 && allowed[d] === 0 && frontier.includes(s)) {
+      if (frontierMask[s] === 1 && allowed[d] === 0) {
         allowed[d] = 1;
-        nextFrontier.push(d);
-      } else if (allowed[d] === 1 && allowed[s] === 0 && frontier.includes(d)) {
+        nextFrontierMask[d] = 1;
+        added += 1;
+      } else if (frontierMask[d] === 1 && allowed[s] === 0) {
         allowed[s] = 1;
-        nextFrontier.push(s);
+        nextFrontierMask[s] = 1;
+        added += 1;
       }
     }
-    frontier = nextFrontier;
-    if (frontier.length === 0) {
+    frontierMask = nextFrontierMask;
+    if (added === 0) {
       break;
     }
   }
@@ -323,7 +326,7 @@ function buildHopSubset(state, anchorIndex, hops) {
 
 export function applyGraphFilter(state, filter = {}) {
   const taintThreshold = Number(filter.taintThreshold ?? 0);
-  const accountId = String(filter.accountId || "").trim();
+  const accountId = String(filter.accountId || '').trim();
   const hops = Math.max(0, Math.min(3, Math.trunc(Number(filter.hops ?? 1))));
   const activeMask = filter.activePatternMask ?? 0;
   const onlyPatterns = Boolean(filter.onlyPatterns);
@@ -367,6 +370,6 @@ export function applyGraphFilter(state, filter = {}) {
   return {
     visibleNodes: vNodes,
     visibleEdges: vEdges,
-    matchedAccountIndex: accountId ? state.idToIndex.get(accountId) ?? -1 : -1,
+    matchedAccountIndex: accountId ? (state.idToIndex.get(accountId) ?? -1) : -1,
   };
 }

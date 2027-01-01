@@ -1,9 +1,11 @@
-// 【职责】实现只读实盘大屏弹性适配器：角色能力矩阵、跨标签单 SSE 复用、300 帧无感重连与 429/401 降级。
-// 【上下游】上游接入只读控制面或本地代理 /api/session|/api/view|/api/events；下游向 warroom.js 推送状态快照。
-// 【不变量】全程仅允许 GET 只读请求；断线重连不清空既有视图缓存；401 立即停机并清理全部定时器。
-// 【验证入口】执行 node --test admin-console/warroom/test_warroom.mjs 验证状态机与双标签频道复用。
+// 【职责】实现只读实盘大屏弹性适配器：并发视图拉取、角色矩阵、单 SSE 复用、双形态验真与容错降级。
+// 【上下游】上游接入只读代理 /api/session|/api/view|/api/events；下游向 warroom.js 推送状态快照。
+// 【线程/不变量】全程仅允许 GET；JSON 解析异常隔离；/api/events 探测具超时保护；401 立即停机清定时器。
+// 【修改验证入口】执行 node --test admin-console/warroom/test_warroom.mjs 验证状态机与双标签复用。
 
 import { L121SseMesh, CHANNEL_NAME } from './l121_sse_mesh.js';
+import { verifyEvidenceChain } from './l121_evidence_verifier.js';
+import { normalizeBanItem } from './l121_forensics_contract.js';
 
 export { CHANNEL_NAME };
 export const WORLD_SAMPLE_LIMIT = 200;
@@ -21,11 +23,14 @@ const DEFAULT_OPTS = Object.freeze({
   heartbeatMs: 2000,
   leaseTimeoutMs: 6000,
   electionDelayMs: 120,
+  failoverMinMs: 80,
+  failoverMaxMs: 320,
   reconnectMinMs: 500,
   reconnectMaxMs: 1500,
   pollBaseMs: 3000,
   pollMaxMs: 15000,
   sseRecoveryMs: 60000,
+  eventsProbeTimeoutMs: 3000,
   expiringSoonSec: 120,
   countdownMs: 1000,
 });
@@ -70,11 +75,19 @@ function randomJitter(minMs, maxMs, rng) {
   return minMs + Math.floor(rng() * (Math.max(0, maxMs - minMs) + 1));
 }
 
+async function safeParseJson(res) {
+  try {
+    return { ok: true, data: await res.json(), error: null };
+  } catch (err) {
+    return { ok: false, data: null, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 export class L121LiveAdapter {
   constructor(options = {}) {
     this.opts = { ...DEFAULT_OPTS, ...options };
-    this.fetchImpl = options.fetch || globalThis.fetch.bind(globalThis);
-    this.EventSourceImpl = options.EventSource || globalThis.EventSource;
+    this.fetchImpl = options.fetch || globalThis.fetch?.bind(globalThis);
+    this.EventSourceImpl = options.EventSource !== undefined ? options.EventSource : globalThis.EventSource;
     this.BroadcastChannelImpl = options.BroadcastChannel !== undefined
       ? options.BroadcastChannel
       : globalThis.BroadcastChannel;
@@ -82,6 +95,7 @@ export class L121LiveAdapter {
     this.rng = options.random || Math.random;
     this.tabId = options.tabId || ('tab-' + Math.floor(this.rng() * 1e9).toString(36));
     this.listeners = new Set();
+    this.verifySeq = 0;
     this._resetRuntime();
   }
 
@@ -108,6 +122,7 @@ export class L121LiveAdapter {
       live: null,
       views: {},
       viewStates: { ...baseCaps.viewStates },
+      evidenceReport: null,
       worldTruncated: false,
       frameCount: 0,
       lastSignalRevision: null,
@@ -115,6 +130,7 @@ export class L121LiveAdapter {
       expiringSoon: false,
       pollDelayMs: this.opts.pollBaseMs,
       updatedAt: null,
+      lastFrameArrivalAt: null,
     };
   }
 
@@ -198,7 +214,12 @@ export class L121LiveAdapter {
       this._setStatus('OFFLINE_ERROR', '会话探测异常 HTTP ' + res.status);
       return false;
     }
-    const info = await res.json();
+    const parsed = await safeParseJson(res);
+    if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
+      this._setStatus('OFFLINE_ERROR', '会话响应 JSON 解析失败：' + (parsed.error || '空对象'));
+      return false;
+    }
+    const info = parsed.data;
     const caps = buildCapabilityMatrix(info.role);
     this.state.session = {
       user: info.user,
@@ -253,21 +274,37 @@ export class L121LiveAdapter {
       this._emit();
       return null;
     }
-    const payload = await res.json();
-    this._applyViewPayload(viewKey, payload);
-    return payload;
+    const parsed = await safeParseJson(res);
+    if (!parsed.ok || !parsed.data || typeof parsed.data !== 'object') {
+      this.state.viewStates[viewKey] = { status: 'ERROR', reason: 'JSON 解析失败：' + (parsed.error || '空响应') };
+      this._emit();
+      return null;
+    }
+    await this._applyViewPayload(viewKey, parsed.data);
+    return parsed.data;
   }
 
-  _applyViewPayload(viewKey, payload) {
-    const rows = Array.isArray(payload.rows) ? payload.rows : [];
+  async _applyViewPayload(viewKey, payload) {
+    const rawRows = Array.isArray(payload.rows) ? payload.rows : [];
+    const rows = viewKey === 'bans'
+      ? rawRows.map((item, idx) => normalizeBanItem(item, idx)).filter(Boolean)
+      : rawRows;
     this.state.views[viewKey] = rows;
     this.state.viewStates[viewKey] = { status: 'READY', reason: null };
-    this.state.updatedAt = payload.at ? payload.at * 1000 : this.now();
+    this.state.updatedAt = payload.at ? (payload.at < 1e12 ? payload.at * 1000 : payload.at) : this.now();
     if (viewKey === 'live' && rows[0]) {
       this.state.live = rows[0];
     }
     if (viewKey === 'world' || viewKey === 'live') {
       this.state.worldTruncated = computeWorldTruncated(this.state.views.world, this.state.live);
+    }
+    if (viewKey === 'fairplay') {
+      const seq = ++this.verifySeq;
+      const report = await verifyEvidenceChain(rows);
+      if (seq === this.verifySeq && this.running) {
+        this.state.evidenceReport = report;
+        this.state.views.fairplay = report.records;
+      }
     }
     this._emit();
   }
@@ -282,12 +319,7 @@ export class L121LiveAdapter {
     if (this.state.capabilities.hasSignalRevision) {
       targets.push('fairplay', 'bans', 'telemetry');
     }
-    for (const key of targets) {
-      if (!this.running || this.state.status === 'SESSION_EXPIRED') {
-        return;
-      }
-      await this.fetchView(key);
-    }
+    await Promise.allSettled(targets.map((key) => this.fetchView(key)));
   }
 
   async _startMesh() {
@@ -295,9 +327,12 @@ export class L121LiveAdapter {
       tabId: this.tabId,
       BroadcastChannelImpl: this.BroadcastChannelImpl,
       now: this.now,
+      random: this.rng,
       heartbeatMs: this.opts.heartbeatMs,
       leaseTimeoutMs: this.opts.leaseTimeoutMs,
       electionDelayMs: this.opts.electionDelayMs,
+      failoverMinMs: this.opts.failoverMinMs,
+      failoverMaxMs: this.opts.failoverMaxMs,
       getStatus: () => this.state.status,
       onBecomeLeader: (role) => {
         this.state.meshRole = role;
@@ -322,7 +357,7 @@ export class L121LiveAdapter {
   }
 
   _openEventSource() {
-    if (!this.running || this.state.status === 'SESSION_EXPIRED') {
+    if (!this.running || this.state.status === 'SESSION_EXPIRED' || !this.EventSourceImpl) {
       return;
     }
     this._closeEventSource();
@@ -358,6 +393,7 @@ export class L121LiveAdapter {
     this.state.live = payload;
     this.state.frameCount = frameCount;
     this.state.updatedAt = this.now();
+    this.state.lastFrameArrivalAt = performance.now();
     this.state.worldTruncated = computeWorldTruncated(this.state.views.world, payload);
     const isFollower = this.state.meshRole === 'FOLLOWER';
     const status = isFollower ? 'FOLLOWER_SYNC' : 'LIVE_SSE';
@@ -427,6 +463,7 @@ export class L121LiveAdapter {
     }
     if (receivedFrames === 0 && typeof AbortController !== 'undefined') {
       const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), this.opts.eventsProbeTimeoutMs);
       try {
         const res = await this.readonlyGet('/api/events', {
           allowEventsProbe: true,
@@ -436,6 +473,8 @@ export class L121LiveAdapter {
         return res.status;
       } catch (_err) {
         return 0;
+      } finally {
+        clearTimeout(timeoutId);
       }
     }
     return sessionRes.status;

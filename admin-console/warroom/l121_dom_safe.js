@@ -1,7 +1,7 @@
 // 【职责】提供零 XSS 注入槽的安全 DOM 原语、合帧调度器与有界增量列表更新器。
-// 【上下游】被 warroom.js 与 topology.js 调用以渲染四视口节点；仅依赖标准 DOM API。
+// 【上下游】被 warroom.js 调用以渲染四视口节点；仅依赖标准 DOM API。
 // 【线程/不变量】严禁使用任何 HTML 字符串解析接口；增量列表按 id 复用节点且严格限制节点上限。
-// 【修改验证入口】运行 node admin-console/warroom/test_warroom.mjs 验证门禁与 250 条推入上限。
+// 【修改验证入口】运行 node --test admin-console/warroom/test_warroom.mjs 验证门禁与 250 条推入上限。
 
 export function createEl(tag, className, text, doc = document) {
   const node = doc.createElement(tag);
@@ -113,7 +113,7 @@ export class IncrementalList {
   constructor(container, options) {
     this.container = container;
     this.maxItems = options.maxItems || 200;
-    this.getKey = options.getKey || (item => String(item.id));
+    this.getKey = options.getKey || ((item) => String(item.id));
     this.createRow = options.createRow;
     this.updateRow = options.updateRow;
     this.nodeMap = new Map();
