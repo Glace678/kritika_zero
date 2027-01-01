@@ -272,7 +272,7 @@ public final class ReturneeWishlistService {
 
   private <T> T inWriteTxn(Connection conn, SqlAction<T> action) throws SQLException {
     if (!conn.getAutoCommit()) {
-      return action.run();
+      return runInSavepoint(conn, action);
     }
     WriteTxn tx = tryBeginWriteTxn(conn);
     if (tx == null) {
