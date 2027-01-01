@@ -23,6 +23,11 @@ public final class L029ReturneeXmlValidationTest {
       verifyEmptyAndDuplicateGrades(temp);
       verifyInvalidGradePeriods(temp);
       verifyInvalidGiftsAndCounts(temp);
+      verifyStockKeyedStructureAccepted(temp);
+      verifyMultipleReturneeInfoRejected(temp);
+      verifyDuplicateTagsRejected(temp);
+      verifyKeyIdMismatchRejected(temp);
+      verifyUnknownGradeInfoChildRejected(temp);
       System.out.println("L029_RETURNEE_XML_VALIDATION_PASSED");
     } finally {
       deleteTree(temp);
@@ -137,6 +142,126 @@ public final class L029ReturneeXmlValidationTest {
         gradeXml("1", "14", "30", "Gift_A", "-3")), "negative ReturneeGiftValue");
     expectReject(dir, "count_high", buildXml("true", "1.5", "2",
         gradeXml("1", "14", "30", "Gift_A", "10001")), "ReturneeGiftValue > 10000");
+  }
+
+  private static void verifyStockKeyedStructureAccepted(Path dir) throws Exception {
+    String stockXml = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <allm>
+          <ReturneeInfo>
+            <IsEnableReturneeSystem value="true"/>
+            <ExpBonusRateForReturnee value="0.2"/>
+            <RewardItemCountForReturnee value="2"/>
+            <ReturneeGradeInfos>
+              <!-- stock comment inside ReturneeGradeInfos must be ignored -->
+              <item>
+                <key value="1"/>
+                <value>
+                  <Id value="1"/>
+                  <ReturneePeriod value="28"/>
+                  <ReturneePreferentialDate value="14"/>
+                  <ReturneeGift value="Returnee_Welcome_Box"/>
+                  <ReturneeGiftValue value="1"/>
+                </value>
+              </item>
+            </ReturneeGradeInfos>
+          </ReturneeInfo>
+        </allm>
+        """;
+    var svc = loadXml(dir.resolve("valid_stock_keyed"), stockXml);
+    check(svc.policy().enabled(), "stock keyed enabled must be true");
+    check(svc.policy().grades().size() == 1, "stock keyed must load 1 grade");
+    check(svc.policy().grades().get(1).absentDays() == 28, "stock keyed absentDays must be 28");
+  }
+
+  private static void verifyMultipleReturneeInfoRejected(Path dir) throws Exception {
+    String grade = gradeXml("1", "14", "30", "Gift_A", "1");
+    String block = """
+          <ReturneeInfo>
+            <IsEnableReturneeSystem value="true"/>
+            <ExpBonusRateForReturnee value="1.5"/>
+            <RewardItemCountForReturnee value="2"/>
+            <ReturneeGradeInfos>%s</ReturneeGradeInfos>
+          </ReturneeInfo>""".formatted(grade);
+    String multiRoot = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><allm>" + block + block + "</allm>";
+    expectReject(dir, "multi_returnee_info", multiRoot, "multiple <ReturneeInfo> blocks");
+    expectReject(dir, "zero_returnee_info",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><allm/>", "zero <ReturneeInfo> blocks");
+  }
+
+  private static void verifyDuplicateTagsRejected(Path dir) throws Exception {
+    String grade = gradeXml("1", "14", "30", "Gift_A", "1");
+    String dupTopScalar = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ReturneeInfo>
+          <IsEnableReturneeSystem value="true"/>
+          <IsEnableReturneeSystem value="false"/>
+          <ExpBonusRateForReturnee value="1.5"/>
+          <RewardItemCountForReturnee value="2"/>
+          <ReturneeGradeInfos>%s</ReturneeGradeInfos>
+        </ReturneeInfo>""".formatted(grade);
+    expectReject(dir, "dup_top_scalar", dupTopScalar, "duplicate top-level scalar tag");
+
+    String dupGradeScalar = """
+        <item><value>
+          <Id value="1"/><Id value="1"/>
+          <ReturneePeriod value="14"/><ReturneePreferentialDate value="30"/>
+          <ReturneeGift value="Gift_A"/><ReturneeGiftValue value="1"/>
+        </value></item>""";
+    expectReject(dir, "dup_grade_scalar", buildXml("true", "1.5", "2", dupGradeScalar),
+        "duplicate grade scalar tag");
+
+    String dupKey = """
+        <item>
+          <key value="1"/><key value="1"/>
+          <value>
+            <Id value="1"/><ReturneePeriod value="14"/><ReturneePreferentialDate value="30"/>
+            <ReturneeGift value="Gift_A"/><ReturneeGiftValue value="1"/>
+          </value>
+        </item>""";
+    expectReject(dir, "dup_key_tag", buildXml("true", "1.5", "2", dupKey),
+        "duplicate <key> tag in <item>");
+
+    String dupGradeInfos = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <ReturneeInfo>
+          <IsEnableReturneeSystem value="true"/>
+          <ExpBonusRateForReturnee value="1.5"/>
+          <RewardItemCountForReturnee value="2"/>
+          <ReturneeGradeInfos>%s</ReturneeGradeInfos>
+          <ReturneeGradeInfos>%s</ReturneeGradeInfos>
+        </ReturneeInfo>""".formatted(grade, grade);
+    expectReject(dir, "dup_grade_infos", dupGradeInfos, "duplicate <ReturneeGradeInfos> tag");
+  }
+
+  private static void verifyKeyIdMismatchRejected(Path dir) throws Exception {
+    String mismatched = """
+        <item>
+          <key value="2"/>
+          <value>
+            <Id value="1"/><ReturneePeriod value="14"/><ReturneePreferentialDate value="30"/>
+            <ReturneeGift value="Gift_A"/><ReturneeGiftValue value="1"/>
+          </value>
+        </item>""";
+    expectReject(dir, "key_id_mismatch", buildXml("true", "1.5", "2", mismatched),
+        "<key> not equal to <value>/<Id>");
+
+    String invalidKey = """
+        <item>
+          <key value="0"/>
+          <value>
+            <Id value="1"/><ReturneePeriod value="14"/><ReturneePreferentialDate value="30"/>
+            <ReturneeGift value="Gift_A"/><ReturneeGiftValue value="1"/>
+          </value>
+        </item>""";
+    expectReject(dir, "key_out_of_bounds", buildXml("true", "1.5", "2", invalidKey),
+        "out-of-bounds <key>");
+  }
+
+  private static void verifyUnknownGradeInfoChildRejected(Path dir) throws Exception {
+    String withUnknown = gradeXml("1", "14", "30", "Gift_A", "1") + "<extra value=\"99\"/>";
+    expectReject(dir, "unknown_grade_child", buildXml("true", "1.5", "2", withUnknown),
+        "unknown child element in <ReturneeGradeInfos>");
   }
 
   private static String buildXml(String enabled, String exp, String boxes, String grades) {
