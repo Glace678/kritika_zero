@@ -37,6 +37,7 @@ import org.jfzr.feature.FeatureConfig;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeatureService;
 import org.jfzr.feature.P12EconomyService;
+import org.jfzr.feature.P12GachaBoardService;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.CashProductCodec;
 import org.jfzr.protocol.FrameCodec;
@@ -1786,6 +1787,12 @@ public final class LoopG11CashShopClosureRegression {
         "0x762E preserves normal paid product");
 
     // 0x8A88 ResetGachaBoard (104100901=500, 104100902=1000)
+    P12GachaBoardService.configureEventWindow(
+        dao,
+        P12GachaBoardService.DEFAULT_EVENT_ID,
+        true,
+        0L,
+        System.currentTimeMillis() + 3_600_000L);
     exec(db, "UPDATE account SET cash_point=1600 WHERE id=1");
     dispatch(db, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         new PacketWriter().u32(999999).toByteArray());
@@ -2171,6 +2178,12 @@ public final class LoopG11CashShopClosureRegression {
           + "(104100902,'#direct#',1000,1000,0,1,0,0,1)");
 
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      P12GachaBoardService.configureEventWindow(
+          dao,
+          P12GachaBoardService.DEFAULT_EVENT_ID,
+          true,
+          0L,
+          System.currentTimeMillis() + 3_600_000L);
       Session alice = makeSession(501, 1L, "GachaGuardAlice");
       byte[] tier1Req = new PacketWriter().u32(104100901).toByteArray();
       byte[] tier2Req = new PacketWriter().u32(104100902).toByteArray();
@@ -2243,6 +2256,124 @@ public final class LoopG11CashShopClosureRegression {
           "0x8A88 账号限购拦截不扣点券");
       check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 1L,
           "0x8A88 账号限购拦截不递增 sold_count");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyGachaResetLimitAndEventWindowClosure(Path dir) throws Exception {
+    Path dbPath = dir.resolve("gacha_reset_limit_window.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, gold INTEGER NOT NULL DEFAULT 0,"
+          + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT)");
+      exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT,"
+          + " created_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      exec(db, "CREATE TABLE direct_purchase_product(oid_product INTEGER PRIMARY KEY,"
+          + " product_id TEXT, price INTEGER, discount_price INTEGER, is_cash_usable INTEGER,"
+          + " is_gold_usable INTEGER DEFAULT 0, usable_class INTEGER DEFAULT 0,"
+          + " is_buyable_vip INTEGER DEFAULT 0, sale_period_start TEXT DEFAULT '',"
+          + " sale_period_end TEXT DEFAULT '', sale_period_micros INTEGER DEFAULT 0,"
+          + " limit_week TEXT DEFAULT '', limit_time TEXT DEFAULT '',"
+          + " purchase_limit INTEGER DEFAULT 0, account_max_quantity INTEGER DEFAULT 0,"
+          + " purchase_interval INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0,"
+          + " sold_count INTEGER DEFAULT 0, enabled INTEGER DEFAULT 1)");
+      exec(db, "INSERT INTO account VALUES(1,'Probe4Alice',5000,0),(2,'Probe4Bob',5000,0),(3,'Probe4Zero',5000,0)");
+      exec(db, "INSERT INTO game_character VALUES"
+          + "(601,1,'Probe4Alice',1,10000,0,NULL,'now'),"
+          + "(602,2,'Probe4Bob',1,10000,0,NULL,'now'),"
+          + "(603,3,'Probe4Zero',1,10000,0,NULL,'now')");
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,price,discount_price,"
+          + "is_cash_usable,is_gold_usable,limit_product_count,sold_count,enabled) VALUES"
+          + "(104100901,'#direct#',500,500,1,0,0,0,1)");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session alice = makeSession(601, 1L, "Probe4Alice");
+      Session bob = makeSession(602, 2L, "Probe4Bob");
+      Session zeroChar = makeSession(603, 3L, "Probe4Zero");
+      byte[] tier1Req = new PacketWriter().u32(104100901).toByteArray();
+
+      // 1. 未配置活动窗口 -> fail-closed 拒绝且不扣点券
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 活动未配置时 fail-closed 拒绝");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 5000L,
+          "0x8A88 活动未配置拦截不扣点券");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == 0L,
+          "0x8A88 活动未配置拦截不递增 sold_count");
+
+      // 2. 活动禁用与过期 -> fail-closed 拒绝且不扣点券
+      long now = System.currentTimeMillis();
+      P12GachaBoardService.configureEventWindow(
+          dao, P12GachaBoardService.DEFAULT_EVENT_ID, false, 0L, now + 3_600_000L);
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 活动禁用时 fail-closed 拒绝");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 5000L,
+          "0x8A88 活动禁用拦截不扣点券");
+
+      P12GachaBoardService.configureEventWindow(
+          dao, P12GachaBoardService.DEFAULT_EVENT_ID, true, now - 7_200_000L, now - 1_000L);
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 活动过期后 fail-closed 拒绝");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 5000L,
+          "0x8A88 活动过期拦截不扣点券");
+
+      // 3. 复现 Probe 4：活动有效、默认 max_reset_count = 3，前 3 次成功，第 4 次拒绝且不扣点券
+      P12GachaBoardService.configureEventWindow(
+          dao, P12GachaBoardService.DEFAULT_EVENT_ID, true, now - 60_000L, now + 3_600_000L);
+      for (int i = 1; i <= 3; i++) {
+        check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 0,
+            "0x8A88 Probe4 第 " + i + " 次重置成功");
+        check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 5000L - 500L * i,
+            "0x8A88 Probe4 第 " + i + " 次重置扣除 500 点券");
+        check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=601") == (long) i,
+            "0x8A88 Probe4 第 " + i + " 次重置后 reset_count=" + i);
+        check(queryLong(db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=601") == 3L,
+            "0x8A88 Probe4 第 " + i + " 次重置后 max_reset_count 保持为 3");
+      }
+      long soldBeforeFourth = queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901");
+      check(dispatchWave2Result(dao, alice, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 Probe4 第 4 次重置被上限守卫拒绝");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 3500L,
+          "0x8A88 Probe4 第 4 次被拒不扣点券");
+      check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=601") == 3L,
+          "0x8A88 Probe4 第 4 次被拒后 reset_count=3");
+      check(queryLong(db, "SELECT max_reset_count FROM p12_gacha_board WHERE character_id=601") == 3L,
+          "0x8A88 Probe4 第 4 次被拒后 max_reset_count=3");
+      check(queryLong(db, "SELECT sold_count FROM direct_purchase_product WHERE oid_product=104100901") == soldBeforeFourth,
+          "0x8A88 Probe4 第 4 次被拒不递增 sold_count");
+
+      // 4. 非法 max_reset_count <= 0 时必须拒绝且不扣点券
+      exec(db, "INSERT INTO p12_gacha_board(character_id,event_id,board_size,opened_mask,"
+          + "grand_prize_mask,reset_count,max_reset_count,cell_rewards_json,updated_at) VALUES"
+          + "(603,'" + P12GachaBoardService.DEFAULT_EVENT_ID + "',16,0,1,0,0,'[]'," + now + ")");
+      check(dispatchWave2Result(dao, zeroChar, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 max_reset_count=0 时 fail-closed 拒绝");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=3") == 5000L,
+          "0x8A88 max_reset_count=0 拦截不扣点券");
+
+      // 5. 活动中途过期：Bob 成功 1 次后活动结束，第 2 次必须返回失败且不扣点券
+      check(dispatchWave2Result(dao, bob, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 0,
+          "0x8A88 Bob 活动期内第 1 次重置成功");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=2") == 4500L,
+          "0x8A88 Bob 第 1 次重置扣除 500 点券");
+      P12GachaBoardService.configureEventWindow(
+          dao, P12GachaBoardService.DEFAULT_EVENT_ID, true, now - 7_200_000L, now - 1_000L);
+      check(dispatchWave2Result(dao, bob, P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD, tier1Req) == 1,
+          "0x8A88 活动中途过期后 Bob 第 2 次重置被拒绝");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=2") == 4500L,
+          "0x8A88 活动中途过期拦截不扣点券");
+      check(queryLong(db, "SELECT reset_count FROM p12_gacha_board WHERE character_id=602") == 1L,
+          "0x8A88 活动中途过期拦截后 reset_count 保持为 1");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       P12EconomyService.clearArbitrageCache(db);
@@ -2973,6 +3104,7 @@ public final class LoopG11CashShopClosureRegression {
       verifyDirectCatalogClosure(dir);
       verifyStockDiscountAndWindowGuards(dir);
       verifyGachaResetCatalogGuardStockAndLedger(dir);
+      verifyGachaResetLimitAndEventWindowClosure(dir);
       verifyDirectOfferUnifiedFailClosedGuards(dir);
       verifyPointRebateLedgerClosure(dir);
       verifyBattlePassDirectOfferWhitelist(dir);
