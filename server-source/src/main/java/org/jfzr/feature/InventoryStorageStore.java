@@ -8,9 +8,12 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -55,33 +58,16 @@ final class InventoryStorageStore {
   }
 
   static StoragePage page(FeatureDb owner, long characterId, StorageTab tab, long first, int limit) {
-    if (tab == StorageTab.EVENT) {
-      return eventPage(owner, characterId, first, limit);
-    }
-    try (var connection = owner.db.open(); var query = connection.prepareStatement(STORED_IN_ORDER)) {
-      query.setLong(1, characterId);
-      try (var rows = query.executeQuery()) {
-        return readPage(rows, tab, first, limit);
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Cannot read storage page", failure);
-    }
-  }
-
-  private static StoragePage eventPage(
-      FeatureDb owner, long characterId, long first, int limit) {
     try (var connection = owner.db.open()) {
       Set<String> cols = loadColumns(connection, "character_cash_storage");
       String sql = "SELECT id,item_row_id,item_id,status,purchased_at,tab,slot_index,stack_count,"
           + expireColumnExpr(cols) + "," + optionalTextExpr(cols, "product_id")
           + " FROM character_cash_storage WHERE character_id=? AND status='STORED'" + ORDER;
-      long nowMillis = System.currentTimeMillis();
-      LocalDateTime nowTime =
-          LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault());
+      Instant now = Instant.now();
       try (var query = connection.prepareStatement(sql)) {
         query.setLong(1, characterId);
         try (var rows = query.executeQuery()) {
-          return readEventPage(connection, rows, first, limit, nowMillis, nowTime);
+          return readPage(connection, rows, tab, first, limit, now);
         }
       }
     } catch (SQLException failure) {
@@ -89,35 +75,18 @@ final class InventoryStorageStore {
     }
   }
 
-  private static StoragePage readEventPage(
-      Connection connection, ResultSet rows, long first, int limit,
-      long nowMillis, LocalDateTime nowTime) throws SQLException {
-    var entries = new ArrayList<FeatureDb.StorageRow>();
-    int total = 0;
-    while (rows.next()) {
-      String storedTab = rows.getString(6);
-      if (StorageTab.stored(storedTab) != StorageTab.EVENT) {
-        continue;
-      }
-      if (isExpiredEventRow(
-          connection, storedTab, rows.getString(9), rows.getString(5), rows.getString(10),
-          nowMillis, nowTime)) {
-        continue;
-      }
-      if (total >= first && entries.size() < limit) {
-        entries.add(readStorageRow(rows));
-      }
-      total++;
-    }
-    return new StoragePage(total, List.copyOf(entries));
-  }
-
-  private static StoragePage readPage(ResultSet rows, StorageTab tab, long first, int limit)
+  private static StoragePage readPage(
+      Connection connection, ResultSet rows, StorageTab tab, long first, int limit, Instant now)
       throws SQLException {
     var entries = new ArrayList<FeatureDb.StorageRow>();
     int total = 0;
     while (rows.next()) {
-      if (StorageTab.stored(rows.getString(6)) != tab) {
+      String storedTab = rows.getString(6);
+      if (StorageTab.stored(storedTab) != tab) {
+        continue;
+      }
+      if (isExpiredEventRow(
+          connection, storedTab, rows.getString(9), rows.getString(5), rows.getString(10), now)) {
         continue;
       }
       if (total >= first && entries.size() < limit) {
@@ -298,30 +267,27 @@ final class InventoryStorageStore {
 
   private static boolean isExpiredEventRowNow(Connection connection, StorageClaimRow row)
       throws SQLException {
-    long nowMillis = System.currentTimeMillis();
-    LocalDateTime nowTime =
-        LocalDateTime.ofInstant(Instant.ofEpochMilli(nowMillis), ZoneId.systemDefault());
     return isExpiredEventRow(
         connection, row.storedTab(), row.expireRaw(), row.purchasedRaw(), row.productId(),
-        nowMillis, nowTime);
+        Instant.now());
   }
 
   private static boolean isExpiredEventRow(Connection connection, String tab, String expireRaw,
-      String purchasedRaw, String productId, long nowMillis, LocalDateTime nowTime)
+      String purchasedRaw, String productId, Instant now)
       throws SQLException {
     boolean eventTab = "EVENT".equalsIgnoreCase(tab == null ? "" : tab.trim());
     if (eventTab && expireRaw != null && !expireRaw.isBlank()) {
-      return isTimestampExpired(expireRaw.trim(), nowMillis, nowTime);
+      return isTimestampExpired(expireRaw.trim(), now);
     }
     ProductExpiryPolicy policy = loadProductExpiryPolicy(connection, productId);
     if (!eventTab && !policy.eventCategory()) {
       return false;
     }
     if (expireRaw != null && !expireRaw.isBlank()) {
-      return isTimestampExpired(expireRaw.trim(), nowMillis, nowTime);
+      return isTimestampExpired(expireRaw.trim(), now);
     }
     if (policy.expireDays() > 0 && purchasedRaw != null && !purchasedRaw.isBlank()) {
-      return isPurchasedWindowExpired(purchasedRaw.trim(), policy.expireDays(), nowTime);
+      return isPurchasedWindowExpired(purchasedRaw.trim(), policy.expireDays(), now);
     }
     return false;
   }
@@ -348,28 +314,52 @@ final class InventoryStorageStore {
     return new ProductExpiryPolicy(false, 0);
   }
 
-  private static boolean isTimestampExpired(String raw, long nowMillis, LocalDateTime nowTime) {
+  private static boolean isTimestampExpired(String raw, Instant now) {
     Long numeric = parseOptionalLong(raw);
     if (numeric != null) {
       long millis = numeric < 10_000_000_000L ? numeric * 1000L : numeric;
-      return millis > 0L && millis < nowMillis;
+      return millis > 0L && millis < now.toEpochMilli();
     }
     try {
-      LocalDateTime parsed = FeaturePackets.parseExpire(raw);
-      return parsed != null && parsed.isBefore(nowTime);
+      return parseUtcInstant(raw).isBefore(now);
     } catch (DateTimeParseException invalid) {
-      return false;
+      return true;
     }
   }
 
   private static boolean isPurchasedWindowExpired(
-      String purchasedRaw, int expireDays, LocalDateTime nowTime) {
+      String purchasedRaw, int expireDays, Instant now) {
     try {
-      LocalDateTime bought = FeaturePackets.parseExpire(purchasedRaw);
-      return bought != null && bought.plusDays(expireDays).isBefore(nowTime);
+      Instant deadline = parseUtcInstant(purchasedRaw).plus(Duration.ofDays(expireDays));
+      return deadline.isBefore(now);
     } catch (DateTimeParseException invalid) {
+      return true;
+    }
+  }
+
+  private static Instant parseUtcInstant(String raw) {
+    String text = raw.trim();
+    if (text.length() > 10 && text.charAt(10) == ' ') {
+      text = text.substring(0, 10) + 'T' + text.substring(11);
+    }
+    if (hasZoneOrOffset(text)) {
+      return ZonedDateTime.parse(text).toInstant();
+    }
+    if (text.length() == 10) {
+      return LocalDate.parse(text).atStartOfDay(ZoneOffset.UTC).toInstant();
+    }
+    return LocalDateTime.parse(text).toInstant(ZoneOffset.UTC);
+  }
+
+  private static boolean hasZoneOrOffset(String text) {
+    if (text.length() <= 10) {
       return false;
     }
+    char last = text.charAt(text.length() - 1);
+    if (last == 'Z' || last == ']') {
+      return true;
+    }
+    return text.indexOf('+', 10) >= 0 || text.indexOf('-', 10) >= 0;
   }
 
   private static Long parseOptionalLong(String raw) {
