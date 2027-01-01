@@ -55,6 +55,8 @@ public record ServerConfig(
   private static final String ALLOW_NON_LOOPBACK_PROP = "jfzr.allowNonLoopbackBind";
   private static final Set<String> ALLOWED_LOG_LEVELS = VALID_LOG_LEVELS;
   private static final int MAX_HEX_PAYLOAD_CHARS = 8192;
+  private static final int MAX_PATH_CHARS = 4096;
+  private static final int MAX_WORLD_TEXT_CHARS = 128;
 
   public ServerConfig {
     validatePorts(worldStatusPort, gatewayPort, gamePort);
@@ -65,11 +67,18 @@ public record ServerConfig(
     requireRange("worldstatus.reply.op", worldStatusReplyOp, 0, 0xFFFF);
     validateHostToken("bind.address", bindAddress);
     validateHostToken("gateway.advertise.host", advertiseHost);
+    validatePathToken("db.path", databasePath);
+    validatePathToken("resource.root", resourceRoot);
+    validateDisplayText("world.name", worldName, MAX_WORLD_TEXT_CHARS);
+    validateDisplayText("world.status.text", worldStatusText, MAX_WORLD_TEXT_CHARS);
     logLevel = validateLogLevel(logLevel);
     validateReplyIndices(loginBatchReplyIndices);
     validateHexPayload("worldstatus.push.hex", worldStatusPushHex);
     if (frameMode == null) {
       throw new IllegalArgumentException("frame.mode must not be null");
+    }
+    if (soloBalance == null) {
+      throw new IllegalArgumentException("solo.balance must not be null");
     }
     validateNonLoopbackPolicy(
         bindAddress,
@@ -83,7 +92,18 @@ public record ServerConfig(
   // Both legacy and newer call sites must resolve one runtime tree.
   public String resourceRoot() {
     String legacy = System.getProperty("jfzr.resourceRoot");
-    return legacy == null || legacy.isBlank() ? this.resourceRoot : legacy;
+    if (legacy == null || legacy.isEmpty()) {
+      return this.resourceRoot;
+    }
+    if (hasControlChars(legacy)) {
+      throw new IllegalArgumentException(
+          "jfzr.resourceRoot must not contain control characters");
+    }
+    if (legacy.isBlank()) {
+      return this.resourceRoot;
+    }
+    validatePathToken("jfzr.resourceRoot", legacy);
+    return legacy;
   }
 
   public String effectiveResourceRoot() {
@@ -125,8 +145,17 @@ public record ServerConfig(
     Properties properties = new Properties();
     String property = System.getProperty("jfzr.config");
 
+    boolean hasExternalConfig = false;
+    if (property != null && !property.isEmpty()) {
+      if (hasControlChars(property)) {
+        throw new IllegalArgumentException("jfzr.config must not contain control characters");
+      }
+      hasExternalConfig = !property.isBlank();
+    }
+
     try {
-      if (property != null && !property.isBlank()) {
+      if (hasExternalConfig) {
+        validatePathToken("jfzr.config", property);
         loadExternalProperties(Path.of(property), properties);
       } else {
         try (InputStream currentInput =
@@ -141,6 +170,8 @@ public record ServerConfig(
           }
         }
       }
+    } catch (IllegalArgumentException failure) {
+      throw failure;
     } catch (Exception failure) {
       throw new IllegalStateException(
           "\u52a0\u8f7d\u914d\u7f6e\u5931\u8d25: " + failure.getClass().getSimpleName(), failure);
@@ -215,8 +246,10 @@ public record ServerConfig(
 
   private static void loadExternalProperties(Path configPath, Properties properties)
       throws IOException {
+    Path normalized = configPath.toAbsolutePath().normalize();
+    validateNoSymlinkAncestors(normalized);
     BasicFileAttributes attrs =
-        Files.readAttributes(configPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        Files.readAttributes(normalized, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
     if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
       throw new IllegalArgumentException("config_file_must_be_regular_file");
     }
@@ -224,12 +257,30 @@ public record ServerConfig(
       throw new IllegalArgumentException("config_file_too_large");
     }
     byte[] rawBytes;
-    try (InputStream input = Files.newInputStream(configPath, LinkOption.NOFOLLOW_LINKS)) {
+    try (InputStream input = Files.newInputStream(normalized, LinkOption.NOFOLLOW_LINKS)) {
       rawBytes = readBoundedConfigBytes(input);
     }
     try (InputStreamReader reader =
         new InputStreamReader(new ByteArrayInputStream(rawBytes), StandardCharsets.UTF_8)) {
       properties.load(reader);
+    }
+  }
+
+  private static void validateNoSymlinkAncestors(Path normalizedTarget) {
+    Path parent = normalizedTarget.getParent();
+    if (parent == null || parent.getRoot() == null) {
+      throw new IllegalArgumentException("config_path_ancestor_unsafe");
+    }
+    Path cursor = parent.getRoot();
+    for (Path part : parent) {
+      cursor = cursor.resolve(part);
+      if (Files.isSymbolicLink(cursor)) {
+        throw new IllegalArgumentException("config_path_symlink_ancestor_forbidden");
+      }
+      if (Files.exists(cursor, LinkOption.NOFOLLOW_LINKS)
+          && !Files.isDirectory(cursor, LinkOption.NOFOLLOW_LINKS)) {
+        throw new IllegalArgumentException("config_path_ancestor_unsafe");
+      }
     }
   }
 
@@ -414,6 +465,41 @@ public record ServerConfig(
             name + " must not contain whitespace or control characters");
       }
     }
+  }
+
+  private static void validatePathToken(String name, String value) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException(name + " must not be blank");
+    }
+    if (value.length() > MAX_PATH_CHARS) {
+      throw new IllegalArgumentException(name + " exceeds max length " + MAX_PATH_CHARS);
+    }
+    if (hasControlChars(value)) {
+      throw new IllegalArgumentException(name + " must not contain control characters");
+    }
+  }
+
+  private static void validateDisplayText(String name, String value, int maxLength) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException(name + " must not be blank");
+    }
+    if (value.length() > maxLength) {
+      throw new IllegalArgumentException(name + " exceeds max length " + maxLength);
+    }
+    if (hasControlChars(value)) {
+      throw new IllegalArgumentException(
+          name + " must not contain line breaks or control characters");
+    }
+  }
+
+  private static boolean hasControlChars(String value) {
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      if (ch < 0x20 || ch == 0x7F || Character.isISOControl(ch)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static String validateLogLevel(String value) {
