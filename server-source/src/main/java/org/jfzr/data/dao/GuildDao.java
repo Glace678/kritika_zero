@@ -608,12 +608,34 @@ public final class GuildDao {
   }
 
   public static boolean hasTable(Connection connection, String tableName) throws SQLException {
+    if (tableName == null || tableName.isBlank()) {
+      return false;
+    }
     String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
     try (PreparedStatement query = connection.prepareStatement(sql)) {
       query.setString(1, tableName);
       try (ResultSet rows = query.executeQuery()) {
         return rows.next();
       }
+    }
+  }
+
+  public static boolean hasColumn(Connection connection, String tableName, String columnName)
+      throws SQLException {
+    if (tableName == null || tableName.isBlank() || columnName == null || columnName.isBlank()) {
+      return false;
+    }
+    if (!hasTable(connection, tableName)) {
+      return false;
+    }
+    try (PreparedStatement query = connection.prepareStatement("PRAGMA table_info(" + tableName + ")");
+        ResultSet rows = query.executeQuery()) {
+      while (rows.next()) {
+        if (columnName.equalsIgnoreCase(rows.getString("name"))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
@@ -804,19 +826,6 @@ public final class GuildDao {
       ps.setLong(2, characterId);
       ps.setLong(3, cost);
       return ps.executeUpdate() == 1;
-    }
-  }
-
-  static boolean hasColumn(Connection conn, String table, String column)
-      throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + table + ")");
-        ResultSet rs = ps.executeQuery()) {
-      while (rs.next()) {
-        if (column.equalsIgnoreCase(rs.getString("name"))) {
-          return true;
-        }
-      }
-      return false;
     }
   }
 

@@ -327,6 +327,10 @@ public final class GuildLifecycleAdversarialRegression {
     ensureAll26GuildSchemas(db);
     seedGuild26Data(db, 6001L, "CaseFGuild", 601L, 602L, 603L, 604L, 6002L, 701L, 91);
     seedGuild26Data(db, 6002L, "CaseFRival", 605L, 605L, 0L, 0L, 6001L, 702L, 92);
+    exec(db, "INSERT INTO guild_expedition_wallet(character_id,diamonds,updated_at) VALUES(601,777,100),(602,333,100)");
+    exec(db, "INSERT INTO guild_boss_character_weekly_reward"
+        + "(character_id,week_key,max_rewarded_level,last_guild_id,updated_at)"
+        + " VALUES(601,'2026-W52',3,6001,100),(602,'2026-W52',2,6001,100)");
 
     GuildDao.Dissolution broken = dao.breakup(601L, "CaseFGuild");
     require(broken.result() == 0 && broken.changed(), "Case F: breakup must succeed");
@@ -342,7 +346,8 @@ public final class GuildLifecycleAdversarialRegression {
         "guild_siege_ban_skill", "guild_siege_reward_claim",
         "guild_comp_entry", "guild_comp_round",
         "guild_stage_clear_record", "guild_member_weekly_war",
-        "pvp_guild_siege_entry", "pvp_guild_siege_result");
+        "pvp_guild_siege_entry", "pvp_guild_siege_result",
+        "guild_settlement_idempotency");
     require(rawCount(db, "game_guild", 6001L) == 0, "Case F: game_guild row must be deleted");
     for (String table : guildIdTables) {
       require(rawCount(db, table, 6001L) == 0, "Case F: residual row in " + table);
@@ -353,13 +358,55 @@ public final class GuildLifecycleAdversarialRegression {
         "Case F: guild_siege_zone owner_guild_id must be reset");
     require(rawCountByColumn(db, "guild_siege_zone", "zone_id", 91L) == 1,
         "Case F: guild_siege_zone row itself must be preserved");
+    verifyCaseFZoneWithdrawnAndCharacterIsolation(db);
     verifyCaseFRivalPreserved(db);
     System.out.println("PASS Case F: full 26-table dissolve cleanup & rival/zone isolation");
+  }
+
+  private static void verifyCaseFZoneWithdrawnAndCharacterIsolation(Database db) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement q = conn.prepareStatement(
+            "SELECT owner_guild_id, occupied_at, state FROM guild_siege_zone WHERE zone_id=91");
+        ResultSet rs = q.executeQuery()) {
+      require(rs.next(), "Case F: zone 91 row must exist");
+      require(rs.getLong(1) == 0L && rs.getLong(2) == 0L && "WITHDRAWN".equals(rs.getString(3)),
+          "Case F: zone 91 must be reset to owner_guild_id=0, occupied_at=0, state='WITHDRAWN'");
+    }
+    try (Connection conn = db.open();
+        PreparedStatement q = conn.prepareStatement(
+            "SELECT diamonds FROM guild_expedition_wallet WHERE character_id=?")) {
+      q.setLong(1, 601L);
+      try (ResultSet rs = q.executeQuery()) {
+        require(rs.next() && rs.getLong(1) == 777L,
+            "Case F: character 601 guild_expedition_wallet must be preserved");
+      }
+      q.setLong(1, 602L);
+      try (ResultSet rs = q.executeQuery()) {
+        require(rs.next() && rs.getLong(1) == 333L,
+            "Case F: character 602 guild_expedition_wallet must be preserved");
+      }
+    }
+    try (Connection conn = db.open();
+        PreparedStatement q = conn.prepareStatement(
+            "SELECT max_rewarded_level FROM guild_boss_character_weekly_reward WHERE character_id=? AND week_key='2026-W52'")) {
+      q.setLong(1, 601L);
+      try (ResultSet rs = q.executeQuery()) {
+        require(rs.next() && rs.getInt(1) == 3,
+            "Case F: character 601 weekly boss reward lock must be preserved");
+      }
+      q.setLong(1, 602L);
+      try (ResultSet rs = q.executeQuery()) {
+        require(rs.next() && rs.getInt(1) == 2,
+            "Case F: character 602 weekly boss reward lock must be preserved");
+      }
+    }
   }
 
   private static void verifyCaseFRivalPreserved(Database db) throws Exception {
     require(rawCount(db, "game_guild", 6002L) == 1, "Case F: rival game_guild must remain");
     require(rawCount(db, "guild_member", 6002L) == 1, "Case F: rival member must remain");
+    require(rawCount(db, "guild_settlement_idempotency", 6002L) == 1,
+        "Case F: rival guild_settlement_idempotency must remain");
     require(rawCountByColumn(db, "guild_expedition_contrib", "run_id", 702L) == 1,
         "Case F: rival expedition contrib must remain");
     require(rawCountByColumn(db, "guild_siege_zone", "owner_guild_id", 6002L) == 1,
@@ -370,6 +417,13 @@ public final class GuildLifecycleAdversarialRegression {
         "Case F: rival comp_round opponent_guild_id must be cleared");
     require(rawCount(db, "guild_comp_entry", 6002L) == 1,
         "Case F: rival comp_entry row must remain");
+    try (Connection conn = db.open();
+        PreparedStatement q = conn.prepareStatement(
+            "SELECT opponent_guild_id, is_no_opponent FROM guild_comp_entry WHERE guild_id=6002");
+        ResultSet rs = q.executeQuery()) {
+      require(rs.next() && rs.getLong(1) == 0L && rs.getInt(2) == 1,
+          "Case F: rival comp_entry must set opponent_guild_id=0 and is_no_opponent=1");
+    }
   }
 
   private static void ensureAll26GuildSchemas(Database db) throws Exception {
@@ -432,8 +486,12 @@ public final class GuildLifecycleAdversarialRegression {
         "INSERT INTO guild_management_authority VALUES(" + gid + ",'RECRUIT',2,100)",
         "INSERT INTO guild_siege_zone VALUES(" + zoneId + "," + gid + ",100,'OCCUPIED')",
         "INSERT INTO guild_siege_bid VALUES('2026-W52'," + zoneId + "," + gid + ",100,100)",
-        "INSERT INTO guild_siege_stats VALUES(" + gid + ",100,1,1,50,100)",
-        "INSERT INTO guild_siege_member_progress VALUES(" + gid + "," + masterId + ",10,20,5,5,'')",
+        "INSERT INTO guild_siege_stats(guild_id,point,attack_win_count,defence_win_count,"
+            + "weekly_donate_war_point,weekly_donate_war_point_time)"
+            + " VALUES(" + gid + ",100,1,1,50,100)",
+        "INSERT INTO guild_siege_member_progress(guild_id,character_id,siege_coin,"
+            + "total_siege_point,weekly_siege_point,weekly_donate_coin,attended_zones)"
+            + " VALUES(" + gid + "," + masterId + ",10,20,5,5,'')",
         "INSERT INTO guild_siege_ban_skill VALUES(" + gid + ",'2026-W52','[]',100)",
         "INSERT INTO guild_siege_reward_claim VALUES(" + masterId + ",'2026-W52'," + zoneId + "," + gid + ",100)",
         "INSERT INTO guild_comp_entry VALUES('2026-S1'," + gid + ",1,1050,20,'[]',"
@@ -444,9 +502,26 @@ public final class GuildLifecycleAdversarialRegression {
         "INSERT INTO guild_member_weekly_war VALUES('2026-W52'," + gid + "," + masterId + ",30,100)",
         "INSERT INTO pvp_guild_siege_entry VALUES(" + zoneId + "," + gid + "," + masterId
             + ",'M','READY',0,0,100)",
-        "INSERT INTO pvp_guild_siege_result VALUES(" + zoneId + "," + gid + ",10,0,'ACTIVE',1,100,100)")) {
+        "INSERT INTO pvp_guild_siege_result VALUES(" + zoneId + "," + gid + ",10,0,'ACTIVE',1,100,100)",
+        "INSERT INTO guild_settlement_idempotency(settlement_id,settlement_type,guild_id,"
+            + "character_id,result_json,created_at) VALUES('settle-" + gid + "','SIEGE',"
+            + gid + "," + masterId + ",'{}',100)")) {
       exec(db, sql);
     }
+  }
+
+  private static void verifyMinimalSchemaDissolveCompat(Path dir) throws Exception {
+    try (Database minDb = new Database(dir.resolve("minimal-dissolve.db").toString())) {
+      seedSchema(dir, minDb);
+      addChar(minDb, 901, 1, "MinMaster");
+      exec(minDb, "INSERT INTO game_guild(id,guild_id,master_character_id,capacity) VALUES(9001,'MinGuild',901,20)");
+      exec(minDb, "INSERT INTO guild_member(character_id,guild_id,grade,joined_at) VALUES(901,9001,'MASTER',1)");
+      GuildDao minDao = new GuildDao(minDb);
+      GuildDao.Dissolution result = minDao.breakup(901L, "MinGuild");
+      require(result.result() == 0 && result.changed() && rawCount(minDb, "game_guild", 9001L) == 0,
+          "Minimal DB: breakup must return result=0 when optional extension tables do not exist");
+    }
+    System.out.println("PASS Minimal DB: breakup succeeds cleanly without optional extension tables");
   }
 
   public static void main(String[] args) throws Exception {
@@ -468,6 +543,7 @@ public final class GuildLifecycleAdversarialRegression {
         verifyCaseFDissolveAll26Tables(db, dao);
       }
     }
+    verifyMinimalSchemaDissolveCompat(dir);
     System.out.println("PASS GuildLifecycleAdversarialRegression: all cases A-F verified");
   }
 }
