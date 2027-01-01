@@ -71,6 +71,7 @@ public final class LoopG11CashShopClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -81,6 +82,7 @@ public final class LoopG11CashShopClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -1923,24 +1925,28 @@ public final class LoopG11CashShopClosureRegression {
               + " AND product_id IN('direct_104000115','direct_104000116') AND result='OK'") == 2L,
           "direct 0x05D2 logs official direct product ids");
 
-      // 协议字段精确对齐：0x05D2 与 0xFD93 overrides 断言
+      // 协议字段精确对齐：0x05D2 与 0xFD93 overrides 断言（排除下划线前缀的内部同步信号键）
       Map<String, Object> soulRawOut = new LinkedHashMap<>();
       P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
           new Packet(P12EconomyService.OP_CASHSHOP_EXPAND_SOUL, new byte[0]), soulRawOut);
+      long soulProtocolFieldCount =
+          soulRawOut.keySet().stream().filter(k -> !k.startsWith("_")).count();
       check(Integer.valueOf(0).equals(soulRawOut.get("Result"))
               && Long.valueOf(40L).equals(soulRawOut.get("SoulCapacity"))
               && ((Number) soulRawOut.get("BlockExpiration")).longValue() > 0L
-              && soulRawOut.size() == 3,
+              && soulProtocolFieldCount == 3L,
           "0x05D2 overrides contain exact Result/SoulCapacity/BlockExpiration");
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 97800L, "direct 0x05D2 #3 debits 900");
 
       Map<String, Object> avatarRawOut = new LinkedHashMap<>();
       P12EconomyService.handleWave2(dao, 201, alice, "CashShopSystem",
           new Packet(P12EconomyService.OP_CASHSHOP_EXPAND_AVATAR_QS, new byte[0]), avatarRawOut);
+      long avatarProtocolFieldCount =
+          avatarRawOut.keySet().stream().filter(k -> !k.startsWith("_")).count();
       check(!avatarRawOut.containsKey("Capacity"), "0xFD93 overrides must not contain undefined Capacity");
       check(Integer.valueOf(0).equals(avatarRawOut.get("Result"))
               && ((Number) avatarRawOut.get("BlockExpiration")).longValue() > 0L
-              && avatarRawOut.size() == 2,
+              && avatarProtocolFieldCount == 2L,
           "0xFD93 overrides contain only Result and BlockExpiration");
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 97700L, "direct 0xFD93 #1 debits 100");
 
@@ -2620,8 +2626,8 @@ public final class LoopG11CashShopClosureRegression {
           + "(104100401,0,104100403,'#direct#','疾风贵族加速秘药（14天）',2100,2100)");
 
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
-      Session low = makeSession(501, 10L, "LowChar");
-      Session high = makeSession(502, 10L, "HighChar");
+      Session low = makeSession(501, 10L, "GuardAcct");
+      Session high = makeSession(502, 10L, "GuardAcct");
       byte[] nobleBody = new PacketWriter().u32(105000023).toByteArray();
       byte[] step2Body = new PacketWriter().u32(104100501).toByteArray();
       byte[] boost3dBody = new PacketWriter().u32(104100401).toByteArray();
@@ -2673,8 +2679,8 @@ public final class LoopG11CashShopClosureRegression {
 
       // 4. Cross-character same-account 0x4977 stacking: Char 101 buys 14d, Char 102 buys 3d -> +17d total
       exec(db, "UPDATE direct_purchase_product SET min_level=0, limit_product_count=0, sold_count=0 WHERE oid_product=104100401");
-      Session charA = makeSession(101, 20L, "StackCharA");
-      Session charB = makeSession(102, 20L, "StackCharB");
+      Session charA = makeSession(101, 20L, "StackAcct");
+      Session charB = makeSession(102, 20L, "StackAcct");
       DateTimeFormatter vipFmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
       long beforeStackMs = System.currentTimeMillis();
 
@@ -2768,11 +2774,11 @@ public final class LoopG11CashShopClosureRegression {
       Map<String, Object> cancel1 = dispatch(db, sRefund, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
           new PacketWriter().u64(storage1).toByteArray());
       check(((Number) cancel1.get("Result")).intValue() == 0, "0x5706 cancel succeeds before rebate claim");
-      check("VOIDED".equals(queryString(db,
+      check("REVOKED".equals(queryString(db,
               "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", log1)),
-          "0x5706 atomically transitions PENDING rebate to VOIDED");
+          "0x5706 atomically transitions PENDING rebate to REVOKED");
       check(queryLong(db, "SELECT updated_at FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", log1) > 0L,
-          "0x5706 records updated_at timestamp on VOIDED rebate");
+          "0x5706 records updated_at timestamp on REVOKED rebate");
       DecodedPointRefundReply claimAfterVoid = decodePointRefundReply(
           dispatchRaw(db, sRefund, P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST,
               new PacketWriter().u32(1).toByteArray()));
@@ -2803,14 +2809,17 @@ public final class LoopG11CashShopClosureRegression {
               + " AND asset_type='CASH' AND reason_opcode=?",
               P12EconomyService.OP_CASHSHOP_POINT_REFUND_LIST) == 2L,
           "CashPointJournal recorded 0x1BAD rebate payout pair for account:12");
-      Map<String, Object> cancelBlocked = dispatch(db, sClaimFirst, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+      Map<String, Object> cancelClawback = dispatch(db, sClaimFirst, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
           new PacketWriter().u64(storage2).toByteArray());
-      check(((Number) cancelBlocked.get("Result")).intValue() == 1,
-          "0x5706 rejects cancel with Result=1 once rebate is CLAIMED");
-      check("STORED".equals(queryString(db, "SELECT status FROM character_cash_storage WHERE id=?", storage2)),
-          "blocked cancel keeps storage status STORED");
-      check(queryLong(db, "SELECT cash_point FROM account WHERE id=12") == 4050L,
-          "blocked cancel does not refund cash_point");
+      check(((Number) cancelClawback.get("Result")).intValue() == 0,
+          "0x5706 settles CLAIMED rebate via CLAWBACK net refund");
+      check("REFUNDED".equals(queryString(db, "SELECT status FROM character_cash_storage WHERE id=?", storage2)),
+          "clawback cancel transitions storage status to REFUNDED");
+      check("CLAWBACK".equals(queryString(db,
+              "SELECT status FROM p12_cashshop_point_ledger WHERE account_id=12")),
+          "clawback cancel transitions CLAIMED rebate ledger to CLAWBACK");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=12") == 5000L,
+          "clawback cancel refunds net 950 (4050 + 950 = 5000, zero arbitrage)");
 
       // 3. 绑点购买(108)与混合支付(绑点 48 + 真点 60)撤单严格原路退回，以及 bound_cash_point=500 精确退回
       FeatureService.Result buyBound = featureDb.soloPurchase(13L, 1301L, "solo_bound_pkg_108");
@@ -2838,9 +2847,9 @@ public final class LoopG11CashShopClosureRegression {
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=14") == 2000L
               && queryLong(db, "SELECT bound_cash_point FROM account WHERE id=14") == 48L,
           "mixed payment cancel restores exact 60 cash_point and 48 bound_cash_point");
-      check("VOIDED".equals(queryString(db,
+      check("REVOKED".equals(queryString(db,
               "SELECT status FROM p12_cashshop_point_ledger WHERE account_id=14")),
-          "mixed payment cancel voids the 3-point rebate earned on the 60 cash leg");
+          "mixed payment cancel revokes the 3-point rebate earned on the 60 cash leg");
 
       exec(db, "INSERT INTO cash_purchase_log(id,account_id,character_id,product_id,price_point,"
           + "cash_point_after,result,paid_cash_point,paid_bound_cash_point)"
@@ -2871,14 +2880,14 @@ public final class LoopG11CashShopClosureRegression {
       check(((Number) cancelLow.get("Result")).intValue() == 0, "cancel low-price order succeeds");
       check(queryLong(db, "SELECT cash_point FROM account WHERE id=15") == 4000L,
           "canceling 500 order refunds exact 500 (not 1000 from latest order)");
-      check("VOIDED".equals(queryString(db,
+      check("REVOKED".equals(queryString(db,
               "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", lowLogId)),
-          "low-price order rebate is VOIDED");
+          "low-price order rebate is REVOKED");
       check("PENDING".equals(queryString(db,
               "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", highLogId)),
           "high-price order rebate remains PENDING");
 
-      // 5. 历史无 purchase_log_id 旧数据：有待领返点时阻断；无待领返点时保守退 MIN(price_point)
+      // 5. 无绑定订单号(purchase_log_id=0)记录无论是否存在返点均严格 fail-closed 拒绝撤单
       exec(db, "INSERT INTO cash_purchase_log(account_id,character_id,product_id,price_point,"
           + "cash_point_after,result) VALUES"
           + "(16,1601,'solo_refundable_flex',500,4500,'OK'),"
@@ -2891,14 +2900,14 @@ public final class LoopG11CashShopClosureRegression {
       Map<String, Object> legacyBlocked = dispatch(db, sLegacy, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
           new PacketWriter().u64(9601L).toByteArray());
       check(((Number) legacyBlocked.get("Result")).intValue() == 1,
-          "legacy unlinked cancel rejected while account has PENDING rebate");
-      exec(db, "UPDATE p12_cashshop_point_ledger SET status='VOIDED' WHERE purchase_log_id=999991");
-      Map<String, Object> legacyOk = dispatch(db, sLegacy, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+          "unlinked purchase_log_id=0 cancel rejected while account has PENDING rebate");
+      exec(db, "UPDATE p12_cashshop_point_ledger SET status='REVOKED' WHERE purchase_log_id=999991");
+      Map<String, Object> legacyStillBlocked = dispatch(db, sLegacy, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
           new PacketWriter().u64(9601L).toByteArray());
-      check(((Number) legacyOk.get("Result")).intValue() == 0,
-          "legacy unlinked cancel succeeds when no PENDING rebate exists");
-      check(queryLong(db, "SELECT cash_point FROM account WHERE id=16") == 5500L,
-          "legacy unlinked cancel conservatively refunds MIN(price_point)=500");
+      check(((Number) legacyStillBlocked.get("Result")).intValue() == 1,
+          "unlinked purchase_log_id=0 cancel remains rejected fail-closed even without PENDING rebate");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=16") == 5000L,
+          "rejected unlinked purchase_log_id=0 cancel leaves account cash_point unchanged");
 
       // 全库复式账本配平审计
       check(queryLong(db, "SELECT count(*) FROM (SELECT tx_id,pair_no FROM economy_cash_double_entry_journal"
@@ -2950,6 +2959,115 @@ public final class LoopG11CashShopClosureRegression {
         + "271389657600000000,0,0,1,0,0,0,0,1,0,0,0,1,'','',0,1,'test-sha','test')");
   }
 
+  private static void verifyPostOrderBindingSchemaStorageRewardClosure(Path dir) throws Exception {
+    Path dbPath = dir.resolve("post_order_binding_rewards.db");
+    Database db = new Database(dbPath.toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      seedSchema(db);
+      exec(db, "CREATE TABLE direct_purchase_package(parent_oid_product INTEGER NOT NULL,"
+          + " ordinal INTEGER NOT NULL, oid_product INTEGER NOT NULL, product_id TEXT NOT NULL,"
+          + " product_name TEXT NOT NULL, grade TEXT NOT NULL DEFAULT '',"
+          + " expire_product INTEGER NOT NULL DEFAULT 0, item_count INTEGER NOT NULL DEFAULT 1,"
+          + " PRIMARY KEY(parent_oid_product, ordinal))");
+      exec(db, "INSERT INTO direct_purchase_product(oid_product,product_id,product_name,price,"
+          + "discount_price,usable_class,is_buyable_vip,sold_count,limit_product_count) VALUES"
+          + "(121003953,'#direct#','新手冒险家礼包',20000,13800,0,0,0,0)");
+      exec(db, "INSERT INTO direct_purchase_package(parent_oid_product,ordinal,oid_product,"
+          + "product_id,product_name,grade,expire_product,item_count) VALUES"
+          + "(121003953,0,501,'CN_Custom_Sub_01','冒险家礼包子项1','RARE',0,1),"
+          + "(121003953,1,502,'CN_Custom_Sub_02','冒险家礼包子项2','RARE',0,5),"
+          + "(121003953,2,503,'CN_Custom_Sub_03','冒险家礼包子项3','EPIC',0,2)");
+      exec(db, "ALTER TABLE cash_product ADD COLUMN is_refundable INTEGER NOT NULL DEFAULT 1");
+      exec(db, "ALTER TABLE cash_product ADD COLUMN item_count INTEGER NOT NULL DEFAULT 1");
+      exec(db, "INSERT INTO cash_product(product_id,oid_product,category,price_point,discount_price,"
+          + "on_shelf,is_cash_usable,is_refundable,item_count) VALUES"
+          + "('CN_Coupon_Target',20001,'AVATAR',1000,900,1,1,1,1)");
+      exec(db, "UPDATE direct_purchase_product SET sold_count=0, limit_product_count=0,"
+          + " is_buyable_vip=0, usable_class=0 WHERE oid_product=" + OID_HEAVEN_MEMORY);
+      exec(db, "UPDATE account SET cash_point=100000 WHERE id=1");
+
+      Session alice = makeChannelSession(101, 1L, "Alice", channel);
+      // 1. Trigger ensureOrderBindingSchema via 0x5706 before any grantStorageRewardInTx runs.
+      Map<String, Object> preTrigger =
+          dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+              new PacketWriter().u64(999999L).toByteArray());
+      check(((Number) preTrigger.get("Result")).intValue() != 0,
+          "pre-trigger 0x5706 on missing storage_id rejects cleanly");
+      check(queryLong(db, "SELECT \"notnull\" FROM pragma_table_info('character_cash_storage')"
+              + " WHERE name='purchase_log_id'") == 1L,
+          "ensureOrderBindingSchema added NOT NULL purchase_log_id column");
+
+      // 2. 0x0040 + 0x3287 period package reward claim succeeds after ensureOrderBindingSchema.
+      byte[] heavenBody = new PacketWriter().u32((int) OID_HEAVEN_MEMORY).toByteArray();
+      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG, heavenBody)
+              .get("Result")).intValue() == 0,
+          "post-schema 0x0040 period package purchase succeeds");
+      dispatch(db, alice, P12EconomyService.OP_CASHSHOP_PERIOD_PKG_REWARD, heavenBody);
+      Map<String, Object> periodClaim = readSingleS2c(channel, S2C_PERIOD_PKG_REWARD_RESULT);
+      check(((Number) periodClaim.get("Result")).intValue() == 0,
+          "post-schema 0x3287 period reward claim succeeds without SQLITE_CONSTRAINT_NOTNULL");
+      long periodStorageId = queryLong(db,
+          "SELECT MAX(id) FROM character_cash_storage WHERE character_id=101"
+              + " AND item_id='period_pkg_heaven_memory'");
+      check(periodStorageId > 0L
+              && queryLong(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=?",
+                  periodStorageId) == 0L,
+          "post-schema 0x3287 reward persists purchase_log_id=0");
+
+      // 3. 0xE0E9 custom package purchase succeeds after ensureOrderBindingSchema.
+      check("OK".equals(dispatch(db, alice, P12EconomyService.OP_CASHSHOP_BUY_CUSTOM,
+              new PacketWriter().u32(121003953).toByteArray()).get("Result")),
+          "post-schema 0xE0E9 custom package succeeds without SQLITE_CONSTRAINT_NOTNULL");
+      check(queryLong(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=101"
+              + " AND product_id='custom_package:121003953' AND purchase_log_id=0") == 3L,
+          "post-schema 0xE0E9 delivers all 3 sub-items with purchase_log_id=0");
+      long customStorageId = queryLong(db,
+          "SELECT MAX(id) FROM character_cash_storage WHERE character_id=101"
+              + " AND product_id='custom_package:121003953'");
+
+      // 4. 0xE700 discount coupon purchase succeeds after ensureOrderBindingSchema.
+      exec(db, "CREATE TABLE IF NOT EXISTS p12_cashshop_coupon("
+          + "coupon_id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL,"
+          + " target_oid_product INTEGER NOT NULL, discount_rate INTEGER NOT NULL,"
+          + " expires_at INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'AVAILABLE',"
+          + " used_at INTEGER, used_oid_product INTEGER)");
+      long futureMs = System.currentTimeMillis() + 86_400_000L;
+      exec(db, "INSERT INTO p12_cashshop_coupon(coupon_id,character_id,target_oid_product,"
+          + "discount_rate,expires_at,status) VALUES(801,101,20001,20," + futureMs + ",'AVAILABLE')");
+      check(((Number) dispatch(db, alice, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(801).u32(20001).toByteArray()).get("Result")).intValue() == 0,
+          "post-schema 0xE700 discount coupon succeeds without SQLITE_CONSTRAINT_NOTNULL");
+      long couponStorageId = queryLong(db,
+          "SELECT MAX(id) FROM character_cash_storage WHERE character_id=101"
+              + " AND product_id='CN_Coupon_Target'");
+      check(couponStorageId > 0L
+              && queryLong(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=?",
+                  couponStorageId) == 0L,
+          "post-schema 0xE700 reward persists purchase_log_id=0");
+
+      // 5. All purchase_log_id=0 reward rows are safely rejected by 0x5706 with zero refund.
+      long cashBeforeCancel = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+      for (long sid : new long[] {periodStorageId, customStorageId, couponStorageId}) {
+        Map<String, Object> reject =
+            dispatch(db, alice, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+                new PacketWriter().u64(sid).toByteArray());
+        check(((Number) reject.get("Result")).intValue() != 0,
+            "0x5706 safely rejects purchase_log_id=0 reward storageId=" + sid);
+      }
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeCancel,
+          "rejected 0x5706 cancels on purchase_log_id=0 rewards refund zero cash");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      channel.finishAndReleaseAll();
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
@@ -2978,6 +3096,7 @@ public final class LoopG11CashShopClosureRegression {
       verifyBattlePassDirectOfferWhitelist(dir);
       verifyOrderBoundRefundAndRebateVoidClosure(dir);
       verifyDirectPurchaseGuardParityAndAccountBoostStacking(dir);
+      verifyPostOrderBindingSchemaStorageRewardClosure(dir);
 
       seedUnifiedPrecheckSchema(unifiedDb);
       verifyUnifiedPrecheckAndBatchConstraints(unifiedDb);

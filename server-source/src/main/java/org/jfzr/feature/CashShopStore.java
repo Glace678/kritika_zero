@@ -177,23 +177,38 @@ final class CashShopStore {
       String productId,
       int quantity)
       throws SQLException {
+    grantStorageRewardInTx(
+        connection, characterId, fallbackItemRowId, itemId, productId, quantity, 0L);
+  }
+
+  static void grantStorageRewardInTx(
+      Connection connection,
+      long characterId,
+      long fallbackItemRowId,
+      String itemId,
+      String productId,
+      int quantity,
+      long purchaseLogId)
+      throws SQLException {
     if (characterId <= 0L || itemId == null || itemId.isBlank() || quantity <= 0) {
       throw new BusinessRejectionException("Invalid cash storage reward");
     }
     if (!TradeModels.tableExists(connection, "character_cash_storage")) {
       throw new BusinessRejectionException("Cash storage table unavailable");
     }
-    ensureColumn(connection, "character_cash_storage", "purchase_log_id", "INTEGER");
+    ensureColumn(
+        connection, "character_cash_storage", "purchase_log_id", "INTEGER NOT NULL DEFAULT 0");
     int level = readCharacterLevelSafe(connection, characterId);
     if (storageFull(connection, characterId, level)) {
       throw new BusinessRejectionException("Cash storage full");
     }
     long itemRowId = resolveItemRowId(connection, itemId, fallbackItemRowId);
     int slot = InventoryStorageStore.nextSlotIndex(connection, characterId, "PURCHASE");
+    long normalizedPurchaseLogId = Math.max(0L, purchaseLogId);
     String sql =
         "INSERT INTO character_cash_storage(character_id,item_row_id,item_id,product_id,"
             + "status,tab,slot_index,stack_count,purchase_log_id)"
-            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,NULL)";
+            + " VALUES(?,?,?,?,'STORED','PURCHASE',?,?,?)";
     try (PreparedStatement insertStorage = connection.prepareStatement(sql)) {
       insertStorage.setLong(1, characterId);
       insertStorage.setLong(2, itemRowId);
@@ -201,6 +216,7 @@ final class CashShopStore {
       insertStorage.setString(4, productId);
       insertStorage.setInt(5, slot);
       insertStorage.setInt(6, quantity);
+      insertStorage.setLong(7, normalizedPurchaseLogId);
       insertStorage.executeUpdate();
     }
   }
