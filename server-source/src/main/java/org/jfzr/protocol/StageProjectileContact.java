@@ -403,7 +403,10 @@ final class StageProjectileContact {
     if (origin == null) {
       return rejectGeometry(room, clientSession, npcSerial, 50, 0.0, 1.0);
     }
-    Vec targetPos = rawPosition(clientSession.lootPosition(npcSerial));
+    Vec targetPos = resolveTargetPosition(room, clientSession, npcSerial);
+    if (targetPos == null) {
+      return false;
+    }
     ContactLedger ledger = ledgerFor(room);
     synchronized (ledger) {
       syncLedgerGeneration(room, ledger);
@@ -422,16 +425,17 @@ final class StageProjectileContact {
       Vec targetPos,
       ContactLedger ledger,
       long now) {
-    if (origin != null && targetPos != null) {
-      double dist = distance(origin, targetPos);
-      if (dist > MAX_UNREGISTERED_MELEE_RANGE) {
-        rejectTamper(
-            room,
-            clientSession,
-            targetSerial,
-            new Signal(Signal.Kind.RANGE, 60, dist, MAX_UNREGISTERED_MELEE_RANGE, false));
-        return false;
-      }
+    if (origin == null || targetPos == null) {
+      return rejectGeometry(room, clientSession, targetSerial, 50, 0.0, 1.0);
+    }
+    double dist = distance(origin, targetPos);
+    if (dist > MAX_UNREGISTERED_MELEE_RANGE) {
+      rejectTamper(
+          room,
+          clientSession,
+          targetSerial,
+          new Signal(Signal.Kind.RANGE, 60, dist, MAX_UNREGISTERED_MELEE_RANGE, false));
+      return false;
     }
     int playerSerial = clientSession.playerSerial();
     if (ledger.meleePlayerSerial != playerSerial
@@ -495,7 +499,10 @@ final class StageProjectileContact {
       CastRecord record,
       Vec targetPos,
       long now) {
-    if (record.consumedHits <= 0 || record.speed <= 0.0 || record.launchOrigin == null || targetPos == null) {
+    if (targetPos == null) {
+      return rejectGeometry(room, clientSession, targetSerial, 50, 0.0, 1.0);
+    }
+    if (record.consumedHits <= 0 || record.speed <= 0.0 || record.launchOrigin == null) {
       return true;
     }
     double deltaDistance = distance(record.launchOrigin, targetPos) - record.firstHitDistance;
@@ -521,14 +528,6 @@ final class StageProjectileContact {
       StageCombatState room, Session clientSession, int targetSerial, Signal signal) {
     room.rejectedTamperCount.merge(targetSerial, 1L, Long::sum);
     recordIntegrityViolation(room, clientSession, signal);
-  }
-
-  private static Vec rawPosition(float[] pos) {
-    if (pos == null || pos.length < 3
-        || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
-      return null;
-    }
-    return new Vec(pos[0], pos[1], pos[2]);
   }
 
   private static double distance(Vec a, Vec b) {
@@ -593,7 +592,7 @@ final class StageProjectileContact {
     return new Vec(pos[0], pos[1], pos[2]);
   }
 
-  private static void recordIntegrityViolation(
+  static void recordIntegrityViolation(
       StageCombatState room, Session clientSession, Signal event) {
     if (room == null || room.combatDb == null || clientSession == null || clientSession.characterId() <= 0) {
       return;

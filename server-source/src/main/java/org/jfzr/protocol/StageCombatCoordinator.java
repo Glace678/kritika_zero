@@ -12,13 +12,26 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.combat.EncounterGeometry;
+import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.Signal;
+import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 
 public final class StageCombatCoordinator {
   public static final long COMBO_DECAY_NANOS = 4_000_000_000L;
   private static final int OP_REBIRTH_POS = 0x0968;
   private static final double NPC_FACING_THRESHOLD = 0.5;
+  static final String NPC_MAX_SPEED_PROP = "jfzr.c15.npcMaxSpeed";
+  static final String NPC_INITIAL_CREDIT_PROP = "jfzr.c15.npcInitialCredit";
+  static final String NPC_MAX_BURST_CREDIT_PROP = "jfzr.c15.npcMaxBurstCredit";
+  static final String NPC_MAX_STEP_DISTANCE_PROP = "jfzr.c15.npcMaxStepDistance";
+  static final String NPC_MAX_VERTICAL_LIFT_PROP = "jfzr.c15.npcMaxVerticalLift";
+  private static final double DEFAULT_NPC_MAX_SPEED = 600.0;
+  private static final double DEFAULT_NPC_INITIAL_CREDIT = 200.0;
+  private static final double DEFAULT_NPC_MAX_BURST_CREDIT = 300.0;
+  private static final double DEFAULT_NPC_MAX_STEP_DISTANCE = 350.0;
+  private static final double DEFAULT_NPC_MAX_VERTICAL_LIFT = 200.0;
   private static final WeakHashMap<StageCombatState, RoomFeedbackState> FEEDBACK_STATES =
       new WeakHashMap<>();
 
@@ -34,14 +47,21 @@ public final class StageCombatCoordinator {
     double currentY;
     double groundY;
     long updatedAtNanos;
+    double horizontalCredit;
+    double spatialCredit;
+    long creditTickNanos;
 
-    NpcPoseState(double x, double y, double z, double faceX, double faceZ) {
+    NpcPoseState(double x, double y, double z, double faceX, double faceZ, long creditTickNanos) {
       this.x = x;
       this.z = z;
       this.faceX = faceX;
       this.faceZ = faceZ;
       this.currentY = y;
       this.groundY = y;
+      double initialCredit = npcInitialCredit();
+      this.horizontalCredit = initialCredit;
+      this.spatialCredit = initialCredit;
+      this.creditTickNanos = creditTickNanos;
     }
   }
 
@@ -98,8 +118,9 @@ public final class StageCombatCoordinator {
     double safeZ = Double.isFinite(z) ? z : Double.NaN;
     double safeDx = Double.isFinite(dx) ? dx : Double.NaN;
     double safeDz = Double.isFinite(dz) ? dz : Double.NaN;
+    long now = System.nanoTime();
     synchronized (state) {
-      state.npcPoses.put(npcSerial, new NpcPoseState(safeX, safeY, safeZ, safeDx, safeDz));
+      state.npcPoses.put(npcSerial, new NpcPoseState(safeX, safeY, safeZ, safeDx, safeDz, now));
     }
   }
 
@@ -333,54 +354,130 @@ public final class StageCombatCoordinator {
       RoomFeedbackState state,
       LootPositionCodec.Position pt,
       long now) {
-    float[] previous = clientSession.lootPosition(pt.serial());
-    EncounterGeometry.Pose updatedPose = null;
-    synchronized (state) {
-      NpcPoseState pose = state.npcPoses.get(pt.serial());
-      if (pose == null) {
-        pose = seedNpcPose(previous, pt, now);
-        state.npcPoses.put(pt.serial(), pose);
-      }
-      updatedPose = updateNpcPoseLocked(pose, pt, now);
+    if (pt.x() == 0.0f && pt.y() == 0.0f && pt.z() == 0.0f) {
+      recordNpcTamper(room, clientSession, pt.serial(), new Signal(Signal.Kind.GEOMETRY, 60, 0.0, 1.0, false));
+      return;
     }
-    clientSession.lootPosition(pt.serial(), pt.vector());
+    EncounterGeometry.Pose updatedPose = null;
+    Signal rejection = null;
+    synchronized (state) {
+      NpcPoseState pose = ensureAnchoredPoseLocked(room, clientSession, state, pt.serial(), now);
+      if (pose == null) {
+        rejection = new Signal(Signal.Kind.GEOMETRY, 40, 0.0, 1.0, false);
+      } else {
+        double baseY = resolveBaseY(pose, clientSession, pt.serial());
+        rejection = validateNpcSample(room, pose, baseY, pt, now);
+        if (rejection == null) {
+          updatedPose = commitNpcSampleLocked(pose, baseY, pt, now);
+        }
+      }
+    }
+    if (rejection != null) {
+      recordNpcTamper(room, clientSession, pt.serial(), rejection);
+      return;
+    }
+    float[] vec = pt.vector();
+    clientSession.lootPosition(pt.serial(), vec);
+    room.roster.recordValidPosition(pt.serial(), vec);
     if (updatedPose != null) {
       room.geometry.npc(pt.serial(), updatedPose);
     }
   }
 
-  private static NpcPoseState seedNpcPose(
-      float[] previous, LootPositionCodec.Position pt, long now) {
-    if (previous != null
-        && previous.length >= 3
-        && Float.isFinite(previous[0])
-        && Float.isFinite(previous[2])) {
-      double prevY = Float.isFinite(previous[1]) ? previous[1] : pt.y();
-      NpcPoseState seeded =
-          new NpcPoseState(previous[0], prevY, previous[2], Double.NaN, Double.NaN);
-      seeded.updatedAtNanos = now;
-      return seeded;
+  private static NpcPoseState ensureAnchoredPoseLocked(
+      StageCombatState room, Session clientSession, RoomFeedbackState state, int serial, long now) {
+    NpcPoseState pose = state.npcPoses.get(serial);
+    if (pose != null && Double.isFinite(pose.x) && Double.isFinite(pose.z)) {
+      return pose;
     }
-    NpcPoseState fresh = new NpcPoseState(pt.x(), pt.y(), pt.z(), Double.NaN, Double.NaN);
-    fresh.updatedAtNanos = now;
-    return fresh;
+    NpcPoseState seeded = seedAnchoredNpcPose(room, clientSession, serial, now);
+    if (seeded != null) {
+      state.npcPoses.put(serial, seeded);
+    }
+    return seeded;
   }
 
-  private static EncounterGeometry.Pose updateNpcPoseLocked(
-      NpcPoseState pose, LootPositionCodec.Position pt, long now) {
-    if (Double.isFinite(pose.x) && Double.isFinite(pose.z)) {
-      double dx = pt.x() - pose.x;
-      double dz = pt.z() - pose.z;
-      double norm = Math.hypot(dx, dz);
-      if (Double.isFinite(norm) && norm > NPC_FACING_THRESHOLD) {
-        pose.faceX = dx / norm;
-        pose.faceZ = dz / norm;
-      }
+  private static NpcPoseState seedAnchoredNpcPose(
+      StageCombatState room, Session clientSession, int serial, long now) {
+    EncounterGeometry.Pose enemyPose = room.geometry.enemyPose(serial);
+    if (enemyPose != null && Double.isFinite(enemyPose.x()) && Double.isFinite(enemyPose.z())) {
+      double knownY = knownSessionHeight(clientSession, serial);
+      return new NpcPoseState(
+          enemyPose.x(), knownY, enemyPose.z(), enemyPose.dx(), enemyPose.dz(), now);
+    }
+    float[] rosterPos = room.roster.lastValidPosition(serial);
+    if (isValidPositionArray(rosterPos)) {
+      return new NpcPoseState(
+          rosterPos[0], rosterPos[1], rosterPos[2], Double.NaN, Double.NaN, now);
+    }
+    float[] previous = clientSession.lootPosition(serial);
+    if (isValidPositionArray(previous)) {
+      return new NpcPoseState(previous[0], previous[1], previous[2], Double.NaN, Double.NaN, now);
+    }
+    return null;
+  }
+
+  private static Signal validateNpcSample(
+      StageCombatState room,
+      NpcPoseState pose,
+      double baseY,
+      LootPositionCodec.Position pt,
+      long now) {
+    double dx = pt.x() - pose.x;
+    double dz = pt.z() - pose.z;
+    double dy = pt.y() - baseY;
+    double horizontalDist = Math.hypot(dx, dz);
+    double spatialDist = HitFeedbackValidator.travel(dx, dy, dz);
+    if (!Double.isFinite(horizontalDist) || !Double.isFinite(spatialDist)) {
+      return new Signal(Signal.Kind.GEOMETRY, 60, 0.0, 1.0, false);
+    }
+    double maxStep = npcMaxStepDistance();
+    if (horizontalDist > maxStep || spatialDist > maxStep) {
+      return new Signal(
+          Signal.Kind.SPEED, 70, Math.max(horizontalDist, spatialDist), maxStep, false);
+    }
+    double maxLift = npcMaxVerticalLift();
+    if (dy > maxLift) {
+      return new Signal(Signal.Kind.GEOMETRY, 70, dy, maxLift, false);
+    }
+    double refill = Math.max(0L, now - pose.creditTickNanos) * 1e-9 * npcMaxSpeed();
+    double maxBurst = npcMaxBurstCredit();
+    double nextHorizontal = Math.min(maxBurst, pose.horizontalCredit + refill);
+    if (horizontalDist > nextHorizontal) {
+      return new Signal(Signal.Kind.SPEED, 60, horizontalDist, nextHorizontal, false);
+    }
+    double nextSpatial = Math.min(maxBurst, pose.spatialCredit + refill);
+    if (spatialDist > nextSpatial) {
+      return new Signal(Signal.Kind.SPEED, 60, spatialDist, nextSpatial, false);
+    }
+    if (room.physics != null
+        && room.physics.enabled()
+        && room.physics.blocked(new Vec(pose.x, baseY, pose.z), new Vec(pt.x(), pt.y(), pt.z()))) {
+      return new Signal(Signal.Kind.GEOMETRY, 60, 1.0, 0.0, false);
+    }
+    return null;
+  }
+
+  private static EncounterGeometry.Pose commitNpcSampleLocked(
+      NpcPoseState pose, double baseY, LootPositionCodec.Position pt, long now) {
+    double dx = pt.x() - pose.x;
+    double dz = pt.z() - pose.z;
+    double dy = pt.y() - baseY;
+    double horizontalDist = Math.hypot(dx, dz);
+    double spatialDist = HitFeedbackValidator.travel(dx, dy, dz);
+    double refill = Math.max(0L, now - pose.creditTickNanos) * 1e-9 * npcMaxSpeed();
+    double maxBurst = npcMaxBurstCredit();
+    pose.horizontalCredit = Math.max(0.0, Math.min(maxBurst, pose.horizontalCredit + refill) - horizontalDist);
+    pose.spatialCredit = Math.max(0.0, Math.min(maxBurst, pose.spatialCredit + refill) - spatialDist);
+    pose.creditTickNanos = now;
+    if (Double.isFinite(horizontalDist) && horizontalDist > NPC_FACING_THRESHOLD) {
+      pose.faceX = dx / horizontalDist;
+      pose.faceZ = dz / horizontalDist;
     }
     pose.x = pt.x();
     pose.z = pt.z();
     pose.currentY = pt.y();
-    pose.groundY = Double.isFinite(pose.groundY) ? Math.min(pose.groundY, pt.y()) : pt.y();
+    pose.groundY = Double.isFinite(pose.groundY) ? Math.min(pose.groundY, pt.y()) : Math.min(baseY, pt.y());
     pose.updatedAtNanos = now;
     if (Double.isFinite(pose.faceX)
         && Double.isFinite(pose.faceZ)
@@ -388,6 +485,66 @@ public final class StageCombatCoordinator {
       return new EncounterGeometry.Pose(pt.x(), pt.z(), pose.faceX, pose.faceZ);
     }
     return null;
+  }
+
+  private static double resolveBaseY(NpcPoseState pose, Session clientSession, int serial) {
+    if (Double.isFinite(pose.currentY)) {
+      return pose.currentY;
+    }
+    double knownY = knownSessionHeight(clientSession, serial);
+    return Double.isFinite(knownY) ? knownY : 0.0;
+  }
+
+  private static boolean isValidPositionArray(float[] pos) {
+    if (pos == null || pos.length < 3
+        || !Float.isFinite(pos[0]) || !Float.isFinite(pos[1]) || !Float.isFinite(pos[2])) {
+      return false;
+    }
+    return pos[0] != 0.0f || pos[1] != 0.0f || pos[2] != 0.0f;
+  }
+
+  private static void recordNpcTamper(
+      StageCombatState room, Session clientSession, int npcSerial, Signal signal) {
+    if (room != null) {
+      synchronized (room) {
+        room.rejectedTamperCount.merge(npcSerial, 1L, Long::sum);
+      }
+    }
+    StageProjectileContact.recordIntegrityViolation(room, clientSession, signal);
+  }
+
+  private static double npcMaxSpeed() {
+    return configuredPositive(NPC_MAX_SPEED_PROP, DEFAULT_NPC_MAX_SPEED);
+  }
+
+  private static double npcInitialCredit() {
+    double burst = npcMaxBurstCredit();
+    return Math.min(burst, configuredPositive(NPC_INITIAL_CREDIT_PROP, DEFAULT_NPC_INITIAL_CREDIT));
+  }
+
+  private static double npcMaxBurstCredit() {
+    return configuredPositive(NPC_MAX_BURST_CREDIT_PROP, DEFAULT_NPC_MAX_BURST_CREDIT);
+  }
+
+  private static double npcMaxStepDistance() {
+    return configuredPositive(NPC_MAX_STEP_DISTANCE_PROP, DEFAULT_NPC_MAX_STEP_DISTANCE);
+  }
+
+  private static double npcMaxVerticalLift() {
+    return configuredPositive(NPC_MAX_VERTICAL_LIFT_PROP, DEFAULT_NPC_MAX_VERTICAL_LIFT);
+  }
+
+  private static double configuredPositive(String prop, double fallback) {
+    String raw = System.getProperty(prop);
+    if (raw == null || raw.isBlank()) {
+      return fallback;
+    }
+    try {
+      double parsed = Double.parseDouble(raw.trim());
+      return Double.isFinite(parsed) && parsed > 0.0 ? parsed : fallback;
+    } catch (NumberFormatException ignored) {
+      return fallback;
+    }
   }
 
   static Runnable writerFor(StageCombatState room, Runnable liveWriter) {
