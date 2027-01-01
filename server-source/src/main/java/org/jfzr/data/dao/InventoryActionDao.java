@@ -150,9 +150,6 @@ public final class InventoryActionDao {
         return new Removal("INVALID_QUANTITY", row, row.count());
       }
       int remaining = row.count() - quantity;
-      if (remaining == 0) {
-        deleteItemAuxRowsInTx(connection, characterId, row.id());
-      }
       updateDiscardedStack(connection, remaining, row.id(), characterId, tab.number());
       tx.commit();
       return new Removal("SUCCESS", row, remaining);
@@ -225,7 +222,6 @@ public final class InventoryActionDao {
   public static void deleteItemAuxRowsInTx(Connection connection, long characterId, long rowId)
       throws SQLException {
     cleanupInventoryAuxTablesInTx(connection, characterId, rowId);
-    deleteEquipGivenNameRow(connection, characterId, rowId);
   }
 
   private static void deleteEquipGivenNameRow(
@@ -305,7 +301,8 @@ public final class InventoryActionDao {
     {"p12_item_star_engrave", "DELETE FROM p12_item_star_engrave WHERE character_id = ? AND item_row_id = ?"},
     {"p12_item_star_engrave_pieces", "DELETE FROM p12_item_star_engrave_pieces WHERE character_id = ? AND item_row_id = ?"},
     {"p12_base_status_state", "DELETE FROM p12_base_status_state WHERE character_id = ? AND instance_id = ?"},
-    {"p12_dice_reforge_state", "DELETE FROM p12_dice_reforge_state WHERE character_id = ? AND instance_id = ?"}
+    {"p12_dice_reforge_state", "DELETE FROM p12_dice_reforge_state WHERE character_id = ? AND instance_id = ?"},
+    {"pending_reidentify_options", "DELETE FROM pending_reidentify_options WHERE character_id = ? AND instance_id = ?"}
   };
 
   public record ConsumedItem(long rowId, String itemId, int tab, int slot, int remaining) {}
@@ -520,20 +517,39 @@ public final class InventoryActionDao {
         || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
       return;
     }
-    boolean hasSerialHi =
-        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
-    String serialExpr =
-        hasSerialHi
-            ? "((v.item_serial & 4294967295) | (COALESCE(v.item_serial_hi, 0) << 32))"
-            : "(v.item_serial & 4294967295)";
-    String sql =
-        "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND NOT EXISTS ("
-            + "SELECT 1 FROM character_inventory v "
-            + "WHERE v.character_id = p12_equipment_given_name.character_id "
-            + "AND "
-            + serialExpr
-            + " = p12_equipment_given_name.item_serial)";
-    execUpdate(connection, sql, characterId);
+    StringBuilder sql =
+        new StringBuilder(
+            "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND NOT EXISTS ("
+                + "SELECT 1 FROM character_inventory v "
+                + "WHERE v.character_id = p12_equipment_given_name.character_id AND "
+                + serialExpr(connection, "character_inventory", "v", "item_serial", "item_serial_hi")
+                + " = p12_equipment_given_name.item_serial)");
+    if (TradeModels.tableExists(connection, "p14_salvage_recovery")
+        && TradeModels.columnExists(connection, "p14_salvage_recovery", "item_serial")) {
+      sql.append(
+              " AND NOT EXISTS (SELECT 1 FROM p14_salvage_recovery s "
+                  + "WHERE s.character_id = p12_equipment_given_name.character_id AND ")
+          .append(serialExpr(connection, "p14_salvage_recovery", "s", "item_serial", "item_serial_hi"))
+          .append(" = p12_equipment_given_name.item_serial)");
+    }
+    if (TradeModels.tableExists(connection, "track2_merchant_sale")
+        && TradeModels.columnExists(connection, "track2_merchant_sale", "serial_lo")) {
+      sql.append(
+              " AND NOT EXISTS (SELECT 1 FROM track2_merchant_sale m "
+                  + "WHERE m.owner = p12_equipment_given_name.character_id AND m.was_full = 1 AND ")
+          .append(serialExpr(connection, "track2_merchant_sale", "m", "serial_lo", "serial_hi"))
+          .append(" = p12_equipment_given_name.item_serial)");
+    }
+    execUpdate(connection, sql.toString(), characterId);
+  }
+
+  private static String serialExpr(
+      Connection connection, String table, String alias, String loCol, String hiCol)
+      throws SQLException {
+    if (TradeModels.columnExists(connection, table, hiCol)) {
+      return "((" + alias + "." + loCol + " & 4294967295) | (COALESCE(" + alias + "." + hiCol + ", 0) << 32))";
+    }
+    return "(" + alias + "." + loCol + " & 4294967295)";
   }
 
   public static CashOptionTarget applyCashOptionStatusInTx(
