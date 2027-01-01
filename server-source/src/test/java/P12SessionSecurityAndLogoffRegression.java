@@ -60,6 +60,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.AccountRegistry;
 import org.jfzr.session.LoginRateLimiter;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 
 public final class P12SessionSecurityAndLogoffRegression {
@@ -1168,6 +1169,8 @@ public final class P12SessionSecurityAndLogoffRegression {
         testCaptchaStatefulLifecycle(unitDb);
         testRefreshLicenseDeadStubCleaned(unitDb);
         testAccountRegistryRevokeByAccount();
+        testRateLimiterEvictionPreservesLockedEntries();
+        testSessionManagerEvictDeadSessionNormalizedKey();
         P12WaveRouter.flushBatchEngine(unitDb);
         check(
             P12WaveRouter.batchEngineFor(unitDb).errors() == 0L,
@@ -1184,6 +1187,103 @@ public final class P12SessionSecurityAndLogoffRegression {
     }
     System.out.println(
         "{\"p12SessionSecurityAndLogoffAssertions\":" + CHECKS.get() + ",\"status\":\"PASS\"}");
+  }
+
+  private static void testRateLimiterEvictionPreservesLockedEntries() {
+    AtomicLong fakeNow = new AtomicLong(1_700_200_000_000L);
+    LoginRateLimiter limiter = new LoginRateLimiter(2, 50, 60_000L, 60_000L, 4, fakeNow::get);
+
+    // Lock victim account first
+    limiter.recordFailure("victim", "198.51.100.1");
+    fakeNow.addAndGet(10L);
+    limiter.recordFailure("victim", "198.51.100.1");
+    check(
+        "account temporarily locked".equals(limiter.checkLockout("victim", "198.51.100.2")),
+        "victim must be locked before flood");
+
+    // Flood 8 distinct fake accounts exceeding maxEntries=4
+    for (int i = 0; i < 8; i++) {
+      fakeNow.addAndGet(10L);
+      limiter.recordFailure("fake_flood_" + i, "198.51.100.2");
+    }
+    check(
+        "account temporarily locked".equals(limiter.checkLockout("victim", "198.51.100.2")),
+        "victim must stay locked after flooding fake accounts past maxEntries");
+    check(
+        limiter.trackedAccountCount() <= 4,
+        "trackedAccountCount must remain bounded by maxEntries=4");
+
+    // Extreme case: all 4 slots are locked, additional fake accounts must not evict any locked victim
+    LoginRateLimiter allLocked = new LoginRateLimiter(1, 50, 60_000L, 60_000L, 4, fakeNow::get);
+    for (int i = 0; i < 4; i++) {
+      fakeNow.addAndGet(10L);
+      allLocked.recordFailure("locked_" + i, "198.51.100.3");
+    }
+    for (int i = 0; i < 4; i++) {
+      fakeNow.addAndGet(10L);
+      allLocked.recordFailure("overflow_" + i, "198.51.100.3");
+    }
+    check(allLocked.trackedAccountCount() == 4, "all-locked table must stay bounded at maxEntries=4");
+    for (int i = 0; i < 4; i++) {
+      check(
+          "account temporarily locked".equals(allLocked.checkLockout("locked_" + i, "198.51.100.4")),
+          "locked_" + i + " must remain locked when table is full of locked entries");
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void testSessionManagerEvictDeadSessionNormalizedKey() throws Exception {
+    SessionManager sessions = new SessionManager();
+    EmbeddedChannel deadCh = new EmbeddedChannel();
+    try {
+      Session deadSess = new Session("dead-mixed-1", deadCh, Stage.GAME);
+      deadSess.account("AliceCase");
+      sessions.add(deadSess);
+      check(
+          sessions.claimAccountOwnership(deadSess) == null,
+          "AliceCase claims initial game ownership");
+      check(sessions.isActiveAccountOwner(deadSess), "AliceCase owns session before channel close");
+
+      deadCh.close().syncUninterruptibly();
+      check(sessions.all().isEmpty(), "SessionManager.all() lazily evicts closed session");
+      check(sessions.size() == 0, "SessionManager.size() is 0 after lazy eviction");
+
+      Field activeByAccountField = SessionManager.class.getDeclaredField("activeGameByAccount");
+      activeByAccountField.setAccessible(true);
+      Map<String, Session> activeByAccount =
+          (Map<String, Session>) activeByAccountField.get(sessions);
+      check(
+          !activeByAccount.containsKey("alicecase"),
+          "activeGameByAccount must not retain normalized key 'alicecase' after all() eviction");
+      check(
+          sessions.activeAccountOwner("AliceCase") == null,
+          "activeAccountOwner returns null after lazy eviction");
+    } finally {
+      deadCh.finishAndReleaseAll();
+    }
+
+    // Verify lazy eviction of a displaced dead session does not remove a live takeover session
+    EmbeddedChannel oldCh = new EmbeddedChannel();
+    EmbeddedChannel newCh = new EmbeddedChannel();
+    try {
+      Session oldSess = new Session("dead-mixed-old", oldCh, Stage.GAME);
+      oldSess.account("BobCase");
+      Session newSess = new Session("live-mixed-new", newCh, Stage.GAME);
+      newSess.account("bobcase");
+      sessions.add(oldSess);
+      sessions.add(newSess);
+      check(sessions.claimAccountOwnership(oldSess) == null, "oldSess claims BobCase");
+      check(sessions.claimAccountOwnership(newSess) == oldSess, "newSess displaces oldSess");
+
+      oldCh.close().syncUninterruptibly();
+      check(sessions.all().size() == 1, "only live takeover session remains after all()");
+      check(
+          sessions.isActiveAccountOwner(newSess),
+          "evicting displaced dead session must not remove live takeover session ownership");
+    } finally {
+      oldCh.finishAndReleaseAll();
+      newCh.finishAndReleaseAll();
+    }
   }
 
   private static byte[] encodeClientFrame(ICryptor clientEnc, int opcode, byte[] body) {
