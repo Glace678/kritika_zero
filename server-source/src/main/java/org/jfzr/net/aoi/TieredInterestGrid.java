@@ -268,6 +268,12 @@ final class TieredInterestGrid {
     return false;
   }
 
+  private double distanceSquaredAt(double mx, double mz, int peer) {
+    double dx = mx - x[peer];
+    double dz = mz - z[peer];
+    return dx * dx + dz * dz;
+  }
+
   void evictFarForActor(int actor) {
     int base = actor * size;
     for (int i = subscriptions[actor] - 1; i >= 0; i--) {
@@ -276,6 +282,26 @@ final class TieredInterestGrid {
     for (int viewer = 0; viewer < size; viewer++) {
       if (tier[viewer * size + actor] != UNKNOWN) {
         evictIfFar(viewer, actor);
+      }
+    }
+  }
+
+  void evictFarForActorAt(int actor, double mx, double mz) {
+    if (actor < 0 || actor >= size || bucket[actor] < 0 || !usable(mx, mz)) {
+      return;
+    }
+    int base = actor * size;
+    for (int i = subscriptions[actor] - 1; i >= 0; i--) {
+      int peer = subList[base + i];
+      if (!sameScene(actor, peer) || distanceSquaredAt(mx, mz, peer) > EVICT_DIST_SQ) {
+        unlinkSubscription(actor, peer, base + peer);
+      }
+    }
+    for (int viewer = 0; viewer < size; viewer++) {
+      int key = viewer * size + actor;
+      if (tier[key] != UNKNOWN
+          && (!sameScene(viewer, actor) || distanceSquaredAt(mx, mz, viewer) > EVICT_DIST_SQ)) {
+        unlinkSubscription(viewer, actor, key);
       }
     }
   }

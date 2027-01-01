@@ -5,14 +5,17 @@
 package org.jfzr.net.aoi;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -441,7 +444,7 @@ public final class VillageFanoutTest {
     }
   }
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
     testSpatialGridRadiusAndContains();
     test200CrowdFanoutCap();
     testDistancePriorityFairness();
@@ -454,6 +457,8 @@ public final class VillageFanoutTest {
     testGatewayCloseAndNewGameSessionSameTotalCount();
     testGatewayDisconnectOffsetByNewGameSession();
     testTownSwitchWithoutMoveReindexesMovementGrid();
+    testPositionAndActionSyncWakeThrottleWithin1msAndResumeAt50ms();
+    testChangedEvictsFarSubscriptionAt500mWithoutFrameOrPushAndPreservesLegitMove();
     System.out.println("PASS: VillageFanoutTest all assertions verified");
   }
 
@@ -623,6 +628,206 @@ public final class VillageFanoutTest {
       require(afterWindow == 20, "0x66DC after 50ms must resume fanout to 20 peers, got " + afterWindow);
       require(totalFrames[0] == 40, "expected 40 total frames after 50ms resume, got " + totalFrames[0]);
       System.out.println("PASS: 0x66DC 0ms burst throttle verified (20/1000 frames, resumed at +50ms)");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  private static Session makeIntroducedVillageSession(
+      SessionManager sm, int id, String town, String sector, float x, float z) {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    channel.freezeTime();
+    Session session = new Session("vf-v-" + id, channel, Stage.GAME);
+    session.characterId(id);
+    session.playerSerial(2000 + id);
+    session.identityFrameSent(true);
+    session.villageEntry(true);
+    session.villageASent(true);
+    session.currentStage(town);
+    session.combatSector(sector);
+    session.sceneIdentity(new RoleBusinessFrames.Scene(
+        2000 + id, 1, 1, town, x, 0f, z, 0f, 0f, 1f, 1f, 1f, 1f, 2000 + id, false, true));
+    sm.add(session);
+    return session;
+  }
+
+  private static Object seatOf(VillagePositionStream stream, Session session) throws Exception {
+    Field activeField = VillagePositionStream.class.getDeclaredField("active");
+    activeField.setAccessible(true);
+    return ((Map<?, ?>) activeField.get(stream)).get(session);
+  }
+
+  private static boolean seatScheduled(Object seat) throws Exception {
+    Field field = seat.getClass().getDeclaredField("scheduled");
+    field.setAccessible(true);
+    return field.getBoolean(seat);
+  }
+
+  private static long lastWakeNanosOf(VillagePositionStream stream, Session session) throws Exception {
+    Field mapField = VillagePositionStream.class.getDeclaredField("fanoutThrottles");
+    mapField.setAccessible(true);
+    Object throttle = ((Map<?, ?>) mapField.get(stream)).get(session);
+    if (throttle == null) {
+      return Long.MIN_VALUE;
+    }
+    Field wakeField = throttle.getClass().getDeclaredField("lastWakeNanos");
+    wakeField.setAccessible(true);
+    return wakeField.getLong(throttle);
+  }
+
+  private static TieredInterestGrid gridOf(VillagePositionStream stream) throws Exception {
+    Field gridField = VillagePositionStream.class.getDeclaredField("grid");
+    gridField.setAccessible(true);
+    return (TieredInterestGrid) gridField.get(stream);
+  }
+
+  private static int seatSlot(Object seat) throws Exception {
+    Field slotField = seat.getClass().getDeclaredField("slot");
+    slotField.setAccessible(true);
+    return slotField.getInt(seat);
+  }
+
+  private static void forceRawScenePosition(Session session, float[] pos) throws Exception {
+    Field villageField = Session.class.getDeclaredField("village");
+    villageField.setAccessible(true);
+    Object villagePose = villageField.get(session);
+    Field posField = villagePose.getClass().getDeclaredField("scenePosition");
+    posField.setAccessible(true);
+    posField.set(villagePose, pos);
+  }
+
+  private static Packet movementPacket(boolean actionSync, int serial, float x, int timeStamp) {
+    if (actionSync) {
+      return VillagePositionStream.encodeActionSync(
+          serial,
+          new VillagePositionStream.ActionSync(
+              serial, 1, 901, Map.of("act", "move"), x, 0f, 0f,
+              (short) 1, (short) 0, (short) 0, (short) 1, timeStamp, 7, 0, 10, false));
+    }
+    return VillagePositionStream.encodePositionSync(serial, new float[] {x, 0f, 0f}, timeStamp);
+  }
+
+  private static void verifyOpcodeWakeThrottle(boolean actionSync) throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(0L);
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> {}, clock::get, 10.0);
+    try {
+      Session alice = makeIntroducedVillageSession(sm, 1, "TownA", "Square", 0f, 0f);
+      Session bob = makeIntroducedVillageSession(sm, 2, "TownA", "Square", 100f, 0f);
+      all.add(alice);
+      all.add(bob);
+      require(
+          stream.introduced(bob, alice, alice.sceneIdentity(), alice.scenePosition(), alice.sceneDirection()),
+          "introduced(bob, alice) 必须成功");
+      Object bobSeat = seatOf(stream, bob);
+      EmbeddedChannel bobCh = (EmbeddedChannel) bob.channel();
+      String tag = actionSync ? "0x66DC" : "0xA8B2";
+
+      clock.set(20L * MS);
+      require(stream.onMovementUplink(alice, movementPacket(actionSync, alice.playerSerial(), 10f, 20)) == 1,
+          tag + " 首包必须放行");
+      require(lastWakeNanosOf(stream, alice) == 20L * MS, tag + " 首包放行后 lastWakeNanos 必须置位");
+      require(seatScheduled(bobSeat), tag + " 首包放行后应调度观察者");
+
+      bobCh.advanceTimeBy(20, TimeUnit.MILLISECONDS);
+      bobCh.runScheduledPendingTasks();
+      bobCh.runPendingTasks();
+      require(!seatScheduled(bobSeat), tag + " 首包派发完成后观察者 scheduled 应复位");
+
+      clock.set(21L * MS);
+      require(stream.onMovementUplink(alice, movementPacket(actionSync, alice.playerSerial(), 12f, 21)) == 0,
+          tag + " 1ms 内第 2 包必须被限流");
+      require(!seatScheduled(bobSeat), tag + " 被限流时不得重复调度观察者");
+      require(lastWakeNanosOf(stream, alice) == 20L * MS, tag + " 被限流时 lastWakeNanos 不得变更");
+
+      clock.set(70L * MS);
+      require(stream.onMovementUplink(alice, movementPacket(actionSync, alice.playerSerial(), 14f, 70)) == 1,
+          tag + " 满 50ms 后必须恢复放行");
+      require(seatScheduled(bobSeat), tag + " 满 50ms 后必须恢复唤醒观察者");
+      require(lastWakeNanosOf(stream, alice) == 70L * MS, tag + " 满 50ms 后 lastWakeNanos 应刷新");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  private static void testPositionAndActionSyncWakeThrottleWithin1msAndResumeAt50ms() throws Exception {
+    verifyOpcodeWakeThrottle(false);
+    verifyOpcodeWakeThrottle(true);
+    System.out.println("PASS: 0xA8B2/0x66DC 1ms wake throttle & 50ms resume verified");
+  }
+
+  private static void testChangedEvictsFarSubscriptionAt500mWithoutFrameOrPushAndPreservesLegitMove()
+      throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    List<Packet> sent = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> sent.add(pkt), clock::get, 10.0);
+    try {
+      Session alice = makeIntroducedVillageSession(sm, 1, "TownA", "Square", 0f, 0f);
+      Session bob = makeIntroducedVillageSession(sm, 2, "TownA", "Square", 100f, 0f);
+      Session carol = makeIntroducedVillageSession(sm, 3, "TownA", "Square", 50f, 0f);
+      all.add(alice);
+      all.add(bob);
+      all.add(carol);
+
+      require(stream.introduced(alice, bob, bob.sceneIdentity(), bob.scenePosition(), bob.sceneDirection()),
+          "introduced(alice, bob) 必须成功");
+      require(stream.introduced(bob, alice, alice.sceneIdentity(), alice.scenePosition(), alice.sceneDirection()),
+          "introduced(bob, alice) 必须成功");
+
+      TieredInterestGrid grid = gridOf(stream);
+      int aliceSlot = seatSlot(seatOf(stream, alice));
+      int bobSlot = seatSlot(seatOf(stream, bob));
+      Object bobSeat = seatOf(stream, bob);
+      Field frameField = bobSeat.getClass().getDeclaredField("frame");
+      frameField.setAccessible(true);
+      Object initialBobFrame = frameField.get(bobSeat);
+
+      // 越界(150_000f)与 NaN 坐标不得刷新 seat.frame，也不得误退订既有订阅
+      forceRawScenePosition(bob, new float[] {150_000f, 0f, 0f});
+      stream.changed(bob);
+      require(grid.follows(aliceSlot, bobSlot) && grid.follows(bobSlot, aliceSlot),
+          "越界坐标 150_000f 不得误退订");
+      require(frameField.get(bobSeat) == initialBobFrame, "越界坐标不得刷新 seat.frame");
+
+      forceRawScenePosition(bob, new float[] {Float.NaN, 0f, 0f});
+      stream.changed(bob);
+      require(grid.follows(aliceSlot, bobSlot) && grid.follows(bobSlot, aliceSlot),
+          "NaN 坐标不得误退订");
+      require(frameField.get(bobSeat) == initialBobFrame, "NaN 坐标不得刷新 seat.frame");
+
+      // Bob 直接置位至 500m (5000f) 并调用 changed：双向退订、不刷新 seat.frame、零 3872 推送
+      bob.scenePosition(new float[] {5000f, 0f, 0f});
+      stream.changed(bob);
+      require(!grid.follows(aliceSlot, bobSlot), "500m changed 后 alice->bob 必须退订");
+      require(!grid.follows(bobSlot, aliceSlot), "500m changed 后 bob->alice 必须退订");
+      require(!grid.watching(aliceSlot), "500m changed 后 alice 不应残留 watching");
+      require(!grid.watching(bobSlot), "500m changed 后 bob 不应残留 watching");
+      require(frameField.get(bobSeat) == initialBobFrame, "500m 未验证位移不得刷新 seat.frame");
+
+      clock.addAndGet(50L * MS);
+      EmbeddedChannel aliceCh = (EmbeddedChannel) alice.channel();
+      aliceCh.advanceTimeBy(50, TimeUnit.MILLISECONDS);
+      aliceCh.runScheduledPendingTasks();
+      aliceCh.runPendingTasks();
+      require(sent.isEmpty(), "500m 远距退订及非法坐标期间不得推送 3872 帧");
+
+      // 正常 1.5m (15f) 合法移动零误杀，仍正常刷新 seat.frame 并推送 3872
+      require(stream.introduced(alice, carol, carol.sceneIdentity(), carol.scenePosition(), carol.sceneDirection()),
+          "introduced(alice, carol) 必须成功");
+      carol.scenePosition(new float[] {65f, 0f, 0f});
+      stream.changed(carol);
+      clock.addAndGet(50L * MS);
+      aliceCh.advanceTimeBy(50, TimeUnit.MILLISECONDS);
+      aliceCh.runScheduledPendingTasks();
+      aliceCh.runPendingTasks();
+      require(sent.size() == 1 && sent.get(0).opcode() == 3872,
+          "正常 1.5m 合法位移零误杀，应向观察者推送 3872");
+      System.out.println("PASS: 500m changed eviction, OOB/NaN guard & 1.5m legit 3872 push verified");
     } finally {
       closeAll(all);
     }
