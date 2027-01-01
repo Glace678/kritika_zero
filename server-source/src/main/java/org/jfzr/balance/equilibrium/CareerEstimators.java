@@ -23,10 +23,28 @@ final class CareerEstimators {
 
         void add(double value) {
             requireFinite(value, "Sample value");
-            count++;
+            long nextCount = count + 1;
             double difference = value - mean;
-            mean += difference / count;
-            squared += difference * (value - mean);
+            requireFinite(difference, "Sample difference");
+            double nextMean = mean + difference / nextCount;
+            requireFinite(nextMean, "Running mean");
+            double nextSquared = squared + difference * (value - nextMean);
+            requireFinite(nextSquared, "Running squared deviation");
+            count = nextCount;
+            mean = nextMean;
+            squared = nextSquared;
+        }
+
+        private double previewMean(double value) {
+            requireFinite(value, "Sample value");
+            long nextCount = count + 1;
+            double difference = value - mean;
+            requireFinite(difference, "Sample difference");
+            double nextMean = mean + difference / nextCount;
+            requireFinite(nextMean, "Running mean");
+            double nextSquared = squared + difference * (value - nextMean);
+            requireFinite(nextSquared, "Running squared deviation");
+            return nextMean;
         }
 
         double mean() {
@@ -37,7 +55,9 @@ final class CareerEstimators {
             if (count < 2) {
                 return 0.0;
             }
-            return Math.max(0.0, squared / (count - 1));
+            double sampleVariance = squared / (count - 1);
+            requireFinite(sampleVariance, "Running variance");
+            return Math.max(0.0, sampleVariance);
         }
 
         double varianceOfMean() {
@@ -57,9 +77,14 @@ final class CareerEstimators {
             requireFinite(xValue, "Cross-moment x value");
             requireFinite(yValue, "Cross-moment y value");
             double delta = xValue - x.mean;
+            requireFinite(delta, "Cross-moment x delta");
+            x.previewMean(xValue);
+            double nextYMean = y.previewMean(yValue);
+            double nextCrossProduct = crossProduct + delta * (yValue - nextYMean);
+            requireFinite(nextCrossProduct, "Cross-moment product");
             x.add(xValue);
             y.add(yValue);
-            crossProduct += delta * (yValue - y.mean);
+            crossProduct = nextCrossProduct;
         }
 
         double influenceVariance(double center) {

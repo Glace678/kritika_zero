@@ -75,12 +75,20 @@ public final class EconomyPlan {
         }
 
         public double plannedSink() {
-            return shop + repair + enhance + anchor.gear().salvageGold();
+            double sink = shop + repair + enhance + anchor.gear().salvageGold();
+            if (!Double.isFinite(sink)) {
+                throw new ArithmeticException("Planned sink must be finite");
+            }
+            return sink;
         }
 
         public double guaranteedNetMandatory() {
-            return anchor.minimumPayoutRatio() * inflow - repair - ESSENTIAL_SHOP_SHARE * shop
+            double net = anchor.minimumPayoutRatio() * inflow - repair - ESSENTIAL_SHOP_SHARE * shop
                 - feeMultiplier() * anchor.worstEnhancementGold() - anchor.gear().salvageGold();
+            if (!Double.isFinite(net)) {
+                throw new ArithmeticException("Guaranteed net mandatory must be finite");
+            }
+            return net;
         }
     }
 
@@ -416,6 +424,10 @@ public final class EconomyPlan {
     }
 
     static Band decode(Anchor anchor, double[] values) {
+        if (anchor == null || values == null || values.length < VARIABLES) {
+            throw new IllegalArgumentException(
+                "Anchor and decision vector must be non-null with at least " + VARIABLES + " entries");
+        }
         int band = anchor.band();
         double source = anchor.sourceGold();
         double pity = values[index(band, Decision.LOOT_PITY)];

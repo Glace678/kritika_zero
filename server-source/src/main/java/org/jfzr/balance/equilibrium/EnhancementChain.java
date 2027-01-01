@@ -261,10 +261,17 @@ public final class EnhancementChain {
             throw new IllegalArgumentException("Quantile probability must lie strictly between 0 and 1");
         }
         double[] cumulative = computeCdf(pmf);
+        int lastPositiveCost = -1;
         for (int cost = 0; cost < cumulative.length; cost++) {
+            if (pmf[cost] > 0.0) {
+                lastPositiveCost = cost;
+            }
             if (cumulative[cost] >= probability) {
                 return cost;
             }
+        }
+        if (lastPositiveCost >= 0 && cumulative[cumulative.length - 1] >= 1.0 - PMF_SUM_TOLERANCE) {
+            return lastPositiveCost;
         }
         throw new ArithmeticException("Missing probability mass");
     }
