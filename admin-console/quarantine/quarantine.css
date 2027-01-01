@@ -148,7 +148,7 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   font-weight: 650;
 }
 
-textarea, input[type="text"], input[type="number"] {
+textarea, input[type="text"], input[type="number"], select {
   width: 100%;
   font: 13px/1.45 ui-monospace, monospace;
   padding: 8px 10px;
@@ -159,7 +159,7 @@ textarea, input[type="text"], input[type="number"] {
 }
 
 label { display: block; color: var(--mute); font-size: 13px; margin-bottom: 8px; }
-label input[type="text"], label input[type="number"] { margin-top: 4px; }
+label input[type="text"], label input[type="number"], label select { margin-top: 4px; }
 .chk { display: inline-flex; align-items: center; gap: 6px; color: var(--text); margin: 0; }
 .control-row label { flex: 1 1 220px; margin-bottom: 0; }
 
