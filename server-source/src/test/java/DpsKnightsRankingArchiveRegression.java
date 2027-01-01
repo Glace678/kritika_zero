@@ -6,6 +6,8 @@
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.LocalDate;
 import java.util.LinkedHashMap;
@@ -18,6 +20,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.DailyTimer;
+import org.jfzr.feature.FeatureDb;
+import org.jfzr.feature.FeatureService;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
@@ -47,6 +51,8 @@ public final class DpsKnightsRankingArchiveRegression {
       verifyCombatReportDelegation(dao);
       verifyProductionUplinkAndDailyArchiveE2E(db, dao);
       verifyConcurrentThrottleSafety(dao);
+      verifyMultiCharPagingClampArchiveClaimAndTopPairE2E();
+      verifyCashShopVipRankingWriteAndRollbackE2E();
       System.out.println("{\"dpsKnightsArchiveAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       RankingPersistenceService.resetCombatReportThrottleForTest();
@@ -427,6 +433,183 @@ public final class DpsKnightsRankingArchiveRegression {
     pool.shutdownNow();
     check(errors.get() == 0, "concurrent combat report throttle throws zero exceptions");
     check(accepted.get() == 1, "concurrent combat report throttle allows exactly 1 write, got " + accepted.get());
+  }
+
+  private static void verifyMultiCharPagingClampArchiveClaimAndTopPairE2E() throws Exception {
+    RankingPersistenceService.resetCombatReportThrottleForTest();
+    Path dir = Files.createTempDirectory("dps-e2e-full-");
+    Path dbPath = dir.resolve("full_e2e.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      db.applySchema();
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login,password_hash,cash_point) VALUES(1,'acc1','x',0)");
+        for (int i = 0; i < 12; i++) {
+          int charId = 9101 + i;
+          st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES("
+              + charId + ",1," + i + ",'Hero" + i + "',1,80,1000)");
+        }
+        st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+            + "VALUES(9201,1,12,'KnightLead',3,90,5000)");
+        st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+            + "VALUES(9202,1,13,'UnrankedHero',2,70,2000)");
+      }
+
+      // Multi-character OP_UPDATE_DPS writes (12 chars -> 2 pages; tie-break: 9102 faster than 9101)
+      sendDpsUplink(db, 9101, "Hero0", "STAGE_MULTI_01", 5, 5_000_000L, 10.0F); // 500k, 10s
+      sendDpsUplink(db, 9102, "Hero1", "STAGE_MULTI_01", 5, 4_000_000L, 8.0F);  // 500k, 8s (beats 9101)
+      for (int i = 2; i < 12; i++) {
+        sendDpsUplink(db, 9101 + i, "Hero" + i, "STAGE_MULTI_01", 3, (400_000L - i * 10_000L) * 10L, 10.0F);
+      }
+      // Out-of-bounds DPS (> MAX_DPS) must be rejected and not overwrite Hero0
+      sendDpsUplink(db, 9101, "Hero0", "STAGE_MULTI_01", 5, Long.MAX_VALUE, 1.0F);
+
+      // 0xA135 top-2 pair reflects tie-broken OP_UPDATE_DPS writes: Hero1 (#1) then Hero0 (#2)
+      var pair = RankingPersistenceService.queryWeeklyDpsTopRankerPair(db);
+      check("Hero1".equals(pair.first()) && "Hero0".equals(pair.second()),
+          "0xA135 top-2 reflects OP_UPDATE_DPS tie-break: " + pair);
+
+      // Out-of-bounds page clamping on 0xDBB2 (page=99 -> PageIndex=2, page=0 -> PageIndex=1)
+      Map<String, Object> clampedHigh = dispatchAndEncode(
+          dao, 9101, RankingPersistenceService.OP_TOP100_DPS, new PacketWriter().u32(0).u32(99).toByteArray());
+      check(Long.valueOf(2L).equals(clampedHigh.get("PageIndex"))
+          && Long.valueOf(2L).equals(clampedHigh.get("PageCount"))
+          && arraySize(clampedHigh.get("RankList")) == 2,
+          "0xDBB2 clamps high page=99 to PageIndex=2 with 2 rows");
+
+      // Self-rank highlight on 0x0492 and 0x21C4 for 9112 (rank 12 -> page 2)
+      Map<String, Object> selfGlobal = dispatchAndEncode(
+          dao, 9112, RankingPersistenceService.OP_MY_DPS, new PacketWriter().u32(0).toByteArray());
+      check(Long.valueOf(12L).equals(selfGlobal.get("RankNumber"))
+          && Long.valueOf(2L).equals(selfGlobal.get("PageIndex"))
+          && Long.valueOf(9112L).equals(selfGlobal.get("OidPlayer")),
+          "0x0492 centers and highlights rank 12 on page 2");
+
+      byte[] selfStageReq = new PacketWriter().u32(0).bytes(RoleListBuilder.wstr("STAGE_MULTI_01")).toByteArray();
+      Map<String, Object> selfStage = dispatchAndEncode(
+          dao, 9102, RankingPersistenceService.OP_MY_DPS_STAGE, selfStageReq);
+      check(Long.valueOf(1L).equals(selfStage.get("RankNumber"))
+          && Long.valueOf(500_000L).equals(selfStage.get("DpsInStage")),
+          "0x21C4 highlights tie-break winner 9102 at rank 1");
+
+      // Kirenos uplink + weekly archive + 0x9914 atomic anti-duplicate claim
+      sendDpsUplink(db, 9201, "KnightLead", "Kirenos_Trial_99", 4, 8_000_000L, 10.0F);
+      int archived = DailyTimer.archiveSeasonForBusinessDay(db, LocalDate.of(2026, 12, 27));
+      check(archived > 0, "DailyTimer weekly archive succeeded for 2026-W52");
+
+      byte[] claimReq = RoleListBuilder.wstr("2026-W52");
+      Map<String, Object> firstClaim = dispatchAndEncode(
+          dao, 9201, RankingPersistenceService.OP_KIRENOS_REWARD, claimReq);
+      check(Integer.valueOf(0).equals(firstClaim.get("Result")), "0x9914 first claim succeeds (Result=0)");
+      check(readGold(db, 9201) == 505_000L, "0x9914 granted DEFAULT_KIRENOS_REWARD_TIERS rank 1 gold (+500000)");
+
+      Map<String, Object> dupClaim = dispatchAndEncode(
+          dao, 9201, RankingPersistenceService.OP_KIRENOS_REWARD, claimReq);
+      check(!Integer.valueOf(0).equals(dupClaim.get("Result")), "0x9914 duplicate claim rejected");
+      check(readGold(db, 9201) == 505_000L, "0x9914 duplicate claim did not double-grant gold");
+
+      Map<String, Object> unrankedClaim = dispatchAndEncode(
+          dao, 9202, RankingPersistenceService.OP_KIRENOS_REWARD, claimReq);
+      check(!Integer.valueOf(0).equals(unrankedClaim.get("Result")), "0x9914 unranked character rejected");
+    } finally {
+      RankingPersistenceService.resetCombatReportThrottleForTest();
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyCashShopVipRankingWriteAndRollbackE2E() throws Exception {
+    Path dir = Files.createTempDirectory("vip-shop-e2e-");
+    Path dbPath = dir.resolve("vip_e2e.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      db.applySchema();
+      FeatureDb featureDb = new FeatureDb(db);
+      FeatureService featureService = new FeatureService(featureDb);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS character_inventory ("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+            + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL DEFAULT 0, "
+            + "item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+            + "item_id TEXT NOT NULL DEFAULT '', item_row_id INTEGER DEFAULT 0, "
+            + "grade TEXT NOT NULL DEFAULT 'NORMAL', durability REAL NOT NULL DEFAULT 100.0, "
+            + "stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0, "
+            + "tab INTEGER NOT NULL DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0, "
+            + "expire_time TEXT, option_choice TEXT)");
+        var layout = Class.forName("org.jfzr.feature.FeatureStorageLayout");
+        var createTables = layout.getDeclaredMethod("createTables", Connection.class);
+        createTables.setAccessible(true);
+        createTables.invoke(null, conn);
+        var addColumns = layout.getDeclaredMethod("addColumns", Connection.class);
+        addColumns.setAccessible(true);
+        addColumns.invoke(null, conn);
+        st.execute("INSERT INTO account(id,login,password_hash,cash_point) VALUES(101,'alpha','x',5000)");
+        st.execute("INSERT INTO account(id,login,password_hash,cash_point) VALUES(102,'beta','x',1000)");
+        st.execute("INSERT INTO account(id,login,password_hash,cash_point) VALUES(103,'broke','x',10)");
+        st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES(6001,101,0,'VipAlpha',1,70,0)");
+        st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES(6002,102,0,'VipBeta',2,70,0)");
+        st.execute("INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) VALUES(6003,103,0,'VipBroke',3,70,0)");
+        st.execute("INSERT INTO cash_product(product_id,oid_product,product_name,category,price_point,on_shelf,"
+            + "product_type,is_cash_usable,is_kpoint_usable,item_row_id,item_id,item_count,memo) "
+            + "VALUES('VIP_TEST_ITEM',7001,'Vip Test Item','PACKAGE',600,1,1,1,0,10,'ITEM_TEST_1',1,'test')");
+      }
+
+      // Committed purchases via production FeatureService -> FeatureLedger.purchase
+      check(featureService.purchase(101L, 6001L, "VIP_TEST_ITEM").ok(), "VipAlpha 1st purchase ok");
+      check(featureService.purchase(101L, 6001L, "VIP_TEST_ITEM").ok(), "VipAlpha 2nd purchase ok");
+      check(featureService.purchase(102L, 6002L, "VIP_TEST_ITEM").ok(), "VipBeta 1st purchase ok");
+      // Failed purchase (NO_CASH) must NOT write to VIP leaderboard
+      FeatureService.Result brokeRes = featureService.purchase(103L, 6003L, "VIP_TEST_ITEM");
+      check(!brokeRes.ok() && "NO_CASH".equals(brokeRes.code()), "VipBroke purchase rejected with NO_CASH");
+
+      // 0x3E93 reflects real committed spend (TopRanks=2, self highlight accurate, broke unranked)
+      Map<String, Object> betaVip = dispatchAndEncode(
+          dao, 6002, RankingPersistenceService.OP_VIP_RANK, new byte[0]);
+      check(Long.valueOf(2L).equals(betaVip.get("RankNumber"))
+          && "VipBeta".equals(betaVip.get("PlayerName"))
+          && Long.valueOf(600L).equals(betaVip.get("UseCashAmount")),
+          "0x3E93 highlights VipBeta at rank 2 with 600 cash");
+      var vipBoard = RankingPersistenceService.vipCashLeaderboard(dao, 10);
+      check(vipBoard.size() == 2
+          && vipBoard.get(0).characterId() == 6001 && vipBoard.get(0).useCashAmount() == 1200L
+          && vipBoard.get(1).characterId() == 6002 && vipBoard.get(1).useCashAmount() == 600L,
+          "VIP leaderboard contains only committed purchases in descending order");
+
+      Map<String, Object> brokeVip = dispatchAndEncode(
+          dao, 6003, RankingPersistenceService.OP_VIP_RANK, new byte[0]);
+      check(Long.valueOf(0L).equals(brokeVip.get("RankNumber"))
+          && Long.valueOf(0L).equals(brokeVip.get("UseCashAmount")),
+          "0x3E93 excludes failed/uncommitted purchase for VipBroke");
+    } finally {
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void sendDpsUplink(
+      Database db, int characterId, String account, String stage, int diff, long totalDmg, float sec) {
+    Session session = new Session("e2e-" + characterId + "-" + stage, null, null);
+    session.characterId(characterId);
+    session.account(account);
+    session.currentStage(stage);
+    session.dungeonDifficulty(diff);
+    byte[] body = new PacketWriter().u64(totalDmg).u32(Float.floatToRawIntBits(sec)).toByteArray();
+    check(P12CombatReports.handle(db, session, new Packet(P12CombatReports.OP_UPDATE_DPS, body), null, null),
+        "OP_UPDATE_DPS handled for char=" + characterId);
+  }
+
+  private static long readGold(Database db, int characterId) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement("SELECT gold FROM game_character WHERE id=?")) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : -1L;
+      }
+    }
   }
 
   private static Map<String, Object> dispatchAndEncode(

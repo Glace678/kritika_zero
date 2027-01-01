@@ -185,6 +185,8 @@ final class FeatureLedger {
 
   static FeatureService.Result purchase(
       FeatureDb db, long account, long role, String id, int opcode, String requestKey) {
+    FeatureService.Result result;
+    int committedPrice;
     try (var connection = db.database().open();
         var tx = new WriteTxn(connection)) {
       int cash = value(connection, "SELECT cash_point FROM account WHERE id=?", account);
@@ -211,14 +213,17 @@ final class FeatureLedger {
         ledger.consumeAccount(account, "cash_shop", "CASH_POINT", price, cashAfter);
       }
       tx.commit();
+      committedPrice = price;
       String message =
           offer.membership()
               ? "会员续费 " + FeatureService.parseDays(offer.memo()) + " 天"
               : "购买成功";
-      return new FeatureService.Result(true, "OK", message, cashAfter);
+      result = new FeatureService.Result(true, "OK", message, cashAfter);
     } catch (SQLException ex) {
       throw new IllegalStateException("Local checkout rolled back", ex);
     }
+    P12CashShop.recordVipCashUsagePostCommit(db.database(), role, committedPrice, requestKey);
+    return result;
   }
 
   private static void requireSaved(Connection connection, String sql, Object... args)
