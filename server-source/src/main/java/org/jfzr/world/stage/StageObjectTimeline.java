@@ -23,6 +23,7 @@ final class StageObjectTimeline {
   private final StageActionCatalog actions;
   private final BooleanSupplier current;
   private final Runnable changed;
+  private final Runnable expired;
   private final Map<Integer, StageActionCatalog.Program> initial = new HashMap<>();
   private final Map<Integer, StageObjectPermit> timers = new HashMap<>();
   private final Map<Integer, ScheduledFuture<?>> pending = new HashMap<>();
@@ -30,10 +31,16 @@ final class StageObjectTimeline {
   private boolean loaded;
 
   StageObjectTimeline(Session session, StageActionCatalog actions, BooleanSupplier current, Runnable changed) {
+    this(session, actions, current, changed, changed);
+  }
+
+  StageObjectTimeline(
+      Session session, StageActionCatalog actions, BooleanSupplier current, Runnable changed, Runnable expired) {
     this.owner = session;
     this.actions = actions;
     this.current = current;
     this.changed = changed;
+    this.expired = expired;
   }
 
   Set<String> scripted() {
@@ -156,7 +163,7 @@ final class StageObjectTimeline {
     if (retired) {
       scripted.add(token.npc());
     }
-    changed.run();
+    expired.run();
   }
 
   void cancel() {

@@ -598,6 +598,28 @@ public final class CombatActionRouter {
     sendStageClearSettlement(game, clientSession);
   }
 
+  static void onScriptedExpiryClearProbe(GameHandler game, Session clientSession) {
+    if (game == null || clientSession == null || clientSession.channel() == null
+        || !clientSession.channel().isActive() || !clientSession.channel().eventLoop().inEventLoop()
+        || clientSession.villageEntry()) {
+      return;
+    }
+    var combat = clientSession.stageRoom().combat();
+    if (!combat.sendSectorClearProbe(clientSession, "SCRIPTED_EXPIRY")) {
+      return;
+    }
+    if (combat.isBossSector(clientSession)) {
+      log.info("[combat] ★领主区脚本对象到期清场 ⇒ 不发送回退门；下发结算（0xBA2A）");
+      sendStageClearSettlement(game, clientSession);
+      return;
+    }
+    if (GameHandler.OFFICIAL_ONLY) {
+      log.info("[combat] （Phase 1：跳过自加帧 0x3D5E SectorClear + 0x43D1 EnableWarpGate）");
+      return;
+    }
+    sendWarpGateOpen(game, clientSession, "脚本对象到期");
+  }
+
   static void sendStageClearSettlement(GameHandler game, Session clientSession) {
     var room = clientSession.stageRoom();
     var combat = room.combat();
