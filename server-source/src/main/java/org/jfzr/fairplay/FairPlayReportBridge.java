@@ -11,7 +11,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -65,7 +65,8 @@ public final class FairPlayReportBridge {
   private static final long RECOVERY_LONG_WINDOW_MS = 5_000L;
   private static final double MAX_BURST_RECOVERY_RATIO = 0.60;
   private static final double MAX_LONG_RECOVERY_RATIO = 1.00;
-  private static final int MAX_RECOVERY_SAMPLES = 64;
+  private static final long RECOVERY_BUCKET_MS = 50L;
+  private static final int RECOVERY_BUCKET_COUNT = 128;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
@@ -119,43 +120,73 @@ public final class FairPlayReportBridge {
 
   private record ResourceSample(long atMs, long amount) {}
 
-  private record RecoverySample(long atMs, long amount) {}
-
   private static final class RecoveryWindow {
-    private final ArrayDeque<RecoverySample> samples = new ArrayDeque<>();
-    private long longTotal;
+    private static final long BURST_BUCKET_SPAN = RECOVERY_BURST_WINDOW_MS / RECOVERY_BUCKET_MS;
+    private static final long LONG_BUCKET_SPAN = RECOVERY_LONG_WINDOW_MS / RECOVERY_BUCKET_MS;
+
+    private final long[] bucketEpochs = new long[RECOVERY_BUCKET_COUNT];
+    private final long[] bucketAmounts = new long[RECOVERY_BUCKET_COUNT];
+    private long lastBucketEpoch = -1L;
+
+    RecoveryWindow() {
+      Arrays.fill(bucketEpochs, -1L);
+    }
+
+    private long epochOf(long nowMs) {
+      long rawEpoch = Math.max(0L, nowMs) / RECOVERY_BUCKET_MS;
+      return lastBucketEpoch < 0L ? rawEpoch : Math.max(lastBucketEpoch, rawEpoch);
+    }
 
     void prune(long nowMs) {
-      while (!samples.isEmpty() && nowMs - samples.peekFirst().atMs() > RECOVERY_LONG_WINDOW_MS) {
-        longTotal -= samples.removeFirst().amount();
+      long currentEpoch = epochOf(nowMs);
+      lastBucketEpoch = currentEpoch;
+      for (int i = 0; i < RECOVERY_BUCKET_COUNT; i++) {
+        long epoch = bucketEpochs[i];
+        if (epoch >= 0L && currentEpoch - epoch > LONG_BUCKET_SPAN) {
+          bucketEpochs[i] = -1L;
+          bucketAmounts[i] = 0L;
+        }
       }
     }
 
     long burstSum(long nowMs) {
+      return sumWithinBuckets(epochOf(nowMs), BURST_BUCKET_SPAN);
+    }
+
+    long longSum(long nowMs) {
+      return sumWithinBuckets(epochOf(nowMs), LONG_BUCKET_SPAN);
+    }
+
+    private long sumWithinBuckets(long currentEpoch, long maxBucketAge) {
       long sum = 0L;
-      for (RecoverySample sample : samples) {
-        if (nowMs - sample.atMs() <= RECOVERY_BURST_WINDOW_MS) {
-          sum = saturatingAdd(sum, sample.amount());
+      for (int i = 0; i < RECOVERY_BUCKET_COUNT; i++) {
+        long epoch = bucketEpochs[i];
+        if (epoch >= 0L && currentEpoch - epoch <= maxBucketAge) {
+          sum = saturatingAdd(sum, bucketAmounts[i]);
         }
       }
       return sum;
     }
 
-    long longSum() {
-      return longTotal;
-    }
-
     void clear() {
-      samples.clear();
-      longTotal = 0L;
+      Arrays.fill(bucketEpochs, -1L);
+      Arrays.fill(bucketAmounts, 0L);
+      lastBucketEpoch = -1L;
     }
 
     void record(long nowMs, long amount) {
-      if (samples.size() >= MAX_RECOVERY_SAMPLES) {
-        longTotal -= samples.removeFirst().amount();
+      if (amount <= 0L) {
+        return;
       }
-      samples.addLast(new RecoverySample(nowMs, amount));
-      longTotal = saturatingAdd(longTotal, amount);
+      long currentEpoch = epochOf(nowMs);
+      lastBucketEpoch = currentEpoch;
+      int idx = (int) (currentEpoch & (RECOVERY_BUCKET_COUNT - 1));
+      if (bucketEpochs[idx] == currentEpoch) {
+        bucketAmounts[idx] = saturatingAdd(bucketAmounts[idx], amount);
+      } else {
+        bucketEpochs[idx] = currentEpoch;
+        bucketAmounts[idx] = amount;
+      }
     }
   }
 
@@ -732,7 +763,8 @@ public final class FairPlayReportBridge {
         }
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+        recordEconomyProtocolRiskSignal(
+            db, session, state, ownerOf(session), accountOf(session), signal);
       }
       return signal;
     } catch (Exception ex) {
@@ -769,7 +801,8 @@ public final class FairPlayReportBridge {
         }
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+        recordEconomyProtocolRiskSignal(
+            db, session, state, ownerOf(session), accountOf(session), signal);
       }
       return signal;
     } catch (Exception ex) {
@@ -822,7 +855,8 @@ public final class FairPlayReportBridge {
         }
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, session, state, ownerOf(session), accountOf(session), signal);
+        recordEconomyProtocolRiskSignal(
+            db, session, state, ownerOf(session), accountOf(session), signal);
       }
       return signal;
     } catch (Exception ex) {
@@ -860,7 +894,7 @@ public final class FairPlayReportBridge {
         charState.lastSignal = signal;
       }
       if (!signal.allowedEvent()) {
-        recordReadOnlyRiskSignal(db, null, null, characterId, "", signal);
+        recordEconomyProtocolRiskSignal(db, null, null, characterId, "", signal);
       }
       return signal;
     } catch (Exception ex) {
@@ -939,7 +973,7 @@ public final class FairPlayReportBridge {
       Signal signal = collision.signal();
       state.lastSignal = signal;
       state.highRisk = true;
-      recordReadOnlyRiskSignal(db, session, state, targetCharId, account, signal);
+      recordEconomyProtocolRiskSignal(db, session, state, targetCharId, account, signal);
       matched.add(collision);
     }
     return List.copyOf(matched);
@@ -957,9 +991,9 @@ public final class FairPlayReportBridge {
       Signal signal = collision.signal();
       long firstOwner = collision.first().owner();
       long secondOwner = collision.second().owner();
-      recordReadOnlyRiskSignal(db, null, null, firstOwner, "", signal);
+      recordEconomyProtocolRiskSignal(db, null, null, firstOwner, "", signal);
       if (secondOwner != firstOwner) {
-        recordReadOnlyRiskSignal(db, null, null, secondOwner, "", signal);
+        recordEconomyProtocolRiskSignal(db, null, null, secondOwner, "", signal);
       }
     }
     return collisions;
@@ -1274,7 +1308,7 @@ public final class FairPlayReportBridge {
       return Signal.issue(kind, weight, projectedBurst, burstCap);
     }
     long longCap = Math.max(1L, Math.round(maxPool * MAX_LONG_RECOVERY_RATIO));
-    long projectedLong = saturatingAdd(window.longSum(), delta);
+    long projectedLong = saturatingAdd(window.longSum(nowMs), delta);
     if (projectedLong > longCap) {
       return Signal.issue(kind, weight, projectedLong, longCap);
     }
@@ -1311,11 +1345,9 @@ public final class FairPlayReportBridge {
       var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
       FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
       FairPlayRiskRegistry.persist(db, session.account(), owner, engine);
-      boolean enforceBan =
-          Boolean.getBoolean("jfzr.p9.fairplayEnforce")
-              && ServerTuning.factor(db, "enforce") >= 0.5;
+      boolean enforceBan = isEnforceBanEnabled(db);
       String remoteIp = extractRemoteIp(session);
-      enforceOrFallback(db, session, owner, decision, remoteIp, enforceBan);
+      enforceOrFallback(db, session, owner, accountOf(session), decision, remoteIp, enforceBan);
     } catch (Exception ex) {
       long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
       log.warn(
@@ -1323,19 +1355,29 @@ public final class FairPlayReportBridge {
     }
   }
 
+  private static boolean isEnforceBanEnabled(Database db) {
+    return Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+        && ServerTuning.factor(db, "enforce") >= 0.5;
+  }
+
   private static void enforceOrFallback(
       Database db,
       Session session,
       long owner,
+      String account,
       FairPlayEnforcementEngine.Decision decision,
       String remoteIp,
       boolean enforceBan) {
+    String resolvedAccount =
+        (account != null && !account.isBlank()) ? account : accountOf(session);
     try {
       long banId =
           FairPlayBanStore.enforceDecision(
-              db, null, decision, session.account(), remoteIp, enforceBan);
+              db, null, decision, resolvedAccount, remoteIp, enforceBan);
       if (banId > 0) {
-        kickSession(session);
+        if (session != null) {
+          kickSession(session);
+        }
       } else {
         maybeIssueCaptcha(db, session, decision);
       }
@@ -1345,12 +1387,14 @@ public final class FairPlayReportBridge {
         log.error(
             "[fairplay] ban store write failed during {} enforcement (account={}, owner={}, count={}); enforcing fail-closed disconnect: {}",
             decision.grade(),
-            accountOf(session),
+            resolvedAccount,
             owner,
             count,
             failure.getMessage(),
             failure);
-        kickSession(session);
+        if (session != null) {
+          kickSession(session);
+        }
       } else {
         log.warn(
             "[fairplay] report enforcement fallback to observation (count={}): {}",
@@ -1395,7 +1439,7 @@ public final class FairPlayReportBridge {
     return "";
   }
 
-  private static void recordReadOnlyRiskSignal(
+  private static void recordEconomyProtocolRiskSignal(
       Database db,
       Session session,
       SessionState state,
@@ -1407,24 +1451,18 @@ public final class FairPlayReportBridge {
     }
     try {
       long safeOwner = owner > 0 ? owner : 1L;
-      String safeAccount = account == null ? "" : account;
+      Session targetSession = resolveTargetSession(db, session, owner);
+      String resolvedAccount = resolveAccount(account, targetSession);
       FairPlayEnforcementEngine.Decision decision;
       if (db != null) {
         var engine =
-            FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
-        decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
-        FairPlayRiskRegistry.persist(db, safeAccount, safeOwner, engine);
-        try {
-          FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
-        } catch (Exception failure) {
-          long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
-          log.warn(
-              "[fairplay] read-only evidence fallback to observation (count={}): {}",
-              count,
-              failure.getMessage());
-          SessionObservations.add(db, decision);
-        }
-        maybeIssueCaptcha(db, session, decision);
+            FairPlayRiskRegistry.engineFor(db, resolvedAccount, safeOwner, policyFor(db));
+        long nowMs = decisionTimeMs(state);
+        decision = engine.assessMonotonic(safeOwner, nowMs, signal);
+        FairPlayRiskRegistry.persist(db, resolvedAccount, safeOwner, engine);
+        String remoteIp = extractRemoteIp(targetSession);
+        enforceOrFallback(
+            db, targetSession, safeOwner, resolvedAccount, decision, remoteIp, isEnforceBanEnabled(db));
         return;
       }
       if (state != null) {
@@ -1440,7 +1478,35 @@ public final class FairPlayReportBridge {
     } catch (Exception ex) {
       long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
       log.warn(
-          "[fairplay] read-only signal recording error (count={}): {}", count, ex.getMessage());
+          "[fairplay] economy/protocol signal recording error (count={}): {}",
+          count,
+          ex.getMessage());
+    }
+  }
+
+  private static Session resolveTargetSession(Database db, Session session, long owner) {
+    if (session != null) {
+      return session;
+    }
+    if (db != null && owner > 0) {
+      return FairPlayBanStore.findOnlineSession(db, owner);
+    }
+    return null;
+  }
+
+  private static String resolveAccount(String account, Session targetSession) {
+    if (account != null && !account.isBlank()) {
+      return account;
+    }
+    return accountOf(targetSession);
+  }
+
+  private static long decisionTimeMs(SessionState state) {
+    if (state == null) {
+      return System.currentTimeMillis();
+    }
+    synchronized (state) {
+      return nextDecisionMs(state);
     }
   }
 
