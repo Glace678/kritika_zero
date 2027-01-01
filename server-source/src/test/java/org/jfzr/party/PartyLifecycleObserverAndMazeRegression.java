@@ -53,10 +53,15 @@ public final class PartyLifecycleObserverAndMazeRegression {
   }
 
   private static StageReferences.Maze makeMazeConfig(int baseClearStep, int bonusSteps) {
+    return makeMazeConfig(baseClearStep, bonusSteps, 1_000L);
+  }
+
+  private static StageReferences.Maze makeMazeConfig(
+      int baseClearStep, int bonusSteps, long requiredDps) {
     Map<Integer, ParallelMazeRules.Step> levels = new LinkedHashMap<>();
-    levels.put(1, new ParallelMazeRules.Step(70, 1000, "Boss1", 1_000L, 0L, Map.of(), Map.of()));
-    levels.put(2, new ParallelMazeRules.Step(70, 2000, "Boss2", 1_000L, 0L, Map.of(), Map.of()));
-    levels.put(3, new ParallelMazeRules.Step(70, 3000, "Boss3", 1_000L, 0L, Map.of(), Map.of()));
+    levels.put(1, new ParallelMazeRules.Step(70, 1000, "Boss1", requiredDps, 0L, Map.of(), Map.of()));
+    levels.put(2, new ParallelMazeRules.Step(70, 2000, "Boss2", requiredDps, 0L, Map.of(), Map.of()));
+    levels.put(3, new ParallelMazeRules.Step(70, 3000, "Boss3", requiredDps, 0L, Map.of(), Map.of()));
     Map<Integer, ParallelMazeRules.Kind> kinds =
         Map.of(1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 3), 1));
     Map<String, ParallelMazeRules.Rank> ranks =
@@ -442,6 +447,94 @@ public final class PartyLifecycleObserverAndMazeRegression {
     }
   }
 
+  /** 执行单次迷宫 Boss 清图与回城结算场景，返回结算快照与落库最高阶层。 */
+  private static int[] runMazeBossClearScenario(
+      String clearedKey, boolean switchStageToTownBeforeObserve) throws Exception {
+    StageReferences.Maze maze = makeMazeConfig(1, 0, 0L);
+    Path tmpDir = Files.createTempDirectory("party-maze-composite-");
+    Path dbPath = tmpDir.resolve("party_maze_composite.db");
+    try (Database db = new Database(dbPath.toString())) {
+      PartyMazeProgressStore store = new PartyMazeProgressStore(db);
+      SessionManager sm = new SessionManager();
+      AtomicLong clockNs = new AtomicLong(60_000_000_000L);
+      AtomicLong clockMs = new AtomicLong(6_000_000L);
+      Map<Integer, String> hashToId = Map.of(30001, "ParallelMaze_Stage", 30002, "MazeSourceStage");
+      PartyRuntimeService parties =
+          new PartyRuntimeService(
+              sm, new RoomInviteLobbyService(), st -> true, (peer, pkt) -> {},
+              null, hashToId, maze, null,
+              PartyRuntimeService.buildMazeEligibility(maze, store, s -> 50_000L),
+              PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+              clockNs::get, clockMs::get, null, store, false);
+
+      Session alice = makeSession(sm, 201, "AliceComposite", "TownA");
+      int serial =
+          parties
+              .createParty(alice, "MazeComposite", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+              .party()
+              .partySerial();
+      check(parties.setReady(alice, true).status() == Status.OK, "Alice ready for composite maze");
+      check(parties.startEnterWaiting(alice, 1).status() == Status.OK, "composite step=1 allowed");
+      alice.dungeonRunId("maze-composite-1");
+      alice.villageEntry(false);
+      alice.currentStage("MazeSourceStage");
+      alice.combatSector("BossSector");
+      clockNs.addAndGet(2_000_000_000L);
+      clockMs.addAndGet(2_000L);
+      parties.tickMaintenance();
+
+      alice.clearedSectors().add(clearedKey);
+      if (switchStageToTownBeforeObserve) {
+        alice.currentStage("TownA");
+      }
+      clockNs.addAndGet(5_000_000_000L);
+      clockMs.addAndGet(5_000L);
+      parties.tickMaintenance();
+      alice.dungeonRunId(null);
+      alice.villageEntry(true);
+      alice.currentStage("TownA");
+      clockNs.addAndGet(2_000_000_000L);
+      clockMs.addAndGet(2_000L);
+      check(parties.tickMaintenance() == 1, "composite maze run settled on return to town");
+      var settledSnap = parties.dungeonSync().getMazeRunSnapshot(serial);
+      check(settledSnap != null, "composite maze snapshot present after settle");
+      int unlocked = new PartyMazeProgressStore(db).maxUnlockedStep(201, maze);
+      return new int[] {settledSnap.cleared() ? 1 : 0, unlocked};
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath.toString() + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath.toString() + "-shm"));
+      Files.deleteIfExists(tmpDir);
+    }
+  }
+
+  /** 判据 6：生产复合键 stage/sector 正确识别通关，无关关卡同名扇区不误判。 */
+  private static void testMazeBossSectorCompositeKeyMatching() throws Exception {
+    int[] branchResult = runMazeBossClearScenario("MazeSourceStage/BossSector", false);
+    check(branchResult[0] == 1, "branch stage composite key marks cleared=true");
+    check(branchResult[1] == 2, "branch stage composite key unlocks step=2");
+
+    // 速通回城后 currentStage 已切回 TownA 时，仍应依赖 mazeSnap 复合键稳定命中
+    int[] fastReturnResult = runMazeBossClearScenario("MazeSourceStage/BossSector", true);
+    check(fastReturnResult[0] == 1, "fast return composite key marks cleared=true");
+    check(fastReturnResult[1] == 2, "fast return composite key unlocks step=2");
+
+    // 迷宫主关卡复合键同样应能命中
+    int[] mazeStageResult = runMazeBossClearScenario("ParallelMaze_Stage/BossSector", false);
+    check(mazeStageResult[0] == 1, "maze stage composite key marks cleared=true");
+    check(mazeStageResult[1] == 2, "maze stage composite key unlocks step=2");
+
+    // 兼容既有裸扇区名写入
+    int[] bareResult = runMazeBossClearScenario("BossSector", false);
+    check(bareResult[0] == 1, "bare BossSector key remains compatible and marks cleared=true");
+    check(bareResult[1] == 2, "bare BossSector key remains compatible and unlocks step=2");
+
+    // 反向用例：其他无关关卡的同名 Boss 扇区不得触发误判通关
+    int[] otherStageResult = runMazeBossClearScenario("OtherStage/BossSector", false);
+    check(otherStageResult[0] == 0, "unrelated stage BossSector must not mark cleared=true");
+    check(otherStageResult[1] == 1, "unrelated stage BossSector must keep maxUnlockedStep=1");
+  }
+
   public static void main(String[] args) throws Exception {
     testFastClearWithinFiveMinutesDoesNotLockParty();
     testTouchMemberInDungeonSetsObservedFlag();
@@ -449,6 +542,7 @@ public final class PartyLifecycleObserverAndMazeRegression {
     testTrulyStuckRunAbortedAfterThirtyMinutes();
     testMazeEligibilityAndProgressPersistence();
     testCompositeListenersAndObserverLifecycle();
-    System.out.println("PASS: PartyLifecycleObserverAndMazeRegression (all 6 cases)");
+    testMazeBossSectorCompositeKeyMatching();
+    System.out.println("PASS: PartyLifecycleObserverAndMazeRegression (all 7 cases)");
   }
 }
