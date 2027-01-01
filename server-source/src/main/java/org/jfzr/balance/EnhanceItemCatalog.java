@@ -415,7 +415,10 @@ public final class EnhanceItemCatalog {
       return 0;
     }
     String normKey = key == null ? "" : key.trim().toLowerCase(Locale.ROOT);
-    double scaled = normKey.endsWith("bps") ? val : val * 100.0;
+    if (normKey.endsWith("bps") || val > 100.0) {
+      return (int) Math.clamp(Math.round(val), 0L, 10000L);
+    }
+    double scaled = val <= 1.0 ? val * 10000.0 : val * 100.0;
     return (int) Math.clamp(Math.round(scaled), 0L, 10000L);
   }
 
@@ -451,43 +454,45 @@ public final class EnhanceItemCatalog {
     return map;
   }
 
-  private static boolean matchesRange(String rawRange, int value) {
+  static boolean matchesRange(String rawRange, int value) {
     if (rawRange == null || rawRange.isBlank()) {
       return true;
     }
     String cleaned = rawRange.trim();
     if ((cleaned.startsWith("(") && cleaned.endsWith(")"))
         || (cleaned.startsWith("[") && cleaned.endsWith("]"))) {
-      cleaned = cleaned.substring(1, cleaned.length() - 1);
+      cleaned = cleaned.substring(1, cleaned.length() - 1).trim();
     }
-    String[] parts = cleaned.replaceAll("\\s+", "").split("[,~\\-]", -1);
-    if (parts.length != 2) {
+    if (cleaned.isEmpty()
+        || cleaned.indexOf('(') >= 0
+        || cleaned.indexOf(')') >= 0
+        || cleaned.indexOf('[') >= 0
+        || cleaned.indexOf(']') >= 0) {
       return false;
     }
+    String[] parts = cleaned.replaceAll("\\s+", "").split("[,~\\-]", -1);
     try {
+      if (parts.length == 1) {
+        int exact = Integer.parseInt(parts[0]);
+        return exact >= 0 && value == exact;
+      }
+      if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
+        return false;
+      }
       int min = Integer.parseInt(parts[0]);
       int max = Integer.parseInt(parts[1]);
-      if (min < 0 || max < 0 || (max > 0 && min > max)) {
+      if (min < 0 || max < 0) {
         return false;
       }
       if (min == 0 && max == 0) {
         return true;
       }
-      return value >= min && (max <= 0 || value <= max);
+      if (max == 0 || min > max) {
+        return false;
+      }
+      return value >= min && value <= max;
     } catch (NumberFormatException ex) {
       return false;
-    }
-  }
-
-  private static int parseNonNegativeInt(String raw) {
-    String trimmed = raw == null ? "" : raw.trim();
-    if (trimmed.isEmpty() || !trimmed.chars().allMatch(c -> c >= '0' && c <= '9')) {
-      return -1;
-    }
-    try {
-      return Integer.parseInt(trimmed);
-    } catch (NumberFormatException ex) {
-      return -1;
     }
   }
 
