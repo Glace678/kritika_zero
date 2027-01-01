@@ -85,7 +85,7 @@ public final class L016LocationEventDispatcher {
       return sendAndReturn(
           L016LocationEventCodec.RESULT_CONDITION_NOT_MET, "", false, 0, 0, 0, Signal.OK, replySender);
     }
-    String eventId = L016LocationEventCodec.decodeRequest(packet.body());
+    String eventId = L016LocationEventCodec.decodeRequestPacket(packet);
     if (eventId == null) {
       Signal sig = guard.reportMalformedPayload(db, session);
       return sendAndReturn(

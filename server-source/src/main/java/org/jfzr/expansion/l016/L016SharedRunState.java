@@ -41,6 +41,7 @@ public final class L016SharedRunState {
     final Set<String> unlockedSecretSectors = ConcurrentHashMap.newKeySet();
     final ConcurrentHashMap<Integer, StatueStatus> statues = new ConcurrentHashMap<>();
     final ConcurrentHashMap<String, IntrusionStatus> intrusions = new ConcurrentHashMap<>();
+    final ConcurrentHashMap<Integer, String> intrusionSerials = new ConcurrentHashMap<>();
     final ConcurrentHashMap<String, ChestStatus> chests = new ConcurrentHashMap<>();
   }
 
@@ -182,6 +183,18 @@ public final class L016SharedRunState {
       return IntrusionStatus.PENDING;
     }
     return run.intrusions.getOrDefault(intrusionId, IntrusionStatus.PENDING);
+  }
+
+  public void recordIntrusionSerial(String sharedRunId, int npcSerial, String intrusionId) {
+    if (npcSerial <= 0 || intrusionId == null || intrusionId.isBlank()) {
+      return;
+    }
+    instanceOf(sharedRunId).intrusionSerials.put(npcSerial, intrusionId);
+  }
+
+  public String findIntrusionIdBySerial(String sharedRunId, int npcSerial) {
+    RunInstance run = runs.get(sharedRunId);
+    return run == null ? null : run.intrusionSerials.get(npcSerial);
   }
 
   public boolean tryClaimChest(String sharedRunId, String sectorId, String chestId) {
