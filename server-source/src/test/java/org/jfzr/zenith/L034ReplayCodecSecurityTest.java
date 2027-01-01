@@ -4,6 +4,8 @@
 // 【修改指南】新增 KD2 校验规则或压缩熔断阈值时，同步补充对应的正反例断言。
 package org.jfzr.zenith;
 
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
@@ -15,6 +17,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.zip.CRC32;
 import org.jfzr.feature.replay.MatchReplayArchiveService;
 import org.jfzr.feature.replay.ReplayBlockDecoder;
 
@@ -39,11 +42,14 @@ public final class L034ReplayCodecSecurityTest {
               "trailing-zstd.sh",
               "#!/bin/sh\ntail -c +5 \"$5\"\nprintf 'X'\n");
       Path hangZstd = writeStub(root, "hang-zstd.sh", "#!/bin/sh\nexec sleep 30\n");
+      Path zstdSpawnLog = root.resolve("zstd-spawns.log");
+      Path countingZstd = writeStub(root, "counting-zstd.sh", countingZstdScript(zstdSpawnLog));
 
       verifyForgedMagicRejected(root, forgedZstd);
       verifyDecompressionBombAndTimeout(root, validZstd, bombZstd, trailingZstd, hangZstd);
       verifyEncoderBoundsAndUnsignedMask();
       verifyKd2RoundTripAndTamperRejection(root, validZstd);
+      verifyStrictBlockLayoutAndBudget(root, validZstd, countingZstd, zstdSpawnLog);
       verifyDecodeBlockVarintBoundaries();
       System.out.println("L034_REPLAY_CODEC_SECURITY_OK");
     } finally {
@@ -53,6 +59,20 @@ public final class L034ReplayCodecSecurityTest {
 
   private static String validZstdScript() {
     return "#!/bin/sh\n"
+        + "for arg in \"$@\"; do\n"
+        + "  if [ \"$arg\" = \"-d\" ]; then\n"
+        + "    exec tail -c +5 \"$5\"\n"
+        + "  fi\n"
+        + "done\n"
+        + "printf '\\050\\265\\057\\375'\n"
+        + "exec cat \"$6\"\n";
+  }
+
+  private static String countingZstdScript(Path spawnLog) {
+    return "#!/bin/sh\n"
+        + "printf '1\\n' >> \""
+        + spawnLog.toAbsolutePath()
+        + "\"\n"
         + "for arg in \"$@\"; do\n"
         + "  if [ \"$arg\" = \"-d\" ]; then\n"
         + "    exec tail -c +5 \"$5\"\n"
@@ -258,6 +278,163 @@ public final class L034ReplayCodecSecurityTest {
     expectDecodeRejected(root, "trailing-garbage.kd2", trailingGarbage, validZstd);
   }
 
+  private static void verifyStrictBlockLayoutAndBudget(
+      Path root, Path validZstd, Path countingZstd, Path spawnLog) throws Exception {
+    int[] legalFrameCounts = {1, 10, 20, 25};
+    Path multiBlockArchive = null;
+    byte[] multiBlockBytes = null;
+    int multiBlockIndexOffset = 0;
+    for (int count : legalFrameCounts) {
+      Path kd2 = root.resolve("legal-" + count + ".kd2");
+      int[][][] input = buildSyntheticFrames(count, 4);
+      try (var svc =
+          new MatchReplayArchiveService(
+              kd2, validZstd, MatchReplayArchiveService.Source.AUTHORIZED_MATCH, 2, 4)) {
+        for (int f = 0; f < count; f++) {
+          svc.append(input[f]);
+        }
+        svc.seal();
+      }
+      ReplayBlockDecoder.DecodedReplay decoded =
+          MatchReplayArchiveService.readArchive(kd2, validZstd);
+      assertTrue(
+          decoded.header().frames() == count
+              && decoded.header().span() == 10
+              && decoded.header().blockCount() == (count + 9) / 10,
+          "legal archive header mismatch for frames=" + count);
+      assertFramesEqual(input, decoded.frames());
+      if (count == 25) {
+        multiBlockArchive = kd2;
+        multiBlockBytes = Files.readAllBytes(kd2);
+        multiBlockIndexOffset = (int) decoded.header().indexOffset();
+      }
+    }
+
+    int[] stormCounts = new int[200];
+    Arrays.fill(stormCounts, 1);
+    byte[] stormArchive = buildCustomKd2(120, 2, stormCounts);
+    expectDecodeRejectedZeroSpawns(
+        root, "fragmented-storm.kd2", stormArchive, countingZstd, spawnLog);
+
+    byte[] shortNonTail = buildCustomKd2(2, 2, new int[] {7, 8});
+    expectDecodeRejectedZeroSpawns(
+        root, "short-non-tail-block.kd2", shortNonTail, countingZstd, spawnLog);
+
+    byte[] interBlockGap = insertInterBlockGap(multiBlockBytes, multiBlockIndexOffset, 3, 16);
+    expectDecodeRejectedZeroSpawns(
+        root, "inter-block-gap.kd2", interBlockGap, countingZstd, spawnLog);
+
+    byte[] preIndexGap = insertPreIndexGap(multiBlockBytes, multiBlockIndexOffset, 1);
+    expectDecodeRejectedZeroSpawns(root, "pre-index-gap.kd2", preIndexGap, countingZstd, spawnLog);
+
+    verifyDecodeTimeBudgetExceeded(root, multiBlockArchive, countingZstd, spawnLog);
+  }
+
+  private static byte[] buildCustomKd2(int rate, int tracks, int[] blockFrameCounts)
+      throws Exception {
+    int span = rate * 5;
+    int totalFrames = 0;
+    byte[][] compressedBlocks = new byte[blockFrameCounts.length][];
+    int[] rawLengths = new int[blockFrameCounts.length];
+    int[] crcs = new int[blockFrameCounts.length];
+    long blocksBytes = 0L;
+    for (int i = 0; i < blockFrameCounts.length; i++) {
+      int framesInBlock = blockFrameCounts[i];
+      totalFrames += framesInBlock;
+      Object enc = newReplayBlockEncoder(tracks);
+      for (int f = 0; f < framesInBlock; f++) {
+        invokeEncoderAdd(enc, new int[tracks][11]);
+      }
+      byte[] raw = invokeEncoderBytes(enc);
+      byte[] compressed = new byte[4 + raw.length];
+      System.arraycopy(ZSTD_MAGIC, 0, compressed, 0, 4);
+      System.arraycopy(raw, 0, compressed, 4, raw.length);
+      var crc = new CRC32();
+      crc.update(raw);
+      compressedBlocks[i] = compressed;
+      rawLengths[i] = raw.length;
+      crcs[i] = (int) crc.getValue();
+      blocksBytes += compressed.length;
+    }
+    var out = new ByteArrayOutputStream();
+    var data = new DataOutputStream(out);
+    data.write(new byte[] {'K', 'D', '2', 'P', '1', '8', 1, 10});
+    data.writeByte(MatchReplayArchiveService.Source.AUTHORIZED_MATCH.ordinal());
+    data.writeByte(tracks);
+    data.writeShort(rate);
+    data.writeByte(11);
+    data.writeByte(0);
+    data.writeShort(span);
+    data.writeInt(totalFrames);
+    data.writeInt(blockFrameCounts.length);
+    data.writeLong(32L + blocksBytes);
+    for (byte[] block : compressedBlocks) {
+      data.write(block);
+    }
+    data.writeInt(0x49445831);
+    long offset = 32L;
+    for (int i = 0; i < blockFrameCounts.length; i++) {
+      data.writeLong(offset);
+      data.writeInt(compressedBlocks[i].length);
+      data.writeInt(rawLengths[i]);
+      data.writeInt(crcs[i]);
+      data.writeShort(blockFrameCounts[i]);
+      data.writeShort(0);
+      offset += compressedBlocks[i].length;
+    }
+    data.flush();
+    return out.toByteArray();
+  }
+
+  private static byte[] insertInterBlockGap(
+      byte[] validBytes, int indexOffset, int blockCount, int gapLen) {
+    ByteBuffer orig = ByteBuffer.wrap(validBytes);
+    long block0Offset = orig.getLong(indexOffset + 4);
+    int block0Compressed = orig.getInt(indexOffset + 4 + 8);
+    int gapPos = (int) (block0Offset + block0Compressed);
+    byte[] mutated = new byte[validBytes.length + gapLen];
+    System.arraycopy(validBytes, 0, mutated, 0, gapPos);
+    Arrays.fill(mutated, gapPos, gapPos + gapLen, (byte) 0x5A);
+    System.arraycopy(validBytes, gapPos, mutated, gapPos + gapLen, validBytes.length - gapPos);
+    int newIndexOffset = indexOffset + gapLen;
+    ByteBuffer buf = ByteBuffer.wrap(mutated);
+    buf.putLong(24, newIndexOffset);
+    for (int i = 1; i < blockCount; i++) {
+      int entryPos = newIndexOffset + 4 + i * 24;
+      buf.putLong(entryPos, buf.getLong(entryPos) + gapLen);
+    }
+    return mutated;
+  }
+
+  private static byte[] insertPreIndexGap(byte[] validBytes, int indexOffset, int gapLen) {
+    byte[] mutated = new byte[validBytes.length + gapLen];
+    System.arraycopy(validBytes, 0, mutated, 0, indexOffset);
+    Arrays.fill(mutated, indexOffset, indexOffset + gapLen, (byte) 0x5A);
+    System.arraycopy(
+        validBytes, indexOffset, mutated, indexOffset + gapLen, validBytes.length - indexOffset);
+    ByteBuffer.wrap(mutated).putLong(24, indexOffset + gapLen);
+    return mutated;
+  }
+
+  private static void verifyDecodeTimeBudgetExceeded(
+      Path root, Path validArchive, Path countingZstd, Path spawnLog) throws Exception {
+    Path scratch = Files.createDirectory(root.resolve("budget-scratch"));
+    Object comp = newReplayCompression(countingZstd, scratch);
+    long fileSize = Files.size(validArchive);
+    Class<?> compClass = Class.forName("org.jfzr.feature.replay.ReplayCompression");
+    Method decodeMethod =
+        ReplayBlockDecoder.class.getDeclaredMethod(
+            "decodeWithCompression", Path.class, long.class, compClass, long.class);
+    decodeMethod.setAccessible(true);
+    Files.deleteIfExists(spawnLog);
+    expectThrows(
+        IOException.class,
+        () -> unwrap(() -> decodeMethod.invoke(null, validArchive, fileSize, comp, 0L)),
+        "expired decode time budget must throw IOException");
+    long spawns = Files.exists(spawnLog) ? Files.readAllLines(spawnLog).size() : 0L;
+    assertTrue(spawns == 0L, "expired time budget must abort before spawning zstd: " + spawns);
+  }
+
   private static void verifyDecodeBlockVarintBoundaries() throws Exception {
     byte[] truncated = {(byte) 0x80};
     expectThrows(
@@ -331,6 +508,15 @@ public final class L034ReplayCodecSecurityTest {
         IOException.class,
         () -> ReplayBlockDecoder.decode(file, validZstd),
         "tampered archive must be rejected: " + name);
+  }
+
+  private static void expectDecodeRejectedZeroSpawns(
+      Path root, String name, byte[] data, Path countingZstd, Path spawnLog) throws Exception {
+    Files.deleteIfExists(spawnLog);
+    expectDecodeRejected(root, name, data, countingZstd);
+    long spawns = Files.exists(spawnLog) ? Files.readAllLines(spawnLog).size() : 0L;
+    assertTrue(
+        spawns == 0L, "rejected archive spawned zstd subprocesses (" + name + "): " + spawns);
   }
 
   private static Object newReplayCompression(Path executable, Path scratch) throws Exception {
