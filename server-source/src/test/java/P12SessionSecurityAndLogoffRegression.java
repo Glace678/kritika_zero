@@ -1045,6 +1045,67 @@ public final class P12SessionSecurityAndLogoffRegression {
     check(registry.claim("local-game", "alice", freshAlice), "作废后 alice 重新签发的票据可正常 claim");
   }
 
+  private static void testLoginRateLimiterProtectsActiveLockoutsOnEviction() {
+    AtomicLong fakeNow = new AtomicLong(1_700_200_000_000L);
+    int maxEntries = 4;
+    LoginRateLimiter limiter =
+        new LoginRateLimiter(3, 3, 60_000L, 60_000L, maxEntries, fakeNow::get);
+
+    // 1) 锁定受害账号后注入超出 maxEntries 的虚构账号失败，活跃锁定不得被驱逐
+    for (int i = 0; i < 3; i++) {
+      limiter.recordFailure("victim_acct", "198.51.100." + (i + 1));
+    }
+    check(
+        "account temporarily locked".equals(limiter.checkLockout("victim_acct", "")),
+        "受害账号达到失败阈值后应进入活跃锁定");
+
+    for (int i = 0; i < 20; i++) {
+      fakeNow.addAndGet(100L);
+      limiter.recordFailure("forged_noise_" + i, "");
+      check(
+          limiter.trackedAccountCount() <= maxEntries,
+          "未锁噪声注入期间 trackedAccountCount 不得超过 maxEntries");
+    }
+    check(
+        "account temporarily locked".equals(limiter.checkLockout("victim_acct", "")),
+        "满表淘汰未锁噪声时绝不得驱逐活跃锁定账号");
+
+    // 2) 全锁满容时再写入新虚假账号不得驱逐任何已锁账号且不超上限
+    AtomicLong satNow = new AtomicLong(1_700_300_000_000L);
+    LoginRateLimiter saturated =
+        new LoginRateLimiter(2, 2, 60_000L, 60_000L, maxEntries, satNow::get);
+    for (int slot = 0; slot < maxEntries; slot++) {
+      satNow.addAndGet(100L);
+      String lockedAcct = "locked_slot_" + slot;
+      saturated.recordFailure(lockedAcct, "");
+      saturated.recordFailure(lockedAcct, "");
+      check(
+          "account temporarily locked".equals(saturated.checkLockout(lockedAcct, "")),
+          "槽位 " + slot + " 应进入活跃锁定");
+    }
+    check(saturated.trackedAccountCount() == maxEntries, "全锁场景下应占满全部 maxEntries 槽位");
+
+    for (int i = 0; i < 10; i++) {
+      satNow.addAndGet(100L);
+      saturated.recordFailure("forged_overflow_" + i, "");
+      check(
+          saturated.trackedAccountCount() == maxEntries,
+          "全锁满容时写入新虚假账号不得突破 maxEntries 上限");
+    }
+    for (int slot = 0; slot < maxEntries; slot++) {
+      check(
+          "account temporarily locked".equals(saturated.checkLockout("locked_slot_" + slot, "")),
+          "全锁满容时既有活跃锁定槽位 " + slot + " 不得被驱逐");
+    }
+
+    // 3) 锁定与滑窗过期后应正常回收并恢复新键追踪
+    satNow.addAndGet(121_000L);
+    saturated.recordFailure("fresh_after_expiry", "");
+    check(
+        saturated.trackedAccountCount() == 1,
+        "全锁过期后应回收过期条目并恢复新键追踪");
+  }
+
   private static void testLogoffAndDisconnectSwitchTicketRevocation(Path dir) throws Exception {
     Path dbPath = dir.resolve("switch-revoke.db");
     Path resDir = Files.isDirectory(Path.of("resource-minimal"))
@@ -1168,6 +1229,7 @@ public final class P12SessionSecurityAndLogoffRegression {
         testCaptchaStatefulLifecycle(unitDb);
         testRefreshLicenseDeadStubCleaned(unitDb);
         testAccountRegistryRevokeByAccount();
+        testLoginRateLimiterProtectsActiveLockoutsOnEviction();
         P12WaveRouter.flushBatchEngine(unitDb);
         check(
             P12WaveRouter.batchEngineFor(unitDb).errors() == 0L,

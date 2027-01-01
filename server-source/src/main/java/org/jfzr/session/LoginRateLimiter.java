@@ -148,8 +148,8 @@ public final class LoginRateLimiter {
 
   private void incrementWindow(
       ConcurrentHashMap<String, FailureWindow> store, String key, int maxFailures, long now) {
-    if (store.size() >= maxEntries && !store.containsKey(key)) {
-      evictIfNeeded(store, now);
+    if (!store.containsKey(key) && store.size() >= maxEntries && !evictIfNeeded(store, now)) {
+      return;
     }
     store.compute(
         key,
@@ -167,26 +167,33 @@ public final class LoginRateLimiter {
         });
   }
 
-  private void evictIfNeeded(ConcurrentHashMap<String, FailureWindow> store, long now) {
+  private boolean evictIfNeeded(ConcurrentHashMap<String, FailureWindow> store, long now) {
     for (Map.Entry<String, FailureWindow> entry : store.entrySet()) {
       if (entry.getValue().isExpired(now, windowMillis)) {
         store.remove(entry.getKey(), entry.getValue());
       }
     }
     if (store.size() < maxEntries) {
-      return;
+      return true;
     }
     String oldestKey = null;
+    FailureWindow oldestValue = null;
     long oldestAccess = Long.MAX_VALUE;
     for (Map.Entry<String, FailureWindow> entry : store.entrySet()) {
-      long access = entry.getValue().lastAccessMs();
+      FailureWindow value = entry.getValue();
+      if (value.isLocked(now)) {
+        continue;
+      }
+      long access = value.lastAccessMs();
       if (access < oldestAccess) {
         oldestAccess = access;
         oldestKey = entry.getKey();
+        oldestValue = value;
       }
     }
-    if (oldestKey != null) {
-      store.remove(oldestKey);
+    if (oldestKey == null) {
+      return false;
     }
+    return store.remove(oldestKey, oldestValue) || store.size() < maxEntries;
   }
 }
