@@ -16,13 +16,9 @@ _AUDITOR_DIR = str(Path(__file__).resolve().parent)
 if _AUDITOR_DIR not in sys.path:
     sys.path.insert(0, _AUDITOR_DIR)
 
-from l105_endian_rules import EndianFinding, audit_bytebuffer_endian
-from l105_skip_shift_rules import (
-    ShiftFinding,
-    SkipFinding,
-    audit_magic_skips,
-    audit_signed_shifts,
-)
+from l105_endian_rules import EndianFinding
+from l105_skip_shift_rules import ShiftFinding, SkipFinding
+from l105_struct_alignment_checker import audit_endian_skip_shift_source
 
 
 @dataclass(frozen=True)
@@ -53,10 +49,8 @@ class AuditReport:
 
 
 def audit_source(source: str, file_path: str = "<memory>") -> AuditReport:
-    """对单段 Java 源码执行全部 L105 审计规则。"""
-    endian_hits = audit_bytebuffer_endian(source, file_path)
-    skip_hits = audit_magic_skips(source, file_path)
-    shift_hits = audit_signed_shifts(source, file_path)
+    """对单段 Java 源码执行全部 L105 端序/跳字节/右移规则（复用单次词法清洗）。"""
+    endian_hits, skip_hits, shift_hits = audit_endian_skip_shift_source(source, file_path)
     unaligned = sum(1 for item in skip_hits if item.alignment_tier == "unaligned")
     return AuditReport(
         files_scanned=1,
@@ -84,7 +78,7 @@ def _display_path(file_path: Path, base_dir: Path) -> str:
 
 
 def audit_path(target: str | Path) -> AuditReport:
-    """扫描单个 Java 文件或目录下的全部 Java 文件并汇总 L105 报告。"""
+    """扫描单个 Java 文件或目录下的全部 Java 文件并汇总 L105 报告（复用单次词法清洗）。"""
     target_path = Path(target)
     base_dir = target_path.parent if target_path.is_file() else target_path
     java_files = _collect_java_files(target_path)
@@ -96,9 +90,10 @@ def audit_path(target: str | Path) -> AuditReport:
     for java_file in java_files:
         rel_name = _display_path(java_file, base_dir)
         content = java_file.read_text(encoding="utf-8")
-        all_endian.extend(audit_bytebuffer_endian(content, rel_name))
-        all_skips.extend(audit_magic_skips(content, rel_name))
-        all_shifts.extend(audit_signed_shifts(content, rel_name))
+        endian_hits, skip_hits, shift_hits = audit_endian_skip_shift_source(content, rel_name)
+        all_endian.extend(endian_hits)
+        all_skips.extend(skip_hits)
+        all_shifts.extend(shift_hits)
 
     unaligned = sum(1 for item in all_skips if item.alignment_tier == "unaligned")
     return AuditReport(

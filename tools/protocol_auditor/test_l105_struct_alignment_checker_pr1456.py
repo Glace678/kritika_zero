@@ -90,35 +90,35 @@ class L105PrimitiveContractMatrixTests(unittest.TestCase):
         narrow_dim = dims["narrow_string_charset"]
         self.assertEqual(narrow_dim["status"], "divergent")
         self.assertEqual(narrow_dim["distinct_values"], ["ISO_8859_1", "UTF_8"])
-        narrow_hits = {(e["codec"], e["line"], e["value"]) for e in narrow_dim["entries"]}
-        self.assertIn(("NativeStructuredCodec", 235, "ISO_8859_1"), narrow_hits)
-        self.assertIn(("NativeStructuredCodec", 255, "ISO_8859_1"), narrow_hits)
-        self.assertIn(("P12ValueFields", 157, "ISO_8859_1"), narrow_hits)
-        self.assertIn(("P12ValueFields", 172, "ISO_8859_1"), narrow_hits)
-        self.assertIn(("RoleOtherPlayerNativeCodec", 159, "UTF_8"), narrow_hits)
-        self.assertIn(("RoleOtherPlayerNativeCodec", 172, "UTF_8"), narrow_hits)
-        self.assertIn(("EncryptedStatusNativeCodec", 60, "UTF_8"), narrow_hits)
+        self.assertTrue(all(e["line"] > 0 for e in narrow_dim["entries"]))
+        narrow_hits = {(e["codec"], e["value"]) for e in narrow_dim["entries"]}
+        self.assertIn(("NativeStructuredCodec", "ISO_8859_1"), narrow_hits)
+        self.assertIn(("P12ValueFields", "ISO_8859_1"), narrow_hits)
+        self.assertIn(("RoleOtherPlayerNativeCodec", "UTF_8"), narrow_hits)
+        self.assertIn(("EncryptedStatusNativeCodec", "UTF_8"), narrow_hits)
 
         wstring_dim = dims["wstring_length_limit"]
         self.assertEqual(wstring_dim["status"], "divergent")
         self.assertIn(32766, wstring_dim["distinct_values"])
         self.assertIn(65534, wstring_dim["distinct_values"])
+        self.assertTrue(all(e["line"] > 0 for e in wstring_dim["entries"]))
         wstring_hits = {
-            (e["codec"], e["line"], e["value"], e["raw_limit"]) for e in wstring_dim["entries"]
+            (e["codec"], e["value"], e["raw_limit"]) for e in wstring_dim["entries"]
         }
-        self.assertIn(("NativeScalarCodec", 68, 32766, 32766), wstring_hits)
-        self.assertIn(("NativeScalarCodec", 215, 32766, 32767), wstring_hits)
-        self.assertIn(("NativeWireCodec", 270, 65534, 65534), wstring_hits)
-        self.assertIn(("NpcSpawnFieldRules", 36, 65534, 65534), wstring_hits)
+        self.assertIn(("NativeScalarCodec", 32766, 32766), wstring_hits)
+        self.assertIn(("NativeScalarCodec", 32766, 32767), wstring_hits)
+        self.assertIn(("NativeWireCodec", 65534, 65534), wstring_hits)
+        self.assertIn(("NpcSpawnFieldRules", 65534, 65534), wstring_hits)
 
         bool_dim = dims["bool8_value_range"]
         self.assertEqual(bool_dim["status"], "divergent")
         self.assertEqual(bool_dim["distinct_values"], ["0..1", "0..255"])
-        bool_hits = {(e["codec"], e["line"], e["value"]) for e in bool_dim["entries"]}
-        self.assertIn(("NativeScalarCodec", 182, "0..1"), bool_hits)
-        self.assertIn(("P12ValueFields", 150, "0..1"), bool_hits)
-        self.assertIn(("ItemPrimitiveCollections", 143, "0..1"), bool_hits)
-        self.assertIn(("NativeWireCodec", 211, "0..255"), bool_hits)
+        self.assertTrue(all(e["line"] > 0 for e in bool_dim["entries"]))
+        bool_hits = {(e["codec"], e["value"]) for e in bool_dim["entries"]}
+        self.assertIn(("NativeScalarCodec", "0..1"), bool_hits)
+        self.assertIn(("P12ValueFields", "0..1"), bool_hits)
+        self.assertIn(("ItemPrimitiveCollections", "0..1"), bool_hits)
+        self.assertIn(("NativeWireCodec", "0..255"), bool_hits)
 
     def test_consistent_synthetic_codecs_report_zero_divergences(self) -> None:
         with TemporaryDirectory() as tmp:

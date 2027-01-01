@@ -255,9 +255,11 @@ def _check_bound_usage(
         findings.append(_make_finding(file_path, line, raw_lines, reason, api))
 
 
-def audit_bytebuffer_endian(source: str, file_path: str) -> list[EndianFinding]:
+def audit_bytebuffer_endian(
+    source: str, file_path: str, cleaned: str | None = None
+) -> list[EndianFinding]:
     """扫描单个 Java 文件中的 ByteBuffer 数值端序违规。"""
-    clean_source = strip_comments_and_strings(source)
+    clean_source = cleaned if cleaned is not None else strip_comments_and_strings(source)
     raw_lines = source.splitlines()
     findings: list[EndianFinding] = []
     bindings: dict[str, _BufferBinding] = {}

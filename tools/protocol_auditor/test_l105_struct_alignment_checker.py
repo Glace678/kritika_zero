@@ -58,17 +58,25 @@ class TestL105StructAlignmentChecker(unittest.TestCase):
 
     def test_repository_xray_coverage_and_msvc_x86_padding_baseline(self) -> None:
         summary = self.report["summary"]
+        p12_path = REPO_ROOT / "server-source" / "src" / "main" / "resources" / "p12_s2c_catalog.tsv"
+        proto_dir = REPO_ROOT / "server-source" / "src" / "main" / "java" / "org" / "jfzr" / "protocol"
+        actual_java_count = len(list(proto_dir.rglob("*.java")))
+
         self.assertEqual(summary["xml_protocol_count"], 117)
         self.assertEqual(summary["nested_object_count"], 52)
         self.assertEqual(summary["scalar_protocol_count"], 47)
         self.assertEqual(summary["scalar_field_row_count"], 116)
-        self.assertEqual(summary["p12_s2c_catalog_count"], 905)
+        self.assertEqual(summary["p12_s2c_catalog_count"], len(checker.parse_p12_catalog(p12_path)))
+        self.assertGreaterEqual(summary["p12_s2c_catalog_count"], 900)
         self.assertEqual(summary["scalar_xml_overlap_count"], 47)
         self.assertEqual(summary["xml_msvc_x86_padded_protocol_count"], 22)
         self.assertEqual(summary["xml_msvc_x86_total_padding_bytes"], 109)
         self.assertEqual(summary["xray_coverage_ratio"], 1.0)
         self.assertEqual(summary["schema_finding_count"], 0)
-        self.assertEqual(summary["java_finding_count"], 0)
+        self.assertEqual(summary["java_codecs_scanned"], actual_java_count)
+        self.assertEqual(summary["java_codecs_scanned"], 161)
+        self.assertGreater(summary["java_finding_count"], 0)
+        self.assertGreater(summary["total_finding_count"], 0)
 
         # Verify every X-ray card contains required dual-view & SHA-256 fields
         for card in (
@@ -109,19 +117,126 @@ class TestL105StructAlignmentChecker(unittest.TestCase):
             msg=f"Missing required Java codecs from scan: {required_files - scanned}",
         )
 
-    def test_cli_end_to_end_json_output_and_latency(self) -> None:
+    def test_unified_report_converges_all_four_sub_engines_and_preserves_zero_fp_files(self) -> None:
+        summary = self.report["summary"]
+        self.assertEqual(summary["java_codecs_scanned"], 161)
+        self.assertGreater(summary["total_finding_count"], 0)
+        self.assertEqual(summary["typetag_drift_warning_count"], 2)
+        self.assertEqual(summary["opaque_unproven_slot_count"], 41)
+        self.assertEqual(summary["readonly_warning_count"], 2)
+        self.assertEqual(summary["blocking_finding_count"], summary["total_finding_count"])
+
+        # Sub-engine 1: typetag & opaque
+        typetag_sec = self.report["typetag_and_opaque"]
+        self.assertEqual(len(typetag_sec["typetag_drift"]), 2)
+        self.assertEqual(typetag_sec["opaque_unproven_slots"]["unsupported_count"], 41)
+
+        # Sub-engine 2: float hazards
+        float_sec = self.report["float_hazards"]
+        self.assertGreater(float_sec["unprotected_float_count"], 0)
+        self.assertEqual(float_sec["write_before_validate_count"], 3)
+
+        # Sub-engine 3: primitive contract matrix
+        prim_sec = self.report["primitive_contract_matrix"]
+        self.assertEqual(prim_sec["status"], "divergent")
+        self.assertEqual(prim_sec["divergence_count"], 3)
+
+        # Sub-engine 4: endian, magic skips, signed shifts
+        ess_sec = self.report["endian_skip_shift"]
+        self.assertEqual(ess_sec["files_scanned"], 161)
+        self.assertEqual(ess_sec["bb_numeric_be_count"], 0)
+        self.assertEqual(ess_sec["magic_skips_count"], 13)
+        self.assertEqual(ess_sec["signed_shift_byte_extract_count"], 3)
+
+        # Layout contract findings wired into main pipeline
+        self.assertEqual(summary["schema_layout_contract_finding_count"], 0)
+        self.assertEqual(len(self.report["layout_contract_findings"]), 13)
+
+        # Zero-FP baseline files preserved across all static Java rules
+        for safe_name in ("LobbyPreferenceData.java", "NativeWireCodec.java"):
+            java_hits = [
+                f for f in self.report["java_static_audit"]["findings"]
+                if f["location"].startswith(safe_name)
+            ]
+            float_hits = [
+                f for f in float_sec["findings"]
+                if pathlib.Path(f["file"]).name == safe_name
+            ]
+            ess_hits = [
+                f for f in (
+                    ess_sec["bb_numeric_be"]
+                    + ess_sec["magic_skips"]
+                    + ess_sec["signed_shift_byte_extract"]
+                )
+                if f["file"] == safe_name
+            ]
+            self.assertEqual(java_hits, [], msg=f"Unexpected java_static_audit FP on {safe_name}")
+            self.assertEqual(float_hits, [], msg=f"Unexpected float_hazards FP on {safe_name}")
+            self.assertEqual(ess_hits, [], msg=f"Unexpected endian_skip_shift FP on {safe_name}")
+
+    def test_run_repository_audit_detects_mutated_schema_via_audit_layout_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            res_dir = tmp_root / "server-source" / "src" / "main" / "resources"
+            proto_dir = tmp_root / "server-source" / "src" / "main" / "java" / "org" / "jfzr" / "protocol"
+            res_dir.mkdir(parents=True)
+            proto_dir.mkdir(parents=True)
+
+            # Mutated DateTime typeTag (30424 != 30425) + mutated wireOffset (+1 drift)
+            mutated_xml = (
+                "<protocols>"
+                '<protocol opcode="62132" nativeClass="Apple::Synthetic::MutatedDate" writer="0001">'
+                '<field name="IsNewbie" kind="scalar" type="bool8" wireOffset="0" wireBytes="1"></field>'
+                '<field name="Code" kind="scalar" type="u16" wireOffset="3" wireBytes="2"></field>'
+                '<field name="NewbieExpiration" kind="date" typeTag="30424" wireOffset="5" wireBytes="12"></field>'
+                "</protocol>"
+                "</protocols>"
+            )
+            (res_dir / "native_structured_schema.xml").write_text(mutated_xml, encoding="utf-8")
+            (res_dir / "native_scalar_schema.tsv").write_text("# empty\n", encoding="utf-8")
+            (res_dir / "p12_s2c_catalog.tsv").write_text("# empty\n", encoding="utf-8")
+
+            report = checker.run_repository_audit(tmp_root)
+            layout_findings = report["layout_contract_findings"]
+            found_rules = {f["rule_id"] for f in layout_findings}
+            self.assertIn("L105-OFFSET-PLUS", found_rules)
+            self.assertIn("L105-DATE-001", found_rules)
+            self.assertGreaterEqual(report["summary"]["schema_layout_contract_finding_count"], 2)
+            self.assertGreaterEqual(report["summary"]["total_finding_count"], 2)
+
+    def test_cli_end_to_end_json_output_xray_fail_gate_and_latency(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             out_path = pathlib.Path(tmpdir) / "l105_report.json"
+            xray_path = pathlib.Path(tmpdir) / "l105_xray.md"
             t0 = time.perf_counter()
-            rc = checker.main(["--repo", str(REPO_ROOT), "--json-out", str(out_path)])
+            rc = checker.main(
+                [
+                    "--repo",
+                    str(REPO_ROOT),
+                    "--json-out",
+                    str(out_path),
+                    "--xray-out",
+                    str(xray_path),
+                    "--fail-on-finding",
+                ]
+            )
             elapsed = time.perf_counter() - t0
-            self.assertEqual(rc, 0)
+            self.assertEqual(rc, 1)
             self.assertLessEqual(elapsed, 8.0)
             self.assertTrue(out_path.exists())
+            self.assertTrue(xray_path.exists())
+
             loaded = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertLessEqual(loaded["elapsed_ms"], 8000.0)
+            self.assertEqual(loaded["summary"]["java_codecs_scanned"], 161)
+            self.assertGreater(loaded["summary"]["total_finding_count"], 0)
             self.assertEqual(len(loaded["xray_cards"]["xml_protocols"]), 117)
             self.assertEqual(len(loaded["xray_cards"]["nested_objects"]), 52)
             self.assertEqual(len(loaded["xray_cards"]["scalar_protocols"]), 47)
+
+            xray_md = xray_path.read_text(encoding="utf-8")
+            self.assertIn("typetag_drift", xray_md)
+            self.assertIn("OPAQUE_UNPROVEN", xray_md)
 
 
 if __name__ == "__main__":

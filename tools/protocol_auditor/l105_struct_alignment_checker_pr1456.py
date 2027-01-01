@@ -15,33 +15,19 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from l105_primitive_contract_matrix import build_primitive_contract_matrix
+from l105_struct_alignment_checker import run_primitive_contract_audit
 
 DEFAULT_REPO_ROOT = SCRIPT_DIR.parent.parent
 DEFAULT_PROTOCOL_REL = Path("server-source/src/main/java/org/jfzr/protocol")
 
 
 def run_audit(protocol_dir: Path, repo_root: Path | None = None) -> dict:
-    """Execute the L105 audit and return the structured JSON diff report."""
-    resolved_dir = protocol_dir.resolve()
-    if not resolved_dir.is_dir():
-        raise FileNotFoundError(f"Protocol directory does not exist: {resolved_dir}")
-    resolved_root = repo_root.resolve() if repo_root is not None else None
-    matrix = build_primitive_contract_matrix(resolved_dir, resolved_root)
-    divergences = matrix["divergences"]
-    protocol_label = (
-        resolved_dir.relative_to(resolved_root).as_posix()
-        if resolved_root is not None and resolved_dir.is_relative_to(resolved_root)
-        else resolved_dir.as_posix()
+    """兼容转发至主入口统一的基础原语契约矩阵子引擎并返回结构化 JSON 报告。"""
+    return run_primitive_contract_audit(
+        protocol_dir=protocol_dir,
+        repo_root=repo_root,
+        checker_name="l105_struct_alignment_checker_pr1456",
     )
-    return {
-        "checker": "l105_struct_alignment_checker_pr1456",
-        "protocol_dir": protocol_label,
-        "status": "divergent" if divergences else "consistent",
-        "divergence_count": len(divergences),
-        "divergences": divergences,
-        "primitive_contract_matrix": matrix,
-    }
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
