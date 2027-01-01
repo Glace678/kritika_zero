@@ -45,6 +45,7 @@ public final class JewelImprintCraftRaceTest {
       verifySingleRowCompatibility();
       verifyTrueDuplicateDirtyDataRejected();
       verifyInvalidStackExpiryAndBoundsRejected();
+      verifyRequirePermanentAndResolvedTabContract();
       verifyConcurrentDisambiguationConsistency();
       System.out.println("PASS JewelImprintCraftRaceTest assertions=" + assertions);
     } finally {
@@ -234,6 +235,86 @@ public final class JewelImprintCraftRaceTest {
       }
     } finally {
       cleanupDir(dir);
+    }
+  }
+
+  private static void verifyRequirePermanentAndResolvedTabContract() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-l082-permanent-");
+    try (Database db = new Database(dir.resolve("permanent.db").toString())) {
+      seedStockTables(db);
+      insertCharacter(db, 1006, "Permanent", 10_000L);
+      String pastIso = Instant.now().minusSeconds(3600).toString();
+      String futureIso = Instant.now().plusSeconds(3600).toString();
+      long nullExpId = insertItem(db, 1006, MATERIAL_TAB, 0, "Jewel_Ruby_01", 2, 0, null);
+      long blankExpId = insertItem(db, 1006, MATERIAL_TAB, 1, "Jewel_Ruby_01", 2, 0, "  \t ");
+      long futureIsoId = insertItem(db, 1006, MATERIAL_TAB, 2, "Jewel_Ruby_01", 2, 0, futureIso);
+      long futureUtcId = insertItem(db, 1006, MATERIAL_TAB, 3, "Jewel_Ruby_01", 2, 0, "2099-01-01 00:00:00");
+      insertItem(db, 1006, MATERIAL_TAB, 4, "Jewel_Ruby_01", 2, 0, pastIso);
+      insertItem(db, 1006, EQUIP_TAB, 5, "Weapon_Test_01", 1, 0, futureIso);
+      long permEqId = insertItem(db, 1006, EQUIP_TAB, 5, "Weapon_Test_01", 1, 1, null);
+
+      try (Connection conn = db.open()) {
+        assertRequirePermanentMatrix(conn, nullExpId, blankExpId, futureIsoId, futureUtcId, permEqId);
+      }
+      verifyLegacyNoTabResolvedTabZero(dir);
+    } finally {
+      cleanupDir(dir);
+    }
+  }
+
+  private static void assertRequirePermanentMatrix(
+      Connection conn, long nullExpId, long blankExpId, long futureIsoId, long futureUtcId, long permEqId)
+      throws Exception {
+    OwnedItemRow nullRow = L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, MATERIAL_TAB, 0, Boolean.FALSE, true);
+    check(nullRow != null && nullRow.id() == nullExpId && nullRow.tab() == MATERIAL_TAB
+        && nullRow.slotIndex() == 0, "requirePermanent allows null expire_time and preserves resolvedTab");
+    OwnedItemRow blankRow = L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, MATERIAL_TAB, 1, Boolean.FALSE, true);
+    check(blankRow != null && blankRow.id() == blankExpId && blankRow.tab() == MATERIAL_TAB,
+        "requirePermanent treats blank expire_time as permanent");
+    check(L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, MATERIAL_TAB, 2, Boolean.FALSE, true) == null,
+        "requirePermanent=true rejects future ISO expire_time");
+    OwnedItemRow allowedFuture = L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, MATERIAL_TAB, 2, Boolean.FALSE, false);
+    check(allowedFuture != null && allowedFuture.id() == futureIsoId,
+        "requirePermanent=false allows future ISO expire_time");
+    check(L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, MATERIAL_TAB, 3, Boolean.FALSE, true) == null,
+        "requirePermanent=true rejects future UTC expire_time");
+    OwnedItemRow allowedUtc = L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, MATERIAL_TAB, 3, Boolean.FALSE, false);
+    check(allowedUtc != null && allowedUtc.id() == futureUtcId,
+        "requirePermanent=false allows future UTC expire_time");
+    check(L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, MATERIAL_TAB, 4, Boolean.FALSE, false) == null
+        && L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, MATERIAL_TAB, 4, Boolean.FALSE, true) == null,
+        "expired item rejected regardless of requirePermanent");
+    check(L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, EQUIP_TAB, 5, null, true) == null,
+        "collision selecting time-limited backpack row rejected under requirePermanent=true");
+    OwnedItemRow permEq = L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+        conn, 1006, EQUIP_TAB, 5, Boolean.TRUE, true);
+    check(permEq != null && permEq.id() == permEqId && permEq.tab() == EQUIP_TAB,
+        "explicit equipped permanent row accepted under requirePermanent=true");
+  }
+
+  private static void verifyLegacyNoTabResolvedTabZero(Path dir) throws Exception {
+    try (Database legacyDb = new Database(dir.resolve("legacy-notab.db").toString());
+        Connection conn = legacyDb.open();
+        Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE character_inventory("
+          + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+          + "slot_index INTEGER NOT NULL, item_id TEXT NOT NULL, "
+          + "stack_count INTEGER NOT NULL DEFAULT 1, equipped INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT INTO character_inventory(character_id, slot_index, item_id, stack_count, equipped) "
+          + "VALUES (1007, 4, 'Jewel_Ruby_01', 3, 0)");
+      OwnedItemRow row = L082_JewelSlotDisambiguationGuard.loadOwnedItemDisambiguated(
+          conn, 1007, MATERIAL_TAB, 4, Boolean.FALSE, true);
+      check(row != null && row.tab() == 0 && row.slotIndex() == 4 && row.stackCount() == 3,
+          "legacy table without tab column resolves resolvedTab=0 and preserves slotIndex");
     }
   }
 

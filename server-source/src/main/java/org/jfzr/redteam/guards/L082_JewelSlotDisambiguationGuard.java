@@ -24,22 +24,49 @@ public final class L082_JewelSlotDisambiguationGuard {
   private static final int DISAMBIGUATE_QUERY_LIMIT = 4;
 
   public record OwnedItemRow(
-      long id, String itemId, int stackCount, int equipped, String expireTime) {}
+      long id,
+      int tab,
+      int slotIndex,
+      String itemId,
+      int stackCount,
+      int equipped,
+      String expireTime) {
+    public OwnedItemRow(
+        long id, String itemId, int stackCount, int equipped, String expireTime) {
+      this(id, 0, 0, itemId, stackCount, equipped, expireTime);
+    }
+  }
 
   private L082_JewelSlotDisambiguationGuard() {}
 
   public static OwnedItemRow loadOwnedItemDisambiguated(
       Connection conn, int characterId, int tab, int slotIndex, Boolean expectedEquipped)
       throws SQLException {
+    return loadOwnedItemDisambiguated(conn, characterId, tab, slotIndex, expectedEquipped, false);
+  }
+
+  public static OwnedItemRow loadOwnedItemDisambiguated(
+      Connection conn,
+      int characterId,
+      int tab,
+      int slotIndex,
+      Boolean expectedEquipped,
+      boolean requirePermanent)
+      throws SQLException {
     if (conn == null || characterId <= 0 || tab < 0 || slotIndex < 0) {
       return null;
     }
     boolean hasTab = TradeModels.columnExists(conn, "character_inventory", "tab");
     boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
+    int resolvedTab = hasTab ? tab : 0;
     List<OwnedItemRow> rows =
-        queryCandidateRows(conn, characterId, tab, slotIndex, expectedEquipped, hasTab, hasExpire);
+        queryCandidateRows(
+            conn, characterId, tab, resolvedTab, slotIndex, expectedEquipped, hasTab, hasExpire);
     OwnedItemRow selected = selectDisambiguatedRow(rows, expectedEquipped);
     if (selected == null || selected.stackCount() < 1 || isExpired(selected.expireTime())) {
+      return null;
+    }
+    if (requirePermanent && hasExpireTime(selected.expireTime())) {
       return null;
     }
     return selected;
@@ -49,6 +76,7 @@ public final class L082_JewelSlotDisambiguationGuard {
       Connection conn,
       int characterId,
       int tab,
+      int resolvedTab,
       int slotIndex,
       Boolean expectedEquipped,
       boolean hasTab,
@@ -71,6 +99,8 @@ public final class L082_JewelSlotDisambiguationGuard {
           candidates.add(
               new OwnedItemRow(
                   rs.getLong(1),
+                  resolvedTab,
+                  slotIndex,
                   rs.getString(2),
                   rs.getInt(3),
                   rs.getInt(4),
@@ -119,6 +149,10 @@ public final class L082_JewelSlotDisambiguationGuard {
       }
     }
     return unequippedRow != null ? unequippedRow : equippedRow;
+  }
+
+  private static boolean hasExpireTime(String expireTime) {
+    return expireTime != null && !expireTime.isBlank();
   }
 
   private static boolean isExpired(String expireTime) {
