@@ -8,7 +8,6 @@ import static org.jfzr.game.GuildSync.number;
 import static org.jfzr.game.GuildSync.text;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -242,20 +241,13 @@ final class GuildApplications {
   }
 
   private void applicants(Session clientSession, String applicantsKey) {
-    var guild = dao.current(clientSession.characterId());
-    if (guild == null || guild.novice() || !guild.id().equals(applicantsKey)) {
+    GuildDao.ApplicantSnapshot snapshot =
+        dao.readApplicantsForReviewer(clientSession.characterId(), applicantsKey);
+    if (!snapshot.authorized()) {
       sendApplicants(clientSession, 1L, List.of());
       return;
     }
-    var reviewer = dao.members(guild.oid()).stream()
-        .filter(member -> member.character() == clientSession.characterId())
-        .findFirst().orElse(null);
-    if (reviewer == null
-        || !dao.hasAuthority(guild.oid(), reviewer.grade(), GuildDao.AUTH_KEY_RECRUIT)) {
-      sendApplicants(clientSession, 1L, List.of());
-      return;
-    }
-    var rows = dao.applicants(guild.oid()).stream().map(GuildApplications::applicantRow).toList();
+    var rows = snapshot.applicants().stream().map(GuildApplications::applicantRow).toList();
     sendApplicants(clientSession, 0L, rows);
   }
 
@@ -271,28 +263,22 @@ final class GuildApplications {
   }
 
   private void notifyApplicants(GuildDao.Guild inputGuild) {
-    var reviewers = new HashSet<Long>();
-    for (GuildDao.Member member : this.dao.members(inputGuild.oid())) {
-      if (this.dao.hasAuthority(inputGuild.oid(), member.grade(), GuildDao.AUTH_KEY_RECRUIT)) {
-        reviewers.add(member.character());
-      }
-    }
-    if (reviewers.isEmpty()) {
+    GuildDao.ApplicantNotificationSnapshot snapshot =
+        this.dao.readApplicantNotificationSnapshot(inputGuild.oid());
+    if (snapshot.reviewers().isEmpty()) {
       return;
     }
     var targets = new ArrayList<Session>();
     for (Session clientSession : this.ctx.sessions().all()) {
-      if (clientSession.characterId() > 0 && reviewers.contains((long) clientSession.characterId())) {
+      if (clientSession.characterId() > 0
+          && snapshot.reviewers().contains((long) clientSession.characterId())) {
         targets.add(clientSession);
       }
     }
     if (targets.isEmpty()) {
       return;
     }
-    var rows =
-        this.dao.applicants(inputGuild.oid()).stream()
-            .map(GuildApplications::applicantRow)
-            .toList();
+    var rows = snapshot.applicants().stream().map(GuildApplications::applicantRow).toList();
     for (Session target : targets) {
       sendApplicants(target, 0L, rows);
     }
