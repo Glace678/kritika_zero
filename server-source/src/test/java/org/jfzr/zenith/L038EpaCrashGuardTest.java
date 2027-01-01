@@ -25,6 +25,8 @@ public final class L038EpaCrashGuardTest {
         testDegenerateSinglePointCollinearCoplanarSimplices();
         testPartialSimplexWithValidOverlapConverges();
         testHugeScale1e80OverlapNoNpe();
+        testExtremeScale1e155And1e160NoOverflow();
+        testExtremeScale1e308OverflowFaceReturnsNoInteriorSeed();
         testMidExpansionTopologyDegradationRollsBackCleanly();
         testNormalOverlapStillConvergesAccurately();
         System.out.println("L038EpaCrashGuardTest OK");
@@ -96,15 +98,99 @@ public final class L038EpaCrashGuardTest {
         Gjk.Result hugeGjk = new Gjk.Result(Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, tetra, 1);
         Epa.Result directResult = Epa.penetration(support, hugeGjk, TOLERANCE);
         assertResultContract(directResult, "1e80-direct-tetra");
-        require(directResult.state() == Epa.State.NO_INTERIOR_SEED,
-                "1e80 overflowed topology must return NO_INTERIOR_SEED, got " + directResult.state());
+        require(directResult.state() == Epa.State.CONVERGED,
+                "1e80 缩放四面体应正常收敛, got " + directResult.state());
+        require(Math.abs(directResult.lowerDepth() - 1.5 * scale) <= 1e-6 * scale,
+                "1e80 穿透深度偏差: " + directResult.lowerDepth());
+        assertUnitNormalAndEuler(directResult, "1e80-direct-tetra");
 
         Gjk.Result seededGjk = new Gjk.Result(
                 Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, List.of(new Vec3(scale, 0, 0)), 1);
         Epa.Result seededResult = Epa.penetration(support, seededGjk, TOLERANCE);
         assertResultContract(seededResult, "1e80-seeded");
-        require(seededResult.state() == Epa.State.NO_INTERIOR_SEED,
-                "1e80 seeded overlap must return NO_INTERIOR_SEED, got " + seededResult.state());
+        require(seededResult.state() == Epa.State.CONVERGED,
+                "1e80 缩放单点播种应正常收敛, got " + seededResult.state());
+        require(Math.abs(seededResult.lowerDepth() - 1.5 * scale) <= 1e-6 * scale,
+                "1e80 播种穿透深度偏差: " + seededResult.lowerDepth());
+        assertUnitNormalAndEuler(seededResult, "1e80-seeded");
+    }
+
+    private static void testExtremeScale1e155And1e160NoOverflow() {
+        verifyExtremeScalePair(1e155, "1e155");
+        verifyExtremeScalePair(1e160, "1e160");
+    }
+
+    private static void verifyExtremeScalePair(double scale, String tag) {
+        Convex box = new Convex.Box(new Vec3(scale, scale, scale));
+        Gjk.Support support = Gjk.difference(
+                Motion.fixed(box, Vec3.ZERO), Motion.fixed(box, new Vec3(0.5 * scale, 0, 0)), 0);
+
+        List<Vec3> tri = List.of(
+                new Vec3(scale, scale, scale),
+                new Vec3(-scale, -scale, scale),
+                new Vec3(-scale, scale, -scale));
+        Gjk.Result triGjk = new Gjk.Result(Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, tri, 1);
+        Epa.Result triResult = Epa.penetration(support, triGjk, TOLERANCE);
+        assertResultContract(triResult, tag + "-3pt-simplex");
+        if (triResult.state() != Epa.State.NO_INTERIOR_SEED) {
+            assertUnitNormalAndEuler(triResult, tag + "-3pt-simplex");
+        }
+
+        List<Vec3> collinearTri = List.of(
+                new Vec3(-scale, 0, 0), new Vec3(0, 0, 0), new Vec3(scale, 0, 0));
+        Gjk.Result colGjk = new Gjk.Result(Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, collinearTri, 1);
+        Epa.Result colResult = Epa.penetration(support, colGjk, TOLERANCE);
+        assertResultContract(colResult, tag + "-3pt-collinear");
+        if (colResult.state() != Epa.State.NO_INTERIOR_SEED) {
+            assertUnitNormalAndEuler(colResult, tag + "-3pt-collinear");
+        }
+
+        List<Vec3> tetra = List.of(
+                new Vec3(scale, scale, scale),
+                new Vec3(-scale, -scale, scale),
+                new Vec3(-scale, scale, -scale),
+                new Vec3(scale, -scale, -scale));
+        Gjk.Result tetraGjk = new Gjk.Result(Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, tetra, 1);
+        Epa.Result tetraResult = Epa.penetration(support, tetraGjk, TOLERANCE);
+        assertResultContract(tetraResult, tag + "-4pt-tetra");
+        require(tetraResult.state() == Epa.State.CONVERGED,
+                tag + " 4点四面体应正常收敛, got " + tetraResult.state());
+        assertUnitNormalAndEuler(tetraResult, tag + "-4pt-tetra");
+    }
+
+    private static void testExtremeScale1e308OverflowFaceReturnsNoInteriorSeed() {
+        double scale = 1.5e308;
+        List<Vec3> overflowFaceTetra = List.of(
+                new Vec3(1.5e308, 1.5e308, 1.5e308),
+                new Vec3(1.6e308, 1.4e308, 1.5e308),
+                new Vec3(1.5e308, 1.6e308, 1.4e308),
+                new Vec3(-1.53e308, -1.5e308, -1.47e308));
+        Gjk.Support fixedSupport = direction -> new Vec3(
+                direction.x() >= 0 ? scale : -scale,
+                direction.y() >= 0 ? scale : -scale,
+                direction.z() >= 0 ? scale : -scale);
+        Gjk.Result overflowFaceGjk = new Gjk.Result(
+                Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, overflowFaceTetra, 1);
+        Epa.Result faceResult = Epa.penetration(fixedSupport, overflowFaceGjk, TOLERANCE);
+        assertResultContract(faceResult, "1.5e308-overflow-face");
+        require(faceResult.state() == Epa.State.NO_INTERIOR_SEED,
+                "1.5e308 建面距离溢出应保守返回 NO_INTERIOR_SEED, got " + faceResult.state());
+
+        List<Vec3> supportOverflowTetra = List.of(
+                new Vec3(scale, scale, scale),
+                new Vec3(-scale, -scale, scale),
+                new Vec3(-scale, scale, -scale),
+                new Vec3(scale, -scale, -scale));
+        Gjk.Result supportOverflowGjk = new Gjk.Result(
+                Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, supportOverflowTetra, 1);
+        Epa.Result projResult = Epa.penetration(fixedSupport, supportOverflowGjk, TOLERANCE);
+        require(projResult.state() == Epa.State.UNRESOLVED,
+                "1.5e308 supportProjection 溢出应保守返回 UNRESOLVED, got " + projResult.state());
+        require(Double.isFinite(projResult.lowerDepth()) && projResult.lowerDepth() > 0,
+                "1.5e308 supportProjection 溢出 lowerDepth 须有限且为正, got " + projResult.lowerDepth());
+        require(!Double.isNaN(projResult.upperDepth()) && projResult.upperDepth() >= projResult.lowerDepth(),
+                "1.5e308 supportProjection 溢出 upperDepth 不得为 NaN, got " + projResult.upperDepth());
+        assertUnitNormalAndEuler(projResult, "1.5e308-support-overflow");
     }
 
     private static void testMidExpansionTopologyDegradationRollsBackCleanly() {
@@ -166,6 +252,14 @@ public final class L038EpaCrashGuardTest {
         require(result.expansions() >= 0 && result.vertexCount() >= 0
                         && result.edgeCount() >= 0 && result.faceCount() >= 0,
                 label + ": counts must be non-negative");
+    }
+
+    private static void assertUnitNormalAndEuler(Epa.Result result, String label) {
+        require(Math.abs(result.normal().norm() - 1.0) < 1e-12,
+                label + ": normal must remain unit length, got " + result.normal().norm());
+        int euler = result.vertexCount() - result.edgeCount() + result.faceCount();
+        require(euler == 2 && result.faceCount() >= 4,
+                label + ": must preserve Euler characteristic 2, got " + euler);
     }
 
     private static void require(boolean condition, String message) {
