@@ -96,7 +96,7 @@ public final class StageCombatState {
     towerSession.tower(chaosTower);
   }
 
-  public void configureEntryTower(Session owner, org.jfzr.combat.ChaosTower route) {
+  public synchronized void configureEntryTower(Session owner, org.jfzr.combat.ChaosTower route) {
     towerSession.configureEntryTower(owner, route);
   }
 

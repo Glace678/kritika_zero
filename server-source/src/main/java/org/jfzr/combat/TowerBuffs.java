@@ -15,10 +15,13 @@ import org.w3c.dom.Element;
 final class TowerBuffs {
   private static final double MAX_DURATION_SECONDS = 86400.0;
 
-  private record Effect(Map<String, Double> values, double seconds) {}
+  record BuffKey(String buffId, String level) {}
+
+  record Effect(String buffId, String level, Map<String, Double> values, double seconds) {}
 
   private final Map<Integer, List<String>> pools = new HashMap<>();
-  private final Map<String, Effect> effects = new HashMap<>();
+  private final Map<BuffKey, Effect> effects = new LinkedHashMap<>();
+  private final Map<String, Map<String, Effect>> effectsByBuffId = new HashMap<>();
 
   private static Map<String, String> pairs(Element parent) {
     Map<String, String> pairs = new HashMap<>();
@@ -95,7 +98,9 @@ final class TowerBuffs {
           && (sec == -1.0 || (sec > 0.0 && sec <= MAX_DURATION_SECONDS))
           && !add.isEmpty()
           && add.values().stream().allMatch(Double::isFinite)) {
-        effects.put(id, new Effect(Map.copyOf(add), sec));
+        Effect effect = new Effect(id, lv, Map.copyOf(add), sec);
+        effects.put(new BuffKey(id, lv), effect);
+        effectsByBuffId.computeIfAbsent(id, unused -> new LinkedHashMap<>()).put(lv, effect);
       }
     }
   }
@@ -111,6 +116,15 @@ final class TowerBuffs {
     return entries;
   }
 
+  Effect effect(String buffId, String level) {
+    return effects.get(new BuffKey(buffId, level));
+  }
+
+  Map<String, Effect> levelsFor(String buffId) {
+    Map<String, Effect> byLevel = effectsByBuffId.get(buffId);
+    return byLevel == null ? Map.of() : Collections.unmodifiableMap(byLevel);
+  }
+
   boolean claim(
       int floor,
       Set<Integer> claimed,
@@ -124,21 +138,23 @@ final class TowerBuffs {
     if (choices == null || choices.isEmpty()) {
       return false;
     }
-    List<String> eligible = choices.stream().filter(effects::containsKey).toList();
+    List<Effect> eligible = new ArrayList<>();
+    for (String buffId : choices) {
+      Map<String, Effect> byLevel = effectsByBuffId.get(buffId);
+      if (byLevel != null) {
+        eligible.addAll(byLevel.values());
+      }
+    }
     if (eligible.isEmpty()) {
       return false;
     }
 
-    String id = eligible.get(rng.nextInt(eligible.size()));
-    var effect = effects.get(id);
-    if (effect == null) {
-      return false;
-    }
+    Effect effect = eligible.get(rng.nextInt(eligible.size()));
     // Script-only states require their actual host, not an invented fixed bonus.
-    if (effect.seconds < 0) {
-      mods.putPermanent(id, effect.values);
+    if (effect.seconds() < 0) {
+      mods.putPermanent(effect.buffId(), effect.values());
     } else {
-      mods.put(id, effect.values, now + Math.round(effect.seconds * 1e9));
+      mods.put(effect.buffId(), effect.values(), now + Math.round(effect.seconds() * 1e9));
     }
     claimed.add(floor);
     return true;

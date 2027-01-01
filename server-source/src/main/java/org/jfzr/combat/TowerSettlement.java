@@ -100,6 +100,9 @@ final class TowerSettlement {
     try (Connection connection = db.open();
         Statement tx = connection.createStatement()) {
       tx.execute("PRAGMA busy_timeout=5000");
+      if (owner > 0 && nextUnlockedDifficulty > 0) {
+        ensureProgressionStateTable(connection);
+      }
       tx.execute("BEGIN IMMEDIATE");
       persistEarnedRun(
           db,
@@ -153,11 +156,7 @@ final class TowerSettlement {
     }
   }
 
-  private static void advanceDifficultyUnlock(
-      Connection connection, int owner, int nextUnlockedDifficulty) throws SQLException {
-    if (owner <= 0 || nextUnlockedDifficulty <= 0) {
-      return;
-    }
+  private static void ensureProgressionStateTable(Connection connection) throws SQLException {
     try (Statement ddl = connection.createStatement()) {
       ddl.execute(
           "CREATE TABLE IF NOT EXISTS p12_progression_state ("
@@ -167,6 +166,13 @@ final class TowerSettlement {
               + "level_value INTEGER NOT NULL DEFAULT 0,"
               + "updated_at INTEGER NOT NULL,"
               + "PRIMARY KEY (character_id, state_key))");
+    }
+  }
+
+  private static void advanceDifficultyUnlock(
+      Connection connection, int owner, int nextUnlockedDifficulty) throws SQLException {
+    if (owner <= 0 || nextUnlockedDifficulty <= 0) {
+      return;
     }
     String sql =
         "INSERT INTO p12_progression_state "

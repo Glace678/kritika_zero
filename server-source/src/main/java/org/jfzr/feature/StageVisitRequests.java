@@ -5,6 +5,7 @@
 
 package org.jfzr.feature;
 
+import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -240,7 +241,14 @@ final class StageVisitRequests {
       Map<String, Object> overrides) {
     StageLobbyStateStore.observeSession(clientSession);
     if (opcode == OP_SELECT_CHAOS_DIFFICULTY) {
-      StageLobbyStateStore.handleSelectChaosDifficulty(stateDao, characterId, packet);
+      String configuredRoot =
+          context != null && context.config() != null
+              ? context.config().effectiveResourceRoot()
+              : null;
+      Path resourceRoot =
+          configuredRoot != null && !configuredRoot.isBlank() ? Path.of(configuredRoot) : null;
+      StageLobbyStateStore.handleSelectChaosDifficulty(
+          stateDao, characterId, clientSession, resourceRoot, packet);
       return;
     }
     if (opcode == OP_START_EVENT_STAGE) {
