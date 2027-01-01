@@ -29,6 +29,7 @@ public final class RelationBuilderViewFailureRegression {
     verifyPartialCatalogSkipsMissingTables(workspace.resolve("partial-catalog.db"));
     verifyDanglingViewDroppedWhenRequiredTableRemoved(workspace.resolve("dangling-view.db"));
     verifySingleViewFailureIsolationAndOldViewPreserved(workspace.resolve("isolation.db"));
+    verifySqlitePrefixTableIncludedAndSystemTableExcluded(workspace.resolve("sqlite-prefix.db"));
     verifyViewSpecMetadataIntegrity();
     System.out.println("PASS RelationBuilderViewFailureRegression");
   }
@@ -137,6 +138,58 @@ public final class RelationBuilderViewFailureRegression {
       stmt.execute(
           "INSERT INTO NamedNpc VALUES (2, 'NAMED_1', 'Boss', '首领', '狂暴', 'BOSS', 'NPC_1')");
     }
+  }
+
+  private static void verifySqlitePrefixTableIncludedAndSystemTableExcluded(Path dbPath)
+      throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE sqliteCustom ("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT, _parent_type TEXT, _parent_row_id INTEGER)");
+        stmt.execute("INSERT INTO sqliteCustom VALUES (1, 'SQLITE_CUSTOM_1', 'ParentType', 10)");
+        stmt.execute(
+            "CREATE TABLE normalCustom ("
+                + "row_id INTEGER PRIMARY KEY, Id TEXT, _parent_type TEXT, _parent_row_id INTEGER)");
+        stmt.execute("INSERT INTO normalCustom VALUES (1, 'NORMAL_CUSTOM_1', 'ParentType', 10)");
+        stmt.execute("CREATE TABLE AutoSeqSeed (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT)");
+        stmt.execute("INSERT INTO AutoSeqSeed (label) VALUES ('seed')");
+      }
+
+      for (int run = 1; run <= 2; run++) {
+        var report = new RelationBuilder(db).buildStrict();
+        requireZeroLeases(db, "sqlite-prefix buildStrict run " + run);
+        require(
+            report.failedStages() == 0 && !report.hasFailures(),
+            "sqlite-prefix 第 " + run + " 次构建不应失败: " + report);
+        assertSqlitePrefixTableArtifacts(db, run);
+      }
+    }
+  }
+
+  private static void assertSqlitePrefixTableArtifacts(Database db, int run) throws SQLException {
+    try (Connection conn = db.open()) {
+      require(SdbRelationSql.tableExists(conn, "sqlite_sequence"),
+          "run " + run + ": sqlite_sequence 应存在");
+      require(SdbRelationSql.hasColumn(conn, "sqliteCustom", "_parent_table"),
+          "run " + run + ": sqliteCustom 应新增 _parent_table 列");
+      require(SdbRelationSql.hasColumn(conn, "normalCustom", "_parent_table"),
+          "run " + run + ": normalCustom 应新增 _parent_table 列");
+      require(!SdbRelationSql.hasColumn(conn, "sqlite_sequence", "_parent_table"),
+          "run " + run + ": sqlite_sequence 不应被添加 _parent_table 列");
+    }
+    for (String index : new String[] {
+        "idx_sqliteCustom_Id", "idx_sqliteCustom_parent",
+        "idx_normalCustom_Id", "idx_normalCustom_parent"}) {
+      require(
+          scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='" + index + "'")
+              == 1L,
+          "run " + run + ": 应存在索引 " + index);
+    }
+    require(
+        scalar(db, "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND tbl_name='sqlite_sequence'")
+            == 0L,
+        "run " + run + ": sqlite_sequence 不应被创建索引");
   }
 
   private static void verifyViewSpecMetadataIntegrity() {
