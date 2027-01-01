@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.feature.SoulInventorySlotSupport;
@@ -295,25 +296,35 @@ public final class L011SoulEquipSetStore {
     require(duplicateOid == 0, "duplicate oid on same equip page rejected: " + oid);
     long duplicateSeries = count(connection,
         "SELECT count(*) FROM l011_soul_equip_slot"
-            + " WHERE owner=? AND page_index=? AND series_key=? AND equip_slot<>?",
-        owner, pageIndex, seriesKey, equipSlot);
+            + " WHERE owner=? AND page_index=? AND UPPER(series_key)=? AND equip_slot<>?",
+        owner, pageIndex, seriesKey.toUpperCase(Locale.ROOT), equipSlot);
     require(duplicateSeries == 0, "duplicate series_key on same equip page rejected: " + seriesKey);
   }
 
   static String resolveSeriesKey(Connection connection, String kind) throws SQLException {
     require(kind != null && !kind.isBlank(), "soul kind must not be blank");
-    if (L011SoulBonusCache.tableExists(connection, "SoulInfo")) {
-      Set<String> cols = readColumns(connection, "SoulInfo");
-      String seriesCol = pickColumn(cols, "SeriesKey", "Category", "SoulCategory");
-      if (seriesCol != null) {
-        String value = queryText(
-            connection, "SELECT " + seriesCol + " FROM SoulInfo WHERE Id=? LIMIT 1", kind);
-        if (value != null && !value.isBlank()) {
-          return value.trim();
-        }
-      }
+    String trimmedKind = kind.trim();
+    String explicit = queryExplicitSeriesKey(connection, trimmedKind);
+    if (explicit != null && !explicit.isBlank()) {
+      return explicit.trim().toUpperCase(Locale.ROOT);
     }
-    return kind.trim();
+    return trimmedKind.toUpperCase(Locale.ROOT);
+  }
+
+  private static String queryExplicitSeriesKey(Connection connection, String kind)
+      throws SQLException {
+    if (!L011SoulBonusCache.tableExists(connection, "SoulInfo")) {
+      return null;
+    }
+    Set<String> cols = readColumns(connection, "SoulInfo");
+    String seriesCol = pickColumn(cols, "SeriesKey", "SoulSeries", "UniqueGroup");
+    if (seriesCol == null) {
+      return null;
+    }
+    return queryText(
+        connection,
+        "SELECT " + seriesCol + " FROM SoulInfo WHERE Id=? COLLATE NOCASE LIMIT 1",
+        kind);
   }
 
   private static void syncEquippedAndBumpRevision(Connection connection, long owner)

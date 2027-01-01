@@ -85,6 +85,7 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
         testEnhanceOptionUnequipPageSwitchAndRollback(
             db, resRoot.toString(), statusCalc, cpCalc, emptyEquip);
       }
+      testCategoryResonanceAndCaseVariantGuard(tmpDir, resRoot, solo);
       System.out.println("PASS L011SoulEquipResonanceAndCombatPowerTest assertions=" + assertions);
     } finally {
       L011SoulPassiveBonusEngine.setEnabled(true);
@@ -165,10 +166,13 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
         () -> L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 2, 1001L, 2, 4),
         "duplicate oid on same page");
 
-    // 2. 同系列唯一灵魂石（oid=1003 与 oid=1001 同属 SERIES_FIRE）镶嵌到第 3 槽 -> 100% 拒绝
+    // 2. 同系列唯一灵魂石（oid=1003 与 oid=1001 同属 SERIES_FIRE）及大小写变体（oid=1006）镶嵌到第 3 槽 -> 100% 拒绝
     rejects(
         () -> L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 2, 1003L, 2, 4),
         "duplicate series_key on same page");
+    rejects(
+        () -> L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 2, 1006L, 2, 4),
+        "case-variant kind matching explicit SeriesKey on same page");
 
     // 3. 负槽位 / 越界未解锁槽位 / 负页码 / 未解锁页码 / 未鉴定魂石 -> 100% 拒绝
     rejects(
@@ -318,6 +322,126 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
     L011SoulPassiveBonusEngine.setEnabled(true);
   }
 
+  private static void testCategoryResonanceAndCaseVariantGuard(
+      Path tmpDir, Path resRoot, SoloBalance solo) throws Exception {
+    String dbPath = tmpDir.resolve("l011-category.db").toString();
+    try (Database db = new Database(dbPath, solo)) {
+      seedCategorySchemaFixture(db);
+      L011SoulBonusCache.invalidateAll();
+      L011SoulPassiveBonusEngine.setEnabled(true);
+
+      PlayerStatusCalculator statusCalc = new PlayerStatusCalculator(db, resRoot.toString());
+      StageCombatPowerCalculator cpCalc = new StageCombatPowerCalculator(db);
+      EquipmentSnapshot emptyEquip = new EquipmentSnapshot(OWNER_ID, List.of(), "empty-cat-v1");
+      Map<String, Double> baseStats = statusCalc.calculate(CLASS_CODE, CHAR_LEVEL, emptyEquip).values();
+
+      // 穿戴同 Category (CAT_FIRE) 的 2 颗不同 kind 灵魂石 -> 均成功并触发 CAT_FIRE#2 共鸣
+      L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 0, 2001L, 2, 6);
+      L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 1, 2002L, 2, 6);
+      verifyCategoryResonanceState(db, cpCalc, baseStats, 2, 340.0, 110.0, 0.02, 0.0);
+
+      // 反重装拦截：同 oid、大小写变体 kind、带空白大小写变体 kind 均 100% 拒绝且 DB 零变化
+      Map<String, Double> bonusesBeforeReject = L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID);
+      rejects(
+          () -> L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 2, 2001L, 2, 6),
+          "duplicate oid in Category schema");
+      rejects(
+          () -> L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 2, 2007L, 2, 6),
+          "case-variant kind soul_fire_01 vs Soul_Fire_01");
+      rejects(
+          () -> L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 2, 2008L, 2, 6),
+          "trimmed uppercase variant kind SOUL_FIRE_01 vs Soul_Fire_01");
+      check(
+          scalar(db, "SELECT count(*) FROM l011_soul_equip_slot WHERE owner=101 AND page_index=0") == 2L,
+          "rejected duplicate writes must leave equip slot count unchanged");
+      check(
+          bonusesBeforeReject.equals(L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID)),
+          "rejected duplicate writes must not alter bonuses in Category schema");
+
+      // 继续穿戴至 4 件 -> 激活 CAT_FIRE#2 与 CAT_FIRE#4
+      L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 2, 2003L, 2, 6);
+      L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 3, 2004L, 2, 6);
+      verifyCategoryResonanceState(db, cpCalc, baseStats, 4, 820.0, 220.0, 0.02, 0.05);
+
+      // 继续穿戴至 6 件 -> 激活 CAT_FIRE#2、CAT_FIRE#4 与 CAT_FIRE#6
+      L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 4, 2005L, 2, 6);
+      L011SoulEquipSetStore.equipSoul(db, OWNER_ID, 0, 5, 2006L, 2, 6);
+      verifyCategoryResonanceState(db, cpCalc, baseStats, 6, 1560.0, 350.0, 0.07, 0.13);
+    }
+  }
+
+  private static void verifyCategoryResonanceState(
+      Database db,
+      StageCombatPowerCalculator cpCalc,
+      Map<String, Double> baseStats,
+      int expectedCount,
+      double expectedAtk,
+      double expectedCrit,
+      double expectedDmgPlus,
+      double expectedCritDmg) {
+    L011SoulPassiveBonusEngine.Breakdown bd =
+        L011SoulPassiveBonusEngine.computeBreakdown(db, OWNER_ID);
+    check(bd.equippedCount() == expectedCount, "Category schema equippedCount=" + expectedCount);
+    check(bd.activeResonanceTiers().contains("CAT_FIRE#2"), "CAT_FIRE#2 active at " + expectedCount);
+    if (expectedCount >= 4) {
+      check(bd.activeResonanceTiers().contains("CAT_FIRE#4"), "CAT_FIRE#4 active at " + expectedCount);
+    }
+    if (expectedCount >= 6) {
+      check(bd.activeResonanceTiers().contains("CAT_FIRE#6"), "CAT_FIRE#6 active at " + expectedCount);
+    }
+    check(bd.activeResonanceTiers().size() == expectedCount / 2, "exact resonance tier count");
+
+    Map<String, Double> bonuses = L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID);
+    checkApprox(bonuses.getOrDefault("AttackPower", 0.0), expectedAtk, "CAT_FIRE AttackPower @" + expectedCount);
+    checkApprox(bonuses.getOrDefault("CriticalRating", 0.0), expectedCrit, "CAT_FIRE CriticalRating @" + expectedCount);
+    checkApprox(bonuses.getOrDefault("DamagePlusRate", 0.0), expectedDmgPlus, "CAT_FIRE DamagePlusRate @" + expectedCount);
+    checkApprox(bonuses.getOrDefault("CriticalDamageRate", 0.0), expectedCritDmg, "CAT_FIRE CriticalDamageRate @" + expectedCount);
+
+    Map<String, Double> truth = L011SoulPassiveBonusEngine.computeUncachedBonuses(db, OWNER_ID);
+    float cpActual = cpCalc.calculateAuthoritative(
+        CLASS_CODE, CHAR_LEVEL, L011SoulPassiveBonusEngine.applyBonuses(baseStats, bonuses));
+    float cpTruth = cpCalc.calculateAuthoritative(
+        CLASS_CODE, CHAR_LEVEL, L011SoulPassiveBonusEngine.applyBonuses(baseStats, truth));
+    check(cpActual - cpTruth == 0.0f, "Category schema combat power error must be 0 @" + expectedCount);
+  }
+
+  private static void seedCategorySchemaFixture(Database db) throws Exception {
+    seedFixture(db);
+    execSql(
+        db,
+        "DELETE FROM l011_soul_equip_slot",
+        "DELETE FROM p9_souls",
+        "DROP TABLE SoulInfo",
+        "DROP TABLE SoulCategorySetList",
+        "CREATE TABLE SoulInfo(Id TEXT PRIMARY KEY, Grade TEXT, Category TEXT)",
+        "CREATE TABLE SoulCategorySetList(Category TEXT NOT NULL, PieceCount INTEGER NOT NULL,"
+            + " StatKey TEXT NOT NULL, StatValue REAL NOT NULL)",
+        "INSERT INTO SoulInfo VALUES"
+            + " ('Soul_Fire_01','RARE','CAT_FIRE'),"
+            + " ('Soul_Fire_02','MIDDLE','CAT_FIRE'),"
+            + " ('Soul_Fire_03','RARE','CAT_FIRE'),"
+            + " ('Soul_Fire_04','MIDDLE','CAT_FIRE'),"
+            + " ('Soul_Fire_05','LEGEND','CAT_FIRE'),"
+            + " ('Soul_Fire_06','LOW','CAT_FIRE')",
+        "INSERT INTO SoulCategorySetList VALUES"
+            + " ('CAT_FIRE',2,'AttackPower',120.0),"
+            + " ('CAT_FIRE',2,'DamagePlusRate',0.02),"
+            + " ('CAT_FIRE',4,'AttackPower',260.0),"
+            + " ('CAT_FIRE',4,'CriticalDamageRate',0.05),"
+            + " ('CAT_FIRE',6,'AttackPower',480.0),"
+            + " ('CAT_FIRE',6,'DamagePlusRate',0.05),"
+            + " ('CAT_FIRE',6,'CriticalDamageRate',0.08)",
+        "INSERT INTO p9_souls(oid,owner,kind,identified,equipped,lvl) VALUES"
+            + " (2001,101,'Soul_Fire_01',1,0,0),"
+            + " (2002,101,'Soul_Fire_02',1,0,0),"
+            + " (2003,101,'Soul_Fire_03',1,0,0),"
+            + " (2004,101,'Soul_Fire_04',1,0,0),"
+            + " (2005,101,'Soul_Fire_05',1,0,0),"
+            + " (2006,101,'Soul_Fire_06',1,0,0),"
+            + " (2007,101,'soul_fire_01',1,0,0),"
+            + " (2008,101,'  SOUL_FIRE_01 ',1,0,0)");
+  }
+
   private static Path prepareMinimalResources(Path resRoot) throws Exception {
     Path formulaDir = Files.createDirectories(resRoot.resolve("Common/Script/Formula"));
     Path dbDir = Files.createDirectories(resRoot.resolve("Common/Database"));
@@ -438,7 +562,8 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
             + " (1002,101,'Soul_Ice_Alpha',1,0,0),"
             + " (1003,101,'Soul_Fire_Beta',1,0,0),"
             + " (1004,101,'Soul_Wind_Alpha',1,0,0),"
-            + " (1005,101,'Soul_Wind_Alpha',0,0,0)",
+            + " (1005,101,'Soul_Wind_Alpha',0,0,0),"
+            + " (1006,101,'soul_fire_alpha',1,0,0)",
         "INSERT INTO p4_account_collection VALUES(1,'PET','Pet1')");
   }
 
