@@ -21,7 +21,7 @@ import java.util.Map;
 import java.util.Optional;
 
 public final class WorldBossCatalog {
-  private static final String FILE = "Common/Database/WorldBossInfo_CN.xml";
+  static final String FILE = "Common/Database/WorldBossInfo_CN.xml";
   static final int MAX_SOURCE_BYTES = 512 * 1024;
   static final int DAY_SECONDS = 86_400;
 
