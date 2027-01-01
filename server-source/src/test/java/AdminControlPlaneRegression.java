@@ -317,6 +317,7 @@ public final class AdminControlPlaneRegression {
           verifyReadOnlyBansActiveFilter(sessions);
           verifyBackupsRotationResilience(sessions);
           verifyReadOnlyDenialThrottleIsolationAndSuppressed(db, sessions);
+          verifyRecentAuditRoleRedaction(sessions);
 
         }
         try (var currentConnection = db.open()) {
@@ -1896,6 +1897,83 @@ public final class AdminControlPlaneRegression {
       }
     } finally {
       base = savedBase;
+    }
+  }
+
+  private static void verifyRecentAuditRoleRedaction(SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    for (var name : List.of("admin", "operator", "viewer")) {
+      secrets.put(name, TEST_PASSWORD.toCharArray());
+    }
+    Path tempDir = Files.createTempDirectory("p9-audit-role-redaction-");
+    URI savedBase = base;
+    try (var tempDb = new Database(tempDir.resolve("audit-redaction.db").toString())) {
+      tempDb.applySchema();
+      String rateToken;
+      try (var plane = new AdminControlPlane(tempDb, sessions, 0, secrets, true)) {
+        base = URI.create("http://127.0.0.1:" + plane.port());
+        var admin = login("admin", "SUPER_ADMIN");
+        var operator = login("operator", "GM_OPERATOR");
+        String rateBody =
+            post("/api/gm", admin, "action=rates&key=experience&value=1.5", 200).body();
+        Matcher tokenMatcher = Pattern.compile("\"rollbackToken\":\"([^\"]+)\"").matcher(rateBody);
+        check(tokenMatcher.find(), "rates action returned rollbackToken");
+        rateToken = tokenMatcher.group(1);
+        check(rateToken.startsWith("rb_rate_"), "rollbackToken has rb_rate_ prefix");
+
+        Field gmField = AdminControlPlane.class.getDeclaredField("gm");
+        gmField.setAccessible(true);
+        LiveGmOperator gm = (LiveGmOperator) gmField.get(plane);
+        assertRecentAuditTokenByRole(gm, "VIEWER", rateToken, false);
+        assertRecentAuditTokenByRole(gm, "GM_OPERATOR", rateToken, false);
+        assertRecentAuditTokenByRole(gm, "SUPER_ADMIN", rateToken, true);
+
+        String opAudit = get("/api/view?view=audit", operator, 200).body();
+        check(!opAudit.contains(rateToken), "GM_OPERATOR HTTP audit view omits plaintext token");
+        check(opAudit.contains("\"rollback_token\":\"\""), "GM_OPERATOR HTTP audit view redacts token");
+        String adminAudit = get("/api/view?view=audit", admin, 200).body();
+        check(
+            adminAudit.contains("\"rollback_token\":\"" + rateToken + "\""),
+            "SUPER_ADMIN HTTP audit view retains plaintext token");
+      }
+      var roSecrets = new HashMap<String, char[]>();
+      roSecrets.put("admin", TEST_PASSWORD.toCharArray());
+      try (var readOnly = new AdminControlPlane(tempDb, sessions, 0, roSecrets)) {
+        base = URI.create("http://127.0.0.1:" + readOnly.port());
+        var admin = login("admin", "SUPER_ADMIN");
+        String roAudit = get("/api/view?view=audit", admin, 200).body();
+        check(!roAudit.contains(rateToken), "read-only audit view never exposes SQLite rollback token");
+      }
+    } finally {
+      base = savedBase;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void assertRecentAuditTokenByRole(
+      LiveGmOperator gm, String roleName, String expectedToken, boolean expectVisible)
+      throws Exception {
+    Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+    Object role = Enum.valueOf(roleClass.asSubclass(Enum.class), roleName);
+    Method recentAuditMethod = LiveGmOperator.class.getDeclaredMethod("recentAudit", roleClass);
+    recentAuditMethod.setAccessible(true);
+    List<Map<String, Object>> rows =
+        (List<Map<String, Object>>) recentAuditMethod.invoke(gm, role);
+    Map<String, Object> rateRow =
+        rows.stream()
+            .filter(row -> "rates".equals(row.get("event")) && "experience".equals(row.get("target")))
+            .findFirst()
+            .orElseThrow(() -> new AssertionError("missing rates audit row for " + roleName));
+    Object tokenVal = rateRow.get("rollback_token");
+    if (expectVisible) {
+      check(expectedToken.equals(tokenVal), roleName + " sees real rollback_token");
+      return;
+    }
+    check("".equals(tokenVal), roleName + " receives empty redacted rollback_token, got " + tokenVal);
+    for (Map<String, Object> row : rows) {
+      check(
+          !expectedToken.equals(row.get("rollback_token")),
+          roleName + " must never receive plaintext rollback_token in any row");
     }
   }
 }
