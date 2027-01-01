@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import org.jfzr.data.dao.QuestDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.GameContext;
@@ -26,7 +27,12 @@ import org.jfzr.world.stage.StageWaveView.Binding;
 import org.jfzr.world.stage.StageWaveView.ClearSnapshot;
 
 public final class StageWaveRuntime {
+  private static volatile Consumer<Session> clearProbeDispatcher;
   private volatile ClearSnapshot snapshot;
+
+  public static void setClearProbeDispatcher(Consumer<Session> dispatcher) {
+    clearProbeDispatcher = dispatcher;
+  }
   private final Map<Key, ScheduledFuture<?>> pending = new HashMap<>();
   private final Map<String, Long> events = new HashMap<>();
   private final HashSet<String> emittedLocations = new HashSet<>();
@@ -184,9 +190,27 @@ public final class StageWaveRuntime {
       return;
     }
     var bound = state.binding();
-    objects = new StageObjectTimeline(owner, scripts, () -> current(bound), () -> refresh(bound));
+    objects = new StageObjectTimeline(
+        owner, scripts, () -> current(bound), () -> refresh(bound), () -> onScriptedExpired(bound));
     objects.register(bound.definition().sectors().get(bound.sector()), packets);
     refresh(bound);
+  }
+
+  private void onScriptedExpired(Binding bound) {
+    if (!current(bound)) {
+      return;
+    }
+    var session = bound.owner();
+    Map<String, Integer> deaths = session.stageRoom().combat().defeatedWaveNpcCounts(session);
+    boolean wasBlocked = blocksClear(session, deaths);
+    refresh(bound);
+    if (!wasBlocked || !current(bound) || blocksClear(session, deaths)) {
+      return;
+    }
+    var dispatcher = clearProbeDispatcher;
+    if (dispatcher != null) {
+      dispatcher.accept(session);
+    }
   }
 
   /** 回调捕捉本次实际生成的时间线；早于核实完成或之后重开的房间不能沿用。 */

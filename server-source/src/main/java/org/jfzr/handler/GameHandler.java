@@ -144,6 +144,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         inputCtx.database(),
         session -> org.jfzr.feature.P12EventSessionService.issueCaptchaChallenge(inputCtx, session));
     SocialRuntimeBridge.bind(this);
+    org.jfzr.world.stage.StageWaveRuntime.setClearProbeDispatcher(
+        session -> CombatActionRouter.onScriptedExpiryClearProbe(this, session));
   }
 
   @Override

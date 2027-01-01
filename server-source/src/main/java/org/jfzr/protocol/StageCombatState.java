@@ -358,11 +358,17 @@ public final class StageCombatState {
   }
 
   public synchronized boolean isBossSector() {
-    return sectors.isBossSector();
+    return sectors.isBossSector(null);
   }
 
-  public synchronized boolean isBossSector(Session clientSession) {
-    return sectors.isBossSector(clientSession);
+  public boolean isBossSector(Session clientSession) {
+    if (!detached) {
+      StageCombatCoordinator.requireLiveRoomOwner(this, clientSession);
+      return sectors.isBossSector(clientSession);
+    }
+    synchronized (this) {
+      return sectors.isBossSector(clientSession);
+    }
   }
 
   public synchronized boolean onMonsterDeath(Session clientSession, int inputNpcSerial) {
@@ -377,8 +383,14 @@ public final class StageCombatState {
     return sectors.onActorDestroyed(clientSession, actorSerial);
   }
 
-  public synchronized boolean sendSectorClearProbe(Session clientSession, String reason) {
-    return sectors.sendSectorClearProbe(clientSession, reason);
+  public boolean sendSectorClearProbe(Session clientSession, String reason) {
+    if (!detached) {
+      StageCombatCoordinator.requireLiveRoomOwner(this, clientSession);
+      return sectors.sendSectorClearProbe(clientSession, reason);
+    }
+    synchronized (this) {
+      return sectors.sendSectorClearProbe(clientSession, reason);
+    }
   }
 
   public void resetSectorClear() {
