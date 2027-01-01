@@ -1058,9 +1058,10 @@ public final class PhaseEPvpRaidRegression {
     Map<String, Object> authOv = new LinkedHashMap<>();
     GuildExpeditionService.handlePacket(dao, 401, null,
         new Packet(GuildExpeditionService.OP_GUILD_UPDATE_AUTH, new byte[0]), authOv);
-    check(Boolean.TRUE.equals(authOv.get("zenith.suppressUnresolvedReply"))
-        && !Integer.valueOf(0).equals(authOv.get("Result")),
-        "update auth suppresses fake success");
+    check(!Boolean.TRUE.equals(authOv.get("zenith.suppressUnresolvedReply"))
+        && !Integer.valueOf(0).equals(authOv.get("Result"))
+        && authOv.get("ManagementAuthorityList") != null,
+        "update auth rejects empty payload with explicit reply and authority list");
   }
 
   private static void testPartyMiniGameRealScoring(P12WaveStateDao dao) throws Exception {
