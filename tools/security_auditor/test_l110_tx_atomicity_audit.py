@@ -8,7 +8,9 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import unittest
 
 AUDITOR_DIR = Path(__file__).resolve().parent
@@ -148,6 +150,104 @@ class L110CliReportTest(unittest.TestCase):
             rc_safe = audit.main([str(FIXTURES_DIR / "P3SafeControlsFixture.java"), "--format", "json", "--fail-on", "low"])
         self.assertEqual(rc_safe, 0)
         self.assertEqual(json.loads(buf_safe.getvalue())["total"], 0)
+
+
+class L110UnifiedEngineTest(unittest.TestCase):
+    def test_canonical_cli_fixtures_15_pos_and_20_neg(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="l110_unified_") as tmp:
+            json_out = Path(tmp) / "fixtures_report.json"
+            md_out = Path(tmp) / "fixtures_report.md"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = audit.main([
+                    "--repo",
+                    str(REPO_ROOT),
+                    "--scan-dir",
+                    str(FIXTURES_DIR),
+                    "--json-out",
+                    str(json_out),
+                    "--md-out",
+                    str(md_out),
+                    "--fail-on",
+                    "NONE",
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(json_out.read_text(encoding="utf-8"))
+            pos_hits = {
+                Path(f["file"]).name
+                for f in payload["findings"]
+                if Path(f["file"]).name.startswith("L110Pos")
+            }
+            neg_hits = {
+                Path(f["file"]).name
+                for f in payload["findings"]
+                if Path(f["file"]).name.startswith("L110Neg")
+            }
+            self.assertEqual(len(pos_hits), 15, f"期望 15/15 正样本检出，实际 {sorted(pos_hits)}")
+            self.assertLessEqual(len(neg_hits), 1, f"期望 20 个负样本误报 <= 1，实际 {sorted(neg_hits)}")
+            self.assertFalse(
+                any(Path(f["file"]).name == "P3SafeControlsFixture.java" for f in payload["findings"]),
+                "P3SafeControlsFixture 不应产生误报",
+            )
+            md_text = md_out.read_text(encoding="utf-8")
+            self.assertIn("五类反模式分布", md_text)
+            self.assertIn("资产域风险等级表", md_text)
+
+    def test_canonical_wal_pinning_and_lease_boundary_note(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="l110_wal_") as tmp:
+            tmp_dir = Path(tmp)
+            shutil.copy2(FIXTURES_DIR / "P3WalPinningNestedIoFixture.java", tmp_dir / "P3WalPinningNestedIoFixture.java")
+            report = audit.run_audit(tmp_dir, scan_dir=tmp_dir)
+            manual_hits = [f for f in report["findings"] if f["rule_id"] == audit.RULE_MANUAL_LEAK]
+            self.assertEqual(len(manual_hits), 1)
+            self.assertIn("DatabaseLease", manual_hits[0].get("boundary_note", ""))
+            self.assertIn("sendPacket", manual_hits[0]["message"])
+
+    def test_canonical_lock_order_ratchet_blocks_new_inversion(self) -> None:
+        baseline_path = AUDITOR_DIR / "l110_lock_order_baseline.json"
+        self.assertTrue(baseline_path.is_file())
+        with tempfile.TemporaryDirectory(prefix="l110_ratchet_") as tmp:
+            tmp_dir = Path(tmp)
+            shutil.copy2(FIXTURES_DIR / "P5DirectReversePairFixture.java", tmp_dir / "P5DirectReversePairFixture.java")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = audit.main([
+                    "--repo",
+                    str(tmp_dir),
+                    "--scan-dir",
+                    str(tmp_dir),
+                    "--lock-order-baseline",
+                    str(baseline_path),
+                    "--fail-on",
+                    "NONE",
+                ])
+            self.assertEqual(rc, 1)
+
+    def test_canonical_redline_observation_only_no_recommendation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="l110_redline_") as tmp:
+            tmp_dir = Path(tmp)
+            data_dir = tmp_dir / "server-source" / "src" / "main" / "java" / "org" / "jfzr" / "data"
+            data_dir.mkdir(parents=True)
+            (data_dir / "SampleMigration.java").write_text(
+                "package org.jfzr.data;\n"
+                "public class SampleMigration {\n"
+                "  public static void apply(Database db) throws Exception {\n"
+                "    try (var conn = db.open()) {\n"
+                "      conn.setAutoCommit(false);\n"
+                "      try (var st = conn.createStatement()) {\n"
+                "        st.executeUpdate(\"INSERT INTO meta(k) VALUES('1')\");\n"
+                "      }\n"
+                "      conn.commit();\n"
+                "    }\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            report = audit.run_audit(tmp_dir, scan_dir=data_dir)
+            redline_hits = [f for f in report["findings"] if f["redline"]]
+            self.assertGreater(len(redline_hits), 0)
+            for item in redline_hits:
+                self.assertIsNone(item["recommendation"])
 
 
 if __name__ == "__main__":

@@ -182,9 +182,16 @@ class TestL110TxAtomicityAudit(unittest.TestCase):
         self.assertTrue(
             any(
                 h["rule_id"] == auditor.RULE_DEFERRED_UPGRADE
+                for h in hits_for("StageLicenseRulesImporter.apply")
+            ),
+            "基线漏报: StageLicenseRulesImporter.apply",
+        )
+        self.assertFalse(
+            any(
+                h["rule_id"] == auditor.RULE_DEFERRED_UPGRADE
                 for h in hits_for("RelationBuilder.buildDerived")
             ),
-            "基线漏报: RelationBuilder.buildDerived",
+            "已迁移至 WriteTxn 的 RelationBuilder.buildDerived 不应误报 DEFERRED 写升级",
         )
         self.assertTrue(
             any(

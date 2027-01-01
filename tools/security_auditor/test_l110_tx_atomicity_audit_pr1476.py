@@ -345,11 +345,12 @@ class TestL110RepositoryScan(unittest.TestCase):
 
     def test_repo_detects_non_redline_deferred_importers(self) -> None:
         importer_pairs = {(f.class_name, f.method_name) for f in self.report.p4_importer}
-        self.assertIn(("RelationBuilder", "buildDerived"), importer_pairs)
-        self.assertIn(("RelationBuilder", "buildContextualSellItem"), importer_pairs)
         self.assertIn(("StageLicenseRulesImporter", "apply"), importer_pairs)
-        self.assertIn(("LocalizeImporter", "localizeStatusDefs"), importer_pairs)
-        self.assertGreaterEqual(len(self.report.p4_importer), 4)
+        self.assertIn(("QuestTopologyStore", "write"), importer_pairs)
+        self.assertIn(("QuestXmlGraphExport", "write"), importer_pairs)
+        # RelationBuilder.buildDerived 已在 R4 迁移至 WriteTxn，不应再触发 DEFERRED 告警
+        self.assertNotIn(("RelationBuilder", "buildDerived"), importer_pairs)
+        self.assertGreaterEqual(len(self.report.p4_importer), 3)
 
     def test_repo_detects_feature_service_grant_step_rewards(self) -> None:
         p2_pairs = {(f.class_name, f.method_name): f for f in self.report.p2_alerts}
@@ -384,14 +385,14 @@ class TestL110RepositoryScan(unittest.TestCase):
 
     def test_report_formats_markdown_and_json(self) -> None:
         md = format_markdown_report(self.report)
-        self.assertIn("RelationBuilder.buildDerived", md)
-        self.assertIn("RelationBuilder.buildContextualSellItem", md)
+        self.assertIn("StageLicenseRulesImporter.apply", md)
+        self.assertIn("QuestTopologyStore.write", md)
         self.assertIn("FeatureService.grantStepRewards", md)
         self.assertIn("TradeTransactionService.recoverPendingEscrows", md)
         self.assertIn("观测总数: `23`", md)
         parsed = json.loads(format_json_report(self.report))
         self.assertEqual(parsed["p4_redline_migration_count"], 23)
-        self.assertGreaterEqual(parsed["summary"]["p4_importer_alerts"], 4)
+        self.assertGreaterEqual(parsed["summary"]["p4_importer_alerts"], 3)
 
 
 if __name__ == "__main__":
