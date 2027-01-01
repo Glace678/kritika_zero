@@ -30,6 +30,7 @@ public final class L130CharacterCaseInsensitiveLoginTest {
       require(account != null && account.id() > 0, "创建混合大小写账号 AliceUser 失败");
 
       verifyCreateAndLookup(characterDao, account.id());
+      verifySixNormalizedLoginEntries(db, accountDao, characterDao);
       verifyLifecycleAndPurge(db, characterDao);
       verifyNullAndBlankInputs(characterDao);
       verifyQueryPlanUsesIndex(db);
@@ -71,6 +72,64 @@ public final class L130CharacterCaseInsensitiveLoginTest {
     // 确认角色名 ch.name 保持原有大小写敏感语义
     require(dao.findByName("aliceuser", "heroalpha") == null, "角色名匹配不应变为大小写不敏感");
     require(dao.findByLoginAndName("ALICEUSER", "herobeta") == null, "findByLoginAndName 角色名应保持大小写敏感");
+  }
+
+  private static void verifySixNormalizedLoginEntries(
+      Database db, AccountDao accountDao, CharacterDao dao) throws SQLException {
+    AccountDao.Account mixed = accountDao.findOrCreate("MixedCaseAcc", "pw");
+    AccountDao.Account peer = accountDao.findOrCreate("PeerAcc", "pw");
+    require(mixed != null && peer != null, "创建 MixedCaseAcc / PeerAcc 失败");
+
+    CharacterDao.Character hero = dao.create(mixed.id(), 0, "Hero", 1);
+    CharacterDao.Character blankActive = dao.create(mixed.id(), 1, "BlankActive", 1);
+    require(hero != null && blankActive != null, "创建测试角色 Hero / BlankActive 失败");
+    setDeleteAt(db, blankActive.id(), "   ");
+
+    String[] variants = {"mixedcaseacc", "MIXEDCASEACC", "  mIxEdCaSeAcC  "};
+    for (String login : variants) {
+      require(dao.isActiveOwned(login, hero.id()), "isActiveOwned 应对活跃角色返回 true: " + login);
+      require(
+          dao.isActiveOwned(login, blankActive.id()),
+          "isActiveOwned 应对空白 delete_at 活跃角色返回 true: " + login);
+    }
+
+    // 活跃态全服大小写查重
+    require(dao.nameExists("PeerAcc", "hErO"), "nameExists(peer, hErO) 应命中活跃角色 Hero");
+    require(dao.nameExistsForAccount(peer.id(), "hErO"), "nameExistsForAccount(peer, hErO) 应命中活跃角色 Hero");
+
+    // 扩展槽位：p12_cashshop_entitlement
+    try (var conn = db.open(); var st = conn.createStatement()) {
+      st.executeUpdate(
+          "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement("
+              + "character_id INTEGER NOT NULL, product_key TEXT NOT NULL, quantity INTEGER NOT NULL)");
+      st.executeUpdate(
+          "INSERT INTO p12_cashshop_entitlement(character_id, product_key, quantity) VALUES("
+              + hero.id()
+              + ", 'premium_player_slot', 2)");
+    }
+    for (String login : variants) {
+      require(
+          dao.maxCharacterSlots(login) == CharacterDao.MAX_ROLE_PER_ACCOUNT + 2,
+          "maxCharacterSlots(" + login + ") 应返回 10");
+    }
+
+    // markDeleted -> findPendingDeletedByLoginAndName -> 同账号/跨账号查重 -> restore
+    require(dao.markDeleted("MIXEDCASEACC", "Hero"), "markDeleted 应支持混写登录名");
+    for (String login : variants) {
+      require(!dao.isActiveOwned(login, hero.id()), "软删后 isActiveOwned 应返回 false: " + login);
+      CharacterDao.Character pending = dao.findPendingDeletedByLoginAndName(login, "Hero");
+      require(pending != null && pending.id() == hero.id(), "findPendingDeletedByLoginAndName 应命中 Hero: " + login);
+      require(
+          dao.findPendingDeletedByLoginAndName(login, "hero") == null,
+          "findPendingDeletedByLoginAndName 角色名应保持大小写敏感");
+      require(dao.nameExists(login, "hErO"), "软删冷静期内同账号 nameExists(login, hErO) 应为 true");
+    }
+    require(dao.nameExistsForAccount(mixed.id(), "hErO"), "软删冷静期内同账号 nameExistsForAccount 应为 true");
+    require(!dao.nameExists("PeerAcc", "hErO"), "软删冷静期内跨账号 nameExists(peer, hErO) 应为 false");
+    require(!dao.nameExistsForAccount(peer.id(), "hErO"), "软删冷静期内跨账号 nameExistsForAccount 应为 false");
+
+    require(dao.restore("  mIxEdCaSeAcC  ", "Hero"), "restore 应支持混写带空白登录名");
+    require(dao.isActiveOwned("mixedcaseacc", hero.id()), "恢复后 isActiveOwned 应回到 true");
   }
 
   private static void verifyLifecycleAndPurge(Database db, CharacterDao dao) throws SQLException {
@@ -128,7 +187,7 @@ public final class L130CharacterCaseInsensitiveLoginTest {
     String joinPlan =
         explainPlan(
             db,
-            "SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = ?",
+            "SELECT ch.id FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE LOWER(a.login) = LOWER(?)",
             "aliceuser");
     require(
         joinPlan.contains("idx_account_login_nocase"),
