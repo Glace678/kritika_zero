@@ -127,10 +127,9 @@ final class BankItemTransfers {
       Connection connection, long characterId, int tab, int slot) throws SQLException {
     boolean hasExpire = hasTableColumn(connection, "character_inventory", "expire_time");
     boolean hasIsBound = hasTableColumn(connection, "character_inventory", "is_bound");
-    boolean hasSerial = hasTableColumn(connection, "character_inventory", "item_serial");
     String expireCol = hasExpire ? "expire_time" : "NULL";
     String isBoundCol = hasIsBound ? "COALESCE(is_bound,0)" : "0";
-    String serialCol = hasSerial ? "COALESCE(item_serial,0)" : "0";
+    String serialCol = inventoryItemSerialExpr(connection);
     String sql =
         "SELECT id,slot_index,tab,item_row_id,item_id,stack_count,equipped,"
             + "COALESCE(option_choice,''),COALESCE(enhance_level,0),COALESCE(grade,''),"
@@ -159,7 +158,7 @@ final class BankItemTransfers {
         return buildDepositSource(
             connection,
             bag,
-            rows.getLong(13),
+            rows.getLong(14),
             rows.getInt(9),
             rows.getString(10),
             rows.getDouble(11),
@@ -869,13 +868,25 @@ final class BankItemTransfers {
     }
   }
 
+  private static String inventoryItemSerialExpr(Connection connection) throws SQLException {
+    if (!hasTableColumn(connection, "character_inventory", "item_serial")) {
+      return "0";
+    }
+    if (hasTableColumn(connection, "character_inventory", "item_serial_hi")) {
+      return "((COALESCE(item_serial,0) & 4294967295) | (COALESCE(item_serial_hi,0) << 32))";
+    }
+    return "(COALESCE(item_serial,0) & 4294967295)";
+  }
+
   private static long readInventoryItemSerial(
       Connection connection, long characterId, long instanceId) throws SQLException {
-    if (!hasTableColumn(connection, "character_inventory", "item_serial")) {
+    String serialExpr = inventoryItemSerialExpr(connection);
+    if ("0".equals(serialExpr)) {
       return 0L;
     }
-    try (var query = connection.prepareStatement(
-        "SELECT COALESCE(item_serial,0) FROM character_inventory WHERE id=? AND character_id=?")) {
+    String sql =
+        "SELECT " + serialExpr + " FROM character_inventory WHERE id=? AND character_id=?";
+    try (var query = connection.prepareStatement(sql)) {
       query.setLong(1, instanceId);
       query.setLong(2, characterId);
       try (var rows = query.executeQuery()) {

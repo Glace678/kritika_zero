@@ -30,6 +30,7 @@ public final class BankExtendedAttributesRegression {
   public static void main(String[] args) throws Exception {
     verifyFullRoundTripAndSharedTransfer();
     verifyGivenNameOnlyGuards();
+    verifyGivenNameSerialIndexAnd64BitRoundTrip();
     verifyUnconditionalPityGuard();
     verifyConcurrencyRollbackAndReplay();
     verifyLegacySchemaWithoutItemSerial();
@@ -321,6 +322,7 @@ public final class BankExtendedAttributesRegression {
               enhance_level INTEGER NOT NULL DEFAULT 0,
               option_choice TEXT DEFAULT '',
               expire_time TEXT,
+              is_bound INTEGER NOT NULL DEFAULT 0,
               tab INTEGER NOT NULL DEFAULT 0
           )
           """);
@@ -693,7 +695,8 @@ public final class BankExtendedAttributesRegression {
       throws SQLException {
     try (Connection conn = db.open();
         var ps = conn.prepareStatement(
-            "SELECT COALESCE(item_serial,0) FROM character_inventory WHERE id=? AND character_id=?")) {
+            "SELECT ((COALESCE(item_serial,0) & 4294967295) | (COALESCE(item_serial_hi,0) << 32)) "
+                + "FROM character_inventory WHERE id=? AND character_id=?")) {
       ps.setLong(1, instanceId);
       ps.setLong(2, charId);
       try (var rs = ps.executeQuery()) {
@@ -793,6 +796,160 @@ public final class BankExtendedAttributesRegression {
           "plain withdraw merged onto given-name-only bag slot");
     } finally {
       deleteTempDb(tmpDir, dbPath);
+    }
+  }
+
+  private static void verifyGivenNameSerialIndexAnd64BitRoundTrip() throws Exception {
+    Path tmpDir = Files.createTempDirectory("bank-given-name-64bit-");
+    Path dbPath = tmpDir.resolve("bank-given-name-64bit.db");
+    int lowSigned = 0x80000042;
+    long serial64Equip = (3L << 32) | (lowSigned & 0xFFFFFFFFL);
+    long serial64Stack = (5L << 32) | 0x00002710L;
+    try (Database db = openDb(dbPath, true)) {
+      setupFullSchema(db);
+      seedGivenName64BitFixtures(db, lowSigned, serial64Equip, serial64Stack);
+      var bank = new BankService(db);
+      verifyBoundAndUnboundGivenNameEquip(db, bank);
+      verify64BitGivenNameEquipAndStack(db, bank, serial64Equip, serial64Stack);
+    } finally {
+      deleteTempDb(tmpDir, dbPath);
+    }
+  }
+
+  private static void seedGivenName64BitFixtures(
+      Database db, int lowSigned, long serial64Equip, long serial64Stack) throws Exception {
+    try (Connection conn = db.open(); var st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login,password_hash) VALUES(10,'given_64bit','')");
+      st.execute(
+          "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,gold) "
+              + "VALUES(101,10,0,'Alpha',1,70,50000)");
+      st.execute(
+          """
+          INSERT INTO ItemInfo(row_id,Id,BindType,InventoryTab,MaxStackCount) VALUES
+            (6,'Eq_Boe_Blade','BIND_ON_EQUIP','EQUIPMENT_TAB',10),
+            (7,'Mat_Stackable','NONE','MATERIAL_TAB',99)
+          """);
+      st.execute(
+          """
+          INSERT INTO character_inventory(id,character_id,item_serial,item_serial_hi,item_row_id,
+              item_id,tab,slot_index,stack_count,equipped,enhance_level,grade,durability,
+              option_choice,expire_time,is_bound) VALUES
+            (5001,101,9201,0,6,'Eq_Boe_Blade',0,1,1,0,0,'EPIC',100.0,'',NULL,0),
+            (5002,101,9202,0,6,'Eq_Boe_Blade',0,2,1,0,0,'EPIC',100.0,'',NULL,1),
+            (5003,101,%d,3,6,'Eq_Boe_Blade',0,3,1,0,0,'EPIC',100.0,'',NULL,0),
+            (5004,101,9204,0,6,'Eq_Boe_Blade',0,4,1,0,0,'EPIC',100.0,'',NULL,0),
+            (5005,101,10000,5,7,'Mat_Stackable',3,5,5,0,0,'COMMON',0,'',NULL,0),
+            (5006,101,9206,0,7,'Mat_Stackable',3,6,5,0,0,'COMMON',0,'',NULL,0)
+          """.formatted(lowSigned));
+      st.execute(
+          """
+          INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) VALUES
+            (101,1,'干扰序列1',1700000200),
+            (101,9201,'未绑定冠名刃',1700000201),
+            (101,9202,'已绑定冠名刃',1700000202),
+            (101,%d,'六十四位星辰剑',1700000203),
+            (101,%d,'六十四位冠名材料',1700000204)
+          """.formatted(serial64Equip, serial64Stack));
+    }
+  }
+
+  private static void verifyBoundAndUnboundGivenNameEquip(Database db, BankService bank)
+      throws Exception {
+    String snapUnbound = captureAllExtState(db, CHAR_A, 5001L);
+    String snapBound = captureAllExtState(db, CHAR_A, 5002L);
+    bank.putItem(CHAR_A, 0, 4, 1, 0, 0, 0);
+    expectReject(
+        () -> bank.putItem(CHAR_A, 0, 1, 1, 0, 0, 0),
+        "unbound given-name-only equip merged onto plain bank slot");
+
+    var depUnbound = bank.putItem(CHAR_A, 0, 1, 1, 0, 0, 1);
+    require(depUnbound.bankAfter().isBound() == 0, "unbound equip changed is_bound");
+    require(
+        countBankExtAttr(db, depUnbound.bankAfter().id(), "p12_equipment_given_name") == 1,
+        "unbound given-name-only equip missing bank ext row");
+    require(countGivenName(db, CHAR_A, 9201L) == 0, "unbound given_name orphan after deposit");
+
+    var depBound = bank.putItem(CHAR_A, 0, 2, 1, 0, 0, 2);
+    require(depBound.bankAfter().isBound() == 1, "bound equip lost is_bound=1");
+    require(
+        countBankExtAttr(db, depBound.bankAfter().id(), "p12_equipment_given_name") == 1,
+        "bound given-name-only equip missing bank ext row");
+    require(countGivenName(db, CHAR_A, 9202L) == 0, "bound given_name orphan after deposit");
+    require(countGivenName(db, CHAR_A, 1L) == 1, "decoy item_serial=1 row was erroneously deleted");
+
+    var wdUnbound = bank.takeItem(CHAR_A, 0, 0, 1, 1, 0, 11);
+    require(
+        captureAllExtState(db, CHAR_A, wdUnbound.bagAfter().id()).equals(snapUnbound),
+        "unbound given-name-only equip restore mismatch");
+    require(readBagIsBound(db, CHAR_A, wdUnbound.bagAfter().id()) == 0, "unbound is_bound drift");
+
+    var wdBound = bank.takeItem(CHAR_A, 0, 0, 2, 1, 0, 12);
+    require(
+        captureAllExtState(db, CHAR_A, wdBound.bagAfter().id()).equals(snapBound),
+        "bound given-name-only equip restore mismatch");
+    require(readBagIsBound(db, CHAR_A, wdBound.bagAfter().id()) == 1, "bound is_bound drift");
+  }
+
+  private static void verify64BitGivenNameEquipAndStack(
+      Database db, BankService bank, long serial64Equip, long serial64Stack) throws Exception {
+    String snapEquip64 = captureAllExtState(db, CHAR_A, 5003L);
+    String snapStack64 = captureAllExtState(db, CHAR_A, 5005L);
+    expectReject(
+        () -> bank.putItem(CHAR_A, 0, 3, 1, 0, 0, 0),
+        "64-bit given-name-only equip merged onto plain bank slot");
+    expectReject(
+        () -> bank.putItem(CHAR_A, 3, 5, 2, 0, 0, 4),
+        "partial deposit of 64-bit given-name-only stack");
+    bank.putItem(CHAR_A, 3, 6, 5, 0, 0, 5);
+    expectReject(
+        () -> bank.putItem(CHAR_A, 3, 5, 5, 0, 0, 5),
+        "64-bit given-name-only stack merged onto plain bank slot");
+
+    var depEquip = bank.putItem(CHAR_A, 0, 3, 1, 0, 0, 3);
+    require(
+        countBankExtAttr(db, depEquip.bankAfter().id(), "p12_equipment_given_name") == 1,
+        "64-bit equip missing p12_equipment_given_name snapshot");
+    require(countGivenName(db, CHAR_A, serial64Equip) == 0, "64-bit equip given_name orphan");
+
+    var depStack = bank.putItem(CHAR_A, 3, 5, 5, 0, 0, 4);
+    require(
+        countBankExtAttr(db, depStack.bankAfter().id(), "p12_equipment_given_name") == 1,
+        "64-bit stack missing p12_equipment_given_name snapshot");
+    require(countGivenName(db, CHAR_A, serial64Stack) == 0, "64-bit stack given_name orphan");
+
+    var wdEquip = bank.takeItem(CHAR_A, 0, 0, 3, 1, 0, 13);
+    require(
+        captureAllExtState(db, CHAR_A, wdEquip.bagAfter().id()).equals(snapEquip64),
+        "64-bit equip given_name restore mismatch");
+    var wdStack = bank.takeItem(CHAR_A, 0, 0, 4, 5, 3, 14);
+    require(
+        captureAllExtState(db, CHAR_A, wdStack.bagAfter().id()).equals(snapStack64),
+        "64-bit stack given_name restore mismatch");
+    require(countRows(db, "p8_bank_item_ext_attr") == 0, "64-bit ext snapshot not empty");
+  }
+
+  private static int countBankExtAttr(Database db, long bankItemId, String attrTable)
+      throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM p8_bank_item_ext_attr WHERE bank_item_id=? AND attr_table=?")) {
+      ps.setLong(1, bankItemId);
+      ps.setString(2, attrTable);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int readBagIsBound(Database db, long charId, long instanceId) throws SQLException {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement(
+            "SELECT COALESCE(is_bound,0) FROM character_inventory WHERE id=? AND character_id=?")) {
+      ps.setLong(1, instanceId);
+      ps.setLong(2, charId);
+      try (var rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : -1;
+      }
     }
   }
 
