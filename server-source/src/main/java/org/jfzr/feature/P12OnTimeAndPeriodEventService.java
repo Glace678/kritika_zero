@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
+import java.util.function.Function;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
@@ -24,6 +25,10 @@ import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L083_PeriodEventRolloverGuard;
+import org.jfzr.redteam.guards.L086_OnTimeStateGuard;
+import org.jfzr.redteam.guards.L086_OnTimeStateGuard.ActivationResolution;
+import org.jfzr.redteam.guards.L086_OnTimeStateGuard.DisconnectPauseResolution;
 
 /** Independent state machine and reward service for the 9 Wave 5 OnTime/Period/Effective event routes. */
 public final class P12OnTimeAndPeriodEventService {
@@ -42,6 +47,7 @@ public final class P12OnTimeAndPeriodEventService {
 
   private static final String TABLE_ONTIME = "p12_event_ontime_state";
   private static final String TABLE_REWARD_CFG = "p12_event_reward_config";
+  private static final String COL_BUSINESS_DAY = "business_day_cst";
 
   private static final String DDL_ONTIME =
       "CREATE TABLE IF NOT EXISTS p12_event_ontime_state ("
@@ -50,7 +56,12 @@ public final class P12OnTimeAndPeriodEventService {
           + "status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK(status IN ('ACTIVE','PAUSED','REMOVED')), "
           + "started_at_ms INTEGER NOT NULL DEFAULT 0 CHECK(started_at_ms >= 0), "
           + "accumulated_seconds INTEGER NOT NULL DEFAULT 0 CHECK(accumulated_seconds >= 0), "
-          + "updated_at INTEGER NOT NULL, PRIMARY KEY (character_id, event_key))";
+          + "updated_at INTEGER NOT NULL, "
+          + "business_day_cst TEXT NOT NULL DEFAULT '', "
+          + "PRIMARY KEY (character_id, event_key))";
+
+  private static final String DDL_ADD_BUSINESS_DAY_COL =
+      "ALTER TABLE p12_event_ontime_state ADD COLUMN business_day_cst TEXT NOT NULL DEFAULT ''";
 
   private static final String DDL_CLAIM =
       "CREATE TABLE IF NOT EXISTS p12_event_period_claim ("
@@ -78,15 +89,23 @@ public final class P12OnTimeAndPeriodEventService {
 
   public record OnTimeState(
       int characterId, String eventKey, String eventKind, String status,
-      long startedAtMs, long accumulatedSeconds, long updatedAt) {}
+      long startedAtMs, long accumulatedSeconds, long updatedAt, String businessDayCst) {
+    public OnTimeState(
+        int characterId, String eventKey, String eventKind, String status,
+        long startedAtMs, long accumulatedSeconds, long updatedAt) {
+      this(characterId, eventKey, eventKind, status, startedAtMs, accumulatedSeconds, updatedAt, "");
+    }
+  }
 
   public record EventRewardConfig(
       String eventKey, int rewardTier, String itemId, int itemCount, long goldAmount, int minOnlineSeconds) {}
 
   private record EventRequest(String eventKey, int rewardTier, boolean valid) {}
 
-  private record GrantSync(boolean goldUpdated, List<P12StockSaveBridge.InventorySlotSync> slots) {
-    static final GrantSync NONE = new GrantSync(false, List.of());
+  private record GrantSync(
+      boolean accepted, boolean goldUpdated, List<P12StockSaveBridge.InventorySlotSync> slots) {
+    static final GrantSync NONE = new GrantSync(true, false, List.of());
+    static final GrantSync REJECTED = new GrantSync(false, false, List.of());
   }
 
   public P12OnTimeAndPeriodEventService() {
@@ -121,6 +140,11 @@ public final class P12OnTimeAndPeriodEventService {
       stmt.execute(DDL_ONTIME);
       stmt.execute(DDL_CLAIM);
       stmt.execute(DDL_REWARD_CFG);
+    }
+    if (!TradeModels.columnExists(connection, TABLE_ONTIME, COL_BUSINESS_DAY)) {
+      try (Statement stmt = connection.createStatement()) {
+        stmt.execute(DDL_ADD_BUSINESS_DAY_COL);
+      }
     }
   }
 
@@ -197,12 +221,52 @@ public final class P12OnTimeAndPeriodEventService {
     return true;
   }
 
+  public static int onDisconnect(P12WaveStateDao stateDao, int characterId) {
+    return DEFAULT_INSTANCE.pauseActiveOnDisconnect(stateDao, characterId);
+  }
+
+  public int pauseActiveOnDisconnect(P12WaveStateDao stateDao, int characterId) {
+    if (stateDao == null || stateDao.database() == null || characterId <= 0) {
+      return 0;
+    }
+    return stateDao.runAtomic(true, conn -> pauseActiveOnDisconnectInTx(conn, characterId));
+  }
+
+  private int pauseActiveOnDisconnectInTx(Connection conn, int characterId) throws SQLException {
+    if (!TradeModels.tableExists(conn, TABLE_ONTIME)) {
+      return 0;
+    }
+    boolean hasBusinessDayCol = TradeModels.columnExists(conn, TABLE_ONTIME, COL_BUSINESS_DAY);
+    List<OnTimeState> activeStates = selectActiveStates(conn, characterId, hasBusinessDayCol);
+    if (activeStates.isEmpty()) {
+      return 0;
+    }
+    long txNow = clock.millis();
+    String currentDay = L086_OnTimeStateGuard.resolveCstBusinessDay(txNow);
+    for (OnTimeState state : activeStates) {
+      DisconnectPauseResolution paused = L086_OnTimeStateGuard.computeDisconnectPause(
+          state.status(),
+          state.startedAtMs(),
+          state.accumulatedSeconds(),
+          effectiveUpdatedAt(state),
+          currentDay,
+          txNow,
+          businessDayResolverFor(state));
+      updatePausedStateOnDisconnect(conn, state, paused, currentDay, hasBusinessDayCol);
+    }
+    return activeStates.size();
+  }
+
   public OnTimeState loadStateReadOnly(P12WaveStateDao stateDao, int characterId, String eventKey) {
     if (stateDao == null || stateDao.database() == null || characterId <= 0 || !isValidKey(eventKey)) {
       return null;
     }
     try (Connection conn = stateDao.database().open()) {
-      return TradeModels.tableExists(conn, TABLE_ONTIME) ? selectState(conn, characterId, eventKey) : null;
+      if (!TradeModels.tableExists(conn, TABLE_ONTIME)) {
+        return null;
+      }
+      boolean hasBusinessDayCol = TradeModels.columnExists(conn, TABLE_ONTIME, COL_BUSINESS_DAY);
+      return selectState(conn, characterId, eventKey, hasBusinessDayCol);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to read p12_event_ontime_state", failure);
     }
@@ -212,23 +276,38 @@ public final class P12OnTimeAndPeriodEventService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
       String defaultKind, boolean preserveOnTimeKind) {
     EventRequest req = parseRequest(packet.body(), false);
-    long now = clock.millis();
-    if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventKey(), now)) {
+    long preNow = clock.millis();
+    if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventKey(), preNow)) {
       overrides.put("Result", RESULT_REJECTED);
       return;
     }
     ensureSchema(stateDao);
-    stateDao.runAtomic(true, conn -> {
-      OnTimeState prev = selectState(conn, characterId, req.eventKey());
-      long started = (prev != null && "ACTIVE".equals(prev.status()) && prev.startedAtMs() > 0L)
-          ? prev.startedAtMs() : now;
-      long acc = prev == null ? 0L : prev.accumulatedSeconds();
-      String kind = (preserveOnTimeKind && prev != null && "ONTIME".equals(prev.eventKind()))
-          ? "ONTIME" : defaultKind;
-      upsertState(conn, characterId, req.eventKey(), kind, "ACTIVE", started, acc, now);
-      return Boolean.TRUE;
-    });
-    overrides.put("Result", RESULT_OK);
+    try {
+      stateDao.runAtomic(true, conn -> {
+        long txNow = clock.millis();
+        L083_PeriodEventRolloverGuard.requireEventActiveInTx(conn, req.eventKey(), txNow);
+        String currentDay = L086_OnTimeStateGuard.resolveCstBusinessDay(txNow);
+        OnTimeState prev = selectState(conn, characterId, req.eventKey(), true);
+        long prevAcc = (prev == null || L086_OnTimeStateGuard.STATUS_REMOVED.equals(prev.status()))
+            ? 0L : prev.accumulatedSeconds();
+        ActivationResolution next = L086_OnTimeStateGuard.resolveActivation(
+            prev == null ? null : prev.status(),
+            prev == null ? 0L : prev.startedAtMs(),
+            prevAcc,
+            effectiveUpdatedAt(prev),
+            txNow,
+            currentDay,
+            businessDayResolverFor(prev));
+        String kind = (preserveOnTimeKind && prev != null && "ONTIME".equals(prev.eventKind()))
+            ? "ONTIME" : defaultKind;
+        upsertState(conn, characterId, req.eventKey(), kind, next.status(),
+            next.startedAtMs(), next.accumulatedSeconds(), next.updatedAtMs(), currentDay);
+        return Boolean.TRUE;
+      });
+      overrides.put("Result", RESULT_OK);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", RESULT_REJECTED);
+    }
   }
 
   private void handleRequestOnTimeEvents(
@@ -257,8 +336,8 @@ public final class P12OnTimeAndPeriodEventService {
       return;
     }
     ensureSchema(stateDao);
-    long now = clock.millis();
-    boolean removed = stateDao.runAtomic(true, conn -> removeStateInTx(conn, characterId, req.eventKey(), now));
+    boolean removed = stateDao.runAtomic(
+        true, conn -> removeStateInTx(conn, characterId, req.eventKey(), clock.millis()));
     overrides.put("Result", removed ? RESULT_OK : RESULT_REJECTED);
     if (replyEventId) {
       overrides.put("EventId", removed ? req.eventKey() : "");
@@ -269,17 +348,25 @@ public final class P12OnTimeAndPeriodEventService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
       boolean endKeepConnection) {
     EventRequest req = parseRequest(packet.body(), true);
-    long now = clock.millis();
-    if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventKey(), now)) {
+    long preNow = clock.millis();
+    if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventKey(), preNow)) {
       overrides.put("Result", RESULT_REJECTED);
       return;
     }
     ensureSchema(stateDao);
-    String businessDay = DailyGrants.businessDay(clock.instant()).toString();
     try {
-      GrantSync sync = stateDao.runAtomic(true, conn -> endKeepConnection
-          ? endKeepConnectionInTx(conn, characterId, req.eventKey(), req.rewardTier(), businessDay, now)
-          : claimRewardInTx(conn, characterId, req.eventKey(), req.rewardTier(), businessDay, now));
+      GrantSync sync = stateDao.runAtomic(true, conn -> {
+        long txNow = clock.millis();
+        L083_PeriodEventRolloverGuard.requireEventActiveInTx(conn, req.eventKey(), txNow);
+        String businessDay = L086_OnTimeStateGuard.resolveCstBusinessDay(txNow);
+        return endKeepConnection
+            ? endKeepConnectionInTx(conn, characterId, req.eventKey(), req.rewardTier(), businessDay, txNow)
+            : claimRewardInTx(conn, characterId, req.eventKey(), req.rewardTier(), businessDay, txNow);
+      });
+      if (!sync.accepted()) {
+        overrides.put("Result", RESULT_REJECTED);
+        return;
+      }
       overrides.put("Result", RESULT_OK);
       applySyncOverrides(overrides, sync);
     } catch (BusinessRejectionException rejected) {
@@ -288,36 +375,62 @@ public final class P12OnTimeAndPeriodEventService {
   }
 
   private GrantSync endKeepConnectionInTx(
-      Connection conn, int characterId, String eventKey, int rewardTier, String businessDay, long now)
+      Connection conn, int characterId, String eventKey, int rewardTier, String businessDay, long txNow)
       throws SQLException {
-    OnTimeState prev = selectState(conn, characterId, eventKey);
-    if (prev == null || !"ACTIVE".equals(prev.status()) || prev.startedAtMs() <= 0L) {
+    OnTimeState prev = selectState(conn, characterId, eventKey, true);
+    if (prev == null || !L086_OnTimeStateGuard.STATUS_ACTIVE.equals(prev.status()) || prev.startedAtMs() <= 0L) {
       throw new BusinessRejectionException("no active keep-connection session");
     }
-    long totalSec = computeEffectiveOnlineSeconds(prev, now);
-    upsertState(conn, characterId, eventKey, prev.eventKind(), "PAUSED", 0L, totalSec, now);
+    long monotonicNow = Math.max(txNow, effectiveUpdatedAt(prev));
+    if (!businessDay.equals(resolveStoredBusinessDay(prev))) {
+      upsertState(conn, characterId, eventKey, prev.eventKind(),
+          L086_OnTimeStateGuard.STATUS_PAUSED, 0L, 0L, monotonicNow, businessDay);
+      return GrantSync.REJECTED;
+    }
+    long totalSec = L086_OnTimeStateGuard.computeDayScopedEffectiveSeconds(
+        prev.status(), prev.startedAtMs(), prev.accumulatedSeconds(),
+        effectiveUpdatedAt(prev), businessDay, monotonicNow, businessDayResolverFor(prev));
+    upsertState(conn, characterId, eventKey, prev.eventKind(),
+        L086_OnTimeStateGuard.STATUS_PAUSED, 0L, totalSec, monotonicNow, businessDay);
     EventRewardConfig reward = selectRewardConfig(conn, eventKey, rewardTier);
     if (reward == null || totalSec < reward.minOnlineSeconds()) {
       return GrantSync.NONE;
     }
-    if (!tryInsertClaimRow(conn, characterId, reward, businessDay, now)) {
+    if (!tryInsertClaimRow(conn, characterId, reward, businessDay, monotonicNow)) {
       return GrantSync.NONE;
     }
     return deliverRewardInTx(conn, characterId, reward);
   }
 
   private GrantSync claimRewardInTx(
-      Connection conn, int characterId, String eventKey, int rewardTier, String businessDay, long now)
+      Connection conn, int characterId, String eventKey, int rewardTier, String businessDay, long txNow)
       throws SQLException {
     EventRewardConfig reward = selectRewardConfig(conn, eventKey, rewardTier);
     if (reward == null) {
       throw new BusinessRejectionException("missing configured reward for " + eventKey);
     }
-    if (reward.minOnlineSeconds() > 0
-        && computeEffectiveOnlineSeconds(selectState(conn, characterId, eventKey), now) < reward.minOnlineSeconds()) {
-      throw new BusinessRejectionException("online duration below threshold");
+    OnTimeState prev = selectState(conn, characterId, eventKey, true);
+    if (prev != null && L086_OnTimeStateGuard.STATUS_REMOVED.equals(prev.status())) {
+      throw new BusinessRejectionException("event removed for " + eventKey);
     }
-    if (!tryInsertClaimRow(conn, characterId, reward, businessDay, now)) {
+    if (reward.minOnlineSeconds() > 0) {
+      if (prev == null) {
+        throw new BusinessRejectionException("missing on-time state for " + eventKey);
+      }
+      if (!businessDay.equals(resolveStoredBusinessDay(prev))) {
+        long monotonicNow = Math.max(txNow, effectiveUpdatedAt(prev));
+        upsertState(conn, characterId, eventKey, prev.eventKind(),
+            L086_OnTimeStateGuard.STATUS_PAUSED, 0L, 0L, monotonicNow, businessDay);
+        return GrantSync.REJECTED;
+      }
+      long effectiveSec = L086_OnTimeStateGuard.computeDayScopedEffectiveSeconds(
+          prev.status(), prev.startedAtMs(), prev.accumulatedSeconds(),
+          effectiveUpdatedAt(prev), businessDay, txNow, businessDayResolverFor(prev));
+      if (effectiveSec < reward.minOnlineSeconds()) {
+        throw new BusinessRejectionException("online duration below threshold");
+      }
+    }
+    if (!tryInsertClaimRow(conn, characterId, reward, businessDay, txNow)) {
       throw new BusinessRejectionException("already claimed on business day " + businessDay);
     }
     return deliverRewardInTx(conn, characterId, reward);
@@ -333,36 +446,45 @@ public final class P12OnTimeAndPeriodEventService {
             reward.itemId(),
             reward.itemCount(),
             "inventory full for event reward");
-    return new GrantSync(granted.goldUpdated(), granted.syncedSlots());
+    return new GrantSync(true, granted.goldUpdated(), granted.syncedSlots());
   }
 
-  private static boolean removeStateInTx(Connection conn, int characterId, String eventKey, long now)
+  private static boolean removeStateInTx(Connection conn, int characterId, String eventKey, long txNow)
       throws SQLException {
-    OnTimeState prev = selectState(conn, characterId, eventKey);
-    if (prev == null || "REMOVED".equals(prev.status())) {
+    OnTimeState prev = selectState(conn, characterId, eventKey, true);
+    if (prev == null || L086_OnTimeStateGuard.STATUS_REMOVED.equals(prev.status())) {
       return false;
     }
-    upsertState(conn, characterId, eventKey, prev.eventKind(), "REMOVED", 0L,
-        computeEffectiveOnlineSeconds(prev, now), now);
+    String currentDay = L086_OnTimeStateGuard.resolveCstBusinessDay(txNow);
+    long monotonicNow = Math.max(txNow, effectiveUpdatedAt(prev));
+    upsertState(conn, characterId, eventKey, prev.eventKind(),
+        L086_OnTimeStateGuard.STATUS_REMOVED, 0L, 0L, monotonicNow, currentDay);
     return true;
   }
 
   private static List<String> queryActiveOnTimeKeysReadOnly(
       P12WaveStateDao stateDao, int characterId, String filterKey, long now) {
     List<String> candidates = new ArrayList<>();
+    String currentDay = L086_OnTimeStateGuard.resolveCstBusinessDay(now);
     try (Connection conn = stateDao.database().open()) {
       if (!TradeModels.tableExists(conn, TABLE_ONTIME)) {
         return List.of();
       }
-      String sql = "SELECT event_key FROM p12_event_ontime_state "
-          + "WHERE character_id = ? AND status = 'ACTIVE' AND event_kind IN ('ONTIME', 'KEEP_CONN') "
-          + "ORDER BY event_key";
+      boolean hasBusinessDayCol = TradeModels.columnExists(conn, TABLE_ONTIME, COL_BUSINESS_DAY);
+      String sql = hasBusinessDayCol
+          ? "SELECT event_key, started_at_ms, updated_at, business_day_cst FROM p12_event_ontime_state "
+              + "WHERE character_id = ? AND status = 'ACTIVE' AND event_kind IN ('ONTIME', 'KEEP_CONN') "
+              + "ORDER BY event_key"
+          : "SELECT event_key, started_at_ms, updated_at, '' FROM p12_event_ontime_state "
+              + "WHERE character_id = ? AND status = 'ACTIVE' AND event_kind IN ('ONTIME', 'KEEP_CONN') "
+              + "ORDER BY event_key";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
         ps.setInt(1, characterId);
         try (ResultSet rs = ps.executeQuery()) {
           while (rs.next()) {
             String key = rs.getString(1);
-            if (filterKey == null || filterKey.equals(key)) {
+            String rowDay = resolveRowBusinessDay(rs.getString(4), rs.getLong(3), rs.getLong(2));
+            if (currentDay.equals(rowDay) && (filterKey == null || filterKey.equals(key))) {
               candidates.add(key);
             }
           }
@@ -380,16 +502,63 @@ public final class P12OnTimeAndPeriodEventService {
     return List.copyOf(active);
   }
 
-  private static OnTimeState selectState(Connection conn, int characterId, String eventKey) throws SQLException {
-    String sql = "SELECT event_kind, status, started_at_ms, accumulated_seconds, updated_at "
-        + "FROM p12_event_ontime_state WHERE character_id = ? AND event_key = ?";
+  private static List<OnTimeState> selectActiveStates(
+      Connection conn, int characterId, boolean hasBusinessDayCol) throws SQLException {
+    String sql = hasBusinessDayCol
+        ? "SELECT event_key, event_kind, status, started_at_ms, accumulated_seconds, updated_at, business_day_cst "
+            + "FROM p12_event_ontime_state WHERE character_id = ? AND status = 'ACTIVE' ORDER BY event_key"
+        : "SELECT event_key, event_kind, status, started_at_ms, accumulated_seconds, updated_at, '' "
+            + "FROM p12_event_ontime_state WHERE character_id = ? AND status = 'ACTIVE' ORDER BY event_key";
+    List<OnTimeState> rows = new ArrayList<>();
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          rows.add(new OnTimeState(
+              characterId, rs.getString(1), rs.getString(2), rs.getString(3),
+              rs.getLong(4), rs.getLong(5), rs.getLong(6), safeDay(rs.getString(7))));
+        }
+      }
+    }
+    return rows;
+  }
+
+  private static void updatePausedStateOnDisconnect(
+      Connection conn, OnTimeState state, DisconnectPauseResolution paused,
+      String currentDay, boolean hasBusinessDayCol) throws SQLException {
+    if (hasBusinessDayCol) {
+      upsertState(conn, state.characterId(), state.eventKey(), state.eventKind(),
+          paused.status(), paused.startedAtMs(), paused.accumulatedSeconds(),
+          paused.updatedAtMs(), currentDay);
+      return;
+    }
+    String sql = "UPDATE p12_event_ontime_state SET status = ?, started_at_ms = ?, "
+        + "accumulated_seconds = ?, updated_at = ? WHERE character_id = ? AND event_key = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, paused.status());
+      ps.setLong(2, paused.startedAtMs());
+      ps.setLong(3, paused.accumulatedSeconds());
+      ps.setLong(4, paused.updatedAtMs());
+      ps.setInt(5, state.characterId());
+      ps.setString(6, state.eventKey());
+      ps.executeUpdate();
+    }
+  }
+
+  private static OnTimeState selectState(
+      Connection conn, int characterId, String eventKey, boolean hasBusinessDayCol) throws SQLException {
+    String sql = hasBusinessDayCol
+        ? "SELECT event_kind, status, started_at_ms, accumulated_seconds, updated_at, business_day_cst "
+            + "FROM p12_event_ontime_state WHERE character_id = ? AND event_key = ?"
+        : "SELECT event_kind, status, started_at_ms, accumulated_seconds, updated_at, '' "
+            + "FROM p12_event_ontime_state WHERE character_id = ? AND event_key = ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setString(2, eventKey);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next()
             ? new OnTimeState(characterId, eventKey, rs.getString(1), rs.getString(2),
-                rs.getLong(3), rs.getLong(4), rs.getLong(5))
+                rs.getLong(3), rs.getLong(4), rs.getLong(5), safeDay(rs.getString(6)))
             : null;
       }
     }
@@ -397,12 +566,15 @@ public final class P12OnTimeAndPeriodEventService {
 
   private static void upsertState(
       Connection conn, int characterId, String eventKey, String kind,
-      String status, long startedAtMs, long accSec, long updatedAt) throws SQLException {
+      String status, long startedAtMs, long accSec, long updatedAt, String businessDayCst)
+      throws SQLException {
     String sql = "INSERT INTO p12_event_ontime_state "
-        + "(character_id, event_key, event_kind, status, started_at_ms, accumulated_seconds, updated_at) "
-        + "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(character_id, event_key) DO UPDATE SET "
+        + "(character_id, event_key, event_kind, status, started_at_ms, accumulated_seconds, "
+        + "updated_at, business_day_cst) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        + "ON CONFLICT(character_id, event_key) DO UPDATE SET "
         + "event_kind=excluded.event_kind, status=excluded.status, started_at_ms=excluded.started_at_ms, "
-        + "accumulated_seconds=excluded.accumulated_seconds, updated_at=excluded.updated_at";
+        + "accumulated_seconds=excluded.accumulated_seconds, updated_at=excluded.updated_at, "
+        + "business_day_cst=excluded.business_day_cst";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, characterId);
       ps.setString(2, eventKey);
@@ -411,6 +583,7 @@ public final class P12OnTimeAndPeriodEventService {
       ps.setLong(5, startedAtMs);
       ps.setLong(6, accSec);
       ps.setLong(7, updatedAt);
+      ps.setString(8, safeDay(businessDayCst));
       ps.executeUpdate();
     }
   }
@@ -453,13 +626,38 @@ public final class P12OnTimeAndPeriodEventService {
     }
   }
 
-  private static long computeEffectiveOnlineSeconds(OnTimeState state, long now) {
+  private static String resolveStoredBusinessDay(OnTimeState state) {
+    if (state == null) {
+      return "";
+    }
+    return resolveRowBusinessDay(state.businessDayCst(), state.updatedAt(), state.startedAtMs());
+  }
+
+  private static String resolveRowBusinessDay(String businessDayCst, long updatedAt, long startedAtMs) {
+    if (businessDayCst != null && !businessDayCst.isBlank()) {
+      return businessDayCst;
+    }
+    long refMs = updatedAt > 0L ? updatedAt : startedAtMs;
+    return refMs > 0L ? L086_OnTimeStateGuard.resolveCstBusinessDay(refMs) : "";
+  }
+
+  private static long effectiveUpdatedAt(OnTimeState state) {
     if (state == null) {
       return 0L;
     }
-    long elapsed = ("ACTIVE".equals(state.status()) && state.startedAtMs() > 0L)
-        ? Math.max(0L, (now - state.startedAtMs()) / 1000L) : 0L;
-    return Math.addExact(state.accumulatedSeconds(), elapsed);
+    return state.updatedAt() > 0L ? state.updatedAt() : state.startedAtMs();
+  }
+
+  private static Function<Long, String> businessDayResolverFor(OnTimeState state) {
+    String storedDay = resolveStoredBusinessDay(state);
+    if (!storedDay.isEmpty()) {
+      return ignored -> storedDay;
+    }
+    return L086_OnTimeStateGuard::resolveCstBusinessDay;
+  }
+
+  private static String safeDay(String businessDayCst) {
+    return businessDayCst == null ? "" : businessDayCst;
   }
 
   private static void applySyncOverrides(Map<String, Object> overrides, GrantSync sync) {

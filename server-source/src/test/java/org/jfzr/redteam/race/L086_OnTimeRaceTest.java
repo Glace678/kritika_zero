@@ -252,16 +252,17 @@ public final class L086_OnTimeRaceTest {
       staleActivateThread.join(10_000L);
       check(workerError.get() == null, "P3c stale thread completed without error");
 
-      // Step 5: Second endKeepConnection at same wall clock T1 amplifies 5s into 10s.
+      // Step 5: Second endKeepConnection at same wall clock T1 must NOT amplify 5s into 10s.
       check(
           resultOf(call(service, dao, actorId,
               P12OnTimeAndPeriodEventService.OP_END_KEEP_CONNECTION_EVENT,
               wstrAndTierBody(eventKey, 0))) == 0,
           "P3c second endKeepConnection at T1 ok");
-      OnTimeState stateAfterAmplify = service.loadStateReadOnly(dao, actorId, eventKey);
+      OnTimeState stateAfterSecondEnd = service.loadStateReadOnly(dao, actorId, eventKey);
       long wallElapsedSec = t1.getEpochSecond() - t0.getEpochSecond();
-      long accAfterStale = stateAfterAmplify == null ? -1L : stateAfterAmplify.accumulatedSeconds();
-      check(wallElapsedSec == 5L && accAfterStale == 10L, "P3c reproduced 5s -> 10s amplification");
+      long accAfterStale = stateAfterSecondEnd == null ? -1L : stateAfterSecondEnd.accumulatedSeconds();
+      check(wallElapsedSec == 5L && accAfterStale == 5L,
+          "P3c production service blocked stale-clock amplification (acc stayed 5s)");
 
       // Step 6: Verify L086_OnTimeStateGuard blocks both stale out-of-tx clock and in-tx clock.
       String day1 = L086_OnTimeStateGuard.resolveCstBusinessDay(t1.toEpochMilli());
@@ -334,10 +335,19 @@ public final class L086_OnTimeRaceTest {
       check(
           afterRemove != null
               && "REMOVED".equals(afterRemove.status())
-              && afterRemove.accumulatedSeconds() == 65L,
-          "P3a REMOVED state preserved 65s");
+              && afterRemove.accumulatedSeconds() == 0L,
+          "P3a REMOVED state cleared accumulated_seconds to 0");
 
-      // Day 2 (06:00:01 CST, 0s online on Day 2): Current service grants 500 gold.
+      // Same-day post-REMOVE claim must be rejected by production service.
+      long goldBeforeSameDay = queryGold(db, actorId);
+      int sameDayClaimResult =
+          resultOf(call(service, dao, actorId,
+              P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
+              wstrAndTierBody(eventKey, 0)));
+      check(sameDayClaimResult == 1 && queryGold(db, actorId) == goldBeforeSameDay,
+          "P3a production service rejected same-day post-REMOVE claim");
+
+      // Day 2 (06:00:01 CST, 0s online on Day 2): Production service must reject with 0 gold delta.
       clock.setInstant(day2Start);
       long goldBeforeDay2 = queryGold(db, actorId);
       int day2ClaimResult =
@@ -345,8 +355,8 @@ public final class L086_OnTimeRaceTest {
               P12OnTimeAndPeriodEventService.OP_REQUEST_EVENT_REWARD,
               wstrAndTierBody(eventKey, 0)));
       long day2GoldDelta = queryGold(db, actorId) - goldBeforeDay2;
-      check(day2ClaimResult == 0 && day2GoldDelta == 500L,
-          "P3a reproduced post-REMOVE cross-day +500 gold bypass");
+      check(day2ClaimResult == 1 && day2GoldDelta == 0L,
+          "P3a production service blocked post-REMOVE cross-day claim");
 
       // Guard verification: REMOVED (day 1 & day 2) and cross-day PAUSED/ACTIVE all rejected.
       String day1Str = L086_OnTimeStateGuard.resolveCstBusinessDay(afterRemove.updatedAt());
