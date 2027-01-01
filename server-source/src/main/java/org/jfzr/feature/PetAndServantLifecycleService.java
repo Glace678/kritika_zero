@@ -128,6 +128,37 @@ public final class PetAndServantLifecycleService {
       String talentData,
       int statusPercentage,
       long updatedAt) {
+    private static PetInstance newborn(long owner, long serial, String id, int initialSatiety, int maxSatiety,
+        String shape, int initialPercentage, long now) {
+      return new PetInstance(serial, owner, id, 1, 0L, initialSatiety, maxSatiety, 0,
+          false, shape, shape, "", initialPercentage, now);
+    }
+
+    private PetInstance withGrowth(int newLevel, long newExp, int newSatiety, long now) {
+      return new PetInstance(petSerial, characterId, petId, newLevel, newExp, newSatiety, maxSatiety,
+          evolveStage, summoned, shapeId, baseShapeId, talentData, statusPercentage, now);
+    }
+
+    private PetInstance withAppearance(int stage, String displayed, String base, long now) {
+      return new PetInstance(petSerial, characterId, petId, level, exp, satiety, maxSatiety,
+          stage, summoned, displayed, base, talentData, statusPercentage, now);
+    }
+
+    private PetInstance withTalent(String talent, long now) {
+      return new PetInstance(petSerial, characterId, petId, level, exp, satiety, maxSatiety,
+          evolveStage, summoned, shapeId, baseShapeId, talent, statusPercentage, now);
+    }
+
+    private PetInstance withStatusPercentage(int percentage, long now) {
+      return new PetInstance(petSerial, characterId, petId, level, exp, satiety, maxSatiety,
+          evolveStage, summoned, shapeId, baseShapeId, talentData, percentage, now);
+    }
+
+    private PetInstance withSummoned(boolean active, long now) {
+      return new PetInstance(petSerial, characterId, petId, level, exp, satiety, maxSatiety,
+          evolveStage, active, shapeId, baseShapeId, talentData, statusPercentage, now);
+    }
+
     public String originalShapeId() {
       return baseShapeId;
     }
@@ -847,6 +878,26 @@ public final class PetAndServantLifecycleService {
       String shapeId,
       long nowEpochSeconds)
       throws SQLException {
+    validateBirth(connection, characterId, petSerial, petId, initialSatiety, maxSatiety);
+    String normalizedShape = shapeId == null ? "" : shapeId;
+    if (petSerialExists(connection, petSerial)) {
+      throw new LifecycleException(
+          Reason.DUPLICATE_PET_SERIAL, "Duplicate pet_serial: " + petSerial);
+    }
+    insertNewPet(connection, characterId, petSerial, petId, initialSatiety, maxSatiety, normalizedShape, nowEpochSeconds);
+    int defaultStatusPct = TransformRules.defaultRules().defaultStatusPercentage();
+    if (tableExists(connection, TABLE_PET_TRANSFORM_STATE)) {
+      upsertTransformStateInTx(connection, petSerial, normalizedShape, "", defaultStatusPct, nowEpochSeconds);
+    }
+    if (hasLivePetInventoryRowInTx(connection, characterId, petSerial)) {
+      registerPetInventoryLinkInTx(connection, characterId, petSerial, nowEpochSeconds);
+    }
+    return PetInstance.newborn(characterId, petSerial, petId, initialSatiety, maxSatiety,
+        normalizedShape, defaultStatusPct, nowEpochSeconds);
+  }
+
+  private static void validateBirth(Connection connection, long characterId, long petSerial,
+      String petId, int initialSatiety, int maxSatiety) {
     Objects.requireNonNull(connection, "connection");
     requirePositive(characterId, "characterId");
     requirePositive(petSerial, "petSerial");
@@ -858,11 +909,11 @@ public final class PetAndServantLifecycleService {
       throw new LifecycleException(
           Reason.INVALID_ARGUMENT, "initialSatiety must be between 0 and maxSatiety");
     }
-    String normalizedShape = shapeId == null ? "" : shapeId;
-    if (petSerialExists(connection, petSerial)) {
-      throw new LifecycleException(
-          Reason.DUPLICATE_PET_SERIAL, "Duplicate pet_serial: " + petSerial);
-    }
+  }
+
+  private static void insertNewPet(Connection connection, long characterId, long petSerial,
+      String petId, int initialSatiety, int maxSatiety, String normalizedShape, long nowEpochSeconds)
+      throws SQLException {
     String sql =
         """
         INSERT INTO p19_pet_instance (
@@ -878,34 +929,11 @@ public final class PetAndServantLifecycleService {
       ps.setInt(5, maxSatiety);
       ps.setString(6, normalizedShape);
       ps.setLong(7, nowEpochSeconds);
-      int inserted = ps.executeUpdate();
-      if (inserted != 1) {
+      if (ps.executeUpdate() != 1) {
         throw new LifecycleException(
             Reason.DATABASE_ERROR, "Failed to insert pet_serial: " + petSerial);
       }
     }
-    int defaultStatusPct = TransformRules.defaultRules().defaultStatusPercentage();
-    if (tableExists(connection, TABLE_PET_TRANSFORM_STATE)) {
-      upsertTransformStateInTx(connection, petSerial, normalizedShape, "", defaultStatusPct, nowEpochSeconds);
-    }
-    if (hasLivePetInventoryRowInTx(connection, characterId, petSerial)) {
-      registerPetInventoryLinkInTx(connection, characterId, petSerial, nowEpochSeconds);
-    }
-    return new PetInstance(
-        petSerial,
-        characterId,
-        petId,
-        1,
-        0L,
-        initialSatiety,
-        maxSatiety,
-        0,
-        false,
-        normalizedShape,
-        normalizedShape,
-        "",
-        defaultStatusPct,
-        nowEpochSeconds);
   }
 
   public PetInstance hatchOrAdoptPet(long characterId, long petSerial, String petId) {
@@ -952,17 +980,7 @@ public final class PetAndServantLifecycleService {
       int maxSatiety,
       String shapeId)
       throws SQLException {
-    Objects.requireNonNull(connection, "connection");
-    requirePositive(characterId, "characterId");
-    requirePositive(petSerial, "petSerial");
-    requireNonBlank(petId, "petId");
-    if (maxSatiety <= 0) {
-      throw new LifecycleException(Reason.INVALID_ARGUMENT, "maxSatiety must be positive");
-    }
-    if (initialSatiety < 0 || initialSatiety > maxSatiety) {
-      throw new LifecycleException(
-          Reason.INVALID_ARGUMENT, "initialSatiety must be between 0 and maxSatiety");
-    }
+    validateBirth(connection, characterId, petSerial, petId, initialSatiety, maxSatiety);
     String normalizedShape = shapeId == null ? "" : shapeId;
     long now = nowEpochSeconds();
     int defaultStatusPct = rules.transformRules().defaultStatusPercentage();
@@ -970,45 +988,13 @@ public final class PetAndServantLifecycleService {
       throw new LifecycleException(
           Reason.DUPLICATE_PET_SERIAL, "Duplicate pet_serial: " + petSerial);
     }
-    String sql =
-        """
-        INSERT INTO p19_pet_instance (
-          pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-          evolve_stage, summoned, shape_id, updated_at
-        ) VALUES (?, ?, ?, 1, 0, ?, ?, 0, 0, ?, ?)
-        """;
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, petSerial);
-      ps.setLong(2, characterId);
-      ps.setString(3, petId);
-      ps.setInt(4, initialSatiety);
-      ps.setInt(5, maxSatiety);
-      ps.setString(6, normalizedShape);
-      ps.setLong(7, now);
-      if (ps.executeUpdate() != 1) {
-        throw new LifecycleException(
-            Reason.DATABASE_ERROR, "Failed to insert pet_serial: " + petSerial);
-      }
-    }
+    insertNewPet(connection, characterId, petSerial, petId, initialSatiety, maxSatiety, normalizedShape, now);
     upsertTransformStateInTx(connection, petSerial, normalizedShape, "", defaultStatusPct, now);
     if (hasLivePetInventoryRowInTx(connection, characterId, petSerial)) {
       registerPetInventoryLinkInTx(connection, characterId, petSerial, now);
     }
-    return new PetInstance(
-        petSerial,
-        characterId,
-        petId,
-        1,
-        0L,
-        initialSatiety,
-        maxSatiety,
-        0,
-        false,
-        normalizedShape,
-        normalizedShape,
-        "",
-        defaultStatusPct,
-        now);
+    return PetInstance.newborn(characterId, petSerial, petId, initialSatiety, maxSatiety,
+        normalizedShape, defaultStatusPct, now);
   }
 
   public PetInstance feedPet(
@@ -1072,21 +1058,7 @@ public final class PetAndServantLifecycleService {
             Reason.DATABASE_ERROR, "Failed to update fed pet: " + current.petSerial());
       }
     }
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        progress.level(),
-        progress.exp(),
-        nextSatiety,
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        current.shapeId(),
-        current.baseShapeId(),
-        current.talentData(),
-        current.statusPercentage(),
-        now);
+    return current.withGrowth(progress.level(), progress.exp(), nextSatiety, now);
   }
 
   public PetInstance consumeSatiety(long characterId, long petSerial, int delta) {
@@ -1120,21 +1092,7 @@ public final class PetAndServantLifecycleService {
             Reason.DATABASE_ERROR, "Failed to update pet satiety: " + petSerial);
       }
     }
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        nextSatiety,
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        current.shapeId(),
-        current.baseShapeId(),
-        current.talentData(),
-        current.statusPercentage(),
-        now);
+    return current.withGrowth(current.level(), current.exp(), nextSatiety, now);
   }
 
   public AutoFeedResult tryAutoFeedSummonedPet(long characterId, int satietyGain, long expGain) {
@@ -1334,21 +1292,7 @@ public final class PetAndServantLifecycleService {
             Reason.DATABASE_ERROR, "Failed to update pet experience: " + petSerial);
       }
     }
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        progress.level(),
-        progress.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        current.shapeId(),
-        current.baseShapeId(),
-        current.talentData(),
-        current.statusPercentage(),
-        now);
+    return current.withGrowth(progress.level(), progress.exp(), current.satiety(), now);
   }
 
   public PetInstance evolvePet(long characterId, long petSerial) {
@@ -1433,21 +1377,7 @@ public final class PetAndServantLifecycleService {
           current.statusPercentage(),
           now);
     }
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        nextStage,
-        current.summoned(),
-        effectiveShape,
-        effectiveBaseShape,
-        current.talentData(),
-        current.statusPercentage(),
-        now);
+    return current.withAppearance(nextStage, effectiveShape, effectiveBaseShape, now);
   }
 
   public PetInstance changePetShape(long characterId, long petSerial, String newShapeId) {
@@ -1486,21 +1416,7 @@ public final class PetAndServantLifecycleService {
         current.talentData(),
         current.statusPercentage(),
         now);
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        newShapeId,
-        current.baseShapeId(),
-        current.talentData(),
-        current.statusPercentage(),
-        now);
+    return current.withAppearance(current.evolveStage(), newShapeId, current.baseShapeId(), now);
   }
 
   public PetInstance restorePetShape(long characterId, long petSerial) {
@@ -1536,21 +1452,7 @@ public final class PetAndServantLifecycleService {
         current.talentData(),
         current.statusPercentage(),
         now);
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        current.baseShapeId(),
-        current.baseShapeId(),
-        current.talentData(),
-        current.statusPercentage(),
-        now);
+    return current.withAppearance(current.evolveStage(), current.baseShapeId(), current.baseShapeId(), now);
   }
 
   public PetInstance transferPetTalent(
@@ -1606,21 +1508,7 @@ public final class PetAndServantLifecycleService {
         transferredTalent,
         target.statusPercentage(),
         now);
-    return new PetInstance(
-        target.petSerial(),
-        target.characterId(),
-        target.petId(),
-        target.level(),
-        target.exp(),
-        target.satiety(),
-        target.maxSatiety(),
-        target.evolveStage(),
-        target.summoned(),
-        target.shapeId(),
-        target.baseShapeId(),
-        transferredTalent,
-        target.statusPercentage(),
-        now);
+    return target.withTalent(transferredTalent, now);
   }
 
   public PetInstance reidentifyPet(long characterId, long petSerial, String newTalentData) {
@@ -1654,21 +1542,7 @@ public final class PetAndServantLifecycleService {
         newTalentData,
         current.statusPercentage(),
         now);
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        current.shapeId(),
-        current.baseShapeId(),
-        newTalentData,
-        current.statusPercentage(),
-        now);
+    return current.withTalent(newTalentData, now);
   }
 
   public PetInstance changePetStatusPercentage(
@@ -1710,21 +1584,7 @@ public final class PetAndServantLifecycleService {
         current.talentData(),
         newStatusPercentage,
         now);
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        current.shapeId(),
-        current.baseShapeId(),
-        current.talentData(),
-        newStatusPercentage,
-        now);
+    return current.withStatusPercentage(newStatusPercentage, now);
   }
 
   public PetInstance setSummoned(long characterId, long petSerial, boolean summoned) {
@@ -1774,21 +1634,7 @@ public final class PetAndServantLifecycleService {
             Reason.DATABASE_ERROR, "Failed to update pet summon state: " + petSerial);
       }
     }
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        summoned,
-        current.shapeId(),
-        current.baseShapeId(),
-        current.talentData(),
-        current.statusPercentage(),
-        now);
+    return current.withSummoned(summoned, now);
   }
 
   public PetInstance setPetTalent(long characterId, long petSerial, String talentId) {
@@ -1817,21 +1663,7 @@ public final class PetAndServantLifecycleService {
               normalized,
               current.statusPercentage(),
               now);
-          return new PetInstance(
-              current.petSerial(),
-              current.characterId(),
-              current.petId(),
-              current.level(),
-              current.exp(),
-              current.satiety(),
-              current.maxSatiety(),
-              current.evolveStage(),
-              current.summoned(),
-              current.shapeId(),
-              current.baseShapeId(),
-              normalized,
-              current.statusPercentage(),
-              now);
+          return current.withTalent(normalized, now);
         });
   }
 
@@ -2003,21 +1835,7 @@ public final class PetAndServantLifecycleService {
           connection, petSerial, current.baseShapeId(), current.talentData(),
           current.statusPercentage(), nowEpochSeconds);
     }
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        nextStage,
-        current.summoned(),
-        effectiveShape,
-        current.baseShapeId(),
-        current.talentData(),
-        current.statusPercentage(),
-        nowEpochSeconds);
+    return current.withAppearance(nextStage, effectiveShape, current.baseShapeId(), nowEpochSeconds);
   }
 
   public static PetInstance transferPetTalentInTx(
@@ -2052,21 +1870,7 @@ public final class PetAndServantLifecycleService {
     upsertTransformStateInTx(
         connection, targetPetSerial, target.baseShapeId(), source.talentData(),
         target.statusPercentage(), nowEpochSeconds);
-    return new PetInstance(
-        target.petSerial(),
-        target.characterId(),
-        target.petId(),
-        target.level(),
-        target.exp(),
-        target.satiety(),
-        target.maxSatiety(),
-        target.evolveStage(),
-        target.summoned(),
-        target.shapeId(),
-        target.baseShapeId(),
-        source.talentData(),
-        target.statusPercentage(),
-        nowEpochSeconds);
+    return target.withTalent(source.talentData(), nowEpochSeconds);
   }
 
   public static PetInstance changePetShapeInTx(
@@ -2092,21 +1896,7 @@ public final class PetAndServantLifecycleService {
     upsertTransformStateInTx(
         connection, petSerial, current.baseShapeId(), current.talentData(),
         current.statusPercentage(), nowEpochSeconds);
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        normalized,
-        current.baseShapeId(),
-        current.talentData(),
-        current.statusPercentage(),
-        nowEpochSeconds);
+    return current.withAppearance(current.evolveStage(), normalized, current.baseShapeId(), nowEpochSeconds);
   }
 
   public static PetInstance restorePetShapeInTx(
@@ -2127,21 +1917,7 @@ public final class PetAndServantLifecycleService {
     upsertTransformStateInTx(
         connection, petSerial, original, current.talentData(),
         current.statusPercentage(), nowEpochSeconds);
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        original,
-        original,
-        current.talentData(),
-        current.statusPercentage(),
-        nowEpochSeconds);
+    return current.withAppearance(current.evolveStage(), original, original, nowEpochSeconds);
   }
 
   public static PetInstance changePetStatusPercentageInTx(
@@ -2168,21 +1944,7 @@ public final class PetAndServantLifecycleService {
     upsertTransformStateInTx(
         connection, petSerial, current.baseShapeId(), current.talentData(),
         newPercentage, nowEpochSeconds);
-    return new PetInstance(
-        current.petSerial(),
-        current.characterId(),
-        current.petId(),
-        current.level(),
-        current.exp(),
-        current.satiety(),
-        current.maxSatiety(),
-        current.evolveStage(),
-        current.summoned(),
-        current.shapeId(),
-        current.baseShapeId(),
-        current.talentData(),
-        newPercentage,
-        nowEpochSeconds);
+    return current.withStatusPercentage(newPercentage, nowEpochSeconds);
   }
 
   public Optional<PetProjection> getPetProjection(long characterId, long petSerial) {
