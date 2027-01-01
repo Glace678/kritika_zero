@@ -1,9 +1,9 @@
-# 【模块职责】静态扫描协议层 u16 长度截断、评估 S2C 65529 字节帧长预算并校验二进制帧一致性。
-# 【上游入口与下游输出】读取 protocol Java 源码、p12_s2c_catalog.tsv 与二进制 S2C 帧，输出结构化审计报告。
-# 【线程模型与不变量】纯只读分析与无状态帧校验；UTF-16LE 同时约束码元数 <= 65535 且展开字节 <= 65529。
-# 【安全修改指南】修改扫描规则或帧解析后运行 tools/protocol_auditor/test_l104_s2c_wire_diff.py。
+# 【模块职责】L104 S2C 线协议唯一权威主入口：统一编排全目录解析、struct_hdr 冲突、浮点 NaN、DateTime 时区、u16 截断与 65529 帧预算及二进制对拍。
+# 【上游入口与下游输出】支持 --mode full|u16|dump 与 --full-audit，读取 protocol Java 源码、目录表、XML 与二进制帧，输出统一 JSON 报告与热力摘要。
+# 【线程模型与不变量】纯只读分析与无状态帧校验；UTF-16LE 同时约束码元数 <= 65535 且展开字节 <= 65529，向后兼容所有既有导出函数。
+# 【安全修改指南】修改扫描规则、统一编排或帧解析后运行 pytest tools/protocol_auditor/test_l104_*.py -v。
 
-"""S2C protocol auditor: u16 truncation static scan, 65529-byte frame budget, and wire diff."""
+"""Unified S2C protocol auditor facade: u16 truncation, 65529 frame budget, and full 5-dimension orchestration."""
 
 from __future__ import annotations
 
@@ -14,6 +14,19 @@ from pathlib import Path
 import re
 import struct
 import sys
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from l104_s2c_unified_orchestrator import (
+    format_unified_summary,
+    load_dump_bytes,
+    parse_opcode_arg,
+    run_dump_audit,
+    run_unified_audit as _orchestrate_unified_audit,
+)
 
 HEADER_LEN = 6
 MAX_U16 = 0xFFFF
@@ -478,21 +491,103 @@ def build_audit_report(protocol_dir: Path, catalog_path: Path) -> dict[str, obje
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    default_proto, default_catalog = default_repo_paths()
-    parser = argparse.ArgumentParser(description="Audit S2C u16 truncation risks and 65529-byte frame budgets.")
-    parser.add_argument("--protocol-dir", type=Path, default=default_proto)
-    parser.add_argument("--catalog", type=Path, default=default_catalog)
+def run_unified_audit(
+    repo_root: Path | None = None,
+    protocol_dir: Path | None = None,
+    catalog_path: Path | None = None,
+    xml_path: Path | None = None,
+    opcode: int | None = None,
+    dump_bytes: bytes | None = None,
+    framed: bool = False,
+) -> dict[str, Any]:
+    """Run all 5 L104 S2C audit dimensions and return the unified report dictionary."""
+    resolved_root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    return _orchestrate_unified_audit(
+        repo_root=resolved_root,
+        u16_report_fn=build_audit_report,
+        protocol_dir=protocol_dir,
+        catalog_path=catalog_path,
+        xml_path=xml_path,
+        opcode=opcode,
+        dump_bytes=dump_bytes,
+        framed=framed,
+    )
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    default_root = Path(__file__).resolve().parents[2]
+    parser = argparse.ArgumentParser(
+        description="Unified L104 S2C wire protocol auditor (u16/frame budget, catalog, struct_hdr, DateTime, float, binary diff)."
+    )
+    parser.add_argument("--mode", choices=("full", "u16", "dump"), default="full")
+    parser.add_argument("--full-audit", action="store_true", help="Alias for --mode full (run all 5 audit dimensions).")
+    parser.add_argument("--repo-root", type=Path, default=default_root)
+    parser.add_argument("--protocol-dir", type=Path, default=None)
+    parser.add_argument("--catalog", type=Path, default=None)
+    parser.add_argument("--xml", type=Path, default=None)
+    parser.add_argument("--output", "--report-out", dest="output", type=Path, default=None)
+    parser.add_argument("--opcode", default=None, help="S2C opcode (decimal or 0xHEX) for binary diff.")
+    parser.add_argument("--dump-hex", default=None, help="Inline hex string or path to hex dump file.")
+    parser.add_argument("--dump-bin", default=None, help="Path to raw binary S2C dump file.")
+    parser.add_argument("--framed", action="store_true", help="Treat dump as 6-byte FrameCodec framed packet.")
     parser.add_argument("--json", action="store_true", dest="as_json")
-    args = parser.parse_args(argv)
-    report = build_audit_report(args.protocol_dir, args.catalog)
+    parser.add_argument("--quiet", action="store_true")
+    return parser
+
+
+def _write_or_print_output(report: dict[str, Any], args: argparse.Namespace, mode: str) -> None:
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if args.as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
-    else:
+        return
+    if args.quiet:
+        return
+    if mode == "u16":
         print(
             f"S2C Audit: limit={report['max_body_bytes']}B, static_findings={report['static_finding_count']}, "
             f"catalog_opcodes={report['catalog_opcode_count']}, high_risk_opcodes={report['high_risk_opcode_count']}"
         )
+    elif mode == "dump":
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_unified_summary(report))
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_cli_parser().parse_args(argv)
+    mode = "full" if args.full_audit else args.mode
+    default_proto, default_catalog = default_repo_paths()
+    dump_bytes = load_dump_bytes(args.dump_hex, args.dump_bin)
+    opcode = parse_opcode_arg(args.opcode)
+
+    if mode == "u16":
+        report: dict[str, Any] = build_audit_report(
+            args.protocol_dir or default_proto,
+            args.catalog or default_catalog,
+        )
+    elif mode == "dump":
+        if dump_bytes is None:
+            raise ValueError("--mode dump requires --dump-hex or --dump-bin")
+        report = run_dump_audit(
+            repo_root=args.repo_root.resolve(),
+            opcode=opcode,
+            dump_bytes=dump_bytes,
+            framed=args.framed,
+            catalog_path=args.catalog,
+        )
+    else:
+        report = run_unified_audit(
+            repo_root=args.repo_root.resolve(),
+            protocol_dir=args.protocol_dir,
+            catalog_path=args.catalog,
+            xml_path=args.xml,
+            opcode=opcode,
+            dump_bytes=dump_bytes,
+            framed=args.framed,
+        )
+    _write_or_print_output(report, args, mode)
     return 0
 
 

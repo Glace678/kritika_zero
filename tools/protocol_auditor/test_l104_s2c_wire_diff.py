@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import struct
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -30,6 +32,24 @@ def _encode_narrow(text: str, prefix_override: int | None = None) -> bytes:
     return struct.pack("<H", byte_len & 0xFFFF) + payload
 
 
+def _method_span(protocol_dir: Path, file_name: str, method_name: str) -> tuple[int, int]:
+    source = (protocol_dir / file_name).read_text(encoding="utf-8")
+    for name, _, start_line, end_line, _ in auditor._extract_java_methods(source):
+        if name == method_name:
+            return start_line, end_line
+    raise AssertionError(f"Method {method_name} not found in {file_name}")
+
+
+def _count_unique_catalog_opcodes(catalog_path: Path) -> int:
+    opcodes: set[int] = set()
+    for raw_line in catalog_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        opcodes.add(int(line.split("\t")[0]))
+    return len(opcodes)
+
+
 class TestStaticU16AndBudgetScan(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -41,17 +61,23 @@ class TestStaticU16AndBudgetScan(unittest.TestCase):
 
     def test_hits_all_four_u16_unbounded_write_sites(self) -> None:
         by_file_method = {(f.file, f.method): f for f in self.findings}
-        self.assertIn(("PacketWriter.java", "u16"), by_file_method)
-        self.assertIn(("PacketWriter.java", "lenPrefixedUtf8"), by_file_method)
-        self.assertIn(("RoleTextFields.java", "wstr"), by_file_method)
-        self.assertIn(("QuickSlotBuilder.java", "writeWStr"), by_file_method)
-        self.assertIn(("P12ValueFields.java", "writeNarrowString"), by_file_method)
+        # PacketWriter.lenPrefixedUtf8 now has an explicit 0xFFFF bounds check and must not false-positive.
+        self.assertNotIn(("PacketWriter.java", "lenPrefixedUtf8"), by_file_method)
 
-        self.assertTrue(27 <= by_file_method[("PacketWriter.java", "u16")].line <= 31)
-        self.assertTrue(90 <= by_file_method[("PacketWriter.java", "lenPrefixedUtf8")].line <= 97)
-        self.assertTrue(18 <= by_file_method[("RoleTextFields.java", "wstr")].line <= 25)
-        self.assertTrue(47 <= by_file_method[("QuickSlotBuilder.java", "writeWStr")].line <= 53)
-        self.assertTrue(156 <= by_file_method[("P12ValueFields.java", "writeNarrowString")].line <= 161)
+        expected_unfixed = [
+            ("PacketWriter.java", "u16"),
+            ("RoleTextFields.java", "wstr"),
+            ("QuickSlotBuilder.java", "writeWStr"),
+            ("P12ValueFields.java", "writeNarrowString"),
+        ]
+        for file_name, method_name in expected_unfixed:
+            self.assertIn((file_name, method_name), by_file_method)
+            start_line, end_line = _method_span(self.protocol_dir, file_name, method_name)
+            hit_line = by_file_method[(file_name, method_name)].line
+            self.assertTrue(
+                start_line <= hit_line <= end_line,
+                msg=f"{file_name}:{method_name} hit line {hit_line} outside [{start_line}, {end_line}]",
+            )
 
     def test_hits_encode_fields_missing_budget_precheck(self) -> None:
         budget_alerts = [
@@ -61,8 +87,9 @@ class TestStaticU16AndBudgetScan(unittest.TestCase):
             and f.method == "encodeFields"
         ]
         self.assertEqual(len(budget_alerts), 1)
-        self.assertEqual(budget_alerts[0].line, 29)
-        self.assertGreaterEqual(budget_alerts[0].end_line, 124)
+        expected_start, expected_end = _method_span(self.protocol_dir, "P12ValueFields.java", "encodeFields")
+        self.assertEqual(budget_alerts[0].line, expected_start)
+        self.assertGreaterEqual(budget_alerts[0].end_line, expected_end)
         self.assertIn("65529", budget_alerts[0].detail)
 
     def test_static_scanner_distinguishes_guarded_vs_unguarded_short_writes(self) -> None:
@@ -95,8 +122,10 @@ class TestCatalogFrameBudget(unittest.TestCase):
         cls.budgets = {b.opcode: b for b in auditor.evaluate_catalog_budgets(cls.schemas)}
 
     def test_evaluates_all_905_s2c_messages(self) -> None:
-        self.assertEqual(len(self.schemas), 905)
-        self.assertEqual(len(self.budgets), 905)
+        expected_opcodes = _count_unique_catalog_opcodes(self.catalog_path)
+        self.assertGreaterEqual(expected_opcodes, 905)
+        self.assertEqual(len(self.schemas), expected_opcodes)
+        self.assertEqual(len(self.budgets), expected_opcodes)
         high_risk = [b for b in self.budgets.values() if b.high_risk]
         self.assertGreater(len(high_risk), 200)
         for report in self.budgets.values():
@@ -212,6 +241,61 @@ class TestWireDiffAndMutations(unittest.TestCase):
         self.assertFalse(res_trunc.ok)
         self.assertIn("frame_truncated", codes_trunc)
         self.assertIn("end_offset_mismatch", codes_trunc)
+
+
+class TestUnifiedFacadeOrchestration(unittest.TestCase):
+    def test_full_audit_cli_covers_all_five_dimensions_within_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "l104_unified_report.json"
+            t0 = time.perf_counter()
+            rc = auditor.main(["--full-audit", "--output", str(out_file), "--quiet"])
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(rc, 0)
+            self.assertLessEqual(elapsed, 12.0)
+
+            report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(report["report_version"], "l104_s2c_unified_v1")
+            expected_dims = {
+                "u16_frame_budget",
+                "catalog_cross_audit",
+                "struct_hdr_cross_check",
+                "datetime_timezone_audit",
+                "nonfinite_float_audit",
+            }
+            self.assertEqual(set(report["dimensions"].keys()), expected_dims)
+            summary = report["summary"]
+            self.assertGreaterEqual(summary["catalog_opcode_count"], 905)
+            self.assertEqual(summary["catalog_parse_error_count"], 0)
+            self.assertEqual(summary["max_body_bytes"], 65529)
+            self.assertEqual(summary["struct_hdr_conflict_count"], 1)
+            self.assertEqual(summary["datetime_timezone_drift_count"], 4)
+            self.assertGreaterEqual(summary["nonfinite_float_call_count"], 41)
+
+    def test_u16_mode_backward_compatibility(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "u16_report.json"
+            rc = auditor.main(["--mode", "u16", "--output", str(out_file), "--quiet"])
+            self.assertEqual(rc, 0)
+            report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(report["max_body_bytes"], 65529)
+            self.assertGreaterEqual(report["catalog_opcode_count"], 905)
+
+    def test_dump_mode_validates_framed_s2c_packet(self) -> None:
+        body = _encode_wstring("OK") + _encode_wstring("SUCCESS") + _encode_wstring("")
+        frame = auditor.build_wire_frame(44294, body)
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "dump_report.json"
+            rc = auditor.main([
+                "--mode", "dump",
+                "--dump-hex", frame.hex(),
+                "--framed",
+                "--output", str(out_file),
+                "--quiet",
+            ])
+            self.assertEqual(rc, 0)
+            report = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertTrue(report["ok"])
+            self.assertEqual(report["opcode"], 44294)
 
 
 if __name__ == "__main__":
