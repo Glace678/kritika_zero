@@ -31,7 +31,9 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.social.community.FriendLedger;
 import org.jfzr.social.community.FriendPushBridge;
+import org.jfzr.social.community.FriendQueries;
 
 public final class FriendReadPushAndBestFriendRegression {
   private static final long ACCT_ALICE = 5001L;
@@ -184,6 +186,93 @@ public final class FriendReadPushAndBestFriendRegression {
     var cancelReply = callRoute(alice2, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
     check("Bob".equals(cancelReply.get("TargetAccountId")), "alt cancel target mismatch");
     callRoute(bob2, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, false);
+  }
+
+  private void testBestFriendSoftDeletedAnchorHealing() throws Exception {
+    callRoute(alice1, P12FriendMentorService.OP_ADD_BEST_FRIEND, target("Bob", ACCT_BOB), true);
+    callRoute(bob1, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(2, ACCT_ALICE, "Alice"), true);
+    try {
+      // 验证 1（单侧软删）：软删 A1(201) 后切至 A2(204)
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=201");
+      }
+      try (Connection conn = db.open()) {
+        Optional<FriendQueries.BestFriendSnapshot> snap = FriendLedger.findBestFriendSnapshot(conn, ACCT_ALICE);
+        check(snap.isPresent()
+            && snap.get().targetAccountId() == ACCT_BOB
+            && "Bob".equals(snap.get().targetAccountLogin())
+            && snap.get().acceptType() == 2,
+            "soft-deleted anchor snapshot mismatch: " + snap);
+        Optional<FriendQueries.RelationMeta> meta =
+            FriendQueries.findRelationMeta(conn, 204, "Bob", "BEST_FRIEND");
+        check(meta.isPresent(), "findRelationMeta must resolve soft-deleted best friend anchor");
+      }
+
+      var memoReply = callRoute(alice2, P12FriendMentorService.OP_UPDATE_BEST_MEMO, pair("Bob", "软删自愈备注"), true);
+      check("软删自愈备注".equals(memoReply.get("Memo")), "soft-deleted anchor memo update mismatch");
+      var sendReply = callRoute(alice2, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+      int giftCountAfterSend = ((Number) sendReply.get("GiftCount")).intValue();
+      check(giftCountAfterSend >= 1, "soft-deleted anchor send present gift count");
+      callRoute(bob2, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Alice"), true);
+
+      // 未解绑前绑定第二位挚友仍受 MAX_BEST_FRIENDS = 1 拒绝
+      callRoute(alice2, P12FriendMentorService.OP_ADD_BEST_FRIEND, target("Casey", ACCT_CASEY), false);
+
+      // 对端同时软删 B1(202)：双向关系判定、在线通知目标与反向赠礼/收礼仍生效
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=202");
+      }
+      try (Connection conn = db.open()) {
+        Optional<FriendQueries.BestFriendSnapshot> snap = FriendLedger.findBestFriendSnapshot(conn, ACCT_ALICE);
+        check(snap.isPresent()
+            && snap.get().acceptType() == 2
+            && "软删自愈备注".equals(snap.get().memo())
+            && snap.get().giftCount() == giftCountAfterSend,
+            "dual soft-deleted anchor snapshot mismatch: " + snap);
+        FriendQueries.OnlineNotifyTargets notify =
+            FriendLedger.listOnlineNotifyTargets(conn, 204, ACCT_ALICE);
+        check(notify.bestFriendAccountIds().contains(ACCT_BOB),
+            "listOnlineNotifyTargets must keep mutual best friend when anchors are soft-deleted");
+      }
+      callRoute(bob2, P12FriendMentorService.OP_SEND_BEST_PRESENT, EMPTY, true);
+      callRoute(alice2, P12FriendMentorService.OP_RECV_BEST_PRESENT, wide("Bob"), true);
+
+      // 验证 2（解绑与重绑）：A2 解绑成功，快照清空，且可立即绑定新挚友 Casey
+      var cancelReply = callRoute(alice2, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
+      check("Bob".equals(cancelReply.get("TargetAccountId")), "soft-deleted anchor cancel target mismatch");
+      try (Connection conn = db.open()) {
+        check(FriendLedger.findBestFriendSnapshot(conn, ACCT_ALICE).isEmpty(),
+            "alice snapshot must be empty after cancel");
+        check(FriendLedger.findBestFriendSnapshot(conn, ACCT_BOB).isEmpty(),
+            "bob snapshot must be empty after cancel");
+      }
+      callRoute(alice2, P12FriendMentorService.OP_ADD_BEST_FRIEND, target("Casey", ACCT_CASEY), true);
+      callRoute(alice2, P12FriendMentorService.OP_CANCEL_BEST_FRIEND, EMPTY, true);
+
+      // 验证 3（对端软删与拒绝待处理申请）：A1 发起申请后软删 A1，B1 仍可拒绝并清除 A1 残留行
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at=NULL WHERE id IN (201, 202)");
+      }
+      callRoute(alice1, P12FriendMentorService.OP_ADD_BEST_FRIEND, target("Bob", ACCT_BOB), true);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=201");
+      }
+      callRoute(bob1, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(0, ACCT_ALICE, "Alice"), true);
+      callRoute(bob1, P12FriendMentorService.OP_RESP_ADD_BEST_FRIEND, bestResp(0, ACCT_ALICE, "Alice"), false);
+      try (Connection conn = db.open(); Statement st = conn.createStatement();
+          var rows = st.executeQuery("SELECT count(*) FROM p12_best_friend_relation WHERE character_id=201")) {
+        check(rows.next() && rows.getInt(1) == 0, "soft-deleted pending best invite row must be cleared");
+      }
+      try (Connection conn = db.open()) {
+        check(FriendLedger.findBestFriendSnapshot(conn, ACCT_ALICE).isEmpty(),
+            "alice snapshot must be empty after bob declined soft-deleted invite");
+      }
+    } finally {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE game_character SET delete_at=NULL WHERE id IN (201, 202)");
+        st.execute("DELETE FROM p12_best_friend_relation WHERE character_id IN (201, 202, 204, 205)");
+      }
+    }
   }
 
   private void testDisplayFieldsAndPostCommitPushes() throws Exception {
@@ -543,6 +632,7 @@ public final class FriendReadPushAndBestFriendRegression {
     try {
       FriendReadPushAndBestFriendRegression suite = new FriendReadPushAndBestFriendRegression(db);
       suite.testBestFriendCrossCharacter();
+      suite.testBestFriendSoftDeletedAnchorHealing();
       suite.testDisplayFieldsAndPostCommitPushes();
       suite.testReadListsAndOnlineDisconnectPushes();
       suite.testMissingClassInfoFallback();
