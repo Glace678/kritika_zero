@@ -200,8 +200,12 @@ final class RoleSelection {
       GameHandler game, Session clientSession, CharacterDao.Character currentCharacter) {
     String remoteIp = extractRemoteIp(clientSession);
     Map<String, Object> activeBan =
-        FairPlayBanStore.activeBan(
-            game.ctx.database(), clientSession.account(), currentCharacter.id(), remoteIp);
+        FairPlayBanStore.activeBanForAccount(
+            game.ctx.database(),
+            clientSession.account(),
+            currentCharacter.accountId(),
+            currentCharacter.id(),
+            remoteIp);
     if (activeBan == null) {
       return false;
     }

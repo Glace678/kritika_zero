@@ -209,8 +209,8 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private boolean rejectSuspendedSwitch(Session clientSession) {
     String remoteIp = extractRemoteIp(clientSession);
     var activeBan =
-        org.jfzr.fairplay.FairPlayBanStore.activeBan(
-            this.ctx.database(), clientSession.account(), 0L, remoteIp);
+        org.jfzr.fairplay.FairPlayBanStore.activeBanForAccount(
+            this.ctx.database(), clientSession.account(), clientSession.accountId(), 0L, remoteIp);
     if (activeBan == null) {
       return false;
     }

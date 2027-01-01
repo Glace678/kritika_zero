@@ -61,6 +61,7 @@ public final class GatewayDualBanRecheckRegression {
       testScenarioBDbBanBlocksLiveGatewayConnection(ctx, db);
       testScenarioCAllowSwitchAndSessionGatewayRouterGuards(ctx, db);
       testScenarioDAccountLevelRevocationApis();
+      testScenarioENumericAccountIdBanGuards(ctx, db);
       testNormalUnbannedLoginAndSwitchFlow(ctx);
       System.out.println("GATEWAY_DUAL_BAN_RECHECK_REGRESSION PASS assertions=" + assertions);
     } finally {
@@ -333,6 +334,99 @@ public final class GatewayDualBanRecheckRegression {
       chGw.finishAndReleaseAll();
       chGame.finishAndReleaseAll();
       chOther.finishAndReleaseAll();
+    }
+  }
+
+  private static void testScenarioENumericAccountIdBanGuards(GameContext ctx, Database db)
+      throws Exception {
+    Session gwBefore = new Session("sc-e-gw-before", null, Stage.GATEWAY);
+    gwBefore.account("AlicePlayer01");
+    gwBefore.accountId(1001L);
+    byte[] claimBody =
+        extractSwitchClaimBody(ctx.loginFrames().allowSwitchChannel(gwBefore).body());
+
+    long numericBanId = 0L;
+    long zeroBanId = 0L;
+    EmbeddedChannel gwKickCh = new EmbeddedChannel();
+    EmbeddedChannel gameKickCh = new EmbeddedChannel();
+    EmbeddedChannel unboundCh = new EmbeddedChannel();
+    try {
+      try (Connection conn = db.open()) {
+        numericBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "1001", 3600L, "numeric_id", "gm");
+        zeroBanId = FairPlayBanStore.ban(conn, "ACCOUNT", "0", 3600L, "zero_guard", "gm");
+      }
+      check(
+          ctx.loginFrames().resolveActiveAccount(gwBefore) == null,
+          "Scenario E: resolveActiveAccount 拦截数字 accountId 封禁并返回 null");
+
+      Session gameClaim = new Session("sc-e-game-claim", null, Stage.GAME);
+      boolean claimed = ctx.loginFrames().claimSwitch(gameClaim, claimBody);
+      check(!claimed, "Scenario E: claimSwitch 拦截数字 accountId 封禁并返回 false");
+      check(gameClaim.isRevoked(), "Scenario E: claimSwitch 拒绝后吊销会话");
+
+      SessionManager sm = new SessionManager();
+      Session gwOnline = new Session("sc-e-gw-online", gwKickCh, Stage.GATEWAY);
+      gwOnline.account("AlicePlayer01");
+      gwOnline.accountId(1001L);
+      Session gameOnline = new Session("sc-e-game-online", gameKickCh, Stage.GAME);
+      gameOnline.account("AlicePlayer01");
+      gameOnline.accountId(1001L);
+      Session unboundZero = new Session("sc-e-unbound-zero", unboundCh, Stage.GATEWAY);
+      unboundZero.account("NormalPlayer01");
+      unboundZero.accountId(0L);
+      sm.add(gwOnline);
+      sm.add(gameOnline);
+      sm.add(unboundZero);
+
+      check(
+          FairPlayBanStore.checkLiveSessionBan(db, gwOnline) != null,
+          "Scenario E: checkLiveSessionBan 命中网关数字 accountId 封禁");
+      check(
+          FairPlayBanStore.checkLiveSessionBan(db, unboundZero) == null,
+          "Scenario E: checkLiveSessionBan 不误伤 accountId==0 会话");
+
+      int kicked = FairPlayBanStore.kickMatching(sm, "ACCOUNT", "1001");
+      check(kicked == 2, "Scenario E: kickMatching 按数字 accountId 踢出网关与游戏会话");
+      check(
+          gwOnline.isRevoked() && !gwKickCh.isOpen(),
+          "Scenario E: 网关在线会话已被吊销并关闭");
+      check(
+          gameOnline.isRevoked() && !gameKickCh.isOpen(),
+          "Scenario E: 游戏在线会话已被吊销并关闭");
+
+      check(
+          FairPlayBanStore.kickMatching(sm, "ACCOUNT", "0") == 0,
+          "Scenario E: kickMatching 不对 accountId==0 误匹配 target_value=\"0\"");
+      check(
+          !unboundZero.isRevoked() && unboundCh.isOpen(),
+          "Scenario E: accountId==0 会话未被误踢");
+
+      GatewayHandler gateway = new GatewayHandler(ctx);
+      var findPostAuthBan =
+          GatewayHandler.class.getDeclaredMethod(
+              "findPostAuthBan", String.class, long.class, String.class);
+      findPostAuthBan.setAccessible(true);
+      check(
+          findPostAuthBan.invoke(gateway, "AlicePlayer01", 1001L, "") != null,
+          "Scenario E: GatewayHandler.findPostAuthBan 命中数字 accountId 封禁");
+      check(
+          findPostAuthBan.invoke(gateway, "NormalPlayer01", 0L, "") == null,
+          "Scenario E: GatewayHandler.findPostAuthBan 不对 accountId==0 误匹配 target_value=\"0\"");
+
+      FairPlayBanStore.clearSessionRecheck(gwOnline);
+      FairPlayBanStore.clearSessionRecheck(unboundZero);
+    } finally {
+      try (Connection conn = db.open()) {
+        if (numericBanId > 0L) {
+          FairPlayBanStore.unban(conn, numericBanId, "test_cleanup");
+        }
+        if (zeroBanId > 0L) {
+          FairPlayBanStore.unban(conn, zeroBanId, "test_cleanup");
+        }
+      }
+      gwKickCh.finishAndReleaseAll();
+      gameKickCh.finishAndReleaseAll();
+      unboundCh.finishAndReleaseAll();
     }
   }
 
