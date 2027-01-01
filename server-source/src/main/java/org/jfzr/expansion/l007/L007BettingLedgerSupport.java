@@ -10,7 +10,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -27,22 +26,22 @@ final class L007BettingLedgerSupport {
   private L007BettingLedgerSupport() {}
 
   static void ensureRoundTable(P12WaveStateDao stateDao) {
-    stateDao.runAtomic(
-        true,
-        conn -> {
-          try (Statement st = conn.createStatement()) {
-            st.execute(
-                "CREATE TABLE IF NOT EXISTS p12_betting_round ("
-                    + "round_id INTEGER PRIMARY KEY, state TEXT NOT NULL,"
-                    + " winning_option INTEGER NOT NULL DEFAULT -1,"
-                    + " win_player_name TEXT NOT NULL DEFAULT '',"
-                    + " fee_bps INTEGER NOT NULL DEFAULT 0,"
-                    + " close_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,"
-                    + " settled_total_pool INTEGER NOT NULL DEFAULT -1,"
-                    + " settled_win_pool INTEGER NOT NULL DEFAULT -1)");
-          }
-          return null;
-        });
+    L007BettingStore.ensureRoundSchema(stateDao);
+  }
+
+  static boolean hasDueOpenRoundsInTx(Connection conn, long nowMillis) throws SQLException {
+    if (!TradeModels.tableExists(conn, "p12_betting_round")) {
+      return false;
+    }
+    String sql =
+        "SELECT 1 FROM p12_betting_round"
+            + " WHERE state = 'OPEN' AND close_at > 0 AND close_at <= ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, nowMillis);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   static RoundStateSnapshot loadRoundInTx(Connection conn, int roundId) throws SQLException {
@@ -90,7 +89,8 @@ final class L007BettingLedgerSupport {
     }
     try (PreparedStatement ps =
         conn.prepareStatement(
-            "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = ? AND status = 'PLACED'")) {
+            "SELECT COUNT(*) FROM p12_betting_ticket"
+                + " WHERE round_id = ? AND status = 'PLACED' AND stake > 0")) {
       ps.setInt(1, roundId);
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next() ? rs.getInt(1) : 0;
@@ -150,7 +150,7 @@ final class L007BettingLedgerSupport {
     try (PreparedStatement ps =
         conn.prepareStatement(
             "SELECT ticket_id, stake FROM p12_betting_ticket"
-                + " WHERE round_id = ? AND character_id = ? AND status = 'PLACED'"
+                + " WHERE round_id = ? AND character_id = ? AND status = 'PLACED' AND stake > 0"
                 + " ORDER BY ticket_id ASC")) {
       ps.setInt(1, roundId);
       ps.setInt(2, characterId);
@@ -179,26 +179,31 @@ final class L007BettingLedgerSupport {
   static void disburseVoidRefundInTx(
       Connection conn, int roundId, int characterId, long refundAmount) throws SQLException {
     String poolAccount = "betting:round:" + roundId;
-    long poolBalance = queryBettingPoolBalanceInTx(conn, poolAccount);
-    if (poolBalance < refundAmount) {
-      throw new BusinessRejectionException(
-          "Betting pool balance insufficient for void refund: roundId=" + roundId
-              + ", poolBalance=" + poolBalance + ", refund=" + refundAmount);
+    long poolBalance = 0L;
+    UnifiedGameLedgerRepository ledger = null;
+    if (UnifiedGameLedgerRepository.enabled()) {
+      poolBalance = queryBettingPoolBalanceInTx(conn, poolAccount);
+      if (poolBalance < refundAmount) {
+        throw new BusinessRejectionException(
+            "Betting pool balance insufficient for void refund: roundId=" + roundId
+                + ", poolBalance=" + poolBalance + ", refund=" + refundAmount);
+      }
+      String idemKey = L007BettingLifecycleEngine.voidRefundIdemKey(roundId, characterId);
+      ledger = new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REWARD, idemKey);
     }
-    String idemKey = L007BettingLifecycleEngine.voidRefundIdemKey(roundId, characterId);
-    var ledger =
-        new UnifiedGameLedgerRepository(conn, P12EconomyService.OP_BETTING_REWARD, idemKey);
     long[] wallet = readWalletInTx(conn, characterId);
     if (refundAmount <= (long) Integer.MAX_VALUE - wallet[0]) {
       long nextGold = creditWalletGoldInTx(conn, characterId, wallet[0], wallet[1], refundAmount);
-      ledger.transfer(
-          poolAccount,
-          UnifiedGameLedgerRepository.player(characterId),
-          "GOLD",
-          0L,
-          refundAmount,
-          poolBalance - refundAmount,
-          nextGold);
+      if (ledger != null) {
+        ledger.transfer(
+            poolAccount,
+            UnifiedGameLedgerRepository.player(characterId),
+            "GOLD",
+            0L,
+            refundAmount,
+            poolBalance - refundAmount,
+            nextGold);
+      }
       return;
     }
     disburseOverflowRefundByMailInTx(
@@ -236,17 +241,21 @@ final class L007BettingLedgerSupport {
       if (mailId <= 0L) {
         throw new BusinessRejectionException("Invalid void refund mail id");
       }
-      currentPool -= chunk;
-      ledger.transfer(
-          poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, currentPool,
-          chunk);
+      if (ledger != null) {
+        currentPool -= chunk;
+        ledger.transfer(
+            poolAccount, "escrow:mail:" + characterId + ":" + mailId, "GOLD", 0L, chunk, currentPool,
+            chunk);
+      }
       remaining -= chunk;
     }
   }
 
   private static long[] readWalletInTx(Connection conn, int characterId) throws SQLException {
+    boolean hasDeleteAt = TradeModels.columnExists(conn, "game_character", "delete_at");
     String sql =
         "SELECT gold, dia FROM game_character WHERE id = ?"
+            + (hasDeleteAt ? " AND delete_at IS NULL" : "")
             + " AND typeof(gold) = 'integer' AND typeof(dia) = 'integer'"
             + " AND gold BETWEEN 0 AND 2147483647 AND dia BETWEEN 0 AND 2147483647";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -267,9 +276,11 @@ final class L007BettingLedgerSupport {
     if (nextGold < 0L || nextGold > Integer.MAX_VALUE) {
       throw new BusinessRejectionException("Wallet ceiling exceeded on void refund");
     }
+    boolean hasDeleteAt = TradeModels.columnExists(conn, "game_character", "delete_at");
     String sql =
         "UPDATE game_character SET gold = ?, updated_at = datetime('now')"
-            + " WHERE id = ? AND gold = ? AND dia = ?";
+            + " WHERE id = ? AND gold = ? AND dia = ?"
+            + (hasDeleteAt ? " AND delete_at IS NULL" : "");
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, nextGold);
       ps.setInt(2, characterId);

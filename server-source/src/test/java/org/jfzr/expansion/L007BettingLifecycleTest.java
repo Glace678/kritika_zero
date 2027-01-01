@@ -558,6 +558,358 @@ public final class L007BettingLifecycleTest {
     check(poolRemaining == 0L, "betting:round:202 pool balance conserved at exactly 0");
   }
 
+  private static void deleteTempDir(Path tempDir) {
+    try {
+      Files.walk(tempDir)
+          .sorted((a, b) -> b.compareTo(a))
+          .forEach(p -> {
+            try {
+              Files.deleteIfExists(p);
+            } catch (Exception ignored) {
+              // temp cleanup best-effort
+            }
+          });
+    } catch (Exception ignored) {
+      // temp cleanup best-effort
+    }
+  }
+
+  private static void verifySingleCharacterIsolation() throws Exception {
+    Path tempDir = Files.createTempDirectory("l007-isolation-");
+    Database db = new Database(tempDir.resolve("isolation.db").toString());
+    try {
+      seedSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Map<Integer, List<Packet>> pushed = new LinkedHashMap<>();
+      java.util.function.BiConsumer<Integer, Packet> failingSink =
+          (charId, packet) -> {
+            if (charId == 101) {
+              throw new RuntimeException("session closed");
+            }
+            pushed.computeIfAbsent(charId, ignored -> new ArrayList<>()).add(packet);
+          };
+
+      int directPushed =
+          L007BettingProtocolHandler.pushRewardStatusToCharacters(
+              List.of(101, 102, 103), true, failingSink);
+      check(directPushed == 2, "pushRewardStatusToCharacters returns count of successful pushes");
+      pushed.clear();
+
+      try (L007BettingLifecycleEngine engine = new L007BettingLifecycleEngine(dao, failingSink)) {
+        long openAt = System.currentTimeMillis();
+        check(engine.openRound(301, openAt, openAt + 60_000L, 500), "openRound 301 succeeds");
+
+        Session alice = makeSession(101, 1L, "Alice");
+        Session bob = makeSession(102, 2L, "Bob");
+        Session carol = makeSession(103, 3L, "Carol");
+        check(
+            ((Number)
+                        dispatchP12(
+                                db,
+                                alice,
+                                P12EconomyService.OP_BETTING_REQUEST,
+                                new PacketWriter().u32(1).u32(1000).toByteArray())
+                            .get("Result"))
+                    .intValue()
+                == 0,
+            "Alice bets 1000 on round 301");
+        check(
+            ((Number)
+                        dispatchP12(
+                                db,
+                                bob,
+                                P12EconomyService.OP_BETTING_REQUEST,
+                                new PacketWriter().u32(2).u32(2000).toByteArray())
+                            .get("Result"))
+                    .intValue()
+                == 0,
+            "Bob bets 2000 on round 301");
+        check(
+            ((Number)
+                        dispatchP12(
+                                db,
+                                carol,
+                                P12EconomyService.OP_BETTING_REQUEST,
+                                new PacketWriter().u32(1).u32(1500).toByteArray())
+                            .get("Result"))
+                    .intValue()
+                == 0,
+            "Carol bets 1500 on round 301");
+
+        // Soft-delete Bob (102)
+        exec(db, "UPDATE game_character SET delete_at = '2026-01-01 00:00:00' WHERE id = 102");
+
+        // voidRound pushes 0x00A7(true): 101 throws, 102 & 103 still notified
+        VoidOutcome voidOutcome = engine.voidRound(301, "ISOLATION_VOID", openAt + 1000L);
+        check(voidOutcome.transitioned(), "round 301 voided");
+        check(!pushed.containsKey(101), "char 101 push failed and was isolated");
+        check(
+            pushed.getOrDefault(102, List.of()).size() == 1
+                && decodeRewardNotice(pushed.get(102).get(0)),
+            "char 102 received 0x00A7(true) despite 101 throwing");
+        check(
+            pushed.getOrDefault(103, List.of()).size() == 1
+                && decodeRewardNotice(pushed.get(103).get(0)),
+            "char 103 received 0x00A7(true) despite 101 throwing");
+
+        // refundAllVoidTickets: 101 commits despite push error, 102 skipped (soft-deleted), 103 refunded
+        pushed.clear();
+        Map<Integer, Long> refunded = engine.refundAllVoidTickets(301, openAt + 2000L);
+        check(
+            refunded.equals(Map.of(101, 1000L, 103, 1500L)),
+            "refundAllVoidTickets refunded 101 and 103 while isolating 102");
+        check(goldOf(db, 101) == 100_000L, "Alice gold 100% restored despite push exception");
+        check(goldOf(db, 103) == 100_000L, "Carol gold 100% restored despite Bob soft-delete");
+        check(goldOf(db, 102) == 98_000L, "soft-deleted Bob gold untouched");
+        check(
+            "PLACED"
+                .equals(
+                    queryString(
+                        db,
+                        "SELECT status FROM p12_betting_ticket WHERE round_id = 301 AND character_id = 102")),
+            "soft-deleted Bob ticket remains PLACED");
+        check(
+            pushed.getOrDefault(103, List.of()).size() == 1
+                && !decodeRewardNotice(pushed.get(103).get(0)),
+            "Carol received 0x00A7(false) after void refund");
+      }
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      deleteTempDir(tempDir);
+    }
+  }
+
+  private static void verifyLegacySchemaMigrationAndIdleTickReadOnly() throws Exception {
+    Path tempDir = Files.createTempDirectory("l007-legacy-schema-");
+    Database db = new Database(tempDir.resolve("legacy.db").toString());
+    try {
+      seedSchema(db);
+      long closeAt = 5_000_000L;
+      // Manually create legacy p12_betting_round WITHOUT settled_total_pool / settled_win_pool
+      exec(
+          db,
+          "CREATE TABLE p12_betting_round ("
+              + "round_id INTEGER PRIMARY KEY, state TEXT NOT NULL,"
+              + " winning_option INTEGER NOT NULL DEFAULT -1,"
+              + " win_player_name TEXT NOT NULL DEFAULT '',"
+              + " fee_bps INTEGER NOT NULL DEFAULT 0,"
+              + " close_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL)");
+      exec(
+          db,
+          "INSERT INTO p12_betting_round(round_id,state,winning_option,win_player_name,fee_bps,close_at,updated_at)"
+              + " VALUES(401, 'OPEN', -1, '', 500, " + closeAt + ", 4900000)");
+      exec(
+          db,
+          "CREATE TABLE p12_betting_ticket ("
+              + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+              + " round_id INTEGER NOT NULL, option_id INTEGER NOT NULL,"
+              + " stake INTEGER NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      // First read-only entry point must auto-migrate without no such column error
+      check(
+          !L007BettingProtocolHandler.hasAcquireableReward(dao, 101),
+          "hasAcquireableReward succeeds on legacy schema");
+
+      try (L007BettingLifecycleEngine engine = new L007BettingLifecycleEngine(dao, null)) {
+        RoundStateSnapshot snap = engine.loadRound(401);
+        check(
+            snap != null
+                && L007BettingLifecycleEngine.STATE_OPEN.equals(snap.state())
+                && snap.settledTotalPool() == -1L
+                && snap.settledWinPool() == -1L,
+            "loadRound succeeds on migrated legacy schema");
+
+        boolean hasTotalPool = false;
+        boolean hasWinPool = false;
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement();
+            ResultSet rs = st.executeQuery("PRAGMA table_info(p12_betting_round)")) {
+          while (rs.next()) {
+            String col = rs.getString("name");
+            if ("settled_total_pool".equals(col)) {
+              hasTotalPool = true;
+            } else if ("settled_win_pool".equals(col)) {
+              hasWinPool = true;
+            }
+          }
+        }
+        check(hasTotalPool && hasWinPool, "legacy table migrated with settled_total_pool and settled_win_pool");
+
+        // Idle tick when no round is due must not acquire SQLite write lock:
+        // Hold BEGIN IMMEDIATE on a separate raw connection; read-only tick must still succeed immediately.
+        try (Connection writeLocker =
+            java.sql.DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("legacy.db"))) {
+          try (Statement st = writeLocker.createStatement()) {
+            st.execute("BEGIN IMMEDIATE");
+          }
+          try {
+            check(
+                engine.tick(closeAt - 1000L).isEmpty(),
+                "idle tick 1 returns empty without acquiring write lock");
+            check(
+                engine.tick(closeAt - 500L).isEmpty(),
+                "idle tick 2 returns empty without acquiring write lock");
+          } finally {
+            try (Statement st = writeLocker.createStatement()) {
+              st.execute("ROLLBACK");
+            }
+          }
+        }
+
+        // Settle migrated legacy round
+        SettlementOutcome outcome = engine.settleRound(401, 1, "LegacyWinner", closeAt + 1000L);
+        check(outcome.transitioned(), "settleRound succeeds on migrated legacy round");
+      }
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      deleteTempDir(tempDir);
+    }
+  }
+
+  private static void verifyLegacyFallbackVoidRefundAndSoftDelete() throws Exception {
+    Path tempDir = Files.createTempDirectory("l007-legacy-fallback-");
+    Database db = new Database(tempDir.resolve("fallback.db").toString());
+    String prevFallback = System.getProperty("jfzr.ledger.legacyFallback");
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      seedSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (L007BettingLifecycleEngine engine = new L007BettingLifecycleEngine(dao, null)) {
+        long openAt = System.currentTimeMillis();
+        check(engine.openRound(501, openAt, openAt + 60_000L, 500), "openRound 501 succeeds");
+
+        // Simulate legacy-mode bets (no economy_double_entry_journal entries exist)
+        exec(
+            db,
+            "CREATE TABLE IF NOT EXISTS p12_betting_ticket ("
+                + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+                + " round_id INTEGER NOT NULL, option_id INTEGER NOT NULL,"
+                + " stake INTEGER NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+        exec(db, "UPDATE game_character SET gold = gold - 1000 WHERE id = 101");
+        exec(db, "UPDATE game_character SET gold = gold - 500 WHERE id = 102");
+        exec(db, "UPDATE game_character SET gold = gold - 800 WHERE id = 103");
+        exec(
+            db,
+            "INSERT INTO p12_betting_ticket(character_id, round_id, option_id, stake, status, updated_at)"
+                + " VALUES(101, 501, 1, 1000, 'PLACED', " + openAt + "),"
+                + " (102, 501, 2, 500, 'PLACED', " + openAt + "),"
+                + " (103, 501, 1, 800, 'PLACED', " + openAt + ")");
+
+        // Raise Bob wallet near Integer.MAX_VALUE to trigger overflow mail refund
+        long nearCap = (long) Integer.MAX_VALUE - 100L;
+        exec(db, "UPDATE game_character SET gold = " + nearCap + " WHERE id = 102");
+        // Soft-delete Carol (103)
+        exec(db, "UPDATE game_character SET delete_at = '2026-01-01 00:00:00' WHERE id = 103");
+
+        VoidOutcome voided = engine.voidRound(501, "FALLBACK_VOID", openAt + 1000L);
+        check(voided.transitioned(), "round 501 voided under legacyFallback");
+
+        // Soft-deleted Carol directly rejected by readWalletInTx
+        boolean carolRejected = false;
+        try {
+          engine.claimVoidRefund(501, 103, openAt + 1100L);
+        } catch (BusinessRejectionException expected) {
+          carolRejected = true;
+        }
+        check(carolRejected, "soft-deleted Carol rejected on claimVoidRefund");
+        check(goldOf(db, 103) == 99_200L, "soft-deleted Carol gold unchanged");
+
+        // Batch sweep refunds Alice directly and Bob via overflow mail, skipping Carol
+        Map<Integer, Long> swept = engine.refundAllVoidTickets(501, openAt + 1200L);
+        check(
+            swept.equals(Map.of(101, 1000L, 102, 500L)),
+            "legacyFallback refunded Alice (direct) and Bob (mail)");
+        check(goldOf(db, 101) == 100_000L, "Alice gold restored directly under legacyFallback");
+        check(goldOf(db, 102) == nearCap, "Bob wallet stayed at near-cap while overflow mailed");
+        check(
+            queryLong(db, "SELECT COALESCE(SUM(gold), 0) FROM track2_mail WHERE owner = 102")
+                == 500L,
+            "Bob received 500 gold overflow refund via track2_mail under legacyFallback");
+        check(goldOf(db, 103) == 99_200L, "soft-deleted Carol gold still unchanged after sweep");
+      }
+    } finally {
+      if (prevFallback == null) {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      } else {
+        System.setProperty("jfzr.ledger.legacyFallback", prevFallback);
+      }
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      deleteTempDir(tempDir);
+    }
+  }
+
+  private static void verifyNegativeWinningOptionAndZeroStakeGuard() throws Exception {
+    Path tempDir = Files.createTempDirectory("l007-option-zero-stake-");
+    Database db = new Database(tempDir.resolve("guard.db").toString());
+    try {
+      seedSchema(db);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      try (L007BettingLifecycleEngine engine = new L007BettingLifecycleEngine(dao, null)) {
+        long openAt = System.currentTimeMillis();
+        // Round A (601): reject negative winningOption
+        check(engine.openRound(601, openAt, openAt + 60_000L, 500), "openRound 601 succeeds");
+        check(engine.closeRound(601, openAt + 1000L), "closeRound 601 succeeds");
+        boolean negRejected = false;
+        try {
+          engine.settleRound(601, -1, "Bad", openAt + 2000L);
+        } catch (BusinessRejectionException expected) {
+          negRejected = true;
+        }
+        check(negRejected, "settleRound rejects winningOption < 0");
+        RoundStateSnapshot snapA = engine.loadRound(601);
+        check(
+            snapA != null
+                && L007BettingLifecycleEngine.STATE_CLOSED.equals(snapA.state())
+                && snapA.winningOption() == -1,
+            "round 601 remains CLOSED with winning_option == -1 after negative option rejection");
+
+        // Round B (602): valid ticket + injected stake=0 dirty PLACED row must still converge to VOID
+        exec(db, "DROP TABLE IF EXISTS p12_betting_ticket");
+        exec(
+            db,
+            "CREATE TABLE p12_betting_ticket ("
+                + "ticket_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+                + " round_id INTEGER NOT NULL, option_id INTEGER NOT NULL,"
+                + " stake INTEGER NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+        check(engine.openRound(602, openAt, openAt + 60_000L, 500), "openRound 602 succeeds");
+        Session alice = makeSession(101, 1L, "Alice");
+        check(
+            ((Number)
+                        dispatchP12(
+                                db,
+                                alice,
+                                P12EconomyService.OP_BETTING_REQUEST,
+                                new PacketWriter().u32(1).u32(1000).toByteArray())
+                            .get("Result"))
+                    .intValue()
+                == 0,
+            "Alice bets 1000 on round 602");
+        exec(
+            db,
+            "INSERT INTO p12_betting_ticket(character_id, round_id, option_id, stake, status, updated_at)"
+                + " VALUES(102, 602, 1, 0, 'PLACED', " + openAt + ")");
+
+        VoidOutcome voidB = engine.voidRound(602, "ZERO_STAKE_TEST", openAt + 3000L);
+        check(voidB.transitioned(), "round 602 voided");
+        Map<Integer, Long> sweptB = engine.refundAllVoidTickets(602, openAt + 4000L);
+        check(sweptB.equals(Map.of(101, 1000L)), "Alice refunded 1000 on round 602");
+        check(goldOf(db, 101) == 100_000L, "Alice gold restored on round 602");
+        RoundStateSnapshot snapB = engine.loadRound(602);
+        check(
+            snapB != null && L007BettingLifecycleEngine.STATE_VOID.equals(snapB.state()),
+            "round 602 converged to VOID despite stake=0 dirty PLACED row");
+      }
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      deleteTempDir(tempDir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     verifyWireDecoder();
     Path tempDir = Files.createTempDirectory("l007-betting-lifecycle-");
@@ -578,16 +930,12 @@ public final class L007BettingLifecycleTest {
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       db.close();
-      Files.walk(tempDir)
-          .sorted((a, b) -> b.compareTo(a))
-          .forEach(p -> {
-            try {
-              Files.deleteIfExists(p);
-            } catch (Exception ignored) {
-              // temp cleanup best-effort
-            }
-          });
+      deleteTempDir(tempDir);
     }
+    verifySingleCharacterIsolation();
+    verifyLegacySchemaMigrationAndIdleTickReadOnly();
+    verifyLegacyFallbackVoidRefundAndSoftDelete();
+    verifyNegativeWinningOptionAndZeroStakeGuard();
     System.out.println("L007_BETTING_LIFECYCLE_TEST PASS assertions=" + assertions);
   }
 }

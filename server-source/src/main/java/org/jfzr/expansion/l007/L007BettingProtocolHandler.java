@@ -28,12 +28,15 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Protocol handler for {@code 0xC5DB} ({@code RequestActivatedBettingList} -> {@code 0x5C6E}) and
  * {@code 0x00A7} ({@code OnNoticeBettingRewardStatus}) push notifications.
  */
 public final class L007BettingProtocolHandler {
+  private static final Logger log = LoggerFactory.getLogger(L007BettingProtocolHandler.class);
   public static final int OP_C2S_ACTIVATED_LIST = 0xC5DB;
   public static final int OP_S2C_ACTIVATED_LIST_RESULT = 0x5C6E;
   public static final int OP_S2C_NOTICE_REWARD_STATUS = 0x00A7;
@@ -181,6 +184,7 @@ public final class L007BettingProtocolHandler {
     if (stateDao == null || characterId <= 0) {
       return false;
     }
+    L007BettingStore.ensureRoundSchema(stateDao);
     return stateDao.runRead(conn -> hasAcquireableRewardInTx(conn, characterId));
   }
 
@@ -209,9 +213,19 @@ public final class L007BettingProtocolHandler {
     Packet packet = buildRewardStatusPacket(acquireable);
     int pushed = 0;
     for (Integer charId : characterIds) {
-      if (charId != null && charId > 0) {
+      if (charId == null || charId <= 0) {
+        continue;
+      }
+      try {
         sender.accept(charId, packet);
         pushed++;
+      } catch (RuntimeException failure) {
+        log.warn(
+            "L007 0x00A7 reward status push failed: charId={}, acquireable={}, err={}",
+            charId,
+            acquireable,
+            failure.getMessage(),
+            failure);
       }
     }
     return pushed;
