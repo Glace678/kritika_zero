@@ -6,6 +6,8 @@ package org.jfzr.protocol;
 
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -18,6 +20,8 @@ import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.combat.NpcCombatStatsResolver;
+import org.jfzr.combat.SkillCast;
+import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.handler.CombatActionRouter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -27,10 +31,12 @@ public final class StageTargetDamageRateGuardRegression {
   private static final int BOSS_SERIAL = 900101;
   private static final int MONSTER_B_SERIAL = 900102;
   private static final int CHAR_ID = 1001;
+  private static final int OP_SIMPLE_ACTOR_POS = 43186;
   private static final double BOSS_MAX_HP = 100_000.0;
   private static final double PLAYER_MAX_HP = 5_000.0;
   private static final long ONE_MS = 1_000_000L;
   private static final long MIN_INTERVAL = HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+  private static final long DAMAGE_MIN_INTERVAL = StageTargetDamage.MIN_INTERVAL_NANOS;
 
   public static void main(String[] args) throws Exception {
     Path resourceRoot = prepareFormulaRoot(args.length > 0 ? Path.of(args[0]) : null);
@@ -41,8 +47,10 @@ public final class StageTargetDamageRateGuardRegression {
       verifyMultiTargetAndBidirectionalIsolation(tables);
       verifyMultiRoomIsolation();
       verifyPreconditionsAndCapacityProtection();
+      verifyMultiHitSkill50msAllowedWithToughness();
+      verifyBasicAttack10msFloodBlockedConsistently();
       System.out.println(
-          "STAGE_TARGET_DAMAGE_RATE_GUARD_REGRESSION passed=true cases=5 fifo_eviction_blocked=true");
+          "STAGE_TARGET_DAMAGE_RATE_GUARD_REGRESSION passed=true cases=7 fifo_eviction_blocked=true");
     } finally {
       StageTargetDamage.resetNanoClockForTest();
       deleteRecursively(resourceRoot);
@@ -56,7 +64,7 @@ public final class StageTargetDamageRateGuardRegression {
     try {
       Session session = createCombatSession(channel, "fifo-eviction-attacker", tables);
       StageCombatState room = session.stageRoom().combat();
-      registerHostile(room, BOSS_SERIAL, "BossFixture", BOSS_MAX_HP);
+      registerHostile(session, room, BOSS_SERIAL, "BossFixture", BOSS_MAX_HP);
       List<Integer> sentOpcodes = new ArrayList<>();
 
       byte[] realHit = buildHitPacket(new int[][] {{BOSS_SERIAL, PLAYER_SERIAL}});
@@ -98,7 +106,7 @@ public final class StageTargetDamageRateGuardRegression {
     try {
       Session session = createCombatSession(channel, "normal-interval-player", tables);
       StageCombatState room = session.stageRoom().combat();
-      registerHostile(room, BOSS_SERIAL, "BossFixture", BOSS_MAX_HP);
+      registerHostile(session, room, BOSS_SERIAL, "BossFixture", BOSS_MAX_HP);
       List<Integer> sentOpcodes = new ArrayList<>();
 
       byte[] realHit = buildHitPacket(new int[][] {{BOSS_SERIAL, PLAYER_SERIAL}});
@@ -125,8 +133,8 @@ public final class StageTargetDamageRateGuardRegression {
     try {
       Session session = createCombatSession(channel, "multi-target-player", tables);
       StageCombatState room = session.stageRoom().combat();
-      registerHostile(room, BOSS_SERIAL, "MonsterA", BOSS_MAX_HP);
-      registerHostile(room, MONSTER_B_SERIAL, "MonsterB", BOSS_MAX_HP);
+      registerHostile(session, room, BOSS_SERIAL, "MonsterA", BOSS_MAX_HP);
+      registerHostile(session, room, MONSTER_B_SERIAL, "MonsterB", BOSS_MAX_HP);
       List<Integer> sentOpcodes = new ArrayList<>();
 
       byte[] hitA = buildHitPacket(new int[][] {{BOSS_SERIAL, PLAYER_SERIAL}});
@@ -179,11 +187,17 @@ public final class StageTargetDamageRateGuardRegression {
       StageCombatState room = session.stageRoom().combat();
       long t0 = 40_000_000_000L;
 
+      require(
+          !StageTargetDamage.canDamageMonster(room, session, 0, PLAYER_SERIAL, 10.0, t0),
+          "case5: canDamageMonster must reject zero target");
       require(StageTargetDamage.damageTarget(room, session, 0, PLAYER_SERIAL, 10.0, t0) == -1.0,
           "case5: zero target rejected");
       require(StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 0.0, t0) == -1.0,
           "case5: zero damage rejected");
       room.roster.monsterHp(BOSS_SERIAL, 0.0);
+      require(
+          !StageTargetDamage.canDamageMonster(room, session, BOSS_SERIAL, PLAYER_SERIAL, 10.0, t0),
+          "case5: canDamageMonster must reject dead monster");
       require(StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 10.0, t0) == -1.0,
           "case5: dead monster rejected");
       require(StageTargetDamage.trackedPairCountForTest(room) == 0,
@@ -199,6 +213,10 @@ public final class StageTargetDamageRateGuardRegression {
       }
       int overflowSerial = base + StageTargetDamage.MAX_ENTRIES_PER_ROOM;
       room.roster.monsterHp(overflowSerial, 100.0);
+      require(
+          !StageTargetDamage.canDamageMonster(
+              room, session, overflowSerial, PLAYER_SERIAL, 5.0, t0 + ONE_MS),
+          "case5: canDamageMonster must report false when active-window table is full");
       double overflowResult = StageTargetDamage.damageTarget(
           room, session, overflowSerial, PLAYER_SERIAL, 5.0, t0 + ONE_MS);
       require(overflowResult == -1.0,
@@ -208,10 +226,109 @@ public final class StageTargetDamageRateGuardRegression {
       require(firstStillProtected == -1.0,
           "case5: earliest active-window entry must remain protected from eviction");
 
+      require(
+          !StageTargetDamage.canDamageMonster(
+              room, session, overflowSerial, PLAYER_SERIAL, 5.0, t0 + DAMAGE_MIN_INTERVAL - ONE_MS),
+          "case5: canDamageMonster must stay false before 50ms cooldown");
+      require(
+          StageTargetDamage.canDamageMonster(
+              room, session, overflowSerial, PLAYER_SERIAL, 5.0, t0 + DAMAGE_MIN_INTERVAL),
+          "case5: canDamageMonster must return true once oldest entry cools down at 50ms");
       double allowedAfterCooldown = StageTargetDamage.damageTarget(
-          room, session, overflowSerial, PLAYER_SERIAL, 5.0, t0 + MIN_INTERVAL);
+          room, session, overflowSerial, PLAYER_SERIAL, 5.0, t0 + DAMAGE_MIN_INTERVAL);
       require(allowedAfterCooldown == 95.0,
-          "case5: once oldest entry cools down, new pair may evict it and succeed");
+          "case5: once oldest entry cools down at 50ms, new pair may evict it and succeed");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyMultiHitSkill50msAllowedWithToughness() {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createBasicSession(channel, "skill-50ms-multihit");
+      StageCombatState room = session.stageRoom().combat();
+      room.roster.monsterHp(BOSS_SERIAL, 1000.0);
+      var policy = new ToughnessEngine.Policy(true, 1.15, 0.45, 0.30, 0.20, 1500, 1000);
+      var toughness = ToughnessEngine.fixture(policy, BOSS_SERIAL, 200.0, false, Map.of());
+
+      long t0 = 50_000_000_000L;
+      long t1 = t0 + 50L * ONE_MS;
+      var seg0 = new SkillCast.Contact(1.0, "Fire", "Smash", "TestMultiHitSkill", 101L, 0);
+      var seg1 = new SkillCast.Contact(1.0, "Fire", "Smash", "TestMultiHitSkill", 101L, 1);
+
+      require(
+          StageTargetDamage.canDamageMonster(room, session, BOSS_SERIAL, PLAYER_SERIAL, 100.0, t0),
+          "case6: canDamageMonster must allow segment 0 at t0");
+      require(
+          StageTargetDamage.trackedPairCountForTest(room) == 0,
+          "case6: canDamageMonster must be strictly read-only");
+      toughness.accepted(BOSS_SERIAL, seg0, 100.0, false, t0);
+      double hpAfterSeg0 =
+          StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 100.0, t0);
+      require(hpAfterSeg0 == 900.0, "case6: segment 0 must deal damage");
+      require(
+          toughness.snapshot(BOSS_SERIAL, t0).current() == 100.0,
+          "case6: segment 0 must reduce toughness to 100");
+
+      require(
+          !StageTargetDamage.canDamageMonster(
+              room, session, BOSS_SERIAL, PLAYER_SERIAL, 100.0, t0 + 49L * ONE_MS),
+          "case6: sub-50ms hit must still be blocked by canDamageMonster");
+      require(
+          StageTargetDamage.canDamageMonster(room, session, BOSS_SERIAL, PLAYER_SERIAL, 100.0, t1),
+          "case6: legal 50ms segment 1 must pass canDamageMonster");
+      toughness.accepted(BOSS_SERIAL, seg1, 100.0, false, t1);
+      double hpAfterSeg1 =
+          StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 100.0, t1);
+      require(hpAfterSeg1 == 800.0, "case6: legal 50ms segment 1 must deal damage");
+      require(
+          toughness.snapshot(BOSS_SERIAL, t1).broken(),
+          "case6: legal 50ms segment 1 must break toughness consistently with damage");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyBasicAttack10msFloodBlockedConsistently() {
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session session = createBasicSession(channel, "basic-10ms-flood");
+      StageCombatState room = session.stageRoom().combat();
+      room.roster.monsterHp(BOSS_SERIAL, 1000.0);
+      var policy = new ToughnessEngine.Policy(true, 1.15, 0.45, 0.30, 0.20, 1500, 1000);
+      var toughness = ToughnessEngine.fixture(policy, BOSS_SERIAL, 500.0, false, Map.of());
+
+      long t0 = 60_000_000_000L;
+      toughness.accepted(BOSS_SERIAL, null, 100.0, false, t0);
+      double hpAfterFirst =
+          StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 100.0, t0);
+      require(hpAfterFirst == 900.0, "case7: initial basic hit must deal damage");
+      double toughnessAfterFirst = toughness.snapshot(BOSS_SERIAL, t0).current();
+      require(toughnessAfterFirst == 400.0, "case7: initial basic hit must reduce toughness once");
+
+      var unregisteredBasicHit =
+          new ToughnessEngine.Hit(0L, 0, 1.0, 100.0, "", "", ToughnessEngine.HitType.BASIC, false);
+      for (int i = 1; i <= 4; i++) {
+        long t = t0 + i * 10L * ONE_MS;
+        require(
+            !StageTargetDamage.canDamageMonster(room, session, BOSS_SERIAL, PLAYER_SERIAL, 100.0, t),
+            "case7: 10ms basic flood #" + i + " must be rejected by canDamageMonster");
+        toughness.accepted(BOSS_SERIAL, null, 100.0, false, t);
+        require(
+            !toughness.hit(BOSS_SERIAL, unregisteredBasicHit, t),
+            "case7: 10ms direct unregistered basic hit #" + i + " must be rejected");
+        double floodHp =
+            StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 100.0, t);
+        require(floodHp == -1.0, "case7: 10ms basic flood #" + i + " must not deal damage");
+        require(
+            room.roster.monsterHp(BOSS_SERIAL) == hpAfterFirst,
+            "case7: boss HP must remain unchanged during 10ms flood");
+        require(
+            toughness.snapshot(BOSS_SERIAL, t).current() == toughnessAfterFirst
+                && !toughness.snapshot(BOSS_SERIAL, t).broken(),
+            "case7: boss toughness must remain unchanged during 10ms flood");
+      }
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -247,13 +364,35 @@ public final class StageTargetDamageRateGuardRegression {
     StageCombatState room = session.stageRoom().combat();
     room.roleLevel = 1;
     room.damageEngine = new DamageFormulaEngine(tables);
+    seedAuthoritativePlayerPose(session, room, 10f, 0f, 10f);
     return session;
+  }
+
+  private static void seedAuthoritativePlayerPose(
+      Session session, StageCombatState room, float x, float y, float z) {
+    session.identityFrameSent(true);
+    session.scenePosition(new float[] {x, y, z});
+    session.sceneDirection(new float[] {1f, 0f, 0f});
+    Packet movePacket = new Packet(OP_SIMPLE_ACTOR_POS, simpleActorPosBody(PLAYER_SERIAL, x, y, z));
+    room.observeMotion(session, movePacket);
+    room.observeMotion(session, movePacket);
+  }
+
+  private static byte[] simpleActorPosBody(int serial, float x, float y, float z) {
+    byte[] body = new byte[20];
+    ByteBuffer buf = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(0, serial);
+    buf.putFloat(4, x);
+    buf.putFloat(8, y);
+    buf.putFloat(12, z);
+    buf.putInt(16, 0);
+    return body;
   }
 
   private static Session createBasicSession(EmbeddedChannel channel, String name) {
     Session session = new Session(name, channel, Stage.GAME);
-    session.playerSerial(PLAYER_SERIAL);
     session.characterId(CHAR_ID);
+    session.playerSerial(PLAYER_SERIAL);
     session.combatPlayerHp(PLAYER_MAX_HP);
     session.actorStatusValues(
         Map.of("MaxHp", PLAYER_MAX_HP, "AttackPower", 1000.0, "HitRating", 1000.0));
@@ -261,13 +400,14 @@ public final class StageTargetDamageRateGuardRegression {
   }
 
   private static void registerHostile(
-      StageCombatState room, int serial, String name, double maxHp) {
+      Session session, StageCombatState room, int serial, String name, double maxHp) {
     var actor = new DamageFormulaEngine.Actor(
         1, false, "BOSS", Map.of("AttackPower", 500.0, "Armor", 0.0, "HitRating", 1000.0));
     var stats = new NpcCombatStatsResolver.Stats((long) maxHp, actor);
     room.roster.opponents.put(serial, new StageMonsterRoster.Opponent(name, stats));
     room.roster.namesBySerial.put(serial, name);
     room.roster.monsterHp(serial, maxHp);
+    session.lootPosition(serial, new float[] {100f, 0f, 10f});
   }
 
   private static byte[] buildHitPacket(int[][] targetAndAttackerPairs) {

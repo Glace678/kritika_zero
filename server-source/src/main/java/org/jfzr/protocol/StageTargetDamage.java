@@ -9,14 +9,14 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.function.LongSupplier;
-import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.fairplay.CombatConsistencyValidator;
 import org.jfzr.physics.Vec;
 import org.jfzr.session.Session;
 import static org.jfzr.protocol.CombatHandler.log;
 
 final class StageTargetDamage {
-  static final long MIN_INTERVAL_NANOS = HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+  // 与 SkillCast.MIN_MULTI_HIT_PULSE_NANOS（50ms）对齐，避免合法多段技能命中被二次频控误拦截。
+  static final long MIN_INTERVAL_NANOS = 50_000_000L;
   static final int MAX_ENTRIES_PER_ROOM = 1024;
   private static final long RETENTION_NANOS = 8_000_000_000L;
   private static final Map<StageCombatState, RoomHitRateGuard> ROOM_GUARDS =
@@ -34,6 +34,44 @@ final class StageTargetDamage {
 
   static void resetNanoClockForTest() {
     nanoClock = System::nanoTime;
+  }
+
+  static boolean canDamageMonster(
+      StageCombatState room, Session session, int targetSerial, int attackerSerial, double damage) {
+    return canDamageMonster(
+        room, session, targetSerial, attackerSerial, damage, nanoClock.getAsLong());
+  }
+
+  static boolean canDamageMonster(
+      StageCombatState room,
+      Session session,
+      int targetSerial,
+      int attackerSerial,
+      double damage,
+      long nowNanos) {
+    if (room == null
+        || session == null
+        || targetSerial == 0
+        || targetSerial == session.playerSerial()
+        || !Double.isFinite(damage)
+        || damage <= 0.0) {
+      return false;
+    }
+    if (session.isTrialMentor(targetSerial)
+        || (session.isTrialMentor(attackerSerial) && session.questNpcId(targetSerial) == null)) {
+      return false;
+    }
+    if (!withinAuthoritativeRange(room, session, targetSerial, attackerSerial)) {
+      return false;
+    }
+    double previous = room.roster.monsterHp(targetSerial);
+    if (previous < 0.0) {
+      previous = room.roster.monsterMaxHp(targetSerial);
+    }
+    if (previous <= 0.0) {
+      return false;
+    }
+    return canAllowValidatedHit(room, attackerSerial, targetSerial, nowNanos);
   }
 
   static double damageTarget(
@@ -126,6 +164,21 @@ final class StageTargetDamage {
     return remaining;
   }
 
+  private static boolean canAllowValidatedHit(
+      StageCombatState room, int attackerSerial, int targetSerial, long nowNanos) {
+    if (room == null || !StageCombatState.checkDamageEnabled()) {
+      return true;
+    }
+    RoomHitRateGuard guard;
+    synchronized (ROOM_GUARDS) {
+      guard = ROOM_GUARDS.get(room);
+    }
+    if (guard == null) {
+      return true;
+    }
+    return guard.canClaim(pairKey(attackerSerial, targetSerial), nowNanos);
+  }
+
   private static boolean allowValidatedHit(
       StageCombatState room, int attackerSerial, int targetSerial, long nowNanos) {
     if (room == null || !StageCombatState.checkDamageEnabled()) {
@@ -167,6 +220,18 @@ final class StageTargetDamage {
 
   private static final class RoomHitRateGuard {
     private final LinkedHashMap<Long, Long> lastHitByPair = new LinkedHashMap<>();
+
+    synchronized boolean canClaim(long pairKey, long nowNanos) {
+      Long last = lastHitByPair.get(pairKey);
+      if (last != null) {
+        return nowNanos - last >= MIN_INTERVAL_NANOS;
+      }
+      if (lastHitByPair.size() < MAX_ENTRIES_PER_ROOM) {
+        return true;
+      }
+      var iterator = lastHitByPair.entrySet().iterator();
+      return !iterator.hasNext() || nowNanos - iterator.next().getValue() >= MIN_INTERVAL_NANOS;
+    }
 
     synchronized boolean claim(long pairKey, long nowNanos) {
       Long last = lastHitByPair.get(pairKey);
