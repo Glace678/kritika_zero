@@ -473,7 +473,22 @@ public final class LiveGmOperator {
     };
   }
 
-  private record BanOutcome(long banId, Set<String> protectedAccounts) {}
+  private record ActiveTargetBan(long id, String actor, long expiresAt) {
+    Map<String, Object> toAuditBefore() {
+      Map<String, Object> summary = new LinkedHashMap<>();
+      summary.put("active", 1);
+      summary.put("banId", id);
+      summary.put("actor", actor);
+      summary.put("expiresAt", expiresAt);
+      return summary;
+    }
+  }
+
+  private record BanOutcome(
+      long banId,
+      Set<String> protectedAccounts,
+      String deniedIssuer,
+      Map<String, Object> beforeAudit) {}
 
   private Map<String, Object> banTarget(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
@@ -509,6 +524,21 @@ public final class LiveGmOperator {
             true,
             connection ->
                 persistBanOrDeny(connection, user, targetType, targetValue, duration, finalReason));
+    if (outcome.deniedIssuer() != null) {
+      recordEnforcementDenial(
+          user,
+          "ban_denied",
+          targetType + ":" + targetValue,
+          outcome.beforeAudit(),
+          Map.of(
+              "denied",
+              true,
+              "reason",
+              "protected_ban_issuer",
+              "issuer",
+              outcome.deniedIssuer()));
+      throw new AdminAuth.Denied(403);
+    }
     if (outcome.banId() < 0) {
       throw new AdminAuth.Denied(403);
     }
@@ -535,6 +565,7 @@ public final class LiveGmOperator {
       String reason)
       throws Exception {
     ensureSchema(connection);
+    FairPlayBanStore.ensureSchema(connection);
     boolean nonSuperAdmin = user.role() != AdminAuth.Role.SUPER_ADMIN;
     if (nonSuperAdmin
         && GmEnforcementGuards.isProtectedTarget(
@@ -547,7 +578,15 @@ public final class LiveGmOperator {
           Map.of("active", 0),
           Map.of("denied", true, "reason", "protected_super_admin_target"),
           null);
-      return new BanOutcome(-1L, Set.of());
+      return new BanOutcome(-1L, Set.of(), null, Map.of("active", 0));
+    }
+    ActiveTargetBan existingBan = findActiveTargetBan(connection, targetType, targetValue, now());
+    Map<String, Object> beforeAudit =
+        existingBan == null ? Map.of("active", 0) : existingBan.toAuditBefore();
+    if (nonSuperAdmin
+        && existingBan != null
+        && !GmEnforcementGuards.canOperatorUnban(connection, user, existingBan.actor())) {
+      return new BanOutcome(-1L, Set.of(), existingBan.actor(), beforeAudit);
     }
     Set<String> protectedAccounts =
         (nonSuperAdmin && "IP".equals(targetType))
@@ -559,10 +598,48 @@ public final class LiveGmOperator {
         user,
         "ban",
         targetType + ":" + targetValue,
-        Map.of("active", 0),
+        beforeAudit,
         Map.of("banId", id, "duration", duration, "reason", reason),
         null);
-    return new BanOutcome(id, protectedAccounts);
+    return new BanOutcome(id, protectedAccounts, null, beforeAudit);
+  }
+
+  private static ActiveTargetBan findActiveTargetBan(
+      Connection connection, String targetType, String targetValue, long now) throws SQLException {
+    List<Map<String, Object>> hit;
+    if ("IP".equals(targetType)) {
+      String[] ipForms = GmEnforcementGuards.ipLookupForms(targetValue);
+      hit =
+          rows(
+              connection,
+              "SELECT id, actor, expires_at FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type='IP' "
+                  + "AND (LOWER(target_value)=? OR LOWER(target_value)=?) "
+                  + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+              ipForms[0],
+              ipForms[1],
+              now);
+    } else if ("ACCOUNT".equals(targetType) || "CHARACTER".equals(targetType)) {
+      hit =
+          rows(
+              connection,
+              "SELECT id, actor, expires_at FROM p9_fairplay_bans "
+                  + "WHERE active=1 AND target_type=? AND LOWER(target_value)=? "
+                  + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC LIMIT 1",
+              targetType,
+              targetValue.trim().toLowerCase(Locale.ROOT),
+              now);
+    } else {
+      return null;
+    }
+    if (hit.isEmpty()) {
+      return null;
+    }
+    Map<String, Object> row = hit.getFirst();
+    long id = ((Number) row.get("id")).longValue();
+    String actor = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
+    long expiresAt = ((Number) row.get("expires_at")).longValue();
+    return new ActiveTargetBan(id, actor, expiresAt);
   }
 
   private void recordEnforcementDenial(

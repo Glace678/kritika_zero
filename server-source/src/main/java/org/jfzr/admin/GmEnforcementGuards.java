@@ -278,6 +278,59 @@ final class GmEnforcementGuards {
     return addr == null ? null : addr.getHostAddress();
   }
 
+  static String[] ipLookupForms(String raw) {
+    String fallback = raw == null ? "" : raw.trim().toLowerCase(Locale.ROOT);
+    InetAddress addr = parseIpLiteral(raw);
+    if (addr == null) {
+      return new String[] {fallback, fallback};
+    }
+    byte[] bytes = addr.getAddress();
+    if (bytes.length == 4) {
+      String ipv4 = addr.getHostAddress();
+      return new String[] {ipv4, "::ffff:" + ipv4};
+    }
+    return new String[] {
+      formatCompressedIpv6(bytes), addr.getHostAddress().toLowerCase(Locale.ROOT)
+    };
+  }
+
+  private static String formatCompressedIpv6(byte[] bytes) {
+    int[] groups = new int[8];
+    int bestStart = -1;
+    int bestLen = 0;
+    int runStart = -1;
+    for (int i = 0; i <= 8; i++) {
+      if (i < 8) {
+        groups[i] = ((bytes[i * 2] & 0xff) << 8) | (bytes[i * 2 + 1] & 0xff);
+      }
+      if (i < 8 && groups[i] == 0) {
+        if (runStart < 0) {
+          runStart = i;
+        }
+      } else if (runStart >= 0) {
+        int runLen = i - runStart;
+        if (runLen >= 2 && runLen > bestLen) {
+          bestStart = runStart;
+          bestLen = runLen;
+        }
+        runStart = -1;
+      }
+    }
+    StringBuilder out = new StringBuilder(39);
+    for (int i = 0; i < 8; i++) {
+      if (i == bestStart) {
+        out.append("::");
+        i += bestLen - 1;
+        continue;
+      }
+      if (i > 0 && i != bestStart + bestLen) {
+        out.append(':');
+      }
+      out.append(Integer.toHexString(groups[i]));
+    }
+    return out.toString();
+  }
+
   private static String stripBracketsAndZone(String text) {
     String value = text;
     if (value.startsWith("[") && value.endsWith("]") && value.length() >= 2) {
