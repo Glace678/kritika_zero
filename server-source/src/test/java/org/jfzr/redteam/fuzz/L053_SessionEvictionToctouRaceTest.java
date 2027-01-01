@@ -9,6 +9,10 @@ import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -18,8 +22,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.protocol.Packet;
 import org.jfzr.redteam.guards.L053_SessionEvictionGuard;
+import org.jfzr.redteam.guards.L053_SessionEvictionGuard.BufferStatus;
 import org.jfzr.redteam.guards.L053_SessionEvictionGuard.ClaimResult;
+import org.jfzr.redteam.guards.L053_SessionEvictionGuard.PendingHandoverBuffer;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -41,6 +48,11 @@ public final class L053_SessionEvictionToctouRaceTest {
     check(guardedRoleSelectStaleWrites == 0, "guarded RoleSelection barrier must allow 0 stale writes");
 
     runCrossEventLoopEvictionCheck();
+    runPendingHandoverPipelineReplayTest();
+    runPendingHandoverOverflowAndDuplicateSwitchTest();
+    runFinishHandoverExceptionRollbackTest();
+    runSafeShouldDrainOnOwnerEventLoopTest();
+    runSessionManagerMixedCaseEvictDeadSessionTest();
 
     StressMetrics metrics = runConcurrentStressTest(STRESS_ROUNDS);
     check(metrics.maxConcurrentWriters <= 1, "max concurrent writers must be <= 1");
@@ -365,6 +377,190 @@ public final class L053_SessionEvictionToctouRaceTest {
         guard.runIfActiveOwner(account, previous, staleWritesAfterEviction::incrementAndGet);
     check(!lateAttempt, "post-takeover packet from previous session must be rejected");
     return incoming;
+  }
+
+  private static void runPendingHandoverPipelineReplayTest() {
+    PendingHandoverBuffer buffer = new PendingHandoverBuffer();
+    EmbeddedChannel newChannel = new EmbeddedChannel();
+    Session newSession = newGameSession("new-pipeline", "Alice", newChannel);
+    check(buffer.beginHandover(newSession), "beginHandover must accept live session");
+    check(buffer.isPending(newSession), "session must be tracked as pending handover");
+
+    Packet charList = new Packet(0x1001, new byte[] {1});
+    Packet secondPwd = new Packet(0x9E2C, new byte[] {2});
+    Packet miscQuery = new Packet(0x2002, new byte[] {3});
+    check(buffer.offer(newSession, charList) == BufferStatus.BUFFERED, "frame 1 buffered");
+    check(buffer.offer(newSession, secondPwd) == BufferStatus.BUFFERED, "frame 2 buffered");
+    check(buffer.offer(newSession, miscQuery) == BufferStatus.BUFFERED, "frame 3 buffered");
+    check(!newSession.isRevoked(), "pipelined frames during pending handover must not trigger false kick");
+    check(buffer.pendingCount(newSession) == 3, "pending count must be 3");
+
+    List<Integer> replayedOpcodes = new ArrayList<>();
+    AtomicInteger hookRuns = new AtomicInteger(0);
+    AtomicInteger rollbackRuns = new AtomicInteger(0);
+    boolean completed =
+        buffer.completeAndReplay(
+            newSession,
+            hookRuns::incrementAndGet,
+            packet -> replayedOpcodes.add(packet.opcode()),
+            rollbackRuns::incrementAndGet);
+    check(completed, "completeAndReplay must succeed for live session");
+    check(hookRuns.get() == 1, "postActivateHook must run once");
+    check(rollbackRuns.get() == 0, "rollback must not run on success");
+    check(!buffer.isPending(newSession), "session must leave pending map after completion");
+    check(replayedOpcodes.equals(List.of(0x1001, 0x9E2C, 0x2002)), "frames must replay in FIFO order");
+    check(
+        buffer.offer(newSession, new Packet(0x3003, new byte[0])) == BufferStatus.NOT_PENDING,
+        "post-handover packets must bypass pending buffer");
+    newChannel.close();
+    System.out.println("[HANDOVER-BUFFER] FIFO replay passed without false kick: frames=3");
+  }
+
+  private static void runPendingHandoverOverflowAndDuplicateSwitchTest() {
+    PendingHandoverBuffer buffer = new PendingHandoverBuffer();
+
+    EmbeddedChannel dupChannel = new EmbeddedChannel();
+    Session dupSession = newGameSession("dup-switch", "Alice", dupChannel);
+    check(buffer.beginHandover(dupSession), "beginHandover for duplicate switch test");
+    check(buffer.offer(dupSession, new Packet(0x1001, new byte[0])) == BufferStatus.BUFFERED, "stage normal frame");
+    BufferStatus dupStatus =
+        buffer.offer(dupSession, new Packet(L053_SessionEvictionGuard.OP_SWITCH_CHANNEL, new byte[0]));
+    check(dupStatus == BufferStatus.REJECTED_DUPLICATE_SWITCH, "duplicate OP_SWITCH_CHANNEL must be rejected");
+    check(dupSession.isRevoked(), "duplicate OP_SWITCH_CHANNEL must revoke session");
+    check(!dupChannel.isOpen(), "duplicate OP_SWITCH_CHANNEL must close channel");
+    check(!buffer.isPending(dupSession), "duplicate switch must clear pending state");
+    check(buffer.completeAndDrain(dupSession).isEmpty(), "aborted duplicate switch must discard staged frames");
+
+    EmbeddedChannel overflowChannel = new EmbeddedChannel();
+    Session overflowSession = newGameSession("overflow-cap", "Bob", overflowChannel);
+    check(buffer.beginHandover(overflowSession), "beginHandover for overflow test");
+    for (int i = 0; i < L053_SessionEvictionGuard.DEFAULT_MAX_PENDING_FRAMES; i++) {
+      BufferStatus st = buffer.offer(overflowSession, new Packet(0x1100 + i, new byte[] {(byte) i}));
+      check(st == BufferStatus.BUFFERED, "frame " + (i + 1) + " within cap 16 must buffer");
+    }
+    check(buffer.pendingCount(overflowSession) == 16, "buffered count must reach cap 16");
+    BufferStatus overflowStatus = buffer.offer(overflowSession, new Packet(0x1200, new byte[0]));
+    check(overflowStatus == BufferStatus.REJECTED_OVERFLOW, "17th frame must trigger REJECTED_OVERFLOW");
+    check(overflowSession.isRevoked(), "overflow must revoke session to prevent memory amplification");
+    check(!overflowChannel.isOpen(), "overflow must close channel");
+    check(!buffer.isPending(overflowSession) && buffer.pendingCount(overflowSession) == 0, "overflow must clear queue");
+
+    EmbeddedChannel abortChannel = new EmbeddedChannel();
+    Session abortSession = newGameSession("abort-discard", "Carol", abortChannel);
+    check(buffer.beginHandover(abortSession), "beginHandover for abort test");
+    for (int i = 0; i < 4; i++) {
+      check(buffer.offer(abortSession, new Packet(0x1300 + i, new byte[0])) == BufferStatus.BUFFERED, "stage before abort");
+    }
+    int discarded = buffer.abort(abortSession);
+    check(discarded == 4, "abort must discard all 4 staged frames");
+    check(!buffer.isPending(abortSession) && buffer.completeAndDrain(abortSession).isEmpty(), "aborted buffer must be empty");
+    abortChannel.close();
+    System.out.println("[HANDOVER-BUFFER] duplicate switch, cap=16 overflow disconnect, and abort discard verified");
+  }
+
+  private static void runFinishHandoverExceptionRollbackTest() {
+    L053_SessionEvictionGuard guard = new L053_SessionEvictionGuard();
+    PendingHandoverBuffer buffer = new PendingHandoverBuffer();
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Session newSession = newGameSession("rollback-new", "Alice", channel);
+    ClaimResult claim = guard.claimAndEvict(newSession);
+    check(claim.accepted(), "claim must succeed before handover finish");
+    check(buffer.beginHandover(newSession), "beginHandover must succeed");
+    check(buffer.offer(newSession, new Packet(0x1001, new byte[0])) == BufferStatus.BUFFERED, "stage frame 1");
+    check(buffer.offer(newSession, new Packet(0x1002, new byte[0])) == BufferStatus.BUFFERED, "stage frame 2");
+
+    AtomicInteger dispatchedCount = new AtomicInteger(0);
+    boolean completed =
+        buffer.completeAndReplay(
+            newSession,
+            () -> {
+              throw new IllegalStateException("simulated observeReturneeLogin failure");
+            },
+            ignored -> dispatchedCount.incrementAndGet(),
+            () -> guard.releaseOwnership(newSession));
+    check(!completed, "completeAndReplay must return false when postActivateHook throws");
+    check(newSession.isRevoked(), "failed postActivateHook must revoke session");
+    check(!channel.isOpen(), "failed postActivateHook must close channel");
+    check(dispatchedCount.get() == 0, "failed postActivateHook must not dispatch buffered frames");
+    check(!guard.isCurrentOwner("Alice", newSession) && guard.currentOwner("Alice") == null, "rollback must release ownership");
+    System.out.println("[HANDOVER-ROLLBACK] postActivateHook RuntimeException rolled back ownership, channel, and buffer");
+  }
+
+  private static void runSafeShouldDrainOnOwnerEventLoopTest() throws Exception {
+    MultiThreadIoEventLoopGroup group =
+        new MultiThreadIoEventLoopGroup(2, LocalIoHandler.newFactory());
+    try {
+      EventLoop oldLoop = group.next();
+      EventLoop newLoop = group.next();
+      LocalChannel registeredInactiveChannel = new LocalChannel();
+      oldLoop.register(registeredInactiveChannel).syncUninterruptibly();
+      check(
+          registeredInactiveChannel.isRegistered() && !registeredInactiveChannel.isActive(),
+          "unconnected LocalChannel must be registered but inactive");
+
+      Session oldSession = newGameSession("old-inactive-el", "Alice", registeredInactiveChannel);
+      Boolean drainFromOtherLoop =
+          newLoop
+              .submit(() -> L053_SessionEvictionGuard.shouldDrainOnOwnerEventLoop(oldSession))
+              .get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      check(
+          Boolean.TRUE.equals(drainFromOtherLoop),
+          "shouldDrainOnOwnerEventLoop must return true for registered inactive channel on another EventLoop");
+
+      Boolean drainFromSameLoop =
+          oldLoop
+              .submit(() -> L053_SessionEvictionGuard.shouldDrainOnOwnerEventLoop(oldSession))
+              .get(TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      check(
+          Boolean.FALSE.equals(drainFromSameLoop),
+          "shouldDrainOnOwnerEventLoop must return false when already on owner EventLoop");
+
+      Session unregisteredSession = newGameSession("unreg", "Alice", new LocalChannel());
+      check(
+          !L053_SessionEvictionGuard.shouldDrainOnOwnerEventLoop(unregisteredSession),
+          "unregistered channel must not schedule EventLoop drain");
+      check(
+          !L053_SessionEvictionGuard.shouldDrainOnOwnerEventLoop(null),
+          "null session must return false");
+      registeredInactiveChannel.close().syncUninterruptibly();
+      System.out.println("[DRAIN-GUARD] safe shouldDrainOnOwnerEventLoop verified for registered-inactive channel");
+    } finally {
+      group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void runSessionManagerMixedCaseEvictDeadSessionTest() throws Exception {
+    SessionManager sessions = new SessionManager();
+    Field mapField = SessionManager.class.getDeclaredField("activeGameByAccount");
+    mapField.setAccessible(true);
+    Map<String, Session> activeGameByAccount = (Map<String, Session>) mapField.get(sessions);
+
+    EmbeddedChannel aliceChannel = new EmbeddedChannel();
+    Session deadAlice = newGameSession("dead-alice", "Alice", aliceChannel);
+    sessions.add(deadAlice);
+    sessions.claimAccountOwnership(deadAlice);
+    check(activeGameByAccount.get("alice") == deadAlice, "claimAccountOwnership stores lowercase key");
+
+    EmbeddedChannel bobChannel = new EmbeddedChannel();
+    Session deadBob = newGameSession("dead-bob", "bob", bobChannel);
+    sessions.add(deadBob);
+    sessions.claimAccountOwnership(deadBob);
+    check(activeGameByAccount.get("bob") == deadBob, "lowercase control stored under bob");
+
+    aliceChannel.close();
+    bobChannel.close();
+    check(!deadAlice.isLive() && !deadBob.isLive(), "closed channels must mark sessions dead");
+    List<Session> liveGame = sessions.byStage(Stage.GAME);
+    check(liveGame.isEmpty() && sessions.size() == 0, "byStage must evict dead sessions from sessions map");
+    check(activeGameByAccount.get("bob") == null, "lowercase dead session removed by evictDeadSession");
+    check(
+        activeGameByAccount.get("alice") == deadAlice,
+        "baseline c76e293b7 evictDeadSession leaves mixed-case zombie key 'alice' in activeGameByAccount");
+
+    boolean released = sessions.releaseAccountOwnership(deadAlice);
+    check(released && activeGameByAccount.get("alice") == null, "normalized release clears zombie key 'alice'");
+    System.out.println("[EVICT-DEAD-CASE] reproduced mixed-case zombie key residue and verified normalized cleanup");
   }
 
   private static Session newGameSession(String id, String account, io.netty.channel.Channel channel) {

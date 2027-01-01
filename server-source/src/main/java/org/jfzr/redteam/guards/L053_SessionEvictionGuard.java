@@ -6,9 +6,11 @@ package org.jfzr.redteam.guards;
 
 import io.netty.channel.Channel;
 import io.netty.channel.EventLoop;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -16,6 +18,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
+import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,6 +26,8 @@ import org.slf4j.LoggerFactory;
 public final class L053_SessionEvictionGuard {
   private static final Logger log = LoggerFactory.getLogger(L053_SessionEvictionGuard.class);
   public static final int DEFAULT_STRIPE_COUNT = 256;
+  public static final int DEFAULT_MAX_PENDING_FRAMES = 16;
+  public static final int OP_SWITCH_CHANNEL = 46725;
 
   private final Object[] accountLocks;
   private final ConcurrentHashMap<String, AccountSlot> slots = new ConcurrentHashMap<>();
@@ -200,6 +205,18 @@ public final class L053_SessionEvictionGuard {
     }
   }
 
+  public static boolean shouldDrainOnOwnerEventLoop(Session oldSession) {
+    if (oldSession == null) {
+      return false;
+    }
+    Channel channel = oldSession.channel();
+    if (channel == null || !channel.isRegistered()) {
+      return false;
+    }
+    EventLoop loop = channel.eventLoop();
+    return loop != null && !loop.isShuttingDown() && !loop.inEventLoop();
+  }
+
   public static void dispatchToSessionEventLoop(Session session, Runnable task) {
     if (task == null) {
       return;
@@ -276,6 +293,177 @@ public final class L053_SessionEvictionGuard {
           failure.getMessage());
     } finally {
       closeChannelQuietly(oldSession);
+    }
+  }
+
+  public enum BufferStatus {
+    NOT_PENDING,
+    BUFFERED,
+    REJECTED_DUPLICATE_SWITCH,
+    REJECTED_OVERFLOW,
+    REJECTED_INACTIVE
+  }
+
+  public static final class PendingHandoverBuffer {
+    private final int maxFramesPerSession;
+    private final ConcurrentHashMap<Session, PendingQueue> queues = new ConcurrentHashMap<>();
+
+    private static final class PendingQueue {
+      private final Deque<Packet> frames = new ArrayDeque<>();
+      private boolean completed;
+      private boolean aborted;
+    }
+
+    public PendingHandoverBuffer() {
+      this(DEFAULT_MAX_PENDING_FRAMES);
+    }
+
+    public PendingHandoverBuffer(int maxFramesPerSession) {
+      if (maxFramesPerSession <= 0) {
+        throw new IllegalArgumentException("maxFramesPerSession must be positive");
+      }
+      this.maxFramesPerSession = maxFramesPerSession;
+    }
+
+    public boolean beginHandover(Session session) {
+      if (session == null || session.isRevoked()) {
+        return false;
+      }
+      this.queues.put(session, new PendingQueue());
+      return true;
+    }
+
+    public boolean isPending(Session session) {
+      return session != null && this.queues.containsKey(session);
+    }
+
+    public BufferStatus offer(Session session, Packet packet) {
+      PendingQueue queue = session == null ? null : this.queues.get(session);
+      if (queue == null) {
+        return BufferStatus.NOT_PENDING;
+      }
+      if (packet == null) {
+        return BufferStatus.REJECTED_INACTIVE;
+      }
+      BufferStatus status;
+      synchronized (queue) {
+        status = offerLocked(session, queue, packet);
+      }
+      if (status == BufferStatus.REJECTED_DUPLICATE_SWITCH
+          || status == BufferStatus.REJECTED_OVERFLOW) {
+        session.revoke();
+        closeChannelQuietly(session);
+      }
+      return status;
+    }
+
+    private BufferStatus offerLocked(Session session, PendingQueue queue, Packet packet) {
+      if (queue.aborted || session.isRevoked()) {
+        return BufferStatus.REJECTED_INACTIVE;
+      }
+      if (queue.completed) {
+        return BufferStatus.NOT_PENDING;
+      }
+      if (packet.opcode() == OP_SWITCH_CHANNEL) {
+        return abortQueueLocked(session, queue, BufferStatus.REJECTED_DUPLICATE_SWITCH);
+      }
+      if (queue.frames.size() >= this.maxFramesPerSession) {
+        return abortQueueLocked(session, queue, BufferStatus.REJECTED_OVERFLOW);
+      }
+      queue.frames.addLast(packet);
+      return BufferStatus.BUFFERED;
+    }
+
+    private BufferStatus abortQueueLocked(Session session, PendingQueue queue, BufferStatus reason) {
+      queue.aborted = true;
+      queue.frames.clear();
+      this.queues.remove(session, queue);
+      return reason;
+    }
+
+    public List<Packet> completeAndDrain(Session session) {
+      PendingQueue queue = session == null ? null : this.queues.remove(session);
+      if (queue == null) {
+        return List.of();
+      }
+      synchronized (queue) {
+        if (queue.aborted || queue.completed) {
+          queue.frames.clear();
+          return List.of();
+        }
+        queue.completed = true;
+        List<Packet> drained = List.copyOf(queue.frames);
+        queue.frames.clear();
+        return drained;
+      }
+    }
+
+    public boolean completeAndReplay(
+        Session session,
+        Runnable postActivateHook,
+        Consumer<Packet> dispatcher,
+        Runnable onRollback) {
+      List<Packet> drained = completeAndDrain(session);
+      if (session == null || session.isRevoked() || !runPostActivateHook(session, postActivateHook)) {
+        rollbackHandover(session, onRollback);
+        return false;
+      }
+      if (dispatcher == null) {
+        return !session.isRevoked();
+      }
+      for (Packet packet : drained) {
+        if (session.isRevoked()) {
+          return false;
+        }
+        dispatcher.accept(packet);
+      }
+      return !session.isRevoked();
+    }
+
+    public int abort(Session session) {
+      PendingQueue queue = session == null ? null : this.queues.remove(session);
+      if (queue == null) {
+        return 0;
+      }
+      synchronized (queue) {
+        queue.aborted = true;
+        int discarded = queue.frames.size();
+        queue.frames.clear();
+        return discarded;
+      }
+    }
+
+    public int pendingCount(Session session) {
+      PendingQueue queue = session == null ? null : this.queues.get(session);
+      if (queue == null) {
+        return 0;
+      }
+      synchronized (queue) {
+        return queue.frames.size();
+      }
+    }
+
+    private static boolean runPostActivateHook(Session session, Runnable postActivateHook) {
+      if (postActivateHook == null) {
+        return true;
+      }
+      try {
+        postActivateHook.run();
+        return true;
+      } catch (RuntimeException failure) {
+        log.warn("[L053] handover hook failed session={} error={}", session.id(), failure.getMessage());
+        return false;
+      }
+    }
+
+    private static void rollbackHandover(Session session, Runnable onRollback) {
+      if (session != null) {
+        session.revoke();
+      }
+      if (onRollback != null) {
+        onRollback.run();
+      }
+      closeChannelQuietly(session);
     }
   }
 }
