@@ -7,6 +7,7 @@ package org.jfzr.redteam.guards;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.TradeModels;
@@ -96,16 +97,30 @@ public final class L092_PennyFloodAndWindowGuard {
       long listAllowed, long listQuotaDenied, long listCooldownDenied, long cancelAllowed,
       long cancelCooldownDenied, long searchesExecuted, long unoccludedMatches) {}
 
+  public static final int DEFAULT_MAX_TRACKED_ACCOUNTS = 16_384;
+  public static final long DEFAULT_IDLE_TTL_SEC = 600L;
+  public static final int DEFAULT_CLEANUP_INTERVAL_OPS = 256;
+
   private static final class AccountWindow {
     final Deque<Long> pennyOps = new ArrayDeque<>();
     final Deque<Long> normalListOps = new ArrayDeque<>();
     final Deque<Long> normalCancelOps = new ArrayDeque<>();
     long lastPennyListSec = Long.MIN_VALUE;
     long lastPennyCancelSec = Long.MIN_VALUE;
+    volatile long lastAccessSec;
+
+    AccountWindow(long nowSec) {
+      this.lastAccessSec = nowSec;
+    }
   }
 
   private final Policy policy;
+  private final int maxTrackedAccounts;
+  private final long idleTtlSec;
+  private final int cleanupIntervalOps;
   private final ConcurrentHashMap<Long, AccountWindow> windows = new ConcurrentHashMap<>();
+  private final AtomicLong opCounter = new AtomicLong();
+  private final AtomicBoolean cleanupRunning = new AtomicBoolean();
   private final AtomicLong listAllowed = new AtomicLong();
   private final AtomicLong listQuotaDenied = new AtomicLong();
   private final AtomicLong listCooldownDenied = new AtomicLong();
@@ -119,7 +134,18 @@ public final class L092_PennyFloodAndWindowGuard {
   }
 
   public L092_PennyFloodAndWindowGuard(Policy policy) {
+    this(policy, DEFAULT_MAX_TRACKED_ACCOUNTS, DEFAULT_IDLE_TTL_SEC, DEFAULT_CLEANUP_INTERVAL_OPS);
+  }
+
+  public L092_PennyFloodAndWindowGuard(
+      Policy policy, int maxTrackedAccounts, long idleTtlSec, int cleanupIntervalOps) {
     this.policy = Objects.requireNonNull(policy, "policy");
+    if (maxTrackedAccounts <= 0 || idleTtlSec <= 0L || cleanupIntervalOps <= 0) {
+      throw new IllegalArgumentException("Invalid bounded eviction configuration");
+    }
+    this.maxTrackedAccounts = maxTrackedAccounts;
+    this.idleTtlSec = idleTtlSec;
+    this.cleanupIntervalOps = cleanupIntervalOps;
   }
 
   public Policy policy() {
@@ -174,10 +200,14 @@ public final class L092_PennyFloodAndWindowGuard {
       listQuotaDenied.incrementAndGet();
       return Decision.deny("ACCOUNT_QUOTA_EXCEEDED", 0L, activeListings, accountId);
     }
-    AccountWindow win = windows.computeIfAbsent(accountId, ignored -> new AccountWindow());
+    AccountWindow win = windows.computeIfAbsent(accountId, ignored -> new AccountWindow(nowSec));
+    Decision decision;
     synchronized (win) {
-      return evaluateListWindow(win, accountId, activeListings, price, nowSec);
+      win.lastAccessSec = Math.max(win.lastAccessSec, nowSec);
+      decision = evaluateListWindow(win, accountId, activeListings, price, nowSec);
     }
+    maybeEvict(nowSec);
+    return decision;
   }
 
   private Decision evaluateListWindow(
@@ -196,15 +226,20 @@ public final class L092_PennyFloodAndWindowGuard {
   }
 
   public Decision checkAndRecordCancel(long accountId, long listingPrice, long nowSec) {
-    AccountWindow win = windows.computeIfAbsent(accountId, ignored -> new AccountWindow());
+    AccountWindow win = windows.computeIfAbsent(accountId, ignored -> new AccountWindow(nowSec));
+    Decision decision;
     synchronized (win) {
+      win.lastAccessSec = Math.max(win.lastAccessSec, nowSec);
       if (listingPrice <= policy.pennyThreshold()) {
-        return evaluatePennyOp(win, accountId, 0L, nowSec, false);
+        decision = evaluatePennyOp(win, accountId, 0L, nowSec, false);
+      } else {
+        decision = evaluateNormalOp(
+            win.normalCancelOps, policy.normalCancelMaxOpsPerWindow(), "CANCEL_RATE_LIMIT",
+            cancelAllowed, cancelCooldownDenied, accountId, 0L, nowSec);
       }
-      return evaluateNormalOp(
-          win.normalCancelOps, policy.normalCancelMaxOpsPerWindow(), "CANCEL_RATE_LIMIT",
-          cancelAllowed, cancelCooldownDenied, accountId, 0L, nowSec);
     }
+    maybeEvict(nowSec);
+    return decision;
   }
 
   private Decision evaluateNormalOp(
@@ -457,6 +492,48 @@ public final class L092_PennyFloodAndWindowGuard {
 
   public void resetState() {
     windows.clear();
+  }
+
+  public int trackedAccountCount() {
+    return windows.size();
+  }
+
+  public int evictIdle(long nowSec) {
+    int removed = 0;
+    long cutoff = nowSec - Math.max(idleTtlSec, policy.windowSec());
+    for (Map.Entry<Long, AccountWindow> entry : windows.entrySet()) {
+      if (entry.getValue().lastAccessSec <= cutoff && windows.remove(entry.getKey(), entry.getValue())) {
+        removed++;
+      }
+    }
+    int excess = windows.size() - maxTrackedAccounts;
+    if (excess <= 0) {
+      return removed;
+    }
+    List<Map.Entry<Long, AccountWindow>> oldest =
+        windows.entrySet().stream()
+            .sorted(Comparator.comparingLong(e -> e.getValue().lastAccessSec))
+            .limit(excess)
+            .toList();
+    for (Map.Entry<Long, AccountWindow> entry : oldest) {
+      if (windows.remove(entry.getKey(), entry.getValue())) {
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  private void maybeEvict(long nowSec) {
+    boolean periodic = opCounter.incrementAndGet() % cleanupIntervalOps == 0L;
+    boolean overCap = windows.size() > maxTrackedAccounts;
+    if ((!periodic && !overCap) || !cleanupRunning.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      evictIdle(nowSec);
+    } finally {
+      cleanupRunning.set(false);
+    }
   }
 
   private void pruneExpired(Deque<Long> timestamps, long nowSec) {

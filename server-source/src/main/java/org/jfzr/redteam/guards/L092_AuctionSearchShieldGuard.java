@@ -291,7 +291,7 @@ public final class L092_AuctionSearchShieldGuard {
     List<ProductSnapshot> out = new ArrayList<>();
     loadBaseMarketProducts(conn, nowSec, auctionEnabled, out);
     if (auctionEnabled) {
-      appendFullAuctionProductsBatch(conn, nowSec, out);
+      appendFullAuctionProductsBatch(conn, nowSec, categoryPrefix, out);
     }
     if (!categoryPrefix.isEmpty()) {
       out.removeIf(p -> !p.category().startsWith(categoryPrefix));
@@ -335,10 +335,13 @@ public final class L092_AuctionSearchShieldGuard {
   }
 
   private void appendFullAuctionProductsBatch(
-      Connection conn, long nowSec, List<ProductSnapshot> out) throws SQLException {
+      Connection conn, long nowSec, String categoryPrefix, List<ProductSnapshot> out)
+      throws SQLException {
     if (!TradeModels.tableExists(conn, "auction_listings")) {
       return;
     }
+    boolean hasCategory = categoryPrefix != null && !categoryPrefix.isEmpty();
+    String categoryClause = hasCategory ? " AND a.category LIKE ? ESCAPE '\\'" : "";
     String sql =
         "SELECT -" + FULL_LISTING_OFFSET + " - a.listing_id, COALESCE(g.name,''), a.category,"
             + " a.item_id, a.item_level, a.grade,"
@@ -346,11 +349,15 @@ public final class L092_AuctionSearchShieldGuard {
             + " a.stack_count, a.expires_at, COALESCE(a.enhance_level,0),"
             + " COALESCE(a.durability,0), COALESCE(a.option_choice,'')"
             + " FROM auction_listings a JOIN game_character g ON g.id=a.seller_id"
-            + " WHERE a.status='ACTIVE' AND a.expires_at>? ORDER BY a.listing_id LIMIT 128";
+            + " WHERE a.status='ACTIVE' AND a.expires_at>?" + categoryClause
+            + " ORDER BY a.listing_id";
     List<RawFullListing> raw = new ArrayList<>();
     List<Long> productIds = new ArrayList<>();
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       stmt.setLong(1, nowSec);
+      if (hasCategory) {
+        stmt.setString(2, escapeLike(categoryPrefix) + "%");
+      }
       try (ResultSet rows = stmt.executeQuery()) {
         while (rows.next()) {
           long displayedId = rows.getLong(1);
@@ -373,6 +380,10 @@ public final class L092_AuctionSearchShieldGuard {
           r.stock(), r.expires(), r.enhanceLevel(), r.durability(), r.optionChoice(),
           enchantsByProduct.getOrDefault(r.displayedId(), Map.of())));
     }
+  }
+
+  private static String escapeLike(String value) {
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
   }
 
   /**

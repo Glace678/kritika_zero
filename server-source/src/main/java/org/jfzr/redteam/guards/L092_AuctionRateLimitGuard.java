@@ -225,7 +225,7 @@ public final class L092_AuctionRateLimitGuard {
       case 0x4498, 0x5D37, 0xB1CA, 0x3894 -> Optional.of(AuctionOp.SEARCH);
       case 0x7373 -> Optional.of(AuctionOp.LIST);
       case 0x3356 -> Optional.of(AuctionOp.BUYOUT);
-      case 0x9E6C -> Optional.of(AuctionOp.CANCEL);
+      case 0x9E6C, 0x16B4 -> Optional.of(AuctionOp.CANCEL);
       default -> Optional.empty();
     };
   }
