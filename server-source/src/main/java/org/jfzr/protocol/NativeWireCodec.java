@@ -48,7 +48,9 @@ public final class NativeWireCodec {
   }
 
   static final class Wire {
-    private static final int MAX_LIST_SIZE = 65535;
+    static final int MAX_LIST_SIZE = 65535;
+    static final int MAX_NESTING_DEPTH = 16;
+    static final int MAX_TOTAL_FIELDS = 65535;
     final byte[] body;
     final ByteArrayOutputStream out;
     final boolean reading;
@@ -57,6 +59,7 @@ public final class NativeWireCodec {
     final List<NativeWireCodec.Field> fields;
     final String path;
     final NativeWireCodec.Wire root;
+    final int depth;
     int pos;
     int index;
 
@@ -92,6 +95,7 @@ public final class NativeWireCodec {
       this.fields = new ArrayList<>();
       this.path = "";
       this.root = this;
+      this.depth = 0;
     }
 
     Wire(
@@ -99,6 +103,10 @@ public final class NativeWireCodec {
         String text,
         Map<String, Object> inputValues,
         int inputIndex) {
+      int nextDepth = inputWire.depth + 1;
+      if (nextDepth > MAX_NESTING_DEPTH) {
+        throw inputWire.error("Max nesting depth exceeded");
+      }
       this.reading = inputWire.reading;
       this.body = inputWire.body;
       this.out = inputWire.out;
@@ -106,6 +114,7 @@ public final class NativeWireCodec {
       this.fields = inputWire.fields;
       this.path = inputWire.path.isEmpty() ? text : inputWire.path + "." + text;
       this.root = inputWire.root;
+      this.depth = nextDepth;
       this.index = inputIndex;
     }
 
@@ -146,6 +155,9 @@ public final class NativeWireCodec {
     }
 
     void field(String fieldKey, String inputFieldKey, int fieldIndex, Object inputValue) {
+      if (this.fields.size() >= MAX_TOTAL_FIELDS) {
+        throw this.error("Max total fields exceeded");
+      }
       this.fields.add(
           new NativeWireCodec.Field(
               this.full(fieldKey),
@@ -375,7 +387,7 @@ public final class NativeWireCodec {
         int listIndex,
         int minElementBytes,
         NativeWireCodec.Structure structure) {
-      if (minElementBytes < 0) {
+      if (minElementBytes <= 0) {
         throw this.error("Invalid min element bytes");
       }
       this.header(listKey, inputListKey, listIndex);
@@ -385,7 +397,7 @@ public final class NativeWireCodec {
       if (this.reading) {
         long currentRaw = this.raw(4, 0L);
         long remaining = (long) (this.body.length - this.root.pos);
-        if (currentRaw > MAX_LIST_SIZE || currentRaw * (long) minElementBytes > remaining) {
+        if (currentRaw > MAX_LIST_SIZE || currentRaw > remaining / (long) minElementBytes) {
           throw this.error("Invalid container size");
         }
         currentNumber = (int) currentRaw;
@@ -407,19 +419,28 @@ public final class NativeWireCodec {
       this.field(listKey + ".size", "u32", currentPosition, currentNumber);
 
       for (int currentIndex = 0; currentIndex < currentNumber; currentIndex++) {
-        Object currentValue = this.reading ? new LinkedHashMap() : (Map) entries.get(currentIndex);
-        if (this.reading) {
-          entries.add(currentValue);
-        }
+        Map<String, Object> currentValue = resolveListElement(listKey, entries, currentIndex);
         NativeWireCodec.Wire currentWire =
             new NativeWireCodec.Wire(
-                this,
-                listKey + "[" + currentIndex + "]",
-                (Map<String, Object>) currentValue,
-                currentIndex);
+                this, listKey + "[" + currentIndex + "]", currentValue, currentIndex);
         structure.apply(currentWire);
         currentWire.checkUsed();
       }
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> resolveListElement(
+        String listKey, List entries, int currentIndex) {
+      if (this.reading) {
+        Map<String, Object> element = new LinkedHashMap<>();
+        entries.add(element);
+        return element;
+      }
+      Object rawItem = entries.get(currentIndex);
+      if (!(rawItem instanceof Map<?, ?>)) {
+        throw this.error("Expected map element at " + listKey + "[" + currentIndex + "]");
+      }
+      return (Map<String, Object>) rawItem;
     }
 
     void strings(String stringsKey) {
