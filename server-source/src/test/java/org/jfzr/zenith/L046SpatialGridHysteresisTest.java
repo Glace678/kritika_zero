@@ -5,6 +5,7 @@
 package org.jfzr.zenith;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -234,11 +235,87 @@ public final class L046SpatialGridHysteresisTest {
     }
   }
 
-  public static void main(String[] args) {
+  @SuppressWarnings("unchecked")
+  private static SpatialAoiGrid<Session> movementGridOf(VillagePositionStream stream)
+      throws Exception {
+    Field f = VillagePositionStream.class.getDeclaredField("movementGrid");
+    f.setAccessible(true);
+    return (SpatialAoiGrid<Session>) f.get(stream);
+  }
+
+  private static void verifyHysteresisBoundaryMutualFanoutAt86_6m() throws Exception {
+    SessionManager registry = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    Map<Session, List<Packet>> received = new HashMap<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            registry,
+            (target, packet) -> received.computeIfAbsent(target, ignored -> new ArrayList<>()).add(packet),
+            clock::get,
+            10.0);
+    try {
+      // playerA starts in cell 0 (29.0m), playerB starts in cell 4 (121.0m), playerFar in cell 4 (123.0m)
+      Session playerA = villageSession(registry, 701, 290f, 0f, 0f);
+      Session playerB = villageSession(registry, 702, 1210f, 0f, 0f);
+      Session playerFar = villageSession(registry, 703, 1230f, 0f, 0f);
+      all.add(playerA);
+      all.add(playerB);
+      all.add(playerFar);
+
+      stream.changed(playerA);
+      stream.changed(playerB);
+      stream.changed(playerFar);
+
+      SpatialAoiGrid<Session> mGrid = movementGridOf(stream);
+      require(mGrid.cellChanges() == 0, "初始入格不应触发跨格迁移");
+
+      // Move A to 31.7m (cell 0 hysteresis band < 32.0m) and B to 118.3m (cell 4 hysteresis band >= 118.0m)
+      // Actual distance = 118.3m - 31.7m = 86.6m <= 90.0m, while cell distance = |4 - 0| = 4
+      clock.addAndGet(TimeUnit.SECONDS.toNanos(1));
+      stream.onMovementUplink(
+          playerA,
+          VillagePositionStream.encodePositionSync(
+              playerA.playerSerial(), new float[] {317f, 0f, 0f}, 10));
+      stream.onMovementUplink(
+          playerB,
+          VillagePositionStream.encodePositionSync(
+              playerB.playerSerial(), new float[] {1183f, 0f, 0f}, 10));
+      require(mGrid.cellChanges() == 0, "进入双侧滞回带后应保持 0 次跨格抖动，实际=" + mGrid.cellChanges());
+
+      received.clear();
+      clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+      int fanoutFromA =
+          stream.onMovementUplink(
+              playerA,
+              VillagePositionStream.encodePositionSync(
+                  playerA.playerSerial(), new float[] {317f, 0f, 0.5f}, 20));
+      boolean foundBFromA = !received.getOrDefault(playerB, List.of()).isEmpty();
+      boolean farExcluded = received.getOrDefault(playerFar, List.of()).isEmpty();
+      require(fanoutFromA == 1 && foundBFromA, "86.6m 双侧滞回带玩家 B 必须命中 A 的邻域扇出");
+      require(farExcluded, "91.3m 超距玩家不得因跨度增至 4 而被误扇出");
+
+      received.clear();
+      clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(100));
+      int fanoutFromB =
+          stream.onMovementUplink(
+              playerB,
+              VillagePositionStream.encodePositionSync(
+                  playerB.playerSerial(), new float[] {1183f, 0f, 0.5f}, 20));
+      boolean foundAFromB = !received.getOrDefault(playerA, List.of()).isEmpty();
+      require(fanoutFromB >= 1 && foundAFromB, "86.6m 双侧滞回带玩家 A 必须命中 B 的邻域扇出");
+      require(mGrid.cellChanges() == 0, "双向扇出验证全程应保持 0% 边界抖动率");
+    } finally {
+      closeChannels(all);
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
     verifyHysteresisDeadbandAndInvalidCoordClamp();
     verifyNearbyRadiusClampedAndFast();
     verifySeatOverflowGovernanceAndReclaim();
     verifyMaxVillageSeatsPropertyClamp();
+    verifyHysteresisBoundaryMutualFanoutAt86_6m();
     System.out.println("PASS: L046SpatialGridHysteresisTest");
   }
 }
