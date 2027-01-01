@@ -36,7 +36,7 @@ public final class PvpLeaveRoomRegression {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: PvpLeaveRoomRegression (all 7 suites passed)");
+    System.out.println("PASS: PvpLeaveRoomRegression (all 8 suites passed)");
   }
 
   private static void testRankedPlayingLeaveForfeitsAndUnblocks(P12WaveStateDao dao) throws Exception {
@@ -149,6 +149,7 @@ public final class PvpLeaveRoomRegression {
         "new host started pvp");
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
         "room transitioned to PLAYING by new host");
+    settlePlayingRoom(dao, room, memberA, "MemberA");
   }
 
   private static void testWaitingLastMemberLeaveSettlesRoom(P12WaveStateDao dao) throws Exception {
@@ -226,6 +227,7 @@ public final class PvpLeaveRoomRegression {
         "new host playerB started pvp with Result=0");
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
         "room transitioned to PLAYING after host transfer and auto-balance");
+    settlePlayingRoom(dao, room, playerB, "PlayerB9602");
   }
 
   private static void testWaitingPartyHostLeavePromotesNewHostToTeam1WithoutNewJoiner(
@@ -253,13 +255,14 @@ public final class PvpLeaveRoomRegression {
         "new host playerB started party room without new joiner");
     check("PLAYING".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
         "party room transitioned to PLAYING");
+    settlePlayingRoom(dao, room, playerB, "PlayerB9702");
   }
 
   private static void testSpectatorDoesNotBlockCountdownOrForfeit(P12WaveStateDao dao) throws Exception {
     // 1. Custom PLAYING room with spectator: countdown completes for combatants, spectator leave is isolated.
-    int host = 9601;
-    int guest = 9602;
-    int watcher = 9603;
+    int host = 9801;
+    int guest = 9802;
+    int watcher = 9803;
     int customRoom = PvpMatchService.createRoom(dao, host, "CHost", "WatchCustom", "1V1", "Arena01", 2, 3, false);
     check(customRoom > 0, "custom room created");
     check(PvpMatchService.joinRoom(dao, customRoom, guest, "CGuest", 2), "guest joined custom room");
@@ -291,11 +294,12 @@ public final class PvpLeaveRoomRegression {
         "spectator leave did not change host");
     check(queryInt(dao, "SELECT COUNT(*) FROM pvp_match_history WHERE room_serial=" + customRoom) == 0,
         "spectator leave did not write match history");
+    settlePlayingRoom(dao, customRoom, host, "CHost");
 
     // 2. Ranked PLAYING room with spectator row: combatant leave must still forfeit via recordResult.
-    int rLeaver = 9611;
-    int rOpponent = 9612;
-    int rWatcher = 9613;
+    int rLeaver = 9811;
+    int rOpponent = 9812;
+    int rWatcher = 9813;
     int rankedRoom = PvpMatchService.createRoom(dao, rLeaver, "RLeaver", "WatchRanked", "1V1", "Arena01", 2, 3, true);
     check(rankedRoom > 0, "ranked watch room created");
     check(PvpMatchService.joinRoom(dao, rankedRoom, rOpponent, "ROpp", 2), "ranked opp joined");
@@ -331,6 +335,14 @@ public final class PvpLeaveRoomRegression {
         "ranked leaver recorded as loser despite spectator");
     check(queryInt(dao, "SELECT rating FROM pvp_player_rating WHERE character_id=" + rLeaver) < 1500,
         "ranked leaver rating penalized despite spectator");
+  }
+
+  private static void settlePlayingRoom(
+      P12WaveStateDao dao, int room, int characterId, String account) throws Exception {
+    check(Integer.valueOf(0).equals(send(dao, characterId, account, PvpMatchService.OP_LEAVE_ROOM, new byte[0])),
+        "cleanup leave returns Result=0 for room=" + room);
+    check("SETTLED".equals(queryStr(dao, "SELECT state FROM pvp_room WHERE room_serial=" + room)),
+        "cleanup settled room=" + room);
   }
 
   private static Object send(P12WaveStateDao dao, int id, String account, int op, byte[] body) {
