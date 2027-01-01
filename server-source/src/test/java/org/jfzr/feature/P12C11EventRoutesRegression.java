@@ -85,6 +85,7 @@ public final class P12C11EventRoutesRegression {
         verifyLevelReserve0x69A9(database);
         verifyParkingVillage0x1B0B(database);
         verifyRecommendFriend0x6326(database);
+        verifyInTxWindowAndMonotonicClock(database);
         System.out.println("{\"p12C11EventRoutesAssertions\":" + assertions + ",\"status\":\"PASS\"}");
       } finally {
         P12WaveRouter.shutdownBatchEngine(database);
@@ -582,6 +583,121 @@ public final class P12C11EventRoutesRegression {
     Map<String, Object> dupAltChar = dispatchReply(
         database, heroAlt, P12EventSessionService.OP_EVENT_RECOMMEND_FRIEND, RoleListBuilder.wstr("ServerKing"));
     check(intVal(dupAltChar, "Result") == 1, "0x6326 rejects duplicate recommendation on same-account alt");
+  }
+
+  private static void verifyInTxWindowAndMonotonicClock(Database database) throws Exception {
+    P12WaveStateDao dao = new P12WaveStateDao(database);
+    long now = System.currentTimeMillis();
+    String futureDay = "2099-01-01";
+    long friendGoldBefore = readGold(database, CHAR_FRIEND);
+    long topGoldBefore = readGold(database, CHAR_TOP);
+
+    // 1. Disable all 3 social activity event windows and verify direct in-tx methods reject cleanly.
+    P12EventConfigStore.configureWindow(
+        dao, P12SocialActivityEventService.EVENT_KEY_LEVEL_RESERVE, false, 0L, 0L);
+    P12EventConfigStore.configureWindow(
+        dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, false, 0L, 0L);
+    P12EventConfigStore.configureWindow(
+        dao, P12SocialActivityEventService.EVENT_KEY_RECOMMEND_FRIEND, false, 0L, 0L);
+
+    boolean reserveInTxRejected = false;
+    try {
+      dao.runAtomic(true, conn -> P12SocialActivityEventService.reserveLevelInTx(
+          conn, CHAR_FRIEND, 80, now));
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      reserveInTxRejected = true;
+    }
+    check(reserveInTxRejected, "0x69A9 reserveLevelInTx rejects disabled event in-tx");
+
+    boolean parkingInTxRejected = false;
+    try {
+      dao.runAtomic(true, conn -> P12SocialActivityEventService.claimParkingVillageInTx(
+          conn, CHAR_FRIEND, futureDay, 30, now));
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      parkingInTxRejected = true;
+    }
+    check(parkingInTxRejected, "0x1B0B claimParkingVillageInTx rejects disabled event in-tx");
+
+    boolean recommendInTxRejected = false;
+    try {
+      dao.runAtomic(true, conn -> P12SocialActivityEventService.recommendFriendInTx(
+          conn, CHAR_TOP, "BestBuddy", now));
+    } catch (P12WaveStateDao.BusinessRejectionException expected) {
+      recommendInTxRejected = true;
+    }
+    check(recommendInTxRejected, "0x6326 recommendFriendInTx rejects disabled event in-tx");
+
+    check(readGold(database, CHAR_FRIEND) == friendGoldBefore, "in-tx reject leaves friend gold intact");
+    check(readGold(database, CHAR_TOP) == topGoldBefore, "in-tx reject leaves top gold intact");
+
+    // 2. Monotonic clock clamping on 0x69A9, 0x1B0B, 0x6326, 0xBFD4, 0x3458, 0xBF01 default entry points.
+    long endAt = System.currentTimeMillis() + 60_000L;
+    P12EventConfigStore.configureWindow(
+        dao, P12SocialActivityEventService.EVENT_KEY_LEVEL_RESERVE, true, 0L, endAt);
+    P12EventConfigStore.configureWindow(
+        dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, true, 0L, endAt);
+    P12EventConfigStore.configureWindow(
+        dao, P12SocialActivityEventService.EVENT_KEY_RECOMMEND_FRIEND, true, 0L, endAt);
+    P12EventConfigStore.configureWindow(
+        dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, true, 0L, endAt);
+    P12EventConfigStore.configureWindow(
+        dao, P12MinigameEventService.EVENT_KEY_BUILDING, true, 0L, endAt);
+    try {
+      P12EventConfigStore.monotonicNowMillis(endAt + 10_000L);
+      int[] socialOps = {
+        P12EventSessionService.OP_EVENT_LEVEL_RESERVE,
+        P12EventSessionService.OP_EVENT_PARKING_VILLAGE,
+        P12EventSessionService.OP_EVENT_RECOMMEND_FRIEND
+      };
+      byte[][] socialBodies = {
+        u32Body(80), u32Body(30), RoleListBuilder.wstr("BestBuddy")
+      };
+      for (int i = 0; i < socialOps.length; i++) {
+        boolean rejected = false;
+        try {
+          P12SocialActivityEventService.handle(
+              dao, CHAR_TOP, socialOps[i], new Packet(socialOps[i], socialBodies[i]), new LinkedHashMap<>());
+        } catch (P12WaveStateDao.BusinessRejectionException expected) {
+          rejected = true;
+        }
+        check(
+            rejected,
+            "social op 0x" + Integer.toHexString(socialOps[i]) + " clamped by monotonic clock");
+      }
+
+      boolean mgPlayClamped = false;
+      try {
+        P12MinigameEventService.handleMiniGamePlay(
+            dao, CHAR_TOP, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)),
+            new LinkedHashMap<>());
+      } catch (P12WaveStateDao.BusinessRejectionException expected) {
+        mgPlayClamped = true;
+      }
+      check(mgPlayClamped, "0xBFD4 clamped by monotonic clock");
+
+      boolean mgRewardClamped = false;
+      try {
+        P12MinigameEventService.handleMiniGameReward(
+            dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(500)),
+            new LinkedHashMap<>());
+      } catch (P12WaveStateDao.BusinessRejectionException expected) {
+        mgRewardClamped = true;
+      }
+      check(mgRewardClamped, "0x3458 clamped by monotonic clock");
+
+      boolean bldRewardClamped = false;
+      try {
+        P12MinigameEventService.handleBuildingEventReward(
+            dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+            new LinkedHashMap<>());
+      } catch (P12WaveStateDao.BusinessRejectionException expected) {
+        bldRewardClamped = true;
+      }
+      check(bldRewardClamped, "0xBF01 clamped by monotonic clock");
+      check(readGold(database, CHAR_TOP) == topGoldBefore, "monotonic clamped calls grant 0 gold");
+    } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
+    }
   }
 
   private static Map<String, Object> dispatchReply(

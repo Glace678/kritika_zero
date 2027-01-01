@@ -1480,6 +1480,111 @@ public final class P12MinigameEventRegression {
         "0x4B53 allows fresh session after previous timeout and settles 2000");
   }
 
+  private static void verifyGenericAndBuildingRewardInTxWindowAndMonotonicClock(
+      Database database, P12WaveStateDao dao) throws Exception {
+    int actorId = CHAR_MAIN;
+    String today = DailyGrants.businessDay().toString();
+    long now = System.currentTimeMillis();
+
+    // 1. Setup active generic minigame session while window is enabled, then disable window.
+    P12EventConfigStore.configureWindow(
+        dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, true, 0L, 0L);
+    P12MinigameEventService.handleMiniGamePlay(
+        dao, actorId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)),
+        new LinkedHashMap<>(), now);
+    P12EventConfigStore.configureWindow(
+        dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, false, 0L, 0L);
+    P12EventConfigStore.configureWindow(
+        dao, P12MinigameEventService.EVENT_KEY_BUILDING, false, 0L, 0L);
+
+    long goldBefore = readGold(database, actorId);
+    MinigameState genericBefore =
+        P12MinigameEventService.loadState(dao, actorId, P12MinigameEventService.GAME_GENERIC);
+    long rewardClaimsBefore = readTableRowCount(database, "p12_minigame_reward_claim");
+
+    // Direct in-tx calls bypass outer pre-check and must fail closed on disabled window.
+    boolean genericPlayInTxRejected = false;
+    try {
+      dao.runAtomic(true, conn -> P12MinigameEventService.runGenericPlayTx(
+          conn, CHAR_TICKET, 1, today, now));
+    } catch (BusinessRejectionException expected) {
+      genericPlayInTxRejected = true;
+    }
+    check(genericPlayInTxRejected, "0xBFD4 runGenericPlayTx rejects disabled event in-tx");
+
+    boolean genericRewardInTxRejected = false;
+    try {
+      dao.runAtomic(true, conn -> P12MinigameEventService.runGenericRewardTx(
+          conn, actorId, 500, today, now));
+    } catch (BusinessRejectionException expected) {
+      genericRewardInTxRejected = true;
+    }
+    check(genericRewardInTxRejected, "0x3458 runGenericRewardTx rejects disabled event in-tx");
+
+    boolean buildingRewardInTxRejected = false;
+    try {
+      dao.runAtomic(true, conn -> P12MinigameEventService.runBuildingRewardTx(
+          conn, actorId, 1, today, now));
+    } catch (BusinessRejectionException expected) {
+      buildingRewardInTxRejected = true;
+    }
+    check(buildingRewardInTxRejected, "0xBF01 runBuildingRewardTx rejects disabled event in-tx");
+
+    check(readGold(database, actorId) == goldBefore, "in-tx disabled window leaves gold unchanged");
+    check(
+        genericBefore.equals(
+            P12MinigameEventService.loadState(dao, actorId, P12MinigameEventService.GAME_GENERIC)),
+        "in-tx disabled window leaves generic state unchanged");
+    check(
+        readTableRowCount(database, "p12_minigame_reward_claim") == rewardClaimsBefore,
+        "in-tx disabled window writes zero reward claim rows");
+
+    // 2. Monotonic clock clamping: wall clock < endAt, but high-water > endAt must reject all 3 routes.
+    long endAt = System.currentTimeMillis() + 60_000L;
+    P12EventConfigStore.configureWindow(
+        dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, true, 0L, endAt);
+    P12EventConfigStore.configureWindow(
+        dao, P12MinigameEventService.EVENT_KEY_BUILDING, true, 0L, endAt);
+    try {
+      P12EventConfigStore.monotonicNowMillis(endAt + 10_000L);
+      boolean playClamped = false;
+      try {
+        P12MinigameEventService.handleMiniGamePlay(
+            dao, CHAR_TICKET, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)),
+            new LinkedHashMap<>());
+      } catch (BusinessRejectionException expected) {
+        playClamped = true;
+      }
+      check(playClamped, "0xBFD4 default entry clamped by monotonic clock cannot bypass end_at");
+
+      boolean rewardClamped = false;
+      try {
+        P12MinigameEventService.handleMiniGameReward(
+            dao, actorId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(500)),
+            new LinkedHashMap<>());
+      } catch (BusinessRejectionException expected) {
+        rewardClamped = true;
+      }
+      check(rewardClamped, "0x3458 default entry clamped by monotonic clock cannot bypass end_at");
+
+      boolean buildingRewardClamped = false;
+      try {
+        P12MinigameEventService.handleBuildingEventReward(
+            dao, actorId, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, u32Body(1)),
+            new LinkedHashMap<>());
+      } catch (BusinessRejectionException expected) {
+        buildingRewardClamped = true;
+      }
+      check(
+          buildingRewardClamped,
+          "0xBF01 default entry clamped by monotonic clock cannot bypass end_at");
+      check(readGold(database, actorId) == goldBefore, "monotonic clock rejections keep gold unchanged");
+    } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
+      enableAllMinigameEvents(dao);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-minigame-");
     Path dbPath = tempDir.resolve("minigame.db");
@@ -1503,6 +1608,7 @@ public final class P12MinigameEventRegression {
           verifyKeypushStartQuotaAndCrossDaySettlement(database, dao);
           verifyAtomicRollbackAndOverflow(database, dao);
           verifyBuildingPerFloorTickets(database, dao);
+          verifyGenericAndBuildingRewardInTxWindowAndMonotonicClock(database, dao);
 
           SqliteWriteBatchEngine engine = P12WaveRouter.batchEngineFor(database);
           check(engine != null && engine.errors() == 0L, "shared batch engine has 0 WAL errors");

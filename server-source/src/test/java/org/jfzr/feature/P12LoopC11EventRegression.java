@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -428,11 +429,136 @@ public final class P12LoopC11EventRegression {
     }
   }
 
+  private static void verifyInTxWindowAndRemoveKindIsolation(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("c11-kind-and-intx.db");
+    Instant base = ZonedDateTime.of(2026, 6, 10, 10, 0, 0, 0, CST).toInstant();
+    MutableClock clock = new MutableClock(base);
+    P12OnTimeAndPeriodEventService service = new P12OnTimeAndPeriodEventService(clock);
+    int actorId = 8301;
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 99);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long winStart = base.minusSeconds(3600).toEpochMilli();
+      long winEnd = base.plusSeconds(86400).toEpochMilli();
+      P12EventConfigStore.configureWindow(dao, "EVT_OT", true, winStart, winEnd);
+      P12EventConfigStore.configureWindow(dao, "EVT_KC", true, winStart, winEnd);
+      P12EventConfigStore.configureWindow(dao, "EVT_EF", true, winStart, winEnd);
+      P12EventConfigStore.configureWindow(dao, "EVT_PD", true, winStart, winEnd);
+      P12OnTimeAndPeriodEventService.configureReward(dao, "EVT_KC", 0, "Event_OnTime_Box", 1, 500L, 60);
+      P12OnTimeAndPeriodEventService.configureReward(dao, "EVT_PD", 0, "Event_Period_Stone", 1, 400L, 0);
+
+      // 1. Activate one event of each kind: ONTIME, KEEP_CONN, EFFECTIVE.
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT,
+          wstrBody("EVT_OT")), "Result") == 0, "0x486D activated EVT_OT");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_START_KEEP_CONNECTION_EVENT,
+          wstrBody("EVT_KC")), "Result") == 0, "0x3243 activated EVT_KC");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_EFFECTIVE_EVENT,
+          wstrBody("EVT_EF")), "Result") == 0, "0x58BC activated EVT_EF");
+
+      // 2. Cross-kind removal must be rejected with zero mutation.
+      Map<String, Object> ontimeRemovesEff = call(
+          service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REMOVE_ONTIME_EVENT, wstrBody("EVT_EF"));
+      check(intVal(ontimeRemovesEff, "Result") == 1, "0x0ABE rejects EFFECTIVE event");
+      P12OnTimeAndPeriodEventService.OnTimeState effAfter = service.loadStateReadOnly(dao, actorId, "EVT_EF");
+      check(effAfter != null && "ACTIVE".equals(effAfter.status()) && "EFFECTIVE".equals(effAfter.eventKind()),
+          "EFFECTIVE event remains ACTIVE after rejected 0x0ABE");
+
+      Map<String, Object> effRemovesOnTime = call(
+          service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REMOVE_EFFECTIVE_EVENT, wstrBody("EVT_OT"));
+      check(intVal(effRemovesOnTime, "Result") == 1 && "".equals(effRemovesOnTime.get("EventId")),
+          "0x920A rejects ONTIME event with empty EventId");
+      P12OnTimeAndPeriodEventService.OnTimeState otAfter = service.loadStateReadOnly(dao, actorId, "EVT_OT");
+      check(otAfter != null && "ACTIVE".equals(otAfter.status()) && "ONTIME".equals(otAfter.eventKind()),
+          "ONTIME event remains ACTIVE after rejected 0x920A");
+
+      Map<String, Object> effRemovesKeepConn = call(
+          service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REMOVE_EFFECTIVE_EVENT, wstrBody("EVT_KC"));
+      check(intVal(effRemovesKeepConn, "Result") == 1 && "".equals(effRemovesKeepConn.get("EventId")),
+          "0x920A rejects KEEP_CONN event with empty EventId");
+      P12OnTimeAndPeriodEventService.OnTimeState kcAfter = service.loadStateReadOnly(dao, actorId, "EVT_KC");
+      check(kcAfter != null && "ACTIVE".equals(kcAfter.status()) && "KEEP_CONN".equals(kcAfter.eventKind()),
+          "KEEP_CONN event remains ACTIVE after rejected 0x920A");
+
+      // 3. In-tx window failure check across all 6 write routes (0x486D/0x3243/0x58BC/0xD55C/0x0AC7/0x566E).
+      clock.advanceSeconds(120);
+      long nowMs = clock.millis();
+      String bizDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMs)).toString();
+      P12EventConfigStore.configureWindow(dao, "EVT_KC", false, winStart, winEnd);
+      P12EventConfigStore.configureWindow(dao, "EVT_PD", false, winStart, winEnd);
+      long goldBefore = queryGold(db, actorId);
+
+      for (String kind : new String[] {"ONTIME", "KEEP_CONN", "EFFECTIVE"}) {
+        boolean rejected = false;
+        try {
+          dao.runAtomic(true, conn -> P12OnTimeAndPeriodEventService.activateInTx(
+              conn, actorId, "EVT_PD", kind, "KEEP_CONN".equals(kind), nowMs));
+        } catch (BusinessRejectionException expected) {
+          rejected = true;
+        }
+        check(rejected, "activateInTx rejects disabled event for kind=" + kind);
+      }
+      check(service.loadStateReadOnly(dao, actorId, "EVT_PD") == null,
+          "rejected activateInTx writes no state row");
+
+      boolean endKeepRejected = false;
+      try {
+        dao.runAtomic(true, conn -> service.endKeepConnectionInTx(conn, actorId, "EVT_KC", 0, bizDay, nowMs));
+      } catch (BusinessRejectionException expected) {
+        endKeepRejected = true;
+      }
+      check(endKeepRejected, "0xD55C endKeepConnectionInTx rejects disabled event in-tx");
+      P12OnTimeAndPeriodEventService.OnTimeState kcStillActive = service.loadStateReadOnly(dao, actorId, "EVT_KC");
+      check(kcStillActive != null && "ACTIVE".equals(kcStillActive.status()),
+          "rejected 0xD55C keeps KEEP_CONN state ACTIVE");
+
+      boolean claimRejected = false;
+      try {
+        dao.runAtomic(true, conn -> service.claimRewardInTx(conn, actorId, "EVT_PD", 0, bizDay, nowMs));
+      } catch (BusinessRejectionException expected) {
+        claimRejected = true;
+      }
+      check(claimRejected, "0x0AC7/0x566E claimRewardInTx rejects disabled event in-tx");
+      check(queryGold(db, actorId) == goldBefore, "rejected in-tx reward grants 0 gold");
+      check(queryCount(db, "SELECT COUNT(*) FROM p12_event_period_claim") == 0,
+          "rejected in-tx reward writes 0 claim rows");
+
+      // 4. Same-kind removals succeed cleanly.
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REMOVE_ONTIME_EVENT,
+          wstrBody("EVT_OT")), "Result") == 0, "0x0ABE removes ONTIME event");
+      check(intVal(call(service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REMOVE_ONTIME_EVENT,
+          wstrBody("EVT_KC")), "Result") == 0, "0x0ABE removes KEEP_CONN event");
+      Map<String, Object> effRemovesEff = call(
+          service, dao, actorId, P12OnTimeAndPeriodEventService.OP_REMOVE_EFFECTIVE_EVENT, wstrBody("EVT_EF"));
+      check(intVal(effRemovesEff, "Result") == 0 && "EVT_EF".equals(effRemovesEff.get("EventId")),
+          "0x920A removes EFFECTIVE event with EventId");
+      check("REMOVED".equals(service.loadStateReadOnly(dao, actorId, "EVT_OT").status()), "EVT_OT REMOVED");
+      check("REMOVED".equals(service.loadStateReadOnly(dao, actorId, "EVT_KC").status()), "EVT_KC REMOVED");
+      check("REMOVED".equals(service.loadStateReadOnly(dao, actorId, "EVT_EF").status()), "EVT_EF REMOVED");
+
+      // 5. DEFAULT_INSTANCE uses monotonic clock clamping while injected Clock remains free.
+      long endAt = System.currentTimeMillis() + 60_000L;
+      P12EventConfigStore.configureWindow(dao, "EVT_MONO", true, 0L, endAt);
+      try {
+        P12EventConfigStore.monotonicNowMillis(endAt + 10_000L);
+        Map<String, Object> ov = new LinkedHashMap<>();
+        P12OnTimeAndPeriodEventService.handleDefault(
+            dao, actorId, P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT,
+            new Packet(P12OnTimeAndPeriodEventService.OP_ADD_ONTIME_EVENT, wstrBody("EVT_MONO")), ov);
+        check(intVal(ov, "Result") == 1, "DEFAULT_INSTANCE clamped by monotonic clock rejects expired window");
+      } finally {
+        P12EventConfigStore.resetHighWaterForTesting();
+      }
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-c11-regression-");
     try {
       verifyFullLifecycleAndBusinessDayDedup(tempDir);
       verifyWaveRouterWireRoundTripAndRollback(tempDir);
+      verifyInTxWindowAndRemoveKindIsolation(tempDir);
       System.out.println("{\"p12LoopC11EventAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(tempDir);
