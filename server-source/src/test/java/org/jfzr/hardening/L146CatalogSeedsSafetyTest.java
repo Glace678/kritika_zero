@@ -81,7 +81,18 @@ public final class L146CatalogSeedsSafetyTest {
           "INSERT INTO ItemInfo(row_id, Id, Name_cn, src_file, EquipInfo_EquipPart, Grade)"
               + " VALUES"
               + "(1001, 'Item_Appraise_Test', '装备鉴定卷轴', 'ItemInfo.xml', '', 'RARE'),"
-              + "(1002, 'Cash_Contract_Membership_2Day', '疾风贵族会员券', 'CashConsume.xml', '', 'EPIC')");
+              + "(1002, 'Cash_Contract_Membership_2Day', '疾风贵族会员券', 'CashConsume.xml', '', 'EPIC'),"
+              + "(1003, 'Avatar_Head_Sample', '示例时装头饰', 'ItemInfo.xml', 'HEAD', 'LEGENDARY'),"
+              + "(1004, 'Cash_Consume_Potion', '商城药水示例', 'CashConsume.xml', '', 'RARE'),"
+              + "(1005, 'Pkg_Starter_Box', '新手礼包示例', 'ItemInfo.xml', '', 'EPIC'),"
+              + "(1006, 'Pkg_Avatar_SET_Box', '时装套装礼包示例', 'ItemInfo.xml', '', 'EPIC'),"
+              + "(1007, 'Acc_Ring_Sample', '示例戒指', 'ItemInfo.xml', 'FINGER', 'RARE'),"
+              + "(1008, 'Acc_Ear_Sample', '示例耳环', 'ItemInfo.xml', 'EAR', 'RARE')");
+      st.execute(
+          "INSERT INTO CashOptionTable(row_id, Id, CashOptionId, Item_row_id)"
+              + " VALUES(2001, 'CO_AVATAR_HEAD_01', 'AvatarHEAD_01', 1003)");
+      st.execute(
+          "INSERT INTO ItemPackageInfo(Id) VALUES('Pkg_Starter_Box'), ('Pkg_Avatar_SET_Box')");
     }
     return db;
   }
@@ -260,10 +271,11 @@ public final class L146CatalogSeedsSafetyTest {
         st.execute(
             "INSERT INTO cash_product("
                 + "product_id, source, item_row_id, item_id, category, sub_category,"
-                + "price_point, discount_price, on_shelf, purchase_limit, is_cash_usable, category_id)"
+                + "price_point, discount_price, on_shelf, purchase_limit, is_cash_usable,"
+                + "category_id, product_type)"
                 + " VALUES"
-                + "('P_DEV', 'Manual', 1001, 'Item_Appraise_Test', 'CONSUME', '', 1200, 980, 1, 3, 0, 102),"
-                + "('PET_OFF_DEV', 'Manual', 1001, 'ITEM_PET_OFF_DEV', 'CONSUME', '', 500, 0, 0, 1, 1, 0)");
+                + "('P_DEV', 'Manual', 1001, 'Item_Appraise_Test', 'CONSUME', '', 1200, 980, 1, 3, 0, 102, 2),"
+                + "('PET_OFF_DEV', 'Manual', 1001, 'ITEM_PET_OFF_DEV', 'CONSUME', '', 500, 0, 0, 1, 1, 0, 1)");
       }
       System.setProperty(DEV_OVERRIDES_PROP, "true");
       FeatureSchema.apply(db);
@@ -272,18 +284,162 @@ public final class L146CatalogSeedsSafetyTest {
           "dev override updates P_DEV price_point to 90");
       check(queryInt(db, "SELECT is_cash_usable FROM cash_product WHERE product_id=?", "P_DEV") == 1,
           "dev override sets is_cash_usable=1");
+      check(queryInt(db, "SELECT product_type FROM cash_product WHERE product_id=?", "P_DEV") == 1,
+          "dev override forces P_DEV product_type to 1");
       check(queryInt(db, "SELECT COUNT(*) FROM cash_product WHERE source='GenericTest' AND on_shelf=1 AND category_id=101") == 1,
           "dev override seeds and categorizes GenericTest");
       check(queryInt(db, "SELECT on_shelf FROM cash_product WHERE product_id=?", "JFZR_Membership_30D") == 1,
           "dev override seeds membership with on_shelf=1");
       check(queryInt(db, "SELECT on_shelf FROM cash_product WHERE product_id=?", "PET_OFF_DEV") == 0,
           "even under dev override, seedPetCategory never re-lists off-shelf pets");
+      for (String src : new String[] {"CashOptionTable", "CashConsume", "ItemPackage", "Accessory"}) {
+        check(
+            queryInt(
+                    db,
+                    "SELECT COUNT(*) FROM cash_product WHERE source=? AND on_shelf=1",
+                    src)
+                > 0,
+            "dev override seeds on_shelf=1 rows for source=" + src);
+      }
     } finally {
       if (previous == null) {
         System.clearProperty(DEV_OVERRIDES_PROP);
       } else {
         System.setProperty(DEV_OVERRIDES_PROP, previous);
       }
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void testCase6ProdFourSeedSourcesOffShelfAndNoAutoInsertOnExistingDb(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("case6_four_sources_prod.db");
+    try (Database db = createIsolatedDb(dbPath)) {
+      FeatureSchema.apply(db);
+
+      for (String src : new String[] {"CashOptionTable", "CashConsume", "ItemPackage", "Accessory"}) {
+        check(
+            queryInt(db, "SELECT COUNT(*) FROM cash_product WHERE source=?", src) > 0,
+            "cold start seeds offline skeleton for source=" + src);
+      }
+      check(
+          queryInt(
+                  db,
+                  "SELECT COUNT(*) FROM cash_product WHERE source IN"
+                      + " ('CashOptionTable','CashConsume','ItemPackage','Accessory') AND"
+                      + " on_shelf=1")
+              == 0,
+          "prod default mode keeps all four fallback seed sources off-shelf (on_shelf=0)");
+      check(
+          queryInt(db, "SELECT category_id FROM cash_product WHERE product_id=?", "Pkg_Avatar_SET_Box")
+              == 11,
+          "SET package seeded with category_id=11");
+      check(
+          queryInt(db, "SELECT category_id FROM cash_product WHERE product_id=?", "Pkg_Starter_Box")
+              == 202,
+          "normal package seeded with category_id=202");
+
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        // Operator adjusts a package category and prices an avatar formally.
+        st.execute("UPDATE cash_product SET category_id=203 WHERE product_id='Pkg_Starter_Box'");
+        st.execute(
+            "UPDATE cash_product SET price_point=8800, on_shelf=1, purchase_limit=5"
+                + " WHERE product_id='CO_AVATAR_HEAD_01'");
+        // Simulate new catalog resource rows added after production launch.
+        st.execute(
+            "INSERT INTO ItemInfo(row_id, Id, Name_cn, src_file, EquipInfo_EquipPart, Grade)"
+                + " VALUES"
+                + "(1009, 'Avatar_New_Prod', '新增时装', 'ItemInfo.xml', 'HEAD', 'EPIC'),"
+                + "(1010, 'Cash_Consume_New', '新增消耗品', 'CashConsume.xml', '', 'RARE'),"
+                + "(1011, 'Pkg_New_Prod', '新增礼包', 'ItemInfo.xml', '', 'EPIC'),"
+                + "(1012, 'Acc_New_Neck', '新增项链', 'ItemInfo.xml', 'NECK', 'RARE')");
+        st.execute(
+            "INSERT INTO CashOptionTable(row_id, Id, CashOptionId, Item_row_id)"
+                + " VALUES(2002, 'CO_AVATAR_NEW_02', 'AvatarHEAD_02', 1009)");
+        st.execute("INSERT INTO ItemPackageInfo(Id) VALUES('Pkg_New_Prod')");
+      }
+      FeatureSchema.apply(db);
+
+      for (String newId :
+          new String[] {"CO_AVATAR_NEW_02", "Cash_Consume_New", "Pkg_New_Prod", "Acc_New_Neck"}) {
+        check(
+            queryInt(db, "SELECT COUNT(*) FROM cash_product WHERE product_id=?", newId) == 0,
+            "existing prod db does not auto-insert new fallback product " + newId);
+      }
+      check(
+          queryInt(db, "SELECT category_id FROM cash_product WHERE product_id=?", "Pkg_Starter_Box")
+              == 203,
+          "operator-adjusted package category_id=203 preserved on restart");
+      check(
+          queryInt(db, "SELECT price_point FROM cash_product WHERE product_id=?", "CO_AVATAR_HEAD_01")
+              == 8800,
+          "operator-configured formal avatar price_point=8800 preserved");
+      check(
+          queryInt(db, "SELECT on_shelf FROM cash_product WHERE product_id=?", "CO_AVATAR_HEAD_01")
+              == 1,
+          "operator-configured formal avatar on_shelf=1 preserved");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void testCase7ProductTypePreservedAndMissingBackfilled(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("case7_product_type.db");
+    try (Database db = createIsolatedDb(dbPath)) {
+      FeatureSchema.apply(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO cash_product("
+                + "product_id, source, item_row_id, item_id, category, sub_category,"
+                + "price_point, on_shelf, product_type)"
+                + " VALUES"
+                + "('P_NON_CASH_TYPE2', 'Manual', 1001, 'Item_Appraise_Test', 'CONSUME', '', 500, 1, 2),"
+                + "('P_NON_CASH_TYPE3', 'Manual', 1001, 'Item_Appraise_Test', 'CONSUME', '', 600, 1, 3),"
+                + "('P_MISSING_TYPE0', 'Manual', 1001, 'Item_Appraise_Test', 'CONSUME', '', 700, 1, 0)");
+      }
+      FeatureSchema.apply(db);
+
+      check(
+          queryInt(db, "SELECT product_type FROM cash_product WHERE product_id=?", "P_NON_CASH_TYPE2")
+              == 2,
+          "non-cash product_type=2 preserved in prod default mode");
+      check(
+          queryInt(db, "SELECT product_type FROM cash_product WHERE product_id=?", "P_NON_CASH_TYPE3")
+              == 3,
+          "non-cash product_type=3 preserved in prod default mode");
+      check(
+          queryInt(db, "SELECT product_type FROM cash_product WHERE product_id=?", "P_MISSING_TYPE0")
+              == 1,
+          "missing product_type=0 backfilled to 1 in prod default mode");
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void testCase8MembershipCategoryIdMappedTo301(Path dir) throws Exception {
+    Path dbPath = dir.resolve("case8_membership_cat.db");
+    try (Database db = createIsolatedDb(dbPath)) {
+      FeatureSchema.apply(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO cash_product("
+                + "product_id, source, item_row_id, item_id, category, sub_category,"
+                + "price_point, on_shelf, category_id)"
+                + " VALUES('P_MEMBERSHIP_UNCAT', 'Manual', 1002, 'Cash_Contract_Membership_2Day',"
+                + " 'MEMBERSHIP', 'MEMBERSHIP', 3000, 1, 0)");
+      }
+      FeatureSchema.apply(db);
+
+      check(
+          queryInt(db, "SELECT category_id FROM cash_product WHERE product_id=?", "P_MEMBERSHIP_UNCAT")
+              == 301,
+          "MEMBERSHIP product with category_id=0 mapped to 301 (not 202)");
+      check(
+          queryInt(db, "SELECT category_id FROM cash_product WHERE product_id=?", "JFZR_Membership_30D")
+              == 301,
+          "seeded JFZR_Membership_30D mapped to category_id=301 on fillCategoryId");
+    } finally {
       deleteDbFiles(dbPath);
     }
   }
@@ -298,7 +454,10 @@ public final class L146CatalogSeedsSafetyTest {
       testCase3MembershipSafeDefaultsAndLegacyCleanup(dir);
       testCase4OffShelfPetsNeverRelisted(dir);
       testCase5ExplicitDevOverrideOptIn(dir);
-      System.out.println("L146CatalogSeedsSafetyTest PASSED (5 cases)");
+      testCase6ProdFourSeedSourcesOffShelfAndNoAutoInsertOnExistingDb(dir);
+      testCase7ProductTypePreservedAndMissingBackfilled(dir);
+      testCase8MembershipCategoryIdMappedTo301(dir);
+      System.out.println("L146CatalogSeedsSafetyTest PASSED (8 cases)");
     } finally {
       if (previous == null) {
         System.clearProperty(DEV_OVERRIDES_PROP);
