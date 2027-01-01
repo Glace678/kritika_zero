@@ -98,6 +98,19 @@ public final class L067_LiveTradeLedgerBridgeGuard {
     return verifyPostWriteInvariants(connection, requestKey, snapshot);
   }
 
+  public static TradeLedgerReceipt ensureOrVerifyRecorded(
+      Connection connection, TradeLedgerCommitSnapshot snapshot) throws SQLException {
+    if (connection == null || snapshot == null) {
+      throw new IllegalArgumentException("Connection and trade snapshot are required");
+    }
+    validateSnapshot(snapshot);
+    String requestKey = TRADE_KEY_PREFIX + snapshot.tradeId();
+    if (hasExistingLedgerTx(connection, requestKey)) {
+      return verifyPostWriteInvariants(connection, requestKey, snapshot);
+    }
+    return recordCommittedTrade(connection, snapshot);
+  }
+
   public static TradeLedgerCommitSnapshot captureFromSettledTransaction(
       Connection connection, TradeSession session, SettlementResult settled) throws SQLException {
     if (connection == null || session == null || settled == null) {
@@ -290,12 +303,17 @@ public final class L067_LiveTradeLedgerBridgeGuard {
     if (txCount != 1L) {
       throw new BusinessRejectionException("Expected single ledger tx for " + requestKey);
     }
-    long txId = queryScalar(
-        connection, "SELECT tx_id FROM economy_ledger_tx WHERE request_key=?", requestKey);
+    long txId = queryScalar(connection, "SELECT tx_id FROM economy_ledger_tx WHERE request_key=?", requestKey);
+    long opcode = queryScalar(connection, "SELECT reason_opcode FROM economy_ledger_tx WHERE tx_id=?", txId);
+    if (opcode != TRADE_SETTLE_OPCODE) {
+      throw new BusinessRejectionException("Unexpected ledger opcode for " + requestKey + ": " + opcode);
+    }
     int rows = (int) queryScalar(
         connection, "SELECT COUNT(*) FROM economy_double_entry_journal WHERE tx_id=?", txId);
-    if (rows <= 0 || (rows & 1) != 0) {
-      throw new BusinessRejectionException("Missing or odd double-entry rows for " + requestKey);
+    int expectedRows = expectedJournalRows(snapshot);
+    if (rows <= 0 || (rows & 1) != 0 || rows != expectedRows) {
+      throw new BusinessRejectionException(
+          "Incomplete or mismatched double-entry rows for " + requestKey + ": got=" + rows + " expected=" + expectedRows);
     }
     long unbalancedPairs = queryScalar(
         connection,
@@ -313,9 +331,59 @@ public final class L067_LiveTradeLedgerBridgeGuard {
       throw new BusinessRejectionException(
           "Escrow account did not zero out: gold=" + escrowGold + " dia=" + escrowDia);
     }
+    verifyJournalAmounts(connection, txId, requestKey, snapshot);
     return new TradeLedgerReceipt(
         txId, requestKey, rows, snapshot.totalDiaFee(), escrowGold, escrowDia,
         snapshot.transferredItems().size());
+  }
+
+  private static boolean hasExistingLedgerTx(Connection connection, String requestKey) throws SQLException {
+    long tables = queryScalar(connection,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            + "AND name IN ('economy_ledger_tx','economy_double_entry_journal')");
+    if (tables == 0L) {
+      return false;
+    }
+    if (tables != 2L) {
+      throw new BusinessRejectionException("Incomplete double-entry ledger schema");
+    }
+    return queryScalar(connection, "SELECT COUNT(*) FROM economy_ledger_tx WHERE request_key=?", requestKey) > 0L;
+  }
+
+  private static int expectedJournalRows(TradeLedgerCommitSnapshot s) {
+    long initNetDia = s.initiatorDiaOffered() - TradeTransactionService.calculateDiaFee(s.initiatorDiaOffered());
+    long partnerNetDia = s.partnerDiaOffered() - TradeTransactionService.calculateDiaFee(s.partnerDiaOffered());
+    int rows = s.transferredItems().size() * 2;
+    for (long gold : new long[] {s.initiatorGoldOffered(), s.partnerGoldOffered()}) {
+      if (gold > 0L) {
+        rows += 4;
+      }
+    }
+    for (long dia : new long[] {
+        s.initiatorDiaOffered(), s.partnerDiaOffered(), initNetDia, partnerNetDia, s.totalDiaFee()}) {
+      if (dia > 0L) {
+        rows += 2;
+      }
+    }
+    return rows;
+  }
+
+  private static void verifyJournalAmounts(
+      Connection connection, long txId, String requestKey, TradeLedgerCommitSnapshot s) throws SQLException {
+    String inSql = "SELECT COALESCE(SUM(delta_amount), 0) FROM economy_double_entry_journal "
+        + "WHERE tx_id=? AND side=1 AND sink_account=? AND asset_type=?";
+    long goldIn = queryScalar(connection, inSql, txId, requestKey, "GOLD");
+    long diaIn = queryScalar(connection, inSql, txId, requestKey, "DIA");
+    long feeIn = queryScalar(connection, inSql, txId, TRADE_FEE_ACCOUNT, "DIA");
+    long itemPairs = queryScalar(connection,
+        "SELECT COUNT(*) FROM economy_double_entry_journal WHERE tx_id=? AND side=1 AND asset_type GLOB 'ITEM:*'",
+        txId);
+    if (goldIn != s.initiatorGoldOffered() + s.partnerGoldOffered()
+        || diaIn != s.initiatorDiaOffered() + s.partnerDiaOffered()
+        || feeIn != s.totalDiaFee()
+        || itemPairs != s.transferredItems().size()) {
+      throw new BusinessRejectionException("Ledger journal amount mismatch for " + requestKey);
+    }
   }
 
   private static long queryEscrowNetBalance(
