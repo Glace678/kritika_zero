@@ -70,6 +70,49 @@ public final class StagePracticeControl {
     return true;
   }
 
+  public static boolean setGmPracticeCooldownFlags(
+      StageCombatState room,
+      Database db,
+      Session actor,
+      boolean gmPrivileged,
+      boolean infiniteSkill,
+      boolean ignoreCooldown) {
+    if (room == null || actor == null || !gmPrivileged || actor.stageRoom().combat() != room) {
+      return false;
+    }
+    if (!room.detached) {
+      return setGmPracticeCooldownFlagsLocked(room, db, actor, infiniteSkill, ignoreCooldown);
+    }
+    synchronized (room) {
+      return setGmPracticeCooldownFlagsLocked(room, db, actor, infiniteSkill, ignoreCooldown);
+    }
+  }
+
+  private static boolean setGmPracticeCooldownFlagsLocked(
+      StageCombatState room,
+      Database db,
+      Session actor,
+      boolean infiniteSkill,
+      boolean ignoreCooldown) {
+    if (!checkAuthorizedPractice(room, db, actor)) {
+      return false;
+    }
+    room.casts.setGmPracticeFlags(infiniteSkill, ignoreCooldown);
+    if (infiniteSkill || ignoreCooldown) {
+      room.casts.reduceCooldowns(0L);
+      room.skillCooldownReadyMs.clear();
+    }
+    return true;
+  }
+
+  public static boolean isGmPracticeInfiniteSkill(StageCombatState room) {
+    return room != null && room.casts.isGmPracticeInfiniteSkill();
+  }
+
+  public static boolean isGmPracticeIgnoreCooldown(StageCombatState room) {
+    return room != null && room.casts.isGmPracticeIgnoreCooldown();
+  }
+
   public static boolean applyPracticeStatus(
       StageCombatState room, Database db, Session actor, Map<String, Double> deltas) {
     if (room == null || actor == null || deltas == null || deltas.isEmpty()) {

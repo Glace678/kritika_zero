@@ -193,6 +193,59 @@ final class StagePracticeHandlers {
     StagePracticeControl.reduceCooldowns(room, stateDao.database(), clientSession, gmAllowed, reduceMs);
   }
 
+  static void handleGmCooldownFlag(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (!P12CombatStageService.hasGmPrivilege(stateDao, clientSession)) {
+      log.warn(
+          "[Security] rejected unprivileged combat flag op=0x{} account='{}'",
+          Integer.toHexString(opcode),
+          P12CombatStageService.safeAccount(clientSession));
+      overrides.put("Result", 1);
+      return;
+    }
+    if (packet.bodyLength() < 1) {
+      overrides.put("Result", 1);
+      return;
+    }
+    StageCombatState room = clientSession.stageRoom().combat();
+    boolean online = clientSession.channel() != null;
+    if (online && !StagePracticeControl.isAuthorizedPractice(room, stateDao.database(), clientSession)) {
+      log.warn(
+          "[Security] rejected GM combat flag outside authorized practice room op=0x{} account='{}'",
+          Integer.toHexString(opcode),
+          P12CombatStageService.safeAccount(clientSession));
+      overrides.put("Result", 1);
+      return;
+    }
+    boolean enabled = (packet.body()[0] & 0xFF) != 0;
+    boolean isInfinite = opcode == P12CombatStageService.OP_SET_SKILL_INFINITE;
+    String key = isInfinite ? "skill_infinite_mode" : "ignore_cooldown";
+    if (isInfinite) {
+      stateDao.putPreference(characterId, key, Boolean.toString(enabled));
+    }
+    stateDao.upsertProgressionState(characterId, key, Boolean.toString(enabled), enabled ? 1 : 0);
+    syncGmPracticeCooldownFlags(stateDao, characterId, clientSession);
+  }
+
+  static void syncGmPracticeCooldownFlags(
+      P12WaveStateDao stateDao, int characterId, Session clientSession) {
+    if (stateDao == null || clientSession == null || clientSession.channel() == null) {
+      return;
+    }
+    boolean infiniteSkill =
+        Boolean.parseBoolean(stateDao.getPreference(characterId, "skill_infinite_mode", "false"));
+    boolean ignoreCooldown =
+        Boolean.parseBoolean(stateDao.loadProgressionValue(characterId, "ignore_cooldown", "false"));
+    StageCombatState room = clientSession.stageRoom().combat();
+    StagePracticeControl.setGmPracticeCooldownFlags(
+        room, stateDao.database(), clientSession, true, infiniteSkill, ignoreCooldown);
+  }
+
   static void handleBuffImmune(
       Session clientSession, Packet packet, Map<String, Object> overrides) {
     byte[] body = packet.body() == null ? new byte[0] : packet.body();

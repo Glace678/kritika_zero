@@ -38,7 +38,7 @@ public final class P12CombatStageService {
   public static final int OP_TEMP_RESPONSE = 0x5847;
   public static final int OP_RESET_COOLDOWN = 0x834B;
   public static final int OP_REDUCE_COOLDOWNS = 0x961B;
-  public static final int OP_SET_SKILL_INFINITE = 0xCFF3;
+  public static final int OP_SET_SKILL_INFINITE = 0x729D;
   public static final int OP_IGNORE_COOLDOWN = 0xE0FB;
 
   public static final int OP_BUFF_IMMUNE = 0xABEE;
@@ -250,24 +250,8 @@ public final class P12CombatStageService {
     if (opcode != OP_SET_SKILL_INFINITE && opcode != OP_IGNORE_COOLDOWN) {
       return;
     }
-    if (!hasGmPrivilege(stateDao, clientSession)) {
-      log.warn(
-          "[Security] rejected unprivileged combat flag op=0x{} account='{}'",
-          Integer.toHexString(opcode),
-          safeAccount(clientSession));
-      overrides.put("Result", 1);
-      return;
-    }
-    if (packet.bodyLength() < 1) {
-      overrides.put("Result", 1);
-      return;
-    }
-    boolean enabled = (packet.body()[0] & 0xFF) != 0;
-    String key = opcode == OP_SET_SKILL_INFINITE ? "skill_infinite_mode" : "ignore_cooldown";
-    if (opcode == OP_SET_SKILL_INFINITE) {
-      stateDao.putPreference(characterId, key, Boolean.toString(enabled));
-    }
-    stateDao.upsertProgressionState(characterId, key, Boolean.toString(enabled), enabled ? 1 : 0);
+    StagePracticeHandlers.handleGmCooldownFlag(
+        stateDao, characterId, clientSession, opcode, packet, overrides);
   }
 
   public static boolean hasGmPrivilege(P12WaveStateDao stateDao, Session clientSession) {

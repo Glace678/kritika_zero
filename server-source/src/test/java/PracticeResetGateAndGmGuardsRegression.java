@@ -42,6 +42,7 @@ import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
 public final class PracticeResetGateAndGmGuardsRegression {
+  private static final int OP_SIMPLE_ACTOR_POS = 43186;
   private static int checks = 0;
 
   private static void check(boolean condition, String label) {
@@ -107,6 +108,7 @@ public final class PracticeResetGateAndGmGuardsRegression {
         verifyEventOptionReforgeStateAndNativeTrailer(db, practiceUser);
         verifyTestMapGmGuardsAndValidation(db, dao, dungeonUser, gmUser);
         verifyGmOverridesInDungeon(db, dao, gmUser);
+        verifyGmPracticeCooldownFlagsAndOpcode(db, dao, practiceUser, dungeonUser, gmUser);
         verifyZeroFakeProgressionRows(db);
 
         System.out.println("{\"practiceAndGmGuardAssertions\":" + checks + ",\"status\":\"PASS\"}");
@@ -231,7 +233,15 @@ public final class PracticeResetGateAndGmGuardsRegression {
         () -> {
           StageCombatState room = practiceUser.stageRoom().combat();
           int dummySerial = 900555;
+          practiceUser.identityFrameSent(true);
           practiceUser.scenePosition(new float[] {100f, 0f, 100f});
+          practiceUser.sceneDirection(new float[] {1f, 0f, 0f});
+          Packet movePacket =
+              new Packet(
+                  OP_SIMPLE_ACTOR_POS,
+                  buildSimpleActorPosBody(practiceUser.playerSerial(), 100f, 0f, 100f));
+          room.observeMotion(practiceUser, movePacket);
+          room.observeMotion(practiceUser, movePacket);
           practiceUser.lootPosition(dummySerial, new float[] {110f, 0f, 100f});
           practiceUser.questNpc(dummySerial, "Practice_Dummy_01");
           byte[] spawnFrame =
@@ -283,7 +293,16 @@ public final class PracticeResetGateAndGmGuardsRegression {
               "renew syncs session combatMonsterHp to 5000");
           check(Math.abs(practiceUser.combatPlayerHp() - 5000.0) < 0.001, "renew restores player HP to MaxHp");
           check(Math.abs(practiceUser.combatPlayerMp() - 1000.0) < 0.001, "renew restores player MP to MaxMp");
+          return null;
+        });
 
+    Thread.sleep(110L);
+    onLoop(
+        practiceUser.channel(),
+        () -> {
+          StageCombatState room = practiceUser.stageRoom().combat();
+          int dummySerial = 900555;
+          byte[] hitPayload = buildSingleHitPayload(dummySerial, practiceUser.playerSerial());
           int postRenewHits = room.onHitReport(practiceUser, hitPayload, (op, body) -> {});
           check(postRenewHits == 1, "hit lands again on practice dummy after 0xDBCD renew");
           check(room.monsterHp(dummySerial) < 5000.0, "post-renew hit reduces dummy HP");
@@ -638,6 +657,71 @@ public final class PracticeResetGateAndGmGuardsRegression {
         });
   }
 
+  private static void verifyGmPracticeCooldownFlagsAndOpcode(
+      Database db, P12WaveStateDao dao, Session practiceUser, Session dungeonUser, Session gmUser)
+      throws Exception {
+    check(
+        P12CombatStageService.OP_SET_SKILL_INFINITE == 0x729D,
+        "OP_SET_SKILL_INFINITE calibrated to native C2S 0x729D");
+    P12BinaryWireCodec.RouteSchema schema = P12BinaryWireCodec.route(0x729D);
+    check(
+        schema != null
+            && "ActionSystem".equals(schema.systemName())
+            && "SetSkillInfiniteMode".equals(schema.c2sMessage()),
+        "p12_wire_schemas routes 0x729D to ActionSystem::SetSkillInfiniteMode");
+    check(P12BinaryWireCodec.route(0xCFF3) == null, "legacy mismatched 0xCFF3 route removed");
+
+    onLoop(
+        dungeonUser.channel(),
+        () -> {
+          StageCombatState dungeonRoom = dungeonUser.stageRoom().combat();
+          dispatch(db, dungeonUser, P12CombatStageService.OP_SET_SKILL_INFINITE, new byte[] {1});
+          check(
+              !StagePracticeControl.isGmPracticeInfiniteSkill(dungeonRoom),
+              "normal user cannot enable skill_infinite_mode in dungeon");
+          return null;
+        });
+
+    onLoop(
+        gmUser.channel(),
+        () -> {
+          StageCombatState gmDungeonRoom = gmUser.stageRoom().combat();
+          dispatch(db, gmUser, P12CombatStageService.OP_SET_SKILL_INFINITE, new byte[] {1});
+          dispatch(db, gmUser, P12CombatStageService.OP_IGNORE_COOLDOWN, new byte[] {1});
+          check(
+              !StagePracticeControl.isGmPracticeInfiniteSkill(gmDungeonRoom)
+                  && !StagePracticeControl.isGmPracticeIgnoreCooldown(gmDungeonRoom),
+              "GM cooldown flags do not activate in ordinary dungeon");
+          return null;
+        });
+
+    System.setProperty(P12CombatStageService.GM_ACCOUNTS_PROP, "normal_user");
+    try {
+      onLoop(
+          practiceUser.channel(),
+          () -> {
+            StageCombatState practiceRoom = practiceUser.stageRoom().combat();
+            dispatch(db, practiceUser, P12CombatStageService.OP_SET_SKILL_INFINITE, new byte[] {1});
+            check(
+                StagePracticeControl.isGmPracticeInfiniteSkill(practiceRoom),
+                "GM 0x729D activates skill_infinite_mode in authorized practice room");
+            dispatch(db, practiceUser, P12CombatStageService.OP_IGNORE_COOLDOWN, new byte[] {1});
+            check(
+                StagePracticeControl.isGmPracticeIgnoreCooldown(practiceRoom),
+                "GM 0xE0FB activates ignore_cooldown in authorized practice room");
+            dispatch(db, practiceUser, P12CombatStageService.OP_SET_SKILL_INFINITE, new byte[] {0});
+            dispatch(db, practiceUser, P12CombatStageService.OP_IGNORE_COOLDOWN, new byte[] {0});
+            check(
+                !StagePracticeControl.isGmPracticeInfiniteSkill(practiceRoom)
+                    && !StagePracticeControl.isGmPracticeIgnoreCooldown(practiceRoom),
+                "GM can disable practice cooldown flags");
+            return null;
+          });
+    } finally {
+      System.clearProperty(P12CombatStageService.GM_ACCOUNTS_PROP);
+    }
+  }
+
   private static void verifyZeroFakeProgressionRows(Database db) throws Exception {
     P12WaveRouter.flushBatchEngine(db);
     String[] forbiddenKeys = {
@@ -711,6 +795,16 @@ public final class PracticeResetGateAndGmGuardsRegression {
     return out;
   }
 
+  private static byte[] buildSimpleActorPosBody(int serial, float x, float y, float z) {
+    return new PacketWriter()
+        .u32(serial)
+        .u32(Float.floatToRawIntBits(x))
+        .u32(Float.floatToRawIntBits(y))
+        .u32(Float.floatToRawIntBits(z))
+        .u32(0)
+        .toByteArray();
+  }
+
   private static byte[] buildSingleHitPayload(int targetSerial, int attackerSerial) {
     byte[] payload = new byte[8 + 109 + 3];
     byte[] hdrBytes = new PacketWriter().u32(StageCombatState.HIT_MAGIC).u32(1).toByteArray();
@@ -759,9 +853,26 @@ public final class PracticeResetGateAndGmGuardsRegression {
     return s;
   }
 
+  private static Path resolveResourceMinimalRoot() {
+    List<Path> candidates = new ArrayList<>();
+    String envRoot = System.getenv("JFZR_RESOURCE_ROOT");
+    if (envRoot != null && !envRoot.isBlank()) {
+      candidates.add(Path.of(envRoot.trim()));
+    }
+    candidates.add(Path.of("resource-minimal"));
+    candidates.add(Path.of("../resource-minimal"));
+    for (Path candidate : candidates) {
+      if (Files.isDirectory(candidate.resolve("Common/Script/Formula"))) {
+        return candidate.toAbsolutePath().normalize();
+      }
+    }
+    throw new IllegalStateException(
+        "Cannot find resource-minimal/Common/Script/Formula; set JFZR_RESOURCE_ROOT or run from repo root / server-source");
+  }
+
   private static Path prepareTempResources(Path tempDir) throws Exception {
     Path resRoot = tempDir.resolve("res");
-    Path srcMinimal = Path.of("../resource-minimal").toAbsolutePath().normalize();
+    Path srcMinimal = resolveResourceMinimalRoot();
     copyDirectory(srcMinimal, resRoot);
     Path stageRoot = resRoot.resolve("Common/Database/Stage");
     Files.createDirectories(stageRoot);

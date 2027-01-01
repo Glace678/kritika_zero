@@ -147,6 +147,8 @@ public final class SkillCast {
   private long nextEligible;
   private long pulse;
   private long lastCooldownMs;
+  private boolean gmPracticeInfiniteSkill;
+  private boolean gmPracticeIgnoreCooldown;
 
   private static final String LEARNED_SKILL_BASE_SQL = """
       SELECT skill.level, role.level
@@ -192,8 +194,23 @@ public final class SkillCast {
     exGauge = 0.0;
     exGaugeOwner = 0;
     exContactsTaken = 0L;
+    gmPracticeInfiniteSkill = false;
+    gmPracticeIgnoreCooldown = false;
     ready.clear();
     clearWindow();
+  }
+
+  public void setGmPracticeFlags(boolean infiniteSkill, boolean ignoreCooldown) {
+    this.gmPracticeInfiniteSkill = infiniteSkill;
+    this.gmPracticeIgnoreCooldown = ignoreCooldown;
+  }
+
+  public boolean isGmPracticeInfiniteSkill() {
+    return gmPracticeInfiniteSkill;
+  }
+
+  public boolean isGmPracticeIgnoreCooldown() {
+    return gmPracticeIgnoreCooldown;
   }
 
   public double exGauge(int characterId) {
@@ -432,10 +449,11 @@ public final class SkillCast {
       return reject("global cooldown");
     }
     boolean practiceRoom = isPracticeRoom(db, clientSession);
+    boolean bypassCooldown = practiceRoom && (gmPracticeIgnoreCooldown || gmPracticeInfiniteSkill);
     if (!practiceRoom) {
       hydratePersistedCooldowns(db, clientSession.characterId(), now);
     }
-    if (coolingDown(definition, now)) {
+    if (!bypassCooldown && coolingDown(definition, now)) {
       return reject("cooldown");
     }
     List<Double> projectile = new ArrayList<>(
@@ -447,7 +465,8 @@ public final class SkillCast {
     }
     return openCastWindow(
         db, clientSession, definition, projectile, learned,
-        (untrusted || learned.untrustedLegacy()) && !learned.baseLaunch(), !practiceRoom, now);
+        (untrusted || learned.untrustedLegacy()) && !learned.baseLaunch(),
+        !practiceRoom, practiceRoom, now);
   }
 
   private boolean globalCoolingDown(long now) {
@@ -628,7 +647,7 @@ public final class SkillCast {
     if (globalCoolingDown(now)) {
       return reject("global cooldown");
     }
-    if (coolingDown(source.definition(), now)) {
+    if (!gmPracticeIgnoreCooldown && !gmPracticeInfiniteSkill && coolingDown(source.definition(), now)) {
       return reject("cooldown");
     }
     if (!db.solo().enabled() || actor.actorStatusValues().getOrDefault("AttackSpeed", Double.NaN) != 1.0
@@ -638,7 +657,7 @@ public final class SkillCast {
     var plan = source.plan();
     return openCastWindow(
         db, actor, source.definition(), plan.rates(),
-        new Learned(1, null, plan, false, false), false, false, now);
+        new Learned(1, null, plan, false, false), false, false, true, now);
   }
 
   private static boolean readPracticeSkill(Database db, Session actor) {
@@ -809,8 +828,11 @@ public final class SkillCast {
 
   private boolean openCastWindow(
       Database db, Session clientSession, Definition definition, List<Double> projectile,
-      Learned learned, boolean untrustedFallback, boolean persistState, long now) {
+      Learned learned, boolean untrustedFallback, boolean persistState,
+      boolean practiceRoom, long now) {
     int lv = learned.level();
+    boolean waiveMp = practiceRoom && gmPracticeInfiniteSkill;
+    boolean bypassCooldown = practiceRoom && (gmPracticeIgnoreCooldown || gmPracticeInfiniteSkill);
     double total = definition.rateAt(lv),
         mp = clientSession.combatPlayerMp(),
         maximum = clientSession.actorStatusValues().getOrDefault("MaxMp", 0d);
@@ -835,7 +857,11 @@ public final class SkillCast {
     }
 
     mp = Math.clamp(mp, 0d, maximum);
-    double cost = Math.ceil(definition.mp <= 1 ? definition.mp * maximum : definition.mp);
+    double cost = 0.0;
+    if (!waiveMp) {
+      double rawCost = definition.mp <= 1 ? definition.mp * maximum : definition.mp;
+      cost = Math.ceil(rawCost);
+    }
     if (cost > mp) {
       return reject("insufficient MP " + mp + " < " + cost);
     }
@@ -888,9 +914,11 @@ public final class SkillCast {
     activeCastConsumedEx = exCost > 0.0;
     contacts = List.copyOf(parts);
     next = 0;
-    long cd = definition.ordinaryCooldownNanos();
-    lastCooldownMs = definition.cooldownMillis();
-    ready.put(definition.id, now + cd);
+    long cd = bypassCooldown ? 0L : definition.ordinaryCooldownNanos();
+    lastCooldownMs = bypassCooldown ? 0L : definition.cooldownMillis();
+    if (!bypassCooldown) {
+      ready.put(definition.id, now + cd);
+    }
     if (persistState && learned.practice() == null) {
       persistCastState(db, clientSession.characterId(), definition, lastMp, maximum);
     }
