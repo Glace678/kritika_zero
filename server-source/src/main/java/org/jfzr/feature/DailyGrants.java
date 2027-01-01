@@ -182,13 +182,16 @@ public final class DailyGrants {
   }
 
   static long wallet(Connection connection, long owner, int gain) throws SQLException {
+    if (gain < 0) {
+      throw new IllegalArgumentException("Daily reward gold gain must be non-negative");
+    }
     try (var update =
         connection.prepareStatement(
             "UPDATE game_character SET gold=gold+? WHERE id=? AND delete_at IS NULL"
                 + " AND gold BETWEEN 0 AND ? RETURNING gold")) {
-      update.setInt(1, gain);
+      update.setLong(1, gain);
       update.setLong(2, owner);
-      update.setInt(3, Integer.MAX_VALUE - gain);
+      update.setLong(3, Long.MAX_VALUE - (long) gain);
       try (var row = update.executeQuery()) {
         if (!row.next()) {
           throw new IllegalArgumentException("Wallet cannot accept daily reward");

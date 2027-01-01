@@ -16,18 +16,6 @@ final class DailyReviveStore {
     return queryLong(owner, reviveStoneId, "SELECT revive_stone FROM game_character WHERE id=?");
   }
 
-  private record LegacyDay(String day, long daily) {}
-
-  private static LegacyDay readLegacyDay(Connection connection, long role) throws java.sql.SQLException {
-    try (var query = connection.prepareStatement(
-        "SELECT revive_daily_date, revive_stone_daily FROM game_character WHERE id=?")) {
-      query.setLong(1, role);
-      try (var rows = query.executeQuery()) {
-        return rows.next() ? new LegacyDay(rows.getString(1), rows.getLong(2)) : null;
-      }
-    }
-  }
-
   private static LocalDate parseDayOrNull(String raw) {
     if (raw == null) {
       return null;
@@ -43,35 +31,27 @@ final class DailyReviveStore {
     }
   }
 
-  private static boolean shouldSkipRefresh(String requestedDay, String recordedDay) {
-    LocalDate requested = parseDayOrNull(requestedDay);
-    if (requested == null) {
-      return true;
-    }
-    if (requested.toString().equals(recordedDay) || requestedDay.equals(recordedDay)) {
-      return true;
-    }
-    LocalDate recorded = parseDayOrNull(recordedDay);
-    return recorded != null && !requested.isAfter(recorded);
-  }
-
   static long refreshDailyRevive(FeatureDb owner, long role, int grant, String day) {
     try (var connection = owner.db.open(); var tx = new WriteTxn(connection)) {
-      var previous = readLegacyDay(connection, role);
+      var previous = dailyAccount(connection, role);
       if (previous == null) {
         return 0;
       }
-      if (shouldSkipRefresh(day, previous.day())) {
+      LocalDate requested = parseDayOrNull(day);
+      if (requested == null || (previous.day() != null && !requested.isAfter(previous.day()))) {
         tx.commit();
-        return previous.daily();
+        return previous.balance();
       }
-      String normalizedDay = LocalDate.parse(day.trim()).toString();
+      String normalizedDay = requested.toString();
+      String dailyStamp = requested.atTime(DailyGrants.CUT).format(DAILY_STAMP);
       int amount = Math.max(0, grant);
       try (var update = connection.prepareStatement(
-          "UPDATE game_character SET revive_stone_daily=?, revive_daily_date=? WHERE id=?")) {
+          "UPDATE game_character SET revive_stone_daily=?, revive_daily_date=?, daily_time=?"
+              + " WHERE id=?")) {
         update.setInt(1, amount);
         update.setString(2, normalizedDay);
-        update.setLong(3, role);
+        update.setString(3, dailyStamp);
+        update.setLong(4, role);
         update.executeUpdate();
       }
       tx.commit();
@@ -88,14 +68,8 @@ final class DailyReviveStore {
   static java.time.LocalDate latestReviveMarker(ResultSet rows)
       throws java.sql.SQLException {
     var legacy = DailyGrants.recordedDay(rows.getString(3));
-    String raw = rows.getString(2);
-    if (raw == null) {
-      return legacy;
-    }
-    java.time.LocalDate marker;
-    try {
-      marker = java.time.LocalDate.parse(raw);
-    } catch (java.time.format.DateTimeParseException oldInstallation) {
+    LocalDate marker = parseDayOrNull(rows.getString(2));
+    if (marker == null) {
       return legacy;
     }
     return legacy != null && marker.isBefore(legacy) ? legacy : marker;
