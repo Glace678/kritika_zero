@@ -37,17 +37,41 @@ final class L116TaintPropagator {
       List<StarHubHit> starHubs,
       List<WashCycleHit> washCycles,
       List<AuctionOutlierHit> auctionOutliers) {
+    return propagate(g, config, starHubs, washCycles, auctionOutliers, Map.of());
+  }
+
+  static TaintOutcome propagate(
+      L116FlowGraph g,
+      ForensicsConfig config,
+      List<StarHubHit> starHubs,
+      List<WashCycleHit> washCycles,
+      List<AuctionOutlierHit> auctionOutliers,
+      Map<String, Long> legitimateGoldByAccount) {
     if (g.nodeCount == 0) {
       return new TaintOutcome(List.of(), new EvidenceSubgraph(List.of(), List.of()));
     }
     TaintState st = new TaintState(g.nodeCount);
     HashMap<String, Integer> idMap = accountIndexMap(g);
+    preloadLegitimateGold(g, st, legitimateGoldByAccount);
     seedTaintSources(g, idMap, st, starHubs, washCycles, auctionOutliers);
     runChronologicalPropagation(g, config, st);
     List<AccountTaintResult> results = collectTaintResults(g, config, st);
     EvidenceSubgraph subgraph = buildEvidenceSubgraph(
         g, config, st, results, starHubs, washCycles, auctionOutliers);
     return new TaintOutcome(results, subgraph);
+  }
+
+  private static void preloadLegitimateGold(
+      L116FlowGraph g, TaintState st, Map<String, Long> legitimateGoldByAccount) {
+    if (legitimateGoldByAccount == null || legitimateGoldByAccount.isEmpty()) {
+      return;
+    }
+    for (int i = 0; i < g.nodeCount; i++) {
+      Long legit = legitimateGoldByAccount.get(g.accounts[i]);
+      if (legit != null && legit > 0L) {
+        st.totalVolume[i] += (double) legit;
+      }
+    }
   }
 
   private static void seedTaintSources(
@@ -77,11 +101,12 @@ final class L116TaintPropagator {
     if (u == null) {
       return;
     }
+    st.isSeed[u] = true;
     st.hop[u] = 0;
     st.ratio[u] = 1.0;
     st.tags.computeIfAbsent(u, k -> new LinkedHashSet<>()).add(tag);
     long totalIn = sumIncoming(g, u);
-    double base = Math.max(1.0, (double) totalIn);
+    double base = Math.max(1.0, Math.max((double) totalIn, st.totalVolume[u]));
     st.taintedVolume[u] = Math.max(st.taintedVolume[u], base);
     st.totalVolume[u] = Math.max(st.totalVolume[u], base);
   }
@@ -101,17 +126,15 @@ final class L116TaintPropagator {
       int v = g.dst[e];
       double amt = g.amount[e];
       st.totalVolume[v] += amt;
-      if (st.ratio[u] <= 0.0 || st.hop[u] >= config.maxTaintHops()) {
-        continue;
+      if (st.ratio[u] > 0.0 && st.hop[u] < config.maxTaintHops()) {
+        double flow = amt * st.ratio[u] * config.taintDecayFactor();
+        st.taintedVolume[v] += flow;
+        st.hop[v] = Math.min(st.hop[v], st.hop[u] + 1);
+        st.receivedTaint[v] = true;
+        st.candidateTaintEdges.add(e);
       }
-      double flow = amt * st.ratio[u] * config.taintDecayFactor();
-      st.taintedVolume[v] += flow;
-      double computed = st.taintedVolume[v] / Math.max(1.0, st.totalVolume[v]);
-      st.ratio[v] = Math.min(1.0, Math.max(st.ratio[v], computed));
-      st.hop[v] = Math.min(st.hop[v], st.hop[u] + 1);
-      if (st.ratio[v] >= config.taintReportThreshold()) {
-        st.tags.computeIfAbsent(v, k -> new LinkedHashSet<>()).add("TAINT_DOWNSTREAM");
-        st.taintEdges.add(e);
+      if (!st.isSeed[v]) {
+        st.ratio[v] = Math.min(1.0, st.taintedVolume[v] / Math.max(1.0, st.totalVolume[v]));
       }
     }
   }
@@ -123,10 +146,18 @@ final class L116TaintPropagator {
       if (st.ratio[u] < config.taintReportThreshold()) {
         continue;
       }
+      if (st.receivedTaint[u]) {
+        st.tags.computeIfAbsent(u, k -> new LinkedHashSet<>()).add("TAINT_DOWNSTREAM");
+      }
       List<String> reasons = new ArrayList<>(st.tags.getOrDefault(u, Set.of()));
       reasons.sort(String::compareTo);
       results.add(new AccountTaintResult(
           g.accounts[u], st.ratio[u], st.taintedVolume[u], st.totalVolume[u], st.hop[u], reasons));
+    }
+    for (int e : st.candidateTaintEdges) {
+      if (st.ratio[g.dst[e]] >= config.taintReportThreshold()) {
+        st.taintEdges.add(e);
+      }
     }
     results.sort(Comparator.comparingDouble(AccountTaintResult::taintRatio).reversed()
         .thenComparingInt(AccountTaintResult::hopDistance)
@@ -226,7 +257,10 @@ final class L116TaintPropagator {
     final double[] totalVolume;
     final double[] ratio;
     final int[] hop;
+    final boolean[] isSeed;
+    final boolean[] receivedTaint;
     final HashMap<Integer, Set<String>> tags = new HashMap<>();
+    final List<Integer> candidateTaintEdges = new ArrayList<>();
     final List<Integer> taintEdges = new ArrayList<>();
 
     TaintState(int n) {
@@ -234,6 +268,8 @@ final class L116TaintPropagator {
       this.totalVolume = new double[n];
       this.ratio = new double[n];
       this.hop = new int[n];
+      this.isSeed = new boolean[n];
+      this.receivedTaint = new boolean[n];
       Arrays.fill(this.hop, UNREACHED_HOP);
     }
   }
