@@ -17,8 +17,10 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
@@ -37,6 +39,11 @@ public final class WriteTxnRollbackMaskingRegression {
     Path root = Files.createTempDirectory("writetxn-rollback-masking-");
     try {
       verifyWriteTxnSingleRollbackAfterTrigger(root.resolve("writetxn-trigger.db"));
+      verifyWriteTxnAutoRollbackRunsCallbacksViaClose(root.resolve("writetxn-auto-rb-close.db"));
+      verifyWriteTxnOrdinaryExceptionRunsRollbackCallback(root.resolve("writetxn-ordinary-rb.db"));
+      verifyWriteTxnClosedConnectionSkipsCallbackAndPropagates(
+          root.resolve("writetxn-closed-conn.db"));
+      verifyWriteTxnAutoRollbackEdgeCases(root.resolve("writetxn-auto-rb-edge.db"));
       verifyWriteTxnCommitFailureRollsBackOnce();
       verifyTransactionRollbackConnection();
       verifyTransactionRollbackStatement();
@@ -59,27 +66,229 @@ public final class WriteTxnRollbackMaskingRegression {
     }
 
     SQLException primaryCaught = null;
-    SQLException explicitRollbackFailure = null;
+    List<String> callbackOrder = new ArrayList<>();
     try (Connection conn = DriverManager.getConnection(url);
         WriteTxn tx = new WriteTxn(conn)) {
+      check(WriteTxn.onRollback(c -> callbackOrder.add("first")), "first callback must register");
+      check(WriteTxn.onRollback(c -> callbackOrder.add("second")), "second callback must register");
       try (Statement st = conn.createStatement()) {
         st.execute("INSERT INTO t VALUES (1)");
         fail("expected trigger RAISE(ROLLBACK) to throw SQLException");
       } catch (SQLException ex) {
         primaryCaught = ex;
-        try {
-          tx.rollback();
-          fail("expected explicit rollback() after RAISE(ROLLBACK) to fail");
-        } catch (SQLException rbEx) {
-          explicitRollbackFailure = rbEx;
-        }
+        tx.rollback();
       }
     }
 
     check(
         primaryCaught != null && primaryCaught.getMessage().contains("trigger auto rollback"),
         "primary trigger SQLException must be captured");
-    check(explicitRollbackFailure != null, "explicit rollback() must report SQLite rollback error");
+    check(
+        primaryCaught.getSuppressed().length == 0,
+        "auto-rollback must not attach redundant suppressed SQLException");
+    check(
+        List.of("first", "second").equals(callbackOrder),
+        "explicit rollback() after RAISE(ROLLBACK) must run callbacks once in order: "
+            + callbackOrder);
+    check(!WriteTxn.onRollback(c -> {}), "ThreadLocal WriteTxn must be cleared after rollback");
+  }
+
+  private static void verifyWriteTxnAutoRollbackRunsCallbacksViaClose(Path dbFile)
+      throws Exception {
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(new Properties()))) {
+      exec(db, "CREATE TABLE t(v INTEGER)");
+      exec(db, "CREATE TABLE audit_log(note TEXT)");
+      exec(
+          db,
+          "CREATE TRIGGER tr_auto_rb BEFORE INSERT ON t "
+              + "WHEN NEW.v < 0 BEGIN SELECT RAISE(ROLLBACK, 'negative value rollback'); END");
+
+      AtomicInteger callbackRuns = new AtomicInteger(0);
+      SQLException primaryCaught = null;
+      try (Connection conn = db.open();
+          WriteTxn tx = new WriteTxn(conn)) {
+        check(
+            WriteTxn.onRollback(
+                c -> {
+                  callbackRuns.incrementAndGet();
+                  try (Statement st = c.createStatement()) {
+                    st.execute("INSERT INTO audit_log VALUES('auto_rolled_back')");
+                  }
+                }),
+            "onRollback callback must register inside active WriteTxn");
+        try (Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO t VALUES (10)");
+          st.execute("INSERT INTO t VALUES (-1)");
+        }
+        tx.commit();
+        fail("expected trigger RAISE(ROLLBACK) to throw SQLException");
+      } catch (SQLException ex) {
+        primaryCaught = ex;
+      }
+
+      check(
+          primaryCaught != null && primaryCaught.getMessage().contains("negative value rollback"),
+          "primary trigger SQLException must propagate: " + primaryCaught);
+      check(
+          primaryCaught.getSuppressed().length == 0,
+          "try-with-resources close() after RAISE(ROLLBACK) must not add suppressed exception");
+      check(callbackRuns.get() == 1, "onRollback callback must run exactly once after auto-rollback");
+      check(queryLong(db, "SELECT COUNT(*) FROM t") == 0L, "transactional writes must be rolled back");
+      check(
+          queryLong(db, "SELECT COUNT(*) FROM audit_log WHERE note='auto_rolled_back'") == 1L,
+          "onRollback callback must persist post-rollback audit on open auto-commit connection");
+      check(!WriteTxn.onRollback(c -> {}), "ThreadLocal WriteTxn must be cleared after close()");
+    }
+  }
+
+  private static void verifyWriteTxnOrdinaryExceptionRunsRollbackCallback(Path dbFile)
+      throws Exception {
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(new Properties()))) {
+      exec(db, "CREATE TABLE t(v INTEGER)");
+      exec(db, "CREATE TABLE audit_log(note TEXT)");
+
+      AtomicInteger callbackRuns = new AtomicInteger(0);
+      IllegalStateException expected = new IllegalStateException("ordinary failure");
+      IllegalStateException caught = null;
+      try (Connection conn = db.open();
+          WriteTxn tx = new WriteTxn(conn)) {
+        WriteTxn.onRollback(
+            c -> {
+              callbackRuns.incrementAndGet();
+              try (Statement st = c.createStatement()) {
+                st.execute("INSERT INTO audit_log VALUES('explicit_rollback')");
+              }
+            });
+        try (Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO t VALUES (42)");
+        }
+        throw expected;
+      } catch (IllegalStateException ex) {
+        caught = ex;
+      }
+
+      check(caught == expected, "ordinary exception must propagate unchanged");
+      check(caught.getSuppressed().length == 0, "explicit rollback must not attach suppressed error");
+      check(callbackRuns.get() == 1, "onRollback callback must run once on ordinary rollback");
+      check(queryLong(db, "SELECT COUNT(*) FROM t") == 0L, "ordinary rollback must revert writes");
+      check(
+          queryLong(db, "SELECT COUNT(*) FROM audit_log WHERE note='explicit_rollback'") == 1L,
+          "onRollback callback must run on open connection after explicit rollback");
+    }
+  }
+
+  private static void verifyWriteTxnClosedConnectionSkipsCallbackAndPropagates(Path dbFile)
+      throws Exception {
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    AtomicInteger callbackRuns = new AtomicInteger(0);
+    SQLException rollbackFailure = null;
+    try (Connection conn = DriverManager.getConnection(url);
+        WriteTxn tx = new WriteTxn(conn)) {
+      check(
+          WriteTxn.onRollback(c -> callbackRuns.incrementAndGet()),
+          "callback must register before connection closes");
+      conn.close();
+      try {
+        tx.rollback();
+        fail("expected rollback() on closed connection to throw SQLException");
+      } catch (SQLException ex) {
+        rollbackFailure = ex;
+      }
+    }
+
+    check(rollbackFailure != null, "rollback() on closed connection must propagate SQLException");
+    check(callbackRuns.get() == 0, "onRollback callback must not run when rollback genuinely fails");
+    check(!WriteTxn.onRollback(c -> {}), "ThreadLocal WriteTxn must still clear after failed rollback");
+  }
+
+  private static void verifyWriteTxnAutoRollbackEdgeCases(Path dbFile) throws Exception {
+    // 1) ON CONFLICT ROLLBACK + failing first callback must still run second callback without
+    //    masking primary SQLException.
+    try (Database db = new Database(dbFile.toString(), SoloBalance.from(new Properties()))) {
+      exec(db, "CREATE TABLE uniq(k INTEGER PRIMARY KEY ON CONFLICT ROLLBACK)");
+      exec(db, "INSERT INTO uniq VALUES (1)");
+
+      AtomicInteger secondCallbackRuns = new AtomicInteger(0);
+      SQLException primaryCaught = null;
+      try (Connection conn = db.open();
+          WriteTxn tx = new WriteTxn(conn)) {
+        WriteTxn.onRollback(
+            c -> {
+              throw new SQLException("first callback boom");
+            });
+        WriteTxn.onRollback(c -> secondCallbackRuns.incrementAndGet());
+        try (Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO uniq VALUES (2)");
+          st.execute("INSERT INTO uniq VALUES (1)");
+        }
+        tx.commit();
+        fail("expected ON CONFLICT ROLLBACK to throw SQLException");
+      } catch (SQLException ex) {
+        primaryCaught = ex;
+      }
+
+      check(primaryCaught != null, "ON CONFLICT ROLLBACK primary SQLException must propagate");
+      check(
+          primaryCaught.getSuppressed().length == 0,
+          "ON CONFLICT ROLLBACK must not attach redundant suppressed exception");
+      check(
+          secondCallbackRuns.get() == 1,
+          "second onRollback callback must still run when first callback throws");
+      check(
+          queryLong(db, "SELECT COUNT(*) FROM uniq") == 1L,
+          "ON CONFLICT ROLLBACK must revert earlier insert in same transaction");
+    }
+
+    // 2) If getAutoCommit() throws SQLException during check, treat as real rollback failure.
+    SQLException originalRollbackError = new SQLException("cannot rollback - no transaction is active");
+    SQLException autoCommitCheckError = new SQLException("connection closed during getAutoCommit");
+    Statement stmt =
+        (Statement)
+            Proxy.newProxyInstance(
+                Statement.class.getClassLoader(),
+                new Class<?>[] {Statement.class},
+                (proxy, method, args) -> {
+                  String name = method.getName();
+                  if ("execute".equals(name) && args != null && args.length == 1) {
+                    if ("ROLLBACK".equals(args[0])) {
+                      throw originalRollbackError;
+                    }
+                    return false;
+                  }
+                  if ("close".equals(name)) {
+                    return null;
+                  }
+                  throw new UnsupportedOperationException(name);
+                });
+    Connection proxyConn =
+        (Connection)
+            Proxy.newProxyInstance(
+                Connection.class.getClassLoader(),
+                new Class<?>[] {Connection.class},
+                (proxy, method, args) -> {
+                  return switch (method.getName()) {
+                    case "createStatement" -> stmt;
+                    case "isClosed" -> false;
+                    case "getAutoCommit" -> throw autoCommitCheckError;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                  };
+                });
+
+    AtomicInteger proxyCallbackRuns = new AtomicInteger(0);
+    SQLException caught = null;
+    try (WriteTxn tx = new WriteTxn(proxyConn)) {
+      WriteTxn.onRollback(c -> proxyCallbackRuns.incrementAndGet());
+      try {
+        tx.rollback();
+        fail("expected rollback() to rethrow original SQLException when getAutoCommit() fails");
+      } catch (SQLException ex) {
+        caught = ex;
+      }
+    }
+    check(caught == originalRollbackError, "original rollback SQLException must be rethrown");
+    check(
+        proxyCallbackRuns.get() == 0,
+        "onRollback callback must not run when getAutoCommit() check throws SQLException");
   }
 
   private static void verifyWriteTxnCommitFailureRollsBackOnce() throws Exception {

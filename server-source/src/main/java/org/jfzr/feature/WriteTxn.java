@@ -10,6 +10,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -104,6 +105,28 @@ public final class WriteTxn implements AutoCloseable {
     restoreCurrent();
   }
 
+  private boolean isAutoRolledBack(SQLException rollbackError) {
+    if (!isNoActiveTransactionError(rollbackError)) {
+      return false;
+    }
+    try {
+      return !connection.isClosed() && connection.getAutoCommit();
+    } catch (SQLException checkFailure) {
+      LOG.debug("WriteTxn auto-rollback state check failed", checkFailure);
+      return false;
+    }
+  }
+
+  private static boolean isNoActiveTransactionError(SQLException error) {
+    for (Throwable current = error; current != null; current = current.getCause()) {
+      String message = current.getMessage();
+      if (message != null && message.toLowerCase(Locale.ROOT).contains("no transaction is active")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   public void rollback() throws SQLException {
     if (!active) {
       return;
@@ -113,6 +136,12 @@ public final class WriteTxn implements AutoCloseable {
     try {
       execute("ROLLBACK");
       rolledBack = true;
+    } catch (SQLException rollbackError) {
+      if (!isAutoRolledBack(rollbackError)) {
+        throw rollbackError;
+      }
+      rolledBack = true;
+      LOG.debug("WriteTxn already rolled back by SQLite engine", rollbackError);
     } finally {
       active = false;
       restoreCurrent();
