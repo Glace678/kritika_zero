@@ -42,9 +42,13 @@ public final class L006AutoBattleChannelTest {
       testPublicChannelAggregationAndFiltering(workDir.resolve("aggregation.db"));
       testColdDbZeroDdlAndReadOnlyMode(workDir.resolve("cold.db"), workDir.resolve("readonly.db"));
       testRequestGuardAntiProbingAndRateLimit(workDir.resolve("guard.db"));
+      testMalformedPayloadConsumesRateLimitSlot(workDir.resolve("malformed-rl.db"));
+      testBoundedRateLimitUnderUniqueCharacterBurst();
+      testDynamicAutoBattleRulesCatalogAndFiltering(
+          workDir.resolve("dynamic-catalog.db"), workDir.resolve("dynamic-resources"));
       testCatalogAlignmentAndFourS2cCodecs();
       testCodecNegativeRejection();
-      System.out.println("L006AutoBattleChannelTest passed=true cases=5");
+      System.out.println("L006AutoBattleChannelTest passed=true cases=8");
     } finally {
       try (var walk = Files.walk(workDir)) {
         for (Path p : walk.sorted(Comparator.reverseOrder()).toList()) {
@@ -146,55 +150,87 @@ public final class L006AutoBattleChannelTest {
 
       AtomicLong clock = new AtomicLong(50_000L);
       L006ChannelCatalog catalog = L006ChannelCatalog.defaultCatalog();
-      L006ChannelRequestGuard guard = new L006ChannelRequestGuard(catalog, clock::get);
-      L006AutoBattleChannelService service = new L006AutoBattleChannelService(catalog, guard);
       P12WaveStateDao dao = new P12WaveStateDao(db);
 
-      // Invalid characterId
+      // Default guard strictly enforces native 0-byte 0xF9C3 contract.
+      L006ChannelRequestGuard defaultGuard = new L006ChannelRequestGuard(catalog, clock::get);
+      L006AutoBattleChannelService defaultService =
+          new L006AutoBattleChannelService(catalog, defaultGuard);
+      checkRejected(
+          defaultService.handleGetAutoBattleChannelList(
+              dao, 101, buildFilter(101, 0, 50_000, 1, 10)),
+          "non_empty_payload_not_allowed");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
+      checkRejected(
+          defaultService.handleGetAutoBattleChannelList(dao, 101, new byte[1]),
+          "non_empty_payload_not_allowed");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
+      ChannelQueryResult nativeZeroByte =
+          defaultService.handleGetAutoBattleChannelList(dao, 101, new byte[0]);
+      check(nativeZeroByte.allowed() && nativeZeroByte.channels().size() == 4,
+          "default guard must allow native 0-byte 0xF9C3 payload");
+
+      // Explicit debug-filter mode guard validates 20-byte structured filter payload.
+      L006ChannelRequestGuard guard = new L006ChannelRequestGuard(catalog, clock::get, true);
+      L006AutoBattleChannelService service = new L006AutoBattleChannelService(catalog, guard);
+
+      // Invalid characterId (rejected before rate-limit table)
       checkRejected(service.handleGetAutoBattleChannelList(dao, 0, new byte[0]), "invalid_character_id");
       checkRejected(service.handleGetAutoBattleChannelList(dao, -5, new byte[0]), "invalid_character_id");
 
-      // Oversized payload (> 256B)
+      // Oversized payload (> 256B, fast-rejected before rate-limit table)
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, new byte[257]), "payload_too_large");
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, new byte[2048]), "payload_too_large");
 
       // Malformed payload lengths (truncated / trailing garbage)
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, new byte[1]), "malformed_payload_length");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, new byte[19]), "malformed_payload_length");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, new byte[24]), "malformed_payload_length");
 
       // Hidden / non-whitelisted / negative channelId probing
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(-1, 0, 100_000, 1, 10)),
           "invalid_channel_id");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(999, 0, 100_000, 1, 10)),
           "channel_not_in_whitelist");
 
       // Combat power out-of-bounds / inverted range
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(0, -1, 10_000, 1, 10)),
           "combat_power_out_of_bounds");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(0, 0, 10_000_001, 1, 10)),
           "combat_power_out_of_bounds");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(0, 50_000, 10_000, 1, 10)),
           "combat_power_out_of_bounds");
 
       // Pagination out-of-bounds
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(0, 0, 10_000_000, 0, 10)),
           "pagination_out_of_bounds");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(0, 0, 10_000_000, 101, 10)),
           "pagination_out_of_bounds");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(0, 0, 10_000_000, 1, 0)),
           "pagination_out_of_bounds");
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, buildFilter(0, 0, 10_000_000, 1, 51)),
           "pagination_out_of_bounds");
 
-      // Valid filtered query (channelId=101) succeeds at t=50_000
+      // Valid filtered query (channelId=101) succeeds after 500ms window
+      clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
       ChannelQueryResult valid = service.handleGetAutoBattleChannelList(
           dao, 101, buildFilter(101, 0, 50_000, 1, 10));
       check(valid.allowed() && valid.channels().size() == 1 && valid.channels().get(0).channelId() == 101,
           "valid channelId=101 filter must succeed");
 
       // Burst within 500ms for same characterId=101 must be rate-limited
-      clock.set(50_499L);
+      clock.addAndGet(499L);
       checkRejected(service.handleGetAutoBattleChannelList(dao, 101, new byte[0]), "rate_limited");
 
       // Independent characterId=102 is not blocked by characterId=101's window
@@ -204,9 +240,182 @@ public final class L006AutoBattleChannelTest {
           "power filter [15000, 60000] should match channels 102 and 103");
 
       // After 500ms window passes, characterId=101 can query again; out-of-range page rejected
-      clock.set(50_500L);
+      clock.addAndGet(1L);
       checkRejected(service.handleGetAutoBattleChannelList(
           dao, 101, buildFilter(0, 0, 10_000_000, 3, 2)), "page_out_of_bounds");
+    }
+  }
+
+  private static void testMalformedPayloadConsumesRateLimitSlot(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      initSchema(db);
+      seedCharacters(db);
+      seedRoomsAndSeats(db);
+
+      AtomicLong clock = new AtomicLong(80_000L);
+      L006ChannelCatalog catalog = L006ChannelCatalog.defaultCatalog();
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      // 1. Default 0B guard: 1st non-empty payload rejected, 2nd consecutive packet hits rate_limited.
+      L006AutoBattleChannelService defaultService =
+          new L006AutoBattleChannelService(catalog, new L006ChannelRequestGuard(catalog, clock::get));
+      checkRejected(
+          defaultService.handleGetAutoBattleChannelList(dao, 101, new byte[5]),
+          "non_empty_payload_not_allowed");
+      clock.addAndGet(100L);
+      checkRejected(
+          defaultService.handleGetAutoBattleChannelList(dao, 101, new byte[5]), "rate_limited");
+      checkRejected(
+          defaultService.handleGetAutoBattleChannelList(dao, 101, new byte[0]), "rate_limited");
+      clock.addAndGet(400L);
+      check(
+          defaultService.handleGetAutoBattleChannelList(dao, 101, new byte[0]).allowed(),
+          "character must recover after 500ms window");
+
+      // 2. Debug-filter guard: malformed / enum-probing packet consumes rate-limit slot immediately.
+      L006AutoBattleChannelService debugService =
+          new L006AutoBattleChannelService(
+              catalog, new L006ChannelRequestGuard(catalog, clock::get, true));
+      checkRejected(
+          debugService.handleGetAutoBattleChannelList(dao, 102, buildFilter(999, 0, 100_000, 1, 10)),
+          "channel_not_in_whitelist");
+      clock.addAndGet(50L);
+      checkRejected(
+          debugService.handleGetAutoBattleChannelList(dao, 102, buildFilter(998, 0, 100_000, 1, 10)),
+          "rate_limited");
+    }
+  }
+
+  private static void testBoundedRateLimitUnderUniqueCharacterBurst() {
+    AtomicLong clock = new AtomicLong(100_000L);
+    L006ChannelCatalog catalog = L006ChannelCatalog.defaultCatalog();
+    L006ChannelRequestGuard guard = new L006ChannelRequestGuard(catalog, clock::get);
+
+    int burstUniqueCharacters = L006ChannelRequestGuard.MAX_TRACKED_CHARACTERS + 4_000;
+    for (int charId = 1; charId <= burstUniqueCharacters; charId++) {
+      L006ChannelRequestGuard.GuardResult res = guard.validateAndAcquire(charId, new byte[0]);
+      check(res.allowed(), "first request for charId=" + charId + " must succeed");
+    }
+    int tracked = guard.trackedCharacterCount();
+    check(
+        tracked > 0 && tracked <= L006ChannelRequestGuard.MAX_TRACKED_CHARACTERS,
+        "tracked characters must stay strictly bounded <= 16384, got " + tracked);
+
+    // Most recently tracked character must still be rate-limited inside the same 500ms window.
+    L006ChannelRequestGuard.GuardResult repeat =
+        guard.validateAndAcquire(burstUniqueCharacters, new byte[0]);
+    check(
+        !repeat.allowed() && "rate_limited".equals(repeat.rejectReason()),
+        "recent character inside 500ms window must be rate_limited");
+
+    // Advance past 500ms window and verify expired eviction keeps size bounded on next wave.
+    clock.addAndGet(L006ChannelRequestGuard.RATE_LIMIT_WINDOW_MS);
+    for (int charId = burstUniqueCharacters + 1; charId <= burstUniqueCharacters + 2_000; charId++) {
+      check(guard.validateAndAcquire(charId, new byte[0]).allowed(), "post-window burst must succeed");
+    }
+    check(
+        guard.trackedCharacterCount() <= L006ChannelRequestGuard.MAX_TRACKED_CHARACTERS,
+        "post-window tracked characters must remain strictly bounded <= 16384");
+  }
+
+  private static void testDynamicAutoBattleRulesCatalogAndFiltering(Path dbPath, Path resourceRoot)
+      throws Exception {
+    String previousRoot = System.getProperty("jfzr.resourceRoot");
+    try {
+      // 1. Offline / missing AutoBattleInfo.xml must gracefully fall back to 4 default channels.
+      System.setProperty("jfzr.resourceRoot", resourceRoot.resolve("nonexistent").toString());
+      L006ChannelCatalog fallback = L006ChannelCatalog.fromConfiguredAutoBattleRules();
+      check(fallback.channels().size() == 4, "offline fallback must keep 4 default channels");
+      check(fallback.channelIdForStage("RgCd03_St01") == null, "fallback must not include extra stage");
+
+      // 2. Write synthetic AutoBattleInfo.xml with extra valid stages and blocked-prefix stages.
+      Path dbFolder = resourceRoot.resolve("Common/Database");
+      Files.createDirectories(dbFolder);
+      String xml =
+          """
+          <allm><AutoBattleInfo>
+            <Cards><item><key value='CardA'/><value><NpcId value='NpcA'/>
+            <AttackType value='MELEE'/><BattleCost value='2'/></value></item></Cards>
+            <Stages>
+              <item><key value='RgCd01_St01'/><value><RedTeam/><BlueTeam/></value></item>
+              <item><key value='RgCd03_St01'/><value><RedTeam/><BlueTeam/></value></item>
+              <item><key value='Stage_Arena_Ext'/><value><RedTeam/><BlueTeam/></value></item>
+              <item><key value='TEST_Arena01'/><value><RedTeam/><BlueTeam/></value></item>
+              <item><key value='GM_Arena02'/><value><RedTeam/><BlueTeam/></value></item>
+              <item><key value='HIDDEN_Arena03'/><value><RedTeam/><BlueTeam/></value></item>
+              <item><key value='PRIVATE_Arena04'/><value><RedTeam/><BlueTeam/></value></item>
+            </Stages>
+            <MaxCardCostInRounds><item><key value='1'/><value value='9'/></item></MaxCardCostInRounds>
+            <PositionTableWidth value='8'/><PositionTableHeight value='3'/><MaxSelectableCardsCount value='5'/>
+            <StartingBattleCost value='15'/><RandomStageId value='Dummy'/>
+          </AutoBattleInfo></allm>
+          """;
+      Files.writeString(dbFolder.resolve("AutoBattleInfo.xml"), xml);
+      System.setProperty("jfzr.resourceRoot", resourceRoot.toString());
+
+      L006ChannelCatalog dynamicCatalog = L006ChannelCatalog.fromConfiguredAutoBattleRules();
+      check(dynamicCatalog.channels().size() == 5, "dynamic catalog must include expansion channel 105");
+      check(
+          Integer.valueOf(L006ChannelCatalog.EXPANSION_CHANNEL_ID)
+              .equals(dynamicCatalog.channelIdForStage("RgCd03_St01")),
+          "RgCd03_St01 must map to expansion channel 105");
+      check(
+          Integer.valueOf(L006ChannelCatalog.EXPANSION_CHANNEL_ID)
+              .equals(dynamicCatalog.channelIdForStage("Stage_Arena_Ext")),
+          "Stage_Arena_Ext must map to expansion channel 105");
+      check(dynamicCatalog.channelIdForStage("TEST_Arena01") == null, "TEST_ stage must be blocked");
+      check(dynamicCatalog.channelIdForStage("GM_Arena02") == null, "GM_ stage must be blocked");
+      check(dynamicCatalog.channelIdForStage("HIDDEN_Arena03") == null, "HIDDEN_ stage must be blocked");
+      check(dynamicCatalog.channelIdForStage("PRIVATE_Arena04") == null, "PRIVATE_ stage must be blocked");
+
+      // 3. Verify rooms on expansion stages are aggregated into 0xDB71 while blocked/ghost rooms stay excluded.
+      try (Database db = new Database(dbPath.toString())) {
+        initSchema(db);
+        seedCharacters(db);
+        try (Connection conn = db.open()) {
+          insertRoom(conn, 21, "扩展图公开房1", "RgCd03_St01", 101);
+          insertSeat(conn, 101, 1001, 21, 0, "READY");
+          insertSeat(conn, 102, 1002, 21, 1, "READY");
+
+          insertRoom(conn, 22, "扩展图公开房2", "Stage_Arena_Ext", 103);
+          insertSeat(conn, 103, 1003, 22, 0, "WAITING");
+
+          // Blocked title / stage / ghost rooms on dynamic stages must never leak.
+          insertRoom(conn, 23, "HIDDEN_秘密房", "RgCd03_St01", 108);
+          insertSeat(conn, 108, 1008, 23, 0, "WAITING");
+
+          insertRoom(conn, 24, "正常标题", "TEST_Arena01", 106);
+          insertSeat(conn, 106, 1006, 24, 0, "WAITING");
+
+          insertRoom(conn, 25, "幽灵房", "RgCd03_St01", 111);
+          insertSeat(conn, 111, 1011, 25, 0, "WAITING");
+        }
+
+        AtomicLong clock = new AtomicLong(200_000L);
+        L006AutoBattleChannelService service =
+            new L006AutoBattleChannelService(
+                dynamicCatalog, new L006ChannelRequestGuard(dynamicCatalog, clock::get));
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+
+        ChannelQueryResult res = service.handleGetAutoBattleChannelList(dao, 101, new byte[0]);
+        check(res.allowed() && res.channels().size() == 5, "dynamic catalog query must return 5 channels");
+        ChannelSnapshot ch105 = res.channels().get(4);
+        check(ch105.channelId() == L006ChannelCatalog.EXPANSION_CHANNEL_ID, "5th channel must be 105");
+        check(ch105.activeRooms() == 2, "ch105 activeRooms expected 2, got " + ch105.activeRooms());
+        check(ch105.activePlayers() == 3, "ch105 activePlayers expected 3, got " + ch105.activePlayers());
+
+        List<ChannelEntry> wire =
+            L006AutoBattleBroadcastCodec.decodeGetAutoBattleChannels(res.s2cPacket().body());
+        check(wire.size() == 5 && wire.get(4).channelId() == 105
+            && wire.get(4).activeRooms() == 2 && wire.get(4).activePlayers() == 3,
+            "0xDB71 wire payload must carry expansion channel 105 stats");
+      }
+    } finally {
+      if (previousRoot == null) {
+        System.clearProperty("jfzr.resourceRoot");
+      } else {
+        System.setProperty("jfzr.resourceRoot", previousRoot);
+      }
     }
   }
 

@@ -6,27 +6,41 @@
 
 package org.jfzr.expansion.l006;
 
+import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Controlled public auto-battle channel catalog and hidden/test/ghost room visibility guard. */
 public final class L006ChannelCatalog {
+  private static final Logger LOG = LoggerFactory.getLogger(L006ChannelCatalog.class);
+  private static final String AUTO_BATTLE_RULES_CLASS =
+      "org.jfzr.pvp.arena.autobattle.AutoBattleRules";
+  public static final int EXPANSION_CHANNEL_ID = 105;
+  private static final String EXPANSION_CHANNEL_NAME = "扩展自动对战频道";
+  private static final int EXPANSION_CHANNEL_MAX_ROOMS = 50;
+
   private static final List<String> BLOCKED_PREFIXES =
       List.of("TEST_", "GM_", "HIDDEN_", "PRIVATE_");
 
+  private static final List<ChannelDefinition> DEFAULT_DEFINITIONS =
+      List.of(
+          new ChannelDefinition(101, "新手自动对战频道", 0, 50, Set.of("RgCd01_St01")),
+          new ChannelDefinition(102, "进阶自动对战频道", 15_000, 50, Set.of("RgCd01_St02")),
+          new ChannelDefinition(103, "精英自动对战频道", 50_000, 40, Set.of("RgCd02_St01")),
+          new ChannelDefinition(104, "巅峰自动对战频道", 120_000, 30, Set.of("RgCd02_St02")));
+
   private static final L006ChannelCatalog DEFAULT_CATALOG =
-      new L006ChannelCatalog(
-          List.of(
-              new ChannelDefinition(101, "新手自动对战频道", 0, 50, Set.of("RgCd01_St01")),
-              new ChannelDefinition(102, "进阶自动对战频道", 15_000, 50, Set.of("RgCd01_St02")),
-              new ChannelDefinition(103, "精英自动对战频道", 50_000, 40, Set.of("RgCd02_St01")),
-              new ChannelDefinition(104, "巅峰自动对战频道", 120_000, 30, Set.of("RgCd02_St02"))));
+      new L006ChannelCatalog(DEFAULT_DEFINITIONS);
 
   public record ChannelDefinition(
       int channelId,
@@ -90,6 +104,72 @@ public final class L006ChannelCatalog {
 
   public static L006ChannelCatalog defaultCatalog() {
     return DEFAULT_CATALOG;
+  }
+
+  public static L006ChannelCatalog fromConfiguredAutoBattleRules() {
+    List<String> configuredStages = readConfiguredStages();
+    if (configuredStages.isEmpty()) {
+      return DEFAULT_CATALOG;
+    }
+    return fromConfiguredStages(configuredStages);
+  }
+
+  public static L006ChannelCatalog fromConfiguredStages(Collection<String> configuredStages) {
+    if (configuredStages == null || configuredStages.isEmpty()) {
+      return DEFAULT_CATALOG;
+    }
+    Set<String> extraStages = new LinkedHashSet<>();
+    for (String stageId : configuredStages) {
+      if (!isCleanPublicText(stageId) || hasBlockedPrefix(stageId)) {
+        continue;
+      }
+      if (DEFAULT_CATALOG.channelIdForStage(stageId) == null) {
+        extraStages.add(stageId);
+      }
+    }
+    if (extraStages.isEmpty()) {
+      return DEFAULT_CATALOG;
+    }
+    List<ChannelDefinition> merged = new ArrayList<>(DEFAULT_DEFINITIONS.size() + 1);
+    merged.addAll(DEFAULT_DEFINITIONS);
+    merged.add(
+        new ChannelDefinition(
+            EXPANSION_CHANNEL_ID,
+            EXPANSION_CHANNEL_NAME,
+            0,
+            EXPANSION_CHANNEL_MAX_ROOMS,
+            extraStages));
+    return new L006ChannelCatalog(merged);
+  }
+
+  private static List<String> readConfiguredStages() {
+    try {
+      Class<?> rulesClass = Class.forName(AUTO_BATTLE_RULES_CLASS);
+      Method configured = rulesClass.getDeclaredMethod("configured");
+      configured.setAccessible(true);
+      Object rules = configured.invoke(null);
+      if (rules == null) {
+        return List.of();
+      }
+      Method stagesMethod = rulesClass.getDeclaredMethod("stages");
+      stagesMethod.setAccessible(true);
+      Object raw = stagesMethod.invoke(rules);
+      if (!(raw instanceof Collection<?> stages)) {
+        return List.of();
+      }
+      List<String> result = new ArrayList<>(stages.size());
+      for (Object item : stages) {
+        if (item instanceof String stageId) {
+          result.add(stageId);
+        }
+      }
+      return List.copyOf(result);
+    } catch (ReflectiveOperationException | RuntimeException failure) {
+      LOG.debug(
+          "AutoBattleRules catalog unavailable, falling back to default 4 channels: {}",
+          failure.getClass().getSimpleName());
+      return List.of();
+    }
   }
 
   public List<ChannelDefinition> channels() {
