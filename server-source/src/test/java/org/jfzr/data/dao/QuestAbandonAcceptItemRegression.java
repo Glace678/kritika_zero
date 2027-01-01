@@ -4,12 +4,20 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】构建服务端后编译并运行本类，覆盖丢道具重接自救、防刷回收、双入口不可放弃与 COMPLETE 保护。
 package org.jfzr.data.dao;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.jfzr.data.Database;
+import org.jfzr.feature.P12ProgressionMiscService;
+import org.jfzr.feature.QuestWave4AuxiliaryService;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
+import org.jfzr.session.Session;
 
 public final class QuestAbandonAcceptItemRegression {
   private static final long HERO_ID = 201L;
@@ -23,8 +31,13 @@ public final class QuestAbandonAcceptItemRegression {
       seedDatabase(db);
       var runtime = new QuestRuntimeDao(db);
       var legacy = new QuestDao(db);
-      verifyLostItemAbandonReacceptComplete(db, runtime);
+      var waveDao = new P12WaveStateDao(db);
+      verifyLostItemAbandonReacceptComplete(db, runtime, waveDao);
       verifyDirectAbandonReclaimAndAntiDupe(db, runtime);
+      verifyPersonalBankAntiDupe(db, runtime);
+      verifyEquippedItemAntiDupe(db, runtime);
+      verifySoldOrConsumedItemAntiDupe(db, runtime);
+      verifyMixedStackBankResidualAntiDupe(db, runtime);
       verifyCannotGiveUpParity(db, runtime, legacy);
       verifyCompleteIdempotencyProtected(db, runtime, legacy);
       verifyAtomicRollbackOnFailure(db, runtime);
@@ -101,6 +114,13 @@ public final class QuestAbandonAcceptItemRegression {
         + "SkillType TEXT, SkillDetailInfo_SpToLearn TEXT, SkillDetailInfo_MinLevelToLearn INTEGER, "
         + "SkillDetailInfo_LearnInterval INTEGER, SkillDetailInfo_MaxLevel INTEGER, "
         + "SkillDetailInfo_AutoLearnSkillLevel INTEGER, SkillDetailInfo_LimitedLevel INTEGER)");
+    sql.execute("CREATE TABLE IF NOT EXISTS p8_bank_item("
+        + "id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL, "
+        + "category INTEGER NOT NULL, page INTEGER NOT NULL, slot INTEGER NOT NULL, "
+        + "item_row_id INTEGER NOT NULL, item_id TEXT NOT NULL, stack_count INTEGER NOT NULL, "
+        + "enhance_level INTEGER NOT NULL DEFAULT 0, grade TEXT NOT NULL DEFAULT '', "
+        + "durability REAL NOT NULL DEFAULT 0, option_choice TEXT NOT NULL DEFAULT '', "
+        + "is_bound INTEGER NOT NULL DEFAULT 0, UNIQUE(owner_id, category, page, slot))");
   }
 
   private static void seedCatalogRows(Statement sql) throws Exception {
@@ -110,7 +130,11 @@ public final class QuestAbandonAcceptItemRegression {
         + "(1,'quest_badge','CONSUME',99,0,'COMMON',0.0,''),"
         + "(2,'quest_seal','CONSUME',99,0,'COMMON',0.0,''),"
         + "(3,'main_key','CONSUME',99,0,'COMMON',0.0,''),"
-        + "(4,'lock_key','CONSUME',99,0,'COMMON',0.0,'')");
+        + "(4,'lock_key','CONSUME',99,0,'COMMON',0.0,''),"
+        + "(5,'quest_bank_token','CONSUME',99,0,'COMMON',0.0,''),"
+        + "(6,'quest_equip_sword','EQUIP',1,0,'COMMON',100.0,'GREATSWORD'),"
+        + "(7,'quest_consumable','CONSUME',99,0,'COMMON',0.0,''),"
+        + "(8,'quest_mixed_gem','CONSUME',99,0,'COMMON',0.0,'')");
     sql.execute("INSERT OR IGNORE INTO inventory_tab_map VALUES"
         + "(0,'ROLE','EQUIP','装备',''),(1,'ROLE','CONSUME','消耗','')");
     sql.execute("INSERT OR IGNORE INTO quest_reward_by_level VALUES(1,10,50),(5,20,100)");
@@ -163,6 +187,34 @@ public final class QuestAbandonAcceptItemRegression {
           </ItemsToGive></AcceptReward>
           <CompleteReward/>
         </Quest>""");
+    insertQuestRule(sql, "Q_BANK_DUPE", "SIDE", 5, """
+        <Quest>
+          <AcceptReward><ItemsToGive>
+            <item type="pair"><key value="quest_bank_token"/><value value="1"/></item>
+          </ItemsToGive></AcceptReward>
+          <CompleteReward/>
+        </Quest>""");
+    insertQuestRule(sql, "Q_EQUIP_DUPE", "SIDE", 5, """
+        <Quest>
+          <AcceptReward><ItemsToGive>
+            <item type="pair"><key value="quest_equip_sword"/><value value="1"/></item>
+          </ItemsToGive></AcceptReward>
+          <CompleteReward/>
+        </Quest>""");
+    insertQuestRule(sql, "Q_SELL_DUPE", "SIDE", 5, """
+        <Quest>
+          <AcceptReward><ItemsToGive>
+            <item type="pair"><key value="quest_consumable"/><value value="1"/></item>
+          </ItemsToGive></AcceptReward>
+          <CompleteReward/>
+        </Quest>""");
+    insertQuestRule(sql, "Q_MIXED_STACK", "SIDE", 5, """
+        <Quest>
+          <AcceptReward><ItemsToGive>
+            <item type="pair"><key value="quest_mixed_gem"/><value value="2"/></item>
+          </ItemsToGive></AcceptReward>
+          <CompleteReward/>
+        </Quest>""");
   }
 
   private static void insertQuestRule(
@@ -174,8 +226,8 @@ public final class QuestAbandonAcceptItemRegression {
         + "VALUES(201,'" + id + "','AVAILABLE',2,'" + category + "')");
   }
 
-  private static void verifyLostItemAbandonReacceptComplete(Database db, QuestRuntimeDao runtime)
-      throws Exception {
+  private static void verifyLostItemAbandonReacceptComplete(
+      Database db, QuestRuntimeDao runtime, P12WaveStateDao waveDao) throws Exception {
     var first = runtime.accept(HERO_ID, "Q_LOST_RECOVER");
     check(first.ok() && first.changed(), "first accept must succeed: " + first.code());
     try (var conn = db.open()) {
@@ -188,16 +240,29 @@ public final class QuestAbandonAcceptItemRegression {
     check(runtime.giveUp(HERO_ID, "Q_LOST_RECOVER"), "abandon after item loss must succeed");
     try (var conn = db.open()) {
       check("AVAILABLE".equals(questState(conn, "Q_LOST_RECOVER")), "state back to AVAILABLE");
-      check(acceptEventCount(conn, "Q_LOST_RECOVER") == 0, "ACCEPT row cleared on abandon");
+      check(acceptEventCount(conn, "Q_LOST_RECOVER") == 1, "ACCEPT row retained after item loss");
     }
 
     var reaccept = runtime.accept(HERO_ID, "Q_LOST_RECOVER");
     check(reaccept.ok() && reaccept.changed(), "re-accept must succeed: " + reaccept.code());
     try (var conn = db.open()) {
-      check(RewardInventory.count(conn, HERO_ID, "quest_badge") == 1, "re-accept itemCount=1");
-      String state = questState(conn, "Q_LOST_RECOVER");
-      check("ACCEPTED".equals(state) || "COMPLETABLE".equals(state), "re-accepted state=" + state);
+      check(RewardInventory.count(conn, HERO_ID, "quest_badge") == 0, "re-accept grants 0 items");
+      check("ACCEPTED".equals(questState(conn, "Q_LOST_RECOVER")), "re-accepted state=ACCEPTED");
     }
+
+    Map<String, Object> regetOk = invokeRegetAcceptReward(waveDao, "Q_LOST_RECOVER");
+    check(intVal(regetOk, "Result") == 0, "0x32B1 recovery must succeed");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_badge") == 1, "0x32B1 restored itemCount=1");
+      check(regetEventCount(conn, "Q_LOST_RECOVER") == 1, "REGET_ACCEPT receipt recorded");
+    }
+
+    Map<String, Object> regetDup = invokeRegetAcceptReward(waveDao, "Q_LOST_RECOVER");
+    check(intVal(regetDup, "Result") == 1, "duplicate 0x32B1 must fail");
+    Object pushRaw = regetDup.get(QuestWave4AuxiliaryService.FAILURE_PUSH_PACKET_KEY);
+    check(pushRaw instanceof Packet push
+        && push.opcode() == P12ProgressionMiscService.S2C_QUEST_REGET_ACCEPT_REWARD_FAILED,
+        "duplicate 0x32B1 must emit 0x1860");
 
     var complete = runtime.complete(HERO_ID, "Q_LOST_RECOVER", "", false);
     check(complete.ok() && complete.changed(), "complete must return OK: " + complete.code());
@@ -227,6 +292,7 @@ public final class QuestAbandonAcceptItemRegression {
           "round " + round + " removed must include quest_seal");
       try (var conn = db.open()) {
         check(RewardInventory.count(conn, HERO_ID, "quest_seal") == 0, "reclaimed to 0");
+        check(acceptEventCount(conn, "Q_ANTI_DUPE") == 0, "ACCEPT row cleared on full reclaim");
         check(count(conn, "SELECT COUNT(*) FROM p3_quest_stage_event"
             + " WHERE character_id=201 AND quest_id='Q_ANTI_DUPE'") == 0, "stage event cleared");
       }
@@ -235,6 +301,103 @@ public final class QuestAbandonAcceptItemRegression {
     check(finalAccept.ok() && finalAccept.changed(), "final accept must succeed");
     try (var conn = db.open()) {
       check(RewardInventory.count(conn, HERO_ID, "quest_seal") == 1, "final total must stay 1");
+    }
+  }
+
+  private static void verifyPersonalBankAntiDupe(Database db, QuestRuntimeDao runtime)
+      throws Exception {
+    var accept = runtime.accept(HERO_ID, "Q_BANK_DUPE");
+    check(accept.ok() && accept.changed(), "bank vector accept must succeed");
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_bank_token") == 1, "bank vector initial=1");
+      RewardInventory.remove(conn, HERO_ID, "quest_bank_token", 1, true);
+      sql.execute("INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,"
+          + "stack_count) VALUES(201,0,0,0,5,'quest_bank_token',1)");
+    }
+    for (int round = 1; round <= 5; round++) {
+      var outcome = runtime.giveUpWithOutcome(HERO_ID, "Q_BANK_DUPE");
+      check(outcome.changed() && outcome.removed().isEmpty(), "bank round " + round + " no bag remove");
+      try (var conn = db.open()) {
+        check(acceptEventCount(conn, "Q_BANK_DUPE") == 1, "bank round " + round + " ACCEPT retained");
+      }
+      var reaccept = runtime.accept(HERO_ID, "Q_BANK_DUPE");
+      check(reaccept.ok() && reaccept.changed(), "bank round " + round + " re-accept succeeds");
+      try (var conn = db.open()) {
+        check(RewardInventory.count(conn, HERO_ID, "quest_bank_token") == 0, "bank bag stays 0");
+        check(RewardInventory.totalCount(conn, HERO_ID, "quest_bank_token") == 1, "bank total stays 1");
+      }
+    }
+  }
+
+  private static void verifyEquippedItemAntiDupe(Database db, QuestRuntimeDao runtime)
+      throws Exception {
+    var accept = runtime.accept(HERO_ID, "Q_EQUIP_DUPE");
+    check(accept.ok() && accept.changed(), "equip vector accept must succeed");
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_equip_sword") == 1, "equip initial=1");
+      sql.execute("UPDATE character_inventory SET equipped=1"
+          + " WHERE character_id=201 AND item_id='quest_equip_sword'");
+    }
+    var outcome = runtime.giveUpWithOutcome(HERO_ID, "Q_EQUIP_DUPE");
+    check(outcome.changed() && outcome.removed().isEmpty(), "equipped item not removed on abandon");
+    try (var conn = db.open()) {
+      check(acceptEventCount(conn, "Q_EQUIP_DUPE") == 1, "equipped abandon retains ACCEPT");
+    }
+    var reaccept = runtime.accept(HERO_ID, "Q_EQUIP_DUPE");
+    check(reaccept.ok() && reaccept.changed(), "equipped re-accept succeeds");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_equip_sword") == 0, "unequipped bag stays 0");
+      check(RewardInventory.totalCount(conn, HERO_ID, "quest_equip_sword") == 1, "equip total stays 1");
+    }
+  }
+
+  private static void verifySoldOrConsumedItemAntiDupe(Database db, QuestRuntimeDao runtime)
+      throws Exception {
+    var accept = runtime.accept(HERO_ID, "Q_SELL_DUPE");
+    check(accept.ok() && accept.changed(), "sell vector accept must succeed");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_consumable") == 1, "sell initial=1");
+      RewardInventory.remove(conn, HERO_ID, "quest_consumable", 1, true);
+    }
+    for (int round = 1; round <= 3; round++) {
+      var outcome = runtime.giveUpWithOutcome(HERO_ID, "Q_SELL_DUPE");
+      check(outcome.changed() && outcome.removed().isEmpty(), "sell round " + round + " no remove");
+      try (var conn = db.open()) {
+        check(acceptEventCount(conn, "Q_SELL_DUPE") == 1, "sell round " + round + " ACCEPT retained");
+      }
+      var reaccept = runtime.accept(HERO_ID, "Q_SELL_DUPE");
+      check(reaccept.ok() && reaccept.changed(), "sell round " + round + " re-accept succeeds");
+      try (var conn = db.open()) {
+        check(RewardInventory.totalCount(conn, HERO_ID, "quest_consumable") == 0,
+            "sell round " + round + " grants 0 extra items");
+      }
+    }
+  }
+
+  private static void verifyMixedStackBankResidualAntiDupe(Database db, QuestRuntimeDao runtime)
+      throws Exception {
+    try (var conn = db.open(); var sql = conn.createStatement()) {
+      sql.execute("INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,"
+          + "stack_count) VALUES(201,0,0,1,8,'quest_mixed_gem',1)");
+    }
+    var accept = runtime.accept(HERO_ID, "Q_MIXED_STACK");
+    check(accept.ok() && accept.changed(), "mixed stack accept must succeed");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_mixed_gem") == 2, "bag holds 2 granted");
+      check(RewardInventory.totalCount(conn, HERO_ID, "quest_mixed_gem") == 3, "total=3 with bank");
+    }
+    var outcome = runtime.giveUpWithOutcome(HERO_ID, "Q_MIXED_STACK");
+    check(outcome.changed() && !outcome.removed().isEmpty(), "mixed stack reclaims 2 from bag");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_mixed_gem") == 0, "bag reclaimed to 0");
+      check(RewardInventory.totalCount(conn, HERO_ID, "quest_mixed_gem") == 1, "bank residual=1 intact");
+      check(acceptEventCount(conn, "Q_MIXED_STACK") == 1, "ACCEPT retained due to bank residual");
+    }
+    var reaccept = runtime.accept(HERO_ID, "Q_MIXED_STACK");
+    check(reaccept.ok() && reaccept.changed(), "mixed stack re-accept succeeds");
+    try (var conn = db.open()) {
+      check(RewardInventory.count(conn, HERO_ID, "quest_mixed_gem") == 0, "re-accept grants 0");
+      check(RewardInventory.totalCount(conn, HERO_ID, "quest_mixed_gem") == 1, "total stays 1");
     }
   }
 
@@ -314,6 +477,43 @@ public final class QuestAbandonAcceptItemRegression {
         "SELECT COUNT(*) FROM character_quest_reward_event"
             + " WHERE character_id=? AND quest_id=? AND event='COMPLETE'",
         HERO_ID, questId);
+  }
+
+  private static long regetEventCount(Connection conn, String questId) throws Exception {
+    return QuestEligibilityRules.number(conn,
+        "SELECT COUNT(*) FROM character_quest_reward_event"
+            + " WHERE character_id=? AND quest_id=? AND event='REGET_ACCEPT'",
+        HERO_ID, questId);
+  }
+
+  private static Map<String, Object> invokeRegetAcceptReward(
+      P12WaveStateDao waveDao, String questId) {
+    Session session = new Session("quest-abandon-regression", null, null);
+    session.characterId((int) HERO_ID);
+    session.accountId(1);
+    session.account("tester");
+    session.playerSerial(1201);
+    Map<String, Object> overrides = new LinkedHashMap<>();
+    overrides.put("Result", 0);
+    Packet packet = new Packet(
+        P12ProgressionMiscService.OP_QUEST_REGET_ACCEPT_REWARD, encodeWString(questId));
+    P12ProgressionMiscService.handleWave4(
+        waveDao, (int) HERO_ID, session, "QuestSystem", packet, overrides);
+    return overrides;
+  }
+
+  private static byte[] encodeWString(String text) {
+    PacketWriter writer = new PacketWriter();
+    byte[] utf16 = text.getBytes(StandardCharsets.UTF_16LE);
+    writer.u16((utf16.length / 2) + 1);
+    writer.bytes(utf16);
+    writer.u16(0);
+    return writer.toByteArray();
+  }
+
+  private static int intVal(Map<String, Object> map, String key) {
+    Object val = map.get(key);
+    return val instanceof Number num ? num.intValue() : -1;
   }
 
   private static long count(Connection conn, String sql) throws Exception {
