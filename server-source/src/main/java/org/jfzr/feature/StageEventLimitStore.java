@@ -487,14 +487,39 @@ public final class StageEventLimitStore {
     long expGranted = BASE_HUNTING_CLEAR_EXP * tier;
     long goldGranted = BASE_HUNTING_CLEAR_GOLD * tier;
     if (!insertHuntingRewardLedger(
-        conn, characterId, active.stageKey(), active.startedAt(), expGranted, goldGranted, nowMs)) {
+        conn, characterId, active.stageKey(), active.startedAt(), 0L, 0L, nowMs)) {
       return HuntingRewardResult.none();
     }
     String expEventKey = "npc_hunting:" + active.stageKey() + ":" + active.startedAt();
     CharacterProgressionDao.Change progressionChange =
         StageGradedRewardExp.applyInTx(conn, characterId, expEventKey, HUNTING_EXP_SOURCE, expGranted);
-    boolean goldUpdated = applyCharacterGoldDelta(conn, characterId, goldGranted);
-    return new HuntingRewardResult(true, progressionChange, goldUpdated);
+    long actualExp =
+        progressionChange != null && progressionChange.applied() ? progressionChange.amount() : 0L;
+    long actualGold = applyCharacterGoldDelta(conn, characterId, goldGranted);
+    updateHuntingRewardLedger(
+        conn, characterId, active.stageKey(), active.startedAt(), actualExp, actualGold);
+    return new HuntingRewardResult(true, progressionChange, actualGold > 0L);
+  }
+
+  private static void updateHuntingRewardLedger(
+      Connection conn,
+      int characterId,
+      String stageKey,
+      long startedAt,
+      long expGranted,
+      long goldGranted) throws SQLException {
+    String sql =
+        "UPDATE g12_npc_hunting_reward_ledger "
+            + "SET exp_granted = ?, gold_granted = ? "
+            + "WHERE character_id = ? AND stage_key = ? AND started_at = ?";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, expGranted);
+      ps.setLong(2, goldGranted);
+      ps.setInt(3, characterId);
+      ps.setString(4, stageKey);
+      ps.setLong(5, startedAt);
+      ps.executeUpdate();
+    }
   }
 
   private static boolean insertHuntingRewardLedger(
@@ -537,14 +562,38 @@ public final class StageEventLimitStore {
     }
   }
 
-  private static boolean applyCharacterGoldDelta(
+  private static long applyCharacterGoldDelta(
       Connection conn, int characterId, long goldDelta) throws SQLException {
-    if (goldDelta <= 0L || !tableExists(conn, "game_character") || !hasTableColumn(conn, "game_character", "gold")) {
-      return false;
+    if (goldDelta <= 0L
+        || !tableExists(conn, "game_character")
+        || !hasTableColumn(conn, "game_character", "gold")) {
+      return 0L;
     }
-    return updateCharacterColumn(
-            conn, "UPDATE game_character SET gold = gold + ? WHERE id = ? AND gold + ? <= 2147483647", goldDelta, characterId)
-        > 0;
+    long currentGold = readCharacterGold(conn, characterId);
+    if (currentGold < 0L || currentGold >= Integer.MAX_VALUE) {
+      return 0L;
+    }
+    long actualGold = Math.min(goldDelta, Integer.MAX_VALUE - currentGold);
+    if (actualGold <= 0L) {
+      return 0L;
+    }
+    int updated =
+        updateCharacterColumn(
+            conn,
+            "UPDATE game_character SET gold = gold + ? WHERE id = ? AND gold + ? <= 2147483647",
+            actualGold,
+            characterId);
+    return updated > 0 ? actualGold : 0L;
+  }
+
+  private static long readCharacterGold(Connection conn, int characterId) throws SQLException {
+    String sql = "SELECT gold FROM game_character WHERE id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(0L, rs.getLong(1)) : -1L;
+      }
+    }
   }
 
   private static int updateCharacterColumn(

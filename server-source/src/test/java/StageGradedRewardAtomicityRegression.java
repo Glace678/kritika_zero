@@ -9,6 +9,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -21,12 +24,14 @@ import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.StageEventLimitStore;
 import org.jfzr.feature.StageGradedRewardStore;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.QuestCodec;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 
 public final class StageGradedRewardAtomicityRegression {
@@ -370,6 +375,170 @@ public final class StageGradedRewardAtomicityRegression {
         "checkpoint[2] records ListAccountStageLimit 0x70C4 vs 0x6040");
   }
 
+  private static void verifyMissingExpColumnFallsBackToZero() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-graded-no-exp-");
+    Database db = new Database(dir.resolve("no-exp.db").toString());
+    try {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INT, level INT NOT NULL)");
+        st.execute("INSERT INTO game_character VALUES(601, 601, 10)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session hero = makeSession(601, "NoExpHero");
+      StageGradedRewardStore.recordGradedClear(
+          dao, 601, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 2, 1, 20000L);
+      StageGradedRewardStore.configureTierReward(
+          dao, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 2, "", 0, 500L);
+
+      Map<String, Object> reply = dispatchAndDecode(
+          db, hero, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(2).toByteArray());
+      check(asLong(reply, "ClearedSectorCount") == 2L, "missing exp column still grants tier 2");
+      check(asLongMap(reply, "Exps").isEmpty(), "missing exp column emits empty Exps instead of 500");
+      check(
+          queryLong(
+                  db,
+                  "SELECT exp_granted FROM g12_graded_reward_ledger WHERE character_id=? AND reward_tier=?",
+                  601,
+                  2)
+              == 0L,
+          "missing exp column records exp_granted=0 in ledger");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+    }
+  }
+
+  private static void verifyDuplicateEventKeyExpNotAppliedFallsBackToZero() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-graded-dup-expkey-");
+    Database db = new Database(dir.resolve("dup-expkey.db").toString());
+    try {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INT, level INT NOT NULL, "
+                + "exp INTEGER NOT NULL DEFAULT 0, class_id INT NOT NULL DEFAULT 1, updated_at TEXT)");
+        st.execute("CREATE TABLE character_progression(character_id INTEGER PRIMARY KEY, skill_points INT, updated_at TEXT)");
+        st.execute(
+            "CREATE TABLE character_exp_event(character_id INTEGER, event_key TEXT, amount INTEGER, "
+                + "source TEXT, base_amount INTEGER)");
+        st.execute("CREATE TABLE character_exp_curve(level INTEGER PRIMARY KEY, required_exp INTEGER NOT NULL)");
+        st.execute("CREATE TABLE gameplay_setting(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        st.execute("CREATE TABLE SkillPointPerLevelInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, LevelRange TEXT, GainSkillPoint INT)");
+        st.execute("CREATE TABLE SkillPointInfo(row_id INTEGER PRIMARY KEY, Id TEXT)");
+        st.execute("CREATE TABLE ClassInfo(row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT)");
+        st.execute("INSERT INTO gameplay_setting VALUES('progression.max_level', '70')");
+        st.execute("INSERT INTO character_exp_curve VALUES(10, 1000)");
+        st.execute("INSERT INTO game_character VALUES(602, 602, 10, 100, 1, '2026-01-01')");
+        st.execute("INSERT INTO character_progression VALUES(602, 0, '2026-01-01')");
+        st.execute(
+            "INSERT INTO character_exp_event VALUES(602, 'graded_reward:ARENA_GRADED:1', 1000, 'GRADED_REWARD', 1000)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session hero = makeSession(602, "DupKeyHero");
+      StageGradedRewardStore.recordGradedClear(
+          dao, 602, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 1, 1, 15000L);
+      Map<String, Object> reply = dispatchAndDecode(
+          db, hero, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(1).toByteArray());
+      check(asLong(reply, "ClearedSectorCount") == 1L, "duplicate exp eventKey still completes tier 1 claim");
+      check(asLongMap(reply, "Exps").isEmpty(), "duplicate exp eventKey emits empty Exps");
+      check(
+          queryLong(
+                  db,
+                  "SELECT exp_granted FROM g12_graded_reward_ledger WHERE character_id=? AND reward_tier=?",
+                  602,
+                  1)
+              == 0L,
+          "duplicate exp eventKey records exp_granted=0 in ledger");
+      check(queryLong(db, "SELECT exp FROM game_character WHERE id=?", 602) == 100L, "duplicate exp eventKey keeps exp unchanged");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+    }
+  }
+
+  private static void verifyExpNearLongMaxSaturatesWithoutOverflow() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-graded-exp-sat-");
+    Database db = new Database(dir.resolve("exp-sat.db").toString());
+    try {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INT, level INT NOT NULL, exp INTEGER NOT NULL)");
+        st.execute("INSERT INTO game_character VALUES(701, 701, 50, " + (Long.MAX_VALUE - 50L) + ")");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session hero = makeSession(701, "CapExpHero");
+      StageGradedRewardStore.recordGradedClear(
+          dao, 701, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 2, 1, 18000L);
+      StageGradedRewardStore.configureTierReward(
+          dao, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 1, "", 0, 200L);
+      StageGradedRewardStore.configureTierReward(
+          dao, StageGradedRewardStore.DEFAULT_GRADED_STAGE, 2, "", 0, 200L);
+
+      Map<String, Object> tier1 = dispatchAndDecode(
+          db, hero, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(1).toByteArray());
+      check(asLong(tier1, "ClearedSectorCount") == 1L, "near-Long.MAX_VALUE exp does not throw ArithmeticException");
+      check(Long.valueOf(50L).equals(asLongMap(tier1, "Exps").get("CapExpHero")), "near-max exp reports saturated delta 50");
+      check(queryLong(db, "SELECT exp FROM game_character WHERE id=?", 701) == Long.MAX_VALUE, "exp saturates at Long.MAX_VALUE");
+      check(
+          queryLong(db, "SELECT exp_granted FROM g12_graded_reward_ledger WHERE character_id=? AND reward_tier=?", 701, 1)
+              == 50L,
+          "near-max exp ledger records exact delta 50");
+
+      Map<String, Object> tier2 = dispatchAndDecode(
+          db, hero, P12CombatStageService.OP_REQUEST_GRADED_REWARD, new PacketWriter().u32(2).toByteArray());
+      check(asLong(tier2, "ClearedSectorCount") == 2L, "at-Long.MAX_VALUE exp still claims tier 2 without throwing");
+      check(asLongMap(tier2, "Exps").isEmpty(), "at-Long.MAX_VALUE exp emits empty Exps");
+      check(
+          queryLong(db, "SELECT exp_granted FROM g12_graded_reward_ledger WHERE character_id=? AND reward_tier=?", 701, 2)
+              == 0L,
+          "at-Long.MAX_VALUE exp ledger records 0");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+    }
+  }
+
+  private static void verifyHuntingGoldNearAndAtCapSaturatesAndMatchesLedger() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-hunting-gold-sat-");
+    Database db = new Database(dir.resolve("gold-sat.db").toString());
+    try {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INT, level INT NOT NULL, "
+                + "exp INTEGER NOT NULL DEFAULT 0, gold INTEGER NOT NULL DEFAULT 0)");
+        st.execute("INSERT INTO game_character VALUES(801, 801, 20, 0, " + (Integer.MAX_VALUE - 47) + ")");
+        st.execute("INSERT INTO game_character VALUES(802, 802, 20, 0, " + Integer.MAX_VALUE + ")");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      StageEventLimitStore.configureStageLimitRule(dao, "Event_GoldCap", 5, 10, true, 10);
+      StageEventLimitStore.useClock(Clock.fixed(Instant.parse("2026-12-28T10:00:00Z"), ZoneOffset.UTC));
+      Session nearCap = makeSession(801, "NearCapGold");
+      Session fullCap = makeSession(802, "FullCapGold");
+      byte[] startBody = RoleListBuilder.wstr("Event_GoldCap");
+      P12BinaryWireCodec.RouteSchema startSchema = P12BinaryWireCodec.route(P12CombatStageService.OP_START_EVENT_STAGE);
+      P12BinaryWireCodec.RouteSchema endSchema = P12BinaryWireCodec.route(P12CombatStageService.OP_NPC_HUNTING_END);
+      P12WaveHandlers.applyBusinessLogic(dao, nearCap, startSchema, new Packet(P12CombatStageService.OP_START_EVENT_STAGE, startBody));
+      P12WaveHandlers.applyBusinessLogic(dao, fullCap, startSchema, new Packet(P12CombatStageService.OP_START_EVENT_STAGE, startBody));
+
+      StageEventLimitStore.useClock(Clock.fixed(Instant.parse("2026-12-28T10:00:10Z"), ZoneOffset.UTC));
+      byte[] clearBody = new PacketWriter().u32(0).toByteArray();
+      Map<String, Object> nearOverrides =
+          P12WaveHandlers.applyBusinessLogic(dao, nearCap, endSchema, new Packet(P12CombatStageService.OP_NPC_HUNTING_END, clearBody));
+      check(Boolean.TRUE.equals(nearOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "near-cap gold emits gold sync");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=?", 801) == Integer.MAX_VALUE, "near-cap gold saturates to 2147483647");
+      check(queryLong(db, "SELECT gold_granted FROM g12_npc_hunting_reward_ledger WHERE character_id=?", 801) == 47L, "near-cap gold ledger records 47");
+
+      Map<String, Object> fullOverrides =
+          P12WaveHandlers.applyBusinessLogic(dao, fullCap, endSchema, new Packet(P12CombatStageService.OP_NPC_HUNTING_END, clearBody));
+      check(!Boolean.TRUE.equals(fullOverrides.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "full-cap gold suppresses redundant gold sync");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=?", 802) == Integer.MAX_VALUE, "full-cap gold stays 2147483647");
+      check(queryLong(db, "SELECT gold_granted FROM g12_npc_hunting_reward_ledger WHERE character_id=?", 802) == 0L, "full-cap gold ledger records 0");
+      check(queryLong(db, "SELECT COUNT(*) FROM g12_npc_hunting_reward_ledger WHERE character_id=?", 802) == 1L, "full-cap still writes idempotency ledger row");
+    } finally {
+      StageEventLimitStore.resetClock();
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-graded-atomic-");
     Path dbPath = tempDir.resolve("graded.db");
@@ -387,6 +556,10 @@ public final class StageGradedRewardAtomicityRegression {
       verifyUnconfiguredTierHasNoFakeItem(db, hero);
       verifyLevelUpAndOnlineSyncOverrides(db, dao, hero);
       verifyOpcodeDivergenceCheckpoints();
+      verifyMissingExpColumnFallsBackToZero();
+      verifyDuplicateEventKeyExpNotAppliedFallsBackToZero();
+      verifyExpNearLongMaxSaturatesWithoutOverflow();
+      verifyHuntingGoldNearAndAtCapSaturatesAndMatchesLedger();
       System.out.println("{\"stageGradedRewardAtomicityAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
