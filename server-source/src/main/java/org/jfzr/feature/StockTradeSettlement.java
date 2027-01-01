@@ -264,6 +264,8 @@ final class StockTradeSettlement {
     Map<Integer, Set<Integer>> usedByTab = new HashMap<>();
     Map<Integer, Integer> capacityByTab = new HashMap<>();
     Map<Integer, Integer> assignments = new HashMap<>(incoming.size() * 2);
+    boolean canResolveCapacity =
+        !incoming.isEmpty() && hasTab && canResolveExpandedTabCapacity(connection);
     for (int index = 0; index < incoming.size(); index++) {
       int tabKey = hasTab ? incoming.get(index).tab() : 0;
       Set<Integer> used = usedByTab.get(tabKey);
@@ -273,7 +275,7 @@ final class StockTradeSettlement {
                 connection, recipientId, tabKey, hasTab, vacatedIds);
         usedByTab.put(tabKey, used);
         int tabCapacity =
-            hasTab
+            canResolveCapacity
                 ? StockInventoryTransactions.resolveTabCapacityInTx(connection, recipientId, tabKey)
                 : InventoryDao.SLOT_COUNT;
         capacityByTab.put(tabKey, tabCapacity);
@@ -286,6 +288,13 @@ final class StockTradeSettlement {
       assignments.put(index, freeSlot);
     }
     return assignments;
+  }
+
+  private static boolean canResolveExpandedTabCapacity(Connection connection) throws SQLException {
+    return TradeModels.tableExists(connection, "inventory_tab_map")
+        && TradeModels.columnExists(connection, "inventory_tab_map", "scope")
+        && TradeModels.tableExists(connection, "InventoryExtendLevelInfo")
+        && TradeModels.tableExists(connection, "character_inventory_expansion");
   }
 
   private static void stageOutgoing(Connection connection, int owner, List<OwnedRow> outgoing)
