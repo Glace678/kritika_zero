@@ -518,6 +518,14 @@ public final class Phase8GameplayRouter {
 
   public static void handleDeadlySkillMode(
       GameContext ctx, Session clientSession, Packet packet, long nowMs) {
+    if (clientSession == null
+        || packet == null
+        || clientSession.isRevoked()
+        || (ctx != null && !ctx.sessions().isActiveAccountOwner(clientSession))
+        || clientSession.characterId() <= 0
+        || (clientSession.gate() != null && clientSession.gate().isOpen())) {
+      return;
+    }
     var packetReader = new PacketReader(NativeRequestEnvelope.payload(packet, 25, 25));
     packetReader.u32(); // client Serial (overridden with authoritative session.playerSerial())
     int activated = packetReader.u8();

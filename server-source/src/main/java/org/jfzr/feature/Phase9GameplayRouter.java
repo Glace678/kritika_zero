@@ -84,6 +84,8 @@ public final class Phase9GameplayRouter {
       Clock clock) {
     if (ctx == null
         || clientSession == null
+        || clientSession.isRevoked()
+        || !ctx.sessions().isActiveAccountOwner(clientSession)
         || !isEnabled()
         || !ctx.database().solo().enabled()
         || !WearSync.selected(ctx, clientSession)) {

@@ -310,9 +310,9 @@ public final class ClientUplinkTable {
         1,
         "ToServer::FriendSystem::RequestFriendInfos",
         "Active P12 FriendSystem friend list query");
-    put(25998, 0, "ToServer::PvpSystem::GetPvpTournamentWinner", "\u5355\u673a\u65e0 PvP");
-    put(26100, 0, "ToServer::PvpSystem::UpdatePvpTournamentCancel", "\u5355\u673a\u65e0 PvP");
-    put(28089, 0, "ToServer::PvpSystem::RequestSetPvpAwaiting", "\u5355\u673a\u65e0 PvP");
+    put(25998, 1, "ToServer::PvpSystem::GetPvpTournamentWinner", "Active P12 PvpSystem tournament winner query");
+    put(26100, 1, "ToServer::PvpSystem::UpdatePvpTournamentCancel", "Active P12 PvpSystem tournament cancel update");
+    put(28089, 1, "ToServer::PvpSystem::RequestSetPvpAwaiting", "Active P12 PvpSystem awaiting status request");
     put(
         31786,
         1,

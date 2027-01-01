@@ -542,9 +542,9 @@ public final class ZenithDispatchRegression {
   }
 
   private static final int[] DIRECT_OWNED_OVERLAP = {
-      0x082F, 0x22E3, 0x327F, 0x4063, 0x4247, 0x4350, 0x6ED8, 0x6FCB,
-      0x77D2, 0x8192, 0x8674, 0x8712, 0xA12B, 0xC01A, 0xC3A1, 0xEA01,
-      0xF0B6, 0x67B6, 0xA84E, 0xFE79
+      0x082F, 0x22E3, 0x2F1A, 0x327F, 0x4063, 0x4247, 0x4350, 0x67B6,
+      0x6ED8, 0x6FCB, 0x77D2, 0x7B9C, 0x8192, 0x8674, 0x8712, 0x9F50,
+      0xA12B, 0xA84E, 0xC01A, 0xC3A1, 0xD73C, 0xEA01, 0xF0B6, 0xFE79
   };
 
   private static void verifyP12DirectOwnedOverlap() {
@@ -562,8 +562,30 @@ public final class ZenithDispatchRegression {
       }
       count++;
     }
-    if (count != 20) {
-      throw new AssertionError("expected 20 direct-owned overlap opcodes, got " + count);
+    if (count != 24) {
+      throw new AssertionError("expected 24 direct-owned overlap opcodes, got " + count);
+    }
+    int scannedOverlaps = 0;
+    for (int op = 0; op < SPACE; op++) {
+      if (!P12BinaryWireCodec.supportsC2s(op) || P12WaveRouter.isRedlineOpcode(op)) {
+        continue;
+      }
+      boolean isDirectInAnyMode =
+          "direct".equals(actual(INDEX.resolve(op, false, false)))
+              || "direct".equals(actual(INDEX.resolve(op, false, true)))
+              || "direct".equals(actual(INDEX.resolve(op, true, false)))
+              || "direct".equals(actual(INDEX.resolve(op, true, true)));
+      if (isDirectInAnyMode) {
+        if (!P12WaveRouter.isDirectOwnedOverlap(op)) {
+          throw new AssertionError(
+              "un-yielded UPLINKS/P12 overlap opcode: 0x" + Integer.toHexString(op));
+        }
+        scannedOverlaps++;
+      }
+    }
+    if (scannedOverlaps != DIRECT_OWNED_OVERLAP.length) {
+      throw new AssertionError(
+          "expected " + DIRECT_OWNED_OVERLAP.length + " total UPLINKS/P12 overlaps, got " + scannedOverlaps);
     }
   }
 
