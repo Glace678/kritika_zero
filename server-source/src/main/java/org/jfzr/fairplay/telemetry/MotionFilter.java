@@ -19,6 +19,7 @@ import org.jfzr.physics.Vec;
  */
 public final class MotionFilter {
   public static final long MAX_SEQUENCE_GAP = 65_536L;
+  public static final long MAX_REANCHOR_STEP_NANOS = 3_600L * 1_000_000_000L;
   private static final double MAX_POSTERIOR_SPEED = 1e6;
   private static final double MAX_CONTINUOUS_STEP_SECONDS = 10.0;
 
@@ -139,6 +140,10 @@ public final class MotionFilter {
     }
   }
 
+  long previousNanos() {
+    return previousNanos;
+  }
+
   private void reanchor(Vec origin, long eventNanos, long receipt, long seq) {
     for (int axis = 0; axis < axes.length; axis++) {
       axes[axis] = new Axis(origin.at(axis), 0.0, 1e-12, 0.0, 1e-12);
@@ -168,7 +173,13 @@ public final class MotionFilter {
     if (frame.sequence() >= Long.MAX_VALUE - MAX_SEQUENCE_GAP || skipped > MAX_SEQUENCE_GAP) {
       throw new IllegalArgumentException("Requires new motion epoch or valid sequence step");
     }
-    double dt = (frame.eventNanos() - previousNanos) * 1e-9;
+    long deltaNanos = frame.eventNanos() - previousNanos;
+    if (deltaNanos > MAX_REANCHOR_STEP_NANOS
+        || frame.eventNanos() >= Long.MAX_VALUE - MAX_REANCHOR_STEP_NANOS
+        || frame.receiptNanos() >= Long.MAX_VALUE - MAX_REANCHOR_STEP_NANOS) {
+      return Optional.empty();
+    }
+    double dt = deltaNanos * 1e-9;
     if (dt > MAX_CONTINUOUS_STEP_SECONDS) {
       if (!Double.isFinite(frame.measured().x())
           || !Double.isFinite(frame.measured().y())

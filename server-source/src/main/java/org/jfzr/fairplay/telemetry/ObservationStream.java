@@ -59,12 +59,16 @@ public final class ObservationStream {
     if (frame == null) {
       throw new IllegalArgumentException("Missing motion frame");
     }
+    long prevNanos = filter.previousNanos();
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
       lastEventNanos = frame.eventNanos();
       double distance = update.get().squaredDistance();
       monitor.add(
           profession, new Reading(distance, sample.interval, sample.damageRate, sample.goldRate));
+    } else if (filter.previousNanos() != prevNanos) {
+      lastEventNanos = frame.eventNanos();
+      monitor.addWindowOnly(profession, sample.interval, sample.damageRate, sample.goldRate);
     } else {
       droppedFrames++;
     }
@@ -78,11 +82,15 @@ public final class ObservationStream {
     if (frame == null || !(interval >= 0.0) || !Double.isFinite(interval)) {
       throw new IllegalArgumentException("Invalid motion frame or interval");
     }
+    long prevNanos = filter.previousNanos();
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
     } else {
+      if (filter.previousNanos() != prevNanos) {
+        lastEventNanos = frame.eventNanos();
+      }
       droppedFrames++;
     }
     return update;
@@ -99,11 +107,15 @@ public final class ObservationStream {
     if (frame == null) {
       throw new IllegalArgumentException("Missing motion frame");
     }
+    long prevNanos = filter.previousNanos();
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance());
     } else {
+      if (filter.previousNanos() != prevNanos) {
+        lastEventNanos = frame.eventNanos();
+      }
       droppedFrames++;
     }
     return update;
@@ -116,12 +128,16 @@ public final class ObservationStream {
     if (frame == null) {
       throw new IllegalArgumentException("Missing motion frame");
     }
+    long prevNanos = filter.previousNanos();
     Optional<Innovation> update = filter.observe(frame);
     if (update.isPresent()) {
       double interval = (frame.eventNanos() - lastEventNanos) * 1e-9;
       lastEventNanos = frame.eventNanos();
       monitor.addMotionOnly(profession, update.get().squaredDistance(), interval);
     } else {
+      if (filter.previousNanos() != prevNanos) {
+        lastEventNanos = frame.eventNanos();
+      }
       droppedFrames++;
     }
     return update;
