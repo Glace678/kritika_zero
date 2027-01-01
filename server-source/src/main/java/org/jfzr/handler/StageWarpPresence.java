@@ -1,128 +1,167 @@
-// 【模块职责】保存角色普通传送门位置效果，并提供当前会话已确认的门状态。
-// 【上游入口与下游输出】房间移动调用 store；成功后才更新内存与回执。
-// 【线程模型与不变量】迟到的离门不能抹除另一个门；关闭旧会话不清除重连状态。
-// 【安全修改指南】在隔离数据库核对交叠进出、写失败与正常重试。
+// 【模块职责】以会话内存态权威保存角色传送门位置效果，并对高频交替踏入/离开执行防抖抑制。
+// 【上游入口与下游输出】房间移动调用 store、active、forget 与 clearCharacter；零 SQLite 读写。
+// 【线程模型与不变量】单角色原子更新；迟到离门不抹除新门；旧会话关闭不清除重连会话状态。
+// 【安全修改指南】调整防抖窗口或交叠离门语义后运行 StageWarpPresenceBoundaryRegression 核对。
 package org.jfzr.handler;
 
 import java.lang.ref.WeakReference;
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.Collections;
 import java.util.Objects;
-import java.util.Set;
-import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jfzr.data.Database;
-import org.jfzr.feature.WriteTxn;
 import org.jfzr.handler.StageSectorRouter.WarpGateState;
 import org.jfzr.session.Session;
-import static org.jfzr.handler.GameHandler.log;
 
 final class StageWarpPresence {
-  private static final int MAX_PERSISTED_GATES_PER_CHARACTER = 16;
+  static final long MIN_FLIP_INTERVAL_MS = 250L;
 
   private record Presence(WeakReference<Session> owner, WarpGateState state) {}
 
-  private static final ConcurrentHashMap<Long, Presence> ACTIVE = new ConcurrentHashMap<>();
-  private static final ConcurrentHashMap<Long, Presence> LAST_EXIT = new ConcurrentHashMap<>();
-  private static final Set<Database> INITIALIZED_DATABASES =
-      Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+  private record Debounce(
+      WeakReference<Session> owner,
+      String stageId,
+      String sectorId,
+      boolean lastStepIn,
+      long lastAcceptedAtMs,
+      long suppressedUntilMs) {}
+
+  private record CharacterPresence(
+      Presence active, Presence lastExit, Debounce debounce, long transitions) {}
+
+  private static final ConcurrentHashMap<Long, CharacterPresence> PRESENCES =
+      new ConcurrentHashMap<>();
 
   private StageWarpPresence() {}
 
   static WarpGateState active(long characterId, String stage, String sector) {
-    Presence presence = ACTIVE.get(characterId);
-    if (presence == null) {
+    CharacterPresence entry = PRESENCES.get(characterId);
+    if (entry == null || entry.active() == null) {
       return null;
     }
-    Session owner = presence.owner().get();
+    Presence presence = entry.active();
+    if (!isActiveValid(presence, characterId)) {
+      PRESENCES.computeIfPresent(
+          characterId, (id, current) -> clearStaleActive(current, presence));
+      return null;
+    }
     WarpGateState state = presence.state();
-    if (owner == null
-        || owner.characterId() != characterId
-        || !state.stageId().equals(owner.currentStage())
-        || !state.sectorId().equals(owner.combatSector())) {
-      ACTIVE.remove(characterId, presence);
-      return null;
-    }
-    return state.stageId().equals(stage) && state.sectorId().equals(sector) ? state : null;
+    boolean matched =
+        Objects.equals(state.stageId(), stage) && Objects.equals(state.sectorId(), sector);
+    return matched ? state : null;
   }
 
   static void forget(Session owner) {
-    if (owner == null) {
+    if (owner == null || owner.characterId() <= 0L) {
       return;
     }
     long characterId = owner.characterId();
-    ACTIVE.computeIfPresent(
-        characterId, (id, presence) -> presence.owner().get() == owner ? null : presence);
-    LAST_EXIT.computeIfPresent(
-        characterId, (id, presence) -> presence.owner().get() == owner ? null : presence);
+    PRESENCES.computeIfPresent(characterId, (id, entry) -> pruneForOwner(entry, owner));
   }
 
   static void clearCharacter(Database database, Session owner) {
-    if (owner == null) {
-      return;
-    }
     forget(owner);
-    long characterId = owner.characterId();
-    if (database == null || characterId <= 0L) {
-      return;
-    }
-    try (Connection conn = database.open()) {
-      if (!StageSectorRouter.tableExists(conn, "character_location_effect_state")) {
-        return;
-      }
-      try (PreparedStatement ps =
-          conn.prepareStatement("DELETE FROM character_location_effect_state WHERE character_id=?")) {
-        ps.setLong(1, characterId);
-        ps.executeUpdate();
-      }
-    } catch (SQLException failure) {
-      log.warn(
-          "[Game] clear warp gate persistence failed char={}: {}",
-          characterId,
-          failure.getMessage());
-    }
   }
 
   static boolean store(Database database, Session owner, WarpGateState state) {
-    if (isConfirmedDuplicate(owner, state)) {
-      return true;
-    }
-    try {
-      persist(database, state);
-    } catch (SQLException failure) {
-      log.warn(
-          "[Game] persist warp gate failed char={} gate={}: {}",
-          state.characterId(),
-          state.gateId(),
-          failure.getMessage());
+    if (owner == null || state == null || state.characterId() <= 0L) {
       return false;
     }
-    if (state.stepIn()) {
-      ACTIVE.put(state.characterId(), new Presence(new WeakReference<>(owner), state));
-      LAST_EXIT.remove(state.characterId());
-    } else {
-      ACTIVE.computeIfPresent(
-          state.characterId(), (id, current) -> leaving(current, owner, state) ? null : current);
-      LAST_EXIT.put(state.characterId(), new Presence(new WeakReference<>(owner), state));
-    }
-    return true;
+    boolean[] accepted = new boolean[1];
+    PRESENCES.compute(
+        state.characterId(), (id, current) -> applyStore(current, owner, state, accepted));
+    return accepted[0];
   }
 
-  private static boolean isConfirmedDuplicate(Session owner, WarpGateState state) {
-    if (owner == null) {
+  static long transitionCount(long characterId) {
+    CharacterPresence entry = PRESENCES.get(characterId);
+    return entry == null ? 0L : entry.transitions();
+  }
+
+  private static CharacterPresence applyStore(
+      CharacterPresence current, Session owner, WarpGateState state, boolean[] accepted) {
+    Debounce debounce = current == null ? null : current.debounce();
+    long nowMs = state.updatedAtMillis();
+    if (isSuppressionActive(debounce, owner, state, nowMs)) {
+      accepted[0] = false;
+      return current;
+    }
+    if (isConfirmedDuplicate(current, owner, state)) {
+      accepted[0] = true;
+      return current;
+    }
+    if (isRapidFlip(debounce, owner, state, nowMs)) {
+      accepted[0] = false;
+      Debounce updated =
+          new Debounce(
+              debounce.owner(),
+              debounce.stageId(),
+              debounce.sectorId(),
+              debounce.lastStepIn(),
+              debounce.lastAcceptedAtMs(),
+              debounce.lastAcceptedAtMs() + MIN_FLIP_INTERVAL_MS);
+      return new CharacterPresence(
+          current.active(), current.lastExit(), updated, current.transitions());
+    }
+    accepted[0] = true;
+    return commitTransition(current, owner, state, nowMs);
+  }
+
+  private static CharacterPresence commitTransition(
+      CharacterPresence current, Session owner, WarpGateState state, long nowMs) {
+    WeakReference<Session> ownerRef = new WeakReference<>(owner);
+    Presence nextActive;
+    Presence nextLastExit;
+    if (state.stepIn()) {
+      nextActive = new Presence(ownerRef, state);
+      nextLastExit = null;
+    } else {
+      Presence prevActive = current == null ? null : current.active();
+      boolean eraseActive = prevActive != null && leaving(prevActive, owner, state);
+      nextActive = eraseActive ? null : prevActive;
+      nextLastExit = new Presence(ownerRef, state);
+    }
+    Debounce nextDebounce =
+        new Debounce(ownerRef, state.stageId(), state.sectorId(), state.stepIn(), nowMs, 0L);
+    long nextTransitions = (current == null ? 0L : current.transitions()) + 1L;
+    return new CharacterPresence(nextActive, nextLastExit, nextDebounce, nextTransitions);
+  }
+
+  private static boolean isSuppressionActive(
+      Debounce debounce, Session owner, WarpGateState state, long nowMs) {
+    if (!isSameContext(debounce, owner, state) || debounce.suppressedUntilMs() <= 0L) {
+      return false;
+    }
+    return nowMs >= debounce.lastAcceptedAtMs() && nowMs < debounce.suppressedUntilMs();
+  }
+
+  private static boolean isRapidFlip(
+      Debounce debounce, Session owner, WarpGateState state, long nowMs) {
+    if (!isSameContext(debounce, owner, state) || debounce.lastStepIn() == state.stepIn()) {
+      return false;
+    }
+    long elapsed = nowMs - debounce.lastAcceptedAtMs();
+    return elapsed >= 0L && elapsed < MIN_FLIP_INTERVAL_MS;
+  }
+
+  private static boolean isSameContext(Debounce debounce, Session owner, WarpGateState state) {
+    return debounce != null
+        && debounce.owner().get() == owner
+        && Objects.equals(debounce.stageId(), state.stageId())
+        && Objects.equals(debounce.sectorId(), state.sectorId());
+  }
+
+  private static boolean isConfirmedDuplicate(
+      CharacterPresence current, Session owner, WarpGateState state) {
+    if (current == null) {
       return false;
     }
     if (state.stepIn()) {
-      return sameConfirmed(ACTIVE.get(state.characterId()), owner, state);
+      return sameConfirmed(current.active(), owner, state);
     }
-    Presence current = ACTIVE.get(state.characterId());
-    if (current != null && leaving(current, owner, state)) {
+    Presence active = current.active();
+    if (active != null && leaving(active, owner, state)) {
       return false;
     }
-    return sameConfirmed(LAST_EXIT.get(state.characterId()), owner, state);
+    return sameConfirmed(current.lastExit(), owner, state);
   }
 
   private static boolean sameConfirmed(Presence presence, Session owner, WarpGateState state) {
@@ -130,96 +169,69 @@ final class StageWarpPresence {
       return false;
     }
     if (owner.characterId() != state.characterId()
-        || !state.stageId().equals(owner.currentStage())
-        || !state.sectorId().equals(owner.combatSector())) {
+        || !Objects.equals(state.stageId(), owner.currentStage())
+        || !Objects.equals(state.sectorId(), owner.combatSector())) {
       return false;
     }
     WarpGateState confirmed = presence.state();
-    return confirmed.stageId().equals(state.stageId())
-        && confirmed.sectorId().equals(state.sectorId())
-        && confirmed.gateId().equals(state.gateId())
+    return Objects.equals(confirmed.stageId(), state.stageId())
+        && Objects.equals(confirmed.sectorId(), state.sectorId())
+        && Objects.equals(confirmed.gateId(), state.gateId())
         && Objects.equals(confirmed.locationEffect(), state.locationEffect());
   }
 
   private static boolean leaving(Presence current, Session owner, WarpGateState exit) {
     WarpGateState active = current.state();
     return current.owner().get() == owner
-        && active.stageId().equals(exit.stageId())
-        && active.sectorId().equals(exit.sectorId())
-        && active.gateId().equals(exit.gateId());
+        && Objects.equals(active.stageId(), exit.stageId())
+        && Objects.equals(active.sectorId(), exit.sectorId())
+        && Objects.equals(active.gateId(), exit.gateId());
   }
 
-  private static void persist(Database database, WarpGateState state) throws SQLException {
-    try (Connection conn = database.open()) {
-      ensureTableOnce(database, conn);
-      try (WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
-        pruneOtherSectors(conn, state);
-        upsertGate(conn, state);
-        enforceCharacterLimit(conn, state.characterId());
-        txn.commit();
-      }
-    }
+  private static boolean isActiveValid(Presence presence, long characterId) {
+    Session owner = presence.owner().get();
+    WarpGateState state = presence.state();
+    return owner != null
+        && owner.characterId() == characterId
+        && Objects.equals(state.stageId(), owner.currentStage())
+        && Objects.equals(state.sectorId(), owner.combatSector());
   }
 
-  private static void ensureTableOnce(Database database, Connection conn) throws SQLException {
-    if (INITIALIZED_DATABASES.contains(database)) {
-      return;
+  private static CharacterPresence clearStaleActive(
+      CharacterPresence current, Presence staleActive) {
+    if (current.active() != staleActive) {
+      return current;
     }
-    ensureTable(conn);
-    INITIALIZED_DATABASES.add(database);
+    if (current.lastExit() == null && current.debounce() == null) {
+      return null;
+    }
+    return new CharacterPresence(null, current.lastExit(), current.debounce(), current.transitions());
   }
 
-  private static void ensureTable(Connection conn) throws SQLException {
-    try (Statement stmt = conn.createStatement()) {
-      stmt.execute(
-          "CREATE TABLE IF NOT EXISTS character_location_effect_state("
-              + "character_id INTEGER NOT NULL, stage_id TEXT NOT NULL, sector_id TEXT NOT NULL,"
-              + "gate_id TEXT NOT NULL, step_in INTEGER NOT NULL, location_effect TEXT NOT NULL,"
-              + "updated_at INTEGER NOT NULL, PRIMARY KEY(character_id, stage_id, sector_id, gate_id))");
+  private static CharacterPresence pruneForOwner(CharacterPresence entry, Session owner) {
+    Presence active = belongsToOrCollected(entry.active(), owner) ? null : entry.active();
+    Presence lastExit = belongsToOrCollected(entry.lastExit(), owner) ? null : entry.lastExit();
+    Debounce debounce =
+        debounceBelongsToOrCollected(entry.debounce(), owner) ? null : entry.debounce();
+    if (active == null && lastExit == null && debounce == null) {
+      return null;
     }
+    return new CharacterPresence(active, lastExit, debounce, entry.transitions());
   }
 
-  private static void pruneOtherSectors(Connection conn, WarpGateState state) throws SQLException {
-    String sql =
-        "DELETE FROM character_location_effect_state"
-            + " WHERE character_id=? AND (stage_id<>? OR sector_id<>?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, state.characterId());
-      ps.setString(2, state.stageId());
-      ps.setString(3, state.sectorId());
-      ps.executeUpdate();
+  private static boolean belongsToOrCollected(Presence presence, Session owner) {
+    if (presence == null) {
+      return true;
     }
+    Session currentOwner = presence.owner().get();
+    return currentOwner == null || currentOwner == owner;
   }
 
-  private static void upsertGate(Connection conn, WarpGateState state) throws SQLException {
-    String sql =
-        "INSERT INTO character_location_effect_state"
-            + "(character_id,stage_id,sector_id,gate_id,step_in,location_effect,updated_at)"
-            + " VALUES(?,?,?,?,?,?,?) ON CONFLICT(character_id,stage_id,sector_id,gate_id) DO UPDATE SET"
-            + " step_in=excluded.step_in, location_effect=excluded.location_effect, updated_at=excluded.updated_at";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, state.characterId());
-      ps.setString(2, state.stageId());
-      ps.setString(3, state.sectorId());
-      ps.setString(4, state.gateId());
-      ps.setInt(5, state.stepIn() ? 1 : 0);
-      ps.setString(6, state.locationEffect());
-      ps.setLong(7, state.updatedAtMillis());
-      ps.executeUpdate();
+  private static boolean debounceBelongsToOrCollected(Debounce debounce, Session owner) {
+    if (debounce == null) {
+      return true;
     }
-  }
-
-  private static void enforceCharacterLimit(Connection conn, long characterId) throws SQLException {
-    String sql =
-        "DELETE FROM character_location_effect_state"
-            + " WHERE character_id=? AND rowid NOT IN ("
-            + "SELECT rowid FROM character_location_effect_state"
-            + " WHERE character_id=? ORDER BY updated_at DESC, rowid DESC LIMIT ?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, characterId);
-      ps.setLong(2, characterId);
-      ps.setInt(3, MAX_PERSISTED_GATES_PER_CHARACTER);
-      ps.executeUpdate();
-    }
+    Session currentOwner = debounce.owner().get();
+    return currentOwner == null || currentOwner == owner;
   }
 }
