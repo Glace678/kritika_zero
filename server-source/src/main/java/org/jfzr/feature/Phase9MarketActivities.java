@@ -9,10 +9,12 @@ import static org.jfzr.feature.Phase9Endgame.*;
 import java.nio.charset.StandardCharsets;
 import java.sql.*;
 import java.util.*;
+import java.util.function.Predicate;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.economy.MailService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.TradeModels.EscrowedItemSpec;
+import org.jfzr.redteam.guards.L093_SavepointAutoCommitGuard;
 import org.jfzr.util.InventoryTabIndex;
 
 final class Phase9MarketActivities {
@@ -191,32 +193,40 @@ final class Phase9MarketActivities {
 
   private static boolean tryGiveRewardInventory(
       Connection connection, long owner, String item, int n) throws Exception {
-    Savepoint sp = connection.setSavepoint("p9_mkt_inv");
-    try {
-      RewardInventory.give(connection, owner, item, n);
-      connection.releaseSavepoint(sp);
-      return true;
-    } catch (RewardInventory.Full full) {
-      connection.rollback(sp);
-      connection.releaseSavepoint(sp);
-      return false;
-    }
+    return runGuardedSavepoint(
+        connection,
+        "p9_mkt_inv",
+        () -> RewardInventory.give(connection, owner, item, n),
+        RewardInventory.Full.class::isInstance);
   }
 
   private static boolean tryGiveBridgeInventory(
       Connection connection, long owner, String item, int n) throws Exception {
-    Savepoint sp = connection.setSavepoint("p9_mkt_bridge");
+    return runGuardedSavepoint(
+        connection,
+        "p9_mkt_bridge",
+        () -> HomesteadInventoryBridge.grantItem(
+            connection, owner, item, defaultTabCode(item), "LOW", n),
+        L093_SavepointAutoCommitGuard::isInventoryFullBridgeException);
+  }
+
+  private static boolean runGuardedSavepoint(
+      Connection connection,
+      String savepointName,
+      L093_SavepointAutoCommitGuard.SavepointAction action,
+      Predicate<Throwable> rollbackOnException)
+      throws Exception {
+    boolean initialAutoCommit = connection.getAutoCommit();
+    Throwable primary = null;
     try {
-      HomesteadInventoryBridge.grantItem(connection, owner, item, defaultTabCode(item), "LOW", n);
-      connection.releaseSavepoint(sp);
-      return true;
-    } catch (IllegalArgumentException full) {
-      if (full.getMessage() == null || !full.getMessage().startsWith("INVENTORY_FULL")) {
-        throw full;
-      }
-      connection.rollback(sp);
-      connection.releaseSavepoint(sp);
-      return false;
+      return L093_SavepointAutoCommitGuard.runInRawSavepoint(
+          connection, savepointName, action, rollbackOnException);
+    } catch (Throwable failure) {
+      primary = failure;
+      throw failure;
+    } finally {
+      L093_SavepointAutoCommitGuard.restoreAutoCommitIfDrifted(
+          connection, initialAutoCommit, primary);
     }
   }
 
