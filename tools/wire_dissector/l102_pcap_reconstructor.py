@@ -67,6 +67,7 @@ PCAPNG_EPB_TYPE = 0x00000006
 
 DEFAULT_MAX_OOO_BYTES = 256 * 1024
 DEFAULT_MAX_OOO_SEGMENTS = 128
+NONSTANDARD_HANDSHAKE_HOLD_BYTES = 64 * 1024
 DEFAULT_IDLE_TIMEOUT_MS = 300_000
 IDLE_SWEEP_INTERVAL = 4096
 MAX_PENDING_RTT_PER_OP = 64
@@ -585,6 +586,7 @@ class HalfStream:
     __slots__ = (
         "next_seq",
         "fin_seen",
+        "fin_seq",
         "ooo",
         "ooo_bytes",
         "frame_buf",
@@ -598,6 +600,7 @@ class HalfStream:
     def __init__(self) -> None:
         self.next_seq: int | None = None
         self.fin_seen: bool = False
+        self.fin_seq: int | None = None
         self.ooo: list[tuple[int, int, bytes]] = []  # (seq, ts_ms, payload)
         self.ooo_bytes: int = 0
         self.frame_buf = bytearray()
@@ -623,6 +626,22 @@ class HalfStream:
         self.ooo_bytes = 0
         self.frame_buf.clear()
         self.buf_pos = 0
+        self.fin_seq = None
+
+    def _record_fin_seq(self, seg_fin_seq: int) -> None:
+        if self.fin_seen:
+            return
+        if self.fin_seq is None or seq_diff(seg_fin_seq, self.fin_seq) < 0:
+            self.fin_seq = seg_fin_seq
+
+    def _consume_fin_if_ready(self) -> None:
+        if self.fin_seen or self.fin_seq is None or self.next_seq is None:
+            return
+        diff = seq_diff(self.fin_seq, self.next_seq)
+        if diff <= 0:
+            self.fin_seen = True
+            if diff == 0:
+                self.next_seq = (self.next_seq + 1) & 0xFFFFFFFF
 
     def ingest(
         self,
@@ -646,17 +665,20 @@ class HalfStream:
             elif seq_diff(syn_next, self.next_seq) <= 0:
                 stats.retransmits_dropped += 1
             if not payload:
+                if is_fin:
+                    self._record_fin_seq(syn_next)
+                    self._consume_fin_if_ready()
                 return False, False
             seq = syn_next
 
         if self.next_seq is None:
             self.next_seq = seq
 
+        if is_fin:
+            self._record_fin_seq((seq + len(payload)) & 0xFFFFFFFF)
+
         if not payload:
-            if is_fin and seq_diff(seq, self.next_seq) <= 0:
-                self.fin_seen = True
-                if seq == self.next_seq:
-                    self.next_seq = (self.next_seq + 1) & 0xFFFFFFFF
+            self._consume_fin_if_ready()
             return False, False
 
         rel = seq_diff(seq, self.next_seq)
@@ -666,6 +688,7 @@ class HalfStream:
         if rel <= 0:
             if rel + len(payload) <= 0:
                 stats.retransmits_dropped += 1
+                self._consume_fin_if_ready()
                 return False, False
             if rel < 0:
                 stats.retransmits_dropped += 1
@@ -673,11 +696,9 @@ class HalfStream:
             self.frame_buf.extend(payload)
             self.next_seq = (self.next_seq + len(payload)) & 0xFFFFFFFF
             appended = True
-            if is_fin:
-                self.fin_seen = True
-                self.next_seq = (self.next_seq + 1) & 0xFFFFFFFF
             if self.ooo:
                 self._drain_ooo(stats)
+            self._consume_fin_if_ready()
             return appended, False
 
         # Out-of-order segment: buffer up to bounded limit
@@ -714,6 +735,7 @@ class HalfStream:
             self.last_ts_ms = max(self.last_ts_ms, seg_ts)
         if idx > 0:
             del self.ooo[:idx]
+        self._consume_fin_if_ready()
 
     def _evict_ooo_gap(self, stats: ReconstructStats) -> None:
         """Advance next_seq to earliest buffered OOO segment when cap is exceeded."""
@@ -721,8 +743,22 @@ class HalfStream:
         if not self.ooo:
             return
         self.ooo.sort(key=lambda item: seq_diff(item[0], self.next_seq))
-        self.next_seq = self.ooo[0][0]
+        target_seq = self.ooo[0][0]
+        gap_len = seq_diff(target_seq, self.next_seq)
+        if gap_len > 0:
+            self.stream_offset += gap_len
+        self.next_seq = target_seq
+        if gap_len > 0 and self.cipher is not None and not self.desynced:
+            discarded = self.available_bytes()
+            if discarded > 0:
+                self.stream_offset += discarded
+            self.desynced = True
+            self.frame_buf.clear()
+            self.buf_pos = 0
         self._drain_ooo(stats)
+        if self.desynced:
+            self.frame_buf.clear()
+            self.buf_pos = 0
 
 
 def _try_parse_who_are_you(frame: bytes | bytearray) -> tuple[int, int, int] | None:
@@ -736,6 +772,26 @@ def _try_parse_who_are_you(frame: bytes | bytearray) -> tuple[int, int, int] | N
     if time_tag != WHO_ARE_YOU_TIME_TAG or tail != WHO_ARE_YOU_TAIL:
         return None
     return gst, enc_key, dec_key
+
+
+def _is_possible_who_are_you_prefix(hs: HalfStream) -> bool:
+    """Return True if hs has not yet ruled out starting with a plaintext WhoAreYou frame."""
+    if hs.stream_offset > 0 or hs.desynced:
+        return False
+    avail = hs.available_bytes()
+    if avail == 0:
+        return True
+    pos = hs.buf_pos
+    buf = hs.frame_buf
+    if avail >= 2 and (buf[pos] | (buf[pos + 1] << 8)) != WHO_ARE_YOU_FRAME_LEN:
+        return False
+    if avail >= 4 and (buf[pos + 2] | (buf[pos + 3] << 8)) != HASH_NETSTREAM:
+        return False
+    if avail >= HEADER_LEN and (buf[pos + 4] | (buf[pos + 5] << 8)) != OP_WHO_ARE_YOU:
+        return False
+    if avail >= WHO_ARE_YOU_FRAME_LEN:
+        return _try_parse_who_are_you(buf[pos : pos + WHO_ARE_YOU_FRAME_LEN]) is not None
+    return True
 
 
 def _unwrap_compressed_container(frame: bytearray, catalog: ProtocolCatalog) -> tuple[int, bytes] | None:
@@ -937,6 +993,7 @@ class StreamingPcapReconstructor:
             session.has_data_or_syn = True
 
         hs = session.half_stream_for(src_ep)
+        was_desynced = hs.desynced
         appended, ooo_overflow = hs.ingest(
             seg.seq,
             seg.flags,
@@ -947,11 +1004,12 @@ class StreamingPcapReconstructor:
             self.stats,
         )
         if ooo_overflow:
+            error_code = "TCP_GAP_DESYNC" if (not was_desynced and hs.desynced) else "OOO_BUFFER_OVERFLOW"
             self._emit_anomaly(
                 session,
                 seg.ts_ms,
                 session.direction_for(src_ep),
-                "OOO_BUFFER_OVERFLOW",
+                error_code,
                 hs.stream_offset,
                 b"",
                 output_fp,
@@ -972,6 +1030,22 @@ class StreamingPcapReconstructor:
         if session.expects_whoareyou and not session.handshake_done and session.server_ep is not None:
             if src_ep != session.server_ep:
                 return
+
+        # For non-standard ports, defer initial non-WhoAreYou frames until peer rules out WhoAreYou,
+        # WhoAreYou arrives, hold cap is exceeded, or session closes.
+        if session.server_ep is None and not session.handshake_done:
+            hs = session.half_stream_for(src_ep)
+            peer_ep = session.ep_b if src_ep == session.ep_a else session.ep_a
+            peer_hs = session.half_stream_for(peer_ep)
+            if not _is_possible_who_are_you_prefix(hs):
+                if (
+                    _is_possible_who_are_you_prefix(peer_hs)
+                    and hs.available_bytes() <= NONSTANDARD_HANDSHAKE_HOLD_BYTES
+                ):
+                    return
+                session.handshake_done = True
+                if peer_hs.available_bytes() > 0:
+                    self._pump_half_stream(session, peer_ep, peer_hs.last_ts_ms or ts_ms, output_fp)
 
         handshake_just_done = self._pump_half_stream(session, src_ep, ts_ms, output_fp)
         if handshake_just_done:
@@ -1175,6 +1249,11 @@ class StreamingPcapReconstructor:
         session = self._sessions.pop(key, None)
         if session is None:
             return
+        if session.server_ep is None and not session.handshake_done:
+            session.handshake_done = True
+            for ep, hs in ((session.ep_a, session.stream_a_to_b), (session.ep_b, session.stream_b_to_a)):
+                if not hs.desynced and hs.available_bytes() > 0:
+                    self._pump_half_stream(session, ep, hs.last_ts_ms or session.last_activity_ms, output_fp)
         for ep, hs in ((session.ep_a, session.stream_a_to_b), (session.ep_b, session.stream_b_to_a)):
             if not hs.desynced and hs.available_bytes() > 0:
                 rem = bytes(hs.frame_buf[hs.buf_pos :])
@@ -1348,6 +1427,8 @@ def main(argv: list[str] | None = None) -> int:
         diagram_text = engine.render_diagram()
         if args.diagram_output is not None:
             args.diagram_output.write_text(diagram_text, encoding="utf-8")
+        elif args.output is None:
+            sys.stderr.write(diagram_text)
         else:
             sys.stdout.write(diagram_text)
 
