@@ -2950,6 +2950,274 @@ public final class LoopG11CashShopClosureRegression {
         + "271389657600000000,0,0,1,0,0,0,0,1,0,0,0,1,'','',0,1,'test-sha','test')");
   }
 
+  private static void verifyDiscountCouponPolicyOwnershipAndOrderBindingClosure(Path dir)
+      throws Exception {
+    Path dbPath = dir.resolve("coupon_policy_ownership_order_binding.db");
+    Database db = new Database(dbPath.toString());
+    try {
+      exec(db, "CREATE TABLE account(id INTEGER PRIMARY KEY, login TEXT UNIQUE,"
+          + " cash_point INTEGER NOT NULL DEFAULT 0, bound_cash_point INTEGER NOT NULL DEFAULT 0,"
+          + " banned INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "CREATE TABLE account_vip(account_id INTEGER PRIMARY KEY,"
+          + " vip_step INTEGER NOT NULL DEFAULT 0, membership_expire TEXT DEFAULT '',"
+          + " noble_ticket_expire TEXT DEFAULT '')");
+      exec(db, "CREATE TABLE game_character(id INTEGER PRIMARY KEY, account_id INTEGER,"
+          + " name TEXT, class_id INTEGER NOT NULL DEFAULT 1, level INTEGER NOT NULL DEFAULT 1,"
+          + " gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0,"
+          + " delete_at TEXT, updated_at TEXT)");
+      exec(db, "CREATE TABLE cash_product(product_id TEXT PRIMARY KEY, oid_product INTEGER,"
+          + " item_row_id INTEGER DEFAULT 1, item_id TEXT DEFAULT '',"
+          + " category TEXT DEFAULT '', product_name TEXT DEFAULT '',"
+          + " price_point INTEGER, discount_price INTEGER DEFAULT 0,"
+          + " on_shelf INTEGER DEFAULT 1, is_cash_usable INTEGER DEFAULT 1,"
+          + " is_gold_usable INTEGER DEFAULT 0, usable_class INTEGER DEFAULT 0,"
+          + " min_level INTEGER DEFAULT 0, max_level INTEGER DEFAULT 0,"
+          + " is_buyable_vip INTEGER DEFAULT 0, is_refundable INTEGER DEFAULT 0,"
+          + " item_count INTEGER DEFAULT 1, sale_period_start TEXT DEFAULT '',"
+          + " sale_period_end TEXT DEFAULT '', limit_week TEXT DEFAULT '',"
+          + " limit_time TEXT DEFAULT '', purchase_limit INTEGER DEFAULT 0,"
+          + " account_max_quantity INTEGER DEFAULT 0, purchase_interval INTEGER DEFAULT 0,"
+          + " sold_count INTEGER DEFAULT 0, limit_product_count INTEGER DEFAULT 0)");
+      exec(db, "CREATE TABLE cash_purchase_log(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " account_id INTEGER, character_id INTEGER, product_id TEXT,"
+          + " price_point INTEGER, cash_point_after INTEGER, result TEXT,"
+          + " at TEXT DEFAULT CURRENT_TIMESTAMP)");
+      exec(db, "CREATE TABLE character_cash_storage(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+          + " character_id INTEGER, item_row_id INTEGER, item_id TEXT DEFAULT '',"
+          + " product_id TEXT, status TEXT, tab TEXT, slot_index INTEGER DEFAULT 0,"
+          + " stack_count INTEGER DEFAULT 1, purchase_log_id INTEGER)");
+
+      exec(db, "INSERT INTO account(id,login,cash_point,bound_cash_point,banned) VALUES"
+          + "(1,'CouponOwner',50000,0,0),(2,'CouponOther',50000,0,0)");
+      exec(db, "INSERT INTO game_character(id,account_id,name,class_id,level,gold,dia,delete_at,updated_at) VALUES"
+          + "(101,1,'CharLv30A',1,30,1000,0,NULL,'now'),"
+          + "(102,1,'CharLv30B',1,30,1000,0,NULL,'now'),"
+          + "(201,2,'OtherChar',1,30,1000,0,NULL,'now')");
+
+      long hugeOverflowPrice = (1L << 60) + 1000L;
+      long overIntPrice = (1L << 32) + 1000L;
+      long nearMaxDiv10 = Long.MAX_VALUE / 10L;
+      exec(db, "INSERT INTO cash_product(product_id,oid_product,item_row_id,item_id,category,"
+          + "product_name,price_point,discount_price,on_shelf,is_cash_usable,min_level,max_level,"
+          + "is_refundable,item_count,purchase_limit,account_max_quantity,purchase_interval,"
+          + "sold_count,limit_product_count) VALUES"
+          + "('cp_role_lim',30001,301,'item_role_lim','AVATAR','RoleLim',1000,0,1,1,0,0,0,1,1,0,0,0,0),"
+          + "('cp_acct_lim',30002,302,'item_acct_lim','AVATAR','AcctLim',1000,0,1,1,0,0,0,1,0,1,0,0,0),"
+          + "('cp_cooldown',30003,303,'item_cooldown','AVATAR','Cooldown',1000,0,1,1,0,0,0,1,0,0,7,0,0),"
+          + "('cp_min_lv50',30004,304,'item_min_lv50','AVATAR','MinLv50',1000,0,1,1,50,0,0,1,0,0,0,0,0),"
+          + "('cp_max_lv10',30005,305,'item_max_lv10','AVATAR','MaxLv10',1000,0,1,1,0,10,0,1,0,0,0,0,0),"
+          + "('cp_stock_1',30006,306,'item_stock_1','AVATAR','Stock1',1000,0,1,1,0,0,0,1,0,0,0,0,1),"
+          + "('cp_overflow_mul',30007,307,'item_ovf_mul','AVATAR','OvfMul'," + hugeOverflowPrice + ",0,1,1,0,0,0,1,0,0,0,0,0),"
+          + "('cp_overflow_int',30008,308,'item_ovf_int','AVATAR','OvfInt'," + overIntPrice + ",0,1,1,0,0,0,1,0,0,0,0,0),"
+          + "('cp_overflow_max10',30009,309,'item_ovf_max10','AVATAR','OvfMax10'," + nearMaxDiv10 + ",0,1,1,0,0,0,1,0,0,0,0,0),"
+          + "('cp_refundable',30010,310,'item_refund','AVATAR','Refundable',1000,0,1,1,0,0,1,1,0,0,0,0,5)");
+
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      Session ownerA = makeSession(101, 1L, "CouponOwner");
+      Session ownerB = makeSession(102, 1L, "CouponOwner");
+      Session wrongAccount = makeSession(101, 1L, "CouponOther");
+      long futureMs = System.currentTimeMillis() + 86_400_000L;
+
+      // Seed coupon table via first rejected call or explicit schema creation
+      exec(db, "CREATE TABLE IF NOT EXISTS p12_cashshop_coupon("
+          + "coupon_id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL,"
+          + " target_oid_product INTEGER NOT NULL DEFAULT 0, discount_rate INTEGER NOT NULL DEFAULT 0,"
+          + " expires_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'AVAILABLE',"
+          + " used_at INTEGER NOT NULL DEFAULT 0, used_oid_product INTEGER NOT NULL DEFAULT 0)");
+      exec(db, "INSERT INTO p12_cashshop_coupon(coupon_id,character_id,target_oid_product,"
+          + "discount_rate,expires_at,status) VALUES"
+          + "(801,101,30001,20," + futureMs + ",'AVAILABLE'),"
+          + "(802,101,30001,20," + futureMs + ",'AVAILABLE'),"
+          + "(803,101,30002,20," + futureMs + ",'AVAILABLE'),"
+          + "(804,102,30002,20," + futureMs + ",'AVAILABLE'),"
+          + "(805,101,30003,20," + futureMs + ",'AVAILABLE'),"
+          + "(806,101,30003,20," + futureMs + ",'AVAILABLE'),"
+          + "(807,101,30004,20," + futureMs + ",'AVAILABLE'),"
+          + "(808,101,30005,20," + futureMs + ",'AVAILABLE'),"
+          + "(809,101,30006,20," + futureMs + ",'AVAILABLE'),"
+          + "(810,101,30006,20," + futureMs + ",'AVAILABLE'),"
+          + "(811,101,30010,20," + futureMs + ",'AVAILABLE'),"
+          + "(812,101,30007,20," + futureMs + ",'AVAILABLE'),"
+          + "(813,101,30008,20," + futureMs + ",'AVAILABLE'),"
+          + "(814,101,30009,20," + futureMs + ",'AVAILABLE'),"
+          + "(815,101,30010,25," + futureMs + ",'AVAILABLE'),"
+          + "(816,101,30010,100," + futureMs + ",'AVAILABLE'),"
+          + "(817,101,30010,20," + futureMs + ",'AVAILABLE')");
+
+      // 1. Role purchase_limit=1: first succeeds, second rejected with full rollback
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(801).u32(30001).toByteArray()).get("Result")).intValue() == 0,
+          "0xE700 first purchase within role purchase_limit=1 succeeds");
+      long cashAfterRole1 = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+      long storageAfterRole1 = queryLong(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=101");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(802).u32(30001).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects second coupon purchase exceeding role purchase_limit=1");
+      check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=802")),
+          "role limit rejection preserves second coupon AVAILABLE");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterRole1
+              && queryLong(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=101") == storageAfterRole1,
+          "role limit rejection leaves cash_point and storage count unchanged");
+
+      // 2. Account account_max_quantity=1: first succeeds on char 101, second rejected on char 102
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(803).u32(30002).toByteArray()).get("Result")).intValue() == 0,
+          "0xE700 first purchase within account_max_quantity=1 succeeds");
+      long cashAfterAcct1 = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+      check(((Number) dispatchCashShopOverrides(dao, ownerB, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(804).u32(30002).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects second coupon purchase across account exceeding account_max_quantity=1");
+      check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=804")),
+          "account limit rejection preserves coupon 804 AVAILABLE");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterAcct1
+              && queryLong(db, "SELECT COUNT(*) FROM character_cash_storage WHERE character_id=102") == 0L,
+          "account limit rejection leaves cash_point and char 102 storage unchanged");
+
+      // 3. Purchase cooldown purchase_interval=7: first succeeds, immediate second rejected
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(805).u32(30003).toByteArray()).get("Result")).intValue() == 0,
+          "0xE700 first purchase on purchase_interval=7 succeeds");
+      long cashAfterCd1 = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(806).u32(30003).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects immediate second coupon purchase during 7-day cooldown");
+      check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=806"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterCd1,
+          "cooldown rejection rolls back coupon and cash_point");
+
+      // 4. Level range min_level=50 and max_level=10 reject Lv.30 character
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(807).u32(30004).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects Lv.30 character when min_level=50");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(808).u32(30005).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects Lv.30 character when max_level=10");
+      check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=807"))
+              && "AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=808"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterCd1,
+          "level gate rejections roll back coupons and cash_point");
+
+      // 5. Global stock limit_product_count=1: first increments sold_count to 1, second rejected
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(809).u32(30006).toByteArray()).get("Result")).intValue() == 0,
+          "0xE700 first purchase on limit_product_count=1 succeeds");
+      check(queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='cp_stock_1'") == 1L,
+          "0xE700 atomically increments cash_product.sold_count to 1");
+      long cashAfterStock1 = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(810).u32(30006).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects second coupon purchase when global stock is exhausted");
+      check(queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='cp_stock_1'") == 1L
+              && "AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=810"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterStock1,
+          "sold-out rejection keeps sold_count=1, coupon AVAILABLE, and cash_point unchanged");
+
+      // 6. Session account ownership mismatch rejected with zero state changes
+      long soldBeforeMismatch = queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='cp_refundable'");
+      check(((Number) dispatchCashShopOverrides(dao, wrongAccount, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(811).u32(30010).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects mismatched session account login");
+      check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=811"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterStock1
+              && queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='cp_refundable'") == soldBeforeMismatch,
+          "ownership mismatch leaves coupon, cash_point, and sold_count untouched");
+
+      // 7. Discounted price overflow protection (both via 0xE700 and direct useDiscountCouponInTx)
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(812).u32(30007).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects multiplication-overflow price_point ((1<<60)+1000)");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(813).u32(30008).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects >Integer.MAX_VALUE price_point ((1<<32)+1000)");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(814).u32(30009).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects Long.MAX_VALUE/10 price_point");
+      var inTxMethod = Class.forName("org.jfzr.feature.P12EntitlementTransactions")
+          .getDeclaredMethod("useDiscountCouponInTx",
+              Connection.class, int.class, long.class, long.class, String.class, long.class);
+      inTxMethod.setAccessible(true);
+      boolean directOverflowRejected = false;
+      try (Connection conn = db.open()) {
+        inTxMethod.invoke(null, conn, 101, 812L, 30007L, "CouponOwner", System.currentTimeMillis());
+      } catch (java.lang.reflect.InvocationTargetException wrapped) {
+        directOverflowRejected = wrapped.getCause() instanceof P12WaveStateDao.BusinessRejectionException;
+      }
+      check(directOverflowRejected,
+          "direct useDiscountCouponInTx throws BusinessRejectionException on overflow price_point");
+      check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=812"))
+              && "AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=813"))
+              && "AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=814"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashAfterStock1,
+          "overflow rejections preserve coupons AVAILABLE and cash_point unchanged");
+
+      // 8. Order binding & end-to-end cancelPurchase refund + sold_count decrement + rebate void
+      long cashBeforeRefundable = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(815).u32(30010).toByteArray()).get("Result")).intValue() == 0,
+          "0xE700 refundable product purchase with 25% coupon succeeds (pays 750)");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeRefundable - 750L,
+          "0xE700 deducts exact discounted price 750");
+      check(queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='cp_refundable'") == 1L,
+          "0xE700 increments sold_count to 1 on refundable product");
+      long storageId = queryLong(db, "SELECT id FROM character_cash_storage"
+          + " WHERE character_id=101 AND product_id='cp_refundable' AND status='STORED'");
+      long purchaseLogId = queryLong(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=?", storageId);
+      check(storageId > 0L && purchaseLogId > 0L,
+          "0xE700 writes non-null purchase_log_id onto character_cash_storage");
+      check(queryLong(db, "SELECT paid_cash_point FROM cash_purchase_log WHERE id=?", purchaseLogId) == 750L
+              && queryLong(db, "SELECT paid_bound_cash_point FROM cash_purchase_log WHERE id=?", purchaseLogId) == 0L,
+          "0xE700 records paid_cash_point=750 and paid_bound_cash_point=0 on cash_purchase_log");
+      check(queryLong(db, "SELECT cash_cost FROM cash_purchase_order_meta WHERE storage_id=? AND purchase_log_id=?",
+              storageId, purchaseLogId) == 750L
+              && queryLong(db, "SELECT bound_cost FROM cash_purchase_order_meta WHERE storage_id=? AND purchase_log_id=?",
+              storageId, purchaseLogId) == 0L,
+          "0xE700 writes matching cash_purchase_order_meta row with cash_cost=750, bound_cost=0");
+      check("PENDING".equals(queryString(db,
+              "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", purchaseLogId)),
+          "0xE700 binds PENDING rebate ledger row to purchase_log_id");
+
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_CANCEL_PURCHASE,
+              new PacketWriter().u64(storageId).toByteArray()).get("Result")).intValue() == 0,
+          "0x5706 CashShopStore.cancelPurchase succeeds for 0xE700 coupon order");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeRefundable,
+          "cancelPurchase refunds exact discounted paid amount (750)");
+      check(queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='cp_refundable'") == 0L,
+          "cancelPurchase decrements cash_product.sold_count back to 0");
+      check("REVOKED".equals(queryString(db,
+              "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=?", purchaseLogId))
+              && queryLong(db, "SELECT rebate_points FROM p12_cashshop_point_ledger WHERE purchase_log_id=?",
+                  purchaseLogId) == 0L,
+          "cancelPurchase revokes PENDING point rebate bound to purchase_log_id");
+
+      // 9. Preserved contracts: 100% discount 1-cash floor, replay rejection, insufficient balance rollback
+      long cashBeforeFloor = queryLong(db, "SELECT cash_point FROM account WHERE id=1");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(816).u32(30010).toByteArray()).get("Result")).intValue() == 0,
+          "0xE700 100% discount coupon succeeds with 1-cash minimum floor");
+      check(queryLong(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeFloor - 1L
+              && queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='cp_refundable'") == 1L,
+          "0xE700 100% discount deducts 1 cash and increments sold_count");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(816).u32(30010).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects replay of consumed coupon 816");
+      exec(db, "UPDATE account SET cash_point=100 WHERE id=1");
+      check(((Number) dispatchCashShopOverrides(dao, ownerA, P12EconomyService.OP_CASHSHOP_USE_COUPON,
+              new PacketWriter().u32(817).u32(30010).toByteArray()).get("Result")).intValue() == 1,
+          "0xE700 rejects when balance is below discounted price");
+      check("AVAILABLE".equals(queryString(db, "SELECT status FROM p12_cashshop_coupon WHERE coupon_id=817"))
+              && queryLong(db, "SELECT cash_point FROM account WHERE id=1") == 100L
+              && queryLong(db, "SELECT sold_count FROM cash_product WHERE product_id='cp_refundable'") == 1L,
+          "insufficient balance rolls back coupon status, cash_point, and sold_count atomically");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      P12EconomyService.clearArbitrageCache(db);
+      db.close();
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("jfzr-g11-cashshop-closure-");
     Path dbPath = dir.resolve("closure.db");
@@ -2957,6 +3225,14 @@ public final class LoopG11CashShopClosureRegression {
     Database db = new Database(dbPath.toString());
     Database unifiedDb = new Database(unifiedDbPath.toString());
     try {
+      if (args != null && args.length > 0 && "--coupon-only".equals(args[0])) {
+        seedSchema(db);
+        P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+        seedExtendedClosureSchema(db);
+        verifyDiscountCouponPolicyOwnershipAndOrderBindingClosure(dir);
+        System.out.printf("{\"loopG11CouponClosureAssertions\":%d,\"status\":\"PASS\"}%n", assertions);
+        return;
+      }
       seedSchema(db);
       P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
       verifySoulQuotaClosure(dbPath, db, dao);
@@ -2978,6 +3254,7 @@ public final class LoopG11CashShopClosureRegression {
       verifyBattlePassDirectOfferWhitelist(dir);
       verifyOrderBoundRefundAndRebateVoidClosure(dir);
       verifyDirectPurchaseGuardParityAndAccountBoostStacking(dir);
+      verifyDiscountCouponPolicyOwnershipAndOrderBindingClosure(dir);
 
       seedUnifiedPrecheckSchema(unifiedDb);
       verifyUnifiedPrecheckAndBatchConstraints(unifiedDb);

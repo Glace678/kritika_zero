@@ -2157,25 +2157,52 @@ final class P12EntitlementTransactions {
       long price,
       long cashPointAfter)
       throws SQLException {
+    return logCashPurchaseInTx(
+        connection, accountId, characterId, productId, price, cashPointAfter, -1L, -1L);
+  }
+
+  private static long logCashPurchaseInTx(
+      Connection connection,
+      long accountId,
+      int characterId,
+      String productId,
+      long price,
+      long cashPointAfter,
+      long paidCashPoint,
+      long paidBoundCashPoint)
+      throws SQLException {
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return 0L;
     }
     Set<String> cols = CashCatalogQueries.loadTableColumns(connection, "cash_purchase_log");
+    boolean hasSplit =
+        paidCashPoint >= 0L
+            && paidBoundCashPoint >= 0L
+            && cols.contains("paid_cash_point")
+            && cols.contains("paid_bound_cash_point");
     boolean hasAt = cols.contains("at");
     String sql =
-        hasAt
-            ? "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-                + " cash_point_after, result, at) VALUES(?, ?, ?, ?, ?, 'OK', ?)"
-            : "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
-                + " cash_point_after, result) VALUES(?, ?, ?, ?, ?, 'OK')";
+        "INSERT INTO cash_purchase_log(account_id, character_id, product_id, price_point,"
+            + " cash_point_after, result"
+            + (hasSplit ? ", paid_cash_point, paid_bound_cash_point" : "")
+            + (hasAt ? ", at" : "")
+            + ") VALUES(?, ?, ?, ?, ?, 'OK'"
+            + (hasSplit ? ", ?, ?" : "")
+            + (hasAt ? ", ?" : "")
+            + ")";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, characterId);
-      stmt.setString(3, productId);
-      stmt.setLong(4, price);
-      stmt.setLong(5, cashPointAfter);
+      int idx = 1;
+      stmt.setLong(idx++, accountId);
+      stmt.setInt(idx++, characterId);
+      stmt.setString(idx++, productId);
+      stmt.setLong(idx++, price);
+      stmt.setLong(idx++, cashPointAfter);
+      if (hasSplit) {
+        stmt.setLong(idx++, paidCashPoint);
+        stmt.setLong(idx++, paidBoundCashPoint);
+      }
       if (hasAt) {
-        stmt.setString(6, DailyGrants.now().format(LOG_TS_FORMAT));
+        stmt.setString(idx, DailyGrants.now().format(LOG_TS_FORMAT));
       }
       stmt.executeUpdate();
     }
@@ -2723,6 +2750,15 @@ final class P12EntitlementTransactions {
 
   static boolean useDiscountCouponAtomic(
       P12WaveStateDao stateDao, int characterId, long couponId, long targetOidProduct) {
+    return useDiscountCouponAtomic(stateDao, characterId, couponId, targetOidProduct, null);
+  }
+
+  static boolean useDiscountCouponAtomic(
+      P12WaveStateDao stateDao,
+      int characterId,
+      long couponId,
+      long targetOidProduct,
+      String expectedAccount) {
     if (stateDao == null
         || characterId <= 0
         || couponId <= 0L
@@ -2731,18 +2767,28 @@ final class P12EntitlementTransactions {
     }
     ensureCouponSchema(stateDao);
     ensurePointLedgerSchema(stateDao);
+    CashShopStore.ensureOrderBindingSchema(stateDao);
     long now = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(
           true,
           connection ->
-              useDiscountCouponInTx(connection, characterId, couponId, targetOidProduct, now));
+              useDiscountCouponInTx(
+                  connection, characterId, couponId, targetOidProduct, expectedAccount, now));
     } catch (BusinessRejectionException rejected) {
       return false;
     }
   }
 
   private record HeldCouponRow(long allowedOid, int discountRate, long expiresAt, String status) {}
+
+  private record CouponProductPolicy(
+      int minLevel,
+      int maxLevel,
+      long rawPricePoint,
+      long rawDiscountPrice,
+      boolean hasSoldCount,
+      boolean hasLimitProductCount) {}
 
   private static HeldCouponRow loadHeldCouponInTx(
       Connection connection, int characterId, long couponId) throws SQLException {
@@ -2762,13 +2808,19 @@ final class P12EntitlementTransactions {
     }
   }
 
-  private static boolean useDiscountCouponInTx(
-      Connection connection, int characterId, long couponId, long targetOidProduct, long now)
+  static boolean useDiscountCouponInTx(
+      Connection connection,
+      int characterId,
+      long couponId,
+      long targetOidProduct,
+      String expectedAccount,
+      long now)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "account")
         || !TradeModels.tableExists(connection, "game_character")
         || !TradeModels.tableExists(connection, "cash_product")
-        || !TradeModels.tableExists(connection, "character_cash_storage")) {
+        || !TradeModels.tableExists(connection, "character_cash_storage")
+        || !TradeModels.tableExists(connection, "cash_purchase_log")) {
       throw new BusinessRejectionException("Economy tables unavailable");
     }
     HeldCouponRow coupon = loadHeldCouponInTx(connection, characterId, couponId);
@@ -2788,21 +2840,141 @@ final class P12EntitlementTransactions {
       throw new BusinessRejectionException("Discount coupon requires target product");
     }
     BuyerIdentity buyer = P12EntitlementCatalogGuard.resolveBuyer(connection, characterId);
+    verifySessionAccountOwnershipInTx(connection, buyer.accountId(), expectedAccount);
     FeatureDb.Product product =
         CashCatalogQueries.queryProductDetail(
             connection, buyer.accountId(), buyer.classId(), effectiveOid);
     if (product == null || product.isCashUsable() == 0) {
       throw new BusinessRejectionException("Discount coupon target product unavailable");
     }
+    CouponProductPolicy policy = loadCouponProductPolicyInTx(connection, product);
+    enforceCouponCatalogPolicyInTx(connection, buyer, characterId, product, policy);
     long catalogPrice =
-        CashShopCatalogPolicy.resolveEffectivePrice(product.price(), product.discountPrice());
-    if (catalogPrice <= 0L) {
+        CashShopCatalogPolicy.resolveEffectivePrice(
+            policy.rawPricePoint(), policy.rawDiscountPrice());
+    long discountedPrice = computeDiscountedCouponPrice(catalogPrice, coupon.discountRate());
+    reserveCouponProductStockInTx(connection, product, policy);
+    settleAndDeliverDiscountCouponInTx(
+        connection,
+        buyer.accountId(),
+        characterId,
+        couponId,
+        effectiveOid,
+        product,
+        discountedPrice,
+        now);
+    return true;
+  }
+
+  private static CouponProductPolicy loadCouponProductPolicyInTx(
+      Connection connection, FeatureDb.Product product) throws SQLException {
+    Set<String> cols = CashCatalogQueries.loadTableColumns(connection, "cash_product");
+    String minLevelExpr = cols.contains("min_level") ? "COALESCE(min_level, 0)" : "0";
+    String maxLevelExpr = cols.contains("max_level") ? "COALESCE(max_level, 0)" : "0";
+    String priceExpr = cols.contains("price_point") ? "COALESCE(price_point, 0)" : "0";
+    String discountExpr = cols.contains("discount_price") ? "COALESCE(discount_price, 0)" : "0";
+    String sql =
+        "SELECT "
+            + minLevelExpr
+            + ", "
+            + maxLevelExpr
+            + ", "
+            + priceExpr
+            + ", "
+            + discountExpr
+            + " FROM cash_product WHERE product_id = ? LIMIT 1";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setString(1, product.productId());
+      try (ResultSet rows = stmt.executeQuery()) {
+        if (!rows.next()) {
+          throw new BusinessRejectionException("Discount coupon target product unavailable");
+        }
+        return new CouponProductPolicy(
+            rows.getInt(1),
+            rows.getInt(2),
+            rows.getLong(3),
+            rows.getLong(4),
+            cols.contains("sold_count"),
+            cols.contains("limit_product_count"));
+      }
+    }
+  }
+
+  private static void enforceCouponCatalogPolicyInTx(
+      Connection connection,
+      BuyerIdentity buyer,
+      int characterId,
+      FeatureDb.Product product,
+      CouponProductPolicy policy)
+      throws SQLException {
+    if (!CashShopCatalogPolicy.withinLevelRange(
+        buyer.level(), buyer.hasLevelColumn(), policy.minLevel(), policy.maxLevel())) {
+      throw new BusinessRejectionException("Character level out of product range");
+    }
+    CashShopCatalogPolicy.CooldownResult cooldown =
+        CashShopCatalogPolicy.evaluatePurchaseCooldown(
+            connection,
+            buyer.accountId(),
+            characterId,
+            product.productId(),
+            product.purchaseInterval(),
+            DailyGrants.now());
+    if (!cooldown.allowed()) {
+      throw new BusinessRejectionException("Product purchase cooldown active");
+    }
+    if (!CashShopCatalogPolicy.withinPurchaseLimits(
+        connection,
+        buyer.accountId(),
+        characterId,
+        product.productId(),
+        product.limit(),
+        product.accountMaxQuantity())) {
+      throw new BusinessRejectionException("Product purchase limit reached");
+    }
+  }
+
+  static long computeDiscountedCouponPrice(long catalogPrice, int discountRate) {
+    if (catalogPrice <= 0L || discountRate < 0 || discountRate > 100) {
       throw new BusinessRejectionException("Invalid discount coupon target price");
     }
-    long discountedPrice = Math.max(1L, (catalogPrice * (100L - coupon.discountRate())) / 100L);
-    settleAndDeliverDiscountCouponInTx(
-        connection, buyer.accountId(), characterId, couponId, effectiveOid, product, discountedPrice, now);
-    return true;
+    long keepRate = 100L - discountRate;
+    long discountedPrice;
+    try {
+      long scaled = Math.multiplyExact(catalogPrice, keepRate);
+      discountedPrice = Math.max(1L, scaled / 100L);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException("Discounted coupon price overflow");
+    }
+    if (catalogPrice > Integer.MAX_VALUE || discountedPrice > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException("Discounted coupon price exceeds limit");
+    }
+    return discountedPrice;
+  }
+
+  private static void reserveCouponProductStockInTx(
+      Connection connection, FeatureDb.Product product, CouponProductPolicy policy)
+      throws SQLException {
+    int limitCount = product.limitProductCount();
+    if (limitCount < 0 || (limitCount > 0 && !policy.hasSoldCount())) {
+      throw new BusinessRejectionException("Product stock tracking unavailable");
+    }
+    if (!policy.hasSoldCount()) {
+      return;
+    }
+    if (policy.hasLimitProductCount()) {
+      if (!CashShopCatalogPolicy.reserveGlobalStock(connection, product.productId())) {
+        throw new BusinessRejectionException("Product sold out");
+      }
+      return;
+    }
+    String sql =
+        "UPDATE cash_product SET sold_count = COALESCE(sold_count, 0) + 1 WHERE product_id = ?";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setString(1, product.productId());
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Product sold out");
+      }
+    }
   }
 
   private static void settleAndDeliverDiscountCouponInTx(
@@ -2825,25 +2997,45 @@ final class P12EntitlementTransactions {
         debitOffer,
         balanceAfter);
     markCouponUsedInTx(connection, characterId, couponId, effectiveOid, now);
+    long purchaseLogId =
+        logCashPurchaseInTx(
+            connection,
+            accountId,
+            characterId,
+            product.productId(),
+            discountedPrice,
+            balanceAfter,
+            discountedPrice,
+            0L);
+    if (purchaseLogId <= 0L) {
+      throw new BusinessRejectionException("Purchase log unavailable");
+    }
     String rewardItemId =
         product.itemId() != null && !product.itemId().isBlank()
             ? product.itemId()
             : product.productId();
     long fallbackItemRowId = product.itemRowId() > 0L ? product.itemRowId() : effectiveOid;
-    CashShopStore.grantStorageRewardInTx(
+    long storageId =
+        CashShopStore.grantStorageRewardInTx(
+            connection,
+            characterId,
+            fallbackItemRowId,
+            rewardItemId,
+            product.productId(),
+            Math.max(1, product.itemCount()),
+            purchaseLogId);
+    CashShopStore.insertOrderMetaInTx(
         connection,
+        storageId,
+        purchaseLogId,
+        accountId,
         characterId,
-        fallbackItemRowId,
-        rewardItemId,
         product.productId(),
-        Math.max(1, product.itemCount()));
-    long purchaseLogId =
-        logCashPurchaseInTx(
-            connection, accountId, characterId, product.productId(), discountedPrice, balanceAfter);
-    if (purchaseLogId > 0L && discountedPrice > 0L) {
-      recordPointRebateInTx(
-          connection, purchaseLogId, accountId, characterId, effectiveOid, discountedPrice, now);
-    }
+        (int) discountedPrice,
+        (int) discountedPrice,
+        0);
+    recordPointRebateInTx(
+        connection, purchaseLogId, accountId, characterId, effectiveOid, discountedPrice, now);
   }
 
   private static void markCouponUsedInTx(
