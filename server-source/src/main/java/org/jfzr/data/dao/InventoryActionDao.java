@@ -526,14 +526,105 @@ public final class InventoryActionDao {
         hasSerialHi
             ? "((v.item_serial & 4294967295) | (COALESCE(v.item_serial_hi, 0) << 32))"
             : "(v.item_serial & 4294967295)";
+    String escrowExcludes =
+        buildActiveEscrowExcludeSql(
+            connection,
+            "p12_equipment_given_name.character_id",
+            "p12_equipment_given_name.item_serial");
     String sql =
         "DELETE FROM p12_equipment_given_name WHERE character_id = ? AND NOT EXISTS ("
             + "SELECT 1 FROM character_inventory v "
             + "WHERE v.character_id = p12_equipment_given_name.character_id "
             + "AND "
             + serialExpr
-            + " = p12_equipment_given_name.item_serial)";
+            + " = p12_equipment_given_name.item_serial)"
+            + escrowExcludes;
     execUpdate(connection, sql, characterId);
+  }
+
+  public static String buildActiveEscrowExcludeSql(
+      Connection connection, String ownerExpr, String serialExpr) throws SQLException {
+    StringBuilder sql = new StringBuilder();
+    appendRecoveryAndBuybackExcludes(connection, sql, ownerExpr, serialExpr);
+    appendMarketplaceEscrowExcludes(connection, sql, ownerExpr, serialExpr);
+    return sql.toString();
+  }
+
+  private static void appendRecoveryAndBuybackExcludes(
+      Connection connection, StringBuilder sql, String ownerExpr, String serialExpr)
+      throws SQLException {
+    if (TradeModels.tableExists(connection, "p14_salvage_recovery")) {
+      boolean hasHi =
+          TradeModels.columnExists(connection, "p14_salvage_recovery", "item_serial_hi");
+      String salvageSerial =
+          hasHi
+              ? "((r.item_serial & 4294967295) | (COALESCE(r.item_serial_hi, 0) << 32))"
+              : "(r.item_serial & 4294967295)";
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM p14_salvage_recovery r WHERE r.character_id = ")
+          .append(ownerExpr)
+          .append(" AND ")
+          .append(salvageSerial)
+          .append(" = ")
+          .append(serialExpr)
+          .append(')');
+    }
+    if (TradeModels.tableExists(connection, "track2_merchant_sale")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM track2_merchant_sale m WHERE m.owner = ")
+          .append(ownerExpr)
+          .append(" AND m.was_full = 1 AND ")
+          .append("((m.serial_lo & 4294967295) | (COALESCE(m.serial_hi, 0) << 32)) = ")
+          .append(serialExpr)
+          .append(')');
+    }
+  }
+
+  private static void appendMarketplaceEscrowExcludes(
+      Connection connection, StringBuilder sql, String ownerExpr, String serialExpr)
+      throws SQLException {
+    if (TradeModels.tableExists(connection, "mail_attachments")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM mail_attachments ma WHERE ma.state = 'HELD'")
+          .append(" AND (ma.item_uid = ")
+          .append(serialExpr)
+          .append(" OR ma.origin_uid = ")
+          .append(serialExpr)
+          .append("))");
+    }
+    if (TradeModels.tableExists(connection, "trade_escrow_items")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM trade_escrow_items te WHERE te.owner_id = ")
+          .append(ownerExpr)
+          .append(" AND te.state = 'HELD' AND (te.item_uid = ")
+          .append(serialExpr)
+          .append(" OR te.origin_uid = ")
+          .append(serialExpr)
+          .append("))");
+    }
+    if (TradeModels.tableExists(connection, "auction_listings")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM auction_listings al WHERE al.seller_id = ")
+          .append(ownerExpr)
+          .append(" AND al.status = 'ACTIVE' AND (al.item_uid = ")
+          .append(serialExpr)
+          .append(" OR al.origin_uid = ")
+          .append(serialExpr)
+          .append("))");
+    }
+    if (TradeModels.tableExists(connection, "economy_auction_escrow")) {
+      sql.append(" AND NOT EXISTS (SELECT 1 FROM economy_auction_escrow ae WHERE ae.seller = ")
+          .append(ownerExpr)
+          .append(" AND (ae.item_uid = ")
+          .append(serialExpr)
+          .append(" OR ae.origin_uid = ")
+          .append(serialExpr)
+          .append("))");
+    }
+  }
+
+  public static boolean allActiveEscrowTablesExist(Connection connection) throws SQLException {
+    return TradeModels.tableExists(connection, "p14_salvage_recovery")
+        && TradeModels.tableExists(connection, "track2_merchant_sale")
+        && TradeModels.tableExists(connection, "mail_attachments")
+        && TradeModels.tableExists(connection, "trade_escrow_items")
+        && TradeModels.tableExists(connection, "auction_listings")
+        && TradeModels.tableExists(connection, "economy_auction_escrow");
   }
 
   public static CashOptionTarget applyCashOptionStatusInTx(
