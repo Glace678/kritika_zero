@@ -630,7 +630,7 @@ final class PvpMatchStore {
         return new JoinOutcome(true, "OK", "PLAYING".equals(row.state()) && seat.listType() == 1);
       }
     }
-    if (!allowSystemRoom && isSystemManagedRoom(row)) {
+    if (!allowSystemRoom && isGenericJoinBlocked(row, watch)) {
       return new JoinOutcome(false, "FAIL", false);
     }
     boolean playing = "PLAYING".equals(row.state());
@@ -660,10 +660,14 @@ final class PvpMatchStore {
     return new JoinOutcome(true, "OK", false);
   }
 
-  private static boolean isSystemManagedRoom(JoinRoomRow row) {
-    if (row.isRanked()) {
+  private static boolean isGenericJoinBlocked(JoinRoomRow row, boolean watch) {
+    if (isDedicatedProtocolRoom(row)) {
       return true;
     }
+    return row.isRanked() && !watch;
+  }
+
+  private static boolean isDedicatedProtocolRoom(JoinRoomRow row) {
     String mode = row.mode();
     return PvpMatchService.MODE_TOURN_PRELIM.equals(mode)
         || PvpMatchService.MODE_TOURN_FINALS.equals(mode)
