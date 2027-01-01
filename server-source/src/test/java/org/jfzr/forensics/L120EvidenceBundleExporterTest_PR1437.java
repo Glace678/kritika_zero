@@ -32,11 +32,13 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
   public static void main(String[] args) throws Exception {
     testExactMultiStepDecayWindowAndHardSignalReplay();
     testScoreAndIntegrityTamperingDetection();
+    testFourSectionSingleCharTamperingPinpointing();
+    testHmacFailClosedAndInjectionAndParserGuardrails();
     testThresholdDriftDetectionRelaxedAndStrict();
     testSingleEvidenceIsolationRiskAndMitigations();
     testLegacyDbMissingWeightExactAndAmbiguousDegradation();
     testSingleCaseExportAndReplayLatencyBudget();
-    System.out.println("L120EvidenceBundleExporterTest_PR1437: ALL 6 TEST SUITES PASSED");
+    System.out.println("L120EvidenceBundleExporterTest_PR1437: ALL 8 TEST SUITES PASSED");
   }
 
   /** 用例 1：多步指数衰减 + 滑窗违规保底 + 硬信号组合案件 100% 离线复现（误差 <= 1e-9）。 */
@@ -126,6 +128,156 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     assertTrue(forgedReport.integrityValid(), "重新签名的伪造包哈希本身合法");
     assertFalse(forgedReport.replayMatched(), "离线重放必须检出伪造的 recordedScore/recordedVerdict");
     assertTrue(forgedReport.maxScoreDelta() > 29.0, "应检出约 30 分偏差");
+  }
+
+  /** 用例 2.1：四类关键节（时间/分数/信号/策略）与交叉证据节单字符篡改 100% 检出并精确归因。 */
+  private static void testFourSectionSingleCharTamperingPinpointing() {
+    Policy policy = new Policy(25.0, 55.0, 80.0, 100.0, 20000.0, 600_000L, 3, 6);
+    PolicySnapshot snapshot = PolicySnapshot.fromEnginePolicy("policy-4sec-v1", policy);
+    FairPlayEnforcementEngine engine = new FairPlayEnforcementEngine(policy);
+    long owner = 100021L;
+    Decision d1 = engine.assessMonotonic(owner, 1_000L, new Signal(Signal.Kind.SPEED, 34, 15.2, 10.0, false));
+    Decision d2 = engine.assessMonotonic(owner, 5_000L, new Signal(Signal.Kind.DAMAGE, 65, 900.0, 500.0, false));
+    List<CrossEvidenceItem> cross =
+        List.of(new CrossEvidenceItem("L117_COMBAT", 5_000L, "轨迹异常校验命中", "abc123"));
+    String bundleJson =
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
+            "CASE-4SEC-001", owner, 200_000L, snapshot, List.of(d1, d2), cross, TEST_HMAC_KEY);
+
+    assertSectionSingleCharTamper(
+        bundleJson, "\"exportedAt\":200000", "\"exportedAt\":200001", "header", policy, "header 时间单字符篡改");
+    assertSectionSingleCharTamper(
+        bundleJson, "\"at\":1000", "\"at\":1001", "signals", policy, "signals 时间单字符篡改");
+    assertSectionSingleCharTamper(
+        bundleJson, "\"recordedScore\":34.0", "\"recordedScore\":34.1", "signals", policy, "signals 分数单字符篡改");
+    assertSectionSingleCharTamper(
+        bundleJson, "\"weight\":34", "\"weight\":35", "signals", policy, "signals 权重单字符篡改");
+    assertSectionSingleCharTamper(
+        bundleJson, "\"observed\":15.2", "\"observed\":15.3", "signals", policy, "signals 观测值单字符篡改");
+    assertSectionSingleCharTamper(
+        bundleJson, "\"suspend\":100.0", "\"suspend\":101.0", "policySnapshot", policy, "policySnapshot 阈值单字符篡改");
+    assertSectionSingleCharTamper(
+        bundleJson, "\"halfLifeMs\":20000.0", "\"halfLifeMs\":20001.0", "policySnapshot", policy, "policySnapshot 半衰期单字符篡改");
+    assertSectionSingleCharTamper(
+        bundleJson, "\"digest\":\"abc123\"", "\"digest\":\"abc124\"", "crossEvidence", policy, "crossEvidence 摘要单字符篡改");
+  }
+
+  private static void assertSectionSingleCharTamper(
+      String bundleJson,
+      String target,
+      String replacement,
+      String expectedSection,
+      Policy policy,
+      String label) {
+    String tampered = replaceOnce(bundleJson, target, replacement);
+    VerificationReport report =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(tampered, TEST_HMAC_KEY, policy);
+    assertFalse(report.integrityValid(), label + ": integrityValid 必须为 false");
+    assertFalse(report.replayMatched(), label + ": replayMatched 必须为 false");
+    assertEquals(ReplayConfidence.INVALID_INTEGRITY, report.replayConfidence(), label + ": 应为 INVALID_INTEGRITY");
+    assertTrue(report.tamperedSections().contains(expectedSection), label + ": 应精确定位 " + expectedSection);
+    for (String other : List.of("header", "policySnapshot", "signals", "crossEvidence")) {
+      if (!other.equals(expectedSection)) {
+        assertFalse(report.tamperedSections().contains(other), label + ": 不应误报 " + other);
+      }
+    }
+  }
+
+  /** 用例 2.2：HMAC fail-closed、顶层/integrity 注入键与 Canonical JSON 解析器防线。 */
+  private static void testHmacFailClosedAndInjectionAndParserGuardrails() {
+    Policy policy = Policy.standard();
+    PolicySnapshot snapshot = PolicySnapshot.fromEnginePolicy("std-guard-v1", policy);
+    FairPlayEnforcementEngine engine = new FairPlayEnforcementEngine(policy);
+    long owner = 100022L;
+    Decision d1 = engine.assessMonotonic(owner, 5_000L, new Signal(Signal.Kind.DAMAGE, 65, 900.0, 500.0, false));
+    String signedJson =
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
+            "CASE-GUARD-001", owner, 10_000L, snapshot, List.of(d1), List.of(), TEST_HMAC_KEY);
+
+    // 1. 篡改 hmacSha256 为全 f 且 hmacKey=null -> 必须 fail-closed
+    String forgedHmacJson = replaceHmacWithAllF(signedJson);
+    VerificationReport tamperedNoKey =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(forgedHmacJson, (byte[]) null, policy);
+    assertFalse(tamperedNoKey.integrityValid(), "篡改 HMAC 且无密钥必须 fail-closed");
+    assertFalse(tamperedNoKey.hmacVerified(), "hmacVerified 必须为 false");
+    assertFalse(tamperedNoKey.replayMatched(), "不得执行或通过重放");
+    assertTrue(tamperedNoKey.tamperedSections().contains("hmacSha256"), "应标记 hmacSha256 受损");
+
+    // 2. 合法签章包不传密钥或传空密钥 -> 必须 fail-closed
+    VerificationReport signedNoKey = L120EvidenceBundleExporter_WT6.verifyAndReplay(signedJson);
+    assertFalse(signedNoKey.integrityValid(), "合法签章包无参无密钥校验必须 fail-closed");
+    assertFalse(signedNoKey.hmacVerified(), "无密钥时 hmacVerified 必须为 false");
+    assertFalse(signedNoKey.replayMatched(), "无密钥时不得通过重放");
+    assertTrue(signedNoKey.tamperedSections().contains("hmacSha256"), "应标记 hmacSha256");
+
+    VerificationReport signedEmptyKey =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(signedJson, new byte[0], policy);
+    assertFalse(signedEmptyKey.integrityValid(), "合法签章包空密钥数组必须 fail-closed");
+    assertTrue(signedEmptyKey.tamperedSections().contains("hmacSha256"), "空密钥应标记 hmacSha256");
+
+    // 3. 无签章包显式传密钥 -> 必须 fail-closed；不传密钥保持兼容
+    String unsignedJson =
+        L120EvidenceBundleExporter_WT6.exportFromDecisions(
+            "CASE-UNSIGNED-001", owner, 10_000L, snapshot, List.of(d1), List.of(), null);
+    VerificationReport unsignedWithKey =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(unsignedJson, TEST_HMAC_KEY, policy);
+    assertFalse(unsignedWithKey.integrityValid(), "无签章包显式传密钥必须 fail-closed");
+    assertTrue(unsignedWithKey.tamperedSections().contains("hmacSha256"), "缺签章应标记 hmacSha256");
+    assertTrue(L120EvidenceBundleExporter_WT6.verifyAndReplay(unsignedJson).integrityValid(), "无签章包无密钥保持兼容");
+
+    // 4. 顶层注入未知键、integrity 注入未知键、sectionHashes 注入未知键 -> 带正确密钥也必须拒绝
+    String topInjected = "{\"forgedNote\":\"innocent\"," + signedJson.substring(1);
+    VerificationReport topReport =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(topInjected, TEST_HMAC_KEY, policy);
+    assertFalse(topReport.integrityValid(), "顶层注入 forgedNote 必须拒绝");
+    assertFalse(topReport.replayMatched(), "顶层注入不得通过重放");
+    assertTrue(topReport.tamperedSections().contains("integrity"), "顶层注入应标记 integrity");
+
+    String integrityInjected =
+        replaceOnce(signedJson, "\"chainHash\":", "\"extra\":\"1\",\"chainHash\":");
+    VerificationReport integrityReport =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(integrityInjected, TEST_HMAC_KEY, policy);
+    assertFalse(integrityReport.integrityValid(), "integrity 注入 extra 必须拒绝");
+    assertTrue(integrityReport.tamperedSections().contains("integrity"), "integrity 注入应标记 integrity");
+
+    String sectionHashesInjected =
+        replaceOnce(signedJson, "\"sectionHashes\":{", "\"sectionHashes\":{\"ghost\":\"00\",");
+    VerificationReport sectionHashReport =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(sectionHashesInjected, TEST_HMAC_KEY, policy);
+    assertFalse(sectionHashReport.integrityValid(), "sectionHashes 注入未知键必须拒绝");
+
+    // 5. 重复 JSON 键、超过 32 层嵌套与超限体积 -> 安全返回 integrityValid=false
+    VerificationReport dupKeyReport =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay("{\"a\":1,\"a\":2}", TEST_HMAC_KEY, policy);
+    assertFalse(dupKeyReport.integrityValid(), "重复 JSON 键必须拒绝");
+    assertEquals(ReplayConfidence.INVALID_INTEGRITY, dupKeyReport.replayConfidence(), "重复键应返回 INVALID_INTEGRITY");
+
+    String deepJson = "[".repeat(33) + "1" + "]".repeat(33);
+    VerificationReport deepReport =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(deepJson, TEST_HMAC_KEY, policy);
+    assertFalse(deepReport.integrityValid(), "33 层深嵌套必须安全拒绝");
+    assertEquals(ReplayConfidence.INVALID_INTEGRITY, deepReport.replayConfidence(), "深嵌套应返回 INVALID_INTEGRITY");
+
+    String oversizedJson = "{\"a\":\"" + "x".repeat(L120CanonicalJson.MAX_INPUT_BYTES) + "\"}";
+    VerificationReport oversizedReport =
+        L120EvidenceBundleExporter_WT6.verifyAndReplay(oversizedJson, TEST_HMAC_KEY, policy);
+    assertFalse(oversizedReport.integrityValid(), "超过 16 MiB 输入必须安全拒绝");
+  }
+
+  private static String replaceOnce(String source, String target, String replacement) {
+    int idx = source.indexOf(target);
+    assertTrue(idx >= 0, "未在 JSON 中找到目标片段: " + target);
+    return source.substring(0, idx) + replacement + source.substring(idx + target.length());
+  }
+
+  private static String replaceHmacWithAllF(String json) {
+    String marker = "\"hmacSha256\":\"";
+    int start = json.indexOf(marker);
+    assertTrue(start >= 0, "JSON 中未找到 hmacSha256");
+    int valStart = start + marker.length();
+    int valEnd = json.indexOf('"', valStart);
+    assertTrue(valEnd > valStart, "hmacSha256 字段格式异常");
+    return json.substring(0, valStart) + "f".repeat(64) + json.substring(valEnd);
   }
 
   /** 用例 3：热改宽松/严苛对照策略时的阈值漂移检出。 */

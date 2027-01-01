@@ -20,6 +20,9 @@ public final class L120EvidenceBundleExporterTest_PR1443 {
   private static final Pattern IPV6_SCAN =
       Pattern.compile("[0-9a-fA-F:]{2,}:[0-9a-fA-F:.]+");
 
+  private static final byte[] TEST_HMAC_KEY =
+      "l120-pr1443-audit-hmac-secret-2026".getBytes(StandardCharsets.UTF_8);
+
   private L120EvidenceBundleExporterTest_PR1443() {}
 
   public static void main(String[] args) {
@@ -28,7 +31,9 @@ public final class L120EvidenceBundleExporterTest_PR1443 {
     testCrossSectionPseudonymConsistency();
     testTamperDetectionFailsIntegrity();
     testOptionalSubjectRedactionStillReplays();
-    System.out.println("L120EvidenceBundleExporterTest_PR1443 PASSED (5/5)");
+    testHmacSigningAndFailClosedVerification();
+    testKeyWhitelistParserGuardrailsAndSectionTampering();
+    System.out.println("L120EvidenceBundleExporterTest_PR1443 PASSED (7/7)");
   }
 
   private static L120EvidenceBundleExporter.EvidenceCase sampleCase() {
@@ -272,6 +277,103 @@ public final class L120EvidenceBundleExporterTest_PR1443 {
     check(!json.contains("10001"), "subjectCharacterId must be redacted when requested");
     L120BundleIntegrity_PR1443.VerificationResult verify = L120BundleIntegrity_PR1443.verifyAndReplay(json);
     check(verify.passed(), "subject-redacted bundle must still pass verifyAndReplay");
+  }
+
+  private static void testHmacSigningAndFailClosedVerification() {
+    L120EvidenceBundleExporter.EvidenceCase sample = sampleCase();
+    String signedJson =
+        L120EvidenceBundleExporter.exportJson(
+            sample, L120PiiRedactor.RedactionMode.APPEAL_REDACTED, TEST_HMAC_KEY);
+    check(signedJson.contains("\"hmacSha256\":\""), "signed bundle must contain hmacSha256");
+
+    L120BundleIntegrity_PR1443.VerificationResult ok =
+        L120BundleIntegrity_PR1443.verifyAndReplay(signedJson, TEST_HMAC_KEY);
+    check(ok.integrityValid() && ok.replayValid() && ok.passed(), "valid signed bundle must pass");
+
+    byte[] wrongKey = "wrong-pr1443-hmac-key".getBytes(StandardCharsets.UTF_8);
+    L120BundleIntegrity_PR1443.VerificationResult wrongRes =
+        L120BundleIntegrity_PR1443.verifyAndReplay(signedJson, wrongKey);
+    check(!wrongRes.integrityValid() && !wrongRes.passed(), "wrong HMAC key must fail");
+    check(wrongRes.failureReason().contains("hmac"), "wrong key must report hmac failure");
+
+    String tamperedHmac = replaceHmacWithAllF(signedJson);
+    L120BundleIntegrity_PR1443.VerificationResult tamperedNoKey =
+        L120BundleIntegrity_PR1443.verifyAndReplay(tamperedHmac, null);
+    check(!tamperedNoKey.integrityValid() && !tamperedNoKey.passed(), "tampered HMAC without key must fail-closed");
+    check(tamperedNoKey.failureReason().contains("hmac"), "tampered HMAC without key must mention hmac");
+
+    L120BundleIntegrity_PR1443.VerificationResult signedNoKey =
+        L120BundleIntegrity_PR1443.verifyAndReplay(signedJson);
+    check(!signedNoKey.integrityValid() && !signedNoKey.passed(), "signed bundle without key must fail-closed");
+    check(signedNoKey.failureReason().contains("hmac"), "signed bundle without key must mention hmac");
+
+    String unsignedJson =
+        L120EvidenceBundleExporter.exportJson(sample, L120PiiRedactor.RedactionMode.APPEAL_REDACTED);
+    L120BundleIntegrity_PR1443.VerificationResult unsignedWithKey =
+        L120BundleIntegrity_PR1443.verifyAndReplay(unsignedJson, TEST_HMAC_KEY);
+    check(!unsignedWithKey.integrityValid() && !unsignedWithKey.passed(), "unsigned bundle with key must fail-closed");
+    check(unsignedWithKey.failureReason().contains("hmac"), "missing hmac must mention hmac");
+  }
+
+  private static void testKeyWhitelistParserGuardrailsAndSectionTampering() {
+    L120EvidenceBundleExporter.EvidenceCase sample = sampleCase();
+    String signedJson =
+        L120EvidenceBundleExporter.exportJson(
+            sample, L120PiiRedactor.RedactionMode.APPEAL_REDACTED, TEST_HMAC_KEY);
+
+    String topInjected = "{\"forgedNote\":\"innocent\"," + signedJson.substring(1);
+    L120BundleIntegrity_PR1443.VerificationResult topRes =
+        L120BundleIntegrity_PR1443.verifyAndReplay(topInjected, TEST_HMAC_KEY);
+    check(!topRes.integrityValid() && !topRes.passed(), "top-level injected key must fail");
+    check(topRes.failureReason().startsWith("unknown_top_level_key:"), "must report unknown top-level key");
+
+    String integrityInjected =
+        signedJson.replace("\"chainHash\":", "\"extra\":\"1\",\"chainHash\":");
+    check(!integrityInjected.equals(signedJson), "integrity injection setup failed");
+    L120BundleIntegrity_PR1443.VerificationResult integrityRes =
+        L120BundleIntegrity_PR1443.verifyAndReplay(integrityInjected, TEST_HMAC_KEY);
+    check(!integrityRes.integrityValid() && !integrityRes.passed(), "integrity injected key must fail");
+    check(integrityRes.failureReason().startsWith("unknown_integrity_key:"), "must report unknown integrity key");
+
+    L120BundleIntegrity_PR1443.VerificationResult dupKey =
+        L120BundleIntegrity_PR1443.verifyAndReplay("{\"a\":1,\"a\":2}", TEST_HMAC_KEY);
+    check(!dupKey.integrityValid() && !dupKey.passed(), "duplicate JSON key must fail");
+    check(dupKey.failureReason().startsWith("invalid_json:"), "duplicate key must report invalid_json");
+
+    String deepJson = "[".repeat(33) + "1" + "]".repeat(33);
+    L120BundleIntegrity_PR1443.VerificationResult deepRes =
+        L120BundleIntegrity_PR1443.verifyAndReplay(deepJson, TEST_HMAC_KEY);
+    check(!deepRes.integrityValid() && !deepRes.passed(), "depth > 32 must fail safely");
+    check(deepRes.failureReason().startsWith("invalid_json:"), "deep nesting must report invalid_json");
+
+    assertSingleSectionTamper(signedJson, "1700000100000", "1700000100001", "meta");
+    assertSingleSectionTamper(signedJson, "\"suspend\":100.0", "\"suspend\":101.0", "policySnapshot");
+    assertSingleSectionTamper(signedJson, "\"weight\":35", "\"weight\":36", "signals");
+    assertSingleSectionTamper(signedJson, "\"signalCount\":3", "\"signalCount\":4", "verdict");
+  }
+
+  private static void assertSingleSectionTamper(
+      String signedJson, String target, String replacement, String expectedSection) {
+    int idx = signedJson.indexOf(target);
+    check(idx >= 0, "target not found: " + target);
+    String tampered =
+        signedJson.substring(0, idx) + replacement + signedJson.substring(idx + target.length());
+    L120BundleIntegrity_PR1443.VerificationResult res =
+        L120BundleIntegrity_PR1443.verifyAndReplay(tampered, TEST_HMAC_KEY);
+    check(!res.integrityValid() && !res.passed(), expectedSection + " tamper must fail");
+    check(
+        ("section_hash_mismatch:" + expectedSection).equals(res.failureReason()),
+        "expected section_hash_mismatch:" + expectedSection + " but got " + res.failureReason());
+  }
+
+  private static String replaceHmacWithAllF(String json) {
+    String marker = "\"hmacSha256\":\"";
+    int start = json.indexOf(marker);
+    check(start >= 0, "hmacSha256 marker not found");
+    int valStart = start + marker.length();
+    int valEnd = json.indexOf('"', valStart);
+    check(valEnd > valStart, "hmacSha256 value invalid");
+    return json.substring(0, valStart) + "f".repeat(64) + json.substring(valEnd);
   }
 
   private static void assertZeroIpRegexHits(String json) {
