@@ -25,6 +25,7 @@ public final class L029ReturneeIdentityTest {
       verifyEligibilityAndNegativeDelta(svc, temp.resolve("eligibility.db"));
       verifySharedAccountWindowExpiryAndReopen(svc, temp.resolve("shared_window.db"));
       verifyTimestampRollbackAndAccountBinding(svc, temp.resolve("rollback_binding.db"));
+      verifyLegacyClearEnforcesBoundAccountWindow(svc, temp.resolve("legacy_bound_window.db"));
       verifyReadOnlyZeroDdlAndLegacyMigration(svc, temp);
       System.out.println("L029_RETURNEE_IDENTITY_TEST_PASSED");
     } finally {
@@ -168,6 +169,52 @@ public final class L029ReturneeIdentityTest {
       check(sameTs.clears() == 4, "Monotonic equal timestamp must succeed");
     }
     System.out.println("[PASS] Timestamp rollback rejection & optional account binding enforcement");
+  }
+
+  @SuppressWarnings("deprecation")
+  private static void verifyLegacyClearEnforcesBoundAccountWindow(
+      ReturneeWishlistService svc, Path dbFile) throws Exception {
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    long activatedAt = BASE_OFFLINE_MS + 28L * DAY_MS;
+    long expiresAt = activatedAt + 14L * DAY_MS;
+    try (Connection conn = DriverManager.getConnection(url)) {
+      // 1. 已绑定非回归账号的角色经旧入口传 isReturnee=true 仅 +1
+      svc.setWishlist(conn, 8101L, "Equip_NonReturnee", 10, activatedAt);
+      var bindNonReturnee = svc.recordStageClearForAccount(conn, 7101L, 8101L, activatedAt + 100L);
+      check(bindNonReturnee.clears() == 1, "Initial non-returnee clear must be +1");
+      var legacyNonReturnee = svc.recordStageClear(conn, 8101L, true, activatedAt + 200L);
+      check(legacyNonReturnee.clears() == 2,
+          "Bound non-returnee calling legacy recordStageClear(true) must receive +1, got "
+              + legacyNonReturnee.clears());
+
+      // 2. 已绑定回归账号在窗口期内经旧入口无论传 true/false 均按服务端窗口 +2
+      svc.activateReturneeWindow(conn, 7102L, BASE_OFFLINE_MS, activatedAt);
+      svc.setWishlist(conn, 8102L, "Equip_ActiveReturnee", 20, activatedAt);
+      var bindActive = svc.recordStageClearForAccount(conn, 7102L, 8102L, activatedAt + 100L);
+      check(bindActive.clears() == 2, "Active returnee initial clear must be +2");
+      var legacyActiveTrue = svc.recordStageClear(conn, 8102L, true, activatedAt + 200L);
+      check(legacyActiveTrue.clears() == 4,
+          "Bound active returnee calling legacy recordStageClear(true) must receive +2, got "
+              + legacyActiveTrue.clears());
+      var legacyActiveFalse = svc.recordStageClear(conn, 8102L, false, expiresAt - 1L);
+      check(legacyActiveFalse.clears() == 6,
+          "Bound active returnee calling legacy recordStageClear(false) must still follow server window (+2), got "
+              + legacyActiveFalse.clears());
+
+      // 3. 同一已绑定回归账号在窗口过期后经旧入口传 isReturnee=true 仅 +1
+      var legacyExpired = svc.recordStageClear(conn, 8102L, true, expiresAt);
+      check(legacyExpired.clears() == 7,
+          "Bound expired returnee calling legacy recordStageClear(true) must fall back to +1, got "
+              + legacyExpired.clears());
+
+      // 4. 未绑定账号的遗留角色仍保持旧布尔兼容分支
+      svc.setWishlist(conn, 8103L, "Equip_UnboundLegacy", 10, activatedAt);
+      var unboundLegacy = svc.recordStageClear(conn, 8103L, true, activatedAt + 100L);
+      check(unboundLegacy.clears() == 2,
+          "Unbound character calling legacy recordStageClear(true) must keep +2 compatibility, got "
+              + unboundLegacy.clears());
+    }
+    System.out.println("[PASS] Legacy recordStageClear enforces bound account returnee window");
   }
 
   private static void verifyReadOnlyZeroDdlAndLegacyMigration(
