@@ -208,10 +208,9 @@ public final class SpatialAoiGrid<T> {
         return;
       }
       float[] position = clientSession.scenePosition();
-      if (position == null
-          || clientSession.characterId() <= 0
+      if (clientSession.characterId() <= 0
           || !clientSession.villageEntry()
-          || !VillageMotionFields.validPoint(position, maxWorldCoord)) {
+          || !validPosition(position)) {
         grid.remove(clientSession);
         return;
       }
@@ -241,8 +240,13 @@ public final class SpatialAoiGrid<T> {
       return grid.size();
     }
 
+    private boolean validPosition(float[] position) {
+      return VillageMotionFields.validPoint(position, maxWorldCoord);
+    }
+
     private boolean isLiveVillageSession(Session session, SessionManager manager) {
       return session != null
+          && manager != null
           && session.channel().isActive()
           && manager.get(session.id()) == session
           && session.stage() == Stage.GAME
@@ -250,7 +254,7 @@ public final class SpatialAoiGrid<T> {
           && session.characterId() > 0
           && session.currentStage() != null
           && !session.currentStage().isBlank()
-          && grid.matchesSpace(session, session.currentStage(), session.combatSector());
+          && validPosition(session.scenePosition());
     }
 
     private static boolean sameVillageSpace(Session first, Session second) {
@@ -259,29 +263,41 @@ public final class SpatialAoiGrid<T> {
     }
 
     public Collection<Session> candidates(Session clientSession, SessionManager manager) {
-      if (!clientSession.villageEntry() || clientSession.scenePosition() == null) {
-        return manager.byStage(Stage.GAME);
+      if (clientSession == null) {
+        return List.of();
+      }
+      if (!clientSession.villageEntry()
+          || !validPosition(clientSession.scenePosition())
+          || clientSession.currentStage() == null
+          || clientSession.currentStage().isBlank()) {
+        grid.remove(clientSession);
+        return List.of();
       }
 
       update(clientSession);
-      List<Session> nearby = grid.nearby(clientSession);
+      List<Session> nearby = grid.nearby(clientSession, 1);
       List<Session> live = new ArrayList<>(nearby.size());
       for (Session peer : nearby) {
         if (!isLiveVillageSession(peer, manager)) {
           grid.remove(peer);
-        } else if (!sameVillageSpace(peer, clientSession)) {
+        } else if (!sameVillageSpace(peer, clientSession)
+            || !grid.matchesSpace(peer, peer.currentStage(), peer.combatSector())) {
           update(peer);
         } else {
           live.add(peer);
         }
       }
       if ((queryCount.incrementAndGet() & (SWEEP_INTERVAL - 1)) == 0) {
-        grid.removeIf(
-            session ->
-                !isLiveVillageSession(session, manager)
-                    || !grid.matchesSpace(session, session.currentStage(), session.combatSector()));
+        sweepStaleEntries(manager);
       }
       return live;
+    }
+
+    private void sweepStaleEntries(SessionManager manager) {
+      grid.removeIf(
+          session ->
+              !isLiveVillageSession(session, manager)
+                  || !grid.matchesSpace(session, session.currentStage(), session.combatSector()));
     }
   }
 }

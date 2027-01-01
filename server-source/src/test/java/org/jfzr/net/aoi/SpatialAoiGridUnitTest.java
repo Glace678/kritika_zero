@@ -275,6 +275,78 @@ public final class SpatialAoiGridUnitTest {
     }
   }
 
+  private static void verifyFailClosedForInvalidOrNonVillageQuerier() {
+    var manager = new SessionManager();
+    var scenes = new SpatialAoiGrid.Scenes();
+    Session querier = villageSession(manager, 41, 0f, 0f);
+    Session sameTownPeer = villageSession(manager, 42, 50f, 0f);
+    Session otherTownPeer = villageSession(manager, 43, 50f, 0f);
+    Session dungeonPeer = villageSession(manager, 44, 50f, 0f);
+    querier.currentStage("V01");
+    sameTownPeer.currentStage("V01");
+    otherTownPeer.currentStage("V02");
+    dungeonPeer.villageEntry(false);
+    dungeonPeer.currentStage("Dungeon01");
+    try {
+      scenes.update(querier);
+      scenes.update(sameTownPeer);
+      scenes.update(otherTownPeer);
+      scenes.update(dungeonPeer);
+      Collection<Session> baseline = scenes.candidates(querier, manager);
+      require(
+          baseline.size() == 1 && baseline.contains(sameTownPeer),
+          "baseline valid village querier must see only same-town peer");
+
+      // Null position (mid-teleport) must fail-closed and evict stale querier entry
+      querier.scenePosition(null);
+      Collection<Session> nullPosCandidates = scenes.candidates(querier, manager);
+      require(
+          nullPosCandidates.isEmpty()
+              && !nullPosCandidates.contains(otherTownPeer)
+              && !nullPosCandidates.contains(dungeonPeer),
+          "INV-07: null-position querier must fail-closed without leaking other town or dungeon sessions");
+      require(
+          scenes.candidates(sameTownPeer, manager).isEmpty(),
+          "null-position querier must be evicted from AOI grid");
+
+      // Restore valid state and confirm re-admission
+      querier.scenePosition(new float[] {0f, 0f, 0f});
+      scenes.update(querier);
+      require(
+          scenes.candidates(querier, manager).contains(sameTownPeer),
+          "restored querier must see same-town peer again");
+
+      // Non-village querier (e.g. entered dungeon) must fail-closed and evict stale querier entry
+      querier.villageEntry(false);
+      Collection<Session> nonVillageCandidates = scenes.candidates(querier, manager);
+      require(
+          nonVillageCandidates.isEmpty()
+              && !nonVillageCandidates.contains(otherTownPeer)
+              && !nonVillageCandidates.contains(dungeonPeer),
+          "INV-07: non-village querier must fail-closed without leaking other town or dungeon sessions");
+      require(
+          scenes.candidates(sameTownPeer, manager).isEmpty(),
+          "non-village querier must be evicted from AOI grid");
+
+      // Blank or null stage querier must fail-closed
+      querier.villageEntry(true);
+      scenes.update(querier);
+      querier.currentStage("   ");
+      require(
+          scenes.candidates(querier, manager).isEmpty(),
+          "blank-stage querier must fail-closed");
+      querier.currentStage(null);
+      require(
+          scenes.candidates(querier, manager).isEmpty(),
+          "null-stage querier must fail-closed");
+      require(
+          scenes.candidates(null, manager).isEmpty(),
+          "null querier must fail-closed");
+    } finally {
+      closeAll(querier, sameTownPeer, otherTownPeer, dungeonPeer);
+    }
+  }
+
   public static void main(String[] args) {
     verifyDefaultScaleRecallAndFiltering();
     verifyExplicitOneToOneScale();
@@ -284,6 +356,7 @@ public final class SpatialAoiGridUnitTest {
     verifyMatchesSpace();
     verifyMatchesSpaceContract();
     verifyCrossTownSpaceDriftFilteredAndSwept();
+    verifyFailClosedForInvalidOrNonVillageQuerier();
     System.out.println("SpatialAoiGridUnitTest OK");
   }
 }
