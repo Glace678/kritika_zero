@@ -23,6 +23,7 @@ public final class ArenaPacketPool {
   private final long[] leaseStartNanos;
   private final AtomicLong[] reportedTimeoutState;
   private final LongSupplier nanoClock;
+  private final int fields;
   private final AtomicInteger instanceActiveBorrowed = new AtomicInteger();
   private final AtomicLong instanceDoubleReleaseRejected = new AtomicLong();
   private final AtomicLong instanceLeaseTimeouts = new AtomicLong();
@@ -72,6 +73,7 @@ public final class ArenaPacketPool {
       throw new IllegalArgumentException("nanoClock must not be null");
     }
     this.nanoClock = nanoClock;
+    this.fields = fields;
     this.free = new ArrayBlockingQueue<>(slots);
     this.ownedSlots = new int[slots][][];
     this.slotStates = new AtomicLong[slots];
@@ -104,12 +106,22 @@ public final class ArenaPacketPool {
   }
 
   private long markSlotBorrowed(int idx) {
-    long prev = slotStates[idx].get();
-    if ((prev & BORROWED_MASK) != 0L) throw new IllegalStateException("anonymous replay buffer already borrowed");
-    long nextGen = ((prev >>> 1) + 1L) & GENERATION_MASK;
-    long nextState = (nextGen << 1) | BORROWED_MASK;
-    leaseStartNanos[idx] = nanoClock.getAsLong();
-    if (!slotStates[idx].compareAndSet(prev, nextState)) throw new IllegalStateException("anonymous replay buffer already borrowed");
+    long nextGen;
+    try {
+      long prev = slotStates[idx].get();
+      if ((prev & BORROWED_MASK) != 0L) {
+        throw new IllegalStateException("anonymous replay buffer already borrowed");
+      }
+      nextGen = ((prev >>> 1) + 1L) & GENERATION_MASK;
+      long nextState = (nextGen << 1) | BORROWED_MASK;
+      leaseStartNanos[idx] = nanoClock.getAsLong();
+      if (!slotStates[idx].compareAndSet(prev, nextState)) {
+        throw new IllegalStateException("anonymous replay buffer already borrowed");
+      }
+    } catch (Throwable t) {
+      free.offer(ownedSlots[idx]);
+      throw t;
+    }
     borrows.incrementAndGet();
     instanceActiveBorrowed.incrementAndGet();
     activeBorrowed.incrementAndGet();
@@ -189,9 +201,14 @@ public final class ArenaPacketPool {
     return ((generation + 1L) & GENERATION_MASK) << 1;
   }
 
-  private static void clearBlock(int[][] block) {
-    for (int[] track : block) {
-      Arrays.fill(track, 0);
+  private void clearBlock(int[][] block) {
+    for (int i = 0; i < block.length; i++) {
+      int[] track = block[i];
+      if (track == null) {
+        block[i] = new int[fields];
+      } else {
+        Arrays.fill(track, 0);
+      }
     }
   }
 
@@ -201,12 +218,15 @@ public final class ArenaPacketPool {
   }
 
   private void completeRelease(int idx, int[][] block) {
-    clearBlock(block);
-    leaseStartNanos[idx] = 0L;
-    instanceActiveBorrowed.decrementAndGet();
-    activeBorrowed.decrementAndGet();
-    if (!free.offer(block)) {
-      throw new IllegalStateException("anonymous replay buffer queue overflow");
+    try {
+      clearBlock(block);
+    } finally {
+      leaseStartNanos[idx] = 0L;
+      instanceActiveBorrowed.decrementAndGet();
+      activeBorrowed.decrementAndGet();
+      if (!free.offer(block)) {
+        throw new IllegalStateException("anonymous replay buffer queue overflow");
+      }
     }
   }
 
@@ -216,15 +236,26 @@ public final class ArenaPacketPool {
       misses.incrementAndGet();
       return -1L;
     }
-    int idx = indexOf(block);
-    if (idx < 0) {
-      throw new IllegalStateException("anonymous replay buffer not owned by pool");
+    int idx;
+    long nextGen;
+    try {
+      idx = indexOf(block);
+      if (idx < 0) {
+        throw new IllegalStateException("anonymous replay buffer not owned by pool");
+      }
+      long prev = slotStates[idx].get();
+      if ((prev & BORROWED_MASK) != 0L) {
+        throw new IllegalStateException("anonymous replay buffer already borrowed");
+      }
+      nextGen = ((prev >>> 1) + 1L) & GENERATION_MASK;
+      leaseStartNanos[idx] = nanoClock.getAsLong();
+      if (!slotStates[idx].compareAndSet(prev, (nextGen << 1) | BORROWED_MASK)) {
+        throw new IllegalStateException("anonymous replay buffer already borrowed");
+      }
+    } catch (Throwable t) {
+      free.offer(block);
+      throw t;
     }
-    long prev = slotStates[idx].get();
-    if ((prev & BORROWED_MASK) != 0L) throw new IllegalStateException("anonymous replay buffer already borrowed");
-    long nextGen = ((prev >>> 1) + 1L) & GENERATION_MASK;
-    leaseStartNanos[idx] = nanoClock.getAsLong();
-    if (!slotStates[idx].compareAndSet(prev, (nextGen << 1) | BORROWED_MASK)) throw new IllegalStateException("anonymous replay buffer already borrowed");
     borrows.incrementAndGet();
     instanceActiveBorrowed.incrementAndGet();
     activeBorrowed.incrementAndGet();
@@ -301,6 +332,7 @@ public final class ArenaPacketPool {
       throw new IllegalArgumentException("anonymous replay lease not owned by pool");
     }
     if (!lease.released.compareAndSet(false, true)) {
+      recordRejectedDoubleRelease();
       throw new IllegalStateException("anonymous replay lease already released");
     }
     releaseSlotByGeneration(lease.slotIndex, lease.generation, true);
