@@ -117,6 +117,21 @@ public final class L020FriendMentorPushModule {
         (int) targetCharacterId, L020MentoringInfoChangeCodec.OP_S2C_MENTORING_INFO_CHANGE, payload);
   }
 
+  public boolean pushTotalMentoringInfoChange(long targetCharacterId, Map<String, Object> fields) {
+    if (targetCharacterId <= 0L || targetCharacterId > Integer.MAX_VALUE) {
+      return false;
+    }
+    return dispatchTotalMentoringInfoChange((int) targetCharacterId, fields);
+  }
+
+  public boolean pushOpponentMentoringBreakDenied(
+      long targetCharacterId, Map<String, Object> fields) {
+    if (targetCharacterId <= 0L || targetCharacterId > Integer.MAX_VALUE) {
+      return false;
+    }
+    return dispatchOpponentMentoringBreakDenied((int) targetCharacterId, fields);
+  }
+
   private SocialPresenceLookup createPresenceLookup() {
     return new SocialPresenceLookup() {
       @Override
@@ -172,6 +187,17 @@ public final class L020FriendMentorPushModule {
     }
     if (opcode == L020MentoringInfoChangeCodec.OP_S2C_CHANGE_FRIEND_APPLY_INFO) {
       dispatchChangeFriendApplyInfo(targetCharId, payload);
+      return;
+    }
+    if (opcode == L020MentoringInfoChangeCodec.OP_S2C_TOTAL_MENTORING_INFO_CHANGE) {
+      Map<String, Object> fields = decodeOrNull(opcode, payload);
+      if (fields != null) {
+        dispatchTotalMentoringInfoChange(targetCharId, fields);
+      }
+      return;
+    }
+    if (opcode == L020MentoringInfoChangeCodec.OP_S2C_OPPONENT_MENTORING_BREAK_DENIED) {
+      dispatchOpponentMentoringBreakDenied(targetCharId, Map.of());
       return;
     }
     deliverToCharacter(targetCharId, opcode, payload);
@@ -269,6 +295,14 @@ public final class L020FriendMentorPushModule {
     if (targetCharacterId <= 0L || targetCharacterId > Integer.MAX_VALUE) {
       return;
     }
+    if (s2cOpcode == L020MentoringInfoChangeCodec.OP_S2C_TOTAL_MENTORING_INFO_CHANGE) {
+      dispatchTotalMentoringInfoChange((int) targetCharacterId, fields);
+      return;
+    }
+    if (s2cOpcode == L020MentoringInfoChangeCodec.OP_S2C_OPPONENT_MENTORING_BREAK_DENIED) {
+      dispatchOpponentMentoringBreakDenied((int) targetCharacterId, fields);
+      return;
+    }
     long opponentId = extractOpponentId(fields);
     if (opponentId > 0L
         && policy.authorizeNotBlockedByCharId(opponentId, targetCharacterId) != Decision.ALLOW) {
@@ -279,6 +313,49 @@ public final class L020FriendMentorPushModule {
       return;
     }
     deliverToCharacter((int) targetCharacterId, s2cOpcode, payload);
+  }
+
+  private boolean dispatchTotalMentoringInfoChange(int targetCharId, Map<String, Object> fields) {
+    long opponentId = extractOpponentId(fields);
+    if (policy.authorizeMentorPush(opponentId, targetCharId, true) != Decision.ALLOW) {
+      return false;
+    }
+    byte[] payload = encodeMentorPayload(
+        L020MentoringInfoChangeCodec.OP_S2C_TOTAL_MENTORING_INFO_CHANGE, fields);
+    if (payload == null) {
+      return false;
+    }
+    DebounceKey key = new DebounceKey("mentor:" + opponentId, "char", targetCharId, "MentorInfo");
+    String signature = "0xBCA0|" + opponentId + "|" + payload.length;
+    return debouncer.submit(
+        key,
+        signature,
+        () -> policy.authorizeMentorPush(opponentId, targetCharId, true) == Decision.ALLOW,
+        () -> deliverToCharacter(
+            targetCharId, L020MentoringInfoChangeCodec.OP_S2C_TOTAL_MENTORING_INFO_CHANGE, payload));
+  }
+
+  private boolean dispatchOpponentMentoringBreakDenied(
+      int targetCharId, Map<String, Object> fields) {
+    long opponentId = extractOpponentId(fields);
+    if (policy.authorizeMentorPush(opponentId, targetCharId, false) != Decision.ALLOW) {
+      return false;
+    }
+    byte[] payload = encodeMentorPayload(
+        L020MentoringInfoChangeCodec.OP_S2C_OPPONENT_MENTORING_BREAK_DENIED, Map.of());
+    if (payload == null) {
+      return false;
+    }
+    DebounceKey key = new DebounceKey("mentor:" + opponentId, "char", targetCharId, "BreakDenied");
+    String signature = "0xDEE7|" + opponentId;
+    return debouncer.submit(
+        key,
+        signature,
+        () -> policy.authorizeMentorPush(opponentId, targetCharId, false) == Decision.ALLOW,
+        () -> deliverToCharacter(
+            targetCharId,
+            L020MentoringInfoChangeCodec.OP_S2C_OPPONENT_MENTORING_BREAK_DENIED,
+            payload));
   }
 
   private static byte[] encodeMentorPayload(int s2cOpcode, Map<String, Object> fields) {
@@ -356,6 +433,16 @@ public final class L020FriendMentorPushModule {
       return 0L;
     }
     Object raw = fields.get("OidPlayer");
-    return raw instanceof Number number ? number.longValue() : 0L;
+    if (raw instanceof Number number) {
+      return number.longValue();
+    }
+    Object opponentInfo = fields.get("OpponentInfo");
+    if (opponentInfo instanceof Map<?, ?> nested) {
+      Object nestedOid = nested.get("OidPlayer");
+      if (nestedOid instanceof Number number) {
+        return number.longValue();
+      }
+    }
+    return 0L;
   }
 }

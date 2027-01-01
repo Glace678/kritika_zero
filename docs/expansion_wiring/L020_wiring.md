@@ -306,8 +306,17 @@ org.jfzr.expansion.l020.L020FriendMentorPushModule l020PushModule =
 | `0xFE6F` / `65135` | `FriendSystem::UpdateBestFriendOnLine` | `P12BinaryWireCodec` | 双向现存挚友 + 双向账号黑名单（`p12_social_block` + `p12_friend_relation`）+ 隐身拦截 + 每角色 10s 滑动冷却消抖 |
 | `0x11B4` / `4532` | `FriendSystem::ChangeFriendInfo` | `P12BinaryWireCodec` | 双向现存好友 + 双向账号黑名单 + 隐身拦截 + `OnLine`/`Memo` 每角色 10s 滑动冷却消抖 |
 | `0x6F0E` / `28430` | `FriendSystem::ChangeFriendApplyInfo` | `P12BinaryWireCodec` | 双向账号黑名单拦截 |
+| `0xBCA0` / `48288` | `FriendSystem::TotalMentoringInfoChange` | `P12BinaryWireCodec` | 校验目标与 `OidPlayer` 角色有效（缺失/无效 Fail-Closed）+ 双向账号黑名单拦截 + 冷却消抖防放大 |
+| `0xDEE7` / `57063` | `FriendSystem::OpponentMentoringBreakDenied` | `P12BinaryWireCodec` (`EMPTY`) | 校验目标角色有效 + 显式 `OidPlayer` 或活跃 `p12_mentor_binding` 对手双向账号黑名单拦截 + 冷却消抖防放大 |
 | `0xEBEA` / `60394` | `FriendSystem::MentoringInfoChange` | `L020MentoringInfoChangeCodec` (`Type:i32` + `Value:wstring`) | 双向账号黑名单拦截 + 逐字节对齐 `p12_s2c_catalog.tsv` 第 370 行 |
 | `0x9E66` / `40550` | `FriendSystem::InitFriend` | `P12BinaryWireCodec` | 双向现存好友 + 双向账号黑名单 + 隐身拦截，严防泄露 `ChannelId`/`ChannelName`/`CurrentStageHash` |
+
+### `SocialRuntimeBridge.pushMentorPacket` 生产接线契约
+
+`server-source/src/main/java/org/jfzr/handler/SocialRuntimeBridge.java`（L108-L124）当前将 `P12FriendMentorService` 发射的 `0xBCA0`（`48288`）与 `0xDEE7`（`57063`）直接编码并通过 `socialPacketPusher().pushToCharacter` 下发，绕过了零信任策略。在集成阶段完成总路由接线时，采用以下二选一（推荐方案 A）实现零穿透：
+
+- **方案 A（推荐，统一由 `L020FriendMentorPushModule.install(gameContext)` 接管）**：在 `SocialRuntimeBridge` 安装完成后调用 `L020FriendMentorPushModule.install(gameContext)`，由 `mount()` 覆写 `P12FriendMentorService.setPushHook(...)` 与 `P12SocialService.setSocialPacketPusher(...)`，使 `0xBCA0`/`0xDEE7`/`0xEBEA` 全部经过 `L020FriendMentorPushModule` 的零信任与防放大守卫。
+- **方案 B（仅替换 `pushMentorPacket` 委派）**：若需保留 `SocialRuntimeBridge` 入口，将 `pushMentorPacket(targetCharacterId, s2cOpcode, fields)` 委派至 `l020PushModule.pushTotalMentoringInfoChange`（`0xBCA0`）与 `l020PushModule.pushOpponentMentoringBreakDenied`（`0xDEE7`），同时确保 `FramePrivacy.sensitive(op)` 前置委派至 `L020FramePrivacyGuard_PR872.isSensitive(op)`。
 
 ## 3. 验证入口
 
@@ -377,6 +386,8 @@ if (org.jfzr.expansion.l020.L020FramePrivacyGuard.isSensitive(op)) return true;
 | 16 | 成就/称号 | 58618 | `0xE4FA` | `TitleSystem::ChangeTitleSubGroupStepReward` | `SubGroupId`, `NewStep` |
 | 17 | 图鉴 | 40885 | `0x9FB5` | `CollectionSystem::SyncItemCollectionInfo` | `ItemCollectionList` |
 | 18 | 图鉴 | 43500 | `0xA9EC` | `CollectionSystem::SummonNpcCollectCountsChanged` | `NpcId`, `Count` |
+| 19 | 师徒 | 48288 | `0xBCA0` | `FriendSystem::TotalMentoringInfoChange` | `OidPlayer`, `CharacterName`, `OpponentInfo` |
+| 20 | 师徒 | 57063 | `0xDEE7` | `FriendSystem::OpponentMentoringBreakDenied` | 师徒解除被拒状态事件 |
 
 ## 5. 回滚方案
 

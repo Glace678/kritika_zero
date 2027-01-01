@@ -8,6 +8,7 @@ package org.jfzr.expansion.l020;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
@@ -17,8 +18,16 @@ public final class L020MentoringInfoChangeCodec {
   public static final int OP_S2C_CHANGE_FRIEND_INFO = 0x11B4; // 4532
   public static final int OP_S2C_CHANGE_FRIEND_APPLY_INFO = 0x6F0E; // 28430
   public static final int OP_S2C_INIT_FRIEND = 0x9E66; // 40550
+  public static final int OP_S2C_TOTAL_MENTORING_INFO_CHANGE = 0xBCA0; // 48288
+  public static final int OP_S2C_OPPONENT_MENTORING_BREAK_DENIED = 0xDEE7; // 57063
   public static final int OP_S2C_MENTORING_INFO_CHANGE = 0xEBEA; // 60394
   public static final int OP_S2C_UPDATE_BEST_FRIEND_ONLINE = 0xFE6F; // 65135
+
+  public static final Set<Integer> MENTOR_GUARDED_OPCODES =
+      Set.of(
+          OP_S2C_TOTAL_MENTORING_INFO_CHANGE,
+          OP_S2C_OPPONENT_MENTORING_BREAK_DENIED,
+          OP_S2C_MENTORING_INFO_CHANGE);
 
   private static final int MAX_VALUE_CHARS = 4096;
 
