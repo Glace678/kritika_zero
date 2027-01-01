@@ -11,8 +11,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -65,7 +65,13 @@ public final class FairPlayReportBridge {
   private static final long RECOVERY_LONG_WINDOW_MS = 5_000L;
   private static final double MAX_BURST_RECOVERY_RATIO = 0.60;
   private static final double MAX_LONG_RECOVERY_RATIO = 1.00;
-  private static final int MAX_RECOVERY_SAMPLES = 64;
+  private static final long RECOVERY_BUCKET_MS = 100L;
+  private static final int RECOVERY_BUCKET_SLOTS = 64;
+  private static final int RECOVERY_BUCKET_MASK = RECOVERY_BUCKET_SLOTS - 1;
+  private static final long RECOVERY_BURST_MAX_AGE_BUCKETS =
+      RECOVERY_BURST_WINDOW_MS / RECOVERY_BUCKET_MS;
+  private static final long RECOVERY_LONG_MAX_AGE_BUCKETS =
+      RECOVERY_LONG_WINDOW_MS / RECOVERY_BUCKET_MS;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
@@ -112,50 +118,77 @@ public final class FairPlayReportBridge {
   private static final AtomicLong SIGNAL_RECORD_FAILURES = new AtomicLong();
 
   private static final double GROUND_CONTACT_EPSILON = 0.3;
-  private static final double GROUND_CONFIRM_DY_EPSILON = 0.05;
   private static final double MAX_SLOPE_STEP_Y = 2.0;
   private static final double MAX_CONTINUOUS_SLOPE_GAIN_Y = 6.0;
   private static final double MAX_UNSUPPORTED_AIR_HEIGHT = 50.0;
 
   private record ResourceSample(long atMs, long amount) {}
 
-  private record RecoverySample(long atMs, long amount) {}
-
   private static final class RecoveryWindow {
-    private final ArrayDeque<RecoverySample> samples = new ArrayDeque<>();
-    private long longTotal;
+    private static final long EMPTY_EPOCH = -1L;
+    private final long[] bucketEpoch = new long[RECOVERY_BUCKET_SLOTS];
+    private final long[] bucketAmount = new long[RECOVERY_BUCKET_SLOTS];
+
+    RecoveryWindow() {
+      Arrays.fill(bucketEpoch, EMPTY_EPOCH);
+    }
+
+    private static long bucketEpochOf(long nowMs) {
+      return Math.max(0L, nowMs) / RECOVERY_BUCKET_MS;
+    }
 
     void prune(long nowMs) {
-      while (!samples.isEmpty() && nowMs - samples.peekFirst().atMs() > RECOVERY_LONG_WINDOW_MS) {
-        longTotal -= samples.removeFirst().amount();
+      long currentEpoch = bucketEpochOf(nowMs);
+      for (int i = 0; i < RECOVERY_BUCKET_SLOTS; i++) {
+        long epoch = bucketEpoch[i];
+        if (epoch != EMPTY_EPOCH && currentEpoch - epoch > RECOVERY_LONG_MAX_AGE_BUCKETS) {
+          bucketEpoch[i] = EMPTY_EPOCH;
+          bucketAmount[i] = 0L;
+        }
       }
     }
 
     long burstSum(long nowMs) {
+      return sumWithin(nowMs, RECOVERY_BURST_MAX_AGE_BUCKETS);
+    }
+
+    long longSum(long nowMs) {
+      return sumWithin(nowMs, RECOVERY_LONG_MAX_AGE_BUCKETS);
+    }
+
+    private long sumWithin(long nowMs, long maxAgeBuckets) {
+      long currentEpoch = bucketEpochOf(nowMs);
       long sum = 0L;
-      for (RecoverySample sample : samples) {
-        if (nowMs - sample.atMs() <= RECOVERY_BURST_WINDOW_MS) {
-          sum = saturatingAdd(sum, sample.amount());
+      for (int i = 0; i < RECOVERY_BUCKET_SLOTS; i++) {
+        long epoch = bucketEpoch[i];
+        if (epoch == EMPTY_EPOCH) {
+          continue;
+        }
+        long age = currentEpoch - epoch;
+        if (age >= 0L && age <= maxAgeBuckets) {
+          sum = saturatingAdd(sum, bucketAmount[i]);
         }
       }
       return sum;
     }
 
-    long longSum() {
-      return longTotal;
-    }
-
     void clear() {
-      samples.clear();
-      longTotal = 0L;
+      Arrays.fill(bucketEpoch, EMPTY_EPOCH);
+      Arrays.fill(bucketAmount, 0L);
     }
 
     void record(long nowMs, long amount) {
-      if (samples.size() >= MAX_RECOVERY_SAMPLES) {
-        longTotal -= samples.removeFirst().amount();
+      if (amount <= 0L) {
+        return;
       }
-      samples.addLast(new RecoverySample(nowMs, amount));
-      longTotal = saturatingAdd(longTotal, amount);
+      long epoch = bucketEpochOf(nowMs);
+      int slot = (int) (epoch & RECOVERY_BUCKET_MASK);
+      if (bucketEpoch[slot] != epoch) {
+        bucketEpoch[slot] = epoch;
+        bucketAmount[slot] = amount;
+      } else {
+        bucketAmount[slot] = saturatingAdd(bucketAmount[slot], amount);
+      }
     }
   }
 
@@ -1274,7 +1307,7 @@ public final class FairPlayReportBridge {
       return Signal.issue(kind, weight, projectedBurst, burstCap);
     }
     long longCap = Math.max(1L, Math.round(maxPool * MAX_LONG_RECOVERY_RATIO));
-    long projectedLong = saturatingAdd(window.longSum(), delta);
+    long projectedLong = saturatingAdd(window.longSum(nowMs), delta);
     if (projectedLong > longCap) {
       return Signal.issue(kind, weight, projectedLong, longCap);
     }
@@ -1894,8 +1927,8 @@ public final class FairPlayReportBridge {
       return;
     }
     double stepDy = current.y() - prevAccepted.y();
-    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= GROUND_CONFIRM_DY_EPSILON) {
-      state.lastGroundedY = current.y();
+    if (current.y() <= ground + GROUND_CONTACT_EPSILON && stepDy <= 0.0) {
+      state.lastGroundedY = Math.min(ground, current.y());
       state.continuousSlopeGainY = 0.0;
       return;
     }
