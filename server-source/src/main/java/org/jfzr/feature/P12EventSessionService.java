@@ -258,6 +258,18 @@ public final class P12EventSessionService {
         stateDao.getPreferenceReadOnly(characterId, "usage_info_at_ms", ""));
   }
 
+  private static boolean isValidNarrowStringBytes(byte[] bytes) {
+    if (bytes.length == 0 || bytes.length > MAX_WIRE_STRING_LEN) {
+      return false;
+    }
+    for (byte value : bytes) {
+      if (value == 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   public static List<Packet> buildEntryPreferencePackets(
       P12WaveStateDao stateDao, int characterId, String playerName) {
     if (stateDao == null || characterId <= 0) {
@@ -267,7 +279,7 @@ public final class P12EventSessionService {
     byte[] playerOption =
         P12SessionPreferenceStore.unwrapNarrowStringPayload(
             loadPlayerOption(stateDao, characterId));
-    if (playerOption.length > 0 && playerOption.length <= MAX_WIRE_STRING_LEN) {
+    if (isValidNarrowStringBytes(playerOption)) {
       String compressedOption = new String(playerOption, StandardCharsets.ISO_8859_1);
       packets.add(
           P12BinaryWireCodec.encodeS2c(
@@ -281,6 +293,11 @@ public final class P12EventSessionService {
                   compressedOption,
                   "Result",
                   0)));
+    } else if (playerOption.length > 0) {
+      log.warn(
+          "Skipping 0xB554 PlayerOption replay for character={} bytes={} (invalid narrow string)",
+          characterId,
+          playerOption.length);
     }
     String customCutMenu = loadCustomCutMenu(stateDao, characterId);
     if (!customCutMenu.isEmpty()) {

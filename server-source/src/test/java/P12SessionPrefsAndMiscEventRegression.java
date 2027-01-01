@@ -488,7 +488,7 @@ public final class P12SessionPrefsAndMiscEventRegression {
             sink::add),
         "0xDEDD structured HUD offset dispatched");
 
-    byte[] optionBytes = new byte[] {0x78, (byte) 0x9C, 0x01, 0x02, 0x00, (byte) 0xFF, 0x41, 0x42};
+    byte[] optionBytes = new byte[] {0x78, (byte) 0x9C, 0x01, 0x02, 0x03, (byte) 0xFF, 0x41, 0x42};
     check(
         P12WaveRouter.dispatch(
             db, hero, new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, optionBytes), sink::add),
@@ -711,6 +711,79 @@ public final class P12SessionPrefsAndMiscEventRegression {
             pureOpt,
             ((String) rawDecoded.get("CompressedOption")).getBytes(StandardCharsets.ISO_8859_1)),
         "legacy bare 0x5C9F remains backward compatible");
+
+    // 4) 含 0x00 的原始二进制 0x5C9F 保持无损读取，登录回放安全跳过 0xB554 且不影响 0xE9D9 下发。
+    Session nulHero = makeSession(273, "NulOptHero");
+    byte[] binaryOptWithNul =
+        new byte[] {0x78, (byte) 0x9C, 0x01, 0x00, (byte) 0xFE, 0x41, 0x00, 0x42};
+    String nulHeroMenu = "CutMenu_NulSafe|Slot1=SkillB";
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            nulHero,
+            new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, binaryOptWithNul),
+            sink::add),
+        "含 0x00 的 0x5C9F 原始二进制载荷路由成功");
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            nulHero,
+            new Packet(
+                P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU,
+                RoleListBuilder.wstr(nulHeroMenu)),
+            sink::add),
+        "同角色 0xC85B 自定义快捷菜单路由成功");
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        Arrays.equals(binaryOptWithNul, P12EventSessionService.loadPlayerOption(freshDao, 273)),
+        "含 0x00 的 0x5C9F 原始字节无损回读");
+    List<Packet> nulHeroEntryPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 273, "NulOptHero");
+    check(
+        nulHeroEntryPackets.size() == 1,
+        "含 0x00 的 0x5C9F 登录回放跳过 0xB554，仅下发 1 个 0xE9D9 封包");
+    check(
+        nulHeroEntryPackets.get(0).opcode() == P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU,
+        "跳过非法 0xB554 后仍正常下发 0xE9D9");
+    Map<String, Object> nulHeroDecodedCut =
+        P12BinaryWireCodec.decodeS2c(
+            P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU, nulHeroEntryPackets.get(0).body());
+    check(
+        nulHeroMenu.equals(nulHeroDecodedCut.get("CustomCutMenu")),
+        "跳过非法 0xB554 后 0xE9D9 CustomCutMenu 内容完整");
+
+    // 5) 超过线缆窄字符串上限(65534)但在存储上限(65536)内的 0x5C9F 同样安全跳过 0xB554 且保留 0xE9D9。
+    Session maxRawHero = makeSession(274, "MaxRawOptHero");
+    byte[] maxRawOpt = new byte[P12SessionPreferenceStore.MAX_RAW_PAYLOAD_BYTES];
+    Arrays.fill(maxRawOpt, (byte) 0x41);
+    String maxRawMenu = "CutMenu_MaxRaw|Slot1=SkillC";
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            maxRawHero,
+            new Packet(P12EventSessionService.OP_UPDATE_PLAYER_OPTION, maxRawOpt),
+            sink::add),
+        "65536 字节 0x5C9F 路由成功");
+    check(
+        P12WaveRouter.dispatch(
+            db,
+            maxRawHero,
+            new Packet(
+                P12EventSessionService.OP_UPDATE_CUSTOM_CUT_MENU,
+                RoleListBuilder.wstr(maxRawMenu)),
+            sink::add),
+        "65536 字节 0x5C9F 同角色 0xC85B 路由成功");
+    P12WaveRouter.flushBatchEngine(db);
+    check(
+        Arrays.equals(maxRawOpt, P12EventSessionService.loadPlayerOption(freshDao, 274)),
+        "65536 字节 0x5C9F 原始字节无损回读");
+    List<Packet> maxRawEntryPackets =
+        P12EventSessionService.buildEntryPreferencePackets(freshDao, 274, "MaxRawOptHero");
+    check(
+        maxRawEntryPackets.size() == 1
+            && maxRawEntryPackets.get(0).opcode()
+                == P12EventSessionService.S2C_SYNC_CUSTOM_CUT_MENU,
+        "超线缆上限 0x5C9F 安全跳过 0xB554 并正常下发 0xE9D9");
   }
 
   private static void testSessionLifecycleAndTelemetryRoutes(Database db, Database cleanDb)
