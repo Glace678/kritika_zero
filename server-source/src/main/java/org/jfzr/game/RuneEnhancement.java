@@ -19,7 +19,6 @@ import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloEconomy;
 import org.jfzr.economy.EconomyTransaction;
-import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
 import org.jfzr.economy.zenith.EnhancementPrd;
 import org.jfzr.economy.zenith.StockIdentity;
@@ -60,7 +59,8 @@ final class RuneEnhancement {
     int curEnh = target.enhancement();
     int fee = soloEnabled
         ? SoloEconomy.enhanceFee(target.itemLevel(), curEnh)
-        : EnhanceService.vanillaEnhanceFee(target.itemLevel(), target.grade(), curEnh);
+        : EnhanceService.vanillaEnhanceFee(
+            target.itemLevel(), target.grade(), curEnh, EnhanceService.equipPartCode(target.equipPart()));
     if (target.gold() < fee) {
       throw new IllegalArgumentException("Insufficient gold");
     }
@@ -72,23 +72,28 @@ final class RuneEnhancement {
     if (protectFlag && !selection.hasProtection()) {
       throw new IllegalArgumentException("Protection flag set without a valid protection scroll");
     }
-    EnhanceService.assertNoActiveTradeEscrow(conn, owner);
     int legacyMisses = EnhanceInventoryWrites.readMisses(conn, target.item(), owner);
-    boolean useJournal = UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn);
-    int misses = useJournal
-        ? readPriorMisses(conn, owner, target.item(), curEnh, legacyMisses)
-        : legacyMisses;
+    boolean useJournal = UnifiedGameLedgerRepository.enabled()
+        && StockIdentity.hasIdentityColumns(conn)
+        && EnhanceService.hasPityOrFreshLedger(conn);
+    boolean deferProtection = !soloEnabled && curEnh >= 10 && selection.hasProtection();
+    EnhancementJournal journal = null;
+    int misses = legacyMisses;
+    if (useJournal && !deferProtection) {
+      journal = openJournal(conn, owner, target.item(), stone, stoneId, selection.consumedRunes(false));
+      misses = journal != null ? journal.prior(curEnh, legacyMisses) : legacyMisses;
+    }
     var roll = EnhanceService.rollEnhanceOutcome(conn, soloEnabled, useJournal, curEnh, misses, selection.bonusBps(), rng);
     var outcome = EnhanceService.settleOutcome(
         soloEnabled, curEnh, misses, roll.improved(), selection.hasProtection());
     // Protection scrolls are only consumed when a vanilla >= +10 failure actually triggers anti-downgrade.
-    boolean consumeProtection = !soloEnabled && curEnh >= 10 && !roll.improved() && selection.hasProtection();
+    boolean consumeProtection = deferProtection && !roll.improved();
     List<ConsumedRune> consumed = selection.consumedRunes(consumeProtection);
-    EnhancementJournal journal = useJournal
-        ? openJournal(conn, owner, target.item(), stone, stoneId, consumed)
-        : null;
-    if (journal != null) {
-      journal.prior(curEnh, legacyMisses);
+    if (useJournal && deferProtection) {
+      journal = openJournal(conn, owner, target.item(), stone, stoneId, consumed);
+      if (journal != null) {
+        journal.prior(curEnh, legacyMisses);
+      }
     }
     commitWrites(
         conn, owner, target, stone, consumed, fee,
@@ -112,42 +117,17 @@ final class RuneEnhancement {
   }
 
   private record Stone(long id, int count, int tab) {}
-  private record Roll(boolean improved, int chanceBps) {}
   private record ResolvedRune(ConsumedRune consumed, int bonusBps, boolean protection) {}
 
   private record RuneSelection(List<ResolvedRune> resolved, int bonusBps, boolean hasProtection) {
     List<ConsumedRune> consumedRunes(boolean consumeProtection) {
       List<ConsumedRune> out = new ArrayList<>(resolved.size());
       for (ResolvedRune entry : resolved) {
-        if (!entry.protection() || consumeProtection) {
+        if (entry.bonusBps() > 0 || !entry.protection() || consumeProtection) {
           out.add(entry.consumed());
         }
       }
       return out;
-    }
-  }
-
-  private static int readPriorMisses(
-      Connection conn, long owner, long targetId, int curEnh, int legacyMisses) throws SQLException {
-    if (!TradeModels.tableExists(conn, "economy_enhance_pity")) {
-      if (legacyMisses < 0 || legacyMisses > 10) {
-        throw new IllegalArgumentException("Inconsistent pity progress");
-      }
-      return legacyMisses;
-    }
-    long gearUid = StockIdentity.owned(conn, owner, targetId);
-    String sql = "SELECT misses FROM economy_enhance_pity WHERE instance_id=? AND item_uid=? AND level=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, targetId);
-      ps.setLong(2, gearUid);
-      ps.setInt(3, curEnh);
-      try (ResultSet rs = ps.executeQuery()) {
-        long value = rs.next() ? rs.getLong(1) : legacyMisses;
-        if (value < 0 || value > 100 || Math.min(value, 10) != legacyMisses) {
-          throw new IllegalArgumentException("Inconsistent pity progress");
-        }
-        return (int) value;
-      }
     }
   }
 

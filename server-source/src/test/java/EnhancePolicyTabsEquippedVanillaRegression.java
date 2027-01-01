@@ -76,6 +76,10 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
       testMinimalSchemaWithoutTradeEscrowTableAllowed(tempDir);
       testHighTierMonotonicCurveAndForecast(tempDir);
       testIllegalEnhanceEmits18AEWithoutMutation(tempDir);
+      testVanillaPartFeeParity();
+      testPityDriftReconciliationAndMissingPityTableFallback(tempDir);
+      testTradeSessionsAndEscrowItemsBlockEnhancement(tempDir);
+      testOverLimitRuneRequestEmits18AE(tempDir);
       System.out.println("ALL ENHANCE POLICY/TABS/EQUIPPED/VANILLA REGRESSION CHECKS PASSED");
     } finally {
       try (var walk = Files.walk(tempDir)) {
@@ -152,11 +156,12 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
             db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
             Map.of(6, 1), true, new FixedRng(9999), List.of());
         long expectedScrolls = solo ? 10 : 9;
-        check(!res.attempt().improved() && res.protectedApplied() && !res.downgraded()
+        boolean expectedProtected = !solo;
+        check(!res.attempt().improved() && res.protectedApplied() == expectedProtected && !res.downgraded()
             && res.attempt().level() == 15
             && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=10") == 15
             && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == expectedScrolls,
-            "protection fuse prevents downgrade and only consumes in vanilla >= +10 failure (solo=" + solo + ")");
+            "protection fuse prevents downgrade and only consumes/sets protectedApplied in vanilla >= +10 failure (solo=" + solo + ")");
       }
     }
     // Vanilla < +10 safe tier and >= +10 success must NOT waste protection scroll; lucky rune still consumes.
@@ -166,18 +171,20 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
       var safeFail = EnhanceSync.applyWithRunes(
           db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
           Map.of(5, 1, 6, 1), true, new FixedRng(9999), List.of());
-      check(!safeFail.attempt().improved() && !safeFail.downgraded() && safeFail.attempt().level() == 9
+      check(!safeFail.attempt().improved() && !safeFail.protectedApplied()
+          && !safeFail.downgraded() && safeFail.attempt().level() == 9
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == 9
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 10,
-          "vanilla +9 failure must consume lucky rune but keep protection scroll intact");
+          "vanilla +9 failure must consume lucky rune, keep protection scroll intact, and report protectedApplied=false");
 
       exec(db, "UPDATE character_inventory SET enhance_level=10 WHERE id=10");
       var plus10Success = EnhanceSync.applyWithRunes(
           db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
           Map.of(6, 1), true, new FixedRng(0), List.of());
-      check(plus10Success.attempt().improved() && plus10Success.attempt().level() == 11
+      check(plus10Success.attempt().improved() && !plus10Success.protectedApplied()
+          && plus10Success.attempt().level() == 11
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 10,
-          "vanilla +10 success must not consume protection scroll");
+          "vanilla +10 success must not consume protection scroll or report protectedApplied=true");
     }
     System.out.println("PASS [2/6]: protection fuse on-demand consumption (solo/safe/success intact, vanilla >=+10 fail consumes)");
   }
@@ -543,6 +550,175 @@ public final class EnhancePolicyTabsEquippedVanillaRegression {
       }
     }
     System.out.println("PASS [6/6]: illegal enhance emits safe 0x18AE FAILED frame + 3695 with zero mutation");
+  }
+
+  private static void testVanillaPartFeeParity() {
+    check(EnhanceService.equipPartCode("AETHERARTIFACT") == 15
+        && EnhanceService.equipPartCode("ARTIFACT") == 15
+        && EnhanceService.equipPartCode("15") == 15,
+        "artifact equipPartCode must resolve to 15");
+    check(EnhanceService.equipPartCode("PET_WEAPON") == 27
+        && EnhanceService.equipPartCode("27") == 27,
+        "pet equipPartCode must resolve to 27");
+    int artifactFee = EnhanceService.vanillaEnhanceFee(
+        70, "LEGENDARY", 10, EnhanceService.equipPartCode("AETHERARTIFACT"));
+    int petFee = EnhanceService.vanillaEnhanceFee(
+        70, "LEGENDARY", 10, EnhanceService.equipPartCode("PET_WEAPON"));
+    check(artifactFee == 104000, "artifact part=15 Lv70 LEGENDARY +10 fee must be 104000, got " + artifactFee);
+    check(petFee == 120000, "pet part=27 Lv70 LEGENDARY +10 fee must be 120000, got " + petFee);
+    System.out.println("PASS [8/11]: vanilla artifact(15)=104000 and pet(27)=120000 part fee parity");
+  }
+
+  private static void testPityDriftReconciliationAndMissingPityTableFallback(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("pity-drift-and-missing-table.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedMinimalDb(db, 10, "LEGENDARY", 70);
+      // Seed ledger schema via an initial failed attempt on Sword_A.
+      var init = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(9999), List.of());
+      check(!init.attempt().improved() && init.attempt().losses() == 1, "initial rune miss sets pity=1");
+
+      // Simulate upward pity drift: solo_enhance_blessing=3 while economy_enhance_pity=1.
+      exec(db, "UPDATE solo_enhance_blessing SET misses=3 WHERE instance_id=10");
+      exec(db, "UPDATE economy_enhance_pity SET misses=1 WHERE instance_id=10");
+      var reconciled = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(9999), List.of());
+      check(!reconciled.attempt().improved()
+          && reconciled.attempt().losses() == 4
+          && queryLong(db, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10") == 4
+          && queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 4,
+          "rune enhance must reconcile pity drift upward (3 -> 4) instead of throwing Inconsistent pity progress");
+
+      // Simulate missing economy_enhance_pity table when economy_ledger_version already exists.
+      exec(db, "DROP TABLE economy_enhance_pity");
+      exec(db, "UPDATE character_inventory SET enhance_level=14 WHERE id=10");
+      exec(db, "UPDATE solo_enhance_blessing SET misses=2 WHERE instance_id=10");
+      var missingPityRune = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(9999), List.of());
+      check(!missingPityRune.attempt().improved()
+          && missingPityRune.attempt().losses() == 3
+          && queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 3,
+          "rune enhance must safely fall back to legacyMisses when economy_enhance_pity is missing");
+
+      var missingPityBare = new EnhanceService(db, new FixedRng(9999))
+          .apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL);
+      check(!missingPityBare.improved()
+          && missingPityBare.losses() == 4
+          && queryLong(db, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 4,
+          "bare enhance must also safely fall back when economy_enhance_pity is missing");
+
+      // Dual-attribute rune (bonusBps > 0 && protection == true) must still be consumed when consumeProtection=false.
+      var resolvedClass = Class.forName("org.jfzr.game.RuneEnhancement$ResolvedRune");
+      var selectionClass = Class.forName("org.jfzr.game.RuneEnhancement$RuneSelection");
+      var resolvedCtor = resolvedClass.getDeclaredConstructor(
+          EnhanceSync.ConsumedRune.class, int.class, boolean.class);
+      resolvedCtor.setAccessible(true);
+      var selectionCtor = selectionClass.getDeclaredConstructor(List.class, int.class, boolean.class);
+      selectionCtor.setAccessible(true);
+      var consumedMethod = selectionClass.getDeclaredMethod("consumedRunes", boolean.class);
+      consumedMethod.setAccessible(true);
+      var dualConsumed = new EnhanceSync.ConsumedRune(901L, 1, 8, "Dual_Rune_Protect", 1, 2);
+      var pureProtConsumed = new EnhanceSync.ConsumedRune(902L, 1, 9, "Pure_Protect", 1, 2);
+      Object selection = selectionCtor.newInstance(
+          List.of(
+              resolvedCtor.newInstance(dualConsumed, 500, true),
+              resolvedCtor.newInstance(pureProtConsumed, 0, true)),
+          500, true);
+      List<?> whenNoProt = (List<?>) consumedMethod.invoke(selection, false);
+      List<?> whenProt = (List<?>) consumedMethod.invoke(selection, true);
+      check(whenNoProt.size() == 1 && whenNoProt.get(0).equals(dualConsumed) && whenProt.size() == 2,
+          "dual-attribute rune (bonusBps>0 & protection) must be consumed even when consumeProtection=false");
+    }
+    System.out.println("PASS [9/11]: pity drift upward reconciliation and missing economy_enhance_pity safe fallback");
+  }
+
+  private static void testTradeSessionsAndEscrowItemsBlockEnhancement(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("trade-sessions-and-escrow-items.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedMinimalDb(db, 10, "LEGENDARY", 70);
+      exec(db, "CREATE TABLE trade_sessions(trade_id TEXT PRIMARY KEY, initiator_id INT, partner_id INT, status TEXT)");
+      exec(db, "CREATE TABLE trade_escrow_items(escrow_id INTEGER PRIMARY KEY AUTOINCREMENT, trade_id TEXT, owner_id INT, item_uid INT NOT NULL DEFAULT 0, state TEXT)");
+
+      var svc = new EnhanceService(db, new FixedRng(0));
+      for (String activeStatus : List.of("PENDING", "OPEN", "FIRST_CONFIRMED")) {
+        exec(db, "DELETE FROM trade_sessions");
+        exec(db, "INSERT INTO trade_sessions VALUES('ts-1', 1, 2, '" + activeStatus + "')");
+        check(throwsIllegalArgument(() -> svc.apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL)),
+            "trade_sessions status=" + activeStatus + " must block bare enhance");
+        check(throwsIllegalArgument(() -> EnhanceSync.applyWithRunes(
+            db, 1, 0, 1, false, 1, 4, EnhanceService.MATERIAL,
+            Map.of(5, 1), false, new FixedRng(0), List.of())),
+            "trade_sessions status=" + activeStatus + " must block rune enhance");
+      }
+
+      exec(db, "UPDATE trade_sessions SET status='COMMITTED' WHERE trade_id='ts-1'");
+      exec(db, "INSERT INTO trade_escrow_items(trade_id, owner_id, state) VALUES('ts-1', 1, 'HELD')");
+      check(throwsIllegalArgument(() -> svc.apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL)),
+          "trade_escrow_items state=HELD must block bare enhance");
+      check(throwsIllegalArgument(() -> EnhanceSync.applyWithRunes(
+          db, 1, 0, 1, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(0), List.of())),
+          "trade_escrow_items state=HELD must block rune enhance");
+
+      exec(db, "UPDATE trade_escrow_items SET state='RELEASED'");
+      var allowed = EnhanceSync.applyWithRunes(
+          db, 1, 0, 1, false, 1, 4, EnhanceService.MATERIAL,
+          Map.of(5, 1), false, new FixedRng(0), List.of());
+      check(allowed.attempt().improved() && allowed.attempt().level() == 11,
+          "terminal trade_sessions + RELEASED trade_escrow_items must allow enhance");
+    }
+
+    // Verify trade_sessions using legacy 'state' column name is also guarded.
+    Path stateColPath = tempDir.resolve("trade-sessions-state-col.db");
+    try (Database db = new Database(stateColPath.toString(), SoloBalance.VANILLA)) {
+      seedMinimalDb(db, 10, "LEGENDARY", 70);
+      exec(db, "CREATE TABLE trade_sessions(trade_id TEXT PRIMARY KEY, initiator_id INT, partner_id INT, state TEXT)");
+      exec(db, "INSERT INTO trade_sessions VALUES('ts-2', 2, 1, 'OPEN')");
+      check(throwsIllegalArgument(() -> new EnhanceService(db, new FixedRng(0))
+          .apply(1, 0, 0, 1, 4, EnhanceService.MATERIAL)),
+          "trade_sessions state=OPEN must block partner enhance");
+    }
+    System.out.println("PASS [10/11]: active trade_sessions (status/state) and trade_escrow_items(HELD) block enhance");
+  }
+
+  private static void testOverLimitRuneRequestEmits18AE(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("over-limit-rune-18ae.db");
+    try (Database db = new Database(dbPath.toString(), SoloBalance.from(new Properties()))) {
+      seedOnlineDb(db, 5);
+      long goldBefore = queryLong(db, "SELECT gold FROM game_character WHERE id=1");
+      long enhBefore = queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=11");
+      long stoneBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14");
+      long runeBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15");
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(dbPath, db)) {
+        Session session = onlineSession(ch);
+        // Exceed MAX_BONUS_RUNES_PER_ATTEMPT (qty=9 > 8) so parseRequest returns null.
+        byte[] overLimitReq = buildEnhancePacket(0, 1, Map.of(5, 9), 4, 1, 0, false, EnhanceService.MATERIAL);
+        check(EnhanceSync.handle(ctx, session, new Packet(OP_ENHANCE_REQ, overLimitReq)),
+            "handle over-limit rune 0xE61E");
+        List<Packet> pkts = drainPackets(ch);
+        Packet res18ae = pkts.stream().filter(p -> p.opcode() == OP_ENHANCE_RES).findFirst().orElse(null);
+        check(res18ae != null, "over-limit rune 0xE61E must emit 0x18AE(1,0,0) unlock frame");
+        var reader = new org.jfzr.protocol.PacketReader(res18ae.body());
+        check(reader.u32() == 1L, "over-limit 0x18AE resultCode must be 1 (FAILED)");
+        // Skip RewardItems (u16 tag + u16 kind + u32 count=0) and BlockExpiration (u16 tag + u16 kind + u64=0).
+        reader.u16(); reader.u16(); reader.u32();
+        reader.u16(); reader.u16(); reader.u64();
+        check(reader.u32() == 0L && reader.u32() == 0L,
+            "over-limit 0x18AE must carry losses=0 and level=0");
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == goldBefore
+            && queryLong(db, "SELECT enhance_level FROM character_inventory WHERE id=11") == enhBefore
+            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=14") == stoneBefore
+            && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=15") == runeBefore,
+            "over-limit rune 0xE61E must leave gold, gear, stone, and rune untouched");
+      } finally {
+        ch.finishAndReleaseAll();
+      }
+    }
+    System.out.println("PASS [11/11]: over-limit rune 0xE61E emits 0x18AE(1, 0, 0) unlock frame with zero mutation");
   }
 
   private static byte[] buildEnhancePacket(
