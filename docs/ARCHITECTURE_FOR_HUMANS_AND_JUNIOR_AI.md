@@ -88,3 +88,6 @@ WorldBossWindows 管活动期，WorldBossStandings 管榜单，WorldBossDamageSt
 
 ### 公会远征的周字段和排行
 已有数据库的四个周字段必须各自检查，不能因为成员周期已存在就跳过公会周期；迁移不覆盖历史值或积分。个人名次和关卡前 20 由 GuildExpeditionRankRead 读取。先按远征计算用时，再按不同角色汇总贡献，避免把一场多人远征的时间重复相加。个人名次不截断；只有展示列表最多 20 项。
+
+### Boss 与隐藏波次的发包入口
+StageDynamicEventPushCodec 负责七种 Boss 消息和六种隐藏波次/召唤消息。0x7EAE 的 Buffer 只写一个目录定义的数组头，之后是连续原字节；不要把每个字节包装成对象。五种限时挑战消息仍由独立计时器路径处理。
