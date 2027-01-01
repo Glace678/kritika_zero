@@ -165,14 +165,17 @@ public final class P12CombatReports {
   }
 
   public static void recordVerifiedPositionSync(Session session, float[] pos, long clientTs) {
-    if (!ENABLED || pos == null || pos.length < 3) {
+    if (!ENABLED
+        || !CombatReportValues.isFiniteVec3(pos)
+        || !FairPlayReportBridge.isWithinBounds(pos)) {
       return;
     }
+    float[] safePos = new float[] {pos[0], pos[1], pos[2]};
     ActorReportState state = stateOf(session);
-    state.lastPosition = pos;
+    state.lastPosition = safePos;
     state.lastPositionTimestamp = (int) clientTs;
     if (session != null) {
-      session.scenePosition(pos);
+      session.scenePosition(safePos.clone());
     }
   }
 

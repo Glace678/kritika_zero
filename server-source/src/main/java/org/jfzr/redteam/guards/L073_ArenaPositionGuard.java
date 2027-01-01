@@ -136,6 +136,15 @@ public final class L073_ArenaPositionGuard {
         && isFinitePosition(pos[0], pos[1], pos[2]);
   }
 
+  /** 判断地图标识是否为已注册 PVP 擂台场景，避免将普通城镇或大地图误套擂台包围盒。 */
+  public static boolean isRegisteredArenaStage(String stageId) {
+    if (stageId == null || stageId.isBlank()) {
+      return false;
+    }
+    String key = stageId.trim().toLowerCase(Locale.ROOT);
+    return STAGE_BOUNDS.containsKey(key);
+  }
+
   /** 按地图/副本标识解析擂台包围盒配置，未注册或为空时回退 {@link #DEFAULT_PVP_ARENA_BOUNDS}。 */
   public static ArenaBounds boundsForStage(String stageId) {
     if (stageId == null || stageId.isBlank()) {

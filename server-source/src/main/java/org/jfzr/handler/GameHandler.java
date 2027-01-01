@@ -720,27 +720,70 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
       org.jfzr.fairplay.Signal signal =
           org.jfzr.fairplay.FairPlayReportBridge.checkPosition(db, session, pos, clientTs);
       if (!signal.allowedEvent() && org.jfzr.fairplay.FairPlayReportBridge.enforceReportsEnabled()) {
-        float[] lastValid = session.scenePosition();
-        if (pullbackSender != null
-            && lastValid != null
-            && lastValid.length >= 3
-            && session.playerSerial() > 0) {
-          pullbackSender.accept(
-              session,
-              org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
-                  session.playerSerial(), lastValid, (int) Math.max(0L, clientTs)));
-        }
+        emitSafeAoiPullback(session, clientTs, pullbackSender);
+        return false;
+      }
+      if (!isWithinStageMovementBounds(session, pos)) {
+        emitSafeAoiPullback(session, clientTs, pullbackSender);
         return false;
       }
     }
 
     if (villagePositions != null) {
-      villagePositions.onMovementUplink(session, packet);
+      VillagePositionStream.UplinkOutcome outcome =
+          villagePositions.onMovementUplinkWithOutcome(session, packet);
+      if (!outcome.accepted()) {
+        return false;
+      }
     }
     if (opcode == org.jfzr.net.aoi.VillagePositionStream.OP_POSITION_SYNC && validDecode) {
-      org.jfzr.feature.P12CombatReports.recordVerifiedPositionSync(session, pos, clientTs);
+      return commitVerifiedAoiPosition(session, pos, clientTs);
     }
     return true;
+  }
+
+  private static boolean isWithinStageMovementBounds(Session session, float[] pos) {
+    if (!org.jfzr.redteam.guards.L073_ArenaPositionGuard.isFinitePosition(pos)) {
+      return false;
+    }
+    String stage = session.currentStage();
+    if (org.jfzr.redteam.guards.L073_ArenaPositionGuard.isRegisteredArenaStage(stage)) {
+      org.jfzr.redteam.guards.L073_ArenaPositionGuard.ArenaBounds bounds =
+          org.jfzr.redteam.guards.L073_ArenaPositionGuard.boundsForStage(stage);
+      return bounds.contains(pos[0], pos[1], pos[2]);
+    }
+    return org.jfzr.fairplay.FairPlayReportBridge.isWithinBounds(pos);
+  }
+
+  private static boolean commitVerifiedAoiPosition(Session session, float[] pos, long clientTs) {
+    String stage = session.currentStage();
+    if (org.jfzr.redteam.guards.L073_ArenaPositionGuard.isRegisteredArenaStage(stage)) {
+      org.jfzr.redteam.guards.L073_ArenaPositionGuard.ArenaBounds bounds =
+          org.jfzr.redteam.guards.L073_ArenaPositionGuard.boundsForStage(stage);
+      org.jfzr.redteam.guards.L073_ArenaPositionGuard.SyncEvaluation eval =
+          org.jfzr.redteam.guards.L073_ArenaPositionGuard.applyGuardedPositionSync(
+              session, 1, pos, clientTs, bounds);
+      return eval.accepted();
+    }
+    org.jfzr.feature.P12CombatReports.recordVerifiedPositionSync(session, pos, clientTs);
+    return true;
+  }
+
+  private static void emitSafeAoiPullback(
+      Session session,
+      long clientTs,
+      java.util.function.BiConsumer<Session, Packet> pullbackSender) {
+    if (pullbackSender == null || session.playerSerial() <= 0) {
+      return;
+    }
+    float[] lastValid = session.scenePosition();
+    if (!org.jfzr.redteam.guards.L073_ArenaPositionGuard.isFinitePosition(lastValid)) {
+      return;
+    }
+    pullbackSender.accept(
+        session,
+        org.jfzr.net.aoi.VillagePositionStream.encodePositionSync(
+            session.playerSerial(), lastValid, (int) Math.max(0L, clientTs)));
   }
 
   public static org.jfzr.economy.ChatSync.MegaphoneItemVerifier megaphoneVerifier(
