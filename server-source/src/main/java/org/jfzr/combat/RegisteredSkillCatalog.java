@@ -32,6 +32,14 @@ final class RegisteredSkillCatalog {
     return definition == null ? 0L : definition.cooldownMillis();
   }
 
+  static String skillId(Path root, int skillHash) {
+    if (root == null) {
+      return "";
+    }
+    Definition definition = load(root).get(skillHash);
+    return definition == null || definition.id() == null ? "" : definition.id();
+  }
+
   static long mpCost(Path root, int skillHash) {
     return mpCost(root, skillHash, 0d);
   }

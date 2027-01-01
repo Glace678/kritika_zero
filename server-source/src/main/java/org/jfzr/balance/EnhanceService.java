@@ -497,6 +497,13 @@ public final class EnhanceService {
     var changedQuests = org.jfzr.data.dao.QuestRuntimeDao.recordSuccessfulEnhancement(
         connection, id, target.item(), target.enhancement(), outcome.nextLevel(), questGrades);
     tx.execute("COMMIT");
+    EconomyTransaction.recordPostCommitCurrencyChange(
+        db,
+        id,
+        org.jfzr.fairplay.EconomyAndProtocolValidator.Source.SHOP,
+        target.gold(),
+        -fee,
+        target.gold() - fee);
     int reportedLosses = reportedBlessing(outcome, journal != null);
     return new Attempt(
         target.item(), outcome.nextLevel(), reportedLosses, improved, fee, target.gold() - fee,

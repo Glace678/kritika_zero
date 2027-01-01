@@ -235,6 +235,10 @@ public final class SkillCast {
     return RegisteredSkillCatalog.cooldownMillis(root, skillHash);
   }
 
+  public static String skillId(Path root, int skillHash) {
+    return RegisteredSkillCatalog.skillId(root, skillHash);
+  }
+
   public static long mpCost(Path root, int skillHash) {
     return RegisteredSkillCatalog.mpCost(root, skillHash);
   }

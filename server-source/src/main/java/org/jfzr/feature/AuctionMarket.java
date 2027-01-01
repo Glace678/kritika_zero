@@ -190,6 +190,7 @@ final class AuctionMarket {
     long net = Math.subtractExact(cost, fee);
     game.gold(connection, -cost);
     if (net > 0L) {
+      long sellerBefore = one(connection, "SELECT gold FROM game_character WHERE id=?", seller);
       require(
           exec(
                   connection,
@@ -198,6 +199,12 @@ final class AuctionMarket {
                   seller,
                   net)
               == 1);
+      org.jfzr.economy.EconomyTransaction.recordCurrencyChange(
+          seller,
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Source.MARKET,
+          sellerBefore,
+          net,
+          sellerBefore + net);
     }
     String sourceKey = "auction:legacy-buy:" + oid + ":" + beforeQty + ":" + n;
     Phase9MarketActivities.deliverPurchasedItem(

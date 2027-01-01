@@ -95,21 +95,38 @@ public final class Phase9Endgame {
   <T> T write(Tx<T> op) throws Exception {
     // Critical gameplay mutations never wait for the timer and never acknowledge before commit.
     if (lane != null) {
-      return lane.write(
-          true,
-          connection -> {
-            require(one(connection, "SELECT count(*) FROM game_character WHERE id=?", who) == 1);
-            return op.apply(connection);
-          });
-    }
-
-    try (Connection currentConnection = db.open();
-        var tx = new WriteTxn(currentConnection)) {
-      require(one(currentConnection, "SELECT count(*) FROM game_character WHERE id=?", who) == 1);
-      T result = op.apply(currentConnection);
-      tx.commit();
+      List<Runnable> postCommit = new ArrayList<>(4);
+      T result =
+          lane.write(
+              true,
+              connection ->
+                  org.jfzr.economy.EconomyTransaction.captureAuditWork(
+                      db,
+                      () -> {
+                        require(
+                            one(connection, "SELECT count(*) FROM game_character WHERE id=?", who)
+                                == 1);
+                        return op.apply(connection);
+                      },
+                      postCommit::add));
+      for (Runnable task : postCommit) {
+        task.run();
+      }
       return result;
     }
+
+    return org.jfzr.economy.EconomyTransaction.runWithAuditScope(
+        db,
+        () -> {
+          try (Connection currentConnection = db.open();
+              var tx = new WriteTxn(currentConnection)) {
+            require(
+                one(currentConnection, "SELECT count(*) FROM game_character WHERE id=?", who) == 1);
+            T result = op.apply(currentConnection);
+            tx.commit();
+            return result;
+          }
+        });
   }
 
   static void require(boolean b) {
@@ -180,6 +197,7 @@ public final class Phase9Endgame {
   }
 
   void gold(Connection connection, long delta) throws Exception {
+    long before = one(connection, "SELECT gold FROM game_character WHERE id=?", who);
     require(
         exec(
                 connection,
@@ -189,6 +207,14 @@ public final class Phase9Endgame {
                 who,
                 delta)
             == 1);
+    if (delta != 0L) {
+      org.jfzr.economy.EconomyTransaction.recordCurrencyChange(
+          who,
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Source.MARKET,
+          before,
+          delta,
+          before + delta);
+    }
   }
 
   void credit(Connection connection, String name, int count) throws Exception {

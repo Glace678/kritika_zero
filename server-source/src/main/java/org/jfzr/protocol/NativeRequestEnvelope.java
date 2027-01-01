@@ -39,6 +39,25 @@ public final class NativeRequestEnvelope {
     throw new IllegalArgumentException("Native request has an invalid length or checksum");
   }
 
+  /**
+   * Returns the 8-bit client sequence byte (0..255) when the packet carries a valid native
+   * envelope trailer (3-byte [seq, crcHi, crcLo]), or -1 otherwise.
+   */
+  public static int sequenceByteIfValid(Packet packet) {
+    if (packet == null) {
+      return -1;
+    }
+    byte[] body = packet.body();
+    int opcode = packet.opcode();
+    if (body == null || body.length < TRAILER_BYTES || opcode < 0 || opcode > 0xFFFF) {
+      return -1;
+    }
+    if (!validChecksum(opcode, body)) {
+      return -1;
+    }
+    return body[body.length - TRAILER_BYTES] & 0xFF;
+  }
+
   private static boolean validChecksum(int opcode, byte[] body) {
     int total = FrameCodec.HEADER_LEN + body.length;
     int stream = FrameCodec.HASH_NETSTREAM;
