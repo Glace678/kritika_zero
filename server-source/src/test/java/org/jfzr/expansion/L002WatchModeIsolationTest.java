@@ -5,7 +5,18 @@
 
 package org.jfzr.expansion;
 
+import io.netty.bootstrap.Bootstrap;
+import io.netty.bootstrap.ServerBootstrap;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelInboundHandlerAdapter;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.EventLoop;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.channel.local.LocalAddress;
+import io.netty.channel.local.LocalChannel;
+import io.netty.channel.local.LocalIoHandler;
+import io.netty.channel.local.LocalServerChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -15,6 +26,11 @@ import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
@@ -49,6 +65,10 @@ public final class L002WatchModeIsolationTest {
       testPrivacyPasswordChannelAndLivenessGuards(db);
       testDisconnectAndStageCloseCleanupZeroLeaks(db);
       testDispatcherRegistrationOfAllNineDevEnvRoutes();
+      testCrossEventLoopWatchSuccess(db);
+      testCrossEventLoopMutualWatchNoDeadlock(db);
+      testCrossEventLoopRetiredRoomImmediateReject(db);
+      testCloseRaceBetweenSnapshotAndTryBindZeroLeaks(db);
       System.out.println("PASS L002WatchModeIsolationTest checks=" + checks);
     } finally {
       L002WatchModeRegistry.shared().clearAll();
@@ -340,6 +360,283 @@ public final class L002WatchModeIsolationTest {
       var target = dispatcher.resolve(op, false, false);
       check(target != null && target.name().startsWith("devenv."),
           "DevEnv opcode 0x" + Integer.toHexString(op) + " registered in dispatcher");
+    }
+  }
+
+  private static void testCrossEventLoopWatchSuccess(Database db) throws Exception {
+    runWithTwoWorkerEventLoops((address, worker0, worker1) -> {
+      L002WatchModeRegistry registry = new L002WatchModeRegistry();
+      L002FairPlayBridge_PR997.clearAll();
+      Session host = connectLocalSession(worker0, address, "cross-host", "player_cross", 601, 10001, false);
+      Session gm = connectLocalSession(worker1, address, "cross-gm", "gm_super", 602, 10002, true);
+      try {
+        worker0.submit(() -> {
+          host.scenePosition(new float[] {42.5f, 1.5f, -18.0f});
+          host.sceneDirection(new float[] {0.0f, 0.0f, 1.0f});
+          host.currentStage("Stage_Cross_Loop");
+          host.combatSector("Sector_A");
+          host.combatPlayerHp(9500.0);
+          host.combatPlayerMp(600.0);
+        }).sync();
+        registry.registerHostRoom(host, 1, false, "", true);
+        registry.bindSessionChannel(gm, 1);
+
+        List<Packet> sent = new CopyOnWriteArrayList<>();
+        CountDownLatch twoPackets = new CountDownLatch(2);
+        BiConsumer<Session, Packet> sender = (s, p) -> {
+          sent.add(p);
+          twoPackets.countDown();
+        };
+        Packet req = L002WatchModeCodec.encodeRequestWatchMode(10001, true);
+        worker1.submit(() -> DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gm, req, sender)).sync();
+
+        check(twoPackets.await(500, TimeUnit.MILLISECONDS), "cross-EventLoop watch delivers 0xE34F + 0x6B10 within 500ms");
+        check(sent.size() == 2 && sent.get(0).opcode() == 0xE34F && sent.get(1).opcode() == 0x6B10,
+            "cross-EventLoop packet order is 0xE34F then 0x6B10");
+        L002WatchModeCodec.WatchModeResult wireRes = L002WatchModeCodec.decodeWatchModeResult(sent.get(0));
+        check(wireRes.targetSerial() == 10001 && wireRes.enable(), "cross-EventLoop 0xE34F enable=true");
+        L002WatchModeCodec.WatchLoadEnd wireLoad = L002WatchModeCodec.decodeWatchLoadEnd(sent.get(1));
+        check(wireLoad.startPosition()[0] == 42.5f && wireLoad.startPosition()[2] == -18.0f,
+            "cross-EventLoop 0x6B10 carries host position");
+        check(registry.isSpectating(gm) && registry.spectatorCount() == 1 && registry.roomCount() == 1,
+            "cross-EventLoop spectator bound cleanly");
+      } finally {
+        closeSessionChannel(gm);
+        closeSessionChannel(host);
+      }
+    });
+  }
+
+  private static void testCrossEventLoopMutualWatchNoDeadlock(Database db) throws Exception {
+    runWithTwoWorkerEventLoops((address, worker0, worker1) -> {
+      L002WatchModeRegistry registry = new L002WatchModeRegistry();
+      L002FairPlayBridge_PR997.clearAll();
+      Session gmA = connectLocalSession(worker0, address, "gm-mutual-a", "gm_super", 611, 10101, false);
+      Session gmB = connectLocalSession(worker1, address, "gm-mutual-b", "gm_operator", 612, 10102, false);
+      try {
+        registry.registerHostRoom(gmA, 1, false, "", true);
+        registry.registerHostRoom(gmB, 1, false, "", true);
+
+        List<Packet> sentA = new CopyOnWriteArrayList<>();
+        List<Packet> sentB = new CopyOnWriteArrayList<>();
+        CountDownLatch allReceipts = new CountDownLatch(4);
+        CyclicBarrier simultaneousStart = new CyclicBarrier(2);
+        BiConsumer<Session, Packet> senderA = (s, p) -> {
+          sentA.add(p);
+          allReceipts.countDown();
+        };
+        BiConsumer<Session, Packet> senderB = (s, p) -> {
+          sentB.add(p);
+          allReceipts.countDown();
+        };
+
+        Packet watchB = L002WatchModeCodec.encodeRequestWatchMode(10102, true);
+        Packet watchA = L002WatchModeCodec.encodeRequestWatchMode(10101, true);
+        long startNanos = System.nanoTime();
+        worker0.execute(() -> {
+          awaitBarrier(simultaneousStart);
+          DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gmA, watchB, senderA);
+        });
+        worker1.execute(() -> {
+          awaitBarrier(simultaneousStart);
+          DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gmB, watchA, senderB);
+        });
+
+        boolean completed = allReceipts.await(500, TimeUnit.MILLISECONDS);
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        check(completed && elapsedMs < 500, "mutual cross-EventLoop watch completes without deadlock in <500ms");
+        check(sentA.size() == 2 && sentA.get(0).opcode() == 0xE34F && sentA.get(1).opcode() == 0x6B10,
+            "GM-A received 0xE34F + 0x6B10");
+        check(sentB.size() == 2 && sentB.get(0).opcode() == 0xE34F && sentB.get(1).opcode() == 0x6B10,
+            "GM-B received 0xE34F + 0x6B10");
+        check(registry.spectatorCount() == 2 && registry.roomCount() == 2,
+            "both GMs bound as spectators across two rooms");
+      } finally {
+        closeSessionChannel(gmA);
+        closeSessionChannel(gmB);
+      }
+    });
+  }
+
+  private static void testCrossEventLoopRetiredRoomImmediateReject(Database db) throws Exception {
+    runWithTwoWorkerEventLoops((address, worker0, worker1) -> {
+      L002WatchModeRegistry registry = new L002WatchModeRegistry();
+      L002FairPlayBridge_PR997.clearAll();
+      Session host = connectLocalSession(worker0, address, "retired-host", "player_ret", 621, 10201, false);
+      Session gm = connectLocalSession(worker1, address, "retired-gm", "gm_super", 622, 10202, true);
+      try {
+        registry.registerHostRoom(host, 1, false, "", true);
+        registry.bindSessionChannel(gm, 1);
+        worker0.submit(() -> host.stageRoom().retireDeparting()).sync();
+
+        List<Packet> sent = new CopyOnWriteArrayList<>();
+        CountDownLatch rejectLatch = new CountDownLatch(1);
+        BiConsumer<Session, Packet> sender = (s, p) -> {
+          sent.add(p);
+          rejectLatch.countDown();
+        };
+        Packet req = L002WatchModeCodec.encodeRequestWatchMode(10201, true);
+        long startNanos = System.nanoTime();
+        worker1.execute(() -> DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gm, req, sender));
+
+        boolean received = rejectLatch.await(200, TimeUnit.MILLISECONDS);
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        check(received && elapsedMs < 50, "retired StageRoom rejects cross-EventLoop watch in <50ms");
+        check(sent.size() == 1 && sent.get(0).opcode() == 0xE34F, "retired room returns single 0xE34F");
+        check(!L002WatchModeCodec.decodeWatchModeResult(sent.get(0)).enable(), "retired room returns enable=false");
+        check(!registry.isSpectating(gm) && registry.spectatorCount() == 0 && registry.roomCount() == 0,
+            "retired room leaves zero spectator bindings");
+      } finally {
+        closeSessionChannel(gm);
+        closeSessionChannel(host);
+      }
+    });
+  }
+
+  private static void testCloseRaceBetweenSnapshotAndTryBindZeroLeaks(Database db) throws Exception {
+    runWithTwoWorkerEventLoops((address, worker0, worker1) -> {
+      L002WatchModeRegistry registry = new L002WatchModeRegistry();
+      L002FairPlayBridge_PR997.clearAll();
+      Session host = connectLocalSession(worker0, address, "race-host", "player_race", 631, 10301, false);
+      Session gm = connectLocalSession(worker1, address, "race-gm", "gm_super", 632, 10302, true);
+      try {
+        // Part 1: Direct race between captureAsync callback and tryBindSpectator
+        registry.registerHostRoom(host, 1, false, "", true);
+        registry.bindSessionChannel(gm, 1);
+        L002WatchModeRegistry.AccessDecision decision = registry.validateWatchAccess(db, gm, 10301, "");
+        check(decision.allowed() && decision.policy() != null, "race test initial access allowed");
+
+        CountDownLatch callbackDone = new CountDownLatch(1);
+        AtomicReference<L002WatchModeRegistry.WatchBinding> bindResult = new AtomicReference<>();
+        AtomicReference<L002WatchSnapshotBuilder.WatchSceneSnapshot> snapResult = new AtomicReference<>();
+        worker1.execute(() -> L002WatchSnapshotBuilder.captureAsync(
+            host,
+            decision.policy().expectedRoom(),
+            snapshot -> {
+              snapResult.set(snapshot);
+              registry.onHostRoomClosed(host, (s, p) -> {});
+              bindResult.set(registry.tryBindSpectator(gm, decision.policy()));
+              callbackDone.countDown();
+            }));
+
+        check(callbackDone.await(500, TimeUnit.MILLISECONDS), "captureAsync callback completed");
+        check(snapResult.get() != null, "snapshot was captured before room closed");
+        check(bindResult.get() == null, "tryBindSpectator returns null after onHostRoomClosed");
+        check(registry.spectatorCount() == 0 && registry.roomCount() == 0 && registry.registeredHostRoomCount() == 0,
+            "zero spectator/room leak after snapshot-to-bind close race");
+
+        // Part 2: End-to-end router close race while captureAsync is queued on host EventLoop
+        registry.registerHostRoom(host, 1, false, "", true);
+        List<Packet> sent = new CopyOnWriteArrayList<>();
+        CountDownLatch rejectLatch = new CountDownLatch(1);
+        CountDownLatch ownerHeld = new CountDownLatch(1);
+        CountDownLatch releaseOwner = new CountDownLatch(1);
+        worker0.execute(() -> {
+          ownerHeld.countDown();
+          awaitLatch(releaseOwner);
+          DevEnvGuardRouter_PR997.onHostStageClosed(registry, host, (s, p) -> {});
+        });
+        check(ownerHeld.await(500, TimeUnit.MILLISECONDS), "worker0 acquired gate");
+
+        Packet req = L002WatchModeCodec.encodeRequestWatchMode(10301, true);
+        BiConsumer<Session, Packet> sender = (s, p) -> {
+          sent.add(p);
+          rejectLatch.countDown();
+        };
+        worker1.submit(() -> DevEnvGuardRouter_PR997.handleRequestWatchMode(registry, db, gm, req, sender)).sync();
+        releaseOwner.countDown();
+
+        check(rejectLatch.await(500, TimeUnit.MILLISECONDS), "router close race delivers 0xE34F reject");
+        check(sent.size() == 1 && sent.get(0).opcode() == 0xE34F, "router close race sends single 0xE34F");
+        check(!L002WatchModeCodec.decodeWatchModeResult(sent.get(0)).enable(), "router close race sends enable=false");
+        check(registry.spectatorCount() == 0 && registry.roomCount() == 0 && registry.registeredHostRoomCount() == 0,
+            "router close race leaves exact zero registry entries");
+      } finally {
+        closeSessionChannel(gm);
+        closeSessionChannel(host);
+      }
+    });
+  }
+
+  @FunctionalInterface
+  private interface TwoWorkerScenario {
+    void run(LocalAddress address, EventLoop worker0, EventLoop worker1) throws Exception;
+  }
+
+  private static void runWithTwoWorkerEventLoops(TwoWorkerScenario scenario) throws Exception {
+    var serverGroup = new MultiThreadIoEventLoopGroup(1, LocalIoHandler.newFactory());
+    var workerGroup = new MultiThreadIoEventLoopGroup(2, LocalIoHandler.newFactory());
+    var address = new LocalAddress("l002-watch-loop-" + System.nanoTime());
+    Channel serverChannel = null;
+    try {
+      serverChannel = new ServerBootstrap()
+          .group(serverGroup, serverGroup)
+          .channel(LocalServerChannel.class)
+          .childHandler(new ChannelInitializer<LocalChannel>() {
+            @Override
+            protected void initChannel(LocalChannel ch) {
+              ch.pipeline().addLast(new ChannelInboundHandlerAdapter());
+            }
+          })
+          .bind(address)
+          .sync()
+          .channel();
+      EventLoop worker0 = workerGroup.next();
+      EventLoop worker1 = workerGroup.next();
+      check(worker0 != worker1, "two-thread MultiThreadIoEventLoopGroup exposes distinct EventLoops");
+      scenario.run(address, worker0, worker1);
+    } finally {
+      if (serverChannel != null) {
+        serverChannel.close().syncUninterruptibly();
+      }
+      workerGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).sync();
+      serverGroup.shutdownGracefully(0, 2, TimeUnit.SECONDS).sync();
+    }
+  }
+
+  private static Session connectLocalSession(
+      EventLoop loop,
+      LocalAddress address,
+      String id,
+      String account,
+      int charId,
+      int serial,
+      boolean village) throws Exception {
+    Channel ch = new Bootstrap()
+        .group(loop)
+        .channel(LocalChannel.class)
+        .handler(new ChannelInboundHandlerAdapter())
+        .connect(address)
+        .sync()
+        .channel();
+    Session session = new Session(id, ch, Stage.GAME);
+    session.account(account);
+    session.accountId(charId);
+    session.characterId(charId);
+    session.playerSerial(serial);
+    session.villageEntry(village);
+    return session;
+  }
+
+  private static void closeSessionChannel(Session session) {
+    if (session != null && session.channel() != null) {
+      session.channel().close().syncUninterruptibly();
+    }
+  }
+
+  private static void awaitBarrier(CyclicBarrier barrier) {
+    try {
+      barrier.await(2, TimeUnit.SECONDS);
+    } catch (Exception ex) {
+      throw new RuntimeException(ex);
+    }
+  }
+
+  private static void awaitLatch(CountDownLatch latch) {
+    try {
+      latch.await(2, TimeUnit.SECONDS);
+    } catch (InterruptedException ex) {
+      Thread.currentThread().interrupt();
     }
   }
 

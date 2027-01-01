@@ -210,19 +210,47 @@ public final class L002WatchModeRegistry {
   public WatchBinding bindSpectator(Session spectator, RoomWatchPolicy policy) {
     Objects.requireNonNull(spectator, "spectator");
     Objects.requireNonNull(policy, "policy");
+    return tryBindSpectator(spectator, policy);
+  }
+
+  public WatchBinding tryBindSpectator(Session spectator, RoomWatchPolicy policy) {
+    if (spectator == null || policy == null) {
+      return null;
+    }
+    if (hostRooms.get(policy.hostRoomKey()) != policy
+        || !isHostLiveForWatch(policy)
+        || !isSpectatorEligible(spectator)) {
+      return null;
+    }
     unbindSpectator(spectator);
     String specKey = sessionKey(spectator);
-    WatchBinding binding = new WatchBinding(
-        specKey,
-        spectator,
-        policy.hostRoomKey(),
-        policy.hostPlayerSerial(),
-        policy.channelId(),
-        System.currentTimeMillis());
-    spectatorBindings.put(specKey, binding);
-    roomSpectators.computeIfAbsent(policy.hostRoomKey(), unused -> ConcurrentHashMap.newKeySet())
-        .add(spectator);
-    return binding;
+    WatchBinding[] bound = new WatchBinding[1];
+    roomSpectators.compute(policy.hostRoomKey(), (roomKey, existing) -> {
+      if (hostRooms.get(roomKey) != policy
+          || !isHostLiveForWatch(policy)
+          || !isSpectatorEligible(spectator)) {
+        return existing;
+      }
+      Set<Session> set = existing != null ? existing : ConcurrentHashMap.newKeySet();
+      WatchBinding binding = new WatchBinding(
+          specKey,
+          spectator,
+          roomKey,
+          policy.hostPlayerSerial(),
+          policy.channelId(),
+          System.currentTimeMillis());
+      spectatorBindings.put(specKey, binding);
+      set.add(spectator);
+      bound[0] = binding;
+      return set;
+    });
+    return bound[0];
+  }
+
+  private static boolean isSpectatorEligible(Session spectator) {
+    return spectator != null
+        && !spectator.isRevoked()
+        && (spectator.channel() == null || spectator.channel().isActive());
   }
 
   public WatchBinding unbindSpectator(Session spectator) {
@@ -320,7 +348,8 @@ public final class L002WatchModeRegistry {
     Packet closePacket = L002WatchModeCodec.encodeWatchModeResult(targetSerial, false);
     int evicted = 0;
     for (Session spectator : snapshot) {
-      spectatorBindings.remove(sessionKey(spectator));
+      spectatorBindings.computeIfPresent(
+          sessionKey(spectator), (k, b) -> roomKey.equals(b.hostRoomKey()) ? null : b);
       notifyCloseIfActive(spectator, closePacket, sender);
       evicted++;
     }
