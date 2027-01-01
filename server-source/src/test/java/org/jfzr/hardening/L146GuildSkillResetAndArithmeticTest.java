@@ -39,6 +39,7 @@ public final class L146GuildSkillResetAndArithmeticTest {
     Path dir = Files.createTempDirectory("l146-guild-hardening-");
     try {
       verifyResetMasterOnly(dir);
+      verifyPromotedNormalResetDeniedAndNoGoldDebit(dir);
       verifyLearnAndBudgetArithmeticGuards(dir);
       verifyProgressGetSaturation(dir);
       verifyFatigueTriggerAndAttendanceGuards(dir);
@@ -98,6 +99,56 @@ public final class L146GuildSkillResetAndArithmeticTest {
       check(Long.valueOf(0L).equals(okDec.get("Result")), "true master reset succeeds");
       check(queryInt(db, "SELECT level FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'") == 0,
           "master reset clears skill level");
+      P12WaveRouter.shutdownBatchEngine(db);
+    }
+  }
+
+  private static void verifyPromotedNormalResetDeniedAndNoGoldDebit(Path dir) throws Exception {
+    Path dbPath = dir.resolve("reset-promoted-normal-gold.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedGuildDb(db);
+      exec(db, "ALTER TABLE game_character ADD COLUMN gold INTEGER NOT NULL DEFAULT 1000");
+      exec(db, "INSERT INTO guild_rule VALUES('GuildSkillResetGoldCost','500','test')");
+      exec(db, "CREATE TABLE guild_management_authority(guild_id INTEGER NOT NULL,"
+          + " authority_key TEXT NOT NULL, granted_mask INTEGER NOT NULL,"
+          + " PRIMARY KEY(guild_id, authority_key))");
+      exec(db, "INSERT INTO guild_management_authority VALUES(10,'PROMOTION',"
+          + GuildDao.AUTH_MASK_ALL + ")");
+
+      Session master = session(101, "MasterAcct");
+      Session normal = session(103, "NormalAcct");
+      dispatchP12(db, master, 0x3C2D, wstr("GUILD_ATK_01"));
+      dispatchP12(db, master, 0x3C2D, wstr("GUILD_ATK_01"));
+      long expBefore = queryLong(db,
+          "SELECT expiration_time_ms FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'");
+
+      // 获授 PROMOTION 权限的普通成员通过协议 0x78E9 与直接调用重置均被拒绝，不扣金币且不清空技能
+      Packet normalReset = dispatchP12(db, normal, 0x78E9, new byte[0]);
+      Map<String, Object> normalDec = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(0x78E9), normalReset.body());
+      check(Long.valueOf(1L).equals(normalDec.get("Result")),
+          "promoted NORMAL 0x78E9 reset must fail with Result=1");
+      try (Connection conn = db.open()) {
+        GuildDao.SkillLifecycleResult directNormal =
+            SoloGuildProgress.resetGuildSkills(conn, 103L, "AlphaGuild", 1000L);
+        check(directNormal.result() == 1 && "AlphaGuild".equals(directNormal.guildId())
+            && "NormalChar".equals(directNormal.playerId()),
+            "direct promoted NORMAL reset must fail with failLifecycle(actor)");
+      }
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=103") == 1000L,
+          "rejected promoted NORMAL member must not be charged reset gold");
+      assertSkillIntact(db, expBefore, "after promoted NORMAL reset attempt");
+
+      // 真会长调用重置正常扣费并清空技能
+      try (Connection conn = db.open()) {
+        GuildDao.SkillLifecycleResult masterOk =
+            SoloGuildProgress.resetGuildSkills(conn, 101L, "AlphaGuild", 1000L);
+        check(masterOk.result() == 0, "true master reset with sufficient gold succeeds");
+      }
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=101") == 500L,
+          "true master reset charges configured reset gold cost");
+      check(queryInt(db, "SELECT level FROM guild_skill_state WHERE guild_id=10 AND skill_id='GUILD_ATK_01'") == 0,
+          "true master reset clears skill level after gold debit");
       P12WaveRouter.shutdownBatchEngine(db);
     }
   }
