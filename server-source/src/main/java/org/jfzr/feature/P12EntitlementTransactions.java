@@ -465,6 +465,7 @@ final class P12EntitlementTransactions {
       return null;
     }
     ensureQuotaSchema(stateDao);
+    ensurePointLedgerSchema(stateDao);
     long now = System.currentTimeMillis();
     try {
       return stateDao.runAtomic(
@@ -531,13 +532,16 @@ final class P12EntitlementTransactions {
         offer.base().cashCurrency()
             ? balanceAfter
             : readAccountCashPoint(connection, buyer.accountId());
-    logCashPurchaseInTx(
-        connection,
-        buyer.accountId(),
-        characterId,
-        offer.base().productId(),
-        offer.base().price(),
-        cashPointAfter);
+    long purchaseLogId =
+        logCashPurchaseInTx(
+            connection,
+            buyer.accountId(),
+            characterId,
+            offer.base().productId(),
+            offer.base().price(),
+            cashPointAfter);
+    recordSpendRebateIfEligibleInTx(
+        connection, purchaseLogId, buyer.accountId(), characterId, offer, 0L, now);
     return new EntitlementPurchase(
         quantity, nextRenewalIndex, cycleExpiresAt, offer.base().cashCurrency());
   }
@@ -2369,14 +2373,44 @@ final class P12EntitlementTransactions {
     }
   }
 
+  private static void recordSpendRebateIfEligibleInTx(
+      Connection connection,
+      long purchaseLogId,
+      long accountId,
+      int characterId,
+      CatalogOffer offer,
+      long fallbackOid,
+      long now)
+      throws SQLException {
+    if (purchaseLogId <= 0L || !offer.base().cashCurrency() || offer.base().price() <= 0L) {
+      return;
+    }
+    long effectiveOid = fallbackOid;
+    if (effectiveOid <= 0L) {
+      effectiveOid = offer.oidProduct();
+    }
+    if (effectiveOid <= 0L) {
+      effectiveOid = resolveOidProduct(connection, offer.base().productId());
+    }
+    recordPointRebateInTx(
+        connection,
+        purchaseLogId,
+        accountId,
+        characterId,
+        effectiveOid,
+        offer.base().price(),
+        now);
+  }
+
   private static long[] readPurchaseLogSummary(Connection connection, long accountId)
       throws SQLException {
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return new long[] {0L, 0L};
     }
     String sql =
-        "SELECT COUNT(*), COALESCE(SUM(price_point), 0)"
-            + " FROM cash_purchase_log WHERE account_id = ? AND result = 'OK'";
+        "SELECT COUNT(*), COALESCE(SUM(l.price_point), 0)"
+            + " FROM cash_purchase_log l WHERE l.account_id = ? AND "
+            + CashCatalogQueries.buildActivePurchaseLogFilter(connection, "l");
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2392,10 +2426,13 @@ final class P12EntitlementTransactions {
     }
     String sql =
         "SELECT COUNT(*), COALESCE(SUM(spent_points), 0), COALESCE(SUM(rebate_points), 0),"
-            + " COALESCE(SUM(CASE WHEN status = 'PENDING' THEN rebate_points ELSE 0 END), 0),"
-            + " COALESCE(SUM(CASE WHEN status = 'CLAIMED' THEN rebate_points ELSE 0 END), 0),"
+            + " COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(status, ''))) = 'PENDING'"
+            + " THEN rebate_points ELSE 0 END), 0),"
+            + " COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(status, ''))) = 'CLAIMED'"
+            + " THEN rebate_points ELSE 0 END), 0),"
             + " COALESCE(MAX(created_at), 0)"
-            + " FROM p12_cashshop_point_ledger WHERE account_id = ? AND status <> 'VOIDED'";
+            + " FROM p12_cashshop_point_ledger WHERE account_id = ?"
+            + " AND UPPER(TRIM(COALESCE(status, ''))) NOT IN ('VOIDED', 'REVOKED', 'CLAWBACK')";
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, accountId);
       try (ResultSet rows = stmt.executeQuery()) {
@@ -2539,10 +2576,16 @@ final class P12EntitlementTransactions {
   }
 
   private static int pointLedgerStatusCode(String status) {
-    if ("CLAIMED".equalsIgnoreCase(status)) {
+    if (status == null) {
+      return STATUS_PENDING;
+    }
+    String normalized = status.trim().toUpperCase(Locale.ROOT);
+    if ("CLAIMED".equals(normalized)) {
       return STATUS_CLAIMED;
     }
-    if ("VOIDED".equalsIgnoreCase(status)) {
+    if ("VOIDED".equals(normalized)
+        || "REVOKED".equals(normalized)
+        || "CLAWBACK".equals(normalized)) {
       return STATUS_VOIDED;
     }
     return STATUS_PENDING;
@@ -2881,6 +2924,7 @@ final class P12EntitlementTransactions {
       return false;
     }
     P12GachaBoardService.ensureSchema(stateDao);
+    ensurePointLedgerSchema(stateDao);
     String safeEventId =
         eventId == null || eventId.isBlank() ? P12GachaBoardService.DEFAULT_EVENT_ID : eventId.trim();
     long now = System.currentTimeMillis();
@@ -2930,13 +2974,16 @@ final class P12EntitlementTransactions {
         P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         offer.base(),
         cashAfter);
-    logCashPurchaseInTx(
-        connection,
-        buyer.accountId(),
-        characterId,
-        offer.base().productId(),
-        offer.base().price(),
-        cashAfter);
+    long purchaseLogId =
+        logCashPurchaseInTx(
+            connection,
+            buyer.accountId(),
+            characterId,
+            offer.base().productId(),
+            offer.base().price(),
+            cashAfter);
+    recordSpendRebateIfEligibleInTx(
+        connection, purchaseLogId, buyer.accountId(), characterId, offer, oidProduct, now);
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
     refreshGachaBoardRowInTx(connection, characterId, eventId, now);
     return true;

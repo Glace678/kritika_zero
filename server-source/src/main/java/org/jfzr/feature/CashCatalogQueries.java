@@ -710,14 +710,50 @@ final class CashCatalogQueries {
     return visible;
   }
 
+  static String buildActivePurchaseLogFilter(Connection connection, String alias)
+      throws SQLException {
+    Set<String> logCols = loadTableColumns(connection, "cash_purchase_log");
+    StringBuilder filter = new StringBuilder(alias).append(".result = 'OK'");
+    if (logCols.contains("refund_storage_id")) {
+      filter.append(" AND (").append(alias).append(".refund_storage_id IS NULL OR ")
+          .append(alias).append(".refund_storage_id <= 0)");
+    }
+    if (logCols.contains("refunded_at")) {
+      filter.append(" AND (").append(alias).append(".refunded_at IS NULL OR ")
+          .append(alias).append(".refunded_at = 0 OR ")
+          .append(alias).append(".refunded_at = '')");
+    }
+    if (!logCols.contains("id")) {
+      return filter.toString();
+    }
+    if (TradeModels.tableExists(connection, "character_cash_storage")) {
+      Set<String> storageCols = loadTableColumns(connection, "character_cash_storage");
+      if (storageCols.contains("purchase_log_id") && storageCols.contains("status")) {
+        filter.append(" AND NOT EXISTS (SELECT 1 FROM character_cash_storage s"
+            + " WHERE s.purchase_log_id = ").append(alias)
+            .append(".id AND UPPER(COALESCE(s.status, '')) = 'REFUNDED')");
+      }
+    }
+    if (TradeModels.tableExists(connection, "cash_purchase_order_meta")) {
+      Set<String> metaCols = loadTableColumns(connection, "cash_purchase_order_meta");
+      if (metaCols.contains("purchase_log_id") && metaCols.contains("refunded_at")) {
+        filter.append(" AND NOT EXISTS (SELECT 1 FROM cash_purchase_order_meta m"
+            + " WHERE m.purchase_log_id = ").append(alias)
+            .append(".id AND m.refunded_at IS NOT NULL AND m.refunded_at <> '')");
+      }
+    }
+    return filter.toString();
+  }
+
   private static Map<String, long[]> loadPurchaseLogSales(Connection connection) throws SQLException {
     Map<String, long[]> stats = new HashMap<>();
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return stats;
     }
     String sql =
-        "SELECT product_id, COUNT(*), MAX(id) FROM cash_purchase_log"
-            + " WHERE result = 'OK' GROUP BY product_id";
+        "SELECT l.product_id, COUNT(*), MAX(l.id) FROM cash_purchase_log l WHERE "
+            + buildActivePurchaseLogFilter(connection, "l")
+            + " GROUP BY l.product_id";
     try (PreparedStatement stmt = connection.prepareStatement(sql);
         ResultSet rows = stmt.executeQuery()) {
       while (rows.next()) {
