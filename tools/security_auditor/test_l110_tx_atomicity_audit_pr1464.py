@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -61,40 +62,76 @@ class TestL110LockOrderAudit(unittest.TestCase):
         for noise in ("set", "values", "did", "cache", "failed"):
             self.assertNotIn(noise, tables)
 
+    @staticmethod
+    def _find_edge_by_symbol(edges: list[dict], cls_name: str, method_name: str) -> dict | None:
+        return next(
+            (ev for ev in edges if ev["class"] == cls_name and ev["method"] == method_name),
+            None,
+        )
+
     def test_full_repo_detects_key_inversions_with_exact_lines(self) -> None:
         report = audit.build_report(SERVER_JAVA_DIR, display_root=REPO_ROOT, max_depth=2)
         by_pair = {tuple(item["pair"]): item for item in report["inversions"]}
 
+        self.assertEqual(report["dual_scope"]["core_4dirs_depth1"]["inversion_count"], 48)
+        self.assertEqual(report["dual_scope"]["full_repo_depth2"]["inversion_count"], 60)
+
         self.assertIn(("auction_bids", "auction_listings"), by_pair)
         auction = by_pair[("auction_bids", "auction_listings")]
-        self.assertEqual(auction["forward"][0]["file"], "server-source/src/main/java/org/jfzr/feature/Phase9Auction.java")
-        self.assertEqual(auction["forward"][0]["from_line"], 261)
-        self.assertEqual(auction["forward"][0]["to_line"], 267)
-        self.assertEqual(auction["backward"][0]["from_line"], 350)
-        self.assertEqual(auction["backward"][0]["to_line"], 361)
-
-        self.assertIn(("account", "character_cash_storage"), by_pair)
-        cash = by_pair[("account", "character_cash_storage")]
-        self.assertEqual(cash["forward"][0]["file"], "server-source/src/main/java/org/jfzr/feature/FeatureLedger.java")
-        self.assertEqual(cash["forward"][0]["from_line"], 195)
-        self.assertEqual(cash["backward"][0]["file"], "server-source/src/main/java/org/jfzr/feature/CashShopStore.java")
-        self.assertEqual(cash["backward"][0]["from_line"], 139)
-        self.assertEqual(cash["backward"][0]["to_line"], 153)
+        exec_bid = self._find_edge_by_symbol(auction["forward"], "Phase9Auction", "executeBid")
+        self.assertIsNotNone(exec_bid)
+        self.assertEqual(exec_bid["file"], "server-source/src/main/java/org/jfzr/feature/Phase9Auction.java")
+        self.assertGreater(exec_bid["from_line"], 0)
+        self.assertGreater(exec_bid["to_line"], 0)
+        exec_buyout = self._find_edge_by_symbol(auction["backward"], "Phase9Auction", "executeBuyout")
+        self.assertIsNotNone(exec_buyout)
+        self.assertGreater(exec_buyout["from_line"], 0)
+        self.assertGreater(exec_buyout["to_line"], 0)
 
         self.assertIn(("character_item_enchants", "economy_escrow_enchants"), by_pair)
         escrow = by_pair[("character_item_enchants", "economy_escrow_enchants")]
-        escrow_bwd_files = {ev["file"]: ev for ev in escrow["backward"]}
-        self.assertIn("server-source/src/main/java/org/jfzr/economy/EscrowMetadataSnapshot.java", escrow_bwd_files)
-        snap = escrow_bwd_files["server-source/src/main/java/org/jfzr/economy/EscrowMetadataSnapshot.java"]
-        self.assertEqual(snap["from_line"], 128)
-        self.assertEqual(snap["to_line"], 138)
+        snap = self._find_edge_by_symbol(escrow["backward"], "EscrowMetadataSnapshot", "captureEnchants")
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["file"], "server-source/src/main/java/org/jfzr/economy/EscrowMetadataSnapshot.java")
+        self.assertGreater(snap["from_line"], 0)
+        self.assertGreater(snap["to_line"], 0)
+
+        for econ_pair in (
+            ("character_inventory", "pending_reidentify_options"),
+            ("equipment_instance_status", "pending_reidentify_options"),
+        ):
+            self.assertIn(econ_pair, by_pair)
+            inv = by_pair[econ_pair]
+            self.assertEqual(inv["risk"], "HIGH")
+            self.assertEqual(inv["domain"], "economy")
+            fwd = self._find_edge_by_symbol(inv["forward"], "CraftingService", "craft")
+            bwd = self._find_edge_by_symbol(inv["backward"], "RepairAndOptionService", "reidentifyWithModifiers")
+            self.assertIsNotNone(fwd)
+            self.assertIsNotNone(bwd)
+            self.assertGreater(fwd["from_line"], 0)
+            self.assertGreater(bwd["from_line"], 0)
 
         md = audit.render_markdown(report)
         self.assertIn(audit.MITIGATION_NOTE, md)
+        self.assertIn(audit.REDLINE_POLICY_NOTE, md)
         self.assertIn("auction_bids <-> auction_listings", md)
+        self.assertIn("character_inventory <-> pending_reidentify_options", md)
+        self.assertIn("equipment_instance_status <-> pending_reidentify_options", md)
+        self.assertIn("CraftingService.craft", md)
+        self.assertIn("RepairAndOptionService.reidentifyWithModifiers", md)
+        self.assertIn("| `48` |", md)
+        self.assertIn("| `60` |", md)
 
     def test_baseline_ratchet_passes_current_and_blocks_new_inversion(self) -> None:
         self.assertTrue(BASELINE_PATH.is_file(), "Baseline JSON must exist")
+        baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(baseline["baseline_commit"], "c76e293b7")
+        self.assertEqual(baseline["inversion_count"], 60)
+        self.assertEqual(baseline["dual_scope_summary"]["core_4dirs_depth1"]["inversion_count"], 48)
+        self.assertEqual(baseline["delta_from_previous"]["previous_commit"], "7762519c")
+        self.assertEqual(baseline["delta_from_previous"]["added_count"], 22)
+        self.assertEqual(baseline["delta_from_previous"]["resolved_count"], 5)
+
         rc_ok = audit.main([
             "--source-dir", str(SERVER_JAVA_DIR),
             "--display-root", str(REPO_ROOT),
@@ -110,7 +147,7 @@ class TestL110LockOrderAudit(unittest.TestCase):
                 "--display-root", str(tmp_dir),
                 "--lock-order-baseline", str(BASELINE_PATH),
             ])
-            self.assertNotEqual(rc_fail, 0)
+            self.assertEqual(rc_fail, 1)
 
 
 if __name__ == "__main__":

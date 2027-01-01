@@ -17,7 +17,11 @@ import re
 import sys
 
 MITIGATION_NOTE = "当前 SQLite 单库 `BEGIN IMMEDIATE` 串行化缓解，但存在锁序不一致/分库死锁风险"
-BASELINE_COMMIT_DEFAULT = "7762519c"
+REDLINE_POLICY_NOTE = "Astra 红线文件（Database.java / MailService.java / ContractStore.java）仅作只读图边采集，不生成源码修改建议"
+BASELINE_COMMIT_DEFAULT = "c76e293b7"
+CORE_PACKAGES = ("economy", "feature", "data", "admin")
+REDLINE_FILENAMES = frozenset({"Database.java", "MailService.java", "ContractStore.java"})
+ECONOMY_RISK_DOMAINS = frozenset({"economy", "auction", "cash_shop", "escrow"})
 RISK_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 SQL_KEYWORDS = frozenset(
@@ -284,6 +288,46 @@ def _record_method_edges(
     return True
 
 
+def _is_core_package_path(path: Path) -> bool:
+    parts = path.as_posix().split("/")
+    for idx in range(len(parts) - 3):
+        if parts[idx:idx + 2] == ["org", "jfzr"] and parts[idx + 2] in CORE_PACKAGES:
+            return True
+    return False
+
+
+def _is_redline_file(rel_file: str) -> bool:
+    return Path(rel_file).name in REDLINE_FILENAMES
+
+
+def _build_core_dirs_summary(java_files: list[Path], all_methods: list[dict]) -> dict | None:
+    core_files = [jf for jf in java_files if _is_core_package_path(jf)]
+    if not core_files:
+        return None
+    core_methods = [rec for rec in all_methods if _is_core_package_path(Path(rec["file"]))]
+    core_index: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    for rec in core_methods:
+        core_index[(rec["class"], rec["method"])].append(rec)
+    edges: dict[tuple[str, str], list[dict]] = defaultdict(list)
+    tables: set[str] = set()
+    for rec in core_methods:
+        seq = resolve_tables(rec, core_index, 1)
+        _record_method_edges(rec, seq, rec["tx_kind"] or "all-methods", tables, edges)
+    inversions = detect_inversions(edges)
+    cycles_3plus = find_cycles_3plus(edges)
+    return {
+        "scope": "org/jfzr/{economy,feature,data,admin}",
+        "packages": list(CORE_PACKAGES),
+        "max_depth": 1,
+        "files_scanned": len(core_files),
+        "methods_indexed": len(core_methods),
+        "table_count": len(tables),
+        "directed_edge_count": len(edges),
+        "inversion_count": len(inversions),
+        "cycles_3plus_count": len(cycles_3plus),
+    }
+
+
 def build_write_order_graph(source_dir: Path, display_root: Path | None = None, max_depth: int = 2) -> dict:
     root = display_root or source_dir
     java_files = sorted(source_dir.rglob("*.java"))
@@ -309,6 +353,7 @@ def build_write_order_graph(source_dir: Path, display_root: Path | None = None, 
     return {
         "files_scanned": len(java_files), "methods_indexed": len(all_methods),
         "tx_roots_multi_table": tx_roots, "tables": sorted(tables), "edges": edges,
+        "core_4dirs_depth1": _build_core_dirs_summary(java_files, all_methods),
     }
 
 
@@ -325,10 +370,12 @@ def detect_inversions(edges: dict[tuple[str, str], list[dict]]) -> list[dict]:
         fwd = sorted(edges[(pair[0], pair[1])], key=lambda e: (e["file"], e["line"]))
         bwd = sorted(edges[(pair[1], pair[0])], key=lambda e: (e["file"], e["line"]))
         domain = classify_domain(fwd[0]["file"] + " " + bwd[0]["file"], pair)
+        redline = any(_is_redline_file(ev["file"]) for ev in fwd[:3] + bwd[:3])
         inversions.append({
             "pair": [pair[0], pair[1]],
             "risk": classify_risk(pair[0], pair[1], domain),
             "domain": domain,
+            "redline_involved": redline,
             "forward": fwd[:3],
             "backward": bwd[:3],
         })
@@ -403,18 +450,60 @@ def find_cycles_3plus(edges: dict[tuple[str, str], list[dict]], max_len: int = 4
     return found
 
 
+def _inversion_brief(inv: dict) -> dict:
+    fwd0, bwd0 = inv["forward"][0], inv["backward"][0]
+    return {
+        "pair": inv["pair"],
+        "risk": inv["risk"],
+        "domain": inv["domain"],
+        "redline_involved": bool(inv.get("redline_involved", False)),
+        "forward_symbol": f"{fwd0['class']}.{fwd0['method']}",
+        "forward_file": fwd0["file"],
+        "backward_symbol": f"{bwd0['class']}.{bwd0['method']}",
+        "backward_file": bwd0["file"],
+    }
+
+
+def summarize_high_risk_economy(inversions: list[dict]) -> list[dict]:
+    return [
+        _inversion_brief(inv)
+        for inv in inversions
+        if inv["risk"] in ("CRITICAL", "HIGH") and inv["domain"] in ECONOMY_RISK_DOMAINS
+    ]
+
+
+def build_remediation_backlog(inversions: list[dict]) -> list[dict]:
+    return [
+        _inversion_brief(inv)
+        for inv in inversions
+        if inv["risk"] in ("CRITICAL", "HIGH") and not inv.get("redline_involved", False)
+    ]
+
+
 def build_report(source_dir: Path, display_root: Path | None = None, max_depth: int = 2) -> dict:
     graph = build_write_order_graph(source_dir, display_root=display_root, max_depth=max_depth)
     inversions = detect_inversions(graph["edges"])
     cycles_3plus = find_cycles_3plus(graph["edges"])
-    return {
-        "schema_version": 1, "mitigation_note": MITIGATION_NOTE, "source_dir": source_dir.as_posix(),
-        "summary": {
-            "files_scanned": graph["files_scanned"], "methods_indexed": graph["methods_indexed"],
-            "tx_roots_multi_table": graph["tx_roots_multi_table"], "table_count": len(graph["tables"]),
-            "directed_edge_count": len(graph["edges"]), "inversion_count": len(inversions),
-            "cycles_3plus_count": len(cycles_3plus),
+    summary = {
+        "files_scanned": graph["files_scanned"], "methods_indexed": graph["methods_indexed"],
+        "tx_roots_multi_table": graph["tx_roots_multi_table"], "table_count": len(graph["tables"]),
+        "directed_edge_count": len(graph["edges"]), "inversion_count": len(inversions),
+        "cycles_3plus_count": len(cycles_3plus),
+    }
+    dual_scope = {
+        "core_4dirs_depth1": graph["core_4dirs_depth1"],
+        "full_repo_depth2": {
+            "scope": "org/jfzr (full repo)", "max_depth": max_depth,
+            "files_scanned": summary["files_scanned"], "methods_indexed": summary["methods_indexed"],
+            "table_count": summary["table_count"], "directed_edge_count": summary["directed_edge_count"],
+            "inversion_count": summary["inversion_count"], "cycles_3plus_count": summary["cycles_3plus_count"],
         },
+    }
+    return {
+        "schema_version": 2, "mitigation_note": MITIGATION_NOTE, "redline_policy": REDLINE_POLICY_NOTE,
+        "source_dir": source_dir.as_posix(), "summary": summary, "dual_scope": dual_scope,
+        "high_risk_economy_inversions": summarize_high_risk_economy(inversions),
+        "remediation_backlog": build_remediation_backlog(inversions),
         "inversions": inversions, "cycles_3plus": cycles_3plus,
     }
 
@@ -422,7 +511,8 @@ def build_report(source_dir: Path, display_root: Path | None = None, max_depth: 
 def evaluate_baseline(report: dict, baseline_path: Path) -> dict:
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     base_pairs = {tuple(item["pair"]) for item in baseline.get("inversions", [])}
-    curr_pairs = {tuple(item["pair"]) for item in report["inversions"]}
+    curr_by_pair = {tuple(item["pair"]): item for item in report["inversions"]}
+    curr_pairs = set(curr_by_pair.keys())
     base_cycles = {tuple(cyc) for cyc in baseline.get("cycles_3plus", [])}
     curr_cycles = {tuple(cyc) for cyc in report["cycles_3plus"]}
     new_pairs = sorted(curr_pairs - base_pairs)
@@ -433,8 +523,10 @@ def evaluate_baseline(report: dict, baseline_path: Path) -> dict:
         "baseline_commit": baseline.get("baseline_commit", BASELINE_COMMIT_DEFAULT),
         "baseline_inversions": len(base_pairs), "current_inversions": len(curr_pairs),
         "new_inversions": [list(p) for p in new_pairs],
+        "new_inversion_details": [curr_by_pair[p] for p in new_pairs],
         "resolved_inversions": [list(p) for p in resolved_pairs],
         "new_cycles_3plus": [list(c) for c in new_cycles],
+        "baseline_delta": baseline.get("delta_from_previous"),
         "passed": not new_pairs and not new_cycles,
     }
 
@@ -443,21 +535,71 @@ def format_edge_site(ev: dict) -> str:
     return f"`{ev['file']}:{ev['line']}` `{ev['class']}.{ev['method']}` ({ev['tx_kind']}, L{ev['from_line']}->L{ev['to_line']})"
 
 
+def _render_dual_scope_lines(report: dict) -> list[str]:
+    dual = report.get("dual_scope") or {}
+    core = dual.get("core_4dirs_depth1")
+    full = dual.get("full_repo_depth2")
+    if not full:
+        return []
+    lines = [
+        "",
+        "## 双口径锁序指标汇总",
+        "",
+        "| 口径 | 扫描范围 | 跳数 | 文件数 | 2-节点倒置 | 长度 >= 3 有向环 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    if core:
+        lines.append(
+            f"| 4 核心目录 | `{core['scope']}` | `depth={core['max_depth']}` | `{core['files_scanned']}` "
+            f"| `{core['inversion_count']}` | `{core['cycles_3plus_count']}` |"
+        )
+    lines.append(
+        f"| 全仓 | `{full['scope']}` | `depth={full['max_depth']}` | `{full['files_scanned']}` "
+        f"| `{full['inversion_count']}` | `{full['cycles_3plus_count']}` |"
+    )
+    return lines
+
+
+def _render_high_risk_economy_lines(report: dict) -> list[str]:
+    econ = report.get("high_risk_economy_inversions") or []
+    if not econ:
+        return []
+    lines = [
+        "",
+        "## 经济域高危锁序倒置（CRITICAL / HIGH）",
+        "",
+        "| 风险等级 | 倒置表对 | 业务域 | 正向符号 | 反向符号 | 红线只读 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for item in econ:
+        pair = f"`{item['pair'][0]} <-> {item['pair'][1]}`"
+        rl = "是（只读）" if item["redline_involved"] else "否"
+        lines.append(
+            f"| {item['risk']} | {pair} | {item['domain']} | `{item['forward_symbol']}` | `{item['backward_symbol']}` | {rl} |"
+        )
+    return lines
+
+
 def render_markdown(report: dict, ratchet: dict | None = None) -> str:
     s = report["summary"]
     lines = [
         "# L110 跨方法多表写序有向图与锁序倒置审计报告",
         "",
         f"> **风险说明**：{report['mitigation_note']}。",
+        f"> **红线约束**：{report.get('redline_policy', REDLINE_POLICY_NOTE)}。",
         "",
         f"- 扫描文件数：`{s['files_scanned']}` | 索引方法数：`{s['methods_indexed']}` | 多表事务根：`{s['tx_roots_multi_table']}`",
         f"- 写序图节点（表）：`{s['table_count']}` | 有向边：`{s['directed_edge_count']}` | 2-节点倒置：`{s['inversion_count']}` | 长度 >= 3 有向环：`{s['cycles_3plus_count']}`",
+    ]
+    lines.extend(_render_dual_scope_lines(report))
+    lines.extend(_render_high_risk_economy_lines(report))
+    lines.extend([
         "",
         "## 2-节点多表写序倒置风险分级表",
         "",
         "| 风险等级 | 倒置表对 | 业务域 | 正向写入路径 (`A -> B`) | 反向写入路径 (`B -> A`) |",
         "| --- | --- | --- | --- | --- |",
-    ]
+    ])
     for inv in report["inversions"]:
         pair = f"`{inv['pair'][0]} <-> {inv['pair'][1]}`"
         lines.append(f"| {inv['risk']} | {pair} | {inv['domain']} | {format_edge_site(inv['forward'][0])} | {format_edge_site(inv['backward'][0])} |")
@@ -473,14 +615,54 @@ def render_markdown(report: dict, ratchet: dict | None = None) -> str:
             f"- 基线提交：`{ratchet['baseline_commit']}` | 基线倒置：`{ratchet['baseline_inversions']}` | 当前倒置：`{ratchet['current_inversions']}`",
             f"- 新增倒置：`{len(ratchet['new_inversions'])}` | 已消除倒置：`{len(ratchet['resolved_inversions'])}` | 新增 3+ 环：`{len(ratchet['new_cycles_3plus'])}`",
         ])
+        for inv in ratchet.get("new_inversion_details", []):
+            pair = f"`{inv['pair'][0]} <-> {inv['pair'][1]}`"
+            lines.append(f"- **[NEW][{inv['risk']}]** {pair}: {format_edge_site(inv['forward'][0])} vs {format_edge_site(inv['backward'][0])}")
     return "\n".join(lines) + "\n"
 
 
+def _compute_baseline_delta(report: dict, out_path: Path, commit_sha: str) -> dict | None:
+    if not out_path.is_file():
+        return None
+    prev = json.loads(out_path.read_text(encoding="utf-8"))
+    if prev.get("baseline_commit") == commit_sha:
+        return prev.get("delta_from_previous")
+    prev_pairs = {tuple(item["pair"]) for item in prev.get("inversions", [])}
+    curr_by_pair = {tuple(item["pair"]): item for item in report["inversions"]}
+    curr_pairs = set(curr_by_pair.keys())
+    added_pairs = sorted(curr_pairs - prev_pairs)
+    resolved_pairs = sorted(prev_pairs - curr_pairs)
+    added_details = [_inversion_brief(curr_by_pair[p]) for p in added_pairs]
+    added_high_risk_econ = [
+        item for item in added_details
+        if item["risk"] in ("CRITICAL", "HIGH") and item["domain"] in ECONOMY_RISK_DOMAINS
+    ]
+    return {
+        "previous_commit": prev.get("baseline_commit", "unknown"),
+        "previous_inversion_count": len(prev_pairs),
+        "added_count": len(added_pairs),
+        "resolved_count": len(resolved_pairs),
+        "added_high_risk_economy_inversions": added_high_risk_econ,
+        "added_inversions": added_details,
+        "resolved_inversions": [list(p) for p in resolved_pairs],
+    }
+
+
 def write_baseline_file(report: dict, out_path: Path, commit_sha: str) -> None:
+    delta = _compute_baseline_delta(report, out_path, commit_sha)
     payload = {
-        "schema_version": 1, "baseline_commit": commit_sha, "mitigation_note": MITIGATION_NOTE,
-        "inversion_count": len(report["inversions"]), "cycles_3plus_count": len(report["cycles_3plus"]),
-        "inversions": report["inversions"], "cycles_3plus": report["cycles_3plus"],
+        "schema_version": 2,
+        "baseline_commit": commit_sha,
+        "mitigation_note": MITIGATION_NOTE,
+        "redline_policy": REDLINE_POLICY_NOTE,
+        "inversion_count": len(report["inversions"]),
+        "cycles_3plus_count": len(report["cycles_3plus"]),
+        "dual_scope_summary": report.get("dual_scope"),
+        "delta_from_previous": delta,
+        "high_risk_economy_inversions": report.get("high_risk_economy_inversions", []),
+        "remediation_backlog": report.get("remediation_backlog", []),
+        "inversions": report["inversions"],
+        "cycles_3plus": report["cycles_3plus"],
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -512,9 +694,18 @@ def main(argv: list[str] | None = None) -> int:
         args.json_out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     s = report["summary"]
-    print(f"[L110] tables={s['table_count']} edges={s['directed_edge_count']} inversions={s['inversion_count']} cycles_3plus={s['cycles_3plus_count']}")
+    core = (report.get("dual_scope") or {}).get("core_4dirs_depth1")
+    core_msg = f" core_4dirs_d1={core['inversion_count']}" if core else ""
+    print(f"[L110] tables={s['table_count']} edges={s['directed_edge_count']} inversions={s['inversion_count']}{core_msg} cycles_3plus={s['cycles_3plus_count']}")
     if ratchet is not None and not ratchet["passed"]:
         print(f"[L110] RATCHET FAILED: new_inversions={ratchet['new_inversions']} new_cycles={ratchet['new_cycles_3plus']}")
+        for inv in ratchet.get("new_inversion_details", []):
+            fwd0, bwd0 = inv["forward"][0], inv["backward"][0]
+            print(
+                f"  - [{inv['risk']}] {inv['pair'][0]} <-> {inv['pair'][1]}: "
+                f"FWD {fwd0['class']}.{fwd0['method']} ({fwd0['file']}:L{fwd0['from_line']}->L{fwd0['to_line']}) vs "
+                f"BWD {bwd0['class']}.{bwd0['method']} ({bwd0['file']}:L{bwd0['from_line']}->L{bwd0['to_line']})"
+            )
         return 1
     if ratchet is not None:
         print(f"[L110] RATCHET PASSED (baseline={ratchet['baseline_inversions']}, current={ratchet['current_inversions']})")
