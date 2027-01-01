@@ -47,6 +47,7 @@ public final class FairPlayTelemetryBridgeRegression {
       verifyInv3ExtremeTeleportClosure();
       verifyObservationStreamAndSnapshotAtomicity();
       verifyConcurrentSamplingAndReview();
+      verifyDisconnectSingleCountReconnectDosAndCleanupIsolation();
       System.out.println("PASS FairPlayTelemetryBridgeRegression assertions=" + assertions);
     } finally {
       FairPlayReportBridge.clearArchivedTelemetry();
@@ -375,5 +376,120 @@ public final class FairPlayTelemetryBridgeRegression {
       }
       FairPlayReportBridge.clearArchivedTelemetry();
     }
+  }
+
+  private static void triggerReviewedTelemetry(Session session, long baseNanos) {
+    ObservationStream.Window extremeWindow =
+        new ObservationStream.Window(0.0001, 999_999.0, 999_999.0);
+    for (int step = 1; step <= 12; step++) {
+      long eventNanos = baseNanos + step * 16_666_667L;
+      MotionFilter.Frame frame =
+          new MotionFilter.Frame(
+              step,
+              eventNanos,
+              eventNanos,
+              20.0,
+              new Vec(step * 5000.0, 0.0, 0.0),
+              Vec.ZERO);
+      FairPlayReportBridge.recordTelemetrySample(session, frame, extremeWindow);
+    }
+  }
+
+  private static void verifyDisconnectSingleCountReconnectDosAndCleanupIsolation() {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    long baseNanos = 1_000_000_000L;
+
+    // Case 1: Disconnect does not double-count a reviewed stream (< HORIZON)
+    Session singleFlagged = newSession("disconnect-single", 6001);
+    try {
+      triggerReviewedTelemetry(singleFlagged, baseNanos);
+      check(
+          FairPlayReportBridge.telemetryObservations(singleFlagged) < SequentialMonitor.HORIZON,
+          "Case 1 flagged session observations < HORIZON");
+      ReviewFamily.Report beforeClear = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          beforeClear.reviewStreams() == 1 && beforeClear.streams() == 1,
+          "Case 1 before clear expects streams==1, reviewStreams==1, got " + beforeClear);
+
+      FairPlayReportBridge.clear(singleFlagged);
+      ReviewFamily.Report afterClear = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          afterClear.reviewStreams() == 1 && afterClear.streams() == 1,
+          "Case 1 after clear expects streams==1, reviewStreams==1 (no double-count), got "
+              + afterClear);
+    } finally {
+      FairPlayReportBridge.clear(singleFlagged);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+
+    // Case 2: 2005 reconnect/disconnect cycles cannot fill 2000 archive slots or evict others
+    List<Session> normalSessions = new ArrayList<>(10);
+    Session archivedCheater = newSession("dos-other-cheater", 7001);
+    try {
+      ObservationStream.Window normalWindow = new ObservationStream.Window(0.5, 500.0, 100.0);
+      for (int i = 0; i < 10; i++) {
+        Session normal = newSession("dos-normal-" + i, 7100 + i);
+        normalSessions.add(normal);
+        for (int step = 1; step <= 5; step++) {
+          long t = baseNanos + step * 16_666_667L;
+          MotionFilter.Frame f =
+              new MotionFilter.Frame(step, t, t, 20.0, new Vec(step * 0.5, 0.0, 0.0), Vec.ZERO);
+          FairPlayReportBridge.recordTelemetrySample(normal, f, normalWindow);
+        }
+      }
+
+      // Archive one other flagged cheater by reaching HORIZON then clearing
+      triggerReviewedTelemetry(archivedCheater, baseNanos);
+      for (int step = 13; step <= SequentialMonitor.HORIZON; step++) {
+        long t = baseNanos + step * 16_666_667L;
+        MotionFilter.Frame f =
+            new MotionFilter.Frame(step, t, t, 20.0, new Vec(step * 0.5, 0.0, 0.0), Vec.ZERO);
+        FairPlayReportBridge.recordTelemetrySample(archivedCheater, f, normalWindow);
+      }
+      FairPlayReportBridge.clear(archivedCheater);
+
+      // Single attacker account reconnects, samples, and disconnects 2005 times
+      for (int cycle = 0; cycle < 2005; cycle++) {
+        Session attacker = new Session("dos-attacker-session-" + cycle, null, null);
+        attacker.characterId(7900);
+        attacker.account("acc_dos_attacker");
+        long cycleBase = baseNanos + (cycle + 1L) * 1_000_000_000L;
+        if (cycle == 0) {
+          triggerReviewedTelemetry(attacker, cycleBase);
+        } else {
+          MotionFilter.Frame f =
+              new MotionFilter.Frame(1L, cycleBase, cycleBase, 20.0, Vec.ZERO, Vec.ZERO);
+          FairPlayReportBridge.recordTelemetrySample(attacker, f, normalWindow);
+        }
+        FairPlayReportBridge.clear(attacker);
+      }
+
+      FairPlayReportBridge.TelemetryAuditSnapshot snapshot =
+          FairPlayReportBridge.reviewActiveTelemetryDetailed();
+      check(
+          snapshot.totalActiveStreams() == 12,
+          "Case 2 totalActiveStreams==12 after 2005 reconnects, got " + snapshot);
+      check(
+          snapshot.report().reviewStreams() == 2,
+          "Case 2 reviewStreams==2 (attacker + other archived cheater), got " + snapshot);
+      check(
+          snapshot.truncatedStreams() == 0,
+          "Case 2 truncatedStreams==0, got " + snapshot);
+      check(
+          snapshot.truncatedPriorityStreams() == 0,
+          "Case 2 truncatedPriorityStreams==0, got " + snapshot);
+    } finally {
+      for (Session s : normalSessions) {
+        FairPlayReportBridge.clear(s);
+      }
+      FairPlayReportBridge.clear(archivedCheater);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+
+    // Case 3: Cleanup isolation leaves 0 streams
+    ReviewFamily.Report afterCleanup = FairPlayReportBridge.reviewActiveTelemetry();
+    check(
+        afterCleanup.streams() == 0,
+        "Case 3 clearArchivedTelemetry + session clear leaves streams==0, got " + afterCleanup);
   }
 }
