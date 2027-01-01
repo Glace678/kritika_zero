@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import static org.jfzr.feature.Phase8GameplayRouter.COMPOSE_COIN_COST_PER_UNIT;
@@ -116,6 +117,7 @@ final class ImprintingStore {
   }
 
   private static void prepareImprintingTxn(Connection connection, long owner) throws SQLException {
+    EnhanceService.assertNoActiveTradeEscrow(connection, owner);
     ProgressionSchema.ensureSchema(connection);
     requireActiveCharacter(connection, owner);
     requireInventoryTable(connection);
