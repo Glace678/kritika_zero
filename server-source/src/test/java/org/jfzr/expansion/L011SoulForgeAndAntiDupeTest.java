@@ -4,6 +4,7 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】运行前先执行 python3 server-source/build.py。
 package org.jfzr.expansion;
 
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -22,6 +23,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
@@ -34,6 +36,7 @@ import org.jfzr.expansion.l011.L011SoulForgeTables.CombineRule;
 import org.jfzr.expansion.l011.L011SoulForgeTables.EnhanceRule;
 import org.jfzr.expansion.l011.L011SoulForgeTables.Grade;
 import org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard;
+import org.jfzr.expansion.l011.L011SoulLockAndConcurrencyGuard_PR996;
 import org.jfzr.feature.Phase9Endgame;
 import org.jfzr.feature.Phase9WireSoulInventory;
 
@@ -76,6 +79,7 @@ public final class L011SoulForgeAndAntiDupeTest {
         testLockAndDisassembleProtection(db);
         testConcurrentEnhanceVsDisassemble(db, true, 20);
         testConcurrentEnhanceVsDisassemble(db, false, 10);
+        testBoundedStripedLocksPressure(db);
       }
       System.out.println("PASS L011SoulForgeAndAntiDupeTest assertions=" + assertions);
     } finally {
@@ -360,6 +364,36 @@ public final class L011SoulForgeAndAntiDupeTest {
     } finally {
       pool.shutdownNow();
     }
+  }
+
+  private static void testBoundedStripedLocksPressure(Database db) throws Exception {
+    L011SoulLockAndConcurrencyGuard guard = new L011SoulLockAndConcurrencyGuard();
+    L011SoulLockAndConcurrencyGuard_PR996 pr996Guard = new L011SoulLockAndConcurrencyGuard_PR996();
+
+    int totalOwners = 20_000;
+    long baseOwner = 100_000L;
+    for (int i = 0; i < totalOwners; i++) {
+      long owner = baseOwner + i;
+      long txnOwner = guard.inWriteTxn(db, owner, connection -> owner);
+      check(txnOwner == owner, "inWriteTxn must return owner=" + owner);
+      long pr996Owner = pr996Guard.withCharacterLock(owner, () -> owner);
+      check(pr996Owner == owner, "withCharacterLock must return owner=" + owner);
+    }
+
+    Field guardStripesField = L011SoulLockAndConcurrencyGuard.class.getDeclaredField("lockStripes");
+    guardStripesField.setAccessible(true);
+    ReentrantLock[] guardStripes = (ReentrantLock[]) guardStripesField.get(guard);
+    check(
+        guardStripes.length == L011SoulLockAndConcurrencyGuard.LOCK_STRIPES,
+        "guard lockStripes length must stay fixed at LOCK_STRIPES");
+
+    Field pr996StripesField =
+        L011SoulLockAndConcurrencyGuard_PR996.class.getDeclaredField("lockStripes");
+    pr996StripesField.setAccessible(true);
+    ReentrantLock[] pr996Stripes = (ReentrantLock[]) pr996StripesField.get(pr996Guard);
+    check(
+        pr996Stripes.length == L011SoulLockAndConcurrencyGuard_PR996.LOCK_STRIPES,
+        "PR996 guard lockStripes length must stay fixed at LOCK_STRIPES");
   }
 
   private static long goldOf(Database db, long owner) throws Exception {

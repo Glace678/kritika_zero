@@ -84,6 +84,7 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
         testUniquenessAndBoundsGuards(db, statusCalc, cpCalc, emptyEquip);
         testEnhanceOptionUnequipPageSwitchAndRollback(
             db, resRoot.toString(), statusCalc, cpCalc, emptyEquip);
+        testBoundedCacheAndEpochPressure(db);
       }
       System.out.println("PASS L011SoulEquipResonanceAndCombatPowerTest assertions=" + assertions);
     } finally {
@@ -316,6 +317,52 @@ public final class L011SoulEquipResonanceAndCombatPowerTest {
     L011SoulPassiveBonusEngine.setEnabled(false);
     check(L011SoulPassiveBonusEngine.bonuses(db, OWNER_ID).isEmpty(), "feature flag off returns empty bonuses");
     L011SoulPassiveBonusEngine.setEnabled(true);
+  }
+
+  private static void testBoundedCacheAndEpochPressure(Database db) {
+    L011SoulBonusCache.invalidateAll();
+    check(L011SoulBonusCache.size() == 0, "invalidateAll must clear bounded cache");
+
+    int totalOwners = 20_000;
+    long baseOwner = 100_000L;
+    for (int i = 0; i < totalOwners; i++) {
+      long owner = baseOwner + i;
+      L011SoulBonusCache.invalidate(owner);
+      Map<String, Double> computed =
+          L011SoulBonusCache.getOrCompute(
+              db, owner, (conn, o, page) -> Map.of("AttackPower", (double) o));
+      checkApprox(computed.get("AttackPower"), (double) owner, "computed bonus for owner=" + owner);
+      check(
+          L011SoulBonusCache.size() <= L011SoulBonusCache.MAX_CACHE_ENTRIES,
+          "cache size must not exceed MAX_CACHE_ENTRIES");
+    }
+
+    check(
+        L011SoulBonusCache.size() == L011SoulBonusCache.MAX_CACHE_ENTRIES,
+        "cache size must cap at MAX_CACHE_ENTRIES after 20,000 owners");
+
+    long newestOwner = baseOwner + totalOwners - 1;
+    long hitsBefore = L011SoulBonusCache.hits();
+    Map<String, Double> newestHit =
+        L011SoulBonusCache.getOrCompute(
+            db, newestOwner, (conn, o, page) -> Map.of("AttackPower", -1.0));
+    check(L011SoulBonusCache.hits() == hitsBefore + 1, "most recent owner must hit LRU cache");
+    checkApprox(newestHit.get("AttackPower"), (double) newestOwner, "hit must return cached value");
+
+    long missesBefore = L011SoulBonusCache.misses();
+    L011SoulBonusCache.getOrCompute(
+        db, baseOwner, (conn, o, page) -> Map.of("AttackPower", (double) o));
+    check(L011SoulBonusCache.misses() == missesBefore + 1, "oldest owner must be evicted by LRU");
+    check(
+        L011SoulBonusCache.size() == L011SoulBonusCache.MAX_CACHE_ENTRIES,
+        "cache size must remain capped after LRU eviction");
+
+    L011SoulBonusCache.invalidateAll();
+    check(L011SoulBonusCache.size() == 0, "invalidateAll must empty cache after pressure test");
+    long missesAfterAll = L011SoulBonusCache.misses();
+    L011SoulBonusCache.getOrCompute(
+        db, newestOwner, (conn, o, page) -> Map.of("AttackPower", (double) o));
+    check(L011SoulBonusCache.misses() == missesAfterAll + 1, "read after invalidateAll must miss");
   }
 
   private static Path prepareMinimalResources(Path resRoot) throws Exception {
