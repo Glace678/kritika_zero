@@ -10,12 +10,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
+import org.jfzr.redteam.guards.L074_ChatFloodAndLatencyGuard;
 import static org.jfzr.economy.ChatSync.*;
 import org.slf4j.LoggerFactory;
 
 final class ChatHistory {
   private static final org.slf4j.Logger log = LoggerFactory.getLogger(ChatHistory.class);
+  static final int DEFAULT_MAX_AUDIT_ROWS = 10_000;
+  private static final int PRUNE_INTERVAL = 256;
+  private static final AtomicLong AUDIT_WRITE_COUNT = new AtomicLong();
   private static final Set<Database> INITIALIZED_DBS =
       java.util.Collections.newSetFromMap(new WeakHashMap<>());
 
@@ -41,6 +46,7 @@ final class ChatHistory {
       try (Connection conn = db.open();
           Statement st = conn.createStatement()) {
         st.execute(ddl);
+        L074_ChatFloodAndLatencyGuard.ensureAuditIndexAndPrune(conn, DEFAULT_MAX_AUDIT_ROWS);
         INITIALIZED_DBS.add(db);
       } catch (SQLException ex) {
         log.warn("[Chat] Failed to ensure chat_audit_log schema: {}", ex.getMessage());
@@ -75,6 +81,9 @@ final class ChatHistory {
       ps.setInt(7, delivered);
       ps.setLong(8, System.currentTimeMillis());
       ps.executeUpdate();
+      if (AUDIT_WRITE_COUNT.incrementAndGet() % PRUNE_INTERVAL == 0) {
+        L074_ChatFloodAndLatencyGuard.ensureAuditIndexAndPrune(conn, DEFAULT_MAX_AUDIT_ROWS);
+      }
     } catch (SQLException ex) {
       log.warn("[Chat] Failed to persist chat audit entry: {}", ex.getMessage());
     }

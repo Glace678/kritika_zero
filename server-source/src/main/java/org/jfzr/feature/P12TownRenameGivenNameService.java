@@ -21,6 +21,7 @@ import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.ChatSync;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
 import org.jfzr.protocol.Packet;
@@ -68,6 +69,8 @@ final class P12TownRenameGivenNameService {
 
   private record EquipGivenNameRequest(int serial, String givenName) {}
 
+  private record RenameOutcome(String oldName, InventorySlotSync syncedSlot) {}
+
   private P12TownRenameGivenNameService() {}
 
   public static void handleCharacterRename(
@@ -97,11 +100,14 @@ final class P12TownRenameGivenNameService {
       return;
     }
     try {
-      InventorySlotSync syncedSlot =
+      RenameOutcome outcome =
           stateDao.runAtomic(true, conn -> executeRenameTx(conn, characterId, requestedName));
+      if (clientSession != null) {
+        ChatSync.renameOnlineName(outcome.oldName(), requestedName, clientSession);
+      }
       overrides.put("Result", 0);
-      if (syncedSlot != null) {
-        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, List.of(syncedSlot));
+      if (outcome.syncedSlot() != null) {
+        overrides.put(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY, List.of(outcome.syncedSlot()));
       }
     } catch (BusinessRejectionException rejected) {
       overrides.put("Result", mapRejectionCode(rejected.getMessage()));
@@ -228,7 +234,7 @@ final class P12TownRenameGivenNameService {
     return true;
   }
 
-  private static InventorySlotSync executeRenameTx(
+  private static RenameOutcome executeRenameTx(
       Connection conn, int characterId, String newName) throws SQLException {
     String oldName = requireActiveCharacterName(conn, characterId);
     if (newName.equals(oldName)) {
@@ -250,7 +256,7 @@ final class P12TownRenameGivenNameService {
     InventorySlotSync syncedSlot = consumeRenameTicket(conn, characterId);
     updateCharacterName(conn, characterId, newName);
     syncNameReferencedTables(conn, characterId, oldName, newName, System.currentTimeMillis());
-    return syncedSlot;
+    return new RenameOutcome(oldName, syncedSlot);
   }
 
   private static String requireActiveCharacterName(Connection conn, int characterId)

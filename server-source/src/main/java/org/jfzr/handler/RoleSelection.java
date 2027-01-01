@@ -10,6 +10,7 @@ import java.util.Map;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.ChatSync;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.FeatureConfig;
@@ -172,6 +173,7 @@ final class RoleSelection {
     }
 
     clientSession.selectCharacter(currentCharacter);
+    ChatSync.registerOnlineName(currentCharacter.name(), clientSession);
     long observedOwner = currentCharacter.accountId();
     game.ctx
         .classSkills()

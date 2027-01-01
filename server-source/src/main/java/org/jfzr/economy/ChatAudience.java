@@ -17,6 +17,7 @@ import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.redteam.guards.L074_ChatFloodAndLatencyGuard;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -27,9 +28,15 @@ final class ChatAudience {
   record ScopeKey(boolean town, String area, Object room) {}
 
   private static volatile PartyMemberResolver partyResolver;
+  private static final L074_ChatFloodAndLatencyGuard.OnlineNameIndex ONLINE_NAME_INDEX =
+      new L074_ChatFloodAndLatencyGuard.OnlineNameIndex();
 
   static void setPartyResolver(PartyMemberResolver resolver) {
     partyResolver = resolver;
+  }
+
+  static L074_ChatFloodAndLatencyGuard.OnlineNameIndex onlineNameIndex() {
+    return ONLINE_NAME_INDEX;
   }
 
   static ScopeKey scope(Session clientSession) {
@@ -50,7 +57,13 @@ final class ChatAudience {
 
   static String resolveSenderName(GameContext ctx, Database db, Session sender, int owner) {
     var character = selectedCharacter(ctx, db, sender, owner);
-    return character == null ? null : ChatMessagePolicy.sanitizeSenderName(character.name(), owner);
+    if (character == null) {
+      return null;
+    }
+    if (scope(sender) != null) {
+      ONLINE_NAME_INDEX.register(character.name(), sender);
+    }
+    return ChatMessagePolicy.sanitizeSenderName(character.name(), owner);
   }
 
   static CharacterDao.Character selectedCharacter(GameContext ctx, Database db, Session sender, int owner) {
@@ -213,19 +226,8 @@ final class ChatAudience {
       return Status.TARGET_OFFLINE;
     }
     String wanted = targetName.strip();
-    CharacterDao dao = db == null ? null : new CharacterDao(db);
-    Session match = null;
-    for (Session peer : sessions.byStage(Stage.GAME)) {
-      if (scope(peer) == null || dao == null) {
-        continue;
-      }
-      var ch = dao.findById(peer.characterId());
-      if (ch != null && wanted.equals(ch.name())) {
-        match = peer;
-        break;
-      }
-    }
-    if (match == null) {
+    Session match = ONLINE_NAME_INDEX.lookup(wanted);
+    if (match == null || scope(match) == null || sessions.get(match.id()) != match) {
       return Status.TARGET_OFFLINE;
     }
     if (match != sender && isWhisperBlocked(db, match.characterId(), owner)) {
