@@ -96,8 +96,8 @@ public final class SceneExclusionDispatchRegression {
     }
     require(townOnlyOps.size() >= 150, "expected >= 150 TOWN_ONLY opcodes, got " + townOnlyOps.size());
     require(
-        dungeonOnlyOps.size() >= 80,
-        "expected >= 80 DUNGEON_ONLY opcodes, got " + dungeonOnlyOps.size());
+        dungeonOnlyOps.size() >= 75,
+        "expected >= 75 DUNGEON_ONLY opcodes, got " + dungeonOnlyOps.size());
   }
 
   private static void verifyEdgeCasePolicies(UnifiedOpcodeDispatcher<GameHandler> routes) {
@@ -117,6 +117,25 @@ public final class SceneExclusionDispatchRegression {
     assertPolicy(routes, 0x3356, ScenePolicy.TOWN_ONLY, "0x3356 Phase9 market");
     assertPolicy(routes, 0x4214, ScenePolicy.DUNGEON_ONLY, "0x4214 P12 Wave1 RollDice");
     assertPolicy(routes, 0x244C, ScenePolicy.TOWN_ONLY, "0x244C P12 Wave2 LuckyNumbers");
+    // 宠物远征与存储 3 包 + 邮件写操作 2 包 + P12 Wave 3 TradeSystem 6 个交易推进包
+    assertPolicy(routes, 0x54C1, ScenePolicy.TOWN_ONLY, "0x54C1 Phase9 CompletePetExplore");
+    assertPolicy(routes, 0xCCEF, ScenePolicy.TOWN_ONLY, "0xCCEF Phase9 ExplorePet");
+    assertPolicy(routes, 0xDF8A, ScenePolicy.TOWN_ONLY, "0xDF8A Phase9 DeletePetStorage");
+    assertPolicy(routes, 0x3096, ScenePolicy.TOWN_ONLY, "0x3096 mail claim attachment");
+    assertPolicy(routes, 0x28F6, ScenePolicy.TOWN_ONLY, "0x28F6 mail delete");
+    assertPolicy(routes, 0x410E, ScenePolicy.TOWN_ONLY, "0x410E P12 TradeSystem PutGold");
+    assertPolicy(routes, 0x5005, ScenePolicy.TOWN_ONLY, "0x5005 P12 TradeSystem SecondConfirm");
+    assertPolicy(routes, 0x7FAB, ScenePolicy.TOWN_ONLY, "0x7FAB P12 TradeSystem PutItem");
+    assertPolicy(routes, 0xA631, ScenePolicy.TOWN_ONLY, "0xA631 P12 TradeSystem Answer");
+    assertPolicy(routes, 0xD57C, ScenePolicy.TOWN_ONLY, "0xD57C P12 TradeSystem FirstConfirm");
+    assertPolicy(routes, 0xFDC8, ScenePolicy.TOWN_ONLY, "0xFDC8 P12 TradeSystem Begin");
+    assertPolicy(routes, 0x91E0, ScenePolicy.ANY, "0x91E0 P12 TradeSystem Cancel");
+    // 5 个显式豁免的合法跨场景/城镇包
+    assertPolicy(routes, 0x140C, ScenePolicy.ANY, "0x140C P12 ChangeVillageDps");
+    assertPolicy(routes, 0x17F1, ScenePolicy.ANY, "0x17F1 P12 SearchArenaRank");
+    assertPolicy(routes, 0x1825, ScenePolicy.ANY, "0x1825 P12 AvailableStartStage");
+    assertPolicy(routes, 0x23BE, ScenePolicy.ANY, "0x23BE P12 TeleportGuidePopup");
+    assertPolicy(routes, 0x5C02, ScenePolicy.ANY, "0x5C02 P12 ShopTeleportVillage");
   }
 
   private static void assertPolicy(
@@ -271,21 +290,87 @@ public final class SceneExclusionDispatchRegression {
         require(drain(channel).isEmpty(), "Phase8 town op=0x" + Integer.toHexString(op) + " in dungeon must emit 0 frames");
       }
 
-      // Phase9 direct bypass: town systems blocked in dungeon
-      for (int op : new int[] {0x5A69, 0x3356, 0x848B, 0x12A6, 0x1259}) {
-        require(Phase9GameplayRouter.handle(ctx, session, new Packet(op, new byte[0])), "Phase9 town op handled");
-        require(drain(channel).isEmpty(), "Phase9 town op=0x" + Integer.toHexString(op) + " in dungeon must emit 0 frames");
-      }
+      // Phase9 direct bypass: town systems + pet explore/storage blocked in dungeon
+      verifyPhase9PetitionSceneDefense(ctx, channel, session);
 
-      // P12 direct bypass: Wave 1 blocked in town, Wave 2 town systems blocked in dungeon
+      // P12 direct bypass: Wave 1 blocked in town, Wave 2 town systems + Wave 3 TradeSystem blocked in dungeon
       session.villageEntry(true);
       assertP12DirectRejected(ctx, channel, session, 0x4214); // Wave 1 ActionSystem RollDice
       assertP12DirectRejected(ctx, channel, session, 0x834B); // Wave 1 ActionSystem ResetCoolDown (one-way)
       session.villageEntry(false);
       assertP12DirectRejected(ctx, channel, session, 0x244C); // Wave 2 LuckyNumbersSystem Draw
       assertP12DirectRejected(ctx, channel, session, 0xFA1F); // Wave 2 ShopSystem SellItems (one-way)
+      for (int op : new int[] {0x410E, 0x5005, 0x7FAB, 0xA631, 0xD57C, 0xFDC8}) {
+        assertP12DirectRejected(ctx, channel, session, op);
+      }
+      verifyP12ExemptedNotSceneBlocked(ctx, channel, session);
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPhase9PetitionSceneDefense(
+      GameContext ctx, EmbeddedChannel channel, Session session) {
+    Logger p9Logger = (Logger) LoggerFactory.getLogger(Phase9GameplayRouter.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    p9Logger.addAppender(appender);
+    try {
+      session.villageEntry(false);
+      int[] blockedOps = {0x5A69, 0x3356, 0x848B, 0x12A6, 0x1259, 0x54C1, 0xCCEF, 0xDF8A};
+      for (int op : blockedOps) {
+        require(Phase9GameplayRouter.handle(ctx, session, new Packet(op, new byte[0])), "Phase9 town op handled");
+        require(
+            drain(channel).isEmpty(),
+            "Phase9 town op=0x" + Integer.toHexString(op) + " in dungeon must emit 0 frames");
+      }
+      for (int petOp : new int[] {0x54C1, 0xCCEF, 0xDF8A}) {
+        String hex = Integer.toHexString(petOp).toUpperCase();
+        boolean logged =
+            appender.list.stream()
+                .map(ILoggingEvent::getFormattedMessage)
+                .anyMatch(m -> m.contains("[Phase9] blocked wrong-scene opcode=0x" + hex));
+        require(logged, "Phase9 pet opcode=0x" + hex + " must trigger wrong-scene guard in dungeon");
+      }
+      appender.list.clear();
+      Phase9GameplayRouter.handle(ctx, session, new Packet(0xC50F, new byte[0]));
+      drain(channel);
+      boolean petitionBlocked =
+          appender.list.stream()
+              .map(ILoggingEvent::getFormattedMessage)
+              .anyMatch(m -> m.contains("[Phase9] blocked wrong-scene opcode=0xC50F"));
+      require(!petitionBlocked, "0xC50F RequestSendPetition must not be scene-blocked in dungeon");
+    } finally {
+      p9Logger.detachAppender(appender);
+      appender.stop();
+    }
+  }
+
+  private static void verifyP12ExemptedNotSceneBlocked(
+      GameContext ctx, EmbeddedChannel channel, Session session) {
+    Logger p12Logger = (Logger) LoggerFactory.getLogger(P12WaveRouter.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    p12Logger.addAppender(appender);
+    try {
+      session.villageEntry(true);
+      for (int op : new int[] {0x140C, 0x17F1, 0x1825, 0x23BE}) {
+        P12WaveRouter.tryHandle(ctx, session, new Packet(op, new byte[0]));
+        drain(channel);
+      }
+      session.villageEntry(false);
+      for (int op : new int[] {0x5C02, 0x91E0}) {
+        P12WaveRouter.tryHandle(ctx, session, new Packet(op, new byte[0]));
+        drain(channel);
+      }
+      boolean anyBlocked =
+          appender.list.stream()
+              .map(ILoggingEvent::getFormattedMessage)
+              .anyMatch(m -> m.contains("[p12] blocked wrong-scene"));
+      require(!anyBlocked, "exempted P12 opcodes and 0x91E0 must not be scene-blocked");
+    } finally {
+      p12Logger.detachAppender(appender);
+      appender.stop();
     }
   }
 

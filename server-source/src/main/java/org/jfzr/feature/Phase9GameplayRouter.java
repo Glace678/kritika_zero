@@ -179,6 +179,9 @@ public final class Phase9GameplayRouter {
         table[shape.opcode()] = true;
       }
     }
+    table[0x54C1] = true;
+    table[0xCCEF] = true;
+    table[0xDF8A] = true;
     return table;
   }
 
