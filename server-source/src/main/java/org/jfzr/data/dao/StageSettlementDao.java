@@ -109,7 +109,8 @@ public final class StageSettlementDao {
     double equipmentWeight = Math.max(0.0,
         MonsterCategoryDrops.parseLooseNumber(
             table.child("Equipable").value("Probability"), 0.0));
-    List<QuestRulesDao.Value> entries = table.child("DropInfos").children();
+    List<QuestRulesDao.Value> entries = MonsterCategoryDrops.filterMatchingDropInfos(
+        table.child("DropInfos").children(), stageId, stageLevel);
     List<Double> weights = new ArrayList<>(List.of(nothingWeight, goldWeight, equipmentWeight));
 
     for (var entry : entries) {
