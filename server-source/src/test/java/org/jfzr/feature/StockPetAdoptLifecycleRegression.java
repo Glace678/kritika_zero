@@ -94,10 +94,35 @@ public final class StockPetAdoptLifecycleRegression {
         require(persisted != null, "重登查询应命中同一 pet_serial");
         require(persisted.level() == 5 && persisted.evolveStage() == 1, "重登后等级与进化阶段一致");
         require("Shape_Wolf_Evolved".equals(persisted.shapeId()) && persisted.summoned(), "重登后外形与出战状态一致");
+        verifyRosterAfterOrdinaryExpedition(reopened, reloaded, petSerial);
       }
     } finally {
       deleteDbFiles(dbPath);
     }
+  }
+
+  private static void verifyRosterAfterOrdinaryExpedition(
+      Database db, PetAndServantLifecycleService pets, long serial) throws Exception {
+    try (var connection = db.open(); var statement = connection.createStatement()) {
+      connection.setAutoCommit(false);
+      statement.execute("DROP TABLE IF EXISTS p9_explore_pet_binding");
+      statement.execute("CREATE TABLE p9_explore_pet_binding("
+          + "owner_character_id INTEGER, pet_id TEXT, pet_serial INTEGER, state TEXT)");
+      statement.execute("INSERT INTO p9_explore_pet_binding VALUES(1, 'P12_Pet_47', 0, 'ACTIVE')");
+      checkExpeditionViews(pets, connection, serial, true);
+      statement.execute("UPDATE p9_explore_pet_binding SET pet_serial=" + serial + ", state='FINISHED'");
+      checkExpeditionViews(pets, connection, serial, false);
+      connection.rollback();
+    }
+  }
+
+  private static void checkExpeditionViews(
+      PetAndServantLifecycleService pets, Connection connection, long serial, boolean expected)
+      throws Exception {
+    var detail = pets.queryPetProjectionInTx(connection, CHAR_ID, serial).orElseThrow();
+    var roster = pets.listPetProjectionsInTx(connection, CHAR_ID);
+    require(roster.size() == 1 && roster.get(0).equals(detail) && detail.onExpedition() == expected,
+        "同一只宠物在详情和登录名单中的远征状态不一致，应为 " + expected);
   }
 
   private static void verifyTenAdoptionsNeverTriggerFakeMod10Jackpot() throws Exception {

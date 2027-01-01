@@ -9,6 +9,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.Statement;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.RaidTables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -67,6 +68,8 @@ public final class FeatureSchema {
     SoloGuildProgress.schema(connection);
     Phase3Gear.revisions(connection);
     Phase4FeatureSchema.apply(connection);
+    // Install before listening: an empty directory is a valid page, not a database error.
+    RaidTables.install(connection);
     FeatureStorageLayout.addColumns(connection);
     try (var inventory = connection.createStatement();
         var columns =

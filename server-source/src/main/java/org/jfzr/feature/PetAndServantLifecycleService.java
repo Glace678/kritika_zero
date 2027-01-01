@@ -2211,38 +2211,15 @@ public final class PetAndServantLifecycleService {
       return List.of();
     }
     boolean hasTransform = tableExists(connection, TABLE_PET_TRANSFORM_STATE);
-    String sql =
-        hasTransform
-            ? """
-              SELECT p.pet_serial, p.character_id, p.pet_id, p.level, p.exp, p.satiety,
-                     p.max_satiety, p.evolve_stage, p.summoned, p.shape_id,
-                     COALESCE(t.base_shape_id, p.shape_id),
-                     COALESCE(t.talent_data, ''),
-                     COALESCE(t.status_percentage, ?),
-                     MAX(p.updated_at, COALESCE(t.updated_at, p.updated_at))
-                FROM p19_pet_instance p
-                LEFT JOIN p19_pet_transform_state t ON p.pet_serial = t.pet_serial
-               WHERE p.character_id = ?
-               ORDER BY p.pet_serial ASC
-              """
-            : """
-              SELECT pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-                     evolve_stage, summoned, shape_id, updated_at
-                FROM p19_pet_instance
-               WHERE character_id = ?
-               ORDER BY pet_serial ASC
-              """;
+    String sql = PetInstanceRows.select(hasTransform)
+        + " WHERE p.character_id = ? ORDER BY p.pet_serial ASC";
     List<PetInstance> candidates = new ArrayList<>();
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      if (hasTransform) {
-        ps.setInt(1, rules.transformRules().defaultStatusPercentage());
-        ps.setLong(2, characterId);
-      } else {
-        ps.setLong(1, characterId);
-      }
+      ps.setInt(1, rules.transformRules().defaultStatusPercentage());
+      ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          candidates.add(readPetRow(rs, hasTransform));
+          candidates.add(PetInstanceRows.read(rs));
         }
       }
     }
@@ -2287,38 +2264,15 @@ public final class PetAndServantLifecycleService {
       return Optional.empty();
     }
     boolean hasTransform = tableExists(connection, TABLE_PET_TRANSFORM_STATE);
-    String sql =
-        hasTransform
-            ? """
-              SELECT p.pet_serial, p.character_id, p.pet_id, p.level, p.exp, p.satiety,
-                     p.max_satiety, p.evolve_stage, p.summoned, p.shape_id,
-                     COALESCE(t.base_shape_id, p.shape_id),
-                     COALESCE(t.talent_data, ''),
-                     COALESCE(t.status_percentage, ?),
-                     MAX(p.updated_at, COALESCE(t.updated_at, p.updated_at))
-                FROM p19_pet_instance p
-                LEFT JOIN p19_pet_transform_state t ON p.pet_serial = t.pet_serial
-               WHERE p.character_id = ? AND p.summoned = 1
-               LIMIT 1
-              """
-            : """
-              SELECT pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-                     evolve_stage, summoned, shape_id, updated_at
-                FROM p19_pet_instance
-               WHERE character_id = ? AND summoned = 1
-               LIMIT 1
-              """;
+    String sql = PetInstanceRows.select(hasTransform)
+        + " WHERE p.character_id = ? AND p.summoned = 1 LIMIT 1";
     PetInstance active = null;
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      if (hasTransform) {
-        ps.setInt(1, rules.transformRules().defaultStatusPercentage());
-        ps.setLong(2, characterId);
-      } else {
-        ps.setLong(1, characterId);
-      }
+      ps.setInt(1, rules.transformRules().defaultStatusPercentage());
+      ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          active = readPetRow(rs, hasTransform);
+          active = PetInstanceRows.read(rs);
         }
       }
     }
@@ -2393,37 +2347,17 @@ public final class PetAndServantLifecycleService {
       return List.of();
     }
     boolean hasTransform = tableExists(connection, TABLE_PET_TRANSFORM_STATE);
-    boolean hasExpedition = tableExists(connection, TABLE_EXPLORE_PET_BINDING);
-    StringBuilder sql = new StringBuilder();
-    sql.append(
-        "SELECT p.pet_serial, p.character_id, p.pet_id, p.level, p.exp, p.satiety, "
-            + "p.max_satiety, p.evolve_stage, p.summoned, p.shape_id, ");
-    if (hasTransform) {
-      sql.append(
-          "COALESCE(t.base_shape_id, p.shape_id), COALESCE(t.talent_data, ''), "
-              + "COALESCE(t.status_percentage, ?), "
-              + "MAX(p.updated_at, COALESCE(t.updated_at, p.updated_at)), ");
-    } else {
-      sql.append("p.shape_id, '', ?, p.updated_at, ");
-    }
-    if (hasExpedition) {
-      sql.append(expeditionExistsExpr(connection));
-    } else {
-      sql.append("0 ");
-    }
-    sql.append("FROM p19_pet_instance p ");
-    if (hasTransform) {
-      sql.append("LEFT JOIN p19_pet_transform_state t ON p.pet_serial = t.pet_serial ");
-    }
-    sql.append("WHERE p.character_id = ? ORDER BY p.pet_serial ASC");
+    var bindings = PetExpeditionBindings.read(connection);
+    String sql = PetInstanceRows.withExpedition(hasTransform, bindings)
+        + " WHERE p.character_id = ? ORDER BY p.pet_serial ASC";
     List<PetProjection> candidates = new ArrayList<>();
-    try (PreparedStatement ps = connection.prepareStatement(sql.toString())) {
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setInt(1, rules.transformRules().defaultStatusPercentage());
       ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          PetInstance pet = readMergedPetRow(rs);
-          boolean onExpedition = rs.getInt(15) != 0;
+          PetInstance pet = PetInstanceRows.read(rs);
+          boolean onExpedition = PetExpeditionBindings.rosterMatch(rs.getInt(15), pet.petId());
           candidates.add(PetProjection.from(pet, onExpedition));
         }
       }
@@ -2966,25 +2900,6 @@ public final class PetAndServantLifecycleService {
     }
   }
 
-  private static String expeditionExistsExpr(Connection connection) throws SQLException {
-    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "owner")
-        && hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "pet_id")) {
-      return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
-          + "WHERE b.owner = p.character_id "
-          + "AND (b.pet_id = p.pet_id OR (b.pet_serial > 0 AND b.pet_serial = p.pet_serial))) "
-          + "THEN 1 ELSE 0 END ";
-    }
-    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "character_id")) {
-      return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
-          + "WHERE b.character_id = p.character_id "
-          + "AND b.pet_serial > 0 AND b.pet_serial = p.pet_serial) "
-          + "THEN 1 ELSE 0 END ";
-    }
-    return "CASE WHEN EXISTS (SELECT 1 FROM p9_explore_pet_binding b "
-        + "WHERE b.pet_serial > 0 AND b.pet_serial = p.pet_serial) "
-        + "THEN 1 ELSE 0 END ";
-  }
-
   private static boolean isPetInExpedition(Connection connection, long petSerial)
       throws SQLException {
     if (petSerial <= 0L || !tableExists(connection, TABLE_EXPLORE_PET_BINDING)) {
@@ -3014,90 +2929,7 @@ public final class PetAndServantLifecycleService {
 
   private static boolean isPetInExpedition(
       Connection connection, long characterId, String petId, long petSerial) throws SQLException {
-    if (!tableExists(connection, TABLE_EXPLORE_PET_BINDING)) {
-      return false;
-    }
-    String activeClause =
-        hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "state")
-            ? " AND UPPER(COALESCE(state, '')) = 'ACTIVE'"
-            : "";
-    boolean hasPetId =
-        hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "pet_id")
-            && petId != null
-            && !petId.isBlank();
-    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "owner_character_id") && hasPetId) {
-      return queryExpeditionMatch(
-          connection,
-          "SELECT 1 FROM p9_explore_pet_binding"
-              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
-              + " OR (pet_serial = 0 AND owner_character_id = ? AND pet_id = ?))"
-              + activeClause
-              + " LIMIT 1",
-          petSerial,
-          characterId,
-          petId);
-    }
-    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "owner") && hasPetId) {
-      return queryExpeditionMatch(
-          connection,
-          "SELECT 1 FROM p9_explore_pet_binding"
-              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
-              + " OR (owner = ? AND pet_id = ?))"
-              + activeClause
-              + " LIMIT 1",
-          petSerial,
-          characterId,
-          petId);
-    }
-    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "character_id") && hasPetId) {
-      return queryExpeditionMatch(
-          connection,
-          "SELECT 1 FROM p9_explore_pet_binding"
-              + " WHERE ((pet_serial > 0 AND pet_serial = ?)"
-              + " OR (pet_serial = 0 AND character_id = ? AND pet_id = ?))"
-              + activeClause
-              + " LIMIT 1",
-          petSerial,
-          characterId,
-          petId);
-    }
-    if (hasColumn(connection, TABLE_EXPLORE_PET_BINDING, "character_id")) {
-      String legacySql =
-          "SELECT 1 FROM p9_explore_pet_binding"
-              + " WHERE character_id = ? AND pet_serial > 0 AND pet_serial = ?"
-              + activeClause
-              + " LIMIT 1";
-      try (PreparedStatement ps = connection.prepareStatement(legacySql)) {
-        ps.setLong(1, characterId);
-        ps.setLong(2, petSerial);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next();
-        }
-      }
-    }
-    String fallbackSql =
-        "SELECT 1 FROM p9_explore_pet_binding WHERE pet_serial > 0 AND pet_serial = ?"
-            + activeClause
-            + " LIMIT 1";
-    try (PreparedStatement ps = connection.prepareStatement(fallbackSql)) {
-      ps.setLong(1, petSerial);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
-  private static boolean queryExpeditionMatch(
-      Connection connection, String sql, long petSerial, long characterId, String petId)
-      throws SQLException {
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, petSerial);
-      ps.setLong(2, characterId);
-      ps.setString(3, petId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
+    return PetExpeditionBindings.read(connection).contains(connection, characterId, petId, petSerial);
   }
 
   private static boolean isPetRiding(
@@ -3313,40 +3145,16 @@ public final class PetAndServantLifecycleService {
       Connection connection, long characterId, long petSerial, int defaultStatusPct)
       throws SQLException {
     boolean hasTransform = tableExists(connection, TABLE_PET_TRANSFORM_STATE);
-    String sql =
-        hasTransform
-            ? """
-              SELECT p.pet_serial, p.character_id, p.pet_id, p.level, p.exp, p.satiety,
-                     p.max_satiety, p.evolve_stage, p.summoned, p.shape_id,
-                     COALESCE(t.base_shape_id, p.shape_id),
-                     COALESCE(t.talent_data, ''),
-                     COALESCE(t.status_percentage, ?),
-                     MAX(p.updated_at, COALESCE(t.updated_at, p.updated_at))
-                FROM p19_pet_instance p
-                LEFT JOIN p19_pet_transform_state t ON p.pet_serial = t.pet_serial
-               WHERE p.pet_serial = ? AND p.character_id = ?
-               LIMIT 1
-              """
-            : """
-              SELECT pet_serial, character_id, pet_id, level, exp, satiety, max_satiety,
-                     evolve_stage, summoned, shape_id, updated_at
-                FROM p19_pet_instance
-               WHERE pet_serial = ? AND character_id = ?
-               LIMIT 1
-              """;
+    String sql = PetInstanceRows.select(hasTransform)
+        + " WHERE p.pet_serial = ? AND p.character_id = ? LIMIT 1";
     PetInstance found = null;
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      if (hasTransform) {
-        ps.setInt(1, defaultStatusPct);
-        ps.setLong(2, petSerial);
-        ps.setLong(3, characterId);
-      } else {
-        ps.setLong(1, petSerial);
-        ps.setLong(2, characterId);
-      }
+      ps.setInt(1, defaultStatusPct);
+      ps.setLong(2, petSerial);
+      ps.setLong(3, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          found = readPetRow(rs, hasTransform, defaultStatusPct);
+          found = PetInstanceRows.read(rs);
         }
       }
     }
@@ -3464,51 +3272,6 @@ public final class PetAndServantLifecycleService {
                 rs.getLong(5)));
       }
     }
-  }
-
-  private PetInstance readPetRow(ResultSet rs, boolean hasTransform) throws SQLException {
-    return readPetRow(rs, hasTransform, rules.transformRules().defaultStatusPercentage());
-  }
-
-  private static PetInstance readPetRow(
-      ResultSet rs, boolean hasTransform, int defaultStatusPct) throws SQLException {
-    if (hasTransform) {
-      return readMergedPetRow(rs);
-    }
-    String shapeId = rs.getString(10);
-    return new PetInstance(
-        rs.getLong(1),
-        rs.getLong(2),
-        rs.getString(3),
-        rs.getInt(4),
-        rs.getLong(5),
-        rs.getInt(6),
-        rs.getInt(7),
-        rs.getInt(8),
-        rs.getInt(9) != 0,
-        shapeId,
-        shapeId,
-        "",
-        defaultStatusPct,
-        rs.getLong(11));
-  }
-
-  private static PetInstance readMergedPetRow(ResultSet rs) throws SQLException {
-    return new PetInstance(
-        rs.getLong(1),
-        rs.getLong(2),
-        rs.getString(3),
-        rs.getInt(4),
-        rs.getLong(5),
-        rs.getInt(6),
-        rs.getInt(7),
-        rs.getInt(8),
-        rs.getInt(9) != 0,
-        rs.getString(10),
-        rs.getString(11),
-        rs.getString(12),
-        rs.getInt(13),
-        rs.getLong(14));
   }
 
   private static boolean tableExists(Connection connection, String tableName) throws SQLException {

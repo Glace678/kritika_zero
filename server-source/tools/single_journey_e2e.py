@@ -7,8 +7,23 @@ from gameplay_e2e import wstr
 from local_qa import LocalServer
 
 
+def first_raid_page(peer, region="RgRd03"):
+    peer.send(0xA177, wstr(region) + struct.pack("<I", 1))
+    body, _ = peer.until(0x6AC6)
+    return body
+
+
+def verify_first_raid_page(body, empty):
+    if not body or body[0] != 1:
+        raise AssertionError("a selected character could not open the raid directory")
+    if empty and body != struct.pack("<BHHIIi", 1, 37753, 14652, 0, 1, 0):
+        raise AssertionError("empty raid directory lost its native page number or container")
+
+
 def clear_opening_chapters(active_role, query, wallet, state, drops):
     assert active_role.login() == (True, "Ep01Stage01")
+    empty = query("SELECT count(*) FROM raid_instance")[0][0] == 0
+    verify_first_raid_page(first_raid_page(active_role.g), empty)
     starting = wallet()
     assert starting[1] == 1
     firstquest = query(
