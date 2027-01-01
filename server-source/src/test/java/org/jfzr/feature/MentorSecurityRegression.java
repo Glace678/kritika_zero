@@ -17,11 +17,15 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.feature.P12SocialService.OnlineCharacterPresence;
+import org.jfzr.feature.P12SocialService.SocialPresenceLookup;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -557,7 +561,7 @@ public final class MentorSecurityRegression {
         P12FriendMentorService.toAppleMicros(
             pendingUpdatedAt + P12FriendMentorService.MENTOR_APPLY_EXPIRE_SECONDS);
 
-    // 0xB2C2: returns ONLY the PENDING row, preserves applicant fields, carries b.id as OidApply, Apple micros ExpiredTime
+    // 0xB2C2: returns ONLY the PENDING row, preserves both OidApply (b.id) and OidRegist (regId), Apple micros ExpiredTime
     byte[] page1Req = new PacketWriter().u16(1).u16(10).toByteArray();
     byte[] applyListRaw =
         dispatchRaw(db, mentor, P12FriendMentorService.OP_MENTOR_APPLY_LIST, page1Req);
@@ -566,9 +570,13 @@ public final class MentorSecurityRegression {
     check(ar.u16() == 16407 && ar.u16() == 14652, "0xB2C2 ApplyInfos array header");
     check(ar.u32() == 1L, "0xB2C2 returns only 1 PENDING row out of 4 statuses");
     check(
-        ar.u16() == P12BinaryWireCodec.itemTag16(0) && ar.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+        ar.u16() == P12BinaryWireCodec.itemTag16(0) && ar.u16() == MentorReadModel.APPLY_ENTRY_TYPE16,
         "0xB2C2 item 0 header");
     long decodedOidApply = ar.u64();
+    check(
+        ar.u16() == MentorReadModel.APPLY_INFO_TAG16 && ar.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+        "0xB2C2 ApplyInfo struct header");
+    long decodedOidRegist = ar.u64();
     long decodedOidPlayer = ar.u64();
     readWireWstring(ar); // classType
     String decodedName = readWireWstring(ar);
@@ -584,6 +592,7 @@ public final class MentorSecurityRegression {
     long decodedExpiredTime = ar.u64();
     check(ar.u16() == 1 && ar.u16() == 10 && ar.u32() == 1L && ar.remaining() == 0, "0xB2C2 paging tail");
     check(decodedOidApply == pendingApplyId, "0xB2C2 decoded OidApply == b.id");
+    check(decodedOidRegist == regId, "0xB2C2 decoded OidRegist == regId");
     check(decodedOidPlayer == 21L && "PendingPupil".equals(decodedName), "0xB2C2 applicant identity");
     check("ApplicantOwnTitle".equals(decodedTitle), "0xB2C2 preserves applicant title");
     check("ApplicantOwnMessage".equals(decodedMsg), "0xB2C2 preserves applicant message");
@@ -592,15 +601,49 @@ public final class MentorSecurityRegression {
         decodedExpiredTime == expectedApplyExpire && decodedExpiredTime > 10_000_000_000_000_000L,
         "0xB2C2 ExpiredTime is Apple microseconds with 7-day expiry");
 
-    // Decoded OidApply directly drives 0xBF03 approval
-    check(
-        accepted(
-            dispatch(
-                db,
-                mentor,
-                P12FriendMentorService.OP_REPLY_MENTOR,
-                new PacketWriter().u64(decodedOidApply).u8(1).toByteArray())),
-        "0xBF03 accepts using OidApply decoded from 0xB2C2");
+    // Decoded OidApply directly drives 0xBF03 approval and pushes 48288 with indexed keys only
+    Map<Long, Map<String, Object>> captured48288 = new LinkedHashMap<>();
+    SocialPresenceLookup prevPresence = P12SocialService.socialPresenceLookup();
+    P12SocialService.setSocialPresenceLookup(
+        new SocialPresenceLookup() {
+          @Override
+          public Optional<OnlineCharacterPresence> findOnlineCharacter(int characterId) {
+            if (characterId == 20) {
+              return Optional.of(new OnlineCharacterPresence(20, "CH-01", "Ch1", "Town", 1, false, 0));
+            }
+            return Optional.empty();
+          }
+
+          @Override
+          public boolean isAccountOnline(long accountId) {
+            return accountId == 20L;
+          }
+        });
+    P12FriendMentorService.setPushHook(
+        (targetCharId, s2cOpcode, fields) -> {
+          if (s2cOpcode == P12FriendMentorService.S2C_TOTAL_MENTORING_INFO_CHANGE) {
+            Packet encoded = P12BinaryWireCodec.encodeS2c(s2cOpcode, fields);
+            captured48288.put(targetCharId, P12BinaryWireCodec.decodeS2c(s2cOpcode, encoded.body()));
+          }
+        });
+    try {
+      check(
+          accepted(
+              dispatch(
+                  db,
+                  mentor,
+                  P12FriendMentorService.OP_REPLY_MENTOR,
+                  new PacketWriter().u64(decodedOidApply).u8(1).toByteArray())),
+          "0xBF03 accepts using OidApply decoded from 0xB2C2");
+    } finally {
+      P12FriendMentorService.setPushHook(null);
+      P12SocialService.setSocialPresenceLookup(prevPresence);
+    }
+    check(captured48288.size() == 2, "0xBF03 emitted 48288 push to both mentor and apprentice");
+    verifyTotalMentoringAcceptPush(
+        captured48288.get(20L), "MENTOR", 21L, "PendingPupil", "ROGUE", 25L, false, false);
+    verifyTotalMentoringAcceptPush(
+        captured48288.get(21L), "MENTEE", 20L, "ListMentor", "WARRIOR", 70L, true, true);
     check(
         scalar(db, "SELECT COUNT(*) FROM p12_mentor_binding WHERE id=? AND status='ACTIVE'", decodedOidApply)
             == 1L,
@@ -612,7 +655,7 @@ public final class MentorSecurityRegression {
         "0xB2C2 empty header");
     check(emptyApplies.u32() == 0L, "0xB2C2 returns 0 after PENDING approved");
 
-    // Apprentice can also decode OidApply from 0xB2C2 and directly cancel via 0x1190 DeleteMentorInfo
+    // Apprentice can also decode OidApply + OidRegist from 0xB2C2 and directly cancel via 0x1190 DeleteMentorInfo
     Session brokenPupil = makeSession(23, 23L, "list_p3_acc");
     byte[] cancelApplyBody =
         new PacketWriter()
@@ -633,10 +676,16 @@ public final class MentorSecurityRegression {
         "0xB2C2 apprentice view returns only 1 PENDING apply");
     check(
         cancelReader.u16() == P12BinaryWireCodec.itemTag16(0)
-            && cancelReader.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+            && cancelReader.u16() == MentorReadModel.APPLY_ENTRY_TYPE16,
         "0xB2C2 apprentice item 0 header");
     long decodedCancelOidApply = cancelReader.u64();
+    check(
+        cancelReader.u16() == MentorReadModel.APPLY_INFO_TAG16
+            && cancelReader.u16() == MentorReadModel.ENROLLMENT_INFO_TYPE16,
+        "0xB2C2 apprentice ApplyInfo struct header");
+    long decodedCancelOidRegist = cancelReader.u64();
     check(decodedCancelOidApply == cancelTargetId, "0xB2C2 apprentice OidApply == b.id");
+    check(decodedCancelOidRegist == regId, "0xB2C2 apprentice OidRegist == regId");
     check(
         accepted(
             dispatch(
@@ -706,11 +755,11 @@ public final class MentorSecurityRegression {
     check(br.u32() == 0L && br.u16() == 34631 && br.u16() == 14652, "0xBF3E header");
     check(br.u32() == 2L, "0xBF3E returns both main post and reply");
 
-    // Entry 0: main post
+    // Entry 0: main post (parentId == 0)
     check(
         br.u16() == P12BinaryWireCodec.itemTag16(0) && br.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
         "0xBF3E entry 0 header");
-    check(br.u64() == mainPostId && br.u64() == 20L, "0xBF3E main post ids");
+    check(br.u64() == mainPostId && br.u64() == 0L && br.u64() == 20L, "0xBF3E main post ids + parentId=0");
     check("ListMentor".equals(readWireWstring(br)), "0xBF3E main post author");
     check("MainBoardTitle".equals(readWireWstring(br)), "0xBF3E main post title");
     check("MainBoardContent".equals(readWireWstring(br)), "0xBF3E main post content");
@@ -723,11 +772,13 @@ public final class MentorSecurityRegression {
             && mainWireTime > 10_000_000_000_000_000L,
         "0xBF3E main post createdAt is Apple microseconds");
 
-    // Entry 1: reply post
+    // Entry 1: reply post (parentId == mainPostId)
     check(
         br.u16() == P12BinaryWireCodec.itemTag16(1) && br.u16() == MentorReadModel.MENTOR_BOARD_ENTRY_TYPE16,
         "0xBF3E entry 1 header");
-    check(br.u64() == replyPostId && br.u64() == 22L, "0xBF3E reply post ids");
+    check(
+        br.u64() == replyPostId && br.u64() == mainPostId && br.u64() == 22L,
+        "0xBF3E reply post ids + parentId=mainPostId");
     check("ActivePupil".equals(readWireWstring(br)), "0xBF3E reply author");
     check(readWireWstring(br).isEmpty(), "0xBF3E reply title empty");
     check("ReplyBoardContent".equals(readWireWstring(br)), "0xBF3E reply content visible");
@@ -740,6 +791,43 @@ public final class MentorSecurityRegression {
             && replyWireTime > mainWireTime,
         "0xBF3E reply createdAt is Apple microseconds");
     check(br.u16() == 1 && br.u16() == 10 && br.u32() == 1L && br.remaining() == 0, "0xBF3E paging tail");
+  }
+
+  private static void verifyTotalMentoringAcceptPush(
+      Map<String, Object> decoded,
+      String expectedType,
+      long expectedOpponentId,
+      String expectedName,
+      String expectedClassName,
+      long expectedLevel,
+      boolean expectedOnline,
+      boolean expectedOvercome) {
+    check(decoded != null, "48288 push decoded for " + expectedType);
+    check(expectedType.equals(decoded.get("Type")), "48288 Type=" + decoded.get("Type"));
+    check(((Number) decoded.get("OidPlayer")).longValue() == expectedOpponentId,
+        "48288 OpponentInfo.OidPlayer=" + decoded.get("OidPlayer"));
+    check(expectedName.equals(decoded.get("CharacterName")),
+        "48288 OpponentInfo.CharacterName=" + decoded.get("CharacterName"));
+    check(expectedClassName.equals(decoded.get("ClassName")),
+        "48288 OpponentInfo.ClassName=" + decoded.get("ClassName"));
+    check(((Number) decoded.get("Level")).longValue() == expectedLevel,
+        "48288 OpponentInfo.Level=" + decoded.get("Level"));
+    check(Boolean.valueOf(expectedOnline).equals(decoded.get("OnLine")),
+        "48288 OpponentInfo.OnLine=" + decoded.get("OnLine"));
+    check(Boolean.valueOf(expectedOvercome).equals(decoded.get("IsOvercome")),
+        "48288 OpponentInfo.IsOvercome=" + decoded.get("IsOvercome"));
+    check(((Number) decoded.get("OidRegist")).longValue() == 0L,
+        "48288 Enrollment.OidRegist stays 0");
+    check(((Number) decoded.get("OidPlayer_22")).longValue() == 0L,
+        "48288 Enrollment.OidPlayer_22 not polluted");
+    check("".equals(decoded.get("CharacterName_24")),
+        "48288 Enrollment.CharacterName_24 not polluted");
+    check(((Number) decoded.get("Level_27")).longValue() == 0L,
+        "48288 Enrollment.Level_27 not polluted");
+    check(((Number) decoded.get("OidRequest")).longValue() == 0L,
+        "48288 BreakRequest.OidRequest stays 0");
+    check(((Number) decoded.get("OidPlayer_35")).longValue() == 0L,
+        "48288 BreakRequest.OidPlayer_35 not polluted");
   }
 
   public static void main(String[] args) throws Exception {

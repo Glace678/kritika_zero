@@ -28,6 +28,8 @@ final class MentorReadModel {
   static final int MAX_ACTIVE_APPRENTICES_PER_MENTOR = P12FriendMentorService.MAX_ACTIVE_APPRENTICES_PER_MENTOR;
   static final int MAX_ACTIVE_MENTORS_PER_APPRENTICE = 1;
   static final int ENROLLMENT_INFO_TYPE16 = 9249;
+  static final int APPLY_INFO_TAG16 = 64479;
+  static final int APPLY_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::MentorApplyInfo");
   static final int EXPIRED_TIME_TAG16 = 60949;
   // 客户端 0x01b9f7f0 暂未在无客户端二进制的沙箱内反编译确认，集中定义常量以便后续单点对齐。
   static final int MENTOR_BOARD_ENTRY_TYPE16 = OpcodeHash.hash16("Apple::MentorBoardInfo");
@@ -421,6 +423,31 @@ final class MentorReadModel {
 
   record CharacterMentorProfile(String classType, int level, long villageDps, boolean isOvercome) {}
 
+  record MentorOpponentCard(
+      long characterId, String characterName, String className, int level, boolean isOvercome) {}
+
+  static MentorOpponentCard queryOpponentCard(Connection conn, long characterId)
+      throws SQLException {
+    String name;
+    int classId;
+    int level;
+    try (PreparedStatement ps =
+        conn.prepareStatement(
+            "SELECT name, class_id, level FROM game_character WHERE id=? AND delete_at IS NULL")) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new BusinessRejectionException("mentor_character_not_found");
+        }
+        name = safeText(rs.getString(1));
+        classId = rs.getInt(2);
+        level = rs.getInt(3);
+      }
+    }
+    String className = resolveClassType(conn, classId);
+    return new MentorOpponentCard(characterId, name, className, level, level >= 70);
+  }
+
   static CharacterMentorProfile queryCharacterProfile(Connection conn, long characterId)
       throws SQLException {
     int classId = 0;
@@ -598,25 +625,34 @@ final class MentorReadModel {
 
   static ContainerPayload encodeApplyList(List<MentorApplyRow> rows) {
     if (rows == null || rows.isEmpty()) {
-      return ContainerPayload.arrayOf(List.of(), ENROLLMENT_INFO_TYPE16);
+      return ContainerPayload.arrayOf(List.of(), APPLY_ENTRY_TYPE16);
     }
     List<byte[]> items = new ArrayList<>(rows.size());
     for (MentorApplyRow row : rows) {
-      items.add(
-          encodeEnrollmentEntry(
-              row.applyId(),
-              row.playerId(),
-              row.classType(),
-              row.characterName(),
-              row.title(),
-              row.message(),
-              row.level(),
-              row.timeType(),
-              row.villageDps(),
-              row.overCome(),
-              row.expiredTime()));
+      items.add(encodeApplyEntry(row));
     }
-    return ContainerPayload.arrayOf(items, ENROLLMENT_INFO_TYPE16);
+    return ContainerPayload.arrayOf(items, APPLY_ENTRY_TYPE16);
+  }
+
+  private static byte[] encodeApplyEntry(MentorApplyRow row) {
+    return new PacketWriter()
+        .u64(row.applyId())
+        .u16(APPLY_INFO_TAG16)
+        .u16(ENROLLMENT_INFO_TYPE16)
+        .bytes(
+            encodeEnrollmentEntry(
+                row.registId(),
+                row.playerId(),
+                row.classType(),
+                row.characterName(),
+                row.title(),
+                row.message(),
+                row.level(),
+                row.timeType(),
+                row.villageDps(),
+                row.overCome(),
+                row.expiredTime()))
+        .toByteArray();
   }
 
   static ContainerPayload encodeBoardList(List<MentorBoardRow> rows) {
@@ -628,6 +664,7 @@ final class MentorReadModel {
       items.add(
           new PacketWriter()
               .u64(row.postId())
+              .u64(row.parentId())
               .u64(row.authorId())
               .bytes(RoleListBuilder.wstr(safeText(row.authorName())))
               .bytes(RoleListBuilder.wstr(safeText(row.title())))
