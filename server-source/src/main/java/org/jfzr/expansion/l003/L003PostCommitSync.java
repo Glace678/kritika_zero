@@ -8,6 +8,8 @@ package org.jfzr.expansion.l003;
 
 import java.lang.reflect.Field;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,6 +68,7 @@ public final class L003PostCommitSync {
       List<String> removedSkills,
       List<String> grantedSkills,
       List<Integer> clearedQuickSlots,
+      List<Integer> clearedItemQuickSlots,
       Map<Integer, String> newQuickSlots,
       int skillTabIndex,
       byte[] consumedItemFrame,
@@ -81,10 +84,27 @@ public final class L003PostCommitSync {
       removedSkills = removedSkills == null ? List.of() : List.copyOf(removedSkills);
       grantedSkills = grantedSkills == null ? List.of() : List.copyOf(grantedSkills);
       clearedQuickSlots = clearedQuickSlots == null ? List.of() : List.copyOf(clearedQuickSlots);
-      newQuickSlots = newQuickSlots == null ? Map.of() : Map.copyOf(newQuickSlots);
+      clearedItemQuickSlots =
+          clearedItemQuickSlots == null ? List.of() : List.copyOf(clearedItemQuickSlots);
+      newQuickSlots =
+          newQuickSlots == null
+              ? Map.of()
+              : Collections.unmodifiableMap(new LinkedHashMap<>(newQuickSlots));
       consumedItemFrame = consumedItemFrame == null ? null : consumedItemFrame.clone();
       actorPayload = actorPayload == null ? null : actorPayload.clone();
       nowMs = nowMs > 0L ? nowMs : System.currentTimeMillis();
+    }
+
+    public SyncRequest(
+        String oldClass, String newClass, int oldSp, int newSp,
+        List<String> removedSkills, List<String> grantedSkills,
+        List<Integer> clearedQuickSlots, Map<Integer, String> newQuickSlots,
+        int skillTabIndex, byte[] consumedItemFrame, boolean unequippedEquipment,
+        byte[] actorPayload, BuffTickScheduler buffScheduler,
+        SpatialAoiGrid.Scenes aoi, VillagePositionStream villagePositions, long nowMs) {
+      this(oldClass, newClass, oldSp, newSp, removedSkills, grantedSkills, clearedQuickSlots,
+          List.of(), newQuickSlots, skillTabIndex, consumedItemFrame, unequippedEquipment,
+          actorPayload, buffScheduler, aoi, villagePositions, nowMs);
     }
   }
 
@@ -260,14 +280,22 @@ public final class L003PostCommitSync {
       }
     }
     for (int slot : request.clearedQuickSlots()) {
-      ctx.sendPacket(
-          clientSession, new Packet(OP_QUICK_SLOT, QuickSlotBuilder.build(slot, "SKILL", null)));
+      sendQuickSlotFrame(ctx, clientSession, slot, QuickSlotBuilder.TYPE_SKILL, null);
+    }
+    for (int slot : request.clearedItemQuickSlots()) {
+      sendQuickSlotFrame(ctx, clientSession, slot, QuickSlotBuilder.TYPE_ITEM, null);
     }
     for (Map.Entry<Integer, String> entry : request.newQuickSlots().entrySet()) {
-      ctx.sendPacket(
-          clientSession,
-          new Packet(
-              OP_QUICK_SLOT, QuickSlotBuilder.build(entry.getKey(), "SKILL", entry.getValue())));
+      sendQuickSlotFrame(
+          ctx, clientSession, entry.getKey(), QuickSlotBuilder.TYPE_SKILL, entry.getValue());
+    }
+  }
+
+  private static void sendQuickSlotFrame(
+      GameContext ctx, Session clientSession, int slot, String type, String target) {
+    byte[] frame = QuickSlotBuilder.build(slot, type, target);
+    if (frame != null) {
+      ctx.sendPacket(clientSession, new Packet(OP_QUICK_SLOT, frame));
     }
   }
 

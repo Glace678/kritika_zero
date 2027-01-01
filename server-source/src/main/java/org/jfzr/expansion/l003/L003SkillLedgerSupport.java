@@ -10,11 +10,14 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
 import org.jfzr.data.dao.AwakeningProgressionDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Reason;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Rejected;
 import org.jfzr.expansion.l003.L003SkillMigrationEngine.Request;
+import org.jfzr.protocol.SdbSectorReader;
 
 final class L003SkillLedgerSupport {
   private L003SkillLedgerSupport() {}
@@ -39,6 +42,13 @@ final class L003SkillLedgerSupport {
   private record ClassRow(String code, String defaultSkills, String initialSkills) {}
 
   private record LedgerTotals(int spRefund, int apRefund, long highId) {}
+
+  private record GrowthBand(String configured, int points) {
+    boolean covers(int level) {
+      double[] range = SdbSectorReader.parseVec(configured);
+      return range != null && range.length == 2 && level >= range[0] && level <= range[1];
+    }
+  }
 
   static ClassTransition validateAndLoadTransition(Connection conn, Request request)
       throws SQLException {
@@ -112,12 +122,15 @@ final class L003SkillLedgerSupport {
     }
   }
 
-  static RefundSummary refundLedgerSpAndAp(Connection conn, long characterId) throws Exception {
+  static RefundSummary refundLedgerSpAndAp(
+      Connection conn, long characterId, ClassTransition transition) throws Exception {
     long lastId = readResetMarkLastId(conn, characterId);
-    int spBefore = CharacterProgressionDao.state(conn, characterId).skillPoints();
+    CharacterProgressionDao.State progression = CharacterProgressionDao.state(conn, characterId);
+    int spBefore = progression.skillPoints();
     int apBefore = AwakeningProgressionDao.read(conn, characterId).awakeningPoints();
     LedgerTotals totals = sumSpendingAfterWatermark(conn, characterId, lastId);
-    int spAfter = Math.addExact(spBefore, totals.spRefund());
+    int totalBefore = Math.addExact(spBefore, totals.spRefund());
+    int spAfter = alignSpWithClassCurve(conn, transition, progression.level(), totalBefore);
     persistSkillPoints(conn, characterId, spAfter);
     if (totals.apRefund() > 0) {
       AwakeningProgressionDao.addAwakeningPoints(conn, characterId, totals.apRefund());
@@ -263,6 +276,81 @@ final class L003SkillLedgerSupport {
       }
     }
     return new LedgerTotals(spRefund, apRefund, highId);
+  }
+
+  private static int alignSpWithClassCurve(
+      Connection conn, ClassTransition transition, int level, int totalBefore) throws SQLException {
+    if (!tableExists(conn, "SkillPointPerLevelInfo") || !tableExists(conn, "SkillPointInfo")) {
+      return totalBefore;
+    }
+    List<GrowthBand> targetBands = growthBandsForClass(conn, transition.newClassCode());
+    if (targetBands.isEmpty()) {
+      return totalBefore;
+    }
+    int targetCurveSp = initialSpForClass(targetBands, transition.newClassCode(), level);
+    int oldCoveredSp = coveredBaseSp(conn, transition.oldClassCode(), level);
+    int bonusSp = Math.max(0, totalBefore - oldCoveredSp);
+    return Math.max(Math.addExact(targetCurveSp, bonusSp), totalBefore);
+  }
+
+  private static int initialSpForClass(List<GrowthBand> rules, String classCode, int level) {
+    if (level < 2) {
+      return 0;
+    }
+    int skillPoints = 0;
+    for (int reached = 2; reached <= level; reached++) {
+      Integer points = bandPoints(rules, reached);
+      if (points == null) {
+        throw new IllegalStateException(
+            "No configured SP growth for class " + classCode + " level " + reached);
+      }
+      skillPoints = Math.addExact(skillPoints, points);
+    }
+    return skillPoints;
+  }
+
+  private static int coveredBaseSp(Connection conn, String oldClassCode, int level)
+      throws SQLException {
+    if (level < 2) {
+      return 0;
+    }
+    List<GrowthBand> rules = growthBandsForClass(conn, oldClassCode);
+    int skillPoints = 0;
+    for (int reached = 2; reached <= level; reached++) {
+      Integer points = bandPoints(rules, reached);
+      if (points != null) {
+        skillPoints = Math.addExact(skillPoints, points);
+      }
+    }
+    return skillPoints;
+  }
+
+  private static List<GrowthBand> growthBandsForClass(Connection conn, String classCode)
+      throws SQLException {
+    String sql =
+        "SELECT p.LevelRange,p.GainSkillPoint FROM SkillPointPerLevelInfo p"
+            + " JOIN SkillPointInfo owner ON p._parent_table='SkillPointInfo'"
+            + " AND p._parent_row_id=CAST(owner.row_id AS TEXT)"
+            + " JOIN ClassInfo ci ON ci.Id=owner.Id WHERE ci.Id=? ORDER BY p.row_id";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setString(1, classCode);
+      try (ResultSet rows = query.executeQuery()) {
+        var bands = new ArrayList<GrowthBand>();
+        while (rows.next()) {
+          bands.add(new GrowthBand(rows.getString(1), rows.getInt(2)));
+        }
+        return bands;
+      }
+    }
+  }
+
+  private static Integer bandPoints(List<GrowthBand> rules, int level) {
+    for (GrowthBand rule : rules) {
+      if (rule.covers(level)) {
+        return rule.points();
+      }
+    }
+    return null;
   }
 
   private static void persistSkillPoints(Connection conn, long characterId, int skillPoints)
