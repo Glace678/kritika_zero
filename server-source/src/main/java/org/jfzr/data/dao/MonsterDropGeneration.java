@@ -83,11 +83,12 @@ final class MonsterDropGeneration {
             SoloLootPolicy.ticket(store.random, tuning, d, 0, natural ? 0 : misses, true),
             store.random);
     if (gear != null) {
-      Map<String, Double> resolvedStatuses =
-          MonsterLootEquipment.resolveIdentifiedTemplateStatuses(
+      MonsterLootEquipment.ResolvedStatuses resolved =
+          MonsterLootEquipment.resolveIdentifiedTemplateStatusDetails(
               store, connection, gear.id(), "", gear.grade(), gear.level(), gear.stats());
-      if (resolvedStatuses != null) {
-        drops.add(new MonsterLootDao.Item(gear.id(), 1, 0, gear.grade(), resolvedStatuses));
+      if (resolved != null) {
+        drops.add(new MonsterLootDao.Item(
+            gear.id(), 1, 0, gear.grade(), resolved.statuses(), 0, resolved.statusSources()));
       }
     }
 

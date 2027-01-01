@@ -37,6 +37,8 @@ final class MonsterLootEquipment {
       String specificTableId) {}
 
   private record CachedOptions(String stamp, List<Path> files, NativeEquipmentOptions options) {}
+
+  record ResolvedStatuses(Map<String, Double> statuses, Map<String, String> statusSources) {}
   static MonsterLootDao.Item gold(
       MonsterLootDao owner,
       Connection connection,
@@ -137,20 +139,15 @@ final class MonsterLootEquipment {
     Map<String, Double> statuses = Map.of();
     Map<String, String> statusSources = Map.of();
     if (randomTemplate) {
-      var baseStatuses = new TreeMap<String, Double>();
-      var rolledAffixes = new TreeMap<String, Double>();
-      statuses = resolveIdentifiedTemplateStatuses(
+      ResolvedStatuses resolved = resolveIdentifiedTemplateStatusDetails(
           owner, connection, item, part, grade, levels[0], null);
-      if (statuses == null) {
+      if (resolved == null) {
         log.warn("[monster-loot] skipping template equipment {} ({}) due to missing SDB status factors",
             item, grade);
         return null;
       }
-      var src = new TreeMap<String, String>();
-      for (String key : statuses.keySet()) {
-        src.put(key, MonsterLootDao.Item.DEFAULT_STATUS_SOURCE);
-      }
-      statusSources = Map.copyOf(src);
+      statuses = resolved.statuses();
+      statusSources = resolved.statusSources();
     }
     var drop = new MonsterLootDao.Item(
         item, 1, 0L, grade, statuses, 0, statusSources);
@@ -166,9 +163,23 @@ final class MonsterLootEquipment {
       int fallbackLevel,
       Map<String, Double> baseStats)
       throws Exception {
+    ResolvedStatuses resolved = resolveIdentifiedTemplateStatusDetails(
+        owner, connection, itemId, fallbackPart, grade, fallbackLevel, baseStats);
+    return resolved == null ? null : resolved.statuses();
+  }
+
+  static ResolvedStatuses resolveIdentifiedTemplateStatusDetails(
+      MonsterLootDao owner,
+      Connection connection,
+      String itemId,
+      String fallbackPart,
+      String grade,
+      int fallbackLevel,
+      Map<String, Double> baseStats)
+      throws Exception {
     EquipmentMeta meta = readEquipmentMeta(connection, itemId, fallbackPart, fallbackLevel);
     if (!meta.identified()) {
-      return Map.of();
+      return new ResolvedStatuses(Map.of(), Map.of());
     }
     var statuses = new TreeMap<String, Double>();
     if (baseStats != null && !baseStats.isEmpty()) {
@@ -178,8 +189,12 @@ final class MonsterLootEquipment {
         && !mergeSettlementTemplateStatuses(connection, grade, itemId, statuses)) {
       return null;
     }
-    mergeRandomIdentifyAffixes(owner, connection, meta, grade, statuses);
-    return Map.copyOf(statuses);
+    var statusSources = new TreeMap<String, String>();
+    for (String key : statuses.keySet()) {
+      statusSources.put(key, MonsterLootDao.Item.DEFAULT_STATUS_SOURCE);
+    }
+    mergeRandomIdentifyAffixes(owner, connection, meta, grade, statuses, statusSources);
+    return new ResolvedStatuses(Map.copyOf(statuses), Map.copyOf(statusSources));
   }
 
   private static void copyValidStatuses(
@@ -410,7 +425,7 @@ final class MonsterLootEquipment {
 
   private static void mergeRandomIdentifyAffixes(
       MonsterLootDao owner, Connection connection, EquipmentMeta meta, String grade,
-      TreeMap<String, Double> statuses) throws Exception {
+      TreeMap<String, Double> statuses, TreeMap<String, String> statusSources) throws Exception {
     Path sdbRoot = resolveIdentifyOptionRoot(owner.db.file());
     if (sdbRoot == null) {
       log.debug("[monster-loot] IdentifyOptionList.xml not found near {}; keeping base statuses",
@@ -443,7 +458,7 @@ final class MonsterLootEquipment {
       return;
     }
     for (var option : rolled) {
-      applyRolledOption(connection, meta.itemLevel(), option, statuses);
+      applyRolledOption(connection, meta.itemLevel(), option, statuses, statusSources);
     }
   }
 
@@ -451,7 +466,8 @@ final class MonsterLootEquipment {
       Connection connection,
       int itemLevel,
       NativeEquipmentOptions.RolledOption option,
-      TreeMap<String, Double> statuses)
+      TreeMap<String, Double> statuses,
+      TreeMap<String, String> statusSources)
       throws Exception {
     double factor = statusFactor(connection, itemLevel, option.id());
     String type = option.increaseType();
@@ -459,6 +475,7 @@ final class MonsterLootEquipment {
       double delta = option.value() * factor;
       if (Double.isFinite(delta)) {
         statuses.merge(option.id(), delta, Double::sum);
+        statusSources.put(option.id(), IDENTIFY_STATUS_SOURCE);
       }
       return;
     }
@@ -466,6 +483,7 @@ final class MonsterLootEquipment {
     double resolved = resolveNonAddValue(type, baseVal, option.value(), factor);
     if (Double.isFinite(resolved)) {
       statuses.put(option.id(), resolved);
+      statusSources.put(option.id(), IDENTIFY_STATUS_SOURCE);
     }
   }
 
