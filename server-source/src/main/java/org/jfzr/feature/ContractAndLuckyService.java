@@ -97,7 +97,10 @@ public final class ContractAndLuckyService {
     try {
       ActionResult res =
           ContractLuckyEngine.handleWave2Packet(
-              db, characterId, packet, System.currentTimeMillis() / 1000L);
+              db,
+              characterId,
+              packet,
+              P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()) / 1000L);
       overrides.put("Result", res.accepted() ? 0 : 1);
       overrides.putAll(res.fields());
       return true;

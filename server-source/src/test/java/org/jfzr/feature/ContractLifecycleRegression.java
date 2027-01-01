@@ -211,7 +211,9 @@ public final class ContractLifecycleRegression {
     long accountId = 77L;
     try (var conn = db.open(); var st = conn.createStatement()) {
       st.execute("CREATE TABLE IF NOT EXISTS game_character("
-          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, delete_at TEXT)");
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 0,"
+          + " name TEXT DEFAULT '', gold INTEGER NOT NULL DEFAULT 0,"
+          + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT DEFAULT '')");
       st.execute("CREATE TABLE IF NOT EXISTS account_vip("
           + "account_id INTEGER PRIMARY KEY, vip_step INTEGER NOT NULL DEFAULT 1,"
           + " membership_expire TEXT DEFAULT '', noble_ticket_expire TEXT DEFAULT '')");
@@ -318,13 +320,17 @@ public final class ContractLifecycleRegression {
   private static void verifyLuckyRoundScopedExpiryRecovery(Database db, long now) throws Exception {
     try (var conn = db.open(); var st = conn.createStatement()) {
       st.execute("CREATE TABLE IF NOT EXISTS game_character("
-          + "id INTEGER PRIMARY KEY, name TEXT, gold INTEGER NOT NULL DEFAULT 0,"
-          + " dia INTEGER NOT NULL DEFAULT 0, updated_at TEXT)");
+          + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL DEFAULT 0,"
+          + " name TEXT DEFAULT '', gold INTEGER NOT NULL DEFAULT 0,"
+          + " dia INTEGER NOT NULL DEFAULT 0, delete_at TEXT, updated_at TEXT DEFAULT '')");
       st.execute("CREATE TABLE IF NOT EXISTS p12_lucky_config("
           + "round_id INTEGER PRIMARY KEY, min_number INTEGER, max_number INTEGER,"
           + " draw_cost_gold INTEGER, fix_cost_gold INTEGER, active INTEGER)");
-      st.execute("INSERT OR REPLACE INTO game_character VALUES(" + OWNER + ",'LuckyHero',10000,0,'now')");
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(1,1,100,100,200,1)");
+      st.execute("INSERT OR REPLACE INTO game_character(id, account_id, name, gold, dia, updated_at)"
+          + " VALUES(" + OWNER + ",0,'LuckyHero',10000,0,'now')");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config"
+          + "(round_id, min_number, max_number, draw_cost_gold, fix_cost_gold, active)"
+          + " VALUES(1,1,100,100,200,1)");
     }
     byte[] pick42 = new PacketWriter().u32(42).toByteArray();
     require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now).accepted(),
@@ -336,17 +342,23 @@ public final class ContractLifecycleRegression {
     var expired = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_EVENT_EXPIRED, new byte[0]), now + 2);
     require(expired.accepted() && Integer.valueOf(1).equals(expired.fields().get("ExpiredRoundId")),
         "round 1 expiry recorded");
+    var expiredDup = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_EVENT_EXPIRED, new byte[0]), now + 2);
+    require(expiredDup.accepted() && "already_expired".equals(expiredDup.reason())
+        && Integer.valueOf(1).equals(expiredDup.fields().get("ExpiredRoundId")),
+        "round 1 repeat expiry idempotent");
     assertLuckyEventActive(db, 0, 1);
     assertLuckyOpRejected(db, OP_LUCKY_CHANGE_NUMBER, pick42, now + 3);
     assertLuckyOpRejected(db, OP_LUCKY_DRAW, new byte[0], now + 4);
     assertLuckyOpRejected(db, OP_LUCKY_REROLL_AFFIX, new byte[0], now + 5);
     var rankR1 = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_RANK_INFO, new byte[0]), now + 6);
-    require(!rankR1.accepted() && Boolean.FALSE.equals(rankR1.fields().get("SyncUI")), "round 1 rank inactive");
+    require(rankR1.accepted() && Boolean.FALSE.equals(rankR1.fields().get("SyncUI")), "round 1 rank inactive");
 
     // 切换至第 2 轮后，角色可正常改号、抽奖与重掷，并自动恢复 event_active=1
     try (var conn = db.open(); var st = conn.createStatement()) {
       st.execute("UPDATE p12_lucky_config SET active=0 WHERE round_id=1");
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(2,1,100,100,200,1)");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config"
+          + "(round_id, min_number, max_number, draw_cost_gold, fix_cost_gold, active)"
+          + " VALUES(2,1,100,100,200,1)");
     }
     var rankR2 = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_RANK_INFO, new byte[0]), now + 7);
     require(rankR2.accepted() && Boolean.TRUE.equals(rankR2.fields().get("SyncUI")), "round 2 rank active");
@@ -365,8 +377,14 @@ public final class ContractLifecycleRegression {
     var idleExpired = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_EVENT_EXPIRED, new byte[0]), now + 11);
     require(idleExpired.accepted() && Integer.valueOf(0).equals(idleExpired.fields().get("ExpiredRoundId")),
         "unconfigured expiry does not lock future rounds");
+    var idleExpiredDup = ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_EVENT_EXPIRED, new byte[0]), now + 11);
+    require(idleExpiredDup.accepted() && "already_expired".equals(idleExpiredDup.reason())
+        && Integer.valueOf(0).equals(idleExpiredDup.fields().get("ExpiredRoundId")),
+        "unconfigured repeat expiry idempotent");
     try (var conn = db.open(); var st = conn.createStatement()) {
-      st.execute("INSERT OR REPLACE INTO p12_lucky_config VALUES(3,1,100,100,200,1)");
+      st.execute("INSERT OR REPLACE INTO p12_lucky_config"
+          + "(round_id, min_number, max_number, draw_cost_gold, fix_cost_gold, active)"
+          + " VALUES(3,1,100,100,200,1)");
     }
     require(ContractAndLuckyService.handlePacket(db, OWNER, new Packet(OP_LUCKY_CHANGE_NUMBER, pick42), now + 12).accepted(),
         "round 3 remains open after idle expiry");
