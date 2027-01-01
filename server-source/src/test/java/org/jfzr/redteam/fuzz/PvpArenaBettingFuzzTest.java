@@ -169,10 +169,12 @@ public final class PvpArenaBettingFuzzTest {
     L073_BettingEscrowGuard.verifyPoolConservation(149_995L, 0L, 149_995L);
   }
 
-  /** P5 live probe: reproduces 0xAB57 vs 0xA89C mail escrow lock, then verifies 0xA89C alignment unlocks claim. */
+  /** P5 live probe: verifies 0xAB57 overflow payout mail claims cleanly with conservation and keeps 0xA89C legacy compatibility. */
   private static void probeP5MailOpcodeMismatchLockAndAlignment(Database db, P12WaveStateDao dao) throws Exception {
     Session alice = makeSession(201, 1L, "Alice");
     Session bob = makeSession(202, 2L, "Bob");
+    long aliceInitial = goldOf(db, 201);
+    long bobInitial = goldOf(db, 202);
     P12EconomyService.openBettingRound(dao, 7303, System.currentTimeMillis() + 60_000L, 0);
     check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
         new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "P5 Alice bets 1000");
@@ -185,25 +187,27 @@ public final class PvpArenaBettingFuzzTest {
     exec(db, "UPDATE game_character SET gold = " + nearCap + " WHERE id = 201");
     check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
         .get("IsSucceeded")), "P5 overflow payout delivered via mail");
-    long lockedMailId = queryLong(db,
+    long overflowMailId = queryLong(db,
         "SELECT mail_id FROM p4_mail_delivery WHERE owner = 201 AND source_key = ?",
         "betting:payout:7303:201:1");
-    check(lockedMailId > 0L, "P5 overflow mail id recorded");
+    check(overflowMailId > 0L, "P5 overflow mail id recorded");
 
-    // Player frees wallet headroom and attempts to claim the escrowed mail
+    // Player frees wallet headroom and claims the 0xAB57 escrowed overflow mail directly
     exec(db, "UPDATE game_character SET gold = " + savedAliceGold + " WHERE id = 201");
     MailService mailService = new MailService(db);
-    boolean lockedByOpcodeMismatch = false;
-    try {
-      mailService.claim(201L, lockedMailId);
-    } catch (SQLException expected) {
-      lockedByOpcodeMismatch = expected.getMessage() != null
-          && expected.getMessage().contains("Invalid booked ordinary mail settlement");
-    }
-    check(lockedByOpcodeMismatch,
-        "P5 reproduced: 0xAB57 vs 0xA89C mismatch locks overflow payout mail with SQLException");
+    MailService.Claim overflowClaim = mailService.claim(201L, overflowMailId);
+    check(overflowClaim.wallet() == savedAliceGold + 3000L && goldOf(db, 201) == savedAliceGold + 3000L,
+        "P5 fixed: 0xAB57 overflow payout mail claims cleanly with exact 3000 gold");
+    check(goldOf(db, 201) + goldOf(db, 202) == aliceInitial + bobInitial,
+        "P5 fixed: Alice and Bob total gold strictly conserved after 0xAB57 overflow claim");
+    check(queryLong(db,
+        "SELECT coalesce(sum(CASE WHEN sink_account=? AND side=1 THEN delta_amount "
+            + "WHEN source_account=? AND side=-1 THEN delta_amount ELSE 0 END), 0) "
+            + "FROM economy_double_entry_journal WHERE asset_type='GOLD'",
+        "escrow:mail:201:" + overflowMailId, "escrow:mail:201:" + overflowMailId) == 0L,
+        "P5 fixed: 0xAB57 mail escrow net balance returns to 0 after claim");
 
-    // Guarded alignment: resolveOrdinaryMailSettlementOpcode(0xAB57) -> 0xA89C allows MailService.claim to succeed
+    // Legacy 0xA89C compatibility control: L073 guard alignment and 0xA89C-booked mail continue to claim cleanly
     check(!L073_BettingEscrowGuard.isOrdinaryMailOpcodeAligned(P12EconomyService.OP_BETTING_REWARD),
         "L073 guard detects OP_BETTING_REWARD=0xAB57 mismatch");
     int alignedOpcode = L073_BettingEscrowGuard.resolveOrdinaryMailSettlementOpcode(
@@ -223,7 +227,7 @@ public final class PvpArenaBettingFuzzTest {
     long beforeClaim = goldOf(db, 201);
     MailService.Claim claim = mailService.claim(201L, alignedMailId);
     check(claim.wallet() == beforeClaim + 3000L && goldOf(db, 201) == beforeClaim + 3000L,
-        "P5-guarded: aligned 0xA89C mail claims cleanly with exact 3000 gold");
+        "P5-legacy: 0xA89C mail still claims cleanly with exact 3000 gold");
   }
 
   /** P9 & P10 negative controls: closed/overflow bets and double-claim/double-refund remain 100% blocked. */
