@@ -169,11 +169,11 @@ public final class FriendQueries {
             SELECT peerAcct.id, peerAcct.login, rel.character_id, COALESCE(rel.memo, ''), rel.updated_at,
                    EXISTS (
                      SELECT 1 FROM p12_best_friend_relation peerRel
-                     JOIN game_character peerCh ON peerCh.id=peerRel.character_id AND peerCh.delete_at IS NULL
+                     JOIN game_character peerCh ON peerCh.id=peerRel.character_id
                      WHERE peerCh.account_id=peerAcct.id AND peerRel.target_login=myAcct.login
                    ) AS is_mutual
             FROM p12_best_friend_relation rel
-            JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+            JOIN game_character ch ON ch.id=rel.character_id
             JOIN account myAcct ON myAcct.id=ch.account_id
             JOIN account peerAcct ON peerAcct.login=rel.target_login AND peerAcct.banned=0
             WHERE ch.account_id=?
@@ -184,12 +184,12 @@ public final class FriendQueries {
             SELECT peerAcct.id, peerAcct.login, rel.character_id, COALESCE(rel.memo, ''), rel.updated_at,
                    EXISTS (
                      SELECT 1 FROM p12_friend_relation peerRel
-                     JOIN game_character peerCh ON peerCh.id=peerRel.character_id AND peerCh.delete_at IS NULL
+                     JOIN game_character peerCh ON peerCh.id=peerRel.character_id
                      WHERE peerCh.account_id=peerAcct.id AND peerRel.target_name=myAcct.login
                        AND peerRel.relation_type='BEST_FRIEND'
                    ) AS is_mutual
             FROM p12_friend_relation rel
-            JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+            JOIN game_character ch ON ch.id=rel.character_id
             JOIN account myAcct ON myAcct.id=ch.account_id
             JOIN account peerAcct ON peerAcct.login=rel.target_name AND peerAcct.banned=0
             WHERE ch.account_id=? AND rel.relation_type='BEST_FRIEND'
@@ -236,7 +236,7 @@ public final class FriendQueries {
       String bestSql = """
           SELECT COALESCE(rel.memo, ''), rel.updated_at
           FROM p12_best_friend_relation rel
-          JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+          JOIN game_character ch ON ch.id=rel.character_id
           JOIN game_character actor ON actor.id=? AND actor.delete_at IS NULL
           WHERE ch.account_id=actor.account_id AND rel.target_login=?
           ORDER BY rel.character_id ASC LIMIT 1

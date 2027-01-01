@@ -319,7 +319,7 @@ public final class FriendLedger {
       ensureBestFriendSchema();
       String sql = """
           SELECT 1 FROM p12_best_friend_relation peer
-          JOIN game_character ch ON ch.id=peer.character_id AND ch.delete_at IS NULL
+          JOIN game_character ch ON ch.id=peer.character_id
           WHERE peer.target_login=? AND ch.account_id=? AND (?=0 OR ch.id=?)
           LIMIT 1
           """;
@@ -347,7 +347,7 @@ public final class FriendLedger {
           WHERE target_login=?
             AND character_id IN (
               SELECT ch.id FROM game_character ch
-              WHERE ch.account_id=? AND ch.delete_at IS NULL AND (?=0 OR ch.id=?)
+              WHERE ch.account_id=? AND (?=0 OR ch.id=?)
             )
           """;
       deleted = executeUpdate(sql, actor.login(), senderAccountId, senderCharacterId, senderCharacterId);
@@ -371,7 +371,7 @@ public final class FriendLedger {
       ensureBestFriendSchema();
       String sql = """
           SELECT 1 FROM p12_best_friend_relation me
-          JOIN game_character ch ON ch.id=me.character_id AND ch.delete_at IS NULL
+          JOIN game_character ch ON ch.id=me.character_id
           WHERE ch.account_id=? AND me.target_login=?
           LIMIT 1
           """;
@@ -443,7 +443,7 @@ public final class FriendLedger {
       String sql = """
           UPDATE p12_best_friend_relation SET memo=?,updated_at=?
           WHERE character_id IN (
-            SELECT id FROM game_character WHERE account_id=? AND delete_at IS NULL
+            SELECT id FROM game_character WHERE account_id=?
           ) AND target_login=? RETURNING rowid
           """;
       return returningRowId(
@@ -461,7 +461,7 @@ public final class FriendLedger {
     ensureBestFriendSchema();
     String sql = """
         SELECT DISTINCT rel.target_login FROM p12_best_friend_relation rel
-        JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+        JOIN game_character ch ON ch.id=rel.character_id
         WHERE ch.account_id=? LIMIT 2
         """;
     try (PreparedStatement statement = prepare(sql, actor.accountId());
@@ -499,9 +499,9 @@ public final class FriendLedger {
     ensureBestFriendSchema();
     String sql = """
         SELECT MIN(peer.character_id) FROM p12_best_friend_relation me
-        JOIN game_character meCh ON meCh.id=me.character_id AND meCh.delete_at IS NULL
+        JOIN game_character meCh ON meCh.id=me.character_id
         JOIN p12_best_friend_relation peer ON peer.target_login=?
-        JOIN game_character ch ON ch.id=peer.character_id AND ch.delete_at IS NULL
+        JOIN game_character ch ON ch.id=peer.character_id
         WHERE meCh.account_id=? AND me.target_login=? AND ch.account_id=?
         """;
     try (PreparedStatement statement = prepare(sql, actor.login(), actor.accountId(), target, account);
@@ -517,7 +517,7 @@ public final class FriendLedger {
     ensureBestFriendSchema();
     String sql = """
         SELECT MIN(rel.character_id) FROM p12_best_friend_relation rel
-        JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
+        JOIN game_character ch ON ch.id=rel.character_id
         WHERE ch.account_id=? AND rel.target_login=?
         """;
     try (PreparedStatement statement = prepare(sql, actor.accountId(), target);

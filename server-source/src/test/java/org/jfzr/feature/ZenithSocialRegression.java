@@ -251,7 +251,7 @@ public final class ZenithSocialRegression {
     Session alt = actor(104, FIRST, "Alice");
     expect(alice, 0xD2A3, target("Bob", SECOND), true);
     expect(bob, 0xA682, bestResp(2, FIRST, "Alice"), true);
-    expect(alice, 0xD2A3, target("Bob", SECOND), true);
+    expect(alice, 0xD2A3, target("Bob", SECOND), false);
     expect(alt, 0xD2A3, target("Bob", SECOND), false);
     expect(alt, 0xD2A3, target("Casey", 1030L), false);
     String bestCountSql = "SELECT count(*) FROM p12_best_friend_relation rel "
@@ -616,9 +616,10 @@ public final class ZenithSocialRegression {
       statement.execute("UPDATE game_character SET delete_at='2026-01-01T00:00:00Z' WHERE id=102");
     }
     try {
-      expect(casey, 0xA682, bestResp(1, SECOND, "Bob"), false);
+      expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), true);
+      check(!hasBestFriend(102, "Casey"), "soft-deleted sender best invite row not cleared on decline");
       expect(casey, 0xA682, bestResp(0, SECOND, "Bob"), false);
-      check(dao.loadFriendRelations(103).isEmpty(), "soft-deleted sender invite was accepted");
+      check(dao.loadFriendRelations(103).isEmpty(), "declining soft-deleted best invite created row");
     } finally {
       try (Connection connection = db.open(); Statement statement = connection.createStatement()) {
         statement.execute("UPDATE game_character SET delete_at=NULL WHERE id=102");
