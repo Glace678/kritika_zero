@@ -920,7 +920,7 @@ public final class RouteExceptionIsolationRegression {
       assertStatusFailure(handler, channel, session, OP_REASSIGN, REPLY_REASSIGN);
       assertStatusFailure(handler, channel, session, OP_REIDENTIFY, REPLY_REIDENTIFY);
       assertNoticeFailure(handler, channel, session, OP_REPAIR, TRANSIENT_FAILURE);
-      verifyNoReplyWithoutCharacter(ctx, channel);
+      verifyNoReplyWithoutCharacter(ctx, handler, channel);
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -975,12 +975,15 @@ public final class RouteExceptionIsolationRegression {
         "expected transient failure message");
   }
 
-  private static void verifyNoReplyWithoutCharacter(GameContext ctx, EmbeddedChannel channel) {
+  private static void verifyNoReplyWithoutCharacter(
+      GameContext ctx, GameHandler handler, EmbeddedChannel channel) {
     Session guest = new Session("route-iso-guest", channel, Stage.GAME);
     guest.account("route_iso_fixture");
     boolean handled = EconomyPacketRouter.tryHandle(ctx, guest, new Packet(OP_REPAIR, new byte[] {0}));
-    require(handled, "guest economy packet should still return handled");
+    require(!handled, "guest economy packet without characterId must be blocked");
     require(drain(channel).isEmpty(), "must not send economy failure reply without characterId");
+    handler.onPacket(guest, new Packet(OP_REPAIR, new byte[] {0}));
+    require(drain(channel).isEmpty(), "GameHandler gate must block guest economy packet without reply");
   }
 
   private static List<Packet> drain(EmbeddedChannel channel) {
