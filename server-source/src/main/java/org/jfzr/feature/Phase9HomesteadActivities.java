@@ -252,19 +252,20 @@ final class Phase9HomesteadActivities {
     }
   }
 
-  private static void purgeExpiredCastInTx(Connection connection, long owner, long now)
+  private static int purgeExpiredCastInTx(Connection connection, long owner, long now)
       throws SQLException {
     long cutoff = now - FISHING_MAX_SECONDS;
+    int removed = exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", owner, cutoff);
     if (hasFishingBaitTable(connection)) {
       exec(
           connection,
           "DELETE FROM p9_fishing_bait WHERE owner=?"
-              + " AND NOT EXISTS (SELECT 1 FROM p9_fishing WHERE owner=?)",
+              + " AND (at<? OR NOT EXISTS (SELECT 1 FROM p9_fishing WHERE owner=?))",
           owner,
+          cutoff,
           owner);
-      exec(connection, "DELETE FROM p9_fishing_bait WHERE owner=? AND at<?", owner, cutoff);
     }
-    exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", owner, cutoff);
+    return removed;
   }
 
   private static void ensureNoActiveCast(Connection connection, long owner, long now)
@@ -323,15 +324,8 @@ final class Phase9HomesteadActivities {
 
   static boolean purgeExpiredCast(Phase9Endgame ctx) throws Exception {
     synchronized (ownerLock(ctx.who)) {
-      long cutoff = ctx.now() - FISHING_MAX_SECONDS;
-      return ctx.write(
-          connection -> {
-            if (hasFishingBaitTable(connection)) {
-              exec(connection, "DELETE FROM p9_fishing_bait WHERE owner=? AND at<?", ctx.who, cutoff);
-            }
-            return exec(connection, "DELETE FROM p9_fishing WHERE owner=? AND at<?", ctx.who, cutoff)
-                > 0;
-          });
+      long now = ctx.now();
+      return ctx.write(connection -> purgeExpiredCastInTx(connection, ctx.who, now) > 0);
     }
   }
 

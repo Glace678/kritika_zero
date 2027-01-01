@@ -871,6 +871,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testFishingLifecycle(dir, db);
       testInventoryFullRollback(dir, db);
       testFishingHardening(dir, db);
+      testTwoStageFishingTimeoutRecast(dir, db);
       testBridgeCapacityTabAndMultiStack(dir);
       testSlotUnlockAccelerationAndMultiSlot(dir, db);
       testOnlinePlantRouterLifecycle(dir, db);
@@ -881,6 +882,61 @@ public final class LoopG06HomesteadLifecycleRegression {
     } finally {
       deleteTree(dir);
     }
+  }
+
+  private static void testTwoStageFishingTimeoutRecast(Path dir, Database db) throws Exception {
+    TestClock clock = new TestClock();
+    clock.sec = 100L;
+    Phase9Endgame game = new Phase9Endgame(db, 1, dir.toString(), clock);
+    ServerPhysicsWorld world = createWaterWorld(dir);
+    int consumeTab = InventoryTabIndex.of("CONSUME_TAB");
+    Phase9HomesteadActivities.cancel(game);
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.executeUpdate("DELETE FROM character_inventory WHERE character_id=1");
+    }
+    insertInv(db, 1, consumeTab, 0, "Consume_Fishing_Bait_01", 5);
+
+    // 1. 两段式抛竿：t=100 预抛写 p9_fishing，t=105 确认写 p9_fishing_bait，t=122 超时后直接续抛
+    world.observe(7, "town", new Vec(3, 1, 3), 100L);
+    String bait1 = Phase9HomesteadActivities.prepareWithAutoBait(game, world, 7, 101L);
+    check("Consume_Fishing_Bait_01".equals(bait1), "t=100 prepareWithAutoBait 消耗默认鱼饵");
+    clock.sec = 105L;
+    world.observe(7, "town", new Vec(3, 1, 3), 5_000_000_100L);
+    int wait1 = Phase9HomesteadActivities.startFishingWithBait(game, world, 7, 5_000_000_101L, List.of(0), 1);
+    check(wait1 == Phase9HomesteadActivities.FISHING_MIN_SECONDS, "t=105 startFishingWithBait 确认抛竿");
+    check(scalar(db, "SELECT at FROM p9_fishing WHERE owner=1") == 100L, "p9_fishing 记录 t=100");
+    check(scalar(db, "SELECT at FROM p9_fishing_bait WHERE owner=1") == 105L, "p9_fishing_bait 记录 t=105");
+
+    clock.sec = 122L;
+    world.observe(7, "town", new Vec(3, 1, 3), 22_000_000_100L);
+    int wait2 = Phase9HomesteadActivities.startFishingWithBait(game, world, 7, 22_000_000_101L, List.of(0), 1);
+    check(wait2 == Phase9HomesteadActivities.FISHING_MIN_SECONDS, "t=122 超时续抛 startFishingWithBait 成功");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 1
+        && scalar(db, "SELECT at FROM p9_fishing WHERE owner=1") == 122L, "p9_fishing 更新为新抛竿 t=122");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing_bait WHERE owner=1") == 1
+        && scalar(db, "SELECT at FROM p9_fishing_bait WHERE owner=1") == 122L, "p9_fishing_bait 无孤儿残留且更新为 t=122");
+
+    // 2. hasActiveCast 在超时窗口内同步清除过期主表与孤儿鱼饵记录，且不误删未超时记录
+    Phase9HomesteadActivities.cancel(game);
+    clock.sec = 200L;
+    world.observe(7, "town", new Vec(3, 1, 3), 100_000_000_100L);
+    Phase9HomesteadActivities.prepareWithAutoBait(game, world, 7, 100_000_000_101L);
+    clock.sec = 205L;
+    world.observe(7, "town", new Vec(3, 1, 3), 105_000_000_100L);
+    Phase9HomesteadActivities.startFishingWithBait(game, world, 7, 105_000_000_101L, List.of(0), 1);
+    clock.sec = 220L;
+    check(Phase9HomesteadActivities.hasActiveCast(game), "t=220 恰好 20 秒边界仍为活跃抛竿");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing_bait WHERE owner=1") == 1, "未超时不误删 p9_fishing_bait");
+
+    clock.sec = 222L;
+    check(!Phase9HomesteadActivities.hasActiveCast(game), "t=222 超时窗口内 hasActiveCast 返回 false");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 0, "hasActiveCast 清除过期 p9_fishing");
+    check(scalar(db, "SELECT count(*) FROM p9_fishing_bait WHERE owner=1") == 0, "hasActiveCast 不遗留孤儿 p9_fishing_bait");
+    world.observe(7, "town", new Vec(3, 1, 3), 122_000_000_100L);
+    int wait3 = Phase9HomesteadActivities.startFishingWithBait(game, world, 7, 122_000_000_101L, List.of(0), 1);
+    check(wait3 == Phase9HomesteadActivities.FISHING_MIN_SECONDS, "hasActiveCast 清理后立即续抛成功");
+    Phase9HomesteadActivities.cancel(game);
   }
 
   private static void testSlotUnlockAccelerationAndMultiSlot(Path dir, Database db)
