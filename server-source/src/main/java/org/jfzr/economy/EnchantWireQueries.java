@@ -258,6 +258,7 @@ final class EnchantWireQueries {
   }
 
   private static String buildReadOwnedItemSql(Connection conn) throws SQLException {
+    boolean hasGrade = TradeModels.columnExists(conn, "character_inventory", "grade");
     boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
     boolean hasTab = TradeModels.columnExists(conn, "character_inventory", "tab");
     boolean hasItemTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
@@ -270,8 +271,13 @@ final class EnchantWireQueries {
     boolean hasLimitGrade = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_TargetLimitGrade");
     boolean hasLimitItemLv = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_TargetLimitItemLevel");
     boolean hasLimitLv = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_LimitLevel");
+    String gradeExpr =
+        hasGrade
+            ? "COALESCE(NULLIF(TRIM(v.grade),''),NULLIF(TRIM(i.Grade),''),'LOW'),"
+            : "COALESCE(NULLIF(TRIM(i.Grade),''),'LOW'),";
     return "SELECT v.id,v.item_id,v.stack_count,v.equipped,COALESCE(i.EquipInfo_EquipPart,''),"
-        + "COALESCE(i.Grade,'LOW'),CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
+        + gradeExpr
+        + "CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
         + "COALESCE(i.UsableInfo_UseEffect,''),"
         + (hasExpire ? "COALESCE(v.expire_time,'')," : "'',")
         + (hasTab ? "COALESCE(v.tab,0)," : "0,")

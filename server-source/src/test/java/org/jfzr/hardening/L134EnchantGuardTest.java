@@ -20,6 +20,7 @@ public final class L134EnchantGuardTest {
       testIdentifyStateGuards(tmp.resolve("identify.db"));
       testScrollLimitGuards(tmp.resolve("limits-game-char.db"), "game_character");
       testScrollLimitGuards(tmp.resolve("limits-characters.db"), "characters");
+      testInstanceGradePriority(tmp.resolve("instance-grade.db"));
       testMinimalSchemaCompat(tmp.resolve("minimal.db"));
       System.out.println("ALL L134 ENCHANT GUARD CHECKS PASSED!");
     } finally {
@@ -73,7 +74,7 @@ public final class L134EnchantGuardTest {
       var res106 = svc.applyEnchant(1L, 106L, 202L, 0, new Random(6));
       check(res106.remainingScrolls() == 3, "avatar enchant with EquipInfo_Identified='true' must succeed");
     }
-    System.out.println("PASS [1/3]: 未鉴定装备拦截与已鉴定/时装附魔放行");
+    System.out.println("PASS [1/4]: 未鉴定装备拦截与已鉴定/时装附魔放行");
   }
 
   private static void testScrollLimitGuards(Path dbPath, String charTable) throws Exception {
@@ -120,7 +121,60 @@ public final class L134EnchantGuardTest {
       check(okUnlimited.remainingScrolls() == 4,
           "(0,0) unlimited scroll must succeed on MYTH (" + charTable + ")");
     }
-    System.out.println("PASS [2/3]: 卷轴品级/装备等级/角色等级区间校验与回滚 (" + charTable + ")");
+    System.out.println("PASS [2/4]: 卷轴品级/装备等级/角色等级区间校验与回滚 (" + charTable + ")");
+  }
+
+  private static void testInstanceGradePriority(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      seedFullSchema(db, "game_character");
+      exec(db, "INSERT INTO game_character VALUES(1, 65)");
+      exec(db, "INSERT INTO ItemInfo VALUES"
+          + "(1,'Sword_Random_LowTpl','EQUIPMENT_TAB',1,'LOW','MAIN_WEAPON','60','','true','','','','AttackPower','100.0'),"
+          + "(2,'Sword_MythTpl','EQUIPMENT_TAB',1,'MYTH','MAIN_WEAPON','60','','true','','','','AttackPower','200.0'),"
+          + "(3,'Sword_EmptyTpl','EQUIPMENT_TAB',1,'','MAIN_WEAPON','60','','true','','','','AttackPower','50.0'),"
+          + "(10,'Scroll_LowTier','CONSUME_TAB',10,'RARE','','60','ENCHANT','','(1,4)','(0,0)','(0,0)','AttackPower','120.0'),"
+          + "(11,'Scroll_HighTier','CONSUME_TAB',10,'LEGENDARY','','60','ENCHANT','','(5,7)','(0,0)','(0,0)','AttackPower','240.0')");
+      exec(db, "INSERT INTO EnchantInfo VALUES"
+          + "(1,'Scroll_LowTier','MAIN_WEAPON'),(2,'Scroll_HighTier','MAIN_WEAPON')");
+      exec(db, "INSERT INTO IncreaseStatus VALUES"
+          + "(1,'EnchantInfo','1','0','AttackPower','ADD','120.0'),"
+          + "(2,'EnchantInfo','2','0','AttackPower','ADD','240.0')");
+      exec(db, "INSERT INTO character_inventory VALUES"
+          + "(101,1,0,0,'Sword_Random_LowTpl',1,'LEGENDARY',1,0,0,''),"
+          + "(102,1,1,1,'Sword_MythTpl',2,NULL,1,0,0,''),"
+          + "(103,1,2,2,'Sword_MythTpl',2,'',1,0,0,''),"
+          + "(104,1,3,3,'Sword_MythTpl',2,'   ',1,0,0,''),"
+          + "(105,1,4,4,'Sword_EmptyTpl',3,'',1,0,0,''),"
+          + "(201,1,0,0,'Scroll_LowTier',10,'RARE',5,0,1,''),"
+          + "(202,1,1,1,'Scroll_HighTier',11,'LEGENDARY',5,0,1,'')");
+
+      var svc = new EnchantService(db);
+      expectReject(() -> svc.applyEnchant(1L, 101L, 201L, 0, new Random(31)),
+          "instance LEGENDARY with template LOW must reject (1,4) low-tier scroll");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 5,
+          "rejected low-tier scroll on LEGENDARY instance must not consume scroll");
+      check(queryLong(db, "SELECT COUNT(*) FROM character_item_enchants WHERE inventory_id=101") == 0,
+          "rejected low-tier scroll on LEGENDARY instance must not write enchant row");
+
+      var highOk = svc.applyEnchant(1L, 101L, 202L, 0, new Random(32));
+      check(highOk.remainingScrolls() == 4,
+          "instance LEGENDARY with template LOW must accept (5,7) high-tier scroll");
+
+      expectReject(() -> svc.applyEnchant(1L, 102L, 201L, 0, new Random(33)),
+          "NULL v.grade must fall back to ItemInfo.Grade MYTH and reject (1,4)");
+      expectReject(() -> svc.applyEnchant(1L, 103L, 201L, 0, new Random(34)),
+          "empty v.grade must fall back to ItemInfo.Grade MYTH and reject (1,4)");
+      expectReject(() -> svc.applyEnchant(1L, 104L, 201L, 0, new Random(35)),
+          "blank v.grade must fall back to ItemInfo.Grade MYTH and reject (1,4)");
+      check(svc.applyEnchant(1L, 102L, 202L, 0, new Random(36)).remainingScrolls() == 3,
+          "NULL v.grade falling back to MYTH must accept (5,7)");
+
+      expectReject(() -> svc.applyEnchant(1L, 105L, 202L, 0, new Random(37)),
+          "empty v.grade and empty ItemInfo.Grade must fall back to LOW and reject (5,7)");
+      check(svc.applyEnchant(1L, 105L, 201L, 0, new Random(38)).remainingScrolls() == 4,
+          "empty v.grade and empty ItemInfo.Grade falling back to LOW must accept (1,4)");
+    }
+    System.out.println("PASS [3/4]: 实例品级优先读取与空值回退双向附魔校验");
   }
 
   private static void testMinimalSchemaCompat(Path dbPath) throws Exception {
@@ -146,7 +200,7 @@ public final class L134EnchantGuardTest {
       check(res.remainingScrolls() == 2 && res.entry().statValue() == 99.0f,
           "minimal schema without identify/limit/character tables must enchant cleanly");
     }
-    System.out.println("PASS [3/3]: 精简 schema 缺列/缺表安全降级零异常兼容");
+    System.out.println("PASS [4/4]: 精简 schema 缺列/缺表安全降级零异常兼容");
   }
 
   private static void seedFullSchema(Database db, String charTable) throws Exception {
