@@ -18,6 +18,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
+import org.jfzr.fairplay.telemetry.ReviewFamily;
 import org.jfzr.session.Session;
 
 /**
@@ -35,6 +36,7 @@ public final class FairPlayHardeningRegression {
   }
 
   public static void main(String[] args) throws Exception {
+    verifyWarpScaleAndTurningTelemetryCalibration();
     verifyPolicyConcurrentTornReadsAndFallback();
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
@@ -461,6 +463,118 @@ public final class FairPlayHardeningRegression {
           "all idle entries including high-risk are evicted after idleTtlMs");
     } finally {
       deleteTree(dir);
+    }
+  }
+
+  private static void verifyWarpScaleAndTurningTelemetryCalibration() throws Exception {
+    String prevSampling = System.getProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+    System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, "true");
+    FairPlayReportBridge.clearArchivedTelemetry();
+    EmbeddedChannel warpCh = new EmbeddedChannel();
+    EmbeddedChannel turnCh = new EmbeddedChannel();
+    EmbeddedChannel tpCh = new EmbeddedChannel();
+    EmbeddedChannel speedCh = new EmbeddedChannel();
+    Session warpSession = newSession("fp-warp-scale", 401, "legit_warp_u", 2001, warpCh);
+    Session turnSession = newSession("fp-turn-60fps", 402, "legit_turn_u", 2002, turnCh);
+    Session tpSession = newSession("fp-cheat-tp", 403, "cheat_tp_u", 2003, tpCh);
+    Session speedSession = newSession("fp-cheat-speed", 404, "cheat_speed_u", 2004, speedCh);
+    try {
+      // (1) Large-coordinate (60000, 0, 0) recordWarp + 40ms stationary report -> OK, no anomaly, not highRisk.
+      Signal seed =
+          FairPlayReportBridge.checkPosition(null, warpSession, new float[] {0f, 0f, 0f}, 1000L);
+      check(seed == Signal.OK, "warp seed position OK");
+      FairPlayReportBridge.recordWarp(warpSession, new float[] {60_000f, 0f, 0f});
+      Thread.sleep(40L);
+      Signal afterWarp =
+          FairPlayReportBridge.checkPosition(
+              null, warpSession, new float[] {60_000f, 0f, 0f}, 1040L);
+      check(afterWarp == Signal.OK, "large-coordinate recordWarp + 40ms stationary returns OK");
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(warpSession) == 0L,
+          "large-coordinate recordWarp telemetryAnomalyCount == 0");
+      check(
+          !FairPlayReportBridge.isHighRisk(warpSession),
+          "large-coordinate recordWarp highRisk == false");
+      FairPlayReportBridge.clear(warpSession);
+
+      // (2) Clean 60fps (17ms/frame) 600 cm/s zigzag turning for 120 frames -> 0 violations, reviewStreams == 0.
+      int movementViolations = 0;
+      float x = 0.0f;
+      long clientTs = 2000L;
+      Signal turnSeed =
+          FairPlayReportBridge.checkPosition(null, turnSession, new float[] {x, 0.0f, 0.0f}, clientTs);
+      check(turnSeed == Signal.OK, "turning seed position OK");
+      for (int frame = 1; frame <= 120; frame++) {
+        Thread.sleep(17L);
+        clientTs += 17L;
+        float dir = (((frame - 1) / 10) % 2 == 0) ? 1.0f : -1.0f;
+        x += dir * (600.0f * 0.017f);
+        Signal sig =
+            FairPlayReportBridge.checkPosition(
+                null, turnSession, new float[] {x, 0.0f, 0.0f}, clientTs);
+        if (!sig.allowedEvent()) {
+          movementViolations++;
+        }
+      }
+      check(movementViolations == 0, "120-frame 60fps 600cm/s turning movementViolations == 0");
+      ReviewFamily.Report at120 = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          at120.reviewStreams() == 0,
+          "clean 120-frame 60fps 600cm/s turning reviewStreams == 0, got " + at120);
+      FairPlayReportBridge.clear(turnSession);
+
+      // (3a) Real teleport cheat still triggers DISCONTINUITY and telemetry reviewStreams >= 1.
+      int discontinuityCount = 0;
+      for (int step = 0; step < 15; step++) {
+        float jumpX = (step % 2 == 0) ? 0.0f : 5000.0f;
+        Signal sig =
+            FairPlayReportBridge.checkPosition(
+                null, tpSession, new float[] {jumpX, 0.0f, 0.0f}, 20_000L + step * 17L);
+        if (sig.kind() == Signal.Kind.DISCONTINUITY) {
+          discontinuityCount++;
+        }
+      }
+      check(discontinuityCount > 0, "real teleport triggers DISCONTINUITY");
+      ReviewFamily.Report tpReport = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          tpReport.reviewStreams() >= 1,
+          "real teleport triggers telemetry reviewStreams >= 1, got " + tpReport);
+      FairPlayReportBridge.clear(tpSession);
+      FairPlayReportBridge.clearArchivedTelemetry();
+
+      // (3b) Real >2x speedhack (2400 cm/s zigzag) still triggers SPEED and telemetry reviewStreams >= 1.
+      int speedViolations = 0;
+      float sx = 0.0f;
+      for (int frame = 0; frame < 60; frame++) {
+        float dir = ((frame / 2) % 2 == 0) ? 1.0f : -1.0f;
+        sx += dir * (2400.0f * 0.017f);
+        Signal sig =
+            FairPlayReportBridge.checkPosition(
+                null, speedSession, new float[] {sx, 0.0f, 0.0f}, 40_000L + frame * 17L);
+        if (sig.kind() == Signal.Kind.SPEED || sig.kind() == Signal.Kind.DISCONTINUITY) {
+          speedViolations++;
+        }
+      }
+      check(speedViolations > 0, "real >2x speedhack triggers SPEED/DISCONTINUITY");
+      ReviewFamily.Report speedReport = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          speedReport.reviewStreams() >= 1,
+          "real >2x speedhack triggers telemetry reviewStreams >= 1, got " + speedReport);
+    } finally {
+      FairPlayReportBridge.clear(warpSession);
+      FairPlayReportBridge.clear(turnSession);
+      FairPlayReportBridge.clear(tpSession);
+      FairPlayReportBridge.clear(speedSession);
+      FairPlayReportBridge.clearArchivedTelemetry();
+      warpCh.close();
+      turnCh.close();
+      tpCh.close();
+      speedCh.close();
+      if (prevSampling == null) {
+        System.clearProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
+      } else {
+        System.setProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP, prevSampling);
+      }
     }
   }
 
