@@ -150,6 +150,8 @@ public record ServerConfig(
         bool(properties, "bind.allow.nonloopback", "jfzr.allowNonLoopbackBind", false);
     LOAD_ALLOW_NON_LOOPBACK.set(allowNonLoopback);
     try {
+      org.jfzr.balance.SoloBalance soloBalance = org.jfzr.balance.SoloBalance.from(properties);
+      validateStartupBalanceProfile(soloBalance);
       return new ServerConfig(
           str(properties, "bind.address", "jfzr.bind.address", "127.0.0.1"),
           integer(properties, "port.worldstatus", "jfzr.port.worldstatus", 39038),
@@ -177,9 +179,19 @@ public record ServerConfig(
           integer(properties, "keepalive.sec", "jfzr.keepalive.sec", 15),
           bool(properties, "keepalive.enabled", "jfzr.keepalive.enabled", true),
           str(properties, "worldstatus.push.hex", "jfzr.worldstatus.push.hex", ""),
-          org.jfzr.balance.SoloBalance.from(properties));
+          soloBalance);
     } finally {
       LOAD_ALLOW_NON_LOOPBACK.remove();
+    }
+  }
+
+  private static void validateStartupBalanceProfile(org.jfzr.balance.SoloBalance soloBalance) {
+    try {
+      org.jfzr.balance.BalanceProfileFiles.resolveStrict(soloBalance);
+    } catch (IOException failure) {
+      throw new IllegalStateException(
+          "\u52a0\u8f7d Phase 4 \u5e73\u8861\u6863\u4f4d\u5931\u8d25: " + failure.getMessage(),
+          failure);
     }
   }
 
