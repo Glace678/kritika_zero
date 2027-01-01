@@ -7,6 +7,8 @@
 package org.jfzr.feature;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -15,21 +17,37 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.SplittableRandom;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.VipEffectsDao;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.expansion.l025.L025ParallelMazeRuntime;
+import org.jfzr.expansion.l025.L025ParallelMazeStore;
+import org.jfzr.game.GameContext;
 import org.jfzr.progression.social.AbilityLedger;
 import org.jfzr.progression.social.AbilityLedger.EquippedAbility;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleBusinessFrames;
+import org.jfzr.protocol.RoleDynamicNativeCodec;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
+import org.jfzr.world.stage.ParallelMazeRules;
+import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageReferences;
 
 public final class AbilityEquipLedgerRegression {
   private static final long FIRST_ACCOUNT = 4294967353L;
@@ -47,11 +65,13 @@ public final class AbilityEquipLedgerRegression {
 
   private final AtomicInteger checks = new AtomicInteger();
   private final Database db;
+  private final Path dbPath;
   private final P12WaveStateDao dao;
   private final Session alice = actor(101, FIRST_ACCOUNT, "Alice");
 
-  private AbilityEquipLedgerRegression(Database db) throws Exception {
+  private AbilityEquipLedgerRegression(Database db, Path dbPath) throws Exception {
     this.db = db;
+    this.dbPath = dbPath;
     db.applySchema();
     try (Connection connection = db.open();
         Statement statement = connection.createStatement()) {
@@ -60,7 +80,7 @@ public final class AbilityEquipLedgerRegression {
       statement.execute(
           "INSERT INTO game_character(id,account_id,slot_index,name,level) VALUES"
               + "(101,4294967353,0,'Wind',47),(102,4294967371,0,'Snow',33),"
-              + "(103,4294967353,1,'Gale',50)");
+              + "(103,4294967353,1,'Gale',50),(104,4294967353,2,'MazeE2E',70)");
     }
     dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
   }
@@ -462,6 +482,289 @@ public final class AbilityEquipLedgerRegression {
         "soft-deleted 0xB95D must not mutate equipped slots");
   }
 
+  @SuppressWarnings("unchecked")
+  private void verifyMazeSettlementToRoleSaveProjectionEndToEnd() throws Exception {
+    Session mazeHero = actor(104, FIRST_ACCOUNT, "Alice");
+    P12WaveRouter.flushBatchEngine(db);
+
+    StageReferences.Maze maze = buildSampleMazeForEndToEnd();
+    ParallelMazeRules.Route route = buildSampleRouteForEndToEnd(maze);
+    L025ParallelMazeRuntime runtime = new L025ParallelMazeRuntime();
+    long startNs = 1_000_000_000L;
+    long clearNs = startNs + 60_000_000_000L;
+    runtime.bindRoute("e2e-maze-run-1", route, startNs);
+    runtime.advanceSector("e2e-maze-run-1", 100, new SplittableRandom(17L));
+
+    try (Connection conn = db.open()) {
+      L025ParallelMazeRuntime.SettlementResult first =
+          runtime.settleRunAtomic(conn, 104, "e2e-maze-run-1", true, clearNs);
+      check(!first.duplicateReplay() && first.abilityPointGranted() == 50, "e2e maze grant=50");
+      check(AbilityLedger.loadPoolPoints(conn, 104) == 50, "e2e loadPoolPoints expected 50");
+
+      L025ParallelMazeRuntime.SettlementResult replay =
+          runtime.settleRunAtomic(conn, 104, "e2e-maze-run-1", true, clearNs);
+      check(replay.duplicateReplay() && replay.abilityPointGranted() == 0, "e2e replay idempotent");
+      check(AbilityLedger.loadPoolPoints(conn, 104) == 50, "e2e replay must not add pool points");
+
+      runtime.bindRoute("e2e-maze-run-rollback", route, startNs);
+      runtime.advanceSector("e2e-maze-run-rollback", 100, new SplittableRandom(19L));
+      conn.setAutoCommit(false);
+      try {
+        L025ParallelMazeRuntime.SettlementResult pending =
+            runtime.settleRunAtomic(conn, 104, "e2e-maze-run-rollback", true, clearNs);
+        check(pending.abilityPointGranted() == 50, "e2e rollback grant=50 inside txn");
+        check(AbilityLedger.loadPoolPoints(conn, 104) == 100, "e2e uncommitted pool expected 100");
+      } finally {
+        conn.rollback();
+        conn.setAutoCommit(true);
+      }
+      check(AbilityLedger.loadPoolPoints(conn, 104) == 50, "e2e rollback must restore pool=50");
+      check(
+          L025ParallelMazeStore.findRunSettlement(conn, 104, "e2e-maze-run-rollback") == null,
+          "e2e rollback must remove settlement row");
+    }
+
+    // 使用平行迷宫发放的能力点经 0x3BAC 升级并经 0xB95D 装配
+    checkUpgradeResult(mazeHero, EFFECT_A, 0, 1, 49);
+    checkUpgradeResult(mazeHero, EFFECT_A, 0, 2, 48);
+    checkUpgradeResult(mazeHero, EFFECT_B, 0, 1, 47);
+    byte[] equipReq = encodeEquipPayload(new int[] {3, 0}, new String[] {EFFECT_B, EFFECT_A});
+    List<EquippedAbility> equipped = expectEquipSuccess(mazeHero, equipReq, "e2e maze equip");
+    check(
+        List.of(new EquippedAbility(0, EFFECT_A, 2), new EquippedAbility(3, EFFECT_B, 1))
+            .equals(equipped),
+        "e2e equipped slots mismatch: " + equipped);
+    P12WaveRouter.flushBatchEngine(db);
+
+    // 经 RoleSaveProjection 生成登录动态快照并走 RoleDynamicNativeCodec 编解码往返
+    seedMinimalProjectionTables(db, 104);
+    Map<String, Object> dynamic = invokeRoleSaveProjectionDynamic(dbPath, 104);
+    List<Map<String, Object>> projectedEquip =
+        (List<Map<String, Object>>) dynamic.get("EquipAbilities");
+    check(projectedEquip != null && projectedEquip.size() == 2, "projected EquipAbilities size=2");
+    check(
+        ((Number) projectedEquip.get(0).get("Key")).intValue() == 0
+            && ((Number) projectedEquip.get(0).get("Value")).longValue() == 2L,
+        "projected slot 0 mismatch: " + projectedEquip.get(0));
+    check(
+        ((Number) projectedEquip.get(1).get("Key")).intValue() == 3
+            && ((Number) projectedEquip.get(1).get("Value")).longValue() == 1L,
+        "projected slot 3 mismatch: " + projectedEquip.get(1));
+    List<Map<String, Object>> projectedMaze =
+        (List<Map<String, Object>>) dynamic.get("ParallelMazeInfos");
+    check(projectedMaze != null && projectedMaze.size() == 1, "projected ParallelMazeInfos size=1");
+
+    Map<String, Object> packetMap = new LinkedHashMap<>();
+    packetMap.put("AccountId", "Alice");
+    packetMap.put("PlayerId", "MazeE2E");
+    packetMap.put("DynamicInfo", dynamic);
+    byte[] encoded = RoleDynamicNativeCodec.encode(packetMap);
+    NativeWireCodec.Decoded decoded = RoleDynamicNativeCodec.decode(encoded);
+    Map<String, Object> decodedDynamic = (Map<String, Object>) decoded.values().get("DynamicInfo");
+    List<Map<String, Object>> decodedEquip =
+        (List<Map<String, Object>>) decodedDynamic.get("EquipAbilities");
+    check(decodedEquip != null && decodedEquip.size() == 2, "wire EquipAbilities size=2");
+    check(
+        ((Number) decodedEquip.get(0).get("Key")).intValue() == 0
+            && ((Number) decodedEquip.get(0).get("Value")).longValue() == 2L,
+        "wire slot 0 mismatch: " + decodedEquip.get(0));
+    check(
+        ((Number) decodedEquip.get(1).get("Key")).intValue() == 3
+            && ((Number) decodedEquip.get(1).get("Value")).longValue() == 1L,
+        "wire slot 3 mismatch: " + decodedEquip.get(1));
+
+    // 无 p12_progression_state / l025 表时 RoleSaveProjection 不抛异常且 EquipAbilities 为空列表
+    verifyRoleSaveProjectionWithoutProgressionTables();
+  }
+
+  @SuppressWarnings("unchecked")
+  private void verifyRoleSaveProjectionWithoutProgressionTables() throws Exception {
+    Path emptyDir = Files.createTempDirectory("ability-empty-proj-");
+    Path emptyDbPath = emptyDir.resolve("empty-proj.db");
+    try (Database emptyDb = new Database(emptyDbPath.toString())) {
+      emptyDb.applySchema();
+      try (Connection conn = emptyDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO account(id,login) VALUES(4294967353,'Alice')");
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,level) "
+                + "VALUES(105,4294967353,0,'FreshHero',50)");
+      }
+      seedMinimalProjectionTables(emptyDb, 105);
+      Map<String, Object> dynamic = invokeRoleSaveProjectionDynamic(emptyDbPath, 105);
+      List<Map<String, Object>> equip = (List<Map<String, Object>>) dynamic.get("EquipAbilities");
+      check(equip != null && equip.isEmpty(), "empty db EquipAbilities must be empty list");
+      try (Connection conn = emptyDb.open()) {
+        check(
+            !TradeModels.tableExists(conn, "l025_parallel_maze_progress")
+                && !TradeModels.tableExists(conn, "l025_nightmare_progress"),
+            "RoleSaveProjection must not create l025 tables on read-only path");
+      }
+    } finally {
+      Files.deleteIfExists(emptyDbPath);
+      Files.deleteIfExists(Path.of(emptyDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(emptyDbPath + "-shm"));
+      Files.deleteIfExists(emptyDir);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private Map<String, Object> invokeRoleSaveProjectionDynamic(Path targetDbPath, int characterId)
+      throws Exception {
+    ServerConfig config = ServerConfig.load();
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    try (Database projDb = new Database(targetDbPath.toString());
+        GameContext ctx = ctor.newInstance(config, projDb)) {
+      try {
+        RoleBusinessFrames frames = new RoleBusinessFrames(ctx);
+        var savesField = RoleBusinessFrames.class.getDeclaredField("saves");
+        savesField.setAccessible(true);
+        Object saves = savesField.get(frames);
+        Method dynamicValues =
+            saves.getClass().getDeclaredMethod(
+                "dynamicValues",
+                Connection.class,
+                CharacterDao.Character.class,
+                String.class,
+                Map.class,
+                Map.class,
+                VipEffectsDao.Active.class);
+        dynamicValues.setAccessible(true);
+        CharacterDao.Character ch =
+            new CharacterDao.Character(
+                characterId, FIRST_ACCOUNT, 2, "MazeE2E", 1, 70, 0L, 0L, 0L, new int[0], new int[0]);
+        Map<String, Object> metadata =
+            Map.of(
+                "revive_stone", 0L,
+                "revive_stone_daily", 0L,
+                "revive_stone_pccafe", 0L,
+                "daily_time", "",
+                "updated_at", "");
+        try (Connection conn = projDb.open()) {
+          return (Map<String, Object>)
+              dynamicValues.invoke(
+                  saves,
+                  conn,
+                  ch,
+                  "WARRIOR",
+                  Map.of("MaxHp", 1000.0, "MaxMp", 500.0),
+                  metadata,
+                  new VipEffectsDao.Active(0, "NONE", false, Map.of()));
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(projDb);
+      }
+    }
+  }
+
+  private static void seedMinimalProjectionTables(Database targetDb, int characterId)
+      throws Exception {
+    try (Connection conn = targetDb.open();
+        Statement st = conn.createStatement()) {
+      String[] ddls = {
+        "CREATE TABLE IF NOT EXISTS role_protocol_default ("
+            + "scope TEXT NOT NULL, field_path TEXT NOT NULL, value_type TEXT NOT NULL,"
+            + " value TEXT NOT NULL, PRIMARY KEY (scope, field_path))",
+        "CREATE TABLE IF NOT EXISTS character_protocol_value ("
+            + "character_id INTEGER NOT NULL, scope TEXT NOT NULL, field_path TEXT NOT NULL,"
+            + " value_type TEXT NOT NULL, value TEXT NOT NULL,"
+            + " PRIMARY KEY (character_id, scope, field_path))",
+        "CREATE TABLE IF NOT EXISTS character_progression ("
+            + "character_id INTEGER PRIMARY KEY, skill_points INTEGER NOT NULL DEFAULT 0,"
+            + " updated_at TEXT)",
+        "INSERT OR IGNORE INTO character_progression VALUES(" + characterId + ", 10, '')",
+        "CREATE TABLE IF NOT EXISTS ClassInfo ("
+            + "row_id INTEGER PRIMARY KEY, Id TEXT, ClassType TEXT, BaseStatusId TEXT)",
+        "INSERT OR IGNORE INTO ClassInfo(row_id, Id, ClassType, BaseStatusId) "
+            + "VALUES(1, 'WARRIOR', '1', '')",
+        "CREATE TABLE IF NOT EXISTS gameplay_setting ("
+            + "setting_key TEXT PRIMARY KEY, setting_value TEXT NOT NULL, note TEXT)",
+        "INSERT OR IGNORE INTO gameplay_setting VALUES"
+            + "('inventory.default_expand_level','0','test'),"
+            + "('fatigue.daily_base','100','test'),"
+            + "('fatigue.vip_bonus','0','test'),"
+            + "('fatigue.reset_hour','6','test')",
+        "CREATE TABLE IF NOT EXISTS character_inventory_expansion ("
+            + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS InventoryExtendLevelInfo ("
+            + "ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER, src_file TEXT)",
+        "INSERT OR IGNORE INTO InventoryExtendLevelInfo VALUES(0, 48, 0, 'GeneralInfo_CN.xml')",
+        "CREATE TABLE IF NOT EXISTS fatigue_rule ("
+            + "id INTEGER PRIMARY KEY, base_max INTEGER NOT NULL DEFAULT 100)",
+        "INSERT OR IGNORE INTO fatigue_rule VALUES(1, 100)",
+        "CREATE TABLE IF NOT EXISTS character_fatigue ("
+            + "character_id INTEGER PRIMARY KEY, business_day TEXT NOT NULL DEFAULT '',"
+            + " base_spent INTEGER NOT NULL DEFAULT 0,"
+            + " membership_spent INTEGER NOT NULL DEFAULT 0, updated_at TEXT)",
+        "INSERT OR IGNORE INTO character_fatigue(character_id, base_spent, membership_spent) "
+            + "VALUES(" + characterId + ", 0, 0)",
+        "CREATE TABLE IF NOT EXISTS guild_rule ("
+            + "key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT)",
+        "INSERT OR IGNORE INTO guild_rule VALUES('novice_leave_level', '15', 'test'),"
+            + "('novice_join_level', '1', 'test')",
+        "CREATE TABLE IF NOT EXISTS game_guild ("
+            + "id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, name TEXT,"
+            + " master_character_id INTEGER, level INTEGER DEFAULT 1, hidden INTEGER DEFAULT 0,"
+            + " novice INTEGER DEFAULT 0)",
+        "CREATE TABLE IF NOT EXISTS guild_member ("
+            + "character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, grade TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS character_novice_guild ("
+            + "character_id INTEGER PRIMARY KEY,"
+            + " state TEXT NOT NULL CHECK(state IN ('JOINED','LEAVED')),"
+            + " updated_at INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS stage_combat_power_setting ("
+            + "key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+      };
+      if (!TradeModels.columnExists(conn, "character_progress", "tutorial_end_at")) {
+        st.execute("ALTER TABLE character_progress ADD COLUMN tutorial_end_at TEXT");
+      }
+      for (String ddl : ddls) {
+        st.execute(ddl);
+      }
+    }
+  }
+
+  private static StageReferences.Maze buildSampleMazeForEndToEnd() {
+    Map<Integer, ParallelMazeRules.Step> levels = new LinkedHashMap<>();
+    levels.put(1, new ParallelMazeRules.Step(70, 1000, "Boss_1", 1000L, 0L, Map.of(), Map.of()));
+    Map<Integer, ParallelMazeRules.Kind> kinds = new LinkedHashMap<>();
+    kinds.put(1, new ParallelMazeRules.Kind(new ParallelMazeRules.Range(1, 2), 101));
+    ParallelMazeRules.Points elitePts = new ParallelMazeRules.Points("Bundle_E", "Item_Maze_Pt_40", 40);
+    Map<String, ParallelMazeRules.Rank> ranks = Map.of(
+        "ELITE",
+        new ParallelMazeRules.Rank(
+            "ELITE", 20, 100, new ParallelMazeRules.Range(1, 1), 1.0, "Bundle_E", elitePts, Map.of()));
+    ParallelMazeRules rules =
+        new ParallelMazeRules(
+            levels,
+            kinds,
+            ranks,
+            new ParallelMazeRules.Range(20, 20),
+            new ParallelMazeRules.Range(1, 2),
+            5.0,
+            List.of("BUFF_ATK_UP", "BUFF_CRIT_UP"),
+            0.5,
+            1,
+            1,
+            50,
+            20,
+            500);
+    StageReferences.Branch branch =
+        new StageReferences.Branch("MazeCandidate_E2E", "BossSector", List.of("Sector_1"), Set.of());
+    return new StageReferences.Maze(
+        "ParallelMaze_E2E", 600, 100, List.of(branch), Set.of(1), rules);
+  }
+
+  private static ParallelMazeRules.Route buildSampleRouteForEndToEnd(StageReferences.Maze maze) {
+    StageGraph.Sector s1 =
+        new StageGraph.Sector("Sector_1", "MapA", false, 0.0, null, Map.of(), List.of(), Map.of(), null);
+    StageGraph.Sector boss =
+        new StageGraph.Sector("BossSector", "MapA", true, 0.0, null, Map.of(), List.of(), Map.of(), null);
+    return new ParallelMazeRules.Route(maze, 1, "MazeCandidate_E2E", List.of(s1), boss);
+  }
+
   private void run() throws Exception {
     verifyLockedAbilityRejected();
     verifyUpgradeAndEquip();
@@ -471,6 +774,7 @@ public final class AbilityEquipLedgerRegression {
     verifyNativeEnvelopePath();
     verifyPoolGrantMultiEffectAndProjection();
     verifyUpgradeSyncsEquippedSlotAndSoftDelete();
+    verifyMazeSettlementToRoleSaveProjectionEndToEnd();
     verifyAbilityLevelCapAndCatalog();
     P12WaveRouter.flushBatchEngine(db);
     check(P12WaveRouter.batchEngineFor(db).errors() == 0L, "batch engine reported SQL errors");
@@ -483,7 +787,7 @@ public final class AbilityEquipLedgerRegression {
     Path dbPath = temporary.resolve("synthetic.db");
     try (Database db = new Database(dbPath.toString())) {
       try {
-        new AbilityEquipLedgerRegression(db).run();
+        new AbilityEquipLedgerRegression(db, dbPath).run();
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }

@@ -15,6 +15,9 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.random.RandomGenerator;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.progression.social.AbilityLedger;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageGraph;
 
@@ -180,12 +183,17 @@ public final class L025ParallelMazeRuntime {
       boolean cleared, boolean timedOut, double rewardRate, long settledAtMillis)
       throws SQLException {
     boolean originalAutoCommit = conn.getAutoCommit();
+    if (originalAutoCommit) {
+      ensureSettlementSchemas(conn);
+    }
     Savepoint savepoint = originalAutoCommit ? null : conn.setSavepoint("l025_settle");
     if (originalAutoCommit) {
       conn.setAutoCommit(false);
     }
     try {
-      L025ParallelMazeStore.ensureSchema(conn);
+      if (!originalAutoCommit) {
+        ensureSettlementSchemas(conn);
+      }
       SettlementResult result = settleInsideTransaction(
           conn, characterId, snap, cleared, timedOut, rewardRate, settledAtMillis);
       commitOrRelease(conn, originalAutoCommit, savepoint);
@@ -197,6 +205,13 @@ public final class L025ParallelMazeRuntime {
       if (originalAutoCommit) {
         conn.setAutoCommit(true);
       }
+    }
+  }
+
+  private static void ensureSettlementSchemas(Connection conn) throws SQLException {
+    L025ParallelMazeStore.ensureSchema(conn);
+    if (!TradeModels.tableExists(conn, "p12_progression_state")) {
+      P12WaveStateDao.ensureSchemaTables(conn);
     }
   }
 
@@ -233,8 +248,14 @@ public final class L025ParallelMazeRuntime {
     int granted = Math.max(0, newAbility - current.abilityPoint());
     int newMaxStep = cleared ? Math.max(current.maxClearStep(), snap.route().step()) : current.maxClearStep();
     if (cleared) {
+      // l025_parallel_maze_progress.ability_point 记录迷宫累计产出进度（不随升级扣减）；
+      // AbilityLedger(p12_progression_state.ability_points) 记录当前可消费余额，同事务记账并随异常同步回滚。
       L025ParallelMazeStore.upsertMazeProgress(
           conn, characterId, snap.mazeTypeKey(), newMaxStep, newAbility, settledAtMillis);
+      if (granted > 0) {
+        AbilityLedger.grantAbilityPoints(
+            conn, characterId, granted, rules.maximumPoints(), "l025_maze:" + snap.runId());
+      }
     }
     List<GrantedDrop> drops = cleared ? buildClearDrops(snap, rewardRate) : List.of();
     return new SettlementResult(

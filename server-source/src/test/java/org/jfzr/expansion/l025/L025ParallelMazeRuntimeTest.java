@@ -10,11 +10,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.SplittableRandom;
+import org.jfzr.economy.TradeModels;
+import org.jfzr.progression.social.AbilityLedger;
 import org.jfzr.protocol.NativeWireCodec;
 import org.jfzr.protocol.RoleDynamicNativeCodec;
 import org.jfzr.protocol.RoleProtocolDefaults;
@@ -30,13 +33,33 @@ public final class L025ParallelMazeRuntimeTest {
   public static void main(String[] args) throws Exception {
     Path dbFile = Files.createTempFile("l025-parallel-maze-", ".db");
     try {
+      seedActiveCharacterDirectory(dbFile);
       verifyRouteBindingAndSectorProgression();
       verifyTimeoutRewardRateAndAbilityCap(dbFile);
       verifySecretBossTriggerDropsAndReplayIdempotency(dbFile);
+      verifyTransactionRollbackSyncsAbilityLedger(dbFile);
       verifyRestartPersistenceAndWireCodecRoundTrip(dbFile);
+      verifyReadOnlyOverridesOnEmptyDb();
       System.out.println("L025ParallelMazeRuntimeTest: ALL PASSED");
     } finally {
       Files.deleteIfExists(dbFile);
+    }
+  }
+
+  private static void seedActiveCharacterDirectory(Path dbFile) throws Exception {
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbFile);
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS account ("
+              + "id INTEGER PRIMARY KEY, login TEXT NOT NULL, banned INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS game_character ("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL, slot_index INTEGER NOT NULL,"
+              + " name TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 1, delete_at TEXT)");
+      st.execute("INSERT INTO account(id, login, banned) VALUES(4294967401, 'MazeHero', 0)");
+      st.execute(
+          "INSERT INTO game_character(id, account_id, slot_index, name, level) VALUES("
+              + CHAR_ID + ", 4294967401, 0, 'MazeRunner', 70)");
     }
   }
 
@@ -104,6 +127,9 @@ public final class L025ParallelMazeRuntimeTest {
       require(res.drops().size() == 1, "boss drop must be awarded");
       require("Boss_1".equals(res.drops().getFirst().bundleId()), "boss bundle must match step 1");
       require(Math.abs(res.drops().getFirst().rewardRate() - 0.5) < 1e-9, "drop rate must be 0.5");
+      require(
+          AbilityLedger.loadPoolPoints(conn, CHAR_ID) == 20,
+          "AbilityLedger pool must receive 20 points in same settlement transaction");
     }
   }
 
@@ -145,6 +171,9 @@ public final class L025ParallelMazeRuntimeTest {
       require(first.secretBossCleared(), "secretBossCleared must be true");
       require(first.drops().size() == 2, "must grant both BOSS and SECRET_BOSS drops");
       require("Secret_Bundle_10".equals(first.drops().get(1).bundleId()), "secret bundle matches");
+      require(
+          AbilityLedger.loadPoolPoints(conn, CHAR_ID) == 70,
+          "AbilityLedger pool must accumulate 20 + 50 = 70 points");
 
       // Replay with the exact same (characterId, runId) must be intercepted
       L025ParallelMazeRuntime.SettlementResult replay =
@@ -153,9 +182,69 @@ public final class L025ParallelMazeRuntimeTest {
       require(replay.abilityPointGranted() == 0, "replay must grant 0 ability points");
       require(replay.totalAbilityPoint() == 50, "total abilityPoint must remain 50");
       require(replay.drops().isEmpty(), "replay must grant zero drops");
+      require(
+          AbilityLedger.loadPoolPoints(conn, CHAR_ID) == 70,
+          "replay must not increase AbilityLedger pool points");
 
       // Also persist nightmare progress for restart verification
       L025ParallelMazeStore.upsertNightmareProgress(conn, CHAR_ID, 7, 2, System.currentTimeMillis());
+    }
+  }
+
+  private static void verifyTransactionRollbackSyncsAbilityLedger(Path dbFile) throws Exception {
+    StageReferences.Maze maze = buildSampleMaze();
+    ParallelMazeRules.Route routeStep1 = buildRoute(maze, 1);
+    L025ParallelMazeRuntime runtime = new L025ParallelMazeRuntime();
+    long startNs = 5_000_000_000L;
+    long clearNs = startNs + 60_000_000_000L;
+    runtime.bindRoute("run-rollback", routeStep1, startNs);
+    runtime.advanceSector("run-rollback", 100, new SplittableRandom(11L));
+
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite:" + dbFile)) {
+      int poolBefore = AbilityLedger.loadPoolPoints(conn, CHAR_ID);
+      int mazeBefore = L025ParallelMazeStore.loadMazeProgress(conn, CHAR_ID, 1).abilityPoint();
+      conn.setAutoCommit(false);
+      try {
+        L025ParallelMazeRuntime.SettlementResult settled =
+            runtime.settleRunAtomic(conn, CHAR_ID, "run-rollback", true, clearNs);
+        require(settled.abilityPointGranted() == 50, "rollback test should grant 50 inside txn");
+        require(
+            AbilityLedger.loadPoolPoints(conn, CHAR_ID) == poolBefore + 50,
+            "AbilityLedger pool must reflect uncommitted grant inside txn");
+      } finally {
+        conn.rollback();
+        conn.setAutoCommit(true);
+      }
+      require(
+          AbilityLedger.loadPoolPoints(conn, CHAR_ID) == poolBefore,
+          "rolling back settlement transaction must roll back p12_progression_state pool");
+      require(
+          L025ParallelMazeStore.loadMazeProgress(conn, CHAR_ID, 1).abilityPoint() == mazeBefore,
+          "rolling back settlement transaction must roll back l025_parallel_maze_progress");
+      require(
+          L025ParallelMazeStore.findRunSettlement(conn, CHAR_ID, "run-rollback") == null,
+          "rolling back settlement transaction must roll back l025_maze_run_settlement");
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyReadOnlyOverridesOnEmptyDb() throws Exception {
+    try (Connection emptyConn = DriverManager.getConnection("jdbc:sqlite::memory:")) {
+      Map<String, Object> overrides =
+          L025ParallelMazeStore.buildRoleDynamicOverrides(emptyConn, CHAR_ID);
+      List<Map<String, Object>> mazeInfos =
+          (List<Map<String, Object>>) overrides.get("ParallelMazeInfos");
+      require(mazeInfos != null && mazeInfos.isEmpty(), "empty db ParallelMazeInfos must be empty");
+      Map<String, Object> nightmare =
+          (Map<String, Object>) overrides.get("NightmareStageSpecificInfo");
+      require(
+          Long.valueOf(-1L).equals(nightmare.get("ClearFloorNumber"))
+              && Long.valueOf(-1L).equals(nightmare.get("RetryCount")),
+          "empty db NightmareStageSpecificInfo must return defaults");
+      require(
+          !TradeModels.tableExists(emptyConn, "l025_parallel_maze_progress")
+              && !TradeModels.tableExists(emptyConn, "l025_nightmare_progress"),
+          "buildRoleDynamicOverrides must not execute schema DDL on read-only path");
     }
   }
 

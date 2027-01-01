@@ -166,6 +166,10 @@ public final class P12WaveStateDao {
   }
 
   public void ensureSchema(Connection connection) throws SQLException {
+    ensureSchemaTables(connection);
+  }
+
+  public static void ensureSchemaTables(Connection connection) throws SQLException {
     WaveStateSchema.create(connection);
   }
 

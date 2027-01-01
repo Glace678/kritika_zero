@@ -16,11 +16,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.jfzr.economy.TradeModels;
 
 public final class L025ParallelMazeStore {
   public static final int DEFAULT_NIGHTMARE_FLOOR = -1;
   public static final int DEFAULT_NIGHTMARE_RETRY = -1;
 
+  // l025_parallel_maze_progress.ability_point 记录迷宫累计产出能力点进度（升级不扣减）；
+  // 可消费余额由 AbilityLedger(p12_progression_state.ability_points) 独立记账。
   private static final String CREATE_MAZE_PROGRESS_SQL =
       """
       CREATE TABLE IF NOT EXISTS l025_parallel_maze_progress (
@@ -256,11 +259,17 @@ public final class L025ParallelMazeStore {
   /**
    * Outputs dynamic role overrides strictly matching RoleDynamicNativeCodec.java:L233-L237
    * (NightmareStageSpecificInfo) and L324-L334 (ParallelMazeInfos).
+   *
+   * <p>Strictly read-only: checks table existence before querying and never executes schema DDL.
    */
   public static Map<String, Object> buildRoleDynamicOverrides(Connection conn, int characterId)
       throws SQLException {
-    ensureSchema(conn);
-    List<MazeProgress> mazeRows = loadAllMazeProgress(conn, characterId);
+    Objects.requireNonNull(conn, "conn");
+    validateCharacterId(characterId);
+    List<MazeProgress> mazeRows =
+        TradeModels.tableExists(conn, "l025_parallel_maze_progress")
+            ? loadAllMazeProgress(conn, characterId)
+            : List.of();
     List<Map<String, Object>> parallelMazeInfos = new ArrayList<>(mazeRows.size());
     for (MazeProgress row : mazeRows) {
       Map<String, Object> valueObj = new LinkedHashMap<>();
@@ -273,7 +282,11 @@ public final class L025ParallelMazeStore {
       parallelMazeInfos.add(entry);
     }
 
-    NightmareProgress nightmare = loadNightmareProgress(conn, characterId);
+    NightmareProgress nightmare =
+        TradeModels.tableExists(conn, "l025_nightmare_progress")
+            ? loadNightmareProgress(conn, characterId)
+            : new NightmareProgress(
+                characterId, DEFAULT_NIGHTMARE_FLOOR, DEFAULT_NIGHTMARE_RETRY, 0L);
     Map<String, Object> nightmareInfo = new LinkedHashMap<>();
     nightmareInfo.put("ClearFloorNumber", (long) nightmare.clearFloorNumber());
     nightmareInfo.put("RetryCount", (long) nightmare.retryCount());
