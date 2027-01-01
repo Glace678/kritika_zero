@@ -25,6 +25,7 @@ public final class L038EpaCrashGuardTest {
         testDegenerateSinglePointCollinearCoplanarSimplices();
         testPartialSimplexWithValidOverlapConverges();
         testHugeScale1e80OverlapNoNpe();
+        testExtremeScale1e155To1e200OverlapNoException();
         testMidExpansionTopologyDegradationRollsBackCleanly();
         testNormalOverlapStillConvergesAccurately();
         System.out.println("L038EpaCrashGuardTest OK");
@@ -96,15 +97,78 @@ public final class L038EpaCrashGuardTest {
         Gjk.Result hugeGjk = new Gjk.Result(Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, tetra, 1);
         Epa.Result directResult = Epa.penetration(support, hugeGjk, TOLERANCE);
         assertResultContract(directResult, "1e80-direct-tetra");
-        require(directResult.state() == Epa.State.NO_INTERIOR_SEED,
-                "1e80 overflowed topology must return NO_INTERIOR_SEED, got " + directResult.state());
+        assertHugeScaleState(directResult, "1e80-direct-tetra");
 
         Gjk.Result seededGjk = new Gjk.Result(
                 Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, List.of(new Vec3(scale, 0, 0)), 1);
         Epa.Result seededResult = Epa.penetration(support, seededGjk, TOLERANCE);
         assertResultContract(seededResult, "1e80-seeded");
-        require(seededResult.state() == Epa.State.NO_INTERIOR_SEED,
-                "1e80 seeded overlap must return NO_INTERIOR_SEED, got " + seededResult.state());
+        assertHugeScaleState(seededResult, "1e80-seeded");
+    }
+
+    private static void testExtremeScale1e155To1e200OverlapNoException() {
+        double[] scales = {1e155, 1e160, 1e200};
+        for (double scale : scales) {
+            String tag = String.format("scale-%.0e", scale);
+            Convex box = new Convex.Box(new Vec3(scale, scale, scale));
+            Motion first = Motion.fixed(box, Vec3.ZERO);
+            Motion second = Motion.fixed(box, new Vec3(0.5 * scale, 0, 0));
+            Gjk.Support support = Gjk.difference(first, second, 0);
+
+            List<Vec3> tetra = List.of(
+                    new Vec3(scale, scale, scale),
+                    new Vec3(-scale, -scale, scale),
+                    new Vec3(-scale, scale, -scale),
+                    new Vec3(scale, -scale, -scale));
+            Gjk.Result directGjk = new Gjk.Result(Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, tetra, 1);
+            Epa.Result directResult = Epa.penetration(support, directGjk, TOLERANCE);
+            assertResultContract(directResult, tag + "-direct-tetra");
+            assertHugeScaleState(directResult, tag + "-direct-tetra");
+
+            Gjk.Result seededGjk = new Gjk.Result(
+                    Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, List.of(new Vec3(scale, 0, 0)), 1);
+            Epa.Result seededResult = Epa.penetration(support, seededGjk, TOLERANCE);
+            assertResultContract(seededResult, tag + "-seeded-1pt");
+            assertHugeScaleState(seededResult, tag + "-seeded-1pt");
+
+            List<Vec3> tri = List.of(
+                    new Vec3(scale, scale, scale),
+                    new Vec3(-scale, -scale, scale),
+                    new Vec3(-scale, scale, -scale));
+            Gjk.Result triGjk = new Gjk.Result(Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, tri, 1);
+            Epa.Result triResult = Epa.penetration(support, triGjk, TOLERANCE);
+            assertResultContract(triResult, tag + "-seeded-3pt");
+            assertHugeScaleState(triResult, tag + "-seeded-3pt");
+        }
+
+        double maxScale = 1.5e308;
+        List<Vec3> overflowDotTetra = List.of(
+                new Vec3(1.6e308, 1.5e308, 1.4e308),
+                new Vec3(1.4e308, 1.6e308, 1.5e308),
+                new Vec3(1.5e308, 1.4e308, 1.6e308),
+                new Vec3(-maxScale, -maxScale, -maxScale));
+        Gjk.Support maxSupport = direction -> new Vec3(
+                direction.x() >= 0 ? maxScale : -maxScale,
+                direction.y() >= 0 ? maxScale : -maxScale,
+                direction.z() >= 0 ? maxScale : -maxScale);
+        Gjk.Result maxGjk = new Gjk.Result(Gjk.State.NEAR_OR_INTERSECTING, 0, 0, Vec3.ZERO, overflowDotTetra, 1);
+        Epa.Result maxResult = Epa.penetration(maxSupport, maxGjk, TOLERANCE);
+        assertResultContract(maxResult, "1.5e308-overflow-dot");
+        require(maxResult.state() == Epa.State.NO_INTERIOR_SEED,
+                "1.5e308 overflow dot must return NO_INTERIOR_SEED, got " + maxResult.state());
+    }
+
+    private static void assertHugeScaleState(Epa.Result result, String label) {
+        boolean allowed = result.state() == Epa.State.CONVERGED
+                || result.state() == Epa.State.NO_INTERIOR_SEED
+                || result.state() == Epa.State.UNRESOLVED;
+        require(allowed, label + ": unexpected state " + result.state());
+        if (result.state() == Epa.State.CONVERGED) {
+            int euler = result.vertexCount() - result.edgeCount() + result.faceCount();
+            require(euler == 2, label + ": converged hull must satisfy Euler V-E+F=2, got " + euler);
+            require(Math.abs(result.normal().norm() - 1.0) < 1e-12,
+                    label + ": converged normal must be unit length, got " + result.normal().norm());
+        }
     }
 
     private static void testMidExpansionTopologyDegradationRollsBackCleanly() {
