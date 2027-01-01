@@ -2868,6 +2868,9 @@ final class P12EntitlementTransactions {
     return resetGachaBoardAtomic(stateDao, characterId, oidProduct, eventId, null);
   }
 
+  private record GachaBoardResetState(
+      boolean exists, int boardSize, int resetCount, int maxResetCount) {}
+
   static boolean resetGachaBoardAtomic(
       P12WaveStateDao stateDao,
       int characterId,
@@ -2880,10 +2883,14 @@ final class P12EntitlementTransactions {
         || !P12MarketAudit.enforceRuntimeArbitrageGuard(stateDao)) {
       return false;
     }
-    P12GachaBoardService.ensureSchema(stateDao);
     String safeEventId =
         eventId == null || eventId.isBlank() ? P12GachaBoardService.DEFAULT_EVENT_ID : eventId.trim();
-    long now = System.currentTimeMillis();
+    long now = P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis());
+    if (!P12EventConfigStore.isEventActive(
+        stateDao, P12GachaBoardService.eventConfigKey(safeEventId), now)) {
+      return false;
+    }
+    P12GachaBoardService.ensureSchema(stateDao);
     try {
       return stateDao.runAtomic(
           true,
@@ -2907,6 +2914,11 @@ final class P12EntitlementTransactions {
         || !TradeModels.tableExists(connection, "game_character")) {
       throw new BusinessRejectionException("Economy tables unavailable");
     }
+    long txNow = P12EventConfigStore.monotonicNowMillis(Math.max(now, System.currentTimeMillis()));
+    String eventKey = P12GachaBoardService.eventConfigKey(eventId);
+    if (!P12EventConfigStore.isEventActiveInTx(connection, eventKey, txNow)) {
+      throw new BusinessRejectionException("Inactive or expired gacha event: " + eventId);
+    }
     CatalogOffer offer =
         P12EntitlementCatalogGuard.lookupDirectPurchaseGachaResetOffer(connection, oidProduct);
     if (offer == null || offer.base().price() <= 0L || !offer.base().cashCurrency()) {
@@ -2921,6 +2933,7 @@ final class P12EntitlementTransactions {
         P12EconomyService.OP_CASHSHOP_RESET_GACHA_BOARD,
         offer.base().productId(),
         offer);
+    GachaBoardResetState boardState = loadGachaBoardForResetInTx(connection, characterId, eventId);
     P12EntitlementCatalogGuard.consumeGlobalStockInTx(connection, offer);
     long cashAfter = deductCurrency(connection, buyer.accountId(), characterId, offer.base());
     recordGoldLedgerInTx(
@@ -2938,12 +2951,13 @@ final class P12EntitlementTransactions {
         offer.base().price(),
         cashAfter);
     incrementProgressionInTx(connection, characterId, "gacha_board_cash_reset", 1);
-    refreshGachaBoardRowInTx(connection, characterId, eventId, now);
+    refreshGachaBoardRowInTx(connection, characterId, eventId, boardState, txNow);
     return true;
   }
 
-  private static void refreshGachaBoardRowInTx(
-      Connection connection, int characterId, String eventId, long now) throws SQLException {
+  private static GachaBoardResetState loadGachaBoardForResetInTx(
+      Connection connection, int characterId, String eventId) throws SQLException {
+    boolean exists = false;
     int boardSize = P12GachaBoardService.DEFAULT_BOARD_SIZE;
     int resetCount = 0;
     int maxReset = P12GachaBoardService.DEFAULT_MAX_RESET_COUNT;
@@ -2955,34 +2969,65 @@ final class P12EntitlementTransactions {
       stmt.setString(2, eventId);
       try (ResultSet rows = stmt.executeQuery()) {
         if (rows.next()) {
+          exists = true;
           boardSize = Math.max(1, rows.getInt(1));
           resetCount = rows.getInt(2);
-          maxReset = Math.max(rows.getInt(3), resetCount + 1);
+          maxReset = rows.getInt(3);
         }
       }
     }
-    int nextReset = resetCount + 1;
+    if (maxReset <= 0 || resetCount < 0 || resetCount >= maxReset) {
+      throw new BusinessRejectionException("Gacha board reset limit reached");
+    }
+    return new GachaBoardResetState(exists, boardSize, resetCount, maxReset);
+  }
+
+  private static void refreshGachaBoardRowInTx(
+      Connection connection,
+      int characterId,
+      String eventId,
+      GachaBoardResetState boardState,
+      long now)
+      throws SQLException {
+    int nextReset = boardState.resetCount() + 1;
     P12GachaBoardService.BoardState fresh =
         P12GachaBoardCodec.buildShuffledBoard(
-            characterId, eventId, boardSize, nextReset, Math.max(maxReset, nextReset));
-    String upsertSql =
-        "INSERT INTO p12_gacha_board(character_id, event_id, board_size, opened_mask,"
-            + " grand_prize_mask, reset_count, max_reset_count, cell_rewards_json, updated_at)"
-            + " VALUES(?, ?, ?, 0, ?, ?, ?, ?, ?)"
-            + " ON CONFLICT(character_id, event_id) DO UPDATE SET"
-            + " opened_mask = 0, grand_prize_mask = excluded.grand_prize_mask,"
-            + " reset_count = excluded.reset_count, max_reset_count = excluded.max_reset_count,"
-            + " cell_rewards_json = excluded.cell_rewards_json, updated_at = excluded.updated_at";
-    try (PreparedStatement stmt = connection.prepareStatement(upsertSql)) {
-      stmt.setInt(1, characterId);
-      stmt.setString(2, eventId);
-      stmt.setInt(3, fresh.boardSize());
-      stmt.setInt(4, fresh.grandPrizeMask());
-      stmt.setInt(5, fresh.resetCount());
-      stmt.setInt(6, fresh.maxResetCount());
-      stmt.setString(7, P12GachaBoardCodec.encodeCellsJson(fresh.cells()));
-      stmt.setLong(8, now);
-      stmt.executeUpdate();
+            characterId, eventId, boardState.boardSize(), nextReset, boardState.maxResetCount());
+    String cellsJson = P12GachaBoardCodec.encodeCellsJson(fresh.cells());
+    if (!boardState.exists()) {
+      String insertSql =
+          "INSERT OR IGNORE INTO p12_gacha_board(character_id, event_id, board_size, opened_mask,"
+              + " grand_prize_mask, reset_count, max_reset_count, cell_rewards_json, updated_at)"
+              + " VALUES(?, ?, ?, 0, ?, ?, ?, ?, ?)";
+      try (PreparedStatement stmt = connection.prepareStatement(insertSql)) {
+        stmt.setInt(1, characterId);
+        stmt.setString(2, eventId);
+        stmt.setInt(3, fresh.boardSize());
+        stmt.setInt(4, fresh.grandPrizeMask());
+        stmt.setInt(5, fresh.resetCount());
+        stmt.setInt(6, fresh.maxResetCount());
+        stmt.setString(7, cellsJson);
+        stmt.setLong(8, now);
+        if (stmt.executeUpdate() != 1) {
+          throw new BusinessRejectionException("Gacha board initialization conflict");
+        }
+      }
+      return;
+    }
+    String updateSql =
+        "UPDATE p12_gacha_board SET opened_mask = 0, grand_prize_mask = ?,"
+            + " reset_count = reset_count + 1, cell_rewards_json = ?, updated_at = ?"
+            + " WHERE character_id = ? AND event_id = ?"
+            + " AND reset_count < max_reset_count AND max_reset_count > 0";
+    try (PreparedStatement stmt = connection.prepareStatement(updateSql)) {
+      stmt.setInt(1, fresh.grandPrizeMask());
+      stmt.setString(2, cellsJson);
+      stmt.setLong(3, now);
+      stmt.setInt(4, characterId);
+      stmt.setString(5, eventId);
+      if (stmt.executeUpdate() != 1) {
+        throw new BusinessRejectionException("Gacha board reset limit reached");
+      }
     }
   }
 }
