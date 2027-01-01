@@ -678,7 +678,9 @@ public final class FairPlayValidatorRegression {
   private static void verifyHardeningBypassAndJitterRegressions() throws Exception {
     verifyClockRollbackAndAlternatingBypass();
     verifyGravityAndStationaryClimbHardening();
+    verifyMicroStepFlightAndFlatJitterHardening();
     verifyRecoverySplitAndMpBatchHardening();
+    verifyRecoveryRingBufferPaddingHardening();
     verifyCooldownJitterToleranceNoFalseBan();
     verifyAdversarialBypassesAndCooldownJitter();
   }
@@ -828,6 +830,95 @@ public final class FairPlayValidatorRegression {
     check(speedSignal.kind() == SPEED, "Case 2E 2000 u/s 平面加速持续触发 SPEED");
   }
 
+  private static void verifyMicroStepFlightAndFlatJitterHardening() {
+    // 原地 dy=+0.04f 微步浮空不再抬升 lastGroundedY，应在到达 y=279.99 前触发 FLIGHT
+    Session microSession = new Session("fp-microstep-flight", null, null);
+    microSession.characterId(9011);
+    microSession.account("microstep_tester");
+    microSession.playerSerial(9011);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, microSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "微步浮空基线位置通过");
+      Signal hit = Signal.OK;
+      float lastY = 0f;
+      for (int i = 1; i <= 5000; i++) {
+        lastY = i * 0.04f;
+        hit =
+            FairPlayReportBridge.checkPosition(
+                null, microSession, new float[] {0f, lastY, 0f}, 1000L + i * 16L);
+        if (!hit.allowedEvent()) {
+          break;
+        }
+      }
+      check(hit.kind() == FLIGHT && lastY < 200.0f, "原地 dy=+0.04f 微步浮空触发 FLIGHT, y=" + lastY);
+    } finally {
+      FairPlayReportBridge.clear(microSession);
+    }
+
+    // 交替 +0.25f / 0.0f 原地停顿爬升同样无法抬升 lastGroundedY 并触发 FLIGHT
+    Session altSession = new Session("fp-altstep-flight", null, null);
+    altSession.characterId(9012);
+    altSession.account("altstep_tester");
+    altSession.playerSerial(9012);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, altSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "交替爬升基线通过");
+      Signal hit = Signal.OK;
+      for (int i = 1; i <= 1000; i++) {
+        float y = i * 0.25f;
+        hit =
+            FairPlayReportBridge.checkPosition(
+                null, altSession, new float[] {0f, y, 0f}, 1000L + i * 32L);
+        if (!hit.allowedEvent()) {
+          break;
+        }
+        hit =
+            FairPlayReportBridge.checkPosition(
+                null, altSession, new float[] {0f, y, 0f}, 1016L + i * 32L);
+        if (!hit.allowedEvent()) {
+          break;
+        }
+      }
+      check(hit.kind() == FLIGHT, "交替 +0.25f/0.0f 原地爬升触发 FLIGHT");
+    } finally {
+      FairPlayReportBridge.clear(altSession);
+    }
+
+    // 对照：平地微小抖动（+0.01f / 0f）与合法缓坡（planar >= dy * 2.0）不误报
+    Session controlSession = new Session("fp-flat-jitter-control", null, null);
+    controlSession.characterId(9013);
+    controlSession.account("flat_jitter_tester");
+    controlSession.playerSerial(9013);
+    try {
+      check(
+          FairPlayReportBridge.checkPosition(null, controlSession, new float[] {0f, 0f, 0f}, 1000L)
+              .allowedEvent(),
+          "平地微抖对照基线通过");
+      for (int i = 1; i <= 200; i++) {
+        float jitterY = (i % 2 == 1) ? 0.01f : 0.0f;
+        Signal s =
+            FairPlayReportBridge.checkPosition(
+                null, controlSession, new float[] {i * 0.5f, jitterY, 0f}, 1000L + i * 16L);
+        check(s.allowedEvent(), "平地微小抖动不应误报 step=" + i);
+      }
+      for (int i = 1; i <= 100; i++) {
+        Signal s =
+            FairPlayReportBridge.checkPosition(
+                null,
+                controlSession,
+                new float[] {100f + i * 0.5f, i * 0.04f, 0f},
+                5000L + i * 16L);
+        check(s.allowedEvent(), "合法缓坡 planar>=dy*2 不应误报 step=" + i);
+      }
+    } finally {
+      FairPlayReportBridge.clear(controlSession);
+    }
+  }
+
   private static void verifyRecoverySplitAndMpBatchHardening() throws Exception {
     String prevEnforce = System.getProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP);
     Session session = new Session("fp-case3ab-recovery", null, null);
@@ -866,6 +957,61 @@ public final class FairPlayValidatorRegression {
       } else {
         System.setProperty(FairPlayReportBridge.ENFORCE_REPORTS_PROP, prevEnforce);
       }
+    }
+  }
+
+  private static void verifyRecoveryRingBufferPaddingHardening() {
+    Session session = new Session("fp-recovery-padding", null, null);
+    session.characterId(9014);
+    session.account("recovery_padding_tester");
+    session.playerSerial(9014);
+    session.actorStatusValues(Map.of("MaxHp", 10_000.0, "MaxMp", 10_000.0));
+    session.combatPlayerHp(1_000.0);
+    session.combatPlayerMp(1_000.0);
+    try {
+      // HP：+5000 后紧跟 64 个 +1 填充包，再发 +5000 必须触发 HP 拦截
+      check(
+          FairPlayReportBridge.checkHeal(null, session, 9014L, 5000L, false).allowedEvent(),
+          "HP 填充绕过首包 +5000 通过");
+      for (int i = 0; i < 64; i++) {
+        check(
+            FairPlayReportBridge.checkHeal(null, session, 9014L, 1L, false).allowedEvent(),
+            "HP 填充微包 +1 通过 #" + i);
+      }
+      Signal hpBurst = FairPlayReportBridge.checkHeal(null, session, 9014L, 5000L, false);
+      check(hpBurst.kind() == HP, "HP 64x+1 填充后第二包 +5000 触发 HP 拦截");
+
+      // MP：+5000 后紧跟 64 个 +1 填充包，再发 +5000 必须触发 RESOURCE 拦截
+      check(
+          FairPlayReportBridge.checkMpDelta(null, session, 9014, 5000).allowedEvent(),
+          "MP 填充绕过首包 +5000 通过");
+      for (int i = 0; i < 64; i++) {
+        check(
+            FairPlayReportBridge.checkMpDelta(null, session, 9014, 1).allowedEvent(),
+            "MP 填充微包 +1 通过 #" + i);
+      }
+      Signal mpBurst = FairPlayReportBridge.checkMpDelta(null, session, 9014, 5000);
+      check(mpBurst.kind() == RESOURCE, "MP 64x+1 填充后第二包 +5000 触发 RESOURCE 拦截");
+    } finally {
+      FairPlayReportBridge.clear(session);
+    }
+
+    // 对照：合法高频持续小额治疗（100x +5 = 5% MaxHp）不误报
+    Session hotSession = new Session("fp-recovery-hot-control", null, null);
+    hotSession.characterId(9015);
+    hotSession.account("recovery_hot_tester");
+    hotSession.playerSerial(9015);
+    hotSession.actorStatusValues(Map.of("MaxHp", 10_000.0, "MaxMp", 10_000.0));
+    hotSession.combatPlayerHp(1_000.0);
+    hotSession.combatPlayerMp(1_000.0);
+    try {
+      for (int i = 0; i < 100; i++) {
+        check(
+            FairPlayReportBridge.checkHeal(null, hotSession, 9015L, 5L, false).allowedEvent(),
+            "合法高频持续治疗 +5 不应误报 #" + i);
+      }
+    } finally {
+      FairPlayReportBridge.clear(hotSession);
     }
   }
 
