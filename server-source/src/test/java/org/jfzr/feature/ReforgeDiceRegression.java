@@ -158,6 +158,8 @@ public final class ReforgeDiceRegression {
       online.characterId(101);
       online.playerSerial(10001);
       online.account("DiceTester1");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
 
       List<Packet> buyReplies = new ArrayList<>();
       byte[] emptyEnvelope = wrapNativeEnvelope(OP_BUY_GOLD_INFO, new byte[0], 1);
@@ -357,6 +359,8 @@ public final class ReforgeDiceRegression {
       online.characterId(101);
       online.playerSerial(10001);
       online.account("DiceTester1");
+      online.villageEntry(true);
+      online.combatPlayerHp(100.0);
       byte[] badCrc = new PacketWriter().u32(0).u32(19).u64(1001L).u8(1).u16(0x1234).toByteArray();
       assertMalformed0xC843Rejected(db, online, badCrc, "online invalid CRC 0xC843");
     } finally {
@@ -768,6 +772,10 @@ public final class ReforgeDiceRegression {
         online.characterId(101);
         online.playerSerial(10001);
         online.account("DiceTester1");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        ctx.sessions().add(online);
+        ctx.sessions().claimAccountOwnership(online);
         byte[] body = new PacketWriter().u32(0).u32(19).u64(1001L).toByteArray();
 
         // 1. Cross-slot deduction: slot 0 (1->deleted) + slot 1 (3->1) emits 2 60812 frames + 9317

@@ -482,7 +482,7 @@ public final class EnchantService {
       ps.setLong(1, inventoryId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          throw new IllegalStateException("Item is market-escrowed and read-only: " + inventoryId);
+          throw new SQLException("Item is market-escrowed and read-only: " + inventoryId);
         }
       }
     }
