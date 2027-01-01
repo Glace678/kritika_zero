@@ -22,11 +22,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.feature.WriteTxn;
 
 public final class ExplorationEffectCatalogService {
+  private static final AtomicLong SAVEPOINT_SEQ = new AtomicLong();
   private static final String SUFFIX = ".effectInfo";
   private static final Pattern EFFECT_REF =
       Pattern.compile("([A-Za-z0-9_./\\\\-]+\\.effectInfo)", Pattern.CASE_INSENSITIVE);
@@ -231,16 +233,81 @@ public final class ExplorationEffectCatalogService {
       throw new IllegalArgumentException("Invalid exploration unlock progress parameters");
     }
     String key = entryKey.strip();
-    if (conn.getAutoCommit()) {
-      try (WriteTxn txn = WriteTxn.withFiveSecondWait(conn)) {
-        ensureUnlockSchema(conn);
-        UnlockProgress updated = upsertUnlockProgress(conn, characterId, key, delta, target, nowMs);
-        txn.commit();
-        return updated;
-      }
+    return inWriteTxn(conn, () -> {
+      ensureUnlockSchema(conn);
+      return upsertUnlockProgress(conn, characterId, key, delta, target, nowMs);
+    });
+  }
+
+  @FunctionalInterface
+  private interface SqlAction<T> {
+    T run() throws SQLException;
+  }
+
+  private <T> T inWriteTxn(Connection conn, SqlAction<T> action) throws SQLException {
+    if (!conn.getAutoCommit()) {
+      return runInSavepoint(conn, action);
     }
-    ensureUnlockSchema(conn);
-    return upsertUnlockProgress(conn, characterId, key, delta, target, nowMs);
+    WriteTxn tx = tryBeginWriteTxn(conn);
+    if (tx == null) {
+      return runInSavepoint(conn, action);
+    }
+    try (tx) {
+      T result = action.run();
+      tx.commit();
+      return result;
+    }
+  }
+
+  private static WriteTxn tryBeginWriteTxn(Connection conn) throws SQLException {
+    try {
+      return WriteTxn.withFiveSecondWait(conn);
+    } catch (SQLException e) {
+      if (isAlreadyInTransaction(e)) {
+        return null;
+      }
+      throw e;
+    }
+  }
+
+  private static boolean isAlreadyInTransaction(SQLException e) {
+    String message = e.getMessage();
+    return message != null
+        && message.toLowerCase(Locale.ROOT)
+            .contains("cannot start a transaction within a transaction");
+  }
+
+  private static <T> T runInSavepoint(Connection conn, SqlAction<T> action) throws SQLException {
+    String savepoint = "exp_sp_" + SAVEPOINT_SEQ.incrementAndGet();
+    execSql(conn, "SAVEPOINT " + savepoint);
+    boolean committed = false;
+    try {
+      T result = action.run();
+      execSql(conn, "RELEASE SAVEPOINT " + savepoint);
+      committed = true;
+      return result;
+    } catch (Throwable t) {
+      if (!committed) {
+        rollbackAndReleaseSavepoint(conn, savepoint, t);
+      }
+      throw t;
+    }
+  }
+
+  private static void rollbackAndReleaseSavepoint(
+      Connection conn, String savepoint, Throwable primary) {
+    try {
+      execSql(conn, "ROLLBACK TO SAVEPOINT " + savepoint);
+      execSql(conn, "RELEASE SAVEPOINT " + savepoint);
+    } catch (SQLException rollbackError) {
+      primary.addSuppressed(rollbackError);
+    }
+  }
+
+  private static void execSql(Connection conn, String sql) throws SQLException {
+    try (var st = conn.createStatement()) {
+      st.execute(sql);
+    }
   }
 
   private UnlockProgress upsertUnlockProgress(
