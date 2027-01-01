@@ -6,6 +6,7 @@
 package org.jfzr.forensics;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -15,6 +16,14 @@ import org.jfzr.forensics.L119ForensicsModels.ActionEvent;
 
 final class L119AccountProfileExtractor {
   private static final int FFT_BINS = 256;
+  private static final int MIN_FFT_WINDOW_EVENTS = 8;
+  private static final int MIN_FFT_OCCUPIED_BINS = 4;
+  private static final long MAX_ACTIVE_IAI_MS = 300_000L;
+  private static final long FAST_STEP_THRESHOLD_MS = 1_500L;
+  private static final long MEDIUM_STEP_THRESHOLD_MS = 10_000L;
+  private static final long STEP_FAST_MS = 100L;
+  private static final long STEP_MEDIUM_MS = 1_000L;
+  private static final long STEP_SLOW_MS = 10_000L;
   private static final double ACTIVE_HOUR_RATIO_FLOOR = 0.05;
   private static final double ACTIVE_HOUR_ABS_FLOOR = 0.01;
   private static final Comparator<ActionEvent> EVENT_ORDER =
@@ -118,36 +127,109 @@ final class L119AccountProfileExtractor {
     return entropy;
   }
 
+  private record WindowBounds(int left, int right) {}
+
   private static double computeFftPeakRatio(List<ActionEvent> sorted) {
-    if (sorted.size() < 8) {
+    if (sorted.size() < MIN_FFT_WINDOW_EVENTS) {
       return 0.0;
     }
-    long minTs = sorted.getFirst().timestampMs();
-    long maxTs = sorted.getLast().timestampMs();
-    long span = maxTs - minTs;
-    if (span <= 0L) {
+    long stepMs = selectAdaptiveStepMs(sorted);
+    long spanMs = (long) FFT_BINS * stepMs;
+    WindowBounds bounds = selectDensestWindowBounds(sorted, spanMs);
+    if (bounds.right() - bounds.left() < MIN_FFT_WINDOW_EVENTS) {
       return 0.0;
     }
+    long firstTs = sorted.get(bounds.left()).timestampMs();
+    long lastTs = sorted.get(bounds.right() - 1).timestampMs();
+    long clusterSpanMs = Math.max(0L, lastTs - firstTs);
+    long windowStartMs = firstTs - Math.max(0L, spanMs - clusterSpanMs) / 2L;
     double[] re = new double[FFT_BINS];
     double[] im = new double[FFT_BINS];
-    for (ActionEvent event : sorted) {
-      int bin = (int) (((event.timestampMs() - minTs) * (FFT_BINS - 1)) / span);
-      re[bin] += 1.0;
+    int occupiedBins = populateCenteredBins(sorted, bounds, windowStartMs, stepMs, re);
+    if (occupiedBins < MIN_FFT_OCCUPIED_BINS) {
+      return 0.0;
     }
-    removeMean(re);
+    removeDcAndApplyHannWindow(re);
     fftRadix2(re, im);
     return spectrumPeakRatio(re, im);
   }
 
-  private static void removeMean(double[] signal) {
+  private static long selectAdaptiveStepMs(List<ActionEvent> sorted) {
+    long[] activeDeltas = new long[sorted.size() - 1];
+    int activeCount = 0;
+    for (int i = 1; i < sorted.size(); i++) {
+      long delta = sorted.get(i).timestampMs() - sorted.get(i - 1).timestampMs();
+      if (delta > 0L && delta <= MAX_ACTIVE_IAI_MS) {
+        activeDeltas[activeCount++] = delta;
+      }
+    }
+    if (activeCount == 0) {
+      return STEP_SLOW_MS;
+    }
+    Arrays.sort(activeDeltas, 0, activeCount);
+    long medianActiveIaiMs = activeDeltas[activeCount / 2];
+    if (medianActiveIaiMs < FAST_STEP_THRESHOLD_MS) {
+      return STEP_FAST_MS;
+    }
+    if (medianActiveIaiMs < MEDIUM_STEP_THRESHOLD_MS) {
+      return STEP_MEDIUM_MS;
+    }
+    return STEP_SLOW_MS;
+  }
+
+  private static WindowBounds selectDensestWindowBounds(List<ActionEvent> sorted, long spanMs) {
+    int bestLeft = 0;
+    int bestRight = 0;
+    int right = 0;
+    for (int left = 0; left < sorted.size(); left++) {
+      long limit = sorted.get(left).timestampMs() + spanMs;
+      while (right < sorted.size() && sorted.get(right).timestampMs() < limit) {
+        right++;
+      }
+      if (right - left > bestRight - bestLeft) {
+        bestLeft = left;
+        bestRight = right;
+      }
+    }
+    return new WindowBounds(bestLeft, bestRight);
+  }
+
+  private static int populateCenteredBins(
+      List<ActionEvent> sorted, WindowBounds bounds, long windowStartMs, long stepMs, double[] re) {
+    int occupiedBins = 0;
+    for (int i = bounds.left(); i < bounds.right(); i++) {
+      long offset = sorted.get(i).timestampMs() - windowStartMs;
+      long bin = offset / stepMs;
+      if (offset >= 0L && bin < FFT_BINS) {
+        int idx = (int) bin;
+        if (re[idx] == 0.0) {
+          occupiedBins++;
+        }
+        re[idx] += 1.0;
+      }
+    }
+    return occupiedBins;
+  }
+
+  private static void removeDcAndApplyHannWindow(double[] signal) {
+    double mean = computeMean(signal);
+    int n = signal.length;
+    for (int i = 0; i < n; i++) {
+      double hann = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * (i + 0.5) / n));
+      signal[i] = (signal[i] - mean) * hann;
+    }
+    double windowedMean = computeMean(signal);
+    for (int i = 0; i < n; i++) {
+      signal[i] -= windowedMean;
+    }
+  }
+
+  private static double computeMean(double[] signal) {
     double sum = 0.0;
     for (double v : signal) {
       sum += v;
     }
-    double mean = sum / signal.length;
-    for (int i = 0; i < signal.length; i++) {
-      signal[i] -= mean;
-    }
+    return sum / signal.length;
   }
 
   private static void fftRadix2(double[] re, double[] im) {

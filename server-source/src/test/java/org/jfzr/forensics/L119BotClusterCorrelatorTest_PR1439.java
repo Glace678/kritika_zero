@@ -27,6 +27,7 @@ public final class L119BotClusterCorrelatorTest_PR1439 {
     testHardGateRejectsSubnetDeviceTransferOnly();
     testLouvainSplitsBridgedStudios();
     testBucketBoundaryCaptures76msAcrossTwoBuckets();
+    testEightHourShiftStudioWithTwentyHourOutlierLogin();
     testSmallAndEmptyInputs();
     System.out.println("PASS L119BotClusterCorrelatorTest_PR1439 (" + assertions + " assertions)");
   }
@@ -265,6 +266,42 @@ public final class L119BotClusterCorrelatorTest_PR1439 {
     assertTrue(
         reports.size() == 1 && reports.getFirst().members().size() == 3,
         "40ms bucket index must capture 76ms pairs spanning bucket b and b+2");
+  }
+
+  private static void testEightHourShiftStudioWithTwentyHourOutlierLogin() {
+    Random rng = new Random(11920L);
+    long shiftStartMs = BASE_EPOCH_MS + 24L * 3_600_000L;
+    long outlierLoginMs = shiftStartMs - 20L * 3_600_000L;
+    double[] eightHourShift = generateHourlyPattern(new Random(11921L), 8, 8);
+    List<AccountTelemetry> base = new ArrayList<>(20);
+    List<AccountTelemetry> withOutlier = new ArrayList<>(20);
+    List<TransferEdge> transfers = new ArrayList<>(19);
+    addBotStudio(base, transfers, new HashSet<>(), rng, "shift8h", 20, "10.88.1.0/24",
+        "dev_shift", shiftStartMs, 45_000L, 30, "stage_shift_01");
+    for (int i = 0; i < base.size(); i++) {
+      AccountTelemetry acc = base.get(i);
+      base.set(i, new AccountTelemetry(
+          acc.accountId(), acc.subnetCidr(), acc.deviceHash(), acc.events(), eightHourShift.clone()));
+      List<ActionEvent> events = new ArrayList<>(acc.events().size() + 1);
+      events.add(new ActionEvent(outlierLoginMs + i * 1_000L, ActionType.LOGIN, "login_gate"));
+      events.addAll(acc.events());
+      withOutlier.add(new AccountTelemetry(
+          acc.accountId(), acc.subnetCidr(), acc.deviceHash(), events, eightHourShift.clone()));
+    }
+
+    L119BotClusterCorrelator correlator = new L119BotClusterCorrelator();
+    List<BotClusterReport> baseReports = correlator.correlate(base, transfers);
+    List<BotClusterReport> outlierReports = correlator.correlate(withOutlier, transfers);
+    assertTrue(baseReports.size() == 1 && baseReports.getFirst().members().size() == 20,
+        "无离群登录基线 8 小时轮班工作室应 20/20 完整召回");
+    assertTrue(outlierReports.size() == 1 && outlierReports.getFirst().members().size() == 20,
+        "追加 20 小时前离群 LOGIN 后应仍检出 1 集群且 20/20 完整召回");
+    double baseFft = baseReports.getFirst().explainableFeatures().get("avgFftPeakRatio");
+    double outlierFft = outlierReports.getFirst().explainableFeatures().get("avgFftPeakRatio");
+    assertTrue(outlierFft > 15.0,
+        "8 小时轮班工作室追加 20h 前离群 LOGIN 后 avgFftPeakRatio 应 > 15.0，实际: " + outlierFft);
+    assertTrue(Math.abs(outlierFft - baseFft) < 1e-6,
+        "20h 前离群 LOGIN 不应破坏 avgFftPeakRatio，baseline=" + baseFft + ", outlier=" + outlierFft);
   }
 
   private static void testSmallAndEmptyInputs() {
