@@ -1597,7 +1597,7 @@ public final class PartyRuntimeService implements AutoCloseable {
     p.enterWaiting = true;
     p.enterWaitingStartedAtNs = nowNs;
     p.parallelMazeStep = parallelMazeStep;
-    EnterCompletion completed = tryCompleteEnterWaitingLocked(p);
+    EnterCompletion completed = tryCompleteEnterWaitingLocked(p, precomputed);
     PartySnapshot snap = completed != null && completed.party() != null ? completed.party() : p.snapshot();
     return new StartEnterOutcome(snap, pruned, completed, null, false, p.serial);
   }
@@ -2100,6 +2100,11 @@ public final class PartyRuntimeService implements AutoCloseable {
   }
 
   private EnterCompletion tryCompleteEnterWaitingLocked(MutableParty p) {
+    return tryCompleteEnterWaitingLocked(p, Map.of());
+  }
+
+  private EnterCompletion tryCompleteEnterWaitingLocked(
+      MutableParty p, Map<Integer, MemberMazeEligibility> precomputed) {
     if (!p.enterWaiting || p.members.isEmpty()) {
       return null;
     }
@@ -2128,7 +2133,7 @@ public final class PartyRuntimeService implements AutoCloseable {
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, false);
     }
     if (!validateAllMembersForEnterLocked(p)
-        || validateMazeEntryLocked(p, p.parallelMazeStep, Map.of()) != null
+        || validateMazeEntryLocked(p, p.parallelMazeStep, precomputed) != null
         || validateAllMembersEntryPrereqsLocked(p, p.parallelMazeStep) != null) {
       resetEnterWaitingLocked(p);
       return new EnterCompletion(p.snapshot(), null, pruned, leaderChanged, true);

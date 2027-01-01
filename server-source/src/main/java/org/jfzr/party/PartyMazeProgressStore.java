@@ -60,6 +60,8 @@ public final class PartyMazeProgressStore {
     }
   }
 
+  private record LoadOutcome(int step, boolean cacheable) {}
+
   public int maxUnlockedStep(int characterId, StageReferences.Maze maze) {
     int baseline = ParallelMazeRules.initialUnlockedStep(maze);
     if (characterId <= 0) {
@@ -69,9 +71,11 @@ public final class PartyMazeProgressStore {
     if (cached != null) {
       return Math.max(baseline, cached);
     }
-    int persisted = loadFromDatabase(characterId, baseline);
-    int resolved = Math.max(baseline, persisted);
-    cache.put(characterId, resolved);
+    LoadOutcome outcome = loadFromDatabase(characterId, baseline);
+    int resolved = Math.max(baseline, outcome.step());
+    if (outcome.cacheable()) {
+      return cache.merge(characterId, resolved, Math::max);
+    }
     return resolved;
   }
 
@@ -92,9 +96,9 @@ public final class PartyMazeProgressStore {
     return cache.getOrDefault(characterId, updated);
   }
 
-  private int loadFromDatabase(int characterId, int baseline) {
+  private LoadOutcome loadFromDatabase(int characterId, int baseline) {
     if (database == null) {
-      return baseline;
+      return new LoadOutcome(baseline, true);
     }
     if (!database.isReadOnlySnapshot()) {
       ensureSchema();
@@ -104,13 +108,14 @@ public final class PartyMazeProgressStore {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
-          return Math.max(baseline, rs.getInt(1));
+          return new LoadOutcome(Math.max(baseline, rs.getInt(1)), true);
         }
       }
+      return new LoadOutcome(baseline, true);
     } catch (SQLException | RuntimeException ex) {
       log.warn("[party-maze] progress lookup failed char={}: {}", characterId, ex.getMessage());
+      return new LoadOutcome(baseline, false);
     }
-    return baseline;
   }
 
   private void persistStep(int characterId, int maxUnlockedStep, long nowMs) {
