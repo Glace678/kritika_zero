@@ -7,6 +7,7 @@ package org.jfzr.expansion.l007;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
+import org.jfzr.pvp.PartyMiniGameBroadcaster;
 import org.jfzr.pvp.PartyMiniGameService;
 import org.jfzr.session.Session;
 import org.slf4j.Logger;
@@ -32,11 +33,20 @@ public final class L007PartyMiniGameBootstrap {
   }
 
   public static InstallReport install(GameContext ctx, P12WaveStateDao dao) {
-    return install(ctx, dao, DEFAULT_TIMEOUT_POLL_MS, System.currentTimeMillis());
+    return install(ctx, dao, DEFAULT_TIMEOUT_POLL_MS, System.currentTimeMillis(), false);
   }
 
   public static InstallReport install(
       GameContext ctx, P12WaveStateDao dao, long timeoutPollIntervalMs, long nowMillis) {
+    return install(ctx, dao, timeoutPollIntervalMs, nowMillis, false);
+  }
+
+  public static InstallReport install(
+      GameContext ctx,
+      P12WaveStateDao dao,
+      long timeoutPollIntervalMs,
+      long nowMillis,
+      boolean enableTileRewardPushHook) {
     if (ctx == null || dao == null) {
       throw new IllegalArgumentException("GameContext and P12WaveStateDao must not be null");
     }
@@ -46,19 +56,25 @@ public final class L007PartyMiniGameBootstrap {
         return InstallReport.alreadyInstalled(safeInterval);
       }
       L007EscapePenaltyLedger.ensureSchema(dao);
+      L007EasterEggSettlementCommitter.ensureSchema(dao);
       int cleaned = PartyMiniGameService.cleanupStaleMatchesOnStartup(dao, nowMillis);
       PartyMiniGameService.bindSessionWalletSync(ctx);
       PartyMiniGameService.bindOnlineSessionChecker(ctx);
-      PartyMiniGameService.setTileRewardPushHook(
-          (matchId, characterId, grant, packet) ->
-              deliverTileReward(ctx, matchId, characterId, grant, packet));
+      if (enableTileRewardPushHook) {
+        PartyMiniGameService.setTileRewardPushHook(
+            (matchId, characterId, grant, packet) ->
+                deliverTileReward(ctx, matchId, characterId, grant, packet));
+      } else {
+        PartyMiniGameService.setTileRewardPushHook(null);
+      }
       PartyMiniGameService.startTimeoutScheduler(dao, safeInterval);
       lastCleanedStaleMatches = cleaned;
       installed = true;
       log.info(
-          "[L007-minigame] bootstrap installed: staleCleaned={} pollMs={}",
+          "[L007-minigame] bootstrap installed: staleCleaned={} pollMs={} tilePushHook={}",
           cleaned,
-          safeInterval);
+          safeInterval,
+          enableTileRewardPushHook);
       return new InstallReport(true, cleaned, safeInterval);
     }
   }
@@ -89,15 +105,19 @@ public final class L007PartyMiniGameBootstrap {
       int characterId,
       PartyMiniGameService.TileRewardGrant grant,
       Packet packet) {
-    Session target = findOnlineSession(ctx, characterId);
-    if (target == null) {
-      return;
-    }
     Packet outgoing = packet != null ? packet : PartyMiniGameService.buildTileRewardPacket(grant);
     if (outgoing == null) {
       return;
     }
-    ctx.sendPacket(target, outgoing);
+    if (PartyMiniGameBroadcaster.hasRoom(matchId)) {
+      PartyMiniGameBroadcaster.broadcastToAll(matchId, outgoing);
+    } else {
+      Session target = findOnlineSession(ctx, characterId);
+      if (target == null) {
+        return;
+      }
+      ctx.sendPacket(target, outgoing);
+    }
     log.debug(
         "[L007-minigame] pushed tile reward 0x76AE match={} char={} item={}",
         matchId,
