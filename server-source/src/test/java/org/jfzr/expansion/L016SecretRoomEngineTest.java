@@ -25,6 +25,7 @@ import org.jfzr.handler.GameHandler;
 import org.jfzr.protocol.GroundLootCodec;
 import org.jfzr.protocol.NpcSpawnCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -98,10 +99,13 @@ public final class L016SecretRoomEngineTest {
 
     Packet p43d1 = res.outboundPackets().get(1);
     check(p43d1.opcode() == L016ProtocolCodec.OP_ENABLE_WARP_GATE, "Second packet 0x43D1");
+    check(p43d1.body().length == 4, "0x43D1 payload must be 4 bytes");
     check(
-        L016ProtocolCodec.decodeEnableWarpGate(p43d1.body())
-            == L016StageEasterEggCatalog.FIXTURE_DOOR_GATE_ID,
-        "0x43D1 must encode exact door warp gate id");
+        L016ProtocolCodec.decodeEnableWarpGate(p43d1.body()) == StageCombatState.WARP_GATE_RESULT,
+        "0x43D1 must encode Result=0 (WARP_GATE_RESULT), not warpGateId");
+    check(
+        engine.runState().isGateUnlocked(runKey, L016StageEasterEggCatalog.FIXTURE_DOOR_GATE_ID),
+        "SharedRunState must track unlocked door warpGateId on server side");
 
     EngineResult passThrough =
         engine.onVerifiedPosition(
@@ -159,10 +163,13 @@ public final class L016SecretRoomEngineTest {
     check(destroyed.accepted() && destroyed.outboundPackets().size() == 1, "Statue break emits 0x43D1");
     Packet gatePkt = destroyed.outboundPackets().get(0);
     check(gatePkt.opcode() == L016ProtocolCodec.OP_ENABLE_WARP_GATE, "Gate unlock opcode 0x43D1");
+    check(gatePkt.body().length == 4, "Statue 0x43D1 payload must be 4 bytes");
     check(
-        L016ProtocolCodec.decodeEnableWarpGate(gatePkt.body())
-            == L016StageEasterEggCatalog.FIXTURE_HIDDEN_WARP_GATE_ID,
-        "Gate id must match hidden secret warp gate");
+        L016ProtocolCodec.decodeEnableWarpGate(gatePkt.body()) == StageCombatState.WARP_GATE_RESULT,
+        "Statue 0x43D1 must encode Result=0 (WARP_GATE_RESULT), not hiddenWarpGateId");
+    check(
+        engine.runState().isGateUnlocked(runKey, L016StageEasterEggCatalog.FIXTURE_HIDDEN_WARP_GATE_ID),
+        "SharedRunState must track unlocked hiddenWarpGateId on server side");
 
     EngineResult allowedEnter =
         engine.onSectorChangeAttempt(
@@ -187,22 +194,41 @@ public final class L016SecretRoomEngineTest {
             L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
             L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
             L016StageEasterEggCatalog.FIXTURE_INTRUSION_ID);
-    check(first.accepted() && first.outboundPackets().size() == 2, "Intrusion emits 0x1DFB + 0x6D54");
+    check(
+        first.accepted() && first.outboundPackets().size() == 3,
+        "Intrusion emits 0x31F1(0) + 0x1DFB + 0x6D54");
 
-    Packet p1dfb = first.outboundPackets().get(0);
-    check(p1dfb.opcode() == L016ProtocolCodec.OP_NOTIFY_INTRUSION, "First packet must be 0x1DFB");
+    Packet p31f1 = first.outboundPackets().get(0);
+    check(
+        p31f1.opcode() == L016ProtocolCodec.OP_INTRUSION_NPC_POP_RESULT,
+        "First packet must be 0x31F1");
+    check(p31f1.body().length == 4, "0x31F1 payload must be 4-byte LE i32");
+    check(
+        L016ProtocolCodec.decodeIntrusionNpcPopResult(p31f1.body()) == 0,
+        "0x31F1 accepted result must be 0");
+
+    Packet p1dfb = first.outboundPackets().get(1);
+    check(p1dfb.opcode() == L016ProtocolCodec.OP_NOTIFY_INTRUSION, "Second packet must be 0x1DFB");
     check(p1dfb.body().length == 4, "0x1DFB payload must be 4-byte LE i32");
     int expectedHash = L016ProtocolCodec.hashIntrusionId(L016StageEasterEggCatalog.FIXTURE_INTRUSION_ID);
     check(
         L016ProtocolCodec.decodeNotifyIntrusion(p1dfb.body()) == expectedHash,
         "0x1DFB hash must roundtrip");
 
-    Packet p6d54 = first.outboundPackets().get(1);
-    check(p6d54.opcode() == L016ProtocolCodec.OP_CREATE_NPC, "Second packet must be 0x6D54");
+    Packet p6d54 = first.outboundPackets().get(2);
+    check(p6d54.opcode() == L016ProtocolCodec.OP_CREATE_NPC, "Third packet must be 0x6D54");
     var decodedNpc = NpcSpawnCodec.decodeCreateNpc(p6d54.body()).value();
     check(
         decodedNpc.flags().intrusionNpcDropItem(),
         "0x6D54 intrusion NPC must set intrusionNpcDropItem=true");
+    int registeredSerial = decodedNpc.serial();
+    check(
+        session.stageRoom().combat().intrusionNpcs().containsKey(registeredSerial),
+        "Active StageRoom combat state must register intrusion NPC serial");
+    check(
+        L016StageEasterEggCatalog.FIXTURE_INTRUSION_NPC_ID.equals(
+            session.stageRoom().combat().intrusionNpcs().get(registeredSerial)),
+        "StageCombatState.intrusionNpcs must map registered serial to rule npcId");
 
     EngineResult replay =
         engine.onIntrusionRequest(
@@ -212,7 +238,16 @@ public final class L016SecretRoomEngineTest {
             L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
             L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
             L016StageEasterEggCatalog.FIXTURE_INTRUSION_ID);
-    check(!replay.accepted() && replay.outboundPackets().isEmpty(), "2nd intrusion trigger rejected");
+    check(
+        !replay.accepted() && replay.outboundPackets().size() == 1,
+        "2nd intrusion trigger rejected with 0x31F1(1)");
+    Packet rejectPkt = replay.outboundPackets().get(0);
+    check(
+        rejectPkt.opcode() == L016ProtocolCodec.OP_INTRUSION_NPC_POP_RESULT,
+        "Rejected intrusion reply must be 0x31F1");
+    check(
+        L016ProtocolCodec.decodeIntrusionNpcPopResult(rejectPkt.body()) == 1,
+        "Rejected intrusion 0x31F1 result must be 1");
 
     EngineResult killed =
         engine.onIntrusionNpcKilled(
@@ -221,7 +256,7 @@ public final class L016SecretRoomEngineTest {
             runKey,
             L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
             L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
-            L016StageEasterEggCatalog.FIXTURE_INTRUSION_NPC_SERIAL,
+            registeredSerial,
             180.0F,
             0.0F,
             140.0F);

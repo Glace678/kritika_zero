@@ -21,6 +21,7 @@ import org.jfzr.expansion.l016.L016LocationEventDispatcher.DispatchOutcome;
 import org.jfzr.expansion.l016.L016LocationEventSpec;
 import org.jfzr.expansion.l016.L016LocationFairPlayGuard;
 import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
@@ -87,13 +88,14 @@ public final class L016LocationEventEngineTest {
 
   public static void main(String[] args) throws Exception {
     testWireFormatRoundTripAndMalformedRejection();
+    testNativeThreeByteTrailerAcceptedAndFourByteRejected();
     testLenientXmlCatalogAndXxeGuard();
     testRedTeam1CrossSectorBlindSend();
     testRedTeam2SinglePlayerHundredReplays();
     testFourThreadMillisecondConcurrencyIdempotency();
     testMultiUserGatheringAndBuffEffect();
     testLoadingGateRejection();
-    System.out.println("L016LocationEventEngineTest ALL PASSED (7/7)");
+    System.out.println("L016LocationEventEngineTest ALL PASSED (8/8)");
   }
 
   /** 用例 1：0xD67A/0x7BCD 线格式往返、字节级比对与畸形包拒绝。 */
@@ -130,6 +132,93 @@ public final class L016LocationEventEngineTest {
     byte[] oversized = new byte[400];
     oversized[0] = (byte) 199;
     assertTrue(L016LocationEventCodec.decodeRequest(oversized) == null, "必须拒绝超长畸形载荷");
+  }
+
+  /** 用例 1b：0xD67A 携带原生 3 字节 seq/CRC16 trailer 正常放行，超过 3 字节尾随垃圾严格拒绝。 */
+  private static void testNativeThreeByteTrailerAcceptedAndFourByteRejected() throws Exception {
+    String eventId = "EvtSoloSpawn";
+    byte[] bareBody = L016LocationEventCodec.encodeRequest(eventId);
+    byte[] nativeSignedBody = appendNativeTrailer(L016LocationEventCodec.OP_LOCATION_CONDITION, bareBody, (byte) 0x2A);
+    assertEquals(
+        eventId,
+        L016LocationEventCodec.decodeRequest(nativeSignedBody),
+        "decodeRequest 应放行 3 字节原生 trailer");
+
+    Packet nativePacket =
+        new Packet(L016LocationEventCodec.OP_LOCATION_CONDITION, nativeSignedBody);
+    assertEquals(
+        eventId,
+        L016LocationEventCodec.decodeRequestPacket(nativePacket),
+        "decodeRequestPacket 应通过 NativeRequestEnvelope 剥离 3 字节原生 trailer");
+
+    byte[] fourByteTrailing = Arrays.copyOf(bareBody, bareBody.length + 4);
+    fourByteTrailing[bareBody.length] = 0x01;
+    fourByteTrailing[bareBody.length + 1] = 0x02;
+    fourByteTrailing[bareBody.length + 2] = 0x03;
+    fourByteTrailing[bareBody.length + 3] = 0x04;
+    assertTrue(
+        L016LocationEventCodec.decodeRequest(fourByteTrailing) == null,
+        "decodeRequest 必须拒绝超过 3 字节的尾随垃圾字节");
+    Packet fourBytePacket =
+        new Packet(L016LocationEventCodec.OP_LOCATION_CONDITION, fourByteTrailing);
+    assertTrue(
+        L016LocationEventCodec.decodeRequestPacket(fourBytePacket) == null,
+        "decodeRequestPacket 必须拒绝超过 3 字节的尾随垃圾字节");
+
+    L016LenientEventCatalog catalog =
+        L016LenientEventCatalog.fromXmlBytes(
+            "StageL016.xml", MULTI_CONDITION_XML.getBytes(StandardCharsets.UTF_8));
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+    Session player =
+        createDungeonSession("native-trailer-1", 5001, "run-native-trailer", "StageL016", "Sector01", 10f, 10f);
+    FairPlayReportBridge.clear(player);
+
+    List<Packet> replies = new ArrayList<>();
+    DispatchOutcome okOutcome =
+        L016LocationEventDispatcher.handle(null, null, catalog, guard, player, nativePacket, replies::add);
+    assertEquals(
+        L016LocationEventCodec.RESULT_OK,
+        okOutcome.resultCode(),
+        "带 3 字节原生 trailer 的 0xD67A 经 Dispatcher 应返回 RESULT_OK");
+    assertTrue(okOutcome.triggered(), "带 3 字节原生 trailer 的合法 0xD67A 应成功触发");
+    assertEquals(1, replies.size(), "应下发 1 条 0x7BCD 成功回包");
+
+    DispatchOutcome badOutcome =
+        L016LocationEventDispatcher.handle(null, null, catalog, guard, player, fourBytePacket, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_INVALID_PAYLOAD,
+        badOutcome.resultCode(),
+        "带 4 字节尾随垃圾的 0xD67A 经 Dispatcher 必须返回 RESULT_INVALID_PAYLOAD");
+    assertTrue(!badOutcome.triggered(), "带 4 字节尾随垃圾的 0xD67A 不得触发");
+    FairPlayReportBridge.clear(player);
+  }
+
+  private static byte[] appendNativeTrailer(int opcode, byte[] payload, byte seq) {
+    byte[] out = Arrays.copyOf(payload, payload.length + 3);
+    out[payload.length] = seq;
+    int total = FrameCodec.HEADER_LEN + out.length;
+    int stream = FrameCodec.HASH_NETSTREAM;
+    int crc = 0;
+    crc = crcStep(crc, total);
+    crc = crcStep(crc, total >>> 8);
+    crc = crcStep(crc, stream);
+    crc = crcStep(crc, stream >>> 8);
+    crc = crcStep(crc, opcode);
+    crc = crcStep(crc, opcode >>> 8);
+    for (int i = 0; i < out.length - 2; i++) {
+      crc = crcStep(crc, out[i]);
+    }
+    out[out.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    out[out.length - 1] = (byte) (crc & 0xFF);
+    return out;
+  }
+
+  private static int crcStep(int value, int input) {
+    int cur = ((value >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      cur = ((cur << 1) ^ ((cur & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((value << 8) & 0xFFFF) ^ cur;
   }
 
   /** 用例 2：宽容解析器解析多区域/UserCount=4/MonsterCount=3/Buff/无刷怪 XML，并拦截 XXE。 */

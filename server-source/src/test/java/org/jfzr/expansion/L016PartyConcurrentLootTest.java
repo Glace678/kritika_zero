@@ -28,6 +28,7 @@ import java.util.function.Predicate;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l016.L016ChestLedgerStore;
 import org.jfzr.expansion.l016.L016PartyRoomBroadcaster;
+import org.jfzr.expansion.l016.L016ProtocolCodec;
 import org.jfzr.expansion.l016.L016SecretRoomCoordinator;
 import org.jfzr.expansion.l016.L016SecretRoomCoordinator.ChestOpenRequest;
 import org.jfzr.expansion.l016.L016SecretRoomCoordinator.ChestOpenResult;
@@ -41,7 +42,9 @@ import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.party.PartyDungeonSync;
 import org.jfzr.party.PartyModels;
 import org.jfzr.party.PartyRuntimeService;
+import org.jfzr.protocol.GroundLootCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
@@ -109,6 +112,12 @@ public final class L016PartyConcurrentLootTest {
 
   private static long countOpcode(List<Packet> packets, int opcode) {
     return packets.stream().filter(p -> p.opcode() == opcode).count();
+  }
+
+  private static long countPrivateLegacyOpcodes(List<Packet> packets) {
+    return packets.stream()
+        .filter(p -> p.opcode() >= 0xF971 && p.opcode() <= 0xF974)
+        .count();
   }
 
   private static void testFourThreadConcurrentChestMutexAndBroadcast() throws Exception {
@@ -189,18 +198,34 @@ public final class L016PartyConcurrentLootTest {
       for (Session member : members) {
         List<Packet> inbox = rx.getOrDefault(member.characterId(), List.of());
         check(
-            countOpcode(inbox, L016PartyRoomBroadcaster.OP_S2C_SECRET_DOOR_UNLOCKED) == 1,
-            "队员应收到 1 条暗门解锁广播: charId=" + member.characterId());
+            countPrivateLegacyOpcodes(inbox) == 0,
+            "全队广播不得包含任何 0xF971-0xF974 私有包: charId=" + member.characterId());
         check(
-            countOpcode(inbox, L016PartyRoomBroadcaster.OP_S2C_SECRET_CHEST_STATE) == 1,
-            "队员应收到 1 条宝箱状态广播: charId=" + member.characterId());
+            countOpcode(inbox, L016ProtocolCodec.OP_LOCATION_CONDITION_RESULT) == 1,
+            "队员应收到 1 条原版 0x7BCD 暗门位置事件广播: charId=" + member.characterId());
+        check(
+            countOpcode(inbox, L016ProtocolCodec.OP_ENABLE_WARP_GATE) == 1,
+            "队员应收到 1 条原版 0x43D1 传送门开启广播: charId=" + member.characterId());
+        check(
+            countOpcode(inbox, L016ProtocolCodec.OP_GROUND_LOOT_DROP) == 1,
+            "队员应收到 1 条原版 0x75A0 宝箱掉落广播: charId=" + member.characterId());
         for (Packet pkt : inbox) {
-          if (pkt.opcode() == L016PartyRoomBroadcaster.OP_S2C_SECRET_CHEST_STATE) {
+          if (pkt.opcode() == L016ProtocolCodec.OP_LOCATION_CONDITION_RESULT) {
+            var loc = L016ProtocolCodec.decodeLocationConditionResult(pkt.body());
+            check(loc.result() == 0 && "Sector_Secret_A".equals(loc.eventId()), "0x7BCD 字段匹配");
+          } else if (pkt.opcode() == L016ProtocolCodec.OP_ENABLE_WARP_GATE) {
+            check(
+                L016ProtocolCodec.decodeEnableWarpGate(pkt.body())
+                    == StageCombatState.WARP_GATE_RESULT,
+                "0x43D1 Result 必须为 0");
+          } else if (pkt.opcode() == L016ProtocolCodec.OP_GROUND_LOOT_DROP) {
+            List<GroundLootCodec.Drop> drops = GroundLootCodec.readDrops(pkt.body());
+            check(drops.size() == 1, "0x75A0 地面掉落应可无错反序列化且包含 1 项掉落");
             chestPayloads.add(pkt.body());
           }
         }
       }
-      check(chestPayloads.size() == 4, "4 名队员应各收到 1 份宝箱广播");
+      check(chestPayloads.size() == 4, "4 名队员应各收到 1 份 0x75A0 宝箱掉落广播");
       for (int i = 0; i < chestPayloads.size(); i++) {
         for (int j = i + 1; j < chestPayloads.size(); j++) {
           check(chestPayloads.get(i) != chestPayloads.get(j), "跨 EventLoop 广播包字节数组不得共享引用");
@@ -252,7 +277,16 @@ public final class L016PartyConcurrentLootTest {
       check(
           ledger.countRows(db, "solo:solo-run-uuid-001", "Sector_Solo_1", "Chest_Solo") == 1,
           "单人模式账本主键记录必须为 1");
-      check(countOpcode(soloRx, L016PartyRoomBroadcaster.OP_S2C_SECRET_CHEST_STATE) == 1, "单人态仅下发 1 次宝箱广播");
+      check(countPrivateLegacyOpcodes(soloRx) == 0, "单人态广播不得包含 0xF971-0xF974 私有包");
+      check(
+          countOpcode(soloRx, L016ProtocolCodec.OP_LOCATION_CONDITION_RESULT) == 1,
+          "单人态应下发 1 次原版 0x7BCD 暗门广播");
+      check(
+          countOpcode(soloRx, L016ProtocolCodec.OP_ENABLE_WARP_GATE) == 1,
+          "单人态应下发 1 次原版 0x43D1 传送门开启广播");
+      check(
+          countOpcode(soloRx, L016ProtocolCodec.OP_GROUND_LOOT_DROP) == 1,
+          "单人态仅下发 1 次原版 0x75A0 宝箱掉落广播");
     } finally {
       Files.deleteIfExists(dbFile);
     }

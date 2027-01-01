@@ -1,5 +1,5 @@
 // 【模块职责】统一协调 L016 密室 4 类原版彩蛋状态机、内置物理暗门拦截、幂等账本与风控上报。
-// 【上游入口与下游输出】L016ExpansionModule 转发运行期事件；输出标准 S2C 报文列表（0x7BCD/0x43D1/0x1DFB/0x6D54/0x75A0）并调用 FairPlayReportBridge。
+// 【上游入口与下游输出】L016ExpansionModule 转发运行期事件；输出标准 S2C 报文列表（0x7BCD/0x43D1/0x31F1/0x1DFB/0x6D54/0x75A0）并调用 FairPlayReportBridge。
 // 【线程模型与不变量】所有实例状态由 L016SharedRunState 原子维护，落库由 L016ChestLootLedger 串行化；不依赖默认关闭的全局物理或风控开关。
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更校验或报文顺序后必须同时运行 L016SecretRoomEngineTest 与 L016RedTeamSecurityTest。
 
@@ -48,6 +48,10 @@ public final class L016SecretRoomEngine {
 
     public static EngineResult rejected(String reason) {
       return new EngineResult(false, reason, List.of(), List.of());
+    }
+
+    public static EngineResult rejected(String reason, List<Packet> packets) {
+      return new EngineResult(false, reason, List.copyOf(packets), List.of());
     }
   }
 
@@ -108,7 +112,7 @@ public final class L016SecretRoomEngine {
       if (unlocked) {
         recordEventIfDbPresent(db, runKey, sectorId, EVENT_PLATE, rule.eventId(), session);
         packets.add(L016ProtocolCodec.encodeLocationConditionResult(0, rule.eventId()));
-        packets.add(L016ProtocolCodec.encodeEnableWarpGate(rule.warpGateId()));
+        packets.add(L016ProtocolCodec.encodeEnableWarpGateSuccess());
       }
     }
     return EngineResult.accepted(packets.isEmpty() ? "MOVED" : "PLATE_UNLOCKED", packets);
@@ -173,7 +177,7 @@ public final class L016SecretRoomEngine {
       return EngineResult.rejected("STATUE_NOT_ACTIVE_OR_ALREADY_DESTROYED");
     }
     recordEventIfDbPresent(db, runKey, sectorId, EVENT_STATUE, String.valueOf(statueSerial), session);
-    Packet enableGate = L016ProtocolCodec.encodeEnableWarpGate(rule.hiddenWarpGateId());
+    Packet enableGate = L016ProtocolCodec.encodeEnableWarpGateSuccess();
     return EngineResult.accepted("SECRET_GATE_UNLOCKED", List.of(enableGate));
   }
 
@@ -206,33 +210,36 @@ public final class L016SecretRoomEngine {
       String sectorId,
       String requestedId) {
     if (stageId == null || stageId.isBlank()) {
-      return EngineResult.rejected("NOT_IN_COMBAT_STAGE");
+      return rejectedIntrusion("NOT_IN_COMBAT_STAGE");
     }
     IntrusionRule rule = catalog.findIntrusion(stageId, requestedId);
     if (rule == null) {
-      return EngineResult.rejected("INTRUSION_RULE_NOT_FOUND");
+      return rejectedIntrusion("INTRUSION_RULE_NOT_FOUND");
     }
     String runKey = L016SharedRunState.resolveRunKey(partySharedRunId, session);
     if (!runState.tryTriggerIntrusion(runKey, rule.intrusionId())) {
-      return EngineResult.rejected("INTRUSION_ALREADY_TRIGGERED");
+      return rejectedIntrusion("INTRUSION_ALREADY_TRIGGERED");
     }
     if (db != null
         && !ledger.recordEventClaim(
             db, runKey, sectorId, EVENT_INTRUSION, rule.intrusionId(), characterIdOf(session))) {
-      return EngineResult.rejected("INTRUSION_ALREADY_CLAIMED_IN_LEDGER");
+      return rejectedIntrusion("INTRUSION_ALREADY_CLAIMED_IN_LEDGER");
     }
+    int spawnSerial = resolveIntrusionSpawnSerial(session, rule);
+    runState.recordIntrusionSerial(runKey, spawnSerial, rule.intrusionId());
+    Packet popResult = L016ProtocolCodec.encodeIntrusionNpcPopResult(0);
     int hash = L016ProtocolCodec.hashIntrusionId(rule.intrusionId());
     Packet notify = L016ProtocolCodec.encodeNotifyIntrusion(hash);
     Packet spawn =
         L016ProtocolCodec.encodeCreateIntrusionNpc(
             rule.npcId(),
             sectorId,
-            rule.npcSerial(),
+            spawnSerial,
             rule.spawnX(),
             rule.spawnZ(),
             rule.maxHp(),
             rule.level());
-    return EngineResult.accepted("INTRUSION_SPAWNED", List.of(notify, spawn));
+    return EngineResult.accepted("INTRUSION_SPAWNED", List.of(popResult, notify, spawn));
   }
 
   public EngineResult onIntrusionNpcKilled(
@@ -245,11 +252,11 @@ public final class L016SecretRoomEngine {
       float x,
       float y,
       float z) {
-    IntrusionRule rule = catalog.findIntrusionBySerial(stageId, npcSerial);
+    String runKey = L016SharedRunState.resolveRunKey(partySharedRunId, session);
+    IntrusionRule rule = findIntrusionRuleForKill(runKey, session, stageId, npcSerial);
     if (rule == null) {
       return EngineResult.rejected("UNKNOWN_INTRUSION_NPC");
     }
-    String runKey = L016SharedRunState.resolveRunKey(partySharedRunId, session);
     if (!runState.tryRewardIntrusion(runKey, rule.intrusionId())) {
       return EngineResult.rejected("INTRUSION_NOT_TRIGGERED_OR_ALREADY_REWARDED");
     }
@@ -265,6 +272,39 @@ public final class L016SecretRoomEngine {
         y,
         z,
         rule.drops());
+  }
+
+  private static EngineResult rejectedIntrusion(String reason) {
+    return EngineResult.rejected(reason, List.of(L016ProtocolCodec.encodeIntrusionNpcPopResult(1)));
+  }
+
+  private static int resolveIntrusionSpawnSerial(Session session, IntrusionRule rule) {
+    if (session != null && session.stageRoom() != null && session.stageRoom().combat() != null) {
+      int registered = session.stageRoom().combat().registerIntrusionNpc(session, rule.npcId());
+      if (registered > 0) {
+        return registered;
+      }
+    }
+    return rule.npcSerial();
+  }
+
+  private IntrusionRule findIntrusionRuleForKill(
+      String runKey, Session session, String stageId, int npcSerial) {
+    IntrusionRule rule = catalog.findIntrusionBySerial(stageId, npcSerial);
+    if (rule != null) {
+      return rule;
+    }
+    String registeredId = runState.findIntrusionIdBySerial(runKey, npcSerial);
+    if (registeredId != null) {
+      return catalog.findIntrusion(stageId, registeredId);
+    }
+    if (session != null && session.stageRoom() != null && session.stageRoom().combat() != null) {
+      String registeredNpcId = session.stageRoom().combat().intrusionNpcs().get(npcSerial);
+      if (registeredNpcId != null) {
+        return catalog.findIntrusion(stageId, registeredNpcId);
+      }
+    }
+    return null;
   }
 
   public EngineResult onChestOpen(

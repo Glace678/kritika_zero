@@ -173,9 +173,9 @@ index.game("stage.sector", StageSectorRouter::onChangeSector, OP_STAGE_SECTOR);
   - `server-source/src/main/java/org/jfzr/expansion/l016/L016SharedRunKeyResolver.java`：统一解析队伍共享运行键 `party:<partySerial>:<runId>` 与单人回退键 `solo:<dungeonRunId>`。
   - `server-source/src/main/java/org/jfzr/expansion/l016/L016SharedRoomState.java`：无锁 CAS 暗门（`LOCKED -> UNLOCKED`）与宝箱（`LOCKED -> UNLOCKED -> CLAIMING -> CLAIMED`）状态槽及重放计数。
   - `server-source/src/main/java/org/jfzr/expansion/l016/L016ChestLedgerStore.java`：基于 `Database.open()` 与 `WriteTxn.withFiveSecondWait(conn)` 的独立幂等表 `l016_secret_chest_ledger`。
-  - `server-source/src/main/java/org/jfzr/expansion/l016/L016PartyRoomBroadcaster.java`：跨 EventLoop 全队独立拷贝广播（暗门开启 `0xF973`、宝箱状态 `0xF974`）。
+  - `server-source/src/main/java/org/jfzr/expansion/l016/L016PartyRoomBroadcaster.java`：跨 EventLoop 全队独立拷贝广播原版 S2C 报文（暗门开启 `0x7BCD` + `0x43D1`、宝箱地面掉落 `0x75A0`）。
   - `server-source/src/main/java/org/jfzr/expansion/l016/L016SecretRoomCoordinator.java`：协调 CAS 状态机、SQLite 写事务闭环、`PartyDungeonSync.assignDrop`、`FairPlayReportBridge` 风控上报与运行结束/TTL 回收。
-  - `server-source/src/main/java/org/jfzr/expansion/l016/L016SecretRoomRouter.java`：总路由注册入口（上行 `0xF971` / `0xF972`）与 `GameHandler` 生命周期绑定器。
+  - `server-source/src/main/java/org/jfzr/expansion/l016/L016SecretRoomRouter.java`：`GameHandler` 生命周期绑定器与原版事件程序化触发入口（`onNativeDoorEvent` / `onNativeChestOpen`）；`register(...)` 保持为显式 no-op，不再向主分发器注册任何虚构 C2S opcode。
 - **红队回归测试**：
   - `server-source/src/test/java/org/jfzr/expansion/L016PartyConcurrentLootTest.java`
 
@@ -201,14 +201,20 @@ this.partyService.setDungeonEventListener(org.jfzr.expansion.l016.L016SecretRoom
 org.jfzr.expansion.l016.L016SecretRoomRouter.register(index);
 ```
 
-## 3. 扩展协议号清单（已核实全仓无冲突）
+## 3. 原版协议对照表（已废弃虚构私有协议号）
 
-| 方向 | 常量名 | Opcode | 说明 |
+> `L016SecretRoomRouter.register(...)` 不再向 `UnifiedOpcodeDispatcher` 注册任何未收录的虚构 C2S opcode，所有密室机关、位置事件、乱入与组队广播均严格复用《疾风之刃》原版线协议（UTF-16LE `RoleListBuilder.wstr`，禁止 `lenPrefixedUtf8`）：
+
+| 方向 | 原版协议名 | Opcode | 线格式与 L016 业务说明 |
 | :--- | :--- | :---: | :--- |
-| C2S | `L016SecretRoomRouter.OP_C2S_TRIGGER_SECRET_DOOR` | `0xF971` | 踩点触发密室暗门（载荷：`lenPrefixedUtf8(sectorId)`） |
-| C2S | `L016SecretRoomRouter.OP_C2S_OPEN_SECRET_CHEST` | `0xF972` | 开启密室宝箱（载荷：`sectorId`, `chestId`, `itemId`, `u32(quantity)`） |
-| S2C | `L016PartyRoomBroadcaster.OP_S2C_SECRET_DOOR_UNLOCKED` | `0xF973` | 全队/单人广播暗门已解锁状态 |
-| S2C | `L016PartyRoomBroadcaster.OP_S2C_SECRET_CHEST_STATE` | `0xF974` | 全队/单人广播宝箱已开启及归属快照 |
+| C2S | `LocationConditionAchieve` | `0xD67A` | `EventId\|wstring`（容忍原生客户端 0..3 字节 seq/CRC16 trailer，支持 `NativeRequestEnvelope` 验签） |
+| S2C | `LocationConditionAchieveResult` | `0x7BCD` | `Result\|i32;EventId\|wstring`（`p12_s2c_catalog.tsv:L764`，位置事件回包及组队暗门解锁广播首帧） |
+| S2C | `EnableWarpGate` | `0x43D1` | `Result\|i32`（`p12_s2c_catalog.tsv:L839`，成功固定下发 `StageCombatState.WARP_GATE_RESULT = 0`） |
+| C2S | `RequestIntrusionNpcPop` | `0x2997` | `p12_wire_schemas.tsv:L318`，客户端请求稀有乱入 NPC 弹窗与刷怪 |
+| S2C | `RequestIntrusionNpcPopResult` | `0x31F1` | `Result\|i32`（`p12_s2c_catalog.tsv:L834`，成功 `0` / 拒绝 `1`，与 `0x2997` 成对必回） |
+| S2C | `NotifyIntrusion` | `0x1DFB` | `IntrusionIdHash\|i32`（`p12_s2c_catalog.tsv:L269`，乱入事件 ID 哈希播报） |
+| S2C | `CreateNpc` | `0x6D54` | `NpcSpawnCodec.encode(...)`（刷出隐藏雕像或已登记至 `StageCombatState.registerIntrusionNpc` 的乱入怪） |
+| S2C | `DropMultipleItem` | `0x75A0` | `GroundLootCodec.drops(...)`（密室宝箱与乱入击杀地面掉落，以及组队开箱全队广播） |
 
 ## 4. 依赖的既有 `public` 接口清单（零修改存量代码）
 
@@ -307,7 +313,7 @@ import org.jfzr.expansion.l016.L016LocationEventDispatcher;
 | --- | --- | --- | --- |
 | 1. 踩点开暗门 & 穿墙拦截 | 房间位置核实点（`StageWaveRuntime` / 移动同步已核实坐标后）与 `FeatureCommandRouter.onLocationConditionAchieve`（`0xD67A`） | 核实坐标调用 `L016ExpansionModule.onVerifiedPosition(db, session, partyRunId, stageId, sectorId, fromX, fromY, fromZ, toX, toY, toZ)`；裸 `0xD67A` 仅调用 `L016ExpansionModule.onLocationConditionHint(...)` 记风控不触发开门 | `0x7BCD`（`LocationConditionAchieveResult`）+ `0x43D1`（`EnableWarpGate`） |
 | 2. 隐藏雕像刷出、击破与密室切区 | 进扇区刷怪后调用 `spawnSectorStatues`；雕像死亡时在 `CombatHandler.onActorDestroyed` 后调用 `onStatueDestroyed`；切区时在 `StageSectorRouter.onChangeSector` 前调用 `onSectorChangeAttempt` | `L016ExpansionModule.spawnSectorStatues(...)`、`L016ExpansionModule.onStatueDestroyed(...)`、`L016ExpansionModule.onSectorChangeAttempt(...)` | 刷雕像 `0x6D54`（`IsStageObject=true`）；击破雕像 `0x43D1` |
-| 3. 隐藏哥布林 / 稀有乱入 | `StageVisitRequests.handleIntrusionNpcPop`（`0x2997`）与乱入怪击杀回调 | 触发时调用 `L016ExpansionModule.onIntrusionRequest(db, session, partyRunId, stageId, sectorId, requestedId)`；击杀时调用 `L016ExpansionModule.onIntrusionNpcKilled(...)` | 顺序下发 `0x1DFB`（`NotifyIntrusion`）+ `0x6D54`（`intrusionNpcDropItem=true`）；击杀下发 `0x75A0` |
+| 3. 隐藏哥布林 / 稀有乱入 | `StageVisitRequests.handleIntrusionNpcPop`（`0x2997`）与乱入怪击杀回调 | 触发时调用 `L016ExpansionModule.onIntrusionRequest(db, session, partyRunId, stageId, sectorId, requestedId)`；击杀时调用 `L016ExpansionModule.onIntrusionNpcKilled(...)` | 顺序下发 `0x31F1`（`RequestIntrusionNpcPopResult`）+ `0x1DFB`（`NotifyIntrusion`）+ `0x6D54`（`intrusionNpcDropItem=true`，优先登记至 `StageCombatState.registerIntrusionNpc`）；拒绝时回 `0x31F1(Result=1)`；击杀下发 `0x75A0` |
 | 4. 密室宝箱开启结算 | 密室宝箱交互/击破入口（绕开 `MonsterDropGeneration.java:L30` 的 `HOSTILE` 过滤） | `L016ExpansionModule.onChestOpen(db, session, partyRunId, stageId, sectorId, chestId, x, y, z)`；副本结束时调用 `L016ExpansionModule.onRunEnded(partyRunId)` | `0x75A0`（`GroundLootCodec.drops`），并原子桥接 `monster_ground_loot` 供既有 `0x825B`（`MonsterLootDao.claim`）直接拾取 |
 
 ## 3. 一键零残留回滚步骤
