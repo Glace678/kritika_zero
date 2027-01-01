@@ -16,6 +16,8 @@ import java.util.Arrays;
  * not a distance.
  */
 final class Orient3 {
+    // Expansion words are read-only after construction; an empty expansion is exact zero.
+    private static final double[] ZERO_EXPANSION = {};
     private static final double RELATIVE_GUARD = 0x1p-48;
     private static final double EXPANSION_SAFE_FLOOR = 0x1p-250;
 
@@ -108,7 +110,7 @@ final class Orient3 {
         double[][] first = exactVectorDifference(second, anchor);
         double[][] secondEdge = exactVectorDifference(third, anchor);
         double[][] thirdEdge = exactVectorDifference(probe, anchor);
-        double[] determinant = new double[0];
+        double[] determinant = ZERO_EXPANSION;
         for (int axis = 0; axis < 3; axis++) {
             int next = (axis + 1) % 3;
             int last = (axis + 2) % 3;
@@ -126,14 +128,31 @@ final class Orient3 {
     private static double[][] exactVectorDifference(Vec3 left, Vec3 right) {
         double[][] result = new double[3][];
         for (int axis = 0; axis < 3; axis++) {
-            double[] rightTerm = new double[] {-right.coordinate(axis)};
-            result[axis] = grow(rightTerm, left.coordinate(axis));
+            result[axis] = difference(left.coordinate(axis), right.coordinate(axis));
         }
         return result;
     }
 
+    /** TwoSum in the same order as grow([-right], left), without its temporary array. */
+    private static double[] difference(double left, double right) {
+        double word = -right;
+        if (left == 0) {
+            return new double[] {word};
+        }
+        double high = left + word;
+        double wordRounded = high - left;
+        double low = (left - (high - wordRounded)) + (word - wordRounded);
+        if (low != 0) {
+            return new double[] {low, high};
+        }
+        if (high == 0) {
+            return ZERO_EXPANSION;
+        }
+        return new double[] {high};
+    }
+
     private static double[] multiply(double[] left, double[] right) {
-        double[] result = new double[0];
+        double[] result = ZERO_EXPANSION;
         for (double leftTerm : left) {
             for (double rightTerm : right) {
                 double high = leftTerm * rightTerm;
@@ -156,6 +175,9 @@ final class Orient3 {
         if (tail == 0) {
             return expansion;
         }
+        if (expansion.length == 0) {
+            return new double[] {tail};
+        }
         double[] result = new double[expansion.length + 1];
         int size = 0;
         for (double word : expansion) {
@@ -169,6 +191,12 @@ final class Orient3 {
         }
         if (tail != 0) {
             result[size++] = tail;
+        }
+        if (size == 0) {
+            return ZERO_EXPANSION;
+        }
+        if (size == result.length) {
+            return result;
         }
         return Arrays.copyOf(result, size);
     }

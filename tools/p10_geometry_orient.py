@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """Adversarial 3-D orientation sign parity against Python's exact rational oracle."""
 
+# 【模块职责】独立核对 Java/MinGW 的三维有向体积符号。
+# 【上游入口与下游输出】用固定种子生成 10,000 个真实二进制浮点四面体，输出逐项差异。
+# 【线程模型与不变量】每个坐标轴仅乘一个正的二次幂，Python 整数求符号，不用任何容差。
+# 【安全修改指南】保持原样本数、种子、顺序、符号和两份独立程序；不把它当游戏帧耗时。
+
 import argparse
 from collections import Counter
-from fractions import Fraction
+from io import StringIO
 import json
 import math
 from pathlib import Path
@@ -46,11 +51,14 @@ def make_points(source, index):
 
 
 def exact_sign(points):
-    rational = [tuple(Fraction(value) for value in point) for point in points]
-    anchor, second, third, probe = rational
-    ax, ay, az = point_sum(second, multiply(anchor, -1))
-    bx, by, bz = point_sum(third, multiply(anchor, -1))
-    cx, cy, cz = point_sum(probe, multiply(anchor, -1))
+    """Positive power-of-two units per axis leave the signed volume unchanged."""
+    edges = []
+    for coordinates in zip(*points, strict=True):
+        ratios = [coordinate.as_integer_ratio() for coordinate in coordinates]
+        denominator = max(divisor for _, divisor in ratios)
+        anchor, b, c, d = [value * (denominator // divisor) for value, divisor in ratios]
+        edges.append((b - anchor, c - anchor, d - anchor))
+    (ax, bx, cx), (ay, by, cy), (az, bz, cz) = edges
     determinant = (ay * bz - az * by) * cx + (az * bx - ax * bz) * cy + (ax * by - ay * bx) * cz
     return (determinant > 0) - (determinant < 0)
 
@@ -75,9 +83,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     source = random.Random(SEED)
-    fixtures = [make_points(source, index) for index in range(10_000)]
-    expected = [exact_sign(points) for points in fixtures]
-    payload = "\n".join(encode_case(points) for points in fixtures) + "\n"
+    expected = []
+    with StringIO() as lines:
+        for index in range(10_000):
+            points = make_points(source, index)
+            expected.append(exact_sign(points))
+            lines.write(encode_case(points) + "\n")
+        payload = lines.getvalue()
     java_command = [args.java, "-Xmx384m", "-XX:+PerfDisableSharedMem", "-cp", args.classes,
                     "org.jfzr.physics.geometry.Phase10GeometryPredicates"]
     mismatches = {}
@@ -86,11 +98,11 @@ def main():
         mismatches[language] = [
             index for index, (oracle, actual) in enumerate(zip(expected, results, strict=True)) if oracle != actual
         ]
-    report = {"seed": SEED, "cases": len(fixtures),
+    report = {"seed": SEED, "cases": len(expected),
               "oracle_signs": dict(Counter(expected)), "mismatches": mismatches}
     args.output.write_text(json.dumps(report, indent=2) + "\n")
     failures = sum(len(indices) for indices in mismatches.values())
-    print(f"{len(fixtures)} rational orientation cases; {failures} sign mismatches")
+    print(f"{len(expected)} rational orientation cases; {failures} sign mismatches")
     return int(bool(failures))
 
 

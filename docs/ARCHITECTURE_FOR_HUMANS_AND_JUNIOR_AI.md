@@ -108,5 +108,6 @@ Database.executeStatements 只供自有脚本调用，沿用 SqlScript 对引号
 SqlScript 只在识别语句前三个词或触发器内分句边界时生成大写关键字；SQL 原文、引号、注释和触发器正文都不改写。PetAndServantLifecycleService 决定物品、费用和进化条件，再把同一事务交给 PetAppearanceStore 更新外观、百分比或天赋；不要从库层另开连接，也不要把旧表的基础外观和投影表的缺省策略混为一谈。
 
 ### 任务原表和物理验收入口
+三维朝向由 Orient3 给出符号；p10_geometry_orient.py 用独立整数有理数基准核对 Java 和 C++，Phase10GeometryPredicates --self-test 跑穿透和方向的极值回归。SahBvh 的查询工作区可复用，但每个盒子的三轴时间区间要重新开始；单侧坐标溢出时只缩放该端点。
 QuestXmlCorpus 对明文行都检查直接 Id/Category，只为真正启用的任务保留完整值树；同一串行导入使用一个 XML writer，每个成功定义仍保存原样片段。没有把任务可达当作玩家可接取。
 Phase10FluidParity 无参数仍只写原始双精度水流二进制；加 --check-native 比较 Java 和 MinGW 的完整输出。L036PhysicsKernelBoundaryTest 的可选参数是 geometry-cases 可执行文件，提供它才额外比对双端几何及 CLI；原 BVH 原生编译和严格断言始终保留。
