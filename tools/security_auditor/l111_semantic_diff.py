@@ -50,14 +50,34 @@ SQL_INSERT_RE = re.compile(
     r"INSERT\s+(?:OR\s+\w+\s+)?INTO\s+[`\"']?(\w+)[`\"']?\s*(?:\(([^)]*)\)\s*)?VALUES\s*\((.*?)\)\s*;",
     re.IGNORECASE | re.DOTALL,
 )
+SQL_CREATE_TABLE_RE = re.compile(
+    r"^CREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"'\[]?(\w+)[`\"'\]]?\s*\(",
+    re.IGNORECASE,
+)
+SQL_CREATE_INDEX_RE = re.compile(
+    r"^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?[`\"'\[]?(\w+)[`\"'\]]?\s+ON\s+",
+    re.IGNORECASE,
+)
+SQL_TABLE_CONSTRAINT_KEYWORDS = frozenset({"PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "CONSTRAINT"})
+PROPERTIES_CRITICAL_KEYS = (
+    "bind", "port", "db", "resource", "rebalance", "cash", "gold", "bound",
+    "multiplier", "membership", "enhance", "xp", "loot", "pity",
+    "loginbatch", "gateway", "frame", "keepalive",
+)
+ADDED_CRITICAL_KINDS = frozenset({"xml", "lua", "sbox", "sdb", "csv", "opcodes_csv", "tsv"})
+EXCLUDED_DIR_NAMES = frozenset({"admin-console"})
 DEFAULT_GLOBS = (
-    "resource-minimal/Common/Database/*.xml",
-    "resource-minimal/Common/Script/Formula/*.lua",
-    "server-source/src/main/resources/opcodes.csv",
-    "server-source/src/main/resources/*.tsv",
-    "server-source/src/main/resources/*_defaults.sql",
-    "server-source/src/main/resources/sbox_*.bin",
-    "server-source/src/main/resources/*.xml",
+    "resource-minimal/**/*.xml",
+    "resource-minimal/**/*.lua",
+    "resource-minimal/**/*.tsv",
+    "resource-minimal/**/*.sql",
+    "resource-minimal/**/*.sdb",
+    "server-source/src/main/resources/**/*.csv",
+    "server-source/src/main/resources/**/*.tsv",
+    "server-source/src/main/resources/**/*.sql",
+    "server-source/src/main/resources/**/*.properties",
+    "server-source/src/main/resources/**/sbox_*.bin",
+    "server-source/src/main/resources/**/*.xml",
 )
 
 
@@ -420,6 +440,129 @@ def _split_sql_values(raw_vals: str) -> list[str]:
     return vals
 
 
+def _split_sql_statements(cleaned: str) -> list[str]:
+    stmts, buf, in_quote, i, n = [], [], False, 0, len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == "'" and i + 1 < n and cleaned[i + 1] == "'":
+                buf.append("'")
+                i += 2
+                continue
+            if ch == "'":
+                in_quote = False
+        elif ch == "'":
+            in_quote = True
+            buf.append(ch)
+        elif ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                stmts.append(stmt)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> str | None:
+    depth, in_quote, i, n = 0, False, open_idx, len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            if ch == "'" and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_quote = False
+        elif ch == "'":
+            in_quote = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : i]
+        i += 1
+    return None
+
+
+def _split_top_level_commas(body: str) -> list[str]:
+    items, buf, depth, in_quote, i, n = [], [], 0, False, 0, len(body)
+    while i < n:
+        ch = body[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == "'" and i + 1 < n and body[i + 1] == "'":
+                buf.append("'")
+                i += 2
+                continue
+            if ch == "'":
+                in_quote = False
+        elif ch == "'":
+            in_quote = True
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            item = " ".join("".join(buf).split())
+            if item:
+                items.append(item)
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    tail = " ".join("".join(buf).split())
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_create_table_ddl(stmt: str, match: re.Match[str]) -> tuple[str, dict[str, Any]]:
+    table = match.group(1)
+    body = _extract_balanced_parens(stmt, match.end() - 1) or ""
+    columns: dict[str, str] = {}
+    constraints: list[str] = []
+    for item in _split_top_level_commas(body):
+        parts = item.split(None, 1)
+        head = parts[0].strip("`\"'[]")
+        if head.upper() in SQL_TABLE_CONSTRAINT_KEYWORDS:
+            constraints.append(item)
+        else:
+            columns[head] = parts[1] if len(parts) > 1 else ""
+    return f"table={table}", {"columns": columns, "constraints": constraints, "raw": " ".join(stmt.split())}
+
+
+def _extract_sql_ddl(cleaned: str) -> dict[str, dict[str, Any]]:
+    ddl: dict[str, dict[str, Any]] = {}
+    for stmt in _split_sql_statements(cleaned):
+        if re.match(r"^INSERT\b", stmt, re.IGNORECASE):
+            continue
+        m_table = SQL_CREATE_TABLE_RE.match(stmt)
+        if m_table:
+            key, entry = _parse_create_table_ddl(stmt, m_table)
+        else:
+            m_idx = SQL_CREATE_INDEX_RE.match(stmt)
+            norm = " ".join(stmt.split())
+            if m_idx:
+                key, entry = f"index={m_idx.group(1)}", {"raw": norm}
+            else:
+                head = norm.split(None, 1)[0].upper() if norm else "STMT"
+                key, entry = f"stmt={head}", {"raw": norm}
+        if key in ddl:
+            key = f"{key}#{len(ddl)}"
+        ddl[key] = entry
+    return ddl
+
+
 def extract_sql(raw: bytes) -> dict[str, Any]:
     cleaned = re.sub(r"--[^\n]*", "", re.sub(r"/\*.*?\*/", "", decode_text(raw), flags=re.DOTALL))
     tables: dict[str, dict[str, dict[str, str]]] = {}
@@ -436,16 +579,50 @@ def extract_sql(raw: bytes) -> dict[str, Any]:
             pk = vals[0] if vals else ""
         bucket = tables.setdefault(table, {})
         bucket[f"{pk}#{len(bucket)}" if pk in bucket else pk] = record
-    return {"tables": tables}
+    return {"tables": tables, "ddl": _extract_sql_ddl(cleaned)}
 
 
 def _sql_col_sev(col: str) -> str:
     return "CRITICAL" if any(k in col.lower() for k in SQL_CRITICAL_COLS) else "HIGH"
 
 
+def _diff_sql_table_ddl(rel: str, key: str, old_e: dict[str, Any], new_e: dict[str, Any]) -> list[dict[str, Any]]:
+    alerts: list[dict[str, Any]] = []
+    old_c, new_c = old_e.get("columns", {}), new_e.get("columns", {})
+    for col in sorted(set(old_c) | set(new_c)):
+        ov, nv = old_c.get(col), new_c.get(col)
+        if ov is None:
+            alerts.append(make_alert(f"{rel}:ddl:{key}:col={col}", "", nv, "CRITICAL", "sql", rel, f"SQL 表定义新增列 {col}"))
+        elif nv is None:
+            alerts.append(make_alert(f"{rel}:ddl:{key}:col={col}", ov, "", "CRITICAL", "sql", rel, f"SQL 表定义删除列 {col}"))
+        elif ov != nv:
+            alerts.append(make_alert(f"{rel}:ddl:{key}:col={col}", ov, nv, _sql_col_sev(col), "sql", rel, f"SQL 表定义列 {col} 变更"))
+    if old_e.get("constraints", []) != new_e.get("constraints", []):
+        old_s = "; ".join(old_e.get("constraints", []))
+        new_s = "; ".join(new_e.get("constraints", []))
+        alerts.append(make_alert(f"{rel}:ddl:{key}:constraints", old_s, new_s, "CRITICAL", "sql", rel, "SQL 表级约束变更"))
+    if not alerts and old_e.get("raw", "") != new_e.get("raw", ""):
+        alerts.append(make_alert(f"{rel}:ddl:{key}", old_e.get("raw", ""), new_e.get("raw", ""), "CRITICAL", "sql", rel, "SQL 表定义子句变更"))
+    return alerts
+
+
+def _diff_sql_ddl(rel: str, old_ddl: dict[str, Any], new_ddl: dict[str, Any]) -> list[dict[str, Any]]:
+    alerts: list[dict[str, Any]] = []
+    for key in sorted(set(old_ddl) | set(new_ddl)):
+        if key not in new_ddl:
+            alerts.append(make_alert(f"{rel}:ddl:{key}", old_ddl[key].get("raw", ""), "", "CRITICAL", "sql", rel, "SQL DDL 定义被删除"))
+        elif key not in old_ddl:
+            alerts.append(make_alert(f"{rel}:ddl:{key}", "", new_ddl[key].get("raw", ""), "CRITICAL", "sql", rel, "SQL 新增未登记 DDL 定义"))
+        elif "columns" in old_ddl[key] and "columns" in new_ddl[key]:
+            alerts.extend(_diff_sql_table_ddl(rel, key, old_ddl[key], new_ddl[key]))
+        elif old_ddl[key].get("raw", "") != new_ddl[key].get("raw", ""):
+            alerts.append(make_alert(f"{rel}:ddl:{key}", old_ddl[key].get("raw", ""), new_ddl[key].get("raw", ""), "CRITICAL", "sql", rel, "SQL DDL 语句变更"))
+    return alerts
+
+
 def diff_sql(rel: str, old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, Any]]:
     old_t, new_t = old["data"]["tables"], new["data"]["tables"]
-    alerts: list[dict[str, Any]] = []
+    alerts: list[dict[str, Any]] = _diff_sql_ddl(rel, old["data"].get("ddl", {}), new["data"].get("ddl", {}))
     for table in sorted(set(old_t) | set(new_t)):
         o_rows, n_rows = old_t.get(table, {}), new_t.get(table, {})
         for pk in sorted(set(o_rows) | set(n_rows)):
@@ -457,6 +634,43 @@ def diff_sql(rel: str, old: dict[str, Any], new: dict[str, Any]) -> list[dict[st
                 cols = sorted(set(o_rows[pk]) | set(n_rows[pk]))
                 alerts.extend(_diff_row_cols(f"{rel}:{table}:pk={pk}", rel, "sql", o_rows[pk], n_rows[pk], cols, _sql_col_sev))
     return alerts or _formatting_alert(rel, old, new, "sql")
+
+
+def extract_properties(raw: bytes) -> dict[str, Any]:
+    entries: dict[str, str] = {}
+    for line in decode_text(raw).splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "!")):
+            continue
+        sep_match = re.search(r"[=:]", stripped)
+        if sep_match:
+            idx = sep_match.start()
+            key, val = stripped[:idx].strip(), stripped[idx + 1 :].strip()
+        else:
+            parts = stripped.split(None, 1)
+            key, val = parts[0], parts[1].strip() if len(parts) > 1 else ""
+        if key:
+            entries[key] = val
+    return {"entries": entries}
+
+
+def _properties_sev(key: str) -> str:
+    low = key.lower()
+    return "CRITICAL" if any(tok in low for tok in PROPERTIES_CRITICAL_KEYS) else "HIGH"
+
+
+def diff_properties(rel: str, old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, Any]]:
+    old_e, new_e = old["data"].get("entries", {}), new["data"].get("entries", {})
+    alerts: list[dict[str, Any]] = []
+    for key in sorted(set(old_e) | set(new_e)):
+        ov, nv = old_e.get(key), new_e.get(key)
+        if ov is None:
+            alerts.append(make_alert(f"{rel}:key={key}", "", nv, _properties_sev(key), "properties", rel, "properties 新增未登记配置键"))
+        elif nv is None:
+            alerts.append(make_alert(f"{rel}:key={key}", ov, "", _properties_sev(key), "properties", rel, "properties 配置键被删除"))
+        elif ov != nv:
+            alerts.append(make_alert(f"{rel}:key={key}", ov, nv, _properties_sev(key), "properties", rel, f"properties 配置键 {key} 变更"))
+    return alerts or _formatting_alert(rel, old, new, "properties")
 
 
 def audit_sbox_bytes(rel: str, raw: bytes) -> list[dict[str, Any]]:
@@ -542,7 +756,16 @@ def classify_file(rel: str) -> str:
         return "sbox"
     if name == "opcodes.csv":
         return "opcodes_csv"
-    return {".xml": "xml", ".lua": "lua", ".tsv": "tsv", ".sql": "sql", ".db": "sdb", ".sdb": "sdb"}.get(suffix, "binary")
+    return {
+        ".xml": "xml",
+        ".lua": "lua",
+        ".tsv": "tsv",
+        ".csv": "csv",
+        ".sql": "sql",
+        ".properties": "properties",
+        ".db": "sdb",
+        ".sdb": "sdb",
+    }.get(suffix, "binary")
 
 
 def extract_file(root: Path, rel: str) -> dict[str, Any]:
@@ -555,6 +778,7 @@ def extract_file(root: Path, rel: str) -> dict[str, Any]:
         "opcodes_csv": lambda: extract_opcodes_csv(raw),
         "tsv": lambda: extract_tsv(rel, raw),
         "sql": lambda: extract_sql(raw),
+        "properties": lambda: extract_properties(raw),
         "sdb": lambda: extract_sdb(path, raw),
     }
     data = extractors[kind]() if kind in extractors else {"length": len(raw)}
@@ -567,13 +791,41 @@ def extract_file(root: Path, rel: str) -> dict[str, Any]:
     }
 
 
+def _is_excluded_path(rel_path: Path) -> bool:
+    return any(part in EXCLUDED_DIR_NAMES for part in rel_path.parts)
+
+
 def discover_assets(root: Path, globs: tuple[str, ...] = DEFAULT_GLOBS) -> list[str]:
-    return sorted({p.relative_to(root).as_posix() for pat in globs for p in root.glob(pat) if p.is_file()})
+    found: set[str] = set()
+    for pat in globs:
+        for p in root.glob(pat):
+            if not p.is_file():
+                continue
+            rel_path = p.relative_to(root)
+            if not _is_excluded_path(rel_path):
+                found.add(rel_path.as_posix())
+    return sorted(found)
 
 
-def build_baseline(root: Path, rel_paths: list[str] | None = None) -> dict[str, Any]:
-    paths = sorted(rel_paths) if rel_paths is not None else discover_assets(root)
-    return {"version": 1, "files": {rel: extract_file(root, rel) for rel in paths}}
+def build_baseline(
+    root: Path,
+    rel_paths: list[str] | None = None,
+    globs: tuple[str, ...] = DEFAULT_GLOBS,
+) -> dict[str, Any]:
+    if rel_paths is not None:
+        paths = sorted(rel_paths)
+        return {
+            "version": 1,
+            "scope": "explicit",
+            "files": {rel: extract_file(root, rel) for rel in paths},
+        }
+    paths = discover_assets(root, globs)
+    return {
+        "version": 1,
+        "scope": "full",
+        "scope_globs": list(globs),
+        "files": {rel: extract_file(root, rel) for rel in paths},
+    }
 
 
 def _diff_single_file(root: Path, rel: str, old: dict[str, Any], new: dict[str, Any]) -> list[dict[str, Any]]:
@@ -585,6 +837,7 @@ def _diff_single_file(root: Path, rel: str, old: dict[str, Any], new: dict[str, 
         "opcodes_csv": lambda: diff_opcodes_csv(rel, old, new),
         "tsv": lambda: diff_tsv(rel, old, new),
         "sql": lambda: diff_sql(rel, old, new),
+        "properties": lambda: diff_properties(rel, old, new),
         "sdb": lambda: diff_sdb(rel, old, new),
     }
     alerts = differs[kind]() if kind in differs else []
@@ -597,6 +850,22 @@ def _diff_single_file(root: Path, rel: str, old: dict[str, Any], new: dict[str, 
     return [make_alert(f"{rel}:sha256", old["sha256"][:16], new["sha256"][:16], "CRITICAL", kind, rel, "文件校验和发生变更")]
 
 
+def _diff_added_files(baseline: dict[str, Any], target_root: Path) -> list[dict[str, Any]]:
+    if baseline.get("scope") != "full" and "scope_globs" not in baseline:
+        return []
+    globs = tuple(baseline.get("scope_globs") or DEFAULT_GLOBS)
+    current_files = discover_assets(target_root, globs)
+    added = sorted(set(current_files) - set(baseline["files"]))
+    alerts: list[dict[str, Any]] = []
+    for rel in added:
+        raw = (target_root / rel).read_bytes()
+        kind = classify_file(rel)
+        sev = "CRITICAL" if kind in ADDED_CRITICAL_KINDS else "HIGH"
+        cat = "csv" if kind == "opcodes_csv" else kind
+        alerts.append(make_alert(f"{rel}:added", "", sha256_hex(raw)[:16], sev, cat, rel, "工作区新增未登记静态资产文件"))
+    return alerts
+
+
 def diff_workspace(baseline: dict[str, Any], target_root: Path) -> list[dict[str, Any]]:
     alerts, present = [], []
     for rel, old_entry in sorted(baseline["files"].items()):
@@ -605,6 +874,7 @@ def diff_workspace(baseline: dict[str, Any], target_root: Path) -> list[dict[str
             continue
         present.append(rel)
         alerts.extend(_diff_single_file(target_root, rel, old_entry, extract_file(target_root, rel)))
+    alerts.extend(_diff_added_files(baseline, target_root))
     alerts.extend(audit_sbox_pair(target_root, present))
     return alerts
 

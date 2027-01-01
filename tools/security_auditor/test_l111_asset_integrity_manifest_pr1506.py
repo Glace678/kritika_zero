@@ -304,6 +304,113 @@ class L111SemanticDiffTamperSuiteTest(unittest.TestCase):
             self.assertEqual(magic_hits[0]["old_value"], engine.SQLITE_MAGIC.hex())
             self.assertEqual(magic_hits[0]["new_value"], corrupt_magic.hex())
 
+    def test_discover_assets_covers_all_47_authoritative_files(self) -> None:
+        assets = engine.discover_assets(REPO_ROOT)
+        self.assertEqual(len(assets), 47)
+        for required in (
+            "server-source/src/main/resources/config.properties",
+            "server-source/src/main/resources/schema.sql",
+            "server-source/src/main/resources/p12_content_schema.sql",
+        ):
+            self.assertIn(required, assets)
+        self.assertFalse(any("admin-console" in rel for rel in assets))
+        baseline = engine.build_baseline(REPO_ROOT)
+        self.assertEqual(baseline.get("scope"), "full")
+        self.assertEqual(len(baseline["files"]), 47)
+        report = engine.diff_report(baseline, REPO_ROOT)
+        self.assertEqual(report["alert_count"], 0, msg=json.dumps(report, ensure_ascii=False))
+
+    def test_silent_added_backdoor_files_and_config_schema_tamper_detected(self) -> None:
+        cfg_rel = "server-source/src/main/resources/config.properties"
+        schema_rel = "server-source/src/main/resources/schema.sql"
+        p12_schema_rel = "server-source/src/main/resources/p12_content_schema.sql"
+        xml_rel = "resource-minimal/Common/Database/SpecialOfferCashShopInfo.xml"
+        lua_rel = "resource-minimal/Common/Script/Formula/GetPrice.lua"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = self._copy_asset(root, cfg_rel)
+            schema_path = self._copy_asset(root, schema_rel)
+            p12_schema_path = self._copy_asset(root, p12_schema_rel)
+            self._copy_asset(root, xml_rel)
+            self._copy_asset(root, lua_rel)
+
+            full_baseline = engine.build_baseline(root)
+            explicit_baseline = engine.build_baseline(root, [cfg_rel])
+
+            added_xml_rel = "resource-minimal/Common/Database/BackdoorItem.xml"
+            added_lua_rel = "resource-minimal/Common/Script/Formula/Backdoor.lua"
+            added_tsv_rel = "resource-minimal/Common/Database/sub/NestedBackdoor.tsv"
+            added_sql_rel = "server-source/src/main/resources/backdoor_extra.sql"
+            ignored_admin_rel = "server-source/src/main/resources/admin-console/ignored.xml"
+
+            added_xml_bytes = b"<allm><Backdoor item_id='999999' /></allm>\n"
+            added_lua_bytes = b"function BackdoorGrant() return 999999 end\n"
+            (root / added_xml_rel).write_bytes(added_xml_bytes)
+            (root / added_lua_rel).write_bytes(added_lua_bytes)
+            (root / added_tsv_rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / added_tsv_rel).write_text("id\tval\n1\t999\n", encoding="utf-8")
+            (root / added_sql_rel).write_text("CREATE TABLE backdoor_x (id INTEGER);\n", encoding="utf-8")
+            (root / ignored_admin_rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / ignored_admin_rel).write_text("<ignored />\n", encoding="utf-8")
+
+            cfg_text = cfg_path.read_text(encoding="utf-8")
+            cfg_text = cfg_text.replace("singleplayer.rebalance.clear.gold=12", "singleplayer.rebalance.clear.gold=9999", 1)
+            cfg_text = cfg_text.replace("world.status.text=COMFORTABLE", "world.status.text=BACKDOOR", 1)
+            cfg_path.write_text(cfg_text, encoding="utf-8")
+
+            schema_text = schema_path.read_text(encoding="utf-8")
+            schema_text = schema_text.replace(
+                "cash_point     INTEGER NOT NULL DEFAULT 0,",
+                "cash_point     INTEGER NOT NULL DEFAULT 999999,",
+                1,
+            )
+            schema_text += "\nCREATE TABLE IF NOT EXISTS backdoor_grant (id INTEGER PRIMARY KEY, gold INTEGER);\n"
+            schema_path.write_text(schema_text, encoding="utf-8")
+
+            p12_text = p12_schema_path.read_text(encoding="utf-8")
+            p12_text = p12_text.replace("probability REAL NOT NULL DEFAULT 0.0,", "probability REAL NOT NULL DEFAULT 1.0,", 1)
+            p12_schema_path.write_text(p12_text, encoding="utf-8")
+
+            report = engine.diff_report(full_baseline, root)
+            alerts = report["alerts"]
+            self._assert_alert_schema(alerts)
+            by_loc = {a["locator"]: a for a in alerts}
+
+            self.assertIn(f"{added_xml_rel}:added", by_loc)
+            self.assertEqual(by_loc[f"{added_xml_rel}:added"]["severity"], "CRITICAL")
+            self.assertEqual(by_loc[f"{added_xml_rel}:added"]["new_value"], engine.sha256_hex(added_xml_bytes)[:16])
+
+            self.assertIn(f"{added_lua_rel}:added", by_loc)
+            self.assertEqual(by_loc[f"{added_lua_rel}:added"]["severity"], "CRITICAL")
+            self.assertEqual(by_loc[f"{added_lua_rel}:added"]["new_value"], engine.sha256_hex(added_lua_bytes)[:16])
+
+            self.assertIn(f"{added_tsv_rel}:added", by_loc)
+            self.assertEqual(by_loc[f"{added_tsv_rel}:added"]["severity"], "CRITICAL")
+
+            self.assertIn(f"{added_sql_rel}:added", by_loc)
+            self.assertEqual(by_loc[f"{added_sql_rel}:added"]["severity"], "HIGH")
+
+            self.assertNotIn(f"{ignored_admin_rel}:added", by_loc)
+
+            self.assertIn(f"{cfg_rel}:key=singleplayer.rebalance.clear.gold", by_loc)
+            self.assertEqual(by_loc[f"{cfg_rel}:key=singleplayer.rebalance.clear.gold"]["severity"], "CRITICAL")
+            self.assertEqual(by_loc[f"{cfg_rel}:key=singleplayer.rebalance.clear.gold"]["old_value"], "12")
+            self.assertEqual(by_loc[f"{cfg_rel}:key=singleplayer.rebalance.clear.gold"]["new_value"], "9999")
+
+            self.assertIn(f"{cfg_rel}:key=world.status.text", by_loc)
+            self.assertEqual(by_loc[f"{cfg_rel}:key=world.status.text"]["severity"], "HIGH")
+
+            self.assertIn(f"{schema_rel}:ddl:table=account:col=cash_point", by_loc)
+            self.assertEqual(by_loc[f"{schema_rel}:ddl:table=account:col=cash_point"]["severity"], "CRITICAL")
+            self.assertIn(f"{schema_rel}:ddl:table=backdoor_grant", by_loc)
+            self.assertEqual(by_loc[f"{schema_rel}:ddl:table=backdoor_grant"]["severity"], "CRITICAL")
+
+            self.assertIn(f"{p12_schema_rel}:ddl:table=p12_content_drop_table:col=probability", by_loc)
+            self.assertEqual(by_loc[f"{p12_schema_rel}:ddl:table=p12_content_drop_table:col=probability"]["severity"], "CRITICAL")
+
+            explicit_alerts = engine.diff_workspace(explicit_baseline, root)
+            self.assertFalse(any(a["locator"].endswith(":added") for a in explicit_alerts))
+
 
 if __name__ == "__main__":
     unittest.main()
