@@ -319,7 +319,7 @@ def read_sqlite_import_state(sqlite_path: Path) -> tuple[str, dict[str, str], bo
     if not resolved.is_file():
         raise FileNotFoundError(f"sqlite database file does not exist: {sqlite_path}")
     encoded = quote(str(resolved), safe="/:")
-    uri = f"file:{encoded}?mode=ro"
+    uri = f"file:{encoded}?mode=ro&immutable=1"
     conn = sqlite3.connect(uri, uri=True)
     try:
         conn.execute("PRAGMA query_only = ON")
