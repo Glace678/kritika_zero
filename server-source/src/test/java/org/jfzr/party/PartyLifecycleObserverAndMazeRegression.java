@@ -6,8 +6,11 @@
 package org.jfzr.party;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.ref.WeakReference;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -442,6 +445,149 @@ public final class PartyLifecycleObserverAndMazeRegression {
     }
   }
 
+  private static long countActiveObserverThreads() {
+    long count = 0L;
+    for (Thread thread : Thread.getAllStackTraces().keySet()) {
+      if ("party-run-observer".equals(thread.getName()) && thread.isAlive()) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private static boolean waitUntilCondition(long timeoutMs, java.util.function.BooleanSupplier cond)
+      throws InterruptedException {
+    long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+    while (System.nanoTime() < deadlineNs) {
+      if (cond.getAsBoolean()) {
+        return true;
+      }
+      System.gc();
+      Thread.sleep(25L);
+    }
+    return cond.getAsBoolean();
+  }
+
+  private static PartyRuntimeService newMinimalService(boolean startObserver) {
+    AtomicLong clockNs = new AtomicLong(1_000_000_000L);
+    AtomicLong clockMs = new AtomicLong(1_000_000L);
+    return new PartyRuntimeService(
+        new SessionManager(),
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> {},
+        null,
+        Map.of(101, "TownA"),
+        null,
+        null,
+        null,
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        clockNs::get,
+        clockMs::get,
+        null,
+        null,
+        startObserver);
+  }
+
+  private record WeakObserverHandle(
+      WeakReference<PartyRuntimeService> serviceRef, PartyRunLifecycleObserver observer) {}
+
+  private static WeakObserverHandle spawnUnclosedShortIntervalObserver() {
+    PartyRuntimeService svc = newMinimalService(false);
+    PartyRunLifecycleObserver observer = new PartyRunLifecycleObserver(svc, 50L);
+    check(observer.isRunning(), "short-interval observer initially running");
+    return new WeakObserverHandle(new WeakReference<>(svc), observer);
+  }
+
+  private static WeakReference<PartyRuntimeService> spawnUnclosedDefaultObserverService() {
+    PartyRuntimeService svc = newMinimalService(true);
+    check(svc.isLifecycleObserverRunning(), "default-interval observer initially running");
+    return new WeakReference<>(svc);
+  }
+
+  /** 判据 7：未显式 close() 的 PartyRuntimeService 被 GC 后弱引用清空、观察器自停且线程退出。 */
+  private static void testObserverAutoStopsWhenServiceGarbageCollected() throws Exception {
+    WeakObserverHandle shortHandle = spawnUnclosedShortIntervalObserver();
+    boolean shortReclaimed =
+        waitUntilCondition(
+            5_000L,
+            () ->
+                shortHandle.serviceRef().get() == null
+                    && !shortHandle.observer().isRunning()
+                    && countActiveObserverThreads() == 0L);
+    check(shortHandle.serviceRef().get() == null, "service weak ref cleared (50ms observer)");
+    check(!shortHandle.observer().isRunning(), "50ms observer stopped automatically after GC");
+    check(shortReclaimed, "party-run-observer thread exited after GC (50ms observer)");
+
+    WeakReference<PartyRuntimeService> defaultRef = spawnUnclosedDefaultObserverService();
+    boolean defaultReclaimed =
+        waitUntilCondition(
+            5_000L, () -> defaultRef.get() == null && countActiveObserverThreads() == 0L);
+    check(defaultRef.get() == null, "service weak ref cleared (default observer)");
+    check(defaultReclaimed, "party-run-observer thread exited promptly via Cleaner");
+  }
+
+  private static void executeSql(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute(sql);
+    }
+  }
+
+  /** 判据 8：数据库瞬态异常降级返回 baseline 但不投毒缓存，恢复后可读回真实高阶进度。 */
+  private static void testMazeProgressTransientFailureDoesNotPoisonCache() throws Exception {
+    StageReferences.Maze maze = makeMazeConfig(1, 0);
+    Path tmpDir = Files.createTempDirectory("party-maze-cache-isolation-");
+    Path dbPath = tmpDir.resolve("party_maze_fault.db");
+    try {
+      try (Database db = new Database(dbPath.toString())) {
+        // 先用独立写入实例落库老玩家高阶进度 step=3
+        PartyMazeProgressStore seeder = new PartyMazeProgressStore(db);
+        seeder.ensureSchema();
+        executeSql(
+            db,
+            "INSERT INTO party_maze_progress(character_id, max_unlocked_step, updated_at) "
+                + "VALUES (202, 3, 123456)");
+
+        // 目标 store 尚未缓存 202，先确认表就绪，再制造瞬态 SQLite 读取异常
+        PartyMazeProgressStore store = new PartyMazeProgressStore(db);
+        store.ensureSchema();
+        executeSql(db, "ALTER TABLE party_maze_progress RENAME TO party_maze_progress_bak");
+        try {
+          int degraded = store.maxUnlockedStep(202, maze);
+          check(degraded == 1, "transient DB error degrades to baseline=1, got: " + degraded);
+        } finally {
+          executeSql(db, "ALTER TABLE party_maze_progress_bak RENAME TO party_maze_progress");
+        }
+
+        // 恢复后再次查询同一 store 实例，必须返回真实高阶 step=3 而非被投毒的 baseline
+        int recovered = store.maxUnlockedStep(202, maze);
+        check(recovered == 3, "recovered lookup returns persisted step=3, got: " + recovered);
+
+        // 确认查无记录（新角色 203）正常写入缓存（cacheable=true）
+        check(store.maxUnlockedStep(203, maze) == 1, "new character defaults to baseline=1");
+        executeSql(
+            db,
+            "INSERT INTO party_maze_progress(character_id, max_unlocked_step, updated_at) "
+                + "VALUES (203, 3, 123457)");
+        check(
+            store.maxUnlockedStep(203, maze) == 1,
+            "confirmed missing record stays cached as baseline=1");
+      }
+
+      // 额外验证已关闭 Database 触发异常时安全降级返回 baseline 且不抛异常
+      Database closedDb = new Database(dbPath.toString());
+      PartyMazeProgressStore closedStore = new PartyMazeProgressStore(closedDb);
+      closedDb.close();
+      check(closedStore.maxUnlockedStep(202, maze) == 1, "closed DB safely degrades to baseline=1");
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath.toString() + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath.toString() + "-shm"));
+      Files.deleteIfExists(tmpDir);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testFastClearWithinFiveMinutesDoesNotLockParty();
     testTouchMemberInDungeonSetsObservedFlag();
@@ -449,6 +595,9 @@ public final class PartyLifecycleObserverAndMazeRegression {
     testTrulyStuckRunAbortedAfterThirtyMinutes();
     testMazeEligibilityAndProgressPersistence();
     testCompositeListenersAndObserverLifecycle();
-    System.out.println("PASS: PartyLifecycleObserverAndMazeRegression (all 6 cases)");
+    testObserverAutoStopsWhenServiceGarbageCollected();
+    testMazeProgressTransientFailureDoesNotPoisonCache();
+    check(countActiveObserverThreads() == 0L, "no lingering party-run-observer threads at exit");
+    System.out.println("PASS: PartyLifecycleObserverAndMazeRegression (all 8 cases)");
   }
 }
