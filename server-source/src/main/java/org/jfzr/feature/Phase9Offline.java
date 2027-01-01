@@ -250,7 +250,8 @@ public final class Phase9Offline {
         || !tableExists(conn, "ItemInfo")
         || !tableExists(conn, "inventory_tab_map")
         || !tableExists(conn, "character_inventory")
-        || !tableExists(conn, "character_inventory_expansion")) {
+        || !tableExists(conn, "character_inventory_expansion")
+        || !tableExists(conn, "InventoryExtendLevelInfo")) {
       return 0;
     }
     List<GoodsEntry> entries = loadRedeemableGoods(conn, owner);
