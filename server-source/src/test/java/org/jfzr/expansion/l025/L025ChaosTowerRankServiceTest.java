@@ -13,8 +13,19 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.admin.SqliteWriteBatchEngine;
+import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l025.L025ChaosTowerRankService.ChaosTowerRankEntry;
@@ -287,6 +298,191 @@ public final class L025ChaosTowerRankServiceTest {
     }
   }
 
+  private static void verifyReadOnlySnapshotDatabase(Path dbPath) {
+    try (Database roDb = Database.readOnlySnapshot(dbPath, SoloBalance.VANILLA)) {
+      P12WaveStateDao dao = new P12WaveStateDao(roDb);
+      ChaosTowerRankPage page = L025ChaosTowerRankService.queryPage(dao, 109, 201, 1, 10);
+      check(page.totalRankCount() == 3 && page.pageCount() == 1 && page.pageIndex() == 1
+          && page.entries().size() == 3 && page.myEntry() != null && page.myEntry().rank() == 3,
+          "readOnlySnapshot queryPage returns consistent page");
+      ChaosTowerRankEntry mine = L025ChaosTowerRankService.queryMyRank(dao, 109, 201);
+      check(mine != null && mine.rank() == 3 && "Runner".equals(mine.playerName()),
+          "readOnlySnapshot queryMyRank exact");
+    }
+  }
+
+  private static void verifyRecordClearFromCharacterAtomic(Path tempDir) throws Exception {
+    Path charDbPath = tempDir.resolve("l025_char_profile.db");
+    try (Database db = new Database(charDbPath.toString())) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE game_character ("
+                + "id INTEGER PRIMARY KEY, "
+                + "name TEXT NOT NULL, "
+                + "class_id INTEGER NOT NULL DEFAULT 0, "
+                + "level INTEGER NOT NULL DEFAULT 1)");
+        st.execute(
+            "INSERT INTO game_character (id, name, class_id, level) VALUES "
+                + "(301, 'ShadowBlade', 7, 70), "
+                + "(302, 'FrostMage', 4, 68)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      check(L025ChaosTowerRankService.recordClearFromCharacterAtomic(
+          dao, 4, 301, 50, 20, 9500, 42_000L, 22_000L), "char 301 diff=4 recorded from game_character");
+      check(L025ChaosTowerRankService.recordClearFromCharacterAtomic(
+          dao, 109, 301, 50, 20, 8800, 55_000L, 19_000L), "char 301 diff=109 recorded from game_character");
+      check(L025ChaosTowerRankService.recordClearFromCharacterAtomic(
+          dao, 1009, 302, 50, 20, 9900, 61_000L, 25_000L), "char 302 diff=1009 recorded from game_character");
+
+      // Worse score for char 301 in diff=4 must not overwrite
+      check(!L025ChaosTowerRankService.recordClearFromCharacterAtomic(
+          dao, 4, 301, 50, 20, 9000, 30_000L, 30_000L), "char 301 worse score rejected");
+      // Better score for char 301 in diff=4 must overwrite
+      check(L025ChaosTowerRankService.recordClearFromCharacterAtomic(
+          dao, 4, 301, 50, 20, 9800, 41_000L, 24_000L), "char 301 better score accepted");
+
+      ChaosTowerRankEntry e4 = L025ChaosTowerRankService.queryMyRank(dao, 4, 301);
+      ChaosTowerRankEntry e109 = L025ChaosTowerRankService.queryMyRank(dao, 109, 301);
+      ChaosTowerRankEntry e1009 = L025ChaosTowerRankService.queryMyRank(dao, 1009, 302);
+      check(e4 != null && "ShadowBlade".equals(e4.playerName()) && e4.classType() == 7
+          && e4.level() == 70 && e4.clearFloor() == 20 && e4.scorePoint() == 9800,
+          "char 301 diff=4 profile loaded from game_character");
+      check(e109 != null && "ShadowBlade".equals(e109.playerName()) && e109.classType() == 7
+          && e109.level() == 70 && e109.scorePoint() == 8800,
+          "char 301 diff=109 isolated from diff=4");
+      check(e1009 != null && "FrostMage".equals(e1009.playerName()) && e1009.classType() == 4
+          && e1009.level() == 68 && e1009.clearFloor() == 20,
+          "char 302 diff=1009 profile loaded from game_character");
+      check(L025ChaosTowerRankService.queryMyRank(dao, 1009, 301) == null,
+          "char 301 absent in diff=1009");
+
+      // Invalid difficulty / sub-second time rejected
+      check(!L025ChaosTowerRankService.recordClearFromCharacterAtomic(
+          dao, 1, 301, 70, 20, 5000, 20_000L, 1000L), "invalid diff=1 rejected");
+      check(!L025ChaosTowerRankService.recordClearFromCharacterAtomic(
+          dao, 4, 301, 70, 20, 5000, 999L, 1000L), "sub-second clearTimeMs rejected");
+    }
+
+    // Minimal test DB with reduced game_character columns (no class_id / level columns)
+    Path minimalDbPath = tempDir.resolve("l025_minimal_char.db");
+    try (Database db = new Database(minimalDbPath.toString())) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+        st.execute("INSERT INTO game_character (id, name) VALUES (401, 'MinimalHero')");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      check(L025ChaosTowerRankService.recordClearFromCharacterAtomic(
+          dao, 4, 401, 65, 20, 7777, 35_000L, 15_000L), "minimal game_character fallback accepted");
+      ChaosTowerRankEntry entry = L025ChaosTowerRankService.queryMyRank(dao, 4, 401);
+      check(entry != null && "MinimalHero".equals(entry.playerName()) && entry.classType() == 0
+          && entry.level() == 65 && entry.clearFloor() == 20,
+          "minimal game_character name + fallbackLevel applied");
+    }
+  }
+
+  private static void verifyBatchEngineConcurrentSnapshotConsistency(Path tempDir)
+      throws Exception {
+    Path batchDbPath = tempDir.resolve("l025_batch_concurrent.db");
+    try (Database db = new Database(batchDbPath.toString());
+        SqliteWriteBatchEngine batchEngine = new SqliteWriteBatchEngine(db, 10, 4)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db, batchEngine);
+      check(dao.usesBatchEngine(), "P12WaveStateDao bound to SqliteWriteBatchEngine");
+
+      // Seed initial records so pagination has multiple pages from the start
+      for (int i = 1; i <= 25; i++) {
+        check(L025ChaosTowerRankService.recordClearAtomic(
+            dao, 4, 5000 + i, "Seed_" + i, i % 6, 70, 20, 5000 + i * 10, 40_000L + i * 100L, 8000L),
+            "batch seed " + i);
+      }
+
+      AtomicBoolean stop = new AtomicBoolean(false);
+      AtomicReference<Throwable> failure = new AtomicReference<>();
+      CountDownLatch startLatch = new CountDownLatch(1);
+      ExecutorService pool = Executors.newFixedThreadPool(4);
+      List<Future<?>> futures = new ArrayList<>();
+      try {
+        // 2 writer threads continuously inserting/updating records via batchEngine
+        for (int w = 0; w < 2; w++) {
+          final int writerId = w;
+          futures.add(pool.submit(() -> {
+            try {
+              startLatch.await();
+              for (int i = 1; i <= 60 && !stop.get(); i++) {
+                int cid = 6000 + writerId * 1000 + i;
+                L025ChaosTowerRankService.recordClearAtomic(
+                    dao, 4, cid, "W" + writerId + "_" + i, (i % 5) + 1, 70, 20,
+                    6000 + i * 15, 35_000L + (i % 20) * 100L, 12_000L + i);
+              }
+            } catch (Throwable t) {
+              failure.compareAndSet(null, t);
+              stop.set(true);
+            }
+          }));
+        }
+
+        // 2 reader threads continuously querying pages & self rank under snapshot isolation
+        for (int r = 0; r < 2; r++) {
+          final int readerId = r;
+          futures.add(pool.submit(() -> {
+            try {
+              startLatch.await();
+              int pageSize = 10;
+              for (int iter = 0; iter < 80 && !stop.get(); iter++) {
+                int reqPage = (iter % 5) + 1;
+                int selfCid = 5001 + (iter % 25);
+                ChaosTowerRankPage page =
+                    L025ChaosTowerRankService.queryPage(dao, 4, selfCid, reqPage, pageSize);
+                if (page.totalRankCount() <= 0) {
+                  throw new AssertionError("Expected non-empty snapshot page");
+                }
+                int expectedPages = (page.totalRankCount() + pageSize - 1) / pageSize;
+                if (page.pageCount() != expectedPages) {
+                  throw new AssertionError(
+                      "Snapshot pageCount mismatch: " + page.pageCount() + " vs " + expectedPages);
+                }
+                if (page.pageIndex() < 1 || page.pageIndex() > page.pageCount()) {
+                  throw new AssertionError("Snapshot pageIndex out of bounds: " + page.pageIndex());
+                }
+                int expectedEntries = page.pageIndex() < page.pageCount()
+                    ? pageSize
+                    : page.totalRankCount() - (page.pageIndex() - 1) * pageSize;
+                if (page.entries().size() != expectedEntries) {
+                  throw new AssertionError(
+                      "Snapshot entries size mismatch: " + page.entries().size()
+                          + " vs " + expectedEntries + " (reader=" + readerId + ")");
+                }
+                if (page.myEntry() == null
+                    || page.myEntry().rank() < 1
+                    || page.myEntry().rank() > page.totalRankCount()) {
+                  throw new AssertionError("Snapshot myEntry rank inconsistent: " + page.myEntry());
+                }
+              }
+            } catch (Throwable t) {
+              failure.compareAndSet(null, t);
+              stop.set(true);
+            }
+          }));
+        }
+
+        startLatch.countDown();
+        for (Future<?> f : futures) {
+          f.get();
+        }
+      } finally {
+        stop.set(true);
+        pool.shutdownNow();
+      }
+
+      check(failure.get() == null,
+          "concurrent batchEngine snapshot queries had no errors: " + failure.get());
+      dao.flush();
+      ChaosTowerRankPage finalPage = L025ChaosTowerRankService.queryPage(dao, 4, 5001, 1, 100);
+      check(finalPage.totalRankCount() == 145 && finalPage.pageCount() == 2,
+          "batchEngine final row count exact: " + finalPage.totalRankCount());
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("l025-chaos-tower-rank-");
     Path dbPath = tempDir.resolve("l025_rank.db");
@@ -300,6 +496,9 @@ public final class L025ChaosTowerRankServiceTest {
         verifyMalformedPayloadAndPaginationClamping(dao);
       }
       verifySqliteRestartPersistence(dbPath);
+      verifyReadOnlySnapshotDatabase(dbPath);
+      verifyRecordClearFromCharacterAtomic(tempDir);
+      verifyBatchEngineConcurrentSnapshotConsistency(tempDir);
       System.out.println(
           "{\"l025ChaosTowerRankAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {

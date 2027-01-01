@@ -11,7 +11,9 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -71,6 +73,13 @@ public final class L025ChaosTowerRankService {
           + "ORDER BY " + PERFORMANCE_ORDER_SQL + ", character_id ASC LIMIT ? OFFSET ?";
 
   private L025ChaosTowerRankService() {}
+
+  @FunctionalInterface
+  private interface SqlReadWork<T> {
+    T execute(Connection conn) throws SQLException;
+  }
+
+  private record CharacterProfile(String playerName, int classType, int level) {}
 
   public record ChaosTowerRankEntry(
       int rank,
@@ -148,6 +157,105 @@ public final class L025ChaosTowerRankService {
     });
   }
 
+  /**
+   * 原子写入混沌之塔通关成绩，并在同一写事务内从 {@code game_character} 回查角色名、职业与等级，
+   * 彻底摆脱对不存在的 {@code Session.playerName()/classType()} 的依赖。
+   */
+  public static boolean recordClearFromCharacterAtomic(
+      P12WaveStateDao dao,
+      int difficulty,
+      int charId,
+      int fallbackLevel,
+      int clearFloor,
+      int scorePoint,
+      long clearTimeMs,
+      long dps) {
+    if (!isValidCoreClearInput(
+        dao, difficulty, charId, clearFloor, scorePoint, clearTimeMs, dps)) {
+      return false;
+    }
+    long now = System.currentTimeMillis();
+    return dao.runAtomic(true, conn -> {
+      CharacterProfile profile = loadCharacterProfile(conn, charId, fallbackLevel);
+      String safeName = profile.playerName() == null ? "" : profile.playerName().trim();
+      if (safeName.length() > StageRankingStore.MAX_PLAYER_NAME_LEN) {
+        return false;
+      }
+      if (!isValidClearInput(
+          dao,
+          difficulty,
+          charId,
+          profile.classType(),
+          profile.level(),
+          clearFloor,
+          scorePoint,
+          clearTimeMs,
+          dps)) {
+        return false;
+      }
+      ensureSchema(conn);
+      ChaosTowerRankEntry current = loadSingleRow(conn, difficulty, charId);
+      if (current != null
+          && !isBetterRecord(clearFloor, scorePoint, clearTimeMs, dps, current)) {
+        return false;
+      }
+      upsertRow(
+          conn,
+          difficulty,
+          charId,
+          clearFloor,
+          scorePoint,
+          clearTimeMs,
+          dps,
+          profile.level(),
+          profile.classType(),
+          safeName,
+          now);
+      return true;
+    });
+  }
+
+  private static <T> T runReadSnapshot(P12WaveStateDao dao, SqlReadWork<T> work, String label) {
+    boolean readOnlySnapshot = dao.database().isReadOnlySnapshot();
+    if (readOnlySnapshot && !dao.usesBatchEngine()) {
+      try (Connection conn = dao.database().open()) {
+        return work.execute(conn);
+      } catch (SQLException failure) {
+        throw new IllegalStateException("Failed to " + label, failure);
+      }
+    }
+    try {
+      return dao.runRead(conn -> {
+        boolean startTx = !readOnlySnapshot && conn.getAutoCommit();
+        if (startTx) {
+          try (Statement tx = conn.createStatement()) {
+            tx.execute("BEGIN DEFERRED");
+          }
+        }
+        try {
+          T result = work.execute(conn);
+          if (startTx) {
+            try (Statement tx = conn.createStatement()) {
+              tx.execute("COMMIT");
+            }
+          }
+          return result;
+        } catch (SQLException | RuntimeException | Error failure) {
+          if (startTx) {
+            try (Statement tx = conn.createStatement()) {
+              tx.execute("ROLLBACK");
+            } catch (SQLException suppressed) {
+              failure.addSuppressed(suppressed);
+            }
+          }
+          throw failure;
+        }
+      });
+    } catch (IllegalStateException failure) {
+      throw new IllegalStateException("Failed to " + label, failure);
+    }
+  }
+
   public static ChaosTowerRankPage queryPage(
       P12WaveStateDao dao, int difficulty, int charId, int requestedPage, int requestedSize) {
     int safeDifficulty = isValidDifficulty(difficulty) ? difficulty : DEFAULT_DIFFICULTY;
@@ -155,25 +263,26 @@ public final class L025ChaosTowerRankService {
     if (dao == null) {
       return emptyPage(safeDifficulty);
     }
-    try (Connection conn = dao.database().open()) {
-      if (!hasRankTable(conn)) {
-        return emptyPage(safeDifficulty);
-      }
-      int total = countDifficultyRows(conn, safeDifficulty);
-      if (total == 0) {
-        return emptyPage(safeDifficulty);
-      }
-      int pageCount = (total + pageSize - 1) / pageSize;
-      int normalizedPage = requestedPage <= 0 ? 1 : requestedPage;
-      int pageIndex = Math.clamp(normalizedPage, 1, pageCount);
-      int offset = (pageIndex - 1) * pageSize;
-      List<ChaosTowerRankEntry> entries = readRankedPage(conn, safeDifficulty, pageSize, offset);
-      ChaosTowerRankEntry mine = loadRankedSelf(conn, safeDifficulty, charId);
-      return new ChaosTowerRankPage(safeDifficulty, total, pageIndex, pageCount, entries, mine);
-    } catch (SQLException failure) {
-      throw new IllegalStateException(
-          "Failed to query chaos tower rank page for difficulty " + safeDifficulty, failure);
-    }
+    return runReadSnapshot(
+        dao,
+        conn -> {
+          if (!hasRankTable(conn)) {
+            return emptyPage(safeDifficulty);
+          }
+          int total = countDifficultyRows(conn, safeDifficulty);
+          if (total == 0) {
+            return emptyPage(safeDifficulty);
+          }
+          int pageCount = (total + pageSize - 1) / pageSize;
+          int normalizedPage = requestedPage <= 0 ? 1 : requestedPage;
+          int pageIndex = Math.clamp(normalizedPage, 1, pageCount);
+          int offset = (pageIndex - 1) * pageSize;
+          List<ChaosTowerRankEntry> entries =
+              readRankedPage(conn, safeDifficulty, pageSize, offset);
+          ChaosTowerRankEntry mine = loadRankedSelf(conn, safeDifficulty, charId);
+          return new ChaosTowerRankPage(safeDifficulty, total, pageIndex, pageCount, entries, mine);
+        },
+        "query chaos tower rank page for difficulty " + safeDifficulty);
   }
 
   public static ChaosTowerRankEntry queryMyRank(P12WaveStateDao dao, int difficulty, int charId) {
@@ -181,15 +290,15 @@ public final class L025ChaosTowerRankService {
     if (dao == null || charId <= 0) {
       return null;
     }
-    try (Connection conn = dao.database().open()) {
-      if (!hasRankTable(conn)) {
-        return null;
-      }
-      return loadRankedSelf(conn, safeDifficulty, charId);
-    } catch (SQLException failure) {
-      throw new IllegalStateException(
-          "Failed to query chaos tower self rank for difficulty " + safeDifficulty, failure);
-    }
+    return runReadSnapshot(
+        dao,
+        conn -> {
+          if (!hasRankTable(conn)) {
+            return null;
+          }
+          return loadRankedSelf(conn, safeDifficulty, charId);
+        },
+        "query chaos tower self rank for difficulty " + safeDifficulty);
   }
 
   public static ChaosTowerRankRequest parseRequest(byte[] body, int defaultPageSize) {
@@ -239,8 +348,8 @@ public final class L025ChaosTowerRankService {
     overrides.put("Result", 0);
   }
 
-  private static boolean isValidClearInput(
-      P12WaveStateDao dao, int difficulty, int charId, int classType, int level,
+  private static boolean isValidCoreClearInput(
+      P12WaveStateDao dao, int difficulty, int charId,
       int clearFloor, int scorePoint, long clearTimeMs, long dps) {
     if (dao == null || !isValidDifficulty(difficulty) || charId <= 0) {
       return false;
@@ -254,13 +363,63 @@ public final class L025ChaosTowerRankService {
     if (clearTimeMs < MIN_VALID_CLEAR_TIME_MS || clearTimeMs > MAX_CLEAR_TIME_MS) {
       return false;
     }
-    if (dps < 0L || dps > StageRankingStore.MAX_DPS) {
+    return dps >= 0L && dps <= StageRankingStore.MAX_DPS;
+  }
+
+  private static boolean isValidClearInput(
+      P12WaveStateDao dao, int difficulty, int charId, int classType, int level,
+      int clearFloor, int scorePoint, long clearTimeMs, long dps) {
+    if (!isValidCoreClearInput(dao, difficulty, charId, clearFloor, scorePoint, clearTimeMs, dps)) {
       return false;
     }
     if (level < 1 || level > StageRankingStore.MAX_LEVEL) {
       return false;
     }
     return classType >= 0 && classType <= StageRankingStore.MAX_CLASS_TYPE;
+  }
+
+  private static CharacterProfile loadCharacterProfile(
+      Connection conn, int charId, int fallbackLevel) throws SQLException {
+    Set<String> columns = new HashSet<>();
+    try (Statement stmt = conn.createStatement();
+        ResultSet rs = stmt.executeQuery("PRAGMA table_info(game_character)")) {
+      while (rs.next()) {
+        String colName = rs.getString("name");
+        if (colName != null) {
+          columns.add(colName.toLowerCase(Locale.ROOT));
+        }
+      }
+    }
+    if (columns.isEmpty() || !columns.contains("id")) {
+      return new CharacterProfile("", 0, fallbackLevel);
+    }
+    boolean hasName = columns.contains("name");
+    boolean hasClassId = columns.contains("class_id");
+    boolean hasLevel = columns.contains("level");
+    if (!hasName && !hasClassId && !hasLevel) {
+      return new CharacterProfile("", 0, fallbackLevel);
+    }
+    String sql =
+        "SELECT "
+            + (hasName ? "name" : "''")
+            + ", "
+            + (hasClassId ? "class_id" : "0")
+            + ", "
+            + (hasLevel ? "level" : "0")
+            + " FROM game_character WHERE id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, charId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new CharacterProfile("", 0, fallbackLevel);
+        }
+        String name = rs.getString(1);
+        int classId = hasClassId ? rs.getInt(2) : 0;
+        int dbLevel = hasLevel ? rs.getInt(3) : 0;
+        int resolvedLevel = dbLevel > 0 ? dbLevel : fallbackLevel;
+        return new CharacterProfile(name == null ? "" : name, Math.max(0, classId), resolvedLevel);
+      }
+    }
   }
 
   private static boolean isBetterRecord(
