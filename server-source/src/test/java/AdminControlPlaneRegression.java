@@ -10,6 +10,7 @@ import java.util.regex.*;
 import org.jfzr.admin.*;
 import org.jfzr.admin.AdminConsoleLab;
 import org.jfzr.data.Database;
+import org.jfzr.data.SaveGuardianService;
 import org.jfzr.session.*;
 
 /**
@@ -308,6 +309,7 @@ public final class AdminControlPlaneRegression {
           verifyFailClosedConfig(db, sessions);
           verifyNonLoopbackChildProcess();
           verifyStandard443ReverseProxyChildProcess();
+          verifyDuplicateOriginHeadersRejected(db, sessions);
           verifySlowPostAndUnauthIpLimits(db, sessions);
           verifyEntryCidrRejectionChildProcess();
           verifyStaticQuotaIsolationAndCache(db, sessions);
@@ -792,6 +794,21 @@ public final class AdminControlPlaneRegression {
               badHost),
           "admin_host");
     }
+    expectConfiguredFailure(
+        db,
+        sessions,
+        Map.of(
+            "jfzr.p9.adminPort",
+            "18080",
+            "jfzr.p9.adminBind",
+            "127.0.0.1",
+            "jfzr.p9.adminSecureCookie",
+            "true",
+            "jfzr.p9.adminHost",
+            "admin.example.com",
+            "jfzr.p9.adminPublicOrigin",
+            "https://other.example.com"),
+        "admin_public_origin");
   }
 
   private static void verifyNonLoopbackChildProcess() throws Exception {
@@ -845,13 +862,20 @@ public final class AdminControlPlaneRegression {
 
   private static String rawHttpPost(
       int port, String path, String hostHeader, String originHeader, String body) throws Exception {
+    List<String> origins = originHeader == null ? List.of() : List.of(originHeader);
+    return rawHttpPostWithOrigins(port, path, hostHeader, origins, body);
+  }
+
+  private static String rawHttpPostWithOrigins(
+      int port, String path, String hostHeader, List<String> originHeaders, String body)
+      throws Exception {
     byte[] payload = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
     try (var sock = new Socket("127.0.0.1", port)) {
       sock.setSoTimeout(3000);
       var req = new StringBuilder();
       req.append("POST ").append(path).append(" HTTP/1.1\r\n");
       req.append("Host: ").append(hostHeader).append("\r\n");
-      if (originHeader != null) {
+      for (String originHeader : originHeaders) {
         req.append("Origin: ").append(originHeader).append("\r\n");
       }
       req.append("Content-Type: application/x-www-form-urlencoded\r\n");
@@ -863,6 +887,60 @@ public final class AdminControlPlaneRegression {
       out.flush();
       return new String(
           sock.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+    }
+  }
+
+  private static void verifyDuplicateOriginHeadersRejected(Database db, SessionManager sessions)
+      throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    secrets.put("admin", TEST_PASSWORD.toCharArray());
+    String loginBody = "user=admin&password=" + TEST_PASSWORD;
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      int boundPort = plane.port();
+      base = URI.create("http://127.0.0.1:" + boundPort);
+      String host = "127.0.0.1:" + boundPort;
+      String validOrigin = "http://" + host;
+
+      String dupMixed =
+          rawHttpPostWithOrigins(
+              boundPort,
+              "/api/login",
+              host,
+              List.of(validOrigin, "https://evil.example.com"),
+              loginBody);
+      check(
+          dupMixed.startsWith("HTTP/1.1 403") && dupMixed.contains("access_denied"),
+          "重复 Origin 头（首条合法、次条恶意）必须被 403 拒绝: " + dupMixed);
+
+      String dupSame =
+          rawHttpPostWithOrigins(
+              boundPort, "/api/login", host, List.of(validOrigin, validOrigin), loginBody);
+      check(
+          dupSame.startsWith("HTTP/1.1 403") && dupSame.contains("access_denied"),
+          "重复 Origin 头（两条相同合法值）必须被 403 拒绝: " + dupSame);
+
+      String commaMulti =
+          rawHttpPost(
+              boundPort,
+              "/api/login",
+              host,
+              validOrigin + ", https://evil.example.com",
+              loginBody);
+      check(
+          commaMulti.startsWith("HTTP/1.1 403") && commaMulti.contains("access_denied"),
+          "单条含逗号多值 Origin 头必须被 403 拒绝: " + commaMulti);
+
+      String singleOk = rawHttpPost(boundPort, "/api/login", host, validOrigin, loginBody);
+      check(singleOk.startsWith("HTTP/1.1 200"), "合法单值 Origin 登录应返回 200: " + singleOk);
+
+      String cookiePair = extractSessionCookiePair(singleOk);
+      String auditResp = rawHttpGet(boundPort, "/api/view?view=audit", host, null, cookiePair);
+      check(
+          auditResp.startsWith("HTTP/1.1 200") && auditResp.contains("origin_or_host"),
+          "重复 Origin 拒绝必须写入 origin_or_host 安全审计: " + auditResp);
+    } finally {
+      base = savedBase;
     }
   }
 
@@ -1249,14 +1327,14 @@ public final class AdminControlPlaneRegression {
           "loopback secureCookie rejects unauthorized Host");
 
       String ipLogin =
-          rawHttpPost(boundPort, "127.0.0.1", "https://127.0.0.1", "/api/login", loginBody);
+          rawHttpPost(boundPort, "/api/login", "127.0.0.1", "https://127.0.0.1", loginBody);
       check(
           ipLogin.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(ipLogin, "; secure"),
           "POST /api/login with Host: 127.0.0.1 + Origin: https://127.0.0.1 succeeds with Secure cookie");
 
       String hostLogin =
           rawHttpPost(
-              boundPort, "admin.example.com", "https://admin.example.com", "/api/login", loginBody);
+              boundPort, "/api/login", "admin.example.com", "https://admin.example.com", loginBody);
       check(
           hostLogin.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(hostLogin, "; secure"),
           "POST /api/login with Host: admin.example.com + Origin: https://admin.example.com succeeds");
@@ -1270,9 +1348,9 @@ public final class AdminControlPlaneRegression {
       String host443Login =
           rawHttpPost(
               boundPort,
+              "/api/login",
               "admin.example.com:443",
               "https://admin.example.com",
-              "/api/login",
               loginBody);
       check(
           host443Login.startsWith("HTTP/1.1 200") && hasHeaderIgnoreCase(host443Login, "; secure"),
@@ -1280,27 +1358,36 @@ public final class AdminControlPlaneRegression {
 
       check(
           rawHttpPost(
-                  boundPort, "127.0.0.1", "https://evil.example.com", "/api/login", loginBody)
+                  boundPort, "/api/login", "127.0.0.1", "https://evil.example.com", loginBody)
               .startsWith("HTTP/1.1 403"),
           "cross-origin https://evil.example.com rejected with 403");
       check(
           rawHttpPost(
                   boundPort,
+                  "/api/login",
                   "admin.example.com",
                   "http://admin.example.com",
-                  "/api/login",
                   loginBody)
               .startsWith("HTTP/1.1 403"),
           "plaintext http origin rejected with 403");
       check(
           rawHttpPost(
                   boundPort,
+                  "/api/login",
                   "admin.example.com:443",
                   "https://admin.example.com:443",
+                  loginBody)
+              .startsWith("HTTP/1.1 200"),
+          "explicit :443 in Origin succeeds after canonical default-port normalization");
+      check(
+          rawHttpPost(
+                  boundPort,
                   "/api/login",
+                  "admin.example.com:443",
+                  "https://admin.example.com:8443",
                   loginBody)
               .startsWith("HTTP/1.1 403"),
-          "explicit :443 in Origin rejected with 403 after normalization");
+          "mismatched non-default port in Origin rejected with 403");
     }
 
     // 2. Loopback bind + adminSecureCookie=true without adminHost
@@ -1345,7 +1432,7 @@ public final class AdminControlPlaneRegression {
           "0.0.0.0 secureCookie accepts portless adminHost");
       check(
           rawHttpPost(
-                  boundPort, "127.0.0.1:443", "https://127.0.0.1", "/api/login", loginBody)
+                  boundPort, "/api/login", "127.0.0.1:443", "https://127.0.0.1", loginBody)
               .startsWith("HTTP/1.1 200"),
           "0.0.0.0 secureCookie accepts 127.0.0.1:443 + https://127.0.0.1");
       check(
@@ -1456,10 +1543,26 @@ public final class AdminControlPlaneRegression {
             String.class,
             String.class,
             String.class,
-            boolean.class);
+            boolean.class,
+            AdminSupport.PublicOrigin.class,
+            AdminSupport.Cidr.class,
+            SaveGuardianService.class);
     ctor.setAccessible(true);
     return ctor.newInstance(
-        db, sessions, 0, secrets, null, null, false, "127.0.0.1", allowCidr, null, false);
+        db,
+        sessions,
+        0,
+        secrets,
+        null,
+        null,
+        false,
+        "127.0.0.1",
+        allowCidr,
+        null,
+        false,
+        null,
+        null,
+        null);
   }
 
   private static void verifyCidrEarlyRejectWithoutSlotConsumption(
