@@ -28,14 +28,89 @@ public final class PathSafety {
     }
 
     public static boolean segmentInDomain(NavigationMesh mesh, Point2 start, Point2 finish) {
+        return !reachableFinishFaces(mesh, start, finish, null).isEmpty();
+    }
+
+    static Set<Triangle> reachableFinishFaces(NavigationMesh mesh, Point2 start, Point2 finish,
+                                              Set<Triangle> allowedStartFaces) {
         Map<Triangle, Interval> intervals = collectFaceIntervals(mesh, start, finish);
         List<Triangle> startFaces = facesAtEndpoint(intervals, Fraction.ZERO);
         List<Triangle> finishFaces = facesAtEndpoint(intervals, Fraction.ONE);
         if (startFaces.isEmpty() || finishFaces.isEmpty()) {
-            return false;
+            return Set.of();
         }
-        Set<Triangle> reachable = reachableFaces(mesh, intervals, startFaces.getFirst());
-        return reachable.containsAll(startFaces) && reachable.containsAll(finishFaces);
+        Set<Triangle> seeds = filterStartFaces(startFaces, allowedStartFaces);
+        if (seeds.isEmpty()) {
+            return Set.of();
+        }
+        Set<Triangle> reachable = reachableFaces(mesh, intervals, seeds);
+        Set<Triangle> reachedFinish = new HashSet<>();
+        for (Triangle face : finishFaces) {
+            if (reachable.contains(face)) {
+                reachedFinish.add(face);
+            }
+        }
+        return reachedFinish;
+    }
+
+    static List<Set<Triangle>> localFaceComponents(NavigationMesh mesh, Point2 point) {
+        List<Triangle> containing = mesh.locate(point);
+        if (containing.isEmpty()) {
+            return List.of();
+        }
+        Set<Triangle> remaining = new HashSet<>(containing);
+        List<Set<Triangle>> components = new ArrayList<>();
+        for (Triangle seed : containing) {
+            if (!remaining.contains(seed)) {
+                continue;
+            }
+            components.add(Set.copyOf(collectLocalComponent(mesh, seed, remaining)));
+        }
+        return components;
+    }
+
+    private static Set<Triangle> filterStartFaces(List<Triangle> startFaces, Set<Triangle> allowedStartFaces) {
+        if (allowedStartFaces == null) {
+            return new HashSet<>(startFaces);
+        }
+        Set<Triangle> seeds = new HashSet<>();
+        for (Triangle face : startFaces) {
+            if (allowedStartFaces.contains(face)) {
+                seeds.add(face);
+            }
+        }
+        return seeds;
+    }
+
+    private static Set<Triangle> collectLocalComponent(NavigationMesh mesh, Triangle seed, Set<Triangle> remaining) {
+        Set<Triangle> component = new HashSet<>();
+        ArrayDeque<Triangle> queue = new ArrayDeque<>();
+        remaining.remove(seed);
+        component.add(seed);
+        queue.add(seed);
+        while (!queue.isEmpty()) {
+            enqueueLocalNeighbors(mesh, queue.removeFirst(), remaining, component, queue);
+        }
+        return component;
+    }
+
+    private static void enqueueLocalNeighbors(NavigationMesh mesh, Triangle current, Set<Triangle> remaining,
+                                              Set<Triangle> component, ArrayDeque<Triangle> queue) {
+        for (Edge edge : current.edges()) {
+            if (mesh.boundaries().contains(edge)) {
+                continue;
+            }
+            List<Triangle> incident = mesh.adjacency().get(edge);
+            if (incident == null) {
+                continue;
+            }
+            for (Triangle neighbor : incident) {
+                if (remaining.remove(neighbor)) {
+                    component.add(neighbor);
+                    queue.addLast(neighbor);
+                }
+            }
+        }
     }
 
     private static Map<Triangle, Interval> collectFaceIntervals(NavigationMesh mesh, Point2 start, Point2 finish) {
@@ -63,11 +138,9 @@ public final class PathSafety {
     }
 
     private static Set<Triangle> reachableFaces(NavigationMesh mesh, Map<Triangle, Interval> intervals,
-                                                Triangle seed) {
-        Set<Triangle> visited = new HashSet<>();
-        ArrayDeque<Triangle> queue = new ArrayDeque<>();
-        visited.add(seed);
-        queue.add(seed);
+                                                Set<Triangle> seeds) {
+        Set<Triangle> visited = new HashSet<>(seeds);
+        ArrayDeque<Triangle> queue = new ArrayDeque<>(seeds);
         while (!queue.isEmpty()) {
             enqueueAdjacentFaces(mesh, intervals, queue.removeFirst(), visited, queue);
         }
@@ -154,12 +227,15 @@ public final class PathSafety {
         if (!Double.isFinite(radius) || radius < 0 || path.isEmpty()) {
             throw new IllegalArgumentException("Radius and path must be valid");
         }
+        Set<Triangle> activeFaces = null;
         for (int index = 0; index < path.size(); index++) {
             Point2 start = path.get(Math.max(0, index - 1));
             Point2 finish = path.get(index);
-            if (!segmentInDomain(mesh, start, finish) || !clearsWalls(mesh, start, finish, radius)) {
+            Set<Triangle> nextFaces = reachableFinishFaces(mesh, start, finish, activeFaces);
+            if (nextFaces.isEmpty() || !clearsWalls(mesh, start, finish, radius)) {
                 return false;
             }
+            activeFaces = nextFaces;
         }
         return true;
     }

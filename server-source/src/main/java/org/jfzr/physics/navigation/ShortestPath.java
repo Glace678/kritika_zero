@@ -15,6 +15,7 @@ import java.util.PriorityQueue;
 import java.util.Set;
 
 import org.jfzr.physics.navigation.NavigationMesh.Edge;
+import org.jfzr.physics.navigation.NavigationMesh.Triangle;
 
 /**
  * Homogeneous point-shortest route in the entire polygon, not only in a chosen
@@ -46,37 +47,42 @@ public final class ShortestPath {
             vertices.add(boundary.second());
         }
         Search search = new Search(mesh, vertices, finish);
-        search.costs.put(start, 0.0);
-        search.pending.add(new Entry(start, 0.0, start.distance(finish)));
+        for (Set<Triangle> component : PathSafety.localFaceComponents(mesh, start)) {
+            Node startNode = new Node(start, component);
+            search.costs.put(startNode, 0.0);
+            search.pending.add(new Entry(startNode, 0.0, start.distance(finish)));
+        }
         while (!search.pending.isEmpty()) {
             Entry current = search.pending.remove();
-            if (current.cost != search.costs.get(current.point)) {
+            if (current.cost != search.costs.get(current.node)) {
                 continue;
             }
             // The heuristic orders work, but rounded length estimates do not decide correctness.
-            double bestGoal = search.costs.getOrDefault(finish, Double.POSITIVE_INFINITY);
-            if (!current.point.equals(finish) && current.cost < bestGoal) {
+            if (!current.node.point.equals(finish) && current.cost < search.bestGoalCost) {
                 search.expand(current);
             }
         }
-        if (search.costs.containsKey(finish)) {
-            return trace(search.parents, finish);
+        if (search.bestGoalNode != null) {
+            return trace(search.parents, search.bestGoalNode);
         }
         return List.of();
     }
 
-    private static List<Point2> trace(Map<Point2, Point2> parents, Point2 finish) {
+    private static List<Point2> trace(Map<Node, Node> parents, Node finish) {
         List<Point2> path = new ArrayList<>();
-        Point2 point = finish;
-        while (point != null) {
-            path.add(point);
-            point = parents.get(point);
+        Node node = finish;
+        while (node != null) {
+            path.add(node.point);
+            node = parents.get(node);
         }
         Collections.reverse(path);
         return List.copyOf(path);
     }
 
-    private record Entry(Point2 point, double cost, double priority) implements Comparable<Entry> {
+    private record Node(Point2 point, Set<Triangle> faces) {
+    }
+
+    private record Entry(Node node, double cost, double priority) implements Comparable<Entry> {
         @Override
         public int compareTo(Entry other) {
             return Double.compare(priority, other.priority);
@@ -87,9 +93,11 @@ public final class ShortestPath {
         private final NavigationMesh mesh;
         private final Set<Point2> vertices;
         private final Point2 goal;
-        private final Map<Point2, Double> costs = new HashMap<>();
-        private final Map<Point2, Point2> parents = new HashMap<>();
+        private final Map<Node, Double> costs = new HashMap<>();
+        private final Map<Node, Node> parents = new HashMap<>();
         private final PriorityQueue<Entry> pending = new PriorityQueue<>();
+        private Node bestGoalNode;
+        private double bestGoalCost = Double.POSITIVE_INFINITY;
 
         Search(NavigationMesh mesh, Set<Point2> vertices, Point2 goal) {
             this.mesh = mesh;
@@ -99,19 +107,35 @@ public final class ShortestPath {
 
         void expand(Entry current) {
             for (Point2 next : vertices) {
-                if (next.equals(current.point)) {
+                if (next.equals(current.node.point)) {
                     continue;
                 }
-                double nextCost = current.cost + current.point.distance(next);
-                if (!Double.isFinite(nextCost) && PathSafety.segmentInDomain(mesh, current.point, next)) {
+                double nextCost = current.cost + current.node.point.distance(next);
+                if (Double.isFinite(nextCost) && nextCost >= bestGoalCost) {
+                    continue;
+                }
+                Set<Triangle> nextFaces = PathSafety.reachableFinishFaces(
+                    mesh, current.node.point, next, current.node.faces);
+                if (nextFaces.isEmpty()) {
+                    continue;
+                }
+                if (!Double.isFinite(nextCost)) {
                     throw new IllegalArgumentException("Route cost outside finite binary64 range");
                 }
-                if (nextCost < costs.getOrDefault(next, Double.POSITIVE_INFINITY)
-                    && PathSafety.segmentInDomain(mesh, current.point, next)) {
-                    costs.put(next, nextCost);
-                    parents.put(next, current.point);
-                    pending.add(new Entry(next, nextCost, nextCost + next.distance(goal)));
-                }
+                relax(current.node, new Node(next, Set.copyOf(nextFaces)), nextCost);
+            }
+        }
+
+        private void relax(Node currentNode, Node nextNode, double nextCost) {
+            if (nextCost >= costs.getOrDefault(nextNode, Double.POSITIVE_INFINITY)) {
+                return;
+            }
+            costs.put(nextNode, nextCost);
+            parents.put(nextNode, currentNode);
+            pending.add(new Entry(nextNode, nextCost, nextCost + nextNode.point.distance(goal)));
+            if (nextNode.point.equals(goal) && nextCost < bestGoalCost) {
+                bestGoalCost = nextCost;
+                bestGoalNode = nextNode;
             }
         }
     }
