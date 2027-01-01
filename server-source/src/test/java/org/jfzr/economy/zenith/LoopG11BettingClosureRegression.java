@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.economy.MailService;
 import org.jfzr.feature.P12EconomyService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12WaveRouter;
@@ -64,6 +65,7 @@ public final class LoopG11BettingClosureRegression {
     s.accountId(accountId);
     s.playerSerial(charId * 10);
     s.account(name);
+    s.villageEntry(true);
     return s;
   }
 
@@ -834,6 +836,7 @@ public final class LoopG11BettingClosureRegression {
       onlineAlice.accountId(1L);
       onlineAlice.playerSerial(1010);
       onlineAlice.account("Alice");
+      onlineAlice.villageEntry(true);
       byte[] p8 = new PacketWriter().u32(1).u32(100).toByteArray();
       byte[] p12 = new PacketWriter().u32(1).u32(0).u32(200).toByteArray();
       byte[] p16 = new PacketWriter().u32(1).u32(0).u64(300L).toByteArray();
@@ -906,6 +909,19 @@ public final class LoopG11BettingClosureRegression {
     check(round107Net == 0L && mailEscrowNet == 3000L,
         "betting:round:107 cleared to 0 and escrow:mail:101:<mailId> holds exact 3000");
     exec(db, "UPDATE game_character SET gold = " + savedAliceGold + " WHERE id = 101");
+    MailService mailService = new MailService(db);
+    MailService.ClaimDetail claimDetail = mailService.claimDetailed(101L, mailId);
+    check(claimDetail.gold() == savedAliceGold + 3000L && goldOf(db, 101) == savedAliceGold + 3000L,
+        "full-wallet betting payout mail claims via MailService.claimDetailed with exact 3000 gold");
+    check(queryLong(db, "SELECT claimed FROM track2_mail WHERE id = ?", mailId) == 1L,
+        "claimed betting payout mail marked claimed=1");
+    long mailEscrowAfterClaim = queryLong(db,
+        "SELECT COALESCE(SUM(CASE WHEN sink_account = ? AND side = 1 THEN delta_amount"
+            + " WHEN source_account = ? AND side = -1 THEN delta_amount ELSE 0 END), 0)"
+            + " FROM economy_double_entry_journal",
+        "escrow:mail:101:" + mailId, "escrow:mail:101:" + mailId);
+    check(mailEscrowAfterClaim == 0L,
+        "escrow:mail:101:<mailId> cleared to 0 after MailService.claimDetailed");
 
     // Case 2: Single payout > Integer.MAX_VALUE split into multiple currency mails
     P12EconomyService.openBettingRound(dao, 108, System.currentTimeMillis() + 60_000L, 0);
@@ -1051,6 +1067,95 @@ public final class LoopG11BettingClosureRegression {
     verifyJournalBalanced(db);
   }
 
+  private static boolean settleRejected(P12WaveStateDao dao, int roundId, int winOpt) {
+    try {
+      P12EconomyService.settleBettingRound(dao, roundId, winOpt, "");
+      return false;
+    } catch (BusinessRejectionException expected) {
+      return true;
+    }
+  }
+
+  private static void verifyOptionIdGuardAndVoidSettlement() throws Exception {
+    Path dir = Files.createTempDirectory("loop-g11-betting-option-guard-");
+    Path dbPath = dir.resolve("betting.db");
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedSchema(db);
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        runOptionIdGuardAndVoidChecks(db, dao);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+      Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void runOptionIdGuardAndVoidChecks(Database db, P12WaveStateDao dao) throws Exception {
+    Session alice = makeSession(101, 1L, "Alice");
+    Session bob = makeSession(102, 2L, "Bob");
+    long aliceBefore = goldOf(db, 101);
+    long bobBefore = goldOf(db, 102);
+
+    P12EconomyService.openBettingRound(dao, 209, System.currentTimeMillis() + 60_000L, 500);
+    long journalBeforeBadOpt = journalRowCount(db);
+    int[] badOptions = {-1, 0, -100};
+    for (int badOpt : badOptions) {
+      check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+          new PacketWriter().u32(badOpt).u32(1000).toByteArray())) == 1,
+          "0x30A2 rejects non-positive optionId=" + badOpt);
+    }
+    check(goldOf(db, 101) == aliceBefore, "non-positive optionId bets deduct 0 gold");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 209") == 0L,
+        "non-positive optionId bets persist 0 tickets");
+    check(journalRowCount(db) == journalBeforeBadOpt, "non-positive optionId bets write 0 ledger rows");
+
+    String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+    System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "true");
+    try {
+      check(P12StockSaveBridge.placeBettingStakeAtomic(dao, 101, 209, -1, 1000L).rejected(),
+          "bridge placeBettingStakeAtomic rejects optionId=-1");
+      check(P12StockSaveBridge.placeBettingStakeAtomic(dao, 101, 209, 0, 1000L).rejected(),
+          "bridge placeBettingStakeAtomic rejects optionId=0");
+    } finally {
+      if (prevStockSync == null) {
+        System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+      } else {
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prevStockSync);
+      }
+    }
+
+    check(settleRejected(dao, 209, 0), "settleBettingRound rejects invalid winningOption=0");
+    check(settleRejected(dao, 209, -2), "settleBettingRound rejects invalid winningOption=-2");
+
+    // Honest bets + void settlement (winningOption = -1) -> full refund without fee
+    check(resultCode(dispatch(db, alice, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(1).u32(1000).toByteArray())) == 0, "Alice bets 1000 on opt1 in void round 209");
+    check(resultCode(dispatch(db, bob, P12EconomyService.OP_BETTING_REQUEST,
+        new PacketWriter().u32(2).u32(2000).toByteArray())) == 0, "Bob bets 2000 on opt2 in void round 209");
+    // Even if a corrupted option_id = -1 row exists in DB, winningOption = -1 must force winPool = 0L
+    exec(db, "INSERT INTO p12_betting_ticket(character_id,round_id,option_id,stake,status,updated_at)"
+        + " VALUES(101, 209, -1, 50, 'PLACED', 1)");
+    seedBettingPoolFunding(db, 209, 50L);
+
+    P12EconomyService.settleBettingRound(dao, 209, -1, "");
+    check(queryLong(db, "SELECT settled_win_pool FROM p12_betting_round WHERE round_id = 209") == 0L,
+        "void settlement winningOption=-1 forces settled_win_pool=0 even with option_id=-1 row");
+    check(Boolean.TRUE.equals(dispatch(db, alice, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "void round 209 refunds Alice");
+    check(Boolean.TRUE.equals(dispatch(db, bob, P12EconomyService.OP_BETTING_REWARD, new byte[0])
+        .get("IsSucceeded")), "void round 209 refunds Bob");
+    check(goldOf(db, 101) == aliceBefore + 50L && goldOf(db, 102) == bobBefore,
+        "void round 209 refunds each player exact stake only without pool hijack");
+    check(queryLong(db, "SELECT COUNT(*) FROM p12_betting_ticket WHERE round_id = 209 AND status = 'REFUNDED'") == 3L,
+        "all tickets in void round 209 marked REFUNDED");
+    verifyJournalBalanced(db);
+  }
+
   public static void main(String[] args) throws Exception {
     String prevStockSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
     System.clearProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
@@ -1089,6 +1194,7 @@ public final class LoopG11BettingClosureRegression {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
+    verifyOptionIdGuardAndVoidSettlement();
     System.out.println("LOOP_G11_BETTING_CLOSURE_REGRESSION PASS assertions=" + assertions);
   }
 }

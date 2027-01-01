@@ -44,6 +44,8 @@ public final class P12EconomyService {
   public static final int OP_CASH_EXCHANGE_GOLD_LIST = 0xE583;
   public static final int OP_BETTING_REQUEST = 0x30A2;
   public static final int OP_BETTING_REWARD = 0xAB57;
+  // Aligns mail-escrow ledger opcode with OrdinaryMailJournal.BETTING_REWARD; protocol routing stays OP_BETTING_REWARD (0xAB57).
+  private static final int LEDGER_OP_BETTING_MAIL_ESCROW = 0xA89C;
   public static final int OP_BETTING_INFO = 0xBCE9;
   public static final int OP_BETTING_GUILD_COMP_INFO = 0xD133;
   public static final int OP_LUCKY_CHANGE_NUMBER = ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER;
@@ -321,6 +323,9 @@ public final class P12EconomyService {
   }
 
   public static void settleBettingRound(P12WaveStateDao stateDao, int roundId, int winningOption, String winPlayer) {
+    if (winningOption <= 0 && winningOption != -1) {
+      throw new BusinessRejectionException("Invalid betting winningOption: " + winningOption);
+    }
     ensureBettingSchema(stateDao);
     stateDao.runAtomic(true, conn -> {
       long[] pools = readPendingRoundPools(conn, roundId, winningOption);
@@ -470,13 +475,13 @@ public final class P12EconomyService {
     }
     int myTickets = (int) charTotals[0];
     boolean settled = "SETTLED".equals(round.state());
-    long[] pools = settled && round.winningOption() >= 0
+    long[] pools = settled && round.winningOption() > 0
         ? resolveSettledRoundPools(conn, round)
         : new long[] {totalPool, 0L};
     long distributable = computeDistributablePool(pools[0], round.feeBps());
     long winPool = pools[1];
     double rewardRate = settled && winPool > 0L ? (double) distributable / (double) winPool : 0.0;
-    boolean isWin = settled && round.winningOption() >= 0 && winPool > 0L && charTotals[2] > 0L;
+    boolean isWin = settled && round.winningOption() > 0 && winPool > 0L && charTotals[2] > 0L;
     long[] outcome = computeSettledOutcome(settled, isWin, charTotals[1], charTotals[2], pools[0], distributable, winPool);
     overrides.put("Type", 1);
     overrides.put("TotalTicketCount", (long) totalTickets);
@@ -666,7 +671,7 @@ public final class P12EconomyService {
     }
     int bettingType = (int) new PacketReader(body).u32();
     long stake = readBettingStake(body);
-    if (stake <= 0L) {
+    if (bettingType <= 0 || stake <= 0L) {
       overrides.put("Result", 1);
       return true;
     }
@@ -682,7 +687,7 @@ public final class P12EconomyService {
 
   private static boolean placeBettingStakeAtomic(
       P12WaveStateDao stateDao, int characterId, int optionId, long stake) {
-    if (stateDao == null || characterId <= 0 || stake <= 0L || stake > Integer.MAX_VALUE) {
+    if (stateDao == null || characterId <= 0 || optionId <= 0 || stake <= 0L || stake > Integer.MAX_VALUE) {
       return false;
     }
     if (!enforceRuntimeArbitrageGuard(stateDao)) {
@@ -699,7 +704,7 @@ public final class P12EconomyService {
 
   private static boolean placeBettingStakeInTx(
       Connection conn, int characterId, int optionId, long stake, long now) throws SQLException {
-    if (!hasStockWallet(conn, characterId)) {
+    if (optionId <= 0 || !hasStockWallet(conn, characterId)) {
       return false;
     }
     BettingRound active = loadLatestBettingRound(conn);
@@ -917,7 +922,7 @@ public final class P12EconomyService {
       if (poolBalance < payout) {
         throw new BusinessRejectionException("Insufficient betting pool balance");
       }
-      ledger = new UnifiedGameLedgerRepository(conn, OP_BETTING_REWARD, requestKey);
+      ledger = new UnifiedGameLedgerRepository(conn, LEDGER_OP_BETTING_MAIL_ESCROW, requestKey);
     }
     long remaining = payout;
     int partIndex = 0;
@@ -1025,7 +1030,7 @@ public final class P12EconomyService {
   private static long settleSingleTicketInTx(
       Connection conn, long[] ticket, int winOpt, boolean refundAll, long distributable, long winPool, long now)
       throws SQLException {
-    boolean won = !refundAll && ticket[1] == winOpt && winPool > 0L;
+    boolean won = !refundAll && winOpt > 0 && ticket[1] == winOpt && winPool > 0L;
     String nextStatus = "LOST";
     if (refundAll) {
       nextStatus = "REFUNDED";
@@ -1093,14 +1098,20 @@ public final class P12EconomyService {
       ps.setInt(1, winOpt);
       ps.setInt(2, roundId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? new long[] {rs.getLong(1), rs.getLong(2)} : new long[] {0L, 0L};
+        if (!rs.next()) {
+          return new long[] {0L, 0L};
+        }
+        long totalPool = rs.getLong(1);
+        long winPool = winOpt > 0 ? rs.getLong(2) : 0L;
+        return new long[] {totalPool, winPool};
       }
     }
   }
 
   private static long[] resolveSettledRoundPools(Connection conn, BettingRound round) throws SQLException {
     if (round.settledTotalPool() >= 0L && round.settledWinPool() >= 0L) {
-      return new long[] {round.settledTotalPool(), round.settledWinPool()};
+      long winPool = round.winningOption() > 0 ? round.settledWinPool() : 0L;
+      return new long[] {round.settledTotalPool(), winPool};
     }
     return readPendingRoundPools(conn, round.roundId(), round.winningOption());
   }
@@ -1131,7 +1142,7 @@ public final class P12EconomyService {
       }
     }
     double rate = 0.0;
-    if (round != null && round.winningOption() >= 0) {
+    if (round != null && round.winningOption() > 0) {
       long[] pools = resolveSettledRoundPools(conn, round);
       long dist = computeDistributablePool(pools[0], round.feeBps());
       rate = pools[1] > 0L ? (double) dist / (double) pools[1] : 0.0;
