@@ -1,7 +1,7 @@
-/* 【模块职责】提供登录与切线协议边界的零冲突守卫，校验登录包尾字节、窄字符串、切线信封尾、封禁复核及异常撤销。
- * 【上游入口与下游输出】供合并窗口由 ClientLogon、LoginBusinessFrames 与 GatewayHandler 1 行接线调用；依赖既有协议与会话类型。
- * 【线程模型与不变量】无状态纯静态工具类，线程安全；不修改入参字节数组，失败路径先 revoke 会话再执行关闭回调。
- * 【安全修改指南（供人类与轻量 AI 阅读）】修改边界上限或信封尾规则后运行 L053_LoginProtocolBoundaryFuzzTest 与 test.py。
+/* 【模块职责】提供登录与切线协议边界的零冲突守卫，校验登录包尾字节、窄字符串、切线信封尾、封禁复核、异常撤销及 ShutDown 票据吊销。
+ * 【上游入口与下游输出】供合并窗口由 ClientLogon、LoginBusinessFrames、GatewayHandler 与 GatewayBusinessRequests 1 行接线调用；依赖既有协议与会话类型。
+ * 【线程模型与不变量】无状态纯静态工具类，线程安全；不修改入参字节数组，失败与关闭路径先 revoke 会话再吊销票据并关闭连接。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】修改边界上限、信封尾或 ShutDown 规则后运行 L053_LoginProtocolBoundaryFuzzTest 与 test.py。
  */
 
 package org.jfzr.redteam.guards;
@@ -18,6 +18,7 @@ import org.jfzr.session.Session;
 public final class L053_LoginProtocolBoundaryGuard {
   public static final int OP_LOGON = 28971;
   public static final int OP_SWITCH_CHANNEL = 46725;
+  public static final int OP_GATEWAY_SHUTDOWN = 58185;
   public static final int MAX_LOGIN_KEY_BYTES = 256;
   public static final int MAX_GAME_SIGNATURE_BYTES = 512;
   private static final int ENVELOPE_TRAILER_BYTES = 3;
@@ -46,6 +47,25 @@ public final class L053_LoginProtocolBoundaryGuard {
     return new ClientLogon(account, portalUserId, loginKey, otp, inGameWeb, gameSignature);
   }
 
+  public static boolean isValidNativeEnvelopeTrailer(int opcode, byte[] body, int payloadLength) {
+    if (body == null || payloadLength < 0 || body.length != payloadLength + ENVELOPE_TRAILER_BYTES) {
+      return false;
+    }
+    try {
+      NativeRequestEnvelope.payload(new Packet(opcode, body), payloadLength, payloadLength);
+      return true;
+    } catch (IllegalArgumentException invalidEnvelope) {
+      return false;
+    }
+  }
+
+  public static boolean verifySwitchClaimEnvelopeTrailer(byte[] body, PacketReader reader) {
+    if (body == null || reader == null) {
+      return false;
+    }
+    return validateSwitchClaimTrailer(body, reader.position(), reader.remaining(), true);
+  }
+
   public static boolean validateSwitchClaimTrailer(byte[] body, int offsetAfterKey, int remaining) {
     return validateSwitchClaimTrailer(body, offsetAfterKey, remaining, true);
   }
@@ -64,13 +84,7 @@ public final class L053_LoginProtocolBoundaryGuard {
     if (!allowEnvelopeTrailer || remaining != ENVELOPE_TRAILER_BYTES) {
       return false;
     }
-    try {
-      NativeRequestEnvelope.payload(
-          new Packet(OP_SWITCH_CHANNEL, body), offsetAfterKey, offsetAfterKey);
-      return true;
-    } catch (IllegalArgumentException invalidEnvelope) {
-      return false;
-    }
+    return isValidNativeEnvelopeTrailer(OP_SWITCH_CHANNEL, body, offsetAfterKey);
   }
 
   public static boolean canIssueSwitchTicket(AccountDao.Account account) {
@@ -91,6 +105,22 @@ public final class L053_LoginProtocolBoundaryGuard {
     } finally {
       if (closeAction != null) {
         closeAction.run();
+      }
+    }
+  }
+
+  public static void onGatewayShutdown(Session session, Runnable revokeTickets) {
+    try {
+      if (session != null) {
+        session.shutdownRequested(true);
+        session.revoke();
+      }
+      if (revokeTickets != null) {
+        revokeTickets.run();
+      }
+    } finally {
+      if (session != null && session.channel() != null) {
+        session.channel().close();
       }
     }
   }
