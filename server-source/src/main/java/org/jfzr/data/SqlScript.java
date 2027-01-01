@@ -85,9 +85,13 @@ final class SqlScript {
     private void readWord() {
       int start = position;
       position = wordEnd(sql, position);
-      String word = sql.substring(start, position).toUpperCase(Locale.ROOT);
-      trigger = trackTriggerKeyword(leading, word, trigger);
-      complete = trigger && boundary && "END".equals(word);
+      // Only the first three words can introduce a trigger; only a post-semicolon END can close it.
+      complete = false;
+      if (leading.size() < 3 || (trigger && boundary)) {
+        String word = sql.substring(start, position).toUpperCase(Locale.ROOT);
+        trigger = trackTriggerKeyword(leading, word, trigger);
+        complete = trigger && boundary && "END".equals(word);
+      }
       boundary = false;
       current.append(sql, start, position);
     }

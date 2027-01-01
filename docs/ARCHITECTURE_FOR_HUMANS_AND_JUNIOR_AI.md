@@ -103,3 +103,6 @@ GuildExpeditionService 仍是对外入口。GuildSiegeBoard 用一次分区查�
 
 ### 静态 SQL 安装与任务拓扑
 Database.executeStatements 只供自有脚本调用，沿用 SqlScript 对引号、注释和触发器的完整解析。P12 安装只在读入口统一换行，保持 Windows 上原有 SQLite 结构文本不变；业务表和事务仍由调用方管理。QuestCatalogInspector export-topology 只写新建的诊断库，来源摘要由调用方独立提供，不能当作任务可接取证明。
+
+### SQL 分句与宠物外观落盘
+SqlScript 只在识别语句前三个词或触发器内分句边界时生成大写关键字；SQL 原文、引号、注释和触发器正文都不改写。PetAndServantLifecycleService 决定物品、费用和进化条件，再把同一事务交给 PetAppearanceStore 更新外观、百分比或天赋；不要从库层另开连接，也不要把旧表的基础外观和投影表的缺省策略混为一谈。
