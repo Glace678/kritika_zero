@@ -30,6 +30,9 @@ final class CharacterLifecycle {
         game, clientSession, OpcodeCatalog.OP_CREATE_PLAYER, packet)) {
       return;
     }
+    if (SessionGatewayRouter.rejectIfBanned(game, clientSession, "onCreatePlayer")) {
+      return;
+    }
     if (clientSession.characterId() > 0) {
       log.warn(
           "[Game]   创建被拒：会话已绑定活跃角色 characterId={} account='{}'",
@@ -333,6 +336,9 @@ final class CharacterLifecycle {
         game, clientSession, OpcodeCatalog.OP_DELETE_PLAYER, packet)) {
       return;
     }
+    if (SessionGatewayRouter.rejectIfBanned(game, clientSession, "onDeletePlayer")) {
+      return;
+    }
     String currentAccount = clientSession.account();
     String leadingWString = PlayerManagement.readLeadingWString(packet.body());
     log.info(
@@ -461,6 +467,9 @@ final class CharacterLifecycle {
   static void onRestorePlayer(GameHandler game, Session clientSession, Packet packet) {
     if (GameHandler.rejectIfSecondPasswordRequired(
         game, clientSession, OpcodeCatalog.OP_RESTORE_PLAYER, packet)) {
+      return;
+    }
+    if (SessionGatewayRouter.rejectIfBanned(game, clientSession, "onRestorePlayer")) {
       return;
     }
     String currentAccount = clientSession.account();

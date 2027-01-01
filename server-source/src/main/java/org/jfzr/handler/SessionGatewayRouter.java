@@ -46,7 +46,12 @@ final class SessionGatewayRouter {
   static void bindSessions(UnifiedOpcodeDispatcher.Builder<GameHandler> index) {
     index.positioned("gateway.switch", SessionGatewayRouter::requestChannel, OP_REQUEST_SWITCH_CHANNEL);
     index.positioned("gateway.selection",
-        (h, s, p) -> SessionSelectionSync.onPacket(h.ctx, s, p, () -> detachCharacterRuntime(h, s)),
+        (h, s, p) -> {
+          if (rejectIfBanned(h, s, "gateway.selection")) {
+            return;
+          }
+          SessionSelectionSync.onPacket(h.ctx, s, p, () -> detachCharacterRuntime(h, s));
+        },
         OP_GATEWAY_SELECTION_D102, OP_GATEWAY_SELECTION_F707);
     index.game("gateway.enter", SessionGatewayRouter::onSwitchChannel, OP_SWITCH_CHANNEL);
     index.game("gateway.list", SessionGatewayRouter::onListPlayers, OP_LIST_PLAYERS);
@@ -95,7 +100,7 @@ final class SessionGatewayRouter {
     SessionSelectionSync.onPacket(game.ctx, clientSession, packet);
   }
 
-  private static boolean rejectIfBanned(GameHandler game, Session session, String entry) {
+  static boolean rejectIfBanned(GameHandler game, Session session, String entry) {
     if (session == null || game == null || game.ctx == null) {
       return true;
     }
@@ -114,9 +119,7 @@ final class SessionGatewayRouter {
       game.ctx.loginFrames().revokeSwitchTickets(account);
       game.ctx.sessions().revokeAccountSessions(account);
     }
-    if (session.channel() != null) {
-      session.channel().close();
-    }
+    GameHandler.closeChannelQuietly(session);
     return true;
   }
 

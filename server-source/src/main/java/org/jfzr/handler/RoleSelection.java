@@ -135,6 +135,9 @@ final class RoleSelection {
         game, clientSession, OpcodeCatalog.OP_SELECT_PLAYER, packet)) {
       return;
     }
+    if (SessionGatewayRouter.rejectIfBanned(game, clientSession, "onSelectPlayer")) {
+      return;
+    }
     String currentFirstWString = firstWString(packet.body());
     log.info(
         "[Game] \u2605SelectPlayer \u6536\u5230 len={} \u89d2\u8272\u540d='{}' body={}",
