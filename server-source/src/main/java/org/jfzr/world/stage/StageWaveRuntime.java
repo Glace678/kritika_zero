@@ -164,12 +164,16 @@ public final class StageWaveRuntime {
     return timeline != null && objects == timeline;
   }
 
+  private static boolean isSoloReachable(StageGraph.LocationEffect event) {
+    return event.users() == 1 && event.monsters() == 0;
+  }
+
   private void refresh(Binding bound) {
     Set<String> retired = objects == null ? Set.of() : objects.scripted();
     var fronts = engine.fronts();
     int remaining = 0;
     for (var event : bound.definition().sectors().get(bound.sector()).locations()) {
-      if (event.users() == 1 && event.monsters() == 0 && !emittedLocations.contains(event.id())) {
+      if (isSoloReachable(event) && !emittedLocations.contains(event.id())) {
         remaining++;
       }
     }
@@ -322,7 +326,7 @@ public final class StageWaveRuntime {
     }
     int delivered = 0;
     for (var event : bound.definition().sectors().get(bound.sector()).locations()) {
-      if (event.contains(x, z) && !emittedLocations.contains(event.id())) {
+      if (isSoloReachable(event) && event.contains(x, z) && !emittedLocations.contains(event.id())) {
         delivered += location(context, bound, event, x, z);
       }
     }

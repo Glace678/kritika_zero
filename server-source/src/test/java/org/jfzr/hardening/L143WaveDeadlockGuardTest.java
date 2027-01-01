@@ -6,19 +6,30 @@
 
 package org.jfzr.hardening;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.NpcClassifier;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.WaveSpawner;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 import org.jfzr.world.stage.StageGraph;
@@ -49,6 +60,7 @@ public final class L143WaveDeadlockGuardTest {
     verifyTwoFittingAndOneOversizedPoolCycle();
     verifyIgnoreSectorLimitUsesAllPools();
     verifyUnreachableLocationEventsDoNotBlockSoloClear();
+    verifyAuthoritativeLocationSkipsUnreachableWithoutDatabaseOpen();
     verifyZeroDeadlineClearedSectorPassageAndLimits();
     System.out.println("L143_WAVE_DEADLOCK_GUARD_TEST all checks passed");
   }
@@ -217,6 +229,242 @@ public final class L143WaveDeadlockGuardTest {
       channel.finishAndReleaseAll();
       deleteRecursively(root);
     }
+  }
+
+  private static void verifyAuthoritativeLocationSkipsUnreachableWithoutDatabaseOpen()
+      throws Exception {
+    Path root = Files.createTempDirectory("l143-loc-no-db-");
+    Path resources = root.resolve("res");
+    Path dbPath = root.resolve("test.db");
+    var channel = new EmbeddedChannel();
+    Database db = null;
+    GameContext context = null;
+    try {
+      writeSoloLocationFixtureXml(resources);
+      db = createSoloLocationFixtureDb(dbPath);
+      NpcClassifier.bindSources(resources.toString(), db);
+      WaveSpawner.bindResourceRoot(resources.toString());
+      context = createGameContext(dbPath, resources, db);
+
+      var session = createSession(channel, "SoloLocStage", "Sector01");
+      session.stageRoom().combat().bindCombat(db, resources, session, 1, 1, "NORMAL");
+      var waves = session.stageRoom().waves();
+      waves.bind(session, context.stageInfos().catalog(), System.nanoTime());
+      drainOutbound(channel);
+
+      // 命中 users=1, monsters=2 触发盒：必须直接短路返回 0，不发刷怪包且不写入 emittedLocations。
+      int blocked = invokeAuthoritativeLocation(waves, context, session, 10.0, 10.0);
+      require(blocked == 0, "users=1, monsters=2 location event must return 0, got " + blocked);
+      require(countSpawnPackets(channel) == 0, "unreachable location event must not emit 0x6D54");
+      require(waves.confirmedLocationCount(session) == 0,
+          "unreachable location event must not be recorded in emittedLocations");
+
+      // 命中 users=1, monsters=0 触发盒：必须正常查库并刷出 1 只怪物。
+      int spawned = invokeAuthoritativeLocation(waves, context, session, 20.0, 20.0);
+      require(spawned == 1, "users=1, monsters=0 location event must spawn 1 mob, got " + spawned);
+      require(countSpawnPackets(channel) == 1, "reachable location event must emit 1 0x6D54 packet");
+      require(waves.confirmedLocationCount(session) == 1,
+          "reachable location event must record emittedLocations count 1");
+
+      // 关闭数据库后再次命中 users=1, monsters=2 与 users=2, monsters=0 触发盒：
+      // 若进入 location() 调用 database().open() 将立即抛 IllegalStateException("Cannot verify...")，
+      // 未抛异常且返回 0 证明热路径零开库。
+      db.close();
+      int afterCloseMonsters = invokeAuthoritativeLocation(waves, context, session, 10.0, 10.0);
+      int afterCloseCoop = invokeAuthoritativeLocation(waves, context, session, 30.0, 30.0);
+      require(afterCloseMonsters == 0,
+          "closed-db monsters=2 trigger must short-circuit with 0 without opening DB");
+      require(afterCloseCoop == 0,
+          "closed-db users=2 trigger must short-circuit with 0 without opening DB");
+      require(countSpawnPackets(channel) == 0, "closed-db unreachable triggers must not emit packets");
+    } finally {
+      NpcClassifier.bindDatabase(null);
+      if (context != null) {
+        context.close();
+      } else if (db != null) {
+        db.close();
+      }
+      channel.finishAndReleaseAll();
+      deleteRecursively(root);
+    }
+  }
+
+  private static int invokeAuthoritativeLocation(
+      StageWaveRuntime waves, GameContext context, Session session, double x, double z)
+      throws Exception {
+    Method method = StageWaveRuntime.class.getDeclaredMethod(
+        "authoritativeLocation", GameContext.class, Session.class, double.class, double.class);
+    method.setAccessible(true);
+    return (int) method.invoke(waves, context, session, x, z);
+  }
+
+  private static GameContext createGameContext(Path dbPath, Path resources, Database db)
+      throws Exception {
+    var config = new ServerConfig(
+        "127.0.0.1", 23333, 23332, 23331,
+        dbPath.toString(), resources.toString(), ServerConfig.FrameMode.FRAMED, 4096,
+        "TestWorld", "COMFORTABLE", "127.0.0.1", "INFO",
+        false, 65389, false, false, "13", false, 6, 8, 30, 15, false, "",
+        SoloBalance.VANILLA);
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static void writeSoloLocationFixtureXml(Path resources) throws IOException {
+    Path dbDir = resources.resolve("Common/Database");
+    Files.createDirectories(dbDir.resolve("Stage"));
+    Files.createDirectories(dbDir.resolve("NpcList"));
+    copyFormulaScripts(resources);
+    Files.writeString(dbDir.resolve("Stage/SoloLocStage.xml"),
+        """
+        <allm><Stage><item type="Apple::Sdb::StageInfo">
+        <Id value="SoloLocStage"/><StageType value="Normal"/><StartingSectorId value="Sector01"/>
+        <StartingPosition value="(0,0)"/><Level value="1"/>
+        <Sectors>
+          <item type="Apple::Sdb::Sector">
+            <Id value="Sector01"/><SectorPath value="/Test/SoloLocS1"/><SectorCenterPosition value="(0,0,0)"/>
+            <SectorSpecificEvents>
+              <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                <Id value="MonsterThresholdLocEvt"/>
+                <Condition>
+                  <SpecificConditionType value="ENTER_LOCATION"/>
+                  <MonsterCount value="2"/>
+                  <LocationConditions>
+                    <item><Position value="(10,10)"/><Range value="(4,4)"/><UserCount value="1"/></item>
+                  </LocationConditions>
+                </Condition>
+                <Achieve><CreateMonsterInfos>
+                  <item><NpcId value="TestMob"/><Position value="(10,10)"/><Direction value="(0,0,1)"/></item>
+                </CreateMonsterInfos></Achieve>
+              </item>
+              <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                <Id value="SoloReachableLocEvt"/>
+                <Condition>
+                  <SpecificConditionType value="ENTER_LOCATION"/>
+                  <MonsterCount value="0"/>
+                  <LocationConditions>
+                    <item><Position value="(20,20)"/><Range value="(4,4)"/><UserCount value="1"/></item>
+                  </LocationConditions>
+                </Condition>
+                <Achieve><CreateMonsterInfos>
+                  <item><NpcId value="TestMob"/><Position value="(20,20)"/><Direction value="(0,0,1)"/></item>
+                </CreateMonsterInfos></Achieve>
+              </item>
+              <item type="Apple::Sdb::SectorInfo::SectorSpecificEventInfo">
+                <Id value="CoopLocEvt"/>
+                <Condition>
+                  <SpecificConditionType value="ENTER_LOCATION"/>
+                  <MonsterCount value="0"/>
+                  <LocationConditions>
+                    <item><Position value="(30,30)"/><Range value="(4,4)"/><UserCount value="2"/></item>
+                  </LocationConditions>
+                </Condition>
+                <Achieve><CreateMonsterInfos>
+                  <item><NpcId value="TestMob"/><Position value="(30,30)"/><Direction value="(0,0,1)"/></item>
+                </CreateMonsterInfos></Achieve>
+              </item>
+            </SectorSpecificEvents>
+          </item>
+        </Sectors></item></Stage></allm>
+        """);
+    Files.writeString(dbDir.resolve("Stage/StageDifficultySettings.xml"),
+        """
+        <allm><StageDifficultySettings><item>
+          <Id value="NORMAL"/>
+          <StatusIncreaseRate>
+            <item><key value="MaxHp"/><value value="1.0"/></item>
+          </StatusIncreaseRate>
+        </item></StageDifficultySettings></allm>
+        """);
+    Files.writeString(dbDir.resolve("StageList.xml"),
+        "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/SoloLocStage.xml\"/></StageList></allm>");
+    Files.writeString(dbDir.resolve("NpcList/TestMob.xml"),
+        "<allm><Npc><item><Id value=\"TestMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/></item></Npc></allm>");
+  }
+
+  private static void copyFormulaScripts(Path resources) throws IOException {
+    String configured = System.getProperty("jfzr.test.resources");
+    Path[] candidates = configured != null && !configured.isBlank()
+        ? new Path[] {Path.of(configured, "Common/Script/Formula"),
+            Path.of("resource-minimal/Common/Script/Formula"),
+            Path.of("../resource-minimal/Common/Script/Formula")}
+        : new Path[] {Path.of("resource-minimal/Common/Script/Formula"),
+            Path.of("../resource-minimal/Common/Script/Formula")};
+    Path source = null;
+    for (Path candidate : candidates) {
+      if (Files.isDirectory(candidate)) {
+        source = candidate;
+        break;
+      }
+    }
+    require(source != null, "missing resource-minimal/Common/Script/Formula fixture directory");
+    Path target = resources.resolve("Common/Script/Formula");
+    Files.createDirectories(target);
+    try (var stream = Files.list(source)) {
+      for (Path file : stream.toList()) {
+        if (Files.isRegularFile(file)) {
+          Files.copy(file, target.resolve(file.getFileName()));
+        }
+      }
+    }
+  }
+
+  private static Database createSoloLocationFixtureDb(Path dbPath) throws Exception {
+    Database db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+    db.applySchema();
+    try (Connection c = db.open(); Statement s = c.createStatement()) {
+      s.execute("CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY, Id TEXT, StageType TEXT, StartingSectorId TEXT, StartingPosition TEXT, StartingRectangle TEXT, ClearExp TEXT, ClearGold TEXT, Level TEXT, IsStageLevelByPlayer TEXT, RandomSector_Enable TEXT, MaxDailyPlayCount TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT, EnterLevelRange TEXT, StageClearRewardRule_Id TEXT, LinkedStageId TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS Sector(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, SectorCenterPosition TEXT, SectorPath TEXT, IsBossSector TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS SectorSpecificEventInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Id TEXT, Condition_SpecificConditionType TEXT, Condition_MonsterCount TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS LocationConditionInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, Position TEXT, Range TEXT, UserCount TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS CreateMonsterInfo(row_id INTEGER PRIMARY KEY, _parent_table TEXT, _parent_row_id TEXT, _ordinal TEXT, NpcId TEXT, Position TEXT, Direction TEXT, DefaultActionId TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY, _parent_type TEXT, Id TEXT, RaceId TEXT, ClassType TEXT, Rank TEXT, Ignorable TEXT, DeltaLevel TEXT, Level TEXT, AiScript TEXT, HpGaugeLine TEXT, src_file TEXT, Unhitable TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS NamedNpc(Id TEXT, BaseNpcId TEXT, Rank TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS RaceInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+      s.execute("CREATE TABLE IF NOT EXISTS npc_vital_race(race_id TEXT PRIMARY KEY, hp_rate REAL)");
+      s.execute("CREATE TABLE IF NOT EXISTS npc_vital_default(npc_id TEXT PRIMARY KEY, hit_counter INTEGER, absolute_hp INTEGER, hp_rate REAL, little_hp REAL)");
+      s.execute("INSERT INTO StageInfo(row_id,Id,StageType,StartingSectorId,StartingPosition,Level) VALUES(1,'SoloLocStage','STAGE','Sector01','(0,0)','1')");
+      s.execute("INSERT INTO Sector(row_id,_parent_table,_parent_row_id,_ordinal,Id,SectorCenterPosition,SectorPath,IsBossSector) VALUES(1,'StageInfo','1','0','Sector01','(0,0,0)','/Test/SoloLocS1','false')");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(1,'Sector','1','0','MonsterThresholdLocEvt','ENTER_LOCATION','2')");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(1,'SectorSpecificEventInfo','1','0','(10,10)','(4,4)','1')");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(1,'SectorSpecificEventInfo','1','0','TestMob','(10,10)','(0,0,1)','')");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(2,'Sector','1','1','SoloReachableLocEvt','ENTER_LOCATION','0')");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(2,'SectorSpecificEventInfo','2','0','(20,20)','(4,4)','1')");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(2,'SectorSpecificEventInfo','2','0','TestMob','(20,20)','(0,0,1)','')");
+      s.execute("INSERT INTO SectorSpecificEventInfo VALUES(3,'Sector','1','2','CoopLocEvt','ENTER_LOCATION','0')");
+      s.execute("INSERT INTO LocationConditionInfo VALUES(3,'SectorSpecificEventInfo','3','0','(30,30)','(4,4)','2')");
+      s.execute("INSERT INTO CreateMonsterInfo VALUES(3,'SectorSpecificEventInfo','3','0','TestMob','(30,30)','(0,0,1)','')");
+      s.execute("INSERT INTO Npc VALUES(1,'','TestMob','MONSTER','WARRIOR','NORMAL','false','0','1','AI_Mob','','','false')");
+      s.execute("INSERT INTO npc_vital_default VALUES('TestMob',0,120,1.0,0.0)");
+    }
+    return db;
+  }
+
+  private static void drainOutbound(EmbeddedChannel channel) {
+    Object msg;
+    while ((msg = channel.readOutbound()) != null) {
+      ReferenceCountUtil.release(msg);
+    }
+  }
+
+  private static int countSpawnPackets(EmbeddedChannel channel) {
+    int count = 0;
+    Object msg;
+    while ((msg = channel.readOutbound()) != null) {
+      try {
+        if (msg instanceof Packet packet && packet.opcode() == 0x6D54) {
+          count++;
+        } else if (msg instanceof ByteBuf buf && buf.readableBytes() >= 6
+            && buf.getUnsignedShortLE(buf.readerIndex() + 4) == 0x6D54) {
+          count++;
+        }
+      } finally {
+        ReferenceCountUtil.release(msg);
+      }
+    }
+    return count;
   }
 
   private static void verifyZeroDeadlineClearedSectorPassageAndLimits() throws Exception {
