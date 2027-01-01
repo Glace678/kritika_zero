@@ -547,16 +547,17 @@ public final class PartyMiniGameService {
         limitSec = rs.getInt(6);
       }
     }
-    boolean timedOut = startedAt > 0L && (nowMillis - startedAt) > limitSec * 1000L;
+    boolean timedOut = startedAt > 0L && (nowMillis - startedAt) >= limitSec * 1000L;
     PlayerActionState player = loadPlayerActionState(conn, matchId, characterId, timedOut);
     int rawNext = player.prevPos() + dice;
-    boolean passedLap = rawNext >= BOARD_TILES;
-    int newPos = rawNext % BOARD_TILES;
+    boolean passedLap = !timedOut && rawNext >= BOARD_TILES;
+    int newPos = timedOut ? player.prevPos() : (rawNext % BOARD_TILES);
     int deltaScore = timedOut ? 0 : computeTileScore(dice, passedLap, newPos);
     int totalScore = Math.addExact(player.prevScore(), deltaScore);
     int nextActorId = findNextActorId(conn, matchId, characterId);
     recordActionRows(conn, matchId, turn, characterId, nextActorId, dice,
-        player.prevPos(), newPos, passedLap, deltaScore, totalScore, player.timeOvers(), nowMillis);
+        player.prevPos(), newPos, passedLap, deltaScore, totalScore, player.timeOvers(),
+        timedOut, nowMillis);
     TileRewardOutcome tileOutcome = timedOut
         ? TileRewardOutcome.NONE
         : tryStageTileReward(conn, matchId, characterId, newPos, nowMillis);
@@ -2081,7 +2082,7 @@ public final class PartyMiniGameService {
   private static void recordActionRows(
       Connection conn, long matchId, int turn, int characterId, int nextActorId, int dice,
       int prevPos, int newPos, boolean passedLap, int deltaScore, int totalScore, int timeOvers,
-      long now) throws SQLException {
+      boolean isAutoTimeout, long now) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement(
         "UPDATE minigame_player SET board_position=?, score=?, time_over_count=?, "
             + "laps_completed=laps_completed+?, updated_at=? WHERE match_id=? AND character_id=?")) {
@@ -2105,7 +2106,7 @@ public final class PartyMiniGameService {
     try (PreparedStatement ps = conn.prepareStatement(
         "INSERT INTO minigame_round_log(match_id,round_number,character_id,dice_roll,"
             + "prev_position,new_position,delta_score,is_auto_timeout,created_at) "
-            + "VALUES(?,?,?,?,?,?,?,0,?)")) {
+            + "VALUES(?,?,?,?,?,?,?,?,?)")) {
       ps.setLong(1, matchId);
       ps.setInt(2, turn);
       ps.setInt(3, characterId);
@@ -2113,7 +2114,8 @@ public final class PartyMiniGameService {
       ps.setInt(5, prevPos);
       ps.setInt(6, newPos);
       ps.setInt(7, deltaScore);
-      ps.setLong(8, now);
+      ps.setInt(8, isAutoTimeout ? 1 : 0);
+      ps.setLong(9, now);
       ps.executeUpdate();
     }
   }
