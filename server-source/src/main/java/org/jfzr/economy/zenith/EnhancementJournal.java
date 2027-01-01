@@ -33,7 +33,8 @@ public final class EnhancementJournal {
   private final String stoneItemId;
   private final int quantity;
   private final long goldBefore;
-  private final List<TrackedRune> runes;
+  private final List<TrackedRune> runes = new ArrayList<>();
+  private boolean applied;
 
   public EnhancementJournal(Connection connection, long owner, long row, long material, int quantity)
       throws SQLException {
@@ -58,12 +59,20 @@ public final class EnhancementJournal {
     gearUid = StockIdentity.owned(connection, owner, row);
     stoneUid = StockIdentity.owned(connection, owner, material);
     goldBefore = scalar(connection, "SELECT gold FROM game_character WHERE id=?", owner);
-    List<TrackedRune> tracked = new ArrayList<>();
+    trackConsumedRunes(consumedRunes);
+  }
+
+  public void trackConsumedRunes(List<ConsumedItem> consumedRunes) throws SQLException {
+    if (applied) {
+      throw new IllegalStateException("EnhancementJournal already applied");
+    }
+    if (consumedRunes == null || consumedRunes.isEmpty()) {
+      return;
+    }
     for (ConsumedItem rune : consumedRunes) {
       long runeUid = StockIdentity.owned(connection, owner, rune.rowId());
-      tracked.add(new TrackedRune(runeUid, rune.itemId(), rune.usedCount(), rune.remaining()));
+      runes.add(new TrackedRune(runeUid, rune.itemId(), rune.usedCount(), rune.remaining()));
     }
-    this.runes = List.copyOf(tracked);
   }
 
   public int prior(int level, int legacy) throws SQLException {
@@ -123,6 +132,7 @@ public final class EnhancementJournal {
           rune.usedCount(),
           rune.remaining());
     }
+    applied = true;
   }
 
   private void writePity(int level, int misses) throws SQLException {

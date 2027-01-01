@@ -544,14 +544,89 @@ public final class PhaseDProgressionRegression {
       var n14 = normalFailSvc.apply(1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL);
       check(!n14.improved() && n14.losses() == 12, "normal +14 fail #12 seamlessly continues");
 
+      // 新表领先旧表：economy_enhance_pity=14、solo_enhance_blessing=0 时符文强化不抛错，保留保底推进至 15 并回写旧表镜像 10。
+      exec(altDb, "UPDATE economy_enhance_pity SET level=14, misses=14 WHERE instance_id=10");
+      exec(altDb, "UPDATE solo_enhance_blessing SET misses=0 WHERE instance_id=10");
+      var leadNew = EnhanceSync.applyWithRunes(
+          altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(6, 1), true, new FixedRng(9999), List.of());
+      check(!leadNew.attempt().improved() && leadNew.attempt().level() == 14 && leadNew.attempt().losses() == 15,
+          "新表领先旧表时符文强化应保留保底并推进至 15");
+      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 10
+          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=14") == 15,
+          "新表领先旧表时符文强化应回写旧表镜像 10 并保留新表 15");
+
+      // 旧表领先新表：economy_enhance_pity=0、solo_enhance_blessing=3 时符文强化向上对账后推进至 4。
+      exec(altDb, "UPDATE economy_enhance_pity SET level=14, misses=0 WHERE instance_id=10");
+      exec(altDb, "UPDATE solo_enhance_blessing SET misses=3 WHERE instance_id=10");
+      var leadLegacy = EnhanceSync.applyWithRunes(
+          altDb, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(6, 1), true, new FixedRng(9999), List.of());
+      check(!leadLegacy.attempt().improved() && leadLegacy.attempt().level() == 14 && leadLegacy.attempt().losses() == 4,
+          "旧表领先新表时符文强化应向上对账并推进至 4");
+      check(queryLong(altDb, "SELECT misses FROM solo_enhance_blessing WHERE instance_id=10") == 4
+          && queryLong(altDb, "SELECT misses FROM economy_enhance_pity WHERE instance_id=10 AND level=14") == 4,
+          "旧表领先新表时符文强化应将两表同步推进至 4");
+
       verifyAlternatingLedgerAudit(altDb);
       verifyDuplicateUidRejected(altDb);
     } finally {
       altDb.close();
       Files.deleteIfExists(altPath);
     }
+    verifyVanillaProtectAndFullStackDepletion(tempDir);
     testRuneLegacyFallback(tempDir);
     System.out.println("PASS alternating normal/rune enhance, downgrade reset, >10 pity, ledger conservation, legacy fallback");
+  }
+
+  private static void verifyVanillaProtectAndFullStackDepletion(Path tempDir) throws Exception {
+    Path vanillaDepletePath = tempDir.resolve("vanilla-protect-deplete.db");
+    Database db = new Database(vanillaDepletePath.toString());
+    try {
+      seedAlternatingSchema(db);
+      exec(db, "UPDATE character_inventory SET stack_count=1 WHERE id IN (15, 16)");
+      // 原版 +11 携带幸运符文与保护卷轴成功：幸运符文满栈耗尽删除，保护卷轴保持未消耗且不入账。
+      var win = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(5, 1, 6, 1), true, new FixedRng(0), List.of());
+      check(win.attempt().improved() && win.attempt().level() == 12 && !win.protectedApplied(),
+          "原版 +11 携带保护卷轴成功应升至 +12 且不触发保护");
+      check(queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE id=15") == 0
+          && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=16") == 1,
+          "原版成功分支应满栈耗尽幸运符文且保留保护卷轴");
+      check(queryLong(db, """
+          SELECT balance_after FROM economy_double_entry_journal
+          WHERE asset_type='ITEM:Event_Bind_GoldRune' AND side=-1 ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+          """) == 0
+          && queryLong(db, """
+          SELECT COUNT(*) FROM economy_double_entry_journal
+          WHERE asset_type='ITEM:Event_Bind_ProtectScroll'
+          """) == 0,
+          "原版成功分支双录账本应记录幸运符文余量 0 且无保护卷轴扣账");
+
+      // 原版 +12 携带保护卷轴失败：保护卷轴按需满栈耗尽删除，保级且双录账本与 StockIdentity.assertStack 通过。
+      var fail = EnhanceSync.applyWithRunes(
+          db, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
+          Map.of(6, 1), true, new FixedRng(9999), List.of());
+      check(!fail.attempt().improved() && fail.protectedApplied() && !fail.downgraded()
+          && fail.attempt().level() == 12,
+          "原版 +12 携带保护卷轴失败应触发保护且保持 +12");
+      check(queryLong(db, "SELECT COUNT(*) FROM character_inventory WHERE id=16") == 0
+          && queryLong(db, """
+          SELECT balance_after FROM economy_double_entry_journal
+          WHERE asset_type='ITEM:Event_Bind_ProtectScroll' AND side=-1 ORDER BY tx_id DESC, pair_no DESC LIMIT 1
+          """) == 0,
+          "原版失败分支保护卷轴应满栈耗尽删除且双录账本余量为 0");
+      check(queryLong(db, """
+          SELECT COUNT(*) FROM (
+            SELECT tx_id,pair_no FROM economy_double_entry_journal GROUP BY tx_id,pair_no
+            HAVING COUNT(*)<>2 OR SUM(delta_amount)<>0 OR SUM(side)<>0
+          )
+          """) == 0, "原版保护与满栈耗尽分支双录账本必须全程借贷平衡");
+    } finally {
+      db.close();
+      Files.deleteIfExists(vanillaDepletePath);
+    }
   }
 
   private static void seedAlternatingSchema(Database db) throws Exception {
