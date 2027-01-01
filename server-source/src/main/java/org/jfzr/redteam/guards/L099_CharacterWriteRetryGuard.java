@@ -12,6 +12,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.ThreadLocalRandom;
@@ -36,9 +37,19 @@ public final class L099_CharacterWriteRetryGuard {
       "INSERT INTO game_character(account_id,slot_index,name,class_id,level,exp,gold,dia,created_at,updated_at,"
           + APPEARANCE_COLUMNS
           + ") SELECT ?,?,?,?,?,0,0,0,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
-          + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) OR (name=? AND delete_at IS NULL)) "
+          + "WHERE NOT EXISTS(SELECT 1 FROM game_character WHERE (account_id=? AND slot_index=?) "
+          + "OR (LOWER(name)=LOWER(?) AND (delete_at IS NULL OR trim(delete_at) = '')) "
+          + "OR (account_id=? AND LOWER(name)=LOWER(?))) "
           + "RETURNING id,account_id,slot_index,name,class_id,level,exp,gold,dia,"
           + APPEARANCE_COLUMNS;
+
+  private static final String MAX_EXTRA_SLOTS_SQL =
+      "SELECT COALESCE(SUM(e.quantity), 0) FROM p12_cashshop_entitlement e "
+          + "JOIN game_character ch ON ch.id = e.character_id "
+          + "WHERE ch.account_id = ? AND e.product_key = 'premium_player_slot'";
+
+  private static final String TABLE_EXISTS_SQL =
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1";
 
   private static final String UPDATE_GENDER_SQL =
       "UPDATE game_character SET gender = ? WHERE id = ?";
@@ -92,7 +103,7 @@ public final class L099_CharacterWriteRetryGuard {
       AtomicInteger retryCounter) {
     Objects.requireNonNull(db, "db");
     Objects.requireNonNull(policy, "policy");
-    if (slot < 0 || slot >= CharacterDao.MAX_ROLE_PER_ACCOUNT) {
+    if (slot < 0) {
       return null;
     }
 
@@ -141,6 +152,10 @@ public final class L099_CharacterWriteRetryGuard {
       AtomicInteger retryCounter) {
     Objects.requireNonNull(db, "db");
     Objects.requireNonNull(policy, "policy");
+    if (characterId <= 0L || gender < 0) {
+      throw new IllegalArgumentException(
+          "非法更新性别参数 id=" + characterId + ", gender=" + gender);
+    }
 
     long deadlineNanos = System.nanoTime() + policy.maxBudgetMs() * 1_000_000L;
     SQLException lastLockFailure = null;
@@ -252,9 +267,19 @@ public final class L099_CharacterWriteRetryGuard {
   private static CharacterDao.Character insertOnce(
       Database db, long owner, int slot, String name, int classId, RetryPolicy policy)
       throws SQLException {
-    try (Connection connection = openConnection(db, policy);
-        PreparedStatement insert = connection.prepareStatement(INSERT_CHARACTER_SQL)) {
-      String now = LocalDateTime.now().toString();
+    try (Connection connection = openConnection(db, policy)) {
+      int maxSlots = maxCharacterSlotsInTx(connection, owner);
+      if (slot >= maxSlots) {
+        return null;
+      }
+      return executeInsertCharacter(connection, owner, slot, name, classId);
+    }
+  }
+
+  private static CharacterDao.Character executeInsertCharacter(
+      Connection connection, long owner, int slot, String name, int classId) throws SQLException {
+    try (PreparedStatement insert = connection.prepareStatement(INSERT_CHARACTER_SQL)) {
+      String now = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(LocalDateTime.now());
       insert.setLong(1, owner);
       insert.setInt(2, slot);
       insert.setString(3, name);
@@ -269,8 +294,34 @@ public final class L099_CharacterWriteRetryGuard {
       insert.setLong(22, owner);
       insert.setInt(23, slot);
       insert.setString(24, name);
+      insert.setLong(25, owner);
+      insert.setString(26, name);
       try (ResultSet rows = insert.executeQuery()) {
         return rows.next() ? readCharacter(rows) : null;
+      }
+    }
+  }
+
+  private static int maxCharacterSlotsInTx(Connection connection, long accountId)
+      throws SQLException {
+    if (accountId <= 0L || !tableExists(connection, "p12_cashshop_entitlement")) {
+      return CharacterDao.MAX_ROLE_PER_ACCOUNT;
+    }
+    try (PreparedStatement query = connection.prepareStatement(MAX_EXTRA_SLOTS_SQL)) {
+      query.setLong(1, accountId);
+      try (ResultSet rows = query.executeQuery()) {
+        int extraSlots = rows.next() ? Math.max(0, rows.getInt(1)) : 0;
+        return CharacterDao.MAX_ROLE_PER_ACCOUNT
+            + Math.min(CharacterDao.MAX_EXTRA_ROLE_SLOTS, extraSlots);
+      }
+    }
+  }
+
+  private static boolean tableExists(Connection connection, String tableName) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(TABLE_EXISTS_SQL)) {
+      query.setString(1, tableName);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
       }
     }
   }
@@ -281,7 +332,10 @@ public final class L099_CharacterWriteRetryGuard {
         PreparedStatement update = connection.prepareStatement(UPDATE_GENDER_SQL)) {
       update.setInt(1, gender);
       update.setLong(2, characterId);
-      update.executeUpdate();
+      int updated = update.executeUpdate();
+      if (updated == 0) {
+        throw new IllegalStateException("更新性别失败，角色不存在 id=" + characterId);
+      }
     }
   }
 

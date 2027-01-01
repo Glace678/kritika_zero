@@ -42,11 +42,14 @@ public final class L099_CharacterWriteRetryGuardTest {
 
         long createdId = verifyTransientBusyRecovery(db, dbPath, account1);
         verifyConstraintConflictsReturnNull(db, account1, account2);
+        verifyPremiumSlotExpansionContract(db, account1, createdId);
+        verifyPendingDeleteAndCaseInsensitiveNameContract(db, account1, account2);
+        verifyUpdateGenderValidationContract(db);
         verifyBudgetExhaustionThrows(db, dbPath, account1, createdId);
       }
       verifyNonLockPersistenceFailureThrows(workDir);
       System.out.println(
-          "L099_CHARACTER_WRITE_RETRY_GUARD_OK: classifier, transient-busy-create, transient-busy-gender, constraint-null-contract, budget-exhaustion-throw, non-lock-throw");
+          "L099_CHARACTER_WRITE_RETRY_GUARD_OK: classifier, transient-busy-create, transient-busy-gender, constraint-null-contract, premium-slot-expansion, pending-delete-name-contract, gender-validation-contract, budget-exhaustion-throw, non-lock-throw");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -190,6 +193,103 @@ public final class L099_CharacterWriteRetryGuardTest {
     require(sqlConstraintRetries.get() == 0, "SQLITE_CONSTRAINT 不得误判为锁争用重试");
   }
 
+  private static void verifyPremiumSlotExpansionContract(
+      Database db, long accountId, long existingCharId) throws Exception {
+    RetryPolicy fastPolicy = new RetryPolicy(1_000L, 15L, 50L, 10, 40);
+    try (Connection conn = db.open();
+        Statement stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement ("
+              + "character_id INTEGER NOT NULL,"
+              + "product_key TEXT NOT NULL,"
+              + "quantity INTEGER NOT NULL DEFAULT 1,"
+              + "expires_at INTEGER NOT NULL DEFAULT 0,"
+              + "updated_at INTEGER NOT NULL,"
+              + "PRIMARY KEY (character_id, product_key))");
+    }
+    try (Connection conn = db.open();
+        PreparedStatement insert =
+            conn.prepareStatement(
+                "INSERT INTO p12_cashshop_entitlement"
+                    + "(character_id, product_key, quantity, expires_at, updated_at) "
+                    + "VALUES(?, 'premium_player_slot', ?, 0, ?)")) {
+      insert.setLong(1, existingCharId);
+      insert.setInt(2, 2);
+      insert.setLong(3, System.currentTimeMillis());
+      insert.executeUpdate();
+    }
+
+    AtomicInteger slot8Retries = new AtomicInteger();
+    CharacterDao.Character slot8 =
+        L099_CharacterWriteRetryGuard.create(
+            db, accountId, 8, "PremiumSlot8Hero", 1, fastPolicy, slot8Retries);
+    require(slot8 != null && slot8.slot() == 8, "拥有 premium_player_slot 权益时应允许创建 8 号槽位角色");
+    require(slot8Retries.get() == 0, "正常扩展槽位建角不应触发重试");
+    require(new CharacterDao(db).findById(slot8.id()) != null, "8 号槽位角色必须落盘可查");
+
+    AtomicInteger overflowRetries = new AtomicInteger();
+    CharacterDao.Character slot10 =
+        L099_CharacterWriteRetryGuard.create(
+            db, accountId, 10, "PremiumSlot10Overflow", 1, fastPolicy, overflowRetries);
+    require(slot10 == null, "超出基础 8 + 扩展 2 上限的 10 号槽位必须返回 null");
+    require(overflowRetries.get() == 0, "超限槽位返回 null 不得触发重试");
+  }
+
+  private static void verifyPendingDeleteAndCaseInsensitiveNameContract(
+      Database db, long account1, long account2) throws Exception {
+    RetryPolicy fastPolicy = new RetryPolicy(1_000L, 15L, 50L, 10, 40);
+
+    AtomicInteger activeCaseRetries = new AtomicInteger();
+    CharacterDao.Character caseDup =
+        L099_CharacterWriteRetryGuard.create(
+            db, account2, 2, "busyrecoveredhero", 1, fastPolicy, activeCaseRetries);
+    require(caseDup == null, "活跃角色名大小写无关冲突必须返回 null");
+    require(activeCaseRetries.get() == 0, "大小写重名冲突不应触发重试");
+
+    CharacterDao.Character pending =
+        L099_CharacterWriteRetryGuard.create(db, account1, 3, "PendingDelHero", 1, fastPolicy);
+    require(pending != null, "预置待删角色应创建成功");
+    try (Connection conn = db.open();
+        PreparedStatement markDelete =
+            conn.prepareStatement(
+                "UPDATE game_character SET delete_at = datetime('now', '+72 hours') WHERE id = ?")) {
+      markDelete.setLong(1, pending.id());
+      require(markDelete.executeUpdate() == 1, "标记待删角色 delete_at 应命中 1 行");
+    }
+
+    AtomicInteger pendingDupRetries = new AtomicInteger();
+    CharacterDao.Character pendingDup =
+        L099_CharacterWriteRetryGuard.create(
+            db, account1, 4, "pendingdelhero", 1, fastPolicy, pendingDupRetries);
+    require(pendingDup == null, "同账号存在待删角色 PendingDelHero 时必须阻止创建 pendingdelhero");
+    require(pendingDupRetries.get() == 0, "同账号待删重名拦截不得触发重试");
+  }
+
+  private static void verifyUpdateGenderValidationContract(Database db) {
+    RetryPolicy fastPolicy = new RetryPolicy(1_000L, 15L, 50L, 10, 40);
+
+    AtomicInteger invalidArgRetries = new AtomicInteger();
+    boolean invalidArgThrew = false;
+    try {
+      L099_CharacterWriteRetryGuard.updateGender(db, -1L, -2, fastPolicy, invalidArgRetries);
+    } catch (IllegalArgumentException expected) {
+      invalidArgThrew = true;
+    }
+    require(invalidArgThrew, "updateGender(-1, -2) 必须立即抛出 IllegalArgumentException");
+    require(invalidArgRetries.get() == 0, "非法参数校验失败不得触发任何重试");
+
+    AtomicInteger missingCharRetries = new AtomicInteger();
+    boolean missingCharThrew = false;
+    try {
+      L099_CharacterWriteRetryGuard.updateGender(db, 999999L, 1, fastPolicy, missingCharRetries);
+    } catch (IllegalStateException expected) {
+      missingCharThrew =
+          expected.getMessage() != null && expected.getMessage().contains("角色不存在");
+    }
+    require(missingCharThrew, "updateGender(999999, 1) 必须立即抛出角色不存在 IllegalStateException");
+    require(missingCharRetries.get() == 0, "更新 0 行角色不存在异常不得触发锁重试");
+  }
+
   private static void verifyBudgetExhaustionThrows(
       Database db, Path dbPath, long accountId, long existingCharId) throws Exception {
     RetryPolicy tightPolicy = new RetryPolicy(220L, 20L, 60L, 20, 40);
@@ -233,6 +333,14 @@ public final class L099_CharacterWriteRetryGuardTest {
         createThrew = true;
       }
       require(createThrew, "非锁持久化错误（数据库已关闭）时 create 必须显式抛出 IllegalStateException");
+
+      boolean invalidArgBeforeOpen = false;
+      try {
+        L099_CharacterWriteRetryGuard.updateGender(closedDb, -1L, -2, fastPolicy);
+      } catch (IllegalArgumentException expected) {
+        invalidArgBeforeOpen = true;
+      }
+      require(invalidArgBeforeOpen, "updateGender 非法参数必须在打开连接前即抛出 IllegalArgumentException");
 
       boolean genderThrew = false;
       try {
