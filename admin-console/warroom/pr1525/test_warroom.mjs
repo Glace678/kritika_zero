@@ -169,9 +169,15 @@ test('Proxy forwards GET session/view/events, bridges cookies, and releases SSE 
   const proxyPort = proxyServer.address().port;
 
   try {
-    // Session with injected cookie & cross-origin header stripped
-    const sess = await httpRequest(proxyPort, 'GET', '/api/session', {
+    // Untrusted Origin is rejected with 403
+    const evilSess = await httpRequest(proxyPort, 'GET', '/api/session', {
       Origin: 'http://evil.example:9999',
+    });
+    assert.equal(evilSess.status, 403);
+
+    // Same-origin session with injected cookie succeeds
+    const sess = await httpRequest(proxyPort, 'GET', '/api/session', {
+      Origin: `http://127.0.0.1:${proxyPort}`,
     });
     assert.equal(sess.status, 200);
     assert.equal(JSON.parse(sess.body).role, 'GM_OPERATOR');

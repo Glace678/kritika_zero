@@ -1,7 +1,21 @@
-// 【职责】实现与 AdminControlPlane 同源对接的严格只读适配层、双形态证据归一化与降级处理。
-// 【上下游】向上被 warroom.js 与 test_warroom.mjs 调用；向下仅调用同源 GET 与 EventSource。
-// 【线程/不变量】严禁发起任何写请求；绝不将 JVM GC 延迟混标为 FairPlay 延迟；缺失 previous 必标部分校验。
-// 【修改验证入口】运行 node admin-console/warroom/test_warroom.mjs 验证双形态与 401/403/429 降级。
+// 【职责】过渡兼容适配层：复用统一 ../l121_live_adapter.js 能力矩阵，保留 pr1485 双形态归一化与兼容包装。
+// 【上下游】向上被 pr1485/warroom.js 调用；向下复用 ../l121_live_adapter.js 能力矩阵并仅发起只读 GET/EventSource。
+// 【线程/不变量】严禁发起任何写请求；VIEWER 启动零 403 请求；SSE 异常立即关闭连接并精准区分 401/403/429。
+// 【修改验证入口】运行 node --test admin-console/warroom/test_warroom.mjs 验证统一适配器与回归用例。
+
+import {
+  L121LiveAdapter,
+  buildCapabilityMatrix,
+  VIEWER_ALLOWED_VIEWS,
+  OPERATOR_ALLOWED_VIEWS,
+} from '../l121_live_adapter.js';
+
+export {
+  L121LiveAdapter,
+  buildCapabilityMatrix,
+  VIEWER_ALLOWED_VIEWS,
+  OPERATOR_ALLOWED_VIEWS,
+};
 
 export const FAIRPLAY_LATENCY_NA_LABEL = 'N/A（后端未暴露 FairPlay 延迟指标）';
 export const WORLD_SAMPLE_CAP = 200;
@@ -243,25 +257,8 @@ export class LiveReadOnlyAdapter {
     this.lastSignalRevision = null;
     this.session = null;
     this.restrictedViews = new Set();
-  }
-
-  async readJson(path, scope) {
-    let response;
-    try {
-      response = await this.fetchImpl(path, {
-        method: 'GET',
-        cache: 'no-store',
-        credentials: 'same-origin',
-      });
-    } catch (err) {
-      const info = describeHttpError(0, scope);
-      info.detail = String(err.message || err);
-      throw info;
-    }
-    if (!response.ok) {
-      throw describeHttpError(response.status, scope);
-    }
-    return response.json();
+    this._inner = null;
+    this._unsubscribe = null;
   }
 
   async start() {
@@ -270,149 +267,86 @@ export class LiveReadOnlyAdapter {
     this.restrictedViews.clear();
     this.onStatus({ level: 'info', message: '正在连接同源 AdminControlPlane 只读接口…' });
 
-    try {
-      this.session = await this.readJson('/api/session', '/api/session');
-    } catch (err) {
+    const inner = new L121LiveAdapter({
+      fetch: this.fetchImpl,
+      EventSource: this.EventSourceCtor,
+      BroadcastChannel: null,
+    });
+    this._inner = inner;
+
+    let lastStatus = null;
+    this._unsubscribe = inner.subscribe((snap) => {
+      this.source = inner.eventSource;
+      this.session = snap.session;
+      this.lastSignalRevision = snap.lastSignalRevision;
+      if (snap.status !== lastStatus) {
+        lastStatus = snap.status;
+        if (snap.status === 'SESSION_EXPIRED') {
+          this.running = false;
+          this.onStatus(describeHttpError(401, '/api/session'));
+        } else if (snap.status === 'FORBIDDEN') {
+          this.running = false;
+          this.onStatus(describeHttpError(403, '/api/events'));
+        } else if (snap.status === 'POLLING_FALLBACK') {
+          this.onStatus(describeHttpError(429, '/api/events'));
+        } else if (snap.status === 'OFFLINE_ERROR') {
+          this.running = false;
+          this.onStatus(describeHttpError(0, '/api/session'));
+        }
+      }
+      if (snap.live && (snap.status === 'LIVE_SSE' || snap.status === 'POLLING_FALLBACK')) {
+        this.onData({
+          mode: 'live-readonly',
+          live: snap.live,
+          fairplay: normalizeFairPlayRows(snap.views.fairplay || []),
+          fairplayDenied: snap.viewStates.fairplay?.status === 'FORBIDDEN',
+          bans: snap.views.bans || [],
+        });
+      }
+    });
+
+    const snap = await inner.start();
+    this.source = inner.eventSource;
+    if (!inner.running || snap.status === 'SESSION_EXPIRED' || snap.status === 'FORBIDDEN' || snap.status === 'OFFLINE_ERROR') {
       this.running = false;
-      this.onStatus(err.level ? err : describeHttpError(0, '/api/session'));
       return false;
     }
 
-    await this.refreshAllViews();
-    this.openEventStream();
-    return true;
-  }
-
-  async fetchOptionalView(viewName) {
-    if (this.restrictedViews.has(viewName)) {
-      return { denied: true, rows: [] };
-    }
-    try {
-      const payload = await this.readJson(`/api/view?view=${encodeURIComponent(viewName)}`, `view=${viewName}`);
-      return { denied: false, rows: Array.isArray(payload.rows) ? payload.rows : [] };
-    } catch (err) {
-      if (err.code === 403) {
+    const caps = buildCapabilityMatrix(snap.session?.role);
+    for (const viewName of ['fairplay', 'bans', 'telemetry']) {
+      if (!caps.allowedViews.has(viewName)) {
         this.restrictedViews.add(viewName);
-        this.onStatus(err);
-        return { denied: true, rows: [] };
       }
-      if (err.code === 401) {
-        this.stop();
-        this.onStatus(err);
-        return { denied: true, rows: [], expired: true };
-      }
-      this.onStatus(err);
-      return { denied: false, rows: [] };
     }
-  }
 
-  async refreshAllViews() {
-    const [liveRes, worldRes, tuningRes, fpRes, bansRes, telRes] = await Promise.all([
-      this.fetchOptionalView('live'),
-      this.fetchOptionalView('world'),
-      this.fetchOptionalView('tuning'),
-      this.fetchOptionalView('fairplay'),
-      this.fetchOptionalView('bans'),
-      this.fetchOptionalView('telemetry'),
-    ]);
-    if (!this.running) {
-      return;
-    }
-    const worldRows = worldRes.rows;
+    const worldRows = snap.views.world || [];
     this.onData({
       mode: 'live-readonly',
-      session: this.session,
-      live: liveRes.rows[0] || null,
+      session: snap.session,
+      live: snap.live || (snap.views.live && snap.views.live[0]) || null,
       world: worldRows,
       worldCapped: worldRows.length >= WORLD_SAMPLE_CAP,
-      fairplay: normalizeFairPlayRows(fpRes.rows),
-      fairplayDenied: fpRes.denied,
-      bans: bansRes.rows,
-      tuning: normalizeTuningRows(tuningRes.rows),
-      telemetry: normalizeTelemetryRows(telRes.rows),
+      fairplay: normalizeFairPlayRows(snap.views.fairplay || []),
+      fairplayDenied: snap.viewStates.fairplay?.status === 'FORBIDDEN',
+      bans: snap.views.bans || [],
+      tuning: normalizeTuningRows(snap.views.tuning || []),
+      telemetry: normalizeTelemetryRows(snap.views.telemetry || []),
       restrictedViews: Array.from(this.restrictedViews),
     });
-  }
-
-  async refreshSignalsOnly() {
-    const [fpRes, bansRes] = await Promise.all([
-      this.fetchOptionalView('fairplay'),
-      this.fetchOptionalView('bans'),
-    ]);
-    if (!this.running) {
-      return;
-    }
-    this.onData({
-      mode: 'live-readonly',
-      fairplay: normalizeFairPlayRows(fpRes.rows),
-      fairplayDenied: fpRes.denied,
-      bans: bansRes.rows,
-    });
-  }
-
-  openEventStream() {
-    if (!this.running || typeof this.EventSourceCtor !== 'function') {
-      return;
-    }
-    const es = new this.EventSourceCtor('/api/events');
-    this.source = es;
-    es.onmessage = ev => {
-      if (!this.running) {
-        return;
-      }
-      this.handleSseMessage(ev.data);
-    };
-    es.onerror = () => {
-      if (!this.running) {
-        return;
-      }
-      this.probeSseFailure();
-    };
-  }
-
-  handleSseMessage(rawData) {
-    let payload;
-    try {
-      payload = JSON.parse(rawData);
-    } catch (err) {
-      this.onStatus({ level: 'warn', message: `SSE 数据解析失败：${err.message}` });
-      return;
-    }
-    this.onData({ mode: 'live-readonly', live: payload });
-    const rev = payload.signalRevision;
-    if (rev !== undefined && rev !== this.lastSignalRevision) {
-      const hadPrev = this.lastSignalRevision !== null;
-      this.lastSignalRevision = rev;
-      if (hadPrev) {
-        this.refreshSignalsOnly();
-      }
-    }
-  }
-
-  async probeSseFailure() {
-    try {
-      const res = await this.fetchImpl('/api/session', {
-        method: 'GET',
-        cache: 'no-store',
-        credentials: 'same-origin',
-      });
-      if (res.status === 401) {
-        this.stop();
-        this.onStatus(describeHttpError(401, '/api/events'));
-        return;
-      }
-      this.onStatus(describeHttpError(429, '/api/events'));
-    } catch (err) {
-      this.onStatus({ level: 'error', message: `SSE 连接中断：${err.message || err}` });
-    }
+    return true;
   }
 
   stop() {
     this.running = false;
     this.lastSignalRevision = null;
-    if (this.source) {
-      this.source.close();
-      this.source = null;
+    if (this._unsubscribe) {
+      this._unsubscribe();
+      this._unsubscribe = null;
     }
+    if (this._inner) {
+      this._inner.stop();
+      this._inner = null;
+    }
+    this.source = null;
   }
 }
