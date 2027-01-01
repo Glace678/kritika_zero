@@ -6,6 +6,7 @@
 package org.jfzr.game;
 
 import java.util.Map;
+import org.jfzr.economy.ChatSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.QuestAuxiliarySync;
@@ -61,6 +62,7 @@ public final class SessionSelectionSync {
   }
 
   public static void reset(Session clientSession) {
+    ChatSync.unregisterOnlineName(clientSession);
     int previousCharacterId = clientSession.characterId();
     clientSession.characterId(-1);
     if (previousCharacterId == -1) {

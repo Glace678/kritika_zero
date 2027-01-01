@@ -13,8 +13,10 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.EconomyAndProtocolValidator.Scene;
 import org.jfzr.fairplay.FairPlayReportBridge;
@@ -22,6 +24,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.redteam.guards.L074_ChatFloodAndLatencyGuard;
 import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.slf4j.Logger;
@@ -38,6 +41,8 @@ public final class ChatSync {
   public static final int OP_BROADCAST_TO_WORLD = 0x4E4A;
   public static final int MAX_RAW_LENGTH = 480;
   public static final int MAX_CODE_POINTS = 120;
+  private static final Map<SessionManager, L074_ChatFloodAndLatencyGuard> MEGAPHONE_GUARDS =
+      new WeakHashMap<>();
   public enum Channel {
     GLOBAL,
     VILLAGE,
@@ -98,6 +103,22 @@ public final class ChatSync {
 
   public static void setPartyResolver(PartyMemberResolver resolver) {
     ChatAudience.setPartyResolver(resolver);
+  }
+
+  public static boolean registerOnlineName(String characterName, Session session) {
+    return ChatAudience.onlineNameIndex().register(characterName, session);
+  }
+
+  public static boolean renameOnlineName(String oldName, String newName, Session session) {
+    return ChatAudience.onlineNameIndex().rename(oldName, newName, session);
+  }
+
+  public static boolean unregisterOnlineName(Session session) {
+    return ChatAudience.onlineNameIndex().unregister(session);
+  }
+
+  public static boolean unregisterOnlineName(String characterName, Session session) {
+    return ChatAudience.onlineNameIndex().unregister(characterName, session);
   }
 
   static ChatAudience.ScopeKey scope(Session peer) {
@@ -408,14 +429,26 @@ public final class ChatSync {
       if (packet == null || packet.opcode() != OP_USE_MEGAPHONE || expected == null) {
         return new Result(Status.INVALID_SENDER, 0, "", "");
       }
+      owner = sender.characterId();
+      accountKey = rateAccount(sender, owner);
+      L074_ChatFloodAndLatencyGuard guard = megaphoneGuard(sessions);
+      long nowMs = System.currentTimeMillis();
+      Status preCheck =
+          guard.checkMegaphoneRawBoundsAndThrottle(
+              accountKey,
+              L074_ChatFloodAndLatencyGuard.peekMegaphoneMessageWCharCount(packet.body()),
+              nowMs);
+      if (preCheck != Status.OK) {
+        return new Result(preCheck, 0, "", "");
+      }
       try {
         req = decodeUseMegaphone(packet.body());
         message = plain(req.message());
         sanitizedDesign = ChatMessagePolicy.plainDesignType(req.designType());
       } catch (IllegalArgumentException badInput) {
+        guard.recordMegaphoneReject(accountKey, nowMs);
         return new Result(Status.INVALID_TEXT, 0, "", "");
       }
-      owner = sender.characterId();
       senderName = resolveSenderName(ctx, db, sender, owner);
       if (senderName == null) {
         return new Result(Status.INVALID_SENDER, 0, "", message);
@@ -423,7 +456,6 @@ public final class ChatSync {
       if (isAccountSilenced(db, owner)) {
         return new Result(Status.MUTED, 0, senderName, "");
       }
-      accountKey = rateAccount(sender, owner);
       reserveStamp = System.nanoTime();
       if (!ChatMessagePolicy.tryReserveMegaphone(sessions, accountKey, reserveStamp)) {
         return new Result(Status.RATE_LIMITED, 0, "", message);
@@ -455,10 +487,11 @@ public final class ChatSync {
     }
     try {
       ChatRequest chat = new ChatRequest(Channel.MEGAPHONE, "", req.message(), sanitizedDesign);
+      Packet broadcastPacket =
+          encodeBroadcastToWorld("WORLD", senderName, message, sanitizedDesign, 0);
       return dispatchToAudience(
           db, sessions, sender, expected, owner, senderName, chat, message, sanitizedDesign,
-          (peer, ch, name, text, design) ->
-              packetSink.accept(peer, encodeBroadcastToWorld("WORLD", name, text, design, 0)));
+          (peer, ch, name, text, design) -> packetSink.accept(peer, broadcastPacket));
     } catch (RuntimeException ex) {
       return failUnexpected("handleUseMegaphone", Channel.MEGAPHONE, sender, ex);
     }
@@ -515,6 +548,12 @@ public final class ChatSync {
   }
 
   private ChatSync() {}
+
+  private static L074_ChatFloodAndLatencyGuard megaphoneGuard(SessionManager sessions) {
+    synchronized (MEGAPHONE_GUARDS) {
+      return MEGAPHONE_GUARDS.computeIfAbsent(sessions, k -> new L074_ChatFloodAndLatencyGuard());
+    }
+  }
 
   private static String rateAccount(Session sender, int owner) {
     String acc = sender == null ? null : sender.account();

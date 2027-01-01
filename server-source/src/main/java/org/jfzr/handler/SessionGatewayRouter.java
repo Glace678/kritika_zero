@@ -14,6 +14,7 @@ import java.util.concurrent.RejectedExecutionException;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.SessionValuesDao;
+import org.jfzr.economy.ChatSync;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
 import org.jfzr.feature.P12SocialService;
@@ -470,6 +471,7 @@ final class SessionGatewayRouter {
       } else if (!persistSharedState && session.characterId() > 0) {
         runDetachStep("party_disconnect", session, () -> game.partyService.onDisconnect(session));
       }
+      runDetachStep("chat_online_name", session, () -> ChatSync.unregisterOnlineName(session));
       runDetachStep("warp_presence", session, () -> StageWarpPresence.forget(session));
       if (game.villagePositions != null) {
         runDetachStep("village_positions", session, () -> game.villagePositions.forget(session));

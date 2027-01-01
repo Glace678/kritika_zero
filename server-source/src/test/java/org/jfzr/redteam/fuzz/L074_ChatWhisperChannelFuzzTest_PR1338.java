@@ -332,7 +332,7 @@ public final class L074_ChatWhisperChannelFuzzTest_PR1338 {
     Database db = new Database(dbPath.toString());
     ChatSync.ensureSchema(db);
     try (Connection conn = db.open()) {
-      check(!hasAuditIndex(conn), "存量 ChatSync.ensureSchema 建表后初始无 idx_chat_audit_channel_id");
+      check(hasAuditIndex(conn), "ChatSync.ensureSchema 建表后应幂等创建 idx_chat_audit_channel_id");
       seedAuditRows(conn, 250);
       int pruned = L074_ChatFloodAndLatencyGuard.ensureAuditIndexAndPrune(conn, 100);
       check(pruned == 150, "250 行裁剪至 100 行应删除 150 行, 实际=" + pruned);
