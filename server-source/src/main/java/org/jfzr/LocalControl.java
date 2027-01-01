@@ -6,12 +6,12 @@ package org.jfzr;
 
 import java.io.*;
 import java.net.*;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
@@ -30,6 +30,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** Loopback-only, per-run authenticated status and graceful shutdown endpoint. */
 final class LocalControl implements AutoCloseable {
   private static final System.Logger log = System.getLogger(LocalControl.class.getName());
+  private static final boolean POSIX =
+      FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
   private static final int MAX_REQUEST_BYTES = 256;
   private static final int MAX_STATE_FILE_BYTES = 4096;
   private static final Set<PosixFilePermission> DIR_PERMISSIONS =
@@ -109,11 +111,11 @@ final class LocalControl implements AutoCloseable {
     boolean lockAcquired = false;
     try {
       acquireOwnershipLock();
+      verifyLockedFileIsCurrent(lockPath, ownership);
       lockAcquired = true;
       validateNoSymlinkAncestors(state);
-      validateRegularOrMissing(lockPath);
       validateRegularOrMissing(state);
-      applyOwnerOnlyPermissions(lockPath, FILE_PERMISSIONS);
+      setPosixPermissionsIfSupported(lockPath, FILE_PERMISSIONS);
       opened = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
       server = opened;
       writeStateFile(parent);
@@ -137,25 +139,45 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
-  private void publishStateFile(Path parent) throws IOException {
-    Path temporary = Files.createTempFile(parent, ".control-", ".tmp");
-    try {
-      applyOwnerOnlyPermissions(temporary, FILE_PERMISSIONS);
-      String json =
-          "{\"pid\":"
-              + ProcessHandle.current().pid()
-              + ",\"port\":"
-              + server.getLocalPort()
-              + ",\"token\":\""
-              + token
-              + "\"}";
-      Files.writeString(temporary, json, StandardCharsets.UTF_8);
-      rejectSymbolicLink(state);
-      moveStateFile(temporary, state);
-      applyOwnerOnlyPermissions(state, FILE_PERMISSIONS);
-    } finally {
-      Files.deleteIfExists(temporary);
+  private static void verifyLockedFileIsCurrent(Path lockPath, FileChannel channel)
+      throws IOException {
+    BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
+    if (attrs == null || attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      throw new IOException("Control lock file is missing or unsafe");
     }
+    if (!POSIX) {
+      return;
+    }
+    byte[] nonceBytes = new byte[16];
+    new SecureRandom().nextBytes(nonceBytes);
+    byte[] expected = HexFormat.of().formatHex(nonceBytes).getBytes(StandardCharsets.US_ASCII);
+    channel.truncate(0L);
+    channel.position(0L);
+    ByteBuffer buf = ByteBuffer.wrap(expected);
+    while (buf.hasRemaining()) {
+      channel.write(buf);
+    }
+    byte[] observed = readBoundedBytesNoFollow(lockPath, expected.length);
+    if (!Arrays.equals(expected, observed)) {
+      throw new IOException("Control lock file was replaced during acquisition");
+    }
+  }
+
+  private static byte[] readBoundedBytesNoFollow(Path path, int expectedLength) throws IOException {
+    byte[] buffer = new byte[expectedLength + 1];
+    int total = 0;
+    try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+      while (total < buffer.length) {
+        int read = in.read(buffer, total, buffer.length - total);
+        if (read < 0) {
+          break;
+        }
+        total += read;
+      }
+    } catch (NoSuchFileException missing) {
+      return null;
+    }
+    return Arrays.copyOf(buffer, total);
   }
 
   private static void moveStateFile(Path source, Path target) throws IOException {
@@ -163,24 +185,6 @@ final class LocalControl implements AutoCloseable {
       Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     } catch (AtomicMoveNotSupportedException fallback) {
       Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-    }
-  }
-
-  private static void rejectSymbolicLink(Path path) throws IOException {
-    if (path != null && Files.isSymbolicLink(path)) {
-      throw new IOException("Control path must not be a symbolic link");
-    }
-  }
-
-  private static void applyOwnerOnlyPermissions(
-      Path path, Set<PosixFilePermission> permissions) throws IOException {
-    if (path == null || Files.getFileAttributeView(path, PosixFileAttributeView.class) == null) {
-      return;
-    }
-    try {
-      Files.setPosixFilePermissions(path, permissions);
-    } catch (UnsupportedOperationException nonPosix) {
-      log.log(System.Logger.Level.DEBUG, "POSIX permissions not supported on control filesystem");
     }
   }
 
@@ -335,10 +339,7 @@ final class LocalControl implements AutoCloseable {
     }
     if (lockAcquired) {
       try {
-        BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
-        if (attrs != null && !attrs.isSymbolicLink() && attrs.isRegularFile()) {
-          Files.deleteIfExists(lockPath);
-        }
+        deleteLockFileIfSafe();
       } catch (IOException cleanupFailure) {
         startupFailure.addSuppressed(cleanupFailure);
       }
@@ -347,16 +348,6 @@ final class LocalControl implements AutoCloseable {
       ownership.close();
     } catch (IOException cleanupFailure) {
       startupFailure.addSuppressed(cleanupFailure);
-    }
-
-    if (lockAcquired) {
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException cleanupFailure) {
-        startupFailure.addSuppressed(cleanupFailure);
-      }
     }
   }
 
@@ -718,13 +709,6 @@ final class LocalControl implements AutoCloseable {
         } catch (IOException failure) {
           warnCleanup("owner lock", failure);
         }
-      }
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException failure) {
-        warnCleanup("lock file", failure);
       }
     }
   }
