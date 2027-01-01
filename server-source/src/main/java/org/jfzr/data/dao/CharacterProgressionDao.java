@@ -13,6 +13,7 @@ import java.util.List;
 import java.sql.SQLException;
 import org.jfzr.feature.DailyGrants;
 import org.jfzr.feature.ProgressionRewardGrantor;
+import org.jfzr.feature.SkillTabSnapshotStore;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.data.Database;
 import org.jfzr.launcher.ExperiencePolicy;
@@ -227,6 +228,11 @@ public final class CharacterProgressionDao {
       insertCharacterProgression.setLong(1, characterId);
       insertCharacterProgression.setInt(2, after.skillPoints());
       insertCharacterProgression.executeUpdate();
+    }
+
+    int spDelta = after.skillPoints() - before.skillPoints();
+    if (spDelta > 0) {
+      SkillTabSnapshotStore.addSkillPointsToInactiveTabs(connection, characterId, spDelta);
     }
 
     try (PreparedStatement insertCharacterExpEvent =

@@ -69,6 +69,7 @@ public final class SkillTabSwitchRegression {
       verifySoftDeletedCharacterRejected(db);
       verifyGrantExtendSkillTabAndProjection(db, mainDbPath);
       verifyDualTabSkillAndQuickSlotIsolation(db);
+      new SkillTabSpLedgerScenarios(checks).runAll(tempDir);
       SqliteWriteBatchEngine engine = P12WaveRouter.batchEngineFor(db);
       check(engine != null && engine.errors() == 0L, "shared batch engine must have 0 errors");
       System.out.println(
@@ -679,6 +680,10 @@ public final class SkillTabSwitchRegression {
 
   private static byte[] u16Payload(int value) {
     return new PacketWriter().u16(value).toByteArray();
+  }
+
+  static byte[] wrapNativeEnvelopePublic(int opcode, byte[] payload, int sequence) {
+    return wrapNativeEnvelope(opcode, payload, sequence);
   }
 
   private static byte[] wrapNativeEnvelope(int opcode, byte[] payload, int sequence) {

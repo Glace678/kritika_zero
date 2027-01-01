@@ -6,18 +6,29 @@
 
 package org.jfzr.feature;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.jfzr.combat.SkillBlessings;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.EquipmentSnapshot;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.TownTravelSync;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
+import org.jfzr.protocol.ClassPromotionSync;
 import org.jfzr.protocol.EquipmentSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
+import org.jfzr.protocol.QuickSlotBuilder;
 import org.jfzr.session.Session;
 
 final class P12StockSyncSender {
@@ -31,6 +42,7 @@ final class P12StockSyncSender {
     private CharacterProgressionDao.Change progressionChange;
     private P12StockSaveBridge.VillageTravelSync villageTravel;
     private long equipStatusRefreshTargetId;
+    private P12StockSaveBridge.SkillTabSync skillTabSync;
 
     void collect(Map<String, Object> overrides) {
       if (overrides == null) {
@@ -65,6 +77,10 @@ final class P12StockSyncSender {
           instanceof P12StockSaveBridge.VillageTravelSync travel) {
         villageTravel = travel;
       }
+      if (overrides.get(P12StockSaveBridge.SKILL_TAB_SYNC_KEY)
+          instanceof P12StockSaveBridge.SkillTabSync tabSync) {
+        skillTabSync = tabSync;
+      }
       collectEquipStatusRefresh(overrides.get(P12StockSaveBridge.STOCK_EQUIP_STATUS_REFRESH_KEY));
     }
 
@@ -88,10 +104,128 @@ final class P12StockSyncSender {
           && clientSession.characterId() > 0) {
         refreshEquippedStatus(context, clientSession, equipStatusRefreshTargetId);
       }
+      if (skillTabSync != null && context != null && clientSession != null
+          && clientSession.characterId() > 0) {
+        publishSkillTabRefresh(context, clientSession, skillTabSync);
+      }
       if (villageTravel != null && context != null && clientSession != null) {
         TownTravelSync.completeVillageTravel(
             context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
       }
+    }
+  }
+
+  record ActiveSkillSnapshot(
+      Map<String, Integer> skills, Map<Integer, String> quickSlots, int skillPoints) {}
+
+  static ActiveSkillSnapshot readActiveSkillSnapshot(Connection connection, int characterId)
+      throws SQLException {
+    Map<String, Integer> skills = new LinkedHashMap<>();
+    Map<Integer, String> quickSlots = new LinkedHashMap<>();
+    if (TradeModels.tableExists(connection, "character_skill")) {
+      String sql =
+          "SELECT skill_id, level, slot_order FROM character_skill"
+              + " WHERE character_id = ? ORDER BY skill_id";
+      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+        stmt.setInt(1, characterId);
+        try (ResultSet rows = stmt.executeQuery()) {
+          while (rows.next()) {
+            String skillId = rows.getString(1);
+            skills.put(skillId, rows.getInt(2));
+            int slot = rows.getInt(3);
+            if (!rows.wasNull() && slot >= 1) {
+              quickSlots.put(slot, skillId);
+            }
+          }
+        }
+      }
+    }
+    int sp = 0;
+    if (TradeModels.tableExists(connection, "character_progression")) {
+      try (PreparedStatement stmt =
+          connection.prepareStatement(
+              "SELECT skill_points FROM character_progression WHERE character_id = ?")) {
+        stmt.setInt(1, characterId);
+        try (ResultSet rows = stmt.executeQuery()) {
+          if (rows.next()) {
+            sp = Math.max(0, rows.getInt(1));
+          }
+        }
+      }
+    }
+    return new ActiveSkillSnapshot(skills, quickSlots, sp);
+  }
+
+  static P12StockSaveBridge.SkillTabSync buildSkillTabSync(
+      int newTab, ActiveSkillSnapshot before, ActiveSkillSnapshot after) {
+    Set<String> removedSkills = new LinkedHashSet<>();
+    for (String skillId : before.skills().keySet()) {
+      if (!after.skills().containsKey(skillId)) {
+        removedSkills.add(skillId);
+      }
+    }
+    Set<Integer> clearedSlots = new LinkedHashSet<>();
+    for (Integer slot : before.quickSlots().keySet()) {
+      if (!after.quickSlots().containsKey(slot)) {
+        clearedSlots.add(slot);
+      }
+    }
+    return new P12StockSaveBridge.SkillTabSync(
+        newTab,
+        before.skillPoints(),
+        after.skillPoints(),
+        removedSkills,
+        after.skills(),
+        clearedSlots,
+        after.quickSlots());
+  }
+
+  private static void publishSkillTabRefresh(
+      GameContext context, Session clientSession, P12StockSaveBridge.SkillTabSync sync) {
+    int characterId = clientSession.characterId();
+    SkillBlessings.clearForCharacter(characterId);
+    int playerSerial = clientSession.playerSerial();
+    for (String removedSkill : sync.removedSkills()) {
+      context.sendPacket(
+          clientSession,
+          new Packet(
+              6821,
+              ClassPromotionSync.skillLevel(
+                  context.database(), characterId, removedSkill, 0, playerSerial, sync.newTab())));
+    }
+    for (Map.Entry<String, Integer> entry : sync.activeSkills().entrySet()) {
+      context.sendPacket(
+          clientSession,
+          new Packet(
+              6821,
+              ClassPromotionSync.skillLevel(
+                  context.database(),
+                  characterId,
+                  entry.getKey(),
+                  entry.getValue(),
+                  playerSerial,
+                  sync.newTab())));
+    }
+    for (int slot : sync.clearedQuickSlots()) {
+      byte[] payload = QuickSlotBuilder.build(slot, QuickSlotBuilder.TYPE_SKILL, null);
+      if (payload != null) {
+        context.sendPacket(clientSession, new Packet(6267, payload));
+      }
+    }
+    for (Map.Entry<Integer, String> entry : sync.activeQuickSlots().entrySet()) {
+      byte[] payload = QuickSlotBuilder.build(entry.getKey(), QuickSlotBuilder.TYPE_SKILL, entry.getValue());
+      if (payload != null) {
+        context.sendPacket(clientSession, new Packet(6267, payload));
+      }
+    }
+    CharacterDao.Character role = context.characters().findById((long) characterId);
+    if (role != null) {
+      context.sendRaw(
+          clientSession,
+          new Packet(
+              9317,
+              ProgressionSync.playerInfo(
+                  role.name(), ProgressionSync.SP, sync.newSp(), sync.oldSp(), 0)));
     }
   }
 
