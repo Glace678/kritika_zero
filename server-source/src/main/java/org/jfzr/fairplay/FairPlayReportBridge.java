@@ -70,12 +70,16 @@ public final class FairPlayReportBridge {
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
           new Vec(-100_000.0, -10_000.0, -100_000.0), new Vec(100_000.0, 10_000.0, 100_000.0));
+  private static final double DEFAULT_CM_GRAVITY = 981.0;
   private static final MovementConsistencyValidator.Authority DEFAULT_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 200.0, 600.0, 1000L, 981.0);
+      new MovementConsistencyValidator.Authority(
+          600.0, 1.5, 1.2, 200.0, 600.0, 1000L, DEFAULT_CM_GRAVITY);
   private static final MovementConsistencyValidator.Authority DASH_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 600.0, 1000L);
+      new MovementConsistencyValidator.Authority(
+          600.0, 1.5, 1.2, 2400.0, 600.0, 1000L, DEFAULT_CM_GRAVITY);
   private static final MovementConsistencyValidator.Authority KNOCKBACK_AUTHORITY =
-      new MovementConsistencyValidator.Authority(600.0, 1.5, 1.2, 2400.0, 1800.0, 3000L);
+      new MovementConsistencyValidator.Authority(
+          600.0, 1.5, 1.2, 2400.0, 1800.0, 3000L, DEFAULT_CM_GRAVITY);
 
   public enum MobilityKind {
     DASH,
@@ -575,20 +579,22 @@ public final class FairPlayReportBridge {
               Signal.issue(
                   Signal.Kind.FLIGHT, 60, vec.y(), ground + MAX_UNSUPPORTED_AIR_HEIGHT);
         }
+        boolean blinkAccepted = false;
         if (signal.allowedEvent()) {
           if (clientMs >= state.lastClientMs
               || MovementConsistencyValidator.isU32Wrap(state.lastClientMs, clientMs)) {
             state.lastClientMs = clientMs;
           }
           if (transition == MovementConsistencyValidator.Transition.BLINK) {
-            state.lastGroundedY = vec.y();
+            resyncBlinkState(state, vec, nowMs);
+            blinkAccepted = true;
           } else {
             updateGroundedY(state, prevAccepted, vec, ground);
           }
         } else {
           state.highRisk = true;
         }
-        if (telemetrySamplingEnabled() || state.highRisk) {
+        if (!blinkAccepted && (telemetrySamplingEnabled() || state.highRisk)) {
           Signal telemetrySignal = samplePositionTelemetry(session, state, vec, nowMs);
           if (!telemetrySignal.allowedEvent() && signal.allowedEvent()) {
             signal = telemetrySignal;
@@ -1550,6 +1556,15 @@ public final class FairPlayReportBridge {
     state.telemetrySeq = 0L;
     state.telemetryLastEventNanos = epochNanos;
     state.telemetryLastReceiptNanos = epochNanos;
+  }
+
+  private static void resyncBlinkState(SessionState state, Vec vec, long nowMs) {
+    state.lastGroundedY = vec.y();
+    state.continuousSlopeGainY = 0.0;
+    if (state.telemetry != null) {
+      resyncTelemetryState(
+          state, vec.scale(TELEMETRY_POSITION_SCALE), Math.max(1L, nowMs) * 1_000_000L);
+    }
   }
 
   private static void resyncTelemetryState(SessionState state, Vec pos, long nowNanos) {
