@@ -106,7 +106,8 @@ final class L006TournamentArchiveStore {
         + "blue_character_id, blue_player_name, red_wins, blue_wins, ? "
         + "FROM pvp_tournament_match "
         + "WHERE season_id = ? AND round_number = ? "
-        + "AND red_character_id > 0 AND blue_character_id > 0";
+        + "AND red_character_id > 0 AND blue_character_id > 0 "
+        + "AND state = 'SETTLED'";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, frozenAtMs);
       ps.setInt(2, seasonId);

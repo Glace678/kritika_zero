@@ -35,6 +35,7 @@ public final class L006TournamentArchiveTest {
       testEmptyDbReadOnly(db);
       testMultiRoundFreezeAndImmutability(db);
       testRenameDisconnectAndLiveTableTraceability(db);
+      testFreezeRoundSkipsUnsettledMatches(db);
       testHallOfFameCrossSeasonWindow(db);
       testWireCodecByteExactParity(db);
       testInputAndWireValidation(db);
@@ -44,7 +45,7 @@ public final class L006TournamentArchiveTest {
       Files.deleteIfExists(Path.of(dbPath + "-shm"));
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: L006TournamentArchiveTest (all 6 suites passed)");
+    System.out.println("PASS: L006TournamentArchiveTest (all 7 suites passed)");
   }
 
   private static void testEmptyDbReadOnly(Database db) throws Exception {
@@ -109,11 +110,12 @@ public final class L006TournamentArchiveTest {
           + "round_number INTEGER NOT NULL, slot_index INTEGER NOT NULL, "
           + "red_character_id INTEGER NOT NULL, red_player_name TEXT NOT NULL, "
           + "blue_character_id INTEGER NOT NULL, blue_player_name TEXT NOT NULL, "
-          + "red_wins INTEGER NOT NULL, blue_wins INTEGER NOT NULL)");
+          + "red_wins INTEGER NOT NULL, blue_wins INTEGER NOT NULL, "
+          + "state TEXT NOT NULL DEFAULT 'SCHEDULED')");
       st.execute("INSERT INTO pvp_tournament_match "
           + "(season_id, round_number, slot_index, red_character_id, red_player_name, "
-          + "blue_character_id, blue_player_name, red_wins, blue_wins) "
-          + "VALUES (2, 1, 0, 1001, 'AlphaRenamedS2', 2005, 'OmegaS2', 2, 0)");
+          + "blue_character_id, blue_player_name, red_wins, blue_wins, state) "
+          + "VALUES (2, 1, 0, 1001, 'AlphaRenamedS2', 2005, 'OmegaS2', 2, 0, 'SETTLED')");
     }
 
     int frozenCount = L006TournamentArchiveService.freezeRoundFromLiveMatches(db, 2, 1, 300_000L);
@@ -138,6 +140,53 @@ public final class L006TournamentArchiveTest {
     FinalPlayerPair s2Pair = L006TournamentWireCodec.decodeFinalPlayerIds(s2Packet.body());
     check("AlphaRenamedS2".equals(s2Pair.redName()) && "OmegaS2".equals(s2Pair.blueName()),
         "frozen 0x8515 unaffected by live table wipe");
+  }
+
+  private static void testFreezeRoundSkipsUnsettledMatches(Database db) throws Exception {
+    // 场景 1：全轮均未结算（SCHEDULED 0-0），冻结返回 0 且不写入脏快照
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO pvp_tournament_match "
+          + "(season_id, round_number, slot_index, red_character_id, red_player_name, "
+          + "blue_character_id, blue_player_name, red_wins, blue_wins, state) "
+          + "VALUES (3, 1, 0, 3001, '未开赛红方', 3002, '未开赛蓝方', 0, 0, 'SCHEDULED')");
+    }
+    check(L006TournamentArchiveService.freezeRoundFromLiveMatches(db, 3, 1, 400_000L) == 0,
+        "all-unsettled round freezes 0 rows");
+    check(L006TournamentArchiveService.queryRoundSnapshots(db, 3, 1).isEmpty(),
+        "all-unsettled round writes no dirty snapshot");
+
+    // 场景 2：同轮混合 1 场 SETTLED(2-0) 与 1 场 IN_ROOM(0-0)
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO pvp_tournament_match "
+          + "(season_id, round_number, slot_index, red_character_id, red_player_name, "
+          + "blue_character_id, blue_player_name, red_wins, blue_wins, state) "
+          + "VALUES (3, 2, 0, 3003, '已完赛红方', 3004, '已完赛蓝方', 2, 0, 'SETTLED')");
+      st.execute("INSERT INTO pvp_tournament_match "
+          + "(season_id, round_number, slot_index, red_character_id, red_player_name, "
+          + "blue_character_id, blue_player_name, red_wins, blue_wins, state) "
+          + "VALUES (3, 2, 1, 3005, '进行中红方', 3006, '进行中蓝方', 0, 0, 'IN_ROOM')");
+    }
+
+    int firstFreeze = L006TournamentArchiveService.freezeRoundFromLiveMatches(db, 3, 2, 410_000L);
+    check(firstFreeze == 1, "first freeze inserts only SETTLED slot");
+    check(L006TournamentArchiveService.querySnapshot(db, 3, 2, 0).isPresent(), "slot 0 frozen");
+    check(L006TournamentArchiveService.querySnapshot(db, 3, 2, 1).isEmpty(),
+        "IN_ROOM slot 1 must not be poisoned with 0-0");
+
+    // 第 2 场结算为 2-1 后再次冻结，应正确补齐且不被 0-0 毒化
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE pvp_tournament_match "
+          + "SET red_wins = 2, blue_wins = 1, state = 'SETTLED' "
+          + "WHERE season_id = 3 AND round_number = 2 AND slot_index = 1");
+    }
+
+    int secondFreeze = L006TournamentArchiveService.freezeRoundFromLiveMatches(db, 3, 2, 420_000L);
+    check(secondFreeze == 1, "second freeze backfills newly settled slot 1");
+    Optional<FinalistSnapshot> slot1 = L006TournamentArchiveService.querySnapshot(db, 3, 2, 1);
+    check(slot1.isPresent() && slot1.get().redWins() == 2 && slot1.get().blueWins() == 1
+        && slot1.get().frozenAt() == 420_000L, "slot 1 frozen with real 2-1 score");
+    check(L006TournamentArchiveService.freezeRoundFromLiveMatches(db, 3, 2, 430_000L) == 0,
+        "subsequent freeze after full settlement is idempotent");
   }
 
   private static void testHallOfFameCrossSeasonWindow(Database db) {
