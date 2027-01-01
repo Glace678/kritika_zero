@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
+import org.jfzr.redteam.guards.L074_SocialSanitizationGuard;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -97,8 +98,11 @@ public final class MailSync {
             entry.inventoryTab(), entry.itemSlotIndex(), entry.count()));
       }
       String content = req.message() == null ? "" : req.message();
+      String safeTitle =
+          L074_SocialSanitizationGuard.sanitizeSingleLineText(req.title().trim(), 120);
+      String safeContent = L074_SocialSanitizationGuard.sanitizeMultiLineText(content, 2048);
       var sent = new MailService(ctx.database()).sendMailByTabName(
-          senderId, req.receiverId().trim(), req.title().trim(), content,
+          senderId, req.receiverId().trim(), safeTitle, safeContent,
           req.gold(), req.dia(), req.quartz(), items);
       if (sameSession(clientSession, senderId)) {
         if (req.gold() > 0) {

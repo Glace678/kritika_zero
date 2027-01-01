@@ -24,6 +24,7 @@ import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.pvp.arena.PvpCombatLedger;
 import org.jfzr.pvp.arena.PvpScoreBoardQueries;
 import org.jfzr.pvp.arena.PvpWirePayloads;
+import org.jfzr.redteam.guards.L074_SocialSanitizationGuard;
 import org.jfzr.session.Session;
 
 final class PvpPacketHandler {
@@ -1063,7 +1064,11 @@ final class PvpPacketHandler {
       }
       pos += consumed;
       String value = parsed[0] instanceof String text ? text.trim() : "";
-      return value.length() > 128 ? value.substring(0, 128) : value;
+      try {
+        return L074_SocialSanitizationGuard.sanitizeSingleLineText(value, 128);
+      } catch (IllegalArgumentException invalid) {
+        return "";
+      }
     }
 
     long nextU32(long fallback) {

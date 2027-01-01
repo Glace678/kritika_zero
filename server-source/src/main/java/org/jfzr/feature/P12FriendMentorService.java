@@ -29,6 +29,7 @@ import org.jfzr.feature.MentorReadModel.CharacterMentorProfile;
 import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L074_SocialSanitizationGuard;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.FriendLedger;
@@ -682,11 +683,15 @@ public final class P12FriendMentorService {
   private static String validateText(
       String raw, int maxLen, boolean requireNonBlank, String reason) {
     SocialBody.require(raw != null && raw.length() <= maxLen, reason);
-    SocialBody.require(raw.chars().noneMatch(Character::isISOControl), reason);
     if (requireNonBlank) {
       SocialBody.require(!raw.isBlank(), reason);
     }
-    return raw;
+    try {
+      return L074_SocialSanitizationGuard.sanitizeSingleLineText(raw, maxLen);
+    } catch (IllegalArgumentException invalid) {
+      SocialBody.require(false, reason);
+      return "";
+    }
   }
 
   static long toAppleMicros(long epochSeconds) {
