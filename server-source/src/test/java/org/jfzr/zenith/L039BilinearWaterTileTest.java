@@ -4,6 +4,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.TreeSet;
 
 import org.jfzr.physics.Vec;
 import org.jfzr.physics.WaterZoneInteractionService.Zone;
@@ -12,6 +13,7 @@ import org.jfzr.physics.navigation.BilinearWaterTile.DepthBounds;
 import org.jfzr.physics.navigation.Point2;
 import org.jfzr.physics.navigation.TerrainNavigation;
 import org.jfzr.physics.navigation.TerrainNavigation.Cell;
+import org.jfzr.physics.navigation.TerrainNavigation.Tile;
 
 /**
  * Adversarial regression tests for BilinearWaterTile.roundOut finiteness and
@@ -60,20 +62,62 @@ public final class L039BilinearWaterTileTest {
         require(single.size() == 1, "subdivide(1) must succeed on a 1-ULP narrow tile");
         require(single.getFirst().tile().minimum().x() == x0 && single.getFirst().tile().maximum().x() == x1,
             "subdivide(1) must preserve exact 1-ULP tile bounds");
-        rejectIllegalArgument(() -> narrowX.subdivide(2), "1-ULP narrow X tile must reject subdivide(2)");
+        verifyDegradedSubdivision(narrowX.subdivide(2), 2, x0, 0.0, x1, 1.0,
+            "1-ULP narrow X tile subdivide(2)");
 
         BilinearWaterTile narrowZ = new BilinearWaterTile(zone(0.0, x0, 1.0, x1, 0.1, 0.2, 0.3, 0.4));
         require(narrowZ.subdivide(1).size() == 1, "subdivide(1) must succeed on a 1-ULP narrow Z tile");
-        rejectIllegalArgument(() -> narrowZ.subdivide(2), "1-ULP narrow Z tile must reject subdivide(2)");
+        verifyDegradedSubdivision(narrowZ.subdivide(2), 2, 0.0, x0, 1.0, x1,
+            "1-ULP narrow Z tile subdivide(2)");
 
         BilinearWaterTile subnormal = new BilinearWaterTile(zone(0.0, 0.0, Double.MIN_VALUE, 1.0, 0.1, 0.1, 0.1, 0.1));
         require(subnormal.subdivide(1).size() == 1, "subdivide(1) must succeed on a subnormal narrow tile");
-        rejectIllegalArgument(() -> subnormal.subdivide(2), "Subnormal 1-ULP tile must reject subdivide(2)");
+        verifyDegradedSubdivision(subnormal.subdivide(2), 2, 0.0, 0.0, Double.MIN_VALUE, 1.0,
+            "Subnormal 1-ULP tile subdivide(2)");
 
         double x2 = Math.nextUp(x1);
         BilinearWaterTile twoUlp = new BilinearWaterTile(zone(x0, 0.0, x2, 1.0, 0.1, 0.2, 0.3, 0.4));
         require(twoUlp.subdivide(2).size() == 4, "2-ULP tile must allow subdivide(2)");
-        rejectIllegalArgument(() -> twoUlp.subdivide(3), "2-ULP tile must reject subdivide(3)");
+        verifyDegradedSubdivision(twoUlp.subdivide(3), 6, x0, 0.0, x2, 1.0,
+            "2-ULP narrow X tile subdivide(3)");
+    }
+
+    private static void verifyDegradedSubdivision(List<Cell> cells, int expectedSize,
+                                                  double minX, double minZ, double maxX, double maxZ,
+                                                  String label) {
+        require(cells.size() == expectedSize,
+            label + " must degrade to " + expectedSize + " positive-area subcells, got " + cells.size());
+        TreeSet<Double> xs = new TreeSet<>();
+        TreeSet<Double> zs = new TreeSet<>();
+        long negZeroBits = Double.doubleToRawLongBits(-0.0);
+        for (Cell cell : cells) {
+            Tile tile = cell.tile();
+            double cx0 = tile.minimum().x();
+            double cx1 = tile.maximum().x();
+            double cz0 = tile.minimum().y();
+            double cz1 = tile.maximum().y();
+            require(Double.isFinite(cx0) && Double.isFinite(cx1) && cx0 < cx1,
+                label + " X bounds must be finite and positive");
+            require(Double.isFinite(cz0) && Double.isFinite(cz1) && cz0 < cz1,
+                label + " Z bounds must be finite and positive");
+            require(Double.doubleToRawLongBits(cx0) != negZeroBits
+                    && Double.doubleToRawLongBits(cx1) != negZeroBits
+                    && Double.doubleToRawLongBits(cz0) != negZeroBits
+                    && Double.doubleToRawLongBits(cz1) != negZeroBits,
+                label + " coordinates must not contain -0.0");
+            require(Double.isFinite(cell.surface().depth()), label + " depth must be finite");
+            xs.add(cx0);
+            xs.add(cx1);
+            zs.add(cz0);
+            zs.add(cz1);
+        }
+        require(xs.first() == minX && xs.last() == maxX, label + " must cover exact [minX, maxX]");
+        require(zs.first() == minZ && zs.last() == maxZ, label + " must cover exact [minZ, maxZ]");
+        require(cells.size() == (xs.size() - 1) * (zs.size() - 1),
+            label + " must form a complete conforming grid");
+        TerrainNavigation nav = TerrainNavigation.fromCells(cells);
+        require(nav.mesh().triangles().size() == cells.size() * 2,
+            label + " must build a valid navigation mesh");
     }
 
     private static void verifyMaxValueDepthBoundsAndSubdivisionP21C() {
@@ -166,15 +210,6 @@ public final class L039BilinearWaterTileTest {
             new Vec(maxX, ne, maxZ),
             new Vec(minX, nw, maxZ));
         return new Zone("test-map", corners, 0.0, 1.0, 0.5);
-    }
-
-    private static void rejectIllegalArgument(Runnable operation, String message) {
-        try {
-            operation.run();
-        } catch (IllegalArgumentException expected) {
-            return;
-        }
-        throw new AssertionError(message);
     }
 
     @FunctionalInterface
