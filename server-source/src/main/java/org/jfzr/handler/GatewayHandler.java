@@ -60,6 +60,7 @@ public final class GatewayHandler
   private static final int AUTH_QUEUE_CAPACITY = 256;
   private static final Pattern ACCOUNT_PATTERN = Pattern.compile("^[A-Za-z0-9_]{3,32}$");
   private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+  private static final String DUMMY_PBKDF2_HASH = createDummyPbkdf2Hash();
   private static final AtomicInteger AUTH_THREAD_SEQ = new AtomicInteger();
   private static final int OP_LOGON = 28971;
   private static final int OP_LOGON_RESULT = 22454;
@@ -245,11 +246,13 @@ public final class GatewayHandler
     }
     String canonicalAccount = LoginRateLimiter.normalizeAccount(account);
     String remoteIp = extractRemoteIp(clientSession);
-    Map<String, Object> preAuthBan =
-        FairPlayBanStore.activeBan(this.ctx.database(), canonicalAccount, 0L, remoteIp);
-    if (preAuthBan != null) {
-      rejectBannedLogOn(clientSession, account, remoteIp, preAuthBan);
-      return;
+    if (!remoteIp.isEmpty()) {
+      Map<String, Object> preAuthIpBan =
+          FairPlayBanStore.activeBan(this.ctx.database(), "", 0L, remoteIp);
+      if (preAuthIpBan != null) {
+        rejectBannedLogOn(clientSession, account, remoteIp, preAuthIpBan);
+        return;
+      }
     }
     String lockoutReason = this.loginRateLimiter.checkLockout(canonicalAccount, remoteIp);
     if (lockoutReason != null) {
@@ -630,18 +633,74 @@ public final class GatewayHandler
       select.setString(1, account.toLowerCase(java.util.Locale.ROOT));
       try (ResultSet rows = select.executeQuery()) {
         if (!rows.next()) {
+          verifyDummyPbkdf2(password);
           return new AuthenticatedAccount(0L, "");
         }
+        long id = rows.getLong(1);
         String canonicalLogin = rows.getString(2);
-        if (rows.getInt(4) != 0
-            || canonicalLogin == null
-            || canonicalLogin.isBlank()
-            || !verifySaltedPassword(password, rows.getString(3))) {
+        String storedHash = rows.getString(3);
+        boolean banned = rows.getInt(4) != 0;
+        boolean passwordValid = verifyStoredPasswordConstantTime(password, storedHash);
+        if (banned || canonicalLogin == null || canonicalLogin.isBlank() || !passwordValid) {
           return new AuthenticatedAccount(-1L, "");
         }
-        return new AuthenticatedAccount(rows.getLong(1), canonicalLogin);
+        return new AuthenticatedAccount(id, canonicalLogin);
       }
     }
+  }
+
+  private static boolean verifyStoredPasswordConstantTime(String password, String storedHash)
+      throws GeneralSecurityException {
+    if (isValidPbkdf2Format(storedHash)) {
+      return verifySaltedPassword(password, storedHash);
+    }
+    if (storedHash != null && storedHash.startsWith("sha256$")) {
+      boolean matched = verifySaltedPassword(password, storedHash);
+      if (!matched) {
+        verifyDummyPbkdf2(password);
+      }
+      return matched;
+    }
+    verifyDummyPbkdf2(password);
+    return false;
+  }
+
+  private static boolean isValidPbkdf2Format(String storedHash) {
+    if (storedHash == null || !storedHash.startsWith("pbkdf2$")) {
+      return false;
+    }
+    String[] parts = storedHash.split("\\$");
+    if (parts.length != 4) {
+      return false;
+    }
+    try {
+      int iterations = Integer.parseInt(parts[1]);
+      byte[] salt = Base64.getDecoder().decode(parts[2]);
+      byte[] expected = Base64.getDecoder().decode(parts[3]);
+      return iterations >= 10_000
+          && iterations <= 2_000_000
+          && salt.length >= 8
+          && expected.length > 0;
+    } catch (IllegalArgumentException malformed) {
+      return false;
+    }
+  }
+
+  public static void verifyDummyPbkdf2(String password) throws GeneralSecurityException {
+    verifySaltedPassword(password, DUMMY_PBKDF2_HASH);
+  }
+
+  private static String createDummyPbkdf2Hash() {
+    byte[] salt = new byte[SALT_BYTES];
+    byte[] derived = new byte[PBKDF2_BITS / 8];
+    SECURE_RANDOM.nextBytes(salt);
+    SECURE_RANDOM.nextBytes(derived);
+    return "pbkdf2$"
+        + PBKDF2_ITERATIONS
+        + "$"
+        + Base64.getEncoder().encodeToString(salt)
+        + "$"
+        + Base64.getEncoder().encodeToString(derived);
   }
 
   private static AuthenticatedAccount createTestAccount(
