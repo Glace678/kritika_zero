@@ -1,7 +1,7 @@
-// 【模块职责】验证 L082 装备附属表统一级联清理胶囊在全表/缺表/回滚场景下的正确性，并固化 Probe 3B-1 与 3B-2 孤儿复现探针。
+// 【模块职责】验证 L082 装备附属表 9 表统一级联清理胶囊在全表/缺表/回滚场景下的正确性，并固化 Probe 3B-1 批量出售孤儿复现与 Probe 3B-2 锻造已清零基线。
 // 【上游入口与下游输出】独立 SQLite 临时库驱动 L082_EquipmentAuxCleanupGuard、P12StockSaveBridge 与 CraftingService，输出断言与探针结果。
 // 【线程模型与不变量】每个用例隔离独立临时目录并在 finally 递归清理，零仓库文件污染、零存量文件修改。
-// 【安全修改指南（供人类与轻量 AI 阅读）】次日接线后可继续运行本测试验证防线生效；执行 java -ea org.jfzr.redteam.race.JewelImprintCraftRaceTest。
+// 【安全修改指南（供人类与轻量 AI 阅读）】次日接线后可继续运行本测试验证防线生效；执行 java -ea org.jfzr.redteam.race.JewelImprintCraftRaceTest_PR1245。
 
 package org.jfzr.redteam.race;
 
@@ -61,13 +61,24 @@ public final class JewelImprintCraftRaceTest_PR1245 {
       check(report.jewelSocketsDeleted() == 1, "full: sockets deleted == 1");
       check(report.starEngraveDeleted() == 1, "full: star engrave deleted == 1");
       check(report.starEngravePiecesDeleted() == 3, "full: star pieces deleted == 3");
-      check(report.totalDeleted() == 10, "full: totalDeleted == 10");
+      check(report.baseStatusStateDeleted() == 1, "full: base status deleted == 1");
+      check(report.diceReforgeStateDeleted() == 2, "full: dice reforge deleted == 2");
+      check(report.pendingReidentifyOptionsDeleted() == 1, "full: pending reidentify deleted == 1");
+      check(report.totalDeleted() == 14, "full: totalDeleted == 14");
       Map<String, Integer> map = report.countsByTable();
-      check(map.size() == 6 && map.get("p12_item_star_engrave_pieces") == 3, "full: audit map");
+      check(
+          map.size() == 9
+              && map.get(L082_EquipmentAuxCleanupGuard.TABLE_STAR_ENGRAVE_PIECES) == 3
+              && map.get(L082_EquipmentAuxCleanupGuard.TABLE_BASE_STATUS_STATE) == 1
+              && map.get(L082_EquipmentAuxCleanupGuard.TABLE_DICE_REFORGE_STATE) == 2
+              && map.get(L082_EquipmentAuxCleanupGuard.TABLE_PENDING_REIDENTIFY_OPTIONS) == 1,
+          "full: 9-table audit map");
 
-      assertAuxCounts(db, 101L, 5001L, 0, 0, 0, 0, 0, 0, "full: target cleaned to zero");
-      assertAuxCounts(db, 101L, 5002L, 1, 1, 1, 1, 1, 1, "full: same-char bystander intact");
-      assertAuxCounts(db, 102L, 5003L, 1, 1, 1, 1, 1, 1, "full: other-char bystander intact");
+      assertAuxCounts(db, 101L, 5001L, 0, 0, 0, 0, 0, 0, 0, 0, 0, "full: target cleaned to zero");
+      assertAuxCounts(
+          db, 101L, 5002L, 1, 1, 1, 1, 1, 1, 1, 1, 1, "full: same-char bystander intact");
+      assertAuxCounts(
+          db, 102L, 5003L, 1, 1, 1, 1, 1, 1, 1, 1, 1, "full: other-char bystander intact");
     } finally {
       deleteRecursive(tempDir);
     }
@@ -105,7 +116,13 @@ public final class JewelImprintCraftRaceTest_PR1245 {
       check(partialReport.jewelSocketsDeleted() == 0, "partial: missing sockets == 0");
       check(partialReport.starEngraveDeleted() == 1, "partial: star == 1");
       check(partialReport.starEngravePiecesDeleted() == 0, "partial: missing pieces == 0");
+      check(partialReport.baseStatusStateDeleted() == 0, "partial: missing base status == 0");
+      check(partialReport.diceReforgeStateDeleted() == 0, "partial: missing dice reforge == 0");
+      check(
+          partialReport.pendingReidentifyOptionsDeleted() == 0,
+          "partial: missing pending reidentify == 0");
       check(partialReport.totalDeleted() == 2, "partial: totalDeleted == 2");
+      check(partialReport.countsByTable().size() == 9, "partial: 9-table map keys");
       check(countIfExists(partialDb, "equipment_instance_status", "instance_id=5001") == 0, "p1");
       check(
           countIfExists(partialDb, "p12_item_star_engrave", "character_id=101 AND item_row_id=5001")
@@ -143,10 +160,41 @@ public final class JewelImprintCraftRaceTest_PR1245 {
 
         conn.setAutoCommit(false);
         CleanupReport report = L082_EquipmentAuxCleanupGuard.cleanupAllInTx(conn, 101L, 5001L);
-        check(report.totalDeleted() == 6, "tx pre-rollback deleted 6 rows");
+        check(report.totalDeleted() == 9, "tx pre-rollback deleted 9 rows");
         conn.rollback();
       }
-      assertAuxCounts(db, 101L, 5001L, 1, 1, 1, 1, 1, 1, "tx rollback preserves all 6 aux tables");
+      assertAuxCounts(
+          db, 101L, 5001L, 1, 1, 1, 1, 1, 1, 1, 1, 1, "tx rollback preserves all 9 aux tables");
+
+      exec(
+          db,
+          "CREATE TRIGGER fail_pending_delete BEFORE DELETE ON pending_reidentify_options "
+              + "BEGIN SELECT RAISE(ABORT, 'simulated aux delete failure'); END");
+      try (Connection conn = db.open()) {
+        conn.setAutoCommit(false);
+        boolean propagated = false;
+        try {
+          L082_EquipmentAuxCleanupGuard.cleanupAllInTx(conn, 101L, 5001L);
+        } catch (SQLException expected) {
+          propagated = true;
+          conn.rollback();
+        }
+        check(propagated, "tx sql exception propagates without swallowing");
+      }
+      assertAuxCounts(
+          db,
+          101L,
+          5001L,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          "tx sql failure rollback preserves all 9 aux tables");
     } finally {
       deleteRecursive(tempDir);
     }
@@ -172,6 +220,12 @@ public final class JewelImprintCraftRaceTest_PR1245 {
       int pcs =
           countIfExists(db, "p12_item_star_engrave_pieces", "character_id=1 AND item_row_id=7001");
       int enchants = countIfExists(db, "character_item_enchants", "inventory_id=7001");
+      int baseStatus =
+          countIfExists(db, "p12_base_status_state", "character_id=1 AND instance_id=7001");
+      int diceReforge =
+          countIfExists(db, "p12_dice_reforge_state", "character_id=1 AND instance_id=7001");
+      int pendingReidentify =
+          countIfExists(db, "pending_reidentify_options", "character_id=1 AND instance_id=7001");
       System.out.println(
           "[Probe 3B-1] post-sale residuals: sock="
               + sock
@@ -180,18 +234,31 @@ public final class JewelImprintCraftRaceTest_PR1245 {
               + ", pcs="
               + pcs
               + ", enchants="
-              + enchants);
+              + enchants
+              + ", baseStatus="
+              + baseStatus
+              + ", diceReforge="
+              + diceReforge
+              + ", pendingReidentify="
+              + pendingReidentify);
       check(
-          sock == 1 && star == 1 && pcs == 1 && enchants == 1,
-          "Probe 3B-1: unpatched batch sale leaves sock=1, star=1, pcs=1, enchants=1 orphans");
+          sock == 1
+              && star == 1
+              && pcs == 1
+              && enchants == 1
+              && baseStatus == 1
+              && diceReforge == 1
+              && pendingReidentify == 1,
+          "Probe 3B-1: unpatched batch sale leaves all 7 extended aux table orphans");
 
       try (Connection conn = db.open()) {
         conn.setAutoCommit(false);
         CleanupReport cleaned = L082_EquipmentAuxCleanupGuard.cleanupAllInTx(conn, 1L, 7001L);
         conn.commit();
-        check(cleaned.totalDeleted() == 4, "Probe 3B-1: guard sweeps all 4 orphaned rows");
+        check(cleaned.totalDeleted() == 7, "Probe 3B-1: guard sweeps all 7 orphaned rows");
       }
-      assertAuxCounts(db, 1L, 7001L, 0, 0, 0, 0, 0, 0, "Probe 3B-1: guard achieves zero orphans");
+      assertAuxCounts(
+          db, 1L, 7001L, 0, 0, 0, 0, 0, 0, 0, 0, 0, "Probe 3B-1: guard achieves zero orphans");
     } finally {
       deleteRecursive(tempDir);
     }
@@ -215,6 +282,12 @@ public final class JewelImprintCraftRaceTest_PR1245 {
       int pcs =
           countIfExists(db, "p12_item_star_engrave_pieces", "character_id=1 AND item_row_id=8001");
       int enchants = countIfExists(db, "character_item_enchants", "inventory_id=8001");
+      int baseStatus =
+          countIfExists(db, "p12_base_status_state", "character_id=1 AND instance_id=8001");
+      int diceReforge =
+          countIfExists(db, "p12_dice_reforge_state", "character_id=1 AND instance_id=8001");
+      int pendingReidentify =
+          countIfExists(db, "pending_reidentify_options", "character_id=1 AND instance_id=8001");
       System.out.println(
           "[Probe 3B-2] post-craft residuals: sock="
               + sock
@@ -223,18 +296,31 @@ public final class JewelImprintCraftRaceTest_PR1245 {
               + ", pcs="
               + pcs
               + ", enchants="
-              + enchants);
+              + enchants
+              + ", baseStatus="
+              + baseStatus
+              + ", diceReforge="
+              + diceReforge
+              + ", pendingReidentify="
+              + pendingReidentify);
       check(
-          sock == 0 && enchants == 0 && star == 1 && pcs == 1,
-          "Probe 3B-2: unpatched craft leaves star=1, pcs=1 orphans");
+          sock == 0
+              && star == 0
+              && pcs == 0
+              && enchants == 0
+              && baseStatus == 0
+              && diceReforge == 0
+              && pendingReidentify == 0,
+          "Probe 3B-2: post-PR1672 craft cleans all 9 aux tables to zero");
 
       try (Connection conn = db.open()) {
         conn.setAutoCommit(false);
         CleanupReport cleaned = L082_EquipmentAuxCleanupGuard.cleanupAllInTx(conn, 1L, 8001L);
         conn.commit();
-        check(cleaned.totalDeleted() == 2, "Probe 3B-2: guard sweeps both star engrave orphans");
+        check(cleaned.totalDeleted() == 0, "Probe 3B-2: guard is idempotent when already clean");
       }
-      assertAuxCounts(db, 1L, 8001L, 0, 0, 0, 0, 0, 0, "Probe 3B-2: guard achieves zero orphans");
+      assertAuxCounts(
+          db, 1L, 8001L, 0, 0, 0, 0, 0, 0, 0, 0, 0, "Probe 3B-2: all 9 aux tables remain zero");
     } finally {
       deleteRecursive(tempDir);
     }
@@ -387,6 +473,30 @@ public final class JewelImprintCraftRaceTest_PR1245 {
             + "piece_slot INTEGER NOT NULL, active INTEGER NOT NULL DEFAULT 0, "
             + "attempt_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
             + "PRIMARY KEY(character_id,item_row_id,piece_slot))");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS p12_base_status_state("
+            + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, "
+            + "base_status_id TEXT NOT NULL, current_value REAL NOT NULL DEFAULT 0, "
+            + "value REAL GENERATED ALWAYS AS (current_value) VIRTUAL, "
+            + "increase_steps INTEGER NOT NULL DEFAULT 0, override_count INTEGER NOT NULL DEFAULT 0, "
+            + "block_expiration_ms INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
+            + "PRIMARY KEY(character_id,instance_id))");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS p12_dice_reforge_state("
+            + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, "
+            + "option_slot INTEGER NOT NULL, event_option_id TEXT NOT NULL, "
+            + "reforge_count INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL, "
+            + "PRIMARY KEY(character_id,instance_id,option_slot))");
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS pending_reidentify_options("
+            + "character_id INTEGER NOT NULL, instance_id INTEGER NOT NULL, "
+            + "candidate_options_json TEXT NOT NULL, baseline_options_json TEXT NOT NULL DEFAULT '', "
+            + "locked_indices_json TEXT NOT NULL, protector_item_id TEXT NOT NULL DEFAULT '', "
+            + "evaluation_item_id TEXT NOT NULL DEFAULT '', catalyst_item_id TEXT NOT NULL DEFAULT '', "
+            + "created_at_ms INTEGER NOT NULL, PRIMARY KEY(character_id,instance_id))");
   }
 
   private static void seedAuxRows(Database db, long charId, long rowId) throws SQLException {
@@ -413,6 +523,29 @@ public final class JewelImprintCraftRaceTest_PR1245 {
             + ","
             + rowId
             + ",0,1,2,1000)");
+    exec(
+        db,
+        "INSERT INTO p12_base_status_state("
+            + "character_id,instance_id,base_status_id,current_value,increase_steps,"
+            + "override_count,block_expiration_ms,updated_at) VALUES("
+            + charId
+            + ","
+            + rowId
+            + ",'BASE_ATK',120.5,2,1,0,1000)");
+    exec(
+        db,
+        "INSERT INTO p12_dice_reforge_state VALUES("
+            + charId
+            + ","
+            + rowId
+            + ",0,'OPT_CRIT_DMG',2,1000)");
+    exec(
+        db,
+        "INSERT INTO pending_reidentify_options VALUES("
+            + charId
+            + ","
+            + rowId
+            + ",'[{\"key\":\"Crit\",\"val\":12}]','[]','[0]','','','',1000)");
   }
 
   private static void seedExtraStatusAndEnchantAndPieces(Database db, long charId, long rowId)
@@ -442,6 +575,13 @@ public final class JewelImprintCraftRaceTest_PR1245 {
             + ","
             + rowId
             + ",2,0,4,1000)");
+    exec(
+        db,
+        "INSERT INTO p12_dice_reforge_state VALUES("
+            + charId
+            + ","
+            + rowId
+            + ",1,'OPT_ATK_SPEED',1,1000)");
   }
 
   private static void assertAuxCounts(
@@ -454,6 +594,9 @@ public final class JewelImprintCraftRaceTest_PR1245 {
       int sockets,
       int star,
       int pieces,
+      int baseStatus,
+      int diceReforge,
+      int pendingReidentify,
       String label)
       throws SQLException {
     check(
@@ -484,6 +627,25 @@ public final class JewelImprintCraftRaceTest_PR1245 {
                 "character_id=" + charId + " AND item_row_id=" + rowId)
             == pieces,
         label + " (pieces)");
+    check(
+        countIfExists(
+                db, "p12_base_status_state", "character_id=" + charId + " AND instance_id=" + rowId)
+            == baseStatus,
+        label + " (baseStatus)");
+    check(
+        countIfExists(
+                db,
+                "p12_dice_reforge_state",
+                "character_id=" + charId + " AND instance_id=" + rowId)
+            == diceReforge,
+        label + " (diceReforge)");
+    check(
+        countIfExists(
+                db,
+                "pending_reidentify_options",
+                "character_id=" + charId + " AND instance_id=" + rowId)
+            == pendingReidentify,
+        label + " (pendingReidentify)");
   }
 
   private static int countIfExists(Database db, String table, String where) throws SQLException {
