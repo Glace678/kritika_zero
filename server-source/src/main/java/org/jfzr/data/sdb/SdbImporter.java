@@ -70,23 +70,31 @@ public final class SdbImporter {
     String sourceName = realRoot.relativize(files.getFirst()).toString().replace('\\', '/');
     SdbImportRows committedRows = rows.snapshot();
     try (var connection = db.open()) {
-      try (var tx = new WriteTxn(connection)) {
-        createImportMetadataTables(connection);
-        var factory = sourceFactory(limits);
-        for (Path file : files) {
-          sourceName = realRoot.relativize(file).toString().replace('\\', '/');
-          importFile(connection, realRoot, file, sourceName, factory, manifest);
-          connection.commit();
-          committedRows = rows.snapshot();
-        }
-      } catch (Exception failure) {
-        rows = committedRows;
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
+      var factory = sourceFactory(limits);
+      for (Path file : files) {
+        sourceName = realRoot.relativize(file).toString().replace('\\', '/');
+        committedRows =
+            importSingleFile(connection, realRoot, file, sourceName, factory, manifest);
       }
     } catch (Exception failure) {
       rows = committedRows;
       throw new IllegalStateException("SDB import stopped at " + sourceName, failure);
+    }
+  }
+
+  private SdbImportRows importSingleFile(
+      Connection connection,
+      Path realRoot,
+      Path file,
+      String sourceName,
+      XMLInputFactory factory,
+      SdbManifestVerifier manifest)
+      throws Exception {
+    try (var tx = new WriteTxn(connection)) {
+      createImportMetadataTables(connection);
+      importFile(connection, realRoot, file, sourceName, factory, manifest);
+      tx.commit();
+      return rows.snapshot();
     }
   }
 
@@ -254,10 +262,12 @@ public final class SdbImporter {
     return first;
   }
 
+  private record PathSegment(String name, boolean scalar) {}
+
   private static final class RecordFrame {
     final Row row;
     final int depth;
-    final Deque<String> fieldPath = new ArrayDeque<>();
+    final Deque<PathSegment> fieldPath = new ArrayDeque<>();
     final String parentType;
     final RecordFrame parent;
     final int ordinal;
@@ -330,21 +340,25 @@ public final class SdbImporter {
         openRecords.push(child);
         entries.add(child);
       } else if (record != null) {
-        record.row.append(pathKey(record.fieldPath), value);
+        String rawPath = pathKey(record.fieldPath);
+        validateRawPath(rawPath);
+        record.row.append(rawPath, value);
         enforceFieldLimit(record.row);
       }
     }
 
     private void startField(RecordFrame record, String localName, String value)
         throws XMLStreamException {
-      Deque<String> deque = record.fieldPath;
+      Deque<PathSegment> deque = record.fieldPath;
       if (value != null) {
         String prefix = deque.isEmpty() ? "" : pathKey(deque) + "/";
-        record.row.put(prefix + localName, value);
+        String rawPath = prefix + localName;
+        validateRawPath(rawPath);
+        record.row.put(rawPath, value);
         enforceFieldLimit(record.row);
-        deque.push("\u0000skip:" + localName);
+        deque.push(new PathSegment(localName, true));
       } else {
-        deque.push(localName);
+        deque.push(new PathSegment(localName, false));
       }
     }
 
@@ -366,26 +380,38 @@ public final class SdbImporter {
       elementDepth--;
     }
 
-    private static void finishField(Deque<String> fieldPath, String closedName) {
-      if (fieldPath.isEmpty()) {
+    private static void finishField(Deque<PathSegment> fieldPath, String closedName) {
+      PathSegment segment = fieldPath.peek();
+      if (segment == null) {
         return;
       }
-      String tag = fieldPath.peek();
-      boolean scalarEnded = tag.startsWith("\u0000skip:") && tag.endsWith(":" + closedName);
-      boolean objectEnded = !"item".equals(closedName) && tag.equals(closedName);
+      boolean scalarEnded = segment.scalar() && segment.name().equals(closedName);
+      boolean objectEnded =
+          !segment.scalar() && !"item".equals(closedName) && segment.name().equals(closedName);
       if (scalarEnded || objectEnded) {
         fieldPath.pop();
       }
     }
   }
 
-  private static String pathKey(Deque<String> deque) {
+  private static String pathKey(Deque<PathSegment> deque) {
     if (deque.isEmpty()) {
       return "array";
     }
-    var entries = new ArrayList<>(deque);
+    var entries = new ArrayList<String>(deque.size());
+    for (PathSegment segment : deque) {
+      entries.add(segment.name());
+    }
     Collections.reverse(entries);
     return String.join("/", entries);
+  }
+
+  private static void validateRawPath(String rawPath) throws XMLStreamException {
+    for (int i = 0; i < rawPath.length(); i++) {
+      if (Character.isISOControl(rawPath.charAt(i))) {
+        throw new XMLStreamException("SDB 字段路径包含非法控制字符");
+      }
+    }
   }
 
   private static String attr(XMLStreamReader reader, String inputType) {
