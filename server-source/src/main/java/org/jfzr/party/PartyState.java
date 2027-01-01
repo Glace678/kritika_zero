@@ -115,6 +115,8 @@ final class PartyState {
     int leaderCharId;
     boolean enterWaiting;
     long enterWaitingStartedAtNs;
+    Map<Integer, PartyRuntimeService.MemberMazeEligibility> enterWaitingEligibility = Map.of();
+    Map<Integer, PartyRuntimeService.EntryPrereqResult> enterWaitingPrereqs = Map.of();
     int parallelMazeStep;
     String benefitType = "";
     final LinkedHashMap<Integer, MutableMember> members = new LinkedHashMap<>();
