@@ -1,7 +1,7 @@
-# 【模块职责】实现非裁剪有符号账本、Lv1-70 经济与战力组合死档仿真及 >0.1% 断崖区间检测。
-# 【上游入口与下游输出】读取 economy_route.tsv 与 CLI/内存配置，输出结构化 JSON 与分位曲线。
-# 【线程模型与不变量】单次仿真持独立随机流，严禁对金币做 max(0, ...) 裁剪或隐式无限刷图回血。
-# 【安全修改指南】修改阈值或公式后须运行 pytest tools/balance_simulator/test_l112_career_sim.py。
+# 【模块职责】实现非裁剪有符号账本、Lv1-70 经济与战力组合死档仿真、O(1) 流式分桶及 SplitMix64 多核分片断崖检测。
+# 【上游入口与下游输出】读取 economy_route.tsv 与 CLI/内存配置，输出结构化 JSON（含 peak_rss_mb 与 70 级分位曲线）。
+# 【线程模型与不变量】固定逻辑分片持独立 SplitMix64 随机流按 shard_id 顺序合并；严禁对金币做 max(0, ...) 裁剪或隐式刷图补金。
+# 【安全修改指南】修改阈值或公式后须运行 unittest 与 pytest 验证 test_l112_career_sim.py 及单核/四核确定性。
 """Non-clipped ledger career simulator and >0.1% per-level cliff detector."""
 
 from __future__ import annotations
@@ -10,19 +10,52 @@ import argparse
 import csv
 from dataclasses import dataclass, field
 import json
+import math
+import multiprocessing as mp
 from pathlib import Path
 import random
-import statistics
+import resource
+import sys
+import time
+
+if __package__:
+    from .l112_career_stats import FixedHistogram
+    from .l112_splitmix64 import (
+        GOLDEN_GAMMA,
+        MASK32,
+        MASK64,
+        MIX_MUL_1,
+        MIX_MUL_2,
+        derive_shard_seed,
+    )
+else:
+    _SIM_DIR = str(Path(__file__).resolve().parent)
+    if _SIM_DIR not in sys.path:
+        sys.path.insert(0, _SIM_DIR)
+    from l112_career_stats import FixedHistogram
+    from l112_splitmix64 import (
+        GOLDEN_GAMMA,
+        MASK32,
+        MASK64,
+        MIX_MUL_1,
+        MIX_MUL_2,
+        derive_shard_seed,
+    )
 
 MIN_LEVEL = 1
 MAX_LEVEL = 70
 DEFAULT_CLIFF_THRESHOLD = 0.001
 DEFAULT_DAILY_FATIGUE = 100
+DEFAULT_WORKERS = 1
+DEFAULT_LOGICAL_SHARDS = 16
+DEFAULT_HIST_BIN_WIDTH = 25.0
+MAX_HIST_BINS = 4000
 STAGE_FATIGUE_COST = 14
 SAFE_STAGE_FATIGUE_COST = 12
 CLEARS_PER_LEVEL = 6
 ENHANCE_MILESTONES = (5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 62, 65, 68, 70)
 MAX_ENHANCE_LEVEL = len(ENHANCE_MILESTONES)
+_U32_TO_JITTER = 0.16 / 4294967296.0
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ROUTE_TSV = REPO_ROOT / "docs" / "phase10" / "economy" / "economy_route.tsv"
@@ -65,6 +98,8 @@ class SimulationConfig:
     gold_multiplier_by_level: dict[int, float] = field(default_factory=dict)
     daily_fatigue: int = DEFAULT_DAILY_FATIGUE
     route_tsv: Path = DEFAULT_ROUTE_TSV
+    workers: int = DEFAULT_WORKERS
+    logical_shards: int = DEFAULT_LOGICAL_SHARDS
 
 
 @dataclass
@@ -101,6 +136,33 @@ class UnclippedLedger:
         if self.balance < 0.0:
             self.bankruptcy_events += 1
         return self.balance
+
+
+@dataclass(frozen=True)
+class _PrecomputedTables:
+    """Startup-precomputed 70-level constant tables eliminating O(L^2) hot-loop work."""
+
+    planned_reserves: tuple[float, ...]
+    mandatory_upkeep: tuple[float, ...]
+    recommended_cp: tuple[float, ...]
+    base_cp: tuple[float, ...]
+    gear_cp_unit: tuple[float, ...]
+    target_enh: tuple[int, ...]
+    enhance_fees: tuple[tuple[float, ...], ...]
+    enhance_chances: tuple[tuple[int, ...], ...]
+    safe_recovery: tuple[float, ...]
+    stage_params: tuple[tuple[int, int, float, float, float], ...]
+    hist_bounds: tuple[tuple[float, float, float], ...]
+
+
+@dataclass(frozen=True)
+class _ShardTask:
+    """Immutable work unit for one fixed logical shard."""
+
+    shard_id: int
+    iterations: int
+    seed: int
+    tables: _PrecomputedTables
 
 
 def band_payout_multiplier(level: int) -> float:
@@ -259,15 +321,106 @@ def _planned_reserve_before(level: int, profiles: dict[int, LevelStageProfile]) 
     return max(1.15 * upkeep, mandatory_upkeep(milestone) + step_cost - future_net)
 
 
+def _precompute_tables(
+    profiles: dict[int, LevelStageProfile],
+    config: SimulationConfig,
+) -> _PrecomputedTables:
+    """Precompute all 70-level constant tables and deterministic histogram bounds."""
+    rem_fatigue = max(0, config.daily_fatigue - CLEARS_PER_LEVEL * STAGE_FATIGUE_COST)
+
+    planned_reserves = [0.0] * (MAX_LEVEL + 2)
+    upkeeps = [0.0] * (MAX_LEVEL + 1)
+    rec_cps = [0.0] * (MAX_LEVEL + 1)
+    base_cps = [0.0] * (MAX_LEVEL + 1)
+    gear_units = [0.0] * (MAX_LEVEL + 1)
+    target_enhs = [0] * (MAX_LEVEL + 1)
+    safe_recs = [0.0] * (MAX_LEVEL + 1)
+    stage_params: list[tuple[int, int, float, float, float]] = [(0, 1, 0.0, 0.0, 0.0)]
+
+    for level in range(MIN_LEVEL, MAX_LEVEL + 1):
+        prof = profiles[level]
+        planned_reserves[level] = _planned_reserve_before(level, profiles)
+        upkeeps[level] = mandatory_upkeep(level)
+        rec_cps[level] = recommended_stage_cp(level)
+        base_cps[level] = base_character_cp(level)
+        gear_units[level] = 22.0 + 1.2 * level
+        target_enhs[level] = target_enhance_level(level)
+        safe_recs[level] = max_safe_recovery(prof, rem_fatigue)
+        gold_mult = config.gold_multiplier_by_level.get(level, 1.0)
+        span = max(1, prof.high - prof.low + 1)
+        stage_params.append(
+            (
+                prof.low,
+                span,
+                float(prof.bonus),
+                prof.draws * prof.probability,
+                prof.band_multiplier * gold_mult,
+            )
+        )
+
+    enhance_fees = tuple(
+        tuple(float(enhance_fee(level, enh)) for enh in range(21))
+        for level in range(MAX_LEVEL + 1)
+    )
+    enhance_chances = tuple(
+        tuple(enhance_chance_bp(enh, misses) for misses in range(11))
+        for enh in range(21)
+    )
+
+    hist_bounds: list[tuple[float, float, float]] = []
+    cumulative_upkeep = 0.0
+    for level in range(MIN_LEVEL, MAX_LEVEL + 1):
+        prof = profiles[level]
+        cumulative_upkeep += upkeeps[level]
+        gold_mult = config.gold_multiplier_by_level.get(level, 1.0)
+        max_clear_native = prof.bonus + prof.draws * prof.probability * prof.high
+        max_inflow = CLEARS_PER_LEVEL * max_clear_native * prof.band_multiplier * gold_mult * 1.08
+        low_bound = math.floor((-cumulative_upkeep - 200.0) / DEFAULT_HIST_BIN_WIDTH) * DEFAULT_HIST_BIN_WIDTH
+        high_bound = (
+            math.ceil((planned_reserves[level] + max_inflow + 200.0) / DEFAULT_HIST_BIN_WIDTH)
+            * DEFAULT_HIST_BIN_WIDTH
+        )
+        span_val = max(DEFAULT_HIST_BIN_WIDTH, high_bound - low_bound)
+        bin_width = DEFAULT_HIST_BIN_WIDTH
+        if span_val / bin_width > MAX_HIST_BINS:
+            bin_width = max(50.0, math.ceil(span_val / MAX_HIST_BINS))
+        hist_bounds.append((low_bound, high_bound, bin_width))
+
+    return _PrecomputedTables(
+        planned_reserves=tuple(planned_reserves),
+        mandatory_upkeep=tuple(upkeeps),
+        recommended_cp=tuple(rec_cps),
+        base_cp=tuple(base_cps),
+        gear_cp_unit=tuple(gear_units),
+        target_enh=tuple(target_enhs),
+        enhance_fees=enhance_fees,
+        enhance_chances=enhance_chances,
+        safe_recovery=tuple(safe_recs),
+        stage_params=tuple(stage_params),
+        hist_bounds=tuple(hist_bounds),
+    )
+
+
 def _attempt_enhancement(
-    rng: random.Random, ledger: UnclippedLedger, level: int, enh: int, target_enh: int, misses: int
+    rng: random.Random,
+    ledger: UnclippedLedger,
+    level: int,
+    enh: int,
+    target_enh: int,
+    misses: int,
+    tables: _PrecomputedTables | None = None,
 ) -> tuple[int, int]:
     while enh < target_enh:
-        fee = float(enhance_fee(level, enh))
+        fee = tables.enhance_fees[level][enh] if tables is not None else float(enhance_fee(level, enh))
         if ledger.balance < fee:
             break
         ledger.debit(fee)
-        if rng.randint(1, 10000) <= enhance_chance_bp(enh, misses):
+        chance = (
+            tables.enhance_chances[enh][10 if misses > 10 else misses]
+            if tables is not None
+            else enhance_chance_bp(enh, misses)
+        )
+        if rng.randint(1, 10000) <= chance:
             enh += 1
             misses = 0
         else:
@@ -279,10 +432,11 @@ def simulate_trajectory(
     rng: random.Random,
     profiles: dict[int, LevelStageProfile],
     config: SimulationConfig,
+    tables: _PrecomputedTables | None = None,
 ) -> tuple[list[tuple[float, bool, bool, float, float]], UnclippedLedger]:
     """Simulate one Lv1..70 career using a signed, unclipped ledger."""
-    initial_reserve = _planned_reserve_before(MIN_LEVEL, profiles)
-    ledger = UnclippedLedger(balance=initial_reserve)
+    tbl = tables if tables is not None else _precompute_tables(profiles, config)
+    ledger = UnclippedLedger(balance=tbl.planned_reserves[MIN_LEVEL])
     enh = 0
     misses = 0
     records: list[tuple[float, bool, bool, float, float]] = []
@@ -292,17 +446,19 @@ def simulate_trajectory(
         for _ in range(CLEARS_PER_LEVEL):
             ledger.credit(_draw_clear_gold(rng, profile, gold_mult))
         enh, misses = _attempt_enhancement(
-            rng, ledger, level, enh, target_enhance_level(level), misses
+            rng, ledger, level, enh, tbl.target_enh[level], misses, tbl
         )
-        ledger.debit(mandatory_upkeep(level))
-        cp = base_character_cp(level) + gear_cp(level, enh)
-        rem_fatigue = max(0, config.daily_fatigue - CLEARS_PER_LEVEL * STAGE_FATIGUE_COST)
-        deadlock, gold_def, cp_def = evaluate_deadlock(
-            ledger.balance, cp, level, profile, rem_fatigue
-        )
-        records.append((ledger.balance, ledger.is_bankrupt, deadlock, gold_def, cp_def))
+        upkeep = tbl.mandatory_upkeep[level]
+        ledger.debit(upkeep)
+        cp = tbl.base_cp[level] + enh * tbl.gear_cp_unit[level]
+        rec_cp = tbl.recommended_cp[level]
+        bal = ledger.balance
+        gold_def = upkeep - bal if bal < upkeep else 0.0
+        cp_def = rec_cp - cp if cp < rec_cp else 0.0
+        deadlock = (bal < upkeep) and (cp < rec_cp) and ((bal + tbl.safe_recovery[level]) < upkeep)
+        records.append((bal, ledger.is_bankrupt, deadlock, gold_def, cp_def))
         if level < MAX_LEVEL:
-            next_reserve = _planned_reserve_before(level + 1, profiles)
+            next_reserve = tbl.planned_reserves[level + 1]
             if ledger.balance > next_reserve:
                 ledger.debit(ledger.balance - next_reserve)
     return records, ledger
@@ -364,60 +520,278 @@ def _summarize_interval(bucket: list[dict[str, float | int]]) -> dict[str, float
 
 def _aggregate_level_stats(
     level: int,
-    balances: list[float],
+    histogram: FixedHistogram,
+    min_gold: float,
     bankrupt_count: int,
-    deadlock_gold_deficits: list[float],
-    deadlock_cp_deficits: list[float],
+    deadlock_count: int,
+    dl_gold_sum: float,
+    dl_cp_sum: float,
     iterations: int,
 ) -> dict[str, float | int]:
-    ordered = sorted(balances)
-    dl_count = len(deadlock_gold_deficits)
-    mean_gold_def = statistics.fmean(deadlock_gold_deficits) if dl_count > 0 else 0.0
-    mean_cp_def = statistics.fmean(deadlock_cp_deficits) if dl_count > 0 else 0.0
+    mean_gold_def = dl_gold_sum / deadlock_count if deadlock_count > 0 else 0.0
+    mean_cp_def = dl_cp_sum / deadlock_count if deadlock_count > 0 else 0.0
     return {
         "level": level,
-        "p05_gold": round(percentile(ordered, 0.05), 2),
-        "p50_gold": round(percentile(ordered, 0.50), 2),
-        "p95_gold": round(percentile(ordered, 0.95), 2),
-        "min_gold": round(ordered[0], 2),
+        "p05_gold": round(histogram.quantile(0.05), 2),
+        "p50_gold": round(histogram.quantile(0.50), 2),
+        "p95_gold": round(histogram.quantile(0.95), 2),
+        "min_gold": round(min_gold, 2),
         "bankruptcy_count": bankrupt_count,
         "bankruptcy_rate": round(bankrupt_count / iterations, 6),
-        "deadlock_count": dl_count,
-        "deadlock_rate": round(dl_count / iterations, 6),
+        "deadlock_count": deadlock_count,
+        "deadlock_rate": round(deadlock_count / iterations, 6),
         "mean_gold_deficit": round(mean_gold_def, 2),
         "mean_cp_deficit": round(mean_cp_def, 2),
     }
 
 
 class _LevelAccumulator:
-    def __init__(self, n_levels: int) -> None:
-        self.balances: list[list[float]] = [[] for _ in range(n_levels)]
+    """O(1)-memory streaming accumulator with 70 FixedHistograms and exact scalar sums."""
+
+    __slots__ = (
+        "shard_id",
+        "histograms",
+        "min_gold",
+        "bankrupt_counts",
+        "deadlock_counts",
+        "dl_gold_sum",
+        "dl_cp_sum",
+        "bankrupt_runs",
+        "deadlock_runs",
+        "global_min",
+        "worker_rss_mb",
+    )
+
+    def __init__(
+        self,
+        hist_bounds: tuple[tuple[float, float, float], ...],
+        shard_id: int = 0,
+    ) -> None:
+        n_levels = len(hist_bounds)
+        self.shard_id = shard_id
+        self.histograms = [
+            FixedHistogram(low, high, bw) for low, high, bw in hist_bounds
+        ]
+        self.min_gold = [math.inf] * n_levels
         self.bankrupt_counts = [0] * n_levels
-        self.dl_gold: list[list[float]] = [[] for _ in range(n_levels)]
-        self.dl_cp: list[list[float]] = [[] for _ in range(n_levels)]
+        self.deadlock_counts = [0] * n_levels
+        self.dl_gold_sum = [0.0] * n_levels
+        self.dl_cp_sum = [0.0] * n_levels
         self.bankrupt_runs = 0
         self.deadlock_runs = 0
-        self.global_min = float("inf")
+        self.global_min = math.inf
+        self.worker_rss_mb = 0.0
 
     def add(
         self,
         records: list[tuple[float, bool, bool, float, float]],
         ledger: UnclippedLedger,
     ) -> None:
-        self.global_min = min(self.global_min, ledger.min_balance)
+        if ledger.min_balance < self.global_min:
+            self.global_min = ledger.min_balance
         if ledger.bankruptcy_events > 0:
             self.bankrupt_runs += 1
         hit_deadlock = False
         for idx, (bal, is_bankrupt, deadlock, g_def, c_def) in enumerate(records):
-            self.balances[idx].append(bal)
+            self.histograms[idx].add(bal)
+            if bal < self.min_gold[idx]:
+                self.min_gold[idx] = bal
             if is_bankrupt:
                 self.bankrupt_counts[idx] += 1
             if deadlock:
                 hit_deadlock = True
-                self.dl_gold[idx].append(g_def)
-                self.dl_cp[idx].append(c_def)
+                self.deadlock_counts[idx] += 1
+                self.dl_gold_sum[idx] += g_def
+                self.dl_cp_sum[idx] += c_def
         if hit_deadlock:
             self.deadlock_runs += 1
+
+    def merge(self, other: _LevelAccumulator) -> None:
+        if other.global_min < self.global_min:
+            self.global_min = other.global_min
+        self.bankrupt_runs += other.bankrupt_runs
+        self.deadlock_runs += other.deadlock_runs
+        if other.worker_rss_mb > self.worker_rss_mb:
+            self.worker_rss_mb = other.worker_rss_mb
+        for idx in range(len(self.histograms)):
+            self.histograms[idx].merge(other.histograms[idx])
+            if other.min_gold[idx] < self.min_gold[idx]:
+                self.min_gold[idx] = other.min_gold[idx]
+            self.bankrupt_counts[idx] += other.bankrupt_counts[idx]
+            self.deadlock_counts[idx] += other.deadlock_counts[idx]
+            self.dl_gold_sum[idx] += other.dl_gold_sum[idx]
+            self.dl_cp_sum[idx] += other.dl_cp_sum[idx]
+
+
+def _current_rss_mb() -> float:
+    """Return peak resident set size in MiB for the current process."""
+    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+    return float(usage) / divisor
+
+
+def _split_iterations(total: int, logical_shards: int) -> list[int]:
+    """Split total iterations into deterministic per-shard counts."""
+    effective = min(max(1, logical_shards), total)
+    base, extra = divmod(total, effective)
+    return [base + (1 if idx < extra else 0) for idx in range(effective)]
+
+
+def _execute_shard(task: _ShardTask) -> _LevelAccumulator:
+    """Run one logical shard with inline SplitMix64 and O(1) streaming aggregation."""
+    tbl = task.tables
+    acc = _LevelAccumulator(tbl.hist_bounds, shard_id=task.shard_id)
+
+    histograms = acc.histograms
+    min_gold = acc.min_gold
+    bankrupt_counts = acc.bankrupt_counts
+    deadlock_counts = acc.deadlock_counts
+    dl_gold_sum = acc.dl_gold_sum
+    dl_cp_sum = acc.dl_cp_sum
+    enhance_chances = tbl.enhance_chances
+
+    level_steps = tuple(
+        (
+            level - MIN_LEVEL,
+            tbl.stage_params[level][1],
+            (tbl.stage_params[level][2] + tbl.stage_params[level][3] * tbl.stage_params[level][0])
+            * tbl.stage_params[level][4],
+            tbl.stage_params[level][3] * tbl.stage_params[level][4],
+            tbl.stage_params[level][4] != 0.0,
+            tbl.target_enh[level],
+            tbl.enhance_fees[level],
+            tbl.mandatory_upkeep[level],
+            tbl.base_cp[level],
+            tbl.gear_cp_unit[level],
+            tbl.recommended_cp[level],
+            tbl.safe_recovery[level],
+            tbl.planned_reserves[level + 1] if level < MAX_LEVEL else math.inf,
+            histograms[level - MIN_LEVEL].min_val,
+            1.0 / histograms[level - MIN_LEVEL].bin_width,
+            len(histograms[level - MIN_LEVEL].bins),
+            histograms[level - MIN_LEVEL].bins,
+        )
+        for level in range(MIN_LEVEL, MAX_LEVEL + 1)
+    )
+
+    gamma = GOLDEN_GAMMA
+    mask64 = MASK64
+    mask32 = MASK32
+    mul1 = MIX_MUL_1
+    mul2 = MIX_MUL_2
+    u32_to_jitter = _U32_TO_JITTER
+    init_reserve = tbl.planned_reserves[MIN_LEVEL]
+    clears_seq = tuple(range(CLEARS_PER_LEVEL))
+
+    state = task.seed & mask64
+    global_min = math.inf
+    bankrupt_runs = 0
+    deadlock_runs = 0
+
+    for _ in range(task.iterations):
+        bal = init_reserve
+        traj_min = bal
+        bankrupt_any = False
+        deadlock_any = False
+        enh = 0
+        misses = 0
+
+        for (
+            idx,
+            span,
+            base_low_scaled,
+            draw_prob_scaled,
+            has_gold,
+            t_enh,
+            lvl_fees,
+            upkeep,
+            b_cp,
+            g_unit,
+            rec_cp,
+            safe_rec,
+            next_res,
+            h_min,
+            h_inv_bw,
+            h_len,
+            h_bins,
+        ) in level_steps:
+            if has_gold:
+                for _c in clears_seq:
+                    state = (state + gamma) & mask64
+                    z = ((state ^ (state >> 30)) * mul1) & mask64
+                    z = ((z ^ (z >> 27)) * mul2) & mask64
+                    z ^= z >> 31
+                    bal += (base_low_scaled + draw_prob_scaled * ((z >> 32) % span)) * (
+                        0.92 + (z & mask32) * u32_to_jitter
+                    )
+            else:
+                state = (state + gamma * CLEARS_PER_LEVEL) & mask64
+
+            if enh < t_enh:
+                while enh < t_enh:
+                    fee = lvl_fees[enh]
+                    if bal < fee:
+                        break
+                    bal -= fee
+                    if bal < traj_min:
+                        traj_min = bal
+                    state = (state + gamma) & mask64
+                    z = ((state ^ (state >> 30)) * mul1) & mask64
+                    z = ((z ^ (z >> 27)) * mul2) & mask64
+                    roll = ((z ^ (z >> 31)) >> 32) % 10000
+                    chance = enhance_chances[enh][10 if misses > 10 else misses]
+                    if roll < chance:
+                        enh += 1
+                        misses = 0
+                    else:
+                        misses += 1
+
+            bal -= upkeep
+            if bal < traj_min:
+                traj_min = bal
+            if bal < 0.0:
+                bankrupt_any = True
+                bankrupt_counts[idx] += 1
+
+            if bal < min_gold[idx]:
+                min_gold[idx] = bal
+
+            if bal < h_min:
+                histograms[idx].underflow += 1
+            else:
+                b_idx = int((bal - h_min) * h_inv_bw)
+                if b_idx >= h_len:
+                    histograms[idx].overflow += 1
+                else:
+                    h_bins[b_idx] += 1
+
+            if bal < upkeep:
+                cp = b_cp + enh * g_unit
+                if cp < rec_cp and (bal + safe_rec) < upkeep:
+                    deadlock_any = True
+                    deadlock_counts[idx] += 1
+                    dl_gold_sum[idx] += upkeep - bal
+                    dl_cp_sum[idx] += rec_cp - cp
+
+            if bal > next_res:
+                bal = next_res
+                if bal < traj_min:
+                    traj_min = bal
+
+        if traj_min < global_min:
+            global_min = traj_min
+        if bankrupt_any:
+            bankrupt_runs += 1
+        if deadlock_any:
+            deadlock_runs += 1
+
+    for h in histograms:
+        h.total += task.iterations
+    acc.global_min = global_min
+    acc.bankrupt_runs = bankrupt_runs
+    acc.deadlock_runs = deadlock_runs
+    acc.worker_rss_mb = _current_rss_mb()
+    return acc
 
 
 def run_simulation(config: SimulationConfig) -> dict[str, object]:
@@ -426,26 +800,55 @@ def run_simulation(config: SimulationConfig) -> dict[str, object]:
         raise ValueError("iterations must be >= 1")
     if config.cliff_threshold < 0.0 or config.cliff_threshold >= 1.0:
         raise ValueError("cliff_threshold must be in [0.0, 1.0)")
+    if config.workers < 1:
+        raise ValueError("workers must be >= 1")
+    if config.logical_shards < 1:
+        raise ValueError("logical_shards must be >= 1")
+
+    t0 = time.perf_counter()
     profiles = load_route_profiles(config.route_tsv)
-    rng = random.Random(config.seed)
+    tables = _precompute_tables(profiles, config)
+    shard_counts = _split_iterations(config.iterations, config.logical_shards)
+    tasks = [
+        _ShardTask(
+            shard_id=shard_id,
+            iterations=count,
+            seed=derive_shard_seed(config.seed, shard_id, 0),
+            tables=tables,
+        )
+        for shard_id, count in enumerate(shard_counts)
+    ]
+
+    if config.workers <= 1 or len(tasks) <= 1:
+        shard_results = [_execute_shard(task) for task in tasks]
+    else:
+        pool_size = min(config.workers, len(tasks))
+        with mp.Pool(processes=pool_size) as pool:
+            shard_results = pool.map(_execute_shard, tasks)
+
+    shard_results.sort(key=lambda item: item.shard_id)
+    acc = shard_results[0]
+    for nxt in shard_results[1:]:
+        acc.merge(nxt)
+
     n_levels = MAX_LEVEL - MIN_LEVEL + 1
-    acc = _LevelAccumulator(n_levels)
-    for _ in range(config.iterations):
-        records, ledger = simulate_trajectory(rng, profiles, config)
-        acc.add(records, ledger)
     level_stats = [
         _aggregate_level_stats(
             MIN_LEVEL + idx,
-            acc.balances[idx],
+            acc.histograms[idx],
+            acc.min_gold[idx],
             acc.bankrupt_counts[idx],
-            acc.dl_gold[idx],
-            acc.dl_cp[idx],
+            acc.deadlock_counts[idx],
+            acc.dl_gold_sum[idx],
+            acc.dl_cp_sum[idx],
             config.iterations,
         )
         for idx in range(n_levels)
     ]
     cliffs = merge_cliff_intervals(level_stats, config.cliff_threshold)
-    return _build_report(config, level_stats, cliffs, acc)
+    elapsed_sec = time.perf_counter() - t0
+    peak_rss_mb = max(_current_rss_mb(), acc.worker_rss_mb)
+    return _build_report(config, level_stats, cliffs, acc, len(tasks), elapsed_sec, peak_rss_mb)
 
 
 def _build_report(
@@ -453,6 +856,9 @@ def _build_report(
     level_stats: list[dict[str, float | int]],
     cliffs: list[dict[str, float | int]],
     acc: _LevelAccumulator,
+    effective_shards: int,
+    elapsed_seconds: float,
+    peak_rss_mb: float,
 ) -> dict[str, object]:
     max_dl_rate = max(float(item["deadlock_rate"]) for item in level_stats)
     mult_map = {str(k): v for k, v in sorted(config.gold_multiplier_by_level.items())}
@@ -463,7 +869,11 @@ def _build_report(
             "cliff_threshold": config.cliff_threshold,
             "daily_fatigue": config.daily_fatigue,
             "gold_multiplier_by_level": mult_map,
+            "workers": config.workers,
+            "logical_shards": effective_shards,
         },
+        "peak_rss_mb": round(peak_rss_mb, 2),
+        "elapsed_seconds": round(elapsed_seconds, 3),
         "summary": {
             "levels_simulated": len(level_stats),
             "trajectories_with_bankruptcy": acc.bankrupt_runs,
@@ -473,6 +883,8 @@ def _build_report(
             "max_level_deadlock_rate": round(max_dl_rate, 6),
             "global_min_balance": round(acc.global_min, 2),
             "cliff_interval_count": len(cliffs),
+            "peak_rss_mb": round(peak_rss_mb, 2),
+            "elapsed_seconds": round(elapsed_seconds, 3),
         },
         "cliff_intervals": cliffs,
         "levels": level_stats,
@@ -503,6 +915,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gold-mult-level", action="append", default=[])
     parser.add_argument("--daily-fatigue", type=int, default=DEFAULT_DAILY_FATIGUE)
     parser.add_argument("--route-tsv", type=Path, default=DEFAULT_ROUTE_TSV)
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
+    parser.add_argument("--logical-shards", type=int, default=DEFAULT_LOGICAL_SHARDS)
     parser.add_argument("--output", type=Path, default=None)
     return parser
 
@@ -516,6 +930,8 @@ def main(argv: list[str] | None = None) -> int:
         gold_multiplier_by_level=parse_gold_multipliers(args.gold_mult_level),
         daily_fatigue=args.daily_fatigue,
         route_tsv=args.route_tsv,
+        workers=args.workers,
+        logical_shards=args.logical_shards,
     )
     payload = json.dumps(run_simulation(config), indent=2, ensure_ascii=False)
     if args.output is not None:
