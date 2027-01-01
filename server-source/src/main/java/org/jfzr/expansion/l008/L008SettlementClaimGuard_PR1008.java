@@ -33,7 +33,7 @@ public final class L008SettlementClaimGuard_PR1008 {
     if (settlementSync == null || session == null) {
       return false;
     }
-    if (!L008AliveStateGate_PR1008.isSessionAlive(session)) {
+    if (!L008AliveStateGate.isSessionAlive(session)) {
       long count = REJECTED_DEAD_CLAIM_COUNT.incrementAndGet();
       log.warn(
           "[l008] Rejected stage settlement claim while dead character={} run={} totalRejected={}",

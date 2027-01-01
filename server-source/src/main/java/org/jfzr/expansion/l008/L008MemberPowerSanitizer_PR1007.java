@@ -125,7 +125,7 @@ public final class L008MemberPowerSanitizer_PR1007 {
     boolean fullSchema =
         dao.runRead(
             conn ->
-                L008RaidContributionLedger_PR1007.tableExists(conn, "game_character")
+                L008RaidContributionLedger.tableExists(conn, "game_character")
                     && TradeModels.columnExists(conn, "game_character", "account_id")
                     && TradeModels.columnExists(conn, "game_character", "part_head"));
     if (fullSchema) {
@@ -139,7 +139,7 @@ public final class L008MemberPowerSanitizer_PR1007 {
 
   private static int queryMinimalCharacterLevel(Connection conn, int characterId)
       throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, "game_character")
+    if (!L008RaidContributionLedger.tableExists(conn, "game_character")
         || !TradeModels.columnExists(conn, "game_character", "level")) {
       return 0;
     }
@@ -153,7 +153,7 @@ public final class L008MemberPowerSanitizer_PR1007 {
   }
 
   private static long queryAuthoritativeDps(Connection conn, int characterId) throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, "rank_dps_record")
+    if (!L008RaidContributionLedger.tableExists(conn, "rank_dps_record")
         || !TradeModels.columnExists(conn, "rank_dps_record", "dps")) {
       return 0L;
     }
@@ -168,7 +168,7 @@ public final class L008MemberPowerSanitizer_PR1007 {
 
   private static int queryAuthoritativeOverPower(Connection conn, int characterId)
       throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, "rank_combat_power")
+    if (!L008RaidContributionLedger.tableExists(conn, "rank_combat_power")
         || !TradeModels.columnExists(conn, "rank_combat_power", "combat_power")) {
       return 0;
     }

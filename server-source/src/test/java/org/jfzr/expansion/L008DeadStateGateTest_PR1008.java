@@ -23,7 +23,7 @@ import org.jfzr.data.Database;
 import org.jfzr.data.StageSettlementMigration;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.StageSettlementDao;
-import org.jfzr.expansion.l008.L008AliveStateGate_PR1008;
+import org.jfzr.expansion.l008.L008AliveStateGate;
 import org.jfzr.expansion.l008.L008P12ReportGuard_PR1008;
 import org.jfzr.expansion.l008.L008RaidCombatLootProxy_PR1008;
 import org.jfzr.expansion.l008.L008RebirthTokenRegistry_PR1008;
@@ -85,7 +85,7 @@ public final class L008DeadStateGateTest_PR1008 {
               db, session, new Packet(P12CombatReports.OP_LOCAL_DEAD, new byte[0]), buffs, null);
       require(deadHandled, "OP_LOCAL_DEAD must pass through whitelist");
       require(P12CombatReports.stateOf(session).dead, "state.dead must be true after OP_LOCAL_DEAD");
-      require(!L008AliveStateGate_PR1008.isSessionAlive(session), "dead session must fail alive gate");
+      require(!L008AliveStateGate.isSessionAlive(session), "dead session must fail alive gate");
       require(
           L008RebirthTokenRegistry_PR1008.currentDeathOrdinal(session) == 1L,
           "deathOrdinal must advance on OP_LOCAL_DEAD");
@@ -193,7 +193,7 @@ public final class L008DeadStateGateTest_PR1008 {
       // Alive state: same packets succeed
       session.combatPlayerHp(1000.0);
       state.dead = false;
-      require(L008AliveStateGate_PR1008.isSessionAlive(session), "revived session must pass alive gate");
+      require(L008AliveStateGate.isSessionAlive(session), "revived session must pass alive gate");
       require(L008P12ReportGuard_PR1008.handle(null, session, addFloorPkt, buffs, null), "alive OP_ADD_FLOOR allowed");
       require(L008P12ReportGuard_PR1008.handle(null, session, changeFloorPkt, buffs, null), "alive OP_CHANGE_FLOOR allowed");
       require(L008P12ReportGuard_PR1008.handle(null, session, gaugePkt, buffs, null), "alive OP_DEADLY_GAUGE allowed");

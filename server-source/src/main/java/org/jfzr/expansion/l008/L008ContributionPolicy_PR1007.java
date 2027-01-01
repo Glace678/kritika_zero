@@ -1,5 +1,5 @@
 // 【模块职责】定义团本三维有效贡献的阈值策略与资格判定规则。
-// 【上游入口与下游输出】供 L008RaidContributionLedger_PR1007 与 L008RaidSettlementCoordinator_PR1007 复用，无持久化副作用。
+// 【上游入口与下游输出】供 RaidParticipationContributions 与 L008RaidSettlementCoordinator_PR1007 复用，无持久化副作用。
 // 【线程模型与不变量】不可变值对象，线程安全；所有比例阈值限制在 [0,1]，保底值与机制分不小于 1。
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整默认阈值后运行 L008ContributionAndPendingLootTest_PR1007 核验防蹭奖与辅助免误杀。
 package org.jfzr.expansion.l008;

@@ -162,7 +162,7 @@ public final class L008RaidSettlementCoordinator_PR1007 {
     }
     L008ContributionPolicy_PR1007 effectivePolicy =
         policy == null ? L008ContributionPolicy_PR1007.DEFAULT : policy;
-    L008RaidContributionLedger_PR1007.ensureSchema(dao);
+    L008RaidContributionLedger.ensureSchema(dao);
     L008PendingLootVault_PR1007.ensureSchema(dao);
     return dao.runAtomic(
         true,
@@ -226,7 +226,7 @@ public final class L008RaidSettlementCoordinator_PR1007 {
     if (session == null || session.characterId() <= 0) {
       return false;
     }
-    if (L008RaidContributionLedger_PR1007.isEligibleContributor(
+    if (RaidParticipationContributions.isEligibleContributor(
         dao, raidSerial, session.characterId(), policy)) {
       return true;
     }
@@ -254,7 +254,7 @@ public final class L008RaidSettlementCoordinator_PR1007 {
     L008RaidSettlementStore.RaidHeader header =
         L008RaidSettlementStore.loadAndValidateRaidHeader(conn, raidSerial);
     List<Integer> contributors =
-        L008RaidContributionLedger_PR1007.loadEligibleContributorIds(conn, raidSerial, policy);
+        RaidParticipationContributions.loadEligibleContributorIds(conn, raidSerial, policy);
     List<Integer> excluded =
         L008RaidSettlementStore.findExcludedMembers(conn, raidSerial, contributors);
     List<Integer> eligible = new ArrayList<>();

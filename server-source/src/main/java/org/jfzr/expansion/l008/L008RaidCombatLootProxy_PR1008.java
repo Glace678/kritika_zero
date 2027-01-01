@@ -38,7 +38,7 @@ public final class L008RaidCombatLootProxy_PR1008 {
     if (dao == null
         || raidSerial <= 0
         || damage <= 0L
-        || !L008AliveStateGate_PR1008.isSessionAlive(attackerSession)) {
+        || !L008AliveStateGate.isSessionAlive(attackerSession)) {
       return false;
     }
     int characterId = attackerSession.characterId();
@@ -72,7 +72,7 @@ public final class L008RaidCombatLootProxy_PR1008 {
       return null;
     }
     int attackerCharId = attackerSession.characterId();
-    if (!L008AliveStateGate_PR1008.isPartyMemberAlive(sync, partySerial, attackerCharId, attackerSession)) {
+    if (!L008AliveStateGate.isPartyMemberAlive(sync, partySerial, attackerCharId, attackerSession)) {
       return null;
     }
     return sync.applyMonsterDamage(partySerial, monsterSerial, rawDamage, attackerCharId);
@@ -101,7 +101,7 @@ public final class L008RaidCombatLootProxy_PR1008 {
       return null;
     }
     int killerCharId = killerSession.characterId();
-    if (!L008AliveStateGate_PR1008.isPartyMemberAlive(sync, partySerial, killerCharId, killerSession)) {
+    if (!L008AliveStateGate.isPartyMemberAlive(sync, partySerial, killerCharId, killerSession)) {
       return null;
     }
     PartyDungeonSync.RunSnapshot snap = sync.snapshot(partySerial);
@@ -142,7 +142,7 @@ public final class L008RaidCombatLootProxy_PR1008 {
     List<Integer> alive = new ArrayList<>();
     for (Integer charId : snap.memberVitals().keySet()) {
       Session memberSession = memberSessions == null ? null : memberSessions.get(charId);
-      if (L008AliveStateGate_PR1008.isPartyMemberAlive(sync, partySerial, charId, memberSession)) {
+      if (L008AliveStateGate.isPartyMemberAlive(sync, partySerial, charId, memberSession)) {
         alive.add(charId);
       }
     }

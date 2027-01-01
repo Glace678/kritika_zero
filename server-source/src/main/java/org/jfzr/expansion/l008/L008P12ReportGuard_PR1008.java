@@ -109,7 +109,7 @@ public final class L008P12ReportGuard_PR1008 {
   }
 
   private static boolean checkAliveFloorReport(Session session, int opcode) {
-    if (L008AliveStateGate_PR1008.isSessionAlive(session)) {
+    if (L008AliveStateGate.isSessionAlive(session)) {
       return true;
     }
     long count = REJECTED_DEAD_FLOOR_COUNT.incrementAndGet();
@@ -123,7 +123,7 @@ public final class L008P12ReportGuard_PR1008 {
   }
 
   private static boolean checkAliveDeadlyGauge(Session session) {
-    if (L008AliveStateGate_PR1008.isSessionAlive(session)) {
+    if (L008AliveStateGate.isSessionAlive(session)) {
       return true;
     }
     long count = REJECTED_DEAD_GAUGE_COUNT.incrementAndGet();

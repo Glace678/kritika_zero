@@ -27,7 +27,8 @@ import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.expansion.l008.L008ContributionPolicy_PR1007;
 import org.jfzr.expansion.l008.L008MemberPowerSanitizer_PR1007;
 import org.jfzr.expansion.l008.L008PendingLootVault_PR1007;
-import org.jfzr.expansion.l008.L008RaidContributionLedger_PR1007;
+import org.jfzr.expansion.l008.RaidParticipationContributions;
+import org.jfzr.expansion.l008.L008RaidContributionLedger;
 import org.jfzr.expansion.l008.L008RaidSettlementCoordinator_PR1007;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -38,12 +39,33 @@ import org.jfzr.session.Stage;
 public final class L008ContributionAndPendingLootTest_PR1007 {
   private L008ContributionAndPendingLootTest_PR1007() {}
 
+  static void checkCrossWidthContribution(P12WaveStateDao dao) {
+    final int raid = 9007, character = 9041;
+    long wideScore = (long) Integer.MAX_VALUE + 17;
+    boolean wrote = L008RaidContributionLedger.recordMechanicAction(dao, raid, character, wideScore);
+    if (!wrote) {
+      throw new AssertionError("ordinary raid contribution was not stored");
+    }
+    var view = RaidParticipationContributions.findContribution(dao, raid, character);
+    if (view.mechanicScore() != Integer.MAX_VALUE
+        || RaidParticipationContributions.loadContributions(dao, raid).getFirst().mechanicScore()
+            != Integer.MAX_VALUE) {
+      throw new AssertionError("participation view wrapped a legitimate wide mechanic score");
+    }
+    L008RaidContributionLedger.recordCappedMechanicAction(dao, raid, character, 3);
+    var stored = L008RaidContributionLedger.loadContributions(dao, raid).getFirst();
+    if (stored.mechanicScore() != wideScore || stored.activeTicks() != 2) {
+      throw new AssertionError("a narrower contribution removed earlier points: " + stored);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path dir = Files.createTempDirectory("l008-raid-guard-test-");
     Path dbPath = dir.resolve("l008_test.db");
     try (Database db = new Database(dbPath.toString())) {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       testEmptyDbReadOnlySafety(dao);
+      checkCrossWidthContribution(dao);
       seedTestSchema(dao);
       testCase1BlockProbe8LeecherAndAfk(dao);
       testCase2PureSupportAndMechanicEligibility(dao);
@@ -60,15 +82,15 @@ public final class L008ContributionAndPendingLootTest_PR1007 {
   }
 
   private static void testEmptyDbReadOnlySafety(P12WaveStateDao dao) throws Exception {
-    check(L008RaidContributionLedger_PR1007.loadContributions(dao, 1).isEmpty(), "empty contrib list");
-    check(!L008RaidContributionLedger_PR1007.isEligibleContributor(dao, 1, 101), "empty not eligible");
+    check(RaidParticipationContributions.loadContributions(dao, 1).isEmpty(), "empty contrib list");
+    check(!RaidParticipationContributions.isEligibleContributor(dao, 1, 101), "empty not eligible");
     check(L008PendingLootVault_PR1007.listPendingLoot(dao, 101).isEmpty(), "empty pending list");
     check(L008PendingLootVault_PR1007.findPendingLoot(dao, 1, 101) == null, "empty pending find null");
     check(L008PendingLootVault_PR1007.expireStalePendingLoot(dao, System.currentTimeMillis()) == 0, "empty expire 0");
     var snap = L008MemberPowerSanitizer_PR1007.loadAuthoritativeSnapshot(dao, null, 101);
     check(snap.level() == 0 && snap.villageDps() == 0L && snap.overPower() == 0, "empty power snap zero");
     try (Connection conn = dao.database().open()) {
-      check(!tableExists(conn, L008RaidContributionLedger_PR1007.TABLE_CONTRIB), "read-only must not create contrib table");
+      check(!tableExists(conn, L008RaidContributionLedger.TABLE_CONTRIB), "read-only must not create contrib table");
       check(!tableExists(conn, L008PendingLootVault_PR1007.TABLE_PENDING_LOOT), "read-only must not create pending table");
     }
   }
@@ -146,12 +168,12 @@ public final class L008ContributionAndPendingLootTest_PR1007 {
     check(RaidInstanceService.startRaid(dao, raid, 1001, wk), "raid started");
     check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "phase 2 reached");
 
-    check(L008RaidContributionLedger_PR1007.recordDamage(dao, raid, 1001, 10_000_000L), "main damage recorded");
-    check(L008RaidContributionLedger_PR1007.recordDamage(dao, raid, 1002, 1L), "1dmg leecher recorded");
-    check(!L008RaidContributionLedger_PR1007.recordDamage(dao, raid, 1003, 0L), "0dmg rejected by ledger");
+    check(L008RaidContributionLedger.recordDamage(dao, raid, 1001, 10_000_000L), "main damage recorded");
+    check(L008RaidContributionLedger.recordDamage(dao, raid, 1002, 1L), "1dmg leecher recorded");
+    check(!L008RaidContributionLedger.recordDamage(dao, raid, 1003, 0L), "0dmg rejected by ledger");
 
     List<Integer> eligible =
-        L008RaidContributionLedger_PR1007.loadEligibleContributorIds(dao, raid, L008ContributionPolicy_PR1007.DEFAULT);
+        RaidParticipationContributions.loadEligibleContributorIds(dao, raid, L008ContributionPolicy_PR1007.DEFAULT);
     check(eligible.equals(List.of(1001)), "only main dps eligible, got " + eligible);
 
     List<Packet> sentNotices = new ArrayList<>();
@@ -196,13 +218,13 @@ public final class L008ContributionAndPendingLootTest_PR1007 {
     check(RaidInstanceService.startRaid(dao, raid, 2001, wk), "raid started");
     check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "phase 2 reached");
 
-    check(L008RaidContributionLedger_PR1007.recordDamage(dao, raid, 2001, 8_000_000L), "carry dps recorded");
-    check(L008RaidContributionLedger_PR1007.recordEffectiveHeal(dao, raid, 2001, 9_500L), "carry self heal");
-    check(L008RaidContributionLedger_PR1007.recordEffectiveHeal(dao, raid, 2002, 500L), "healer 5% effective heal");
-    check(L008RaidContributionLedger_PR1007.recordMechanicAction(dao, raid, 2003, 1), "mech specialist score=1");
+    check(L008RaidContributionLedger.recordDamage(dao, raid, 2001, 8_000_000L), "carry dps recorded");
+    check(L008RaidContributionLedger.recordEffectiveHeal(dao, raid, 2001, 9_500L), "carry self heal");
+    check(L008RaidContributionLedger.recordEffectiveHeal(dao, raid, 2002, 500L), "healer 5% effective heal");
+    check(L008RaidContributionLedger.recordCappedMechanicAction(dao, raid, 2003, 1), "mech specialist score=1");
 
     List<Integer> eligible =
-        L008RaidContributionLedger_PR1007.loadEligibleContributorIds(dao, raid, L008ContributionPolicy_PR1007.DEFAULT);
+        RaidParticipationContributions.loadEligibleContributorIds(dao, raid, L008ContributionPolicy_PR1007.DEFAULT);
     check(eligible.equals(List.of(2001, 2002, 2003)), "all 3 roles eligible, got " + eligible);
 
     L008RaidSettlementCoordinator_PR1007 coordinator = new L008RaidSettlementCoordinator_PR1007(dao);
@@ -233,8 +255,8 @@ public final class L008ContributionAndPendingLootTest_PR1007 {
     check(RaidInstanceService.startRaid(dao, raid, 3001, wk), "raid started");
     check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "phase 2 reached");
 
-    check(L008RaidContributionLedger_PR1007.recordDamage(dao, raid, 3001, 5_000_000L), "3001 damage");
-    check(L008RaidContributionLedger_PR1007.recordDamage(dao, raid, 3002, 5_000_000L), "3002 damage");
+    check(L008RaidContributionLedger.recordDamage(dao, raid, 3001, 5_000_000L), "3001 damage");
+    check(L008RaidContributionLedger.recordDamage(dao, raid, 3002, 5_000_000L), "3002 damage");
 
     fillInventoryToCapacity(dao, 3002, 32);
 

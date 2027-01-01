@@ -210,7 +210,7 @@ public final class L008PendingLootVault_PR1007 {
     return dao.runAtomic(
         true,
         conn -> {
-          if (!L008RaidContributionLedger_PR1007.tableExists(conn, TABLE_PENDING_LOOT)) {
+          if (!L008RaidContributionLedger.tableExists(conn, TABLE_PENDING_LOOT)) {
             return 0;
           }
           String sql =
@@ -272,7 +272,7 @@ public final class L008PendingLootVault_PR1007 {
   static void creditWalletIfPresent(Connection conn, int characterId, long gold, long dia)
       throws SQLException {
     if ((gold <= 0L && dia <= 0L)
-        || !L008RaidContributionLedger_PR1007.tableExists(conn, "game_character")) {
+        || !L008RaidContributionLedger.tableExists(conn, "game_character")) {
       return;
     }
     try (PreparedStatement ps =
@@ -344,7 +344,7 @@ public final class L008PendingLootVault_PR1007 {
 
   private static PendingLootRecord findByRaidAndCharacter(
       Connection conn, int raidSerial, int characterId) throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, TABLE_PENDING_LOOT)) {
+    if (!L008RaidContributionLedger.tableExists(conn, TABLE_PENDING_LOOT)) {
       return null;
     }
     String sql =
@@ -364,7 +364,7 @@ public final class L008PendingLootVault_PR1007 {
 
   private static List<PendingLootRecord> listPendingLoot(Connection conn, int characterId)
       throws SQLException {
-    if (!L008RaidContributionLedger_PR1007.tableExists(conn, TABLE_PENDING_LOOT)) {
+    if (!L008RaidContributionLedger.tableExists(conn, TABLE_PENDING_LOOT)) {
       return List.of();
     }
     String sql =

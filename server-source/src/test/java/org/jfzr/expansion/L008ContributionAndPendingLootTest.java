@@ -56,6 +56,13 @@ public final class L008ContributionAndPendingLootTest {
     System.out.println("PASS: L008ContributionAndPendingLootTest (all 4 cases passed)");
   }
 
+  private static void enterFinalPhase(P12WaveStateDao dao, int raid) {
+    check(RaidInstanceService.advancePhase(dao, raid, 100) == 2, "phase one advances to the final phase");
+    var state = RaidInstanceService.syncStageStates(dao, raid);
+    check(state != null && state.currentPhase() == 2 && state.maxPhases() == 2
+        && state.progressPoint() == 100, "the final phase and progress are persisted");
+  }
+
   private static void testCase1BlockProbe8OneDamageLeecherAndZeroDamageAfk(P12WaveStateDao dao)
       throws Exception {
     String wk = RaidInstanceService.weekKey(Instant.parse("2026-12-22T12:00:00Z"));
@@ -63,12 +70,12 @@ public final class L008ContributionAndPendingLootTest {
     int oneDmgLeecher = 1002;
     int zeroDmgAfk = 1003;
 
-    int raid = RaidInstanceService.createRaid(dao, mainDps, 1001L, "MainDPS", "Probe8", "RgRd01", 1);
+    int raid = RaidInstanceService.createRaid(dao, mainDps, 1001L, "MainDPS", "Probe8", "RgRd01", 2);
     check(raid > 0, "case1 raid created");
     check(RaidInstanceService.joinRaid(dao, raid, oneDmgLeecher, 1002L, "Leech1", 2, wk), "leech joined");
     check(RaidInstanceService.joinRaid(dao, raid, zeroDmgAfk, 1003L, "Afk0", 3, wk), "afk joined");
     check(RaidInstanceService.startRaid(dao, raid, mainDps, wk), "case1 raid started");
-    check(RaidInstanceService.advancePhase(dao, raid, 100) == 1, "case1 phase completed");
+    enterFinalPhase(dao, raid);
 
     check(L008RaidContributionLedger.recordDamage(dao, raid, mainDps, 10_000_000L), "main damage");
     check(L008RaidContributionLedger.recordDamage(dao, raid, oneDmgLeecher, 1L), "1dmg leecher");
@@ -116,12 +123,12 @@ public final class L008ContributionAndPendingLootTest {
     int mechanic = 2003;
     int leecher = 2004;
 
-    int raid = RaidInstanceService.createRaid(dao, dps, 2001L, "Carry", "SupportTest", "RgRd02", 1);
+    int raid = RaidInstanceService.createRaid(dao, dps, 2001L, "Carry", "SupportTest", "RgRd02", 2);
     check(RaidInstanceService.joinRaid(dao, raid, healer, 2002L, "Healer", 2, wk), "healer joined");
     check(RaidInstanceService.joinRaid(dao, raid, mechanic, 2003L, "Mech", 3, wk), "mech joined");
     check(RaidInstanceService.joinRaid(dao, raid, leecher, 2004L, "Leech", 4, wk), "leech joined");
     check(RaidInstanceService.startRaid(dao, raid, dps, wk), "case2 raid started");
-    check(RaidInstanceService.advancePhase(dao, raid, 100) == 1, "case2 phase done");
+    enterFinalPhase(dao, raid);
 
     check(L008RaidContributionLedger.recordDamage(dao, raid, dps, 5_000_000L), "dps dmg");
     check(L008RaidContributionLedger.recordEffectiveHeal(dao, raid, dps, 10_000L), "dps self-heal");
@@ -159,12 +166,12 @@ public final class L008ContributionAndPendingLootTest {
     fillInventoryCompletely(dao, memberFullBag, 32);
 
     int raid =
-        RaidInstanceService.createRaid(dao, memberNormal, 3001L, "NormalBag", "VaultTest", "RgRd03", 1);
+        RaidInstanceService.createRaid(dao, memberNormal, 3001L, "NormalBag", "VaultTest", "RgRd03", 2);
     check(
         RaidInstanceService.joinRaid(dao, raid, memberFullBag, 3002L, "FullBag", 2, wk),
         "full bag member joined");
     check(RaidInstanceService.startRaid(dao, raid, memberNormal, wk), "case3 raid started");
-    check(RaidInstanceService.advancePhase(dao, raid, 100) == 1, "case3 phase done");
+    enterFinalPhase(dao, raid);
 
     check(L008RaidContributionLedger.recordDamage(dao, raid, memberNormal, 500_000L), "normal dmg");
     check(L008RaidContributionLedger.recordDamage(dao, raid, memberFullBag, 500_000L), "fullbag dmg");

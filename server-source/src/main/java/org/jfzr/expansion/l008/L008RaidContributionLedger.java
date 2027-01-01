@@ -29,41 +29,25 @@ public final class L008RaidContributionLedger {
           + "updated_at INTEGER NOT NULL, "
           + "PRIMARY KEY (raid_serial, character_id))";
 
-  private static final String SQL_UPSERT_DAMAGE =
-      "INSERT INTO l008_raid_contrib("
-          + "raid_serial, character_id, damage_dealt, effective_heal, mechanic_score, active_ticks, updated_at) "
-          + "VALUES(?, ?, ?, 0, 0, 1, ?) "
-          + "ON CONFLICT(raid_serial, character_id) DO UPDATE SET "
-          + "damage_dealt = CASE "
-          + "WHEN damage_dealt > 9223372036854775807 - excluded.damage_dealt THEN 9223372036854775807 "
-          + "ELSE damage_dealt + excluded.damage_dealt END, "
-          + "active_ticks = CASE "
-          + "WHEN active_ticks >= 2147483647 THEN 2147483647 ELSE active_ticks + 1 END, "
-          + "updated_at = excluded.updated_at";
+  private static final String SQL_UPSERT_DAMAGE = upsert("damage_dealt", Long.MAX_VALUE);
+  private static final String SQL_UPSERT_HEAL = upsert("effective_heal", Long.MAX_VALUE);
+  private static final String SQL_UPSERT_MECHANIC = upsert("mechanic_score", Long.MAX_VALUE);
+  private static final String SQL_UPSERT_INT_MECHANIC = upsert("mechanic_score", Integer.MAX_VALUE);
+  private static final String COLUMNS =
+      "raid_serial, character_id, damage_dealt, effective_heal, mechanic_score, active_ticks, updated_at";
 
-  private static final String SQL_UPSERT_HEAL =
-      "INSERT INTO l008_raid_contrib("
-          + "raid_serial, character_id, damage_dealt, effective_heal, mechanic_score, active_ticks, updated_at) "
-          + "VALUES(?, ?, 0, ?, 0, 1, ?) "
-          + "ON CONFLICT(raid_serial, character_id) DO UPDATE SET "
-          + "effective_heal = CASE "
-          + "WHEN effective_heal > 9223372036854775807 - excluded.effective_heal THEN 9223372036854775807 "
-          + "ELSE effective_heal + excluded.effective_heal END, "
-          + "active_ticks = CASE "
-          + "WHEN active_ticks >= 2147483647 THEN 2147483647 ELSE active_ticks + 1 END, "
-          + "updated_at = excluded.updated_at";
-
-  private static final String SQL_UPSERT_MECHANIC =
-      "INSERT INTO l008_raid_contrib("
-          + "raid_serial, character_id, damage_dealt, effective_heal, mechanic_score, active_ticks, updated_at) "
-          + "VALUES(?, ?, 0, 0, ?, 1, ?) "
-          + "ON CONFLICT(raid_serial, character_id) DO UPDATE SET "
-          + "mechanic_score = CASE "
-          + "WHEN mechanic_score > 9223372036854775807 - excluded.mechanic_score THEN 9223372036854775807 "
-          + "ELSE mechanic_score + excluded.mechanic_score END, "
-          + "active_ticks = CASE "
-          + "WHEN active_ticks >= 2147483647 THEN 2147483647 ELSE active_ticks + 1 END, "
-          + "updated_at = excluded.updated_at";
+  // The legacy participation rules expose 32-bit mechanic scores. A narrower writer must
+  // not lower an already higher total written by the 64-bit raid rules on this same ledger.
+  private static String upsert(String column, long maximum) {
+    return "INSERT INTO l008_raid_contrib(raid_serial,character_id," + column
+        + ",active_ticks,updated_at) VALUES(?,?,?,1,?) "
+        + "ON CONFLICT(raid_serial,character_id) DO UPDATE SET " + column + "=CASE "
+        + "WHEN " + column + ">=" + maximum + " THEN " + column
+        + " WHEN " + column + ">" + maximum + "-excluded." + column + " THEN " + maximum
+        + " ELSE " + column + "+excluded." + column + " END, "
+        + "active_ticks=CASE WHEN active_ticks>=2147483647 THEN 2147483647 ELSE active_ticks+1 END, "
+        + "updated_at=excluded.updated_at";
+  }
 
   private L008RaidContributionLedger() {}
 
@@ -92,6 +76,20 @@ public final class L008RaidContributionLedger {
     try (Statement stmt = conn.createStatement()) {
       stmt.execute(DDL_CONTRIB);
     }
+  }
+
+  public static void ensureSchema(P12WaveStateDao dao) {
+    if (dao != null) {
+      dao.runAtomic(true, conn -> {
+        ensureSchema(conn);
+        return null;
+      });
+    }
+  }
+
+  public static boolean recordCappedMechanicAction(
+      P12WaveStateDao dao, int raidSerial, int characterId, int delta) {
+    return recordDelta(dao, raidSerial, characterId, delta, SQL_UPSERT_INT_MECHANIC);
   }
 
   public static boolean recordDamage(
@@ -164,28 +162,38 @@ public final class L008RaidContributionLedger {
     if (conn == null || raidSerial <= 0 || !tableExists(conn, TABLE_CONTRIB)) {
       return List.of();
     }
-    String sql =
-        "SELECT raid_serial, character_id, damage_dealt, effective_heal, mechanic_score, "
-            + "active_ticks, updated_at FROM l008_raid_contrib "
-            + "WHERE raid_serial = ? ORDER BY character_id ASC";
+    String sql = "SELECT " + COLUMNS
+        + " FROM l008_raid_contrib WHERE raid_serial=? ORDER BY character_id";
     List<ContributionRow> rows = new ArrayList<>();
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, raidSerial);
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
-          rows.add(
-              new ContributionRow(
-                  rs.getInt(1),
-                  rs.getInt(2),
-                  rs.getLong(3),
-                  rs.getLong(4),
-                  rs.getLong(5),
-                  rs.getInt(6),
-                  rs.getLong(7)));
+          rows.add(readRow(rs));
         }
       }
     }
     return List.copyOf(rows);
+  }
+
+  static ContributionRow findContribution(Connection conn, int raidSerial, int characterId)
+      throws SQLException {
+    if (!tableExists(conn, TABLE_CONTRIB)) {
+      return null;
+    }
+    String sql = "SELECT " + COLUMNS + " FROM l008_raid_contrib WHERE raid_serial=? AND character_id=?";
+    try (PreparedStatement query = conn.prepareStatement(sql)) {
+      query.setInt(1, raidSerial);
+      query.setInt(2, characterId);
+      try (ResultSet row = query.executeQuery()) {
+        return row.next() ? readRow(row) : null;
+      }
+    }
+  }
+
+  private static ContributionRow readRow(ResultSet row) throws SQLException {
+    return new ContributionRow(row.getInt(1), row.getInt(2), row.getLong(3), row.getLong(4),
+        row.getLong(5), row.getInt(6), row.getLong(7));
   }
 
   public static RaidTotals computeTotals(List<ContributionRow> rows) {
