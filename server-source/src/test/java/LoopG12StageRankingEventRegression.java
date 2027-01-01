@@ -2187,7 +2187,8 @@ public final class LoopG12StageRankingEventRegression {
 
       // 1. Register watchable room via 8-arg overload -> resolves host class_id=7
       long roomNo = StageG12LifecycleBridge.resolveWatchableRoomNumber(host, 801);
-      byte[] watchBody = new PacketWriter().u32((int) roomNo).toByteArray();
+      byte[] watchBody = wrapNativeEnvelope(
+          P12CombatStageService.OP_WATCH_STAGE, new PacketWriter().u32((int) roomNo).toByteArray(), 1);
       Instant t0 = Instant.parse("2026-12-29T08:00:00Z");
       StageLobbyStateStore.useClock(Clock.fixed(t0, ZoneOffset.UTC));
       StageLobbyStateStore.observeSession(host);
@@ -2205,7 +2206,9 @@ public final class LoopG12StageRankingEventRegression {
 
       // 2. 0x2A96 CANCEL (state=0) must NOT close active watchable room
       Map<String, Object> cancelRestart = dispatchAndDecode(
-          rdb, host, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(0).toByteArray());
+          rdb, host, P12CombatStageService.OP_STAGE_RESTART_READY,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(0).toByteArray(), 2));
       check(asInt(cancelRestart, "Result") == 0 && asInt(cancelRestart, "ReadyState") == 0,
           "0x2A96 CANCEL returns Result=0 ReadyState=0");
       Map<String, Object> watchAfterCancel =
@@ -2215,7 +2218,9 @@ public final class LoopG12StageRankingEventRegression {
 
       // 3. 0x2A96 READY (state=1) closes active watchable room
       Map<String, Object> readyRestart = dispatchAndDecode(
-          rdb, host, P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(1).toByteArray());
+          rdb, host, P12CombatStageService.OP_STAGE_RESTART_READY,
+          wrapNativeEnvelope(
+              P12CombatStageService.OP_STAGE_RESTART_READY, new PacketWriter().u32(1).toByteArray(), 3));
       check(asInt(readyRestart, "Result") == 0 && asInt(readyRestart, "ReadyState") == 1,
           "0x2A96 READY returns Result=0 ReadyState=1");
       checkOnlineWatchRejected(rdb, watcher, watchBody, "0x2A96 READY closes watchable room");
@@ -2242,7 +2247,11 @@ public final class LoopG12StageRankingEventRegression {
       var oldRoom = host.stageRoom();
 
       Map<String, Object> lowFatigueRech =
-          dispatchAndDecode(rdb, host, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+          dispatchAndDecode(
+              rdb,
+              host,
+              P12CombatStageService.OP_REQUEST_RECHALLENGE,
+              wrapNativeEnvelope(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0], 4));
       check(asInt(lowFatigueRech, "Result") == 1
           && rdao.loadProgressionLevel(801, "stage_rechallenges", 0) == 0
           && host.stageRoom() == oldRoom
@@ -2260,7 +2269,11 @@ public final class LoopG12StageRankingEventRegression {
             "UPDATE character_fatigue SET base_spent = 2 WHERE character_id = 801");
       }
       Map<String, Object> okRech =
-          dispatchAndDecode(rdb, host, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+          dispatchAndDecode(
+              rdb,
+              host,
+              P12CombatStageService.OP_REQUEST_RECHALLENGE,
+              wrapNativeEnvelope(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0], 5));
       check(asInt(okRech, "Result") == 0
           && rdao.loadProgressionLevel(801, "stage_rechallenges", 0) == 1
           && rdao.loadProgressionLevel(801, "stage_restart_ready", 1) == 0,
@@ -2314,20 +2327,36 @@ public final class LoopG12StageRankingEventRegression {
       // 7. 0x23BE TeleportGuidePopup: rejects combat dungeon/offline/ready-lock, idempotent in town
       watcher.currentStage("Ep05Stage01");
       Map<String, Object> popupInDungeon =
-          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+          dispatchAndDecode(
+              rdb,
+              watcher,
+              P12CombatStageService.OP_TELEPORT_GUIDE_POPUP,
+              wrapNativeEnvelope(P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0], 6));
       check(asInt(popupInDungeon, "Result") == 1
           && rdao.loadProgressionLevel(802, "teleport_guide_popups", 0) == 0,
           "0x23BE rejected in active combat dungeon");
       Map<String, Object> popupDisconnected =
-          dispatchAndDecode(rdb, host, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+          dispatchAndDecode(
+              rdb,
+              host,
+              P12CombatStageService.OP_TELEPORT_GUIDE_POPUP,
+              wrapNativeEnvelope(P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0], 7));
       check(asInt(popupDisconnected, "Result") == 1,
           "0x23BE rejected on disconnected online session");
 
       watcher.currentStage("Ep01Village01");
       Map<String, Object> popupTown1 =
-          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+          dispatchAndDecode(
+              rdb,
+              watcher,
+              P12CombatStageService.OP_TELEPORT_GUIDE_POPUP,
+              wrapNativeEnvelope(P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0], 8));
       Map<String, Object> popupTown2 =
-          dispatchAndDecode(rdb, watcher, P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0]);
+          dispatchAndDecode(
+              rdb,
+              watcher,
+              P12CombatStageService.OP_TELEPORT_GUIDE_POPUP,
+              wrapNativeEnvelope(P12CombatStageService.OP_TELEPORT_GUIDE_POPUP, new byte[0], 9));
       check(asInt(popupTown1, "Result") == 0 && asInt(popupTown2, "Result") == 0
           && rdao.loadProgressionLevel(802, "teleport_guide_popups", 0) == 1
           && "Ep01Village01".equals(rdao.loadProgressionValue(802, "teleport_guide_popups", "")),
