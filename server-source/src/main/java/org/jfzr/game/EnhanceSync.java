@@ -57,6 +57,7 @@ public final class EnhanceSync {
     }
     ParsedRequest req = parseRequest(packet.body());
     if (req == null) {
+      ctx.sendPacket(clientSession, buildEnhanceResultPacket(1, 0, 0));
       return true;
     }
     executeRequest(ctx, clientSession, req);

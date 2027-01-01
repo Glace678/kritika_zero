@@ -175,11 +175,12 @@ public final class EnhanceService {
     if (soloEnabled) {
       int baseMisses = Math.max(0, misses);
       int nextMisses = baseMisses == Integer.MAX_VALUE ? Integer.MAX_VALUE : baseMisses + 1;
-      return new Outcome(curEnh, nextMisses, Math.min(10, nextMisses), false, hasProtection);
+      return new Outcome(curEnh, nextMisses, Math.min(10, nextMisses), false, false);
     }
     boolean downgraded = !hasProtection && curEnh >= 10;
+    boolean protectedApplied = hasProtection && curEnh >= 10;
     int nextLevel = downgraded ? curEnh - 1 : curEnh;
-    return new Outcome(nextLevel, 0, 0, downgraded, hasProtection);
+    return new Outcome(nextLevel, 0, 0, downgraded, protectedApplied);
   }
 
   /** Matches resource-minimal/Common/Script/Formula/Enhance.lua + GetPrice.lua + PriceTable.lua. */
@@ -237,7 +238,7 @@ public final class EnhanceService {
     };
   }
 
-  private static int equipPartCode(String equipPart) {
+  public static int equipPartCode(String equipPart) {
     if (equipPart == null || equipPart.isBlank()) {
       return 0;
     }
@@ -424,21 +425,101 @@ public final class EnhanceService {
     }
   }
 
+  public static boolean hasPityOrFreshLedger(Connection connection) throws SQLException {
+    return TradeModels.tableExists(connection, "economy_enhance_pity")
+        || !TradeModels.tableExists(connection, "economy_ledger_version");
+  }
+
   public static void assertNoActiveTradeEscrow(Connection connection, long characterId)
       throws SQLException {
+    if (hasActiveP12TradeEscrow(connection, characterId)) {
+      throw new IllegalArgumentException("Active trade escrow blocks enhancement");
+    }
+    if (hasActiveTradeSession(connection, characterId)) {
+      throw new IllegalArgumentException("Active trade session blocks enhancement");
+    }
+    if (hasHeldTradeEscrowItem(connection, characterId)) {
+      throw new IllegalArgumentException("Active trade escrow items block enhancement");
+    }
+  }
+
+  private static boolean hasActiveP12TradeEscrow(Connection connection, long characterId)
+      throws SQLException {
     if (!TradeModels.tableExists(connection, "p12_trade_escrow")) {
-      return;
+      return false;
     }
     String sql =
         "SELECT 1 FROM p12_trade_escrow"
             + " WHERE state IN ('OPEN','LOCKED') AND (initiator_id=? OR partner_id=?) LIMIT 1";
+    return existsByTwoIds(connection, sql, characterId);
+  }
+
+  private static boolean hasActiveTradeSession(Connection connection, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "trade_sessions")) {
+      return false;
+    }
+    String statusCol = resolveTradeSessionStatusColumn(connection);
+    if (statusCol == null) {
+      return false;
+    }
+    String byIdSql =
+        "SELECT 1 FROM trade_sessions WHERE "
+            + statusCol
+            + " IN ('PENDING','OPEN','FIRST_CONFIRMED') AND (initiator_id=? OR partner_id=?) LIMIT 1";
+    if (existsByTwoIds(connection, byIdSql, characterId)) {
+      return true;
+    }
+    if (!TradeModels.columnExists(connection, "trade_sessions", "target_name")
+        || !TradeModels.columnExists(connection, "game_character", "name")) {
+      return false;
+    }
+    String byTargetSql =
+        "SELECT 1 FROM trade_sessions t JOIN game_character c ON c.id=?"
+            + EconomyTransaction.activeCharacterClause(connection, "c")
+            + " WHERE t."
+            + statusCol
+            + "='PENDING' AND TRIM(t.target_name)=TRIM(c.name) LIMIT 1";
+    return existsByOneId(connection, byTargetSql, characterId);
+  }
+
+  private static String resolveTradeSessionStatusColumn(Connection connection) throws SQLException {
+    if (TradeModels.columnExists(connection, "trade_sessions", "status")) {
+      return "status";
+    }
+    if (TradeModels.columnExists(connection, "trade_sessions", "state")) {
+      return "state";
+    }
+    return null;
+  }
+
+  private static boolean hasHeldTradeEscrowItem(Connection connection, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(connection, "trade_escrow_items")
+        || !TradeModels.columnExists(connection, "trade_escrow_items", "owner_id")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM trade_escrow_items WHERE owner_id=? AND state='HELD' LIMIT 1";
+    return existsByOneId(connection, sql, characterId);
+  }
+
+  private static boolean existsByOneId(Connection connection, String sql, long characterId)
+      throws SQLException {
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static boolean existsByTwoIds(Connection connection, String sql, long characterId)
+      throws SQLException {
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       ps.setLong(2, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (rs.next()) {
-          throw new IllegalArgumentException("Active trade escrow blocks enhancement");
-        }
+        return rs.next();
       }
     }
   }
@@ -468,7 +549,9 @@ public final class EnhanceService {
       throw new IllegalArgumentException("Insufficient gold");
     }
     EnhancementJournal journal = null;
-    if (UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(connection)) {
+    if (UnifiedGameLedgerRepository.enabled()
+        && StockIdentity.hasIdentityColumns(connection)
+        && hasPityOrFreshLedger(connection)) {
       journal =
           new EnhancementJournal(
               connection,

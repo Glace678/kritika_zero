@@ -109,10 +109,10 @@ public final class EnhanceSdbRecognitionRegression {
             db, 1, 0, 0, 1, "EnhanceStone_2", Map.of(4, 1), true, new FixedRng(9999), List.of());
     check(
         !tg10Fail.attempt().improved()
-            && tg10Fail.protectedApplied()
+            && !tg10Fail.protectedApplied()
             && !tg10Fail.downgraded()
             && tg10Fail.attempt().level() == 10,
-        "TG10 fuse protects +10 weapon on failure");
+        "TG10 fuse is accepted on +10 weapon in solo mode without consuming scroll");
 
     exec(db, "UPDATE character_inventory SET enhance_level=11 WHERE id=10");
     expectIllegalArg(
@@ -123,8 +123,8 @@ public final class EnhanceSdbRecognitionRegression {
         EnhanceSync.applyWithRunes(
             db, 1, 0, 0, 1, "EnhanceStone_2", Map.of(5, 1), true, new FixedRng(9999), List.of());
     check(
-        towerBead.protectedApplied() && !towerBead.downgraded() && towerBead.bonusBps() == 0,
-        "trial tower protection bead protects +11 weapon without bonus bps");
+        !towerBead.protectedApplied() && !towerBead.downgraded() && towerBead.bonusBps() == 0,
+        "trial tower protection bead is accepted on +11 weapon in solo mode without bonus bps");
 
     exec(db, "UPDATE character_inventory SET enhance_level=15 WHERE id=11");
     var rubyOk =
@@ -524,7 +524,7 @@ public final class EnhanceSdbRecognitionRegression {
               new FixedRng(9999),
               List.of());
       check(
-          res.protectedApplied() && !res.downgraded() && res.bonusBps() == 1000,
+          !res.protectedApplied() && !res.downgraded() && res.bonusBps() == 1000,
           "minimal schema safely falls back without SQLITE_ERROR: no such column");
       expectIllegalArg(
           () -> applyRune(db, 0, 0, 1, "EnhanceStone_2", Map.of(4, 1), true),

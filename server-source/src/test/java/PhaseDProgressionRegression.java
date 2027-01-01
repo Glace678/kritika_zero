@@ -185,10 +185,10 @@ public final class PhaseDProgressionRegression {
         "protect flag without scroll must reject atomically");
     var protectedFail = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(6, 1), true, new FixedRng(9999), List.of());
-    check(!protectedFail.attempt().improved() && protectedFail.protectedApplied()
+    check(!protectedFail.attempt().improved() && !protectedFail.protectedApplied()
         && !protectedFail.downgraded() && protectedFail.attempt().level() == 11
         && protectedFail.attempt().forecast() != null,
-        "protection scroll must prevent downgrade on +11 failure and emit PRD forecast");
+        "solo mode +11 failure with protection scroll keeps level, emits PRD forecast, and reports protectedApplied=false");
     String protectedNotice = EnhanceSync.failureNotice(protectedFail.attempt(), protectedFail.downgraded());
     check(protectedNotice.contains("装备和原等级保留") && protectedNotice.contains("匠神充能"),
         "protected failure must report kept level and pity charge");
@@ -277,7 +277,7 @@ public final class PhaseDProgressionRegression {
         "quest-tab stone decoy must remain untouched");
     var materialTabStone = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 8, "Event_Bind_EnhanceStone", Map.of(9, 1), true, new FixedRng(9999), List.of());
-    check(!materialTabStone.attempt().improved() && materialTabStone.protectedApplied()
+    check(!materialTabStone.attempt().improved() && !materialTabStone.protectedApplied()
         && materialTabStone.attempt().materialTab() == 3
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=119") == 4
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 2,
@@ -296,11 +296,11 @@ public final class PhaseDProgressionRegression {
         "same-row rune/stone collision must roll back stack and gold");
     var officialFuse = EnhanceSync.applyWithRunes(
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(9, 1), true, new FixedRng(9999), List.of());
-    check(!officialFuse.attempt().improved() && officialFuse.protectedApplied()
+    check(!officialFuse.attempt().improved() && !officialFuse.protectedApplied()
         && !officialFuse.downgraded() && officialFuse.bonusBps() == 0
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=120") == 2
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=121") == 4,
-        "official Cash_Enhance_DestroyShiled_Rune in tab=1 protects without touching tab=3 same slot or wasting scroll in solo mode");
+        "official Cash_Enhance_DestroyShiled_Rune in tab=1 keeps scroll and reports protectedApplied=false in solo mode");
     testAvatarAndQuestStoneAndStackBounds(db);
     exec(db, "DELETE FROM character_inventory WHERE id IN (118,119,120,121,122,123)");
   }
@@ -432,7 +432,7 @@ public final class PhaseDProgressionRegression {
         db, 1, 0, 0, 4, "Event_Bind_EnhanceStone", Map.of(20, 1, 22, 1), true, new FixedRng(9999), List.of());
     check(!validCombined.attempt().improved()
         && validCombined.bonusBps() == 2500
-        && validCombined.protectedApplied()
+        && !validCombined.protectedApplied()
         && !validCombined.downgraded()
         && validCombined.attempt().level() == 19
         && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=201") == 9
@@ -1274,7 +1274,7 @@ public final class PhaseDProgressionRegression {
       var validProt = EnhanceSync.applyWithRunes(
           db, 1, 0, 0, 4, org.jfzr.balance.EnhanceService.MATERIAL,
           Map.of(8, 1), true, new FixedRng(9999), List.of());
-      check(!validProt.attempt().improved() && validProt.protectedApplied() && !validProt.downgraded()
+      check(!validProt.attempt().improved() && !validProt.protectedApplied() && !validProt.downgraded()
           && validProt.attempt().level() == 12
           && queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=18") == 2,
           "unexpired 7-day protection scroll is accepted without wasting stack in solo mode");
