@@ -140,7 +140,11 @@ def build_drift_vectors() -> list[dict[str, Any]]:
             "drift_damage_minus_rate_negative", "damage_minus_rate_drift", lv60,
             ActorSpec(60, False, "BOSS", {"Armor": 5000.0, "DamageMinusRate": -0.25}),
             AttackSpec(power_rate=1.5), subtype="negative_vulnerability", control_target=boss60,
-            impact_scope="ZenithImpact.java checks minusRate > 1e-10; negative vulnerability is ignored",
+            impact_scope=(
+                "PR #768 changed DamageFormulaEngine.adjustPlayerDamage to minusRate > 1e-10; "
+                "both Vanilla and Zenith now clamp negative DamageMinusRate (-0.25) to 1.00x "
+                "instead of legacy 1.25x vulnerability"
+            ),
         ),
         _case(
             "drift_low_damage_floor_below_one", "low_damage_floor_drift",
@@ -182,6 +186,12 @@ def _evaluate_cases(
             detected, extra = _ratio_drift_metrics(tables, c, v["amount"], j["amount"], "physical")
         elif c["category"] == "damage_minus_rate_drift" and c.get("subtype") == "negative_vulnerability":
             detected, extra = _ratio_drift_metrics(tables, c, v["amount"], j["amount"], "vulnerability")
+            minus_rate = c["target"].get("DamageMinusRate", 0.0)
+            legacy_ratio = 1.0 - minus_rate
+            suppressed = minus_rate < -1e-10 and abs(extra["vanilla_vulnerability_ratio"] - 1.0) <= 1e-4
+            extra["legacy_expected_vulnerability_ratio"] = round(legacy_ratio, 6)
+            extra["vanilla_negative_dmr_suppressed"] = suppressed
+            detected = detected or suppressed
         rows.append({
             "id": c["id"], "category": c["category"], "subtype": c.get("subtype"), "detected": detected,
             "vanilla_amount": v["amount"], "java_zenith_amount": j["amount"], "lua_zenith_amount": l["amount"],
@@ -189,6 +199,25 @@ def _evaluate_cases(
             "impact_scope": c.get("impact_scope", ""), **extra,
         })
     return rows
+
+
+def _build_contract_warnings(drifts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    warnings: list[dict[str, Any]] = []
+    for item in drifts:
+        if item.get("vanilla_negative_dmr_suppressed"):
+            warnings.append({
+                "code": "vanilla_negative_dmr_suppressed",
+                "case_id": item["id"],
+                "pr": "#768",
+                "legacy_expected_ratio": item["legacy_expected_vulnerability_ratio"],
+                "current_vanilla_ratio": item["vanilla_vulnerability_ratio"],
+                "current_zenith_ratio": item["zenith_vulnerability_ratio"],
+                "message": (
+                    "PR #768 使原版负 DamageMinusRate 易伤倍率由 1.25x 变为 1.00x"
+                    "（DamageFormulaEngine.adjustPlayerDamage 改为 minusRate > 1e-10）"
+                ),
+            })
+    return warnings
 
 
 def run_parity_gate(
@@ -208,6 +237,7 @@ def run_parity_gate(
         "baseline_results": baselines, "drift_results": drifts,
         "detected_drift_categories": sorted({item["category"] for item in drifts if item["detected"]}),
         "all_known_drifts_detected": all(item["detected"] for item in drifts),
+        "contract_warnings": _build_contract_warnings(drifts),
         "hash_audit": check_damage_formula_hash(server_repo, verify_overlay_script),
     }
 

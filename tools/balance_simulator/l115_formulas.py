@@ -11,9 +11,13 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
+import sys
 from typing import Dict, Mapping, Optional, Tuple
 
 
+MAX_ATTRIBUTE_DELTA = 1_000_000.0
+MAX_ATTRIBUTE_BONUS_MULTIPLIER = 100.0
+MIN_DAMAGE_PLUS_RATE = -0.99
 MAX_ZENITH_LEVEL = 70
 ZENITH_BANDS = (
     (1, 15, 85, 310, 1200, 4500),
@@ -62,20 +66,31 @@ def zenith_growth_at(level: int) -> Tuple[int, int]:
 
 
 def zenith_power(stats: Mapping[str, float]) -> float:
-    """Exact port of PlayerStatusCalculator.zenithPower(stats)."""
+    """Port of ZenithImpact.safeZenithPower (PR #802/#822) preserving zenithPower for positive rates."""
     base = require_finite(float(stats.get("AttackPower", 0.0)), "AttackPower")
     physical = require_finite(float(stats.get("PhysicalAttackPower", 0.0)), "PhysicalAttackPower")
     magical = require_finite(float(stats.get("MagicAttackPower", 0.0)), "MagicAttackPower")
     if physical > 0.0 and magical > 0.0:
         base = max(physical, magical) + 0.15 * min(physical, magical)
     rate = require_finite(float(stats.get("DamagePlusRate", 0.0)), "DamagePlusRate")
-    tier_atk = require_finite(float(stats.get("TierAttackPower", 0.0)), "TierAttackPower")
-    tier_adj = require_finite(float(stats.get("TierAdjustmentRate", 1.0)), "TierAdjustmentRate")
+    tier = (
+        require_finite(float(stats.get("TierAttackPower", 0.0)), "TierAttackPower")
+        * require_finite(float(stats.get("TierAdjustmentRate", 1.0)), "TierAdjustmentRate")
+    )
     fixed = require_finite(float(stats.get("DamagePlus", 0.0)), "DamagePlus")
-    effective = base * (1.0 + rate) + tier_atk * tier_adj + fixed
-    if not math.isfinite(effective) or effective <= 0.0:
+    effective = base * (1.0 + rate) + tier + fixed
+    if base <= 0.0 or (math.isfinite(effective) and effective > 0.0):
+        if not math.isfinite(effective) or effective <= 0.0:
+            raise ValueError("Zenith effective attack power must be finite and positive")
+        return effective
+    if math.isnan(effective) or effective == float("inf"):
         raise ValueError("Zenith effective attack power must be finite and positive")
-    return effective
+    adjusted = base * (1.0 + max(MIN_DAMAGE_PLUS_RATE, rate)) + tier + fixed
+    if math.isfinite(adjusted) and adjusted > 0.0:
+        return adjusted
+    if math.isnan(adjusted) or adjusted == float("inf"):
+        raise ValueError("Zenith effective attack power must be finite and positive")
+    return max(sys.float_info.min, base * (1.0 + MIN_DAMAGE_PLUS_RATE))
 
 
 @dataclass(frozen=True)
@@ -259,28 +274,33 @@ def _apply_attributes(
             key = f"ElementalEnchant{attr}Level" if actor.player else "ElementalEnchantLevel"
         else:
             key = f"PhysicalEnchant{attr}Level"
-        enchant_lv = 0 if (not elemental and target.player) else int(actor.get(key, 0.0))
+        enchant_lv = 0.0 if (not elemental and target.player) else actor.get(key, 0.0)
+        delta = enchant_lv - target.get(f"Resist_{attr}", 0.0)
+        if delta <= 0.0:
+            continue
+        if not math.isfinite(delta) or delta > MAX_ATTRIBUTE_DELTA:
+            delta = MAX_ATTRIBUTE_DELTA
         rate = clamp(actor.get("ElementalEnchantDamageBonus", 0.003), 0.0, 0.1) if elemental else 0.003
-        resist = int(target.get(f"Resist_{attr}", 0.0))
-        damage += max(0.0, damage * (enchant_lv - resist) * rate)
+        bonus_multiplier = clamp(delta * rate, 0.0, MAX_ATTRIBUTE_BONUS_MULTIPLIER)
+        damage = require_finite(damage + max(0.0, damage * bonus_multiplier), "damage")
     return damage
 
 
 def _adjust_player_damage(actor: Actor, target: Actor, attack: Attack, amount: float) -> Tuple[float, float]:
-    amount *= 1.0 + actor.get("DamagePlusRate", 0.0)
+    amount *= max(0.0, 1.0 + actor.get("DamagePlusRate", 0.0))
     minus = target.get("DamageMinusRate", 0.0)
-    if abs(minus) > 1e-10:
-        amount *= 1.0 - minus
+    if minus > 1e-10:
+        amount *= max(0.0, 1.0 - minus)
     suffix = _monster_rank_suffix(target.rank)
     if suffix:
-        amount = amount * (1.0 + actor.get(f"DamagePlusRateTo{suffix}", 0.0)) + actor.get(
+        amount = amount * max(0.0, 1.0 + actor.get(f"DamagePlusRateTo{suffix}", 0.0)) + actor.get(
             f"DamagePlusTo{suffix}", 0.0
         )
-    amount += int(actor.get("DamagePlus", 0.0))
+    amount = max(0.0, amount + int(actor.get("DamagePlus", 0.0)))
     if attack.super_armor:
-        amount *= 1.0 + actor.get("DamagePlusRateToSuperArmor", 0.0)
+        amount *= max(0.0, 1.0 + actor.get("DamagePlusRateToSuperArmor", 0.0))
     if attack.counter:
-        amount *= 1.0 + actor.get("DamagePlusRateForCounter", 0.0)
+        amount *= max(0.0, 1.0 + actor.get("DamagePlusRateForCounter", 0.0))
     crit_rate = actor.get("CriticalDamageRate", 1.5) + actor.get("CriticalDamageRatePlusToMonster", 0.0)
     if suffix:
         crit_rate += actor.get(f"CriticalDamageRatePlusTo{suffix}", 0.0)
@@ -388,11 +408,11 @@ def roll_damage(
     min_factor = clamp(
         0.7 + 0.0002 * actor.get("HitRating", 0.0) - actor.get("DamageFloatingRange", 0.0), 0.1, 0.95
     )
-    base = (1.0 - reduction) * attack.power_rate * (
-        power + actor.get("TierAttackPower", 0.0) * actor.get("TierAdjustmentRate", 1.0)
+    base = max(0.0, 1.0 - reduction) * attack.power_rate * max(
+        0.0, power + actor.get("TierAttackPower", 0.0) * actor.get("TierAdjustmentRate", 1.0)
     )
     low = base * min_factor
-    amount = low + (base - low) * spread_draw
+    amount = max(0.0, low + (base - low) * spread_draw)
     amount = _apply_attributes(amount, actor, target, attack.elemental, True)
     amount = _apply_attributes(amount, actor, target, attack.physical, False)
     amount, crit_rate = _adjust_player_damage(actor, target, attack, amount)

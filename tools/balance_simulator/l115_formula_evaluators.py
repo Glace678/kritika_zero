@@ -13,8 +13,13 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any
+
+MAX_ATTRIBUTE_DELTA = 1_000_000.0
+MAX_ATTRIBUTE_BONUS_MULTIPLIER = 100.0
+MIN_DAMAGE_PLUS_RATE = -0.99
 
 SCALAR_RE = re.compile(
     r"^\s*([A-Za-z_0-9]+)(?:\[(\d+)\])?\s*=\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)\s*;",
@@ -151,8 +156,14 @@ def _apply_vanilla_attributes(
             rate = clamp(actor.get("ElementalEnchantDamageBonus", 0.003), 0.0, 0.1)
         else:
             key, rate = f"PhysicalEnchant{attr}Level", 0.003
-        enchant = 0 if (not elemental and target.player) else int(actor.get(key, 0.0))
-        damage += max(0.0, damage * (enchant - int(target.get(f"Resist_{attr}", 0.0))) * rate)
+        enchant = 0.0 if (not elemental and target.player) else actor.get(key, 0.0)
+        delta = enchant - target.get(f"Resist_{attr}", 0.0)
+        if delta <= 0.0:
+            continue
+        if not math.isfinite(delta) or delta > MAX_ATTRIBUTE_DELTA:
+            delta = MAX_ATTRIBUTE_DELTA
+        bonus_multiplier = clamp(delta * rate, 0.0, MAX_ATTRIBUTE_BONUS_MULTIPLIER)
+        damage = finite(damage + max(0.0, damage * bonus_multiplier), "damage")
     return damage
 
 
@@ -174,8 +185,8 @@ def evaluate_vanilla(
         0.7 + 0.0002 * actor.get("HitRating", 0.0) - actor.get("DamageFloatingRange", 0.0), 0.1, 0.95
     )
     tier = actor.get("TierAttackPower", 0.0) * actor.get("TierAdjustmentRate", 1.0)
-    base = (1.0 - red) * attack.power_rate * (power + tier)
-    amt = base * min_f + (base - base * min_f) * spread_draw
+    base = max(0.0, 1.0 - red) * attack.power_rate * max(0.0, power + tier)
+    amt = max(0.0, base * min_f + (base - base * min_f) * spread_draw)
     amt = _apply_vanilla_attributes(amt, actor, target, attack.elemental, True)
     amt = _apply_vanilla_attributes(amt, actor, target, attack.physical, False)
     amt, crit_rate = _adjust_vanilla_player(actor, target, attack, amt)
@@ -185,22 +196,22 @@ def evaluate_vanilla(
 def _adjust_vanilla_player(
     actor: ActorSpec, target: ActorSpec, attack: AttackSpec, amount: float
 ) -> tuple[float, float]:
-    amount *= 1.0 + actor.get("DamagePlusRate", 0.0)
+    amount *= max(0.0, 1.0 + actor.get("DamagePlusRate", 0.0))
     minus_rate = target.get("DamageMinusRate", 0.0)
-    if abs(minus_rate) > 1e-10:
-        amount *= 1.0 - minus_rate
+    if minus_rate > 1e-10:
+        amount *= max(0.0, 1.0 - minus_rate)
     suffix = "SuperiorMonster" if target.rank in {"ELITE", "NAMED", "CHAMPION"} else ""
     if not suffix and target.rank == "BOSS":
         suffix = "BossMonster"
     if suffix:
-        amount = amount * (1.0 + actor.get(f"DamagePlusRateTo{suffix}", 0.0)) + actor.get(
+        amount = amount * max(0.0, 1.0 + actor.get(f"DamagePlusRateTo{suffix}", 0.0)) + actor.get(
             f"DamagePlusTo{suffix}", 0.0
         )
-    amount += int(actor.get("DamagePlus", 0.0))
+    amount = max(0.0, amount + int(actor.get("DamagePlus", 0.0)))
     if attack.super_armor:
-        amount *= 1.0 + actor.get("DamagePlusRateToSuperArmor", 0.0)
+        amount *= max(0.0, 1.0 + actor.get("DamagePlusRateToSuperArmor", 0.0))
     if attack.counter:
-        amount *= 1.0 + actor.get("DamagePlusRateForCounter", 0.0)
+        amount *= max(0.0, 1.0 + actor.get("DamagePlusRateForCounter", 0.0))
     if target.get("PlayerRageModeValue", 0.0) > 0.0:
         amount *= target.get("PlayerRageModeValue", 0.0)
     rank_crit = actor.get(f"CriticalDamageRatePlusTo{suffix}", 0.0) if suffix else 0.0
@@ -226,15 +237,30 @@ def _finish_vanilla(
 
 
 def zenith_power(actor: ActorSpec) -> float:
+    """Reference evaluator matching ZenithImpact.safeZenithPower (PR #802/#822)."""
     base = actor.get("AttackPower", 0.0)
     phys, mag = actor.get("PhysicalAttackPower", 0.0), actor.get("MagicAttackPower", 0.0)
     if phys > 0.0 and mag > 0.0:
         base = max(phys, mag) + 0.15 * min(phys, mag)
+    rate = actor.get("DamagePlusRate", 0.0)
     tier = actor.get("TierAttackPower", 0.0) * actor.get("TierAdjustmentRate", 1.0)
-    effective = base * (1.0 + actor.get("DamagePlusRate", 0.0)) + tier + actor.get("DamagePlus", 0.0)
-    if not math.isfinite(effective) or effective <= 0.0:
+    plus = actor.get("DamagePlus", 0.0)
+    effective = base * (1.0 + rate) + tier + plus
+    if not math.isfinite(base) or base <= 0.0:
+        if not math.isfinite(effective) or effective <= 0.0:
+            raise ValueError("Zenith effective attack power must be positive")
+        return effective
+    if math.isfinite(effective) and effective > 0.0:
+        return effective
+    if math.isnan(effective) or effective == float("inf"):
         raise ValueError("Zenith effective attack power must be positive")
-    return effective
+    clamped_rate = max(MIN_DAMAGE_PLUS_RATE, rate)
+    adjusted = base * (1.0 + clamped_rate) + tier + plus
+    if math.isfinite(adjusted) and adjusted > 0.0:
+        return adjusted
+    if math.isnan(adjusted) or adjusted == float("inf"):
+        raise ValueError("Zenith effective attack power must be positive")
+    return max(sys.float_info.min, base * (1.0 + MIN_DAMAGE_PLUS_RATE))
 
 
 def _zenith_element_scale(actor: ActorSpec, target: ActorSpec, names: str) -> float:

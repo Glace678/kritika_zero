@@ -19,6 +19,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import l115_formula_parity_gate as gate  # noqa: E402
+import l115_formulas as sim_formulas  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 RESOURCE_ROOT = REPO_ROOT / "resource-minimal"
@@ -218,8 +219,17 @@ class L115FormulaParityGateTest(unittest.TestCase):
         self.assertGreater(pos_dmr["java_vs_lua_rel_error"], 0.4)
 
         neg_dmr = by_id["drift_damage_minus_rate_negative"]
-        self.assertAlmostEqual(neg_dmr["vanilla_vulnerability_ratio"], 1.25, delta=0.01)
+        self.assertAlmostEqual(neg_dmr["vanilla_vulnerability_ratio"], 1.0, delta=1e-6)
         self.assertAlmostEqual(neg_dmr["zenith_vulnerability_ratio"], 1.0, delta=1e-6)
+        self.assertAlmostEqual(neg_dmr["legacy_expected_vulnerability_ratio"], 1.25, delta=1e-6)
+        self.assertTrue(neg_dmr["vanilla_negative_dmr_suppressed"])
+
+        warnings = report["contract_warnings"]
+        dmr_warn = next(w for w in warnings if w["code"] == "vanilla_negative_dmr_suppressed")
+        self.assertEqual(dmr_warn["case_id"], "drift_damage_minus_rate_negative")
+        self.assertEqual(dmr_warn["pr"], "#768")
+        self.assertIn("1.25x", dmr_warn["message"])
+        self.assertIn("1.00x", dmr_warn["message"])
 
         low = by_id["drift_low_damage_floor_below_one"]
         self.assertEqual(low["java_zenith_amount"], 1)
@@ -227,11 +237,20 @@ class L115FormulaParityGateTest(unittest.TestCase):
         self.assertEqual(low["java_vs_lua_rel_error"], 1.0)
 
     def test_readonly_sha256_hash_audit(self) -> None:
+        engine_path = SERVER_SRC / "org/jfzr/combat/DamageFormulaEngine.java"
+        actual_sha256 = hashlib.sha256(
+            engine_path.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
         audit = gate.check_damage_formula_hash(REPO_ROOT)
         self.assertEqual(audit["category"], "overlay_hash_stale")
-        self.assertTrue(audit["stale"])
-        self.assertEqual(audit["status"], "stale")
-        self.assertTrue(audit["current_sha256"].startswith("4e9a5aa1"))
+        self.assertEqual(len(audit["current_sha256"]), 64)
+        self.assertEqual(audit["current_sha256"], actual_sha256)
+        if actual_sha256 not in audit["pinned_hashes"]:
+            self.assertTrue(audit["stale"])
+            self.assertEqual(audit["status"], "stale")
+        else:
+            self.assertFalse(audit["stale"])
+            self.assertEqual(audit["status"], "matched")
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -248,6 +267,68 @@ class L115FormulaParityGateTest(unittest.TestCase):
             matched = gate.check_damage_formula_hash(tmp, fake_verify)
             self.assertFalse(matched["stale"])
             self.assertEqual(matched["status"], "matched")
+
+            stale_verify = tmp / "verify-overlay-parity-stale.py"
+            stale_verify.write_text(
+                'SERVER_HASHES = {"combat/DamageFormulaEngine": ("' + ("0" * 64) + '",)}\n',
+                encoding="utf-8",
+            )
+            mismatched = gate.check_damage_formula_hash(tmp, stale_verify)
+            self.assertTrue(mismatched["stale"])
+            self.assertEqual(mismatched["status"], "stale")
+
+    def test_zenith_power_negative_damage_plus_rate_clamping(self) -> None:
+        neg_stats = {"AttackPower": 10000.0, "DamagePlusRate": -1.5}
+        self.assertAlmostEqual(gate.zenith_power(gate.ActorSpec(60, True, "PLAYER", neg_stats)), 100.0, delta=1e-9)
+        self.assertAlmostEqual(sim_formulas.zenith_power(neg_stats), 100.0, delta=1e-9)
+        pos_stats = {"AttackPower": 10000.0, "DamagePlusRate": 0.2}
+        self.assertAlmostEqual(gate.zenith_power(gate.ActorSpec(60, True, "PLAYER", pos_stats)), 12000.0, delta=1e-9)
+        self.assertAlmostEqual(sim_formulas.zenith_power(pos_stats), 12000.0, delta=1e-9)
+        with self.assertRaises(ValueError):
+            gate.zenith_power(gate.ActorSpec(60, True, "PLAYER", {"AttackPower": 0.0}))
+        with self.assertRaises(ValueError):
+            sim_formulas.zenith_power({"AttackPower": 0.0})
+
+    def test_pr768_and_pr802_clamping_live_java_parity(self) -> None:
+        if not (shutil.which("javac") and shutil.which("java") and SERVER_JAR.is_file()):
+            self.skipTest("JDK or server.jar unavailable")
+        cases = [
+            {
+                "id": "reg_zenith_neg_dpr_1_5",
+                "actor": gate.ActorSpec(60, True, "PLAYER", {"AttackPower": 10000.0, "DamagePlusRate": -1.5}),
+                "target": gate.ActorSpec(60, False, "BOSS", {"Armor": 5000.0}),
+                "attack": gate.AttackSpec(power_rate=1.5),
+                "spread_draw": 1.0,
+                "critical_draw": 1.0,
+            },
+            {
+                "id": "reg_attr_cap_100x",
+                "actor": gate.ActorSpec(
+                    60, True, "PLAYER", {"AttackPower": 1000.0, "ElementalEnchantFireLevel": 100000.0}
+                ),
+                "target": gate.ActorSpec(60, False, "BOSS", {"Armor": 5000.0, "DamageMinusRate": -0.25}),
+                "attack": gate.AttackSpec(power_rate=1.0, elemental="Fire"),
+                "spread_draw": 1.0,
+                "critical_draw": 1.0,
+            },
+        ]
+        java_out = _run_java_probe(cases)
+        sim_tables = sim_formulas.FormulaTables.from_resource_root(
+            RESOURCE_ROOT, sim_formulas.FormulaTables(self.tables._required)
+        )
+        for c in cases:
+            v_amt, _, z_amt, _ = java_out[c["id"]]
+            eval_v = gate.evaluate_vanilla(self.tables, c["actor"], c["target"], c["attack"], c["spread_draw"], c["critical_draw"])
+            eval_z = gate.evaluate_java_zenith(self.tables, c["actor"], c["target"], c["attack"], c["critical_draw"])
+            fa = sim_formulas.Actor(c["actor"].level, c["actor"].player, c["actor"].rank, c["actor"].stats)
+            ft = sim_formulas.Actor(c["target"].level, c["target"].player, c["target"].rank, c["target"].stats)
+            fk = sim_formulas.Attack(power_rate=c["attack"].power_rate, elemental=c["attack"].elemental)
+            sim_v = sim_formulas.roll_damage(sim_tables, sim_formulas.VANILLA_PROFILE, False, fa, ft, fk, c["spread_draw"], c["critical_draw"])
+            sim_z = sim_formulas.roll_damage(sim_tables, sim_formulas.PHASE4_PROFILE, True, fa, ft, fk, c["spread_draw"], c["critical_draw"])
+            self.assertLess(gate.relative_error(float(eval_v["amount"]), float(v_amt)), 1e-4)
+            self.assertLess(gate.relative_error(float(eval_z["amount"]), float(z_amt)), 1e-4)
+            self.assertLess(gate.relative_error(float(sim_v.amount), float(v_amt)), 1e-4)
+            self.assertLess(gate.relative_error(float(sim_z.amount), float(z_amt)), 1e-4)
 
     def test_lua_missing_falls_back_to_python_mirror(self) -> None:
         self.assertIsNone(gate.detect_lua51_binary(Path("/nonexistent/lua5.1")))
