@@ -6,7 +6,6 @@
 // lifecycle.
 package org.jfzr.feature;
 
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.function.LongSupplier;
@@ -24,6 +23,9 @@ import org.slf4j.LoggerFactory;
 final class FeatureShopPurchases {
   private static final Logger log = LoggerFactory.getLogger(FeatureHandler.class);
   static final long EXPAND_REPLAY_WINDOW_MS = CashPointJournal.DEFAULT_REPLAY_WINDOW_MS;
+  static final int MAX_PRINTABLE_BYTES = 128;
+  static final int MAX_PURCHASE_BODY_BYTES = 1049;
+  private static final String EXPAND_SLOT_FINGERPRINT = "expand-slot";
 
   private final GameContext ctx;
   private final FeatureDb db;
@@ -56,15 +58,37 @@ final class FeatureShopPurchases {
     this.replayWindow = new CashPointJournal.ReplayKeyWindow(EXPAND_REPLAY_WINDOW_MS, clockMs);
   }
 
-  private record ValidatedPurchase(FeatureDb.Product product, int type, boolean ok) {}
+  private record ValidatedPurchase(
+      long oid,
+      String target,
+      FeatureDb.Product product,
+      int type,
+      int effectivePrice,
+      boolean ok) {}
+
+  private static boolean hasValidTrailingBytes(org.jfzr.protocol.PacketReader rd) {
+    int remaining = rd.remaining();
+    if (remaining == 0) {
+      return true;
+    }
+    if (remaining != 3) {
+      return false;
+    }
+    return rd.u8() == 0 && rd.u8() == 0 && rd.u8() == 0;
+  }
 
   private ValidatedPurchase parseAndValidatePurchase(long characterId, byte[] currentBody) {
+    if (currentBody == null || currentBody.length > MAX_PURCHASE_BODY_BYTES) {
+      int len = currentBody == null ? 0 : currentBody.length;
+      throw new IllegalArgumentException("0xC30D body exceeds max length: " + len);
+    }
     var rd = new org.jfzr.protocol.PacketReader(currentBody);
     long oid = rd.u32();
     String target = org.jfzr.protocol.QuestCodec.readString(rd);
     int type = (int) rd.u32();
     long coupon = rd.u64();
     long desired = rd.u32();
+    boolean trailingOk = hasValidTrailingBytes(rd);
     var product = this.db.productByOid(oid);
     var role = this.ctx.characters().findById(characterId);
     int effectivePrice =
@@ -72,7 +96,7 @@ final class FeatureShopPurchases {
             ? 0
             : CashShopCatalogPolicy.effectivePrice(product.price(), product.discountPrice());
     boolean valid =
-        (rd.remaining() == 0 || rd.remaining() == 3)
+        trailingOk
             && product != null
             && role != null
             && (target.isEmpty() || target.equals(role.name()))
@@ -80,68 +104,87 @@ final class FeatureShopPurchases {
             && type == product.productType()
             && effectivePrice >= 1
             && desired == effectivePrice;
-    return new ValidatedPurchase(product, type, valid);
+    return new ValidatedPurchase(oid, target, product, type, effectivePrice, valid);
   }
 
   void onPurchase(Session clientSession, Packet packet) {
     long accountId = handler.resolveAccountId(clientSession);
     long characterId = (long) clientSession.characterId();
     byte[] currentBody = packet.body();
-    log.info(
-        "[shop] 0xC30D \u8d2d\u4e70\u8bf7\u6c42 {}B hex={} strings={}",
-        new Object[] {
-          packet.bodyLength(),
-          Hex.toHex(currentBody, 0, Math.min(packet.bodyLength(), 128)),
-          printable(currentBody)
-        });
     ValidatedPurchase validated;
     try {
       validated = this.parseAndValidatePurchase(characterId, currentBody);
     } catch (IndexOutOfBoundsException | IllegalArgumentException ex) {
-      log.warn("[shop] 0xC30D \u5305\u4f53\u89e3\u6790\u5931\u8d25: {}", ex.getMessage());
+      log.warn(
+          "[shop] 0xC30D \u5305\u4f53\u89e3\u6790\u5931\u8d25\uff08{}B hex={}\uff09: {}",
+          packet.bodyLength(),
+          Hex.toHex(currentBody, 0, Math.min(packet.bodyLength(), MAX_PRINTABLE_BYTES)),
+          ex.getMessage());
       this.sendPurchaseResult(clientSession, 1, 0, false);
       return;
     }
     if (!validated.ok()) {
       log.warn(
-          "[shop] 0xC30D \u6821\u9a8c\u5931\u8d25\uff08{}B type={}\uff09",
+          "[shop] 0xC30D \u6821\u9a8c\u5931\u8d25\uff08{}B type={} hex={}\uff09",
           packet.bodyLength(),
-          validated.type());
+          validated.type(),
+          Hex.toHex(currentBody, 0, Math.min(packet.bodyLength(), MAX_PRINTABLE_BYTES)));
       this.sendPurchaseResult(clientSession, 1, validated.type(), false);
       return;
     }
+    log.info(
+        "[shop] 0xC30D \u8d2d\u4e70\u8bf7\u6c42 {}B hex={} strings={}",
+        packet.bodyLength(),
+        Hex.toHex(currentBody, 0, Math.min(packet.bodyLength(), MAX_PRINTABLE_BYTES)),
+        printable(currentBody));
     String text = validated.product().productId();
-    String requestKey = resolveShopRequestKey("shop-c30d", clientSession, currentBody);
+    String requestKey =
+        resolveCanonicalRequestKey("shop-c30d", clientSession, purchaseFingerprint(validated));
     FeatureService.Result currentResult =
         purchaseWithRequestKey(accountId, characterId, text, 0xC30D, requestKey);
     log.info(
         "[shop] 0xC30D \u8d2d\u4e70 product={} \u21d2 {} {}\uff08\u4f59\u989d {}\uff09",
-        new Object[] {
-          text, currentResult.ok(), currentResult.message(), currentResult.cashAfter()
-        });
+        text, currentResult.ok(), currentResult.message(), currentResult.cashAfter());
     this.sendPurchaseResult(clientSession, currentResult.ok() ? 0 : 1, validated.type(), false);
     if (!currentResult.ok()) {
       return;
     }
     catalog.onRequestCashInfo(clientSession);
     if ("MEMBERSHIP".equalsIgnoreCase(validated.product().category())) {
-      if (clientSession.playerSerial() != 0) {
-        handler.pushMembership(clientSession);
-      } else {
-        handler.pushMembershipAccount(clientSession);
-      }
+      pushMembershipState(clientSession);
+    }
+  }
+
+  private static String purchaseFingerprint(ValidatedPurchase validated) {
+    return validated.oid()
+        + ":"
+        + validated.product().productId()
+        + ":"
+        + validated.type()
+        + ":"
+        + validated.effectivePrice()
+        + ":"
+        + validated.target();
+  }
+
+  private void pushMembershipState(Session clientSession) {
+    if (clientSession.playerSerial() != 0) {
+      handler.pushMembership(clientSession);
+    } else {
+      handler.pushMembershipAccount(clientSession);
     }
   }
 
   String resolveExpandRequestKey(Session clientSession, byte[] body) {
-    return resolveShopRequestKey("expand", clientSession, body);
+    return resolveCanonicalRequestKey("expand", clientSession, EXPAND_SLOT_FINGERPRINT);
   }
 
-  String resolveShopRequestKey(String prefix, Session clientSession, byte[] body) {
+  String resolveCanonicalRequestKey(
+      String prefix, Session clientSession, String canonicalFingerprint) {
     long characterId = clientSession.characterId();
     String sessionId = clientSession.id() == null ? "" : clientSession.id();
-    String bodyHex = Hex.toHex(body, 0, body.length);
-    return this.replayWindow.resolve(prefix, Long.toString(characterId), sessionId, bodyHex);
+    return this.replayWindow.resolve(
+        prefix, Long.toString(characterId), sessionId, canonicalFingerprint);
   }
 
   private FeatureService.Result purchaseWithRequestKey(
@@ -298,53 +341,50 @@ final class FeatureShopPurchases {
   }
 
   static String printable(byte[] payload) {
+    if (payload == null || payload.length == 0) {
+      return "";
+    }
+    int limit = Math.min(payload.length, MAX_PRINTABLE_BYTES);
     StringBuilder textBuilder = new StringBuilder();
     StringBuilder currentTextBuilder = new StringBuilder();
-
-    for (byte flag : payload) {
-      int number = flag & 255;
+    for (int i = 0; i < limit; i++) {
+      int number = payload[i] & 0xFF;
       if (number >= 32 && number < 127) {
         currentTextBuilder.append((char) number);
       } else {
         if (currentTextBuilder.length() >= 4) {
           textBuilder.append((CharSequence) currentTextBuilder).append('|');
         }
-
         currentTextBuilder.setLength(0);
       }
     }
-
     if (currentTextBuilder.length() >= 4) {
       textBuilder.append((CharSequence) currentTextBuilder);
     }
 
-    String index = new String(payload, StandardCharsets.UTF_16LE);
-    StringBuilder localTextBuilder = new StringBuilder();
-
-    for (int currentIndex = 0; currentIndex < index.length(); currentIndex++) {
-      char character = index.charAt(currentIndex);
-      if (character >= ' ' && character < 127) {
-        localTextBuilder.append(character);
+    currentTextBuilder.setLength(0);
+    for (int i = 0; i + 1 < limit; i += 2) {
+      int ch = (payload[i] & 0xFF) | ((payload[i + 1] & 0xFF) << 8);
+      if (ch > ' ' && ch < 127) {
+        currentTextBuilder.append((char) ch);
       } else {
-        localTextBuilder.append(' ');
+        if (currentTextBuilder.length() >= 5) {
+          textBuilder.append("U16:").append((CharSequence) currentTextBuilder).append('|');
+        }
+        currentTextBuilder.setLength(0);
       }
     }
-
-    String[] split = localTextBuilder.toString().split(" +");
-
-    for (String text : split) {
-      if (text.length() >= 5) {
-        textBuilder.append("U16:").append(text).append('|');
-      }
+    if (currentTextBuilder.length() >= 5) {
+      textBuilder.append("U16:").append((CharSequence) currentTextBuilder).append('|');
     }
-
     return textBuilder.toString();
   }
 
   void onMembershipPurchase(Session clientSession, Packet packet) {
     byte[] currentBody = packet.body();
-    if (currentBody.length < 1) {
-      log.warn("[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u5305\u4f53\u4e3a\u7a7a\uff0c\u5df2\u62d2\u7edd");
+    if (currentBody == null || currentBody.length != 1) {
+      int len = currentBody == null ? 0 : currentBody.length;
+      log.warn("[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u5305\u4f53\u957f\u5ea6\u975e\u6cd5\uff08{}B\uff09\uff0c\u5df2\u62d2\u7edd", len);
       this.sendPurchaseResult(clientSession, 1, 0, false);
       return;
     }
@@ -363,9 +403,10 @@ final class FeatureShopPurchases {
     String text = parts[number];
     log.info(
         "[shop] 0x16C3 \u4f1a\u5458\u8d2d\u4e70\u8bf7\u6c42 tier={} pid={} body={}",
-        new Object[] {number, text, Hex.toHex(currentBody, 0, Math.min(currentBody.length, 32))});
+        number, text, Hex.toHex(currentBody, 0, Math.min(currentBody.length, 32)));
     long accountId = handler.resolveAccountId(clientSession);
-    String requestKey = resolveShopRequestKey("shop-16c3", clientSession, currentBody);
+    String requestKey =
+        resolveCanonicalRequestKey("shop-16c3", clientSession, number + ":" + text);
     FeatureService.Result currentResult =
         purchaseWithRequestKey(
             accountId, (long) clientSession.characterId(), text, 0x16C3, requestKey);
@@ -376,11 +417,7 @@ final class FeatureShopPurchases {
         });
     if (currentResult.ok()) {
       catalog.onRequestCashInfo(clientSession);
-      if (clientSession.playerSerial() != 0) {
-        handler.pushMembership(clientSession);
-      } else {
-        handler.pushMembershipAccount(clientSession);
-      }
+      pushMembershipState(clientSession);
     } else {
       this.sendPurchaseResult(clientSession, 1, 0, false);
     }
