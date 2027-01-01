@@ -23,7 +23,19 @@ import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.feature.WriteTxn;
 
 public final class L131SerialAllocatorContractTest {
-  private static final long MAX_LOW_SERIAL = 0xFFFFFFFFL;
+  private static final long MAX_LOW_SERIAL = InventorySerialAllocator.MAX_LOW_SERIAL;
+  private static final long SPLIT_UID_BASE = 0x5000000000000001L;
+  private static final List<String> EXTENDED_ESCROW_TABLES = List.of(
+      "economy_escrow_enchants",
+      "economy_escrow_pity",
+      "economy_escrow_dye",
+      "economy_escrow_instance_status",
+      "economy_escrow_jewel_sockets",
+      "economy_escrow_star_engrave",
+      "economy_escrow_star_engrave_pieces",
+      "economy_escrow_base_status",
+      "economy_escrow_dice_reforge",
+      "economy_escrow_given_name");
   private static final List<String> SIX_OFF_BAG_TABLES = List.of(
       "p14_salvage_recovery",
       "economy_auction_escrow",
@@ -54,6 +66,8 @@ public final class L131SerialAllocatorContractTest {
     checks += verifyExternalBypassJumpAndAdvance();
     checks += verifyUpperBoundOverflowGuard();
     checks += verifySingleTableMaxPlusOneCollisionBaseline();
+    checks += verifySplitUidIsolationAndGuardConstants();
+    checks += verifyExtendedEscrowMetadataCoverage();
     System.out.printf("PASS L131SerialAllocatorContractTest checks=%d%n", checks);
   }
 
@@ -213,6 +227,56 @@ public final class L131SerialAllocatorContractTest {
           tx.commit();
         }
         checks += 4;
+      }
+    }
+    return checks;
+  }
+
+  private static int verifySplitUidIsolationAndGuardConstants() throws Exception {
+    require(InventorySerialAllocator.MAX_LOW_SERIAL == 0xFFFFFFFFL, "MAX_LOW_SERIAL 常量错误");
+    require(InventorySerialAllocator.SPLIT_UID_FLOOR_GUARD == 0x5000000000000000L,
+        "SPLIT_UID_FLOOR_GUARD 常量错误");
+    require(InventorySerialAllocator.SPLIT_UID_FLOOR_GUARD < SPLIT_UID_BASE,
+        "SPLIT_UID_FLOOR_GUARD 必须严格小于 SPLIT_UID_BASE");
+    try (TempDb fx = new TempDb("l131-split-")) {
+      long splitLo = SPLIT_UID_BASE & MAX_LOW_SERIAL;
+      long splitHi = (SPLIT_UID_BASE >>> 32) & MAX_LOW_SERIAL;
+      fx.seedInventoryRow(splitLo, splitHi);
+      require(InventorySerialAllocator.isUidOccupied(fx.conn, splitHi, splitLo),
+          "拆分 UID 必须被 isUidOccupied 识别为已占用");
+      require(!InventorySerialAllocator.isUidOccupied(fx.conn, 0L, splitLo),
+          "高位拆分 UID 不得污染低 32 位占用判定");
+      try (var tx = new WriteTxn(fx.conn)) {
+        long s1 = InventorySerialAllocator.allocateUniqueLowSerial(fx.conn);
+        long s2 = InventorySerialAllocator.allocateUniqueLowSerial(fx.conn);
+        require(s1 == 1L && s2 == 2L, "存在拆分 UID 时低位分配仍须从 1 递增，实际=" + s1 + "," + s2);
+        require(s2 < InventorySerialAllocator.SPLIT_UID_FLOOR_GUARD, "低位分配不得越界进入拆分号段");
+        tx.commit();
+      }
+      return 7;
+    }
+  }
+
+  private static int verifyExtendedEscrowMetadataCoverage() throws Exception {
+    int checks = 0;
+    for (int i = 0; i < EXTENDED_ESCROW_TABLES.size(); i++) {
+      String table = EXTENDED_ESCROW_TABLES.get(i);
+      long seededUid = 20_000L + (i * 10L);
+      try (TempDb fx = new TempDb("l131-ext-")) {
+        fx.exec("CREATE TABLE " + table + "(item_uid INTEGER NOT NULL)");
+        fx.exec("INSERT INTO " + table + "(item_uid) VALUES(?)", seededUid);
+        fx.exec("INSERT INTO " + table + "(item_uid) VALUES(?)", SPLIT_UID_BASE);
+        require(InventorySerialAllocator.isUidOccupied(fx.conn, 0L, seededUid),
+            table + " 中的低位 item_uid 必须被 isUidOccupied 识别");
+        require(InventorySerialAllocator.peekNextLowSerial(fx.conn) == seededUid + 1L,
+            table + " 必须抬升低位水位并忽略拆分高位 UID");
+        try (var tx = new WriteTxn(fx.conn)) {
+          long allocated = InventorySerialAllocator.allocateUniqueLowSerial(fx.conn);
+          require(allocated == seededUid + 1L,
+              table + " 分配结果应为 " + (seededUid + 1L) + "，实际=" + allocated);
+          tx.commit();
+        }
+        checks += 3;
       }
     }
     return checks;
