@@ -103,6 +103,20 @@ public final class Phase10GeometryBroadphaseOverflowRegression {
             throw new AssertionError("subnormal velocity inside huge box must hit at t=0: " + insideEntry);
         }
         assertBvhMatchesOracle(straddling, slowInside, true, 0);
+
+        Bounds3 farNegative = new Bounds3(new Vec3(-1e308, -1, -1), new Vec3(-0.9e308, 1, 1));
+        Sweep slowAway = new Sweep(
+                new Vec3(1e308, 0, 0), new Vec3(Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        double awayEntry = farNegative.entryTime(slowAway, 1.0);
+        if (Double.isNaN(awayEntry) || awayEntry != Double.POSITIVE_INFINITY) {
+            throw new AssertionError("subnormal velocity moving away must return +Infinity: " + awayEntry);
+        }
+        Sweep slowToward = new Sweep(
+                new Vec3(1e308, 0, 0), new Vec3(-Double.MIN_VALUE, 0, 0), Vec3.ZERO, 1.0);
+        double towardEntry = farNegative.entryTime(slowToward, 1.0);
+        if (Double.isNaN(towardEntry) || towardEntry != Double.POSITIVE_INFINITY) {
+            throw new AssertionError("subnormal velocity far from box must return +Infinity: " + towardEntry);
+        }
     }
 
     private static void verifyStaticSceneHugeRadiusFallback() {
