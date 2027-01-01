@@ -23,7 +23,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.AccountDao;
+import org.jfzr.data.dao.CharacterDao;
+import org.jfzr.data.dao.InventoryDao;
 import org.jfzr.redteam.guards.L099_SqliteBatchBackpressureGuard;
+import org.jfzr.redteam.guards.L099_SqliteRetryTxGuard;
+import org.jfzr.redteam.guards.L099_WalCheckpointWatchdogGuard;
 
 public final class SqliteLockContentionWalBenchmark {
   private static final int THREADS = 64;
@@ -97,6 +102,7 @@ public final class SqliteLockContentionWalBenchmark {
 
   public static void main(String[] args) throws Exception {
     boolean compareBaseline = Arrays.asList(args).contains("--compare-baseline");
+    boolean productionMix = Arrays.asList(args).contains("--production-mix");
     Path workDir = Files.createTempDirectory("l099-wal-bench-");
     try {
       if (compareBaseline) {
@@ -113,6 +119,16 @@ public final class SqliteLockContentionWalBenchmark {
       BenchmarkReport capB = runCapsuleBenchmark(workDir, WorkloadMode.MODE_B);
       capB.print();
       verifyCapsuleInvariants(capB);
+
+      if (productionMix) {
+        BenchmarkReport prodA = runProductionMixBenchmark(workDir, WorkloadMode.MODE_A);
+        prodA.print();
+        verifyCapsuleInvariants(prodA);
+
+        BenchmarkReport prodB = runProductionMixBenchmark(workDir, WorkloadMode.MODE_B);
+        prodB.print();
+        verifyCapsuleInvariants(prodB);
+      }
 
       System.out.println("L099_WAL_BENCHMARK_PASS");
     } finally {
@@ -156,6 +172,84 @@ public final class SqliteLockContentionWalBenchmark {
           guard::batchSplits,
           guard::backpressureWaits);
     }
+  }
+
+  private static BenchmarkReport runProductionMixBenchmark(Path workDir, WorkloadMode mode)
+      throws Exception {
+    Path dbPath = workDir.resolve("prodmix-" + mode.name().toLowerCase(Locale.ROOT) + ".db");
+    try (Database db = new Database(dbPath.toString())) {
+      db.applySchema();
+      SqliteWriteBatchEngine shared = L099_SqliteBatchBackpressureGuard.sharedEngineFor(db, 5, 4);
+      L099_WalCheckpointWatchdogGuard watchdog =
+          L099_WalCheckpointWatchdogGuard.startDefaultIfEnabled(db);
+      try {
+        shared.write(true, SqliteLockContentionWalBenchmark::initBenchmarkSchema);
+        AccountDao accountDao = new AccountDao(db);
+        CharacterDao charDao = new CharacterDao(db);
+        InventoryDao invDao = new InventoryDao(db);
+        long[] charIds = seedProductionAccountsAndChars(accountDao, charDao);
+        AtomicLong seq = new AtomicLong();
+        return executeWorkload(
+            "PROD_MIX",
+            mode,
+            db,
+            dbPath,
+            (threadId, job) -> runProdMixWrite(db, shared, charDao, invDao, charIds, seq, job),
+            (threadId, job) -> shared.read(job),
+            shared::errors,
+            () -> 0L,
+            () -> 0L);
+      } finally {
+        if (watchdog != null) {
+          watchdog.close();
+        }
+        L099_SqliteBatchBackpressureGuard.releaseSharedEngine(db);
+      }
+    }
+  }
+
+  private static long[] seedProductionAccountsAndChars(
+      AccountDao accountDao, CharacterDao charDao) {
+    long[] charIds = new long[THREADS];
+    for (int i = 0; i < THREADS; i++) {
+      long accId = accountDao.findOrCreate("bench_prod_acc_" + i, "").id();
+      CharacterDao.Character ch = charDao.create(accId, 0, "BenchHero_" + i, 1);
+      charIds[i] = ch.id();
+    }
+    return charIds;
+  }
+
+  private static Long runProdMixWrite(
+      Database db,
+      SqliteWriteBatchEngine shared,
+      CharacterDao charDao,
+      InventoryDao invDao,
+      long[] charIds,
+      AtomicLong seq,
+      SqliteWriteBatchEngine.Job<Long> job)
+      throws Exception {
+    long n = seq.getAndIncrement();
+    if (n % 20 == 0) {
+      long charId = charIds[(int) (n % charIds.length)];
+      invDao.put(charId, 0, n + 1L, 0L, "BenchBlade_" + n, 100L, "EPIC", 100.0, 1);
+      return L099_SqliteRetryTxGuard.runWriteWithRetry(
+          db,
+          conn -> {
+            try {
+              return job.run(conn);
+            } catch (SQLException sqlEx) {
+              throw sqlEx;
+            } catch (Exception ex) {
+              throw new SQLException(ex);
+            }
+          });
+    }
+    if (n % 20 == 1) {
+      long charId = charIds[(int) (n % charIds.length)];
+      charDao.updateGender(charId, (int) (n % 2));
+      return shared.write(false, job);
+    }
+    return shared.write(false, job);
   }
 
   private static BenchmarkReport runBaselineThreeEngines(Path workDir, WorkloadMode mode)

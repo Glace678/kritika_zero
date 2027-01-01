@@ -42,6 +42,7 @@ public final class L099_CharacterWriteRetryGuardTest {
 
         long createdId = verifyTransientBusyRecovery(db, dbPath, account1);
         verifyConstraintConflictsReturnNull(db, account1, account2);
+        verifyR4ContractParity(db, account1, account2, createdId);
         verifyBudgetExhaustionThrows(db, dbPath, account1, createdId);
       }
       verifyNonLockPersistenceFailureThrows(workDir);
@@ -188,6 +189,81 @@ public final class L099_CharacterWriteRetryGuardTest {
             db, account2, 1, null, 1, fastPolicy, sqlConstraintRetries);
     require(nullName == null, "触发 SQLITE_CONSTRAINT(NOT NULL) 必须返回 null 保留原契约");
     require(sqlConstraintRetries.get() == 0, "SQLITE_CONSTRAINT 不得误判为锁争用重试");
+  }
+
+  private static void verifyR4ContractParity(
+      Database db, long account1, long account2, long existingCharId) throws Exception {
+    RetryPolicy fastPolicy = new RetryPolicy(1_000L, 15L, 50L, 10, 40);
+
+    // 1. 大小写不敏感重名校验
+    require(
+        L099_CharacterWriteRetryGuard.create(
+                db, account2, 2, "busyrecoveredhero", 1, fastPolicy)
+            == null,
+        "大小写不同但同名的活跃角色必须返回 null");
+
+    // 2. 同账号待删角色重名校验（跨账号允许，同账号禁止）
+    CharacterDao.Character pendingDelete =
+        L099_CharacterWriteRetryGuard.create(db, account1, 3, "PendingDelName", 1, fastPolicy);
+    require(pendingDelete != null, "创建待删测试角色应成功");
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "UPDATE game_character SET delete_at = '2099-01-01T00:00:00' WHERE id = ?")) {
+      ps.setLong(1, pendingDelete.id());
+      ps.executeUpdate();
+    }
+    require(
+        L099_CharacterWriteRetryGuard.create(db, account1, 4, "pendingdelname", 1, fastPolicy)
+            == null,
+        "同账号存在待删同名角色时必须返回 null");
+
+    // 3. 付费扩展槽位 8–15 支持
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement ("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "product_key TEXT NOT NULL, quantity INTEGER NOT NULL)");
+      st.execute(
+          "INSERT INTO p12_cashshop_entitlement(character_id, product_key, quantity) "
+              + "VALUES(" + existingCharId + ", 'premium_player_slot', 8)");
+    }
+    CharacterDao.Character extraSlot8 =
+        L099_CharacterWriteRetryGuard.create(db, account1, 8, "ExtraSlotEight", 1, fastPolicy);
+    require(extraSlot8 != null && extraSlot8.slot() == 8, "付费扩展槽位 8 必须允许创建");
+    CharacterDao.Character extraSlot15 =
+        L099_CharacterWriteRetryGuard.create(db, account1, 15, "ExtraSlotFifteen", 1, fastPolicy);
+    require(extraSlot15 != null && extraSlot15.slot() == 15, "付费扩展槽位 15 必须允许创建");
+    require(
+        L099_CharacterWriteRetryGuard.create(db, account1, 16, "BeyondMaxSlot", 1, fastPolicy)
+            == null,
+        "超过最大槽位 16 时必须返回 null");
+
+    // 4. updateGender 参数校验与不存在角色校验
+    boolean invalidIdThrew = false;
+    try {
+      L099_CharacterWriteRetryGuard.updateGender(db, 0L, 1, fastPolicy);
+    } catch (IllegalArgumentException expected) {
+      invalidIdThrew = true;
+    }
+    require(invalidIdThrew, "updateGender(id<=0) 必须抛 IllegalArgumentException");
+
+    boolean invalidGenderThrew = false;
+    try {
+      L099_CharacterWriteRetryGuard.updateGender(db, existingCharId, -1, fastPolicy);
+    } catch (IllegalArgumentException expected) {
+      invalidGenderThrew = true;
+    }
+    require(invalidGenderThrew, "updateGender(gender<0) 必须抛 IllegalArgumentException");
+
+    boolean missingCharThrew = false;
+    try {
+      L099_CharacterWriteRetryGuard.updateGender(db, 999_999L, 1, fastPolicy);
+    } catch (IllegalStateException expected) {
+      missingCharThrew = expected.getMessage() != null && expected.getMessage().contains("角色不存在");
+    }
+    require(missingCharThrew, "updateGender 不存在角色时必须抛 IllegalStateException");
   }
 
   private static void verifyBudgetExhaustionThrows(
