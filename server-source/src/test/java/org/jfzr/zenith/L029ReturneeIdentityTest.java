@@ -10,7 +10,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.util.List;
+import java.util.Set;
 import org.jfzr.feature.zenith.ReturneeWishlistService;
+import org.jfzr.feature.zenith.ReturneeWishlistService.WishlistPoolEntry;
 
 public final class L029ReturneeIdentityTest {
   private static final long DAY_MS = ReturneeWishlistService.MILLIS_PER_DAY;
@@ -25,6 +28,7 @@ public final class L029ReturneeIdentityTest {
       verifyEligibilityAndNegativeDelta(svc, temp.resolve("eligibility.db"));
       verifySharedAccountWindowExpiryAndReopen(svc, temp.resolve("shared_window.db"));
       verifyTimestampRollbackAndAccountBinding(svc, temp.resolve("rollback_binding.db"));
+      verifyAllWritePathsRejectTimestampRollbackAfterExpiry(svc, temp.resolve("write_rollback.db"));
       verifyReadOnlyZeroDdlAndLegacyMigration(svc, temp);
       System.out.println("L029_RETURNEE_IDENTITY_TEST_PASSED");
     } finally {
@@ -168,6 +172,123 @@ public final class L029ReturneeIdentityTest {
       check(sameTs.clears() == 4, "Monotonic equal timestamp must succeed");
     }
     System.out.println("[PASS] Timestamp rollback rejection & optional account binding enforcement");
+  }
+
+  private static void verifyAllWritePathsRejectTimestampRollbackAfterExpiry(
+      ReturneeWishlistService svc, Path dbFile) throws Exception {
+    ReturneeWishlistService poolSvc = svc.withAllowedPool(List.of(
+        new WishlistPoolEntry("Pool_Edge_A", Set.of(1), 60, 70, 3),
+        new WishlistPoolEntry("Pool_Edge_B", Set.of(1), 60, 70, 3)));
+    String url = "jdbc:sqlite:" + dbFile.toAbsolutePath();
+    long activatedAt = BASE_OFFLINE_MS + 28L * DAY_MS;
+    long expiresAt = activatedAt + 14L * DAY_MS;
+    long inWindowOldMs = expiresAt - DAY_MS;
+    long afterExpiryMs = expiresAt + 5000L;
+
+    try (Connection conn = DriverManager.getConnection(url)) {
+      svc.activateReturneeWindow(conn, 8101L, BASE_OFFLINE_MS, activatedAt);
+      poolSvc.setWishlistForCharacter(conn, 9101L, 1, 65, "Pool_Edge_A", activatedAt);
+      check(poolSvc.recordStageClearForAccount(conn, 8101L, 9101L, activatedAt + 1000L).clears() == 2,
+          "In-window clear must grant +2");
+      var postExpiry = poolSvc.recordStageClearForAccount(conn, 8101L, 9101L, afterExpiryMs);
+      check(postExpiry.clears() == 3 && postExpiry.guaranteedReady(),
+          "Post-expiry clear must grant +1 and reach 3/3 ready");
+      assertAllWritePathsRejectRollback(svc, poolSvc, conn, 9101L, inWindowOldMs);
+      check(readWishlistUpdatedAtMs(conn, 9101L) == afterExpiryMs,
+          "Rejected rollback attempts must not lower updated_at_ms");
+      var unchanged = svc.readStatus(conn, 9101L);
+      check("Pool_Edge_A".equals(unchanged.targetItemId()) && unchanged.clears() == 3,
+          "Rejected rollback attempts must preserve target_item_id and clears");
+      check(svc.listClaimReceipts(conn, 9101L).isEmpty(),
+          "Rejected rollback claims must not persist any receipt");
+      long eqTs = afterExpiryMs + 1000L;
+      check(poolSvc.recordStageClearForAccount(conn, 8101L, 9101L, eqTs).clears() == 4,
+          "Post-expiry clear after rejected rollbacks must still grant only +1");
+      verifySameMsWritesAndIdempotentReplay(svc, poolSvc, conn, 9101L, eqTs, inWindowOldMs);
+    }
+    verifyReopenedRollbackAndSameMsClaim(svc, poolSvc, url, 8101L, 9101L, afterExpiryMs + 1000L, inWindowOldMs);
+    System.out.println("[PASS] All write paths reject timestamp rollback across reopen; same-ms & replay intact");
+  }
+
+  private static void assertAllWritePathsRejectRollback(
+      ReturneeWishlistService svc,
+      ReturneeWishlistService poolSvc,
+      Connection conn,
+      long characterId,
+      long oldMs) {
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.setWishlist(conn, characterId, "Pool_Edge_A", 3, oldMs),
+        "setWishlist (same target) must reject timestamp rollback");
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.setWishlist(conn, characterId, "Pool_Edge_B", 3, oldMs),
+        "setWishlist (target switch) must reject timestamp rollback");
+    checkThrows(IllegalArgumentException.class,
+        () -> poolSvc.setWishlistForCharacter(conn, characterId, 1, 65, "Pool_Edge_B", oldMs),
+        "setWishlistForCharacter must reject timestamp rollback");
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.claimGuaranteedItem(conn, characterId, oldMs),
+        "claimGuaranteedItem must reject timestamp rollback");
+    checkThrows(IllegalArgumentException.class,
+        () -> svc.claimGuaranteedItemIdempotent(conn, characterId, "tok-rollback-" + oldMs, oldMs),
+        "claimGuaranteedItemIdempotent must reject timestamp rollback");
+  }
+
+  private static void verifySameMsWritesAndIdempotentReplay(
+      ReturneeWishlistService svc,
+      ReturneeWishlistService poolSvc,
+      Connection conn,
+      long characterId,
+      long eqTs,
+      long oldMs)
+      throws Exception {
+    check(svc.setWishlist(conn, characterId, "Pool_Edge_A", 3, eqTs).clears() == 4,
+        "Same-millisecond setWishlist must succeed and preserve clears");
+    check(poolSvc.setWishlistForCharacter(conn, characterId, 1, 65, "Pool_Edge_A", eqTs).clears() == 4,
+        "Same-millisecond setWishlistForCharacter must succeed");
+    var eqClaim = svc.claimGuaranteedItemIdempotent(conn, characterId, "tok-eq-claim", eqTs);
+    check(eqClaim.freshlyGranted() && eqClaim.claimedAtMs() == eqTs,
+        "Same-millisecond claimGuaranteedItemIdempotent must succeed");
+    check(svc.readStatus(conn, characterId).clears() == 0, "Claim must reset clears to 0");
+    var replay = svc.claimGuaranteedItemIdempotent(conn, characterId, "tok-eq-claim", oldMs);
+    check(!replay.freshlyGranted() && "Pool_Edge_A".equals(replay.itemId()) && replay.claimedAtMs() == eqTs,
+        "Idempotent replay with older nowMs must return original receipt without error");
+    check(readWishlistUpdatedAtMs(conn, characterId) == eqTs,
+        "Idempotent replay must not alter updated_at_ms");
+  }
+
+  private static void verifyReopenedRollbackAndSameMsClaim(
+      ReturneeWishlistService svc,
+      ReturneeWishlistService poolSvc,
+      String url,
+      long accountId,
+      long characterId,
+      long expectedPersistedTs,
+      long inWindowOldMs)
+      throws Exception {
+    try (Connection reopened = DriverManager.getConnection(url)) {
+      long persistedTs = readWishlistUpdatedAtMs(reopened, characterId);
+      check(persistedTs == expectedPersistedTs, "Persisted updated_at_ms must survive reopen");
+      assertAllWritePathsRejectRollback(svc, poolSvc, reopened, characterId, inWindowOldMs);
+      long t1 = persistedTs + 1000L;
+      poolSvc.recordStageClearForAccount(reopened, accountId, characterId, t1);
+      poolSvc.recordStageClearForAccount(reopened, accountId, characterId, t1 + 1000L);
+      var readyAgain = poolSvc.recordStageClearForAccount(reopened, accountId, characterId, t1 + 2000L);
+      check(readyAgain.clears() == 3 && readyAgain.guaranteedReady(),
+          "Three post-expiry clears must grant +1 each");
+      String legacyGranted = svc.claimGuaranteedItem(reopened, characterId, t1 + 2000L);
+      check("Pool_Edge_A".equals(legacyGranted), "Same-millisecond legacy claimGuaranteedItem must succeed");
+    }
+  }
+
+  private static long readWishlistUpdatedAtMs(Connection conn, long characterId) throws Exception {
+    try (var ps = conn.prepareStatement(
+        "SELECT updated_at_ms FROM p14_returnee_wishlist WHERE character_id = ?")) {
+      ps.setLong(1, characterId);
+      try (var rs = ps.executeQuery()) {
+        check(rs.next(), "Expected wishlist row for character " + characterId);
+        return rs.getLong(1);
+      }
+    }
   }
 
   private static void verifyReadOnlyZeroDdlAndLegacyMigration(
