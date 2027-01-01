@@ -447,7 +447,7 @@ public final class FairPlayValidatorRegression {
       for (int i = 0; i < perThread; i++) {
         var signal = damage(50_000 + workerId * 100 + i, 1_000);
         var decision =
-            engine.assess(10_000L + workerId * 100L + i, 50_000L + workerId * 100L + i, signal);
+            engine.assess(10_000L + workerId * 100L + i, 50_000L, signal);
         try (var conn = db.open()) {
           journal(conn, decision);
         }
@@ -554,14 +554,101 @@ public final class FairPlayValidatorRegression {
         check(verifyJournal(conn), "unmigrated v1 table verifies read-only");
         createJournal(conn);
         createJournal(conn); // idempotent second call
-        var decision = fresh().assess(43L, 1_500_000L, damage(50_000, 1_000));
+        var decision = fresh().assess(43L, 2_500_000L, damage(50_000, 1_000));
         journal(conn, decision);
         check(verifyJournal(conn), "mixed v1+v2 chain verifies after migration");
         var v2Row =
             AdminSupport.rows(conn, "SELECT at, digest_ver FROM p9_fairplay_evidence WHERE id=2")
                 .getFirst();
-        check(((Number) v2Row.get("at")).longValue() == 2_000_000L, "v2 write clamps monotonic at");
+        check(((Number) v2Row.get("at")).longValue() == 2_500_000L, "v2 write records advancing at");
         check(((Number) v2Row.get("digest_ver")).intValue() == 2, "v2 row records digest_ver=2");
+
+        boolean rollbackRejected = false;
+        try {
+          journal(conn, fresh().assess(44L, 1_500_000L, damage(50_000, 1_000)));
+        } catch (IllegalArgumentException expected) {
+          rollbackRejected = true;
+        }
+        check(rollbackRejected, "rollback timestamp write explicitly throws IllegalArgumentException");
+        check(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_evidence") == 2L,
+            "rejected rollback write does not append row");
+        check(verifyJournal(conn), "chain remains valid after rejected rollback write");
+      }
+
+      // 1b. Legacy 9-column JSON-embedded v2 table: read-only verify -> migrate -> append columnar v2 -> tamper detect
+      Path jsonV2Path = dir.resolve("json-embedded-v2.sqlite");
+      try (var db = new Database(jsonV2Path.toString());
+          var conn = db.open()) {
+        AdminSupport.update(
+            conn,
+            "CREATE TABLE p9_fairplay_evidence(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,"
+                + "owner INTEGER NOT NULL,category TEXT NOT NULL,score REAL NOT NULL,"
+                + "verdict TEXT NOT NULL,detail TEXT NOT NULL,previous TEXT NOT NULL,"
+                + "digest TEXT UNIQUE NOT NULL)");
+        String prev = "0".repeat(64);
+        Map<String, Object> legacyDetailMap = new LinkedHashMap<>();
+        legacyDetailMap.put("v", 2);
+        legacyDetailMap.put("observed", 50000.0);
+        legacyDetailMap.put("allowed", 1000.0);
+        legacyDetailMap.put("hard", true);
+        legacyDetailMap.put("weight", 100.0);
+        legacyDetailMap.put("account", "legacy_user");
+        legacyDetailMap.put("ip", "10.0.0.8");
+        legacyDetailMap.put("ban_id", 7L);
+        String legacyDetail = AdminSupport.json(legacyDetailMap);
+        String legacyDigest =
+            AdminSupport.sha(
+                AdminSupport.json(
+                    List.of(
+                        "v2", 2_000_000L, 51L, "DAMAGE", 100.0, "AUTO_SUSPEND", legacyDetail, prev)));
+        AdminSupport.update(
+            conn,
+            "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
+                + " VALUES(?,?,?,?,?,?,?,?)",
+            2_000_000L,
+            51L,
+            "DAMAGE",
+            100.0,
+            "AUTO_SUSPEND",
+            legacyDetail,
+            prev,
+            legacyDigest);
+        check(verifyJournal(conn), "unmigrated 9-col JSON-embedded v2 table verifies read-only");
+        createJournal(conn);
+        check(verifyJournal(conn), "migrated JSON-embedded v2 table verifies with default digest_ver=1");
+        journal(
+            conn,
+            fresh().assess(52L, 2_500_000L, damage(50_000, 1_000)),
+            "NewUser ",
+            "::ffff:10.0.0.9",
+            9L);
+        check(verifyJournal(conn), "mixed JSON-embedded v2 + columnar v2 chain verifies");
+        AdminSupport.update(conn, "DROP TRIGGER p9_evidence_no_UPDATE");
+        AdminSupport.update(
+            conn,
+            "UPDATE p9_fairplay_evidence SET detail=? WHERE id=1",
+            legacyDetail.replace("legacy_user", "tampered_user"));
+        check(!verifyJournal(conn), "tampered JSON-embedded v2 detail fails verifyJournal");
+      }
+
+      // 1c. Adversarial rollback sequence (1700000500000 -> 1000) explicitly rejects second write
+      Path adversarialRollbackPath = dir.resolve("adversarial-rollback.sqlite");
+      try (var db = new Database(adversarialRollbackPath.toString());
+          var conn = db.open()) {
+        createJournal(conn);
+        journal(conn, fresh().assess(61L, 1_700_000_500_000L, damage(50_000, 1_000)));
+        boolean threw = false;
+        try {
+          journal(conn, fresh().assess(62L, 1_000L, damage(50_000, 1_000)));
+        } catch (IllegalArgumentException expected) {
+          threw = true;
+        }
+        check(threw, "adversarial rollback 1700000500000 -> 1000 throws IllegalArgumentException");
+        check(
+            AdminSupport.scalar(conn, "SELECT COUNT(*) FROM p9_fairplay_evidence") == 1L,
+            "adversarial rollback leaves only first row");
+        check(verifyJournal(conn), "adversarial rollback table chain remains valid");
       }
 
       // 2. Backdated timestamp row (even with valid digest) must fail verifyJournal
