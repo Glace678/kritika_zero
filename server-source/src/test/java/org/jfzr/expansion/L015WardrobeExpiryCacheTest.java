@@ -34,6 +34,7 @@ public final class L015WardrobeExpiryCacheTest {
       testMissingSchemaFallback(work.resolve("missing-schema.db"));
       testExpiryCacheInvalidationAndRecomputation(work.resolve("cache-invalidation.db"));
       testClockJumpExpiredRecordForcesInvalidation(work.resolve("clock-jump.db"));
+      testFutureInjectedClockUnifiedCacheHit(work.resolve("future-clock.db"));
       System.out.println("PASS L015WardrobeExpiryCacheTest checks=" + checks);
     } finally {
       deleteTree(work);
@@ -295,10 +296,62 @@ public final class L015WardrobeExpiryCacheTest {
           clamped <= nowMs,
           "mergeExpiryEpochMs clamps to <= nowMs when cached timed instance is already expired");
 
-      var after = guard.computeWardrobeBreakdown(701L, "rev-1", Long.MAX_VALUE);
+      var after = guard.computeWardrobeBreakdown(701L, "rev-2", Long.MAX_VALUE);
       require(
           after.totalBonuses().isEmpty() && guard.recomputations() == 2,
-          "guard detects expired cached instance and recomputes empty bonuses");
+          "guard recomputes empty bonuses when cacheKey revision changes after DB mutation");
+    }
+  }
+
+  private static void testFutureInjectedClockUnifiedCacheHit(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      seedSchema(db);
+      long wallNowMs = System.currentTimeMillis();
+      long pastRelativeToInjectedMs = (wallNowMs / 1000L + 60L) * 1000L;
+      long futureClockMs = (wallNowMs / 1000L + 3600L) * 1000L;
+      long futureItemExpireMs = futureClockMs + 120_000L;
+
+      sql(
+          db,
+          "INSERT INTO game_character VALUES(801),(802)",
+          "INSERT INTO character_inventory VALUES"
+              + "(8001,801,0,-1,8001,0,1,'SoonExpiredAv',4,1,'RARE',100.0,0,'"
+              + SQLITE_UTC.format(Instant.ofEpochMilli(pastRelativeToInjectedMs))
+              + "'),"
+              + "(8002,802,0,-1,8002,0,2,'FutureClockAv',4,1,'RARE',100.0,0,'"
+              + SQLITE_UTC.format(Instant.ofEpochMilli(futureItemExpireMs))
+              + "')",
+          "INSERT INTO p3_worn(character_id,tab,slot,instance,visible) VALUES"
+              + "(801,1,0,8001,1),(802,1,0,8002,1)");
+
+      AtomicLong clock = new AtomicLong(futureClockMs);
+      var guard = new L015StatusCacheExpiryGuard(db, clock::get);
+
+      // Item 8001 is unexpired in SQLite wall-clock, but already expired under injected futureClockMs.
+      String first801 = guard.computeGuarded(801L, "rev-1", Long.MAX_VALUE, () -> "panel-801");
+      String second801 = guard.computeGuarded(801L, "rev-1", Long.MAX_VALUE, () -> "panel-801-new");
+      require("panel-801".equals(first801) && "panel-801".equals(second801), "cached value reused");
+      require(
+          guard.cacheHits() == 1 && guard.recomputations() == 1,
+          "injected future clock hits cache once and recomputes once for identical cacheKey");
+
+      // Item 8002 expires at futureClockMs + 120s: hits before expiry and recomputes after expiry.
+      String first802 = guard.computeGuarded(802L, "rev-1", Long.MAX_VALUE, () -> "panel-802-v1");
+      String second802 = guard.computeGuarded(802L, "rev-1", Long.MAX_VALUE, () -> "panel-802-v2");
+      require("panel-802-v1".equals(first802) && "panel-802-v1".equals(second802), "802 cache hit");
+      require(
+          guard.cacheHits() == 2 && guard.recomputations() == 2,
+          "future item hits cache once under injected future clock");
+      require(
+          Math.abs(guard.cachedExpiresAtEpochMs(802L) - futureItemExpireMs) <= 1000L,
+          "cached expiry matches futureItemExpireMs");
+
+      clock.set(futureItemExpireMs + 1000L);
+      String third802 = guard.computeGuarded(802L, "rev-1", Long.MAX_VALUE, () -> "panel-802-v3");
+      require("panel-802-v3".equals(third802), "recomputes once injected clock passes expiry");
+      require(
+          guard.cacheHits() == 2 && guard.recomputations() == 3,
+          "post-expiry call increments recomputations without false hit");
     }
   }
 

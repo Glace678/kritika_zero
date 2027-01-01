@@ -29,6 +29,7 @@ public final class L015AppearanceBroadcastCodec {
   public static final int TAG_AVATAR_SET_VISUAL_EFFECT_INFOS =
       OpcodeHash.hash16("AvatarSetVisualEffectInfos");
   public static final int TAG_CHANNEL_COLORS = OpcodeHash.hash16("ChannelColors");
+  public static final int MAX_DYE_CHANNELS = 16;
 
   private L015AppearanceBroadcastCodec() {}
 
@@ -254,7 +255,7 @@ public final class L015AppearanceBroadcastCodec {
     }
     int maxChannel = -1;
     for (Integer channel : channels.keySet()) {
-      if (channel != null && channel > maxChannel) {
+      if (channel != null && channel >= 0 && channel < MAX_DYE_CHANNELS && channel > maxChannel) {
         maxChannel = channel;
       }
     }
@@ -263,7 +264,8 @@ public final class L015AppearanceBroadcastCodec {
     }
     List<RgbaColor> result = new ArrayList<>(maxChannel + 1);
     for (int channel = 0; channel <= maxChannel; channel++) {
-      int colorIndex = channels.getOrDefault(channel, 0);
+      Integer rawColorIndex = channels.get(channel);
+      int colorIndex = rawColorIndex == null ? 0 : rawColorIndex;
       result.add(toRgbaColor(paletteCatalog, colorIndex));
     }
     return List.copyOf(result);

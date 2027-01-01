@@ -87,7 +87,7 @@ public final class L015AppearanceSyncCodec {
           encodeChangeAppearanceReply(
               0,
               active.registerType(),
-              true,
+              active.active(),
               targetSerial,
               active.appearanceId(),
               active.expiresAt(),

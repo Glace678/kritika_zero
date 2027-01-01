@@ -48,6 +48,7 @@ public final class L015AppearanceAoiBroadcastTest {
   public static void main(String[] args) throws Exception {
     verifyVisibleAvatarCodecRoundTrip();
     verifyEquipmentCodecRoundTrip();
+    verifyResolveColorsChannelCap();
     verifySafeAoiNeighborFilterIsolation();
     verifyEndToEndCoordination();
     System.out.println(
@@ -225,6 +226,41 @@ public final class L015AppearanceAoiBroadcastTest {
     check(reader.u16() == 14652, "AvatarSetVisualEffectInfos array tag == 14652");
     check(reader.u32() == 0L, "AvatarSetVisualEffectInfos count == 0");
     check(reader.remaining() == 0, "0xA68F must have zero trailing bytes");
+  }
+
+  private static void verifyResolveColorsChannelCap() {
+    Map<Integer, List<Float>> palette =
+        Map.of(
+            0, List.of(1.0f, 1.0f, 1.0f, 1.0f),
+            1, List.of(0.25f, 0.5f, 0.75f, 1.0f),
+            2, List.of(1.0f, 0.0f, 0.5f, 1.0f));
+
+    List<RgbaColor> normal =
+        L015AppearanceBroadcastCodec.resolveColors(palette, Map.of(0, 1, 2, 2));
+    check(normal.size() == 3, "normal channels 0..2 produce 3 entries");
+    check(Float.compare(normal.get(0).r(), 0.25f) == 0, "normal channel 0 color");
+    check(Float.compare(normal.get(1).r(), 1.0f) == 0, "normal channel 1 default color");
+    check(Float.compare(normal.get(2).b(), 0.5f) == 0, "normal channel 2 color");
+
+    List<RgbaColor> hugeOnly =
+        L015AppearanceBroadcastCodec.resolveColors(palette, Map.of(100000, 1, -1, 2));
+    check(hugeOnly.isEmpty(), "out-of-range channel 100000 and negative channel -1 return empty");
+    check(
+        hugeOnly.size() <= L015AppearanceBroadcastCodec.MAX_DYE_CHANNELS,
+        "huge channel result never exceeds MAX_DYE_CHANNELS");
+
+    List<RgbaColor> mixed =
+        L015AppearanceBroadcastCodec.resolveColors(
+            palette, Map.of(-3, 2, 0, 1, 100000, 2, L015AppearanceBroadcastCodec.MAX_DYE_CHANNELS, 2));
+    check(mixed.size() == 1, "mixed valid and out-of-range channels keep only valid range");
+    check(Float.compare(mixed.get(0).r(), 0.25f) == 0, "valid channel 0 preserved");
+
+    List<RgbaColor> atBoundary =
+        L015AppearanceBroadcastCodec.resolveColors(
+            palette, Map.of(L015AppearanceBroadcastCodec.MAX_DYE_CHANNELS - 1, 2));
+    check(
+        atBoundary.size() == L015AppearanceBroadcastCodec.MAX_DYE_CHANNELS,
+        "max valid channel index allocates exactly MAX_DYE_CHANNELS entries");
   }
 
   private static Session makeSession(

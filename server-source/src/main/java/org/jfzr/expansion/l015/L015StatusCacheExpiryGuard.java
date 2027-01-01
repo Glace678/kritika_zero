@@ -40,8 +40,14 @@ public final class L015StatusCacheExpiryGuard {
 
   public static long mergeExpiryEpochMs(
       Database db, long characterId, long legacyExpiryEpochMs) throws SQLException {
+    return mergeExpiryEpochMs(db, characterId, legacyExpiryEpochMs, System.currentTimeMillis());
+  }
+
+  public static long mergeExpiryEpochMs(
+      Database db, long characterId, long legacyExpiryEpochMs, long nowEpochMs)
+      throws SQLException {
     long wornExpiryMs =
-        L015WardrobeExpiryDeadlineProvider.earliestWornBonusExpiryMs(db, characterId);
+        L015WardrobeExpiryDeadlineProvider.earliestWornBonusExpiryMs(db, characterId, nowEpochMs);
     return Math.min(legacyExpiryEpochMs, wornExpiryMs);
   }
 
@@ -52,9 +58,9 @@ public final class L015StatusCacheExpiryGuard {
       Set<Long> cachedTimedWornInstances,
       long nowEpochMs)
       throws SQLException {
-    long merged = mergeExpiryEpochMs(db, characterId, legacyExpiryEpochMs);
+    long merged = mergeExpiryEpochMs(db, characterId, legacyExpiryEpochMs, nowEpochMs);
     if (L015WardrobeExpiryDeadlineProvider.hasExpiredWornBonusInstance(
-        db, characterId, cachedTimedWornInstances)) {
+        db, characterId, cachedTimedWornInstances, nowEpochMs)) {
       return Math.min(merged, nowEpochMs);
     }
     return merged;
@@ -72,13 +78,13 @@ public final class L015StatusCacheExpiryGuard {
 
     long nowMs = clockMs.getAsLong();
     CachedEntry existing = cache.get(characterId);
-    if (isEntryValid(characterId, cacheKey, existing, nowMs)) {
+    if (isEntryValid(cacheKey, existing, nowMs)) {
       cacheHits++;
       return (T) existing.value();
     }
 
     Set<Long> activeTimed =
-        L015WardrobeExpiryDeadlineProvider.activeTimedWornBonusInstances(db, characterId);
+        L015WardrobeExpiryDeadlineProvider.activeTimedWornBonusInstances(db, characterId, nowMs);
     T freshValue = loader.call();
     long expiresAt =
         mergeExpiryEpochMs(db, characterId, legacyExpiryEpochMs, activeTimed, nowMs);
@@ -113,13 +119,8 @@ public final class L015StatusCacheExpiryGuard {
     cache.remove(characterId);
   }
 
-  private boolean isEntryValid(
-      long characterId, Object cacheKey, CachedEntry entry, long nowMs) throws SQLException {
-    if (entry == null || !entry.cacheKey().equals(cacheKey) || nowMs >= entry.expiresAtEpochMs()) {
-      return false;
-    }
-    return !L015WardrobeExpiryDeadlineProvider.hasExpiredWornBonusInstance(
-        db, characterId, entry.timedWornInstances());
+  private boolean isEntryValid(Object cacheKey, CachedEntry entry, long nowMs) {
+    return entry != null && entry.cacheKey().equals(cacheKey) && nowMs < entry.expiresAtEpochMs();
   }
 
   private void putEntry(long characterId, CachedEntry entry) {
