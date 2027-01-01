@@ -865,13 +865,13 @@ public final class PartyRuntimeService implements AutoCloseable {
     state.dungeonSync.removeListener(listener);
   }
 
-  boolean hasWorkForObserver() {
+  public boolean hasWorkForObserver() {
     if (state.dungeonSync.hasAnyActiveRun()) {
       return true;
     }
     synchronized (state) {
       for (MutableParty p : state.parties.values()) {
-        if (p.enterWaiting) {
+        if (p.enterWaiting || !p.disconnectedMembers.isEmpty()) {
           return true;
         }
       }
