@@ -36,38 +36,6 @@ from l113_hypergraph_lp import HypergraphSolution, find_hypergraph_arbitrage
 SPFA_TOL = 1e-9
 
 
-def _extract_predecessor_cycle(
-    start_node: str,
-    pred_node: dict[str, str | None],
-    pred_edge: dict[str, RateEdge | None],
-    max_steps: int,
-) -> list[RateEdge] | None:
-    cursor: str | None = start_node
-    for _ in range(max_steps):
-        if cursor is None:
-            return None
-        cursor = pred_node.get(cursor)
-    if cursor is None:
-        return None
-    anchor = cursor
-    edges_rev: list[RateEdge] = []
-    seen: set[str] = set()
-    while True:
-        edge = pred_edge.get(cursor)
-        prev = pred_node.get(cursor)
-        if edge is None or prev is None:
-            return None
-        edges_rev.append(edge)
-        seen.add(cursor)
-        cursor = prev
-        if cursor == anchor:
-            break
-        if cursor in seen or len(edges_rev) > max_steps + 2:
-            return None
-    edges_rev.reverse()
-    return _rotate_cycle_to_gold(edges_rev)
-
-
 def _rotate_cycle_to_gold(edges: list[RateEdge]) -> list[RateEdge]:
     for idx, edge in enumerate(edges):
         if edge.from_node == NODE_GOLD:
@@ -75,8 +43,66 @@ def _rotate_cycle_to_gold(edges: list[RateEdge]) -> list[RateEdge]:
     return edges
 
 
+def _collect_cycle_edges(
+    cycle_nodes: list[str],
+    pred_edge: dict[str, RateEdge | None],
+) -> list[RateEdge] | None:
+    edges_rev: list[RateEdge] = []
+    for node in cycle_nodes:
+        edge = pred_edge.get(node)
+        if edge is None:
+            return None
+        edges_rev.append(edge)
+    edges_rev.reverse()
+    return _rotate_cycle_to_gold(edges_rev)
+
+
+def _find_predecessor_cycle(
+    nodes: tuple[str, ...],
+    pred_node: dict[str, str | None],
+    pred_edge: dict[str, RateEdge | None],
+) -> list[RateEdge] | None:
+    state: dict[str, int] = {}
+    for start in nodes:
+        if state.get(start, 0) != 0:
+            continue
+        path: list[str] = []
+        cursor: str | None = start
+        while cursor is not None and state.get(cursor, 0) == 0:
+            state[cursor] = 1
+            path.append(cursor)
+            cursor = pred_node.get(cursor)
+        if cursor is not None and state.get(cursor) == 1:
+            cycle = _collect_cycle_edges(path[path.index(cursor) :], pred_edge)
+            if cycle is not None and _cycle_weight(cycle) < -SPFA_TOL:
+                return cycle
+        for node in path:
+            state[node] = 2
+    return None
+
+
+def _check_short_cycle(
+    u: str,
+    v: str,
+    edge: RateEdge,
+    pred_node: dict[str, str | None],
+    pred_edge: dict[str, RateEdge | None],
+) -> list[RateEdge] | None:
+    if u == v:
+        cycle = [edge]
+    elif pred_node.get(u) == v:
+        back_edge = pred_edge.get(u)
+        if back_edge is None:
+            return None
+        cycle = _rotate_cycle_to_gold([back_edge, edge])
+    else:
+        return None
+    return cycle if _cycle_weight(cycle) < -SPFA_TOL else None
+
+
 def _relax_spfa_neighbors(
     u: str,
+    nodes: tuple[str, ...],
     adj: dict[str, list[tuple[RateEdge, float]]],
     dist: dict[str, float],
     pred_node: dict[str, str | None],
@@ -85,25 +111,30 @@ def _relax_spfa_neighbors(
     counts: dict[str, int],
     queue: deque[str],
     limit: int,
-) -> list[RateEdge] | None:
+) -> tuple[list[RateEdge] | None, int]:
     du = dist[u]
+    relaxed = 0
     for edge, weight in adj.get(u, ()):
         v = edge.to_node
         cand = du + weight
         if cand >= dist[v] - SPFA_TOL:
             continue
+        short_cycle = _check_short_cycle(u, v, edge, pred_node, pred_edge)
+        if short_cycle is not None:
+            return short_cycle, relaxed + 1
         dist[v] = cand
         pred_node[v] = u
         pred_edge[v] = edge
+        relaxed += 1
         counts[v] += 1
         if counts[v] >= limit:
-            cycle = _extract_predecessor_cycle(v, pred_node, pred_edge, limit)
-            if cycle is not None and _cycle_weight(cycle) < -SPFA_TOL:
-                return cycle
+            cycle = _find_predecessor_cycle(nodes, pred_node, pred_edge)
+            if cycle is not None:
+                return cycle, relaxed
         if v not in in_queue:
             in_queue.add(v)
             queue.append(v)
-    return None
+    return None, relaxed
 
 
 def _run_single_spfa(
@@ -121,14 +152,23 @@ def _run_single_spfa(
     counts: dict[str, int] = {node: 0 for node in nodes}
     queue: deque[str] = deque(nodes)
     limit = len(nodes)
+    check_interval = max(limit, 64)
+    next_check = check_interval
+    relax_ops = 0
     while queue:
         u = queue.popleft()
         in_queue.discard(u)
-        cycle = _relax_spfa_neighbors(
-            u, adj, dist, pred_node, pred_edge, in_queue, counts, queue, limit
+        cycle, relaxed = _relax_spfa_neighbors(
+            u, nodes, adj, dist, pred_node, pred_edge, in_queue, counts, queue, limit
         )
         if cycle is not None:
             return cycle
+        relax_ops += relaxed
+        if relax_ops >= next_check:
+            cycle = _find_predecessor_cycle(nodes, pred_node, pred_edge)
+            if cycle is not None:
+                return cycle
+            next_check = relax_ops + check_interval
     return None
 
 
