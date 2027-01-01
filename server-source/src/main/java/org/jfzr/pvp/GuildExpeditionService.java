@@ -43,6 +43,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.world.zenithboss.WorldBossQueries;
 
 public final class GuildExpeditionService {
   public static final int OP_MY_STAGE_RECORDS = 0x1E19;
@@ -82,6 +83,7 @@ public final class GuildExpeditionService {
   public static final int OP_GET_GUILD_BOSS_INFOS = 0x9186;
   public static final int OP_IS_BOSS_STAGE_STARTABLE = 0x99F7;
   public static final int OP_GET_GUILD_BOSS_REWARD_INFO = 0xF67E;
+  public static final int S2C_REWARD_GUILD_BOSS = 0x5AED;
 
   public static final Set<Integer> SUPPORTED_OPCODES = Set.of(
       OP_MY_STAGE_RECORDS, OP_MY_RANK_LIST, OP_MY_RANK_INFO,
@@ -903,6 +905,8 @@ public final class GuildExpeditionService {
     String account = session != null && session.account() != null ? session.account() : "";
     overrides.put("Result", 0);
     overrides.put("PlayerId", account);
+    byte[] rawBody = packet.body();
+    byte[] body = normalizeNativePayload(packet);
     if (op == OP_MY_STAGE_RECORDS) {
       fillMyStageRecordList(dao, characterId, overrides);
       return;
@@ -916,7 +920,7 @@ public final class GuildExpeditionService {
       return;
     }
     if (op == OP_STAGE_TOP_RECORDS) {
-      fillStageTopRecordList(dao, packet, overrides);
+      fillStageTopRecordList(dao, body, overrides);
       return;
     }
     if (op == OP_CLEAR_INFO || op == OP_TOP_RANK_LIST) {
@@ -928,11 +932,9 @@ public final class GuildExpeditionService {
       return;
     }
     if (GUILD_BOSS_OPCODES.contains(op)) {
-      handleGuildBossPacket(dao, characterId, session, packet, overrides);
+      handleGuildBossPacket(dao, characterId, session, op, body, overrides);
       return;
     }
-    byte[] rawBody = packet.body();
-    byte[] body = normalizeNativePayload(packet);
     if (op == OP_GUILD_WITHDRAW_SIEGE) {
       handleWithdrawSiegeZone(dao, characterId, body, overrides);
       return;
@@ -1251,8 +1253,8 @@ public final class GuildExpeditionService {
   }
 
   private static void fillStageTopRecordList(
-      P12WaveStateDao dao, Packet packet, Map<String, Object> overrides) {
-    int stageHash = readStageHash(packet);
+      P12WaveStateDao dao, byte[] body, Map<String, Object> overrides) {
+    int stageHash = readStageHash(body);
     overrides.put("StageHash", stageHash);
     overrides.put("TopRecordList", ContainerPayload.arrayOf(List.of(), RANK_INFO_TYPE16));
     overrides.put("UpdatedTime", 0L);
@@ -1436,8 +1438,7 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static int readStageHash(Packet packet) {
-    byte[] body = packet.body();
+  private static int readStageHash(byte[] body) {
     if (body == null || body.length < 4) {
       return 0;
     }
@@ -3294,12 +3295,12 @@ public final class GuildExpeditionService {
   }
 
   private static void handleGuildBossPacket(
-      P12WaveStateDao dao, int characterId, Session session, Packet packet,
+      P12WaveStateDao dao, int characterId, Session session, int opcode, byte[] body,
       Map<String, Object> overrides) {
     long nowMs = System.currentTimeMillis();
-    switch (packet.opcode()) {
+    switch (opcode) {
       case OP_SUMMON_GUILD_BOSS ->
-          handleSummonGuildBoss(dao, characterId, packet.body(), nowMs, overrides);
+          handleSummonGuildBoss(dao, characterId, body, nowMs, overrides);
       case OP_GET_GUILD_BOSS_INFOS ->
           handleGetGuildBossInfos(dao, characterId, nowMs, overrides);
       case OP_IS_BOSS_STAGE_STARTABLE ->
@@ -3309,7 +3310,7 @@ public final class GuildExpeditionService {
       case OP_GET_GUILD_BOSS_REWARD_INFO ->
           handleGetGuildBossRewardInfo(dao, characterId, overrides);
       case OP_REWARD_GUILD_BOSS ->
-          handleRewardGuildBoss(dao, characterId, packet.body(), nowMs, overrides);
+          handleRewardGuildBoss(dao, characterId, body, nowMs, overrides);
       default -> overrides.put("Result", 1);
     }
   }
@@ -3516,7 +3517,6 @@ public final class GuildExpeditionService {
       return;
     }
     overrides.put("Result", 1);
-    overrides.put("zenith.suppressUnresolvedReply", true);
   }
 
   private static void handleGetGuildBossRewardInfo(
@@ -3607,13 +3607,35 @@ public final class GuildExpeditionService {
     }
     if (claimed) {
       overrides.put("Result", 0);
+      appendPushPacket(overrides,
+          P12BinaryWireCodec.encodeS2c(S2C_REWARD_GUILD_BOSS, Map.of("Result", 0)));
       if (syncedGuildId[0] > 0L) {
         GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
       }
       return;
     }
     overrides.put("Result", 1);
-    overrides.put("zenith.suppressUnresolvedReply", true);
+    appendPushPacket(overrides,
+        P12BinaryWireCodec.encodeS2c(S2C_REWARD_GUILD_BOSS, Map.of("Result", 1)));
+  }
+
+  private static void appendPushPacket(Map<String, Object> overrides, Packet pushPacket) {
+    if (overrides == null || pushPacket == null) {
+      return;
+    }
+    Object existing = overrides.get(WorldBossQueries.PUSH_PACKETS_KEY);
+    if (existing instanceof List<?> current) {
+      List<Packet> combined = new ArrayList<>(current.size() + 1);
+      for (Object item : current) {
+        if (item instanceof Packet packet) {
+          combined.add(packet);
+        }
+      }
+      combined.add(pushPacket);
+      overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, combined);
+      return;
+    }
+    overrides.put(WorldBossQueries.PUSH_PACKETS_KEY, List.of(pushPacket));
   }
 
   private static long[] loadMemberBossProgress(Connection conn, int guildId, int characterId)
