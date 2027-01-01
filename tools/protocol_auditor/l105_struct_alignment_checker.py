@@ -843,6 +843,55 @@ def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def _run_baseline_cli(args: argparse.Namespace, repo_root: pathlib.Path) -> int:
+    auditor_dir = str(pathlib.Path(__file__).resolve().parent)
+    if auditor_dir not in sys.path:
+        sys.path.insert(0, auditor_dir)
+    from l105_baseline_gate import (
+        BaselineFormatError,
+        format_gate_summary,
+        run_baseline_check,
+        run_baseline_update,
+    )
+
+    if args.check_baseline and args.update_baseline:
+        print(
+            "[L105-GATE] Error: --check-baseline and --update-baseline are mutually exclusive.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        if args.update_baseline:
+            exit_code, report = run_baseline_update(
+                repo_root=repo_root,
+                baseline_path=pathlib.Path(args.update_baseline),
+                allow_expansion=args.allow_baseline_expansion,
+            )
+            if exit_code != 0:
+                print(
+                    "[L105-GATE] Refused to expand baseline without --allow-baseline-expansion.",
+                    file=sys.stderr,
+                )
+        else:
+            exit_code, report = run_baseline_check(
+                repo_root=repo_root,
+                baseline_path=pathlib.Path(args.check_baseline),
+                strict_ratchet=args.strict_ratchet,
+            )
+    except BaselineFormatError as exc:
+        print(f"[L105-GATE] Baseline error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json_out:
+        out_path = pathlib.Path(args.json_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    print(format_gate_summary(report))
+    return exit_code
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Pure-stdlib L105 cross-ABI struct alignment, endianness, and padding checker."
@@ -854,9 +903,32 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit non-zero if any schema or Java static audit finding is detected.",
     )
+    parser.add_argument(
+        "--check-baseline",
+        default="",
+        help="Path to single-file L105 ABI baseline JSON for ratchet differential gating.",
+    )
+    parser.add_argument(
+        "--strict-ratchet",
+        action="store_true",
+        help="With --check-baseline, also exit non-zero if resolved legacy items remain in baseline.",
+    )
+    parser.add_argument(
+        "--update-baseline",
+        default="",
+        help="Path to L105 ABI baseline JSON to tighten/update from current repository scan.",
+    )
+    parser.add_argument(
+        "--allow-baseline-expansion",
+        action="store_true",
+        help="With --update-baseline, allow adding new findings/slots or changing layout hashes.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = pathlib.Path(args.repo).resolve()
+    if args.check_baseline or args.update_baseline:
+        return _run_baseline_cli(args, repo_root)
+
     report = run_repository_audit(repo_root)
 
     if args.json_out:

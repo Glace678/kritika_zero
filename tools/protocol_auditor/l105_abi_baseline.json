@@ -1,0 +1,915 @@
+{
+  "schema_version": "1.0",
+  "baseline_commit": "c76e293b7c4418ee9f28afb345869eede2877633",
+  "xray_layout_hashes": {
+    "xml_protocols": {
+      "xml:opcode:10406": "8219be0e78d626e2a826338b0e195892148a241662ff0d07fb0281ab363a2793",
+      "xml:opcode:1043": "b19abca149fd3325465374ef30a687de09c2cebac1387023275a027dec670a14",
+      "xml:opcode:105": "1bb428bfe04c7f34060d55a3368b8f26624517e553e3b9d24215d318a65e6ab8",
+      "xml:opcode:10534": "048b8efca94811584824e1b18ef362636131040bfe79f5311553502e26afed69",
+      "xml:opcode:10667": "cd3791f60351d8213c2f137c9606139ecb6b40d93af07e7b50661d0ca6166254",
+      "xml:opcode:11111": "24b1027cf3768c77565cb00c83a05e1b2675d2606e6ab011956c5e6f3ee6fcb4",
+      "xml:opcode:11186": "61229bbe3dff6bdbb1f23fd1920fcf58593945197701f7b071c91351fa08056b",
+      "xml:opcode:11708": "99cda244cb4902f48ad85c3d9b947388cabedf8b2c69b0f0f554500604ac2fcf",
+      "xml:opcode:12378": "da3bb8ed47f5cbbe45879a3fe04efe64a687bfd79549f4d01b6255c6723bb371",
+      "xml:opcode:1477": "534915568446673a49ebcffa3797a8e329a95f355720bc55448f2266740426cc",
+      "xml:opcode:15240": "bb32eb18c8824b795472f7cf6466ea0b53513b9bce5ca57f2837f43942e69c1b",
+      "xml:opcode:15433": "0212ebfbe05436f6d38867b0e394bf3b22b3e28035f345e7f9b5d8377afc7483",
+      "xml:opcode:15742": "6484d792a5344e742722703d0bddf9cf79796d34476154b5a09b732a62e81d08",
+      "xml:opcode:16337": "e32a12140596d444ec7c83de8943934f40c88df0990cfe5d93c9ffcd5caf5815",
+      "xml:opcode:16849": "bba55b6389b81ebd03649c47f96a8d16610ad296a0131d336bdc20bed7c94b08",
+      "xml:opcode:16947": "0752124b7c68778dae3db35764b5628b264d44f48613889b2f92621510163ea0",
+      "xml:opcode:17682": "8cb1e9d90ccaa3afa76ee77eb714460e111906cd67a3c80978f6b91e48931d51",
+      "xml:opcode:17921": "1f0399b94aa3a443be84337654384fc498d08f93f1349cf0cc29a3b59d3138a2",
+      "xml:opcode:20024": "70ec255ef876199fa24f7413ab2e4c26d4ccb561a0a703aebcbd2cddc32bbff4",
+      "xml:opcode:20065": "2aece39af4c85095ef11c8aaefffbeea6f1d27386b017073bba42a927789032c",
+      "xml:opcode:2038": "bf8e8e1046f5cecbbcf10ddb1220009de753130b255a8be8d040c6421ba387fd",
+      "xml:opcode:20597": "a94cb6aa763aa5c7555aa8d6ad0df54860679521fe30db5b5a5a671cae5bf30a",
+      "xml:opcode:21494": "d85a1f02ddd3a3f66c2a98867f0b798acccb8b595f7567794f6856ea888912df",
+      "xml:opcode:2151": "ecea483670b091a80f64fd538cb94ca7ff86dad5d74ff1df621252d07a8ef107",
+      "xml:opcode:21743": "7b026c8fd6c2a99061286350164550fefcfc8c217abe28baf67053bdcbeba15e",
+      "xml:opcode:2240": "ca9e02fdc81085d34221ea89c87f019a2d41bce4a84111147a6b5804619f5fd5",
+      "xml:opcode:22454": "600a0e4c23e50d2d0c03032442cd2effc2846c1dd00a50573132c534e54cd174",
+      "xml:opcode:2300": "14071df62b7e3bdd73284eb7fe77dc860c95c9897245217f098c11c02ae0f28f",
+      "xml:opcode:23493": "dea3c5fb1232c9bb4499acafd7f9d6c0de3455c2137e98b4d172e7bf4e1e58e7",
+      "xml:opcode:23943": "1d83342f621b5900760752f77a4bfba9c3001d51b1f791205a1cd43d93999099",
+      "xml:opcode:25271": "ab6071dcf414b6677df9e31e289735776577ae24ef42a7de42dcf39f95d3f0ce",
+      "xml:opcode:25570": "8beca1a6e1d5421addb1634ad5c9e540389efbb7d2a33dd6b571849d10010a00",
+      "xml:opcode:27309": "013f235af8b4eaa5a9206b22f0b606c26ca67a4fd9f0af8c223ebe9cd8c69cff",
+      "xml:opcode:2862": "dc09fddf9939cea1dd3ed8181da2db3a4c7c3fc4ef0984b20b691cdb9ec974e1",
+      "xml:opcode:28780": "4c9201d27e86a36f55a04d85632cf96c0089a369e884af92d9f36471dd1fe774",
+      "xml:opcode:29539": "722cca32f4a7ac3ed10ca61fd6c75ed89786b4f2b841c890ee008949313730de",
+      "xml:opcode:29650": "680bfe5a496e721e9f30423518519035a84a25191cc66eb0c832bed9251d5538",
+      "xml:opcode:29843": "13b715747b0260a28c8967f41fac10eaedded328b1ed1e80f1cb907443fe59fa",
+      "xml:opcode:3064": "c97a1ac22465838103ec7a8af16e5f4668723f0a01303b79b562d8a200c6dace",
+      "xml:opcode:30711": "d203f1a900272214b15e43f031004fbac25aa50bc7bd7f3776b6e240675aa566",
+      "xml:opcode:3088": "ab587c3bb3923ef7b31dc1ffb2c03c487d597aa92c46da6b36692617906d5be1",
+      "xml:opcode:32568": "a51ac73beef705e97707b85d6a19027f089492d083ccacc3445b156fae09041f",
+      "xml:opcode:33322": "27c5668c99a5a3a60c491ca9aaf1785fd2335c059ffa83aae410a4e5b077e06a",
+      "xml:opcode:33814": "704f8334b09d9e83d5adc268874956419994b9b38af03da3a73a548ea823d536",
+      "xml:opcode:33899": "2dc2ca7346b29d33c8116b829e804b816c01f82fdde31a47d8dbe0d84f543b79",
+      "xml:opcode:34327": "e625e91938543935e5b1099d5d611c75ee3826d656168bbc8365dcece99eb8bf",
+      "xml:opcode:35471": "821e580cac9b2010d04ebda8f8485bc1c31360f37451e9f1752c49406d552c4a",
+      "xml:opcode:35515": "2490551dea0dad2b764205460e1f79466bc2fdc27eac7d42bc73391e48fc196a",
+      "xml:opcode:36220": "b84e5c9c1db84d31c818f07476b1ba4331df449d23240ea393f0faeb1d0df447",
+      "xml:opcode:36917": "ffa018ca6006eee5fbd20af8b353dd943d072902c2df958426ddf029e94994d5",
+      "xml:opcode:36974": "d8f44d9c57dadcab4f4cc4838a3a68e03f7ab40e23a4800a66ff6c88b07f64d0",
+      "xml:opcode:36990": "3d6a3024196b3abf00fd481bded4bce9f2b1c1cc07033fc57825ad1271aa6fad",
+      "xml:opcode:38089": "6afe769a336e6119e506b0b067465a537343f471b4185ae72c7411b5c425a983",
+      "xml:opcode:38355": "c1b6f12790802d0561dbc99bea21a503ab641751c4bcbba13943b6cf0b901bc4",
+      "xml:opcode:38903": "995fbaead9d1cc20b6d9aacaf3b3ee558e676b00964f3e0a211b551e0e7176a1",
+      "xml:opcode:39432": "0133b57fa8cb3ff7663ea7ca0617503b1274a3d272c7e0d4d27822acd5efb527",
+      "xml:opcode:39455": "3f3950a94a46bc552ac4378a9419cc7a2dd6312eb7967adcb88b665a15a86ccb",
+      "xml:opcode:39954": "4039438ac403edbf75c73073b8d4d90ee0dff79ed34bac3cc2f56a62014c9879",
+      "xml:opcode:40659": "b0bed8e8e86b56a92f428faaf1ea6d57d3c5d9fe5f415f9e103c6ee2e6757fd4",
+      "xml:opcode:40826": "efd4a100886222537c3308912f052a916364280954d3a0cc2740d86ef19698e4",
+      "xml:opcode:42021": "30945b1a75e08e1f2da412857b188f84d94feca6b2db70a000d2241c054c960c",
+      "xml:opcode:42575": "dadc00258de90f34a97489d5d653b9a25567e9dd6c02e32bef4f66d32580a070",
+      "xml:opcode:42893": "4c36fa1d12e9061da09482ebb032b011c93b01a1af5a6d947479d30700befcfa",
+      "xml:opcode:43011": "7ec3d3b043010ddc0dc78f77abc76081aeb3c6a9e29faa8589bfd70188914af6",
+      "xml:opcode:44644": "5621249251924c0be058cff6c9d1d2a0cbce6c7f424d6986701d0cc0e4a0cade",
+      "xml:opcode:45706": "d7dddbf2b1d62bf5ad68151bda8e9273624f49f8002f588c26bef39e14ada8e2",
+      "xml:opcode:46965": "2a30599253270216bc4fdfd8c371dff28c8a398e97849835108434748e03db84",
+      "xml:opcode:47950": "dc08ecb62da8cb9c10c0c07950353c109d77bc6993390f3dfe0f33ca97518d95",
+      "xml:opcode:47998": "3552d0404cbaa70000bc323657cdda1b29620000e3cd61cd95db0be12dc03576",
+      "xml:opcode:48871": "02be84216e72369ee14f5ce6c033c187ac544e4288a03525837121cb122e5a12",
+      "xml:opcode:49034": "41406cf28e5573d7f37f701778b7a9f026f986b7358d477f9436ffd4726d85e0",
+      "xml:opcode:49107": "b84cfdbc953e2f6653e14394fd5cf2b326c03ba05a8c9693cd4cd91a6710ce88",
+      "xml:opcode:49409": "5a283aa4a4fcfce325159d026f46d86b90e3bec3ef2f24efeaf0c1035bd58925",
+      "xml:opcode:49868": "04d6723363918c3cc6582e14a52b85b28f3b7ce869f44ef5187a3f42fd72bcc1",
+      "xml:opcode:50624": "fde1d335e1f07e06b6e11cf2a35635402ed9cfab2ef58df3ca0b46604d8f950c",
+      "xml:opcode:50932": "ff3b921b015cf10c00dec8cd07c6542e0d0db837fed07e758fcba95f4d2ccb78",
+      "xml:opcode:5132": "0cf303e199f3710beef562284d96807e2104cd825057244bbbea4921349466bd",
+      "xml:opcode:51473": "66f76bdce5b8fcfb85bd9a83c403783d058cb399fe4c65cd7caac8ddfa837342",
+      "xml:opcode:53314": "d7ccb6b490fa181ab0fb076c1a6b8a0518d47d9b3415a31eb0913fb11f39f7c2",
+      "xml:opcode:5389": "7d7121ac700f69b063d8c7860b525f79872333b9c7cc59d92d717a666a96ace0",
+      "xml:opcode:54262": "fcad458c9b8f26bef1264d36377c7e644b202eae7808866a225be434624fcc24",
+      "xml:opcode:54275": "7698965c6437dba50b88a18199b28e4f03e31a2d381c02439fe519d4a59ac767",
+      "xml:opcode:54393": "5d7fa929fa327863cd74c5a2a893be1e4a34f84e040b9efc19ad42b48b9acc55",
+      "xml:opcode:5473": "2d3e029162d2074c43f39ab394a02c38be01ac7f6f13094c5480d7bd185d9f0f",
+      "xml:opcode:55338": "3c119bca40dadc9edc5a326940ab68cbacb2378eef6800592acf946690afbefe",
+      "xml:opcode:5564": "fcaac763cb5df3ca9b5436f6116c7fd4f4bc1c28adf9672ea0d336d8cf27aab4",
+      "xml:opcode:55654": "3be0e8a7237da66475eda0e4cf607e92cb435f1a46340e5cb996f79fbca38d78",
+      "xml:opcode:55983": "168123664cd84751c38d343afae15d68e9394689f2465c2e2e853be53973e9a2",
+      "xml:opcode:56143": "40c8f4d94cb87f1d46ffdfebb066952ba433fe9bddae3fb4cc20492d0ee30e7d",
+      "xml:opcode:56177": "2600009ca3e4560bbbc5f80ae2f14ac23d780cb8b2c70a0c9b6696984a494c9a",
+      "xml:opcode:56335": "47b7688f502ba7731650712cd39831944cb3090b10f8ea99d38c7e95327566c8",
+      "xml:opcode:56757": "59f6e06b7e17f30719403dc9d201cfb0dcf348314fbc43412393deabbecaeec8",
+      "xml:opcode:57904": "04d39d7f56e6e363268409ad915aa8aef138c61eb7f6fdb4e476ddf322db8e1e",
+      "xml:opcode:58553": "99c05d2d7a550b24d09fd88119bed935bb7c988bc574cf27fd1ec0fcec45490a",
+      "xml:opcode:58906": "d0a4fc57c5b8763aee105ca163d9243333449d690cb7a0947fb2c17ec88683b8",
+      "xml:opcode:59259": "74cebfd2ff23b597c9468ff506be7f964b25b49b7e44b1b2d1ba2a8cfb4d56b8",
+      "xml:opcode:59621": "e1434a76d6ea744ef574acb3386d5abdb618f2c95a3cfc5c947e326e7d8d6333",
+      "xml:opcode:5998": "cee3a5f5f76f6faedc0ee10b43b06303b22509bd7f831d2564dd9e92448cd077",
+      "xml:opcode:60229": "63e8870f0f4b3e7c23a45e300d546aad9c450fb424ed21b889a4355573efb1f1",
+      "xml:opcode:61256": "9a721225583d5cef0b25a814fc0a0059c8b1d500bb265c6f5f3341ae3f10a889",
+      "xml:opcode:61336": "af208223b6b75957bf9fbaa274822071363f7fb9abcdcadc794b4fd5f4b71132",
+      "xml:opcode:61962": "e5f998c247369d7e2ee167b50ff541ad5e8f4b8af8767273f61dbb39706cc0bd",
+      "xml:opcode:62132": "eca3fc3b96456228b9c45d1e24115be003badc7913413a94b6072761d4572ba6",
+      "xml:opcode:62307": "f6a0a53e02abaa993ede491ca7024f7fb05da70831f8e6463c5e83e0a898810e",
+      "xml:opcode:62738": "a151f663afeceaf2be37bb3ef89dd39058f0e40b5c5fc9c89e3c484f0239fff0",
+      "xml:opcode:62966": "7ee531e3bdef422aa4b56c3cc19762bc8c776670429741a5fbf9629584bc0695",
+      "xml:opcode:63164": "32cd4509536300c5293c9df72ff3e4084bdc1004cee24cbe50c8d0482a0857e0",
+      "xml:opcode:63803": "fa42895a2bb62343b8824ba2369d7518730c00bb821125b17a7d3e86beb71d1c",
+      "xml:opcode:64614": "ca74608462014de4c97ecbae4a93c7697a4bf98f6481c99ce6bed16472410b2a",
+      "xml:opcode:65402": "0dadb1eb63741f05523530a0ecec80f7ee69d253c47c55d6cbb87c1d94a7c49d",
+      "xml:opcode:6623": "b010136929790d7c34568232c2294dfb2cacb5ec92251203b1eab7afeec2dc04",
+      "xml:opcode:6758": "90b5ee8f758298157f407460025a8187e50e0e1f5b50fab1ed798f33632f89f1",
+      "xml:opcode:6821": "9645656b546d25b83070facb936220e63ddfc3ab9205cf6916833a1c670da2ea",
+      "xml:opcode:7263": "1bbb4ea50d8fda4a7a4a2f278896d772d31b398dc7f0263aee87bd01c2e86d49",
+      "xml:opcode:8568": "385c583d0b348bf30add1742ff3eb07362326ba0b18e6218767c7751d0e5ae2b",
+      "xml:opcode:8730": "3896859796052e314ea002e9f652e25c831ae604172c38ec3d7c892e84a2ed71",
+      "xml:opcode:9317": "bd5c4f4121ff83d922519befc31374fa1016a42478adf6d3d766ee5ec8c60ad5"
+    },
+    "nested_objects": {
+      "xml:object:105:Achievement": "33fab3b9dd1e932216fe9806d00d0a1277546ade1dd62257c4cb6b939e65ca27",
+      "xml:object:15240:StaticInfo": "39dfe67bad7715cfa6f50517fd2ffeae06e7305a96253ed117ce9076927f709d",
+      "xml:object:16849:Info": "2498e6eb6b89abe6c13e9669c34090ca847be9163165c797e71aaa3a171a444c",
+      "xml:object:16947:DailyTodoAchievement": "16059bd48c15672b12b5c305c1d25e707111a643a7bf5475328f7485966769ae",
+      "xml:object:20024:CurrentPopStageList.value": "10cba14b6c4f8a78239c19d65ec24d3aedd58100ee304fb9cff75d970b1ee41d",
+      "xml:object:20024:NewOpenPopStageList.value": "266b51b98d7b25368d69e4a432e7c70413aa63c6d8897a711bac4f07f8deb281",
+      "xml:object:2038:MyRankInfo": "002e690538c496f44ca87baba292e9110a142b1ee9cb78958aed316f8ee560ce",
+      "xml:object:21494:Licenses.value": "fd8ef6cfd188a315499206a6e05ad639dc3636d2232a224e0c9eaee440eb8696",
+      "xml:object:2240:MentoringInfo": "19a214edf1cf0b656eabd105df3cc24202de48dff6f0345134d275994250093e",
+      "xml:object:2240:MentoringInfo.ApplyRequestInfos.value": "5c49e08b67f0aae6ef96fc1a21b7ed5c83796262166fc1cae67040c38ec760d7",
+      "xml:object:2240:MentoringInfo.BreakRequest": "206673e669d28cd35fa481bd1856a55a98168f5240c8743abdda30d196f17e36",
+      "xml:object:2240:MentoringInfo.Enrollment": "2e8e8daa37acde2b4cc90e5cacb2930611582f84f34280a3c2d12beca1956c85",
+      "xml:object:2240:MentoringInfo.OpponentInfo": "e73dceebedd2984236e330b43a284650607baad362a1ac1e7969c152dce66e8d",
+      "xml:object:22454:AttendInfo": "584d2548d96aff727e458c4fff028496097242e6d4f8e134ad3b312e8bcd84da",
+      "xml:object:22454:CardCollectionList.value": "615d8879770b40c90bd45c341849980aae05a0e026711ae418de3f1e2a550091",
+      "xml:object:22454:CardCollectionList.value.AutoBattle": "16f8cb18faaa14736ced2b24fcc5543708d4de9f45c5e713c0fd3241e3c0a87f",
+      "xml:object:22454:RedrawCardCollectionCards.value": "ffd439626237ec32655caa9a73a71b2d7e03977a6620d370a8ed2b518c04aba5",
+      "xml:object:22454:ReturneeInfo": "bc3e4266590ade261c98cc3bdb7ae21053360418c571b8395e3abc8f4cbcb05e",
+      "xml:object:22454:SchoolAttendInfo": "45cd78b90af063d8f79c68c4cb638314766e13c9ddea64623c22df693e9ad3e9",
+      "xml:object:22454:SchoolAttendV2Info.value": "5dfe1c47847dc916d1a55d71a4ee0c28e74009e823a5da4a2806e5a0529c14d5",
+      "xml:object:22454:VipInfo": "45c8cb33a954d037f7f0d84ea09bc6f22e629a60339e03746afc7be57b523b75",
+      "xml:object:2862:AcceptedQuests.value": "6527bdc6d76c4a6ed4c2034b5174e33e32cb3a8a5d0914266ed15042c2b93efc",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition": "724ba10dfefcb727509ae63727ceff94fc90841e0ae8120b32eb736ad38d78e3",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainAutoBattleConditions.value": "321bd9b0d53fad007999cd9b48d0cdacdc8eb14e19698ff14bb28b6c89640a4a",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainBuffs.value": "5c18319e58df6f918afa84bdba083fbaa86afee15e99ca16dc4d4be45c1414e5",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainEquips.value": "8eb69e983a61c246980d2af1f2e8f99435bf2c7da5a32cc3db6703faf518cbe0",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainGeneralConditions.value": "d0e114f05fe8c3bf0221f94ee12861211dca95718cdf2214237ba8a3c0fcdd26",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainGuildSiegeConditions.value": "282c1bd183ce39a47c56d28ab73035c3ec1907dfbc3d8fd78775efad83aad9ba",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainItemTransform": "a2242c3e6b6a5d75df811506c1a48820b8b2ae1572be6c38be8a619a98b5123d",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainKillNpcInfos.value": "c3703823784713d995fdff5645de8bc7003c597397dcb6f0348354109fb1af62",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainPvpConditions.value": "f996e595be574474b95d00711391b429a11315cc2d60a1c1cf20891ebdd736bf",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainRaidConditions.value": "bc09d71eba11f8fc3ece1ab56302d4552c1d07ade69ba13d78834a4359e43670",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainStageConditions.value": "a2d46446178087cc689724fb2d8f3cba5af999b394dab1fc9b119ce0fd7fc521",
+      "xml:object:2862:AcceptedQuests.value.RemainCondition.RemainUseItems.value": "4d6e2d90dbb96e6930361448a3ecf30874b0027bb888507bf724a7512b86be4b",
+      "xml:object:28780:StageServerAddresses.value": "df243418eaab243c0fb8a5f17648cd96680bdfa10fc98f552d5792d2c91b4ce3",
+      "xml:object:29650:Info": "0300cfbcf607ac82faf0bdca580e9a154850c46cafdc69c36b703fb83381fcef",
+      "xml:object:3064:Licenses.value": "4a3b1baaec04757a338e1891c0aa4807475717295ad9d85f4e494767efc846b3",
+      "xml:object:33322:SoulAccountInfo": "255e9a2ed867c069a8925d7aa0b216b92267029a1024c81ae2d8a03a94bdbdc9",
+      "xml:object:34327:MemberList.value": "62297d58f1bf61f97d25997470d651d8729b626fb175363a84b8a778981d7f09",
+      "xml:object:38089:RegistInfos.value": "7e9c156b2c7e0533d3b1f9da39e9be7eb61fcf01026b2e56c029cfff30722f1f",
+      "xml:object:44644:CompletedQuests.value": "c08a068d685ce6e41c558475aeddf9ac984175fcbc333592e9a71337f8f3aaff",
+      "xml:object:46965:ProductList.value": "1d3fe75f8615f0fbbbdb0e55b585dd0a393e6834e217ae78c0c6853619402ef2",
+      "xml:object:46965:ProductList.value.RelationList.value": "3d599758658ca6e86f3890ba49f8e64903bfd5ba977b2ac044af660da65ec1e0",
+      "xml:object:5389:CompletedQuests.value": "fa62a9c87c54f75ffba433ed169aef88dda4c8f59b772a1042e26307f39fd7e9",
+      "xml:object:54393:FinishPlayer": "9d476b97132d52e2cb5254acc90e91db196d6fc64382b1f44828ee983b408785",
+      "xml:object:55338:Member": "2f24f6ada15154f5b021cd12c2a614aa6b09d8e716aef48c358dfb9c16f2d527",
+      "xml:object:55983:Info": "4b3d0193d9b25e401f3ddb2ba6309bbf3a254c6988385cc005e3976576e4881d",
+      "xml:object:56757:DailyGoldTradeUsageAmountInfo": "6d0dfada07337c4feab4d4691423cfae95cf280508f78d9374983a324a20717d",
+      "xml:object:58553:QuickSlots.value.value": "20cdf07d958669be7ecb3c91d83ce14446dfb0d2db2d0d5240c5262dfac92f40",
+      "xml:object:61962:StageData": "de234ab3b3b964677b92bcead247f983a0ecbf2ec45735f7ce886c748c0e9096",
+      "xml:object:62307:MyRankInfo": "9f8a7b0b5c638868f4d5d90508a13ab03ea7447913fa7e83942395f0ead1c5a5",
+      "xml:object:6821:Skills.value": "a912634a005282585631756877de8af4c10d4397e19629c568f9733062c4692c"
+    },
+    "scalar_protocols": {
+      "scalar:opcode:1043": "9e0d1de184918a97cd4a0400407a32e42f078c143d4a88b20298a01d31988d87",
+      "scalar:opcode:10534": "1d5f8d5ed844573f6441d14455b80838b3d85276920c4f78391cbc005152182f",
+      "scalar:opcode:11111": "cceaacef57a9f0b8433cef47e3589eb929273186cf377b3620e25edf9b6c4667",
+      "scalar:opcode:11186": "727e84dcd38cd06840d57163f448c2a6f642dc8abe8d7ee7459cb927b9ab623c",
+      "scalar:opcode:12378": "e278397fc5336cbacf478bfc14f6d444c9fbfb5850a07be039874d49a5ca2f30",
+      "scalar:opcode:1477": "572670e6780f9f6b4e1bae0149950047940a8b805eb92794b6a0f37160398bc3",
+      "scalar:opcode:15433": "59bbf5f708f1a5409bb1d5541aeb340c423142fffff36e93d22739ae8108dea3",
+      "scalar:opcode:17682": "67566725e6e88abb963e6c475c7502897d750f7c6cf39540ca2634dfa47dd0aa",
+      "scalar:opcode:20065": "c562ae252c285f41a2190a9125781d5d08883320cd9fd14227416cf71e4387b3",
+      "scalar:opcode:23493": "95328ef4da6c57b58290305377d3e8f565ea55a1729785789e183ecc7dc7e739",
+      "scalar:opcode:25570": "28d09701ae1523ce300932452a188cdb869728d90f8891f8a0f84d8dc140bb20",
+      "scalar:opcode:29539": "f1afef88c8e4f59fdd85dca93e61a918c9c148b32f441230045be7deea147b73",
+      "scalar:opcode:29843": "44a5e00ce59c5043643fa4899e1c2306b6c7b5701ca362ebff2858996d93ee8e",
+      "scalar:opcode:30711": "8b8ad57742224757665cc995cc544723700c06f300df22551e021f00c6c522cf",
+      "scalar:opcode:3088": "b06326929523a8a1e32697ccdbf9f0c18c28ef9189764ec1e2dfbd99134adca5",
+      "scalar:opcode:33899": "ab74e59ffd32f9501f34e5041372fc36051046c81a3673792e9d64b5367b548a",
+      "scalar:opcode:36974": "f5bcc7e02fceff950eaf43f33231b80d98b4305abc00791cde98e2794867faea",
+      "scalar:opcode:36990": "8692ef79235b3b082454273b62af27352446d2b57eaf2ace2ea67ec8cd4f749a",
+      "scalar:opcode:38903": "1a22f0c4cf54cc2e8c3ec1e607063d0a1a58a833c213c9c6dee731d7e9c6a930",
+      "scalar:opcode:39432": "49ba9aec3391536a30e4d039f77f3ad6b920e5a2b4048c5386225dec30247e5b",
+      "scalar:opcode:39455": "7b763e2cc914293f019dbd39aaf4967e50badfdbb3b8247ca0ad87693e47d924",
+      "scalar:opcode:40659": "0cc4ff71f4d0e8e3a0684e565e95c9341675793e700fa983bc3a253c6ccf2e7f",
+      "scalar:opcode:42021": "6415492bee40a7d27ef820c6f6a37902b0789dc1f92e9812f0c0f73e28c27255",
+      "scalar:opcode:47950": "ba6c5543e4624425e3c8e0509746310808e01e258befb96b9efdcbbb0202abb1",
+      "scalar:opcode:47998": "fd4ea65dabd9c8577ccf1f9cdcc8fffc741720236d64e6e38064c871904ba934",
+      "scalar:opcode:49034": "1bc54162f69e709435eba99a58e5e75deb6389aa26a483a28088a802fdb36cd0",
+      "scalar:opcode:49409": "86792d1b0e4007671401f8af1d105188dee4ea4c8ef4e4960285f645fbf9e830",
+      "scalar:opcode:50624": "978570d16b1a95e8d3227d4cfa767df27a53edb7048a1dce49aca6f6a08f12a0",
+      "scalar:opcode:5132": "64bdabeccc5f04c7ec4ae548c078993c3b78043dbbbbe544ca3301538cdca32f",
+      "scalar:opcode:53314": "72a8b2e50dd45afc0e55fec1649a987f8e6348737bc76bc631aa45643115536a",
+      "scalar:opcode:5564": "6d73ce104f4c38b34c80485f72cc71e0bb7af43f0a96c2f59f7960d8fb783c35",
+      "scalar:opcode:56143": "7fa403830f04514fc96fc1364ae36caa671dbec24e79fba4236346ffba6c1872",
+      "scalar:opcode:56335": "e4470175a799be12fe439623896ade142d5fddc97fad941164ac18243df55366",
+      "scalar:opcode:59621": "d10a445c331fa68547be0a785708d1011f97bff8bfbf9d2e0f446630080f1996",
+      "scalar:opcode:5998": "4ba62f3f7ed8e9a8711e3c1d274f8ea0cbd67ca034bc063f571e089e61b39cfa",
+      "scalar:opcode:60229": "8881adcdf7ab2f2e08c057c08f29949200d5eb603653fe3ce88e0772c2f246f4",
+      "scalar:opcode:61256": "426c37354483124e8aef8b7e4bdc8749b3a2b11964b0b1920e5d18e2bf2e3c18",
+      "scalar:opcode:61336": "5a47f683925cc9a4c972bb3f6c728540d5bf261b5426f44562700c71620caa9f",
+      "scalar:opcode:62132": "846a464a6ccdd99d74e19e6ff4867959ccc927f54164c5fea9a0f3936f7eeb40",
+      "scalar:opcode:62966": "617f9c63d34d12cf21afecb1dcf291d561d76f860f24c4ae6b69227d5e80403b",
+      "scalar:opcode:63164": "407dc0322fc8a5c811216f38f6ef8694d2f961e6aedabb3003c857e12797b9ee",
+      "scalar:opcode:63803": "bd836810be1ebf8d6a0e234575b2f8e545b72433374f34d9cbaf2b23122872c7",
+      "scalar:opcode:64614": "f439e265ada7727fc5ee3467a1d289b1d5d245da968c2106460d5ff8e08e512c",
+      "scalar:opcode:65402": "0ff466058dd7a1d7fc7c8941430ac7059d6e533f06f0f3d5233dbf79093ca103",
+      "scalar:opcode:6623": "b3707f3a0e8ebfdf857f5f6e0d5db1550050895e1a2adc3b95aaf12ae78de47a",
+      "scalar:opcode:6758": "953afb990ccd48a7e0c85acf13fb9a56c3b8ad0da8497259bf24e6efb50b8f55",
+      "scalar:opcode:9317": "8d9964befd2186ad6f00640c1ac53498421e074d000f8cfb8842f2ea9219d1b1"
+    }
+  },
+  "legacy_hazards": [
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EquipmentCodec.java",
+      "symbol": "enhanceLevelOffset",
+      "fingerprint": "1bbceb443f8a5ca4",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EquipmentCodec.java",
+      "symbol": "enhanceLevelOffset",
+      "fingerprint": "920db601a00a3c36",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EquipmentCodec.java",
+      "symbol": "enhanceLevelOffset",
+      "fingerprint": "b7be11c45ffdd7f6",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EquipmentCodec.java",
+      "symbol": "equipmentChange",
+      "fingerprint": "920db601a00a3c36",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EquipmentCodec.java",
+      "symbol": "equipmentChangeType",
+      "fingerprint": "920db601a00a3c36",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryFieldReader.java",
+      "symbol": "u16",
+      "fingerprint": "5b7867181c4ea98e",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "readPlayerItemTrailer",
+      "fingerprint": "338ad4b72da8d4e3",
+      "count": 2
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "readPlayerItemTrailer",
+      "fingerprint": "920db601a00a3c36",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "readPlayerItemTrailer",
+      "fingerprint": "c0797055bac76749",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "readPlayerItemTrailer",
+      "fingerprint": "e21cd7514a50bd07",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "readPlayerItemTrailer",
+      "fingerprint": "edd4849990266981",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-MAGIC-SKIP",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "setEquipmentMap",
+      "fingerprint": "920db601a00a3c36",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-SIGNED-SHIFT",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EquipmentBuilder.java",
+      "symbol": "writeWstr",
+      "fingerprint": "cbea044398441101",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-SIGNED-SHIFT",
+      "file": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "symbol": "writeWstrInPlace",
+      "fingerprint": "031fe07552eeeab1",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-SIGNED-SHIFT",
+      "file": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "symbol": "wstr",
+      "fingerprint": "8b8e378e28944dd7",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-TYPETAG-DRIFT",
+      "file": "server-source/src/main/resources/native_structured_schema.xml",
+      "symbol": "opcode:105:Achievement",
+      "fingerprint": "3a31b60ffea2df1e",
+      "count": 1
+    },
+    {
+      "rule_id": "L105-TYPETAG-DRIFT",
+      "file": "server-source/src/main/resources/native_structured_schema.xml",
+      "symbol": "opcode:16947:DailyTodoAchievement",
+      "fingerprint": "3a31b60ffea2df1e",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EquipmentCodec.java",
+      "symbol": "patchInventoryMetadata",
+      "fingerprint": "1a3089392e2f333e",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EquipmentCodec.java",
+      "symbol": "rewriteItemStatus",
+      "fingerprint": "469cfba69e1e2c97",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/GroundLootCodec.java",
+      "symbol": "f32",
+      "fingerprint": "b01bf04934302312",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryFieldReader.java",
+      "symbol": "f32",
+      "fingerprint": "5bc8af2b8183638c",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "encodeItem",
+      "fingerprint": "a7c3560776cbcb35",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "encodeItem",
+      "fingerprint": "c7061dd4a04116c0",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/InventoryItemFields.java",
+      "symbol": "floatMap",
+      "fingerprint": "c1468e1f2f5c6acb",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/ItemPrimitiveCollections.java",
+      "symbol": "readF32",
+      "fingerprint": "b9cfd61507baab5c",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/NpcSpawnWriter.java",
+      "symbol": "bundle",
+      "fingerprint": "dfe13c83f0d0391d",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/PacketWriter.java",
+      "symbol": "f32",
+      "fingerprint": "924c60942c3c7211",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/PacketWriter.java",
+      "symbol": "f64",
+      "fingerprint": "e5d5192266b66fa4",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/RoleAppearanceFrames.java",
+      "symbol": "patchStatusFloatBundle",
+      "fingerprint": "9410bcda49ee8c2d",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "symbol": "readFloatLE",
+      "fingerprint": "e142a17959139f17",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "symbol": "writeFloatLE",
+      "fingerprint": "7d50185940c0785a",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/StageCombatWire.java",
+      "symbol": "readF32",
+      "fingerprint": "5ad40523b13969d5",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/StageSettlementCodec.java",
+      "symbol": "f32",
+      "fingerprint": "b01bf04934302312",
+      "count": 1
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/StatusBundleCodec.java",
+      "symbol": "encode",
+      "fingerprint": "d96dc8848b0263a4",
+      "count": 1
+    },
+    {
+      "rule_id": "WRITE_BEFORE_FINITE_CHECK",
+      "file": "server-source/src/main/java/org/jfzr/protocol/EncryptedStatusNativeCodec.java",
+      "symbol": "encryptedFloat",
+      "fingerprint": "cad8964213c43168",
+      "count": 1
+    },
+    {
+      "rule_id": "WRITE_BEFORE_FINITE_CHECK",
+      "file": "server-source/src/main/java/org/jfzr/protocol/NativeWireFloats.java",
+      "symbol": "f32",
+      "fingerprint": "31c24cc45becdb40",
+      "count": 1
+    },
+    {
+      "rule_id": "WRITE_BEFORE_FINITE_CHECK",
+      "file": "server-source/src/main/java/org/jfzr/protocol/NativeWireFloats.java",
+      "symbol": "f64",
+      "fingerprint": "c7b112ac2467d828",
+      "count": 1
+    }
+  ],
+  "opaque_unproven_slots": [
+    {
+      "opcode": 2038,
+      "field_path": "Friends.value",
+      "native_type": "Apple::FriendInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 2862,
+      "field_path": "AcceptedQuests.value.RemainCondition.RemainEnhance.value",
+      "native_type": "Apple::ActiveCondition::RemainEnhanceItemInfo",
+      "reason_category": "unsupported_native_slot",
+      "count": 1
+    },
+    {
+      "opcode": 2862,
+      "field_path": "AcceptedQuests.value.RemainCondition.RemainKillNpcInfos.value.SkillUsageCounts.value",
+      "native_type": "std::pair<std::basic_string<wchar_t,std::char_traits<wchar_t>,std::allocator<wchar_t>_>,int>",
+      "reason_category": "missing_or_recursive_native_writer",
+      "count": 1
+    },
+    {
+      "opcode": 2862,
+      "field_path": "AcceptedQuests.value.RemainCondition.RemainUseItems.value.UsingItemAreas.value",
+      "native_type": "std::pair<std::basic_string<wchar_t,std::char_traits<wchar_t>,std::allocator<wchar_t>_>,std::vector<std::basic_string<wchar_t,std::char_traits<wchar_t>,std::allocator<wchar_t>_>,std::allocator<std::basic_string<wchar_t,std::char_traits<wchar_t>,std::allocator<wchar_t>_>_>_>_>",
+      "reason_category": "missing_or_recursive_native_writer",
+      "count": 1
+    },
+    {
+      "opcode": 5473,
+      "field_path": "RebuyItems.value",
+      "native_type": "Apple::PlayerInfo::RebuyInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 6821,
+      "field_path": "Skills.value.EventOptions.value",
+      "native_type": "Apple::EventOption",
+      "reason_category": "unresolved_native_field",
+      "count": 1
+    },
+    {
+      "opcode": 8568,
+      "field_path": "CustomHudOffsets.value",
+      "native_type": "Apple::CustomHudOffset",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 10406,
+      "field_path": "PlantInfos.value",
+      "native_type": "Apple::PlantInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 10667,
+      "field_path": "OldSkills.value",
+      "native_type": "Apple::SkillLevelData",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 16337,
+      "field_path": "CouponList.value",
+      "native_type": "Apple::CashCoupon",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 17921,
+      "field_path": "AccountLimitedShopItems.value.value",
+      "native_type": "Apple::LimitedNpcShopItem",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 17921,
+      "field_path": "LimitedNpcShopItems.value.value",
+      "native_type": "Apple::LimitedNpcShopItem",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 21743,
+      "field_path": "ReceivedRequests.value",
+      "native_type": "Apple::FriendApplyInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 21743,
+      "field_path": "SentRequests.value",
+      "native_type": "Apple::FriendApplyInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 23943,
+      "field_path": "BlockingLists.value",
+      "native_type": "Apple::BlockingInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 29650,
+      "field_path": "Info.Players.value",
+      "native_type": "Apple::ChaosTowerPlayerInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 32568,
+      "field_path": "AffixBoard.value",
+      "native_type": "Apple::AffixBoardData",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 32568,
+      "field_path": "EventMissions.value",
+      "native_type": "Apple::EventMissionData",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 33322,
+      "field_path": "SoulAccountInfo.Souls.value",
+      "native_type": "Apple::Soul",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 33814,
+      "field_path": "List.value.value",
+      "native_type": "Apple::GuildInfo::SiegeBidData",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 35515,
+      "field_path": "AccountLimitedNpcShopItems.value.value",
+      "native_type": "Apple::LimitedNpcShopItem",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 35515,
+      "field_path": "LimitedNpcShopItems.value.value",
+      "native_type": "Apple::LimitedNpcShopItem",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 38355,
+      "field_path": "List.value",
+      "native_type": "Apple::MailHeader",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 40826,
+      "field_path": "Datas.value",
+      "native_type": "Apple::Protocol::FromServer::CashShopSystem::RequestPeriodPackageInfoListResult::PeriodPackageData",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 42893,
+      "field_path": "CrestInfos.value",
+      "native_type": "Apple::CrestInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 42893,
+      "field_path": "PetStorageInfos.value",
+      "native_type": "Apple::PetStorageInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 45706,
+      "field_path": "ActiveForces.value",
+      "native_type": "Apple::Force",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 46965,
+      "field_path": "ProductList.value.PackageList.value",
+      "native_type": "Apple::CashPackageProduct",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 48871,
+      "field_path": "List.value",
+      "native_type": "Apple::GuildInfo::SiegeOwnerData",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 49868,
+      "field_path": "ClearPlayers.value",
+      "native_type": "Apple::GuildExpeditionClearPlayer",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 50932,
+      "field_path": "TopRankList.value",
+      "native_type": "Apple::GuildExpeditionRankInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 55983,
+      "field_path": "OtherPlayerInfos.value",
+      "native_type": "Apple::OtherPlayerArenaInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 56177,
+      "field_path": "Channels.value",
+      "native_type": "std::pair<std::basic_string<wchar_t,std::char_traits<wchar_t>,std::allocator<wchar_t>_>,std::basic_string<wchar_t,struct_std::char_traits<wchar_t>,class_std::allocator<wchar_t>_>_>",
+      "reason_category": "missing_or_recursive_native_writer",
+      "count": 1
+    },
+    {
+      "opcode": 58553,
+      "field_path": "DamageFontInfo.value",
+      "native_type": "Apple::PlayerDamageFontInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 58906,
+      "field_path": "EquipSouls.value",
+      "native_type": "Apple::Soul",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 58906,
+      "field_path": "SoulEquipSets.value",
+      "native_type": "Apple::SoulEquipSet",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 62307,
+      "field_path": "BlockingFriends.value",
+      "native_type": "Apple::BlockingInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 62307,
+      "field_path": "Friends.value",
+      "native_type": "Apple::FriendInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 62307,
+      "field_path": "ReceivedRequests.value",
+      "native_type": "Apple::FriendApplyInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 62307,
+      "field_path": "SentRequests.value",
+      "native_type": "Apple::FriendApplyInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    },
+    {
+      "opcode": 62738,
+      "field_path": "Infos.value",
+      "native_type": "Apple::PlantInfo",
+      "reason_category": "native_writer_not_exported",
+      "count": 1
+    }
+  ],
+  "primitive_divergences": [
+    {
+      "dimension": "narrow_string_charset",
+      "distinct_values": [
+        "ISO_8859_1",
+        "UTF_8"
+      ],
+      "fingerprint": "ecdd46032e99f255",
+      "locations": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/ClientLogon.java",
+          "symbol": "narrow",
+          "value": "ISO_8859_1",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/EncryptedStatusNativeCodec.java",
+          "symbol": "schema",
+          "value": "UTF_8",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/LoginProtocolCodec.java",
+          "symbol": "narrow",
+          "value": "UTF_8",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/NativeStructuredCodec.java",
+          "symbol": "narrow",
+          "value": "ISO_8859_1",
+          "count": 2
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/P12ValueFields.java",
+          "symbol": "readNarrowString",
+          "value": "ISO_8859_1",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/P12ValueFields.java",
+          "symbol": "writeNarrowString",
+          "value": "ISO_8859_1",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/RoleOtherPlayerNativeCodec.java",
+          "symbol": "narrow",
+          "value": "UTF_8",
+          "count": 2
+        }
+      ]
+    },
+    {
+      "dimension": "wstring_length_limit",
+      "distinct_values": [
+        "32766",
+        "511",
+        "65534"
+      ],
+      "fingerprint": "d77f763a1c6a3298",
+      "locations": [
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/CashProductCodec.java",
+          "symbol": "wstr",
+          "value": "32766",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/LoginProtocolCodec.java",
+          "symbol": "wide",
+          "value": "65534",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/NativeScalarCodec.java",
+          "symbol": "string",
+          "value": "32766",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/NativeScalarCodec.java",
+          "symbol": "writeField",
+          "value": "32766",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/NativeWireCodec.java",
+          "symbol": "string",
+          "value": "65534",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/NpcSpawnFieldRules.java",
+          "symbol": "validString",
+          "value": "65534",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/Phase9Wire.java",
+          "symbol": "wide",
+          "value": "511",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/RoleStaticCodec.java",
+          "symbol": "validString",
+          "value": "65534",
+          "count": 1
+        },
+        {
+          "file": "server-source/src/main/java/org/jfzr/protocol/StageCombatWire.java",
+          "symbol": "buildSectorClear",
+          "value": "65534",
+          "count": 1
+        }
+      ]
+    }
+  ],
+  "known_scanner_false_positives": [
+    {
+      "rule_id": "L105-PRIMITIVE-DIVERGENCE",
+      "file": "server-source/src/main/java/org/jfzr/protocol/NativeWireCodec.java",
+      "symbol": "bool8",
+      "fingerprint": "0813d3f774562761",
+      "count": 1,
+      "reason": "Known scanner FP: NativeWireCodec.bool8 misclassified as 0..255"
+    },
+    {
+      "rule_id": "UNVALIDATED_FLOAT_BITS",
+      "file": "server-source/src/main/java/org/jfzr/protocol/P12ValueFields.java",
+      "symbol": "readVec",
+      "fingerprint": "865ad71559329971",
+      "count": 1,
+      "reason": "Known scanner FP: P12ValueFields.readVec validates via requireFiniteFloat"
+    }
+  ]
+}
