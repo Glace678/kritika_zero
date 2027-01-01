@@ -33,7 +33,10 @@ public final class L116RmtFlowGraphEngineTest {
   private static final double MAX_FPR = 0.01;
   private static final long BASE_TS = 1_760_000_000_000L;
   private static final Pattern WRITE_SQL_PATTERN =
-      Pattern.compile("(?i)\\b(INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER)\\b");
+      Pattern.compile(
+          "(?i)\\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP|executeUpdate|executeBatch)\\b");
+  private static final Set<String> READ_ONLY_JDBC_ADAPTER_WHITELIST =
+      Set.of("L116LedgerReadOnlyAdapter.java", "L116AuctionMadScorer.java");
 
   private L116RmtFlowGraphEngineTest() {}
 
@@ -87,13 +90,18 @@ public final class L116RmtFlowGraphEngineTest {
     }
     assertTrue(files.size() >= 2, "Expected L116*.java source files under " + forensicsDir);
     for (Path file : files) {
+      String fileName = file.getFileName().toString();
       String content = Files.readString(file, StandardCharsets.UTF_8);
       assertTrue(!WRITE_SQL_PATTERN.matcher(content).find(),
-          "Write SQL keyword detected in read-only forensics file: " + file.getFileName());
-      assertTrue(!content.contains("FairPlayBanStore") && !content.contains("enforceDecision"),
-          "Ban enforcement API reference detected in " + file.getFileName());
-      assertTrue(!content.contains("java.sql.Connection"),
-          "JDBC Connection reference detected in " + file.getFileName());
+          "Write SQL keyword detected in read-only forensics file: " + fileName);
+      assertTrue(!content.contains("FairPlayBanStore")
+              && !content.contains("enforceDecision")
+              && !content.contains("WriteTxn"),
+          "Ban enforcement or WriteTxn API reference detected in " + fileName);
+      if (!READ_ONLY_JDBC_ADAPTER_WHITELIST.contains(fileName)) {
+        assertTrue(!content.contains("java.sql.Connection") && !content.contains("java.sql."),
+            "JDBC reference detected in pure in-memory forensics file: " + fileName);
+      }
     }
   }
 

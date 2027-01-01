@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -164,28 +165,60 @@ public final class L116AuctionMadScorerTest {
     check(report.normalHighPriceFilteredCount() == 3, "all 3 unlinked high-price rare trades filtered");
   }
 
+  private static void assertWritableRejected(Connection conn, long sinceSettledAt, String label) {
+    boolean rejected = false;
+    try {
+      L116AuctionMadScorer.loadDealsReadOnly(conn, sinceSettledAt);
+    } catch (SQLException expected) {
+      rejected = true;
+    }
+    check(rejected, label);
+  }
+
   private static void verifyReadOnlySqliteLoader() throws Exception {
+    check(L116AuctionMadScorer.loadDealsReadOnly(null, 0L).isEmpty(), "null connection returns empty list");
     Path dbPath = Files.createTempFile("l116-mad-ro-", ".db");
     try {
-      String url = "jdbc:sqlite:" + dbPath.toAbsolutePath();
-      try (Connection conn = DriverManager.getConnection(url)) {
-        List<AuctionDeal> empty = L116AuctionMadScorer.loadDealsReadOnly(conn, 0L);
-        check(empty.isEmpty(), "missing table returns empty list without creating table");
-        try (Statement st = conn.createStatement()) {
-          st.execute("CREATE TABLE p12_market_deal_history("
-              + "deal_id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, ref_id INTEGER NOT NULL,"
-              + "item_id TEXT NOT NULL, unit_price INTEGER NOT NULL, quantity INTEGER NOT NULL,"
-              + "seller_id INTEGER NOT NULL, buyer_id INTEGER NOT NULL, settled_at INTEGER NOT NULL)");
-          st.execute("INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
-              + "seller_id,buyer_id,settled_at) VALUES('AUCTION',11,'junk_01',1000,1,10,20,1000)");
-          st.execute("INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
-              + "seller_id,buyer_id,settled_at) VALUES('AUCTION',12,'junk_01',10000,1,10,20,2000)");
+      String rwUrl = "jdbc:sqlite:" + dbPath.toAbsolutePath();
+      String roUrl = "jdbc:sqlite:file:" + dbPath.toAbsolutePath() + "?mode=ro";
+      try (Connection conn = DriverManager.getConnection(rwUrl)) {
+        assertWritableRejected(conn, 0L, "writable file connection rejected before table exists");
+        try (Connection roEmpty = DriverManager.getConnection(roUrl)) {
+          List<AuctionDeal> empty = L116AuctionMadScorer.loadDealsReadOnly(roEmpty, 0L);
+          check(empty.isEmpty(), "missing table returns empty list without creating table");
         }
-        List<AuctionDeal> loaded = L116AuctionMadScorer.loadDealsReadOnly(conn, 1500L);
-        check(loaded.size() == 1 && loaded.get(0).unitPrice() == 10_000L, "read-only loader filters settled_at");
+        seedMarketDealHistory(conn);
+        assertWritableRejected(conn, 1500L, "writable file connection rejected after seeding table");
+      }
+      try (Connection ro = DriverManager.getConnection(roUrl)) {
+        List<AuctionDeal> loaded = L116AuctionMadScorer.loadDealsReadOnly(ro, 1500L);
+        check(loaded.size() == 1 && loaded.get(0).unitPrice() == 10_000L, "mode=ro loader filters settled_at");
+      }
+      try (Connection mem = DriverManager.getConnection("jdbc:sqlite::memory:")) {
+        seedMarketDealHistory(mem);
+        assertWritableRejected(mem, 1500L, "writable in-memory SQLite connection rejected");
+        try (Statement st = mem.createStatement()) {
+          st.execute("PRAGMA query_only = ON");
+        }
+        List<AuctionDeal> loaded = L116AuctionMadScorer.loadDealsReadOnly(mem, 1500L);
+        check(loaded.size() == 1 && loaded.get(0).unitPrice() == 10_000L,
+            "PRAGMA query_only=ON in-memory connection loads target record");
       }
     } finally {
       Files.deleteIfExists(dbPath);
+    }
+  }
+
+  private static void seedMarketDealHistory(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE p12_market_deal_history("
+          + "deal_id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, ref_id INTEGER NOT NULL,"
+          + "item_id TEXT NOT NULL, unit_price INTEGER NOT NULL, quantity INTEGER NOT NULL,"
+          + "seller_id INTEGER NOT NULL, buyer_id INTEGER NOT NULL, settled_at INTEGER NOT NULL)");
+      st.execute("INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
+          + "seller_id,buyer_id,settled_at) VALUES('AUCTION',11,'junk_01',1000,1,10,20,1000)");
+      st.execute("INSERT INTO p12_market_deal_history(channel,ref_id,item_id,unit_price,quantity,"
+          + "seller_id,buyer_id,settled_at) VALUES('AUCTION',12,'junk_01',10000,1,10,20,2000)");
     }
   }
 
