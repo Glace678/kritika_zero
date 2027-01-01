@@ -22,14 +22,14 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb;
-import org.jfzr.feature.StageRankingStore;
 
 public final class L025ChaosFirstClearLedger {
   public static final Set<Integer> VALID_DIFFICULTIES = Set.of(4, 109, 1009);
-  public static final int MAX_FLOOR = StageRankingStore.MAX_CLEAR_SECTORS;
+  public static final int MAX_FLOOR = L025ChaosHiddenFloorEngine.VANILLA_MAX_FLOOR;
   public static final String EXP_EVENT_PREFIX = "l025:chaos_first:";
   public static final String PROGRESS_TABLE = "l025_chaos_difficulty_progress";
   public static final String CLAIM_TABLE = "l025_chaos_first_clear_claim";
+  public static final String EXP_EVENT_TABLE = L025RewardGrantHelper.MINIMAL_EXP_EVENT_TABLE;
 
   private static final String[] SCHEMA_DDL = {
     "CREATE TABLE IF NOT EXISTS " + PROGRESS_TABLE + " ("
@@ -39,7 +39,8 @@ public final class L025ChaosFirstClearLedger {
     "CREATE TABLE IF NOT EXISTS " + CLAIM_TABLE + " ("
         + "character_id INTEGER NOT NULL, difficulty INTEGER NOT NULL, "
         + "floor INTEGER NOT NULL, reward_id TEXT NOT NULL, claimed_at INTEGER NOT NULL, "
-        + "PRIMARY KEY (character_id, difficulty, floor))"
+        + "PRIMARY KEY (character_id, difficulty, floor))",
+    L025RewardGrantHelper.EXP_EVENT_TABLE_DDL
   };
 
   public record FirstClearReward(
@@ -52,7 +53,8 @@ public final class L025ChaosFirstClearLedger {
     FLOOR_NOT_CLEARED,
     ALREADY_CLAIMED,
     REWARD_MISSING,
-    INVENTORY_FULL
+    INVENTORY_FULL,
+    EXP_GRANT_FAILED
   }
 
   public record ClaimResult(
@@ -86,7 +88,7 @@ public final class L025ChaosFirstClearLedger {
       info.put("StartedFloorNumber", clearedFloor > 0 ? 1L : 0L);
       info.put("OneTimeRewardSectorWhenStarted", (long) contiguousClaimedFloor);
       info.put("OneTimeRewardSector", (long) contiguousClaimedFloor);
-      info.put("NeedNewArenaInfo", clearedFloor == 0 ? 1L : 0L);
+      info.put("NeedNewArenaInfo", clearedFloor == 0);
       return Collections.unmodifiableMap(info);
     }
   }
@@ -274,14 +276,22 @@ public final class L025ChaosFirstClearLedger {
     if (!insertClaimRowInTx(conn, charId, difficulty, floor, reward.rewardId(), now)) {
       return ClaimResult.rejected(ClaimStatus.ALREADY_CLAIMED, difficulty, floor);
     }
+    CharacterProgressionDao.Change expChange = null;
+    long actualExp = 0L;
+    if (reward.expGranted() > 0L) {
+      expChange =
+          L025RewardGrantHelper.applyExpInTx(
+              conn, charId, expEventKey(difficulty, floor), reward.expGranted());
+      if (expChange == null || !expChange.applied() || expChange.amount() <= 0L) {
+        throw new BusinessRejectionException(
+            L025RewardGrantHelper.REJECT_EXP_GRANT_FAILED
+                + "Exp grant did not apply for char=" + charId + " floor=" + floor);
+      }
+      actualExp = expChange.amount();
+    }
     List<FeatureDb.InventoryChange> changes =
         L025RewardGrantHelper.grantInventoryItemStrict(
             conn, charId, reward.itemId(), reward.itemCount());
-    CharacterProgressionDao.Change expChange =
-        L025RewardGrantHelper.applyExpInTx(
-            conn, charId, expEventKey(difficulty, floor), reward.expGranted());
-    long actualExp =
-        expChange != null && expChange.applied() ? expChange.amount() : reward.expGranted();
     String actualItemId = changes.isEmpty() ? "" : reward.itemId();
     int actualItemCount = changes.isEmpty() ? 0 : reward.itemCount();
     return new ClaimResult(
@@ -307,7 +317,7 @@ public final class L025ChaosFirstClearLedger {
       ps.setInt(1, charId);
       ps.setInt(2, difficulty);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? Math.max(0, rs.getInt(1)) : 0;
+        return rs.next() ? Math.min(MAX_FLOOR, Math.max(0, rs.getInt(1))) : 0;
       }
     }
   }
@@ -345,7 +355,8 @@ public final class L025ChaosFirstClearLedger {
         if (!rs.next()) {
           return new long[] {0L, 0L};
         }
-        return new long[] {Math.max(0, rs.getInt(1)), Math.max(0L, rs.getLong(2))};
+        int clampedFloor = Math.min(MAX_FLOOR, Math.max(0, rs.getInt(1)));
+        return new long[] {clampedFloor, Math.max(0L, rs.getLong(2))};
       }
     }
   }
@@ -366,7 +377,7 @@ public final class L025ChaosFirstClearLedger {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           int floor = rs.getInt(1);
-          if (floor > 0) {
+          if (floor >= 1 && floor <= MAX_FLOOR) {
             floors.add(floor);
           }
         }
@@ -386,7 +397,7 @@ public final class L025ChaosFirstClearLedger {
   private static long computeBitmapLow64(NavigableSet<Integer> claimedFloors) {
     long bitmap = 0L;
     for (int floor : claimedFloors) {
-      if (floor >= 1 && floor <= 64) {
+      if (floor >= 1 && floor <= MAX_FLOOR) {
         bitmap |= 1L << (floor - 1);
       }
     }
@@ -429,6 +440,9 @@ public final class L025ChaosFirstClearLedger {
     String message = rejected.getMessage();
     if (message != null && message.startsWith(L025RewardGrantHelper.REJECT_INVENTORY_FULL)) {
       return ClaimStatus.INVENTORY_FULL;
+    }
+    if (message != null && message.startsWith(L025RewardGrantHelper.REJECT_EXP_GRANT_FAILED)) {
+      return ClaimStatus.EXP_GRANT_FAILED;
     }
     return ClaimStatus.REWARD_MISSING;
   }
