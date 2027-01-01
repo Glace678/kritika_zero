@@ -4,6 +4,10 @@
  * 【安全修改指南（供人类与轻量 AI 阅读）】变更 0x9F50/0x48DF 协议或 EnchantService 槽位解析后运行本回归。
  */
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
@@ -30,6 +34,7 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
+import org.slf4j.LoggerFactory;
 
 public final class EnchantRouterWireRegression {
   private static final int OP_ENCHANT = 0x9F50;
@@ -113,6 +118,7 @@ public final class EnchantRouterWireRegression {
       testExpiredAndIncompatibleRejections(db, ctx, sessionA, channelA);
       testCrossCharacterIsolation(db, ctx, sessionB, channelB);
       testMalformedFramesRejected(db, ctx, sessionA, channelA);
+      testMarketEscrowAndActiveTradeWireRejections(db, ctx, sessionA, channelA);
     } finally {
       channelA.finishAndReleaseAll();
       channelB.finishAndReleaseAll();
@@ -299,6 +305,63 @@ public final class EnchantRouterWireRegression {
     check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101") == scrollBefore,
         "malformed frames must not consume scroll");
     System.out.println("PASS [8/10]: malformed frames (redundant tail, bad CRC, invalid flag) rejected");
+  }
+
+  private static void testMarketEscrowAndActiveTradeWireRejections(
+      Database db, GameContext ctx, Session session, EmbeddedChannel channel) throws Exception {
+    Logger routerLogger = (Logger) LoggerFactory.getLogger(EconomyPacketRouter.class);
+    ListAppender<ILoggingEvent> appender = new ListAppender<>();
+    appender.start();
+    routerLogger.addAppender(appender);
+    try {
+      // 1. Market-escrowed bag sword (id=5001) must return 0x48DF(1), log WARN, and log zero ERROR.
+      long scrollBefore = queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101");
+      try (Connection conn = db.open()) {
+        EnchantService.bindMarketProductEnchants(conn, 101L, -777L, 5001L);
+      }
+      List<Packet> escrowReplies =
+          dispatchAndDrain(
+              ctx, session, channel, nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, false, 1, 0, 0)));
+      check(findEnchantResult(escrowReplies) == 1,
+          "market-escrowed 0x9F50 must return 0x48DF Result=1");
+      check(countOpcode(escrowReplies, OP_SET_ITEM) == 0 && countOpcode(escrowReplies, OP_SET_EQUIPMENT_SLOTS) == 0,
+          "market-escrowed 0x9F50 must not push item/equipment refresh frames");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101") == scrollBefore,
+          "market-escrowed 0x9F50 must not consume scroll");
+      boolean hasWarn = appender.list.stream().anyMatch(e -> e.getLevel() == Level.WARN);
+      boolean hasError = appender.list.stream().anyMatch(e -> e.getLevel() == Level.ERROR);
+      check(hasWarn && !hasError,
+          "market-escrowed 0x9F50 must log WARN and zero ERROR events");
+
+      // 2. Active trade_sessions(status='OPEN') must reject 0x9F50 with 0x48DF(1) and zero ERROR.
+      appender.list.clear();
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS trade_sessions("
+                + "trade_id TEXT PRIMARY KEY, initiator_id INTEGER NOT NULL, "
+                + "partner_id INTEGER NOT NULL DEFAULT 0, target_name TEXT NOT NULL, "
+                + "status TEXT NOT NULL)");
+        st.execute("INSERT INTO trade_sessions VALUES('wire-open-1',101,102,'BobHero','OPEN')");
+      }
+      List<Packet> tradeReplies =
+          dispatchAndDrain(
+              ctx, session, channel, nativePacket(OP_ENCHANT, buildEnchantPayload(0, 0, true, 1, 0, 0)));
+      check(findEnchantResult(tradeReplies) == 1,
+          "active OPEN trade session 0x9F50 must return 0x48DF Result=1");
+      check(queryLong(db, "SELECT stack_count FROM character_inventory WHERE id=5101") == scrollBefore,
+          "active OPEN trade session 0x9F50 must not consume scroll");
+      boolean tradeHasWarn = appender.list.stream().anyMatch(e -> e.getLevel() == Level.WARN);
+      boolean tradeHasError = appender.list.stream().anyMatch(e -> e.getLevel() == Level.ERROR);
+      check(tradeHasWarn && !tradeHasError,
+          "active OPEN trade session 0x9F50 must log WARN and zero ERROR events");
+      try (Connection conn = db.open(); var st = conn.createStatement()) {
+        st.execute("DELETE FROM trade_sessions WHERE trade_id='wire-open-1'");
+      }
+      System.out.println("PASS [8b/10]: market-escrow & active OPEN trade 0x9F50 return 0x48DF(1) with WARN/no-ERROR");
+    } finally {
+      routerLogger.detachAppender(appender);
+      appender.stop();
+    }
   }
 
   private static void testVanillaModeRealEnchant(Path dir) throws Exception {

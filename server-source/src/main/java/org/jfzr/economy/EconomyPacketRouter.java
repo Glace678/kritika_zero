@@ -96,11 +96,10 @@ public final class EconomyPacketRouter {
       dispatch(ctx, clientSession, op, owner, packet);
     } catch (IndexOutOfBoundsException
         | IllegalArgumentException
+        | IllegalStateException
         | ArithmeticException
         | RewardInventory.Full invalid) {
-      if (clientSession != null && clientSession.characterId() > 0) {
-        sendFailureReply(ctx, clientSession, op, packet, REJECT);
-      }
+      handleClientRejection(ctx, clientSession, op, packet, invalid);
     } catch (SQLException failure) {
       logSqlFailure(op, clientSession != null ? clientSession.characterId() : 0L, failure, failure);
       if (clientSession != null && clientSession.characterId() > 0) {
@@ -123,6 +122,27 @@ public final class EconomyPacketRouter {
       }
     }
     return true;
+  }
+
+  private static void handleClientRejection(
+      GameContext ctx, Session clientSession, int op, Packet packet, Exception invalid) {
+    SQLException sqlCause = findSqlCause(invalid);
+    if (sqlCause != null) {
+      logSqlFailure(op, clientSession != null ? clientSession.characterId() : 0L, sqlCause, invalid);
+      if (clientSession != null && clientSession.characterId() > 0) {
+        sendFailureReply(ctx, clientSession, op, packet, TRANSIENT_FAILURE);
+      }
+      return;
+    }
+    log.warn(
+        "[Economy] rejected local town transaction op=0x{} session={} char={}: {}",
+        Integer.toHexString(op).toUpperCase(),
+        clientSession != null ? clientSession.id() : "null",
+        clientSession != null ? clientSession.characterId() : 0,
+        invalid.getMessage());
+    if (clientSession != null && clientSession.characterId() > 0) {
+      sendFailureReply(ctx, clientSession, op, packet, REJECT);
+    }
   }
 
   private static void sendFailureReply(

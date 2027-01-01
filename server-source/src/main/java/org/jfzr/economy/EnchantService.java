@@ -280,7 +280,10 @@ public final class EnchantService {
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      EconomyTransaction.requireActiveCharacter(conn, characterId);
+      ensureNoActiveTradeSession(conn, characterId);
       EnchantWireQueries.readOwnedItem(conn, characterId, targetInventoryId);
+      ensureNotMarketEscrowed(conn, characterId, targetInventoryId);
       boolean removed = deleteOwnedEnchant(conn, characterId, targetInventoryId, slotIndex);
       tx.commit();
       return removed;
@@ -329,6 +332,7 @@ public final class EnchantService {
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      EconomyTransaction.requireActiveCharacter(conn, characterId);
       ApplyResult result = commitEnchant(
           conn, characterId, targetId, scrollId, slotIndex, requireExisting, rng, resourceRoot);
       tx.commit();
@@ -340,6 +344,7 @@ public final class EnchantService {
       Connection conn, long characterId, long targetId, long scrollId, int slotIndex,
       boolean requireExisting, RandomGenerator rng, Path resourceRoot)
       throws SQLException {
+    ensureNoActiveTradeSession(conn, characterId);
     EnchantWireQueries.ItemSnap target = EnchantWireQueries.readOwnedItem(conn, characterId, targetId);
     EnchantWireQueries.ItemSnap scroll = EnchantWireQueries.readOwnedItem(conn, characterId, scrollId);
     EnchantSdbResolver.EnchantSpec spec =
@@ -347,7 +352,7 @@ public final class EnchantService {
             conn, scroll.itemId(), scroll.paramsKey(), scroll.paramsVal(),
             scroll.statusKey(), scroll.statusVal(), resourceRoot);
     validateCompatibility(conn, characterId, target, scroll, spec, slotIndex);
-    ensureNotMarketEscrowed(conn, target.id());
+    ensureNotMarketEscrowed(conn, characterId, target.id());
     ensureNoCrossSlotDuplicate(conn, target.id(), slotIndex, spec);
     String previous = findExistingEnchantId(conn, target.id(), slotIndex);
     if (requireExisting && previous == null) {
@@ -455,7 +460,7 @@ public final class EnchantService {
     var charLevelRange = EquipmentIdentificationValues.parseLimitRange(scroll.limitLevel());
     if (!EquipmentIdentificationValues.isUnlimited(charLevelRange)) {
       Integer charLevel = EnchantWireQueries.readCharacterLevel(conn, characterId);
-      if (charLevel != null && !charLevelRange.has(charLevel)) {
+      if (charLevel == null || !charLevelRange.has(charLevel)) {
         throw new IllegalArgumentException(
             "Character level " + charLevel + " out of scroll limit " + scroll.limitLevel());
       }
@@ -474,15 +479,37 @@ public final class EnchantService {
     }
   }
 
-  private static void ensureNotMarketEscrowed(Connection conn, long inventoryId)
+  private static void ensureNotMarketEscrowed(Connection conn, long characterId, long inventoryId)
       throws SQLException {
     String sql =
-        "SELECT 1 FROM character_item_enchants WHERE inventory_id=? AND market_product_id!=0 LIMIT 1";
+        "SELECT 1 FROM character_item_enchants "
+            + "WHERE character_id=? AND inventory_id=? AND market_product_id!=0 LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, inventoryId);
+      ps.setLong(1, characterId);
+      ps.setLong(2, inventoryId);
       try (ResultSet rs = ps.executeQuery()) {
         if (rs.next()) {
           throw new IllegalStateException("Item is market-escrowed and read-only: " + inventoryId);
+        }
+      }
+    }
+  }
+
+  private static void ensureNoActiveTradeSession(Connection conn, long characterId)
+      throws SQLException {
+    if (!TradeModels.tableExists(conn, "trade_sessions")) {
+      return;
+    }
+    String sql =
+        "SELECT 1 FROM trade_sessions WHERE (initiator_id=? OR partner_id=?) "
+            + "AND status IN ('PENDING','OPEN','FIRST_CONFIRMED') LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setLong(2, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (rs.next()) {
+          throw new IllegalStateException(
+              "Cannot modify enchants during active trade session: " + characterId);
         }
       }
     }
@@ -569,7 +596,6 @@ public final class EnchantService {
 
   private static boolean deleteOwnedEnchant(Connection conn, long characterId, long inventoryId, int slotIndex)
       throws SQLException {
-    EconomyTransaction.requireActiveCharacter(conn, characterId);
     String sql =
         "DELETE FROM character_item_enchants "
             + "WHERE character_id=? AND inventory_id=? AND slot_index=? AND market_product_id=0";

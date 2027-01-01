@@ -234,7 +234,6 @@ final class EnchantWireQueries {
 
   static ItemSnap readOwnedItem(Connection conn, long characterId, long inventoryId)
       throws SQLException {
-    EconomyTransaction.requireActiveCharacter(conn, characterId);
     String sql = buildReadOwnedItemSql(conn);
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, inventoryId);
@@ -258,6 +257,7 @@ final class EnchantWireQueries {
   }
 
   private static String buildReadOwnedItemSql(Connection conn) throws SQLException {
+    boolean hasInvGrade = TradeModels.columnExists(conn, "character_inventory", "grade");
     boolean hasExpire = TradeModels.columnExists(conn, "character_inventory", "expire_time");
     boolean hasTab = TradeModels.columnExists(conn, "character_inventory", "tab");
     boolean hasItemTab = TradeModels.columnExists(conn, "ItemInfo", "InventoryTab");
@@ -270,8 +270,12 @@ final class EnchantWireQueries {
     boolean hasLimitGrade = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_TargetLimitGrade");
     boolean hasLimitItemLv = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_TargetLimitItemLevel");
     boolean hasLimitLv = TradeModels.columnExists(conn, "ItemInfo", "UsableInfo_LimitLevel");
+    String gradeExpr =
+        hasInvGrade
+            ? "COALESCE(NULLIF(TRIM(v.grade),''),NULLIF(TRIM(i.Grade),''),'LOW'),"
+            : "COALESCE(NULLIF(TRIM(i.Grade),''),'LOW'),";
     return "SELECT v.id,v.item_id,v.stack_count,v.equipped,COALESCE(i.EquipInfo_EquipPart,''),"
-        + "COALESCE(i.Grade,'LOW'),CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
+        + gradeExpr + "CAST(COALESCE(NULLIF(i.ItemLevel,''),'1') AS INTEGER),"
         + "COALESCE(i.UsableInfo_UseEffect,''),"
         + (hasExpire ? "COALESCE(v.expire_time,'')," : "'',")
         + (hasTab ? "COALESCE(v.tab,0)," : "0,")
@@ -285,7 +289,7 @@ final class EnchantWireQueries {
         + (hasLimitGrade ? "COALESCE(i.UsableInfo_TargetLimitGrade,'')," : "'',")
         + (hasLimitItemLv ? "COALESCE(i.UsableInfo_TargetLimitItemLevel,'')," : "'',")
         + (hasLimitLv ? "COALESCE(i.UsableInfo_LimitLevel,'') " : "'' ")
-        + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id "
+        + "FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id "
         + "WHERE v.id=? AND v.character_id=? AND (v.equipped!=0 OR v.slot_index>=0)";
   }
 
@@ -306,7 +310,11 @@ final class EnchantWireQueries {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : null;
+        if (!rs.next()) {
+          return null;
+        }
+        int level = rs.getInt(1);
+        return rs.wasNull() ? null : level;
       }
     }
   }
