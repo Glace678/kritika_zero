@@ -62,15 +62,16 @@ public final class L145TradeSnapshotHashTest {
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         backdateOfferUpdatedMs(tradeId, 4000L);
         Map<String, Object> firstRes = dispatch(
-            dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+            dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
         check("Alice".equals(firstRes.get("Confirmer")), "正常多件交易首次确认成功");
         String lockedHash = lockedSnapshotHashMap().get(tradeId);
         check(lockedHash != null && lockedHash.length() == 64, "锁单后生成 64 位 SHA-256 快照哈希");
 
         Map<String, Object> secondRes = dispatch(
-            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(offerVersion(tradeId)));
         check(Integer.valueOf(0).equals(secondRes.get("Result")), "正常多件+金钻交易原子提交成功");
         check(lockedSnapshotHashMap().get(tradeId) == null, "提交后清理 LOCKED_SNAPSHOT_HASH");
+        assertAllTradeMapsEmpty("正常多件交易提交后");
         check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 9600L, "Alice 金币精确守恒");
         check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 10400L, "Bob 金币精确守恒");
         check(scalar(db, "SELECT dia FROM game_character WHERE id=1") == 838L, "Alice 钻石含税守恒");
@@ -178,14 +179,14 @@ public final class L145TradeSnapshotHashTest {
 
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         backdateOfferUpdatedMs(tradeId, 4000L);
-        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
         check("LOCKED".equals(P12SocialService.currentTrade(1).status()), kind + " 锁单成功");
         check(lockedSnapshotHashMap().get(tradeId) != null, kind + " 已生成锁单快照哈希");
 
         applySingleByteTamper(db, tradeId, kind);
 
         Map<String, Object> secondRes = dispatch(
-            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(offerVersion(tradeId)));
         boolean rejected = Integer.valueOf(1).equals(secondRes.get("Result"));
         check(rejected, "篡改 " + kind + " 后最终确认必须被拦截");
         check(lockedSnapshotHashMap().get(tradeId) == null, "篡改 " + kind + " 拦截后清理快照哈希");
@@ -269,11 +270,12 @@ public final class L145TradeSnapshotHashTest {
 
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         backdateOfferUpdatedMs(tradeId, 4000L);
-        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+        dispatch(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
         check(lockedSnapshotHashMap().get(tradeId) != null, "缺列最小表正常生成快照哈希");
         Map<String, Object> commit = dispatch(
-            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+            dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(offerVersion(tradeId)));
         check(Integer.valueOf(0).equals(commit.get("Result")), "缺列最小表交易正常原子提交");
+        assertAllTradeMapsEmpty("缺列最小表交易提交后");
         check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=5001") == 2L
             && scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=6001") == 1L,
             "缺列最小表双边物品交换正确");
@@ -313,30 +315,33 @@ public final class L145TradeSnapshotHashTest {
         dispatch(dao, alice, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr("Bob"));
         String tradeId = P12SocialService.currentTrade(1).tradeId();
         Class<?> editsCls = Class.forName("org.jfzr.feature.TradeOfferEdits");
-        Method answer3 = editsCls.getDeclaredMethod(
-            "handleTradeAnswer", P12WaveStateDao.class, String.class, byte[].class);
-        answer3.setAccessible(true);
-        Method answer4 = editsCls.getDeclaredMethod(
-            "handleTradeAnswer", P12WaveStateDao.class, int.class, String.class, byte[].class);
-        answer4.setAccessible(true);
+        Method answer5 = editsCls.getDeclaredMethod(
+            "handleTradeAnswer", P12WaveStateDao.class, int.class, String.class, byte[].class, Map.class);
+        answer5.setAccessible(true);
         Method appendItem = editsCls.getDeclaredMethod(
             "appendEscrowItem", TradeEscrowState.class, boolean.class, long.class);
         appendItem.setAccessible(true);
 
-        // 先模拟 partnerId=2 已绑定到 PENDING 单，但调用方为 Alice(1) 或 Carol(3) 或无上下文 3 参直调
+        // 先模拟 partnerId=2 已绑定到 PENDING 单，但调用方为 Alice(1) 或 Carol(3) 或无身份(0)
         tradesByIdMap().computeIfPresent(tradeId, (id, cur) -> new TradeEscrowState(
             cur.tradeId(), cur.initiatorId(), 2, cur.targetName(),
             cur.gold(), cur.dia(), cur.partnerGold(), cur.partnerDia(),
             cur.itemsA(), cur.itemsB(), "PENDING"));
-        answer4.invoke(null, dao, 1, tradeId, u32s(0));
-        check("PENDING".equals(P12SocialService.currentTrade(1).status()),
+        Map<String, Object> out1 = new HashMap<>();
+        answer5.invoke(null, dao, 1, tradeId, u32s(0), out1);
+        check(Integer.valueOf(1).equals(out1.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
             "发起方 Alice(1) 越权调用 handleTradeAnswer 被拒绝");
-        answer4.invoke(null, dao, 3, tradeId, u32s(0));
-        check("PENDING".equals(P12SocialService.currentTrade(1).status()),
+        Map<String, Object> out3 = new HashMap<>();
+        answer5.invoke(null, dao, 3, tradeId, u32s(0), out3);
+        check(Integer.valueOf(1).equals(out3.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
             "第三方 Carol(3) 越权调用 handleTradeAnswer 被拒绝");
-        answer3.invoke(null, dao, tradeId, u32s(0));
-        check("PENDING".equals(P12SocialService.currentTrade(1).status()),
-            "无会话上下文直接 3 参调用 handleTradeAnswer 被拒绝");
+        Map<String, Object> out0 = new HashMap<>();
+        answer5.invoke(null, dao, 0, tradeId, u32s(0), out0);
+        check(Integer.valueOf(1).equals(out0.get("Result"))
+            && "PENDING".equals(P12SocialService.currentTrade(1).status()),
+            "无效身份 partyId=0 调用 handleTradeAnswer 被拒绝");
         dispatch(dao, alice, P12SocialService.OP_TRADE_ANSWER, u32s(0));
         check("PENDING".equals(P12SocialService.currentTrade(1).status()),
             "Alice 经由 P12SocialService 发 OP_TRADE_ANSWER 被拒绝");
@@ -359,8 +364,9 @@ public final class L145TradeSnapshotHashTest {
         }
 
         // 仅 partnerId=2 本人应答才转为 OPEN
-        answer4.invoke(null, dao, 2, tradeId, u32s(0));
-        check("OPEN".equals(P12SocialService.currentTrade(1).status()),
+        Map<String, Object> out2 = new HashMap<>();
+        answer5.invoke(null, dao, 2, tradeId, u32s(0), out2);
+        check(out2.get("Result") == null && "OPEN".equals(P12SocialService.currentTrade(1).status()),
             "partnerId=2 本人应答后转为 OPEN");
 
         // 真实冷却拦截验证：即使设置 confirmCooldownMs=0，改价后立即确认仍被拦截
@@ -368,7 +374,7 @@ public final class L145TradeSnapshotHashTest {
         try {
           dispatch(dao, alice, P12SocialService.OP_TRADE_PUT_GOLD, u32s(100, 0));
           Map<String, Object> earlyConfirm = dispatch(
-              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
           check(Integer.valueOf(1).equals(earlyConfirm.get("Result"))
               && earlyConfirm.get("CooldownMs") instanceof Long ms && ms > 0L,
               "0ms 冷却配置下改价后立即首次确认被 1000ms 下限拦截");
@@ -376,7 +382,7 @@ public final class L145TradeSnapshotHashTest {
               "冷却拦截后交易仍保持 ESCROW 未锁单");
           Thread.sleep(1050L);
           Map<String, Object> afterCooldown = dispatch(
-              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(offerVersion(tradeId)));
           check("Alice".equals(afterCooldown.get("Confirmer"))
               && "LOCKED".equals(P12SocialService.currentTrade(1).status()),
               "等待最小冷却窗口结束后首次确认成功锁单");
@@ -384,6 +390,7 @@ public final class L145TradeSnapshotHashTest {
           System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
         }
         dispatch(dao, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+        assertAllTradeMapsEmpty("状态机与冷却守卫取消后");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
@@ -479,6 +486,23 @@ public final class L145TradeSnapshotHashTest {
   @SuppressWarnings("unchecked")
   private static ConcurrentHashMap<String, TradeEscrowState> tradesByIdMap() throws Exception {
     return (ConcurrentHashMap<String, TradeEscrowState>) tradeBookField("TRADES_BY_ID");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int offerVersion(String tradeId) throws Exception {
+    return ((ConcurrentHashMap<String, Integer>) tradeBookField("OFFER_VERSION"))
+        .getOrDefault(tradeId, 0);
+  }
+
+  private static void assertAllTradeMapsEmpty(String phase) throws Exception {
+    for (String fieldName : new String[] {
+        "TRADES_BY_ID", "CHAR_TO_TRADE", "FIRST_APPROVER", "OFFER_VERSION", "LOCKED_SNAPSHOT_HASH"
+    }) {
+      Map<?, ?> map = (Map<?, ?>) tradeBookField(fieldName);
+      check(map.isEmpty(), phase + " " + fieldName + " 必须为空, actual=" + map);
+    }
+    Set<?> inFlight = (Set<?>) tradeBookField("IN_FLIGHT_COMMITS");
+    check(inFlight.isEmpty(), phase + " IN_FLIGHT_COMMITS 必须为空, actual=" + inFlight);
   }
 
   private static Object tradeBookField(String name) throws Exception {

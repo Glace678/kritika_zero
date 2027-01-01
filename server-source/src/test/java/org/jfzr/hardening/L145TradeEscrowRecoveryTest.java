@@ -13,9 +13,19 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -42,6 +52,9 @@ public final class L145TradeEscrowRecoveryTest {
       verifyExpireStaleTradesByTtl(root.resolve("ttl-expiry.db"));
       verifyAutoRecoveryOnFirstTouchAndTradeActions(root.resolve("auto-heal.db"));
       verifyCommitRuntimeExceptionPersistsRolledBack(root.resolve("commit-exception.db"));
+      verifyConcurrentCommitVsOrphanRecoveryStress(root.resolve("concurrent-commit-recovery.db"));
+      verifyConcurrentTradeBeginCasStress(root.resolve("concurrent-begin-cas.db"));
+      verifyLazyStaleTradeExpiryOnTradeBegin(root.resolve("lazy-stale-expiry.db"));
       System.out.println("L145TradeEscrowRecoveryTest passed");
     } finally {
       clearTradeEscrowBookMemory();
@@ -193,7 +206,6 @@ public final class L145TradeEscrowRecoveryTest {
 
   private static void verifyCommitRuntimeExceptionPersistsRolledBack(Path dbFile) throws Exception {
     clearTradeEscrowBookMemory();
-    System.setProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP, "0");
     try (Database db = new Database(dbFile.toString(), SoloBalance.VANILLA)) {
       exec(db, "CREATE TABLE game_character("
           + "id INTEGER PRIMARY KEY, name TEXT, gold INTEGER, dia INTEGER, "
@@ -209,9 +221,10 @@ public final class L145TradeEscrowRecoveryTest {
       sendTrade(dao, bob, P12SocialService.OP_TRADE_ANSWER, answerBody(0));
       sendTrade(dao, alice, P12SocialService.OP_TRADE_PUT_GOLD, goldBody(250, 0));
       String tradeId = P12SocialService.currentTrade(1).tradeId();
+      backdateOfferUpdatedMs(tradeId, 4000L);
 
-      Map<String, Object> firstOverrides =
-          sendTrade(dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, new byte[0]);
+      Map<String, Object> firstOverrides = sendTrade(
+          dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, versionBody(offerVersion(tradeId)));
       check(!"1".equals(String.valueOf(firstOverrides.get("Result"))),
           "first confirm should succeed: " + firstOverrides);
       check("LOCKED".equals(dao.loadTradeEscrowState(tradeId)), "trade persisted as LOCKED");
@@ -222,8 +235,8 @@ public final class L145TradeEscrowRecoveryTest {
       exec(db, "CREATE TRIGGER tr_inject_sqlite_busy BEFORE UPDATE ON game_character "
           + "BEGIN SELECT RAISE(ABORT, 'SQLITE_BUSY simulated'); END");
 
-      Map<String, Object> secondOverrides =
-          sendTrade(dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, new byte[0]);
+      Map<String, Object> secondOverrides = sendTrade(
+          dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, versionBody(offerVersion(tradeId)));
       exec(db, "DROP TRIGGER tr_inject_sqlite_busy");
 
       check(Integer.valueOf(1).equals(secondOverrides.get("Result")),
@@ -237,8 +250,150 @@ public final class L145TradeEscrowRecoveryTest {
           "Alice gold unchanged after failed commit");
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=2") == 5000L,
           "Bob gold unchanged after failed commit");
-    } finally {
-      System.clearProperty(TradeTransactionService.CONFIRM_COOLDOWN_MS_PROP);
+      assertAllTradeMapsEmpty("after commit exception rollback");
+    }
+  }
+
+  private static void verifyConcurrentCommitVsOrphanRecoveryStress(Path dbFile) throws Exception {
+    clearTradeEscrowBookMemory();
+    try (Database db = new Database(dbFile.toString(), SoloBalance.VANILLA)) {
+      exec(db, "CREATE TABLE game_character("
+          + "id INTEGER PRIMARY KEY, name TEXT, gold INTEGER, dia INTEGER, "
+          + "level INTEGER DEFAULT 60, updated_at TEXT DEFAULT '')");
+      exec(db, "INSERT INTO game_character(id,name,gold,dia,level) VALUES "
+          + "(1,'Alice',100000,1000,60),(2,'Bob',100000,1000,60)");
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session alice = newSession(1, "Alice");
+      Session bob = newSession(2, "Bob");
+
+      ExecutorService pool = Executors.newFixedThreadPool(16);
+      try {
+        for (int round = 0; round < 100; round++) {
+          sendTrade(dao, alice, P12SocialService.OP_TRADE_BEGIN, beginBody("Bob"));
+          sendTrade(dao, bob, P12SocialService.OP_TRADE_ANSWER, answerBody(0));
+          sendTrade(dao, alice, P12SocialService.OP_TRADE_PUT_GOLD, goldBody(10, 0));
+          String tradeId = P12SocialService.currentTrade(1).tradeId();
+          backdateOfferUpdatedMs(tradeId, 4000L);
+          Map<String, Object> first = sendTrade(
+              dao, alice, P12SocialService.OP_TRADE_FIRST_CONFIRM, versionBody(offerVersion(tradeId)));
+          check("Alice".equals(first.get("Confirmer")), "round " + round + " first confirm failed");
+
+          int confirmVersion = offerVersion(tradeId);
+          CountDownLatch start = new CountDownLatch(1);
+          List<Future<?>> futures = new ArrayList<>();
+          AtomicInteger orphanRecovered = new AtomicInteger(0);
+          Future<Map<String, Object>> commitFuture = pool.submit(() -> {
+            start.await();
+            return sendTrade(
+                dao, bob, P12SocialService.OP_TRADE_SECOND_CONFIRM, versionBody(confirmVersion));
+          });
+          for (int t = 0; t < 15; t++) {
+            final int worker = t;
+            futures.add(pool.submit(() -> {
+              start.await();
+              int recovered = (worker % 2 == 0)
+                  ? TradeEscrowBook.recoverOrphanedEscrows(dao)
+                  : invokeRecoverForCharacter(dao, 1);
+              orphanRecovered.addAndGet(recovered);
+              return null;
+            }));
+          }
+          start.countDown();
+          Map<String, Object> second = commitFuture.get();
+          for (Future<?> f : futures) {
+            f.get();
+          }
+          check(Integer.valueOf(0).equals(second.get("Result")),
+              "round " + round + " commit must succeed, got " + second);
+          check(orphanRecovered.get() == 0,
+              "round " + round + " in-flight commit must never be misclassified as orphan, got "
+                  + orphanRecovered.get());
+          check("COMMITTED".equals(dao.loadTradeEscrowState(tradeId)),
+              "round " + round + " DB state must remain COMMITTED, got "
+                  + dao.loadTradeEscrowState(tradeId));
+          assertAllTradeMapsEmpty("concurrent commit round " + round);
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=1") == 99000L,
+          "Alice gold after 100 concurrent commits must be 99000");
+      check(queryLong(db, "SELECT gold FROM game_character WHERE id=2") == 101000L,
+          "Bob gold after 100 concurrent commits must be 101000");
+      check(countBlockingTrades(db, 1) == 0L && countBlockingTrades(db, 2) == 0L,
+          "zero orphaned/blocking trades after 100 concurrent commit rounds");
+    }
+  }
+
+  private static void verifyConcurrentTradeBeginCasStress(Path dbFile) throws Exception {
+    clearTradeEscrowBookMemory();
+    try (Database db = new Database(dbFile.toString(), SoloBalance.VANILLA)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session alice = newSession(41, "Alice41");
+      ExecutorService pool = Executors.newFixedThreadPool(16);
+      try {
+        for (int round = 0; round < 20; round++) {
+          sendTrade(dao, alice, P12SocialService.OP_TRADE_BEGIN, beginBody("InitTarget" + round));
+          CountDownLatch start = new CountDownLatch(1);
+          List<Future<Map<String, Object>>> futures = new ArrayList<>();
+          for (int t = 0; t < 16; t++) {
+            final String target = "Target_" + round + "_" + t;
+            futures.add(pool.submit(() -> {
+              start.await();
+              return sendTrade(dao, alice, P12SocialService.OP_TRADE_BEGIN, beginBody(target));
+            }));
+          }
+          start.countDown();
+          int successes = 0;
+          for (Future<Map<String, Object>> f : futures) {
+            if (!Integer.valueOf(1).equals(f.get().get("Result"))) {
+              successes++;
+            }
+          }
+          check(successes >= 1, "round " + round + " at least one concurrent handleTradeBegin must succeed");
+          var active = P12SocialService.currentTrade(41);
+          check(active != null, "round " + round + " winning session must remain active in memory");
+          Map<?, ?> tradesById = (Map<?, ?>) tradeBookField("TRADES_BY_ID");
+          Map<?, ?> pendingByTarget = (Map<?, ?>) tradeBookField("PENDING_BY_TARGET");
+          check(tradesById.size() == 1 && tradesById.containsKey(active.tradeId()),
+              "round " + round + " TRADES_BY_ID must have exactly 1 active trade, got " + tradesById.size());
+          check(pendingByTarget.size() == 1 && active.tradeId().equals(pendingByTarget.get(active.targetName())),
+              "round " + round + " PENDING_BY_TARGET must match winning trade");
+          sendTrade(dao, alice, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+          assertAllTradeMapsEmpty("concurrent begin round " + round);
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+    }
+  }
+
+  private static void verifyLazyStaleTradeExpiryOnTradeBegin(Path dbFile) throws Exception {
+    clearTradeEscrowBookMemory();
+    try (Database db = new Database(dbFile.toString(), SoloBalance.VANILLA)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session alice = newSession(51, "Alice51");
+      Session bob = newSession(52, "Bob52");
+      Session carol = newSession(53, "Carol53");
+
+      sendTrade(dao, alice, P12SocialService.OP_TRADE_BEGIN, beginBody("Bob52"));
+      sendTrade(dao, bob, P12SocialService.OP_TRADE_ANSWER, answerBody(0));
+      String staleId = P12SocialService.currentTrade(51).tradeId();
+
+      long oldTs = System.currentTimeMillis() - (TradeTransactionService.openTtlSec() * 1000L + 60_000L);
+      exec(db, "UPDATE p12_trade_escrow SET updated_at=" + oldTs + " WHERE trade_id='" + staleId + "'");
+      ((AtomicLong) tradeBookField("LAST_LAZY_EXPIRE_MS")).set(0L);
+
+      sendTrade(dao, carol, P12SocialService.OP_TRADE_BEGIN, beginBody("Dave54"));
+      check("ROLLED_BACK".equals(dao.loadTradeEscrowState(staleId)),
+          "lazy expiry triggered by handleTradeBegin must roll back stale trade in DB");
+      check(P12SocialService.currentTrade(51) == null && P12SocialService.currentTrade(52) == null,
+          "lazy expiry must purge stale trade from memory");
+      check(P12SocialService.currentTrade(53) != null,
+          "new trade initiated by Carol must remain active");
+
+      sendTrade(dao, carol, P12SocialService.OP_TRADE_CANCEL, new byte[0]);
+      assertAllTradeMapsEmpty("after lazy expiry verification");
     }
   }
 
@@ -270,6 +425,46 @@ public final class L145TradeEscrowRecoveryTest {
 
   private static byte[] goldBody(int gold, int dia) {
     return new PacketWriter().u32(gold).u32(dia).toByteArray();
+  }
+
+  private static byte[] versionBody(int version) {
+    return new PacketWriter().u32(version).toByteArray();
+  }
+
+  @SuppressWarnings("unchecked")
+  private static int offerVersion(String tradeId) throws Exception {
+    return ((Map<String, Integer>) tradeBookField("OFFER_VERSION")).getOrDefault(tradeId, 0);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void backdateOfferUpdatedMs(String tradeId, long deltaMs) throws Exception {
+    ((Map<String, Long>) tradeBookField("OFFER_UPDATED_MS"))
+        .put(tradeId, System.currentTimeMillis() - deltaMs);
+  }
+
+  private static int invokeRecoverForCharacter(P12WaveStateDao dao, int characterId)
+      throws Exception {
+    var m = TradeEscrowBook.class.getDeclaredMethod(
+        "recoverOrphanedEscrowsForCharacter", P12WaveStateDao.class, int.class);
+    m.setAccessible(true);
+    return (Integer) m.invoke(null, dao, characterId);
+  }
+
+  private static Object tradeBookField(String fieldName) throws Exception {
+    Field field = TradeEscrowBook.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return field.get(null);
+  }
+
+  private static void assertAllTradeMapsEmpty(String phase) throws Exception {
+    for (String fieldName : new String[] {
+        "TRADES_BY_ID", "CHAR_TO_TRADE", "FIRST_APPROVER", "OFFER_VERSION", "LOCKED_SNAPSHOT_HASH"
+    }) {
+      Map<?, ?> map = (Map<?, ?>) tradeBookField(fieldName);
+      check(map.isEmpty(), phase + ": " + fieldName + " must be empty, got " + map);
+    }
+    Set<?> inFlight = (Set<?>) tradeBookField("IN_FLIGHT_COMMITS");
+    check(inFlight.isEmpty(), phase + ": IN_FLIGHT_COMMITS must be empty, got " + inFlight);
   }
 
   private static long countBlockingTrades(Database db, int charId) throws Exception {
@@ -317,20 +512,26 @@ public final class L145TradeEscrowRecoveryTest {
       "PENDING_BY_TARGET",
       "FIRST_APPROVER",
       "OFFER_UPDATED_MS",
+      "OFFER_VERSION",
+      "LOCKED_SNAPSHOT_HASH",
       "QUANTITIES",
       "TRADE_DAOS",
       "TRADE_TOUCHED_MS",
-      "RECOVERED_DAOS"
+      "RECOVERED_DAOS",
+      "IN_FLIGHT_COMMITS"
     }) {
-      Field field = TradeEscrowBook.class.getDeclaredField(fieldName);
-      field.setAccessible(true);
-      Object mapObj = field.get(null);
-      if (mapObj instanceof Map<?, ?> map) {
+      Object obj = tradeBookField(fieldName);
+      if (obj instanceof Map<?, ?> map) {
         synchronized (map) {
           map.clear();
         }
+      } else if (obj instanceof Collection<?> col) {
+        synchronized (col) {
+          col.clear();
+        }
       }
     }
+    ((AtomicLong) tradeBookField("LAST_LAZY_EXPIRE_MS")).set(0L);
   }
 
   private static void check(boolean ok, String reason) {

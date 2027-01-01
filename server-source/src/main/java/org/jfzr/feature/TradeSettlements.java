@@ -122,7 +122,8 @@ final class TradeSettlements {
     }
     TradeEscrowState[] cancelled = new TradeEscrowState[1];
     TRADES_BY_ID.computeIfPresent(tradeId, (id, existing) -> {
-      if (!isParticipant(existing, partyId)) {
+      if (!isParticipant(existing, partyId) || "COMMITTING".equals(existing.status())
+          || TradeEscrowBook.IN_FLIGHT_COMMITS.contains(id)) {
         overrides.put("Result", 1);
         return existing;
       }
@@ -233,7 +234,8 @@ final class TradeSettlements {
   private static TradeEscrowState evaluateTradeCommit(TradeEscrowState existing,
       String expectedHash, TradeEscrowState[] beforeSnap, TradeEscrowState[] outcome,
       int[] resultCode) {
-    if (!"LOCKED".equals(existing.status())) {
+    if (!"LOCKED".equals(existing.status())
+        || TradeEscrowBook.IN_FLIGHT_COMMITS.contains(existing.tradeId())) {
       return existing;
     }
     boolean uidConserved = P12EconomyService.verifyUidConservation(
@@ -241,17 +243,17 @@ final class TradeSettlements {
     boolean nonNegative = existing.gold() >= 0L && existing.dia() >= 0L
         && existing.partnerGold() >= 0L && existing.partnerDia() >= 0L;
     boolean hasSnapshotHash = expectedHash != null && !expectedHash.isBlank();
-    TradeEscrowBook.removeTradeIndex(existing);
+    TradeEscrowBook.IN_FLIGHT_COMMITS.add(existing.tradeId());
     beforeSnap[0] = existing;
     if (!uidConserved || !nonNegative || !hasSnapshotHash) {
       outcome[0] = TradeEscrowBook.withStatus(existing, "ROLLED_BACK");
-      return null;
+      return TradeEscrowBook.withStatus(existing, "COMMITTING");
     }
     resultCode[0] = 0;
     outcome[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
         existing.partnerId(), existing.targetName(), existing.partnerGold(), existing.partnerDia(),
         existing.gold(), existing.dia(), existing.itemsB(), existing.itemsA(), "COMMITTED");
-    return null;
+    return TradeEscrowBook.withStatus(existing, "COMMITTING");
   }
 
   private static void healCharacterOrphansOnCancel(P12WaveStateDao stateDao, int partyId) {
@@ -272,35 +274,44 @@ final class TradeSettlements {
   private static void finalizeTradeCommit(P12WaveStateDao stateDao, TradeEscrowState beforeSnap,
       TradeEscrowState outcome, int resultCode, Map<String, Object> overrides,
       Map<Long, Integer> quantities, String expectedHash) {
-    if (resultCode != 0 || beforeSnap == null) {
-      TradeEscrowBook.persistEscrow(stateDao, outcome);
-      overrides.put("Result", resultCode);
-      return;
-    }
-    P12StockSaveBridge.Outcome stockOutcome;
     try {
-      stockOutcome = commitWithSnapshotHash(
-          stateDao, beforeSnap, outcome, quantities, expectedHash);
-    } catch (RuntimeException | Error failure) {
-      overrides.put("Result", 1);
-      rollbackEscrowOnCommitFailure(stateDao, beforeSnap, failure);
-      if (failure instanceof Error error) {
-        throw error;
+      if (resultCode != 0 || beforeSnap == null) {
+        TradeEscrowBook.persistEscrow(stateDao, outcome);
+        overrides.put("Result", resultCode);
+        return;
       }
-      log.warn("[trade] atomic commit failed trade={}: {}",
-          beforeSnap.tradeId(), failure.getMessage(), failure);
-      return;
+      P12StockSaveBridge.Outcome stockOutcome;
+      try {
+        stockOutcome = commitWithSnapshotHash(
+            stateDao, beforeSnap, outcome, quantities, expectedHash);
+      } catch (RuntimeException | Error failure) {
+        overrides.put("Result", 1);
+        rollbackEscrowOnCommitFailure(stateDao, beforeSnap, failure);
+        if (failure instanceof Error error) {
+          throw error;
+        }
+        log.warn("[trade] atomic commit failed trade={}: {}",
+            beforeSnap.tradeId(), failure.getMessage(), failure);
+        return;
+      }
+      if (stockOutcome == P12StockSaveBridge.Outcome.REJECTED) {
+        TradeEscrowBook.persistEscrow(stateDao, TradeEscrowBook.withStatus(beforeSnap, "ROLLED_BACK"));
+        overrides.put("Result", 1);
+        return;
+      }
+      if (stockOutcome == P12StockSaveBridge.Outcome.COMMITTED) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      } else {
+        TradeEscrowBook.persistEscrow(stateDao, outcome);
+      }
+      applyCommitFeeOverrides(beforeSnap, overrides);
+    } finally {
+      TradeEscrowBook.finishInFlightCommit(beforeSnap);
     }
-    if (stockOutcome == P12StockSaveBridge.Outcome.REJECTED) {
-      TradeEscrowBook.persistEscrow(stateDao, TradeEscrowBook.withStatus(beforeSnap, "ROLLED_BACK"));
-      overrides.put("Result", 1);
-      return;
-    }
-    if (stockOutcome == P12StockSaveBridge.Outcome.COMMITTED) {
-      overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
-    } else {
-      TradeEscrowBook.persistEscrow(stateDao, outcome);
-    }
+  }
+
+  private static void applyCommitFeeOverrides(
+      TradeEscrowState beforeSnap, Map<String, Object> overrides) {
     long diaFeeA = beforeSnap.dia() / 20L;
     long diaFeeB = beforeSnap.partnerDia() / 20L;
     long totalDiaFee = diaFeeA + diaFeeB;

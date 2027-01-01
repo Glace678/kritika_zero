@@ -5,9 +5,6 @@
 
 package org.jfzr.feature;
 
-import static org.jfzr.feature.TradeEscrowBook.PENDING_BY_TARGET;
-
-import static org.jfzr.feature.TradeEscrowBook.LOCKED_SNAPSHOT_HASH;
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
 import java.util.LinkedHashSet;
@@ -23,6 +20,7 @@ final class TradeOfferEdits {
 
   static void handleTradeBegin(P12WaveStateDao stateDao, int partyId, String actorName,
       byte[] body, Map<String, Object> overrides) {
+    TradeEscrowBook.expireStaleTradesIfDue(stateDao, System.currentTimeMillis());
     String target = P12WireDecoders.tryReadWideStringAt(body, 0);
     String safeTarget = target.isEmpty() ? "Partner" : target;
     if (isSelfTarget(stateDao, partyId, actorName, safeTarget)) {
@@ -31,23 +29,23 @@ final class TradeOfferEdits {
     }
     TradeEscrowState previous = TradeEscrowBook.currentTrade(partyId);
     if (previous != null) {
-      if ("LOCKED".equals(previous.status()) || "COMMITTED".equals(previous.status())) {
+      if ("LOCKED".equals(previous.status()) || "COMMITTED".equals(previous.status())
+          || "COMMITTING".equals(previous.status())) {
         overrides.put("Result", 1);
         return;
       }
-      TradeEscrowBook.removeTrade(previous);
-      TradeEscrowBook.persistEscrow(stateDao, TradeEscrowBook.withStatus(previous, "ROLLED_BACK"));
+      if (!TradeEscrowBook.removeTrade(stateDao, previous)) {
+        overrides.put("Result", 1);
+        return;
+      }
     }
     String tradeId = "tr-" + partyId + "-" + UUID.randomUUID();
     TradeEscrowState escrow = new TradeEscrowState(
         tradeId, partyId, 0, safeTarget, 0L, 0L, 0L, 0L, Set.of(), Set.of(), "PENDING");
-    TRADES_BY_ID.put(tradeId, escrow);
-    if (PENDING_BY_TARGET.putIfAbsent(safeTarget, tradeId) != null) {
-      TRADES_BY_ID.remove(tradeId, escrow);
+    if (!TradeEscrowBook.tryRegisterNewTrade(escrow)) {
       overrides.put("Result", 1);
       return;
     }
-    TradeEscrowBook.storeTrade(escrow);
     TradeEscrowBook.persistEscrow(stateDao, escrow);
     overrides.put("Requester", actorName);
     overrides.put("Target", safeTarget);
@@ -102,7 +100,6 @@ final class TradeOfferEdits {
 
   static TradeEscrowState appendEscrowItem(
       TradeEscrowState existing, boolean isPartner, long itemUid) {
-    TradeEscrowBook.clearResolvedActor();
     if (existing == null || !isEditableStatus(existing.status())) {
       return existing;
     }
@@ -117,9 +114,7 @@ final class TradeOfferEdits {
       updatedA.add(itemUid);
       nextA = Set.copyOf(updatedA);
     }
-    TradeEscrowBook.OFFER_UPDATED_MS.put(existing.tradeId(), System.currentTimeMillis());
-    TradeEscrowBook.bumpVersion(existing.tradeId());
-    LOCKED_SNAPSHOT_HASH.remove(existing.tradeId());
+    TradeEscrowBook.invalidateOfferLock(existing.tradeId());
     return new TradeEscrowState(existing.tradeId(), existing.initiatorId(), existing.partnerId(),
         existing.targetName(), existing.gold(), existing.dia(), existing.partnerGold(),
         existing.partnerDia(), nextA, nextB, "ESCROW");
@@ -131,7 +126,6 @@ final class TradeOfferEdits {
 
   static void handleTradePutGold(P12WaveStateDao stateDao, int partyId, String tradeId,
       byte[] body, Map<String, Object> overrides) {
-    TradeEscrowBook.clearResolvedActor();
     int rawGold = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
     int rawDia = 0;
     if (body != null && body.length >= 8) {
@@ -161,9 +155,7 @@ final class TradeOfferEdits {
       long nextGoldB = isPartner ? safeGold : existing.partnerGold();
       long nextDiaA = isPartner ? existing.dia() : safeDia;
       long nextDiaB = isPartner ? safeDia : existing.partnerDia();
-      TradeEscrowBook.OFFER_UPDATED_MS.put(id, System.currentTimeMillis());
-      TradeEscrowBook.bumpVersion(id);
-      LOCKED_SNAPSHOT_HASH.remove(id);
+      TradeEscrowBook.invalidateOfferLock(id);
       snapshot[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
           existing.partnerId(), existing.targetName(), nextGoldA, nextDiaA, nextGoldB, nextDiaB,
           existing.itemsA(), existing.itemsB(), "ESCROW");
