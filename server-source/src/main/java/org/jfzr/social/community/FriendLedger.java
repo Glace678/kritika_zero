@@ -104,8 +104,9 @@ public final class FriendLedger {
     String sql = """
         SELECT 1 FROM game_character blocker
         JOIN p12_friend_relation rel ON rel.character_id=blocker.id AND rel.relation_type='BLOCKED'
-        JOIN game_character blocked ON blocked.account_id=? AND rel.target_name=blocked.name
-        WHERE blocker.account_id=?
+        JOIN game_character blocked
+          ON blocked.account_id=? AND blocked.delete_at IS NULL AND rel.target_name=blocked.name
+        WHERE blocker.account_id=? AND blocker.delete_at IS NULL
         LIMIT 1
         """;
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
@@ -123,30 +124,6 @@ public final class FriendLedger {
         || isAccountBlockedBy(connection, accountB, accountA);
   }
 
-  private static boolean isBlocked(
-      Connection connection,
-      long blockerAccountId,
-      int blockerCharacterId,
-      long blockedAccountId,
-      int blockedCharacterId)
-      throws SQLException {
-    String sql = """
-        SELECT 1 FROM game_character blocker
-        JOIN p12_friend_relation rel ON rel.character_id=blocker.id AND rel.relation_type='BLOCKED'
-        JOIN game_character blocked ON blocked.account_id=? AND blocked.delete_at IS NULL
-          AND (?=0 OR blocked.id=?)
-        WHERE blocker.account_id=? AND blocker.delete_at IS NULL AND (?=0 OR blocker.id=?)
-          AND rel.target_name=blocked.name
-        LIMIT 1
-        """;
-    try (PreparedStatement statement = prepare(
-            connection, sql, blockedAccountId, blockedCharacterId, blockedCharacterId,
-            blockerAccountId, blockerCharacterId, blockerCharacterId);
-        ResultSet rows = statement.executeQuery()) {
-      return rows.next();
-    }
-  }
-
   long insertOnce(String name, String kind) throws SQLException {
     ensureBestFriendSchema();
     require(!hasOwnRelation(kind, name), "relationship already exists");
@@ -154,6 +131,7 @@ public final class FriendLedger {
     require(countByKind(kind) < limit, "relation_limit_reached");
     long now = System.currentTimeMillis();
     if (BEST.equals(kind)) {
+      purgeSoftDeletedBestFriendRows(actor.accountId());
       String sql = """
           INSERT OR IGNORE INTO p12_best_friend_relation(character_id,target_login,memo,updated_at)
           VALUES(?,?,'',?)
@@ -223,12 +201,22 @@ public final class FriendLedger {
         actor.characterId(), name, kind);
   }
 
+  private void purgeSoftDeletedBestFriendRows(long accountId) throws SQLException {
+    String sql = """
+        DELETE FROM p12_best_friend_relation
+        WHERE character_id IN (
+          SELECT id FROM game_character WHERE account_id=? AND delete_at IS NOT NULL
+        )
+        """;
+    executeUpdate(sql, accountId);
+  }
+
   private int countByKind(String kind) throws SQLException {
     if (BEST.equals(kind)) {
       ensureBestFriendSchema();
       String sql = """
           SELECT COUNT(*) FROM p12_best_friend_relation rel
-          JOIN game_character ch ON ch.id=rel.character_id
+          JOIN game_character ch ON ch.id=rel.character_id AND ch.delete_at IS NULL
           WHERE ch.account_id=?
           """;
       return queryInt(sql, actor.accountId());
@@ -409,8 +397,8 @@ public final class FriendLedger {
     String sql = """
         DELETE FROM p12_friend_relation
         WHERE relation_type='FRIEND'
-          AND character_id IN (SELECT id FROM game_character WHERE account_id=?)
-          AND target_name IN (SELECT name FROM game_character WHERE account_id=?)
+          AND character_id IN (SELECT id FROM game_character WHERE account_id=? AND delete_at IS NULL)
+          AND target_name IN (SELECT name FROM game_character WHERE account_id=? AND delete_at IS NULL)
         """;
     executeUpdate(sql, ownerAccountId, targetAccountId);
   }
