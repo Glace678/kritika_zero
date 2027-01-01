@@ -892,9 +892,6 @@ final class EquipmentIdentificationValues {
           connection, owner, gear, details, protectorId, PROTECTOR_EFFECTS, false, 0,
           "Missing eligible reidentify protector"));
     }
-    if (!evaluationId.isBlank()) {
-      rejectUnsupportedEvaluationScroll(connection, owner, evaluationId);
-    }
     return new ReidentifyBundle(locked, catalyst.goodPool());
   }
 

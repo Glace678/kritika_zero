@@ -295,28 +295,7 @@ public final class EconomyPacketRouter {
   private static void handleDisassembly(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
     var req = Phase8EconomyCodec.readDisassembly(packet);
-    var targetIds = collectDisassemblyInstanceIds(ctx, owner, req);
     DisassembleSync.applyNative(ctx, clientSession, req);
-    if (!targetIds.isEmpty()) {
-      RepairAndOptionService.clearPendingIfExists(ctx.database(), owner, targetIds);
-    }
-  }
-
-  private static List<Long> collectDisassemblyInstanceIds(
-      GameContext ctx, int owner, Phase8EconomyCodec.DisassemblyRequest req) {
-    var inventory = new FeatureDb(ctx.database()).inventory(owner);
-    var ids = new ArrayList<Long>(req.items().size());
-    for (var entry : req.items()) {
-      inventory.stream()
-          .filter(
-              row ->
-                  !row.equipped()
-                      && row.tab() == entry.tabCategory()
-                      && row.slot() == entry.slotIndex())
-          .findFirst()
-          .ifPresent(row -> ids.add(row.id()));
-    }
-    return ids;
   }
 
   private static void handleReassign(
@@ -330,8 +309,9 @@ public final class EconomyPacketRouter {
 
   private static void handleReidentify(
       GameContext ctx, Session clientSession, int owner, Packet packet) throws Exception {
-    var req = packet.opcode() == 0xD73C
-        ? readReidentifyAllInOne(packet)
+    int op = packet.opcode();
+    var req = op == 0xD73C
+        ? Phase8EconomyCodec.readReidentifyAllInOne(packet)
         : Phase8EconomyCodec.readReidentify(packet);
     boolean hasModifiers =
         !req.protectorItemId().isBlank()
@@ -345,10 +325,11 @@ public final class EconomyPacketRouter {
                   req.inventoryTabIndex(),
                   req.inventorySlotIndex(),
                   req.reidentifyItemId(),
-                  ThreadLocalRandom.current().nextLong());
+                  ThreadLocalRandom.current().nextLong(),
+                  op);
       if (EconomySession.same(clientSession, owner)) {
-        publishReidentifyResult(
-            ctx, clientSession, owner, result.instance(), result.wallet(), result.consumed());
+        publishAppliedReidentify(
+            ctx, clientSession, owner, op, result.instance(), result.wallet(), result.consumed());
       }
       return;
     }
@@ -360,25 +341,20 @@ public final class EconomyPacketRouter {
             .reidentifyWithModifiers(
                 owner, req.inventoryTabIndex(), req.inventorySlotIndex(),
                 req.reidentifyItemId(), modifiers, ThreadLocalRandom.current().nextLong(),
-                packet.opcode());
+                op);
     if (EconomySession.same(clientSession, owner)) {
       if (staged.pending()) {
         publishConsumedRows(ctx, clientSession, staged.consumed());
         GoldSender.send(ctx, clientSession, staged.wallet());
         var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
         Packet reply =
-            packet.opcode() == 0xD73C
+            op == 0xD73C
                 ? reidentifyAllInOneReply(0, itemMap)
                 : Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0);
         ctx.sendPacket(clientSession, reply);
-      } else if (packet.opcode() == 0xD73C) {
-        publishConsumedRows(ctx, clientSession, staged.consumed());
-        GoldSender.send(ctx, clientSession, staged.wallet());
-        var itemMap = previewCandidateItem(ctx, owner, staged.instance(), staged.candidateOptions());
-        ctx.sendPacket(clientSession, reidentifyAllInOneReply(0, itemMap));
       } else {
         publishAppliedReidentify(
-            ctx, clientSession, owner, staged.instance(), staged.wallet(), staged.consumed());
+            ctx, clientSession, owner, op, staged.instance(), staged.wallet(), staged.consumed());
       }
     }
   }
@@ -393,21 +369,11 @@ public final class EconomyPacketRouter {
         new P12ConditionalS2cCodec.ItemResultData(result, itemData, 0L, 0));
   }
 
-  private static void publishReidentifyResult(
-      GameContext ctx,
-      Session clientSession,
-      int owner,
-      long instanceId,
-      long wallet,
-      List<RewardInventory.Removed> consumed)
-      throws Exception {
-    publishAppliedReidentify(ctx, clientSession, owner, instanceId, wallet, consumed);
-  }
-
   private static void publishAppliedReidentify(
       GameContext ctx,
       Session clientSession,
       int owner,
+      int requestOpcode,
       long instanceId,
       long wallet,
       List<RewardInventory.Removed> consumed)
@@ -424,39 +390,11 @@ public final class EconomyPacketRouter {
         new Packet(60812, BackpackSender.buildDefinition(updated, updated.count())));
     GoldSender.send(ctx, clientSession, wallet);
     var itemMap = InventoryItemBusiness.inventory(updated, updated.count());
-    ctx.sendPacket(clientSession, Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0));
-  }
-
-  private static Phase8EconomyCodec.ReidentifyRequest readReidentifyAllInOne(Packet packet) {
-    var pr = new PacketReader(NativeRequestEnvelope.payload(packet, 18, 4096));
-    String itemId = QuestCodec.readString(pr);
-    String protectorId = QuestCodec.readString(pr);
-    int tab = (int) pr.u32();
-    int slot = pr.u16();
-    String evalId = QuestCodec.readString(pr);
-    if (itemId.isBlank() || tab < 0) {
-      throw new IllegalArgumentException("Invalid ReidentifyAllInOne item or tab");
-    }
-    if (pr.u16() != OpcodeHash.hash16("ChangeOptions") || pr.u16() != Phase8EconomyCodec.MAP_TAG) {
-      throw new IllegalArgumentException("Invalid ChangeOptions map header");
-    }
-    long count = pr.u32();
-    if (count > 32) {
-      throw new IllegalArgumentException("Too many ChangeOptions");
-    }
-    var opts = new LinkedHashMap<Integer, String>();
-    for (int i = 0; i < count; i++) {
-      int key = (int) pr.u32();
-      String val = QuestCodec.readString(pr);
-      if (key < 0 || val.isBlank() || opts.putIfAbsent(key, val) != null) {
-        throw new IllegalArgumentException("Invalid ChangeOptions entry");
-      }
-    }
-    if (pr.remaining() != 0) {
-      throw new IllegalArgumentException("Trailing ReidentifyAllInOne payload");
-    }
-    return new Phase8EconomyCodec.ReidentifyRequest(
-        itemId, protectorId, tab, slot, evalId, Map.copyOf(opts));
+    Packet reply =
+        requestOpcode == 0xD73C
+            ? reidentifyAllInOneReply(0, itemMap)
+            : Phase8EconomyCodec.reidentifyResult(0, 0, itemMap, 0);
+    ctx.sendPacket(clientSession, reply);
   }
 
   private static void handleReidentifyConfirm(
@@ -503,12 +441,37 @@ public final class EconomyPacketRouter {
             .findFirst()
             .orElseThrow(() -> new IllegalArgumentException("Staged equipment not found"));
     var itemMap = new LinkedHashMap<>(InventoryItemBusiness.inventory(row, row.count()));
-    var statusEntries = new ArrayList<Map<String, Object>>();
-    for (var entry : candidateOptions.entrySet()) {
-      statusEntries.add(Map.of("Key", entry.getKey(), "Value", entry.getValue().floatValue()));
+    Set<String> oldIdentifiedKeys;
+    try (var conn = ctx.database().open()) {
+      oldIdentifiedKeys =
+          EquipmentIdentificationValues.readIdentifiedOptions(conn, instanceId).keySet();
+    }
+    var merged = mergePreviewStatuses(itemMap.get("Status"), oldIdentifiedKeys, candidateOptions);
+    var statusEntries = new ArrayList<Map<String, Object>>(merged.size());
+    for (var entry : merged.entrySet()) {
+      statusEntries.add(Map.of("Key", entry.getKey(), "Value", entry.getValue()));
     }
     itemMap.put("Status", statusEntries);
     return itemMap;
+  }
+
+  private static Map<String, Float> mergePreviewStatuses(
+      Object existingStatus, Set<String> oldIdentifiedKeys, Map<String, Double> candidateOptions) {
+    var merged = new LinkedHashMap<String, Float>();
+    if (existingStatus instanceof List<?> entries) {
+      for (Object elem : entries) {
+        if (elem instanceof Map<?, ?> entry
+            && entry.get("Key") instanceof String key
+            && entry.get("Value") instanceof Number val
+            && !oldIdentifiedKeys.contains(key)) {
+          merged.put(key, val.floatValue());
+        }
+      }
+    }
+    for (var entry : candidateOptions.entrySet()) {
+      merged.put(entry.getKey(), entry.getValue().floatValue());
+    }
+    return merged;
   }
 
   private static void publishEquipmentChange(
