@@ -90,8 +90,8 @@ final class StageLoadRouter {
     boolean sentTail = flushPendingSector(game, clientSession);
     schedulePendingLoadEnd(game, clientSession);
     if (clientSession.villageEntry()) {
-      StageLifecycleRouter.clearEntryInProgress(clientSession);
       publishVillageEntryIfNeeded(game, clientSession);
+      StageLifecycleRouter.clearEntryInProgress(clientSession);
       return;
     }
 
@@ -217,6 +217,13 @@ final class StageLoadRouter {
 
   private static boolean canProcessStageLoaded(Session clientSession, int opcode) {
     if (clientSession.villageEntry()) {
+      if (!clientSession.villageASent()) {
+        log.warn(
+            "[Game]   忽略乱序主城 StageLoaded(0x{})：主城 0xFE97 前段尚未下发 stage={}",
+            Integer.toHexString(opcode).toUpperCase(),
+            clientSession.currentStage());
+        return false;
+      }
       if (clientSession.villageCSent()) {
         log.info(
             "[Game]   忽略重复主城 StageLoaded(0x{})：本次进城尾段已下发 stage={}",
