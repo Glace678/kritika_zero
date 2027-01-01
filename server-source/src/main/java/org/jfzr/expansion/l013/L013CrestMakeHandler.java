@@ -12,9 +12,11 @@ import java.util.List;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.expansion.l013.L013CrestRecipeResolver.ResolvedRecipe;
+import org.jfzr.expansion.l013.L013ItemEligibilityValidator.ValidationException;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
@@ -28,12 +30,8 @@ public final class L013CrestMakeHandler {
   private static final int MAX_VALID_TAB = 12;
   private static final int MAX_SLOT_INDEX = 4096;
   private static final String LEDGER_SYSTEM_SINK = "crest_make";
-
-  private static final String MATERIAL_ROW_SQL = """
-      SELECT id, item_id, stack_count FROM character_inventory
-      WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0
-        AND stack_count > 0 AND item_id GLOB ? AND coalesce(expire_time, '') = ''
-      """;
+  private static final String CANONICAL_UID_EXPR =
+      "COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32) | (item_serial & 4294967295)),0),id)";
 
   private static final String SLOT_UNIQUENESS_SQL = """
       SELECT count(*) FROM character_inventory
@@ -69,18 +67,25 @@ public final class L013CrestMakeHandler {
       long inventoryRowId,
       String reason) {}
 
-  private record MaterialRow(long id, String itemId, int stackCount) {}
+  private record MaterialRow(
+      long id, long itemUid, String itemId, int stackCount, int tab, int slot) {}
 
   private L013CrestMakeHandler() {}
 
   public static Packet handlePacket(
       Database db, String resourceRoot, long characterId, Packet inputPacket) {
-    Phase9Wire.Request decoded = Phase9Wire.decode(inputPacket);
-    MakeRequest req = MakeRequest.fromWire(decoded);
     try {
+      if (inputPacket == null) {
+        return encodeReply(1, "");
+      }
+      Phase9Wire.Request decoded = Phase9Wire.decode(inputPacket);
+      MakeRequest req = MakeRequest.fromWire(decoded);
       MakeResult outcome = makeCrest(db, resourceRoot, characterId, req);
       return encodeReply(0, outcome.createdItemId());
-    } catch (IllegalArgumentException | RewardInventory.Full | BusinessRejectionException denied) {
+    } catch (IllegalArgumentException
+        | IndexOutOfBoundsException
+        | RewardInventory.Full
+        | BusinessRejectionException denied) {
       return encodeReply(1, "");
     } catch (Exception internal) {
       throw new IllegalStateException("0xB7E4 crest make execution failed", internal);
@@ -117,6 +122,8 @@ public final class L013CrestMakeHandler {
         req.advancedTab(),
         req.advancedSlot(),
         "Material_Crest_AdvancedGrowth*");
+    verifyNotEscrowLocked(connection, characterId, normalMat);
+    verifyNotEscrowLocked(connection, characterId, advancedMat);
     ResolvedRecipe recipe = L013CrestRecipeResolver.resolve(
         connection,
         resourceRoot,
@@ -284,7 +291,16 @@ public final class L013CrestMakeHandler {
     if (countSlotRows(connection, characterId, tab, slot) != 1) {
       throw new IllegalArgumentException("Missing or ambiguous material slot");
     }
-    try (PreparedStatement stmt = connection.prepareStatement(MATERIAL_ROW_SQL)) {
+    boolean hasSerialHi =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+    String uidExpr = hasSerialHi ? CANONICAL_UID_EXPR : "COALESCE(NULLIF(item_serial,0),id)";
+    String sql =
+        "SELECT id, "
+            + uidExpr
+            + ", item_id, stack_count FROM character_inventory"
+            + " WHERE character_id = ? AND tab = ? AND slot_index = ? AND equipped = 0"
+            + " AND stack_count > 0 AND item_id GLOB ? AND coalesce(expire_time, '') = ''";
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, characterId);
       stmt.setInt(2, tab);
       stmt.setInt(3, slot);
@@ -293,11 +309,114 @@ public final class L013CrestMakeHandler {
         if (!rows.next()) {
           throw new IllegalArgumentException("Required growth material not found");
         }
-        MaterialRow row = new MaterialRow(rows.getLong(1), rows.getString(2), rows.getInt(3));
+        MaterialRow row =
+            new MaterialRow(
+                rows.getLong(1), rows.getLong(2), rows.getString(3), rows.getInt(4), tab, slot);
         if (rows.next()) {
           throw new IllegalArgumentException("Ambiguous material slot");
         }
         return row;
+      }
+    }
+  }
+
+  private static void verifyNotEscrowLocked(
+      Connection connection, long characterId, MaterialRow material) throws SQLException {
+    checkTradeEscrow(connection, characterId, material);
+    checkAuctionEscrow(connection, characterId, material);
+    checkMailEscrow(connection, characterId, material);
+  }
+
+  private static void checkTradeEscrow(
+      Connection connection, long characterId, MaterialRow material) throws SQLException {
+    if (!TradeModels.tableExists(connection, "trade_escrow_items")) {
+      return;
+    }
+    boolean locked =
+        rowExists(
+            connection,
+            "SELECT 1 FROM trade_escrow_items WHERE state='HELD'"
+                + " AND (item_uid=? OR origin_uid=? OR (owner_id=? AND tab=? AND origin_slot=?))"
+                + " LIMIT 1",
+            material.itemUid(),
+            material.itemUid(),
+            characterId,
+            material.tab(),
+            material.slot());
+    if (locked) {
+      throw new ValidationException("trade_locked", "Material is locked in active trade escrow");
+    }
+  }
+
+  private static void checkAuctionEscrow(
+      Connection connection, long characterId, MaterialRow material) throws SQLException {
+    if (TradeModels.tableExists(connection, "auction_listings")
+        && rowExists(
+            connection,
+            "SELECT 1 FROM auction_listings WHERE status='ACTIVE'"
+                + " AND (item_uid=? OR origin_uid=? OR (seller_id=? AND tab=? AND origin_slot=?))"
+                + " LIMIT 1",
+            material.itemUid(),
+            material.itemUid(),
+            characterId,
+            material.tab(),
+            material.slot())) {
+      throw new ValidationException(
+          "auction_locked", "Material is locked in active auction listing");
+    }
+    if (TradeModels.tableExists(connection, "economy_auction_escrow")
+        && rowExists(
+            connection,
+            "SELECT 1 FROM economy_auction_escrow"
+                + " WHERE item_uid=? OR origin_uid=? OR (seller=? AND tab=? AND origin_slot=?)"
+                + " LIMIT 1",
+            material.itemUid(),
+            material.itemUid(),
+            characterId,
+            material.tab(),
+            material.slot())) {
+      throw new ValidationException(
+          "auction_locked", "Material is locked in economy_auction_escrow");
+    }
+  }
+
+  private static void checkMailEscrow(
+      Connection connection, long characterId, MaterialRow material) throws SQLException {
+    if (!TradeModels.tableExists(connection, "mail_attachments")) {
+      return;
+    }
+    if (rowExists(
+        connection,
+        "SELECT 1 FROM mail_attachments WHERE state='HELD'"
+            + " AND (item_uid=? OR origin_uid=?) LIMIT 1",
+        material.itemUid(),
+        material.itemUid())) {
+      throw new ValidationException("mail_locked", "Material is locked in mail attachment escrow");
+    }
+    if (!TradeModels.tableExists(connection, "track2_mail")) {
+      return;
+    }
+    if (rowExists(
+        connection,
+        "SELECT 1 FROM mail_attachments a JOIN track2_mail m ON m.id=a.mail_id"
+            + " WHERE a.state='HELD' AND m.owner=? AND m.claimed=0 AND m.deleted=0"
+            + " AND a.tab=? AND a.origin_slot=? LIMIT 1",
+        characterId,
+        material.tab(),
+        material.slot())) {
+      throw new ValidationException(
+          "mail_locked", "Material slot is locked in unclaimed mail escrow");
+    }
+  }
+
+  private static boolean rowExists(Connection connection, String sql, Object... args)
+      throws SQLException {
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        stmt.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rows = stmt.executeQuery()) {
+        return rows.next();
       }
     }
   }

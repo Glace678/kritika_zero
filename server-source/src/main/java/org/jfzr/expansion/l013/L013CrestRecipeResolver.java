@@ -195,21 +195,20 @@ final class L013CrestRecipeResolver {
       String normalItemId,
       String advancedItemId)
       throws SQLException {
-    if (!requestedGrade.isEmpty()) {
-      List<ResolvedRecipe> matched = filterByGrade(candidates, requestedGrade);
-      if (matched.isEmpty()) {
-        throw new IllegalArgumentException("No crest recipe for grade: " + requestedGrade);
-      }
-      return matched;
+    String inferred = inferMaterialGrade(connection, normalItemId, advancedItemId);
+    String targetGrade = requestedGrade.isEmpty() ? inferred : requestedGrade;
+    if (!requestedGrade.isEmpty() && !requestedGrade.equalsIgnoreCase(inferred)) {
+      throw new IllegalArgumentException(
+          "Requested grade mismatch with materials: " + requestedGrade + " vs " + inferred);
     }
-    String inferred = inferMaterialGrade(connection, advancedItemId, normalItemId);
-    if (!inferred.isEmpty()) {
-      List<ResolvedRecipe> matched = filterByGrade(candidates, inferred);
-      if (!matched.isEmpty()) {
-        return matched;
-      }
+    if (targetGrade.isEmpty()) {
+      throw new IllegalArgumentException("No crest recipe candidate for grade: ");
     }
-    return candidates;
+    List<ResolvedRecipe> matched = filterByGrade(candidates, targetGrade);
+    if (matched.isEmpty()) {
+      throw new IllegalArgumentException("No crest recipe candidate for grade: " + targetGrade);
+    }
+    return matched;
   }
 
   private static List<ResolvedRecipe> filterByGrade(
@@ -224,12 +223,18 @@ final class L013CrestRecipeResolver {
   }
 
   private static String inferMaterialGrade(
-      Connection connection, String advancedItemId, String normalItemId) throws SQLException {
+      Connection connection, String normalItemId, String advancedItemId) throws SQLException {
+    String normalGrade = queryItemGrade(connection, normalItemId);
     String advancedGrade = queryItemGrade(connection, advancedItemId);
-    if (!advancedGrade.isEmpty()) {
-      return advancedGrade;
+    if (normalGrade.isEmpty() || advancedGrade.isEmpty()) {
+      throw new IllegalArgumentException(
+          "Missing material grade: normal=" + normalItemId + ", advanced=" + advancedItemId);
     }
-    return queryItemGrade(connection, normalItemId);
+    if (!normalGrade.equalsIgnoreCase(advancedGrade)) {
+      throw new IllegalArgumentException(
+          "Incompatible material grades: " + normalGrade + " vs " + advancedGrade);
+    }
+    return advancedGrade;
   }
 
   private static String queryItemGrade(Connection connection, String itemId) throws SQLException {

@@ -101,6 +101,8 @@ public final class L013CrestMakeClosureTest {
       suite.testInvalidAndUncataloguedRecipes();
       suite.testConcurrentDoubleClickRace();
       suite.testWirePacketRoundTrip();
+      suite.testFailClosedGradesAndMalformedPackets();
+      suite.testLegacyFallbackEscrowLockGuard();
       suite.verifyLedgerAndIntegrity();
     }
     System.out.println("PASS L013CrestMakeClosureTest");
@@ -168,6 +170,14 @@ public final class L013CrestMakeClosureTest {
             + "(202, 'Material_Crest_AdvancedGrowth_R', 'RARE', 'MATERIAL_TAB', '999', 0, 100,"
             + " '', '', ''),"
             + "(203, 'Material_Crest_AdvancedGrowth_N', 'NORMAL', 'MATERIAL_TAB', '999', 0, 100,"
+            + " '', '', ''),"
+            + "(204, 'Material_Crest_NormalGrowth_R', 'RARE', 'MATERIAL_TAB', '999', 0, 100,"
+            + " '', '', ''),"
+            + "(205, 'Material_Crest_NormalGrowth_C', 'COMMON', 'MATERIAL_TAB', '999', 0, 100,"
+            + " '', '', ''),"
+            + "(206, 'Material_Crest_AdvancedGrowth_C', 'COMMON', 'MATERIAL_TAB', '999', 0, 100,"
+            + " '', '', ''),"
+            + "(207, 'Material_Crest_AdvancedGrowth_L', 'LEGEND', 'MATERIAL_TAB', '999', 0, 100,"
             + " '', '', ''),"
             + "(301, 'Consume_Filler_Potion', 'NORMAL', 'CONSUME_TAB', '99', 0, 100, '', '', '')",
         "INSERT INTO p9_goods VALUES(1, 'CrestMaker_Legacy_Bind', 7)");
@@ -305,26 +315,116 @@ public final class L013CrestMakeClosureTest {
   private void testWirePacketRoundTrip() throws Exception {
     clearTab(1, CONSUME_TAB);
     clearTab(1, MATERIAL_TAB);
-    putItem(1, MATERIAL_TAB, 2, 201, "Material_Crest_NormalGrowth_N", "NORMAL", 2);
+    putItem(1, MATERIAL_TAB, 2, 204, "Material_Crest_NormalGrowth_R", "RARE", 2);
     putItem(1, MATERIAL_TAB, 3, 202, "Material_Crest_AdvancedGrowth_R", "RARE", 2);
 
+    Packet request = buildMakeWirePacket(2, 3);
+    Packet reply = L013CrestMakeHandler.handlePacket(db, resourceRoot, 1, request);
+    check(reply.opcode() == L013CrestMakeHandler.OPCODE_MAKE_CREST_ITEM_REPLY, "reply opcode 0x2F0B");
+    DecodedReply ok = decodeReply(reply.body());
+    check(ok.status() == 0 && "CrestRegister_Alpha_Two".equals(ok.text()),
+        "same-grade RARE materials craft RARE crest");
+
+    Packet deniedReply = L013CrestMakeHandler.handlePacket(db, resourceRoot, 1, request);
+    DecodedReply denied = decodeReply(deniedReply.body());
+    check(denied.status() == 1 && denied.text().isEmpty(), "second wire packet rejected when materials gone");
+  }
+
+  private void testFailClosedGradesAndMalformedPackets() throws Exception {
+    clearTab(1, CONSUME_TAB);
+    clearTab(1, MATERIAL_TAB);
+    putItem(1, MATERIAL_TAB, 0, 205, "Material_Crest_NormalGrowth_C", "COMMON", 5);
+    putItem(1, MATERIAL_TAB, 1, 206, "Material_Crest_AdvancedGrowth_C", "COMMON", 5);
+    putItem(1, MATERIAL_TAB, 2, 201, "Material_Crest_NormalGrowth_N", "NORMAL", 5);
+    putItem(1, MATERIAL_TAB, 3, 207, "Material_Crest_AdvancedGrowth_L", "LEGEND", 5);
+
+    assertIllegalMake(new MakeRequest(null, null, MATERIAL_TAB, 0, MATERIAL_TAB, 1, "common-1"));
+    assertDeniedReply(L013CrestMakeHandler.handlePacket(db, resourceRoot, 1, buildMakeWirePacket(0, 1)),
+        "COMMON+COMMON with no COMMON candidate returns status=1");
+    check(scalar("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0") == 5,
+        "COMMON normal material untouched");
+    check(scalar("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=1") == 5,
+        "COMMON advanced material untouched");
+
+    assertIllegalMake(new MakeRequest(null, null, MATERIAL_TAB, 2, MATERIAL_TAB, 3, "mix-1"));
+    assertDeniedReply(L013CrestMakeHandler.handlePacket(db, resourceRoot, 1, buildMakeWirePacket(2, 3)),
+        "NORMAL+LEGEND mismatch returns status=1");
+    check(scalar("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=2") == 5,
+        "NORMAL material untouched on mismatch");
+    check(scalar("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=3") == 5,
+        "LEGEND material untouched on mismatch");
+    check(scalar("SELECT count(*) FROM character_inventory WHERE character_id=1 AND tab=" + CONSUME_TAB) == 0,
+        "no crest granted on fail-closed rejections");
+
+    Packet truncated = new Packet(L013CrestMakeHandler.OPCODE_MAKE_CREST_ITEM, new byte[] {0x01, 0x02});
+    assertDeniedReply(L013CrestMakeHandler.handlePacket(db, resourceRoot, 1, truncated),
+        "2-byte truncated 0xB7E4 packet returns 0x2F0B status=1");
+    Packet valid = buildMakeWirePacket(0, 1);
+    byte[] badCrcBody = valid.body().clone();
+    badCrcBody[badCrcBody.length - 1] ^= 0x55;
+    assertDeniedReply(
+        L013CrestMakeHandler.handlePacket(
+            db, resourceRoot, 1, new Packet(L013CrestMakeHandler.OPCODE_MAKE_CREST_ITEM, badCrcBody)),
+        "bad-CRC 0xB7E4 packet returns 0x2F0B status=1");
+  }
+
+  private void testLegacyFallbackEscrowLockGuard() throws Exception {
+    clearTab(1, CONSUME_TAB);
+    clearTab(1, MATERIAL_TAB);
+    putItem(1, MATERIAL_TAB, 0, 204, "Material_Crest_NormalGrowth_R", "RARE", 3);
+    putItem(1, MATERIAL_TAB, 1, 202, "Material_Crest_AdvancedGrowth_R", "RARE", 3);
+    long normalUid = scalar("SELECT item_serial FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0");
+    execute("CREATE TABLE IF NOT EXISTS trade_escrow_items("
+        + "id INTEGER PRIMARY KEY, state TEXT, item_uid INTEGER, origin_uid INTEGER,"
+        + " owner_id INTEGER, tab INTEGER, origin_slot INTEGER)");
+    execute("CREATE TABLE IF NOT EXISTS auction_listings("
+        + "id INTEGER PRIMARY KEY, status TEXT, item_uid INTEGER, origin_uid INTEGER,"
+        + " seller_id INTEGER, tab INTEGER, origin_slot INTEGER)");
+    execute("CREATE TABLE IF NOT EXISTS mail_attachments("
+        + "id INTEGER PRIMARY KEY, mail_id INTEGER, state TEXT, item_uid INTEGER,"
+        + " origin_uid INTEGER, tab INTEGER, origin_slot INTEGER)");
+    execute("INSERT INTO trade_escrow_items VALUES(1, 'HELD', ?, ?, 1, ?, 0)", normalUid, normalUid, MATERIAL_TAB);
+    String prev = System.getProperty("jfzr.ledger.legacyFallback");
+    System.setProperty("jfzr.ledger.legacyFallback", "true");
+    try {
+      assertIllegalMake(new MakeRequest(null, null, MATERIAL_TAB, 0, MATERIAL_TAB, 1, "escrow-1"));
+      assertDeniedReply(L013CrestMakeHandler.handlePacket(db, resourceRoot, 1, buildMakeWirePacket(0, 1)),
+          "trade escrow-locked material rejected in legacyFallback mode");
+      execute("DELETE FROM trade_escrow_items");
+      execute("INSERT INTO auction_listings VALUES(1, 'ACTIVE', ?, ?, 1, ?, 0)", normalUid, normalUid, MATERIAL_TAB);
+      assertIllegalMake(new MakeRequest(null, null, MATERIAL_TAB, 0, MATERIAL_TAB, 1, "escrow-2"));
+      execute("DELETE FROM auction_listings");
+      execute("INSERT INTO mail_attachments VALUES(1, 1, 'HELD', ?, ?, ?, 0)", normalUid, normalUid, MATERIAL_TAB);
+      assertIllegalMake(new MakeRequest(null, null, MATERIAL_TAB, 0, MATERIAL_TAB, 1, "escrow-3"));
+      check(scalar("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0") == 3,
+          "escrow-locked material not consumed");
+    } finally {
+      if (prev == null) {
+        System.clearProperty("jfzr.ledger.legacyFallback");
+      } else {
+        System.setProperty("jfzr.ledger.legacyFallback", prev);
+      }
+      execute("DELETE FROM trade_escrow_items");
+      execute("DELETE FROM auction_listings");
+      execute("DELETE FROM mail_attachments");
+    }
+  }
+
+  private static Packet buildMakeWirePacket(int normalSlot, int advancedSlot) {
     var shape = Phase9Wire.shapes().stream()
         .filter(s -> s.opcode() == L013CrestMakeHandler.OPCODE_MAKE_CREST_ITEM)
         .findFirst()
         .orElseThrow();
     byte[] payload = Phase9Wire.encode(
-        new Phase9Wire.Request(shape, List.of("MATERIAL_TAB", 2, "MATERIAL_TAB", 3)));
-    Packet request = wrapNativePacket(L013CrestMakeHandler.OPCODE_MAKE_CREST_ITEM, payload);
+        new Phase9Wire.Request(shape, List.of("MATERIAL_TAB", normalSlot, "MATERIAL_TAB", advancedSlot)));
+    return wrapNativePacket(L013CrestMakeHandler.OPCODE_MAKE_CREST_ITEM, payload);
+  }
 
-    Packet reply = L013CrestMakeHandler.handlePacket(db, resourceRoot, 1, request);
-    check(reply.opcode() == L013CrestMakeHandler.OPCODE_MAKE_CREST_ITEM_REPLY, "reply opcode 0x2F0B");
-    DecodedReply ok = decodeReply(reply.body());
-    check(ok.status() == 0 && "CrestRegister_Alpha_Two".equals(ok.text()),
-        "wire packet infers RARE grade from advanced material");
-
-    Packet deniedReply = L013CrestMakeHandler.handlePacket(db, resourceRoot, 1, request);
-    DecodedReply denied = decodeReply(deniedReply.body());
-    check(denied.status() == 1 && denied.text().isEmpty(), "second wire packet rejected when materials gone");
+  private static void assertDeniedReply(Packet reply, String reason) {
+    check(reply != null && reply.opcode() == L013CrestMakeHandler.OPCODE_MAKE_CREST_ITEM_REPLY,
+        reason + " (opcode)");
+    DecodedReply decoded = decodeReply(reply.body());
+    check(decoded.status() == 1 && decoded.text().isEmpty(), reason);
   }
 
   private void verifyLedgerAndIntegrity() throws Exception {
