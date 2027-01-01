@@ -394,12 +394,17 @@ public final class TradeModels {
 
   private static List<long[]> findMergeTargets(
       Connection connection, long ownerId, EscrowedItemSpec item, int maxStack) throws SQLException {
+    String boundFilter =
+        columnExists(connection, "character_inventory", "is_bound")
+            ? "AND COALESCE(is_bound,0)=0 "
+            : "";
     String sql =
         "SELECT id,stack_count FROM character_inventory "
             + "WHERE character_id=? AND tab=? AND equipped=0 AND slot_index>=0 "
             + "AND item_id=? AND item_row_id=? AND COALESCE(grade,'LOW')=? "
             + "AND COALESCE(enhance_level,0)=0 AND COALESCE(option_choice,'')=? "
             + "AND expire_time IS NULL AND stack_count<? "
+            + boundFilter
             + "ORDER BY CASE "
             + "WHEN COALESCE(NULLIF(((COALESCE(item_serial_hi,0)<<32)|(item_serial&4294967295)),0),id)=? THEN 0 "
             + "WHEN slot_index=? THEN 1 ELSE 2 END, slot_index ASC, id ASC";
@@ -432,11 +437,17 @@ public final class TradeModels {
       throw new IllegalStateException("Duplicate item UID already present: " + item.itemUid());
     }
     int slot = allocateFreeSlot(connection, ownerId, item.tab(), item.originSlot());
+    boolean hasIsBound = columnExists(connection, "character_inventory", "is_bound");
+    String boundCol = hasIsBound ? ",is_bound" : "";
+    String boundVal = hasIsBound ? ",0" : "";
     String sql =
         "INSERT INTO character_inventory("
             + "character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,"
-            + "grade,durability,stack_count,equipped,tab,enhance_level,option_choice) "
-            + "VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?) RETURNING id";
+            + "grade,durability,stack_count,equipped,tab,enhance_level,option_choice"
+            + boundCol
+            + ") VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?"
+            + boundVal
+            + ") RETURNING id";
     long newRowId;
     try (PreparedStatement stmt = connection.prepareStatement(sql)) {
       stmt.setLong(1, ownerId);
