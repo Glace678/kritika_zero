@@ -16,6 +16,7 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.data.dao.SessionValuesDao;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.FeaturePackets;
+import org.jfzr.feature.P12EventSessionService;
 import org.jfzr.feature.P12SocialService;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.feature.P12WaveRouter;
@@ -68,6 +69,7 @@ final class SessionGatewayRouter {
     clientSession.revoke();
     clientSession.secondPasswordAuthenticated(false);
     clientSession.switchPending(false);
+    P12EventSessionService.onSessionDisconnect(clientSession, true);
     if (clientSession.account() != null && !clientSession.account().isEmpty()) {
       game.ctx.loginFrames().revokeSwitchTickets(clientSession.account());
     }
@@ -463,6 +465,10 @@ final class SessionGatewayRouter {
             () -> P12SocialService.onCharacterDisconnect(game.ctx.database(), session.characterId()));
         runDetachStep("online_modes", session, () -> game.cleanupOnlineModesOnDisconnect(session));
         runDetachStep(
+            "session_char_state",
+            session,
+            () -> P12EventSessionService.onSessionDisconnect(session, true));
+        runDetachStep(
             "loot_purge",
             session,
             () -> org.jfzr.game.MonsterLootSync.purgeRunIfChanged(
@@ -487,6 +493,10 @@ final class SessionGatewayRouter {
           "stage_entry_state",
           session,
           () -> StageLifecycleRouter.clearSessionEntryState(session));
+      runDetachStep(
+          "session_sec_kb",
+          session,
+          () -> P12EventSessionService.clearSecurityKeyboardSeed(session));
     }
   }
 
