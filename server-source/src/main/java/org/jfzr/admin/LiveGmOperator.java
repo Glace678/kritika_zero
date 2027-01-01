@@ -473,7 +473,7 @@ public final class LiveGmOperator {
     };
   }
 
-  private record BanOutcome(long banId, Set<String> protectedAccounts) {}
+  private record BanOutcome(long banId, Set<String> protectedAccounts, String deniedIssuer) {}
 
   private Map<String, Object> banTarget(AdminAuth.Login user, Map<String, String> args)
       throws Exception {
@@ -510,6 +510,17 @@ public final class LiveGmOperator {
             connection ->
                 persistBanOrDeny(connection, user, targetType, targetValue, duration, finalReason));
     if (outcome.banId() < 0) {
+      if (outcome.deniedIssuer() != null) {
+        recordEnforcementDenial(
+            user,
+            "ban_denied",
+            targetType + ":" + targetValue,
+            Map.of("active", 1),
+            Map.of(
+                "denied", true,
+                "reason", "protected_ban_issuer",
+                "issuer", outcome.deniedIssuer()));
+      }
       throw new AdminAuth.Denied(403);
     }
     int kicked =
@@ -547,7 +558,15 @@ public final class LiveGmOperator {
           Map.of("active", 0),
           Map.of("denied", true, "reason", "protected_super_admin_target"),
           null);
-      return new BanOutcome(-1L, Set.of());
+      return new BanOutcome(-1L, Set.of(), null);
+    }
+    if (nonSuperAdmin) {
+      String deniedIssuer =
+          GmEnforcementGuards.findProtectedActiveBanIssuer(
+              connection, user, targetType, targetValue);
+      if (deniedIssuer != null) {
+        return new BanOutcome(-1L, Set.of(), deniedIssuer);
+      }
     }
     Set<String> protectedAccounts =
         (nonSuperAdmin && "IP".equals(targetType))
@@ -562,7 +581,7 @@ public final class LiveGmOperator {
         Map.of("active", 0),
         Map.of("banId", id, "duration", duration, "reason", reason),
         null);
-    return new BanOutcome(id, protectedAccounts);
+    return new BanOutcome(id, protectedAccounts, null);
   }
 
   private void recordEnforcementDenial(
