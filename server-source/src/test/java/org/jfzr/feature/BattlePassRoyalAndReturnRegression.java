@@ -931,7 +931,7 @@ public final class BattlePassRoyalAndReturnRegression {
     ensureDailyMissionTable();
     long now = System.currentTimeMillis();
     insertDailyMission(124L, "daily_online_1", "2026-12-29", 1_700_000_000L, 1_700_000_500L, 520);
-    dao.grantEntitlement(124, "battle_pass:6001", 1, now + 3_600_000L);
+    dao.grantEntitlement(124, "battle_pass:S1:6001", 1, now + 3_600_000L);
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session onlineUser = onlineSession(124, 1024, channel);
@@ -957,7 +957,7 @@ public final class BattlePassRoyalAndReturnRegression {
 
       execUpdate(
           "UPDATE p12_cashshop_entitlement SET expires_at=? "
-              + "WHERE character_id=124 AND product_key='battle_pass:6001'",
+              + "WHERE character_id=124 AND product_key='battle_pass:S1:6001'",
           now - 60_000L);
       byte[] paidStep4 = new PacketWriter().u32(2).u32(4).toByteArray();
       List<Packet> expiredFrames = dispatch(onlineUser, OP_REWARD, paidStep4);
