@@ -516,6 +516,7 @@ public final class Session {
     if (managerToRelease != null && keyToRelease != null) {
       managerToRelease.releaseAccountOwnershipKey(keyToRelease, this);
     }
+    leaveStageRoom();
   }
 
   public boolean isRevoked() {
