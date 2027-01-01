@@ -10,6 +10,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.Set;
 
 /**
  * Writes a local-game wallet debit, delivery and receipt under the same SQLite writer reservation.
@@ -263,29 +264,85 @@ final class FeatureLedger {
     }
   }
 
-  private static void extend(Connection connection, long account, int days, LocalDateTime now)
+  static void extend(Connection connection, long account, int days, LocalDateTime now)
       throws SQLException {
     if (days < 1) {
       throw new IllegalArgumentException("Membership duration must be positive");
     }
 
+    Set<String> vipCols = P12EntitlementCatalogGuard.loadColumns(connection, "account_vip");
+    String updatedAtClause = vipCols.contains("updated_at") ? ",updated_at=CURRENT_TIMESTAMP" : "";
+    if (!vipCols.contains("direct_membership_expire")) {
+      extendLegacyMembership(connection, account, days, now, updatedAtClause);
+      return;
+    }
+    MembershipSnapshot current = loadMembershipSnapshot(connection, account);
+    LocalDateTime nextDirect = extendFrom(expire(current.directExpire()), now, days);
+    LocalDateTime membershipCandidate = extendFrom(expire(current.membershipExpire()), now, days);
+    LocalDateTime nextEffective =
+        membershipCandidate.isAfter(nextDirect) ? membershipCandidate : nextDirect;
+    String effectiveStr = nextEffective.format(DATE);
+    String directStr = nextDirect.format(DATE);
+    write(
+        connection,
+        "INSERT INTO account_vip(account_id,membership_expire,direct_membership_expire)"
+            + " VALUES(?,?,?) ON CONFLICT(account_id) DO UPDATE SET"
+            + " membership_expire=excluded.membership_expire,"
+            + "direct_membership_expire=excluded.direct_membership_expire"
+            + updatedAtClause,
+        account,
+        effectiveStr,
+        directStr);
+    requireSaved(
+        connection,
+        "SELECT 1 FROM account_vip WHERE account_id=? AND membership_expire=?"
+            + " AND direct_membership_expire=?",
+        account,
+        effectiveStr,
+        directStr);
+  }
+
+  private record MembershipSnapshot(String membershipExpire, String directExpire) {}
+
+  private static MembershipSnapshot loadMembershipSnapshot(Connection connection, long account)
+      throws SQLException {
+    String sql =
+        "SELECT membership_expire, direct_membership_expire FROM account_vip WHERE account_id=?";
+    try (var statement = query(connection, sql, account);
+        var rows = statement.executeQuery()) {
+      return rows.next()
+          ? new MembershipSnapshot(rows.getString(1), rows.getString(2))
+          : new MembershipSnapshot(null, null);
+    }
+  }
+
+  private static void extendLegacyMembership(
+      Connection connection, long account, int days, LocalDateTime now, String updatedAtClause)
+      throws SQLException {
     var previous =
         expire(
             text(
                 connection,
                 "SELECT membership_expire FROM account_vip WHERE account_id=?",
                 account));
-    var expiry =
-        (previous != null && previous.isAfter(now) ? previous : now).plusDays(days).format(DATE);
+    var expiry = extendFrom(previous, now, days).format(DATE);
     write(
         connection,
         "INSERT INTO account_vip(account_id,membership_expire) VALUES(?,?) ON CONFLICT(account_id)"
-            + " DO UPDATE SET"
-            + " membership_expire=excluded.membership_expire,updated_at=CURRENT_TIMESTAMP",
+            + " DO UPDATE SET membership_expire=excluded.membership_expire"
+            + updatedAtClause,
         account,
         expiry);
-    requireSaved(connection,
-        "SELECT 1 FROM account_vip WHERE account_id=? AND membership_expire=?", account, expiry);
+    requireSaved(
+        connection,
+        "SELECT 1 FROM account_vip WHERE account_id=? AND membership_expire=?",
+        account,
+        expiry);
+  }
+
+  private static LocalDateTime extendFrom(LocalDateTime previous, LocalDateTime now, int days) {
+    LocalDateTime base = previous != null && previous.isAfter(now) ? previous : now;
+    return base.plusDays(days);
   }
 
   private record DailySnapshot(long points, String lastDaily, String ticket) {}
