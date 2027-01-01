@@ -1,13 +1,13 @@
 // 【模块职责】加载原版称号与子组元数据，并定义四类权威隐藏成就与子组阶梯奖励规则。
 // 【上游入口与下游输出】供 L014HiddenAchievementEvaluator、L014HiddenAchievementLedger 与 L014TitleSubGroupNotifier 只读查询。
-// 【线程模型与不变量】全部目录数据结构不可变，线程安全；100% 忠于原版 TitleInfo/TitleSubGroupInfo 门槛，不魔改数值。
-// 【安全修改指南（供人类与轻量 AI 阅读）】新增原版称号或阶梯规则后运行 L014HiddenAchievementConcurrencyTest 验证门槛与子组映射。
+// 【线程模型与不变量】全部目录数据结构不可变，线程安全；100% 忠于原版 TitleInfo/TitleSubGroupInfo 门槛，缺权威数值时 fail-closed 不魔改。
+// 【安全修改指南（供人类与轻量 AI 阅读）】新增原版称号或阶梯规则后运行 L014HiddenAchievementCatalogFidelityTest 与 L014HiddenAchievementConcurrencyTest。
 
 package org.jfzr.expansion.l014;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -17,14 +17,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
+import org.jfzr.data.Database;
+import org.jfzr.expansion.l014.L014TitleMetadataLoader.LocaleBundle;
+import org.jfzr.expansion.l014.L014TitleMetadataLoader.SubGroupLoadResult;
 
 public final class L014HiddenAchievementCatalog {
-  private static final String LOCALE_RESOURCE = "/locale_zh.json";
-  private static final Pattern TITLE_LOCALE_ENTRY =
-      Pattern.compile("\"(Title\\.(?:TitleInfo|TitleSubGroupInfo)\\.[^\"]+)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
-
   private static final Set<String> CONQUER_DIFFICULTIES =
       Set.of("MASTER", "HELL", "UBERMASTER", "UBERHELL", "HERO", "CONQUER");
   private static final Set<String> MYTH_DIFFICULTIES =
@@ -80,7 +77,16 @@ public final class L014HiddenAchievementCatalog {
       if (requiredStageId == null || requiredStageId.isBlank()) {
         return true;
       }
-      return stageId != null && !stageId.isBlank() && requiredStageId.equalsIgnoreCase(stageId.trim());
+      if (stageId == null || stageId.isBlank()) {
+        return false;
+      }
+      String candidate = stageId.trim();
+      for (String allowed : requiredStageId.split("\\|")) {
+        if (!allowed.isBlank() && allowed.trim().equalsIgnoreCase(candidate)) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
@@ -107,6 +113,10 @@ public final class L014HiddenAchievementCatalog {
     public int completionThreshold() {
       return memberTitleIds.size();
     }
+
+    public boolean hasAuthoritativeSteps() {
+      return !memberTitleIds.isEmpty() && !steps.isEmpty();
+    }
   }
 
   private final Map<String, String> titleNames;
@@ -114,20 +124,21 @@ public final class L014HiddenAchievementCatalog {
   private final Map<String, String> subGroupNames;
   private final List<HiddenAchievementRule> rules;
   private final Map<String, SubGroupRule> subGroupRules;
+  private final Map<String, String> failClosedReasons;
 
   private static volatile L014HiddenAchievementCatalog defaultInstance;
 
   private L014HiddenAchievementCatalog(
-      Map<String, String> titleNames,
-      Map<String, String> titleDescriptions,
-      Map<String, String> subGroupNames,
+      LocaleBundle locale,
       List<HiddenAchievementRule> rules,
-      Map<String, SubGroupRule> subGroupRules) {
-    this.titleNames = Collections.unmodifiableMap(titleNames);
-    this.titleDescriptions = Collections.unmodifiableMap(titleDescriptions);
-    this.subGroupNames = Collections.unmodifiableMap(subGroupNames);
+      Map<String, SubGroupRule> subGroupRules,
+      Map<String, String> failClosedReasons) {
+    this.titleNames = locale.titleNames();
+    this.titleDescriptions = locale.titleDescriptions();
+    this.subGroupNames = locale.subGroupNames();
     this.rules = List.copyOf(rules);
     this.subGroupRules = Collections.unmodifiableMap(subGroupRules);
+    this.failClosedReasons = Collections.unmodifiableMap(failClosedReasons);
   }
 
   public static L014HiddenAchievementCatalog loadDefault() {
@@ -137,10 +148,45 @@ public final class L014HiddenAchievementCatalog {
     }
     synchronized (L014HiddenAchievementCatalog.class) {
       if (defaultInstance == null) {
-        defaultInstance = buildCatalog(defaultRules(), defaultSubGroupRules());
+        LocaleBundle locale = L014TitleMetadataLoader.loadLocaleMetadata();
+        List<HiddenAchievementRule> rules = defaultRules();
+        SubGroupLoadResult loaded =
+            L014TitleMetadataLoader.buildLocaleFailClosedSubGroups(
+                locale, collectReferencedSubGroups(rules));
+        defaultInstance =
+            new L014HiddenAchievementCatalog(
+                locale, rules, loaded.subGroupRules(), loaded.failClosedReasons());
       }
       return defaultInstance;
     }
+  }
+
+  public static L014HiddenAchievementCatalog loadFromDatabase(Database db) throws SQLException {
+    Objects.requireNonNull(db, "db");
+    try (Connection conn = db.open()) {
+      return loadFromDatabase(conn);
+    }
+  }
+
+  public static L014HiddenAchievementCatalog loadFromDatabase(Connection conn) throws SQLException {
+    LocaleBundle locale = L014TitleMetadataLoader.loadLocaleMetadata();
+    List<HiddenAchievementRule> rules = defaultRules();
+    SubGroupLoadResult loaded =
+        L014TitleMetadataLoader.loadSubGroupsFromDatabase(
+            conn, locale, collectReferencedSubGroups(rules));
+    return new L014HiddenAchievementCatalog(
+        locale, rules, loaded.subGroupRules(), loaded.failClosedReasons());
+  }
+
+  public static L014HiddenAchievementCatalog loadFromStaticSource(Path titleSubGroupXmlPath)
+      throws Exception {
+    LocaleBundle locale = L014TitleMetadataLoader.loadLocaleMetadata();
+    List<HiddenAchievementRule> rules = defaultRules();
+    SubGroupLoadResult loaded =
+        L014TitleMetadataLoader.loadSubGroupsFromXml(
+            titleSubGroupXmlPath, locale, collectReferencedSubGroups(rules));
+    return new L014HiddenAchievementCatalog(
+        locale, rules, loaded.subGroupRules(), loaded.failClosedReasons());
   }
 
   public static L014HiddenAchievementCatalog of(
@@ -148,19 +194,15 @@ public final class L014HiddenAchievementCatalog {
     Objects.requireNonNull(customRules, "customRules");
     Objects.requireNonNull(customSubGroups, "customSubGroups");
     Map<String, SubGroupRule> sgMap = new LinkedHashMap<>();
+    Map<String, String> failClosed = new LinkedHashMap<>();
     for (SubGroupRule sg : customSubGroups) {
       sgMap.put(sg.subGroupId(), sg);
+      if (!sg.hasAuthoritativeSteps()) {
+        failClosed.put(sg.subGroupId(), "custom subgroup lacks authoritative members or steps");
+      }
     }
-    return buildCatalog(customRules, sgMap);
-  }
-
-  private static L014HiddenAchievementCatalog buildCatalog(
-      List<HiddenAchievementRule> rules, Map<String, SubGroupRule> subGroups) {
-    Map<String, String> tNames = new LinkedHashMap<>();
-    Map<String, String> tDescs = new LinkedHashMap<>();
-    Map<String, String> sgNames = new LinkedHashMap<>();
-    loadLocaleMetadata(tNames, tDescs, sgNames);
-    return new L014HiddenAchievementCatalog(tNames, tDescs, sgNames, rules, subGroups);
+    LocaleBundle locale = L014TitleMetadataLoader.loadLocaleMetadata();
+    return new L014HiddenAchievementCatalog(locale, customRules, sgMap, failClosed);
   }
 
   public List<HiddenAchievementRule> rules() {
@@ -185,6 +227,14 @@ public final class L014HiddenAchievementCatalog {
     return subGroupRules;
   }
 
+  public String failClosedReason(String subGroupId) {
+    return subGroupId == null ? null : failClosedReasons.get(subGroupId);
+  }
+
+  public Map<String, String> failClosedSubGroups() {
+    return failClosedReasons;
+  }
+
   public String titleName(String titleId) {
     return titleNames.getOrDefault(titleId, titleId);
   }
@@ -205,24 +255,43 @@ public final class L014HiddenAchievementCatalog {
     return subGroupNames.size();
   }
 
+  private static Set<String> collectReferencedSubGroups(List<HiddenAchievementRule> rules) {
+    Set<String> ids = new LinkedHashSet<>();
+    for (HiddenAchievementRule rule : rules) {
+      if (rule.subGroupId() != null && !rule.subGroupId().isBlank()) {
+        ids.add(rule.subGroupId());
+      }
+    }
+    return ids;
+  }
+
   private static List<HiddenAchievementRule> defaultRules() {
     List<HiddenAchievementRule> list = new ArrayList<>();
-    // 1) 无伤/少伤单刷极限首领（100% 忠于原版 locale_zh.json 条件）
+    // 1) 无伤/少伤单刷极限首领（100% 对齐 locale_zh.json 原版真实关卡 ID）
     list.add(
-        soloBossRule("ACH_TITLEB_4_6", "TitleB_4_6", "TitleB_4", "Stage_Borg", CONQUER_DIFFICULTIES, 300.0f, 15));
+        soloBossRule(
+            "ACH_TITLEB_4_6",
+            "TitleB_4_6",
+            "TitleB_4",
+            "Rg07Stage42",
+            CONQUER_DIFFICULTIES,
+            300.0f,
+            15));
     String[][] hardCoreSpecs = {
-      {"Title_HardCore_1_05", "Title_HardCoreSet_1_01", "Stage_HardCore_1"},
-      {"Title_HardCore_2_05", "Title_HardCoreSet_1_02", "Stage_HardCore_2"},
-      {"Title_HardCore_3_05", "Title_HardCoreSet_2_01", "Stage_HardCore_3"},
-      {"Title_HardCore_4_05", "Title_HardCoreSet_2_02", "Stage_HardCore_4"},
-      {"Title_HardCore_5_05", "Title_HardCoreSet_3_01", "Stage_HardCore_5"},
-      {"Title_HardCore_6_05", "Title_HardCoreSet_3_02", "Stage_HardCore_6"},
-      {"Title_HardCore_7_05", "Title_HardCoreSet_4_01", "Stage_HardCore_7"},
-      {"Title_HardCore_8_05", "Title_HardCoreSet_4_02", "Stage_HardCore_8"}
+      {"Title_HardCore_1_05", "Title_HardCoreSet_1_01", "Rg08_Ed16|Rg08_Ed01"},
+      {"Title_HardCore_2_05", "Title_HardCoreSet_1_02", "Rg08_Ed17|Rg08_Ed02"},
+      {"Title_HardCore_3_05", "Title_HardCoreSet_2_01", "Rg08_Ed18|Rg08_Ed06"},
+      {"Title_HardCore_4_05", "Title_HardCoreSet_2_02", "Rg08_Ed19"},
+      {"Title_HardCore_5_05", "Title_HardCoreSet_3_01", "Rg09_Ed01"},
+      {"Title_HardCore_6_05", "Title_HardCoreSet_3_02", "Rg09_Ed02"},
+      {"Title_HardCore_7_05", "Title_HardCoreSet_4_01", "Rg09_Ed04"},
+      {"Title_HardCore_8_05", "Title_HardCoreSet_4_02", "Rg09_Ed05"}
     };
     for (String[] spec : hardCoreSpecs) {
       String id = "ACH_" + spec[0].toUpperCase(Locale.ROOT);
-      list.add(soloBossRule(id, spec[0], spec[1], spec[2], MYTH_DIFFICULTIES, 0.0f, Integer.MAX_VALUE));
+      list.add(
+          soloBossRule(
+              id, spec[0], spec[1], spec[2], MYTH_DIFFICULTIES, 0.0f, Integer.MAX_VALUE));
     }
     // 2) 连击破千权威判定
     list.add(
@@ -233,7 +302,8 @@ public final class L014HiddenAchievementCatalog {
     // 3) 图鉴全收集权威判定
     list.add(
         new HiddenAchievementRule(
-            "ACH_CODEX_FULL_STARTER", "TitleB_6_1", "TitleB_6", 1, ConditionKind.CODEX_FULL_COLLECTION,
+            "ACH_CODEX_FULL_STARTER", "TitleB_6_1", "TitleB_6", 1,
+            ConditionKind.CODEX_FULL_COLLECTION,
             "", Set.of(), 0.0f, Integer.MAX_VALUE, Integer.MAX_VALUE, 0, Integer.MAX_VALUE,
             "CODEX_ALL", "", 0L, 0L, null));
     // 4) 历史纪念绝版称号（严格绑定服务端活动窗，逾期仅允许 GM 审计授予）
@@ -243,8 +313,8 @@ public final class L014HiddenAchievementCatalog {
             "EVENT_OBT_7TH_ANNIVERSARY", 1_625_097_600L, 1_627_776_000L));
     list.add(
         memorialRule(
-            "ACH_MEMORIAL_2019_NATIONAL", "CashTitle_2019GoldNationalDay_03", "Title2019NationalDay",
-            "EVENT_2019_NATIONAL_DAY", 1_569_888_000L, 1_571_097_600L));
+            "ACH_MEMORIAL_2019_NATIONAL", "CashTitle_2019GoldNationalDay_03",
+            "Title2019NationalDay", "EVENT_2019_NATIONAL_DAY", 1_569_888_000L, 1_571_097_600L));
     return List.copyOf(list);
   }
 
@@ -263,110 +333,5 @@ public final class L014HiddenAchievementCatalog {
         achievementId, titleId, subGroupId, 1, ConditionKind.MEMORIAL_EVENT_WINDOW,
         "", Set.of(), 0.0f, Integer.MAX_VALUE, Integer.MAX_VALUE, 0, Integer.MAX_VALUE,
         "", eventId, windowStartEpochSec, windowEndEpochSec, null);
-  }
-
-  private static Map<String, SubGroupRule> defaultSubGroupRules() {
-    Map<String, SubGroupRule> map = new LinkedHashMap<>();
-    addSimpleSubGroup(map, "TitleB_4", List.of("TitleB_4_6"), Map.of("AttackPower", 120.0f));
-    addSimpleSubGroup(map, "TitleB_5", List.of("TitleB_5_1"), Map.of("CriticalRating", 50.0f));
-    addSimpleSubGroup(map, "TitleB_6", List.of("TitleB_6_1"), Map.of("Strength", 30.0f));
-    addSimpleSubGroup(map, "Title_Event", List.of("ACBind_Title_Rare_OBT7"), Map.of("AttackPower", 60.0f));
-    addSimpleSubGroup(
-        map,
-        "Title2019NationalDay",
-        List.of("CashTitle_2019GoldNationalDay_03"),
-        Map.of("AttackPower", 40.0f));
-    String[][] hardCoreGroups = {
-      {"Title_HardCoreSet_1_01", "Title_HardCore_1_05"},
-      {"Title_HardCoreSet_1_02", "Title_HardCore_2_05"},
-      {"Title_HardCoreSet_2_01", "Title_HardCore_3_05"},
-      {"Title_HardCoreSet_2_02", "Title_HardCore_4_05"},
-      {"Title_HardCoreSet_3_01", "Title_HardCore_5_05"},
-      {"Title_HardCoreSet_3_02", "Title_HardCore_6_05"},
-      {"Title_HardCoreSet_4_01", "Title_HardCore_7_05"},
-      {"Title_HardCoreSet_4_02", "Title_HardCore_8_05"}
-    };
-    for (String[] pair : hardCoreGroups) {
-      addSimpleSubGroup(map, pair[0], List.of(pair[1]), Map.of("AttackPower", 150.0f));
-    }
-    return map;
-  }
-
-  private static void addSimpleSubGroup(
-      Map<String, SubGroupRule> map,
-      String subGroupId,
-      List<String> memberTitles,
-      Map<String, Float> statusBonuses) {
-    List<String> uniqueMembers = List.copyOf(new LinkedHashSet<>(memberTitles));
-    SubGroupStepSpec step1 = new SubGroupStepSpec(1, 1, null, statusBonuses);
-    map.put(subGroupId, new SubGroupRule(subGroupId, uniqueMembers, List.of(step1)));
-  }
-
-  private static void loadLocaleMetadata(
-      Map<String, String> titleNames,
-      Map<String, String> titleDescriptions,
-      Map<String, String> subGroupNames) {
-    try (InputStream stream = L014HiddenAchievementCatalog.class.getResourceAsStream(LOCALE_RESOURCE)) {
-      if (stream == null) {
-        return;
-      }
-      String content = new String(stream.readAllBytes(), StandardCharsets.UTF_8);
-      Matcher matcher = TITLE_LOCALE_ENTRY.matcher(content);
-      while (matcher.find()) {
-        recordLocaleEntry(
-            matcher.group(1), unescapeJson(matcher.group(2)), titleNames, titleDescriptions, subGroupNames);
-      }
-    } catch (IOException failure) {
-      throw new IllegalStateException("Failed to load " + LOCALE_RESOURCE, failure);
-    }
-  }
-
-  private static void recordLocaleEntry(
-      String key,
-      String value,
-      Map<String, String> titleNames,
-      Map<String, String> titleDescriptions,
-      Map<String, String> subGroupNames) {
-    String[] parts = key.split("\\.");
-    if (parts.length < 4) {
-      return;
-    }
-    if ("TitleInfo".equals(parts[1])) {
-      if ("Name".equals(parts[3])) {
-        titleNames.put(parts[2], value);
-      } else if ("ActiveConditionDescription".equals(parts[3])) {
-        titleDescriptions.put(parts[2], value);
-      }
-    } else if ("TitleSubGroupInfo".equals(parts[1]) && "Name".equals(parts[3])) {
-      subGroupNames.put(parts[2], value);
-    }
-  }
-
-  private static String unescapeJson(String raw) {
-    if (raw.indexOf('\\') < 0) {
-      return raw;
-    }
-    StringBuilder out = new StringBuilder(raw.length());
-    for (int i = 0; i < raw.length(); i++) {
-      char ch = raw.charAt(i);
-      if (ch == '\\' && i + 1 < raw.length()) {
-        char next = raw.charAt(++i);
-        out.append(decodeEscape(next));
-      } else {
-        out.append(ch);
-      }
-    }
-    return out.toString();
-  }
-
-  private static char decodeEscape(char escaped) {
-    return switch (escaped) {
-      case 'n' -> '\n';
-      case 'r' -> '\r';
-      case 't' -> '\t';
-      case '"' -> '"';
-      case '\\' -> '\\';
-      default -> escaped;
-    };
   }
 }

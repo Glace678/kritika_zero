@@ -22,8 +22,14 @@ public final class L014TitleSubGroupNotifier {
   public static final int OPCODE_COMPLETE_TITLE_SUBGROUP = 0x297C;
   public static final int OPCODE_CHANGE_TITLE_SUBGROUP_STEP_REWARD = 0xE4FA;
   public static final int FORBIDDEN_DRIFTED_OPCODE = 0x2448;
+  public static final String SNAPSHOT_PROJECTION_ENABLED_PROPERTY =
+      "jfzr.l014.snapshotSubGroupProjectionEnabled";
 
   private L014TitleSubGroupNotifier() {}
+
+  public static boolean isSnapshotProjectionEnabled() {
+    return Boolean.getBoolean(SNAPSHOT_PROJECTION_ENABLED_PROPERTY);
+  }
 
   public static Packet encodeCompleteTitleSubGroup(String subGroupId) {
     requireValidSubGroupId(subGroupId);
@@ -108,6 +114,45 @@ public final class L014TitleSubGroupNotifier {
     }
     List<Map<String, Object>> entries = new ArrayList<>(statusMap.size());
     for (Map.Entry<String, Float> entry : statusMap.entrySet()) {
+      entries.add(Map.of("Key", entry.getKey(), "Value", entry.getValue()));
+    }
+    return List.copyOf(entries);
+  }
+
+  public static List<Map<String, Object>> projectRewardStatusEntriesSafe(
+      Connection conn, L014HiddenAchievementCatalog catalog, long characterId) throws SQLException {
+    return projectRewardStatusEntriesSafe(
+        conn, catalog, characterId, isSnapshotProjectionEnabled());
+  }
+
+  public static List<Map<String, Object>> projectRewardStatusEntriesSafe(
+      Connection conn,
+      L014HiddenAchievementCatalog catalog,
+      long characterId,
+      boolean codecSupportsNonEmptyEntries)
+      throws SQLException {
+    if (!codecSupportsNonEmptyEntries) {
+      return List.of();
+    }
+    return projectRewardStatusEntries(conn, catalog, characterId);
+  }
+
+  public static List<Map<String, Object>> projectStepRewardEntriesSafe(
+      Connection conn, long characterId) throws SQLException {
+    return projectStepRewardEntriesSafe(conn, characterId, isSnapshotProjectionEnabled());
+  }
+
+  public static List<Map<String, Object>> projectStepRewardEntriesSafe(
+      Connection conn, long characterId, boolean codecSupportsNonEmptyEntries) throws SQLException {
+    if (!codecSupportsNonEmptyEntries) {
+      return List.of();
+    }
+    Map<String, Integer> stepMap = queryTitleSubGroupStepReward(conn, characterId);
+    if (stepMap.isEmpty()) {
+      return List.of();
+    }
+    List<Map<String, Object>> entries = new ArrayList<>(stepMap.size());
+    for (Map.Entry<String, Integer> entry : stepMap.entrySet()) {
       entries.add(Map.of("Key", entry.getKey(), "Value", entry.getValue()));
     }
     return List.copyOf(entries);

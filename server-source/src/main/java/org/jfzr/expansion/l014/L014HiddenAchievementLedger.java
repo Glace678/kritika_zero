@@ -15,12 +15,15 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.logging.Logger;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.InventorySerialAllocator;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.WriteTxn;
 
 public final class L014HiddenAchievementLedger {
+  private static final Logger LOGGER =
+      Logger.getLogger(L014HiddenAchievementLedger.class.getName());
   private static final String SOURCE_PREFIX = "L014:";
   private static final WeakHashMap<Database, SchemaGate> SCHEMA_GATES = new WeakHashMap<>();
 
@@ -252,8 +255,19 @@ public final class L014HiddenAchievementLedger {
       List<SubGroupStepGrant> grantedSteps,
       List<String> completedSubGroups)
       throws Exception {
+    if (subGroupId == null || subGroupId.isBlank()) {
+      return;
+    }
     L014HiddenAchievementCatalog.SubGroupRule sgRule = catalog.subGroupRule(subGroupId);
-    if (sgRule == null || sgRule.steps().isEmpty()) {
+    if (sgRule == null || !sgRule.hasAuthoritativeSteps()) {
+      String reason = catalog.failClosedReason(subGroupId);
+      LOGGER.warning(
+          "L014 fail-closed: skipping subgroup step/bonus and 0x297C/0xE4FA for subGroup="
+              + subGroupId
+              + " characterId="
+              + characterId
+              + " reason="
+              + (reason != null ? reason : "missing authoritative subgroup metadata"));
       return;
     }
     int ownedCount = countOwnedMemberTitles(conn, characterId, sgRule.memberTitleIds());
@@ -268,7 +282,10 @@ public final class L014HiddenAchievementLedger {
         continue;
       }
       giveRewardIfPresent(conn, characterId, stepSpec.rewardBox());
-      boolean completed = ownedCount >= completionThreshold && stepSpec.step() == maxStep;
+      boolean completed =
+          completionThreshold > 0
+              && ownedCount >= completionThreshold
+              && stepSpec.step() == maxStep;
       grantedSteps.add(new SubGroupStepGrant(subGroupId, stepSpec.step(), completed));
       if (completed) {
         completedSubGroups.add(subGroupId);
