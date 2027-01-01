@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timezone
+import os
 from pathlib import Path
 import sys
 import time
@@ -26,10 +28,18 @@ from l109_reporters import (
     format_terminal_report,
     write_json_file,
 )
-from l109_rules_engine import RuleMeta, RulesConfigError, evaluate_file_ir, load_rules
+from l109_rules_engine import (
+    RuleMeta,
+    RulesConfigError,
+    evaluate_file_ir,
+    load_rules,
+    match_candidate_rules,
+)
 from l109_ts_adapter import TreeSitterUnavailableError, load_tree_sitter_java, parse_java_tree_sitter
 
 DEFAULT_RULES_PATH = Path(__file__).resolve().parent / "l109_rules_pr1468.json"
+_MAX_AUTO_WORKERS = 4
+_PARALLEL_FILE_THRESHOLD = 64
 
 
 def resolve_engine(engine_choice: str) -> tuple[str, Any]:
@@ -42,6 +52,15 @@ def resolve_engine(engine_choice: str) -> tuple[str, Any]:
         if engine_choice == "auto":
             return "python_fallback", None
         raise
+
+
+def resolve_worker_count(workers: int | None, file_count: int) -> int:
+    if workers is not None and workers < 1:
+        raise ValueError(f"--workers 必须为正整数，实际收到: {workers}")
+    requested = workers if workers is not None else min(_MAX_AUTO_WORKERS, os.cpu_count() or 1)
+    if requested <= 1 or file_count < _PARALLEL_FILE_THRESHOLD:
+        return 1
+    return min(requested, file_count)
 
 
 def collect_java_files(root: Path) -> list[Path]:
@@ -60,6 +79,9 @@ def scan_file(
     ts_parser: Any = None,
 ) -> list[Finding]:
     source = file_path.read_text(encoding="utf-8", errors="replace")
+    candidate_rules = match_candidate_rules(source, rules)
+    if not candidate_rules:
+        return []
     try:
         rel_path = file_path.resolve().relative_to(base_dir.resolve()).as_posix()
     except ValueError:
@@ -69,7 +91,34 @@ def scan_file(
         file_ir = parse_java_tree_sitter(source, rel_path, ts_parser)
     else:
         file_ir = parse_java_python(source, rel_path)
-    return evaluate_file_ir(file_ir, rules)
+    return evaluate_file_ir(file_ir, rules, candidate_rules)
+
+
+def _scan_file_batch(
+    args: tuple[list[Path], Path, dict[str, RuleMeta], str],
+) -> list[Finding]:
+    file_paths, base_dir, rules, engine_name = args
+    ts_parser = load_tree_sitter_java() if engine_name == "tree_sitter" else None
+    batch_findings: list[Finding] = []
+    for file_path in file_paths:
+        batch_findings.extend(scan_file(file_path, base_dir, rules, engine_name, ts_parser))
+    return batch_findings
+
+
+def _scan_files_parallel(
+    java_files: list[Path],
+    base_dir: Path,
+    rules: dict[str, RuleMeta],
+    engine_used: str,
+    worker_count: int,
+) -> list[Finding]:
+    batches = [java_files[idx::worker_count] for idx in range(worker_count)]
+    tasks = [(batch, base_dir, rules, engine_used) for batch in batches if batch]
+    all_findings: list[Finding] = []
+    with ProcessPoolExecutor(max_workers=worker_count) as executor:
+        for batch_findings in executor.map(_scan_file_batch, tasks):
+            all_findings.extend(batch_findings)
+    return all_findings
 
 
 def scan_directory(
@@ -78,15 +127,20 @@ def scan_directory(
     engine_choice: str = "auto",
     baseline_path: Path | None = None,
     as_of: date | None = None,
+    workers: int | None = None,
 ) -> ScanReport:
     start = time.perf_counter()
     effective_date = as_of or datetime.now(timezone.utc).date()
     engine_used, ts_parser = resolve_engine(engine_choice)
     java_files = collect_java_files(root)
-    base_dir = root.parent if root.is_file() else root
-    all_findings: list[Finding] = []
-    for java_file in java_files:
-        all_findings.extend(scan_file(java_file, base_dir, rules, engine_used, ts_parser))
+    worker_count = resolve_worker_count(workers, len(java_files))
+    base_dir = (root.parent if root.is_file() else root).resolve()
+    if worker_count > 1:
+        all_findings = _scan_files_parallel(java_files, base_dir, rules, engine_used, worker_count)
+    else:
+        all_findings = []
+        for java_file in java_files:
+            all_findings.extend(scan_file(java_file, base_dir, rules, engine_used, ts_parser))
     all_findings.sort(key=lambda f: (f.path, f.line, f.column, f.rule_id))
     baseline_errors = []
     if baseline_path is not None:
@@ -137,6 +191,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sarif", default=None, help="输出 SARIF 2.1.0 报告路径")
     parser.add_argument("--json", default=None, help="输出结构化 JSON 报告路径")
     parser.add_argument("--no-color", action="store_true", help="禁用终端 ANSI 颜色转义")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="并行扫描进程数（默认按 CPU 核数自动选择上限 4，小目录自动退化为串行）",
+    )
     return parser
 
 
@@ -151,7 +211,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         as_of_date = parse_iso_date(args.as_of, "--as-of") if args.as_of else None
         rules = load_rules(Path(args.rules))
         baseline_path = Path(args.baseline) if args.baseline else None
-        report = scan_directory(root, rules, args.engine, baseline_path, as_of_date)
+        report = scan_directory(
+            root,
+            rules,
+            args.engine,
+            baseline_path,
+            as_of_date,
+            workers=args.workers,
+        )
     except (RulesConfigError, BaselineConfigError, TreeSitterUnavailableError, ValueError) as exc:
         print(f"[L109] 配置/引擎错误: {exc}", file=sys.stderr)
         return 2

@@ -415,13 +415,32 @@ _CHECKERS = (
     ("AC-006", _check_ac006),
 )
 
+from l109_prefilter import RULE_PREFILTER_TRIGGERS, match_candidate_rule_ids
 
-def evaluate_file_ir(file_ir: FileIR, rules: dict[str, RuleMeta]) -> list[Finding]:
+
+def match_candidate_rules(source: str, rules: dict[str, RuleMeta]) -> set[str]:
+    """Return enabled rule IDs whose necessary source-level triggers match."""
+    enabled_ids = {rule_id for rule_id, rule in rules.items() if rule.enabled}
+    return match_candidate_rule_ids(source, enabled_ids)
+
+
+def evaluate_file_ir(
+    file_ir: FileIR,
+    rules: dict[str, RuleMeta],
+    candidate_rule_ids: set[str] | frozenset[str] | None = None,
+) -> list[Finding]:
+    active_checkers = [
+        (rule_id, checker, rules[rule_id])
+        for rule_id, checker in _CHECKERS
+        if rule_id in rules
+        and rules[rule_id].enabled
+        and (candidate_rule_ids is None or rule_id in candidate_rule_ids)
+    ]
+    if not active_checkers:
+        return []
     findings: list[Finding] = []
     for method in file_ir.methods:
-        for rule_id, checker in _CHECKERS:
-            rule = rules.get(rule_id)
-            if rule is not None and rule.enabled:
-                checker(method, file_ir.path, rule, findings)
+        for _, checker, rule in active_checkers:
+            checker(method, file_ir.path, rule, findings)
     findings.sort(key=lambda f: (f.path, f.line, f.column, f.rule_id))
     return findings
