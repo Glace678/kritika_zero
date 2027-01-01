@@ -152,7 +152,6 @@ public final class InboundRateLimiter {
     }
     long elapsed = nowNanos - this.windowStartNanos;
     if (elapsed < 0L) {
-      this.windowStartNanos = nowNanos;
       return;
     }
     long steps = elapsed / BUCKET_NANOS;
