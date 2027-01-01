@@ -27,6 +27,7 @@ public final class WorldBossCatalogFailClosedRegression {
   public static void main(String[] args) throws Exception {
     verifyResourceRootAndConfigFallback();
     verifyUnavailableCatalogFailClosedAndRecovery();
+    verifyPositiveCacheInvalidationOnDisableDeleteAndRecovery();
     verifyDirectServiceClaimFailClosed();
     System.out.println("PASS WorldBossCatalogFailClosedRegression: all cases passed");
   }
@@ -130,6 +131,69 @@ public final class WorldBossCatalogFailClosedRegression {
       check(receipt != null && receipt.contains("Item_WB_Potion:"),
           "恢复后 reward_items 不应为空, got " + receipt);
       System.out.println("Case 2 & 3 (missing/corrupt/disabled fail-closed & recovery): PASS");
+    } finally {
+      restoreProperty("jfzr.resourceRoot", prevLegacy);
+      restoreProperty("jfzr.resource.root", prevModern);
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyPositiveCacheInvalidationOnDisableDeleteAndRecovery()
+      throws Exception {
+    String prevLegacy = System.getProperty("jfzr.resourceRoot");
+    String prevModern = System.getProperty("jfzr.resource.root");
+    Path tmpDir = Files.createTempDirectory("wb-catalog-pos-invalid-");
+    try (Database db = openDb(tmpDir)) {
+      Path resDir = tmpDir.resolve("res-positive");
+      writeCatalogXml(resDir, true, "Item_WB_Potion", 2);
+      Instant now = Instant.now();
+      long instanceId = spawnAndKillTwoPlayers(db, 401L, 402L, now);
+      seedInventorySchema(db, new long[] {401L, 402L});
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+
+      System.clearProperty("jfzr.resourceRoot");
+      System.setProperty("jfzr.resource.root", resDir.toString());
+
+      // 4a) 同路径以有效启用 XML 成功领奖，建立正缓存
+      Map<String, Object> firstOv = invokeDamageReward(dao, 401);
+      check(Integer.valueOf(0).equals(firstOv.get("Result")),
+          "有效启用 XML 首次领奖应返回 Result=0, got " + firstOv);
+      check(claimCount(db, instanceId) == 1, "首次领奖后 wb_reward_claims 应为 1 行");
+      check(inventoryTotalStack(db, 401L, "Item_WB_Potion") > 0, "角色 401 应成功收到物品");
+
+      // 4b) 同路径覆写为 Enable=false -> 立即失效正缓存并回退 Result=8，零写入
+      writeCatalogXml(resDir, false, "Item_WB_Potion", 2);
+      Map<String, Object> disabledOv = invokeDamageReward(dao, 402);
+      check(Integer.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(
+              disabledOv.get("Result")),
+          "覆写 Enable=false 后应立即回退 Result=8, got " + disabledOv);
+      check(claimCount(db, instanceId) == 1, "禁用后 wb_reward_claims 不得新增记录");
+      check(inventoryTotalStack(db, 402L, "Item_WB_Potion") == 0, "禁用后角色 402 不得收到物品");
+
+      // 4c) 恢复启用 XML 重新建立正缓存，再删除 XML 文件 -> 立即失效正缓存并回退 Result=8，零写入
+      writeCatalogXml(resDir, true, "Item_WB_Potion", 2);
+      check(WorldBossRankRoutes.loadConfiguredCatalog()
+              .map(WorldBossCatalog::enabled).orElse(false),
+          "恢复启用 XML 后应可立即加载启用目录");
+      Files.delete(resDir.resolve(CATALOG_REL_PATH));
+      Map<String, Object> deletedOv = invokeDamageReward(dao, 402);
+      check(Integer.valueOf(WorldBossQueries.ERR_CATALOG_UNAVAILABLE).equals(
+              deletedOv.get("Result")),
+          "删除 XML 文件后应立即回退 Result=8, got " + deletedOv);
+      check(claimCount(db, instanceId) == 1, "删除后 wb_reward_claims 不得新增记录");
+      check(inventoryTotalStack(db, 402L, "Item_WB_Potion") == 0, "删除后角色 402 不得收到物品");
+
+      // 4d) 再次恢复启用 XML -> 角色 402 可正常领奖返回 Result=0
+      writeCatalogXml(resDir, true, "Item_WB_Potion", 2);
+      Map<String, Object> recoveredOv = invokeDamageReward(dao, 402);
+      check(Integer.valueOf(0).equals(recoveredOv.get("Result")),
+          "再次恢复启用 XML 后角色 402 应返回 Result=0, got " + recoveredOv);
+      check(claimCount(db, instanceId) == 2, "恢复后 wb_reward_claims 应写入第 2 行");
+      check(inventoryTotalStack(db, 402L, "Item_WB_Potion") > 0, "恢复后角色 402 应成功收到物品");
+      String receipt = queryRewardItems(db, instanceId, 402L);
+      check(receipt != null && receipt.contains("Item_WB_Potion:"),
+          "恢复后角色 402 reward_items 不应为空, got " + receipt);
+      System.out.println("Case 5 (positive cache invalidation on disable/delete & recovery): PASS");
     } finally {
       restoreProperty("jfzr.resourceRoot", prevLegacy);
       restoreProperty("jfzr.resource.root", prevModern);

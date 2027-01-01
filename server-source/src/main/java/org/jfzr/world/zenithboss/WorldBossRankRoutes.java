@@ -6,10 +6,15 @@
 
 package org.jfzr.world.zenithboss;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -54,7 +59,8 @@ public final class WorldBossRankRoutes {
   private static final Object CATALOG_LOCK = new Object();
   private static volatile CatalogSnapshot cachedCatalog;
 
-  private record CatalogSnapshot(Path root, Optional<WorldBossCatalog> catalog) {}
+  private record CatalogSnapshot(
+      Path root, FileTime lastModified, long size, WorldBossCatalog catalog) {}
   private record GuildRankSummary(int rank, long totalGuilds, long contribution) {}
 
   private WorldBossRankRoutes() {}
@@ -401,19 +407,54 @@ public final class WorldBossRankRoutes {
       return Optional.empty();
     }
     Path normalized = rootOpt.get();
+    BasicFileAttributes attrs = readCatalogFileAttrs(normalized);
     CatalogSnapshot snapshot = cachedCatalog;
-    if (snapshot != null && normalized.equals(snapshot.root())) {
-      return snapshot.catalog();
+    if (attrs != null && matchesSnapshot(snapshot, normalized, attrs)) {
+      return Optional.of(snapshot.catalog());
     }
     synchronized (CATALOG_LOCK) {
+      BasicFileAttributes lockedAttrs = readCatalogFileAttrs(normalized);
       snapshot = cachedCatalog;
-      if (snapshot != null && normalized.equals(snapshot.root())) {
-        return snapshot.catalog();
+      if (lockedAttrs != null && matchesSnapshot(snapshot, normalized, lockedAttrs)) {
+        return Optional.of(snapshot.catalog());
+      }
+      if (lockedAttrs == null) {
+        cachedCatalog = null;
+        return loadCatalogFromRoot(normalized);
       }
       Optional<WorldBossCatalog> loaded = loadCatalogFromRoot(normalized);
-      cachedCatalog = new CatalogSnapshot(normalized, loaded);
+      BasicFileAttributes postAttrs = readCatalogFileAttrs(normalized);
+      if (loaded.isPresent()
+          && loaded.get().enabled()
+          && postAttrs != null
+          && postAttrs.lastModifiedTime().equals(lockedAttrs.lastModifiedTime())
+          && postAttrs.size() == lockedAttrs.size()) {
+        cachedCatalog = new CatalogSnapshot(
+            normalized, postAttrs.lastModifiedTime(), postAttrs.size(), loaded.get());
+      } else {
+        cachedCatalog = null;
+      }
       return loaded;
     }
+  }
+
+  private static BasicFileAttributes readCatalogFileAttrs(Path root) {
+    Path source = root.resolve(WorldBossCatalog.FILE);
+    try {
+      BasicFileAttributes attrs = Files.readAttributes(
+          source, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      return attrs.isRegularFile() ? attrs : null;
+    } catch (IOException failure) {
+      return null;
+    }
+  }
+
+  private static boolean matchesSnapshot(
+      CatalogSnapshot snapshot, Path normalized, BasicFileAttributes attrs) {
+    return snapshot != null
+        && normalized.equals(snapshot.root())
+        && attrs.lastModifiedTime().equals(snapshot.lastModified())
+        && attrs.size() == snapshot.size();
   }
 
   private static Optional<Path> resolveResourceRoot() {
