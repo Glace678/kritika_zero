@@ -9,7 +9,11 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.Set;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.feature.FeatureConfig;
+import org.jfzr.util.SlotKey;
 
 final class EquipmentInstances {
   static long replacementInstance(Connection connection, long owner, String item, String slot)
@@ -113,11 +117,146 @@ final class EquipmentInstances {
     }
 
     for (long identifier : (java.lang.Iterable<Long>) (java.lang.Iterable<?>) (currentEntries)) {
-      try (PreparedStatement updateCharacterInventory =
-          connection.prepareStatement("UPDATE character_inventory SET equipped=0 WHERE id=?")) {
-        updateCharacterInventory.setLong(1, identifier);
-        updateCharacterInventory.executeUpdate();
+      unequipToFreeBagSlot(connection, clearStaleEquippedId, identifier);
+    }
+  }
+
+  static void unequipToFreeBagSlot(Connection connection, long characterId, long rowId)
+      throws Exception {
+    boolean hasTab = TradeModels.columnExists(connection, "character_inventory", "tab");
+    int currentTab;
+    int currentSlot;
+    String lookupSql =
+        hasTab
+            ? "SELECT tab, slot_index FROM character_inventory WHERE id=? AND character_id=?"
+            : "SELECT 0, slot_index FROM character_inventory WHERE id=? AND character_id=?";
+    try (PreparedStatement find = connection.prepareStatement(lookupSql)) {
+      find.setLong(1, rowId);
+      find.setLong(2, characterId);
+      try (ResultSet rows = find.executeQuery()) {
+        if (!rows.next()) {
+          return;
+        }
+        currentTab = rows.getInt(1);
+        currentSlot = rows.getInt(2);
       }
+    }
+
+    int targetTab = hasTab ? resolveTargetTab(connection, currentTab) : 0;
+    int capacity = resolveBagCapacity(connection, characterId, targetTab);
+    int limit = Math.min(capacity, SlotKey.MAX_SLOT_INDEX + 1);
+    Set<Integer> occupied = occupiedBagSlots(connection, characterId, targetTab, rowId, hasTab);
+    int freeSlot =
+        (currentTab == targetTab
+                && currentSlot >= 0
+                && currentSlot < limit
+                && !occupied.contains(currentSlot))
+            ? currentSlot
+            : findFreeSlot(occupied, limit);
+    if (freeSlot < 0) {
+      throw new IllegalStateException("Equipment bag has no free slot for stale equipped item");
+    }
+
+    updateUnequippedBagSlot(connection, characterId, rowId, targetTab, freeSlot, hasTab);
+  }
+
+  private static int resolveTargetTab(Connection connection, int currentTab) throws Exception {
+    if (!EquipmentDefinitionStatus.hasTable(connection, "inventory_tab_map")) {
+      return Math.max(0, currentTab);
+    }
+    try (PreparedStatement check =
+        connection.prepareStatement(
+            "SELECT 1 FROM inventory_tab_map WHERE tab_value=? AND code<>'PENDING' LIMIT 1")) {
+      check.setInt(1, currentTab);
+      try (ResultSet rows = check.executeQuery()) {
+        if (rows.next()) {
+          return currentTab;
+        }
+      }
+    }
+    try (PreparedStatement lookup =
+        connection.prepareStatement(
+            "SELECT tab_value FROM inventory_tab_map"
+                + " WHERE scope='ROLE' AND code='EQUIPMENT_TAB' LIMIT 1");
+        ResultSet rows = lookup.executeQuery()) {
+      if (rows.next()) {
+        return rows.getInt(1);
+      }
+    }
+    return Math.max(0, currentTab);
+  }
+
+  private static int resolveBagCapacity(Connection connection, long characterId, int targetTab)
+      throws Exception {
+    if (!EquipmentDefinitionStatus.hasTable(connection, "inventory_tab_map")
+        || !EquipmentDefinitionStatus.hasTable(connection, "InventoryExtendLevelInfo")
+        || !EquipmentDefinitionStatus.hasTable(connection, "character_inventory_expansion")
+        || !EquipmentDefinitionStatus.hasTable(connection, "game_character")) {
+      return FeatureConfig.INVENTORY_CAP;
+    }
+    return InventoryCapacityDao.capacity(connection, characterId, targetTab);
+  }
+
+  private static Set<Integer> occupiedBagSlots(
+      Connection connection, long characterId, int targetTab, long excludeRowId, boolean hasTab)
+      throws Exception {
+    Set<Integer> occupied = new HashSet<>();
+    String sql =
+        hasTab
+            ? "SELECT slot_index FROM character_inventory"
+                + " WHERE character_id=? AND tab=? AND equipped=0 AND id<>?"
+            : "SELECT slot_index FROM character_inventory"
+                + " WHERE character_id=? AND equipped=0 AND id<>?";
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      if (hasTab) {
+        query.setInt(2, targetTab);
+        query.setLong(3, excludeRowId);
+      } else {
+        query.setLong(2, excludeRowId);
+      }
+      try (ResultSet rows = query.executeQuery()) {
+        while (rows.next()) {
+          occupied.add(rows.getInt(1));
+        }
+      }
+    }
+    return occupied;
+  }
+
+  private static int findFreeSlot(Set<Integer> occupied, int limit) {
+    for (int slot = 0; slot < limit; slot++) {
+      if (!occupied.contains(slot)) {
+        return slot;
+      }
+    }
+    return -1;
+  }
+
+  private static void updateUnequippedBagSlot(
+      Connection connection,
+      long characterId,
+      long rowId,
+      int targetTab,
+      int freeSlot,
+      boolean hasTab)
+      throws Exception {
+    String sql =
+        hasTab
+            ? "UPDATE character_inventory SET equipped=0, tab=?, slot_index=?, slot_key=?"
+                + " WHERE id=? AND character_id=?"
+            : "UPDATE character_inventory SET equipped=0, slot_index=?, slot_key=?"
+                + " WHERE id=? AND character_id=?";
+    try (PreparedStatement update = connection.prepareStatement(sql)) {
+      int param = 1;
+      if (hasTab) {
+        update.setInt(param++, targetTab);
+      }
+      update.setInt(param++, freeSlot);
+      update.setInt(param++, SlotKey.of(freeSlot));
+      update.setLong(param++, rowId);
+      update.setLong(param, characterId);
+      update.executeUpdate();
     }
   }
 
@@ -180,10 +319,16 @@ final class EquipmentInstances {
 
     if (enabled) {
       ensureSerial(connection, identifier);
+      long equipId = (Long) arguments[1];
       try (var fix =
           connection.prepareStatement(
-              "UPDATE character_inventory SET equipped=1 WHERE id=? AND equipped=0")) {
-        fix.setLong(1, identifier);
+              "UPDATE character_inventory SET equipped=1, slot_index=-1, slot_key=0,"
+                  + " item_row_id=? WHERE id=? AND character_id=? AND (equipped=0 OR"
+                  + " slot_index<>-1 OR slot_key<>0 OR item_row_id IS NULL OR item_row_id<>?)")) {
+        fix.setLong(1, equipId);
+        fix.setLong(2, identifier);
+        fix.setLong(3, prepareInstancesId);
+        fix.setLong(4, equipId);
         fix.executeUpdate();
       }
     } else {
@@ -197,16 +342,6 @@ final class EquipmentInstances {
       }
 
       ensureSerial(connection, identifier);
-      if (currentIdentifier > 0L && currentIdentifier != identifier) {
-        try (PreparedStatement updateCharacterInventory =
-            connection.prepareStatement(
-                "UPDATE character_inventory SET equipped=0 WHERE id=? AND character_id=?")) {
-          updateCharacterInventory.setLong(1, currentIdentifier);
-          updateCharacterInventory.setLong(2, prepareInstancesId);
-          updateCharacterInventory.executeUpdate();
-        }
-      }
-
       try (PreparedStatement updateCharacterEquipment =
           connection.prepareStatement(
               "UPDATE character_equipment SET instance_id=? WHERE character_id=? AND slot=?")) {
@@ -218,9 +353,16 @@ final class EquipmentInstances {
 
       try (PreparedStatement currentUpdateCharacterInventory =
           connection.prepareStatement(
-              "UPDATE character_inventory SET equipped=1, slot_index=-1, slot_key=0 WHERE id=?")) {
-        currentUpdateCharacterInventory.setLong(1, identifier);
+              "UPDATE character_inventory SET equipped=1, slot_index=-1, slot_key=0,"
+                  + " item_row_id=? WHERE id=? AND character_id=?")) {
+        currentUpdateCharacterInventory.setLong(1, (Long) arguments[1]);
+        currentUpdateCharacterInventory.setLong(2, identifier);
+        currentUpdateCharacterInventory.setLong(3, prepareInstancesId);
         currentUpdateCharacterInventory.executeUpdate();
+      }
+
+      if (currentIdentifier > 0L && currentIdentifier != identifier) {
+        unequipToFreeBagSlot(connection, prepareInstancesId, currentIdentifier);
       }
     }
   }

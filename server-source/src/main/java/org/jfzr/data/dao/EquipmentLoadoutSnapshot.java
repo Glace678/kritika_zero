@@ -96,7 +96,8 @@ final class EquipmentLoadoutSnapshot {
     String sql =
         "SELECT EXISTS(SELECT 1 FROM character_equipment e LEFT JOIN character_inventory i ON"
         + " i.id=e.instance_id AND i.character_id=e.character_id WHERE e.character_id=? AND"
-        + " (i.id IS NULL OR i.equipped=0 OR i.item_row_id<>e.equip_id OR (i.item_serial=0 AND"
+        + " (i.id IS NULL OR i.equipped=0 OR i.slot_index<>-1 OR i.slot_key<>0"
+        + " OR i.item_row_id IS NULL OR i.item_row_id<>e.equip_id OR (i.item_serial=0 AND"
         + " i.item_serial_hi=0))) OR EXISTS(SELECT 1 FROM character_inventory i WHERE"
         + " i.character_id=? AND i.equipped<>0 AND NOT EXISTS(SELECT 1 FROM character_equipment"
         + " e WHERE e.character_id=i.character_id AND e.instance_id=i.id)"
