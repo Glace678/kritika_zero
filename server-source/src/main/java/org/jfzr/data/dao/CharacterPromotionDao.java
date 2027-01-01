@@ -18,6 +18,7 @@ import java.util.Objects;
 import org.jfzr.data.Database;
 import org.jfzr.feature.SkillTabSnapshotStore;
 import org.jfzr.protocol.SdbSectorReader;
+import org.jfzr.redteam.guards.L089_PromotionEquipmentGuard;
 
 public final class CharacterPromotionDao {
   private final Database db;
@@ -467,6 +468,8 @@ public final class CharacterPromotionDao {
       }
     }
 
+    unequipIncompatibleGearIfSchemaPresent(connection, grantId, currentNumber);
+
     SkillGrowthDao.synchronize(connection, grantId);
     SkillTabSnapshotStore.clearSnapshots(connection, grantId);
 
@@ -586,6 +589,29 @@ public final class CharacterPromotionDao {
       try (var rows = query.executeQuery()) {
         return rows.next();
       }
+    }
+  }
+
+  private static void unequipIncompatibleGearIfSchemaPresent(
+      Connection connection, long characterId, int targetClassType) throws Exception {
+    if (!tableExists(connection, "character_equipment")
+        || !tableExists(connection, "character_inventory")
+        || !tableExists(connection, "ItemInfo")
+        || !hasClassEquipCategoriesColumn(connection)) {
+      return;
+    }
+    L089_PromotionEquipmentGuard.unequipIncompatibleGear(connection, characterId, targetClassType);
+  }
+
+  private static boolean hasClassEquipCategoriesColumn(Connection db) throws SQLException {
+    try (var query = db.prepareStatement("PRAGMA table_info(ClassInfo)");
+        var rows = query.executeQuery()) {
+      while (rows.next()) {
+        if ("EquipCategories".equalsIgnoreCase(rows.getString(2))) {
+          return true;
+        }
+      }
+      return false;
     }
   }
 
