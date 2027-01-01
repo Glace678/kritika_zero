@@ -389,21 +389,37 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_INCREASE_BASE_STATUS) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       BaseStatusProgressionService.handleIncrease(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_OVERRIDE_BASE_STATUS) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       BaseStatusProgressionService.handleOverride(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_CHANGE_BASE_STATUS) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       BaseStatusProgressionService.handleChange(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_UNLOCK_EQUIP_SLOT) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       EquipSlotUnlockService.handleUnlockEquipSlot(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
@@ -494,21 +510,37 @@ public final class P12InventoryTransformService {
       return true;
     }
     if (opcode == OP_SEND_PARCEL_BOX) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       P12TownConvenienceService.handleSendParcelBox(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_EXP_SUPPORT_ITEM) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       P12TownConvenienceService.handleRequestExpSupportItem(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_SUMMON_NPC_PREPARE) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       P12TownConvenienceService.handleSummonNpcPrepare(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
     if (opcode == OP_SUMMON_NPC_BY_ITEM) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
       P12TownConvenienceService.handleSummonNpcByItem(
           stateDao, characterId, clientSession, packet, overrides);
       return true;
