@@ -15,7 +15,9 @@ import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.data.EquipmentMigration;
 import org.jfzr.data.dao.EquipmentDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.economy.MerchantRecoveryVault;
 import org.jfzr.game.TownShopSync;
 import org.jfzr.protocol.InventoryItemBusiness;
 import org.jfzr.util.SlotKey;
@@ -49,6 +51,7 @@ public final class TownFullStackSaleRegression {
         wallet = runner.case5LegacyUnjournaledTicket(db, observer, wallet);
         wallet = runner.case6PartialStackCompatibility(db, observer, wallet);
         wallet = runner.case7PersonalBankPossessionLimit(db, observer, wallet);
+        wallet = runner.case8MerchantVaultCustodyAndDuplicateReject(db, observer, wallet);
         runner.audit(observer, wallet);
         System.out.printf(
             "{\"assertions\":%d,\"txRows\":%d,\"journalRows\":%d,\"wallet\":%d}%n",
@@ -371,6 +374,83 @@ public final class TownFullStackSaleRegression {
             == 1,
         "case7 unique item restored to inventory");
     return restored.wallet();
+  }
+
+  private long case8MerchantVaultCustodyAndDuplicateReject(
+      Database db, Connection obs, long wallet) throws Exception {
+    System.setProperty(VAULT_FLAG, "true");
+    try {
+      long uid = 8010L;
+      insertBag(obs, 110L, 0, 9, uid, 2, 1);
+      long afterSell = TownShopSync.sell(db, OWNER, VENDOR, 0, 9, 1);
+      check(afterSell == wallet + 750L, "case8 solo merchant vault sell wallet");
+      long nativeTicket = latestTicket(obs);
+      long vaultTicket = scalar(obs, "SELECT max(ticket) FROM p14_salvage_recovery WHERE uid=?", uid);
+      check(vaultTicket > 0, "case8 p14_salvage_recovery row written");
+      check(
+          scalar(obs, "SELECT count(*) FROM track2_merchant_sale WHERE id=? AND was_full=1", nativeTicket)
+              == 1,
+          "case8 track2_merchant_sale(was_full=1) row written");
+      check(StockIdentity.countActiveCustody(obs, uid) == 2L, "case8 7-table custody is 2 after vault sell");
+
+      // 注入第二条重复外部托管记录（mail_attachments HELD）-> 两条恢复入口均必须 fail-closed 回滚
+      try (var st = obs.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS mail_attachments("
+                + "attach_id INTEGER PRIMARY KEY, state TEXT NOT NULL, item_uid INTEGER NOT NULL)");
+      }
+      UnifiedGameLedgerRepository.update(
+          obs, "INSERT INTO mail_attachments(attach_id, state, item_uid) VALUES(901, 'HELD', ?)", uid);
+      long txBefore = scalar(obs, TX_COUNT);
+      var buyBack = new BuyBackService(db);
+      var vault = new MerchantRecoveryVault(db);
+      try {
+        buyBack.restore(OWNER, VENDOR, nativeTicket);
+        throw new AssertionError("case8 BuyBackService.restore should reject duplicate custody");
+      } catch (BusinessRejectionException expected) {
+        check(
+            "Non-unique or absent stock identity".equals(expected.getMessage()),
+            "case8 BuyBackService duplicate custody message");
+      }
+      try {
+        vault.restore(OWNER, vaultTicket);
+        throw new AssertionError("case8 MerchantRecoveryVault.restore should reject duplicate custody");
+      } catch (BusinessRejectionException expected) {
+        check(
+            "Non-unique or absent stock identity".equals(expected.getMessage()),
+            "case8 MerchantRecoveryVault duplicate custody message");
+      }
+      check(scalar(obs, TX_COUNT) == txBefore, "case8 rejected restores write no ledger tx");
+      check(
+          scalar(obs, "SELECT count(*) FROM p14_salvage_recovery WHERE ticket=?", vaultTicket) == 1,
+          "case8 rejected restores preserve vault row");
+      check(
+          scalar(obs, "SELECT count(*) FROM track2_merchant_sale WHERE id=?", nativeTicket) == 1,
+          "case8 rejected restores preserve native ticket");
+
+      // 清理重复托管后，通过 BuyBackService.restore 正常恢复 -> 7 表持有回落为 1 且 p14_salvage_recovery 已清理
+      UnifiedGameLedgerRepository.update(obs, "DELETE FROM mail_attachments WHERE attach_id=901");
+      var restored = buyBack.restore(OWNER, VENDOR, nativeTicket);
+      check(restored.wallet() == wallet, "case8 BuyBackService restore wallet");
+      check(StockIdentity.countActiveCustody(obs, uid) == 1L, "case8 7-table custody returns to 1");
+      check(
+          scalar(obs, "SELECT count(*) FROM p14_salvage_recovery WHERE ticket=?", vaultTicket) == 0,
+          "case8 p14_salvage_recovery cleaned after BuyBackService restore");
+
+      // 再次出售后通过 MerchantRecoveryVault.restore 恢复 -> 7 表持有回落为 1 且 p14_salvage_recovery 已清理
+      long afterSecondSell = TownShopSync.sell(db, OWNER, VENDOR, 0, restored.slot(), 1);
+      check(afterSecondSell == wallet + 750L, "case8 second solo merchant vault sell wallet");
+      long secondVaultTicket = scalar(obs, "SELECT max(ticket) FROM p14_salvage_recovery WHERE uid=?", uid);
+      var vaultRestored = vault.restore(OWNER, secondVaultTicket);
+      check(vaultRestored.wallet() == wallet, "case8 MerchantRecoveryVault restore wallet");
+      check(StockIdentity.countActiveCustody(obs, uid) == 1L, "case8 7-table custody returns to 1 after vault restore");
+      check(
+          scalar(obs, "SELECT count(*) FROM p14_salvage_recovery WHERE ticket=?", secondVaultTicket) == 0,
+          "case8 p14_salvage_recovery cleaned after MerchantRecoveryVault restore");
+      return vaultRestored.wallet();
+    } finally {
+      System.clearProperty(VAULT_FLAG);
+    }
   }
 
   private void assertBuyBackRejected(BuyBackService buyBack, long ticket) throws Exception {

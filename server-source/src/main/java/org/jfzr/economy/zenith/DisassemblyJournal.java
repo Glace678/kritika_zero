@@ -50,12 +50,23 @@ public final class DisassemblyJournal {
 
   public void settle(int fee, long wallet, Map<String, Integer> expected, List<FeatureDb.InventoryChange> grants)
       throws Exception {
+    settle(fee, wallet, expected, grants, false);
+  }
+
+  public void settle(
+      int fee,
+      long wallet,
+      Map<String, Integer> expected,
+      List<FeatureDb.InventoryChange> grants,
+      boolean vaulted)
+      throws Exception {
     if (scalar(connection, "SELECT gold FROM game_character WHERE id=?", owner) != wallet) {
       throw new IllegalArgumentException("Salvage wallet mismatch");
     }
     ledger.consume(owner, "salvage", "GOLD", 0, fee, wallet);
+    int expectedCustody = vaulted ? 1 : 0;
     for (var input : removed) {
-      StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0);
+      StockIdentity.assertStack(connection, owner, input.uid(), input.key(), 0, expectedCustody);
       ledger.consume(owner, "salvage", item(input.key()), input.uid(), 1, 0);
     }
     var totals = new HashMap<String, Integer>();

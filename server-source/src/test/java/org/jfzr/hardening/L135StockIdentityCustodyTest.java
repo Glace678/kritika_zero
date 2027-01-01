@@ -27,6 +27,7 @@ public final class L135StockIdentityCustodyTest {
     testDuplicateCustodyRejectedAcrossAllSixExternalTables();
     testSingleCustodyInExternalTableAndAbsentZeroCheck();
     testReleasedRecordsDoNotTriggerFalsePositive();
+    testExplicitExpectedCustodyContract();
     System.out.println("PASS L135StockIdentityCustodyTest checks=" + checks);
   }
 
@@ -149,6 +150,53 @@ public final class L135StockIdentityCustodyTest {
       check(StockIdentity.owned(conn, OWNER_ID, 30L) == BASE_UID, "存在已释放记录时 owned 应正常返回 UID");
       StockIdentity.verify(conn, BASE_UID, 1);
       checks++;
+    }
+  }
+
+  private static void testExplicitExpectedCustodyContract() throws Exception {
+    try (Connection conn = openMemoryDb()) {
+      createCharacterInventory(conn);
+      createAllOptionalCustodyTables(conn);
+      long serialHi = BASE_UID >>> 32;
+      long serialLo = BASE_UID & 0xFFFFFFFFL;
+
+      // 1. remaining=0, expectedCustody=1: 仅回购暂存表持有 1 份且背包已清空 -> 通过
+      exec(conn, "INSERT INTO track2_merchant_sale(id, was_full, serial_lo, serial_hi) VALUES(1, 1, "
+          + serialLo + ", " + serialHi + ")");
+      StockIdentity.assertStack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 0, 1);
+      checks++;
+      // 缺省 5 参（真销毁语义）仍拒绝
+      expectRejected(() -> StockIdentity.assertStack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 0),
+          "回购暂存存在时 5 参 assertStack(0) 必须拒绝");
+      // expectedCustody 与实际 7 表计数不符（期望 2 实际 1）必须拒绝
+      expectRejected(() -> StockIdentity.assertStack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 0, 2),
+          "expectedCustody=2 但实际 7 表计数为 1 时必须拒绝");
+
+      // 2. remaining=0, expectedCustody=2: 回购表 + 恢复保险箱双投影且背包已清空 -> 通过
+      exec(conn, "INSERT INTO p14_salvage_recovery(ticket, item_serial, item_serial_hi) VALUES(1, "
+          + serialLo + ", " + serialHi + ")");
+      StockIdentity.assertStack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 0, 2);
+      checks++;
+      expectRejected(() -> StockIdentity.assertStack(conn, OWNER_ID, BASE_UID, "Blade_Sold", 0, 1),
+          "双投影存在时 expectedCustody=1 必须拒绝");
+
+      // 3. 负向守卫：remaining > 0 且 expectedCustody != 1、remaining < 0、expectedCustody < 0
+      long bagUid = 0x00000006_00002222L;
+      insertInventoryRow(conn, 40L, OWNER_ID, bagUid & 0xFFFFFFFFL, bagUid >>> 32, "Blade_Bag", 3);
+      StockIdentity.assertStack(conn, OWNER_ID, bagUid, "Blade_Bag", 3, 1);
+      checks++;
+      expectRejected(() -> StockIdentity.assertStack(conn, OWNER_ID, bagUid, "Blade_Bag", 3, 2),
+          "remaining > 0 且 expectedCustody=2 必须拒绝");
+      expectRejected(() -> StockIdentity.assertStack(conn, OWNER_ID, bagUid, "Blade_Bag", 3, 0),
+          "remaining > 0 且 expectedCustody=0 必须拒绝");
+      expectRejected(() -> StockIdentity.assertStack(conn, OWNER_ID, bagUid, "Blade_Bag", -1, 0),
+          "remaining < 0 必须拒绝");
+      expectRejected(() -> StockIdentity.assertStack(conn, OWNER_ID, bagUid, "Blade_Bag", 0, -1),
+          "expectedCustody < 0 必须拒绝");
+
+      // 4. 背包仍残留行但 remaining == 0（即使 7 表总计数恰好等于 expectedCustody=1）必须拒绝
+      expectRejected(() -> StockIdentity.assertStack(conn, OWNER_ID, bagUid, "Blade_Bag", 0, 1),
+          "背包仍残留行但 remaining == 0 时必须拒绝");
     }
   }
 
