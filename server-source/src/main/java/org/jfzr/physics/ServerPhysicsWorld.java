@@ -216,8 +216,19 @@ public final class ServerPhysicsWorld {
         || firstHit(mid, target.minus(mid)) != null;
   }
 
+  private static boolean isSingleAxis(Vec delta) {
+    boolean moveX = delta.x() != 0.0;
+    boolean moveY = delta.y() != 0.0;
+    boolean moveZ = delta.z() != 0.0;
+    return (moveX && !moveY && !moveZ)
+        || (!moveX && moveY && !moveZ)
+        || (!moveX && !moveY && moveZ);
+  }
+
   private SweptColliderCCD.Hit firstHit(Vec origin, Vec delta) {
-    if (indexedSolids != null) {
+    // SahBvh.SweepSlabs.entryMultiAxis is broken for multi-axis and zero-delta sweeps;
+    // keep LegacySweptScene restricted to single-axis queries until SahBvh is fixed.
+    if (indexedSolids != null && isSingleAxis(delta)) {
       return indexedSolids.first(origin, delta, HULL);
     }
     return SweptColliderCCD.first(origin, delta, HULL, solids);

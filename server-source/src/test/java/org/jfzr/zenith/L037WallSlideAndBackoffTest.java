@@ -150,6 +150,62 @@ public final class L037WallSlideAndBackoffTest {
     check(!disabledWorld.blocked(v(0.0, 1.0, 0.0), v(4.0, 1.0, 4.0)), "disabled blocked() false");
     var pass = disabledWorld.observe(1, "stage", v(4.0, 1.0, 4.0), 1_000_000L);
     check(pass.hit() == -1 && pass.position().equals(v(4.0, 1.0, 4.0)), "disabled observe passthrough");
+
+    bvhThreeDimensionalObliqueAndZeroDeltaParity(obstacles, bvhWorld);
+  }
+
+  private static void bvhThreeDimensionalObliqueAndZeroDeltaParity(
+      List<Box> cornerObstacles, ServerPhysicsWorld cornerBvhWorld) {
+    // 1) >= 16 obstacles (17 boxes): 3D oblique sweep into single Z wall z=[2.0, 2.1]
+    List<Box> singleWallObstacles = new ArrayList<>();
+    singleWallObstacles.add(new Box(101, v(-10.0, 0.0, 2.0), v(10.0, 10.0, 2.1)));
+    for (int i = 0; i < 16; i++) {
+      double base = 50.0 + i * 3.0;
+      singleWallObstacles.add(new Box(300 + i, v(base, 0.0, base), v(base + 1.0, 2.0, base + 1.0)));
+    }
+    var singleWallWorld = new ServerPhysicsWorld(true, singleWallObstacles, List.of(), false, e -> {});
+    Vec origin = v(0.0, 1.0, 0.0);
+    Vec target3d = v(1.0, 1.5, 5.0);
+    check(singleWallWorld.observe(10, "stage", origin, 1_000_000L).hit() == -1, "17-box 3D start clear");
+    var wallResp = singleWallWorld.observe(10, "stage", target3d, 2_000_000L);
+    check(wallResp.hit() == 101, "17-box 3D oblique hits wall id=101, got " + wallResp.hit());
+    check(wallResp.position().z() < 1.8 && 1.8 - wallResp.position().z() < 0.05,
+        "17-box 3D oblique stops flush before z=1.8: " + wallResp.position());
+    assertOutsideAll(wallResp.position(), singleWallObstacles, "17-box 3D oblique no penetration");
+    check(singleWallWorld.blocked(origin, target3d), "17-box 3D oblique blocked() true");
+    var scalarSingleHit = SweptColliderCCD.first(origin, target3d.minus(origin), HULL, singleWallObstacles);
+    check(scalarSingleHit != null && scalarSingleHit.id() == wallResp.hit(),
+        "17-box 3D oblique parity with SweptColliderCCD");
+
+    // 2) >= 16 obstacles (18 boxes): 3D oblique right-angle corner (X, Y, Z all non-zero)
+    Vec cornerTarget3d = v(4.0, 5.0, 4.0);
+    check(cornerBvhWorld.observe(11, "stage", origin, 1_000_000L).hit() == -1, "18-box 3D corner start clear");
+    var cornerResp3d = cornerBvhWorld.observe(11, "stage", cornerTarget3d, 2_000_000L);
+    check(cornerResp3d.hit() == 100, "18-box 3D corner preserves first hit id=100, got " + cornerResp3d.hit());
+    check(cornerResp3d.position().x() < 0.8 && cornerResp3d.position().z() < 1.8,
+        "18-box 3D corner stays outside both walls: " + cornerResp3d.position());
+    check(cornerResp3d.position().y() > 1.0 + 4.0 * 0.95,
+        "18-box 3D corner slides along Y intersection: " + cornerResp3d.position().y());
+    assertOutsideAll(cornerResp3d.position(), cornerObstacles, "18-box 3D corner no penetration");
+    check(cornerBvhWorld.blocked(origin, cornerTarget3d), "18-box 3D corner blocked() true");
+
+    // 3) Parity against SweptColliderCCD.first + embedded zero-delta spawn (delta = Vec.ZERO)
+    Vec clear3d = v(0.5, 2.0, 1.0);
+    check(!cornerBvhWorld.blocked(origin, clear3d)
+        && SweptColliderCCD.first(origin, clear3d.minus(origin), HULL, cornerObstacles) == null,
+        "18-box clear 3D oblique parity");
+    Vec singleAxisHitTarget = v(0.0, 1.0, 5.0);
+    check(cornerBvhWorld.blocked(origin, singleAxisHitTarget)
+        && SweptColliderCCD.first(origin, singleAxisHitTarget.minus(origin), HULL, cornerObstacles) != null,
+        "18-box single-axis BVH path parity");
+    Vec embeddedSpawn = v(1.05, 1.0, 0.0);
+    var scalarEmbedded = SweptColliderCCD.first(embeddedSpawn, Vec.ZERO, HULL, cornerObstacles);
+    check(scalarEmbedded != null && scalarEmbedded.id() == 100, "scalar embedded spawn detects id=100");
+    var spawnResp = cornerBvhWorld.observe(12, "stage", embeddedSpawn, 1_000_000L);
+    check(spawnResp.hit() == scalarEmbedded.id(),
+        "18-box zero-delta embedded spawn detects id=100, got " + spawnResp.hit());
+    check(cornerBvhWorld.blocked(embeddedSpawn, embeddedSpawn),
+        "18-box zero-delta blocked() detects embedded point");
   }
 
   public static void main(String[] args) {
