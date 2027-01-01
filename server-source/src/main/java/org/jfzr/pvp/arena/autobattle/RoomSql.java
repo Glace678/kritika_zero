@@ -366,8 +366,8 @@ final class RoomSql {
   record PendingReceipt(int characterId, int battleId, int roomId, boolean owner) {}
 
   private static final int BASE_RATING = 1000;
-  private static final long GOLD_COOLDOWN_MS = 60_000L;
-  private static final int DAILY_GOLD_MATCH_LIMIT = 10;
+  static final long GOLD_COOLDOWN_MS = 60_000L;
+  static final int DAILY_GOLD_MATCH_LIMIT = 10;
   private static final long DAY_MS = 86_400_000L;
   static final long PAIR_RATING_COOLDOWN_MS = 60_000L;
   static final int DAILY_PAIR_RATED_LIMIT = 3;
@@ -525,16 +525,32 @@ final class RoomSql {
     if (baseGold <= 0) {
       return 0;
     }
-    String recentSql = "SELECT COALESCE(MAX(settled_at),0) FROM p14_auto_battle_log"
-        + " WHERE (winner_id=? AND winner_reward_gold>0) OR (loser_id=? AND loser_reward_gold>0)";
-    List<Long> last = read(recentSql, rs -> rs.getLong(1), characterId, characterId);
+    long accountId = loadAccountId(connection, characterId);
+    boolean byAccount = accountId > 0;
+    long filterId = byAccount ? accountId : characterId;
+    String recentSql = byAccount
+        ? "SELECT COALESCE(MAX(l.settled_at),0) FROM p14_auto_battle_log l"
+            + " LEFT JOIN game_character cw ON cw.id=l.winner_id"
+            + " LEFT JOIN game_character cl ON cl.id=l.loser_id"
+            + " WHERE (cw.account_id=? AND l.winner_reward_gold>0)"
+            + " OR (cl.account_id=? AND l.loser_reward_gold>0)"
+        : "SELECT COALESCE(MAX(settled_at),0) FROM p14_auto_battle_log"
+            + " WHERE (winner_id=? AND winner_reward_gold>0) OR (loser_id=? AND loser_reward_gold>0)";
+    List<Long> last = read(recentSql, rs -> rs.getLong(1), filterId, filterId);
     if (!last.isEmpty() && last.getFirst() > 0 && now - last.getFirst() < GOLD_COOLDOWN_MS) {
       return 0;
     }
     long dayStart = now - Math.floorMod(now, DAY_MS);
-    String dailySql = "SELECT count(*) FROM p14_auto_battle_log WHERE settled_at>=?"
-        + " AND ((winner_id=? AND winner_reward_gold>0) OR (loser_id=? AND loser_reward_gold>0))";
-    if (scalar(dailySql, dayStart, characterId, characterId) >= DAILY_GOLD_MATCH_LIMIT) {
+    String dailySql = byAccount
+        ? "SELECT count(*) FROM p14_auto_battle_log l"
+            + " LEFT JOIN game_character cw ON cw.id=l.winner_id"
+            + " LEFT JOIN game_character cl ON cl.id=l.loser_id"
+            + " WHERE l.settled_at>=?"
+            + " AND ((cw.account_id=? AND l.winner_reward_gold>0)"
+            + " OR (cl.account_id=? AND l.loser_reward_gold>0))"
+        : "SELECT count(*) FROM p14_auto_battle_log WHERE settled_at>=?"
+            + " AND ((winner_id=? AND winner_reward_gold>0) OR (loser_id=? AND loser_reward_gold>0))";
+    if (scalar(dailySql, dayStart, filterId, filterId) >= DAILY_GOLD_MATCH_LIMIT) {
       return 0;
     }
     return baseGold;

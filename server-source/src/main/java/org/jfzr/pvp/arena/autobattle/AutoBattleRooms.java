@@ -276,8 +276,8 @@ public final class AutoBattleRooms {
     boolean rated = RoomSql.canScorePair(connection, owner.character(), guest.character(), false, now);
     int ownerDelta = rated ? raw.ownerRatingDelta() : 0;
     int guestDelta = rated ? raw.guestRatingDelta() : 0;
-    int winnerGold = store.cappedGold(raw.winnerId(), raw.winnerRewardGold(), now);
-    int loserGold = store.cappedGold(raw.loserId(), raw.loserRewardGold(), now);
+    int winnerGold = rated ? store.cappedGold(raw.winnerId(), raw.winnerRewardGold(), now) : 0;
+    int loserGold = rated ? store.cappedGold(raw.loserId(), raw.loserRewardGold(), now) : 0;
     BattleOutcome settled = new BattleOutcome(raw.winnerId(), raw.loserId(), raw.seedHex(),
         raw.rounds(), raw.ownerPower(), raw.guestPower(), ownerDelta,
         guestDelta, winnerGold, loserGold);
