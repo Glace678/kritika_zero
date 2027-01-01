@@ -260,6 +260,13 @@ public final class VillagePositionStream {
     fanoutThrottles.remove(session);
     motionStates.remove(session);
     allGameSessionsIndexed = false;
+    evictSeatOnly(session);
+  }
+
+  private void evictSeatOnly(Session session) {
+    if (session == null) {
+      return;
+    }
     Seat seat = active.remove(session);
     if (seat != null) {
       seat.scheduled = false;
@@ -271,7 +278,7 @@ public final class VillagePositionStream {
   private Seat existing(Session session) {
     Seat current = active.get(session);
     if (current != null && !current.current(sessions)) {
-      forget(session);
+      evictSeatOnly(session);
       return null;
     }
     return current;
@@ -410,7 +417,7 @@ public final class VillagePositionStream {
       return;
     }
     float[] position = session.scenePosition();
-    if (position != null && !validPoint(position)) {
+    if (position == null || !validPoint(position)) {
       return;
     }
     indexMovementPeer(session);
@@ -629,7 +636,7 @@ public final class VillagePositionStream {
   }
 
   public synchronized void syncAuthoritativePosition(Session session, float[] pos) {
-    if (session == null || !validPoint(pos)) {
+    if (session == null || sessions.get(session.id()) != session || !validPoint(pos)) {
       return;
     }
     MotionState state = motionStates.get(session);
@@ -820,6 +827,9 @@ public final class VillagePositionStream {
   }
 
   private synchronized boolean acceptMotion(Session sender, float[] pos, StampKind kind, int stamp) {
+    if (sender == null || sessions.get(sender.id()) != sender) {
+      return false;
+    }
     long now = clock.getAsLong();
     MotionState state = motionStates.get(sender);
     boolean sameCtx = state != null && state.sameContext(sender);
@@ -904,6 +914,7 @@ public final class VillagePositionStream {
 
   private boolean canBroadcast(Session sender) {
     return sender != null
+        && sessions.get(sender.id()) == sender
         && sender.stage() == Stage.GAME
         && sender.identityFrameSent()
         && sender.characterId() > 0
@@ -938,7 +949,9 @@ public final class VillagePositionStream {
       return;
     }
     float[] pos = session.scenePosition();
-    if (!canBroadcast(session)
+    if (pos == null
+        || !validPoint(pos)
+        || !canBroadcast(session)
         || (!session.villageEntry() && session.stageRoom() == null)) {
       if (movementGrid.contains(session)) {
         movementGrid.remove(session);
@@ -1112,6 +1125,9 @@ public final class VillagePositionStream {
   }
 
   private boolean canWakeChanged(Session sender) {
+    if (sender == null || sessions.get(sender.id()) != sender) {
+      return false;
+    }
     long aggWindow = aggregateCooldownNanos();
     if (aggWindow <= 0L) {
       return true;
@@ -1151,6 +1167,9 @@ public final class VillagePositionStream {
   }
 
   private synchronized void recordFanout(Session sender, int opcode, int delivered) {
+    if (sender == null || sessions.get(sender.id()) != sender) {
+      return;
+    }
     long minInterval = opcode == OP_ACTION_SYNC ? actionMinIntervalNanos : fanoutMinIntervalNanos;
     long aggWindow = aggregateCooldownNanos();
     if (minInterval <= 0L && aggWindow <= 0L) {
@@ -1196,9 +1215,7 @@ public final class VillagePositionStream {
       }
       delivered = insertNearest(nearest, nearestDistSq, delivered, peer, distSq);
     }
-    if (delivered > 0) {
-      recordFanout(sender, opcode, delivered);
-    }
+    recordFanout(sender, opcode, delivered);
     for (int i = 0; i < delivered; i++) {
       send.accept(nearest[i], pkt);
     }

@@ -40,20 +40,30 @@ public final class L046AoiFanoutStormTest {
   }
 
   private static RoleBusinessFrames.Scene scene(int serial, float x, float y, float z) {
+    return sceneIn("TownA", serial, x, y, z);
+  }
+
+  private static RoleBusinessFrames.Scene sceneIn(
+      String town, int serial, float x, float y, float z) {
     return new RoleBusinessFrames.Scene(
-        serial, 1, 1, "TownA", x, y, z, 0, 0, 1, 1, 1, 1, 4, false, true);
+        serial, 1, 1, town, x, y, z, 0, 0, 1, 1, 1, 1, 4, false, true);
   }
 
   private static Session makeVillageSession(
       SessionManager registry, int id, float x, float z) {
+    return makeVillageSessionIn(registry, "TownA", id, x, z);
+  }
+
+  private static Session makeVillageSessionIn(
+      SessionManager registry, String town, int id, float x, float z) {
     EmbeddedChannel channel = new EmbeddedChannel();
     channel.freezeTime();
     Session session = new Session("l046-" + id, channel, Stage.GAME);
     session.characterId(1000 + id);
     session.playerSerial(2000 + id);
-    session.sceneIdentity(scene(2000 + id, x, 0f, z));
+    session.sceneIdentity(sceneIn(town, 2000 + id, x, 0f, z));
     session.villageEntry(true);
-    session.currentStage("TownA");
+    session.currentStage(town);
     session.combatSector("Square");
     session.identityFrameSent(true);
     session.villageASent(true);
@@ -139,9 +149,8 @@ public final class L046AoiFanoutStormTest {
       require(gridFollows(grid, aliceSlot, bobSlot), "alice must initially follow bob at 10m");
       require(gridWatching(grid, aliceSlot), "alice must initially be watching at 10m");
 
-      // Move bob to 500m (5000 world units at unitsPerMetre = 10.0)
-      bob.scenePosition(new float[] {5000f, 0f, 0f});
-      stream.changed(bob);
+      // Move bob to 500m (5000 world units at unitsPerMetre = 10.0) authoritatively
+      stream.syncAuthoritativePosition(bob, new float[] {5000f, 0f, 0f});
 
       boolean stillFollowsAt500m = gridFollows(grid, aliceSlot, bobSlot);
       boolean stillWatchingAt500m = gridWatching(grid, aliceSlot);
@@ -388,7 +397,11 @@ public final class L046AoiFanoutStormTest {
       // Finite out-of-bounds (±1e9) set directly on session and pushed through changed()
       Session victim = peers.get(0);
       float[] victimPrev = victim.scenePosition().clone();
-      victim.scenePosition(new float[] {1e9f, 0f, -1e9f});
+      try {
+        victim.scenePosition(new float[] {1e9f, 0f, -1e9f});
+      } catch (IllegalArgumentException expectedBySessionGuard) {
+        // SessionVillagePose also rejects coordinates exceeding MAX_SCENE_COORD
+      }
       stream.changed(victim);
       victim.scenePosition(victimPrev);
       stream.changed(victim);
@@ -411,7 +424,11 @@ public final class L046AoiFanoutStormTest {
               stream.onMovementUplink(peer, badPos);
               stream.syncAuthoritativePosition(peer, bad);
               if (Float.isFinite(bad[0]) && Float.isFinite(bad[1]) && Float.isFinite(bad[2])) {
-                peer.scenePosition(bad);
+                try {
+                  peer.scenePosition(bad);
+                } catch (IllegalArgumentException expectedBySessionGuard) {
+                  // SessionVillagePose rejects out-of-bounds coordinates
+                }
                 stream.changed(peer);
               }
               sm.remove(peer);
@@ -446,11 +463,239 @@ public final class L046AoiFanoutStormTest {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static Map<Session, ?> internalMapOf(VillagePositionStream stream, String fieldName)
+      throws Exception {
+    Field f = VillagePositionStream.class.getDeclaredField(fieldName);
+    f.setAccessible(true);
+    return (Map<Session, ?>) f.get(stream);
+  }
+
+  private static int coldSyncCountOf(VillagePositionStream stream) throws Exception {
+    Field f = VillagePositionStream.class.getDeclaredField("coldSyncCount");
+    f.setAccessible(true);
+    return f.getInt(stream);
+  }
+
+  /**
+   * 5. 同服存在 scenePosition == null 的 Stage.GAME 会话时，fanoutMovement / ensureMovementGridSynced / changed
+   * 零 NPE，正常邻居正常收到移动包，空坐标会话自动从 movementGrid 剔除。
+   */
+  private static void testNullPositionPeerNoNpeAndEvictedFromGrid() throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    List<Session> recipients = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> recipients.add(peer), clock::get, 10.0);
+    try {
+      Session alice = makeVillageSession(sm, 1, 0f, 0f);
+      Session bob = makeVillageSession(sm, 2, 20f, 0f);
+      Session nullPosPeer = makeVillageSession(sm, 3, 10f, 0f);
+      all.add(alice);
+      all.add(bob);
+      all.add(nullPosPeer);
+
+      // First index nullPosPeer normally, then clear its scenePosition to null
+      Packet initPkt = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {5f, 0f, 0f}, 10);
+      require(stream.onMovementUplink(alice, initPkt) == 2, "both bob and peer3 should initially receive movement");
+      SpatialAoiGrid<Session> mGrid = movementGridOf(stream);
+      require(mGrid.contains(nullPosPeer), "nullPosPeer must be indexed before position becomes null");
+
+      nullPosPeer.scenePosition(null);
+      stream.changed(nullPosPeer);
+
+      // Trigger cold resync with a newly added null-position Stage.GAME peer as well
+      Session freshNullPeer = makeVillageSession(sm, 4, 15f, 0f);
+      freshNullPeer.scenePosition(null);
+      all.add(freshNullPeer);
+
+      clock.addAndGet(60L * MS);
+      recipients.clear();
+      Packet movePkt = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {10f, 0f, 0f}, 20);
+      int delivered = stream.onMovementUplink(alice, movePkt);
+      require(delivered == 1, "bob must still receive alice movement without NPE, delivered=" + delivered);
+      require(recipients.size() == 1 && recipients.get(0) == bob, "recipient must be bob");
+      require(!mGrid.contains(freshNullPeer), "fresh null-pos peer must not be in movementGrid");
+
+      // Re-indexing previously indexed nullPosPeer must evict it cleanly without NPE
+      Method indexPeer = VillagePositionStream.class.getDeclaredMethod(
+          "indexMovementPeer", Session.class, boolean.class);
+      indexPeer.setAccessible(true);
+      indexPeer.invoke(stream, nullPosPeer, true);
+      require(!mGrid.contains(nullPosPeer), "null-pos peer must be evicted from movementGrid");
+
+      System.out.println("PASS: testNullPositionPeerNoNpeAndEvictedFromGrid");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  /**
+   * 6. 玩家从 TownA 切至 TownB 并调用 syncAuthoritativePosition(session, (5000,0,0)) 后，
+   * 旧 Seat 仅被 evictSeatOnly 清理，不抹除新场景锚点与 movementGrid，首步移动至 (5010,0,0) 正常放行不拉回。
+   */
+  private static void testSceneSwitchPreservesAuthoritativeAnchor() throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    List<Session> deliveredTo = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> deliveredTo.add(peer), clock::get, 10.0);
+    try {
+      Session alice = makeVillageSessionIn(sm, "TownA", 1, 0f, 0f);
+      Session townAPeer = makeVillageSessionIn(sm, "TownA", 2, 10f, 0f);
+      Session townBPeer = makeVillageSessionIn(sm, "TownB", 3, 5000f, 0f);
+      all.add(alice);
+      all.add(townAPeer);
+      all.add(townBPeer);
+
+      // Establish active Seat for alice in TownA
+      introducePair(stream, townAPeer, alice);
+      require(slotOf(stream, alice) >= 0, "alice must hold an active Seat in TownA");
+
+      // Switch alice to TownB whose Scene spawn is (0,0,0), then sync authoritative pos (5000,0,0)
+      alice.currentStage("TownB");
+      alice.sceneIdentity(sceneIn("TownB", alice.playerSerial(), 0f, 0f, 0f));
+      stream.syncAuthoritativePosition(alice, new float[] {5000f, 0f, 0f});
+
+      SpatialAoiGrid<Session> mGrid = movementGridOf(stream);
+      Map<Session, ?> motionStates = internalMapOf(stream, "motionStates");
+      require(slotOf(stream, alice) == -1, "stale TownA Seat must be evicted by evictSeatOnly");
+      require(motionStates.containsKey(alice), "TownB authoritative MotionState anchor must be preserved");
+      require(mGrid.contains(alice), "TownB movementGrid entry must be preserved");
+
+      // First step in TownB from (5000,0,0) to (5010,0,0) must succeed and broadcast to townBPeer
+      clock.addAndGet(60L * MS);
+      deliveredTo.clear();
+      Packet step = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {5010f, 0f, 0f}, 100);
+      int delivered = stream.onMovementUplink(alice, step);
+      require(delivered == 1, "first move in TownB must be accepted and delivered, got " + delivered);
+      require(deliveredTo.size() == 1 && deliveredTo.get(0) == townBPeer, "townBPeer must receive movement");
+      float[] finalPos = alice.scenePosition();
+      require(
+          finalPos != null && finalPos[0] == 5010f && finalPos[1] == 0f && finalPos[2] == 0f,
+          "alice final position must be (5010,0,0) without rollback, got " + Arrays.toString(finalPos));
+
+      System.out.println("PASS: testSceneSwitchPreservesAuthoritativeAnchor");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  /**
+   * 7. 会话从 SessionManager 移除后再次调用 syncAuthoritativePosition / broadcastPositionSync / onMovementUplink，
+   * 确认 motionStates、fanoutThrottles 与 movementGrid 中零残留。
+   */
+  private static void testOfflineSessionZeroGhostResidue() throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> {}, clock::get, 10.0);
+    try {
+      Session alice = makeVillageSession(sm, 1, 0f, 0f);
+      Session bob = makeVillageSession(sm, 2, 10f, 0f);
+      all.add(alice);
+      all.add(bob);
+
+      // Populate internal maps while online
+      stream.syncAuthoritativePosition(alice, new float[] {5f, 0f, 0f});
+      Packet onlinePkt = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {10f, 0f, 0f}, 10);
+      require(stream.onMovementUplink(alice, onlinePkt) == 1, "online movement must fanout");
+
+      // Unregister from SessionManager and forget
+      sm.remove(alice);
+      stream.forget(alice);
+
+      // Attempt late writes after disconnect
+      clock.addAndGet(100L * MS);
+      stream.syncAuthoritativePosition(alice, new float[] {15f, 0f, 0f});
+      require(
+          stream.broadcastPositionSync(alice, new float[] {18f, 0f, 0f}, 20) == 0,
+          "offline broadcastPositionSync must return 0");
+      Packet latePkt = VillagePositionStream.encodePositionSync(
+          alice.playerSerial(), new float[] {20f, 0f, 0f}, 30);
+      require(stream.onMovementUplink(alice, latePkt) == 0, "offline onMovementUplink must return 0");
+
+      SpatialAoiGrid<Session> mGrid = movementGridOf(stream);
+      Map<Session, ?> motionStates = internalMapOf(stream, "motionStates");
+      Map<Session, ?> fanoutThrottles = internalMapOf(stream, "fanoutThrottles");
+      require(!motionStates.containsKey(alice), "offline session must not re-enter motionStates");
+      require(!fanoutThrottles.containsKey(alice), "offline session must not re-enter fanoutThrottles");
+      require(!mGrid.contains(alice), "offline session must not re-enter movementGrid");
+
+      System.out.println("PASS: testOfflineSessionZeroGhostResidue");
+    } finally {
+      closeAll(all);
+    }
+  }
+
+  /**
+   * 8. 零邻居孤立玩家高频发包时，首次扫描后即记录冷却时间戳，50ms 内 1ms 间隔发包被节流不再重复触发全局锁扫描，
+   * 超过 50ms 冷却后恢复正常扫描与投递。
+   */
+  private static void testZeroNeighborScanCooldownThrottled() throws Exception {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(1_000_000_000L);
+    List<Session> all = new ArrayList<>();
+    AtomicInteger deliveredCount = new AtomicInteger();
+    VillagePositionStream stream =
+        new VillagePositionStream(sm, (peer, pkt) -> deliveredCount.incrementAndGet(), clock::get, 10.0);
+    try {
+      Session solo = makeVillageSession(sm, 1, 0f, 0f);
+      all.add(solo);
+
+      // First packet with 0 neighbors triggers initial scan and records cooldown
+      Packet first = VillagePositionStream.encodePositionSync(
+          solo.playerSerial(), new float[] {2f, 0f, 0f}, 10);
+      require(stream.onMovementUplink(solo, first) == 0, "solo player has 0 neighbors");
+      Map<Session, ?> throttles = internalMapOf(stream, "fanoutThrottles");
+      require(throttles.containsKey(solo), "zero-neighbor scan must record FanoutThrottle cooldown");
+      int coldSyncAfterFirst = coldSyncCountOf(stream);
+      require(coldSyncAfterFirst == 1, "first scan should perform 1 cold sync, got " + coldSyncAfterFirst);
+
+      // Add a new neighbor; within 50ms cooldown, 1ms rapid packets must NOT trigger ensureMovementGridSynced
+      Session lateNeighbor = makeVillageSession(sm, 2, 10f, 0f);
+      all.add(lateNeighbor);
+      for (int i = 1; i <= 10; i++) {
+        clock.addAndGet(1L * MS);
+        Packet rapid = VillagePositionStream.encodePositionSync(
+            solo.playerSerial(), new float[] {2f + i * 0.2f, 0f, 0f}, 10 + i);
+        require(stream.onMovementUplink(solo, rapid) == 0, "rapid packet within cooldown must be throttled");
+      }
+      require(
+          coldSyncCountOf(stream) == coldSyncAfterFirst,
+          "cooldown must prevent repeated ensureMovementGridSynced calls under global lock");
+      require(deliveredCount.get() == 0, "no fanout should occur during zero-neighbor cooldown");
+
+      // After 55ms cooldown expires, fanout scan resumes and delivers to lateNeighbor
+      clock.addAndGet(55L * MS);
+      Packet afterCooldown = VillagePositionStream.encodePositionSync(
+          solo.playerSerial(), new float[] {5f, 0f, 0f}, 100);
+      int delivered = stream.onMovementUplink(solo, afterCooldown);
+      require(delivered == 1, "fanout must resume after cooldown expires, got " + delivered);
+      require(deliveredCount.get() == 1, "lateNeighbor must receive packet after cooldown");
+
+      System.out.println("PASS: testZeroNeighborScanCooldownThrottled");
+    } finally {
+      closeAll(all);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     testEvictAt500m();
     test100PlayersBoundedDrainIn1Tick();
     test1msInterleavedPosDirActNo3xAmplification();
     testExtremeCoordsAndConcurrentDisconnectZeroGhosts();
-    System.out.println("PASS: L046AoiFanoutStormTest all 4 scenarios verified");
+    testNullPositionPeerNoNpeAndEvictedFromGrid();
+    testSceneSwitchPreservesAuthoritativeAnchor();
+    testOfflineSessionZeroGhostResidue();
+    testZeroNeighborScanCooldownThrottled();
+    System.out.println("PASS: L046AoiFanoutStormTest all 8 scenarios verified");
   }
 }
