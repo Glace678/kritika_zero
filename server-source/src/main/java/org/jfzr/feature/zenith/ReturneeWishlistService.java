@@ -102,20 +102,34 @@ public final class ReturneeWishlistService {
     factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
     factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
     var doc = factory.newDocumentBuilder().parse(new ByteArrayInputStream(view));
-    var root = (Element) doc.getElementsByTagName("ReturneeInfo").item(0);
-    if (root == null) {
-      throw new IllegalArgumentException("Missing <ReturneeInfo> root element: " + xmlPath);
+    var returneeNodes = doc.getElementsByTagName("ReturneeInfo");
+    if (returneeNodes.getLength() != 1) {
+      throw new IllegalArgumentException(
+          "Expected exactly one <ReturneeInfo> element, found "
+              + returneeNodes.getLength() + ": " + xmlPath);
     }
+    var root = (Element) returneeNodes.item(0);
     boolean enabled = parseStrictBoolean(root, "IsEnableReturneeSystem");
     double expBonus = parseBoundedDouble(root, "ExpBonusRateForReturnee", 0.0, 10.0);
     int extraBoxes = parseBoundedInt(root, "RewardItemCountForReturnee", 0, 99);
     Map<Integer, ReturneeGrade> grades = new LinkedHashMap<>();
     Element gradeArr = child(root, "ReturneeGradeInfos");
     for (Node n = gradeArr.getFirstChild(); n != null; n = n.getNextSibling()) {
-      if (!(n instanceof Element pair) || !"item".equals(pair.getTagName())) {
+      if (!(n instanceof Element pair)) {
         continue;
       }
+      if (!"item".equals(pair.getTagName())) {
+        throw new IllegalArgumentException(
+            "Unexpected element <" + pair.getTagName() + "> in <ReturneeGradeInfos>");
+      }
       ReturneeGrade grade = parseGrade(child(pair, "value"));
+      if (optionalUniqueChild(pair, "key") != null) {
+        int keyId = parseBoundedInt(pair, "key", 1, 64);
+        if (keyId != grade.gradeId()) {
+          throw new IllegalArgumentException(
+              "Mismatched returnee grade key " + keyId + " != Id " + grade.gradeId());
+        }
+      }
       if (grades.putIfAbsent(grade.gradeId(), grade) != null) {
         throw new IllegalArgumentException("Duplicate returnee grade Id: " + grade.gradeId());
       }
@@ -657,13 +671,25 @@ public final class ReturneeWishlistService {
     }
   }
 
-  private static Element child(Element parent, String tag) {
+  private static Element optionalUniqueChild(Element parent, String tag) {
+    Element found = null;
     for (Node n = parent.getFirstChild(); n != null; n = n.getNextSibling()) {
       if (n instanceof Element e && tag.equals(e.getTagName())) {
-        return e;
+        if (found != null) {
+          throw new IllegalArgumentException("Duplicate tag <" + tag + ">");
+        }
+        found = e;
       }
     }
-    throw new IllegalArgumentException("Missing tag <" + tag + ">");
+    return found;
+  }
+
+  private static Element child(Element parent, String tag) {
+    Element found = optionalUniqueChild(parent, tag);
+    if (found == null) {
+      throw new IllegalArgumentException("Missing tag <" + tag + ">");
+    }
+    return found;
   }
 
   private static ReturneeGrade parseGrade(Element val) {
