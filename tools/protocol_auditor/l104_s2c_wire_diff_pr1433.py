@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
@@ -16,7 +16,7 @@ import sys
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_PROTOCOL_DIR = REPO_ROOT / "server-source/src/main/java/org/jfzr/protocol"
+DEFAULT_PROTOCOL_DIR = REPO_ROOT / "server-source/src/main/java/org/jfzr"
 DEFAULT_CATALOG_PATH = REPO_ROOT / "server-source/src/main/resources/p12_s2c_catalog.tsv"
 
 PROTECTED_CODEC_FILES = frozenset({
@@ -36,6 +36,14 @@ CALL_START_RE = re.compile(r"\.(f32|f64)\s*\(")
 RECEIVER_RE = re.compile(r"(\w+)\s*$")
 PSEUDO_GUARD_RE = re.compile(r"\bMath\.(?:max|min)\s*\(")
 IS_FINITE_RE = re.compile(r"\b(?:Float|Double)\.isFinite\s*\(")
+FLOAT_METHOD_DECL_RE = re.compile(
+    r"\b(?:public|protected|private)?\s*(?:static\s+)?(?:final\s+)?(?:float|double)\s+"
+    r"([A-Za-z_]\w*)\s*\([^)]*\)\s*(?:throws\s+[^{]+)?\{"
+)
+CLASS_DECL_RE = re.compile(r"\b(?:class|record|enum)\s+([A-Za-z_]\w*)\b")
+WRAPPER_CALL_HEAD_RE = re.compile(
+    r"^(?:\(\s*(?:float|double)\s*\)\s*)?(?:([A-Za-z_]\w*)\s*\.\s*)?([A-Za-z_]\w*)\s*\("
+)
 
 FIXED_SCALARS = {
     "bool": (1, "<B"), "u8": (1, "<B"), "i8": (1, "<b"),
@@ -72,6 +80,7 @@ class StaticAuditReport:
     call_count: int
     pseudo_guard_count: int
     findings: tuple[LineAuditFinding, ...]
+    by_package: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -218,7 +227,62 @@ def _is_inline_finite_guard(expr: str) -> bool:
     return is_pure_numeric_expression(fallback)
 
 
-def _has_preceding_finite_guard(lines: list[str], line_idx: int, arg: str) -> bool:
+def _extract_balanced_block(text: str, open_brace: int) -> tuple[str, int] | None:
+    depth, i, n = 0, open_brace, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'"):
+            i = _scan_quoted(text, i, ch)
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace + 1 : i], i + 1
+        i += 1
+    return None
+
+
+def _extract_finite_guard_wrappers(clean: str) -> set[str]:
+    """Identify same-file float/double helper methods that enforce Float/Double.isFinite."""
+    wrappers: set[str] = set()
+    for match in FLOAT_METHOD_DECL_RE.finditer(clean):
+        extracted = _extract_balanced_block(clean, match.end() - 1)
+        if extracted is None:
+            continue
+        body = extracted[0]
+        if not IS_FINITE_RE.search(body):
+            continue
+        has_throw = bool(re.search(r"\bthrow\b", body))
+        has_ternary = "?" in body and ":" in body
+        has_if_return = bool(re.search(r"\bif\s*\(", body)) and bool(re.search(r"\breturn\b", body))
+        if has_throw or has_ternary or has_if_return:
+            wrappers.add(match.group(1))
+    return wrappers
+
+
+def _is_verified_finite_wrapper_call(
+    expr: str, finite_wrappers: set[str], local_types: set[str]
+) -> bool:
+    if not finite_wrappers:
+        return False
+    s = _strip_outer_parens(expr)
+    match = WRAPPER_CALL_HEAD_RE.match(s)
+    if match is None:
+        return False
+    qualifier, method_name = match.group(1), match.group(2)
+    if method_name not in finite_wrappers:
+        return False
+    if qualifier is not None and qualifier != "this" and qualifier not in local_types:
+        return False
+    extracted = _extract_balanced_arg(s, match.end() - 1)
+    return extracted is not None and extracted[1] == len(s)
+
+
+def _has_preceding_finite_guard(
+    lines: list[str], line_idx: int, arg: str, finite_wrappers: set[str] = frozenset()
+) -> bool:
     norm_arg = re.sub(r"\s+", "", _strip_outer_parens(arg))
     if not norm_arg:
         return False
@@ -226,6 +290,11 @@ def _has_preceding_finite_guard(lines: list[str], line_idx: int, arg: str) -> bo
     for match in IS_FINITE_RE.finditer(window):
         extracted = _extract_balanced_arg(window, match.end() - 1)
         if extracted and re.sub(r"\s+", "", _strip_outer_parens(extracted[0])) == norm_arg:
+            return True
+    for wrapper in finite_wrappers:
+        assign_re = re.compile(rf"\b{re.escape(norm_arg)}\s*=\s*(?:\w+\.)?{re.escape(wrapper)}\s*\(")
+        call_re = re.compile(rf"\b{re.escape(wrapper)}\s*\(\s*{re.escape(norm_arg)}\b")
+        if assign_re.search(window) or call_re.search(window):
             return True
     return False
 
@@ -241,7 +310,13 @@ def _classify_call(method: str, arg: str) -> FloatCallFinding:
 
 
 def _should_skip_call(
-    clean_lines: list[str], idx: int, prefix: str, arg: str, wire_vars: set[str]
+    clean_lines: list[str],
+    idx: int,
+    prefix: str,
+    arg: str,
+    wire_vars: set[str],
+    finite_wrappers: set[str],
+    local_types: set[str],
 ) -> bool:
     if not arg or STRING_LITERAL_RE.match(arg):
         return True
@@ -250,10 +325,19 @@ def _should_skip_call(
         return True
     if is_pure_numeric_expression(arg) or _is_inline_finite_guard(arg):
         return True
-    return _has_preceding_finite_guard(clean_lines, idx, arg)
+    if _is_verified_finite_wrapper_call(arg, finite_wrappers, local_types):
+        return True
+    return _has_preceding_finite_guard(clean_lines, idx, arg, finite_wrappers)
 
 
-def _scan_line(clean_lines: list[str], idx: int, line: str, wire_vars: set[str]) -> list[FloatCallFinding]:
+def _scan_line(
+    clean_lines: list[str],
+    idx: int,
+    line: str,
+    wire_vars: set[str],
+    finite_wrappers: set[str],
+    local_types: set[str],
+) -> list[FloatCallFinding]:
     results: list[FloatCallFinding] = []
     pos = 0
     while True:
@@ -265,7 +349,9 @@ def _scan_line(clean_lines: list[str], idx: int, line: str, wire_vars: set[str])
             pos = match.end()
             continue
         arg, pos = extracted
-        if not _should_skip_call(clean_lines, idx, line[: match.start()], arg, wire_vars):
+        if not _should_skip_call(
+            clean_lines, idx, line[: match.start()], arg, wire_vars, finite_wrappers, local_types
+        ):
             results.append(_classify_call(match.group(1), arg))
     return results
 
@@ -274,17 +360,47 @@ def scan_java_source(source: str, rel_path: str) -> list[LineAuditFinding]:
     """Scan a single Java file for unguarded non-literal PacketWriter.f32/f64 writes."""
     if Path(rel_path).name in PROTECTED_CODEC_FILES:
         return []
+    if ".f32" not in source and ".f64" not in source:
+        return []
     clean = strip_java_comments(source)
     if "NativeWireCodec.Wire" in clean and "PacketWriter" not in clean:
         return []
     wire_vars = set(WIRE_DECL_RE.findall(clean)) | set(WIRE_LAMBDA_RE.findall(clean))
+    finite_wrappers = _extract_finite_guard_wrappers(clean)
+    local_types = set(CLASS_DECL_RE.findall(clean))
     raw_lines, clean_lines = source.splitlines(), clean.splitlines()
     findings: list[LineAuditFinding] = []
     for idx, line in enumerate(clean_lines):
-        calls = _scan_line(clean_lines, idx, line, wire_vars)
+        calls = _scan_line(clean_lines, idx, line, wire_vars, finite_wrappers, local_types)
         if calls:
             findings.append(LineAuditFinding(rel_path, idx + 1, len(calls), raw_lines[idx].strip(), tuple(calls)))
     return findings
+
+
+def _top_level_package(rel_path: str) -> str:
+    norm = rel_path.replace("\\", "/")
+    marker = "org/jfzr/"
+    idx = norm.find(marker)
+    if idx >= 0:
+        rest = norm[idx + len(marker) :]
+        parts = rest.split("/")
+        return parts[0] if len(parts) > 1 else "root"
+    return "other"
+
+
+def _aggregate_by_package(findings: list[LineAuditFinding]) -> dict[str, dict[str, int]]:
+    pkg_files: dict[str, set[str]] = {}
+    summary: dict[str, dict[str, int]] = {}
+    for item in findings:
+        pkg = _top_level_package(item.file)
+        pkg_files.setdefault(pkg, set()).add(item.file)
+        bucket = summary.setdefault(pkg, {"files": 0, "lines": 0, "calls": 0, "pseudo_guards": 0})
+        bucket["lines"] += 1
+        bucket["calls"] += item.call_count
+        bucket["pseudo_guards"] += sum(1 for c in item.calls if c.kind == "pseudo_guard_nan_passthrough")
+    for pkg, files in pkg_files.items():
+        summary[pkg]["files"] = len(files)
+    return dict(sorted(summary.items()))
 
 
 def scan_protocol_directory(
@@ -306,6 +422,7 @@ def scan_protocol_directory(
         sum(item.call_count for item in findings),
         pseudo,
         tuple(findings),
+        _aggregate_by_package(findings),
     )
 
 
@@ -467,6 +584,12 @@ def _format_text_report(static_report: StaticAuditReport | None, dump_results: l
             f"[STATIC] files={static_report.file_count} lines={static_report.line_count} "
             f"calls={static_report.call_count} pseudo_guards={static_report.pseudo_guard_count}"
         )
+        if static_report.by_package:
+            pkg_text = ", ".join(
+                f"{pkg}(files={s['files']},lines={s['lines']},calls={s['calls']})"
+                for pkg, s in static_report.by_package.items()
+            )
+            lines.append(f"[PACKAGES] {pkg_text}")
         lines.extend(
             f"  {f.file}:L{f.line} (calls={f.call_count}, "
             f"{','.join(c.kind for c in f.calls)}): {f.calls[0].suggestion}"
@@ -492,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG_PATH)
     parser.add_argument("--dump", type=Path, help="JSON list of {opcode, payload_hex} records to audit")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    parser.add_argument("--out", type=Path, help="Optional file path to write JSON audit output")
     parser.add_argument("--fail-on-findings", action="store_true", help="Exit 1 if any finding/violation")
     args = parser.parse_args(argv)
 
@@ -505,9 +629,13 @@ def main(argv: list[str] | None = None) -> int:
             for e in records
         ]
 
+    payload_dict = {"static": asdict(static_report) if static_report is not None else None, "wire": dump_results}
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(payload_dict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
     if args.json:
-        out = {"static": asdict(static_report) if static_report is not None else None, "wire": dump_results}
-        print(json.dumps(out, indent=2, ensure_ascii=False))
+        print(json.dumps(payload_dict, indent=2, ensure_ascii=False))
     else:
         print(_format_text_report(static_report, dump_results))
 

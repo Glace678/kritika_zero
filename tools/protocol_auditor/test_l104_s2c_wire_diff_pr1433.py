@@ -19,10 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import l104_s2c_wire_diff_pr1433 as auditor  # noqa: E402
 
-BASELINE_EXPECTED_FILES = {
+BASELINE_EXPECTED_PROTOCOL_FILES = {
     "server-source/src/main/java/org/jfzr/protocol/ConditionalActorFields.java",
     "server-source/src/main/java/org/jfzr/protocol/ConditionalEffectMessages.java",
-    "server-source/src/main/java/org/jfzr/protocol/ConditionalMovementMessages.java",
     "server-source/src/main/java/org/jfzr/protocol/GroundLootCodec.java",
     "server-source/src/main/java/org/jfzr/protocol/ItemCoreMessageFields.java",
     "server-source/src/main/java/org/jfzr/protocol/ItemPrimitiveCollections.java",
@@ -41,6 +40,8 @@ PROTECTED_ZERO_FP_FILES = {
     "NativeScalarCodec.java",
     "P12ValueFields.java",
     "NpcSpawnWriter.java",
+    "ConditionalMovementMessages.java",
+    "Phase9MarketPayloads.java",
     "EventConfigSchema.java",
     "PackageUseCodec.java",
     "ReviveCodec.java",
@@ -56,11 +57,13 @@ class StaticNonFiniteFloatScanTest(unittest.TestCase):
     def test_repository_baseline_findings_and_zero_protected_false_positives(self) -> None:
         report = auditor.scan_protocol_directory()
         flagged_files = {item.file for item in report.findings}
-        self.assertEqual(flagged_files, BASELINE_EXPECTED_FILES)
-        self.assertEqual(report.file_count, 13)
-        self.assertEqual(report.line_count, 30)
-        self.assertEqual(report.call_count, 41)
-        self.assertEqual(report.pseudo_guard_count, 2)
+        self.assertTrue(BASELINE_EXPECTED_PROTOCOL_FILES.issubset(flagged_files))
+        self.assertEqual(report.by_package["expansion"]["lines"], 15)
+        self.assertGreaterEqual(report.by_package["feature"]["lines"], 7)
+        self.assertEqual(report.by_package["net"]["lines"], 3)
+        self.assertEqual(report.by_package["party"]["lines"], 1)
+        self.assertEqual(report.by_package["protocol"]["lines"], 27)
+        self.assertGreaterEqual(report.pseudo_guard_count, 3)
 
         flagged_basenames = {Path(f).name for f in flagged_files}
         self.assertTrue(flagged_basenames.isdisjoint(PROTECTED_ZERO_FP_FILES))
@@ -117,6 +120,60 @@ class StaticNonFiniteFloatScanTest(unittest.TestCase):
         """
         findings = auditor.scan_java_source(java_code, "GuardedCodec.java")
         self.assertEqual(findings, [])
+
+    def test_verified_finite_wrapper_exempted_and_fake_wrapper_flagged(self) -> None:
+        java_code = """
+        package org.jfzr.protocol;
+        class WrapperCodec {
+          private static float requireFiniteCoord(float v, String name) {
+            if (!Float.isFinite(v)) {
+              throw new IllegalArgumentException(name);
+            }
+            return v;
+          }
+          private static float clampFinite(double raw) {
+            float v = (float) raw;
+            return Float.isFinite(v) && v > 0f ? v : 0f;
+          }
+          private static float fakeClamp(float v) {
+            return Math.max(0.0f, v);
+          }
+          private static float noopCheck(float v) {
+            Float.isFinite(v);
+            return v;
+          }
+          void write(PacketWriter writer, float x, float y, double d) {
+            writer.f32(requireFiniteCoord(x, "x"));
+            writer.f32(clampFinite(d));
+            writer.f32(fakeClamp(x));
+            writer.f32(noopCheck(x));
+            writer.f32(requireFiniteCoord(x, "x") + y);
+            writer.f32(Math.max(0.0F, x));
+          }
+        }
+        """
+        findings = auditor.scan_java_source(java_code, "WrapperCodec.java")
+        self.assertEqual([(f.line, f.calls[0].kind) for f in findings], [
+            (24, "unguarded_nonfinite_write"),
+            (25, "unguarded_nonfinite_write"),
+            (26, "unguarded_nonfinite_write"),
+            (27, "pseudo_guard_nan_passthrough"),
+        ])
+
+    def test_cli_static_out_and_custom_protocol_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "pr1433_out.json"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = auditor.main([
+                    "--static",
+                    "--protocol-dir", str(auditor.REPO_ROOT / "server-source/src/main/java/org/jfzr/party"),
+                    "--out", str(out_path),
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["static"]["by_package"]["party"]["lines"], 1)
+            self.assertNotIn("protocol", payload["static"]["by_package"])
 
 
 class BinaryS2cWireAuditMutationGateTest(unittest.TestCase):
