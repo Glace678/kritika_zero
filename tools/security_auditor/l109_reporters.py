@@ -125,15 +125,27 @@ def build_sarif_report(
 
 
 def _rule_to_sarif(rule: RuleMeta) -> dict[str, Any]:
-    return {
+    props: dict[str, Any] = {"severity": rule.severity, "cwe": rule.cwe}
+    if rule.category:
+        props["category"] = rule.category
+    if rule.tags:
+        props["tags"] = list(rule.tags)
+    if rule.engine_source:
+        props["engine_source"] = rule.engine_source
+    if rule.sub_rules:
+        props["sub_rules"] = rule.sub_rules
+    item: dict[str, Any] = {
         "id": rule.rule_id,
         "name": rule.name,
         "shortDescription": {"text": rule.title},
         "fullDescription": {"text": rule.description},
         "help": {"text": rule.remediation},
         "defaultConfiguration": {"level": rule.level},
-        "properties": {"severity": rule.severity, "cwe": rule.cwe},
+        "properties": props,
     }
+    if rule.help_uri:
+        item["helpUri"] = rule.help_uri
+    return item
 
 
 def _finding_to_sarif(f: Finding) -> dict[str, Any]:

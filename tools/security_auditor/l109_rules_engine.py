@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
@@ -30,6 +30,11 @@ class RuleMeta:
     description: str
     remediation: str
     params: dict[str, Any]
+    help_uri: str = ""
+    category: str = ""
+    tags: tuple[str, ...] = ()
+    sub_rules: dict[str, Any] = field(default_factory=dict)
+    engine_source: str = ""
 
 
 class RulesConfigError(ValueError):
@@ -62,6 +67,11 @@ def load_rules(rules_path: Path) -> dict[str, RuleMeta]:
             description=str(entry.get("description", "")),
             remediation=str(entry.get("remediation", "")),
             params=dict(entry.get("params", {})),
+            help_uri=str(entry.get("help_uri", "")),
+            category=str(entry.get("category", "")),
+            tags=tuple(str(t) for t in entry.get("tags", ())),
+            sub_rules=dict(entry.get("sub_rules", {})),
+            engine_source=str(entry.get("engine_source", "")),
         )
     missing = [rid for rid in REQUIRED_RULE_IDS if rid not in rules]
     if missing:

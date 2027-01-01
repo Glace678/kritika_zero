@@ -1,16 +1,38 @@
 {
-  "schema_version": "1.0.0",
+  "schema_version": "1.1.0",
+  "sarif_compatible": "2.1.0",
+  "rule_set": "l109-unified-anticheat-audit",
+  "merged_sources": [
+    "l109_rules_pr1468.json",
+    "l109_rules_pr1480.json",
+    "l109_rules.json",
+    "l109_rules_pr1463.json"
+  ],
   "rules": [
     {
       "id": "AC-001",
       "name": "UncheckedAssetArithmetic",
-      "title": "无溢出校验资产算术",
+      "title": "无溢出校验资产算术或无上限夹紧货币累加 SQL",
       "severity": "HIGH",
       "level": "error",
       "cwe": "CWE-190",
+      "category": "anti-cheat/economy-overflow",
+      "tags": ["security", "anti-cheat", "economy", "integer-overflow", "CWE-190"],
+      "help_uri": "https://cwe.mitre.org/data/definitions/190.html",
+      "engine_source": "l109_rules_economy",
       "enabled": true,
-      "description": "涉及金币、钻石、余额、库存、经验等核心资产变量的加、乘或累加运算缺少 Math.addExact/Math.multiplyExact、BigInteger/BigDecimal 或显式上界溢出守卫，可能被整数溢出刷取巨额资产。",
-      "remediation": "使用 Math.addExact / Math.multiplyExact 或 BigInteger / BigDecimal，或在运算前增加显式上界（如 Long.MAX_VALUE / Integer.MAX_VALUE 差值）校验。",
+      "description": "涉及金币、钻石、余额、库存、经验等核心资产变量的加、乘或累加运算或 SQL 累加更新（SET col = col + ?）缺少 Math.addExact/Math.multiplyExact、BigInteger/BigDecimal、显式上界余量守卫或 SQL 上限夹紧，可能触发 32/64 位整数回绕刷资产。",
+      "remediation": "使用 Math.addExact / Math.multiplyExact 或 BigInteger / BigDecimal，或在运算前增加显式上界（如 Long.MAX_VALUE / Integer.MAX_VALUE 差值）校验与 SQL BETWEEN/<= 上限夹紧。",
+      "sub_rules": {
+        "AC-001-ARITH": {
+          "severity": "HIGH",
+          "description": "无溢出校验的资产加/乘或复合累加运算"
+        },
+        "AC-001-SQL": {
+          "severity": "HIGH",
+          "description": "无上限夹紧条件的资产累加 SQL（SET col = col + ?）"
+        }
+      },
       "params": {
         "asset_keywords": [
           "gold", "diamond", "diam", "balance", "currency", "coin", "coins",
@@ -24,13 +46,35 @@
     {
       "id": "AC-002",
       "name": "UnauthenticatedOrUnguardedRoute",
-      "title": "未鉴权/缺态守卫路由",
+      "title": "未鉴权/缺态守卫路由与越权特权入口",
       "severity": "HIGH",
       "level": "error",
       "cwe": "CWE-862",
+      "category": "anti-cheat/auth-guard",
+      "tags": ["security", "anti-cheat", "auth", "access-control", "CWE-862"],
+      "help_uri": "https://github.com/Glace678/kritika_zero/blob/main/tools/security_auditor/l109_rules.json",
+      "engine_source": "l109_rules_auth_combat",
       "enabled": true,
-      "description": "封包分发或请求处理入口在修改服务端核心状态前，缺少会话认证、权限角色检查或实体存活/阶段状态前置守卫，易被伪造封包越权调用。",
-      "remediation": "在修改服务端状态前强制校验会话认证（如 session.isAuthenticated()）、角色权限（hasPermission/hasRole）及实体存活或阶段状态守卫。",
+      "description": "封包分发、HTTP 管理接口或特权入口绕过 GameHandler.dispatchTarget / AdminControlPlane.auth.validate，或在修改服务端核心状态前缺少会话认证、角色权限及加载/存活状态前置守卫。",
+      "remediation": "统一经由 GameHandler.dispatchTarget / AdminControlPlane.auth.validate 路由并强制校验会话归属（isActiveAccountOwner/isAuthenticated）、角色权限与加载态守卫。",
+      "sub_rules": {
+        "AC-002a": {
+          "severity": "HIGH",
+          "description": "Public Session/HttpExchange entry bypasses central auth/ownership guard"
+        },
+        "AC-002b": {
+          "severity": "HIGH",
+          "description": "Pre-dispatch branch (e.g. Preparation.UNREGISTERED) executes target.action().run outside dispatchTarget"
+        },
+        "AC-002c": {
+          "severity": "HIGH",
+          "description": "Direct non-CLI call to LiveGmOperator.grantGmRole or unaudited /gm / /api/gm privileged branch"
+        },
+        "AC-002d": {
+          "severity": "MEDIUM",
+          "description": "Unnamed hexadecimal literal in OpcodeCatalog.isPreCharacterAllowed"
+        }
+      },
       "params": {
         "handler_annotations": [
           "PacketHandler", "RequestMapping", "PostMapping", "GetMapping",
@@ -42,13 +86,35 @@
     {
       "id": "AC-003",
       "name": "ClientTrustedCombatParameter",
-      "title": "盲信客户端伤害/暴击/冷却/时间戳",
+      "title": "盲信客户端伤害/暴击/冷却/位置/时间戳",
       "severity": "HIGH",
       "level": "error",
       "cwe": "CWE-602",
+      "category": "anti-cheat/combat-trust",
+      "tags": ["security", "anti-cheat", "combat", "client-trust", "CWE-602"],
+      "help_uri": "https://github.com/Glace678/kritika_zero/blob/main/tools/security_auditor/l109_rules.json",
+      "engine_source": "l109_rules_auth_combat",
       "enabled": true,
-      "description": "直接信任客户端封包或请求 DTO 传入的 damage、crit、cooldown、timestamp 等战斗敏感字段用于扣血、结算或技能放行，未执行服务端权威重算或范围钳制。",
-      "remediation": "在服务端基于权威属性重算伤害、暴击与技能冷却，使用服务端单调时钟校验时间戳，并对允许的客户端辅助参数执行严格区间钳制。",
+      "description": "直接信任客户端封包或请求 DTO 传入的 damage、crit、cooldown、timestamp、位置/资源等战斗敏感字段用于扣血、结算或状态写入，或将 FairPlay 拒绝逻辑置于 enforceReportsEnabled() 软开关之下、忽略 onMovementUplink 返回值。",
+      "remediation": "在服务端基于权威属性重算伤害/暴击/冷却，无条件执行 FairPlay 硬拒绝并检查 onMovementUplink 返回值后再同步权威状态。",
+      "sub_rules": {
+        "AC-003a": {
+          "severity": "HIGH",
+          "description": "FairPlayReportBridge signal rejection gated on enforceReportsEnabled() soft switch before authoritative state write"
+        },
+        "AC-003b": {
+          "severity": "HIGH",
+          "description": "Ignored onMovementUplink return value followed by authoritative position overwrite"
+        },
+        "AC-003c": {
+          "severity": "HIGH",
+          "description": "Client-decoded combat, resource, cooldown, crit, or position value flows to authoritative state without authoritative settlement or hard guard"
+        },
+        "AC-003-mitigated": {
+          "severity": "INFO",
+          "description": "Combat report wrapper restores authoritative HP/MP in try/finally"
+        }
+      },
       "params": {
         "sensitive_fields": [
           "damage", "dmg", "crit", "critical", "critRate", "critMultiplier",
@@ -60,27 +126,59 @@
     {
       "id": "AC-004",
       "name": "SqlStringConcatenation",
-      "title": "SQL 字符串拼接与非参数化查询",
+      "title": "SQL 字符串拼接、非参数化查询与无白名单动态标识符",
       "severity": "HIGH",
       "level": "error",
       "cwe": "CWE-89",
+      "category": "anti-cheat/sql-injection",
+      "tags": ["security", "anti-cheat", "sql-injection", "CWE-89"],
+      "help_uri": "https://owasp.org/Top10/A03_2021-Injection/",
+      "engine_source": "l109_rules_sql",
       "enabled": true,
-      "description": "在 Statement.execute*、prepareStatement、JDBC 模板或字符串构建器中通过 +、String.format 或 StringBuilder.append 将变量拼接进 SQL 语句，存在 SQL 注入风险。",
-      "remediation": "改用 PreparedStatement 参数占位符（?）并调用 setString/setLong/setInt 等强类型绑定方法，严禁拼接变量构造 SQL。",
+      "description": "在 Statement.execute*、prepareStatement、AdminSupport 包装器或字符串构建器中通过 +、String.format/.formatted 或 StringBuilder.append 将运行时值或未白名单校验的表/列名拼接进 SQL 语句，存在 SQL 注入风险。",
+      "remediation": "改用 PreparedStatement 参数占位符（?）并强类型绑定参数；动态表名/列名必须先通过编译期显式白名单（Set.of(...).contains(...) 或 switch default -> throw）校验。",
+      "sub_rules": {
+        "AC-004-TIER1": {
+          "severity": "HIGH",
+          "description": "Non-parameterized runtime value interpolated into SQL value position or formatted SQL"
+        },
+        "AC-004-TIER2": {
+          "severity": "MEDIUM",
+          "description": "Unguarded dynamic table or column identifier interpolated into SQL"
+        },
+        "AC-004-PRAGMA": {
+          "severity": "INFO",
+          "description": "Dynamic table name passed to PRAGMA table_info"
+        }
+      },
       "params": {
-        "sql_keywords": ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE"]
+        "sql_keywords": ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "REPLACE", "PRAGMA"]
       }
     },
     {
       "id": "AC-005",
       "name": "FloatNanInfNegativePenetration",
-      "title": "浮点 NaN/Inf/负数传参穿透",
+      "title": "浮点 NaN/Inf/非有限值传参穿透与无效区间守卫",
       "severity": "HIGH",
       "level": "error",
       "cwe": "CWE-20",
+      "category": "anti-cheat/float-validation",
+      "tags": ["security", "anti-cheat", "floating-point", "nan-bypass", "CWE-20"],
+      "help_uri": "https://cwe.mitre.org/data/definitions/20.html",
+      "engine_source": "l109_rules_economy",
       "enabled": true,
-      "description": "接受外部 float/double 参数（位置、速度、倍率、折扣、伤害系数等）用于比较或状态更新前，缺少 Float.isNaN/Double.isNaN/isFinite 及非负范围校验，NaN 会绕过 < 与 > 比较。",
-      "remediation": "在使用外部浮点参数前先校验 Double.isFinite(v) / Float.isFinite(v)（或 !isNaN && !isInfinite）并校验合法非负区间。",
+      "description": "浮点解码入口或外部 float/double/float[] 参数在进入强转、坐标写入、Math.max/Math.min 夹紧或区间比较前，缺少 Float.isFinite/Double.isFinite/isFiniteVec3 或 IEEE-754 取反区间守卫，NaN 会绕过 < 与 > 比较。",
+      "remediation": "在使用外部浮点参数前先校验 Double.isFinite(v) / Float.isFinite(v) / isFiniteVec3，或采用 IEEE-754 安全的取反区间守卫 !(x >= lo && x <= hi)。",
+      "sub_rules": {
+        "AC-005-DECODE": {
+          "severity": "HIGH",
+          "description": "Float/Double decode or cast to integer without finite guard"
+        },
+        "AC-005-NAN-BYPASS": {
+          "severity": "HIGH",
+          "description": "NaN-bypassable range check or unguarded float sink/clamp"
+        }
+      },
       "params": {
         "float_param_keywords": [
           "pos", "position", "speed", "velocity", "rate", "multiplier", "mult",
@@ -92,13 +190,31 @@
     {
       "id": "AC-006",
       "name": "NegativeQuantityDeductionBypass",
-      "title": "负数数量绕过扣费逻辑",
+      "title": "负数数量或金额绕过扣费逻辑",
       "severity": "HIGH",
       "level": "error",
       "cwe": "CWE-20",
+      "category": "anti-cheat/negative-debit",
+      "tags": ["security", "anti-cheat", "economy", "negative-quantity", "CWE-20"],
+      "help_uri": "https://cwe.mitre.org/data/definitions/20.html",
+      "engine_source": "l109_rules_economy",
       "enabled": true,
-      "description": "在消费、购买、扣减道具或货币流程中，接受 count/qty/quantity/amount 参数参与扣费计算或余额扣减前缺少 <= 0 或 < 1 的正数守卫，负数传参可反向刷钱或刷道具。",
-      "remediation": "在方法入口立即校验数量参数（如 if (count <= 0) throw new IllegalArgumentException(...)），确保扣费与扣减数量严格为正整数。",
+      "description": "在消费、购买、扣减道具/货币或执行参数化减法 SQL（SET col = col - ?）前，缺少 <= 0 / < 1 正数守卫，或仅判 == 0 即放行，负数传参可绕过余额校验反向刷钱或刷道具。",
+      "remediation": "在方法入口及减法 SQL 前强制校验数量/金额参数（如 if (count <= 0) throw new IllegalArgumentException(...)），严禁仅以 == 0 作为边界判断。",
+      "sub_rules": {
+        "AC-006-SQL": {
+          "severity": "CRITICAL",
+          "description": "Parameterized SQL asset subtraction without positive quantity/cost guard"
+        },
+        "AC-006-EQ-ZERO": {
+          "severity": "HIGH",
+          "description": "Equality-to-zero guard (cost == 0) allowing negative bypass"
+        },
+        "AC-006-DEDUCT": {
+          "severity": "HIGH",
+          "description": "In-memory or negated-debit deduction without positive guard"
+        }
+      },
       "params": {
         "quantity_keywords": [
           "count", "qty", "quantity", "amount", "num", "units", "stacks", "delta"

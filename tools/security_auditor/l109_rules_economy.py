@@ -33,6 +33,7 @@ _utils = _load_local("l109_ast_utils")
 _ac001 = _load_local("l109_ac001")
 _ac005 = _load_local("l109_ac005")
 _ac006 = _load_local("l109_ac006")
+_fallback = _load_local("l109_economy_fallback")
 
 load_rules_metadata = _utils.load_rules_metadata
 ALL_RULE_IDS = ("AC-001", "AC-005", "AC-006")
@@ -44,6 +45,21 @@ def _enabled_rules(config: dict[str, Any] | None) -> set[str]:
     return {str(r).upper() for r in config["rules"]}
 
 
+_PARSER_STATE: dict[str, Any] = {"checked": False, "parser": None}
+
+
+def _try_load_parser():
+    if _PARSER_STATE["checked"]:
+        return _PARSER_STATE["parser"]
+    try:
+        parser = _utils.load_java_parser()
+    except RuntimeError:
+        parser = None
+    _PARSER_STATE["checked"] = True
+    _PARSER_STATE["parser"] = parser
+    return parser
+
+
 def scan_java_file(
     path: str | Path,
     source_bytes: bytes | None = None,
@@ -51,11 +67,14 @@ def scan_java_file(
 ) -> list[dict[str, Any]]:
     file_path = Path(path)
     raw = source_bytes if source_bytes is not None else file_path.read_bytes()
-    parser = _utils.load_java_parser()
-    tree = parser.parse(raw)
-    source_lines = raw.decode("utf-8", errors="replace").splitlines()
     enabled = _enabled_rules(config)
     display_path = str(file_path).replace("\\", "/")
+    parser = _try_load_parser()
+    if parser is None:
+        source_text = raw.decode("utf-8", errors="replace")
+        return _fallback.scan_java_source_fallback(display_path, source_text, enabled)
+    tree = parser.parse(raw)
+    source_lines = raw.decode("utf-8", errors="replace").splitlines()
     contexts = _utils.build_method_contexts(tree.root_node, raw)
     findings: list[dict[str, Any]] = []
     if "AC-001" in enabled:
@@ -83,7 +102,7 @@ def scan_paths(
     paths: Iterable[str | Path],
     config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    _utils.load_java_parser()
+    _try_load_parser()
     files = _collect_java_files(paths)
     findings: list[dict[str, Any]] = []
     for java_file in files:
