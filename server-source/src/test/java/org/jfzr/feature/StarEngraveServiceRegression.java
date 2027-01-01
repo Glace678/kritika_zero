@@ -58,6 +58,8 @@ public final class StarEngraveServiceRegression {
       verifyInventorySlotSyncAndWire60812();
       verifyExpiredMaterialsAndMixedStacks();
       verifyTargetEquipmentAndExpiryGuards();
+      verifyStrictAndTargetAndMaterialGuards();
+      verifyLegacyItemInfoWithoutEquipPartFallback();
       verifyCircuitBreakerSessionMismatchAndZeroGoldUnknownChar();
       System.out.println("{\"starEngraveAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
@@ -878,6 +880,166 @@ public final class StarEngraveServiceRegression {
               StarEngraveService.encodeMakePieceRequest(51005L, 0)),
           validOut);
       check(Integer.valueOf(0).equals(validOut.get("Result")), "valid unexpired equipment succeeds");
+    } finally {
+      StarEngraveRuleCatalog.clearTestOverride();
+      StarEngraveService.resetRandomRollSupplierForTest();
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyStrictAndTargetAndMaterialGuards() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-star-strict-and-");
+    Path dbFile = dir.resolve("star-strict-and.db");
+    StarEngraveRuleCatalog.setTestOverride(sampleRuleSet());
+    StarEngraveService.setRandomRollSupplierForTest(() -> 0.0);
+    try (Database db = new Database(dbFile.toString())) {
+      seedFullStockSchema(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO ItemInfo (Id, InventoryTab, EquipInfo_EquipPart) VALUES "
+                + "('NonWearable_Box', 'EQUIPMENT_TAB', ''),"
+                + "('NonWearable_Blank', 'EQUIPMENT_TAB', '   '),"
+                + "('Avatar_Hat', 'AVATAR_TAB', 'HEAD')");
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(52001, 1001, 0, 0, 'NonWearable_Box', 1, 0, NULL),"
+                + "(52002, 1001, 0, 1, 'NonWearable_Blank', 1, 0, NULL),"
+                + "(52003, 1001, 4, -1, 'Avatar_Hat', 1, 1, NULL),"
+                + "(52004, 1001, 0, 2, 'Avatar_Hat', 1, 0, NULL),"
+                + "(52005, 1001, 0, -1, 'TEST_WEAPON_A', 1, 1, NULL),"
+                + "(62001, 1001, 2, 0, 'TEST_STAR_PIECE_MAT', 4, 1, NULL),"
+                + "(62002, 1001, 2, 1, 'TEST_STAR_UP_MAT', 5, 1, NULL)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session session = makeSession(CHAR_A, "TesterA");
+      assertInvalidStrictTargets(dao, session, db);
+      assertEquippedMaterialRejectedAndDeductGuards(dao, session, db);
+    } finally {
+      StarEngraveRuleCatalog.clearTestOverride();
+      StarEngraveService.resetRandomRollSupplierForTest();
+      deleteTree(dir);
+    }
+  }
+
+  private static void assertInvalidStrictTargets(
+      P12WaveStateDao dao, Session session, Database db) throws Exception {
+    long[] invalidIds = {52001L, 52002L, 52003L, 52004L};
+    String[] labels = {
+      "NonWearable_Box 空 EquipPart 礼盒",
+      "NonWearable_Blank 空白 EquipPart 杂物",
+      "Avatar_Hat 已穿戴时装(tab=4,equipped=1)",
+      "Avatar_Hat 装备页签时装(AVATAR_TAB)"
+    };
+    for (int i = 0; i < invalidIds.length; i++) {
+      Map<String, Object> out = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(invalidIds[i], 0)),
+          out);
+      check(Integer.valueOf(1).equals(out.get("Result")), labels[i] + " 应返回 Result=1");
+    }
+    check(queryGold(db, CHAR_A) == 20000L, "非法星刻目标不得扣减金币");
+    try (Connection conn = db.open()) {
+      check(countRows(conn, "p12_item_star_engrave") == 0, "非法星刻目标不得写入星纹表");
+    }
+  }
+
+  private static void assertEquippedMaterialRejectedAndDeductGuards(
+      P12WaveStateDao dao, Session session, Database db) throws Exception {
+    // 仅有 equipped=1 材料时，合法已穿戴武器发起 makePiece 应因材料不足被拒绝
+    Map<String, Object> eqMatOut = new LinkedHashMap<>();
+    StarEngraveService.makePiece(
+        dao, CHAR_A, session,
+        new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+            StarEngraveService.encodeMakePieceRequest(52005L, 0)),
+        eqMatOut);
+    check(Integer.valueOf(1).equals(eqMatOut.get("Result")), "equipped=1 材料行应被拒绝");
+    check(queryRowStack(db, 62001L) == 4, "equipped=1 碎片材料行不得被扣减");
+    check(queryGold(db, CHAR_A) == 20000L, "equipped=1 材料拒绝不得扣减金币");
+
+    // 反射直测 deductMaterialRowInTx：验证 equipped=0 与全额删行 stack_count=? 守卫
+    var deduct = StarEngraveService.class.getDeclaredMethod(
+        "deductMaterialRowInTx", Connection.class, int.class, long.class, int.class, int.class);
+    deduct.setAccessible(true);
+    try (Connection conn = db.open()) {
+      assertDeductRejected(deduct, conn, 62001L, 4, 2, "部分扣减拒绝 equipped=1 行");
+      assertDeductRejected(deduct, conn, 62001L, 4, 4, "全额删行拒绝 equipped=1 行");
+      try (Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT INTO character_inventory "
+                + "(id, character_id, tab, slot_index, item_id, stack_count, equipped, expire_time) VALUES "
+                + "(62003, 1001, 2, 2, 'TEST_STAR_PIECE_MAT', 5, 0, NULL)");
+      }
+      assertDeductRejected(deduct, conn, 62003L, 2, 2, "全额删行要求 stack_count 精确等于 take");
+      check(queryRowStack(db, 62003L) == 5, "不等值全额删行拒绝后原堆叠保持 5");
+    }
+
+    // 合法已穿戴武器（EQUIPMENT_TAB + WEAPON, tab=0, equipped=1）在具备未穿戴材料时正常通过
+    Map<String, Object> validOut = new LinkedHashMap<>();
+    StarEngraveService.makePiece(
+        dao, CHAR_A, session,
+        new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+            StarEngraveService.encodeMakePieceRequest(52005L, 0)),
+        validOut);
+    check(Integer.valueOf(0).equals(validOut.get("Result")), "合法已穿戴武器星刻应通过");
+    check(queryRowStack(db, 62003L) == 3, "未穿戴材料行应精确扣减 2");
+    check(queryRowStack(db, 62001L) == 4, "equipped=1 材料行仍保持未动");
+  }
+
+  private static void assertDeductRejected(
+      java.lang.reflect.Method deduct, Connection conn, long rowId, int currentStack, int take, String label)
+      throws Exception {
+    boolean rejected = false;
+    try {
+      deduct.invoke(null, conn, CHAR_A, rowId, currentStack, take);
+    } catch (java.lang.reflect.InvocationTargetException wrapped) {
+      rejected = wrapped.getCause() instanceof P12WaveStateDao.BusinessRejectionException;
+    }
+    check(rejected, label);
+  }
+
+  private static void verifyLegacyItemInfoWithoutEquipPartFallback() throws Exception {
+    Path dir = Files.createTempDirectory("jfzr-star-legacy-iteminfo-");
+    Path dbFile = dir.resolve("star-legacy-iteminfo.db");
+    StarEngraveRuleCatalog.setTestOverride(sampleRuleSet());
+    StarEngraveService.setRandomRollSupplierForTest(() -> 0.0);
+    try (Database db = new Database(dbFile.toString())) {
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY, gold INTEGER NOT NULL, dia INTEGER NOT NULL, updated_at TEXT)");
+        st.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY, character_id INTEGER NOT NULL, tab INTEGER NOT NULL DEFAULT 0,"
+                + "slot_index INTEGER NOT NULL, item_id TEXT NOT NULL, stack_count INTEGER NOT NULL,"
+                + "equipped INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE ItemInfo (Id TEXT PRIMARY KEY, InventoryTab TEXT)");
+        st.execute("INSERT INTO game_character VALUES (1001, 20000, 0, datetime('now'))");
+        st.execute(
+            "INSERT INTO ItemInfo (Id, InventoryTab) VALUES "
+                + "('LEGACY_EQUIP', 'EQUIPMENT_TAB'), ('LEGACY_AVATAR', 'AVATAR_TAB')");
+        st.execute(
+            "INSERT INTO character_inventory VALUES "
+                + "(53001, 1001, 0, 0, 'LEGACY_EQUIP', 1, 0),"
+                + "(53002, 1001, 0, 1, 'LEGACY_AVATAR', 1, 0),"
+                + "(63001, 1001, 2, 0, 'TEST_STAR_PIECE_MAT', 4, 0)");
+      }
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session session = makeSession(CHAR_A, "TesterA");
+      Map<String, Object> avatarOut = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(53002L, 0)),
+          avatarOut);
+      check(Integer.valueOf(1).equals(avatarOut.get("Result")), "无 EquipPart 列时仍拒绝 AVATAR_TAB");
+      Map<String, Object> equipOut = new LinkedHashMap<>();
+      StarEngraveService.makePiece(
+          dao, CHAR_A, session,
+          new Packet(P12InventoryTransformService.OP_STAR_ENGRAVE_PIECE,
+              StarEngraveService.encodeMakePieceRequest(53001L, 0)),
+          equipOut);
+      check(Integer.valueOf(0).equals(equipOut.get("Result")), "无 EquipPart 列时向后兼容放行 EQUIPMENT_TAB");
     } finally {
       StarEngraveRuleCatalog.clearTestOverride();
       StarEngraveService.resetRandomRollSupplierForTest();
