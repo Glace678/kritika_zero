@@ -197,6 +197,18 @@ public final class BuildCoachService {
     return out;
   }
 
+  private static String firstActiveElement(String rawElemental) {
+    if (rawElemental == null || rawElemental.isBlank()) {
+      return "";
+    }
+    for (String token : rawElemental.strip().split("\\s+")) {
+      if (!token.isEmpty() && !token.equalsIgnoreCase("none")) {
+        return token;
+      }
+    }
+    return "";
+  }
+
   private Map<String, Object> gradients(
       DamageFormulaEngine.Actor own,
       DamageFormulaEngine.Actor target,
@@ -210,10 +222,9 @@ public final class BuildCoachService {
     out.put("attack", marginal(before, atk, sec, "+1 AttackPower"));
     out.put("crit", marginal(before, crit, sec, "+1 percentage point CriticalBonusRate"));
     out.put("crit_damage", marginal(before, cdmg, sec, "+0.01 CriticalDamageRate"));
-    String rawElem = a.elemental() == null ? "" : a.elemental().strip();
-    String attr = rawElem.isEmpty() ? "" : rawElem.split("\\s+")[0];
+    String attr = firstActiveElement(a.elemental());
     double elem = before;
-    if (!attr.isBlank() && !attr.equalsIgnoreCase("none")) {
+    if (!attr.isEmpty()) {
       elem = expected(increased(own, "ElementalEnchant" + attr + "Level", 0, 1), target, a);
     }
     out.put(
