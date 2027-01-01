@@ -88,7 +88,10 @@ public final class MovementConsistencyValidator {
   private static final double CLOCK_DEBT_THRESHOLD_MS = 1200.0;
   private static final long SPIKE_WINDOW_MS = 6_000L;
   private static final double SPIKE_SPEED_MULTIPLIER = 1.8;
-  private static final double SPIKE_MIN_STEP_RATIO = 0.25;
+  private static final double SPIKE_EFFECTIVE_MULTIPLIER = 1.25;
+  private static final double MAX_STALL_CREDIT_SEC = 0.5;
+  private static final double MICRO_TP_DECAY_RATE = 0.025;
+  private static final double MICRO_TP_EXCESS_THRESHOLD_RATIO = 0.45;
   private static final long CLOCK_WINDOW_MS = 6000L;
   private static final long U32_WRAP_MOD = 1L << 32;
   private static final long U32_WRAP_MARGIN_MS = 60_000L;
@@ -105,7 +108,7 @@ public final class MovementConsistencyValidator {
   private long lastClientAdvanceAt = -1L;
   private long rollbackT0 = -1L, rollbackT1 = -1L, rollbackT2 = -1L;
   private long spikePrev1 = -1L, spikePrev2 = -1L;
-  private double airFloor, budget, clockDebtMs, clockExcessMs;
+  private double airFloor, budget, clockDebtMs, clockExcessMs, stallCreditSec, microTpExcess;
   private int drift, reorderCount, midRollbackCount, cleanClockWindows;
 
   public MovementConsistencyValidator(ServerPhysicsWorld world, Bounds bounds) {
@@ -203,6 +206,10 @@ public final class MovementConsistencyValidator {
           return rollbackSignal;
         }
       }
+    } else if (client == lastClient
+        && lastClientAdvanceAt >= 0L
+        && at - lastClientAdvanceAt >= CLIENT_STALL_WINDOW_MS) {
+      return issue(CLOCK, 65, at - lastClientAdvanceAt, CLIENT_STALL_WINDOW_MS);
     }
     recordWindowClient(client, wrapped);
 
@@ -260,18 +267,35 @@ public final class MovementConsistencyValidator {
     return Signal.OK;
   }
 
-  private Signal detectMicroTeleportSpike(long at, double dt, double d, double speed) {
+  private Signal detectMicroTeleportSpike(
+      long at, double dt, double effectiveDt, double d, double speed) {
     double spikeCap = speed * Math.max(dt, 0.05) * SPIKE_SPEED_MULTIPLIER;
-    double minStep = speed * SPIKE_MIN_STEP_RATIO;
-    if (d <= spikeCap || d <= minStep) {
+    double excess = Math.max(0.0, d - speed * effectiveDt);
+    if (d <= spikeCap || excess <= 0.0) {
+      microTpExcess = Math.max(0.0, microTpExcess - MICRO_TP_DECAY_RATE * speed * dt);
       return Signal.OK;
     }
-    if (spikePrev2 >= 0L && at - spikePrev2 <= SPIKE_WINDOW_MS) {
-      return issue(SPEED, 34, d, spikeCap);
+    double threshold = speed * MICRO_TP_EXCESS_THRESHOLD_RATIO;
+    microTpExcess = Math.min(threshold * 2.0, microTpExcess + excess);
+    if (microTpExcess >= threshold) {
+      return issue(SPEED, 34, microTpExcess, threshold);
     }
-    spikePrev2 = spikePrev1;
-    spikePrev1 = at;
+    if (d > speed * effectiveDt * SPIKE_EFFECTIVE_MULTIPLIER) {
+      if (spikePrev2 >= 0L && at - spikePrev2 <= SPIKE_WINDOW_MS) {
+        return issue(SPEED, 34, d, spikeCap);
+      }
+      spikePrev2 = spikePrev1;
+      spikePrev1 = at;
+    }
     return Signal.OK;
+  }
+
+  private void updateStallCredit(boolean clientAdvanced, double dt, double clientDtSec, double effectiveDt) {
+    if (effectiveDt > dt) {
+      stallCreditSec = Math.max(0.0, stallCreditSec - (effectiveDt - dt));
+    } else if (clientAdvanced && dt > clientDtSec) {
+      stallCreditSec = Math.min(MAX_STALL_CREDIT_SEC, stallCreditSec + (dt - clientDtSec));
+    }
   }
 
   private Signal height(long at, Vec p, double ground, Authority authority) {
@@ -333,11 +357,13 @@ public final class MovementConsistencyValidator {
         rollbackT0 = -1L;
         rollbackT1 = -1L;
         rollbackT2 = -1L;
-        spikePrev1 = -1L;
-        spikePrev2 = -1L;
       } else {
         recordWindowClient(client, isU32Wrap(lastClient, client));
       }
+      spikePrev1 = -1L;
+      spikePrev2 = -1L;
+      microTpExcess = 0.0;
+      stallCreditSec = 0.0;
       last = at;
       lastClient = client;
       lastClientAdvanceAt = at;
@@ -352,6 +378,13 @@ public final class MovementConsistencyValidator {
     }
 
     double dt = Math.min(2, (at - last) * .001);
+    boolean wrapped = client < lastClient && isU32Wrap(lastClient, client);
+    boolean clientAdvanced = client > lastClient || wrapped;
+    double clientDtSec =
+        clientAdvanced
+            ? Math.min(MAX_STALL_CREDIT_SEC, clientAdvance(lastClient, client, wrapped) * 0.001)
+            : 0.0;
+    double effectiveDt = Math.max(dt, Math.min(clientDtSec, dt + stallCreditSec));
     double d = p.minus(accepted).planar(), allowance = Math.min(budget, bucket) + speed * dt;
     if (d > Math.max(speed * 1.8, allowance + speed)) {
       return issue(DISCONTINUITY, 85, d, allowance);
@@ -361,7 +394,7 @@ public final class MovementConsistencyValidator {
       return issue(SPEED, 34, d, allowance);
     }
 
-    var spike = detectMicroTeleportSpike(at, dt, d, speed);
+    var spike = detectMicroTeleportSpike(at, dt, effectiveDt, d, speed);
     if (!spike.allowedEvent()) {
       return spike;
     }
@@ -375,10 +408,11 @@ public final class MovementConsistencyValidator {
       return airborne;
     }
 
+    updateStallCredit(clientAdvanced, dt, clientDtSec, effectiveDt);
     budget = Math.min(bucket, Math.max(0, allowance - d));
     accepted = p;
     last = at;
-    if (client > lastClient || isU32Wrap(lastClient, client)) {
+    if (clientAdvanced) {
       lastClient = client;
       lastClientAdvanceAt = at;
     }
