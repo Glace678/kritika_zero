@@ -67,7 +67,11 @@ public final class TownStackSaleJournal {
       if (!stockOk || afterGold != Math.addExact(beforeGold, proceeds)) {
         throw new SQLException("Merchant sale state diverged");
       }
-      StockIdentity.assertStack(db, owner, before.uid(), before.item(), remaining);
+      if (remaining > 0) {
+        StockIdentity.assertStack(db, owner, before.uid(), before.item(), remaining);
+      } else {
+        StockIdentity.assertTransferredToCustody(db, before.uid());
+      }
       StockIdentity.assertWallet(db, owner, afterGold, dia);
       String asset = UnifiedGameLedgerRepository.item(before.item());
       var lot = new Lot(owner, vendor, ticket, before.uid(), before.item(), units, proceeds, full);

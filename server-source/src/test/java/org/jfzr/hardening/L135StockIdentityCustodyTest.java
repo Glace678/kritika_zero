@@ -27,6 +27,7 @@ public final class L135StockIdentityCustodyTest {
     testDuplicateCustodyRejectedAcrossAllSixExternalTables();
     testSingleCustodyInExternalTableAndAbsentZeroCheck();
     testReleasedRecordsDoNotTriggerFalsePositive();
+    testTransferredToCustodyAssertions();
     System.out.println("PASS L135StockIdentityCustodyTest checks=" + checks);
   }
 
@@ -149,6 +150,46 @@ public final class L135StockIdentityCustodyTest {
       check(StockIdentity.owned(conn, OWNER_ID, 30L) == BASE_UID, "存在已释放记录时 owned 应正常返回 UID");
       StockIdentity.verify(conn, BASE_UID, 1);
       checks++;
+    }
+  }
+
+  private static void testTransferredToCustodyAssertions() throws Exception {
+    try (Connection conn = openMemoryDb()) {
+      createCharacterInventory(conn);
+      createAllOptionalCustodyTables(conn);
+      long mailUid = 0x00000006_00001111L;
+      long saleUid = 0x00000006_00002222L;
+      long bagOnlyUid = 0x00000006_00003333L;
+      long dupExternalUid = 0x00000006_00004444L;
+
+      exec(conn, "INSERT INTO mail_attachments(attach_id, state, item_uid) VALUES(1, 'HELD', " + mailUid + ")");
+      exec(conn, "INSERT INTO track2_merchant_sale(id, was_full, serial_lo, serial_hi) VALUES(1, 1, "
+          + (saleUid & 0xFFFFFFFFL) + ", " + (saleUid >>> 32) + ")");
+      insertInventoryRow(conn, 40L, OWNER_ID, bagOnlyUid & 0xFFFFFFFFL, bagOnlyUid >>> 32, "Ore_Bag", 5);
+      exec(conn, "INSERT INTO mail_attachments(attach_id, state, item_uid) VALUES(2, 'HELD', " + dupExternalUid + ")");
+      exec(conn, "INSERT INTO economy_auction_escrow(oid, item_uid) VALUES(2, " + dupExternalUid + ")");
+
+      StockIdentity.assertTransferredToCustody(conn, mailUid);
+      checks++;
+      StockIdentity.assertTransferredToCustody(conn, saleUid);
+      checks++;
+
+      expectRejected(() -> StockIdentity.assertTransferredToCustody(conn, 0L),
+          "UID=0 时离包转托管校验必须拒绝");
+      expectRejected(() -> StockIdentity.assertTransferredToCustody(conn, 0x00000006_00009999L),
+          "全服无活跃托管时离包转托管校验必须拒绝");
+      expectRejected(() -> StockIdentity.assertTransferredToCustody(conn, bagOnlyUid),
+          "UID 仍在背包时离包转托管校验必须拒绝");
+      expectRejected(() -> StockIdentity.assertTransferredToCustody(conn, dupExternalUid),
+          "UID 同时存在于多张外部托管表时离包转托管校验必须拒绝");
+
+      insertInventoryRow(conn, 41L, OWNER_ID, mailUid & 0xFFFFFFFFL, mailUid >>> 32, "Ore_MailDup", 1);
+      expectRejected(() -> StockIdentity.assertTransferredToCustody(conn, mailUid),
+          "UID 同时存在于 character_inventory 与 mail_attachments 时离包转托管校验必须拒绝");
+
+      insertInventoryRow(conn, 42L, OWNER_ID, saleUid & 0xFFFFFFFFL, saleUid >>> 32, "Ore_SaleDup", 1);
+      expectRejected(() -> StockIdentity.assertTransferredToCustody(conn, saleUid),
+          "UID 同时存在于 character_inventory 与 track2_merchant_sale 时离包转托管校验必须拒绝");
     }
   }
 
