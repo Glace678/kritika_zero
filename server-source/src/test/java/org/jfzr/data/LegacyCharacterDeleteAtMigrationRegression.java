@@ -1,7 +1,7 @@
 /* 【模块职责】验证旧版 game_character 缺 delete_at 列时，Database.applySchema() 自动补列并建唯一索引的迁移契约。
  * 【上游入口与下游输出】独立 main 入口；在临时 SQLite 数据库上调用 Database.applySchema() 与 CharacterDao，不触碰真实存档。
- * 【线程模型与不变量】补列与建索引位于同一事务内：正常旧库幂等升级且历史行 delete_at 为 NULL；重名冲突原子回滚不留半升级状态。
- * 【安全修改指南（供人类与轻量 AI 阅读）】仅操作临时目录中的合成库；保留缺列升级、重名回滚与大小写列名三组断言。
+ * 【线程模型与不变量】补列与建索引位于同一事务内：正常旧库幂等升级且历史行 delete_at 为 NULL；存量重名冲突告警跳过唯一索引并在清理后自动补建。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】仅操作临时目录中的合成库；保留缺列升级、存量重名降级补建与大小写列名三组断言。
  */
 package org.jfzr.data;
 
@@ -69,11 +69,11 @@ public final class LegacyCharacterDeleteAtMigrationRegression {
     Path uppercaseFixture = workDir.resolve("legacy-uppercase-delete-at.db");
     try {
       verifyLegacyUpgradeAndIdempotency(legacyFixture);
-      verifyDuplicateActiveNameRollsBackAtomically(duplicateFixture);
+      verifyDuplicateActiveNameSkipsIndexAndAutoHeals(duplicateFixture);
       verifyUppercaseDeleteAtColumnIsNotDuplicated(uppercaseFixture);
       System.out.println(
           "LEGACY_CHARACTER_DELETE_AT_MIGRATION_OK: upgrade, null-active, dao-query,"
-              + " unique-index, idempotent, duplicate-rollback, case-insensitive-column");
+              + " unique-index, idempotent, duplicate-skip-and-heal, case-insensitive-column");
     } finally {
       deleteDbFiles(legacyFixture);
       deleteDbFiles(duplicateFixture);
@@ -116,7 +116,8 @@ public final class LegacyCharacterDeleteAtMigrationRegression {
     }
   }
 
-  private static void verifyDuplicateActiveNameRollsBackAtomically(Path fixture) throws Exception {
+  private static void verifyDuplicateActiveNameSkipsIndexAndAutoHeals(Path fixture)
+      throws Exception {
     try (Database db = new Database(fixture.toString())) {
       seedLegacySchema(db, false);
       insertAccount(db, 1L, "dup_acc_1");
@@ -124,22 +125,32 @@ public final class LegacyCharacterDeleteAtMigrationRegression {
       insertLegacyCharacter(db, 1L, 0, "DupHero");
       insertLegacyCharacter(db, 2L, 0, "DupHero");
 
-      IllegalStateException caught = null;
-      try {
-        db.applySchema();
-      } catch (IllegalStateException expected) {
-        caught = expected;
-      }
-      require(caught != null, "duplicate active names must fail applySchema()");
-      require(
-          caught.getCause() instanceof SQLException,
-          "applySchema() failure cause must be SQLException, got " + caught.getCause());
-      require(
-          columnType(db, "delete_at") == null,
-          "rolled-back migration must not leave delete_at column behind");
+      // Legacy DB with duplicate active names must still boot and add delete_at, skipping unique
+      // indexes with a WARN instead of aborting startup.
+      db.applySchema();
+      require("TEXT".equalsIgnoreCase(columnType(db, "delete_at")), "delete_at must be added");
       require(
           !hasIndex(db, "idx_character_active_name"),
-          "rolled-back migration must not leave idx_character_active_name behind");
+          "conflicted idx_character_active_name must be skipped");
+      require(
+          !hasIndex(db, "idx_character_active_name_nocase"),
+          "conflicted idx_character_active_name_nocase must be skipped");
+      require(
+          hasIndex(db, "idx_account_login_nocase"),
+          "unrelated idx_account_login_nocase must still be created");
+
+      // Once the legacy conflict is cleaned up, re-running applySchema() auto-creates the indexes.
+      try (Connection conn = db.open();
+          Statement stmt = conn.createStatement()) {
+        stmt.execute("UPDATE game_character SET name = 'DupHero_2' WHERE account_id = 2");
+      }
+      db.applySchema();
+      require(
+          hasIndex(db, "idx_character_active_name"),
+          "idx_character_active_name must be created once conflict is resolved");
+      require(
+          hasIndex(db, "idx_character_active_name_nocase"),
+          "idx_character_active_name_nocase must be created once conflict is resolved");
     }
   }
 
