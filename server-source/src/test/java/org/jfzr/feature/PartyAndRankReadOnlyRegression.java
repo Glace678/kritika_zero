@@ -57,6 +57,26 @@ public final class PartyAndRankReadOnlyRegression {
     }
   }
 
+  private static void testEmptyDbBatchModeNoSchemaCreation(Path dir) throws Exception {
+    Path dbPath = dir.resolve("empty_batch.db");
+    try (Database db = new Database(dbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 10, 2)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db, engine);
+      check(countTables(db) == 0L, "fresh batch db starts with 0 tables");
+
+      List<PartyAndRankActivity.ActivityRankEntry> top =
+          PartyAndRankActivity.topActivityRanks(dao, "EVENT_EMPTY_BATCH", 10);
+      PartyAndRankActivity.ActivityRankEntry mine =
+          PartyAndRankActivity.queryMyActivityRank(dao, "EVENT_EMPTY_BATCH", 101);
+
+      check(top.isEmpty(), "empty batch db topActivityRanks returns empty list");
+      check(mine == null, "empty batch db queryMyActivityRank returns null");
+      check(
+          countTables(db) == 0L,
+          "batch read-only rank queries must not create tables on empty db");
+    }
+  }
+
   private static void testDirectWalWriteLockDoesNotBlockReads(Path dir) throws Exception {
     Path dbPath = dir.resolve("wal_lock.db");
     try (Database db = new Database(dbPath.toString())) {
@@ -198,6 +218,7 @@ public final class PartyAndRankReadOnlyRegression {
     Path tmpDir = Files.createTempDirectory("party-rank-ro-reg-");
     try {
       testEmptyDbDirectModeNoSchemaCreation(tmpDir);
+      testEmptyDbBatchModeNoSchemaCreation(tmpDir);
       testDirectWalWriteLockDoesNotBlockReads(tmpDir);
       testBatchEngineBusyWriterUsesReadPool(tmpDir);
       testRankingOrderingTiesConsistencyAndLimitCap(tmpDir);
