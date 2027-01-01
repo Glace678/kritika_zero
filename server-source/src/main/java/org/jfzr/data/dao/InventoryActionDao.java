@@ -300,6 +300,7 @@ public final class InventoryActionDao {
     {"character_item_enchants", "DELETE FROM character_item_enchants WHERE inventory_id = ?"}
   };
   private static final String[][] AUX_BY_OWNER = {
+    {"pending_reidentify_options", "DELETE FROM pending_reidentify_options WHERE character_id = ? AND instance_id = ?"},
     {"solo_enhance_blessing", "DELETE FROM solo_enhance_blessing WHERE character_id = ? AND instance_id = ?"},
     {"p12_item_jewel_sockets", "DELETE FROM p12_item_jewel_sockets WHERE character_id = ? AND item_row_id = ?"},
     {"p12_item_star_engrave", "DELETE FROM p12_item_star_engrave WHERE character_id = ? AND item_row_id = ?"},

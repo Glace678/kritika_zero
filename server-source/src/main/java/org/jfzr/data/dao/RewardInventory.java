@@ -126,7 +126,7 @@ public final class RewardInventory {
         continue;
       }
       int taken = Math.min(remaining, row.count());
-      changes.add(new Removed(row, removeFromStack(connection, row, taken)));
+      changes.add(new Removed(row, removeFromStack(connection, owner, row, taken)));
       remaining -= taken;
     }
     if (remaining != 0) {
@@ -135,20 +135,27 @@ public final class RewardInventory {
     return changes;
   }
 
-  private static FeatureDb.InvRow removeFromStack(Connection connection, FeatureDb.InvRow row, int taken)
-      throws Exception {
+  private static FeatureDb.InvRow removeFromStack(
+      Connection connection, long owner, FeatureDb.InvRow row, int taken) throws Exception {
     if (taken == row.count()) {
-      try (var remove = connection.prepareStatement("DELETE FROM character_inventory WHERE id=?")) {
+      InventoryActionDao.deleteItemAuxRowsInTx(connection, owner, row.id());
+      try (var remove =
+          connection.prepareStatement(
+              "DELETE FROM character_inventory WHERE id=? AND character_id=? AND equipped=0")) {
         remove.setLong(1, row.id());
+        remove.setLong(2, owner);
         if (remove.executeUpdate() != 1) {
           throw new java.sql.SQLException("Reward inventory removal was not persisted");
         }
       }
       return null;
     }
-    try (var update = connection.prepareStatement("UPDATE character_inventory SET stack_count=stack_count-? WHERE id=?")) {
+    try (var update =
+        connection.prepareStatement(
+            "UPDATE character_inventory SET stack_count=stack_count-? WHERE id=? AND character_id=? AND equipped=0")) {
       update.setInt(1, taken);
       update.setLong(2, row.id());
+      update.setLong(3, owner);
       if (update.executeUpdate() != 1) {
         throw new java.sql.SQLException("Reward inventory removal was not persisted");
       }
