@@ -75,6 +75,7 @@ public final class L127EnhancePrdMonotonicTest {
     verifySoloEconomyAlignment();
     verifyOutOfBoundsDefenses();
     verifyEndToEndPlus15To16PityInDatabase();
+    verifyCrossEntryConsistency();
     System.out.println("ALL L127 ENHANCE PRD MONOTONIC TESTS PASSED");
   }
 
@@ -284,5 +285,27 @@ public final class L127EnhancePrdMonotonicTest {
       }
     }
     System.out.println("PASS [5/5]: end-to-end +15 -> +16 PRD pity and forecast in EnhanceService");
+  }
+
+  private static void verifyCrossEntryConsistency() {
+    for (int lv = 0; lv < 20; lv++) {
+      int cap = EnhanceService.soloPrdProfile(lv).cap();
+      for (int m = 0; m <= cap; m++) {
+        int resolvedBps = EnhanceService.resolveSoloEnhanceChanceBps(lv, m, 0, true);
+        int prdBps = EnhanceService.soloPrdChanceBps(lv, m);
+        check(
+            resolvedBps == prdBps,
+            "resolveSoloEnhanceChanceBps(" + lv + ", " + m + ", 0, true)=" + resolvedBps
+                + " must equal soloPrdChanceBps=" + prdBps);
+      }
+      EnhancementPrd.Forecast pityForecast =
+          EnhanceService.resolveSoloForecast(true, true, lv, cap - 1, false, false);
+      check(
+          pityForecast != null && pityForecast.guaranteed() && pityForecast.chanceBps() == 10000,
+          "resolveSoloForecast at +" + lv + " misses=" + (cap - 1)
+              + " must be guaranteed with 10000 bps, got " + pityForecast);
+    }
+    System.out.println(
+        "PASS [6/6]: cross-entry consistency between soloPrdChanceBps, resolveSoloEnhanceChanceBps, and resolveSoloForecast");
   }
 }
