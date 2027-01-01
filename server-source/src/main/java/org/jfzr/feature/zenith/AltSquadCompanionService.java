@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import org.jfzr.feature.SoloRaidDirector;
 import org.jfzr.feature.WriteTxn;
@@ -600,31 +601,61 @@ public final class AltSquadCompanionService {
     return clause.toString();
   }
 
+  private record AccountBanProbe(boolean banned, String normalizedLogin) {}
+
   private boolean isAccountBanned(Connection conn, long accountId) throws SQLException {
-    if (tableExists(conn, "account") && tableHasColumn(conn, "account", "banned")) {
-      try (var ps = conn.prepareStatement("SELECT banned FROM account WHERE id = ? LIMIT 1")) {
-        ps.setLong(1, accountId);
-        try (var rs = ps.executeQuery()) {
-          if (rs.next() && rs.getInt(1) != 0) {
-            return true;
-          }
+    String normalizedLogin = null;
+    if (tableExists(conn, "account")) {
+      boolean hasBanned = tableHasColumn(conn, "account", "banned");
+      boolean hasLogin = tableHasColumn(conn, "account", "login");
+      if (hasBanned || hasLogin) {
+        AccountBanProbe probe = queryAccountBanProbe(conn, accountId, hasBanned, hasLogin);
+        if (probe.banned()) {
+          return true;
         }
+        normalizedLogin = probe.normalizedLogin();
       }
     }
-    return hasActiveFairPlayBan(conn, "ACCOUNT", String.valueOf(accountId));
+    return hasActiveFairPlayAccountBan(conn, accountId, normalizedLogin);
+  }
+
+  private AccountBanProbe queryAccountBanProbe(
+      Connection conn, long accountId, boolean hasBanned, boolean hasLogin) throws SQLException {
+    String sql;
+    if (hasBanned && hasLogin) {
+      sql = "SELECT COALESCE(banned, 0), login FROM account WHERE id = ? LIMIT 1";
+    } else if (hasBanned) {
+      sql = "SELECT COALESCE(banned, 0) FROM account WHERE id = ? LIMIT 1";
+    } else {
+      sql = "SELECT login FROM account WHERE id = ? LIMIT 1";
+    }
+    try (var ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, accountId);
+      try (var rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new AccountBanProbe(false, null);
+        }
+        boolean banned = hasBanned && rs.getInt(1) != 0;
+        String login = null;
+        if (hasLogin) {
+          login = normalizeAccountLogin(rs.getString(hasBanned ? 2 : 1));
+        }
+        return new AccountBanProbe(banned, login);
+      }
+    }
+  }
+
+  private static String normalizeAccountLogin(String raw) {
+    if (raw == null) {
+      return null;
+    }
+    String trimmed = raw.trim();
+    return trimmed.isEmpty() ? null : trimmed.toLowerCase(Locale.ROOT);
   }
 
   private void requireActiveAccount(Connection conn, long accountId) throws SQLException {
-    if (!tableExists(conn, "account") || !accountHasBannedColumn(conn)) {
-      return;
-    }
-    try (var ps = conn.prepareStatement("SELECT COALESCE(banned, 0) FROM account WHERE id = ?")) {
-      ps.setLong(1, accountId);
-      try (var rs = ps.executeQuery()) {
-        if (rs.next() && rs.getInt(1) != 0) {
-          throw new IllegalArgumentException("Account is banned: " + accountId);
-        }
-      }
+    if (isAccountBanned(conn, accountId)) {
+      throw new IllegalArgumentException("Account is banned: " + accountId);
     }
   }
 
@@ -641,18 +672,6 @@ public final class AltSquadCompanionService {
         return false;
       }
     }
-  }
-
-  private boolean accountHasBannedColumn(Connection conn) throws SQLException {
-    try (var ps = conn.prepareStatement("SELECT name FROM pragma_table_info('account')");
-        var rs = ps.executeQuery()) {
-      while (rs.next()) {
-        if ("banned".equalsIgnoreCase(rs.getString(1))) {
-          return true;
-        }
-      }
-    }
-    return false;
   }
 
   private long requireActiveCharacterAccountId(
@@ -672,6 +691,30 @@ public final class AltSquadCompanionService {
 
   private boolean isCharacterBanned(Connection conn, long characterId) throws SQLException {
     return hasActiveFairPlayBan(conn, "CHARACTER", String.valueOf(characterId));
+  }
+
+  private boolean hasActiveFairPlayAccountBan(
+      Connection conn, long accountId, String normalizedLogin) throws SQLException {
+    String accountIdValue = String.valueOf(accountId);
+    if (normalizedLogin == null || normalizedLogin.isEmpty()) {
+      return hasActiveFairPlayBan(conn, "ACCOUNT", accountIdValue);
+    }
+    if (!tableExists(conn, "p9_fairplay_bans")) {
+      return false;
+    }
+    long nowEpochSec = System.currentTimeMillis() / 1000L;
+    try (var ps = conn.prepareStatement(
+        "SELECT 1 FROM p9_fairplay_bans "
+            + "WHERE active = 1 AND target_type = 'ACCOUNT' "
+            + "AND (LOWER(target_value) = ? OR target_value = ?) "
+            + "AND (expires_at = 0 OR expires_at > ?) LIMIT 1")) {
+      ps.setString(1, normalizedLogin);
+      ps.setString(2, accountIdValue);
+      ps.setLong(3, nowEpochSec);
+      try (var rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
   }
 
   private boolean hasActiveFairPlayBan(Connection conn, String targetType, String targetValue)
