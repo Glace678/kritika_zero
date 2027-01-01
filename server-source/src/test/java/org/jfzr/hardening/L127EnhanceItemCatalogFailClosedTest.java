@@ -12,6 +12,7 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.Properties;
 import org.jfzr.balance.EnhanceItemCatalog;
+import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 
@@ -28,6 +29,8 @@ public final class L127EnhanceItemCatalogFailClosedTest {
         verifyProtectionItemMalformedRangeFailClosed(conn);
         verifyValidRangeFormatsAccepted(conn);
         verifyNegativeRowIdBinding(conn);
+        verifyCrossTabRateConsistencyAndMonotonicity(conn);
+        verifySdbEnhanceInfoZeroAndFailFast(conn);
       }
       System.out.println("ALL L127 ENHANCE ITEM CATALOG FAIL-CLOSED CHECKS PASSED");
     } finally {
@@ -94,7 +97,14 @@ public final class L127EnhanceItemCatalogFailClosedTest {
               + "(508,'Protect_ValidSingleEnh','CONSUME_TAB','','ENHANCE_PROTECT',"
               + "'TargetEnhanceLevel','10','(0, 0)'),"
               + "(601,'RowId_Check_Rune','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','0.20','(0, 0)'),"
-              + "(602,'RowId_Check_Stone','CONSUME_TAB','','ENHANCE','','','(1, 70)')");
+              + "(602,'RowId_Check_Stone','CONSUME_TAB','','ENHANCE','','','(1, 70)'),"
+              + "(701,'Custom_Rune_MatTab_Decimal','MATERIAL_TAB','','ENHANCE_ADD_RATE','AddSuccessRate','0.15','(0, 0)'),"
+              + "(702,'Custom_Rune_Pct_1','CONSUME_TAB','','ENHANCE_ADD_RATE','AddSuccessRate','1.0','(0, 0)'),"
+              + "(703,'Custom_Rune_Pct_2','CONSUME_TAB','','ENHANCE_ADD_RATE','AddSuccessRate','2.0','(0, 0)'),"
+              + "(704,'Custom_Rune_Pct_50','CONSUME_TAB','','ENHANCE_ADD_RATE','AddSuccessRate','50.0','(0, 0)'),"
+              + "(705,'Custom_Rune_Pct_100','CONSUME_TAB','','ENHANCE_ADD_RATE','AddSuccessRate','100.0','(0, 0)')");
+      st.execute("CREATE TABLE EnhanceInfo(EnhanceLevel INTEGER PRIMARY KEY, SuccessRate REAL)");
+      st.execute("INSERT INTO EnhanceInfo VALUES(1, 0.0),(2, -5.0),(3, 9e999),(4, -9e999)");
     }
   }
 
@@ -250,6 +260,47 @@ public final class L127EnhanceItemCatalogFailClosedTest {
         !EnhanceItemCatalog.isEnhanceStone(conn, -1L, "RowId_Check_Stone", 40, "MAIN_WEAPON"),
         "V3e: isEnhanceStone with negative rowId and non-official Id returns false cleanly");
     System.out.println("PASS [V3e]: negative rowId skips row_id query and binds SQL placeholders 1:1");
+  }
+
+  private static void verifyCrossTabRateConsistencyAndMonotonicity(Connection conn) throws Exception {
+    int consumeDecimal =
+        EnhanceService.resolveRuneBonusBps(conn, 105, "Custom_Rune_Valid", 60, 10, "MAIN_WEAPON");
+    int materialDecimal =
+        EnhanceService.resolveRuneBonusBps(
+            conn, 701, "Custom_Rune_MatTab_Decimal", 60, 10, "MAIN_WEAPON");
+    check(
+        consumeDecimal == 1500 && materialDecimal == 1500,
+        "V3f: CONSUME_TAB 与 MATERIAL_TAB 同值 0.15 均应返回 1500 bps");
+
+    int r1 = EnhanceItemCatalog.runeBonusBps(conn, 702, "Custom_Rune_Pct_1", 60, 10, "MAIN_WEAPON");
+    int r2 = EnhanceItemCatalog.runeBonusBps(conn, 703, "Custom_Rune_Pct_2", 60, 10, "MAIN_WEAPON");
+    int r50 = EnhanceItemCatalog.runeBonusBps(conn, 704, "Custom_Rune_Pct_50", 60, 10, "MAIN_WEAPON");
+    int r100 = EnhanceItemCatalog.runeBonusBps(conn, 705, "Custom_Rune_Pct_100", 60, 10, "MAIN_WEAPON");
+    check(
+        r1 == 100 && r2 == 200 && r50 == 5000 && r100 == 10000,
+        "V3f: AddSuccessRate=1.0/2.0/50.0/100.0 应分别换算为 100/200/5000/10000 bps");
+    check(r1 < r2 && r2 < r50 && r50 < r100, "V3f: 百分比符文加成必须严格单调递增");
+    System.out.println("PASS [V3f]: CONSUME_TAB/MATERIAL_TAB 0.15 parity and percentage monotonicity");
+  }
+
+  private static void verifySdbEnhanceInfoZeroAndFailFast(Connection conn) throws Exception {
+    check(
+        EnhanceService.vanillaChanceBps(conn, 1) == 0,
+        "V3g: EnhanceInfo 显式 0.0 必须返回 0 bps 而非回退内置表");
+    expectIllegalArg(conn, 2, "V3g: EnhanceInfo 负数 -5.0 必须抛出 IllegalArgumentException");
+    expectIllegalArg(conn, 3, "V3g: EnhanceInfo +Infinity 必须抛出 IllegalArgumentException");
+    expectIllegalArg(conn, 4, "V3g: EnhanceInfo -Infinity 必须抛出 IllegalArgumentException");
+    System.out.println("PASS [V3g]: EnhanceInfo explicit 0.0 and invalid values fail fast");
+  }
+
+  private static void expectIllegalArg(Connection conn, int level, String msg) throws Exception {
+    boolean thrown = false;
+    try {
+      EnhanceService.vanillaChanceBps(conn, level);
+    } catch (IllegalArgumentException expected) {
+      thrown = true;
+    }
+    check(thrown, msg);
   }
 
   private static void check(boolean ok, String msg) {

@@ -155,7 +155,7 @@ public final class EnhanceService {
       throws SQLException {
     int bonus = Math.max(0, runeBonusBps);
     if (!soloEnabled) {
-      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 1L, 10000L);
+      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 0L, 10000L);
       return new RollResult(rng.nextInt(10000) < chanceBps, chanceBps);
     }
     int chanceBps = resolveSoloEnhanceChanceBps(curEnh, misses, bonus, usePrd);
@@ -297,8 +297,8 @@ public final class EnhanceService {
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
             double raw = rs.getDouble(1);
-            if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
-              return Math.max(1, EnhanceItemCatalog.rateToBps(col, raw));
+            if (!rs.wasNull()) {
+              return parseSdbEnhanceChanceBps(raw, level);
             }
           }
         }
@@ -971,15 +971,7 @@ public final class EnhanceService {
         continue;
       }
       try {
-        double val = Double.parseDouble(raw);
-        if (val <= 0.0) {
-          return 0;
-        }
-        if (key.endsWith("bps") || val > 100.0) {
-          return (int) Math.min(10000L, Math.round(val));
-        }
-        double scaled = val <= 1.0 ? val * 10000.0 : val * 100.0;
-        return (int) Math.min(10000L, Math.round(scaled));
+        return EnhanceItemCatalog.rateToBps(key, Double.parseDouble(raw));
       } catch (NumberFormatException ex) {
         return 0;
       }
