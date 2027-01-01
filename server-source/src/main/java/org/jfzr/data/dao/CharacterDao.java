@@ -381,8 +381,8 @@ public final class CharacterDao {
         boolean updated = updateDeleteAt(conn, characterId);
         tx.execute("COMMIT");
         return updated;
-      } catch (Exception | Error failure) {
-        rollbackQuietly(tx, failure);
+      } catch (Exception failure) {
+        TransactionRollback.statement(tx, failure);
         throw failure;
       }
     } catch (Exception currentFailure) {
@@ -424,8 +424,8 @@ public final class CharacterDao {
       boolean updated = updateDeleteAt(conn, characterId);
       tx.execute("COMMIT");
       return updated;
-    } catch (Exception | Error failure) {
-      rollbackQuietly(tx, failure);
+    } catch (Exception failure) {
+      TransactionRollback.statement(tx, failure);
       throw failure;
     }
   }
@@ -452,8 +452,8 @@ public final class CharacterDao {
             + "WHERE id = ? AND (delete_at IS NULL OR trim(delete_at) = '')";
     try (PreparedStatement update = conn.prepareStatement(sql)) {
       LocalDateTime now = LocalDateTime.now();
-      update.setString(1, now.plusHours(DELETE_GRACE_HOURS).toString());
-      update.setString(2, now.toString());
+      update.setString(1, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now.plusHours(DELETE_GRACE_HOURS)));
+      update.setString(2, DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now));
       update.setLong(3, characterId);
       return update.executeUpdate() > 0;
     }
@@ -467,7 +467,7 @@ public final class CharacterDao {
     return restoreById(characterId, LocalDateTime.now());
   }
 
-  boolean restoreById(long characterId, LocalDateTime now) {
+  public boolean restoreById(long characterId, LocalDateTime now) {
     String sql =
         "UPDATE game_character SET delete_at = NULL, updated_at = ? "
             + "WHERE id = ? "
@@ -477,7 +477,7 @@ public final class CharacterDao {
             + "AND NOT EXISTS (SELECT 1 FROM game_character active "
             + "WHERE LOWER(active.name) = LOWER(game_character.name) "
             + "AND (active.delete_at IS NULL OR trim(active.delete_at) = ''))";
-    String nowText = now.toString();
+    String nowText = DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(now);
     try (Connection currentConnection = this.db.open();
         PreparedStatement updateGameCharacter = currentConnection.prepareStatement(sql)) {
       updateGameCharacter.setString(1, nowText);
@@ -529,8 +529,8 @@ public final class CharacterDao {
       boolean restored = applyRestore(connection, target, inputRestoreKey, now);
       tx.execute("COMMIT");
       return restored;
-    } catch (Exception | Error failure) {
-      rollbackQuietly(tx, failure);
+    } catch (Exception failure) {
+      TransactionRollback.statement(tx, failure);
       throw failure;
     }
   }
@@ -598,12 +598,11 @@ public final class CharacterDao {
       throws java.sql.SQLException {
     try {
       List<ExpiredRow> expired = findExpiredRows(connection, login, now);
-      int deleted =
-          expired.isEmpty() ? 0 : deleteExpiredRows(connection, tx, login, expired, now.toString());
+      int deleted = expired.isEmpty() ? 0 : deleteExpiredRows(connection, tx, login, expired);
       tx.execute("COMMIT");
       return deleted;
-    } catch (Exception | Error failure) {
-      rollbackQuietly(tx, failure);
+    } catch (Exception failure) {
+      TransactionRollback.statement(tx, failure);
       throw failure;
     }
   }
@@ -630,7 +629,7 @@ public final class CharacterDao {
   }
 
   private int deleteExpiredRows(
-      Connection connection, Statement tx, String login, List<ExpiredRow> expired, String nowText)
+      Connection connection, Statement tx, String login, List<ExpiredRow> expired)
       throws java.sql.SQLException {
     String sql = "DELETE FROM game_character WHERE id = ? AND account_id = ? AND delete_at = ?";
     int deleted = 0;
@@ -645,7 +644,7 @@ public final class CharacterDao {
               nonMailEscrows);
           continue;
         }
-        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete, nowText);
+        deleted += purgeSingleExpiredRow(connection, tx, login, row, delete);
       }
     }
     return deleted;
@@ -656,8 +655,7 @@ public final class CharacterDao {
       Statement tx,
       String login,
       ExpiredRow row,
-      PreparedStatement delete,
-      String nowText)
+      PreparedStatement delete)
       throws java.sql.SQLException {
     tx.execute("SAVEPOINT sp_purge_char");
     try {
@@ -666,7 +664,7 @@ public final class CharacterDao {
       }
       delete.setLong(1, row.id());
       delete.setLong(2, row.accountId());
-      delete.setString(3, nowText);
+      delete.setString(3, row.deleteAt());
       int removed = delete.executeUpdate();
       tx.execute("RELEASE SAVEPOINT sp_purge_char");
       return removed;
@@ -685,14 +683,6 @@ public final class CharacterDao {
     try {
       tx.execute("ROLLBACK TO SAVEPOINT sp_purge_char");
       tx.execute("RELEASE SAVEPOINT sp_purge_char");
-    } catch (java.sql.SQLException suppressed) {
-      primary.addSuppressed(suppressed);
-    }
-  }
-
-  private static void rollbackQuietly(Statement tx, Throwable primary) {
-    try {
-      tx.execute("ROLLBACK");
     } catch (java.sql.SQLException suppressed) {
       primary.addSuppressed(suppressed);
     }

@@ -189,7 +189,44 @@ public final class L130CharacterAndWaveDaoTest {
       require(
           dao.restore(login, "wm_legacy_future", explicitSecondsNow),
           "restore must succeed for legacy 16-char future timestamp");
+
+      checkWholeMinuteRestoreByIdBoundary(db);
     }
+  }
+
+  private static void checkWholeMinuteRestoreByIdBoundary(Database db) throws SQLException {
+    String login = "whole_min_by_id_acc";
+    long accId = new AccountDao(db).findOrCreate(login, "").id();
+    CharacterDao dao = new CharacterDao(db);
+    LocalDateTime boundary = LocalDateTime.of(2026, 12, 31, 12, 0, 0);
+
+    CharacterDao.Character exactSec = dao.create(accId, 0, "wm_id_exact", 1);
+    CharacterDao.Character futureSec = dao.create(accId, 1, "wm_id_future", 1);
+    CharacterDao.Character legacyExact = dao.create(accId, 2, "wm_id_legacy", 1);
+    require(exactSec != null && futureSec != null && legacyExact != null, "seed restoreById case failed");
+
+    setDeleteAt(db, exactSec.id(), "2026-12-31T12:00:00");
+    setDeleteAt(db, futureSec.id(), "2026-12-31T12:00:01");
+    setDeleteAt(db, legacyExact.id(), "2026-12-31T12:00");
+
+    require(
+        !dao.restoreById(exactSec.id(), boundary),
+        "restoreById must reject delete_at='2026-12-31T12:00:00' at 2026-12-31T12:00:00");
+    require(
+        !dao.restoreById(legacyExact.id(), boundary),
+        "restoreById must reject legacy delete_at='2026-12-31T12:00' at 2026-12-31T12:00:00");
+    require(
+        dao.restoreById(futureSec.id(), boundary),
+        "restoreById must succeed for delete_at='2026-12-31T12:00:01' at 2026-12-31T12:00:00");
+    require(
+        "2026-12-31T12:00:00".equals(rawUpdatedAt(db, futureSec.id())),
+        "restoreById updated_at must use ISO_LOCAL_DATE_TIME with :00 seconds");
+
+    int purged = dao.purgeExpiredByLogin(login, boundary);
+    require(purged == 2, "purgeExpiredByLogin must purge exactSec and legacyExact, got " + purged);
+    require(dao.findByName(login, "wm_id_exact") == null, "wm_id_exact must be deleted");
+    require(dao.findByName(login, "wm_id_legacy") == null, "wm_id_legacy must be deleted");
+    require(dao.findByName(login, "wm_id_future") != null, "wm_id_future must survive purge");
   }
 
   private static int readGender(Database db, long charId) throws SQLException {
