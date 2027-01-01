@@ -51,9 +51,10 @@ public final class AutoBattleRooms {
 
   private record Commit(Map<String, Object> fields, Map<Integer, String> changes) {}
 
-  private record TimeoutResolution(boolean resolved, RoomSql.Seat winner, RoomSql.Seat loser) {
-    static final TimeoutResolution NONE = new TimeoutResolution(false, null, null);
-    static final TimeoutResolution MUTUAL_RESET = new TimeoutResolution(true, null, null);
+  private record TimeoutResolution(
+      boolean resolved, RoomSql.Seat winner, RoomSql.Seat loser, int battleId) {
+    static final TimeoutResolution NONE = new TimeoutResolution(false, null, null, 0);
+    static final TimeoutResolution MUTUAL_RESET = new TimeoutResolution(true, null, null, 0);
   }
 
   public record PlacedCard(String cardId, int x, int y, int cost, String attackType) {}
@@ -246,13 +247,10 @@ public final class AutoBattleRooms {
       claimLegacySeatReceipt(room, member);
       return;
     }
-    TimeoutResolution timeout = resolvePhaseTimeoutIfExpired(room, System.currentTimeMillis());
+    long now = System.currentTimeMillis();
+    TimeoutResolution timeout = resolvePhaseTimeoutIfExpired(room, now);
     if (timeout.resolved()) {
-      if (timeout.winner() != null) {
-        putEndReply(0, timeout.winner().owner() ? 0 : 1, timeout.winner().name(), member.owner());
-      } else {
-        SocialBody.reject(packet, fields);
-      }
+      replyTimeoutEnd(room, member, timeout, now);
       return;
     }
     require(room.seats().size() == 2, "missing opponent");
@@ -272,7 +270,6 @@ public final class AutoBattleRooms {
     BattleOutcome raw = resolveDeterministic(room.number(), room.stage(), rules.width(),
         ownerDeck, guestDeck, owner.character(), guest.character(), ownerRating, guestRating,
         battleNonce);
-    long now = System.currentTimeMillis();
     boolean rated = RoomSql.canScorePair(connection, owner.character(), guest.character(), false, now);
     int ownerDelta = rated ? raw.ownerRatingDelta() : 0;
     int guestDelta = rated ? raw.guestRatingDelta() : 0;
@@ -305,6 +302,29 @@ public final class AutoBattleRooms {
         "IsRoomOwner", rival.owner());
     fields.put(OPPONENT_END_PUSH_KEY,
         new OpponentEndPush(rival.character(), battleId, rivalReply, rivalGold > 0));
+  }
+
+  private void replyTimeoutEnd(
+      RoomSql.Room room, RoomSql.Seat member, TimeoutResolution timeout, long now)
+      throws SQLException {
+    if (timeout.winner() == null || timeout.battleId() <= 0) {
+      SocialBody.reject(packet, fields);
+      return;
+    }
+    RoomSql.Seat rival = member.owner() ? room.guest() : room.seats().getFirst();
+    int wonTeamType = timeout.winner().owner() ? 0 : 1;
+    String winnerName = timeout.winner().name();
+    store.savePendingReceipt(rival.character(), timeout.battleId(), room.number(), rival.owner(), now);
+    store.state(rival.character(), PENDING_PREFIX + timeout.battleId());
+    putEndReply(0, wonTeamType, winnerName, member.owner());
+    Map<String, Object> rivalReply = Map.of(
+        "Result", 0,
+        "CurrentRound", 0,
+        "WonTeamType", wonTeamType,
+        "WonTeamPlayerId", winnerName,
+        "IsRoomOwner", rival.owner());
+    fields.put(OPPONENT_END_PUSH_KEY,
+        new OpponentEndPush(rival.character(), timeout.battleId(), rivalReply, false));
   }
 
   private void claimPendingReceipt(RoomSql.PendingReceipt pending) throws SQLException {
@@ -664,12 +684,13 @@ public final class AutoBattleRooms {
     int guestProgress = seatProgress(guest.state());
     RoomSql.Seat winner = null;
     RoomSql.Seat loser = null;
+    int battleId = 0;
     if (ownerProgress != guestProgress && Math.max(ownerProgress, guestProgress) >= 2) {
       winner = ownerProgress > guestProgress ? owner : guest;
       loser = ownerProgress > guestProgress ? guest : owner;
-      settleTimeoutForfeit(room, owner, guest, winner, loser, now);
+      battleId = settleTimeoutForfeit(room, owner, guest, winner, loser, now);
     }
-    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, 0L);
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, nextBattleNonce(), 0L);
     for (RoomSql.Seat seat : room.seats()) {
       if (!isPendingState(seat.state())) {
         reset(room, seat);
@@ -677,10 +698,10 @@ public final class AutoBattleRooms {
     }
     return winner == null
         ? TimeoutResolution.MUTUAL_RESET
-        : new TimeoutResolution(true, winner, loser);
+        : new TimeoutResolution(true, winner, loser, battleId);
   }
 
-  private void settleTimeoutForfeit(
+  private int settleTimeoutForfeit(
       RoomSql.Room room,
       RoomSql.Seat owner,
       RoomSql.Seat guest,
@@ -694,7 +715,7 @@ public final class AutoBattleRooms {
         ? computeOwnerEloDelta(connection, owner.character(), guest.character(), ownerWins) : 0;
     BattleOutcome forfeit = new BattleOutcome(winner.character(), loser.character(),
         "FORFEIT_TIMEOUT", 0, 0, 0, ownerDelta, -ownerDelta, 0, 0);
-    store.persistOutcome(room, owner, guest, forfeit, now, false, rated);
+    return store.persistOutcome(room, owner, guest, forfeit, now, false, rated);
   }
 
   private static int seatProgress(String state) {
