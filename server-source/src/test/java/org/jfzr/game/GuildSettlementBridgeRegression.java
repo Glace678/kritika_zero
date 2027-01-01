@@ -5,6 +5,9 @@
 
 package org.jfzr.game;
 
+import static org.jfzr.testing.SqliteFixture.executeSql;
+import static org.jfzr.testing.SqliteFixture.longOrZero;
+
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.local.LocalChannel;
 import io.netty.channel.local.LocalIoHandler;
@@ -140,7 +143,7 @@ public final class GuildSettlementBridgeRegression {
             "rejected concurrent enter must use standard error code");
       } else {
         // Clean up if enter won the race before delete committed
-        exec(db, "DELETE FROM guild_expedition_run WHERE run_id=" + res.runId());
+        executeSql(db, "DELETE FROM guild_expedition_run WHERE run_id=" + res.runId());
       }
       // After leave is committed, enter MUST return RESULT_NO_GUILD and create 0 runs
       var afterLeave = GuildExpeditionService.enterExpeditionStage(dao, (int) leaver.id(), stageHash, 1000L);
@@ -149,7 +152,7 @@ public final class GuildSettlementBridgeRegression {
       long runCount = 0L;
       try (Connection conn = db.open()) {
         if (org.jfzr.pvp.PvpMatchService.hasTable(conn, "guild_expedition_run")) {
-          runCount = queryLong(db, "SELECT COUNT(*) FROM guild_expedition_run WHERE stage_hash=" + stageHash);
+          runCount = longOrZero(db, "SELECT COUNT(*) FROM guild_expedition_run WHERE stage_hash=" + stageHash);
         }
       }
       require(runCount == 0L, "post-leave enter must not create dirty expedition run");
@@ -170,15 +173,15 @@ public final class GuildSettlementBridgeRegression {
     long runId = started.runId();
 
     // Mutate run week_key to an expired week -> damage must be rejected!
-    exec(db, "UPDATE guild_expedition_run SET week_key='2020-W01' WHERE run_id=" + runId);
+    executeSql(db, "UPDATE guild_expedition_run SET week_key='2020-W01' WHERE run_id=" + runId);
     var expiredDmg = handler.reportExpeditionDamage(session, runId, 300L);
     require(!expiredDmg.ok(), "cross-week damage must be rejected");
-    require(queryLong(db, "SELECT boss_remaining_hp FROM guild_expedition_run WHERE run_id=" + runId) == 1000L,
+    require(longOrZero(db, "SELECT boss_remaining_hp FROM guild_expedition_run WHERE run_id=" + runId) == 1000L,
         "expired run HP must remain untouched");
 
     // Restore current week_key, defeat and settle
     String curWeek = GuildRankStore.currentWeekKey();
-    exec(db, "UPDATE guild_expedition_run SET week_key='" + curWeek + "' WHERE run_id=" + runId);
+    executeSql(db, "UPDATE guild_expedition_run SET week_key='" + curWeek + "' WHERE run_id=" + runId);
     var hit = handler.reportExpeditionDamage(session, runId, 1000L);
     require(hit.ok() && hit.remainingHp() == 0L, "defeat stage 9502");
     var settled = handler.settleExpedition(session, runId, 100L);
@@ -195,7 +198,7 @@ public final class GuildSettlementBridgeRegression {
     session.selectCharacter(master);
     var lockedDamage = handler.reportExpeditionDamage(session, memberARestart.runId(), 200L);
     require(!lockedDamage.ok(), "weekly-locked master damage must be rejected by recordDamageAtomic");
-    require(queryLong(db,
+    require(longOrZero(db,
         "SELECT boss_remaining_hp FROM guild_expedition_run WHERE run_id=" + memberARestart.runId()) == 800L,
         "locked damage must not mutate boss HP");
   }
@@ -220,8 +223,8 @@ public final class GuildSettlementBridgeRegression {
     require(handler.reportExpeditionDamage(session, runId, 200L).ok(), "leaver dmg 200");
 
     // Soft-delete deletedMember and remove leaver from guild_member BEFORE settlement
-    exec(db, "UPDATE game_character SET delete_at='2026-12-30T00:00:00Z' WHERE id=" + deletedMember.id());
-    exec(db, "DELETE FROM guild_member WHERE character_id=" + leaver.id());
+    executeSql(db, "UPDATE game_character SET delete_at='2026-12-30T00:00:00Z' WHERE id=" + deletedMember.id());
+    executeSql(db, "DELETE FROM guild_member WHERE character_id=" + leaver.id());
 
     session.selectCharacter(master);
     var settled = handler.settleExpedition(session, runId, 200L);
@@ -238,14 +241,14 @@ public final class GuildSettlementBridgeRegression {
     // Insert an old-week settled run AND an unsettled current-week run with huge clear_points
     // Verify rank board (0x6E65 / 0xD65A) excludes both!
     long oldWeekRun = GuildExpeditionService.startExpedition(dao, guildId, "BridgeGuild", 9504, 100L);
-    exec(db, "UPDATE guild_expedition_run SET week_key='2020-W01', settled=1, state='CLEARED', "
+    executeSql(db, "UPDATE guild_expedition_run SET week_key='2020-W01', settled=1, state='CLEARED', "
         + "boss_remaining_hp=0, clear_time_sec=10 WHERE run_id=" + oldWeekRun);
-    exec(db, "INSERT INTO guild_expedition_contrib(run_id,character_id,player_name,damage_dealt,"
+    executeSql(db, "INSERT INTO guild_expedition_contrib(run_id,character_id,player_name,damage_dealt,"
         + "clear_points,diamonds_awarded,updated_at) VALUES(" + oldWeekRun + "," + memberA.id()
         + ",'BridgeMemberA',999999,9999,0,1000)");
 
     long unsettledRun = GuildExpeditionService.startExpedition(dao, guildId, "BridgeGuild", 9505, 100L);
-    exec(db, "INSERT INTO guild_expedition_contrib(run_id,character_id,player_name,damage_dealt,"
+    executeSql(db, "INSERT INTO guild_expedition_contrib(run_id,character_id,player_name,damage_dealt,"
         + "clear_points,diamonds_awarded,updated_at) VALUES(" + unsettledRun + "," + memberA.id()
         + ",'BridgeMemberA',888888,8888,0,1000)");
 
@@ -255,7 +258,7 @@ public final class GuildSettlementBridgeRegression {
         new Packet(GuildExpeditionService.OP_MY_RANK_INFO, new byte[0]), rankOv);
     long boardPoints = ((Number) rankOv.get("TotalPoint")).longValue();
     String curWeek = GuildRankStore.currentWeekKey();
-    long expectedPoints = queryLong(db,
+    long expectedPoints = longOrZero(db,
         "SELECT COALESCE(SUM(c.clear_points),0) FROM guild_expedition_run r "
             + "JOIN guild_expedition_contrib c ON c.run_id=r.run_id "
             + "WHERE r.guild_id=" + guildId + " AND r.settled=1 AND r.week_key='" + curWeek + "'");
@@ -310,7 +313,7 @@ public final class GuildSettlementBridgeRegression {
         "replayed expedition bridge must not double-credit war points");
 
     // 2. Guild Boss battle bridge (idempotent replay)
-    exec(db, "UPDATE game_character SET gold=500000 WHERE id=" + master.id());
+    executeSql(db, "UPDATE game_character SET gold=500000 WHERE id=" + master.id());
     Map<String, Object> summonOv = new LinkedHashMap<>();
     GuildExpeditionService.handlePacket(
         dao, (int) master.id(), session,
@@ -336,7 +339,7 @@ public final class GuildSettlementBridgeRegression {
         session, "siege-battle-101", 101, true, List.of((int) master.id(), (int) memberA.id()), 35L, 50L);
     require(siegeFirst.ok() && !siegeFirst.duplicate() && siegeFirst.primaryValue() == 2L,
         "first siege bridge settlement succeeds for 2 attendees");
-    require(queryLong(db, "SELECT attack_win_count FROM guild_siege_stats WHERE guild_id=" + guildId) == 1L,
+    require(longOrZero(db, "SELECT attack_win_count FROM guild_siege_stats WHERE guild_id=" + guildId) == 1L,
         "siege bridge incremented attack_win_count to 1");
     require(GuildExpeditionService.readGuildTreasuryDia(db, guildId) == 100L,
         "siege bridge deposited 35 treasury dia (65 + 35 = 100)");
@@ -344,7 +347,7 @@ public final class GuildSettlementBridgeRegression {
     var siegeDup = handler.settleSiegeZoneBattle(
         session, "siege-battle-101", 101, true, List.of((int) master.id(), (int) memberA.id()), 35L, 50L);
     require(siegeDup.ok() && siegeDup.duplicate(), "replayed siege battleId returns duplicate=true");
-    require(queryLong(db, "SELECT attack_win_count FROM guild_siege_stats WHERE guild_id=" + guildId) == 1L,
+    require(longOrZero(db, "SELECT attack_win_count FROM guild_siege_stats WHERE guild_id=" + guildId) == 1L,
         "replayed siege bridge must not double-increment attack_win_count");
     require(GuildExpeditionService.readGuildTreasuryDia(db, guildId) == 100L,
         "replayed siege bridge must not double-deposit treasury");
@@ -381,6 +384,16 @@ public final class GuildSettlementBridgeRegression {
     var dep2 = GuildExpeditionService.depositTreasuryDiaIdempotent(dao, "treasury-tx-1", guildId, 50L, System.currentTimeMillis());
     require(dep1.ok() && !dep1.duplicate() && dep1.primaryValue() == 150L, "first treasury deposit -> 150");
     require(dep2.ok() && dep2.duplicate() && dep2.primaryValue() == 150L, "replayed treasury deposit -> 150");
+    require(GuildExpeditionService.depositGuildTreasuryDia(dao, guildId, Long.MAX_VALUE - 150L) == Long.MAX_VALUE,
+        "entire signed-integer treasury range is exact");
+    try {
+      GuildExpeditionService.depositTreasuryDiaIdempotent(dao, "over-limit", guildId, 1L, 100L);
+      throw new AssertionError("unrepresentable deposit was accepted");
+    } catch (P12WaveStateDao.BusinessRejectionException rejected) {
+      require("TREASURY_OVERFLOW".equals(rejected.getMessage()), "overflow has its own business reason");
+    }
+    require(longOrZero(db, "SELECT COUNT(*) FROM guild_settlement_idempotency WHERE settlement_id='TREASURY:over-limit'") == 0L,
+        "overflow must not reserve the settlement ID");
   }
 
   private static void createGuildTables(Database db) throws Exception {
@@ -427,19 +440,6 @@ public final class GuildSettlementBridgeRegression {
       ps.setLong(2, guildId);
       ps.setString(3, grade);
       ps.executeUpdate();
-    }
-  }
-
-  private static void exec(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute(sql);
-    }
-  }
-
-  private static long queryLong(Database db, String sql) throws Exception {
-    try (Connection conn = db.open(); Statement st = conn.createStatement();
-        ResultSet rs = st.executeQuery(sql)) {
-      return rs.next() ? rs.getLong(1) : 0L;
     }
   }
 

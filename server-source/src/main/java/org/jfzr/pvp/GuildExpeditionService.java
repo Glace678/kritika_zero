@@ -1111,61 +1111,20 @@ public final class GuildExpeditionService {
       throw new BusinessRejectionException("Invalid treasury deposit");
     }
     long now = System.currentTimeMillis();
-    long balance = dao.runAtomic(true, conn -> depositGuildTreasuryDiaAtomic(conn, guildId, amount, now));
+    long balance = dao.runAtomic(true, conn -> {
+      ensureSchema(conn);
+      return GuildTreasuryLedger.change(conn, guildId, amount, now);
+    });
     GuildSync.refreshGuild(dao.database(), guildId);
     return balance;
   }
 
-  private static long depositGuildTreasuryDiaAtomic(
-      Connection conn, int guildId, long amount, long nowMs) throws SQLException {
-    ensureSchema(conn);
-    long ts = nowMs > 0L ? nowMs : System.currentTimeMillis();
-    String sql = "INSERT INTO guild_treasury_dia(guild_id,balance,updated_at) VALUES(?,?,?) "
-        + "ON CONFLICT(guild_id) DO UPDATE SET balance=balance+excluded.balance, "
-        + "updated_at=excluded.updated_at";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setInt(1, guildId);
-      ps.setLong(2, amount);
-      ps.setLong(3, ts);
-      ps.executeUpdate();
-    }
-    return readTreasuryBalance(conn, guildId);
-  }
-
   public static long readGuildTreasuryDia(Database db, long guildId) {
-    if (db == null || guildId <= 0L) {
-      return 0L;
-    }
-    try (Connection conn = db.open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_treasury_dia")) {
-        return 0L;
-      }
-      return readTreasuryBalance(conn, guildId);
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to read guild treasury dia", failure);
-    }
+    return GuildTreasuryLedger.read(db, guildId);
   }
 
   public static long readMemberReceivedDia(Database db, long guildId, long characterId) {
-    if (db == null || guildId <= 0L || characterId <= 0L) {
-      return 0L;
-    }
-    try (Connection conn = db.open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_dia_distribution")) {
-        return 0L;
-      }
-      String sql = "SELECT COALESCE(SUM(amount),0) FROM guild_dia_distribution "
-          + "WHERE guild_id=? AND target_character_id=?";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, guildId);
-        ps.setLong(2, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          return rs.next() ? rs.getLong(1) : 0L;
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to read member received dia", failure);
-    }
+    return GuildTreasuryLedger.received(db, guildId, characterId);
   }
 
   public static boolean isValidAuthorityKey(int keyId) {
@@ -1274,14 +1233,13 @@ public final class GuildExpeditionService {
     if (!isGuildMember(conn, actor.guildId(), req.targetCharacterId())) {
       throw new BusinessRejectionException("TARGET_NOT_IN_GUILD");
     }
-    if (hasDistributionKey(conn, req.requestKey())) {
+    if (GuildTreasuryLedger.hasDistributionKey(conn, req.requestKey())) {
       throw new BusinessRejectionException("DUPLICATE_REQUEST");
     }
     long now = System.currentTimeMillis();
-    deductTreasuryDia(conn, actor.guildId(), req.amount(), now);
-    long treasuryAfter = readTreasuryBalance(conn, actor.guildId());
-    long targetDiaAfter = creditCharacterDia(conn, req.targetCharacterId(), req.amount());
-    recordDiaDistribution(conn, req.requestKey(), actor.guildId(), actorCharacterId,
+    long treasuryAfter = GuildTreasuryLedger.change(conn, actor.guildId(), -req.amount(), now);
+    long targetDiaAfter = GuildTreasuryLedger.creditCharacterDia(conn, req.targetCharacterId(), req.amount());
+    GuildTreasuryLedger.recordDiaDistribution(conn, req.requestKey(), actor.guildId(), actorCharacterId,
         req.targetCharacterId(), req.amount(), now);
     var ledger = new UnifiedGameLedgerRepository(
         conn, OP_GUILD_DISTRIBUTE_DIA, "guild:dia:dist:" + req.requestKey());
@@ -1385,84 +1343,6 @@ public final class GuildExpeditionService {
       try (ResultSet rs = ps.executeQuery()) {
         return rs.next();
       }
-    }
-  }
-
-  private static boolean hasDistributionKey(Connection conn, String requestKey) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT 1 FROM guild_dia_distribution WHERE request_key=?")) {
-      ps.setString(1, requestKey);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
-  private static void deductTreasuryDia(Connection conn, int guildId, long amount, long now)
-      throws SQLException {
-    String sql = "UPDATE guild_treasury_dia SET balance = balance - ?, updated_at = ? "
-        + "WHERE guild_id = ? AND balance >= ?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, amount);
-      ps.setLong(2, now);
-      ps.setInt(3, guildId);
-      ps.setLong(4, amount);
-      if (ps.executeUpdate() != 1) {
-        throw new BusinessRejectionException("INSUFFICIENT_DIA");
-      }
-    }
-  }
-
-  private static long readTreasuryBalance(Connection conn, long guildId) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT balance FROM guild_treasury_dia WHERE guild_id=?")) {
-      ps.setLong(1, guildId);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
-  }
-
-  private static long creditCharacterDia(Connection conn, int targetCharacterId, long amount)
-      throws SQLException {
-    if (!PvpMatchService.hasTable(conn, "game_character")) {
-      throw new BusinessRejectionException("TARGET_NOT_FOUND");
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "UPDATE game_character SET dia = dia + ? WHERE id = ? AND dia + ? <= 2147483647")) {
-      ps.setLong(1, amount);
-      ps.setInt(2, targetCharacterId);
-      ps.setLong(3, amount);
-      if (ps.executeUpdate() != 1) {
-        throw new BusinessRejectionException("TARGET_NOT_FOUND");
-      }
-    }
-    try (PreparedStatement ps = conn.prepareStatement(
-        "SELECT dia FROM game_character WHERE id = ?")) {
-      ps.setInt(1, targetCharacterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          throw new BusinessRejectionException("TARGET_NOT_FOUND");
-        }
-        return rs.getLong(1);
-      }
-    }
-  }
-
-  private static void recordDiaDistribution(
-      Connection conn, String requestKey, int guildId, int actorCharacterId,
-      int targetCharacterId, long amount, long now) throws SQLException {
-    String sql = "INSERT INTO guild_dia_distribution("
-        + "request_key,guild_id,actor_character_id,target_character_id,amount,created_at) "
-        + "VALUES(?,?,?,?,?,?)";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, requestKey);
-      ps.setInt(2, guildId);
-      ps.setInt(3, actorCharacterId);
-      ps.setInt(4, targetCharacterId);
-      ps.setLong(5, amount);
-      ps.setLong(6, now);
-      ps.executeUpdate();
     }
   }
 
@@ -3187,7 +3067,7 @@ public final class GuildExpeditionService {
         }
         BossBattleOutcome outcome = settleBossBattleAtomic(conn, guildId, characterId, damage, ts);
         if (treasuryDiaBonus > 0L) {
-          depositGuildTreasuryDiaAtomic(conn, guildId, treasuryDiaBonus, ts);
+          GuildTreasuryLedger.change(conn, guildId, treasuryDiaBonus, ts);
         }
         if (weeklyWarPointDelta > 0L) {
           String weekKey = RaidInstanceService.weekKey(Instant.ofEpochMilli(ts));
@@ -3240,7 +3120,7 @@ public final class GuildExpeditionService {
           recorded++;
         }
         if (treasuryDiaReward > 0L) {
-          depositGuildTreasuryDiaAtomic(conn, guildId, treasuryDiaReward, ts);
+          GuildTreasuryLedger.change(conn, guildId, treasuryDiaReward, ts);
         }
         return new CombatSettlementReceipt(
             true, false, battleId, "GUILD_SIEGE", guildId, 0, recorded, "OCCUPIED");
@@ -3343,7 +3223,7 @@ public final class GuildExpeditionService {
               conn, weekKey, guildId, share.characterId(), warPts, ts);
         }
         if (guildId > 0 && treasuryDiaBonus > 0L) {
-          depositGuildTreasuryDiaAtomic(conn, guildId, treasuryDiaBonus, ts);
+          GuildTreasuryLedger.change(conn, guildId, treasuryDiaBonus, ts);
         }
         return new CombatSettlementReceipt(
             true, false, settlementId, "GUILD_EXPEDITION", guildId,
@@ -3369,11 +3249,11 @@ public final class GuildExpeditionService {
     return dao.runAtomic(true, conn -> {
       ensureSchema(conn);
       if (!tryClaimSettlementId(conn, scopedId, "GUILD_TREASURY", guildId, 0, ts)) {
-        long currentBalance = readTreasuryBalance(conn, guildId);
+        long currentBalance = GuildTreasuryLedger.balance(conn, guildId);
         return new CombatSettlementReceipt(
             true, true, settlementId, "GUILD_TREASURY", guildId, 0, currentBalance, "DUPLICATE");
       }
-      long nextBalance = depositGuildTreasuryDiaAtomic(conn, guildId, amount, ts);
+      long nextBalance = GuildTreasuryLedger.change(conn, guildId, amount, ts);
       return new CombatSettlementReceipt(
           true, false, settlementId, "GUILD_TREASURY", guildId, 0, nextBalance, "DEPOSITED");
     });

@@ -1,17 +1,17 @@
 {
   "phase": 23,
-  "checkpoint": "CP061",
+  "checkpoint": "CP062",
   "status": "IN_PROGRESS_NOT_FINAL",
   "machine": "DESKTOP-A3D0FEB",
-  "utc": "2027-01-01T15:36:49.840006+00:00",
+  "utc": "2027-01-01T15:57:07.292962+00:00",
   "parents": {
-    "kritika_zero": "b7454693b1f3a77a2ada3e05cc7a9312b0ee5f71",
-    "kritika123": "181e0f57860f58d68da060664f0a429e69daf041"
+    "kritika_zero": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
+    "kritika123": "4a14d276a1c8e17dd847cdf6fda272a6f9e62ac3"
   },
   "previous_index": {
-    "server_commit": "b7454693b1f3a77a2ada3e05cc7a9312b0ee5f71",
+    "server_commit": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
     "path": "docs/PHASE23_EVIDENCE.json",
-    "sha256": "f44a0bd43b1f1906f682333da4428948ea9a73c629634997f3a0b5069acb81c5"
+    "sha256": "6d92d4bfafca333c4c9816f1d60bbeb6e04a67e53466d9b84be479115beba14c"
   },
   "immutable_baseline": {
     "path": "docs/PHASE23_BASELINE.json",
@@ -19,27 +19,595 @@
     "scope": "Frozen at CP021. Compatible startup measurements are separate from pristine baselines."
   },
   "raw_artifact_root": "D:\\KritikaWork\\p23-validation",
-  "scope": "Unify genuine 64/32-bit raid-contribution persistence; fix typed weekday omission from registered map tools; true normal three-pair cold/hot and three-pair real HUD trial with failed gates explicit.",
+  "scope": "Exact SQLite guild settlement; verified registered native map-schedule shape; two predeclared independent performance candidates rejected with three real same-machine paired groups.",
   "current": {
-    "M03_M04_M05_M06": {
-      "status": "Consolidated actual duplicate SQLite raid-contribution upserts, active-tick updates and alive-state truth, preserving 64-bit canonical vs separately capped 32-bit participation scores, team roster, healer and mechanic rules. Narrow reads no longer reinterpret 2147483664 as negative; an additional legitimate narrow contribution no longer subtracts previously earned points. Explicitly excludes untested foreign or unauthorized requests; no change to skill, balance or auth. Test fixtures that formerly attempted to advance past final phase 1 now legitimately enter 2 of 2; original failing run retained.",
-      "source_before": {
-        "main": {
-          "files": 1952,
-          "sloc": 477332,
-          "physical_lines": 539294,
-          "over_450_sloc": 133,
-          "ordered_count_list_sha256": "75238814d52ba84d9400865d014106fad4e597d526e5a5301b441b306c77324f"
+    "M03_M04_M05_M06_guild_treasury": {
+      "scope": "Real first-party GuildExpeditionService, ordinary public direct and idempotent settlement methods, two independent guilds, two simultaneous legitimate deposits. Owned isolated SQLite only and independent post-close integer storage/receipt checks. Legacy noninteger and two simulated storage faults stay distinct from real deployed player reports. Not a full tournament or network/HUD gate. No authentication settings or game-balance changes.",
+      "status": "One exact guild balance ledger for normal credit, idempotent settlement and authorized payouts. A MAX+1 sum may not turn into a SQLite REAL then be reported as a legitimate integer. Ignored/rewritten credits cannot survive as successful receipts. An already malformed noninteger balance is rejected without changing it; rollback and ordinary next retry use the same receipt. Normal prizes, costs, money supply, permission and protocol did not change. Independent post-close SQLite inspection, no player corpus or network acceptance claimed.",
+      "physical": {
+        "server-source/src/main/java/org/jfzr/pvp/GuildExpeditionService.java": [
+          3381,
+          3261
+        ],
+        "server-source/src/main/java/org/jfzr/pvp/GuildTreasuryLedger.java": 146,
+        "server-source/src/test/java/org/jfzr/game/GuildSettlementBridgeRegression.java": [
+          451,
+          451
+        ]
+      },
+      "normal_build": {
+        "parent": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
+        "stock_and_fresh_candidate": [
+          "9a6ac3c047b602e7995a27f62ec06b16c30103068a17b7da5be0dec5bc43d774",
+          "f9e355a5c15afa9bc6a365fc378ead16d3d270d2566d4758eb17dcc6cea84e11"
+        ],
+        "tracked_input_count": 1999,
+        "all_other_jar_members_identical": 5766,
+        "changed_members": [
+          "org/jfzr/pvp/GuildExpeditionService$ActorGuild.class",
+          "org/jfzr/pvp/GuildExpeditionService$DistributeDiaRequest.class",
+          "org/jfzr/pvp/GuildExpeditionService$GuildMemberContext.class",
+          "org/jfzr/pvp/GuildExpeditionService.class",
+          "org/jfzr/pvp/GuildTreasuryLedger.class"
+        ],
+        "unexpected": [],
+        "normal_build": "BUILD OK: 1952 sources, 5732 classes"
+      },
+      "staged": {
+        "scope": "Real first-party GuildExpeditionService, ordinary public direct and idempotent settlement methods, two independent guilds, two simultaneous legitimate deposits. Owned isolated SQLite only and independent post-close integer storage/receipt checks. Legacy noninteger and two simulated storage faults stay distinct from real deployed player reports. Not a full tournament or network/HUD gate. No authentication settings or game-balance changes.",
+        "mode": "stage",
+        "jars": {
+          "A": "9a6ac3c047b602e7995a27f62ec06b16c30103068a17b7da5be0dec5bc43d774",
+          "B": "f9e355a5c15afa9bc6a365fc378ead16d3d270d2566d4758eb17dcc6cea84e11"
         },
-        "test": {
-          "files": 1426,
-          "sloc": 513438,
-          "physical_lines": 576507,
-          "over_450_sloc": 251,
-          "ordered_count_list_sha256": "b34098e3dc7b629d2cdd818cbbdf4a271547ced9ab06698711e85c01dfbdc71a"
+        "rows": [
+          {
+            "case": "A-compile",
+            "exit": 0,
+            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "last": []
+          },
+          {
+            "case": "A-ordinary",
+            "exit": 0,
+            "sha": "adbd36e09c6dc133e17b24c44e5b84e0020fbd11ed08fa9cbe7a0d4cdae94a46",
+            "last": [
+              "23:52:04.043 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-ordinary.sqlite",
+              "23:52:04.139 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS ordinary"
+            ]
+          },
+          {
+            "case": "A-wide",
+            "exit": 1,
+            "sha": "d28f78f8da1ac9f24cae61ca422209d5a7d46709f822df289d4dc63dac7b3dd6",
+            "last": [
+              "23:52:05.033 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-wide.sqlite",
+              "23:52:05.116 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "Exception in thread \"main\" java.lang.AssertionError: accepted an unrepresentable sum",
+              "\tat TreasuryNormal.wide(TreasuryNormal.java:54)",
+              "\tat TreasuryNormal.main(TreasuryNormal.java:100)"
+            ]
+          },
+          {
+            "case": "A-ignored",
+            "exit": 1,
+            "sha": "a9a596f698cd99aace4ea2f0da3cd1a4d423447ea78e627f73add0cf3976f5d5",
+            "last": [
+              "23:52:05.957 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-ignored.sqlite",
+              "23:52:06.045 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "Exception in thread \"main\" java.lang.AssertionError: reported a credit that did not persist",
+              "\tat TreasuryNormal.failedWrite(TreasuryNormal.java:71)",
+              "\tat TreasuryNormal.main(TreasuryNormal.java:101)"
+            ]
+          },
+          {
+            "case": "A-rewritten",
+            "exit": 1,
+            "sha": "6facc7d71544e40b5cfb7e5c2eaa1032562e1f36920059f029461b29d9952885",
+            "last": [
+              "23:52:06.908 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-rewritten.sqlite",
+              "23:52:07.001 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "Exception in thread \"main\" java.lang.AssertionError: reported a credit that did not persist",
+              "\tat TreasuryNormal.failedWrite(TreasuryNormal.java:71)",
+              "\tat TreasuryNormal.main(TreasuryNormal.java:101)"
+            ]
+          },
+          {
+            "case": "A-noninteger",
+            "exit": 1,
+            "sha": "547fca6196bbf7a3ce03decfa9aa6d7cbca46b7672b09097ff1d6fc068b792c7",
+            "last": [
+              "23:52:07.873 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-A-noninteger.sqlite",
+              "23:52:07.962 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "Exception in thread \"main\" java.lang.AssertionError: truncated existing noninteger balance",
+              "\tat TreasuryNormal.nonInteger(TreasuryNormal.java:85)",
+              "\tat TreasuryNormal.main(TreasuryNormal.java:102)"
+            ]
+          },
+          {
+            "case": "B-compile",
+            "exit": 0,
+            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "last": []
+          },
+          {
+            "case": "B-ordinary",
+            "exit": 0,
+            "sha": "05b4d444dbf2d9f67b4e03e7707415dfc5d3361c64f2aadb190c077bfc8eb433",
+            "last": [
+              "23:52:10.080 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-ordinary.sqlite",
+              "23:52:10.172 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS ordinary"
+            ]
+          },
+          {
+            "case": "B-wide",
+            "exit": 0,
+            "sha": "45609fa371f246e953ea4ec9a341eb6db7bb02e7300f0bb83cb7895b37a70bc7",
+            "last": [
+              "23:52:11.046 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-wide.sqlite",
+              "23:52:11.135 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS wide"
+            ]
+          },
+          {
+            "case": "B-ignored",
+            "exit": 0,
+            "sha": "29397d9aeafb74eef7698dda950fc6930ff0d6bdda6e05fd6ad14c529a6122ee",
+            "last": [
+              "23:52:11.971 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-ignored.sqlite",
+              "23:52:12.056 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS ignored"
+            ]
+          },
+          {
+            "case": "B-rewritten",
+            "exit": 0,
+            "sha": "559c25826de564e8582f29c4b180672000065574d256e44c44e1405ff2699a6a",
+            "last": [
+              "23:52:12.927 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-rewritten.sqlite",
+              "23:52:13.000 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS rewritten"
+            ]
+          },
+          {
+            "case": "B-noninteger",
+            "exit": 0,
+            "sha": "66259f3e9dbe3693b699b47d3a9686529ba23a92a706f447a8f17af303927cb4",
+            "last": [
+              "23:52:13.834 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\stage-B-noninteger.sqlite",
+              "23:52:13.917 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS noninteger"
+            ]
+          }
+        ],
+        "states": {
+          "A": {
+            "ordinary": {
+              "treasury": [
+                [
+                  71,
+                  28,
+                  "integer",
+                  3000
+                ],
+                [
+                  72,
+                  19,
+                  "integer",
+                  1798818724262
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:left",
+                  71
+                ],
+                [
+                  "TREASURY:next",
+                  71
+                ],
+                [
+                  "TREASURY:right",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "wide": {
+              "treasury": [
+                [
+                  71,
+                  9.223372036854776e+18,
+                  "real",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:at",
+                  71
+                ],
+                [
+                  "TREASURY:near",
+                  71
+                ],
+                [
+                  "TREASURY:overflow",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "ignored": {
+              "treasury": [
+                [
+                  71,
+                  15,
+                  "integer",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:second",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "rewritten": {
+              "treasury": [
+                [
+                  71,
+                  22,
+                  "integer",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:second",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "noninteger": {
+              "treasury": [
+                [
+                  71,
+                  7.5,
+                  "real",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:initial",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            }
+          },
+          "B": {
+            "ordinary": {
+              "treasury": [
+                [
+                  71,
+                  28,
+                  "integer",
+                  3000
+                ],
+                [
+                  72,
+                  19,
+                  "integer",
+                  1798818730276
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:left",
+                  71
+                ],
+                [
+                  "TREASURY:next",
+                  71
+                ],
+                [
+                  "TREASURY:right",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "wide": {
+              "treasury": [
+                [
+                  71,
+                  9223372036854775807,
+                  "integer",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:at",
+                  71
+                ],
+                [
+                  "TREASURY:near",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "ignored": {
+              "treasury": [
+                [
+                  71,
+                  23,
+                  "integer",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:second",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "rewritten": {
+              "treasury": [
+                [
+                  71,
+                  23,
+                  "integer",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:second",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "noninteger": {
+              "treasury": [
+                [
+                  71,
+                  7.5,
+                  "real",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:initial",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            }
+          }
         }
       },
-      "source_now": {
+      "normal_live": {
+        "scope": "Real first-party GuildExpeditionService, ordinary public direct and idempotent settlement methods, two independent guilds, two simultaneous legitimate deposits. Owned isolated SQLite only and independent post-close integer storage/receipt checks. Legacy noninteger and two simulated storage faults stay distinct from real deployed player reports. Not a full tournament or network/HUD gate. No authentication settings or game-balance changes.",
+        "mode": "live",
+        "jars": {
+          "live": "f9e355a5c15afa9bc6a365fc378ead16d3d270d2566d4758eb17dcc6cea84e11"
+        },
+        "rows": [
+          {
+            "case": "live-compile",
+            "exit": 0,
+            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "last": []
+          },
+          {
+            "case": "live-ordinary",
+            "exit": 0,
+            "sha": "01738909eda1f356a9073180ecd7a14a88e7a8549067088860e5f54deeca1a9a",
+            "last": [
+              "23:53:48.859 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-ordinary.sqlite",
+              "23:53:48.940 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS ordinary"
+            ]
+          },
+          {
+            "case": "live-wide",
+            "exit": 0,
+            "sha": "b61606720159a255f665ad966a0aba38681d60dc3fc30983c72b3ed03a901056",
+            "last": [
+              "23:53:49.810 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-wide.sqlite",
+              "23:53:49.905 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS wide"
+            ]
+          },
+          {
+            "case": "live-ignored",
+            "exit": 0,
+            "sha": "3afcfa7b065ec9e0d26d6f316013699753f5a04adb5da758769f9b3434792af7",
+            "last": [
+              "23:53:50.756 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-ignored.sqlite",
+              "23:53:50.836 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS ignored"
+            ]
+          },
+          {
+            "case": "live-rewritten",
+            "exit": 0,
+            "sha": "cb203c06658d1146877d4797a2ae8d84c12efe2ed76cd979af4f0f4d1afcfafd",
+            "last": [
+              "23:53:51.704 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-rewritten.sqlite",
+              "23:53:51.788 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS rewritten"
+            ]
+          },
+          {
+            "case": "live-noninteger",
+            "exit": 0,
+            "sha": "812132ebc07f87a0b84637b52d2795316d2a1c603b45d4333d4bdb7e1475c444",
+            "last": [
+              "23:53:52.604 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp062-guild-treasury\\live-live-noninteger.sqlite",
+              "23:53:52.683 INFO  [main] o.jfzr.data.Database - schema 已应用",
+              "PASS noninteger"
+            ]
+          }
+        ],
+        "states": {
+          "live": {
+            "ordinary": {
+              "treasury": [
+                [
+                  71,
+                  28,
+                  "integer",
+                  3000
+                ],
+                [
+                  72,
+                  19,
+                  "integer",
+                  1798818829047
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:left",
+                  71
+                ],
+                [
+                  "TREASURY:next",
+                  71
+                ],
+                [
+                  "TREASURY:right",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "wide": {
+              "treasury": [
+                [
+                  71,
+                  9223372036854775807,
+                  "integer",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:at",
+                  71
+                ],
+                [
+                  "TREASURY:near",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "ignored": {
+              "treasury": [
+                [
+                  71,
+                  23,
+                  "integer",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:second",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "rewritten": {
+              "treasury": [
+                [
+                  71,
+                  23,
+                  "integer",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:second",
+                  71
+                ],
+                [
+                  "TREASURY:start",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            },
+            "noninteger": {
+              "treasury": [
+                [
+                  71,
+                  7.5,
+                  "real",
+                  3000
+                ]
+              ],
+              "settlements": [
+                [
+                  "TREASURY:initial",
+                  71
+                ]
+              ],
+              "integrity": "ok"
+            }
+          }
+        }
+      },
+      "source_before": {
         "main": {
           "files": 1951,
           "sloc": 477123,
@@ -55,1075 +623,436 @@
           "ordered_count_list_sha256": "e7c24c04d161b2f747ea858d2840e5a2f292e19ae79f94722c72de8d4b3b7bde"
         }
       },
-      "scope": "CP061 prospective working tree, frozen counter lexer and common physical Java paths; independent immutable-counter verification after commit. No mass renames, source substitution, or code/minification lines.",
-      "notes": "The two original eligibility algorithms remain separate. 64-bit canonical mechanic amounts, 32-bit alternate score ceiling, saturation, timestamps and eligible roster order are explicit; the narrower path reads full SQLite width and never discounts previously earned points. No profession/skill/reward/tier rebalance.",
-      "ordinary_fixture": "Observed stock fixture created max_phases=1/current_phase=1 and then tried to advance into a nonexistent next phase. Its three actual settlement setups now create a legitimate two-phase raid, enter phase 2 normally, and verify persisted progress=100. No production phase rule changed.",
-      "normal_build": "BUILD OK: 1951 sources, 5731 classes",
-      "stock_and_candidate_jars": [
-        "418e87b7670e67ce5a7f6c1bbc1b33e089934723dae1e105be471b96cb3909b0",
-        "9a6ac3c047b602e7995a27f62ec06b16c30103068a17b7da5be0dec5bc43d774"
-      ],
-      "other_equal_jar_members": 5756,
-      "staged": {
-        "mode": "staged2",
+      "source_now": {
+        "main": {
+          "files": 1952,
+          "sloc": 477143,
+          "physical_lines": 539082,
+          "over_450_sloc": 133,
+          "ordered_count_list_sha256": "e5939c9ff7165102965d1327ea72eaec232e5c5cb0cf73e16762d551f116c557"
+        },
+        "test": {
+          "files": 1426,
+          "sloc": 513466,
+          "physical_lines": 576536,
+          "over_450_sloc": 251,
+          "ordered_count_list_sha256": "70b7a83fe89096558039f44b41e455d4bbf0c35e097e761df8bb4e225056270c"
+        }
+      },
+      "limit": "M04/M05 not met. Original unchanged embedded guild sync suite compiled on both but fails on both at the online refresh assertion 0x3C2D. Its full suite is not green and no successful embedded or real TCP payout claimed from it. Investigate separately.",
+      "existing_suite": {
+        "scope": "Unmodified original normal guild skill/sync suite including the existing master-to-member 200-dia payout into an embedded first-party domain session; not TCP authentication, physical multiplayer or a new permission. Both old and new run independently.",
         "rows": [
           {
-            "case": "A-compile",
+            "side": "A",
+            "step": "compile",
             "exit": 0,
-            "last": [],
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            "last": []
           },
           {
-            "case": "A-ordinary",
-            "exit": 0,
-            "last": [
-              "23:30:50.244 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
-              "PASS owned contribution ordinary"
-            ],
-            "sha": "73a1d00563fee9bc77d44c15c535b73a5d8f4bbdfe77aaf13e940fcb482796df"
-          },
-          {
-            "case": "A-healers",
-            "exit": 0,
-            "last": [
-              "23:30:51.213 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp061-raid-contribution\\staged2-A\\healers.sqlite",
-              "PASS owned contribution healers"
-            ],
-            "sha": "94ae925b794e42cfbbbbd2b1b1f8c924d9570f89bd761035d60221b63dd7c04b"
-          },
-          {
-            "case": "A-legacy-healers",
-            "exit": 0,
-            "last": [
-              "23:30:53.112 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
-              "PASS owned contribution legacy-healers"
-            ],
-            "sha": "0135fd7bc671e05911031ca7a78d2c07d193b65d8d03d145ea4d7498f15d3e21"
-          },
-          {
-            "case": "A-wide-read",
+            "side": "A",
+            "step": "normal",
             "exit": 1,
             "last": [
-              "\tat org.jfzr.expansion.ContributionDiskCheck.check(ContributionDiskCheck.java:11)",
-              "\tat org.jfzr.expansion.ContributionDiskCheck.main(ContributionDiskCheck.java:51)"
-            ],
-            "sha": "4c1b8b8710bad63e56de406cea9bac08746bba5ce9a258384f18be5cd2f2cc81"
+              "\t... 27 common frames omitted",
+              "23:54:39.034 INFO  [main] o.j.game.GameContext - 关闭上下文",
+              "Exception in thread \"main\" java.lang.AssertionError: GuildSkillBonusCostSyncRegression failed: 0x3C2D pushes GuildSync refresh to online member",
+              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.check(GuildSkillBonusCostSyncRegression.java:439)",
+              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.verifyOnlineSyncPushAndBossPointRefresh(GuildSkillBonusCostSyncRegression.java:189)",
+              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.main(GuildSkillBonusCostSyncRegression.java:41)"
+            ]
           },
           {
-            "case": "A-wide-write",
+            "side": "B",
+            "step": "compile",
+            "exit": 0,
+            "last": []
+          },
+          {
+            "side": "B",
+            "step": "normal",
             "exit": 1,
             "last": [
-              "\tat org.jfzr.expansion.ContributionDiskCheck.check(ContributionDiskCheck.java:11)",
-              "\tat org.jfzr.expansion.ContributionDiskCheck.main(ContributionDiskCheck.java:55)"
-            ],
-            "sha": "5fbecae9e6a1125ec213cb6e51389ab661b845f839faf5e52588a9e14bda62cf"
-          },
-          {
-            "case": "B-compile",
-            "exit": 0,
-            "last": [],
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-          },
-          {
-            "case": "B-ordinary",
-            "exit": 0,
-            "last": [
-              "23:30:57.621 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
-              "PASS owned contribution ordinary"
-            ],
-            "sha": "598e101bc8f7898b9673081b52d7bea368ca889090b1fa9de5b59383e27cd518"
-          },
-          {
-            "case": "B-healers",
-            "exit": 0,
-            "last": [
-              "23:30:58.514 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp061-raid-contribution\\staged2-B\\healers.sqlite",
-              "PASS owned contribution healers"
-            ],
-            "sha": "a0dc4112ad2fa33c9e1bbb64412a1dbbec2bdf757544c9d2edfa07b7421aa817"
-          },
-          {
-            "case": "B-legacy-healers",
-            "exit": 0,
-            "last": [
-              "23:31:00.394 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
-              "PASS owned contribution legacy-healers"
-            ],
-            "sha": "05612f9b48092e95abf7b70f3688d521aee307c8493d49a40723d1e4c2eb4a1d"
-          },
-          {
-            "case": "B-wide-read",
-            "exit": 0,
-            "last": [
-              "23:31:01.620 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp061-raid-contribution\\staged2-B\\wide-read.sqlite",
-              "PASS owned contribution wide-read"
-            ],
-            "sha": "10a40b2f6a2d5b5a928d0e524ca3cbc012f2e6936f8a10d500ba15a7a580ffc5"
-          },
-          {
-            "case": "B-wide-write",
-            "exit": 0,
-            "last": [
-              "23:31:02.523 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp061-raid-contribution\\staged2-B\\wide-write.sqlite",
-              "PASS owned contribution wide-write"
-            ],
-            "sha": "5f9942740663d63c1e044153a15ca54c1964e513e6a25ee2e54636c5415aa691"
-          }
-        ],
-        "states": {
-          "A": {
-            "ordinary": [
-              [
-                7,
-                23,
-                9223372036854775807,
-                960,
-                2147483647,
-                7,
-                "integer",
-                "integer"
-              ],
-              [
-                11,
-                93,
-                0,
-                0,
-                77,
-                1,
-                "integer",
-                "integer"
-              ]
-            ],
-            "wide-read": [
-              [
-                7,
-                23,
-                0,
-                0,
-                2147483664,
-                1,
-                "integer",
-                "integer"
-              ]
-            ],
-            "wide-write": [
-              [
-                7,
-                23,
-                0,
-                0,
-                2147483647,
-                2,
-                "integer",
-                "integer"
-              ]
-            ]
-          },
-          "B": {
-            "ordinary": [
-              [
-                7,
-                23,
-                9223372036854775807,
-                960,
-                2147483647,
-                7,
-                "integer",
-                "integer"
-              ],
-              [
-                11,
-                93,
-                0,
-                0,
-                77,
-                1,
-                "integer",
-                "integer"
-              ]
-            ],
-            "wide-read": [
-              [
-                7,
-                23,
-                0,
-                0,
-                2147483664,
-                1,
-                "integer",
-                "integer"
-              ]
-            ],
-            "wide-write": [
-              [
-                7,
-                23,
-                0,
-                0,
-                2147483664,
-                2,
-                "integer",
-                "integer"
-              ]
+              "\t... 27 common frames omitted",
+              "23:54:41.744 INFO  [main] o.j.game.GameContext - 关闭上下文",
+              "Exception in thread \"main\" java.lang.AssertionError: GuildSkillBonusCostSyncRegression failed: 0x3C2D pushes GuildSync refresh to online member",
+              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.check(GuildSkillBonusCostSyncRegression.java:439)",
+              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.verifyOnlineSyncPushAndBossPointRefresh(GuildSkillBonusCostSyncRegression.java:189)",
+              "\tat org.jfzr.game.GuildSkillBonusCostSyncRegression.main(GuildSkillBonusCostSyncRegression.java:41)"
             ]
           }
-        },
-        "jars": [
-          "418e87b7670e67ce5a7f6c1bbc1b33e089934723dae1e105be471b96cb3909b0",
-          "9a6ac3c047b602e7995a27f62ec06b16c30103068a17b7da5be0dec5bc43d774"
-        ],
-        "scope": "Own SQLite. Positive role contribution, full-bag alternate delivery and idempotent normal claim for both historical policies; live/dead HP game state, empty and ordinary values. Both variants retain their scoring formulas. Cross-width old-red new-green checked twice: narrow read previously became negative; narrow write removed legitimately accrued points. Selected original positive methods only; not every original full suite or TCP."
-      },
-      "live": {
-        "mode": "live2",
-        "rows": [
-          {
-            "case": "normal-build",
-            "exit": 0,
-            "last": [
-              "BUILD OK: 1951 sources, 5731 classes",
-              "D:\\KritikaWork\\p23-validation\\cp061-raid-contribution\\live-build-m28viioz\\server.jar"
-            ],
-            "sha": "8df78cbe21442777df973f2a8a3ec99331365ac0a50b61fd9b615e401b95e9f5"
-          },
-          {
-            "case": "live-compile",
-            "exit": 0,
-            "last": [],
-            "sha": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-          },
-          {
-            "case": "live-ordinary",
-            "exit": 0,
-            "last": [
-              "23:31:45.649 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
-              "PASS owned contribution ordinary"
-            ],
-            "sha": "aa3e6dc42ef2ae43a90cb8c7bf96191288738d02bc721ac65013f4f9dd4f0775"
-          },
-          {
-            "case": "live-healers",
-            "exit": 0,
-            "last": [
-              "23:31:46.573 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp061-raid-contribution\\live2-live\\healers.sqlite",
-              "PASS owned contribution healers"
-            ],
-            "sha": "963cbe496199734f4bbac7c955a35c49cdf8c6acf40281bcabc16f5828aa2ac3"
-          },
-          {
-            "case": "live-legacy-healers",
-            "exit": 0,
-            "last": [
-              "23:31:48.552 INFO  [main] o.j.p.LoadingGate - [loading-gate] Discarded 0 old-role packets: character switch",
-              "PASS owned contribution legacy-healers"
-            ],
-            "sha": "cdbe7ad3bd2bb7124cf7bbdb66ffc76d554df820cb2535a9993c9170b6f30370"
-          },
-          {
-            "case": "live-wide-read",
-            "exit": 0,
-            "last": [
-              "23:31:49.794 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp061-raid-contribution\\live2-live\\wide-read.sqlite",
-              "PASS owned contribution wide-read"
-            ],
-            "sha": "b6c7e8ef37e5633c8874ed584e5d0e85cee02d73db2cd2b574464b386c5cd319"
-          },
-          {
-            "case": "live-wide-write",
-            "exit": 0,
-            "last": [
-              "23:31:50.665 INFO  [main] o.jfzr.data.Database - SQLite 就绪: D:\\KritikaWork\\p23-validation\\cp061-raid-contribution\\live2-live\\wide-write.sqlite",
-              "PASS owned contribution wide-write"
-            ],
-            "sha": "41b9cdbbda0f1f5ce20de849acc54e122827ca81e2f0ea349d5376572fbe6b1a"
-          }
-        ],
-        "states": {
-          "live": {
-            "ordinary": [
-              [
-                7,
-                23,
-                9223372036854775807,
-                960,
-                2147483647,
-                7,
-                "integer",
-                "integer"
-              ],
-              [
-                11,
-                93,
-                0,
-                0,
-                77,
-                1,
-                "integer",
-                "integer"
-              ]
-            ],
-            "wide-read": [
-              [
-                7,
-                23,
-                0,
-                0,
-                2147483664,
-                1,
-                "integer",
-                "integer"
-              ]
-            ],
-            "wide-write": [
-              [
-                7,
-                23,
-                0,
-                0,
-                2147483664,
-                2,
-                "integer",
-                "integer"
-              ]
-            ]
-          }
-        },
-        "jars": [
-          "418e87b7670e67ce5a7f6c1bbc1b33e089934723dae1e105be471b96cb3909b0",
-          "9a6ac3c047b602e7995a27f62ec06b16c30103068a17b7da5be0dec5bc43d774"
-        ],
-        "scope": "Own SQLite. Positive role contribution, full-bag alternate delivery and idempotent normal claim for both historical policies; live/dead HP game state, empty and ordinary values. Both variants retain their scoring formulas. Cross-width old-red new-green checked twice: narrow read previously became negative; narrow write removed legitimately accrued points. Selected original positive methods only; not every original full suite or TCP."
-      },
-      "not_acceptance": "M04 remains >357265 and M05 >201320 and >180 files; two concrete database defects, not all 30-pillar or M03 closure."
+        ]
+      }
     },
-    "owned_map_schedule_command": {
-      "status": "Stop dropping one bad weekday from an otherwise valid map repeat. Old normal CLI published an incomplete six-day calendar; new version refuses the entire invalid row and publishes nothing. No changes to real 34 rows, order, bytes, lighting or game balance. Checked both production input forms and a smaller valid ordered weekday set. Isolated invalid sources clearly distinguished from intact real data.",
+    "owned_registered_map_schedule": {
+      "status": "Existing CLI identifies the real declared root and arrays before reading the registered map schedule. A neighboring original XML under the expected name previously published empty data as valid. This and six other invalid table/list/member cases fail without publishing; an explicitly declared empty table remains a valid empty calendar. The actual registered directory and digest-pinned archive stay byte-identical on 34 rows.",
       "staged": {
-        "scope": "Normal registered and digest-pinned archive inputs; same independently checked original 34 conditions, 15 stage/sector pairs and 34 distinct map refs byte-for-byte. Four isolated, clearly synthetic source variants only for weekday contract; never rewrote original XML. Stock discards one mis-typed day and publishes an incomplete schedule; candidate rejects before publishing. Valid subset order preserved. No original map/game/lighting/precedence inferred.",
+        "scope": "Existing real first-party CLI on unchanged directory/verified archive. Registered wrong adjacent original MapRenderQuestInfo bytes under the expected input name are differentiated from a correctly declared empty MapRenderTimeInfo. Six isolated shape variants and actual intact data; no source edits or third-party client, no guessed rendering.",
         "rows": [
           {
+            "case": "actual",
             "side": "A",
-            "case": "registered",
             "exit": 0,
             "published": true,
+            "rows": 34,
             "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
           },
           {
-            "side": "A",
             "case": "archive",
+            "side": "A",
             "exit": 0,
             "published": true,
+            "rows": 34,
             "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
           },
           {
+            "case": "wrong-real-table",
             "side": "A",
-            "case": "ordered-subset",
             "exit": 0,
             "published": true,
-            "sha256": "69d289ef3af2892ce4ad2fecb859799d574d46ab9770672d77f5840440d10d3f"
+            "rows": 0,
+            "sha256": "30d77dec20a6a0ff8c7a437ca567fb82ca21e95db1f660ce7634799db6262f3d"
           },
           {
+            "case": "empty-correct",
             "side": "A",
-            "case": "mixed-type",
             "exit": 0,
             "published": true,
-            "sha256": "f4d846adc83e096e47eb3c62eb1205f8253261e170c750fd543f7374333ae09e"
+            "rows": 0,
+            "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
           },
           {
+            "case": "duplicate-root-list",
             "side": "A",
-            "case": "unknown-day",
-            "exit": 1,
-            "published": false,
-            "sha256": null
+            "exit": 0,
+            "published": true,
+            "rows": 34,
+            "sha256": "001ef1b04b70e758244b7a03d1ff52a8ad27f7f540a2c2894f5ebf2c33569516"
           },
           {
+            "case": "wrong-list-type",
             "side": "A",
-            "case": "no-day",
-            "exit": 1,
-            "published": false,
-            "sha256": null
+            "exit": 0,
+            "published": true,
+            "rows": 34,
+            "sha256": "32786d7fa8e30e3c552a0816c4fd653029fd0f1a99097adaf142430248d6b69a"
           },
           {
+            "case": "unknown-member",
+            "side": "A",
+            "exit": 0,
+            "published": true,
+            "rows": 34,
+            "sha256": "7fa4ddf524e06f09c7278433cb9b036e769699d7550d2bd62c781a5bd28c57fa"
+          },
+          {
+            "case": "missing-sector-list",
+            "side": "A",
+            "exit": 0,
+            "published": true,
+            "rows": 32,
+            "sha256": "0e6988f8145fa7b3a3b180955ce8632bbb32892db627a7a533eaec0a0b04429d"
+          },
+          {
+            "case": "missing-condition-list",
+            "side": "A",
+            "exit": 0,
+            "published": true,
+            "rows": 33,
+            "sha256": "8d56350c12ed3f795fb11bed6b70f721f5136c572e537dc0cde126cab50ebfc0"
+          },
+          {
+            "case": "unknown-weekday-element",
+            "side": "A",
+            "exit": 0,
+            "published": true,
+            "rows": 34,
+            "sha256": "3a28f8cb82a9890490613a0ed73657b921e2c9bdfda023f35c2e9be2a8d59a1b"
+          },
+          {
+            "case": "actual",
             "side": "B",
-            "case": "registered",
             "exit": 0,
             "published": true,
+            "rows": 34,
             "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
           },
           {
-            "side": "B",
             "case": "archive",
+            "side": "B",
             "exit": 0,
             "published": true,
+            "rows": 34,
             "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
           },
           {
+            "case": "wrong-real-table",
             "side": "B",
-            "case": "ordered-subset",
+            "exit": 1,
+            "published": false
+          },
+          {
+            "case": "empty-correct",
+            "side": "B",
             "exit": 0,
             "published": true,
-            "sha256": "69d289ef3af2892ce4ad2fecb859799d574d46ab9770672d77f5840440d10d3f"
+            "rows": 0,
+            "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
           },
           {
+            "case": "duplicate-root-list",
             "side": "B",
-            "case": "mixed-type",
             "exit": 1,
-            "published": false,
-            "sha256": null
+            "published": false
           },
           {
+            "case": "wrong-list-type",
             "side": "B",
-            "case": "unknown-day",
             "exit": 1,
-            "published": false,
-            "sha256": null
+            "published": false
           },
           {
+            "case": "unknown-member",
             "side": "B",
-            "case": "no-day",
             "exit": 1,
-            "published": false,
-            "sha256": null
+            "published": false
+          },
+          {
+            "case": "missing-sector-list",
+            "side": "B",
+            "exit": 1,
+            "published": false
+          },
+          {
+            "case": "missing-condition-list",
+            "side": "B",
+            "exit": 1,
+            "published": false
+          },
+          {
+            "case": "unknown-weekday-element",
+            "side": "B",
+            "exit": 1,
+            "published": false
           }
         ],
-        "before": "62fdcb919238ddef1c6a0dfaee441515f6aaff88cc1bd87c47309cfdad0bab85",
-        "after": "52f350cebf2536158ff5f58923260e707f2f092a36e2e212aa9a4d1914b73d08",
-        "verified_original_source_after": {
+        "source_unchanged": {
           "DBList.xml": "f945c5e7502c987f01f3d60ecde2911667728c14ba41bee1e7014e4b03aaeb3e",
-          "MapRenderTimeInfo.xml": "75959660bf02ec8e2b18b94ad6a3baa41eeae29b78b39476b0e5ecf81a17ed06"
+          "MapRenderTimeInfo.xml": "75959660bf02ec8e2b18b94ad6a3baa41eeae29b78b39476b0e5ecf81a17ed06",
+          "MapRenderQuestInfo.xml": "e3dc4aa03bb2df559ba3daa5787f7f370a39cb8196f63db942c720c6b6e8185b"
         }
       },
       "live": {
-        "scope": "Normal registered and digest-pinned archive inputs; same independently checked original 34 conditions, 15 stage/sector pairs and 34 distinct map refs byte-for-byte. Four isolated, clearly synthetic source variants only for weekday contract; never rewrote original XML. Stock discards one mis-typed day and publishes an incomplete schedule; candidate rejects before publishing. Valid subset order preserved. No original map/game/lighting/precedence inferred.",
+        "scope": "Existing real first-party CLI on unchanged directory/verified archive. Registered wrong adjacent original MapRenderQuestInfo bytes under the expected input name are differentiated from a correctly declared empty MapRenderTimeInfo. Six isolated shape variants and actual intact data; no source edits or third-party client, no guessed rendering.",
         "rows": [
           {
+            "case": "actual",
             "side": "live",
-            "case": "registered",
             "exit": 0,
             "published": true,
+            "rows": 34,
             "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
           },
           {
-            "side": "live",
             "case": "archive",
+            "side": "live",
             "exit": 0,
             "published": true,
+            "rows": 34,
             "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
           },
           {
+            "case": "wrong-real-table",
             "side": "live",
-            "case": "ordered-subset",
+            "exit": 1,
+            "published": false
+          },
+          {
+            "case": "empty-correct",
+            "side": "live",
             "exit": 0,
             "published": true,
-            "sha256": "69d289ef3af2892ce4ad2fecb859799d574d46ab9770672d77f5840440d10d3f"
+            "rows": 0,
+            "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
           },
           {
+            "case": "duplicate-root-list",
             "side": "live",
-            "case": "mixed-type",
             "exit": 1,
-            "published": false,
-            "sha256": null
+            "published": false
           },
           {
+            "case": "wrong-list-type",
             "side": "live",
-            "case": "unknown-day",
             "exit": 1,
-            "published": false,
-            "sha256": null
+            "published": false
           },
           {
+            "case": "unknown-member",
             "side": "live",
-            "case": "no-day",
             "exit": 1,
-            "published": false,
-            "sha256": null
+            "published": false
+          },
+          {
+            "case": "missing-sector-list",
+            "side": "live",
+            "exit": 1,
+            "published": false
+          },
+          {
+            "case": "missing-condition-list",
+            "side": "live",
+            "exit": 1,
+            "published": false
+          },
+          {
+            "case": "unknown-weekday-element",
+            "side": "live",
+            "exit": 1,
+            "published": false
           }
         ],
-        "before": "62fdcb919238ddef1c6a0dfaee441515f6aaff88cc1bd87c47309cfdad0bab85",
-        "after": "52f350cebf2536158ff5f58923260e707f2f092a36e2e212aa9a4d1914b73d08",
-        "verified_original_source_after": {
+        "source_unchanged": {
           "DBList.xml": "f945c5e7502c987f01f3d60ecde2911667728c14ba41bee1e7014e4b03aaeb3e",
-          "MapRenderTimeInfo.xml": "75959660bf02ec8e2b18b94ad6a3baa41eeae29b78b39476b0e5ecf81a17ed06"
+          "MapRenderTimeInfo.xml": "75959660bf02ec8e2b18b94ad6a3baa41eeae29b78b39476b0e5ecf81a17ed06",
+          "MapRenderQuestInfo.xml": "e3dc4aa03bb2df559ba3daa5787f7f370a39cb8196f63db942c720c6b6e8185b"
         }
       }
     },
-    "M10_M11_M12_startup": {
-      "status": "New normal first-party Windows command launches and stops on six isolated stations, identical supplied source+seed, all owned pids and three-port connections. Compare compatible historical main (six Stage declarations only) vs frozen CP059 jar, not pristine main or CP060-061 source changes. M10 warm 3.077771s misses <1.8; M11 launcher cold -24.4% misses 40%; M12 early idle only, no five-minute/ten authenticated roles. All 12 emit five runtime markers; three undocumented historic supplements cannot be inferred. Original initial aborted series remains separate.",
-      "paired_coverage": {
-        "scope": "Fresh contemporary compatible historical main (six Stage declarations only) against CP059 production, full named immutable 4653 XML/1944 Lua +137 native SDB, same source and seed hashes before/after; no pristine stock / CPU optimization attribution. Exact actual normal cmd+Java clocks. 3 alternating pairs; all original warm database histories retained. RSS represents 30-40 second empty server only, not M12. Program logs distinguish whether catalogs print on each warm or only after original first seed.",
-        "cold_warm_pairs": 3,
-        "compare_order": [
-          "AB",
-          "BA",
-          "AB"
-        ],
-        "normal_launches": 12,
-        "actual_socket_connects": 36,
-        "all_stopped_cleanly": true,
-        "catalog_logs_by_marker": {
-          "original_blessing_rows": 12,
-          "original_base_launch_rows": 12,
-          "stage_catalog": 12,
-          "quest_catalog": 12,
-          "product_catalog": 12
+    "M13_normal_clean_compile": {
+      "status": "Six fresh actual whole source builds (three same-PC pairs) on the normal unmodified CP061 javac compiler route; experiment only changes the private candidate compiler JVM collector. Exact manifest and all 5769 decompressed members plus the stock javac diagnostic notes match. Time improves 3.14%, below 5%; both peak memory indicators worsen materially. Reject, no runtime or production build setting changed. Not pristine main or an M13 pass. Three initial private rehearsals remain separate.",
+      "raw": "cp062-compiler-actual/run.json",
+      "medians": {
+        "stock": {
+          "elapsed_s": 32.231296,
+          "peak_tree_RSS_B": 815460352,
+          "peak_tree_private_B": 838262784
         },
-        "all_catalog_markers": true,
-        "normal_source_counts": {
-          "ordered_path_size_sha256": "7c1b3bcf2f12b3fdfa68b69cb340589e2a1dc6f3791abae23e298bcd1203f90c",
-          "bytes": 2192495879,
-          "files": 6597,
-          "xml": 4653,
-          "lua": 1944
+        "candidate": {
+          "elapsed_s": 31.217837,
+          "peak_tree_RSS_B": 1150681088,
+          "peak_tree_private_B": 1518247936
+        }
+      },
+      "pair_wins": 3,
+      "eligible": false,
+      "compared_parent": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe"
+    },
+    "M19_G19_complete_native": {
+      "status": "Genuine normal native 64 labels × two rooms × 144 frames in 3×8 independent fresh process pairs; original registered regression and 384 public sorted/shuffled/reversed shapes exact. Only clamp+slot locality is considered, without moving work out of the timed entry, warming/skipping frame 0 or changing geometry. Median group P95 5450→5800ns; 19→19 spikes across 24 runs per side; zero of three group P95 wins. Reject, existing production archive/header unchanged; not a 0/288 acceptance.",
+      "raw": "cp062-caption-pairs/result.json",
+      "native_cases": {
+        "A": {
+          "original_registered": "pass",
+          "public_sorted_shuffled_descending_shapes": 384,
+          "public_geometry_bytes": 6057976,
+          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
+          "formal_exe_sha": "ab568279d591d833455cb8327d0a3091a46952ec3fbd367e9abc8466ecabc46e"
         },
-        "native_sdb": {
-          "files": 137,
-          "bytes": 417059840,
-          "ordered_path_size_sha256": "a8764091a8a689a88b267c54228b73acd59e45970e0ba174bcb9dd4d1fab48be",
-          "required": {
-            "SkillList": "246d338de2717b51aeccf99838c2b83022e1750572e2649138c2d806c337f0a9",
-            "ActionList": "f8e393765a28d2d94e0c739aa58d7e9f7174d9286f3f3e8b2ee8b37a64aaf0fc",
-            "BuffList": "75deb44e472150f8369a35bbecc602dc463398659598bb5ba9d1fbcdf7564cb1",
-            "StatusDeltaInfo": "3407a44ed4720b724b408d23b0156651d2606d14951872e6f103923497b1235c",
-            "ProjectileList": "9009a5e84a0811fed97c1dd72a47187ebefff9a35e42b13a0de19b48d3266763",
-            "BuffFloorInfo": "9c75ed3d27c4d0221d5fe96c8dadda1ff36aa5d2833c617cacf408c324016a3a",
-            "StageList": "17cc9b873a66e3b077032dbc8ec0ee1be299949599923b95e8e2afc29889826e"
-          }
-        },
-        "other_frozen_resource_files": {
-          "Common\\Database\\FontConfig.txt": {
-            "bytes": 30634106,
-            "sha256": "69c87a113450f830e90b937b2172aa68b8d4ad57364b3f1c39991dab5cddb33c"
-          },
-          "Common\\Database\\FontConfig_zh-Hans.txt": {
-            "bytes": 35528943,
-            "sha256": "9f1dc8c1c6980110180caaf0334969329fd8964a6ca3dd43f439c024f8516a07"
-          }
-        },
-        "seed": {
-          "sha": "516ad6e8adaeea3915b07efa342b8e72a8ed92acb353877ca7ac20cfa258c232",
-          "bytes": 914968576,
-          "initial": {
-            "ItemInfo": 98796,
-            "SellItem": 5588,
-            "Quest": 3247,
-            "Npc": 4976,
-            "game_character": 0,
-            "account": 0,
-            "character_inventory": 0,
-            "gameplay_import_state": 0,
-            "quest_rule_definition": 2067,
-            "quick_check": "ok"
-          }
-        },
-        "medians": {
+        "B": {
+          "original_registered": "pass",
+          "public_sorted_shuffled_descending_shapes": 384,
+          "public_geometry_bytes": 6057976,
+          "public_geometry_sha": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb",
+          "formal_exe_sha": "b6fd090810f51b096569148260bf33a4b95a1ec0cdd89c8ab02dffcf7cb18776"
+        }
+      },
+      "groups": {
+        "1": {
           "A": {
-            "cold": {
-              "launcher_to_ports_s": 18.680807,
-              "java_to_ports_s": 18.408877
-            },
-            "warm": {
-              "launcher_to_ports_s": 3.734132,
-              "java_to_ports_s": 3.450434,
-              "early_idle_median_mib": 383.10546875
-            }
+            "p95_median": 5350.0,
+            "spikes": 9
           },
           "B": {
-            "cold": {
-              "launcher_to_ports_s": 14.118431,
-              "java_to_ports_s": 13.832111
-            },
-            "warm": {
-              "launcher_to_ports_s": 3.077771,
-              "java_to_ports_s": 2.810075,
-              "early_idle_median_mib": 348.18359375
-            }
+            "p95_median": 5800.0,
+            "spikes": 7
           }
         },
-        "eligible_M10_cmd_under_1_8_s": false,
-        "caveat": "Matching of named data files is not proof that any unprovided supplement, hardware, authenticated role or original 3D game was measured. The earlier partial series is excluded.",
-        "rows": [
-          {
-            "pair": 1,
-            "release": "A",
-            "mode": "cold",
-            "pid": 29396,
-            "java_to_ports_s": 18.408877,
-            "cmd_to_ports_s": 18.680807,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\1-A\\cold-proof\\server.log",
-            "server_log_sha": "198a7b2833106c15d7aeae4310ac1395d0f71a941884a793d992e2d9c3fa709e",
-            "launcher_log_sha": "e5338799ce36727d991ec672c0f3e27767058e832aaf5ba9fe0afaaf3c8d6a4d",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
+        "2": {
+          "A": {
+            "p95_median": 5450.0,
+            "spikes": 5
           },
-          {
-            "pair": 1,
-            "release": "A",
-            "mode": "warm",
-            "pid": 24480,
-            "java_to_ports_s": 3.420901,
-            "cmd_to_ports_s": 3.687437,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\1-A\\warm-proof\\server.log",
-            "server_log_sha": "b5493e5e034d2c6d60cbb59162c70c713203915fd053515832f642f0d2eb2155",
-            "launcher_log_sha": "3fa6369801446259056265b33fc9f1ccbc301df6dec598c393aeae7acb5faf2b",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 1,
-            "release": "B",
-            "mode": "cold",
-            "pid": 29316,
-            "java_to_ports_s": 13.426899,
-            "cmd_to_ports_s": 13.68901,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\1-B\\cold-proof\\server.log",
-            "server_log_sha": "60acfd34fed666ed2e036e061582bec38b106b189f8e11fed84ad56a261e8597",
-            "launcher_log_sha": "4ab18a8ece5178921a1d808f74280a602eba212475bfb2243757443a563839e8",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 1,
-            "release": "B",
-            "mode": "warm",
-            "pid": 20052,
-            "java_to_ports_s": 2.707155,
-            "cmd_to_ports_s": 2.957214,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\1-B\\warm-proof\\server.log",
-            "server_log_sha": "6d98f15cd2c63f2e6f948d98caa48307277c7a1404fbb439179f70a534e75228",
-            "launcher_log_sha": "f4a1e5324e76953b20238d789d7f1407c41ac9a6d597c05ec37c7af97f7c0847",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 2,
-            "release": "B",
-            "mode": "cold",
-            "pid": 27692,
-            "java_to_ports_s": 13.832111,
-            "cmd_to_ports_s": 14.118431,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\2-B\\cold-proof\\server.log",
-            "server_log_sha": "87a377c94b5d84132bfa7e5f9681aad1e5827f58d44a6c7e66d182649302cd8f",
-            "launcher_log_sha": "a9108cf5a61192c7c54f6d605600d94ae5fb363a5152008cbab0f7fec28e291e",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 2,
-            "release": "B",
-            "mode": "warm",
-            "pid": 26128,
-            "java_to_ports_s": 2.896728,
-            "cmd_to_ports_s": 3.171464,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\2-B\\warm-proof\\server.log",
-            "server_log_sha": "8b7bcbb463776e9cdc8bd5dd94b93f8a8e33fc6767fd55f7dd583106efc1a7b2",
-            "launcher_log_sha": "0456d07264de301ce22cbb50ae8926044273148af86266997562d033ab42fee1",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 2,
-            "release": "A",
-            "mode": "cold",
-            "pid": 29280,
-            "java_to_ports_s": 18.752658,
-            "cmd_to_ports_s": 19.043469,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\2-A\\cold-proof\\server.log",
-            "server_log_sha": "f04caf0966a70a356092ec6b2e27cbe665f4c1f05facac09063f3b92badbb907",
-            "launcher_log_sha": "d882250675341fddaf10337d2833b69de2c8a56835d5d6b9dd4853415ac7fa10",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 2,
-            "release": "A",
-            "mode": "warm",
-            "pid": 22632,
-            "java_to_ports_s": 3.623828,
-            "cmd_to_ports_s": 3.88897,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\2-A\\warm-proof\\server.log",
-            "server_log_sha": "3aabf87909eff3337853760c528a6d4f49479dd57d2215556f9098f527353783",
-            "launcher_log_sha": "831b5caa12ac75f529f0b5b5ce95dcb6e2b30699db3e04c2d336530e91b5efad",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 3,
-            "release": "A",
-            "mode": "cold",
-            "pid": 26100,
-            "java_to_ports_s": 17.731666,
-            "cmd_to_ports_s": 18.027886,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\3-A\\cold-proof\\server.log",
-            "server_log_sha": "fda80cbcdcd92e9cff853f2e4b100e15d016b8892770ae87c04c549f74e3e412",
-            "launcher_log_sha": "5ee1ce046ec541be90ecb7b130e5485e6b44788335c23a2964925b8e8bb61cd5",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 3,
-            "release": "A",
-            "mode": "warm",
-            "pid": 27136,
-            "java_to_ports_s": 3.450434,
-            "cmd_to_ports_s": 3.734132,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\3-A\\warm-proof\\server.log",
-            "server_log_sha": "33ec1285c9d46d8a59939b4a749b3624158b8bd317334222ee2a5db39ed22bca",
-            "launcher_log_sha": "adaa942478d53e769d9c047fba0f9a9321c59d9ea3bb94d9f774063c631434a2",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 3,
-            "release": "B",
-            "mode": "cold",
-            "pid": 30556,
-            "java_to_ports_s": 14.643189,
-            "cmd_to_ports_s": 14.920754,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\3-B\\cold-proof\\server.log",
-            "server_log_sha": "0f8d9d1606289fdadc844b8c312c9af3a5c8591310535bf1c21e384f279c672d",
-            "launcher_log_sha": "f4d59a2d5c23fbf5ec97998228cbf12a7817f059292c05a451dbc8f3eedc52bc",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-          },
-          {
-            "pair": 3,
-            "release": "B",
-            "mode": "warm",
-            "pid": 30348,
-            "java_to_ports_s": 2.810075,
-            "cmd_to_ports_s": 3.077771,
-            "provisional_handshake_timeouts": 0,
-            "probes": {
-              "original_blessing_rows": true,
-              "original_base_launch_rows": true,
-              "stage_catalog": true,
-              "quest_catalog": true,
-              "product_catalog": true
-            },
-            "server_log": "cp060-startup-retry\\3-B\\warm-proof\\server.log",
-            "server_log_sha": "f51a4111852e0898d36973993d108c57030d57464c8a4cb4a652b7da84b03db6",
-            "launcher_log_sha": "c8499dfe12594d14d4e2247b685c5f40e92d8f586b0cc93a1d0d678c06cfa098",
-            "stop_log_sha": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
+          "B": {
+            "p95_median": 5800.0,
+            "spikes": 9
           }
-        ]
-      },
-      "raw": "cp060-startup-retry/run.json",
-      "aborted_separate": "cp060-startup-pairs/run.json"
-    },
-    "M20_G54_Edge": {
-      "status": "Candidate: layout containment confined to the existing absolute HUD. Same genuine per-frame owner, text, geometry, full PNG and graph pixel hash at 320/640/1280. Isolated first private visual harness failed before rendering and was fixed. Ordinary real Edge/controlled Java F9, 20s x 3 pairs after both warmups. Wins 2/3 but median improvement about 4.17%, below predeclared 5%; all candidate values >0.08ms, so no source change and no M20 green. No browser-timer or production JS or witness changes.",
-      "frozen_display": {
-        "real_local_edge": "159.0.4402.78",
-        "frozen_inputs_only_not_a_timing_test": true,
-        "outputs": {
-          "stock": {
-            "320": {
-              "fixed_full_dom_png_sha": "c5bce057227866710c70746f0dd69dc845755d94f427734fe02e9666e2683114",
-              "rows_and_geometry_sha256": "95882fa003d325eb972d73930236c0b4ab18f103d44d1c1b618fdf96cf45a6e1",
-              "rgba_sha256": "93c5453dd5d5d433f6defc538cf2ee119b52b166484dc320b5db2bbe0eaa2d40",
-              "charged_updates": 40
-            },
-            "640": {
-              "fixed_full_dom_png_sha": "16f8cb43b27c53589742b5a29c7605fd6dc07762e9cf168766ecc89199f84393",
-              "rows_and_geometry_sha256": "ba900763e37b6dda1340f016223774b43d674eee621d5d15c07740fd975c481b",
-              "rgba_sha256": "93c5453dd5d5d433f6defc538cf2ee119b52b166484dc320b5db2bbe0eaa2d40",
-              "charged_updates": 40
-            },
-            "1280": {
-              "fixed_full_dom_png_sha": "b4e74a991a51c4b04a705677e971d1a0da8c646cb9f241cca70d6d5821097409",
-              "rows_and_geometry_sha256": "1f6b4c5bfc75c0ad5d92b5a533c291f075ecc08a74da5f290acfd564382af9c0",
-              "rgba_sha256": "93c5453dd5d5d433f6defc538cf2ee119b52b166484dc320b5db2bbe0eaa2d40",
-              "charged_updates": 40
-            }
+        },
+        "3": {
+          "A": {
+            "p95_median": 5550.0,
+            "spikes": 5
           },
-          "candidate": {
-            "320": {
-              "fixed_full_dom_png_sha": "c5bce057227866710c70746f0dd69dc845755d94f427734fe02e9666e2683114",
-              "rows_and_geometry_sha256": "95882fa003d325eb972d73930236c0b4ab18f103d44d1c1b618fdf96cf45a6e1",
-              "rgba_sha256": "93c5453dd5d5d433f6defc538cf2ee119b52b166484dc320b5db2bbe0eaa2d40",
-              "charged_updates": 40
-            },
-            "640": {
-              "fixed_full_dom_png_sha": "16f8cb43b27c53589742b5a29c7605fd6dc07762e9cf168766ecc89199f84393",
-              "rows_and_geometry_sha256": "ba900763e37b6dda1340f016223774b43d674eee621d5d15c07740fd975c481b",
-              "rgba_sha256": "93c5453dd5d5d433f6defc538cf2ee119b52b166484dc320b5db2bbe0eaa2d40",
-              "charged_updates": 40
-            },
-            "1280": {
-              "fixed_full_dom_png_sha": "b4e74a991a51c4b04a705677e971d1a0da8c646cb9f241cca70d6d5821097409",
-              "rows_and_geometry_sha256": "1f6b4c5bfc75c0ad5d92b5a533c291f075ecc08a74da5f290acfd564382af9c0",
-              "rgba_sha256": "93c5453dd5d5d433f6defc538cf2ee119b52b166484dc320b5db2bbe0eaa2d40",
-              "charged_updates": 40
-            }
+          "B": {
+            "p95_median": 5900.0,
+            "spikes": 3
           }
         }
       },
-      "timed": {
-        "scope": "CSS layout containment only on the existing absolutely positioned HUD, no JavaScript/metric/sample/timing changes. Exact actual native HTML/CSS, frame pixels, text, and geometry across three desktop/mobile widths before any timing; visual difference rejects immediately. Ordinary 20s real Edge + live local Java owner x 3 paired trials with identical data and JS; >=5% and 2/3 wins for component, all three <=0.08ms for M20.",
-        "started": "2027-01-01T15:31:59.437842+00:00",
-        "runs": [
-          {
-            "pair": 0,
-            "side": "candidate",
-            "steady_seconds": 0,
-            "samples": 5,
-            "p95_ms": 0.29999999701976776,
-            "Edge": "159.0.4402.78",
-            "screenshot": "72cb296d2c3ebb865d30e04e22f3a601819e22c9b7ac11edc8ebc0353169c6df",
-            "report": "4afed97878749a1cde691f827a24d0cef33ceff96ab4a1f9ebe547d5906f8a49",
-            "time": "2027-01-01T15:32:42.838615+00:00"
-          },
-          {
-            "pair": 0,
-            "side": "stock",
-            "steady_seconds": 0,
-            "samples": 5,
-            "p95_ms": 0.550000011920929,
-            "Edge": "159.0.4402.78",
-            "screenshot": "e306b4fe94775a4b384ac3a2890f92b031578578ec9486a5510459046fd7955c",
-            "report": "8fcc3fab00e8ad234af3a0a7877fdfe832ad17d9028bf520970b4a981c35f04b",
-            "time": "2027-01-01T15:32:50.397429+00:00"
-          },
-          {
-            "pair": 1,
-            "side": "stock",
-            "steady_seconds": 20,
-            "samples": 89,
-            "p95_ms": 0.11999998986721039,
-            "Edge": "159.0.4402.78",
-            "screenshot": "db8856edef666da012ec585faa6ce2d0ec5faf70185eba2943df975ac07c3387",
-            "report": "23372f1bc6ec9ca66428b8f8925874144f2cc2e1297f1ca7b991826d70b3a900",
-            "time": "2027-01-01T15:33:17.977551+00:00"
-          },
-          {
-            "pair": 1,
-            "side": "candidate",
-            "steady_seconds": 20,
-            "samples": 90,
-            "p95_ms": 0.11500000953674316,
-            "Edge": "159.0.4402.78",
-            "screenshot": "fe61fde65a7225e6bd252a1dcd49443b6ee309ff302499dccb2c6b9df7375fd7",
-            "report": "f5ce7c33a4b09b5bbbc3bd004277771ffc43b519ce17870c2895e9115694aae7",
-            "time": "2027-01-01T15:33:45.949741+00:00"
-          },
-          {
-            "pair": 2,
-            "side": "candidate",
-            "steady_seconds": 20,
-            "samples": 91,
-            "p95_ms": 0.12000000476837158,
-            "Edge": "159.0.4402.78",
-            "screenshot": "571ab5340f565dedb57e37b7af08f9533292ddeb34364850fc3bb77d375ed21e",
-            "report": "7f7af0f52f94e293317ddcea43f286d52b82af82e58d1914409b1260fcc22536",
-            "time": "2027-01-01T15:34:13.634506+00:00"
-          },
-          {
-            "pair": 2,
-            "side": "stock",
-            "steady_seconds": 20,
-            "samples": 91,
-            "p95_ms": 0.12000000476837158,
-            "Edge": "159.0.4402.78",
-            "screenshot": "fc118cc2ba5b1177f408227a766815a415e0a0c3c8b9759853612630977fd71a",
-            "report": "dd176f4cd31317ac31a47b88f892f8593d5c973b50fb20f7414a1341e3ce25ad",
-            "time": "2027-01-01T15:34:41.245806+00:00"
-          },
-          {
-            "pair": 3,
-            "side": "stock",
-            "steady_seconds": 20,
-            "samples": 91,
-            "p95_ms": 0.11500000953674316,
-            "Edge": "159.0.4402.78",
-            "screenshot": "d51a0cc4ca6f424bc894936f06de53f7f3145beb3051e51a59523211f81e36ae",
-            "report": "6af32169096fee88aa59e0b0a7aafb4850e4d0cf7122cab1d6fc5b3de70bb24c",
-            "time": "2027-01-01T15:35:08.916690+00:00"
-          },
-          {
-            "pair": 3,
-            "side": "candidate",
-            "steady_seconds": 20,
-            "samples": 90,
-            "p95_ms": 0.10999999940395355,
-            "Edge": "159.0.4402.78",
-            "screenshot": "22b926a865f4a95ad9910177fa5fb6cf55db1dc246819e8e7222196d369be13e",
-            "report": "e3a1db836366fcdc4ced4db35508fb43ef8ccbc37337ac13a7ff8ac5403af53e",
-            "time": "2027-01-01T15:35:36.235269+00:00"
-          }
-        ],
-        "source": {
-          "base": "181e0f57860f58d68da060664f0a429e69daf041",
-          "only_file": "model_viewer_upgrade/p18_sparring/style.css",
-          "archive_sha256": "66b297b8e224fd8a4d42f60ae4305e2f8bf59919433573ef48a5757664ed2f6c",
-          "stock_sha256": "6fa05b68e5e918203625cd825631f960a93e61e75a357db3c677d4b699145885",
-          "candidate_sha256": "55d20a744154da3400b0d66cfa66f6c3e59a16fe4a45c6d2b003a20951a1498d",
-          "exact_gate": "CSS layout containment only on the existing absolutely positioned HUD, no JavaScript/metric/sample/timing changes. Exact actual native HTML/CSS, frame pixels, text, and geometry across three desktop/mobile widths before any timing; visual difference rejects immediately. Ordinary 20s real Edge + live local Java owner x 3 paired trials with identical data and JS; >=5% and 2/3 wins for component, all three <=0.08ms for M20."
-        },
-        "step": "complete",
-        "fixed": {
-          "server_jar": "418e87b7670e67ce5a7f6c1bbc1b33e089934723dae1e105be471b96cb3909b0",
-          "npc_db": "6d75bb91c7877b32944af29c3d1a1606d33e2a6b50047ad79977ba9f4fa905a3",
-          "witness": "27a679fafec94dc90c91380d5b09be6286e3cb6ff5b64adac802725f5b1c861d",
-          "wheels": "playwright=1.66.1 numpy=2.4.6 scipy=1.17.1 lxml=6.2.1",
-          "Edge": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-          "both_use_same_server": true,
-          "timing_slot": "Unmodified current production owner fixed to CP060 and the same frozen NPC static index on both sides."
-        },
-        "complete": true,
-        "values": {
-          "stock": [
-            0.11999998986721039,
-            0.12000000476837158,
-            0.11500000953674316
-          ],
-          "candidate": [
-            0.11500000953674316,
-            0.12000000476837158,
-            0.10999999940395355
-          ]
-        },
-        "medians": {
-          "stock": 0.11999998986721039,
-          "candidate": 0.11500000953674316
-        },
-        "pair_wins": 2,
-        "eligible": false,
-        "three_candidate_values_at_m20": false,
-        "ended": "2027-01-01T15:35:36.236926+00:00"
+      "spikes": {
+        "A": 19,
+        "B": 19
       },
-      "earlier_incomplete_harness": "RuntimeError: contract returned 1",
-      "unchanged_production_css": "6fa05b68e5e918203625cd825631f960a93e61e75a357db3c677d4b699145885"
+      "selection": false
     },
-    "W07_existing_evidence": {
-      "status": "Read back exact existing CP060 original full XML receipt rather than re-running W07 for diagnostics. GuildCompetitionInfo already carries precise child path and declared int2 for the out-of-range key, so no redundant code added. No new semantic contract established, 4125/6/522 remains.",
-      "entry": {
-        "source_bytes": 44082,
-        "source_sha256": "31c3aae9c1fae8f4f73a178bf64e4f420ce681f8a3bc4a901707c226015b80b9",
-        "status": "failed",
-        "reason": "key: source number outside int2 range",
-        "source_field_location": {
-          "root": "allm",
-          "steps": [
-            {
-              "element": "GuildCompetitionInfo",
-              "child_index": 1
-            },
-            {
-              "element": "Ranks",
-              "child_index": 14
-            },
-            {
-              "element": "item",
-              "child_index": 5
-            },
-            {
-              "element": "key",
-              "child_index": 1
-            }
+    "CP061_SSH_recovery": {
+      "status": "Both original host-key-pinned ordinary SSH22 pushes and independent original-ref/main readbacks succeeded after transport stalls. No forced write, alternative credentials, changed persistent config or 443 write. CP061 client first confirmed push returned 15:48:17Z; subsequent strict readback 15:48:54Z, near 30m25s from the previous independent read. No retroactive gap-free claim.",
+      "actual_prior_pair": {
+        "kritika_zero": {
+          "branch": "refs/heads/feat/p23-astra-ultimate-perf",
+          "base_main": "c76e293b7c4418ee9f28afb345869eede2877633",
+          "sha": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
+          "parents": [
+            "b7454693b1f3a77a2ada3e05cc7a9312b0ee5f71"
           ],
-          "parent_type": "pair",
-          "declared_type": "int2"
+          "prior_checkpoint": "b7454693b1f3a77a2ada3e05cc7a9312b0ee5f71",
+          "bundle": "kritika_zero-CP061.bundle",
+          "bundle_bytes": 36681,
+          "bundle_sha256": "0c4b0b5608c7c073ca38410be7da064be3a8e7805476c0fe3676e797cad100b6",
+          "verified_at": "2027-01-01T15:36:50.801983+00:00",
+          "remote_verified": true,
+          "remote_readback_at": "2027-01-01T15:45:38.589874+00:00",
+          "remote_main_observed": "c76e293b7c4418ee9f28afb345869eede2877633",
+          "worktree_clean": true
         },
-        "path": "GuildCompetitionInfo.xml"
-      },
-      "manifest_sha": "7cf15c4827199b45b049eed6d0fd16c1c63ffaec8423988afd7e719fd28c1add"
+        "kritika123": {
+          "branch": "refs/heads/feat/p23-astra-ultimate-client",
+          "base_main": "170e164b8e590ed1affe6875a4d270fb99d1547d",
+          "sha": "4a14d276a1c8e17dd847cdf6fda272a6f9e62ac3",
+          "parents": [
+            "181e0f57860f58d68da060664f0a429e69daf041"
+          ],
+          "prior_checkpoint": "181e0f57860f58d68da060664f0a429e69daf041",
+          "bundle": "kritika123-CP061.bundle",
+          "bundle_bytes": 1160,
+          "bundle_sha256": "5c4d8cd212399ec2151085557ee51c9b7ccb90b5865343aa60120645030a02a7",
+          "verified_at": "2027-01-01T15:36:51.449709+00:00",
+          "remote_verified": true,
+          "remote_readback_at": "2027-01-01T15:48:54.600558+00:00",
+          "remote_main_observed": "170e164b8e590ed1affe6875a4d270fb99d1547d",
+          "worktree_clean": true
+        }
+      }
     },
-    "unchanged_limits": "No restored historical receipts claimed after disk changes. Fresh experiments have distinct roots/hashes. No M01–M24/full Stage7 close, G19 complete, authenticated pet trade, original third-party game, physical phone, or final acceptance claim.",
+    "unchanged_limits": "No historical receipt restored by these tests. No whole M01–M24, stage-seven clearance, G19/G54 success, authenticated pet trade, third-party client or physical mobile pass.",
     "M24_recovery": {
       "last_verified_parent": {
         "kritika_zero": {
-          "sha": "b7454693b1f3a77a2ada3e05cc7a9312b0ee5f71",
+          "sha": "7bad79fb6511f5e26f26582c7a1d0d95d3f7aabe",
           "branch": "refs/heads/feat/p23-astra-ultimate-perf",
-          "bundle": "kritika_zero-CP060.bundle",
-          "bundle_sha256": "50765fd2312d49b7dc0b0a34fb498a5cf5f5c9b2885cdbf8b30836cafae617ab",
-          "remote_readback_at": "2027-01-01T15:18:20.522974+00:00"
+          "bundle": "kritika_zero-CP061.bundle",
+          "bundle_sha256": "0c4b0b5608c7c073ca38410be7da064be3a8e7805476c0fe3676e797cad100b6",
+          "remote_readback_at": "2027-01-01T15:45:38.589874+00:00"
         },
         "kritika123": {
-          "sha": "181e0f57860f58d68da060664f0a429e69daf041",
+          "sha": "4a14d276a1c8e17dd847cdf6fda272a6f9e62ac3",
           "branch": "refs/heads/feat/p23-astra-ultimate-client",
-          "bundle": "kritika123-CP060.bundle",
-          "bundle_sha256": "c429f592300b08228592d3769140aaf337eba70b37a6b423e8c9c8c4fe846604",
-          "remote_readback_at": "2027-01-01T15:18:29.098676+00:00"
+          "bundle": "kritika123-CP061.bundle",
+          "bundle_sha256": "5c4d8cd212399ec2151085557ee51c9b7ccb90b5865343aa60120645030a02a7",
+          "remote_readback_at": "2027-01-01T15:48:54.600558+00:00"
         }
       },
-      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP061\\recovery.json",
+      "this_pair_after_seal": "D:\\KritikaWork\\p23-validation\\checkpoints\\CP062\\recovery.json",
       "documented_recovery_gap": {
         "from_client_remote_readback": "2026-12-31T20:27:49.188329+00:00",
         "to_client_remote_readback": "2027-01-01T06:48:23.461771+00:00",
@@ -1143,889 +1072,1245 @@
     }
   },
   "receipts": {
-    "cp060-startup-pairs/aborted-ownership.json": {
-      "bytes": 304,
-      "sha256": "405c566d1431f472694dfb54a72a3b0e98fa2662ac76331f8f638c5fe786882c"
+    "checkpoints/CP061/kritika123-clientwindow-status.json": {
+      "bytes": 1152,
+      "sha256": "7c6341e0246d328c8751b9345ad85b12c6209c5c7a16059e685995a7b709725f"
     },
-    "cp060-startup-pairs/run.json": {
-      "bytes": 10163,
-      "sha256": "601eb90706872c19676b8d64d5053359cf74eecaec39a00771d81841afd9880e"
+    "cp061-independent-ssh-refs.py": {
+      "bytes": 2548,
+      "sha256": "6a91d44ecffee7f3f6251c6689a0f9c900f2dd5644b395cb0a169e32a1070af3"
     },
-    "cp060-startup-retry/1-A/cold-proof/console-error.log": {
+    "cp061-retry-pair.py": {
+      "bytes": 2048,
+      "sha256": "53b6c09c9136f788ad886e507ef1e06a91a9c1cdc3f93b2a3cfd344b9eb2a75d"
+    },
+    "cp062-caption-pairs/1-1-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/1-A/cold-proof/console.log": {
-      "bytes": 7394,
-      "sha256": "d352daf2062725b83a5d9ff37a877a5198437f8792e9fe24e5bd8a94fd650279"
+    "cp062-caption-pairs/1-1-A.out": {
+      "bytes": 735995,
+      "sha256": "f70eeda43aa4ee9b1304bb86b72902e15e68686d26a987721dde62d033e66985"
     },
-    "cp060-startup-retry/1-A/cold-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "e5338799ce36727d991ec672c0f3e27767058e832aaf5ba9fe0afaaf3c8d6a4d"
-    },
-    "cp060-startup-retry/1-A/cold-proof/server.log": {
-      "bytes": 8432,
-      "sha256": "198a7b2833106c15d7aeae4310ac1395d0f71a941884a793d992e2d9c3fa709e"
-    },
-    "cp060-startup-retry/1-A/cold-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/1-A/warm-proof/console-error.log": {
+    "cp062-caption-pairs/1-1-B.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/1-A/warm-proof/console.log": {
-      "bytes": 5988,
-      "sha256": "1677ceb3a8fa139ffcaa390c9c4d01a01fbe7dbde282d36be0e4339c810cb85d"
+    "cp062-caption-pairs/1-1-B.out": {
+      "bytes": 735992,
+      "sha256": "c36d0a34d3bd1f09fdaf59a0819fa1ee58c6b797eb34fe57dc25024114e1f94c"
     },
-    "cp060-startup-retry/1-A/warm-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "3fa6369801446259056265b33fc9f1ccbc301df6dec598c393aeae7acb5faf2b"
-    },
-    "cp060-startup-retry/1-A/warm-proof/server.log": {
-      "bytes": 15241,
-      "sha256": "b5493e5e034d2c6d60cbb59162c70c713203915fd053515832f642f0d2eb2155"
-    },
-    "cp060-startup-retry/1-A/warm-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/1-B/cold-proof/console-error.log": {
+    "cp062-caption-pairs/1-2-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/1-B/cold-proof/console.log": {
-      "bytes": 7491,
-      "sha256": "a8189c3d630b158eac12f2b08fbd8201082329f8324c141bb02e1a57a1075c1e"
+    "cp062-caption-pairs/1-2-A.out": {
+      "bytes": 735992,
+      "sha256": "687c8e93848aef39325f81753264af9e89c9c377673de36ce02c60b151cabfa9"
     },
-    "cp060-startup-retry/1-B/cold-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "4ab18a8ece5178921a1d808f74280a602eba212475bfb2243757443a563839e8"
-    },
-    "cp060-startup-retry/1-B/cold-proof/server.log": {
-      "bytes": 8529,
-      "sha256": "60acfd34fed666ed2e036e061582bec38b106b189f8e11fed84ad56a261e8597"
-    },
-    "cp060-startup-retry/1-B/cold-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/1-B/warm-proof/console-error.log": {
+    "cp062-caption-pairs/1-2-B.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/1-B/warm-proof/console.log": {
-      "bytes": 6081,
-      "sha256": "259142e81bab8ca19d5d08a07e3b0013706676cd8f6d4fa19f467847231da6a9"
+    "cp062-caption-pairs/1-2-B.out": {
+      "bytes": 735994,
+      "sha256": "63918a5f384295179c1b0307d533f3194338acce4d27445dc6b0079c286d959e"
     },
-    "cp060-startup-retry/1-B/warm-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "f4a1e5324e76953b20238d789d7f1407c41ac9a6d597c05ec37c7af97f7c0847"
-    },
-    "cp060-startup-retry/1-B/warm-proof/server.log": {
-      "bytes": 15431,
-      "sha256": "6d98f15cd2c63f2e6f948d98caa48307277c7a1404fbb439179f70a534e75228"
-    },
-    "cp060-startup-retry/1-B/warm-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/2-A/cold-proof/console-error.log": {
+    "cp062-caption-pairs/1-3-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/2-A/cold-proof/console.log": {
-      "bytes": 7394,
-      "sha256": "fde9d7222153f356eb69d0000a032a71b6c912d941dacd72e5836840bdaa50bf"
+    "cp062-caption-pairs/1-3-A.out": {
+      "bytes": 735992,
+      "sha256": "af72a99b44f3b7bd622121263c28a0f0c4c7d9628c425c06826e236fa6758b0f"
     },
-    "cp060-startup-retry/2-A/cold-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "d882250675341fddaf10337d2833b69de2c8a56835d5d6b9dd4853415ac7fa10"
-    },
-    "cp060-startup-retry/2-A/cold-proof/server.log": {
-      "bytes": 8432,
-      "sha256": "f04caf0966a70a356092ec6b2e27cbe665f4c1f05facac09063f3b92badbb907"
-    },
-    "cp060-startup-retry/2-A/cold-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/2-A/warm-proof/console-error.log": {
+    "cp062-caption-pairs/1-3-B.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/2-A/warm-proof/console.log": {
-      "bytes": 5988,
-      "sha256": "3e04790e00a2914549c9a6a403aee8ae5690c526e0bad1ee58e01f782285a4ee"
+    "cp062-caption-pairs/1-3-B.out": {
+      "bytes": 735991,
+      "sha256": "f64a3bf46d8e21ccdc9f2699745e9c5f70063c4ff3fb7906db524417be84878e"
     },
-    "cp060-startup-retry/2-A/warm-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "831b5caa12ac75f529f0b5b5ce95dcb6e2b30699db3e04c2d336530e91b5efad"
-    },
-    "cp060-startup-retry/2-A/warm-proof/server.log": {
-      "bytes": 15241,
-      "sha256": "3aabf87909eff3337853760c528a6d4f49479dd57d2215556f9098f527353783"
-    },
-    "cp060-startup-retry/2-A/warm-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/2-B/cold-proof/console-error.log": {
+    "cp062-caption-pairs/1-4-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/2-B/cold-proof/console.log": {
-      "bytes": 7491,
-      "sha256": "bdd229c026934d68d0fb9216341321eacb72f4112cecd222977040b61b5da4b0"
+    "cp062-caption-pairs/1-4-A.out": {
+      "bytes": 735991,
+      "sha256": "8b20a67366a4c33af8877b15dfb43c537182a5bc21cf116827346c00182a69f6"
     },
-    "cp060-startup-retry/2-B/cold-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "a9108cf5a61192c7c54f6d605600d94ae5fb363a5152008cbab0f7fec28e291e"
-    },
-    "cp060-startup-retry/2-B/cold-proof/server.log": {
-      "bytes": 8529,
-      "sha256": "87a377c94b5d84132bfa7e5f9681aad1e5827f58d44a6c7e66d182649302cd8f"
-    },
-    "cp060-startup-retry/2-B/cold-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/2-B/warm-proof/console-error.log": {
+    "cp062-caption-pairs/1-4-B.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/2-B/warm-proof/console.log": {
-      "bytes": 6081,
-      "sha256": "86c036ec66cc5fbd547f47e30547f638d410388ba24974ce2f5d2817f7531364"
+    "cp062-caption-pairs/1-4-B.out": {
+      "bytes": 735993,
+      "sha256": "f707e64f1b66f65294b0ed127cc6b0a432e51321ab819405079887e2ea1be860"
     },
-    "cp060-startup-retry/2-B/warm-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "0456d07264de301ce22cbb50ae8926044273148af86266997562d033ab42fee1"
-    },
-    "cp060-startup-retry/2-B/warm-proof/server.log": {
-      "bytes": 15431,
-      "sha256": "8b7bcbb463776e9cdc8bd5dd94b93f8a8e33fc6767fd55f7dd583106efc1a7b2"
-    },
-    "cp060-startup-retry/2-B/warm-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/3-A/cold-proof/console-error.log": {
+    "cp062-caption-pairs/1-5-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/3-A/cold-proof/console.log": {
-      "bytes": 7394,
-      "sha256": "f69830aebc993e751a860a63309a6d19eafc85ea955f8d4f3a38cb6df20f66a1"
+    "cp062-caption-pairs/1-5-A.out": {
+      "bytes": 735992,
+      "sha256": "ffa73be7c8c4b89fe3fd5e0cd8986387e666aa453987c67afed0cbf17d964246"
     },
-    "cp060-startup-retry/3-A/cold-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "5ee1ce046ec541be90ecb7b130e5485e6b44788335c23a2964925b8e8bb61cd5"
-    },
-    "cp060-startup-retry/3-A/cold-proof/server.log": {
-      "bytes": 8432,
-      "sha256": "fda80cbcdcd92e9cff853f2e4b100e15d016b8892770ae87c04c549f74e3e412"
-    },
-    "cp060-startup-retry/3-A/cold-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/3-A/warm-proof/console-error.log": {
+    "cp062-caption-pairs/1-5-B.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/3-A/warm-proof/console.log": {
-      "bytes": 5988,
-      "sha256": "d6d27dc99cdf91d5bfc90ac0dff215b5a4cf5173c2447805372d91ecf18641f9"
+    "cp062-caption-pairs/1-5-B.out": {
+      "bytes": 735994,
+      "sha256": "d53e7c6b96e684b10b139b8b808c2d23a744eed3496e4d0fab4ce7466af7b379"
     },
-    "cp060-startup-retry/3-A/warm-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "adaa942478d53e769d9c047fba0f9a9321c59d9ea3bb94d9f774063c631434a2"
-    },
-    "cp060-startup-retry/3-A/warm-proof/server.log": {
-      "bytes": 15241,
-      "sha256": "33ec1285c9d46d8a59939b4a749b3624158b8bd317334222ee2a5db39ed22bca"
-    },
-    "cp060-startup-retry/3-A/warm-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/3-B/cold-proof/console-error.log": {
+    "cp062-caption-pairs/1-6-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/3-B/cold-proof/console.log": {
-      "bytes": 7491,
-      "sha256": "15f4e7e1e608e0e3331c5f0826f56d2093c25e7303d40f19c7735f2cdba47277"
+    "cp062-caption-pairs/1-6-A.out": {
+      "bytes": 735994,
+      "sha256": "c3a84ffcaaa2964b0339504eaa1e6972128771a90a5d08407909b45228b1ac96"
     },
-    "cp060-startup-retry/3-B/cold-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "f4d59a2d5c23fbf5ec97998228cbf12a7817f059292c05a451dbc8f3eedc52bc"
-    },
-    "cp060-startup-retry/3-B/cold-proof/server.log": {
-      "bytes": 8529,
-      "sha256": "0f8d9d1606289fdadc844b8c312c9af3a5c8591310535bf1c21e384f279c672d"
-    },
-    "cp060-startup-retry/3-B/cold-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/3-B/warm-proof/console-error.log": {
+    "cp062-caption-pairs/1-6-B.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp060-startup-retry/3-B/warm-proof/console.log": {
-      "bytes": 6081,
-      "sha256": "79ee551189dca42dcc451640b4297fe2618dd866c3d0d47f492efc50b3ead043"
+    "cp062-caption-pairs/1-6-B.out": {
+      "bytes": 735991,
+      "sha256": "4622e4e3d45ad113d9c4c185a9d787f0bda6f240d7a7f13d44c1d6d0c9b1d388"
     },
-    "cp060-startup-retry/3-B/warm-proof/launcher.log": {
-      "bytes": 46,
-      "sha256": "c8499dfe12594d14d4e2247b685c5f40e92d8f586b0cc93a1d0d678c06cfa098"
-    },
-    "cp060-startup-retry/3-B/warm-proof/server.log": {
-      "bytes": 15431,
-      "sha256": "f51a4111852e0898d36973993d108c57030d57464c8a4cb4a652b7da84b03db6"
-    },
-    "cp060-startup-retry/3-B/warm-proof/stop.log": {
-      "bytes": 25,
-      "sha256": "1471a7da1761fc7354abfb7235910501fdbabcb998c2abaaa9f67a99d4b9f0f0"
-    },
-    "cp060-startup-retry/coverage.json": {
-      "bytes": 12930,
-      "sha256": "fab81e7b17ff992d158df4eeebccd72f46e40ba67c8950988daf1553acf28474"
-    },
-    "cp060-startup-retry/coverage.py": {
-      "bytes": 3412,
-      "sha256": "3046c28a8f715e1e4821e23f676822531498a8d0e90b9dbbbd9b1ce43f86639a"
-    },
-    "cp060-startup-retry/frozen-config.txt": {
-      "bytes": 2829,
-      "sha256": "5248b52b2d5b123f667a58a4b632ff3668e0dd41a22085676988147ef3fafca0"
-    },
-    "cp060-startup-retry/measure.py": {
-      "bytes": 7791,
-      "sha256": "5f03e193848e200006f6240e9384643ed0e34001499fc8693dd425168d1bbc9f"
-    },
-    "cp060-startup-retry/run.json": {
-      "bytes": 23799,
-      "sha256": "db2de86b19f70f03f55b1811a89545b9a68a4bebc7996931369bf0374bf6f1a1"
-    },
-    "cp061-calendar-weekday/applied.json": {
-      "bytes": 107,
-      "sha256": "839c5b54b3ba5d77a36ffa5cf0ad76e870a100f56209a2b0f33d037a3073c5df"
-    },
-    "cp061-calendar-weekday/live-live-archive.err": {
+    "cp062-caption-pairs/1-7-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/live-live-archive.json": {
-      "bytes": 18438,
-      "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
+    "cp062-caption-pairs/1-7-A.out": {
+      "bytes": 735991,
+      "sha256": "00ba700fc1efa585b9bff4eed5e867578bb9df8e55131722dd337cba92c552a4"
     },
-    "cp061-calendar-weekday/live-live-archive.out": {
-      "bytes": 1678,
-      "sha256": "215e42ad81990164bd1a34be044fe9ca68ac367caac163430e6962fc89d6bc30"
-    },
-    "cp061-calendar-weekday/live-live-mixed-type.err": {
-      "bytes": 44,
-      "sha256": "d7785c290aa2b72325fcda9701bdc9dd90dadd5a85c749f9a5bbd9fe301d2b7c"
-    },
-    "cp061-calendar-weekday/live-live-mixed-type.out": {
+    "cp062-caption-pairs/1-7-B.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/live-live-no-day.err": {
-      "bytes": 44,
-      "sha256": "0b8ab3a1849b37e769dfd6b3725baa9d5e4e5be740d1e7482a5ae80db3715058"
+    "cp062-caption-pairs/1-7-B.out": {
+      "bytes": 735991,
+      "sha256": "bad93cf167e7e1dcf75c4e98564ffed43514773a0caba72988e1596bddc21884"
     },
-    "cp061-calendar-weekday/live-live-no-day.out": {
+    "cp062-caption-pairs/1-8-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/live-live-ordered-subset.err": {
+    "cp062-caption-pairs/1-8-A.out": {
+      "bytes": 735994,
+      "sha256": "5374f407673638f3c18aeec8f39e958ed62053a88ce3ad03ce7b4dba33470749"
+    },
+    "cp062-caption-pairs/1-8-B.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/live-live-ordered-subset.json": {
-      "bytes": 18299,
-      "sha256": "69d289ef3af2892ce4ad2fecb859799d574d46ab9770672d77f5840440d10d3f"
+    "cp062-caption-pairs/1-8-B.out": {
+      "bytes": 735991,
+      "sha256": "85abb70ba482165bddc6431253683abf63cdf4041968d5d51edbee7e44db46c0"
     },
-    "cp061-calendar-weekday/live-live-ordered-subset.out": {
-      "bytes": 1676,
-      "sha256": "6e65a8e49b3a8f78058d4accbf542fd23c5cfa05972508166b442160818d196a"
-    },
-    "cp061-calendar-weekday/live-live-registered.err": {
+    "cp062-caption-pairs/2-1-A.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/live-live-registered.json": {
+    "cp062-caption-pairs/2-1-A.out": {
+      "bytes": 735991,
+      "sha256": "cfb3a4b9d72215706d40f6b4f6540b66cb026a4569feb6bd45ac1c99208af3c9"
+    },
+    "cp062-caption-pairs/2-1-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-1-B.out": {
+      "bytes": 735991,
+      "sha256": "e8bcf36b10e453c12914a9a0224f8d334eb48c0dbfda18e71e8437b819c24c90"
+    },
+    "cp062-caption-pairs/2-2-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-2-A.out": {
+      "bytes": 735995,
+      "sha256": "d96cc6a09536c7fc1f3793751246cc1eb02db8b8419a0973438f959745941174"
+    },
+    "cp062-caption-pairs/2-2-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-2-B.out": {
+      "bytes": 735992,
+      "sha256": "8d060a7e91061424ee26731326f0c479d3d7966f9d5d87ecbf632930efeb6b79"
+    },
+    "cp062-caption-pairs/2-3-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-3-A.out": {
+      "bytes": 735991,
+      "sha256": "22b9b125ed0790b3f50c66a32ec13cab6468ea7e58ceac9fd93464fc11b89401"
+    },
+    "cp062-caption-pairs/2-3-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-3-B.out": {
+      "bytes": 735991,
+      "sha256": "d5c7947a4ff2fa88b4cd85d380c0fd2efcc78724cf127067c87e2b5cb2a054bb"
+    },
+    "cp062-caption-pairs/2-4-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-4-A.out": {
+      "bytes": 735991,
+      "sha256": "f76627a094ab3ef7df0cc562e69e7618b3cc78e6a457f08064a20ce541bbeea4"
+    },
+    "cp062-caption-pairs/2-4-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-4-B.out": {
+      "bytes": 735991,
+      "sha256": "ddb464832a274c6611e0f04a7fffef107b0184c883c312a033bc85c72de91040"
+    },
+    "cp062-caption-pairs/2-5-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-5-A.out": {
+      "bytes": 735993,
+      "sha256": "d8fc4da332647eda67c6d8e7100daf757c7eef2059fface62a21879e50153a37"
+    },
+    "cp062-caption-pairs/2-5-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-5-B.out": {
+      "bytes": 735993,
+      "sha256": "468822fd0811079ee6cbc99dc157d5e40bd79482659ea3989f2203a6046aba3b"
+    },
+    "cp062-caption-pairs/2-6-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-6-A.out": {
+      "bytes": 735992,
+      "sha256": "b2761bba74c7bb08170f7a06ffcb4b63a7130091f450f9bc62bf11c2337872c9"
+    },
+    "cp062-caption-pairs/2-6-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-6-B.out": {
+      "bytes": 735994,
+      "sha256": "7995ca7ee905f1d0b2be77a3372dbef1025f99c1a2f8191fa89e09fadd4086bf"
+    },
+    "cp062-caption-pairs/2-7-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-7-A.out": {
+      "bytes": 735991,
+      "sha256": "477045f87d9b55e41c33f01b4f42d51af54697c3fc1d3023ae610bb72517a36e"
+    },
+    "cp062-caption-pairs/2-7-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-7-B.out": {
+      "bytes": 735991,
+      "sha256": "baf996db0c50debcf5d01fc6c4665777e0b3e4d9aa4cd40e1a78b4c1c025d05b"
+    },
+    "cp062-caption-pairs/2-8-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-8-A.out": {
+      "bytes": 735993,
+      "sha256": "3202bb1f30afb00735c63f962c940cb6caeb42d2914d99debf60b3de5563a12f"
+    },
+    "cp062-caption-pairs/2-8-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/2-8-B.out": {
+      "bytes": 735992,
+      "sha256": "bb02808781bd4e8b29f0d4a0512881c29f07435b1ef0b0d2bc6b08762dd05c67"
+    },
+    "cp062-caption-pairs/3-1-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-1-A.out": {
+      "bytes": 735993,
+      "sha256": "f9c6ae8aac6a92c8ae714f789e3f9a76c42b49004ba83d68a19ef0f5a1a0b152"
+    },
+    "cp062-caption-pairs/3-1-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-1-B.out": {
+      "bytes": 735992,
+      "sha256": "f3cfd2af1ea41dfe2f23476705d5cad9a9c8bd031f43d5a615dd878341a48425"
+    },
+    "cp062-caption-pairs/3-2-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-2-A.out": {
+      "bytes": 735992,
+      "sha256": "ef1e76f851b915bb953602c14aa65fa9b5b64fa146c6a7207ca02aa2b3bc4779"
+    },
+    "cp062-caption-pairs/3-2-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-2-B.out": {
+      "bytes": 735991,
+      "sha256": "34091f88d8ac857bf7eafa0c9546c0b01e984add7c8767167c5117f0253e4ea4"
+    },
+    "cp062-caption-pairs/3-3-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-3-A.out": {
+      "bytes": 735991,
+      "sha256": "4c8b01572fc1760e0363cdbd2d157d23f14f050a91c394714093279e24afc9b0"
+    },
+    "cp062-caption-pairs/3-3-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-3-B.out": {
+      "bytes": 735992,
+      "sha256": "f0c6a518a14c3453e00741ff98d886b0ad557e3ba4b6478ee37dc12d48041a7f"
+    },
+    "cp062-caption-pairs/3-4-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-4-A.out": {
+      "bytes": 735995,
+      "sha256": "7dc57954eaf0ef1b2480c92996ba56d9c0419db8f9733cb9baee73b99a880775"
+    },
+    "cp062-caption-pairs/3-4-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-4-B.out": {
+      "bytes": 735991,
+      "sha256": "0508fd1753ead3747920b6bc74a7283ada34f5a9c9caea747b826c3c55d16dc8"
+    },
+    "cp062-caption-pairs/3-5-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-5-A.out": {
+      "bytes": 735991,
+      "sha256": "8c674e7e3c4fbc4c35479c931b0eddf844ce21f99672f4322aece391369210d3"
+    },
+    "cp062-caption-pairs/3-5-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-5-B.out": {
+      "bytes": 735991,
+      "sha256": "50835998d804de81d1bbb96f751068f4880d81b2a582deb941dd11b0df2d5ec2"
+    },
+    "cp062-caption-pairs/3-6-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-6-A.out": {
+      "bytes": 735992,
+      "sha256": "850e320d77974c6d741202d6909141b4d379b640b3b4b426d54c7cc35d67c844"
+    },
+    "cp062-caption-pairs/3-6-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-6-B.out": {
+      "bytes": 735991,
+      "sha256": "6b56ee48382d0d77f88354db0c3edc8335d98090ebb354b65a02eb9cdd2588f6"
+    },
+    "cp062-caption-pairs/3-7-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-7-A.out": {
+      "bytes": 735991,
+      "sha256": "17f228b537fa0f71ade8197df895fb1dd9501a8c4c613dd8305b0e3f741b7064"
+    },
+    "cp062-caption-pairs/3-7-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-7-B.out": {
+      "bytes": 735993,
+      "sha256": "f8c812a9f6c3febc0b3cbf7907fe72ea33764cdba7273ad5bdef03ad35c5b733"
+    },
+    "cp062-caption-pairs/3-8-A.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-8-A.out": {
+      "bytes": 735993,
+      "sha256": "8dba5dc0579fbada10d0c9929458efea402316e1e49eca64ba4f65f89d815b07"
+    },
+    "cp062-caption-pairs/3-8-B.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/3-8-B.out": {
+      "bytes": 735992,
+      "sha256": "c97a340cb66bd4d11e2d16c84099f944cf213045901a9f14c4ca2596652af9ea"
+    },
+    "cp062-caption-pairs/A-cases.bin": {
+      "bytes": 6057976,
+      "sha256": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb"
+    },
+    "cp062-caption-pairs/A-cases.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/A-compile-cases.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/A-compile-cases.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/A-compile-formal.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/A-compile-formal.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/A-compile-registered.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/A-compile-registered.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/A-registered.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/A-registered.out": {
+      "bytes": 598,
+      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
+    },
+    "cp062-caption-pairs/B-cases.bin": {
+      "bytes": 6057976,
+      "sha256": "f9391f3c4a1d220453624440f11fbefd39c4ad0df9afde85abb96e6b680c68eb"
+    },
+    "cp062-caption-pairs/B-cases.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/B-compile-cases.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/B-compile-cases.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/B-compile-formal.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/B-compile-formal.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/B-compile-registered.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/B-compile-registered.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/B-registered.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/B-registered.out": {
+      "bytes": 598,
+      "sha256": "f0dc2b94e8639f671367ff78aa0731eae6111dc557b4327499037bafbc08eaca"
+    },
+    "cp062-caption-pairs/SeriesFixture.cpp": {
+      "bytes": 2536,
+      "sha256": "78e91ddea84af6c41b2c920bfc7612abbdd40c8d1919e0610b63887592586e28"
+    },
+    "cp062-caption-pairs/driver.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/driver.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-caption-pairs/plan.json": {
+      "bytes": 3914,
+      "sha256": "f9c5bf944073549c2f8873e60c4c593a7232ba8c21c957112a92baf721256a15"
+    },
+    "cp062-caption-pairs/prepare.py": {
+      "bytes": 3212,
+      "sha256": "76417e7bcf7357767f484bf036bc6e5c7440177f1a6aaa9b0c5895cb7b5a7f73"
+    },
+    "cp062-caption-pairs/result.json": {
+      "bytes": 26849,
+      "sha256": "dc41d28d96cd6f71cb903e981c0e0f722c9eff4686ac6f50fd09e5e10225abca"
+    },
+    "cp062-caption-pairs/verify.py": {
+      "bytes": 5306,
+      "sha256": "91dcbd676a62db7a166428ede793ece1a8c3884ed10317a48e965473fb643eb3"
+    },
+    "cp062-compiler-actual/1-candidate/build/compile.log": {
+      "bytes": 228,
+      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
+    },
+    "cp062-compiler-actual/1-candidate/driver.log": {
+      "bytes": 120,
+      "sha256": "394509068bf9b72aeb6bd3aae0eb3d1c1a95f1c5e5cb517f4583c674e52b9c31"
+    },
+    "cp062-compiler-actual/1-stock/build/compile.log": {
+      "bytes": 228,
+      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
+    },
+    "cp062-compiler-actual/1-stock/driver.log": {
+      "bytes": 116,
+      "sha256": "303f5aa83703089f5fc09b44596fba5ba37ae2380216170e5faac888220146de"
+    },
+    "cp062-compiler-actual/2-candidate/build/compile.log": {
+      "bytes": 228,
+      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
+    },
+    "cp062-compiler-actual/2-candidate/driver.log": {
+      "bytes": 120,
+      "sha256": "c96c74d4499c9f764bf0bf876df070a237eb07dd0ed17fa5136007b4f2c47d40"
+    },
+    "cp062-compiler-actual/2-stock/build/compile.log": {
+      "bytes": 228,
+      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
+    },
+    "cp062-compiler-actual/2-stock/driver.log": {
+      "bytes": 116,
+      "sha256": "c6913e9945d2544493c448f81061ecd1be41d6aab3702aba331b32d5de90beaa"
+    },
+    "cp062-compiler-actual/3-candidate/build/compile.log": {
+      "bytes": 228,
+      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
+    },
+    "cp062-compiler-actual/3-candidate/driver.log": {
+      "bytes": 120,
+      "sha256": "f53781ec524b9cff0a5713b5d82d1b120416a796c53dc219db365008640d39fe"
+    },
+    "cp062-compiler-actual/3-stock/build/compile.log": {
+      "bytes": 228,
+      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
+    },
+    "cp062-compiler-actual/3-stock/driver.log": {
+      "bytes": 116,
+      "sha256": "0e9531718572d259a3d0587b3eeca097120ede3114867ba7bec1a8ec0dbb219a"
+    },
+    "cp062-compiler-actual/driver.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-compiler-actual/driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-compiler-actual/run.json": {
+      "bytes": 7522,
+      "sha256": "b5254db42e0950e5b9d507aeef781468d267c08b89f2b5e7957c444684aa8391"
+    },
+    "cp062-compiler-actual/run.py": {
+      "bytes": 6976,
+      "sha256": "1427d9a4b513fc4940b71858b7a9c18ed53a3c37146842de2a872d7bb0f26f99"
+    },
+    "cp062-compiler-collector/driver.err": {
+      "bytes": 610,
+      "sha256": "462e0958871250f68843e62f9b312531453a52d43138c1f8c6fdd09438e2c955"
+    },
+    "cp062-compiler-collector/driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-compiler-collector/run.json": {
+      "bytes": 743,
+      "sha256": "81d3e0f5295e59e01de2a6235d30fd3e9513ba34e43f5066654a0b4b6b53c8b7"
+    },
+    "cp062-compiler-collector/run.py": {
+      "bytes": 5983,
+      "sha256": "7b3910217584ba4a0027ab55f37984e4b35df8480da82e2f0d4db47a2c50e3af"
+    },
+    "cp062-compiler-livepairs/driver.err": {
+      "bytes": 388,
+      "sha256": "7d4ad6de715b867ae26d1d0b62b53843070ea2e51bb0797f933c8c3737868aaf"
+    },
+    "cp062-compiler-livepairs/driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-compiler-livepairs/run.json": {
+      "bytes": 743,
+      "sha256": "7d2526068d3fd25f0a00f9595108248fb688532bd98f9f028aad0c0fac1855e3"
+    },
+    "cp062-compiler-livepairs/run.py": {
+      "bytes": 6978,
+      "sha256": "a41e950a594516359bb913ad1d3ba4a9a5c4c7d97f6537e9ca05fdcfdd1de8c3"
+    },
+    "cp062-compiler-rounds/1-stock/build/compile.log": {
+      "bytes": 228,
+      "sha256": "a134b838ac798c1197a90e124fa9ccda8ac6cedbe1bca2857347c83d67df494d"
+    },
+    "cp062-compiler-rounds/1-stock/driver.log": {
+      "bytes": 116,
+      "sha256": "35d5f51393577f80d049754f62aa2fce5d352a98dd0c2626e1934a41af0aadd0"
+    },
+    "cp062-compiler-rounds/driver.err": {
+      "bytes": 255,
+      "sha256": "ace9b1fcb9d8daf762452f0638c58b72f245b89d3a3c256870a70fa5d230d4c9"
+    },
+    "cp062-compiler-rounds/driver.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-compiler-rounds/run.json": {
+      "bytes": 2267,
+      "sha256": "80f216453e18bff61f468d77cc7c88e62c9b3a0fa7ba02c4fd5bcde86d15c2b4"
+    },
+    "cp062-compiler-rounds/run.py": {
+      "bytes": 6083,
+      "sha256": "f0e87241b425b28bdcfd61ffe27fb54bc643d9ee528ca3d172df66d7cdccd855"
+    },
+    "cp062-guild-treasury/A-guild-sync-compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/A-guild-sync-normal.log": {
+      "bytes": 6143,
+      "sha256": "987cb9df3147dcef69dbb2b94efa9456eafe8ddcc72dd6d4ca02813aa4260a83"
+    },
+    "cp062-guild-treasury/B-guild-sync-compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/B-guild-sync-normal.log": {
+      "bytes": 6143,
+      "sha256": "42bb493bf52e5d3f6b663d2f7ab66cb74a981dd4b0ea86b06849922944dd4adb"
+    },
+    "cp062-guild-treasury/TreasuryNormal.java": {
+      "bytes": 5368,
+      "sha256": "6605528df5e87d780ea98820145d7a103039ca4e53c1131694c9e848178bca30"
+    },
+    "cp062-guild-treasury/applied.json": {
+      "bytes": 439,
+      "sha256": "0bbf161f462f76e602529bc5f408b0dc4de35c5612b3d86980946eabad54820f"
+    },
+    "cp062-guild-treasury/build.json": {
+      "bytes": 728,
+      "sha256": "4e5b4629021fed02da3f148aa66b04c420a8c5f2e5407359b3761f414b0487a9"
+    },
+    "cp062-guild-treasury/build.py": {
+      "bytes": 2432,
+      "sha256": "f4a2790dacb0e2c29f68bc7402f33420211564bb354b63433198819c4ce33a79"
+    },
+    "cp062-guild-treasury/live-driver.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/live-driver.out": {
+      "bytes": 138,
+      "sha256": "79e291cc36e1003a747bac825fbb0a870bf37937960ffdfd110408518e0e2260"
+    },
+    "cp062-guild-treasury/live-live-compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/live-live-ignored.log": {
+      "bytes": 222,
+      "sha256": "3afcfa7b065ec9e0d26d6f316013699753f5a04adb5da758769f9b3434792af7"
+    },
+    "cp062-guild-treasury/live-live-ignored.sqlite": {
+      "bytes": 487424,
+      "sha256": "1bd0850a9f42c145613af8d1fdaf312589d3b5f51ccf4d0c110afb21688e9473"
+    },
+    "cp062-guild-treasury/live-live-noninteger.log": {
+      "bytes": 228,
+      "sha256": "812132ebc07f87a0b84637b52d2795316d2a1c603b45d4333d4bdb7e1475c444"
+    },
+    "cp062-guild-treasury/live-live-noninteger.sqlite": {
+      "bytes": 487424,
+      "sha256": "1fc44cd43225d46e6cfd04fb516ce2fccf6fda5b801698c49ba348e52cd2ad9e"
+    },
+    "cp062-guild-treasury/live-live-ordinary.log": {
+      "bytes": 224,
+      "sha256": "01738909eda1f356a9073180ecd7a14a88e7a8549067088860e5f54deeca1a9a"
+    },
+    "cp062-guild-treasury/live-live-ordinary.sqlite": {
+      "bytes": 487424,
+      "sha256": "225d55314004789a12f4708cb10fedcf805ad83af03fde7fd535cc4c7a707ab0"
+    },
+    "cp062-guild-treasury/live-live-rewritten.log": {
+      "bytes": 226,
+      "sha256": "cb203c06658d1146877d4797a2ae8d84c12efe2ed76cd979af4f0f4d1afcfafd"
+    },
+    "cp062-guild-treasury/live-live-rewritten.sqlite": {
+      "bytes": 487424,
+      "sha256": "1637b93f2d0dc0a2fc5f242426998daf8870f7feeb9780fbdb62cab4bb0570e3"
+    },
+    "cp062-guild-treasury/live-live-wide.log": {
+      "bytes": 216,
+      "sha256": "b61606720159a255f665ad966a0aba38681d60dc3fc30983c72b3ed03a901056"
+    },
+    "cp062-guild-treasury/live-live-wide.sqlite": {
+      "bytes": 487424,
+      "sha256": "0533c01de1ca7833a833f3621f6207152813686e12ee87661065d61335740e75"
+    },
+    "cp062-guild-treasury/live-normal-build.log": {
+      "bytes": 121,
+      "sha256": "5898a60bac33c4de305bcbd612c72d38f97de083c46c0e422d1aaf5055663eed"
+    },
+    "cp062-guild-treasury/live.json": {
+      "bytes": 5058,
+      "sha256": "8f84a53df31f746eabffaa429422fc70206e773a69471b99390c71ab7b8cffb6"
+    },
+    "cp062-guild-treasury/normal-build.log": {
+      "bytes": 149,
+      "sha256": "94c03046e0f654d03ed0dbb755e9f6c509a61f52ca71ad5b0e7e5521c8ee4656"
+    },
+    "cp062-guild-treasury/normal-release-driver.log": {
+      "bytes": 661,
+      "sha256": "0d19c247223da774ee59b8382aca8f165dbbf7c1dcb4843465652e8ec6ee4678"
+    },
+    "cp062-guild-treasury/ordinary-suite.py": {
+      "bytes": 1489,
+      "sha256": "b0117af72bfb52b783cb0a8853fa906f0d322f245d8db4b9fb7ddeede974b52c"
+    },
+    "cp062-guild-treasury/ordinary-sync-driver.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/ordinary-sync-driver.out": {
+      "bytes": 1422,
+      "sha256": "40362d8a639533ff5b28d8812469fa8eace2178c7d69887ad9c505ca68197309"
+    },
+    "cp062-guild-treasury/ordinary-sync-suite.json": {
+      "bytes": 1998,
+      "sha256": "5f9122751811294d6999e0e7b3d5b18f6bd2a76f10c87d59e697fa0faf92ff9b"
+    },
+    "cp062-guild-treasury/pipeline-driver.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/pipeline-driver.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/pipeline.json": {
+      "bytes": 324,
+      "sha256": "9a45ce835e9d5c026eb811c3f7fd62b711fbc6c7229a719f64988e481152c296"
+    },
+    "cp062-guild-treasury/pipeline.py": {
+      "bytes": 1022,
+      "sha256": "94af88598f677ece6dff70089d1a4b98fe3785b10472b1fd7f29309da291548c"
+    },
+    "cp062-guild-treasury/prepare.py": {
+      "bytes": 6067,
+      "sha256": "f8d785b049b0a97eb2ace5289ef5da98617adbfa2725f26974bfa2cb0923871f"
+    },
+    "cp062-guild-treasury/production-plan.json": {
+      "bytes": 1611,
+      "sha256": "af043ad24f8040c592ab84c3ec0706ab2f90c2886284e607dd72aec6979a909f"
+    },
+    "cp062-guild-treasury/stage-A-compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/stage-A-ignored.log": {
+      "bytes": 405,
+      "sha256": "a9a596f698cd99aace4ea2f0da3cd1a4d423447ea78e627f73add0cf3976f5d5"
+    },
+    "cp062-guild-treasury/stage-A-ignored.sqlite": {
+      "bytes": 487424,
+      "sha256": "b1e571cbe32a124e467fb88994710755007d453e8110a2f186ec5aed7c610a88"
+    },
+    "cp062-guild-treasury/stage-A-noninteger.log": {
+      "bytes": 406,
+      "sha256": "547fca6196bbf7a3ce03decfa9aa6d7cbca46b7672b09097ff1d6fc068b792c7"
+    },
+    "cp062-guild-treasury/stage-A-noninteger.sqlite": {
+      "bytes": 487424,
+      "sha256": "1fc44cd43225d46e6cfd04fb516ce2fccf6fda5b801698c49ba348e52cd2ad9e"
+    },
+    "cp062-guild-treasury/stage-A-ordinary.log": {
+      "bytes": 222,
+      "sha256": "adbd36e09c6dc133e17b24c44e5b84e0020fbd11ed08fa9cbe7a0d4cdae94a46"
+    },
+    "cp062-guild-treasury/stage-A-ordinary.sqlite": {
+      "bytes": 487424,
+      "sha256": "ceed796207b37557b4cb529e5f1e8b5f7791b4e72c4479ef4b9679da81670c91"
+    },
+    "cp062-guild-treasury/stage-A-rewritten.log": {
+      "bytes": 407,
+      "sha256": "6facc7d71544e40b5cfb7e5c2eaa1032562e1f36920059f029461b29d9952885"
+    },
+    "cp062-guild-treasury/stage-A-rewritten.sqlite": {
+      "bytes": 487424,
+      "sha256": "3fac41b5c5c868719b79eb9ed0a34a455eeb4841cf833b9f7f614e6449992b82"
+    },
+    "cp062-guild-treasury/stage-A-wide.log": {
+      "bytes": 388,
+      "sha256": "d28f78f8da1ac9f24cae61ca422209d5a7d46709f822df289d4dc63dac7b3dd6"
+    },
+    "cp062-guild-treasury/stage-A-wide.sqlite": {
+      "bytes": 487424,
+      "sha256": "4b1b3a3fdc98a4b17f93c588c7358da49d40b234b9d5bb0dd2b20b1a44145f53"
+    },
+    "cp062-guild-treasury/stage-B-compile.log": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-guild-treasury/stage-B-ignored.log": {
+      "bytes": 220,
+      "sha256": "29397d9aeafb74eef7698dda950fc6930ff0d6bdda6e05fd6ad14c529a6122ee"
+    },
+    "cp062-guild-treasury/stage-B-ignored.sqlite": {
+      "bytes": 487424,
+      "sha256": "1bd0850a9f42c145613af8d1fdaf312589d3b5f51ccf4d0c110afb21688e9473"
+    },
+    "cp062-guild-treasury/stage-B-noninteger.log": {
+      "bytes": 226,
+      "sha256": "66259f3e9dbe3693b699b47d3a9686529ba23a92a706f447a8f17af303927cb4"
+    },
+    "cp062-guild-treasury/stage-B-noninteger.sqlite": {
+      "bytes": 487424,
+      "sha256": "1fc44cd43225d46e6cfd04fb516ce2fccf6fda5b801698c49ba348e52cd2ad9e"
+    },
+    "cp062-guild-treasury/stage-B-ordinary.log": {
+      "bytes": 222,
+      "sha256": "05b4d444dbf2d9f67b4e03e7707415dfc5d3361c64f2aadb190c077bfc8eb433"
+    },
+    "cp062-guild-treasury/stage-B-ordinary.sqlite": {
+      "bytes": 487424,
+      "sha256": "f66675147d553790bd6646f748fa02530c786ac560b928435d0faa01c90e3187"
+    },
+    "cp062-guild-treasury/stage-B-rewritten.log": {
+      "bytes": 224,
+      "sha256": "559c25826de564e8582f29c4b180672000065574d256e44c44e1405ff2699a6a"
+    },
+    "cp062-guild-treasury/stage-B-rewritten.sqlite": {
+      "bytes": 487424,
+      "sha256": "1637b93f2d0dc0a2fc5f242426998daf8870f7feeb9780fbdb62cab4bb0570e3"
+    },
+    "cp062-guild-treasury/stage-B-wide.log": {
+      "bytes": 214,
+      "sha256": "45609fa371f246e953ea4ec9a341eb6db7bb02e7300f0bb83cb7895b37a70bc7"
+    },
+    "cp062-guild-treasury/stage-B-wide.sqlite": {
+      "bytes": 487424,
+      "sha256": "0533c01de1ca7833a833f3621f6207152813686e12ee87661065d61335740e75"
+    },
+    "cp062-guild-treasury/stage.json": {
+      "bytes": 10416,
+      "sha256": "2147a223ec3cf6bf974c6415a080e3c13b709ee00d684b4f4b05b2185b378d38"
+    },
+    "cp062-guild-treasury/staged-real-isolated-driver.log": {
+      "bytes": 232,
+      "sha256": "1d7ad8c9f2c47d1b8d2093519e395371bc21225fb2be4ee2cc0971733694b7da"
+    },
+    "cp062-guild-treasury/validate.py": {
+      "bytes": 4332,
+      "sha256": "7765f12054272c45c2775d675f6f877b75025a8edcf8147e4aa118546fdb9674"
+    },
+    "cp062-map-schema/applied.json": {
+      "bytes": 113,
+      "sha256": "51b2a0cfaede400a89e101f8dbeafbd58a4aab6225d5418426160cc16158a32c"
+    },
+    "cp062-map-schema/duplicate-root-list/MapRenderTimeInfo.xml": {
+      "bytes": 44138,
+      "sha256": "1bfe8c806fe9c733332087a790138c04298cb93e786520b55826c04b525db132"
+    },
+    "cp062-map-schema/empty-correct/MapRenderTimeInfo.xml": {
+      "bytes": 129,
+      "sha256": "05935a6e99a139326ecb613b139cf1ce96c46327504076fd323d97329bcf61be"
+    },
+    "cp062-map-schema/live-driver.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/live-driver.out": {
+      "bytes": 302,
+      "sha256": "3cdfd1c8688bcf0bfe99fbf14399d3e266efa4d89591abc5eb6d93e51fc09dd2"
+    },
+    "cp062-map-schema/live-live-actual.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/live-live-actual.json": {
       "bytes": 18515,
       "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
     },
-    "cp061-calendar-weekday/live-live-registered.out": {
+    "cp062-map-schema/live-live-actual.out": {
       "bytes": 1789,
       "sha256": "1d8235be095c628104ce92e17b1a4bae1f05e2808e04d33b316d663f3da0cfcf"
     },
-    "cp061-calendar-weekday/live-live-unknown-day.err": {
-      "bytes": 44,
-      "sha256": "d7785c290aa2b72325fcda9701bdc9dd90dadd5a85c749f9a5bbd9fe301d2b7c"
-    },
-    "cp061-calendar-weekday/live-live-unknown-day.out": {
+    "cp062-map-schema/live-live-archive.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/live.json": {
-      "bytes": 1869,
-      "sha256": "c29ecdd9ea376b6839364ea61f60af783653342f8d016d15b1421f143d4d3db6"
-    },
-    "cp061-calendar-weekday/mixed-type/MapRenderTimeInfo.xml": {
-      "bytes": 44103,
-      "sha256": "3160090d0048c4a73444884521fa9892df74f17a63da566cbb3eb37a17890cad"
-    },
-    "cp061-calendar-weekday/no-day/MapRenderTimeInfo.xml": {
-      "bytes": 43761,
-      "sha256": "4db9fa97e999e76f7f4022041abf8ecc5900577b81c8af8b307677fca45cb1c8"
-    },
-    "cp061-calendar-weekday/ordered-subset/MapRenderTimeInfo.xml": {
-      "bytes": 43857,
-      "sha256": "488632323eed55f0b024b728387f1b214378198679e10f9ff0d80f89faa5c462"
-    },
-    "cp061-calendar-weekday/plan.json": {
-      "bytes": 482,
-      "sha256": "670617a48dd24dad291329f988adb69c731d9937df69dd5440ca590b963e07a0"
-    },
-    "cp061-calendar-weekday/stage-A-archive.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-calendar-weekday/stage-A-archive.json": {
+    "cp062-map-schema/live-live-archive.json": {
       "bytes": 18438,
       "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
     },
-    "cp061-calendar-weekday/stage-A-archive.out": {
+    "cp062-map-schema/live-live-archive.out": {
       "bytes": 1678,
       "sha256": "215e42ad81990164bd1a34be044fe9ca68ac367caac163430e6962fc89d6bc30"
     },
-    "cp061-calendar-weekday/stage-A-mixed-type.err": {
+    "cp062-map-schema/live-live-duplicate-root-list.err": {
+      "bytes": 72,
+      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
+    },
+    "cp062-map-schema/live-live-duplicate-root-list.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-A-mixed-type.json": {
-      "bytes": 18475,
-      "sha256": "f4d846adc83e096e47eb3c62eb1205f8253261e170c750fd543f7374333ae09e"
-    },
-    "cp061-calendar-weekday/stage-A-mixed-type.out": {
-      "bytes": 1768,
-      "sha256": "b5120c45dd35e67f61d270051399581281dd998ef00696cdeb50dd042554a310"
-    },
-    "cp061-calendar-weekday/stage-A-no-day.err": {
-      "bytes": 44,
-      "sha256": "d7785c290aa2b72325fcda9701bdc9dd90dadd5a85c749f9a5bbd9fe301d2b7c"
-    },
-    "cp061-calendar-weekday/stage-A-no-day.out": {
+    "cp062-map-schema/live-live-empty-correct.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-A-ordered-subset.err": {
+    "cp062-map-schema/live-live-empty-correct.json": {
+      "bytes": 942,
+      "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
+    },
+    "cp062-map-schema/live-live-empty-correct.out": {
+      "bytes": 904,
+      "sha256": "53ddb1de41bf5b46f9d6565cbce467c1e380bcc28a526a6089b0e0a46df12110"
+    },
+    "cp062-map-schema/live-live-missing-condition-list.err": {
+      "bytes": 69,
+      "sha256": "10eb5de228e1762d564a2a84e7d5dafe4ad2bd14e3484124a770df07f107a6c1"
+    },
+    "cp062-map-schema/live-live-missing-condition-list.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-A-ordered-subset.json": {
-      "bytes": 18299,
-      "sha256": "69d289ef3af2892ce4ad2fecb859799d574d46ab9770672d77f5840440d10d3f"
+    "cp062-map-schema/live-live-missing-sector-list.err": {
+      "bytes": 72,
+      "sha256": "8658bd8afaa28817c9561bcedbf9163c4d01580a17c8fd8451285c2190a3e64d"
     },
-    "cp061-calendar-weekday/stage-A-ordered-subset.out": {
-      "bytes": 1676,
-      "sha256": "6e65a8e49b3a8f78058d4accbf542fd23c5cfa05972508166b442160818d196a"
-    },
-    "cp061-calendar-weekday/stage-A-registered.err": {
+    "cp062-map-schema/live-live-missing-sector-list.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-A-registered.json": {
+    "cp062-map-schema/live-live-unknown-member.err": {
+      "bytes": 69,
+      "sha256": "d8aa255eb45c524e8818c943ad9b61acec3b9e488ab6fbfa78c773e53acd0ff2"
+    },
+    "cp062-map-schema/live-live-unknown-member.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/live-live-unknown-weekday-element.err": {
+      "bytes": 61,
+      "sha256": "cc0194b95f14cbb725a716665008a431aef79f90b11918e62114488336f31d74"
+    },
+    "cp062-map-schema/live-live-unknown-weekday-element.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/live-live-wrong-list-type.err": {
+      "bytes": 72,
+      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
+    },
+    "cp062-map-schema/live-live-wrong-list-type.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/live-live-wrong-real-table.err": {
+      "bytes": 72,
+      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
+    },
+    "cp062-map-schema/live-live-wrong-real-table.out": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/live.json": {
+      "bytes": 2166,
+      "sha256": "311e696e1aa33effdcc5734f147801be22ab20b0921741482c127e737ea81274"
+    },
+    "cp062-map-schema/missing-condition-list/MapRenderTimeInfo.xml": {
+      "bytes": 42992,
+      "sha256": "452c10d771546e15597bebb6352c8f0f4a79dcaee7641eea3807b10929bc7ae6"
+    },
+    "cp062-map-schema/missing-sector-list/MapRenderTimeInfo.xml": {
+      "bytes": 41580,
+      "sha256": "f5d6f190d95b76df278003b7ba57bc9373e50afe546646baa66087209edded52"
+    },
+    "cp062-map-schema/normal.py": {
+      "bytes": 5681,
+      "sha256": "d56be7d573b0c7aa4ab421042a290817f0ca6aada5c74f7d643d9db341dcd998"
+    },
+    "cp062-map-schema/plan.json": {
+      "bytes": 574,
+      "sha256": "0c8b58404cb6b848413a3f8ed1ceaac2743d379f9d1e444f995ddc70af5c2a83"
+    },
+    "cp062-map-schema/stage-A-actual.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/stage-A-actual.json": {
       "bytes": 18515,
       "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
     },
-    "cp061-calendar-weekday/stage-A-registered.out": {
+    "cp062-map-schema/stage-A-actual.out": {
       "bytes": 1789,
       "sha256": "1d8235be095c628104ce92e17b1a4bae1f05e2808e04d33b316d663f3da0cfcf"
     },
-    "cp061-calendar-weekday/stage-A-unknown-day.err": {
-      "bytes": 44,
-      "sha256": "d7785c290aa2b72325fcda9701bdc9dd90dadd5a85c749f9a5bbd9fe301d2b7c"
-    },
-    "cp061-calendar-weekday/stage-A-unknown-day.out": {
+    "cp062-map-schema/stage-A-archive.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-B-archive.err": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-calendar-weekday/stage-B-archive.json": {
+    "cp062-map-schema/stage-A-archive.json": {
       "bytes": 18438,
       "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
     },
-    "cp061-calendar-weekday/stage-B-archive.out": {
+    "cp062-map-schema/stage-A-archive.out": {
       "bytes": 1678,
       "sha256": "215e42ad81990164bd1a34be044fe9ca68ac367caac163430e6962fc89d6bc30"
     },
-    "cp061-calendar-weekday/stage-B-mixed-type.err": {
-      "bytes": 44,
-      "sha256": "d7785c290aa2b72325fcda9701bdc9dd90dadd5a85c749f9a5bbd9fe301d2b7c"
-    },
-    "cp061-calendar-weekday/stage-B-mixed-type.out": {
+    "cp062-map-schema/stage-A-duplicate-root-list.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-B-no-day.err": {
-      "bytes": 44,
-      "sha256": "0b8ab3a1849b37e769dfd6b3725baa9d5e4e5be740d1e7482a5ae80db3715058"
+    "cp062-map-schema/stage-A-duplicate-root-list.json": {
+      "bytes": 18515,
+      "sha256": "001ef1b04b70e758244b7a03d1ff52a8ad27f7f540a2c2894f5ebf2c33569516"
     },
-    "cp061-calendar-weekday/stage-B-no-day.out": {
+    "cp062-map-schema/stage-A-duplicate-root-list.out": {
+      "bytes": 1789,
+      "sha256": "79508f8422d84fd937495102e05cdc6fe15cabefd26d70f54bbfb0756f52cd93"
+    },
+    "cp062-map-schema/stage-A-empty-correct.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-B-ordered-subset.err": {
+    "cp062-map-schema/stage-A-empty-correct.json": {
+      "bytes": 942,
+      "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
+    },
+    "cp062-map-schema/stage-A-empty-correct.out": {
+      "bytes": 904,
+      "sha256": "53ddb1de41bf5b46f9d6565cbce467c1e380bcc28a526a6089b0e0a46df12110"
+    },
+    "cp062-map-schema/stage-A-missing-condition-list.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-B-ordered-subset.json": {
-      "bytes": 18299,
-      "sha256": "69d289ef3af2892ce4ad2fecb859799d574d46ab9770672d77f5840440d10d3f"
+    "cp062-map-schema/stage-A-missing-condition-list.json": {
+      "bytes": 17422,
+      "sha256": "8d56350c12ed3f795fb11bed6b70f721f5136c572e537dc0cde126cab50ebfc0"
     },
-    "cp061-calendar-weekday/stage-B-ordered-subset.out": {
-      "bytes": 1676,
-      "sha256": "6e65a8e49b3a8f78058d4accbf542fd23c5cfa05972508166b442160818d196a"
+    "cp062-map-schema/stage-A-missing-condition-list.out": {
+      "bytes": 1184,
+      "sha256": "1e17042d82d39bdc3caa09d674e049b8e4dbb965ac563a0c6c43d02ea84159f9"
     },
-    "cp061-calendar-weekday/stage-B-registered.err": {
+    "cp062-map-schema/stage-A-missing-sector-list.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage-B-registered.json": {
+    "cp062-map-schema/stage-A-missing-sector-list.json": {
+      "bytes": 16931,
+      "sha256": "0e6988f8145fa7b3a3b180955ce8632bbb32892db627a7a533eaec0a0b04429d"
+    },
+    "cp062-map-schema/stage-A-missing-sector-list.out": {
+      "bytes": 1184,
+      "sha256": "dabc05b7e9eade84580799aab876ff0591cdcfc36465d100cec913be173453b9"
+    },
+    "cp062-map-schema/stage-A-unknown-member.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/stage-A-unknown-member.json": {
+      "bytes": 18532,
+      "sha256": "7fa4ddf524e06f09c7278433cb9b036e769699d7550d2bd62c781a5bd28c57fa"
+    },
+    "cp062-map-schema/stage-A-unknown-member.out": {
+      "bytes": 1806,
+      "sha256": "0e82d347c597dcae94eafd2539f176fef4571c259178711560727db55e998e1c"
+    },
+    "cp062-map-schema/stage-A-unknown-weekday-element.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/stage-A-unknown-weekday-element.json": {
+      "bytes": 18533,
+      "sha256": "3a28f8cb82a9890490613a0ed73657b921e2c9bdfda023f35c2e9be2a8d59a1b"
+    },
+    "cp062-map-schema/stage-A-unknown-weekday-element.out": {
+      "bytes": 1807,
+      "sha256": "066c1f33330380cb5dd0c212310116d0f6de028f0248d06273fccc1b4ee74096"
+    },
+    "cp062-map-schema/stage-A-wrong-list-type.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/stage-A-wrong-list-type.json": {
+      "bytes": 18515,
+      "sha256": "32786d7fa8e30e3c552a0816c4fd653029fd0f1a99097adaf142430248d6b69a"
+    },
+    "cp062-map-schema/stage-A-wrong-list-type.out": {
+      "bytes": 1789,
+      "sha256": "80f19d5706228ab3740bd41cf0eca2da7a6b16dcdef3e9e3e399137fedcdb49f"
+    },
+    "cp062-map-schema/stage-A-wrong-real-table.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/stage-A-wrong-real-table.json": {
+      "bytes": 1190,
+      "sha256": "30d77dec20a6a0ff8c7a437ca567fb82ca21e95db1f660ce7634799db6262f3d"
+    },
+    "cp062-map-schema/stage-A-wrong-real-table.out": {
+      "bytes": 1152,
+      "sha256": "423e61ed9089d98bd5e947f145cf79414bfd23cb42ab9c3adcb01c1a02c1d5cc"
+    },
+    "cp062-map-schema/stage-B-actual.err": {
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "cp062-map-schema/stage-B-actual.json": {
       "bytes": 18515,
       "sha256": "9d2c0de430bf7b35d5d51e2bf75d7e84926f356f0b2443593e21de61ab450e45"
     },
-    "cp061-calendar-weekday/stage-B-registered.out": {
+    "cp062-map-schema/stage-B-actual.out": {
       "bytes": 1789,
       "sha256": "1d8235be095c628104ce92e17b1a4bae1f05e2808e04d33b316d663f3da0cfcf"
     },
-    "cp061-calendar-weekday/stage-B-unknown-day.err": {
-      "bytes": 44,
-      "sha256": "d7785c290aa2b72325fcda9701bdc9dd90dadd5a85c749f9a5bbd9fe301d2b7c"
-    },
-    "cp061-calendar-weekday/stage-B-unknown-day.out": {
+    "cp062-map-schema/stage-B-archive.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-calendar-weekday/stage.json": {
-      "bytes": 2879,
-      "sha256": "04ce064c25d7f86c804a954e30259789cd6ddbc3a8dbd9babce90e4377707e88"
+    "cp062-map-schema/stage-B-archive.json": {
+      "bytes": 18438,
+      "sha256": "bf77b8f9b99843b4bb5c303b6368a5b8f1cba2d34de0e20e837defd3a293d750"
     },
-    "cp061-calendar-weekday/test-normal.py": {
-      "bytes": 5606,
-      "sha256": "eaed3b77ce30d550e2e739dc6f7ebe3aaff71006907a982c98c215db8ba3c5df"
+    "cp062-map-schema/stage-B-archive.out": {
+      "bytes": 1678,
+      "sha256": "215e42ad81990164bd1a34be044fe9ca68ac367caac163430e6962fc89d6bc30"
     },
-    "cp061-calendar-weekday/unknown-day/MapRenderTimeInfo.xml": {
-      "bytes": 44105,
-      "sha256": "9aab65b9d15ac7f58e2915983be6e604f24299b0891d9371f7a68ed353c4f587"
+    "cp062-map-schema/stage-B-duplicate-root-list.err": {
+      "bytes": 72,
+      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
     },
-    "cp061-hud-layout/0-candidate.log": {
+    "cp062-map-schema/stage-B-duplicate-root-list.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-hud-layout/0-candidate/browser.json": {
-      "bytes": 3369,
-      "sha256": "4afed97878749a1cde691f827a24d0cef33ceff96ab4a1f9ebe547d5906f8a49"
-    },
-    "cp061-hud-layout/0-candidate/operator-report.json": {
-      "bytes": 2126,
-      "sha256": "eebe6fa767483f1a038dee1d98d6326c5717d95c66da287d2df83517e06ea353"
-    },
-    "cp061-hud-layout/0-candidate/practice-ui-before-operator.json": {
-      "bytes": 3116,
-      "sha256": "000a305bec6381203d704655182efbf0db00fcafc8c7c9a732eeba3fdc2e77e1"
-    },
-    "cp061-hud-layout/0-candidate/telemetry-hud.png": {
-      "bytes": 57550,
-      "sha256": "72cb296d2c3ebb865d30e04e22f3a601819e22c9b7ac11edc8ebc0353169c6df"
-    },
-    "cp061-hud-layout/0-stock.log": {
+    "cp062-map-schema/stage-B-empty-correct.err": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-hud-layout/0-stock/browser.json": {
-      "bytes": 3568,
-      "sha256": "8fcc3fab00e8ad234af3a0a7877fdfe832ad17d9028bf520970b4a981c35f04b"
+    "cp062-map-schema/stage-B-empty-correct.json": {
+      "bytes": 942,
+      "sha256": "3f9938af34df9bee74717ff1624b5b735c3c18b9f389458927ef0e3d45f1cb74"
     },
-    "cp061-hud-layout/0-stock/operator-report.json": {
-      "bytes": 2305,
-      "sha256": "9521d0a90783bab2595d3c6c7acf14bb85cf0b222883b9b90e9ffa67ab29788f"
+    "cp062-map-schema/stage-B-empty-correct.out": {
+      "bytes": 904,
+      "sha256": "53ddb1de41bf5b46f9d6565cbce467c1e380bcc28a526a6089b0e0a46df12110"
     },
-    "cp061-hud-layout/0-stock/practice-ui-before-operator.json": {
-      "bytes": 3315,
-      "sha256": "5e1b6741f3b95a9e8171a03c5562039776f852afad91f6cc5a9bb6cf719c3f9a"
+    "cp062-map-schema/stage-B-missing-condition-list.err": {
+      "bytes": 69,
+      "sha256": "10eb5de228e1762d564a2a84e7d5dafe4ad2bd14e3484124a770df07f107a6c1"
     },
-    "cp061-hud-layout/0-stock/telemetry-hud.png": {
-      "bytes": 62692,
-      "sha256": "e306b4fe94775a4b384ac3a2890f92b031578578ec9486a5510459046fd7955c"
-    },
-    "cp061-hud-layout/1-candidate.log": {
+    "cp062-map-schema/stage-B-missing-condition-list.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-hud-layout/1-candidate/browser.json": {
-      "bytes": 9874,
-      "sha256": "f5ce7c33a4b09b5bbbc3bd004277771ffc43b519ce17870c2895e9115694aae7"
+    "cp062-map-schema/stage-B-missing-sector-list.err": {
+      "bytes": 72,
+      "sha256": "8658bd8afaa28817c9561bcedbf9163c4d01580a17c8fd8451285c2190a3e64d"
     },
-    "cp061-hud-layout/1-candidate/operator-report.json": {
-      "bytes": 7956,
-      "sha256": "7d4704e505449d5c4a0d348a201b50cbe0afc1171a48a9a4e51cf20c4c1de4d9"
-    },
-    "cp061-hud-layout/1-candidate/practice-ui-before-operator.json": {
-      "bytes": 9621,
-      "sha256": "17237c67203fedb764970acb4a6cb5253e3f4e8dbbab7cd8d6ed35fefb01d091"
-    },
-    "cp061-hud-layout/1-candidate/telemetry-hud.png": {
-      "bytes": 62411,
-      "sha256": "fe61fde65a7225e6bd252a1dcd49443b6ee309ff302499dccb2c6b9df7375fd7"
-    },
-    "cp061-hud-layout/1-stock.log": {
+    "cp062-map-schema/stage-B-missing-sector-list.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-hud-layout/1-stock/browser.json": {
-      "bytes": 9821,
-      "sha256": "23372f1bc6ec9ca66428b8f8925874144f2cc2e1297f1ca7b991826d70b3a900"
+    "cp062-map-schema/stage-B-unknown-member.err": {
+      "bytes": 69,
+      "sha256": "d8aa255eb45c524e8818c943ad9b61acec3b9e488ab6fbfa78c773e53acd0ff2"
     },
-    "cp061-hud-layout/1-stock/operator-report.json": {
-      "bytes": 7906,
-      "sha256": "24ea35d2a7360e1fb8f21f5771408356c16679bd2356737169fe4525c95d08a8"
-    },
-    "cp061-hud-layout/1-stock/practice-ui-before-operator.json": {
-      "bytes": 9568,
-      "sha256": "c871602f00272bfb5f08ef5b53def326429fda92566788f3bb22f0d65b7d68e5"
-    },
-    "cp061-hud-layout/1-stock/telemetry-hud.png": {
-      "bytes": 62323,
-      "sha256": "db8856edef666da012ec585faa6ce2d0ec5faf70185eba2943df975ac07c3387"
-    },
-    "cp061-hud-layout/2-candidate.log": {
+    "cp062-map-schema/stage-B-unknown-member.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-hud-layout/2-candidate/browser.json": {
-      "bytes": 10087,
-      "sha256": "7f7af0f52f94e293317ddcea43f286d52b82af82e58d1914409b1260fcc22536"
+    "cp062-map-schema/stage-B-unknown-weekday-element.err": {
+      "bytes": 61,
+      "sha256": "cc0194b95f14cbb725a716665008a431aef79f90b11918e62114488336f31d74"
     },
-    "cp061-hud-layout/2-candidate/operator-report.json": {
-      "bytes": 8145,
-      "sha256": "ece83597756b98f0ce04f630d16c1f3443c73acc163fdda84635c8d1454a7eb0"
-    },
-    "cp061-hud-layout/2-candidate/practice-ui-before-operator.json": {
-      "bytes": 9834,
-      "sha256": "3578d8c4a815a596cbc373c0b09c70adc2e1f6476f7745eb82ccecf40c697142"
-    },
-    "cp061-hud-layout/2-candidate/telemetry-hud.png": {
-      "bytes": 57876,
-      "sha256": "571ab5340f565dedb57e37b7af08f9533292ddeb34364850fc3bb77d375ed21e"
-    },
-    "cp061-hud-layout/2-stock.log": {
+    "cp062-map-schema/stage-B-unknown-weekday-element.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-hud-layout/2-stock/browser.json": {
-      "bytes": 10056,
-      "sha256": "dd176f4cd31317ac31a47b88f892f8593d5c973b50fb20f7414a1341e3ce25ad"
+    "cp062-map-schema/stage-B-wrong-list-type.err": {
+      "bytes": 72,
+      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
     },
-    "cp061-hud-layout/2-stock/operator-report.json": {
-      "bytes": 8114,
-      "sha256": "111929a6bec1717b00810abd19edc08bd30324148d7cb78f260cceddcf973594"
-    },
-    "cp061-hud-layout/2-stock/practice-ui-before-operator.json": {
-      "bytes": 9803,
-      "sha256": "000adb375c53db9d4fafdd749af361dd05bfdbb4e14e1fed566c524cd3af9288"
-    },
-    "cp061-hud-layout/2-stock/telemetry-hud.png": {
-      "bytes": 57784,
-      "sha256": "fc118cc2ba5b1177f408227a766815a415e0a0c3c8b9759853612630977fd71a"
-    },
-    "cp061-hud-layout/3-candidate.log": {
+    "cp062-map-schema/stage-B-wrong-list-type.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-hud-layout/3-candidate/browser.json": {
-      "bytes": 9875,
-      "sha256": "e3a1db836366fcdc4ced4db35508fb43ef8ccbc37337ac13a7ff8ac5403af53e"
+    "cp062-map-schema/stage-B-wrong-real-table.err": {
+      "bytes": 72,
+      "sha256": "a3d31e80ee3de0c1c73c1c98b42ce822ffbccf9fc16cba974077c186ff42579a"
     },
-    "cp061-hud-layout/3-candidate/operator-report.json": {
-      "bytes": 7957,
-      "sha256": "44b9b6a4a3c2e405eb80ffb95c18b45e022e8fb65212452fb721354534b379c9"
-    },
-    "cp061-hud-layout/3-candidate/practice-ui-before-operator.json": {
-      "bytes": 9622,
-      "sha256": "4f04eae4a60e599638693c3fdbcfdd9823b40e6577638eb4c6a1e135d77d73b5"
-    },
-    "cp061-hud-layout/3-candidate/telemetry-hud.png": {
-      "bytes": 62281,
-      "sha256": "22b926a865f4a95ad9910177fa5fb6cf55db1dc246819e8e7222196d369be13e"
-    },
-    "cp061-hud-layout/3-stock.log": {
+    "cp062-map-schema/stage-B-wrong-real-table.out": {
       "bytes": 0,
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
-    "cp061-hud-layout/3-stock/browser.json": {
-      "bytes": 10040,
-      "sha256": "6af32169096fee88aa59e0b0a7aafb4850e4d0cf7122cab1d6fc5b3de70bb24c"
+    "cp062-map-schema/stage.json": {
+      "bytes": 4298,
+      "sha256": "9c36dbd45f2d8d5531b6a619596718801ef7855c462998b967d22e7be8a1690d"
     },
-    "cp061-hud-layout/3-stock/operator-report.json": {
-      "bytes": 8099,
-      "sha256": "2b71c6fd011d4e44e964815568ffaeae8cb49a42ef96a15943c967812b2a03ef"
+    "cp062-map-schema/unknown-member/MapRenderTimeInfo.xml": {
+      "bytes": 44114,
+      "sha256": "06e70dbd9b5278720305995d436ef4ecd5988c8446013ee4541278ffee2481ec"
     },
-    "cp061-hud-layout/3-stock/practice-ui-before-operator.json": {
-      "bytes": 9787,
-      "sha256": "fc6fd5fedfa640feed3b318c85b47abd787ea5105e7399338ed2aba80c4254a6"
+    "cp062-map-schema/unknown-weekday-element/MapRenderTimeInfo.xml": {
+      "bytes": 44145,
+      "sha256": "10c0f7ec355fe2d7e23043deb39c987256f9e4ee0a5512caf60b4d01f4116164"
     },
-    "cp061-hud-layout/3-stock/telemetry-hud.png": {
-      "bytes": 58008,
-      "sha256": "d51a0cc4ca6f424bc894936f06de53f7f3145beb3051e51a59523211f81e36ae"
+    "cp062-map-schema/wrong-list-type/MapRenderTimeInfo.xml": {
+      "bytes": 44102,
+      "sha256": "53187e03c8fb8a35bce2af9ac7bf9d5c384fe5b314a43be5cfeae2c52b4ea852"
     },
-    "cp061-hud-layout/candidate-1280-fixed-display.png": {
-      "bytes": 43145,
-      "sha256": "b4e74a991a51c4b04a705677e971d1a0da8c646cb9f241cca70d6d5821097409"
+    "cp062-map-schema/wrong-real-table/MapRenderTimeInfo.xml": {
+      "bytes": 10956,
+      "sha256": "e3dc4aa03bb2df559ba3daa5787f7f370a39cb8196f63db942c720c6b6e8185b"
     },
-    "cp061-hud-layout/candidate-320-fixed-display.png": {
-      "bytes": 26222,
-      "sha256": "c5bce057227866710c70746f0dd69dc845755d94f427734fe02e9666e2683114"
-    },
-    "cp061-hud-layout/candidate-640-fixed-display.png": {
-      "bytes": 33921,
-      "sha256": "16f8cb43b27c53589742b5a29c7605fd6dc07762e9cf168766ecc89199f84393"
-    },
-    "cp061-hud-layout/contract-v2.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-hud-layout/contract.log": {
-      "bytes": 306,
-      "sha256": "04f8ca86e136ce9ce612e4509614d1bea1401214e7d13e92cad2550818ffab87"
-    },
-    "cp061-hud-layout/display-equivalence.json": {
-      "bytes": 2306,
-      "sha256": "8eed494822e78ac901dee5fdd185262830d183a867472d84710148b1dac6a6df"
-    },
-    "cp061-hud-layout/driver-full.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-hud-layout/equiv-fixed.py": {
-      "bytes": 4775,
-      "sha256": "e5b607943edc3f2085abe4de5eafdde7bb467ab282d29ba016d3c1dca9e3edfa"
-    },
-    "cp061-hud-layout/equiv.py": {
-      "bytes": 4776,
-      "sha256": "4e6cf4e80ff1c098770b5598e0216f4b01eeb6a0e6030b7106a7ce8d582ec5e0"
-    },
-    "cp061-hud-layout/existing-candidate.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp061-hud-layout/existing-stock.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp061-hud-layout/existing-v2-candidate.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp061-hud-layout/existing-v2-stock.log": {
-      "bytes": 630,
-      "sha256": "672345599cb5f2da877c92f8fe88561e159b18a2e5fce38cff73eabf5f9ee875"
-    },
-    "cp061-hud-layout/inputs.json": {
-      "bytes": 833,
-      "sha256": "56dabfd5b9d2832ae40e1ebd1220061ebe31813cdc5e5d1b53652a2d3fdde407"
-    },
-    "cp061-hud-layout/plan.json": {
-      "bytes": 312,
-      "sha256": "79a28c87a6bd06a291ab4fcb9e685c065efcd5b1071af6496dfb8edee0d047e2"
-    },
-    "cp061-hud-layout/prepare.py": {
-      "bytes": 4461,
-      "sha256": "715ada95d790a5a434c997623472289bfc28a5b53a0fe2244bf73f688ec4499a"
-    },
-    "cp061-hud-layout/result-full.json": {
-      "bytes": 5696,
-      "sha256": "9e9682d3a057022c6659785c25e478f6a254b6e5a21ceb4512ca4ff2122049e5"
-    },
-    "cp061-hud-layout/result.json": {
-      "bytes": 1532,
-      "sha256": "a3658ed423dd79d724a827f9cb6eb6226d224dfd14b35d61fb5ad33ca04225e4"
-    },
-    "cp061-hud-layout/run-full.py": {
-      "bytes": 4274,
-      "sha256": "371e02f672b5dc58f6ad60e0815e30d52d0c4a1881fbdbc6a41865125c91f3d9"
-    },
-    "cp061-hud-layout/run.py": {
-      "bytes": 4252,
-      "sha256": "9b0577956cc1f8cf9eb5bea2755efa4015d949c27f44b43c16ca5633e59bdf37"
-    },
-    "cp061-hud-layout/stock-1280-fixed-display.png": {
-      "bytes": 43145,
-      "sha256": "b4e74a991a51c4b04a705677e971d1a0da8c646cb9f241cca70d6d5821097409"
-    },
-    "cp061-hud-layout/stock-320-fixed-display.png": {
-      "bytes": 26222,
-      "sha256": "c5bce057227866710c70746f0dd69dc845755d94f427734fe02e9666e2683114"
-    },
-    "cp061-hud-layout/stock-640-fixed-display.png": {
-      "bytes": 33921,
-      "sha256": "16f8cb43b27c53589742b5a29c7605fd6dc07762e9cf168766ecc89199f84393"
-    },
-    "cp061-hud-layout/witness-javac.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-owned-sloc/current.json": {
+    "cp062-owned-sloc/current.json": {
       "bytes": 863,
-      "sha256": "a92215dfd7758106f2196e68f43297ff70aab97808ee53c7c1c900bd9a71568a"
+      "sha256": "977587cc54dd5c7cb8cb1597df087d689ee7d971ebd81b6c03c630a8e21e4866"
     },
-    "cp061-owned-sloc/run.py": {
+    "cp062-owned-sloc/run.py": {
       "bytes": 1480,
-      "sha256": "619813d62c59fd95fb7ea23b2d8ff0941f7f4003bf76bc9a466bc029cddc3beb"
+      "sha256": "c4a22b84d3de76fd250bfeb4253abac3fd49acd49c92a71a13b441800e7ab812"
     },
-    "cp061-raid-contribution/applied.json": {
-      "bytes": 2293,
-      "sha256": "b72126bd009266956e281f0e7c6f7addb4fec56ad1cfdb5f7d8802e86e35e836"
-    },
-    "cp061-raid-contribution/build.json": {
-      "bytes": 1773,
-      "sha256": "12481b2e968179bcca42e58c820c40aed9bf532665056dc4d4a39afe475e5b23"
-    },
-    "cp061-raid-contribution/build.py": {
-      "bytes": 2424,
-      "sha256": "973af43d09c711fa3f10fe4736723c6dc8bd325ffeccdf18a8355412b17a2bf2"
-    },
-    "cp061-raid-contribution/live2-live-compile.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-raid-contribution/live2-live-healers.log": {
-      "bytes": 178,
-      "sha256": "963cbe496199734f4bbac7c955a35c49cdf8c6acf40281bcabc16f5828aa2ac3"
-    },
-    "cp061-raid-contribution/live2-live-legacy-healers.log": {
-      "bytes": 628,
-      "sha256": "cdbe7ad3bd2bb7124cf7bbdb66ffc76d554df820cb2535a9993c9170b6f30370"
-    },
-    "cp061-raid-contribution/live2-live-ordinary.log": {
-      "bytes": 289,
-      "sha256": "aa3e6dc42ef2ae43a90cb8c7bf96191288738d02bc721ac65013f4f9dd4f0775"
-    },
-    "cp061-raid-contribution/live2-live-wide-read.log": {
-      "bytes": 182,
-      "sha256": "b6c7e8ef37e5633c8874ed584e5d0e85cee02d73db2cd2b574464b386c5cd319"
-    },
-    "cp061-raid-contribution/live2-live-wide-write.log": {
-      "bytes": 184,
-      "sha256": "41b9cdbbda0f1f5ce20de849acc54e122827ca81e2f0ea349d5376572fbe6b1a"
-    },
-    "cp061-raid-contribution/live2-normal-build.log": {
-      "bytes": 124,
-      "sha256": "8df78cbe21442777df973f2a8a3ec99331365ac0a50b61fd9b615e401b95e9f5"
-    },
-    "cp061-raid-contribution/live2.json": {
-      "bytes": 3760,
-      "sha256": "1e091781b4b947c98947b74b2aa46ce2426ea35fefeab0ebce7e93ae3250772d"
-    },
-    "cp061-raid-contribution/normal-build.log": {
-      "bytes": 152,
-      "sha256": "02e773e488742034698868cfdbfce71bca55f86c67c51ba52744c87a6c6df6d6"
-    },
-    "cp061-raid-contribution/prepare.py": {
-      "bytes": 8754,
-      "sha256": "59dfbd10ea58a16314597af9deb7fa47084a8129e07a0f8da9825999a31cd34e"
-    },
-    "cp061-raid-contribution/production-plan.json": {
-      "bytes": 4758,
-      "sha256": "eebb3132b86baa687292038282d5ff84eb9dd52af244413c09bcf8a8d763626b"
-    },
-    "cp061-raid-contribution/stage-A-compile.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-raid-contribution/stage-A-healers.log": {
-      "bytes": 932,
-      "sha256": "af2eced275056ea88c5a52996600319c90be85ab4c4c3353c5fca538adee9575"
-    },
-    "cp061-raid-contribution/stage-A-ordinary.log": {
-      "bytes": 286,
-      "sha256": "05734dd03336a62a5f145dfebeb2f0458dfce34eeb42afdacbce91d62b576f18"
-    },
-    "cp061-raid-contribution/staged2-A-compile.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-raid-contribution/staged2-A-healers.log": {
-      "bytes": 177,
-      "sha256": "94ae925b794e42cfbbbbd2b1b1f8c924d9570f89bd761035d60221b63dd7c04b"
-    },
-    "cp061-raid-contribution/staged2-A-legacy-healers.log": {
-      "bytes": 627,
-      "sha256": "0135fd7bc671e05911031ca7a78d2c07d193b65d8d03d145ea4d7498f15d3e21"
-    },
-    "cp061-raid-contribution/staged2-A-ordinary.log": {
-      "bytes": 288,
-      "sha256": "73a1d00563fee9bc77d44c15c535b73a5d8f4bbdfe77aaf13e940fcb482796df"
-    },
-    "cp061-raid-contribution/staged2-A-wide-read.log": {
-      "bytes": 545,
-      "sha256": "4c1b8b8710bad63e56de406cea9bac08746bba5ce9a258384f18be5cd2f2cc81"
-    },
-    "cp061-raid-contribution/staged2-A-wide-write.log": {
-      "bytes": 555,
-      "sha256": "5fbecae9e6a1125ec213cb6e51389ab661b845f839faf5e52588a9e14bda62cf"
-    },
-    "cp061-raid-contribution/staged2-B-compile.log": {
-      "bytes": 0,
-      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    "cp061-raid-contribution/staged2-B-healers.log": {
-      "bytes": 177,
-      "sha256": "a0dc4112ad2fa33c9e1bbb64412a1dbbec2bdf757544c9d2edfa07b7421aa817"
-    },
-    "cp061-raid-contribution/staged2-B-legacy-healers.log": {
-      "bytes": 627,
-      "sha256": "05612f9b48092e95abf7b70f3688d521aee307c8493d49a40723d1e4c2eb4a1d"
-    },
-    "cp061-raid-contribution/staged2-B-ordinary.log": {
-      "bytes": 288,
-      "sha256": "598e101bc8f7898b9673081b52d7bea368ca889090b1fa9de5b59383e27cd518"
-    },
-    "cp061-raid-contribution/staged2-B-wide-read.log": {
-      "bytes": 181,
-      "sha256": "10a40b2f6a2d5b5a928d0e524ca3cbc012f2e6936f8a10d500ba15a7a580ffc5"
-    },
-    "cp061-raid-contribution/staged2-B-wide-write.log": {
-      "bytes": 183,
-      "sha256": "5f9942740663d63c1e044153a15ca54c1964e513e6a25ee2e54636c5415aa691"
-    },
-    "cp061-raid-contribution/staged2.json": {
-      "bytes": 6113,
-      "sha256": "282203aebb7e0b1b5c589ebd33145ed96284b3c89c51415deaa2c92d8aa33cd2"
-    },
-    "cp061-raid-contribution/validate-positive.py": {
-      "bytes": 8995,
-      "sha256": "7438b47c6f1908a4d2c5112919c802be93b24032bc0c20d36d5948fae068dee9"
-    },
-    "cp061-raid-contribution/validate.py": {
-      "bytes": 8872,
-      "sha256": "242ab739f2227b455036687fe1444c8fb00008e886b7cb22050d2396ba0d7bff"
-    },
-    "cp061-record-and-pair.py": {
-      "bytes": 9642,
-      "sha256": "c49132d9f6ff84a57b89bfb580dbfbfa715176366c5a10bc758f7576b7a03fa1"
+    "cp062-record-and-pair.py": {
+      "bytes": 9139,
+      "sha256": "0d122c8e5e32680d446e26c2637bbd4196f74b4a84fbcb893488961013946589"
     }
   }
 }
