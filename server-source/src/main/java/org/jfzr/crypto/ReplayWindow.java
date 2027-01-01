@@ -114,8 +114,21 @@ public final class ReplayWindow {
     Arrays.fill(this.meta, 0);
   }
 
+  private ReplayWindow(ReplayWindow source) {
+    this.hashes = source.hashes.clone();
+    this.meta = source.meta.clone();
+    this.minTrackedBytes = source.minTrackedBytes;
+    this.cursor = source.cursor;
+    this.count = source.count;
+    this.rejectedCount = source.rejectedCount;
+  }
+
   public ReplayWindow fresh() {
     return new ReplayWindow(this.hashes.length, this.minTrackedBytes);
+  }
+
+  ReplayWindow copy() {
+    return new ReplayWindow(this);
   }
 
   public int capacity() {

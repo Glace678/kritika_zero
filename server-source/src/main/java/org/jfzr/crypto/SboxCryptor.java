@@ -91,16 +91,22 @@ public final class SboxCryptor implements ICryptor {
   }
 
   public static SboxCryptor forClientUplinkWithReplayWindow(int forClientUplinkIndex) {
-    return forClientUplink(forClientUplinkIndex, ReplayWindow.defaultWindow());
-  }
-
-  public static SboxCryptor forClientUplink(int forClientUplinkIndex, ReplayWindow window) {
     return new SboxCryptor(
         internalDecodeTable(),
         "DefaultCryptor/dec-uplink",
         forClientUplinkIndex,
         Direction.DECODE_UPLINK,
-        window);
+        ReplayWindow.defaultWindow());
+  }
+
+  public static SboxCryptor forClientUplink(int forClientUplinkIndex, ReplayWindow window) {
+    ReplayWindow isolatedWindow = window == null ? null : window.fresh();
+    return new SboxCryptor(
+        internalDecodeTable(),
+        "DefaultCryptor/dec-uplink",
+        forClientUplinkIndex,
+        Direction.DECODE_UPLINK,
+        isolatedWindow);
   }
 
   public static SboxCryptor forServerDownlink(int forServerDownlinkIndex) {
@@ -230,7 +236,7 @@ public final class SboxCryptor implements ICryptor {
     synchronized (this.stateLock) {
       ReplayWindow window = ensureReplayWindow();
       int startRow = rowOf(this.counter);
-      if (!window.checkAndRecord(startRow, payload, offset, length)) {
+      if (!window.checkAndRecord(startRow, result, 0, length)) {
         throw new ReplayDetectedException(startRow, length, this.counter);
       }
       transformLocked(result, 0, length);
@@ -282,7 +288,9 @@ public final class SboxCryptor implements ICryptor {
   }
 
   public long frameCount() {
-    return this.frameCount;
+    synchronized (this.stateLock) {
+      return this.frameCount;
+    }
   }
 
   public boolean isDecodeDirection() {
@@ -290,6 +298,8 @@ public final class SboxCryptor implements ICryptor {
   }
 
   public ReplayWindow replayWindow() {
-    return this.replayWindow;
+    synchronized (this.stateLock) {
+      return this.replayWindow == null ? null : this.replayWindow.copy();
+    }
   }
 }
