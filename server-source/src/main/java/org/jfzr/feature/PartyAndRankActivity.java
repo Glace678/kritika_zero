@@ -73,7 +73,9 @@ public final class PartyAndRankActivity {
     }
     int safeLimit = Math.min(200, limit);
     String normalizedActivity = activityId.trim();
-    return stateDao.runRead(
+    return runReadOnly(
+        stateDao,
+        List.of(),
         conn -> {
           if (!tableExists(conn, "p12_activity_rank")) {
             return List.of();
@@ -108,7 +110,9 @@ public final class PartyAndRankActivity {
       return null;
     }
     String normalizedActivity = activityId.trim();
-    return stateDao.runRead(
+    return runReadOnly(
+        stateDao,
+        null,
         conn -> {
           if (!tableExists(conn, "p12_activity_rank")) {
             return null;
@@ -118,12 +122,26 @@ public final class PartyAndRankActivity {
   }
 
   private static <T> T runReadOnly(
-      P12WaveStateDao stateDao, P12WaveStateDao.SqlWriteWork<T> work) {
+      P12WaveStateDao stateDao, T emptyResult, P12WaveStateDao.SqlWriteWork<T> work) {
+    if (stateDao.database() == null) {
+      return emptyResult;
+    }
     if (stateDao.usesBatchEngine()) {
+      if (!activityRankTableExists(stateDao)) {
+        return emptyResult;
+      }
       return stateDao.runRead(work);
     }
     try (Connection conn = stateDao.database().open()) {
       return work.execute(conn);
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Activity rank read failed", failure);
+    }
+  }
+
+  private static boolean activityRankTableExists(P12WaveStateDao stateDao) {
+    try (Connection conn = stateDao.database().open()) {
+      return tableExists(conn, "p12_activity_rank");
     } catch (SQLException failure) {
       throw new IllegalStateException("Activity rank read failed", failure);
     }
