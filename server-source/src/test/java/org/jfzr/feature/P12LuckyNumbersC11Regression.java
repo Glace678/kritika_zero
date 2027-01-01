@@ -14,6 +14,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.data.Database;
@@ -21,6 +24,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
 import org.jfzr.feature.ContractAndLuckyService.LuckyRankRow;
+import org.jfzr.protocol.LoginProtocolCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
@@ -61,6 +65,7 @@ public final class P12LuckyNumbersC11Regression {
       verifyEventExpiredBlocking(db, now);
       verifyUnsupportedAndPacketDispatch(db, now);
       verifyWindowDeactivationGuard(db, dao, now);
+      verifyFailClosedRewardCatalogAndSchemaRollback(tmpDir, now);
 
       System.out.println("{\"p12LuckyNumbersC11Assertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
@@ -210,8 +215,11 @@ public final class P12LuckyNumbersC11Regression {
     check(Boolean.TRUE.equals(fix.fields().get("IsFixed")), "0xD2E4 IsFixed=true");
     check(Integer.valueOf(lockMask).equals(fix.fields().get("AffixLockMask")), "lock mask persisted=5");
     check(fix.fields().get("BoardInfo") instanceof Map<?, ?>, "0xD2E4 BoardInfo present");
-    check(((Number) fix.fields().get("UpdateTime")).longValue() >= 1_000_000_000_000_000L,
-        "0xD2E4 UpdateTime in microseconds");
+    long fixUpdateTime = ((Number) fix.fields().get("UpdateTime")).longValue();
+    long expectedFixMicros = LoginProtocolCodec.appleMicroseconds(
+        LocalDateTime.ofInstant(Instant.ofEpochMilli((now + 2) * 1000L), ZoneOffset.UTC));
+    check(fixUpdateTime >= 19_000_000_000_000_000L && fixUpdateTime == expectedFixMicros,
+        "0xD2E4 UpdateTime matches 1400-epoch appleMicroseconds");
     List<Integer> slotsBefore = (List<Integer>) fix.fields().get("AffixSlots");
     check(slotsBefore != null && slotsBefore.size() == 4, "4 affix slots initialized");
     Packet fixWire = P12BinaryWireCodec.encodeReply(
@@ -226,8 +234,11 @@ public final class P12LuckyNumbersC11Regression {
     check(Boolean.TRUE.equals(reroll.fields().get("IsFixed")), "0xC562 preserves IsFixed=true");
     check(Integer.valueOf(lockMask).equals(reroll.fields().get("AffixLockMask")), "0xC562 preserves mask=5");
     check(Long.valueOf(1L).equals(reroll.fields().get("RerollCount")), "0xC562 RerollCount=1");
-    check(((Number) reroll.fields().get("UpdateTime")).longValue() >= 1_000_000_000_000_000L,
-        "0xC562 UpdateTime in microseconds");
+    long rerollUpdateTime = ((Number) reroll.fields().get("UpdateTime")).longValue();
+    long expectedRerollMicros = LoginProtocolCodec.appleMicroseconds(
+        LocalDateTime.ofInstant(Instant.ofEpochMilli((now + 3) * 1000L), ZoneOffset.UTC));
+    check(rerollUpdateTime >= 19_000_000_000_000_000L && rerollUpdateTime == expectedRerollMicros,
+        "0xC562 UpdateTime matches 1400-epoch appleMicroseconds");
     check(reroll.fields().get("BoardInfo") instanceof Map<?, ?>, "0xC562 BoardInfo present");
     checkNonEmptyMap(reroll.fields().get("BoardData"), "0xC562 BoardData non-empty");
     checkNonEmptyMap(reroll.fields().get("RewardData"), "0xC562 RewardData non-empty");
@@ -337,8 +348,22 @@ public final class P12LuckyNumbersC11Regression {
     long tokensBefore = countItem(db, 101L, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID);
     ActionResult expired = ContractAndLuckyService.handleLuckyOp(
         db, 101L, ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED, 0, now + 40);
-    check(expired.accepted() && Boolean.FALSE.equals(expired.fields().get("EventActive")),
-        "0x57F3 marks event inactive");
+    check(expired.accepted()
+            && "expired".equals(expired.reason())
+            && Boolean.FALSE.equals(expired.fields().get("EventActive"))
+            && Integer.valueOf(1).equals(expired.fields().get("ExpiredRoundId")),
+        "0x57F3 marks pure-token event inactive for round 1");
+    ActionResult expiredAgain = ContractAndLuckyService.handleLuckyOp(
+        db, 101L, ContractAndLuckyService.OP_LUCKY_EVENT_EXPIRED, 0, now + 40);
+    check(expiredAgain.accepted()
+            && "already_expired".equals(expiredAgain.reason())
+            && Boolean.FALSE.equals(expiredAgain.fields().get("EventActive"))
+            && Integer.valueOf(1).equals(expiredAgain.fields().get("ExpiredRoundId")),
+        "second 0x57F3 is idempotent with already_expired");
+    ActionResult rankExpired = ContractAndLuckyService.handleLuckyOp(
+        db, 101L, ContractAndLuckyService.OP_LUCKY_RANK_INFO, 0, now + 40);
+    check(rankExpired.accepted() && Boolean.FALSE.equals(rankExpired.fields().get("SyncUI")),
+        "post-0x57F3 rank query returns SyncUI=false");
     int[] blocked = {
       ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER,
       ContractAndLuckyService.OP_LUCKY_DRAW,
@@ -368,6 +393,137 @@ public final class P12LuckyNumbersC11Regression {
         db, 102L, new Packet(ContractAndLuckyService.OP_LUCKY_CHANGE_NUMBER, argBody), now + 42);
     check(viaPacket.accepted() && Long.valueOf(77L).equals(viaPacket.fields().get("Number")),
         "handlePacket dispatches 0x1D57 cleanly");
+  }
+
+  private static void verifyFailClosedRewardCatalogAndSchemaRollback(Path tmpDir, long now)
+      throws Exception {
+    // Case A: Missing ItemInfo entries (unconfigured p12_lucky_reward_pool -> default placeholder IDs not in ItemInfo)
+    Path missingItemDbPath = tmpDir.resolve("fail_closed_missing_item.db");
+    try (Database db = new Database(missingItemDbPath.toString())) {
+      seedBaseSchema(db);
+      ContractAndLuckyService.ensureSchema(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+            + " VALUES(60, 1, 99, 100, 200, 10, 1)");
+      }
+      int[] ops = {
+        ContractAndLuckyService.OP_LUCKY_DRAW,
+        ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN,
+        ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX
+      };
+      for (int op : ops) {
+        long goldBefore = readGold(db, 101L);
+        long quotaBefore = countRows(db, "SELECT COALESCE(SUM(play_count),0) FROM p12_event_daily_participation");
+        long ledgerBefore = countRows(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger");
+        ActionResult res = ContractAndLuckyService.handleLuckyOp(db, 101L, op, 1, now + 100);
+        check(!res.accepted() && res.reason().startsWith("lucky_reward_item_unavailable:"),
+            "missing ItemInfo fails closed for gold op=0x" + Integer.toHexString(op));
+        check(readGold(db, 101L) == goldBefore, "missing ItemInfo rolls back gold for op=0x" + Integer.toHexString(op));
+        check(countRows(db, "SELECT COALESCE(SUM(play_count),0) FROM p12_event_daily_participation") == quotaBefore,
+            "missing ItemInfo rolls back daily quota for op=0x" + Integer.toHexString(op));
+        check(countRows(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger") == ledgerBefore,
+            "missing ItemInfo writes 0 reward ledger rows for op=0x" + Integer.toHexString(op));
+      }
+
+      // Token-mode missing ItemInfo rollback check
+      seedTokens(db, 102L, 3);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO e2_lucky_config VALUES('DRAW','"
+            + ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID + "',1,'NonExistent_Reward_Item',1,500)");
+      }
+      long tokensBefore = countItem(db, 102L, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID);
+      long goldBeforeTok = readGold(db, 102L);
+      ActionResult tokRes = ContractAndLuckyService.handleLuckyOp(
+          db, 102L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 101);
+      check(!tokRes.accepted() && "lucky_reward_item_unavailable: NonExistent_Reward_Item".equals(tokRes.reason()),
+          "token-mode missing ItemInfo fails closed");
+      check(countItem(db, 102L, ContractAndLuckyService.DEFAULT_DRAW_TOKEN_ID) == tokensBefore,
+          "token-mode missing ItemInfo rolls back token deduction");
+      check(readGold(db, 102L) == goldBeforeTok, "token-mode missing ItemInfo leaves gold untouched");
+      check(countRows(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger WHERE grant_mode='LEDGER_ONLY'") == 0L,
+          "zero LEDGER_ONLY rows ever written");
+
+      // Full inventory with mail tables still delivers via MailService.deliverEscrowedItem
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+        st.execute("DELETE FROM e2_lucky_config WHERE config_key='DRAW'");
+        st.execute("INSERT INTO ItemInfo VALUES (9199,'Lucky_Mail_Test_Box','CONSUME_TAB',1,1,'EPIC',0.0)");
+        st.execute("INSERT INTO p12_lucky_reward_pool(round_id,opcode,item_id,quantity,tier_code,active)"
+            + " VALUES(60, 0, 'Lucky_Mail_Test_Box', 1, 1, 1)");
+        st.execute("CREATE TABLE track2_mail(id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL,"
+            + " milestone INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL, message TEXT NOT NULL,"
+            + " sent_at INTEGER NOT NULL, gold INTEGER NOT NULL DEFAULT 0, item TEXT NOT NULL DEFAULT '',"
+            + " quantity INTEGER NOT NULL DEFAULT 0, is_read INTEGER NOT NULL DEFAULT 0,"
+            + " claimed INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0)");
+        st.execute("CREATE TABLE p4_mail_delivery(owner INTEGER NOT NULL, source_key TEXT NOT NULL,"
+            + " mail_id INTEGER NOT NULL, PRIMARY KEY(owner, source_key))");
+      }
+      ActionResult firstMailSeed = ContractAndLuckyService.handleLuckyOp(
+          db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 102);
+      check(firstMailSeed.accepted(), "first draw fills maxPossessionLimit=1 item");
+      ActionResult secondMailFallback = ContractAndLuckyService.handleLuckyOp(
+          db, 101L, ContractAndLuckyService.OP_LUCKY_DRAW, 0, now + 103);
+      check(secondMailFallback.accepted(), "second draw triggers MailService.deliverEscrowedItem fallback");
+      check(countRows(db, "SELECT COUNT(*) FROM track2_mail WHERE owner=101 AND item='Lucky_Mail_Test_Box'") == 1L,
+          "MAIL_FALLBACK delivered reward to track2_mail");
+      check(countRows(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger WHERE character_id=101 AND grant_mode='MAIL_FALLBACK'") == 1L,
+          "MAIL_FALLBACK recorded in e2_lucky_reward_ledger");
+    } finally {
+      Files.deleteIfExists(missingItemDbPath);
+      Files.deleteIfExists(Path.of(missingItemDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(missingItemDbPath + "-shm"));
+    }
+
+    // Case B: Missing character_inventory table fails closed and rolls back gold/quota/ledger
+    Path missingInvDbPath = tmpDir.resolve("fail_closed_missing_inv.db");
+    try (Database db = new Database(missingInvDbPath.toString())) {
+      ContractAndLuckyService.ensureSchema(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE game_character (id INTEGER PRIMARY KEY, account_id INTEGER NOT NULL,"
+            + " name TEXT UNIQUE NOT NULL, level INTEGER NOT NULL DEFAULT 60, gold INTEGER NOT NULL DEFAULT 10000)");
+        st.execute("CREATE TABLE inventory_tab_map (code TEXT, tab_value INTEGER, scope TEXT)");
+        st.execute("INSERT INTO inventory_tab_map VALUES ('CONSUME_TAB', 1, 'CHAR')");
+        st.execute("CREATE TABLE ItemInfo (row_id INTEGER PRIMARY KEY, Id TEXT, InventoryTab TEXT,"
+            + " MaxStackCount INTEGER, MaxPossessionLimit INTEGER, Grade TEXT, EquipInfo_MaxDurability REAL)");
+        st.execute("INSERT INTO ItemInfo VALUES (9201,'Lucky_Valid_Reward','CONSUME_TAB',99,0,'RARE',0.0)");
+        st.execute("INSERT INTO game_character VALUES (201, 1, 'NoInvHero', 70, 10000)");
+        st.execute("INSERT INTO p12_lucky_config(round_id,min_number,max_number,draw_cost_gold,fix_cost_gold,daily_limit,active)"
+            + " VALUES(70, 1, 99, 100, 200, 10, 1)");
+        st.execute("INSERT INTO p12_lucky_reward_pool(round_id,opcode,item_id,quantity,tier_code,active)"
+            + " VALUES(70, 0, 'Lucky_Valid_Reward', 1, 1, 1)");
+      }
+      int[] ops = {
+        ContractAndLuckyService.OP_LUCKY_DRAW,
+        ContractAndLuckyService.OP_LUCKY_DRAW_LANTERN,
+        ContractAndLuckyService.OP_LUCKY_REROLL_AFFIX
+      };
+      for (int op : ops) {
+        long goldBefore = readGold(db, 201L);
+        long quotaBefore = countRows(db, "SELECT COALESCE(SUM(play_count),0) FROM p12_event_daily_participation");
+        long ledgerBefore = countRows(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger");
+        ActionResult res = ContractAndLuckyService.handleLuckyOp(db, 201L, op, 1, now + 200);
+        check(!res.accepted() && "lucky_reward_item_unavailable: Lucky_Valid_Reward".equals(res.reason()),
+            "missing character_inventory fails closed for op=0x" + Integer.toHexString(op));
+        check(readGold(db, 201L) == goldBefore,
+            "missing character_inventory rolls back gold for op=0x" + Integer.toHexString(op));
+        check(countRows(db, "SELECT COALESCE(SUM(play_count),0) FROM p12_event_daily_participation") == quotaBefore,
+            "missing character_inventory rolls back daily quota for op=0x" + Integer.toHexString(op));
+        check(countRows(db, "SELECT COUNT(*) FROM e2_lucky_reward_ledger") == ledgerBefore,
+            "missing character_inventory writes 0 ledger rows for op=0x" + Integer.toHexString(op));
+      }
+    } finally {
+      Files.deleteIfExists(missingInvDbPath);
+      Files.deleteIfExists(Path.of(missingInvDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(missingInvDbPath + "-shm"));
+    }
+  }
+
+  private static long countRows(Database db, String sql) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(sql);
+        ResultSet rs = ps.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
   }
 
   private static void checkNonEmptyArray(Object value, String label) {
