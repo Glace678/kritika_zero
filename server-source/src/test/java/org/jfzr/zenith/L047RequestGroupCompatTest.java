@@ -8,6 +8,7 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -23,6 +24,7 @@ import org.jfzr.game.GameContext;
 import org.jfzr.gateway.RequestGroup;
 import org.jfzr.gateway.RequestGroup.ScenePolicy;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Scope;
+import org.jfzr.protocol.LoadingGate;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
@@ -54,7 +56,7 @@ public final class L047RequestGroupCompatTest {
       verifyBindValidationAndMetadata();
       verifyNullAndNullDatabaseFailClosed(appender);
       verifyRuntimeSecurityGatesAndIsolation(work, appender);
-      verifyRealRoutersCompatibility(work);
+      verifyRealRoutersCompatibility(work, appender);
     } finally {
       logger.detachAppender(appender);
       appender.stop();
@@ -112,10 +114,15 @@ public final class L047RequestGroupCompatTest {
       calls.incrementAndGet();
       return true;
     }, OP_BANK_INIT);
+    compat.bind("character.mail", Scope.ALL, (c, s, p) -> {
+      calls.incrementAndGet();
+      return true;
+    }, OP_MAIL_LIST);
 
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
       Session session = new Session("l047-null-db", channel, Stage.GAME);
+      session.account("l047_null_db");
       session.characterId(101);
       session.villageEntry(true);
       GameContext nullDbCtx = constructStubContext(null);
@@ -131,6 +138,16 @@ public final class L047RequestGroupCompatTest {
           !compat.run(nullDbCtx, session, new Packet(OP_BANK_INIT, new byte[0])),
           "null database must fail-closed to solo=false without NPE");
       require(compat.restrictedHits() == restrictedBefore + 1, "restrictedHits incremented");
+
+      long deniedBefore = compat.deniedHits();
+      require(
+          !compat.run(nullDbCtx, session, new Packet(OP_MAIL_LIST, new byte[0])),
+          "null sessions on Scope.ALL must fail-closed without NPE");
+      require(compat.deniedHits() == deniedBefore + 1, "deniedHits incremented for null sessions");
+      require(
+          hasMessage(appender.list, "not_active_account_owner", "0xF150"),
+          "null sessions fail-closed must audit not_active_account_owner");
+
       require(calls.get() == 0, "null/fail-closed checks must never invoke handler");
       require(
           hasMessage(appender.list, "rejected solo-disabled opcode", "0xE8DF"),
@@ -149,6 +166,7 @@ public final class L047RequestGroupCompatTest {
       try {
         verifyUnknownAndSoloDisabled(vanillaCtx, channel, actor, appender);
         verifySessionCharacterLoadingAndSceneGates(soloCtx, channel, actor, appender);
+        verifyAlignedMainChainSecurityGates(soloCtx, channel, actor, appender);
         verifyExceptionIsolationAndErrorPropagation(soloCtx, channel, actor, appender);
       } finally {
         channel.finishAndReleaseAll();
@@ -203,6 +221,7 @@ public final class L047RequestGroupCompatTest {
 
     Session preChar = new Session("l047-prechar", channel, Stage.GAME);
     preChar.account("l047_hero");
+    soloCtx.sessions().claimAccountOwnership(preChar);
     require(
         compat.run(soloCtx, preChar, new Packet(OP_OPTION_QUERY, new byte[0])),
         "0x80EA must be allowed before character selection");
@@ -215,6 +234,7 @@ public final class L047RequestGroupCompatTest {
         "mail must require character");
 
     Session session = selectedTownSession(channel, actor);
+    soloCtx.sessions().claimAccountOwnership(session);
     require(session.gate().open("sector_load"), "loading gate must open");
     require(!compat.run(soloCtx, session, new Packet(OP_REPAIR, new byte[0])), "loading gate deny");
     require(hasMessage(appender.list, "loading_gate_open", "0xD1E1"), "loading gate audited");
@@ -269,6 +289,7 @@ public final class L047RequestGroupCompatTest {
     }, 0x78A0);
 
     Session session = selectedTownSession(channel, actor);
+    soloCtx.sessions().claimAccountOwnership(session);
     appender.list.clear();
     require(
         !compat.run(soloCtx, session, new Packet(OP_REPAIR, new byte[0])),
@@ -299,13 +320,117 @@ public final class L047RequestGroupCompatTest {
     require(errorPropagated, "java.lang.Error must not be swallowed");
   }
 
-  private static void verifyRealRoutersCompatibility(Path work) throws Exception {
+  private static void verifyAlignedMainChainSecurityGates(
+      GameContext soloCtx,
+      EmbeddedChannel channel,
+      CharacterDao.Character actor,
+      ListAppender<ILoggingEvent> appender)
+      throws Exception {
+    var compat = new RequestGroup.Compatibility();
+    AtomicInteger calls = new AtomicInteger();
+    RequestGroup.Request counter = (c, s, p) -> {
+      calls.incrementAndGet();
+      return true;
+    };
+    final int opAllowedDuringLoading = 0xD102;
+    compat.bind("gateway.settings", Scope.ALL, counter, OP_OPTION_QUERY, OP_OPTION_UPDATE);
+    compat.bind("character.mail", Scope.ALL, counter, OP_MAIL_LIST, opAllowedDuringLoading);
+    compat.bind("economy.order", Scope.SOLO, counter, OP_REPAIR);
+
+    // 1. Unbound session and displaced old owner (isRevoked == false, isActiveAccountOwner == false)
+    appender.list.clear();
+    Session unbound = selectedTownSession(channel, actor);
+    unbound.account("l047_unbound");
+    require(!compat.run(soloCtx, unbound, new Packet(OP_MAIL_LIST, new byte[0])), "unbound denied");
+    require(hasMessage(appender.list, "not_active_account_owner", "0xF150"), "unbound audited");
+
+    appender.list.clear();
+    Session oldOwner = selectedTownSession(channel, actor);
+    oldOwner.account("l047_displaced");
+    soloCtx.sessions().claimAccountOwnership(oldOwner);
+    Session newOwner = selectedTownSession(channel, actor);
+    newOwner.account("l047_displaced");
+    soloCtx.sessions().claimAccountOwnership(newOwner);
+    require(!oldOwner.isRevoked(), "displaced old owner must not be revoked");
+    require(!soloCtx.sessions().isActiveAccountOwner(oldOwner), "old owner lost ownership");
+    require(!compat.run(soloCtx, oldOwner, new Packet(OP_MAIL_LIST, new byte[0])), "displaced denied");
+    require(hasMessage(appender.list, "not_active_account_owner", "0xF150"), "displaced audited");
+
+    // 2. shutdownRequested(true)
+    appender.list.clear();
+    Session shuttingDown = selectedTownSession(channel, actor);
+    shuttingDown.account("l047_shutdown");
+    soloCtx.sessions().claimAccountOwnership(shuttingDown);
+    shuttingDown.shutdownRequested(true);
+    require(
+        !compat.run(soloCtx, shuttingDown, new Packet(OP_MAIL_LIST, new byte[0])),
+        "shutdownRequested must be denied");
+    require(
+        hasMessage(appender.list, "session_shutdown_requested", "0xF150"),
+        "shutdownRequested audited");
+
+    // 3. LoadingGate overflowed() even when isOpen() == false and opcode in isAllowedDuringLoading
+    appender.list.clear();
+    Session overflowed = selectedTownSession(channel, actor);
+    overflowed.account("l047_overflow");
+    soloCtx.sessions().claimAccountOwnership(overflowed);
+    triggerLoadingGateOverflow(overflowed.gate());
+    require(!overflowed.gate().isOpen() && overflowed.gate().overflowed(), "gate must be overflowed & closed");
+    require(
+        !compat.run(soloCtx, overflowed, new Packet(opAllowedDuringLoading, new byte[0])),
+        "overflowed gate must deny even loading-allowed opcode");
+    require(
+        hasMessage(appender.list, "loading_gate_overflowed", "0xD102"),
+        "loading_gate_overflowed audited");
+
+    // 4. LoadingGate expired() even when isOpen() == false and opcode in isAllowedDuringLoading
+    appender.list.clear();
+    Session expired = selectedTownSession(channel, actor);
+    expired.account("l047_expired");
+    soloCtx.sessions().claimAccountOwnership(expired);
+    triggerLoadingGateExpiration(expired.gate());
+    require(
+        !compat.run(soloCtx, expired, new Packet(opAllowedDuringLoading, new byte[0])),
+        "expired gate must deny on first expiration check");
+    require(!expired.gate().isOpen() && expired.gate().expired(), "gate must be expired & closed");
+    require(
+        !compat.run(soloCtx, expired, new Packet(opAllowedDuringLoading, new byte[0])),
+        "expired gate must remain denied when closed");
+    require(
+        hasMessage(appender.list, "loading_gate_expired", "0xD102"),
+        "loading_gate_expired audited");
+
+    // 5. secondPasswordRequired && !secondPasswordAuthenticated: deny 0xF150/0xF969, allow 0x80EA
+    appender.list.clear();
+    Session unauthed2fa = selectedTownSession(channel, actor);
+    unauthed2fa.account("l047_2fa");
+    soloCtx.sessions().claimAccountOwnership(unauthed2fa);
+    unauthed2fa.secondPasswordRequired(true);
+    unauthed2fa.secondPasswordAuthenticated(false);
+    require(
+        !compat.run(soloCtx, unauthed2fa, new Packet(OP_MAIL_LIST, new byte[0])),
+        "0xF150 must be denied before second password");
+    require(
+        hasMessage(appender.list, "second_password_required", "0xF150"),
+        "second_password_required audited for 0xF150");
+    require(
+        !compat.run(soloCtx, unauthed2fa, new Packet(OP_OPTION_UPDATE, new byte[0])),
+        "0xF969 must be denied before second password");
+    require(
+        compat.run(soloCtx, unauthed2fa, new Packet(OP_OPTION_QUERY, new byte[0])),
+        "0x80EA in gateway.settings must be allowed before second password");
+    require(calls.get() == 1, "only 0x80EA should have executed handler, got " + calls.get());
+  }
+
+  private static void verifyRealRoutersCompatibility(
+      Path work, ListAppender<ILoggingEvent> appender) throws Exception {
     try (GameContext soloCtx = openContext(work.resolve("routers.sqlite"), true)) {
       CharacterDao.Character actor = seedActor(soloCtx.database(), "l047_router");
       EmbeddedChannel channel = new EmbeddedChannel();
       try {
         Session preChar = new Session("l047-router-prechar", channel, Stage.GAME);
         preChar.account("l047_router");
+        soloCtx.sessions().claimAccountOwnership(preChar);
         require(
             P4FeatureRouter.handle(soloCtx, preChar, new Packet(OP_OPTION_QUERY, new byte[0])),
             "P4FeatureRouter must still allow pre-character 0x80EA");
@@ -313,7 +438,64 @@ public final class L047RequestGroupCompatTest {
             !P4FeatureRouter.handle(soloCtx, preChar, new Packet(OP_OPTION_UPDATE, new byte[0])),
             "P4FeatureRouter must block pre-character 0xF969");
 
+        // Second password checks through P4FeatureRouter
+        appender.list.clear();
+        Session twoFaSession = selectedTownSession(channel, actor);
+        twoFaSession.account("l047_router_2fa");
+        soloCtx.sessions().claimAccountOwnership(twoFaSession);
+        twoFaSession.secondPasswordRequired(true);
+        twoFaSession.secondPasswordAuthenticated(false);
+        require(
+            !P4FeatureRouter.handle(soloCtx, twoFaSession, new Packet(OP_OPTION_UPDATE, new byte[0])),
+            "P4FeatureRouter must block 0xF969 before second password");
+        require(
+            hasMessage(appender.list, "second_password_required", "0xF969"),
+            "P4FeatureRouter 0xF969 second_password_required audited");
+        require(
+            P4FeatureRouter.handle(soloCtx, twoFaSession, new Packet(OP_OPTION_QUERY, new byte[0])),
+            "P4FeatureRouter must allow 0x80EA before second password");
+
+        // shutdownRequested through P4FeatureRouter
+        appender.list.clear();
+        Session shutdownSession = selectedTownSession(channel, actor);
+        shutdownSession.account("l047_router_shutdown");
+        soloCtx.sessions().claimAccountOwnership(shutdownSession);
+        shutdownSession.shutdownRequested(true);
+        require(
+            !P4FeatureRouter.handle(soloCtx, shutdownSession, new Packet(OP_OPTION_UPDATE, new byte[0])),
+            "P4FeatureRouter must block shutdownRequested session");
+        require(
+            hasMessage(appender.list, "session_shutdown_requested", "0xF969"),
+            "P4FeatureRouter shutdownRequested audited");
+
+        // LoadingGate overflowed & expired through P4FeatureRouter
+        appender.list.clear();
+        Session overflowSession = selectedTownSession(channel, actor);
+        overflowSession.account("l047_router_overflow");
+        soloCtx.sessions().claimAccountOwnership(overflowSession);
+        triggerLoadingGateOverflow(overflowSession.gate());
+        require(
+            !P4FeatureRouter.handle(soloCtx, overflowSession, new Packet(OP_OPTION_UPDATE, new byte[0])),
+            "P4FeatureRouter must block overflowed loading gate");
+        require(
+            hasMessage(appender.list, "loading_gate_overflowed", "0xF969"),
+            "P4FeatureRouter overflow audited");
+
+        appender.list.clear();
+        Session expiredSession = selectedTownSession(channel, actor);
+        expiredSession.account("l047_router_expired");
+        soloCtx.sessions().claimAccountOwnership(expiredSession);
+        triggerLoadingGateExpiration(expiredSession.gate());
+        require(
+            !P4FeatureRouter.handle(soloCtx, expiredSession, new Packet(OP_OPTION_UPDATE, new byte[0])),
+            "P4FeatureRouter must block expired loading gate");
+        require(
+            hasMessage(appender.list, "loading_gate_expired", "0xF969"),
+            "P4FeatureRouter expired audited");
+
         Session dungeonSession = selectedTownSession(channel, actor);
+        dungeonSession.account("l047_router_dungeon");
+        soloCtx.sessions().claimAccountOwnership(dungeonSession);
         dungeonSession.villageEntry(false);
         dungeonSession.dungeonRunId("run-dungeon-9");
         require(
@@ -332,6 +514,20 @@ public final class L047RequestGroupCompatTest {
         channel.finishAndReleaseAll();
       }
     }
+  }
+
+  private static void triggerLoadingGateOverflow(LoadingGate gate) {
+    require(gate.open("l047_overflow"), "loading gate must open before overflow");
+    int gatedOp = LoadingGate.GATED_OPS.iterator().next();
+    byte[] oversized = new byte[(int) LoadingGate.MAX_BUFFERED_BYTES + 1];
+    require(gate.intercept(gatedOp, oversized), "oversized frame must trigger overflow");
+  }
+
+  private static void triggerLoadingGateExpiration(LoadingGate gate) throws Exception {
+    require(gate.open("l047_expire"), "loading gate must open before expiration");
+    Field openedAtField = LoadingGate.class.getDeclaredField("openedAt");
+    openedAtField.setAccessible(true);
+    openedAtField.setLong(gate, System.currentTimeMillis() - LoadingGate.TIMEOUT_MS - 1000L);
   }
 
   private static Session selectedTownSession(

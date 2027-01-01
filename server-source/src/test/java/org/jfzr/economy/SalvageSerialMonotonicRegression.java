@@ -336,6 +336,7 @@ public final class SalvageSerialMonotonicRegression {
     session.selectCharacter(role);
     session.villageEntry(true);
     session.combatPlayerHp(1000);
+    ctx.sessions().claimAccountOwnership(session);
     return session;
   }
 

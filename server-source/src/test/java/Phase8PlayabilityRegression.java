@@ -493,6 +493,7 @@ public final class Phase8PlayabilityRegression {
           session.playerSerial(101);
           session.villageEntry(true);
           session.combatPlayerHp(1000);
+          ctx.sessions().claimAccountOwnership(session);
 
           String baselineStats = queryStats(db, 5101L);
           for (Packet rejected :
