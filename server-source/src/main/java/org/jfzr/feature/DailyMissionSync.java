@@ -81,6 +81,17 @@ public final class DailyMissionSync {
     }
   }
 
+  private static boolean matchesClaimLane(
+      DailyMissionService missions, int missionType, String id) {
+    if (missionType == 1) {
+      return missions.isOnce(id);
+    }
+    if (missionType == 2) {
+      return !missions.isOnce(id);
+    }
+    return false;
+  }
+
   static void claimDailyMissions(
       GameContext gameContext,
       Session clientSession,
@@ -91,7 +102,7 @@ public final class DailyMissionSync {
       throws Exception {
     var complete = new ArrayList<String>();
     for (String id : ids) {
-      if (missionType == 1 && !missions.isOnce(id)) {
+      if (!matchesClaimLane(missions, missionType, id)) {
         continue;
       }
 
