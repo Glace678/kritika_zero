@@ -190,6 +190,24 @@ public final class GuildSkillAndRenameRegression {
       check(!Long.valueOf(0L).equals(dupDec.get("Result")), "duplicate name rejected");
       check("AlphaGuild".equals(dupDec.get("GuildId")), "duplicate keeps current GuildId");
 
+      // 孤立代理码元与内嵌 \u0000 必须在解码层 100% 拒绝（覆盖改名与技能 opcode）
+      byte[] loneSurrogateWide = new byte[] {0x02, 0x00, 0x00, (byte) 0xD8, 0x00, 0x00};
+      byte[] embeddedNulWide = new byte[] {0x04, 0x00, 0x41, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00};
+      Packet surrRename = dispatchP12(db, master, 0xD288, loneSurrogateWide);
+      Map<String, Object> surrDec = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0xD288), surrRename.body());
+      check(!Long.valueOf(0L).equals(surrDec.get("Result")), "lone surrogate rename rejected");
+      check("AlphaGuild".equals(new GuildDao(db).find(10L, "").id()), "lone surrogate did not mutate guild");
+
+      Packet nulRename = dispatchP12(db, master, 0xD288, embeddedNulWide);
+      Map<String, Object> nulDec = P12BinaryWireCodec.decodeReply(P12BinaryWireCodec.route(0xD288), nulRename.body());
+      check(!Long.valueOf(0L).equals(nulDec.get("Result")), "embedded NUL rename rejected");
+      check("AlphaGuild".equals(new GuildDao(db).find(10L, "").id()), "embedded NUL did not mutate guild");
+
+      dispatchP12(db, master, 0x3C2D, loneSurrogateWide);
+      dispatchP12(db, master, 0x3C2D, embeddedNulWide);
+      check(count(db, "SELECT count(*) FROM guild_skill_state WHERE guild_id=10") == 0,
+          "lone surrogate and embedded NUL skill payloads rejected");
+
       // 合法改名成功
       Packet okReply = dispatchP12(db, master, 0xD288, wstr("RenamedAlpha"));
       check(okReply != null && okReply.opcode() == 0x186C, "0xD288 emits 0x186C");

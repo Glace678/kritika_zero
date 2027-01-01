@@ -5,7 +5,6 @@
 package org.jfzr.pvp;
 
 import java.math.BigInteger;
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -42,6 +41,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L072_GuildTextCodecGuard;
 import org.jfzr.session.Session;
 
 public final class GuildExpeditionService {
@@ -1108,7 +1108,11 @@ public final class GuildExpeditionService {
       if (units < 1 || end > body.length || body[end - 2] != 0 || body[end - 1] != 0) {
         return null;
       }
-      out.add(new String(body, pos + 2, (units - 1) * 2, StandardCharsets.UTF_16LE));
+      try {
+        out.add(L072_GuildTextCodecGuard.decodeStrictUtf16Le(body, pos + 2, (units - 1) * 2));
+      } catch (IllegalArgumentException invalid) {
+        return null;
+      }
       pos = end;
     }
     if (pos != body.length) {
@@ -1829,7 +1833,11 @@ public final class GuildExpeditionService {
     if (raw[raw.length - 1] != 0 || raw[raw.length - 2] != 0) {
       return null;
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    try {
+      return L072_GuildTextCodecGuard.decodeStrictUtf16Le(raw, 0, raw.length - 2);
+    } catch (IllegalArgumentException invalid) {
+      return null;
+    }
   }
 
   private static ActorGuild loadAuthorizedActor(
@@ -3077,8 +3085,13 @@ public final class GuildExpeditionService {
         || body[body.length - 2] != 0) {
       return 0;
     }
-    String text = new String(body, 2, (codeUnits - 1) * 2, StandardCharsets.UTF_16LE).trim();
-    return parseTrailingPositiveInt(text);
+    try {
+      String text =
+          L072_GuildTextCodecGuard.decodeStrictUtf16Le(body, 2, (codeUnits - 1) * 2).trim();
+      return parseTrailingPositiveInt(text);
+    } catch (IllegalArgumentException invalid) {
+      return 0;
+    }
   }
 
   private static int parseTrailingPositiveInt(String text) {
