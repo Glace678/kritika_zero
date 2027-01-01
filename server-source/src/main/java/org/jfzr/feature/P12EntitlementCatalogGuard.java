@@ -24,7 +24,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDateTime;
-import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -864,13 +863,6 @@ final class P12EntitlementCatalogGuard {
   }
 
   static Set<String> loadColumns(Connection connection, String tableName) throws SQLException {
-    Set<String> cols = new HashSet<>();
-    try (PreparedStatement stmt = connection.prepareStatement("PRAGMA table_info(" + tableName + ")");
-        ResultSet rows = stmt.executeQuery()) {
-      while (rows.next()) {
-        cols.add(rows.getString("name").toLowerCase(Locale.ROOT));
-      }
-    }
-    return cols;
+    return CashCatalogQueries.loadTableColumns(connection, tableName);
   }
 }

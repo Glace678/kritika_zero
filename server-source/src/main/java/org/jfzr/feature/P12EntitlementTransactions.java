@@ -804,7 +804,7 @@ final class P12EntitlementTransactions {
       QuotaRule defaultRule)
       throws SQLException {
     BuyableTarget target =
-        resolveBuyableTarget(session.connection, requestedOpcode, oidProduct, defaultRule);
+        resolveExplicitTarget(session.connection, requestedOpcode, oidProduct, defaultRule);
     if (target == null) {
       return new PrecheckResult(oidProduct, false, CONSTRAINT_NOT_FOUND, 0L, 0);
     }
@@ -844,7 +844,7 @@ final class P12EntitlementTransactions {
           : null;
       return evaluateCatalogRowInSession(session, characterId, directRow, target);
     }
-    BuyableTarget legacy = resolveTargetByOid(session.connection, oidProduct);
+    BuyableTarget legacy = resolveMissingCatalogTarget(session, oidProduct);
     if (legacy != null) {
       return evaluateEntitlementTargetInSession(session, characterId, legacy);
     }
@@ -1164,6 +1164,7 @@ final class P12EntitlementTransactions {
     final long nowMillis;
     final LocalDateTime nowDateTime;
     final boolean hasCashProduct;
+    final boolean completeCashLookup;
     final Set<String> cashCols;
     final PreparedStatement cashByOidStmt;
     final boolean hasDirectProduct;
@@ -1194,6 +1195,8 @@ final class P12EntitlementTransactions {
       this.nowDateTime = nowDateTime;
       this.hasCashProduct = hasCashProduct;
       this.cashCols = cashCols;
+      this.completeCashLookup = cashCols.contains("oid_product")
+          && cashCols.contains("product_id") && cashCols.contains("on_shelf");
       this.cashByOidStmt = cashByOidStmt;
       this.hasDirectProduct = hasDirectProduct;
       this.directCols = directCols;
@@ -1284,7 +1287,7 @@ final class P12EntitlementTransactions {
     }
   }
 
-  private static BuyableTarget resolveBuyableTarget(
+  private static BuyableTarget resolveExplicitTarget(
       Connection connection, int requestedOpcode, long oidProduct, QuotaRule defaultRule)
       throws SQLException {
     if (requestedOpcode > 0) {
@@ -1301,17 +1304,16 @@ final class P12EntitlementTransactions {
           rule,
           P12CashShop.entitlementKeyForOpcode(connection, requestedOpcode, oidProduct));
     }
-    if (oidProduct <= 0L) {
-      int opcode = P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
-      QuotaRule rule = defaultRule != null ? defaultRule : P12CashShop.quotaRuleForOpcode(opcode);
-      return new BuyableTarget(
-          opcode, 0L, rule, P12CashShop.entitlementKeyForOpcode(connection, opcode, 0L));
-    }
-    return resolveTargetByOid(connection, oidProduct);
+    // The caller reaches this branch only for the default period-package view (no positive OID).
+    int opcode = P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
+    QuotaRule rule = defaultRule != null ? defaultRule : P12CashShop.quotaRuleForOpcode(opcode);
+    return new BuyableTarget(
+        opcode, 0L, rule, P12CashShop.entitlementKeyForOpcode(connection, opcode, 0L));
   }
 
-  private static BuyableTarget resolveTargetByOid(Connection connection, long oidProduct)
+  private static BuyableTarget resolveMissingCatalogTarget(PrecheckSession session, long oidProduct)
       throws SQLException {
+    Connection connection = session.connection;
     if (P12EntitlementCatalogGuard.isOfficialPeriodPackage(oidProduct)) {
       int op = P12EconomyService.OP_CASHSHOP_PERIOD_PKG;
       return new BuyableTarget(
@@ -1321,15 +1323,17 @@ final class P12EntitlementTransactions {
           P12CashShop.entitlementKeyForOpcode(connection, op, oidProduct));
     }
     int directOpcode = P12EntitlementCatalogGuard.inferOpcodeFromDirectOid(oidProduct);
-    if (directOpcode > 0 && TradeModels.tableExists(connection, "direct_purchase_product")) {
+    if (directOpcode > 0 && session.hasDirectProduct) {
       return new BuyableTarget(
           directOpcode,
           oidProduct,
           P12CashShop.quotaRuleForOpcode(directOpcode),
           P12CashShop.entitlementKeyForOpcode(connection, directOpcode, oidProduct));
     }
-    if (TradeModels.tableExists(connection, "cash_product")) {
-      boolean hasCategory = hasTableColumn(connection, "cash_product", "category");
+    // A complete SELECT by this OID already returned no row in the same transaction.
+    // Keep the legacy query (and its SQL errors) for incomplete historical table layouts.
+    if (session.hasCashProduct && !session.completeCashLookup) {
+      boolean hasCategory = session.cashCols.contains("category");
       String sql =
           hasCategory
               ? "SELECT product_id, COALESCE(category, '') FROM cash_product"

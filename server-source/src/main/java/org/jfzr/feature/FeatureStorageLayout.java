@@ -127,6 +127,8 @@ final class FeatureStorageLayout {
       ddl.executeUpdate("CREATE INDEX IF NOT EXISTS idx_cash_storage_slots"
           + " ON character_cash_storage(character_id,status,slot_index,tab)");
       addProductColumns(ddl);
+      // The wire catalog selects one product by numeric OID; legacy tables acquire that column above.
+      ddl.executeUpdate("CREATE INDEX IF NOT EXISTS idx_cash_product_oid ON cash_product(oid_product)");
     }
   }
 
