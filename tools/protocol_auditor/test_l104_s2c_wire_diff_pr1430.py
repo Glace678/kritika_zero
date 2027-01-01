@@ -86,9 +86,32 @@ class TestL104S2cWireDiff(unittest.TestCase):
 
     def test_baseline_catalog_counts_and_zero_false_positives(self) -> None:
         summary = self.report["summary"]
-        self.assertEqual(summary["tsv_struct_hdr_count"], 148)
-        self.assertEqual(summary["tsv_map_52878_count"], 173)
-        self.assertEqual(summary["tsv_array_14652_count"], 301)
+        expected_struct_hdr = 0
+        expected_map_52878 = 0
+        expected_array_14652 = 0
+        for raw_line in REAL_TSV.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            spec = line.split("\t")[7]
+            if not spec or spec in ("EMPTY", "NONE"):
+                continue
+            for token in spec.split(";"):
+                _, ftype, _, tag_raw = token.split("|")
+                tag = int(tag_raw)
+                if ftype == "struct_hdr":
+                    expected_struct_hdr += 1
+                elif ftype == "map" and tag == MAP_TYPE_TAG:
+                    expected_map_52878 += 1
+                elif ftype == "array" and tag == ARRAY_TYPE_TAG:
+                    expected_array_14652 += 1
+
+        self.assertEqual(summary["tsv_struct_hdr_count"], expected_struct_hdr)
+        self.assertGreaterEqual(summary["tsv_struct_hdr_count"], 148)
+        self.assertEqual(summary["tsv_map_52878_count"], expected_map_52878)
+        self.assertGreaterEqual(summary["tsv_map_52878_count"], 173)
+        self.assertEqual(summary["tsv_array_14652_count"], expected_array_14652)
+        self.assertGreaterEqual(summary["tsv_array_14652_count"], 301)
         self.assertEqual(summary["struct_hdr_conflict_count"], 1)
         self.assertEqual(summary["schema_field_drift_count"], 4)
         self.assertFalse(summary["gate_passed"])

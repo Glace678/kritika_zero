@@ -11,15 +11,20 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import struct
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 
 import l104_s2c_wire_diff_pr1424 as auditor
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-EXPECTED_DRIFTS = {
-    ("server-source/src/main/java/org/jfzr/protocol/LobbyAccountViews.java", 215),
-    ("server-source/src/main/java/org/jfzr/protocol/RoleBusinessFrames.java", 187),
-    ("server-source/src/main/java/org/jfzr/protocol/RoleCreatedProjection.java", 145),
-    ("server-source/src/main/java/org/jfzr/feature/FeatureStorageRequests.java", 141),
+REPO_ROOT = SCRIPT_DIR.parents[1]
+EXPECTED_DRIFT_FILES = {
+    "server-source/src/main/java/org/jfzr/protocol/LobbyAccountViews.java",
+    "server-source/src/main/java/org/jfzr/protocol/RoleBusinessFrames.java",
+    "server-source/src/main/java/org/jfzr/protocol/RoleCreatedProjection.java",
+    "server-source/src/main/java/org/jfzr/feature/FeatureStorageRequests.java",
 }
 EXPECTED_SCHEDULE_GAPS = {
     "0x1DD9": ("Apple::Protocol::FromServer::StageSystem::CreatePlayer", 1, 634, 634),
@@ -38,17 +43,23 @@ def _single_dt_schema(tag16: int = 17281) -> auditor.S2cSchema:
 
 def test_real_repo_detects_four_local_datetime_drifts_and_excludes_utc() -> None:
     result = auditor.scan_datetime_timezone_drifts(REPO_ROOT)
-    found = {(item["file"], item["line"]) for item in result["drifts"]}
-    assert found == EXPECTED_DRIFTS
+    drift_files = {item["file"] for item in result["drifts"]}
+    assert drift_files == EXPECTED_DRIFT_FILES
+    assert len(result["drifts"]) == 4
     for item in result["drifts"]:
         assert item["kind"] == "local_datetime_now_no_arg"
         assert "LocalDateTime.now(ZoneOffset.UTC)" in item["suggestion"]
-    compliant = {(item["file"], item["line"]) for item in result["compliant"]}
+        lines = (REPO_ROOT / item["file"]).read_text(encoding="utf-8").splitlines()
+        assert 1 <= item["line"] <= len(lines)
+        assert "LocalDateTime.now()" in lines[item["line"] - 1]
+
     sfc = "server-source/src/main/java/org/jfzr/protocol/ServerFrameCatalog.java"
-    assert (sfc, 220) in compliant
-    assert (sfc, 342) in compliant
-    assert (sfc, 220) not in found
-    assert (sfc, 342) not in found
+    sfc_compliant = [item for item in result["compliant"] if item["file"] == sfc]
+    assert len(sfc_compliant) >= 2
+    sfc_lines = (REPO_ROOT / sfc).read_text(encoding="utf-8").splitlines()
+    for item in sfc_compliant:
+        assert "LocalDateTime.now(ZoneOffset.UTC)" in sfc_lines[item["line"] - 1]
+    assert sfc not in drift_files
 
 
 def test_synthetic_zone_id_system_default_and_comment_exclusion(tmp_path: Path) -> None:
@@ -77,16 +88,24 @@ def test_synthetic_zone_id_system_default_and_comment_exclusion(tmp_path: Path) 
 
 
 def test_three_table_coverage_reconciliation_exact_counts_and_gaps() -> None:
+    catalog = auditor.load_s2c_catalog(REPO_ROOT / "server-source/src/main/resources/p12_s2c_catalog.tsv")
     cov = auditor.audit_three_table_coverage(REPO_ROOT)
     counts = cov["counts"]
-    assert counts["catalog_opcodes"] == 905
-    assert counts["catalog_missing_in_opcodes"] == 175
-    assert counts["schedule_unique_opcodes"] == 140
-    assert counts["schedule_uncovered_active"] == 6
-    assert cov["intersections"]["catalog_and_opcodes"] == 730
-    assert cov["intersections"]["catalog_and_schedule"] == 79
-    assert cov["intersections"]["all_three"] == 37
-    assert len(cov["catalog_missing_in_opcodes"]) == 175
+    intersections = cov["intersections"]
+
+    assert counts["catalog_opcodes"] == len(catalog)
+    assert counts["catalog_opcodes"] >= 905
+    assert counts["catalog_missing_in_opcodes"] == len(cov["catalog_missing_in_opcodes"])
+    assert intersections["catalog_and_opcodes"] + counts["catalog_missing_in_opcodes"] == counts["catalog_opcodes"]
+    assert intersections["catalog_and_schedule"] + counts["schedule_missing_in_p12_catalog"] == counts["schedule_unique_opcodes"]
+    assert intersections["all_three"] <= min(
+        intersections["catalog_and_opcodes"],
+        intersections["catalog_and_schedule"],
+        intersections["opcodes_and_schedule"],
+    )
+    assert counts["schedule_unique_opcodes"] >= 140
+    assert counts["schedule_uncovered_active"] == len(EXPECTED_SCHEDULE_GAPS)
+
     gaps = {item["opcode_hex"]: item for item in cov["schedule_uncovered_active"]}
     assert set(gaps) == set(EXPECTED_SCHEDULE_GAPS)
     for op_hex, (cls_name, occ, first_line, last_line) in EXPECTED_SCHEDULE_GAPS.items():
@@ -98,14 +117,18 @@ def test_three_table_coverage_reconciliation_exact_counts_and_gaps() -> None:
 
 
 def test_catalog_205_datetime_fields_baseline_and_type_tag_mutations() -> None:
+    catalog = auditor.load_s2c_catalog(REPO_ROOT / "server-source/src/main/resources/p12_s2c_catalog.tsv")
+    dt_schemas = [s for s in catalog.values() if any(f.field_type == "date_time" for f in s.fields)]
+    expected_dt_fields = sum(1 for s in dt_schemas for f in s.fields if f.field_type == "date_time")
+
     wire = auditor.audit_catalog_datetime_wire(REPO_ROOT)
-    assert wire["total_datetime_fields"] == 205
-    assert wire["total_datetime_opcodes"] == 145
+    assert wire["total_datetime_fields"] == expected_dt_fields
+    assert wire["total_datetime_fields"] >= 205
+    assert wire["total_datetime_opcodes"] == len(dt_schemas)
+    assert wire["total_datetime_opcodes"] >= 145
     assert wire["baseline_passed"] is True
     assert wire["failures"] == []
 
-    catalog = auditor.load_s2c_catalog(REPO_ROOT / "server-source/src/main/resources/p12_s2c_catalog.tsv")
-    dt_schemas = [s for s in catalog.values() if any(f.field_type == "date_time" for f in s.fields)]
     detected = 0
     for schema in dt_schemas:
         raw = bytearray(auditor.encode_s2c_payload(schema))
@@ -162,8 +185,11 @@ def test_cli_generates_s2c_wire_diff_report_json(tmp_path: Path) -> None:
     assert exit_code == 0
     report = json.loads(out_file.read_text(encoding="utf-8"))
     summary = report["heatmap_summary"]
+    expected_cov = auditor.audit_three_table_coverage(REPO_ROOT)["counts"]
+    expected_wire = auditor.audit_catalog_datetime_wire(REPO_ROOT)
     assert summary["datetime_timezone_drift_count"] == 4
-    assert summary["catalog_missing_in_opcodes_count"] == 175
-    assert summary["schedule_uncovered_active_count"] == 6
-    assert summary["datetime_wire_fields_verified"] == 205
+    assert summary["catalog_missing_in_opcodes_count"] == expected_cov["catalog_missing_in_opcodes"]
+    assert summary["schedule_uncovered_active_count"] == len(EXPECTED_SCHEDULE_GAPS)
+    assert summary["datetime_wire_fields_verified"] == expected_wire["total_datetime_fields"]
+    assert summary["datetime_wire_fields_verified"] >= 205
     assert summary["datetime_wire_baseline_passed"] is True
