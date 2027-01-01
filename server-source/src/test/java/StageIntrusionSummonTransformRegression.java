@@ -8,6 +8,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -239,27 +242,137 @@ public final class StageIntrusionSummonTransformRegression {
   }
 
   private static void verifyEventConfigXmlIntrusion(Path xmlDbPath) throws Exception {
+    Instant activeTime = Instant.parse("2026-12-30T10:00:00Z");
+    StageLobbyStateStore.useClock(Clock.fixed(activeTime, ZoneOffset.UTC));
     try (Database db = new Database(xmlDbPath.toString())) {
       try {
         try (Connection conn = db.open(); Statement st = conn.createStatement()) {
           st.execute(
               "CREATE TABLE login_configuration_definition ("
                   + "message_index INTEGER, ordinal INTEGER, definition_xml TEXT)");
-          String xml =
-              "<EventConfiguration><EventIntrusionInfos>"
+          String validXml =
+              "<EventConfiguration>"
+                  + "<StartDateTime value=\"2026-12-01T00:00:00Z\"/>"
+                  + "<EndDateTime value=\"2027-01-31T23:59:59Z\"/>"
+                  + "<Stages><item value=\"Ep02Stage03\"/></Stages>"
+                  + "<EventIntrusionInfos>"
                   + "<EventIntrusionId value=\"EVT_INTRUDE_01\"/>"
                   + "<EventIntrusionGroupProbability value=\"1.0\"/>"
                   + "<EventIntrusionGroupList><item><NpcId value=\"Event_Intruder_Npc\"/>"
                   + "<RateValue value=\"1.0\"/></item></EventIntrusionGroupList>"
                   + "</EventIntrusionInfos></EventConfiguration>";
+          String expiredXml =
+              "<EventConfiguration>"
+                  + "<StartDateTime value=\"2025-01-01T00:00:00Z\"/>"
+                  + "<EndDateTime value=\"2025-12-31T23:59:59Z\"/>"
+                  + "<StageList><item value=\"Ep02Stage03\"/></StageList>"
+                  + "<EventIntrusionInfos>"
+                  + "<EventIntrusionId value=\"EVT_EXPIRED_01\"/>"
+                  + "<EventIntrusionGroupProbability value=\"1.0\"/>"
+                  + "<EventIntrusionGroupList><item><NpcId value=\"Expired_Intruder_Npc\"/>"
+                  + "<RateValue value=\"1.0\"/></item></EventIntrusionGroupList>"
+                  + "</EventIntrusionInfos></EventConfiguration>";
+          String noStageWhitelistXml =
+              "<EventConfiguration>"
+                  + "<StartDateTime value=\"2026-12-01T00:00:00Z\"/>"
+                  + "<EndDateTime value=\"2027-01-31T23:59:59Z\"/>"
+                  + "<EventIntrusionInfos>"
+                  + "<EventIntrusionId value=\"EVT_NO_STAGE_01\"/>"
+                  + "<EventIntrusionGroupProbability value=\"1.0\"/>"
+                  + "<EventIntrusionGroupList><item><NpcId value=\"NoStage_Intruder_Npc\"/>"
+                  + "<RateValue value=\"1.0\"/></item></EventIntrusionGroupList>"
+                  + "</EventIntrusionInfos></EventConfiguration>";
+          String noScheduleXml =
+              "<EventConfiguration>"
+                  + "<StageId value=\"Ep02Stage03\"/>"
+                  + "<EventIntrusionInfos>"
+                  + "<EventIntrusionId value=\"EVT_NO_DATE_01\"/>"
+                  + "<EventIntrusionGroupProbability value=\"1.0\"/>"
+                  + "<EventIntrusionGroupList><item><NpcId value=\"NoDate_Intruder_Npc\"/>"
+                  + "<RateValue value=\"1.0\"/></item></EventIntrusionGroupList>"
+                  + "</EventIntrusionInfos></EventConfiguration>";
           st.execute(
-              "INSERT INTO login_configuration_definition VALUES (1, 0, '" + xml + "')");
+              "INSERT INTO login_configuration_definition VALUES (1, 0, '" + validXml + "')");
+          st.execute(
+              "INSERT INTO login_configuration_definition VALUES (1, 1, '" + expiredXml + "')");
+          st.execute(
+              "INSERT INTO login_configuration_definition VALUES (1, 2, '"
+                  + noStageWhitelistXml
+                  + "')");
+          st.execute(
+              "INSERT INTO login_configuration_definition VALUES (1, 3, '" + noScheduleXml + "')");
         }
         P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
         Session hero = makeOfflineSession(8105, 51005, "XmlIntrudeHero");
         hero.currentStage("Ep02Stage03");
         hero.dungeonRunId("run-xml-001");
 
+        // Over-length (>64) and illegal requestedId must be rejected without writing run row
+        String overLongId = "A".repeat(65);
+        Map<String, Object> overLongReply =
+            dispatchAndDecode(
+                db, hero, P12CombatStageService.OP_INTRUSION_NPC_POP, RoleListBuilder.wstr(overLongId));
+        check(
+            ((Number) overLongReply.get("Result")).intValue() == 1
+                && StageLobbyStateStore.loadRunIntrusionRecord(dao, 8105, hero) == null,
+            "0x2997 rejects requestedId longer than 64 chars");
+
+        Map<String, Object> illegalCharReply =
+            dispatchAndDecode(
+                db, hero, P12CombatStageService.OP_INTRUSION_NPC_POP, RoleListBuilder.wstr("EVT;DROP"));
+        check(
+            ((Number) illegalCharReply.get("Result")).intValue() == 1
+                && StageLobbyStateStore.loadRunIntrusionRecord(dao, 8105, hero) == null,
+            "0x2997 rejects requestedId with illegal characters");
+
+        // Expired schedule, missing stage whitelist, missing schedule -> Fail-Closed Result=1
+        Map<String, Object> expiredReply =
+            dispatchAndDecode(
+                db,
+                hero,
+                P12CombatStageService.OP_INTRUSION_NPC_POP,
+                RoleListBuilder.wstr("EVT_EXPIRED_01"));
+        check(
+            ((Number) expiredReply.get("Result")).intValue() == 1
+                && StageLobbyStateStore.loadRunIntrusionRecord(dao, 8105, hero) == null,
+            "0x2997 rejects expired EventConfiguration XML");
+
+        Map<String, Object> noStageReply =
+            dispatchAndDecode(
+                db,
+                hero,
+                P12CombatStageService.OP_INTRUSION_NPC_POP,
+                RoleListBuilder.wstr("EVT_NO_STAGE_01"));
+        check(
+            ((Number) noStageReply.get("Result")).intValue() == 1
+                && StageLobbyStateStore.loadRunIntrusionRecord(dao, 8105, hero) == null,
+            "0x2997 fails closed when EventConfiguration XML lacks stage whitelist");
+
+        Map<String, Object> noDateReply =
+            dispatchAndDecode(
+                db,
+                hero,
+                P12CombatStageService.OP_INTRUSION_NPC_POP,
+                RoleListBuilder.wstr("EVT_NO_DATE_01"));
+        check(
+            ((Number) noDateReply.get("Result")).intValue() == 1
+                && StageLobbyStateStore.loadRunIntrusionRecord(dao, 8105, hero) == null,
+            "0x2997 fails closed when EventConfiguration XML lacks schedule dates");
+
+        // Cross-stage spoof: valid event EVT_INTRUDE_01 requested from non-whitelisted Ep01Stage01
+        hero.currentStage("Ep01Stage01");
+        Map<String, Object> crossStageReply =
+            dispatchAndDecode(
+                db,
+                hero,
+                P12CombatStageService.OP_INTRUSION_NPC_POP,
+                RoleListBuilder.wstr("EVT_INTRUDE_01"));
+        check(
+            ((Number) crossStageReply.get("Result")).intValue() == 1
+                && StageLobbyStateStore.loadRunIntrusionRecord(dao, 8105, hero) == null,
+            "0x2997 rejects EventConfiguration XML when current stageId is not whitelisted");
+
+        hero.currentStage("Ep02Stage03");
         Map<String, Object> mismatch =
             dispatchAndDecode(
                 db,
@@ -283,12 +396,106 @@ public final class StageIntrusionSummonTransformRegression {
                 && rec != null
                 && "Event_Intruder_Npc".equals(rec.npcId())
                 && "EVT_INTRUDE_01".equals(rec.dropId()),
-            "0x2997 loads EventIntrusionInfos XML configuration");
+            "0x2997 loads EventIntrusionInfos XML configuration within valid stage and schedule");
       } finally {
         P12WaveRouter.shutdownBatchEngine(db);
       }
     } finally {
+      StageLobbyStateStore.resetClock();
       deleteDbFiles(xmlDbPath);
+    }
+  }
+
+  private static void verifyOnlineUnsettledRechallengeBlockedAndIntrusionLockPreserved(
+      Database db, P12WaveStateDao dao) throws Exception {
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE IntrusionInfo SET Probability = 1.0 WHERE Id = 'INT_ZERO'");
+    }
+    EmbeddedChannel channel = new EmbeddedChannel();
+    try {
+      Session liveHero = new Session("c09-live-gate-8108", channel, null);
+      liveHero.characterId(8108);
+      liveHero.playerSerial(51008);
+      liveHero.account("LiveGateHero");
+      liveHero.currentStage("Ep01Stage01");
+      liveHero.dungeonRunId("run-live-gate-001");
+      liveHero.combatPlayerHp(500.0);
+
+      // First 0x2997 succeeds and locks run-live-gate-001
+      Map<String, Object> firstIntrusion =
+          dispatchAndDecode(db, liveHero, P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]);
+      check(
+          ((Number) firstIntrusion.get("Result")).intValue() == 0,
+          "online 0x2997 succeeds once in run-live-gate-001");
+
+      // Unsettled & alive: 0x2A96(1) must return Result=1, ReadyState=0 without persisting ready
+      Map<String, Object> unsettledReady =
+          dispatchAndDecode(
+              db,
+              liveHero,
+              P12CombatStageService.OP_STAGE_RESTART_READY,
+              new PacketWriter().u32(1).toByteArray());
+      check(
+          ((Number) unsettledReady.get("Result")).intValue() == 1
+              && ((Number) unsettledReady.get("ReadyState")).intValue() == 0
+              && dao.loadProgressionLevel(8108, "stage_restart_ready", 0) == 0,
+          "online 0x2A96(1) rejected when unsettled and alive");
+
+      // Unsettled & alive: 0xBDD4 must return Result=1 and keep dungeonRunId unchanged
+      Map<String, Object> unsettledRech =
+          dispatchAndDecode(db, liveHero, P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]);
+      check(
+          ((Number) unsettledRech.get("Result")).intValue() == 1
+              && "run-live-gate-001".equals(liveHero.dungeonRunId()),
+          "online 0xBDD4 rejected when unsettled and preserves dungeonRunId");
+
+      // Per-run intrusion lock must still block a second 0x2997
+      Map<String, Object> secondIntrusion =
+          dispatchAndDecode(db, liveHero, P12CombatStageService.OP_INTRUSION_NPC_POP, new byte[0]);
+      check(
+          ((Number) secondIntrusion.get("Result")).intValue() == 1,
+          "0x2997 per-run lock cannot be bypassed by unsettled 0x2A96/0xBDD4");
+
+      // Default HP (-1.0) also counts as non-terminal -> 0x2A96(1) rejected, 0x2A96(0) allowed
+      liveHero.combatPlayerHp(-1.0);
+      Map<String, Object> defaultHpReady =
+          dispatchAndDecode(
+              db,
+              liveHero,
+              P12CombatStageService.OP_STAGE_RESTART_READY,
+              new PacketWriter().u32(1).toByteArray());
+      check(
+          ((Number) defaultHpReady.get("Result")).intValue() == 1
+              && ((Number) defaultHpReady.get("ReadyState")).intValue() == 0,
+          "online 0x2A96(1) rejected with default combatPlayerHp=-1.0");
+
+      Map<String, Object> cancelReady =
+          dispatchAndDecode(
+              db,
+              liveHero,
+              P12CombatStageService.OP_STAGE_RESTART_READY,
+              new PacketWriter().u32(0).toByteArray());
+      check(
+          ((Number) cancelReady.get("Result")).intValue() == 0
+              && ((Number) cancelReady.get("ReadyState")).intValue() == 0,
+          "online 0x2A96(0) cancel still allowed");
+
+      // Explicit death terminal state (combatPlayerHp == 0.0) allows 0x2A96(1)
+      liveHero.combatPlayerHp(0.0);
+      Map<String, Object> deadReady =
+          dispatchAndDecode(
+              db,
+              liveHero,
+              P12CombatStageService.OP_STAGE_RESTART_READY,
+              new PacketWriter().u32(1).toByteArray());
+      check(
+          ((Number) deadReady.get("Result")).intValue() == 0
+              && ((Number) deadReady.get("ReadyState")).intValue() == 1
+              && dao.loadProgressionLevel(8108, "stage_restart_ready", 0) == 1,
+          "online 0x2A96(1) accepted at death terminal state (combatPlayerHp == 0.0)");
+    } finally {
+      StageLobbyStateStore.forgetSession(8108);
+      channel.finishAndReleaseAll();
     }
   }
 
@@ -527,6 +734,7 @@ public final class StageIntrusionSummonTransformRegression {
         P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
         verifyTownAndNonDungeonRejections(db, dao);
         verifyConfigDrivenIntrusion(db, dao);
+        verifyOnlineUnsettledRechallengeBlockedAndIntrusionLockPreserved(db, dao);
         verifyRenewNpcSummon(db, dao);
         verifyTransformMonsterWithNpcCatalog(db, dao);
         verifyLiveSessionTransformSpoofBlocked(db, dao);
