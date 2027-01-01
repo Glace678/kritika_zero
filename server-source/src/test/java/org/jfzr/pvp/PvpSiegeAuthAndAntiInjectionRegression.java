@@ -30,7 +30,7 @@ public final class PvpSiegeAuthAndAntiInjectionRegression {
     Path dir = Files.createTempDirectory("pvp-siege-auth-");
     try {
       verifyGuildMemberAuthAndAntiInjection(dir);
-      verifyFallbackBindingWithoutGuildMemberTable(dir);
+      verifyFailClosedWithoutGuildTables(dir);
     } finally {
       try (var stream = Files.list(dir)) {
         for (Path child : stream.toList()) {
@@ -65,9 +65,15 @@ public final class PvpSiegeAuthAndAntiInjectionRegression {
 
   private static void seedGuildMembers(Database db) throws Exception {
     try (Connection conn = db.open(); Statement st = conn.createStatement()) {
-      st.execute("CREATE TABLE guild_member ("
+      st.execute("CREATE TABLE IF NOT EXISTS game_guild ("
+          + "id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL UNIQUE, "
+          + "master_character_id INTEGER, level INTEGER NOT NULL DEFAULT 1, "
+          + "capacity INTEGER NOT NULL DEFAULT 50, novice INTEGER NOT NULL DEFAULT 0)");
+      st.execute("CREATE TABLE IF NOT EXISTS guild_member ("
           + "character_id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, "
           + "grade TEXT NOT NULL, joined_at INTEGER NOT NULL DEFAULT 0)");
+      st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level,capacity,novice) "
+          + "VALUES(9001,'SiegeAuthAlpha',901,5,50,0),(9002,'SiegeAuthBeta',904,5,50,0)");
       st.execute("INSERT INTO guild_member(character_id,guild_id,grade) VALUES"
           + "(901,9001,'MASTER'),(902,9001,'MANAGER'),(903,9001,'NORMAL'),(904,9002,'MASTER')");
     }
@@ -156,8 +162,12 @@ public final class PvpSiegeAuthAndAntiInjectionRegression {
     byte[] forgePayload = new PacketWriter().u32(2).u64(9001L).u32(999999).u32(5).toByteArray();
     check(invokeRefreshResult(dao, outsider, forgePayload) == 1,
         "outsider forged OP_REFRESH_SIEGE must return Result=1");
-    check(invokeRefreshResult(dao, master, forgePayload) == 1,
-        "even guild master cannot inject score/step via OP_REFRESH_SIEGE");
+    check(invokeRefreshResult(dao, master, forgePayload) == 0,
+        "active master OP_REFRESH_SIEGE performs read-only check without writing score/step");
+    check(queryInt(db, "SELECT score FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=9001") == 0,
+        "even guild master cannot inject score via OP_REFRESH_SIEGE");
+    check(queryInt(db, "SELECT step FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=9001") == 1,
+        "even guild master cannot inject step via OP_REFRESH_SIEGE");
 
     byte[] outsiderSyncUnknown = new PacketWriter().u32(2).u64(9999L).u32(0).u32(0).toByteArray();
     check(invokeRefreshResult(dao, outsider, outsiderSyncUnknown) == 1,
@@ -183,22 +193,26 @@ public final class PvpSiegeAuthAndAntiInjectionRegression {
         "server settlement advances step to 2");
   }
 
-  private static void verifyFallbackBindingWithoutGuildMemberTable(Path dir) throws Exception {
+  private static void verifyFailClosedWithoutGuildTables(Path dir) throws Exception {
     Database db = new Database(dir.resolve("siege_no_guild_table.sqlite").toString());
     try {
       P12WaveStateDao dao = new P12WaveStateDao(db);
       Session p1 = sessionFor(951, "SoloUnitTest");
-      check(Long.valueOf(0L).equals(dispatchDecoded(
-          db, p1, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 0)).get("Result")),
-          "join succeeds without guild_member table");
       check(Long.valueOf(1L).equals(dispatchDecoded(
-          db, p1, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(3, 5002L, 0)).get("Result")),
-          "cannot simultaneously bind to another guild without guild_member table");
+          db, p1, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 0)).get("Result")),
+          "join must fail-closed with Result=1 when guild tables are absent");
+      check(Long.valueOf(1L).equals(dispatchDecoded(
+          db, p1, PvpMatchService.OP_JOIN_SIEGE_ENTRY, siegeJoinBody(2, 5001L, 1)).get("Result")),
+          "watch join must fail-closed with Result=1 when guild tables are absent");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_entry") == 0,
+          "fail-closed join must not write pvp_guild_siege_entry rows");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_result") == 0,
+          "fail-closed join must not write pvp_guild_siege_result rows");
       byte[] forge = new PacketWriter().u32(2).u64(5001L).u32(88888).u32(4).toByteArray();
       check(invokeRefreshResult(dao, p1, forge) == 1,
-          "score/step injection still blocked when guild_member table is absent");
-      check(queryInt(db, "SELECT score FROM pvp_guild_siege_result WHERE zone_index=2 AND guild_id=5001") == 0,
-          "score stays 0 when guild_member table is absent");
+          "score/step injection still blocked when guild tables are absent");
+      check(queryInt(db, "SELECT COUNT(*) FROM pvp_guild_siege_result") == 0,
+          "pvp_guild_siege_result remains empty when guild tables are absent");
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
       db.close();

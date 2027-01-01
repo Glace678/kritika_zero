@@ -216,6 +216,8 @@ public final class AutoBattleForfeitAndReceiptRegression {
       try (GameContext ctx = openGameContext(work, db)) {
         ctx.sessions().add(owner);
         ctx.sessions().add(guest);
+        ctx.sessions().claimAccountOwnership(owner);
+        ctx.sessions().claimAccountOwnership(guest);
         preparePositionedBattle(dao, owner, guest);
 
         boolean handled = P12WaveRouter.tryHandle(ctx, owner, signed(OP_AUTOBATTLE_END, EMPTY));
