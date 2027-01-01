@@ -49,6 +49,10 @@ public final class L020FramePrivacyGuard_PR872 {
   public static final int OP_SYNC_ITEM_COLLECTION_INFO = 40885;
   public static final int OP_SUMMON_NPC_COLLECT_COUNTS_CHANGED = 43500;
 
+  // 师徒状态推帧（2 条）
+  public static final int OP_TOTAL_MENTORING_INFO_CHANGE = 48288;
+  public static final int OP_OPPONENT_MENTORING_BREAK_DENIED = 57063;
+
   private static final Set<Integer> SENSITIVE_OPCODES = buildSensitiveOpcodeSet();
   private static final AtomicLong GLOBAL_REDACTION_HITS = new AtomicLong();
 
@@ -119,6 +123,8 @@ public final class L020FramePrivacyGuard_PR872 {
     opcodes.add(OP_CHANGE_TITLE_SUBGROUP_STEP_REWARD);
     opcodes.add(OP_SYNC_ITEM_COLLECTION_INFO);
     opcodes.add(OP_SUMMON_NPC_COLLECT_COUNTS_CHANGED);
+    opcodes.add(OP_TOTAL_MENTORING_INFO_CHANGE);
+    opcodes.add(OP_OPPONENT_MENTORING_BREAK_DENIED);
     return Collections.unmodifiableSet(opcodes);
   }
 

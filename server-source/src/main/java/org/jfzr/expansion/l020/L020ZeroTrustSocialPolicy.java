@@ -118,6 +118,7 @@ public final class L020ZeroTrustSocialPolicy {
     try (Connection conn = db.open()) {
       Optional<IdentityRow> actor = L020SocialRelationQueries.findCharacterById(conn, characterId);
       if (actor.isEmpty()) {
+        // 缺失角色在此返回 false（在线探测仍需活跃会话），推送鉴权路径对缺失角色严格 Fail-Closed 返回 BLOCKED_INVALID_IDENTITY；SQL 异常在此 Fail-Closed 返回 true。
         return false;
       }
       if (invisibleAccounts.contains(actor.get().accountId())) {
@@ -237,6 +238,51 @@ public final class L020ZeroTrustSocialPolicy {
       log.warn("[l020] mentor block check failed target={}: {}", targetCharacterId, failure.getMessage());
       return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
     }
+  }
+
+  public Decision authorizeMentorPush(
+      long opponentCharacterId, long targetCharacterId, boolean requireOpponentIdentity) {
+    if (targetCharacterId <= 0L || targetCharacterId > Integer.MAX_VALUE) {
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+    }
+    try (Connection conn = db.open()) {
+      Optional<IdentityRow> target =
+          L020SocialRelationQueries.findCharacterById(conn, (int) targetCharacterId);
+      if (target.isEmpty()) {
+        return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+      }
+      if (opponentCharacterId > 0L) {
+        return evaluateMentorOpponent(conn, opponentCharacterId, target.get());
+      }
+      if (requireOpponentIdentity) {
+        return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+      }
+      if (L020SocialRelationQueries.hasActiveBlockedMentorPartner(
+          conn, target.get().characterId(), target.get().accountId())) {
+        return recordDecision(Decision.BLOCKED_BLACKLIST);
+      }
+      return Decision.ALLOW;
+    } catch (SQLException failure) {
+      log.warn("[l020] mentor push auth failed target={}: {}", targetCharacterId, failure.getMessage());
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+    }
+  }
+
+  private Decision evaluateMentorOpponent(
+      Connection conn, long opponentCharacterId, IdentityRow target) throws SQLException {
+    if (opponentCharacterId > Integer.MAX_VALUE) {
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+    }
+    Optional<IdentityRow> opponent =
+        L020SocialRelationQueries.findCharacterById(conn, (int) opponentCharacterId);
+    if (opponent.isEmpty()) {
+      return recordDecision(Decision.BLOCKED_INVALID_IDENTITY);
+    }
+    if (L020SocialRelationQueries.isMutuallyBlockedAccount(
+        conn, opponent.get().accountId(), target.accountId())) {
+      return recordDecision(Decision.BLOCKED_BLACKLIST);
+    }
+    return Decision.ALLOW;
   }
 
   private Decision evaluateCharacterPair(
