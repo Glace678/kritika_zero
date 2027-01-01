@@ -18,6 +18,7 @@ import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloEconomy;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.EconomyTransaction;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EnhancementJournal;
@@ -75,6 +76,9 @@ final class RuneEnhancement {
     EnhanceService.assertNoActiveTradeEscrow(conn, owner);
     int legacyMisses = EnhanceInventoryWrites.readMisses(conn, target.item(), owner);
     boolean useJournal = UnifiedGameLedgerRepository.enabled() && StockIdentity.hasIdentityColumns(conn);
+    if (useJournal) {
+      verifyStockIdentities(conn, owner, target.item(), stone.id(), selection);
+    }
     int misses = useJournal
         ? readPriorMisses(conn, owner, target.item(), curEnh, legacyMisses)
         : legacyMisses;
@@ -124,6 +128,20 @@ final class RuneEnhancement {
         }
       }
       return out;
+    }
+  }
+
+  private static void verifyStockIdentities(
+      Connection conn, long owner, long targetId, long stoneId, RuneSelection selection)
+      throws SQLException {
+    try {
+      StockIdentity.owned(conn, owner, targetId);
+      StockIdentity.owned(conn, owner, stoneId);
+      for (ResolvedRune entry : selection.resolved()) {
+        StockIdentity.owned(conn, owner, entry.consumed().inventoryId());
+      }
+    } catch (BusinessRejectionException ex) {
+      throw new IllegalArgumentException("Stock identity rejected", ex);
     }
   }
 
