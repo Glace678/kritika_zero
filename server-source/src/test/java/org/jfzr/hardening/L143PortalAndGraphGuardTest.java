@@ -6,17 +6,25 @@
 
 package org.jfzr.hardening;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.DriverManager;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.protocol.ItemHash;
 import org.jfzr.world.stage.ParallelMazeReader;
 import org.jfzr.world.stage.SpecialTimeAttackCatalog;
 import org.jfzr.world.stage.StageGraph;
+import org.jfzr.world.stage.StageGraph.Endpoint;
 import org.jfzr.world.stage.StageGraph.Gate;
+import org.jfzr.world.stage.StageGraph.Link;
 import org.jfzr.world.stage.StageGraph.Point;
 import org.jfzr.world.stage.StageGraph.Sector;
 import org.jfzr.world.stage.StageGraph.Vector;
@@ -32,7 +40,10 @@ public final class L143PortalAndGraphGuardTest {
   public static void main(String[] args) throws Exception {
     testWithinGateReach();
     testStageGraphInvariants();
+    testStageGraphLinkInvariants();
     testStageGraphReaderLinks();
+    testStageGraphReaderLocalEndpoints();
+    testStageListReaderBinaryLinks();
     testParallelMazeMissingAndValidSources();
     testSpecialTimeAttackMissingAndValidSources();
     System.out.println("PASS L143PortalAndGraphGuardTest checks=" + checks);
@@ -101,6 +112,27 @@ public final class L143PortalAndGraphGuardTest {
         "负 fatalPlayerDeaths 应拒绝构造");
   }
 
+  private static void testStageGraphLinkInvariants() {
+    var e1 = new Endpoint("LinkStage", "S1", "G1");
+    var e2 = new Endpoint("LinkStage", "S2", "G2");
+    var e3 = new Endpoint("LinkStage", "S2", "G3");
+
+    var valid = new Link(List.of(e1, e2));
+    check(valid.endpoints().size() == 2, "合法双端不同端点应允许直接构造 Link");
+    expectThrows(NullPointerException.class, () -> new Link(null),
+        "null 端点列表应拒绝构造 Link");
+    expectThrows(NullPointerException.class, () -> new Link(Arrays.asList(e1, null)),
+        "包含 null 元素的端点列表应拒绝构造 Link");
+    expectThrows(IllegalArgumentException.class, () -> new Link(List.of()),
+        "0 端点列表应拒绝构造 Link");
+    expectThrows(IllegalArgumentException.class, () -> new Link(List.of(e1)),
+        "单端点列表应拒绝构造 Link");
+    expectThrows(IllegalArgumentException.class, () -> new Link(List.of(e1, e2, e3)),
+        "3 端点列表应拒绝构造 Link");
+    expectThrows(IllegalArgumentException.class, () -> new Link(List.of(e1, e1)),
+        "自环端点列表应拒绝构造 Link");
+  }
+
   private static void testStageGraphReaderLinks() throws Exception {
     String twoEndpoints = """
         <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
@@ -138,6 +170,53 @@ public final class L143PortalAndGraphGuardTest {
     expectThrows(IllegalStateException.class,
         () -> loadTempStageCatalog(stageXml(selfLoop)),
         "重复自环 WarpGateLinkInfos 应拒绝加载");
+  }
+
+  private static void testStageGraphReaderLocalEndpoints() throws Exception {
+    String danglingSector = """
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        <item><StageId value="LinkStage"/><SectorId value="MissingSector"/><WarpGateId value="G2"/></item>
+        """;
+    expectThrows(IllegalStateException.class,
+        () -> loadTempStageCatalog(stageXml(danglingSector)),
+        "同关悬空扇区端点应在 XML 加载期拒绝");
+
+    String danglingGate = """
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        <item><StageId value="LinkStage"/><SectorId value="S2"/><WarpGateId value="MissingGate"/></item>
+        """;
+    expectThrows(IllegalStateException.class,
+        () -> loadTempStageCatalog(stageXml(danglingGate)),
+        "同关悬空门名端点应在 XML 加载期拒绝");
+
+    String crossStage = """
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        <item><StageId value="OtherStage"/><SectorId value="RemoteSector"/><WarpGateId value="RemoteGate"/></item>
+        """;
+    var crossCatalog = loadTempStageCatalog(stageXml(crossStage));
+    check(crossCatalog.stage("LinkStage") != null && crossCatalog.stage("LinkStage").links().size() == 1,
+        "合法跨关传送门链接应放行");
+  }
+
+  private static void testStageListReaderBinaryLinks() throws Exception {
+    String validXml = stageXml("""
+        <item><StageId value="LinkStage"/><SectorId value="S1"/><WarpGateId value="G1"/></item>
+        <item><StageId value="LinkStage"/><SectorId value="S2"/><WarpGateId value="G2"/></item>
+        """);
+    var e1 = new Endpoint("LinkStage", "S1", "G1");
+    var e2 = new Endpoint("LinkStage", "S2", "G2");
+
+    var okCatalog = loadTempStageCatalogWithBinary(validXml, encodeBinaryStage("LinkStage", e1, e2));
+    var binaryStage = okCatalog.references().binary().get("LinkStage");
+    check(binaryStage != null && binaryStage.graph().links().size() == 1,
+        "二进制 StageList 合法双端链接应正常加载");
+
+    var failure = expectThrows(IllegalStateException.class,
+        () -> loadTempStageCatalogWithBinary(validXml, encodeBinaryStage("LinkStage", e1, e1)),
+        "二进制 StageList 自环链接应由 Link 构造器拒绝加载");
+    check(failure.getCause() instanceof IllegalArgumentException
+            && failure.getCause().getMessage().contains("self-loop"),
+        "二进制 StageList 自环拒绝的根因应为 self-loop IllegalArgumentException");
   }
 
   private static void testParallelMazeMissingAndValidSources() throws Exception {
@@ -202,15 +281,99 @@ public final class L143PortalAndGraphGuardTest {
   }
 
   private static UniversalStageCatalog loadTempStageCatalog(String xml) throws Exception {
+    return loadTempStageCatalogWithBinary(xml, null);
+  }
+
+  private static UniversalStageCatalog loadTempStageCatalogWithBinary(
+      String xml, byte[] stageListRow) throws Exception {
     Path dir = Files.createTempDirectory("l143-stage-link-");
     try {
       Path stageDir = dir.resolve("Common/Database/Stage");
       Files.createDirectories(stageDir);
       Files.writeString(stageDir.resolve("LinkStage.xml"), xml, StandardCharsets.UTF_8);
-      return UniversalStageCatalog.load(dir, null);
+      Path binaryDb = null;
+      if (stageListRow != null) {
+        binaryDb = dir.resolve("StageList.db");
+        writeStageListDb(binaryDb, "LinkStage", stageListRow);
+      }
+      return UniversalStageCatalog.load(dir, binaryDb);
     } finally {
       deleteTempDir(dir);
     }
+  }
+
+  private static void writeStageListDb(Path dbPath, String stageId, byte[] payload) throws Exception {
+    try (var conn = DriverManager.getConnection("jdbc:sqlite:" + dbPath);
+        var stmt = conn.createStatement()) {
+      stmt.execute("CREATE TABLE StageList (Hash INTEGER NOT NULL, SerializedBinary BLOB NOT NULL)");
+      try (var insert = conn.prepareStatement(
+          "INSERT INTO StageList (Hash, SerializedBinary) VALUES (?, ?)")) {
+        insert.setLong(1, ItemHash.of(stageId));
+        insert.setBytes(2, payload);
+        insert.executeUpdate();
+      }
+    }
+  }
+
+  private static byte[] encodeBinaryStage(String stageId, Endpoint first, Endpoint second) {
+    var out = new ByteArrayOutputStream();
+    writeUtf16(out, "Apple::Sdb::StageInfo");
+    writeUtf16(out, stageId);
+    for (int i = 0; i < 4; i++) {
+      writeUtf16(out, "");
+    }
+    out.writeBytes(new byte[13 * Integer.BYTES]);
+    writeUtf16(out, "S1");
+    writeUtf16(out, "");
+    out.writeBytes(new byte[3 * Float.BYTES]);
+    writeInt(out, 1);
+    writeInt(out, 2);
+    writeEndpoint(out, first);
+    writeEndpoint(out, second);
+    writeInt(out, 1);
+    writeMinimalSector(out, "S1");
+    return out.toByteArray();
+  }
+
+  private static void writeMinimalSector(ByteArrayOutputStream out, String sectorId) {
+    writeUtf16(out, sectorId);
+    writeUtf16(out, "");
+    writeUtf16(out, "");
+    out.writeBytes(new byte[4]);
+    writeUtf16(out, "");
+    writeUtf16(out, "Map1.map");
+    out.writeBytes(new byte[12 + 1 + 24 + 12 + 12 + 12 + 4 + 21 + 4]);
+    writeUtf16(out, "");
+    writeUtf16(out, "");
+    out.writeBytes(new byte[4]);
+    writeUtf16(out, "");
+    out.writeBytes(new byte[4]);
+    writeUtf16(out, "");
+    out.writeBytes(new byte[48]);
+    writeUtf16(out, "");
+    writeUtf16(out, "");
+    out.writeBytes(new byte[4 + 4 + 20 + 4]);
+    writeUtf16(out, "");
+    out.writeBytes(new byte[4 + 16 + 4 + 4 + 26]);
+    writeUtf16(out, "NORMAL");
+  }
+
+  private static void writeEndpoint(ByteArrayOutputStream out, Endpoint endpoint) {
+    writeUtf16(out, endpoint.stage());
+    writeUtf16(out, endpoint.sector());
+    writeUtf16(out, endpoint.gate());
+    out.writeBytes(new byte[2 * Integer.BYTES]);
+  }
+
+  private static void writeUtf16(ByteArrayOutputStream out, String value) {
+    writeInt(out, value.length() + 1);
+    out.writeBytes(value.getBytes(StandardCharsets.UTF_16LE));
+    out.write(0);
+    out.write(0);
+  }
+
+  private static void writeInt(ByteArrayOutputStream out, int value) {
+    out.writeBytes(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(value).array());
   }
 
   private static StageGraph stageWith(
@@ -309,14 +472,14 @@ public final class L143PortalAndGraphGuardTest {
     void run() throws Exception;
   }
 
-  private static void expectThrows(
-      Class<? extends Throwable> expected, ThrowingRunnable action, String message) {
+  private static <T extends Throwable> T expectThrows(
+      Class<T> expected, ThrowingRunnable action, String message) {
     try {
       action.run();
     } catch (Throwable thrown) {
       if (expected.isInstance(thrown)) {
         checks++;
-        return;
+        return expected.cast(thrown);
       }
       throw new AssertionError(
           message + " (expected " + expected.getSimpleName() + ", got " + thrown + ")", thrown);
