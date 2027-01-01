@@ -9,23 +9,19 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.LinkedHashMap;
 import java.util.List;
 import org.jfzr.balance.EnhanceService;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
-import org.jfzr.economy.ChatSync;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.FeatureDb;
 import org.jfzr.game.GameContext;
-import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 final class BroadcastWireCodec {
   private static final Logger log = LoggerFactory.getLogger(BroadcastWireCodec.class);
-  private static final long MAX_U32 = 0xFFFF_FFFFL;
 
   record ItemMetadata(String itemId, String itemName, String grade) {}
 
@@ -33,34 +29,29 @@ final class BroadcastWireCodec {
 
   static Packet encodeWorldNotice(
       int noticeType, String playerName, int level, String itemName, long itemSerial, long gold) {
-    LinkedHashMap<String, Object> values = new LinkedHashMap<>();
-    values.put("Type", noticeType);
-    values.put("PlayerID", playerName == null ? "" : playerName);
-    values.put("Level", (long) Math.max(0, level));
-    values.put("TargetItemName", itemName == null ? "" : itemName);
-    values.put("ResultItemNames", null);
-    values.put("LinkItemRdbSerial", itemSerial);
-    values.put("Gold", clampU32(gold));
-    return P12BinaryWireCodec.encodeS2c(EnhanceRareDropBroadcastGate.OP_WORLD_NOTICE_BY_USER, values);
+    L019S2cFrameCodec.AnnonceNoticeType type =
+        L019S2cFrameCodec.AnnonceNoticeType.fromWireCode(noticeType);
+    return L019S2cFrameCodec.encodeAnnonceFields(
+        type, playerName, level, itemName, itemSerial, gold);
   }
 
   static List<Packet> buildEnhancePackets(
-      String worldChannel, String playerName, int targetLevel, String itemName, long itemSerial) {
+      String playerName, int targetLevel, String itemName, long itemSerial) {
     Packet notice = encodeWorldNotice(
         EnhanceRareDropBroadcastGate.NOTICE_TYPE_ENHANCE,
         playerName, targetLevel, itemName, itemSerial, 0L);
-    String message = "恭喜 [" + playerName + "] 将 [" + itemName + "] 成功强化至 +" + targetLevel + "！";
-    Packet world = ChatSync.encodeBroadcastToWorld(worldChannel, playerName, message, "", 0);
+    String message = "恭喜 「" + playerName + "」 将 「" + itemName + "」 成功强化至 +" + targetLevel + "！";
+    Packet world = L019S2cFrameCodec.encodeSystemEventBroadcastToWorld(playerName, message);
     return List.of(notice, world);
   }
 
   static List<Packet> buildRareDropPackets(
-      String worldChannel, String playerName, String itemName, long itemSerial, long gold) {
+      String playerName, String itemName, long itemSerial, long gold) {
     Packet notice = encodeWorldNotice(
         EnhanceRareDropBroadcastGate.NOTICE_TYPE_RARE_DROP,
-        playerName, 0, itemName, itemSerial, clampU32(gold));
-    String message = "恭喜 [" + playerName + "] 获得稀有掉落 [" + itemName + "]！";
-    Packet world = ChatSync.encodeBroadcastToWorld(worldChannel, playerName, message, "", 0);
+        playerName, 0, itemName, itemSerial, gold);
+    String message = "恭喜 「" + playerName + "」 获得稀有掉落 「" + itemName + "」！";
+    Packet world = L019S2cFrameCodec.encodeSystemEventBroadcastToWorld(playerName, message);
     return List.of(notice, world);
   }
 
@@ -68,22 +59,19 @@ final class BroadcastWireCodec {
     if (raw == null || raw.isEmpty() || maxCodePoints <= 0) {
       return "";
     }
-    StringBuilder out = new StringBuilder(raw.length());
-    int kept = 0;
-    for (int i = 0; i < raw.length() && kept < maxCodePoints; ) {
-      int cp = raw.codePointAt(i);
-      i += Character.charCount(cp);
-      if (!isDisallowedCodePoint(cp)) {
-        out.appendCodePoint(cp);
-        kept++;
-      }
+    String stripped = stripAndTruncate(raw, maxCodePoints);
+    if (stripped.isEmpty() || BroadcastTextSanitizer.isReservedSenderTitle(stripped)) {
+      return "";
     }
-    return out.toString().strip();
+    try {
+      return BroadcastTextSanitizer.sanitizePlayerBody(stripped, maxCodePoints);
+    } catch (IllegalArgumentException rejected) {
+      return "";
+    }
   }
 
   static String sanitizePlayerName(String rawName, int characterId) {
-    String cleaned = sanitizeText(rawName, EnhanceRareDropBroadcastGate.MAX_PLAYER_NAME_CODE_POINTS);
-    return cleaned.isEmpty() ? "Player#" + characterId : cleaned;
+    return BroadcastTextSanitizer.sanitizeSenderName(rawName, characterId);
   }
 
   static String resolvePlayerName(GameContext ctx, int characterId) {
@@ -151,16 +139,18 @@ final class BroadcastWireCodec {
     return "";
   }
 
-  private static boolean isDisallowedCodePoint(int cp) {
-    return Character.isISOControl(cp)
-        || Character.getType(cp) == Character.FORMAT
-        || Character.getType(cp) == Character.SURROGATE
-        || cp == 0x2028
-        || cp == 0x2029;
-  }
-
-  private static long clampU32(long value) {
-    return Math.min(MAX_U32, Math.max(0L, value));
+  private static String stripAndTruncate(String raw, int maxCodePoints) {
+    StringBuilder out = new StringBuilder(raw.length());
+    int kept = 0;
+    for (int i = 0; i < raw.length() && kept < maxCodePoints; ) {
+      int cp = raw.codePointAt(i);
+      i += Character.charCount(cp);
+      if (!BroadcastTextSanitizer.isDisallowedCodePoint(cp)) {
+        out.appendCodePoint(cp);
+        kept++;
+      }
+    }
+    return out.toString().strip();
   }
 
   static boolean isBlank(String value) {
