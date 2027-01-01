@@ -55,6 +55,7 @@ public record ServerConfig(
   private static final String ALLOW_NON_LOOPBACK_PROP = "jfzr.allowNonLoopbackBind";
   private static final Set<String> ALLOWED_LOG_LEVELS = VALID_LOG_LEVELS;
   private static final int MAX_HEX_PAYLOAD_CHARS = 8192;
+  private static final int MAX_WORLD_TEXT_CHARS = 128;
 
   public ServerConfig {
     validatePorts(worldStatusPort, gatewayPort, gamePort);
@@ -65,11 +66,18 @@ public record ServerConfig(
     requireRange("worldstatus.reply.op", worldStatusReplyOp, 0, 0xFFFF);
     validateHostToken("bind.address", bindAddress);
     validateHostToken("gateway.advertise.host", advertiseHost);
+    validatePathString("db.path", databasePath);
+    validatePathString("resource.root", resourceRoot);
+    validateDisplayText("world.name", worldName, MAX_WORLD_TEXT_CHARS);
+    validateDisplayText("world.status.text", worldStatusText, MAX_WORLD_TEXT_CHARS);
     logLevel = validateLogLevel(logLevel);
     validateReplyIndices(loginBatchReplyIndices);
     validateHexPayload("worldstatus.push.hex", worldStatusPushHex);
     if (frameMode == null) {
       throw new IllegalArgumentException("frame.mode must not be null");
+    }
+    if (soloBalance == null) {
+      throw new IllegalArgumentException("solo.balance must not be null");
     }
     validateNonLoopbackPolicy(
         bindAddress,
@@ -83,7 +91,11 @@ public record ServerConfig(
   // Both legacy and newer call sites must resolve one runtime tree.
   public String resourceRoot() {
     String legacy = System.getProperty("jfzr.resourceRoot");
-    return legacy == null || legacy.isBlank() ? this.resourceRoot : legacy;
+    if (legacy == null || legacy.isEmpty()) {
+      return this.resourceRoot;
+    }
+    validatePathString("jfzr.resourceRoot", legacy);
+    return legacy;
   }
 
   public String effectiveResourceRoot() {
@@ -215,8 +227,9 @@ public record ServerConfig(
 
   private static void loadExternalProperties(Path configPath, Properties properties)
       throws IOException {
+    Path normalized = validateNoSymlinkAncestors(configPath);
     BasicFileAttributes attrs =
-        Files.readAttributes(configPath, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        Files.readAttributes(normalized, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
     if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
       throw new IllegalArgumentException("config_file_must_be_regular_file");
     }
@@ -224,13 +237,52 @@ public record ServerConfig(
       throw new IllegalArgumentException("config_file_too_large");
     }
     byte[] rawBytes;
-    try (InputStream input = Files.newInputStream(configPath, LinkOption.NOFOLLOW_LINKS)) {
+    try (InputStream input = Files.newInputStream(normalized, LinkOption.NOFOLLOW_LINKS)) {
       rawBytes = readBoundedConfigBytes(input);
     }
     try (InputStreamReader reader =
         new InputStreamReader(new ByteArrayInputStream(rawBytes), StandardCharsets.UTF_8)) {
       properties.load(reader);
     }
+  }
+
+  private static Path validateNoSymlinkAncestors(Path configPath) {
+    if (configPath == null) {
+      throw new IllegalArgumentException("config_path_must_not_be_null");
+    }
+    validatePathString("jfzr.config", configPath.toString());
+    Path normalized = configPath.toAbsolutePath().normalize();
+    Path parent = normalized.getParent();
+    if (parent == null || parent.getRoot() == null) {
+      throw new IllegalArgumentException("config_ancestor_must_not_be_symlink");
+    }
+    Path tmpDir = resolveSystemTempDir();
+    if (tmpDir != null && parent.startsWith(tmpDir)) {
+      if (!parent.equals(tmpDir)) {
+        rejectSymlinkSegments(tmpDir, tmpDir.relativize(parent));
+      }
+      return normalized;
+    }
+    rejectSymlinkSegments(parent.getRoot(), parent);
+    return normalized;
+  }
+
+  private static void rejectSymlinkSegments(Path anchor, Path relativeSegments) {
+    Path cursor = anchor;
+    for (Path segment : relativeSegments) {
+      cursor = cursor.resolve(segment);
+      if (Files.isSymbolicLink(cursor)) {
+        throw new IllegalArgumentException("config_ancestor_must_not_be_symlink");
+      }
+    }
+  }
+
+  private static Path resolveSystemTempDir() {
+    String raw = System.getProperty("java.io.tmpdir");
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    return Path.of(raw).toAbsolutePath().normalize();
   }
 
   private static byte[] readBoundedConfigBytes(InputStream input) throws IOException {
@@ -414,6 +466,37 @@ public record ServerConfig(
             name + " must not contain whitespace or control characters");
       }
     }
+  }
+
+  private static void validatePathString(String name, String value) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException(name + " must not be blank");
+    }
+    if (containsControlChar(value)) {
+      throw new IllegalArgumentException(name + " must not contain control characters");
+    }
+  }
+
+  private static void validateDisplayText(String name, String value, int maxLength) {
+    if (value == null || value.isBlank()) {
+      throw new IllegalArgumentException(name + " must not be blank");
+    }
+    if (value.length() > maxLength) {
+      throw new IllegalArgumentException(name + " exceeds max length " + maxLength);
+    }
+    if (containsControlChar(value)) {
+      throw new IllegalArgumentException(name + " must not contain control characters");
+    }
+  }
+
+  private static boolean containsControlChar(String value) {
+    for (int i = 0; i < value.length(); i++) {
+      char ch = value.charAt(i);
+      if (ch < 0x20 || ch == 0x7F || Character.isISOControl(ch)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static String validateLogLevel(String value) {
