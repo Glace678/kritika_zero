@@ -67,19 +67,50 @@ public final class L133BankSyncConsistencyTest {
       bank.initialize(CHAR_ID, CAT);
       exec(
           db,
+          "INSERT INTO ItemInfo(row_id,Id,Grade,BindType,InventoryTab,MaxStackCount,EquipInfo_MaxDurability) "
+              + "VALUES(7561,'Mat_Ore_01','RARE','NONE','MATERIAL_TAB',999,'0')");
+      exec(
+          db,
+          "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+              + "item_row_id,item_id,tab,stack_count,equipped,enhance_level,grade,durability,option_choice) "
+              + "VALUES(101," + SlotKey.of(0) + ",0,2001,0,7561,'Mat_Ore_01',3,5,0,0,'RARE',0,'')");
+      exec(
+          db,
           "INSERT INTO p8_bank_item(owner_id,category,page,slot,item_row_id,item_id,stack_count,"
               + "enhance_level,grade,durability,option_choice) "
               + "VALUES(101,0,0,0,7560,'EQ_Sword_01',1,0,'',100,'')");
       var before = snapshot(db);
-      boolean threw = false;
+
+      boolean takeSyncThrew = false;
       try {
-        bank.takeItemForSync(CHAR_ID, CAT, 0, 0, 1, TAB, 0);
+        bank.takeItemForSync(CHAR_ID, CAT, 0, 0, 1, TAB, 1);
       } catch (RuntimeException expected) {
-        threw = true;
+        takeSyncThrew = true;
       }
-      require(threw, "takeItemForSync must fail when InventoryItemBusiness is unbound");
+      require(takeSyncThrew, "takeItemForSync must fail when InventoryItemBusiness is unbound");
       require(snapshot(db).equals(before), "unbound takeItemForSync failure must roll back DB");
-      System.out.println("PASS [1/4]: unbound InventoryItemBusiness fails and rolls back");
+
+      boolean putSyncThrew = false;
+      try {
+        bank.putItemForSync(CHAR_ID, TAB, 0, 2, CAT, 0, 1);
+      } catch (RuntimeException expected) {
+        putSyncThrew = true;
+      }
+      require(putSyncThrew, "putItemForSync (partial) must fail when InventoryItemBusiness is unbound");
+      require(snapshot(db).equals(before), "unbound putItemForSync failure must roll back DB");
+
+      var partialPut = bank.putItem(CHAR_ID, TAB, 0, 2, CAT, 0, 1);
+      require(partialPut.bagAfter() != null && partialPut.bagAfter().count() == 3, "unbound plain partial putItem");
+      require(partialPut.bagDefinition() == null, "plain partial putItem must leave bagDefinition null");
+
+      var fullPut = bank.putItem(CHAR_ID, TAB, 0, 3, CAT, 0, 2);
+      require(fullPut.bagAfter() == null, "unbound plain full putItem");
+      require(fullPut.bagDefinition() == null, "plain full putItem must leave bagDefinition null");
+
+      var plainTake = bank.takeItem(CHAR_ID, CAT, 0, 0, 1, 0, 0);
+      require(plainTake.bagAfter() != null, "unbound plain takeItem");
+      require(plainTake.bagDefinition() == null, "plain takeItem must leave bagDefinition null");
+      System.out.println("PASS [1/4]: unbound sync rolls back and plain putItem/takeItem succeed");
     }
   }
 
