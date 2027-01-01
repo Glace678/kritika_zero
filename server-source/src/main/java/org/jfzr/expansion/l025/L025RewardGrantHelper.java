@@ -21,6 +21,15 @@ import org.slf4j.LoggerFactory;
 final class L025RewardGrantHelper {
   static final String REJECT_INVENTORY_FULL = "INVENTORY_FULL:";
   static final String REJECT_REWARD_MISSING = "REWARD_MISSING:";
+  static final String REJECT_EXP_GRANT_FAILED = "EXP_GRANT_FAILED:";
+  static final String MINIMAL_EXP_EVENT_TABLE = "l025_chaos_exp_event";
+  static final String EXP_EVENT_TABLE_DDL =
+      "CREATE TABLE IF NOT EXISTS "
+          + MINIMAL_EXP_EVENT_TABLE
+          + " (character_id INTEGER NOT NULL, event_key TEXT NOT NULL, "
+          + "amount INTEGER NOT NULL, granted_at INTEGER NOT NULL, "
+          + "PRIMARY KEY (character_id, event_key))";
+  private static final long MAX_UINT32_EXP = 0xffff_ffffL;
   private static final String EXP_SOURCE = "L025_CHAOS_FIRST_CLEAR";
   private static final Logger log = LoggerFactory.getLogger(L025RewardGrantHelper.class);
 
@@ -60,19 +69,34 @@ final class L025RewardGrantHelper {
 
   static CharacterProgressionDao.Change applyExpInTx(
       Connection conn, int characterId, String eventKey, long expDelta) throws SQLException {
-    if (expDelta <= 0L || !TradeModels.columnExists(conn, "game_character", "exp")) {
+    if (expDelta <= 0L) {
       return null;
     }
-    if (hasFullProgressionSchema(conn)) {
-      try {
-        return CharacterProgressionDao.grant(conn, characterId, eventKey, expDelta, EXP_SOURCE);
-      } catch (SQLException sqlFailure) {
-        throw sqlFailure;
-      } catch (Exception failure) {
-        throw new SQLException("Failed to grant L025 chaos first-clear exp", failure);
-      }
+    if (expDelta > MAX_UINT32_EXP) {
+      throw new BusinessRejectionException(
+          REJECT_EXP_GRANT_FAILED + "Experience award exceeds uint32 range: " + expDelta);
     }
-    return applyMinimalExpInTx(conn, characterId, expDelta);
+    if (!TradeModels.columnExists(conn, "game_character", "exp")) {
+      throw new BusinessRejectionException(
+          REJECT_EXP_GRANT_FAILED + "Missing game_character.exp column");
+    }
+    if (hasFullProgressionSchema(conn)) {
+      return applyFullExpInTx(conn, characterId, eventKey, expDelta);
+    }
+    return applyMinimalExpInTx(conn, characterId, eventKey, expDelta);
+  }
+
+  private static CharacterProgressionDao.Change applyFullExpInTx(
+      Connection conn, int characterId, String eventKey, long expDelta) throws SQLException {
+    try {
+      return CharacterProgressionDao.grant(conn, characterId, eventKey, expDelta, EXP_SOURCE);
+    } catch (SQLException sqlFailure) {
+      throw sqlFailure;
+    } catch (IllegalArgumentException | IllegalStateException rejected) {
+      throw new BusinessRejectionException(REJECT_EXP_GRANT_FAILED + rejected.getMessage());
+    } catch (Exception failure) {
+      throw new SQLException("Failed to grant L025 chaos first-clear exp", failure);
+    }
   }
 
   private static List<FeatureDb.InventoryChange> invokeRewardInventoryGive(
@@ -128,37 +152,103 @@ final class L025RewardGrantHelper {
   }
 
   private static CharacterProgressionDao.Change applyMinimalExpInTx(
-      Connection conn, int characterId, long expDelta) throws SQLException {
+      Connection conn, int characterId, String eventKey, long expDelta) throws SQLException {
+    if (eventKey == null || eventKey.isBlank()) {
+      throw new BusinessRejectionException(REJECT_EXP_GRANT_FAILED + "Invalid exp event key");
+    }
     boolean hasLevel = TradeModels.columnExists(conn, "game_character", "level");
+    long[] current = readMinimalCharacterState(conn, characterId, hasLevel);
+    int beforeLevel = (int) current[0];
+    long beforeExp = current[1];
+    CharacterProgressionDao.State before =
+        new CharacterProgressionDao.State(beforeLevel, beforeExp, 0);
+    if (hasMinimalExpEvent(conn, characterId, eventKey)) {
+      return new CharacterProgressionDao.Change(false, before, before, 0L);
+    }
+    long totalExp = addExpChecked(beforeExp, expDelta);
+    int afterLevel = beforeLevel;
+    long afterExp = totalExp;
+    if (hasLevel && TradeModels.tableExists(conn, "character_exp_curve")) {
+      long[] leveled = advanceMinimalCurve(conn, beforeLevel, totalExp);
+      afterLevel = (int) leveled[0];
+      afterExp = leveled[1];
+    }
+    if (afterExp > Integer.MAX_VALUE) {
+      throw new BusinessRejectionException(
+          REJECT_EXP_GRANT_FAILED + "GameXp exceeds int32 range: " + afterExp);
+    }
+    persistMinimalCharacterExp(conn, characterId, hasLevel, afterLevel, afterExp);
+    recordMinimalExpEvent(conn, characterId, eventKey, expDelta);
+    CharacterProgressionDao.State after =
+        new CharacterProgressionDao.State(afterLevel, afterExp, 0);
+    return new CharacterProgressionDao.Change(true, before, after, expDelta);
+  }
+
+  private static long[] readMinimalCharacterState(
+      Connection conn, int characterId, boolean hasLevel) throws SQLException {
     String selectSql =
         hasLevel
             ? "SELECT level, exp FROM game_character WHERE id = ? LIMIT 1"
             : "SELECT 1, exp FROM game_character WHERE id = ? LIMIT 1";
-    int beforeLevel;
-    long beforeExp;
     try (PreparedStatement ps = conn.prepareStatement(selectSql)) {
       ps.setInt(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
-          return null;
+          throw new BusinessRejectionException(
+              REJECT_EXP_GRANT_FAILED + "Character not found: " + characterId);
         }
-        beforeLevel = Math.max(1, rs.getInt(1));
-        beforeExp = Math.max(0L, rs.getLong(2));
+        return new long[] {Math.max(1, rs.getInt(1)), Math.max(0L, rs.getLong(2))};
       }
     }
-    int afterLevel = beforeLevel;
-    long afterExp = Math.addExact(beforeExp, expDelta);
-    if (hasLevel && TradeModels.tableExists(conn, "character_exp_curve")) {
-      long[] leveled = advanceMinimalCurve(conn, beforeLevel, afterExp);
-      afterLevel = (int) leveled[0];
-      afterExp = leveled[1];
+  }
+
+  private static long addExpChecked(long beforeExp, long expDelta) {
+    try {
+      return Math.addExact(beforeExp, expDelta);
+    } catch (ArithmeticException overflow) {
+      throw new BusinessRejectionException(
+          REJECT_EXP_GRANT_FAILED + "Experience sum overflow: " + beforeExp + "+" + expDelta);
     }
-    persistMinimalCharacterExp(conn, characterId, hasLevel, afterLevel, afterExp);
-    CharacterProgressionDao.State before =
-        new CharacterProgressionDao.State(beforeLevel, beforeExp, 0);
-    CharacterProgressionDao.State after =
-        new CharacterProgressionDao.State(afterLevel, afterExp, 0);
-    return new CharacterProgressionDao.Change(true, before, after, expDelta);
+  }
+
+  private static boolean hasMinimalExpEvent(Connection conn, int characterId, String eventKey)
+      throws SQLException {
+    if (TradeModels.tableExists(conn, "character_exp_event")
+        && existsExpEventRow(conn, "character_exp_event", characterId, eventKey)) {
+      return true;
+    }
+    return TradeModels.tableExists(conn, MINIMAL_EXP_EVENT_TABLE)
+        && existsExpEventRow(conn, MINIMAL_EXP_EVENT_TABLE, characterId, eventKey);
+  }
+
+  private static boolean existsExpEventRow(
+      Connection conn, String table, int characterId, String eventKey) throws SQLException {
+    String sql = "SELECT 1 FROM " + table + " WHERE character_id = ? AND event_key = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, eventKey);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  private static void recordMinimalExpEvent(
+      Connection conn, int characterId, String eventKey, long expDelta) throws SQLException {
+    if (!TradeModels.tableExists(conn, MINIMAL_EXP_EVENT_TABLE)) {
+      return;
+    }
+    String sql =
+        "INSERT INTO "
+            + MINIMAL_EXP_EVENT_TABLE
+            + " (character_id, event_key, amount, granted_at) VALUES (?, ?, ?, ?)";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      ps.setString(2, eventKey);
+      ps.setLong(3, expDelta);
+      ps.setLong(4, System.currentTimeMillis());
+      ps.executeUpdate();
+    }
   }
 
   private static long[] advanceMinimalCurve(Connection conn, int startLevel, long totalExp)
@@ -194,7 +284,9 @@ final class L025RewardGrantHelper {
         ps.setLong(1, exp);
         ps.setInt(2, characterId);
       }
-      ps.executeUpdate();
+      if (ps.executeUpdate() != 1) {
+        throw new SQLException("Character disappeared: " + characterId);
+      }
     }
   }
 
