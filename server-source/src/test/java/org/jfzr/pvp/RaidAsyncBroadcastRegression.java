@@ -39,6 +39,7 @@ import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -57,11 +58,13 @@ public final class RaidAsyncBroadcastRegression {
       testInProgressDisconnectDelayRejoinAndTimeoutBroadcasts(dao);
       testSessionlessAndFaultIsolation(dao);
       testKickVoteAndInviteBroadcasts(dao);
+      testDelayedLeaveLogoutTicksContract(dao);
+      testManagementRoutesBroadcasts(dao);
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
     }
-    System.out.println("PASS: RaidAsyncBroadcastRegression (all 6 suites passed)");
+    System.out.println("PASS: RaidAsyncBroadcastRegression (all 9 suites passed)");
   }
 
   private static void testMultiSessionLifecycleBroadcasts(P12WaveStateDao dao) {
@@ -78,12 +81,22 @@ public final class RaidAsyncBroadcastRegression {
       int raid = ((Number) ov.get("Serial")).intValue();
       check(raid > 0 && RaidInstanceService.hasActiveSession(1001), "leader created & registered");
 
-      // Member A requests join via OP_REQ_JOIN_RAID and leader approves via OP_ANSWER_JOIN
+      // Member A requests join via OP_REQ_JOIN_RAID -> leader receives S2C RequestJoinRaid (39482)
       byte[] joinBody = new PacketWriter().u32(raid).toByteArray();
       ov.clear();
       RaidInstanceService.handlePacket(
           dao, 1002, sA, new Packet(RaidInstanceService.OP_REQ_JOIN_RAID, joinBody), ov);
       check(Integer.valueOf(0).equals(ov.get("Result")), "member A packet join request succeeded");
+      List<Packet> leadReqPkts = drainFrames(chLead, null);
+      check(leadReqPkts.size() == 1
+          && leadReqPkts.get(0).opcode() == RaidInstanceService.S2C_REQUEST_JOIN_RAID,
+          "leader received RequestJoinRaid (39482) on A join request");
+      Map<String, Object> reqFields = P12BinaryWireCodec.decodeS2c(
+          RaidInstanceService.S2C_REQUEST_JOIN_RAID, leadReqPkts.get(0).body());
+      check(Long.valueOf(raid).equals(reqFields.get("RaidSerial"))
+          && Long.valueOf(1002L).equals(reqFields.get("OidPlayer"))
+          && "Mate1002".equals(reqFields.get("PlayerId")),
+          "RequestJoinRaid notification carries applicant profile and raid serial");
       byte[] approveA = new PacketWriter().u64(1002L).u32(1).toByteArray();
       ov.clear();
       RaidInstanceService.handlePacket(
@@ -168,22 +181,29 @@ public final class RaidAsyncBroadcastRegression {
       check(drainFrames(chLead, null).size() == 1 && drainFrames(chA, null).size() == 1,
           "leader and A received B SetRaidInfo");
 
-      // Leader starts raid -> StartRaid + SetRaidInfo to A and B
+      // Leader starts raid -> StartRaid + SetRaidInfo to ALL members including leader
       ov.clear();
       RaidInstanceService.handlePacket(
           dao, 1001, sLead, new Packet(RaidInstanceService.OP_START_RAID, new byte[0]), ov);
       check(Integer.valueOf(0).equals(ov.get("Result")), "start raid succeeded");
-      List<Packet> aStart = drainFrames(chA, null);
-      List<Packet> bStart = drainFrames(chB, null);
-      check(aStart.size() == 2 && bStart.size() == 2
-          && aStart.get(0).opcode() == RaidInstanceService.S2C_START_RAID
-          && aStart.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
-          "A and B received StartRaid + SetRaidInfo");
-      DecodedSetRaidInfo startInfo = decodeSetRaidInfo(aStart.get(1).body());
-      check(startInfo.raidState() == 1 && startInfo.stepNumber() == 1L
-          && startInfo.memberCount() == 3 && startInfo.stageCount() > 0,
-          "IN_PROGRESS phase 1 with full Members and StageInfos");
-      check(drainFrames(chLead, null).isEmpty(), "leader excluded from start broadcast");
+      for (EmbeddedChannel ch : List.of(chLead, chA, chB)) {
+        List<Packet> startPkts = drainFrames(ch, null);
+        check(startPkts.size() == 2
+            && startPkts.get(0).opcode() == RaidInstanceService.S2C_START_RAID
+            && startPkts.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "all members including leader received StartRaid + SetRaidInfo");
+        DecodedStartRaid startPayload = decodeStartRaid(startPkts.get(0).body());
+        check(startPayload.result() == 0
+            && startPayload.failPlayerCount() == 0
+            && isValidDotNetTicks(startPayload.clearLimitTimeTicks())
+            && startPayload.stageCount() > 0,
+            "StartRaid (27799) carries Result=0, valid ClearLimitTime ticks and non-empty RaidStageInfos");
+        DecodedSetRaidInfo startInfo = decodeSetRaidInfo(startPkts.get(1).body());
+        check(startInfo.raidState() == 1 && startInfo.stepNumber() == 1L
+            && startInfo.memberCount() == 3 && startInfo.stageCount() > 0
+            && startInfo.clearLimitTimeTicks() == startPayload.clearLimitTimeTicks(),
+            "IN_PROGRESS phase 1 with full Members, StageInfos and consistent ClearLimitTime");
+      }
 
       // Server advances phase -> all 3 members receive UpdateAllRaidStageState with ChangeStateStageList & .NET Ticks
       check(RaidInstanceService.advancePhase(dao, raid, 50) == 2, "advanced to phase 2");
@@ -233,7 +253,7 @@ public final class RaidAsyncBroadcastRegression {
       check(Boolean.TRUE.equals(failFields.get("IsSuccess")), "RaidFail IsSuccess=true");
       check(drainFrames(chA, null).isEmpty(), "actor A excluded from RaidFail broadcast");
 
-      // New leader A retries FAILED raid via OP_START_RAID -> B receives ONLY SetRaidInfo (no StartRaid, no STARTED event)
+      // New leader A retries FAILED raid via OP_START_RAID -> all members (leader A + B) receive ONLY SetRaidInfo (no StartRaid, no STARTED event)
       List<RaidInstanceService.RaidEvent> retryEvents = new ArrayList<>();
       RaidInstanceService.setEventListener(retryEvents::add);
       try {
@@ -241,14 +261,15 @@ public final class RaidAsyncBroadcastRegression {
         RaidInstanceService.handlePacket(
             dao, 1002, sA, new Packet(RaidInstanceService.OP_START_RAID, new byte[0]), ov);
         check(Integer.valueOf(0).equals(ov.get("Result")), "new leader retry via OP_START_RAID succeeded");
-        List<Packet> bRetry = drainFrames(chB, null);
-        check(bRetry.size() == 1
-            && bRetry.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
-            "FAILED retry broadcast contains only SetRaidInfo without StartRaid");
-        Map<String, Object> retryInfo = P12BinaryWireCodec.decodeS2c(
-            RaidInstanceService.S2C_SET_RAID_INFO, bRetry.get(0).body());
-        check(Long.valueOf(0L).equals(retryInfo.get("RaidState")),
-            "retry SetRaidInfo reports RECRUITING state (0)");
+        for (EmbeddedChannel ch : List.of(chA, chB)) {
+          List<Packet> retryPkts = drainFrames(ch, null);
+          check(retryPkts.size() == 1
+              && retryPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+              "FAILED retry broadcast contains only SetRaidInfo without StartRaid");
+          DecodedSetRaidInfo retryInfo = decodeSetRaidInfo(retryPkts.get(0).body());
+          check(retryInfo.raidState() == 0 && retryInfo.memberCount() == 2,
+              "retry SetRaidInfo reports RECRUITING state (0)");
+        }
         check(retryEvents.stream().noneMatch(e -> e.type() == RaidInstanceService.RaidEventType.STARTED),
             "FAILED retry did not emit RaidEventType.STARTED");
       } finally {
@@ -366,6 +387,12 @@ public final class RaidAsyncBroadcastRegression {
           DecodedSetRaidInfo setInfo = decodeSetRaidInfo(decoded.body());
           check(setInfo.memberCount() > 0 && setInfo.stageCount() > 0,
               "encrypted SetRaidInfo carries non-empty Members and StageInfos");
+        } else if (decoded.opcode() == RaidInstanceService.S2C_START_RAID) {
+          DecodedStartRaid startInfo = decodeStartRaid(decoded.body());
+          check(startInfo.result() == 0
+              && isValidDotNetTicks(startInfo.clearLimitTimeTicks())
+              && startInfo.stageCount() > 0,
+              "encrypted StartRaid carries valid ClearLimitTime and non-empty RaidStageInfos");
         } else {
           P12BinaryWireCodec.decodeS2c(decoded.opcode(), decoded.body());
         }
@@ -545,11 +572,12 @@ public final class RaidAsyncBroadcastRegression {
           "leader received LeaveRaid + SetRaidInfo on IN_PROGRESS disconnect");
       Map<String, Object> discFields = P12BinaryWireCodec.decodeS2c(
           RaidInstanceService.S2C_LEAVE_RAID, leadDisc.get(0).body());
+      long discLogoutTicks = ((Number) discFields.get("LogoutTime")).longValue();
       check(Long.valueOf(5002L).equals(discFields.get("OidPlayer"))
           && Boolean.TRUE.equals(discFields.get("IsDelay"))
-          && ((Number) discFields.get("LogoutTime")).longValue() > 0L
+          && isValidDotNetTicks(discLogoutTicks)
           && Long.valueOf(0L).equals(discFields.get("ChangeLeaderOidAccount")),
-          "IN_PROGRESS disconnect LeaveRaid has IsDelay=true and LogoutTime > 0");
+          "IN_PROGRESS disconnect LeaveRaid has IsDelay=true and valid single-converted .NET Ticks LogoutTime");
       drainFrames(chC, null);
 
       // 2) AutoJoinDelayMember (0x555D) -> teammates receive SetRaidInfo
@@ -818,6 +846,244 @@ public final class RaidAsyncBroadcastRegression {
     }
   }
 
+  private static void testDelayedLeaveLogoutTicksContract(P12WaveStateDao dao) {
+    EmbeddedChannel chLead = new EmbeddedChannel();
+    EmbeddedChannel chMate = new EmbeddedChannel();
+    Session sLead = boundSession("dl-7001", chLead, 7001, 70010L, "Dl7001");
+    Session sMate = boundSession("dl-7002", chMate, 7002, 70020L, "Dl7002");
+    try {
+      String wk = RaidInstanceService.weekKey(Instant.now());
+      int raid = RaidInstanceService.createRaid(dao, 7001, 70010L, "Dl7001", "DelayTicksRaid", "DL_R", 2);
+      RaidInstanceService.handlePacket(
+          dao, 7001, sLead, new Packet(RaidInstanceService.OP_REQ_RAID_LIST, new byte[0]), new LinkedHashMap<>());
+      RaidInstanceService.handlePacket(
+          dao, 7002, sMate, new Packet(RaidInstanceService.OP_REQ_RAID_LIST, new byte[0]), new LinkedHashMap<>());
+      check(RaidInstanceService.joinRaid(dao, raid, 7002, 70020L, "Dl7002", 2, wk), "7002 joined");
+      check(RaidInstanceService.startRaid(dao, raid, 7001, wk), "delay ticks raid started");
+      drainFrames(chLead, null);
+      drainFrames(chMate, null);
+
+      // 1) Delayed leave (OP_LEAVE_RAID with IsDelay=true) -> direct reply and broadcast LogoutTime match valid .NET Ticks
+      Map<String, Object> ov = new LinkedHashMap<>();
+      byte[] delayBody = new PacketWriter().u32(raid).u8(1).toByteArray();
+      RaidInstanceService.handlePacket(
+          dao, 7002, sMate, new Packet(RaidInstanceService.OP_LEAVE_RAID, delayBody), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")) && Boolean.TRUE.equals(ov.get("IsDelay")),
+          "delayed leave succeeded");
+      long replyLogoutTicks = ((Number) ov.get("LogoutTime")).longValue();
+      check(isValidDotNetTicks(replyLogoutTicks),
+          "delayed leave direct reply LogoutTime is valid .NET Ticks: " + replyLogoutTicks);
+      List<Packet> leadPkts = drainFrames(chLead, null);
+      check(leadPkts.size() == 2
+          && leadPkts.get(0).opcode() == RaidInstanceService.S2C_LEAVE_RAID
+          && leadPkts.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+          "leader received LeaveRaid + SetRaidInfo on delayed leave");
+      Map<String, Object> bcastLeave = P12BinaryWireCodec.decodeS2c(
+          RaidInstanceService.S2C_LEAVE_RAID, leadPkts.get(0).body());
+      long bcastLogoutTicks = ((Number) bcastLeave.get("LogoutTime")).longValue();
+      check(Boolean.TRUE.equals(bcastLeave.get("IsDelay"))
+          && isValidDotNetTicks(bcastLogoutTicks)
+          && bcastLogoutTicks == replyLogoutTicks,
+          "delayed leave broadcast LogoutTime equals direct reply without 64-bit overflow");
+
+      // 2) Rejoin then non-delayed leave -> LogoutTime == 0L
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 7002, sMate,
+          new Packet(RaidInstanceService.OP_AUTO_JOIN_DELAY, new PacketWriter().u32(raid).toByteArray()),
+          ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "7002 rejoined before voluntary leave");
+      drainFrames(chLead, null);
+      ov.clear();
+      byte[] normalLeaveBody = new PacketWriter().u32(raid).u8(0).toByteArray();
+      RaidInstanceService.handlePacket(
+          dao, 7002, sMate, new Packet(RaidInstanceService.OP_LEAVE_RAID, normalLeaveBody), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result"))
+          && Boolean.FALSE.equals(ov.get("IsDelay"))
+          && Long.valueOf(0L).equals(ov.get("LogoutTime")),
+          "non-delayed leave direct reply has LogoutTime=0");
+      List<Packet> normalPkts = drainFrames(chLead, null);
+      check(normalPkts.size() == 2
+          && normalPkts.get(0).opcode() == RaidInstanceService.S2C_LEAVE_RAID,
+          "leader received LeaveRaid on non-delayed leave");
+      Map<String, Object> normalLeave = P12BinaryWireCodec.decodeS2c(
+          RaidInstanceService.S2C_LEAVE_RAID, normalPkts.get(0).body());
+      check(Boolean.FALSE.equals(normalLeave.get("IsDelay"))
+          && Long.valueOf(0L).equals(normalLeave.get("LogoutTime")),
+          "non-delayed leave broadcast has LogoutTime=0");
+    } finally {
+      RaidInstanceService.onDisconnect(dao, 7001);
+      RaidInstanceService.onDisconnect(dao, 7002);
+      chLead.finishAndReleaseAll();
+      chMate.finishAndReleaseAll();
+    }
+  }
+
+  private static void testManagementRoutesBroadcasts(P12WaveStateDao dao) {
+    EmbeddedChannel ch1 = new EmbeddedChannel();
+    EmbeddedChannel ch2 = new EmbeddedChannel();
+    EmbeddedChannel ch3 = new EmbeddedChannel();
+    EmbeddedChannel ch4 = new EmbeddedChannel();
+    Session s1 = boundSession("m-6001", ch1, 6001, 60010L, "M6001");
+    Session s2 = boundSession("m-6002", ch2, 6002, 60020L, "M6002");
+    Session s3 = boundSession("m-6003", ch3, 6003, 60030L, "M6003");
+    Session s4 = boundSession("m-6004", ch4, 6004, 60040L, "M6004");
+    try {
+      Map<String, Object> ov = new LinkedHashMap<>();
+      RaidInstanceService.handlePacket(
+          dao, 6001, s1, new Packet(RaidInstanceService.OP_CREATE_RAID, new byte[0]), ov);
+      int raid = ((Number) ov.get("Serial")).intValue();
+      check(raid > 0, "mgmt broadcast raid created");
+
+      for (Object[] pair : new Object[][] {{6002, s2}, {6003, s3}, {6004, s4}}) {
+        RaidInstanceService.handlePacket(
+            dao, (int) pair[0], (Session) pair[1],
+            new Packet(RaidInstanceService.OP_REQ_RAID_LIST, new byte[0]), new LinkedHashMap<>());
+      }
+      String wk = RaidInstanceService.weekKey(Instant.now());
+      check(RaidInstanceService.joinRaid(dao, raid, 6002, 60020L, "M6002", 2, wk), "6002 joined");
+      check(RaidInstanceService.joinRaid(dao, raid, 6003, 60030L, "M6003", 3, wk), "6003 joined");
+      drainFrames(ch1, null);
+      drainFrames(ch2, null);
+      drainFrames(ch3, null);
+
+      // 1) RequestJoinRaid (39482) -> online leader 6001 receives applicant notification
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 6004, s4,
+          new Packet(RaidInstanceService.OP_REQ_JOIN_RAID, new PacketWriter().u32(raid).u32(4).toByteArray()),
+          ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "6004 request join succeeded");
+      List<Packet> leadReq = drainFrames(ch1, null);
+      check(leadReq.size() == 1 && leadReq.get(0).opcode() == RaidInstanceService.S2C_REQUEST_JOIN_RAID,
+          "leader received S2C RequestJoinRaid (39482)");
+      Map<String, Object> reqBody = P12BinaryWireCodec.decodeS2c(
+          RaidInstanceService.S2C_REQUEST_JOIN_RAID, leadReq.get(0).body());
+      check(Long.valueOf(raid).equals(reqBody.get("RaidSerial"))
+          && Long.valueOf(6004L).equals(reqBody.get("OidPlayer"))
+          && Long.valueOf(60040L).equals(reqBody.get("OidAccount"))
+          && "M6004".equals(reqBody.get("PlayerId")),
+          "RequestJoinRaid notification fields match applicant");
+      check(drainFrames(ch2, null).isEmpty() && drainFrames(ch3, null).isEmpty(),
+          "non-leader teammates do not receive RequestJoinRaid");
+
+      // 2) EditRaid -> teammates receive SetRaidInfo with updated title & recruit flag
+      ov.clear();
+      byte[] editBody = new PacketWriter().bytes(RoleListBuilder.wstr("UpdatedTitle")).u8(0).toByteArray();
+      RaidInstanceService.handlePacket(
+          dao, 6001, s1, new Packet(RaidInstanceService.OP_EDIT_RAID, editBody), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")) && "UpdatedTitle".equals(ov.get("Title")),
+          "EditRaid succeeded");
+      for (EmbeddedChannel ch : List.of(ch2, ch3)) {
+        List<Packet> editPkts = drainFrames(ch, null);
+        check(editPkts.size() == 1 && editPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "teammate received SetRaidInfo on EditRaid");
+        DecodedSetRaidInfo edited = decodeSetRaidInfo(editPkts.get(0).body());
+        check("UpdatedTitle".equals(edited.title()) && !edited.isRecruit(),
+            "EditRaid SetRaidInfo reflects updated title and isRecruit=false");
+      }
+      check(drainFrames(ch1, null).isEmpty(), "editing leader excluded from EditRaid broadcast");
+
+      // 3) SetRaidParty -> teammates receive SetRaidParty (22158) + SetRaidInfo (1074)
+      ov.clear();
+      byte[] partyBody = new PacketWriter().u64(6002L).u32(2).toByteArray();
+      RaidInstanceService.handlePacket(
+          dao, 6001, s1, new Packet(RaidInstanceService.OP_SET_RAID_PARTY, partyBody), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")) && Long.valueOf(2L).equals(ov.get("NewPartyType")),
+          "SetRaidParty succeeded");
+      for (EmbeddedChannel ch : List.of(ch2, ch3)) {
+        List<Packet> partyPkts = drainFrames(ch, null);
+        check(partyPkts.size() == 2
+            && partyPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_PARTY
+            && partyPkts.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "teammate received SetRaidParty + SetRaidInfo");
+        Map<String, Object> partyFields = P12BinaryWireCodec.decodeS2c(
+            RaidInstanceService.S2C_SET_RAID_PARTY, partyPkts.get(0).body());
+        check(Long.valueOf(0L).equals(partyFields.get("Result"))
+            && Long.valueOf(2L).equals(partyFields.get("NewPartyType"))
+            && Long.valueOf(6002L).equals(partyFields.get("OidPlayer")),
+            "SetRaidParty (22158) payload matches target and party index");
+        decodeSetRaidInfo(partyPkts.get(1).body());
+      }
+      check(drainFrames(ch1, null).isEmpty(), "leader excluded from SetRaidParty broadcast");
+
+      // 4) UpdateRaidMemberInfo: read-only query (empty body) -> ZERO broadcast; valid 16-byte update -> SetRaidInfo
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 6002, s2, new Packet(RaidInstanceService.OP_UPDATE_MEMBER_INFO, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "no-op UpdateRaidMemberInfo succeeded");
+      check(drainFrames(ch1, null).isEmpty() && drainFrames(ch2, null).isEmpty()
+          && drainFrames(ch3, null).isEmpty(),
+          "no-op UpdateRaidMemberInfo emits zero broadcasts");
+
+      ov.clear();
+      byte[] updateBody = new PacketWriter().u32(70).u64(123456L).u32(9999).toByteArray();
+      RaidInstanceService.handlePacket(
+          dao, 6002, s2, new Packet(RaidInstanceService.OP_UPDATE_MEMBER_INFO, updateBody), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "valid UpdateRaidMemberInfo succeeded");
+      for (EmbeddedChannel ch : List.of(ch1, ch3)) {
+        List<Packet> updPkts = drainFrames(ch, null);
+        check(updPkts.size() == 1 && updPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "teammate received SetRaidInfo on UpdateRaidMemberInfo");
+        decodeSetRaidInfo(updPkts.get(0).body());
+      }
+      check(drainFrames(ch2, null).isEmpty(), "actor excluded from UpdateRaidMemberInfo broadcast");
+
+      // 5) ChangeLeader -> teammates receive ChangeLeader (61217) + SetRaidInfo (1074)
+      ov.clear();
+      byte[] leaderBody = new PacketWriter().u64(6002L).toByteArray();
+      RaidInstanceService.handlePacket(
+          dao, 6001, s1, new Packet(RaidInstanceService.OP_CHANGE_LEADER, leaderBody), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result"))
+          && Long.valueOf(60020L).equals(ov.get("ChangeLeaderOidAccount")),
+          "ChangeLeader succeeded");
+      for (EmbeddedChannel ch : List.of(ch2, ch3)) {
+        List<Packet> clPkts = drainFrames(ch, null);
+        check(clPkts.size() == 2
+            && clPkts.get(0).opcode() == RaidInstanceService.S2C_CHANGE_LEADER
+            && clPkts.get(1).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "teammate received ChangeLeader + SetRaidInfo");
+        Map<String, Object> clFields = P12BinaryWireCodec.decodeS2c(
+            RaidInstanceService.S2C_CHANGE_LEADER, clPkts.get(0).body());
+        check(Long.valueOf(0L).equals(clFields.get("Result"))
+            && Long.valueOf(raid).equals(clFields.get("RaidSerial"))
+            && Long.valueOf(60020L).equals(clFields.get("ChangeLeaderOidAccount")),
+            "ChangeLeader (61217) payload matches new leader account");
+        DecodedSetRaidInfo clInfo = decodeSetRaidInfo(clPkts.get(1).body());
+        check(clInfo.leaderAccountId() == 60020L, "SetRaidInfo reflects new leader 60020");
+      }
+      check(drainFrames(ch1, null).isEmpty(), "previous leader excluded from ChangeLeader broadcast");
+
+      // 6) EditRaid FAILED retry path (empty body) -> teammates receive SetRaidInfo with RaidState=0
+      check(RaidInstanceService.startRaid(dao, raid, 6002, wk), "mgmt raid started by new leader 6002");
+      check(RaidInstanceService.failRaid(dao, raid, 6002), "mgmt raid failed");
+      drainFrames(ch1, null);
+      drainFrames(ch2, null);
+      drainFrames(ch3, null);
+      ov.clear();
+      RaidInstanceService.handlePacket(
+          dao, 6002, s2, new Packet(RaidInstanceService.OP_EDIT_RAID, new byte[0]), ov);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "EditRaid FAILED retry succeeded");
+      for (EmbeddedChannel ch : List.of(ch1, ch3)) {
+        List<Packet> retryEditPkts = drainFrames(ch, null);
+        check(retryEditPkts.size() == 1
+            && retryEditPkts.get(0).opcode() == RaidInstanceService.S2C_SET_RAID_INFO,
+            "teammate received SetRaidInfo on EditRaid FAILED retry");
+        DecodedSetRaidInfo retryEditInfo = decodeSetRaidInfo(retryEditPkts.get(0).body());
+        check(retryEditInfo.raidState() == 0, "EditRaid FAILED retry restores RECRUITING state (0)");
+      }
+    } finally {
+      RaidInstanceService.onDisconnect(dao, 6001);
+      RaidInstanceService.onDisconnect(dao, 6002);
+      RaidInstanceService.onDisconnect(dao, 6003);
+      RaidInstanceService.onDisconnect(dao, 6004);
+      ch1.finishAndReleaseAll();
+      ch2.finishAndReleaseAll();
+      ch3.finishAndReleaseAll();
+      ch4.finishAndReleaseAll();
+    }
+  }
+
   private static Session boundSession(
       String id, io.netty.channel.Channel channel, int charId, long accountId, String account) {
     Session s = new Session(id, channel, Stage.GAME);
@@ -862,10 +1128,41 @@ public final class RaidAsyncBroadcastRegression {
   }
 
   private record DecodedSetRaidInfo(
-      int serial, long leaderAccountId, int memberCount, int raidState, long stepNumber,
-      long clearLimitTimeTicks, int stageCount) {}
+      int serial, long leaderAccountId, int memberCount, String title, int raidState,
+      boolean isRecruit, long stepNumber, long clearLimitTimeTicks, int stageCount) {}
+
+  private record DecodedStartRaid(
+      int result, int failPlayerCount, long clearLimitTimeTicks, int stageCount) {}
 
   private record DecodedStageUpdate(List<int[]> stages, long startTimeTicks) {}
+
+  private static boolean isValidDotNetTicks(long ticks) {
+    return ticks > 621_355_968_000_000_000L && ticks < 700_000_000_000_000_000L;
+  }
+
+  private static DecodedStartRaid decodeStartRaid(byte[] body) {
+    PacketReader r = new PacketReader(body);
+    int result = (int) r.u32();
+    check(r.u16() == 64249 && r.u16() == 14652, "FailPlayerIds array header mismatch");
+    int failCount = (int) r.u32();
+    for (int i = 0; i < failCount; i++) {
+      r.u64();
+    }
+    check(r.u16() == 45820 && r.u16() == 30425, "StartRaid ClearLimitTime date_time header mismatch");
+    long clearLimitTicks = r.u64();
+    check(r.u16() == 30898 && r.u16() == 52878, "RaidStageInfos map header mismatch");
+    int stageCount = (int) r.u32();
+    for (int i = 0; i < stageCount; i++) {
+      r.u32(); // key: stage
+      r.u16(); // val tag
+      check(r.u16() == RaidInstanceService.RaidWire.STAGE_INFO_VAL_TYPE16,
+          "StartRaid StageInfo val type16 mismatch");
+      r.u32(); // state
+      r.u32(); // progress
+    }
+    check(r.remaining() == 0, "unread bytes in StartRaid: " + r.remaining());
+    return new DecodedStartRaid(result, failCount, clearLimitTicks, stageCount);
+  }
 
   private static DecodedSetRaidInfo decodeSetRaidInfo(byte[] body) {
     PacketReader r = new PacketReader(body);
@@ -892,11 +1189,11 @@ public final class RaidAsyncBroadcastRegression {
       r.u32(); // OverPower
       r.u8(); // IsPayment
     }
-    readWideStr(r); // Title
+    String title = readWideStr(r); // Title
     int raidState = (int) r.u32();
     readWideStr(r); // RegionId
     readWideStr(r); // WaitingVillageId
-    r.u8(); // IsRecruit
+    boolean isRecruit = r.u8() != 0; // IsRecruit
     long stepNumber = r.u32();
     check(r.u16() == 45820 && r.u16() == 30425, "ClearLimitTime date_time header mismatch");
     long clearLimitTicks = r.u64();
@@ -912,7 +1209,7 @@ public final class RaidAsyncBroadcastRegression {
     r.u32(); // ProgressPoint
     check(r.remaining() == 0, "unread bytes in SetRaidInfo: " + r.remaining());
     return new DecodedSetRaidInfo(
-        serial, leaderAcc, memberCount, raidState, stepNumber, clearLimitTicks, stageCount);
+        serial, leaderAcc, memberCount, title, raidState, isRecruit, stepNumber, clearLimitTicks, stageCount);
   }
 
   private static DecodedStageUpdate decodeUpdateAllRaidStageState(byte[] body) {
