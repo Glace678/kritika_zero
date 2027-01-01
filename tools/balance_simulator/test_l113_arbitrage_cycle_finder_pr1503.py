@@ -20,7 +20,12 @@ _REPO_ROOT = _THIS_DIR.parent.parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from l113_arbitrage_cycle_finder_pr1503 import ALL_CHANNELS, run_cli, scan_economy
+from l113_arbitrage_cycle_finder_pr1503 import (
+    ALL_CHANNELS,
+    audit_server_economy,
+    run_cli,
+    scan_economy,
+)
 from l113_arbitrage_fixtures import (
     all_six_classic_fixtures,
     fixture_clean_control,
@@ -61,6 +66,24 @@ class TestL113FormulaExtractor(unittest.TestCase):
         attempts, gold = rules.solo_enhance_expected_cost(70, 3, pity=11)
         self.assertGreater(attempts, 3.0)
         self.assertGreater(gold, 450.0)
+
+    def test_disassemble_jackpot_rate_matches_original_lua(self) -> None:
+        rules = extract_economy_rules(_REPO_ROOT)
+        self.assertAlmostEqual(rules.disassemble_jackpot_rate, 0.05, places=9)
+        lua_source = next(s for s in rules.sources if s.name == "GetDisassembleOutputId.lua")
+        self.assertAlmostEqual(float(lua_source.highlights["jackpot_threshold"]), 0.05, places=9)
+        self.assertEqual(
+            rules.artifact_disassemble_jackpot_rates,
+            {
+                "LOW": 0.15,
+                "MIDDLE": 0.18,
+                "HIGH": 0.23,
+                "RARE": 0.35,
+                "LEGENDARY": 0.12,
+                "MYTH": 0.1,
+                "HEAVEN": 0.1,
+            },
+        )
 
     def test_optional_sqlite_and_xml_loaders(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,6 +167,121 @@ class TestL113ArbitrageSuite(unittest.TestCase):
         self.assertEqual(len(finding["steps"]), fx.expected_min_steps)
         self.assertLess(abs(finding["net_roi"] - fx.expected_net_roi), 1e-6)
         self.assertLess(abs(finding["unit_cycle_net_gold"] - fx.expected_unit_net_gold), 1e-6)
+
+    def test_sqlite_disassembly_arbitrage_detected_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "disassembly_arb.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE ItemInfo (Id TEXT, ItemLevel INT, Grade TEXT, InventoryTab TEXT, BuyPrice REAL, SellPrice REAL)")
+            conn.execute("CREATE TABLE ItemDisassemblyInfo (row_id INT, Id TEXT)")
+            conn.execute("CREATE TABLE DisassemblyOutput (_parent_row_id TEXT, _parent_table TEXT, ItemId TEXT, QuantityRange TEXT)")
+            conn.executemany(
+                "INSERT INTO ItemInfo VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("Item_Salvage_Box", 30, "LOW", "EQUIPMENT_TAB", 100.0, 20.0),
+                    ("Mat_A", 1, "LOW", "COMMON_TAB", 0.0, 40.0),
+                    ("Mat_B", 1, "LOW", "COMMON_TAB", 0.0, 30.0),
+                    ("Mat_C", 1, "LOW", "COMMON_TAB", 0.0, 10.0),
+                ],
+            )
+            conn.execute("INSERT INTO ItemDisassemblyInfo VALUES (1, 'Item_Salvage_Box')")
+            conn.executemany(
+                "INSERT INTO DisassemblyOutput VALUES (?, ?, ?, ?)",
+                [
+                    ("1", "ItemDisassemblyInfo", "Mat_A", "1~3"),
+                    ("1", "ItemDisassemblyInfo", "Mat_B", "1-3"),
+                    ("1", "ItemDisassemblyInfo", "Mat_C", "2"),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            report = audit_server_economy(_REPO_ROOT, sqlite_db=db_path)
+            self.assertEqual(report["status"], "ARBITRAGE_DETECTED")
+            lp_findings = [f for f in report["arbitrages"] if f["detector"] == "hypergraph_lp"]
+            self.assertEqual(len(lp_findings), 1)
+            finding = lp_findings[0]
+            self.assertIn("ItemDisassemblyInfo:Item_Salvage_Box", finding["affected_table_keys"])
+            # Cost = 100 (buy) + 1 (min disassemble fee), Revenue = 2*40 + 2*30 + 2*10 = 160 -> net 59 / 101
+            self.assertLess(abs(finding["net_roi"] - (59.0 / 101.0)), 1e-6)
+
+    def test_sqlite_direct_purchase_gold_and_dia_arbitrage_detected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gold_db = Path(tmp) / "dp_gold.db"
+            conn = sqlite3.connect(gold_db)
+            conn.execute("CREATE TABLE ItemInfo (Id TEXT, ItemLevel INT, Grade TEXT, InventoryTab TEXT, BuyPrice REAL, SellPrice REAL)")
+            conn.execute(
+                "CREATE TABLE direct_purchase_product (oid_product INT, product_id TEXT, item_count INT, "
+                "price REAL, discount_price REAL, is_cash_usable INT, is_gold_usable INT, enabled INT)"
+            )
+            conn.execute("INSERT INTO ItemInfo VALUES ('Item_Gold_Promo', 1, 'LOW', 'COMMON_TAB', 500.0, 80.0)")
+            conn.execute("INSERT INTO direct_purchase_product VALUES (7001, 'Item_Gold_Promo', 2, 300.0, 100.0, 0, 1, 1)")
+            conn.commit()
+            conn.close()
+
+            gold_report = audit_server_economy(_REPO_ROOT, sqlite_db=gold_db)
+            self.assertEqual(gold_report["status"], "ARBITRAGE_DETECTED")
+            gold_spfa = next(f for f in gold_report["arbitrages"] if f["detector"] == "spfa_cycle")
+            self.assertIn("direct_purchase_product:7001", gold_spfa["affected_table_keys"])
+            # Unit price = 100 / 2 = 50g, Sell = 80g -> ROI = (80 - 50) / 50 = 0.60
+            self.assertLess(abs(gold_spfa["net_roi"] - 0.60), 1e-6)
+
+            dia_db = Path(tmp) / "dp_dia.db"
+            conn = sqlite3.connect(dia_db)
+            conn.execute("CREATE TABLE ItemInfo (Id TEXT, ItemLevel INT, Grade TEXT, InventoryTab TEXT, BuyPrice REAL, SellPrice REAL)")
+            conn.execute(
+                "CREATE TABLE direct_purchase_product (oid_product INT, product_id TEXT, item_count INT, "
+                "price REAL, discount_price REAL, is_cash_usable INT, is_gold_usable INT, enabled INT)"
+            )
+            conn.execute("INSERT INTO ItemInfo VALUES ('Item_Dia_Promo', 1, 'LOW', 'COMMON_TAB', 5000.0, 2000.0)")
+            conn.execute("INSERT INTO direct_purchase_product VALUES (7002, 'Item_Dia_Promo', 1, 10.0, 0.0, 1, 0, 1)")
+            conn.commit()
+            conn.close()
+
+            dia_report = audit_server_economy(_REPO_ROOT, sqlite_db=dia_db)
+            self.assertEqual(dia_report["status"], "ARBITRAGE_DETECTED")
+            dia_spfa = next(f for f in dia_report["arbitrages"] if f["detector"] == "spfa_cycle")
+            self.assertIn("direct_purchase_product:7002", dia_spfa["affected_table_keys"])
+            # GOLD -> DIA (0.0095) -> Item_Dia_Promo (1/10) -> GOLD (2000) => 1.9 => ROI = 0.9
+            self.assertLess(abs(dia_spfa["net_roi"] - 0.90), 1e-6)
+
+    def test_sqlite_dirty_rows_skipped_safely_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dirty_db = Path(tmp) / "dirty.db"
+            conn = sqlite3.connect(dirty_db)
+            conn.execute("CREATE TABLE ItemInfo (Id TEXT, ItemLevel INT, Grade TEXT, InventoryTab TEXT, BuyPrice REAL, SellPrice REAL)")
+            conn.execute("CREATE TABLE ItemDisassemblyInfo (row_id INT, Id TEXT)")
+            conn.execute("CREATE TABLE DisassemblyOutput (_parent_row_id TEXT, _parent_table TEXT, ItemId TEXT, QuantityRange TEXT)")
+            conn.execute(
+                "CREATE TABLE direct_purchase_product (oid_product INT, product_id TEXT, item_count INT, "
+                "price REAL, discount_price REAL, is_cash_usable INT, is_gold_usable INT, enabled INT)"
+            )
+            conn.execute("INSERT INTO ItemInfo VALUES ('Item_Safe', 1, 'LOW', 'COMMON_TAB', 200.0, 10.0)")
+            conn.execute("INSERT INTO ItemDisassemblyInfo VALUES (1, 'Item_Safe')")
+            conn.executemany(
+                "INSERT INTO DisassemblyOutput VALUES (?, ?, ?, ?)",
+                [
+                    ("1", "ItemDisassemblyInfo", "Mat_Bad1", ""),
+                    ("1", "ItemDisassemblyInfo", "Mat_Bad2", "not_a_number"),
+                    ("1", "ItemDisassemblyInfo", "Mat_Bad3", "5~1"),
+                    ("1", "ItemDisassemblyInfo", "Mat_Bad4", "0"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO direct_purchase_product VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (8001, "Item_Safe", 1, 0.0, 0.0, 0, 1, 1),
+                    (8002, "Item_Safe", 0, 100.0, 0.0, 0, 1, 1),
+                    (8003, "Item_Safe", 1, -50.0, -10.0, 1, 1, 1),
+                ],
+            )
+            conn.commit()
+            conn.close()
+
+            with self.assertLogs("l113_arbitrage_cycle_finder_pr1503", level="WARNING") as logs:
+                report = audit_server_economy(_REPO_ROOT, sqlite_db=dirty_db)
+            self.assertEqual(report["status"], "CLEAN")
+            self.assertGreaterEqual(len(logs.output), 7)
 
     def test_cli_end_to_end_report_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
