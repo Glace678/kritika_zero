@@ -146,7 +146,9 @@ public final class GatewayHandler
 
   @Override
   public void onPacket(Session clientSession, Packet packet) {
-    if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
+    if (clientSession.isRevoked()
+        || clientSession.shutdownRequested()
+        || clientSession.switchChannelRequested()) {
       closeChannelQuietly(clientSession);
       return;
     }
@@ -156,7 +158,9 @@ public final class GatewayHandler
   }
 
   private void handlePacket(Session clientSession, Packet packet) {
-    if (clientSession.isRevoked() || clientSession.shutdownRequested()) {
+    if (clientSession.isRevoked()
+        || clientSession.shutdownRequested()
+        || clientSession.switchChannelRequested()) {
       closeChannelQuietly(clientSession);
       return;
     }
@@ -256,11 +260,6 @@ public final class GatewayHandler
       rejectLogOn(clientSession, account, lockoutReason);
       return;
     }
-    if (!LauncherApi.acceptNativeLogon(account, loginKey, false)) {
-      this.loginRateLimiter.recordFailure(canonicalAccount, remoteIp);
-      rejectLogOn(clientSession, account, "missing/expired launcher authorization");
-      return;
-    }
     submitAsyncLogOn(clientSession, account, canonicalAccount, loginKey, remoteIp);
   }
 
@@ -294,12 +293,12 @@ public final class GatewayHandler
       return;
     }
     try {
-      long accountId = resolveAuthenticatedAccountId(account, loginKey);
+      LogOnAuthOutcome outcome = resolveAuthenticatedAccount(account, loginKey);
+      long accountId = outcome.accountId();
       if (accountId <= 0L) {
         this.loginRateLimiter.recordFailure(canonicalAccount, remoteIp);
-        finishOnEventLoop(
-            clientSession,
-            () -> rejectLogOn(clientSession, account, "invalid credentials or unknown account"));
+        String reason = outcome.failureReason();
+        finishOnEventLoop(clientSession, () -> rejectLogOn(clientSession, account, reason));
         return;
       }
       String resolvedCanonical = resolveCanonicalLogin(this.ctx.database(), accountId, canonicalAccount);
@@ -386,7 +385,10 @@ public final class GatewayHandler
   }
 
   private static boolean isSessionActiveForLogOn(Session clientSession) {
-    if (clientSession == null || clientSession.isRevoked()) {
+    if (clientSession == null
+        || clientSession.isRevoked()
+        || clientSession.shutdownRequested()
+        || clientSession.switchChannelRequested()) {
       return false;
     }
     Channel channel = clientSession.channel();
@@ -405,11 +407,32 @@ public final class GatewayHandler
     closeChannelQuietly(clientSession);
   }
 
-  private long resolveAuthenticatedAccountId(String account, String loginKey) {
-    if (Boolean.getBoolean("jfzr.launcher.enabled")) {
-      return lookupExistingAccountId(this.ctx.database(), account);
+  private record LogOnAuthOutcome(long accountId, String failureReason) {}
+
+  private static boolean isLauncherInactiveAndDisabled(boolean launcherEnabled) {
+    // LauncherApi.acceptNativeLogon("", "", false) is side-effect free:
+    // it returns !jfzr.launcher.enabled when LauncherApi is inactive, and false when active.
+    return !launcherEnabled && LauncherApi.acceptNativeLogon("", "", false);
+  }
+
+  private LogOnAuthOutcome resolveAuthenticatedAccount(String account, String loginKey) {
+    boolean launcherEnabled = Boolean.getBoolean("jfzr.launcher.enabled");
+    if (isLauncherInactiveAndDisabled(launcherEnabled)) {
+      long accountId = authenticateOrCreateAccount(this.ctx.database(), account, loginKey);
+      return new LogOnAuthOutcome(
+          accountId, accountId > 0L ? "" : "invalid credentials or unknown account");
     }
-    return authenticateOrCreateAccount(this.ctx.database(), account, loginKey);
+    if (!LauncherApi.acceptNativeLogon(account, loginKey, false)) {
+      return new LogOnAuthOutcome(-1L, "missing/expired launcher authorization");
+    }
+    if (isLauncherInactiveAndDisabled(launcherEnabled)) {
+      long accountId = authenticateOrCreateAccount(this.ctx.database(), account, loginKey);
+      return new LogOnAuthOutcome(
+          accountId, accountId > 0L ? "" : "invalid credentials or unknown account");
+    }
+    long accountId = lookupExistingAccountId(this.ctx.database(), account);
+    return new LogOnAuthOutcome(
+        accountId, accountId > 0L ? "" : "invalid credentials or unknown account");
   }
 
   private void publishLoginMembership(Session clientSession, String accountName) {

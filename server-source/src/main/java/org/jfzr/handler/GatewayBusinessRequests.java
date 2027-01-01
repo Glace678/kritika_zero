@@ -121,7 +121,8 @@ final class GatewayBusinessRequests {
     try {
       Packet reply = this.loginFrames.byOpcode(clientSession, 28780);
       clientSession.switchChannelRequested(true);
-      this.ctx.sendPacket(clientSession, reply);
+      clientSession.revoke();
+      this.ctx.sendPacketAndClose(clientSession, reply);
     } catch (IllegalArgumentException rejected) {
       handleRejectedRequest(clientSession, "4761", rejected, true);
     }

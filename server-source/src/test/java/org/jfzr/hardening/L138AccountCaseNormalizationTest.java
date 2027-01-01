@@ -204,6 +204,7 @@ public final class L138AccountCaseNormalizationTest {
           Session session = new Session("gw-" + variant, ch, Stage.GATEWAY);
           ctx.sessions().add(session);
           gateway.onPacket(session, buildLogonPacket(variant, PASSWORD));
+          awaitEmbeddedLogon(ch, session);
 
           check(!session.isRevoked(), "gateway logon must succeed for variant=" + variant);
           check(
@@ -246,6 +247,7 @@ public final class L138AccountCaseNormalizationTest {
         Session bannedSession = new Session("gw-banned", bannedCh, Stage.GATEWAY);
         ctx.sessions().add(bannedSession);
         gateway.onPacket(bannedSession, buildLogonPacket("aLiCe", PASSWORD));
+        awaitEmbeddedLogon(bannedCh, bannedSession);
         check(
             bannedSession.isRevoked(),
             "banned account must be revoked when logging in with case variant 'aLiCe'");
@@ -253,6 +255,23 @@ public final class L138AccountCaseNormalizationTest {
         bannedCh.finishAndReleaseAll();
       }
     }
+  }
+
+  private static void awaitEmbeddedLogon(EmbeddedChannel ch, Session session) {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (System.nanoTime() < deadline) {
+      ch.runPendingTasks();
+      if (!session.account().isEmpty() || session.isRevoked() || !ch.isOpen()) {
+        return;
+      }
+      try {
+        Thread.sleep(10L);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+    ch.runPendingTasks();
   }
 
   private static void testGameHandlerSwitchCanonicalizationAndCrossCaseEviction(Path tempDir)
