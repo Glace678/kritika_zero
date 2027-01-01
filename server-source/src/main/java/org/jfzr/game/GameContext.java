@@ -443,9 +443,15 @@ public final class GameContext implements AutoCloseable {
   }
 
   private void closeOwnedResources(Throwable primaryFailure) {
-    runCleanupStep(() -> this.features.close(), primaryFailure);
-    runCleanupStep(() -> players.guides.close(), primaryFailure);
-    runCleanupStep(() -> players.closeReturneeTracking(), primaryFailure);
+    if (this.features != null) {
+      runCleanupStep(this.features::close, primaryFailure);
+    }
+    if (players != null && players.guides != null) {
+      runCleanupStep(players.guides::close, primaryFailure);
+    }
+    if (players != null) {
+      runCleanupStep(players::closeReturneeTracking, primaryFailure);
+    }
     runCleanupStep(journal::close, primaryFailure);
     if (authoredPractice != null) {
       runCleanupStep(authoredPractice::close, primaryFailure);
@@ -467,14 +473,6 @@ public final class GameContext implements AutoCloseable {
       } else {
         log.warn("关闭上下文子资源失败", closeFailure);
       }
-    }
-  }
-
-  private void closeQuietly(String label, Runnable step) {
-    try {
-      step.run();
-    } catch (RuntimeException | Error failure) {
-      log.warn("关闭步骤 {} 失败: {}", label, failure.getMessage(), failure);
     }
   }
 }

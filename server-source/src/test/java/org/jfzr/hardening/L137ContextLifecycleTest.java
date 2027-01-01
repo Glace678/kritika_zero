@@ -113,14 +113,28 @@ public final class L137ContextLifecycleTest {
     db.applySchema();
     WaveSpawner.View stages = WaveSpawner.prepareResourceRoot(config.effectiveResourceRoot());
     try {
-      boolean threw = false;
+      Throwable failureCause = null;
       try {
         newContext(config, db, stages);
       } catch (InvocationTargetException wrapped) {
-        Throwable cause = wrapped.getCause();
-        threw = cause instanceof IllegalStateException;
+        failureCause = wrapped.getCause();
       }
-      check(threw, "ctor-fail: 构造末尾损坏配置必须抛出 IllegalStateException");
+      check(
+          failureCause instanceof IllegalStateException,
+          "ctor-fail: 构造末尾损坏配置必须抛出 IllegalStateException");
+      boolean hasSuppressedNpe = false;
+      String suppressedDetail = "";
+      for (Throwable suppressed : failureCause.getSuppressed()) {
+        if (suppressed instanceof NullPointerException) {
+          hasSuppressedNpe = true;
+          suppressedDetail = suppressed.toString();
+          break;
+        }
+      }
+      check(
+          !hasSuppressedNpe,
+          "ctor-fail: 构造失败回滚不得在 suppressed 中产生 NullPointerException，实际收到: "
+              + suppressedDetail);
       check(!CreateReplyBuilder.available(),
           "ctor-fail: 构造失败时绝不能向 CreateReplyBuilder 发布半初始化 this");
       check(waitForThreadCount("daily-timer", baselineDailyThreads, 3000L),
