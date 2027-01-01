@@ -27,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
+import java.util.function.LongSupplier;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
 import org.jfzr.fairplay.telemetry.MotionFilter;
@@ -58,6 +59,11 @@ public final class FairPlayReportBridge {
   private static final double DEFAULT_MOTION_UPPER_BOUND = 200_000.0;
   private static final double DEFAULT_INTERVAL_MIN_SEC = 0.004;
   private static final double DEFAULT_INTERVAL_MAX_SEC = 2.0;
+  private static final long MAX_CLOCK_LEAD_NANOS = 250_000_000L;
+  private static final long MAX_CONTINUOUS_PAUSE_NANOS = 10_000_000_000L;
+  private static final long SYNTHETIC_FRAME_STEP_NANOS = 16_666_667L;
+  private static final long BURST_MONOTONIC_STEP_NANOS = 1_000L;
+  private static volatile LongSupplier serverClockMillis = System::currentTimeMillis;
   private static volatile SplitCalibration defaultTelemetryCalibration;
   private static final double MAX_SINGLE_HEAL_RATIO = 0.50;
   private static final double MAX_SINGLE_MP_RATIO = 0.50;
@@ -177,6 +183,7 @@ public final class FairPlayReportBridge {
     final RecoveryWindow healWindow = new RecoveryWindow();
     final RecoveryWindow mpWindow = new RecoveryWindow();
     ObservationStream telemetry;
+    Vec telemetryLastScaledPos;
     long telemetrySeq;
     long telemetryLastEventNanos;
     long telemetryLastReceiptNanos;
@@ -335,7 +342,7 @@ public final class FairPlayReportBridge {
     if (observations <= 0) {
       return;
     }
-    long nowMs = System.currentTimeMillis();
+    long nowMs = currentServerMillis();
     if (reviewed) {
       archiveReviewedMonitor(stream.monitor().snapshot(), nowMs);
     }
@@ -345,9 +352,20 @@ public final class FairPlayReportBridge {
   }
 
   public static void clearArchivedTelemetry() {
+    synchronized (ACCOUNT_TELEMETRY) {
+      ACCOUNT_TELEMETRY.clear();
+    }
     synchronized (ARCHIVED_REVIEW_MONITORS) {
       ARCHIVED_REVIEW_MONITORS.clear();
     }
+  }
+
+  public static void setServerClockMillisForTest(LongSupplier clock) {
+    serverClockMillis = clock == null ? System::currentTimeMillis : clock;
+  }
+
+  public static void resetServerClockForTest() {
+    serverClockMillis = System::currentTimeMillis;
   }
 
   public static void bindCaptchaIssuer(Database db, Consumer<Session> issuer) {
@@ -538,7 +556,8 @@ public final class FairPlayReportBridge {
             DEFAULT_AUTHORITY,
             MovementConsistencyValidator.Transition.WARP);
         if (state.telemetry != null) {
-          resyncTelemetryState(state, vec, Math.max(1L, nowMs) * 1_000_000L);
+          resyncTelemetryState(
+              state, vec.scale(TELEMETRY_POSITION_SCALE), Math.max(1L, nowMs) * 1_000_000L);
         }
         state.lastMovementSignal = Signal.OK;
         state.lastMovementViolationMs = 0L;
@@ -854,7 +873,7 @@ public final class FairPlayReportBridge {
       CharacterEconomyState charState = characterEconomyState(db, characterId);
       Signal signal;
       synchronized (charState) {
-        long now = Math.max(0L, System.currentTimeMillis());
+        long now = currentServerMillis();
         charState.lastServerMs = Math.max(charState.lastServerMs, now);
         signal = charState.economy.currency(charState.lastServerMs, source, before, delta, after);
         charState.lastSignal = signal;
@@ -1044,8 +1063,8 @@ public final class FairPlayReportBridge {
       Signal anomalySignal = null;
       Optional<MotionFilter.Innovation> result = Optional.empty();
       synchronized (state) {
-        long nowMs = System.currentTimeMillis();
-        long epochNanos = Math.max(0L, frame.eventNanos() - 16_666_667L);
+        long nowMs = currentServerMillis();
+        long epochNanos = Math.max(0L, frame.eventNanos() - SYNTHETIC_FRAME_STEP_NANOS);
         if (state.telemetry == null) {
           ObservationStream retained = takeAccountTelemetry(session, nowMs);
           if (retained != null) {
@@ -1056,6 +1075,7 @@ public final class FairPlayReportBridge {
                 new ObservationStream(
                     defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
           }
+          state.telemetryLastScaledPos = frame.measured();
         } else if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
           if (state.telemetry.monitor().review()) {
             state.highRisk = true;
@@ -1064,13 +1084,15 @@ public final class FairPlayReportBridge {
           state.telemetry =
               new ObservationStream(
                   defaultCalibration(), TELEMETRY_DYNAMICS, frame.measured(), Vec.ZERO, epochNanos);
+          state.telemetryLastScaledPos = frame.measured();
         }
         try {
           result = state.telemetry.add(frame, sample);
+          if (result.isPresent()) {
+            state.telemetryLastScaledPos = frame.measured();
+          }
         } catch (ArithmeticException ex) {
-          recordExtremeMotion(
-              state, sample.interval(), sample.damageRate(), sample.goldRate(), ex);
-          handleExtremeMotionException(state, frame.measured(), frame.eventNanos(), ex);
+          recordExtremeMotionClosure(state, frame.measured(), frame.eventNanos(), ex);
           anomalySignal = recordTelemetryArithmeticAnomaly(state, ex);
         }
       }
@@ -1100,7 +1122,7 @@ public final class FairPlayReportBridge {
    * and drop metrics.
    */
   public static TelemetryAuditSnapshot reviewActiveTelemetryDetailed() {
-    long nowMs = System.currentTimeMillis();
+    long nowMs = currentServerMillis();
     Set<SequentialMonitor> seen = Collections.newSetFromMap(new IdentityHashMap<>());
     List<List<SequentialMonitor.Trace>> priorityTraces = new ArrayList<>();
     List<List<SequentialMonitor.Trace>> regularTraces = new ArrayList<>();
@@ -1412,7 +1434,7 @@ public final class FairPlayReportBridge {
       if (db != null) {
         var engine =
             FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
-        decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+        decision = engine.assessMonotonic(safeOwner, currentServerMillis(), signal);
         FairPlayRiskRegistry.persist(db, safeAccount, safeOwner, engine);
         try {
           FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
@@ -1434,7 +1456,7 @@ public final class FairPlayReportBridge {
       } else {
         decision =
             new FairPlayEnforcementEngine(FairPlayEnforcementEngine.Policy.standard())
-                .assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+                .assessMonotonic(safeOwner, currentServerMillis(), signal);
       }
       SessionObservations.add(null, decision);
     } catch (Exception ex) {
@@ -1483,8 +1505,8 @@ public final class FairPlayReportBridge {
     long nowNanos = nowMs * 1_000_000L;
     long eventNanos = nowNanos;
     long receiptNanos = nowNanos;
+    Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
     try {
-      Vec scaledPos = pos.scale(TELEMETRY_POSITION_SCALE);
       if (state.telemetry == null) {
         ObservationStream retained = takeAccountTelemetry(session, nowMs);
         if (retained != null) {
@@ -1497,27 +1519,42 @@ public final class FairPlayReportBridge {
         if (state.telemetry.monitor().review()) {
           state.highRisk = true;
         }
-        archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
+        archiveReviewedMonitor(state.telemetry.monitor().snapshot(), nowMs);
         startNewTelemetryEpoch(state, scaledPos, nowNanos);
-      } else if (state.telemetryLastEventNanos <= 0L
-          || (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
+      } else if (state.telemetryLastEventNanos <= 0L) {
+        resyncTelemetryState(state, scaledPos, nowNanos);
+        return Signal.OK;
+      } else if ((nowNanos - state.telemetryLastEventNanos) > MAX_CONTINUOUS_PAUSE_NANOS) {
+        double dtSec = (nowNanos - state.telemetryLastEventNanos) * 1e-9;
+        if (exceedsPlausibleDisplacement(state.telemetryLastScaledPos, scaledPos, dtSec)) {
+          ArithmeticException pauseEx =
+              new ArithmeticException("Extreme displacement after long pause (" + dtSec + "s)");
+          recordExtremeMotionClosure(state, scaledPos, nowNanos, pauseEx);
+          return recordTelemetryArithmeticAnomaly(state, pauseEx);
+        }
         resyncTelemetryState(state, scaledPos, nowNanos);
         return Signal.OK;
       }
-      eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
+      long prevEventNanos = state.telemetryLastEventNanos;
+      Vec prevScaledPos = state.telemetryLastScaledPos;
+      eventNanos = nextTelemetryEventNanos(prevEventNanos, nowNanos);
       receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
       long seq = ++state.telemetrySeq;
       MotionFilter.Frame frame =
           new MotionFilter.Frame(seq, eventNanos, receiptNanos, 20.0, scaledPos, Vec.ZERO);
-      state.telemetry.observeMotionOnly(frame);
+      Optional<MotionFilter.Innovation> update = state.telemetry.observeMotionOnly(frame);
       state.telemetryLastEventNanos = eventNanos;
       state.telemetryLastReceiptNanos = receiptNanos;
+      state.telemetryLastScaledPos = scaledPos;
+      double dtSec = Math.max(0.0, (eventNanos - prevEventNanos) * 1e-9);
+      if (update.isPresent()
+          && (update.get().squaredDistance() > DEFAULT_MOTION_UPPER_BOUND
+              || exceedsPlausibleDisplacement(prevScaledPos, scaledPos, dtSec))) {
+        recordFiniteExtremeMotion(state, scaledPos, eventNanos);
+      }
       return Signal.OK;
     } catch (ArithmeticException ex) {
-      double intervalSec = Math.max(0.016, (eventNanos - state.telemetryLastEventNanos) * 1e-9);
-      state.telemetryLastEventNanos = Math.max(state.telemetryLastEventNanos, eventNanos);
-      state.telemetryLastReceiptNanos = Math.max(state.telemetryLastReceiptNanos, receiptNanos);
-      recordExtremeMotion(state, intervalSec, 0.0, 0.0, ex);
+      recordExtremeMotionClosure(state, scaledPos, eventNanos, ex);
       return recordTelemetryArithmeticAnomaly(state, ex);
     } catch (IllegalArgumentException ex) {
       state.telemetryAnomalyCount++;
@@ -1538,12 +1575,47 @@ public final class FairPlayReportBridge {
     }
   }
 
+  private static long nextTelemetryEventNanos(long lastEventNanos, long nowNanos) {
+    if (nowNanos > lastEventNanos) {
+      return nowNanos;
+    }
+    long syntheticNext = lastEventNanos + SYNTHETIC_FRAME_STEP_NANOS;
+    if (syntheticNext <= nowNanos + MAX_CLOCK_LEAD_NANOS) {
+      return syntheticNext;
+    }
+    return lastEventNanos + BURST_MONOTONIC_STEP_NANOS;
+  }
+
+  private static boolean exceedsPlausibleDisplacement(Vec prevScaledPos, Vec scaledPos, double dtSec) {
+    if (prevScaledPos == null || scaledPos == null) {
+      return false;
+    }
+    double dist = scaledPos.minus(prevScaledPos).length();
+    double maxAllowed =
+        DEFAULT_AUTHORITY.limit() * TELEMETRY_POSITION_SCALE * Math.max(0.0, dtSec) * 1.5 + 50.0;
+    return dist > maxAllowed;
+  }
+
+  private static void recordFiniteExtremeMotion(SessionState state, Vec scaledPos, long eventNanos) {
+    state.highRisk = true;
+    state.telemetryExtremeJumps++;
+    if (state.telemetry != null) {
+      if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
+        archiveIfReviewed(state);
+        startNewTelemetryEpoch(state, scaledPos, eventNanos);
+      }
+      state.telemetry.recordExtremeMotionTail();
+      resyncTelemetryState(state, scaledPos, eventNanos);
+    }
+  }
+
   private static void startNewTelemetryEpoch(SessionState state, Vec pos, long nowNanos) {
-    long epochNanos = Math.max(0L, nowNanos - 16_666_667L);
+    long epochNanos = Math.max(0L, nowNanos - SYNTHETIC_FRAME_STEP_NANOS);
     state.telemetry =
         new ObservationStream(
             defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, epochNanos);
     resetTelemetryCursor(state, epochNanos);
+    state.telemetryLastScaledPos = pos;
   }
 
   private static void resetTelemetryCursor(SessionState state, long epochNanos) {
@@ -1553,9 +1625,10 @@ public final class FairPlayReportBridge {
   }
 
   private static void resyncTelemetryState(SessionState state, Vec pos, long nowNanos) {
-    long epochNanos = Math.max(0L, nowNanos - 16_666_667L);
+    long epochNanos = Math.max(0L, nowNanos - SYNTHETIC_FRAME_STEP_NANOS);
     state.telemetry.resetMotionEpoch(pos, Vec.ZERO, epochNanos);
     resetTelemetryCursor(state, epochNanos);
+    state.telemetryLastScaledPos = pos;
   }
 
   private static String telemetryAccountKey(Session session) {
@@ -1707,53 +1780,38 @@ public final class FairPlayReportBridge {
         : state.mobilityTransition;
   }
 
-  private static void recordExtremeMotion(
-      SessionState state,
-      double intervalSec,
-      double damageRate,
-      double goldRate,
-      ArithmeticException ex) {
-    state.highRisk = true;
-    long count = ++state.telemetryExtremeJumps;
-    if (state.telemetry != null
-        && state.telemetry.monitor().observations() < SequentialMonitor.HORIZON) {
-      state.telemetry
-          .monitor()
-          .addExtremeMotion(defaultCalibration().profession(), intervalSec, damageRate, goldRate);
-    }
-    if (count == 1L || count == 10L || count % 50L == 0L) {
-      log.warn(
-          "[fairplay] extreme motion rejected by EKF (count={}): {}", count, ex.getMessage());
-    }
-  }
-
-  private static void resetTelemetryClock(SessionState state, long epochNanos) {
-    resetTelemetryCursor(state, epochNanos);
-  }
-
   private static void archiveIfReviewed(SessionState state) {
     if (state == null || state.telemetry == null || !state.telemetry.monitor().review()) {
       return;
     }
-    archiveReviewedMonitor(state.telemetry.monitor().snapshot(), System.currentTimeMillis());
+    archiveReviewedMonitor(state.telemetry.monitor().snapshot(), currentServerMillis());
   }
 
-  private static void handleExtremeMotionException(
-      SessionState state, Vec pos, long nowNanos, ArithmeticException ex) {
-    log.debug("[fairplay] extreme motion telemetry anomaly recorded: {}", ex.getMessage());
+  private static void recordExtremeMotionClosure(
+      SessionState state, Vec anchorPos, long nowNanos, ArithmeticException ex) {
+    state.highRisk = true;
+    long count = ++state.telemetryExtremeJumps;
+    if (count == 1L || count == 10L || count % 50L == 0L) {
+      log.warn(
+          "[fairplay] extreme motion rejected by EKF (count={}): {}",
+          count,
+          ex == null ? "extreme displacement" : ex.getMessage());
+    }
     if (state.telemetry == null) {
       return;
     }
     long safeNowNanos = Math.max(0L, nowNanos);
     if (state.telemetry.monitor().observations() >= SequentialMonitor.HORIZON) {
       archiveIfReviewed(state);
-      long epochNanos = Math.max(0L, safeNowNanos - 16_666_667L);
+      long epochNanos = Math.max(0L, safeNowNanos - SYNTHETIC_FRAME_STEP_NANOS);
       state.telemetry =
-          new ObservationStream(defaultCalibration(), TELEMETRY_DYNAMICS, pos, Vec.ZERO, epochNanos);
+          new ObservationStream(
+              defaultCalibration(), TELEMETRY_DYNAMICS, anchorPos, Vec.ZERO, epochNanos);
     }
     state.telemetry.recordExtremeMotionTail();
-    state.telemetry.resetMotionEpoch(pos, Vec.ZERO, safeNowNanos);
-    resetTelemetryClock(state, safeNowNanos);
+    state.telemetry.resetMotionEpoch(anchorPos, Vec.ZERO, safeNowNanos);
+    resetTelemetryCursor(state, safeNowNanos);
+    state.telemetryLastScaledPos = anchorPos;
   }
 
   private static SplitCalibration defaultCalibration() {
@@ -1951,14 +2009,18 @@ public final class FairPlayReportBridge {
         && Float.isFinite(pos[2]);
   }
 
+  private static long currentServerMillis() {
+    return Math.max(0L, serverClockMillis.getAsLong());
+  }
+
   private static long nextServerMs(SessionState state) {
-    long now = Math.max(0L, System.currentTimeMillis());
+    long now = currentServerMillis();
     state.lastServerMs = Math.max(state.lastServerMs, now);
     return state.lastServerMs;
   }
 
   private static long nextDecisionMs(SessionState state) {
-    long now = Math.max(0L, System.currentTimeMillis());
+    long now = currentServerMillis();
     state.lastDecisionMs = Math.max(state.lastDecisionMs, now);
     return state.lastDecisionMs;
   }
@@ -1972,7 +2034,7 @@ public final class FairPlayReportBridge {
   }
 
   private static SessionState stateOf(Session session) {
-    long nowMs = Math.max(0L, System.currentTimeMillis());
+    long nowMs = currentServerMillis();
     String key = sessionKey(session);
     SessionState existing = STATES.get(key);
     if (existing != null) {
