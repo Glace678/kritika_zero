@@ -1,5 +1,10 @@
 package org.jfzr.hardening;
 
+import java.util.ArrayList;
+import java.util.List;
+import org.jfzr.balance.equilibrium.CareerInputs;
+import org.jfzr.balance.equilibrium.CareerMonteCarlo;
+import org.jfzr.balance.equilibrium.EconomyPlan;
 import org.jfzr.balance.equilibrium.EnhancementChain;
 
 /**
@@ -16,6 +21,8 @@ public final class L128EquilibriumRedTeamTest {
         testDirtyPmfRejection();
         testProbabilityBoundsAndTolerance();
         int parameterCases = testNativeParameterGrid();
+        testStoneLiquidityAndLedgerOverflowRegression();
+        testStoneShortageAndBaselineRegression();
         System.out.printf("PASS L128EquilibriumRedTeamTest cases=%d assertions=%d%n",
             parameterCases, assertions);
     }
@@ -134,6 +141,83 @@ public final class L128EquilibriumRedTeamTest {
             int p95 = EnhancementChain.quantile(dist.attempts(), 0.95);
             check(p50 >= target && p50 <= p95, "次数分位数应有序: " + tag);
         }
+    }
+
+    private static void testStoneLiquidityAndLedgerOverflowRegression() {
+        CareerInputs band0Large = buildStoneScenario(
+            new int[]{1_500_000_000, 100, 100, 100},
+            new int[]{1_500_000_000, 2, 2, 2});
+        EconomyPlan.Plan band0Plan = EconomyPlan.solve(band0Large, 12, 75);
+        check(band0Plan.bands().size() == CareerInputs.BRACKETS,
+            "Band 0 配置 1.5B + 1.5B 强化石时 EconomyPlan.solve 应正常求解而非误报缺石");
+
+        CareerInputs band1Large = buildStoneScenario(
+            new int[]{1_500_000_000, 1_500_000_000, 100, 100},
+            new int[]{2, 1_500_000_000, 2, 2});
+        EconomyPlan.Plan band1Plan = EconomyPlan.solve(band1Large, 12, 75);
+        CareerMonteCarlo.Report band1Report = CareerMonteCarlo.run(band1Large, band1Plan, 200, 20260417L);
+        check(band1Report.completed() == 200 && band1Report.insolvencies() == 0,
+            "Band 1 大额强化石场景所有模拟生涯应完整通关且无破产");
+        CareerMonteCarlo.BandMetrics band1Metrics = band1Report.bands().get(1);
+        double expectedBand1 = 4_500_000_002.0
+            - band1Plan.bands().get(0).anchor().moments().attempts()
+            - band1Plan.bands().get(1).anchor().moments().attempts();
+        check(Math.abs(band1Metrics.meanStonesRemaining() - expectedBand1) < 1e-3,
+            "Band 1 期望剩余强化石应为约 4.50E9，实际=" + band1Metrics.meanStonesRemaining());
+        check(Math.abs(band1Metrics.averageStonesRemaining() - expectedBand1) < 10.0,
+            "Band 1 模拟平均剩余强化石应与 4.50E9 理论期望一致，实际=" + band1Metrics.averageStonesRemaining());
+        check(Math.abs(band1Report.averageRemainingStones() - band1Report.bands().getLast().meanStonesRemaining()) < 10.0
+                && band1Report.averageRemainingStones() > 4_499_000_000.0,
+            "总报表剩余强化石不得发生 2^32 回绕，实际=" + band1Report.averageRemainingStones());
+    }
+
+    private static void testStoneShortageAndBaselineRegression() {
+        CareerInputs shortage = buildStoneScenario(
+            new int[]{0, 100, 100, 100},
+            new int[]{0, 2, 2, 2});
+        fails(IllegalArgumentException.class, () -> EconomyPlan.solve(shortage, 12, 75),
+            "真实强化石储备不足时必须继续拒绝求解");
+
+        CareerInputs baseline = buildStoneScenario(
+            new int[]{120, 120, 120, 120},
+            new int[]{2, 2, 2, 2});
+        EconomyPlan.Plan baselinePlan = EconomyPlan.solve(baseline, 12, 75);
+        CareerMonteCarlo.Report baselineReport = CareerMonteCarlo.run(baseline, baselinePlan, 200, 20260417L);
+        double expectedBaseline = 0.0;
+        for (EconomyPlan.Band band : baselinePlan.bands()) {
+            expectedBaseline += (long) band.anchor().stones()
+                + band.anchor().gear().salvageStones()
+                - band.anchor().moments().attempts();
+        }
+        check(baselineReport.completed() == 200 && baselineReport.insolvencies() == 0,
+            "常规小额配置下模拟结果应稳定通关");
+        check(Math.abs(baselineReport.bands().getLast().meanStonesRemaining() - expectedBaseline) < 1e-6,
+            "常规小额配置下理论期望强化石应与基线一致");
+        check(Math.abs(baselineReport.averageRemainingStones() - expectedBaseline) < 10.0,
+            "常规小额配置下模拟剩余强化石应与基线一致");
+    }
+
+    private static CareerInputs buildStoneScenario(int[] bandClearStones, int[] salvageStones) {
+        int[][] segments = {
+            {1, 3}, {3, 6}, {6, 9}, {9, 12}, {12, 14}, {14, 16},
+            {16, 19}, {19, 22}, {22, 25}, {25, 28}, {28, 32}, {32, 36},
+            {36, 39}, {39, 42}, {42, 45}, {45, 48}, {48, 52}, {52, 56},
+            {56, 58}, {58, 60}, {60, 62}, {62, 64}, {64, 67}, {67, 70}
+        };
+        List<CareerInputs.Clear> route = new ArrayList<>();
+        for (int index = 0; index < segments.length; index++) {
+            int band = index / 6;
+            int stones = (index % 6 == 0) ? bandClearStones[band] : 0;
+            route.add(new CareerInputs.Clear(
+                segments[index][0], segments[index][1], "STAGE_" + index, segments[index][0],
+                1000L, 1000, 1000, 0.5, 2, 1000, stones, 2000));
+        }
+        List<CareerInputs.Gear> gear = List.of(
+            new CareerInputs.Gear(15, 1, "RARE", "GEAR_15", 1, 10, 5, salvageStones[0]),
+            new CareerInputs.Gear(35, 1, "RARE", "GEAR_35", 1, 10, 5, salvageStones[1]),
+            new CareerInputs.Gear(55, 1, "RARE", "GEAR_55", 1, 10, 5, salvageStones[2]),
+            new CareerInputs.Gear(70, 1, "RARE", "GEAR_70", 1, 10, 5, salvageStones[3]));
+        return new CareerInputs(route, gear);
     }
 
     private static void fails(Class<? extends RuntimeException> kind, Runnable action, String message) {

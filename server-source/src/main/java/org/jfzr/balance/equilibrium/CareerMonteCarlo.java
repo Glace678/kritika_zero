@@ -145,7 +145,7 @@ public final class CareerMonteCarlo {
         private double inflow;
         private double sink;
         private double electiveGap;
-        private int stones;
+        private long stones;
         private int lootWait;
         private boolean hasLoot;
         private boolean solvent;
@@ -153,7 +153,7 @@ public final class CareerMonteCarlo {
 
         void reset() {
             balance = 0.0;
-            stones = 0;
+            stones = 0L;
             solvent = true;
             level = 1;
         }
@@ -169,7 +169,7 @@ public final class CareerMonteCarlo {
         void earn(double gold, int earnedStones) {
             balance += gold;
             inflow += gold;
-            stones += earnedStones;
+            stones = Math.addExact(stones, earnedStones);
         }
 
         void debit(double gold) {
@@ -327,9 +327,9 @@ public final class CareerMonteCarlo {
 
     private static void settleBand(Ledger ledger, GearOutcome outcome, EconomyPlan.Band policy) {
         ledger.debit(policy.anchor().gear().salvageGold());
-        ledger.stones += policy.anchor().gear().salvageStones();
+        ledger.stones = Math.addExact(ledger.stones, policy.anchor().gear().salvageStones());
         ledger.debit(outcome.gold() * policy.feeMultiplier());
-        ledger.stones -= outcome.attempts();
+        ledger.stones = Math.subtractExact(ledger.stones, outcome.attempts());
         if (ledger.stones < 0 || !ledger.hasLoot) {
             ledger.solvent = false;
         }
@@ -447,7 +447,8 @@ public final class CareerMonteCarlo {
         double totalSink = 0;
         for (BandSamples sample : samples) {
             EconomyPlan.Anchor anchor = sample.policy.anchor();
-            expectedStones += anchor.stones() + anchor.gear().salvageStones() - anchor.moments().attempts();
+            long guaranteedStones = Math.addExact((long) anchor.stones(), (long) anchor.gear().salvageStones());
+            expectedStones += guaranteedStones - anchor.moments().attempts();
             BandMetrics result = sample.result(expectedStones);
             results.add(result);
             totalInflow += result.averageInflow();
