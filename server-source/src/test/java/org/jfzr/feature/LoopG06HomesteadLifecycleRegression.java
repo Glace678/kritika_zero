@@ -872,6 +872,7 @@ public final class LoopG06HomesteadLifecycleRegression {
       testInventoryFullRollback(dir, db);
       testFishingHardening(dir, db);
       testBridgeCapacityTabAndMultiStack(dir);
+      testFullSchemaSingleSourceAndReconnectConservation(dir);
       testSlotUnlockAccelerationAndMultiSlot(dir, db);
       testOnlinePlantRouterLifecycle(dir, db);
     }
@@ -1292,5 +1293,193 @@ public final class LoopG06HomesteadLifecycleRegression {
       Phase9Offline.dispatch(game, new String[] {"1", "harvest", "0"});
       check(game.activeGardenSlots().isEmpty(), "Phase9Offline sow/harvest CLI compatibility preserved");
     }
+  }
+
+  private static void seedFullRedeemableSchema(Path fullDir, Database fullDb) throws Exception {
+    seed(fullDir, fullDb);
+    Path sdb = Files.createDirectories(fullDir.resolve("Common/Database"));
+    Files.writeString(
+        sdb.resolve("FishingDropRules_CN.xml"),
+        """
+        <allm><DropRules>
+          <item><ItemId value="Fish_Conservation_Carp"/><Grade value="HIGH"/><Weight value="100"/><InventoryTab value="MATERIAL_TAB"/></item>
+        </DropRules></allm>""");
+    try (Connection conn = fullDb.open();
+        Statement st = conn.createStatement()) {
+      st.execute("ALTER TABLE character_inventory ADD COLUMN option_choice TEXT DEFAULT ''");
+      st.execute(
+          "CREATE TABLE inventory_tab_map(tab_value INTEGER PRIMARY KEY,scope TEXT NOT NULL,"
+              + "code TEXT NOT NULL,name_cn TEXT NOT NULL,evidence TEXT)");
+      st.execute(
+          "INSERT INTO inventory_tab_map VALUES"
+              + "(2,'ROLE','CONSUME_TAB','消耗','test'),"
+              + "(3,'ROLE','MATERIAL_TAB','材料','test')");
+      st.execute(
+          "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,InventoryTab TEXT,"
+              + "MaxStackCount INTEGER,MaxPossessionLimit INTEGER,Grade TEXT,"
+              + "EquipInfo_MaxDurability REAL)");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES"
+              + "(1,'Fish_Conservation_Carp','MATERIAL_TAB',999,0,'HIGH',100.0),"
+              + "(2,'Plant_Harvest_Plant_Low_Herb','MATERIAL_TAB',999,0,'LOW',100.0),"
+              + "(3,'Consume_Fishing_Bait_01','CONSUME_TAB',999,0,'LOW',100.0)");
+      st.execute(
+          "CREATE TABLE character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY,paid_expand_level INTEGER DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE InventoryExtendLevelInfo("
+              + "src_file TEXT,ExpandLevel INTEGER,SlotSize INTEGER,CashInventoryNumber INTEGER)");
+      st.execute("INSERT INTO InventoryExtendLevelInfo VALUES('GeneralInfo_CN.xml',1,40,0)");
+    }
+  }
+
+  private static void testFullSchemaSingleSourceAndReconnectConservation(Path dir)
+      throws Exception {
+    Path fullDir = Files.createDirectories(dir.resolve("full-redeem-schema"));
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database fullDb =
+        new Database(fullDir.resolve("full.db").toString(), SoloBalance.from(props))) {
+      seedFullRedeemableSchema(fullDir, fullDb);
+      TestClock clock = new TestClock();
+      Phase9Endgame game = new Phase9Endgame(fullDb, 1, fullDir.toString(), clock);
+      ServerPhysicsWorld world = createWaterWorld(fullDir);
+      insertInv(fullDb, 1, 2, 0, "Consume_Fishing_Bait_01", 3);
+
+      // 1. Single fishing catch: single-source in character_inventory, 0 in p9_goods, conserved on reconnect
+      world.observe(7, "town", new Vec(3, 1, 3), 10L);
+      Phase9HomesteadActivities.prepareWithBaitItem(
+          game, world, 7, 11L, "Consume_Fishing_Bait_01");
+      clock.sec += 5;
+      world.observe(7, "town", new Vec(3, 1, 3), 5_000_000_010L);
+      var caught = game.catchFishDetail(world, 7, 5_000_000_020L);
+      check("Fish_Conservation_Carp".equals(caught.itemId()), "full schema caught configured fish");
+      check(
+          scalar(
+                  fullDb,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+                      + "WHERE character_id=1 AND item_id='Fish_Conservation_Carp'")
+              == 1,
+          "full schema fishing grants 1 in character_inventory");
+      check(game.count("Fish_Conservation_Carp") == 0, "full schema fishing writes 0 to p9_goods");
+      check(game.count("P9_Essence") == 1, "full schema fishing still credits P9_Essence");
+
+      clock.sec += 10;
+      var settleAfterFish = Phase9Offline.touchAndSettleForOnlineSession(game);
+      check(
+          settleAfterFish.summary().redeemedGoodsCount() == 0,
+          "reconnect after fishing redeems 0 legacy goods");
+      check(
+          scalar(
+                  fullDb,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+                      + "WHERE character_id=1 AND item_id='Fish_Conservation_Carp'")
+              == 1,
+          "fish inventory count stays 1 after reconnect");
+      check(
+          game.count("Fish_Conservation_Carp") == 0,
+          "fish p9_goods count stays 0 after reconnect");
+
+      // 2. Single garden harvest: single-source in character_inventory, 0 in p9_goods, conserved on reconnect
+      game.sow("Plant_Low_Herb", 0);
+      clock.sec += 125;
+      game.harvest(0);
+      check(
+          scalar(
+                  fullDb,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+                      + "WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+              == 1,
+          "full schema harvest grants 1 in character_inventory");
+      check(
+          game.count("Plant_Harvest_Plant_Low_Herb") == 0,
+          "full schema harvest writes 0 to p9_goods");
+
+      clock.sec += 10;
+      var settleAfterHarvest = Phase9Offline.touchAndSettleForOnlineSession(game);
+      check(
+          settleAfterHarvest.summary().redeemedGoodsCount() == 0,
+          "reconnect after harvest redeems 0 legacy goods");
+      check(
+          scalar(
+                  fullDb,
+                  "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+                      + "WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+              == 1,
+          "harvest inventory count stays 1 after reconnect");
+      check(
+          game.count("Plant_Harvest_Plant_Low_Herb") == 0,
+          "harvest p9_goods count stays 0 after reconnect");
+
+      // 3. Full-bag atomic rollback under full redeemable schema
+      verifyFullSchemaFullBagRollback(fullDb, game, world, clock);
+    }
+  }
+
+  private static void verifyFullSchemaFullBagRollback(
+      Database fullDb, Phase9Endgame game, ServerPhysicsWorld world, TestClock clock)
+      throws Exception {
+    int cap;
+    try (Connection conn = fullDb.open();
+        Statement st = conn.createStatement()) {
+      cap = HomesteadInventoryBridge.resolveCapacity(conn, 1, 3);
+      st.executeUpdate("DELETE FROM character_inventory WHERE character_id=1 AND tab=3");
+    }
+    for (int s = 0; s < cap; s++) {
+      insertInv(fullDb, 1, 3, s, "Full_Mat_" + s, 1);
+    }
+
+    // Harvest full-bag rollback preserves garden slot, gold, essence, and grants nothing
+    game.sow("Plant_Low_Herb", 1);
+    clock.sec += 125;
+    long goldBeforeHarvest = scalar(fullDb, "SELECT gold FROM game_character WHERE id=1");
+    long essenceBeforeHarvest = game.count("P9_Essence");
+    rejects(() -> game.harvest(1), "full schema harvest rejects when MATERIAL_TAB full");
+    check(game.activeGardenSlots().size() == 1, "full schema harvest rollback preserves crop");
+    check(
+        scalar(fullDb, "SELECT gold FROM game_character WHERE id=1") == goldBeforeHarvest,
+        "full schema harvest rollback preserves gold");
+    check(game.count("P9_Essence") == essenceBeforeHarvest, "full schema harvest rollback preserves essence");
+    check(
+        game.count("Plant_Harvest_Plant_Low_Herb") == 0
+            && scalar(
+                    fullDb,
+                    "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+                        + "WHERE character_id=1 AND item_id='Plant_Harvest_Plant_Low_Herb'")
+                == 0,
+        "full schema harvest rollback writes no reward");
+
+    // Fishing full-bag rollback preserves active cast, gold, essence, codex, and grants nothing
+    world.observe(7, "town", new Vec(3, 1, 3), 20_000_000_000L);
+    Phase9HomesteadActivities.prepareWithBaitItem(
+        game, world, 7, 20_000_000_010L, "Consume_Fishing_Bait_01");
+    clock.sec += 5;
+    world.observe(7, "town", new Vec(3, 1, 3), 25_000_000_000L);
+    long goldBeforeFish = scalar(fullDb, "SELECT gold FROM game_character WHERE id=1");
+    long essenceBeforeFish = game.count("P9_Essence");
+    long codexBeforeFish =
+        scalar(fullDb, "SELECT coalesce(sum(catch_count),0) FROM p9_fishing_codex WHERE owner=1");
+    rejects(
+        () -> game.catchFishDetail(world, 7, 25_000_000_010L),
+        "full schema fishing rejects when MATERIAL_TAB full");
+    check(
+        scalar(fullDb, "SELECT count(*) FROM p9_fishing WHERE owner=1") == 1,
+        "full schema fishing rollback preserves active cast");
+    check(
+        scalar(fullDb, "SELECT gold FROM game_character WHERE id=1") == goldBeforeFish,
+        "full schema fishing rollback preserves gold");
+    check(game.count("P9_Essence") == essenceBeforeFish, "full schema fishing rollback preserves essence");
+    check(
+        scalar(fullDb, "SELECT coalesce(sum(catch_count),0) FROM p9_fishing_codex WHERE owner=1")
+            == codexBeforeFish,
+        "full schema fishing rollback preserves codex");
+    check(
+        game.count("Fish_Conservation_Carp") == 0
+            && scalar(
+                    fullDb,
+                    "SELECT coalesce(sum(stack_count),0) FROM character_inventory "
+                        + "WHERE character_id=1 AND item_id='Fish_Conservation_Carp'")
+                == 0,
+        "full schema fishing rollback writes no reward");
   }
 }
