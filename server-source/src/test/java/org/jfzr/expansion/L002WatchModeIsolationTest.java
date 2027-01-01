@@ -5,7 +5,12 @@
 
 package org.jfzr.expansion;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -17,18 +22,26 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import org.jfzr.balance.SoloBalance;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.expansion.l002.DevEnvGuardRouter_PR997;
 import org.jfzr.expansion.l002.L002FairPlayBridge_PR997;
 import org.jfzr.expansion.l002.L002SpectatorWriteGuard;
 import org.jfzr.expansion.l002.L002WatchModeCodec;
 import org.jfzr.expansion.l002.L002WatchModeRegistry;
 import org.jfzr.expansion.l002.L002WatchSnapshotBuilder;
+import org.jfzr.feature.P12CombatStageService;
 import org.jfzr.feature.P12WaveRouter;
+import org.jfzr.feature.StageG12LifecycleBridge;
+import org.jfzr.feature.StageLobbyStateStore;
+import org.jfzr.game.GameContext;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.GameHandler;
+import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketWriter;
 import org.jfzr.session.Session;
 import org.jfzr.session.Stage;
 
@@ -49,6 +62,8 @@ public final class L002WatchModeIsolationTest {
       testPrivacyPasswordChannelAndLivenessGuards(db);
       testDisconnectAndStageCloseCleanupZeroLeaks(db);
       testDispatcherRegistrationOfAllNineDevEnvRoutes();
+      testStageLobbyDisconnectCleanupAndRechallengeLocks(dir);
+      testStageLobbyLazyInactiveChannelSweep(dir);
       System.out.println("PASS L002WatchModeIsolationTest checks=" + checks);
     } finally {
       L002WatchModeRegistry.shared().clearAll();
@@ -340,6 +355,287 @@ public final class L002WatchModeIsolationTest {
       var target = dispatcher.resolve(op, false, false);
       check(target != null && target.name().startsWith("devenv."),
           "DevEnv opcode 0x" + Integer.toHexString(op) + " registered in dispatcher");
+    }
+  }
+
+  private static void testStageLobbyDisconnectCleanupAndRechallengeLocks(Path dir) throws Exception {
+    Path dbPath = dir.resolve("stage_lobby_disconnect.db");
+    Path resDir = resolveResourceMinimalDir();
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    EmbeddedChannel hostCh = new EmbeddedChannel();
+    EmbeddedChannel watcher1Ch = new EmbeddedChannel();
+    EmbeddedChannel watcher2Ch = new EmbeddedChannel();
+    int hostCharId = 0;
+    int watcher1CharId = 0;
+    int watcher2CharId = 0;
+    try {
+      System.setProperty("jfzr.db.path", dbPath.toString());
+      System.setProperty("jfzr.resource.root", resDir.toString());
+      ServerConfig config = ServerConfig.load();
+      try (Database wdb = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+        wdb.applySchema();
+        try (GameContext context = newGameContext(config, wdb)) {
+          GameHandler handler = new GameHandler(context);
+          Session host = seedGameSession(context, hostCh, "l002_disc_host", "DiscHost", 1, 9301, false, "Ep05Stage01");
+          Session w1 = seedGameSession(context, watcher1Ch, "l002_disc_w1", "DiscW1", 2, 9302, true, "Ep01Village01");
+          Session w2 = seedGameSession(context, watcher2Ch, "l002_disc_w2", "DiscW2", 3, 9303, true, "Ep01Village01");
+          hostCharId = host.characterId();
+          watcher1CharId = w1.characterId();
+          watcher2CharId = w2.characterId();
+          verifyGameHandlerDisconnectWatchCleanup(wdb, context, handler, host, w1, w2, hostCh, watcher1Ch, watcher2Ch);
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(wdb);
+        }
+      }
+    } finally {
+      StageLobbyStateStore.forgetSession(hostCharId);
+      StageLobbyStateStore.forgetSession(watcher1CharId);
+      StageLobbyStateStore.forgetSession(watcher2CharId);
+      hostCh.finishAndReleaseAll();
+      watcher1Ch.finishAndReleaseAll();
+      watcher2Ch.finishAndReleaseAll();
+      restoreSystemProperty("jfzr.db.path", prevDb);
+      restoreSystemProperty("jfzr.resource.root", prevRes);
+    }
+  }
+
+  private static void verifyGameHandlerDisconnectWatchCleanup(
+      Database wdb,
+      GameContext context,
+      GameHandler handler,
+      Session host,
+      Session w1,
+      Session w2,
+      EmbeddedChannel hostCh,
+      EmbeddedChannel w1Ch,
+      EmbeddedChannel w2Ch) throws Exception {
+    long hostRoom = StageG12LifecycleBridge.resolveWatchableRoomNumber(host, host.characterId());
+    StageG12LifecycleBridge.onSectorRenewed(wdb, host, 1);
+    P12WaveStateDao dao = new P12WaveStateDao(wdb, P12WaveRouter.batchEngineFor(wdb));
+    byte[] watchBody = new PacketWriter().u32((int) hostRoom).toByteArray();
+    Map<String, Object> w1Overrides = new java.util.HashMap<>();
+    P12CombatStageService.handleWave1(
+        context, dao, w1.characterId(), w1, "StageSystem",
+        new Packet(P12CombatStageService.OP_WATCH_STAGE, watchBody), w1Overrides);
+    check(Long.valueOf(hostRoom).equals(w1Overrides.get("RoomNumber")),
+        "watcher1 joined watchable room");
+    Map<String, Object> w2Overrides = new java.util.HashMap<>();
+    P12CombatStageService.handleWave1(
+        context, dao, w2.characterId(), w2, "StageSystem",
+        new Packet(P12CombatStageService.OP_WATCH_STAGE, watchBody), w2Overrides);
+    check(Long.valueOf(hostRoom).equals(w2Overrides.get("RoomNumber")),
+        "watcher2 joined watchable room");
+    drainEmbeddedPackets(w1Ch);
+    drainEmbeddedPackets(w2Ch);
+
+    // Populate RECHALLENGE_LOCKS for host and watcher1
+    P12CombatStageService.handleWave1(
+        context, dao, host.characterId(), host, "StageSystem",
+        new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]),
+        new java.util.HashMap<>());
+    P12CombatStageService.handleWave1(
+        context, dao, w1.characterId(), w1, "StageSystem",
+        new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]),
+        new java.util.HashMap<>());
+    drainEmbeddedPackets(hostCh);
+    drainEmbeddedPackets(w1Ch);
+    check(StageLobbyStateStore.hasRechallengeLock(host.characterId()),
+        "host RECHALLENGE_LOCKS entry populated before disconnect");
+    check(StageLobbyStateStore.hasRechallengeLock(w1.characterId()),
+        "watcher1 RECHALLENGE_LOCKS entry populated before disconnect");
+
+    // Watcher1 disconnects via GameHandler.onDisconnect
+    handler.onDisconnect(w1);
+    check(!StageLobbyStateStore.spectatorsForRoom(hostRoom).contains(w1.characterId()),
+        "watcher1 removed from ROOM_SPECTATORS on disconnect");
+    check(!staticMapContainsKey("SPECTATOR_ROOM", w1.characterId()),
+        "watcher1 removed from SPECTATOR_ROOM on disconnect");
+    check(!StageLobbyStateStore.hasRechallengeLock(w1.characterId()),
+        "watcher1 removed from RECHALLENGE_LOCKS on disconnect");
+    check(StageLobbyStateStore.spectatorsForRoom(hostRoom).contains(w2.characterId()),
+        "watcher2 remains in ROOM_SPECTATORS after watcher1 disconnect");
+
+    // Host disconnects via GameHandler.onDisconnect
+    handler.onDisconnect(host);
+    check("CLOSED".equals(readWatchRoomState(wdb, hostRoom)),
+        "host disconnect closes g12_watchable_stage_room");
+    check(!staticMapContainsKey("ROOM_SPECTATORS", hostRoom),
+        "host disconnect removes room from ROOM_SPECTATORS");
+    check(!staticMapContainsKey("SPECTATOR_ROOM", w2.characterId()),
+        "host disconnect removes remaining spectator from SPECTATOR_ROOM");
+    check(!StageLobbyStateStore.isHostSessionTracked(host.characterId()),
+        "host disconnect removes host from TRACKED_HOST_SESSIONS");
+    check(!StageLobbyStateStore.hasRechallengeLock(host.characterId()),
+        "host disconnect removes host from RECHALLENGE_LOCKS");
+    List<Packet> closePushes = drainEmbeddedPackets(w2Ch);
+    check(closePushes.size() == 1 && closePushes.get(0).opcode() == StageLobbyStateStore.S2C_STAGE_MOVE_FINISHED,
+        "host disconnect notifies remaining spectator with StageMoveFinished(19661)");
+  }
+
+  private static void testStageLobbyLazyInactiveChannelSweep(Path dir) throws Exception {
+    Path dbPath = dir.resolve("stage_lobby_lazy_sweep.db");
+    Path resDir = resolveResourceMinimalDir();
+    String prevDb = System.getProperty("jfzr.db.path");
+    String prevRes = System.getProperty("jfzr.resource.root");
+    EmbeddedChannel hostCh = new EmbeddedChannel();
+    EmbeddedChannel watcherCh = new EmbeddedChannel();
+    int hostCharId = 0;
+    int watcherCharId = 0;
+    try {
+      System.setProperty("jfzr.db.path", dbPath.toString());
+      System.setProperty("jfzr.resource.root", resDir.toString());
+      ServerConfig config = ServerConfig.load();
+      try (Database wdb = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+        wdb.applySchema();
+        try (GameContext context = newGameContext(config, wdb)) {
+          Session host = seedGameSession(context, hostCh, "l002_lazy_host", "LazyHost", 1, 9401, false, "Ep05Stage01");
+          Session watcher = seedGameSession(context, watcherCh, "l002_lazy_w1", "LazyW1", 2, 9402, true, "Ep01Village01");
+          hostCharId = host.characterId();
+          watcherCharId = watcher.characterId();
+          long hostRoom = StageG12LifecycleBridge.resolveWatchableRoomNumber(host, hostCharId);
+          StageG12LifecycleBridge.onSectorRenewed(wdb, host, 1);
+          P12WaveStateDao dao = new P12WaveStateDao(wdb, P12WaveRouter.batchEngineFor(wdb));
+          byte[] watchBody = new PacketWriter().u32((int) hostRoom).toByteArray();
+          Map<String, Object> watchOverrides = new java.util.HashMap<>();
+          P12CombatStageService.handleWave1(
+              context, dao, watcherCharId, watcher, "StageSystem",
+              new Packet(P12CombatStageService.OP_WATCH_STAGE, watchBody), watchOverrides);
+          check(Long.valueOf(hostRoom).equals(watchOverrides.get("RoomNumber")),
+              "lazy-sweep watcher joined watchable room");
+          P12CombatStageService.handleWave1(
+              context, dao, hostCharId, host, "StageSystem",
+              new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]),
+              new java.util.HashMap<>());
+          P12CombatStageService.handleWave1(
+              context, dao, watcherCharId, watcher, "StageSystem",
+              new Packet(P12CombatStageService.OP_REQUEST_RECHALLENGE, new byte[0]),
+              new java.util.HashMap<>());
+
+          // Close channels abruptly WITHOUT calling onDisconnect or forgetSession
+          watcherCh.close();
+          check(StageLobbyStateStore.spectatorsForRoom(hostRoom).isEmpty(),
+              "spectatorsForRoom lazily sweeps closed-channel spectator");
+          check(!staticMapContainsKey("SPECTATOR_ROOM", watcherCharId),
+              "lazy sweep removes closed-channel spectator from SPECTATOR_ROOM");
+          check(!StageLobbyStateStore.hasRechallengeLock(watcherCharId),
+              "lazy sweep removes closed-channel spectator from RECHALLENGE_LOCKS");
+
+          hostCh.close();
+          check(StageLobbyStateStore.sweepInactiveSessions() >= 1,
+              "sweepInactiveSessions evicts closed-channel host");
+          check(!StageLobbyStateStore.isHostSessionTracked(hostCharId),
+              "lazy sweep removes closed-channel host from TRACKED_HOST_SESSIONS");
+          check(!StageLobbyStateStore.hasRechallengeLock(hostCharId),
+              "lazy sweep removes closed-channel host from RECHALLENGE_LOCKS");
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(wdb);
+        }
+      }
+    } finally {
+      StageLobbyStateStore.forgetSession(hostCharId);
+      StageLobbyStateStore.forgetSession(watcherCharId);
+      hostCh.finishAndReleaseAll();
+      watcherCh.finishAndReleaseAll();
+      restoreSystemProperty("jfzr.db.path", prevDb);
+      restoreSystemProperty("jfzr.resource.root", prevRes);
+    }
+  }
+
+  private static GameContext newGameContext(ServerConfig config, Database db) throws Exception {
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static Session seedGameSession(
+      GameContext context,
+      EmbeddedChannel channel,
+      String account,
+      String name,
+      int classId,
+      int serial,
+      boolean village,
+      String stage) {
+    long acctId = context.accounts().findOrCreate(account, "").id();
+    var role = context.characters().create(acctId, 0, name, classId);
+    Session session = new Session("sess-" + account, channel, Stage.GAME);
+    session.account(account);
+    session.accountId(acctId);
+    context.sessions().claimAccountOwnership(session);
+    session.selectCharacter(role);
+    session.playerSerial(serial);
+    session.villageEntry(village);
+    session.currentStage(stage);
+    if (!village) {
+      session.combatSector("Sector01");
+      session.dungeonDifficulty(1);
+    }
+    return session;
+  }
+
+  private static boolean staticMapContainsKey(String fieldName, Object key) throws Exception {
+    Field field = StageLobbyStateStore.class.getDeclaredField(fieldName);
+    field.setAccessible(true);
+    Map<?, ?> map = (Map<?, ?>) field.get(null);
+    return map.containsKey(key);
+  }
+
+  private static String readWatchRoomState(Database db, long roomNumber) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT state FROM g12_watchable_stage_room WHERE room_number = ?")) {
+      ps.setLong(1, roomNumber);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getString(1) : "";
+      }
+    }
+  }
+
+  private static List<Packet> drainEmbeddedPackets(EmbeddedChannel channel) {
+    List<Packet> packets = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      byte[] raw = readRawFrameBytes(msg);
+      if (raw == null || raw.length < FrameCodec.HEADER_LEN) {
+        continue;
+      }
+      ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+      int len = bb.getShort(0) & 0xFFFF;
+      int op = bb.getShort(4) & 0xFFFF;
+      int bodyLen = Math.max(0, Math.min(len, raw.length) - FrameCodec.HEADER_LEN);
+      byte[] body = new byte[bodyLen];
+      System.arraycopy(raw, FrameCodec.HEADER_LEN, body, 0, bodyLen);
+      packets.add(new Packet(op, body));
+    }
+    return packets;
+  }
+
+  private static byte[] readRawFrameBytes(Object msg) {
+    if (msg instanceof ByteBuf buf) {
+      try {
+        byte[] raw = new byte[buf.readableBytes()];
+        buf.readBytes(raw);
+        return raw;
+      } finally {
+        buf.release();
+      }
+    }
+    return msg instanceof byte[] bytes ? bytes : null;
+  }
+
+  private static Path resolveResourceMinimalDir() {
+    if (Files.isDirectory(Path.of("resource-minimal"))) {
+      return Path.of("resource-minimal").toAbsolutePath();
+    }
+    return Path.of("../resource-minimal").toAbsolutePath();
+  }
+
+  private static void restoreSystemProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
     }
   }
 

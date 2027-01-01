@@ -27,6 +27,8 @@ import org.jfzr.feature.Phase8GameplayRouter;
 import org.jfzr.feature.Phase9GameplayRouter;
 import org.jfzr.feature.SkillActions;
 import org.jfzr.feature.SpecialAttackStateService;
+import org.jfzr.feature.StageG12LifecycleBridge;
+import org.jfzr.feature.StageLobbyStateStore;
 import org.jfzr.game.GameContext;
 import org.jfzr.game.GuildHandler;
 import org.jfzr.game.QuestSync;
@@ -1330,6 +1332,17 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
         session,
         characterId,
         () -> SpecialAttackStateService.resetActiveSession(dao, characterId, System.currentTimeMillis()));
+    runDisconnectCleanup(
+        "stage_watch",
+        session,
+        characterId,
+        () -> {
+          try {
+            StageG12LifecycleBridge.closeWatchableRoom(dao, session, characterId);
+          } finally {
+            StageLobbyStateStore.forgetSession(characterId);
+          }
+        });
     if (this.endlessRift != null) {
       runDisconnectCleanup(
           "endless_rift", session, characterId, () -> this.endlessRift.disconnectSession(characterId));
