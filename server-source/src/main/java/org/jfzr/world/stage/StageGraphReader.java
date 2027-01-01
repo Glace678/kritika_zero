@@ -52,13 +52,16 @@ final class StageGraphReader {
     var attack = child(stage, "TimeAttack");
     var decrease = field(child(attack, "FailEffect"), "DropCountDecreaseRate");
     var rules = failures(stage);
+    String stageId = required(stage, "Id");
+    var links = readLinks(stage);
+    validateLocalLinkEndpoints(source, stageId, sectors, links);
     return new StageGraph(
-        source, required(stage, "Id"), required(stage, "StageType"), field(stage, "StageSelectUIType"),
+        source, stageId, required(stage, "StageType"), field(stage, "StageSelectUIType"),
         number(stage, "Level", 0), required(stage, "StartingSectorId"), limit,
         number(stage, "MaxMonsterCountInSector", -1), number(attack, "Seconds", 0),
         decrease.isEmpty() ? 0 : decimal(decrease), rules.playerDeaths(),
         strings(stage, "StageObjectNpcs"), rules.defended(), rules.deadlines(),
-        difficulties, sectors, readLinks(stage));
+        difficulties, sectors, links);
   }
 
   private record Failures(int playerDeaths, Map<String, Integer> defended, Map<String, Long> deadlines) {}
@@ -111,13 +114,34 @@ final class StageGraphReader {
         endpoints.add(new Endpoint(
             required(gate, "StageId"), required(gate, "SectorId"), required(gate, "WarpGateId")));
       }
-      if (endpoints.size() != 2 || endpoints.get(0).equals(endpoints.get(1))) {
-        throw new IllegalArgumentException(
-            "Invalid warp gate link endpoints: expected 2 distinct endpoints, got " + endpoints.size());
-      }
       links.add(new Link(endpoints));
     }
     return links;
+  }
+
+  private static void validateLocalLinkEndpoints(
+      String source, String stageId, Map<String, Sector> sectors, List<Link> links) {
+    if (sectors.isEmpty()) {
+      return;
+    }
+    for (var link : links) {
+      for (var endpoint : link.endpoints()) {
+        validateLocalEndpoint(source, stageId, sectors, endpoint);
+      }
+    }
+  }
+
+  private static void validateLocalEndpoint(
+      String source, String stageId, Map<String, Sector> sectors, Endpoint endpoint) {
+    if (!stageId.equals(endpoint.stage())) {
+      return;
+    }
+    var sector = sectors.get(endpoint.sector());
+    if (sector == null || !sector.gates().containsKey(endpoint.gate())) {
+      throw new IllegalArgumentException(
+          "Dangling local warp gate endpoint " + endpoint.sector() + "/" + endpoint.gate()
+              + " in stage " + stageId + " (" + source + ")");
+    }
   }
 
   private Sector readSector(StageNode element) {

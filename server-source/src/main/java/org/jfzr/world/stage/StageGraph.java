@@ -63,6 +63,14 @@ public record StageGraph(
   public record Link(List<Endpoint> endpoints) {
     public Link {
       endpoints = List.copyOf(endpoints);
+      if (endpoints.size() != 2) {
+        throw new IllegalArgumentException(
+            "Invalid warp gate link endpoints: expected 2 distinct endpoints, got " + endpoints.size());
+      }
+      if (endpoints.get(0).equals(endpoints.get(1))) {
+        throw new IllegalArgumentException(
+            "Invalid warp gate link endpoints: self-loop on " + endpoints.get(0));
+      }
     }
   }
 
