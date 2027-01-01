@@ -6,8 +6,6 @@
 
 package org.jfzr.protocol;
 
-import org.jfzr.feature.Phase8GameplayRouter;
-
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
@@ -21,6 +19,7 @@ public final class CombatHandler {
   static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CombatHandler.class);
   public static final int HIT_MAGIC = StageCombatState.HIT_MAGIC;
   public static final int WARP_GATE_RESULT = StageCombatState.WARP_GATE_RESULT;
+  private static final BiConsumer<Integer, byte[]> NOOP_EMIT = (opcode, body) -> {};
 
   private CombatHandler() {}
 
@@ -73,41 +72,22 @@ public final class CombatHandler {
   public static int onHitReport(
       Session clientSession, byte[] payload, BiConsumer<Integer, byte[]> emit) {
     StageCombatState combat = state(clientSession);
-    int appliedHits;
+    BiConsumer<Integer, byte[]> sink = emit == null ? NOOP_EMIT : emit;
     synchronized (combat) {
-    int playerSerial = clientSession != null ? clientSession.playerSerial() : 0;
-    long exBefore = combat.casts.exContactsTaken();
-    int[] playerAttackHits = new int[1];
-    try {
-    BiConsumer<Integer, byte[]> trackingEmit =
-        (opcode, body) -> {
-          if (isPlayerAttackHpFrame(playerSerial, opcode, body)) {
-            playerAttackHits[0]++;
-          }
-          if (emit != null) {
-            emit.accept(opcode, body);
-          }
-        };
-    appliedHits = combat.onHitReport(clientSession, payload, trackingEmit);
-    } catch (ArithmeticException ex) {
-      long characterId = clientSession == null ? 0L : clientSession.characterId();
-      int payloadLength = payload == null ? -1 : payload.length;
-      log.warn("[combat] 0xA6B8 onHitReport arithmetic failure isolated: characterId={} payloadLen={} error={}",
-          characterId, payloadLength, ex.getMessage(), ex);
-      return 0;
-    }
-    if (appliedHits > 0 && clientSession != null && clientSession.characterId() > 0) {
-      int settledPlayerHits = Math.min(appliedHits, playerAttackHits[0]);
-      long exHits = Math.max(0L, combat.casts.exContactsTaken() - exBefore);
-      int nonExHits = (int) Math.max(0L, settledPlayerHits - exHits);
-      if (nonExHits > 0) {
-        combat.casts.recordAuthoritativeHits(clientSession.characterId(), nonExHits);
-        Phase8GameplayRouter.chargeServerAwakeningGauge(
-            clientSession.characterId(), nonExHits * 10L);
-      }
+      try {
+        return combat.onHitReport(clientSession, payload, sink);
+      } catch (ArithmeticException ex) {
+        long characterId = clientSession == null ? 0L : clientSession.characterId();
+        int payloadLength = payload == null ? -1 : payload.length;
+        log.warn(
+            "[combat] 0xA6B8 onHitReport arithmetic failure isolated: characterId={} payloadLen={} error={}",
+            characterId,
+            payloadLength,
+            ex.getMessage(),
+            ex);
+        return 0;
       }
     }
-    return appliedHits;
   }
 
   public static double exGauge(Session clientSession) {
