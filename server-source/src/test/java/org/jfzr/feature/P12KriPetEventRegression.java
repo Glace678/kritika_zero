@@ -22,9 +22,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.feature.P12KriPetEventService.GrowthState;
 import org.jfzr.feature.P12StockSaveBridge.InventorySlotSync;
@@ -875,6 +877,91 @@ public final class P12KriPetEventRegression {
     }
   }
 
+  private static void verifyInTxWindowRejection(Database database, P12WaveStateDao dao)
+      throws Exception {
+    int charId = 206;
+    addExpCards(database, charId, 4);
+    P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, true, 0L, 0L);
+
+    // Fill pet 1 to 100/100 so evolve would otherwise succeed if window were open.
+    Map<String, Object> prepFeed = new LinkedHashMap<>();
+    P12KriPetEventService.useExpCard(dao, charId, new Packet(OP_FEED, feedBody(1, 2)), prepFeed);
+    check(asInt(prepFeed, "Result") == P12KriPetEventService.RESULT_OK, "prep feed pet 1 to 100/100");
+    int cardsBefore = countExpCards(database, charId);
+    GrowthState pet1Before = P12KriPetEventService.loadGrowthState(dao, charId, 1);
+    GrowthState pet2Before = P12KriPetEventService.loadGrowthState(dao, charId, 2);
+
+    // Disable event window and invoke applyFeedInTx & applyEvolveInTx directly to prove in-tx gate.
+    P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, false, 0L, 0L);
+    long now = System.currentTimeMillis();
+
+    AtomicInteger feedReject = new AtomicInteger(P12KriPetEventService.RESULT_OK);
+    AtomicReference<GrowthState> snapshot = new AtomicReference<>(new GrowthState(0, 0, 100));
+    boolean feedInTxRejected = false;
+    try {
+      dao.runAtomic(
+          true,
+          conn ->
+              P12KriPetEventService.applyFeedInTx(
+                  conn,
+                  charId,
+                  new P12KriPetEventService.FeedRequest(2, 1, ""),
+                  feedReject,
+                  snapshot,
+                  now));
+    } catch (BusinessRejectionException expected) {
+      feedInTxRejected = true;
+    }
+    check(
+        feedInTxRejected && feedReject.get() == P12KriPetEventService.RESULT_EVENT_INACTIVE,
+        "0xF695 applyFeedInTx rejects disabled event with RESULT_EVENT_INACTIVE");
+
+    AtomicInteger evolveReject = new AtomicInteger(P12KriPetEventService.RESULT_OK);
+    boolean evolveInTxRejected = false;
+    try {
+      dao.runAtomic(
+          true,
+          conn -> P12KriPetEventService.applyEvolveInTx(conn, charId, 1, evolveReject, now));
+    } catch (BusinessRejectionException expected) {
+      evolveInTxRejected = true;
+    }
+    check(
+        evolveInTxRejected && evolveReject.get() == P12KriPetEventService.RESULT_EVENT_INACTIVE,
+        "0xA5C1 applyEvolveInTx rejects disabled event with RESULT_EVENT_INACTIVE");
+
+    check(countExpCards(database, charId) == cardsBefore, "in-tx reject deducts 0 exp cards");
+    check(
+        pet1Before.equals(P12KriPetEventService.loadGrowthState(dao, charId, 1)),
+        "in-tx evolve reject keeps pet 1 growth unchanged");
+    check(
+        pet2Before.equals(P12KriPetEventService.loadGrowthState(dao, charId, 2)),
+        "in-tx feed reject keeps pet 2 growth unchanged");
+    check(
+        countEventProgressRows(database, charId, "kripet_evolve_reward:pet_1:stage_1") == 0,
+        "in-tx evolve reject writes no reward progress");
+
+    // Monotonic clock clamping on public entry points.
+    long endAt = System.currentTimeMillis() + 60_000L;
+    P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, true, 0L, endAt);
+    try {
+      P12EventConfigStore.monotonicNowMillis(endAt + 10_000L);
+      Map<String, Object> clampedFeed = new LinkedHashMap<>();
+      P12KriPetEventService.useExpCard(dao, charId, new Packet(OP_FEED, feedBody(2, 1)), clampedFeed);
+      check(
+          asInt(clampedFeed, "Result") == P12KriPetEventService.RESULT_EVENT_INACTIVE,
+          "0xF695 clamped by monotonic clock returns RESULT_EVENT_INACTIVE");
+      Map<String, Object> clampedEvolve = new LinkedHashMap<>();
+      P12KriPetEventService.evolvePet(dao, charId, new Packet(OP_EVOLVE, evolveBody(1)), clampedEvolve);
+      check(
+          asInt(clampedEvolve, "Result") == P12KriPetEventService.RESULT_EVENT_INACTIVE,
+          "0xA5C1 clamped by monotonic clock returns RESULT_EVENT_INACTIVE");
+      check(countExpCards(database, charId) == cardsBefore, "clamped calls deduct 0 cards");
+    } finally {
+      P12EventConfigStore.resetHighWaterForTesting();
+      P12EventConfigStore.configureWindow(dao, P12KriPetEventService.EVENT_KEY, true, 0L, 0L);
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-kripet-regression-");
     Path dbPath = tempDir.resolve("kripet.db");
@@ -892,6 +979,7 @@ public final class P12KriPetEventRegression {
           verifyEvolutionCurveAndMaxStage(database, dao, alice);
           verifyExpCardWhitelistAndLegalVariants(database, dao);
           verifyConcurrentLastCardAndRewardDedup(database, dao);
+          verifyInTxWindowRejection(database, dao);
           SqliteWriteBatchEngine engine = P12WaveRouter.batchEngineFor(database);
           check(engine != null && engine.errors() == 0L, "0 WAL errors across normal and reject paths");
         } finally {

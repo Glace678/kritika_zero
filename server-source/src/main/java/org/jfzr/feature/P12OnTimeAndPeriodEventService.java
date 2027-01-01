@@ -12,10 +12,12 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
@@ -70,11 +72,15 @@ public final class P12OnTimeAndPeriodEventService {
           + "min_online_seconds INTEGER NOT NULL DEFAULT 0 CHECK(min_online_seconds >= 0), "
           + "updated_at INTEGER NOT NULL, PRIMARY KEY (event_key, reward_tier))";
 
+  private static final Set<String> REMOVE_ONTIME_KINDS = Set.of("ONTIME", "KEEP_CONN");
+  private static final Set<String> REMOVE_EFFECTIVE_KINDS = Set.of("EFFECTIVE");
+
   private static final WeakHashMap<Database, Boolean> SCHEMA_READY = new WeakHashMap<>();
   private static final P12OnTimeAndPeriodEventService DEFAULT_INSTANCE =
-      new P12OnTimeAndPeriodEventService(Clock.systemUTC());
+      new P12OnTimeAndPeriodEventService(Clock.systemUTC(), true);
 
   private final Clock clock;
+  private final boolean useMonotonicClock;
 
   public record OnTimeState(
       int characterId, String eventKey, String eventKind, String status,
@@ -85,16 +91,26 @@ public final class P12OnTimeAndPeriodEventService {
 
   private record EventRequest(String eventKey, int rewardTier, boolean valid) {}
 
-  private record GrantSync(boolean goldUpdated, List<P12StockSaveBridge.InventorySlotSync> slots) {
+  record GrantSync(boolean goldUpdated, List<P12StockSaveBridge.InventorySlotSync> slots) {
     static final GrantSync NONE = new GrantSync(false, List.of());
   }
 
   public P12OnTimeAndPeriodEventService() {
-    this(Clock.systemUTC());
+    this(Clock.systemUTC(), true);
   }
 
   public P12OnTimeAndPeriodEventService(Clock clock) {
+    this(clock, false);
+  }
+
+  private P12OnTimeAndPeriodEventService(Clock clock, boolean useMonotonicClock) {
     this.clock = Objects.requireNonNull(clock, "clock");
+    this.useMonotonicClock = useMonotonicClock;
+  }
+
+  private long currentTimeMillis() {
+    long raw = clock.millis();
+    return useMonotonicClock ? P12EventConfigStore.monotonicNowMillis(raw) : raw;
   }
 
   public static P12OnTimeAndPeriodEventService defaultInstance() {
@@ -185,13 +201,15 @@ public final class P12OnTimeAndPeriodEventService {
     switch (opcode) {
       case OP_ADD_ONTIME_EVENT -> handleActivate(stateDao, characterId, packet, overrides, "ONTIME", false);
       case OP_REQUEST_ONTIME_EVENT -> handleRequestOnTimeEvents(stateDao, characterId, packet, overrides);
-      case OP_REMOVE_ONTIME_EVENT -> handleRemove(stateDao, characterId, packet, overrides, false);
+      case OP_REMOVE_ONTIME_EVENT ->
+          handleRemove(stateDao, characterId, packet, overrides, false, REMOVE_ONTIME_KINDS);
       case OP_START_KEEP_CONNECTION_EVENT -> handleActivate(stateDao, characterId, packet, overrides, "KEEP_CONN", true);
       case OP_END_KEEP_CONNECTION_EVENT -> handleRewardPath(stateDao, characterId, packet, overrides, true);
       case OP_REQUEST_EVENT_REWARD, OP_REQUEST_PERIOD_EVENTS_REWARD ->
           handleRewardPath(stateDao, characterId, packet, overrides, false);
       case OP_ADD_EFFECTIVE_EVENT -> handleActivate(stateDao, characterId, packet, overrides, "EFFECTIVE", false);
-      case OP_REMOVE_EFFECTIVE_EVENT -> handleRemove(stateDao, characterId, packet, overrides, true);
+      case OP_REMOVE_EFFECTIVE_EVENT ->
+          handleRemove(stateDao, characterId, packet, overrides, true, REMOVE_EFFECTIVE_KINDS);
       default -> { return false; }
     }
     return true;
@@ -212,23 +230,35 @@ public final class P12OnTimeAndPeriodEventService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
       String defaultKind, boolean preserveOnTimeKind) {
     EventRequest req = parseRequest(packet.body(), false);
-    long now = clock.millis();
+    long now = currentTimeMillis();
     if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventKey(), now)) {
       overrides.put("Result", RESULT_REJECTED);
       return;
     }
     ensureSchema(stateDao);
-    stateDao.runAtomic(true, conn -> {
-      OnTimeState prev = selectState(conn, characterId, req.eventKey());
-      long started = (prev != null && "ACTIVE".equals(prev.status()) && prev.startedAtMs() > 0L)
-          ? prev.startedAtMs() : now;
-      long acc = prev == null ? 0L : prev.accumulatedSeconds();
-      String kind = (preserveOnTimeKind && prev != null && "ONTIME".equals(prev.eventKind()))
-          ? "ONTIME" : defaultKind;
-      upsertState(conn, characterId, req.eventKey(), kind, "ACTIVE", started, acc, now);
-      return Boolean.TRUE;
-    });
-    overrides.put("Result", RESULT_OK);
+    try {
+      stateDao.runAtomic(true, conn -> activateInTx(
+          conn, characterId, req.eventKey(), defaultKind, preserveOnTimeKind, now));
+      overrides.put("Result", RESULT_OK);
+    } catch (BusinessRejectionException rejected) {
+      overrides.put("Result", RESULT_REJECTED);
+    }
+  }
+
+  static boolean activateInTx(
+      Connection conn, int characterId, String eventKey, String defaultKind,
+      boolean preserveOnTimeKind, long now) throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(conn, eventKey, now)) {
+      throw new BusinessRejectionException("event is not active: " + eventKey);
+    }
+    OnTimeState prev = selectState(conn, characterId, eventKey);
+    long started = (prev != null && "ACTIVE".equals(prev.status()) && prev.startedAtMs() > 0L)
+        ? prev.startedAtMs() : now;
+    long acc = prev == null ? 0L : prev.accumulatedSeconds();
+    String kind = (preserveOnTimeKind && prev != null && "ONTIME".equals(prev.eventKind()))
+        ? "ONTIME" : defaultKind;
+    upsertState(conn, characterId, eventKey, kind, "ACTIVE", started, acc, now);
+    return true;
   }
 
   private void handleRequestOnTimeEvents(
@@ -243,22 +273,23 @@ public final class P12OnTimeAndPeriodEventService {
       }
       filterKey = req.eventKey();
     }
-    List<String> registered = queryActiveOnTimeKeysReadOnly(stateDao, characterId, filterKey, clock.millis());
+    List<String> registered = queryActiveOnTimeKeysReadOnly(stateDao, characterId, filterKey, currentTimeMillis());
     overrides.put("Result", RESULT_OK);
     overrides.put("RegistOnTimeEvent", encodeStringArray(registered));
   }
 
   private void handleRemove(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
-      boolean replyEventId) {
+      boolean replyEventId, Set<String> allowedKinds) {
     EventRequest req = parseRequest(packet.body(), false);
     if (!req.valid()) {
       rejectOpcode(replyEventId ? OP_REMOVE_EFFECTIVE_EVENT : OP_REMOVE_ONTIME_EVENT, overrides);
       return;
     }
     ensureSchema(stateDao);
-    long now = clock.millis();
-    boolean removed = stateDao.runAtomic(true, conn -> removeStateInTx(conn, characterId, req.eventKey(), now));
+    long now = currentTimeMillis();
+    boolean removed = stateDao.runAtomic(
+        true, conn -> removeStateInTx(conn, characterId, req.eventKey(), now, allowedKinds));
     overrides.put("Result", removed ? RESULT_OK : RESULT_REJECTED);
     if (replyEventId) {
       overrides.put("EventId", removed ? req.eventKey() : "");
@@ -269,13 +300,13 @@ public final class P12OnTimeAndPeriodEventService {
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides,
       boolean endKeepConnection) {
     EventRequest req = parseRequest(packet.body(), true);
-    long now = clock.millis();
+    long now = currentTimeMillis();
     if (!req.valid() || !P12EventConfigStore.isEventActive(stateDao, req.eventKey(), now)) {
       overrides.put("Result", RESULT_REJECTED);
       return;
     }
     ensureSchema(stateDao);
-    String businessDay = DailyGrants.businessDay(clock.instant()).toString();
+    String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(now)).toString();
     try {
       GrantSync sync = stateDao.runAtomic(true, conn -> endKeepConnection
           ? endKeepConnectionInTx(conn, characterId, req.eventKey(), req.rewardTier(), businessDay, now)
@@ -287,9 +318,12 @@ public final class P12OnTimeAndPeriodEventService {
     }
   }
 
-  private GrantSync endKeepConnectionInTx(
+  GrantSync endKeepConnectionInTx(
       Connection conn, int characterId, String eventKey, int rewardTier, String businessDay, long now)
       throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(conn, eventKey, now)) {
+      throw new BusinessRejectionException("event is not active: " + eventKey);
+    }
     OnTimeState prev = selectState(conn, characterId, eventKey);
     if (prev == null || !"ACTIVE".equals(prev.status()) || prev.startedAtMs() <= 0L) {
       throw new BusinessRejectionException("no active keep-connection session");
@@ -306,9 +340,12 @@ public final class P12OnTimeAndPeriodEventService {
     return deliverRewardInTx(conn, characterId, reward);
   }
 
-  private GrantSync claimRewardInTx(
+  GrantSync claimRewardInTx(
       Connection conn, int characterId, String eventKey, int rewardTier, String businessDay, long now)
       throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(conn, eventKey, now)) {
+      throw new BusinessRejectionException("event is not active: " + eventKey);
+    }
     EventRewardConfig reward = selectRewardConfig(conn, eventKey, rewardTier);
     if (reward == null) {
       throw new BusinessRejectionException("missing configured reward for " + eventKey);
@@ -336,10 +373,11 @@ public final class P12OnTimeAndPeriodEventService {
     return new GrantSync(granted.goldUpdated(), granted.syncedSlots());
   }
 
-  private static boolean removeStateInTx(Connection conn, int characterId, String eventKey, long now)
+  private static boolean removeStateInTx(
+      Connection conn, int characterId, String eventKey, long now, Set<String> allowedKinds)
       throws SQLException {
     OnTimeState prev = selectState(conn, characterId, eventKey);
-    if (prev == null || "REMOVED".equals(prev.status())) {
+    if (prev == null || "REMOVED".equals(prev.status()) || !allowedKinds.contains(prev.eventKind())) {
       return false;
     }
     upsertState(conn, characterId, eventKey, prev.eventKind(), "REMOVED", 0L,

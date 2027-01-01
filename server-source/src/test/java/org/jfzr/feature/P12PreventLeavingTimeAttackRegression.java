@@ -382,6 +382,110 @@ public final class P12PreventLeavingTimeAttackRegression {
     }
   }
 
+  private static void verifyInTxWindowAndExpireBoundaries(Path tempDir) throws Exception {
+    Path dbPath = tempDir.resolve("c11-intx-expire.db");
+    int charClaim = 8401;
+    int charActive = 8402;
+    int charUnconfigured = 8403;
+    int charCompatOnly = 8404;
+    try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, 99, charClaim, charActive, charUnconfigured, charCompatOnly);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      long now = Instant.now().toEpochMilli();
+      String today = DailyGrants.businessDay(Instant.ofEpochMilli(now)).toString();
+
+      // Enable window and create READY + ACTIVE rows before closing window.
+      P12EventConfigStore.configureWindow(
+          dao, P12PreventLeavingTimeAttackService.EVENT_KEY_PREVENT_LEAVING, true, 0L, 0L);
+      P12PreventLeavingTimeAttackService.markReady(dao, charClaim, 60_000L, now);
+      P12PreventLeavingTimeAttackService.startChallenge(dao, charActive, 60_000L, now);
+      dao.upsertProgressionState(charCompatOnly, "special_time_attack_state", "READY", 1);
+
+      // Disable event window.
+      P12EventConfigStore.configureWindow(
+          dao, P12PreventLeavingTimeAttackService.EVENT_KEY_PREVENT_LEAVING, false, 0L, 0L);
+
+      // 1. Direct in-tx 0x15A9 claimRewardInTx and upsertActiveOrReadyInTx must reject when disabled.
+      boolean claimInTxRejected = false;
+      try {
+        dao.runAtomic(true, conn -> P12PreventLeavingTimeAttackService.claimRewardInTx(
+            conn, charClaim, today, true, now));
+      } catch (BusinessRejectionException expected) {
+        claimInTxRejected = true;
+      }
+      check(claimInTxRejected, "0x15A9 claimRewardInTx rejects disabled event in-tx");
+      check(queryGold(db, charClaim) == 500L, "rejected in-tx 0x15A9 grants 0 gold");
+      check(
+          queryItemCount(db, charClaim, P12PreventLeavingTimeAttackService.DEFAULT_REWARD_ITEM) == 0,
+          "rejected in-tx 0x15A9 grants 0 items");
+
+      boolean initInTxRejected = false;
+      try {
+        dao.runAtomic(true, conn -> P12PreventLeavingTimeAttackService.upsertActiveOrReadyInTx(
+            conn, charUnconfigured, today, P12PreventLeavingTimeAttackService.STATE_ACTIVE,
+            now, now + 60_000L));
+      } catch (BusinessRejectionException expected) {
+        initInTxRejected = true;
+      }
+      check(initInTxRejected, "upsertActiveOrReadyInTx rejects disabled event in-tx");
+      check(
+          P12PreventLeavingTimeAttackService.loadState(dao, charUnconfigured, now) == null,
+          "rejected upsertActiveOrReadyInTx writes no row");
+
+      // 2. Existing ACTIVE & READY rows CAN still be expired by 0xE2DB after window closes.
+      Session activeSession = makeSession(charActive, "C11Active");
+      Session claimSession = makeSession(charClaim, "C11Ready");
+      check(callExpireAt(dao, activeSession, now + 120_000L), "0xE2DB expires existing ACTIVE row after window close");
+      check(
+          "EXPIRED".equals(P12PreventLeavingTimeAttackService.loadState(dao, charActive, now).state()),
+          "existing ACTIVE row transitioned to EXPIRED");
+      check(callExpireAt(dao, claimSession, now + 1_000L), "0xE2DB expires existing READY row after window close");
+      check(
+          "EXPIRED".equals(P12PreventLeavingTimeAttackService.loadState(dao, charClaim, now).state()),
+          "existing READY row transitioned to EXPIRED");
+
+      // 3. No existing primary row + inactive window -> 0xE2DB rejects (both with and without compat state).
+      Session unconfSession = makeSession(charUnconfigured, "C11Unconf");
+      Session compatSession = makeSession(charCompatOnly, "C11Compat");
+      check(!callExpireAt(dao, unconfSession, now), "0xE2DB rejects when no active row and event inactive");
+      check(
+          P12PreventLeavingTimeAttackService.loadState(dao, charUnconfigured, now) == null,
+          "rejected 0xE2DB writes no row for unconfigured char");
+      check(
+          !callExpireAt(dao, compatSession, now),
+          "0xE2DB rejects creating new EXPIRED row from compat state when event inactive");
+      check(
+          P12PreventLeavingTimeAttackService.loadState(dao, charCompatOnly, now) == null,
+          "rejected compat 0xE2DB writes no primary row when event inactive");
+
+      // 4. Monotonic clock clamping on default handle() for 0x15A9.
+      long endAt = System.currentTimeMillis() + 60_000L;
+      P12EventConfigStore.configureWindow(
+          dao, P12PreventLeavingTimeAttackService.EVENT_KEY_PREVENT_LEAVING, true, 0L, endAt);
+      P12PreventLeavingTimeAttackService.markReady(dao, charUnconfigured, 60_000L, endAt - 10_000L);
+      try {
+        P12EventConfigStore.monotonicNowMillis(endAt + 10_000L);
+        boolean clamped = false;
+        try {
+          P12PreventLeavingTimeAttackService.handle(
+              dao,
+              charUnconfigured,
+              unconfSession,
+              new Packet(P12EventSessionService.OP_PREVENT_LEAVING_REWARD, EMPTY),
+              new LinkedHashMap<>());
+        } catch (BusinessRejectionException expected) {
+          clamped = true;
+        }
+        check(clamped, "0x15A9 default handle clamped by monotonic clock");
+        check(queryGold(db, charUnconfigured) == 500L, "clamped 0x15A9 grants 0 gold");
+      } finally {
+        P12EventConfigStore.resetHighWaterForTesting();
+      }
+    } finally {
+      deleteDbFiles(dbPath);
+    }
+  }
+
   private static void deleteDbFiles(Path dbPath) throws Exception {
     Files.deleteIfExists(dbPath);
     Files.deleteIfExists(Path.of(dbPath + "-wal"));
@@ -394,6 +498,7 @@ public final class P12PreventLeavingTimeAttackRegression {
       verifyWireRoundTripAndSyncFlags(tempDir);
       verifyCstDailyResetTimeoutAndOnlineQualify(tempDir);
       verifyFullInventoryRollback(tempDir);
+      verifyInTxWindowAndExpireBoundaries(tempDir);
       System.out.println(
           "{\"p12PreventLeavingTimeAttackAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {

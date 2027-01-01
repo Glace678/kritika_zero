@@ -80,7 +80,7 @@ public final class P12SocialActivityEventService {
 
   private record ActorRow(int characterId, long accountId, String name, int level) {}
 
-  private record RewardSync(boolean goldUpdated, List<FeatureDb.InventoryChange> items) {}
+  record RewardSync(boolean goldUpdated, List<FeatureDb.InventoryChange> items) {}
 
   private P12SocialActivityEventService() {}
 
@@ -113,7 +113,7 @@ public final class P12SocialActivityEventService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
-    long nowMillis = System.currentTimeMillis();
+    long nowMillis = P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis());
     if (opcode == P12EventSessionService.OP_EVENT_POWER_RANKING) {
       handlePowerRanking(stateDao, characterId, packet, overrides, nowMillis);
       return true;
@@ -271,9 +271,10 @@ public final class P12SocialActivityEventService {
     return items;
   }
 
-  private static List<LevelReserveEntry> reserveLevelInTx(
+  static List<LevelReserveEntry> reserveLevelInTx(
       Connection connection, int characterId, int requestedLevel, long nowMillis)
       throws SQLException {
+    requireActiveInTx(connection, EVENT_KEY_LEVEL_RESERVE, nowMillis);
     int targetLevel = resolveReserveLevel(connection, characterId, requestedLevel);
     String insertSql =
         "INSERT OR IGNORE INTO p12_level_reserve (character_id, target_level, claimed, reserved_at) "
@@ -316,9 +317,10 @@ public final class P12SocialActivityEventService {
     return result;
   }
 
-  private static RewardSync claimParkingVillageInTx(
+  static RewardSync claimParkingVillageInTx(
       Connection connection, int characterId, String businessDay, int stayMinutes, long nowMillis)
       throws SQLException {
+    requireActiveInTx(connection, EVENT_KEY_PARKING_VILLAGE, nowMillis);
     String insertSql =
         "INSERT OR IGNORE INTO p12_parking_village_claim "
             + "(character_id, business_day, stay_minutes, gold_granted, claimed_at) "
@@ -337,9 +339,10 @@ public final class P12SocialActivityEventService {
         connection, characterId, REWARD_ITEM_PARKING_VILLAGE, 1, PARKING_VILLAGE_GOLD_REWARD);
   }
 
-  private static RewardSync recommendFriendInTx(
+  static RewardSync recommendFriendInTx(
       Connection connection, int characterId, String targetName, long nowMillis)
       throws SQLException {
+    requireActiveInTx(connection, EVENT_KEY_RECOMMEND_FRIEND, nowMillis);
     SocialBody.require(TradeModels.tableExists(connection, "game_character"), "character table missing");
     ActorRow actor = findCharacterById(connection, characterId);
     SocialBody.require(actor != null, "unknown recommending character");
@@ -424,6 +427,13 @@ public final class P12SocialActivityEventService {
 
   private static void requireActive(P12WaveStateDao stateDao, String eventKey, long nowMillis) {
     if (!P12EventConfigStore.isEventActive(stateDao, eventKey, nowMillis)) {
+      throw new BusinessRejectionException("social activity event not active: " + eventKey);
+    }
+  }
+
+  private static void requireActiveInTx(Connection connection, String eventKey, long nowMillis)
+      throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(connection, eventKey, nowMillis)) {
       throw new BusinessRejectionException("social activity event not active: " + eventKey);
     }
   }

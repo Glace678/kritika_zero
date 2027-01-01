@@ -140,11 +140,11 @@ public final class P12MinigameEventService {
   private record KeypushStartOutcome(
       int playCount, boolean goldChanged, P12KeypushChallenge.ChallengeSpec challenge) {}
 
-  private record GenericPlayOutcome(int playCount, boolean goldChanged) {}
+  record GenericPlayOutcome(int playCount, boolean goldChanged) {}
 
   private record ValueSyncOutcome(int value, List<InventorySlotSync> syncedSlots) {}
 
-  private record ClaimSync(boolean goldUpdated, List<FeatureDb.InventoryChange> items) {}
+  record ClaimSync(boolean goldUpdated, List<FeatureDb.InventoryChange> items) {}
 
   private static final class SchemaGate {
     private volatile boolean committed;
@@ -299,7 +299,12 @@ public final class P12MinigameEventService {
 
   public static void handleMiniGamePlay(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleMiniGamePlay(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleMiniGamePlay(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleMiniGamePlay(
@@ -322,7 +327,12 @@ public final class P12MinigameEventService {
 
   public static void handleMiniGameReward(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleMiniGameReward(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleMiniGameReward(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleMiniGameReward(
@@ -341,7 +351,12 @@ public final class P12MinigameEventService {
 
   public static void handleBuildingEventReward(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
-    handleBuildingEventReward(stateDao, characterId, packet, overrides, System.currentTimeMillis());
+    handleBuildingEventReward(
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleBuildingEventReward(
@@ -498,9 +513,10 @@ public final class P12MinigameEventService {
     return new ValueSyncOutcome(bestFloor, syncedSlots);
   }
 
-  private static GenericPlayOutcome runGenericPlayTx(
+  static GenericPlayOutcome runGenericPlayTx(
       Connection connection, int characterId, int mode, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_GENERIC_MINIGAME, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_GENERIC);
     if (prev != null && prev.activeSession()) {
       throw new BusinessRejectionException("generic minigame session already active");
@@ -522,9 +538,10 @@ public final class P12MinigameEventService {
     return new GenericPlayOutcome(nextPlayCount, goldChanged);
   }
 
-  private static ClaimSync runGenericRewardTx(
+  static ClaimSync runGenericRewardTx(
       Connection connection, int characterId, int score, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_GENERIC_MINIGAME, nowMillis);
     MinigameState prev = selectState(connection, characterId, GAME_GENERIC);
     if (prev == null || !prev.activeSession()) {
       throw new BusinessRejectionException("generic minigame session not active");
@@ -555,9 +572,10 @@ public final class P12MinigameEventService {
     return new ClaimSync(true, items);
   }
 
-  private static ClaimSync runBuildingRewardTx(
+  static ClaimSync runBuildingRewardTx(
       Connection connection, int characterId, int minFloor, String businessDay, long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, EVENT_KEY_BUILDING, nowMillis);
     MinigameState building = selectState(connection, characterId, GAME_BUILDING);
     if (building == null || building.playCount() <= 0 || building.currentValue() <= 0) {
       throw new BusinessRejectionException("no completed building record");

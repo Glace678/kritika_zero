@@ -41,7 +41,7 @@ public final class P12PreventLeavingTimeAttackService {
       long expireAtMs,
       long claimedAtMs) {}
 
-  private record ClaimOutcome(
+  record ClaimOutcome(
       boolean goldUpdated, List<P12StockSaveBridge.InventorySlotSync> syncedSlots) {}
 
   private P12PreventLeavingTimeAttackService() {}
@@ -60,7 +60,13 @@ public final class P12PreventLeavingTimeAttackService {
       Session clientSession,
       Packet packet,
       Map<String, Object> overrides) {
-    handle(stateDao, characterId, clientSession, packet, overrides, System.currentTimeMillis());
+    handle(
+        stateDao,
+        characterId,
+        clientSession,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handle(
@@ -123,7 +129,7 @@ public final class P12PreventLeavingTimeAttackService {
                 connection, characterId, businessDay, targetState, nowMillis, expireAtMs));
   }
 
-  private static TimeAttackState upsertActiveOrReadyInTx(
+  static TimeAttackState upsertActiveOrReadyInTx(
       Connection connection,
       int characterId,
       String businessDay,
@@ -131,6 +137,7 @@ public final class P12PreventLeavingTimeAttackService {
       long nowMillis,
       long expireAtMs)
       throws SQLException {
+    requireEventActiveInTx(connection, nowMillis);
     TimeAttackState current =
         P12PreventLeavingTimeAttackStore.selectState(connection, characterId, businessDay);
     if (current == null) {
@@ -184,13 +191,14 @@ public final class P12PreventLeavingTimeAttackService {
     }
   }
 
-  private static ClaimOutcome claimRewardInTx(
+  static ClaimOutcome claimRewardInTx(
       Connection connection,
       int characterId,
       String businessDay,
       boolean onlineQualified,
       long nowMillis)
       throws SQLException {
+    requireEventActiveInTx(connection, nowMillis);
     TimeAttackState state =
         P12PreventLeavingTimeAttackStore.selectState(connection, characterId, businessDay);
     if (state == null) {
@@ -242,7 +250,7 @@ public final class P12PreventLeavingTimeAttackService {
     stateDao.runAtomic(true, connection -> expireInTx(connection, characterId, businessDay, nowMillis));
   }
 
-  private static boolean expireInTx(
+  static boolean expireInTx(
       Connection connection, int characterId, String businessDay, long nowMillis)
       throws SQLException {
     TimeAttackState state =
@@ -251,6 +259,7 @@ public final class P12PreventLeavingTimeAttackService {
       String compat = P12PreventLeavingTimeAttackStore.readCompatState(connection, characterId);
       boolean canExpireCompat = STATE_READY.equals(compat) || STATE_ACTIVE.equals(compat);
       SocialBody.require(canExpireCompat, "challenge not active or ready");
+      requireEventActiveInTx(connection, nowMillis);
       P12PreventLeavingTimeAttackStore.insertState(
           connection, characterId, businessDay, STATE_EXPIRED, nowMillis, nowMillis, 0L);
       P12PreventLeavingTimeAttackStore.syncCompatState(
@@ -268,6 +277,13 @@ public final class P12PreventLeavingTimeAttackService {
   private static void requireEventActive(P12WaveStateDao stateDao, long nowMillis) {
     SocialBody.require(
         P12EventConfigStore.isEventActive(stateDao, EVENT_KEY_PREVENT_LEAVING, nowMillis),
+        "prevent leaving event inactive");
+  }
+
+  private static void requireEventActiveInTx(Connection connection, long nowMillis)
+      throws SQLException {
+    SocialBody.require(
+        P12EventConfigStore.isEventActiveInTx(connection, EVENT_KEY_PREVENT_LEAVING, nowMillis),
         "prevent leaving event inactive");
   }
 
