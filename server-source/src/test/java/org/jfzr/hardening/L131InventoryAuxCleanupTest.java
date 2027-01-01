@@ -107,10 +107,12 @@ public final class L131InventoryAuxCleanupTest {
       initAllTenAuxTables(db);
       long directRow = insertItem(db, 1L, 0, 0, 4001L, 1, "TestBlade", 1);
       long batchSellRow = insertItem(db, 1L, 0, 1, 4002L, 1, "TestBlade", 1);
+      long guardedBatchRow = insertItem(db, 1L, 0, 3, 4005L, 1, "TestBlade", 1);
       long keepSameCharRow = insertItem(db, 1L, 0, 2, 4003L, 1, "TestBlade", 1);
       long keepOtherCharRow = insertItem(db, 2L, 0, 0, 4004L, 1, "TestBlade", 1);
       seedAllTenAuxRows(db, 1L, directRow);
-      seedAllTenAuxRows(db, 1L, batchSellRow);
+      seedSnapshottedFourAuxRows(db, 1L, batchSellRow);
+      seedAllTenAuxRows(db, 1L, guardedBatchRow);
       seedAllTenAuxRows(db, 1L, keepSameCharRow);
       seedAllTenAuxRows(db, 2L, keepOtherCharRow);
 
@@ -123,17 +125,32 @@ public final class L131InventoryAuxCleanupTest {
           stateDao, 1, List.of(new P12StockSaveBridge.SellItemRequest(0, 1, 1)), "Gilbert", true);
       check(sellResult.applied() && sellResult.primaryId() == 1200L, "批量出售全栈应成功并结算 1200 金币");
 
+      var rejectedResult = P12TownConvenienceService.sellInventoryItemsAtomic(
+          stateDao, 1, List.of(new P12StockSaveBridge.SellItemRequest(0, 3, 1)), "Gilbert", true);
+      check(rejectedResult.rejected(), "携带未快照扩展养成表的装备应被批量出售 fail-closed 拒绝");
+
       try (Connection conn = db.open()) {
         assertAllTenAuxCounts(conn, 1L, directRow, 0L, "直接调用 deleteItemAuxRowsInTx");
         check(scalar(conn, "SELECT count(*) FROM character_inventory WHERE id = ?", batchSellRow) == 0L,
             "批量出售全栈后目标主表行应已删除");
         assertAllTenAuxCounts(conn, 1L, batchSellRow, 0L, "批量出售全栈目标实例");
+        check(scalar(conn, "SELECT count(*) FROM character_inventory WHERE id = ?", guardedBatchRow) == 1L,
+            "被拦截的高价值养成装备主表行应完整保留");
+        assertAllTenAuxCounts(conn, 1L, guardedBatchRow, 1L, "被拦截的高价值养成装备附属表");
         assertAllTenAuxCounts(conn, 1L, keepSameCharRow, 1L, "批量出售同角色其他实例");
         assertAllTenAuxCounts(conn, 2L, keepOtherCharRow, 1L, "批量出售其他角色实例");
       }
     } finally {
       cleanupDir(dir);
     }
+  }
+
+  private static void seedSnapshottedFourAuxRows(Database db, long charId, long rowId)
+      throws SQLException {
+    exec(db, "INSERT INTO equipment_instance_status VALUES (?,'OPTION','ATK',50.0,'ROLL')", rowId);
+    exec(db, "INSERT INTO economy_enhance_pity VALUES (?,?,7,3)", rowId, 9000L + rowId);
+    exec(db, "INSERT INTO p3_dye VALUES (?,0,112233)", rowId);
+    exec(db, "INSERT INTO solo_enhance_blessing VALUES (?,?,2)", rowId, charId);
   }
 
   private static void verifyMinimalSchemaSkipsMissingAuxTablesSafely() throws Exception {

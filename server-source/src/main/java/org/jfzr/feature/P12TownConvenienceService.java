@@ -23,6 +23,7 @@ import org.jfzr.data.dao.P12ContentCatalogDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.BuyBackService;
+import org.jfzr.economy.RebuyWire;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.TownStackSaleJournal;
@@ -32,6 +33,7 @@ import org.jfzr.feature.P12StockSaveBridge.Outcome;
 import org.jfzr.feature.P12StockSaveBridge.SellItemRequest;
 import org.jfzr.feature.P12StockSaveBridge.StockActionResult;
 import org.jfzr.protocol.Packet;
+import org.jfzr.redteam.guards.L066_DualRouteShopParityGuard;
 import org.jfzr.session.Session;
 
 /**
@@ -59,6 +61,40 @@ public final class P12TownConvenienceService {
   public static final String EQUIP_GIVEN_NAME_COST_GOLD_PROP = P12EquipGivenNamePolicy.COST_GOLD_PROP;
   private static final int MAX_SELL_BATCH = 256;
   private static final int OP_SHOP_SELL_ITEMS = 0xFA1F;
+  private static final String[][] UNSNAPSHOTTED_BY_ROW_ID = {
+    {
+      "character_item_enchants",
+      "inventory_id",
+      "SELECT 1 FROM character_item_enchants WHERE inventory_id = ? LIMIT 1"
+    }
+  };
+  private static final String[][] UNSNAPSHOTTED_BY_OWNER = {
+    {
+      "p12_item_jewel_sockets",
+      "item_row_id",
+      "SELECT 1 FROM p12_item_jewel_sockets WHERE character_id = ? AND item_row_id = ? LIMIT 1"
+    },
+    {
+      "p12_item_star_engrave",
+      "item_row_id",
+      "SELECT 1 FROM p12_item_star_engrave WHERE character_id = ? AND item_row_id = ? LIMIT 1"
+    },
+    {
+      "p12_item_star_engrave_pieces",
+      "item_row_id",
+      "SELECT 1 FROM p12_item_star_engrave_pieces WHERE character_id = ? AND item_row_id = ? LIMIT 1"
+    },
+    {
+      "p12_base_status_state",
+      "instance_id",
+      "SELECT 1 FROM p12_base_status_state WHERE character_id = ? AND instance_id = ? LIMIT 1"
+    },
+    {
+      "p12_dice_reforge_state",
+      "instance_id",
+      "SELECT 1 FROM p12_dice_reforge_state WHERE character_id = ? AND instance_id = ? LIMIT 1"
+    }
+  };
 
   private P12TownConvenienceService() {}
 
@@ -347,6 +383,9 @@ public final class P12TownConvenienceService {
     if (sellCount > slotRow.stackCount()) {
       throw new BusinessRejectionException("Sell count exceeds stack size");
     }
+    if (sellCount == slotRow.stackCount()) {
+      rejectIfUnsnapshottedGrowthPresentInTx(connection, ctx.characterId(), slotRow.rowId());
+    }
     long unitPrice = resolveSafeSellPriceInTx(connection, slotRow.itemRowId(), slotRow.itemId());
     long slotGold = multiplyExactOrReject(unitPrice, sellCount);
     TownStackSaleJournal.Sale sale =
@@ -364,11 +403,14 @@ public final class P12TownConvenienceService {
     long ticket =
         rememberBuyBackOrReject(
             connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+    captureRebuyPreviewOrReject(connection, ticket, ctx.characterId(), slotRow.rowId(), sellCount);
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
     long[] after = StockLedgerRows.adjustCharacterWallet(connection, ctx.characterId(), slotGold, 0L);
     sale.record(connection, ticket, ctx.visibleNpcId(), beforeGold, after[0], after[1], OP_SHOP_SELL_ITEMS);
-    syncedSlots.add(new InventorySlotSync(slotRow.resolvedTab(), req.slotIndex(), 0));
+    syncedSlots.add(
+        L066_DualRouteShopParityGuard.buildSlotSync(
+            slotRow.resolvedTab(), req.slotIndex(), slotRow.stackCount(), sellCount));
     return slotGold;
   }
 
@@ -456,17 +498,26 @@ public final class P12TownConvenienceService {
     if (sellCount > slotRow.stackCount()) {
       throw new BusinessRejectionException("Sell count exceeds stack size");
     }
+    if (sellCount == slotRow.stackCount()) {
+      rejectIfUnsnapshottedGrowthPresentInTx(connection, ctx.characterId(), slotRow.rowId());
+    }
     long unitPrice = resolveSafeSellPriceInTx(connection, slotRow.itemRowId(), slotRow.itemId());
     long slotGold = multiplyExactOrReject(unitPrice, sellCount);
     long uid = StockIdentity.owned(connection, ctx.characterId(), slotRow.rowId());
     if (ctx.canBuyBack()) {
-      rememberBuyBackOrReject(
-          connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+      long ticket =
+          rememberBuyBackOrReject(
+              connection, ctx.characterId(), ctx.visibleNpcId(), slotRow.rowId(), sellCount, unitPrice);
+      captureRebuyPreviewOrReject(connection, ticket, ctx.characterId(), slotRow.rowId(), sellCount);
     }
     applyInventoryDeductionInTx(
         connection, ctx.characterId(), slotRow.rowId(), slotRow.stackCount(), sellCount);
     int remaining = slotRow.stackCount() - sellCount;
-    StockIdentity.assertStack(connection, ctx.characterId(), uid, slotRow.itemId(), remaining);
+    if (ctx.canBuyBack() && remaining == 0) {
+      StockIdentity.verify(connection, uid, 1);
+    } else {
+      StockIdentity.assertStack(connection, ctx.characterId(), uid, slotRow.itemId(), remaining);
+    }
     journal.consume(
         ctx.characterId(),
         "shop",
@@ -474,7 +525,9 @@ public final class P12TownConvenienceService {
         uid,
         sellCount,
         remaining);
-    syncedSlots.add(new InventorySlotSync(slotRow.resolvedTab(), req.slotIndex(), 0));
+    syncedSlots.add(
+        L066_DualRouteShopParityGuard.buildSlotSync(
+            slotRow.resolvedTab(), req.slotIndex(), slotRow.stackCount(), sellCount));
     return slotGold;
   }
 
@@ -635,6 +688,94 @@ public final class P12TownConvenienceService {
     } catch (IllegalArgumentException rejected) {
       throw new BusinessRejectionException("BuyBack snapshot rejected: " + rejected.getMessage());
     }
+  }
+
+  private static void captureRebuyPreviewOrReject(
+      Connection connection, long ticket, int characterId, long rowId, int sellCount)
+      throws SQLException {
+    try {
+      RebuyWire.capture(connection, ticket, characterId, rowId, sellCount);
+    } catch (IllegalArgumentException rejected) {
+      throw new BusinessRejectionException("Rebuy preview capture rejected: " + rejected.getMessage());
+    }
+  }
+
+  private static void rejectIfUnsnapshottedGrowthPresentInTx(
+      Connection connection, int characterId, long rowId) throws SQLException {
+    for (String[] spec : UNSNAPSHOTTED_BY_ROW_ID) {
+      if (TradeModels.tableExists(connection, spec[0])
+          && TradeModels.columnExists(connection, spec[0], spec[1])
+          && hasRowBySingleKey(connection, spec[2], rowId)) {
+        throw new BusinessRejectionException(
+            "Batch sell blocked: unsnapshotted growth data in " + spec[0]);
+      }
+    }
+    for (String[] spec : UNSNAPSHOTTED_BY_OWNER) {
+      if (TradeModels.tableExists(connection, spec[0])
+          && TradeModels.columnExists(connection, spec[0], "character_id")
+          && TradeModels.columnExists(connection, spec[0], spec[1])
+          && hasRowByOwnerKey(connection, spec[2], characterId, rowId)) {
+        throw new BusinessRejectionException(
+            "Batch sell blocked: unsnapshotted growth data in " + spec[0]);
+      }
+    }
+    if (hasEquipGivenNameInTx(connection, characterId, rowId)) {
+      throw new BusinessRejectionException(
+          "Batch sell blocked: unsnapshotted growth data in p12_equipment_given_name");
+    }
+  }
+
+  private static boolean hasRowBySingleKey(Connection connection, String sql, long key)
+      throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, key);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean hasRowByOwnerKey(
+      Connection connection, String sql, int characterId, long rowId) throws SQLException {
+    try (PreparedStatement query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setLong(2, rowId);
+      try (ResultSet rows = query.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static boolean hasEquipGivenNameInTx(
+      Connection connection, int characterId, long rowId) throws SQLException {
+    if (!TradeModels.tableExists(connection, EQUIP_GIVEN_NAME_TABLE)
+        || !TradeModels.columnExists(connection, EQUIP_GIVEN_NAME_TABLE, "character_id")
+        || !TradeModels.columnExists(connection, EQUIP_GIVEN_NAME_TABLE, "item_serial")
+        || !TradeModels.columnExists(connection, "character_inventory", "item_serial")) {
+      return false;
+    }
+    boolean hasSerialHi =
+        TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
+    String serialSql =
+        "SELECT item_serial, "
+            + (hasSerialHi ? "COALESCE(item_serial_hi, 0)" : "0")
+            + " FROM character_inventory WHERE id = ? AND character_id = ? LIMIT 1";
+    long fullSerial;
+    try (PreparedStatement query = connection.prepareStatement(serialSql)) {
+      query.setLong(1, rowId);
+      query.setLong(2, characterId);
+      try (ResultSet rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return false;
+        }
+        fullSerial = (rows.getLong(1) & 0xFFFFFFFFL) | (rows.getLong(2) << 32);
+      }
+    }
+    String checkSql =
+        "SELECT 1 FROM "
+            + EQUIP_GIVEN_NAME_TABLE
+            + " WHERE character_id = ? AND item_serial = ? LIMIT 1";
+    return hasRowByOwnerKey(connection, checkSql, characterId, fullSerial);
   }
 
   private static void applyInventoryDeductionInTx(

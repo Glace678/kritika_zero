@@ -18,6 +18,12 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
@@ -50,6 +56,9 @@ public final class P12TownConvenienceBatchSellRegression {
     total += verifyCase2OnlineStockSyncDisabledRejectsFakeCount();
     total += verifyCase3InvalidInputsAndInsufficientStackAtomicRollback();
     total += verifyCase4MissingEnhancePityTableCompatibility();
+    total += verifyCase5UnsnapshottedExtendedGrowthTablesFailClosed();
+    total += verifyCase6PartialStackSyncRemainingCount();
+    total += verifyCase7ConcurrentDualRequestReplayNoDoubleGoldOrPreview();
     System.out.println("PASS P12TownConvenienceBatchSellRegression checks=" + total);
   }
 
@@ -62,18 +71,12 @@ public final class P12TownConvenienceBatchSellRegression {
       fx.exec("INSERT INTO equipment_instance_status(instance_id,kind,status_key,value,source) VALUES (?,'OPTION','ATK',55.0,'ROLL')", bladeId);
       fx.exec("INSERT INTO solo_enhance_blessing(instance_id,character_id,misses) VALUES (?,1,3)", bladeId);
       fx.exec("INSERT INTO economy_enhance_pity(instance_id,item_uid,level,misses) VALUES (?,8101,7,4)", bladeId);
-      fx.exec("INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,stat_key,stat_value,applied_at) VALUES (1,?,0,'ENC_BLADE','SCROLL_1','ATK',20.0,1000)", bladeId);
-      fx.exec("INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at) VALUES (1,?,2,'ROUND','SQUARE','JEWEL_A','JEWEL_B',1000)", bladeId);
-      fx.exec("INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) VALUES (1,?,5,1000)", bladeId);
-      fx.exec("INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,attempt_count,updated_at) VALUES (1,?,0,1,3,1000)", bladeId);
-      fx.exec("INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,current_value,increase_steps,override_count,block_expiration_ms,updated_at) VALUES (1,?,'BASE_ATK',150.0,2,1,0,1000)", bladeId);
-      fx.exec("INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,event_option_id,reforge_count,updated_at) VALUES (1,?,0,'OPT_CRIT',2,1000)", bladeId);
       fx.insert(1, 1, 1, 8102L, 2, 5);
 
       byte[] batchBody = buildBatchSell(ItemHash.of(VENDOR), new int[][] {{0, 0, 1}, {1, 1, 2}});
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
-        Session online = makeOnlineSession("case1-a", ch, 1);
+        Session online = makeOnlineSession(ctx, "case1-a", ch, 1);
         drainPackets(ch);
         fx.check(
             P12WaveRouter.tryHandle(
@@ -82,6 +85,7 @@ public final class P12TownConvenienceBatchSellRegression {
         List<Packet> frames = drainPackets(ch);
         fx.check(frames.stream().anyMatch(p -> p.opcode() == 9317), "gold sync 9317 emitted");
         fx.check(frames.stream().filter(p -> p.opcode() == 60812).count() == 2, "two 60812 slot updates emitted");
+        fx.check(frames.stream().anyMatch(p -> p.opcode() == 0x1561), "rebuy list 0x1561 emitted after batch sell");
         fx.wallet(1, 1_001_700L, 10_000L);
         fx.check(fx.value("SELECT count(*) FROM character_inventory WHERE id=?", bladeId) == 0, "blade row deleted");
         fx.check(fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=1") == 3, "potion stack reduced to 3");
@@ -89,16 +93,11 @@ public final class P12TownConvenienceBatchSellRegression {
         fx.check(fx.value("SELECT count(*) FROM equipment_instance_status WHERE instance_id=?", bladeId) == 0, "status cleaned");
         fx.check(fx.value("SELECT count(*) FROM solo_enhance_blessing WHERE instance_id=?", bladeId) == 0, "blessing cleaned");
         fx.check(fx.value("SELECT count(*) FROM economy_enhance_pity WHERE instance_id=?", bladeId) == 0, "pity cleaned");
-        fx.check(fx.value("SELECT count(*) FROM character_item_enchants WHERE inventory_id=?", bladeId) == 0, "enchants cleaned");
-        fx.check(fx.value("SELECT count(*) FROM p12_item_jewel_sockets WHERE character_id=1 AND item_row_id=?", bladeId) == 0, "jewel sockets cleaned");
-        fx.check(fx.value("SELECT count(*) FROM p12_item_star_engrave WHERE character_id=1 AND item_row_id=?", bladeId) == 0, "star engrave cleaned");
-        fx.check(fx.value("SELECT count(*) FROM p12_item_star_engrave_pieces WHERE character_id=1 AND item_row_id=?", bladeId) == 0, "star engrave pieces cleaned");
-        fx.check(fx.value("SELECT count(*) FROM p12_base_status_state WHERE character_id=1 AND instance_id=?", bladeId) == 0, "base status cleaned");
-        fx.check(fx.value("SELECT count(*) FROM p12_dice_reforge_state WHERE character_id=1 AND instance_id=?", bladeId) == 0, "dice reforge cleaned");
         fx.check(fx.value(JOURNAL + " WHERE reason_opcode=0xFA1F") == 8, "exact 8 JOURNAL rows for 2-slot buyback sale");
         fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key LIKE 'town-full:sell:%'") == 1, "full-stack batch sale ticket key recorded");
         fx.check(fx.value("SELECT count(*) FROM economy_ledger_tx WHERE reason_opcode=0xFA1F AND request_key LIKE 'town-partial:sell:%'") == 1, "partial-stack batch sale ticket key recorded");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale WHERE owner=1 AND vendor=?", VENDOR) == 2, "2 buyback rows saved");
+        fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale s JOIN track2_merchant_preview p ON p.sale=s.id WHERE s.owner=1 AND s.vendor=?", VENDOR) == 2, "2 paired track2_merchant_preview rows saved");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_dye") == 2, "2 buyback dye rows saved");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_pity") == 1, "1 buyback pity row saved");
         fx.check(fx.value("SELECT count(*) FROM track2_merchant_status") == 1, "1 buyback status row saved");
@@ -114,7 +113,7 @@ public final class P12TownConvenienceBatchSellRegression {
           new Database(
               fx.directory.resolve("fixture.db").toString(), SoloBalance.from(new Properties()));
           Connection conn = reopenedDb.open()) {
-        Session relogin = makeOnlineSession("case1-relogin", reloginCh, 1);
+        Session relogin = makeOnlineSession(null, "case1-relogin", reloginCh, 1);
         fx.check(relogin.characterId() == 1, "relogin session bound to character 1");
         var buyBack = new BuyBackService(reopenedDb);
         List<BuyBackService.Offer> offers = buyBack.list(1L, VENDOR);
@@ -166,7 +165,7 @@ public final class P12TownConvenienceBatchSellRegression {
       var ch = new EmbeddedChannel();
       String prev = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
       try (var ctx = openGameContext(fx.directory, fx.db)) {
-        Session online = makeOnlineSession("case2", ch, 1);
+        Session online = makeOnlineSession(ctx, "case2", ch, 1);
         System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
         Map<String, Object> overrides = new HashMap<>();
         var stateDao = new P12WaveStateDao(fx.db);
@@ -214,7 +213,7 @@ public final class P12TownConvenienceBatchSellRegression {
       );
       var ch = new EmbeddedChannel();
       try (var ctx = openGameContext(fx.directory, fx.db)) {
-        Session online = makeOnlineSession("case3", ch, 1);
+        Session online = makeOnlineSession(ctx, "case3", ch, 1);
         for (int[][] batch : invalidBatches) {
           assertRejectedNoMutation(fx, ctx, ch, online, buildBatchSell(vendorHash, batch), 1_000_000L);
         }
@@ -274,6 +273,186 @@ public final class P12TownConvenienceBatchSellRegression {
     }
   }
 
+  private static int verifyCase5UnsnapshottedExtendedGrowthTablesFailClosed() throws Exception {
+    String[] tables = {
+      "character_item_enchants",
+      "p12_item_jewel_sockets",
+      "p12_item_star_engrave",
+      "p12_item_star_engrave_pieces",
+      "p12_base_status_state",
+      "p12_dice_reforge_state",
+      "p12_equipment_given_name"
+    };
+    int checks = 0;
+    for (int i = 0; i < tables.length; i++) {
+      checks += verifySingleUnsnapshottedTableBlocksBatch(tables[i], 8500L + i);
+    }
+    return checks;
+  }
+
+  private static int verifySingleUnsnapshottedTableBlocksBatch(String table, long serial)
+      throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareFullBuyBackSchema(fx);
+      fx.exec("UPDATE ItemInfo SET SellPrice=1200, CanSellTotheShop='true' WHERE row_id=3");
+      fx.exec(
+          "CREATE TABLE IF NOT EXISTS p12_equipment_given_name("
+              + "character_id INTEGER NOT NULL, item_serial INTEGER NOT NULL, "
+              + "given_name TEXT NOT NULL, updated_at INTEGER NOT NULL, "
+              + "PRIMARY KEY(character_id, item_serial))");
+      long potionId = fx.insert(1, 1, 0, serial + 100L, 2, 5);
+      long bladeId = fx.insert(1, 0, 0, serial, 3, 1);
+      seedExtendedTableRow(fx, table, bladeId, serial);
+
+      var ch = new EmbeddedChannel();
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        Session online = makeOnlineSession(ctx, "case5-" + table, ch, 1);
+        byte[] body = buildBatchSell(ItemHash.of(VENDOR), new int[][] {{1, 0, 2}, {0, 0, 1}});
+        drainPackets(ch);
+        P12WaveRouter.tryHandle(
+            ctx, online, LedgerFixture.signed(P12InventoryTransformService.OP_SHOP_SELL_ITEMS, body));
+        fx.check(drainPackets(ch).isEmpty(), table + ": rejected batch emits no sync packets");
+        fx.wallet(1, 1_000_000L, 10_000L);
+        fx.check(
+            fx.value("SELECT count(*) FROM character_inventory WHERE id=?", bladeId) == 1,
+            table + ": blade row preserved");
+        fx.check(
+            fx.value("SELECT stack_count FROM character_inventory WHERE id=?", potionId) == 5,
+            table + ": potion stack rolled back to 5");
+        fx.check(fx.value("SELECT count(*) FROM " + table) == 1, table + ": extended row preserved");
+        fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale") == 0, table + ": 0 sale tickets");
+        fx.check(
+            fx.value("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='track2_merchant_preview'")
+                    == 0
+                || fx.value("SELECT count(*) FROM track2_merchant_preview") == 0,
+            table + ": 0 preview rows");
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+        ch.finishAndReleaseAll();
+      }
+      return fx.checks();
+    }
+  }
+
+  private static void seedExtendedTableRow(LedgerFixture fx, String table, long bladeId, long serial)
+      throws Exception {
+    switch (table) {
+      case "character_item_enchants" ->
+          fx.exec(
+              "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,scroll_item_id,stat_key,stat_value,applied_at) VALUES (1,?,0,'ENC_1','SCR_1','ATK',20.0,1000)",
+              bladeId);
+      case "p12_item_jewel_sockets" ->
+          fx.exec(
+              "INSERT INTO p12_item_jewel_sockets(character_id,item_row_id,socket_count,primary_socket_shape_id,secondary_socket_shape_id,primary_jewel_id,secondary_jewel_id,updated_at) VALUES (1,?,1,'ROUND','','JEWEL_A','',1000)",
+              bladeId);
+      case "p12_item_star_engrave" ->
+          fx.exec(
+              "INSERT INTO p12_item_star_engrave(character_id,item_row_id,star_level,updated_at) VALUES (1,?,5,1000)",
+              bladeId);
+      case "p12_item_star_engrave_pieces" ->
+          fx.exec(
+              "INSERT INTO p12_item_star_engrave_pieces(character_id,item_row_id,piece_slot,active,attempt_count,updated_at) VALUES (1,?,0,1,3,1000)",
+              bladeId);
+      case "p12_base_status_state" ->
+          fx.exec(
+              "INSERT INTO p12_base_status_state(character_id,instance_id,base_status_id,current_value,increase_steps,override_count,block_expiration_ms,updated_at) VALUES (1,?,'BASE_ATK',150.0,2,1,0,1000)",
+              bladeId);
+      case "p12_dice_reforge_state" ->
+          fx.exec(
+              "INSERT INTO p12_dice_reforge_state(character_id,instance_id,option_slot,event_option_id,reforge_count,updated_at) VALUES (1,?,0,'OPT_CRIT',2,1000)",
+              bladeId);
+      case "p12_equipment_given_name" ->
+          fx.exec(
+              "INSERT INTO p12_equipment_given_name(character_id,item_serial,given_name,updated_at) VALUES (1,?,'Excalibur',1000)",
+              serial);
+      default -> throw new IllegalArgumentException("Unknown table: " + table);
+    }
+  }
+
+  private static int verifyCase6PartialStackSyncRemainingCount() throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareFullBuyBackSchema(fx);
+      fx.insert(1, 1, 2, 8601L, 2, 5);
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        var stateDao = new P12WaveStateDao(fx.db);
+        var res =
+            P12TownConvenienceService.sellInventoryItemsAtomic(
+                stateDao, 1, List.of(new P12StockSaveBridge.SellItemRequest(1, 2, 2)), VENDOR, true);
+        fx.check(res.applied(), "case6 partial stack sale committed");
+        fx.check(res.syncedSlots().size() == 1, "case6 1 synced slot");
+        P12StockSaveBridge.InventorySlotSync sync = res.syncedSlots().get(0);
+        fx.check(sync.tab() == 1 && sync.slot() == 2, "case6 slot coordinates match");
+        fx.check(sync.acquiredDelta() == 3, "case6 InventorySlotSync remainingCount == 3");
+        fx.check(
+            fx.value("SELECT stack_count FROM character_inventory WHERE character_id=1 AND tab=1 AND slot_index=2")
+                == 3,
+            "case6 DB stack_count == 3");
+        fx.check(
+            fx.value("SELECT count(*) FROM track2_merchant_sale s JOIN track2_merchant_preview p ON p.sale=s.id")
+                == 1,
+            "case6 partial stack paired sale+preview written");
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      }
+      return fx.checks();
+    }
+  }
+
+  private static int verifyCase7ConcurrentDualRequestReplayNoDoubleGoldOrPreview()
+      throws Exception {
+    try (var fx = new LedgerFixture()) {
+      prepareFullBuyBackSchema(fx);
+      fx.exec("UPDATE ItemInfo SET SellPrice=1200, CanSellTotheShop='true' WHERE row_id=3");
+      fx.insert(1, 0, 0, 8701L, 3, 1);
+      ExecutorService pool = Executors.newFixedThreadPool(2);
+      try (var ctx = openGameContext(fx.directory, fx.db)) {
+        var stateDao = new P12WaveStateDao(fx.db);
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        AtomicInteger committed = new AtomicInteger();
+        AtomicInteger rejected = new AtomicInteger();
+        List<Future<?>> futures = new ArrayList<>(2);
+        for (int i = 0; i < 2; i++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    try {
+                      barrier.await(5, TimeUnit.SECONDS);
+                      var res =
+                          P12TownConvenienceService.sellInventoryItemsAtomic(
+                              stateDao,
+                              1,
+                              List.of(new P12StockSaveBridge.SellItemRequest(0, 0, 1)),
+                              VENDOR,
+                              true);
+                      if (res.applied()) {
+                        committed.incrementAndGet();
+                      } else if (res.rejected()) {
+                        rejected.incrementAndGet();
+                      }
+                    } catch (Exception ex) {
+                      throw new RuntimeException(ex);
+                    }
+                  }));
+        }
+        for (Future<?> f : futures) {
+          f.get(10, TimeUnit.SECONDS);
+        }
+        fx.check(committed.get() == 1, "case7 exactly 1 concurrent sale committed");
+        fx.check(rejected.get() == 1, "case7 exactly 1 concurrent replay rejected");
+        fx.wallet(1, 1_001_200L, 10_000L);
+        fx.check(fx.value("SELECT count(*) FROM track2_merchant_sale") == 1, "case7 exactly 1 sale ticket");
+        fx.check(fx.value("SELECT count(*) FROM track2_merchant_preview") == 1, "case7 exactly 1 preview row");
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      } finally {
+        pool.shutdownNow();
+        P12WaveRouter.shutdownBatchEngine(fx.db);
+      }
+      return fx.checks();
+    }
+  }
+
   private static void assertRejectedNoMutation(
       LedgerFixture fx, GameContext ctx, EmbeddedChannel ch, Session online, byte[] body, long expectedGold)
       throws Exception {
@@ -302,12 +481,15 @@ public final class P12TownConvenienceBatchSellRegression {
       fx.exec("ALTER TABLE game_character ADD COLUMN " + col + " INTEGER DEFAULT 0");
     }
     fx.exec("UPDATE game_character SET level=60, class_id=1 WHERE id=1");
+    fx.exec("INSERT OR IGNORE INTO account(id,login,password_hash) VALUES (101,'LedgerAlice','')");
     fx.exec("ALTER TABLE character_inventory ADD COLUMN created_at TEXT DEFAULT '2026-01-01'");
     fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_MaxDurability REAL DEFAULT 100.0");
     fx.exec("ALTER TABLE ItemInfo ADD COLUMN src_file TEXT DEFAULT 'Item.xml'");
     fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT");
     fx.exec("ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value TEXT");
     fx.exec("CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
+    fx.exec("CREATE TABLE IF NOT EXISTS equipment_level_status(level INTEGER, status_key TEXT, factor REAL)");
+    fx.exec("CREATE TABLE IF NOT EXISTS item_status_by_level(level INTEGER, attack_power REAL)");
     fx.exec("CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER, kind TEXT, status_key TEXT, value REAL, source TEXT)");
     fx.exec("CREATE TABLE IF NOT EXISTS p3_dye(instance INTEGER NOT NULL REFERENCES character_inventory(id) ON DELETE CASCADE, channel INTEGER NOT NULL, color INTEGER NOT NULL, PRIMARY KEY(instance,channel))");
     fx.exec("CREATE TABLE IF NOT EXISTS economy_enhance_pity(instance_id INTEGER PRIMARY KEY, item_uid INTEGER NOT NULL, level INTEGER NOT NULL, misses INTEGER NOT NULL)");
@@ -328,7 +510,8 @@ public final class P12TownConvenienceBatchSellRegression {
     fx.exec("INSERT INTO FixedNpcInfo(row_id,Id,Shop_table,Shop_row_id) VALUES (1,'Gilbert','ShopInfo',1)");
   }
 
-  private static Session makeOnlineSession(String id, EmbeddedChannel ch, int characterId) {
+  private static Session makeOnlineSession(
+      GameContext ctx, String id, EmbeddedChannel ch, int characterId) {
     Session online = new Session(id, ch, Stage.GAME);
     online.account("LedgerAlice");
     online.accountId(101L);
@@ -337,6 +520,10 @@ public final class P12TownConvenienceBatchSellRegression {
     online.villageEntry(true);
     online.combatPlayerHp(100.0);
     online.questNpc(10, VENDOR);
+    if (ctx != null) {
+      ctx.sessions().add(online);
+      ctx.sessions().claimAccountOwnership(online);
+    }
     return online;
   }
 
