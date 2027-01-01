@@ -68,7 +68,7 @@ public final class BalanceProfileFiles {
 
     String fileProp = System.getProperty("singleplayer.rebalance.phase4.profile.file", "").trim();
     if (!fileProp.isEmpty()) {
-      return loadStrict(Path.of(fileProp));
+      return loadStrictInternal(Path.of(fileProp), true);
     }
     String enabledProp = System.getProperty(ENABLED_KEY);
     if (enabledProp != null
@@ -81,46 +81,110 @@ public final class BalanceProfileFiles {
   }
 
   public static SingleplayerBalanceProfile loadStrict(Path path) throws IOException {
+    return loadStrictInternal(path, false);
+  }
+
+  private static SingleplayerBalanceProfile loadStrictInternal(Path path, boolean publishCache)
+      throws IOException {
     Objects.requireNonNull(path, "path");
-    BasicFileAttributes attrs =
-        Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-    if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
-      throw new IOException("Non-regular or symlink Phase 4 profile file: " + path);
+    Path normalized = path.toAbsolutePath().normalize();
+    BasicFileAttributes attrs = validateRegularNoSymlinkPath(path, normalized);
+    byte[] bytes = readBoundedBytes(normalized);
+    SingleplayerBalanceProfile parsed = parseProfileBytes(bytes);
+    if (publishCache) {
+      long mtime = attrs.lastModifiedTime().toMillis();
+      HOT_CACHE.set(new CachedFile(normalized, mtime, bytes.length, System.nanoTime(), parsed));
     }
-    return parseProfileBytes(readBoundedBytes(path));
+    return parsed;
   }
 
   private static SingleplayerBalanceProfile loadHot(Path path) {
+    Path normalized = path.toAbsolutePath().normalize();
     long now = System.nanoTime();
     CachedFile prev = HOT_CACHE.get();
-    if (prev != null && prev.path.equals(path) && (now - prev.checkedNanos) < 1_000_000_000L) {
+    if (prev != null && prev.path.equals(normalized) && (now - prev.checkedNanos) < 1_000_000_000L) {
       return prev.profile;
     }
     try {
-      BasicFileAttributes attrs =
-          Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-      if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
-        log.warn("[balance] Ignored non-regular or symlink Phase 4 profile file {}", path);
-        return prev != null && prev.path.equals(path) ? prev.profile : null;
-      }
-
+      BasicFileAttributes attrs = validateRegularNoSymlinkPath(path, normalized);
       long mtime = attrs.lastModifiedTime().toMillis();
       long attrSize = attrs.size();
       if (prev != null
-          && prev.path.equals(path)
+          && prev.path.equals(normalized)
           && prev.mtimeMillis == mtime
           && prev.size == attrSize) {
-        HOT_CACHE.set(new CachedFile(path, mtime, attrSize, now, prev.profile));
+        HOT_CACHE.set(new CachedFile(normalized, mtime, attrSize, now, prev.profile));
         return prev.profile;
       }
 
-      byte[] bytes = readBoundedBytes(path);
+      byte[] bytes = readBoundedBytes(normalized);
       SingleplayerBalanceProfile parsed = parseProfileBytes(bytes);
-      HOT_CACHE.set(new CachedFile(path, mtime, bytes.length, now, parsed));
+      HOT_CACHE.set(new CachedFile(normalized, mtime, bytes.length, now, parsed));
       return parsed;
     } catch (Exception bad) {
       log.warn("[balance] Ignored invalid Phase 4 profile file {}: {}", path, bad.getMessage());
-      return prev != null && prev.path.equals(path) ? prev.profile : null;
+      return prev != null && prev.path.equals(normalized) ? prev.profile : null;
+    }
+  }
+
+  private static BasicFileAttributes validateRegularNoSymlinkPath(Path rawPath, Path normalized)
+      throws IOException {
+    Path trustedBase = resolveTrustedBase(rawPath, normalized);
+    Path rawAbs = rawPath.toAbsolutePath();
+    if (rawAbs.startsWith(trustedBase) && rawAbs.getNameCount() > trustedBase.getNameCount()) {
+      rejectSymlinkSegments(
+          trustedBase, rawAbs.subpath(trustedBase.getNameCount(), rawAbs.getNameCount()));
+    }
+    if (normalized.getNameCount() > trustedBase.getNameCount()) {
+      rejectSymlinkSegments(
+          trustedBase, normalized.subpath(trustedBase.getNameCount(), normalized.getNameCount()));
+    }
+    BasicFileAttributes attrs =
+        Files.readAttributes(normalized, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+    if (!attrs.isRegularFile() || attrs.isSymbolicLink()) {
+      throw new IOException("Non-regular or symlink Phase 4 profile file: " + rawPath);
+    }
+    Path expectedReal =
+        normalized.equals(trustedBase)
+            ? trustedBase.toRealPath()
+            : trustedBase.toRealPath().resolve(trustedBase.relativize(normalized));
+    if (!normalized.toRealPath().equals(expectedReal)) {
+      throw new IOException("Symlink component detected in Phase 4 profile path: " + rawPath);
+    }
+    return attrs;
+  }
+
+  private static Path resolveTrustedBase(Path rawPath, Path normalized) {
+    if (!rawPath.isAbsolute()) {
+      Path cwd = Path.of("").toAbsolutePath().normalize();
+      if (normalized.startsWith(cwd)) {
+        return cwd;
+      }
+    }
+    String tmpDir = System.getProperty("java.io.tmpdir", "").trim();
+    if (!tmpDir.isEmpty()) {
+      Path tempRoot = Path.of(tmpDir).toAbsolutePath().normalize();
+      if (normalized.startsWith(tempRoot)) {
+        return tempRoot;
+      }
+    }
+    Path root = normalized.getRoot();
+    return root != null ? root : normalized;
+  }
+
+  private static void rejectSymlinkSegments(Path base, Path relative) throws IOException {
+    Path cursor = base;
+    for (Path segment : relative) {
+      String text = segment.toString();
+      cursor = cursor.resolve(segment);
+      if (text.isEmpty() || ".".equals(text) || "..".equals(text)) {
+        continue;
+      }
+      BasicFileAttributes attrs =
+          Files.readAttributes(cursor, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+      if (attrs.isSymbolicLink()) {
+        throw new IOException("Symlink component detected in Phase 4 profile path: " + cursor);
+      }
     }
   }
 

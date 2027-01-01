@@ -9,6 +9,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
@@ -19,6 +21,7 @@ import org.jfzr.balance.SingleplayerBalanceProfile.DifficultyScale;
 import org.jfzr.balance.SingleplayerBalanceProfile.EconomyFeesBps;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.balance.WorldTuning;
+import org.jfzr.config.ServerConfig;
 
 public final class L127BalanceProfileValidationTest {
   private static final String FILE_PROP = "singleplayer.rebalance.phase4.profile.file";
@@ -72,6 +75,9 @@ public final class L127BalanceProfileValidationTest {
       verifyDifficultyKeyNormalization();
       verifyScaleFeeBoundsAndOverflow();
       verifyStrictColdStartLoading(tempDir);
+      verifyParentSymlinkRejected(tempDir);
+      verifyServerConfigStartupFailClosed(tempDir);
+      verifyColdStartHotFallback(tempDir);
       System.out.println("PASS L127BalanceProfileValidationTest checks=" + checks);
     } finally {
       System.clearProperty(FILE_PROP);
@@ -248,10 +254,9 @@ public final class L127BalanceProfileValidationTest {
     require(
         fees.scaleFee(1_000_000_000_000_000L, 20_000) == 2_000_000_000_000_000L,
         "大额费用不因中间乘法误溢出");
-    requireThrows(
-        ArithmeticException.class,
-        () -> fees.scaleFee(Long.MAX_VALUE, 50_000),
-        "真实超出 Long.MAX_VALUE 应抛 ArithmeticException");
+    require(
+        fees.scaleFee(Long.MAX_VALUE, 50_000) == Long.MAX_VALUE,
+        "真实超出 Long.MAX_VALUE 应饱和截断至 Long.MAX_VALUE");
   }
 
   private static void verifyStrictColdStartLoading(Path tempDir) throws Exception {
@@ -344,6 +349,137 @@ public final class L127BalanceProfileValidationTest {
           IllegalArgumentException.class,
           () -> BalanceProfileFiles.resolveStrict(solo),
           "resolveStrict 遇到损坏文件必须确定性抛出而非回退 DEFAULT_PHASE4");
+    } finally {
+      System.clearProperty(FILE_PROP);
+    }
+  }
+
+  private static void verifyParentSymlinkRejected(Path tempDir) throws Exception {
+    Path realDir = tempDir.resolve("real_dir");
+    Files.createDirectories(realDir);
+    Path targetFile = realDir.resolve("custom.properties");
+    Files.writeString(
+        targetFile,
+        """
+        phase4.profile.version=1
+        singleplayer.rebalance.phase4.enabled=true
+        singleplayer.rebalance.phase4.armor.cap=0.72
+        """,
+        StandardCharsets.UTF_8);
+
+    Path dirLink = tempDir.resolve("dir_link");
+    Files.createSymbolicLink(dirLink, realDir);
+    Path viaParentLink = dirLink.resolve("custom.properties");
+
+    requireThrows(
+        IOException.class,
+        () -> BalanceProfileFiles.loadStrict(viaParentLink),
+        "loadStrict 必须拦截父目录符号链接");
+
+    Path viaTraversalLink = dirLink.resolve("..").resolve("real_dir").resolve("custom.properties");
+    requireThrows(
+        IOException.class,
+        () -> BalanceProfileFiles.loadStrict(viaTraversalLink),
+        "loadStrict 必须拦截含 .. 的父目录符号链接路径");
+
+    SoloBalance solo = SoloBalance.from(new Properties());
+    System.setProperty(FILE_PROP, viaParentLink.toString());
+    try {
+      SingleplayerBalanceProfile resolved = SingleplayerBalanceProfile.resolve(solo);
+      require(
+          Math.abs(resolved.armorReductionCap() - 0.72) > 1e-6,
+          "resolve 不得加载经由父目录符号链接指向的外部档位");
+    } finally {
+      System.clearProperty(FILE_PROP);
+    }
+  }
+
+  private static void verifyServerConfigStartupFailClosed(Path tempDir) throws Exception {
+    System.clearProperty(FILE_PROP);
+    ServerConfig defaultConfig = ServerConfig.load();
+    require(defaultConfig.soloBalance() != null, "未配置外部档位时 ServerConfig.load 应正常返回");
+
+    Path nanFile = tempDir.resolve("nan-armor.properties");
+    Files.writeString(
+        nanFile,
+        """
+        phase4.profile.version=1
+        singleplayer.rebalance.phase4.enabled=true
+        singleplayer.rebalance.phase4.armor.cap=NaN
+        """,
+        StandardCharsets.UTF_8);
+    System.setProperty(FILE_PROP, nanFile.toString());
+    try {
+      requireThrows(
+          IllegalArgumentException.class,
+          ServerConfig::load,
+          "armor.cap=NaN 时 ServerConfig.load 必须启动即抛出异常");
+    } finally {
+      System.clearProperty(FILE_PROP);
+    }
+
+    Path missingFile = tempDir.resolve("startup-missing.properties");
+    System.setProperty(FILE_PROP, missingFile.toString());
+    try {
+      requireThrows(
+          IllegalStateException.class,
+          ServerConfig::load,
+          "外部档位缺失时 ServerConfig.load 必须启动即抛出异常");
+    } finally {
+      System.clearProperty(FILE_PROP);
+    }
+
+    System.setProperty(SOLO_ENABLED_PROP, "false");
+    System.setProperty(FILE_PROP, nanFile.toString());
+    try {
+      ServerConfig disabledConfig = ServerConfig.load();
+      require(!disabledConfig.soloBalance().enabled(), "singleplayer.rebalance.enabled=false 应保持原有默认行为");
+    } finally {
+      System.clearProperty(SOLO_ENABLED_PROP);
+      System.clearProperty(FILE_PROP);
+    }
+  }
+
+  private static void verifyColdStartHotFallback(Path tempDir) throws Exception {
+    Path coldStartFile = tempDir.resolve("cold-start-valid.properties");
+    long baseTime = System.currentTimeMillis();
+    Files.writeString(
+        coldStartFile,
+        """
+        phase4.profile.version=1
+        singleplayer.rebalance.phase4.enabled=true
+        singleplayer.rebalance.phase4.armor.cap=0.74
+        """,
+        StandardCharsets.UTF_8);
+    Files.setLastModifiedTime(coldStartFile, FileTime.from(Instant.ofEpochMilli(baseTime)));
+
+    System.setProperty(FILE_PROP, coldStartFile.toString());
+    try {
+      ServerConfig loadedConfig = ServerConfig.load();
+      SingleplayerBalanceProfile initial =
+          SingleplayerBalanceProfile.resolve(loadedConfig.soloBalance());
+      require(initial.active(), "冷启动合法档位应激活");
+      requireClose(initial.armorReductionCap(), 0.74, "冷启动合法档位 armor.cap 应生效");
+
+      Thread.sleep(1_100L);
+      Files.writeString(
+          coldStartFile,
+          """
+          phase4.profile.version=1
+          singleplayer.rebalance.phase4.enabled=true
+          singleplayer.rebalance.phase4.armor.cap=NaN
+          """,
+          StandardCharsets.UTF_8);
+      Files.setLastModifiedTime(
+          coldStartFile, FileTime.from(Instant.ofEpochMilli(baseTime + 2_000L)));
+
+      SingleplayerBalanceProfile afterCorrupt =
+          SingleplayerBalanceProfile.resolve(loadedConfig.soloBalance());
+      require(afterCorrupt.active(), "运行期破坏文件后应继续保留冷启动有效快照");
+      requireClose(
+          afterCorrupt.armorReductionCap(),
+          0.74,
+          "运行期破坏文件后不得回退 DEFAULT_PHASE4，而应保留冷启动 armor.cap=0.74");
     } finally {
       System.clearProperty(FILE_PROP);
     }
