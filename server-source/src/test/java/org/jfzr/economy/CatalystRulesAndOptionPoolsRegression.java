@@ -127,6 +127,7 @@ public final class CatalystRulesAndOptionPoolsRegression {
           session.playerSerial(101);
           session.villageEntry(true);
           session.combatPlayerHp(1000);
+          ctx.sessions().claimAccountOwnership(session);
 
           // 槽位 0 为过期催化剂(stack=2)，槽位 1 为有效催化剂(stack=1, Grade(1,5) Lv(50,70))
           Packet reqPkt = buildReidentifyPacket("Cat_Limited_01", 0, 0);

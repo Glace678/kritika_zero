@@ -1856,6 +1856,9 @@ public final class PhaseDEconomyRegression {
       var alice = gameSession(chA, "alice", 1L, 1);
       var bob = gameSession(chB, "bob", 2L, 2);
       var carol = gameSession(chC, "carol", 3L, 3);
+      ctx.sessions().claimAccountOwnership(alice);
+      ctx.sessions().claimAccountOwnership(bob);
+      ctx.sessions().claimAccountOwnership(carol);
       var anon = new Session("anon", chAnon, Stage.GAME);
       runVanillaMailLifecycle(ctx, mailDb, alice, bob, carol, anon, chA, chB, chC, chAnon);
     } finally {

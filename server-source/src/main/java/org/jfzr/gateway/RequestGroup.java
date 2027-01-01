@@ -136,7 +136,7 @@ public final class RequestGroup {
       if (binding == null) {
         return false;
       }
-      if (!passesSecurityGates(binding, session, packet, op)) {
+      if (!passesSecurityGates(context, binding, session, packet, op)) {
         return false;
       }
       return executeIsolated(binding, context, session, packet);
@@ -225,22 +225,56 @@ public final class RequestGroup {
       return soloBinding;
     }
 
-    private boolean passesSecurityGates(Binding binding, Session session, Packet packet, int op) {
+    private boolean passesSecurityGates(
+        GameContext context, Binding binding, Session session, Packet packet, int op) {
       if (session.isRevoked()) {
         auditDenied("session_revoked", binding, session, packet);
+        return false;
+      }
+      if (session.shutdownRequested()) {
+        auditDenied("session_shutdown_requested", binding, session, packet);
+        return false;
+      }
+      var sessions = context.sessions();
+      if (sessions == null || !sessions.isActiveAccountOwner(session)) {
+        auditDenied("not_active_account_owner", binding, session, packet);
+        return false;
+      }
+      if (session.secondPasswordRequired()
+          && !session.secondPasswordAuthenticated()
+          && !isAllowedBeforeSecondPassword(binding.domain(), op)) {
+        auditDenied("second_password_required", binding, session, packet);
         return false;
       }
       if (!isPreCharacterAllowed(binding.domain(), op) && session.characterId() <= 0) {
         auditDenied("character_required", binding, session, packet);
         return false;
       }
-      var gate = session.gate();
-      if (gate != null && gate.isOpen() && !isAllowedDuringLoading(op)) {
-        auditDenied("loading_gate_open", binding, session, packet);
+      if (!passesLoadingGate(binding, session, packet, op)) {
         return false;
       }
       if (!binding.policy().allows(session)) {
         auditDenied("scene_policy_denied", binding, session, packet);
+        return false;
+      }
+      return true;
+    }
+
+    private boolean passesLoadingGate(Binding binding, Session session, Packet packet, int op) {
+      var gate = session.gate();
+      if (gate == null) {
+        return true;
+      }
+      if (gate.overflowed()) {
+        auditDenied("loading_gate_overflowed", binding, session, packet);
+        return false;
+      }
+      if (gate.expired()) {
+        auditDenied("loading_gate_expired", binding, session, packet);
+        return false;
+      }
+      if (gate.isOpen() && !isAllowedDuringLoading(op)) {
+        auditDenied("loading_gate_open", binding, session, packet);
         return false;
       }
       return true;
@@ -286,6 +320,10 @@ public final class RequestGroup {
     }
 
     private static boolean isPreCharacterAllowed(String domain, int opcode) {
+      return opcode == OP_ACCOUNT_OPTION_QUERY && "gateway.settings".equals(domain);
+    }
+
+    private static boolean isAllowedBeforeSecondPassword(String domain, int opcode) {
       return opcode == OP_ACCOUNT_OPTION_QUERY && "gateway.settings".equals(domain);
     }
 

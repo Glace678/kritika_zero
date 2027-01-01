@@ -404,6 +404,7 @@ public final class EnchantRouterWireRegression {
     session.playerSerial(charId);
     session.villageEntry(true);
     session.combatPlayerHp(1000);
+    ctx.sessions().claimAccountOwnership(session);
     return session;
   }
 

@@ -341,6 +341,7 @@ public final class L064_EnhanceEnchantFuzzTest {
     session.playerSerial(101);
     session.villageEntry(true);
     session.combatPlayerHp(1000);
+    ctx.sessions().claimAccountOwnership(session);
     return session;
   }
 
