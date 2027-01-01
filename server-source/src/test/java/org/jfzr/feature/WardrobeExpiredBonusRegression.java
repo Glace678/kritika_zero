@@ -53,7 +53,7 @@ public final class WardrobeExpiredBonusRegression {
 
       try (var conn = db.open()) {
         var worn = Phase3Gear.worn(db, 1L);
-        require(worn.size() == 2, "Phase3Gear.worn still returns raw rows");
+        require(worn.isEmpty(), "Phase3Gear.worn filters expired avatar and pet rows");
         require(Phase3Gear.bonuses(conn, worn).isEmpty(), "Phase3Gear.bonuses returns empty map");
       }
     }
