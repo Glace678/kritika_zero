@@ -7,6 +7,7 @@ package org.jfzr.pvp;
 import io.netty.channel.Channel;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,6 +28,8 @@ import org.jfzr.pvp.arena.PvpWirePayloads;
 import org.jfzr.session.Session;
 
 final class PvpPacketHandler {
+  private static final float MAX_SLOW_DESTROY_RATIO = 10.0F;
+
   private PvpPacketHandler() {}
 
   static void handle(
@@ -47,6 +50,9 @@ final class PvpPacketHandler {
       return;
     }
     if (handleMatchOps(dao, characterId, name, op, overrides)) {
+      return;
+    }
+    if (handleInMatchActionOps(dao, characterId, op, packet, overrides)) {
       return;
     }
     if (handleTournamentOps(dao, characterId, name, op, overrides)) {
@@ -410,6 +416,56 @@ final class PvpPacketHandler {
     return false;
   }
 
+  private static boolean handleInMatchActionOps(
+      P12WaveStateDao dao, int characterId, int op, Packet packet, Map<String, Object> overrides) {
+    if (op == PvpMatchService.OP_CREATE_PVP_ITEM) {
+      boolean allowed = isPlayingParticipant(dao, characterId);
+      overrides.put("Result", allowed ? 0 : 1);
+      return true;
+    }
+    if (op == PvpMatchService.OP_SLOW_DESTROY) {
+      boolean allowed = isPlayingParticipant(dao, characterId)
+          && isValidSlowDestroyPayload(packet.body());
+      overrides.put("Result", allowed ? 0 : 1);
+      return true;
+    }
+    return false;
+  }
+
+  private static boolean isPlayingParticipant(P12WaveStateDao dao, int characterId) {
+    if (dao == null || characterId <= 0) {
+      return false;
+    }
+    try (Connection conn = dao.database().open()) {
+      if (!PvpMatchService.hasTable(conn, "pvp_room")
+          || !PvpMatchService.hasTable(conn, "pvp_room_member")) {
+        return false;
+      }
+      String sql = "SELECT 1 FROM pvp_room r "
+          + "JOIN pvp_room_member m ON m.room_serial=r.room_serial "
+          + "WHERE m.character_id=? AND m.list_type=0 AND r.state='PLAYING' LIMIT 1";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setInt(1, characterId);
+        try (ResultSet rs = ps.executeQuery()) {
+          return rs.next();
+        }
+      }
+    } catch (SQLException failure) {
+      throw new IllegalStateException("Failed to verify playing PvP participant", failure);
+    }
+  }
+
+  private static boolean isValidSlowDestroyPayload(byte[] body) {
+    if (body == null || body.length == 0) {
+      return true;
+    }
+    if (body.length < 4) {
+      return false;
+    }
+    float ratio = Float.intBitsToFloat((int) new PacketReader(body).u32());
+    return Float.isFinite(ratio) && ratio >= 0.0F && ratio <= MAX_SLOW_DESTROY_RATIO;
+  }
+
   private static boolean handleTournamentOps(
       P12WaveStateDao dao, int characterId, String name, int op, Map<String, Object> overrides) {
     int season = PvpMatchService.activeSeasonId(dao);
@@ -539,7 +595,7 @@ final class PvpPacketHandler {
       overrides.put("Result", 0);
       return;
     }
-    overrides.put("Result", 0);
+    overrides.put("Result", 1);
   }
 
   private static boolean handleWatchAndEntryOps(
