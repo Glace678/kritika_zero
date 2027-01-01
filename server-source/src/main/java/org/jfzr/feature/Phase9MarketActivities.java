@@ -297,6 +297,9 @@ final class Phase9MarketActivities {
       throws SQLException {
     String tabCode = defaultTabCode(item);
     int fallbackTab = HomesteadInventoryBridge.resolveTabValue(connection, tabCode);
+    if (!InventoryTabIndex.isValidNamedTab(fallbackTab)) {
+      fallbackTab = InventoryTabIndex.ofStrict(tabCode);
+    }
     if (!TradeModels.tableExists(connection, "ItemInfo")) {
       return new MailItemMeta(0L, "LOW", 0.0, 9999, fallbackTab);
     }
@@ -312,8 +315,8 @@ final class Phase9MarketActivities {
         String rawTab = rs.getString(5);
         String resolvedCode = rawTab == null || rawTab.isBlank() ? tabCode : rawTab;
         int tab = HomesteadInventoryBridge.resolveTabValue(connection, resolvedCode);
-        if (tab < 0) {
-          tab = InventoryTabIndex.of(tabCode);
+        if (!InventoryTabIndex.isValidNamedTab(tab)) {
+          tab = InventoryTabIndex.ofStrict(tabCode);
         }
         return new MailItemMeta(rs.getLong(1), grade, rs.getDouble(3), maxStack, tab);
       }

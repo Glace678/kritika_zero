@@ -206,8 +206,8 @@ public final class EnchantService {
     if (characterId <= 0 || targetSlot < 0 || scrollSlot < 0 || rng == null) {
       throw new IllegalArgumentException("Invalid enchant slot request parameters");
     }
-    if (targetTab < 0 || targetTab >= InventoryTabIndex.TAB_COUNT
-        || scrollTab < 0 || scrollTab >= InventoryTabIndex.TAB_COUNT) {
+    if (!InventoryTabIndex.isValidNamedTab(targetTab)
+        || !InventoryTabIndex.isValidNamedTab(scrollTab)) {
       throw new IllegalArgumentException("Invalid enchant inventory tab");
     }
     if (enchantSlot < 0 || enchantSlot >= ALLOWED_EQUIP_ENCHANT_SLOTS) {

@@ -325,7 +325,7 @@ final class EnchantWireQueries {
         throw new IllegalArgumentException("Item has expired: " + inventoryId);
       }
     }
-    if (tab < 0 || tab >= InventoryTabIndex.TAB_COUNT) {
+    if (!InventoryTabIndex.isValidNamedTab(tab)) {
       throw new IllegalArgumentException("Invalid inventory tab: " + tab);
     }
     String normTab = inventoryTab == null ? "" : inventoryTab.trim().toUpperCase(Locale.ROOT);
