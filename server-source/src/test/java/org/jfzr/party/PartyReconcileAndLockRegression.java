@@ -553,6 +553,173 @@ public final class PartyReconcileAndLockRegression {
         "Alice received 0x79B2 on expired respondInvite");
   }
 
+  private record MazeFixture(
+      PartyRuntimeService parties,
+      Map<Integer, List<Packet>> rx,
+      AtomicLong clockNs,
+      AtomicInteger eligibilityChecks,
+      Session alice,
+      Session bob,
+      int partySerial) {}
+
+  private static MazeFixture makeMazeTwoMemberParty(
+      java.util.function.Function<Session, PartyRuntimeService.MemberMazeEligibility> eligibility) {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    AtomicLong clockNs = new AtomicLong(10_000_000_000L);
+    AtomicInteger eligibilityChecks = new AtomicInteger(0);
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        Map.of(30001, "ParallelMaze_Stage"),
+        makeSampleMazeConfig(),
+        null,
+        session -> {
+          eligibilityChecks.incrementAndGet();
+          return eligibility.apply(session);
+        },
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        clockNs::get,
+        System::currentTimeMillis);
+    Session alice = makeSession(sm, 1, "Alice", "TownA");
+    Session bob = makeSession(sm, 2, "Bob", "TownA");
+    int serial = parties
+        .createParty(alice, "MazeWait", "TownA", 30001, "ParallelMaze_Stage", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    rx.clear();
+    return new MazeFixture(parties, rx, clockNs, eligibilityChecks, alice, bob, serial);
+  }
+
+  private static PartyState.MutableParty inspectMutableParty(PartyRuntimeService parties, int serial) {
+    try {
+      var field = PartyRuntimeService.class.getDeclaredField("state");
+      field.setAccessible(true);
+      PartyState state = (PartyState) field.get(parties);
+      return state.parties.get(serial);
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError("无法读取 PartyState.parties", e);
+    }
+  }
+
+  private static void assertMazeLaunchedCleanly(MazeFixture f, String label) {
+    check(f.parties.dungeonSync().hasActiveRun(f.partySerial), label + ": 副本已启动");
+    check(!f.parties.getPartyInfo(f.partySerial).enterWaiting(), label + ": enterWaiting 已清空");
+    check(inspectMutableParty(f.parties, f.partySerial).enterWaitingEligibility.isEmpty(),
+        label + ": 开本后资格快照已清空");
+    check(f.eligibilityChecks.get() == 0, label + ": 二阶段复验不触发锁内外部资格查询");
+    var aliceOps = f.rx.getOrDefault(1, List.of());
+    check(aliceOps.stream().anyMatch(p -> p.opcode() == PartyModels.OP_S2C_COMPLETE_ENTER_WAITING),
+        label + ": 收到 OP_S2C_COMPLETE_ENTER_WAITING");
+    check(aliceOps.stream().noneMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        label + ": 未误发 OP_S2C_CANCEL_ENTER_WAITING");
+  }
+
+  /** 验证 requiredDps > 0 迷宫下，setReady / leave / kick 三条延迟开本路径复用首阶段快照且无锁内查询。 */
+  private static void testMazeEnterWaitingDeferredReadyKickAndLeaveLaunchWithSnapshot() {
+    var eligible = new PartyRuntimeService.MemberMazeEligibility(10_000L, 2);
+    // 1) 队员后置 setReady(true) 触发二次复验开本
+    MazeFixture fReady = makeMazeTwoMemberParty(s -> eligible);
+    check(fReady.parties.setReady(fReady.alice, true).status() == Status.OK, "Alice ready");
+    check(fReady.parties.startEnterWaiting(fReady.alice, 2).status() == Status.NOT_READY, "进入等待态");
+    check(inspectMutableParty(fReady.parties, fReady.partySerial).enterWaitingEligibility.size() == 2,
+        "首阶段资格快照缓存全员");
+    fReady.rx.clear();
+    fReady.eligibilityChecks.set(0);
+    check(fReady.parties.setReady(fReady.bob, true).status() == Status.OK, "Bob ready 触发开本");
+    assertMazeLaunchedCleanly(fReady, "deferred-setReady");
+
+    // 2) 未就绪队员 leave 触发剩余合格队员开本
+    MazeFixture fLeave = makeMazeTwoMemberParty(s -> eligible);
+    check(fLeave.parties.setReady(fLeave.alice, true).status() == Status.OK, "Alice ready");
+    check(fLeave.parties.startEnterWaiting(fLeave.alice, 2).status() == Status.NOT_READY, "进入等待态");
+    fLeave.rx.clear();
+    fLeave.eligibilityChecks.set(0);
+    check(fLeave.parties.leave(fLeave.bob).status() == Status.OK, "Bob leave 触发开本");
+    assertMazeLaunchedCleanly(fLeave, "deferred-leave");
+
+    // 3) 未就绪队员被 kick 触发剩余合格队员开本
+    MazeFixture fKick = makeMazeTwoMemberParty(s -> eligible);
+    check(fKick.parties.setReady(fKick.alice, true).status() == Status.OK, "Alice ready");
+    check(fKick.parties.startEnterWaiting(fKick.alice, 2).status() == Status.NOT_READY, "进入等待态");
+    fKick.rx.clear();
+    fKick.eligibilityChecks.set(0);
+    check(fKick.parties.kick(fKick.alice, "Bob").status() == Status.OK, "kick Bob 触发开本");
+    assertMazeLaunchedCleanly(fKick, "deferred-kick");
+  }
+
+  /** 验证 cancelEnterWaiting 与 60 秒超时后资格快照被清空，新一轮 startEnterWaiting 重新计算资格。 */
+  private static void testMazeEligibilitySnapshotClearedOnCancelTimeoutAndRecomputed() {
+    AtomicLong bobPower = new AtomicLong(10_000L);
+    AtomicInteger bobMaxStep = new AtomicInteger(2);
+    MazeFixture f = makeMazeTwoMemberParty(s -> s.characterId() == 1
+        ? new PartyRuntimeService.MemberMazeEligibility(10_000L, 2)
+        : new PartyRuntimeService.MemberMazeEligibility(bobPower.get(), bobMaxStep.get()));
+
+    // 1) cancelEnterWaiting 清空快照，战力下降后新一轮 startEnterWaiting 被 MAZE_ENTRY_DENIED 拦截
+    check(f.parties.setReady(f.alice, true).status() == Status.OK, "Alice ready");
+    check(f.parties.startEnterWaiting(f.alice, 2).status() == Status.NOT_READY, "进入等待态");
+    check(f.parties.cancelEnterWaiting(f.alice).status() == Status.OK, "取消等待成功");
+    check(inspectMutableParty(f.parties, f.partySerial).enterWaitingEligibility.isEmpty(),
+        "cancelEnterWaiting 后快照清空");
+
+    bobPower.set(1_000L);
+    f.eligibilityChecks.set(0);
+    var lowPower = f.parties.startEnterWaiting(f.alice, 2);
+    check(lowPower.status() == Status.INVALID_STATE && lowPower.message().startsWith("MAZE_ENTRY_DENIED:"),
+        "取消后重算拒绝战力不足: " + lowPower.message());
+    check(f.eligibilityChecks.get() >= 2 && !f.parties.getPartyInfo(f.partySerial).enterWaiting(),
+        "重新查询资格且 enterWaiting 保持 false");
+
+    // 2) 60 秒超时清空快照，阶数降级后新一轮 startEnterWaiting 被 MAZE_STEP_LOCKED 拦截
+    bobPower.set(10_000L);
+    check(f.parties.setReady(f.alice, true).status() == Status.OK, "Alice ready");
+    check(f.parties.startEnterWaiting(f.alice, 2).status() == Status.NOT_READY, "再次进入等待态");
+    f.clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS);
+    check(f.parties.tickMaintenance() >= 1, "60 秒超时回收触发");
+    check(inspectMutableParty(f.parties, f.partySerial).enterWaitingEligibility.isEmpty(),
+        "超时后快照清空");
+
+    bobMaxStep.set(1);
+    f.eligibilityChecks.set(0);
+    var lockedStep = f.parties.startEnterWaiting(f.alice, 2);
+    check(lockedStep.status() == Status.INVALID_STATE && lockedStep.message().startsWith("MAZE_STEP_LOCKED:"),
+        "超时后重算拒绝未解锁阶数: " + lockedStep.message());
+    check(f.eligibilityChecks.get() >= 2 && !f.parties.getPartyInfo(f.partySerial).enterWaiting(),
+        "超时后重新查询资格且 enterWaiting 保持 false");
+  }
+
+  /** 验证配置 memberEligibility 时缺失预计算资格保持 fail-closed，不回退到 UNLIMITED_STEP。 */
+  private static void testMazeEligibilityFailClosedWhenSnapshotMissingOrNull() {
+    // 1) 首阶段 memberEligibility 返回 null 必须直接拒绝而非放行
+    MazeFixture fNull = makeMazeTwoMemberParty(s -> null);
+    check(fNull.parties.setReady(fNull.alice, true).status() == Status.OK, "Alice ready");
+    var denied = fNull.parties.startEnterWaiting(fNull.alice, 2);
+    check(denied.status() == Status.INVALID_STATE && denied.message().startsWith("MAZE_ELIGIBILITY_UNAVAILABLE:"),
+        "null 资格应 fail-closed: " + denied.message());
+    check(!fNull.parties.getPartyInfo(fNull.partySerial).enterWaiting(), "enterWaiting 保持 false");
+
+    // 2) 二阶段异常边界缺失快照时必须取消等待而非回退到 UNLIMITED_STEP
+    MazeFixture fMissing = makeMazeTwoMemberParty(
+        s -> new PartyRuntimeService.MemberMazeEligibility(10_000L, 2));
+    check(fMissing.parties.setReady(fMissing.alice, true).status() == Status.OK, "Alice ready");
+    check(fMissing.parties.startEnterWaiting(fMissing.alice, 2).status() == Status.NOT_READY, "进入等待态");
+    inspectMutableParty(fMissing.parties, fMissing.partySerial).enterWaitingEligibility = Map.of();
+    fMissing.rx.clear();
+    check(fMissing.parties.setReady(fMissing.bob, true).status() == Status.OK, "Bob ready");
+    check(!fMissing.parties.dungeonSync().hasActiveRun(fMissing.partySerial),
+        "缺失快照时不得启动副本");
+    check(!fMissing.parties.getPartyInfo(fMissing.partySerial).enterWaiting(),
+        "缺失快照时应退出等待态");
+    check(fMissing.rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "缺失快照时广播 OP_S2C_CANCEL_ENTER_WAITING");
+  }
+
   public static void main(String[] args) {
     testReturnToTownReconcilesActiveRun();
     testJoinAndRespondInviteReconcileActiveRun();
@@ -565,6 +732,9 @@ public final class PartyReconcileAndLockRegression {
     testChangePartyInfoBlockedDuringEnterWaitingAndRecoveredAfterTimeout();
     testStartEnterWaitingDoesNotHoldLockDuringEligibilityLookup();
     testExpiredEnterWaitingReconcilesOnKickLeaveAndRespondInvite();
-    System.out.println("PASS: PartyReconcileAndLockRegression (all 11 cases)");
+    testMazeEnterWaitingDeferredReadyKickAndLeaveLaunchWithSnapshot();
+    testMazeEligibilitySnapshotClearedOnCancelTimeoutAndRecomputed();
+    testMazeEligibilityFailClosedWhenSnapshotMissingOrNull();
+    System.out.println("PASS: PartyReconcileAndLockRegression (all 14 cases)");
   }
 }
