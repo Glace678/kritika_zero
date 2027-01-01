@@ -21,18 +21,12 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
-import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
-import org.jfzr.data.dao.P12WaveStateDao;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import static org.jfzr.feature.P12SocialService.TradeEscrowState;
@@ -377,6 +371,8 @@ public final class TradeEscrowBook {
     for (String tradeId : idSet) {
       FIRST_APPROVER.remove(tradeId);
       OFFER_UPDATED_MS.remove(tradeId);
+      OFFER_VERSION.remove(tradeId);
+      LOCKED_SNAPSHOT_HASH.remove(tradeId);
       QUANTITIES.remove(tradeId);
       TRADE_DAOS.remove(tradeId);
       TRADE_TOUCHED_MS.remove(tradeId);

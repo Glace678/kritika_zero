@@ -6,8 +6,6 @@
 package org.jfzr.feature;
 
 import static org.jfzr.feature.TradeEscrowBook.PENDING_BY_TARGET;
-
-import static org.jfzr.feature.TradeEscrowBook.LOCKED_SNAPSHOT_HASH;
 import static org.jfzr.feature.TradeEscrowBook.TRADES_BY_ID;
 
 import java.util.LinkedHashSet;
@@ -117,9 +115,8 @@ final class TradeOfferEdits {
       updatedA.add(itemUid);
       nextA = Set.copyOf(updatedA);
     }
-    TradeEscrowBook.OFFER_UPDATED_MS.put(existing.tradeId(), System.currentTimeMillis());
     TradeEscrowBook.bumpVersion(existing.tradeId());
-    LOCKED_SNAPSHOT_HASH.remove(existing.tradeId());
+    TradeEscrowBook.invalidateOfferLock(existing.tradeId());
     return new TradeEscrowState(existing.tradeId(), existing.initiatorId(), existing.partnerId(),
         existing.targetName(), existing.gold(), existing.dia(), existing.partnerGold(),
         existing.partnerDia(), nextA, nextB, "ESCROW");
@@ -161,9 +158,8 @@ final class TradeOfferEdits {
       long nextGoldB = isPartner ? safeGold : existing.partnerGold();
       long nextDiaA = isPartner ? existing.dia() : safeDia;
       long nextDiaB = isPartner ? safeDia : existing.partnerDia();
-      TradeEscrowBook.OFFER_UPDATED_MS.put(id, System.currentTimeMillis());
       TradeEscrowBook.bumpVersion(id);
-      LOCKED_SNAPSHOT_HASH.remove(id);
+      TradeEscrowBook.invalidateOfferLock(id);
       snapshot[0] = new TradeEscrowState(existing.tradeId(), existing.initiatorId(),
           existing.partnerId(), existing.targetName(), nextGoldA, nextDiaA, nextGoldB, nextDiaB,
           existing.itemsA(), existing.itemsB(), "ESCROW");
