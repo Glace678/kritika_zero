@@ -214,7 +214,7 @@ final class StageSectorProgress {
       return false;
     }
     if (room.isBossSector(clientSession)) {
-      return checkBossClear(livingCount);
+      return checkBossClear(clientSession, livingCount);
     }
     return checkOrdinarySectorClear(
         clientSession,
@@ -227,6 +227,10 @@ final class StageSectorProgress {
   }
 
   boolean checkBossClear(int livingCount) {
+    return checkBossClear(null, livingCount);
+  }
+
+  boolean checkBossClear(Session session, int livingCount) {
     var before = room.settlement.read();
     if (!before.bossDead()) {
       log.info("[combat] ★★★【领主区】等待终结 BOSS 死亡后结算（小怪剩余={} 不参与领主区判定）", livingCount);
@@ -237,6 +241,8 @@ final class StageSectorProgress {
       return false;
     }
     room.settlement.publish();
+    rememberClearedSector(session);
+    cleared = true;
     log.info(
         "[combat] ★★★领主区终结 BOSS serial={} 已死亡（小怪剩余={}，不参与判定） ⇒ 【结算流程】下发官方结算序列",
         before.bossSerial(), livingCount);
