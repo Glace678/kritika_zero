@@ -5,9 +5,12 @@
 package org.jfzr.net.aoi;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -321,12 +324,220 @@ public final class AoiStaleCleanupRegression {
     }
   }
 
+  @SuppressWarnings("unchecked")
+  private static SpatialAoiGrid<Session> movementGridOf(VillagePositionStream stream) {
+    try {
+      Field field = VillagePositionStream.class.getDeclaredField("movementGrid");
+      field.setAccessible(true);
+      return (SpatialAoiGrid<Session>) field.get(stream);
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError("failed to access movementGrid", failure);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static IdentityHashMap<Session, ?> identityMapOf(
+      VillagePositionStream stream, String fieldName) {
+    try {
+      Field field = VillagePositionStream.class.getDeclaredField(fieldName);
+      field.setAccessible(true);
+      return (IdentityHashMap<Session, ?>) field.get(stream);
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError("failed to access " + fieldName, failure);
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void seedFanoutTimestamp(VillagePositionStream stream, Session session) {
+    IdentityHashMap<Session, long[]> timestamps =
+        (IdentityHashMap<Session, long[]>) identityMapOf(stream, "fanoutTimestamps");
+    timestamps.put(session, new long[] {1L});
+  }
+
+  private static void invokeReconcileStalePeer(VillagePositionStream stream, Session peer) {
+    try {
+      Method method = VillagePositionStream.class.getDeclaredMethod("reconcileStalePeer", Session.class);
+      method.setAccessible(true);
+      method.invoke(stream, peer);
+    } catch (ReflectiveOperationException failure) {
+      throw new AssertionError("failed to invoke reconcileStalePeer", failure);
+    }
+  }
+
+  private static void assertStaleContainersState(
+      VillagePositionStream stream,
+      Session session,
+      boolean expectedInGrid,
+      boolean expectedInMaps,
+      String context) {
+    require(
+        movementGridOf(stream).contains(session) == expectedInGrid,
+        context + ": unexpected movementGrid presence=" + movementGridOf(stream).contains(session));
+    require(
+        identityMapOf(stream, "motionStates").containsKey(session) == expectedInMaps,
+        context + ": unexpected motionStates presence");
+    require(
+        identityMapOf(stream, "fanoutThrottles").containsKey(session) == expectedInMaps,
+        context + ": unexpected fanoutThrottles presence");
+    require(
+        identityMapOf(stream, "fanoutTimestamps").containsKey(session) == expectedInMaps,
+        context + ": unexpected fanoutTimestamps presence");
+  }
+
+  private static void coldSyncClearsStaleMotionAndThrottleState() {
+    SessionManager registry = new SessionManager();
+    AtomicLong clock = new AtomicLong();
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(registry, (target, packet) -> {}, clock::get, 10.0);
+    try {
+      Session activeMover = villageSession(registry, 1, 10f, 0f, 10f);
+      Session activePeer = villageSession(registry, 2, 20f, 0f, 10f);
+      Session staleUnseated = villageSession(registry, 3, 15f, 0f, 10f);
+      Session staleOutOfGrid = villageSession(registry, 4, 25f, 0f, 10f);
+      all.addAll(List.of(activeMover, activePeer, staleUnseated, staleOutOfGrid));
+
+      Packet p1 = VillagePositionStream.encodePositionSync(
+          staleUnseated.playerSerial(), new float[] {16f, 0f, 10f}, 1);
+      Packet p2 = VillagePositionStream.encodePositionSync(
+          staleOutOfGrid.playerSerial(), new float[] {26f, 0f, 10f}, 1);
+      require(stream.onMovementUplink(staleUnseated, p1) > 0, "staleUnseated must fanout");
+      require(stream.onMovementUplink(staleOutOfGrid, p2) > 0, "staleOutOfGrid must fanout");
+      seedFanoutTimestamp(stream, staleUnseated);
+      seedFanoutTimestamp(stream, staleOutOfGrid);
+
+      assertStaleContainersState(stream, staleUnseated, true, true, "pre-disconnect staleUnseated");
+      assertStaleContainersState(stream, staleOutOfGrid, true, true, "pre-disconnect staleOutOfGrid");
+
+      // Simulate staleOutOfGrid leaving movementGrid via indexMovementPeer before disconnecting.
+      staleOutOfGrid.identityFrameSent(false);
+      stream.changed(staleOutOfGrid);
+      assertStaleContainersState(stream, staleOutOfGrid, false, true, "out-of-grid pre-disconnect");
+
+      // Disconnect both without calling stream.forget(session).
+      registry.remove(staleUnseated);
+      ((EmbeddedChannel) staleUnseated.channel()).finishAndReleaseAll();
+      registry.remove(staleOutOfGrid);
+      ((EmbeddedChannel) staleOutOfGrid.channel()).finishAndReleaseAll();
+
+      clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(60));
+      Packet triggerColdSync = VillagePositionStream.encodePositionSync(
+          activeMover.playerSerial(), new float[] {11f, 0f, 10f}, 2);
+      require(stream.onMovementUplink(activeMover, triggerColdSync) == 1,
+          "activeMover should deliver to activePeer after cold sync");
+
+      assertStaleContainersState(stream, staleUnseated, false, false, "post-cold-sync staleUnseated");
+      assertStaleContainersState(stream, staleOutOfGrid, false, false, "post-cold-sync staleOutOfGrid");
+      require(movementGridOf(stream).contains(activeMover), "activeMover must remain in movementGrid");
+      require(identityMapOf(stream, "motionStates").containsKey(activeMover),
+          "activeMover must retain motionStates");
+      require(identityMapOf(stream, "fanoutThrottles").containsKey(activeMover),
+          "activeMover must retain fanoutThrottles");
+    } finally {
+      closeChannels(all);
+    }
+  }
+
+  private static void reconcileStalePeerClearsMotionAndThrottleState() {
+    SessionManager registry = new SessionManager();
+    AtomicLong clock = new AtomicLong();
+    List<Session> all = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(registry, (target, packet) -> {}, clock::get, 10.0);
+    try {
+      Session activePeer = villageSession(registry, 1, 10f, 0f, 10f);
+      Session disconnectedPeer = villageSession(registry, 2, 15f, 0f, 10f);
+      all.addAll(List.of(activePeer, disconnectedPeer));
+
+      Packet p = VillagePositionStream.encodePositionSync(
+          disconnectedPeer.playerSerial(), new float[] {16f, 0f, 10f}, 1);
+      require(stream.onMovementUplink(disconnectedPeer, p) == 1, "disconnectedPeer must fanout");
+      seedFanoutTimestamp(stream, disconnectedPeer);
+      assertStaleContainersState(stream, disconnectedPeer, true, true, "pre-reconcile disconnected");
+
+      registry.remove(disconnectedPeer);
+      ((EmbeddedChannel) disconnectedPeer.channel()).finishAndReleaseAll();
+
+      invokeReconcileStalePeer(stream, disconnectedPeer);
+      assertStaleContainersState(stream, disconnectedPeer, false, false, "post-reconcile disconnected");
+
+      // Null inputs must remain safe and never throw.
+      invokeReconcileStalePeer(stream, null);
+      stream.forget(null);
+    } finally {
+      closeChannels(all);
+    }
+  }
+
+  private static void onlinePlayerMoveAndTownSwitchNotEvicted() {
+    SessionManager registry = new SessionManager();
+    AtomicLong clock = new AtomicLong();
+    List<Session> all = new ArrayList<>();
+    List<Integer> receivedBy = new ArrayList<>();
+    VillagePositionStream stream =
+        new VillagePositionStream(
+            registry, (target, packet) -> receivedBy.add(target.playerSerial()), clock::get, 10.0);
+    try {
+      Session townAPeer = villageSession(registry, 1, 10f, 0f, 10f);
+      Session mover = villageSession(registry, 2, 15f, 0f, 10f);
+      Session townBPeer = villageSession(registry, 3, 15f, 0f, 10f);
+      townBPeer.currentStage("TownB");
+      townBPeer.combatSector("Market");
+      Session leaver = villageSession(registry, 4, 12f, 0f, 10f);
+      all.addAll(List.of(townAPeer, mover, townBPeer, leaver));
+
+      Packet moveInTownA = VillagePositionStream.encodePositionSync(
+          mover.playerSerial(), new float[] {16f, 0f, 10f}, 1);
+      require(stream.onMovementUplink(mover, moveInTownA) == 2,
+          "mover in TownA must deliver to townAPeer and leaver");
+      require(identityMapOf(stream, "motionStates").containsKey(mover),
+          "mover must have motionStates after TownA uplink");
+      require(identityMapOf(stream, "fanoutThrottles").containsKey(mover),
+          "mover must have fanoutThrottles after TownA uplink");
+
+      // Online player switches town/sector while remaining Stage.GAME and registered.
+      mover.currentStage("TownB");
+      mover.combatSector("Market");
+      invokeReconcileStalePeer(stream, mover);
+      require(identityMapOf(stream, "motionStates").containsKey(mover),
+          "reconcileStalePeer must not evict online town-switching player motionStates");
+      require(identityMapOf(stream, "fanoutThrottles").containsKey(mover),
+          "reconcileStalePeer must not evict online town-switching player fanoutThrottles");
+
+      // Trigger cold sync by removing leaver without forget.
+      registry.remove(leaver);
+      ((EmbeddedChannel) leaver.channel()).finishAndReleaseAll();
+      clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(60));
+      Packet townAUplink = VillagePositionStream.encodePositionSync(
+          townAPeer.playerSerial(), new float[] {11f, 0f, 10f}, 2);
+      stream.onMovementUplink(townAPeer, townAUplink);
+
+      require(identityMapOf(stream, "motionStates").containsKey(mover),
+          "cold sync must not evict online player motionStates");
+      require(identityMapOf(stream, "fanoutThrottles").containsKey(mover),
+          "cold sync must not evict online player fanoutThrottles");
+
+      receivedBy.clear();
+      clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(60));
+      Packet moveInTownB = VillagePositionStream.encodePositionSync(
+          mover.playerSerial(), new float[] {17f, 0f, 10f}, 3);
+      int delivered = stream.onMovementUplink(mover, moveInTownB);
+      require(delivered == 1 && receivedBy.equals(List.of(townBPeer.playerSerial())),
+          "online player must continue normal fanout in TownB after town switch, got " + receivedBy);
+    } finally {
+      closeChannels(all);
+    }
+  }
+
   public static void main(String[] args) {
     reclaimAfter512StaleLeave();
     multiRoundStaleChurn();
     active512CapacityProtection();
     spatialScenesReadAndPeriodicSweep();
     spatialScenesCrossTownEviction();
-    System.out.println("PASS: AoiStaleCleanupRegression (512 reclaim + 3x256 churn + 512 active guard + Scenes sweep + cross-town eviction)");
+    coldSyncClearsStaleMotionAndThrottleState();
+    reconcileStalePeerClearsMotionAndThrottleState();
+    onlinePlayerMoveAndTownSwitchNotEvicted();
+    System.out.println("PASS: AoiStaleCleanupRegression (512 reclaim + 3x256 churn + 512 active guard + Scenes sweep + cross-town eviction + cold-sync/reconcile stale state cleanup)");
   }
 }

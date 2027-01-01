@@ -256,15 +256,38 @@ public final class VillagePositionStream {
     movementGrid.remove(session);
     pendingGameSessions.remove(session);
     trackedNonGameSessions.remove(session);
-    fanoutTimestamps.remove(session);
-    fanoutThrottles.remove(session);
-    motionStates.remove(session);
+    clearPeerMotionAndThrottleState(session);
     allGameSessionsIndexed = false;
     Seat seat = active.remove(session);
     if (seat != null) {
       seat.scheduled = false;
       grid.forget(seat.slot);
       members[seat.slot] = null;
+    }
+  }
+
+  private boolean isStaleMovementPeer(Session peer) {
+    return peer == null || peer.stage() != Stage.GAME || sessions.get(peer.id()) != peer;
+  }
+
+  private void clearPeerMotionAndThrottleState(Session session) {
+    if (session == null) {
+      return;
+    }
+    fanoutTimestamps.remove(session);
+    fanoutThrottles.remove(session);
+    motionStates.remove(session);
+  }
+
+  private void pruneStaleMotionAndThrottleState() {
+    if (!motionStates.isEmpty()) {
+      motionStates.keySet().removeIf(this::isStaleMovementPeer);
+    }
+    if (!fanoutThrottles.isEmpty()) {
+      fanoutThrottles.keySet().removeIf(this::isStaleMovementPeer);
+    }
+    if (!fanoutTimestamps.isEmpty()) {
+      fanoutTimestamps.keySet().removeIf(this::isStaleMovementPeer);
     }
   }
 
@@ -1043,9 +1066,9 @@ public final class VillagePositionStream {
       }
     }
     if (movementGrid.size() > indexedGameCount) {
-      movementGrid.removeIf(
-          peer -> peer == null || peer.stage() != Stage.GAME || sessions.get(peer.id()) != peer);
+      movementGrid.removeIf(this::isStaleMovementPeer);
     }
+    pruneStaleMotionAndThrottleState();
     lastPendingCheckNanos = clock.getAsLong();
     allGameSessionsIndexed = allIndexed;
     lastSyncedGameCount = gameCount;
@@ -1209,8 +1232,9 @@ public final class VillagePositionStream {
     if (peer == null) {
       return;
     }
-    if (sessions.get(peer.id()) != peer) {
+    if (isStaleMovementPeer(peer)) {
       movementGrid.remove(peer);
+      clearPeerMotionAndThrottleState(peer);
       allGameSessionsIndexed = false;
       return;
     }
