@@ -8,10 +8,13 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.protocol.*;
 
 public final class Phase9WireEquipmentCollections {
+  private static final AtomicLong CREST_MAIL_SEQ = new AtomicLong();
+
   private Phase9WireEquipmentCollections() {}
 
   public static void registerEntry(
@@ -120,7 +123,9 @@ public final class Phase9WireEquipmentCollections {
     if (op == 0xB7E4) {
       int a = org.jfzr.util.InventoryTabIndex.of(request.text(0)),
           b = org.jfzr.util.InventoryTabIndex.of(request.text(2));
-      require(a < 12 && b < 12);
+      if (a < 0 || a >= 12 || b < 0 || b >= 12) {
+        throw new IllegalArgumentException("invalid crest slot");
+      }
       String first = ctx.take(connection, request.i(1), a, 1, "Material_Crest_NormalGrowth*");
       require(first.startsWith("Material_Crest_NormalGrowth"));
       ctx.take(connection, request.i(3), b, 1, "Material_Crest_AdvancedGrowth*");
@@ -137,7 +142,14 @@ public final class Phase9WireEquipmentCollections {
           1,
           "CONSUME_TAB",
           "HIGH",
-          "crest_make:" + ctx.owner + ":" + ctx.now + ":" + ctx.data.crest,
+          "crest_make:"
+              + ctx.owner
+              + ":"
+              + ctx.now
+              + ":"
+              + ctx.data.crest
+              + ":"
+              + CREST_MAIL_SEQ.incrementAndGet(),
           "纹章合成结果",
           "背包空间不足，合成的纹章已通过系统邮件发送。");
       return 1;
