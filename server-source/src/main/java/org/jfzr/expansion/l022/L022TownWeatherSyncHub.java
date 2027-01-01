@@ -195,13 +195,9 @@ public final class L022TownWeatherSyncHub {
         deferred++;
         continue;
       }
-      Decision decision =
-          stormGuard.tryAcquirePush(recipient.sessionKey(), snapshot.snapshotVersion(), nowEpochMs, false);
-      if (decision != Decision.ALLOW) {
-        suppressed++;
-        continue;
-      }
       if (deliverSafely(recipient, sharedPayload)) {
+        stormGuard.recordServerBroadcastDelivery(
+            recipient.sessionKey(), snapshot.snapshotVersion(), nowEpochMs);
         sent++;
       } else {
         failed++;
@@ -241,7 +237,7 @@ public final class L022TownWeatherSyncHub {
           trigger, false, SuppressReason.NOT_IN_TOWN, snapshot, recipient.zoneId());
     }
     Decision decision =
-        stormGuard.tryAcquirePush(
+        stormGuard.checkEntryPush(
             recipient.sessionKey(), snapshot.snapshotVersion(), nowEpochMs, forceReconnect);
     if (decision == Decision.SUPPRESSED_COOLDOWN) {
       return new SyncDispatchResult(
@@ -252,6 +248,10 @@ public final class L022TownWeatherSyncHub {
           trigger, false, SuppressReason.RATE_LIMIT_SUPPRESSED, snapshot, recipient.zoneId());
     }
     boolean ok = deliverSafely(recipient, snapshot.sharedEncodedPayload());
+    if (ok) {
+      stormGuard.commitDeliveredVersion(
+          recipient.sessionKey(), snapshot.snapshotVersion(), nowEpochMs);
+    }
     SuppressReason reason = ok ? SuppressReason.NONE : SuppressReason.SEND_FAILED;
     return new SyncDispatchResult(trigger, ok, reason, snapshot, recipient.zoneId());
   }

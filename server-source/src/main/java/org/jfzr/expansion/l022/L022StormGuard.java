@@ -75,14 +75,32 @@ public final class L022StormGuard {
 
   public Decision tryAcquirePush(
       long sessionKey, long snapshotVersion, long nowEpochMs, boolean forceReconnect) {
-    if (!states.containsKey(sessionKey) && states.size() >= maxTrackedSessions) {
-      evictForCapacity(nowEpochMs);
-    }
-    Decision[] outcome = new Decision[1];
+    return evaluatePush(sessionKey, snapshotVersion, nowEpochMs, forceReconnect, true);
+  }
+
+  public Decision checkEntryPush(
+      long sessionKey, long snapshotVersion, long nowEpochMs, boolean forceReconnect) {
+    return evaluatePush(sessionKey, snapshotVersion, nowEpochMs, forceReconnect, false);
+  }
+
+  public void commitDeliveredVersion(long sessionKey, long snapshotVersion, long nowEpochMs) {
+    ensureCapacity(sessionKey, nowEpochMs);
     states.compute(
         sessionKey,
-        (key, existing) -> evaluateAndUpdate(existing, snapshotVersion, nowEpochMs, forceReconnect, outcome));
-    return outcome[0];
+        (key, existing) -> {
+          if (existing != null
+              && existing.lastSnapshotVersion() != NO_VERSION
+              && nowEpochMs < existing.lastPushMs()) {
+            return existing;
+          }
+          long[] recent = existing == null ? new long[0] : existing.recentPushTimes();
+          return new SessionSyncState(snapshotVersion, nowEpochMs, recent);
+        });
+  }
+
+  public void recordServerBroadcastDelivery(
+      long sessionKey, long snapshotVersion, long nowEpochMs) {
+    commitDeliveredVersion(sessionKey, snapshotVersion, nowEpochMs);
   }
 
   public long lastDeliveredVersion(long sessionKey) {
@@ -125,11 +143,34 @@ public final class L022StormGuard {
     return suppressedRateLimitCount.get();
   }
 
+  private Decision evaluatePush(
+      long sessionKey,
+      long snapshotVersion,
+      long nowEpochMs,
+      boolean forceReconnect,
+      boolean commitVersion) {
+    ensureCapacity(sessionKey, nowEpochMs);
+    Decision[] outcome = new Decision[1];
+    states.compute(
+        sessionKey,
+        (key, existing) ->
+            evaluateAndUpdate(
+                existing, snapshotVersion, nowEpochMs, forceReconnect, commitVersion, outcome));
+    return outcome[0];
+  }
+
+  private void ensureCapacity(long sessionKey, long nowEpochMs) {
+    if (!states.containsKey(sessionKey) && states.size() >= maxTrackedSessions) {
+      evictForCapacity(nowEpochMs);
+    }
+  }
+
   private SessionSyncState evaluateAndUpdate(
       SessionSyncState existing,
       long snapshotVersion,
       long nowEpochMs,
       boolean forceReconnect,
+      boolean commitVersion,
       Decision[] outcome) {
     long[] validWindow = pruneExpired(existing, nowEpochMs);
     if (validWindow.length >= maxPushesPerWindow) {
@@ -147,7 +188,12 @@ public final class L022StormGuard {
     long[] updatedWindow = appendTimestamp(validWindow, nowEpochMs);
     outcome[0] = Decision.ALLOW;
     allowedPushCount.incrementAndGet();
-    return new SessionSyncState(snapshotVersion, nowEpochMs, updatedWindow);
+    if (commitVersion) {
+      return new SessionSyncState(snapshotVersion, nowEpochMs, updatedWindow);
+    }
+    long preservedVersion = existing == null ? NO_VERSION : existing.lastSnapshotVersion();
+    long preservedLastPushMs = existing == null ? nowEpochMs : existing.lastPushMs();
+    return new SessionSyncState(preservedVersion, preservedLastPushMs, updatedWindow);
   }
 
   private boolean isCooldownSuppressed(
