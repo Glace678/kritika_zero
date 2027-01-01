@@ -16,6 +16,7 @@ import java.sql.Statement;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
@@ -33,6 +34,7 @@ public final class L140StallTimeoutAndPhaseGateTest {
   private static final String STAGE = "Stage_Alpha";
   private static final String CARD_A = "Card_Alpha";
   private static final String CARD_B = "Card_Beta";
+  private static final Pattern HEX32 = Pattern.compile("^[0-9a-f]{32}$");
 
   private L140StallTimeoutAndPhaseGateTest() {}
 
@@ -48,7 +50,11 @@ public final class L140StallTimeoutAndPhaseGateTest {
       verifyMutualTimeoutResetsWithoutPenalty(work.resolve("mutual-timeout.db"));
       verifyPhaseAutoSyncIsPlayingAndGates(work.resolve("phase-gates.db"));
       verifyLegacyRoomTableMigration(work.resolve("legacy-room.db"));
-      System.out.println("PASS: L140StallTimeoutAndPhaseGateTest (6/6 passed)");
+      verifyDualPositionedTimeoutLeavePenalizesLeaver(work.resolve("dual-positioned-leave.db"));
+      verifyRound2DualReadyTimeoutDisconnectPenalizesDisconnector(
+          work.resolve("round2-ready-disconnect.db"));
+      verifyTimeoutResolutionRotatesBattleNonce(work.resolve("timeout-nonce-rotation.db"));
+      System.out.println("PASS: L140StallTimeoutAndPhaseGateTest (9/9 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -313,6 +319,116 @@ public final class L140StallTimeoutAndPhaseGateTest {
     }
   }
 
+  private static void verifyDualPositionedTimeoutLeavePenalizesLeaver(Path dbPath)
+      throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = createAndJoinReady(dao, owner, guest);
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, owner, POSITIONED, EMPTY);
+      applyOk(dao, guest, POSITIONED, EMPTY);
+
+      // 双端 POSITIONED 且超时后，主动离房不得以 MUTUAL_RESET 逃逸，必须判离房方弃权负
+      expireDeadline(db, roomId);
+      applyOk(dao, owner, OP_AUTOBATTLE_LEAVE, EMPTY);
+
+      check(scalarInt(db,
+          "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=" + roomId
+              + " AND winner_id=202 AND loser_id=201 AND seed_hex='forfeit' AND rated=1") == 1,
+          "dual POSITIONED timeout leave must record seed_hex='forfeit' against leaver");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201") < 1000,
+          "leaver 201 ELO must decrease");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202") > 1000,
+          "opponent 202 ELO must increase");
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_room") == 0,
+          "owner leave must release room");
+    }
+  }
+
+  private static void verifyRound2DualReadyTimeoutDisconnectPenalizesDisconnector(Path dbPath)
+      throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = createAndJoinReady(dao, owner, guest);
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_FINISH, EMPTY);
+      applyOk(dao, owner, POSITIONED, EMPTY);
+      applyOk(dao, guest, POSITIONED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_BATTLE_COUNTDOWN_ENDED, EMPTY);
+      applyOk(dao, owner, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      check(scalarInt(db, "SELECT round_no FROM p14_auto_room WHERE id=" + roomId) == 2,
+          "room must enter round 2 after dual 0xD121 consensus");
+
+      // 第 2 回合双 READY 超时后，断线必须落入 FORFEIT_DISCONNECT
+      expireDeadline(db, roomId);
+      AutoBattleRooms.onDisconnect(dao, 202);
+
+      check(scalarInt(db,
+          "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=" + roomId
+              + " AND winner_id=201 AND loser_id=202 AND seed_hex='FORFEIT_DISCONNECT'"
+              + " AND rated=1") == 1,
+          "round 2 dual READY timeout disconnect must record FORFEIT_DISCONNECT");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201") > 1000,
+          "remaining owner 201 ELO must increase");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202") < 1000,
+          "disconnected guest 202 ELO must decrease");
+    }
+  }
+
+  private static void verifyTimeoutResolutionRotatesBattleNonce(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = createAndJoinReady(dao, owner, guest);
+      applyOk(dao, owner, OP_AUTOBATTLE_STARTING_COUNTDOWN_ENDED, EMPTY);
+
+      // 场景 1：第 1 回合未承诺态双 READY 超时 -> 无责 MUTUAL_RESET 且轮换 battle_nonce
+      String nonceBeforeMutual = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkHex32(nonceBeforeMutual, "initial battle_nonce must be 32-char lowercase hex");
+      expireDeadline(db, roomId);
+      assertRejected(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true),
+          "stale select after mutual timeout must trigger MUTUAL_RESET");
+      String nonceAfterMutual = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkHex32(nonceAfterMutual, "MUTUAL_RESET must persist valid 32-char lowercase hex battle_nonce");
+      check(!nonceBeforeMutual.equals(nonceAfterMutual),
+          "MUTUAL_RESET must rotate battle_nonce");
+      check(scalarInt(db,
+          "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='p14_auto_battle_log'") == 0,
+          "round 1 uncommitted MUTUAL_RESET must not write battle log");
+
+      // 场景 2：单方落后超时 -> FORFEIT_TIMEOUT 且轮换 battle_nonce
+      applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+      applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
+      applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+      String nonceBeforeForfeit = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkHex32(nonceBeforeForfeit, "pre-forfeit battle_nonce must be 32-char lowercase hex");
+      expireDeadline(db, roomId);
+      applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {0});
+      String nonceAfterForfeit = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      checkHex32(nonceAfterForfeit, "FORFEIT_TIMEOUT must persist valid 32-char lowercase hex battle_nonce");
+      check(!nonceBeforeForfeit.equals(nonceAfterForfeit),
+          "FORFEIT_TIMEOUT must rotate battle_nonce");
+      check(scalarInt(db,
+          "SELECT count(*) FROM p14_auto_battle_log WHERE room_id=" + roomId
+              + " AND winner_id=201 AND loser_id=202 AND seed_hex='FORFEIT_TIMEOUT'") == 1,
+          "single-side stall timeout must record FORFEIT_TIMEOUT");
+    }
+  }
+
   private static boolean roomListIsPlaying(P12WaveStateDao dao, Session session) {
     byte[] req = new PacketWriter().u32(1).u32(10).u32(0).u8(1).toByteArray();
     Map<String, Object> reply = applyOk(dao, session, OP_AUTOBATTLE_ROOM_LIST, req);
@@ -412,7 +528,7 @@ public final class L140StallTimeoutAndPhaseGateTest {
           <Stages>
             <item><key value='%s'/><value><RedTeam/><BlueTeam/></value></item>
           </Stages>
-          <MaxCardCostInRounds><item><key value='1'/><value value='9'/></item></MaxCardCostInRounds>
+          <MaxCardCostInRounds><item><key value='1'/><value value='9'/></item><item><key value='2'/><value value='9'/></item></MaxCardCostInRounds>
           <PositionTableWidth value='8'/><PositionTableHeight value='3'/><MaxSelectableCardsCount value='5'/>
           <StartingBattleCost value='15'/><RandomStageId value='Random'/>
         </AutoBattleInfo></allm>
@@ -436,6 +552,10 @@ public final class L140StallTimeoutAndPhaseGateTest {
 
   private static long scalarLong(Database db, String sql) throws Exception {
     return Long.parseLong(scalar(db, sql));
+  }
+
+  private static void checkHex32(String value, String message) {
+    check(value != null && HEX32.matcher(value).matches(), message + ", got: " + value);
   }
 
   private static void check(boolean condition, String message) {
