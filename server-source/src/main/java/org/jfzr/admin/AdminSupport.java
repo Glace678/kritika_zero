@@ -293,6 +293,159 @@ public final class AdminSupport {
     return parsed;
   }
 
+  public static String canonicalIpLiteral(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    String candidate = raw.strip();
+    if (candidate.length() > 47) {
+      return null;
+    }
+    if (isValidIpv4(candidate)) {
+      return candidate;
+    }
+    if (candidate.startsWith("[") && candidate.endsWith("]") && candidate.length() >= 4) {
+      candidate = candidate.substring(1, candidate.length() - 1);
+      if (!candidate.contains(":")) {
+        return null;
+      }
+    }
+    byte[] ipv6 = parseIpv6Bytes(candidate);
+    if (ipv6 == null) {
+      return null;
+    }
+    byte[] mappedV4 = unwrapIpv4Mapped(ipv6);
+    if (mappedV4 != null) {
+      return formatIpv4(mappedV4);
+    }
+    return formatIpv6Canonical(ipv6);
+  }
+
+  private static byte[] parseIpv6Bytes(String text) {
+    if (text == null || text.isEmpty() || text.length() > 45 || !text.contains(":")) {
+      return null;
+    }
+    if (!text.matches("[0-9a-fA-F:.]+") || text.contains(":::")) {
+      return null;
+    }
+    if ((text.startsWith(":") && !text.startsWith("::"))
+        || (text.endsWith(":") && !text.endsWith("::"))) {
+      return null;
+    }
+    int dc = text.indexOf("::");
+    if (dc == -1) {
+      int[] hextets = new int[8];
+      int count = parseIpv6Groups(text, hextets, 0, true);
+      return count == 8 ? hextetsToBytes(hextets) : null;
+    }
+    if (text.indexOf("::", dc + 2) != -1) {
+      return null;
+    }
+    String left = text.substring(0, dc);
+    String right = text.substring(dc + 2);
+    int[] leftBuf = new int[8];
+    int[] rightBuf = new int[8];
+    int leftCount = left.isEmpty() ? 0 : parseIpv6Groups(left, leftBuf, 0, false);
+    int rightCount = right.isEmpty() ? 0 : parseIpv6Groups(right, rightBuf, 0, true);
+    if (leftCount < 0 || rightCount < 0 || leftCount + rightCount >= 8) {
+      return null;
+    }
+    int[] hextets = new int[8];
+    System.arraycopy(leftBuf, 0, hextets, 0, leftCount);
+    System.arraycopy(rightBuf, 0, hextets, 8 - rightCount, rightCount);
+    return hextetsToBytes(hextets);
+  }
+
+  private static int parseIpv6Groups(String segment, int[] out, int offset, boolean allowIpv4Tail) {
+    String[] parts = segment.split(":", -1);
+    int pos = offset;
+    for (int i = 0; i < parts.length; i++) {
+      String part = parts[i];
+      if (part.contains(".")) {
+        if (!allowIpv4Tail || i != parts.length - 1 || pos + 2 > out.length || !isValidIpv4(part)) {
+          return -1;
+        }
+        int v4 = Cidr.bits(part);
+        out[pos++] = (v4 >>> 16) & 0xFFFF;
+        out[pos++] = v4 & 0xFFFF;
+        continue;
+      }
+      if (pos >= out.length || !part.matches("[0-9a-fA-F]{1,4}")) {
+        return -1;
+      }
+      out[pos++] = Integer.parseInt(part, 16);
+    }
+    return pos - offset;
+  }
+
+  private static byte[] hextetsToBytes(int[] hextets) {
+    byte[] out = new byte[16];
+    for (int i = 0; i < 8; i++) {
+      out[i * 2] = (byte) (hextets[i] >>> 8);
+      out[i * 2 + 1] = (byte) hextets[i];
+    }
+    return out;
+  }
+
+  private static byte[] unwrapIpv4Mapped(byte[] ipv6) {
+    for (int i = 0; i < 10; i++) {
+      if (ipv6[i] != 0) {
+        return null;
+      }
+    }
+    if (ipv6[10] != (byte) 0xFF || ipv6[11] != (byte) 0xFF) {
+      return null;
+    }
+    return new byte[] {ipv6[12], ipv6[13], ipv6[14], ipv6[15]};
+  }
+
+  private static String formatIpv4(byte[] ipv4) {
+    return (ipv4[0] & 0xFF)
+        + "."
+        + (ipv4[1] & 0xFF)
+        + "."
+        + (ipv4[2] & 0xFF)
+        + "."
+        + (ipv4[3] & 0xFF);
+  }
+
+  private static String formatIpv6Canonical(byte[] ipv6) {
+    int[] h = new int[8];
+    for (int i = 0; i < 8; i++) {
+      h[i] = ((ipv6[i * 2] & 0xFF) << 8) | (ipv6[i * 2 + 1] & 0xFF);
+    }
+    int bestStart = -1;
+    int bestLen = 0;
+    int runStart = -1;
+    for (int i = 0; i <= 8; i++) {
+      if (i < 8 && h[i] == 0) {
+        if (runStart == -1) {
+          runStart = i;
+        }
+      } else if (runStart != -1) {
+        int runLen = i - runStart;
+        if (runLen >= 2 && runLen > bestLen) {
+          bestStart = runStart;
+          bestLen = runLen;
+        }
+        runStart = -1;
+      }
+    }
+    StringBuilder out = new StringBuilder(39);
+    for (int i = 0; i < 8; i++) {
+      if (bestLen >= 2 && i == bestStart) {
+        out.append("::");
+        i += bestLen - 1;
+        continue;
+      }
+      if (i > 0 && (bestLen < 2 || i != bestStart + bestLen)) {
+        out.append(':');
+      }
+      out.append(Integer.toHexString(h[i]));
+    }
+    return out.toString();
+  }
+
   public static String extractForwardedClientIp(
       List<String> forwardedForHeaders, Cidr trustedProxy, String fallbackPeer) {
     if (trustedProxy == null
@@ -317,18 +470,26 @@ public final class AdminSupport {
     }
     String[] parts = header.split(",", -1);
     for (int i = parts.length - 1; i >= 0; i--) {
-      String candidate = parts[i].strip();
-      if (!isValidIpv4(candidate)) {
+      String canonical = canonicalIpLiteral(parts[i].strip());
+      if (canonical == null) {
         return "";
       }
-      if (!trustedProxy.contains(candidate)) {
-        return candidate;
+      if (!trustedProxy.contains(canonical)) {
+        return canonical;
       }
     }
     return null;
   }
 
-  public record Cidr(int network, int mask) {
+  public static final class Cidr {
+    private final byte[] network;
+    private final int prefix;
+
+    private Cidr(byte[] network, int prefix) {
+      this.network = network;
+      this.prefix = prefix;
+    }
+
     public static int bits(String address) {
       String[] pcs = address.split("\\.", -1);
       check(pcs.length == 4, "IPv4");
@@ -340,21 +501,95 @@ public final class AdminSupport {
       return value;
     }
 
+    private static byte[] ipv4Bytes(int v4) {
+      return new byte[] {
+        (byte) (v4 >>> 24), (byte) (v4 >>> 16), (byte) (v4 >>> 8), (byte) v4
+      };
+    }
+
+    private static int parsePrefix(String rawPrefix, int maxPrefix) {
+      check(rawPrefix != null && rawPrefix.matches("[0-9]{1,3}"), "prefix");
+      int parsed = Integer.parseInt(rawPrefix);
+      check(parsed >= 1 && parsed <= maxPrefix, "prefix");
+      return parsed;
+    }
+
+    private static byte[] applyMask(byte[] raw, int prefix) {
+      byte[] masked = new byte[raw.length];
+      int fullBytes = prefix / 8;
+      System.arraycopy(raw, 0, masked, 0, fullBytes);
+      int remBits = prefix % 8;
+      if (remBits > 0) {
+        int mask = (0xFF << (8 - remBits)) & 0xFF;
+        masked[fullBytes] = (byte) (raw[fullBytes] & mask);
+      }
+      return masked;
+    }
+
     public static Cidr parse(String parseKey) {
+      check(parseKey != null && !parseKey.isBlank(), "CIDR");
       String[] pair = parseKey.split("/", -1);
       check(pair.length <= 2, "CIDR");
-      int prefix = pair.length == 2 ? Integer.parseInt(pair[1]) : 32;
-      check(prefix >= 1 && prefix <= 32, "prefix");
-      int mask = -1 << (32 - prefix);
-      return new Cidr(bits(pair[0]) & mask, mask);
+      String addrPart = pair[0].strip();
+      if (addrPart.contains(":")) {
+        byte[] v6 = parseIpv6Bytes(addrPart);
+        check(v6 != null, "IPv6");
+        int prefix = pair.length == 2 ? parsePrefix(pair[1].strip(), 128) : 128;
+        return new Cidr(applyMask(v6, prefix), prefix);
+      }
+      int prefix = pair.length == 2 ? parsePrefix(pair[1].strip(), 32) : 32;
+      return new Cidr(applyMask(ipv4Bytes(bits(addrPart)), prefix), prefix);
     }
 
     public boolean contains(String ip) {
-      try {
-        return (bits(ip) & mask) == network;
-      } catch (IllegalArgumentException ex) {
+      if (ip == null || ip.isBlank()) {
         return false;
       }
+      byte[] candidate = parseCandidateBytes(ip.strip());
+      if (candidate == null || candidate.length != network.length) {
+        return false;
+      }
+      int fullBytes = prefix / 8;
+      for (int i = 0; i < fullBytes; i++) {
+        if (candidate[i] != network[i]) {
+          return false;
+        }
+      }
+      int remBits = prefix % 8;
+      if (remBits > 0) {
+        int mask = (0xFF << (8 - remBits)) & 0xFF;
+        return (candidate[fullBytes] & mask) == (network[fullBytes] & mask);
+      }
+      return true;
+    }
+
+    private byte[] parseCandidateBytes(String candidate) {
+      if (network.length == 16) {
+        return parseIpv6Bytes(candidate);
+      }
+      if (isValidIpv4(candidate)) {
+        return ipv4Bytes(bits(candidate));
+      }
+      byte[] v6 = parseIpv6Bytes(candidate);
+      return v6 == null ? null : unwrapIpv4Mapped(v6);
+    }
+
+    @Override
+    public boolean equals(Object other) {
+      return other instanceof Cidr that
+          && prefix == that.prefix
+          && Arrays.equals(network, that.network);
+    }
+
+    @Override
+    public int hashCode() {
+      return 31 * Arrays.hashCode(network) + prefix;
+    }
+
+    @Override
+    public String toString() {
+      String addr = network.length == 4 ? formatIpv4(network) : formatIpv6Canonical(network);
+      return addr + "/" + prefix;
     }
   }
 }
