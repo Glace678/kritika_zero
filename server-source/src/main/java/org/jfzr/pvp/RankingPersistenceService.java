@@ -120,13 +120,6 @@ public final class RankingPersistenceService {
   private static final int MAX_WB_PAGE_SIZE = 100;
   private static final long DOTNET_EPOCH_OFFSET_SECONDS = 62_135_596_800L;
 
-  // 骑士团赛季归档名次默认分档金币奖励（无外部配表前的单一权威入口）
-  public static final long KIRENOS_REWARD_GOLD_RANK_1 = 500_000L;
-  public static final long KIRENOS_REWARD_GOLD_TOP_3 = 300_000L;
-  public static final long KIRENOS_REWARD_GOLD_TOP_10 = 150_000L;
-  public static final long KIRENOS_REWARD_GOLD_TOP_100 = 80_000L;
-  public static final long KIRENOS_REWARD_GOLD_PARTICIPATION = 30_000L;
-
   private static final String KIRENOS_CLAIM_DDL =
       "CREATE TABLE IF NOT EXISTS rank_kirenos_reward_claim ("
           + "season_key TEXT NOT NULL, character_id INTEGER NOT NULL, "
@@ -701,7 +694,8 @@ public final class RankingPersistenceService {
     boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
     boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
     boolean hasSeason = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "season_key");
-    String sql = buildGuildRankBaseSql(hasComp, hasMembers, hasSeason)
+    boolean hasMasterLookup = hasGuildMasterLookup(conn, hasMembers);
+    String sql = buildGuildRankBaseSql(hasComp, hasMembers, hasSeason, hasMasterLookup)
         + " ORDER BY total_score DESC, g.level DESC, g.id ASC LIMIT ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       int idx = bindGuildScoreParams(ps, hasComp, hasMembers, hasSeason, mode, seasonKey);
@@ -711,7 +705,8 @@ public final class RankingPersistenceService {
     }
   }
 
-  private static String buildGuildRankBaseSql(boolean hasComp, boolean hasMembers, boolean hasSeason) {
+  private static String buildGuildRankBaseSql(
+      boolean hasComp, boolean hasMembers, boolean hasSeason, boolean hasMasterLookup) {
     String scoreJoin = "";
     String scoreCol = "0";
     if (hasComp && hasMembers) {
@@ -726,9 +721,9 @@ public final class RankingPersistenceService {
             + "ON m.guild_id=g.id"
         : "";
     String countCol = hasMembers ? "COALESCE(m.member_cnt, 0)" : "0";
-    return "SELECT g.id, g.guild_id, g.level, COALESCE(g.notice_writer, '') AS notice_writer, "
+    return "SELECT g.id, g.guild_id, g.level, " + guildMasterNameColSql(hasMasterLookup) + ", "
         + scoreCol + " AS total_score, " + countCol + " AS member_cnt "
-        + "FROM game_guild g" + scoreJoin + countJoin;
+        + "FROM game_guild g" + scoreJoin + countJoin + guildMasterJoinSql(hasMasterLookup);
   }
 
   private static int bindGuildScoreParams(
@@ -1558,24 +1553,48 @@ public final class RankingPersistenceService {
     }
   }
 
-  private static String buildProdGuildCompBaseSql(boolean hasMembers) {
+  private static boolean hasGuildMasterLookup(Connection conn, boolean hasMembers)
+      throws SQLException {
+    return hasMembers
+        && PvpMatchService.hasTable(conn, "game_character")
+        && TradeModels.columnExists(conn, "guild_member", "grade");
+  }
+
+  private static String guildMasterJoinSql(boolean hasMasterLookup) {
+    if (!hasMasterLookup) {
+      return "";
+    }
+    return " LEFT JOIN (SELECT gm.guild_id, MIN(ch.name) AS master_name "
+        + "FROM guild_member gm JOIN game_character ch ON ch.id=gm.character_id "
+        + "WHERE UPPER(COALESCE(gm.grade, ''))='MASTER' GROUP BY gm.guild_id) master_info "
+        + "ON master_info.guild_id=g.id";
+  }
+
+  private static String guildMasterNameColSql(boolean hasMasterLookup) {
+    return hasMasterLookup
+        ? "COALESCE(NULLIF(master_info.master_name, ''), g.notice_writer, '') AS master_name"
+        : "COALESCE(g.notice_writer, '') AS master_name";
+  }
+
+  private static String buildProdGuildCompBaseSql(boolean hasMembers, boolean hasMasterLookup) {
     String countJoin = hasMembers
         ? " LEFT JOIN (SELECT guild_id, COUNT(*) AS member_cnt FROM guild_member GROUP BY guild_id) m "
             + "ON m.guild_id=g.id"
         : "";
     String countCol = hasMembers ? "COALESCE(m.member_cnt, 0)" : "0";
-    return "SELECT g.id, g.guild_id, g.level, COALESCE(g.notice_writer, '') AS notice_writer, "
+    return "SELECT g.id, g.guild_id, g.level, " + guildMasterNameColSql(hasMasterLookup) + ", "
         + "COALESCE(c.rating_point, 0) AS rating_point, COALESCE(c.war_point, 0) AS war_point, "
         + countCol + " AS member_cnt "
         + "FROM game_guild g "
         + "LEFT JOIN guild_comp_entry c ON c.guild_id=g.id AND c.season_key=?"
-        + countJoin;
+        + countJoin + guildMasterJoinSql(hasMasterLookup);
   }
 
   private static List<GuildCompRankRow> queryProdGuildCompLeaderboard(
       Connection conn, String seasonKey, int limit) throws SQLException {
     boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
-    String sql = buildProdGuildCompBaseSql(hasMembers)
+    boolean hasMasterLookup = hasGuildMasterLookup(conn, hasMembers);
+    String sql = buildProdGuildCompBaseSql(hasMembers, hasMasterLookup)
         + " ORDER BY rating_point DESC, war_point DESC, g.id ASC LIMIT ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, seasonKey);
@@ -1596,10 +1615,11 @@ public final class RankingPersistenceService {
     if (guildId == null) {
       return null;
     }
-    String baseSql = buildProdGuildCompBaseSql(true);
-    String sql = "SELECT rank_num, id, guild_id, level, notice_writer, rating_point, war_point, member_cnt FROM ("
+    boolean hasMasterLookup = hasGuildMasterLookup(conn, true);
+    String baseSql = buildProdGuildCompBaseSql(true, hasMasterLookup);
+    String sql = "SELECT rank_num, id, guild_id, level, master_name, rating_point, war_point, member_cnt FROM ("
         + "SELECT ROW_NUMBER() OVER (ORDER BY rating_point DESC, war_point DESC, id ASC) AS rank_num, "
-        + "id, guild_id, level, notice_writer, rating_point, war_point, member_cnt FROM (" + baseSql + ")"
+        + "id, guild_id, level, master_name, rating_point, war_point, member_cnt FROM (" + baseSql + ")"
         + ") WHERE id = ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setString(1, seasonKey);
@@ -1615,7 +1635,8 @@ public final class RankingPersistenceService {
     }
   }
 
-  private static String buildProdGuildBossBaseSql(boolean hasMembers, boolean hasSpawn) {
+  private static String buildProdGuildBossBaseSql(
+      boolean hasMembers, boolean hasSpawn, boolean hasMasterLookup) {
     String spawnJoin = hasSpawn ? " LEFT JOIN guild_boss_spawn bs ON bs.guild_id=g.id" : "";
     String spawnCol = hasSpawn ? "COALESCE(bs.stage_level, 0)" : "0";
     String countJoin = hasMembers
@@ -1623,21 +1644,22 @@ public final class RankingPersistenceService {
             + "ON m.guild_id=g.id"
         : "";
     String countCol = hasMembers ? "COALESCE(m.member_cnt, 0)" : "0";
-    return "SELECT g.id, g.guild_id, g.level, COALESCE(g.notice_writer, '') AS notice_writer, "
+    return "SELECT g.id, g.guild_id, g.level, " + guildMasterNameColSql(hasMasterLookup) + ", "
         + "COALESCE(bp.total_score, 0) AS total_score, COALESCE(bp.max_stage, 0) AS max_stage, "
         + spawnCol + " AS spawn_stage, " + countCol + " AS member_cnt "
         + "FROM game_guild g "
         + "LEFT JOIN (SELECT guild_id, COALESCE(SUM(boss_point), 0) AS total_score, "
         + "COALESCE(MAX(highest_cleared_stage_level), 0) AS max_stage "
         + "FROM guild_boss_member_progress GROUP BY guild_id) bp ON bp.guild_id=g.id"
-        + spawnJoin + countJoin;
+        + spawnJoin + countJoin + guildMasterJoinSql(hasMasterLookup);
   }
 
   private static List<GuildRankEntry> queryProdGuildBossLeaderboard(
       Connection conn, int limit) throws SQLException {
     boolean hasMembers = PvpMatchService.hasTable(conn, "guild_member");
     boolean hasSpawn = PvpMatchService.hasTable(conn, "guild_boss_spawn");
-    String sql = buildProdGuildBossBaseSql(hasMembers, hasSpawn)
+    boolean hasMasterLookup = hasGuildMasterLookup(conn, hasMembers);
+    String sql = buildProdGuildBossBaseSql(hasMembers, hasSpawn, hasMasterLookup)
         + " ORDER BY total_score DESC, max_stage DESC, spawn_stage DESC, g.level DESC, g.id ASC LIMIT ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, limit);
@@ -1656,10 +1678,11 @@ public final class RankingPersistenceService {
       return null;
     }
     boolean hasSpawn = PvpMatchService.hasTable(conn, "guild_boss_spawn");
-    String baseSql = buildProdGuildBossBaseSql(true, hasSpawn);
-    String sql = "SELECT rank_num, id, guild_id, level, notice_writer, total_score, member_cnt FROM ("
+    boolean hasMasterLookup = hasGuildMasterLookup(conn, true);
+    String baseSql = buildProdGuildBossBaseSql(true, hasSpawn, hasMasterLookup);
+    String sql = "SELECT rank_num, id, guild_id, level, master_name, total_score, member_cnt FROM ("
         + "SELECT ROW_NUMBER() OVER (ORDER BY total_score DESC, max_stage DESC, spawn_stage DESC, level DESC, id ASC) AS rank_num, "
-        + "id, guild_id, level, notice_writer, total_score, member_cnt FROM (" + baseSql + ")"
+        + "id, guild_id, level, master_name, total_score, member_cnt FROM (" + baseSql + ")"
         + ") WHERE id = ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, guildId);
@@ -1964,10 +1987,11 @@ public final class RankingPersistenceService {
     }
     boolean hasComp = PvpMatchService.hasTable(conn, "p12_guild_competition");
     boolean hasSeason = hasComp && TradeModels.columnExists(conn, "p12_guild_competition", "season_key");
-    String baseSql = buildGuildRankBaseSql(hasComp, true, hasSeason);
-    String sql = "SELECT rank_num, id, guild_id, level, notice_writer, total_score, member_cnt FROM ("
+    boolean hasMasterLookup = hasGuildMasterLookup(conn, true);
+    String baseSql = buildGuildRankBaseSql(hasComp, true, hasSeason, hasMasterLookup);
+    String sql = "SELECT rank_num, id, guild_id, level, master_name, total_score, member_cnt FROM ("
         + "SELECT ROW_NUMBER() OVER (ORDER BY total_score DESC, level DESC, id ASC) AS rank_num, "
-        + "id, guild_id, level, notice_writer, total_score, member_cnt FROM (" + baseSql + ")"
+        + "id, guild_id, level, master_name, total_score, member_cnt FROM (" + baseSql + ")"
         + ") WHERE id = ?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       int idx = bindGuildScoreParams(ps, hasComp, true, hasSeason, mode, seasonKey);
@@ -2282,24 +2306,6 @@ public final class RankingPersistenceService {
     overrides.put("Rank", encodeMentorRanks(rows));
   }
 
-  public static long resolveKirenosRewardGold(int rank) {
-    if (rank <= 0) {
-      return 0L;
-    }
-    if (rank == 1) {
-      return KIRENOS_REWARD_GOLD_RANK_1;
-    }
-    if (rank <= 3) {
-      return KIRENOS_REWARD_GOLD_TOP_3;
-    }
-    if (rank <= 10) {
-      return KIRENOS_REWARD_GOLD_TOP_10;
-    }
-    if (rank <= 100) {
-      return KIRENOS_REWARD_GOLD_TOP_100;
-    }
-    return KIRENOS_REWARD_GOLD_PARTICIPATION;
-  }
   private static final String KIRENOS_REWARD_TIERS_SETTING_KEY = "kirenos_rank_reward_tiers";
   private static final int KIRENOS_RESULT_OK = 0;
   private static final int KIRENOS_RESULT_UNRANKED = 3;
