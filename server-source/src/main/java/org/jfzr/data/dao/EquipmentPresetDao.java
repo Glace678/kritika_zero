@@ -131,8 +131,10 @@ public final class EquipmentPresetDao {
     String expireFilter = hasExpireTime ? " AND (" + EXPIRE_VALID_CLAUSE + ")" : "";
     String sql = """
         SELECT i.item_id FROM character_inventory i
-        WHERE i.character_id=? AND i.equipped=0
+        JOIN inventory_tab_map t ON t.tab_value=i.tab
+        WHERE i.character_id=? AND i.equipped=0 AND i.stack_count=1 AND i.slot_index>=0
           AND (i.item_serial & 4294967295)=? AND (i.item_serial_hi & 4294967295)=?
+          AND t.scope='ROLE' AND t.code='EQUIPMENT_TAB'
         """ + expireFilter;
     try (var read = connection.prepareStatement(sql)) {
       read.setLong(1, character);
@@ -349,8 +351,6 @@ public final class EquipmentPresetDao {
         var request = EquipmentActionDao.ownedRequest(
             connection, character, new EquipmentActionDao.PairSlot(item.slot(), uid));
         result.add(equipment.apply(connection, request, character, true));
-      } else if (item.expired()) {
-        unequipToBag(connection, character, item, result);
       }
     }
     return result;
@@ -359,7 +359,11 @@ public final class EquipmentPresetDao {
   private void clearUnrequested(Connection connection, long character, List<Worn> current,
       Map<Integer, Long> target, ArrayList<EquipmentActionDao.Change> result) throws Exception {
     for (var item : current) {
-      if (item.uid() != 0L && !target.containsKey(item.slot())) {
+      if (item.uid() == 0L) {
+        continue;
+      }
+      Long uid = target.get(item.slot());
+      if (uid == null || (uid == item.uid() && item.expired())) {
         unequipToBag(connection, character, item, result);
       }
     }

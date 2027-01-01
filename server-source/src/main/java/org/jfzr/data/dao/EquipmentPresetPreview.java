@@ -100,7 +100,7 @@ public final class EquipmentPresetPreview {
       if (Files.isRegularFile(resourceRoot.resolve("Common/Database/GuildInfo.xml"))) {
         SoloGuildProgress.attachSnapshotCatalog(database, resourceRoot);
       }
-      var equipment = new EquipmentDao(database, resource).snapshot(owner.character());
+      var equipment = new EquipmentDao(database, resource).snapshotReadOnly(owner.character());
       var panel = new PlayerStatusCalculator(database, resource);
       var values = panel.calculate(definition.profession(), definition.level(), equipment).values();
       return new Panel(definition.profession(), definition.level(), values);
