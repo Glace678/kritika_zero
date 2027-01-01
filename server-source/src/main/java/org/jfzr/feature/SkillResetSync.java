@@ -19,6 +19,7 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 import org.jfzr.combat.SkillBlessings;
 import org.jfzr.data.dao.*;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.*;
 import org.jfzr.session.Session;
@@ -48,6 +49,7 @@ final class SkillResetSync {
 
   private static void publishSkillReset(GameContext ctx, Session clientSession, Result result) {
     SkillBlessings.clearForCharacter(clientSession.characterId());
+    int skillTabIndex = SkillGrowthSync.resolveSkillTabIndex(ctx, clientSession.characterId());
     FeatureDb.InvRow before = result.stone();
     ctx.sendPacket(
         clientSession, new Packet(60812, ConsumableUseCodec.used(before, before.count() - 1)));
@@ -62,7 +64,7 @@ final class SkillResetSync {
                   entry.getKey(),
                   entry.getValue(),
                   clientSession.playerSerial(),
-                  0)));
+                  skillTabIndex)));
     }
 
     for (int slot : result.cleared()) {
@@ -80,7 +82,7 @@ final class SkillResetSync {
             0xFE35,
             new PacketWriter()
                 .u32(0)
-                .u32(0)
+                .u32(Integer.toUnsignedLong(skillTabIndex))
                 .u32(Integer.toUnsignedLong(clientSession.playerSerial()))
                 .toByteArray()));
     byte[] response =
@@ -331,20 +333,59 @@ final class SkillResetSync {
     }
   }
 
-  private static Integer paidSlot(
+  private record PaidSkillMatch(boolean activePresent, Integer slot) {}
+
+  private static boolean matchesSnapshotLevel(
+      Connection connection, long characterId, String skill, int expected) throws SQLException {
+    if (!TradeModels.tableExists(connection, SkillTabSnapshotStore.TABLE_NAME)) {
+      return false;
+    }
+    String sql =
+        "SELECT level FROM " + SkillTabSnapshotStore.TABLE_NAME
+            + " WHERE character_id=? AND skill_id=?";
+    try (var query = connection.prepareStatement(sql)) {
+      query.setLong(1, characterId);
+      query.setString(2, skill);
+      return hasMatchingSnapshotRow(connection, characterId, skill, expected, query);
+    }
+  }
+
+  private static boolean hasMatchingSnapshotRow(
+      Connection connection, long characterId, String skill, int expected, PreparedStatement query)
+      throws SQLException {
+    try (var rows = query.executeQuery()) {
+      while (rows.next()) {
+        int snapLevel = rows.getInt(1);
+        if (snapLevel == expected
+            || matchesAutoGrowth(connection, characterId, skill, expected, snapLevel)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private static PaidSkillMatch paidSlot(
       Connection connection, long characterId, PreparedStatement query, String skill, int expected)
       throws SQLException {
     query.setString(2, skill);
     try (var rows = query.executeQuery()) {
       if (!rows.next()) {
+        if (matchesSnapshotLevel(connection, characterId, skill, expected)) {
+          return new PaidSkillMatch(false, null);
+        }
         throw new IllegalArgumentException("Skill changed outside paid history");
       }
       int actual = rows.getInt(1);
-      if (actual != expected && !matchesAutoGrowth(connection, characterId, skill, expected, actual)) {
-        throw new IllegalArgumentException("Skill changed outside paid history");
+      int slotValue = rows.getInt(2);
+      Integer slot = rows.wasNull() ? null : slotValue;
+      if (actual == expected || matchesAutoGrowth(connection, characterId, skill, expected, actual)) {
+        return new PaidSkillMatch(true, slot);
       }
-      int slot = rows.getInt(2);
-      return rows.wasNull() ? null : slot;
+      if (actual < expected && matchesSnapshotLevel(connection, characterId, skill, expected)) {
+        return new PaidSkillMatch(true, slot);
+      }
+      throw new IllegalArgumentException("Skill changed outside paid history");
     }
   }
 
@@ -361,7 +402,11 @@ final class SkillResetSync {
       delete.setLong(1, characterId);
       for (var skill : history.levels().entrySet()) {
         String name = skill.getKey();
-        Integer slot = paidSlot(connection, characterId, read, name, history.previous().get(name));
+        PaidSkillMatch match =
+            paidSlot(connection, characterId, read, name, history.previous().get(name));
+        if (!match.activePresent()) {
+          continue;
+        }
         int base = skill.getValue();
         int changed;
         if (base > 0) {
@@ -371,8 +416,8 @@ final class SkillResetSync {
         } else {
           delete.setString(2, name);
           changed = delete.executeUpdate();
-          if (slot != null) {
-            cleared.add(slot);
+          if (match.slot() != null) {
+            cleared.add(match.slot());
           }
         }
         if (changed != 1) {
@@ -486,6 +531,7 @@ final class SkillResetSync {
     }
     var cleared = new LinkedHashSet<Integer>();
     restorePaidSkillLevels(connection, characterId, history, cleared);
+    SkillTabSnapshotStore.clearSnapshots(connection, characterId);
     synchronizedLevels(connection, characterId, history.levels());
     int after = Math.addExact(history.before(), history.refund());
     recordRefund(connection, characterId, after, history.high());

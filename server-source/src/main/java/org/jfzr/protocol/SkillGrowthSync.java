@@ -9,6 +9,7 @@ package org.jfzr.protocol;
 import java.sql.Connection;
 import java.sql.SQLException;
 import org.jfzr.data.dao.SkillGrowthDao;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.P12ProgressionMiscService;
 import org.jfzr.game.GameContext;
 import org.jfzr.session.Session;
@@ -37,16 +38,20 @@ public final class SkillGrowthSync {
     }
   }
 
-  static int resolveSkillTabIndex(GameContext gameContext, int characterId) {
+  public static int resolveSkillTabIndex(GameContext gameContext, int characterId) {
     try (Connection conn = gameContext.database().open()) {
       P12ProgressionMiscService.SkillTabState state =
           P12ProgressionMiscService.loadSkillTabState(conn, characterId);
       if (state.extendSkillTab()) {
         return state.selectedTabIndex();
       }
+      if (!TradeModels.tableExists(conn, "gameplay_setting")) {
+        return 0;
+      }
     } catch (SQLException failure) {
       throw new IllegalStateException("Read active skill tab failed", failure);
     }
-    return Integer.parseInt(gameContext.stageInfos().setting("promotion.skill_tab_index"));
+    String configured = gameContext.stageInfos().optionalSetting("promotion.skill_tab_index");
+    return configured == null ? 0 : Integer.parseInt(configured);
   }
 }
