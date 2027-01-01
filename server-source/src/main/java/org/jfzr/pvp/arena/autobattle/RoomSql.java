@@ -417,42 +417,48 @@ final class RoomSql {
     long accB = loadAccountId(conn, charB);
     boolean byAccount = accA > 0 && accB > 0;
     long dayStart = now - Math.floorMod(now, DAY_MS);
-    String forfeitFilter = forfeit
-        ? " AND l.seed_hex IN ('forfeit', 'FORFEIT_DISCONNECT', 'FORFEIT_TIMEOUT')" : "";
+    String select = "SELECT COALESCE(MAX(l.settled_at),0),"
+        + " COALESCE(SUM(CASE WHEN l.settled_at>=? THEN 1 ELSE 0 END),0),"
+        + " COALESCE(SUM(CASE WHEN l.settled_at>=?"
+        + " AND l.seed_hex IN ('forfeit', 'FORFEIT_DISCONNECT', 'FORFEIT_TIMEOUT')"
+        + " THEN 1 ELSE 0 END),0)";
     String sql = byAccount
-        ? "SELECT COALESCE(MAX(l.settled_at),0),"
-            + " COALESCE(SUM(CASE WHEN l.settled_at>=? THEN 1 ELSE 0 END),0)"
+        ? select
             + " FROM p14_auto_battle_log l"
             + " JOIN game_character co ON co.id=l.owner_id"
             + " JOIN game_character cg ON cg.id=l.guest_id"
             + " WHERE l.rated=1"
             + " AND ((co.account_id=? AND cg.account_id=?) OR (co.account_id=? AND cg.account_id=?))"
-            + forfeitFilter
-        : "SELECT COALESCE(MAX(l.settled_at),0),"
-            + " COALESCE(SUM(CASE WHEN l.settled_at>=? THEN 1 ELSE 0 END),0)"
+        : select
             + " FROM p14_auto_battle_log l"
             + " WHERE l.rated=1"
-            + " AND ((l.owner_id=? AND l.guest_id=?) OR (l.owner_id=? AND l.guest_id=?))"
-            + forfeitFilter;
+            + " AND ((l.owner_id=? AND l.guest_id=?) OR (l.owner_id=? AND l.guest_id=?))";
     long idA = byAccount ? accA : charA;
     long idB = byAccount ? accB : charB;
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, dayStart);
-      ps.setLong(2, idA);
-      ps.setLong(3, idB);
+      ps.setLong(2, dayStart);
+      ps.setLong(3, idA);
       ps.setLong(4, idB);
-      ps.setLong(5, idA);
+      ps.setLong(5, idB);
+      ps.setLong(6, idA);
       try (ResultSet rs = ps.executeQuery()) {
         if (!rs.next()) {
           return true;
         }
         long lastSettledAt = rs.getLong(1);
-        int dailyCount = rs.getInt(2);
+        int dailyTotalCount = rs.getInt(2);
+        int dailyForfeitCount = rs.getInt(3);
         if (lastSettledAt > 0 && now - lastSettledAt < PAIR_RATING_COOLDOWN_MS) {
           return false;
         }
-        int dailyLimit = forfeit ? DAILY_PAIR_FORFEIT_RATED_LIMIT : DAILY_PAIR_RATED_LIMIT;
-        return dailyCount < dailyLimit;
+        if (dailyTotalCount >= DAILY_PAIR_RATED_LIMIT) {
+          return false;
+        }
+        if (forfeit && dailyForfeitCount >= DAILY_PAIR_FORFEIT_RATED_LIMIT) {
+          return false;
+        }
+        return true;
       }
     }
   }

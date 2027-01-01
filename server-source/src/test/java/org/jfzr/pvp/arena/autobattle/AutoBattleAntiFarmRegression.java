@@ -42,9 +42,10 @@ public final class AutoBattleAntiFarmRegression {
       verifyRapidNormalRematches(work.resolve("rapid-normal.db"));
       verifyForfeitAfterNormalAndRepeatForfeits(work.resolve("repeat-forfeit.db"));
       verifyDailyNormalMatchLimitAfterCooldown(work.resolve("daily-limit.db"));
+      verifyForfeitBlockedAfterDailyNormalLimit(work.resolve("daily-limit-forfeit.db"));
       verifyAccountPairSharingAndDistinctOpponent(work.resolve("account-pair.db"));
       verifyLegacySchemaMigrationAndCharFallback(work.resolve("legacy-migration.db"));
-      System.out.println("PASS: AutoBattleAntiFarmRegression (5/5 passed)");
+      System.out.println("PASS: AutoBattleAntiFarmRegression (6/6 passed)");
     } finally {
       if (prevRoot == null) {
         System.clearProperty("jfzr.resourceRoot");
@@ -127,14 +128,28 @@ public final class AutoBattleAntiFarmRegression {
       int ownerAfterNormal = scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201");
       int guestAfterNormal = scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202");
 
+      // 正常对局后 60 秒冷却内立即认输必须降级为 rated=0，防止 60 秒内双刷。
+      triggerAsymmetricLockForfeit(dao, owner, guest, false);
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201") == ownerAfterNormal,
+          "forfeit within 60s cooldown after normal match must not change owner ELO");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202") == guestAfterNormal,
+          "forfeit within 60s cooldown after normal match must not change guest ELO");
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log"
+          + " WHERE seed_hex='forfeit' AND rated=0"
+          + " AND owner_rating_delta=0 AND guest_rating_delta=0") == 1,
+          "forfeit within 60s cooldown must be marked rated=0 with 0 delta");
+
+      // 跨过 60 秒冷却且当日总计分未满 3 场时，首次认输仍应按 rated=1 施加完整 ELO_K 惩罚。
+      joinRoom(dao, guest, roomId);
+      shiftAllLogsBack(db, COOLDOWN_STEP_MS);
       triggerAsymmetricLockForfeit(dao, owner, guest, false);
       int ownerAfterFirstForfeit = scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201");
       int guestAfterFirstForfeit = scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202");
       check(ownerAfterFirstForfeit > ownerAfterNormal && guestAfterFirstForfeit < guestAfterNormal,
-          "1st forfeit immediately after normal match must still apply full ELO_K penalty");
+          "1st forfeit after 60s cooldown must apply full ELO_K penalty");
       check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log"
           + " WHERE seed_hex='forfeit' AND rated=1") == 1,
-          "1st forfeit must be marked rated=1");
+          "1st post-cooldown forfeit must be marked rated=1");
 
       for (int i = 2; i <= 10; i++) {
         joinRoom(dao, guest, roomId);
@@ -147,11 +162,11 @@ public final class AutoBattleAntiFarmRegression {
 
       check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log"
           + " WHERE seed_hex IN ('forfeit','FORFEIT_DISCONNECT') AND rated=1") == 1,
-          "only 1st forfeit of the day may be rated=1");
+          "only 1st post-cooldown forfeit of the day may be rated=1");
       check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log"
           + " WHERE seed_hex IN ('forfeit','FORFEIT_DISCONNECT') AND rated=0"
-          + " AND owner_rating_delta=0 AND guest_rating_delta=0") == 9,
-          "forfeits 2..10 must record rated=0 and 0 rating delta");
+          + " AND owner_rating_delta=0 AND guest_rating_delta=0") == 10,
+          "cooldown forfeit and repeat forfeits 2..10 must record rated=0 and 0 rating delta");
       check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201") == ownerAfterFirstForfeit,
           "repeat forfeits must not increase owner ELO");
       check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202") == guestAfterFirstForfeit,
@@ -211,6 +226,71 @@ public final class AutoBattleAntiFarmRegression {
         check(RoomSql.canScorePair(conn, 201, 202, false, nextUtcDay),
             "next UTC day must reset daily pair limit");
       }
+    }
+  }
+
+  private static void verifyForfeitBlockedAfterDailyNormalLimit(Path dbPath) throws Exception {
+    try (Database db = openDatabase(dbPath)) {
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session owner = actor(201, 2001L, "OwnerA");
+      Session guest = actor(202, 2002L, "GuestA");
+      int roomId = createAndJoin(dao, owner, guest);
+
+      for (int i = 0; i < RoomSql.DAILY_PAIR_RATED_LIMIT; i++) {
+        if (i > 0) {
+          shiftAllLogsBack(db, COOLDOWN_STEP_MS);
+        }
+        playNormalMatchAndClaimReceipt(dao, owner, guest);
+      }
+      int ownerAtCap = scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201");
+      int guestAtCap = scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202");
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log WHERE rated=1") == 3,
+          "pair must reach 3 rated normal matches");
+
+      // 打满当日 3 场正常计分赛后，60 秒冷却内调用 canScorePair(forfeit=true) 与退房认输均必须被拦截。
+      try (Connection conn = db.open()) {
+        long now = System.currentTimeMillis();
+        check(!RoomSql.canScorePair(conn, 201, 202, false, now),
+            "normal scoring must be blocked after 3 rated matches");
+        check(!RoomSql.canScorePair(conn, 201, 202, true, now),
+            "forfeit scoring within cooldown must be blocked after 3 rated matches");
+      }
+      triggerAsymmetricLockForfeit(dao, owner, guest, false);
+
+      // 跨过 60 秒冷却后（同自然日），退房认输、断线弃权与超时弃权仍须受每日 3 场总上限拦截。
+      shiftAllLogsBack(db, COOLDOWN_STEP_MS);
+      try (Connection conn = db.open()) {
+        long now = System.currentTimeMillis();
+        check(!RoomSql.canScorePair(conn, 201, 202, true, now),
+            "forfeit scoring after cooldown must still be blocked by daily 3-match cap");
+        check(RoomSql.canScorePair(conn, 201, 202, true, now + 86_400_000L),
+            "next UTC day must reset forfeit scoring after daily 3-match cap");
+      }
+      joinRoom(dao, guest, roomId);
+      triggerAsymmetricLockForfeit(dao, owner, guest, false);
+      joinRoom(dao, guest, roomId);
+      triggerAsymmetricLockForfeit(dao, owner, guest, true);
+      joinRoom(dao, guest, roomId);
+      triggerTimeoutForfeit(db, dao, owner, guest, roomId);
+
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log WHERE rated=1") == 3,
+          "no forfeit may become rated=1 after daily 3-match cap");
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log"
+          + " WHERE seed_hex IN ('forfeit','FORFEIT_DISCONNECT','FORFEIT_TIMEOUT')"
+          + " AND rated=0 AND owner_rating_delta=0 AND guest_rating_delta=0") == 4,
+          "all leave/disconnect/timeout forfeits after cap must record rated=0 and 0 deltas");
+      check(scalarInt(db, "SELECT count(*) FROM p14_auto_battle_log"
+          + " WHERE seed_hex='FORFEIT_TIMEOUT' AND rated=0"
+          + " AND owner_rating_delta=0 AND guest_rating_delta=0") == 1,
+          "timeout forfeit after cap must record rated=0 and 0 deltas");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=201") == ownerAtCap,
+          "forfeits after daily cap must not change owner ELO");
+      check(scalarInt(db, "SELECT rating FROM p14_auto_rating WHERE character_id=202") == guestAtCap,
+          "forfeits after daily cap must not change guest ELO");
+      check(scalarInt(db, "SELECT wins FROM p14_auto_rating WHERE character_id=201") == 3,
+          "forfeits after daily cap must not increment owner wins");
+      check(scalarInt(db, "SELECT losses FROM p14_auto_rating WHERE character_id=202") == 3,
+          "forfeits after daily cap must not increment guest losses");
     }
   }
 
@@ -290,8 +370,12 @@ public final class AutoBattleAntiFarmRegression {
           "legacy row must default to rated=1 after migration");
       check(!RoomSql.canScorePair(conn, 902, 901, false, fixedNow + 10_000L),
           "character-pair fallback must enforce unordered 60s cooldown");
+      check(!RoomSql.canScorePair(conn, 902, 901, true, fixedNow + 10_000L),
+          "character-pair fallback must enforce unordered 60s cooldown for forfeit");
       check(RoomSql.canScorePair(conn, 902, 901, false, fixedNow + COOLDOWN_STEP_MS),
           "character-pair fallback must allow scoring after 60s cooldown");
+      check(RoomSql.canScorePair(conn, 902, 901, true, fixedNow + COOLDOWN_STEP_MS),
+          "character-pair fallback must allow forfeit scoring after 60s cooldown");
     }
   }
 
@@ -323,6 +407,19 @@ public final class AutoBattleAntiFarmRegression {
     } else {
       applyOk(dao, guest, OP_AUTOBATTLE_LEAVE, EMPTY);
     }
+  }
+
+  private static void triggerTimeoutForfeit(
+      Database db, P12WaveStateDao dao, Session owner, Session guest, int roomId) throws Exception {
+    applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {1});
+    applyOk(dao, guest, OP_AUTOBATTLE_READY, new byte[] {1});
+    applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_STRONG, true));
+    applyOk(dao, owner, OP_AUTOBATTLE_FINISH, EMPTY);
+    long expired = System.currentTimeMillis() - 1_000L;
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("UPDATE p14_auto_room SET phase_deadline_at=" + expired + " WHERE id=" + roomId);
+    }
+    applyOk(dao, owner, OP_AUTOBATTLE_READY, new byte[] {0});
   }
 
   private static int createAndJoin(P12WaveStateDao dao, Session owner, Session guest) {
