@@ -122,6 +122,11 @@ public final class L017WorldBossProtocolRouter {
     return P12_WAVE_C2S.contains(opcode);
   }
 
+  /** 判断指定 C2S 操作码（含历史兼容码）是否需要加载 WorldBossCatalog。 */
+  public static boolean requiresCatalog(int opcode) {
+    return canonicalizeOpcode(opcode) == C2S_DAMAGE_REWARD;
+  }
+
   /** 面向 P4ReadOnlyQueries 的次日挂载入口（处理 0xB804/0xC356 与 0xE45A/0x4BB9）。 */
   public static boolean tryHandleReadOnlyQuery(
       GameContext context, Session session, Packet packet) {
@@ -143,7 +148,10 @@ public final class L017WorldBossProtocolRouter {
     if (!supportsP12WaveOpcode(packet.opcode())) {
       return false;
     }
-    WorldBossCatalog catalog = L017CatalogGuard.loadConfiguredCatalog().orElse(null);
+    WorldBossCatalog catalog =
+        requiresCatalog(packet.opcode())
+            ? L017CatalogGuard.loadConfiguredCatalog().orElse(null)
+            : null;
     RouteResult res = route(
         context.database(), session.characterId(), packet, catalog, Instant.now());
     return sendOutbound(context, session, res);
