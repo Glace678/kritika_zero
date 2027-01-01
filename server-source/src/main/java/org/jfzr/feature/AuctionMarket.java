@@ -266,7 +266,8 @@ final class AuctionMarket {
     requireEnabled();
     int n = request.i(5), period = request.i(4);
     long price = request.oid(3);
-    require(n > 0 && n <= 12 && price >= 1 && price <= 1_000_000 && period >= 0 && period < 3);
+    long minPrice = Phase9Auction.minValidPrice(Phase9Auction.feeBps());
+    require(n > 0 && n <= 12 && price >= minPrice && price <= 1_000_000 && period >= 0 && period < 3);
     var currentEntry = entry(connection, request.i(1), request.i(2));
     require(
         currentEntry.qty() >= n

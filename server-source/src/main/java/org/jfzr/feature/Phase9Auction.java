@@ -99,6 +99,10 @@ public final class Phase9Auction {
     return Math.min(gross, Math.max(1L, fee));
   }
 
+  public static long minValidPrice(int bps) {
+    return bps > 0 ? 2L : 1L;
+  }
+
   static void requireEnabled() {
     if (!isEnabled()) {
       throw new IllegalStateException("Auction house is disabled");
@@ -153,8 +157,11 @@ public final class Phase9Auction {
       Database db, long sellerId, int tab, int slotIndex, int count,
       long buyoutPrice, long startBid, int durationDays, long nowSec) throws Exception {
     requireEnabled();
+    long minPrice = minValidPrice(feeBps());
     if (sellerId <= 0L || count <= 0 || buyoutPrice < 0L || startBid < 0L
         || (buyoutPrice == 0L && startBid == 0L)
+        || (buyoutPrice > 0L && buyoutPrice < minPrice)
+        || (startBid > 0L && startBid < minPrice)
         || (buyoutPrice > 0L && startBid >= buyoutPrice)
         || durationDays < 1 || durationDays > 7) {
       throw new IllegalArgumentException("Invalid auction listing parameters");
@@ -195,6 +202,14 @@ public final class Phase9Auction {
   static long insertFullListing(
       Connection conn, long sellerId, int tab, int slotIndex, int count,
       long buyoutPrice, long startBid, long durationSec, long nowSec) throws SQLException {
+    long minPrice = minValidPrice(feeBps());
+    if (buyoutPrice < 0L || startBid < 0L
+        || (buyoutPrice == 0L && startBid == 0L)
+        || (buyoutPrice > 0L && buyoutPrice < minPrice)
+        || (startBid > 0L && startBid < minPrice)
+        || (buyoutPrice > 0L && startBid >= buyoutPrice)) {
+      throw new IllegalArgumentException("Invalid auction listing parameters");
+    }
     // Both the actual bid and buyout paths represent accepted prices as signed 32-bit gold.
     if (buyoutPrice > Integer.MAX_VALUE || startBid > Integer.MAX_VALUE) {
       throw new IllegalArgumentException("Auction price exceeds the supported wallet amount");

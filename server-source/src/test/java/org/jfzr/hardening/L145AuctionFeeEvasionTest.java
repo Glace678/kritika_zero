@@ -1,4 +1,4 @@
-// 【职责】回归验证拍卖手续费向上取整、最低 1 金币保底、拆单逃税封堵与 1 金币成交零收益边界。
+// 【职责】回归验证拍卖手续费向上取整、最低 1 金币保底、拆单逃税封堵与有税最低 2 金币/免税 1 金币挂牌成交边界。
 // 【上下游】调用 Phase9Auction.calculateFee 及隔离 SQLite 上的 listItem/placeBid/buyout/settleExpiredListings 核对税费、余额与邮件。
 // 【线程/不变量】单进程隔离临时 SQLite 库，严禁污染外部存档或遗留系统属性。
 // 【修改后的验证入口】运行 python3 server-source/build.py 后编译并执行 org.jfzr.hardening.L145AuctionFeeEvasionTest。
@@ -72,6 +72,10 @@ public final class L145AuctionFeeEvasionTest {
     check(Phase9Auction.calculateFee(100L, MAX_BPS + 5000) == 50L, "bps above MAX_FEE_BPS clamped");
     check(Phase9Auction.calculateFee(Long.MAX_VALUE, MAX_BPS) == Long.MAX_VALUE / 2 + 1L,
         "gross=Long.MAX_VALUE bps=MAX_FEE_BPS rounds up without overflow");
+    check(Phase9Auction.minValidPrice(DEFAULT_BPS) == 2L, "minValidPrice(500) should be 2");
+    check(Phase9Auction.minValidPrice(1) == 2L, "minValidPrice(1) should be 2");
+    check(Phase9Auction.minValidPrice(0) == 1L, "minValidPrice(0) should be 1");
+    check(Phase9Auction.minValidPrice(-500) == 1L, "minValidPrice(-500) should be 1");
   }
 
   private static void testOneGoldSettlementBuyoutAndExpiry() throws Exception {
@@ -81,37 +85,90 @@ public final class L145AuctionFeeEvasionTest {
       initSchema(db);
       Phase9Auction.installSchema(db);
 
-      // 1) Buyout at gross=1: fee=1, net=0, no exception, no empty mail
-      var buyoutListing = Phase9Auction.listItem(db, 1L, 0, 0, 1, 1L, 0L, 1, 1000L);
-      var sold = Phase9Auction.buyout(db, 2L, buyoutListing.listingId(), 1001L);
-      check(sold.grossPrice() == 1L && sold.fee() == 1L && sold.netProceeds() == 0L,
-          "1-gold buyout has fee=1 and net=0");
+      // 1) Taxed mode rejects 1-gold buyout/startBid listings without mutating seller inventory or gold
+      expectIllegalArg(() -> Phase9Auction.listItem(db, 1L, 0, 0, 1, 1L, 0L, 1, 1000L),
+          "taxed 1-gold buyout listing must be rejected");
+      expectIllegalArg(() -> Phase9Auction.listItem(db, 1L, 0, 0, 1, 0L, 1L, 1, 1000L),
+          "taxed 1-gold startBid listing must be rejected");
+      expectIllegalArg(() -> Phase9Auction.listItem(db, 1L, 0, 0, 1, 2L, 1L, 1, 1000L),
+          "taxed startBid=1 with buyout=2 must be rejected");
+      check(scalar(db, "SELECT count(*) FROM character_inventory WHERE character_id=1") == 3L,
+          "seller inventory unchanged after rejected 1-gold listings");
       check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 5000L,
-          "seller gold unchanged on 1-gold buyout");
-      check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 4999L,
-          "buyer paid 1 gold on 1-gold buyout");
-      check(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=1") == 0L,
-          "no empty currency mail sent to seller on 1-gold buyout");
-      check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L,
-          "buyer received item on 1-gold buyout");
+          "seller gold unchanged after rejected 1-gold listings");
 
-      // 2) Bid win expiry at gross=1: fee=1, net=0, winner gets item mail, seller gets no empty mail
-      var bidListing = Phase9Auction.listItem(db, 1L, 0, 1, 1, 0L, 1L, 1, 2000L);
-      Phase9Auction.placeBid(db, 2L, bidListing.listingId(), 1L, 2001L);
+      // 2) Taxed buyout at minimum valid price gross=2: fee=1, net=1
+      var buyoutListing = Phase9Auction.listItem(db, 1L, 0, 0, 1, 2L, 0L, 1, 1000L);
+      var sold = Phase9Auction.buyout(db, 2L, buyoutListing.listingId(), 1001L);
+      check(sold.grossPrice() == 2L && sold.fee() == 1L && sold.netProceeds() == 1L,
+          "2-gold buyout has fee=1 and net=1");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 5001L,
+          "seller gained 1 net gold on 2-gold buyout");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 4998L,
+          "buyer paid 2 gold on 2-gold buyout");
+      check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L,
+          "buyer received item on 2-gold buyout");
+
+      // 3) Taxed bid win expiry at minimum valid price gross=2: fee=1, net=1, seller gets 1-gold mail
+      var bidListing = Phase9Auction.listItem(db, 1L, 0, 1, 1, 0L, 2L, 1, 2000L);
+      Phase9Auction.placeBid(db, 2L, bidListing.listingId(), 2L, 2001L);
       var report = Phase9Auction.settleExpiredListings(db, 2000L + 86_400L + 1L);
       check(report.wonSettled() == 1 && report.totalFees() == 1L,
-          "1-gold winning bid settled with fee=1");
-      check(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=1") == 0L,
-          "no 0-gold proceeds mail sent to seller on 1-gold bid expiry");
+          "2-gold winning bid settled with fee=1");
+      check(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=1 AND gold=1") == 1L,
+          "seller received 1-gold proceeds mail on 2-gold bid expiry");
       check(scalar(db, "SELECT count(*) FROM track2_mail WHERE owner=2") == 1L,
-          "winner received item mail on 1-gold bid expiry");
+          "winner received item mail on 2-gold bid expiry");
       check(scalar(db, "SELECT sum(fee_amount) FROM auction_fee_ledger") == 2L,
           "fee ledger recorded both 1-gold fees");
-      check(scalar(db, "SELECT sum(net_proceeds) FROM auction_fee_ledger") == 0L,
-          "fee ledger recorded 0 net proceeds for both 1-gold settlements");
+      check(scalar(db, "SELECT sum(net_proceeds) FROM auction_fee_ledger") == 2L,
+          "fee ledger recorded 2 total net proceeds for both 2-gold settlements");
+
+      // 4) Explicit tax-exempt mode (feeBps=0) allows 1-gold listing and settles with fee=0, net=1
+      testTaxExemptOneGoldBuyout(db);
     } finally {
       deleteTree(dir);
     }
+  }
+
+  private static void testTaxExemptOneGoldBuyout(Database db) throws Exception {
+    String prev = System.getProperty(Phase9Auction.AUCTION_FEE_BPS_PROP);
+    System.setProperty(Phase9Auction.AUCTION_FEE_BPS_PROP, "0");
+    try {
+      var exemptListing = Phase9Auction.listItem(db, 1L, 0, 2, 1, 1L, 0L, 1, 3000L);
+      var exemptSold = Phase9Auction.buyout(db, 2L, exemptListing.listingId(), 3001L);
+      check(exemptSold.grossPrice() == 1L && exemptSold.fee() == 0L && exemptSold.netProceeds() == 1L,
+          "tax-exempt 1-gold buyout has fee=0 and net=1");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=1") == 5002L,
+          "seller gained 1 gold on tax-exempt 1-gold buyout");
+      check(scalar(db, "SELECT gold FROM game_character WHERE id=2") == 4995L,
+          "buyer paid 1 gold on tax-exempt 1-gold buyout");
+      check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1003") == 2L,
+          "buyer received item on tax-exempt 1-gold buyout");
+    } finally {
+      if (prev == null) {
+        System.clearProperty(Phase9Auction.AUCTION_FEE_BPS_PROP);
+      } else {
+        System.setProperty(Phase9Auction.AUCTION_FEE_BPS_PROP, prev);
+      }
+    }
+  }
+
+  @FunctionalInterface
+  private interface ThrowingRunnable {
+    void run() throws Exception;
+  }
+
+  private static void expectIllegalArg(ThrowingRunnable action, String msg) {
+    try {
+      action.run();
+    } catch (IllegalArgumentException expected) {
+      checks++;
+      return;
+    } catch (Exception other) {
+      throw new AssertionError("FAIL: " + msg + " (unexpected " + other + ")", other);
+    }
+    throw new AssertionError("FAIL: " + msg + " (no exception thrown)");
   }
 
   private static void initSchema(Database db) throws Exception {
@@ -128,7 +185,8 @@ public final class L145AuctionFeeEvasionTest {
           + "(10,'Equip_Blade_01','NONE','EQUIPMENT_TAB','010101',60,'RARE',1)");
       st.execute("INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level,option_choice) VALUES "
           + "(1,1,0,1001,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,NULL),"
-          + "(1,2,1,1002,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,NULL)");
+          + "(1,2,1,1002,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,NULL),"
+          + "(1,3,2,1003,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0,NULL)");
     }
   }
 
