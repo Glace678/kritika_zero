@@ -278,7 +278,7 @@ public final class TitleSelection {
     }
     try (Connection connection = db.open()) {
       ScanResult scan = scanSelected(connection, owner, nowEpochSec);
-      if (!scan.expiredSlots().isEmpty()) {
+      if (!scan.expiredSlots().isEmpty() && !db.isReadOnlySnapshot()) {
         scan = pruneExpiredInTxn(connection, owner, nowEpochSec);
       }
       var points = new TreeMap<String, Double>();
