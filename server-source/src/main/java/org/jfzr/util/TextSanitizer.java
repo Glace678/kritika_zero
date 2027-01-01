@@ -4,6 +4,11 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更校验规则后运行 L150StringSanitizationTest 与 ChatSenderSanitizationRegression。
 package org.jfzr.util;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+
 public final class TextSanitizer {
   private TextSanitizer() {}
 
@@ -118,6 +123,31 @@ public final class TextSanitizer {
       }
     }
     return true;
+  }
+
+  public static String decodeStrictUtf16Le(byte[] raw, int offset, int length) {
+    if (raw == null
+        || offset < 0
+        || length < 0
+        || offset > raw.length - length
+        || (length & 1) != 0) {
+      throw new IllegalArgumentException("Invalid UTF-16LE byte range");
+    }
+    try {
+      String decoded =
+          StandardCharsets.UTF_16LE
+              .newDecoder()
+              .onMalformedInput(CodingErrorAction.REPORT)
+              .onUnmappableCharacter(CodingErrorAction.REPORT)
+              .decode(ByteBuffer.wrap(raw, offset, length))
+              .toString();
+      if (decoded.indexOf('\0') >= 0) {
+        throw new IllegalArgumentException("Embedded NUL in UTF-16LE string");
+      }
+      return decoded;
+    } catch (CharacterCodingException ex) {
+      throw new IllegalArgumentException("Malformed UTF-16LE string", ex);
+    }
   }
 
   private static int utf8ByteLengthOfCodePoint(int cp) {

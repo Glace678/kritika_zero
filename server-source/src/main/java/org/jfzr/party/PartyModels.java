@@ -13,6 +13,7 @@ import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.util.TextSanitizer;
 
 /** Verified PartySystem opcodes, immutable snapshots, and wire encoders/decoders. */
 public final class PartyModels {
@@ -264,23 +265,18 @@ public final class PartyModels {
   }
 
   public static boolean containsForbiddenControlChar(String text) {
-    if (text == null) {
-      return false;
-    }
-    for (int i = 0; i < text.length(); i++) {
-      char c = text.charAt(i);
-      if (c <= 0x1F || c == 0x7F
-          || (c >= '\u202A' && c <= '\u202E')
-          || (c >= '\u2066' && c <= '\u2069')
-          || c == '\u200E' || c == '\u200F') {
-        return true;
-      }
-    }
-    return false;
+    return TextSanitizer.hasDisallowedCodePoint(text);
   }
 
   public static boolean isValidPartyText(String text, int maxLength) {
-    return text == null || (text.length() <= maxLength && !containsForbiddenControlChar(text));
+    if (text == null) {
+      return true;
+    }
+    if (maxLength < 0) {
+      return false;
+    }
+    int maxUtf8Bytes = (int) Math.min((long) maxLength * 3L, Integer.MAX_VALUE);
+    return TextSanitizer.isValidText(text, maxLength, maxUtf8Bytes);
   }
 
   public static boolean isValidPartyInfo(
@@ -300,7 +296,7 @@ public final class PartyModels {
     if (raw[raw.length - 2] != 0 || raw[raw.length - 1] != 0) {
       throw new IllegalArgumentException("Unterminated UTF-16LE wstring");
     }
-    return new String(raw, 0, raw.length - 2, StandardCharsets.UTF_16LE);
+    return TextSanitizer.decodeStrictUtf16Le(raw, 0, raw.length - 2);
   }
 
   public static void writeWString(PacketWriter w, String text) {
