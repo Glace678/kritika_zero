@@ -19,12 +19,14 @@ import org.jfzr.protocol.EquipmentActionCodec;
 public final class EquipmentPresetDao {
   private static final int SLOT_COUNT = 5;
   private static final String FEATURE = "jfzr.p14.ordinaryEquipmentPresets";
-  private static final String SELECT_WORN_FROM = """
+  private static final String SELECT_WORN_JOIN = """
       FROM equipment_slot_map m
       JOIN inventory_tab_map t ON t.code=m.inventory_tab
       LEFT JOIN character_equipment e ON e.character_id=? AND e.slot=m.slot
       LEFT JOIN character_inventory i
            ON i.id=e.instance_id AND i.character_id=e.character_id AND i.equipped=1
+      """;
+  private static final String SELECT_WORN_WHERE = """
       WHERE m.equip_tab='BASIC' AND m.enabled=1 AND m.tab_index=0
             AND t.code='EQUIPMENT_TAB' AND t.scope='ROLE'
       ORDER BY m.slot_index
@@ -47,7 +49,9 @@ public final class EquipmentPresetDao {
 
   record PreviewRow(String slot, String current, String desired, PreviewAction action) {}
 
-  private record Worn(int slot, int tab, long uid, String name, String item, boolean expired) {}
+  private record Worn(
+      int slot, int tab, long uid, String name, String item, boolean expired,
+      boolean unidentified) {}
 
   /** Replace one preset with exactly the currently worn ordinary instances. */
   public List<Slot> save(Owner owner, int preset) throws Exception {
@@ -100,21 +104,24 @@ public final class EquipmentPresetDao {
     requirePreset(connection, owner.character(), preset);
     var target = saved(connection, owner.character(), preset);
     boolean hasExpireTime = hasExpireTimeColumn(connection);
-    var current = worn(connection, owner.character(), hasExpireTime);
+    boolean hasIdentify = hasIdentifyColumns(connection);
+    var current = worn(connection, owner.character(), hasExpireTime, hasIdentify);
     validateTargetSlots(current, target);
     var preview = new ArrayList<PreviewRow>();
     for (var item : current) {
       preview.add(previewSlot(
-          connection, owner.character(), item, target.getOrDefault(item.slot(), 0L), hasExpireTime));
+          connection, owner.character(), item, target.getOrDefault(item.slot(), 0L),
+          hasExpireTime, hasIdentify));
     }
     return List.copyOf(preview);
   }
 
   private static PreviewRow previewSlot(
-      Connection connection, long character, Worn item, long target, boolean hasExpireTime)
+      Connection connection, long character, Worn item, long target,
+      boolean hasExpireTime, boolean hasIdentify)
       throws Exception {
     if (target == item.uid()) {
-      if (item.expired()) {
+      if (item.expired() || item.unidentified()) {
         return new PreviewRow(item.name(), item.item(), null, PreviewAction.CLEAR);
       }
       return new PreviewRow(item.name(), item.item(), item.item(), PreviewAction.KEEP);
@@ -129,11 +136,13 @@ public final class EquipmentPresetDao {
       return new PreviewRow(item.name(), item.item(), null, PreviewAction.MISSING);
     }
     String expireFilter = hasExpireTime ? " AND (" + EXPIRE_VALID_CLAUSE + ")" : "";
-    String sql = """
-        SELECT i.item_id FROM character_inventory i
-        WHERE i.character_id=? AND i.equipped=0
-          AND (i.item_serial & 4294967295)=? AND (i.item_serial_hi & 4294967295)=?
-        """ + expireFilter;
+    String identifyCols = hasIdentify ? ",def.EquipInfo_Identified,i.option_choice" : ",NULL,NULL";
+    String identifyJoin = hasIdentify ? " LEFT JOIN ItemInfo def ON def.row_id=i.item_row_id" : "";
+    String sql = "SELECT i.item_id" + identifyCols
+        + " FROM character_inventory i" + identifyJoin
+        + " WHERE i.character_id=? AND i.equipped=0"
+        + " AND (i.item_serial & 4294967295)=? AND (i.item_serial_hi & 4294967295)=?"
+        + expireFilter;
     try (var read = connection.prepareStatement(sql)) {
       read.setLong(1, character);
       read.setLong(2, target & 0xffffffffL);
@@ -147,7 +156,9 @@ public final class EquipmentPresetDao {
   private static PreviewRow previewBagRow(java.sql.ResultSet rows, Worn item) throws SQLException {
     if (rows.next()) {
       String itemId = rows.getString(1);
-      if (itemId != null && !itemId.isEmpty() && !rows.next()) {
+      boolean identified =
+          EquipmentActionDao.isEquipmentIdentified(rows.getString(2), rows.getString(3));
+      if (itemId != null && !itemId.isEmpty() && identified && !rows.next()) {
         return new PreviewRow(item.name(), item.item(), itemId, PreviewAction.EQUIP);
       }
     }
@@ -171,17 +182,33 @@ public final class EquipmentPresetDao {
     return org.jfzr.economy.TradeModels.columnExists(connection, "character_inventory", "expire_time");
   }
 
-  private static List<Worn> worn(Connection connection, long character) throws SQLException {
-    return worn(connection, character, hasExpireTimeColumn(connection));
+  private static boolean hasIdentifyColumns(Connection connection) throws SQLException {
+    return EquipmentActionDao.hasIdentificationColumns(connection)
+        && org.jfzr.economy.TradeModels.columnExists(connection, "ItemInfo", "row_id")
+        && org.jfzr.economy.TradeModels.columnExists(
+            connection, "character_inventory", "item_row_id");
   }
 
-  private static List<Worn> worn(Connection connection, long character, boolean hasExpireTime)
+  private static List<Worn> worn(Connection connection, long character) throws SQLException {
+    return worn(
+        connection, character, hasExpireTimeColumn(connection), hasIdentifyColumns(connection));
+  }
+
+  private static List<Worn> worn(
+      Connection connection, long character, boolean hasExpireTime, boolean hasIdentify)
       throws SQLException {
     String expiredExpr = hasExpireTime
         ? "CASE WHEN i.id IS NULL OR " + EXPIRE_VALID_CLAUSE + " THEN 0 ELSE 1 END"
         : "0";
+    String identifyCols = hasIdentify
+        ? ",def.EquipInfo_Identified,i.option_choice"
+        : ",NULL,NULL";
+    String identifyJoin = hasIdentify
+        ? " LEFT JOIN ItemInfo def ON def.row_id=i.item_row_id\n"
+        : "";
     String sql = "SELECT m.slot_index,t.tab_value,e.instance_id,i.id,i.stack_count,"
-        + "i.item_serial,i.item_serial_hi,m.slot,i.item_id," + expiredExpr + " " + SELECT_WORN_FROM;
+        + "i.item_serial,i.item_serial_hi,m.slot,i.item_id," + expiredExpr + identifyCols + " "
+        + SELECT_WORN_JOIN + identifyJoin + SELECT_WORN_WHERE;
     try (var find = connection.prepareStatement(sql)) {
       find.setLong(1, character);
       try (var rows = find.executeQuery()) {
@@ -199,7 +226,11 @@ public final class EquipmentPresetDao {
         throw new IllegalStateException("Worn equipment has a duplicate UID");
       }
       boolean expired = uid != 0L && rows.getInt(10) != 0;
-      result.add(new Worn(rows.getInt(1), rows.getInt(2), uid, rows.getString(8), rows.getString(9), expired));
+      boolean unidentified = uid != 0L
+          && !EquipmentActionDao.isEquipmentIdentified(rows.getString(11), rows.getString(12));
+      result.add(new Worn(
+          rows.getInt(1), rows.getInt(2), uid, rows.getString(8), rows.getString(9),
+          expired, unidentified));
     }
     if (result.isEmpty()) {
       throw new IllegalStateException("Ordinary equipment slots are not loaded");
@@ -272,7 +303,7 @@ public final class EquipmentPresetDao {
     try (var add = connection.prepareStatement(sql)) {
       bind(add, character, preset);
       for (var item : worn) {
-        if (item.uid() == 0L || item.expired()) {
+        if (item.uid() == 0L || item.expired() || item.unidentified()) {
           continue;
         }
         add.setInt(3, item.slot());
@@ -349,7 +380,7 @@ public final class EquipmentPresetDao {
         var request = EquipmentActionDao.ownedRequest(
             connection, character, new EquipmentActionDao.PairSlot(item.slot(), uid));
         result.add(equipment.apply(connection, request, character, true));
-      } else if (item.expired()) {
+      } else if (item.expired() || item.unidentified()) {
         unequipToBag(connection, character, item, result);
       }
     }
