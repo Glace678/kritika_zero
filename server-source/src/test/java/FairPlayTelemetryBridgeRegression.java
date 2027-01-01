@@ -1,5 +1,7 @@
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
@@ -8,6 +10,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.fairplay.Signal;
 import org.jfzr.fairplay.telemetry.MotionFilter;
 import org.jfzr.fairplay.telemetry.ObservationStream;
 import org.jfzr.fairplay.telemetry.ReviewFamily;
@@ -45,10 +48,15 @@ public final class FairPlayTelemetryBridgeRegression {
       verifyInv1ZeroFalsePositives();
       verifyInv2PauseHorizonAndClearPersistence();
       verifyInv3ExtremeTeleportClosure();
+      verifyExtreme1e12TeleportClosureAndZeroChannelPollution();
+      verifyRecordTelemetrySampleNoDoubleCount();
+      verifyPauseTeleportInterception();
+      verifyBurstAccelerationAndClockLeadCap();
       verifyObservationStreamAndSnapshotAtomicity();
       verifyConcurrentSamplingAndReview();
       System.out.println("PASS FairPlayTelemetryBridgeRegression assertions=" + assertions);
     } finally {
+      FairPlayReportBridge.resetServerClockForTest();
       FairPlayReportBridge.clearArchivedTelemetry();
       if (prevSampling == null) {
         System.clearProperty(FairPlayReportBridge.TELEMETRY_SAMPLING_PROP);
@@ -60,10 +68,13 @@ public final class FairPlayTelemetryBridgeRegression {
 
   private static void verifyInv1ZeroFalsePositives() {
     FairPlayReportBridge.clearArchivedTelemetry();
+    long[] simClockMs = {1_000_000L};
+    FairPlayReportBridge.setServerClockMillisForTest(() -> simClockMs[0]);
     Session single = newSession("inv1-single", 1001);
     try {
       float x = 0.0f;
       for (int frame = 0; frame < 20; frame++) {
+        simClockMs[0] += 16L;
         x += 8.0f; // ~480 units/sec at 60fps
         FairPlayReportBridge.checkPosition(null, single, new float[] {x, 0.0f, 0.0f}, frame * 16L);
       }
@@ -72,6 +83,7 @@ public final class FairPlayTelemetryBridgeRegression {
       check(at20.reviewStreams() == 0, "INV-1 20-frame normal 60fps reviewStreams==0, got " + at20);
 
       for (int frame = 20; frame < 200; frame++) {
+        simClockMs[0] += 16L;
         if (frame % 40 < 10) {
           // Standstill frames (motion innovation = 0.0)
         } else {
@@ -97,6 +109,7 @@ public final class FairPlayTelemetryBridgeRegression {
         float step = (actor % 5 == 0) ? 0.0f : (2.0f + (actor % 10) * 1.0f);
         float x = 0.0f;
         for (int f = 0; f < 30; f++) {
+          simClockMs[0] += 16L;
           x += step;
           FairPlayReportBridge.checkPosition(null, s, new float[] {x, 0.0f, 0.0f}, f * 16L);
         }
@@ -107,6 +120,7 @@ public final class FairPlayTelemetryBridgeRegression {
           cohortReport.reviewStreams() == 0,
           "INV-1 500-actor normal movement reviewStreams==0, got " + cohortReport);
     } finally {
+      FairPlayReportBridge.resetServerClockForTest();
       for (Session s : cohort) {
         FairPlayReportBridge.clear(s);
       }
@@ -239,6 +253,192 @@ public final class FairPlayTelemetryBridgeRegression {
       check(nextRes.isPresent(), "INV-3(b) subsequent normal frame accepted after epoch reset");
     } finally {
       FairPlayReportBridge.clear(sampleSession);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static Object sessionStateFor(Session session) throws Exception {
+    Field statesField = FairPlayReportBridge.class.getDeclaredField("STATES");
+    statesField.setAccessible(true);
+    Map<?, ?> states = (Map<?, ?>) statesField.get(null);
+    return states.get(session.id());
+  }
+
+  private static ObservationStream telemetryStreamFor(Session session) throws Exception {
+    Object state = sessionStateFor(session);
+    check(state != null, "SessionState present for " + session.id());
+    Field telemetryField = state.getClass().getDeclaredField("telemetry");
+    telemetryField.setAccessible(true);
+    return (ObservationStream) telemetryField.get(state);
+  }
+
+  private static long telemetryLastEventNanosFor(Session session) throws Exception {
+    Object state = sessionStateFor(session);
+    check(state != null, "SessionState present for " + session.id());
+    Field field = state.getClass().getDeclaredField("telemetryLastEventNanos");
+    field.setAccessible(true);
+    return field.getLong(state);
+  }
+
+  private static void verifyExtreme1e12TeleportClosureAndZeroChannelPollution() throws Exception {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session session = newSession("case1-1e12-closure", 4101);
+    try {
+      for (int i = 0; i < 3; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, session, new float[] {i * 5.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      FairPlayReportBridge.checkPosition(null, session, new float[] {1.0e12f, 0.0f, 0.0f}, 48L);
+      ReviewFamily.Report report = FairPlayReportBridge.reviewActiveTelemetry();
+      check(report.reviewStreams() >= 1, "Case 1 1e12 teleport triggers reviewStreams>=1: " + report);
+      long anomaliesAfterJump = FairPlayReportBridge.telemetryAnomalyCount(session);
+      check(anomaliesAfterJump >= 1L, "Case 1 1e12 teleport increments telemetryAnomalyCount");
+
+      ObservationStream stream = telemetryStreamFor(session);
+      check(stream != null, "Case 1 telemetry stream exists");
+      for (SequentialMonitor.Trace trace : stream.monitor().traces()) {
+        if (trace.metric() == SplitCalibration.Metric.DPS
+            || trace.metric() == SplitCalibration.Metric.YIELD) {
+          check(
+              trace.wald() == 0 && trace.page() == 0,
+              "Case 1 DPS/YIELD untouched after 1e12 teleport: " + trace);
+        }
+      }
+
+      FairPlayReportBridge.checkPosition(null, session, new float[] {1.0e12f, 0.0f, 0.0f}, 64L);
+      check(
+          FairPlayReportBridge.telemetryAnomalyCount(session) == anomaliesAfterJump,
+          "Case 1 subsequent 1e12 standstill frame does not re-throw ArithmeticException");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyRecordTelemetrySampleNoDoubleCount() {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session session = newSession("case2-no-double-count", 4102);
+    try {
+      ObservationStream.Window normalWindow = new ObservationStream.Window(0.5, 500.0, 100.0);
+      long t1 = 1_000_000_000L;
+      MotionFilter.Frame normal =
+          new MotionFilter.Frame(1, t1, t1, 20.0, new Vec(1.0, 0.0, 0.0), Vec.ZERO);
+      Optional<MotionFilter.Innovation> res1 =
+          FairPlayReportBridge.recordTelemetrySample(session, normal, normalWindow);
+      check(res1.isPresent(), "Case 2 normal frame accepted");
+      check(
+          FairPlayReportBridge.telemetryObservations(session) == 1,
+          "Case 2 observations==1 after normal frame");
+
+      long t2 = t1 + 16_666_667L;
+      MotionFilter.Frame jump =
+          new MotionFilter.Frame(2, t2, t2, 20.0, new Vec(1.0e12, 0.0, 0.0), Vec.ZERO);
+      Optional<MotionFilter.Innovation> res2 =
+          FairPlayReportBridge.recordTelemetrySample(session, jump, normalWindow);
+      check(res2.isEmpty(), "Case 2 1e12 jump rejected");
+      check(
+          FairPlayReportBridge.telemetryObservations(session) == 2,
+          "Case 2 observations incremented once (1->2), got "
+              + FairPlayReportBridge.telemetryObservations(session));
+      check(
+          FairPlayReportBridge.reviewActiveTelemetry().reviewStreams() >= 1,
+          "Case 2 1e12 jump triggers reviewStreams>=1");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyPauseTeleportInterception() throws Exception {
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session shortPause = newSession("case3-2s-pause-tp", 4103);
+    try {
+      for (int i = 0; i < 3; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, shortPause, new float[] {i * 5.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      int obsBefore = FairPlayReportBridge.telemetryObservations(shortPause);
+      Thread.sleep(2050L);
+      FairPlayReportBridge.checkPosition(
+          null, shortPause, new float[] {50_000.0f, 0.0f, 0.0f}, 2100L);
+      int obsAfter = FairPlayReportBridge.telemetryObservations(shortPause);
+      check(
+          obsAfter > obsBefore,
+          "Case 3 2.05s pause teleport records observation: before=" + obsBefore + " after=" + obsAfter);
+      check(
+          FairPlayReportBridge.reviewActiveTelemetry().reviewStreams() >= 1,
+          "Case 3 2.05s pause + 50,000 teleport triggers reviewStreams>=1");
+    } finally {
+      FairPlayReportBridge.clear(shortPause);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+
+    long[] simClockMs = {2_000_000L};
+    FairPlayReportBridge.setServerClockMillisForTest(() -> simClockMs[0]);
+    Session longPauseTp = newSession("case3-11s-pause-tp", 4104);
+    Session longPauseLegit = newSession("case3-11s-pause-legit", 4105);
+    try {
+      for (int i = 0; i < 3; i++) {
+        simClockMs[0] += 16L;
+        FairPlayReportBridge.checkPosition(
+            null, longPauseTp, new float[] {i * 5.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      simClockMs[0] += 11_000L;
+      Signal tpSig =
+          FairPlayReportBridge.checkPosition(
+              null, longPauseTp, new float[] {50_000.0f, 0.0f, 0.0f}, 11_048L);
+      check(
+          tpSig.kind() == Signal.Kind.DISCONTINUITY,
+          "Case 3 11s pause + 50,000 teleport yields DISCONTINUITY, got " + tpSig);
+      check(
+          FairPlayReportBridge.reviewActiveTelemetry().reviewStreams() >= 1,
+          "Case 3 11s pause + 50,000 teleport triggers reviewStreams>=1");
+
+      FairPlayReportBridge.clear(longPauseTp);
+      FairPlayReportBridge.clearArchivedTelemetry();
+
+      for (int i = 0; i < 3; i++) {
+        simClockMs[0] += 16L;
+        FairPlayReportBridge.checkPosition(
+            null, longPauseLegit, new float[] {i * 5.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      simClockMs[0] += 11_000L;
+      FairPlayReportBridge.checkPosition(
+          null, longPauseLegit, new float[] {15.0f, 0.0f, 0.0f}, 11_048L);
+      check(
+          FairPlayReportBridge.reviewActiveTelemetry().reviewStreams() == 0,
+          "Case 3 11s pause + 5-unit move yields reviewStreams==0");
+    } finally {
+      FairPlayReportBridge.resetServerClockForTest();
+      FairPlayReportBridge.clear(longPauseTp);
+      FairPlayReportBridge.clear(longPauseLegit);
+      FairPlayReportBridge.clearArchivedTelemetry();
+    }
+  }
+
+  private static void verifyBurstAccelerationAndClockLeadCap() throws Exception {
+    FairPlayReportBridge.resetServerClockForTest();
+    FairPlayReportBridge.clearArchivedTelemetry();
+    Session burst = newSession("case4-burst-accel", 4106);
+    try {
+      long startMs = System.currentTimeMillis();
+      for (int i = 0; i < 200; i++) {
+        FairPlayReportBridge.checkPosition(
+            null, burst, new float[] {i * 8.0f, 0.0f, 0.0f}, i * 16L);
+      }
+      long nowNanos = System.currentTimeMillis() * 1_000_000L;
+      long elapsedMs = System.currentTimeMillis() - startMs;
+      long lastEventNanos = telemetryLastEventNanosFor(burst);
+      long leadNanos = lastEventNanos - nowNanos;
+      ReviewFamily.Report report = FairPlayReportBridge.reviewActiveTelemetry();
+      check(
+          report.reviewStreams() >= 1,
+          "Case 4 burst 200 packets (" + elapsedMs + "ms) triggers reviewStreams>=1: " + report);
+      check(
+          leadNanos <= 300_000_000L,
+          "Case 4 clock lead bounded <=300ms, got leadNanos=" + leadNanos);
+    } finally {
+      FairPlayReportBridge.clear(burst);
       FairPlayReportBridge.clearArchivedTelemetry();
     }
   }
