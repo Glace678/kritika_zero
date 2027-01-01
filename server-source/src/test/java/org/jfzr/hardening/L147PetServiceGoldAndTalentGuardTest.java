@@ -45,6 +45,7 @@ public final class L147PetServiceGoldAndTalentGuardTest {
   public static void main(String[] args) throws Exception {
     verifyPositiveGoldDeductionAndRollback();
     verifyZeroGoldCostSkipsGoldColumn();
+    verifyUnconfiguredTransformCostFailClosed();
     verifyMissingGoldColumnAndSoftDeletedFailClosed();
     verifySetPetTalentGuards();
     System.out.println("PASS: L147PetServiceGoldAndTalentGuardTest");
@@ -188,12 +189,69 @@ public final class L147PetServiceGoldAndTalentGuardTest {
       svc.addExperience(CHAR_A, PET_1, 150L);
       svc.setPetTalent(CHAR_A, PET_1, "Talent_Zero");
       insertMaterial(db, CHAR_A, 0, EVOLVE_MAT, 2);
+      insertMaterial(db, CHAR_A, 1, SHAPE_MAT, 1);
+      insertMaterial(db, CHAR_A, 2, RESTORE_MAT, 1);
+      insertMaterial(db, CHAR_A, 3, TRANSFER_MAT, 1);
+      insertMaterial(db, CHAR_A, 4, REROLL_MAT, 1);
 
       require(svc.evolvePet(CHAR_A, PET_1).evolveStage() == 1, "goldCost=0 进化应跳过 gold 列");
       require("Shape_Z".equals(svc.changePetShape(CHAR_A, PET_1, "Shape_Z").shapeId()), "goldCost=0 换形通过");
       require("Shape_Base_A".equals(svc.restorePetShape(CHAR_A, PET_1).shapeId()), "goldCost=0 恢复原形通过");
       require("Talent_Zero".equals(svc.transferPetTalent(CHAR_A, PET_1, PET_2).talentData()), "goldCost=0 转移天赋通过");
       require(svc.changePetStatusPercentage(CHAR_A, PET_2, 110).statusPercentage() == 110, "goldCost=0 洗百分比通过");
+      require(countMaterial(db, CHAR_A, SHAPE_MAT) == 0, "goldCost=0 换形应扣减材料");
+      require(countMaterial(db, CHAR_A, RESTORE_MAT) == 0, "goldCost=0 恢复原形应扣减材料");
+      require(countMaterial(db, CHAR_A, TRANSFER_MAT) == 0, "goldCost=0 转移天赋应扣减材料");
+      require(countMaterial(db, CHAR_A, REROLL_MAT) == 0, "goldCost=0 洗百分比应扣减材料");
+    });
+  }
+
+  private static void verifyUnconfiguredTransformCostFailClosed() throws Exception {
+    withTempDb("l147-unconfigured-cost-", db -> {
+      initTables(db, true);
+      insertCharacter(db, CHAR_A, 7001L, 10_000L, null);
+      PetAndServantLifecycleService configuredSvc = newService(db, positiveGoldRules());
+      PetAndServantLifecycleService unconfiguredSvc =
+          newService(db, unconfiguredTransformCostRules());
+      PetAndServantLifecycleService.ensureSchema(db);
+
+      configuredSvc.hatchOrAdoptPet(CHAR_A, PET_1, "Pet_Wolf_A", 50, 100, "Shape_Base_A");
+      configuredSvc.hatchOrAdoptPet(CHAR_A, PET_2, "Pet_Fox_B", 50, 100, "Shape_Base_B");
+      configuredSvc.setPetTalent(CHAR_A, PET_1, "Talent_FailClosed");
+
+      expectFailClosedUnconfiguredCost(
+          () -> unconfiguredSvc.changePetShape(CHAR_A, PET_1, "Shape_Blocked"),
+          "未配置成本时 changePetShape 必须 fail-closed 拒绝");
+      require(
+          "Shape_Base_A".equals(unconfiguredSvc.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+          "fail-closed 拒绝后换形状态不得变化");
+
+      insertMaterial(db, CHAR_A, 0, SHAPE_MAT, 1);
+      configuredSvc.changePetShape(CHAR_A, PET_1, "Shape_Alt_A");
+      expectFailClosedUnconfiguredCost(
+          () -> unconfiguredSvc.restorePetShape(CHAR_A, PET_1),
+          "未配置成本时 restorePetShape 必须 fail-closed 拒绝");
+      require(
+          "Shape_Alt_A".equals(unconfiguredSvc.getPet(CHAR_A, PET_1).orElseThrow().shapeId()),
+          "fail-closed 拒绝后恢复原形状态不得变化");
+
+      expectFailClosedUnconfiguredCost(
+          () -> unconfiguredSvc.transferPetTalent(CHAR_A, PET_1, PET_2),
+          "未配置成本时 transferPetTalent 必须 fail-closed 拒绝");
+      require(
+          "Talent_FailClosed"
+              .equals(unconfiguredSvc.getPet(CHAR_A, PET_1).orElseThrow().talentData()),
+          "fail-closed 拒绝后源宠物天赋不得清空");
+      require(
+          "".equals(unconfiguredSvc.getPet(CHAR_A, PET_2).orElseThrow().talentData()),
+          "fail-closed 拒绝后目标宠物天赋不得写入");
+
+      expectFailClosedUnconfiguredCost(
+          () -> unconfiguredSvc.changePetStatusPercentage(CHAR_A, PET_2, 120),
+          "未配置成本时 changePetStatusPercentage 必须 fail-closed 拒绝");
+      require(
+          unconfiguredSvc.getPet(CHAR_A, PET_2).orElseThrow().statusPercentage() == 100,
+          "fail-closed 拒绝后属性百分比不得变化");
     });
   }
 
@@ -315,6 +373,32 @@ public final class L147PetServiceGoldAndTalentGuardTest {
   }
 
   private static LifecycleRules zeroGoldRules() {
+    TransformRules tr =
+        new TransformRules(
+            50,
+            150,
+            100,
+            MAX_TALENT_LEN,
+            Optional.of(new MaterialCost(SHAPE_MAT, 1)),
+            Optional.of(new MaterialCost(RESTORE_MAT, 1)),
+            Optional.of(new MaterialCost(TRANSFER_MAT, 1)),
+            Optional.empty(),
+            Optional.of(new MaterialCost(REROLL_MAT, 1)),
+            0L,
+            0L,
+            0L,
+            0L);
+    return new LifecycleRules(
+        5,
+        List.of(100L, 200L, 300L, 400L),
+        100,
+        60,
+        2,
+        Map.of(1, new EvolveRule(1, 2, EVOLVE_MAT, 2, 0L)),
+        tr);
+  }
+
+  private static LifecycleRules unconfiguredTransformCostRules() {
     TransformRules tr =
         new TransformRules(
             50,
@@ -517,6 +601,21 @@ public final class L147PetServiceGoldAndTalentGuardTest {
       return;
     }
     throw new AssertionError("Expected LifecycleException(" + expected + "): " + msg);
+  }
+
+  private static void expectFailClosedUnconfiguredCost(Runnable action, String msg) {
+    try {
+      action.run();
+    } catch (LifecycleException ex) {
+      require(
+          ex.reason() == Reason.TRANSFORM_REQUIREMENT_NOT_MET,
+          msg + " (expected=TRANSFORM_REQUIREMENT_NOT_MET, actual=" + ex.reason() + ")");
+      require(
+          ex.getMessage() != null && ex.getMessage().contains("fail-closed"),
+          msg + " (expected fail-closed message, actual=" + ex.getMessage() + ")");
+      return;
+    }
+    throw new AssertionError("Expected fail-closed LifecycleException: " + msg);
   }
 
   private static void require(boolean condition, String msg) {

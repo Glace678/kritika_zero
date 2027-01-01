@@ -124,8 +124,20 @@ public final class L147StockPetCatalogHardeningTest {
           () -> invokeResolvePetOffer(db, CHAR_ID, petHash, null, 2000L, true),
           "online=true 且 allowedShopRowIds 为 null 时必须抛出 BusinessRejectionException");
 
-      String emptyClause = invokeBuildShopFilterClause(List.of());
-      require("AND 1 = 0 ".equals(emptyClause), "buildShopFilterClause(List.of()) 必须返回 AND 1 = 0 防呆子句");
+      String emptyClause = invokeBuildShopFilterClause("si.Shop_row_id", List.of());
+      require(
+          "AND 1 = 0 ".equals(emptyClause),
+          "buildShopFilterClause(\"si.Shop_row_id\", List.of()) 必须返回 AND 1 = 0 防呆子句");
+      String nullClause = invokeBuildShopFilterClause("si.Shop_row_id", null);
+      require("".equals(nullClause), "buildShopFilterClause(\"si.Shop_row_id\", null) 必须返回空字符串");
+      String singleClause = invokeBuildShopFilterClause("si.Shop_row_id", List.of(10));
+      require(
+          "AND si.Shop_row_id IN (?) ".equals(singleClause),
+          "buildShopFilterClause 单元素列表必须生成单占位符 IN 子句");
+      String multiClause = invokeBuildShopFilterClause("si.Shop_row_id", List.of(10, 99));
+      require(
+          "AND si.Shop_row_id IN (?, ?) ".equals(multiClause),
+          "buildShopFilterClause 多元素列表必须生成对应占位符 IN 子句");
       Object stockResult = invokeFindInStockShop(db, CHAR_ID, petHash, List.of(), 2000L, true);
       require(stockResult == null, "findInStockShop 收到空列表时必须短路返回 null");
     } finally {
@@ -224,11 +236,12 @@ public final class L147StockPetCatalogHardeningTest {
     }
   }
 
-  private static String invokeBuildShopFilterClause(List<Integer> allowedShopRowIds) throws Exception {
+  private static String invokeBuildShopFilterClause(
+      String column, List<Integer> allowedShopRowIds) throws Exception {
     Class<?> catalog = Class.forName("org.jfzr.feature.StockPetCatalog");
-    Method method = catalog.getDeclaredMethod("buildShopFilterClause", List.class);
+    Method method = catalog.getDeclaredMethod("buildShopFilterClause", String.class, List.class);
     method.setAccessible(true);
-    return (String) method.invoke(null, allowedShopRowIds);
+    return (String) method.invoke(null, column, allowedShopRowIds);
   }
 
   private static StockActionResult invokeAdoptPet(
