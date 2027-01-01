@@ -308,16 +308,22 @@ l014Outcome.postCommitFrames().forEach(session::sendPacket);
 
 ## 2. 登录快照挂载（`RoleSnapshotProjector.java` / `RoleCreatedProjection.java`）
 
-在构建 `RoleMiscInfo` 快照字段 `TitleSubGroupRewardStatus` 与 `TitleSubGroupStepReward` 时，接入 2 行只读无写入投影查询：
+> **共享编码器前置条件（阻断性）**：当前主干 `RolePlayerInfoNativeCodec.java:244-252` 对 `TitleSubGroupRewardStatus`、`TitleSubGroupStepReward` 与 `TitleSubGroupStepRewardEventOption` 仍绑定 `NativeItemCodec.empty`（`NativeItemCodec.java:62-69`），**写入任何非空集合都会在登录/选角序列化时直接抛出 `IllegalArgumentException` 导致掉线崩溃**。因此快照投影必须按以下两步挂载：
+
+1. **第一步（共享编码器未升级前，零崩溃安全门控挂载）**：
+   - 使用安全门控入口 `projectRewardStatusEntriesSafe`（默认关闭非空快照输出，返回 `List.of()`，确保现有 `RolePlayerInfoNativeCodec` 0 异常；战力加成聚合 `queryTitleSubGroupRewardStatus` 与实时 `0xE4FA`/`0x297C` 推送不受影响）：
 
 ```java
-var l014Catalog = org.jfzr.expansion.l014.L014HiddenAchievementCatalog.loadDefault();
+var l014Catalog = org.jfzr.expansion.l014.L014HiddenAchievementCatalog.loadFromDatabase(conn);
 miscInfo.put("TitleSubGroupRewardStatus",
-    org.jfzr.expansion.l014.L014TitleSubGroupNotifier.projectRewardStatusEntries(conn, l014Catalog, characterId));
+    org.jfzr.expansion.l014.L014TitleSubGroupNotifier.projectRewardStatusEntriesSafe(
+        conn, l014Catalog, characterId));
 ```
 
-- 如需读取子组已达阶梯映射（`Map<String, Integer>`），调用 `L014TitleSubGroupNotifier.queryTitleSubGroupStepReward(conn, characterId)`。
-- 所有查询方法均为纯只读，兼容只读快照库与尚未初始化 `l014_*` 表的老存档。
+2. **第二步（共享编码器升级就绪后启用非空快照输出）**：
+   - 待解冻合入阶段将 `RolePlayerInfoNativeCodec.java:244-252` 的 `TitleSubGroupRewardStatus`（及 `TitleSubGroupStepReward`）从 `NativeItemCodec.empty` 升级为经验证的元素编解码器（如 `NativeItemCodec.stringFloatMap`）并通过登录往返测试后，再通过 JVM 参数 `-Djfzr.l014.snapshotSubGroupProjectionEnabled=true` 或显式传参 `projectRewardStatusEntriesSafe(conn, l014Catalog, characterId, true)` 开启非空快照输出。
+- 如需读取子组已达阶梯映射（`Map<String, Integer>`），调用 `L014TitleSubGroupNotifier.queryTitleSubGroupStepReward(conn, characterId)`；若需安全投影至快照字段，调用 `L014TitleSubGroupNotifier.projectStepRewardEntriesSafe(conn, characterId)`。
+- 所有查询与目录加载方法（含 `loadFromDatabase(conn)`）均为纯只读，兼容只读快照库与尚未初始化 `l014_*` 表的老存档；对缺少权威阶梯门槛或属性数值的子组严格执行 fail-closed，不魔改数值。
 
 ## 3. 战力与属性汇总挂载（`TitleSelection.java` / `StageCombatPowerCalculator.java`）
 
