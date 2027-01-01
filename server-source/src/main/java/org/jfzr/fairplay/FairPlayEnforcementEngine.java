@@ -280,7 +280,10 @@ public final class FairPlayEnforcementEngine {
         inputConnection,
         "CREATE TABLE IF NOT EXISTS p9_fairplay_evidence(id INTEGER PRIMARY KEY,at INTEGER NOT NULL,"
             + "owner INTEGER NOT NULL,category TEXT NOT NULL,score REAL NOT NULL,verdict TEXT NOT NULL,"
-            + "detail TEXT NOT NULL,previous TEXT NOT NULL,digest TEXT UNIQUE NOT NULL)");
+            + "detail TEXT NOT NULL,previous TEXT NOT NULL,digest TEXT UNIQUE NOT NULL,"
+            + "account TEXT NOT NULL DEFAULT '',ip TEXT NOT NULL DEFAULT '',"
+            + "ban_id INTEGER NOT NULL DEFAULT 0,digest_ver INTEGER NOT NULL DEFAULT 2)");
+    migrateJournalSchema(inputConnection);
     for (String operation : List.of("UPDATE", "DELETE")) {
       update(
           inputConnection,
@@ -289,6 +292,33 @@ public final class FairPlayEnforcementEngine {
               + " BEFORE "
               + operation
               + " ON p9_fairplay_evidence BEGIN SELECT RAISE(ABORT,'append-only evidence');END");
+    }
+  }
+
+  private static void migrateJournalSchema(Connection inputConnection) throws SQLException {
+    Set<String> columns = new HashSet<>();
+    for (Map<String, Object> col : rows(inputConnection, "PRAGMA table_info(p9_fairplay_evidence)")) {
+      columns.add(String.valueOf(col.get("name")).toLowerCase(Locale.ROOT));
+    }
+    if (!columns.contains("account")) {
+      update(
+          inputConnection,
+          "ALTER TABLE p9_fairplay_evidence ADD COLUMN account TEXT NOT NULL DEFAULT ''");
+    }
+    if (!columns.contains("ip")) {
+      update(
+          inputConnection,
+          "ALTER TABLE p9_fairplay_evidence ADD COLUMN ip TEXT NOT NULL DEFAULT ''");
+    }
+    if (!columns.contains("ban_id")) {
+      update(
+          inputConnection,
+          "ALTER TABLE p9_fairplay_evidence ADD COLUMN ban_id INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.contains("digest_ver")) {
+      update(
+          inputConnection,
+          "ALTER TABLE p9_fairplay_evidence ADD COLUMN digest_ver INTEGER NOT NULL DEFAULT 1");
     }
   }
 
@@ -324,16 +354,12 @@ public final class FairPlayEnforcementEngine {
     journalInTxn(inputConnection, decision, account, ip, banId);
   }
 
-  /** Appends a v1 evidence record assuming the caller already holds an active transaction. */
+  /** Appends an evidence record (digest_ver=2) assuming the caller holds an active transaction. */
   static void journalInTxn(Connection inputConnection, Decision decision) throws Exception {
     if (decision.signal.allowedEvent()) {
       return;
     }
-
-    String detail =
-        json(
-            List.of(decision.signal.observed(), decision.signal.allowed(), decision.signal.hard()));
-    appendJournalRow(inputConnection, decision, detail, false);
+    appendJournalRow(inputConnection, decision, "", "", 0L, false);
   }
 
   /** Appends a v2 evidence record with enforcement context in an active transaction. */
@@ -343,21 +369,19 @@ public final class FairPlayEnforcementEngine {
     if (decision.signal.allowedEvent()) {
       return;
     }
-
-    Map<String, Object> detailObj = new LinkedHashMap<>();
-    detailObj.put("v", 2);
-    detailObj.put("observed", decision.signal.observed());
-    detailObj.put("allowed", decision.signal.allowed());
-    detailObj.put("hard", decision.signal.hard());
-    detailObj.put("weight", decision.signal.weight());
-    detailObj.put("account", account == null ? "" : account.trim());
-    detailObj.put("ip", ip == null ? "" : ip.trim());
-    detailObj.put("ban_id", banId);
-    appendJournalRow(inputConnection, decision, json(detailObj), true);
+    String normalizedAccount = account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
+    String normalizedIp = ip == null ? "" : ip.trim();
+    appendJournalRow(inputConnection, decision, normalizedAccount, normalizedIp, banId, true);
   }
 
   private static void appendJournalRow(
-      Connection inputConnection, Decision decision, String detail, boolean v2) throws Exception {
+      Connection inputConnection,
+      Decision decision,
+      String account,
+      String ip,
+      long banId,
+      boolean structuredContext)
+      throws Exception {
     var prev =
         rows(
             inputConnection,
@@ -366,21 +390,26 @@ public final class FairPlayEnforcementEngine {
         prev.isEmpty() ? "0".repeat(64) : String.valueOf(prev.getFirst().get("digest"));
     long lastAt =
         prev.isEmpty() ? Long.MIN_VALUE : ((Number) prev.getFirst().get("at")).longValue();
-    long effectiveAt = prev.isEmpty() ? decision.at : Math.max(decision.at, lastAt);
+    boolean clockClamped = !prev.isEmpty() && decision.at < lastAt;
+    long effectiveAt = clockClamped ? lastAt : decision.at;
+    String detail =
+        buildJournalDetail(decision, account, ip, banId, structuredContext, clockClamped);
     String digest =
-        computeJournalDigest(
-            v2,
+        computeV2Digest(
             effectiveAt,
             decision.owner,
             decision.signal.kind().name(),
             decision.score,
             decision.grade.name(),
             detail,
+            account,
+            ip,
+            banId,
             previous);
     update(
         inputConnection,
-        "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
-            + " VALUES(?,?,?,?,?,?,?,?)",
+        "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest,"
+            + "account,ip,ban_id,digest_ver) VALUES(?,?,?,?,?,?,?,?,?,?,?,2)",
         effectiveAt,
         decision.owner,
         decision.signal.kind().name(),
@@ -388,11 +417,44 @@ public final class FairPlayEnforcementEngine {
         decision.grade.name(),
         detail,
         previous,
-        digest);
+        digest,
+        account,
+        ip,
+        banId);
   }
 
-  private static String computeJournalDigest(
-      boolean v2,
+  private static String buildJournalDetail(
+      Decision decision,
+      String account,
+      String ip,
+      long banId,
+      boolean structuredContext,
+      boolean clockClamped) {
+    if (!structuredContext && !clockClamped) {
+      return json(
+          List.of(decision.signal.observed(), decision.signal.allowed(), decision.signal.hard()));
+    }
+    Map<String, Object> detailObj = new LinkedHashMap<>();
+    if (structuredContext) {
+      detailObj.put("v", 2);
+    }
+    detailObj.put("observed", decision.signal.observed());
+    detailObj.put("allowed", decision.signal.allowed());
+    detailObj.put("hard", decision.signal.hard());
+    if (structuredContext) {
+      detailObj.put("weight", decision.signal.weight());
+      detailObj.put("account", account);
+      detailObj.put("ip", ip);
+      detailObj.put("ban_id", banId);
+    }
+    if (clockClamped) {
+      detailObj.put("raw_at", decision.at);
+      detailObj.put("clock_clamped", true);
+    }
+    return json(detailObj);
+  }
+
+  private static String computeV1Digest(
       long atMs,
       long owner,
       String category,
@@ -401,18 +463,51 @@ public final class FairPlayEnforcementEngine {
       String detail,
       String previous)
       throws Exception {
-    if (v2) {
-      return sha(json(List.of("v2", atMs, owner, category, score, verdict, detail, previous)));
-    }
     return sha(json(List.of(atMs, owner, category, score, verdict, detail, previous)));
+  }
+
+  private static String computeV2Digest(
+      long atMs,
+      long owner,
+      String category,
+      double score,
+      String verdict,
+      String detail,
+      String account,
+      String ip,
+      long banId,
+      String previous)
+      throws Exception {
+    return sha(
+        json(
+            List.of(
+                2, atMs, owner, category, score, verdict, detail, account, ip, banId, previous)));
   }
 
   public static boolean verifyJournal(Connection inputConnection) throws Exception {
     String prev = "0".repeat(64);
     long lastAt = Long.MIN_VALUE;
+    long expectedId = 1L;
     try (var statement = inputConnection.createStatement();
         var rows = statement.executeQuery("SELECT * FROM p9_fairplay_evidence ORDER BY id")) {
+      Set<String> cols = columnNames(rows.getMetaData());
+      boolean hasAllV2 =
+          cols.contains("account")
+              && cols.contains("ip")
+              && cols.contains("ban_id")
+              && cols.contains("digest_ver");
+      boolean hasAnyV2 =
+          cols.contains("account")
+              || cols.contains("ip")
+              || cols.contains("ban_id")
+              || cols.contains("digest_ver");
+      if (hasAnyV2 && !hasAllV2) {
+        return false;
+      }
       while (rows.next()) {
+        if (rows.getLong("id") != expectedId++) {
+          return false;
+        }
         long rowAt = rows.getLong("at");
         if (rowAt < 0 || rowAt < lastAt) {
           return false;
@@ -421,25 +516,54 @@ public final class FairPlayEnforcementEngine {
         if (!prev.equals(rows.getString("previous"))) {
           return false;
         }
-
-        String detail = rows.getString("detail");
-        boolean v2 = detail != null && detail.startsWith("{\"v\":2,");
-        prev =
-            computeJournalDigest(
-                v2,
-                rowAt,
-                rows.getLong("owner"),
-                rows.getString("category"),
-                rows.getDouble("score"),
-                rows.getString("verdict"),
-                detail,
-                prev);
-        if (!prev.equals(rows.getString("digest"))) {
+        prev = computeVerifiedRowDigest(rows, hasAllV2, rowAt, prev);
+        if (prev == null || !prev.equals(rows.getString("digest"))) {
           return false;
         }
       }
     }
     return true;
+  }
+
+  private static Set<String> columnNames(ResultSetMetaData meta) throws SQLException {
+    Set<String> names = new HashSet<>();
+    for (int i = 1; i <= meta.getColumnCount(); i++) {
+      names.add(meta.getColumnLabel(i).toLowerCase(Locale.ROOT));
+    }
+    return names;
+  }
+
+  private static String computeVerifiedRowDigest(
+      ResultSet rows, boolean hasAllV2, long rowAt, String prev) throws Exception {
+    String category = rows.getString("category");
+    String verdict = rows.getString("verdict");
+    String detail = rows.getString("detail");
+    if (category == null || verdict == null || detail == null) {
+      return null;
+    }
+    long owner = rows.getLong("owner");
+    double score = rows.getDouble("score");
+    if (!hasAllV2) {
+      return computeV1Digest(rowAt, owner, category, score, verdict, detail, prev);
+    }
+    Object rawVer = rows.getObject("digest_ver");
+    if (rawVer == null) {
+      return null;
+    }
+    int digestVer = rows.getInt("digest_ver");
+    if (digestVer == 1) {
+      return computeV1Digest(rowAt, owner, category, score, verdict, detail, prev);
+    }
+    if (digestVer != 2) {
+      return null;
+    }
+    String account = rows.getString("account");
+    String ip = rows.getString("ip");
+    if (account == null || ip == null || rows.getObject("ban_id") == null) {
+      return null;
+    }
+    return computeV2Digest(
+        rowAt, owner, category, score, verdict, detail, account, ip, rows.getLong("ban_id"), prev);
   }
 
   synchronized boolean hasActiveRisk(long nowMs) {
