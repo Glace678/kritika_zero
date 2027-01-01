@@ -9,11 +9,13 @@ package org.jfzr.protocol;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.combat.SkillBlessings;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.CharacterPromotionDao;
 import org.jfzr.data.dao.SkillInstanceDao;
 import org.jfzr.game.GameContext;
+import org.jfzr.redteam.guards.L089_PromotionEquipmentGuard;
 import org.jfzr.session.Session;
 
 public final class ClassPromotionSync {
@@ -84,6 +86,7 @@ public final class ClassPromotionSync {
     if (character == null) {
       return;
     }
+    SkillBlessings.clearForCharacter(clientSession.characterId());
     int skillTabIndex = SkillGrowthSync.resolveSkillTabIndex(gameContext, (int) character.id());
     byte[] classChangedPayload =
         classChanged(character.name(), change.oldClass(), change.newClass());
@@ -99,6 +102,7 @@ public final class ClassPromotionSync {
             9317,
             ProgressionSync.playerInfo(
                 character.name(), 2, (long) change.newSp(), (long) change.oldSp(), 0)));
+    L089_PromotionEquipmentGuard.refreshSessionEquipment(gameContext, clientSession, character);
     clientSession.actorStatusPublishedRevision(null);
     ActorEquipmentStatusSync.publish(gameContext, clientSession);
   }
