@@ -300,25 +300,64 @@ public final class AdminControlPlane implements AutoCloseable {
     allowed = Cidr.parse(allowCidr);
     auth = new AdminAuth(secrets);
     engine = new SqliteWriteBatchEngine(db, 8, 3);
-    gm = writes ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost, auth, sharedGuardian) : null;
-    data = new ConsoleData(db, sessions, engine, observed, gm);
+    LiveGmOperator createdGm = null;
+    ConsoleData createdData = null;
+    Map<String, byte[]> createdAssets = null;
+    HttpServer createdServer = null;
     try {
-      staticAssets = loadStaticAssets();
+      createdGm =
+          writes
+              ? new LiveGmOperator(db, sessions, engine, bindHost, adminHost, auth, sharedGuardian)
+              : null;
+      createdData = new ConsoleData(db, sessions, engine, observed, createdGm);
+      createdAssets = loadStaticAssets();
       ensureHttpTimeoutsConfigured();
       verifyHttpTimeoutProperty(HTTP_MAX_REQ_TIME_PROP);
       verifyHttpTimeoutProperty(HTTP_MAX_RSP_TIME_PROP);
-      server = HttpServer.create(new InetSocketAddress(bind, port), 128);
-      server.setExecutor(tasks);
-      server.createContext("/", this::handle);
-      server.start();
-    } catch (Exception err) {
-      if (gm != null) {
-        gm.close();
-      }
-      engine.close();
-      readWatchdog.shutdownNow();
-      tasks.shutdownNow();
+      createdServer = HttpServer.create(new InetSocketAddress(bind, port), 128);
+      createdServer.setExecutor(tasks);
+      createdServer.createContext("/", this::handle);
+      createdServer.start();
+    } catch (Throwable err) {
+      cleanupFailedInit(createdGm, createdServer, err);
       throw err;
+    }
+    gm = createdGm;
+    data = createdData;
+    staticAssets = createdAssets;
+    server = createdServer;
+  }
+
+  private void cleanupFailedInit(
+      LiveGmOperator createdGm, HttpServer createdServer, Throwable err) {
+    if (createdServer != null) {
+      try {
+        createdServer.stop(0);
+      } catch (Throwable cleanupErr) {
+        err.addSuppressed(cleanupErr);
+      }
+    }
+    if (createdGm != null) {
+      try {
+        createdGm.close();
+      } catch (Throwable cleanupErr) {
+        err.addSuppressed(cleanupErr);
+      }
+    }
+    try {
+      engine.close();
+    } catch (Throwable cleanupErr) {
+      err.addSuppressed(cleanupErr);
+    }
+    try {
+      readWatchdog.shutdownNow();
+    } catch (Throwable cleanupErr) {
+      err.addSuppressed(cleanupErr);
+    }
+    try {
+      tasks.shutdownNow();
+    } catch (Throwable cleanupErr) {
+      err.addSuppressed(cleanupErr);
     }
   }
 

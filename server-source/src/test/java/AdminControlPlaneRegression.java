@@ -317,6 +317,7 @@ public final class AdminControlPlaneRegression {
           verifyReadOnlyBansActiveFilter(sessions);
           verifyBackupsRotationResilience(sessions);
           verifyReadOnlyDenialThrottleIsolationAndSuppressed(db, sessions);
+          verifyInitFailureDoesNotLeakWalWriterThread(sessions);
 
         }
         try (var currentConnection = db.open()) {
@@ -1896,6 +1897,99 @@ public final class AdminControlPlaneRegression {
       }
     } finally {
       base = savedBase;
+    }
+  }
+
+  private static int countLiveWalWriterThreads() {
+    int count = 0;
+    for (Thread thread : Thread.getAllStackTraces().keySet()) {
+      if (thread.isAlive() && "p9-WAL-writer".equals(thread.getName())) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  private static void verifyInitFailureDoesNotLeakWalWriterThread(SessionManager sessions)
+      throws Exception {
+    Path tempDir = Files.createTempDirectory("p9-init-fail-leak-");
+    String prevFailFast = System.getProperty("jfzr.p9.integrityFailFast");
+    LiveGmOperator activeBefore = LiveGmOperator.activeInstance();
+    try (var tamperedDb = new Database(tempDir.resolve("tampered-audit.db").toString())) {
+      try (var conn = tamperedDb.open();
+          var stmt = conn.createStatement()) {
+        stmt.execute(
+            "CREATE TABLE IF NOT EXISTS p9_admin_audit_log("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "at INTEGER NOT NULL, actor TEXT NOT NULL, role TEXT NOT NULL,"
+                + "action TEXT NOT NULL, target TEXT NOT NULL,"
+                + "before_json TEXT NOT NULL, after_json TEXT NOT NULL,"
+                + "rollback_token TEXT, previous TEXT NOT NULL, digest TEXT UNIQUE NOT NULL)");
+        stmt.execute(
+            "INSERT INTO p9_admin_audit_log("
+                + "at,actor,role,action,target,before_json,after_json,rollback_token,previous,digest"
+                + ") VALUES("
+                + "1700000000,'admin','SUPER_ADMIN','edit','char:1','{}','{}',NULL,'"
+                + "0".repeat(64)
+                + "','tampered-digest-for-fail-fast')");
+      }
+
+      System.setProperty("jfzr.p9.integrityFailFast", "true");
+      int walThreadsBefore = countLiveWalWriterThreads();
+      var secrets = new HashMap<String, char[]>();
+      secrets.put("admin", TEST_PASSWORD.toCharArray());
+      boolean threwIllegalState = false;
+      try (var unused = new AdminControlPlane(tamperedDb, sessions, 0, secrets, true)) {
+        throw new AssertionError("expected integrityFailFast constructor failure");
+      } catch (IllegalStateException expected) {
+        threwIllegalState =
+            expected.getMessage() != null
+                && expected.getMessage().contains("integrity_chain_check_failed")
+                && expected.getMessage().contains("audit=false");
+      }
+      check(threwIllegalState, "integrityFailFast throws IllegalStateException on tampered audit");
+      int walThreadsAfter = countLiveWalWriterThreads();
+      check(
+          walThreadsAfter == walThreadsBefore,
+          "failed LiveGmOperator init must not leak p9-WAL-writer thread: before="
+              + walThreadsBefore
+              + ", after="
+              + walThreadsAfter);
+      check(
+          LiveGmOperator.activeInstance() == activeBefore,
+          "failed LiveGmOperator init must not change activeInstance");
+    } finally {
+      if (prevFailFast == null) {
+        System.clearProperty("jfzr.p9.integrityFailFast");
+      } else {
+        System.setProperty("jfzr.p9.integrityFailFast", prevFailFast);
+      }
+    }
+
+    // 额外验证：LiveGmOperator 构造成功后若 HttpServer 端口绑定失败，需同时关闭 createdGm 与 engine。
+    try (var cleanDb = new Database(tempDir.resolve("bind-fail.db").toString());
+        var occupied = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))) {
+      int walThreadsBefore = countLiveWalWriterThreads();
+      var secrets = new HashMap<String, char[]>();
+      secrets.put("admin", TEST_PASSWORD.toCharArray());
+      boolean threwBind = false;
+      try (var unused =
+          new AdminControlPlane(cleanDb, sessions, occupied.getLocalPort(), secrets, true)) {
+        throw new AssertionError("expected BindException on occupied port");
+      } catch (BindException expected) {
+        threwBind = true;
+      }
+      check(threwBind, "occupied port throws BindException during AdminControlPlane init");
+      int walThreadsAfter = countLiveWalWriterThreads();
+      check(
+          walThreadsAfter == walThreadsBefore,
+          "bind failure after LiveGmOperator init must not leak p9-WAL-writer thread: before="
+              + walThreadsBefore
+              + ", after="
+              + walThreadsAfter);
+      check(
+          LiveGmOperator.activeInstance() == activeBefore,
+          "bind failure after LiveGmOperator init must restore activeInstance");
     }
   }
 }
