@@ -10,6 +10,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.TreeMap;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageSettlementDao;
 import org.jfzr.feature.BackpackSender;
@@ -20,16 +22,25 @@ import org.jfzr.protocol.ItemHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.StageSettlementCodec;
+import org.jfzr.redteam.guards.L096_WaveAndSettlementGuard;
 import org.jfzr.session.Session;
+import org.jfzr.session.StageRoom;
 import org.slf4j.LoggerFactory;
 
 public final class StageSettlementSync {
+  private static final int DEFAULT_MAX_SETTLEMENT_RETRIES = 5;
   private final GameContext context;
   private final StageSettlementDao rewards;
   private final org.jfzr.balance.RunMetrics.Weights scoreWeights;
+  private final L096_WaveAndSettlementGuard guard;
 
   public StageSettlementSync(GameContext inputContext) {
+    this(inputContext, new L096_WaveAndSettlementGuard());
+  }
+
+  StageSettlementSync(GameContext inputContext, L096_WaveAndSettlementGuard inputGuard) {
     this.context = inputContext;
     this.scoreWeights =
         inputContext.database().solo().enabled()
@@ -37,6 +48,7 @@ public final class StageSettlementSync {
                 java.nio.file.Path.of(inputContext.config().effectiveResourceRoot()))
             : null;
     this.rewards = new StageSettlementDao(inputContext.database());
+    this.guard = inputGuard;
   }
 
   public void open(Session session) {
@@ -73,6 +85,38 @@ public final class StageSettlementSync {
 
   private StageSettlementDao.PreparedOpen prepareAtomicOpen(Session session, long role,
       String runId, String rank, org.jfzr.balance.RunMetrics.Snapshot metrics) {
+    StageRoom room = session.stageRoom();
+    StageCombatState combat = room.combat();
+    long claim = combat.settlementEpoch();
+    String settlementKey = role + ":" + runId;
+    var openedRef = new StageSettlementDao.PreparedOpen[1];
+    try {
+      var outcome = guard.executeSettlementWithRetry(
+          settlementKey,
+          () -> {
+            openedRef[0] = executePrepareOpen(session, role, runId, rank, metrics);
+            return openedRef[0] != null;
+          },
+          () -> combat.retrySettlement(claim),
+          delayMillis -> scheduleSettlementRetry(session, room, combat, claim, delayMillis),
+          DEFAULT_MAX_SETTLEMENT_RETRIES);
+      if (outcome == L096_WaveAndSettlementGuard.SettlementOutcome.EXHAUSTED) {
+        LoggerFactory.getLogger(StageSettlementSync.class).warn(
+            "[settlement] transient open retries exhausted character={} run={} stage={} difficulty={}",
+            role, runId, session.currentStage(), session.dungeonDifficulty());
+      }
+      return openedRef[0];
+    } catch (RuntimeException failure) {
+      LoggerFactory.getLogger(StageSettlementSync.class).warn(
+          "[settlement] atomic open failed character={} run={} stage={} difficulty={}: {}",
+          role, runId, session.currentStage(), session.dungeonDifficulty(), failure.getMessage(),
+          failure);
+      return null;
+    }
+  }
+
+  private StageSettlementDao.PreparedOpen executePrepareOpen(Session session, long role,
+      String runId, String rank, org.jfzr.balance.RunMetrics.Snapshot metrics) {
     try {
       String difficulty = context.stageLicenses().difficulty(session.dungeonDifficulty());
       return rewards.prepareOpen(role, runId, session.currentStage(), difficulty, rank, 4, metrics,
@@ -82,13 +126,26 @@ public final class StageSettlementSync {
           "[settlement] configured rewards unavailable for stage={} difficulty={}: {}",
           session.currentStage(), session.dungeonDifficulty(), missingConfiguration.getMessage());
       context.sendPacket(session, new Packet(3695, RoleListBuilder.wstr("当前副本奖励配置不完整，请联系管理员核对奖励表")));
-      return null;
-    } catch (RuntimeException failure) {
+      throw missingConfiguration;
+    }
+  }
+
+  private void scheduleSettlementRetry(
+      Session session, StageRoom room, StageCombatState combat, long claim, long delayMillis) {
+    var channel = session.channel();
+    if (channel == null || !channel.isActive()) {
+      return;
+    }
+    try {
+      channel.eventLoop().schedule(() -> room.runOnOwner(() -> {
+        if (combat.reserveSettlement(claim) >= 0) {
+          open(session);
+        }
+      }), delayMillis, TimeUnit.MILLISECONDS);
+    } catch (RejectedExecutionException closing) {
       LoggerFactory.getLogger(StageSettlementSync.class).warn(
-          "[settlement] atomic open failed character={} run={} stage={} difficulty={}: {}",
-          role, runId, session.currentStage(), session.dungeonDifficulty(), failure.getMessage(),
-          failure);
-      return null;
+          "[settlement] retry scheduling skipped due to closing event loop character={} run={}",
+          session.characterId(), session.dungeonRunId());
     }
   }
 
