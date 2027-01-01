@@ -66,6 +66,14 @@ public final class P12TownConvenienceService {
     P12TownParcelSupportService.ensureSchema(stateDao);
   }
 
+  public static java.nio.file.Path resolveResourceFile(String fileName) {
+    return P12TownResourceResolver.resolveFile(fileName).file();
+  }
+
+  public static P12TownResourceResolver.StartupAuditReport auditExternalTablesOnStartup() {
+    return P12TownResourceResolver.auditExternalTablesOnStartup();
+  }
+
   static void handleSendParcelBox(
       P12WaveStateDao stateDao, int characterId, Session session, Packet packet,
       Map<String, Object> overrides) {

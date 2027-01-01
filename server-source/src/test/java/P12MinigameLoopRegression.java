@@ -21,6 +21,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12TownConvenienceService;
+import org.jfzr.feature.P12TownResourceResolver;
 import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -58,6 +59,10 @@ public final class P12MinigameLoopRegression {
       verifyCase5MetadataStackMergeAndGold(tempDir.resolve("case5-meta-gold.db"), tempDir.resolve("resources-gold"));
       System.setProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, resourceDir.toString());
       verifyCase6QuizTtlAndOnlineTownAliveGate(tempDir.resolve("case6-ttl-gate.db"));
+      Path emptyResourceDir = tempDir.resolve("resources-empty");
+      Files.createDirectories(emptyResourceDir.resolve("Common/Database"));
+      verifyCase7ServerConfigResourceRootFallback(
+          tempDir.resolve("case7-server-config-root.db"), resourceDir, emptyResourceDir);
       System.out.println("{\"minigameLoopAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       restoreProperty(P12TownConvenienceService.RESOURCE_DIR_PROP, previousDir);
@@ -747,6 +752,110 @@ public final class P12MinigameLoopRegression {
       throw new AssertionError(message);
     }
     assertions++;
+  }
+
+  private static void verifyCase7ServerConfigResourceRootFallback(
+      Path dbPath, Path resourceDir, Path emptyResourceDir) throws Exception {
+    String prevDir = System.getProperty(P12TownResourceResolver.RESOURCE_DIR_PROP);
+    String prevCamel = System.getProperty(P12TownResourceResolver.RESOURCE_ROOT_CAMEL_PROP);
+    String prevDot = System.getProperty(P12TownResourceResolver.RESOURCE_ROOT_DOT_PROP);
+    String prevServer = System.getProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP);
+    try {
+      clearAllResourceProps();
+      // 7a) Only -Dresource.root set -> 0x5D04, 0x9869, 0x6DC1 complete full loop.
+      System.setProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP, resourceDir.toString());
+      try (Database db = new Database(dbPath.toString());
+          SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 2)) {
+        try {
+          seedStockDatabase(db);
+          Session session = makeSession(CHAR_ID);
+
+          Map<String, Object> slotReply =
+              dispatchAndDecode(
+                  db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
+          check(intField(slotReply, "ValidateResult") == 0 && intField(slotReply, "Result") == 0,
+              "Case7a: 0x5D04 succeeds with only -Dresource.root");
+          check(countItem(db, CHAR_ID, SLOT_TOKEN_ID) == 2, "Case7a: slot token 3 -> 2");
+          check(countItem(db, CHAR_ID, SLOT_REWARD_ID) == 2, "Case7a: slot reward granted");
+
+          Map<String, Object> openReply =
+              dispatchAndDecode(
+                  db, engine, session, P12InventoryTransformService.OP_OPEN_QUIZ_BOX, encodeSlot(0, 1));
+          check(intField(openReply, "Result") == 0 && QUIZ_ID.equals(openReply.get("QuizId")),
+              "Case7a: 0x9869 succeeds with only -Dresource.root");
+
+          Map<String, Object> answerReply =
+              dispatchAndDecode(
+                  db, engine, session, P12InventoryTransformService.OP_ANSWER_QUIZ, encodeAnswer(QUIZ_ID, QUIZ_ANSWER));
+          check(intField(answerReply, "Result") == 0 && Boolean.TRUE.equals(answerReply.get("IsJackpot")),
+              "Case7a: 0x6DC1 succeeds with only -Dresource.root");
+          check(countItem(db, CHAR_ID, QUIZ_REWARD_ID) == 1, "Case7a: quiz reward granted");
+
+          // 7b) Only -Djfzr.resourceRoot set -> 0x5D04 succeeds.
+          clearAllResourceProps();
+          System.setProperty(P12TownResourceResolver.RESOURCE_ROOT_CAMEL_PROP, resourceDir.toString());
+          Map<String, Object> camelReply =
+              dispatchAndDecode(
+                  db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
+          check(intField(camelReply, "Result") == 0, "Case7b: 0x5D04 succeeds with only -Djfzr.resourceRoot");
+          check(countItem(db, CHAR_ID, SLOT_TOKEN_ID) == 1, "Case7b: slot token 2 -> 1");
+
+          // 7c) Only -Djfzr.resource.root set -> 0x5D04 succeeds.
+          clearAllResourceProps();
+          System.setProperty(P12TownResourceResolver.RESOURCE_ROOT_DOT_PROP, resourceDir.toString());
+          Map<String, Object> dotReply =
+              dispatchAndDecode(
+                  db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
+          check(intField(dotReply, "Result") == 0, "Case7c: 0x5D04 succeeds with only -Djfzr.resource.root");
+          check(countItem(db, CHAR_ID, SLOT_TOKEN_ID) == 0, "Case7c: slot token 1 -> 0");
+
+          // 7d) Priority: jfzr.resource.dir overrides resource.root (empty dir -> fail-closed).
+          execSql(
+              db,
+              "INSERT INTO character_inventory(character_id, slot_key, slot_index, item_serial, item_id, stack_count, equipped, tab) "
+                  + "VALUES (" + CHAR_ID + ", 1, 0, 1001, '" + SLOT_TOKEN_ID + "', 2, 0, 0)");
+          clearAllResourceProps();
+          System.setProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP, resourceDir.toString());
+          System.setProperty(P12TownResourceResolver.RESOURCE_DIR_PROP, emptyResourceDir.toString());
+          Map<String, Object> overrideReply =
+              dispatchAndDecode(
+                  db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
+          check(intField(overrideReply, "Result") != 0,
+              "Case7d: jfzr.resource.dir overrides resource.root and fails closed when empty");
+          check(countItem(db, CHAR_ID, SLOT_TOKEN_ID) == 2, "Case7d: token untouched on fail-closed");
+
+          // 7e) Missing tables under -Dresource.root -> fail-closed + startup audit lists 8 missing paths.
+          clearAllResourceProps();
+          System.setProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP, emptyResourceDir.toString());
+          P12TownResourceResolver.StartupAuditReport audit =
+              P12TownConvenienceService.auditExternalTablesOnStartup();
+          check(audit.loadedPaths().isEmpty(), "Case7e: empty root loads 0 tables");
+          check(audit.missingPaths().size() == P12TownResourceResolver.REQUIRED_TABLES.size(),
+              "Case7e: startup audit reports all 8 missing tables");
+          check(audit.missingPaths().stream().allMatch(p -> p.startsWith(emptyResourceDir.toAbsolutePath().normalize())),
+              "Case7e: missing paths point to exact emptyResourceDir");
+          Map<String, Object> missingReply =
+              dispatchAndDecode(
+                  db, engine, session, P12InventoryTransformService.OP_PLAY_MINI_SLOT_GAME, encodeSlot(0, 0));
+          check(intField(missingReply, "Result") != 0, "Case7e: 0x5D04 fails closed when tables missing");
+          check(engine.errors() == 0L, "Case7: shared WAL engine errors must be 0");
+        } finally {
+          P12WaveRouter.shutdownBatchEngine(db);
+        }
+      }
+    } finally {
+      restoreProperty(P12TownResourceResolver.RESOURCE_DIR_PROP, prevDir);
+      restoreProperty(P12TownResourceResolver.RESOURCE_ROOT_CAMEL_PROP, prevCamel);
+      restoreProperty(P12TownResourceResolver.RESOURCE_ROOT_DOT_PROP, prevDot);
+      restoreProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP, prevServer);
+    }
+  }
+
+  private static void clearAllResourceProps() {
+    System.clearProperty(P12TownResourceResolver.RESOURCE_DIR_PROP);
+    System.clearProperty(P12TownResourceResolver.RESOURCE_ROOT_CAMEL_PROP);
+    System.clearProperty(P12TownResourceResolver.RESOURCE_ROOT_DOT_PROP);
+    System.clearProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP);
   }
 
   private static void restoreProperty(String key, String previous) {
