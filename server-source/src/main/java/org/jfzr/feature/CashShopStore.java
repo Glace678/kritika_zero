@@ -934,75 +934,6 @@ final class CashShopStore {
     }
   }
 
-  private static void voidOrBlockOrderRebateInTx(
-      Connection connection, long accountId, long purchaseLogId, long now) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
-      return;
-    }
-    String status = null;
-    String readSql =
-        "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id = ? AND account_id = ?";
-    try (PreparedStatement stmt = connection.prepareStatement(readSql)) {
-      stmt.setLong(1, purchaseLogId);
-      stmt.setLong(2, accountId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next()) {
-          status = rows.getString(1);
-        }
-      }
-    }
-    if (status == null) {
-      return;
-    }
-    if ("CLAIMED".equalsIgnoreCase(status)) {
-      throw new BusinessRejectionException("Order rebate already claimed");
-    }
-    if (!"PENDING".equalsIgnoreCase(status)) {
-      return;
-    }
-    boolean hasUpdatedAt = loadTableColumns(connection, "p12_cashshop_point_ledger").contains("updated_at");
-    String voidSql =
-        hasUpdatedAt
-            ? "UPDATE p12_cashshop_point_ledger SET status = 'VOIDED', updated_at = ?"
-                + " WHERE purchase_log_id = ? AND account_id = ? AND status = 'PENDING'"
-            : "UPDATE p12_cashshop_point_ledger SET status = 'VOIDED'"
-                + " WHERE purchase_log_id = ? AND account_id = ? AND status = 'PENDING'";
-    try (PreparedStatement stmt = connection.prepareStatement(voidSql)) {
-      int idx = 1;
-      if (hasUpdatedAt) {
-        stmt.setLong(idx++, now);
-      }
-      stmt.setLong(idx++, purchaseLogId);
-      stmt.setLong(idx, accountId);
-      if (stmt.executeUpdate() != 1) {
-        throw new BusinessRejectionException("Rebate ledger status changed concurrently");
-      }
-    }
-  }
-
-  private static void rejectLegacyCancelIfPendingRebate(
-      Connection connection, long accountId, String productId) throws SQLException {
-    if (!TradeModels.tableExists(connection, "p12_cashshop_point_ledger")) {
-      return;
-    }
-    long oidProduct = P12EntitlementTransactions.resolveOidProduct(connection, productId);
-    String sql =
-        "SELECT COUNT(*) FROM p12_cashshop_point_ledger l"
-            + " LEFT JOIN cash_purchase_log p ON p.id = l.purchase_log_id"
-            + " WHERE l.account_id = ? AND l.status = 'PENDING'"
-            + " AND (p.product_id = ? OR (p.id IS NULL AND (l.oid_product = ? OR l.oid_product = 0)))";
-    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
-      stmt.setLong(1, accountId);
-      stmt.setString(2, productId);
-      stmt.setLong(3, oidProduct);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (rows.next() && rows.getLong(1) > 0L) {
-          throw new BusinessRejectionException("Legacy cancel blocked while pending rebates exist");
-        }
-      }
-    }
-  }
-
   private static RefundSplit loadOrderRefundSplit(
       Connection connection, long accountId, int characterId, String productId, long purchaseLogId)
       throws SQLException {
@@ -1039,26 +970,6 @@ final class CashShopStore {
         return new RefundSplit(paidCash, paidBound);
       }
     }
-  }
-
-  private static RefundSplit loadLegacyRefundSplit(
-      Connection connection, long accountId, int characterId, String productId) throws SQLException {
-    String countSql =
-        "SELECT SUM(CASE WHEN result = 'OK' THEN 1 ELSE 0 END),"
-            + " SUM(CASE WHEN result = 'REFUND' THEN 1 ELSE 0 END)"
-            + " FROM cash_purchase_log WHERE account_id = ? AND character_id = ? AND product_id = ?";
-    try (PreparedStatement stmt = connection.prepareStatement(countSql)) {
-      stmt.setLong(1, accountId);
-      stmt.setInt(2, characterId);
-      stmt.setString(3, productId);
-      try (ResultSet rows = stmt.executeQuery()) {
-        if (!rows.next() || rows.getLong(1) <= rows.getLong(2)) {
-          throw new BusinessRejectionException("No refundable purchase log");
-        }
-      }
-    }
-    return new RefundSplit(
-        loadRefundablePaidAmount(connection, accountId, characterId, productId, 0L), 0);
   }
 
   private static int loadRefundablePaidAmount(
