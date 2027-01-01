@@ -1,10 +1,11 @@
-// 【模块职责】提供线程安全的每会话显隐上行令牌桶限流器，支持断线清理与有界容量驱逐。
+// 【模块职责】提供线程安全的账号级显隐上行令牌桶限流器，支持回拨恢复、断线清理与有界容量驱逐。
 // 【上游入口与下游输出】L015VisibilityCommitPipeline 调用 tryAcquire 拦截高频显隐请求；会话关闭时调用 evictSession。
-// 【线程模型与不变量】ConcurrentHashMap 与单桶同步保障并发安全；桶键隔离 sessionId/account/characterId 且总数不超过 maxEntries。
-// 【安全修改指南（供人类与轻量 AI 阅读）】调整默认突发或补充速率后运行 L015VisibilityGuardTest 核对可控时钟与驱逐边界。
+// 【线程模型与不变量】ConcurrentHashMap 与单桶同步保障并发安全；桶键按账号稳态收敛，回拨重置基准时间，总数不超过 maxEntries。
+// 【安全修改指南（供人类与轻量 AI 阅读）】调整默认突发、补充速率或驱逐策略后运行 L015VisibilityGuardTest 核对边界。
 
 package org.jfzr.expansion.l015;
 
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -55,12 +56,28 @@ public final class L015VisibilityRateLimiter {
 
   public static String sessionKey(Session session) {
     Objects.requireNonNull(session, "session");
+    long accountId = session.accountId();
+    if (accountId > 0L) {
+      return "acctId:" + accountId;
+    }
+    String account = session.account();
+    if (account != null) {
+      String normalizedAccount = account.trim().toLowerCase(Locale.ROOT);
+      if (!normalizedAccount.isEmpty()) {
+        return "acct:" + normalizedAccount;
+      }
+    }
+    int characterId = session.characterId();
+    if (characterId > 0) {
+      return "char:" + characterId;
+    }
     String sid = session.id();
     if (sid == null || sid.isBlank()) {
       sid = "anon@" + System.identityHashCode(session);
+    } else {
+      sid = sid.trim();
     }
-    String account = session.account() == null ? "" : session.account();
-    return sid + "|" + account + "|" + session.characterId();
+    return "sid:" + sid;
   }
 
   public boolean tryAcquire(String sessionKey) {
@@ -91,13 +108,15 @@ public final class L015VisibilityRateLimiter {
     if (sessionId == null || sessionId.isBlank()) {
       return 0;
     }
-    String prefix = sessionId + "|";
+    String normalizedId = sessionId.trim();
+    String prefix = normalizedId + "|";
+    String sidKey = "sid:" + normalizedId;
     int removed = 0;
     for (String key : buckets.keySet()) {
-      if (key.equals(sessionId) || key.startsWith(prefix)) {
-        if (buckets.remove(key) != null) {
-          removed++;
-        }
+      boolean matches =
+          key.equals(normalizedId) || key.equals(sidKey) || key.startsWith(prefix);
+      if (matches && buckets.remove(key) != null) {
+        removed++;
       }
     }
     return removed;
@@ -129,8 +148,12 @@ public final class L015VisibilityRateLimiter {
       if (existing != null) {
         return existing;
       }
-      if (buckets.size() >= maxEntries) {
-        evictOldestBucket();
+      while (buckets.size() >= maxEntries) {
+        int before = buckets.size();
+        evictOldestBucket(nowNanos);
+        if (buckets.size() >= before) {
+          break;
+        }
       }
       TokenBucket created = new TokenBucket(capacity, nowNanos);
       TokenBucket race = buckets.putIfAbsent(sessionKey, created);
@@ -138,12 +161,12 @@ public final class L015VisibilityRateLimiter {
     }
   }
 
-  private void evictOldestBucket() {
+  private void evictOldestBucket(long nowNanos) {
     String oldestKey = null;
-    long oldestAccess = Long.MAX_VALUE;
+    long oldestAccess = nowNanos;
     for (Map.Entry<String, TokenBucket> entry : buckets.entrySet()) {
       long access = entry.getValue().lastAccessNanos();
-      if (access < oldestAccess) {
+      if (oldestKey == null || (access - oldestAccess) < 0L) {
         oldestAccess = access;
         oldestKey = entry.getKey();
       }
@@ -173,6 +196,8 @@ public final class L015VisibilityRateLimiter {
       if (elapsed > 0L) {
         double replenished = tokens + elapsed * refillPerNano;
         tokens = Math.min(capacity, replenished);
+        lastRefillNanos = nowNanos;
+      } else if (elapsed < 0L) {
         lastRefillNanos = nowNanos;
       }
       lastAccessNanos = nowNanos;
