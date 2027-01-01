@@ -50,7 +50,21 @@ public final class StageEntryResourceTxn {
       String resourceRoot,
       StageReferences.Maze maze,
       ParallelMazeRules.EntryCheck mazeCheck,
-      int branchIndex) {
+      int branchIndex,
+      long accountId,
+      int characterLevel,
+      String raidRegionId) {
+    public Request(
+        long characterId, String stageId, String difficulty, String originVillage,
+        StageLicenseDao.ReturnPoint returnPoint, LocalDate day, int fatigueCost,
+        VipEffectsDao.Active vip, int maxDaily, SoloEndgamePolicy.Mode endgameMode,
+        String resourceRoot, StageReferences.Maze maze, ParallelMazeRules.EntryCheck mazeCheck,
+        int branchIndex) {
+      this(
+          characterId, stageId, difficulty, originVillage, returnPoint, day, fatigueCost, vip,
+          maxDaily, endgameMode, resourceRoot, maze, mazeCheck, branchIndex, 0L, 0, null);
+    }
+
     public Request(
         long characterId, String stageId, String difficulty, String originVillage,
         StageLicenseDao.ReturnPoint returnPoint, LocalDate day, int fatigueCost,
@@ -58,7 +72,7 @@ public final class StageEntryResourceTxn {
         String resourceRoot, StageReferences.Maze maze, ParallelMazeRules.EntryCheck mazeCheck) {
       this(
           characterId, stageId, difficulty, originVillage, returnPoint, day, fatigueCost, vip,
-          maxDaily, endgameMode, resourceRoot, maze, mazeCheck, 0);
+          maxDaily, endgameMode, resourceRoot, maze, mazeCheck, 0, 0L, 0, null);
     }
   }
 
@@ -149,6 +163,9 @@ public final class StageEntryResourceTxn {
       throws SQLException {
     Outcome outcome;
     try (Connection conn = db.open(); WriteTxn tx = WriteTxn.withFiveSecondWait(conn)) {
+      if (!verifyAccessGates(conn, db, req)) {
+        return null;
+      }
       if (req.fatigueCost() > 0
           && (!TradeModels.tableExists(conn, "character_fatigue")
               || !SessionValuesDao.consumeFatigue(
@@ -193,6 +210,24 @@ public final class StageEntryResourceTxn {
       afterCommit.run();
     }
     return outcome;
+  }
+
+  private static boolean verifyAccessGates(Connection conn, Database db, Request req)
+      throws SQLException {
+    String raidRegionId = req.raidRegionId();
+    if (raidRegionId == null && req.resourceRoot() != null && !req.resourceRoot().isBlank()) {
+      raidRegionId = StageEntryAccessGates.resolveRaidRegion(req.resourceRoot(), req.stageId());
+    }
+    long accountId = req.accountId();
+    if (accountId <= 0L) {
+      accountId = StageEntryAccessGates.resolveAccountId(conn, req.characterId());
+    }
+    if (!StageEntryAccessGates.verifyRaidEntry(
+        conn, req.characterId(), accountId, raidRegionId, db.solo().enabled())) {
+      return false;
+    }
+    return StageEntryAccessGates.verifyAndConsumeEventLimit(
+        conn, req.characterId(), accountId, req.characterLevel(), req.stageId());
   }
 
   private static void commitWithRollbackHook(WriteTxn tx, Runnable onCommitFailure)
