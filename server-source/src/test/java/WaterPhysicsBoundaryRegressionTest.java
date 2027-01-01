@@ -334,6 +334,7 @@ public final class WaterPhysicsBoundaryRegressionTest {
     multiWindowThrashingProtected();
     singleActorEdgeReentryThrottled();
     verticalDropDoesNotEvictOrBlockSubsequentWade();
+    clampImpulseOverflowAndBoundaryContracts();
     System.out.println("WaterPhysicsBoundaryRegressionTest PASS assertions=" + assertions);
   }
 
@@ -483,5 +484,49 @@ public final class WaterPhysicsBoundaryRegressionTest {
           service.update(5, "vdrop", new Vec(fifthX, 1.0, 0.5), now);
           check(service.drainContacts().isEmpty(), "horizontal wade records actor cooldown");
         });
+  }
+
+  private static void clampImpulseOverflowAndBoundaryContracts() {
+    expectIllegalArgument(
+        () -> ServerPhysicsWorld.clampImpulse(null),
+        "null vector",
+        "clampImpulse rejects null vector");
+
+    Vec zero = new Vec(0.0, 0.0, 0.0);
+    check(ServerPhysicsWorld.clampImpulse(zero).equals(Vec.ZERO), "zero impulse returns ZERO");
+
+    Vec normal = new Vec(3.0, 4.0, 0.0);
+    check(ServerPhysicsWorld.clampImpulse(normal).equals(normal), "normal impulse preserved");
+
+    Vec tiny = new Vec(1e-300, 0.0, 0.0);
+    check(ServerPhysicsWorld.clampImpulse(tiny).equals(tiny), "tiny non-zero impulse preserved");
+
+    Vec allMax = new Vec(Double.MAX_VALUE, Double.MAX_VALUE, Double.MAX_VALUE);
+    Vec clampedAllMax = ServerPhysicsWorld.clampImpulse(allMax);
+    double expectedDiag = ServerPhysicsWorld.MAX_IMPULSE_SPEED / Math.sqrt(3.0);
+    check(clampedAllMax.length() <= ServerPhysicsWorld.MAX_IMPULSE_SPEED + 1e-9,
+        "all-axis MAX_VALUE clamped within 64 m/s");
+    check(Math.abs(clampedAllMax.length() - ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9,
+        "all-axis MAX_VALUE clamped to exact 64 m/s");
+    check(Math.abs(clampedAllMax.x() - expectedDiag) < 1e-9
+            && Math.abs(clampedAllMax.y() - expectedDiag) < 1e-9
+            && Math.abs(clampedAllMax.z() - expectedDiag) < 1e-9,
+        "all-axis MAX_VALUE preserves diagonal direction");
+
+    Vec singleAxisPos = ServerPhysicsWorld.clampImpulse(new Vec(Double.MAX_VALUE, 0.0, 0.0));
+    check(singleAxisPos.length() <= ServerPhysicsWorld.MAX_IMPULSE_SPEED + 1e-9,
+        "single-axis +MAX_VALUE clamped within 64 m/s");
+    check(Math.abs(singleAxisPos.x() - ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9
+            && singleAxisPos.y() == 0.0
+            && singleAxisPos.z() == 0.0,
+        "single-axis +MAX_VALUE preserves +X direction");
+
+    Vec singleAxisNeg = ServerPhysicsWorld.clampImpulse(new Vec(0.0, -Double.MAX_VALUE, 0.0));
+    check(singleAxisNeg.length() <= ServerPhysicsWorld.MAX_IMPULSE_SPEED + 1e-9,
+        "single-axis -MAX_VALUE clamped within 64 m/s");
+    check(singleAxisNeg.x() == 0.0
+            && Math.abs(singleAxisNeg.y() + ServerPhysicsWorld.MAX_IMPULSE_SPEED) < 1e-9
+            && singleAxisNeg.z() == 0.0,
+        "single-axis -MAX_VALUE preserves -Y direction");
   }
 }
