@@ -354,6 +354,30 @@ public final class ToughnessRegression {
     burstEngine.accepted(201, null, 100, false, atWindow);
     check(burstEngine.snapshot(201, atWindow).current() == 300, "basic hit after window accepted");
 
+    burstEngine.add(203, 500, false, Map.of(), 0);
+    var unregisteredBasic =
+        new ToughnessEngine.Hit(0L, 0, 1.0, 100, "", "", ToughnessEngine.HitType.BASIC, false);
+    var forgedZeroSkill =
+        new ToughnessEngine.Hit(0L, 0, 1.0, 100, "", "", ToughnessEngine.HitType.SKILL, false);
+    check(
+        !burstEngine.hit(203, forgedZeroSkill, now),
+        "forged zero-cast skill token remains rejected");
+    check(
+        burstEngine.hit(203, unregisteredBasic, now),
+        "first unregistered direct basic hit accepted");
+    check(
+        !burstEngine.hit(203, unregisteredBasic, now + 10_000_000L),
+        "10ms unregistered direct basic flood rejected");
+    check(
+        !burstEngine.hit(203, unregisteredBasic, now + ToughnessEngine.BASIC_MIN_INTERVAL_NANOS - 1L),
+        "unregistered direct basic hit inside window rejected");
+    check(
+        burstEngine.hit(203, unregisteredBasic, now + ToughnessEngine.BASIC_MIN_INTERVAL_NANOS),
+        "unregistered direct basic hit at window accepted");
+    check(
+        burstEngine.snapshot(203, now + ToughnessEngine.BASIC_MIN_INTERVAL_NANOS).current() == 300,
+        "unregistered direct basic hit deducted exactly twice");
+
     var validator = new HitFeedbackValidator();
     long wrapStart = Long.MAX_VALUE - 20_000_000L;
     check(validator.claimBasic(9, wrapStart), "basic claim near wrap start");

@@ -13,6 +13,7 @@ import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import org.jfzr.combat.DamageFormulaEngine;
@@ -71,17 +72,21 @@ public final class StageTargetDamageRangeGuardRegression {
     try {
       Session session = newCombatSession(channel, engine, "inv02-default-range");
       StageCombatState room = session.stageRoom().combat();
-      session.scenePosition(new float[] {10f, 0f, 10f});
+      seedAuthoritativePlayerPose(session, room, 10f, 0f, 10f);
       session.lootPosition(BOSS_SERIAL, new float[] {99999f, 0f, 99999f});
 
-      List<Integer> emitted = new ArrayList<>();
+      List<Packet> emitted = new ArrayList<>();
       byte[] payload = hitReportPayload(BOSS_SERIAL, PLAYER_SERIAL);
-      int applied = CombatHandler.onHitReport(session, payload, (op, body) -> emitted.add(op));
+      int applied =
+          CombatHandler.onHitReport(session, payload, (op, body) -> emitted.add(new Packet(op, body)));
 
       require(applied == 0, "INV-02 out-of-range hit must be rejected under default config");
       require(room.roster.monsterHp(BOSS_SERIAL) == BOSS_MAX_HP, "Boss HP must remain unchanged");
-      require(emitted.isEmpty(), "No damage packets may be emitted on range rejection");
+      assertOnlyCorrectiveHpEmitted(emitted, BOSS_SERIAL, BOSS_MAX_HP, PLAYER_SERIAL);
       require(room.casts.exGauge(CHAR_ID) == 0.0, "EX gauge must not charge on rejected hit");
+      require(
+          !StageTargetDamage.canDamageMonster(room, session, BOSS_SERIAL, PLAYER_SERIAL, 50.0),
+          "canDamageMonster must return false when out of range");
       require(
           StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 50.0) == -1.0,
           "Direct damageTarget must return -1.0 when out of range");
@@ -95,13 +100,7 @@ public final class StageTargetDamageRangeGuardRegression {
     try {
       Session session = newCombatSession(channel, engine, "spoofed-scene-pos");
       StageCombatState room = session.stageRoom().combat();
-      session.identityFrameSent(true);
-      session.scenePosition(new float[] {10f, 0f, 10f});
-      session.sceneDirection(new float[] {1f, 0f, 0f});
-
-      Packet movePacket = new Packet(OP_SIMPLE_ACTOR_POS, simpleActorPosBody(PLAYER_SERIAL, 10f, 0f, 10f));
-      room.observeMotion(session, movePacket);
-      room.observeMotion(session, movePacket);
+      seedAuthoritativePlayerPose(session, room, 10f, 0f, 10f);
       require(
           room.geometry.latestAcceptedPosition(System.nanoTime(), 30_000_000_000L) != null,
           "room.geometry must hold accepted authoritative player pose");
@@ -110,14 +109,21 @@ public final class StageTargetDamageRangeGuardRegression {
       session.scenePosition(new float[] {99990f, 0f, 99990f});
       session.lootPosition(BOSS_SERIAL, new float[] {99999f, 0f, 99999f});
 
-      List<Integer> emitted = new ArrayList<>();
+      List<Packet> emitted = new ArrayList<>();
       byte[] payload = hitReportPayload(BOSS_SERIAL, PLAYER_SERIAL);
-      int applied = CombatHandler.onHitReport(session, payload, (op, body) -> emitted.add(op));
+      int applied =
+          CombatHandler.onHitReport(session, payload, (op, body) -> emitted.add(new Packet(op, body)));
 
       require(applied == 0, "Spoofed scenePosition must not bypass authoritative geometry range");
       require(room.roster.monsterHp(BOSS_SERIAL) == BOSS_MAX_HP, "Boss HP must remain unchanged on spoof");
-      require(emitted.isEmpty(), "No packets emitted when geometry rejects spoofed hit");
+      assertOnlyCorrectiveHpEmitted(emitted, BOSS_SERIAL, BOSS_MAX_HP, PLAYER_SERIAL);
       require(room.casts.exGauge(CHAR_ID) == 0.0, "EX gauge must remain 0 on spoofed hit");
+      require(
+          !StageTargetDamage.canDamageMonster(room, session, BOSS_SERIAL, PLAYER_SERIAL, 50.0),
+          "canDamageMonster must reject spoofed scenePosition");
+      require(
+          StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 50.0) == -1.0,
+          "damageTarget must reject spoofed scenePosition");
     } finally {
       channel.finishAndReleaseAll();
     }
@@ -128,10 +134,13 @@ public final class StageTargetDamageRangeGuardRegression {
     try {
       Session session = newCombatSession(channel, engine, "non-finite-coords");
       StageCombatState room = session.stageRoom().combat();
-      session.scenePosition(new float[] {10f, 0f, 10f});
+      seedAuthoritativePlayerPose(session, room, 10f, 0f, 10f);
       byte[] payload = hitReportPayload(BOSS_SERIAL, PLAYER_SERIAL);
 
       session.lootPosition(BOSS_SERIAL, new float[] {Float.NaN, 0f, 10f});
+      require(
+          !StageTargetDamage.canDamageMonster(room, session, BOSS_SERIAL, PLAYER_SERIAL, 50.0),
+          "canDamageMonster must reject NaN target coordinate");
       require(
           StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 50.0) == -1.0,
           "NaN target coordinate must fail-closed with -1.0");
@@ -141,6 +150,9 @@ public final class StageTargetDamageRangeGuardRegression {
       require(room.roster.monsterHp(BOSS_SERIAL) == BOSS_MAX_HP, "Boss HP unchanged on NaN");
 
       session.lootPosition(BOSS_SERIAL, new float[] {Float.POSITIVE_INFINITY, 0f, 10f});
+      require(
+          !StageTargetDamage.canDamageMonster(room, session, BOSS_SERIAL, PLAYER_SERIAL, 50.0),
+          "canDamageMonster must reject Infinity target coordinate");
       require(
           StageTargetDamage.damageTarget(room, session, BOSS_SERIAL, PLAYER_SERIAL, 50.0) == -1.0,
           "Infinity target coordinate must fail-closed with -1.0");
@@ -156,11 +168,14 @@ public final class StageTargetDamageRangeGuardRegression {
   private static void verifyValidRangeAndUncollectedCoordsAllowed(DamageFormulaEngine engine) {
     EmbeddedChannel channel = new EmbeddedChannel();
     try {
-      // Valid close-range combat succeeds.
+      // Valid close-range combat succeeds when authoritative player pose and target position exist.
       Session closeSession = newCombatSession(channel, engine, "valid-close-range");
       StageCombatState closeRoom = closeSession.stageRoom().combat();
-      closeSession.scenePosition(new float[] {10f, 0f, 10f});
+      seedAuthoritativePlayerPose(closeSession, closeRoom, 10f, 0f, 10f);
       closeSession.lootPosition(BOSS_SERIAL, new float[] {100f, 0f, 10f});
+      require(
+          StageTargetDamage.canDamageMonster(closeRoom, closeSession, BOSS_SERIAL, PLAYER_SERIAL, 50.0),
+          "canDamageMonster must allow valid close-range hit without consuming guard");
 
       List<Integer> emitted = new ArrayList<>();
       int applied =
@@ -171,19 +186,48 @@ public final class StageTargetDamageRangeGuardRegression {
       require(emitted.contains(59254), "ChangeHpResult (59254) must be emitted on valid hit");
       require(closeRoom.casts.exGauge(CHAR_ID) > 0.0, "EX gauge must charge on valid hit");
 
-      // Offline test without any initialized coordinates remains compatible.
+      // Direct StageTargetDamage without initialized coordinates remains compatible.
       Session uncollectedSession = newCombatSession(channel, engine, "uncollected-coords");
       StageCombatState uncollectedRoom = uncollectedSession.stageRoom().combat();
+      require(
+          StageTargetDamage.canDamageMonster(
+              uncollectedRoom, uncollectedSession, BOSS_SERIAL, PLAYER_SERIAL, 100.0),
+          "canDamageMonster must remain compatible with uncollected null coordinates");
       double remaining =
           StageTargetDamage.damageTarget(uncollectedRoom, uncollectedSession, BOSS_SERIAL, PLAYER_SERIAL, 100.0);
       require(remaining == BOSS_MAX_HP - 100.0, "Uncollected null coordinates must remain compatible");
 
-      int uncollectedApplied =
+      // StageProjectileContact.onHitReport is fail-closed when authoritative geometry is missing.
+      Session missingGeometrySession = newCombatSession(channel, engine, "missing-geometry");
+      int missingGeometryApplied =
           CombatHandler.onHitReport(
-              uncollectedSession, hitReportPayload(BOSS_SERIAL, PLAYER_SERIAL), (op, body) -> {});
-      require(uncollectedApplied == 1, "onHitReport with uncollected null coordinates must remain compatible");
+              missingGeometrySession, hitReportPayload(BOSS_SERIAL, PLAYER_SERIAL), (op, body) -> {});
+      require(
+          missingGeometryApplied == 0,
+          "onHitReport without authoritative player geometry must fail-closed");
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void seedAuthoritativePlayerPose(
+      Session session, StageCombatState room, float x, float y, float z) {
+    session.identityFrameSent(true);
+    session.scenePosition(new float[] {x, y, z});
+    session.sceneDirection(new float[] {1f, 0f, 0f});
+    Packet movePacket = new Packet(OP_SIMPLE_ACTOR_POS, simpleActorPosBody(PLAYER_SERIAL, x, y, z));
+    room.observeMotion(session, movePacket);
+    room.observeMotion(session, movePacket);
+  }
+
+  private static void assertOnlyCorrectiveHpEmitted(
+      List<Packet> emitted, int targetSerial, double expectedHp, int attackerSerial) {
+    byte[] expectedCorrective =
+        StageCombatWire.buildChangeHpResult(targetSerial, expectedHp, true, false, attackerSerial);
+    for (Packet packet : emitted) {
+      require(
+          packet.opcode() == 59254 && Arrays.equals(packet.body(), expectedCorrective),
+          "Only unchanged corrective HP packet may be emitted on rejection");
     }
   }
 

@@ -17,6 +17,8 @@ import org.jfzr.balance.SingleplayerBalanceProfile.FeedbackTuning;
  * original-mode verification.
  */
 public final class ToughnessEngine {
+  public static final long BASIC_MIN_INTERVAL_NANOS = HitFeedbackValidator.BASIC_MIN_INTERVAL_NANOS;
+
   public enum HitType {
     BASIC,
     SKILL,
@@ -356,6 +358,7 @@ public final class ToughnessEngine {
     if (currentTarget == null
         || currentTarget.broken
         || (currentTarget.hasImmuneUntil && now - currentTarget.immuneUntil < 0L)
+        || hit == null
         || hit.type() == null
         || !Double.isFinite(hit.appliedDamage() + hit.skillRate())
         || hit.appliedDamage() <= 0
@@ -363,9 +366,11 @@ public final class ToughnessEngine {
       return false;
     }
 
+    boolean unregisteredBasic =
+        issuedAsBasic || (hit.type() == HitType.BASIC && hit.castId() <= 0L);
     boolean claimed =
-        issuedAsBasic
-            ? validator.claimBasic(serial, now)
+        unregisteredBasic
+            ? validator.claimBasic(serial, now, BASIC_MIN_INTERVAL_NANOS)
             : validator.claim(hit.castId(), hit.segment(), serial, now, false);
     if (!claimed) {
       return false;
