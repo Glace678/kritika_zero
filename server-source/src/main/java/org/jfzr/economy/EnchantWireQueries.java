@@ -306,7 +306,11 @@ final class EnchantWireQueries {
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getInt(1) : null;
+        if (!rs.next()) {
+          return null;
+        }
+        int level = rs.getInt(1);
+        return rs.wasNull() ? null : level;
       }
     }
   }

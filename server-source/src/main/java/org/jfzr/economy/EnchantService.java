@@ -280,6 +280,7 @@ public final class EnchantService {
     }
     try (Connection conn = db.open(); var tx = new WriteTxn(conn)) {
       ensureSchema(conn);
+      EscrowGuard.assertNoActiveTradeEscrow(conn, characterId, "enchant removal");
       EnchantWireQueries.readOwnedItem(conn, characterId, targetInventoryId);
       boolean removed = deleteOwnedEnchant(conn, characterId, targetInventoryId, slotIndex);
       tx.commit();
@@ -340,6 +341,7 @@ public final class EnchantService {
       Connection conn, long characterId, long targetId, long scrollId, int slotIndex,
       boolean requireExisting, RandomGenerator rng, Path resourceRoot)
       throws SQLException {
+    EscrowGuard.assertNoActiveTradeEscrow(conn, characterId, "enchant");
     EnchantWireQueries.ItemSnap target = EnchantWireQueries.readOwnedItem(conn, characterId, targetId);
     EnchantWireQueries.ItemSnap scroll = EnchantWireQueries.readOwnedItem(conn, characterId, scrollId);
     EnchantSdbResolver.EnchantSpec spec =
@@ -455,7 +457,11 @@ public final class EnchantService {
     var charLevelRange = EquipmentIdentificationValues.parseLimitRange(scroll.limitLevel());
     if (!EquipmentIdentificationValues.isUnlimited(charLevelRange)) {
       Integer charLevel = EnchantWireQueries.readCharacterLevel(conn, characterId);
-      if (charLevel != null && !charLevelRange.has(charLevel)) {
+      if (charLevel == null) {
+        throw new IllegalArgumentException(
+            "Character level unavailable for scroll limit " + scroll.limitLevel());
+      }
+      if (!charLevelRange.has(charLevel)) {
         throw new IllegalArgumentException(
             "Character level " + charLevel + " out of scroll limit " + scroll.limitLevel());
       }

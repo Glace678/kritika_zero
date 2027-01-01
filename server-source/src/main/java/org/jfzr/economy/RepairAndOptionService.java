@@ -229,6 +229,7 @@ public final class RepairAndOptionService {
     return EconomyTransaction.write(
         db,
         connection -> {
+          EscrowGuard.assertNoActiveTradeEscrow(connection, owner, "repair");
           var items = repairItems(connection, owner, selected, includeBag);
           var changed = new ArrayList<Gear>();
           int fee = 0;
@@ -350,6 +351,7 @@ public final class RepairAndOptionService {
       String protectorId, String evaluationId, Map<Integer, String> changeOptions,
       long seed, int opcode)
       throws SQLException {
+    EscrowGuard.assertNoActiveTradeEscrow(connection, owner, "reidentify");
     Gear gear = one(connection, owner, equipmentInstance(connection, owner, 0L, tab, slot));
     if (gear.worn != null) {
       throw new IllegalArgumentException("Equipped gear cannot be reforged");
@@ -420,6 +422,7 @@ public final class RepairAndOptionService {
 
   private PendingConfirm confirmPendingReidentifyTx(
       Connection connection, long owner, Long instanceId, boolean confirm) throws SQLException {
+    EscrowGuard.assertNoActiveTradeEscrow(connection, owner, "pending reidentify confirmation");
     var pending = EquipmentIdentificationValues.loadPending(connection, owner, instanceId);
     if (pending == null) {
       return null;
@@ -522,6 +525,7 @@ public final class RepairAndOptionService {
     return EconomyTransaction.write(
         db,
         connection -> {
+          EscrowGuard.assertNoActiveTradeEscrow(connection, owner, "equipment identification");
           long target = equipmentInstance(connection, owner, instance, tab, slot);
           Gear currentGear = one(connection, owner, target);
           boolean reforge = catalyst != null;

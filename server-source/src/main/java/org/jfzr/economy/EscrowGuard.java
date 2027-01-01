@@ -29,6 +29,15 @@ public final class EscrowGuard {
     return !listActiveNonMailEscrowSources(conn, characterId).isEmpty();
   }
 
+  public static void assertNoActiveTradeEscrow(Connection conn, long characterId, String operation)
+      throws SQLException {
+    Objects.requireNonNull(conn, "connection");
+    if (hasActiveP12TradeEscrow(conn, characterId)) {
+      String label = (operation == null || operation.isBlank()) ? "operation" : operation;
+      throw new IllegalArgumentException("Active trade escrow blocks " + label);
+    }
+  }
+
   public static List<String> listActiveNonMailEscrowSources(Connection conn, long characterId)
       throws SQLException {
     return List.copyOf(collectActiveNonMailEscrowSources(conn, characterId));
