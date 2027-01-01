@@ -7,10 +7,7 @@
 package org.jfzr.balance;
 
 import java.sql.*;
-import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Set;
 import java.util.random.RandomGenerator;
 import org.jfzr.data.Database;
@@ -155,7 +152,7 @@ public final class EnhanceService {
       throws SQLException {
     int bonus = Math.max(0, runeBonusBps);
     if (!soloEnabled) {
-      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 1L, 10000L);
+      int chanceBps = (int) Math.clamp((long) vanillaChanceBps(connection, curEnh) + bonus, 0L, 10000L);
       return new RollResult(rng.nextInt(10000) < chanceBps, chanceBps);
     }
     int chanceBps = resolveSoloEnhanceChanceBps(curEnh, misses, bonus, usePrd);
@@ -297,8 +294,8 @@ public final class EnhanceService {
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next()) {
             double raw = rs.getDouble(1);
-            if (!rs.wasNull() && Double.isFinite(raw) && raw > 0.0) {
-              return Math.max(1, EnhanceItemCatalog.rateToBps(col, raw));
+            if (!rs.wasNull()) {
+              return parseSdbEnhanceChanceBps(raw, level);
             }
           }
         }
@@ -315,11 +312,7 @@ public final class EnhanceService {
     if (raw == 0.0) {
       return 0;
     }
-    double scaled = raw <= 1.0 ? raw * 10000.0 : raw;
-    if (scaled >= 10000.0) {
-      return 10000;
-    }
-    return Math.clamp((int) Math.round(scaled), 1, 10000);
+    return Math.max(1, EnhanceItemCatalog.rateToBps("SuccessRate", raw));
   }
 
   private static String findRateColumn(Connection connection, String table) throws SQLException {
@@ -649,67 +642,16 @@ public final class EnhanceService {
     }
   }
 
-  private static final Set<String> PROTECTION_EFFECTS =
-      Set.of(
-          "ENHANCE_PROTECT",
-          "ENHANCE_DESTROY_SHIELD",
-          "PREVENT_ENHANCE_DESTROY",
-          "PREVENT_ENHANCE_DOWNGRADE",
-          "ENHANCE_FUSE",
-          "ENHANCE_SHIELD",
-          "PROTECT_ENHANCE",
-          "ENHANCE_PREVENT_DESTROY");
-
-  private static final Set<String> RUNE_EFFECTS =
-      Set.of(
-          "ENHANCE_RUNE",
-          "ENHANCE_LUCKY_RUNE",
-          "ENHANCE_ADD_RATE",
-          "ENHANCE_SUCCESS_RATE",
-          "INCREASE_ENHANCE_RATE",
-          "ENHANCE_BONUS_RATE",
-          "LUCKY_RUNE");
-
-  private static final List<String> BONUS_RATE_KEYS =
-      List.of(
-          "bonusbps",
-          "successratebps",
-          "addsuccessrate",
-          "successrate",
-          "bonusrate",
-          "enhancerate",
-          "increaserate",
-          "addrate");
-
-  private static final List<String> PROTECTION_PARAM_KEYS =
-      List.of(
-          "preventdestroy",
-          "preventdowngrade",
-          "protectenhance",
-          "enhanceprotect",
-          "destroyshield");
-
-  private record GuardItemMeta(
-      String tab, String equipPart, String effect, Map<String, String> params, String levelRange) {}
-
-  // C01 boundary fail-closed pre-guard; TODO(post-C01): sync fail-closed range/part guards
-  // and MATERIAL_TAB support into EnhanceItemCatalog.java once outside C01 file boundary.
   public static boolean isEnhanceStone(
       Connection conn, long itemRowId, String itemId, int targetItemLevel, String targetEquipPart)
       throws SQLException {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return false;
     }
-    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, false);
-    if (meta != null && !passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)) {
-      return false;
-    }
     return EnhanceItemCatalog.isEnhanceStone(
         conn, itemRowId, itemId, targetItemLevel, targetEquipPart);
   }
 
-  // C01 boundary fail-closed pre-guard allowing CONSUME_TAB and MATERIAL_TAB lucky runes.
-  // TODO(post-C01): sync fail-closed range/part guards and MATERIAL_TAB support into EnhanceItemCatalog.java.
   public static int resolveRuneBonusBps(
       Connection conn,
       long itemRowId,
@@ -721,34 +663,10 @@ public final class EnhanceService {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return 0;
     }
-    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
-      return EnhanceItemCatalog.runeBonusBps(itemId);
-    }
-    if (!passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
-        || !matchesStrictEnhanceRange(meta.params(), curEnh)) {
-      return 0;
-    }
-    if (!"MATERIAL_TAB".equals(meta.tab())) {
-      return EnhanceItemCatalog.runeBonusBps(
-          conn, itemRowId, itemId, targetItemLevel, curEnh, targetEquipPart);
-    }
-    if (!meta.effect().isEmpty() && !"NONE".equals(meta.effect())) {
-      if (!RUNE_EFFECTS.contains(meta.effect())) {
-        return 0;
-      }
-      int sdbBps = parseGuardBonusBps(meta.params());
-      return sdbBps > 0 ? sdbBps : EnhanceItemCatalog.runeBonusBps(itemId);
-    }
-    if (hasGuardProtectionParam(meta.params()) || meta.params().containsKey("itempackageid")) {
-      return 0;
-    }
-    int sdbBps = parseGuardBonusBps(meta.params());
-    return sdbBps > 0 ? sdbBps : EnhanceItemCatalog.runeBonusBps(itemId);
+    return EnhanceItemCatalog.runeBonusBps(
+        conn, itemRowId, itemId, targetItemLevel, curEnh, targetEquipPart);
   }
 
-  // C01 boundary fail-closed pre-guard allowing CONSUME_TAB and MATERIAL_TAB protection fuses.
-  // TODO(post-C01): sync fail-closed range/part guards and MATERIAL_TAB support into EnhanceItemCatalog.java.
   public static boolean resolveProtectionItem(
       Connection conn,
       long itemRowId,
@@ -760,231 +678,8 @@ public final class EnhanceService {
     if (itemId == null || itemId.isBlank() || targetEquipPart == null || targetEquipPart.isBlank()) {
       return false;
     }
-    GuardItemMeta meta = readGuardItemMeta(conn, itemRowId, itemId, true);
-    if (meta == null) {
-      return EnhanceItemCatalog.isProtectionItem(itemId);
-    }
-    if (!passesCommonMetaGuard(meta, targetItemLevel, targetEquipPart)
-        || !matchesStrictEnhanceRange(meta.params(), curEnh)) {
-      return false;
-    }
-    if (!"MATERIAL_TAB".equals(meta.tab())) {
-      return EnhanceItemCatalog.isProtectionItem(
-          conn, itemRowId, itemId, targetItemLevel, curEnh, targetEquipPart);
-    }
-    if (!meta.effect().isEmpty() && !"NONE".equals(meta.effect())) {
-      return PROTECTION_EFFECTS.contains(meta.effect());
-    }
-    if (hasGuardProtectionParam(meta.params())) {
-      return true;
-    }
-    if (parseGuardBonusBps(meta.params()) > 0 || meta.params().containsKey("itempackageid")) {
-      return false;
-    }
-    return EnhanceItemCatalog.isProtectionItem(itemId);
-  }
-
-  private static boolean passesCommonMetaGuard(
-      GuardItemMeta meta, int targetItemLevel, String targetEquipPart) {
-    if (!meta.equipPart().isEmpty()) {
-      return false;
-    }
-    if (!meta.tab().isEmpty()
-        && !"CONSUME_TAB".equals(meta.tab())
-        && !"MATERIAL_TAB".equals(meta.tab())) {
-      return false;
-    }
-    if (!matchesStrictRange(meta.levelRange(), targetItemLevel)) {
-      return false;
-    }
-    String partRule =
-        meta.params().getOrDefault("targetequippart", meta.params().getOrDefault("equippart", ""));
-    return matchesStrictEquipPart(partRule, targetEquipPart);
-  }
-
-  static boolean matchesStrictRange(String rawRange, int value) {
-    if (rawRange == null || rawRange.isBlank()) {
-      return true;
-    }
-    String cleaned = rawRange.trim().replace("(", "").replace(")", "").replace(" ", "");
-    if (cleaned.isEmpty()) {
-      return false;
-    }
-    String[] parts = cleaned.split("[,~\\-]", -1);
-    if (parts.length == 1) {
-      return parseSingleRangeValue(parts[0], value);
-    }
-    if (parts.length != 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
-      return false;
-    }
-    try {
-      int min = Integer.parseInt(parts[0]);
-      int max = Integer.parseInt(parts[1]);
-      if (min < 0 || max < 0 || (max > 0 && min > max)) {
-        return false;
-      }
-      if (min == 0 && max == 0) {
-        return true;
-      }
-      return value >= min && (max <= 0 || value <= max);
-    } catch (NumberFormatException ex) {
-      return false;
-    }
-  }
-
-  private static boolean parseSingleRangeValue(String token, int value) {
-    try {
-      int exact = Integer.parseInt(token);
-      return exact >= 0 && value == exact;
-    } catch (NumberFormatException ex) {
-      return false;
-    }
-  }
-
-  private static boolean matchesStrictEnhanceRange(Map<String, String> params, int curEnh) {
-    String range =
-        params.getOrDefault(
-            "enhancelevelrange",
-            params.getOrDefault("targetenhancelevel", params.getOrDefault("limitenhancelevel", "")));
-    if (!range.isEmpty() && !matchesStrictRange(range, curEnh)) {
-      return false;
-    }
-    String minStr = params.getOrDefault("minenhancelevel", "");
-    String maxStr = params.getOrDefault("maxenhancelevel", "");
-    if (minStr.isEmpty() && maxStr.isEmpty()) {
-      return true;
-    }
-    try {
-      int min = minStr.isEmpty() ? 0 : Integer.parseInt(minStr);
-      int max = maxStr.isEmpty() ? 0 : Integer.parseInt(maxStr);
-      if (min < 0 || max < 0 || (max > 0 && min > max)) {
-        return false;
-      }
-      if (min == 0 && max == 0) {
-        return true;
-      }
-      return curEnh >= min && (max <= 0 || curEnh <= max);
-    } catch (NumberFormatException ex) {
-      return false;
-    }
-  }
-
-  private static boolean matchesStrictEquipPart(String allowedPart, String targetEquipPart) {
-    if (targetEquipPart == null || targetEquipPart.isBlank()) {
-      return false;
-    }
-    if (allowedPart == null
-        || allowedPart.isBlank()
-        || "ALL".equalsIgnoreCase(allowedPart.trim())) {
-      return true;
-    }
-    String normTarget = targetEquipPart.trim().toUpperCase(Locale.ROOT);
-    for (String part : allowedPart.split("[,;/]")) {
-      if (normTarget.equals(part.trim().toUpperCase(Locale.ROOT))) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static GuardItemMeta readGuardItemMeta(
-      Connection conn, long itemRowId, String itemId, boolean fallbackById) throws SQLException {
-    if (conn == null || !TradeModels.tableExists(conn, "ItemInfo")) {
-      return null;
-    }
-    boolean hasId = TradeModels.columnExists(conn, "ItemInfo", "Id");
-    String cols =
-        colOrEmpty(conn, "InventoryTab")
-            + "," + colOrEmpty(conn, "EquipInfo_EquipPart")
-            + "," + colOrEmpty(conn, "UsableInfo_UseEffect")
-            + "," + colOrEmpty(conn, "UsableInfo_Params_key")
-            + "," + colOrEmpty(conn, "UsableInfo_Params_value")
-            + "," + colOrEmpty(conn, "UsableInfo_TargetLimitItemLevel");
-    String where = hasId ? "row_id=? AND Id=? LIMIT 1" : "row_id=? LIMIT 1";
-    GuardItemMeta byRow =
-        queryGuardItemMeta(conn, "SELECT " + cols + " FROM ItemInfo WHERE " + where, itemRowId, hasId ? itemId : null);
-    if (byRow != null || !fallbackById || !hasId) {
-      return byRow;
-    }
-    return queryGuardItemMeta(
-        conn, "SELECT " + cols + " FROM ItemInfo WHERE Id=? ORDER BY row_id LIMIT 1", -1L, itemId);
-  }
-
-  private static String colOrEmpty(Connection conn, String column) throws SQLException {
-    return TradeModels.columnExists(conn, "ItemInfo", column) ? "COALESCE(" + column + ",'')" : "''";
-  }
-
-  private static GuardItemMeta queryGuardItemMeta(
-      Connection conn, String sql, long rowId, String itemId) throws SQLException {
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      int idx = 1;
-      if (rowId >= 0) {
-        ps.setLong(idx++, rowId);
-      }
-      if (itemId != null) {
-        ps.setString(idx, itemId);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new GuardItemMeta(
-            rs.getString(1).trim().toUpperCase(Locale.ROOT),
-            rs.getString(2).trim(),
-            rs.getString(3).trim().toUpperCase(Locale.ROOT),
-            parseGuardParams(rs.getString(4), rs.getString(5)),
-            rs.getString(6).trim());
-      }
-    }
-  }
-
-  private static Map<String, String> parseGuardParams(String keys, String values) {
-    if (keys == null || keys.isBlank()) {
-      return Map.of();
-    }
-    String[] keyArr = keys.split("\\|", -1);
-    String[] valArr = values == null ? new String[0] : values.split("\\|", -1);
-    Map<String, String> map = new LinkedHashMap<>();
-    for (int i = 0; i < keyArr.length; i++) {
-      String k = keyArr[i].trim().toLowerCase(Locale.ROOT);
-      if (!k.isEmpty()) {
-        map.put(k, i < valArr.length ? valArr[i].trim() : "");
-      }
-    }
-    return map;
-  }
-
-  private static boolean hasGuardProtectionParam(Map<String, String> params) {
-    for (String key : PROTECTION_PARAM_KEYS) {
-      String val = params.get(key);
-      if (val != null && !val.isEmpty() && !"false".equalsIgnoreCase(val) && !"0".equals(val)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private static int parseGuardBonusBps(Map<String, String> params) {
-    for (String key : BONUS_RATE_KEYS) {
-      String raw = params.get(key);
-      if (raw == null || raw.isEmpty()) {
-        continue;
-      }
-      try {
-        double val = Double.parseDouble(raw);
-        if (val <= 0.0) {
-          return 0;
-        }
-        if (key.endsWith("bps") || val > 100.0) {
-          return (int) Math.min(10000L, Math.round(val));
-        }
-        double scaled = val <= 1.0 ? val * 10000.0 : val * 100.0;
-        return (int) Math.min(10000L, Math.round(scaled));
-      } catch (NumberFormatException ex) {
-        return 0;
-      }
-    }
-    return 0;
+    return EnhanceItemCatalog.isProtectionItem(
+        conn, itemRowId, itemId, targetItemLevel, curEnh, targetEquipPart);
   }
 
   public static boolean isOfficialEnhanceStoneId(String itemId) {
