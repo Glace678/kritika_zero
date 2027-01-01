@@ -27,6 +27,8 @@ import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.protocol.Packet;
 import org.jfzr.pvp.PvpMatchService;
+import org.jfzr.redteam.guards.L073_AutoBattleFairnessGuard;
+import org.jfzr.redteam.guards.L073_AutoBattleStateGuard;
 import org.jfzr.session.Session;
 import org.jfzr.social.community.CommunityIdentity;
 import org.jfzr.social.community.SocialBody;
@@ -276,8 +278,8 @@ public final class AutoBattleRooms {
     boolean rated = RoomSql.canScorePair(connection, owner.character(), guest.character(), false, now);
     int ownerDelta = rated ? raw.ownerRatingDelta() : 0;
     int guestDelta = rated ? raw.guestRatingDelta() : 0;
-    int winnerGold = store.cappedGold(raw.winnerId(), raw.winnerRewardGold(), now);
-    int loserGold = store.cappedGold(raw.loserId(), raw.loserRewardGold(), now);
+    int winnerGold = settleRewardGold(rated, raw.winnerId(), raw.winnerRewardGold(), now);
+    int loserGold = settleRewardGold(rated, raw.loserId(), raw.loserRewardGold(), now);
     BattleOutcome settled = new BattleOutcome(raw.winnerId(), raw.loserId(), raw.seedHex(),
         raw.rounds(), raw.ownerPower(), raw.guestPower(), ownerDelta,
         guestDelta, winnerGold, loserGold);
@@ -381,6 +383,17 @@ public final class AutoBattleRooms {
     fields.put("WonTeamType", wonTeamType);
     fields.put("WonTeamPlayerId", winnerName);
     fields.put("IsRoomOwner", isOwner);
+  }
+
+  private int settleRewardGold(boolean rated, int characterId, int rawGold, long now)
+      throws SQLException {
+    long gated = L073_AutoBattleFairnessGuard.computeCappedRewardGold(
+        rated, 0L, Long.MAX_VALUE, rawGold);
+    if (!rated || gated <= 0L) {
+      return 0;
+    }
+    int baseGold = (int) Math.min(Integer.MAX_VALUE, gated);
+    return store.cappedGold(characterId, baseGold, now);
   }
 
   public static void onDisconnect(P12WaveStateDao dao, int characterId) {
@@ -542,6 +555,7 @@ public final class AutoBattleRooms {
     body.done();
     String stage = AutoBattleRules.configured().stage(stageId);
     store.requireFree(actor.characterId());
+    L073_AutoBattleStateGuard.requireCanEnterOrCreateRoom(store.hasPendingReceipt(actor.characterId()));
     String sql = """
         INSERT INTO p14_auto_room(title,stage_id,owner_id,cost,battle_nonce) VALUES(?,?,?,?,?)
         ON CONFLICT(owner_id) DO NOTHING RETURNING id
@@ -557,6 +571,7 @@ public final class AutoBattleRooms {
     require(body.u16() == 1 && body.u16() == 0, "only public rooms are supported");
     body.done();
     store.requireFree(actor.characterId());
+    L073_AutoBattleStateGuard.requireCanEnterOrCreateRoom(store.hasPendingReceipt(actor.characterId()));
     RoomSql.Room room = store.room(number);
     require(room.seats().size() == 1, "room full");
     RoomSql.Seat owner = room.seats().getFirst();
@@ -669,7 +684,7 @@ public final class AutoBattleRooms {
       loser = ownerProgress > guestProgress ? guest : owner;
       settleTimeoutForfeit(room, owner, guest, winner, loser, now);
     }
-    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, 0L);
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, nextBattleNonce(), 0L);
     for (RoomSql.Seat seat : room.seats()) {
       if (!isPendingState(seat.state())) {
         reset(room, seat);
