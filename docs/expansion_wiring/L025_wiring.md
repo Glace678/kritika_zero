@@ -231,50 +231,64 @@ java -Xmx1g -cp "/tmp/l025-test-classes:server-source/build/classes:app/lib/*" o
 
 ---
 
-<!-- Merged from PR #1391 -->
+<!-- Merged from PR #1391 (Updated for main@c76e293b7c44: 事务快照排行服务与 0x3BBF 结算互斥守卫) -->
 
-# L025 分难度混沌之塔排行榜最小接线指南
+# L025 分难度混沌之塔排行榜与 0x3BBF 结算互斥守卫最小接线指南
 
 ## 1. 目标与隔离边界
 
-- 独立实现位于 `server-source/src/main/java/org/jfzr/expansion/l025/L025ChaosTowerRankService.java`。
+- 独占包实现：
+  - `server-source/src/main/java/org/jfzr/expansion/l025/L025ChaosTowerRankService.java`（分难度持久化榜单、单事务快照读 `runReadSnapshot`、`game_character` 真实角色属性回查入榜 `recordClearFromCharacterAtomic`）
+  - `server-source/src/main/java/org/jfzr/expansion/l025/L025ChaosTowerSettlementGuard.java`（`0x3BBF` 混沌之塔二次结算互斥守卫与终层 20 层入榜适配器）
 - 独立数据表：`l025_chaos_tower_rank`，主键 `PRIMARY KEY (difficulty, character_id)`，包含列：
   `difficulty`, `character_id`, `clear_floor`, `score_point`, `clear_time_ms`, `dps`, `level`, `class_type`, `player_name`, `updated_at`。
-- 合法难度枚举：`{4, 109, 1009}`（缺省回退 `4`），层数防伪边界 `1 <= clearFloor <= 20`，通关耗时防伪边界 `1000 <= clearTimeMs <= 86_400_000`，同难度仅优胜成绩覆盖（`clear_floor DESC -> score_point DESC -> clear_time_ms ASC -> dps DESC`）。
-- 严格零修改 `StageRankingStore.java`、`TowerSettlement.java`、`StageG12LifecycleBridge.java`、`RankingPersistenceService.java`，保持既有 `BOARD_ARENA` 与 `StageRankingHardeningRegression`（337 断言）100% 不变。
+- 合法难度枚举：`{4, 109, 1009}`（查询缺省回退 `4`，入榜严格 fail-closed 拒绝非法难度），层数防伪边界 `1 <= clearFloor <= 20`，通关耗时防伪边界 `1000 <= clearTimeMs <= 86_400_000`，同难度仅优胜成绩覆盖（`clear_floor DESC -> score_point DESC -> clear_time_ms ASC -> dps DESC`）。
+- 读快照与协议不变量：`queryPage` / `queryMyRank` 全部经 `P12WaveStateDao.runRead` 在单事务快照（`BEGIN DEFERRED` / `COMMIT`）内完成；空库/未建表时严格只读且不建 `l025_chaos_tower_rank`；保留 `Apple::ChaosTowerRankInfo` 线格式与 `StageRankingStore.CHAOS_TOWER_RANK_ELEM_TYPE16`。
+- 严格遵守 200 路全并发硬文件锁：零修改 `StageClearRewards.java`、`TowerSettlement.java`、`RankingPersistenceService.java`、`StageLifecycleRouter.java`、`StageG12LifecycleBridge.java`、`StageRankingStore.java`。
 
-## 2. 两处最小单行委派接线
+## 2. 对应 `main@c76e293b7c44` 的 3 处最小挂载接线
 
-### 接线点 ①：混沌之塔终层结算回写排行榜
+### 接线点 ①（防 `0x3BBF` 二次结算）：`StageClearRewards.java:L92-L95`
+
+- 目标文件：`server-source/src/main/java/org/jfzr/handler/StageClearRewards.java`
+- 目标位置：`hasClearAuthority(Session session, String stageId)`（`L92-L95` 顶部）
+- 最小 2 行挂载（新增 `import org.jfzr.expansion.l025.L025ChaosTowerSettlementGuard;`）：
+
+```java
+// StageClearRewards.java:L92-L95
+static boolean hasClearAuthority(Session session, String stageId) {
+  if (!L025ChaosTowerSettlementGuard.allowStageClearPacket(session, stageId)) {
+    return false;
+  }
+  var combat = session.stageRoom().combat();
+```
+
+> 说明：当请求 `stageId` 或会话 `session.currentStage()` 为 `ChaosTower.ID`（`"ChaosTower_Rank"`，大小写无关去空白）时直接拒绝授权，阻断 20 层结算后补发 `0x3BBF` 触发二次发奖或经 `StageG12LifecycleBridge.deriveClearedSectors` 将层数错算为 `4`/`10`；普通章节副本、竞技场与怪物波次 100% 放行，原有 `bossSector && settlementDone && hasRunId` 检查保持不变。
+
+### 接线点 ②（终层 20 层结算入榜）：`TowerSettlement.java:L74-L76`
 
 - 目标文件：`server-source/src/main/java/org/jfzr/combat/TowerSettlement.java`
 - 目标位置：`TowerSettlement.prepare(...)`（`L74-L76`，在 `prepareTransaction(...)` 成功提交之后）
-- 单行委派示例：
+- 最小 2 行挂载（新增 `import org.jfzr.data.dao.P12WaveStateDao;` 与 `import org.jfzr.expansion.l025.L025ChaosTowerSettlementGuard;`）：
 
 ```java
-// 在 TowerSettlement.prepare(...) 的 prepareTransaction(...) 提交成功后追加：
-L025ChaosTowerRankService.recordClearAtomic(
-    new P12WaveStateDao(db),
-    clearedTier,
-    owner,
-    clientSession.playerName(),
-    clientSession.classType(),
-    Math.max(1, level),
-    L025ChaosTowerRankService.MAX_CLEAR_FLOOR,
-    metrics == null ? 0 : (int) Math.min(Integer.MAX_VALUE, Math.max(0L, metrics.score())),
-    elapsed,
-    elapsed > 0L && metrics != null ? (metrics.score() * 1000L) / Math.max(1000L, elapsed) : 0L);
+// TowerSettlement.java:L74-L76，在 prepareTransaction(...) 之后追加：
+prepareTransaction(
+    db, owner, run, difficulty, rank, id, level, items, cards, metrics, nextUnlockedDifficulty);
+L025ChaosTowerSettlementGuard.recordTowerTerminalClear(
+    db, new P12WaveStateDao(db), clientSession, clearedTier, level, elapsed, metrics);
 ```
 
-> 说明：`recordClearAtomic` 内部经 `P12WaveStateDao.runAtomic(true, ...)` 执行原子优胜写入，自动拦截非法难度、越界层数与亚秒耗时（`< 1000ms`），不会污染原结算事务，也不会把混沌之塔写入 `BOARD_ARENA`。
+> 说明：彻底替代原文档中无法编译的 `clientSession.playerName()`/`clientSession.classType()` 示例。`recordTowerTerminalClear` 在原子写事务内直接从 `game_character` 查询 `name`/`class_id`/`level`，强制以 `L025ChaosTowerRankService.MAX_CLEAR_FLOOR`（`20`）登记，严格校验 `{4, 109, 1009}` 与 `elapsed >= 1000ms`，且捕获非致命异常，绝不回滚已提交的翻牌单据与 `chaos_tower_max_difficulty` 进度解锁。
 
-### 接线点 ②：`0x5E0B` / `0x86CA` 排行榜查询委派
+### 接线点 ③（`0x5E0B` / `0x86CA` 排行榜查询委派）：`RankingPersistenceService.java:L766-L768`
 
 - 目标文件：`server-source/src/main/java/org/jfzr/pvp/RankingPersistenceService.java`
-- 目标位置：`RankingPersistenceService.handlePacket(...)`（`L582-L585`）
-- 替换原 `fillChaosTowerOverrides(dao, characterId, op, overrides);` 为单行委派：
+- 目标位置：`RankingPersistenceService.handlePacket(...)`（`L766-L768`）
+- 替换原 `fillChaosTowerOverrides(dao, characterId, op, overrides);` 为单行委派（新增 `import org.jfzr.expansion.l025.L025ChaosTowerRankService;`）：
 
 ```java
+// RankingPersistenceService.java:L766-L769
 if (op == OP_CHAOS_TOP100 || op == OP_CHAOS_MY) {
   L025ChaosTowerRankService.fillChaosTowerOverrides(
       dao, characterId, op, packet.body(), overrides);
@@ -282,21 +296,31 @@ if (op == OP_CHAOS_TOP100 || op == OP_CHAOS_MY) {
 }
 ```
 
-> 说明：`fillChaosTowerOverrides` 安全解析可选小端参数 `(difficulty @ 0, page @ 4, pageSize @ 8)`，对缺省/截断/非法难度安全回退至难度 `4`，裁剪 `page >= 1` 与 `1 <= pageSize <= 100`，复用 `StageRankingStore.encodeChaosTowerEntry` 线格式输出 `Ranks`（`0x5E0B`）/`Rank`（`0x86CA`）及 `Result = 0`，空库时严格只读且不报错。
+> 说明：`fillChaosTowerOverrides` 安全解析可选小端参数 `(difficulty @ 0, page @ 4, pageSize @ 8)`，对缺省/截断/非法难度安全回退至难度 `4`，裁剪 `page >= 1` 与 `1 <= pageSize <= 100`，并在单事务读快照（经 `P12WaveStateDao.runRead` + `BEGIN DEFERRED`）下返回一致的分页列表与个人排名；空库严格只读且不建表。
+> 交叉引用：入塔阶段请同步挂载既有 `L025ChaosTowerDifficultyGate.syncSessionDifficulty(clientSession, route)` 至 `StageLifecycleRouter.java:L465`（当前 `main@c76e293b7c44` 对应 `prepareStageEntry` 中的 `clientSession.dungeonDifficulty(request.difficulty());`），确保会话难度与入塔钳制档位严格一致。
 
 ## 3. 验证入口
 
 ```bash
 JAVA_TOOL_OPTIONS=-Xmx2g python3 server-source/build.py
+mkdir -p /tmp/l025-test-classes
 javac --release 21 -encoding UTF-8 -cp "server-source/build/classes:app/lib/*" \
-  -d /tmp/test-classes \
+  -d /tmp/l025-test-classes \
   server-source/src/test/java/org/jfzr/expansion/l025/L025ChaosTowerRankServiceTest.java \
-  server-source/src/test/java/StageRankingHardeningRegression.java
-java -Xmx2g -cp "/tmp/test-classes:server-source/build/classes:app/lib/*" \
+  server-source/src/test/java/org/jfzr/expansion/L025ChaosTowerSettlementGuardTest.java
+java -Xmx1g -cp "/tmp/l025-test-classes:server-source/build/classes:app/lib/*" \
   org.jfzr.expansion.l025.L025ChaosTowerRankServiceTest
-java -Xmx2g -cp "/tmp/test-classes:server-source/build/classes:app/lib/*" \
-  StageRankingHardeningRegression
+java -Xmx1g -cp "/tmp/l025-test-classes:server-source/build/classes:app/lib/*" \
+  org.jfzr.expansion.l025.L025ChaosTowerSettlementGuardTest
 ```
+
+## 4. 一键回滚步骤
+
+- **接线前**：直接回退 `org.jfzr.expansion.l025` 对应提交即可，对主干零影响。
+- **接线后**：撤销上述 3 处 1-2 行调用即可瞬时恢复原主干路径，无需回滚数据库表结构：
+  1. 移除 `StageClearRewards.java:L92-L95` 顶部的 `L025ChaosTowerSettlementGuard.allowStageClearPacket` 守卫判断；
+  2. 移除 `TowerSettlement.java:L74-L76` 末尾的 `L025ChaosTowerSettlementGuard.recordTowerTerminalClear(...)` 调用；
+  3. 将 `RankingPersistenceService.java:L766-L768` 恢复为原 `fillChaosTowerOverrides(dao, characterId, op, overrides);`。
 
 ---
 
