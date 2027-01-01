@@ -102,11 +102,18 @@ public final class VillagePositionAuthorityBoundsTest {
     SessionManager sm = new SessionManager();
     List<Packet> delivered = new ArrayList<>();
     AtomicLong clock = new AtomicLong(1_000_000_000L);
-    var stream = new VillagePositionStream(sm, (p, pk) -> delivered.add(pk), clock::get, 10.0);
-
     // Brand-new session without prior introduced() or prior movement uplink
     Session alice = makeVillageSession(sm, 1, 0f, 0f, 0f);
-    makeVillageSession(sm, 2, 10f, 0f, 0f);
+    Session bob = makeVillageSession(sm, 2, 10f, 0f, 0f);
+    var stream = new VillagePositionStream(
+        sm,
+        (p, pk) -> {
+          if (p == bob) {
+            delivered.add(pk);
+          }
+        },
+        clock::get,
+        10.0);
     float[] origin = new float[] {0f, 0f, 0f};
     float[] spoof = new float[] {50_000f, 0f, 50_000f};
 
@@ -282,11 +289,80 @@ public final class VillagePositionAuthorityBoundsTest {
         "INV-10: VillageReturnSync.departure must return null for polluted 1e30f gateReturnPoint");
   }
 
+  private static void testAuxiliaryBurstRateLimitBlocks100FrameChainTeleport() {
+    SessionManager sm = new SessionManager();
+    AtomicLong clock = new AtomicLong(10_000_000_000L);
+
+    // 100 consecutive 0x1E82 frames with +149 world-unit step at fixed clock
+    Session alice = makeVillageSession(sm, 40, 0f, 0f, 0f);
+    for (int i = 1; i <= 100; i++) {
+      VillageReturnSync.notePosition(
+          alice, encode0x1E82(alice.playerSerial(), new float[] {i * 149f, 0f, 0f}), clock::get);
+    }
+    float[] posAfter1E82 = alice.scenePosition();
+    check(posAfter1E82 != null && posAfter1E82[0] <= 150f && posAfter1E82[0] >= 0f,
+        "0x1E82 100-frame burst must cap total displacement <= 150 units, got x="
+            + (posAfter1E82 == null ? "null" : posAfter1E82[0]));
+    StageLicenseDao.ReturnPoint dep1E82 = VillageReturnSync.departure(alice);
+    check(dep1E82 != null && dep1E82.x() <= 150f,
+        "0x1E82 100-frame burst must not pollute VillageReturnSync.departure, got x="
+            + (dep1E82 == null ? "null" : dep1E82.x()));
+
+    // Advance clock by 1s and verify legitimate small-step movement is accepted again
+    clock.addAndGet(1_000_000_000L);
+    float[] recovered1E82 = new float[] {posAfter1E82[0] + 25f, 0f, 10f};
+    VillageReturnSync.notePosition(
+        alice, encode0x1E82(alice.playerSerial(), recovered1E82), clock::get);
+    check(Arrays.equals(alice.scenePosition(), recovered1E82),
+        "0x1E82 legitimate small-step movement must succeed after 1s clock advance");
+
+    // 100 consecutive 2408 frames with +149 world-unit step at fixed clock
+    Session bob = makeVillageSession(sm, 41, 0f, 0f, 0f);
+    for (int i = 1; i <= 100; i++) {
+      VillageReturnSync.notePosition(
+          bob, encodeAux2408(bob.playerSerial(), i * 149f, 0f, 0f), clock::get);
+    }
+    float[] posAfter2408 = bob.scenePosition();
+    check(posAfter2408 != null && posAfter2408[0] <= 150f && posAfter2408[0] >= 0f,
+        "2408 100-frame burst must cap total displacement <= 150 units, got x="
+            + (posAfter2408 == null ? "null" : posAfter2408[0]));
+    StageLicenseDao.ReturnPoint dep2408 = VillageReturnSync.departure(bob);
+    check(dep2408 != null && dep2408.x() <= 150f,
+        "2408 100-frame burst must not pollute VillageReturnSync.departure, got x="
+            + (dep2408 == null ? "null" : dep2408.x()));
+
+    // Advance clock by 1s and verify legitimate small-step 2408 movement is accepted again
+    clock.addAndGet(1_000_000_000L);
+    float[] recovered2408 = new float[] {posAfter2408[0] + 25f, 0f, 10f};
+    VillageReturnSync.notePosition(
+        bob, encodeAux2408(bob.playerSerial(), recovered2408[0], recovered2408[1], recovered2408[2]),
+        clock::get);
+    check(Arrays.equals(bob.scenePosition(), recovered2408),
+        "2408 legitimate small-step movement must succeed after 1s clock advance");
+
+    // 100 consecutive small-step (+20 world-unit) 0x1E82 frames at fixed clock must also stop at <= 150
+    Session carol = makeVillageSession(sm, 42, 0f, 0f, 0f);
+    for (int i = 1; i <= 100; i++) {
+      VillageReturnSync.notePosition(
+          carol, encode0x1E82(carol.playerSerial(), new float[] {i * 20f, 0f, 0f}), clock::get);
+    }
+    float[] posCarol = carol.scenePosition();
+    check(posCarol != null && posCarol[0] <= 150f && posCarol[0] >= 140f,
+        "0x1E82 small-step 100-frame burst must cap cumulative displacement <= 150 units, got x="
+            + (posCarol == null ? "null" : posCarol[0]));
+    VillageReturnSync.enterGate(carol);
+    StageLicenseDao.ReturnPoint gateDepCarol = VillageReturnSync.departure(carol);
+    check(gateDepCarol != null && gateDepCarol.x() <= 150f,
+        "0x1E82 small-step burst must not pollute gate departure, got x="
+            + (gateDepCarol == null ? "null" : gateDepCarol.x()));
+  }
+
   public static void main(String[] args) {
     testInv01FirstPacketAnchorPoisoningBlocked();
     testInv02AuxiliaryPacketsEnforceDisplacementAndAllowSmallSteps();
     testInv03ExtremeCoordsBlockedAndAoiVisibilityPreserved();
     testInv10ReturnDestinationAndDepartureBoundsHardened();
-    System.out.println("PASS: VillagePositionAuthorityBoundsTest (INV-01, INV-02, INV-03, INV-10)");
+    testAuxiliaryBurstRateLimitBlocks100FrameChainTeleport();
+    System.out.println("PASS: VillagePositionAuthorityBoundsTest (INV-01, INV-02, INV-03, INV-10, AUX-RATE)");
   }
 }
