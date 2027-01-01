@@ -462,10 +462,38 @@ final class GmDataOperations {
     };
   }
 
+  static String rbacCategory(String safeAction) {
+    if (safeAction == null || safeAction.isBlank()) {
+      return "other_rbac";
+    }
+    if (safeAction.startsWith("view:")) {
+      return "view_denied";
+    }
+    if (safeAction.startsWith("/")) {
+      return "post_route_denied";
+    }
+    return switch (safeAction) {
+      case "gm",
+          "rates",
+          "edit_character",
+          "send_mail",
+          "recall_mail",
+          "kick",
+          "mute",
+          "ban",
+          "unban",
+          "broadcast",
+          "backup",
+          "rollback" ->
+          "gm_action_denied";
+      default -> "other_rbac";
+    };
+  }
+
   static String denialThrottleKey(
       DenialTier tier, String safeIp, String safeActor, String safeAction, int status) {
     if (tier == DenialTier.AUTH_RBAC) {
-      return safeActor + ":" + safeAction + ":" + status;
+      return safeActor + ":" + rbacCategory(safeAction) + ":" + status;
     }
     return safeIp + ":" + unauthCategory(safeAction) + ":" + status;
   }
@@ -489,6 +517,8 @@ final class GmDataOperations {
     private final int globalLimit;
     private final Object lock = new Object();
     private final ArrayDeque<Long> globalTimes;
+    private final EnumMap<AdminAuth.Role, ArrayDeque<Long>> globalTimesByRole =
+        new EnumMap<>(AdminAuth.Role.class);
     private final Map<String, SubjectWindow> bySubject =
         new LinkedHashMap<>(64, 0.75f, true) {
           @Override
@@ -508,20 +538,37 @@ final class GmDataOperations {
       this.perKeyLimit = perKeyLimit;
       this.globalLimit = globalLimit;
       this.globalTimes = new ArrayDeque<>(globalLimit);
+      for (AdminAuth.Role role : AdminAuth.Role.values()) {
+        this.globalTimesByRole.put(role, new ArrayDeque<>(globalLimit));
+      }
+    }
+
+    static AdminAuth.Role normalizeRoleQuotaBucket(AdminAuth.Role role) {
+      return role == null ? AdminAuth.Role.VIEWER : role;
     }
 
     long acquire(String subjectKey, long nowNs) {
+      return acquireWithGlobalWindow(globalTimes, subjectKey, nowNs);
+    }
+
+    long acquire(AdminAuth.Role role, String subjectKey, long nowNs) {
+      AdminAuth.Role bucket = normalizeRoleQuotaBucket(role);
+      return acquireWithGlobalWindow(globalTimesByRole.get(bucket), subjectKey, nowNs);
+    }
+
+    private long acquireWithGlobalWindow(
+        ArrayDeque<Long> globalWindow, String subjectKey, long nowNs) {
       synchronized (lock) {
-        pruneExpired(globalTimes, nowNs);
+        pruneExpired(globalWindow, nowNs);
         SubjectWindow window =
             bySubject.computeIfAbsent(subjectKey, ignored -> new SubjectWindow(perKeyLimit));
         pruneExpired(window.times, nowNs);
-        if (window.times.size() >= perKeyLimit || globalTimes.size() >= globalLimit) {
+        if (window.times.size() >= perKeyLimit || globalWindow.size() >= globalLimit) {
           window.suppressed++;
           return -1L;
         }
         window.times.addLast(nowNs);
-        globalTimes.addLast(nowNs);
+        globalWindow.addLast(nowNs);
         long suppressed = window.suppressed;
         window.suppressed = 0L;
         return suppressed;

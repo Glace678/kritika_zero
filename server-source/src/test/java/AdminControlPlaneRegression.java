@@ -317,6 +317,7 @@ public final class AdminControlPlaneRegression {
           verifyReadOnlyBansActiveFilter(sessions);
           verifyBackupsRotationResilience(sessions);
           verifyReadOnlyDenialThrottleIsolationAndSuppressed(db, sessions);
+          verifyAuthRbacCategoryAndRoleQuotaIsolation(db, sessions);
 
         }
         try (var currentConnection = db.open()) {
@@ -1894,6 +1895,144 @@ public final class AdminControlPlaneRegression {
             emptyBody.contains("\"rows\":[]"),
             "backups endpoint returns 200 with empty rows when .guard directory is removed");
       }
+    } finally {
+      base = savedBase;
+    }
+  }
+
+  private static void verifyAuthRbacCategoryAndRoleQuotaIsolation(
+      Database db, SessionManager sessions) throws Exception {
+    verifyRbacCategoryAndRoleThrottleUnits();
+    verifyAuthRbacCrossRoleFloodPersistence(sessions);
+    verifyReadOnlyAuthRbacCrossRoleFloodIsolation(db, sessions);
+  }
+
+  private static void verifyRbacCategoryAndRoleThrottleUnits() throws Exception {
+    Class<?> gmOps = Class.forName("org.jfzr.admin.GmDataOperations");
+    Method rbacCategory = gmOps.getDeclaredMethod("rbacCategory", String.class);
+    rbacCategory.setAccessible(true);
+    check("view_denied".equals(rbacCategory.invoke(null, "view:flood_0")), "view:* -> view_denied");
+    check("post_route_denied".equals(rbacCategory.invoke(null, "/api/evil")), "/* -> post_route_denied");
+    check("gm_action_denied".equals(rbacCategory.invoke(null, "edit_character")), "edit_character -> gm_action_denied");
+    check("gm_action_denied".equals(rbacCategory.invoke(null, "rollback")), "rollback -> gm_action_denied");
+    check("other_rbac".equals(rbacCategory.invoke(null, (Object) null)), "null -> other_rbac");
+    check("other_rbac".equals(rbacCategory.invoke(null, "")), "empty -> other_rbac");
+    check("other_rbac".equals(rbacCategory.invoke(null, "   ")), "blank -> other_rbac");
+    check("other_rbac".equals(rbacCategory.invoke(null, "custom_flood_1")), "unknown -> other_rbac");
+
+    Class<?> roleClass = Class.forName("org.jfzr.admin.AdminAuth$Role");
+    Object viewerRole = Enum.valueOf(roleClass.asSubclass(Enum.class), "VIEWER");
+    Object operatorRole = Enum.valueOf(roleClass.asSubclass(Enum.class), "GM_OPERATOR");
+    Object superAdminRole = Enum.valueOf(roleClass.asSubclass(Enum.class), "SUPER_ADMIN");
+
+    Class<?> throttleClass = Class.forName("org.jfzr.admin.GmDataOperations$DeniedAuditThrottle");
+    Constructor<?> ctor = throttleClass.getDeclaredConstructor(int.class, int.class);
+    ctor.setAccessible(true);
+    Object throttle = ctor.newInstance(10, 60);
+    Method acquireByRole =
+        throttleClass.getDeclaredMethod("acquire", roleClass, String.class, long.class);
+    acquireByRole.setAccessible(true);
+
+    long nowNs = 1_000_000_000L;
+    for (int actorIdx = 0; actorIdx < 6; actorIdx++) {
+      for (int i = 0; i < 10; i++) {
+        long res =
+            (long) acquireByRole.invoke(throttle, viewerRole, "viewer_" + actorIdx + ":view_denied:403", nowNs);
+        check(res >= 0L, "VIEWER quota should allow up to 60 total denials across actors");
+      }
+    }
+    long viewerOverflow = (long) acquireByRole.invoke(throttle, viewerRole, "viewer_extra:view_denied:403", nowNs);
+    check(viewerOverflow < 0L, "VIEWER 61st denial must be throttled");
+    long nullRoleFallback = (long) acquireByRole.invoke(throttle, null, "unknown_actor:other_rbac:403", nowNs);
+    check(nullRoleFallback < 0L, "null role must fall back to saturated VIEWER quota pool");
+
+    long opAllowed = (long) acquireByRole.invoke(throttle, operatorRole, "operator:gm_action_denied:403", nowNs);
+    check(opAllowed >= 0L, "GM_OPERATOR quota pool must remain isolated from VIEWER flood");
+    long adminAllowed = (long) acquireByRole.invoke(throttle, superAdminRole, "admin:post_route_denied:403", nowNs);
+    check(adminAllowed >= 0L, "SUPER_ADMIN quota pool must remain isolated from VIEWER flood");
+  }
+
+  private static void verifyAuthRbacCrossRoleFloodPersistence(SessionManager sessions)
+      throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    for (var name : List.of("admin", "operator", "viewer")) {
+      secrets.put(name, TEST_PASSWORD.toCharArray());
+    }
+    Path dir = Files.createTempDirectory("p9-rbac-role-quota-rw-");
+    URI savedBase = base;
+    try (var writeDb = new Database(dir.resolve("rbac-flood.db").toString());
+        var plane = new AdminControlPlane(writeDb, sessions, 0, secrets, true)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      var viewer = login("viewer", "VIEWER");
+      var operator = login("operator", "GM_OPERATOR");
+
+      for (int i = 0; i < 60; i++) {
+        get("/api/view?view=flood_" + i, viewer, 403);
+      }
+
+      post("/api/gm", operator, "action=edit_character&character_id=1&level=99", 403);
+      get("/api/view?view=inspect&manifest=missing", operator, 403);
+
+      try (var conn = writeDb.open()) {
+        long viewerFloodRows =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_admin_audit_log "
+                    + "WHERE action='access_denied' AND actor='viewer' AND target LIKE 'view:flood_%:403'");
+        check(
+            viewerFloodRows == 10L,
+            "VIEWER 60 distinct view=flood_i denials must converge to 10 rows, got=" + viewerFloodRows);
+        long opEditRows =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_admin_audit_log "
+                    + "WHERE action='access_denied' AND actor='operator' AND role='GM_OPERATOR' "
+                    + "AND target='edit_character:403'");
+        check(opEditRows == 1L, "GM_OPERATOR edit_character 403 audit must persist after VIEWER flood");
+        long opInspectRows =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_admin_audit_log "
+                    + "WHERE action='access_denied' AND actor='operator' AND role='GM_OPERATOR' "
+                    + "AND target='view:inspect:403'");
+        check(opInspectRows == 1L, "GM_OPERATOR view:inspect 403 audit must persist after VIEWER flood");
+        check(LiveGmOperator.verifyAuditChain(conn), "audit chain remains valid after RBAC flood test");
+      }
+    } finally {
+      base = savedBase;
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyReadOnlyAuthRbacCrossRoleFloodIsolation(
+      Database db, SessionManager sessions) throws Exception {
+    var secrets = new HashMap<String, char[]>();
+    for (var name : List.of("admin", "operator", "viewer")) {
+      secrets.put(name, TEST_PASSWORD.toCharArray());
+    }
+    URI savedBase = base;
+    try (var plane = new AdminControlPlane(db, sessions, 0, secrets)) {
+      base = URI.create("http://127.0.0.1:" + plane.port());
+      var viewer = login("viewer", "VIEWER");
+      var operator = login("operator", "GM_OPERATOR");
+      var admin = login("admin", "SUPER_ADMIN");
+
+      for (int i = 0; i < 60; i++) {
+        get("/api/view?view=flood_" + i, viewer, 403);
+      }
+      get("/api/view?view=inspect&manifest=missing", operator, 403);
+
+      String auditBody = get("/api/view?view=audit", admin, 200).body();
+      int viewerFloodCount = countOccurrences(auditBody, "\"target\":\"view:flood_");
+      check(
+          viewerFloodCount == 10,
+          "read-only VIEWER 60 distinct view=flood_i denials must converge to 10 rows, got="
+              + viewerFloodCount);
+      check(
+          auditBody.contains("\"actor\":\"operator\"")
+              && auditBody.contains("\"event\":\"access_denied\"")
+              && auditBody.contains("\"target\":\"view:inspect:403\""),
+          "read-only GM_OPERATOR 403 audit must be recorded after VIEWER flood");
     } finally {
       base = savedBase;
     }

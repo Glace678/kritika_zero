@@ -793,12 +793,11 @@ public final class LiveGmOperator {
     }
     String throttleKey =
         GmDataOperations.denialThrottleKey(effectiveTier, safeIp, safeActor, safeAction, status);
-    GmDataOperations.DeniedAuditThrottle throttle =
-        effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
-            ? authRbacDeniedThrottle
-            : unauthWebDeniedThrottle;
     long nowNs = System.nanoTime();
-    long suppressed = throttle.acquire(throttleKey, nowNs);
+    long suppressed =
+        effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC
+            ? authRbacDeniedThrottle.acquire(role, throttleKey, nowNs)
+            : unauthWebDeniedThrottle.acquire(throttleKey, nowNs);
     if (suppressed < 0L) {
       if (effectiveTier == GmDataOperations.DenialTier.AUTH_RBAC) {
         warnAuthRbacThrottled(nowNs, safeActor, safeAction, status);
