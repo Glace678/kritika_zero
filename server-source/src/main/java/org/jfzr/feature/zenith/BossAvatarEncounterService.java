@@ -20,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -597,14 +598,19 @@ public final class BossAvatarEncounterService {
   }
 
   public AvatarSession applyDamage(AvatarSession session, double damage, double armorBreak) {
-    if (session == null || !session.active() || !Double.isFinite(damage) || !Double.isFinite(armorBreak)
+    if (session == null || session.sessionId() == null || session.sessionId().isBlank()
+        || !session.active() || !Double.isFinite(damage) || !Double.isFinite(armorBreak)
         || damage < 0.0 || armorBreak < 0.0) {
       throw new IllegalArgumentException("Invalid damage update");
     }
-    AuthoritativeSession auth =
-        session.sessionId() == null ? null : authoritativeSessions.get(session.sessionId());
+    String sessionId = session.sessionId();
+    AuthoritativeSession auth = authoritativeSessions.get(sessionId);
     if (auth != null) {
       return applyAuthoritativeDamage(auth, session, damage, armorBreak);
+    }
+    AvatarSession activeSession = activeSessions.get(sessionId);
+    if (activeSession != null) {
+      verifySessionIdentity(activeSession.avatarPlayerId(), activeSession.encounterId(), session);
     }
     double nextArmor = Math.max(0.0, session.superArmor() - armorBreak);
     double multiplier = nextArmor <= 0.0 ? 1.25 : 1.0;
@@ -614,17 +620,21 @@ public final class BossAvatarEncounterService {
     boolean active = nextHp > 0.0;
     PhaseMechanic nextMechanic = mechanicForPhase(session.phase(), nextPhase, session.mechanic());
     AvatarSession updated = new AvatarSession(
-        session.sessionId(), session.encounterId(), session.avatarPlayerId(),
+        sessionId, session.encounterId(), session.avatarPlayerId(),
         session.challengerCount(), session.maxHp(), nextHp, nextArmor,
         enraged, active, session.skillReadyAtMs(), nextPhase, nextMechanic,
         session.lastEventMs(), session.globalCastReadyAtMs());
-    if (!active) { activeSessions.remove(session.sessionId()); resetAvatarCharge(session.avatarPlayerId()); }
+    if (!active && activeSession != null) {
+      activeSessions.remove(sessionId, activeSession);
+      resetAvatarCharge(activeSession.avatarPlayerId());
+    }
     return updated;
   }
 
   private AvatarSession applyAuthoritativeDamage(
       AuthoritativeSession auth, AvatarSession session, double damage, double armorBreak) {
     synchronized (auth) {
+      verifySessionIdentity(auth.avatarPlayerId, auth.encounterId, session);
       if (!auth.active) {
         throw new IllegalArgumentException("Invalid damage update");
       }
@@ -682,30 +692,80 @@ public final class BossAvatarEncounterService {
   }
 
   public AvatarSession endEncounter(AvatarSession session) {
-    AuthoritativeSession auth =
-        session.sessionId() == null ? null : authoritativeSessions.get(session.sessionId());
+    if (session == null || session.sessionId() == null || session.sessionId().isBlank()) {
+      throw new IllegalArgumentException("Boss avatar session and sessionId are required");
+    }
+    String sessionId = session.sessionId();
+    AuthoritativeSession auth = authoritativeSessions.get(sessionId);
     if (auth != null) {
-      synchronized (auth) {
-        BossPhase finalPhase =
-            auth.phase == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
-        auth.phase = finalPhase;
-        auth.active = false;
-        auth.currentHp = 0.0;
-        auth.superArmor = 0.0;
-        return new AvatarSession(
-            auth.sessionId, auth.encounterId, auth.avatarPlayerId,
-            auth.challengerCount, auth.maxHp, 0.0, 0.0, false, false, Map.of(),
-            finalPhase, PhaseMechanic.TERMINATED);
+      return endAuthoritativeSession(auth, session);
+    }
+    TrackedSession tracked = sessionsById.get(sessionId);
+    if (tracked != null) {
+      AvatarSession closed = endTrackedSession(tracked, session);
+      if (closed != null) {
+        return closed;
       }
+    }
+    AvatarSession active = activeSessions.get(sessionId);
+    if (active != null) {
+      verifySessionIdentity(active.avatarPlayerId(), active.encounterId(), session);
+      activeSessions.remove(sessionId, active);
+      resetAvatarCharge(active.avatarPlayerId());
     }
     BossPhase finalPhase =
         session.phase() == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
-    activeSessions.remove(session.sessionId());
-    resetAvatarCharge(session.avatarPlayerId());
     return new AvatarSession(
-        session.sessionId(), session.encounterId(), session.avatarPlayerId(),
+        sessionId, session.encounterId(), session.avatarPlayerId(),
         session.challengerCount(), session.maxHp(), 0.0, 0.0, false, false, Map.of(),
         finalPhase, PhaseMechanic.TERMINATED);
+  }
+
+  private AvatarSession endAuthoritativeSession(AuthoritativeSession auth, AvatarSession incoming) {
+    synchronized (auth) {
+      verifySessionIdentity(auth.avatarPlayerId, auth.encounterId, incoming);
+      BossPhase finalPhase =
+          auth.phase == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
+      auth.phase = finalPhase;
+      auth.active = false;
+      auth.currentHp = 0.0;
+      auth.superArmor = 0.0;
+      activeSessions.remove(auth.sessionId);
+      resetAvatarCharge(auth.avatarPlayerId);
+      return new AvatarSession(
+          auth.sessionId, auth.encounterId, auth.avatarPlayerId,
+          auth.challengerCount, auth.maxHp, 0.0, 0.0, false, false, Map.of(),
+          finalPhase, PhaseMechanic.TERMINATED);
+    }
+  }
+
+  private AvatarSession endTrackedSession(TrackedSession tracked, AvatarSession incoming) {
+    String sessionId = incoming.sessionId();
+    long ownerId = tracked.session().avatarPlayerId();
+    synchronized (stripeLock(ownerId)) {
+      TrackedSession current = sessionsById.get(sessionId);
+      if (current == null) {
+        return null;
+      }
+      AvatarSession curSession = current.session();
+      verifySessionIdentity(curSession.avatarPlayerId(), curSession.encounterId(), incoming);
+      BossPhase finalPhase =
+          curSession.phase() == BossPhase.DEFEATED ? BossPhase.DEFEATED : BossPhase.ABANDONED;
+      TrackedSession closed = current.terminated(finalPhase, clockMs.getAsLong(), "ENDED");
+      sessionsById.put(sessionId, closed);
+      activeSessionByPlayer.remove(ownerId, sessionId);
+      activeSessions.remove(sessionId);
+      resetAvatarCharge(ownerId);
+      return closed.session();
+    }
+  }
+
+  private static void verifySessionIdentity(
+      long expectedPlayerId, String expectedEncounterId, AvatarSession incoming) {
+    if (expectedPlayerId != incoming.avatarPlayerId()
+        || !Objects.equals(expectedEncounterId, incoming.encounterId())) {
+      throw new IllegalStateException("Boss avatar session identity mismatch");
+    }
   }
 
   public Optional<AvatarSession> revokeActiveAvatar(long playerId, String reason) {
