@@ -229,7 +229,7 @@ public final class EnhanceSdbRecognitionRegression {
               + "'EnhanceLevelRange','10','(0, 0)'),"
               + "(112,'Prot_Part','CONSUME_TAB','','','40','ENHANCE_PROTECT',"
               + "'TargetEquipPart','MAIN_WEAPON','(0, 0)'),"
-              + "(120,'Rune_Rate1','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','1.0','(0, 0)'),"
+              + "(120,'Rune_Rate1','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','0.01','(0, 0)'),"
               + "(121,'Rune_Rate2','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','2.0','(0, 0)'),"
               + "(122,'Rune_Rate50','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','50.0','(0, 0)'),"
               + "(123,'Rune_Rate100','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','AddSuccessRate','100.0','(0, 0)'),"
@@ -237,7 +237,7 @@ public final class EnhanceSdbRecognitionRegression {
               + "(125,'Rune_Bps750','CONSUME_TAB','','','40','ENHANCE_ADD_RATE','BonusBps','750','(0, 0)')");
       exec(
           db,
-          "INSERT INTO EnhanceInfo VALUES(1, 1.0), (2, 2.0), (3, 50.0), (4, 100.0), (5, 150.0)");
+          "INSERT INTO EnhanceInfo VALUES(1, 0.01), (2, 2.0), (3, 50.0), (4, 100.0), (5, 150.0)");
 
       try (Connection conn = db.open()) {
         check(
