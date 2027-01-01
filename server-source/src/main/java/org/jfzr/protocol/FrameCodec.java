@@ -38,15 +38,28 @@ public final class FrameCodec {
     return this.dumpLimit;
   }
 
+  private static void requireHeaderBytes(byte[] headerBytes, int minLength) {
+    if (headerBytes == null || headerBytes.length < minLength) {
+      throw new IllegalArgumentException(
+          "帧头字节不足: len="
+              + (headerBytes == null ? "null" : headerBytes.length)
+              + ", required="
+              + minLength);
+    }
+  }
+
   public static int peekTotalLength(byte[] headerBytes) {
+    requireHeaderBytes(headerBytes, 2);
     return headerBytes[0] & 0xFF | (headerBytes[1] & 0xFF) << 8;
   }
 
   public static int peekStreamHash(byte[] headerBytes) {
+    requireHeaderBytes(headerBytes, 4);
     return headerBytes[2] & 0xFF | (headerBytes[3] & 0xFF) << 8;
   }
 
   public static int peekOpcode(byte[] headerBytes) {
+    requireHeaderBytes(headerBytes, HEADER_LEN);
     return headerBytes[4] & 0xFF | (headerBytes[5] & 0xFF) << 8;
   }
 
@@ -117,26 +130,26 @@ public final class FrameCodec {
   }
 
   public static byte[] assemble(int inputStreamHash, int unusedOpcode, byte[] packetTail) {
-    int totalLength = 4 + packetTail.length;
-    if (totalLength < 6 || totalLength > 65535) {
+    if (packetTail == null) {
+      throw new IllegalArgumentException("packetTail 不能为空");
+    }
+    int maxTailLen = MAX_FRAME_U16 - CRYPT_OFFSET;
+    if (packetTail.length < 2 || packetTail.length > maxTailLen) {
       throw new IllegalArgumentException(
-          "\u5e27\u957f\u8d8a\u754c: total="
-              + totalLength
-              + "\uff08body="
-              + (packetTail.length - 2)
-              + "\uff09\u5fc5\u987b\u5728 6..65535 \u4e4b\u95f4");
-    } else if (!isKnownStreamHash(inputStreamHash)) {
+          "帧长越界: tailLen=" + packetTail.length + "，必须在 2.." + maxTailLen + " 之间");
+    }
+    if (!isKnownStreamHash(inputStreamHash)) {
       throw new IllegalArgumentException(
           "\u672a\u77e5\u6d41 hash 0x" + Integer.toHexString(inputStreamHash));
-    } else {
-      byte[] frameBytes = new byte[totalLength];
-      frameBytes[0] = (byte) (totalLength & 0xFF);
-      frameBytes[1] = (byte) (totalLength >>> 8 & 0xFF);
-      frameBytes[2] = (byte) (inputStreamHash & 0xFF);
-      frameBytes[3] = (byte) (inputStreamHash >>> 8 & 0xFF);
-      System.arraycopy(packetTail, 0, frameBytes, 4, packetTail.length);
-      return frameBytes;
     }
+    int totalLength = CRYPT_OFFSET + packetTail.length;
+    byte[] frameBytes = new byte[totalLength];
+    frameBytes[0] = (byte) (totalLength & 0xFF);
+    frameBytes[1] = (byte) (totalLength >>> 8 & 0xFF);
+    frameBytes[2] = (byte) (inputStreamHash & 0xFF);
+    frameBytes[3] = (byte) (inputStreamHash >>> 8 & 0xFF);
+    System.arraycopy(packetTail, 0, frameBytes, CRYPT_OFFSET, packetTail.length);
+    return frameBytes;
   }
 
   /** Assemble an exclusively owned frame so cipher transforms can run in place. */
@@ -166,13 +179,22 @@ public final class FrameCodec {
   }
 
   public static byte[] tail(int inputOpcode, byte[] payload) {
-    byte[] packetTail = new byte[2 + (payload == null ? 0 : payload.length)];
+    if ((inputOpcode & ~0xFFFF) != 0) {
+      throw new IllegalArgumentException(
+          "操作码越界: opcode=0x" + Integer.toHexString(inputOpcode) + "，必须在 0..65535 之间");
+    }
+    int maxPayloadLen = MAX_FRAME_U16 - HEADER_LEN;
+    int payloadLen = payload == null ? 0 : payload.length;
+    if (payloadLen > maxPayloadLen) {
+      throw new IllegalArgumentException(
+          "负载长度越界: payloadLen=" + payloadLen + "，最大允许 " + maxPayloadLen);
+    }
+    byte[] packetTail = new byte[2 + payloadLen];
     packetTail[0] = (byte) (inputOpcode & 0xFF);
     packetTail[1] = (byte) (inputOpcode >>> 8 & 0xFF);
     if (payload != null) {
-      System.arraycopy(payload, 0, packetTail, 2, payload.length);
+      System.arraycopy(payload, 0, packetTail, 2, payloadLen);
     }
-
     return packetTail;
   }
 
