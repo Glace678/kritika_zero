@@ -446,7 +446,7 @@ final class PartyState {
       PartySnapshot after,
       List<MemberSnapshot> pruned,
       boolean leaderChanged,
-      PartyDungeonSync.RunTermination abortedRun) {
+      PartyDungeonSync.RunTermination runTermination) {
     static final LeaderReconcile NONE = new LeaderReconcile(null, List.of(), false, null);
 
     LeaderReconcile(PartySnapshot after, List<MemberSnapshot> pruned, boolean leaderChanged) {
@@ -454,7 +454,7 @@ final class PartyState {
     }
 
     boolean hasChanges() {
-      return !pruned.isEmpty() || leaderChanged || abortedRun != null;
+      return !pruned.isEmpty() || leaderChanged || runTermination != null;
     }
   }
 
@@ -462,7 +462,7 @@ final class PartyState {
     if (reconcile == null) {
       return;
     }
-    dungeonSync.notifyRunTermination(reconcile.abortedRun());
+    dungeonSync.notifyRunTermination(reconcile.runTermination());
     if (reconcile.after() == null) {
       return;
     }
@@ -554,6 +554,35 @@ final class PartyState {
     return purgeExpiredDisconnectedLocked(p, nowMs, -1);
   }
 
+  private PartyDungeonSync.RunTermination reconcileReconnectedMemberLocked(
+      MutableParty p, int charId, Session active) {
+    MutableMember member = p.members.get(charId);
+    if (member != null) {
+      member.actorSerial = active.playerSerial();
+      if (active.currentStage() != null && !active.currentStage().isBlank()) {
+        member.villageId = active.currentStage();
+      }
+    }
+    PartyDungeonSync.RunSnapshot activeRun = dungeonSync.snapshot(p.serial);
+    if (activeRun != null
+        && !activeRun.completed()
+        && PartyRuntimeService.isSessionInActiveRun(active, activeRun)) {
+      dungeonSync.markMemberReconnected(p.serial, charId);
+      return null;
+    }
+    if (member != null) {
+      member.ready = false;
+      member.inWarpGate = false;
+      member.warpGateId = "";
+      bridgeReadyRoom(charId, false);
+    }
+    if (activeRun == null || activeRun.completed()) {
+      dungeonSync.removeDisconnectedMember(p.serial, charId);
+      return null;
+    }
+    return dungeonSync.removeMemberFromActiveRun(p.serial, charId);
+  }
+
   LeaderReconcile purgeExpiredDisconnectedLocked(
       MutableParty p, long nowMs, int skipAutoReconcileCharId) {
     if (p == null || p.disconnectedMembers.isEmpty()) {
@@ -561,6 +590,7 @@ final class PartyState {
     }
     boolean runEnded = !dungeonSync.hasActiveRun(p.serial);
     List<MemberSnapshot> expired = List.of();
+    PartyDungeonSync.RunTermination runTermination = null;
     var it = p.disconnectedMembers.entrySet().iterator();
     while (it.hasNext()) {
       var entry = it.next();
@@ -568,13 +598,10 @@ final class PartyState {
       Session active = findSessionByCharId(charId);
       if (charId != skipAutoReconcileCharId && active != null) {
         it.remove();
-        dungeonSync.markMemberReconnected(p.serial, charId);
-        MutableMember member = p.members.get(charId);
-        if (member != null) {
-          member.actorSerial = active.playerSerial();
-          if (active.currentStage() != null && !active.currentStage().isBlank()) {
-            member.villageId = active.currentStage();
-          }
+        PartyDungeonSync.RunTermination term = reconcileReconnectedMemberLocked(p, charId, active);
+        if (term != null) {
+          runTermination = term;
+          runEnded = true;
         }
         continue;
       }
@@ -595,7 +622,9 @@ final class PartyState {
       }
     }
     if (expired.isEmpty()) {
-      return LeaderReconcile.NONE;
+      return runTermination != null
+          ? new LeaderReconcile(null, List.of(), false, runTermination)
+          : LeaderReconcile.NONE;
     }
     boolean allDisconnected = !p.members.isEmpty()
         && p.members.keySet().stream().allMatch(p.disconnectedMembers::containsKey);
@@ -610,7 +639,7 @@ final class PartyState {
       clearPendingForParty(p.serial);
       PartyDungeonSync.RunTermination aborted =
           dungeonSync.abortRunLocked(p.serial, "ALL_MEMBERS_DISCONNECTED");
-      return new LeaderReconcile(null, expired, false, aborted);
+      return new LeaderReconcile(null, expired, false, aborted != null ? aborted : runTermination);
     }
     boolean leaderChanged = false;
     if (!p.members.containsKey(p.leaderCharId)) {
@@ -621,7 +650,7 @@ final class PartyState {
     }
     PartySnapshot after = p.snapshot();
     dungeonSync.syncPartyState(p.serial, after);
-    return new LeaderReconcile(after, expired, leaderChanged);
+    return new LeaderReconcile(after, expired, leaderChanged, runTermination);
   }
 
   int pickNextLeaderLocked(MutableParty p) {
@@ -645,20 +674,20 @@ final class PartyState {
 
   static LeaderReconcile mergeReconcile(LeaderReconcile first, LeaderReconcile second) {
     if (first == null
-        || (first.after() == null && first.pruned().isEmpty() && first.abortedRun() == null)) {
+        || (first.after() == null && first.pruned().isEmpty() && first.runTermination() == null)) {
       return second == null ? LeaderReconcile.NONE : second;
     }
     if (second == null
-        || (second.after() == null && second.pruned().isEmpty() && second.abortedRun() == null)) {
+        || (second.after() == null && second.pruned().isEmpty() && second.runTermination() == null)) {
       return first;
     }
     List<MemberSnapshot> pruned = new ArrayList<>(first.pruned().size() + second.pruned().size());
     pruned.addAll(first.pruned());
     pruned.addAll(second.pruned());
-    PartyDungeonSync.RunTermination aborted =
-        second.abortedRun() != null ? second.abortedRun() : first.abortedRun();
+    PartyDungeonSync.RunTermination termination =
+        second.runTermination() != null ? second.runTermination() : first.runTermination();
     return new LeaderReconcile(
-        second.after(), pruned, first.leaderChanged() || second.leaderChanged(), aborted);
+        second.after(), pruned, first.leaderChanged() || second.leaderChanged(), termination);
   }
 
   static MutableMember findMemberByName(MutableParty p, String name) {

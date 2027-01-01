@@ -838,7 +838,7 @@ public final class PartyDungeonSync {
   private int resolveDropOwner(MutableRun run, int killerCharId) {
     List<Integer> onlineMembers = new ArrayList<>(run.memberOrder.size());
     for (int charId : run.memberOrder) {
-      if (!run.disconnectedMembers.containsKey(charId)) {
+      if (run.inDungeonCharIds.contains(charId) && !run.disconnectedMembers.containsKey(charId)) {
         onlineMembers.add(charId);
       }
     }
