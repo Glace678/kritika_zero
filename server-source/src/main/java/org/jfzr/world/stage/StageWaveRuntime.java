@@ -11,15 +11,18 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.data.dao.QuestDao;
 import org.jfzr.data.dao.StageInfoDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.StageCombatState;
 import org.jfzr.protocol.WaveSpawner;
+import org.jfzr.redteam.guards.L096_WaveAndSettlementGuard;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.StageGraph.Key;
 import org.jfzr.world.stage.StageWaveView.Binding;
@@ -30,6 +33,9 @@ public final class StageWaveRuntime {
   private final Map<Key, ScheduledFuture<?>> pending = new HashMap<>();
   private final Map<String, Long> events = new HashMap<>();
   private final HashSet<String> emittedLocations = new HashSet<>();
+  private final L096_WaveAndSettlementGuard deferredGuard = new L096_WaveAndSettlementGuard();
+  private final AtomicBoolean deferredScheduled = new AtomicBoolean(false);
+  private volatile GameContext deferredContext;
   private StageWaveEngine engine;
   private StageObjectTimeline objects;
 
@@ -48,7 +54,7 @@ public final class StageWaveRuntime {
       return false;
     }
     var current = matchedSnapshot(session);
-    return current == null || current.guarded();
+    return current == null || current.guarded() || hasDeferredWaves(current.binding());
   }
 
   public boolean blocksClear(Session session, Map<String, Integer> deaths) {
@@ -60,6 +66,7 @@ public final class StageWaveRuntime {
       return true;
     }
     var bound = current.binding();
+    scheduleDeferredReevaluation(session, bound);
     var failure = StageWaveEngine.failure(bound.definition(), bound.sector(), System.nanoTime() - bound.started(),
         session.stageRoom().metrics().deathCount(), deaths);
     if (failure != StageWaveEngine.Reason.READY || current.waiting() || current.remainingLocations() > 0) {
@@ -207,6 +214,12 @@ public final class StageWaveRuntime {
   }
 
   private void invalidate() {
+    var previous = snapshot;
+    if (previous != null) {
+      deferredGuard.clearRoom(roomKey(previous.binding()));
+    }
+    deferredContext = null;
+    deferredScheduled.set(false);
     snapshot = null;
     engine = null;
     if (objects != null) {
@@ -249,7 +262,11 @@ public final class StageWaveRuntime {
         || triggers.stream().noneMatch(t -> name.equals(t.condition().startEvent()))) {
       return false;
     }
-    return events.putIfAbsent(name, elapsed) == null;
+    boolean added = events.putIfAbsent(name, elapsed) == null;
+    if (added) {
+      scheduleDeferredReevaluation(session, bound);
+    }
+    return added;
   }
 
   /** 只重算已确认的门或初始出生点；会话内的展示坐标只能否决，不能单独构成判定。 */
@@ -384,15 +401,17 @@ public final class StageWaveRuntime {
       return;
     }
     if (!pending.containsKey(key)) {
-      attempt(context, bound, key);
+      attempt(context, bound, key, true);
     }
   }
 
-  private void attempt(GameContext context, Binding bound, Key key) {
+  private void attempt(GameContext context, Binding bound, Key key, boolean notifyFailure) {
     var session = bound.owner();
     var group = context.stageInfos().waveGroup(bound.stage(), bound.sector(), key.group(), key.info());
     if (group == null) {
-      context.sendPacket(session, StageWaveProtocol.failure(key, 0));
+      if (notifyFailure) {
+        context.sendPacket(session, StageWaveProtocol.failure(key, 0));
+      }
       return;
     }
     var combat = session.stageRoom().combat();
@@ -405,10 +424,50 @@ public final class StageWaveRuntime {
     if (plan.retryAfterNanos() > 0) {
       schedule(context, bound, key, plan.retryAfterNanos());
     } else if (!plan.ready()) {
-      context.sendPacket(session, StageWaveProtocol.failure(key, engine.completed(key)));
+      if (deferredGuard.recordDeferredWave(roomKey(bound), key, plan.reason())) {
+        deferredContext = context;
+      }
+      if (notifyFailure) {
+        context.sendPacket(session, StageWaveProtocol.failure(key, engine.completed(key)));
+      }
     } else {
       publish(context, bound, group, plan);
     }
+  }
+
+  private boolean hasDeferredWaves(Binding bound) {
+    return deferredContext != null && deferredGuard.pendingCount(roomKey(bound)) > 0;
+  }
+
+  private static String roomKey(Binding bound) {
+    return bound.run() + "/" + bound.sector();
+  }
+
+  private void scheduleDeferredReevaluation(Session session, Binding bound) {
+    var context = deferredContext;
+    var channel = session.channel();
+    if (context == null || channel == null || !channel.isActive()
+        || deferredGuard.pendingCount(roomKey(bound)) == 0
+        || !deferredScheduled.compareAndSet(false, true)) {
+      return;
+    }
+    try {
+      channel.eventLoop().execute(() -> runDeferredReevaluation(context, bound));
+    } catch (RejectedExecutionException closing) {
+      deferredScheduled.set(false);
+    }
+  }
+
+  private void runDeferredReevaluation(GameContext context, Binding bound) {
+    deferredScheduled.set(false);
+    if (!current(bound)) {
+      return;
+    }
+    deferredGuard.reevaluateDeferredWaves(roomKey(bound), key -> {
+      if (current(bound) && !pending.containsKey(key)) {
+        attempt(context, bound, key, false);
+      }
+    });
   }
 
   private static boolean questActive(GameContext context, int character, String quest) {
@@ -428,7 +487,7 @@ public final class StageWaveRuntime {
       }
       pending.remove(key);
       if (current(bound)) {
-        attempt(context, bound, key);
+        attempt(context, bound, key, true);
       }
     }, delay, TimeUnit.NANOSECONDS);
     pending.put(key, next);
