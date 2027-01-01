@@ -94,3 +94,6 @@ StageDynamicEventPushCodec 负责七种 Boss 消息和六种隐藏波次/召唤�
 
 ### 晋级导师与天气快照
 晋级导师由 Npc.ActionListId 查询，再按 PopInfo.NpcId 找出关卡的实际生成位置。promotion_defaults.sql 只补查询索引，不代替已有导师配置。权威八通道天气与 GM 四通道预览同属 L022ClampedAtmosphere；两个枚举调色板按原语义分别维护。
+
+### 背包启动顺序与事务边界
+GameplayMigration 用 InventoryStartupStep.applyAll 按技能、直购、扩容、宠物、装备顺序拿同一个连接。每一步单独提交；失败只回滚当步并中断之后的步骤。独立调用这五个迁移仍会自行打开和关闭连接。EquipmentClassDefaultsRegression.java 同时保留原来的两个测试主类入口。

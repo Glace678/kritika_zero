@@ -36,11 +36,7 @@ public final class GameplayMigration {
     GuideQuestRulesMigration.apply(database, resourceRoot);
     QuestAuxiliaryMigration.apply(database, resourceRoot);
     PromotionMigration.apply(database, resourceRoot);
-    SkillGrowthMigration.apply(database);
-    DirectPurchaseMigration.apply(database);
-    InventoryCapacityMigration.apply(database);
-    PetInventoryMigration.apply(database);
-    EquipmentActionMigration.apply(database);
+    InventoryStartupStep.applyAll(database);
     VipEffectsMigration.apply(database, resourceRoot);
     ConsumableMigration.apply(database, resourceRoot);
     StageCombatPowerMigration.apply(database, resourceRoot);

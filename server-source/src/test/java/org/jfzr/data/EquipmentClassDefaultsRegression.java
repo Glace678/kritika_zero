@@ -1,8 +1,13 @@
-// 【模块职责】用真实SQLite验证装备初始默认项的新写、局部保留与事务回滚。
-// 【上下游】普通 EquipmentMigration.apply 入口；仅访问各自独立合成ClassInfo。
-// 【不变量】整个新批次与已有人工修正应精确留存；拒绝忽略、改写与重复写。
-// 【修改指南】每种触发器失效都要验证原库回滚、移除触发器、正常重试一次。
+// 【职责】核验装备职业默认槽与装备详情导入，各保留自己的 fixture、断言和旧 JVM 运行入口。
+// 【上下游】两个既有主类共用真实 SQLite 执行、计数及失败回执；都运行 EquipmentMigration.apply。
+// 【不变量】SQL 失败要保留其类型，各域独立核验回滚行、人工值、重复启动与正常重试。
+// 【运行】编译本文件，再选择 EquipmentClassDefaultsRegression 或 EquipmentDetailImportRegression 与原有参数。
 package org.jfzr.data;
+
+import static org.jfzr.data.EquipmentImportFixture.check;
+import static org.jfzr.data.EquipmentImportFixture.count;
+import static org.jfzr.data.EquipmentImportFixture.execute;
+import static org.jfzr.data.EquipmentImportFixture.expectSqlRollback;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -73,15 +78,7 @@ public final class EquipmentClassDefaultsRegression {
   }
 
   private static void requireRollback(Database db, Path root) throws Exception {
-    boolean failed = false;
-    try {
-      EquipmentMigration.apply(db, root.toString());
-    } catch (IllegalStateException expected) {
-      failed = expected.getCause() instanceof java.sql.SQLException;
-    }
-    if (!failed) {
-      throw new AssertionError("class equipment defaults reported incomplete import as success");
-    }
+    expectSqlRollback(db, root, "class equipment defaults reported incomplete import as success");
     check(count(db, "SELECT count(*) FROM class_default_equipment") == 1, "partial new row committed");
     check(count(db, "SELECT count(*) FROM class_default_equipment WHERE class_type=710 AND class_code='custom'"
         + " AND slot='HEAD' AND item_id='local-hat' AND grade='LOCAL'") == 1, "local row not restored");
@@ -100,8 +97,112 @@ public final class EquipmentClassDefaultsRegression {
     }
     System.out.println("CLASS_DEFAULT_WARM three boots exact local and authored rows");
   }
+}
 
-  private static void execute(Database db, String... sql) throws Exception {
+final class EquipmentDetailImportRegression {
+  private EquipmentDetailImportRegression() {}
+
+  public static void main(String[] args) throws Exception {
+    Path root = Path.of(args[0]);
+    String mode = args[1];
+    if ("catalog".equals(mode)) {
+      try (var database = new Database(root.toString())) {
+        EquipmentMigration.apply(database, root.getParent().toString());
+        EquipmentMigration.apply(database, root.getParent().toString());
+        System.out.println("DETAIL_ACTUAL_CATALOG normal two boots");
+      }
+      return;
+    }
+    Files.createDirectory(root);
+    try (var db = new Database(root.resolve("fixture.sqlite").toString())) {
+      seed(db, root);
+      if ("warm".equals(mode)) {
+        verifyWarm(db, root);
+        return;
+      }
+      fault(db, mode);
+      requireRollback(db, root);
+      execute(db, "DROP TRIGGER detail_fault");
+      verifyWarm(db, root);
+      System.out.println("DETAIL_IMPORT_ROLLBACK " + mode);
+    }
+  }
+
+  private static void seed(Database db, Path root) throws Exception {
+    execute(db, """
+        CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Name TEXT,Name_cn TEXT,IconPath TEXT,
+          EquipInfo_MeshPaths TEXT,ItemLevel TEXT,Grade TEXT,EquipInfo_EquipCategory TEXT,EquipInfo_EquipPart TEXT,
+          EquipInfo_BaseStatusId TEXT,DropModelCategory TEXT,EquipInfo_Status_key TEXT,
+          EquipInfo_Status_value TEXT,src_file TEXT)
+        """, """
+        INSERT INTO ItemInfo VALUES
+          (100,'owned-a','source A','甲','icon-a','mesh-a','12','LOW','A','HEAD','base-a','drop-a','AttackPower','1.5','owned.xml'),
+          (101,'owned-b','source B','乙','icon-b','mesh-b','23','HIGH','B','MAIN_WEAPON','base-b','drop-b','AttackPower','5.25','owned.xml'),
+          (102,'owned-c','source C','丙','icon-c',NULL,'34','MIDDLE','C','HEAD',NULL,'drop-c','Other','8.0','owned.xml'),
+          (103,'ineligible',NULL,NULL,NULL,NULL,'8','LOW',NULL,NULL,NULL,NULL,NULL,NULL,'owned.xml')
+        """);
+    EquipmentMigration.apply(db, root.toString());
+    execute(db, "UPDATE item_detail SET name_cn='local kept',note='custom' WHERE equip_id=100",
+        "DELETE FROM item_detail WHERE equip_id IN (101,102)");
+  }
+
+  private static void fault(Database db, String mode) throws Exception {
+    String action = switch (mode) {
+      case "ignore" -> "SELECT RAISE(IGNORE);";
+      case "rewrite" -> "UPDATE item_detail SET item_def_id='wrong' WHERE equip_id=102;";
+      case "numeric" -> "UPDATE item_detail SET attack_power=8.0 WHERE equip_id=102;";
+      case "cross-new" -> "UPDATE item_detail SET name_cn='wrong' WHERE equip_id=101;";
+      case "move" -> "UPDATE item_detail SET equip_id=999 WHERE equip_id=102;";
+      default -> throw new IllegalArgumentException(mode);
+    };
+    String phase = mode.equals("ignore") ? "BEFORE" : "AFTER";
+    execute(db, "CREATE TRIGGER detail_fault " + phase + " INSERT ON item_detail "
+        + "WHEN NEW.equip_id=102 BEGIN " + action + " END");
+  }
+
+  private static void requireRollback(Database db, Path root) throws Exception {
+    expectSqlRollback(db, root, "equipment detail import reported incomplete row as success");
+    check(count(db, "SELECT count(*) FROM item_detail WHERE equip_id IN (101,102,999)") == 0,
+        "partial detail rows committed");
+    check(count(db, "SELECT count(*) FROM item_detail WHERE equip_id=100 AND name_cn='local kept' "
+        + "AND note='custom'") == 1, "local customization changed");
+  }
+
+  private static void verifyWarm(Database db, Path root) throws Exception {
+    for (int boot = 0; boot < 3; boot++) {
+      EquipmentMigration.apply(db, root.toString());
+      check(count(db, "SELECT count(*) FROM item_detail WHERE equip_id=100 AND name_cn='local kept' "
+          + "AND note='custom'") == 1, "local customization lost");
+      check(count(db, "SELECT count(*) FROM item_detail WHERE equip_id=101 AND item_def_id='owned-b'"
+          + " AND item_level=23 AND grade='HIGH' AND attack_power=5.25 AND name_cn='乙'") == 1,
+          "authored item wrong");
+      check(count(db, "SELECT count(*) FROM item_detail WHERE equip_id=102 AND item_def_id='owned-c'"
+          + " AND item_level=34 AND grade='MIDDLE' AND mesh_path IS NULL AND attack_power IS NULL") == 1,
+          "null projection wrong");
+      check(count(db, "SELECT count(*) FROM item_detail WHERE equip_id IN (100,101,102,103,999)") == 3,
+          "wrong exact target row count");
+    }
+    System.out.println("DETAIL_IMPORT_WARM exact three boots and preserved custom row");
+  }
+}
+
+/** Only the transport of the equipment test receipts is shared; each domain owns its value assertions. */
+final class EquipmentImportFixture {
+  private EquipmentImportFixture() {}
+
+  static void expectSqlRollback(Database database, Path root, String message) {
+    try {
+      EquipmentMigration.apply(database, root.toString());
+    } catch (IllegalStateException failure) {
+      if (failure.getCause() instanceof java.sql.SQLException) {
+        return;
+      }
+      throw failure;
+    }
+    throw new AssertionError(message);
+  }
+
+  static void execute(Database db, String... sql) throws Exception {
     try (var connection = db.open(); var statement = connection.createStatement()) {
       for (String command : sql) {
         statement.execute(command);
@@ -109,18 +210,18 @@ public final class EquipmentClassDefaultsRegression {
     }
   }
 
-  private static int count(Database db, String sql) throws Exception {
+  static int count(Database db, String sql) throws Exception {
     try (var connection = db.open();
         var statement = connection.createStatement();
         var row = statement.executeQuery(sql)) {
       if (!row.next()) {
-        throw new AssertionError("count absent");
+        throw new AssertionError("equipment fixture count returned no row");
       }
       return row.getInt(1);
     }
   }
 
-  private static void check(boolean condition, String message) {
+  static void check(boolean condition, String message) {
     if (!condition) {
       throw new AssertionError(message);
     }
