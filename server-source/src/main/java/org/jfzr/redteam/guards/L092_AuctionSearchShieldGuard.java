@@ -1,7 +1,7 @@
-// 【职责】提供拍卖检索只读快照缓存、附魔批量预加载与写锁规避门面，阻断扫货洪峰拖垮正常查询。
-// 【上下游】由 AuctionMarket.lookup 与 Phase9GameplayRouter 接线调用，依赖 Database/SqliteWriteBatchEngine 只读通道。
-// 【线程模型与不变量】并发安全单飞加载与按类目失效；只读路径永不触发 BEGIN IMMEDIATE，筛选/排序/分页与原版 100% 一致。
-// 【修改后的验证入口】编译 server-source/build.py 并运行 org.jfzr.loadlab.L092_AuctionSniperBotWarfareTest。
+// 【职责】提供拍卖检索统一只读引擎：SQL 条件与分页下推、单次批量附魔预载、有界 LRU 快照缓存与写锁规避门面。
+// 【上下游】由 AuctionMarket.lookup 与 Phase9GameplayRouter 唯一接线调用；L092_PennyFloodAndWindowGuard 检索门面亦委托至此。
+// 【线程模型与不变量】32 路分段单飞锁 + 有界 LRU 缓存锁（严格顺序防死锁）；只读路径永不触发 BEGIN IMMEDIATE，筛选/排序/分页与原版 100% 一致。
+// 【修改后的验证入口】编译 server-source/build.py 并运行 L092_AuctionSniperBotWarfareTest_PR1260 与 L092_AuctionSniperBotWarfareTest_PR1252。
 
 package org.jfzr.redteam.guards;
 
@@ -17,11 +17,9 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.LongSummaryStatistics;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.ReentrantLock;
@@ -32,17 +30,18 @@ import org.jfzr.feature.Phase9Auction;
 import org.jfzr.protocol.Phase9Wire.Request;
 
 /**
- * Self-contained L092 defensive capsule isolating read-only auction search from SQLite write locks
- * and eliminating double N+1 enchant queries via chunked batch loading and short-TTL snapshots.
+ * Unified L092 read-only auction search shield: SQL WHERE/ORDER/LIMIT pushdown (zero 128/256
+ * occlusion), single-query batched enchant loading for matched rows, and bounded LRU snapshot cache.
  */
 public final class L092_AuctionSearchShieldGuard {
   public static final String TTL_MILLIS_PROP = "jfzr.l092.searchSnapshotTtlMs";
+  public static final String MAX_CACHE_ENTRIES_PROP = "jfzr.l092.searchCacheMaxEntries";
   public static final long DEFAULT_TTL_MILLIS = 500L;
   public static final long MAX_TTL_MILLIS = 10_000L;
+  public static final int DEFAULT_MAX_CACHE_ENTRIES = 1024;
   public static final long FULL_LISTING_OFFSET = 1_000_000_000L;
   private static final int ENCHANT_BATCH_CHUNK_SIZE = 256;
   private static final int LOCK_STRIPES = 32;
-  private static final String ALL_CATEGORIES = "";
   private static final List<String> GRADES =
       List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH");
   private static final Set<Integer> READ_ONLY_AUCTION_OPCODES =
@@ -71,6 +70,13 @@ public final class L092_AuctionSearchShieldGuard {
     }
   }
 
+  public record PageSlice(
+      List<ProductSnapshot> rows, int totalPages, int totalMatched, int scannedCandidates) {
+    public static PageSlice empty() {
+      return new PageSlice(List.of(), 0, 0, 0);
+    }
+  }
+
   public record SearchFilter(
       int pageSize, int pageNumber, String categoryPrefix, int grade, int minLevel,
       int maxLevel, int minEnhance, String term, boolean substringMatch, int sortMode,
@@ -94,14 +100,26 @@ public final class L092_AuctionSearchShieldGuard {
       long cacheHits, long cacheMisses, long batchEnchantQueries,
       long writeLocksAvoided, long invalidations) {}
 
-  private record RawFullListing(
-      long displayedId, String seller, String category, String item, int level, int grade,
+  private record CacheKey(
+      long epochBucket, boolean auctionEnabled, int pageSize, int pageNumber,
+      String categoryPrefix, int grade, int minLevel, int maxLevel, int minEnhance,
+      String normalizedTerm, boolean substringMatch, int sortMode, Map<String, Float> options) {
+    static CacheKey of(long epochBucket, boolean auctionEnabled, SearchFilter f) {
+      return new CacheKey(
+          epochBucket, auctionEnabled, f.pageSize(), f.pageNumber(), f.categoryPrefix(),
+          f.grade(), f.minLevel(), f.maxLevel(), f.minEnhance(),
+          f.term().trim().toLowerCase(Locale.ROOT), f.substringMatch(), f.sortMode(), f.options());
+    }
+  }
+
+  private record CachedSearchView(long expiresAtNanos, SearchView view) {}
+
+  private record RawListing(
+      long id, String seller, String category, String item, int level, int grade,
       long price, int stock, long expires, int enhanceLevel, double durability,
       String optionChoice) {}
 
-  private record CachedSnapshot(
-      long epochBucket, boolean auctionEnabled, long expiresAtNanos,
-      List<ProductSnapshot> products) {}
+  private record TargetListing(String item, long price, int stock) {}
 
   @FunctionalInterface
   public interface ReadAction<T> {
@@ -109,7 +127,9 @@ public final class L092_AuctionSearchShieldGuard {
   }
 
   private final long ttlNanos;
-  private final ConcurrentHashMap<String, CachedSnapshot> cache = new ConcurrentHashMap<>();
+  private final int maxCacheEntries;
+  private final ReentrantLock cacheLock = new ReentrantLock();
+  private final LinkedHashMap<CacheKey, CachedSearchView> cache;
   private final ReentrantLock[] stripes = new ReentrantLock[LOCK_STRIPES];
   private final AtomicLong invalidationSeq = new AtomicLong();
   private final LongAdder cacheHits = new LongAdder();
@@ -120,12 +140,23 @@ public final class L092_AuctionSearchShieldGuard {
   private volatile long rotatedEpoch = -1L;
 
   public L092_AuctionSearchShieldGuard() {
-    this(configuredTtlMillis());
+    this(configuredTtlMillis(), configuredMaxCacheEntries());
   }
 
   public L092_AuctionSearchShieldGuard(long ttlMillis) {
-    long clamped = Math.max(0L, Math.min(MAX_TTL_MILLIS, ttlMillis));
-    this.ttlNanos = clamped * 1_000_000L;
+    this(ttlMillis, configuredMaxCacheEntries());
+  }
+
+  public L092_AuctionSearchShieldGuard(long ttlMillis, int maxCacheEntries) {
+    long clampedTtl = Math.max(0L, Math.min(MAX_TTL_MILLIS, ttlMillis));
+    this.ttlNanos = clampedTtl * 1_000_000L;
+    this.maxCacheEntries = Math.max(1, maxCacheEntries);
+    this.cache = new LinkedHashMap<>(64, 0.75f, true) {
+      @Override
+      protected boolean removeEldestEntry(Map.Entry<CacheKey, CachedSearchView> eldest) {
+        return size() > L092_AuctionSearchShieldGuard.this.maxCacheEntries;
+      }
+    };
     for (int i = 0; i < LOCK_STRIPES; i++) {
       stripes[i] = new ReentrantLock();
     }
@@ -134,6 +165,11 @@ public final class L092_AuctionSearchShieldGuard {
   public static long configuredTtlMillis() {
     long raw = Long.getLong(TTL_MILLIS_PROP, DEFAULT_TTL_MILLIS);
     return Math.max(0L, Math.min(MAX_TTL_MILLIS, raw));
+  }
+
+  public static int configuredMaxCacheEntries() {
+    int raw = Integer.getInteger(MAX_CACHE_ENTRIES_PROP, DEFAULT_MAX_CACHE_ENTRIES);
+    return Math.max(1, raw);
   }
 
   public static boolean isReadOnlyAuctionOpcode(int opcode) {
@@ -150,27 +186,50 @@ public final class L092_AuctionSearchShieldGuard {
         writeLocksAvoided.sum(), invalidations.sum());
   }
 
+  public int cacheSize() {
+    cacheLock.lock();
+    try {
+      return cache.size();
+    } finally {
+      cacheLock.unlock();
+    }
+  }
+
+  public int maxCacheEntries() {
+    return maxCacheEntries;
+  }
+
   public void invalidateCategory(String category) {
     invalidationSeq.incrementAndGet();
     invalidations.increment();
     String target = category == null ? "" : category.trim();
-    if (target.isEmpty()) {
-      cache.clear();
-      return;
+    cacheLock.lock();
+    try {
+      if (target.isEmpty()) {
+        cache.clear();
+      } else {
+        cache.keySet().removeIf(k -> matchesCategoryRelation(k.categoryPrefix(), target));
+      }
+    } finally {
+      cacheLock.unlock();
     }
-    cache.keySet().removeIf(key -> matchesCategoryRelation(key, target));
   }
 
   public void invalidateAll() {
     invalidationSeq.incrementAndGet();
     invalidations.increment();
-    cache.clear();
+    cacheLock.lock();
+    try {
+      cache.clear();
+    } finally {
+      cacheLock.unlock();
+    }
   }
 
-  private static boolean matchesCategoryRelation(String cachedKey, String targetCategory) {
-    return cachedKey.isEmpty()
-        || cachedKey.startsWith(targetCategory)
-        || targetCategory.startsWith(cachedKey);
+  private static boolean matchesCategoryRelation(String cachedPrefix, String targetCategory) {
+    return cachedPrefix.isEmpty()
+        || cachedPrefix.startsWith(targetCategory)
+        || targetCategory.startsWith(cachedPrefix);
   }
 
   public SearchView searchReadOnly(
@@ -186,25 +245,69 @@ public final class L092_AuctionSearchShieldGuard {
     validateFilter(filter);
     writeLocksAvoided.add(2L);
     long epochBucket = Math.max(0L, nowSec) / 1800L;
-    List<ProductSnapshot> snapshot =
-        loadOrGetSnapshot(
-            db, lane, nowSec, epochBucket, Phase9Auction.isEnabled(), filter.categoryPrefix());
-    return filterSortAndPage(snapshot, filter);
+    boolean auctionEnabled = Phase9Auction.isEnabled();
+    CacheKey key = CacheKey.of(epochBucket, auctionEnabled, filter);
+
+    SearchView hit = getFreshCached(key, System.nanoTime());
+    if (hit != null) {
+      cacheHits.increment();
+      return hit;
+    }
+    ReentrantLock stripe = stripes[Math.floorMod(key.hashCode(), LOCK_STRIPES)];
+    stripe.lock();
+    try {
+      hit = getFreshCached(key, System.nanoTime());
+      if (hit != null) {
+        cacheHits.increment();
+        return hit;
+      }
+      cacheMisses.increment();
+      long seqBefore = invalidationSeq.get();
+      SearchView loaded = runReadOnly(
+          db, lane, conn -> queryUnifiedPage(conn, nowSec, auctionEnabled, filter));
+      if (ttlNanos > 0L && invalidationSeq.get() == seqBefore) {
+        putCached(key, new CachedSearchView(System.nanoTime() + ttlNanos, loaded));
+      }
+      return loaded;
+    } finally {
+      stripe.unlock();
+    }
+  }
+
+  private SearchView getFreshCached(CacheKey key, long nowNanos) {
+    if (ttlNanos <= 0L) {
+      return null;
+    }
+    cacheLock.lock();
+    try {
+      CachedSearchView entry = cache.get(key);
+      if (entry == null || nowNanos >= entry.expiresAtNanos()) {
+        if (entry != null) {
+          cache.remove(key);
+        }
+        return null;
+      }
+      return entry.view();
+    } finally {
+      cacheLock.unlock();
+    }
+  }
+
+  private void putCached(CacheKey key, CachedSearchView entry) {
+    cacheLock.lock();
+    try {
+      cache.put(key, entry);
+    } finally {
+      cacheLock.unlock();
+    }
   }
 
   public SearchView statsByProductIdReadOnly(
       Database db, SqliteWriteBatchEngine lane, long nowSec, long productId) throws Exception {
     Objects.requireNonNull(db, "db");
     writeLocksAvoided.add(2L);
-    long epochBucket = Math.max(0L, nowSec) / 1800L;
-    List<ProductSnapshot> all =
-        loadOrGetSnapshot(db, lane, nowSec, epochBucket, Phase9Auction.isEnabled(), ALL_CATEGORIES);
-    for (ProductSnapshot product : all) {
-      if (product.id() == productId) {
-        return computeStats(all, product.item(), product.id(), product.price(), product.stock());
-      }
-    }
-    throw new IllegalArgumentException("expired product");
+    boolean auctionEnabled = Phase9Auction.isEnabled();
+    return runReadOnly(db, lane, conn -> queryStatsByProductId(conn, nowSec, auctionEnabled, productId));
   }
 
   public boolean isMarketEpochReadyReadOnly(
@@ -218,52 +321,6 @@ public final class L092_AuctionSearchShieldGuard {
       rotatedEpoch = epoch;
     }
     return ready;
-  }
-
-  private List<ProductSnapshot> loadOrGetSnapshot(
-      Database db, SqliteWriteBatchEngine lane, long nowSec,
-      long epochBucket, boolean auctionEnabled, String cacheKey) throws Exception {
-    CachedSnapshot hit = freshEntry(cacheKey, epochBucket, auctionEnabled, System.nanoTime());
-    if (hit != null) {
-      cacheHits.increment();
-      return hit.products();
-    }
-    ReentrantLock lock = stripes[Math.floorMod(cacheKey.hashCode(), LOCK_STRIPES)];
-    lock.lock();
-    try {
-      hit = freshEntry(cacheKey, epochBucket, auctionEnabled, System.nanoTime());
-      if (hit != null) {
-        cacheHits.increment();
-        return hit.products();
-      }
-      cacheMisses.increment();
-      long seqBefore = invalidationSeq.get();
-      List<ProductSnapshot> loaded =
-          runReadOnly(db, lane, conn -> querySnapshotProducts(conn, nowSec, auctionEnabled, cacheKey));
-      if (ttlNanos > 0L && invalidationSeq.get() == seqBefore) {
-        cache.put(
-            cacheKey,
-            new CachedSnapshot(epochBucket, auctionEnabled, System.nanoTime() + ttlNanos, loaded));
-      }
-      return loaded;
-    } finally {
-      lock.unlock();
-    }
-  }
-
-  private CachedSnapshot freshEntry(
-      String key, long epochBucket, boolean auctionEnabled, long nowNanos) {
-    if (ttlNanos <= 0L) {
-      return null;
-    }
-    CachedSnapshot entry = cache.get(key);
-    if (entry == null
-        || entry.epochBucket() != epochBucket
-        || entry.auctionEnabled() != auctionEnabled
-        || nowNanos >= entry.expiresAtNanos()) {
-      return null;
-    }
-    return entry;
   }
 
   public static <T> T runReadOnly(Database db, SqliteWriteBatchEngine lane, ReadAction<T> action)
@@ -285,99 +342,334 @@ public final class L092_AuctionSearchShieldGuard {
     }
   }
 
-  private List<ProductSnapshot> querySnapshotProducts(
-      Connection conn, long nowSec, boolean auctionEnabled, String categoryPrefix)
+  /**
+   * Unified unoccluded full-listing query entry (SQL WHERE/ORDER/LIMIT pushdown + single-query
+   * batch enchant loading). Shared by L092_PennyFloodAndWindowGuard compatibility facade.
+   */
+  public static PageSlice queryFullListingsUnoccluded(
+      Connection conn, boolean mine, long ownerId, long nowSec, SearchFilter filter)
       throws SQLException {
-    List<ProductSnapshot> out = new ArrayList<>();
-    loadBaseMarketProducts(conn, nowSec, auctionEnabled, out);
-    if (auctionEnabled) {
-      appendFullAuctionProductsBatch(conn, nowSec, out);
+    Objects.requireNonNull(conn, "conn");
+    Objects.requireNonNull(filter, "filter");
+    validateFilter(filter);
+    if (!TradeModels.tableExists(conn, "auction_listings") || filter.grade() >= GRADES.size()) {
+      return PageSlice.empty();
     }
-    if (!categoryPrefix.isEmpty()) {
-      out.removeIf(p -> !p.category().startsWith(categoryPrefix));
+    List<Object> baseParams = new ArrayList<>();
+    StringBuilder cte = new StringBuilder("WITH unified AS (");
+    appendFullAuctionBranch(cte, baseParams, mine, ownerId, nowSec);
+    cte.append(") ");
+    return executePagedQuery(conn, cte.toString(), baseParams, filter, null);
+  }
+
+  private SearchView queryUnifiedPage(
+      Connection conn, long nowSec, boolean auctionEnabled, SearchFilter filter)
+      throws SQLException {
+    if (filter.grade() >= GRADES.size()) {
+      return SearchView.none();
+    }
+    boolean includeBase = filter.minEnhance() <= 0;
+    boolean hasAuction = auctionEnabled && TradeModels.tableExists(conn, "auction_listings");
+    if (!includeBase && !hasAuction) {
+      return SearchView.none();
+    }
+    List<Object> baseParams = new ArrayList<>();
+    String cte = buildUnifiedCte(nowSec, auctionEnabled, includeBase, hasAuction, baseParams);
+    PageSlice slice = executePagedQuery(conn, cte, baseParams, filter, batchEnchantQueries);
+    return new SearchView(slice.rows(), slice.totalPages(), 0L, 0, 0L, 0, 0.0, 0L);
+  }
+
+  private static String buildUnifiedCte(
+      long nowSec, boolean auctionEnabled, boolean includeBase, boolean hasAuction,
+      List<Object> params) {
+    long epoch = Math.max(0L, nowSec) / 1800L;
+    StringBuilder cte = new StringBuilder("WITH unified AS (");
+    boolean needUnion = false;
+    if (includeBase) {
+      cte.append("SELECT o.oid AS id,'P9' AS seller,coalesce(i.MarketCategory,'') AS category,")
+          .append("o.item AS item,coalesce(i.ItemLevel,0) AS level,coalesce(i.Grade,'LOW') AS grade,")
+          .append("o.price AS price,o.stock AS stock,(o.epoch+1)*1800 AS expires,")
+          .append("0 AS enhance_level,0.0 AS durability,'' AS option_choice ")
+          .append("FROM p9_market o ")
+          .append("JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=o.item) ")
+          .append("WHERE o.epoch=? AND o.stock>0");
+      params.add(epoch);
+      needUnion = true;
+      if (auctionEnabled) {
+        cte.append(" UNION ALL ")
+            .append("SELECT -t.oid AS id,g.name AS seller,coalesce(i.MarketCategory,'') AS category,")
+            .append("t.item AS item,coalesce(i.ItemLevel,0) AS level,coalesce(i.Grade,'LOW') AS grade,")
+            .append("t.price AS price,t.qty AS stock,t.expires AS expires,")
+            .append("0 AS enhance_level,0.0 AS durability,'' AS option_choice ")
+            .append("FROM p9_trades t JOIN game_character g ON t.owner=g.id ")
+            .append("JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=t.item) ")
+            .append("WHERE t.expires>? AND t.qty>0");
+        params.add(nowSec);
+      }
+    }
+    if (hasAuction) {
+      if (needUnion) {
+        cte.append(" UNION ALL ");
+      }
+      appendFullAuctionBranch(cte, params, false, 0L, nowSec);
+    }
+    return cte.append(") ").toString();
+  }
+
+  private static void appendFullAuctionBranch(
+      StringBuilder sql, List<Object> params, boolean mine, long ownerId, long nowSec) {
+    sql.append("SELECT -").append(FULL_LISTING_OFFSET).append(" - a.listing_id AS id,")
+        .append("COALESCE(g.name,'') AS seller,a.category AS category,a.item_id AS item,")
+        .append("a.item_level AS level,COALESCE(a.grade,'LOW') AS grade,")
+        .append("CASE WHEN a.buyout_price>0 THEN a.buyout_price ELSE a.start_bid END AS price,")
+        .append("a.stack_count AS stock,a.expires_at AS expires,")
+        .append("COALESCE(a.enhance_level,0) AS enhance_level,")
+        .append("COALESCE(a.durability,0) AS durability,")
+        .append("COALESCE(a.option_choice,'') AS option_choice ")
+        .append("FROM auction_listings a JOIN game_character g ON g.id=a.seller_id ")
+        .append("WHERE a.status='ACTIVE' AND ");
+    if (mine) {
+      sql.append("a.seller_id=?");
+      params.add(ownerId);
+    } else {
+      sql.append("a.expires_at>?");
+      params.add(nowSec);
+    }
+  }
+
+  private static PageSlice executePagedQuery(
+      Connection conn, String cte, List<Object> baseParams, SearchFilter filter,
+      LongAdder enchantCounter) throws SQLException {
+    StringBuilder where = new StringBuilder(" WHERE 1=1");
+    List<Object> whereParams = new ArrayList<>();
+    appendFilterPredicates(where, whereParams, filter);
+    String orderBy = orderByClause(filter.sortMode());
+
+    if (!hasEffectiveOptions(filter.options())) {
+      return executeSqlPaged(conn, cte, baseParams, where.toString(), whereParams, orderBy, filter, enchantCounter);
+    }
+    return executeOptionFiltered(conn, cte, baseParams, where.toString(), whereParams, orderBy, filter, enchantCounter);
+  }
+
+  private static PageSlice executeSqlPaged(
+      Connection conn, String cte, List<Object> baseParams, String where, List<Object> whereParams,
+      String orderBy, SearchFilter filter, LongAdder enchantCounter) throws SQLException {
+    int limit = filter.pageSize();
+    int offset = limit * (filter.pageNumber() - 1);
+    String sql = cte
+        + "SELECT id,seller,category,item,level,grade,price,stock,expires,"
+        + "enhance_level,durability,option_choice,COUNT(*) OVER() AS total_count "
+        + "FROM unified" + where + orderBy + " LIMIT ? OFFSET ?";
+    List<Object> params = new ArrayList<>(baseParams.size() + whereParams.size() + 2);
+    params.addAll(baseParams);
+    params.addAll(whereParams);
+    params.add(limit);
+    params.add(offset);
+
+    List<RawListing> raw = new ArrayList<>();
+    int totalMatched = 0;
+    try (PreparedStatement stmt = prepare(conn, sql, params);
+        ResultSet rs = stmt.executeQuery()) {
+      while (rs.next()) {
+        raw.add(readRawListing(rs));
+        totalMatched = rs.getInt(13);
+      }
+    }
+    if (raw.isEmpty() && offset > 0) {
+      totalMatched = countTotalMatches(conn, cte, baseParams, where, whereParams);
+    }
+    List<ProductSnapshot> pageRows = hydrateEnchants(conn, raw, enchantCounter);
+    int totalPages = (totalMatched + limit - 1) / limit;
+    return new PageSlice(pageRows, totalPages, totalMatched, raw.size());
+  }
+
+  private static PageSlice executeOptionFiltered(
+      Connection conn, String cte, List<Object> baseParams, String where, List<Object> whereParams,
+      String orderBy, SearchFilter filter, LongAdder enchantCounter) throws SQLException {
+    String sql = cte
+        + "SELECT id,seller,category,item,level,grade,price,stock,expires,"
+        + "enhance_level,durability,option_choice FROM unified" + where + orderBy;
+    List<Object> params = new ArrayList<>(baseParams.size() + whereParams.size());
+    params.addAll(baseParams);
+    params.addAll(whereParams);
+
+    List<RawListing> raw = new ArrayList<>();
+    try (PreparedStatement stmt = prepare(conn, sql, params);
+        ResultSet rs = stmt.executeQuery()) {
+      while (rs.next()) {
+        raw.add(readRawListing(rs));
+      }
+    }
+    List<ProductSnapshot> hydrated = hydrateEnchants(conn, raw, enchantCounter);
+    List<ProductSnapshot> matched = new ArrayList<>();
+    for (ProductSnapshot p : hydrated) {
+      if (matchesOptionList(p, filter.options())) {
+        matched.add(p);
+      }
+    }
+    int size = filter.pageSize();
+    int totalMatched = matched.size();
+    int totalPages = (totalMatched + size - 1) / size;
+    int start = Math.min(totalMatched, size * (filter.pageNumber() - 1));
+    int end = Math.min(totalMatched, start + size);
+    return new PageSlice(List.copyOf(matched.subList(start, end)), totalPages, totalMatched, raw.size());
+  }
+
+  private static int countTotalMatches(
+      Connection conn, String cte, List<Object> baseParams, String where, List<Object> whereParams)
+      throws SQLException {
+    String sql = cte + "SELECT COUNT(*) FROM unified" + where;
+    List<Object> params = new ArrayList<>(baseParams.size() + whereParams.size());
+    params.addAll(baseParams);
+    params.addAll(whereParams);
+    try (PreparedStatement stmt = prepare(conn, sql, params);
+        ResultSet rs = stmt.executeQuery()) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static void appendFilterPredicates(
+      StringBuilder where, List<Object> params, SearchFilter f) {
+    if (!f.categoryPrefix().isEmpty()) {
+      where.append(" AND substr(category,1,?)=?");
+      params.add(f.categoryPrefix().length());
+      params.add(f.categoryPrefix());
+    }
+    if (f.grade() > 0) {
+      where.append(" AND grade=?");
+      params.add(GRADES.get(f.grade()));
+    }
+    if (f.minLevel() > 0) {
+      where.append(" AND level>=?");
+      params.add(f.minLevel());
+    }
+    if (f.maxLevel() > 0) {
+      where.append(" AND level<=?");
+      params.add(f.maxLevel());
+    }
+    if (f.minEnhance() > 0) {
+      where.append(" AND enhance_level>=?");
+      params.add(f.minEnhance());
+    }
+    String term = f.term().trim().toLowerCase(Locale.ROOT);
+    if (!term.isEmpty()) {
+      where.append(f.substringMatch() ? " AND instr(LOWER(item),?)>0" : " AND LOWER(item)=?");
+      params.add(term);
+    }
+  }
+
+  private static String orderByClause(int sortMode) {
+    return switch (sortMode) {
+      case 0 -> " ORDER BY price ASC, id ASC";
+      case 1 -> " ORDER BY price DESC, id ASC";
+      case 2 -> " ORDER BY level ASC, id ASC";
+      default -> " ORDER BY level DESC, id ASC";
+    };
+  }
+
+  private static RawListing readRawListing(ResultSet rs) throws SQLException {
+    return new RawListing(
+        rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4),
+        rs.getInt(5), parseGrade(rs.getString(6)), rs.getLong(7), rs.getInt(8),
+        rs.getLong(9), rs.getInt(10), rs.getDouble(11), rs.getString(12));
+  }
+
+  private static List<ProductSnapshot> hydrateEnchants(
+      Connection conn, List<RawListing> raw, LongAdder enchantCounter) throws SQLException {
+    if (raw.isEmpty()) {
+      return List.of();
+    }
+    List<Long> fullIds = new ArrayList<>();
+    for (RawListing r : raw) {
+      if (r.id() < -FULL_LISTING_OFFSET) {
+        fullIds.add(r.id());
+      }
+    }
+    Map<Long, Map<Integer, String>> enchants = Map.of();
+    if (!fullIds.isEmpty()) {
+      enchants = batchLoadMarketEnchantIds(conn, fullIds);
+      if (enchantCounter != null) {
+        enchantCounter.increment();
+      }
+    }
+    List<ProductSnapshot> out = new ArrayList<>(raw.size());
+    for (RawListing r : raw) {
+      out.add(new ProductSnapshot(
+          r.id(), r.seller(), r.category(), r.item(), r.level(), r.grade(), r.price(),
+          r.stock(), r.expires(), r.enhanceLevel(), r.durability(), r.optionChoice(),
+          enchants.getOrDefault(r.id(), Map.of())));
     }
     return List.copyOf(out);
   }
 
-  private static void loadBaseMarketProducts(
-      Connection conn, long nowSec, boolean auctionEnabled, List<ProductSnapshot> out)
-      throws SQLException {
-    String sql =
-        auctionEnabled
-            ? "WITH offers AS (SELECT -t.oid AS id,g.name AS seller,t.item,t.price,t.qty AS stock,"
-                + "t.expires FROM p9_trades t JOIN game_character g ON t.owner=g.id WHERE t.expires>?"
-                + " UNION ALL SELECT oid,'P9',item,price,stock,(epoch+1)*1800 FROM p9_market"
-                + " WHERE epoch=?) SELECT o.id,o.seller,o.item,o.price,o.stock,o.expires,"
-                + "coalesce(i.MarketCategory,''),coalesce(i.ItemLevel,0),i.Grade FROM offers o"
-                + " JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=o.item)"
-                + " WHERE o.stock>0 ORDER BY o.id LIMIT 256"
-            : "SELECT o.oid,'P9',o.item,o.price,o.stock,(o.epoch+1)*1800,"
-                + "coalesce(i.MarketCategory,''),coalesce(i.ItemLevel,0),i.Grade FROM p9_market o"
-                + " JOIN ItemInfo i ON i.rowid=(SELECT min(rowid) FROM ItemInfo WHERE Id=o.item)"
-                + " WHERE o.epoch=? AND o.stock>0 ORDER BY o.oid LIMIT 256";
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      long epoch = Math.max(0L, nowSec) / 1800L;
-      if (auctionEnabled) {
-        stmt.setLong(1, nowSec);
-        stmt.setLong(2, epoch);
-      } else {
-        stmt.setLong(1, epoch);
+  private static SearchView queryStatsByProductId(
+      Connection conn, long nowSec, boolean auctionEnabled, long productId) throws SQLException {
+    boolean hasAuction = auctionEnabled && TradeModels.tableExists(conn, "auction_listings");
+    TargetListing target = findTargetListing(conn, nowSec, auctionEnabled, hasAuction, productId);
+    if (target == null) {
+      throw new IllegalArgumentException("expired product");
+    }
+    List<Object> params = new ArrayList<>();
+    String cte = buildUnifiedCte(nowSec, auctionEnabled, true, hasAuction, params);
+    String sql = cte + "SELECT COUNT(*), COALESCE(AVG(price),0.0), COALESCE(MIN(price),0) FROM unified WHERE item=?";
+    params.add(target.item());
+    try (PreparedStatement stmt = prepare(conn, sql, params);
+        ResultSet rs = stmt.executeQuery()) {
+      if (!rs.next()) {
+        return new SearchView(List.of(), 0, productId, 0, target.price(), target.stock(), 0.0, 0L);
       }
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          out.add(new ProductSnapshot(
-              rows.getLong(1), rows.getString(2), rows.getString(7), rows.getString(3),
-              rows.getInt(8), parseGrade(rows.getString(9)), rows.getLong(4), rows.getInt(5),
-              rows.getLong(6), 0, 0.0, "", Map.of()));
-        }
-      }
+      int count = rs.getInt(1);
+      double mean = count > 0 ? rs.getDouble(2) : 0.0;
+      long min = count > 0 ? rs.getLong(3) : 0L;
+      return new SearchView(List.of(), 0, productId, count, target.price(), target.stock(), mean, min);
     }
   }
 
-  private void appendFullAuctionProductsBatch(
-      Connection conn, long nowSec, List<ProductSnapshot> out) throws SQLException {
-    if (!TradeModels.tableExists(conn, "auction_listings")) {
-      return;
-    }
-    String sql =
-        "SELECT -" + FULL_LISTING_OFFSET + " - a.listing_id, COALESCE(g.name,''), a.category,"
-            + " a.item_id, a.item_level, a.grade,"
-            + " CASE WHEN a.buyout_price>0 THEN a.buyout_price ELSE a.start_bid END,"
-            + " a.stack_count, a.expires_at, COALESCE(a.enhance_level,0),"
-            + " COALESCE(a.durability,0), COALESCE(a.option_choice,'')"
-            + " FROM auction_listings a JOIN game_character g ON g.id=a.seller_id"
-            + " WHERE a.status='ACTIVE' AND a.expires_at>? ORDER BY a.listing_id LIMIT 128";
-    List<RawFullListing> raw = new ArrayList<>();
-    List<Long> productIds = new ArrayList<>();
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      stmt.setLong(1, nowSec);
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          long displayedId = rows.getLong(1);
-          productIds.add(displayedId);
-          raw.add(new RawFullListing(
-              displayedId, rows.getString(2), rows.getString(3), rows.getString(4),
-              rows.getInt(5), parseGrade(rows.getString(6)), rows.getLong(7), rows.getInt(8),
-              rows.getLong(9), rows.getInt(10), rows.getDouble(11), rows.getString(12)));
-        }
+  private static TargetListing findTargetListing(
+      Connection conn, long nowSec, boolean auctionEnabled, boolean hasAuction, long productId)
+      throws SQLException {
+    if (productId < -FULL_LISTING_OFFSET) {
+      if (!hasAuction) {
+        return null;
       }
+      String sql = "SELECT item_id, CASE WHEN buyout_price>0 THEN buyout_price ELSE start_bid END, stack_count "
+          + "FROM auction_listings WHERE listing_id=? AND status='ACTIVE' AND expires_at>? LIMIT 1";
+      return queryTarget(conn, sql, List.of(-productId - FULL_LISTING_OFFSET, nowSec));
     }
-    if (raw.isEmpty()) {
-      return;
+    if (productId < 0L) {
+      if (!auctionEnabled) {
+        return null;
+      }
+      return queryTarget(
+          conn, "SELECT item, price, qty FROM p9_trades WHERE oid=? AND expires>? AND qty>0 LIMIT 1",
+          List.of(-productId, nowSec));
     }
-    Map<Long, Map<Integer, String>> enchantsByProduct = batchLoadMarketEnchantIds(conn, productIds);
-    batchEnchantQueries.increment();
-    for (RawFullListing r : raw) {
-      out.add(new ProductSnapshot(
-          r.displayedId(), r.seller(), r.category(), r.item(), r.level(), r.grade(), r.price(),
-          r.stock(), r.expires(), r.enhanceLevel(), r.durability(), r.optionChoice(),
-          enchantsByProduct.getOrDefault(r.displayedId(), Map.of())));
+    long epoch = Math.max(0L, nowSec) / 1800L;
+    return queryTarget(
+        conn, "SELECT item, price, stock FROM p9_market WHERE oid=? AND epoch=? AND stock>0 LIMIT 1",
+        List.of(productId, epoch));
+  }
+
+  private static TargetListing queryTarget(Connection conn, String sql, List<Object> params)
+      throws SQLException {
+    try (PreparedStatement stmt = prepare(conn, sql, params);
+        ResultSet rs = stmt.executeQuery()) {
+      return rs.next() ? new TargetListing(rs.getString(1), rs.getLong(2), rs.getInt(3)) : null;
     }
+  }
+
+  private static PreparedStatement prepare(Connection conn, String sql, List<Object> params)
+      throws SQLException {
+    PreparedStatement stmt = conn.prepareStatement(sql);
+    for (int i = 0; i < params.size(); i++) {
+      stmt.setObject(i + 1, params.get(i));
+    }
+    return stmt;
   }
 
   /**
-   * Batch-loads market enchant IDs for all requested product IDs in chunked IN (...) queries,
-   * preserving exact slot precedence of EnchantWireQueries.queryMarketEnchantIds.
+   * Batch-loads market enchant IDs for all requested product IDs in a single unified IN (...) query
+   * per chunk across existing enchant tables, preserving exact slot override precedence.
    */
   public static Map<Long, Map<Integer, String>> batchLoadMarketEnchantIds(
       Connection conn, Collection<Long> marketProductIds) throws SQLException {
@@ -392,10 +684,14 @@ public final class L092_AuctionSearchShieldGuard {
     for (Long id : validIds) {
       grouped.put(id, new LinkedHashMap<>());
     }
+    List<String> existingTables = new ArrayList<>(ENCHANT_TABLES.size());
     for (String table : ENCHANT_TABLES) {
       if (TradeModels.tableExists(conn, table)) {
-        readEnchantTableBatched(conn, table, validIds, grouped);
+        existingTables.add(table);
       }
+    }
+    if (!existingTables.isEmpty()) {
+      readEnchantTablesUnified(conn, existingTables, validIds, grouped);
     }
     Map<Long, Map<Integer, String>> frozen = new LinkedHashMap<>(grouped.size());
     for (Map.Entry<Long, Map<Integer, String>> entry : grouped.entrySet()) {
@@ -414,23 +710,33 @@ public final class L092_AuctionSearchShieldGuard {
     return List.copyOf(dedup);
   }
 
-  private static void readEnchantTableBatched(
-      Connection conn, String table, List<Long> validIds,
+  private static void readEnchantTablesUnified(
+      Connection conn, List<String> tables, List<Long> validIds,
       Map<Long, Map<Integer, String>> grouped) throws SQLException {
     for (int offset = 0; offset < validIds.size(); offset += ENCHANT_BATCH_CHUNK_SIZE) {
       List<Long> chunk = validIds.subList(offset, Math.min(validIds.size(), offset + ENCHANT_BATCH_CHUNK_SIZE));
       String placeholders = String.join(",", Collections.nCopies(chunk.size(), "?"));
-      String sql = "SELECT market_product_id, slot_index, enchant_id FROM " + table
-          + " WHERE market_product_id IN (" + placeholders + ") ORDER BY market_product_id, slot_index";
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        for (int i = 0; i < chunk.size(); i++) {
-          ps.setLong(i + 1, chunk.get(i));
+      StringBuilder sql = new StringBuilder();
+      for (int t = 0; t < tables.size(); t++) {
+        if (t > 0) {
+          sql.append(" UNION ALL ");
+        }
+        sql.append("SELECT ").append(t).append(" AS ord, market_product_id, slot_index, enchant_id FROM ")
+            .append(tables.get(t)).append(" WHERE market_product_id IN (").append(placeholders).append(")");
+      }
+      sql.append(" ORDER BY ord, market_product_id, slot_index");
+      try (PreparedStatement ps = conn.prepareStatement(sql.toString())) {
+        int paramIdx = 1;
+        for (int t = 0; t < tables.size(); t++) {
+          for (Long id : chunk) {
+            ps.setLong(paramIdx++, id);
+          }
         }
         try (ResultSet rs = ps.executeQuery()) {
           while (rs.next()) {
-            Map<Integer, String> slotMap = grouped.get(rs.getLong(1));
+            Map<Integer, String> slotMap = grouped.get(rs.getLong(2));
             if (slotMap != null) {
-              slotMap.put(rs.getInt(2), rs.getString(3));
+              slotMap.put(rs.getInt(3), rs.getString(4));
             }
           }
         }
@@ -470,18 +776,7 @@ public final class L092_AuctionSearchShieldGuard {
     return new SearchView(List.copyOf(matched.subList(start, end)), pages, 0L, 0, 0L, 0, 0.0, 0L);
   }
 
-  private static SearchView computeStats(
-      List<ProductSnapshot> all, String item, long id, long asking, int qty) {
-    LongSummaryStatistics prices = all.stream()
-        .filter(p -> item.equals(p.item()))
-        .mapToLong(ProductSnapshot::price)
-        .summaryStatistics();
-    long minPrice = prices.getCount() > 0 ? prices.getMin() : 0L;
-    return new SearchView(
-        List.of(), 0, id, (int) prices.getCount(), asking, qty, prices.getAverage(), minPrice);
-  }
-
-  private static boolean isVisible(ProductSnapshot product, SearchFilter filter) {
+  public static boolean isVisible(ProductSnapshot product, SearchFilter filter) {
     String term = filter.term().trim().toLowerCase(Locale.ROOT);
     String key = product.item().toLowerCase(Locale.ROOT);
     boolean termOk = term.isEmpty() || (filter.substringMatch() ? key.contains(term) : term.equals(key));
@@ -492,6 +787,18 @@ public final class L092_AuctionSearchShieldGuard {
         && (filter.minEnhance() <= 0 || product.enhanceLevel() >= filter.minEnhance())
         && matchesOptionList(product, filter.options())
         && termOk;
+  }
+
+  private static boolean hasEffectiveOptions(Map<String, Float> options) {
+    if (options.isEmpty()) {
+      return false;
+    }
+    for (String key : options.keySet()) {
+      if (key != null && !key.trim().isEmpty()) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static boolean matchesOptionList(ProductSnapshot product, Map<String, Float> options) {

@@ -50,6 +50,7 @@ import org.jfzr.redteam.guards.L092_AuctionSearchShieldGuard.Metrics;
 import org.jfzr.redteam.guards.L092_AuctionSearchShieldGuard.ProductSnapshot;
 import org.jfzr.redteam.guards.L092_AuctionSearchShieldGuard.SearchFilter;
 import org.jfzr.redteam.guards.L092_AuctionSearchShieldGuard.SearchView;
+import org.jfzr.redteam.guards.L092_PennyFloodAndWindowGuard;
 import org.jfzr.util.SlotKey;
 
 /**
@@ -93,6 +94,8 @@ public final class L092_AuctionSniperBotWarfareTest_PR1260 {
     testBatchEnchantEquivalence();
     testFilterSortAndPaginationEquivalence();
     testSnapshotCacheInvalidationAndTtl();
+    testUnoccludedMythSearchAndSingleBatchEnchant();
+    testBoundedLruCacheEviction();
 
     LatencyStats baseline = runLine1BaselineUnshieldedStorm();
     LatencyStats shielded = runLine2ShieldedStorm();
@@ -294,6 +297,109 @@ public final class L092_AuctionSniperBotWarfareTest_PR1260 {
       deleteRecursively(dir);
     }
     System.out.println("UNIT_PASS testSnapshotCacheInvalidationAndTtl");
+  }
+
+  // ==================== Unit Test 5: Anti-Occlusion (128 Junk + #129 MYTH) & <=1 Enchant SQL ====================
+
+  private static void testUnoccludedMythSearchAndSingleBatchEnchant() throws Exception {
+    Path dir = Files.createTempDirectory("l092-unit-unoccluded-");
+    try (Database db = openSoloDb(dir.resolve("unoccluded.db"))) {
+      seedBaseSchemaAndActors(db, 2);
+      exec(
+          db,
+          "INSERT OR REPLACE INTO ItemInfo(row_id,Id,MarketCategory,ItemLevel,Grade,BindType,InventoryTab,MaxStackCount) VALUES "
+              + "(13,'Weapon_Penny_Junk','Weapon',10,'LOW','NONE','EQUIP_TAB',1),"
+              + "(14,'Weapon_Myth_Snipe','Weapon',70,'MYTH','NONE','EQUIP_TAB',1)");
+      for (int i = 1; i <= 128; i++) {
+        insertRawListing(db, 1L, 70_000L + i, "Weapon_Penny_Junk", 13L, "Weapon", "LOW", 10, 0, 1L);
+      }
+      insertRawListing(db, 2L, 79_999L, "Weapon_Myth_Snipe", 14L, "Weapon", "MYTH", 70, 12, 500_000L);
+      long mythListingId = queryLong(db, "SELECT listing_id FROM auction_listings WHERE item_id='Weapon_Myth_Snipe'");
+      check(mythListingId == 129L, "MYTH weapon is listing #129, got " + mythListingId);
+      long mythProductId = -L092_AuctionSearchShieldGuard.FULL_LISTING_OFFSET - mythListingId;
+      exec(
+          db,
+          "INSERT INTO character_item_enchants(character_id,inventory_id,slot_index,enchant_id,"
+              + "scroll_item_id,grade,stat_key,increase_type,stat_value,relative_rate,market_product_id,applied_at) VALUES "
+              + "(2,99999,0,'Enchant_Myth_Power','Scroll','MYTH','AttackPower','PLUS',150.0,0.0,"
+              + mythProductId + "," + FIXED_EPOCH_SEC + ")");
+
+      L092_AuctionSearchShieldGuard guard = new L092_AuctionSearchShieldGuard(500L);
+
+      // 1. Grade MYTH search must find listing #129 (fixes shield_myth_found=0).
+      SearchFilter mythGradeFilter = new SearchFilter(24, 1, "Weapon", 5, 0, 0, 0, "", false, 0, Map.of());
+      SearchView byGrade = guard.searchReadOnly(db, null, FIXED_EPOCH_SEC, mythGradeFilter);
+      check(byGrade.rows().size() == 1 && byGrade.pages() == 1, "MYTH grade search finds 1 item");
+      check("Weapon_Myth_Snipe".equals(byGrade.rows().getFirst().item()), "MYTH item matches #129");
+      check("Enchant_Myth_Power".equals(byGrade.rows().getFirst().enchants().get(0)), "MYTH enchant loaded");
+
+      // 2. Exact & substring keyword search must find listing #129.
+      SearchView byExact = guard.searchReadOnly(
+          db, null, FIXED_EPOCH_SEC,
+          new SearchFilter(24, 1, "", 0, 0, 0, 0, "Weapon_Myth_Snipe", false, 0, Map.of()));
+      check(byExact.rows().size() == 1 && byExact.rows().getFirst().id() == mythProductId, "exact keyword finds #129");
+      SearchView bySub = guard.searchReadOnly(
+          db, null, FIXED_EPOCH_SEC,
+          new SearchFilter(24, 1, "", 0, 0, 0, 0, "myth_snipe", true, 0, Map.of()));
+      check(bySub.rows().size() == 1 && bySub.rows().getFirst().id() == mythProductId, "substring keyword finds #129");
+
+      // 3. 129-row wide search executes <= 1 batch enchant SQL query and paginates all 129 weapons cleanly.
+      long enchBefore = guard.metrics().batchEnchantQueries();
+      SearchView widePage1 = guard.searchReadOnly(
+          db, null, FIXED_EPOCH_SEC,
+          new SearchFilter(24, 1, "Weapon", 0, 0, 0, 0, "", false, 0, Map.of()));
+      long enchDelta = guard.metrics().batchEnchantQueries() - enchBefore;
+      check(enchDelta <= 1L, "129-row wide search enchant SQL count <= 1, actual=" + enchDelta);
+      check(widePage1.rows().size() == 24 && widePage1.pages() == 6, "129 weapons -> 6 pages of 24");
+
+      // Out-of-range page still returns exact total page count and empty rows (matches vanilla AuctionMarket.page).
+      SearchView outOfRange = guard.searchReadOnly(
+          db, null, FIXED_EPOCH_SEC,
+          new SearchFilter(24, 99, "Weapon", 0, 0, 0, 0, "", false, 0, Map.of()));
+      check(outOfRange.rows().isEmpty() && outOfRange.pages() == 6, "out-of-range page preserves totalPages=6");
+
+      // 4. statsByProductIdReadOnly must find #129 without occlusion.
+      SearchView stats = guard.statsByProductIdReadOnly(db, null, FIXED_EPOCH_SEC, mythProductId);
+      check(stats.id() == mythProductId && stats.contracts() == 1 && stats.minimum() == 500_000L,
+          "statsByProductIdReadOnly finds unoccluded #129");
+
+      // 5. Delegated L092_PennyFloodAndWindowGuard compatibility facade finds #129 with batch enchants.
+      L092_PennyFloodAndWindowGuard pennyGuard = new L092_PennyFloodAndWindowGuard();
+      try (Connection conn = db.open()) {
+        L092_PennyFloodAndWindowGuard.PageResult delegated = pennyGuard.queryUnoccludedFullListings(
+            conn, false, 1L, FIXED_EPOCH_SEC,
+            new L092_PennyFloodAndWindowGuard.SearchQuery(
+                24, 1, "Weapon", 5, 0, 0, 12, "Weapon_Myth_Snipe", 0, Map.of(), false));
+        check(delegated.rows().size() == 1 && delegated.totalMatched() == 1,
+            "delegated penny guard finds #129");
+        check("Enchant_Myth_Power".equals(delegated.rows().getFirst().enchants().get(0)),
+            "delegated penny guard loads batch enchants");
+      }
+    } finally {
+      deleteRecursively(dir);
+    }
+    System.out.println("UNIT_PASS testUnoccludedMythSearchAndSingleBatchEnchant");
+  }
+
+  // ==================== Unit Test 6: Bounded LRU Cache Eviction ====================
+
+  private static void testBoundedLruCacheEviction() throws Exception {
+    Path dir = Files.createTempDirectory("l092-unit-lru-");
+    try (Database db = openSoloDb(dir.resolve("lru.db"))) {
+      seedBaseSchemaAndActors(db, 2);
+      seedRichAuctionDataset(db, 6);
+      L092_AuctionSearchShieldGuard guard = new L092_AuctionSearchShieldGuard(5_000L);
+      check(guard.maxCacheEntries() == 1024, "default maxCacheEntries == 1024");
+      for (int i = 0; i < 1200; i++) {
+        SearchFilter f = new SearchFilter(12, 1, "", 0, 0, 0, 0, "scan_kw_" + i, true, 0, Map.of());
+        guard.searchReadOnly(db, null, FIXED_EPOCH_SEC, f);
+      }
+      check(guard.cacheSize() == 1024, "LRU cache bounded at 1024 entries, actual=" + guard.cacheSize());
+      check(Phase9Auction.feeBps() == 500, "vanilla 5% auction fee unchanged");
+    } finally {
+      deleteRecursively(dir);
+    }
+    System.out.println("UNIT_PASS testBoundedLruCacheEviction");
   }
 
   // ==================== Line 1: Baseline Unshielded 20-Bot Storm ====================

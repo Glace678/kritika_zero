@@ -8,18 +8,20 @@ import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import org.jfzr.economy.EnchantService;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.protocol.Phase9Wire;
+import org.jfzr.redteam.guards.L092_AuctionSearchShieldGuard.PageSlice;
+import org.jfzr.redteam.guards.L092_AuctionSearchShieldGuard.ProductSnapshot;
+import org.jfzr.redteam.guards.L092_AuctionSearchShieldGuard.SearchFilter;
+import org.jfzr.redteam.guards.L092_AuctionSearchShieldGuard.SearchView;
 
 /**
  * L092 guard capsule: enforces account-wide listing quotas, throttles 1-gold list/cancel floods,
- * eliminates pre-filter LIMIT 128 search occlusion, and reports CANCELLED/EXPIRED table bloat.
+ * reports CANCELLED/EXPIRED table bloat, and delegates unoccluded search to
+ * {@link L092_AuctionSearchShieldGuard} as a compatibility facade.
  */
 public final class L092_PennyFloodAndWindowGuard {
-  public static final long FULL_LISTING_OFFSET = 1_000_000_000L;
-  private static final List<String> GRADES =
-      List.of("LOW", "MIDDLE", "HIGH", "RARE", "LEGENDARY", "MYTH");
+  public static final long FULL_LISTING_OFFSET = L092_AuctionSearchShieldGuard.FULL_LISTING_OFFSET;
 
   public record Policy(
       int maxActiveListingsPerAccount, long pennyThreshold, long pennyListCooldownSec,
@@ -263,170 +265,71 @@ public final class L092_PennyFloodAndWindowGuard {
     }
   }
 
+  /**
+   * Compatibility facade delegating unoccluded full-listing search to
+   * {@link L092_AuctionSearchShieldGuard#queryFullListingsUnoccluded}, eliminating duplicate SQL
+   * and per-row enchant N+1 queries.
+   */
   public PageResult queryUnoccludedFullListings(
       Connection conn, boolean mine, long ownerId, long nowSec, SearchQuery query)
       throws SQLException {
     Objects.requireNonNull(query, "query");
     searchesExecuted.incrementAndGet();
-    if (!TradeModels.tableExists(conn, "auction_listings") || query.grade() >= GRADES.size()) {
-      return new PageResult(List.of(), 0, 0, 0);
+    PageSlice slice = L092_AuctionSearchShieldGuard.queryFullListingsUnoccluded(
+        conn, mine, ownerId, nowSec, toSearchFilter(query));
+    List<MarketItem> rows = new ArrayList<>(slice.rows().size());
+    for (ProductSnapshot p : slice.rows()) {
+      rows.add(toMarketItem(p));
     }
-    List<Object> params = new ArrayList<>();
-    String sql = buildFilteredSql(mine, ownerId, nowSec, query, params);
-    PageResult result = filterAndPaginate(loadMatchingRows(conn, sql, params), query);
-    unoccludedMatches.addAndGet(result.totalMatched());
-    return result;
-  }
-
-  private static String buildFilteredSql(
-      boolean mine, long ownerId, long nowSec, SearchQuery q, List<Object> params) {
-    var sql = new StringBuilder(
-        "SELECT -" + FULL_LISTING_OFFSET + " - a.listing_id, COALESCE(g.name,''), a.category,"
-            + " a.item_id, a.item_level, a.grade,"
-            + " CASE WHEN a.buyout_price>0 THEN a.buyout_price ELSE a.start_bid END,"
-            + " a.stack_count, a.expires_at, COALESCE(a.enhance_level,0),"
-            + " COALESCE(a.durability,0), COALESCE(a.option_choice,'')"
-            + " FROM auction_listings a JOIN game_character g ON g.id=a.seller_id"
-            + " WHERE a.status='ACTIVE' AND ");
-    sql.append(mine ? "a.seller_id=?" : "a.expires_at>?");
-    params.add(mine ? ownerId : nowSec);
-    if (!q.categoryPrefix().isEmpty()) {
-      appendFilter(sql, params, " AND a.category LIKE ? ESCAPE '\\'", escapeLike(q.categoryPrefix()) + "%");
-    }
-    if (q.grade() > 0) {
-      appendFilter(sql, params, " AND a.grade=?", GRADES.get(q.grade()));
-    }
-    if (q.minLevel() > 0) {
-      appendFilter(sql, params, " AND a.item_level>=?", q.minLevel());
-    }
-    if (q.maxLevel() > 0) {
-      appendFilter(sql, params, " AND a.item_level<=?", q.maxLevel());
-    }
-    if (q.minEnhance() > 0) {
-      appendFilter(sql, params, " AND COALESCE(a.enhance_level,0)>=?", q.minEnhance());
-    }
-    if (!q.keyword().isEmpty()) {
-      String lower = q.keyword().toLowerCase(Locale.ROOT);
-      String clause = q.containsMatch() ? " AND LOWER(a.item_id) LIKE ? ESCAPE '\\'" : " AND LOWER(a.item_id)=?";
-      appendFilter(sql, params, clause, q.containsMatch() ? "%" + escapeLike(lower) + "%" : lower);
-    }
-    return sql.append(" ORDER BY a.listing_id").toString();
-  }
-
-  private static void appendFilter(StringBuilder sql, List<Object> params, String clause, Object val) {
-    sql.append(clause);
-    params.add(val);
-  }
-
-  private static List<MarketItem> loadMatchingRows(
-      Connection conn, String sql, List<Object> params) throws SQLException {
-    var out = new ArrayList<MarketItem>();
-    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-      for (int i = 0; i < params.size(); i++) {
-        stmt.setObject(i + 1, params.get(i));
-      }
-      try (ResultSet rows = stmt.executeQuery()) {
-        while (rows.next()) {
-          long displayedId = rows.getLong(1);
-          int grade = Math.max(0, GRADES.indexOf(Objects.toString(rows.getString(6), "LOW")));
-          Map<Integer, String> enchants = EnchantService.loadMarketEnchantIds(conn, displayedId);
-          out.add(new MarketItem(
-              displayedId, rows.getString(2), rows.getString(3), rows.getString(4),
-              rows.getInt(5), grade, rows.getLong(7), rows.getInt(8), rows.getLong(9),
-              rows.getInt(10), rows.getDouble(11), rows.getString(12), enchants));
-        }
-      }
-    }
-    return out;
+    unoccludedMatches.addAndGet(slice.totalMatched());
+    return new PageResult(
+        List.copyOf(rows), slice.totalPages(), slice.totalMatched(), slice.scannedCandidates());
   }
 
   public PageResult filterAndPaginate(List<MarketItem> candidates, SearchQuery query) {
     Objects.requireNonNull(candidates, "candidates");
     Objects.requireNonNull(query, "query");
-    var filtered = new ArrayList<MarketItem>();
+    List<ProductSnapshot> snapshots = new ArrayList<>(candidates.size());
+    int totalMatched = 0;
+    SearchFilter filter = toSearchFilter(query);
     for (MarketItem item : candidates) {
-      if (matches(item, query)) {
-        filtered.add(item);
+      ProductSnapshot snap = toProductSnapshot(item);
+      snapshots.add(snap);
+      if (L092_AuctionSearchShieldGuard.isVisible(snap, filter)) {
+        totalMatched++;
       }
     }
-    Comparator<MarketItem> base = query.sortMode() < 2
-        ? Comparator.comparingLong(MarketItem::price)
-        : Comparator.comparingInt(MarketItem::level);
-    Comparator<MarketItem> ordered = (query.sortMode() % 2 == 1 ? base.reversed() : base)
-        .thenComparingLong(MarketItem::id);
-    filtered.sort(ordered);
-    int size = query.pageSize();
-    int totalMatched = filtered.size();
-    int totalPages = (totalMatched + size - 1) / size;
-    int start = Math.min(totalMatched, size * (query.pageNumber() - 1));
-    int end = Math.min(totalMatched, start + size);
-    return new PageResult(List.copyOf(filtered.subList(start, end)), totalPages, totalMatched, candidates.size());
+    SearchView view = L092_AuctionSearchShieldGuard.filterSortAndPage(snapshots, filter);
+    List<MarketItem> rows = new ArrayList<>(view.rows().size());
+    for (ProductSnapshot p : view.rows()) {
+      rows.add(toMarketItem(p));
+    }
+    return new PageResult(List.copyOf(rows), view.pages(), totalMatched, candidates.size());
   }
 
   public static boolean matches(MarketItem item, SearchQuery q) {
-    String term = q.keyword().toLowerCase(Locale.ROOT);
-    String key = item.item().toLowerCase(Locale.ROOT);
-    boolean termOk = term.isEmpty() || (q.containsMatch() ? key.contains(term) : term.equals(key));
-    return termOk
-        && (q.categoryPrefix().isEmpty() || item.category().startsWith(q.categoryPrefix()))
-        && (q.grade() <= 0 || item.grade() == q.grade())
-        && (q.minLevel() <= 0 || item.level() >= q.minLevel())
-        && (q.maxLevel() <= 0 || item.level() <= q.maxLevel())
-        && (q.minEnhance() <= 0 || item.enhanceLevel() >= q.minEnhance())
-        && matchesOptions(item, q.optionList());
+    Objects.requireNonNull(item, "item");
+    Objects.requireNonNull(q, "q");
+    return L092_AuctionSearchShieldGuard.isVisible(toProductSnapshot(item), toSearchFilter(q));
   }
 
-  private static boolean matchesOptions(MarketItem item, Map<String, Float> options) {
-    if (options.isEmpty()) {
-      return true;
-    }
-    String[] tokens = item.optionChoice().isBlank() ? new String[0] : item.optionChoice().split("[|,;]");
-    for (Map.Entry<String, Float> entry : options.entrySet()) {
-      String needle = entry.getKey() == null ? "" : entry.getKey().trim();
-      if (needle.isEmpty()) {
-        continue;
-      }
-      float minVal = entry.getValue() == null ? 0f : entry.getValue();
-      if (!matchesOptionEntry(tokens, item.enchants(), needle, minVal)) {
-        return false;
-      }
-    }
-    return true;
+  private static SearchFilter toSearchFilter(SearchQuery q) {
+    return new SearchFilter(
+        q.pageSize(), q.pageNumber(), q.categoryPrefix(), q.grade(), q.minLevel(), q.maxLevel(),
+        q.minEnhance(), q.keyword(), q.containsMatch(), q.sortMode(), q.optionList());
   }
 
-  private static boolean matchesOptionEntry(
-      String[] rawTokens, Map<Integer, String> enchants, String needle, float minVal) {
-    for (String raw : rawTokens) {
-      if (matchesToken(raw.trim(), needle, minVal)) {
-        return true;
-      }
-    }
-    for (String enchantId : enchants.values()) {
-      if (enchantId != null && enchantId.trim().equalsIgnoreCase(needle)) {
-        return true;
-      }
-    }
-    return false;
+  private static MarketItem toMarketItem(ProductSnapshot p) {
+    return new MarketItem(
+        p.id(), p.seller(), p.category(), p.item(), p.level(), p.grade(), p.price(), p.stock(),
+        p.expires(), p.enhanceLevel(), p.durability(), p.optionChoice(), p.enchants());
   }
 
-  private static boolean matchesToken(String token, String needle, float minVal) {
-    if (token.isEmpty()) {
-      return false;
-    }
-    if (token.equalsIgnoreCase(needle)) {
-      return true;
-    }
-    int sep = Math.max(token.indexOf('='), token.indexOf(':'));
-    if (sep <= 0 || sep >= token.length() - 1
-        || !token.substring(0, sep).trim().equalsIgnoreCase(needle)) {
-      return false;
-    }
-    try {
-      float parsed = Float.parseFloat(token.substring(sep + 1).trim());
-      return Float.isFinite(parsed) && parsed >= minVal;
-    } catch (NumberFormatException ignored) {
-      return minVal <= 0f;
-    }
+  private static ProductSnapshot toProductSnapshot(MarketItem item) {
+    return new ProductSnapshot(
+        item.id(), item.seller(), item.category(), item.item(), item.level(), item.grade(),
+        item.price(), item.stock(), item.expires(), item.enhanceLevel(), item.durability(),
+        item.optionChoice(), item.enchants());
   }
 
   public HistoryStats inspectHistory(Connection conn, long nowSec) throws SQLException {
@@ -477,10 +380,6 @@ public final class L092_PennyFloodAndWindowGuard {
     }
     long elapsed = nowSec - lastSec;
     return elapsed < cooldownSec ? (cooldownSec - Math.max(0L, elapsed)) : 0L;
-  }
-
-  private static String escapeLike(String value) {
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
   }
 
   private static long queryLong(Connection conn, String sql, Object... params) throws SQLException {
