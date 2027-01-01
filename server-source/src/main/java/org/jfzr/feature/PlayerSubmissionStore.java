@@ -10,15 +10,21 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.text.Normalizer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import org.jfzr.data.Database;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.feature.ContractAndLuckyService.ActionResult;
@@ -36,58 +42,57 @@ final class PlayerSubmissionStore {
   private static final long MAX_BACKOFF_SECONDS = 900L;
   private static final int MAX_TRACKED_CHARACTERS = 4096;
   private static final long MILLIS_THRESHOLD = 100_000_000_000L;
+  private static final String GLOBAL_SCOPE = "GLOBAL";
+  private static final String CODE_UNIQUE_INDEX = "idx_e2_cash_item_inputs_code_unique";
+  private static final AtomicLong STATE_SEQ = new AtomicLong();
 
-  private static final Map<Database, ConcurrentHashMap<Long, RateState>> RATE_STATES =
+  private static final Map<Database, ConcurrentHashMap<String, RateState>> RATE_STATES =
       new WeakHashMap<>();
+
+  private enum SubmissionKind { REPORT, CASH_INPUT }
 
   private PlayerSubmissionStore() {}
 
   static ActionResult report(Database db, long reporter, String target, int category,
       String reason, long now) throws SQLException {
+    return report(db, reporter, 0L, null, target, category, reason, now);
+  }
+
+  static ActionResult report(Database db, long reporter, long accountId, String clientIp,
+      String target, int category, String reason, long now) throws SQLException {
     if (reporter <= 0 || now <= 0) {
       return new ActionResult(false, "invalid_report", Map.of());
     }
     long nowSec = toEpochSeconds(now);
-    RateState state = rateState(db, reporter, nowSec);
-    if (!tryAcquireSlot(state, nowSec)) {
+    List<RateState> states = resolveStates(
+        db, buildRateKeys(SubmissionKind.REPORT, reporter, accountId, clientIp), nowSec);
+    if (states == null || !tryAcquireSlots(states, nowSec)) {
       return new ActionResult(false, "rate_limited", Map.of());
     }
     String name = normalizeField(target);
     if (name.isEmpty() || name.length() > MAX_FIELD_LEN || reason == null || reason.isBlank()) {
-      recordFailure(state, nowSec);
+      recordFailures(states, nowSec);
       return new ActionResult(false, "invalid_report", Map.of());
     }
     String sql = "INSERT OR IGNORE INTO e2_user_reports"
         + "(reporter_id,target_name,category,reason,status,created_at) VALUES(?,?,?,?,'OPEN',?)";
     try (var conn = db.open(); var tx = WriteTxn.withFiveSecondWait(conn)) {
       ContractAndLuckySchema.ensure(conn);
-      if (hasDuplicateReport(conn, reporter, category, name)) {
-        recordFailure(state, nowSec);
+      if (queryExists(conn, "SELECT 1 FROM e2_user_reports"
+          + " WHERE reporter_id=? AND category=? AND LOWER(target_name)=LOWER(?) LIMIT 1",
+          reporter, category, name)) {
+        recordFailures(states, nowSec);
         return new ActionResult(false, "duplicate_report", Map.of());
       }
       int inserted = ContractAndLuckyService.exec(
           conn, sql, reporter, name, category, boundedReason(reason), now);
       tx.commit();
       if (inserted == 0) {
-        recordFailure(state, nowSec);
+        recordFailures(states, nowSec);
         return new ActionResult(false, "duplicate_report", Map.of());
       }
-      recordSuccess(state);
+      recordSuccesses(states);
       return new ActionResult(true, "submitted", Map.of("TargetName", name, "Category", category));
-    }
-  }
-
-  private static boolean hasDuplicateReport(
-      Connection conn, long reporter, int category, String name) throws SQLException {
-    String sql = "SELECT 1 FROM e2_user_reports"
-        + " WHERE reporter_id=? AND category=? AND LOWER(target_name)=LOWER(?) LIMIT 1";
-    try (PreparedStatement query = conn.prepareStatement(sql)) {
-      query.setLong(1, reporter);
-      query.setInt(2, category);
-      query.setString(3, name);
-      try (ResultSet rows = query.executeQuery()) {
-        return rows.next();
-      }
     }
   }
 
@@ -104,35 +109,95 @@ final class PlayerSubmissionStore {
 
   static ActionResult cashInput(Database db, long character, String product, String code,
       int quantity, long now) throws SQLException {
+    return cashInput(db, character, 0L, null, GLOBAL_SCOPE, product, code, quantity, now);
+  }
+
+  static ActionResult cashInput(Database db, long character, long accountId, String clientIp,
+      String product, String code, int quantity, long now) throws SQLException {
+    return cashInput(db, character, accountId, clientIp, GLOBAL_SCOPE, product, code, quantity, now);
+  }
+
+  static ActionResult cashInput(Database db, long character, long accountId, String clientIp,
+      String scopeKey, String product, String code, int quantity, long now) throws SQLException {
     if (character <= 0 || now <= 0) {
       return new ActionResult(false, "invalid_input", Map.of());
     }
     long nowSec = toEpochSeconds(now);
-    RateState state = rateState(db, character, nowSec);
-    if (!tryAcquireSlot(state, nowSec)) {
+    List<RateState> states = resolveStates(
+        db, buildRateKeys(SubmissionKind.CASH_INPUT, character, accountId, clientIp), nowSec);
+    if (states == null || !tryAcquireSlots(states, nowSec)) {
       return new ActionResult(false, "rate_limited", Map.of());
     }
     String key = normalizeField(product);
     String normalizedCode = normalizeCode(code);
     if (key.isEmpty() || key.length() > MAX_FIELD_LEN || normalizedCode == null
         || quantity <= 0 || quantity > 999) {
-      recordFailure(state, nowSec);
+      recordFailures(states, nowSec);
       return new ActionResult(false, "invalid_input", Map.of());
     }
-    String sql = "INSERT OR IGNORE INTO e2_cash_item_inputs"
-        + "(character_id,product_key,input_code,quantity,status,created_at) VALUES(?,?,?,?,'RECORDED',?)";
+    String resolvedScope = normalizeScope(scopeKey);
     try (var conn = db.open(); var tx = WriteTxn.withFiveSecondWait(conn)) {
       ContractAndLuckySchema.ensure(conn);
-      int inserted = ContractAndLuckyService.exec(
-          conn, sql, character, key, normalizedCode, quantity, now);
-      tx.commit();
-      if (inserted == 0) {
-        recordFailure(state, nowSec);
+      ensureCashRedemptionGuards(conn);
+      if (!persistCashInput(conn, character, resolvedScope, key, normalizedCode, quantity, now)) {
+        recordFailures(states, nowSec);
         return new ActionResult(false, "duplicate_code", Map.of());
       }
-      recordSuccess(state);
+      tx.commit();
+      recordSuccesses(states);
       return new ActionResult(true, "recorded", Map.of("ProductKey", key, "Quantity", quantity));
     }
+  }
+
+  private static boolean persistCashInput(Connection conn, long character, String scope, String key,
+      String code, int quantity, long now) throws SQLException {
+    if (queryExists(conn, "SELECT 1 FROM e2_cash_item_inputs WHERE input_code=? LIMIT 1", code)) {
+      return false;
+    }
+    if (ContractAndLuckyService.exec(conn, "INSERT OR IGNORE INTO e2_cash_input_redemptions"
+        + "(scope_key,input_code,character_id,created_at) VALUES(?,?,?,?)",
+        scope, code, character, now) == 0) {
+      return false;
+    }
+    return ContractAndLuckyService.exec(conn, "INSERT OR IGNORE INTO e2_cash_item_inputs"
+        + "(character_id,product_key,input_code,quantity,status,created_at)"
+        + " VALUES(?,?,?,?,'RECORDED',?)", character, key, code, quantity, now) > 0;
+  }
+
+  private static void ensureCashRedemptionGuards(Connection conn) throws SQLException {
+    try (Statement st = conn.createStatement()) {
+      st.execute("CREATE TABLE IF NOT EXISTS e2_cash_input_redemptions ("
+          + "scope_key TEXT NOT NULL, input_code TEXT NOT NULL,"
+          + "character_id INTEGER NOT NULL, created_at INTEGER NOT NULL,"
+          + "PRIMARY KEY(scope_key, input_code))");
+      st.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_e2_cash_input_redemptions_scope_code"
+          + " ON e2_cash_input_redemptions(scope_key, input_code)");
+      boolean hasIdx = queryExists(conn,
+          "SELECT 1 FROM sqlite_master WHERE type='index' AND name=? LIMIT 1", CODE_UNIQUE_INDEX);
+      boolean hasLegacyDup = !hasIdx && queryExists(conn,
+          "SELECT 1 FROM e2_cash_item_inputs GROUP BY input_code HAVING COUNT(*) > 1 LIMIT 1");
+      if (!hasIdx && !hasLegacyDup) {
+        st.execute("CREATE UNIQUE INDEX IF NOT EXISTS " + CODE_UNIQUE_INDEX
+            + " ON e2_cash_item_inputs(input_code)");
+      }
+    }
+  }
+
+  private static boolean queryExists(Connection conn, String sql, Object... args)
+      throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      for (int i = 0; i < args.length; i++) {
+        ps.setObject(i + 1, args[i]);
+      }
+      try (ResultSet rows = ps.executeQuery()) {
+        return rows.next();
+      }
+    }
+  }
+
+  private static String normalizeScope(String scopeKey) {
+    String normalized = normalizeField(scopeKey);
+    return normalized.isEmpty() ? GLOBAL_SCOPE : normalized.toUpperCase(Locale.ROOT);
   }
 
   static List<UserReportRow> reports(Database db, long reporter) throws SQLException {
@@ -210,7 +275,7 @@ final class PlayerSubmissionStore {
 
   private static String normalizeCode(String raw) {
     String cleaned = normalizeField(raw);
-    if (cleaned.isEmpty() || cleaned.length() > MAX_FIELD_LEN) {
+    if (cleaned.isEmpty()) {
       return null;
     }
     for (int i = 0; i < cleaned.length(); ) {
@@ -220,46 +285,125 @@ final class PlayerSubmissionStore {
       }
       i += Character.charCount(cp);
     }
-    return cleaned.toUpperCase(Locale.ROOT);
+    String upper = cleaned.toUpperCase(Locale.ROOT);
+    return (upper.isEmpty() || upper.length() > MAX_FIELD_LEN) ? null : upper;
   }
 
   private static boolean isAllowedCodeChar(int cp) {
     if (Character.isWhitespace(cp) || Character.isSpaceChar(cp) || Character.isISOControl(cp)) {
       return false;
     }
-    int type = Character.getType(cp);
-    return type != Character.UNASSIGNED
-        && type != Character.CONTROL
-        && type != Character.FORMAT
-        && type != Character.PRIVATE_USE
-        && type != Character.SURROGATE
-        && type != Character.SPACE_SEPARATOR
-        && type != Character.LINE_SEPARATOR
-        && type != Character.PARAGRAPH_SEPARATOR;
+    return switch (Character.getType(cp)) {
+      case Character.UNASSIGNED, Character.CONTROL, Character.FORMAT, Character.PRIVATE_USE,
+          Character.SURROGATE, Character.SPACE_SEPARATOR, Character.LINE_SEPARATOR,
+          Character.PARAGRAPH_SEPARATOR -> false;
+      default -> true;
+    };
   }
 
   private static long toEpochSeconds(long now) {
     return now >= MILLIS_THRESHOLD ? now / 1000L : now;
   }
 
-  private static RateState rateState(Database db, long characterId, long nowSec) {
-    ConcurrentHashMap<Long, RateState> perDb;
+  private static List<String> buildRateKeys(
+      SubmissionKind kind, long characterId, long accountId, String clientIp) {
+    String prefix = kind.name() + ":";
+    List<String> keys = new ArrayList<>(3);
+    keys.add(prefix + "CHAR:" + characterId);
+    if (accountId > 0) {
+      keys.add(prefix + "ACCT:" + accountId);
+    }
+    String normalizedIp = normalizeField(clientIp).toLowerCase(Locale.ROOT);
+    if (!normalizedIp.isEmpty()) {
+      keys.add(prefix + "IP:" + normalizedIp);
+    }
+    Collections.sort(keys);
+    return keys;
+  }
+
+  private static List<RateState> resolveStates(Database db, List<String> keys, long nowSec) {
+    ConcurrentHashMap<String, RateState> perDb;
     synchronized (RATE_STATES) {
       perDb = RATE_STATES.computeIfAbsent(db, unused -> new ConcurrentHashMap<>());
     }
-    if (perDb.size() >= MAX_TRACKED_CHARACTERS && !perDb.containsKey(characterId)) {
-      evictExpiredStates(perDb, nowSec);
+    List<RateState> existing = lookupExistingStates(perDb, keys);
+    if (existing != null) {
+      return existing;
     }
-    return perDb.computeIfAbsent(characterId, unused -> new RateState());
+    synchronized (perDb) {
+      int missing = (int) keys.stream().filter(key -> !perDb.containsKey(key)).count();
+      if (perDb.size() + missing > MAX_TRACKED_CHARACTERS
+          && !evictExpiredStates(perDb, new HashSet<>(keys), missing, nowSec)) {
+        return null;
+      }
+      List<RateState> states = new ArrayList<>(keys.size());
+      for (String key : keys) {
+        states.add(perDb.computeIfAbsent(
+            key, unused -> new RateState(STATE_SEQ.incrementAndGet(), nowSec)));
+      }
+      return states;
+    }
   }
 
-  private static void evictExpiredStates(ConcurrentHashMap<Long, RateState> perDb, long nowSec) {
-    perDb.entrySet().removeIf(entry -> isStateExpired(entry.getValue(), nowSec));
-    if (perDb.size() >= MAX_TRACKED_CHARACTERS) {
-      var iterator = perDb.keySet().iterator();
-      if (iterator.hasNext()) {
-        perDb.remove(iterator.next());
+  private static List<RateState> lookupExistingStates(
+      ConcurrentHashMap<String, RateState> perDb, List<String> keys) {
+    List<RateState> states = new ArrayList<>(keys.size());
+    for (String key : keys) {
+      RateState state = perDb.get(key);
+      if (state == null) {
+        return null;
       }
+      states.add(state);
+    }
+    return states;
+  }
+
+  private static boolean evictExpiredStates(ConcurrentHashMap<String, RateState> perDb,
+      Set<String> protectedKeys, int needed, long nowSec) {
+    perDb.entrySet().removeIf(
+        entry -> !protectedKeys.contains(entry.getKey()) && isStateExpired(entry.getValue(), nowSec));
+    while (perDb.size() + needed > MAX_TRACKED_CHARACTERS) {
+      String victim = findOldestUnlockedKey(perDb, protectedKeys, nowSec);
+      if (victim == null) {
+        return false;
+      }
+      perDb.remove(victim);
+    }
+    return true;
+  }
+
+  private static String findOldestUnlockedKey(
+      ConcurrentHashMap<String, RateState> perDb, Set<String> protectedKeys, long nowSec) {
+    String victim = null;
+    long bestTime = Long.MAX_VALUE;
+    long bestSeq = Long.MAX_VALUE;
+    for (Map.Entry<String, RateState> entry : perDb.entrySet()) {
+      if (protectedKeys.contains(entry.getKey())) {
+        continue;
+      }
+      RateState state = entry.getValue();
+      long activityTime = unlockedActivityTime(state, nowSec);
+      if (activityTime == Long.MIN_VALUE) {
+        continue;
+      }
+      if (activityTime < bestTime || (activityTime == bestTime && state.createdSeq < bestSeq)) {
+        bestTime = activityTime;
+        bestSeq = state.createdSeq;
+        victim = entry.getKey();
+      }
+    }
+    return victim;
+  }
+
+  private static long unlockedActivityTime(RateState state, long nowSec) {
+    synchronized (state) {
+      if (nowSec < state.lockedUntilSec) {
+        return Long.MIN_VALUE;
+      }
+      pruneWindow(state, nowSec);
+      return state.windowTimestamps.isEmpty()
+          ? state.lastTouchSec
+          : state.windowTimestamps.peekFirst();
     }
   }
 
@@ -270,35 +414,53 @@ final class PlayerSubmissionStore {
     }
   }
 
-  private static boolean tryAcquireSlot(RateState state, long nowSec) {
-    synchronized (state) {
-      if (nowSec < state.lockedUntilSec) {
-        return false;
+  private static boolean tryAcquireSlots(List<RateState> states, long nowSec) {
+    return runLocked(states, 0, () -> {
+      for (RateState state : states) {
+        pruneWindow(state, nowSec);
+        if (nowSec < state.lockedUntilSec || state.windowTimestamps.size() >= MAX_WINDOW_ATTEMPTS) {
+          return false;
+        }
       }
-      pruneWindow(state, nowSec);
-      if (state.windowTimestamps.size() >= MAX_WINDOW_ATTEMPTS) {
-        return false;
+      for (RateState state : states) {
+        state.windowTimestamps.addLast(nowSec);
+        state.lastTouchSec = nowSec;
       }
-      state.windowTimestamps.addLast(nowSec);
       return true;
-    }
+    });
   }
 
-  private static void recordFailure(RateState state, long nowSec) {
-    synchronized (state) {
-      state.consecutiveFailures++;
-      if (state.consecutiveFailures >= FAILURE_THRESHOLD) {
-        int shift = Math.min(state.consecutiveFailures - FAILURE_THRESHOLD, 10);
-        long backoff = Math.min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS << shift);
-        state.lockedUntilSec = Math.max(state.lockedUntilSec, nowSec + backoff);
+  private static void recordFailures(List<RateState> states, long nowSec) {
+    runLocked(states, 0, () -> {
+      for (RateState state : states) {
+        state.lastTouchSec = nowSec;
+        state.consecutiveFailures++;
+        if (state.consecutiveFailures >= FAILURE_THRESHOLD) {
+          int shift = Math.min(state.consecutiveFailures - FAILURE_THRESHOLD, 10);
+          long backoff = Math.min(MAX_BACKOFF_SECONDS, BASE_BACKOFF_SECONDS << shift);
+          state.lockedUntilSec = Math.max(state.lockedUntilSec, nowSec + backoff);
+        }
       }
-    }
+      return true;
+    });
   }
 
-  private static void recordSuccess(RateState state) {
-    synchronized (state) {
-      state.consecutiveFailures = 0;
-      state.lockedUntilSec = 0L;
+  private static void recordSuccesses(List<RateState> states) {
+    runLocked(states, 0, () -> {
+      for (RateState state : states) {
+        state.consecutiveFailures = 0;
+        state.lockedUntilSec = 0L;
+      }
+      return true;
+    });
+  }
+
+  private static boolean runLocked(List<RateState> states, int index, BooleanSupplier action) {
+    if (index >= states.size()) {
+      return action.getAsBoolean();
+    }
+    synchronized (states.get(index)) {
+      return runLocked(states, index + 1, action);
     }
   }
 
@@ -310,8 +472,15 @@ final class PlayerSubmissionStore {
   }
 
   private static final class RateState {
+    private final long createdSeq;
     private final Deque<Long> windowTimestamps = new ArrayDeque<>();
     private int consecutiveFailures;
     private long lockedUntilSec;
+    private long lastTouchSec;
+
+    private RateState(long createdSeq, long nowSec) {
+      this.createdSeq = createdSeq;
+      this.lastTouchSec = nowSec;
+    }
   }
 }
