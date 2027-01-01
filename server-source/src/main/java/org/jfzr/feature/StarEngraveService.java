@@ -315,7 +315,7 @@ public final class StarEngraveService {
       throws SQLException {
     String tabClause =
         StockLedgerRows.hasColumn(conn, "character_inventory", "tab")
-            ? " AND (tab = 0 OR equipped = 1)"
+            ? " AND tab = 0"
             : "";
     String sql =
         "SELECT item_id FROM character_inventory "
@@ -348,7 +348,7 @@ public final class StarEngraveService {
     boolean hasEquipPart = TradeModels.columnExists(conn, "ItemInfo", "EquipInfo_EquipPart");
     String predicate;
     if (hasTab && hasEquipPart) {
-      predicate = "(InventoryTab = 'EQUIPMENT_TAB' OR COALESCE(trim(EquipInfo_EquipPart), '') <> '')";
+      predicate = "InventoryTab = 'EQUIPMENT_TAB' AND COALESCE(trim(EquipInfo_EquipPart), '') <> ''";
     } else if (hasTab) {
       predicate = "InventoryTab = 'EQUIPMENT_TAB'";
     } else if (hasEquipPart) {
@@ -478,7 +478,7 @@ public final class StarEngraveService {
     if (take < currentStack) {
       String updateSql =
           "UPDATE character_inventory SET stack_count = stack_count - ? "
-              + "WHERE id = ? AND character_id = ? AND stack_count >= ?";
+              + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?";
       try (PreparedStatement update = conn.prepareStatement(updateSql)) {
         update.setInt(1, take);
         update.setLong(2, rowId);
@@ -491,7 +491,8 @@ public final class StarEngraveService {
       return;
     }
     String deleteSql =
-        "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND stack_count >= ?";
+        "DELETE FROM character_inventory "
+            + "WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count = ?";
     try (PreparedStatement delete = conn.prepareStatement(deleteSql)) {
       delete.setLong(1, rowId);
       delete.setInt(2, characterId);
