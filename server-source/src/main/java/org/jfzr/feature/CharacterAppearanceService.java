@@ -18,6 +18,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import org.jfzr.data.Database;
+import org.jfzr.util.TextSanitizer;
 
 /** Aggregates immutable character appearance views, quick presets, and AOI observer snapshots. */
 public final class CharacterAppearanceService {
@@ -172,7 +173,10 @@ public final class CharacterAppearanceService {
       if (presetId < 0 || presetId >= MAX_PRESETS) {
         throw new IllegalArgumentException("Invalid appearance preset id: " + presetId);
       }
-      if (name == null || name.isBlank() || name.length() > 32) {
+      if (name == null
+          || TextSanitizer.hasDisallowedCodePoint(name)
+          || name.isBlank()
+          || name.length() > 32) {
         throw new IllegalArgumentException("Invalid appearance preset name");
       }
       avatarVisibility = immutableNestedMap(avatarVisibility);
@@ -266,29 +270,26 @@ public final class CharacterAppearanceService {
 
   public List<AppearancePreset> listPresets(Database db, long characterId) {
     validateCharacter(db, characterId);
+    boolean readOnlySnapshot = db.isReadOnlySnapshot();
     try (var conn = db.open()) {
-      if (!hasTable(conn, PRESET_TABLE)) {
-        return List.of();
+      if (!readOnlySnapshot) {
+        conn.setAutoCommit(false);
       }
-      var result = new ArrayList<AppearancePreset>();
-      try (var ps =
-          conn.prepareStatement(
-              "SELECT preset_id,name,avatar_visibility_spec,hidden_equipments_spec"
-                  + " FROM p5_appearance_preset WHERE character_id=? ORDER BY preset_id")) {
-        ps.setLong(1, characterId);
-        try (var rows = ps.executeQuery()) {
-          while (rows.next()) {
-            result.add(
-                new AppearancePreset(
-                    rows.getInt(1),
-                    rows.getString(2),
-                    decodeAvatarVisibility(rows.getString(3)),
-                    decodeHiddenEquipments(rows.getString(4)),
-                    List.of()));
-          }
+      Throwable primary = null;
+      try {
+        requireActiveCharacter(conn, characterId);
+        if (!hasTable(conn, PRESET_TABLE)) {
+          return List.of();
+        }
+        return readPresets(conn, characterId);
+      } catch (Throwable failure) {
+        primary = failure;
+        throw failure;
+      } finally {
+        if (!readOnlySnapshot) {
+          rollbackReadOnly(conn, primary);
         }
       }
-      return List.copyOf(result);
     } catch (SQLException failure) {
       throw new IllegalStateException("List appearance presets", failure);
     }
@@ -299,7 +300,11 @@ public final class CharacterAppearanceService {
     validatePresetId(presetId);
     try (var conn = db.open();
         var txn = new WriteTxn(conn)) {
-      ensurePresetTable(conn);
+      requireActiveCharacter(conn, characterId);
+      if (!hasTable(conn, PRESET_TABLE)) {
+        txn.commit();
+        return false;
+      }
       int deleted;
       try (var ps =
           conn.prepareStatement(
@@ -319,7 +324,11 @@ public final class CharacterAppearanceService {
     validateCharacter(db, characterId);
     try (var conn = db.open();
         var txn = new WriteTxn(conn)) {
-      ensurePresetTable(conn);
+      requireActiveCharacter(conn, characterId);
+      if (!hasTable(conn, PRESET_TABLE)) {
+        txn.commit();
+        return;
+      }
       try (var ps =
           conn.prepareStatement("DELETE FROM p5_appearance_preset WHERE character_id=?")) {
         ps.setLong(1, characterId);
@@ -329,6 +338,29 @@ public final class CharacterAppearanceService {
     } catch (SQLException failure) {
       throw new IllegalStateException("Clear appearance presets", failure);
     }
+  }
+
+  private static List<AppearancePreset> readPresets(Connection conn, long characterId)
+      throws SQLException {
+    var result = new ArrayList<AppearancePreset>();
+    try (var ps =
+        conn.prepareStatement(
+            "SELECT preset_id,name,avatar_visibility_spec,hidden_equipments_spec"
+                + " FROM p5_appearance_preset WHERE character_id=? ORDER BY preset_id")) {
+      ps.setLong(1, characterId);
+      try (var rows = ps.executeQuery()) {
+        while (rows.next()) {
+          result.add(
+              new AppearancePreset(
+                  rows.getInt(1),
+                  rows.getString(2),
+                  decodeAvatarVisibility(rows.getString(3)),
+                  decodeHiddenEquipments(rows.getString(4)),
+                  List.of()));
+        }
+      }
+    }
+    return List.copyOf(result);
   }
 
   private static void validateCharacter(Database db, long characterId) {
@@ -344,7 +376,7 @@ public final class CharacterAppearanceService {
   }
 
   private static String normalizePresetName(String name) {
-    if (name == null) {
+    if (name == null || TextSanitizer.hasDisallowedCodePoint(name)) {
       throw new IllegalArgumentException("Invalid appearance preset name");
     }
     String trimmed = name.trim();

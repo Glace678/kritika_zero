@@ -510,10 +510,13 @@ public final class CharacterAppearanceRegression {
       expectThrows(UnsupportedOperationException.class, () -> snap.hiddenEquipments().put(9, true), "immutable hidden");
 
       // Quick preset save -> mutate -> applyPreset -> restore
+      sql(db, "INSERT INTO game_character VALUES(3,1,'HeroTwo',NULL)");
       var preset0 = service.savePreset(db, 1L, 0, "TownStyle");
       require(preset0.presetId() == 0 && "TownStyle".equals(preset0.name()), "preset saved");
-      require(service.listPresets(db, 1L).size() == 1 && service.listPresets(db, 2L).isEmpty(),
+      require(service.listPresets(db, 1L).size() == 1 && service.listPresets(db, 3L).isEmpty(),
           "character isolated presets");
+      expectThrows(IllegalArgumentException.class, () -> service.listPresets(db, 999L),
+          "unknown character rejected on listPresets");
 
       Phase3Gear.visibility(db, 1L, Map.of(1, Map.of(1, false, 4, true)));
       WearPreferences.setHidden(db, 1L, Map.of(0, false, 2, true));
@@ -667,8 +670,20 @@ public final class CharacterAppearanceRegression {
         require(!rows.next(),
             "soft-deleted character savePreset must not create p5_appearance_preset table");
       }
-      require(service1.listPresets(db, 2L).isEmpty(),
-          "soft-deleted character has no persisted presets after rejected savePreset");
+      expectThrows(IllegalArgumentException.class, () -> service1.listPresets(db, 2L),
+          "soft-deleted character rejected on listPresets");
+      expectThrows(IllegalArgumentException.class, () -> service1.deletePreset(db, 2L, 0),
+          "soft-deleted character rejected on deletePreset");
+      expectThrows(IllegalArgumentException.class, () -> service1.clearPresets(db, 2L),
+          "soft-deleted character rejected on clearPresets");
+      try (var conn = db.open();
+          var ps =
+              conn.prepareStatement(
+                  "SELECT 1 FROM sqlite_master WHERE type='table' AND name='p5_appearance_preset'");
+          var rows = ps.executeQuery()) {
+        require(!rows.next(),
+            "soft-deleted character preset operations must not create p5_appearance_preset table");
+      }
       expectThrows(IllegalArgumentException.class, () -> service1.applyPreset(db, 2L, 0),
           "soft-deleted character rejected on applyPreset");
 
