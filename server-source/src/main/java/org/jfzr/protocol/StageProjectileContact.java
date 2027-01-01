@@ -720,7 +720,7 @@ final class StageProjectileContact {
       }
       if (!exHit && clientSession.characterId() > 0) {
         room.casts.recordAuthoritativeHits(clientSession.characterId(), 1);
-        Phase8GameplayRouter.chargeServerAwakeningGauge(clientSession.characterId(), 10L);
+        Phase8GameplayRouter.chargeServerAwakeningGauge(clientSession, 10L);
       }
     } else if (targetSerial == clientSession.playerSerial()
         && (hpBefore < 0.0 || remainingHealth < hpBefore)) {
@@ -742,6 +742,7 @@ final class StageProjectileContact {
     org.jfzr.practice.zenith.PracticeContacts.delivered(
         clientSession, fromPlayer, skill, now, authoritativeDamage, remainingHealth);
     if (targetSerial == clientSession.playerSerial() && hpBefore != 0 && remainingHealth == 0.0) {
+      Phase8GameplayRouter.clearAwakeningState(clientSession.characterId());
       sendPacket.accept(ReviveCodec.PLAYER_DEAD, ReviveCodec.dead(targetSerial));
     }
     return true;

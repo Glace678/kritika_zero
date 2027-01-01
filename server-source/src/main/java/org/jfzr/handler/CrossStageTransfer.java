@@ -421,6 +421,7 @@ final class CrossStageTransfer {
         session,
         toVillage,
         (sender, reply) -> Phase8GameplayRouter.broadcastToSameStage(game.ctx, sender, reply));
+    Phase8GameplayRouter.onSceneLeave(game.ctx.database(), session, System.currentTimeMillis());
     StageWarpPresence.clearCharacter(game.ctx.database(), session);
     String previousRunId = session.dungeonRunId();
     long previousCharacterId = session.characterId();
