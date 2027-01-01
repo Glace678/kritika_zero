@@ -8,7 +8,11 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.feature.CollectionPassiveService.Entry;
@@ -46,12 +50,68 @@ public final class L013ItemEligibilityValidator {
       long rowId,
       long itemUid,
       String itemId,
+      int tab,
+      int slotIndex,
       int stackCount,
       int equipped,
       int enhanceLevel,
       String expireTime) {}
 
   private L013ItemEligibilityValidator() {}
+
+  public static void verifyPrerequisiteRegistrations(
+      Connection connection, long accountId, Entry entry) throws SQLException {
+    Objects.requireNonNull(connection, "connection");
+    Objects.requireNonNull(entry, "entry");
+    for (String prerequisite : entry.registrations()) {
+      long present =
+          scalar(
+              connection,
+              "SELECT count(*) FROM p4_account_collection"
+                  + " WHERE account_id=? AND category=? AND collection_id=?",
+              accountId,
+              entry.category().name(),
+              prerequisite);
+      if (present != 1L) {
+        throw new ValidationException(
+            "prerequisite_missing",
+            "Prerequisite collection not registered: "
+                + entry.category().name()
+                + ":"
+                + prerequisite);
+      }
+    }
+  }
+
+  public static List<ValidatedSlotItem> validateAllTargets(
+      Connection connection,
+      long characterId,
+      Entry entry,
+      int tab,
+      int slotIndex,
+      int requiredEnhanceLevel)
+      throws SQLException {
+    ValidatedSlotItem primary =
+        validate(connection, characterId, entry, tab, slotIndex, requiredEnhanceLevel);
+    if (entry.targetItems().size() <= 1) {
+      return List.of(primary);
+    }
+    List<ValidatedSlotItem> matched = new ArrayList<>(entry.targetItems().size());
+    matched.add(primary);
+    Set<Long> usedRowIds = new LinkedHashSet<>();
+    usedRowIds.add(primary.rowId());
+    for (String targetItemId : entry.targetItems()) {
+      if (targetItemId.equals(primary.itemId())) {
+        continue;
+      }
+      ValidatedSlotItem companion =
+          findEligibleTargetSlot(
+              connection, characterId, entry, targetItemId, requiredEnhanceLevel, usedRowIds);
+      usedRowIds.add(companion.rowId());
+      matched.add(companion);
+    }
+    return List.copyOf(matched);
+  }
 
   public static ValidatedSlotItem validate(
       Connection connection,
@@ -65,19 +125,78 @@ public final class L013ItemEligibilityValidator {
     Objects.requireNonNull(entry, "entry");
     validateBounds(characterId, tab, slotIndex, entry);
     SlotRow row = loadUniqueSlotRow(connection, characterId, tab, slotIndex);
+    return validateLoadedRow(connection, characterId, entry, row, requiredEnhanceLevel);
+  }
+
+  private static ValidatedSlotItem validateLoadedRow(
+      Connection connection,
+      long characterId,
+      Entry entry,
+      SlotRow row,
+      int requiredEnhanceLevel)
+      throws SQLException {
     verifyBasicItemFields(row, entry, requiredEnhanceLevel);
     verifyNotEquippedInTables(connection, characterId, row.rowId());
     verifyUniqueItemUid(connection, characterId, row.rowId(), row.itemUid());
-    verifyNotEscrowLocked(connection, characterId, row.itemUid(), tab, slotIndex);
+    verifyNotEscrowLocked(connection, characterId, row.itemUid(), row.tab(), row.slotIndex());
     verifyNotExpired(connection, row.expireTime());
     return new ValidatedSlotItem(
         row.rowId(),
         row.itemUid(),
         row.itemId(),
-        tab,
-        slotIndex,
+        row.tab(),
+        row.slotIndex(),
         row.stackCount(),
         row.enhanceLevel());
+  }
+
+  private static ValidatedSlotItem findEligibleTargetSlot(
+      Connection connection,
+      long characterId,
+      Entry entry,
+      String targetItemId,
+      int requiredEnhanceLevel,
+      Set<Long> usedRowIds)
+      throws SQLException {
+    List<SlotRow> candidates = loadCandidateRows(connection, characterId, targetItemId);
+    String lastReason = null;
+    for (SlotRow candidate : candidates) {
+      if (usedRowIds.contains(candidate.rowId())
+          || candidate.tab() < 0
+          || candidate.tab() >= MAX_TAB
+          || candidate.slotIndex() < 0
+          || candidate.slotIndex() >= MAX_SLOT) {
+        continue;
+      }
+      try {
+        return validateLoadedRow(connection, characterId, entry, candidate, requiredEnhanceLevel);
+      } catch (ValidationException ineligible) {
+        lastReason = ineligible.reasonCode();
+      }
+    }
+    String detail = lastReason == null ? "" : " (last=" + lastReason + ")";
+    throw new ValidationException(
+        "missing_target_item",
+        "Missing eligible target item " + targetItemId + " for collection " + entry.id() + detail);
+  }
+
+  private static List<SlotRow> loadCandidateRows(
+      Connection connection, long characterId, String itemId) throws SQLException {
+    String sql =
+        buildSlotSelectClause(connection)
+            + " FROM character_inventory WHERE character_id=? AND item_id=?"
+            + " ORDER BY tab ASC, slot_index ASC, id ASC";
+    List<SlotRow> rows = new ArrayList<>();
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next()) {
+          rows.add(readSlotRow(rs));
+        }
+      }
+    }
+    return rows;
   }
 
   private static void validateBounds(long characterId, int tab, int slotIndex, Entry entry) {
@@ -95,8 +214,7 @@ public final class L013ItemEligibilityValidator {
     }
   }
 
-  private static SlotRow loadUniqueSlotRow(
-      Connection connection, long characterId, int tab, int slotIndex) throws SQLException {
+  private static String buildSlotSelectClause(Connection connection) throws SQLException {
     boolean hasSerialHi =
         TradeModels.columnExists(connection, "character_inventory", "item_serial_hi");
     boolean hasEnhance =
@@ -105,16 +223,37 @@ public final class L013ItemEligibilityValidator {
         TradeModels.columnExists(connection, "character_inventory", "expire_time");
     boolean hasEquipped =
         TradeModels.columnExists(connection, "character_inventory", "equipped");
+    boolean hasTab = TradeModels.columnExists(connection, "character_inventory", "tab");
     String uidExpr = hasSerialHi ? CANONICAL_UID_EXPR : "COALESCE(NULLIF(item_serial,0),id)";
+    return "SELECT id, "
+        + uidExpr
+        + ", item_id, "
+        + (hasTab ? "COALESCE(tab,0)" : "0")
+        + ", slot_index, stack_count, "
+        + (hasEquipped ? "COALESCE(equipped,0)" : "0")
+        + ", "
+        + (hasEnhance ? "COALESCE(enhance_level,0)" : "0")
+        + ", "
+        + (hasExpire ? "expire_time" : "NULL");
+  }
+
+  private static SlotRow readSlotRow(ResultSet rs) throws SQLException {
+    return new SlotRow(
+        rs.getLong(1),
+        rs.getLong(2),
+        rs.getString(3),
+        rs.getInt(4),
+        rs.getInt(5),
+        rs.getInt(6),
+        rs.getInt(7),
+        rs.getInt(8),
+        rs.getString(9));
+  }
+
+  private static SlotRow loadUniqueSlotRow(
+      Connection connection, long characterId, int tab, int slotIndex) throws SQLException {
     String sql =
-        "SELECT id, "
-            + uidExpr
-            + ", item_id, stack_count, "
-            + (hasEquipped ? "COALESCE(equipped,0)" : "0")
-            + ", "
-            + (hasEnhance ? "COALESCE(enhance_level,0)" : "0")
-            + ", "
-            + (hasExpire ? "expire_time" : "NULL")
+        buildSlotSelectClause(connection)
             + " FROM character_inventory WHERE character_id=? AND tab=? AND slot_index=?";
     try (PreparedStatement ps = connection.prepareStatement(sql)) {
       ps.setLong(1, characterId);
@@ -125,15 +264,7 @@ public final class L013ItemEligibilityValidator {
           throw new ValidationException(
               "slot_empty", "No inventory item at tab=" + tab + ", slot=" + slotIndex);
         }
-        SlotRow row =
-            new SlotRow(
-                rs.getLong(1),
-                rs.getLong(2),
-                rs.getString(3),
-                rs.getInt(4),
-                rs.getInt(5),
-                rs.getInt(6),
-                rs.getString(7));
+        SlotRow row = readSlotRow(rs);
         if (rs.next()) {
           throw new ValidationException(
               "ambiguous_slot", "Multiple rows at tab=" + tab + ", slot=" + slotIndex);

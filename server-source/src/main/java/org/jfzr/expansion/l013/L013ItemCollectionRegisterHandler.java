@@ -16,11 +16,13 @@ import org.jfzr.economy.zenith.StockIdentity;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
 import org.jfzr.expansion.l013.L013ItemEligibilityValidator.ValidatedSlotItem;
 import org.jfzr.expansion.l013.L013ItemEligibilityValidator.ValidationException;
+import org.jfzr.feature.BackpackSender;
 import org.jfzr.feature.CollectionPassiveService;
 import org.jfzr.feature.CollectionPassiveService.Category;
 import org.jfzr.feature.CollectionPassiveService.Entry;
 import org.jfzr.feature.EquipmentCollectionSupport.CategoryProgress;
 import org.jfzr.feature.EquipmentCollectionSupport.MilestoneRule;
+import org.jfzr.feature.FeatureDb;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.game.GameContext;
 import org.jfzr.protocol.ActorEquipmentStatusSync;
@@ -37,6 +39,7 @@ import org.slf4j.LoggerFactory;
 public final class L013ItemCollectionRegisterHandler {
   public static final int OPCODE_REQUEST = 0xE990;
   public static final int OPCODE_REPLY = 0x39E2;
+  private static final int OPCODE_SET_ITEM = 60812;
   private static final int MAX_ENVELOPE_BYTES = 4200;
   private static final Logger LOG =
       LoggerFactory.getLogger(L013ItemCollectionRegisterHandler.class);
@@ -59,7 +62,8 @@ public final class L013ItemCollectionRegisterHandler {
       int remainingStack,
       CategoryProgress progress,
       List<String> grantedMilestones,
-      long statusRevision) {
+      long statusRevision,
+      List<ValidatedSlotItem> consumedSlots) {
 
     public Packet toReplyPacket() {
       int status = accepted ? 0 : 1;
@@ -87,10 +91,11 @@ public final class L013ItemCollectionRegisterHandler {
             session.characterId(),
             packet,
             0,
-            List.of(),
+            null,
             Instant.now().getEpochSecond());
     ctx.sendPacket(session, result.toReplyPacket());
     if (result.accepted()) {
+      pushConsumedSlots(ctx, session, result.consumedSlots());
       ActorEquipmentStatusSync.publish(ctx, session);
     }
     return true;
@@ -104,7 +109,7 @@ public final class L013ItemCollectionRegisterHandler {
             characterId,
             inputPacket,
             0,
-            List.of(),
+            null,
             Instant.now().getEpochSecond())
         .toReplyPacket();
   }
@@ -245,17 +250,26 @@ public final class L013ItemCollectionRegisterHandler {
       throws SQLException {
     long accountId = resolveAccountId(connection, characterId);
     requireNotRegistered(connection, accountId, entry);
-    ValidatedSlotItem slotItem =
-        L013ItemEligibilityValidator.validate(
+    L013ItemEligibilityValidator.verifyPrerequisiteRegistrations(connection, accountId, entry);
+    List<ValidatedSlotItem> slots =
+        L013ItemEligibilityValidator.validateAllTargets(
             connection, characterId, entry, request.tab(), request.slotIndex(), requiredEnhance);
-    verifyItemHint(request.itemHint(), slotItem.itemId());
-    int remaining = consumeSlotAndWriteLedger(connection, accountId, characterId, entry, slotItem, nowSec);
+    ValidatedSlotItem primary = slots.getFirst();
+    verifyItemHint(request.itemHint(), primary.itemId());
+    int remaining = consumeSlotsAndWriteLedger(connection, accountId, characterId, entry, slots, nowSec);
     insertAccountCollection(connection, accountId, entry);
     CategoryProgress progress =
         L013CollectionMetadata.computeProgress(connection, resourceRoot, accountId, entry.category());
     List<String> granted =
         L013CollectionMetadata.claimEligibleMilestonesInTxn(
-            connection, accountId, characterId, entry.category(), progress, milestones, nowSec);
+            connection,
+            resourceRoot,
+            accountId,
+            characterId,
+            entry.category(),
+            progress,
+            milestones,
+            nowSec);
     long revision =
         L013CollectionMetadata.bumpAccountStatusRevision(connection, accountId, characterId);
     return new RegisterResult(
@@ -264,11 +278,12 @@ public final class L013ItemCollectionRegisterHandler {
         accountId,
         entry.id(),
         entry.category(),
-        slotItem.itemUid(),
+        primary.itemUid(),
         remaining,
         progress,
         granted,
-        revision);
+        revision,
+        slots);
   }
 
   private static long resolveAccountId(Connection connection, long characterId) throws SQLException {
@@ -276,7 +291,8 @@ public final class L013ItemCollectionRegisterHandler {
       throw new ValidationException("invalid_character", "Invalid character id: " + characterId);
     }
     long accountId =
-        scalar(connection, "SELECT account_id FROM game_character WHERE id=?", characterId);
+        L013CollectionMetadata.scalar(
+            connection, "SELECT account_id FROM game_character WHERE id=?", characterId);
     if (accountId <= 0L) {
       throw new ValidationException("unknown_character", "Character not found: " + characterId);
     }
@@ -286,7 +302,7 @@ public final class L013ItemCollectionRegisterHandler {
   private static void requireNotRegistered(Connection connection, long accountId, Entry entry)
       throws SQLException {
     long existing =
-        scalar(
+        L013CollectionMetadata.scalar(
             connection,
             "SELECT count(*) FROM p4_account_collection"
                 + " WHERE account_id=? AND category=? AND collection_id=?",
@@ -308,37 +324,95 @@ public final class L013ItemCollectionRegisterHandler {
     }
   }
 
-  private static int consumeSlotAndWriteLedger(
+  private static int consumeSlotsAndWriteLedger(
       Connection connection,
       long accountId,
       long characterId,
       Entry entry,
-      ValidatedSlotItem slotItem,
+      List<ValidatedSlotItem> slots,
       long nowSec)
       throws SQLException {
-    int remaining = slotItem.stackCount() - 1;
     boolean useUnifiedLedger =
         UnifiedGameLedgerRepository.enabled()
             && StockIdentity.hasIdentityColumns(connection)
-            && isForeignKeysEnabled(connection);
+            && L013CollectionMetadata.isForeignKeysEnabled(connection);
     UnifiedGameLedgerRepository ledger = null;
     if (useUnifiedLedger) {
       String requestKey =
           "l013:collection:" + accountId + ":" + entry.category().name() + ":" + entry.id();
       ledger = new UnifiedGameLedgerRepository(connection, OPCODE_REQUEST, requestKey);
-      StockIdentity.owned(connection, characterId, slotItem.rowId());
     }
-    applyInventoryConsumption(connection, characterId, slotItem);
-    if (ledger != null) {
-      StockIdentity.assertStack(
-          connection, characterId, slotItem.itemUid(), slotItem.itemId(), remaining);
-      String asset = UnifiedGameLedgerRepository.item(slotItem.itemId());
-      ledger.consume(characterId, "item_collection", asset, slotItem.itemUid(), 1, remaining);
-    } else {
-      L013CollectionMetadata.recordFallbackConsumeLedger(
-          connection, accountId, characterId, entry, slotItem, remaining, nowSec);
+    int primaryRemaining = 0;
+    for (int i = 0; i < slots.size(); i++) {
+      ValidatedSlotItem slotItem = slots.get(i);
+      int remaining = slotItem.stackCount() - 1;
+      if (i == 0) {
+        primaryRemaining = remaining;
+      }
+      if (ledger != null) {
+        StockIdentity.owned(connection, characterId, slotItem.rowId());
+      }
+      applyInventoryConsumption(connection, characterId, slotItem);
+      if (ledger != null) {
+        StockIdentity.assertStack(
+            connection, characterId, slotItem.itemUid(), slotItem.itemId(), remaining);
+        String asset = UnifiedGameLedgerRepository.item(slotItem.itemId());
+        ledger.consume(characterId, "item_collection", asset, slotItem.itemUid(), 1, remaining);
+      } else {
+        L013CollectionMetadata.recordFallbackConsumeLedger(
+            connection, accountId, characterId, entry, slotItem, remaining, nowSec);
+      }
     }
-    return remaining;
+    return primaryRemaining;
+  }
+
+  private static void pushConsumedSlots(
+      GameContext ctx, Session session, List<ValidatedSlotItem> consumedSlots) {
+    if (consumedSlots == null || consumedSlots.isEmpty()) {
+      return;
+    }
+    for (ValidatedSlotItem slot : consumedSlots) {
+      try {
+        ctx.sendPacket(
+            session, buildSlotSyncPacket(ctx.database(), session.characterId(), slot.tab(), slot.slotIndex()));
+      } catch (SQLException ex) {
+        LOG.warn(
+            "[l013] failed pushing SetItem(60812) character={} tab={} slot={}: {}",
+            session.characterId(),
+            slot.tab(),
+            slot.slotIndex(),
+            ex.getMessage());
+      }
+    }
+  }
+
+  private static Packet buildSlotSyncPacket(Database db, long characterId, int tab, int slotIndex)
+      throws SQLException {
+    String sql =
+        "SELECT id, item_row_id, item_id, stack_count, option_choice"
+            + " FROM character_inventory WHERE character_id=? AND slot_index=? AND tab=? AND equipped=0";
+    try (Connection connection = db.open();
+        PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, characterId);
+      ps.setInt(2, slotIndex);
+      ps.setInt(3, tab);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new Packet(OPCODE_SET_ITEM, BackpackSender.buildEmpty(tab, slotIndex));
+        }
+        FeatureDb.InvRow row =
+            new FeatureDb.InvRow(
+                rs.getLong(1),
+                slotIndex,
+                tab,
+                rs.getLong(2),
+                rs.getString(3),
+                rs.getInt(4),
+                false,
+                rs.getString(5));
+        return new Packet(OPCODE_SET_ITEM, BackpackSender.buildCommittedDefinition(connection, row));
+      }
+    }
   }
 
   private static void applyInventoryConsumption(
@@ -354,7 +428,7 @@ public final class L013ItemCollectionRegisterHandler {
               + " AND tab=? AND slot_index=? AND item_id=? AND stack_count=? AND equipped=0";
     }
     int affected =
-        exec(
+        L013CollectionMetadata.exec(
             connection,
             sql,
             slotItem.rowId(),
@@ -371,7 +445,7 @@ public final class L013ItemCollectionRegisterHandler {
   private static void insertAccountCollection(Connection connection, long accountId, Entry entry)
       throws SQLException {
     int inserted =
-        exec(
+        L013CollectionMetadata.exec(
             connection,
             "INSERT INTO p4_account_collection(account_id,category,collection_id) VALUES(?,?,?)",
             accountId,
@@ -382,10 +456,6 @@ public final class L013ItemCollectionRegisterHandler {
     }
   }
 
-  private static boolean isForeignKeysEnabled(Connection connection) throws SQLException {
-    return scalar(connection, "PRAGMA foreign_keys") == 1L;
-  }
-
   private static Packet buildReply(int status, int updateIndex, long collectionHash) {
     return new Packet(
         OPCODE_REPLY,
@@ -393,27 +463,7 @@ public final class L013ItemCollectionRegisterHandler {
   }
 
   private static RegisterResult rejectedResult(String reason, String collectionId) {
-    return new RegisterResult(false, reason, 0L, collectionId, null, 0L, -1, null, List.of(), 0L);
-  }
-
-  private static int exec(Connection connection, String sql, Object... args) throws SQLException {
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      return ps.executeUpdate();
-    }
-  }
-
-  private static long scalar(Connection connection, String sql, Object... args)
-      throws SQLException {
-    try (PreparedStatement ps = connection.prepareStatement(sql)) {
-      for (int i = 0; i < args.length; i++) {
-        ps.setObject(i + 1, args[i]);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next() ? rs.getLong(1) : 0L;
-      }
-    }
+    return new RegisterResult(
+        false, reason, 0L, collectionId, null, 0L, -1, null, List.of(), 0L, List.of());
   }
 }

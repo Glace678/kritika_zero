@@ -196,7 +196,7 @@ if (inputPacket.opcode() == org.jfzr.expansion.l013.L013ItemCollectionRegisterHa
 ```
 
 > 说明：
-> - 上述 2 行代码将 `0xE990`（`RegisterItemCollection`）直接委派给 `L013ItemCollectionRegisterHandler.tryHandle(...)`，完整保留 `(collectionId, category, tab, slot)` 参数，在单事务 `WriteTxn` 内完成精准槽位核验、锁定/强化门槛检查、原子扣减与双分录账本写入、`p4_account_collection` 落盘、里程碑推进与 `p3_status_revision` 递增，提交后显式触发 `CollectionPassiveService.invalidateAccount(accountId)` 并通过 `ActorEquipmentStatusSync.publish(ctx, session)` 即时刷新面板。
+> - 上述 2 行代码将 `0xE990`（`RegisterItemCollection`）直接委派给 `L013ItemCollectionRegisterHandler.tryHandle(...)`，**以 L013 原子扣件处理器替代存量无扣件入口（`EquipmentCollectionSupport` / `Phase9WireEquipmentCollections`）**，不修改存量共享类；完整保留 `(collectionId, category, tab, slot)` 参数，在单事务 `WriteTxn` 内完成前置 `registrations` 核验、全量 `targetItems` 槽位核验、锁定/强化门槛 fail-closed 检查、原子扣减与双分录账本写入、`p4_account_collection` 落盘、服务端权威里程碑推进与账本入账以及 `p3_status_revision` 递增，提交后推送被扣槽位 `SetItem(60812)`、显式触发 `CollectionPassiveService.invalidateAccount(accountId)` 并通过 `ActorEquipmentStatusSync.publish(ctx, session)` 即时刷新面板。
 > - 如需在 `FeatureCommandRouter.bindFeatures(...)` 单独注册 `0xE990` 亦可直接替换为上述 `tryHandle` 委派，保持 `0x39E2` 回包格式与 `0x221A` 面板回推完全兼容。
 
 ## 3. 接线后验收命令
