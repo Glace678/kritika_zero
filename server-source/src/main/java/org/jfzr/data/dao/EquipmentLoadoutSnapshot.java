@@ -27,58 +27,84 @@ final class EquipmentLoadoutSnapshot {
 
   private record CharacterClassInfo(int level, Set<String> allowedCategories) {}
 
+  private record SnapshotRead(EquipmentSnapshot snapshot, long nextExpireEpochMs) {}
+
   static EquipmentSnapshot snapshot(EquipmentDao owner, long snapshotId) {
+    return snapshot(owner, snapshotId, true);
+  }
+
+  static EquipmentSnapshot snapshot(EquipmentDao owner, long snapshotId, boolean allowNormalize) {
     try {
-      EquipmentSnapshot equipmentSnapshot;
-      long nextExpireEpochMs = Long.MAX_VALUE;
-      var stamp = org.jfzr.feature.SoloGuildProgress.catalog(owner.db) == null
-          ? null
-          : org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId);
-      var cached = owner.snapshots.get(snapshotId);
-      if (stamp != null
-          && cached != null
-          && cached.revision() == stamp.sequence()
-          && System.currentTimeMillis() < cached.nextExpireEpochMs()) {
-        return cached.snapshot();
-      }
-
-      try (Connection connection = owner.db.open()) {
-        normalizeIfNeeded(owner, connection, snapshotId);
-        // This is a read-only WAL snapshot. No mutation follows setAutoCommit(false).
-        connection.setAutoCommit(false);
-        if (!EquipmentDefinitionStatus.hasTable(connection, "ItemInfo")) {
-          return snapshotWithoutDefinitions(owner, connection, snapshotId);
-        }
-
-        EquipmentSnapshot emptySnapshot = snapshotWithoutEquipment(owner, connection, snapshotId);
-        if (emptySnapshot != null) {
-          return emptySnapshot;
-        }
-
-        ArrayList currentEntries = new ArrayList();
-        Map lookup = EquipmentSlots.readSlotIndices(connection);
-        StringBuilder textBuilder = new StringBuilder().append(snapshotId);
-
-        nextExpireEpochMs =
-            readEquippedSnapshotRows(owner, connection, snapshotId, currentEntries, textBuilder);
-        connection.commit();
-        byte[] digest = MessageDigest.getInstance("SHA-256").digest(
-            textBuilder.toString().getBytes(StandardCharsets.UTF_8));
-        equipmentSnapshot = new EquipmentSnapshot(
-            snapshotId, currentEntries, HexFormat.of().formatHex(digest), lookup);
-      }
-
-      if (stamp != null && stamp.equals(org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId))) {
-        owner.snapshots.put(
-            snapshotId,
-            new EquipmentDao.CachedGear(stamp.sequence(), equipmentSnapshot, nextExpireEpochMs));
-        if (owner.snapshots.size() > 256) {
-          owner.snapshots.remove(owner.snapshots.keySet().iterator().next());
+      var stamp = allowNormalize && org.jfzr.feature.SoloGuildProgress.catalog(owner.db) != null
+          ? org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId)
+          : null;
+      if (allowNormalize && stamp != null) {
+        var cached = owner.snapshots.get(snapshotId);
+        if (cached != null
+            && cached.revision() == stamp.sequence()
+            && System.currentTimeMillis() < cached.nextExpireEpochMs()) {
+          return cached.snapshot();
         }
       }
-      return equipmentSnapshot;
+
+      SnapshotRead result = readSnapshot(owner, snapshotId, allowNormalize);
+      if (allowNormalize
+          && stamp != null
+          && stamp.equals(org.jfzr.feature.Phase3Gear.revision(owner.db, snapshotId))) {
+        cacheSnapshot(owner, snapshotId, stamp.sequence(), result);
+      }
+      return result.snapshot();
     } catch (Exception failure) {
       throw new IllegalStateException("Read equipment snapshot failed: " + snapshotId, failure);
+    }
+  }
+
+  private static SnapshotRead readSnapshot(
+      EquipmentDao owner, long snapshotId, boolean allowNormalize) throws Exception {
+    try (Connection connection = owner.db.open()) {
+      boolean useReadTxn = allowNormalize && !owner.db.isReadOnlySnapshot();
+      if (allowNormalize) {
+        normalizeIfNeeded(owner, connection, snapshotId);
+      }
+      if (useReadTxn) {
+        // This is a read-only WAL snapshot. No mutation follows setAutoCommit(false).
+        connection.setAutoCommit(false);
+      }
+      if (!EquipmentDefinitionStatus.hasTable(connection, "ItemInfo")) {
+        return new SnapshotRead(
+            snapshotWithoutDefinitions(owner, connection, snapshotId), Long.MAX_VALUE);
+      }
+
+      EquipmentSnapshot emptySnapshot = snapshotWithoutEquipment(owner, connection, snapshotId);
+      if (emptySnapshot != null) {
+        return new SnapshotRead(emptySnapshot, Long.MAX_VALUE);
+      }
+
+      ArrayList currentEntries = new ArrayList();
+      Map lookup = EquipmentSlots.readSlotIndices(connection);
+      StringBuilder textBuilder = new StringBuilder().append(snapshotId);
+
+      long nextExpireEpochMs =
+          readEquippedSnapshotRows(owner, connection, snapshotId, currentEntries, textBuilder);
+      if (useReadTxn) {
+        connection.commit();
+      }
+      byte[] digest = MessageDigest.getInstance("SHA-256").digest(
+          textBuilder.toString().getBytes(StandardCharsets.UTF_8));
+      return new SnapshotRead(
+          new EquipmentSnapshot(
+              snapshotId, currentEntries, HexFormat.of().formatHex(digest), lookup),
+          nextExpireEpochMs);
+    }
+  }
+
+  private static void cacheSnapshot(
+      EquipmentDao owner, long snapshotId, long sequence, SnapshotRead result) {
+    owner.snapshots.put(
+        snapshotId,
+        new EquipmentDao.CachedGear(sequence, result.snapshot(), result.nextExpireEpochMs()));
+    if (owner.snapshots.size() > 256) {
+      owner.snapshots.remove(owner.snapshots.keySet().iterator().next());
     }
   }
 
@@ -352,7 +378,9 @@ final class EquipmentLoadoutSnapshot {
       }
     }
 
-    connection.commit();
+    if (!connection.getAutoCommit()) {
+      connection.commit();
+    }
     return new EquipmentSnapshot(
         snapshotId, List.of(), "empty:" + snapshotId, EquipmentSlots.readSlotIndices(connection));
   }
@@ -365,7 +393,9 @@ final class EquipmentLoadoutSnapshot {
 
       try (ResultSet currentRows = currentFindCharacterEquipment.executeQuery()) {
         if (!currentRows.next()) {
-          connection.commit();
+          if (!connection.getAutoCommit()) {
+            connection.commit();
+          }
           return new EquipmentSnapshot(snapshotId, List.of(), "empty:" + snapshotId,
               EquipmentSlots.readSlotIndices(connection));
         }

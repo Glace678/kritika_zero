@@ -75,7 +75,11 @@ public final class EquipmentDao {
       new java.util.LinkedHashMap<>(32, .75f, true);
 
   public synchronized EquipmentSnapshot snapshot(long snapshotId) {
-    return EquipmentLoadoutSnapshot.snapshot(this, snapshotId);
+    return EquipmentLoadoutSnapshot.snapshot(this, snapshotId, true);
+  }
+
+  synchronized EquipmentSnapshot snapshotReadOnly(long snapshotId) {
+    return EquipmentLoadoutSnapshot.snapshot(this, snapshotId, false);
   }
 
   public Map<String, Float> inventoryBaseStatus(
