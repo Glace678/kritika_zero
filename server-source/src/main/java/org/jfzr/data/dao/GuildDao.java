@@ -16,6 +16,7 @@ import java.util.Objects;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
+import org.jfzr.redteam.guards.L072_GuildSearchGuard;
 
 public final class GuildDao {
   public static final long DEFAULT_SKILL_DURATION_MS = 30L * 24L * 60L * 60L * 1000L;
@@ -204,41 +205,28 @@ public final class GuildDao {
 
   public List<GuildDao.Guild> search(String searchKey, int searchIndex, int inputSearchIndex,
       int localSearchIndex, int searchIndex2) {
-    String searchColumn = switch (searchIndex) {
-      case 1 -> "g.promotion";
-      case 2 -> "COALESCE(ch.name,'')";
-      default -> "g.guild_id";
-    };
+    return searchPublic(searchKey, searchIndex, inputSearchIndex, localSearchIndex, searchIndex2)
+        .stream()
+        .map(GuildDao.SearchResult::guild)
+        .toList();
+  }
+
+  public List<GuildDao.SearchResult> searchPublic(
+      String searchKey, int searchIndex, int minLevel, int maxLevel, int alignType) {
+    String sanitized = L072_GuildSearchGuard.sanitizeSearchTerm(searchKey);
+    String likePattern = L072_GuildSearchGuard.escapeLikePattern(sanitized);
     try (Connection connection = db.open()) {
-      String aliveCh = alivePredicate(db, connection, "ch");
-      String aliveMember = alivePredicate(db, connection, "gc");
-      String countSubquery =
-          "(SELECT count(*) FROM guild_member gm JOIN game_character gc ON gc.id=gm.character_id"
-              + " WHERE gm.guild_id=g.id AND " + aliveMember + ")";
-      String orderBy = switch (searchIndex2) {
-        case 1 -> "g.guild_id DESC";
-        case 2 -> "COALESCE(ch.name,'') ASC";
-        case 3 -> "COALESCE(ch.name,'') DESC";
-        case 4 -> "g.level ASC";
-        case 5 -> "g.level DESC";
-        case 6 -> countSubquery + " ASC";
-        case 7 -> countSubquery + " DESC";
-        default -> "g.guild_id ASC";
-      };
-      String sql =
-          "SELECT g.* FROM game_guild g LEFT JOIN game_character ch"
-              + " ON ch.id=g.master_character_id AND " + aliveCh
-              + " WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
-              + searchColumn + " LIKE ? ORDER BY " + orderBy;
+      String sql = buildSearchSql(db, connection, searchIndex, alignType);
       try (PreparedStatement findGameGuild = connection.prepareStatement(sql)) {
-        findGameGuild.setInt(1, Math.max(0, inputSearchIndex));
-        findGameGuild.setInt(2, localSearchIndex);
-        findGameGuild.setInt(3, localSearchIndex);
-        findGameGuild.setString(4, "%" + Objects.toString(searchKey, "") + "%");
-        var matches = new ArrayList<GuildDao.Guild>();
+        findGameGuild.setInt(1, Math.max(0, minLevel));
+        findGameGuild.setInt(2, maxLevel);
+        findGameGuild.setInt(3, maxLevel);
+        findGameGuild.setString(4, likePattern);
+        findGameGuild.setInt(5, L072_GuildSearchGuard.DEFAULT_SEARCH_LIMIT);
+        var matches = new ArrayList<GuildDao.SearchResult>();
         try (ResultSet rows = findGameGuild.executeQuery()) {
           while (rows.next()) {
-            matches.add(GuildDirectory.read(rows));
+            matches.add(readSearchResult(rows));
           }
         }
         return matches;
@@ -246,6 +234,58 @@ public final class GuildDao {
     } catch (Exception failure) {
       throw new IllegalStateException(failure);
     }
+  }
+
+  private static String buildSearchSql(
+      Database database, Connection connection, int searchIndex, int alignType)
+      throws SQLException {
+    String searchColumn = switch (searchIndex) {
+      case 1 -> "g.promotion";
+      case 2 -> "COALESCE(ch.name,'')";
+      default -> "g.guild_id";
+    };
+    String aliveCh = alivePredicate(database, connection, "ch");
+    String aliveMember = alivePredicate(database, connection, "gc");
+    String orderBy = switch (alignType) {
+      case 1 -> "g.guild_id DESC";
+      case 2 -> "COALESCE(ch.name,'') ASC";
+      case 3 -> "COALESCE(ch.name,'') DESC";
+      case 4 -> "g.level ASC";
+      case 5 -> "g.level DESC";
+      case 6 -> "COALESCE(mc.member_count,0) ASC, g.guild_id ASC";
+      case 7 -> "COALESCE(mc.member_count,0) DESC, g.guild_id ASC";
+      default -> "g.guild_id ASC";
+    };
+    return "SELECT g.id, g.guild_id, g.promotion, g.master_character_id, g.level, g.capacity,"
+        + " g.novice, g.hidden, COALESCE(ch.name,'') AS master_name,"
+        + " COALESCE(mc.member_count,0) AS member_count"
+        + " FROM game_guild g"
+        + " LEFT JOIN game_character ch ON ch.id=g.master_character_id AND " + aliveCh
+        + " LEFT JOIN (SELECT gm.guild_id, COUNT(*) AS member_count FROM guild_member gm"
+        + " JOIN game_character gc ON gc.id=gm.character_id WHERE " + aliveMember
+        + " GROUP BY gm.guild_id) mc ON mc.guild_id=g.id"
+        + " WHERE g.hidden=0 AND g.novice=0 AND g.level>=? AND (?<=0 OR g.level<=?) AND "
+        + searchColumn + " LIKE ? ESCAPE '\\' ORDER BY " + orderBy + " LIMIT ?";
+  }
+
+  private static GuildDao.SearchResult readSearchResult(ResultSet rows) throws SQLException {
+    GuildDao.Guild guild = new GuildDao.Guild(
+        rows.getLong("id"),
+        Objects.toString(rows.getString("guild_id"), ""),
+        Objects.toString(rows.getString("promotion"), ""),
+        rows.getLong("master_character_id"),
+        rows.getInt("level"),
+        rows.getInt("capacity"),
+        rows.getInt("novice") != 0,
+        rows.getInt("hidden") != 0,
+        "",
+        "",
+        "",
+        0L);
+    return new GuildDao.SearchResult(
+        guild,
+        Objects.toString(rows.getString("master_name"), ""),
+        rows.getInt("member_count"));
   }
 
   public record FloatingLabel(String player, String guild, String nickname) {}
@@ -912,6 +952,8 @@ public final class GuildDao {
   public static record Guild(long oid, String id, String promotion, long master, int level,
       int capacity, boolean novice, boolean hidden, String noticeTitle, String noticeContent,
       String noticeWriter, long noticeTime) {}
+
+  public static record SearchResult(GuildDao.Guild guild, String masterName, int memberCount) {}
 
   public static record Member(long character, long guild, String name, int level, String classCode,
       String grade, String title, String memo, long joined, long contribution, long coin,

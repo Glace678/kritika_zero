@@ -15,6 +15,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.CharacterDao;
@@ -26,9 +27,14 @@ import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.QuestCodec;
 import org.jfzr.protocol.RoleBusinessFrames;
 import org.jfzr.pvp.GuildRankStore;
+import org.jfzr.redteam.guards.L072_GuildSearchGuard;
 import org.jfzr.session.Session;
 
 public final class GuildSync {
+  private static final int SEARCH_PACKET_ENVELOPE_BYTES = 12;
+  private static final int PUBLIC_ROW_FIXED_WIRE_BYTES = 36;
+  static final int SEARCH_LIST_BODY_BUDGET =
+      L072_GuildSearchGuard.SAFE_FRAME_BODY_BUDGET - SEARCH_PACKET_ENVELOPE_BYTES;
   private static final Map<Database, GameContext> CONTEXTS =
       Collections.synchronizedMap(new WeakHashMap<>());
 
@@ -96,6 +102,41 @@ public final class GuildSync {
           "Level",
           (long) inputGuild.level());
     }
+  }
+
+  public static Map<String, Object> publicData(GuildDao.SearchResult row) {
+    if (row == null || row.guild() == null) {
+      return publicData(null, null);
+    }
+    GuildDao.Guild guild = row.guild();
+    return m(
+        "OidGuild",
+        guild.oid(),
+        "GuildId",
+        Objects.toString(guild.id(), ""),
+        "Promotion",
+        Objects.toString(guild.promotion(), ""),
+        "GuildMasterId",
+        Objects.toString(row.masterName(), ""),
+        "NumberOfGuildMember",
+        (long) Math.max(0, row.memberCount()),
+        "MaxNumberOfGuildMember",
+        (long) guild.capacity(),
+        "Level",
+        (long) guild.level());
+  }
+
+  public static int estimatePublicDataWireBytes(GuildDao.SearchResult row) {
+    if (row == null || row.guild() == null) {
+      return PUBLIC_ROW_FIXED_WIRE_BYTES;
+    }
+    GuildDao.Guild guild = row.guild();
+    long chars =
+        (long) Objects.toString(guild.id(), "").length()
+            + Objects.toString(guild.promotion(), "").length()
+            + Objects.toString(row.masterName(), "").length();
+    long total = PUBLIC_ROW_FIXED_WIRE_BYTES + chars * 2L;
+    return total > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) total;
   }
 
   public static Map<String, Object> guild(GameContext ctx, GuildDao.Guild inputGuild) {

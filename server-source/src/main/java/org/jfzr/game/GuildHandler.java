@@ -16,6 +16,7 @@ import org.jfzr.protocol.GuildCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.pvp.GuildExpeditionService;
+import org.jfzr.redteam.guards.L072_GuildSearchGuard;
 import org.jfzr.session.Session;
 
 public final class GuildHandler {
@@ -355,13 +356,17 @@ public final class GuildHandler {
   }
 
   private void searchGuilds(Session clientSession, Map<String, Object> lookup) {
+    String sanitizedTerm = L072_GuildSearchGuard.sanitizeSearchTerm(text(lookup, "SearchWord"));
     var matches =
-        this.dao.search(
-            text(lookup, "SearchWord"),
+        this.dao.searchPublic(
+            sanitizedTerm,
             (int) number(lookup, "SearchType"),
             (int) number(lookup, "MinimumLevel"),
             (int) number(lookup, "MaximumLevel"),
             (int) number(lookup, "AlignType"));
+    var capped =
+        L072_GuildSearchGuard.capGuildRowsForFrame(
+            matches, GuildSync::estimatePublicDataWireBytes, GuildSync.SEARCH_LIST_BODY_BUDGET);
     GuildSync.send(ctx,
         clientSession,
         24556,
@@ -369,11 +374,8 @@ public final class GuildHandler {
             "Result",
             0L,
             "GuildList",
-            matches.stream()
-                .map(
-                    value ->
-                        GuildSync.m(
-                            "Value", GuildSync.publicData(ctx, value)))
+            capped.stream()
+                .map(value -> GuildSync.m("Value", GuildSync.publicData(value)))
                 .toList()));
   }
 
