@@ -618,6 +618,11 @@ public final class GuildDiaLedgerAuthorityRegression {
         normalDiaOv);
     check("OK".equals(normalDiaOv.get("Result")),
         "NORMAL member distributes dia after AUTH_MASK_NORMAL grant");
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      GuildExpeditionService.ensureSchema(conn);
+      st.execute("INSERT INTO guild_siege_stats(guild_id, point) VALUES(" + guildId + ", 1000) "
+          + "ON CONFLICT(guild_id) DO UPDATE SET point=1000");
+    }
     Map<String, Object> normalSiegeOv = new LinkedHashMap<>();
     byte[] bidBody = new PacketWriter().u32(101).u32(500).toByteArray();
     GuildExpeditionService.handlePacket(dao, (int) member.id(), null,
