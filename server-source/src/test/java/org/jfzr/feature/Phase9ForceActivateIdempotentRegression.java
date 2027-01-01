@@ -1,7 +1,7 @@
-/* 【模块职责】验证 Phase9ForceCatalog.activate 与 0xD652 原力魔方激活的幂等初始化及防免费重随语义。
+/* 【模块职责】验证 Phase9ForceCatalog.activate 与 0xD652 原力魔方的 locked 幂等/未锁定重随语义及 force-discard CLI 入口。
  * 【上游入口与下游输出】独立命令行回归入口，使用临时 SQLite 与临时 XML 静态目录，不触碰生产库与现有资源。
- * 【线程模型与不变量】覆盖单线程重放与多线程并发首激；已有槽位词条在 locked=0/1 下均禁止覆盖，goldDelta 恒为 0。
- * 【安全修改指南（供人类与轻量 AI 阅读）】变更 Phase9ForceCatalog.activate 或 0xD652 流程后必须重新运行本回归。
+ * 【线程模型与不变量】覆盖单线程与多线程并发激活；locked=1 严格幂等不变，locked=0 允许重随并单行更新 p9_cube_roll，goldDelta 恒为 0。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更 Phase9ForceCatalog.activate、0xD652 或 force-discard 后必须重新运行本回归。
  */
 package org.jfzr.feature;
 
@@ -50,6 +50,7 @@ public final class Phase9ForceActivateIdempotentRegression {
         testDirectActivateIdempotentAndOutOfRange(db, root);
         testWire0xD652UnlockedReplayIdempotent(db, root);
         testConcurrentFirstActivateIdempotent(db, root);
+        testOfflineForceDiscardCli(db, root);
       }
       System.out.println("PASS Phase9ForceActivateIdempotentRegression assertions=" + assertions);
     } finally {
@@ -135,15 +136,24 @@ public final class Phase9ForceActivateIdempotentRegression {
       check(scalar(conn, "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=1 AND slot=0") == 1,
           "首次写入仅存在 1 条槽位记录");
 
-      for (int i = 0; i < 30; i++) {
-        catalog.activate(conn, 1L, 0, false);
-        CubeRoll after = readRoll(conn, 1L, 0);
-        check(initial.equals(after), "未锁定重放 activate 第 " + (i + 1) + " 次词条不得变化");
-      }
       for (int i = 0; i < 5; i++) {
         catalog.activate(conn, 1L, 0, true);
         check(initial.equals(readRoll(conn, 1L, 0)), "锁定重放 activate 词条不得变化");
       }
+
+      boolean rerolled = false;
+      for (int i = 0; i < 30; i++) {
+        catalog.activate(conn, 1L, 0, false);
+        CubeRoll after = readRoll(conn, 1L, 0);
+        check(after != null && !after.name().isEmpty(), "未锁定重随词条名称有效");
+        check(after.value() >= 1.0f && after.value() <= 10000.0f, "未锁定重随数值在配置区间内");
+        check(scalar(conn, "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=1 AND slot=0") == 1,
+            "未锁定重随保持单行记录");
+        if (!initial.equals(after)) {
+          rerolled = true;
+        }
+      }
+      check(rerolled, "未锁定 activate 应允许重新 roll 并更新 p9_cube_roll");
 
       catalog.activate(conn, 1L, 99, false);
       check(scalar(conn, "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=1 AND slot=99") == 0,
@@ -164,21 +174,29 @@ public final class Phase9ForceActivateIdempotentRegression {
     check(Float.compare(firstCube.value(), initial.value()) == 0, "首次 0xD652 回包数值与库一致");
     check(readGold(db, 1L) == goldBefore, "首次 0xD652 不扣减金币");
 
+    for (int i = 0; i < 5; i++) {
+      Phase9ResponseData.Cube lockedReplay = invoke0xD652(game, 1, 1, 1);
+      check(initial.equals(readRoll(db, 1L, 1)), "0xD652 锁定重放库内词条不变");
+      check(lockedReplay.stat().equals(initial.name())
+              && Float.compare(lockedReplay.value(), initial.value()) == 0,
+          "0xD652 锁定重放回包快照不变");
+      check(readGold(db, 1L) == goldBefore, "0xD652 锁定重放 goldDelta 恒为 0");
+    }
+
+    boolean wireRerolled = false;
     for (int i = 0; i < 25; i++) {
       Phase9ResponseData.Cube replayed = invoke0xD652(game, 1, -1, 0);
       CubeRoll current = readRoll(db, 1L, 1);
-      check(initial.equals(current), "0xD652 未锁定重放第 " + (i + 1) + " 次库内词条不变");
-      check(replayed.stat().equals(initial.name())
-              && Float.compare(replayed.value(), initial.value()) == 0,
-          "0xD652 未锁定重放回包快照不变");
-      check(readGold(db, 1L) == goldBefore, "0xD652 未锁定重放 goldDelta 恒为 0");
+      check(current != null && replayed.stat().equals(current.name())
+              && Float.compare(replayed.value(), current.value()) == 0,
+          "0xD652 未锁定重随第 " + (i + 1) + " 次回包快照与库一致");
+      check(current.value() >= 1.0f && current.value() <= 10000.0f, "0xD652 未锁定重随数值在配置区间内");
+      check(readGold(db, 1L) == goldBefore, "0xD652 未锁定重随 goldDelta 恒为 0");
+      if (!initial.equals(current)) {
+        wireRerolled = true;
+      }
     }
-
-    Phase9ResponseData.Cube lockedReplay = invoke0xD652(game, 1, 1, 1);
-    check(initial.equals(readRoll(db, 1L, 1)), "0xD652 锁定重放库内词条不变");
-    check(lockedReplay.stat().equals(initial.name())
-            && Float.compare(lockedReplay.value(), initial.value()) == 0,
-        "0xD652 锁定重放回包快照不变");
+    check(wireRerolled, "0xD652 locked=0 应允许重新 roll 并更新词条");
   }
 
   private static void testConcurrentFirstActivateIdempotent(Database db, String root)
@@ -196,7 +214,7 @@ public final class Phase9ForceActivateIdempotentRegression {
         futures.add(pool.submit(() -> {
           ready.countDown();
           start.await();
-          return invoke0xD652(game, 0, -1, 0);
+          return invoke0xD652(game, 0, 0, 1);
         }));
       }
       ready.await();
@@ -209,17 +227,59 @@ public final class Phase9ForceActivateIdempotentRegression {
         if (persisted == null) {
           persisted = observed;
         } else {
-          check(persisted.equals(observed), "并发首激所有调用方读取到同一份词条快照");
+          check(persisted.equals(observed), "并发锁定首激所有调用方读取到同一份词条快照");
         }
       }
-      check(persisted != null && !persisted.name().isEmpty(), "并发首激成功生成有效词条");
-      check(persisted.equals(readRoll(db, 2L, 0)), "并发首激落库词条与回读快照完全一致");
+      check(persisted != null && !persisted.name().isEmpty(), "并发锁定首激成功生成有效词条");
+      check(persisted.equals(readRoll(db, 2L, 0)), "并发锁定首激落库词条与回读快照完全一致");
       try (Connection conn = db.open()) {
         check(scalar(conn, "SELECT COUNT(*) FROM p9_cube_roll WHERE owner=2 AND slot=0") == 1,
-            "并发首激仅写入 1 条槽位记录");
+            "并发锁定首激仅写入 1 条槽位记录");
       }
     } finally {
       pool.shutdownNow();
+    }
+  }
+
+  private static void testOfflineForceDiscardCli(Database db, String root) throws Exception {
+    var game = new Phase9Endgame(db, 2L, root, Clock.systemUTC());
+    int f1 = (int) OpcodeHash.hash("Force01");
+    int optLow = (int) OpcodeHash.hash("Force01_LOW");
+    int optMid = (int) OpcodeHash.hash("Force01_MIDDLE");
+    game.change(f1, optLow);
+    Phase9Offline.dispatch(game, new String[] {"2", "force-discard", Integer.toString(f1)});
+    try (Connection conn = db.open()) {
+      check(scalar(conn, "SELECT opt FROM p9_force WHERE owner=2 AND k=" + f1) == 0,
+          "force-discard CLI 应清空暂存槽 opt");
+      check(scalar(conn, "SELECT COUNT(*) FROM p9_force_stats WHERE owner=2 AND k=" + f1) == 0,
+          "force-discard CLI 应清理未应用暂存词条");
+    }
+
+    boolean rejectedEmpty = false;
+    try {
+      Phase9Offline.dispatch(game, new String[] {"2", "force-discard", Integer.toString(f1)});
+    } catch (IllegalArgumentException expected) {
+      rejectedEmpty = true;
+    }
+    check(rejectedEmpty, "无暂存词条时 force-discard CLI 应拒绝");
+
+    boolean rejectedMissingArg = false;
+    try {
+      Phase9Offline.dispatch(game, new String[] {"2", "force-discard"});
+    } catch (IllegalArgumentException expected) {
+      rejectedMissingArg = true;
+    }
+    check(rejectedMissingArg, "缺参时 force-discard CLI 应拒绝");
+
+    game.change(f1, optLow);
+    game.save(f1);
+    game.change(f1, optMid);
+    Phase9Offline.dispatch(game, new String[] {"2", "force-discard", Integer.toString(f1)});
+    try (Connection conn = db.open()) {
+      check(scalar(conn, "SELECT saved FROM p9_force WHERE owner=2 AND k=" + f1) == optLow,
+          "force-discard CLI 保留原有已确认词条");
+      check(scalar(conn, "SELECT opt FROM p9_force WHERE owner=2 AND k=" + f1) == 0,
+          "force-discard CLI 清空新暂存词条");
     }
   }
 

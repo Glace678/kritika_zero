@@ -103,11 +103,29 @@ public final class Phase9StatusSyncAndForceKeyRegression {
             Math.abs(statusValue(baseline, "AttackPower") - 100.0) < 1e-6,
             "基线 AttackPower=100.0");
 
+        verifyTownGateBlocksCollectionOutsideVillage(db, ctx, session);
         verifyCollectionValidationAndSync(db, ctx, session);
         verifyForceFullChainAndSaveGuard(db, ctx, session, root.toString());
         verifySoulEquipEnhanceSync(db, ctx, session);
         verifyCardReplyReadOnlyAndDeckSummaryTrigger(db, ctx, session);
       }
+    }
+  }
+
+  private static void verifyTownGateBlocksCollectionOutsideVillage(
+      Database db, GameContext ctx, Session session) throws Exception {
+    session.villageEntry(false);
+    session.actorStatusPublishedRevision(null);
+    try {
+      List<Packet> blockedOut = sendOnline(ctx, session, 0xE990, "Pet1", "Pup", "", "Pup", 1, 0);
+      check(blockedOut.isEmpty(), "villageEntry=false 时 0xE990 被城镇门禁拦截且无回包");
+      check(countStatusBundles(blockedOut) == 0, "villageEntry=false 时 0xE990 不推 0x221A");
+      check(session.actorStatusPublishedRevision() == null, "villageEntry=false 时未调用 publish");
+      check(
+          scalar(db, "SELECT count(*) FROM p4_account_collection WHERE account_id=1") == 0,
+          "villageEntry=false 时 0xE990 不得写入图鉴记录");
+    } finally {
+      session.villageEntry(true);
     }
   }
 
@@ -451,6 +469,7 @@ public final class Phase9StatusSyncAndForceKeyRegression {
     session.characterId(1);
     session.playerSerial(1001);
     session.equipmentSnapshot(new EquipmentSnapshot(1L, List.of(), "equip-0", Map.of()));
+    session.villageEntry(true);
     ctx.sessions().add(session);
     ctx.sessions().claimAccountOwnership(session);
     return session;

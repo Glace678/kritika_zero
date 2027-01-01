@@ -464,6 +464,10 @@ public final class Phase9Offline {
         requireArgs(inputCount, 3);
         game.save(Integer.parseInt(inputCount[2]));
       }
+      case "force-discard" -> {
+        requireArgs(inputCount, 3);
+        game.discardForce(Integer.parseInt(inputCount[2]));
+      }
       case "enhance" -> {
         requireArgs(inputCount, 3);
         System.out.println(game.enhance(Integer.parseInt(inputCount[2])));
