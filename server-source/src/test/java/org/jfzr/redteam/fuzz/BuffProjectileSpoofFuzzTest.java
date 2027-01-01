@@ -40,7 +40,10 @@ public final class BuffProjectileSpoofFuzzTest {
     System.out.println("Case 4 (untrusted position & LoS bypass gate) PASS");
 
     testCase5ConservativeSpecMergeAndConcurrencyFuzz();
-    System.out.println("Case 5 (conservative spec merge & 8-thread 10,000 concurrency fuzz) PASS");
+    System.out.println("Case 5 (max legal envelope merge & 8-thread 10,000 concurrency fuzz) PASS");
+
+    testCaseN3SerialZeroInstantAoeEnvelopeAndCleave();
+    System.out.println("Case N3 (zero_serial reject, zero_speed_aoe, max envelope, melee cleave=3) PASS");
 
     System.out.println("ALL L060 BuffProjectileSpoofFuzzTest CASES PASS");
   }
@@ -59,11 +62,18 @@ public final class BuffProjectileSpoofFuzzTest {
     FlightVerdict hit3 =
         L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
             false, 0, emptySerials, meleeDist, maxMeleeRange, 2);
+    FlightVerdict hit4 =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            false, 0, emptySerials, meleeDist, maxMeleeRange, 3);
 
     assertTrue(hit1.allowed(), "Case 1: first melee fallback hit within range should pass");
-    assertTrue(!hit2.allowed(), "Case 1: second melee fallback hit in 100ms window must be rejected");
-    assertTrue(!hit3.allowed(), "Case 1: third melee fallback hit in 100ms window must be rejected");
+    assertTrue(hit2.allowed(), "Case 1: second melee cleave hit in 100ms window should pass");
+    assertTrue(hit3.allowed(), "Case 1: third melee cleave hit in 100ms window should pass");
+    assertTrue(!hit4.allowed(), "Case 1: fourth melee fallback hit in 100ms window must be rejected");
+    verifyCase1SerialBindingAndCap(meleeDist, maxMeleeRange);
+  }
 
+  private static void verifyCase1SerialBindingAndCap(double meleeDist, double maxMeleeRange) {
     Set<Integer> oversizedSerials = new HashSet<>();
     for (int i = 1; i <= L060_ProjectileFlightGuard.MAX_TRACKED_PROJECTILE_SERIALS + 1; i++) {
       oversizedSerials.add(i);
@@ -74,6 +84,20 @@ public final class BuffProjectileSpoofFuzzTest {
     assertTrue(
         !overflowVerdict.allowed(),
         "Case 1: tracked projectile set exceeding 256 cap must be rejected");
+
+    FlightVerdict overflowZeroSerial =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            true, false, 0, oversizedSerials, meleeDist, maxMeleeRange, 0);
+    assertTrue(
+        !overflowZeroSerial.allowed(),
+        "Case 1: zero projectileSerial must not bypass 256 tracked projectile cap");
+
+    FlightVerdict zeroSerialRanged =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            true, 0, Set.of(1001, 1002), 600.0, maxMeleeRange, 0);
+    assertTrue(
+        !zeroSerialRanged.allowed(),
+        "Case 1: ranged active cast with zero projectileSerial must be rejected");
 
     FlightVerdict forgedSerial =
         L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
@@ -119,9 +143,12 @@ public final class BuffProjectileSpoofFuzzTest {
     FlightVerdict legitHitB =
         L060_ProjectileFlightGuard.verifyAbsoluteFlightTime(
             castStart, castStart + 200 * ONE_MS_NANOS, targetBDistance, speed, tolerance);
-    FlightVerdict zeroSpeedBypass =
+    FlightVerdict zeroSpeedAoe =
         L060_ProjectileFlightGuard.verifyAbsoluteFlightTime(
             castStart, castStart + 10 * ONE_MS_NANOS, targetADistance, 0.0, tolerance);
+    FlightVerdict nanSpeedReject =
+        L060_ProjectileFlightGuard.verifyAbsoluteFlightTime(
+            castStart, castStart + 10 * ONE_MS_NANOS, targetADistance, Double.NaN, tolerance);
 
     assertTrue(!spoofFirstHitA.allowed(), "Case 3: t=+10ms first hit at 1200 units must be rejected");
     assertTrue(
@@ -130,8 +157,9 @@ public final class BuffProjectileSpoofFuzzTest {
     assertTrue(legitHitA.allowed(), "Case 3: t=+1150ms legitimate hit at 1200 units should pass");
     assertTrue(legitHitB.allowed(), "Case 3: t=+200ms legitimate hit at 400 units should pass");
     assertTrue(
-        !zeroSpeedBypass.allowed(),
-        "Case 3: zero-speed projectile on ranged target must be rejected");
+        zeroSpeedAoe.allowed(),
+        "Case 3: zero-speed instant/AoE skill within max range should pass");
+    assertTrue(!nanSpeedReject.allowed(), "Case 3: NaN speed must be rejected");
   }
 
   private static void testCase4UntrustedPositionAndLosBypassGate() {
@@ -151,36 +179,112 @@ public final class BuffProjectileSpoofFuzzTest {
   }
 
   private static void testCase5ConservativeSpecMergeAndConcurrencyFuzz() throws Exception {
+    BoundCastSpec mergedMultiStage =
+        L060_ProjectileFlightGuard.conservativeMergeSpec(
+            1000.0, 2.5, 4, 1400.0, 2400.0, 6.0, 12, 2800.0);
+    assertTrue(
+        mergedMultiStage.speed() == 2400.0,
+        "Case 5: merged speed must take max legal envelope value");
+    assertTrue(
+        mergedMultiStage.lifeTimeSec() == 6.0,
+        "Case 5: merged lifeTimeSec must take max legal envelope value");
+    assertTrue(
+        mergedMultiStage.maxPierce() == 12,
+        "Case 5: merged maxPierce must take max legal envelope value");
+    assertTrue(
+        mergedMultiStage.maxRange() == 2800.0,
+        "Case 5: merged maxRange must take max legal envelope value");
+
     BoundCastSpec mergedNormalAndAbnormal =
         L060_ProjectileFlightGuard.conservativeMergeSpec(
-            1000.0, 2.5, 4, 1400.0, 50_000.0, 999.0, 999, 99_999.0);
+            1000.0, 2.5, 4, 1400.0, 90_000.0, 999.0, 999, 99_999.0);
     assertTrue(
-        mergedNormalAndAbnormal.speed() == 1000.0,
-        "Case 5: merged speed must take smaller positive value");
+        mergedNormalAndAbnormal.speed() == L060_ProjectileFlightGuard.MAX_CONSERVATIVE_SPEED,
+        "Case 5: oversized child speed must clamp to MAX_CONSERVATIVE_SPEED");
     assertTrue(
-        mergedNormalAndAbnormal.lifeTimeSec() == 2.5,
-        "Case 5: abnormal child must not inflate lifeTimeSec");
+        mergedNormalAndAbnormal.lifeTimeSec() == L060_ProjectileFlightGuard.MAX_CAST_LIFETIME_SEC,
+        "Case 5: oversized child lifeTimeSec must clamp to MAX_CAST_LIFETIME_SEC");
     assertTrue(
-        mergedNormalAndAbnormal.maxPierce() == 4,
-        "Case 5: abnormal child must not inflate maxPierce");
+        mergedNormalAndAbnormal.maxPierce() == L060_ProjectileFlightGuard.MAX_CONSERVATIVE_PIERCE,
+        "Case 5: oversized child maxPierce must clamp to MAX_CONSERVATIVE_PIERCE");
     assertTrue(
-        mergedNormalAndAbnormal.maxRange() == 1400.0,
-        "Case 5: abnormal child must not inflate maxRange");
-
-    BoundCastSpec bothOversized =
-        L060_ProjectileFlightGuard.conservativeMergeSpec(
-            100_000.0, 60.0, 500, 20_000.0, 80_000.0, 45.0, 300, 15_000.0);
-    assertTrue(
-        bothOversized.lifeTimeSec() <= L060_ProjectileFlightGuard.MAX_CAST_LIFETIME_SEC,
-        "Case 5: merged lifeTimeSec must respect hard cap");
-    assertTrue(
-        bothOversized.maxPierce() <= L060_ProjectileFlightGuard.MAX_CONSERVATIVE_PIERCE,
-        "Case 5: merged maxPierce must respect hard cap");
-    assertTrue(
-        bothOversized.maxRange() <= L060_ProjectileFlightGuard.MAX_CONSERVATIVE_RANGE,
-        "Case 5: merged maxRange must respect hard cap");
+        mergedNormalAndAbnormal.maxRange() == L060_ProjectileFlightGuard.MAX_CONSERVATIVE_RANGE,
+        "Case 5: oversized child maxRange must clamp to MAX_CONSERVATIVE_RANGE");
 
     runConcurrentFuzz(8, 10_000);
+  }
+
+  private static void testCaseN3SerialZeroInstantAoeEnvelopeAndCleave() {
+    verifyCaseN3ZeroSerialAndCleave();
+    verifyCaseN3ZeroSpeedAoeAndMaxEnvelope();
+  }
+
+  private static void verifyCaseN3ZeroSerialAndCleave() {
+    Set<Integer> activeSerials = Set.of(501, 502);
+    FlightVerdict zeroSerialRanged =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            true, 0, activeSerials, 750.0, 350.0, 0);
+    assertTrue(
+        !zeroSerialRanged.allowed(),
+        "Case N3: zero_serial on ranged skill must return rejected");
+
+    FlightVerdict explicitNonProjectileInstant =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            true, false, 0, activeSerials, 750.0, 350.0, 0);
+    assertTrue(
+        explicitNonProjectileInstant.allowed(),
+        "Case N3: explicit non-projectile instant skill in active cast should pass");
+
+    FlightVerdict melee2ndHit =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            false, 0, Set.of(), 180.0, 350.0, 1);
+    FlightVerdict melee3rdHit =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            false, 0, Set.of(), 180.0, 350.0, 2);
+    FlightVerdict melee4thHit =
+        L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
+            false, 0, Set.of(), 180.0, 350.0, 3);
+    assertTrue(melee2ndHit.allowed(), "Case N3: melee_2nd_hit must be true");
+    assertTrue(melee3rdHit.allowed(), "Case N3: melee_3rd_hit must be true");
+    assertTrue(!melee4thHit.allowed(), "Case N3: melee_4th_hit beyond window cap must be rejected");
+  }
+
+  private static void verifyCaseN3ZeroSpeedAoeAndMaxEnvelope() {
+    long castStart = 200_000_000_000L;
+    long castExpiry = L060_ProjectileFlightGuard.resolveCastExpiryNanos(castStart, 3.0);
+    FlightVerdict zeroSpeedAoe =
+        L060_ProjectileFlightGuard.verifyAbsoluteFlightTime(
+            castStart,
+            castStart + 5 * ONE_MS_NANOS,
+            1200.0,
+            0.0,
+            L060_ProjectileFlightGuard.FLIGHT_LATENCY_TOLERANCE_NANOS);
+    assertTrue(zeroSpeedAoe.allowed(), "Case N3: zero_speed_aoe must be true");
+
+    FlightVerdict aoeContractOk =
+        L060_ProjectileFlightGuard.verifyInstantAoeContact(
+            castStart, castStart + 50 * ONE_MS_NANOS, castExpiry, 1200.0, 1800.0, 2, 8);
+    assertTrue(aoeContractOk.allowed(), "Case N3: instant AoE within range/window/hits should pass");
+    FlightVerdict aoeOutOfRange =
+        L060_ProjectileFlightGuard.verifyInstantAoeContact(
+            castStart, castStart + 50 * ONE_MS_NANOS, castExpiry, 2000.0, 1800.0, 0, 8);
+    assertTrue(!aoeOutOfRange.allowed(), "Case N3: instant AoE beyond maxRange must be rejected");
+    FlightVerdict aoeExpired =
+        L060_ProjectileFlightGuard.verifyInstantAoeContact(
+            castStart, castExpiry + ONE_MS_NANOS, castExpiry, 900.0, 1800.0, 0, 8);
+    assertTrue(!aoeExpired.allowed(), "Case N3: expired instant AoE cast must be rejected");
+    FlightVerdict aoeHitLimit =
+        L060_ProjectileFlightGuard.verifyInstantAoeContact(
+            castStart, castStart + 50 * ONE_MS_NANOS, castExpiry, 900.0, 1800.0, 8, 8);
+    assertTrue(!aoeHitLimit.allowed(), "Case N3: instant AoE exceeding hit cap must be rejected");
+
+    BoundCastSpec mergedEnvelope =
+        L060_ProjectileFlightGuard.conservativeMergeSpec(
+            800.0, 1.5, 2, 900.0, 1800.0, 4.0, 6, 2200.0);
+    assertTrue(mergedEnvelope.speed() == 1800.0, "Case N3: merged speed must take max value");
+    assertTrue(mergedEnvelope.lifeTimeSec() == 4.0, "Case N3: merged lifeTime must take max value");
+    assertTrue(mergedEnvelope.maxPierce() == 6, "Case N3: merged maxPierce must take max value");
+    assertTrue(mergedEnvelope.maxRange() == 2200.0, "Case N3: merged maxRange must take max value");
   }
 
   private static void runConcurrentFuzz(int threads, int totalIterations) throws Exception {
@@ -218,7 +322,12 @@ public final class BuffProjectileSpoofFuzzTest {
   }
 
   private static void verifySingleConcurrentStep(long base, int step, Set<Integer> validSerials) {
-    int serial = (step % 2 == 0) ? 10 : 999;
+    int serial =
+        switch (step % 3) {
+          case 0 -> 10;
+          case 1 -> 999;
+          default -> 0;
+        };
     FlightVerdict binding =
         L060_ProjectileFlightGuard.verifyCastAndProjectileBinding(
             true, serial, validSerials, 500.0, 350.0, 0);
@@ -232,6 +341,15 @@ public final class BuffProjectileSpoofFuzzTest {
             1000.0,
             L060_ProjectileFlightGuard.FLIGHT_LATENCY_TOLERANCE_NANOS);
     assertTrue(!early.allowed(), "Concurrent early ranged hit must be rejected");
+
+    FlightVerdict instantAoe =
+        L060_ProjectileFlightGuard.verifyAbsoluteFlightTime(
+            base,
+            base + 15 * ONE_MS_NANOS,
+            1200.0,
+            0.0,
+            L060_ProjectileFlightGuard.FLIGHT_LATENCY_TOLERANCE_NANOS);
+    assertTrue(instantAoe.allowed(), "Concurrent zero-speed AoE hit should pass");
 
     long expiry = L060_ProjectileFlightGuard.resolveCastExpiryNanos(base, 2.0);
     assertTrue(
