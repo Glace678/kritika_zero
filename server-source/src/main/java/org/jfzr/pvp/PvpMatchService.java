@@ -1118,7 +1118,7 @@ public final class PvpMatchService {
   }
 
   public static String playerChannel(P12WaveStateDao dao, int characterId) {
-    return PvpMatchViews.playerChannel(dao, characterId);
+    return PvpRoomCatalog.playerChannel(dao, characterId);
   }
 
   public static DailyPvpRewardResult dailyPvpProgress(
@@ -1548,7 +1548,7 @@ public final class PvpMatchService {
     } else if (!joinExistingFinalsRoom(conn, seasonId, roomSerial, characterId, safeName, team, now)) {
       return new FinalsRoomJoinResult(false, 1, false, null, null, 0);
     }
-    PvpMatchViews.RoomSnapshot snapshot = PvpMatchViews.loadRoomSnapshot(conn, roomSerial);
+    PvpMatchViews.RoomSnapshot snapshot = PvpRoomCatalog.loadRoomSnapshot(conn, roomSerial);
     PvpMatchStore.TournamentMatch updatedMatch = PvpTournamentStore.findFinalsMatchByRoom(conn, roomSerial);
     return new FinalsRoomJoinResult(true, 0, created, snapshot, updatedMatch, entry.prelimWins());
   }
@@ -1782,7 +1782,7 @@ public final class PvpMatchService {
 
   public static Map<String, Object> decodeRoomReply(
       org.jfzr.protocol.P12BinaryWireCodec.RouteSchema route, byte[] body) {
-    return PvpMatchViews.decodeTypedFields(route.fields(), body);
+    return PvpRoomWire.decodeTypedFields(route.fields(), body);
   }
 
   public static Map<String, Object> decodeS2cPush(int s2cOpcode, byte[] body) {
@@ -1790,6 +1790,6 @@ public final class PvpMatchService {
     if (schema == null) {
       throw new IllegalArgumentException("Unknown S2C opcode: " + s2cOpcode);
     }
-    return PvpMatchViews.decodeTypedFields(schema.fields(), body);
+    return PvpRoomWire.decodeTypedFields(schema.fields(), body);
   }
 }

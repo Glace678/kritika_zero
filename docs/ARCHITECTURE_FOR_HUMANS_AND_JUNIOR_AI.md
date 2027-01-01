@@ -35,6 +35,7 @@ SqliteWriteBatchEngine 管理队列和事务批次，SqliteBatchReaders 管查�
 ResourceXmlText 只识别 BOM 和默认 UTF-8。图鉴保留原前缀/替换语义，战斗表严格解码；StageXml 先识别自己的 UTF-32 和带声明的无 BOM UTF-16，再调用共用 BOM 入口。字段与 DOM 解析仍归各业务模块。
 
 ### CP029：商城时段与真实奖励投递
+竞技读侧按资料分开：PvpMatchViews 保留榜单与公共记录，PvpRoomCatalog 是大厅，PvpSpectatorViews 是旁观，PvpTournamentViews / Queries 是赛事展示和查询，PvpRoomWire 只管格式。邀请名单按在线顺序保留首个合法角色，按当季分批读取积分；未知角色为零，不写入玩家。
 平行迷宫的两种路线只共享 SQLite 账本，不互换奖励公式。外层事务存在时，结算只用自己的保存点；外层取消后以持久收据判断是否已领，不信内存标记。绝对进度和封顶累加是两种操作。
 购买权益只保留正式商店实际使用的四种入口：额度、偏好、交付回调、按时长购买。四者都传当前账号并在原事务内结算。跑碰撞契约用 Phase10GeometryContracts，可单跑 legacy、scene、layout 或无参全跑；原门禁仍分别出具三个回执。
 查积分流水用 CashPointHistory：购买按实际领取时间、返还按入账时间，合并成同一条时间线后才按页截取。不要先截各自的前 200 条，否则老购买的新领取和后续页都会丢。限时活动、入侵货架、折扣券、购买日志和角色权益分别在同名业务类中。

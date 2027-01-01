@@ -147,11 +147,11 @@ final class PvpPacketHandler {
         return null;
       }
       PvpRoomJoinStore.upsertRoomMember(conn, roomSerial, characterId, name, 1, 0, false, 0, now);
-      return PvpMatchViews.loadRoomSnapshot(conn, roomSerial);
+      return PvpRoomCatalog.loadRoomSnapshot(conn, roomSerial);
     });
 
     if (created != null) {
-      PvpMatchViews.populateRoomInfo(created, overrides);
+      PvpRoomWire.populateRoomInfo(created, overrides);
     } else {
       overrides.put("RoomName", finalName);
       overrides.put("RoomSerial", 0);
@@ -182,12 +182,12 @@ final class PvpPacketHandler {
       PvpMatchStore.JoinOutcome outcome = PvpRoomJoinStore.joinRoomDetailed(
           conn, (int) roomNo, characterId, name, password, watch, preferredTeam);
       PvpMatchViews.RoomSnapshot snap = outcome.joined()
-          ? PvpMatchViews.loadRoomSnapshot(conn, (int) roomNo) : null;
+          ? PvpRoomCatalog.loadRoomSnapshot(conn, (int) roomNo) : null;
       return new JoinView(outcome, snap);
     });
 
     if (view.snapshot() != null) {
-      PvpMatchViews.populateRoomInfo(view.snapshot(), overrides);
+      PvpRoomWire.populateRoomInfo(view.snapshot(), overrides);
     } else {
       overrides.put("RoomNumber", roomNo);
     }
@@ -221,7 +221,7 @@ final class PvpPacketHandler {
       }
       boolean ok = PvpRoomControlStore.updateRoomInfo(conn, room, characterId, battleType, mapId,
           fightEndScore, roomName, password, secretOpt, System.currentTimeMillis());
-      return ok ? PvpMatchViews.loadRoomSnapshot(conn, room) : null;
+      return ok ? PvpRoomCatalog.loadRoomSnapshot(conn, room) : null;
     });
 
     if (updated == null) {
@@ -296,7 +296,7 @@ final class PvpPacketHandler {
           conn, room, characterId, name, targetName, System.currentTimeMillis())) {
         return null;
       }
-      return PvpMatchViews.loadRoomSnapshot(conn, room);
+      return PvpRoomCatalog.loadRoomSnapshot(conn, room);
     });
     if (roomSnap == null) {
       overrides.put("InviterId", "");
@@ -442,7 +442,7 @@ final class PvpPacketHandler {
     }
     if (op == PvpMatchService.OP_JOIN_FINALS_ROOM) {
       var res = PvpMatchService.joinTournamentFinalsRoom(dao, season, characterId, name);
-      PvpMatchViews.populateFinalsRoomJoinOverrides(res, name, overrides);
+      PvpTournamentViews.populateFinalsRoomJoinOverrides(res, name, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_PART_REWARD) {
@@ -456,35 +456,35 @@ final class PvpPacketHandler {
   private static boolean handleTournamentQueryOps(
       P12WaveStateDao dao, int season, int characterId, int op, Map<String, Object> overrides) {
     if (op == PvpMatchService.OP_TOURN_PART_INFO) {
-      PvpMatchViews.populateTournamentParticipationInfo(dao, season, characterId, overrides);
+      PvpTournamentViews.populateTournamentParticipationInfo(dao, season, characterId, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_RANK_INFO) {
-      PvpMatchViews.populateTournamentRankingInfo(dao, season, characterId, overrides);
+      PvpTournamentViews.populateTournamentRankingInfo(dao, season, characterId, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_RANK_LIST) {
-      PvpMatchViews.populateTournamentRankingList(dao, season, overrides);
+      PvpTournamentViews.populateTournamentRankingList(dao, season, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_FINALS_INFO) {
-      PvpMatchViews.populateTournamentFinalsInfo(dao, season, overrides);
+      PvpTournamentViews.populateTournamentFinalsInfo(dao, season, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_MATCH_LIST) {
-      PvpMatchViews.populateTournamentMatchList(dao, season, overrides);
+      PvpTournamentViews.populateTournamentMatchList(dao, season, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_FINALS_ROOM) {
-      PvpMatchViews.populateTournamentFinalsRoomInfo(dao, season, characterId, overrides);
+      PvpTournamentViews.populateTournamentFinalsRoomInfo(dao, season, characterId, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_FINAL_IDS) {
-      PvpMatchViews.populateTournamentFinalPlayerIds(dao, season, overrides);
+      PvpTournamentViews.populateTournamentFinalPlayerIds(dao, season, overrides);
       return true;
     }
     if (op == PvpMatchService.OP_TOURN_WINNER) {
-      PvpMatchViews.populateTournamentWinner(dao, season, overrides);
+      PvpTournamentViews.populateTournamentWinner(dao, season, overrides);
       return true;
     }
     return false;
@@ -525,16 +525,16 @@ final class PvpPacketHandler {
     if (op == PvpMatchService.OP_CHANNEL_LIST) {
       BodyCursor c = new BodyCursor(packet.body());
       boolean guildSiege = c.nextBool(false);
-      List<PvpMatchViews.ChannelView> channels = PvpMatchViews.listChannels(dao);
+      List<PvpMatchViews.ChannelView> channels = PvpRoomCatalog.listChannels(dao);
       overrides.put("IsUseForGuildSiege", guildSiege);
-      overrides.put("Channels", PvpMatchViews.encodeChannelList(channels));
+      overrides.put("Channels", PvpRoomWire.encodeChannelList(channels));
       overrides.put("Result", 0);
       return;
     }
     if (op == PvpMatchService.OP_INVITE_PLAYER_LIST) {
-      List<PvpMatchViews.InviteCandidate> candidates = PvpMatchViews.listInvitablePlayers(
+      List<PvpMatchViews.InviteCandidate> candidates = PvpRoomCatalog.listInvitablePlayers(
           dao, characterId, PvpMatchService.onlineSessions());
-      overrides.put("PlayerList", PvpMatchViews.encodeInvitePlayerList(candidates));
+      overrides.put("PlayerList", PvpRoomWire.encodeInvitePlayerList(candidates));
       overrides.put("TotalCount", (long) candidates.size());
       overrides.put("Result", 0);
       return;
@@ -550,7 +550,7 @@ final class PvpPacketHandler {
       return true;
     }
     if (op == PvpMatchService.OP_ENTRY_SHOW) {
-      boolean member = PvpMatchViews.hasActiveRoomMembership(dao, characterId);
+      boolean member = PvpSpectatorViews.hasActiveRoomMembership(dao, characterId);
       overrides.put("Result", member ? 0 : 1);
       return true;
     }
@@ -743,7 +743,7 @@ final class PvpPacketHandler {
   private static void handleSiegeBattleResult(
       P12WaveStateDao dao, Packet packet, Map<String, Object> overrides) {
     int zoneIndex = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : -1;
-    List<PvpMatchViews.SiegeResultRow> rows = PvpMatchViews.siegeBattleResults(dao, zoneIndex);
+    List<PvpMatchViews.SiegeResultRow> rows = PvpSpectatorViews.siegeBattleResults(dao, zoneIndex);
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(rows.size());
     for (PvpMatchViews.SiegeResultRow row : rows) {
       byte[] key = new PacketWriter().u32(row.zoneIndex()).u64(row.guildId()).toByteArray();
@@ -775,7 +775,7 @@ final class PvpPacketHandler {
       P12WaveStateDao dao, int characterId, Packet packet, Map<String, Object> overrides) {
     int requestedRoom = packet.bodyLength() >= 4 ? (int) new PacketReader(packet.body()).u32() : 0;
     PvpMatchViews.WatchRoomSnapshot snap =
-        PvpMatchViews.watchRoomInfo(dao, characterId, requestedRoom);
+        PvpSpectatorViews.watchRoomInfo(dao, characterId, requestedRoom);
     if (!snap.ok()) {
       overrides.put("Result", 1);
       overrides.put("RoomNumber", 0L);
@@ -839,8 +839,8 @@ final class PvpPacketHandler {
     boolean waitingOnly = c.nextBool(false);
     String battleType = c.nextWstr();
     List<PvpMatchViews.RoomListEntry> rooms =
-        PvpMatchViews.listRooms(dao, page, pageSize, waitingOnly, battleType);
-    Packet appending = PvpMatchViews.encodeRoomListAppending(rooms, page == 0);
+        PvpRoomCatalog.listRooms(dao, page, pageSize, waitingOnly, battleType);
+    Packet appending = PvpRoomWire.encodeRoomListAppending(rooms, page == 0);
     pushS2c(session, appending);
   }
 

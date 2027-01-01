@@ -140,7 +140,7 @@ public final class PvpRewardChannelTrialTeamRegression {
           "0x8796 overrides 填齐前序频道与会话字段: " + reqJoinDirect);
 
       // 频道列表同步反映 PVP_CH_4 在线人数，且该玩家创建房间继承 PVP_CH_4
-      List<PvpMatchViews.ChannelView> channels = PvpMatchViews.listChannels(dao);
+      List<PvpMatchViews.ChannelView> channels = PvpRoomCatalog.listChannels(dao);
       PvpMatchViews.ChannelView ch4 = channels.stream()
           .filter(c -> "PVP_CH_4".equals(c.channelId())).findFirst().orElse(null);
       check(ch4 != null && ch4.channelNumber() == 4 && ch4.activePlayers() == 1,

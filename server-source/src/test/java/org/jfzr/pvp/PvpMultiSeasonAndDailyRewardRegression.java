@@ -15,6 +15,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -378,10 +379,20 @@ public final class PvpMultiSeasonAndDailyRewardRegression {
     check(Integer.valueOf(0).equals(inviteOut.get("Result"))
         && Long.valueOf(2L).equals(inviteOut.get("TotalCount")),
         "OP_INVITE_PLAYER_LIST returned 2 candidates: " + inviteOut);
-    var candidates = PvpMatchViews.listInvitablePlayers(dao, 303, List.of(s301, s302, s303));
-    for (var c : candidates) {
-      int expected = c.characterId() == 301 ? s2Champ.rating() : s2Runner.rating();
-      check(c.rating() == expected, "invite candidate uses Season 2 rating: " + c);
+    var lobby = new ArrayList<Session>();
+    lobby.add(s301);
+    for (int id = 1000; id < 1512; id++) {
+      lobby.add(makeSession("lobby-" + id, id, "Guest" + id));
+    }
+    lobby.addAll(List.of(s302, s301, s303));
+    var candidates = PvpRoomCatalog.listInvitablePlayers(dao, 303, lobby);
+    check(candidates.size() == 514, "exclude requester and duplicate across rating pages");
+    check(candidates.getFirst().rating() == s2Champ.rating()
+        && candidates.getLast().rating() == s2Runner.rating(), "both ends use the active season");
+    for (int i = 1; i <= 512; i++) {
+      var guest = candidates.get(i);
+      check(guest.characterId() == 999 + i && guest.rating() == 0 && guest.grade() == 0,
+          "unrated online guest retained in lobby order: " + guest);
     }
 
     // OP_SCORE_BOARD 与 OP_MVP 严格使用 Season 2 胜场与连胜（1/1 而非 Season 1 的 2/2）
