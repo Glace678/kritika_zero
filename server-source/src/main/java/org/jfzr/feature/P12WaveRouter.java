@@ -54,9 +54,9 @@ public final class P12WaveRouter {
   private static final boolean[] REDLINE_TABLE = buildRedlineTable();
   private static final Set<Integer> DIRECT_OWNED_OVERLAP =
       Set.of(
-          0x082F, 0x22E3, 0x327F, 0x4063, 0x4247, 0x4350, 0x6ED8, 0x6FCB,
-          0x77D2, 0x8192, 0x8674, 0x8712, 0xA12B, 0xC01A, 0xC3A1, 0xEA01,
-          0xF0B6, 0x67B6, 0xA84E, 0xFE79);
+          0x082F, 0x22E3, 0x2F1A, 0x327F, 0x4063, 0x4247, 0x4350, 0x67B6,
+          0x6ED8, 0x6FCB, 0x77D2, 0x7B9C, 0x8192, 0x8674, 0x8712, 0x9F50,
+          0xA12B, 0xA84E, 0xC01A, 0xC3A1, 0xD73C, 0xEA01, 0xF0B6, 0xFE79);
 
   private static final Object BATCH_LOCK = new Object();
   private static final ConcurrentHashMap<Database, SqliteWriteBatchEngine> FAST_ENGINES =
@@ -236,7 +236,13 @@ public final class P12WaveRouter {
       Consumer<Packet> replySink,
       P12StockSyncSender.PostCommitSync postSync,
       AtomicReference<AutoBattleRooms.OpponentEndPush> opponentPush) {
-    if (!isEnabled() || database == null || clientSession == null || packet == null) {
+    if (!isEnabled()
+        || database == null
+        || clientSession == null
+        || packet == null
+        || clientSession.isRevoked()
+        || (context != null && !context.sessions().isActiveAccountOwner(clientSession))
+        || (clientSession.gate() != null && clientSession.gate().isOpen())) {
       return false;
     }
     int opcode = packet.opcode();

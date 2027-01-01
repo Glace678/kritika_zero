@@ -9,6 +9,8 @@ import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,7 +31,9 @@ import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Preparation;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher.Target;
 import org.jfzr.handler.OpcodeCatalog.ScenePolicy;
+import org.jfzr.protocol.ClientUplinkTable;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.session.Session;
@@ -68,6 +72,8 @@ public final class SceneExclusionDispatchRegression {
       verifyCrossSceneTransitionsAllowed(ctx, handler, actor);
       verifyRateLimitedSceneWarningLog(ctx, actor);
       verifyBranchRoutersDefenseInDepth(ctx, actor);
+      verifyP12DirectOwnedOverlapAndUplinkTable(routes);
+      verifyDirectEntrySessionGuards(ctx, actor);
       System.out.printf(
           "SCENE_EXCLUSION_DISPATCH PASS townOnly=%d dungeonOnly=%d total=%d%n",
           townOnlyOps.size(), dungeonOnlyOps.size(), townOnlyOps.size() + dungeonOnlyOps.size());
@@ -287,6 +293,230 @@ public final class SceneExclusionDispatchRegression {
     } finally {
       channel.finishAndReleaseAll();
     }
+  }
+
+  private static void verifyP12DirectOwnedOverlapAndUplinkTable(
+      UnifiedOpcodeDispatcher<GameHandler> routes) {
+    int overlapCount = 0;
+    for (int op = 0; op < SPACE; op++) {
+      if (!P12BinaryWireCodec.supportsC2s(op) || P12WaveRouter.isRedlineOpcode(op)) {
+        continue;
+      }
+      boolean isDirect =
+          isDirectTarget(routes.resolve(op, false, false))
+              || isDirectTarget(routes.resolve(op, false, true))
+              || isDirectTarget(routes.resolve(op, true, false))
+              || isDirectTarget(routes.resolve(op, true, true));
+      if (isDirect) {
+        require(
+            P12WaveRouter.isDirectOwnedOverlap(op),
+            "un-yielded UPLINKS/P12 overlap opcode=0x" + Integer.toHexString(op).toUpperCase());
+        overlapCount++;
+      }
+    }
+    require(overlapCount == 24, "expected 24 UPLINKS/P12 overlap opcodes, got " + overlapCount);
+    for (int op : new int[] {0x2F1A, 0x7B9C, 0x9F50, 0xD73C}) {
+      require(
+          P12WaveRouter.isDirectOwnedOverlap(op),
+          "expected DIRECT_OWNED_OVERLAP to include 0x" + Integer.toHexString(op).toUpperCase());
+    }
+    for (int op : new int[] {25998, 26100, 28089}) {
+      require(
+          ClientUplinkTable.disposition(op) == ClientUplinkTable.REPLY,
+          "ClientUplinkTable op=" + op + " must be REPLY(1)");
+    }
+    for (var entry : ClientUplinkTable.all().entrySet()) {
+      int op = entry.getKey();
+      int disposition = (Integer) entry.getValue()[0];
+      var target = routes.resolve(op, true, true);
+      boolean routed =
+          target.preparation() != Preparation.UNREGISTERED
+              && target.preparation() != Preparation.ISOLATED;
+      int expected = routed ? ClientUplinkTable.REPLY : ClientUplinkTable.RECORD;
+      require(
+          disposition == expected,
+          "ClientUplinkTable mismatch op=0x"
+              + Integer.toHexString(op).toUpperCase()
+              + " route="
+              + target.name()
+              + " got="
+              + disposition
+              + " expected="
+              + expected);
+    }
+  }
+
+  private static boolean isDirectTarget(Target<GameHandler> target) {
+    return target != null
+        && target.preparation() != Preparation.ISOLATED
+        && target.preparation() != Preparation.UNREGISTERED
+        && !"binary".equals(target.name())
+        && !"unregistered".equals(target.name());
+  }
+
+  private static void verifyDirectEntrySessionGuards(
+      GameContext ctx, CharacterDao.Character actor) {
+    verifyP12DirectDispatchGuards(ctx, actor);
+    verifyPhase8DeadlySkillModeGuards(ctx, actor);
+    verifyPhase9OnSessionActivatedGuards(ctx, actor);
+  }
+
+  private static void verifyP12DirectDispatchGuards(
+      GameContext ctx, CharacterDao.Character actor) {
+    EmbeddedChannel activeCh = new EmbeddedChannel();
+    EmbeddedChannel revokedCh = new EmbeddedChannel();
+    EmbeddedChannel loadingCh = new EmbeddedChannel();
+    try {
+      Session active = createSession(ctx, activeCh, actor, true);
+      List<Packet> replies = new ArrayList<>();
+      for (int op : new int[] {0x2F1A, 0x7B9C, 0x9F50, 0xD73C}) {
+        replies.clear();
+        require(
+            !P12WaveRouter.dispatch(ctx.database(), active, new Packet(op, new byte[0]), replies::add),
+            "DIRECT_OWNED_OVERLAP op=0x" + Integer.toHexString(op) + " must return false");
+        require(replies.isEmpty(), "DIRECT_OWNED_OVERLAP op must emit 0 replies");
+      }
+      replies.clear();
+      require(
+          P12WaveRouter.dispatch(ctx.database(), active, new Packet(0x244C, new byte[0]), replies::add),
+          "active non-loading session must still dispatch regular P12 binary op 0x244C");
+
+      Session revoked = new Session("p12-direct-revoked", revokedCh, Stage.GAME);
+      revoked.account("scene_excl_fixture");
+      revoked.selectCharacter(actor);
+      revoked.villageEntry(true);
+      revoked.revoke();
+      for (int op : new int[] {0x2F1A, 0x244C}) {
+        replies.clear();
+        require(
+            !P12WaveRouter.dispatch(ctx.database(), revoked, new Packet(op, new byte[0]), replies::add),
+            "revokedSession P12WaveRouter.dispatch op=0x" + Integer.toHexString(op) + " must return false");
+        require(replies.isEmpty(), "revokedSession P12WaveRouter.dispatch must emit 0 replies");
+      }
+
+      Session loading = new Session("p12-direct-loading", loadingCh, Stage.GAME);
+      loading.account("scene_excl_fixture");
+      loading.selectCharacter(actor);
+      loading.villageEntry(true);
+      require(loading.gate().open("p12_direct_loading_test"), "loading gate must open");
+      for (int op : new int[] {0x2F1A, 0x244C}) {
+        replies.clear();
+        require(
+            !P12WaveRouter.dispatch(ctx.database(), loading, new Packet(op, new byte[0]), replies::add),
+            "loadingSession P12WaveRouter.dispatch op=0x" + Integer.toHexString(op) + " must return false");
+        require(replies.isEmpty(), "loadingSession P12WaveRouter.dispatch must emit 0 replies");
+      }
+    } finally {
+      activeCh.finishAndReleaseAll();
+      revokedCh.finishAndReleaseAll();
+      loadingCh.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPhase8DeadlySkillModeGuards(
+      GameContext ctx, CharacterDao.Character actor) {
+    EmbeddedChannel ownerCh = new EmbeddedChannel();
+    EmbeddedChannel revokedCh = new EmbeddedChannel();
+    EmbeddedChannel loadingCh = new EmbeddedChannel();
+    EmbeddedChannel nonOwnerCh = new EmbeddedChannel();
+    EmbeddedChannel noCharCh = new EmbeddedChannel();
+    try {
+      Session owner = createSession(ctx, ownerCh, actor, false);
+      int charId = owner.characterId();
+      Phase8GameplayRouter.setServerAwakeningGauge(
+          charId, Phase8GameplayRouter.SERVER_MAX_AWAKENING_GAUGE);
+      Packet deadlyPacket = buildDeadlySkillModePacket(1001, true);
+
+      Session revoked = new Session("p8-deadly-revoked", revokedCh, Stage.GAME);
+      revoked.account("scene_excl_fixture");
+      revoked.selectCharacter(actor);
+      revoked.revoke();
+      Phase8GameplayRouter.handleDeadlySkillMode(ctx, revoked, deadlyPacket, 1000L);
+      require(drain(revokedCh).isEmpty(), "revoked handleDeadlySkillMode must emit 0 frames");
+
+      Session nonOwner = new Session("p8-deadly-non-owner", nonOwnerCh, Stage.GAME);
+      nonOwner.account("scene_excl_fixture");
+      nonOwner.selectCharacter(actor);
+      Phase8GameplayRouter.handleDeadlySkillMode(ctx, nonOwner, deadlyPacket, 1000L);
+      require(drain(nonOwnerCh).isEmpty(), "non-owner handleDeadlySkillMode must emit 0 frames");
+
+      Session noChar = createSession(ctx, noCharCh, actor, false);
+      noChar.characterId(0);
+      Phase8GameplayRouter.handleDeadlySkillMode(ctx, noChar, deadlyPacket, 1000L);
+      require(drain(noCharCh).isEmpty(), "characterId<=0 handleDeadlySkillMode must emit 0 frames");
+
+      Session loading = createSession(ctx, loadingCh, actor, false);
+      require(loading.gate().open("p8_loading_test"), "loading gate must open");
+      Phase8GameplayRouter.handleDeadlySkillMode(ctx, loading, deadlyPacket, 1000L);
+      require(drain(loadingCh).isEmpty(), "loading handleDeadlySkillMode must emit 0 frames");
+      loading.gate().close(loading, null, "p8_loading_done");
+
+      require(
+          Phase8GameplayRouter.serverAwakeningGauge(charId)
+              == Phase8GameplayRouter.SERVER_MAX_AWAKENING_GAUGE,
+          "guarded handleDeadlySkillMode must not consume awakening gauge");
+      require(drain(ownerCh).isEmpty(), "guarded handleDeadlySkillMode must not broadcast to owner");
+      require(owner.characterId() == charId, "owner session remains intact");
+    } finally {
+      ownerCh.finishAndReleaseAll();
+      revokedCh.finishAndReleaseAll();
+      loadingCh.finishAndReleaseAll();
+      nonOwnerCh.finishAndReleaseAll();
+      noCharCh.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPhase9OnSessionActivatedGuards(
+      GameContext ctx, CharacterDao.Character actor) {
+    EmbeddedChannel ownerCh = new EmbeddedChannel();
+    EmbeddedChannel revokedCh = new EmbeddedChannel();
+    EmbeddedChannel nonOwnerCh = new EmbeddedChannel();
+    try {
+      Session owner = createSession(ctx, ownerCh, actor, true);
+      Session revoked = new Session("p9-act-revoked", revokedCh, Stage.GAME);
+      revoked.account("scene_excl_fixture");
+      revoked.selectCharacter(actor);
+      revoked.revoke();
+      Phase9GameplayRouter.onSessionActivated(ctx, revoked);
+      require(
+          Phase9GameplayRouter.sessionActiveSummary(revoked, actor.id()) == null,
+          "revoked onSessionActivated must not settle session");
+      require(drain(revokedCh).isEmpty(), "revoked onSessionActivated must emit 0 frames");
+
+      Session nonOwner = new Session("p9-act-non-owner", nonOwnerCh, Stage.GAME);
+      nonOwner.account("scene_excl_fixture");
+      nonOwner.selectCharacter(actor);
+      Phase9GameplayRouter.onSessionActivated(ctx, nonOwner);
+      require(
+          Phase9GameplayRouter.sessionActiveSummary(nonOwner, actor.id()) == null,
+          "non-owner onSessionActivated must not settle session");
+      require(drain(nonOwnerCh).isEmpty(), "non-owner onSessionActivated must emit 0 frames");
+
+      // Compatibility: active owner session during initial LoadingGate must still be allowed to settle.
+      require(owner.gate().open("p9_char_select_loading"), "loading gate must open");
+      Phase9GameplayRouter.onSessionActivated(ctx, owner);
+      require(
+          Phase9GameplayRouter.sessionActiveSummary(owner, actor.id()) != null,
+          "active owner onSessionActivated during initial LoadingGate must not be blocked");
+      owner.gate().close(owner, null, "p9_char_select_done");
+    } finally {
+      ownerCh.finishAndReleaseAll();
+      revokedCh.finishAndReleaseAll();
+      nonOwnerCh.finishAndReleaseAll();
+    }
+  }
+
+  private static Packet buildDeadlySkillModePacket(int serial, boolean activated) {
+    ByteBuffer buf = ByteBuffer.allocate(25).order(ByteOrder.LITTLE_ENDIAN);
+    buf.putInt(serial);
+    buf.put((byte) (activated ? 1 : 0));
+    buf.putShort((short) OpcodeHash.hash16("GaugeData"));
+    buf.putShort((short) OpcodeHash.hash16("Apple::GaugeData"));
+    buf.putInt(1000);
+    buf.putInt(0);
+    buf.putInt(1000);
+    buf.putInt(1000);
+    return new Packet(0x4DF6, buf.array());
   }
 
   private static void assertP12DirectRejected(
