@@ -12,6 +12,7 @@ package org.jfzr.admin;
  */
 
 import static org.jfzr.admin.AdminSupport.*;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.sql.*;
 import java.util.*;
@@ -549,6 +550,20 @@ public final class LiveGmOperator {
           null);
       return new BanOutcome(-1L, Set.of());
     }
+    if (nonSuperAdmin) {
+      String protectedIssuer = protectedActiveBanIssuer(connection, user, targetType, targetValue);
+      if (protectedIssuer != null) {
+        appendAudit(
+            connection,
+            user,
+            "ban_denied",
+            targetType + ":" + targetValue,
+            Map.of("active", 1),
+            Map.of("denied", true, "reason", "protected_ban_issuer", "issuer", protectedIssuer),
+            null);
+        return new BanOutcome(-1L, Set.of());
+      }
+    }
     Set<String> protectedAccounts =
         (nonSuperAdmin && "IP".equals(targetType))
             ? GmEnforcementGuards.loadProtectedSuperAdminAccounts(connection)
@@ -563,6 +578,76 @@ public final class LiveGmOperator {
         Map.of("banId", id, "duration", duration, "reason", reason),
         null);
     return new BanOutcome(id, protectedAccounts);
+  }
+
+  private static String protectedActiveBanIssuer(
+      Connection connection, AdminAuth.Login user, String targetType, String targetValue)
+      throws SQLException {
+    FairPlayBanStore.ensureSchema(connection);
+    String type = targetType == null ? "" : targetType.trim().toUpperCase(Locale.ROOT);
+    String val = targetValue == null ? "" : targetValue.trim();
+    if (type.isEmpty() || val.isEmpty()) {
+      return null;
+    }
+    long currentSec = now();
+    if ("IP".equals(type)) {
+      return protectedActiveIpBanIssuer(connection, user, val, currentSec);
+    }
+    var activeBans =
+        rows(
+            connection,
+            "SELECT actor FROM p9_fairplay_bans "
+                + "WHERE active=1 AND target_type=? AND LOWER(target_value)=? "
+                + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC",
+            type,
+            val.toLowerCase(Locale.ROOT),
+            currentSec);
+    for (var row : activeBans) {
+      String issuer = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
+      if (!GmEnforcementGuards.canOperatorUnban(connection, user, issuer)) {
+        return issuer;
+      }
+    }
+    return null;
+  }
+
+  private static String protectedActiveIpBanIssuer(
+      Connection connection, AdminAuth.Login user, String rawIp, long currentSec)
+      throws SQLException {
+    InetAddress targetAddr = GmEnforcementGuards.parseIpLiteral(rawIp);
+    String canonical =
+        targetAddr == null ? rawIp.toLowerCase(Locale.ROOT) : targetAddr.getHostAddress();
+    var activeIpBans =
+        rows(
+            connection,
+            "SELECT target_value, actor FROM p9_fairplay_bans "
+                + "WHERE active=1 AND target_type='IP' "
+                + "AND (expires_at=0 OR expires_at>?) ORDER BY id DESC",
+            currentSec);
+    for (var row : activeIpBans) {
+      String existingVal =
+          row.get("target_value") == null ? "" : String.valueOf(row.get("target_value")).trim();
+      if (!matchesBanIpTarget(existingVal, rawIp, canonical, targetAddr)) {
+        continue;
+      }
+      String issuer = row.get("actor") == null ? "" : String.valueOf(row.get("actor")).trim();
+      if (!GmEnforcementGuards.canOperatorUnban(connection, user, issuer)) {
+        return issuer;
+      }
+    }
+    return null;
+  }
+
+  private static boolean matchesBanIpTarget(
+      String existingVal, String rawTarget, String canonicalTarget, InetAddress targetAddr) {
+    if (existingVal.equalsIgnoreCase(rawTarget) || existingVal.equalsIgnoreCase(canonicalTarget)) {
+      return true;
+    }
+    if (targetAddr == null) {
+      return false;
+    }
+    InetAddress existingAddr = GmEnforcementGuards.parseIpLiteral(existingVal);
+    return existingAddr != null && Arrays.equals(targetAddr.getAddress(), existingAddr.getAddress());
   }
 
   private void recordEnforcementDenial(
