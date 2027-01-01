@@ -99,7 +99,7 @@ public final class SessionManaRegression {
     reject(() -> session.selectCharacter(role(1L + Integer.MAX_VALUE, 31, 1, 1)));
     reject(() -> session.selectCharacter(role(78, 0, 3, 1)));
     reject(() -> session.selectCharacter(role(78, 31, -1, 1)));
-    reject(() -> session.selectCharacter(role(78, 31, CharacterDao.MAX_ROLE_PER_ACCOUNT, 1)));
+    reject(() -> session.selectCharacter(role(78, 31, CharacterDao.MAX_TOTAL_ROLE_SLOTS, 1)));
     reject(() -> session.selectCharacter(role(78, 32, 2, 1)));
     reject(() -> session.sceneMp("foreign", actor, 43));
     reject(() -> session.sceneMp(LOGIN, other, 43));
@@ -161,14 +161,14 @@ public final class SessionManaRegression {
 
   private static void allSeats() {
     Session session = connection();
-    for (int slot = 0; slot < CharacterDao.MAX_ROLE_PER_ACCOUNT; slot++) {
+    for (int slot = 0; slot < CharacterDao.MAX_TOTAL_ROLE_SLOTS; slot++) {
       var role = role(1000 + slot, 11, slot, 1);
       session.selectCharacter(role);
       session.playerSerial(90 + slot);
       checkActive(session, role, -1.0);
       session.combatPlayerMp(4.0 * slot);
     }
-    for (int slot = CharacterDao.MAX_ROLE_PER_ACCOUNT - 1; slot >= 0; slot--) {
+    for (int slot = CharacterDao.MAX_TOTAL_ROLE_SLOTS - 1; slot >= 0; slot--) {
       SessionSelectionSync.reset(session);
       var role = role(1000 + slot, 11, slot, 8);
       session.selectCharacter(role);

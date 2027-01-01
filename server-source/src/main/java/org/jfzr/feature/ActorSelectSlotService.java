@@ -102,6 +102,8 @@ final class ActorSelectSlotService {
       throws SQLException {
     requireSecondPasswordGate(conn, clientSession, accountId);
     requireTableExists(conn, "game_character");
+    int maxSlots = CharacterDao.maxCharacterSlotsInTx(conn, accountId);
+    require(slotA < maxSlots && slotB < maxSlots, "slot index out of bounds");
     Set<Integer> deletedSlots = loadDeletedSlots(conn, accountId);
     require(!deletedSlots.contains(slotA) && !deletedSlots.contains(slotB),
         "target slot occupied by pending-delete character");
@@ -130,11 +132,12 @@ final class ActorSelectSlotService {
       Connection conn, Session clientSession, long accountId, int sortType) throws SQLException {
     requireSecondPasswordGate(conn, clientSession, accountId);
     requireTableExists(conn, "game_character");
+    int maxSlots = CharacterDao.maxCharacterSlotsInTx(conn, accountId);
     Set<Integer> deletedSlots = loadDeletedSlots(conn, accountId);
     List<SlotCharacter> active = new ArrayList<>(loadActiveCharacters(conn, accountId));
     require(!active.isEmpty(), "no active characters to sort");
 
-    List<Integer> targetSlots = availableTargetSlots(deletedSlots, active.size());
+    List<Integer> targetSlots = availableTargetSlots(deletedSlots, active.size(), maxSlots);
     require(targetSlots.size() == active.size(), "insufficient free slots");
 
     active.sort(comparatorFor(sortType));
@@ -163,9 +166,10 @@ final class ActorSelectSlotService {
     };
   }
 
-  private static List<Integer> availableTargetSlots(Set<Integer> deletedSlots, int needed) {
+  private static List<Integer> availableTargetSlots(
+      Set<Integer> deletedSlots, int needed, int maxSlots) {
     List<Integer> free = new ArrayList<>(needed);
-    for (int slot = 0; slot < CharacterDao.MAX_ROLE_PER_ACCOUNT && free.size() < needed; slot++) {
+    for (int slot = 0; slot < maxSlots && free.size() < needed; slot++) {
       if (!deletedSlots.contains(slot)) {
         free.add(slot);
       }
@@ -230,7 +234,7 @@ final class ActorSelectSlotService {
   }
 
   private static boolean isValidSlot(int slot) {
-    return slot >= 0 && slot < CharacterDao.MAX_ROLE_PER_ACCOUNT;
+    return slot >= 0 && slot < CharacterDao.MAX_TOTAL_ROLE_SLOTS;
   }
 
   private static void requireSecondPasswordGate(
