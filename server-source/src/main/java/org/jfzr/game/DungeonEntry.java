@@ -9,11 +9,13 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.Collections;
+import java.util.Locale;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.function.Consumer;
 import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
+import org.jfzr.expansion.l025.L025ParallelMazeEntryGuard;
 import org.jfzr.protocol.ItemHash;
 import org.jfzr.data.dao.VipEffectsDao;
 import org.jfzr.feature.DailyGrants;
@@ -25,6 +27,7 @@ import org.jfzr.protocol.StartStagePacket;
 import org.jfzr.session.Session;
 import org.jfzr.world.stage.ParallelMazeRules;
 import org.jfzr.world.stage.StageEntryResourceTxn;
+import org.jfzr.world.stage.StageReferences;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -181,7 +184,11 @@ public final class DungeonEntry {
       return null;
     }
     var maze = gameContext.stageInfos().catalog().references().maze();
-    var mazeCheck = ParallelMazeRules.verifyEntry(maze, stageId, 0, 0, false, 0L);
+    boolean mazeStageExpected =
+        (maze != null && maze.id().equals(stageId))
+            || L025ParallelMazeEntryGuard.isMazeStageIdentifier(stageId);
+    var mazeCheck = ParallelMazeRules.verifyEntry(
+        maze, stageId, mazeStageExpected, 0, 0, 0, false, 0L);
     if (!mazeCheck.allowed()) {
       reject(gameContext, clientSession, character, 15, mazeCheck.reason());
       return null;
@@ -414,12 +421,46 @@ public final class DungeonEntry {
       GameContext game, Session session, CharacterDao.Character character,
       String stageId, StartStagePacket.Result request) {
     var maze = game.stageInfos().catalog().references().maze();
+    boolean exactMazeStage = maze != null && stageId != null && maze.id().equals(stageId);
+    boolean mazeStageExpected =
+        exactMazeStage || L025ParallelMazeEntryGuard.isMazeStageIdentifier(stageId);
     long combatPower = 0L;
-    if (maze != null && maze.id().equals(stageId)) {
+    int maxUnlockedStep = 0;
+    if (exactMazeStage) {
       combatPower = serverCombatPower(game, session, character);
+      maxUnlockedStep = resolveMaxUnlockedMazeStep(game, character.id(), maze);
     }
     return ParallelMazeRules.verifyEntry(
-        maze, stageId, request.parallelMazeStep(), request.affixLevel(), request.intrusionItem(), combatPower);
+        maze,
+        stageId,
+        mazeStageExpected,
+        maxUnlockedStep,
+        request.parallelMazeStep(),
+        request.affixLevel(),
+        request.intrusionItem(),
+        combatPower);
+  }
+
+  private static int resolveMaxUnlockedMazeStep(
+      GameContext game, long characterId, StageReferences.Maze maze) {
+    int persistedMaxClear;
+    try {
+      persistedMaxClear = L025ParallelMazeEntryGuard.readMaxClearStep(game.database(), characterId);
+    } catch (SQLException failure) {
+      if (!isMissingTable(failure)) {
+        log.warn("[dungeon-entry] maze progress read failed char={}: {}", characterId, failure.getMessage());
+        return 0;
+      }
+      persistedMaxClear = 0;
+    }
+    int initialStep = ParallelMazeRules.initialUnlockedStep(maze);
+    int allowedStep = L025ParallelMazeEntryGuard.maxAllowedStep(maze.rules(), persistedMaxClear);
+    return Math.max(initialStep, allowedStep);
+  }
+
+  private static boolean isMissingTable(SQLException failure) {
+    String message = failure.getMessage();
+    return message != null && message.toLowerCase(Locale.ROOT).contains("no such table");
   }
 
   private static long serverCombatPower(
