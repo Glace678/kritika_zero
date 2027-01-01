@@ -9,17 +9,20 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 OPS_DR_DIR = Path(__file__).resolve().parent
 if str(OPS_DR_DIR) not in sys.path:
     sys.path.insert(0, str(OPS_DR_DIR))
 
 import l125_snapshot_dr_drill as drill
+import l125_snapshot_dr_drill_pr1509 as pr1509
 
 
 class TestL125SnapshotDrDrill(unittest.TestCase):
@@ -177,6 +180,94 @@ class TestL125SnapshotDrDrill(unittest.TestCase):
             self.assertEqual(payload["integrity_check"], "ok")
             self.assertEqual(payload["foreign_key_violations"], 0)
             self.assertEqual(payload["torn_transfers"], 0)
+
+
+class TestL125SnapshotDrDrillPr1509(unittest.TestCase):
+    """覆盖 PR1509 演练脚本的受保护目录护栏、全链路恢复计时与真实 WAL/位翻转故障注入。"""
+
+    def _prepare_small_snapshot(self, work_dir: Path) -> tuple[Path, str]:
+        live_db = work_dir / "live.db"
+        snapshot_db = work_dir / "hot_snapshot.db"
+        pr1509.init_live_database(live_db, target_size_bytes=0)
+        pr1509.perform_online_hot_backup(live_db, snapshot_db)
+        return snapshot_db, pr1509.sha256_file(snapshot_db)
+
+    def test_pr1509_rejects_protected_work_dirs(self) -> None:
+        """PR1509 CLI --work-dir 指向仓库根目录或受保护路径时必须抛出 ValueError。"""
+        with tempfile.TemporaryDirectory(prefix="l125_pr1509_guard_") as tmp_dir:
+            report_path = Path(tmp_dir) / "report.json"
+            protected_candidates = (
+                pr1509.REPO_ROOT,
+                pr1509.REPO_ROOT / "app",
+                pr1509.REPO_ROOT / "app" / "data",
+                pr1509.REPO_ROOT / "server-source",
+                pr1509.REPO_ROOT / "resource-minimal",
+                pr1509.REPO_ROOT / "docs",
+            )
+            for candidate in protected_candidates:
+                with self.subTest(path=str(candidate)):
+                    with self.assertRaises(ValueError):
+                        pr1509.main(["--work-dir", str(candidate), "--report", str(report_path)])
+
+    def test_pr1509_restore_snapshot_timings_fsync_and_cleanup(self) -> None:
+        """验证 restore_snapshot 全链路计时包含 SHA-256 验真、fsync 落盘与完整性校验，失败时清理临时文件。"""
+        with tempfile.TemporaryDirectory(prefix="l125_pr1509_restore_") as tmp_dir:
+            work_dir = Path(tmp_dir)
+            snapshot_db, snap_sha = self._prepare_small_snapshot(work_dir)
+            target_db = work_dir / "restored.db"
+
+            with mock.patch.object(pr1509.os, "fsync", wraps=os.fsync) as mock_fsync:
+                timings = pr1509.restore_snapshot(snapshot_db, target_db, expected_sha256=snap_sha)
+
+            self.assertEqual(mock_fsync.call_count, 1)
+            for key in ("sha256_verify_ms", "copy_fsync_ms", "integrity_check_ms", "python_restore_ms"):
+                self.assertIn(key, timings)
+                self.assertGreaterEqual(timings[key], 0.0)
+            self.assertGreaterEqual(
+                timings["python_restore_ms"] + 0.05,
+                timings["sha256_verify_ms"] + timings["copy_fsync_ms"] + timings["integrity_check_ms"],
+            )
+            self.assertEqual(pr1509.sha256_file(target_db), snap_sha)
+            self.assertFalse((work_dir / "restored.db.restore_tmp").exists())
+
+            with self.assertRaises(ValueError):
+                pr1509.restore_snapshot(snapshot_db, target_db, expected_sha256="0" * 64)
+
+            with mock.patch.object(pr1509.os, "fsync", side_effect=OSError("simulated fsync error")):
+                with self.assertRaises(OSError):
+                    pr1509.restore_snapshot(snapshot_db, target_db, expected_sha256=snap_sha)
+            self.assertFalse((work_dir / "restored.db.restore_tmp").exists())
+
+    def test_pr1509_wal_corrupted_and_bitflip_fallback(self) -> None:
+        """验证 WAL 损坏前断言必检出未检查点丢数，且 1 字节位翻转脏快照被拒并降级至上一健康快照。"""
+        with tempfile.TemporaryDirectory(prefix="l125_pr1509_faults_") as tmp_dir:
+            work_dir = Path(tmp_dir)
+            snapshot_db, snap_sha = self._prepare_small_snapshot(work_dir)
+            restored_db, final_timings, chain = pr1509.run_fault_scenarios(snapshot_db, snap_sha, work_dir)
+
+            scenarios = {item["scenario"]: item for item in chain}
+            self.assertEqual(
+                list(scenarios.keys()),
+                ["db_deleted", "header_corrupted", "wal_corrupted", "snapshot_bitflip_fallback", "logical_wipe"],
+            )
+            self.assertTrue(scenarios["wal_corrupted"]["fault_detected"])
+            self.assertEqual(
+                scenarios["snapshot_bitflip_fallback"]["rejected_snapshots"],
+                ["hot_snapshot_bitflip.db"],
+            )
+            self.assertEqual(scenarios["snapshot_bitflip_fallback"]["selected_snapshot"], snapshot_db.name)
+            self.assertEqual(pr1509.sha256_file(restored_db), snap_sha)
+            self.assertGreaterEqual(final_timings["python_restore_ms"], 0.0)
+
+            dirty_only = work_dir / "dirty_only.db"
+            dirty_only.write_bytes(snapshot_db.read_bytes())
+            with dirty_only.open("r+b") as handle:
+                handle.seek(dirty_only.stat().st_size // 2)
+                orig = handle.read(1)
+                handle.seek(dirty_only.stat().st_size // 2)
+                handle.write(bytes([orig[0] ^ 0x01]))
+            with self.assertRaises(RuntimeError):
+                pr1509.restore_with_fallback([(dirty_only, snap_sha)], restored_db)
 
 
 if __name__ == "__main__":

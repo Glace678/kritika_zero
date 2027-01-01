@@ -18,6 +18,11 @@ import threading
 import time
 from pathlib import Path
 
+try:
+    from l125_snapshot_dr_drill import validate_sandbox_work_dir
+except ImportError:
+    from tools.ops_dr.l125_snapshot_dr_drill import validate_sandbox_work_dir
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_SQL = REPO_ROOT / "server-source" / "src" / "main" / "resources" / "schema.sql"
 CONTRACT_TEST_SRC = (
@@ -308,38 +313,181 @@ def extract_pitr_baseline(snapshot_path: Path, snapshot_sha: str) -> dict:
     }
 
 
-def restore_snapshot(snapshot_path: Path, target_path: Path) -> float:
-    for suffix in ("-wal", "-shm"):
-        sidecar = Path(str(target_path) + suffix)
+def _remove_sidecars(db_path: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{db_path}{suffix}")
         if sidecar.exists():
             sidecar.unlink()
+
+
+def _query_ledger_and_gold(db_path: Path) -> tuple[int, int, int]:
+    conn = sqlite3.connect(db_path, timeout=5.0)
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        row_count, ledger_sum = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM dr_gold_ledger"
+        ).fetchone()
+        total_gold = conn.execute("SELECT COALESCE(SUM(gold), 0) FROM game_character").fetchone()[0]
+        return int(row_count), int(ledger_sum), int(total_gold)
+    finally:
+        conn.close()
+
+
+def restore_snapshot(
+    snapshot_path: Path, target_path: Path, expected_sha256: str | None = None
+) -> dict[str, float]:
+    t_total = time.perf_counter()
     t0 = time.perf_counter()
-    shutil.copyfile(snapshot_path, target_path)
-    return round((time.perf_counter() - t0) * 1000.0, 2)
+    actual_sha = sha256_file(snapshot_path)
+    if expected_sha256 is not None and actual_sha != expected_sha256:
+        raise ValueError(f"快照 SHA-256 校验失败: expected={expected_sha256}, actual={actual_sha}")
+    sha256_verify_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    t1 = time.perf_counter()
+    tmp_path = target_path.parent / f"{target_path.name}.restore_tmp"
+    try:
+        shutil.copyfile(snapshot_path, tmp_path)
+        with tmp_path.open("rb+") as handle:
+            handle.flush()
+            os.fsync(handle.fileno())
+        _remove_sidecars(target_path)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    copy_fsync_ms = round((time.perf_counter() - t1) * 1000.0, 2)
+
+    t2 = time.perf_counter()
+    if not verify_integrity(target_path):
+        raise RuntimeError(f"恢复后完整性校验失败: {target_path}")
+    integrity_check_ms = round((time.perf_counter() - t2) * 1000.0, 2)
+
+    return {
+        "sha256_verify_ms": sha256_verify_ms,
+        "copy_fsync_ms": copy_fsync_ms,
+        "integrity_check_ms": integrity_check_ms,
+        "python_restore_ms": round((time.perf_counter() - t_total) * 1000.0, 2),
+    }
 
 
-def run_fault_scenarios(snapshot_path: Path, snapshot_sha: str, work_dir: Path) -> tuple[Path, float, list[dict]]:
+def restore_with_fallback(
+    candidates: list[tuple[Path, str]], target_path: Path
+) -> tuple[Path, dict[str, float], list[str]]:
+    rejected: list[str] = []
+    for snap_path, expected_sha in candidates:
+        try:
+            timings = restore_snapshot(snap_path, target_path, expected_sha256=expected_sha)
+            return snap_path, timings, rejected
+        except (ValueError, RuntimeError):
+            rejected.append(snap_path.name)
+    raise RuntimeError(f"所有候选快照均被健康闸门拒绝: {rejected}")
+
+
+def _scenario_entry(name: str, timings: dict[str, float], **extra: object) -> dict:
+    entry = {
+        "scenario": name,
+        "restore_ms": timings["python_restore_ms"],
+        "sha256_verify_ms": timings["sha256_verify_ms"],
+        "copy_fsync_ms": timings["copy_fsync_ms"],
+        "integrity_check_ms": timings["integrity_check_ms"],
+        "passed": True,
+    }
+    entry.update(extra)
+    return entry
+
+
+def _run_wal_corrupted_scenario(target: Path, work_dir: Path) -> dict:
+    wal_baseline_snap = work_dir / "wal_baseline_snapshot.db"
+    bare_main_path = work_dir / "wal_bare_main.db"
+    conn = sqlite3.connect(target)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for idx in range(1, 6):
+            conn.execute("UPDATE game_character SET gold = gold + 1000 WHERE id = 1")
+            conn.execute(
+                "INSERT INTO dr_gold_ledger(from_character_id, to_character_id, amount, tx_ref) VALUES(2, 1, 1000, ?)",
+                (f"wal_fault_tx_{idx}",),
+            )
+        conn.commit()
+        wal_path = Path(f"{target}-wal")
+        assert wal_path.is_file() and wal_path.stat().st_size > 256, "未生成有效的未检查点 WAL 帧"
+        perform_online_hot_backup(target, wal_baseline_snap)
+        shutil.copyfile(target, bare_main_path)
+        raw_wal = wal_path.read_bytes()
+    finally:
+        conn.close()
+
+    try:
+        expected_metrics = _query_ledger_and_gold(wal_baseline_snap)
+        wal_snap_sha = sha256_file(wal_baseline_snap)
+        _remove_sidecars(target)
+        os.replace(bare_main_path, target)
+        corrupt_wal = bytearray(raw_wal)
+        corrupt_wal[32:256] = bytes((b ^ 0xA5) for b in corrupt_wal[32:256])
+        Path(f"{target}-wal").write_bytes(corrupt_wal)
+
+        corrupted_metrics = _query_ledger_and_gold(target)
+        assert corrupted_metrics[0] < expected_metrics[0], f"WAL 损坏未检出账本丢行: {corrupted_metrics} vs {expected_metrics}"
+        assert corrupted_metrics[2] != expected_metrics[2], f"WAL 损坏未检出金币失配: {corrupted_metrics} vs {expected_metrics}"
+
+        timings = restore_snapshot(wal_baseline_snap, target, expected_sha256=wal_snap_sha)
+        assert sha256_file(target) == wal_snap_sha
+        assert _query_ledger_and_gold(target) == expected_metrics
+        return _scenario_entry("wal_corrupted", timings, fault_detected=True)
+    finally:
+        wal_baseline_snap.unlink(missing_ok=True)
+        bare_main_path.unlink(missing_ok=True)
+
+
+def _run_bitflip_fallback_scenario(
+    snapshot_path: Path, snapshot_sha: str, target: Path, work_dir: Path
+) -> dict:
+    dirty_snapshot = work_dir / "hot_snapshot_bitflip.db"
+    shutil.copyfile(snapshot_path, dirty_snapshot)
+    try:
+        with dirty_snapshot.open("r+b") as handle:
+            flip_offset = dirty_snapshot.stat().st_size // 2
+            handle.seek(flip_offset)
+            orig_byte = handle.read(1)
+            handle.seek(flip_offset)
+            handle.write(bytes([orig_byte[0] ^ 0x01]))
+        selected, timings, rejected = restore_with_fallback(
+            [(dirty_snapshot, snapshot_sha), (snapshot_path, snapshot_sha)], target
+        )
+        assert rejected == [dirty_snapshot.name], f"脏快照未被 SHA-256 闸门拒绝: {rejected}"
+        assert selected == snapshot_path, f"未降级至上一健康快照: {selected}"
+        assert sha256_file(target) == snapshot_sha
+        return _scenario_entry(
+            "snapshot_bitflip_fallback", timings, rejected_snapshots=rejected, selected_snapshot=selected.name
+        )
+    finally:
+        dirty_snapshot.unlink(missing_ok=True)
+
+
+def run_fault_scenarios(
+    snapshot_path: Path, snapshot_sha: str, work_dir: Path
+) -> tuple[Path, dict[str, float], list[dict]]:
     chain: list[dict] = []
     target = work_dir / "restored.db"
 
     shutil.copyfile(snapshot_path, target)
     target.unlink()
-    ms1 = restore_snapshot(snapshot_path, target)
-    assert verify_integrity(target) and sha256_file(target) == snapshot_sha
-    chain.append({"scenario": "db_deleted", "restore_ms": ms1, "passed": True})
+    t1 = restore_snapshot(snapshot_path, target, expected_sha256=snapshot_sha)
+    assert sha256_file(target) == snapshot_sha
+    chain.append(_scenario_entry("db_deleted", t1))
 
     with target.open("r+b") as handle:
         handle.seek(0)
         handle.write(b"\xff" * 4096)
     assert not verify_integrity(target)
-    ms2 = restore_snapshot(snapshot_path, target)
-    assert verify_integrity(target) and sha256_file(target) == snapshot_sha
-    chain.append({"scenario": "header_corrupted", "restore_ms": ms2, "passed": True})
+    t2 = restore_snapshot(snapshot_path, target, expected_sha256=snapshot_sha)
+    assert sha256_file(target) == snapshot_sha
+    chain.append(_scenario_entry("header_corrupted", t2))
 
-    Path(str(target) + "-wal").write_bytes(b"\xde\xad\xbe\xef" * 1024)
-    ms3 = restore_snapshot(snapshot_path, target)
-    assert verify_integrity(target) and sha256_file(target) == snapshot_sha
-    chain.append({"scenario": "wal_corrupted", "restore_ms": ms3, "passed": True})
+    chain.append(_run_wal_corrupted_scenario(target, work_dir))
+    chain.append(_run_bitflip_fallback_scenario(snapshot_path, snapshot_sha, target, work_dir))
 
     conn = sqlite3.connect(target)
     try:
@@ -349,10 +497,10 @@ def run_fault_scenarios(snapshot_path: Path, snapshot_sha: str, work_dir: Path) 
     finally:
         conn.close()
     assert sha256_file(target) != snapshot_sha
-    final_restore_ms = restore_snapshot(snapshot_path, target)
-    assert verify_integrity(target) and sha256_file(target) == snapshot_sha
-    chain.append({"scenario": "logical_wipe", "restore_ms": final_restore_ms, "passed": True})
-    return target, final_restore_ms, chain
+    final_timings = restore_snapshot(snapshot_path, target, expected_sha256=snapshot_sha)
+    assert sha256_file(target) == snapshot_sha
+    chain.append(_scenario_entry("logical_wipe", final_timings))
+    return target, final_timings, chain
 
 
 def ensure_java_artifacts(build_dir: Path, test_classes: Path) -> Path:
@@ -390,7 +538,7 @@ def invoke_java_contract_test(
     )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="L125 50 MB SQLite 灾备全链路演练与 Java 21 契约校验")
     parser.add_argument("--mode", default="full", choices=["full"])
     parser.add_argument("--target-size-mb", type=int, default=50)
@@ -399,16 +547,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-rto-ms", type=int, default=5000)
     parser.add_argument("--build-dir", default="/tmp/l125-build")
     parser.add_argument("--test-classes", default="/tmp/l125-test-classes")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> None:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    auto_temp = not args.work_dir
+    raw_work_dir = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="l125-drill-"))
+    work_dir = validate_sandbox_work_dir(raw_work_dir)
     report_path = Path(args.report).resolve()
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    auto_temp = not args.work_dir
-    work_dir = Path(args.work_dir).resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix="l125-drill-"))
-    work_dir.mkdir(parents=True, exist_ok=True)
     try:
         live_db, snapshot_db = work_dir / "live.db", work_dir / "hot_snapshot.db"
         baseline_path = work_dir / "pitr_baseline.json"
@@ -421,13 +569,16 @@ def main() -> None:
         baseline = extract_pitr_baseline(snapshot_db, snapshot_sha)
         baseline_path.write_text(json.dumps(baseline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-        restored_db, python_restore_ms, fault_chain = run_fault_scenarios(snapshot_db, snapshot_sha, work_dir)
+        restored_db, restore_timings, fault_chain = run_fault_scenarios(snapshot_db, snapshot_sha, work_dir)
         pre_report = {
             "mode": args.mode,
             "db_size_bytes": restored_db.stat().st_size,
             "snapshot_sha256": snapshot_sha,
             "restored_sha256": sha256_file(restored_db),
-            "python_restore_ms": python_restore_ms,
+            "sha256_verify_ms": restore_timings["sha256_verify_ms"],
+            "copy_fsync_ms": restore_timings["copy_fsync_ms"],
+            "integrity_check_ms": restore_timings["integrity_check_ms"],
+            "python_restore_ms": restore_timings["python_restore_ms"],
             "rpo_checkpoint_cycles": write_stats["rpo_checkpoint_cycles"],
             "writer_tps": write_stats["writer_tps"],
             "writer_tx_count": write_stats["tx_count"],
