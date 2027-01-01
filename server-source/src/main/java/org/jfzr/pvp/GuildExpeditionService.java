@@ -166,8 +166,6 @@ public final class GuildExpeditionService {
   public static final int RESULT_PERMISSION_DENIED = 5;
   public static final int RESULT_INVALID_STATE = 6;
 
-  private static final int MAX_RANK_LIST_ROWS = 20;
-
   public static final int SPAWN_INFO_TYPE16 = OpcodeHash.hash16("Apple::Guild::BossSpawnInfo");
   public static final long DEFAULT_BOSS_LOCK_LEASE_MS = 10L * 60L * 1000L;
 
@@ -309,11 +307,6 @@ public final class GuildExpeditionService {
       boolean ok, boolean duplicate, String settlementId, String settlementType,
       int guildId, int characterId, long primaryValue, String reason) {}
 
-  private record GuildRankRow(
-      long rankNumber, long oidGuild, String guildId, long guildLevel,
-      long masterOid, String masterPlayerId, long joinMemberCount,
-      long clearPoint, long clearTimeSec, long updatedAtMs) {}
-
   public static boolean supports(int opcode) {
     return SUPPORTED_OPCODES.contains(opcode) || ADVANCED_GUILD_OPCODES.contains(opcode);
   }
@@ -334,42 +327,30 @@ public final class GuildExpeditionService {
   }
 
   public static void ensureSchema(Connection conn) throws SQLException {
-    try (Statement stmt = conn.createStatement()) {
+    try (var statement = conn.createStatement()) {
       for (String ddl : SCHEMA_DDL) {
-        stmt.execute(ddl);
+        statement.execute(ddl);
       }
-      if (!hasColumn(conn, "guild_expedition_run", "week_key")) {
-        stmt.execute("ALTER TABLE guild_expedition_run ADD COLUMN week_key TEXT NOT NULL DEFAULT ''");
-      }
-    }
-    ensureTableColumn(
-        conn, "guild_siege_member_progress", "weekly_cycle_key", "TEXT NOT NULL DEFAULT ''");
-  }
-
-  private static void ensureTableColumn(
-      Connection conn, String tableName, String columnName, String columnDef) throws SQLException {
-    try (Statement stmt = conn.createStatement();
-        ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + tableName + ")")) {
-      while (rs.next()) {
-        if (columnName.equalsIgnoreCase(rs.getString("name"))) {
-          return;
+      // Deployed schemas can contain any subset; an existing member cycle says nothing about guild weeks.
+      String missingWeeks = """
+          WITH required(tbl,col) AS (VALUES
+            ('guild_expedition_run','week_key'),
+            ('guild_siege_stats','weekly_donate_week_key'),
+            ('guild_siege_member_progress','weekly_cycle_key'),
+            ('guild_siege_member_progress','weekly_week_key'))
+          SELECT tbl,col FROM required WHERE NOT EXISTS (
+            SELECT 1 FROM pragma_table_info(tbl) WHERE name = col COLLATE NOCASE)
+          """;
+      List<String> upgrades = new ArrayList<>();
+      try (var rows = statement.executeQuery(missingWeeks)) {
+        while (rows.next()) {
+          upgrades.add("ALTER TABLE " + rows.getString(1) + " ADD COLUMN " + rows.getString(2)
+              + " TEXT NOT NULL DEFAULT ''");
         }
       }
-    }
-    try (Statement stmt = conn.createStatement()) {
-      stmt.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + columnDef);
-    }
-    ensureColumn(conn, "guild_siege_stats", "weekly_donate_week_key", "TEXT NOT NULL DEFAULT ''");
-    ensureColumn(conn, "guild_siege_member_progress", "weekly_week_key", "TEXT NOT NULL DEFAULT ''");
-  }
-
-  private static void ensureColumn(
-      Connection conn, String table, String column, String definition) throws SQLException {
-    if (hasColumn(conn, table, column)) {
-      return;
-    }
-    try (Statement stmt = conn.createStatement()) {
-      stmt.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+      for (String ddl : upgrades) {
+        statement.executeUpdate(ddl);
+      }
     }
   }
 
@@ -773,16 +754,8 @@ public final class GuildExpeditionService {
       fillMyStageRecordList(dao, characterId, overrides);
       return;
     }
-    if (op == OP_MY_RANK_LIST) {
-      fillMyRankList(dao, characterId, overrides);
-      return;
-    }
-    if (op == OP_MY_RANK_INFO) {
-      fillMyRankInfo(dao, characterId, overrides);
-      return;
-    }
-    if (op == OP_STAGE_TOP_RECORDS) {
-      fillStageTopRecordList(dao, packet, overrides);
+    if (op == OP_MY_RANK_LIST || op == OP_MY_RANK_INFO || op == OP_STAGE_TOP_RECORDS) {
+      GuildExpeditionRankRead.fill(dao, characterId, packet, overrides);
       return;
     }
     if (op == OP_CLEAR_INFO || op == OP_TOP_RANK_LIST) {
@@ -1051,239 +1024,6 @@ public final class GuildExpeditionService {
     return entries;
   }
 
-  private static void fillMyRankList(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    putZeroRankListOverrides(overrides);
-    try (Connection conn = dao.database().open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_expedition_run")
-          || !PvpMatchService.hasTable(conn, "guild_expedition_contrib")) {
-        return;
-      }
-      int myGuildId = resolveCharacterGuildId(conn, characterId);
-      if (myGuildId <= 0) {
-        return;
-      }
-      List<GuildRankRow> allRanks = loadGuildRankBoard(conn);
-      GuildRankRow mine = null;
-      for (GuildRankRow row : allRanks) {
-        if (row.oidGuild() == myGuildId) {
-          mine = row;
-          break;
-        }
-      }
-      if (mine == null) {
-        return;
-      }
-      putRankScalars(overrides, mine);
-      List<byte[]> items = new ArrayList<>(Math.min(allRanks.size(), MAX_RANK_LIST_ROWS));
-      for (int i = 0; i < allRanks.size() && i < MAX_RANK_LIST_ROWS; i++) {
-        items.add(encodeRankInfo(allRanks.get(i)));
-      }
-      overrides.put("MyRankList", ContainerPayload.arrayOf(items, RANK_INFO_TYPE16));
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to read guild expedition rank list", failure);
-    }
-  }
-
-  private static void fillMyRankInfo(
-      P12WaveStateDao dao, int characterId, Map<String, Object> overrides) {
-    overrides.put("OidGuild", 0L);
-    overrides.put("RankNumber", 0L);
-    overrides.put("JoinMemberCount", 0L);
-    overrides.put("TotalPoint", 0L);
-    overrides.put("TotalClearSecond", 0L);
-    try (Connection conn = dao.database().open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_expedition_run")
-          || !PvpMatchService.hasTable(conn, "guild_expedition_contrib")) {
-        return;
-      }
-      int myGuildId = resolveCharacterGuildId(conn, characterId);
-      if (myGuildId <= 0) {
-        return;
-      }
-      for (GuildRankRow row : loadGuildRankBoard(conn)) {
-        if (row.oidGuild() == myGuildId) {
-          overrides.put("OidGuild", row.oidGuild());
-          overrides.put("RankNumber", row.rankNumber());
-          overrides.put("JoinMemberCount", row.joinMemberCount());
-          overrides.put("TotalPoint", row.clearPoint());
-          overrides.put("TotalClearSecond", row.clearTimeSec());
-          return;
-        }
-      }
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to read guild expedition rank info", failure);
-    }
-  }
-
-  private static void fillStageTopRecordList(
-      P12WaveStateDao dao, Packet packet, Map<String, Object> overrides) {
-    int stageHash = readStageHash(packet);
-    overrides.put("StageHash", stageHash);
-    overrides.put("TopRecordList", ContainerPayload.arrayOf(List.of(), RANK_INFO_TYPE16));
-    overrides.put("UpdatedTime", 0L);
-    try (Connection conn = dao.database().open()) {
-      if (!PvpMatchService.hasTable(conn, "guild_expedition_run")
-          || !PvpMatchService.hasTable(conn, "guild_expedition_contrib")) {
-        return;
-      }
-      List<GuildRankRow> topRows = loadStageTopBoard(conn, stageHash);
-      if (topRows.isEmpty()) {
-        return;
-      }
-      List<byte[]> items = new ArrayList<>(topRows.size());
-      long latestMs = 0L;
-      for (GuildRankRow row : topRows) {
-        items.add(encodeRankInfo(row));
-        if (row.updatedAtMs() > latestMs) {
-          latestMs = row.updatedAtMs();
-        }
-      }
-      overrides.put("TopRecordList", ContainerPayload.arrayOf(items, RANK_INFO_TYPE16));
-      overrides.put("UpdatedTime", toAppleMicros(latestMs));
-    } catch (SQLException failure) {
-      throw new IllegalStateException("Failed to read stage top expedition records", failure);
-    }
-  }
-
-  private static void putZeroRankListOverrides(Map<String, Object> overrides) {
-    overrides.put("RankNumber", 0L);
-    overrides.put("OidGuild", 0L);
-    overrides.put("GuildId", "");
-    overrides.put("GuildLevel", 0L);
-    overrides.put("GuildMasterOidPlayer", 0L);
-    overrides.put("GuildMasterPlayerId", "");
-    overrides.put("JoinMemberCount", 0L);
-    overrides.put("ClearPoint", 0L);
-    overrides.put("ClearTime", 0L);
-    overrides.put("MyRankList", ContainerPayload.arrayOf(List.of(), RANK_INFO_TYPE16));
-  }
-
-  private static void putRankScalars(Map<String, Object> overrides, GuildRankRow row) {
-    overrides.put("RankNumber", row.rankNumber());
-    overrides.put("OidGuild", row.oidGuild());
-    overrides.put("GuildId", row.guildId());
-    overrides.put("GuildLevel", row.guildLevel());
-    overrides.put("GuildMasterOidPlayer", row.masterOid());
-    overrides.put("GuildMasterPlayerId", row.masterPlayerId());
-    overrides.put("JoinMemberCount", row.joinMemberCount());
-    overrides.put("ClearPoint", row.clearPoint());
-    overrides.put("ClearTime", row.clearTimeSec());
-  }
-
-  private static byte[] encodeRankInfo(GuildRankRow row) {
-    return new PacketWriter()
-        .u32(row.rankNumber())
-        .u64(row.oidGuild())
-        .bytes(RoleListBuilder.wstr(row.guildId()))
-        .u32(row.guildLevel())
-        .u64(row.masterOid())
-        .bytes(RoleListBuilder.wstr(row.masterPlayerId()))
-        .u32(row.joinMemberCount())
-        .u32(row.clearPoint())
-        .u32(row.clearTimeSec())
-        .toByteArray();
-  }
-
-  private static List<GuildRankRow> loadGuildRankBoard(Connection conn) throws SQLException {
-    boolean hasGuild = PvpMatchService.hasTable(conn, "game_guild")
-        && hasColumn(conn, "game_guild", "master_character_id");
-    boolean hasCharName = PvpMatchService.hasTable(conn, "game_character")
-        && hasColumn(conn, "game_character", "name");
-    boolean hasWeekKey = hasColumn(conn, "guild_expedition_run", "week_key");
-    String currentWeek = hasWeekKey ? RaidInstanceService.weekKey(Instant.now()) : null;
-    String sql = buildRankBoardSql(hasGuild, hasCharName, false, hasWeekKey);
-    return executeRankQuery(conn, sql, null, currentWeek);
-  }
-
-  private static List<GuildRankRow> loadStageTopBoard(Connection conn, int stageHash)
-      throws SQLException {
-    boolean hasGuild = PvpMatchService.hasTable(conn, "game_guild")
-        && hasColumn(conn, "game_guild", "master_character_id");
-    boolean hasCharName = PvpMatchService.hasTable(conn, "game_character")
-        && hasColumn(conn, "game_character", "name");
-    boolean hasWeekKey = hasColumn(conn, "guild_expedition_run", "week_key");
-    String currentWeek = hasWeekKey ? RaidInstanceService.weekKey(Instant.now()) : null;
-    String sql = buildRankBoardSql(hasGuild, hasCharName, true, hasWeekKey);
-    return executeRankQuery(conn, sql, stageHash, currentWeek);
-  }
-
-  private static String buildRankBoardSql(
-      boolean hasGuild, boolean hasCharName, boolean filterStage, boolean hasWeekKey) {
-    String guildNameExpr = hasGuild ? "COALESCE(g.guild_id, agg.guild_name)" : "agg.guild_name";
-    String guildLevelExpr = hasGuild ? "COALESCE(g.level, 0)" : "0";
-    String masterOidExpr = hasGuild ? "COALESCE(g.master_character_id, 0)" : "0";
-    String masterNameExpr = (hasGuild && hasCharName) ? "COALESCE(ch.name, '')" : "''";
-    String andWeek2 = hasWeekKey ? " AND r2.week_key = ? " : "";
-    String andStage2 = filterStage ? " AND r2.stage_hash = ? " : "";
-    String andWeek = hasWeekKey ? " AND r.week_key = ? " : "";
-    String andStage = filterStage ? " AND r.stage_hash = ? " : "";
-    String joinGuild = hasGuild ? "LEFT JOIN game_guild g ON g.id = agg.guild_id " : "";
-    String joinChar = (hasGuild && hasCharName)
-        ? "LEFT JOIN game_character ch ON ch.id = g.master_character_id " : "";
-    return "SELECT agg.guild_id, " + guildNameExpr + ", " + guildLevelExpr + ", "
-        + masterOidExpr + ", " + masterNameExpr + ", "
-        + "agg.join_members, agg.total_points, agg.total_clear_sec, agg.latest_ts "
-        + "FROM ("
-        + "  SELECT r.guild_id, MAX(r.guild_name) AS guild_name, "
-        + "    (SELECT COUNT(DISTINCT c2.character_id) FROM guild_expedition_run r2 "
-        + "      JOIN guild_expedition_contrib c2 ON c2.run_id = r2.run_id "
-        + "      WHERE r2.guild_id = r.guild_id AND r2.settled = 1" + andWeek2 + andStage2 + ") AS join_members, "
-        + "    COALESCE(SUM(c.run_points), 0) AS total_points, "
-        + "    COALESCE(SUM(r.clear_time_sec), 0) AS total_clear_sec, "
-        + "    MAX(CASE WHEN r.completed_at > 0 THEN r.completed_at ELSE r.started_at END) AS latest_ts "
-        + "  FROM guild_expedition_run r "
-        + "  LEFT JOIN (SELECT run_id, COALESCE(SUM(clear_points), 0) AS run_points "
-        + "    FROM guild_expedition_contrib GROUP BY run_id) c ON c.run_id = r.run_id "
-        + "  WHERE r.settled = 1" + andWeek + andStage
-        + "  GROUP BY r.guild_id"
-        + ") agg "
-        + joinGuild + joinChar
-        + "ORDER BY agg.total_points DESC, "
-        + "CASE WHEN agg.total_clear_sec > 0 THEN agg.total_clear_sec ELSE 2147483647 END ASC, "
-        + "agg.guild_id ASC";
-  }
-
-  private static List<GuildRankRow> executeRankQuery(
-      Connection conn, String sql, Integer stageHash, String weekKey) throws SQLException {
-    List<GuildRankRow> rows = new ArrayList<>();
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      int idx = 1;
-      if (weekKey != null) {
-        ps.setString(idx++, weekKey);
-      }
-      if (stageHash != null) {
-        ps.setInt(idx++, stageHash);
-      }
-      if (weekKey != null) {
-        ps.setString(idx++, weekKey);
-      }
-      if (stageHash != null) {
-        ps.setInt(idx, stageHash);
-      }
-      try (ResultSet rs = ps.executeQuery()) {
-        long rank = 1L;
-        while (rs.next()) {
-          rows.add(new GuildRankRow(
-              rank++,
-              rs.getLong(1),
-              rs.getString(2) == null ? "" : rs.getString(2),
-              rs.getLong(3),
-              rs.getLong(4),
-              rs.getString(5) == null ? "" : rs.getString(5),
-              rs.getLong(6),
-              rs.getLong(7),
-              rs.getLong(8),
-              rs.getLong(9)));
-          if (stageHash != null && rows.size() >= MAX_RANK_LIST_ROWS) {
-            break;
-          }
-        }
-      }
-    }
-    return rows;
-  }
-
   public static int resolveCharacterGuildId(Connection conn, int characterId) throws SQLException {
     if (conn == null || characterId <= 0 || !PvpMatchService.hasTable(conn, "guild_member")) {
       return 0;
@@ -1302,18 +1042,7 @@ public final class GuildExpeditionService {
     }
   }
 
-  private static int readStageHash(Packet packet) {
-    byte[] body = packet.body();
-    if (body == null || body.length < 4) {
-      return 0;
-    }
-    return (body[0] & 0xFF)
-        | ((body[1] & 0xFF) << 8)
-        | ((body[2] & 0xFF) << 16)
-        | ((body[3] & 0xFF) << 24);
-  }
-
-  private static long toAppleMicros(long epochMillis) {
+  static long toAppleMicros(long epochMillis) {
     if (epochMillis <= 0L) {
       return 0L;
     }
@@ -1321,7 +1050,7 @@ public final class GuildExpeditionService {
         LocalDateTime.ofInstant(Instant.ofEpochMilli(epochMillis), ZoneOffset.UTC));
   }
 
-  private static boolean hasColumn(Connection conn, String table, String column)
+  static boolean hasColumn(Connection conn, String table, String column)
       throws SQLException {
     try (Statement stmt = conn.createStatement();
         ResultSet rs = stmt.executeQuery("PRAGMA table_info(" + table + ")")) {

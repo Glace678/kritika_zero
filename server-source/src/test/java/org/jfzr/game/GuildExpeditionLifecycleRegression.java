@@ -47,12 +47,34 @@ public final class GuildExpeditionLifecycleRegression {
     Path dbPath = dir.resolve("expedition_lifecycle.db");
     try (Database db = new Database(dbPath.toString())) {
       db.applySchema();
+      verifyIndependentWeekColumns();
       createGuildTables(db);
       runScenario(dir, dbPath, db);
       System.out.println("PASS: GuildExpeditionLifecycleRegression");
     } finally {
       Files.deleteIfExists(dbPath);
       Files.deleteIfExists(dir);
+    }
+  }
+
+  private static void verifyIndependentWeekColumns() throws Exception {
+    try (var conn = java.sql.DriverManager.getConnection("jdbc:sqlite::memory:");
+        var statement = conn.createStatement()) {
+      GuildExpeditionService.ensureSchema(conn);
+      statement.execute("INSERT INTO guild_siege_stats(guild_id,point) VALUES(7,91)");
+      statement.execute("INSERT INTO guild_siege_member_progress(guild_id,character_id,weekly_cycle_key)"
+          + " VALUES(7,21,'existing-cycle')");
+      statement.execute("ALTER TABLE guild_siege_stats DROP COLUMN weekly_donate_week_key");
+      statement.execute("ALTER TABLE guild_siege_member_progress DROP COLUMN weekly_week_key");
+      GuildExpeditionService.ensureSchema(conn);
+      GuildExpeditionService.ensureSchema(conn);
+      try (var row = statement.executeQuery("SELECT s.point,s.weekly_donate_week_key,"
+          + " m.weekly_cycle_key,m.weekly_week_key FROM guild_siege_stats s"
+          + " JOIN guild_siege_member_progress m ON m.guild_id=s.guild_id WHERE s.guild_id=7")) {
+        require(row.next() && row.getInt(1) == 91 && row.getString(2).isEmpty()
+            && row.getString(3).equals("existing-cycle") && row.getString(4).isEmpty(),
+            "independent week columns, old balances and existing cycle");
+      }
     }
   }
 
