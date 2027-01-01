@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Statement;
 import java.time.DayOfWeek;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -1223,6 +1224,188 @@ public final class CashShopCatalogPolicyRegression {
     }
   }
 
+  private static void verifyVanillaLevelCooldownRefundAndRebateClosure(Path dbPath)
+      throws Exception {
+    try (var ctx = openContext(dbPath, false)) {
+      var db = ctx.database();
+      var service = ctx.features().service();
+      var stateDao = new P12WaveStateDao(db);
+      try (var c = db.open(); var st = c.createStatement()) {
+        st.execute("ALTER TABLE cash_product ADD COLUMN min_level INTEGER NOT NULL DEFAULT 0");
+        st.execute("ALTER TABLE cash_product ADD COLUMN max_level INTEGER NOT NULL DEFAULT 0");
+        insertProduct(c, "vanilla_lvl50_60", 4201, "CONSUME", 1, 120, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+        st.execute("UPDATE cash_product SET min_level=50, max_level=60 WHERE product_id='vanilla_lvl50_60'");
+        insertProduct(c, "vanilla_cd_1d", 4202, "CONSUME", 1, 100, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+        st.execute("UPDATE cash_product SET purchase_interval=1 WHERE product_id='vanilla_cd_1d'");
+        insertProduct(c, "vanilla_refund_1000", 4203, "CONSUME", 1, 1000, 0, 0, 1, 0, 0, "", "", "", "", 0, "");
+        st.execute("UPDATE cash_product SET is_refundable=1 WHERE product_id='vanilla_refund_1000'");
+        insertProduct(c, "vanilla_mem_30d", 4204, "MEMBERSHIP", 1, 100, 0, 0, 0, 0, 0, "", "", "", "", 0, "30");
+      }
+
+      // 1. Level gating on standard online path (FeatureLedger)
+      int cashBeforeLvl = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+      try (var c = db.open(); var st = c.createStatement()) {
+        st.execute("UPDATE game_character SET level=49 WHERE id=7");
+      }
+      var lvl49 = service.purchase(1, 7, "vanilla_lvl50_60");
+      require(!lvl49.ok() && "UNAVAILABLE".equals(lvl49.code()),
+          "vanilla FeatureLedger rejects level 49 for min_level=50");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl,
+          "vanilla rejected level 49 zero debit");
+
+      try (var c = db.open(); var st = c.createStatement()) {
+        st.execute("UPDATE game_character SET level=61 WHERE id=7");
+      }
+      var lvl61 = service.purchase(1, 7, "vanilla_lvl50_60");
+      require(!lvl61.ok() && "UNAVAILABLE".equals(lvl61.code()),
+          "vanilla FeatureLedger rejects level 61 for max_level=60");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl,
+          "vanilla rejected level 61 zero debit");
+
+      try (var c = db.open(); var st = c.createStatement()) {
+        st.execute("UPDATE game_character SET level=50 WHERE id=7");
+      }
+      require(service.purchase(1, 7, "vanilla_lvl50_60").ok(),
+          "vanilla FeatureLedger accepts level 50 for min_level=50,max_level=60");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeLvl - 120,
+          "vanilla level 50 purchase debits 120");
+
+      // 2. UTC+8 timestamp and cooldown alignment on standard online path
+      int cashBeforeCd = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+      require(service.purchase(1, 7, "vanilla_cd_1d").ok(),
+          "vanilla first purchase of purchase_interval=1 succeeds");
+      String loggedAtRaw =
+          queryText(
+              db,
+              "SELECT at FROM cash_purchase_log WHERE character_id=7 AND product_id='vanilla_cd_1d'"
+                  + " AND result='OK' ORDER BY id DESC LIMIT 1");
+      require(loggedAtRaw != null && !loggedAtRaw.isBlank(), "vanilla purchase log recorded at");
+      LocalDateTime loggedAt = LocalDateTime.parse(loggedAtRaw.trim(), TS);
+      long skewSec = Math.abs(Duration.between(loggedAt, DailyGrants.now()).getSeconds());
+      require(skewSec < 60L, "vanilla cash_purchase_log.at aligned with UTC+8 DailyGrants.now(), skew=" + skewSec);
+
+      var immediateRepeat = service.purchase(1, 7, "vanilla_cd_1d");
+      require(!immediateRepeat.ok() && "UNAVAILABLE".equals(immediateRepeat.code()),
+          "vanilla immediate repurchase during cooldown rejected");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeCd - 100,
+          "vanilla rejected immediate repurchase zero debit");
+
+      try (var c = db.open();
+          var ps = c.prepareStatement(
+              "UPDATE cash_purchase_log SET at=? WHERE character_id=7 AND product_id='vanilla_cd_1d'")) {
+        ps.setString(1, DailyGrants.now().minusHours(23).minusMinutes(59).format(TS));
+        ps.executeUpdate();
+      }
+      var almostExpired = service.purchase(1, 7, "vanilla_cd_1d");
+      require(!almostExpired.ok() && "UNAVAILABLE".equals(almostExpired.code()),
+          "vanilla repurchase at 23h59m still rejected");
+
+      try (var c = db.open();
+          var ps = c.prepareStatement(
+              "UPDATE cash_purchase_log SET at=? WHERE character_id=7 AND product_id='vanilla_cd_1d'")) {
+        ps.setString(1, DailyGrants.now().minusHours(24).minusMinutes(1).format(TS));
+        ps.executeUpdate();
+      }
+      require(service.purchase(1, 7, "vanilla_cd_1d").ok(),
+          "vanilla repurchase at 24h01m allowed");
+
+      // 3. Online refund + PENDING rebate revocation closure
+      int cashBeforeRefund = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+      require(service.purchase(1, 7, "vanilla_refund_1000").ok(),
+          "vanilla refundable purchase at 1000 succeeds");
+      require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='vanilla_refund_1000'") == 1,
+          "vanilla refundable purchase increments sold_count to 1");
+      long storageId1 = queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+      long purchaseLogId1 =
+          queryInt(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storageId1);
+      require(storageId1 > 0 && purchaseLogId1 > 0,
+          "vanilla storage row linked to positive purchase_log_id");
+      require(
+          queryInt(
+                  db,
+                  "SELECT COUNT(*) FROM cash_purchase_order_meta WHERE storage_id=" + storageId1
+                      + " AND purchase_log_id=" + purchaseLogId1
+                      + " AND cash_cost=1000 AND bound_cost=0")
+              == 1,
+          "vanilla cash_purchase_order_meta recorded with cash_cost=1000, bound_cost=0");
+      require(
+          "PENDING".equals(
+              queryText(
+                  db,
+                  "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + purchaseLogId1)),
+          "vanilla purchase creates PENDING point rebate ledger entry");
+
+      require(CashShopStore.cancelPurchase(stateDao, 1L, 7, storageId1),
+          "vanilla cancelPurchase succeeds for linked online order");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeRefund,
+          "vanilla cancelPurchase restores full 1000 cash_point");
+      require(queryInt(db, "SELECT sold_count FROM cash_product WHERE product_id='vanilla_refund_1000'") == 0,
+          "vanilla cancelPurchase decrements sold_count back to 0");
+      require(
+          "REVOKED".equals(
+              queryText(
+                  db,
+                  "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + purchaseLogId1)),
+          "vanilla cancelPurchase transitions PENDING rebate to REVOKED");
+      require(!CashShopStore.cancelPurchase(stateDao, 1L, 7, storageId1),
+          "vanilla duplicate cancelPurchase returns false");
+      require(queryInt(db, "SELECT cash_point FROM account WHERE id=1") == cashBeforeRefund,
+          "vanilla duplicate cancelPurchase leaves cash_point unchanged");
+
+      // 4. CLAIMED rebate clawback on cancel + MEMBERSHIP role=0 and role>0 regression
+      require(service.purchase(1, 7, "vanilla_refund_1000").ok(),
+          "vanilla second refundable purchase at 1000 succeeds");
+      long storageId2 = queryInt(db, "SELECT MAX(id) FROM character_cash_storage WHERE character_id=7");
+      long purchaseLogId2 =
+          queryInt(db, "SELECT purchase_log_id FROM character_cash_storage WHERE id=" + storageId2);
+      int rebatePoints =
+          queryInt(
+              db,
+              "SELECT rebate_points FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + purchaseLogId2);
+      require(rebatePoints > 0 && rebatePoints < 1000,
+          "vanilla point rebate_points positive and less than price: " + rebatePoints);
+      try (var c = db.open(); var st = c.createStatement()) {
+        st.execute(
+            "UPDATE p12_cashshop_point_ledger SET status='CLAIMED' WHERE purchase_log_id=" + purchaseLogId2);
+      }
+      int cashBeforeClawback = queryInt(db, "SELECT cash_point FROM account WHERE id=1");
+      require(CashShopStore.cancelPurchase(stateDao, 1L, 7, storageId2),
+          "vanilla cancelPurchase succeeds with CLAIMED rebate clawback");
+      require(
+          queryInt(db, "SELECT cash_point FROM account WHERE id=1")
+              == cashBeforeClawback + (1000 - rebatePoints),
+          "vanilla CLAIMED rebate cancel refunds net price - rebate_points");
+      require(
+          "CLAWBACK".equals(
+              queryText(
+                  db,
+                  "SELECT status FROM p12_cashshop_point_ledger WHERE purchase_log_id=" + purchaseLogId2)),
+          "vanilla CLAIMED rebate transitions to CLAWBACK");
+
+      int storageCountBeforeMem = queryInt(db, "SELECT COUNT(*) FROM character_cash_storage");
+      int orderMetaCountBeforeMem = queryInt(db, "SELECT COUNT(*) FROM cash_purchase_order_meta");
+      require(service.purchase(1, 0, "vanilla_mem_30d").ok(),
+          "vanilla MEMBERSHIP purchase succeeds with role=0");
+      String memExpire1 = queryText(db, "SELECT membership_expire FROM account_vip WHERE account_id=1");
+      require(memExpire1 != null && !memExpire1.isBlank(),
+          "vanilla MEMBERSHIP role=0 sets membership_expire");
+      require(queryInt(db, "SELECT COUNT(*) FROM character_cash_storage") == storageCountBeforeMem,
+          "vanilla MEMBERSHIP role=0 does not write character_cash_storage");
+      require(queryInt(db, "SELECT COUNT(*) FROM cash_purchase_order_meta") == orderMetaCountBeforeMem,
+          "vanilla MEMBERSHIP role=0 does not write cash_purchase_order_meta");
+
+      require(service.purchase(1, 7, "vanilla_mem_30d").ok(),
+          "vanilla MEMBERSHIP purchase succeeds with role>0");
+      String memExpire2 = queryText(db, "SELECT membership_expire FROM account_vip WHERE account_id=1");
+      require(memExpire2 != null && memExpire2.compareTo(memExpire1) > 0,
+          "vanilla MEMBERSHIP role>0 extends membership_expire");
+      require(queryInt(db, "SELECT COUNT(*) FROM character_cash_storage") == storageCountBeforeMem,
+          "vanilla MEMBERSHIP role>0 does not write character_cash_storage");
+      require(queryInt(db, "SELECT COUNT(*) FROM cash_purchase_order_meta") == orderMetaCountBeforeMem,
+          "vanilla MEMBERSHIP role>0 does not write cash_purchase_order_meta");
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path workDir = args.length > 0 ? Path.of(args[0]) : Files.createTempDirectory("cashshop-policy-");
     Files.createDirectories(workDir);
@@ -1236,6 +1419,7 @@ public final class CashShopCatalogPolicyRegression {
     System.out.println("PASS cashshop catalog policy, global stock, stack delivery, and strict protocol guards");
 
     verifyPurchaseLogIdRefundClosure(workDir.resolve("refund-log-id.sqlite"));
+    verifyVanillaLevelCooldownRefundAndRebateClosure(workDir.resolve("vanilla-closure.sqlite"));
     System.out.println("PASS cashshop catalog policy, global stock, stack delivery, refund log-id closure, and strict protocol guards");
   }
 }

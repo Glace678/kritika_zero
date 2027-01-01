@@ -9,6 +9,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -328,7 +329,7 @@ final class CashShopStore {
         connection, 0xC30D, requestKey, account, "cash_shop", cashCost, boundCost, cashAfter, boundAfter);
   }
 
-  private static long insertPurchaseLogInTx(
+  static long insertPurchaseLogInTx(
       Connection connection,
       long account,
       long character,
@@ -338,6 +339,31 @@ final class CashShopStore {
       String result,
       int paidCash,
       int paidBound)
+      throws SQLException {
+    return insertPurchaseLogInTx(
+        connection,
+        account,
+        character,
+        productId,
+        price,
+        cashAfter,
+        result,
+        paidCash,
+        paidBound,
+        DailyGrants.now());
+  }
+
+  static long insertPurchaseLogInTx(
+      Connection connection,
+      long account,
+      long character,
+      String productId,
+      int price,
+      int cashAfter,
+      String result,
+      int paidCash,
+      int paidBound,
+      LocalDateTime now)
       throws SQLException {
     Set<String> cols = loadTableColumns(connection, "cash_purchase_log");
     boolean hasSplit = cols.contains("paid_cash_point") && cols.contains("paid_bound_cash_point");
@@ -364,7 +390,8 @@ final class CashShopStore {
         insertLog.setInt(idx++, paidBound);
       }
       if (hasAt) {
-        insertLog.setString(idx, DailyGrants.now().format(LOG_TS_FORMAT));
+        LocalDateTime effectiveNow = now != null ? now : DailyGrants.now();
+        insertLog.setString(idx, effectiveNow.format(LOG_TS_FORMAT));
       }
       insertLog.executeUpdate();
     }
@@ -621,7 +648,7 @@ final class CashShopStore {
         connection, "cash_purchase_order_meta", "created_at", "INTEGER NOT NULL DEFAULT 0");
   }
 
-  private static void insertOrderMeta(
+  static void insertOrderMeta(
       Connection connection,
       long storageId,
       long purchaseLogId,
@@ -652,7 +679,7 @@ final class CashShopStore {
     }
   }
 
-  private static void ensurePurchaseRefundSchema(Connection connection) throws SQLException {
+  static void ensurePurchaseRefundSchema(Connection connection) throws SQLException {
     ensureColumn(connection, "character_cash_storage", "purchase_log_id", "INTEGER");
     ensureColumn(connection, "cash_purchase_log", "refund_storage_id", "INTEGER");
     ensureColumn(connection, "cash_purchase_log", "refunded_at", "INTEGER");

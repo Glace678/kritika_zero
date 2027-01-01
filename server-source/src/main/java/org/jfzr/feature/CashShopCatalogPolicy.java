@@ -284,12 +284,6 @@ final class CashShopCatalogPolicy {
   }
 
   static boolean isOfferAvailable(
-      Connection connection, Offer offer, long accountId, int roleClass, LocalDateTime now)
-      throws SQLException {
-    return isOfferAvailable(connection, offer, accountId, 0L, roleClass, 0, false, now);
-  }
-
-  static boolean isOfferAvailable(
       Connection connection,
       Offer offer,
       long accountId,
