@@ -4,8 +4,14 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -19,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.admin.ServerTuning;
 import org.jfzr.data.Database;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
+import org.jfzr.session.Stage;
 
 /**
  * Targeted regression suite for FairPlay policy torn-read fallback, fail-closed disconnect on DB
@@ -39,6 +47,9 @@ public final class FairPlayHardeningRegression {
     verifyFailClosedKickAndNonSwallowedSignalsOnDbWriteFailure();
     verifyStatesIdleTtlClosedChannelAndCapacityCap();
     verifyRiskRegistryAntiWashoutAndTieredEviction();
+    verifyRecoveryWindowAntiEvictionAndExpiry();
+    verifyEconomyAndProtocolEnforcementClosureAndIpEvidence();
+    verifyScopedInventoryCompositeSerialSql();
     System.out.println("FairPlayHardeningRegression PASS assertions=" + assertions);
   }
 
@@ -464,9 +475,366 @@ public final class FairPlayHardeningRegression {
     }
   }
 
+  private static void verifyRecoveryWindowAntiEvictionAndExpiry() throws Exception {
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Session session = newSession("fp-rec-bucket", 701, "rec_tester", 7001, ch);
+    session.actorStatusValues(Map.of("MaxHp", 1000.0, "MaxMp", 1000.0));
+    session.combatPlayerHp(100.0);
+    session.combatPlayerMp(100.0);
+    try {
+      Signal firstHeal = FairPlayReportBridge.checkHeal(null, session, 7001L, 490L, false);
+      check(firstHeal == Signal.OK, "first 49% heal allowed");
+      for (int i = 0; i < 64; i++) {
+        Signal tiny = FairPlayReportBridge.checkHeal(null, session, 7001L, 1L, false);
+        check(tiny == Signal.OK, "tiny +1 heal #" + i + " allowed");
+      }
+      Signal secondHeal = FairPlayReportBridge.checkHeal(null, session, 7001L, 490L, false);
+      check(
+          secondHeal.kind() == Signal.Kind.HP && !secondHeal.allowedEvent(),
+          "second 49% heal after 64x+1 flood must be blocked (HP)");
+
+      Signal firstMp = FairPlayReportBridge.checkMpDelta(null, session, 7001, 490);
+      check(firstMp == Signal.OK, "first 49% mp allowed");
+      for (int i = 0; i < 64; i++) {
+        Signal tiny = FairPlayReportBridge.checkMpDelta(null, session, 7001, 1);
+        check(tiny == Signal.OK, "tiny +1 mp #" + i + " allowed");
+      }
+      Signal secondMp = FairPlayReportBridge.checkMpDelta(null, session, 7001, 490);
+      check(
+          secondMp.kind() == Signal.Kind.RESOURCE && !secondMp.allowedEvent(),
+          "second 49% mp after 64x+1 flood must be blocked (RESOURCE)");
+
+      // Wait > 5,000ms (plus 50ms bucket granularity) so old buckets expire.
+      Thread.sleep(5_150L);
+      Signal postExpiryHeal = FairPlayReportBridge.checkHeal(null, session, 7001L, 490L, false);
+      Signal postExpiryMp = FairPlayReportBridge.checkMpDelta(null, session, 7001, 490);
+      check(postExpiryHeal == Signal.OK, "heal resumes OK after >5000ms bucket expiry");
+      check(postExpiryMp == Signal.OK, "mp resumes OK after >5000ms bucket expiry");
+    } finally {
+      FairPlayReportBridge.clear(session);
+      ch.close();
+    }
+  }
+
+  private static void verifyEconomyAndProtocolEnforcementClosureAndIpEvidence() throws Exception {
+    Path dir = Files.createTempDirectory("fp-econ-proto-ban-");
+    Path enforceDbPath = dir.resolve("enforce.sqlite");
+    Path observeDbPath = dir.resolve("observe.sqlite");
+    String prevEnforceBan = System.getProperty("jfzr.p9.fairplayEnforce");
+    final String testIp = "203.0.113.9";
+
+    try (Database enforceDb = new Database(enforceDbPath.toString());
+        Database observeDb = new Database(observeDbPath.toString())) {
+      initInventoryTable(enforceDb);
+      initInventoryTable(observeDb);
+
+      // Part 1: jfzr.p9.fairplayEnforce=true -> ban persisted, session revoked, IP + ban_id > 0 in evidence.
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      EmbeddedChannel invCh = channelWithRemoteIp(testIp);
+      EmbeddedChannel curCh = channelWithRemoteIp(testIp);
+      EmbeddedChannel protoCh = channelWithRemoteIp(testIp);
+      EmbeddedChannel globalCh = channelWithRemoteIp(testIp);
+      Session invSession = newSession("fp-ep-inv", 801, "econ_inv_u", 8001, invCh);
+      Session curSession = newSession("fp-ep-cur", 802, "econ_cur_u", 8002, curCh);
+      Session protoSession = newSession("fp-ep-proto", 803, "econ_proto_u", 8003, protoCh);
+      Session globalSession = newSession("fp-ep-global", 804, "econ_global_u", 8004, globalCh);
+      SessionManager sm = new SessionManager();
+      sm.add(globalSession);
+      FairPlayBanStore.bindSessions(enforceDb, sm);
+      try {
+        try (Connection conn = enforceDb.open();
+            Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO character_inventory(id, character_id, item_serial, item_serial_hi) VALUES (1, 801, 1001, 0)");
+          st.execute("INSERT INTO character_inventory(id, character_id, item_serial, item_serial_hi) VALUES (2, 899, 1001, 0)");
+          st.execute("INSERT INTO character_inventory(id, character_id, item_serial, item_serial_hi) VALUES (3, 804, 2002, 0)");
+          st.execute("INSERT INTO character_inventory(id, character_id, item_serial, item_serial_hi) VALUES (4, 898, 2002, 0)");
+        }
+
+        // 1a. Scoped inventory DUPLICATE_OID
+        var invCollisions = FairPlayReportBridge.auditInventorySnapshot(enforceDb, invSession);
+        check(invCollisions.size() == 1, "enforce: scoped auditInventorySnapshot finds 1 DUPLICATE_OID");
+        check(invSession.isRevoked(), "enforce: DUPLICATE_OID revokes session");
+        check(!invCh.isOpen(), "enforce: DUPLICATE_OID closes channel");
+        check(
+            countActiveBans(enforceDb, "econ_inv_u") >= 1,
+            "enforce: DUPLICATE_OID inserts active ban row");
+        checkEvidenceIpAndBan(enforceDb, "DUPLICATE_OID", 801L, testIp, true);
+
+        // 1b. Currency illegal formula
+        Signal curSig =
+            FairPlayReportBridge.auditCurrencyDelta(
+                enforceDb, curSession, EconomyAndProtocolValidator.Source.SHOP, 100L, 50L, 999L);
+        check(curSig.kind() == Signal.Kind.CURRENCY && !curSig.allowedEvent(), "enforce: CURRENCY signal");
+        check(curSession.isRevoked(), "enforce: CURRENCY revokes session");
+        check(
+            countActiveBans(enforceDb, "econ_cur_u") >= 1,
+            "enforce: CURRENCY inserts active ban row");
+        checkEvidenceIpAndBan(enforceDb, "CURRENCY", 802L, testIp, true);
+
+        // 1c. Protocol consecutive PHASE violations reaching threshold
+        Signal p1 =
+            FairPlayReportBridge.checkProtocolMessage(
+                enforceDb,
+                protoSession,
+                EconomyAndProtocolValidator.Scene.TOWN,
+                EconomyAndProtocolValidator.Scene.STAGE,
+                1L,
+                10L);
+        Signal p2 =
+            FairPlayReportBridge.checkProtocolMessage(
+                enforceDb,
+                protoSession,
+                EconomyAndProtocolValidator.Scene.TOWN,
+                EconomyAndProtocolValidator.Scene.STAGE,
+                1L,
+                10L);
+        check(p1.kind() == Signal.Kind.PHASE && p2.kind() == Signal.Kind.PHASE, "enforce: PHASE signals");
+        check(protoSession.isRevoked(), "enforce: consecutive PHASE revokes session");
+        check(
+            countActiveBans(enforceDb, "econ_proto_u") >= 1,
+            "enforce: consecutive PHASE inserts active ban row");
+        checkEvidenceIpAndBan(enforceDb, "PHASE", 803L, testIp, true);
+
+        // 1d. Global audit (session == null) resolves online session via FairPlayBanStore
+        FairPlayReportBridge.auditInventorySnapshot(enforceDb);
+        check(globalSession.isRevoked(), "enforce: global audit resolves & revokes online session");
+        check(
+            countActiveBans(enforceDb, "econ_global_u") >= 1,
+            "enforce: global audit bans resolved online account");
+        checkEvidenceIpAndBan(enforceDb, "DUPLICATE_OID", 804L, testIp, true);
+
+        // 1e. Fail-closed disconnect on DB write failure for economy path under enforceBan=true
+        try (Connection conn = enforceDb.open();
+            Statement st = conn.createStatement()) {
+          st.execute(
+              "CREATE TRIGGER inject_ep_write_fail BEFORE INSERT ON p9_fairplay_evidence "
+                  + "BEGIN SELECT RAISE(ABORT, 'injected_ep_lock'); END");
+        }
+        EmbeddedChannel failCh = channelWithRemoteIp(testIp);
+        Session failSession = newSession("fp-ep-fail", 805, "econ_fail_u", 8005, failCh);
+        try {
+          Signal failCur =
+              FairPlayReportBridge.auditCurrencyDelta(
+                  enforceDb, failSession, EconomyAndProtocolValidator.Source.SHOP, 100L, 50L, 999L);
+          check(
+              failCur.kind() == Signal.Kind.CURRENCY && !failCur.allowedEvent(),
+              "enforce fail-closed: CURRENCY signal preserved on DB failure");
+          check(
+              failSession.isRevoked(),
+              "enforce fail-closed: CURRENCY QUARANTINE revokes session on DB failure");
+          check(
+              !failCh.isOpen(),
+              "enforce fail-closed: CURRENCY QUARANTINE closes channel on DB failure");
+        } finally {
+          FairPlayReportBridge.clear(failSession);
+          failCh.close();
+        }
+      } finally {
+        FairPlayBanStore.unbindSessions(enforceDb, sm);
+        FairPlayReportBridge.clear(invSession);
+        FairPlayReportBridge.clear(curSession);
+        FairPlayReportBridge.clear(protoSession);
+        FairPlayReportBridge.clear(globalSession);
+        invCh.close();
+        curCh.close();
+        protoCh.close();
+        globalCh.close();
+      }
+
+      // Part 2: jfzr.p9.fairplayEnforce=false -> no bans, no revokes, IP still logged in evidence.
+      System.setProperty("jfzr.p9.fairplayEnforce", "false");
+      EmbeddedChannel obsInvCh = channelWithRemoteIp(testIp);
+      EmbeddedChannel obsCurCh = channelWithRemoteIp(testIp);
+      EmbeddedChannel obsProtoCh = channelWithRemoteIp(testIp);
+      Session obsInv = newSession("fp-obs-inv", 901, "obs_inv_u", 9001, obsInvCh);
+      Session obsCur = newSession("fp-obs-cur", 902, "obs_cur_u", 9002, obsCurCh);
+      Session obsProto = newSession("fp-obs-proto", 903, "obs_proto_u", 9003, obsProtoCh);
+      try {
+        try (Connection conn = observeDb.open();
+            Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO character_inventory(id, character_id, item_serial, item_serial_hi) VALUES (1, 901, 3003, 0)");
+          st.execute("INSERT INTO character_inventory(id, character_id, item_serial, item_serial_hi) VALUES (2, 999, 3003, 0)");
+        }
+        FairPlayReportBridge.auditInventorySnapshot(observeDb, obsInv);
+        FairPlayReportBridge.auditCurrencyDelta(
+            observeDb, obsCur, EconomyAndProtocolValidator.Source.SHOP, 100L, 50L, 999L);
+        FairPlayReportBridge.checkProtocolMessage(
+            observeDb,
+            obsProto,
+            EconomyAndProtocolValidator.Scene.TOWN,
+            EconomyAndProtocolValidator.Scene.STAGE,
+            1L,
+            10L);
+        FairPlayReportBridge.checkProtocolMessage(
+            observeDb,
+            obsProto,
+            EconomyAndProtocolValidator.Scene.TOWN,
+            EconomyAndProtocolValidator.Scene.STAGE,
+            1L,
+            10L);
+
+        check(!obsInv.isRevoked(), "observe: DUPLICATE_OID does not revoke session");
+        check(!obsCur.isRevoked(), "observe: CURRENCY does not revoke session");
+        check(!obsProto.isRevoked(), "observe: PHASE does not revoke session");
+        check(countAllBans(observeDb) == 0, "observe: p9_fairplay_bans has 0 rows");
+        checkEvidenceIpAndBan(observeDb, "DUPLICATE_OID", 901L, testIp, false);
+        checkEvidenceIpAndBan(observeDb, "CURRENCY", 902L, testIp, false);
+        checkEvidenceIpAndBan(observeDb, "PHASE", 903L, testIp, false);
+      } finally {
+        FairPlayReportBridge.clear(obsInv);
+        FairPlayReportBridge.clear(obsCur);
+        FairPlayReportBridge.clear(obsProto);
+        obsInvCh.close();
+        obsCurCh.close();
+        obsProtoCh.close();
+      }
+    } finally {
+      if (prevEnforceBan == null) {
+        System.clearProperty("jfzr.p9.fairplayEnforce");
+      } else {
+        System.setProperty("jfzr.p9.fairplayEnforce", prevEnforceBan);
+      }
+      deleteTree(dir);
+    }
+  }
+
+  private static void verifyScopedInventoryCompositeSerialSql() throws Exception {
+    Path dir = Files.createTempDirectory("fp-inv-composite-");
+    Path dbPath = dir.resolve("inv.sqlite");
+    try (Database db = new Database(dbPath.toString())) {
+      initInventoryTable(db);
+      try (Connection conn = db.open()) {
+        try (PreparedStatement ins =
+            conn.prepareStatement(
+                "INSERT INTO character_inventory(id, character_id, item_serial, item_serial_hi) VALUES (?, ?, ?, ?)")) {
+          // Char A (1001) and Char B (1002) share composite serial (0, 7)
+          ins.setLong(1, 1L);
+          ins.setLong(2, 1001L);
+          ins.setInt(3, 0);
+          ins.setInt(4, 7);
+          ins.executeUpdate();
+
+          ins.setLong(1, 2L);
+          ins.setLong(2, 1002L);
+          ins.setInt(3, 0);
+          ins.setInt(4, 7);
+          ins.executeUpdate();
+
+          // 100 stackable (0, 0) rows for other characters
+          for (int i = 0; i < 100; i++) {
+            ins.setLong(1, 100L + i);
+            ins.setLong(2, 2000L + i);
+            ins.setInt(3, 0);
+            ins.setInt(4, 0);
+            ins.executeUpdate();
+          }
+        }
+
+        // Verify raw SQL result set returns ONLY the 2 rows with (0, 7), zero (0, 0) rows.
+        int sqlRowCount = 0;
+        try (PreparedStatement ps =
+            conn.prepareStatement(EconomyAndProtocolValidator.CHARACTER_INVENTORY_SCOPED_SQL)) {
+          ps.setLong(1, 1001L);
+          try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+              sqlRowCount++;
+              int serial = rs.getInt(3);
+              int serialHi = rs.getInt(4);
+              check(
+                  serial == 0 && serialHi == 7,
+                  "scoped SQL row must match (0, 7), got (" + serial + ", " + serialHi + ")");
+            }
+          }
+        }
+        check(sqlRowCount == 2, "scoped SQL returns exactly 2 rows for (0, 7), got " + sqlRowCount);
+
+        var collisions = EconomyAndProtocolValidator.inventoryForCharacter(conn, 1001L, List.of());
+        check(collisions.size() == 1, "inventoryForCharacter detects exactly 1 DUPLICATE_OID");
+        check(
+            collisions.getFirst().signal().kind() == Signal.Kind.DUPLICATE_OID,
+            "collision kind is DUPLICATE_OID");
+        check(
+            collisions.getFirst().oid() == (7L << 32),
+            "collision oid matches composite (0, 7)");
+      }
+    } finally {
+      deleteTree(dir);
+    }
+  }
+
+  private static void initInventoryTable(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      FairPlayBanStore.ensureSchema(conn);
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS character_inventory ("
+              + "id INTEGER PRIMARY KEY, "
+              + "character_id INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL, "
+              + "item_serial_hi INTEGER DEFAULT 0)");
+    }
+  }
+
+  private static EmbeddedChannel channelWithRemoteIp(String ip) {
+    return new EmbeddedChannel() {
+      @Override
+      protected SocketAddress remoteAddress0() {
+        return new InetSocketAddress(ip, 55000);
+      }
+    };
+  }
+
+  private static int countActiveBans(Database db, String targetVal) throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT COUNT(*) FROM p9_fairplay_bans WHERE target_value = ? AND active = 1")) {
+      ps.setString(1, targetVal);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int countAllBans(Database db) throws Exception {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM p9_fairplay_bans")) {
+      return rs.next() ? rs.getInt(1) : 0;
+    }
+  }
+
+  private static void checkEvidenceIpAndBan(
+      Database db, String kind, long owner, String expectedIp, boolean expectBanIdPositive)
+      throws Exception {
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement(
+                "SELECT detail FROM p9_fairplay_evidence WHERE category = ? AND owner = ? ORDER BY id DESC LIMIT 1")) {
+      ps.setString(1, kind);
+      ps.setLong(2, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "evidence row exists for kind=" + kind + " owner=" + owner);
+        String detail = rs.getString(1);
+        check(
+            detail != null && detail.contains("\"ip\":\"" + expectedIp + "\""),
+            "evidence detail contains ip=" + expectedIp + " actual=" + detail);
+        if (expectBanIdPositive) {
+          check(
+              detail.contains("\"ban_id\":") && !detail.contains("\"ban_id\":0"),
+              "evidence detail has ban_id > 0 actual=" + detail);
+        } else {
+          check(
+              detail.contains("\"ban_id\":0"),
+              "observe-only evidence detail has ban_id == 0 actual=" + detail);
+        }
+      }
+    }
+  }
+
   private static Session newSession(
       String id, int charId, String account, int serial, EmbeddedChannel channel) {
-    Session session = new Session(id, channel, null);
+    Session session = new Session(id, channel, Stage.GAME);
     session.characterId(charId);
     session.account(account);
     session.playerSerial(serial);

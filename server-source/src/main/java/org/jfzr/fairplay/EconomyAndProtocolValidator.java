@@ -18,11 +18,14 @@ import static org.jfzr.fairplay.Signal.Kind.*;
  */
 public final class EconomyAndProtocolValidator {
   private static final Logger log = LoggerFactory.getLogger(EconomyAndProtocolValidator.class);
-  private static final String CHARACTER_INVENTORY_SCOPED_SQL =
-      "SELECT id, character_id, item_serial, item_serial_hi FROM character_inventory "
-          + "WHERE item_serial IN ("
-          + "SELECT DISTINCT item_serial FROM character_inventory "
-          + "WHERE character_id = ? AND (item_serial != 0 OR COALESCE(item_serial_hi, 0) != 0)"
+  static final String CHARACTER_INVENTORY_SCOPED_SQL =
+      "SELECT ci.id, ci.character_id, ci.item_serial, ci.item_serial_hi FROM character_inventory ci "
+          + "WHERE EXISTS ("
+          + "SELECT 1 FROM character_inventory target "
+          + "WHERE target.character_id = ? "
+          + "AND (target.item_serial != 0 OR COALESCE(target.item_serial_hi, 0) != 0) "
+          + "AND target.item_serial = ci.item_serial "
+          + "AND COALESCE(target.item_serial_hi, 0) = COALESCE(ci.item_serial_hi, 0)"
           + ")";
   public enum Source {
     LOOT,
