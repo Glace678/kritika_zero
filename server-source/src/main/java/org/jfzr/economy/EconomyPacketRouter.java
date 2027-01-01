@@ -76,10 +76,6 @@ public final class EconomyPacketRouter {
   }
 
   public static boolean tryHandle(GameContext ctx, Session clientSession, Packet packet) {
-    int op = packet.opcode();
-    if ((op == 0xd20f || op == 0x67ee) && ctx.database().solo().enabled()) {
-      beforeStage(clientSession);
-    }
     return Local.INDEX.run(ctx, clientSession, packet);
   }
 
