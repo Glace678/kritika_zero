@@ -282,16 +282,21 @@ final class QuestProgressStore {
         return new QuestRuntimeDao.GiveUpOutcome(false, List.of());
       }
       boolean changed = QuestActionCoordinator.resetAbandonedQuest(connection, character, quest) > 0;
+      if (!changed) {
+        tx.commit();
+        return new QuestRuntimeDao.GiveUpOutcome(false, List.of());
+      }
       List<RewardInventory.Removed> removed = List.of();
-      if (changed) {
-        if (shouldClearAcceptRewardEvent(rule)) {
-          removed = reclaimAcceptRewardItems(connection, character, rule);
+      if (shouldClearAcceptRewardEvent(rule)) {
+        ReclaimOutcome reclaimOutcome = reclaimAcceptRewardItems(connection, character, rule);
+        removed = reclaimOutcome.removed();
+        if (reclaimOutcome.fullyReclaimedWithZeroResidual()) {
           clearAcceptRewardEvent(connection, character, rule);
         }
-        clearQuestProgressForAbandon(connection, character, quest);
       }
+      clearQuestProgressForAbandon(connection, character, quest);
       tx.commit();
-      return new QuestRuntimeDao.GiveUpOutcome(changed, removed);
+      return new QuestRuntimeDao.GiveUpOutcome(true, removed);
     } catch (Exception failure) {
       throw new IllegalStateException("Give up quest failed", failure);
     }
@@ -317,26 +322,36 @@ final class QuestProgressStore {
     return true;
   }
 
-  private static List<RewardInventory.Removed> reclaimAcceptRewardItems(
+  private record ReclaimOutcome(
+      List<RewardInventory.Removed> removed, boolean fullyReclaimedWithZeroResidual) {}
+
+  private static ReclaimOutcome reclaimAcceptRewardItems(
       Connection connection, long character, QuestRulesDao.Rule rule) throws Exception {
     var items = rule.reward("ACCEPT").child("ItemsToGive").pairs();
     if (items.isEmpty()) {
-      return List.of();
+      return new ReclaimOutcome(List.of(), false);
     }
     var removed = new ArrayList<RewardInventory.Removed>();
+    boolean hasPositiveItem = false;
+    boolean fullyReclaimedWithZeroResidual = true;
     for (var entry : items.entrySet()) {
       int qty = Integer.parseInt(entry.getValue());
       if (qty <= 0) {
         continue;
       }
+      hasPositiveItem = true;
       long held = RewardInventory.count(connection, character, entry.getKey(), true);
       int reclaim = (int) Math.min(qty, held);
       if (reclaim > 0) {
         removed.addAll(
             RewardInventory.remove(connection, character, entry.getKey(), reclaim, true));
       }
+      if (reclaim != qty || RewardInventory.totalCount(connection, character, entry.getKey()) != 0) {
+        fullyReclaimedWithZeroResidual = false;
+      }
     }
-    return List.copyOf(removed);
+    return new ReclaimOutcome(
+        List.copyOf(removed), hasPositiveItem && fullyReclaimedWithZeroResidual);
   }
 
   private static void clearAcceptRewardEvent(
