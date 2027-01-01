@@ -36,9 +36,9 @@ public final class Phase10NavigationFunnelAndShortestRegression {
         Point2 finish = point(2, 2);
 
         rejectWithMessage(() -> Funnel.pull(List.of(face, face), start, finish),
-            "Corridor contains consecutive duplicate faces");
+            "Funnel corridor must be simple without repeated triangles");
         rejectWithMessage(() -> Funnel.pull(List.of(face, rotatedSameFace), start, finish),
-            "Corridor contains consecutive duplicate faces");
+            "Funnel corridor must be simple without repeated triangles");
     }
 
     private static void verifyFunnelPreservesSingleAndValidCorridors() {
