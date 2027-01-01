@@ -41,8 +41,9 @@ final class AdminAuth {
   static final int RESERVED_SUPER_ADMIN_SLOTS = 16;
   private static final int MAX_ATTEMPTS = 4096;
   private static final int MAX_LOGIN_PER_IP = 1;
-  private static final String UNKNOWN_USER_BUCKET = "<unknown>";
+  private static final int THROTTLE_SLOTS = 16;
   private final byte[] signing = bytes(32);
+  private final byte[] bucketSalt = bytes(32);
   private final Map<String, Login> active = new ConcurrentHashMap<>();
   private final Map<String, Long> issuedOrder = new ConcurrentHashMap<>();
   private long nextSessionOrder = 0L;
@@ -132,10 +133,25 @@ final class AdminAuth {
             inputEqualKey.getBytes(StandardCharsets.UTF_8));
   }
 
+  private int throttleSlot(String user) {
+    String normalizedUser = user == null ? "" : user.strip();
+    try {
+      Mac hmac = Mac.getInstance("HmacSHA256");
+      hmac.init(new SecretKeySpec(bucketSalt, "HmacSHA256"));
+      byte[] digest = hmac.doFinal(normalizedUser.getBytes(StandardCharsets.UTF_8));
+      int hash =
+          ((digest[0] & 0xFF) << 24)
+              | ((digest[1] & 0xFF) << 16)
+              | ((digest[2] & 0xFF) << 8)
+              | (digest[3] & 0xFF);
+      return Math.floorMod(hash, THROTTLE_SLOTS);
+    } catch (GeneralSecurityException ex) {
+      throw new IllegalStateException("hmac_sha256_unavailable", ex);
+    }
+  }
+
   private String throttleKey(String address, String user) {
-    String normalizedUser =
-        (user != null && credentials.containsKey(user)) ? user : UNKNOWN_USER_BUCKET;
-    return address + "\0" + normalizedUser;
+    return address + "\0slot:" + throttleSlot(user);
   }
 
   private void checkNotThrottled(String key) {
@@ -233,16 +249,6 @@ final class AdminAuth {
       }
       loginSlots.release();
       releaseIpLoginSlot(address);
-    }
-  }
-
-  private void recordFailedAttempt(String attemptKey) {
-    synchronized (attempts) {
-      if (!attempts.containsKey(attemptKey) && attempts.size() >= 1024) {
-        attempts.remove(attempts.keySet().iterator().next());
-      }
-      int n = Math.min(7, attempts.getOrDefault(attemptKey, new Throttle(0, 0)).n + 1);
-      attempts.put(attemptKey, new Throttle(n, System.nanoTime() + 250_000_000L * (1L << n)));
     }
   }
 
