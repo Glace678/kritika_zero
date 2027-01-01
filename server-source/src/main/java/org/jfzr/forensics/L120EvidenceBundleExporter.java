@@ -91,11 +91,21 @@ public final class L120EvidenceBundleExporter {
 
   public static String exportJson(
       EvidenceCase evidenceCase, L120PiiRedactor.RedactionMode mode) {
-    return export(evidenceCase, mode).canonicalJson();
+    return export(evidenceCase, mode, null).canonicalJson();
+  }
+
+  public static String exportJson(
+      EvidenceCase evidenceCase, L120PiiRedactor.RedactionMode mode, byte[] hmacKey) {
+    return export(evidenceCase, mode, hmacKey).canonicalJson();
   }
 
   public static ExportedBundle export(
       EvidenceCase evidenceCase, L120PiiRedactor.RedactionMode mode) {
+    return export(evidenceCase, mode, null);
+  }
+
+  public static ExportedBundle export(
+      EvidenceCase evidenceCase, L120PiiRedactor.RedactionMode mode, byte[] hmacKey) {
     Objects.requireNonNull(evidenceCase, "evidenceCase");
     Objects.requireNonNull(mode, "mode");
     L120PiiRedactor.RedactionContext ctx =
@@ -106,11 +116,16 @@ public final class L120EvidenceBundleExporter {
             evidenceCase.subjectCharacterId(),
             mode,
             false);
-    return export(evidenceCase, ctx);
+    return export(evidenceCase, ctx, hmacKey);
   }
 
   public static ExportedBundle export(
       EvidenceCase evidenceCase, L120PiiRedactor.RedactionContext context) {
+    return export(evidenceCase, context, null);
+  }
+
+  public static ExportedBundle export(
+      EvidenceCase evidenceCase, L120PiiRedactor.RedactionContext context, byte[] hmacKey) {
     Objects.requireNonNull(evidenceCase, "evidenceCase");
     Objects.requireNonNull(context, "context");
 
@@ -123,8 +138,8 @@ public final class L120EvidenceBundleExporter {
         buildMetaSection(evidenceCase, redaction.mode(), redaction.redactedFieldCount()));
     sections.putAll(redaction.redactedSections());
 
-    Map<String, Object> sealed = L120BundleIntegrity_PR1443.seal(sections);
-    String canonicalJson = L120CanonicalJson_PR1443.toJson(sealed);
+    Map<String, Object> sealed = L120BundleIntegrity_PR1443.seal(sections, hmacKey);
+    String canonicalJson = L120CanonicalJson.toCanonicalJson(sealed);
     @SuppressWarnings("unchecked")
     Map<String, Object> integrity =
         (Map<String, Object>) sealed.get(L120BundleIntegrity_PR1443.INTEGRITY_SECTION);

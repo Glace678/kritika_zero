@@ -17,8 +17,11 @@ import static org.jfzr.forensics.L120EvidenceBundleExporter_WT6.parseValidatedBu
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayEnforcementEngine.Decision;
 import org.jfzr.fairplay.FairPlayEnforcementEngine.Grade;
@@ -40,6 +43,14 @@ import org.jfzr.forensics.L120EvidenceBundleModels_WT6.WeightSource;
 /** L120 独立离线重放核验器（4 步流水线：完整性 -> 隔离重放 -> 阈值漂移 -> 单证孤立风险）。 */
 public final class L120EvidenceBundleVerifier {
   public static final double SCORE_TOLERANCE = 1e-6;
+  private static final List<String> CONTENT_SECTIONS =
+      List.of(SECTION_HEADER, SECTION_POLICY, SECTION_SIGNALS, SECTION_CROSS);
+  private static final Set<String> ALLOWED_TOP_LEVEL_KEYS =
+      Set.of(SECTION_HEADER, SECTION_POLICY, SECTION_SIGNALS, SECTION_CROSS, SECTION_INTEGRITY);
+  private static final Set<String> ALLOWED_INTEGRITY_KEYS =
+      Set.of("sectionHashes", "chainHash", "hmacSha256");
+  private static final Set<String> ALLOWED_SECTION_HASH_KEYS =
+      Set.of(SECTION_HEADER, SECTION_POLICY, SECTION_SIGNALS, SECTION_CROSS);
 
   private L120EvidenceBundleVerifier() {}
 
@@ -95,18 +106,49 @@ public final class L120EvidenceBundleVerifier {
   }
 
   private static IntegrityOutcome verifyIntegrity(Map<String, Object> root, byte[] hmacKey) {
-    List<String> tampered = new ArrayList<>();
+    Set<String> tampered = new LinkedHashSet<>();
+    if (L120EvidenceBundleCanonicalJson.hasUnknownKeys(root, ALLOWED_TOP_LEVEL_KEYS)) {
+      tampered.add(SECTION_INTEGRITY);
+    }
     Map<String, Object> integrityMap = getMap(root, SECTION_INTEGRITY);
     Map<String, Object> declaredHashes =
         integrityMap == null ? null : getMap(integrityMap, "sectionHashes");
     if (integrityMap == null || declaredHashes == null) {
       return new IntegrityOutcome(false, false, List.of(SECTION_INTEGRITY), null);
     }
+    if (L120EvidenceBundleCanonicalJson.hasUnknownKeys(integrityMap, ALLOWED_INTEGRITY_KEYS)
+        || L120EvidenceBundleCanonicalJson.hasInvalidStringEntries(
+            declaredHashes, ALLOWED_SECTION_HASH_KEYS)) {
+      tampered.add(SECTION_INTEGRITY);
+    }
 
-    List<String> sections = List.of(SECTION_HEADER, SECTION_POLICY, SECTION_SIGNALS, SECTION_CROSS);
-    List<String> actualList = new ArrayList<>(4);
-    Map<String, String> verifiedMap = new java.util.LinkedHashMap<>();
-    for (String section : sections) {
+    List<String> actualList = new ArrayList<>(CONTENT_SECTIONS.size());
+    Map<String, String> verifiedMap = new LinkedHashMap<>();
+    verifyContentSections(root, declaredHashes, actualList, verifiedMap, tampered);
+
+    String expectedChain =
+        L120EvidenceBundleCanonicalJson.sha256Hex(L120EvidenceBundleCanonicalJson.encode(actualList));
+    String declaredChain = getString(integrityMap, "chainHash");
+    if (!L120EvidenceBundleCanonicalJson.constantTimeEquals(expectedChain, declaredChain)) {
+      tampered.add("chainHash");
+    }
+
+    boolean hmacVerified = verifyOptionalHmac(hmacKey, expectedChain, integrityMap, tampered);
+    if (!tampered.isEmpty()) {
+      return new IntegrityOutcome(false, hmacVerified, List.copyOf(tampered), null);
+    }
+    String declaredHmac = getString(integrityMap, "hmacSha256");
+    IntegrityManifest manifest = new IntegrityManifest(verifiedMap, expectedChain, declaredHmac);
+    return new IntegrityOutcome(true, hmacVerified, List.of(), manifest);
+  }
+
+  private static void verifyContentSections(
+      Map<String, Object> root,
+      Map<String, Object> declaredHashes,
+      List<String> actualList,
+      Map<String, String> verifiedMap,
+      Set<String> tampered) {
+    for (String section : CONTENT_SECTIONS) {
       Object sectionObj = root.get(section);
       String declared = getString(declaredHashes, section);
       if (sectionObj == null || declared == null) {
@@ -123,26 +165,27 @@ public final class L120EvidenceBundleVerifier {
         tampered.add(section);
       }
     }
-
-    String expectedChain =
-        L120EvidenceBundleCanonicalJson.sha256Hex(L120EvidenceBundleCanonicalJson.encode(actualList));
-    String declaredChain = getString(integrityMap, "chainHash");
-    if (!L120EvidenceBundleCanonicalJson.constantTimeEquals(expectedChain, declaredChain)) {
-      tampered.add("chainHash");
-    }
-
-    String declaredHmac = getString(integrityMap, "hmacSha256");
-    boolean hmacVerified = verifyOptionalHmac(hmacKey, expectedChain, declaredHmac, tampered);
-    if (!tampered.isEmpty()) {
-      return new IntegrityOutcome(false, hmacVerified, tampered, null);
-    }
-    IntegrityManifest manifest = new IntegrityManifest(verifiedMap, expectedChain, declaredHmac);
-    return new IntegrityOutcome(true, hmacVerified, List.of(), manifest);
   }
 
   private static boolean verifyOptionalHmac(
-      byte[] hmacKey, String expectedChain, String declaredHmac, List<String> tampered) {
-    if (hmacKey == null || hmacKey.length == 0) {
+      byte[] hmacKey,
+      String expectedChain,
+      Map<String, Object> integrityMap,
+      Set<String> tampered) {
+    boolean hasHmacField = integrityMap.containsKey("hmacSha256");
+    Object rawHmac = integrityMap.get("hmacSha256");
+    if (hasHmacField && !(rawHmac instanceof String)) {
+      tampered.add("hmacSha256");
+      return false;
+    }
+    String declaredHmac = (String) rawHmac;
+    boolean hasDeclaredHmac = declaredHmac != null && !declaredHmac.isEmpty();
+    boolean hasKey = hmacKey != null && hmacKey.length > 0;
+    if (!hasKey && !hasDeclaredHmac) {
+      return false;
+    }
+    if (!hasKey || !hasDeclaredHmac) {
+      tampered.add("hmacSha256");
       return false;
     }
     String expectedHmac = L120EvidenceBundleCanonicalJson.hmacSha256Hex(hmacKey, expectedChain);
