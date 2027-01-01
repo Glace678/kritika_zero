@@ -32,9 +32,12 @@ public final class L092_WashTradeAntiPoisonGuard {
   private static final int DEFAULT_PAIR_BLOCK_THRESHOLD = 3;
   private static final int DEFAULT_SAME_ORIGIN_PAIR_THRESHOLD = 2;
   private static final int MAX_PAIR_EVENTS_RETAINED = 64;
+  private static final int MAX_TRACKED_KEYS = 16_384;
 
   private static final L092_WashTradeAntiPoisonGuard DEFAULT_INSTANCE =
-      new L092_WashTradeAntiPoisonGuard(Config.fromSystemProperties());
+      new L092_WashTradeAntiPoisonGuard(Config.fromSystemProperties(), false);
+  private static final L092_WashTradeAntiPoisonGuard HARDENED_INSTANCE =
+      new L092_WashTradeAntiPoisonGuard(Config.fromSystemProperties(), true);
 
   public enum DecisionCode {
     ALLOWED,
@@ -126,20 +129,34 @@ public final class L092_WashTradeAntiPoisonGuard {
   private record PairStats(int dealCount, boolean bidirectional) {}
 
   private final Config config;
+  private final boolean coldStartHardBlock;
   private final Object lock = new Object();
   private final Map<String, Deque<Long>> cleanPriceBuckets = new HashMap<>();
   private final Map<String, Deque<PairEvent>> pairWindows = new HashMap<>();
 
   public L092_WashTradeAntiPoisonGuard() {
-    this(Config.defaults());
+    this(Config.defaults(), false);
   }
 
   public L092_WashTradeAntiPoisonGuard(Config config) {
+    this(config, false);
+  }
+
+  public L092_WashTradeAntiPoisonGuard(Config config, boolean coldStartHardBlock) {
     this.config = Objects.requireNonNull(config, "config");
+    this.coldStartHardBlock = coldStartHardBlock;
   }
 
   public static L092_WashTradeAntiPoisonGuard defaultInstance() {
     return DEFAULT_INSTANCE;
+  }
+
+  public static L092_WashTradeAntiPoisonGuard hardenedInstance() {
+    return HARDENED_INSTANCE;
+  }
+
+  public boolean coldStartHardBlockEnabled() {
+    return coldStartHardBlock;
   }
 
   public Config config() {
@@ -228,7 +245,7 @@ public final class L092_WashTradeAntiPoisonGuard {
           : DecisionCode.BLOCK_PAIR_WASH_TRADE;
     }
     if (coldStart) {
-      return decideColdStart(referencePrice, ratio);
+      return decideColdStart(referencePrice, ratio, sameOrigin);
     }
     if (ratio >= config.hardBlockPriceRatio()) {
       return DecisionCode.BLOCK_EXTREME_PRICE;
@@ -242,9 +259,15 @@ public final class L092_WashTradeAntiPoisonGuard {
     return DecisionCode.ALLOWED;
   }
 
-  private DecisionCode decideColdStart(long referencePrice, double ratio) {
+  private DecisionCode decideColdStart(long referencePrice, double ratio, boolean sameOrigin) {
     if (referencePrice <= 0L) {
       return DecisionCode.COLD_START_SEED;
+    }
+    if (coldStartHardBlock && ratio >= config.hardBlockPriceRatio()) {
+      return DecisionCode.BLOCK_EXTREME_PRICE;
+    }
+    if (coldStartHardBlock && sameOrigin && ratio >= config.warnPriceRatio()) {
+      return DecisionCode.BLOCK_SAME_ORIGIN_WASH_TRADE;
     }
     if (ratio >= config.warnPriceRatio()) {
       return DecisionCode.COLD_START_WARN;
@@ -278,19 +301,25 @@ public final class L092_WashTradeAntiPoisonGuard {
   }
 
   private PairStats recordAndInspectPair(DealRequest request, long now) {
-    String pairKey = canonicalPairKey(request.sellerAccountId(), request.buyerAccountId());
+    long sellerEntity = request.sellerAccountId() > 0L ? request.sellerAccountId() : request.sellerCharId();
+    long buyerEntity = request.buyerAccountId() > 0L ? request.buyerAccountId() : request.buyerCharId();
+    String prefix = (request.sellerAccountId() > 0L && request.buyerAccountId() > 0L) ? "acc:" : "char:";
+    String pairKey = prefix + canonicalPairKey(sellerEntity, buyerEntity);
+    if (pairWindows.size() >= MAX_TRACKED_KEYS && !pairWindows.containsKey(pairKey)) {
+      evictExpiredPairs(now - config.pairWindowMs());
+    }
     Deque<PairEvent> events = pairWindows.computeIfAbsent(pairKey, ignored -> new ArrayDeque<>());
     long cutoff = now - config.pairWindowMs();
     while (!events.isEmpty() && events.peekFirst().timestampMs() < cutoff) {
       events.pollFirst();
     }
-    events.addLast(new PairEvent(now, request.sellerAccountId(), request.buyerAccountId()));
+    events.addLast(new PairEvent(now, sellerEntity, buyerEntity));
     while (events.size() > MAX_PAIR_EVENTS_RETAINED) {
       events.pollFirst();
     }
     boolean hasForward = false;
     boolean hasReverse = false;
-    long low = Math.min(request.sellerAccountId(), request.buyerAccountId());
+    long low = Math.min(sellerEntity, buyerEntity);
     for (PairEvent ev : events) {
       if (ev.sellerAccountId() == low) {
         hasForward = true;
@@ -301,7 +330,25 @@ public final class L092_WashTradeAntiPoisonGuard {
     return new PairStats(events.size(), hasForward && hasReverse);
   }
 
+  private void evictExpiredPairs(long cutoff) {
+    pairWindows.entrySet().removeIf(e -> e.getValue().isEmpty() || e.getValue().peekLast().timestampMs() < cutoff);
+    if (pairWindows.size() >= MAX_TRACKED_KEYS) {
+      var it = pairWindows.keySet().iterator();
+      if (it.hasNext()) {
+        it.next();
+        it.remove();
+      }
+    }
+  }
+
   private void appendCleanPrice(String bucketKey, long unitPrice) {
+    if (cleanPriceBuckets.size() >= MAX_TRACKED_KEYS && !cleanPriceBuckets.containsKey(bucketKey)) {
+      var it = cleanPriceBuckets.keySet().iterator();
+      if (it.hasNext()) {
+        it.next();
+        it.remove();
+      }
+    }
     Deque<Long> window = cleanPriceBuckets.computeIfAbsent(bucketKey, ignored -> new ArrayDeque<>());
     window.addLast(unitPrice);
     while (window.size() > config.windowSize()) {

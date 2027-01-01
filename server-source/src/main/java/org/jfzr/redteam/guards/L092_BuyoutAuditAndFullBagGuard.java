@@ -262,11 +262,28 @@ public final class L092_BuyoutAuditAndFullBagGuard {
     } catch (IllegalArgumentException rejected) {
       return handleIllegalArgumentRejection(db, rejected);
     } catch (Exception unexpected) {
+      if (findFullBagException(unexpected) != null) {
+        LOG.warn(
+            "[L092-full-bag] Guarded tx buyout rejected (wrapped bag full): listingId={} buyerId={} code={}",
+            listingId, buyerId, ERR_BUYOUT_FULL_BAG);
+        return new BuyoutGuardResult(1, ERR_BUYOUT_FULL_BAG, null, false);
+      }
       LOG.error(
           "[L092-buyout-guard] Unexpected tx buyout failure: listingId={} buyerId={}",
           listingId, buyerId, unexpected);
       return new BuyoutGuardResult(1, ERR_BUYOUT_REJECTED, null, false);
     }
+  }
+
+  private static Throwable findFullBagException(Throwable error) {
+    Throwable cursor = error;
+    for (int depth = 0; depth <= MAX_CAUSE_UNWRAP_DEPTH && cursor != null; depth++) {
+      if (cursor instanceof RewardInventory.Full || cursor instanceof BuyoutFullBagException) {
+        return cursor;
+      }
+      cursor = cursor.getCause();
+    }
+    return null;
   }
 
   private static BuyoutGuardResult handleIllegalArgumentRejection(
