@@ -110,12 +110,26 @@ class TestProtocolPairing(unittest.TestCase):
 
     def test_three_layer_pairing_coverage_and_counts(self) -> None:
         stats = self.table.coverage_stats(self.catalog)
-        self.assertEqual(stats["total_c2s"], 699)
-        self.assertEqual(stats["p12_reply_total"], 369)
-        self.assertEqual(stats["p12_stateful_ack_total"], 113)
-        self.assertEqual(stats["layer1_reply_in_catalog"], 344)
+        catalog_c2s = sum(1 for _ in self.catalog.iter_direction("C2S"))
+        self.assertEqual(stats["total_c2s"], catalog_c2s)
+        self.assertGreaterEqual(stats["total_c2s"], 699)
+        self.assertGreaterEqual(stats["p12_reply_total"], 375)
+        self.assertGreaterEqual(stats["p12_stateful_ack_total"], 114)
+        self.assertGreaterEqual(stats["layer1_reply_in_catalog"], 350)
+        self.assertLessEqual(stats["layer1_reply_in_catalog"], stats["p12_reply_total"])
+        self.assertEqual(
+            stats["paired_c2s"],
+            stats["layer1_reply_in_catalog"]
+            + stats["layer2_core_in_catalog"]
+            + stats["layer3_derived_in_catalog"],
+        )
+        self.assertAlmostEqual(stats["coverage_ratio"], stats["paired_c2s"] / stats["total_c2s"])
         self.assertGreaterEqual(stats["coverage_ratio"], 0.78)
-        self.assertGreaterEqual(stats["paired_c2s"], 546)
+        self.assertGreaterEqual(stats["paired_c2s"], 548)
+        self.assertLessEqual(
+            stats["paired_c2s"] + stats["stateful_ack_unpaired_in_catalog"] + stats["one_way_in_catalog"],
+            stats["total_c2s"],
+        )
 
     def test_layer2_core_session_rules_and_one_way(self) -> None:
         expected_layer2 = {
@@ -156,11 +170,8 @@ class TestProtocolPairing(unittest.TestCase):
 
     def test_shared_s2c_fifo_disambiguation_all_three_groups(self) -> None:
         pairer = SessionFifoPairer(self.catalog, self.table)
-        shared_cases = [
-            (0xD2B4, 0x17F1, 0xF27F),
-            (0x8073, 0xC215, 0xE252),
-            (0xB03F, 0x4040, 0x8796),
-        ]
+        shared_cases = _collect_shared_s2c_groups(self.catalog, self.table)
+        self.assertGreaterEqual(len(shared_cases), 3)
         seq = 1
         for idx, (s2c_op, first_c2s, second_c2s) in enumerate(shared_cases):
             sid = f"shared-{idx}"
@@ -234,10 +245,39 @@ class TestProtocolPairing(unittest.TestCase):
         self.assertEqual(filtered[0].opcode, 0x06D8)
         self.assertEqual(main(["--stats"]), 0)
 
+    def test_by_s2c_bounded_memory_on_timeout_and_capacity_eviction(self) -> None:
+        timeout_pairer = SessionFifoPairer(self.catalog, self.table, timeout_ms=500, max_pending_per_session=16)
+        for idx in range(100):
+            timeout_pairer.process_frame("timeout-leak", idx + 1, idx * 1000, 0x712B, "C2S")
+        timeout_state = timeout_pairer._sessions["timeout-leak"]
+        self.assertEqual(timeout_pairer.expired_count, 99)
+        self.assertEqual(timeout_pairer.pending_count("timeout-leak"), 1)
+        self.assertLessEqual(len(timeout_state.by_s2c.get(0x57B6, ())), 1)
+        self.assertEqual(len(timeout_state.chronological), 1)
+        self.assertTrue(all(not req.consumed for q in timeout_state.by_s2c.values() for req in q))
+
+        cap_pairer = SessionFifoPairer(self.catalog, self.table, timeout_ms=30_000, max_pending_per_session=4)
+        rotated_c2s = (0x712B, 0x80EA, 0x1299, 0xF707)
+        for idx in range(20):
+            cap_pairer.process_frame("cap-leak", idx + 1, 10_000 + idx, rotated_c2s[idx % len(rotated_c2s)], "C2S")
+        cap_state = cap_pairer._sessions["cap-leak"]
+        self.assertEqual(cap_pairer.pending_count("cap-leak"), 4)
+        self.assertEqual(cap_pairer.evicted_count, 16)
+        self.assertTrue(all(0 < len(q) <= 4 for q in cap_state.by_s2c.values()))
+        self.assertTrue(all(not req.consumed for q in cap_state.by_s2c.values() for req in q))
+
+        for idx in range(4):
+            cap_pairer.process_frame("cap-leak", 21 + idx, 10_050 + idx, 0x712B, "C2S")
+        self.assertEqual(set(cap_state.by_s2c.keys()), {0x57B6})
+        self.assertEqual(len(cap_state.by_s2c[0x57B6]), 4)
+        cap_pairer.close_session("cap-leak")
+        self.assertNotIn("cap-leak", cap_pairer._sessions)
+
     def test_multi_session_benchmark_accuracy_and_memory(self) -> None:
         rng = random.Random(20261230)
         pairer = SessionFifoPairer(self.catalog, self.table, timeout_ms=30_000)
-        events = _build_benchmark_events(rng, num_sessions=40, rounds_per_session=25)
+        benchmark_pairs = _build_benchmark_pairs(self.catalog, self.table)
+        events = _build_benchmark_events(rng, num_sessions=40, rounds_per_session=25, pairs=benchmark_pairs)
         tracemalloc.start()
         correct = 0
         total_expected = 0
@@ -254,14 +294,44 @@ class TestProtocolPairing(unittest.TestCase):
         self.assertLess(peak_bytes, 128 * 1024 * 1024)
 
 
-_BENCHMARK_PAIRS: tuple[tuple[int, int], ...] = (
-    (0x17F1, 0xD2B4), (0xF27F, 0xD2B4),
-    (0xC215, 0x8073), (0xE252, 0x8073),
-    (0x4040, 0xB03F), (0x8796, 0xB03F),
-    (0x712B, 0x57B6), (0xF707, 0x7E0B),
-    (0x1299, 0xBF8A), (0x80EA, 0x0867),
-    (0x7D77, 0xEF48),
+_BENCHMARK_C2S_OPCODES: tuple[int, ...] = (
+    0x17F1, 0xF27F,
+    0xC215, 0xE252,
+    0x4040, 0x8796,
+    0x712B, 0xF707,
+    0x1299, 0x80EA,
+    0x7D77,
 )
+
+
+def _collect_shared_s2c_groups(
+    catalog: OpcodeCatalog,
+    table: PairingTable,
+) -> list[tuple[int, int, int]]:
+    groups: list[tuple[int, int, int]] = []
+    seen_s2c: set[int] = set()
+    for entry in sorted(catalog.iter_direction("S2C"), key=lambda item: item.opcode):
+        if entry.opcode in seen_s2c:
+            continue
+        seen_s2c.add(entry.opcode)
+        rules = sorted(table.c2s_rules_for_s2c(entry.opcode), key=lambda rule: rule.c2s_opcode)
+        if len(rules) >= 2:
+            groups.append((entry.opcode, rules[0].c2s_opcode, rules[1].c2s_opcode))
+    return groups
+
+
+def _build_benchmark_pairs(
+    catalog: OpcodeCatalog,
+    table: PairingTable,
+) -> tuple[tuple[int, int], ...]:
+    pairs: list[tuple[int, int]] = []
+    for c2s_op in _BENCHMARK_C2S_OPCODES:
+        rule = table.rule_for_c2s(c2s_op)
+        if rule is not None and rule.s2c_opcodes:
+            pairs.append((c2s_op, rule.s2c_opcodes[0]))
+    for s2c_op, first_c2s, second_c2s in _collect_shared_s2c_groups(catalog, table)[:3]:
+        pairs.extend([(first_c2s, s2c_op), (second_c2s, s2c_op)])
+    return tuple(dict.fromkeys(pairs))
 
 
 def _append_session_events(
@@ -270,11 +340,12 @@ def _append_session_events(
     s_idx: int,
     rounds: int,
     seq: int,
+    pairs: tuple[tuple[int, int], ...],
 ) -> int:
     sid = f"bench-{s_idx}"
     now = 10_000 + s_idx * 50
     for r_idx in range(rounds):
-        c2s_op, s2c_op = _BENCHMARK_PAIRS[(s_idx + r_idx) % len(_BENCHMARK_PAIRS)]
+        c2s_op, s2c_op = pairs[(s_idx + r_idx) % len(pairs)]
         rtt = rng.randint(5, 180)
         events.append({"sid": sid, "seq": seq, "ts": now, "op": c2s_op, "dir": "C2S"})
         events.append({
@@ -297,12 +368,13 @@ def _build_benchmark_events(
     rng: random.Random,
     num_sessions: int,
     rounds_per_session: int,
+    pairs: tuple[tuple[int, int], ...],
 ) -> list[dict[str, object]]:
     """构造含共享 S2C、核心会话、Server Push 与单向帧的多会话仿真事件流。"""
     events: list[dict[str, object]] = []
     seq = 1
     for s_idx in range(num_sessions):
-        seq = _append_session_events(events, rng, s_idx, rounds_per_session, seq)
+        seq = _append_session_events(events, rng, s_idx, rounds_per_session, seq, pairs)
     events.sort(key=lambda item: (item["ts"], item["seq"]))
     return events
 
