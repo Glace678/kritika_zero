@@ -1,7 +1,7 @@
-// 【模块职责】构建 AdminControlPlane 与 LauncherApi 五维 21 项 HTTP 安全实弹靶场与回归套件。
-// 【上游入口与下游输出】独立回环进程内拉起读写控制面与启动器接口，输出 21 项探测结果、正例与胶囊单测汇总。
+// 【模块职责】构建 AdminControlPlane 与 LauncherApi 五维 22 项 HTTP 安全实弹靶场与回归套件。
+// 【上游入口与下游输出】独立回环进程内拉起读写控制面与启动器接口，输出 22 项探测结果、正例与胶囊单测汇总。
 // 【线程模型与不变量】全程使用临时目录、独立 SQLite 与随机回环端口（port=0），finally 全量关闭线程与清理临时文件。
-// 【修改后的验证入口】默认基线模式返回 0；接线完成后附加 -Dl075.strictWired=true 作为 21/21 全绿门禁。
+// 【修改后的验证入口】默认基线模式返回 0；接线完成后附加 -DL075_STRICT_WIRED=true（或 -Dl075.strictWired=true）作为全绿门禁。
 package org.jfzr.redteam.fuzz;
 
 import com.sun.net.httpserver.HttpServer;
@@ -34,10 +34,13 @@ import org.jfzr.runtime.p18.RuntimeTelemetry;
 
 /**
  * Five-dimensional HTTP control-plane fuzz and regression arena covering AdminControlPlane,
- * ConsoleData, and LauncherApi (21 live probes + legitimate flows + L075_*Guard unit tests).
+ * ConsoleData, and LauncherApi (22 live probes + legitimate flows + L075_*Guard unit tests).
  */
 public final class AdminHttpControlFuzzTest {
-  private static final boolean STRICT_WIRED = Boolean.getBoolean("l075.strictWired");
+  private static final boolean STRICT_WIRED =
+      Boolean.getBoolean("l075.strictWired")
+          || Boolean.getBoolean("L075_STRICT_WIRED")
+          || "true".equalsIgnoreCase(System.getenv("L075_STRICT_WIRED"));
   private static final String ADMIN_PASS = "L075-Admin-" + UUID.randomUUID();
   private static final String VIEWER_PASS = "L075-Viewer-" + UUID.randomUUID();
   private static final String LAUNCHER_KEY =
@@ -53,11 +56,14 @@ public final class AdminHttpControlFuzzTest {
   private final List<ProbeResult> results = new ArrayList<>();
   private final int adminPort;
   private final int launcherPort;
+  private final String launcherAdminToken;
   private final Path tempDir;
 
-  private AdminHttpControlFuzzTest(int adminPort, int launcherPort, Path tempDir) {
+  private AdminHttpControlFuzzTest(
+      int adminPort, int launcherPort, String launcherAdminToken, Path tempDir) {
     this.adminPort = adminPort;
     this.launcherPort = launcherPort;
+    this.launcherAdminToken = launcherAdminToken;
     this.tempDir = tempDir;
   }
 
@@ -86,7 +92,8 @@ public final class AdminHttpControlFuzzTest {
               new AdminControlPlane(db, ctx.sessions(), 0, secrets, true);
           LauncherApi launcher = new LauncherApi(ctx)) {
         int lPort = extractLauncherPort(launcher);
-        var suite = new AdminHttpControlFuzzTest(admin.port(), lPort, tempDir);
+        var suite =
+            new AdminHttpControlFuzzTest(admin.port(), lPort, launcher.adminToken(), tempDir);
         int positiveChecks = suite.verifyLegitimateFlows();
         suite.runFiveDimensionMatrix();
         int guardAssertions = L075_GuardsUnitTest.runAll(tempDir.resolve("guard-unit"));
@@ -123,7 +130,7 @@ public final class AdminHttpControlFuzzTest {
     HttpResp ticket = sendRaw(launcherPort, "POST", "/api/ticket", launcherHeaders(true),
         "session=" + session);
     checks += assertOk(ticket.status == 200 && ticket.body.contains("\"ticket\""), "launcher ticket");
-    HttpResp exp = sendRaw(launcherPort, "POST", "/api/experience", launcherHeaders(true),
+    HttpResp exp = sendRaw(launcherPort, "POST", "/api/experience", launcherAdminHeaders(true),
         "multiplier=5");
     checks += assertOk(exp.status == 200 && exp.body.contains("5"), "launcher experience");
     return checks;
@@ -149,6 +156,16 @@ public final class AdminHttpControlFuzzTest {
         Map.of("Host", "127.0.0.1:" + launcherPort), "");
     record("P02", "D1-Auth", "LauncherApi", true, l1.status == 403,
         "missing X-JFZR-Control status=" + l1.status);
+
+    HttpResp noAdminTok = sendRaw(launcherPort, "POST", "/api/experience", launcherHeaders(true),
+        "multiplier=5");
+    Map<String, String> badAdminTokHdr = new LinkedHashMap<>(launcherHeaders(true));
+    badAdminTokHdr.put("X-JFZR-Admin-Token", "invalid-admin-token-0000");
+    HttpResp badAdminTok = sendRaw(launcherPort, "POST", "/api/experience", badAdminTokHdr,
+        "multiplier=5");
+    record("P11", "D1-Auth", "LauncherApi", true,
+        noAdminTok.status == 403 && badAdminTok.status == 403,
+        "missing X-JFZR-Admin-Token=" + noAdminTok.status + " wrong=" + badAdminTok.status);
 
     HttpResp v1 = adminGet("/api/view?view=audit", viewer);
     HttpResp v2 = adminPost("/api/gm", viewer, "action=ban", null);
@@ -195,15 +212,15 @@ public final class AdminHttpControlFuzzTest {
     record("P06", "D3-CRLF/Err", "AdminControlPlane", true, generic,
         "bad inventory id status=" + bad.status + " body=" + snip(bad.body));
 
-    // F04: LauncherApi raw IllegalArgumentException disclosure
-    HttpResp rawEx = sendRaw(launcherPort, "POST", "/api/experience", launcherHeaders(true),
+    // F04: LauncherApi raw IllegalArgumentException disclosure (with valid admin token)
+    HttpResp rawEx = sendRaw(launcherPort, "POST", "/api/experience", launcherAdminHeaders(true),
         "multiplier=abc");
     boolean leaked = rawEx.body.contains("For input string");
     record("F04", "D3-CRLF/Err", "LauncherApi", false, rawEx.status == 400 && !leaked,
         "multiplier=abc status=" + rawEx.status + " body=" + snip(rawEx.body));
 
-    // F05: LauncherApi CRLF / control-char injection in form parameters
-    HttpResp crlf = sendRaw(launcherPort, "POST", "/api/experience", launcherHeaders(true),
+    // F05: LauncherApi CRLF / control-char injection in form parameters (with valid admin token)
+    HttpResp crlf = sendRaw(launcherPort, "POST", "/api/experience", launcherAdminHeaders(true),
         "multiplier=3&x%0d%0aX-Injected=1");
     record("F05", "D3-CRLF/Err", "LauncherApi", false, crlf.status == 400,
         "CRLF form param status=" + crlf.status + " body=" + snip(crlf.body));
@@ -282,30 +299,30 @@ public final class AdminHttpControlFuzzTest {
     record("F08", "D5-CSRF/Hdr", "AdminControlPlane", false, refLogin.status == 403,
         "cross-site Referer POST /api/login status=" + refLogin.status);
 
-    // F09: GET /api/view?view=telemetry mutates JVM state by starting JFR stream
+    // F09: GET /api/view?view=telemetry must not mutate JVM state by starting JFR stream
     RuntimeTelemetry.stop();
     System.setProperty("p18.telemetry.gcPhases", "true");
     HttpResp tele = adminGet("/api/view?view=telemetry", admin);
     boolean startedOnGet = tele.body.contains("\"gc_stream_started\":true");
     RuntimeTelemetry.stop();
     System.clearProperty("p18.telemetry.gcPhases");
-    record("F09", "D5-CSRF/Hdr", "ConsoleData", false, !startedOnGet,
+    record("F09", "D5-CSRF/Hdr", "ConsoleData", true, !startedOnGet,
         "GET view=telemetry startedJfrStream=" + startedOnGet);
 
-    // F10: LauncherApi malicious Host (DNS rebinding) & cross-site Referer
+    // F10: LauncherApi malicious Host (DNS rebinding) & cross-site Referer rejected with 403
     Map<String, String> lEvilHost = new LinkedHashMap<>(launcherHeaders(false));
     lEvilHost.put("Host", "evil.example:" + launcherPort);
     lEvilHost.put("Referer", "https://evil.example/rebind");
     HttpResp lh = sendRaw(launcherPort, "GET", "/api/status", lEvilHost, "");
-    record("F10", "D5-CSRF/Hdr", "LauncherApi", false, lh.status == 403,
+    record("F10", "D5-CSRF/Hdr", "LauncherApi", true, lh.status == 403,
         "launcher evilHost+Referer status=" + lh.status);
 
-    // F11: LauncherApi text/plain POST accepted & missing security response headers
-    Map<String, String> lTxt = new LinkedHashMap<>(launcherHeaders(false));
+    // F11: LauncherApi text/plain POST rejected with 415 & all security response headers present
+    Map<String, String> lTxt = new LinkedHashMap<>(launcherAdminHeaders(false));
     lTxt.put("Content-Type", "text/plain");
     HttpResp lt = sendRaw(launcherPort, "POST", "/api/experience", lTxt, "multiplier=4");
     boolean lSecHdrs = hasAllSecurityHeaders(lt.headers);
-    record("F11", "D5-CSRF/Hdr", "LauncherApi", false, lt.status == 400 && lSecHdrs,
+    record("F11", "D5-CSRF/Hdr", "LauncherApi", true, lt.status == 415 && lSecHdrs,
         "launcher text/plain status=" + lt.status + " secHdrs=" + lSecHdrs);
   }
 
@@ -333,8 +350,8 @@ public final class AdminHttpControlFuzzTest {
         "L075_SUMMARY probes=%d pass=%d vulnBaseline=%d passRate=%.1f%% "
             + "baselineRegressions=0 positiveChecks=%d guardUnitAssertions=%d strictWired=%s%n",
         results.size(), totalPass, vulnRemaining, pct, positiveChecks, guardAssertions, STRICT_WIRED);
-    if (results.size() != 21 || baselinePass != 10) {
-      throw new AssertionError("Expected 21 probes with 10 baseline defenses, got "
+    if (results.size() != 22 || baselinePass != 14) {
+      throw new AssertionError("Expected 22 probes with 14 baseline defenses, got "
           + results.size() + "/" + baselinePass);
     }
     if (STRICT_WIRED && vulnRemaining > 0) {
@@ -390,6 +407,12 @@ public final class AdminHttpControlFuzzTest {
     if (form) {
       h.put("Content-Type", "application/x-www-form-urlencoded");
     }
+    return h;
+  }
+
+  private Map<String, String> launcherAdminHeaders(boolean form) {
+    Map<String, String> h = launcherHeaders(form);
+    h.put("X-JFZR-Admin-Token", launcherAdminToken);
     return h;
   }
 
