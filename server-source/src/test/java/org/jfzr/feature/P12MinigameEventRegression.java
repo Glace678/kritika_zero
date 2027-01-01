@@ -1480,6 +1480,366 @@ public final class P12MinigameEventRegression {
         "0x4B53 allows fresh session after previous timeout and settles 2000");
   }
 
+  private static void verifyBuildingCrossDayRewardAndGenericFiveRoundLoop(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("minigame-building-generic-contract.db");
+    int charId = 9902;
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedFullMinigameRewardSchema(db, charId, 50_000L, 999);
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        P12EventConfigStore.configureWindow(dao, P12MinigameEventService.EVENT_KEY_BUILDING, true, 0L, 0L);
+        P12EventConfigStore.configureWindow(
+            dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, true, 0L, 0L);
+
+        long day1Ms = ZonedDateTime.of(2026, 7, 1, 12, 0, 0, 0, SHANGHAI).toInstant().toEpochMilli();
+        long day2Ms = ZonedDateTime.of(2026, 7, 2, 12, 0, 0, 0, SHANGHAI).toInstant().toEpochMilli();
+        String day2Str = DailyGrants.businessDay(java.time.Instant.ofEpochMilli(day2Ms)).toString();
+
+        // 1. Building Day 1 play + reward succeeds.
+        Map<String, Object> buildDay1 = new LinkedHashMap<>();
+        P12MinigameEventService.handleBuilding(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING, u32Body(2)),
+            buildDay1, day1Ms);
+        check(intField(buildDay1, "Result") == 0, "building Day 1 play succeeds");
+
+        long goldBeforeBuildReward1 = readGold(db, charId);
+        long itemsBeforeBuildReward1;
+        try (Connection conn = db.open()) {
+          itemsBeforeBuildReward1 = RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_BUILDING);
+        }
+        Map<String, Object> buildReward1 = new LinkedHashMap<>();
+        P12MinigameEventService.handleBuildingEventReward(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, u32Body(2)),
+            buildReward1, day1Ms + 1_000L);
+        check(intField(buildReward1, "Result") == 0, "0xBF01 Day 1 reward succeeds");
+        check(
+            readGold(db, charId) == goldBeforeBuildReward1 + P12MinigameEventService.BUILDING_EVENT_BONUS_GOLD,
+            "0xBF01 Day 1 grants 700 gold");
+        try (Connection conn = db.open()) {
+          check(
+              RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_BUILDING)
+                  == itemsBeforeBuildReward1 + 1,
+              "0xBF01 Day 1 grants 1 enhance stone");
+        }
+
+        // 2. Day 2 without building play: 0xBF01 must reject with zero writes.
+        long goldBeforeDay2Attempt = readGold(db, charId);
+        long itemsBeforeDay2Attempt;
+        try (Connection conn = db.open()) {
+          itemsBeforeDay2Attempt = RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_BUILDING);
+        }
+        boolean crossDayRejected = false;
+        try {
+          P12MinigameEventService.handleBuildingEventReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+              new LinkedHashMap<>(), day2Ms);
+        } catch (BusinessRejectionException expected) {
+          crossDayRejected = true;
+        }
+        check(crossDayRejected, "0xBF01 Day 2 without play rejected");
+        check(readGold(db, charId) == goldBeforeDay2Attempt, "0xBF01 Day 2 rejection writes no gold");
+        try (Connection conn = db.open()) {
+          check(
+              RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_BUILDING)
+                  == itemsBeforeDay2Attempt,
+              "0xBF01 Day 2 rejection writes no item");
+          check(
+              countRewardClaims(conn, charId, P12MinigameEventService.GAME_BUILDING, day2Str) == 0,
+              "0xBF01 Day 2 rejection writes no claim row");
+        }
+
+        // 3. Day 2 play 1 time -> 0xBF01 succeeds -> second 0xBF01 on Day 2 rejected.
+        P12MinigameEventService.handleBuilding(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING, u32Body(1)),
+            new LinkedHashMap<>(), day2Ms + 1_000L);
+        long goldBeforeDay2Reward = readGold(db, charId);
+        long itemsBeforeDay2Reward;
+        try (Connection conn = db.open()) {
+          itemsBeforeDay2Reward = RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_BUILDING);
+        }
+        Map<String, Object> buildReward2 = new LinkedHashMap<>();
+        P12MinigameEventService.handleBuildingEventReward(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+            buildReward2, day2Ms + 2_000L);
+        check(intField(buildReward2, "Result") == 0, "0xBF01 Day 2 after play succeeds");
+        check(
+            readGold(db, charId) == goldBeforeDay2Reward + P12MinigameEventService.BUILDING_EVENT_BONUS_GOLD,
+            "0xBF01 Day 2 grants 700 gold");
+        try (Connection conn = db.open()) {
+          check(
+              RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_BUILDING)
+                  == itemsBeforeDay2Reward + 1,
+              "0xBF01 Day 2 grants 1 enhance stone");
+        }
+        boolean day2DupRejected = false;
+        try {
+          P12MinigameEventService.handleBuildingEventReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+              new LinkedHashMap<>(), day2Ms + 3_000L);
+        } catch (BusinessRejectionException expected) {
+          day2DupRejected = true;
+        }
+        check(day2DupRejected, "0xBF01 Day 2 duplicate rejected");
+
+        // 4. Generic minigame: 5 rounds (2 ticket + 3 gold) all settle cleanly, 6th rejected.
+        dao.incrementEventProgress(charId, P12MinigameEventService.TICKET_GENERIC, 2);
+        String day1Str = DailyGrants.businessDay(java.time.Instant.ofEpochMilli(day1Ms)).toString();
+        for (int i = 1; i <= P12MinigameEventService.GENERIC_DAILY_LIMIT; i++) {
+          long goldBefore = readGold(db, charId);
+          long itemsBefore;
+          try (Connection conn = db.open()) {
+            itemsBefore = RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_GENERIC);
+          }
+          Map<String, Object> playOv = new LinkedHashMap<>();
+          P12MinigameEventService.handleMiniGamePlay(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)),
+              playOv, day1Ms + i * 10_000L);
+          check(intField(playOv, "Result") == 0, "generic play #" + i + " succeeds");
+          long expectedAfterPlay = i <= 2 ? goldBefore : goldBefore - P12MinigameEventService.GENERIC_GOLD_COST;
+          check(readGold(db, charId) == expectedAfterPlay, "generic play #" + i + " gold cost matches");
+
+          Map<String, Object> rewardOv = new LinkedHashMap<>();
+          P12MinigameEventService.handleMiniGameReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(500 + i)),
+              rewardOv, day1Ms + i * 10_000L + 1_000L);
+          check(intField(rewardOv, "Result") == 0, "generic reward #" + i + " succeeds");
+          check(Boolean.TRUE.equals(rewardOv.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)), "generic reward #" + i + " gold sync");
+          check(
+              rewardOv.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> list && !list.isEmpty(),
+              "generic reward #" + i + " items sync");
+          check(
+              readGold(db, charId) == expectedAfterPlay + P12MinigameEventService.GENERIC_GOLD_REWARD,
+              "generic reward #" + i + " grants 600 gold");
+          try (Connection conn = db.open()) {
+            check(
+                RewardInventory.count(conn, charId, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBefore + 1,
+                "generic reward #" + i + " grants 1 item");
+          }
+          MinigameState st = P12MinigameEventService.loadState(dao, charId, P12MinigameEventService.GAME_GENERIC);
+          check(st != null && !st.activeSession(), "generic reward #" + i + " resets active_session=0");
+        }
+        try (Connection conn = db.open()) {
+          check(
+              countRewardClaims(conn, charId, P12MinigameEventService.GAME_GENERIC, day1Str) == 5,
+              "generic 5 rounds wrote 5 claim_seq rows");
+        }
+        dao.incrementEventProgress(charId, P12MinigameEventService.TICKET_GENERIC, 1);
+        long goldBefore6 = readGold(db, charId);
+        boolean sixthRejected = false;
+        try {
+          P12MinigameEventService.handleMiniGamePlay(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)),
+              new LinkedHashMap<>(), day1Ms + 90_000L);
+        } catch (BusinessRejectionException expected) {
+          sixthRejected = true;
+        }
+        check(sixthRejected, "generic 6th play rejected");
+        check(readGold(db, charId) == goldBefore6, "generic 6th play leaves gold unchanged");
+        check(readEventToken(db, charId, P12MinigameEventService.TICKET_GENERIC) == 1, "generic 6th play leaves ticket unchanged");
+        check(
+            !P12MinigameEventService.loadState(dao, charId, P12MinigameEventService.GAME_GENERIC).activeSession(),
+            "generic 6th play leaves active_session=0");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyLegacyRewardClaimMigrationAndSoftlockRecovery(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("minigame-legacy-migration.db");
+    int charId = 9903;
+    long day1Ms = ZonedDateTime.of(2026, 7, 3, 12, 0, 0, 0, SHANGHAI).toInstant().toEpochMilli();
+    String day1Str = DailyGrants.businessDay(java.time.Instant.ofEpochMilli(day1Ms)).toString();
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        seedFullMinigameRewardSchema(db, charId, 20_000L, 999);
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement()) {
+          // Create legacy p12_minigame_reward_claim WITHOUT claim_seq column.
+          st.execute(
+              "CREATE TABLE p12_minigame_reward_claim ("
+                  + "character_id INTEGER NOT NULL, game_type TEXT NOT NULL, business_day TEXT NOT NULL, "
+                  + "milestone_value INTEGER NOT NULL DEFAULT 0, reward_item_id TEXT NOT NULL, "
+                  + "reward_count INTEGER NOT NULL CHECK(reward_count > 0), "
+                  + "gold_granted INTEGER NOT NULL DEFAULT 0 CHECK(gold_granted >= 0), "
+                  + "claimed_at INTEGER NOT NULL, "
+                  + "PRIMARY KEY (character_id, game_type, business_day))");
+          st.execute(
+              "INSERT INTO p12_minigame_reward_claim VALUES ("
+                  + charId + ", 'GENERIC_MINIGAME', '" + day1Str
+                  + "', 500, 'Event_Bind_EnhanceStone', 1, 600, " + day1Ms + ")");
+          P12MinigameEventService.ensureSchema(conn);
+          // Second call must be idempotent.
+          P12MinigameEventService.ensureSchema(conn);
+          // Verify old row preserved with claim_seq = 1.
+          try (PreparedStatement ps = conn.prepareStatement(
+              "SELECT claim_seq, milestone_value FROM p12_minigame_reward_claim "
+                  + "WHERE character_id = ? AND game_type = ? AND business_day = ?")) {
+            ps.setInt(1, charId);
+            ps.setString(2, P12MinigameEventService.GAME_GENERIC);
+            ps.setString(3, day1Str);
+            try (ResultSet rs = ps.executeQuery()) {
+              check(rs.next() && rs.getInt(1) == 1 && rs.getInt(2) == 500,
+                  "legacy migration preserves row with claim_seq=1");
+            }
+          }
+          // Seed pre-existing softlocked play #2 (play_count=2, active_session=1).
+          st.execute(
+              "INSERT INTO p12_minigame_state(character_id, game_type, play_count, current_value, "
+                  + "best_score, active_session, jackpot_count, last_play_date, updated_at) VALUES ("
+                  + charId + ", 'GENERIC_MINIGAME', 2, 1, 500, 1, 0, '" + day1Str + "', " + (day1Ms + 1000L) + ")");
+        }
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        P12EventConfigStore.configureWindow(
+            dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, true, 0L, 0L);
+
+        long goldBefore = readGold(db, charId);
+        Map<String, Object> recoverOv = new LinkedHashMap<>();
+        P12MinigameEventService.handleMiniGameReward(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(888)),
+            recoverOv, day1Ms + 2_000L);
+        check(intField(recoverOv, "Result") == 0, "migrated softlocked character settles via 0x3458");
+        check(
+            readGold(db, charId) == goldBefore + P12MinigameEventService.GENERIC_GOLD_REWARD,
+            "softlock recovery grants 600 gold");
+        MinigameState after = P12MinigameEventService.loadState(dao, charId, P12MinigameEventService.GAME_GENERIC);
+        check(after != null && !after.activeSession(), "softlock recovery resets active_session=0");
+        try (Connection conn = db.open()) {
+          check(
+              countRewardClaims(conn, charId, P12MinigameEventService.GAME_GENERIC, day1Str) == 2,
+              "softlock recovery writes claim_seq=2 alongside migrated claim_seq=1");
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static void verifyRewardFailClosedRollbackOnMissingItemAndFullBag(Path tempDir)
+      throws Exception {
+    Path dbPath = tempDir.resolve("minigame-fail-closed-rollback.db");
+    int charId = 9904;
+    long day1Ms = ZonedDateTime.of(2026, 7, 4, 12, 0, 0, 0, SHANGHAI).toInstant().toEpochMilli();
+    String day1Str = DailyGrants.businessDay(java.time.Instant.ofEpochMilli(day1Ms)).toString();
+    try (Database db = new Database(dbPath.toString())) {
+      try {
+        // maxPossessionLimit = 1 so after 1 building play grants 1 stone, next item grant throws Full.
+        seedFullMinigameRewardSchema(db, charId, 50_000L, 1);
+        P12WaveStateDao dao = new P12WaveStateDao(db);
+        P12EventConfigStore.configureWindow(dao, P12MinigameEventService.EVENT_KEY_BUILDING, true, 0L, 0L);
+        P12EventConfigStore.configureWindow(
+            dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, true, 0L, 0L);
+
+        // Building play fills possession limit (1/1).
+        P12MinigameEventService.handleBuilding(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING, u32Body(1)),
+            new LinkedHashMap<>(), day1Ms);
+        // Start generic minigame session (active_session = 1).
+        P12MinigameEventService.handleMiniGamePlay(
+            dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)),
+            new LinkedHashMap<>(), day1Ms + 1_000L);
+
+        // 1. Full bag: both 0x3458 and 0xBF01 must roll back completely.
+        long goldBeforeFull = readGold(db, charId);
+        boolean genericFullRejected = false;
+        try {
+          P12MinigameEventService.handleMiniGameReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(700)),
+              new LinkedHashMap<>(), day1Ms + 2_000L);
+        } catch (BusinessRejectionException expected) {
+          genericFullRejected = true;
+        }
+        check(genericFullRejected, "0x3458 rejected atomically when bag/possession full");
+
+        boolean buildingFullRejected = false;
+        try {
+          P12MinigameEventService.handleBuildingEventReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+              new LinkedHashMap<>(), day1Ms + 3_000L);
+        } catch (BusinessRejectionException expected) {
+          buildingFullRejected = true;
+        }
+        check(buildingFullRejected, "0xBF01 rejected atomically when bag/possession full");
+        check(readGold(db, charId) == goldBeforeFull, "full bag rollback leaves gold unchanged");
+        check(
+            P12MinigameEventService.loadState(dao, charId, P12MinigameEventService.GAME_GENERIC).activeSession(),
+            "full bag rollback keeps generic active_session=1");
+        try (Connection conn = db.open()) {
+          check(
+              countRewardClaims(conn, charId, P12MinigameEventService.GAME_GENERIC, day1Str) == 0
+                  && countRewardClaims(conn, charId, P12MinigameEventService.GAME_BUILDING, day1Str) == 0,
+              "full bag rollback writes zero reward claim rows");
+        }
+
+        // 2. Missing catalog item: delete Event_Bind_EnhanceStone from ItemInfo -> both 0x3458 and 0xBF01 roll back.
+        try (Connection conn = db.open();
+            Statement st = conn.createStatement()) {
+          st.execute("DELETE FROM ItemInfo WHERE Id = '" + P12MinigameEventService.REWARD_ITEM_ID + "'");
+        }
+        long goldBeforeMissing = readGold(db, charId);
+        boolean genericMissingRejected = false;
+        try {
+          P12MinigameEventService.handleMiniGameReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(700)),
+              new LinkedHashMap<>(), day1Ms + 4_000L);
+        } catch (BusinessRejectionException expected) {
+          genericMissingRejected = true;
+        }
+        check(genericMissingRejected, "0x3458 rejected atomically when ItemInfo entry missing");
+
+        boolean buildingMissingRejected = false;
+        try {
+          P12MinigameEventService.handleBuildingEventReward(
+              dao, charId, new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, EMPTY),
+              new LinkedHashMap<>(), day1Ms + 5_000L);
+        } catch (BusinessRejectionException expected) {
+          buildingMissingRejected = true;
+        }
+        check(buildingMissingRejected, "0xBF01 rejected atomically when ItemInfo entry missing");
+        check(readGold(db, charId) == goldBeforeMissing, "missing catalog item rollback leaves gold unchanged");
+        check(
+            P12MinigameEventService.loadState(dao, charId, P12MinigameEventService.GAME_GENERIC).activeSession(),
+            "missing catalog item rollback keeps generic active_session=1");
+        try (Connection conn = db.open()) {
+          check(
+              countRewardClaims(conn, charId, P12MinigameEventService.GAME_GENERIC, day1Str) == 0
+                  && countRewardClaims(conn, charId, P12MinigameEventService.GAME_BUILDING, day1Str) == 0,
+              "missing catalog item rollback writes zero reward claim rows");
+        }
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath + "-shm"));
+    }
+  }
+
+  private static int countRewardClaims(
+      Connection conn, int characterId, String gameType, String businessDay) throws Exception {
+    try (PreparedStatement ps = conn.prepareStatement(
+        "SELECT COUNT(*) FROM p12_minigame_reward_claim "
+            + "WHERE character_id = ? AND game_type = ? AND business_day = ?")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, gameType);
+      ps.setString(3, businessDay);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-minigame-");
     Path dbPath = tempDir.resolve("minigame.db");
@@ -1514,6 +1874,9 @@ public final class P12MinigameEventRegression {
       }
       verifyReloginPersistence(dbPath, goldBeforeLogout);
       verifyRealRewardAndSyncMarkers(tempDir);
+      verifyBuildingCrossDayRewardAndGenericFiveRoundLoop(tempDir);
+      verifyLegacyRewardClaimMigrationAndSoftlockRecovery(tempDir);
+      verifyRewardFailClosedRollbackOnMissingItemAndFullBag(tempDir);
       System.out.println("{\"p12MinigameAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);

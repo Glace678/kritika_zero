@@ -339,7 +339,8 @@ public final class P12C11EventRoutesRegression {
         readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBefore + 1,
         "0x3458 granted item");
 
-    // Grant a generic minigame ticket and verify ticket-funded 0xBFD4 play does not set gold sync.
+    // Grant a generic minigame ticket and verify ticket-funded 0xBFD4 play does not set gold sync,
+    // and that play #2's 0x3458 reward succeeds and resets active_session.
     grantEventProgress(database, CHAR_HERO, P12MinigameEventService.TICKET_GENERIC, 1);
     long goldBeforeTicketPlay = readGold(database, CHAR_HERO);
     Map<String, Object> play2 = P12WaveHandlers.applyBusinessLogic(
@@ -355,9 +356,60 @@ public final class P12C11EventRoutesRegression {
     check(
         !play2.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
         "0xBFD4 with ticket does not set STOCK_INVENTORY_SYNC_KEY");
+
+    int itemsBeforeReward2 = readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC);
+    Map<String, Object> reward2 = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_REWARD),
+        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900)));
+    check(intVal(reward2, "Result") == 0, "0x3458 second same-day reward succeeds");
+    check(
+        Boolean.TRUE.equals(reward2.get(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY)),
+        "0x3458 second reward sets STOCK_GOLD_SYNC_KEY");
+    check(
+        reward2.get(P12StockSaveBridge.STOCK_ITEMS_SYNC_KEY) instanceof List<?> list2 && !list2.isEmpty(),
+        "0x3458 second reward sets STOCK_ITEMS_SYNC_KEY");
+    check(
+        readGold(database, CHAR_HERO) == goldBeforeTicketPlay + P12MinigameEventService.GENERIC_GOLD_REWARD,
+        "0x3458 second reward granted gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12MinigameEventService.REWARD_ITEM_GENERIC) == itemsBeforeReward2 + 1,
+        "0x3458 second reward granted item");
+    check(
+        !P12MinigameEventService.loadState(dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC).activeSession(),
+        "0x3458 second reward resets active_session=0");
+
     Map<String, Object> dupReward = dispatchReply(
-        database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900));
-    check(intVal(dupReward, "Result") == 1, "0x3458 same-day duplicate reward rejected");
+        database, hero, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(950));
+    check(intVal(dupReward, "Result") == 1, "0x3458 without active session rejected after second reward");
+
+    // Complete plays #3..#5 and verify each settles cleanly.
+    for (int round = 3; round <= P12MinigameEventService.GENERIC_DAILY_LIMIT; round++) {
+      Map<String, Object> playN = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+          new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
+      check(intVal(playN, "Result") == 0, "0xBFD4 play #" + round + " succeeds");
+      Map<String, Object> rewardN = P12WaveHandlers.applyBusinessLogic(
+          dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_REWARD),
+          new Packet(P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(900 + round)));
+      check(intVal(rewardN, "Result") == 0, "0x3458 reward #" + round + " succeeds");
+      check(
+          !P12MinigameEventService.loadState(dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC).activeSession(),
+          "0x3458 reward #" + round + " resets active_session=0");
+    }
+
+    // Play #6 on the same day must be rejected before charging gold or activating a session.
+    long goldBeforeSixth = readGold(database, CHAR_HERO);
+    Map<String, Object> play6 = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_MINIGAME_PLAY),
+        new Packet(P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1)));
+    check(intVal(play6, "Result") == 1, "0xBFD4 6th same-day play rejected");
+    check(readGold(database, CHAR_HERO) == goldBeforeSixth, "0xBFD4 6th play does not deduct gold");
+    check(
+        !play6.containsKey(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY),
+        "0xBFD4 6th play does not set STOCK_GOLD_SYNC_KEY");
+    check(
+        !P12MinigameEventService.loadState(dao, CHAR_HERO, P12MinigameEventService.GAME_GENERIC).activeSession(),
+        "0xBFD4 6th play leaves active_session=0");
   }
 
   private static void verifyBuildingReward0xBF01(Database database) throws Exception {
