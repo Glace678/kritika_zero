@@ -12,6 +12,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -139,6 +140,7 @@ public final class L083_AttendanceProgressKeyTest {
     P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
     int actorId = 8301;
     try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       P12AttendanceRouletteService.configureEventWindow(
           dao, P12AttendanceRouletteService.DEFAULT_EVENT_ID, true, 0L, 0L);
@@ -316,6 +318,7 @@ public final class L083_AttendanceProgressKeyTest {
     P12AttendanceRouletteService service = new P12AttendanceRouletteService(clock);
     int actorId = 8303;
     try (Database db = new Database(dbPath.toString())) {
+      seedStockTables(db, actorId, 999);
       P12WaveStateDao dao = new P12WaveStateDao(db);
       P12AttendanceRouletteService.configureEventWindow(dao, true, 0L, 0L);
       L083_AttendanceProgressKeyGuard.ensureSchemaOnlyWhenActive(
@@ -377,6 +380,51 @@ public final class L083_AttendanceProgressKeyTest {
           "32-thread race records continuous_attend=1");
     } finally {
       deleteDbFiles(dbPath);
+    }
+  }
+
+  private static void seedStockTables(Database db, int actorId, int maxPossessionLimit)
+      throws SQLException {
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TABLE game_character("
+              + "id INTEGER PRIMARY KEY, account_id INTEGER, name TEXT, level INTEGER, "
+              + "gold INTEGER NOT NULL DEFAULT 0, dia INTEGER NOT NULL DEFAULT 0, "
+              + "updated_at TEXT)");
+      st.execute(
+          "INSERT INTO game_character(id, account_id, name, level, gold, dia) "
+              + "VALUES (" + actorId + ", 1, 'L083Hero', 60, 1000, 0)");
+      st.execute(
+          "CREATE TABLE character_inventory("
+              + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+              + "slot_key INTEGER NOT NULL DEFAULT 0, slot_index INTEGER NOT NULL, "
+              + "item_serial INTEGER NOT NULL DEFAULT 0, item_serial_hi INTEGER NOT NULL DEFAULT 0, "
+              + "tab INTEGER NOT NULL, item_row_id INTEGER NOT NULL, "
+              + "item_id TEXT NOT NULL, stack_count INTEGER NOT NULL, equipped INTEGER NOT NULL DEFAULT 0, "
+              + "enhance_level INTEGER NOT NULL DEFAULT 0, durability REAL NOT NULL DEFAULT 100, "
+              + "grade TEXT NOT NULL DEFAULT 'NORMAL', option_choice TEXT NOT NULL DEFAULT '')");
+      st.execute(
+          "CREATE TABLE character_inventory_expansion("
+              + "character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER NOT NULL DEFAULT 0)");
+      st.execute(
+          "CREATE TABLE InventoryExtendLevelInfo("
+              + "src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+      st.execute(
+          "INSERT INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 24, 0)");
+      st.execute(
+          "CREATE TABLE inventory_tab_map("
+              + "code TEXT PRIMARY KEY, tab_value INTEGER NOT NULL, scope TEXT NOT NULL)");
+      st.execute("INSERT INTO inventory_tab_map VALUES ('MATERIAL', 2, 'ROLE')");
+      st.execute(
+          "CREATE TABLE ItemInfo("
+              + "row_id INTEGER PRIMARY KEY, Id TEXT NOT NULL, InventoryTab TEXT NOT NULL, "
+              + "MaxStackCount INTEGER NOT NULL, MaxPossessionLimit INTEGER NOT NULL, "
+              + "Grade TEXT NOT NULL, EquipInfo_MaxDurability REAL NOT NULL)");
+      st.execute(
+          "INSERT INTO ItemInfo VALUES (101, 'Event_Bind_EnhanceStone', 'MATERIAL', 99, "
+              + maxPossessionLimit
+              + ", 'RARE', 100.0)");
     }
   }
 
