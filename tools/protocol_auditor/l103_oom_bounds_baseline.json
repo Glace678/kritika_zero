@@ -1,0 +1,334 @@
+{
+  "schema_version": 1,
+  "baseline_commit": "c76e293b7",
+  "fingerprint_key": [
+    "relative_path",
+    "method_name",
+    "defect_class"
+  ],
+  "notes": "Method-fingerprint baseline for L103 P0 OOM pre-allocation (5 sites) and unbounded byte[] reads (41 sites, excluding write methods; P12WireDecoders.readIntAt already hardened in R4).",
+  "entries": [
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/expansion/l021/RoomReconnectSnapshot.java",
+      "method_name": "decodePatternBuffHashes",
+      "defect_class": "P0_UNBOUNDED_PREALLOC",
+      "repro_hex": "F3 AD 3C 39 FF FF FF 7F",
+      "repro_note": "8-byte wire payload: tag(0xADF3) + typeTag(0x393C) + u32 max -> ArrayList OOM"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/PvpMatchViews.java",
+      "method_name": "readTypedArray",
+      "defect_class": "P0_UNBOUNDED_PREALLOC",
+      "repro_hex": "00 00 3C 39 FF FF FF 7F",
+      "repro_note": "8-byte wire payload: tag(0x0000) + typeTag(0x393C) + u32 max -> ArrayList OOM"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/arena/PvpWirePayloads.java",
+      "method_name": "decodeScoreBoardReply",
+      "defect_class": "P0_UNBOUNDED_PREALLOC",
+      "repro_hex": "F4 14 3C 39 FF FF FF 7F",
+      "repro_note": "8-byte wire payload: tag(0x14F4) + typeTag(0x393C) + u32 max -> ArrayList OOM"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/arena/PvpWirePayloads.java",
+      "method_name": "readRankArray",
+      "defect_class": "P0_UNBOUNDED_PREALLOC",
+      "repro_hex": "E3 54 3C 39 FF FF FF 7F",
+      "repro_note": "8-byte wire payload: TopRankList tag(21731=0x54E3 LE) + ARRAY_TYPE_TAG(0x393C LE) + count=0x7FFFFFFF LE -> ArrayList OOM"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/arena/PvpWirePayloads.java",
+      "method_name": "readRecordMap",
+      "defect_class": "P0_UNBOUNDED_PREALLOC",
+      "repro_hex": "29 D1 8E CE FF FF FF 7F",
+      "repro_note": "8-byte wire payload: PvpRecordInfos tag(53545=0xD129 LE) + MAP_TYPE_TAG(0xCE8E LE) + count=0x7FFFFFFF LE -> LinkedHashMap OOM"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/expansion/l010/L010EventWireCodec.java",
+      "method_name": "readIntAt",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte body[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/expansion/l010/L010EventWireCodec.java",
+      "method_name": "readU16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/expansion/l010/L010ExpansionRouter_PR1002.java",
+      "method_name": "readIntLe",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte body[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/expansion/l015/L015SafeAppearanceCodec.java",
+      "method_name": "readU16LE",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte payload[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/expansion/l015/L015SafeAppearanceCodec.java",
+      "method_name": "readU32LE",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte payload[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/expansion/l025/L025ChaosTowerRankService.java",
+      "method_name": "readIntLe",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte body[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/BaseStatusProgressionService.java",
+      "method_name": "readI16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/FeatureStorageRequests.java",
+      "method_name": "i32",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte payload[i32Index..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/P12PetTransformBridge.java",
+      "method_name": "readI16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/P12PetTransformBridge.java",
+      "method_name": "readU16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/P12TownParcelSupportService.java",
+      "method_name": "readI16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/P12WireDecoders.java",
+      "method_name": "readU16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/StagePracticeHandlers.java",
+      "method_name": "readU16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/VipLoginPatch.java",
+      "method_name": "skipWstr",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte payload[skipWstrIndex..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/feature/VipLoginPatch.java",
+      "method_name": "wstr",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte payload[wstrIndex..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/handler/RoleSelection.java",
+      "method_name": "readU16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte payload[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/handler/RoleSelection.java",
+      "method_name": "readU32",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte payload[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/net/ConnectionQuota.java",
+      "method_name": "formatIpv4",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte raw[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/CashProductCodec.java",
+      "method_name": "readI32",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte payload[pos..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/CashProductCodec.java",
+      "method_name": "readU16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte payload[pos..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/EquipmentBuilder.java",
+      "method_name": "wstrLen",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte payload[wstrLenIndex..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/RoleCreatedProjection.java",
+      "method_name": "readU16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte buf[off..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/RoleCreatedProjection.java",
+      "method_name": "readU32",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte buf[off..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "method_name": "readFloatLE",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte inputPayload[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "method_name": "readU16LE",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte inputPayload[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "method_name": "readU32",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte inputPayload[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "method_name": "readWstr",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte inputPayload[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/RoleTextFields.java",
+      "method_name": "wstrLen",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte inputPayload[wstrLenIndex..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/StageCombatWire.java",
+      "method_name": "readU32",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte payload[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/protocol/StatusBundleCodec.java",
+      "method_name": "unsigned16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte payload[inputBody..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/GuildExpeditionService.java",
+      "method_name": "readLeInt",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte body[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/RankingPersistenceService.java",
+      "method_name": "readIntAt",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte body[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/pvp/RankingPersistenceService.java",
+      "method_name": "readU16At",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/redteam/guards/L051_ContainerUnwrapGuard.java",
+      "method_name": "matchesStructuredInnerHeader",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte frameBytes[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/redteam/guards/L051_ContainerUnwrapGuard.java",
+      "method_name": "readU16Le",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte data[pos..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/redteam/guards/L052_FrameContainerGuard.java",
+      "method_name": "unwrapContainerStrict",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte frame[expectedMagicOffset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/redteam/guards/L052_LzmaBombGuard.java",
+      "method_name": "readUnsignedLe32",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte data[offset..+3] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/redteam/guards/L054_ChallengeInputGuard.java",
+      "method_name": "readU16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte body[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/redteam/guards/L055_RenameWireGuard.java",
+      "method_name": "readU16LE",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte data[offset..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/util/Hex.java",
+      "method_name": "u16",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01",
+      "repro_note": "1-byte truncated payload for 2-byte payload[u16Index..+1] read"
+    },
+    {
+      "relative_path": "server-source/src/main/java/org/jfzr/util/Hex.java",
+      "method_name": "u32",
+      "defect_class": "P0_UNCHECKED_BOUNDS_READ",
+      "repro_hex": "01 02",
+      "repro_note": "2-byte truncated payload for 4-byte payload[u32Index..+3] read"
+    }
+  ]
+}
