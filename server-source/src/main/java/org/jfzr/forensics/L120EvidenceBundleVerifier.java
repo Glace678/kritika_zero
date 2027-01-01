@@ -28,6 +28,7 @@ import org.jfzr.forensics.L120EvidenceBundleModels_WT6.CrossEvidenceItem;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.EvidenceBundle;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.IntegrityManifest;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.PolicySnapshot;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.PolicySource;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.ReplayConfidence;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.SignalEvidenceRecord;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.StepReplayDiff;
@@ -165,8 +166,9 @@ public final class L120EvidenceBundleVerifier {
             ? runAmbiguousBoundReplay(bundle.policySnapshot().toEnginePolicy(), sortedSignals)
             : null;
 
-    ReplayConfidence confidence =
-        ambiguousLegacy ? ReplayConfidence.AMBIGUOUS_LEGACY_WEIGHT : ReplayConfidence.EXACT;
+    boolean assumedPolicy =
+        bundle.policySnapshot().policySource() == PolicySource.ASSUMED_EXTERNAL;
+    ReplayConfidence confidence = resolveConfidence(ambiguousLegacy, assumedPolicy);
     boolean replayMatched = !ambiguousLegacy && primary.allMatched();
 
     ThresholdDriftReport drift =
@@ -190,6 +192,17 @@ public final class L120EvidenceBundleVerifier {
         isolation.diagnosis(),
         bounds,
         System.nanoTime() - startNanos);
+  }
+
+  private static ReplayConfidence resolveConfidence(
+      boolean ambiguousLegacy, boolean assumedPolicy) {
+    if (ambiguousLegacy) {
+      return ReplayConfidence.AMBIGUOUS_LEGACY_WEIGHT;
+    }
+    if (assumedPolicy) {
+      return ReplayConfidence.ASSUMED_POLICY;
+    }
+    return ReplayConfidence.EXACT;
   }
 
   private static ReplayOutcome runReplay(
