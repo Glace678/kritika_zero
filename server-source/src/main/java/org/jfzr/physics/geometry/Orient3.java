@@ -30,54 +30,78 @@ final class Orient3 {
             return 0;
         }
         int shift = -Math.getExponent(maxAbs) - 1;
-        Vec3 scaledAnchor = scaleVector(anchor, shift);
-        Vec3 scaledSecond = scaleVector(second, shift);
-        Vec3 scaledThird = scaleVector(third, shift);
-        Vec3 scaledProbe = scaleVector(probe, shift);
-        if (hasScaleUnderflow(anchor, scaledAnchor)
-                || hasScaleUnderflow(second, scaledSecond)
-                || hasScaleUnderflow(third, scaledThird)
-                || hasScaleUnderflow(probe, scaledProbe)) {
-            return exactSignBigDecimal(anchor, second, third, probe);
+        if (shift >= -1022 && shift <= 1023) {
+            double factor = Math.scalb(1.0, shift);
+            return evaluateScaled(anchor, second, third, probe,
+                    anchor.x() * factor, anchor.y() * factor, anchor.z() * factor,
+                    second.x() * factor, second.y() * factor, second.z() * factor,
+                    third.x() * factor, third.y() * factor, third.z() * factor,
+                    probe.x() * factor, probe.y() * factor, probe.z() * factor);
         }
-        return scaledSign(scaledAnchor, scaledSecond, scaledThird, scaledProbe);
+        return evaluateScaled(anchor, second, third, probe,
+                Math.scalb(anchor.x(), shift), Math.scalb(anchor.y(), shift), Math.scalb(anchor.z(), shift),
+                Math.scalb(second.x(), shift), Math.scalb(second.y(), shift), Math.scalb(second.z(), shift),
+                Math.scalb(third.x(), shift), Math.scalb(third.y(), shift), Math.scalb(third.z(), shift),
+                Math.scalb(probe.x(), shift), Math.scalb(probe.y(), shift), Math.scalb(probe.z(), shift));
     }
 
-    private static int scaledSign(Vec3 anchor, Vec3 second, Vec3 third, Vec3 probe) {
-        Vec3 firstEdge = second.minus(anchor);
-        Vec3 secondEdge = third.minus(anchor);
-        Vec3 thirdEdge = probe.minus(anchor);
-        double determinant = firstEdge.cross(secondEdge).dot(thirdEdge);
-        double secondTimesThirdX = Math.abs(secondEdge.y() * thirdEdge.z())
-                + Math.abs(secondEdge.z() * thirdEdge.y());
-        double secondTimesThirdY = Math.abs(secondEdge.z() * thirdEdge.x())
-                + Math.abs(secondEdge.x() * thirdEdge.z());
-        double secondTimesThirdZ = Math.abs(secondEdge.x() * thirdEdge.y())
-                + Math.abs(secondEdge.y() * thirdEdge.x());
-        double scale = Math.abs(firstEdge.x()) * secondTimesThirdX
-                + Math.abs(firstEdge.y()) * secondTimesThirdY
-                + Math.abs(firstEdge.z()) * secondTimesThirdZ;
+    private static int evaluateScaled(
+            Vec3 anchor, Vec3 second, Vec3 third, Vec3 probe,
+            double sax, double say, double saz,
+            double sbx, double sby, double sbz,
+            double scx, double scy, double scz,
+            double sdx, double sdy, double sdz) {
+        if (hasScaleUnderflow(anchor, sax, say, saz)
+                || hasScaleUnderflow(second, sbx, sby, sbz)
+                || hasScaleUnderflow(third, scx, scy, scz)
+                || hasScaleUnderflow(probe, sdx, sdy, sdz)) {
+            return exactSignBigDecimal(anchor, second, third, probe);
+        }
+        return scaledSign(sax, say, saz, sbx, sby, sbz, scx, scy, scz, sdx, sdy, sdz);
+    }
+
+    private static int scaledSign(
+            double sax, double say, double saz,
+            double sbx, double sby, double sbz,
+            double scx, double scy, double scz,
+            double sdx, double sdy, double sdz) {
+        double f0x = sbx - sax;
+        double f0y = sby - say;
+        double f0z = sbz - saz;
+        double f1x = scx - sax;
+        double f1y = scy - say;
+        double f1z = scz - saz;
+        double f2x = sdx - sax;
+        double f2y = sdy - say;
+        double f2z = sdz - saz;
+        double crossX = f0y * f1z - f0z * f1y;
+        double crossY = f0z * f1x - f0x * f1z;
+        double crossZ = f0x * f1y - f0y * f1x;
+        double determinant = (crossX * f2x + crossY * f2y) + crossZ * f2z;
+        double secondTimesThirdX = Math.abs(f1y * f2z) + Math.abs(f1z * f2y);
+        double secondTimesThirdY = Math.abs(f1z * f2x) + Math.abs(f1x * f2z);
+        double secondTimesThirdZ = Math.abs(f1x * f2y) + Math.abs(f1y * f2x);
+        double scale = Math.abs(f0x) * secondTimesThirdX
+                + Math.abs(f0y) * secondTimesThirdY
+                + Math.abs(f0z) * secondTimesThirdZ;
         if (Math.abs(determinant) > RELATIVE_GUARD * scale && scale >= Double.MIN_NORMAL) {
             return signOf(determinant);
         }
-        return exactSign(anchor, second, third, probe);
+        return exactSign(
+                new Vec3(sax, say, saz),
+                new Vec3(sbx, sby, sbz),
+                new Vec3(scx, scy, scz),
+                new Vec3(sdx, sdy, sdz));
     }
 
     private static double maxComponentAbs(Vec3 vector) {
         return Math.max(Math.abs(vector.x()), Math.max(Math.abs(vector.y()), Math.abs(vector.z())));
     }
 
-    private static Vec3 scaleVector(Vec3 vector, int shift) {
-        return new Vec3(
-                Math.scalb(vector.x(), shift),
-                Math.scalb(vector.y(), shift),
-                Math.scalb(vector.z(), shift));
-    }
-
-    private static boolean hasScaleUnderflow(Vec3 original, Vec3 scaled) {
-        return isUnderflowed(original.x(), scaled.x())
-                || isUnderflowed(original.y(), scaled.y())
-                || isUnderflowed(original.z(), scaled.z());
+    private static boolean hasScaleUnderflow(Vec3 original, double sx, double sy, double sz) {
+        return isUnderflowed(original.x(), sx)
+                || isUnderflowed(original.y(), sy)
+                || isUnderflowed(original.z(), sz);
     }
 
     private static boolean isUnderflowed(double original, double scaled) {

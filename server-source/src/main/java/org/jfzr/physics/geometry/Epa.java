@@ -6,12 +6,10 @@
 package org.jfzr.physics.geometry;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
 
@@ -50,6 +48,10 @@ public final class Epa {
         final double distance;
         boolean active = true;
         int listIndex = -1;
+        int visitStamp = 0;
+        Face adj0;
+        Face adj1;
+        Face adj2;
 
         Face(int first, int second, int third, Vec3 normal, double distance) {
             this.first = first;
@@ -57,6 +59,47 @@ public final class Epa {
             this.third = third;
             this.normal = normal;
             this.distance = distance;
+        }
+
+        int edgeFrom(int edge) {
+            return switch (edge) {
+                case 0 -> first;
+                case 1 -> second;
+                default -> third;
+            };
+        }
+
+        int edgeTo(int edge) {
+            return switch (edge) {
+                case 0 -> second;
+                case 1 -> third;
+                default -> first;
+            };
+        }
+
+        Face neighbor(int edge) {
+            return switch (edge) {
+                case 0 -> adj0;
+                case 1 -> adj1;
+                default -> adj2;
+            };
+        }
+
+        void setNeighbor(int edge, Face neighbor) {
+            if (edge == 0) {
+                adj0 = neighbor;
+            } else if (edge == 1) {
+                adj1 = neighbor;
+            } else {
+                adj2 = neighbor;
+            }
+        }
+
+        int edgeIndex(int from, int to) {
+            if (first == from && second == to) return 0;
+            if (second == from && third == to) return 1;
+            if (third == from && first == to) return 2;
+            return -1;
         }
     }
 
@@ -172,6 +215,16 @@ public final class Epa {
         private final List<Face> activeFaces;
         private final PriorityQueue<Face> heap;
         private final int[] vertexFaceCount;
+        private final List<Face> visibleScratch;
+        private final int[] horizonEdgeByFrom;
+        private final int[] horizonFromStamp;
+        private final int[] horizonToStamp;
+        private int[] horizonFrom;
+        private int[] horizonTo;
+        private Face[] horizonOutsideFace;
+        private int[] horizonOutsideEdge;
+        private int[] orderedHorizon;
+        private int bfsStamp;
         private int activeVertexCount;
         private int activeEdgeCount;
         private int activeFaceCount;
@@ -186,12 +239,22 @@ public final class Epa {
         private final boolean initialized;
 
         private Hull(List<Vec3> seed) {
-            vertices = new ArrayList<>(4 + MAX_EXPANSIONS);
+            int maxVertices = 4 + MAX_EXPANSIONS;
+            vertices = new ArrayList<>(maxVertices);
             vertices.addAll(seed);
             vertexSet = new HashSet<>(seed);
             activeFaces = new ArrayList<>(64);
             heap = new PriorityQueue<>(64, Comparator.comparingDouble(face -> face.distance));
-            vertexFaceCount = new int[4 + MAX_EXPANSIONS];
+            vertexFaceCount = new int[maxVertices];
+            visibleScratch = new ArrayList<>(32);
+            horizonEdgeByFrom = new int[maxVertices];
+            horizonFromStamp = new int[maxVertices];
+            horizonToStamp = new int[maxVertices];
+            horizonFrom = new int[32];
+            horizonTo = new int[32];
+            horizonOutsideFace = new Face[32];
+            horizonOutsideEdge = new int[32];
+            orderedHorizon = new int[32];
             Face f0 = outwardFace(0, 1, 2);
             Face f1 = outwardFace(0, 1, 3);
             Face f2 = outwardFace(0, 2, 3);
@@ -199,7 +262,7 @@ public final class Epa {
             if (f0 == null || f1 == null || f2 == null || f3 == null) { initialized = false; return; }
             activateFace(f0); activateFace(f1); activateFace(f2); activateFace(f3);
             Topology initial = verifyTopology(activeFaces);
-            if (initial == null) { initialized = false; return; }
+            if (initial == null || !linkInitialAdjacency(activeFaces)) { initialized = false; return; }
             activeVertexCount = initial.vertices;
             activeEdgeCount = initial.edges;
             activeFaceCount = initial.faces;
@@ -221,7 +284,7 @@ public final class Epa {
                         || supportProjection - nearest.distance <= STAGNATION_EPS * scale) {
                     return result(State.CONVERGED, nearest, upper);
                 }
-                if (iteration == MAX_EXPANSIONS || vertexSet.contains(point) || !expand(point)) {
+                if (iteration == MAX_EXPANSIONS || vertexSet.contains(point) || !expand(point, nearest)) {
                     return result(State.UNRESOLVED, nearest, upper);
                 }
             }
@@ -239,25 +302,21 @@ public final class Epa {
             return face;
         }
 
-        private boolean expand(Vec3 point) {
-            List<Face> visible = new ArrayList<>();
-            Set<Edge> horizon = new LinkedHashSet<>();
-            for (Face face : activeFaces) {
-                if (!isVisible(face, point)) {
-                    continue;
-                }
-                visible.add(face);
-                if (!addBoundary(horizon, face)) {
-                    return false;
-                }
+        private boolean expand(Vec3 point, Face seedFace) {
+            if (!isVisible(seedFace, point)) {
+                return false;
             }
-            if (visible.isEmpty() || visible.size() == activeFaces.size() || !isSingleLoop(horizon)) {
+            int horizonCount = collectVisibleAndHorizon(point, seedFace);
+            if (horizonCount < 3 || visibleScratch.size() == activeFaces.size()) {
+                return false;
+            }
+            if (!orderHorizonSingleLoop(horizonCount)) {
                 return false;
             }
             int tip = vertices.size();
             vertices.add(point);
-            List<Face> added = buildFanFaces(horizon, tip);
-            if (added == null || !commitExpansion(visible, horizon, added, point)) {
+            List<Face> added = buildFanFaces(horizonCount, tip);
+            if (added == null || !commitExpansion(visibleScratch, horizonCount, added, point)) {
                 vertices.removeLast();
                 return false;
             }
@@ -265,10 +324,92 @@ public final class Epa {
             return true;
         }
 
-        private List<Face> buildFanFaces(Set<Edge> horizon, int tip) {
-            List<Face> added = new ArrayList<>(horizon.size());
-            for (Edge edge : horizon) {
-                Face fan = face(edge.from, edge.to, tip);
+        private int collectVisibleAndHorizon(Vec3 point, Face seedFace) {
+            visibleScratch.clear();
+            bfsStamp += 2;
+            int visStamp = bfsStamp;
+            int invisStamp = visStamp - 1;
+            seedFace.visitStamp = visStamp;
+            visibleScratch.add(seedFace);
+            int horizonCount = 0;
+            for (int qi = 0; qi < visibleScratch.size(); qi++) {
+                Face current = visibleScratch.get(qi);
+                for (int edge = 0; edge < 3; edge++) {
+                    Face neighbor = current.neighbor(edge);
+                    if (neighbor == null || !neighbor.active) {
+                        return -1;
+                    }
+                    if (neighbor.visitStamp == visStamp) {
+                        continue;
+                    }
+                    if (neighbor.visitStamp != invisStamp && isVisible(neighbor, point)) {
+                        neighbor.visitStamp = visStamp;
+                        visibleScratch.add(neighbor);
+                        continue;
+                    }
+                    neighbor.visitStamp = invisStamp;
+                    int from = current.edgeFrom(edge);
+                    int to = current.edgeTo(edge);
+                    int outsideEdge = neighbor.edgeIndex(to, from);
+                    if (outsideEdge < 0) {
+                        return -1;
+                    }
+                    ensureHorizonCapacity(horizonCount + 1);
+                    horizonFrom[horizonCount] = from;
+                    horizonTo[horizonCount] = to;
+                    horizonOutsideFace[horizonCount] = neighbor;
+                    horizonOutsideEdge[horizonCount] = outsideEdge;
+                    horizonCount++;
+                }
+            }
+            return horizonCount;
+        }
+
+        private void ensureHorizonCapacity(int needed) {
+            if (needed <= horizonFrom.length) {
+                return;
+            }
+            int nextSize = horizonFrom.length * 2;
+            horizonFrom = Arrays.copyOf(horizonFrom, nextSize);
+            horizonTo = Arrays.copyOf(horizonTo, nextSize);
+            horizonOutsideFace = Arrays.copyOf(horizonOutsideFace, nextSize);
+            horizonOutsideEdge = Arrays.copyOf(horizonOutsideEdge, nextSize);
+            orderedHorizon = Arrays.copyOf(orderedHorizon, nextSize);
+        }
+
+        private boolean orderHorizonSingleLoop(int horizonCount) {
+            int stamp = bfsStamp;
+            for (int i = 0; i < horizonCount; i++) {
+                int from = horizonFrom[i];
+                int to = horizonTo[i];
+                if (horizonFromStamp[from] == stamp || horizonToStamp[to] == stamp) {
+                    return false;
+                }
+                horizonFromStamp[from] = stamp;
+                horizonToStamp[to] = stamp;
+                horizonEdgeByFrom[from] = i;
+            }
+            int start = horizonFrom[0];
+            int cursor = start;
+            for (int step = 0; step < horizonCount; step++) {
+                if (horizonFromStamp[cursor] != stamp) {
+                    return false;
+                }
+                int edgeIdx = horizonEdgeByFrom[cursor];
+                orderedHorizon[step] = edgeIdx;
+                cursor = horizonTo[edgeIdx];
+                if (cursor == start) {
+                    return step + 1 == horizonCount;
+                }
+            }
+            return false;
+        }
+
+        private List<Face> buildFanFaces(int horizonCount, int tip) {
+            List<Face> added = new ArrayList<>(horizonCount);
+            for (int i = 0; i < horizonCount; i++) {
+                int idx = orderedHorizon[i];
+                Face fan = face(horizonFrom[idx], horizonTo[idx], tip);
                 if (fan == null || !Double.isFinite(fan.distance) || fan.distance <= 0) {
                     return null;
                 }
@@ -277,7 +418,7 @@ public final class Epa {
             return added;
         }
 
-        private boolean commitExpansion(List<Face> visible, Set<Edge> horizon, List<Face> added, Vec3 point) {
+        private boolean commitExpansion(List<Face> visible, int horizonCount, List<Face> added, Vec3 point) {
             int nextFaces = activeFaceCount - visible.size() + added.size();
             if (nextFaces < 4 || (3 * nextFaces) % 2 != 0) {
                 return false;
@@ -285,10 +426,11 @@ public final class Epa {
             int nextEdges = (3 * nextFaces) / 2;
             int removedVertices = decrementVisibleVertices(visible);
             int nextVertices = activeVertexCount - removedVertices + 1;
-            if (!horizonVerticesLive(horizon) || nextVertices - nextEdges + nextFaces != 2) {
+            if (!horizonVerticesLive(horizonCount) || nextVertices - nextEdges + nextFaces != 2) {
                 restoreVisibleVertices(visible);
                 return false;
             }
+            linkFanAdjacency(horizonCount, added);
             for (Face face : visible) {
                 deactivateFace(face);
             }
@@ -300,6 +442,18 @@ public final class Epa {
             activeEdgeCount = nextEdges;
             activeFaceCount = nextFaces;
             return true;
+        }
+
+        private void linkFanAdjacency(int horizonCount, List<Face> added) {
+            for (int i = 0; i < horizonCount; i++) {
+                int idx = orderedHorizon[i];
+                Face fan = added.get(i);
+                Face outside = horizonOutsideFace[idx];
+                fan.adj0 = outside;
+                fan.adj1 = added.get((i + 1) % horizonCount);
+                fan.adj2 = added.get((i + horizonCount - 1) % horizonCount);
+                outside.setNeighbor(horizonOutsideEdge[idx], fan);
+            }
         }
 
         private int decrementVisibleVertices(List<Face> visible) {
@@ -326,9 +480,10 @@ public final class Epa {
             }
         }
 
-        private boolean horizonVerticesLive(Set<Edge> horizon) {
-            for (Edge edge : horizon) {
-                if (vertexFaceCount[edge.from] <= 0 || vertexFaceCount[edge.to] <= 0) {
+        private boolean horizonVerticesLive(int horizonCount) {
+            for (int i = 0; i < horizonCount; i++) {
+                int idx = orderedHorizon[i];
+                if (vertexFaceCount[horizonFrom[idx]] <= 0 || vertexFaceCount[horizonTo[idx]] <= 0) {
                     return false;
                 }
             }
@@ -386,49 +541,48 @@ public final class Epa {
 
         private Result result(State state, Face face, double upper) {
             assert verifyTopology(activeFaces) != null : "EPA final topology invariant violated";
+            assert verifyAdjacency(activeFaces) : "EPA final adjacency invariant violated";
             return new Result(state, face.distance, upper, face.normal,
                     expansions, activeVertexCount, activeEdgeCount, activeFaceCount);
         }
     }
 
-    private static boolean addBoundary(Set<Edge> horizon, Face face) {
-        return addDirectedEdge(horizon, face.first, face.second)
-                && addDirectedEdge(horizon, face.second, face.third)
-                && addDirectedEdge(horizon, face.third, face.first);
+    private static boolean linkInitialAdjacency(List<Face> faces) {
+        for (Face face : faces) {
+            for (int edge = 0; edge < 3; edge++) {
+                Face twin = findTwinFace(faces, face, face.edgeTo(edge), face.edgeFrom(edge));
+                if (twin == null) {
+                    return false;
+                }
+                face.setNeighbor(edge, twin);
+            }
+        }
+        return true;
     }
 
-    private static boolean addDirectedEdge(Set<Edge> horizon, int from, int to) {
-        Edge reverse = new Edge(to, from);
-        if (horizon.remove(reverse)) {
-            return true;
+    private static Face findTwinFace(List<Face> faces, Face self, int from, int to) {
+        for (Face candidate : faces) {
+            if (candidate != self && candidate.edgeIndex(from, to) >= 0) {
+                return candidate;
+            }
         }
-        return horizon.add(new Edge(from, to));
+        return null;
     }
 
-    private static boolean isSingleLoop(Set<Edge> horizon) {
-        if (horizon.size() < 3) {
-            return false;
-        }
-        Map<Integer, Integer> edges = new HashMap<>();
-        Set<Integer> ends = new HashSet<>();
-        for (Edge edge : horizon) {
-            if (edges.put(edge.from, edge.to) != null || !ends.add(edge.to)) {
-                return false;
+    private static boolean verifyAdjacency(List<Face> faces) {
+        for (Face face : faces) {
+            for (int edge = 0; edge < 3; edge++) {
+                Face neighbor = face.neighbor(edge);
+                if (neighbor == null || !neighbor.active) {
+                    return false;
+                }
+                int twinEdge = neighbor.edgeIndex(face.edgeTo(edge), face.edgeFrom(edge));
+                if (twinEdge < 0 || neighbor.neighbor(twinEdge) != face) {
+                    return false;
+                }
             }
         }
-        int start = horizon.iterator().next().from;
-        int cursor = start;
-        for (int visited = 1; visited <= horizon.size(); visited++) {
-            Integer next = edges.get(cursor);
-            if (next == null) {
-                return false;
-            }
-            cursor = next;
-            if (cursor == start) {
-                return visited == horizon.size();
-            }
-        }
-        return false;
+        return true;
     }
 
     private static Topology verifyTopology(List<Face> faces) {
