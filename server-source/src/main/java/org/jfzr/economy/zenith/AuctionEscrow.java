@@ -100,7 +100,8 @@ public final class AuctionEscrow {
       throws SQLException {
     LedgerSchema.install(connection);
     var stock = loadMaterial(connection, owner, rowId);
-    require(units >= 1 && units <= 12 && units <= stock.qty() && price >= 1 && price <= 1_000_000);
+    long minPrice = Phase9Auction.minValidPrice(Phase9Auction.feeBps());
+    require(units >= 1 && units <= 12 && units <= stock.qty() && price >= minPrice && price <= 1_000_000);
     long order = scalar(connection, """
         INSERT INTO p9_trades(owner,item,qty,price,expires) VALUES(?,?,?,?,?) RETURNING oid
         """, owner, stock.definition(), units, price, expires);
