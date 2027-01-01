@@ -21,8 +21,11 @@ import org.jfzr.feature.Phase3Gear;
 import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.Phase9Wire;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class L015AppearanceCollectionHandler {
+  private static final Logger LOG = LoggerFactory.getLogger(L015AppearanceCollectionHandler.class);
   public static final int OP_CHANGE_APPEARANCE = 0xE292;
   public static final int OP_REGISTER_SLOT = 0xE9F1;
   public static final int OP_REGISTER_BY_USE_ITEM = 0x31E4;
@@ -307,6 +310,24 @@ public final class L015AppearanceCollectionHandler {
       CharacterProfile profile = L015AppearanceValidator.loadCharacterProfile(conn, owner);
       return L015AppearanceCollectionStore.loadSyncSnapshot(
           conn, owner, profile.accountId(), nowEpochSec);
+    }
+  }
+
+  public static List<Packet> syncOnLoginSilently(
+      Database db, long characterId, int playerSerial, long nowEpochSec) {
+    if (db == null || characterId <= 0L) {
+      return List.of();
+    }
+    try {
+      SyncSnapshot snapshot = loadLoginSyncSnapshot(db, characterId, nowEpochSec);
+      return L015AppearanceSyncCodec.encodeLoginSyncBundle(snapshot, playerSerial);
+    } catch (SQLException | IllegalArgumentException failure) {
+      LOG.warn(
+          "[L015] Failed to build login appearance sync bundle for characterId={}: {}",
+          characterId,
+          failure.getMessage(),
+          failure);
+      return List.of();
     }
   }
 

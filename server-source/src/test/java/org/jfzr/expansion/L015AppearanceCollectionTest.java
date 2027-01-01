@@ -5,6 +5,7 @@
 
 package org.jfzr.expansion;
 
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -16,6 +17,8 @@ import java.util.Map;
 import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l015.L015AppearanceBroadcastCoordinator_PR1028;
 import org.jfzr.expansion.l015.L015AppearanceCollectionHandler;
 import org.jfzr.expansion.l015.L015AppearanceCollectionHandler.DispatchResult;
 import org.jfzr.expansion.l015.L015AppearanceCollectionStore;
@@ -23,11 +26,16 @@ import org.jfzr.expansion.l015.L015AppearanceCollectionStore.AppearanceSlot;
 import org.jfzr.expansion.l015.L015AppearanceCollectionStore.SyncSnapshot;
 import org.jfzr.expansion.l015.L015AppearanceSyncCodec;
 import org.jfzr.expansion.l015.L015AppearanceSyncCodec.DecodedSyncCollection;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.Phase3Gear;
+import org.jfzr.feature.Phase9Endgame;
+import org.jfzr.game.GameContext;
+import org.jfzr.net.aoi.SpatialAoiGrid;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.QuestCodec;
+import org.jfzr.session.Session;
 
 public final class L015AppearanceCollectionTest {
   private static final long BASE_NOW = 1_750_000_000L;
@@ -46,6 +54,8 @@ public final class L015AppearanceCollectionTest {
       testActivationCooldownAndExpiryCleanup(db);
       testLegacySelectionReadOnlyMigration(db);
       testWornVisualExpiryFilter(db);
+      testSyncOnLoginSilently(db, tempDir);
+      testWiringHostSymbolContracts();
     } finally {
       deleteRecursively(tempDir);
     }
@@ -346,6 +356,94 @@ public final class L015AppearanceCollectionTest {
     check(
         filtered.size() == 1 && "Avatar_Valid_Coat".equals(filtered.getFirst().id()),
         "expired p3_worn visual filtered out while valid item kept");
+  }
+
+  private static void testSyncOnLoginSilently(Database db, Path tempDir) throws Exception {
+    long activeOwner = 101L;
+    int actorSerial = 7788;
+    List<Packet> activeBundle =
+        L015AppearanceCollectionHandler.syncOnLoginSilently(
+            db, activeOwner, actorSerial, BASE_NOW + 120L);
+    check(activeBundle.size() == 2, "active owner login sync returns 0xE093 + 0x7E74");
+    check(
+        activeBundle.get(0).opcode() == L015AppearanceSyncCodec.OP_SYNC_COLLECTION_INFO,
+        "first login sync packet is 0xE093");
+    check(
+        activeBundle.get(1).opcode() == L015AppearanceSyncCodec.OP_REPLY_CHANGE_APPEARANCE,
+        "second login sync packet is 0x7E74");
+    ParsedChangeReply activeReply = parseChangeReply(activeBundle.get(1));
+    check(
+        activeReply.result() == 0L
+            && activeReply.active() == 1
+            && "Vehicle_HoverBike_01".equals(activeReply.appearanceId()),
+        "0x7E74 in login sync bundle matches active appearance");
+
+    exec(db, "INSERT INTO account(id,login) VALUES(1003,'fresh_player')");
+    exec(db, "INSERT INTO game_character(id,account_id,name,class_id,gender) VALUES(303,1003,'FreshHero',1,1)");
+    List<Packet> freshBundle =
+        L015AppearanceCollectionHandler.syncOnLoginSilently(db, 303L, 8899, BASE_NOW + 120L);
+    check(freshBundle.size() == 1, "first-login empty owner returns only 0xE093");
+    DecodedSyncCollection emptyDecoded =
+        L015AppearanceSyncCodec.decodeSyncCollectionPacket(freshBundle.getFirst());
+    check(
+        emptyDecoded.transformCollection().isEmpty() && emptyDecoded.vehicleCollection().isEmpty(),
+        "first-login 0xE093 carries empty collections");
+
+    check(
+        L015AppearanceCollectionHandler.syncOnLoginSilently(null, activeOwner, actorSerial, BASE_NOW)
+            .isEmpty(),
+        "null Database degrades safely to empty list");
+    check(
+        L015AppearanceCollectionHandler.syncOnLoginSilently(db, 0L, actorSerial, BASE_NOW).isEmpty(),
+        "invalid characterId degrades safely to empty list");
+
+    Properties props = new Properties();
+    props.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database brokenDb =
+        new Database(tempDir.resolve("broken_l015.db").toString(), SoloBalance.from(props))) {
+      List<Packet> degraded =
+          L015AppearanceCollectionHandler.syncOnLoginSilently(
+              brokenDb, activeOwner, actorSerial, BASE_NOW);
+      check(degraded.isEmpty(), "SQLException on missing schema degrades safely to empty list");
+    }
+  }
+
+  private static void testWiringHostSymbolContracts() throws Exception {
+    Method silentSync =
+        L015AppearanceCollectionHandler.class.getMethod(
+            "syncOnLoginSilently", Database.class, long.class, int.class, long.class);
+    check(
+        silentSync.getExceptionTypes().length == 0,
+        "syncOnLoginSilently declares zero checked exceptions");
+
+    Method gameNow = Phase9Endgame.class.getDeclaredMethod("now");
+    check(gameNow.getReturnType() == long.class, "Phase9Endgame.now() returns long epoch seconds");
+
+    Class<?> quickSlotClass = Class.forName("org.jfzr.feature.P12TownAvatarQuickSlotService");
+    Method handleEquip =
+        quickSlotClass.getDeclaredMethod(
+            "handleEquipAvatarQuickSlot",
+            P12WaveStateDao.class,
+            int.class,
+            Session.class,
+            Packet.class,
+            Map.class);
+    check(
+        handleEquip.getParameterCount() == 5,
+        "P12TownAvatarQuickSlotService.handleEquipAvatarQuickSlot has exact 5-param host signature");
+    check(
+        P12StockSaveBridge.WEAR_SYNC_KEY != null && !P12StockSaveBridge.WEAR_SYNC_KEY.isBlank(),
+        "P12StockSaveBridge.WEAR_SYNC_KEY exists");
+
+    Method onQuickSlot =
+        L015AppearanceBroadcastCoordinator_PR1028.class.getMethod(
+            "onQuickSlotEquipped", GameContext.class, SpatialAoiGrid.Scenes.class, Session.class);
+    Method broadcastEquip =
+        L015AppearanceBroadcastCoordinator_PR1028.class.getMethod(
+            "broadcastEquipment", GameContext.class, SpatialAoiGrid.Scenes.class, Session.class);
+    check(
+        onQuickSlot != null && broadcastEquip != null,
+        "L015AppearanceBroadcastCoordinator_PR1028 exposes quick-slot & equipment broadcast hooks");
   }
 
   private record ParsedChangeReply(
