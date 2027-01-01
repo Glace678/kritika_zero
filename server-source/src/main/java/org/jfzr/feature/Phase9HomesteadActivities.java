@@ -1,5 +1,5 @@
 // 【模块职责】钓鱼加权掉鱼、多槽位家园种植计时及宠物远征的服务器权威实现。
-// 【上游入口与下游输出】Phase9Endgame 委托执行；奖励同步写入 p9_goods 与 character_inventory。
+// 【上游入口与下游输出】Phase9Endgame 委托执行；奖励经 HomesteadInventoryBridge 单源发放（P9_Essence 记入 p9_goods，真实道具直发背包或满包转邮件）。
 // 【线程模型与不变量】沿用现有写通道、时钟和归属校验；不向客户端委托判定。
 // 【安全修改指南（供人类与轻量 AI 阅读）】调整鱼获/种子表后同步回归 PhaseFLifeGmRegression 与 Phase9 测试。
 package org.jfzr.feature;
@@ -8,7 +8,9 @@ import static org.jfzr.feature.Phase9Endgame.*;
 
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.data.dao.RewardInventory;
 import org.jfzr.physics.ServerPhysicsWorld;
 import org.jfzr.protocol.Phase9Wire;
 
@@ -52,6 +54,7 @@ final class Phase9HomesteadActivities {
       boolean mature) {}
 
   private static final Object[] OWNER_LOCKS = new Object[64];
+  private static final AtomicLong MAIL_SEQ = new AtomicLong();
 
   static {
     for (int i = 0; i < OWNER_LOCKS.length; i++) {
@@ -63,6 +66,10 @@ final class Phase9HomesteadActivities {
 
   private static Object ownerLock(long owner) {
     return OWNER_LOCKS[Math.floorMod(owner, OWNER_LOCKS.length)];
+  }
+
+  private static long nextSeq() {
+    return MAIL_SEQ.incrementAndGet();
   }
 
   static FishLoot pickFishLoot(long seed) {
@@ -354,6 +361,8 @@ final class Phase9HomesteadActivities {
       String itemId = caught.itemId() == null ? "" : caught.itemId();
       return new FishCatchSessionResult(
           true, false, 0, itemId, DEFAULT_FISHING_WAITING_SECONDS, caught);
+    } catch (RewardInventory.Full full) {
+      return new FishCatchSessionResult(false, true, 0, "", 0.0f, null);
     } catch (IllegalArgumentException
         | ArithmeticException
         | P12WaveStateDao.BusinessRejectionException rejected) {
@@ -433,9 +442,19 @@ final class Phase9HomesteadActivities {
     int gold = loot.minGold() + (int) Math.floorMod(seed, (long) spread);
     int sizeCm = HomesteadFishingCatalog.fishSizeCm(loot, seed);
     ctx.credit(connection, "P9_Essence", 1);
-    ctx.credit(connection, loot.itemId(), 1);
-    HomesteadInventoryBridge.grantItem(
-        connection, ctx.who, loot.itemId(), loot.tabCode(), loot.grade(), 1);
+    String mailKey =
+        "fishing_catch:" + ctx.who + ":" + now + ":" + loot.itemId() + ":" + nextSeq();
+    HomesteadInventoryBridge.grantSingleSourceItem(
+        connection,
+        ctx,
+        ctx.who,
+        loot.itemId(),
+        1,
+        loot.tabCode(),
+        loot.grade(),
+        mailKey,
+        "Fishing Catch",
+        "Homestead fishing catch");
     HomesteadFishingCatalog.recordCatch(connection, ctx.who, loot, sizeCm, now);
     ctx.gold(connection, gold);
     return new FishCatch(loot.itemId(), 1, gold);
@@ -779,9 +798,28 @@ final class Phase9HomesteadActivities {
                 String grade = spec == null ? "HIGH" : spec.grade();
                 String rewardItem = spec == null ? "Plant_Harvest_" + kind : spec.rewardItem();
                 ctx.credit(connection, "P9_Essence", essence);
-                ctx.credit(connection, rewardItem, 1);
-                HomesteadInventoryBridge.grantItem(
-                    connection, ctx.who, rewardItem, "MATERIAL_TAB", grade, 1);
+                String mailKey =
+                    "garden_harvest:"
+                        + ctx.who
+                        + ":"
+                        + now
+                        + ":"
+                        + slot
+                        + ":"
+                        + rewardItem
+                        + ":"
+                        + nextSeq();
+                HomesteadInventoryBridge.grantSingleSourceItem(
+                    connection,
+                    ctx,
+                    ctx.who,
+                    rewardItem,
+                    1,
+                    "MATERIAL_TAB",
+                    grade,
+                    mailKey,
+                    "Garden Harvest",
+                    "Homestead garden harvest");
                 exec(
                     connection,
                     "INSERT INTO p9_traits VALUES(?,'harvests',1) ON CONFLICT(owner,k) DO UPDATE"
