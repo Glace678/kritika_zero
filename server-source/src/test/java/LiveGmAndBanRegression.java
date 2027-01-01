@@ -175,6 +175,7 @@ public final class LiveGmAndBanRegression {
       verifyBackupAuditFailClosedZeroDiskSideEffects(dir, sessions);
       verifyUnauthFloodDoesNotStarveAuthRbacAudit(dir, sessions);
       verifyLauncherFairPlayBanSingleActiveAndLogout(dir);
+      verifyGmUnbanHotAndColdBucketAtomicRiskCleanup(dir, sessions);
 
     } finally {
       cleanFixture(dir);
@@ -8021,6 +8022,144 @@ public final class LiveGmAndBanRegression {
       restoreProperty("jfzr.launcher.key", prevKey);
       restoreProperty("jfzr.launcher.port", prevPort);
       restoreProperty("jfzr.launcher.enabled", prevEnabled);
+    }
+  }
+
+  private static void verifyGmUnbanHotAndColdBucketAtomicRiskCleanup(
+      Path dir, SessionManager sessions) throws Exception {
+    var policy = FairPlayEnforcementEngine.Policy.standard();
+    var secrets = Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray());
+    var lowSpeed = new Signal(Signal.Kind.SPEED, 34, 1200, 1000, false);
+    var tinySpeed = new Signal(Signal.Kind.SPEED, 5, 650, 600, false);
+
+    // 1. Hot-bucket GM unbanTarget inside sql.write must complete <1000ms with 0 SQLite risk rows
+    Path hotDbPath = dir.resolve("gm-unban-hot-bucket.db");
+    try (Database hotDb = new Database(hotDbPath.toString())) {
+      hotDb.applySchema();
+      long baseMs = System.currentTimeMillis();
+      var eng = FairPlayRiskRegistry.engineFor(hotDb, "hot_unban_user", 88_001L, policy);
+      FairPlayEnforcementEngine.Decision suspendDec = null;
+      for (int i = 0; i < 12; i++) {
+        suspendDec = eng.assessMonotonic(88_001L, baseMs + i * 1_000L, lowSpeed);
+      }
+      FairPlayRiskRegistry.persist(hotDb, "hot_unban_user", 88_001L, eng);
+      long banId =
+          FairPlayBanStore.enforceDecision(hotDb, null, suspendDec, "hot_unban_user", "", true);
+      ok(banId > 0, "hot-bucket AUTO_SUSPEND ban created");
+
+      try (var plane = new AdminControlPlane(hotDb, sessions, 0, secrets, true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var client = HttpClient.newHttpClient();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "hot-bucket admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        long startNs = System.nanoTime();
+        var unbanRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "unban", "ban_id", String.valueOf(banId)));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        ok(unbanRes.statusCode() == 200, "hot-bucket GM unban returns 200: " + unbanRes.body());
+        ok(
+            elapsedMs < 1_000L,
+            "hot-bucket GM unbanTarget must not self-deadlock (<1000ms), elapsedMs=" + elapsedMs);
+      }
+
+      try (var conn = hotDb.open()) {
+        long remaining =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key=?",
+                "hot_unban_user");
+        ok(remaining == 0L, "hot-bucket GM unban deletes persisted risk row atomically");
+      }
+    }
+
+    // 2. Cold-bucket unban after restart must delete persisted risk row so weight=5 does not re-ban
+    Path coldDbPath = dir.resolve("gm-unban-cold-bucket.db");
+    long coldBanId;
+    long baseMs = System.currentTimeMillis();
+    try (Database db1 = new Database(coldDbPath.toString())) {
+      db1.applySchema();
+      var eng = FairPlayRiskRegistry.engineFor(db1, "cold_unban_user", 88_002L, policy);
+      FairPlayEnforcementEngine.Decision suspendDec = null;
+      for (int i = 0; i < 12; i++) {
+        suspendDec = eng.assessMonotonic(88_002L, baseMs + i * 1_000L, lowSpeed);
+      }
+      FairPlayRiskRegistry.persist(db1, "cold_unban_user", 88_002L, eng);
+      coldBanId =
+          FairPlayBanStore.enforceDecision(db1, null, suspendDec, "cold_unban_user", "", true);
+      ok(coldBanId > 0, "cold-bucket AUTO_SUSPEND ban created before restart");
+    }
+
+    // Restart with fresh Database (cold bucket: engineFor has NOT been called on db2)
+    try (Database db2 = new Database(coldDbPath.toString())) {
+      try (var plane =
+          new AdminControlPlane(
+              db2,
+              sessions,
+              0,
+              Map.of("admin", "Adm1n-Strong#2026!LiveGM".toCharArray()),
+              true)) {
+        String base = "http://127.0.0.1:" + plane.port();
+        var client = HttpClient.newHttpClient();
+        var loginRes =
+            post(
+                client,
+                base + "/api/login",
+                null,
+                null,
+                form("user", "admin", "password", "Adm1n-Strong#2026!LiveGM"));
+        ok(loginRes.statusCode() == 200, "cold-bucket admin login 200");
+        String cookie = extractCookie(loginRes);
+        String csrf = extractJsonString(loginRes.body(), "csrf");
+
+        long startNs = System.nanoTime();
+        var unbanRes =
+            post(
+                client,
+                base + "/api/gm",
+                cookie,
+                csrf,
+                form("action", "unban", "ban_id", String.valueOf(coldBanId)));
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        ok(unbanRes.statusCode() == 200, "cold-bucket GM unban returns 200: " + unbanRes.body());
+        ok(
+            elapsedMs < 1_000L,
+            "cold-bucket GM unbanTarget must complete quickly (<1000ms), elapsedMs=" + elapsedMs);
+      }
+
+      try (var conn = db2.open()) {
+        long remaining =
+            AdminSupport.scalar(
+                conn,
+                "SELECT COUNT(*) FROM p9_fairplay_risk_state WHERE account_key=?",
+                "cold_unban_user");
+        ok(remaining == 0L, "cold-bucket unban clears SQLite p9_fairplay_risk_state row");
+      }
+
+      // Re-login after unban: single weight=5 signal must NOT trigger AUTO_SUSPEND
+      var engAfter = FairPlayRiskRegistry.engineFor(db2, "cold_unban_user", 88_002L, policy);
+      var afterDec = engAfter.assessMonotonic(88_002L, baseMs + 20_000L, tinySpeed);
+      ok(
+          afterDec.grade() == FairPlayEnforcementEngine.Grade.PASS,
+          "cold-bucket post-unban weight=5 must grade PASS, got=" + afterDec.grade());
+      long secondaryBanId =
+          FairPlayBanStore.enforceDecision(db2, null, afterDec, "cold_unban_user", "", true);
+      ok(
+          secondaryBanId == 0L && !FairPlayBanStore.isBanned(db2, "cold_unban_user", 88_002L, ""),
+          "cold-bucket post-unban weight=5 must not trigger secondary AUTO_SUSPEND");
     }
   }
 

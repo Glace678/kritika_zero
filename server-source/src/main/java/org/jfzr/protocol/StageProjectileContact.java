@@ -609,6 +609,10 @@ final class StageProjectileContact {
           org.jfzr.fairplay.FairPlayRiskRegistry.engineFor(
               room.combatDb, clientSession.account(), owner, policy);
       decision = scorer.assessMonotonic(owner, System.currentTimeMillis(), event);
+      if (!decision.signal().allowedEvent()) {
+        org.jfzr.fairplay.FairPlayRiskRegistry.persist(
+            room.combatDb, clientSession.account(), owner, scorer);
+      }
       boolean enforce = resolveEnforcement(tuningSnapshot, decision, owner);
       shouldKick =
           enforce
