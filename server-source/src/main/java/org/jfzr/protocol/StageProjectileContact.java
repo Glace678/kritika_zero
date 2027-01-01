@@ -166,7 +166,7 @@ final class StageProjectileContact {
       return false;
     }
 
-    long now = System.nanoTime();
+    long now = StageTargetDamage.nowNanos();
     var stats = room.modifiers.apply(StageCombatCoordinator.panel(room, clientSession, now), now);
     if (!Double.isFinite(stats.getOrDefault("AttackPower", 0d))
         || stats.getOrDefault("AttackPower", 0d) <= 0) {
@@ -695,22 +695,19 @@ final class StageProjectileContact {
       boolean critical, boolean back, boolean counter, boolean airborne,
       long now, double authoritativeDamage) {
     double hpBefore = clientSession.combatPlayerHp();
-    boolean applyToughness =
-        fromPlayer
-            && willApplyMonsterDamage(
-                room, clientSession, targetSerial, attackerSerial, authoritativeDamage);
-    org.jfzr.combat.ToughnessEngine.Snapshot toughnessAfter = null;
-    if (applyToughness) {
-      room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
-      toughnessAfter = room.toughness.snapshot(npcSerial, now);
-    }
     double remainingHealth =
-        StageTargetDamage.damageTarget(room, clientSession, targetSerial, attackerSerial, authoritativeDamage);
+        StageTargetDamage.damageTarget(
+            room, clientSession, targetSerial, attackerSerial, authoritativeDamage, now);
     if (remainingHealth < 0.0) {
       return false;
     }
     boolean toughnessBroken = false;
     if (fromPlayer) {
+      org.jfzr.combat.ToughnessEngine.Snapshot toughnessAfter = null;
+      if (targetSerial != clientSession.playerSerial()) {
+        room.toughness.accepted(npcSerial, skill, authoritativeDamage, back, now);
+        toughnessAfter = room.toughness.snapshot(npcSerial, now);
+      }
       toughnessBroken =
           (toughnessAfter != null && toughnessAfter.broken()) || isBroken(room, npcSerial, now);
       emitToughnessEdgeAndCleanup(room, npcSerial, toughnessAfter, remainingHealth, sendPacket);
@@ -767,30 +764,6 @@ final class StageProjectileContact {
       flags |= FLAG_TOUGHNESS_BROKEN;
     }
     return flags;
-  }
-
-  private static boolean willApplyMonsterDamage(
-      StageCombatState room,
-      Session clientSession,
-      int targetSerial,
-      int attackerSerial,
-      double damage) {
-    if (targetSerial == 0
-        || targetSerial == clientSession.playerSerial()
-        || !Double.isFinite(damage)
-        || damage <= 0.0) {
-      return false;
-    }
-    if (clientSession.isTrialMentor(targetSerial)
-        || (clientSession.isTrialMentor(attackerSerial)
-            && clientSession.questNpcId(targetSerial) == null)) {
-      return false;
-    }
-    double previous = room.roster.monsterHp(targetSerial);
-    if (previous < 0.0) {
-      previous = room.roster.monsterMaxHp(targetSerial);
-    }
-    return previous > 0.0;
   }
 
   private static void emitToughnessEdgeAndCleanup(

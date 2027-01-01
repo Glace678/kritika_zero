@@ -13,12 +13,14 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.combat.DamageFormulaEngine;
 import org.jfzr.combat.FormulaTables;
 import org.jfzr.combat.NativeShotProfile;
 import org.jfzr.combat.NpcCombatStatsResolver;
 import org.jfzr.combat.RegisteredProjectileCatalog;
 import org.jfzr.combat.SkillCast;
+import org.jfzr.combat.ToughnessEngine;
 import org.jfzr.feature.P12CombatReports;
 import org.jfzr.session.Session;
 
@@ -44,6 +46,8 @@ public final class StageProjectileContactAuthorityRegression {
       testLegacy22bProjectileHitGateDefaultOffAndOptIn(resourceRoot, engine);
 
       testSectorGenerationResetsContactLedger(resourceRoot, engine);
+      testRejectedHitDoesNotMutateToughness(resourceRoot, engine);
+      testOnHitReportUsesUnifiedNanoClock(resourceRoot, engine);
       testCatalogAndNativeShotProfileContracts(resourceRoot);
       System.out.println("PASS StageProjectileContactAuthorityRegression cases=" + passed);
     } finally {
@@ -203,7 +207,7 @@ public final class StageProjectileContactAuthorityRegression {
               false,
               false,
               false,
-              now + 1L,
+              now + StageTargetDamage.MIN_INTERVAL_NANOS,
               100.0);
       require(okFalse, "explicit false finishProjectileContact succeeds");
       require(
@@ -230,7 +234,7 @@ public final class StageProjectileContactAuthorityRegression {
               true,
               true,
               true,
-              now + 2L,
+              now + 2L * StageTargetDamage.MIN_INTERVAL_NANOS,
               800.0);
       require(okOptIn, "opt-in lethal finishProjectileContact succeeds");
       require(
@@ -271,33 +275,196 @@ public final class StageProjectileContactAuthorityRegression {
       throws Exception {
     StageCombatState room = createRoom(root, engine);
     Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f});
-    registerMonster(room, session, 6001, new float[] {200.0f, 0.0f, 0.0f});
-    room.monsterHp(6001, 10_000.0);
+    int[] meleeTargets = {6001, 6002, 6003, 6004};
+    for (int serial : meleeTargets) {
+      registerMonster(room, session, serial, new float[] {200.0f, 0.0f, 0.0f});
+      room.monsterHp(serial, 10_000.0);
+    }
+    int[] pierceTargets = {6011, 6012, 6013};
+    for (int serial : pierceTargets) {
+      registerMonster(room, session, serial, new float[] {200.0f, 0.0f, 0.0f});
+      room.monsterHp(serial, 10_000.0);
+    }
     long t0 = System.nanoTime();
     List<Integer> opcodes = new ArrayList<>();
 
     for (int i = 0; i < StageProjectileContact.MAX_UNREGISTERED_MELEE_HITS_PER_WINDOW; i++) {
-      require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "melee hit " + (i + 1) + " allowed");
+      require(
+          invokeValidatedHit(room, session, meleeTargets[i], true, t0, opcodes),
+          "melee hit " + (i + 1) + " allowed");
     }
-    require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "4th melee hit in same window blocked");
+    require(
+        !invokeValidatedHit(room, session, meleeTargets[3], true, t0, opcodes),
+        "4th melee hit in same window blocked");
 
     installCastWindow(room.casts, "PIERCE_TWO", 303L, 4);
-    require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 1 allowed");
-    require(invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 2 allowed");
-    require(!invokeValidatedHit(room, session, 6001, true, t0, opcodes), "pierce hit 3 blocked before reset");
+    require(invokeValidatedHit(room, session, pierceTargets[0], true, t0, opcodes), "pierce hit 1 allowed");
+    require(invokeValidatedHit(room, session, pierceTargets[1], true, t0, opcodes), "pierce hit 2 allowed");
+    require(
+        !invokeValidatedHit(room, session, pierceTargets[2], true, t0, opcodes),
+        "pierce hit 3 blocked before reset");
 
     room.sectors.entryGeneration++;
     room.casts.clearWindow();
-    registerMonster(room, session, 6002, new float[] {200.0f, 0.0f, 0.0f});
+    registerMonster(room, session, 6021, new float[] {200.0f, 0.0f, 0.0f});
+    registerMonster(room, session, 6022, new float[] {200.0f, 0.0f, 0.0f});
     require(
-        invokeValidatedHit(room, session, 6002, true, t0, opcodes),
+        invokeValidatedHit(room, session, 6021, true, t0, opcodes),
         "melee window resets after sector entryGeneration increment");
 
     installCastWindow(room.casts, "PIERCE_TWO", 303L, 2);
     require(
-        invokeValidatedHit(room, session, 6002, true, t0, opcodes),
+        invokeValidatedHit(room, session, 6022, true, t0, opcodes),
         "cast ledger resets after sector entryGeneration increment");
     passed++;
+  }
+
+  private static void testRejectedHitDoesNotMutateToughness(Path root, DamageFormulaEngine engine)
+      throws Exception {
+    ToughnessEngine.Policy policy =
+        new ToughnessEngine.Policy(true, 1.25, 0.5, 0.5, 0.5, 3_000_000_000L, 1_000_000_000L);
+    long t0 = System.nanoTime();
+
+    // Case 1: <100ms authoritative rate guard rejection must not deduct or break toughness.
+    StageCombatState rateRoom = createRoom(root, engine);
+    Session rateSession = createSession(rateRoom, new float[] {100.0f, 0.0f, 0.0f}, t0);
+    int liveSerial = 7001;
+    registerMonster(rateRoom, rateSession, liveSerial, new float[] {200.0f, 0.0f, 0.0f});
+    setField(
+        rateRoom,
+        "toughness",
+        ToughnessEngine.fixture(policy, liveSerial, 200.0, false, Map.of()));
+    rateRoom.toughness.drain(t0);
+
+    List<Packet> firstPackets = new ArrayList<>();
+    boolean firstApplied =
+        StageProjectileContact.finishProjectileContact(
+            rateRoom,
+            rateSession,
+            (op, body) -> firstPackets.add(new Packet(op, body)),
+            liveSerial,
+            PLAYER_SERIAL,
+            true,
+            liveSerial,
+            null,
+            false,
+            false,
+            false,
+            false,
+            t0,
+            100.0);
+    require(firstApplied, "initial valid hit must apply");
+    require(rateRoom.monsterHp(liveSerial) == 900.0, "initial valid hit must reduce HP to 900.0");
+    ToughnessEngine.Snapshot afterFirst = rateRoom.toughness.snapshot(liveSerial, t0);
+    require(
+        afterFirst != null && afterFirst.current() < 200.0 && !afterFirst.broken(),
+        "initial valid hit must deduct toughness without breaking");
+    rateRoom.toughness.drain(t0);
+
+    long rapidTime = t0 + 1_000_000L;
+    List<Packet> rateRejectedPackets = new ArrayList<>();
+    boolean rapidApplied =
+        StageProjectileContact.finishProjectileContact(
+            rateRoom,
+            rateSession,
+            (op, body) -> rateRejectedPackets.add(new Packet(op, body)),
+            liveSerial,
+            PLAYER_SERIAL,
+            true,
+            liveSerial,
+            null,
+            false,
+            false,
+            false,
+            false,
+            rapidTime,
+            500.0);
+    require(!rapidApplied, "<100ms rapid hit must be rejected");
+    require(rateRoom.monsterHp(liveSerial) == 900.0, "rate-rejected hit must not change monster HP");
+    ToughnessEngine.Snapshot afterRateReject = rateRoom.toughness.snapshot(liveSerial, rapidTime);
+    require(
+        afterRateReject != null
+            && afterRateReject.current() == afterFirst.current()
+            && !afterRateReject.broken(),
+        "rate-rejected hit must not mutate toughness or mark broken");
+    require(
+        rateRoom.toughness.drain(rapidTime).isEmpty(),
+        "rate-rejected hit must not enqueue dirty toughness snapshot");
+    require(rateRejectedPackets.isEmpty(), "rate-rejected hit must not emit combat packets");
+
+    // Case 2: dead target rejection must not deduct or break toughness.
+    StageCombatState deadRoom = createRoom(root, engine);
+    Session deadSession = createSession(deadRoom, new float[] {100.0f, 0.0f, 0.0f}, t0);
+    int deadSerial = 7002;
+    registerMonster(deadRoom, deadSession, deadSerial, new float[] {200.0f, 0.0f, 0.0f});
+    deadRoom.monsterHp(deadSerial, 0.0);
+    setField(
+        deadRoom,
+        "toughness",
+        ToughnessEngine.fixture(policy, deadSerial, 200.0, false, Map.of()));
+    deadRoom.toughness.drain(t0);
+
+    List<Packet> deadRejectedPackets = new ArrayList<>();
+    boolean deadApplied =
+        StageProjectileContact.finishProjectileContact(
+            deadRoom,
+            deadSession,
+            (op, body) -> deadRejectedPackets.add(new Packet(op, body)),
+            deadSerial,
+            PLAYER_SERIAL,
+            true,
+            deadSerial,
+            null,
+            false,
+            false,
+            false,
+            false,
+            t0,
+            500.0);
+    require(!deadApplied, "hit against dead target must be rejected");
+    require(deadRoom.monsterHp(deadSerial) == 0.0, "dead target HP must stay 0.0");
+    ToughnessEngine.Snapshot afterDeadReject = deadRoom.toughness.snapshot(deadSerial, t0);
+    require(
+        afterDeadReject != null && afterDeadReject.current() == 200.0 && !afterDeadReject.broken(),
+        "dead-target rejected hit must not mutate toughness or mark broken");
+    require(
+        deadRoom.toughness.drain(t0).isEmpty(),
+        "dead-target rejected hit must not enqueue dirty toughness snapshot");
+    require(deadRejectedPackets.isEmpty(), "dead-target rejected hit must not emit combat packets");
+    passed++;
+  }
+
+  private static void testOnHitReportUsesUnifiedNanoClock(Path root, DamageFormulaEngine engine) {
+    long t0 = System.nanoTime();
+    AtomicLong clock = new AtomicLong(t0);
+    StageTargetDamage.setNanoClockForTest(clock::get);
+    try {
+      StageCombatState room = createRoom(root, engine);
+      Session session = createSession(room, new float[] {100.0f, 0.0f, 0.0f}, t0);
+      int npcSerial = 7003;
+      registerMonster(room, session, npcSerial, new float[] {200.0f, 0.0f, 0.0f});
+      byte[] payload = buildHitReportPayload(PLAYER_SERIAL, new int[] {npcSerial});
+
+      List<Integer> opcodes = new ArrayList<>();
+      int first = room.onHitReport(session, payload, (op, body) -> opcodes.add(op));
+      require(first == 1, "onHitReport first hit at t0 must apply");
+      double hpAfterFirst = room.monsterHp(npcSerial);
+
+      clock.addAndGet(1_000_000L);
+      opcodes.clear();
+      int rapid = room.onHitReport(session, payload, (op, body) -> opcodes.add(op));
+      require(rapid == 0, "onHitReport hit at t0+1ms via unified clock must be rate-limited");
+      require(room.monsterHp(npcSerial) == hpAfterFirst, "rate-limited onHitReport must not reduce HP");
+
+      clock.addAndGet(StageTargetDamage.MIN_INTERVAL_NANOS);
+      opcodes.clear();
+      int afterInterval = room.onHitReport(session, payload, (op, body) -> opcodes.add(op));
+      require(afterInterval == 1, "onHitReport hit after MIN_INTERVAL_NANOS via unified clock must apply");
+      require(room.monsterHp(npcSerial) < hpAfterFirst, "second valid onHitReport must reduce HP");
+      passed++;
+    } finally {
+      StageTargetDamage.resetNanoClockForTest();
+    }
   }
 
   private static void testCatalogAndNativeShotProfileContracts(Path root) throws Exception {
