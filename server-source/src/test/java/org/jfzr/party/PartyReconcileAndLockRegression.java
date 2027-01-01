@@ -6,6 +6,8 @@
 package org.jfzr.party;
 
 import io.netty.channel.embedded.EmbeddedChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -17,6 +19,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.jfzr.data.Database;
 import org.jfzr.feature.room.RoomInviteLobbyService;
 import org.jfzr.party.PartyModels.LootRule;
 import org.jfzr.party.PartyModels.Status;
@@ -553,7 +557,166 @@ public final class PartyReconcileAndLockRegression {
         "Alice received 0x79B2 on expired respondInvite");
   }
 
-  public static void main(String[] args) {
+  private static void testStartEnterWaitingReentryBlockedDuringWaiting() {
+    Fixture f = makeTwoMemberParty(false);
+    check(f.parties.setReady(f.alice, true).status() == Status.OK, "Alice ready");
+    var first = f.parties.startEnterWaiting(f.alice, 1);
+    check(first.status() == Status.NOT_READY && first.party().enterWaiting()
+        && first.party().parallelMazeStep() == 1,
+        "initial startEnterWaiting enters waiting with step=1");
+    f.rxOps.values().forEach(List::clear);
+
+    // Advance 30s (half of ENTER_WAITING_TTL_NS) and attempt re-entry with step=2.
+    long halfTtlNs = PartyModels.ENTER_WAITING_TTL_NS / 2L;
+    f.clockNs.addAndGet(halfTtlNs);
+    var dup = f.parties.startEnterWaiting(f.alice, 2);
+    check(dup.status() == Status.INVALID_STATE && dup.code() == 9
+        && "ENTER_WAITING".equals(dup.message()),
+        "duplicate startEnterWaiting during active wait must return ENTER_WAITING(9), got: " + dup);
+    var snapDuringWait = f.parties.getPartyInfo(f.partySerial);
+    check(snapDuringWait.enterWaiting() && snapDuringWait.parallelMazeStep() == 1,
+        "parallelMazeStep must remain 1 and enterWaiting must remain true");
+    check(!f.rxOps.getOrDefault(f.alice.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_START_ENTER_WAITING),
+        "duplicate startEnterWaiting must not re-broadcast 0xBF48 to Alice");
+    check(!f.rxOps.getOrDefault(f.bob.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_START_ENTER_WAITING),
+        "duplicate startEnterWaiting must not re-broadcast 0xBF48 to Bob");
+    check(!f.rxOps.getOrDefault(f.alice.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "duplicate startEnterWaiting must not emit 0x79B2");
+
+    // Advance remaining 30s: if enterWaitingStartedAtNs was NOT extended, original wait expires now.
+    f.clockNs.addAndGet(PartyModels.ENTER_WAITING_TTL_NS - halfTtlNs);
+    var afterExpiry = f.parties.startEnterWaiting(f.alice, 2);
+    check(afterExpiry.status() == Status.NOT_READY && afterExpiry.party().enterWaiting()
+        && afterExpiry.party().parallelMazeStep() == 2,
+        "after original TTL expires, startEnterWaiting(step=2) reconciles timeout and enters new wait");
+    check(f.rxOps.getOrDefault(f.alice.characterId(), List.of())
+        .contains(PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "0x79B2 broadcast when original enterWaiting expired at unmodified deadline");
+  }
+
+  private static void testMemberEntryValidatorRunsLockFreeOnStartAndLastReady() {
+    SessionManager sm = new SessionManager();
+    Map<Integer, List<Packet>> rx = new HashMap<>();
+    PartyRuntimeService[] holder = new PartyRuntimeService[1];
+    AtomicInteger validatorCalls = new AtomicInteger(0);
+    AtomicBoolean concurrentReadSucceeded = new AtomicBoolean(false);
+    AtomicReference<PartyRuntimeService.EntryPrereqResult> decision =
+        new AtomicReference<>(PartyRuntimeService.EntryPrereqResult.OK);
+
+    PartyRuntimeService parties = new PartyRuntimeService(
+        sm,
+        new RoomInviteLobbyService(),
+        st -> true,
+        (peer, pkt) -> rx.computeIfAbsent(peer.characterId(), k -> new ArrayList<>()).add(pkt),
+        null,
+        Map.of(20001, "NormalDungeon_01"),
+        null,
+        null,
+        null,
+        (memberSession, stageId, stageHash, difficulty, parallelMazeStep) -> {
+          validatorCalls.incrementAndGet();
+          try {
+            var snap = CompletableFuture
+                .supplyAsync(() -> holder[0].getMyPartyInfo(memberSession.characterId()))
+                .get(1, TimeUnit.SECONDS);
+            check(snap != null && "NormalDungeon_01".equals(snap.stageId()),
+                "concurrent getMyPartyInfo succeeded inside MemberEntryValidator");
+            concurrentReadSucceeded.set(true);
+          } catch (Exception e) {
+            throw new AssertionError(
+                "synchronized(state) lock held during MemberEntryValidator.validate", e);
+          }
+          return decision.get();
+        },
+        PartyRuntimeService.DEFAULT_DISCONNECT_GRACE_MS,
+        System::nanoTime,
+        System::currentTimeMillis,
+        null,
+        null,
+        false);
+    holder[0] = parties;
+
+    Session alice = makeSession(sm, 1, "Alice", "TownA");
+    Session bob = makeSession(sm, 2, "Bob", "TownA");
+    int serial = parties.createParty(alice, "PrereqLockFree", "TownA", 20001, "NormalDungeon_01", 1, 4, "", false)
+        .party().partySerial();
+    check(parties.invite(alice, "Bob").status() == Status.OK, "invite Bob ok");
+    check(parties.respondInvite(bob, 0).status() == Status.OK, "Bob accept ok");
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready");
+
+    // 1) startEnterWaiting denial path runs lock-free.
+    decision.set(PartyRuntimeService.EntryPrereqResult.deny("NO_TICKET"));
+    rx.clear();
+    var denied = parties.startEnterWaiting(alice, 0);
+    check(denied.status() == Status.INVALID_STATE
+        && denied.message().contains("NO_TICKET"),
+        "entry prereq denial propagated: " + denied);
+    check(concurrentReadSucceeded.get() && validatorCalls.get() >= 2,
+        "validator ran lock-free on startEnterWaiting denial");
+    check(!parties.getPartyInfo(serial).enterWaiting(), "party not enterWaiting after denial");
+
+    // 2) startEnterWaiting waiting path runs lock-free.
+    decision.set(PartyRuntimeService.EntryPrereqResult.OK);
+    concurrentReadSucceeded.set(false);
+    validatorCalls.set(0);
+    rx.clear();
+    var waiting = parties.startEnterWaiting(alice, 0);
+    check(waiting.status() == Status.NOT_READY && waiting.party().enterWaiting(),
+        "startEnterWaiting enters waiting state");
+    check(concurrentReadSucceeded.get() && validatorCalls.get() >= 2,
+        "validator ran lock-free on startEnterWaiting");
+
+    // 3) Last member setReady(bob, true) refreshes validator lock-free and cancels if denied.
+    decision.set(PartyRuntimeService.EntryPrereqResult.deny("FATIGUE_EXHAUSTED"));
+    concurrentReadSucceeded.set(false);
+    validatorCalls.set(0);
+    rx.clear();
+    var readyDenied = parties.setReady(bob, true);
+    check(readyDenied.status() == Status.OK, "setReady returns OK even when refreshed prereq cancels wait");
+    check(concurrentReadSucceeded.get() && validatorCalls.get() >= 2,
+        "validator ran lock-free on last-member setReady denial");
+    check(!parties.getPartyInfo(serial).enterWaiting() && !parties.dungeonSync().hasActiveRun(serial),
+        "enterWaiting cancelled and run not launched when refreshed prereq denied");
+    check(rx.getOrDefault(1, List.of()).stream()
+        .anyMatch(p -> p.opcode() == PartyModels.OP_S2C_CANCEL_ENTER_WAITING),
+        "0x79B2 broadcast when last-member setReady prereq failed");
+
+    // 4) Last member setReady(bob, true) refreshes validator lock-free and launches run when allowed.
+    decision.set(PartyRuntimeService.EntryPrereqResult.OK);
+    check(parties.setReady(alice, true).status() == Status.OK, "Alice ready again");
+    check(parties.startEnterWaiting(alice, 0).status() == Status.NOT_READY, "re-enter waiting");
+    concurrentReadSucceeded.set(false);
+    validatorCalls.set(0);
+    rx.clear();
+    var readyLaunch = parties.setReady(bob, true);
+    check(readyLaunch.status() == Status.OK, "last member setReady ok");
+    check(concurrentReadSucceeded.get() && validatorCalls.get() >= 2,
+        "validator ran lock-free on last-member setReady launch");
+    check(parties.dungeonSync().hasActiveRun(serial), "run launched after lock-free last-member setReady");
+  }
+
+  private static void testReadMaxDailyPlayCountFailsClosedOnDbError() throws Exception {
+    Path tmpDir = Files.createTempDirectory("party-daily-limit-failclosed-");
+    Path dbPath = tmpDir.resolve("empty_no_stageinfo.db");
+    try (Database db = new Database(dbPath.toString())) {
+      int maxDaily = PartyRuntimeService.readMaxDailyPlayCountSafely(db, "Stage_Test");
+      check(maxDaily < 0,
+          "readMaxDailyPlayCountSafely must return negative error sentinel on DB error, got: " + maxDaily);
+      var result = PartyRuntimeService.checkDailyPlayLimitReadOnly(db, 1001L, "Stage_Test");
+      check(!result.allowed() && "DAILY_PLAY_LIMIT_CHECK_ERROR".equals(result.reason()),
+          "checkDailyPlayLimitReadOnly must fail closed with DAILY_PLAY_LIMIT_CHECK_ERROR, got: " + result);
+    } finally {
+      Files.deleteIfExists(dbPath);
+      Files.deleteIfExists(Path.of(dbPath.toString() + "-wal"));
+      Files.deleteIfExists(Path.of(dbPath.toString() + "-shm"));
+      Files.deleteIfExists(tmpDir);
+    }
+  }
+
+  public static void main(String[] args) throws Exception {
     testReturnToTownReconcilesActiveRun();
     testJoinAndRespondInviteReconcileActiveRun();
     testStaleRunTtlAutoReconcile();
@@ -565,6 +728,9 @@ public final class PartyReconcileAndLockRegression {
     testChangePartyInfoBlockedDuringEnterWaitingAndRecoveredAfterTimeout();
     testStartEnterWaitingDoesNotHoldLockDuringEligibilityLookup();
     testExpiredEnterWaitingReconcilesOnKickLeaveAndRespondInvite();
-    System.out.println("PASS: PartyReconcileAndLockRegression (all 11 cases)");
+    testStartEnterWaitingReentryBlockedDuringWaiting();
+    testMemberEntryValidatorRunsLockFreeOnStartAndLastReady();
+    testReadMaxDailyPlayCountFailsClosedOnDbError();
+    System.out.println("PASS: PartyReconcileAndLockRegression (all 14 cases)");
   }
 }

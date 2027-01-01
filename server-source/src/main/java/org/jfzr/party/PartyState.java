@@ -119,6 +119,28 @@ final class PartyState {
     String benefitType = "";
     final LinkedHashMap<Integer, MutableMember> members = new LinkedHashMap<>();
     final Map<Integer, Long> disconnectedMembers = new LinkedHashMap<>();
+    final Map<Integer, PartyRuntimeService.MemberMazeEligibility> enterWaitingMazeEligibility =
+        new LinkedHashMap<>();
+    final Map<Integer, PartyRuntimeService.EntryPrereqResult> enterWaitingEntryPrereqs =
+        new LinkedHashMap<>();
+
+    void setEnterWaitingPrefetch(
+        Map<Integer, PartyRuntimeService.MemberMazeEligibility> mazeEligibility,
+        Map<Integer, PartyRuntimeService.EntryPrereqResult> entryPrereqs) {
+      enterWaitingMazeEligibility.clear();
+      if (mazeEligibility != null && !mazeEligibility.isEmpty()) {
+        enterWaitingMazeEligibility.putAll(mazeEligibility);
+      }
+      enterWaitingEntryPrereqs.clear();
+      if (entryPrereqs != null && !entryPrereqs.isEmpty()) {
+        enterWaitingEntryPrereqs.putAll(entryPrereqs);
+      }
+    }
+
+    void clearEnterWaitingPrefetch() {
+      enterWaitingMazeEligibility.clear();
+      enterWaitingEntryPrereqs.clear();
+    }
 
     MutableParty(int serial, String title, String region, int stageHash, String stageId,
         int difficulty, int maxMembers, String password, boolean autoAccept, MutableMember leader) {
