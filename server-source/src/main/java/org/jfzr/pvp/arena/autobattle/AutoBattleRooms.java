@@ -410,9 +410,10 @@ public final class AutoBattleRooms {
     List<RoomSql.SeatSnapshot> seats = RoomSql.loadRoomSeats(conn, self.roomId());
     RoomSql.SeatSnapshot opponent = findOpponentSeat(seats, characterId);
     long now = System.currentTimeMillis();
-    if (opponent != null && isDisconnectPhaseTimedOut(meta, now)) {
-      resolveDisconnectTimeout(conn, self, opponent, meta, now);
-    } else if (opponent != null && isMatchCommitted(meta, self, opponent)) {
+    boolean handledTimeout = opponent != null
+        && isDisconnectPhaseTimedOut(meta, now)
+        && resolveDisconnectTimeout(conn, self, opponent, meta, now);
+    if (!handledTimeout && opponent != null && isMatchCommitted(meta, self, opponent)) {
       recordDisconnectForfeit(conn, self.roomId(), meta, opponent.characterId(), characterId, now);
     }
     boolean isOwner = self.seat() == 0 || meta.ownerId() == characterId;
@@ -467,23 +468,24 @@ public final class AutoBattleRooms {
         && now >= meta.phaseDeadlineAt();
   }
 
-  private static void resolveDisconnectTimeout(
+  private static boolean resolveDisconnectTimeout(
       Connection conn,
       RoomSql.SeatSnapshot self,
       RoomSql.SeatSnapshot opponent,
       RoomSql.RoomMeta meta,
       long now) throws SQLException {
     if (isPendingState(self.state()) || isPendingState(opponent.state())) {
-      return;
+      return true;
     }
     int selfProgress = seatProgress(self.state());
     int opponentProgress = seatProgress(opponent.state());
     if (selfProgress == opponentProgress || Math.max(selfProgress, opponentProgress) < 2) {
-      return;
+      return false;
     }
     int winnerId = selfProgress > opponentProgress ? self.characterId() : opponent.characterId();
     int loserId = selfProgress > opponentProgress ? opponent.characterId() : self.characterId();
     recordForfeitByReason(conn, self.roomId(), meta, winnerId, loserId, "FORFEIT_TIMEOUT", now);
+    return true;
   }
 
   private static RoomSql.SeatSnapshot findOpponentSeat(List<RoomSql.SeatSnapshot> seats, int selfId) {
@@ -604,7 +606,7 @@ public final class AutoBattleRooms {
       return;
     }
     RoomSql.Room room = store.current(actor);
-    if (resolvePhaseTimeoutIfExpired(room, System.currentTimeMillis()).resolved()) {
+    if (resolvePhaseTimeoutIfExpired(room, System.currentTimeMillis(), false).resolved()) {
       room = store.current(actor);
     }
     RoomSql.Seat member = room.member(actor);
@@ -649,6 +651,11 @@ public final class AutoBattleRooms {
 
   private TimeoutResolution resolvePhaseTimeoutIfExpired(RoomSql.Room room, long now)
       throws SQLException {
+    return resolvePhaseTimeoutIfExpired(room, now, true);
+  }
+
+  private TimeoutResolution resolvePhaseTimeoutIfExpired(
+      RoomSql.Room room, long now, boolean allowCommittedMutualReset) throws SQLException {
     if (room.seats().size() != 2
         || !RoomSql.PHASE_CARD_SELECT.equals(room.phase())
         || room.phaseDeadlineAt() <= 0L
@@ -668,8 +675,10 @@ public final class AutoBattleRooms {
       winner = ownerProgress > guestProgress ? owner : guest;
       loser = ownerProgress > guestProgress ? guest : owner;
       settleTimeoutForfeit(room, owner, guest, winner, loser, now);
+    } else if (!allowCommittedMutualReset && isMatchCommitted(room)) {
+      return TimeoutResolution.NONE;
     }
-    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, 0L);
+    store.updateRoomState(room.number(), RoomSql.PHASE_LOBBY, 1, nextBattleNonce(), 0L);
     for (RoomSql.Seat seat : room.seats()) {
       if (!isPendingState(seat.state())) {
         reset(room, seat);

@@ -151,9 +151,21 @@ public final class L140DeckLeakAndSeedEntropyTest {
       joinAndReady(dao, owner, guest, roomId);
       playToBattleActive(dao, owner, guest);
       applyOk(dao, owner, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
+      String nonceSingleVote = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
+      check(nonceLeave.equals(nonceSingleVote),
+          "single-side startNextRound vote must not rotate battle_nonce early");
+      check("BATTLE_ACTIVE".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
+          "single-side startNextRound vote must keep room in BATTLE_ACTIVE");
+      check("1".equals(scalar(db, "SELECT round_no FROM p14_auto_room WHERE id=" + roomId)),
+          "single-side startNextRound vote must not advance round_no");
+      applyOk(dao, guest, OP_AUTOBATTLE_START_NEXT_ROUND, EMPTY);
       String nonceNextRound = scalar(db, "SELECT battle_nonce FROM p14_auto_room WHERE id=" + roomId);
       checkHex32(nonceNextRound, "startNextRound must keep valid 32-hex battle_nonce");
       check(!nonceLeave.equals(nonceNextRound), "startNextRound must rotate battle_nonce");
+      check("CARD_SELECT".equals(scalar(db, "SELECT phase FROM p14_auto_room WHERE id=" + roomId)),
+          "dual startNextRound consensus must transition to CARD_SELECT");
+      check("2".equals(scalar(db, "SELECT round_no FROM p14_auto_room WHERE id=" + roomId)),
+          "dual startNextRound consensus must advance round_no to 2");
 
       applyOk(dao, owner, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_A, true));
       applyOk(dao, guest, OP_AUTOBATTLE_SELECT_CARD, cardBody(CARD_B, true));
