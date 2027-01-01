@@ -11,7 +11,6 @@ import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -19,17 +18,26 @@ import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
-import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamException;
+import org.jfzr.util.SecureXml;
 import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
 
 final class StageXml {
   private final StageNode.Reader reader;
   private final MessageDigest sourceDigest;
+  private final long maxFileBytes;
 
   StageXml() throws Exception {
-    reader = new StageNode.Reader();
+    this(SecureXml.DEFAULT_MAX_FILE_BYTES, SecureXml.DEFAULT_MAX_ELEMENT_DEPTH);
+  }
+
+  StageXml(long maxFileBytes, int maxElementDepth) throws Exception {
+    if (maxFileBytes <= 0L) {
+      throw new IllegalArgumentException("Stage XML max file bytes must be positive: " + maxFileBytes);
+    }
+    this.maxFileBytes = maxFileBytes;
+    reader = new StageNode.Reader(maxElementDepth);
     sourceDigest = MessageDigest.getInstance("SHA-256");
   }
 
@@ -44,7 +52,7 @@ final class StageXml {
   record Parsed(StageNode root, String codec, String digest) {}
 
   Parsed parse(Path file) throws Exception {
-    byte[] data = Files.readAllBytes(file);
+    byte[] data = SecureXml.readRegularFileBytes(file, maxFileBytes);
     Encoding encoding = encodingOf(data);
     int prefix = encoding.prefix();
     try (var bytes = new ByteArrayInputStream(data, prefix, data.length - prefix)) {
@@ -94,9 +102,7 @@ final class StageXml {
   }
 
   private static String readUtf32Declaration(byte[] data, Encoding encoding) throws Exception {
-    var factory = XMLInputFactory.newDefaultFactory();
-    factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
-    factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+    var factory = SecureXml.newXmlInputFactory(SecureXml.DEFAULT_MAX_ELEMENT_DEPTH);
     int prefix = encoding.prefix();
     var bytes = new ByteArrayInputStream(data, prefix, data.length - prefix);
     try (var text = new InputStreamReader(bytes, encoding.charset().newDecoder())) {

@@ -5,11 +5,11 @@
 package org.jfzr.world.stage;
 
 import java.util.ArrayDeque;
-import javax.xml.XMLConstants;
 import javax.xml.parsers.SAXParser;
-import javax.xml.parsers.SAXParserFactory;
+import org.jfzr.util.SecureXml;
 import org.xml.sax.Attributes;
 import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
 import org.xml.sax.helpers.DefaultHandler;
 
 final class StageNode {
@@ -29,19 +29,19 @@ final class StageNode {
 
   static final class Reader {
     private final SAXParser parser;
+    private final int maxElementDepth;
 
     Reader() throws Exception {
-      var factory = SAXParserFactory.newInstance();
-      factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
-      factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-      factory.setXIncludeAware(false);
-      parser = factory.newSAXParser();
-      parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-      parser.setProperty(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+      this(SecureXml.DEFAULT_MAX_ELEMENT_DEPTH);
+    }
+
+    Reader(int maxElementDepth) throws Exception {
+      this.maxElementDepth = maxElementDepth;
+      parser = SecureXml.newSaxParser(maxElementDepth);
     }
 
     StageNode read(InputSource input) throws Exception {
-      var tree = new Tree();
+      var tree = new Tree(maxElementDepth);
       parser.parse(input, tree);
       return tree.root;
     }
@@ -49,11 +49,20 @@ final class StageNode {
 
   private static final class Tree extends DefaultHandler {
     private final ArrayDeque<StageNode> parents = new ArrayDeque<>();
+    private final int maxElementDepth;
     private StageNode root;
     private StageNode lastClosed;
 
+    private Tree(int maxElementDepth) {
+      this.maxElementDepth = maxElementDepth;
+    }
+
     @Override
-    public void startElement(String uri, String localName, String name, Attributes attributes) {
+    public void startElement(String uri, String localName, String name, Attributes attributes)
+        throws SAXException {
+      if (parents.size() >= maxElementDepth) {
+        throw new SAXException("Stage XML element depth exceeds limit: " + maxElementDepth);
+      }
       var node = new StageNode(name, attributes);
       var parent = parents.peek();
       if (parent == null) {
