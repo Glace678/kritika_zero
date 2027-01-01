@@ -276,7 +276,9 @@ public final class MonsterLootSync {
     }
 
     int owner = clientSession.characterId();
-    if (owner <= 0 || clientSession.villageEntry() || clientSession.dungeonRunId() == null) {
+    String runId = clientSession.dungeonRunId();
+    String sectorId = clientSession.combatSector();
+    if (owner <= 0 || clientSession.villageEntry() || runId == null || sectorId == null) {
       rejectPickup(gameContext, clientSession, number, 2);
       return;
     }
@@ -305,11 +307,11 @@ public final class MonsterLootSync {
     MonsterLootDao.Claim claim;
     try {
       claim = new MonsterLootDao(gameContext.database())
-          .claim(owner, clientSession.dungeonRunId(), clientSession.combatSector(), number,
+          .claim(owner, runId, sectorId, number,
               position[0], position[1], position[2]);
     } catch (IllegalStateException failure) {
       log.warn("[loot] pickup failed character={} serial={} cause={}",
-          clientSession.characterId(), number, failure.getMessage());
+          owner, number, failure.getMessage());
       rejectPickup(gameContext, clientSession, number, 2);
       return;
     }
@@ -502,22 +504,31 @@ public final class MonsterLootSync {
 
   private static void publishPickupResult(GameContext gameContext, QuestSync quests,
       Session clientSession, int owner, int number, MonsterLootDao.Claim claim) {
+    int sessionCharacterId = clientSession.characterId();
+    if (sessionCharacterId != owner) {
+      log.info("[loot] pickup skipped stale session owner={} sessionCharacter={} serial={} result={} replay={}",
+          owner, sessionCharacterId, number, claim.result(), claim.replay());
+      return;
+    }
     for (FeatureDb.InventoryChange inventoryChange : claim.changes()) {
       gameContext.sendPacket(clientSession, new Packet(60812, BackpackSender.buildAcquired(inventoryChange)));
     }
     if (claim.afterGold() != claim.beforeGold()) {
-      CharacterDao.Character currentCharacter =
-          gameContext.characters().findById((long) clientSession.characterId());
-      gameContext.sendRaw(clientSession, new Packet(9317, ProgressionSync.playerInfo(
-          currentCharacter.name(), 3, claim.afterGold(), claim.beforeGold(), 1)));
+      CharacterDao.Character currentCharacter = gameContext.characters().findById((long) owner);
+      if (currentCharacter != null) {
+        gameContext.sendRaw(clientSession, new Packet(9317, ProgressionSync.playerInfo(
+            currentCharacter.name(), 3, claim.afterGold(), claim.beforeGold(), 1)));
+      } else {
+        log.warn("[loot] pickup missing character for gold sync owner={} serial={}", owner, number);
+      }
     }
     gameContext.sendPacket(clientSession, new Packet(51373, GroundLootCodec.result(number, claim.result())));
     if (claim.result() == 0) {
       gameContext.sendPacket(clientSession, new Packet(63424, GroundLootCodec.remove(number)));
       quests.publishCommittedQuestChanges(clientSession, owner, claim.changedQuests());
     }
-    log.info("[loot] pickup character={} serial={} result={} replay={}",
-        clientSession.characterId(), number, claim.result(), claim.replay());
+    log.info("[loot] pickup character={} sessionCharacter={} serial={} result={} replay={}",
+        owner, clientSession.characterId(), number, claim.result(), claim.replay());
   }
 
   private static float height(GameContext context, Session session) throws java.sql.SQLException {
