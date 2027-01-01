@@ -343,10 +343,52 @@ public final class GuildTextAndHierarchyAdversarialRegression {
     require(escapedTitle.equals(labelVal.get("MemberNickName")),
         "32185 MemberNickName must be escaped");
 
-    // Notice, promotion edit, and guild create promotion.
-    var noticeRes = dao.edit(10, "GuardGuild", "", "notice", HTML_PAYLOAD, HTML_PAYLOAD);
-    require(noticeRes.result() == 0 && HTML_ESCAPED.equals(noticeRes.guild().noticeTitle())
+    // Notice: post-escape length check rejects HTML_PAYLOAD (62 > MaxNoticeTitle=60),
+    // accepts shorter HTML title within bound, and keeps repeat edits idempotent.
+    var overflowNoticeTitle = dao.edit(10, "GuardGuild", "", "notice", HTML_PAYLOAD, HTML_PAYLOAD);
+    require(overflowNoticeTitle.result() == 3 && !overflowNoticeTitle.changed(),
+        "notice title exceeding MaxNoticeTitle after HTML escaping must be rejected");
+    String rawNoticeTitle = "<script>alert(1)</script>";
+    String escapedNoticeTitle = "&lt;script&gt;alert(1)&lt;/script&gt;";
+    var noticeRes = dao.edit(10, "GuardGuild", "", "notice", rawNoticeTitle, HTML_PAYLOAD);
+    require(noticeRes.result() == 0 && escapedNoticeTitle.equals(noticeRes.guild().noticeTitle())
         && HTML_ESCAPED.equals(noticeRes.guild().noticeContent()), "notice HTML escaped");
+    var repeatNotice = dao.edit(
+        10, "GuardGuild", "", "notice",
+        noticeRes.guild().noticeTitle(), noticeRes.guild().noticeContent());
+    require(repeatNotice.result() == 0
+        && escapedNoticeTitle.equals(repeatNotice.guild().noticeTitle())
+        && HTML_ESCAPED.equals(repeatNotice.guild().noticeContent())
+        && repeatNotice.guild().noticeTitle().length() == noticeRes.guild().noticeTitle().length()
+        && repeatNotice.guild().noticeContent().length()
+            == noticeRes.guild().noticeContent().length(),
+        "repeat notice edit must be idempotent without double escaping");
+
+    // 5x '&' expansion rejected on promotion (MaxPromotion=80), while exact bound & valid CJK pass.
+    var ampOverflow = dao.edit(10, "GuardGuild", "", "promotion", "&".repeat(17), "");
+    require(ampOverflow.result() == 3 && !ampOverflow.changed(),
+        "17x '&' expands to 85 > MaxPromotion=80 and must be rejected");
+    var ampBoundary = dao.edit(10, "GuardGuild", "", "promotion", "&".repeat(16), "");
+    require(ampBoundary.result() == 0 && "&amp;".repeat(16).equals(ampBoundary.guild().promotion()),
+        "16x '&' expands to 80 == MaxPromotion and fits");
+    var cjkNotice = dao.edit(10, "GuardGuild", "", "notice", "公会公告-2026", "欢迎加入疾风公会，请遵守规则！");
+    require(cjkNotice.result() == 0 && "公会公告-2026".equals(cjkNotice.guild().noticeTitle())
+        && "欢迎加入疾风公会，请遵守规则！".equals(cjkNotice.guild().noticeContent()),
+        "valid Chinese/ASCII/punctuation notice must succeed");
+
+    // NativeWireCodec strict UTF-16LE decoding rejects lone high surrogate instead of U+FFFD.
+    byte[] wireWithSurrogate = GuildCodec.encode(16180,
+        GuildSync.m("GuildId", "GuardGuild", "TargetPlayerID", "NormalChar", "Memo", "X"));
+    wireWithSurrogate[wireWithSurrogate.length - 4] = 0x00;
+    wireWithSurrogate[wireWithSurrogate.length - 3] = (byte) 0xD8;
+    boolean loneSurrogateRejected = false;
+    try {
+      GuildCodec.decode(16180, wireWithSurrogate);
+    } catch (IllegalArgumentException expected) {
+      loneSurrogateRejected = true;
+    }
+    require(loneSurrogateRejected, "NativeWireCodec must reject lone UTF-16LE surrogate");
+
     var promoRes = dao.edit(10, "GuardGuild", "", "promotion", HTML_PAYLOAD, "");
     require(promoRes.result() == 0 && HTML_ESCAPED.equals(promoRes.guild().promotion()),
         "promotion edit HTML escaped");

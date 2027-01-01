@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.jfzr.redteam.guards.L072_GuildTextCodecGuard;
 
 final class GuildGovernance {
   static final int MAX_MEMBER_MEMO_CODE_POINTS = 64;
@@ -19,31 +20,10 @@ final class GuildGovernance {
   static final int MAX_APPLICATION_MEMO_CODE_POINTS = 120;
 
   static String sanitizeText(String raw, int maxCodePoints, boolean allowNewline) {
-    String text = raw == null ? "" : raw;
-    if (maxCodePoints < 0 || text.length() > (long) maxCodePoints * 2L) {
-      return null;
-    }
-    if (allowNewline) {
-      text = text.replace("\r\n", "\n").replace('\r', '\n');
-    }
-    if (text.codePointCount(0, text.length()) > maxCodePoints
-        || hasInvalidCodePoint(text, allowNewline)) {
-      return null;
-    }
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
-  }
-
-  private static boolean hasInvalidCodePoint(String value, boolean allowNewline) {
-    return value.codePoints().anyMatch(c -> {
-      if (allowNewline && c == '\n') {
-        return false;
-      }
-      return Character.isISOControl(c)
-          || Character.getType(c) == Character.FORMAT
-          || Character.getType(c) == Character.SURROGATE
-          || c == 0x2028
-          || c == 0x2029;
-    });
+    int maxEscapedUtf16Bytes =
+        maxCodePoints < 0 ? -1 : (int) Math.min((long) maxCodePoints * 2L, Integer.MAX_VALUE);
+    return L072_GuildTextCodecGuard.sanitizeBoundedIdempotent(
+        raw, maxCodePoints, maxEscapedUtf16Bytes, allowNewline, allowNewline ? 16 : 0);
   }
 
   private static boolean canEditMemo(

@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jfzr.redteam.guards.L072_GuildTextCodecGuard;
 
 public final class NativeWireCodec {
   private NativeWireCodec() {}
@@ -278,12 +279,14 @@ public final class NativeWireCodec {
           throw this.error("Unterminated wire string");
         }
 
-        text =
-            new String(this.body, this.root.pos, (currentRaw - 1) * 2, StandardCharsets.UTF_16LE);
-        this.root.pos = currentPos;
-        if (text.indexOf(0) >= 0) {
-          throw this.error("Embedded string NUL");
+        try {
+          text =
+              L072_GuildTextCodecGuard.decodeStrictUtf16Le(
+                  this.body, this.root.pos, (currentRaw - 1) * 2);
+        } catch (IllegalArgumentException malformed) {
+          throw this.error(malformed.getMessage());
         }
+        this.root.pos = currentPos;
 
         this.values.put(stringKey, text);
       } else {

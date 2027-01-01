@@ -155,6 +155,16 @@ public final class GuildDualModePayloadNormalizationRegression {
     check("INVALID_PAYLOAD".equals(decodeReply(op, repBad).get("Result")), "0xDABA tampered 3B rejected");
     Packet repTrunc = dispatchP12(db, master, op, truncate(withKey, 4));
     check("INVALID_PAYLOAD".equals(decodeReply(op, repTrunc).get("Result")), "0xDABA truncated rejected");
+    byte[] loneSurrogateKey = new PacketWriter().u32(103L).u64(10L)
+        .bytes(new byte[] {0x02, 0x00, 0x00, (byte) 0xD8, 0x00, 0x00}).toByteArray();
+    Packet repSurr = dispatchP12(db, master, op, loneSurrogateKey);
+    check("INVALID_PAYLOAD".equals(decodeReply(op, repSurr).get("Result")),
+        "0xDABA lone UTF-16LE surrogate requestKey rejected");
+    byte[] embeddedNulKey = new PacketWriter().u32(103L).u64(10L)
+        .bytes(new byte[] {0x04, 0x00, 0x41, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00}).toByteArray();
+    Packet repNul = dispatchP12(db, master, op, embeddedNulKey);
+    check("INVALID_PAYLOAD".equals(decodeReply(op, repNul).get("Result")),
+        "0xDABA embedded NUL requestKey rejected");
     check(GuildExpeditionService.readGuildTreasuryDia(db, 10) == 325L, "0xDABA treasury conserved at 325");
   }
 
