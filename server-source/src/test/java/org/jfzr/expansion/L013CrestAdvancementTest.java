@@ -31,6 +31,7 @@ import org.jfzr.data.dao.EquipmentSnapshot;
 import org.jfzr.expansion.l013.L013CrestAdvancementHandler;
 import org.jfzr.expansion.l013.L013CrestAdvancementHandler.DispatchResult;
 import org.jfzr.expansion.l013.L013CrestCurveTable;
+import org.jfzr.expansion.l013.L013CrestCurveTable.CrestMeta;
 import org.jfzr.expansion.l013.L013CrestCurveTable.EnhanceCost;
 import org.jfzr.expansion.l013.L013CrestCurveTable.GrowthCost;
 import org.jfzr.expansion.l013.L013CrestPassiveAggregator;
@@ -73,6 +74,7 @@ public final class L013CrestAdvancementTest {
         testEnhanceProgressionAndCap(db, root);
         testPerSlotGrowthAndPaidResetZeroDrift(db, root);
         testConcurrentReplayEnhanceAndGrowth(db, root);
+        testOfficialEmptyValueXmlAndMalformedStarCompat(db, tmp.resolve("official-empty-xml"));
       }
       System.out.println("PASS L013CrestAdvancementTest assertions=" + assertions);
     } finally {
@@ -443,6 +445,138 @@ public final class L013CrestAdvancementTest {
         scalar(db, "SELECT count(*) FROM l013_crest_audit_log WHERE request_key='same-replay-key'")
             == 1,
         "audit log recorded replay key exactly once");
+  }
+
+  private static void testOfficialEmptyValueXmlAndMalformedStarCompat(
+      Database db, Path officialRoot) throws Exception {
+    Path dbDir = Files.createDirectories(officialRoot.resolve("Common/Database"));
+    Files.writeString(
+        dbDir.resolve("CrestCollectionInfo_CN.xml"),
+        """
+        <allm><CrestCollectionInfo>
+          <Crests>
+            <item><key value="Crest_Official_A"/><value/></item>
+            <item><key value="Crest_Official_Legend"/><value/></item>
+            <item><key value="Crest_Official_Bad"/><value value="BAD"/></item>
+            <item><key value="Crest_Official_NaN"/><value value="NaN"/></item>
+            <item><key value="Crest_Official_Explicit3"/><value value="3"/></item>
+          </Crests>
+          <CollectionGroups><item><Collections>
+            <item><Id value="CrestGroup_Official"/>
+              <Crests>
+                <item value="Crest_Official_A"/>
+                <item value="Crest_Official_Legend"/>
+                <item value="Crest_Official_Bad"/>
+                <item value="Crest_Official_NaN"/>
+                <item value="Crest_Official_Explicit3"/>
+              </Crests>
+            </item>
+          </Collections></item></CollectionGroups>
+          <CollectionEffects>
+            <item><Id value="CrestGroup_Official"/>
+              <Crests>
+                <item value="Crest_Official_A"/>
+                <item value="Crest_Official_Legend"/>
+                <item value="Crest_Official_Bad"/>
+                <item value="Crest_Official_NaN"/>
+                <item value="Crest_Official_Explicit3"/>
+              </Crests>
+              <Status><item><key value="AttackPower"/><value value="15.0"/></item></Status>
+            </item>
+          </CollectionEffects>
+        </CrestCollectionInfo></allm>
+        """);
+    String resRoot = officialRoot.toString();
+
+    // Malformed <value value="BAD"/> and <value value="NaN"/> must not break parsing of sibling entries
+    Map<String, Integer> explicitStars = L013CrestCurveTable.loadXmlStars(resRoot);
+    check(explicitStars.size() == 1, "only valid explicit integer star loaded into explicitStars");
+    check(
+        Integer.valueOf(3).equals(explicitStars.get("Crest_Official_Explicit3")),
+        "sibling valid explicit star parsed normally");
+
+    // 1. Empty <value/> without ItemInfo table -> fallback starTier=1
+    try (Connection conn = db.open()) {
+      CrestMeta officialA = L013CrestCurveTable.resolveMeta(conn, resRoot, "Crest_Official_A");
+      check(officialA.starTier() == 1, "empty <value/> without ItemInfo falls back to star 1");
+      check(officialA.maxEnhanceLevel() == 5, "fallback star 1 maxEnhanceLevel=5");
+
+      CrestMeta badValNoItem = L013CrestCurveTable.resolveMeta(conn, resRoot, "Crest_Official_Bad");
+      check(badValNoItem.starTier() == 1, "<value value='BAD'/> without ItemInfo falls back to star 1");
+
+      CrestMeta explicit3 =
+          L013CrestCurveTable.resolveMeta(conn, resRoot, "Crest_Official_Explicit3");
+      check(explicit3.starTier() == 3, "explicit star 3 preserved alongside empty/bad entries");
+    }
+
+    // 2. Empty <value/> and <value value="NaN"/> with ItemInfo(REGISTER_CREST) -> Grade mapped star
+    execSql(
+        db,
+        "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT, Grade TEXT,"
+            + " UsableInfo_UseEffect TEXT, UsableInfo_Params_key TEXT, UsableInfo_Params_value TEXT)");
+    execSql(
+        db,
+        "INSERT INTO ItemInfo(row_id,Id,Grade,UsableInfo_UseEffect,UsableInfo_Params_key,UsableInfo_Params_value) VALUES"
+            + "(1,'Maker_Official_Legend','LOW','MAKE_SPECIFIC_CREST','CrestId','Crest_Official_Legend'),"
+            + "(2,'Item_Official_Legend','LEGEND','REGISTER_CREST','CrestId','Crest_Official_Legend'),"
+            + "(3,'Item_Official_NaN','HIGH','REGISTER_CREST','CrestId','Crest_Official_NaN')");
+    try (Connection conn = db.open()) {
+      CrestMeta legendMeta =
+          L013CrestCurveTable.resolveMeta(conn, resRoot, "Crest_Official_Legend");
+      check(legendMeta.starTier() == 4, "empty <value/> with ItemInfo Grade=LEGEND resolves to star 4");
+      check(legendMeta.maxEnhanceLevel() == 12, "star 4 maxEnhanceLevel=12");
+
+      CrestMeta nanMeta = L013CrestCurveTable.resolveMeta(conn, resRoot, "Crest_Official_NaN");
+      check(nanMeta.starTier() == 3, "<value value='NaN'/> with ItemInfo Grade=HIGH resolves to star 3");
+
+      boolean threwUnknown = false;
+      try {
+        L013CrestCurveTable.resolveMeta(conn, resRoot, "Crest_Totally_Unknown");
+      } catch (IllegalArgumentException expected) {
+        threwUnknown = expected.getMessage().contains("Unknown crestId");
+      }
+      check(threwUnknown, "unknown crest absent from catalogue and ItemInfo throws IllegalArgumentException");
+    }
+
+    // 3. Dispatch on owned empty-<value/> crest succeeds with star-1 curve
+    execSql(db, "INSERT OR IGNORE INTO p4_account_collection VALUES(10,'CREST','Crest_Official_A')");
+    EnhanceCost star1Lv0 = L013CrestCurveTable.enhanceCost(1, 0);
+    DispatchResult officialEnh =
+        L013CrestAdvancementHandler.dispatch(
+            db,
+            resRoot,
+            1L,
+            buildEnhancePacket(
+                List.of(new Phase9Wire.Trace(3, 1, star1Lv0.materialCount())), "Crest_Official_A"),
+            FIXED_CLOCK,
+            "official-empty-enh-1");
+    check(officialEnh.succeeded(), "dispatch enhance on official empty <value/> crest succeeded");
+    check(officialEnh.enhanceLevel() == 1, "official empty <value/> crest enhanced to Lv 1");
+    verifyEnhanceReply(officialEnh.reply(), 0, "Crest_Official_A", 1);
+
+    // 4. Dispatch on unknown crestId returns structured non-zero rejection without uncaught exception
+    long goldBeforeUnknown = scalar(db, "SELECT gold FROM game_character WHERE id=1");
+    long revBeforeUnknown = revision(db, 1L);
+    DispatchResult unknownRes =
+        L013CrestAdvancementHandler.dispatch(
+            db,
+            resRoot,
+            1L,
+            buildEnhancePacket(List.of(new Phase9Wire.Trace(3, 1, 1)), "Crest_Totally_Unknown"),
+            FIXED_CLOCK,
+            "unknown-crest-1");
+    check(
+        unknownRes.status() == L013CrestAdvancementHandler.STATUS_INVALID_REQUEST,
+        "unknown crestId returns STATUS_INVALID_REQUEST");
+    verifyEnhanceReply(
+        unknownRes.reply(),
+        L013CrestAdvancementHandler.STATUS_INVALID_REQUEST,
+        "Crest_Totally_Unknown",
+        0);
+    check(
+        scalar(db, "SELECT gold FROM game_character WHERE id=1") == goldBeforeUnknown,
+        "unknown crestId deducts 0 gold");
+    check(revision(db, 1L) == revBeforeUnknown, "unknown crestId bumps 0 revision");
   }
 
   private static void verifyZeroDrift(
