@@ -157,6 +157,10 @@ final class MonsterAiOutbox {
     return droppedCount;
   }
 
+  boolean hasObserver() {
+    return observer != null;
+  }
+
   static P12ConditionalS2cCodec.ActionSyncData snapshot(
       MonsterAiBrain brain, int actionSerial, float nowSec) {
     Map<String, String> params =

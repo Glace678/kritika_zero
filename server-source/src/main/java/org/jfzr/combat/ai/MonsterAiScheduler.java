@@ -366,6 +366,10 @@ public final class MonsterAiScheduler implements AutoCloseable {
     return outbox.droppedCount();
   }
 
+  public boolean hasEventListener() {
+    return outbox.hasObserver();
+  }
+
   public AttackWindowSnapshot attackWindowSnapshot(int targetSerial) {
     return trackedAttackWindow(targetSerial).snapshot();
   }

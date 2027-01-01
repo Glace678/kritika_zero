@@ -8,7 +8,9 @@ import org.jfzr.combat.NativeLaunchBook;
 import org.jfzr.combat.SkillBlessingBook;
 import org.jfzr.combat.SkillCast;
 
+import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import org.jfzr.combat.EncounterGeometry;
@@ -17,12 +19,33 @@ import org.jfzr.session.Session;
 
 public final class StageCombatCoordinator {
   public static final long COMBO_DECAY_NANOS = 4_000_000_000L;
+  public static final long DEFAULT_COUNTER_WINDOW_NANOS = 1_200_000_000L;
+  public static final int MAX_PENDING_COMBO_EVENTS = 64;
   private static final int OP_REBIRTH_POS = 0x0968;
   private static final double NPC_FACING_THRESHOLD = 0.5;
   private static final WeakHashMap<StageCombatState, RoomFeedbackState> FEEDBACK_STATES =
       new WeakHashMap<>();
 
   public record ComboSnapshot(int comboCount, int maxCombo, long lastHitNanos) {}
+
+  /**
+   * 服务端权威连击与战斗反馈事件。
+   * 浮空边界契约：C15 仅负责维护权威浮空状态判定与本事件中的 {@code airborne} 标志输出；
+   * 击退/浮空速度矢量同步由协议组在 0x66DC ActionSync 路径核实后承接，
+   * 浮空伤害倍率由公式组在 DamageFormulaEngine 中独立评审实现。
+   */
+  public record ComboEvent(
+      boolean playerDamaged,
+      String skillId,
+      double damage,
+      boolean airborne,
+      boolean toughnessBroken,
+      boolean counter,
+      boolean back,
+      boolean exSkill,
+      int comboCount,
+      int maxCombo,
+      long timestampNanos) {}
 
   record NpcHeight(double currentY, double groundY) {}
 
@@ -49,6 +72,7 @@ public final class StageCombatCoordinator {
     long entryGeneration;
     final Map<Integer, NpcPoseState> npcPoses = new HashMap<>();
     final Map<Integer, Long> counterWindows = new HashMap<>();
+    final ArrayDeque<ComboEvent> comboEvents = new ArrayDeque<>(MAX_PENDING_COMBO_EVENTS);
     int comboCount;
     int maxCombo;
     long lastHitNanos;
@@ -62,10 +86,18 @@ public final class StageCombatCoordinator {
       entryGeneration = nextGeneration;
       npcPoses.clear();
       counterWindows.clear();
+      comboEvents.clear();
       comboCount = 0;
       maxCombo = 0;
       lastHitNanos = 0L;
       comboDirty = false;
+    }
+
+    void appendComboEvent(ComboEvent event) {
+      while (comboEvents.size() >= MAX_PENDING_COMBO_EVENTS) {
+        comboEvents.removeFirst();
+      }
+      comboEvents.addLast(event);
     }
   }
 
@@ -194,6 +226,29 @@ public final class StageCombatCoordinator {
   }
 
   /**
+   * 面向外部调用方的房间级破招窗口幂等同步入口。
+   * 当 {@code counterWindow} 为 {@code false}、{@code durationNanos <= 0} 或目标已死亡/销毁时立即关闭。
+   */
+  public static void syncNpcCounterWindow(
+      StageCombatState room,
+      int npcSerial,
+      boolean counterWindow,
+      long now,
+      long durationNanos) {
+    if (!counterWindow || durationNanos <= 0L) {
+      updateNpcCounterWindow(room, npcSerial, false, 0L);
+      return;
+    }
+    openNpcCounterWindow(room, npcSerial, now, durationNanos);
+  }
+
+  /** 使用默认窗口时长按布尔态幂等同步指定怪物的破招窗口。 */
+  public static void syncNpcCounterWindow(
+      StageCombatState room, int npcSerial, boolean counterWindow, long now) {
+    syncNpcCounterWindow(room, npcSerial, counterWindow, now, DEFAULT_COUNTER_WINDOW_NANOS);
+  }
+
+  /**
    * 查询指定怪物在 {@code now} 时刻是否处于有效动态破招窗口内；若已过期或死亡则自动清理。
    */
   public static boolean isNpcCounterWindowActive(
@@ -221,6 +276,19 @@ public final class StageCombatCoordinator {
   }
 
   static ComboSnapshot recordPlayerHit(StageCombatState room, long now) {
+    return recordPlayerHit(room, now, null, 1.0, false, false, false, false, false);
+  }
+
+  static ComboSnapshot recordPlayerHit(
+      StageCombatState room,
+      long now,
+      String skillId,
+      double authoritativeDamage,
+      boolean airborne,
+      boolean toughnessBroken,
+      boolean counter,
+      boolean back,
+      boolean exSkill) {
     RoomFeedbackState state = feedbackState(room);
     if (state == null) {
       return new ComboSnapshot(0, 0, 0L);
@@ -235,11 +303,32 @@ public final class StageCombatCoordinator {
       }
       state.lastHitNanos = now;
       state.comboDirty = true;
+      double safeDamage =
+          Double.isFinite(authoritativeDamage) && authoritativeDamage > 0.0
+              ? authoritativeDamage
+              : 0.0;
+      state.appendComboEvent(
+          new ComboEvent(
+              false,
+              skillId,
+              safeDamage,
+              airborne,
+              toughnessBroken,
+              counter,
+              back,
+              exSkill,
+              state.comboCount,
+              state.maxCombo,
+              now));
       return new ComboSnapshot(state.comboCount, state.maxCombo, state.lastHitNanos);
     }
   }
 
   static void recordPlayerDamaged(StageCombatState room) {
+    recordPlayerDamaged(room, 0.0, System.nanoTime());
+  }
+
+  static void recordPlayerDamaged(StageCombatState room, double damageTaken, long now) {
     RoomFeedbackState state = feedbackState(room);
     if (state == null) {
       return;
@@ -250,6 +339,21 @@ public final class StageCombatCoordinator {
       }
       state.comboCount = 0;
       state.lastHitNanos = 0L;
+      double safeDamage =
+          Double.isFinite(damageTaken) && damageTaken > 0.0 ? damageTaken : 0.0;
+      state.appendComboEvent(
+          new ComboEvent(
+              true,
+              null,
+              safeDamage,
+              false,
+              false,
+              false,
+              false,
+              false,
+              0,
+              state.maxCombo,
+              now));
     }
   }
 
@@ -289,6 +393,36 @@ public final class StageCombatCoordinator {
       }
       state.comboDirty = false;
       return new ComboSnapshot(state.comboCount, state.maxCombo, state.lastHitNanos);
+    }
+  }
+
+  /**
+   * 消费并清空当前扇区有界缓冲的权威连击/受击事件列表，供会话与评价层同步至权威结算状态。
+   * 未消费时队列严格上限为 {@link #MAX_PENDING_COMBO_EVENTS}，不会造成内存持续增长。
+   */
+  public static List<ComboEvent> drainComboEvents(StageCombatState room) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null) {
+      return List.of();
+    }
+    synchronized (state) {
+      if (state.comboEvents.isEmpty()) {
+        return List.of();
+      }
+      List<ComboEvent> drained = List.copyOf(state.comboEvents);
+      state.comboEvents.clear();
+      return drained;
+    }
+  }
+
+  /** 返回当前扇区待消费的权威连击事件数量，供监控与测试校验有界性及零积压。 */
+  public static int pendingComboEventCount(StageCombatState room) {
+    RoomFeedbackState state = feedbackState(room);
+    if (state == null) {
+      return 0;
+    }
+    synchronized (state) {
+      return state.comboEvents.size();
     }
   }
 
