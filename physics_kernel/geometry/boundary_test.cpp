@@ -154,6 +154,110 @@ void checkExtremeFiniteBoundsAndEquivalence() {
     }
 }
 
+void checkVecOverflowSafeNormAndUnit() {
+    pg::Vec huge{1e200, 0, 0};
+    require(huge.norm() == 1e200, "huge Vec norm");
+    pg::Vec hugeUnit = huge.unit();
+    require(hugeUnit.x == 1.0 && hugeUnit.y == 0.0 && hugeUnit.z == 0.0, "huge Vec unit");
+
+    pg::Vec tiny{1e-200, 0, 0};
+    require(tiny.norm() == 1e-200, "tiny Vec norm");
+    pg::Vec tinyUnit = tiny.unit();
+    require(tinyUnit.x == 1.0 && tinyUnit.y == 0.0 && tinyUnit.z == 0.0, "tiny Vec unit");
+
+    pg::Vec hugeDiag{3e200, 4e200, 0};
+    require(std::abs(hugeDiag.norm() - 5e200) <= 1e186, "huge diagonal Vec norm");
+    pg::Vec hugeDiagUnit = hugeDiag.unit();
+    require(std::abs(hugeDiagUnit.x - 0.6) < 1e-15 && std::abs(hugeDiagUnit.y - 0.8) < 1e-15,
+            "huge diagonal Vec unit");
+
+    pg::Vec tinyDiag{3e-200, 4e-200, 0};
+    require(std::abs(tinyDiag.norm() - 5e-200) <= 1e-214, "tiny diagonal Vec norm");
+    pg::Vec tinyDiagUnit = tinyDiag.unit();
+    require(std::abs(tinyDiagUnit.x - 0.6) < 1e-15 && std::abs(tinyDiagUnit.y - 0.8) < 1e-15,
+            "tiny diagonal Vec unit");
+
+    pg::Vec zero{0, 0, 0};
+    require(zero.norm() == 0.0, "zero Vec norm");
+    expectInvalidArgument([&]() { (void)zero.unit(); }, "zero Vec unit");
+    expectInvalidArgument([&]() { (void)pg::Vec{kNaN, 0, 0}.unit(); }, "NaN Vec unit");
+}
+
+void checkLargeScaleBvhAndExtremeEntryTime() {
+    std::vector<pg::Bounds> largeBoxes;
+    largeBoxes.reserve(32);
+    for (int i = 0; i < 32; i++) {
+        double base = static_cast<double>(i) * 1e160;
+        largeBoxes.push_back({{base, 0.0, 0.0}, {base + 1e155, 1e155, 1e155}});
+    }
+    pg::SahBvh largeTree(largeBoxes);
+    auto largeWs = largeTree.workspace();
+    pg::Sweep hitFirst{{-1e155, 5e154, 5e154}, {1e155, 0, 0}, {0, 0, 0}, 5.0};
+    pg::Hit bvhHit = largeTree.nearest(hitFirst, largeWs);
+    pg::Hit linearHit = largeTree.nearestLinear(hitFirst);
+    require(bvhHit.id == 0 && bvhHit.time == 1.0, "large-scale 32-box BVH hit");
+    require(bvhHit.id == linearHit.id && bvhHit.time == linearHit.time, "large-scale BVH/linear equivalence");
+    require(bvhHit.nodeTests > 1 && bvhHit.primitiveTests < 32,
+            "large-scale 32-box BVH must split hierarchically");
+
+    pg::Bounds extremeBox{{1e308, -1.0, -1.0}, {1.5e308, 1.0, 1.0}};
+    pg::Sweep extremeSweep{{-1e308, 0.0, 0.0}, {1e308, 0.0, 0.0}, {0.0, 0.0, 0.0}, 5.0};
+    require(extremeBox.entryTime(extremeSweep, 5.0) == 2.0, "extreme Bounds::entryTime == 2.0");
+    pg::SahBvh singleExtreme({extremeBox});
+    auto singleWs = singleExtreme.workspace();
+    pg::Hit extremeBvh = singleExtreme.nearest(extremeSweep, singleWs);
+    pg::Hit extremeLin = singleExtreme.nearestLinear(extremeSweep);
+    require(extremeBvh.id == 0 && extremeBvh.time == 2.0, "extreme BVH hit == 2.0");
+    require(extremeLin.id == 0 && extremeLin.time == 2.0, "extreme linear hit == 2.0");
+
+    // 0.25 scaling underflows denorm_min velocity to 0.0; must keep sign-correct miss without NaN
+    double subnormal = std::numeric_limits<double>::denorm_min();
+    pg::Sweep tinyVelMiss{{-1e308, 0.0, 0.0}, {subnormal, 0.0, 0.0}, {0.0, 0.0, 0.0}, 5.0};
+    require(std::isinf(extremeBox.entryTime(tinyVelMiss, 5.0)), "subnormal velocity miss must return +Inf");
+}
+
+void checkFirstContactVelocityOverflow() {
+    pg::Shape unitBox = pg::Shape::box({1, 1, 1});
+    pg::Motion first{unitBox, {0, 0, 0}, {1e308, 0, 0}};
+    pg::Motion second{unitBox, {10, 0, 0}, {-1e308, 0, 0}};
+    pg::CcdResult result = pg::firstContact(first, second, 1.0, 1e-6, 1e-9);
+    require(result.state == pg::CcdState::potentialContact && result.time == 0.0,
+            "velocity-difference overflow separated must degrade to potentialContact");
+
+    pg::Motion overlapping{unitBox, {0.5, 0, 0}, {-1e308, 0, 0}};
+    pg::CcdResult overlapResult = pg::firstContact(first, overlapping, 1.0, 1e-6, 1e-9);
+    require(overlapResult.state == pg::CcdState::contact && overlapResult.time == 0.0,
+            "velocity-difference overflow overlapping at t=0 must report contact");
+}
+
+void checkEpaEntryInvariants() {
+    pg::Shape unitBox = pg::Shape::box({1, 1, 1});
+    pg::Motion m1{unitBox, {0, 0, 0}};
+    pg::Motion m2{unitBox, {0.5, 0, 0}};
+    pg::Support validSupport = pg::difference(m1, m2, 0);
+    pg::GjkResult validGjk = pg::distance(validSupport, 1e-12);
+
+    pg::GjkResult nanNormalSeparated{pg::GjkState::separated, 2.0, 1.5, {kNaN, 0, 0}, {{1, 0, 0}}, 1};
+    expectInvalidArgument([&]() { (void)pg::penetration(validSupport, nanNormalSeparated, 1e-8); },
+                          "EPA NaN normal separated");
+
+    pg::GjkResult infNormal{pg::GjkState::nearOrIntersecting, 0.0, 0.0, {0, kPosInf, 0}, {{0, 0, 0}}, 1};
+    expectInvalidArgument([&]() { (void)pg::penetration(validSupport, infNormal, 1e-8); },
+                          "EPA +Inf normal");
+
+    pg::GjkResult oversizedSimplex = validGjk;
+    oversizedSimplex.simplex = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {-1, -1, -1}};
+    expectInvalidArgument([&]() { (void)pg::penetration(validSupport, oversizedSimplex, 1e-8); },
+                          "EPA simplex size > 4");
+
+    pg::GjkResult emptySimplex{pg::GjkState::nearOrIntersecting, 0.0, 0.0, {}, {}, 1};
+    pg::EpaResult fromEmpty = pg::penetration(validSupport, emptySimplex, 1e-8);
+    require(fromEmpty.state == pg::EpaState::converged, "EPA valid 0-vertex simplex must still converge");
+
+    pg::EpaResult fromValid = pg::penetration(validSupport, validGjk, 1e-8);
+    require(fromValid.state == pg::EpaState::converged, "EPA valid 1..4-vertex simplex must converge");
+}
+
 }  // namespace
 
 int main() {
@@ -162,6 +266,10 @@ int main() {
     checkEmptySceneBehavior();
     checkDegenerateAndStaticQueries();
     checkExtremeFiniteBoundsAndEquivalence();
+    checkVecOverflowSafeNormAndUnit();
+    checkLargeScaleBvhAndExtremeEntryTime();
+    checkFirstContactVelocityOverflow();
+    checkEpaEntryInvariants();
     std::cout << "BVH_BOUNDARY_OK\n";
     return 0;
 }

@@ -13,6 +13,8 @@ import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.physics.geometry.Bounds3;
 import org.jfzr.physics.geometry.Bounds3.Sweep;
+import org.jfzr.physics.geometry.ConservativeAdvancement;
+import org.jfzr.physics.geometry.Convex;
 import org.jfzr.physics.geometry.SahBvh;
 import org.jfzr.physics.geometry.Vec3;
 
@@ -23,6 +25,7 @@ public final class L036PhysicsKernelBoundaryTest {
     public static void main(String[] args) throws Exception {
         verifyJavaInvalidInputs();
         verifyJavaValidEdgeCases();
+        verifyJavaOverflowContracts();
         verifyNativeBoundaryContract();
         System.out.println("L036_PHYSICS_KERNEL_BOUNDARY_OK");
     }
@@ -63,6 +66,39 @@ public final class L036PhysicsKernelBoundaryTest {
         require(linear.id() == hit.id() && linear.time() == hit.time(), "degenerate linear equivalence failed");
     }
 
+    private static void verifyJavaOverflowContracts() {
+        Vec3 huge = new Vec3(1e200, 0, 0);
+        require(huge.norm() == 1e200 && huge.normalized().equals(Vec3.X), "Java huge Vec3 norm/normalized");
+        Vec3 tiny = new Vec3(1e-200, 0, 0);
+        require(tiny.norm() == 1e-200 && tiny.normalized().equals(Vec3.X), "Java tiny Vec3 norm/normalized");
+        expectIllegalArg(Vec3.ZERO::normalized, "Java zero Vec3 normalized");
+
+        List<Bounds3> largeBoxes = new ArrayList<>(32);
+        for (int i = 0; i < 32; i++) {
+            double base = i * 1e160;
+            largeBoxes.add(new Bounds3(new Vec3(base, 0, 0), new Vec3(base + 1e155, 1e155, 1e155)));
+        }
+        SahBvh largeTree = new SahBvh(largeBoxes);
+        SahBvh.Workspace largeWs = largeTree.workspace();
+        Sweep largeSweep = new Sweep(new Vec3(-1e155, 5e154, 5e154), new Vec3(1e155, 0, 0), Vec3.ZERO, 5.0);
+        SahBvh.Hit bvhHit = largeTree.nearest(largeSweep, largeWs);
+        SahBvh.Hit linHit = largeTree.nearestLinear(largeSweep);
+        require(bvhHit.id() == 0 && bvhHit.time() == 1.0, "Java large-scale BVH hit");
+        require(bvhHit.id() == linHit.id() && bvhHit.time() == linHit.time(), "Java large-scale BVH/linear parity");
+        require(bvhHit.nodeTests() > 1 && bvhHit.primitiveTests() < 32, "Java large-scale BVH hierarchy");
+
+        Bounds3 extremeBox = new Bounds3(new Vec3(1e308, -1, -1), new Vec3(1.5e308, 1, 1));
+        Sweep extremeSweep = new Sweep(new Vec3(-1e308, 0, 0), new Vec3(1e308, 0, 0), Vec3.ZERO, 5.0);
+        require(extremeBox.entryTime(extremeSweep, 5.0) == 2.0, "Java extreme entryTime == 2.0");
+
+        Convex unitBox = new Convex.Box(new Vec3(1, 1, 1));
+        Convex.Motion m1 = new Convex.Motion(unitBox, Vec3.ZERO, new Vec3(1e308, 0, 0), Vec3.X, 0, 0);
+        Convex.Motion m2 = new Convex.Motion(unitBox, new Vec3(10, 0, 0), new Vec3(-1e308, 0, 0), Vec3.X, 0, 0);
+        ConservativeAdvancement.Result ccd = ConservativeAdvancement.firstContact(m1, m2, 1.0, 1e-6, 1e-9);
+        require(ccd.state() == ConservativeAdvancement.State.POTENTIAL_CONTACT && ccd.time() == 0.0,
+                "Java CCD velocity overflow potentialContact");
+    }
+
     private static void verifyNativeBoundaryContract() throws Exception {
         Path repoRoot = resolveRepoRoot();
         Path geometryDir = repoRoot.resolve("physics_kernel/geometry");
@@ -93,6 +129,7 @@ public final class L036PhysicsKernelBoundaryTest {
         cmd.add("-Werror");
         cmd.add(geometryDir.resolve("geometry.cpp").toString());
         cmd.add(geometryDir.resolve("bvh.cpp").toString());
+        cmd.add(geometryDir.resolve("epa.cpp").toString());
         cmd.add(geometryDir.resolve("orient3.cpp").toString());
         cmd.add(geometryDir.resolve("boundary_test.cpp").toString());
         cmd.add("-o");

@@ -35,15 +35,37 @@ double Vec::squared() const {
 }
 
 double Vec::norm() const {
-    return std::sqrt(squared());
+    if (!isFinite(*this)) {
+        return std::sqrt(squared());
+    }
+    double maxAbs = std::max(std::abs(x), std::max(std::abs(y), std::abs(z)));
+    if (maxAbs == 0.0) {
+        return 0.0;
+    }
+    int exponent = 0;
+    std::frexp(maxAbs, &exponent);
+    double sx = std::ldexp(x, -exponent);
+    double sy = std::ldexp(y, -exponent);
+    double sz = std::ldexp(z, -exponent);
+    double scaledNorm = std::sqrt((sx * sx + sy * sy) + sz * sz);
+    return std::ldexp(scaledNorm, exponent);
 }
 
 Vec Vec::unit() const {
-    double length = norm();
-    if (!(length > 0)) {
+    if (!isFinite(*this)) {
+        throw std::invalid_argument("non-finite direction");
+    }
+    double maxAbs = std::max(std::abs(x), std::max(std::abs(y), std::abs(z)));
+    if (maxAbs == 0.0) {
         throw std::invalid_argument("zero direction");
     }
-    return *this * (1 / length);
+    int exponent = 0;
+    std::frexp(maxAbs, &exponent);
+    double sx = std::ldexp(x, -exponent);
+    double sy = std::ldexp(y, -exponent);
+    double sz = std::ldexp(z, -exponent);
+    double scaledNorm = std::sqrt((sx * sx + sy * sy) + sz * sz);
+    return {sx / scaledNorm, sy / scaledNorm, sz / scaledNorm};
 }
 
 double Vec::axis(int index) const {
@@ -337,6 +359,31 @@ GjkResult distance(const Support& support, double tolerance) {
     throw std::logic_error("unreachable GJK iteration guard");
 }
 
+static double tipSpeed(const Motion& motion) {
+    double angularSpeed = std::abs(motion.angularSpeed);
+    if (angularSpeed == 0.0) {
+        return 0.0;
+    }
+    return angularSpeed * motion.shape.radius();
+}
+
+static CcdResult initialContact(const Motion& first, const Motion& second,
+                                double clearance, double distanceTolerance) {
+    Vec centerGap = first.origin - second.origin;
+    if (!isFinite(centerGap)) {
+        return {CcdState::potentialContact, 0, infinity, 1};
+    }
+    Support support = [first, second, centerGap](Vec direction) {
+        return centerGap + (first.offsetSupport(direction, 0) - second.offsetSupport(direction * -1, 0));
+    };
+    GjkResult gap = distance(support, distanceTolerance);
+    if (!std::isfinite(gap.distance)) {
+        return {CcdState::potentialContact, 0, gap.distance, 1};
+    }
+    CcdState state = gap.distance <= clearance ? CcdState::contact : CcdState::potentialContact;
+    return {state, 0, gap.distance, 1};
+}
+
 CcdResult firstContact(const Motion& first, const Motion& second, double duration,
                        double clearance, double distanceTolerance) {
     validateMotion(first);
@@ -347,14 +394,19 @@ CcdResult firstContact(const Motion& first, const Motion& second, double duratio
         throw std::invalid_argument("invalid time or clearance");
     }
     Vec velocity = first.velocity - second.velocity;
-    double rotationalSpeed = std::abs(first.angularSpeed) * first.shape.radius()
-            + std::abs(second.angularSpeed) * second.shape.radius();
+    if (!isFinite(velocity)) {
+        return initialContact(first, second, clearance, distanceTolerance);
+    }
+    double rotationalSpeed = tipSpeed(first) + tipSpeed(second);
     constexpr int maxIterations = 160;
     double time = 0;
     double upper = 0;
     for (int iteration = 1; iteration <= maxIterations; iteration++) {
         GjkResult gap = distance(difference(first, second, time), distanceTolerance);
         upper = gap.distance;
+        if (!std::isfinite(upper) || !std::isfinite(gap.lowerBound)) {
+            return {CcdState::potentialContact, time, upper, iteration};
+        }
         if (upper <= clearance) {
             return {CcdState::contact, time, upper, iteration};
         }
@@ -363,11 +415,17 @@ CcdResult firstContact(const Motion& first, const Motion& second, double duratio
             return {CcdState::potentialContact, time, upper, iteration};
         }
         double speed = std::nextafter(rotationalSpeed - velocity.dot(gap.normal), infinity);
+        if (!std::isfinite(speed)) {
+            return {CcdState::potentialContact, time, upper, iteration};
+        }
         if (speed <= 0) {
             return {CcdState::clear, duration, upper, iteration};
         }
         double step = std::nextafter((lower - clearance) / speed, -infinity);
         double nextTime = std::nextafter(time + step, -infinity);
+        if (!std::isfinite(step) || !std::isfinite(nextTime)) {
+            return {CcdState::potentialContact, time, upper, iteration};
+        }
         if (nextTime > duration || time == duration) {
             return {CcdState::clear, duration, upper, iteration};
         }

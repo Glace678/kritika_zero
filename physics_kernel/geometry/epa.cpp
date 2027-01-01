@@ -320,6 +320,12 @@ EpaResult penetration(const Support& support, const GjkResult& gjk, double toler
     if (!std::isfinite(gjk.lowerBound)) {
         throw std::invalid_argument("non-finite gjk lower bound");
     }
+    if (!isFinite(gjk.normal)) {
+        throw std::invalid_argument("non-finite gjk normal");
+    }
+    if (gjk.simplex.size() > 4) {
+        throw std::invalid_argument("oversized gjk simplex");
+    }
     for (const Vec& vertex : gjk.simplex) {
         if (!isFinite(vertex)) {
             throw std::invalid_argument("non-finite gjk simplex");
