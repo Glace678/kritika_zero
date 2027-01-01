@@ -1,6 +1,6 @@
 // 【模块职责】声明式维护角色改名跨业务表冗余名同步与挚友/举报唯一约束安全过滤。
 // 【上游入口与下游输出】由 P12TownRenameGivenNameService.executeRenameTx 在单写事务内调用，同步社交、榜单、PVP、世界Boss、团本、小游戏与公会公告表。
-// 【线程模型与不变量】所有表列均经 TradeModels.tableExists/columnExists 守卫；严禁修改 BEST_FRIEND 账号登录名、邮件表与审计日志表。
+// 【线程模型与不变量】所有表列均经 TradeModels.tableExists/columnExists 守卫；严禁修改 BEST_FRIEND 账号登录名、track2_mail 与审计日志表。
 // 【安全修改指南（供人类与轻量 AI 阅读）】增删冗余名表项后必须运行 TownRenameAndEquipGivenNameRegression 与 P12AllWavesRegression。
 
 package org.jfzr.feature;
@@ -45,7 +45,10 @@ final class P12CharacterRenameTableSync {
           new IdBoundNameSync("raid_join_invite", "inviter_name", "inviter_id"),
           new IdBoundNameSync("rank_vip_cash_record", "player_name", "character_id"),
           new IdBoundNameSync("minigame_player", "player_name", "character_id"),
-          new IdBoundNameSync("p12_recommend_friend", "target_name", "target_character_id"));
+          new IdBoundNameSync("p12_recommend_friend", "target_name", "target_character_id"),
+          new IdBoundNameSync("pvp_player_channel", "player_name", "character_id"),
+          new IdBoundNameSync("trade_sessions", "target_name", "partner_id"),
+          new IdBoundNameSync("mail_currency_meta", "sender_name", "sender_id"));
 
   private static final List<NameBoundSync> NAME_BOUND_SYNCS =
       List.of(
