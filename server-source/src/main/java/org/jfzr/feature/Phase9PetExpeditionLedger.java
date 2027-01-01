@@ -69,40 +69,119 @@ final class Phase9PetExpeditionLedger {
     }
   }
 
-  static long resolvePetSerial(Connection connection, long owner, String petId)
+  static String liveInventoryPredicate(
+      Connection connection, String alias, long nowEpochSeconds, List<Object> params)
       throws SQLException {
+    String prefix = alias == null || alias.isEmpty() ? "" : alias + ".";
+    StringBuilder clause = new StringBuilder();
+    if (columnExists(connection, "character_inventory", "slot_index")) {
+      clause.append(" AND ").append(prefix).append("slot_index>=0");
+    }
+    if (columnExists(connection, "character_inventory", "stack_count")) {
+      clause.append(" AND ").append(prefix).append("stack_count>0");
+    }
+    if (columnExists(connection, "character_inventory", "expire_time")) {
+      if (nowEpochSeconds > 0L) {
+        clause
+            .append(" AND (trim(coalesce(")
+            .append(prefix)
+            .append("expire_time,''))='' OR julianday(")
+            .append(prefix)
+            .append("expire_time)>julianday(?,'unixepoch'))");
+        params.add(nowEpochSeconds);
+      } else {
+        clause
+            .append(" AND (trim(coalesce(")
+            .append(prefix)
+            .append("expire_time,''))='' OR julianday(")
+            .append(prefix)
+            .append("expire_time)>julianday('now'))");
+      }
+    }
+    return clause.toString();
+  }
+
+  private static String liveInstanceInventoryFilter(
+      Connection connection,
+      String petAlias,
+      long owner,
+      long nowEpochSeconds,
+      List<Object> params)
+      throws SQLException {
+    if (!tableExists(connection, "character_inventory")) {
+      return "";
+    }
+    boolean hasSerial = columnExists(connection, "character_inventory", "item_serial");
+    String serialMatchAny =
+        hasSerial
+            ? "((COALESCE(ci_any.item_serial,0)=0 AND ci_any.id="
+                + petAlias
+                + ".pet_serial) OR ci_any.item_serial="
+                + petAlias
+                + ".pet_serial)"
+            : "ci_any.id=" + petAlias + ".pet_serial";
+    String serialMatchLive =
+        hasSerial
+            ? "((COALESCE(ci_live.item_serial,0)=0 AND ci_live.id="
+                + petAlias
+                + ".pet_serial) OR ci_live.item_serial="
+                + petAlias
+                + ".pet_serial)"
+            : "ci_live.id=" + petAlias + ".pet_serial";
+    StringBuilder filter = new StringBuilder(" AND (");
+    filter
+        .append("EXISTS(SELECT 1 FROM character_inventory ci_live WHERE ci_live.character_id=? AND ")
+        .append(serialMatchLive);
+    params.add(owner);
+    filter.append(liveInventoryPredicate(connection, "ci_live", nowEpochSeconds, params));
+    filter.append(") OR (NOT EXISTS(SELECT 1 FROM character_inventory ci_any WHERE ")
+        .append(serialMatchAny)
+        .append(")");
+    if (tableExists(connection, "p19_pet_inventory_link")) {
+      filter
+          .append(" AND NOT EXISTS(SELECT 1 FROM p19_pet_inventory_link pl WHERE pl.pet_serial=")
+          .append(petAlias)
+          .append(".pet_serial)");
+    }
+    filter.append("))");
+    return filter.toString();
+  }
+
+  private static long queryLiveInventorySerial(
+      Connection connection, long owner, String petId, int tab, long nowEpochSeconds)
+      throws SQLException {
+    List<Object> params = new ArrayList<>();
+    params.add(owner);
+    params.add(petId);
+    params.add(tab);
+    String sql =
+        "SELECT coalesce(max(item_serial),0) FROM character_inventory"
+            + " WHERE character_id=? AND item_id=? AND tab=?"
+            + liveInventoryPredicate(connection, "", nowEpochSeconds, params);
+    return one(connection, sql, params.toArray());
+  }
+
+  static long resolvePetSerial(
+      Connection connection, long owner, String petId, long nowEpochSeconds) throws SQLException {
     long serial = 0L;
     if (tableExists(connection, "character_inventory")
         && columnExists(connection, "character_inventory", "item_serial")
         && columnExists(connection, "character_inventory", "tab")) {
       int petTab = resolvePetTab(connection);
-      serial =
-          one(
-              connection,
-              "SELECT coalesce(max(item_serial),0) FROM character_inventory"
-                  + " WHERE character_id=? AND item_id=? AND tab=?",
-              owner,
-              petId,
-              petTab);
+      serial = queryLiveInventorySerial(connection, owner, petId, petTab, nowEpochSeconds);
       if (serial == 0L && petTab != LEGACY_PET_TAB) {
-        serial =
-            one(
-                connection,
-                "SELECT coalesce(max(item_serial),0) FROM character_inventory"
-                    + " WHERE character_id=? AND item_id=? AND tab=?",
-                owner,
-                petId,
-                LEGACY_PET_TAB);
+        serial = queryLiveInventorySerial(connection, owner, petId, LEGACY_PET_TAB, nowEpochSeconds);
       }
     }
     if (serial == 0L && tableExists(connection, "p19_pet_instance")) {
-      serial =
-          one(
-              connection,
-              "SELECT coalesce(max(pet_serial),0) FROM p19_pet_instance"
-                  + " WHERE character_id=? AND pet_id=? AND summoned=0",
-              owner,
-              petId);
+      List<Object> params = new ArrayList<>();
+      params.add(owner);
+      params.add(petId);
+      String sql =
+          "SELECT coalesce(max(p.pet_serial),0) FROM p19_pet_instance p"
+              + " WHERE p.character_id=? AND p.pet_id=? AND p.summoned=0"
+              + liveInstanceInventoryFilter(connection, "p", owner, nowEpochSeconds, params);
+      serial = one(connection, sql, params.toArray());
     }
     return serial;
   }
@@ -165,26 +244,33 @@ final class Phase9PetExpeditionLedger {
   }
 
   private static int queryInstanceCharm(
-      Connection connection, long owner, String petId, long serial) throws SQLException {
+      Connection connection, long owner, String petId, long serial, long nowEpochSeconds)
+      throws SQLException {
     if (!tableExists(connection, "p19_pet_instance")) {
       return 0;
     }
-    String sql =
-        serial > 0L
-            ? "SELECT level, evolve_stage FROM p19_pet_instance"
-                + " WHERE character_id=? AND (pet_serial=? OR pet_id=?)"
-                + " ORDER BY CASE WHEN pet_serial=? THEN 0 ELSE 1 END, level DESC, evolve_stage DESC LIMIT 1"
-            : "SELECT level, evolve_stage FROM p19_pet_instance"
-                + " WHERE character_id=? AND pet_id=?"
-                + " ORDER BY level DESC, evolve_stage DESC LIMIT 1";
-    try (var ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, owner);
-      if (serial > 0L) {
-        ps.setLong(2, serial);
-        ps.setString(3, petId);
-        ps.setLong(4, serial);
-      } else {
-        ps.setString(2, petId);
+    List<Object> params = new ArrayList<>();
+    StringBuilder sql = new StringBuilder("SELECT p.level, p.evolve_stage FROM p19_pet_instance p");
+    params.add(owner);
+    if (serial > 0L) {
+      sql.append(" WHERE p.character_id=? AND (p.pet_serial=? OR p.pet_id=?)");
+      params.add(serial);
+      params.add(petId);
+    } else {
+      sql.append(" WHERE p.character_id=? AND p.pet_id=?");
+      params.add(petId);
+    }
+    sql.append(liveInstanceInventoryFilter(connection, "p", owner, nowEpochSeconds, params));
+    if (serial > 0L) {
+      sql.append(
+          " ORDER BY CASE WHEN p.pet_serial=? THEN 0 ELSE 1 END, p.level DESC, p.evolve_stage DESC LIMIT 1");
+      params.add(serial);
+    } else {
+      sql.append(" ORDER BY p.level DESC, p.evolve_stage DESC LIMIT 1");
+    }
+    try (var ps = connection.prepareStatement(sql.toString())) {
+      for (int i = 0; i < params.size(); i++) {
+        ps.setObject(i + 1, params.get(i));
       }
       try (var rs = ps.executeQuery()) {
         if (!rs.next()) {
@@ -197,19 +283,21 @@ final class Phase9PetExpeditionLedger {
     }
   }
 
-  static int derivePetCharm(Connection connection, long owner, String petId, long serial)
+  static int derivePetCharm(
+      Connection connection, long owner, String petId, long serial, long nowEpochSeconds)
       throws SQLException {
     if (petId == null || petId.isEmpty()) {
       return 0;
     }
-    int instanceCharm = queryInstanceCharm(connection, owner, petId, serial);
-    String grade = queryInventoryGrade(connection, owner, petId, serial);
+    int instanceCharm = queryInstanceCharm(connection, owner, petId, serial, nowEpochSeconds);
+    String grade = queryInventoryGrade(connection, owner, petId, serial, nowEpochSeconds);
     int gradeBonus =
         grade == null ? 0 : GRADE_CHARM_BONUS.getOrDefault(grade.toUpperCase(Locale.ROOT), 0);
     return Math.max(0, instanceCharm + gradeBonus);
   }
 
-  static int resolvePetCharm(Connection connection, long owner, String petId, long serial)
+  static int resolvePetCharm(
+      Connection connection, long owner, String petId, long serial, long nowEpochSeconds)
       throws SQLException {
     if (petId == null || petId.isEmpty()) {
       return 0;
@@ -218,16 +306,17 @@ final class Phase9PetExpeditionLedger {
     if (explicit != null) {
       return explicit;
     }
-    return derivePetCharm(connection, owner, petId, serial);
+    return derivePetCharm(connection, owner, petId, serial, nowEpochSeconds);
   }
 
   private static void growPetCharm(
-      Connection connection, long owner, String petId, long serial, int tier) throws SQLException {
+      Connection connection, long owner, String petId, long serial, long nowEpochSeconds, int tier)
+      throws SQLException {
     if (petId == null || petId.isEmpty() || !tableExists(connection, "p9_traits")) {
       return;
     }
-    int existing = resolvePetCharm(connection, owner, petId, serial);
-    int derived = derivePetCharm(connection, owner, petId, serial);
+    int existing = resolvePetCharm(connection, owner, petId, serial, nowEpochSeconds);
+    int derived = derivePetCharm(connection, owner, petId, serial, nowEpochSeconds);
     int base = Math.max(existing, derived);
     int gain = Math.max(1, tier);
     int updated = base >= MAX_PET_CHARM ? base : Math.min(MAX_PET_CHARM, base + gain);
@@ -244,9 +333,10 @@ final class Phase9PetExpeditionLedger {
       long owner,
       String petId,
       long serial,
+      long nowEpochSeconds,
       StockPetExpeditions.Catalog catalog)
       throws SQLException {
-    String invGrade = queryInventoryGrade(connection, owner, petId, serial);
+    String invGrade = queryInventoryGrade(connection, owner, petId, serial, nowEpochSeconds);
     if (invGrade != null && catalog.claimCosts().containsKey(invGrade)) {
       return invGrade;
     }
@@ -256,8 +346,9 @@ final class Phase9PetExpeditionLedger {
     return catalog.claimCosts().isEmpty() ? "" : catalog.claimCosts().keySet().iterator().next();
   }
 
-  private static String queryInventoryGrade(
-      Connection connection, long owner, String petId, long serial) throws SQLException {
+  static String queryInventoryGrade(
+      Connection connection, long owner, String petId, long serial, long nowEpochSeconds)
+      throws SQLException {
     if (petId == null
         || petId.isEmpty()
         || !tableExists(connection, "character_inventory")
@@ -265,17 +356,22 @@ final class Phase9PetExpeditionLedger {
       return null;
     }
     boolean hasSerial = columnExists(connection, "character_inventory", "item_serial");
-    String sql =
-        hasSerial
-            ? "SELECT grade FROM character_inventory WHERE character_id=? AND item_id=?"
-                + " ORDER BY CASE WHEN item_serial=? THEN 0 ELSE 1 END, id LIMIT 1"
-            : "SELECT grade FROM character_inventory WHERE character_id=? AND item_id=?"
-                + " ORDER BY id LIMIT 1";
-    try (var ps = connection.prepareStatement(sql)) {
-      ps.setLong(1, owner);
-      ps.setString(2, petId);
-      if (hasSerial) {
-        ps.setLong(3, serial);
+    List<Object> params = new ArrayList<>();
+    params.add(owner);
+    params.add(petId);
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT grade FROM character_inventory WHERE character_id=? AND item_id=?");
+    sql.append(liveInventoryPredicate(connection, "", nowEpochSeconds, params));
+    if (hasSerial) {
+      sql.append(" ORDER BY CASE WHEN item_serial=? THEN 0 ELSE 1 END, id LIMIT 1");
+      params.add(serial);
+    } else {
+      sql.append(" ORDER BY id LIMIT 1");
+    }
+    try (var ps = connection.prepareStatement(sql.toString())) {
+      for (int i = 0; i < params.size(); i++) {
+        ps.setObject(i + 1, params.get(i));
       }
       try (var rs = ps.executeQuery()) {
         return rs.next() ? rs.getString(1) : null;
@@ -415,7 +511,7 @@ final class Phase9PetExpeditionLedger {
               pickWeighted(normalPool, seed)));
     }
     if (!specialPool.isEmpty() && claimMode == CLAIM_MODE_SPECIAL) {
-      String grade = resolvePetGrade(connection, owner, petId, petSerial, catalog);
+      String grade = resolvePetGrade(connection, owner, petId, petSerial, now, catalog);
       int cost = catalog.specialClaimCost(grade);
       boolean paid =
           cost <= 0 || consumeSpecialTicket(connection, owner, catalog.specialClaimItem(), cost);
@@ -435,7 +531,7 @@ final class Phase9PetExpeditionLedger {
         require(false);
       }
     }
-    growPetCharm(connection, owner, petId, petSerial, tier);
+    growPetCharm(connection, owner, petId, petSerial, now, tier);
     return new SlotRewards(normal, special);
   }
 }
