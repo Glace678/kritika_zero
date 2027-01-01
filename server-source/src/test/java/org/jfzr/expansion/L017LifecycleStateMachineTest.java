@@ -11,8 +11,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.combat.HitFeedbackValidator;
 import org.jfzr.data.Database;
@@ -35,7 +37,12 @@ public final class L017LifecycleStateMachineTest {
     verifyTimeoutEscapeFreezesHp();
     verifyHpPushThrottlePhaseBypassAndRiskGuards();
     verifySoloModePreservesOriginalCatalogTiers();
-    System.out.println("PASS L017LifecycleStateMachineTest: all 4 scenarios verified");
+    verifyNonUtc8ExplicitZoneSpawnsOnTime();
+    verifyRestartWithDamagedBossRestoresEnrageSilently();
+    verifyRestartSameWindowKilledDoesNotReemitSettlement();
+    verifyCrossWindowRestartExpiresOverdueActiveInstance();
+    verifyConcurrentKillAtWindowEndBeatsEscapeAndBlocksLateOverwrite();
+    System.out.println("PASS L017LifecycleStateMachineTest: all 9 scenarios verified");
   }
 
   private static void verifyFullCyclePreviewActiveEnrageAndKill() throws Exception {
@@ -388,6 +395,309 @@ public final class L017LifecycleStateMachineTest {
               && hasItem(claim.items(), "Item_Pct10"),
           "solo claim must grant unmodified original catalog tier items, got: " + claim.items());
       System.out.println("Scenario 4 (solo admission preserves original catalog HP & reward tiers): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyNonUtc8ExplicitZoneSpawnsOnTime() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-utc-zone-");
+    try (Database db = openTempDb(tmpDir)) {
+      WorldBossCatalog catalog = loadCatalog(tmpDir, 1000L, 1, 5);
+      // Saturday 2026-12-26 21:45:00 UTC (distinct from UTC+8 13:45:00Z)
+      Instant utcStart = Instant.parse("2026-12-26T21:45:00Z");
+      Instant utcEnd = utcStart.plusSeconds(300L);
+      var engine =
+          new L017WorldBossLifecycleEngine(
+              db,
+              catalog,
+              ZoneOffset.UTC,
+              0,
+              1,
+              L017WorldBossLifecycleEngine.AdmissionPolicy.STRICT_ORIGINAL,
+              600L,
+              new L017EnragePhaseTracker(),
+              null,
+              null);
+
+      var preview = engine.tick(utcStart.minusSeconds(120L), 1);
+      check(
+          preview.state() == L017WorldBossLifecycleEngine.LifecycleState.PREVIEW
+              && preview.previewRemainingSeconds() == 120L,
+          "UTC zone must enter PREVIEW 120s before UTC windowStart");
+
+      var active = engine.tick(utcStart, 1);
+      check(
+          active.state() == L017WorldBossLifecycleEngine.LifecycleState.ACTIVE
+              && active.instanceId() > 0L
+              && utcStart.equals(active.windowStart())
+              && utcEnd.equals(active.windowEnd()),
+          "UTC zone must spawn ACTIVE instance with exact UTC window bounds");
+
+      var current = engine.currentSnapshot(utcStart.plusSeconds(10L));
+      check(
+          current.admissionAllowed(),
+          "currentSnapshot must reflect real admissionAllowed=true even under STRICT_ORIGINAL");
+      System.out.println("Scenario 5 (non-UTC+8 ZoneOffset.UTC explicit spawn): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyRestartWithDamagedBossRestoresEnrageSilently() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-restart-enrage-");
+    try (Database db = openTempDb(tmpDir)) {
+      WorldBossCatalog catalog = loadCatalog(tmpDir, 1000L, 1, 5);
+      var engine1 =
+          new L017WorldBossLifecycleEngine(
+              db,
+              catalog,
+              0,
+              1,
+              L017WorldBossLifecycleEngine.AdmissionPolicy.STRICT_ORIGINAL,
+              600L,
+              null,
+              null);
+      var bridge1 =
+          new L017CombatDamageBridge(engine1, new HitFeedbackValidator(), null, null, null);
+      var active1 = engine1.tick(WINDOW_START, 1);
+      check(active1.state() == L017WorldBossLifecycleEngine.LifecycleState.ACTIVE, "must spawn ACTIVE");
+
+      // Deal 700 damage -> 300/1000 (30% HP -> PHASE_2)
+      var hit =
+          bridge1.submitDamage(
+              new L017CombatDamageBridge.DamageSubmission(
+                  101L, "Hero", 10L, 1, 700L, 1000.0, 51L, 0, 9001, false, WINDOW_START.plusSeconds(5L)));
+      check(hit.accepted() && hit.damageResult().remainingHp() == 300L, "HP must drop to 300/1000");
+
+      // Simulate process restart with a brand-new engine & bridge
+      List<L017EnragePhaseTracker.PhaseTransitionEvent> restartedPhaseEvents = new ArrayList<>();
+      var engine2 =
+          new L017WorldBossLifecycleEngine(
+              db,
+              catalog,
+              0,
+              1,
+              L017WorldBossLifecycleEngine.AdmissionPolicy.STRICT_ORIGINAL,
+              600L,
+              null,
+              null);
+      var bridge2 =
+          new L017CombatDamageBridge(
+              engine2, new HitFeedbackValidator(), null, restartedPhaseEvents::add, null);
+
+      var recovered = engine2.tick(WINDOW_START.plusSeconds(20L), 1);
+      check(
+          recovered.state() == L017WorldBossLifecycleEngine.LifecycleState.ACTIVE
+              && recovered.instanceId() == active1.instanceId()
+              && recovered.currentHp() == 300L
+              && recovered.enragePhase() == L017EnragePhaseTracker.EnragePhase.PHASE_2
+              && engine2.enrageTracker().currentPhase() == L017EnragePhaseTracker.EnragePhase.PHASE_2,
+          "restarted engine at 30% HP must silently restore PHASE_2");
+      check(restartedPhaseEvents.isEmpty(), "silent restore must emit 0 phase transition events");
+
+      // Next hit stays in PHASE_2 (250/1000 = 25%) -> no duplicate PHASE_1/PHASE_2 events
+      var hitAfterRestart =
+          bridge2.submitDamage(
+              new L017CombatDamageBridge.DamageSubmission(
+                  101L, "Hero", 10L, 1, 50L, 1000.0, 52L, 0, 9001, false, WINDOW_START.plusSeconds(25L)));
+      check(
+          hitAfterRestart.accepted()
+              && hitAfterRestart.phaseTransitions().isEmpty()
+              && restartedPhaseEvents.isEmpty(),
+          "damage remaining in PHASE_2 after restart must not re-emit PHASE_1/PHASE_2");
+
+      // Dropping to 150/1000 (15%) emits only PHASE_2 -> PHASE_3
+      var hitPhase3 =
+          bridge2.submitDamage(
+              new L017CombatDamageBridge.DamageSubmission(
+                  101L, "Hero", 10L, 1, 100L, 1000.0, 53L, 0, 9001, false, WINDOW_START.plusSeconds(30L)));
+      check(
+          hitPhase3.accepted()
+              && hitPhase3.phaseTransitions().size() == 1
+              && hitPhase3.phaseTransitions().get(0).previousPhase()
+                  == L017EnragePhaseTracker.EnragePhase.PHASE_2
+              && hitPhase3.phaseTransitions().get(0).currentPhase()
+                  == L017EnragePhaseTracker.EnragePhase.PHASE_3,
+          "only PHASE_2 -> PHASE_3 should emit after restart");
+      System.out.println("Scenario 6 (30% HP restart restores PHASE_2 silently): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyRestartSameWindowKilledDoesNotReemitSettlement() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-restart-killed-");
+    try (Database db = openTempDb(tmpDir)) {
+      WorldBossCatalog catalog = loadCatalog(tmpDir, 1000L, 1, 5);
+      List<L017WorldBossLifecycleEngine.SettlementEvent> firstRunSettlements = new ArrayList<>();
+      var engine1 =
+          new L017WorldBossLifecycleEngine(
+              db,
+              catalog,
+              0,
+              1,
+              L017WorldBossLifecycleEngine.AdmissionPolicy.STRICT_ORIGINAL,
+              600L,
+              null,
+              firstRunSettlements::add);
+      var bridge1 =
+          new L017CombatDamageBridge(engine1, new HitFeedbackValidator(), null, null, null);
+      var active1 = engine1.tick(WINDOW_START, 1);
+      var kill =
+          bridge1.submitDamage(
+              new L017CombatDamageBridge.DamageSubmission(
+                  102L, "Finisher", 20L, 2, 1000L, 2000.0, 61L, 0, 9001, false, WINDOW_START.plusSeconds(10L)));
+      check(kill.accepted() && firstRunSettlements.size() == 1, "initial kill must emit 1 settlement");
+
+      // Simulate restart within the same window after KILLED
+      List<L017WorldBossLifecycleEngine.SettlementEvent> restartSettlements = new ArrayList<>();
+      var engine2 =
+          new L017WorldBossLifecycleEngine(
+              db,
+              catalog,
+              0,
+              1,
+              L017WorldBossLifecycleEngine.AdmissionPolicy.STRICT_ORIGINAL,
+              600L,
+              null,
+              restartSettlements::add);
+      var recovered = engine2.tick(WINDOW_START.plusSeconds(30L), 1);
+      check(
+          recovered.state() == L017WorldBossLifecycleEngine.LifecycleState.KILLED
+              && recovered.instanceId() == active1.instanceId(),
+          "restarted engine must recover KILLED state for same window");
+      check(
+          restartSettlements.isEmpty(),
+          "same-window restart of KILLED instance must not re-emit SettlementEvent");
+
+      // Further ticks in same window also emit 0 settlements
+      engine2.tick(WINDOW_START.plusSeconds(60L), 1);
+      check(restartSettlements.isEmpty(), "subsequent ticks must keep settlementListener count at 0");
+      System.out.println("Scenario 7 (same-window KILLED restart suppresses duplicate settlement): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyCrossWindowRestartExpiresOverdueActiveInstance() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-cross-window-expire-");
+    try (Database db = openTempDb(tmpDir)) {
+      WorldBossCatalog catalog = loadCatalog(tmpDir, 1000L, 1, 5);
+      var engine1 =
+          new L017WorldBossLifecycleEngine(
+              db,
+              catalog,
+              0,
+              1,
+              L017WorldBossLifecycleEngine.AdmissionPolicy.STRICT_ORIGINAL,
+              600L,
+              null,
+              null);
+      var active1 = engine1.tick(WINDOW_START, 1);
+      check(active1.state() == L017WorldBossLifecycleEngine.LifecycleState.ACTIVE, "must spawn ACTIVE");
+
+      // Simulate crash and restart after WINDOW_END (cross-window IDLE)
+      var engine2 =
+          new L017WorldBossLifecycleEngine(
+              db,
+              catalog,
+              0,
+              1,
+              L017WorldBossLifecycleEngine.AdmissionPolicy.STRICT_ORIGINAL,
+              600L,
+              null,
+              null);
+      var afterCrash = engine2.tick(WINDOW_END.plusSeconds(3600L), 1);
+      check(
+          afterCrash.state() == L017WorldBossLifecycleEngine.LifecycleState.IDLE,
+          "restarted engine between windows must be IDLE");
+      try (Connection conn = db.open()) {
+        var inst = WorldBossService.findById(conn, active1.instanceId()).orElseThrow();
+        check(
+            "EXPIRED".equals(inst.status()),
+            "overdue ACTIVE instance from previous window must be transitioned to EXPIRED");
+      }
+      System.out.println("Scenario 8 (cross-window restart expires overdue ACTIVE instance): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyConcurrentKillAtWindowEndBeatsEscapeAndBlocksLateOverwrite()
+      throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-kill-escape-race-");
+    try (Database db = openTempDb(tmpDir)) {
+      WorldBossCatalog catalog = loadCatalog(tmpDir, 1000L, 1, 5);
+      List<L017WorldBossLifecycleEngine.StateTransitionEvent> transitions = new ArrayList<>();
+      List<L017WorldBossLifecycleEngine.SettlementEvent> settlements = new ArrayList<>();
+      AtomicBoolean lockHeldInStateCallback = new AtomicBoolean(false);
+      AtomicBoolean lockHeldInSettlementCallback = new AtomicBoolean(false);
+      L017WorldBossLifecycleEngine[] holder = new L017WorldBossLifecycleEngine[1];
+
+      var engine =
+          new L017WorldBossLifecycleEngine(
+              db,
+              catalog,
+              0,
+              1,
+              L017WorldBossLifecycleEngine.AdmissionPolicy.STRICT_ORIGINAL,
+              600L,
+              ev -> {
+                if (holder[0] != null && Thread.holdsLock(holder[0])) {
+                  lockHeldInStateCallback.set(true);
+                }
+                transitions.add(ev);
+              },
+              ev -> {
+                if (holder[0] != null && Thread.holdsLock(holder[0])) {
+                  lockHeldInSettlementCallback.set(true);
+                }
+                settlements.add(ev);
+              });
+      holder[0] = engine;
+
+      var active = engine.tick(WINDOW_START, 1);
+      check(active.state() == L017WorldBossLifecycleEngine.LifecycleState.ACTIVE, "must enter ACTIVE");
+
+      // Concurrent worker kills boss in DB 1s before windowEnd without notifying engine yet
+      var dbKill =
+          WorldBossService.recordDamage(
+              db, active.instanceId(), 202L, "RaceFinisher", 30L, 3, 1000L, WINDOW_END.minusSeconds(1L));
+      check(dbKill.applied() && dbKill.killedNow(), "concurrent DB kill must succeed");
+
+      // Engine ticks exactly at WINDOW_END -> must settle as KILLED, never ESCAPED
+      var endSnap = engine.tick(WINDOW_END, 1);
+      check(
+          endSnap.state() == L017WorldBossLifecycleEngine.LifecycleState.KILLED,
+          "tick at windowEnd when DB is KILLED must settle as KILLED");
+      check(
+          settlements.size() == 1
+              && settlements.get(0).outcome() == L017WorldBossLifecycleEngine.LifecycleState.KILLED
+              && settlements.get(0).killed()
+              && settlements.get(0).finishCharacterId() == 202L,
+          "settlement must record KILLED and finisher");
+
+      // Late EXPIRED DamageResult must not overwrite KILLED to ESCAPED or emit another transition
+      int transitionCountBeforeLate = transitions.size();
+      var lateRes =
+          engine.syncAfterDamage(
+              new WorldBossService.DamageResult(false, "expired", 0L, 0L, false, "EXPIRED"),
+              0L,
+              "",
+              WINDOW_END.plusSeconds(1L));
+      check(lateRes.isEmpty(), "late EXPIRED event must not emit another SettlementEvent");
+      check(
+          engine.state() == L017WorldBossLifecycleEngine.LifecycleState.KILLED,
+          "late EXPIRED event must not overwrite KILLED to ESCAPED");
+      check(
+          transitions.size() == transitionCountBeforeLate,
+          "late EXPIRED event must not emit illegal state transition");
+      check(
+          !lockHeldInStateCallback.get() && !lockHeldInSettlementCallback.get(),
+          "listener callbacks must be dispatched after releasing engine lock");
+      System.out.println(
+          "Scenario 9 (concurrent KILLED at windowEnd beats ESCAPED & lock-free callbacks): PASS");
     } finally {
       deleteTree(tmpDir);
     }
