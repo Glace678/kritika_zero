@@ -30,6 +30,7 @@ import org.jfzr.admin.SqliteWriteBatchEngine;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.expansion.l005.L005GuildAuthorityGuard;
 import org.jfzr.expansion.l005.L005GuildSkillCodec;
 import org.jfzr.expansion.l005.L005GuildSkillDispatcher;
 import org.jfzr.feature.SoloGuildProgress;
@@ -54,6 +55,7 @@ public final class L005GuildSkillWireAndConcurrencyTest {
     Path dir = Files.createTempDirectory("l005-guild-skill-");
     try {
       verifyDispatcherLifecycleWithTailAndRaw(dir);
+      verifyGuardsExpiryAndSingleQueryBroadcast(dir);
       verifySixteenThreadSpConservation(dir);
     } finally {
       deleteTree(dir);
@@ -120,6 +122,15 @@ public final class L005GuildSkillWireAndConcurrencyTest {
 
     Map<String, Object> decodedFailed = P12BinaryWireCodec.decodeS2c(0x7E87, failed.body());
     check(Long.valueOf(4L).equals(decodedFailed.get("Result")), "0x7E87 decoded Result");
+
+    // 负数 skillLevel 必须被拒绝
+    boolean negRejected = false;
+    try {
+      L005GuildSkillCodec.encodeChangeGuildSkillInfo("AlphaGuild", "GUILD_ATK_01", -1);
+    } catch (IllegalArgumentException expected) {
+      negRejected = true;
+    }
+    check(negRejected, "negative skillLevel must throw IllegalArgumentException");
   }
 
   private static void verifyDispatcherLifecycleWithTailAndRaw(Path dir) throws Exception {
@@ -197,6 +208,119 @@ public final class L005GuildSkillWireAndConcurrencyTest {
           new Packet(GuildExpeditionService.OP_LEARN_GUILD_SKILL, wstrRaw("GUILD_DEF_01")), ov, pushes::add);
       check(Integer.valueOf(0).equals(ov.get("Result")), "raw stream learn succeeds");
       check(pushes.size() == 1 && pushes.get(0).opcode() == 0x6CCE, "raw stream learn emits 0x6CCE");
+    }
+  }
+
+  private static void verifyGuardsExpiryAndSingleQueryBroadcast(Path dir) throws Exception {
+    Path dbPath = dir.resolve("dispatcher-guards-expiry.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedGuildDbWithDeleteAt(db, 5, 1);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      Session master = session(101, "MasterAcct");
+      Session manager = session(102, "ManagerAcct");
+      Session normal = session(103, "NormalAcct");
+      Session deletedMember = session(104, "DeletedAcct");
+
+      // 1. 空参 0x3C2D 前置拒绝：单播 0x7E87，不跑写事务 DDL（不建 guild_skill_state 表）
+      List<Packet> pushes = new ArrayList<>();
+      Map<String, Object> ov = new LinkedHashMap<>();
+      L005GuildSkillDispatcher.handle(null, dao, master,
+          new Packet(GuildExpeditionService.OP_LEARN_GUILD_SKILL, CLIENT_TAIL), ov, pushes::add);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "empty 0x3C2D rejected");
+      check(pushes.size() == 1 && pushes.get(0).opcode() == 0x7E87, "empty 0x3C2D emits 0x7E87");
+      try (Connection conn = db.open()) {
+        check(!GuildDao.hasTable(conn, "guild_skill_state"),
+            "empty 0x3C2D must not run DDL write tx");
+      }
+
+      // 2. 会长学习两个技能：GUILD_ATK_01(随后人工调成已过期) 与 GUILD_DEF_01(未过期)
+      ov.clear();
+      L005GuildSkillDispatcher.handle(null, dao, master,
+          new Packet(GuildExpeditionService.OP_LEARN_GUILD_SKILL, wstrWithTail("GUILD_ATK_01")), ov, null);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "master learns GUILD_ATK_01");
+      ov.clear();
+      L005GuildSkillDispatcher.handle(null, dao, master,
+          new Packet(GuildExpeditionService.OP_LEARN_GUILD_SKILL, wstrWithTail("GUILD_DEF_01")), ov, null);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "master learns GUILD_DEF_01");
+
+      long pastMs = System.currentTimeMillis() - 60_000L;
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("UPDATE guild_skill_state SET expiration_time_ms=" + pastMs
+            + " WHERE guild_id=10 AND skill_id='GUILD_ATK_01'");
+      }
+
+      // 3. 软删角色发 0x5CBC 被拒绝且不改库
+      ov.clear();
+      L005GuildSkillDispatcher.handle(null, dao, deletedMember,
+          new Packet(GuildExpeditionService.OP_EXPIRE_GUILD_SKILL, wstrWithTail("AlphaGuild", "")), ov, null);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "soft-deleted member 0x5CBC rejected");
+
+      // 4. 存活普通成员发 0x5CBC：仅清理已过期 GUILD_ATK_01，未到期 GUILD_DEF_01 仍为 buff_active=1
+      ov.clear();
+      L005GuildSkillDispatcher.handle(null, dao, normal,
+          new Packet(GuildExpeditionService.OP_EXPIRE_GUILD_SKILL, wstrWithTail("AlphaGuild", "")), ov, null);
+      check(Integer.valueOf(0).equals(ov.get("Result")), "normal member 0x5CBC succeeds");
+      try (Connection conn = db.open();
+          PreparedStatement ps = conn.prepareStatement(
+              "SELECT skill_id, buff_active FROM guild_skill_state WHERE guild_id=10")) {
+        Map<String, Integer> activeBySkill = new LinkedHashMap<>();
+        try (ResultSet rs = ps.executeQuery()) {
+          while (rs.next()) {
+            activeBySkill.put(rs.getString(1), rs.getInt(2));
+          }
+        }
+        check(Integer.valueOf(0).equals(activeBySkill.get("GUILD_ATK_01")),
+            "expired GUILD_ATK_01 swept to buff_active=0 by normal member");
+        check(Integer.valueOf(1).equals(activeBySkill.get("GUILD_DEF_01")),
+            "unexpired GUILD_DEF_01 must remain buff_active=1");
+      }
+
+      // 5. 会长通过 0xCA1A 收回副会长技能权限后，副会长调用 0x3C2D / 0x3D31 / 0x78E9 均被稳定拒绝
+      var revokeRes = L005GuildAuthorityGuard.applyAuthorityUpdate(
+          db, 10L, 101L,
+          Map.of(L005GuildAuthorityGuard.AUTH_KEY_SKILL_MANAGE, L005GuildAuthorityGuard.AUTH_MASK_MASTER),
+          System.currentTimeMillis(), null);
+      check(revokeRes.accepted(), "master revokes manager skill authority");
+
+      pushes.clear();
+      ov.clear();
+      L005GuildSkillDispatcher.handle(null, dao, manager,
+          new Packet(GuildExpeditionService.OP_LEARN_GUILD_SKILL, wstrWithTail("GUILD_HP_01")), ov, pushes::add);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "revoked manager 0x3C2D denied");
+      check(pushes.size() == 1 && pushes.get(0).opcode() == 0x7E87, "revoked manager 0x3C2D emits 0x7E87");
+
+      ov.clear();
+      L005GuildSkillDispatcher.handle(null, dao, manager,
+          new Packet(GuildExpeditionService.OP_EXTEND_GUILD_SKILL_EXPIRATION, wstrWithTail("GUILD_DEF_01")), ov, null);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "revoked manager 0x3D31 denied");
+
+      pushes.clear();
+      ov.clear();
+      L005GuildSkillDispatcher.handle(null, dao, manager,
+          new Packet(GuildExpeditionService.OP_RESET_GUILD_SKILL, CLIENT_TAIL), ov, pushes::add);
+      check(Integer.valueOf(1).equals(ov.get("Result")), "revoked manager 0x78E9 denied");
+      check(pushes.size() == 1 && pushes.get(0).opcode() == 0x7E87, "revoked manager 0x78E9 emits 0x7E87");
+
+      // 6. 单条 SQL 批量查本公会存活成员集合：排除软删角色 104 与其他公会成员 201
+      try (Connection conn = db.open()) {
+        var aliveIds = L005GuildSkillDispatcher.loadAliveGuildMemberIds(conn, 10L);
+        check(aliveIds.equals(java.util.Set.of(101, 102, 103)),
+            "single-SQL alive guild members must match {101,102,103}, got " + aliveIds);
+      }
+    }
+  }
+
+  private static void seedGuildDbWithDeleteAt(Database db, int guildLevel, int spPerLevel) throws Exception {
+    seedGuildDb(db, guildLevel, spPerLevel);
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+      st.execute("INSERT INTO game_character(id,name,level,delete_at) VALUES"
+          + "(104,'DeletedChar',70,'2026-12-01T00:00:00Z'),"
+          + "(201,'OtherGuildChar',70,NULL)");
+      st.execute("INSERT INTO game_guild(id,guild_id,master_character_id,level,novice) "
+          + "VALUES(20,'BetaGuild',201,5,0)");
+      st.execute("INSERT INTO guild_member(character_id,guild_id,grade) "
+          + "VALUES(104,10,'NORMAL'),(201,20,'MASTER')");
     }
   }
 

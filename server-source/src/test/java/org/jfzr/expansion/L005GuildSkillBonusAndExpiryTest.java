@@ -171,7 +171,7 @@ public final class L005GuildSkillBonusAndExpiryTest {
         check(!GuildDao.hasTable(conn, "guild_skill_state"),
             "read-only check must not create guild_skill_state");
 
-        // 永久被动技能（expiration_time_ms=0, buff_active=1）永远生效且不被清理器关闭
+        // expiration_time_ms == 0 与 SoloGuildProgress.skillSnapshot 保持一致：视为未生效，不产生活跃 Buff 与属性加成
         GuildDao.ensureLifecycleSchema(conn);
         try (Statement st = conn.createStatement()) {
           st.execute("INSERT INTO guild_skill_state(guild_id,skill_id,level,sp_cost,"
@@ -180,10 +180,46 @@ public final class L005GuildSkillBonusAndExpiryTest {
         }
         long farFuture = BASE_NOW_MS + 365L * 86_400_000L;
         check(L005GuildSkillExpirySweeper.sweepExpiredSkills(conn, 10L, farFuture) == 0,
-            "permanent skill (expiration_time_ms=0) must never be swept");
-        Map<String, Double> permBonuses =
-            L005GuildSkillBonusEngine.computeActiveBonuses(db, 103L, farFuture);
-        checkDouble(permBonuses, "AttackPower", 100.0, "permanent skill remains active in far future");
+            "expiration_time_ms=0 row is untouched by timed sweeper");
+        var snapshot = SoloGuildProgress.skillSnapshot(db, 10L, BASE_NOW_MS);
+        check(snapshot.buffs().isEmpty(), "stock skillSnapshot treats expiration_time_ms=0 as inactive");
+        Map<String, Double> zeroExpBonuses =
+            L005GuildSkillBonusEngine.computeActiveBonuses(db, 103L, BASE_NOW_MS);
+        check(zeroExpBonuses.isEmpty(),
+            "expiration_time_ms=0 must match SoloGuildProgress.skillSnapshot and yield empty bonuses");
+
+        // 软删角色被 0x5CBC 与属性计算同时拦截
+        try (Statement st = conn.createStatement()) {
+          st.execute("ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+          st.execute("INSERT INTO game_character(id,name,level,delete_at) "
+              + "VALUES(106,'DeletedMember',70,'2026-12-01T00:00:00Z')");
+          st.execute("INSERT INTO guild_member VALUES(106,10,'NORMAL')");
+          st.execute("UPDATE guild_skill_state SET expiration_time_ms=" + (BASE_NOW_MS + 60_000L)
+              + " WHERE guild_id=10 AND skill_id='GUILD_ATK_01'");
+        }
+        check(L005GuildSkillBonusEngine.computeActiveBonuses(db, 106L, BASE_NOW_MS).isEmpty(),
+            "soft-deleted character must receive empty bonuses");
+        var deletedSweep = L005GuildSkillExpirySweeper.expireGuildSkillsForMember(
+            conn, 106L, "AlphaGuild", "", BASE_NOW_MS + 120_000L);
+        check(deletedSweep.result() != 0, "soft-deleted character must be rejected by 0x5CBC");
+
+        // 非法 3 段 SkillLevelRange 被严格拒绝 (bounds.length == 2)
+        try (Statement st = conn.createStatement()) {
+          st.execute("INSERT INTO IncreaseStatusInfo VALUES(99,'Skill','1','(1,2,3)')");
+          st.execute("INSERT INTO IncreaseStatus VALUES(999,'IncreaseStatusInfo','99','BadRangeStat','ADD',500.0)");
+        }
+        Map<String, Double> afterBadRange =
+            L005GuildSkillBonusEngine.computeActiveBonuses(db, 103L, BASE_NOW_MS);
+        check(!afterBadRange.containsKey("BadRangeStat"),
+            "3-part SkillLevelRange '(1,2,3)' must be rejected");
+        checkDouble(afterBadRange, "AttackPower", 100.0, "valid 2-part range still applies");
+
+        // 缺少 game_guild 表时 fail-closed 返回空，绝不绕过 novice=0 校验
+        try (Statement st = conn.createStatement()) {
+          st.execute("DROP TABLE game_guild");
+        }
+        check(L005GuildSkillBonusEngine.computeActiveBonuses(db, 103L, BASE_NOW_MS).isEmpty(),
+            "missing game_guild table must fail-closed to empty bonuses");
       }
     }
   }

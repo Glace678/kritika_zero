@@ -9,12 +9,16 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.LongConsumer;
+import org.jfzr.data.Database;
+import org.jfzr.data.dao.GuildDao;
+import org.jfzr.feature.WriteTxn;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.PacketReader;
 
@@ -31,8 +35,10 @@ public final class L005GuildAuthorityGuard {
   public static final int AUTH_KEY_SIEGE = 5;
   public static final int AUTH_KEY_DISTRIBUTE_DIA = 6;
   public static final int AUTH_KEY_MEMO = 7;
-  public static final int AUTH_KEY_SKILL_MANAGE = 8;
-  public static final int AUTH_KEY_SKILL_RESET = 9;
+  /** Mapped to stock key 3 (PROMOTION) so GuildSync never drops skill management authority. */
+  public static final int AUTH_KEY_SKILL_MANAGE = AUTH_KEY_PROMOTION;
+  /** Mapped to stock high-risk key 6 (DISTRIBUTE_DIA, default MASTER-only). */
+  public static final int AUTH_KEY_SKILL_RESET = AUTH_KEY_DISTRIBUTE_DIA;
 
   public static final String KEY_KICK = "KICK";
   public static final String KEY_NOTICE = "NOTICE";
@@ -41,10 +47,14 @@ public final class L005GuildAuthorityGuard {
   public static final String KEY_SIEGE = "SIEGE";
   public static final String KEY_DISTRIBUTE_DIA = "DISTRIBUTE_DIA";
   public static final String KEY_MEMO = "MEMO";
-  public static final String KEY_SKILL_MANAGE = "SKILL_MANAGE";
-  public static final String KEY_SKILL_RESET = "SKILL_RESET";
+  public static final String KEY_SKILL_MANAGE = KEY_PROMOTION;
+  public static final String KEY_SKILL_RESET = KEY_DISTRIBUTE_DIA;
 
+  private static final int CLIENT_TAIL_BYTES = 3;
+  private static final int TAG_MANAGEMENT_AUTHORITY_LIST = 53856;
+  private static final int TAG_GUILD_MANAGEMENT_AUTHORITY_LIST = 1899;
   private static final int MAX_AUTH_ENTRIES = 64;
+  private static final int MAX_DELETE_AT_CACHE_ENTRIES = 256;
   private static final String TABLE_AUTHORITY = "guild_management_authority";
   private static final String DDL_AUTHORITY =
       "CREATE TABLE IF NOT EXISTS guild_management_authority ("
@@ -52,35 +62,35 @@ public final class L005GuildAuthorityGuard {
           + "granted_mask INTEGER NOT NULL, updated_at INTEGER NOT NULL, "
           + "PRIMARY KEY(guild_id, authority_key))";
 
-  private static final Map<Integer, String> WHITELIST_KEY_BY_ID;
-  private static final Map<String, Integer> WHITELIST_ID_BY_KEY;
+  private static final Map<Integer, String> WHITELIST_KEY_BY_ID = Map.of(
+      AUTH_KEY_KICK, KEY_KICK, AUTH_KEY_NOTICE, KEY_NOTICE,
+      AUTH_KEY_PROMOTION, KEY_PROMOTION, AUTH_KEY_RECRUIT, KEY_RECRUIT,
+      AUTH_KEY_SIEGE, KEY_SIEGE, AUTH_KEY_DISTRIBUTE_DIA, KEY_DISTRIBUTE_DIA,
+      AUTH_KEY_MEMO, KEY_MEMO);
+  private static final Map<String, Integer> WHITELIST_ID_BY_KEY = Map.of(
+      KEY_KICK, AUTH_KEY_KICK, KEY_NOTICE, AUTH_KEY_NOTICE,
+      KEY_PROMOTION, AUTH_KEY_PROMOTION, KEY_RECRUIT, AUTH_KEY_RECRUIT,
+      KEY_SIEGE, AUTH_KEY_SIEGE, KEY_DISTRIBUTE_DIA, AUTH_KEY_DISTRIBUTE_DIA,
+      KEY_MEMO, AUTH_KEY_MEMO);
   private static final Set<Integer> HIGH_RISK_NO_NORMAL_IDS =
-      Set.of(AUTH_KEY_KICK, AUTH_KEY_SKILL_RESET);
+      Set.of(AUTH_KEY_KICK, AUTH_KEY_DISTRIBUTE_DIA);
   private static final Set<String> HIGH_RISK_NO_NORMAL_KEYS =
-      Set.of(KEY_KICK, KEY_SKILL_RESET);
-
-  static {
-    Map<Integer, String> byId = new LinkedHashMap<>();
-    byId.put(AUTH_KEY_KICK, KEY_KICK);
-    byId.put(AUTH_KEY_NOTICE, KEY_NOTICE);
-    byId.put(AUTH_KEY_PROMOTION, KEY_PROMOTION);
-    byId.put(AUTH_KEY_RECRUIT, KEY_RECRUIT);
-    byId.put(AUTH_KEY_SIEGE, KEY_SIEGE);
-    byId.put(AUTH_KEY_DISTRIBUTE_DIA, KEY_DISTRIBUTE_DIA);
-    byId.put(AUTH_KEY_MEMO, KEY_MEMO);
-    byId.put(AUTH_KEY_SKILL_MANAGE, KEY_SKILL_MANAGE);
-    byId.put(AUTH_KEY_SKILL_RESET, KEY_SKILL_RESET);
-    WHITELIST_KEY_BY_ID = Collections.unmodifiableMap(byId);
-
-    Map<String, Integer> byKey = new LinkedHashMap<>();
-    for (Map.Entry<Integer, String> entry : byId.entrySet()) {
-      byKey.put(entry.getValue(), entry.getKey());
-    }
-    WHITELIST_ID_BY_KEY = Collections.unmodifiableMap(byKey);
-  }
+      Set.of(KEY_KICK, KEY_DISTRIBUTE_DIA);
+  private static final Map<String, Boolean> DELETE_AT_COLUMN_CACHE =
+      Collections.synchronizedMap(
+          new LinkedHashMap<>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+              return size() > MAX_DELETE_AT_CACHE_ENTRIES;
+            }
+          });
 
   public record UpdateResult(
       boolean accepted, String reason, long guildOid, Map<Integer, Integer> persisted) {
+    public long committedGuildOid() {
+      return accepted ? guildOid : 0L;
+    }
+
     public static UpdateResult rejected(String reason) {
       return new UpdateResult(false, reason, 0L, Map.of());
     }
@@ -103,17 +113,11 @@ public final class L005GuildAuthorityGuard {
   }
 
   public static int whitelistKeyId(String keyName) {
-    if (keyName == null || keyName.isBlank()) {
-      return 0;
-    }
-    return WHITELIST_ID_BY_KEY.getOrDefault(keyName, 0);
+    return keyName == null || keyName.isBlank() ? 0 : WHITELIST_ID_BY_KEY.getOrDefault(keyName, 0);
   }
 
   public static boolean isValidMaskForKey(int keyId, int mask) {
-    if (!isAllowedKeyId(keyId)) {
-      return false;
-    }
-    if (mask < 0 || (mask & ~VALID_MASK_BITS) != 0) {
+    if (!isAllowedKeyId(keyId) || mask < 0 || (mask & ~VALID_MASK_BITS) != 0) {
       return false;
     }
     return !HIGH_RISK_NO_NORMAL_IDS.contains(keyId) || (mask & AUTH_MASK_NORMAL) == 0;
@@ -123,14 +127,26 @@ public final class L005GuildAuthorityGuard {
     if (body == null || body.length < 8) {
       return null;
     }
-    PacketReader reader = new PacketReader(body);
-    reader.u16();
+    Map<Integer, Integer> exact = parseAuthorityBody(body, body.length);
+    if (exact != null || body.length < 8 + CLIENT_TAIL_BYTES) {
+      return exact;
+    }
+    return parseAuthorityBody(body, body.length - CLIENT_TAIL_BYTES);
+  }
+
+  private static Map<Integer, Integer> parseAuthorityBody(byte[] body, int limit) {
+    byte[] slice = limit == body.length ? body : Arrays.copyOf(body, limit);
+    PacketReader reader = new PacketReader(slice);
+    int firstWord = reader.u16();
     int secondWord = reader.u16();
     long count;
     if (secondWord == P12BinaryWireCodec.MAP_TYPE_TAG) {
+      if (!isAllowedAuthorityFieldTag(firstWord)) {
+        return null;
+      }
       count = reader.u32();
     } else {
-      reader = new PacketReader(body);
+      reader = new PacketReader(slice);
       count = reader.u32();
     }
     if (count <= 0L || count > MAX_AUTH_ENTRIES || reader.remaining() != count * 8L) {
@@ -148,6 +164,12 @@ public final class L005GuildAuthorityGuard {
     return Collections.unmodifiableMap(parsed);
   }
 
+  private static boolean isAllowedAuthorityFieldTag(int tag) {
+    return tag == 0
+        || tag == TAG_MANAGEMENT_AUTHORITY_LIST
+        || tag == TAG_GUILD_MANAGEMENT_AUTHORITY_LIST;
+  }
+
   public static boolean validateAuthorityEntries(Map<Integer, Integer> entries) {
     if (entries == null || entries.isEmpty() || entries.size() > MAX_AUTH_ENTRIES) {
       return false;
@@ -162,30 +184,67 @@ public final class L005GuildAuthorityGuard {
     return true;
   }
 
+  public static void ensureAuthoritySchema(Database db) throws SQLException {
+    if (db == null) {
+      return;
+    }
+    try (Connection conn = db.open()) {
+      ensureAuthorityTable(conn);
+    }
+  }
+
   public static UpdateResult applyAuthorityUpdate(
-      Connection conn,
-      long expectedGuildOid,
-      long actorCharacterId,
-      byte[] wireBody,
-      long nowMs,
-      LongConsumer onGuildBroadcast)
-      throws SQLException {
+      Database db, long expectedGuildOid, long actorCharacterId,
+      byte[] wireBody, long nowMs, LongConsumer onGuildBroadcast) throws SQLException {
     Map<Integer, Integer> validated = parseAndValidateAuthorityUpdate(wireBody);
     if (validated == null) {
       return UpdateResult.rejected("INVALID_WIRE_OR_WHITELIST");
     }
     return applyAuthorityUpdate(
-        conn, expectedGuildOid, actorCharacterId, validated, nowMs, onGuildBroadcast);
+        db, expectedGuildOid, actorCharacterId, validated, nowMs, onGuildBroadcast);
   }
 
   public static UpdateResult applyAuthorityUpdate(
-      Connection conn,
-      long expectedGuildOid,
-      long actorCharacterId,
-      Map<Integer, Integer> entries,
-      long nowMs,
-      LongConsumer onGuildBroadcast)
-      throws SQLException {
+      Database db, long expectedGuildOid, long actorCharacterId,
+      Map<Integer, Integer> entries, long nowMs, LongConsumer onGuildBroadcast) throws SQLException {
+    if (db == null || actorCharacterId <= 0L) {
+      return UpdateResult.rejected("INVALID_ACTOR");
+    }
+    if (!validateAuthorityEntries(entries)) {
+      return UpdateResult.rejected("INVALID_KEY_OR_MASK");
+    }
+    try (Connection readConn = db.open()) {
+      if (verifyMasterActor(readConn, expectedGuildOid, actorCharacterId) <= 0L) {
+        return UpdateResult.rejected("MASTER_VERIFICATION_FAILED");
+      }
+    }
+    ensureAuthoritySchema(db);
+    UpdateResult outcome;
+    try (Connection conn = db.open(); WriteTxn tx = new WriteTxn(conn)) {
+      outcome = writeAuthorityUpdateInTx(conn, expectedGuildOid, actorCharacterId, entries, nowMs);
+      if (outcome.accepted()) {
+        tx.commit();
+      }
+    }
+    if (outcome.accepted() && onGuildBroadcast != null) {
+      onGuildBroadcast.accept(outcome.committedGuildOid());
+    }
+    return outcome;
+  }
+
+  public static UpdateResult writeAuthorityUpdateInTx(
+      Connection conn, long expectedGuildOid, long actorCharacterId,
+      byte[] wireBody, long nowMs) throws SQLException {
+    Map<Integer, Integer> validated = parseAndValidateAuthorityUpdate(wireBody);
+    if (validated == null) {
+      return UpdateResult.rejected("INVALID_WIRE_OR_WHITELIST");
+    }
+    return writeAuthorityUpdateInTx(conn, expectedGuildOid, actorCharacterId, validated, nowMs);
+  }
+
+  public static UpdateResult writeAuthorityUpdateInTx(
+      Connection conn, long expectedGuildOid, long actorCharacterId,
+      Map<Integer, Integer> entries, long nowMs) throws SQLException {
     if (conn == null || actorCharacterId <= 0L) {
       return UpdateResult.rejected("INVALID_ACTOR");
     }
@@ -196,13 +255,47 @@ public final class L005GuildAuthorityGuard {
     if (verifiedGuildOid <= 0L) {
       return UpdateResult.rejected("MASTER_VERIFICATION_FAILED");
     }
-    ensureAuthorityTable(conn);
     upsertEntries(conn, verifiedGuildOid, entries, nowMs);
     Map<Integer, Integer> persisted = loadWhitelistedAuthorityMap(conn, verifiedGuildOid);
-    if (onGuildBroadcast != null) {
-      onGuildBroadcast.accept(verifiedGuildOid);
-    }
     return new UpdateResult(true, "OK", verifiedGuildOid, persisted);
+  }
+
+  public static UpdateResult applyAuthorityUpdate(
+      Connection conn, long expectedGuildOid, long actorCharacterId,
+      byte[] wireBody, long nowMs, LongConsumer onGuildBroadcast) throws SQLException {
+    Map<Integer, Integer> validated = parseAndValidateAuthorityUpdate(wireBody);
+    if (validated == null) {
+      return UpdateResult.rejected("INVALID_WIRE_OR_WHITELIST");
+    }
+    return applyAuthorityUpdate(
+        conn, expectedGuildOid, actorCharacterId, validated, nowMs, onGuildBroadcast);
+  }
+
+  public static UpdateResult applyAuthorityUpdate(
+      Connection conn, long expectedGuildOid, long actorCharacterId,
+      Map<Integer, Integer> entries, long nowMs, LongConsumer onGuildBroadcast) throws SQLException {
+    if (conn == null || actorCharacterId <= 0L) {
+      return UpdateResult.rejected("INVALID_ACTOR");
+    }
+    if (onGuildBroadcast != null && !conn.getAutoCommit()) {
+      throw new IllegalStateException(
+          "Cannot invoke onGuildBroadcast inside an uncommitted transaction; commit first");
+    }
+    if (!validateAuthorityEntries(entries)) {
+      return UpdateResult.rejected("INVALID_KEY_OR_MASK");
+    }
+    if (verifyMasterActor(conn, expectedGuildOid, actorCharacterId) <= 0L) {
+      return UpdateResult.rejected("MASTER_VERIFICATION_FAILED");
+    }
+    if (!GuildDao.hasTable(conn, TABLE_AUTHORITY)) {
+      ensureAuthorityTable(conn);
+    }
+    UpdateResult outcome =
+        writeAuthorityUpdateInTx(conn, expectedGuildOid, actorCharacterId, entries, nowMs);
+    if (outcome.accepted() && onGuildBroadcast != null) {
+      onGuildBroadcast.accept(outcome.committedGuildOid());
+    }
+    return outcome;
   }
 
   public static boolean canRecruit(Connection conn, long guildOid, long actorId)
@@ -212,32 +305,29 @@ public final class L005GuildAuthorityGuard {
 
   public static boolean canManageSkills(Connection conn, long guildOid, long actorId)
       throws SQLException {
-    return hasAuthority(conn, guildOid, actorId, KEY_SKILL_MANAGE, true);
+    return hasAuthority(conn, guildOid, actorId, KEY_PROMOTION, true);
   }
 
   public static boolean canResetSkills(Connection conn, long guildOid, long actorId)
       throws SQLException {
-    return hasAuthority(conn, guildOid, actorId, KEY_SKILL_RESET, false);
+    return canManageSkills(conn, guildOid, actorId)
+        && hasAuthority(conn, guildOid, actorId, KEY_DISTRIBUTE_DIA, false);
   }
 
   public static boolean hasAuthority(
-      Connection conn,
-      long guildOid,
-      long actorId,
-      String authorityKey,
-      boolean defaultManagerAllowed)
-      throws SQLException {
+      Connection conn, long guildOid, long actorId,
+      String authorityKey, boolean defaultManagerAllowed) throws SQLException {
     if (conn == null || guildOid <= 0L || actorId <= 0L || whitelistKeyId(authorityKey) <= 0) {
       return false;
     }
-    ActorMembership actor = resolveAliveMembership(conn, guildOid, actorId);
+    ActorMembership actor = queryAliveMembership(conn, guildOid, actorId);
     if (actor == null) {
       return false;
     }
     if (actor.isVerifiedMaster(actorId)) {
       return true;
     }
-    if (!hasTable(conn, TABLE_AUTHORITY)) {
+    if (!GuildDao.hasTable(conn, TABLE_AUTHORITY)) {
       return defaultManagerAllowed && "MANAGER".equals(actor.grade());
     }
     Integer persistedMask = queryGrantedMask(conn, guildOid, authorityKey);
@@ -249,7 +339,7 @@ public final class L005GuildAuthorityGuard {
 
   public static int cleanupDissolvedGuildAuthority(Connection conn, long guildOid)
       throws SQLException {
-    if (conn == null || guildOid <= 0L || !hasTable(conn, TABLE_AUTHORITY)) {
+    if (conn == null || guildOid <= 0L || !GuildDao.hasTable(conn, TABLE_AUTHORITY)) {
       return 0;
     }
     try (PreparedStatement ps =
@@ -264,45 +354,17 @@ public final class L005GuildAuthorityGuard {
     if (conn == null || actorCharacterId <= 0L) {
       return 0L;
     }
-    if (!hasRequiredCoreTables(conn)) {
-      return 0L;
-    }
-    String sql =
-        "SELECT g.id, COALESCE(g.master_character_id,0), m.grade "
-            + "FROM guild_member m "
-            + "JOIN game_guild g ON g.id=m.guild_id "
-            + "JOIN game_character ch ON ch.id=m.character_id "
-            + "WHERE m.character_id=? AND g.novice=0 AND "
-            + aliveCharacterPredicate(conn, "ch")
-            + " LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, actorCharacterId);
-      try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return 0L;
-        }
-        long guildOid = rs.getLong(1);
-        long masterId = rs.getLong(2);
-        String grade = rs.getString(3);
-        if (!"MASTER".equals(grade) || masterId != actorCharacterId) {
-          return 0L;
-        }
-        if (expectedGuildOid > 0L && guildOid != expectedGuildOid) {
-          return 0L;
-        }
-        return guildOid;
-      }
-    }
+    ActorMembership actor = queryAliveMembership(conn, expectedGuildOid, actorCharacterId);
+    return actor != null && actor.isVerifiedMaster(actorCharacterId) ? actor.guildOid() : 0L;
   }
 
   public static Map<Integer, Integer> loadWhitelistedAuthorityMap(Connection conn, long guildOid)
       throws SQLException {
-    if (conn == null || guildOid <= 0L || !hasTable(conn, TABLE_AUTHORITY)) {
+    if (conn == null || guildOid <= 0L || !GuildDao.hasTable(conn, TABLE_AUTHORITY)) {
       return Map.of();
     }
     TreeMap<Integer, Integer> result = new TreeMap<>();
-    String sql =
-        "SELECT authority_key, granted_mask FROM guild_management_authority WHERE guild_id=?";
+    String sql = "SELECT authority_key, granted_mask FROM guild_management_authority WHERE guild_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, guildOid);
       try (ResultSet rs = ps.executeQuery()) {
@@ -318,27 +380,24 @@ public final class L005GuildAuthorityGuard {
     return Collections.unmodifiableMap(result);
   }
 
-  private static ActorMembership resolveAliveMembership(
-      Connection conn, long guildOid, long actorId) throws SQLException {
+  private static ActorMembership queryAliveMembership(
+      Connection conn, long expectedGuildOid, long actorId) throws SQLException {
     if (!hasRequiredCoreTables(conn)) {
       return null;
     }
-    String sql =
-        "SELECT g.id, COALESCE(g.master_character_id,0), m.grade "
-            + "FROM guild_member m "
-            + "JOIN game_guild g ON g.id=m.guild_id "
-            + "JOIN game_character ch ON ch.id=m.character_id "
-            + "WHERE g.id=? AND m.character_id=? AND g.novice=0 AND "
-            + aliveCharacterPredicate(conn, "ch")
-            + " LIMIT 1";
+    String guildFilter = expectedGuildOid > 0L ? "g.id=? AND " : "";
+    String sql = "SELECT g.id, COALESCE(g.master_character_id,0), m.grade "
+        + "FROM guild_member m JOIN game_guild g ON g.id=m.guild_id "
+        + "JOIN game_character ch ON ch.id=m.character_id WHERE " + guildFilter
+        + "m.character_id=? AND g.novice=0 AND " + aliveCharacterPredicate(conn, "ch") + " LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setLong(1, guildOid);
-      ps.setLong(2, actorId);
+      int idx = 1;
+      if (expectedGuildOid > 0L) {
+        ps.setLong(idx++, expectedGuildOid);
+      }
+      ps.setLong(idx, actorId);
       try (ResultSet rs = ps.executeQuery()) {
-        if (!rs.next()) {
-          return null;
-        }
-        return new ActorMembership(rs.getLong(1), rs.getLong(2), rs.getString(3));
+        return rs.next() ? new ActorMembership(rs.getLong(1), rs.getLong(2), rs.getString(3)) : null;
       }
     }
   }
@@ -398,30 +457,34 @@ public final class L005GuildAuthorityGuard {
   }
 
   private static boolean hasRequiredCoreTables(Connection conn) throws SQLException {
-    return hasTable(conn, "game_guild")
-        && hasTable(conn, "guild_member")
-        && hasTable(conn, "game_character");
+    return GuildDao.hasTable(conn, "game_guild")
+        && GuildDao.hasTable(conn, "guild_member")
+        && GuildDao.hasTable(conn, "game_character");
   }
 
-  private static boolean hasTable(Connection conn, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
+  static String aliveCharacterPredicate(Connection conn, String alias) throws SQLException {
+    return hasCharacterDeleteAtColumn(conn)
+        ? "(" + alias + ".delete_at IS NULL OR trim(" + alias + ".delete_at) = '')"
+        : "1=1";
+  }
+
+  private static boolean hasCharacterDeleteAtColumn(Connection conn) throws SQLException {
+    String url = conn.getMetaData().getURL();
+    boolean cacheable = url != null && !url.isBlank() && !url.contains(":memory:");
+    if (cacheable && Boolean.TRUE.equals(DELETE_AT_COLUMN_CACHE.get(url))) {
+      return true;
     }
-  }
-
-  private static String aliveCharacterPredicate(Connection conn, String alias) throws SQLException {
     try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(game_character)");
         ResultSet rs = ps.executeQuery()) {
       while (rs.next()) {
         if ("delete_at".equalsIgnoreCase(rs.getString("name"))) {
-          return "(" + alias + ".delete_at IS NULL OR trim(" + alias + ".delete_at) = '')";
+          if (cacheable) {
+            DELETE_AT_COLUMN_CACHE.put(url, Boolean.TRUE);
+          }
+          return true;
         }
       }
-      return "1=1";
     }
+    return false;
   }
 }
