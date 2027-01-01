@@ -566,7 +566,8 @@ final class PartyState {
       var entry = it.next();
       int charId = entry.getKey();
       Session active = findSessionByCharId(charId);
-      if (charId != skipAutoReconcileCharId && active != null) {
+      if (charId != skipAutoReconcileCharId && active != null
+          && (runEnded || nowMs >= entry.getValue())) {
         it.remove();
         dungeonSync.markMemberReconnected(p.serial, charId);
         MutableMember member = p.members.get(charId);

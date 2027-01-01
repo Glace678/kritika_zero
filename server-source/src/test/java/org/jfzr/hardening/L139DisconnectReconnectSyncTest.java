@@ -400,12 +400,63 @@ public final class L139DisconnectReconnectSyncTest {
     return null;
   }
 
+  /** P16: tickMaintenance between relogin and tryRejoinActiveRun preserves grace reconnect slot. */
+  private static void testP16TickMaintenancePreservesGraceReconnectSlot() {
+    Harness h = createActiveRunHarness();
+
+    closeSession(h.sessions, h.bob);
+    h.parties.onDisconnect(h.bob);
+    check(h.parties.dungeonSync().disconnectedMembers(h.serial).containsKey(2),
+        "Bob recorded in disconnectedMembers before relogin");
+
+    h.clockMs.addAndGet(5_000L);
+    h.clockNs.addAndGet(5_000_000_000L);
+    Session bobNew = makeSession(h.sessions, 2, 502, "Bob", "DungeonA");
+    bobNew.dungeonRunId(h.runId);
+    bobNew.villageEntry(false);
+
+    h.parties.tickMaintenance();
+
+    var rejoin = h.parties.tryRejoinActiveRun(bobNew);
+    check(rejoin.rejoined() && rejoin.party() != null,
+        "tryRejoinActiveRun must succeed after intervening tickMaintenance within grace period");
+    MemberSnapshot bobAfterRejoin = findMember(rejoin.party(), 2);
+    check(bobAfterRejoin != null && bobAfterRejoin.actorSerial() == 502,
+        "Bob actorSerial must refresh to new session value 502");
+    check(h.parties.dungeonSync().disconnectedMembers(h.serial).isEmpty(),
+        "disconnectedMembers cleared after successful rejoin");
+  }
+
+  /** P17: After run completion, hasWorkForObserver detects remaining disconnected ghost and tickMaintenance purges it. */
+  private static void testP17ObserverSchedulesAndPurgesPostRunDisconnectedGhost() {
+    Harness h = createActiveRunHarness();
+
+    closeSession(h.sessions, h.bob);
+    h.parties.onDisconnect(h.bob);
+    check(h.parties.dungeonSync().disconnectedMembers(h.serial).containsKey(2),
+        "Bob recorded in disconnectedMembers during active run");
+
+    h.parties.completePartyRun(h.serial);
+    check(!h.parties.dungeonSync().hasActiveRun(h.serial),
+        "active run cleared after completePartyRun");
+    check(h.parties.hasWorkForObserver(),
+        "hasWorkForObserver must return true when post-run disconnected ghost remains");
+
+    h.parties.tickMaintenance();
+    check(Set.of(1).equals(h.parties.memberIdsOf(1)),
+        "tickMaintenance must purge disconnected Bob leaving only Alice [1]");
+    check(!h.parties.hasWorkForObserver(),
+        "hasWorkForObserver returns false once post-run disconnected ghost is cleared");
+  }
+
   public static void main(String[] args) throws Exception {
     testP07AllMembersDisconnectedFiresAbortCallback();
     testP08RemoveMemberFromActiveRunCleansInDungeonAndCompletes();
     testP09RefreshReconnectedClearsDisconnectedMembers();
     testP10TryRejoinSyncsActorSerial();
+    testP16TickMaintenancePreservesGraceReconnectSlot();
+    testP17ObserverSchedulesAndPurgesPostRunDisconnectedGhost();
     testConcurrent1000OpsZeroGhostsZeroOverlaps();
-    System.out.println("PASS: L139DisconnectReconnectSyncTest (P07-P10 + 1000-op stress)");
+    System.out.println("PASS: L139DisconnectReconnectSyncTest (P07-P10, P16-P17 + 1000-op stress)");
   }
 }
