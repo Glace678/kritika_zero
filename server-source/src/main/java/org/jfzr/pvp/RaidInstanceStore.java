@@ -510,11 +510,14 @@ final class RaidInstanceStore {
   static boolean failRaidByLeader(Connection conn, int raidSerial, int actorId, long now)
       throws SQLException {
     String sql = "UPDATE raid_instance SET state='FAILED', is_recruit=0, updated_at=? "
-        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS')";
+        + "WHERE raid_serial=? AND leader_id=? AND state IN ('RECRUITING','IN_PROGRESS') "
+        + "AND EXISTS (SELECT 1 FROM raid_member m "
+        + "WHERE m.raid_serial=raid_instance.raid_serial AND m.character_id=?)";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, now);
       ps.setInt(2, raidSerial);
       ps.setInt(3, actorId);
+      ps.setInt(4, actorId);
       if (ps.executeUpdate() != 1) {
         return false;
       }
