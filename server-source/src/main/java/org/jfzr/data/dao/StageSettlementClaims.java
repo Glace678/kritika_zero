@@ -186,9 +186,10 @@ final class StageSettlementClaims {
       return;
     }
     String sql = "INSERT OR REPLACE INTO equipment_instance_status(instance_id,kind,status_key,value,source)"
-        + " VALUES(?,'STATUS',?,?,'stage-settlement')";
+        + " VALUES(?,'STATUS',?,?,?)";
     try (var status = db.prepareStatement(sql)) {
       status.setLong(1, item);
+      status.setString(4, MonsterLootDao.Item.DEFAULT_STATUS_SOURCE);
       for (var entry : reward.statuses().entrySet()) {
         status.setString(2, entry.getKey());
         status.setDouble(3, entry.getValue());

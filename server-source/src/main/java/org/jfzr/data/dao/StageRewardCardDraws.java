@@ -202,8 +202,10 @@ final class StageRewardCardDraws {
         level = result.getInt(2);
       }
     }
-    Map<String, Double> statuses = randomType
-        ? templateStatuses(db, item, level + gradeBonus(db, grade)) : Map.of();
+    boolean identifiedRandom =
+        randomType && MonsterLootEquipment.isIdentifiedRandomEquipment(db, item, level);
+    Map<String, Double> statuses =
+        identifiedRandom ? templateStatuses(db, item, level + gradeBonus(db, grade)) : Map.of();
     return new StageSettlementDao.Reward("ITEM", item, 1, 0L, grade, level, row, rewardType, null, statuses);
   }
 

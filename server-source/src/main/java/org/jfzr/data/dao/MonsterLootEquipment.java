@@ -372,6 +372,11 @@ final class MonsterLootEquipment {
     }
   }
 
+  static boolean isIdentifiedRandomEquipment(
+      Connection connection, String itemId, int fallbackLevel) throws SQLException {
+    return readEquipmentMeta(connection, itemId, "", fallbackLevel).identified();
+  }
+
   static EquipmentMeta readEquipmentMeta(
       Connection connection, String itemId, String fallbackPart, int fallbackLevel)
       throws SQLException {

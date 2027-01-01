@@ -61,13 +61,13 @@ public final class StageSettlementCardDrawRegression {
         "INSERT INTO equipment_level_status VALUES('attack',12,3.5)",
         "CREATE TABLE ItemInfo(row_id INTEGER PRIMARY KEY,Id TEXT,Grade TEXT,ItemLevel INT,src_file TEXT,"
             + "EquipInfo_EquipPart TEXT,NoDropFromStageClear TEXT,EquipInfo_IsTemplateItem TEXT,"
-            + "EquipInfo_EquipCategory TEXT)",
-        "INSERT INTO ItemInfo VALUES(1,'MissionStone','Common',10,'','None','','','')",
-        "INSERT INTO ItemInfo VALUES(2,'TemplateA','Rare',10,'Item/Equipment_Random.xml','Hand','','true','')",
-        "INSERT INTO ItemInfo VALUES(3,'TemplateB','Rare',10,'Item/Equipment_Random.xml','Hand','','true','')",
-        "INSERT INTO ItemInfo VALUES(4,'UniqueA','Rare',10,'','Hand','','','')",
-        "INSERT INTO ItemInfo VALUES(5,'UniqueB','Rare',10,'','Hand','','','')",
-        "INSERT INTO ItemInfo VALUES(6,'Disabled','Rare',10,'','Hand','true','','')",
+            + "EquipInfo_EquipCategory TEXT,EquipInfo_Identified TEXT)",
+        "INSERT INTO ItemInfo VALUES(1,'MissionStone','Common',10,'','None','','','','')",
+        "INSERT INTO ItemInfo VALUES(2,'TemplateA','Rare',10,'Item/Equipment_Random.xml','Hand','','true','','true')",
+        "INSERT INTO ItemInfo VALUES(3,'TemplateB','Rare',10,'Item/Equipment_Random.xml','Hand','','true','','true')",
+        "INSERT INTO ItemInfo VALUES(4,'UniqueA','Rare',10,'','Hand','','','','')",
+        "INSERT INTO ItemInfo VALUES(5,'UniqueB','Rare',10,'','Hand','','','','')",
+        "INSERT INTO ItemInfo VALUES(6,'Disabled','Rare',10,'','Hand','true','','','')",
         "INSERT INTO stage_settlement_template_status VALUES('TemplateA','attack',2),('TemplateB','attack',3)");
     try (var statement = db.createStatement()) {
       for (String command : sql) {
