@@ -99,7 +99,7 @@ public final class L006TournamentGuardService {
       return rejectCancel(PvpMatchService.TOURN_NONE, "SEASON_CROWNED");
     }
     String phase = L006TournamentStore.loadSchedulePhase(conn, seasonId);
-    if (!PHASE_REGISTRATION.equals(phase)) {
+    if (phase != null && !PHASE_REGISTRATION.equals(phase)) {
       EntryRow cur = L006TournamentStore.loadEntry(conn, seasonId, characterId);
       String state = cur == null ? PvpMatchService.TOURN_NONE : cur.state();
       return rejectCancel(state, "PHASE_LOCKED");
@@ -108,6 +108,9 @@ public final class L006TournamentGuardService {
     if (entry == null || !PvpMatchService.TOURN_REGISTERED.equals(entry.state())) {
       String state = entry == null ? PvpMatchService.TOURN_NONE : entry.state();
       return rejectCancel(state, "ENTRY_STATE_LOCKED");
+    }
+    if (entry.prelimWins() > 0 || entry.prelimLosses() > 0) {
+      return rejectCancel(entry.state(), "PRELIM_ALREADY_PLAYED");
     }
     if (entry.roomSerial() != 0) {
       return rejectCancel(entry.state(), "IN_ACTIVE_ROOM");

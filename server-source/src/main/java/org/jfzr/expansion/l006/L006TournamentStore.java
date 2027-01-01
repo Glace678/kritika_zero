@@ -21,7 +21,9 @@ final class L006TournamentStore {
           + "winner_name TEXT NOT NULL CHECK(length(winner_name) > 0), "
           + "crowned_at INTEGER NOT NULL)";
 
-  record EntryRow(int seasonId, int characterId, String playerName, String state, int roomSerial) {}
+  record EntryRow(
+      int seasonId, int characterId, String playerName, String state,
+      int roomSerial, int prelimWins, int prelimLosses) {}
 
   record RoomRow(int roomSerial, String mode, String state) {}
 
@@ -66,8 +68,12 @@ final class L006TournamentStore {
     if (!hasTable(conn, "pvp_tournament_entry")) {
       return null;
     }
-    String sql = "SELECT season_id, character_id, player_name, state, room_serial "
-        + "FROM pvp_tournament_entry WHERE season_id=? AND character_id=?";
+    boolean hasPrelimCols = hasPrelimRecordColumns(conn);
+    String sql = hasPrelimCols
+        ? "SELECT season_id, character_id, player_name, state, room_serial, "
+            + "prelim_wins, prelim_losses FROM pvp_tournament_entry WHERE season_id=? AND character_id=?"
+        : "SELECT season_id, character_id, player_name, state, room_serial "
+            + "FROM pvp_tournament_entry WHERE season_id=? AND character_id=?";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setInt(1, seasonId);
       ps.setInt(2, characterId);
@@ -75,10 +81,30 @@ final class L006TournamentStore {
         if (!rs.next()) {
           return null;
         }
+        int prelimWins = hasPrelimCols ? rs.getInt(6) : 0;
+        int prelimLosses = hasPrelimCols ? rs.getInt(7) : 0;
         return new EntryRow(
-            rs.getInt(1), rs.getInt(2), rs.getString(3), rs.getString(4), rs.getInt(5));
+            rs.getInt(1), rs.getInt(2), rs.getString(3), rs.getString(4),
+            rs.getInt(5), prelimWins, prelimLosses);
       }
     }
+  }
+
+  private static boolean hasPrelimRecordColumns(Connection conn) throws SQLException {
+    boolean hasWins = false;
+    boolean hasLosses = false;
+    try (Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery("PRAGMA table_info(pvp_tournament_entry)")) {
+      while (rs.next()) {
+        String col = rs.getString("name");
+        if ("prelim_wins".equalsIgnoreCase(col)) {
+          hasWins = true;
+        } else if ("prelim_losses".equalsIgnoreCase(col)) {
+          hasLosses = true;
+        }
+      }
+    }
+    return hasWins && hasLosses;
   }
 
   static boolean hasActiveTournamentMatch(Connection conn, int seasonId, int characterId)
@@ -117,8 +143,12 @@ final class L006TournamentStore {
 
   static boolean cancelRegisteredEntry(
       Connection conn, int seasonId, int characterId, long nowMs) throws SQLException {
-    String sql = "UPDATE pvp_tournament_entry SET state='CANCELLED', room_serial=0, updated_at=? "
-        + "WHERE season_id=? AND character_id=? AND state='REGISTERED' AND room_serial=0";
+    String sql = hasPrelimRecordColumns(conn)
+        ? "UPDATE pvp_tournament_entry SET state='CANCELLED', room_serial=0, updated_at=? "
+            + "WHERE season_id=? AND character_id=? AND state='REGISTERED' AND room_serial=0 "
+            + "AND prelim_wins=0 AND prelim_losses=0"
+        : "UPDATE pvp_tournament_entry SET state='CANCELLED', room_serial=0, updated_at=? "
+            + "WHERE season_id=? AND character_id=? AND state='REGISTERED' AND room_serial=0";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, nowMs);
       ps.setInt(2, seasonId);
@@ -266,7 +296,8 @@ final class L006TournamentStore {
 
   private static List<EntryRow> findUnpairedFinalists(Connection conn, int seasonId, int round)
       throws SQLException {
-    String sql = "SELECT e.season_id, e.character_id, e.player_name, e.state, e.room_serial "
+    String sql = "SELECT e.season_id, e.character_id, e.player_name, e.state, e.room_serial, "
+        + "e.prelim_wins, e.prelim_losses "
         + "FROM pvp_tournament_entry e WHERE e.season_id=? AND e.state='QUALIFIED_FINALS' "
         + "AND e.finals_round=? AND NOT EXISTS ("
         + "SELECT 1 FROM pvp_tournament_match m WHERE m.season_id=e.season_id AND m.round_number=? "
@@ -280,7 +311,8 @@ final class L006TournamentStore {
       try (ResultSet rs = ps.executeQuery()) {
         while (rs.next()) {
           rows.add(new EntryRow(
-              rs.getInt(1), rs.getInt(2), rs.getString(3), rs.getString(4), rs.getInt(5)));
+              rs.getInt(1), rs.getInt(2), rs.getString(3), rs.getString(4),
+              rs.getInt(5), rs.getInt(6), rs.getInt(7)));
         }
       }
     }

@@ -51,6 +51,8 @@ public final class L006WireCodec {
 
   public record TournamentCancelReply(boolean isCancel) {}
 
+  public record CancelApplyTournamentReply(int result) {}
+
   public record DynamicAwaitingReply(String accountId, String playerId, boolean isPvpAwaiting) {}
 
   public record AutoBattleChannel(String channelId, String channelStatus) {}
@@ -89,6 +91,7 @@ public final class L006WireCodec {
     return switch (c2sOpcode) {
       case L006Opcodes.C2S_GET_PVP_TOURNAMENT_FINAL_PLAYER_IDS,
           L006Opcodes.C2S_GET_PVP_TOURNAMENT_WINNER,
+          L006Opcodes.OP_CANCEL_APPLY_TOURN,
           L006Opcodes.C2S_GET_AUTO_BATTLE_CHANNEL_LIST ->
           decodeEmptyRequest(body);
       case L006Opcodes.C2S_UPDATE_PVP_TOURNAMENT_CANCEL ->
@@ -172,6 +175,24 @@ public final class L006WireCodec {
     }
     requireConsumed(reader, L006Opcodes.S2C_UPDATE_PVP_TOURNAMENT_CANCEL);
     return new TournamentCancelReply(flag == 1);
+  }
+
+  // ==================== 0x371D CancelApplyPvpTournament ====================
+
+  public static Packet encodeCancelApplyTournament(int resultCode) {
+    PacketWriter writer = new PacketWriter();
+    writer.u32(resultCode & 0xFFFFFFFFL);
+    return new Packet(L006Opcodes.S2C_CANCEL_APPLY_PVP_TOURNAMENT, writer.toByteArray());
+  }
+
+  public static CancelApplyTournamentReply decodeCancelApplyTournament(byte[] body) {
+    PacketReader reader = new PacketReader(requireBody(body));
+    if (reader.remaining() != 4) {
+      throw new IllegalArgumentException(
+          "Invalid 0x371D CancelApplyPvpTournament body length: " + reader.remaining());
+    }
+    int result = (int) reader.u32();
+    return new CancelApplyTournamentReply(result);
   }
 
   // ==================== 0x3D6C PartialListPlayersDynamicInfo ====================

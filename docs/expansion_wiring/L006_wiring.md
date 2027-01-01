@@ -276,24 +276,30 @@ CREATE TABLE IF NOT EXISTS l006_tourn_crown_lock (
 
 ## 3. 核心路由接入点（集成阶段按需挂载）
 
-### 3.1 `PvpPacketHandler.java` — 拦截 `0x65F4` (`OP_TOURN_UPDATE_CANCEL`) 并下发 S2C `0x2BB2`
+### 3.1 `PvpPacketHandler.java` — 拦截 `0x65F4` (`OP_TOURN_UPDATE_CANCEL`) 与 `0x6F63` (`OP_CANCEL_APPLY_TOURN`)
 
-定位 `PvpPacketHandler.handleTournamentOps` (原 L421-425)：将 `OP_TOURN_UPDATE_CANCEL (0x65F4)` 与 `OP_CANCEL_APPLY_TOURN (0x6F63)` 拆分：
+`0x65F4` 与 `0x6F63` 已统一收口至 `L006Opcodes.SUPPORTED_C2S` 与 `L006PacketDispatcher`，二者共享 `L006TournamentGuardService.handleUpdateCancel(...)` 的同一套原子取消守卫（含冠军锁、阶段锁、无排期默认赛季 `phase == null` 报名态对齐、活跃房/对局锁以及 `prelim_wins == 0 && prelim_losses == 0` 预赛战绩防洗白校验）：
+
+- `0x65F4`（`UpdatePvpTournamentCancel`）：`IsCancel=true` 走 `L006TournamentGuardService.handleUpdateCancel` 并回包 S2C `0x2BB2`（1 字节 `bool8 IsCancel`）；`IsCancel=false` 保持只读查询分支，不被取消守卫误拦截。
+- `0x6F63`（`OP_CANCEL_APPLY_TOURN` / `CancelApplyPvpTournament`）：由 `L006PacketDispatcher` 路由至 `L006TournamentGuardService.handleUpdateCancel`（等同 `isCancel=true`），按原版协议回包 S2C `0x371D`（`14109`, `Result|i32`, `0` = 成功，非 `0` = 拒绝）。
+
+若在 `PvpPacketHandler.handleTournamentOps` (原 L421-428) 内直连而非经 `L006PacketDispatcher` 前置分发，可直接按如下方式委派：
 
 ```java
-if (op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
+if (op == PvpMatchService.OP_CANCEL_APPLY_TOURN || op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
   var res = L006TournamentGuardService.handleUpdateCancel(
       dao, season, characterId, System.currentTimeMillis());
   overrides.put("Result", res.resultCode());
-  overrides.put("IsCancel", res.cancelled());
-  // 将 res.s2cPacket() (0x2BB2, 1-byte bool8 IsCancel) 推送至客户端 Session
+  if (op == PvpMatchService.OP_TOURN_UPDATE_CANCEL) {
+    overrides.put("IsCancel", res.cancelled());
+  }
   return true;
 }
 ```
 
-协议对照（源自 `native_structured_schema.xml` L70 与 `opcodes.csv` L299）：
-- Opcode: `0x2BB2` (`11186`, `Apple::Protocol::FromServer::PvpSystem::UpdatePvpTournamentCancel`)
-- Payload: 1 字节 `bool8` (`IsCancel`: `1` = 允许取消，`0` = 拒绝取消)
+协议对照（源自 `native_structured_schema.xml` L70、`opcodes.csv` 与 `p12_wire_schemas.tsv`）：
+- `0x65F4 -> 0x2BB2` (`11186`, `Apple::Protocol::FromServer::PvpSystem::UpdatePvpTournamentCancel`)：1 字节 `bool8` (`IsCancel`: `1` = 允许取消，`0` = 拒绝取消)
+- `0x6F63 -> 0x371D` (`14109`, `Apple::Protocol::FromServer::PvpSystem::CancelApplyPvpTournament`)：4 字节小端 `i32` (`Result`: `0` = 成功，非 `0` = 拒绝)
 
 ### 3.2 `PvpMatchService.java` — 决赛 `WAITING`/`PLAYING` 离房/断线自动弃权推进
 
@@ -339,7 +345,7 @@ java -Xmx256m \
 
 # L006 协议分发器次日 2 行接线清单
 
-本清单用于在 200 路全并发合入后的次日集成窗口，以**最小 2 行路由代码 + 6 行协议表补录**一键启用 L006 的 5 条目标 C2S 协议（`0x2F1A`、`0x658E`、`0x65F4`、`0x6DB9`、`0xF9C3`）全闭环。
+本清单用于在 200 路全并发合入后的次日集成窗口，以**最小 2 行路由代码 + 协议表补录**一键启用 L006 的 6 条目标 C2S 协议（`0x2F1A`、`0x658E`、`0x65F4`、`0x6F63`、`0x6DB9`、`0xF9C3`）全闭环。
 
 ## 1. 独立模块清单（已就绪，零冲突）
 
@@ -405,6 +411,7 @@ java -Xmx256m \
 | `0x2F1A` (`12058`) | `PvpSystem::GetPvpTournamentFinalPlayerIds` | `0x8515` (`34069`) | `PvpSystem::GetPvpTournamentFinalPlayerIds` | `PrevFinalPlayerIds` (`struct_hdr` `32084\|45978`) + `key` (`wstring`) + `value` (`wstring`) |
 | `0x658E` (`25998`) | `PvpSystem::GetPvpTournamentWinner` | `0x9758` (`38744`) | `PvpSystem::GetPvpTournamentWinner` | `WinnerPlayerId` (`wstring`) |
 | `0x65F4` (`26100`) | `PvpSystem::UpdatePvpTournamentCancel` | `0x2BB2` (`11186`) | `PvpSystem::UpdatePvpTournamentCancel` | `IsCancel` (`bool` / `u8` 0\|1) |
+| `0x6F63` (`28515`) | `PvpSystem::CancelApplyPvpTournament` | `0x371D` (`14109`) | `PvpSystem::CancelApplyPvpTournament` | `Result` (`i32`, `0`=成功, 非`0`=拒绝；已含 `p12_wire_schemas.tsv` L430) |
 | `0x6DB9` (`28089`) | `PvpSystem::RequestSetPvpAwaiting` | `0x3D6C` (`15724`) | `PartialListPlayersDynamicInfo` | `AccountId` + `PlayerId` + `DynamicInfo.IsPvpAwaiting` (`bool8`) |
 | `0xF9C3` (`63939`) | `AutoBattleSystem::GetAutoBattleChannelList` | `0xDB71` (`56177`) | `AutoBattleSystem::GetAutoBattleChannels` | `Channels` (`array` `14449\|14652`, 元素为 `item_N` + `45978` + `wstring` + `wstring`) |
 

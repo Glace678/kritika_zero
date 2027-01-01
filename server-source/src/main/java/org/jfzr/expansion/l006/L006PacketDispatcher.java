@@ -99,6 +99,8 @@ public final class L006PacketDispatcher {
           handleTournamentWinner(stateDao, clientSession, packet);
       case L006Opcodes.C2S_UPDATE_PVP_TOURNAMENT_CANCEL ->
           handleTournamentCancel(stateDao, clientSession, (TournamentCancelRequest) decodedRequest);
+      case L006Opcodes.OP_CANCEL_APPLY_TOURN ->
+          handleCancelApplyTournament(stateDao, clientSession);
       case L006Opcodes.C2S_REQUEST_SET_PVP_AWAITING ->
           handleSetPvpAwaiting(
               stateDao, clientSession, packet, (SetPvpAwaitingRequest) decodedRequest);
@@ -131,15 +133,32 @@ public final class L006PacketDispatcher {
       P12WaveStateDao stateDao, Session clientSession, TournamentCancelRequest request) {
     int characterId = Math.max(0, clientSession.characterId());
     int seasonId = PvpMatchService.activeSeasonId(stateDao);
-    boolean isCancel = false;
-    if (request.cancel() && characterId > 0) {
-      PvpMatchService.TournamentOpResult result =
-          PvpMatchService.cancelApplyTournament(stateDao, seasonId, characterId);
-      isCancel = result.success();
-    } else if (!request.cancel()) {
-      isCancel = isTournamentCancelledReadOnly(stateDao, seasonId);
+    if (!request.cancel()) {
+      boolean isCancel = isTournamentCancelledReadOnly(stateDao, seasonId);
+      return L006WireCodec.encodeTournamentCancel(isCancel);
     }
-    return L006WireCodec.encodeTournamentCancel(isCancel);
+    if (characterId <= 0) {
+      return L006WireCodec.encodeTournamentCancel(false);
+    }
+    L006TournamentGuardService.UpdateCancelResult result =
+        L006TournamentGuardService.handleUpdateCancel(
+            stateDao, seasonId, characterId, System.currentTimeMillis());
+    return result.s2cPacket() != null
+        ? result.s2cPacket()
+        : L006WireCodec.encodeTournamentCancel(result.cancelled());
+  }
+
+  private static Packet handleCancelApplyTournament(
+      P12WaveStateDao stateDao, Session clientSession) {
+    int characterId = Math.max(0, clientSession.characterId());
+    int seasonId = PvpMatchService.activeSeasonId(stateDao);
+    if (characterId <= 0) {
+      return L006WireCodec.encodeCancelApplyTournament(1);
+    }
+    L006TournamentGuardService.UpdateCancelResult result =
+        L006TournamentGuardService.handleUpdateCancel(
+            stateDao, seasonId, characterId, System.currentTimeMillis());
+    return L006WireCodec.encodeCancelApplyTournament(result.resultCode());
   }
 
   private static Packet handleSetPvpAwaiting(
