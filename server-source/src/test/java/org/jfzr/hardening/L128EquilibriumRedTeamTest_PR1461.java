@@ -227,7 +227,10 @@ public final class L128EquilibriumRedTeamTest_PR1461 {
 
     private static void testCareerCapAndInputGuards() {
         CareerInputs inputs = buildValidCareerInputs(1);
-        EconomyPlan.Plan plan = EconomyPlan.solve(inputs, 8, 100);
+        fails(IllegalArgumentException.class,
+            () -> EconomyPlan.solve(inputs, 8, 100),
+            "EconomyPlan.solve 必须拒绝越界 configuredOwnBias=100");
+        EconomyPlan.Plan plan = EconomyPlan.solve(inputs, 8, 80);
 
         fails(IllegalArgumentException.class,
             () -> CareerMonteCarlo.run(inputs, plan, CareerMonteCarlo.MAX_CAREERS + 2, 1L),
@@ -249,25 +252,44 @@ public final class L128EquilibriumRedTeamTest_PR1461 {
             "CareerMonteCarlo.run 必须拒绝 null plan");
     }
 
-    private static void testZeroInflowDenominatorGuard() {
+    private static void testZeroInflowDenominatorGuard() throws Exception {
         CareerInputs inputs = buildValidCareerInputs(1);
-        EconomyPlan.Plan validPlan = EconomyPlan.solve(inputs, 8, 100);
-        List<EconomyPlan.Band> poisonedBands = new ArrayList<>(validPlan.bands());
-        EconomyPlan.Band first = poisonedBands.get(0);
-        poisonedBands.set(0, new EconomyPlan.Band(
-            first.anchor(), 0.0, first.shop(), first.enhance(), first.repair(), first.dropRate(), first.lootPity()));
-        EconomyPlan.Plan zeroInflowPlan = new EconomyPlan.Plan(
-            List.copyOf(poisonedBands), validPlan.certificate(), validPlan.audit(),
-            validPlan.seconds(), validPlan.tailRiskCuts());
+        EconomyPlan.Plan validPlan = EconomyPlan.solve(inputs, 8, 80);
+        EconomyPlan.Band first = validPlan.bands().get(0);
+        fails(IllegalArgumentException.class,
+            () -> new EconomyPlan.Band(
+                first.anchor(), 0.0, first.shop(), first.enhance(), first.repair(), first.dropRate(), first.lootPity()),
+            "EconomyPlan.Band 紧凑构造器必须拒绝 0 inflow");
 
-        fails(IllegalStateException.class,
-            () -> CareerMonteCarlo.run(inputs, zeroInflowPlan, 4, 0x590CCD7L),
+        Class<?> samplesClass = Class.forName("org.jfzr.balance.equilibrium.CareerMonteCarlo$BandSamples");
+        Constructor<?> samplesCtor = samplesClass.getDeclaredConstructor(EconomyPlan.Band.class);
+        samplesCtor.setAccessible(true);
+        Object samples = samplesCtor.newInstance(first);
+
+        Class<?> outcomeClass = Class.forName("org.jfzr.balance.equilibrium.CareerMonteCarlo$GearOutcome");
+        Constructor<?> outcomeCtor = outcomeClass.getDeclaredConstructor(int.class, int.class, int.class, int.class);
+        outcomeCtor.setAccessible(true);
+        Object outcome = outcomeCtor.newInstance(1, 1, 1, 1);
+
+        Class<?> ledgerClass = Class.forName("org.jfzr.balance.equilibrium.CareerMonteCarlo$Ledger");
+        Constructor<?> ledgerCtor = ledgerClass.getDeclaredConstructor();
+        ledgerCtor.setAccessible(true);
+        Object zeroLedger = ledgerCtor.newInstance();
+
+        Method addMethod = samplesClass.getDeclaredMethod("add", outcomeClass, outcomeClass, ledgerClass, ledgerClass);
+        addMethod.setAccessible(true);
+        addMethod.invoke(samples, outcome, outcome, zeroLedger, zeroLedger);
+
+        Method resultMethod = samplesClass.getDeclaredMethod("result", double.class);
+        resultMethod.setAccessible(true);
+        failsReflective(IllegalStateException.class,
+            () -> resultMethod.invoke(samples, 0.0),
             "BandSamples.result 遇到 0 流入分母时必须抛出 IllegalStateException 防止 NaN/Infinity");
     }
 
     private static void testTargetOneEndToEndCareerAllFinite() {
         CareerInputs inputs = buildValidCareerInputs(1);
-        EconomyPlan.Plan plan = EconomyPlan.solve(inputs, 8, 100);
+        EconomyPlan.Plan plan = EconomyPlan.solve(inputs, 8, 80);
         CareerMonteCarlo.Report report = CareerMonteCarlo.run(inputs, plan, 200, 0x590CCD7L);
 
         check(report.bands().size() == CareerInputs.BRACKETS, "端到端报告必须包含全部 4 个等级段");
@@ -295,7 +317,7 @@ public final class L128EquilibriumRedTeamTest_PR1461 {
 
     private static void testStochasticCareerRegression() {
         CareerInputs inputs = buildValidCareerInputs(10);
-        EconomyPlan.Plan plan = EconomyPlan.solve(inputs, 8, 100);
+        EconomyPlan.Plan plan = EconomyPlan.solve(inputs, 8, 80);
         CareerMonteCarlo.Report report = CareerMonteCarlo.run(inputs, plan, 2_000, 0x590CCD7L);
 
         check(report.completed() == 2_000 && report.insolvencies() == 0,

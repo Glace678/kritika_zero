@@ -26,11 +26,14 @@ public final class L128EquilibriumRedTeamTest_PR1457 {
     }
 
     private static void testC24NonFiniteReportRejectedByGates() {
-        CareerMonteCarlo.Metric infReduction = new CareerMonteCarlo.Metric(
-            100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, Double.POSITIVE_INFINITY, 2.0);
+        for (double nonFinite : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            fails(IllegalArgumentException.class, () -> new CareerMonteCarlo.Metric(
+                100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, nonFinite, 2.0),
+                "C24: Metric 紧凑构造器必须拒绝非有限 combinedVarianceReduction=" + nonFinite);
+        }
         CareerMonteCarlo.Metric healthy = healthyMetric();
         CareerMonteCarlo.BandMetrics c24Band = new CareerMonteCarlo.BandMetrics(
-            infReduction, healthy, healthy, healthy,
+            healthy, healthy, healthy, healthy,
             4.0, 4.0, 6, 1000.0, 970.0, Double.NaN, 100.0, 0.0, 10.0, 10.0,
             List.of(healthyQuantile()));
         CareerMonteCarlo.Report c24Report = new CareerMonteCarlo.Report(
@@ -72,22 +75,24 @@ public final class L128EquilibriumRedTeamTest_PR1457 {
         CareerMonteCarlo.Report bandReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(nanBandNetShare), 4000.0, 3880.0, 0.03, 10.0);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(bandReport),
+            "validateReportFinite 拒绝 band.netShare=NaN");
         fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(bandReport),
             "拒绝 band.netShare=NaN");
 
-        CareerMonteCarlo.Metric nanAntithetic = new CareerMonteCarlo.Metric(
-            100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, 6.0, Double.NaN);
-        CareerMonteCarlo.Report metricReport = new CareerMonteCarlo.Report(
-            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
-            List.of(healthyBand(nanAntithetic, quantile)), 4000.0, 3880.0, 0.03, 10.0);
-        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(metricReport),
-            "拒绝 Metric.antitheticReduction=NaN");
+        for (double nonFinite : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            fails(IllegalArgumentException.class, () -> new CareerMonteCarlo.Metric(
+                100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, 6.0, nonFinite),
+                "Metric 紧凑构造器必须拒绝非有限 antitheticReduction=" + nonFinite);
+        }
 
         CareerMonteCarlo.Quantile nanCdf = new CareerMonteCarlo.Quantile(
             "gold", 0.95, 100, 100, 100, Double.NaN, 0.0005);
         CareerMonteCarlo.Report quantileReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(healthyBand(healthy, nanCdf)), 4000.0, 3880.0, 0.03, 10.0);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(quantileReport),
+            "validateReportFinite 拒绝 Quantile.adjustedCdfAtReference=NaN");
         fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(quantileReport),
             "拒绝 Quantile.adjustedCdfAtReference=NaN");
     }

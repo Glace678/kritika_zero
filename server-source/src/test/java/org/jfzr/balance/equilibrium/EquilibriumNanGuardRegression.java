@@ -190,29 +190,47 @@ public final class EquilibriumNanGuardRegression {
     private static void testC24CombinedNonFiniteAndWriteRowGuards(CareerMonteCarlo.Metric passingMetric,
                                                                   CareerMonteCarlo.Quantile passingQuantile,
                                                                   CareerMonteCarlo.BandMetrics healthyBand) {
-        CareerMonteCarlo.Metric infReductionMetric = new CareerMonteCarlo.Metric(
-            100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, Double.POSITIVE_INFINITY, 2.0);
+        for (double nonFinite : new double[]{Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            fails(IllegalArgumentException.class, () -> new CareerMonteCarlo.Metric(
+                100.0, 100.0, 100.0, 0.0005, 0.1, 0.04, nonFinite, 2.0),
+                "C24: Metric 紧凑构造器拒绝非有限 combinedVarianceReduction=" + nonFinite);
+        }
+
+        CareerMonteCarlo.Quantile infQuantile = new CareerMonteCarlo.Quantile(
+            "gold", 0.95, 100, 100, 100, Double.POSITIVE_INFINITY, 0.0005);
         CareerMonteCarlo.BandMetrics c24Band = new CareerMonteCarlo.BandMetrics(
-            infReductionMetric, passingMetric, passingMetric, passingMetric,
+            passingMetric, passingMetric, passingMetric, passingMetric,
             4.0, 4.0, 6, 1000.0, 970.0, Double.NaN, 100.0, 0.0, 10.0, 10.0,
-            List.of(passingQuantile));
+            List.of(infQuantile));
         CareerMonteCarlo.Report c24Report = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
             List.of(c24Band), Double.POSITIVE_INFINITY, Double.NaN, 0.03, Double.NaN);
         fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(c24Report),
-            "C24: validateReportFinite 拒绝含 +Infinity 方差缩减比与 NaN 统计字段的 Report");
+            "C24: validateReportFinite 拒绝含非有限 BandMetrics/Quantile/Report 字段的 Report");
         fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(c24Report),
-            "C24: checkPrimaryRun 拒绝含 +Infinity 方差缩减比与 NaN 统计字段的 Report");
+            "C24: checkPrimaryRun 拒绝含非有限 BandMetrics/Quantile/Report 字段的 Report");
 
-        CareerMonteCarlo.BandMetrics infReductionOnlyBand = new CareerMonteCarlo.BandMetrics(
-            infReductionMetric, passingMetric, passingMetric, passingMetric,
-            4.0, 4.0, 6, 1000.0, 970.0, 0.03, 100.0, 0.0, 10.0, 10.0,
+        CareerMonteCarlo.BandMetrics nanBandOnly = new CareerMonteCarlo.BandMetrics(
+            passingMetric, passingMetric, passingMetric, passingMetric,
+            4.0, 4.0, 6, 1000.0, 970.0, Double.NaN, 100.0, 0.0, 10.0, 10.0,
             List.of(passingQuantile));
-        CareerMonteCarlo.Report infReductionOnlyReport = new CareerMonteCarlo.Report(
+        CareerMonteCarlo.Report nanBandOnlyReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
-            List.of(infReductionOnlyBand), 4000.0, 3880.0, 0.03, 10.0);
-        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(infReductionOnlyReport),
-            "checkPrimaryRun 拒绝 combinedVarianceReduction=+Infinity");
+            List.of(nanBandOnly), 4000.0, 3880.0, 0.03, 10.0);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(nanBandOnlyReport),
+            "validateReportFinite 拒绝 BandMetrics.netShare=NaN");
+        fails(IllegalStateException.class, () -> EconomyWorkbench.checkPrimaryRun(nanBandOnlyReport),
+            "checkPrimaryRun 拒绝 BandMetrics.netShare=NaN");
+
+        CareerMonteCarlo.BandMetrics infQuantileOnlyBand = new CareerMonteCarlo.BandMetrics(
+            passingMetric, passingMetric, passingMetric, passingMetric,
+            4.0, 4.0, 6, 1000.0, 970.0, 0.03, 100.0, 0.0, 10.0, 10.0,
+            List.of(infQuantile));
+        CareerMonteCarlo.Report infQuantileOnlyReport = new CareerMonteCarlo.Report(
+            100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
+            List.of(infQuantileOnlyBand), 4000.0, 3880.0, 0.03, 10.0);
+        fails(IllegalStateException.class, () -> EconomyWorkbench.validateReportFinite(infQuantileOnlyReport),
+            "validateReportFinite 拒绝 Quantile.adjustedCdfAtReference=+Infinity");
 
         CareerMonteCarlo.Report nanMeanSinkReport = new CareerMonteCarlo.Report(
             100_000, EconomyWorkbench.PRIMARY_SEED, 100_000, 0, 100_000,
