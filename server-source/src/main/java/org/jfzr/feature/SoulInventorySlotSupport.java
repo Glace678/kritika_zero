@@ -96,6 +96,7 @@ public final class SoulInventorySlotSupport {
     require(targetSlot >= 0 && targetSlot < MAX_SOUL_CAPACITY);
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
+      requireActiveOwner(connection, owner);
       ensureSlotSchema(connection);
       syncMissingSlotsInTxn(connection, owner);
       require(one(connection, "SELECT count(*) FROM SoulInfo WHERE Id=?", kind) > 0);
@@ -138,6 +139,7 @@ public final class SoulInventorySlotSupport {
     require(fromSlot != toSlot);
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
+      requireActiveOwner(connection, owner);
       ensureSlotSchema(connection);
       syncMissingSlotsInTxn(connection, owner);
       long sourceOid = readSlotOid(connection, owner, fromSlot);
@@ -197,6 +199,7 @@ public final class SoulInventorySlotSupport {
     require(owner > 0 && oid > 0);
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
+      requireActiveOwner(connection, owner);
       if (equip) {
         require(
             one(
@@ -236,8 +239,7 @@ public final class SoulInventorySlotSupport {
     }
     try (Connection connection = db.open();
         WriteTxn tx = new WriteTxn(connection)) {
-      ensureSlotSchema(connection);
-      syncMissingSlotsInTxn(connection, owner);
+      requireActiveOwner(connection, owner);
       for (long oid : oids) {
         require(
             exec(
@@ -248,12 +250,11 @@ public final class SoulInventorySlotSupport {
                 == 1);
         deleteSlotIfTracked(connection, owner, oid);
       }
-      exec(
-          connection,
-          "INSERT INTO p9_goods(owner,item,n) VALUES(?,'P9_Essence',?)"
-              + " ON CONFLICT(owner,item) DO UPDATE SET n=n+excluded.n",
-          owner,
-          oids.size());
+      if (one(connection, "SELECT count(*) FROM p9_souls WHERE owner=?", owner)
+          <= MAX_SOUL_CAPACITY) {
+        syncMissingSlotsInTxn(connection, owner);
+      }
+      creditEssenceInTxn(connection, owner, oids.size());
       tx.commit();
       return oids.size();
     }
@@ -379,5 +380,66 @@ public final class SoulInventorySlotSupport {
       }
     }
     return -1;
+  }
+
+  private static void requireActiveOwner(Connection connection, long owner) throws SQLException {
+    if (owner <= 0L) {
+      throw new IllegalArgumentException("Invalid soul owner");
+    }
+    Boolean hasDeleteAt = inspectCharacterDeleteAtColumn(connection);
+    if (hasDeleteAt == null) {
+      return;
+    }
+    String sql =
+        hasDeleteAt
+            ? "SELECT 1 FROM game_character WHERE id=? AND COALESCE(delete_at,'')='' LIMIT 1"
+            : "SELECT 1 FROM game_character WHERE id=? LIMIT 1";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          throw new IllegalArgumentException("Unknown soul owner");
+        }
+      }
+    }
+  }
+
+  private static Boolean inspectCharacterDeleteAtColumn(Connection connection) throws SQLException {
+    boolean tableExists = false;
+    boolean hasDeleteAt = false;
+    try (PreparedStatement ps = connection.prepareStatement("PRAGMA table_info(game_character)");
+        ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        tableExists = true;
+        if ("delete_at".equalsIgnoreCase(rs.getString("name"))) {
+          hasDeleteAt = true;
+        }
+      }
+    }
+    return tableExists ? hasDeleteAt : null;
+  }
+
+  private static void creditEssenceInTxn(Connection connection, long owner, int delta)
+      throws SQLException {
+    long current = readEssenceCount(connection, owner);
+    if (current < 0L || current > (long) Integer.MAX_VALUE - delta) {
+      throw new IllegalArgumentException("P9_Essence exceeded int32 limit");
+    }
+    exec(
+        connection,
+        "INSERT INTO p9_goods(owner,item,n) VALUES(?,'P9_Essence',?)"
+            + " ON CONFLICT(owner,item) DO UPDATE SET n=n+excluded.n",
+        owner,
+        delta);
+  }
+
+  private static long readEssenceCount(Connection connection, long owner) throws SQLException {
+    try (PreparedStatement ps =
+        connection.prepareStatement("SELECT n FROM p9_goods WHERE owner=? AND item='P9_Essence'")) {
+      ps.setLong(1, owner);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
   }
 }
