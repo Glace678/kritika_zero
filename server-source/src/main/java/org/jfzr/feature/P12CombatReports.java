@@ -88,10 +88,11 @@ public final class P12CombatReports {
   private static final int HEAL_PREFIX_BYTES = 13;
   private static final int MAX_GAUGE_STEP = 100;
   private static final int MAX_BATCH_ENTRIES = 256;
+  public static final int MAX_ACTIVE_PROJECTILES = 1024;
   private static final double MAX_REBIRTH_HORIZONTAL_RADIUS = 500.0;
   private static final double MAX_REBIRTH_VERTICAL_DELTA = 300.0;
   private static final float MAX_FLOOR_DURATION_SEC = 600.0F;
-  public static final int MAX_ACTIVE_FLOORS_PER_PLAYER = 8;
+  public static final int MAX_ACTIVE_FLOORS_PER_PLAYER = 64;
   private static final int ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS = 77;
   private static final float MAX_LOCAL_REBIRTH_RADIUS = 150.0F;
   private static final ConcurrentHashMap<String, ActorReportState> STATES = new ConcurrentHashMap<>();
@@ -406,7 +407,7 @@ public final class P12CombatReports {
       long nowMs) {
     switch (opcode) {
       case OP_LOCAL_DEAD -> {
-        if (session == null || session.villageEntry() || !(session.combatPlayerHp() <= 0.0)) {
+        if (!isAuthoritativelyDead(session)) {
           return true;
         }
         state.dead = true;
@@ -416,35 +417,18 @@ public final class P12CombatReports {
         } else if (CombatReportValues.isFiniteVec3(state.lastPosition)) {
           state.deathPosition = state.lastPosition.clone();
         }
-        if (session.playerSerial() > 0) {
+        if (buffs != null && session.playerSerial() > 0) {
           buffs.detachAll(session.playerSerial(), false, nowMs);
           buffs.removeFloorsByOwner(session.playerSerial());
         }
         clearAwakeningAndSpecialAttack(db, session, nowMs);
       }
-      case OP_RENEW_SECTOR -> {
-        state.sectorRenewals++;
-        state.activeProjectiles.clear();
-        if (session != null && session.playerSerial() > 0) {
-          buffs.removeFloorsByOwner(session.playerSerial());
-        }
-        if (db != null) {
-          StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
-        }
-        clearAwakeningAndSpecialAttack(db, session, nowMs);
+      case OP_RENEW_SECTOR -> applyRenewSector(db, session, state, buffs, nowMs);
+      case OP_STAGE_FAIL -> applyStageFail(db, session, state, buffs, nowMs);
+      case OP_UPDATE_DPS -> {
+        state.dpsUpdates++;
+        recordDpsRankingFromUplink(db, body, session, nowMs);
       }
-      case OP_STAGE_FAIL -> {
-        state.stageFailed = true;
-        if (session != null && session.playerSerial() > 0) {
-          buffs.detachAll(session.playerSerial(), false, nowMs);
-          buffs.removeFloorsByOwner(session.playerSerial());
-        }
-        if (db != null) {
-          StageG12LifecycleBridge.onStageEnded(db, session);
-        }
-        clearAwakeningAndSpecialAttack(db, session, nowMs);
-      }
-      case OP_UPDATE_DPS -> state.dpsUpdates++;
 
       case OP_STOP_POPUP_SCORE -> state.popupScoreActive = false;
       case OP_SWITCH_POPUP -> state.popupSwitchOn = true;
@@ -501,7 +485,9 @@ public final class P12CombatReports {
     }
     state.sectorRenewals++;
     state.activeProjectiles.clear();
-    clearOwnerFloors(session, buffs, nowMs);
+    if (buffs != null && session.playerSerial() > 0) {
+      buffs.removeFloorsByOwner(session.playerSerial());
+    }
     if (db != null) {
       StageG12LifecycleBridge.onSectorRenewed(db, session, state.sectorRenewals);
     }
@@ -509,7 +495,7 @@ public final class P12CombatReports {
   }
 
   private static void applyStageFail(
-      Database db, Session session, ActorReportState state, long nowMs) {
+      Database db, Session session, ActorReportState state, BuffTickScheduler buffs, long nowMs) {
     if (!isInActiveDungeon(session)) {
       return;
     }
@@ -518,6 +504,11 @@ public final class P12CombatReports {
       return;
     }
     state.stageFailed = true;
+    state.activeProjectiles.clear();
+    if (buffs != null && session.playerSerial() > 0) {
+      buffs.detachAll(session.playerSerial(), false, nowMs);
+      buffs.removeFloorsByOwner(session.playerSerial());
+    }
     if (db != null) {
       StageG12LifecycleBridge.onStageEnded(db, session);
     }
@@ -673,9 +664,9 @@ public final class P12CombatReports {
       return;
     }
     int targetSerial = (int) reader.u32();
-    boolean detachGlobal = reader.u8() != 0;
+    reader.u8(); // client includeGlobal flag is ignored; global buffs are server-authoritative
     if (isOwnedBySession(session, targetSerial)) {
-      state.buffDetachCount += buffs.detachAll(targetSerial, detachGlobal, nowMs);
+      state.buffDetachCount += buffs.detachAll(targetSerial, false, nowMs);
     } else {
       warnOwnershipMismatch(OP_DETACH_ALL, session.playerSerial(), targetSerial);
     }
@@ -784,7 +775,8 @@ public final class P12CombatReports {
     }
     reader.u32();
     String infoId = CombatReportValues.readWstrStrict(reader);
-    if (infoId == null || reader.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
+    if (infoId == null || infoId.isEmpty() || infoId.length() > 128
+        || reader.remaining() < ADD_FLOOR_TAIL_BYTES_EMPTY_POINTS) {
       return;
     }
     reader.u32();
@@ -799,12 +791,12 @@ public final class P12CombatReports {
     reader.bytes(13);
     float dur = CombatReportValues.readFiniteF32(reader);
     if (!CombatReportValues.isFiniteVec3(pos) || !CombatReportValues.isFiniteVec3(dir)
-        || !Float.isFinite(dur) || dur <= 0.0F) {
+        || !Float.isFinite(dur) || dur <= 0.0F || dur > MAX_FLOOR_DURATION_SEC) {
       return;
     }
-    float clampedDur = Math.min(dur, MAX_FLOOR_DURATION_SEC);
-    long durMs = Math.max(1L, Math.round(clampedDur * 1000.0D));
+    long durMs = Math.max(1L, Math.round(dur * 1000.0D));
     long endMs = nowMs > Long.MAX_VALUE - durMs ? Long.MAX_VALUE - 1L : nowMs + durMs;
+    buffs.activeBuffs(creator, nowMs);
     if (buffs.tryAddFloor(new BuffTickScheduler.FloorEffect(
         creator, serial, infoId, pos[0], pos[1], pos[2], dir[0], dir[1], dir[2], endMs, true))) {
       state.floorOpCount++;
@@ -894,29 +886,24 @@ public final class P12CombatReports {
   private static void applyHeal(
       Database db, HealReport report, Session session, ActorReportState state,
       BiConsumer<Integer, byte[]> emitter) {
-    if (report == null) {
+    if (report == null || report.deltaHp() == 0L) {
       return;
     }
-    if (report.deltaHp() > 0L && state.dead) {
+    if (report.deltaHp() < 0L) {
+      if (session != null && report.serial() == (session.playerSerial() & 0xFFFFFFFFL)) {
+        FairPlayReportBridge.checkHeal(db, session, report.serial(), Long.MAX_VALUE, state.dead);
+      }
+      return;
+    }
+    if (state.dead) {
       FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), true);
-      return;
-    }
-    if (report.deltaHp() <= 0L) {
       return;
     }
     state.healReportCount++;
     if (session == null || report.serial() != (session.playerSerial() & 0xFFFFFFFFL)) {
       return;
     }
-    Signal signal = FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), false);
-    if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
-      return;
-    }
-    double maxHp = session.actorStatusValues().getOrDefault("MaxHp", 0.0);
-    double curHp = session.combatPlayerHp();
-    if (maxHp > 0.0 && curHp > 0.0) {
-      session.combatPlayerHp(Math.min(maxHp, curHp + report.deltaHp()));
-    }
+    FairPlayReportBridge.checkHeal(db, session, report.serial(), report.deltaHp(), false);
   }
 
   private static void applyRebirthPose(
@@ -982,7 +969,7 @@ public final class P12CombatReports {
     }
     PacketReader r = new PacketReader(body);
     int serial = (int) r.u32();
-    if (session != null && session.playerSerial() > 0 && serial != session.playerSerial()) {
+    if (session != null && !isOwnedBySession(session, serial)) {
       return;
     }
     float[] pos = new float[] {
@@ -1013,7 +1000,9 @@ public final class P12CombatReports {
     for (int i = 0; i < count && r.remaining() >= 4; i++) {
       int serial = (int) r.u32();
       if (add) {
-        state.activeProjectiles.add(serial);
+        if (state.activeProjectiles.size() < MAX_ACTIVE_PROJECTILES) {
+          state.activeProjectiles.add(serial);
+        }
       } else {
         state.activeProjectiles.remove(serial);
       }
@@ -1032,38 +1021,27 @@ public final class P12CombatReports {
       return;
     }
     int count = (int) rawCount;
-    state.mpBatchCount += count;
     if (session == null) {
+      state.mpBatchCount += count;
       return;
     }
-    boolean enforce = FairPlayReportBridge.enforceReportsEnabled();
-    long totalPlayerDelta = 0L;
     long totalPlayerPositiveDelta = 0L;
-    boolean hasPlayerEntry = false;
     int playerSerial = session.playerSerial();
     for (int i = 0; i < count; i++) {
       int serial = (int) r.u32();
       int deltaMp = (int) r.u32();
-      if (serial == playerSerial) {
-        totalPlayerDelta += deltaMp;
-        if (deltaMp > 0) {
-          totalPlayerPositiveDelta += deltaMp;
-        }
-        hasPlayerEntry = true;
+      if (serial == playerSerial && deltaMp > 0) {
+        totalPlayerPositiveDelta += deltaMp;
       }
     }
     if (totalPlayerPositiveDelta > 0L) {
       int checkedDelta = (int) Math.min(Integer.MAX_VALUE, totalPlayerPositiveDelta);
       Signal signal = FairPlayReportBridge.checkMpDelta(db, session, playerSerial, checkedDelta);
-      if (!signal.allowedEvent() && enforce) {
+      if (!signal.allowedEvent() && FairPlayReportBridge.enforceReportsEnabled()) {
         return;
       }
     }
-    double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
-    double curMp = session.combatPlayerMp();
-    if (hasPlayerEntry && maxMp > 0.0 && curMp >= 0.0) {
-      session.combatPlayerMp(Math.clamp(curMp + totalPlayerDelta, 0.0, maxMp));
-    }
+    state.mpBatchCount += count;
   }
 
   private static String sessionKey(Session session) {
