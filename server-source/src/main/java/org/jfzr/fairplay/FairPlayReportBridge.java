@@ -11,7 +11,7 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -65,7 +65,8 @@ public final class FairPlayReportBridge {
   private static final long RECOVERY_LONG_WINDOW_MS = 5_000L;
   private static final double MAX_BURST_RECOVERY_RATIO = 0.60;
   private static final double MAX_LONG_RECOVERY_RATIO = 1.00;
-  private static final int MAX_RECOVERY_SAMPLES = 64;
+  private static final long RECOVERY_BUCKET_MS = 100L;
+  private static final int RECOVERY_LONG_BUCKET_COUNT = 51;
   private static final long INITIAL_CAST_ENERGY = 1_000_000_000L;
   private static final MovementConsistencyValidator.Bounds SAFE_BOUNDS =
       new MovementConsistencyValidator.Bounds(
@@ -117,25 +118,57 @@ public final class FairPlayReportBridge {
   private static final double MAX_CONTINUOUS_SLOPE_GAIN_Y = 6.0;
   private static final double MAX_UNSUPPORTED_AIR_HEIGHT = 50.0;
 
-  private record ResourceSample(long atMs, long amount) {}
-
-  private record RecoverySample(long atMs, long amount) {}
-
   private static final class RecoveryWindow {
-    private final ArrayDeque<RecoverySample> samples = new ArrayDeque<>();
+    private final long[] bucketEpochs = new long[RECOVERY_LONG_BUCKET_COUNT];
+    private final long[] bucketAmounts = new long[RECOVERY_LONG_BUCKET_COUNT];
+    private long lastBucketEpoch = -1L;
     private long longTotal;
 
-    void prune(long nowMs) {
-      while (!samples.isEmpty() && nowMs - samples.peekFirst().atMs() > RECOVERY_LONG_WINDOW_MS) {
-        longTotal -= samples.removeFirst().amount();
+    RecoveryWindow() {
+      Arrays.fill(bucketEpochs, -1L);
+    }
+
+    private long clampNowMs(long nowMs) {
+      long clamped = Math.max(0L, nowMs);
+      if (lastBucketEpoch >= 0L) {
+        long floorMs = lastBucketEpoch * RECOVERY_BUCKET_MS;
+        if (clamped < floorMs) {
+          return floorMs;
+        }
       }
+      return clamped;
+    }
+
+    void prune(long nowMs) {
+      long effectiveNowMs = clampNowMs(nowMs);
+      long activeTotal = 0L;
+      for (int i = 0; i < RECOVERY_LONG_BUCKET_COUNT; i++) {
+        long epoch = bucketEpochs[i];
+        if (epoch < 0L) {
+          continue;
+        }
+        long ageMs = effectiveNowMs - epoch * RECOVERY_BUCKET_MS;
+        if (ageMs > RECOVERY_LONG_WINDOW_MS) {
+          bucketEpochs[i] = -1L;
+          bucketAmounts[i] = 0L;
+        } else {
+          activeTotal = saturatingAdd(activeTotal, bucketAmounts[i]);
+        }
+      }
+      longTotal = activeTotal;
     }
 
     long burstSum(long nowMs) {
+      long effectiveNowMs = clampNowMs(nowMs);
       long sum = 0L;
-      for (RecoverySample sample : samples) {
-        if (nowMs - sample.atMs() <= RECOVERY_BURST_WINDOW_MS) {
-          sum = saturatingAdd(sum, sample.amount());
+      for (int i = 0; i < RECOVERY_LONG_BUCKET_COUNT; i++) {
+        long epoch = bucketEpochs[i];
+        if (epoch < 0L) {
+          continue;
+        }
+        long ageMs = effectiveNowMs - epoch * RECOVERY_BUCKET_MS;
+        if (ageMs >= 0L && ageMs <= RECOVERY_BURST_WINDOW_MS) {
+          sum = saturatingAdd(sum, bucketAmounts[i]);
         }
       }
       return sum;
@@ -146,15 +179,28 @@ public final class FairPlayReportBridge {
     }
 
     void clear() {
-      samples.clear();
+      Arrays.fill(bucketEpochs, -1L);
+      Arrays.fill(bucketAmounts, 0L);
+      lastBucketEpoch = -1L;
       longTotal = 0L;
     }
 
     void record(long nowMs, long amount) {
-      if (samples.size() >= MAX_RECOVERY_SAMPLES) {
-        longTotal -= samples.removeFirst().amount();
+      if (amount <= 0L) {
+        return;
       }
-      samples.addLast(new RecoverySample(nowMs, amount));
+      prune(nowMs);
+      long effectiveNowMs = clampNowMs(nowMs);
+      long epoch = effectiveNowMs / RECOVERY_BUCKET_MS;
+      int idx = (int) (epoch % RECOVERY_LONG_BUCKET_COUNT);
+      if (bucketEpochs[idx] != epoch) {
+        bucketEpochs[idx] = epoch;
+        bucketAmounts[idx] = 0L;
+      }
+      bucketAmounts[idx] = saturatingAdd(bucketAmounts[idx], amount);
+      if (epoch > lastBucketEpoch) {
+        lastBucketEpoch = epoch;
+      }
       longTotal = saturatingAdd(longTotal, amount);
     }
   }

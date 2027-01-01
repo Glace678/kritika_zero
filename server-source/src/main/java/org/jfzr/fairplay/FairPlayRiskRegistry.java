@@ -105,22 +105,51 @@ public final class FairPlayRiskRegistry {
     }
     String key = identityKey(account, characterId);
     Bucket bucket = bucketFor(db);
-    synchronized (bucket) {
-      Entry existing = bucket.entries.get(key);
-      if (existing != null) {
-        if (nowMs - existing.lastActiveMs <= idleTtlMs) {
-          existing.lastActiveMs = Math.max(existing.lastActiveMs, nowMs);
-          existing.engine.configure(policy);
-          return existing.engine;
+    while (true) {
+      EvictionCandidate candidate;
+      synchronized (bucket) {
+        Entry existing = bucket.entries.get(key);
+        if (existing != null) {
+          if (nowMs - existing.lastActiveMs <= idleTtlMs) {
+            existing.lastActiveMs = Math.max(existing.lastActiveMs, nowMs);
+            existing.engine.configure(policy);
+            return existing.engine;
+          }
+          bucket.entries.remove(key);
         }
-        bucket.entries.remove(key);
+        evictExpiredAndLowRisk(bucket, nowMs, maxEntries, idleTtlMs);
+        if (bucket.entries.size() < maxEntries) {
+          return createAndInsertEntry(db, bucket, key, policy, nowMs);
+        }
+        candidate = selectLowestRiskCandidate(bucket, nowMs);
+        if (candidate == null) {
+          return createAndInsertEntry(db, bucket, key, policy, nowMs);
+        }
+        if (db.isReadOnlySnapshot() || !candidate.hasPersistableState()) {
+          bucket.entries.remove(candidate.key());
+          continue;
+        }
       }
-      evictExpiredAndOverflow(bucket, nowMs, maxEntries, idleTtlMs);
-      FairPlayEnforcementEngine created = new FairPlayEnforcementEngine(policy);
-      restoreFromStoreIfPresent(db, bucket, key, created);
-      bucket.entries.put(key, new Entry(created, nowMs));
-      return created;
+      persistSnapshot(db, candidate.key(), candidate.snapshot());
+      synchronized (bucket) {
+        if (bucket.entries.get(candidate.key()) == candidate.entry()
+            && bucket.entries.size() >= maxEntries) {
+          bucket.entries.remove(candidate.key());
+        }
+      }
     }
+  }
+
+  private static FairPlayEnforcementEngine createAndInsertEntry(
+      Database db,
+      Bucket bucket,
+      String key,
+      FairPlayEnforcementEngine.Policy policy,
+      long nowMs) {
+    FairPlayEnforcementEngine created = new FairPlayEnforcementEngine(policy);
+    restoreFromStoreIfPresent(db, bucket, key, created);
+    bucket.entries.put(key, new Entry(created, nowMs));
+    return created;
   }
 
   public static boolean reset(Database db, String account, long characterId) {
@@ -270,6 +299,17 @@ public final class FairPlayRiskRegistry {
       return;
     }
     String key = identityKey(account, owner);
+    persistSnapshot(db, key, snap);
+  }
+
+  private static void persistSnapshot(
+      Database db, String key, FairPlayEnforcementEngine.RiskSnapshot snap) {
+    if (db == null || snap == null || db.isReadOnlySnapshot()) {
+      return;
+    }
+    if (snap.score() <= 0.0 && snap.violationTimestamps().isEmpty()) {
+      return;
+    }
     String csv = encodeWindowCsv(snap.violationTimestamps());
     long updatedAt = System.currentTimeMillis();
     try {
@@ -491,7 +531,15 @@ public final class FairPlayRiskRegistry {
     return parsed;
   }
 
-  private static void evictExpiredAndOverflow(
+  private record EvictionCandidate(
+      String key, Entry entry, FairPlayEnforcementEngine.RiskSnapshot snapshot) {
+    boolean hasPersistableState() {
+      return snapshot != null
+          && (snapshot.score() > 0.0 || !snapshot.violationTimestamps().isEmpty());
+    }
+  }
+
+  private static void evictExpiredAndLowRisk(
       Bucket bucket, long nowMs, int maxEntries, long idleTtlMs) {
     evictExpired(bucket, nowMs, idleTtlMs);
     if (bucket.entries.size() < maxEntries) {
@@ -502,10 +550,6 @@ public final class FairPlayRiskRegistry {
       return;
     }
     evictLowRisk(bucket, nowMs, maxEntries, false);
-    if (bucket.entries.size() < maxEntries) {
-      return;
-    }
-    evictLowestScore(bucket, nowMs, maxEntries);
   }
 
   private static void evictExpired(Bucket bucket, long nowMs, long idleTtlMs) {
@@ -518,23 +562,6 @@ public final class FairPlayRiskRegistry {
         break;
       }
     }
-  }
-
-  private static String selectOverflowVictim(Bucket bucket, long nowMs) {
-    String victimKey = null;
-    double lowestScore = Double.POSITIVE_INFINITY;
-    for (var item : bucket.entries.entrySet()) {
-      FairPlayEnforcementEngine engine = item.getValue().engine;
-      if (!engine.hasActiveRisk(nowMs)) {
-        return item.getKey();
-      }
-      double riskScore = engine.currentRiskScore(nowMs);
-      if (riskScore < lowestScore) {
-        lowestScore = riskScore;
-        victimKey = item.getKey();
-      }
-    }
-    return victimKey;
   }
 
   private static void evictLowRisk(
@@ -551,21 +578,29 @@ public final class FairPlayRiskRegistry {
     }
   }
 
-  private static void evictLowestScore(Bucket bucket, long nowMs, int maxEntries) {
-    while (bucket.entries.size() >= maxEntries && !bucket.entries.isEmpty()) {
-      String victimKey = null;
-      double lowestScore = Double.POSITIVE_INFINITY;
-      for (var item : bucket.entries.entrySet()) {
-        double score = item.getValue().engine.currentScoreSnapshot(nowMs);
-        if (victimKey == null || score < lowestScore) {
-          victimKey = item.getKey();
-          lowestScore = score;
-        }
+  private static EvictionCandidate selectLowestRiskCandidate(Bucket bucket, long nowMs) {
+    String victimKey = null;
+    Entry victimEntry = null;
+    double lowestRisk = Double.POSITIVE_INFINITY;
+    long oldestActiveMs = Long.MAX_VALUE;
+    for (var item : bucket.entries.entrySet()) {
+      Entry entry = item.getValue();
+      double effectiveRisk =
+          entry.engine.currentScoreSnapshot(nowMs)
+              + entry.engine.longWindowWeight(nowMs) * 0.25;
+      boolean lowerRisk = effectiveRisk < lowestRisk;
+      boolean olderTie =
+          Double.compare(effectiveRisk, lowestRisk) == 0 && entry.lastActiveMs < oldestActiveMs;
+      if (victimKey == null || lowerRisk || olderTie) {
+        victimKey = item.getKey();
+        victimEntry = entry;
+        lowestRisk = effectiveRisk;
+        oldestActiveMs = entry.lastActiveMs;
       }
-      if (victimKey == null) {
-        break;
-      }
-      bucket.entries.remove(victimKey);
     }
+    if (victimKey == null) {
+      return null;
+    }
+    return new EvictionCandidate(victimKey, victimEntry, victimEntry.engine.snapshot());
   }
 }
