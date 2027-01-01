@@ -49,7 +49,9 @@ public final class MerchantRecoveryVault {
 
   /** Invoked only after normal price and owned bag identity were resolved by TownShopSync. */
   public static Pending capture(Connection connection, Database db, SaleIntent sale) throws SQLException {
-    if (!enabled(db) || sale.quantity() != 1 || !singleton(connection, sale)) {
+    if (!enabled(db) || sale.quantity() != 1 || !singleton(connection, sale)
+        || !SalvageVaultSnapshot.hasCapacity(connection, sale.owner(), 1)
+        || SalvageVaultSnapshot.hasUnsupportedExtensionState(connection, sale.instance())) {
       return null;
     }
     SalvageRecoveryVault.prepare(connection, sale.owner(), 1);
