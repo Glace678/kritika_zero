@@ -113,6 +113,49 @@ def _delegates_to_rollback_helper(method: MethodInfo, rollback_helpers: set[str]
     return False
 
 
+def _has_catch_or_finally_rollback(method: MethodInfo) -> bool:
+    """Return True if a catch or finally block inside `method` performs rollback."""
+    body = method.body_masked
+    for m in re.finditer(r"\bcatch\s*\(", body):
+        close_p = find_matching_delim(body, m.end() - 1, "(", ")")
+        brace = body.find("{", close_p + 1) if close_p >= 0 else -1
+        end_b = find_matching_delim(body, brace) if brace >= 0 else -1
+        if end_b > brace and ROLLBACK_PATTERNS.search(method.body_code[brace:end_b]):
+            return True
+    for m in re.finditer(r"\bfinally\s*\{", body):
+        brace = m.end() - 1
+        end_b = find_matching_delim(body, brace)
+        if end_b > brace and ROLLBACK_PATTERNS.search(method.body_code[brace:end_b]):
+            return True
+    return False
+
+
+def _is_commit_rollback_helper(method: MethodInfo) -> bool:
+    """Return True if `method` contains both COMMIT and a catch/finally ROLLBACK."""
+    if not COMMIT_CALL_RE.search(method.body_code):
+        return False
+    return _has_catch_or_finally_rollback(method)
+
+
+def _find_tx_termination_offset(
+    method: MethodInfo,
+    tx_offset: int,
+    commit_rollback_helpers: set[str],
+) -> int | None:
+    """Find the earliest direct commit or same-class commit/rollback helper call after `tx_offset`."""
+    commit_match = COMMIT_CALL_RE.search(method.body_code, tx_offset)
+    earliest = commit_match.start() if commit_match else None
+    tail = method.body_masked[tx_offset:]
+    for helper in commit_rollback_helpers:
+        if helper == method.name:
+            continue
+        m = re.search(rf"\b{re.escape(helper)}\s*\(", tail)
+        if m:
+            pos = tx_offset + m.start()
+            earliest = pos if earliest is None else min(earliest, pos)
+    return earliest
+
+
 def _has_enclosing_finally_rollback(method: MethodInfo, offset: int) -> bool:
     """Return True if a try-block covering `offset` has a finally block containing rollback."""
     body = method.body_masked
@@ -173,6 +216,7 @@ def _check_manual_transactions(
     full_source: str,
     rollback_helpers: set[str],
     is_tx_guard_class: bool,
+    commit_rollback_helpers: set[str] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
     if is_tx_guard_class:
@@ -181,6 +225,7 @@ def _check_manual_transactions(
     if not starts:
         return findings
 
+    term_helpers = commit_rollback_helpers or set()
     has_rollback = bool(ROLLBACK_PATTERNS.search(method.body_code)) or _delegates_to_rollback_helper(
         method, rollback_helpers
     )
@@ -205,8 +250,10 @@ def _check_manual_transactions(
             )
         )
 
-    findings.extend(_check_early_returns(method, full_source, tx_offset, tx_kind, rollback_helpers))
-    findings.extend(_check_wal_pinning(method, full_source, tx_offset, tx_var))
+    findings.extend(
+        _check_early_returns(method, full_source, tx_offset, tx_kind, rollback_helpers, term_helpers)
+    )
+    findings.extend(_check_wal_pinning(method, full_source, tx_offset, tx_var, term_helpers))
     return findings
 
 
@@ -216,11 +263,12 @@ def _check_early_returns(
     tx_offset: int,
     tx_kind: str,
     rollback_helpers: set[str],
+    commit_rollback_helpers: set[str] | None = None,
 ) -> list[Finding]:
     findings: list[Finding] = []
-    commit_match = COMMIT_CALL_RE.search(method.body_code, tx_offset)
-    window_end = commit_match.start() if commit_match else len(method.body_masked)
-    if commit_match is None and _has_enclosing_finally_rollback(method, tx_offset):
+    term_offset = _find_tx_termination_offset(method, tx_offset, commit_rollback_helpers or set())
+    window_end = term_offset if term_offset is not None else len(method.body_masked)
+    if term_offset is None and _has_enclosing_finally_rollback(method, tx_offset):
         return findings
 
     for ret in re.finditer(r"\breturn\b", method.body_masked[tx_offset:window_end]):
@@ -283,10 +331,14 @@ def _inside_lambda_block(body_masked: str, tx_offset: int, ret_offset: int) -> b
 
 
 def _check_wal_pinning(
-    method: MethodInfo, full_source: str, tx_offset: int, tx_var: str
+    method: MethodInfo,
+    full_source: str,
+    tx_offset: int,
+    tx_var: str,
+    commit_rollback_helpers: set[str] | None = None,
 ) -> list[Finding]:
-    commit_match = COMMIT_CALL_RE.search(method.body_code, tx_offset)
-    window_end = commit_match.start() if commit_match else len(method.body_masked)
+    term_offset = _find_tx_termination_offset(method, tx_offset, commit_rollback_helpers or set())
+    window_end = term_offset if term_offset is not None else len(method.body_masked)
     window = method.body_masked[tx_offset:window_end]
     conn_vars = {tx_var}
     for m in DB_OPEN_RE.finditer(method.body_masked[:tx_offset]):
@@ -425,8 +477,15 @@ def audit_source(source: str, file_path: str = "<memory>") -> list[Finding]:
         rollback_helpers = {
             m.name for m in class_methods if ROLLBACK_PATTERNS.search(m.body_code)
         }
+        commit_rollback_helpers = {
+            m.name for m in class_methods if _is_commit_rollback_helper(m)
+        }
         for method in class_methods:
-            findings.extend(_check_manual_transactions(method, no_comments, rollback_helpers, is_tx_guard))
+            findings.extend(
+                _check_manual_transactions(
+                    method, no_comments, rollback_helpers, is_tx_guard, commit_rollback_helpers
+                )
+            )
             findings.extend(_check_connection_leaks(method, no_comments))
 
     findings.sort(key=lambda item: (item.file, item.line, -SEVERITY_ORDER.get(item.severity, 0), item.rule_id))
