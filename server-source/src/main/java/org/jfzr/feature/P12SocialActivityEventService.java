@@ -20,24 +20,34 @@ import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.TradeModels;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.P12BinaryWireCodec.ContainerPayload;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.session.Session;
 import org.jfzr.social.community.SocialBody;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Social and ranking activity event handlers for Wave 5 (0xD347, 0x69A9, 0x1B0B, 0x6326). */
 public final class P12SocialActivityEventService {
+  private static final Logger log = LoggerFactory.getLogger(P12SocialActivityEventService.class);
+
   public static final String EVENT_KEY_POWER_RANKING = "event:power_ranking";
   public static final String EVENT_KEY_LEVEL_RESERVE = "event:level_reserve";
   public static final String EVENT_KEY_PARKING_VILLAGE = "event:parking_village";
   public static final String EVENT_KEY_RECOMMEND_FRIEND = "event:recommend_friend";
 
+  public static final String REWARD_ITEM_LEVEL_RESERVE = "Event_Bind_EnhanceStone";
   public static final String REWARD_ITEM_PARKING_VILLAGE = "Event_Bind_EnhanceStone";
   public static final String REWARD_ITEM_RECOMMEND_FRIEND = "Event_Bind_EnhanceStone";
+  public static final long LEVEL_RESERVE_GOLD_REWARD = 1_000L;
   public static final long PARKING_VILLAGE_GOLD_REWARD = 600L;
   public static final long RECOMMEND_FRIEND_GOLD_REWARD = 1_000L;
+  public static final int MIN_PARKING_VILLAGE_STAY_MINUTES = 1;
+  public static final int MAX_PARKING_VILLAGE_STAY_MINUTES = 1440;
   public static final int TOP_RANK_LIMIT = 10;
   public static final int NEAR_RANK_RADIUS = 2;
   public static final int MAX_RESERVE_LEVEL = 100;
@@ -113,6 +123,16 @@ public final class P12SocialActivityEventService {
       int opcode,
       Packet packet,
       Map<String, Object> overrides) {
+    return handle(stateDao, characterId, null, opcode, packet, overrides);
+  }
+
+  public static boolean handle(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
     long nowMillis = System.currentTimeMillis();
     if (opcode == P12EventSessionService.OP_EVENT_POWER_RANKING) {
       handlePowerRanking(stateDao, characterId, packet, overrides, nowMillis);
@@ -123,7 +143,7 @@ public final class P12SocialActivityEventService {
       return true;
     }
     if (opcode == P12EventSessionService.OP_EVENT_PARKING_VILLAGE) {
-      handleParkingVillage(stateDao, characterId, packet, overrides, nowMillis);
+      handleParkingVillage(stateDao, characterId, clientSession, packet, overrides, nowMillis);
       return true;
     }
     if (opcode == P12EventSessionService.OP_EVENT_RECOMMEND_FRIEND) {
@@ -181,16 +201,68 @@ public final class P12SocialActivityEventService {
       Packet packet,
       Map<String, Object> overrides,
       long nowMillis) {
+    handleParkingVillage(stateDao, characterId, null, packet, overrides, nowMillis);
+  }
+
+  static void handleParkingVillage(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      Packet packet,
+      Map<String, Object> overrides,
+      long nowMillis) {
     SocialBody.require(characterId > 0 && packet != null, "invalid parking village actor");
-    int stayMinutes = parseOptionalInt(packet.body(), 0, 1440, "parking village stay");
+    parseOptionalInt(packet.body(), 0, MAX_PARKING_VILLAGE_STAY_MINUTES, "parking village stay");
     requireActive(stateDao, EVENT_KEY_PARKING_VILLAGE, nowMillis);
+    int actualStayMinutes = resolveServerStayMinutes(clientSession, nowMillis);
     ensureSchemaCommitted(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
     RewardSync sync = stateDao.runAtomic(
         true,
-        connection -> claimParkingVillageInTx(connection, characterId, businessDay, stayMinutes, nowMillis));
+        connection ->
+            claimParkingVillageInTx(
+                connection, characterId, businessDay, actualStayMinutes, nowMillis));
     overrides.put("Result", 0);
     applyStockSync(overrides, sync);
+  }
+
+  public static boolean onCharacterLevelUp(
+      P12WaveStateDao stateDao, int characterId, int newLevel, Map<String, Object> overrides) {
+    if (stateDao == null || stateDao.database() == null || characterId <= 0 || newLevel <= 0) {
+      return false;
+    }
+    if (!hasClaimableLevelReserveReadOnly(stateDao.database(), characterId, newLevel)) {
+      return false;
+    }
+    try {
+      RewardSync sync =
+          stateDao.runAtomic(
+              true, connection -> claimLevelReservesInTx(connection, characterId, newLevel));
+      if (sync == null) {
+        return false;
+      }
+      if (overrides != null) {
+        applyStockSync(overrides, sync);
+      }
+      return true;
+    } catch (BusinessRejectionException rejected) {
+      log.warn(
+          "[event] level reserve auto-claim deferred char={} level={} reason={}",
+          characterId,
+          newLevel,
+          rejected.getMessage());
+      return false;
+    }
+  }
+
+  public static void flushLevelUpRewardSync(
+      GameContext context, Session clientSession, Map<String, Object> overrides) {
+    if (context == null || clientSession == null || overrides == null || overrides.isEmpty()) {
+      return;
+    }
+    P12StockSyncSender.PostCommitSync postSync = new P12StockSyncSender.PostCommitSync();
+    postSync.collect(overrides);
+    postSync.flush(context, clientSession);
   }
 
   static void handleRecommendFriend(
@@ -291,12 +363,109 @@ public final class P12SocialActivityEventService {
 
   private static int resolveReserveLevel(Connection connection, int characterId, int requestedLevel)
       throws SQLException {
+    ActorRow actor = findCharacterById(connection, characterId);
+    SocialBody.require(actor != null, "unknown level reserve character");
+    int currentLevel = Math.max(0, actor.level());
+    SocialBody.require(currentLevel < MAX_RESERVE_LEVEL, "character already at max reserve level");
     if (requestedLevel > 0) {
+      SocialBody.require(
+          requestedLevel > currentLevel && requestedLevel <= MAX_RESERVE_LEVEL,
+          "reserve target level must exceed current level");
       return requestedLevel;
     }
-    ActorRow actor = findCharacterById(connection, characterId);
-    int baseLevel = actor == null ? 1 : Math.max(1, actor.level());
-    return Math.min(MAX_RESERVE_LEVEL, baseLevel + 10);
+    return Math.min(MAX_RESERVE_LEVEL, currentLevel + 10);
+  }
+
+  private static boolean hasClaimableLevelReserveReadOnly(
+      Database database, int characterId, int newLevel) {
+    try (Connection connection = database.open()) {
+      if (!TradeModels.tableExists(connection, "p12_level_reserve")) {
+        return false;
+      }
+      String sql =
+          "SELECT 1 FROM p12_level_reserve "
+              + "WHERE character_id = ? AND target_level <= ? AND claimed = 0 LIMIT 1";
+      try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+        stmt.setInt(1, characterId);
+        stmt.setInt(2, newLevel);
+        try (ResultSet rows = stmt.executeQuery()) {
+          return rows.next();
+        }
+      }
+    } catch (SQLException failure) {
+      log.warn(
+          "[event] level reserve lookup failed char={} level={}: {}",
+          characterId,
+          newLevel,
+          failure.getMessage());
+      return false;
+    }
+  }
+
+  private static RewardSync claimLevelReservesInTx(
+      Connection connection, int characterId, int newLevel) throws SQLException {
+    if (!TradeModels.tableExists(connection, "p12_level_reserve")) {
+      return null;
+    }
+    List<Integer> claimableLevels = selectClaimableReserveLevelsInTx(connection, characterId, newLevel);
+    if (claimableLevels.isEmpty()) {
+      return null;
+    }
+    boolean goldUpdated = false;
+    List<FeatureDb.InventoryChange> allItems = new ArrayList<>();
+    String updateSql =
+        "UPDATE p12_level_reserve SET claimed = 1 "
+            + "WHERE character_id = ? AND target_level = ? AND claimed = 0";
+    try (PreparedStatement update = connection.prepareStatement(updateSql)) {
+      for (int targetLevel : claimableLevels) {
+        update.setInt(1, characterId);
+        update.setInt(2, targetLevel);
+        if (update.executeUpdate() != 1) {
+          throw new BusinessRejectionException("level reserve already claimed: " + targetLevel);
+        }
+        P12EventRewardBridge.RewardBundleSync granted =
+            P12EventRewardBridge.grantRewardBundleStrictInTx(
+                connection,
+                characterId,
+                LEVEL_RESERVE_GOLD_REWARD,
+                REWARD_ITEM_LEVEL_RESERVE,
+                1,
+                "inventory full for level reserve reward");
+        goldUpdated = goldUpdated || granted.goldUpdated();
+        allItems.addAll(granted.changes());
+      }
+    }
+    return new RewardSync(goldUpdated, List.copyOf(allItems));
+  }
+
+  private static List<Integer> selectClaimableReserveLevelsInTx(
+      Connection connection, int characterId, int newLevel) throws SQLException {
+    String sql =
+        "SELECT target_level FROM p12_level_reserve "
+            + "WHERE character_id = ? AND target_level <= ? AND claimed = 0 "
+            + "ORDER BY target_level ASC";
+    List<Integer> levels = new ArrayList<>();
+    try (PreparedStatement stmt = connection.prepareStatement(sql)) {
+      stmt.setInt(1, characterId);
+      stmt.setInt(2, newLevel);
+      try (ResultSet rows = stmt.executeQuery()) {
+        while (rows.next()) {
+          levels.add(rows.getInt(1));
+        }
+      }
+    }
+    return levels;
+  }
+
+  private static int resolveServerStayMinutes(Session clientSession, long nowMillis) {
+    SocialBody.require(
+        clientSession != null
+            && clientSession.villageEntry()
+            && clientSession.villageEnteredAtMillis() > 0L,
+        "character must stay in village for parking reward");
+    long elapsedMillis = nowMillis - clientSession.villageEnteredAtMillis();
+    long elapsedMinutes = elapsedMillis <= 0L ? 0L : elapsedMillis / 60_000L;
+    return (int) Math.min(MAX_PARKING_VILLAGE_STAY_MINUTES, elapsedMinutes);
   }
 
   private static List<LevelReserveEntry> selectReservationsInTx(
@@ -319,6 +488,10 @@ public final class P12SocialActivityEventService {
   private static RewardSync claimParkingVillageInTx(
       Connection connection, int characterId, String businessDay, int stayMinutes, long nowMillis)
       throws SQLException {
+    SocialBody.require(
+        stayMinutes >= MIN_PARKING_VILLAGE_STAY_MINUTES
+            && stayMinutes <= MAX_PARKING_VILLAGE_STAY_MINUTES,
+        "insufficient village stay minutes: " + stayMinutes);
     String insertSql =
         "INSERT OR IGNORE INTO p12_parking_village_claim "
             + "(character_id, business_day, stay_minutes, gold_granted, claimed_at) "

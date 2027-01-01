@@ -37,6 +37,7 @@ public final class P12StockSaveBridge {
   public static final String STOCK_CASH_SYNC_KEY = "_p12StockCashSync";
   public static final String STOCK_INVENTORY_SYNC_KEY = "_p12StockInventorySync";
   public static final String STOCK_ITEMS_SYNC_KEY = "_p12StockItemsSync";
+  public static final String STOCK_TARGET_ITEMS_SYNC_KEY = "_p12StockTargetItemsSync";
   public static final String STOCK_REBUY_VENDOR_SYNC_KEY = "_p12StockRebuyVendorSync";
   public static final String PROGRESSION_SYNC_KEY = "_p12ProgressionSync";
   public static final String WEAR_SYNC_KEY = "__wear_sync";
@@ -55,6 +56,8 @@ public final class P12StockSaveBridge {
   }
 
   public record InventorySlotSync(int tab, int slot, int acquiredDelta) {}
+
+  public record TargetItemsSync(long targetCharacterId, List<FeatureDb.InventoryChange> items) {}
 
   public record VillageTravelSync(String targetVillage, String startingSector) {}
 

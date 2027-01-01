@@ -6,6 +6,7 @@
 
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,15 +23,21 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterProgressionDao;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 /** End-to-end regression for all 9 newly wired P12 EventSystem routes. */
 public final class P12C11EventRoutesRegression {
@@ -85,6 +92,7 @@ public final class P12C11EventRoutesRegression {
         verifyLevelReserve0x69A9(database);
         verifyParkingVillage0x1B0B(database);
         verifyRecommendFriend0x6326(database);
+        verifyLevelReserveAutoClaimOnLevelUp(database);
         System.out.println("{\"p12C11EventRoutesAssertions\":" + assertions + ",\"status\":\"PASS\"}");
       } finally {
         P12WaveRouter.shutdownBatchEngine(database);
@@ -463,6 +471,23 @@ public final class P12C11EventRoutesRegression {
 
       P12EventConfigStore.configureWindow(
           dao, P12SocialActivityEventService.EVENT_KEY_LEVEL_RESERVE, true, 0L, 0L);
+
+      // Equal or lower target level than current level (60) must be rejected with zero DB rows.
+      List<Packet> equalLevelSink = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          database, liveHero, signedOnlinePacket(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(60)),
+          equalLevelSink::add);
+      check(equalLevelSink.isEmpty(), "0x69A9 rejects target_level == current_level (60)");
+
+      List<Packet> lowerLevelSink = new ArrayList<>();
+      P12WaveRouter.dispatch(
+          database, liveHero, signedOnlinePacket(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(1)),
+          lowerLevelSink::add);
+      check(lowerLevelSink.isEmpty(), "0x69A9 rejects target_level < current_level (1)");
+      check(
+          queryScalarInt(database, "SELECT COUNT(*) FROM p12_level_reserve WHERE character_id = " + CHAR_HERO) == 0,
+          "0x69A9 rejected reservations write 0 rows");
+
       List<Packet> activeSink = new ArrayList<>();
       P12WaveRouter.dispatch(
           database, liveHero, signedOnlinePacket(P12EventSessionService.OP_EVENT_LEVEL_RESERVE, u32Body(65)),
@@ -491,6 +516,175 @@ public final class P12C11EventRoutesRegression {
       check(items2.size() == 2, "0x69A9 ReserveInfos now has 2 entries");
     } finally {
       channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyLevelReserveAutoClaimOnLevelUp(Database database) throws Exception {
+    execSql(
+        database,
+        "CREATE TABLE IF NOT EXISTS game_guild(id INTEGER PRIMARY KEY AUTOINCREMENT,guild_id TEXT NOT NULL UNIQUE,"
+            + "promotion TEXT NOT NULL DEFAULT '',master_character_id INTEGER,level INTEGER NOT NULL DEFAULT 1,"
+            + "capacity INTEGER NOT NULL DEFAULT 50,novice INTEGER NOT NULL DEFAULT 0,hidden INTEGER NOT NULL DEFAULT 0,"
+            + "notice_title TEXT NOT NULL DEFAULT '',notice_content TEXT NOT NULL DEFAULT '',"
+            + "notice_writer TEXT NOT NULL DEFAULT '',notice_time INTEGER NOT NULL DEFAULT 0,"
+            + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    execSql(
+        database,
+        "CREATE TABLE IF NOT EXISTS guild_member(character_id INTEGER PRIMARY KEY,guild_id INTEGER NOT NULL,"
+            + "grade TEXT NOT NULL,memo TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',"
+            + "contribution INTEGER NOT NULL DEFAULT 0,coin INTEGER NOT NULL DEFAULT 0,joined_at INTEGER NOT NULL)");
+    execSql(
+        database,
+        "CREATE TABLE IF NOT EXISTS guild_rule(key TEXT PRIMARY KEY,value TEXT NOT NULL,source TEXT NOT NULL)");
+    execSql(
+        database,
+        "INSERT OR IGNORE INTO guild_rule(key,value,source) VALUES"
+            + "('novice_leave_level','15','test'),('novice_join_level','1','test')");
+    execSql(
+        database,
+        "CREATE TABLE IF NOT EXISTS character_novice_guild(character_id INTEGER PRIMARY KEY,"
+            + "state TEXT NOT NULL,updated_at INTEGER NOT NULL)");
+    execSql(
+        database,
+        "CREATE TABLE IF NOT EXISTS character_equipment(character_id INTEGER NOT NULL,slot TEXT NOT NULL,"
+            + "equip_id INTEGER NOT NULL,source TEXT,note TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP,"
+            + "instance_id INTEGER,PRIMARY KEY(character_id,slot))");
+    execSql(
+        database,
+        "ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+    execSql(database, "ALTER TABLE game_character ADD COLUMN revive_stone INTEGER NOT NULL DEFAULT 0");
+    execSql(database, "ALTER TABLE game_character ADD COLUMN revive_stone_daily INTEGER NOT NULL DEFAULT 0");
+    execSql(database, "ALTER TABLE game_character ADD COLUMN revive_stone_pccafe INTEGER NOT NULL DEFAULT 0");
+    execSql(database, "ALTER TABLE game_character ADD COLUMN daily_time TEXT");
+    execSql(
+        database,
+        "CREATE TABLE IF NOT EXISTS ClassInfo(row_id INTEGER PRIMARY KEY, ClassType TEXT, Id TEXT,"
+            + " BaseClass TEXT, DefaultStage TEXT, ActionListId TEXT, StageDefaultActionId TEXT,"
+            + " VillageDefaultActionId TEXT, DefaultCustomizing_SelectedSkinColorIndex INTEGER,"
+            + " DefaultQuest TEXT NOT NULL DEFAULT '')");
+    execSql(
+        database,
+        "INSERT OR IGNORE INTO ClassInfo(ClassType, Id, BaseClass, DefaultStage, ActionListId,"
+            + " StageDefaultActionId, VillageDefaultActionId, DefaultCustomizing_SelectedSkinColorIndex)"
+            + " VALUES ('0','WARRIOR','WARRIOR','FixtureStage','WARRIOR_ACT','Stand','Stand',0)");
+    execSql(database, "ALTER TABLE ItemInfo ADD COLUMN ItemLevel INTEGER NOT NULL DEFAULT 1");
+    execSql(database, "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_EquipPart TEXT NOT NULL DEFAULT ''");
+    execSql(database, "ALTER TABLE ItemInfo ADD COLUMN src_file TEXT NOT NULL DEFAULT ''");
+    execSql(database, "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT NOT NULL DEFAULT ''");
+    execSql(database, "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value REAL NOT NULL DEFAULT 0");
+    execSql(database, "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL NOT NULL DEFAULT 0)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL DEFAULT 0)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_protocol_identity(character_id INTEGER PRIMARY KEY, player_serial INTEGER NOT NULL UNIQUE CHECK(player_serial>0), source TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_protocol_customizing(character_id INTEGER NOT NULL, part_type TEXT NOT NULL, mesh_index INTEGER NOT NULL, color1_index INTEGER NOT NULL, color2_index INTEGER NOT NULL, source TEXT NOT NULL, PRIMARY KEY(character_id, part_type))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_protocol_customizing_state(character_id INTEGER PRIMARY KEY, skin_index INTEGER NOT NULL, source TEXT NOT NULL)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_protocol_skill(oid INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, skill_id TEXT NOT NULL, bonus_point INTEGER NOT NULL DEFAULT 0, bonus_cooldown REAL NOT NULL DEFAULT 0, catalapis_consume_count INTEGER NOT NULL DEFAULT 0, overclock_point INTEGER NOT NULL DEFAULT 0, UNIQUE(character_id, skill_id))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS role_protocol_default(scope TEXT NOT NULL, field_path TEXT NOT NULL, value_type TEXT NOT NULL, value TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(scope, field_path))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_protocol_value(character_id INTEGER NOT NULL, scope TEXT NOT NULL, field_path TEXT NOT NULL, value_type TEXT NOT NULL, value TEXT NOT NULL, source TEXT NOT NULL, PRIMARY KEY(character_id, scope, field_path))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS role_protocol_equipment_group(tab_index INTEGER PRIMARY KEY CHECK(tab_index>=0), slot_count INTEGER NOT NULL CHECK(slot_count>=0), source TEXT NOT NULL)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS role_protocol_status_type(status_key TEXT PRIMARY KEY, status_type TEXT NOT NULL, source TEXT NOT NULL)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS role_protocol_actor_status_default(status_key TEXT PRIMARY KEY, status_type TEXT NOT NULL, value TEXT NOT NULL, source TEXT NOT NULL)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS role_protocol_scene_rule(key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT NOT NULL)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS DefaultStatusData (row_id INTEGER PRIMARY KEY AUTOINCREMENT, Key TEXT, StatusType TEXT, Range TEXT)");
+    execSql(database, "INSERT INTO DefaultStatusData(Key, StatusType, Range) VALUES"
+        + "('AttackPower','Int','(0, 9999999)'),('Armor','Float','(0, 9999999)'),"
+        + "('MaxHp','Int','(1, 9999999)'),('CriticalDamageRate','Float','(0, 100)'),"
+        + "('DamagePlusRate','Float','(-10, 100)'),('DamagePlus','Float','(-999999, 999999)'),"
+        + "('DamageMinusRate','Float','(-10, 100)'),('DamageMinus','Float','(-999999, 999999)'),"
+        + "('TierAttackPower','Float','(0, 9999999)'),('CriticalDamageRatePlusToMonster','Float','(0, 100)')");
+    execSql(database, "CREATE TABLE IF NOT EXISTS p3_status_revision (character_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS account_vip (account_id INTEGER PRIMARY KEY, vip_point INTEGER NOT NULL DEFAULT 0, membership_expire TEXT)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS vip_effect_status (vip_step TEXT, step_level INTEGER, status_key TEXT, status_value REAL)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_quest_permanent_stat (character_id INTEGER, status_key TEXT, value INTEGER)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS Quest (row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, Category TEXT, src_file TEXT, AcceptNpc TEXT, CompleteNpc TEXT, MinLevel INTEGER DEFAULT 1)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_quest (character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(character_id, quest_id))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_skill (character_id INTEGER NOT NULL, skill_id TEXT NOT NULL, level INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(character_id, skill_id))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS skill_level_growth_rule (skill_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1, source TEXT NOT NULL)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS gameplay_setting (key TEXT PRIMARY KEY, value TEXT NOT NULL, source TEXT NOT NULL DEFAULT '')");
+    execSql(database, "INSERT OR IGNORE INTO gameplay_setting(key, value, source) VALUES ('promotion.skill_tab_index', '0', 'test')");
+    execSql(database, "CREATE TABLE IF NOT EXISTS quest_stage_license_reward(quest_id TEXT NOT NULL,event TEXT NOT NULL,stage_id TEXT NOT NULL,difficulty TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(quest_id,event,stage_id,difficulty))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS stage_default_license(class_code TEXT NOT NULL,stage_id TEXT NOT NULL,difficulty TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(class_code,stage_id,difficulty))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_stage_license(character_id INTEGER NOT NULL,stage_id TEXT NOT NULL,difficulty TEXT NOT NULL,oid INTEGER NOT NULL,license_type INTEGER NOT NULL DEFAULT 0,source TEXT NOT NULL,granted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(character_id,stage_id,difficulty),UNIQUE(oid))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS StageInfo(row_id INTEGER PRIMARY KEY AUTOINCREMENT, Id TEXT, StageType TEXT, MinimumLevelToGetLicense TEXT, OpenAllDifficultiesByLevelUp TEXT)");
+    execSql(database, "CREATE TABLE IF NOT EXISTS character_quest_history(character_id INTEGER NOT NULL, quest_id TEXT NOT NULL, PRIMARY KEY(character_id, quest_id))");
+    execSql(database, "CREATE TABLE IF NOT EXISTS stage_difficulty_enum(name TEXT PRIMARY KEY, wire_value INTEGER NOT NULL)");
+    System.setProperty("jfzr.resource.root", Path.of("resource-minimal").toAbsolutePath().toString());
+    System.setProperty("jfzr.keepalive.enabled", "false");
+    ServerConfig config = ServerConfig.load();
+    EmbeddedChannel levelUpChannel = new EmbeddedChannel();
+    try (GameContext ctx = openTestContext(config, database)) {
+      Session session = new Session("c11-levelup-hero", levelUpChannel, Stage.GAME);
+      session.characterId(CHAR_HERO);
+      session.accountId(2001L);
+      session.playerSerial(68105);
+      session.villageEntry(true);
+
+      long goldBefore = readGold(database, CHAR_HERO);
+      int itemBefore = readItemCount(database, CHAR_HERO, P12SocialActivityEventService.REWARD_ITEM_LEVEL_RESERVE);
+      CharacterProgressionDao.State before65 = new CharacterProgressionDao.State(60, 5000L, 0);
+      CharacterProgressionDao.State after65 = new CharacterProgressionDao.State(65, 9000L, 5);
+      ProgressionSync.publish(
+          ctx, session, new CharacterProgressionDao.Change(true, before65, after65, 4000L));
+
+      check(
+          queryScalarInt(
+              database,
+              "SELECT claimed FROM p12_level_reserve WHERE character_id = " + CHAR_HERO + " AND target_level = 65")
+              == 1,
+          "0x69A9 level 65 reservation atomically marked claimed=1 on level up");
+      check(
+          queryScalarInt(
+              database,
+              "SELECT claimed FROM p12_level_reserve WHERE character_id = " + CHAR_HERO + " AND target_level = 70")
+              == 0,
+          "0x69A9 level 70 reservation remains claimed=0 until reached");
+      check(
+          readGold(database, CHAR_HERO) == goldBefore + P12SocialActivityEventService.LEVEL_RESERVE_GOLD_REWARD,
+          "0x69A9 level 65 auto-claim granted gold");
+      check(
+          readItemCount(database, CHAR_HERO, P12SocialActivityEventService.REWARD_ITEM_LEVEL_RESERVE)
+              == itemBefore + 1,
+          "0x69A9 level 65 auto-claim granted reward item");
+      List<Packet> levelUpPackets = drainOutbound(levelUpChannel);
+      check(
+          levelUpPackets.stream().anyMatch(p -> p.opcode() == 60812),
+          "0x69A9 level 65 auto-claim pushed 60812 backpack sync packet");
+
+      // Full-inventory level-up to 70 must not break ProgressionSync and must keep claimed=0.
+      int currentItemCount =
+          readItemCount(database, CHAR_HERO, P12SocialActivityEventService.REWARD_ITEM_LEVEL_RESERVE);
+      execSql(
+          database,
+          "UPDATE ItemInfo SET MaxPossessionLimit = "
+              + currentItemCount
+              + " WHERE Id = '"
+              + P12SocialActivityEventService.REWARD_ITEM_LEVEL_RESERVE
+              + "'");
+      try {
+        long goldBefore70 = readGold(database, CHAR_HERO);
+        CharacterProgressionDao.State after70 =
+            new CharacterProgressionDao.State(70, 12000L, 10);
+        ProgressionSync.publish(
+            ctx, session, new CharacterProgressionDao.Change(true, after65, after70, 3000L));
+        check(
+            queryScalarInt(
+                database,
+                "SELECT claimed FROM p12_level_reserve WHERE character_id = " + CHAR_HERO + " AND target_level = 70")
+                == 0,
+            "0x69A9 full inventory keeps claimed=0 without breaking level-up");
+        check(
+            readGold(database, CHAR_HERO) == goldBefore70,
+            "0x69A9 full inventory rollback keeps gold unchanged");
+      } finally {
+        execSql(
+            database,
+            "UPDATE ItemInfo SET MaxPossessionLimit = 0 WHERE Id = '"
+                + P12SocialActivityEventService.REWARD_ITEM_LEVEL_RESERVE
+                + "'");
+      }
+      P12WaveRouter.shutdownBatchEngine(database);
+    } finally {
+      NpcClassifier.bindDatabase(null);
+      levelUpChannel.finishAndReleaseAll();
     }
   }
 
@@ -526,14 +720,56 @@ public final class P12C11EventRoutesRegression {
 
     P12EventConfigStore.configureWindow(
         dao, P12SocialActivityEventService.EVENT_KEY_PARKING_VILLAGE, true, 0L, 0L);
+
     long goldBefore = readGold(database, CHAR_HERO);
+    int itemsBefore =
+        readItemCount(database, CHAR_HERO, P12SocialActivityEventService.REWARD_ITEM_PARKING_VILLAGE);
+
+    // Not in village -> rejected even with spoofed client stayMinutes=60.
+    Map<String, Object> notInVillage = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(60)));
+    check(intVal(notInVillage, "Result") == 1, "0x1B0B rejected when not in village");
+
+    // Freshly entered village (< 1 minute) -> rejected for both client stayMinutes=0 and 60.
+    hero.villageEntry(true);
+    Map<String, Object> tooEarlyZero = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(0)));
+    check(intVal(tooEarlyZero, "Result") == 1, "0x1B0B rejected when stay < 1 min (client 0)");
+
+    Map<String, Object> tooEarlySpoofed = P12WaveHandlers.applyBusinessLogic(
+        dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(60)));
+    check(intVal(tooEarlySpoofed, "Result") == 1, "0x1B0B rejected when stay < 1 min (client 60)");
+    check(readGold(database, CHAR_HERO) == goldBefore, "0x1B0B early rejection wrote 0 gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12SocialActivityEventService.REWARD_ITEM_PARKING_VILLAGE)
+            == itemsBefore,
+        "0x1B0B early rejection wrote 0 items");
+
+    // Stayed 7 minutes on server -> succeeds and records server-computed minutes (ignoring spoofed 60).
+    hero.villageEnteredAtMillis(System.currentTimeMillis() - 7L * 60_000L);
     Map<String, Object> first = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
-        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)));
+        new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(60)));
     check(intVal(first, "Result") == 0, "0x1B0B active claim Result=0");
     check(
         readGold(database, CHAR_HERO) == goldBefore + P12SocialActivityEventService.PARKING_VILLAGE_GOLD_REWARD,
         "0x1B0B granted gold");
+    check(
+        readItemCount(database, CHAR_HERO, P12SocialActivityEventService.REWARD_ITEM_PARKING_VILLAGE)
+            == itemsBefore + 1,
+        "0x1B0B granted Event_Bind_EnhanceStone");
+    int recordedMinutes =
+        queryScalarInt(
+            database,
+            "SELECT stay_minutes FROM p12_parking_village_claim WHERE character_id = "
+                + CHAR_HERO
+                + " ORDER BY claimed_at DESC LIMIT 1");
+    check(
+        recordedMinutes >= 7 && recordedMinutes <= 8,
+        "0x1B0B recorded server stay_minutes instead of client spoofed 60: " + recordedMinutes);
 
     Map<String, Object> dup = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PARKING_VILLAGE),
@@ -541,9 +777,10 @@ public final class P12C11EventRoutesRegression {
     check(intVal(dup, "Result") == 1, "0x1B0B same-day duplicate rejected");
 
     long nextDayMs = ZonedDateTime.now(SHANGHAI).plusDays(1).withHour(7).toInstant().toEpochMilli();
+    hero.villageEnteredAtMillis(nextDayMs - 15L * 60_000L);
     Map<String, Object> nextDay = new LinkedHashMap<>();
     P12SocialActivityEventService.handleParkingVillage(
-        dao, CHAR_HERO, new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(30)),
+        dao, CHAR_HERO, hero, new Packet(P12EventSessionService.OP_EVENT_PARKING_VILLAGE, u32Body(0)),
         nextDay, nextDayMs);
     check(intVal(nextDay, "Result") == 0, "0x1B0B next 06:00 CST day succeeds");
   }
@@ -669,5 +906,50 @@ public final class P12C11EventRoutesRegression {
         return rs.next() ? rs.getInt(1) : 0;
       }
     }
+  }
+
+  private static int queryScalarInt(Database database, String sql) throws Exception {
+    try (Connection conn = database.open();
+        Statement st = conn.createStatement();
+        ResultSet rs = st.executeQuery(sql)) {
+      check(rs.next(), "queryScalarInt returned no row: " + sql);
+      return rs.getInt(1);
+    }
+  }
+
+  private static void execSql(Database database, String sql) throws Exception {
+    try (Connection conn = database.open(); Statement st = conn.createStatement()) {
+      st.execute(sql);
+    }
+  }
+
+  private static GameContext openTestContext(ServerConfig config, Database database) throws Exception {
+    var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, database);
+  }
+
+  private static List<Packet> drainOutbound(EmbeddedChannel channel) {
+    List<Packet> packets = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int offset = 0;
+          while (offset < raw.length) {
+            var verdict = FrameCodec.validate(raw, offset, raw.length - offset);
+            check(verdict.ok(), "valid outbound frame");
+            int end = offset + verdict.header().totalLength();
+            byte[] body = Arrays.copyOfRange(raw, offset + FrameCodec.HEADER_LEN, end);
+            packets.add(new Packet(verdict.header().opcode(), body));
+            offset = end;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return packets;
   }
 }

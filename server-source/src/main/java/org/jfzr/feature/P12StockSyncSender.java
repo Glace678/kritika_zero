@@ -19,8 +19,12 @@ import org.jfzr.protocol.EquipmentSync;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.ProgressionSync;
 import org.jfzr.session.Session;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 final class P12StockSyncSender {
+  private static final Logger log = LoggerFactory.getLogger(P12StockSyncSender.class);
+
   private P12StockSyncSender() {}
 
   static final class PostCommitSync {
@@ -28,6 +32,7 @@ final class P12StockSyncSender {
     private boolean cashDirty;
     private final List<P12StockSaveBridge.InventorySlotSync> syncedSlots = new ArrayList<>();
     private final List<FeatureDb.InventoryChange> acquiredItems = new ArrayList<>();
+    private final List<P12StockSaveBridge.TargetItemsSync> targetItemsSyncs = new ArrayList<>();
     private CharacterProgressionDao.Change progressionChange;
     private P12StockSaveBridge.VillageTravelSync villageTravel;
     private long equipStatusRefreshTargetId;
@@ -56,6 +61,13 @@ final class P12StockSyncSender {
           }
         }
       }
+      if (overrides.get(P12StockSaveBridge.STOCK_TARGET_ITEMS_SYNC_KEY)
+          instanceof P12StockSaveBridge.TargetItemsSync targetSync
+          && targetSync.targetCharacterId() > 0L
+          && targetSync.items() != null
+          && !targetSync.items().isEmpty()) {
+        targetItemsSyncs.add(targetSync);
+      }
       if (overrides.get(P12StockSaveBridge.PROGRESSION_SYNC_KEY)
           instanceof CharacterProgressionDao.Change change
           && change.applied()) {
@@ -81,6 +93,7 @@ final class P12StockSyncSender {
       if (!acquiredItems.isEmpty()) {
         P12WaveHandlers.syncStockAssets(context, clientSession, false, acquiredItems);
       }
+      flushTargetItems(context);
       if (progressionChange != null && clientSession.characterId() > 0) {
         ProgressionSync.publish(context, clientSession, progressionChange);
       }
@@ -92,6 +105,38 @@ final class P12StockSyncSender {
         TownTravelSync.completeVillageTravel(
             context, clientSession, villageTravel.targetVillage(), villageTravel.startingSector());
       }
+    }
+
+    private void flushTargetItems(GameContext context) {
+      if (targetItemsSyncs.isEmpty() || context == null || context.sessions() == null) {
+        return;
+      }
+      for (P12StockSaveBridge.TargetItemsSync sync : targetItemsSyncs) {
+        Session targetSession = findLiveCharacterSession(context, sync.targetCharacterId());
+        if (targetSession == null) {
+          continue;
+        }
+        try {
+          P12WaveHandlers.syncStockAssets(context, targetSession, false, sync.items());
+        } catch (RuntimeException failure) {
+          log.warn(
+              "[p12-sync] cross-character inventory sync failed targetChar={}: {}",
+              sync.targetCharacterId(),
+              failure.getMessage());
+        }
+      }
+    }
+
+    private static Session findLiveCharacterSession(GameContext context, long targetCharacterId) {
+      for (Session candidate : context.sessions().all()) {
+        if (candidate != null
+            && candidate.isLive()
+            && !candidate.isRevoked()
+            && candidate.characterId() == targetCharacterId) {
+          return candidate;
+        }
+      }
+      return null;
     }
   }
 

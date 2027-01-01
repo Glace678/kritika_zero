@@ -214,7 +214,11 @@ final class P12EventRewardBridge {
   }
 
   private static boolean characterExists(Connection connection, long ownerId) throws SQLException {
-    String sql = "SELECT 1 FROM game_character WHERE id = ? LIMIT 1";
+    String whereDelete =
+        TradeModels.columnExists(connection, "game_character", "delete_at")
+            ? " AND delete_at IS NULL"
+            : "";
+    String sql = "SELECT 1 FROM game_character WHERE id = ?" + whereDelete + " LIMIT 1";
     try (PreparedStatement statement = connection.prepareStatement(sql)) {
       statement.setLong(1, ownerId);
       try (ResultSet rows = statement.executeQuery()) {

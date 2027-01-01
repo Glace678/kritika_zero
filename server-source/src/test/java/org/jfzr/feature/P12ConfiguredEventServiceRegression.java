@@ -6,6 +6,8 @@
 
 package org.jfzr.feature;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -16,18 +18,24 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.P12WaveStateDao;
+import org.jfzr.game.GameContext;
+import org.jfzr.protocol.FrameCodec;
+import org.jfzr.protocol.NpcClassifier;
 import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 
 public final class P12ConfiguredEventServiceRegression {
   private static final AtomicInteger CHECKS = new AtomicInteger();
@@ -109,7 +117,9 @@ public final class P12ConfiguredEventServiceRegression {
         + "(101,1001,'AliceMain',40,10000,0,NULL,'2026-04-01 00:00:00'),"
         + "(104,1001,'AliceAlt',35,5000,0,NULL,'2026-04-01 00:00:00'),"
         + "(102,1002,'BobMain',35,5000,0,NULL,'2026-04-01 00:00:00'),"
-        + "(103,1003,'CharlieFull',30,5000,0,NULL,'2026-04-01 00:00:00')");
+        + "(103,1003,'CharlieFull',30,5000,0,NULL,'2026-04-01 00:00:00'),"
+        + "(105,1003,'CharlieDeleted',30,5000,0,'2026-04-01 00:00:00','2026-04-01 00:00:00'),"
+        + "(106,1003,'CharlieOffline',30,5000,0,NULL,'2026-04-01 00:00:00')");
     exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES(1, 32, 0, 'GeneralInfo_CN.xml')");
     exec(db, "INSERT INTO inventory_tab_map VALUES('CONSUME_TAB', 1, 'ROLE')");
     exec(db, "INSERT INTO ItemInfo VALUES(5, 'Event_Bind_EnhanceStone', 'CONSUME_TAB', 99, 5, 'MIDDLE', 0.0)");
@@ -360,12 +370,182 @@ public final class P12ConfiguredEventServiceRegression {
     check(dao.loadEventProgress(102, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY) == 0,
         "0x1E9B rollback kept progress=0");
 
+    // Soft-deleted recipient, self-gift, and recipientOid=0 must all reject with zero writes.
+    long bobLedgerBefore = queryLong(db, "SELECT count(*) FROM p12_event_reward_ledger WHERE character_id=102");
+    long bobDailyBefore = queryLong(db, "SELECT count(*) FROM p12_event_daily_participation WHERE character_id=102");
+    long deletedInvBefore = invTotal(db, 105);
+    long bobSelfInvBefore = invTotal(db, 102);
+
+    Map<String, Object> deletedReply = dispatchAndDecode(
+        db, bob, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(105L).u32(1).toByteArray());
+    check(((Number) deletedReply.get("Result")).intValue() != 0, "0x1E9B soft-deleted recipient rejected");
+
+    Map<String, Object> selfReply = dispatchAndDecode(
+        db, bob, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(102L).u32(1).toByteArray());
+    check(((Number) selfReply.get("Result")).intValue() != 0, "0x1E9B self-gift rejected");
+
+    Map<String, Object> zeroReply = dispatchAndDecode(
+        db, bob, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(0L).u32(1).toByteArray());
+    check(((Number) zeroReply.get("Result")).intValue() != 0, "0x1E9B recipientOid=0 rejected");
+
+    check(queryLong(db, "SELECT count(*) FROM p12_event_daily_participation WHERE character_id=102") == bobDailyBefore,
+        "0x1E9B rejected requests wrote 0 daily participation rows");
+    check(dao.loadEventProgress(102, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY) == 0,
+        "0x1E9B rejected requests wrote 0 progress");
+    check(queryLong(db, "SELECT count(*) FROM p12_event_reward_ledger WHERE character_id=102") == bobLedgerBefore,
+        "0x1E9B rejected requests wrote 0 ledger rows");
+    check(invTotal(db, 105) == deletedInvBefore && invTotal(db, 102) == bobSelfInvBefore,
+        "0x1E9B rejected requests wrote 0 inventory rows");
+
     // Explicitly disabled in P12EventConfigStore -> rejected.
     P12EventConfigStore.configureWindow(
         dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, false, now - 60_000L, now + 60_000L);
     Map<String, Object> disabled = dispatchAndDecode(
-        db, bob, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(102L).u32(1).toByteArray());
+        db, bob, P12EventSessionService.OP_EVENT_PRESENT_READY, new PacketWriter().u64(101L).u32(1).toByteArray());
     check(((Number) disabled.get("Result")).intValue() != 0, "0x1E9B disabled event rejected");
+
+    // Cross-character online sync (Bob -> online AliceAlt) and offline delivery (Bob -> offline CharlieOffline).
+    testPresentReadyCrossCharacterSync();
+  }
+
+  private static void testPresentReadyCrossCharacterSync() throws Exception {
+    Path dir = Files.createTempDirectory("p12-present-sync-");
+    Path dbPath = dir.resolve("present-sync.db");
+    try (Database db = new Database(dbPath.toString())) {
+      seedFullSchema(db);
+      exec(db, "ALTER TABLE character_inventory ADD COLUMN enhance_level INT DEFAULT 0");
+      exec(db, "ALTER TABLE character_inventory ADD COLUMN expire_time TEXT");
+      exec(db, "ALTER TABLE ItemInfo ADD COLUMN ItemLevel INT DEFAULT 1");
+      exec(db, "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_EquipPart TEXT DEFAULT ''");
+      exec(db, "ALTER TABLE ItemInfo ADD COLUMN src_file TEXT DEFAULT ''");
+      exec(db, "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_key TEXT DEFAULT ''");
+      exec(db, "ALTER TABLE ItemInfo ADD COLUMN EquipInfo_Status_value REAL DEFAULT 0");
+      exec(db, "CREATE TABLE IF NOT EXISTS item_detail(equip_id INTEGER PRIMARY KEY, attack_power REAL DEFAULT 0)");
+      exec(db, "CREATE TABLE IF NOT EXISTS equipment_instance_status(instance_id INTEGER NOT NULL, kind TEXT NOT NULL, status_key TEXT NOT NULL, value REAL NOT NULL DEFAULT 0)");
+      db.applySchema();
+      P12WaveStateDao dao = new P12WaveStateDao(db, P12WaveRouter.batchEngineFor(db));
+      long now = System.currentTimeMillis();
+      P12EventConfigStore.configureWindow(
+          dao, P12ConfiguredEventService.PRESENT_READY_EVENT_KEY, true, now - 60_000L, now + 60_000L);
+      System.setProperty("jfzr.resource.root", Path.of("resource-minimal").toAbsolutePath().toString());
+      System.setProperty("jfzr.keepalive.enabled", "false");
+      ServerConfig config = ServerConfig.load();
+      EmbeddedChannel senderChannel = new EmbeddedChannel();
+      EmbeddedChannel recipientChannel = new EmbeddedChannel();
+      try (GameContext ctx = openTestContext(config, db)) {
+        Session senderBob = new Session("p12-present-bob", senderChannel, Stage.GAME);
+        senderBob.characterId(102);
+        senderBob.accountId(1002L);
+        senderBob.account("Bob");
+        senderBob.playerSerial(5102);
+        senderBob.villageEntry(true);
+        ctx.sessions().add(senderBob);
+        ctx.sessions().claimAccountOwnership(senderBob);
+
+        Session onlineAliceAlt = new Session("p12-present-alice-alt", recipientChannel, Stage.GAME);
+        onlineAliceAlt.characterId(104);
+        onlineAliceAlt.accountId(1001L);
+        onlineAliceAlt.account("Alice");
+        onlineAliceAlt.playerSerial(5104);
+        onlineAliceAlt.villageEntry(true);
+        ctx.sessions().add(onlineAliceAlt);
+        ctx.sessions().claimAccountOwnership(onlineAliceAlt);
+
+        long onlineInvBefore = invTotal(db, 104);
+        Packet toOnlineRecipient =
+            signedOnlinePacket(
+                P12EventSessionService.OP_EVENT_PRESENT_READY,
+                new PacketWriter().u64(104L).u32(1).toByteArray());
+        check(P12WaveRouter.tryHandle(ctx, senderBob, toOnlineRecipient), "0x1E9B tryHandle online gift");
+        List<Packet> senderPackets = drainOutbound(senderChannel);
+        List<Packet> recipientPackets = drainOutbound(recipientChannel);
+        check(invTotal(db, 104) == onlineInvBefore + 1, "0x1E9B online recipient inventory incremented");
+        check(
+            recipientPackets.stream().anyMatch(p -> p.opcode() == 60812),
+            "0x1E9B online recipient received 60812 backpack sync packet");
+        check(
+            senderPackets.stream().noneMatch(p -> p.opcode() == 60812),
+            "0x1E9B sender did NOT receive spurious 60812 backpack sync packet");
+
+        // Offline recipient 106 (not in ctx.sessions()): sender still succeeds and DB persists item.
+        long offlineInvBefore = invTotal(db, 106);
+        Packet toOfflineRecipient =
+            signedOnlinePacket(
+                P12EventSessionService.OP_EVENT_PRESENT_READY,
+                new PacketWriter().u64(106L).u32(1).toByteArray());
+        check(P12WaveRouter.tryHandle(ctx, senderBob, toOfflineRecipient), "0x1E9B tryHandle offline gift");
+        List<Packet> offlineSenderPackets = drainOutbound(senderChannel);
+        check(!offlineSenderPackets.isEmpty(), "0x1E9B offline gift emitted sender reply");
+        check(
+            offlineSenderPackets.stream().noneMatch(p -> p.opcode() == 60812),
+            "0x1E9B offline gift did not send 60812 to sender");
+        Map<String, Object> offlineDecoded =
+            P12BinaryWireCodec.decodeReply(
+                P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PRESENT_READY),
+                offlineSenderPackets.get(0).body());
+        check(((Number) offlineDecoded.get("Result")).intValue() == 0, "0x1E9B offline gift Result=0");
+        check(invTotal(db, 106) == offlineInvBefore + 1, "0x1E9B offline recipient inventory persisted");
+        P12WaveRouter.shutdownBatchEngine(db);
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+        NpcClassifier.bindDatabase(null);
+        senderChannel.finishAndReleaseAll();
+        recipientChannel.finishAndReleaseAll();
+      }
+    } finally {
+      deleteTempDb(dir, dbPath);
+    }
+  }
+
+  private static GameContext openTestContext(ServerConfig config, Database db) throws Exception {
+    var ctor = GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static Packet signedOnlinePacket(int opcode, byte[] payload) {
+    byte[] body = Arrays.copyOf(payload, payload.length + 3);
+    int crc = 0;
+    byte[] frame = new PacketWriter()
+        .u16(FrameCodec.HEADER_LEN + body.length)
+        .u16(FrameCodec.HASH_NETSTREAM)
+        .u16(opcode)
+        .bytes(payload)
+        .u8(0)
+        .toByteArray();
+    for (byte b : frame) {
+      crc ^= (b & 0xFF) << 8;
+      for (int i = 0; i < 8; i++) {
+        crc = ((crc << 1) ^ ((crc & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+      }
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static List<Packet> drainOutbound(EmbeddedChannel channel) {
+    List<Packet> packets = new ArrayList<>();
+    for (Object msg = channel.readOutbound(); msg != null; msg = channel.readOutbound()) {
+      if (msg instanceof ByteBuf buf) {
+        try {
+          byte[] raw = new byte[buf.readableBytes()];
+          buf.readBytes(raw);
+          int offset = 0;
+          while (offset < raw.length) {
+            var verdict = FrameCodec.validate(raw, offset, raw.length - offset);
+            check(verdict.ok(), "valid outbound frame");
+            int end = offset + verdict.header().totalLength();
+            byte[] body = Arrays.copyOfRange(raw, offset + FrameCodec.HEADER_LEN, end);
+            packets.add(new Packet(verdict.header().opcode(), body));
+            offset = end;
+          }
+        } finally {
+          buf.release();
+        }
+      }
+    }
+    return packets;
   }
 
   private static void testFatigueEventReadOnly(Database db) throws Exception {
