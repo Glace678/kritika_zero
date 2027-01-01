@@ -14,8 +14,8 @@ import org.jfzr.forensics.L119ForensicModels.BehaviorFingerprint;
  */
 public final class L119BehaviorSignalExtractor {
   public static final int MIN_ACTIONS_FOR_SIGNAL = 4;
-  private static final long IAI_BIN_MS = 50L;
-  private static final int IAI_BIN_COUNT = 128;
+  private static final double IAI_LOG_BIN_SCALE = 12.0;
+  private static final int IAI_BIN_COUNT = 256;
   private static final long FFT_BIN_MS = 200L;
   private static final int FFT_WINDOW_BINS = 256;
   private static final int FFT_MAX_WINDOWS = 16;
@@ -58,7 +58,8 @@ public final class L119BehaviorSignalExtractor {
     int totalIntervals = sortedTimestampsMs.length - 1;
     for (int i = 1; i < sortedTimestampsMs.length; i++) {
       long delta = Math.max(0L, sortedTimestampsMs[i] - sortedTimestampsMs[i - 1]);
-      int bucket = (int) Math.min(delta / IAI_BIN_MS, IAI_BIN_COUNT - 1);
+      int bucket =
+          Math.min(IAI_BIN_COUNT - 1, (int) Math.floor(Math.log1p(delta) * IAI_LOG_BIN_SCALE));
       bins[bucket]++;
     }
     double entropy = 0.0;

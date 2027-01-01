@@ -29,6 +29,19 @@ import org.jfzr.forensics.L119ForensicModels.GoldTransfer;
  * auxiliary scoring.
  */
 public final class L119BotClusterCorrelator_PR1440 {
+  private static final Set<String> SERVER_BROADCAST_ACTIONS =
+      Set.of(
+          "ENTER_STAGE",
+          "EXIT_STAGE",
+          "COMPLETE_QUEST",
+          "DUNGEON_ENTER",
+          "DUNGEON_EXIT",
+          "QUEST_COMPLETE",
+          "STAGE_ENTER",
+          "STAGE_EXIT",
+          "STAGE_CLEAR",
+          "PARTY_ENTER",
+          "PARTY_EXIT");
   private final L119CybercafeGuardPolicy policy;
 
   public L119BotClusterCorrelator_PR1440() {
@@ -51,13 +64,21 @@ public final class L119BotClusterCorrelator_PR1440 {
 
     Map<String, AccountProfile> profileByAccount = indexProfiles(profiles);
     Map<String, BehaviorFingerprint> fingerprints = extractFingerprints(profileByAccount, actions);
-    Map<String, Integer> actionCounts = countActionsByAccount(actions);
-    Map<PairKey, Integer> syncHits = detectSyncBurstHits(actions);
+    Map<String, Integer> actionCounts = countActionsByAccount(actions, false);
+    Map<String, Integer> activeActionCounts = countActionsByAccount(actions, true);
+    Map<PairKey, SyncHitStats> syncHits = detectSyncBurstHits(actions);
     FunnelAnalysis funnel = detectUnidirectionalGoldFunnels(transfers);
 
     Set<PairKey> candidatePairs = collectBehavioralCandidates(syncHits, funnel.edges());
     EdgeBuildResult edgeBuild =
-        buildGuardedEdges(candidatePairs, profileByAccount, fingerprints, actionCounts, syncHits, funnel.edges());
+        buildGuardedEdges(
+            candidatePairs,
+            profileByAccount,
+            fingerprints,
+            actionCounts,
+            activeActionCounts,
+            syncHits,
+            funnel.edges());
 
     List<BotClusterReport> clusters =
         assembleClusterReports(edgeBuild.acceptedEdges(), profileByAccount, fingerprints, funnel);
@@ -98,15 +119,17 @@ public final class L119BotClusterCorrelator_PR1440 {
     return result;
   }
 
-  private Map<String, Integer> countActionsByAccount(List<ActionEvent> actions) {
+  private Map<String, Integer> countActionsByAccount(List<ActionEvent> actions, boolean activeOnly) {
     Map<String, Integer> counts = new HashMap<>();
     for (ActionEvent event : actions) {
-      counts.merge(event.accountId(), 1, Integer::sum);
+      if (!activeOnly || !isServerBroadcastAction(event.actionType())) {
+        counts.merge(event.accountId(), 1, Integer::sum);
+      }
     }
     return counts;
   }
 
-  private Map<PairKey, Integer> detectSyncBurstHits(List<ActionEvent> actions) {
+  private Map<PairKey, SyncHitStats> detectSyncBurstHits(List<ActionEvent> actions) {
     if (actions.size() < 2) {
       return Map.of();
     }
@@ -120,10 +143,11 @@ public final class L119BotClusterCorrelator_PR1440 {
       scanSyncWindow(sorted, i, first, windowMs, trackers);
     }
 
-    Map<PairKey, Integer> hits = new HashMap<>();
+    Map<PairKey, SyncHitStats> hits = new HashMap<>();
     for (Map.Entry<PairKey, SyncMatchTracker> entry : trackers.entrySet()) {
-      if (entry.getValue().hits >= policy.minSyncHits()) {
-        hits.put(entry.getKey(), entry.getValue().hits);
+      SyncMatchTracker tracker = entry.getValue();
+      if (tracker.hits >= policy.minSyncHits()) {
+        hits.put(entry.getKey(), new SyncHitStats(tracker.hits, tracker.activeHits));
       }
     }
     return hits;
@@ -135,6 +159,7 @@ public final class L119BotClusterCorrelator_PR1440 {
       ActionEvent first,
       long windowMs,
       Map<PairKey, SyncMatchTracker> trackers) {
+    boolean firstClientActive = !isServerBroadcastAction(first.actionType());
     for (int j = firstIdx + 1; j < sorted.size(); j++) {
       ActionEvent second = sorted.get(j);
       if (second.timestampMs() - first.timestampMs() >= windowMs) {
@@ -143,12 +168,18 @@ public final class L119BotClusterCorrelator_PR1440 {
       if (first.accountId().equals(second.accountId())) {
         continue;
       }
-      recordSyncMatch(first.accountId(), firstIdx, second.accountId(), j, trackers);
+      boolean bothClientActive = firstClientActive && !isServerBroadcastAction(second.actionType());
+      recordSyncMatch(first.accountId(), firstIdx, second.accountId(), j, bothClientActive, trackers);
     }
   }
 
   private void recordSyncMatch(
-      String acc1, int idx1, String acc2, int idx2, Map<PairKey, SyncMatchTracker> trackers) {
+      String acc1,
+      int idx1,
+      String acc2,
+      int idx2,
+      boolean clientActive,
+      Map<PairKey, SyncMatchTracker> trackers) {
     boolean ordered = acc1.compareTo(acc2) < 0;
     PairKey key = ordered ? new PairKey(acc1, acc2) : new PairKey(acc2, acc1);
     int idxA = ordered ? idx1 : idx2;
@@ -159,6 +190,15 @@ public final class L119BotClusterCorrelator_PR1440 {
       tracker.lastIdxA = idxA;
       tracker.lastIdxB = idxB;
     }
+    if (clientActive && idxA > tracker.lastActiveIdxA && idxB > tracker.lastActiveIdxB) {
+      tracker.activeHits++;
+      tracker.lastActiveIdxA = idxA;
+      tracker.lastActiveIdxB = idxB;
+    }
+  }
+
+  private static boolean isServerBroadcastAction(String actionType) {
+    return actionType != null && SERVER_BROADCAST_ACTIONS.contains(actionType.trim().toUpperCase(java.util.Locale.ROOT));
   }
 
   private FunnelAnalysis detectUnidirectionalGoldFunnels(List<GoldTransfer> transfers) {
@@ -212,7 +252,7 @@ public final class L119BotClusterCorrelator_PR1440 {
   }
 
   private Set<PairKey> collectBehavioralCandidates(
-      Map<PairKey, Integer> syncHits, Set<PairKey> funnelEdges) {
+      Map<PairKey, SyncHitStats> syncHits, Set<PairKey> funnelEdges) {
     Set<PairKey> candidates = new HashSet<>(syncHits.keySet());
     candidates.addAll(funnelEdges);
     return candidates;
@@ -223,17 +263,24 @@ public final class L119BotClusterCorrelator_PR1440 {
       Map<String, AccountProfile> profiles,
       Map<String, BehaviorFingerprint> fingerprints,
       Map<String, Integer> actionCounts,
-      Map<PairKey, Integer> syncHits,
+      Map<String, Integer> activeActionCounts,
+      Map<PairKey, SyncHitStats> syncHits,
       Set<PairKey> funnelEdges) {
     List<CandidateEdge> accepted = new ArrayList<>();
     int blockedByEntropyGate = 0;
     int blockedByNoTrigger = 0;
 
     for (PairKey pair : candidatePairs) {
-      int hits = syncHits.getOrDefault(pair, 0);
+      SyncHitStats stats = syncHits.get(pair);
+      int hits = stats == null ? 0 : stats.totalHits();
+      int activeHits = stats == null ? 0 : stats.activeHits();
       boolean hasSyncBurst = hits >= policy.minSyncHits();
       boolean hasFunnel = funnelEdges.contains(pair);
       double syncRatio = computeSyncRatio(pair, hits, actionCounts);
+      double activeSyncRatio = computeSyncRatio(pair, activeHits, activeActionCounts);
+      boolean strongActiveSync =
+          activeHits >= policy.minSyncHits()
+              && activeSyncRatio >= L119CybercafeGuardPolicy.DEFAULT_STRONG_SYNC_OVERRIDE_RATIO;
       double networkBonus =
           policy.computeNetworkBonus(profiles.get(pair.a()), profiles.get(pair.b()));
       EdgeGateDecision decision =
@@ -243,7 +290,8 @@ public final class L119BotClusterCorrelator_PR1440 {
               syncRatio,
               hasSyncBurst,
               hasFunnel,
-              networkBonus);
+              networkBonus,
+              strongActiveSync);
       if (!decision.accepted()) {
         if ("NO_BEHAVIORAL_TRIGGER".equals(decision.rejectReason())) {
           blockedByNoTrigger++;
@@ -455,10 +503,15 @@ public final class L119BotClusterCorrelator_PR1440 {
     }
   }
 
+  private record SyncHitStats(int totalHits, int activeHits) {}
+
   private static final class SyncMatchTracker {
     int hits;
     int lastIdxA = -1;
     int lastIdxB = -1;
+    int activeHits;
+    int lastActiveIdxA = -1;
+    int lastActiveIdxB = -1;
   }
 
   private record FunnelAnalysis(Set<PairKey> edges, Map<String, Set<String>> hubSenders) {}

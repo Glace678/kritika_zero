@@ -29,6 +29,13 @@ import org.jfzr.forensics.L119LouvainClusterer.WeightedEdge;
  */
 public final class L119BotClusterCorrelator {
   private static final int BROADCAST_SKIP_MULTIPLIER = 4;
+  private static final long MIN_FUNNEL_GOLD_PER_EDGE = 100_000L;
+  private static final int MIN_FUNNEL_SENDERS = 3;
+  private static final double MIN_FUNNEL_ONE_WAY_RATIO = 0.85;
+  private static final int MIN_ACTIVE_SYNC_BURSTS = 3;
+  private static final double MIN_ACTIVE_SYNC_SHARE = 0.10;
+  private static final double BROADCAST_ONLY_MAX_ENTROPY = 1.2;
+  private static final double BROADCAST_ONLY_MIN_BOT_LIKELIHOOD = 0.75;
   private final CorrelatorConfig config;
 
   public L119BotClusterCorrelator() {
@@ -85,19 +92,60 @@ public final class L119BotClusterCorrelator {
 
   private static Set<Long> indexTransferPairs(
       List<TransferEdge> transfers, Map<String, Integer> idToIndex) {
-    Set<Long> pairs = new HashSet<>();
+    Map<Integer, Map<Integer, Long>> directedGold = new HashMap<>();
     for (TransferEdge edge : transfers) {
       Integer from = idToIndex.get(edge.fromAccountId());
       Integer to = idToIndex.get(edge.toAccountId());
-      if (from != null && to != null && !from.equals(to) && edge.transferCount() > 0) {
-        pairs.add(pairKey(from, to));
+      if (from != null
+          && to != null
+          && !from.equals(to)
+          && edge.transferCount() > 0
+          && edge.goldAmount() > 0L) {
+        directedGold
+            .computeIfAbsent(from, unused -> new HashMap<>())
+            .merge(to, edge.goldAmount(), Long::sum);
+      }
+    }
+    Map<Integer, Set<Integer>> qualifyingSendersByHub = new HashMap<>();
+    for (Map.Entry<Integer, Map<Integer, Long>> fromEntry : directedGold.entrySet()) {
+      int sender = fromEntry.getKey();
+      collectQualifyingFunnelRecipients(
+          sender, fromEntry.getValue(), directedGold, qualifyingSendersByHub);
+    }
+    Set<Long> pairs = new HashSet<>();
+    for (Map.Entry<Integer, Set<Integer>> hubEntry : qualifyingSendersByHub.entrySet()) {
+      if (hubEntry.getValue().size() >= MIN_FUNNEL_SENDERS) {
+        int hub = hubEntry.getKey();
+        for (int sender : hubEntry.getValue()) {
+          pairs.add(pairKey(sender, hub));
+        }
       }
     }
     return pairs;
   }
 
+  private static void collectQualifyingFunnelRecipients(
+      int sender,
+      Map<Integer, Long> outboundMap,
+      Map<Integer, Map<Integer, Long>> directedGold,
+      Map<Integer, Set<Integer>> qualifyingSendersByHub) {
+    for (Map.Entry<Integer, Long> toEntry : outboundMap.entrySet()) {
+      int hub = toEntry.getKey();
+      long outbound = toEntry.getValue();
+      if (outbound < MIN_FUNNEL_GOLD_PER_EDGE) {
+        continue;
+      }
+      long reverse = directedGold.getOrDefault(hub, Map.of()).getOrDefault(sender, 0L);
+      double oneWayShare = (double) outbound / (outbound + reverse);
+      if (oneWayShare >= MIN_FUNNEL_ONE_WAY_RATIO) {
+        qualifyingSendersByHub.computeIfAbsent(hub, unused -> new HashSet<>()).add(sender);
+      }
+    }
+  }
+
   private Map<Long, PairAccumulator> collectSyncMatches(List<AccountProfile> profiles) {
-    int typeCount = ActionType.values().length;
+    ActionType[] actionTypes = ActionType.values();
+    int typeCount = actionTypes.length;
     List<Map<Long, List<BucketHit>>> indexByType = new ArrayList<>(typeCount);
     for (int t = 0; t < typeCount; t++) {
       indexByType.add(new HashMap<>());
@@ -108,9 +156,16 @@ public final class L119BotClusterCorrelator {
     Map<Long, PairAccumulator> accumulators = new HashMap<>();
     int bucketSpan = (int) Math.ceil((double) config.maxSyncDeltaMs() / config.bucketSizeMs());
     for (int t = 0; t < typeCount; t++) {
-      scanActionBuckets(indexByType.get(t), bucketSpan, accumulators);
+      boolean clientActive = isClientActiveAction(actionTypes[t]);
+      scanActionBuckets(indexByType.get(t), bucketSpan, clientActive, accumulators);
     }
     return accumulators;
+  }
+
+  static boolean isClientActiveAction(ActionType type) {
+    return type != ActionType.ENTER_STAGE
+        && type != ActionType.EXIT_STAGE
+        && type != ActionType.COMPLETE_QUEST;
   }
 
   private void indexAccountEvents(
@@ -128,6 +183,7 @@ public final class L119BotClusterCorrelator {
   private void scanActionBuckets(
       Map<Long, List<BucketHit>> bucketMap,
       int bucketSpan,
+      boolean clientActive,
       Map<Long, PairAccumulator> accumulators) {
     if (bucketMap.isEmpty()) {
       return;
@@ -137,7 +193,7 @@ public final class L119BotClusterCorrelator {
     }
     long[] sortedBuckets = sortedKeys(bucketMap);
     for (long bucket : sortedBuckets) {
-      scanSingleBucket(bucket, bucketMap, bucketSpan, accumulators);
+      scanSingleBucket(bucket, bucketMap, bucketSpan, clientActive, accumulators);
     }
   }
 
@@ -145,13 +201,14 @@ public final class L119BotClusterCorrelator {
       long bucket,
       Map<Long, List<BucketHit>> bucketMap,
       int bucketSpan,
+      boolean clientActive,
       Map<Long, PairAccumulator> accumulators) {
     List<BucketHit> current = bucketMap.get(bucket);
     double currentScale = computeBucketScale(current);
     if (currentScale <= 0.0) {
       return;
     }
-    accumulateSameBucket(current, currentScale, accumulators);
+    accumulateSameBucket(current, currentScale, clientActive, accumulators);
     for (int offset = 1; offset <= bucketSpan; offset++) {
       List<BucketHit> neighbor = bucketMap.get(bucket + offset);
       if (neighbor == null) {
@@ -159,7 +216,7 @@ public final class L119BotClusterCorrelator {
       }
       double pairScale = Math.min(currentScale, computeBucketScale(neighbor));
       if (pairScale > 0.0) {
-        accumulateCrossBucket(current, neighbor, pairScale, accumulators);
+        accumulateCrossBucket(current, neighbor, pairScale, clientActive, accumulators);
       }
     }
   }
@@ -189,13 +246,16 @@ public final class L119BotClusterCorrelator {
   }
 
   private void accumulateSameBucket(
-      List<BucketHit> hits, double scale, Map<Long, PairAccumulator> accumulators) {
+      List<BucketHit> hits,
+      double scale,
+      boolean clientActive,
+      Map<Long, PairAccumulator> accumulators) {
     int size = hits.size();
     long maxDelta = config.maxSyncDeltaMs();
     for (int i = 0; i < size; i++) {
       BucketHit a = hits.get(i);
       for (int j = i + 1; j < size; j++) {
-        tryRecordPair(a, hits.get(j), maxDelta, scale, accumulators);
+        tryRecordPair(a, hits.get(j), maxDelta, scale, clientActive, accumulators);
       }
     }
   }
@@ -204,11 +264,12 @@ public final class L119BotClusterCorrelator {
       List<BucketHit> current,
       List<BucketHit> neighbor,
       double scale,
+      boolean clientActive,
       Map<Long, PairAccumulator> accumulators) {
     long maxDelta = config.maxSyncDeltaMs();
     for (BucketHit a : current) {
       for (BucketHit b : neighbor) {
-        tryRecordPair(a, b, maxDelta, scale, accumulators);
+        tryRecordPair(a, b, maxDelta, scale, clientActive, accumulators);
       }
     }
   }
@@ -218,6 +279,7 @@ public final class L119BotClusterCorrelator {
       BucketHit b,
       long maxDelta,
       double scale,
+      boolean clientActive,
       Map<Long, PairAccumulator> accumulators) {
     if (a.accountIdx() == b.accountIdx()) {
       return;
@@ -229,7 +291,7 @@ public final class L119BotClusterCorrelator {
     long key = pairKey(a.accountIdx(), b.accountIdx());
     long anchorTs = Math.min(a.timestampMs(), b.timestampMs());
     PairAccumulator acc = accumulators.computeIfAbsent(key, unused -> new PairAccumulator());
-    acc.addMatch(anchorTs, delta, scale, maxDelta);
+    acc.addMatch(anchorTs, delta, scale, maxDelta, clientActive);
   }
 
   private GraphBuildResult buildGatedGraph(
@@ -273,6 +335,9 @@ public final class L119BotClusterCorrelator {
     if (syncRatio < config.minSyncRatio() || avgBotLikelihood < config.minAvgBotLikelihood()) {
       return;
     }
+    if (isRejectedBroadcastOnlySync(acc, pu, pv, avgBotLikelihood)) {
+      return;
+    }
     double ngramCosine = L119AccountProfileExtractor.sparseCosine(pu.ngramNorm(), pv.ngramNorm());
     double hourlyCosine =
         L119AccountProfileExtractor.denseCosine(pu.hourlyNorm24(), pv.hourlyNorm24());
@@ -294,6 +359,26 @@ public final class L119BotClusterCorrelator {
         new SyncEvidencePair(
             pu.accountId(), pv.accountId(), alignedBursts, acc.medianDeltaMs(), ngramCosine, weight);
     evidenceMap.put(key, evidence);
+  }
+
+  private static boolean isRejectedBroadcastOnlySync(
+      PairAccumulator acc, AccountProfile pu, AccountProfile pv, double avgBotLikelihood) {
+    double activeShare =
+        acc.weightedBursts <= 1e-9 ? 0.0 : acc.activeWeightedBursts / acc.weightedBursts;
+    boolean lacksActiveSync =
+        acc.activeWeightedBursts + 1e-9 < MIN_ACTIVE_SYNC_BURSTS
+            || activeShare < MIN_ACTIVE_SYNC_SHARE;
+    if (!lacksActiveSync) {
+      return false;
+    }
+    boolean sameDevice =
+        !pu.deviceHash().isEmpty() && pu.deviceHash().equals(pv.deviceHash());
+    boolean extremeMacroPair =
+        sameDevice
+            && pu.iaiEntropy() < BROADCAST_ONLY_MAX_ENTROPY
+            && pv.iaiEntropy() < BROADCAST_ONLY_MAX_ENTROPY
+            && avgBotLikelihood >= BROADCAST_ONLY_MIN_BOT_LIKELIHOOD;
+    return !extremeMacroPair;
   }
 
   private static double computeEdgeWeight(
@@ -343,6 +428,7 @@ public final class L119BotClusterCorrelator {
 
   private static final class PairAccumulator {
     double weightedBursts;
+    double activeWeightedBursts;
     long lastAnchorTs = Long.MIN_VALUE;
     long[] deltas = new long[16];
     int deltaCount;
@@ -351,12 +437,16 @@ public final class L119BotClusterCorrelator {
       lastAnchorTs = Long.MIN_VALUE;
     }
 
-    void addMatch(long anchorTs, long deltaMs, double scale, long minSpacingMs) {
+    void addMatch(
+        long anchorTs, long deltaMs, double scale, long minSpacingMs, boolean clientActive) {
       if (lastAnchorTs != Long.MIN_VALUE && Math.abs(anchorTs - lastAnchorTs) < minSpacingMs) {
         return;
       }
       lastAnchorTs = anchorTs;
       weightedBursts += scale;
+      if (clientActive) {
+        activeWeightedBursts += scale;
+      }
       if (deltaCount == deltas.length) {
         deltas = Arrays.copyOf(deltas, deltas.length * 2);
       }
