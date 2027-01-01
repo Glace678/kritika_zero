@@ -5,6 +5,10 @@
 
 package org.jfzr.redteam.guards;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -14,18 +18,23 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 import org.jfzr.data.Database;
+import org.jfzr.economy.TradeModels;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
 import org.jfzr.fairplay.FairPlayRiskRegistry;
 import org.jfzr.fairplay.Signal;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /** Multi-hop face-to-face trade gold aggregation detector (L091 zero-conflict defense capsule). */
 public final class L091_TradeAggregationGuard {
+  private static final Logger LOG = LoggerFactory.getLogger(L091_TradeAggregationGuard.class);
   public static final long DEFAULT_WINDOW_MS = 30L * 60L * 1000L;
   public static final int DEFAULT_MAX_NODES = 10_000;
   public static final int DEFAULT_MAX_TRACE_HOPS = 4;
@@ -36,9 +45,33 @@ public final class L091_TradeAggregationGuard {
   public static final long DEFAULT_MIN_RELAY_GOLD_VOLUME = 1_000_000L;
   public static final int DEFAULT_MIN_RELAY_UPSTREAM_SOURCES = 3;
   public static final double DEFAULT_MIN_PASS_THROUGH_RATIO = 0.85;
-  private static final double ONE_SIDED_GOLD_ASYMMETRY_FLOOR = 0.90;
+  public static final long MIN_ONE_SIDED_GOLD = 10_000L;
+  public static final double ONE_SIDED_NET_GOLD_RATIO_FLOOR = 0.85;
+  public static final long DEFAULT_WHITE_ITEM_BASE_GOLD = 1_000L;
+  public static final long DEFAULT_DIA_GOLD_RATE = 300L;
+  private static final String CHAR_FALLBACK_PREFIX = "char:";
 
   private static final Map<Database, L091_TradeAggregationGuard> DEFAULT_GUARDS = new WeakHashMap<>();
+
+  public record CounterValuation(
+      long whiteItemBaseGold,
+      long diaGoldRate,
+      long explicitCounterItemGoldValue,
+      boolean lowConfidence) {
+    public static final CounterValuation DEFAULT =
+        new CounterValuation(DEFAULT_WHITE_ITEM_BASE_GOLD, DEFAULT_DIA_GOLD_RATE, -1L, false);
+
+    public CounterValuation {
+      if (whiteItemBaseGold < 0L || diaGoldRate < 0L) {
+        throw new IllegalArgumentException("invalid counter valuation");
+      }
+    }
+
+    public static CounterValuation withExplicitItemValue(long itemGoldValue) {
+      return new CounterValuation(
+          DEFAULT_WHITE_ITEM_BASE_GOLD, DEFAULT_DIA_GOLD_RATE, Math.max(0L, itemGoldValue), false);
+    }
+  }
 
   public enum NodeRole {
     NONE,
@@ -87,7 +120,16 @@ public final class L091_TradeAggregationGuard {
       Set<Long> flaggedChainNodes) {}
 
   private record TransferEdge(
-      String tradeId, long senderId, long receiverId, long goldAmount, long timestampMs) {}
+      String tradeId,
+      long senderId,
+      long receiverId,
+      long goldAmount,
+      long timestampMs,
+      boolean lowConfidenceValuation) {}
+
+  private record ItemEstimate(long goldValue, boolean lowConfidence) {}
+
+  private record ItemInfoRow(int itemLevel, String grade) {}
 
   private static final class NodeState {
     final long characterId;
@@ -116,6 +158,7 @@ public final class L091_TradeAggregationGuard {
   private final Set<Long> detectedRelays = new HashSet<>();
   private final Set<Long> detectedSources = new HashSet<>();
   private final Set<Long> detectedWarehouses = new HashSet<>();
+  private int lowConfidenceEdgeCount;
 
   public L091_TradeAggregationGuard() {
     this(Config.defaults(), FairPlayEnforcementEngine.Policy.standard());
@@ -139,31 +182,53 @@ public final class L091_TradeAggregationGuard {
       long partnerGold, long initiatorDia, long partnerDia, int itemsToInitiator,
       int itemsToPartner, long nowMs)
       throws Exception {
+    return onTradeCommitted(
+        db, tradeId, initiatorId, partnerId, initiatorGold, partnerGold,
+        initiatorDia, partnerDia, itemsToInitiator, itemsToPartner, nowMs, CounterValuation.DEFAULT);
+  }
+
+  public static AssessmentResult onTradeCommitted(
+      Database db, String tradeId, long initiatorId, long partnerId, long initiatorGold,
+      long partnerGold, long initiatorDia, long partnerDia, int itemsToInitiator,
+      int itemsToPartner, long nowMs, CounterValuation valuation)
+      throws Exception {
     TradeEvent event = new TradeEvent(
         tradeId, initiatorId, null, partnerId, null, initiatorGold, partnerGold,
         initiatorDia, partnerDia, itemsToInitiator, itemsToPartner, nowMs);
-    return forDatabase(db).recordAndAssess(db, event, true);
+    return forDatabase(db).recordAndAssess(db, event, valuation, true);
   }
 
   public AssessmentResult recordAndAssess(Database db, TradeEvent event, boolean enforceBan)
       throws Exception {
+    return recordAndAssess(db, event, CounterValuation.DEFAULT, enforceBan);
+  }
+
+  public AssessmentResult recordAndAssess(
+      Database db, TradeEvent event, CounterValuation valuation, boolean enforceBan)
+      throws Exception {
     Objects.requireNonNull(event, "event");
-    TransferEdge edge = classifyOneSidedGoldTransfer(event);
+    CounterValuation effectiveValuation = valuation == null ? CounterValuation.DEFAULT : valuation;
+    TransferEdge edge = classifyOneSidedGoldTransfer(db, event, effectiveValuation);
     if (edge == null) {
       return new AssessmentResult(
           false, event.initiatorId(), event.partnerId(), 0L, NodeRole.NONE, NodeRole.NONE,
           null, null, null, null, 0L, 0L, Set.of());
     }
+    String initAccount = resolveAccount(db, event.initiatorId(), event.initiatorAccount());
+    String partAccount = resolveAccount(db, event.partnerId(), event.partnerAccount());
     TraceMetrics receiverMetrics;
     TraceMetrics senderMetrics;
     NodeRole receiverRole;
     NodeRole senderRole;
     Map<Long, String> accountsSnapshot;
     synchronized (graphLock) {
-      rememberAccount(event.initiatorId(), event.initiatorAccount());
-      rememberAccount(event.partnerId(), event.partnerAccount());
+      rememberAccount(event.initiatorId(), initAccount);
+      rememberAccount(event.partnerId(), partAccount);
       pruneExpiredLocked(edge.timestampMs());
       insertEdgeLocked(edge);
+      if (edge.lowConfidenceValuation()) {
+        lowConfidenceEdgeCount++;
+      }
       evictOverflowNodesLocked();
       receiverMetrics = traceNodeLocked(edge.receiverId());
       senderMetrics = traceNodeLocked(edge.senderId());
@@ -214,11 +279,21 @@ public final class L091_TradeAggregationGuard {
     }
   }
 
-  private TransferEdge classifyOneSidedGoldTransfer(TradeEvent event) {
-    if (event.initiatorId() <= 0L || event.partnerId() <= 0L || event.initiatorId() == event.partnerId()) {
-      return null;
+  public int lowConfidenceEdgeCount() {
+    synchronized (graphLock) {
+      return lowConfidenceEdgeCount;
     }
-    if (event.initiatorDia() > 0L || event.partnerDia() > 0L) {
+  }
+
+  public String resolvedAccount(long characterId) {
+    synchronized (graphLock) {
+      return accountDirectory.get(characterId);
+    }
+  }
+
+  private TransferEdge classifyOneSidedGoldTransfer(
+      Database db, TradeEvent event, CounterValuation valuation) {
+    if (event.initiatorId() <= 0L || event.partnerId() <= 0L || event.initiatorId() == event.partnerId()) {
       return null;
     }
     long initGold = Math.max(0L, event.initiatorGold());
@@ -227,17 +302,257 @@ public final class L091_TradeAggregationGuard {
       return null;
     }
     boolean initiatorIsSender = initGold > partGold;
-    int counterItems = initiatorIsSender ? event.itemsToInitiator() : event.itemsToPartner();
-    if (counterItems > 0) {
+    long goldTransferred = initiatorIsSender ? initGold : partGold;
+    if (goldTransferred < MIN_ONE_SIDED_GOLD) {
       return null;
     }
-    long netGold = Math.abs(initGold - partGold);
-    if ((double) netGold / (double) Math.max(initGold, partGold) < ONE_SIDED_GOLD_ASYMMETRY_FLOOR) {
-      return null;
-    }
+    long counterGold = initiatorIsSender ? partGold : initGold;
     long sender = initiatorIsSender ? event.initiatorId() : event.partnerId();
     long receiver = initiatorIsSender ? event.partnerId() : event.initiatorId();
-    return new TransferEdge(event.tradeId(), sender, receiver, netGold, event.timestampMs());
+    long counterDia = Math.max(0L, initiatorIsSender ? event.partnerDia() : event.initiatorDia());
+    int counterItems = Math.max(0, initiatorIsSender ? event.itemsToInitiator() : event.itemsToPartner());
+    long counterDiaGold = saturatingMul(counterDia, valuation.diaGoldRate());
+    ItemEstimate itemEstimate =
+        estimateCounterItems(db, event.tradeId(), receiver, counterItems, valuation);
+    long counterEstimatedGold =
+        saturatingAdd(saturatingAdd(counterGold, counterDiaGold), itemEstimate.goldValue());
+    long netGold = goldTransferred - counterEstimatedGold;
+    if (netGold <= 0L || (double) netGold < (double) goldTransferred * ONE_SIDED_NET_GOLD_RATIO_FLOOR) {
+      return null;
+    }
+    if (itemEstimate.lowConfidence()) {
+      LOG.debug(
+          "[L091] 低置信度对价估值 tradeId={} sender={} receiver={} items={} estGold={}",
+          event.tradeId(), sender, receiver, counterItems, itemEstimate.goldValue());
+    }
+    return new TransferEdge(
+        event.tradeId(), sender, receiver, netGold, event.timestampMs(), itemEstimate.lowConfidence());
+  }
+
+  private ItemEstimate estimateCounterItems(
+      Database db, String tradeId, long itemOwnerId, int counterItems, CounterValuation valuation) {
+    if (counterItems <= 0) {
+      return new ItemEstimate(0L, false);
+    }
+    if (valuation.explicitCounterItemGoldValue() >= 0L) {
+      return new ItemEstimate(valuation.explicitCounterItemGoldValue(), valuation.lowConfidence());
+    }
+    if (db != null && tradeId != null && !tradeId.isBlank()) {
+      ItemEstimate fromDb = queryEscrowedItemEstimate(db, tradeId, itemOwnerId, counterItems, valuation);
+      if (fromDb != null) {
+        return fromDb;
+      }
+    }
+    return new ItemEstimate(saturatingMul(counterItems, valuation.whiteItemBaseGold()), true);
+  }
+
+  private ItemEstimate queryEscrowedItemEstimate(
+      Database db, String tradeId, long ownerId, int expectedItems, CounterValuation valuation) {
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "trade_escrow_items")) {
+        return null;
+      }
+      boolean hasPriceTable = TradeModels.tableExists(conn, "p12_content_item_price");
+      boolean hasItemInfo = TradeModels.tableExists(conn, "ItemInfo");
+      String sql =
+          "SELECT item_id, grade, stack_count, enhance_level FROM trade_escrow_items "
+              + "WHERE trade_id = ? AND owner_id = ?";
+      try (PreparedStatement ps = conn.prepareStatement(sql)) {
+        ps.setString(1, tradeId);
+        ps.setLong(2, ownerId);
+        return sumEscrowedItemRows(conn, ps, expectedItems, hasPriceTable, hasItemInfo, valuation);
+      }
+    } catch (SQLException failure) {
+      LOG.debug("[L091] 查询托管物品估值失败 tradeId={} owner={}: {}", tradeId, ownerId, failure.getMessage());
+      return null;
+    }
+  }
+
+  private ItemEstimate sumEscrowedItemRows(
+      Connection conn, PreparedStatement ps, int expectedItems, boolean hasPriceTable,
+      boolean hasItemInfo, CounterValuation valuation)
+      throws SQLException {
+    long total = 0L;
+    int matched = 0;
+    boolean lowConfidence = false;
+    try (ResultSet rs = ps.executeQuery()) {
+      while (rs.next()) {
+        matched++;
+        String itemId = rs.getString(1);
+        String grade = rs.getString(2);
+        int stack = Math.max(1, rs.getInt(3));
+        int enhance = Math.max(0, rs.getInt(4));
+        ItemEstimate single = estimateSingleItem(conn, itemId, grade, enhance, hasPriceTable, hasItemInfo, valuation);
+        total = saturatingAdd(total, saturatingMul(single.goldValue(), stack));
+        lowConfidence |= single.lowConfidence();
+      }
+    }
+    if (matched == 0) {
+      return null;
+    }
+    if (matched < expectedItems) {
+      long missing = saturatingMul(expectedItems - matched, valuation.whiteItemBaseGold());
+      total = saturatingAdd(total, missing);
+      lowConfidence = true;
+    }
+    return new ItemEstimate(total, lowConfidence);
+  }
+
+  private ItemEstimate estimateSingleItem(
+      Connection conn, String itemId, String grade, int enhance, boolean hasPriceTable,
+      boolean hasItemInfo, CounterValuation valuation)
+      throws SQLException {
+    long catalogPrice = hasPriceTable ? queryCatalogPrice(conn, itemId) : 0L;
+    if (catalogPrice > 0L) {
+      return new ItemEstimate(applyEnhanceMultiplier(catalogPrice, enhance), false);
+    }
+    String resolvedGrade = grade == null ? "" : grade.trim();
+    int itemLevel = 0;
+    if (hasItemInfo && itemId != null && !itemId.isBlank()) {
+      ItemInfoRow info = queryItemInfoLevelAndGrade(conn, itemId);
+      itemLevel = info.itemLevel();
+      if (resolvedGrade.isEmpty() && !info.grade().isEmpty()) {
+        resolvedGrade = info.grade();
+      }
+    }
+    ItemEstimate base = estimateByGradeAndLevel(resolvedGrade, itemLevel, valuation.whiteItemBaseGold());
+    return new ItemEstimate(applyEnhanceMultiplier(base.goldValue(), enhance), base.lowConfidence());
+  }
+
+  private long queryCatalogPrice(Connection conn, String itemId) throws SQLException {
+    if (itemId == null || itemId.isBlank()) {
+      return 0L;
+    }
+    String sql = "SELECT buy_price, sell_price FROM p12_content_item_price WHERE item_id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? Math.max(rs.getLong(1), saturatingMul(Math.max(0L, rs.getLong(2)), 2L)) : 0L;
+      }
+    }
+  }
+
+  private ItemInfoRow queryItemInfoLevelAndGrade(Connection conn, String itemId) throws SQLException {
+    String sql = "SELECT COALESCE(ItemLevel, 0), COALESCE(Grade, '') FROM ItemInfo WHERE Id = ? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setString(1, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return new ItemInfoRow(0, "");
+        }
+        String g = rs.getString(2);
+        return new ItemInfoRow(Math.max(0, rs.getInt(1)), g == null ? "" : g.trim());
+      }
+    }
+  }
+
+  private ItemEstimate estimateByGradeAndLevel(String grade, int itemLevel, long whiteBase) {
+    if (grade == null || grade.isBlank()) {
+      return new ItemEstimate(whiteBase, true);
+    }
+    long levelScale = Math.max(1L, itemLevel / 15L);
+    return switch (grade.trim().toUpperCase(Locale.ROOT)) {
+      case "LOW", "COMMON", "WHITE" -> new ItemEstimate(whiteBase, false);
+      case "MIDDLE", "UNCOMMON", "MAGIC" -> new ItemEstimate(5_000L, false);
+      case "HIGH", "SUPERIOR" -> new ItemEstimate(25_000L, false);
+      case "RARE" -> new ItemEstimate(saturatingMul(50_000L, levelScale), false);
+      case "EPIC", "LEGENDARY" -> new ItemEstimate(500_000L, false);
+      case "MYTH", "MYTHIC" -> new ItemEstimate(1_500_000L, false);
+      default -> new ItemEstimate(whiteBase, true);
+    };
+  }
+
+  private static long applyEnhanceMultiplier(long basePrice, int enhanceLevel) {
+    if (enhanceLevel <= 0 || basePrice <= 0L) {
+      return Math.max(0L, basePrice);
+    }
+    double mult = enhanceLevel <= 7 ? 1.0 + enhanceLevel * 0.25 : Math.min(100.0, 2.75 * Math.pow(1.5, Math.min(enhanceLevel - 7, 12)));
+    return Math.max(basePrice, Math.round(basePrice * mult));
+  }
+
+  private static long saturatingAdd(long a, long b) {
+    if (b > 0L && a > Long.MAX_VALUE - b) {
+      return Long.MAX_VALUE;
+    }
+    return a + b;
+  }
+
+  private static long saturatingMul(long a, long b) {
+    if (a <= 0L || b <= 0L) {
+      return 0L;
+    }
+    if (a > Long.MAX_VALUE / b) {
+      return Long.MAX_VALUE;
+    }
+    return a * b;
+  }
+
+  private String resolveAccount(Database db, long characterId, String providedAccount) {
+    if (providedAccount != null && !providedAccount.isBlank()) {
+      return providedAccount.trim();
+    }
+    if (characterId <= 0L) {
+      return null;
+    }
+    String cached = cachedAccount(characterId);
+    if (cached != null && !isFallbackCharKey(cached)) {
+      return cached;
+    }
+    if (db != null) {
+      String fromDb = queryAccountFromDb(db, characterId);
+      if (fromDb != null && !fromDb.isBlank()) {
+        return fromDb;
+      }
+    }
+    return CHAR_FALLBACK_PREFIX + characterId;
+  }
+
+  private String cachedAccount(long characterId) {
+    synchronized (graphLock) {
+      return accountDirectory.get(characterId);
+    }
+  }
+
+  private String queryAccountFromDb(Database db, long characterId) {
+    try (Connection conn = db.open()) {
+      if (!TradeModels.tableExists(conn, "game_character")
+          || !TradeModels.columnExists(conn, "game_character", "account_id")) {
+        return null;
+      }
+      if (TradeModels.tableExists(conn, "account")
+          && TradeModels.columnExists(conn, "account", "login")) {
+        String login = querySingleString(
+            conn,
+            "SELECT a.login FROM game_character ch JOIN account a ON a.id = ch.account_id WHERE ch.id = ? LIMIT 1",
+            characterId);
+        if (login != null && !login.isBlank()) {
+          return login.trim();
+        }
+      }
+      String accId = querySingleString(
+          conn, "SELECT account_id FROM game_character WHERE id = ? LIMIT 1", characterId);
+      return accId == null || accId.isBlank() ? null : accId.trim();
+    } catch (SQLException failure) {
+      LOG.debug("[L091] 角色归属账号反查失败 charId={}: {}", characterId, failure.getMessage());
+      return null;
+    }
+  }
+
+  private static String querySingleString(Connection conn, String sql, long param) throws SQLException {
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setLong(1, param);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) {
+          return null;
+        }
+        Object val = rs.getObject(1);
+        return val == null ? null : val.toString();
+      }
+    }
+  }
+
+  private static boolean isFallbackCharKey(String account) {
+    return account != null && account.startsWith(CHAR_FALLBACK_PREFIX);
   }
 
   private void rememberAccount(long characterId, String account) {
@@ -456,8 +771,11 @@ public final class L091_TradeAggregationGuard {
     if (db == null) {
       return new FairPlayEnforcementEngine(fairPlayPolicy).assessMonotonic(characterId, nowMs, signal);
     }
-    return FairPlayRiskRegistry.engineFor(db, account, characterId, fairPlayPolicy)
-        .assessMonotonic(characterId, nowMs, signal);
+    FairPlayEnforcementEngine engine =
+        FairPlayRiskRegistry.engineFor(db, account, characterId, fairPlayPolicy);
+    FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(characterId, nowMs, signal);
+    FairPlayRiskRegistry.persist(db, account, characterId, engine);
+    return decision;
   }
 
   private long maybeEnforceBan(
@@ -466,8 +784,9 @@ public final class L091_TradeAggregationGuard {
     if (db == null || decision == null || decision.signal().allowedEvent()) {
       return 0L;
     }
-    boolean alreadyBanned = enforceBan && FairPlayBanStore.isBanned(db, account, decision.owner(), null);
-    return FairPlayBanStore.enforceDecision(db, null, decision, account, null, enforceBan && !alreadyBanned);
+    String banAccount = isFallbackCharKey(account) ? null : account;
+    boolean alreadyBanned = enforceBan && FairPlayBanStore.isBanned(db, banAccount, decision.owner(), null);
+    return FairPlayBanStore.enforceDecision(db, null, decision, banAccount, null, enforceBan && !alreadyBanned);
   }
 
   private void registerUpstreamChainSignals(
