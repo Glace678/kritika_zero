@@ -38,6 +38,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L074_SocialSanitizationGuard;
 import org.jfzr.session.Session;
 import org.jfzr.world.zenithboss.WorldBossQueries;
 import org.slf4j.Logger;
@@ -493,7 +494,16 @@ public final class RaidInstanceService {
     if (dao == null || leaderId <= 0 || normalizedRegion == null) {
       return RaidActionResult.fail(0, COND_INVALID_STATE, "Invalid raid creation parameters");
     }
-    String safeTitle = title == null || title.isBlank() ? normalizedRegion + "-Raid" : title.trim();
+    String safeTitle;
+    if (title == null || title.isBlank()) {
+      safeTitle = normalizedRegion + "-Raid";
+    } else {
+      try {
+        safeTitle = L074_SocialSanitizationGuard.sanitizeSingleLineText(title.trim(), MAX_TITLE_LENGTH);
+      } catch (IllegalArgumentException invalid) {
+        return RaidActionResult.fail(0, COND_INVALID_STATE, "Invalid raid title");
+      }
+    }
     int phases = Math.max(1, maxPhases);
     return dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
@@ -1457,13 +1467,20 @@ public final class RaidInstanceService {
 
   private static void handleEditRaid(
       P12WaveStateDao dao, int actorId, byte[] body, Map<String, Object> overrides) {
-    String title = PvpPacketHandler.tryReadWideString(body, 0);
-    if (actorId <= 0 || title.isEmpty() || title.length() > MAX_TITLE_LENGTH) {
+    String rawTitle = PvpPacketHandler.tryReadWideString(body, 0);
+    String title;
+    try {
+      title = L074_SocialSanitizationGuard.sanitizeSingleLineText(rawTitle, MAX_TITLE_LENGTH);
+    } catch (IllegalArgumentException invalid) {
+      title = "";
+    }
+    if (actorId <= 0 || title.isEmpty()) {
       overrides.put("Result", 1);
       overrides.put("Title", "");
       overrides.put("IsRecruit", false);
       return;
     }
+    final String safeTitle = title;
     boolean isRecruit = readTrailingBoolAfterWstr(body, true);
     int updatedRaid = dao.runAtomic(true, conn -> {
       RaidInstanceStore.ensureSchema(conn);
@@ -1472,14 +1489,14 @@ public final class RaidInstanceService {
         return 0;
       }
       boolean ok = RaidInstanceStore.editRaid(
-          conn, active, actorId, title, isRecruit, System.currentTimeMillis());
+          conn, active, actorId, safeTitle, isRecruit, System.currentTimeMillis());
       return ok ? active : 0;
     });
     if (updatedRaid > 0) {
-      emitEvent(RaidEventType.EDITED, updatedRaid, actorId, 0, title);
+      emitEvent(RaidEventType.EDITED, updatedRaid, actorId, 0, safeTitle);
     }
     overrides.put("Result", updatedRaid > 0 ? 0 : 1);
-    overrides.put("Title", updatedRaid > 0 ? title : "");
+    overrides.put("Title", updatedRaid > 0 ? safeTitle : "");
     overrides.put("IsRecruit", updatedRaid > 0 && isRecruit);
   }
 
@@ -2485,6 +2502,16 @@ public final class RaidInstanceService {
   private static void handleEditRaidOpcode(
       P12WaveStateDao dao, int characterId, byte[] body, Map<String, Object> overrides) {
     RaidWire.EditRaidReq req = RaidWire.decodeEditRaid(body);
+    String sanitizedTitle = null;
+    if (req.valid()) {
+      try {
+        sanitizedTitle =
+            L074_SocialSanitizationGuard.sanitizeSingleLineText(req.title(), MAX_TITLE_LENGTH);
+      } catch (IllegalArgumentException invalid) {
+        sanitizedTitle = null;
+      }
+    }
+    final String safeTitle = sanitizedTitle;
     boolean ok = dao.runAtomic(true, conn -> {
       if (!hasRaidTable(conn)) {
         return false;
@@ -2497,15 +2524,15 @@ public final class RaidInstanceService {
       if (info != null && "FAILED".equals(info.state()) && (body == null || body.length == 0)) {
         return RaidInstanceStore.retryFailedRaid(conn, active, characterId, System.currentTimeMillis());
       }
-      return req.valid() && req.title().length() <= MAX_TITLE_LENGTH && RaidInstanceStore.updateRaidMeta(
-          conn, active, characterId, req.title(), req.isRecruit(), System.currentTimeMillis());
+      return safeTitle != null && RaidInstanceStore.updateRaidMeta(
+          conn, active, characterId, safeTitle, req.isRecruit(), System.currentTimeMillis());
     });
-    if (ok && req.valid()) {
-      emitEvent(RaidEventType.EDITED, findActiveRaidReadOnly(dao, characterId), characterId, 0, req.title());
+    if (ok && safeTitle != null) {
+      emitEvent(RaidEventType.EDITED, findActiveRaidReadOnly(dao, characterId), characterId, 0, safeTitle);
     }
     overrides.put("Result", ok ? 0 : 1);
-    overrides.put("Title", ok && req.valid() ? req.title() : "");
-    overrides.put("IsRecruit", ok && req.valid() && req.isRecruit());
+    overrides.put("Title", ok && safeTitle != null ? safeTitle : "");
+    overrides.put("IsRecruit", ok && safeTitle != null && req.isRecruit());
     overrides.put("BlockExpiration", 0L);
   }
 

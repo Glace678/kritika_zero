@@ -928,6 +928,8 @@ public final class PartyRuntimeService implements AutoCloseable {
       state.emitBlock(leader, PartyModels.OP_S2C_CREATE_PARTY_RESULT, 9, "INVALID_PARTY_INFO");
       return new ActionResult(Status.INVALID_STATE, 9, "INVALID_PARTY_INFO", null);
     }
+    String safeTitle = PartyModels.sanitizePartyText(title, PartyModels.MAX_TITLE_LENGTH);
+    String safeRegion = PartyModels.sanitizePartyText(region, PartyModels.MAX_REGION_LENGTH);
     MemberProfile leaderProfile = state.resolveProfile(leader);
     PartySnapshot snap = null;
     PartySnapshot existingSnap = null;
@@ -939,7 +941,7 @@ public final class PartyRuntimeService implements AutoCloseable {
         int serial = state.nextPartySerial++;
         MutableMember lm = state.memberFromProfile(leader, leaderProfile);
         String effectiveStageId = resolveCreateStageId(stageHash, stageId);
-        MutableParty p = new MutableParty(serial, title, region, stageHash, effectiveStageId,
+        MutableParty p = new MutableParty(serial, safeTitle, safeRegion, stageHash, effectiveStageId,
             difficulty, maxMembers, password, autoAccept, lm);
         state.bridgeCreateRoom(p, leader.characterId());
         state.parties.put(serial, p);
@@ -2290,6 +2292,8 @@ public final class PartyRuntimeService implements AutoCloseable {
       state.emitBlock(leader, PartyModels.OP_S2C_CHANGE_PARTY_INFO_RESULT, 9, "INVALID_PARTY_INFO");
       return new ActionResult(Status.INVALID_STATE, 9, "INVALID_PARTY_INFO", null);
     }
+    String safeTitle = PartyModels.sanitizePartyText(title, PartyModels.MAX_TITLE_LENGTH);
+    String safeRegion = PartyModels.sanitizePartyText(region, PartyModels.MAX_REGION_LENGTH);
     PartySnapshot snap = null;
     LeaderReconcile reconcile = LeaderReconcile.NONE;
     PartySnapshot timedOutWaiting = null;
@@ -2323,8 +2327,8 @@ public final class PartyRuntimeService implements AutoCloseable {
             }
           }
           if (error == null) {
-            p.title = title == null ? "" : title;
-            p.region = region == null ? "" : region;
+            p.title = safeTitle;
+            p.region = safeRegion;
             p.stageHash = stageHash;
             if (resolvedStageId != null) {
               p.stageId = resolvedStageId;

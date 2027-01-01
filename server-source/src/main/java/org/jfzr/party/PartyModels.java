@@ -13,6 +13,7 @@ import org.jfzr.protocol.OpcodeHash;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
+import org.jfzr.redteam.guards.L074_SocialSanitizationGuard;
 
 /** Verified PartySystem opcodes, immutable snapshots, and wire encoders/decoders. */
 public final class PartyModels {
@@ -267,20 +268,33 @@ public final class PartyModels {
     if (text == null) {
       return false;
     }
-    for (int i = 0; i < text.length(); i++) {
-      char c = text.charAt(i);
-      if (c <= 0x1F || c == 0x7F
-          || (c >= '\u202A' && c <= '\u202E')
-          || (c >= '\u2066' && c <= '\u2069')
-          || c == '\u200E' || c == '\u200F') {
+    for (int i = 0; i < text.length(); ) {
+      int cp = text.codePointAt(i);
+      if (L074_SocialSanitizationGuard.isForbiddenCodePoint(cp, false)) {
         return true;
       }
+      i += Character.charCount(cp);
     }
     return false;
   }
 
+  public static String sanitizePartyText(String text, int maxLength) {
+    if (text == null) {
+      return "";
+    }
+    return L074_SocialSanitizationGuard.sanitizeSingleLineText(text, maxLength);
+  }
+
   public static boolean isValidPartyText(String text, int maxLength) {
-    return text == null || (text.length() <= maxLength && !containsForbiddenControlChar(text));
+    if (text == null) {
+      return true;
+    }
+    try {
+      L074_SocialSanitizationGuard.sanitizeSingleLineText(text, maxLength);
+      return true;
+    } catch (IllegalArgumentException invalid) {
+      return false;
+    }
   }
 
   public static boolean isValidPartyInfo(
