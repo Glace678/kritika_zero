@@ -47,6 +47,7 @@ public final class P12MinigameEventRegression {
   private static final int CHAR_KEYPUSH_DAY = 9009;
   private static final int CHAR_CHALLENGE = 9010;
   private static final int CHAR_TICKET_BUILD = 9011;
+  private static final int CHAR_GENERIC = 9012;
   private static final byte[] EMPTY = new byte[0];
   private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
   private static int assertions;
@@ -160,7 +161,7 @@ public final class P12MinigameEventRegression {
               + "(109001, 'MiniMain'), (109002, 'MiniBroke'), (109003, 'MiniLimit'), "
               + "(109004, 'MiniRace'), (109005, 'MiniClock'), (109006, 'MiniOverflow'), "
               + "(109007, 'MiniTicket'), (109008, 'MiniKeyGuard'), (109009, 'MiniKeyDay'), "
-              + "(109010, 'MiniChallenge'), (109011, 'MiniTicketBuild')");
+              + "(109010, 'MiniChallenge'), (109011, 'MiniTicketBuild'), (109012, 'MiniGeneric')");
       st.execute(
           "INSERT INTO game_character(id, account_id, slot_index, name, level, gold) VALUES "
               + "(9001, 109001, 0, 'PilotMain', 60, 50000), "
@@ -173,7 +174,8 @@ public final class P12MinigameEventRegression {
               + "(9008, 109008, 0, 'PilotKeyGuard', 60, 50000), "
               + "(9009, 109009, 0, 'PilotKeyDay', 60, 50000), "
               + "(9010, 109010, 0, 'PilotChallenge', 60, 100000), "
-              + "(9011, 109011, 0, 'PilotTicketBuild', 60, 100000)");
+              + "(9011, 109011, 0, 'PilotTicketBuild', 60, 100000), "
+              + "(9012, 109012, 0, 'PilotGeneric', 60, 50000)");
       st.execute(
           "CREATE TABLE IF NOT EXISTS character_inventory("
               + "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
@@ -214,6 +216,8 @@ public final class P12MinigameEventRegression {
         dao, P12MinigameEventService.EVENT_KEY_KEYPUSH, true, 0L, 0L);
     P12EventConfigStore.configureWindow(
         dao, P12MinigameEventService.EVENT_KEY_BUILDING, true, 0L, 0L);
+    P12EventConfigStore.configureWindow(
+        dao, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, true, 0L, 0L);
   }
 
   private static void verifyEventConfigGate(
@@ -1480,6 +1484,215 @@ public final class P12MinigameEventRegression {
         "0x4B53 allows fresh session after previous timeout and settles 2000");
   }
 
+  private static int readRewardClaimCount(
+      Database database, int characterId, String gameType, String businessDay) throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COUNT(*) FROM p12_minigame_reward_claim "
+                + "WHERE character_id = ? AND game_type = ? AND business_day = ?")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, gameType);
+      ps.setString(3, businessDay);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static int readInventoryItemCount(
+      Database database, int characterId, String itemId) throws Exception {
+    try (Connection conn = database.open();
+        PreparedStatement ps = conn.prepareStatement(
+            "SELECT COALESCE(SUM(stack_count), 0) FROM character_inventory "
+                + "WHERE character_id = ? AND item_id = ?")) {
+      ps.setInt(1, characterId);
+      ps.setString(2, itemId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next() ? rs.getInt(1) : 0;
+      }
+    }
+  }
+
+  private static void verifyGenericMinigameFivePlaysPerDay(
+      Database database, P12WaveStateDao dao) throws Exception {
+    Session actor = makeSession(CHAR_GENERIC, "MiniGeneric");
+    String today = DailyGrants.businessDay().toString();
+    dao.incrementEventProgress(CHAR_GENERIC, P12MinigameEventService.TICKET_GENERIC, 2);
+    long expectedGold = readGold(database, CHAR_GENERIC);
+    int expectedItems =
+        readInventoryItemCount(database, CHAR_GENERIC, P12MinigameEventService.REWARD_ITEM_GENERIC);
+
+    for (int round = 1; round <= P12MinigameEventService.GENERIC_DAILY_LIMIT; round++) {
+      boolean fundedByTicket = round <= 2;
+      Map<String, Object> playReply = dispatchReply(
+          database, actor, P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(round));
+      check(intField(playReply, "Result") == 0, "0xBFD4 round #" + round + " succeeds");
+      if (!fundedByTicket) {
+        expectedGold -= P12MinigameEventService.GENERIC_GOLD_COST;
+      }
+      check(readGold(database, CHAR_GENERIC) == expectedGold, "0xBFD4 round #" + round + " gold");
+
+      Map<String, Object> overlap = dispatchReply(
+          database, actor, P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(round));
+      check(intField(overlap, "Result") != 0, "0xBFD4 overlapping active session rejected #" + round);
+
+      int score = round * 200;
+      Map<String, Object> rewardReply = dispatchReply(
+          database, actor, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(score));
+      check(intField(rewardReply, "Result") == 0, "0x3458 round #" + round + " settles");
+      expectedGold += P12MinigameEventService.GENERIC_GOLD_REWARD;
+      expectedItems += 1;
+      check(readGold(database, CHAR_GENERIC) == expectedGold, "0x3458 round #" + round + " gold");
+      check(
+          readInventoryItemCount(database, CHAR_GENERIC, P12MinigameEventService.REWARD_ITEM_GENERIC)
+              == expectedItems,
+          "0x3458 round #" + round + " item granted");
+      MinigameState state =
+          P12MinigameEventService.loadState(dao, CHAR_GENERIC, P12MinigameEventService.GAME_GENERIC);
+      check(
+          state != null
+              && !state.activeSession()
+              && state.playCount() == round
+              && state.bestScore() == score,
+          "0x3458 round #" + round + " resets active_session=0");
+
+      Map<String, Object> dupReward = dispatchReply(
+          database, actor, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(score));
+      check(intField(dupReward, "Result") != 0, "0x3458 duplicate replay rejected #" + round);
+      check(readGold(database, CHAR_GENERIC) == expectedGold, "duplicate 0x3458 grants no gold");
+    }
+
+    check(
+        readEventToken(database, CHAR_GENERIC, P12MinigameEventService.TICKET_GENERIC) == 0,
+        "generic minigame consumed both tickets");
+    check(
+        readDailyPlayCount(
+                database, CHAR_GENERIC, P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME, today)
+            == P12MinigameEventService.GENERIC_DAILY_LIMIT,
+        "generic minigame daily play_count reaches 5");
+    check(
+        readRewardClaimCount(
+                database, CHAR_GENERIC, P12MinigameEventService.GAME_GENERIC, today)
+            == P12MinigameEventService.GENERIC_DAILY_LIMIT,
+        "generic minigame persists 5 distinct reward_claim rows");
+
+    Map<String, Object> sixthPlay = dispatchReply(
+        database, actor, P12EventSessionService.OP_EVENT_MINIGAME_PLAY, u32Body(1));
+    check(intField(sixthPlay, "Result") != 0, "0xBFD4 6th play rejected by daily limit");
+    check(readGold(database, CHAR_GENERIC) == expectedGold, "rejected 6th 0xBFD4 keeps gold unchanged");
+  }
+
+  private static void verifyLegacyRewardClaimSchemaMigration(Path tempDir) throws Exception {
+    Path legacyDbPath = tempDir.resolve("legacy-reward-claim.db");
+    String today = DailyGrants.businessDay().toString();
+    long now = System.currentTimeMillis();
+    try (Database legacyDb = new Database(legacyDbPath.toString())) {
+      try {
+        seedCharacters(legacyDb);
+        P12WaveStateDao dao = new P12WaveStateDao(legacyDb, P12WaveRouter.batchEngineFor(legacyDb));
+        enableAllMinigameEvents(dao);
+
+        // Create legacy 3-column PK reward claim table and seed a deadlocked round-2 generic state
+        // plus an already-claimed same-day building reward row.
+        try (Connection conn = legacyDb.open();
+            Statement st = conn.createStatement()) {
+          st.execute(
+              "CREATE TABLE p12_minigame_reward_claim ("
+                  + "character_id INTEGER NOT NULL, "
+                  + "game_type TEXT NOT NULL, "
+                  + "business_day TEXT NOT NULL, "
+                  + "milestone_value INTEGER NOT NULL DEFAULT 0, "
+                  + "reward_item_id TEXT NOT NULL, "
+                  + "reward_count INTEGER NOT NULL CHECK(reward_count > 0), "
+                  + "gold_granted INTEGER NOT NULL DEFAULT 0 CHECK(gold_granted >= 0), "
+                  + "claimed_at INTEGER NOT NULL, "
+                  + "PRIMARY KEY (character_id, game_type, business_day))");
+          st.execute(
+              "CREATE TABLE p12_minigame_state ("
+                  + "character_id INTEGER NOT NULL, "
+                  + "game_type TEXT NOT NULL, "
+                  + "play_count INTEGER NOT NULL DEFAULT 0, "
+                  + "current_value INTEGER NOT NULL DEFAULT 0, "
+                  + "best_score INTEGER NOT NULL DEFAULT 0, "
+                  + "active_session INTEGER NOT NULL DEFAULT 0, "
+                  + "jackpot_count INTEGER NOT NULL DEFAULT 0, "
+                  + "last_play_date TEXT NOT NULL DEFAULT '', "
+                  + "updated_at INTEGER NOT NULL, "
+                  + "challenge_nonce INTEGER NOT NULL DEFAULT 0, "
+                  + "expires_at INTEGER NOT NULL DEFAULT 0, "
+                  + "challenge_params TEXT NOT NULL DEFAULT '', "
+                  + "PRIMARY KEY (character_id, game_type))");
+          st.execute(
+              "CREATE TABLE p12_event_daily_participation("
+                  + "character_id INTEGER NOT NULL, event_key TEXT NOT NULL, business_day TEXT NOT NULL, "
+                  + "play_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, "
+                  + "PRIMARY KEY(character_id,event_key,business_day)) WITHOUT ROWID");
+          st.execute(
+              "INSERT INTO p12_minigame_reward_claim VALUES "
+                  + "(" + CHAR_GENERIC + ", 'GENERIC_MINIGAME', '" + today + "', 500, '"
+                  + P12MinigameEventService.REWARD_ITEM_GENERIC + "', 1, 600, " + now + "), "
+                  + "(" + CHAR_GENERIC + ", 'BUILDING', '" + today + "', 3, '"
+                  + P12MinigameEventService.REWARD_ITEM_BUILDING + "', 1, 700, " + now + ")");
+          st.execute(
+              "INSERT INTO p12_minigame_state VALUES "
+                  + "(" + CHAR_GENERIC + ", 'GENERIC_MINIGAME', 2, 1, 500, 1, 0, '"
+                  + today + "', " + now + ", 0, 0, ''), "
+                  + "(" + CHAR_GENERIC + ", 'BUILDING', 1, 3, 3, 0, 0, '"
+                  + today + "', " + now + ", 0, 0, '')");
+          st.execute(
+              "INSERT INTO p12_event_daily_participation VALUES "
+                  + "(" + CHAR_GENERIC + ", '" + P12MinigameEventService.EVENT_KEY_GENERIC_MINIGAME
+                  + "', '" + today + "', 1, " + now + ")");
+        }
+
+        // Trigger migration twice to verify idempotency and zero data loss.
+        dao.runAtomic(true, conn -> {
+          P12MinigameEventService.ensureSchema(conn);
+          P12MinigameEventService.ensureSchema(conn);
+          return null;
+        });
+
+        try (Connection conn = legacyDb.open();
+            Statement st = conn.createStatement();
+            ResultSet rs = st.executeQuery(
+                "SELECT play_index FROM p12_minigame_reward_claim "
+                    + "WHERE character_id = " + CHAR_GENERIC + " AND game_type = 'GENERIC_MINIGAME'")) {
+          check(rs.next() && rs.getInt(1) == 0, "migrated legacy row preserved with play_index=0");
+        }
+
+        // Deadlocked round 2 immediately unblocks on 0x3458 retry.
+        Session actor = makeSession(CHAR_GENERIC, "MiniGeneric");
+        Map<String, Object> unblocked = dispatchReply(
+            legacyDb, actor, P12EventSessionService.OP_EVENT_MINIGAME_REWARD, u32Body(888));
+        check(intField(unblocked, "Result") == 0, "migrated deadlocked round 2 settles via 0x3458");
+        MinigameState stateAfterUnblock =
+            P12MinigameEventService.loadState(dao, CHAR_GENERIC, P12MinigameEventService.GAME_GENERIC);
+        check(
+            stateAfterUnblock != null
+                && !stateAfterUnblock.activeSession()
+                && stateAfterUnblock.bestScore() == 888,
+            "migrated round 2 clears active_session");
+        check(
+            readRewardClaimCount(
+                    legacyDb, CHAR_GENERIC, P12MinigameEventService.GAME_GENERIC, today)
+                == 2,
+            "migrated table stores legacy play_index=0 and new play_index=2");
+
+        // Building reward 0xBF01 must still be rejected once claimed today (play_index=0).
+        Map<String, Object> dupBuilding = P12WaveHandlers.applyBusinessLogic(
+            dao, actor, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_BUILDING_REWARD),
+            new Packet(P12EventSessionService.OP_EVENT_BUILDING_REWARD, u32Body(1)));
+        check(intField(dupBuilding, "Result") != 0, "0xBF01 remains once-per-day after migration");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(legacyDb);
+      }
+    } finally {
+      Files.deleteIfExists(legacyDbPath);
+      Files.deleteIfExists(Path.of(legacyDbPath + "-wal"));
+      Files.deleteIfExists(Path.of(legacyDbPath + "-shm"));
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-p12-minigame-");
     Path dbPath = tempDir.resolve("minigame.db");
@@ -1503,6 +1716,7 @@ public final class P12MinigameEventRegression {
           verifyKeypushStartQuotaAndCrossDaySettlement(database, dao);
           verifyAtomicRollbackAndOverflow(database, dao);
           verifyBuildingPerFloorTickets(database, dao);
+          verifyGenericMinigameFivePlaysPerDay(database, dao);
 
           SqliteWriteBatchEngine engine = P12WaveRouter.batchEngineFor(database);
           check(engine != null && engine.errors() == 0L, "shared batch engine has 0 WAL errors");
@@ -1514,6 +1728,7 @@ public final class P12MinigameEventRegression {
       }
       verifyReloginPersistence(dbPath, goldBeforeLogout);
       verifyRealRewardAndSyncMarkers(tempDir);
+      verifyLegacyRewardClaimSchemaMigration(tempDir);
       System.out.println("{\"p12MinigameAssertions\":" + assertions + ",\"status\":\"PASS\"}");
     } finally {
       Files.deleteIfExists(dbPath);
