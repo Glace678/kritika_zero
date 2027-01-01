@@ -16,7 +16,6 @@ public final class CombatConsistencyValidator {
   public static final long DEFAULT_JITTER_GRACE_MS = 120L;
   public static final long DEFAULT_DEBT_LIMIT_MS = 1_000L;
   public static final long DEFAULT_DEBT_WINDOW_MS = 10_000L;
-  private static final long DEFAULT_COOLDOWN_JITTER_MS = 80L;
   private static final double MAX_GRACE_COOLDOWN_RATIO = 0.4;
 
   private record DebtEntry(long at, long debt) {}
@@ -101,10 +100,27 @@ public final class CombatConsistencyValidator {
   }
 
   public Signal cast(int skill, long at, long cooldown, long cost, long jitterToleranceMs) {
+    if (cooldown < 0 || jitterToleranceMs < 0) {
+      return issue(RESOURCE, 65, cost, energy);
+    }
+    long baseGrace =
+        maxJitterGraceMs > 0L
+            ? Math.min(maxJitterGraceMs, (long) (cooldown * MAX_GRACE_COOLDOWN_RATIO))
+            : 0L;
+    return castInternal(skill, at, cooldown, cost, Math.max(baseGrace, jitterToleranceMs));
+  }
+
+  public Signal castWithExplicitGrace(
+      int skill, long at, long cooldown, long cost, long explicitGraceMs) {
+    return castInternal(skill, at, cooldown, cost, explicitGraceMs);
+  }
+
+  private Signal castInternal(
+      int skill, long at, long cooldown, long cost, long effectiveGrace) {
     if (at < 0
         || cooldown < 0
         || cost < 0
-        || jitterToleranceMs < 0
+        || effectiveGrace < 0
         || cost > energy
         || at > Long.MAX_VALUE - cooldown) {
       return issue(RESOURCE, 65, cost, energy);
@@ -113,11 +129,6 @@ public final class CombatConsistencyValidator {
     long expected = ready.getOrDefault(skill, 0L);
     long early = expected > at ? expected - at : 0L;
     if (early > 0L) {
-      long baseGrace =
-          maxJitterGraceMs > 0L
-              ? Math.min(maxJitterGraceMs, (long) (cooldown * MAX_GRACE_COOLDOWN_RATIO))
-              : Math.min(DEFAULT_COOLDOWN_JITTER_MS, cooldown / 10L);
-      long effectiveGrace = Math.max(baseGrace, jitterToleranceMs);
       if (early > effectiveGrace || (maxEarlyDebtMs > 0L && exceedsDebtBudget(skill, at, early))) {
         return issue(COOLDOWN, 60, early, effectiveGrace);
       }

@@ -247,6 +247,23 @@ public final class L136StealthMovementTest {
           "2s 停顿后 checkPosition 应放行");
       int after = FairPlayReportBridge.telemetryObservations(session);
       check(after == before + 1, "checkPosition 经 2s 停顿不得清空遥测流，期望=" + (before + 1) + " 实际=" + after);
+
+      int expectedObs = after;
+      long clientMs = 3100L;
+      for (int step = 1; step <= 3; step++) {
+        Thread.sleep(2050L);
+        clientMs += 2050L;
+        check(
+            FairPlayReportBridge.checkPosition(
+                    null, session, new float[] {20f + step * 10f, 0f, 0f}, clientMs)
+                .allowedEvent(),
+            "连续 2s 间隔第 " + step + " 帧 checkPosition 应放行");
+        expectedObs++;
+        int currentObs = FairPlayReportBridge.telemetryObservations(session);
+        check(
+            currentObs == expectedObs,
+            "连续 2s 间隔第 " + step + " 帧必须持续累计遥测观测，期望=" + expectedObs + " 实际=" + currentObs);
+      }
     } finally {
       FairPlayReportBridge.clear(session);
       if (prevProp == null) {

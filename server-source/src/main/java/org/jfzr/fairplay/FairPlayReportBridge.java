@@ -49,7 +49,6 @@ public final class FairPlayReportBridge {
   public static final String ENFORCE_REPORTS_PROP = "jfzr.p9.enforceReports";
   public static final String TELEMETRY_SAMPLING_PROP = "jfzr.p9.telemetrySampling";
   public static final String COOLDOWN_JITTER_PROP = "jfzr.p9.cooldownJitterMs";
-  private static final long DEFAULT_COOLDOWN_JITTER_MS = 80L;
   public static final String TELEMETRY_SAMPLING_ALIAS_PROP = "jfzr.fairplay.telemetrySampling";
   public static final long MAX_MOBILITY_WINDOW_MS = 5_000L;
   private static final double TELEMETRY_POSITION_SCALE = 0.01;
@@ -106,7 +105,7 @@ public final class FairPlayReportBridge {
   private static final Map<Database, FairPlayEnforcementEngine.Policy> LAST_VALID_POLICIES =
       Collections.synchronizedMap(new WeakHashMap<>());
   private static final int POLICY_READ_MAX_ATTEMPTS = 3;
-  static final int STATE_MAX_ENTRIES = 16_384;
+  static final int STATE_MAX_ENTRIES = MAX_STATES;
   private static final long STATE_CLEANUP_INTERVAL_MS = 60L * 1000L;
   private static final AtomicLong LAST_STATE_CLEANUP_MS = new AtomicLong();
   private static final AtomicLong SIGNAL_RECORD_FAILURES = new AtomicLong();
@@ -671,8 +670,12 @@ public final class FairPlayReportBridge {
         if (safeCost > state.combat.energy()) {
           state.combat.replenishEnergy(INITIAL_CAST_ENERGY);
         }
-        long jitterMs = resolveCooldownJitterMs(safeCooldown);
-        signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost, jitterMs);
+        long explicitJitterMs = resolveCooldownJitterMs(safeCooldown);
+        signal =
+            explicitJitterMs >= 0L
+                ? state.combat.castWithExplicitGrace(
+                    skillHash, nowMs, safeCooldown, safeCost, explicitJitterMs)
+                : state.combat.cast(skillHash, nowMs, safeCooldown, safeCost, 0L);
         state.lastSignal = signal;
       }
       if (!signal.allowedEvent()) {
@@ -686,19 +689,19 @@ public final class FairPlayReportBridge {
   }
 
   private static long resolveCooldownJitterMs(long cooldownMs) {
-    if (cooldownMs <= 0L) {
-      return 0L;
-    }
-    long configured = DEFAULT_COOLDOWN_JITTER_MS;
     String raw = System.getProperty(COOLDOWN_JITTER_PROP);
-    if (raw != null && !raw.isBlank()) {
-      try {
-        configured = Long.parseLong(raw.trim());
-      } catch (NumberFormatException ignored) {
-        configured = DEFAULT_COOLDOWN_JITTER_MS;
-      }
+    if (raw == null || raw.isBlank()) {
+      return -1L;
     }
-    return Math.min(Math.max(0L, configured), cooldownMs / 4L);
+    try {
+      long configured = Long.parseLong(raw.trim());
+      if (configured < 0L) {
+        return -1L;
+      }
+      return cooldownMs <= 0L ? 0L : Math.min(configured, cooldownMs / 4L);
+    } catch (NumberFormatException ignored) {
+      return -1L;
+    }
   }
 
   /**
@@ -1499,10 +1502,8 @@ public final class FairPlayReportBridge {
         }
         archiveReviewedMonitor(state.telemetry.monitor(), nowMs);
         startNewTelemetryEpoch(state, scaledPos, nowNanos);
-      } else if (state.telemetryLastEventNanos <= 0L
-          || (nowNanos - state.telemetryLastEventNanos) > 1_900_000_000L) {
+      } else if (state.telemetryLastEventNanos <= 0L) {
         resyncTelemetryState(state, scaledPos, nowNanos);
-        return Signal.OK;
       }
       eventNanos = Math.max(state.telemetryLastEventNanos + 16_666_667L, nowNanos);
       receiptNanos = Math.max(state.telemetryLastReceiptNanos, eventNanos);
@@ -1977,16 +1978,16 @@ public final class FairPlayReportBridge {
     SessionState existing = STATES.get(key);
     if (existing != null) {
       existing.touch(session, nowMs);
-      if (STATES.size() > STATE_MAX_ENTRIES) {
-        evictStaleStates(nowMs, STATE_IDLE_TTL_MS, STATE_MAX_ENTRIES);
+      if (STATES.size() > MAX_STATES) {
+        evictStaleStates(nowMs, STATE_IDLE_TTL_MS, MAX_STATES);
       }
       return existing;
     }
     maybeCleanupStates(nowMs);
     SessionState created = STATES.computeIfAbsent(key, ignored -> new SessionState(session, nowMs));
     created.touch(session, nowMs);
-    if (STATES.size() > STATE_MAX_ENTRIES) {
-      evictStaleStates(nowMs, STATE_IDLE_TTL_MS, STATE_MAX_ENTRIES);
+    if (STATES.size() > MAX_STATES) {
+      evictStaleStates(nowMs, STATE_IDLE_TTL_MS, MAX_STATES);
     }
     return created;
   }
@@ -1994,14 +1995,14 @@ public final class FairPlayReportBridge {
   private static void maybeCleanupStates(long nowMs) {
     int size = STATES.size();
     long lastCleanup = LAST_STATE_CLEANUP_MS.get();
-    boolean overCap = size >= STATE_MAX_ENTRIES;
+    boolean overCap = size >= MAX_STATES;
     boolean intervalElapsed = nowMs - lastCleanup >= STATE_CLEANUP_INTERVAL_MS && size > 0;
     if (!overCap && !intervalElapsed) {
       return;
     }
     if (overCap || LAST_STATE_CLEANUP_MS.compareAndSet(lastCleanup, nowMs)) {
       LAST_STATE_CLEANUP_MS.set(nowMs);
-      evictStaleStates(nowMs, STATE_IDLE_TTL_MS, STATE_MAX_ENTRIES);
+      evictStaleStates(nowMs, STATE_IDLE_TTL_MS, MAX_STATES);
     }
   }
 
