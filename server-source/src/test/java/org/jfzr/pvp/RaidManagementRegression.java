@@ -806,10 +806,10 @@ public final class RaidManagementRegression {
       // Even if stale requester/invite rows exist, EntryPolicy.STRICT rejects low-level/low-cp on AnswerJoinRaid & AnswerJoinRaidRequester
       long now = System.currentTimeMillis();
       try (Connection conn = db.open()) {
-        RaidInstanceStore.upsertJoinRequester(conn, raidA, 8104, 81040L, "LowLvl", "Region_A", 45, 2, now);
-        RaidInstanceStore.upsertJoinRequester(conn, raidA, 8105, 81050L, "LowCp", "Region_A", 70, 2, now);
-        RaidInstanceStore.upsertJoinInvite(conn, raidA, 8104, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
-        RaidInstanceStore.upsertJoinInvite(conn, raidA, 8105, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
+        RaidApplicationStore.upsertJoinRequester(conn, raidA, 8104, 81040L, "LowLvl", "Region_A", 45, 2, now);
+        RaidApplicationStore.upsertJoinRequester(conn, raidA, 8105, 81050L, "LowCp", "Region_A", 70, 2, now);
+        RaidApplicationStore.upsertJoinInvite(conn, raidA, 8104, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
+        RaidApplicationStore.upsertJoinInvite(conn, raidA, 8105, 8101, 81010L, "LeadA", "Region_A", now, now + 60_000L);
       }
       check(Integer.valueOf(1).equals(
           dispatch(testDao, 8101, RaidInstanceService.OP_ANSWER_JOIN, u64AndInt(8104L, 1)).get("Result")),

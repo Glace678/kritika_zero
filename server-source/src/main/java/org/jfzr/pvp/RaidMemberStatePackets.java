@@ -54,7 +54,7 @@ final class RaidMemberStatePackets {
     final int fOverPower = overPower;
     final boolean hasUpdate = body.length >= 16;
     int[] raidHolder = {0};
-    List<RaidInstanceStore.MemberRow> members = dao.runAtomic(hasUpdate, conn -> {
+    List<RaidRosterStore.MemberRow> members = dao.runAtomic(hasUpdate, conn -> {
       if (!hasUpdate && !RaidDirectory.hasRaidTable(conn)) {
         return List.of();
       }
@@ -67,12 +67,12 @@ final class RaidMemberStatePackets {
       }
       raidHolder[0] = active;
       if (hasUpdate) {
-        int resolvedLevel = fLevel > 0 ? fLevel : RaidInstanceStore.loadMemberLevel(conn, characterId);
+        int resolvedLevel = fLevel > 0 ? fLevel : RaidEntryStore.loadMemberLevel(conn, characterId);
         // 禁止经 UpdateRaidMemberInfo 绕过 ChangeRaidReadyState / JoinWaitingVillage 直接改写准备态与等待区标志
-        RaidInstanceStore.updateMemberProfile(
+        RaidRosterStore.updateMemberProfile(
             conn, active, characterId, resolvedLevel, fDps, fOverPower, null, null);
       }
-      return RaidInstanceStore.loadMembers(conn, active);
+      return RaidRosterStore.loadMembers(conn, active);
     });
     if (members == null) {
       overrides.put("Result", 1);
@@ -115,22 +115,22 @@ final class RaidMemberStatePackets {
         return false;
       }
       int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
-      if (active <= 0 || !RaidInstanceStore.isMember(conn, active, characterId)) {
+      if (active <= 0 || !RaidRosterStore.isMember(conn, active, characterId)) {
         return false;
       }
-      RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
+      RaidLeadershipStore.RaidStateInfo info = RaidLeadershipStore.loadRaidStateInfo(conn, active);
       if (info == null || !"RECRUITING".equals(info.state())) {
         return false;
       }
       serialOut[0] = active;
       if (op == OP_AUTO_JOIN_DELAY) {
-        if (!RaidInstanceStore.setMemberActive(conn, active, characterId)) {
+        if (!RaidRosterStore.setMemberActive(conn, active, characterId)) {
           return false;
         }
         snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
         return true;
       }
-      RaidInstanceStore.updateMemberFlag(conn, "in_waiting_village", active, characterId, op == OP_JOIN_WAITING);
+      RaidRosterStore.updateMemberFlag(conn, "in_waiting_village", active, characterId, op == OP_JOIN_WAITING);
       snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
       return true;
     });
@@ -183,19 +183,19 @@ final class RaidMemberStatePackets {
       return new LeaveOpOutcome(false, false, 0L, 0L, null);
     }
     serialOut[0] = active;
-    RaidInstanceStore.RaidStateInfo stateInfo = RaidInstanceStore.loadRaidStateInfo(conn, active);
+    RaidLeadershipStore.RaidStateInfo stateInfo = RaidLeadershipStore.loadRaidStateInfo(conn, active);
     if (stateInfo == null) {
       return new LeaveOpOutcome(false, false, 0L, 0L, null);
     }
     if (req.isDelay() && "IN_PROGRESS".equals(stateInfo.state())) {
-      if (!RaidInstanceStore.markMemberDelayed(conn, active, characterId, now)) {
+      if (!RaidLeadershipStore.markMemberDelayed(conn, active, characterId, now)) {
         return new LeaveOpOutcome(false, false, 0L, 0L, null);
       }
       return new LeaveOpOutcome(
           true, true, 0L, RaidInstanceService.toDotNetTicks(now), RaidInstanceStore.loadRaidSnapshot(conn, active));
     }
-    RaidInstanceStore.LeaveOutcome res =
-        RaidInstanceStore.leaveRaidWithOutcome(conn, active, characterId, now);
+    RaidLeadershipStore.LeaveOutcome res =
+        RaidLeadershipStore.leaveRaidWithOutcome(conn, active, characterId, now);
     RaidInstanceStore.RaidSnapshot snap =
         res.removed() ? RaidInstanceStore.loadRaidSnapshot(conn, active) : null;
     return new LeaveOpOutcome(res.removed(), false, res.newLeaderAccountId(), 0L, snap);
@@ -233,16 +233,16 @@ final class RaidMemberStatePackets {
       if (active <= 0) {
         return false;
       }
-      RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
+      RaidLeadershipStore.RaidStateInfo info = RaidLeadershipStore.loadRaidStateInfo(conn, active);
       if (info == null || !"RECRUITING".equals(info.state())) {
         return false;
       }
-      RaidInstanceStore.MemberRow row = RaidInstanceStore.loadMember(conn, active, characterId);
+      RaidRosterStore.MemberRow row = RaidRosterStore.loadMember(conn, active, characterId);
       if (row == null) {
         return false;
       }
       boolean nextReady = req.explicit() ? req.ready() : !row.isReady();
-      RaidInstanceStore.updateMemberFlag(conn, "is_ready", active, characterId, nextReady);
+      RaidRosterStore.updateMemberFlag(conn, "is_ready", active, characterId, nextReady);
       memberStateOut[0] = nextReady ? 2 : 1;
       nextReadyOut[0] = nextReady;
       snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);

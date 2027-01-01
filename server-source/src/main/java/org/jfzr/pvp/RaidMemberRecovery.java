@@ -80,24 +80,24 @@ final class RaidMemberRecovery {
       return null;
     }
     RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
-    RaidInstanceStore.MemberDetail actor = RaidInstanceStore.loadMemberDetail(conn, active, actorId);
+    RaidRosterStore.MemberDetail actor = RaidRosterStore.loadMemberDetail(conn, active, actorId);
     if (detail == null || actor == null) {
       return null;
     }
     if (!canRemoveTimeoutMembers(conn, detail, actor, cutoffMs)) {
       return null;
     }
-    List<Integer> timedOut = RaidInstanceStore.loadTimedOutMemberIds(conn, active, cutoffMs);
+    List<Integer> timedOut = RaidLeadershipStore.loadTimedOutMemberIds(conn, active, cutoffMs);
     if (timedOut.isEmpty()) {
       return new TimeoutRemovalResult(active, List.of(), 0, 0L, null, null);
     }
     List<RemovedMemberInfo> removed = new ArrayList<>(timedOut.size());
     boolean leaderRemoved = false;
     for (int id : timedOut) {
-      RaidInstanceStore.MemberProfile profile = RaidInstanceStore.loadMemberProfile(conn, active, id);
+      RaidRosterStore.MemberProfile profile = RaidRosterStore.loadMemberProfile(conn, active, id);
       String name = profile != null && profile.playerName() != null ? profile.playerName() : "";
       boolean wasLeader = id == detail.leaderId();
-      RaidInstanceStore.removeMember(conn, active, id);
+      RaidRosterStore.removeMember(conn, active, id);
       removed.add(new RemovedMemberInfo(id, name, wasLeader));
       if (wasLeader) {
         leaderRemoved = true;
@@ -108,15 +108,15 @@ final class RaidMemberRecovery {
 
   private static boolean canRemoveTimeoutMembers(
       Connection conn, RaidInstanceStore.RaidDetail detail,
-      RaidInstanceStore.MemberDetail actor, long cutoffMs) throws SQLException {
+      RaidRosterStore.MemberDetail actor, long cutoffMs) throws SQLException {
     if (detail.leaderId() == actor.characterId()) {
       return true;
     }
     if (actor.isDelayed()) {
       return false;
     }
-    RaidInstanceStore.MemberDetail leader =
-        RaidInstanceStore.loadMemberDetail(conn, detail.raidSerial(), detail.leaderId());
+    RaidRosterStore.MemberDetail leader =
+        RaidRosterStore.loadMemberDetail(conn, detail.raidSerial(), detail.leaderId());
     return leader != null && leader.isDelayed()
         && leader.logoutTimeMs() > 0L && leader.logoutTimeMs() <= cutoffMs;
   }
@@ -127,17 +127,17 @@ final class RaidMemberRecovery {
     int newLeaderId = 0;
     long newLeaderAccountId = 0L;
     String terminalState = null;
-    RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextOnlineMember(conn, active);
+    RaidLeadershipStore.NextLeader next = RaidLeadershipStore.findNextOnlineMember(conn, active);
     if (next == null) {
       if ("IN_PROGRESS".equals(detail.state())) {
-        RaidInstanceStore.failRaidInTx(conn, active, now);
+        RaidLeadershipStore.failRaidInTx(conn, active, now);
         terminalState = "FAILED";
       } else {
-        RaidInstanceStore.disbandRaid(conn, active, now);
+        RaidLeadershipStore.disbandRaid(conn, active, now);
         terminalState = "DISBANDED";
       }
     } else if (leaderRemoved) {
-      RaidInstanceStore.transferLeader(conn, active, next, now);
+      RaidLeadershipStore.transferLeader(conn, active, next, now);
       newLeaderId = next.characterId();
       newLeaderAccountId = next.accountId();
     }
@@ -185,18 +185,18 @@ final class RaidMemberRecovery {
     int reqSerial = body != null && body.length >= 4 ? (int) new PacketReader(body).u32() : 0;
     long now = System.currentTimeMillis();
     AutoJoinOutcome outcome = dao.runRaidAtomic(conn -> {
-      int active = RaidInstanceStore.findDelayedActiveRaid(conn, characterId, reqSerial);
+      int active = RaidLeadershipStore.findDelayedActiveRaid(conn, characterId, reqSerial);
       if (active <= 0) {
         return new AutoJoinOutcome(0, null);
       }
-      RaidInstanceStore.MemberDetail member = RaidInstanceStore.loadMemberDetail(conn, active, characterId);
+      RaidRosterStore.MemberDetail member = RaidRosterStore.loadMemberDetail(conn, active, characterId);
       if (member == null || !member.isDelayed()) {
         return new AutoJoinOutcome(0, null);
       }
       if (member.logoutTimeMs() > 0L && (now - member.logoutTimeMs()) > DEFAULT_DISCONNECT_GRACE_MS) {
         return new AutoJoinOutcome(0, null);
       }
-      if (!RaidInstanceStore.restoreDelayedMember(conn, active, characterId)) {
+      if (!RaidLeadershipStore.restoreDelayedMember(conn, active, characterId)) {
         return new AutoJoinOutcome(0, null);
       }
       return new AutoJoinOutcome(active, RaidInstanceStore.loadRaidSnapshot(conn, active));

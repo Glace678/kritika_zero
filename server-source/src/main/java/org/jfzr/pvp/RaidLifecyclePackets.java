@@ -44,9 +44,9 @@ final class RaidLifecyclePackets {
     }
     int serial = outcome.raidSerial();
     RaidInstanceStore.RaidDetail[] detailHolder = new RaidInstanceStore.RaidDetail[1];
-    List<RaidInstanceStore.MemberRow> members = dao.runAtomic(false, conn -> {
+    List<RaidRosterStore.MemberRow> members = dao.runAtomic(false, conn -> {
       detailHolder[0] = RaidInstanceStore.loadRaidDetail(conn, serial);
-      return RaidInstanceStore.loadMembers(conn, serial);
+      return RaidRosterStore.loadMembers(conn, serial);
     });
     RaidInstanceStore.RaidDetail detail = detailHolder[0];
     if (detail == null) {
@@ -112,7 +112,7 @@ final class RaidLifecyclePackets {
       }
       int active = req.raidSerial() > 0 ? req.raidSerial() : RaidInstanceStore.findActiveRaid(conn, characterId);
       if (active <= 0 && op == OP_UPDATE_STAGE_STATE) {
-        active = RaidInstanceStore.findLatestStageReadableRaid(conn, characterId);
+        active = RaidStageStore.findLatestStageReadableRaid(conn, characterId);
       }
       if (active <= 0) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "No active raid found");
@@ -120,21 +120,21 @@ final class RaidLifecyclePackets {
       long now = System.currentTimeMillis();
       RaidActionResult res;
       if (op == OP_START_RAID) {
-        RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
+        RaidLeadershipStore.RaidStateInfo info = RaidLeadershipStore.loadRaidStateInfo(conn, active);
         if (info != null && "FAILED".equals(info.state())) {
           wasRetry[0] = true;
-          res = RaidInstanceStore.retryFailedRaid(conn, active, characterId, now)
+          res = RaidStageStore.retryFailedRaid(conn, active, characterId, now)
               ? RaidActionResult.ok(active)
               : RaidActionResult.fail(active, COND_INVALID_STATE, "Only leader can retry failed raid");
         } else {
-          res = RaidInstanceStore.startRaidWithPolicy(
+          res = RaidStageStore.startRaidWithPolicy(
               conn, active, characterId, wk, now, StartRaidPolicy.STRICT);
         }
       } else if (op == OP_RAID_FAIL) {
-        res = RaidInstanceStore.failRaidByLeader(conn, active, characterId, now)
+        res = RaidStageStore.failRaidByLeader(conn, active, characterId, now)
             ? RaidActionResult.ok(active)
             : RaidActionResult.fail(active, COND_INVALID_STATE, "Raid fail rejected");
-      } else if (!RaidInstanceStore.isStageReadableByMember(conn, active, characterId)) {
+      } else if (!RaidStageStore.isStageReadableByMember(conn, active, characterId)) {
         res = RaidActionResult.fail(active, COND_INVALID_STATE, "Stage state update rejected");
       } else {
         completedDetail[0] = RaidInstanceStore.loadRaidDetail(conn, active);
@@ -181,7 +181,7 @@ final class RaidLifecyclePackets {
     long startTs = stageSnap[0] != null && stageSnap[0].stageStateStartTimeMs() > 0L
         ? stageSnap[0].stageStateStartTimeMs() : Math.max(1L, d.updatedAt());
     long startTicks = RaidInstanceService.toDotNetTicks(startTs);
-    List<RaidInstanceStore.StageStateRecord> stageRows =
+    List<RaidStageStore.StageStateRecord> stageRows =
         snapOut[0] != null ? snapOut[0].stageStates() : List.of();
     ContainerPayload stageList = RaidPackets.encodeStageStates(
         d.raidSerial(), d.currentPhase(), d.maxPhases(), d.progressPoint(), d.state(), stageRows);

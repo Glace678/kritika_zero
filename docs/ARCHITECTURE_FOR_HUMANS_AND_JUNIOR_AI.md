@@ -42,7 +42,9 @@ SaleSchedule 统一按周几、时段和跨午夜边界判断是否开售。Rewa
 
 建团/开战、申请审批、邀请、伤害进度、周锁和掉落分别看 RaidFormation、RaidApplications、RaidInvitations、RaidCombatProgress、RaidLootSettlement。RaidDirectory 读大厅，RaidPackets 只编解码，不替服务写库；全局招募不等于向某团发申请。
 
-RaidTables 维护 9 张表和旧成员的 5 列。P12WaveStateDao.runRaidAtomic 只在提交后共享已核实的表版本。团队成员列表和单个成员共用 RaidInstanceStore 的一次带索引查询；老库缺输出、战力或登出时间时照旧给零，普通查询不建表。
+RaidTables 维护 9 张表和旧成员的 5 列。P12WaveStateDao.runRaidAtomic 只在提交后共享已核实的表版本。团队成员列表和单个成员共用 RaidRosterStore 的一次带索引查询；老库缺输出、战力或登出时间时照旧给零，普通查询不建表。
+
+表查询按用途找：RaidEntryStore 查准入和周锁；RaidRosterStore 查名册/资料；RaidLeadershipStore 负责离队交接与重连；RaidApplicationStore 负责报名邀请；RaidStageStore 负责开团、重试、关卡与战利品；RaidVoteStore 持久化票数；RaidInstanceStore 保留目录和快照。指定团本 0 的报名与查询角色最近一份报名不是同一语义。普通报名仍使用调用方事务。
 
 ### 称号续期与 SQLite 夹具
 

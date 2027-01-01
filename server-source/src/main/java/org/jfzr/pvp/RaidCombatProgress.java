@@ -22,14 +22,14 @@ final class RaidCombatProgress {
 
   private record AdvanceResult(
       int nextPhase, int maxPhases, int progressPoint, long updatedAtMs,
-      List<Integer> memberIds, List<RaidInstanceStore.StageStateRecord> stageStates) {}
+      List<Integer> memberIds, List<RaidStageStore.StageStateRecord> stageStates) {}
 
   static boolean retryFailedRaid(P12WaveStateDao dao, int raidSerial, int leaderId) {
     if (dao == null || raidSerial <= 0 || leaderId <= 0) {
       return false;
     }
     return dao.runRaidAtomic(conn -> {
-      return RaidInstanceStore.retryFailedRaid(
+      return RaidStageStore.retryFailedRaid(
           conn, raidSerial, leaderId, System.currentTimeMillis());
     });
   }
@@ -40,7 +40,7 @@ final class RaidCombatProgress {
       return false;
     }
     return dao.runRaidAtomic(conn -> {
-      return RaidInstanceStore.addMemberDamage(conn, raidSerial, characterId, damage);
+      return RaidStageStore.addMemberDamage(conn, raidSerial, characterId, damage);
     });
   }
 
@@ -91,14 +91,14 @@ final class RaidCombatProgress {
         }
       }
       int completedPhase = Math.max(1, current);
-      RaidInstanceStore.upsertStageState(conn, raidSerial, completedPhase, stageId, 2, nextProgress, now);
+      RaidStageStore.upsertStageState(conn, raidSerial, completedPhase, stageId, 2, nextProgress, now);
       if (next > completedPhase) {
-        RaidInstanceStore.upsertStageState(conn, raidSerial, next, "", 1, nextProgress, now);
+        RaidStageStore.upsertStageState(conn, raidSerial, next, "", 1, nextProgress, now);
       }
       return new AdvanceResult(
           next, max, nextProgress, now,
-          RaidInstanceStore.loadMemberIds(conn, raidSerial),
-          List.copyOf(RaidInstanceStore.loadStageStates(conn, raidSerial)));
+          RaidRosterStore.loadMemberIds(conn, raidSerial),
+          List.copyOf(RaidStageStore.loadStageStates(conn, raidSerial)));
     });
     if (result.nextPhase() >= 0 && !result.memberIds().isEmpty()) {
       ContainerPayload stageList = RaidPackets.encodeStageStates(
@@ -157,7 +157,7 @@ final class RaidCombatProgress {
     if (detail == null) {
       return null;
     }
-    List<RaidInstanceStore.StageStateRecord> rows = RaidInstanceStore.loadStageStates(conn, raidSerial);
+    List<RaidStageStore.StageStateRecord> rows = RaidStageStore.loadStageStates(conn, raidSerial);
     List<StageEntry> entries = new ArrayList<>(rows.size());
     long latestTs = detail.updatedAt();
     for (var row : rows) {
@@ -177,10 +177,10 @@ final class RaidCombatProgress {
       return false;
     }
     List<Integer> members = dao.runRaidAtomic(conn -> {
-      if (!RaidInstanceStore.failRaid(conn, raidSerial, System.currentTimeMillis())) {
+      if (!RaidStageStore.failRaid(conn, raidSerial, System.currentTimeMillis())) {
         return null;
       }
-      return RaidInstanceStore.loadMemberIds(conn, raidSerial);
+      return RaidRosterStore.loadMemberIds(conn, raidSerial);
     });
     if (members == null) {
       return false;
@@ -195,10 +195,10 @@ final class RaidCombatProgress {
       return false;
     }
     List<Integer> members = dao.runRaidAtomic(conn -> {
-      if (!RaidInstanceStore.failRaidByLeader(conn, raidSerial, actorId, System.currentTimeMillis())) {
+      if (!RaidStageStore.failRaidByLeader(conn, raidSerial, actorId, System.currentTimeMillis())) {
         return null;
       }
-      return RaidInstanceStore.loadMemberIds(conn, raidSerial);
+      return RaidRosterStore.loadMemberIds(conn, raidSerial);
     });
     if (members == null) {
       return false;
@@ -215,7 +215,7 @@ final class RaidCombatProgress {
     }
     long ts = logoutTimeMs > 0L ? logoutTimeMs : System.currentTimeMillis();
     return dao.runRaidAtomic(conn -> {
-      return RaidInstanceStore.markMemberDelayed(conn, raidSerial, characterId, ts);
+      return RaidLeadershipStore.markMemberDelayed(conn, raidSerial, characterId, ts);
     });
   }
 }

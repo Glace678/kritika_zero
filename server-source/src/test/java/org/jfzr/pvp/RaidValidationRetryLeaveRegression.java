@@ -592,9 +592,9 @@ public final class RaidValidationRetryLeaveRegression {
       P12WaveStateDao dao, int raidSerial, int inviteTargetId, int requesterTargetId) throws Exception {
     long now = System.currentTimeMillis();
     try (Connection conn = dao.database().open()) {
-      RaidInstanceStore.upsertJoinInvite(
+      RaidApplicationStore.upsertJoinInvite(
           conn, raidSerial, inviteTargetId, 101, 101L, "QualLead", "ABYSS_RAID", now, now + 60_000L);
-      RaidInstanceStore.upsertJoinRequester(
+      RaidApplicationStore.upsertJoinRequester(
           conn, raidSerial, requesterTargetId, requesterTargetId, "LowCp", "ABYSS_RAID", 70, 1, now);
     }
   }

@@ -41,14 +41,14 @@ final class RaidFormation {
     int phases = Math.max(1, maxPhases);
     return dao.runRaidAtomic(conn -> {
       RaidActionResult reqCheck =
-          RaidInstanceStore.validateEntryRequirements(conn, leaderId, normalizedRegion, policy);
+          RaidEntryStore.validateEntryRequirements(conn, leaderId, normalizedRegion, policy);
       if (!reqCheck.success()) {
         return reqCheck;
       }
       if (RaidInstanceStore.findActiveRaid(conn, leaderId) > 0) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "Character already in an active raid");
       }
-      if (RaidInstanceStore.isLockedOut(conn, leaderId, normalizedRegion, RaidInstanceService.weekKey(Instant.now()))) {
+      if (RaidEntryStore.isLockedOut(conn, leaderId, normalizedRegion, RaidInstanceService.weekKey(Instant.now()))) {
         return RaidActionResult.fail(
             0, COND_MEMBER_LOCKED_OUT, "Leader already locked out this week");
       }
@@ -71,8 +71,8 @@ final class RaidFormation {
           serial = keys.next() ? keys.getInt(1) : 0;
         }
       }
-      int lvl = RaidInstanceStore.loadMemberLevel(conn, leaderId);
-      RaidInstanceStore.insertMember(
+      int lvl = RaidEntryStore.loadMemberLevel(conn, leaderId);
+      RaidRosterStore.insertMember(
           conn, serial, leaderId, leaderAccountId, leaderName, 1, lvl, now, true);
       return RaidActionResult.ok(serial);
     });
@@ -93,16 +93,16 @@ final class RaidFormation {
         return new JoinResult(
             RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Raid is not recruiting"), false, null);
       }
-      if (RaidInstanceStore.isLockedOut(conn, characterId, region, normalizedWeek)) {
+      if (RaidEntryStore.isLockedOut(conn, characterId, region, normalizedWeek)) {
         return new JoinResult(
             RaidActionResult.fail(raidSerial, COND_MEMBER_LOCKED_OUT, "Character already locked out this week"),
             false, null);
       }
-      if (RaidInstanceStore.isMember(conn, raidSerial, characterId)) {
+      if (RaidRosterStore.isMember(conn, raidSerial, characterId)) {
         return new JoinResult(RaidActionResult.ok(raidSerial), false, null);
       }
       RaidActionResult reqCheck =
-          RaidInstanceStore.validateEntryRequirements(conn, characterId, region, policy);
+          RaidEntryStore.validateEntryRequirements(conn, characterId, region, policy);
       if (!reqCheck.success()) {
         return new JoinResult(
             RaidActionResult.fail(raidSerial, reqCheck.conditionResult(), reqCheck.message()), false, null);
@@ -113,13 +113,13 @@ final class RaidFormation {
             false, null);
       }
       int cap = resolveMaxMembers(region);
-      if (RaidInstanceStore.countMembers(conn, raidSerial) >= cap) {
+      if (RaidRosterStore.countMembers(conn, raidSerial) >= cap) {
         return new JoinResult(
             RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Raid member cap reached"), false, null);
       }
-      int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
+      int lvl = RaidEntryStore.loadMemberLevel(conn, characterId);
       long now = System.currentTimeMillis();
-      RaidInstanceStore.insertMember(
+      RaidRosterStore.insertMember(
           conn, raidSerial, characterId, accountId, playerName, classType, lvl, now);
       return new JoinResult(
           RaidActionResult.ok(raidSerial), true, RaidInstanceStore.loadRaidSnapshot(conn, raidSerial));
@@ -141,7 +141,7 @@ final class RaidFormation {
     }
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
     RaidActionResult action = dao.runRaidAtomic(conn -> {
-      RaidActionResult res = RaidInstanceStore.startRaidWithPolicy(
+      RaidActionResult res = RaidStageStore.startRaidWithPolicy(
           conn, raidSerial, actorId, normalizedWeek, System.currentTimeMillis(), policy);
       if (res.success()) {
         snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);

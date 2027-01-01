@@ -157,9 +157,9 @@ final class RaidSessionDelivery {
       return List.of();
     }
     if (PvpMatchService.hasTable(conn, "raid_join_requester")) {
-      RaidInstanceStore.deleteJoinRequester(conn, characterId);
+      RaidApplicationStore.deleteJoinRequester(conn, characterId);
     }
-    RaidInstanceStore.deleteAllInvitesForCharacter(conn, characterId);
+    RaidApplicationStore.deleteAllInvitesForCharacter(conn, characterId);
     if (!PvpMatchService.hasTable(conn, "raid_member")) {
       return List.of();
     }
@@ -180,7 +180,7 @@ final class RaidSessionDelivery {
 
   private static DisconnectEvent onDisconnectRaidAtomic(
       Connection conn, int raidSerial, int characterId, long now) throws SQLException {
-    RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, raidSerial);
+    RaidLeadershipStore.RaidStateInfo info = RaidLeadershipStore.loadRaidStateInfo(conn, raidSerial);
     if (info == null) {
       return null;
     }
@@ -189,16 +189,16 @@ final class RaidSessionDelivery {
     if (!recruitOrFailed && !inProgress) {
       return null;
     }
-    RaidInstanceStore.MemberProfile leaving =
-        RaidInstanceStore.loadMemberProfile(conn, raidSerial, characterId);
+    RaidRosterStore.MemberProfile leaving =
+        RaidRosterStore.loadMemberProfile(conn, raidSerial, characterId);
     String leavingAccount = leaving != null && leaving.playerName() != null ? leaving.playerName() : "";
     if (inProgress) {
-      RaidInstanceStore.MemberDetail member =
-          RaidInstanceStore.loadMemberDetail(conn, raidSerial, characterId);
+      RaidRosterStore.MemberDetail member =
+          RaidRosterStore.loadMemberDetail(conn, raidSerial, characterId);
       if (member == null || member.isDelayed()) {
         return null;
       }
-      if (!RaidInstanceStore.markMemberDelayed(conn, raidSerial, characterId, now)) {
+      if (!RaidLeadershipStore.markMemberDelayed(conn, raidSerial, characterId, now)) {
         return null;
       }
       RaidInstanceStore.RaidSnapshot snap = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);
@@ -207,14 +207,14 @@ final class RaidSessionDelivery {
       }
       return new DisconnectEvent(raidSerial, leavingAccount, 0L, true, RaidInstanceService.toDotNetTicks(now), snap);
     }
-    RaidInstanceStore.removeMember(conn, raidSerial, characterId);
-    RaidInstanceStore.pruneKickVoteOnMemberExit(conn, raidSerial, characterId);
-    RaidInstanceStore.NextLeader next = RaidInstanceStore.findNextOnlineMember(conn, raidSerial);
+    RaidRosterStore.removeMember(conn, raidSerial, characterId);
+    RaidVoteStore.pruneKickVoteOnMemberExit(conn, raidSerial, characterId);
+    RaidLeadershipStore.NextLeader next = RaidLeadershipStore.findNextOnlineMember(conn, raidSerial);
     long newLeaderAccountId = 0L;
     if (next == null) {
-      RaidInstanceStore.disbandRaid(conn, raidSerial, now);
+      RaidLeadershipStore.disbandRaid(conn, raidSerial, now);
     } else if (info.leaderId() == characterId) {
-      RaidInstanceStore.transferLeader(conn, raidSerial, next, now);
+      RaidLeadershipStore.transferLeader(conn, raidSerial, next, now);
       newLeaderAccountId = next.accountId();
     }
     RaidInstanceStore.RaidSnapshot snap = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);

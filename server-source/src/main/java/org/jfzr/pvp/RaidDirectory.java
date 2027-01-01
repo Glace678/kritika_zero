@@ -28,7 +28,7 @@ final class RaidDirectory {
     }
     String safeRegion = regionId.trim();
     dao.runRaidAtomic(conn -> {
-      RaidInstanceStore.upsertEntryRequirement(conn, safeRegion, minLevel, minOverPower);
+      RaidEntryStore.upsertEntryRequirement(conn, safeRegion, minLevel, minOverPower);
       return null;
     });
   }
@@ -36,10 +36,10 @@ final class RaidDirectory {
   static RaidEntryRequirement entryRequirement(P12WaveStateDao dao, String regionId) {
     if (dao == null || regionId == null || regionId.isBlank()) {
       return new RaidEntryRequirement(
-          RaidInstanceStore.DEFAULT_MIN_LEVEL, RaidInstanceStore.DEFAULT_MIN_OVERPOWER);
+          RaidEntryStore.DEFAULT_MIN_LEVEL, RaidEntryStore.DEFAULT_MIN_OVERPOWER);
     }
     try (Connection conn = dao.database().open()) {
-      return RaidInstanceStore.loadEntryRequirement(conn, regionId.trim());
+      return RaidEntryStore.loadEntryRequirement(conn, regionId.trim());
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to load raid entry requirement", failure);
     }
@@ -83,7 +83,7 @@ final class RaidDirectory {
       return false;
     }
     try (Connection conn = dao.database().open()) {
-      return RaidInstanceStore.isLockedOut(conn, characterId, normalizedRegion, normalizedWeek);
+      return RaidEntryStore.isLockedOut(conn, characterId, normalizedRegion, normalizedWeek);
     } catch (SQLException failure) {
       throw new IllegalStateException("Failed to query raid lockout", failure);
     }
@@ -131,9 +131,9 @@ final class RaidDirectory {
       if (active <= 0) {
         return false;
       }
-      RaidInstanceStore.RaidStateInfo info = RaidInstanceStore.loadRaidStateInfo(conn, active);
+      RaidLeadershipStore.RaidStateInfo info = RaidLeadershipStore.loadRaidStateInfo(conn, active);
       if (info != null && "FAILED".equals(info.state()) && (body == null || body.length == 0)) {
-        return RaidInstanceStore.retryFailedRaid(conn, active, characterId, System.currentTimeMillis());
+        return RaidStageStore.retryFailedRaid(conn, active, characterId, System.currentTimeMillis());
       }
       return req.valid() && req.title().length() <= MAX_TITLE_LENGTH && RaidInstanceStore.updateRaidMeta(
           conn, active, characterId, req.title(), req.isRecruit(), System.currentTimeMillis());
@@ -176,7 +176,7 @@ final class RaidDirectory {
         overrides.put("MemberCount", 0);
         return;
       }
-      List<RaidInstanceStore.MemberRow> members = RaidInstanceStore.loadMembers(conn, req.raidSerial());
+      List<RaidRosterStore.MemberRow> members = RaidRosterStore.loadMembers(conn, req.raidSerial());
       overrides.put("Result", 0);
       overrides.put("Serial", detail.raidSerial());
       overrides.put("Title", detail.title());

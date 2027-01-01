@@ -38,19 +38,19 @@ final class RaidInvitations {
     long now = System.currentTimeMillis();
     String wk = RaidInstanceService.weekKey(Instant.now());
     int[] statusOut = {0}; // 0=fail, 1=declined, 2=accepted
-    RaidInstanceStore.MemberRow[] addedOut = new RaidInstanceStore.MemberRow[1];
+    RaidRosterStore.MemberRow[] addedOut = new RaidRosterStore.MemberRow[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
     dao.runRaidAtomic(conn -> {
-      RaidInstanceStore.InviteRecord found = RaidInstanceStore.loadJoinInvite(conn, raidSerial, characterId);
+      RaidApplicationStore.InviteRecord found = RaidApplicationStore.loadJoinInvite(conn, raidSerial, characterId);
       if (found == null || !"PENDING".equals(found.status())) {
         return null;
       }
       if (found.expiresAt() < now) {
-        RaidInstanceStore.deleteJoinInvite(conn, raidSerial, characterId);
+        RaidApplicationStore.deleteJoinInvite(conn, raidSerial, characterId);
         return null;
       }
       if (!accept) {
-        RaidInstanceStore.deleteJoinInvite(conn, raidSerial, characterId);
+        RaidApplicationStore.deleteJoinInvite(conn, raidSerial, characterId);
         statusOut[0] = 1;
         return null;
       }
@@ -59,23 +59,23 @@ final class RaidInvitations {
       if (detail == null || !"RECRUITING".equals(detail.state()) || !detail.isRecruit() || region == null) {
         return null;
       }
-      if (RaidInstanceStore.isLockedOut(conn, characterId, region, wk)
+      if (RaidEntryStore.isLockedOut(conn, characterId, region, wk)
           || RaidInstanceStore.findActiveRaid(conn, characterId) > 0
-          || RaidInstanceStore.countMembers(conn, raidSerial) >= RaidFormation.resolveMaxMembers(region)) {
+          || RaidRosterStore.countMembers(conn, raidSerial) >= RaidFormation.resolveMaxMembers(region)) {
         return null;
       }
-      if (!RaidInstanceStore.validateEntryRequirements(
+      if (!RaidEntryStore.validateEntryRequirements(
           conn, characterId, region, EntryPolicy.STRICT).success()) {
         return null;
       }
-      RaidInstanceStore.RequesterRecord seeker = RaidInstanceStore.loadJoinRequester(conn, 0, characterId);
+      RaidApplicationStore.RequesterRow seeker = RaidApplicationStore.loadJoinRequester(conn, 0, characterId);
       int classType = seeker != null ? seeker.classType() : 1;
-      int level = RaidInstanceStore.loadMemberLevel(conn, characterId);
-      RaidInstanceStore.insertMember(
+      int level = RaidEntryStore.loadMemberLevel(conn, characterId);
+      RaidRosterStore.insertMember(
           conn, raidSerial, characterId, accountId, account, classType, level, now);
-      RaidInstanceStore.deleteJoinRequester(conn, characterId);
-      RaidInstanceStore.deleteAllInvitesForCharacter(conn, characterId);
-      addedOut[0] = RaidInstanceStore.loadMember(conn, raidSerial, characterId);
+      RaidApplicationStore.deleteJoinRequester(conn, characterId);
+      RaidApplicationStore.deleteAllInvitesForCharacter(conn, characterId);
+      addedOut[0] = RaidRosterStore.loadMember(conn, raidSerial, characterId);
       snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);
       statusOut[0] = 2;
       return null;
@@ -92,7 +92,7 @@ final class RaidInvitations {
       overrides.put("AnswerPlayerId", account);
       return;
     }
-    RaidInstanceStore.MemberRow added = addedOut[0];
+    RaidRosterStore.MemberRow added = addedOut[0];
     if (snapOut[0] != null) {
       RaidSessionDelivery.broadcastToMembers(snapOut[0].memberIds(), 0, RaidNotifications.encodeSetRaidInfo(snapOut[0]));
       RaidInstanceService.emitEvent(RaidEventType.JOINED, raidSerial, characterId, characterId, account);
@@ -116,7 +116,7 @@ final class RaidInvitations {
     RaidPackets.TargetPlayerReq req = RaidPackets.decodeTargetPlayer(body);
     RaidInstanceStore.RaidDetail[] detailOut = new RaidInstanceStore.RaidDetail[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
-    RaidInstanceStore.MemberProfile[] inviterOut = new RaidInstanceStore.MemberProfile[1];
+    RaidRosterStore.MemberProfile[] inviterOut = new RaidRosterStore.MemberProfile[1];
     int[] lvlOut = {1};
     RaidActionResult outcome = (!req.valid() || characterId <= 0)
         ? RaidActionResult.fail(0, COND_INVALID_STATE, "Invalid invite request")
@@ -132,26 +132,26 @@ final class RaidInvitations {
           int targetId = (int) req.oidPlayer();
           if (targetId <= 0 || targetId == characterId
               || RaidInstanceStore.findActiveRaid(conn, targetId) > 0
-              || RaidInstanceStore.countMembers(conn, active) >= RaidFormation.resolveMaxMembers(detail.regionId())) {
+              || RaidRosterStore.countMembers(conn, active) >= RaidFormation.resolveMaxMembers(detail.regionId())) {
             return RaidActionResult.fail(active, COND_INVALID_STATE, "Invite target unavailable");
           }
-          if (RaidInstanceStore.isLockedOut(conn, targetId, detail.regionId(), RaidInstanceService.weekKey(Instant.now()))) {
+          if (RaidEntryStore.isLockedOut(conn, targetId, detail.regionId(), RaidInstanceService.weekKey(Instant.now()))) {
             return RaidActionResult.fail(active, COND_MEMBER_LOCKED_OUT, "Character already locked out this week");
           }
-          RaidActionResult reqCheck = RaidInstanceStore.validateEntryRequirements(
+          RaidActionResult reqCheck = RaidEntryStore.validateEntryRequirements(
               conn, targetId, detail.regionId(), EntryPolicy.STRICT);
           if (!reqCheck.success()) {
             return RaidActionResult.fail(active, reqCheck.conditionResult(), reqCheck.message());
           }
           RaidTables.install(conn);
           long now = System.currentTimeMillis();
-          RaidInstanceStore.upsertJoinInvite(
+          RaidApplicationStore.upsertJoinInvite(
               conn, active, targetId, characterId, accountId, account,
               detail.regionId(), now, now + INVITE_TTL_MS);
-          lvlOut[0] = RaidInstanceStore.loadMemberLevel(conn, characterId);
+          lvlOut[0] = RaidEntryStore.loadMemberLevel(conn, characterId);
           detailOut[0] = detail;
           snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
-          inviterOut[0] = RaidInstanceStore.loadMemberProfile(conn, active, characterId);
+          inviterOut[0] = RaidRosterStore.loadMemberProfile(conn, active, characterId);
           return RaidActionResult.ok(active);
         });
     boolean ok = outcome.success();

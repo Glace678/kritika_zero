@@ -1,5 +1,5 @@
 // 【模块职责】处理队长移交、队伍位置与投票踢人。
-// 【上游与下游】管理指令进来；经 RaidInstanceStore 修改成员，成功后广播。
+// 【上游与下游】管理指令进来；更新名册与投票记录，成功后广播。
 // 【线程与不变量】谁有权操作及投票顺序由原事务决定；不要提前广播。
 // 【修改指南】调队、移交或票数变更后，用原有成员和领队场景复测。
 package org.jfzr.pvp;
@@ -48,12 +48,12 @@ final class RaidMemberVotes {
           || (!"RECRUITING".equals(detail.state()) && !"IN_PROGRESS".equals(detail.state()))) {
         return null;
       }
-      RaidInstanceStore.MemberDetail target = RaidInstanceStore.loadMemberDetail(conn, active, targetId);
+      RaidRosterStore.MemberDetail target = RaidRosterStore.loadMemberDetail(conn, active, targetId);
       if (target == null || target.isDelayed()) {
         return null;
       }
-      RaidInstanceStore.transferLeader(
-          conn, active, new RaidInstanceStore.NextLeader(target.characterId(), target.accountId()),
+      RaidLeadershipStore.transferLeader(
+          conn, active, new RaidLeadershipStore.NextLeader(target.characterId(), target.accountId()),
           System.currentTimeMillis());
       out[0] = active;
       out[1] = target.accountId();
@@ -88,7 +88,7 @@ final class RaidMemberVotes {
       if (detail == null || detail.leaderId() != actorId || !"RECRUITING".equals(detail.state())) {
         return 0;
       }
-      return RaidInstanceStore.setMemberParty(conn, active, targetId, partyIndex) ? active : 0;
+      return RaidRosterStore.setMemberParty(conn, active, targetId, partyIndex) ? active : 0;
     });
     if (updatedRaid > 0) {
       RaidInstanceService.emitEvent(RaidEventType.PARTY_CHANGED, updatedRaid, actorId, targetId, String.valueOf(partyIndex));
@@ -116,18 +116,18 @@ final class RaidMemberVotes {
       }
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
       if (detail == null || detail.leaderId() == targetId
-          || !RaidInstanceStore.isMember(conn, active, targetId)) {
+          || !RaidRosterStore.isMember(conn, active, targetId)) {
         return null;
       }
       if ("RECRUITING".equals(detail.state())) {
         if (detail.leaderId() != actorId) {
           return null;
         }
-        RaidInstanceStore.MemberProfile targetProfile =
-            RaidInstanceStore.loadMemberProfile(conn, active, targetId);
+        RaidRosterStore.MemberProfile targetProfile =
+            RaidRosterStore.loadMemberProfile(conn, active, targetId);
         targetAccountOut[0] = targetProfile != null && targetProfile.playerName() != null
             ? targetProfile.playerName() : "";
-        RaidInstanceStore.removeMember(conn, active, targetId);
+        RaidRosterStore.removeMember(conn, active, targetId);
         snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
         outcome[0] = active;
         outcome[1] = 1;
@@ -137,17 +137,17 @@ final class RaidMemberVotes {
         return null;
       }
       long now = System.currentTimeMillis();
-      RaidInstanceStore.KickVoteRecord existing = RaidInstanceStore.loadKickVote(conn, active);
+      RaidVoteStore.KickVoteRecord existing = RaidVoteStore.loadKickVote(conn, active);
       if (existing != null && existing.expiresAt() > now) {
         return null;
       }
       if (existing != null) {
-        RaidInstanceStore.deleteKickVote(conn, active);
+        RaidVoteStore.deleteKickVote(conn, active);
       }
-      if (RaidInstanceStore.countMembers(conn, active) < 3) {
+      if (RaidRosterStore.countMembers(conn, active) < 3) {
         return null;
       }
-      RaidInstanceStore.upsertKickVote(
+      RaidVoteStore.upsertKickVote(
           conn, active, actorId, targetId, String.valueOf(actorId), "", now, now + KICK_VOTE_TTL_MS);
       snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
       outcome[0] = active;
@@ -187,21 +187,21 @@ final class RaidMemberVotes {
         return null;
       }
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
-      RaidInstanceStore.KickVoteRecord vote = RaidInstanceStore.loadKickVote(conn, active);
+      RaidVoteStore.KickVoteRecord vote = RaidVoteStore.loadKickVote(conn, active);
       long now = System.currentTimeMillis();
       if (vote == null) {
         return null;
       }
       if (vote.expiresAt() <= now
           || detail == null || !"IN_PROGRESS".equals(detail.state())
-          || !RaidInstanceStore.isMember(conn, active, vote.targetId())) {
-        RaidInstanceStore.deleteKickVote(conn, active);
+          || !RaidRosterStore.isMember(conn, active, vote.targetId())) {
+        RaidVoteStore.deleteKickVote(conn, active);
         return null;
       }
       if (voterId == vote.targetId()) {
         return null;
       }
-      Set<Integer> eligibleSet = new LinkedHashSet<>(RaidInstanceStore.loadMemberIds(conn, active));
+      Set<Integer> eligibleSet = new LinkedHashSet<>(RaidRosterStore.loadMemberIds(conn, active));
       eligibleSet.remove(vote.targetId());
       if (!eligibleSet.contains(voterId)) {
         return null;
@@ -223,18 +223,18 @@ final class RaidMemberVotes {
       res[0] = 1;
       res[2] = vote.targetId();
       if (yes.size() * 2 > eligible) {
-        RaidInstanceStore.MemberProfile targetProfile =
-            RaidInstanceStore.loadMemberProfile(conn, active, vote.targetId());
+        RaidRosterStore.MemberProfile targetProfile =
+            RaidRosterStore.loadMemberProfile(conn, active, vote.targetId());
         targetAccountOut[0] = targetProfile != null && targetProfile.playerName() != null
             ? targetProfile.playerName() : "";
-        RaidInstanceStore.removeMember(conn, active, vote.targetId());
-        RaidInstanceStore.deleteKickVote(conn, active);
+        RaidRosterStore.removeMember(conn, active, vote.targetId());
+        RaidVoteStore.deleteKickVote(conn, active);
         res[1] = 1;
       } else if (no.size() * 2 >= eligible) {
-        RaidInstanceStore.deleteKickVote(conn, active);
+        RaidVoteStore.deleteKickVote(conn, active);
         res[1] = 2;
       } else {
-        RaidInstanceStore.upsertKickVote(
+        RaidVoteStore.upsertKickVote(
             conn, active, vote.initiatorId(), vote.targetId(),
             joinVoterIds(yes), joinVoterIds(no), vote.startedAt(), vote.expiresAt());
         res[1] = 0;
@@ -272,19 +272,19 @@ final class RaidMemberVotes {
         return 0;
       }
       RaidInstanceStore.RaidDetail detail = RaidInstanceStore.loadRaidDetail(conn, active);
-      RaidInstanceStore.KickVoteRecord vote = RaidInstanceStore.loadKickVote(conn, active);
+      RaidVoteStore.KickVoteRecord vote = RaidVoteStore.loadKickVote(conn, active);
       if (detail == null || vote == null) {
         return 0;
       }
       long now = System.currentTimeMillis();
       if (vote.expiresAt() <= now) {
-        RaidInstanceStore.deleteKickVote(conn, active);
+        RaidVoteStore.deleteKickVote(conn, active);
         return 0;
       }
       if (vote.initiatorId() != actorId && detail.leaderId() != actorId) {
         return 0;
       }
-      RaidInstanceStore.deleteKickVote(conn, active);
+      RaidVoteStore.deleteKickVote(conn, active);
       snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, active);
       return vote.targetId();
     });

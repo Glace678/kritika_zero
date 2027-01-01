@@ -42,16 +42,16 @@ final class RaidApplications {
       if (RaidInstanceStore.findActiveRaid(conn, characterId) > 0) {
         return RaidActionResult.fail(0, COND_INVALID_STATE, "Character already in another active raid");
       }
-      if (RaidInstanceStore.isLockedOut(conn, characterId, regionId, wk)) {
+      if (RaidEntryStore.isLockedOut(conn, characterId, regionId, wk)) {
         return RaidActionResult.fail(0, COND_MEMBER_LOCKED_OUT, "Character already locked out this week");
       }
-      RaidActionResult reqCheck = RaidInstanceStore.validateEntryRequirements(
+      RaidActionResult reqCheck = RaidEntryStore.validateEntryRequirements(
           conn, characterId, regionId, EntryPolicy.STRICT);
       if (!reqCheck.success()) {
         return reqCheck;
       }
-      int lvl = RaidInstanceStore.loadMemberLevel(conn, characterId);
-      RaidInstanceStore.upsertJoinRequester(
+      int lvl = RaidEntryStore.loadMemberLevel(conn, characterId);
+      RaidApplicationStore.upsertJoinRequester(
           conn, 0, characterId, accountId, account, regionId, lvl, classType, System.currentTimeMillis());
       return RaidActionResult.ok(0);
     });
@@ -79,7 +79,7 @@ final class RaidApplications {
       if (!PvpMatchService.hasTable(conn, "raid_join_requester")) {
         return 0;
       }
-      return RaidInstanceStore.deleteJoinRequesterCount(conn, characterId, raidSerial);
+      return RaidApplicationStore.deleteJoinRequesterCount(conn, characterId, raidSerial);
     });
     overrides.put("Result", deleted > 0 ? 0 : 1);
   }
@@ -121,13 +121,13 @@ final class RaidApplications {
         }
         return;
       }
-      int total = RaidInstanceStore.countRequestersReadOnly(conn, raidFilter, req.regionId());
+      int total = RaidApplicationStore.countRequestersReadOnly(conn, raidFilter, req.regionId());
       int totalPages = total == 0 ? 0 : (total + RaidWire.DEFAULT_PAGE_SIZE - 1) / RaidWire.DEFAULT_PAGE_SIZE;
       int page = Math.max(1, req.page());
       int offset = (page - 1) * RaidWire.DEFAULT_PAGE_SIZE;
-      List<RaidInstanceStore.RequesterRow> rows = total == 0
+      List<RaidApplicationStore.RequesterRow> rows = total == 0
           ? List.of()
-          : RaidInstanceStore.listRequestersReadOnly(
+          : RaidApplicationStore.listRequestersReadOnly(
               conn, raidFilter, req.regionId(), offset, RaidWire.DEFAULT_PAGE_SIZE);
       ContainerPayload payload = RaidPackets.encodeRequesters(rows);
       if (op == OP_REQ_JOIN_LIST) {
@@ -171,11 +171,11 @@ final class RaidApplications {
           if (detail == null || !"RECRUITING".equals(detail.state()) || !detail.isRecruit()) {
             return RaidActionResult.fail(targetSerial, COND_INVALID_STATE, "Raid is not recruiting");
           }
-          if (RaidInstanceStore.isLockedOut(conn, characterId, detail.regionId(), RaidInstanceService.weekKey(Instant.now()))) {
+          if (RaidEntryStore.isLockedOut(conn, characterId, detail.regionId(), RaidInstanceService.weekKey(Instant.now()))) {
             return RaidActionResult.fail(
                 targetSerial, COND_MEMBER_LOCKED_OUT, "Character already locked out this week");
           }
-          RaidActionResult reqCheck = RaidInstanceStore.validateEntryRequirements(
+          RaidActionResult reqCheck = RaidEntryStore.validateEntryRequirements(
               conn, characterId, detail.regionId(), EntryPolicy.STRICT);
           if (!reqCheck.success()) {
             return RaidActionResult.fail(targetSerial, reqCheck.conditionResult(), reqCheck.message());
@@ -184,11 +184,11 @@ final class RaidApplications {
             return RaidActionResult.fail(
                 targetSerial, COND_INVALID_STATE, "Character already in another active raid");
           }
-          if (RaidInstanceStore.countMembers(conn, targetSerial) >= RaidFormation.resolveMaxMembers(detail.regionId())) {
+          if (RaidRosterStore.countMembers(conn, targetSerial) >= RaidFormation.resolveMaxMembers(detail.regionId())) {
             return RaidActionResult.fail(targetSerial, COND_INVALID_STATE, "Raid member cap reached");
           }
-          lvlOut[0] = RaidInstanceStore.loadMemberLevel(conn, characterId);
-          RaidInstanceStore.upsertJoinRequester(
+          lvlOut[0] = RaidEntryStore.loadMemberLevel(conn, characterId);
+          RaidApplicationStore.upsertJoinRequester(
               conn, targetSerial, characterId, accountId, account,
               detail.regionId(), lvlOut[0], safeClass, System.currentTimeMillis());
           detailOut[0] = detail;
@@ -229,7 +229,7 @@ final class RaidApplications {
       P12WaveStateDao dao, int characterId, String account, int op, byte[] body,
       Map<String, Object> overrides) {
     RaidPackets.JoinAnswerReq req = RaidPackets.decodeJoinAnswer(body);
-    RaidInstanceStore.MemberRow[] addedOut = new RaidInstanceStore.MemberRow[1];
+    RaidRosterStore.MemberRow[] addedOut = new RaidRosterStore.MemberRow[1];
     RaidInstanceStore.RaidSnapshot[] snapOut = new RaidInstanceStore.RaidSnapshot[1];
     int[] serialOut = {0};
     RaidActionResult outcome = !req.valid()
@@ -248,7 +248,7 @@ final class RaidApplications {
             return RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Raid is not recruiting");
           }
           int targetId = (int) req.oidPlayer();
-          RaidInstanceStore.RequesterRow requester = RaidInstanceStore.loadRequester(conn, raidSerial, targetId);
+          RaidApplicationStore.RequesterRow requester = RaidApplicationStore.loadRequester(conn, raidSerial, targetId);
           String detailRegion = SoloRaidDirector.normalizeRegionId(detail.regionId());
           String reqRegion = requester != null ? SoloRaidDirector.normalizeRegionId(requester.regionId()) : null;
           if (requester == null || !detailRegion.equals(reqRegion)) {
@@ -257,33 +257,33 @@ final class RaidApplications {
           serialOut[0] = raidSerial;
           if (req.answerType() == 1) {
             if (RaidInstanceStore.findActiveRaid(conn, targetId) > 0
-                || RaidInstanceStore.countMembers(conn, raidSerial) >= RaidFormation.resolveMaxMembers(detail.regionId())) {
+                || RaidRosterStore.countMembers(conn, raidSerial) >= RaidFormation.resolveMaxMembers(detail.regionId())) {
               return RaidActionResult.fail(raidSerial, COND_INVALID_STATE, "Target cannot join raid");
             }
-            if (RaidInstanceStore.isLockedOut(conn, targetId, detail.regionId(), RaidInstanceService.weekKey(Instant.now()))) {
+            if (RaidEntryStore.isLockedOut(conn, targetId, detail.regionId(), RaidInstanceService.weekKey(Instant.now()))) {
               return RaidActionResult.fail(
                   raidSerial, COND_MEMBER_LOCKED_OUT, "Character already locked out this week");
             }
-            RaidActionResult reqCheck = RaidInstanceStore.validateEntryRequirements(
+            RaidActionResult reqCheck = RaidEntryStore.validateEntryRequirements(
                 conn, targetId, detail.regionId(), EntryPolicy.STRICT);
             if (!reqCheck.success()) {
               return RaidActionResult.fail(raidSerial, reqCheck.conditionResult(), reqCheck.message());
             }
             long now = System.currentTimeMillis();
-            RaidInstanceStore.insertMember(
+            RaidRosterStore.insertMember(
                 conn, raidSerial, targetId, requester.accountId(), requester.playerName(),
                 requester.classType(), requester.level(), now);
-            addedOut[0] = RaidInstanceStore.loadMember(conn, raidSerial, targetId);
+            addedOut[0] = RaidRosterStore.loadMember(conn, raidSerial, targetId);
             snapOut[0] = RaidInstanceStore.loadRaidSnapshot(conn, raidSerial);
           }
-          RaidInstanceStore.deleteJoinRequester(conn, targetId, raidSerial, detail.regionId());
+          RaidApplicationStore.deleteJoinRequester(conn, targetId, raidSerial, detail.regionId());
           if (req.answerType() == 1) {
-            RaidInstanceStore.deleteAllInvitesForCharacter(conn, targetId);
+            RaidApplicationStore.deleteAllInvitesForCharacter(conn, targetId);
           }
           return RaidActionResult.ok(raidSerial);
         });
     boolean ok = outcome.success();
-    RaidInstanceStore.MemberRow m = addedOut[0];
+    RaidRosterStore.MemberRow m = addedOut[0];
     if (ok && m != null && snapOut[0] != null) {
       RaidSessionDelivery.broadcastToMembers(snapOut[0].memberIds(), 0, RaidNotifications.encodeSetRaidInfo(snapOut[0]));
       RaidInstanceService.emitEvent(RaidEventType.JOINED, serialOut[0], m.characterId(), m.characterId(), m.playerName());

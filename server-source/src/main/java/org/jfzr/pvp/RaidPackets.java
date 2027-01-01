@@ -249,9 +249,9 @@ final class RaidPackets {
     return ContainerPayload.arrayOf(items, RAID_LIST_ELEM_TYPE16);
   }
 
-  static ContainerPayload encodeMembers(List<RaidInstanceStore.MemberRow> members) {
+  static ContainerPayload encodeMembers(List<RaidRosterStore.MemberRow> members) {
     List<byte[]> items = new ArrayList<>(members.size());
-    for (RaidInstanceStore.MemberRow m : members) {
+    for (RaidRosterStore.MemberRow m : members) {
       PacketWriter w = new PacketWriter();
       w.u64(m.accountId())
           .u64(m.characterId())
@@ -273,9 +273,9 @@ final class RaidPackets {
     return ContainerPayload.arrayOf(items, MEMBER_ELEM_TYPE16);
   }
 
-  static ContainerPayload encodeRequesters(List<RaidInstanceStore.RequesterRow> requesters) {
+  static ContainerPayload encodeRequesters(List<RaidApplicationStore.RequesterRow> requesters) {
     List<byte[]> items = new ArrayList<>(requesters.size());
-    for (RaidInstanceStore.RequesterRow r : requesters) {
+    for (RaidApplicationStore.RequesterRow r : requesters) {
       PacketWriter w = new PacketWriter();
       w.bytes(RoleListBuilder.wstr(r.playerName()))
           .u64(r.characterId())
@@ -299,12 +299,12 @@ final class RaidPackets {
 
   static ContainerPayload encodeStageStates(
       int raidSerial, int currentPhase, int maxPhases, int progressPoint,
-      String raidState, List<RaidInstanceStore.StageStateRecord> stageRows) {
+      String raidState, List<RaidStageStore.StageStateRecord> stageRows) {
     int phases = Math.max(0, maxPhases);
-    Map<Integer, RaidInstanceStore.StageStateRecord> byPhase = indexStageRows(stageRows);
+    Map<Integer, RaidStageStore.StageStateRecord> byPhase = indexStageRows(stageRows);
     List<byte[]> items = new ArrayList<>(phases);
     for (int stage = 1; stage <= phases; stage++) {
-      RaidInstanceStore.StageStateRecord row = byPhase.get(stage);
+      RaidStageStore.StageStateRecord row = byPhase.get(stage);
       int state = resolveStageWireState(stage, currentPhase, raidState, row);
       int progress = resolveStageProgress(stage, currentPhase, progressPoint, row);
       PacketWriter w = new PacketWriter();
@@ -320,12 +320,12 @@ final class RaidPackets {
 
   static ContainerPayload encodeStageInfosMap(
       int currentPhase, int maxPhases, int progressPoint,
-      String raidState, List<RaidInstanceStore.StageStateRecord> stageRows) {
+      String raidState, List<RaidStageStore.StageStateRecord> stageRows) {
     int phases = Math.max(0, maxPhases);
-    Map<Integer, RaidInstanceStore.StageStateRecord> byPhase = indexStageRows(stageRows);
+    Map<Integer, RaidStageStore.StageStateRecord> byPhase = indexStageRows(stageRows);
     List<Map.Entry<byte[], byte[]>> entries = new ArrayList<>(phases);
     for (int stage = 1; stage <= phases; stage++) {
-      RaidInstanceStore.StageStateRecord row = byPhase.get(stage);
+      RaidStageStore.StageStateRecord row = byPhase.get(stage);
       int state = resolveStageWireState(stage, currentPhase, raidState, row);
       int progress = resolveStageProgress(stage, currentPhase, progressPoint, row);
       byte[] key = new PacketWriter().u32(stage).toByteArray();
@@ -335,13 +335,13 @@ final class RaidPackets {
     return ContainerPayload.mapOf(entries, 0, STAGE_INFO_VAL_TYPE16);
   }
 
-  private static Map<Integer, RaidInstanceStore.StageStateRecord> indexStageRows(
-      List<RaidInstanceStore.StageStateRecord> stageRows) {
+  private static Map<Integer, RaidStageStore.StageStateRecord> indexStageRows(
+      List<RaidStageStore.StageStateRecord> stageRows) {
     if (stageRows == null || stageRows.isEmpty()) {
       return Map.of();
     }
-    Map<Integer, RaidInstanceStore.StageStateRecord> byPhase = new LinkedHashMap<>();
-    for (RaidInstanceStore.StageStateRecord row : stageRows) {
+    Map<Integer, RaidStageStore.StageStateRecord> byPhase = new LinkedHashMap<>();
+    for (RaidStageStore.StageStateRecord row : stageRows) {
       if (row != null && row.phaseNumber() > 0) {
         byPhase.put(row.phaseNumber(), row);
       }
@@ -350,7 +350,7 @@ final class RaidPackets {
   }
 
   private static int resolveStageWireState(
-      int stage, int currentPhase, String raidState, RaidInstanceStore.StageStateRecord row) {
+      int stage, int currentPhase, String raidState, RaidStageStore.StageStateRecord row) {
     boolean cleared = "CLEARED".equals(raidState);
     if (row != null) {
       return cleared ? Math.max(2, row.stageState()) : row.stageState();
@@ -365,7 +365,7 @@ final class RaidPackets {
   }
 
   private static int resolveStageProgress(
-      int stage, int currentPhase, int progressPoint, RaidInstanceStore.StageStateRecord row) {
+      int stage, int currentPhase, int progressPoint, RaidStageStore.StageStateRecord row) {
     if (row != null) {
       return Math.max(0, row.progressPoint());
     }

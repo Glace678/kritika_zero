@@ -86,11 +86,11 @@ final class RaidLootSettlement {
       Connection conn, int raidSerial, String region, String weekKey,
       long goldPool, long diaPool, String bossItemId, int bossItemQty) throws SQLException {
     long now = System.currentTimeMillis();
-    List<Integer> contributors = RaidInstanceStore.loadContributingMemberIds(conn, raidSerial);
+    List<Integer> contributors = RaidRosterStore.loadContributingMemberIds(conn, raidSerial);
     List<Integer> eligible = new ArrayList<>();
     List<Integer> locked = new ArrayList<>();
     for (int id : contributors) {
-      if (RaidInstanceStore.isLockedOut(conn, id, region, weekKey)) {
+      if (RaidEntryStore.isLockedOut(conn, id, region, weekKey)) {
         locked.add(id);
       } else {
         eligible.add(id);
@@ -134,8 +134,8 @@ final class RaidLootSettlement {
       throws SQLException {
     execSavepointSql(conn, "SAVEPOINT " + MEMBER_LOOT_SAVEPOINT);
     try {
-      RaidInstanceStore.upsertLockout(conn, characterId, region, weekKey, raidSerial, now);
-      RaidInstanceStore.insertLoot(conn, raidSerial, region, weekKey, characterId, gold, dia, bossItemId, now);
+      RaidEntryStore.upsertLockout(conn, characterId, region, weekKey, raidSerial, now);
+      RaidStageStore.insertLoot(conn, raidSerial, region, weekKey, characterId, gold, dia, bossItemId, now);
       PvpMatchStore.creditWalletIfPresent(conn, characterId, gold, dia);
       if (!bossItemId.isEmpty()) {
         RewardInventory.give(conn, characterId, bossItemId, bossItemQty);
