@@ -1,7 +1,7 @@
-/* 【模块职责】在脚本对象到期解除波次清场阻塞时，按扇区与绑定代次幂等触发单次补清场探针。
+/* 【模块职责】在脚本对象到期解除波次清场阻塞时，按扇区与绑定代次以可重装边沿触发补清场探针。
  * 【上游入口与下游输出】由 StageWaveRuntime 的时间线变更回调调用；向外部投递 sendSectorClearProbe/开门回调。
- * 【线程模型与不变量】无锁原子状态机支持定时线程并发回调；同一绑定代次解除阻塞后最多触发一次，切区或重置立即失效旧代次。
- * 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 L016ScriptedExpiryClearHookTest 验证并发到期、多对象顺序与代次拦截。
+ * 【线程模型与不变量】无锁原子状态机支持定时线程并发回调；每次阻塞解除（observedBlocked: true -> false）仅 CAS 派发一次，扇区终态（sectorAlreadyCleared）不可逆停发，切区或重置立即失效旧代次。
+ * 【安全修改指南（供人类与轻量 AI 阅读）】变更后运行 L016ScriptedExpiryClearHookTest 验证多波次重装、并发到期、多对象顺序与代次拦截。
  */
 
 package org.jfzr.expansion.l016;
@@ -108,7 +108,7 @@ public final class L016ScriptedExpiryClearHook {
     return onTimelineChanged(new SectorContextKey(stageId, sectorId, generation));
   }
 
-  /** 携带上下文键评估时间线变更；仅当阻塞态转为解除且尚未开门时触发单次补探针。 */
+  /** 携带上下文键评估时间线变更；仅当阻塞态转为解除且扇区未达终态时原子触发一次补探针，后续波次重新阻塞可再次武装。 */
   public boolean onTimelineChanged(SectorContextKey expectedKey) {
     Objects.requireNonNull(expectedKey, "expectedKey 不能为空");
     var slot = activeBinding.get();
@@ -138,21 +138,20 @@ public final class L016ScriptedExpiryClearHook {
 
   private boolean evaluate(BindingSlot slot) {
     if (slot.sectorAlreadyCleared().getAsBoolean()) {
+      slot.observedBlocked().set(false);
       return false;
     }
     if (slot.timelineBlocked().getAsBoolean()) {
       slot.observedBlocked().set(true);
       return false;
     }
-    if (!slot.observedBlocked().get()) {
-      return false;
-    }
-    if (!slot.triggered().compareAndSet(false, true)) {
+    if (!slot.observedBlocked().compareAndSet(true, false)) {
       return false;
     }
     if (activeBinding.get() != slot) {
       return false;
     }
+    slot.triggered().set(true);
     slot.clearProbeCallback().run();
     return true;
   }

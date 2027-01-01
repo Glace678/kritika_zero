@@ -251,6 +251,107 @@ public final class L016ScriptedExpiryClearHookTest {
     }
   }
 
+  private static void testMultiWaveRearmTriggersSecondWaveExpiryAfterHostilesCleared() {
+    var key = new SectorContextKey("Stage09", "Sector01", 12L);
+    var harness = new SectorDoorHarness("Stage09", "Sector01", 2, 1);
+    var hook = new L016ScriptedExpiryClearHook(
+        key, harness::isTimelineBlocked, harness::isAlreadyCleared, harness::runClearProbe);
+
+    // 波次 1 到期时仍有敌对怪存活：派发第 1 次探针但不清场、不开门
+    harness.remainingScriptedObjects.set(0);
+    assertTrue(hook.onTimelineChanged(key), "波次 1 阻塞解除应派发第 1 次补探针");
+    assertEquals(1, harness.probeCalls.get(), "波次 1 探针应执行 1 次");
+    assertEquals(0, harness.sectorClearPackets.get(), "仍有敌对怪时不得下发 0x3D5E");
+    assertEquals(0, harness.warpGatePackets.get(), "仍有敌对怪时不得下发 0x43D1");
+    assertTrue(!harness.clearedSectors.contains("Stage09/Sector01"), "波次 1 未清场不得记入 clearedSectors()");
+    assertTrue(!hook.onTimelineChanged(key), "波次 1 解除后的重复回调不得重发探针");
+    assertEquals(1, harness.probeCalls.get(), "重复回调不得增加探针次数");
+
+    // 波次 2 引入新脚本对象重新武装边沿检测器，随后清光敌对怪并等待波次 2 到期
+    harness.remainingScriptedObjects.set(1);
+    assertTrue(!hook.onTimelineChanged(key), "波次 2 脚本对象入场重新武装阻塞态而不触发");
+    harness.livingHostiles.set(0);
+    harness.remainingScriptedObjects.set(0);
+    assertTrue(hook.onTimelineChanged(key), "波次 2 脚本对象到期解除阻塞应重新触发第 2 次补探针");
+    assertEquals(2, harness.probeCalls.get(), "两波次解除阻塞应累计触发 2 次探针");
+    assertEquals(1, harness.sectorClearPackets.get(), "波次 2 清场后应严格下发单次 0x3D5E");
+    assertEquals(1, harness.warpGatePackets.get(), "波次 2 清场后应严格下发单次 0x43D1");
+    assertTrue(harness.clearedSectors.contains("Stage09/Sector01"), "波次 2 清场后应记入 clearedSectors()");
+
+    // 终态门禁：即使后续再次出现阻塞/解除波动也必须永久拦截
+    harness.remainingScriptedObjects.set(1);
+    assertTrue(!hook.onTimelineChanged(key), "已清扇区终态门禁应拦截后续重装尝试");
+    harness.remainingScriptedObjects.set(0);
+    assertTrue(!hook.onTimelineChanged(key), "已清扇区终态门禁应永久拦截后续回调");
+    assertEquals(2, harness.probeCalls.get(), "终态门禁生效后不得再次调用探针");
+    assertEquals(1, harness.sectorClearPackets.get(), "终态门禁生效后不得重复下发 0x3D5E");
+    assertEquals(1, harness.warpGatePackets.get(), "终态门禁生效后不得重复下发 0x43D1");
+  }
+
+  private static int runConcurrentTimelineChanged(
+      L016ScriptedExpiryClearHook hook, String stageId, String sectorId, long generation, int threads)
+      throws Exception {
+    ExecutorService pool = Executors.newFixedThreadPool(threads);
+    var ready = new CountDownLatch(threads);
+    var start = new CountDownLatch(1);
+    var done = new CountDownLatch(threads);
+    var winners = new AtomicInteger();
+
+    try {
+      for (int i = 0; i < threads; i++) {
+        pool.execute(() -> {
+          ready.countDown();
+          try {
+            start.await();
+            if (hook.onTimelineChanged(stageId, sectorId, generation)) {
+              winners.incrementAndGet();
+            }
+          } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("并发测试线程被中断", ex);
+          } finally {
+            done.countDown();
+          }
+        });
+      }
+      assertTrue(ready.await(5, TimeUnit.SECONDS), "并发线程未按时就绪");
+      start.countDown();
+      assertTrue(done.await(5, TimeUnit.SECONDS), "并发回调未按时完成");
+    } finally {
+      pool.shutdownNow();
+    }
+    return winners.get();
+  }
+
+  private static void testSpuriousNonRetiringCallbackAndSecondWaveConcurrentExpiry() throws Exception {
+    var key = new SectorContextKey("Stage10", "Sector01", 15L);
+    var harness = new SectorDoorHarness("Stage10", "Sector01", 1, 1);
+    var hook = new L016ScriptedExpiryClearHook(
+        key, harness::isTimelineBlocked, harness::isAlreadyCleared, harness::runClearProbe);
+
+    // 模拟 R4 PR #1754：retireScriptedActor 返回 false 仍移除计时器并触发 changed.run()
+    harness.remainingScriptedObjects.set(0);
+    assertTrue(hook.onTimelineChanged(key), "前序非清场边沿消耗应正常派发第 1 次探针");
+    assertEquals(1, harness.probeCalls.get(), "前序非清场回调应执行 1 次探针");
+    assertEquals(0, harness.sectorClearPackets.get(), "前序非清场回调不得下发 0x3D5E");
+    assertEquals(0, harness.warpGatePackets.get(), "前序非清场回调不得下发 0x43D1");
+    assertTrue(!hook.onTimelineChanged(key), "非清场边沿消耗后的重复回调不得重发");
+
+    // 后续波次重新引入脚本对象并清光敌对怪，再以 16 线程并发触发到期回调
+    harness.remainingScriptedObjects.set(2);
+    assertTrue(!hook.onTimelineChanged(key), "后续波次入场应重新武装边沿检测器");
+    harness.livingHostiles.set(0);
+    harness.remainingScriptedObjects.set(0);
+
+    int winners = runConcurrentTimelineChanged(hook, "Stage10", "Sector01", 15L, 16);
+    assertEquals(1, winners, "二次波次 16 线程并发到期时严格仅允许 1 个线程胜出 CAS");
+    assertEquals(2, harness.probeCalls.get(), "二次波次并发到期后累计探针次数应为 2");
+    assertEquals(1, harness.sectorClearPackets.get(), "二次波次并发到期应仅下发单次 0x3D5E");
+    assertEquals(1, harness.warpGatePackets.get(), "二次波次并发到期应仅下发单次 0x43D1");
+    assertTrue(harness.clearedSectors.contains("Stage10/Sector01"), "二次波次清场后应记入 clearedSectors()");
+    assertTrue(!hook.onTimelineChanged(key), "清场后残留回调必须被终态门禁拦截");
+  }
+
   public static void main(String[] args) throws Exception {
     testClearedHostilesThenSingleExpiryOpensGateOnce();
     testMultipleScriptedObjectsExpireSequentially();
@@ -260,6 +361,8 @@ public final class L016ScriptedExpiryClearHookTest {
     testSectorSwitchAndInvalidateBlockStaleGeneration();
     testTransitionFromUnblockedThenArmedThenExpired();
     testExecutorDispatchRoutesToEventLoopThread();
-    System.out.println("L016_SCRIPTED_EXPIRY_CLEAR_HOOK_TEST passed (8/8 cases)");
+    testMultiWaveRearmTriggersSecondWaveExpiryAfterHostilesCleared();
+    testSpuriousNonRetiringCallbackAndSecondWaveConcurrentExpiry();
+    System.out.println("L016_SCRIPTED_EXPIRY_CLEAR_HOOK_TEST passed (10/10 cases)");
   }
 }
