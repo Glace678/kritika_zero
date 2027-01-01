@@ -16,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -56,6 +57,7 @@ public final class DatabaseLeaseLifecycleRegression {
       verifyApplySchemaWaitsForConcurrentWriteLock(root.resolve("apply-schema-lock.db"));
       verifyApplySchemaRollbackAndLeaseCleanupOnFailure(root.resolve("apply-schema-rollback.db"));
       verifyApplySchemaRejectedOnReadOnlySnapshot(root.resolve("apply-schema-ro.db"));
+      verifyReadWriteUnwrapAndMetaDataPreserved(root.resolve("rw-unwrap-meta.db"));
       verifyCorruptConstructorDoesNotLeakTerminationListener(root.resolve("corrupt-ctor.db"));
       verifyFailedOpenDoesNotLeakTurnOrTerminationListener(root);
       System.out.println("DatabaseLeaseLifecycleRegression passed");
@@ -505,7 +507,17 @@ public final class DatabaseLeaseLifecycleRegression {
       "/* a */ -- b\nBEGIN",
       "/* comment */ SAVEPOINT sp1",
       "SELECT 1; PRAGMA query_only = OFF",
-      "/* unclosed comment"
+      "/* unclosed comment",
+      "WITH cte AS (SELECT 2, 'x') INSERT INTO sample_items(id, label) SELECT * FROM cte",
+      "WITH cte AS (SELECT 1 AS id) UPDATE sample_items SET label = 'bad' WHERE id IN (SELECT id FROM cte)",
+      "WITH cte AS (SELECT 1 AS id) DELETE FROM sample_items WHERE id IN (SELECT id FROM cte)",
+      "WITH cte AS (SELECT 2, 'x') REPLACE INTO sample_items(id, label) SELECT * FROM cte",
+      "WITH RECURSIVE c(x) AS (SELECT 2 UNION ALL SELECT x + 1 FROM c WHERE x < 3) INSERT INTO sample_items(id, label) SELECT x, 'r' FROM c",
+      "WITH a(v) AS (SELECT ')'), b AS NOT MATERIALIZED (SELECT /* ) */ 2) INSERT INTO sample_items(id, label) SELECT 2, 'q'",
+      "WITH a AS MATERIALIZED (SELECT 1) UPDATE sample_items SET label = 'm'",
+      "WITH cte AS (SELECT 1",
+      "WITH",
+      "WITH cte AS (SELECT 1)"
     };
     for (String sql : blockedExecSql) {
       runOnLoop(loop, () -> assertSnapshotBlocksStatementSql(snapshot, sql));
@@ -513,6 +525,13 @@ public final class DatabaseLeaseLifecycleRegression {
     }
     runOnLoop(loop, () -> assertSnapshotBlocksPreparedSql(snapshot, "-- comment\nBEGIN"));
     expectCounts(snapshot, 0, 0, 0, "blocked PreparedStatement comment BEGIN must retire lease");
+    runOnLoop(
+        loop,
+        () ->
+            assertSnapshotBlocksPreparedSql(
+                snapshot,
+                "WITH cte AS (SELECT 2, 'x') INSERT INTO sample_items(id, label) SELECT * FROM cte"));
+    expectCounts(snapshot, 0, 0, 0, "blocked PreparedStatement CTE INSERT must retire lease");
     runOnLoop(
         loop, () -> assertSnapshotBlocksConnectionCall(snapshot, conn -> conn.setSavepoint("sp")));
     expectCounts(snapshot, 0, 0, 0, "blocked setSavepoint must retire lease");
@@ -522,6 +541,10 @@ public final class DatabaseLeaseLifecycleRegression {
             assertSnapshotBlocksConnectionCall(
                 snapshot, conn -> conn.unwrap(Connection.class)));
     expectCounts(snapshot, 0, 0, 0, "blocked unwrap must retire lease");
+    runOnLoop(loop, () -> assertSnapshotBlocksStatementAndResultSetUnwrap(snapshot));
+    expectCounts(snapshot, 0, 0, 0, "blocked Statement/ResultSet unwrap must retire lease");
+    runOnLoop(loop, () -> assertSnapshotMetaDataBoundary(snapshot));
+    expectCounts(snapshot, 0, 0, 0, "DatabaseMetaData proxy checks must retire lease");
     runOnLoop(
         loop, () -> assertSnapshotBlocksConnectionCall(snapshot, conn -> conn.setReadOnly(false)));
     expectCounts(snapshot, 0, 0, 0, "blocked setReadOnly(false) must retire lease");
@@ -531,18 +554,92 @@ public final class DatabaseLeaseLifecycleRegression {
     expectCounts(snapshot, 0, 0, 0, "blocked prepareCall must retire lease");
   }
 
+  private static void assertSnapshotBlocksStatementAndResultSetUnwrap(Database snapshot)
+      throws SQLException {
+    try (Connection roConn = snapshot.open();
+        Statement stmt = roConn.createStatement()) {
+      SQLException stmtErr =
+          expectThrows(SQLException.class, () -> stmt.unwrap(Statement.class));
+      expect(
+          stmtErr.getMessage() != null
+              && stmtErr.getMessage().contains("Read-only snapshot does not allow Statement.unwrap"),
+          "unexpected Statement.unwrap error: " + stmtErr.getMessage());
+      try (ResultSet rs = stmt.executeQuery("SELECT 1")) {
+        SQLException rsErr = expectThrows(SQLException.class, () -> rs.unwrap(ResultSet.class));
+        expect(
+            rsErr.getMessage() != null
+                && rsErr.getMessage().contains("Read-only snapshot does not allow ResultSet.unwrap"),
+            "unexpected ResultSet.unwrap error: " + rsErr.getMessage());
+      }
+    }
+  }
+
+  private static void assertSnapshotMetaDataBoundary(Database snapshot) throws SQLException {
+    try (Connection roConn = snapshot.open()) {
+      DatabaseMetaData meta = roConn.getMetaData();
+      expect(meta.getURL() != null && !meta.getURL().isEmpty(), "metaData.getURL() must succeed");
+      Connection fromMeta = meta.getConnection();
+      expect(fromMeta == roConn, "metaData.getConnection() must return proxied read-only connection");
+      SQLException txnErr =
+          expectThrows(SQLException.class, () -> fromMeta.setAutoCommit(false));
+      expect(
+          txnErr.getMessage() != null
+              && txnErr.getMessage().contains("Read-only snapshot does not allow write transactions"),
+          "unexpected meta.getConnection().setAutoCommit error: " + txnErr.getMessage());
+      try (Statement stmt = fromMeta.createStatement()) {
+        SQLException pragmaErr =
+            expectThrows(SQLException.class, () -> stmt.execute("PRAGMA query_only = OFF"));
+        expect(
+            pragmaErr.getMessage() != null
+                && pragmaErr.getMessage().contains("Read-only snapshot does not allow"),
+            "unexpected meta.getConnection() PRAGMA error: " + pragmaErr.getMessage());
+      }
+      SQLException metaUnwrapErr =
+          expectThrows(SQLException.class, () -> meta.unwrap(DatabaseMetaData.class));
+      expect(
+          metaUnwrapErr.getMessage() != null
+              && metaUnwrapErr
+                  .getMessage()
+                  .contains("Read-only snapshot does not allow DatabaseMetaData.unwrap"),
+          "unexpected DatabaseMetaData.unwrap error: " + metaUnwrapErr.getMessage());
+      try (ResultSet tables = meta.getTables(null, null, "sample_items", null)) {
+        expect(tables.next(), "metaData.getTables must return sample_items");
+        expect(tables.getStatement() == null, "metaData ResultSet.getStatement() must be null");
+        SQLException rsUnwrapErr =
+            expectThrows(SQLException.class, () -> tables.unwrap(ResultSet.class));
+        expect(
+            rsUnwrapErr.getMessage() != null
+                && rsUnwrapErr
+                    .getMessage()
+                    .contains("Read-only snapshot does not allow ResultSet.unwrap"),
+            "unexpected metaData ResultSet.unwrap error: " + rsUnwrapErr.getMessage());
+      }
+    }
+  }
+
   private static void assertSnapshotBlocksStatementSql(Database snapshot, String sql)
       throws SQLException {
     try (Connection roConn = snapshot.open();
         Statement stmt = roConn.createStatement()) {
-      expectThrows(SQLException.class, () -> stmt.execute(sql));
+      SQLException failure = expectThrows(SQLException.class, () -> stmt.execute(sql));
+      expect(
+          failure.getMessage() != null
+              && failure.getMessage().contains("Read-only snapshot does not allow"),
+          "expected read-only guard rejection for SQL [" + sql + "], got: " + failure.getMessage());
     }
   }
 
   private static void assertSnapshotBlocksPreparedSql(Database snapshot, String sql)
       throws SQLException {
     try (Connection roConn = snapshot.open()) {
-      expectThrows(SQLException.class, () -> roConn.prepareStatement(sql));
+      SQLException failure = expectThrows(SQLException.class, () -> roConn.prepareStatement(sql));
+      expect(
+          failure.getMessage() != null
+              && failure.getMessage().contains("Read-only snapshot does not allow"),
+          "expected read-only guard rejection for prepared SQL ["
+              + sql
+              + "], got: "
+              + failure.getMessage());
     }
   }
 
@@ -561,6 +658,27 @@ public final class DatabaseLeaseLifecycleRegression {
       }
       try (ResultSet rs = stmt.executeQuery("SELECT 1;")) {
         expect(rs.next() && rs.getInt(1) == 1, "single trailing semicolon SELECT must succeed");
+      }
+      try (ResultSet rs = stmt.executeQuery("WITH cte AS (SELECT 1) SELECT * FROM cte")) {
+        expect(rs.next() && rs.getInt(1) == 1, "WITH ... SELECT must succeed");
+      }
+      try (ResultSet rs =
+          stmt.executeQuery(
+              "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 3) "
+                  + "SELECT sum(x) FROM cnt")) {
+        expect(rs.next() && rs.getInt(1) == 6, "WITH RECURSIVE ... SELECT must succeed");
+      }
+      try (ResultSet rs =
+          stmt.executeQuery(
+              "WITH a(v) AS (SELECT 'INSERT ) UPDATE'), /* DELETE ) */ "
+                  + "b AS NOT MATERIALIZED (SELECT id FROM sample_items WHERE label = 'ok') "
+                  + "SELECT a.v, b.id FROM a, b")) {
+        expect(
+            rs.next() && "INSERT ) UPDATE".equals(rs.getString(1)) && rs.getInt(2) == 1,
+            "multi-CTE WITH ... SELECT with quotes and comments must succeed");
+      }
+      try (ResultSet rs = stmt.executeQuery("WITH cte AS (SELECT 1) VALUES (42)")) {
+        expect(rs.next() && rs.getInt(1) == 42, "WITH ... VALUES must succeed");
       }
     }
     runSelectQuery(snapshot);
@@ -709,6 +827,8 @@ public final class DatabaseLeaseLifecycleRegression {
       }
       runOnLoop(loop, () -> runSelectQuery(db));
       expectCounts(db, 0, 1, 1, "回滚后事件循环后续读租约必须恢复正常复用");
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
     }
   }
 
@@ -751,6 +871,28 @@ public final class DatabaseLeaseLifecycleRegression {
           cause.getSuppressed().length == 0,
           "未开启事务即失败时不应执行额外 ROLLBACK 产生 suppressed 异常");
       expectCounts(snapshot, 0, 0, 0, "只读快照 applySchema 失败后租约计数必须归零");
+    }
+  }
+
+  private static void verifyReadWriteUnwrapAndMetaDataPreserved(Path dbFile) throws Exception {
+    EventExecutor loop = new DefaultEventExecutor();
+    try (Database db = new Database(dbFile.toString())) {
+      runOnLoop(
+          loop,
+          () -> {
+            try (Connection conn = db.open();
+                Statement stmt = conn.createStatement()) {
+              expect(stmt.unwrap(Statement.class) != null, "rw Statement.unwrap must remain allowed");
+              try (ResultSet rs = stmt.executeQuery("SELECT 1")) {
+                expect(
+                    rs.unwrap(ResultSet.class) != null, "rw ResultSet.unwrap must remain allowed");
+              }
+              expect(conn.getMetaData().getURL() != null, "rw getMetaData must remain allowed");
+            }
+          });
+      expectCounts(db, 0, 0, 0, "rw unwrap/getMetaData must retire lease without reuse");
+    } finally {
+      loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync();
     }
   }
 
