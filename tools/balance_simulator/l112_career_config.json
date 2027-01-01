@@ -21,6 +21,9 @@
   "defaults": {
     "seed": 93375703,
     "defaultClass": "WARRIOR",
+    "defaultEnhanceModel": "legacy_chain",
+    "cliffThreshold": 0.001,
+    "cliffSamplesPerClass": 2048,
     "terminalLevel": 70,
     "milestones": [15, 35, 55, 70],
     "parityTolerance": 0.01,
@@ -39,7 +42,10 @@
     "sinkMaxValue": 250000.0,
     "netBalanceBinWidth": 100.0,
     "netBalanceMinValue": -10000.0,
-    "netBalanceMaxValue": 50000.0
+    "netBalanceMaxValue": 50000.0,
+    "unclippedBalanceBinWidth": 250.0,
+    "unclippedBalanceMinValue": -60000.0,
+    "unclippedBalanceMaxValue": 50000.0
   },
   "combatPower": {
     "bandThresholds": [240.0, 620.0, 1180.0, 1950.0],

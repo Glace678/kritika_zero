@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+import random
 import resource
 import sys
 from typing import Any
@@ -18,10 +21,16 @@ from l112_career_sources import (
     compute_class_combat_power,
 )
 from l112_career_stats import ShardAggregate, create_empty_aggregate
+from l112_cliff_detector import (
+    SimulationConfig as CliffConfig,
+    load_route_profiles,
+    simulate_trajectory,
+)
 from l112_splitmix64 import GOLDEN_GAMMA, MASK64, MIX_MUL_1, MIX_MUL_2
 
 EPSILON = 1e-7
 BP_MAX = BASIS_POINTS - 1
+CLIFF_SEED_SALT = 0x517CC1B727220A95
 
 
 @dataclass(frozen=True)
@@ -49,6 +58,9 @@ class ShardTask:
     max_days: int
     prepared_bands: tuple[PreparedBand, ...]
     hist_cfg: dict[str, Any]
+    cliff_samples: int = 0
+    gold_mult_by_level: tuple[tuple[int, float], ...] = ()
+    route_tsv: str = ""
 
 
 def prepare_bands_for_class(
@@ -56,11 +68,13 @@ def prepare_bands_for_class(
     class_name: str,
     band_costs: list[int],
     power_thresholds: list[float] | None = None,
+    gold_mult_by_level: dict[int, float] | None = None,
 ) -> tuple[PreparedBand, ...]:
     """Pre-unpack band route & class combat power checks into flat tuples for speed."""
     profile = scenario.classes[class_name]
     cp_cfg = scenario.config["combatPower"]
     thresholds = power_thresholds or list(cp_cfg["bandThresholds"])
+    mult_map = gold_mult_by_level or {}
     prepared: list[PreparedBand] = []
     for idx, policy in enumerate(scenario.bands):
         essential = ESSENTIAL_SHOP_SHARE * policy.shop
@@ -69,8 +83,9 @@ def prepare_bands_for_class(
         clear_tuples = []
         for step in scenario.band_clears[idx]:
             weight = step.expected_gold() / policy.baseline_gold
-            base_gold = step.bonus * policy.inflow_multiplier
-            card_scale = step.draws * step.probability * policy.inflow_multiplier
+            g_mult = mult_map.get(step.start, 1.0)
+            base_gold = step.bonus * policy.inflow_multiplier * g_mult
+            card_scale = step.draws * step.probability * policy.inflow_multiplier * g_mult
             span = step.high - step.low + 1
             debit = weight * fixed_pool
             clear_tuples.append(
@@ -176,13 +191,12 @@ def _run_band_clears(
 ) -> tuple[Any, ...]:
     """Replay all route clears in a band for an antithetic career pair."""
     in1 = in2 = sk1 = sk2 = 0.0
+    min_b1, min_b2, wait1, wait2 = bal1, bal2, 0, 0
     sol1 = sol2 = True
-    wait1 = wait2 = 0
     loot1 = loot2 = deadlock = stalled = False
-    cutoff, pity = band.loot_cutoff, band.loot_pity
+    cutoff, pity, bp, bp_max = band.loot_cutoff, band.loot_pity, BASIS_POINTS, BP_MAX
     base_max, vip_bonus, max_days = task.base_max, task.vip_bonus, task.max_days
     gamma, mask64, mul1, mul2 = GOLDEN_GAMMA, MASK64, MIX_MUL_1, MIX_MUL_2
-    bp, bp_max = BASIS_POINTS, BP_MAX
     for start, end, low, span, base_g, scale, stn, debit, f_cost in band.clears:
         if level != start:
             stalled = True
@@ -191,8 +205,7 @@ def _run_band_clears(
             base_spent += f_cost
         else:
             day, base_spent, member_spent, ok = advance_fatigue(
-                day, base_spent, member_spent, base_max, vip_bonus, f_cost,
-                level, daily_counts, max_days,
+                day, base_spent, member_spent, base_max, vip_bonus, f_cost, level, daily_counts, max_days,
             )
             if not ok:
                 deadlock = True
@@ -203,6 +216,10 @@ def _run_band_clears(
         offset = ((z ^ (z >> 31)) >> 32) % span
         g1, g2 = base_g + scale * (low + offset), base_g + scale * (low + span - 1 - offset)
         bal1, bal2 = bal1 + g1 - debit, bal2 + g2 - debit
+        if bal1 < min_b1:
+            min_b1 = bal1
+        if bal2 < min_b2:
+            min_b2 = bal2
         in1, in2, sk1, sk2 = in1 + g1, in2 + g2, sk1 + debit, sk2 + debit
         stones1, stones2 = stones1 + stn, stones2 + stn
         sol1, sol2 = sol1 and (bal1 >= -EPSILON), sol2 and (bal2 >= -EPSILON)
@@ -215,7 +232,7 @@ def _run_band_clears(
         if not loot2:
             wait2, loot2 = wait2 + 1, ((bp_max - l_draw) < cutoff) or (wait2 + 1 == pity)
         level = end
-    return (state, bal1, bal2, in1, in2, sk1, sk2, stones1, stones2, sol1, sol2,
+    return (state, bal1, bal2, min_b1, min_b2, in1, in2, sk1, sk2, stones1, stones2, sol1, sol2,
             wait1, wait2, loot1, loot2, level, day, base_spent, member_spent, deadlock, stalled)
 
 
@@ -250,6 +267,10 @@ def _record_career_summary(
     tot_in: float,
     tot_sink: float,
     bal: float,
+    ubal: float,
+    min_ubal: float,
+    ubankrupt: bool,
+    has_gap: bool,
     stones: int,
     day: int,
     completed: bool,
@@ -264,13 +285,18 @@ def _record_career_summary(
     agg.fatigue_deadlocks += 1 if deadlock else 0
     agg.level_stalls += 1 if stalled else 0
     agg.combat_power_stalls += 1 if cp_stalled else 0
+    agg.unclipped_bankruptcies += 1 if ubankrupt else 0
+    agg.elective_gap_careers += 1 if has_gap else 0
     agg.inflow_stats.add(tot_in)
     agg.sink_stats.add(tot_sink)
     agg.net_balance_stats.add(bal)
+    agg.unclipped_balance_stats.add(ubal)
+    agg.unclipped_min_balance_stats.add(min_ubal)
     agg.stones_stats.add(float(stones))
     agg.inflow_hist.add(tot_in)
     agg.sink_hist.add(tot_sink)
     agg.net_balance_hist.add(bal)
+    agg.unclipped_balance_hist.add(ubal)
     if completed:
         clamped_day = min(day, len(agg.cap_day_counts) - 1)
         agg.cap_day_counts[clamped_day] += 1
@@ -286,6 +312,8 @@ def _record_band_pair(
     sk2: float,
     bal1: float,
     bal2: float,
+    ubal1: float,
+    ubal2: float,
     gap1: float,
     gap2: float,
     st1: int,
@@ -301,18 +329,32 @@ def _record_band_pair(
     agg.band_net_balance[b_idx].add(in2 - sk2)
     agg.band_wallet[b_idx].add(bal1)
     agg.band_wallet[b_idx].add(bal2)
+    agg.band_unclipped_balance[b_idx].add(ubal1)
+    agg.band_unclipped_balance[b_idx].add(ubal2)
+    agg.band_unclipped_bankrupt_count[b_idx] += int(ubal1 < -EPSILON) + int(ubal2 < -EPSILON)
     agg.band_elective_gap[b_idx].add(gap1)
     agg.band_elective_gap[b_idx].add(gap2)
+    agg.band_elective_gap_count[b_idx] += int(gap1 > EPSILON) + int(gap2 > EPSILON)
     agg.band_stones[b_idx].add(float(st1))
     agg.band_stones[b_idx].add(float(st2))
     agg.band_loot_wait[b_idx].add(float(w1))
     agg.band_loot_wait[b_idx].add(float(w2))
 
 
+def _update_unclipped(
+    bal: float, cum_gap: float, gap: float, min_ubal: float, ubank: bool, hgap: bool
+) -> tuple[float, float, float, bool, bool]:
+    cum_gap += gap
+    ubal = bal - cum_gap
+    return cum_gap, ubal, min(min_ubal, ubal), ubank or (ubal < -EPSILON), hgap or (gap > EPSILON)
+
+
 def _simulate_pair(task: ShardTask, agg: ShardAggregate, state: int) -> int:
     bal1 = bal2 = tot_in1 = tot_in2 = tot_sk1 = tot_sk2 = 0.0
+    cum_gap1 = cum_gap2 = min_ubal1 = min_ubal2 = 0.0
     st1 = st2 = base_sp = mem_sp = 0
     sol1 = sol2 = True
+    ubank1 = ubank2 = hgap1 = hgap2 = False
     lvl = day = 1
     deadlock = stalled = cp_stalled = False
     for b_idx, band in enumerate(task.prepared_bands):
@@ -320,35 +362,74 @@ def _simulate_pair(task: ShardTask, agg: ShardAggregate, state: int) -> int:
             band, state, bal1, bal2, st1, st2, lvl, day, base_sp, mem_sp,
             task, agg.daily_level_counts,
         )
-        (state, bal1, bal2, in1, in2, sk1, sk2, st1, st2,
+        (state, bal1, bal2, min_b1, min_b2, in1, in2, sk1, sk2, st1, st2,
          bs1, bs2, w1, w2, l1, l2, lvl, day, base_sp, mem_sp, dl, st_flag) = res
         sol1, sol2 = sol1 and bs1, sol2 and bs2
+        min_ubal1, min_ubal2 = min(min_ubal1, min_b1 - cum_gap1), min(min_ubal2, min_b2 - cum_gap2)
         if dl or st_flag:
             deadlock, stalled = deadlock or dl, stalled or st_flag
             break
         att1, eg1, att2, eg2, state = _simulate_enhance_pair(band.enhance_steps, state)
         bal1, sk1, st1, sol1, gap1 = _settle_band_one(band, bal1, sk1, st1, l1, sol1, att1, eg1)
         bal2, sk2, st2, sol2, gap2 = _settle_band_one(band, bal2, sk2, st2, l2, sol2, att2, eg2)
+        cum_gap1, ubal1, min_ubal1, ubank1, hgap1 = _update_unclipped(bal1, cum_gap1, gap1, min_ubal1, ubank1, hgap1)
+        cum_gap2, ubal2, min_ubal2, ubank2, hgap2 = _update_unclipped(bal2, cum_gap2, gap2, min_ubal2, ubank2, hgap2)
         cp_stalled = cp_stalled or (not band.power_passed)
-        tot_in1 += in1
-        tot_in2 += in2
-        tot_sk1 += sk1
-        tot_sk2 += sk2
-        _record_band_pair(agg, b_idx, in1, in2, sk1, sk2, bal1, bal2, gap1, gap2, st1, st2, w1, w2)
+        tot_in1, tot_in2, tot_sk1, tot_sk2 = tot_in1 + in1, tot_in2 + in2, tot_sk1 + sk1, tot_sk2 + sk2
+        _record_band_pair(
+            agg, b_idx, in1, in2, sk1, sk2, bal1, bal2, ubal1, ubal2, gap1, gap2, st1, st2, w1, w2
+        )
     if day <= task.max_days:
         agg.daily_level_counts[day][lvl] += 2
-        if day > agg.max_observed_day:
-            agg.max_observed_day = day
+        agg.max_observed_day = max(agg.max_observed_day, day)
     ok_route = (lvl == TERMINAL_LEVEL) and not deadlock and not stalled and not cp_stalled
     _record_career_summary(
-        agg, tot_in1, tot_sk1, bal1, st1, day, sol1 and ok_route,
-        not sol1, deadlock, stalled, cp_stalled,
+        agg, tot_in1, tot_sk1, bal1, bal1 - cum_gap1, min_ubal1, ubank1, hgap1, st1, day,
+        sol1 and ok_route, not sol1, deadlock, stalled, cp_stalled,
     )
     _record_career_summary(
-        agg, tot_in2, tot_sk2, bal2, st2, day, sol2 and ok_route,
-        not sol2, deadlock, stalled, cp_stalled,
+        agg, tot_in2, tot_sk2, bal2, bal2 - cum_gap2, min_ubal2, ubank2, hgap2, st2, day,
+        sol2 and ok_route, not sol2, deadlock, stalled, cp_stalled,
     )
     return state
+
+
+@lru_cache(maxsize=4)
+def _cached_route_profiles(route_tsv: str) -> dict[int, Any]:
+    return load_route_profiles(Path(route_tsv))
+
+
+def _run_shard_cliff_probes(task: ShardTask, agg: ShardAggregate) -> None:
+    """Run deterministic O(1)-memory per-level cliff probes via l112_cliff_detector."""
+    if task.cliff_samples <= 0 or not task.route_tsv:
+        return
+    route_path = Path(task.route_tsv)
+    profiles = _cached_route_profiles(task.route_tsv)
+    cfg = CliffConfig(
+        iterations=task.cliff_samples,
+        seed=(task.seed ^ CLIFF_SEED_SALT) & MASK64,
+        gold_multiplier_by_level=dict(task.gold_mult_by_level),
+        route_tsv=route_path,
+    )
+    rng = random.Random(cfg.seed)
+    for _ in range(task.cliff_samples):
+        records, ledger = simulate_trajectory(rng, profiles, cfg)
+        agg.cliff_samples += 1
+        if ledger.min_balance < agg.cliff_global_min_balance:
+            agg.cliff_global_min_balance = ledger.min_balance
+        if ledger.bankruptcy_events > 0:
+            agg.cliff_bankrupt_runs += 1
+        hit_dl = False
+        for idx, (_bal, is_bankrupt, is_dl, g_def, c_def) in enumerate(records):
+            if is_bankrupt:
+                agg.level_bankrupt_counts[idx] += 1
+            if is_dl:
+                hit_dl = True
+                agg.level_deadlock_counts[idx] += 1
+                agg.level_gold_deficit_sum[idx] += g_def
+                agg.level_cp_deficit_sum[idx] += c_def
+        if hit_dl:
+            agg.cliff_deadlock_runs += 1
 
 
 def current_rss_mb() -> float:
@@ -367,5 +448,6 @@ def execute_shard(task: ShardTask) -> ShardAggregate:
     pairs = task.careers // 2
     for _ in range(pairs):
         state = _simulate_pair(task, agg, state)
+    _run_shard_cliff_probes(task, agg)
     agg.worker_rss_mb = current_rss_mb()
     return agg

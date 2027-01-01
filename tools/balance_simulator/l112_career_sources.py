@@ -10,7 +10,14 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 from typing import Any
+
+_SIM_DIR = Path(__file__).resolve().parent
+if str(_SIM_DIR) not in sys.path:
+    sys.path.insert(0, str(_SIM_DIR))
+
+from l112_enhance_models import LegacyChainEnhanceModel, get_enhance_model  # noqa: E402
 
 BASIS_POINTS = 10_000
 UNFORCED_PITY = 11
@@ -104,6 +111,8 @@ class SimulationScenario:
     classes: dict[str, ClassProfile]
     class_order: tuple[str, ...]
     benchmark: BenchmarkReference
+    enhance_model: str = "legacy_chain"
+    route_path: Path | None = None
 
 
 def band_of(level: int) -> int:
@@ -129,20 +138,26 @@ def enhance_chance(enhance_level: int, misses: int) -> int:
 
 
 def build_enhancement_tables(
-    item_level: int, target: int, pity: int = UNFORCED_PITY
+    item_level: int,
+    target: int,
+    pity: int = UNFORCED_PITY,
+    enhance_model: str = "legacy_chain",
 ) -> tuple[tuple[int, ...], tuple[tuple[int, ...], ...]]:
-    """Build per-level fee and hazard-rate tables matching EnhancementChain.java."""
+    """Build per-level fee and basis-point hazard tables via l112_enhance_models."""
+    if enhance_model == "legacy_chain" and pity != UNFORCED_PITY:
+        model = LegacyChainEnhanceModel(pity)
+    else:
+        model = get_enhance_model(enhance_model)
     fees: list[int] = []
     rates_by_level: list[tuple[int, ...]] = []
     for level in range(target):
         fees.append(enhance_fee(item_level, level))
-        level_rates: list[int] = []
-        for misses in range(pity):
-            chance = BASIS_POINTS if misses + 1 == pity else enhance_chance(level, misses)
-            level_rates.append(chance)
-            if chance == BASIS_POINTS:
-                break
-        rates_by_level.append(tuple(level_rates))
+        chances = model.level_chances(level)
+        bp_rates = tuple(
+            BASIS_POINTS if prob >= 1.0 else max(1, min(BASIS_POINTS, int(round(prob * BASIS_POINTS))))
+            for prob in chances
+        )
+        rates_by_level.append(bp_rates)
     return tuple(fees), tuple(rates_by_level)
 
 
@@ -199,7 +214,9 @@ def load_player_classes(
     return profiles
 
 
-def _parse_band_policies(benchmark_data: dict[str, Any]) -> tuple[BandPolicy, ...]:
+def _parse_band_policies(
+    benchmark_data: dict[str, Any], enhance_model: str = "legacy_chain"
+) -> tuple[BandPolicy, ...]:
     band_rows = benchmark_data["results"]["BAND"]
     item_entries = benchmark_data["inputs"]["itemEntries"]
     salvage_stones_list = [
@@ -209,7 +226,9 @@ def _parse_band_policies(benchmark_data: dict[str, Any]) -> tuple[BandPolicy, ..
     for idx, row in enumerate(band_rows):
         item_level = int(row["level"])
         target = int(row["target"])
-        fees, rates = build_enhancement_tables(item_level, target, UNFORCED_PITY)
+        fees, rates = build_enhancement_tables(
+            item_level, target, UNFORCED_PITY, enhance_model=enhance_model
+        )
         salvage_stones = salvage_stones_list[idx] if idx < len(salvage_stones_list) else 1
         drop_chance = float(row["dropChance"])
         policies.append(
@@ -239,7 +258,12 @@ def _parse_band_policies(benchmark_data: dict[str, Any]) -> tuple[BandPolicy, ..
     return tuple(policies)
 
 
-def load_scenario(repo_root: Path, config_path: Path | None = None) -> SimulationScenario:
+def load_scenario(
+    repo_root: Path,
+    config_path: Path | None = None,
+    enhance_model: str = "legacy_chain",
+) -> SimulationScenario:
+    get_enhance_model(enhance_model)
     cfg_file = config_path or (Path(__file__).resolve().parent / "l112_career_config.json")
     config = json.loads(cfg_file.read_text(encoding="utf-8"))
     sources = config["sources"]
@@ -262,12 +286,14 @@ def load_scenario(repo_root: Path, config_path: Path | None = None) -> Simulatio
     class_list = list(config["classes"])
     return SimulationScenario(
         config=config,
-        bands=_parse_band_policies(benchmark_data),
+        bands=_parse_band_policies(benchmark_data, enhance_model=enhance_model),
         band_clears=load_route(route_path),
         xp_curve=xp_curve,
         classes=load_player_classes(lua_path, class_list),
         class_order=tuple(class_list),
         benchmark=reference,
+        enhance_model=enhance_model,
+        route_path=route_path,
     )
 
 
