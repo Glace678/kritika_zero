@@ -23,7 +23,12 @@ import org.jfzr.session.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** Lock-free CAS coordinator backed by SQLite idempotency ledger and party-wide broadcasts. */
+/**
+ * Lock-free CAS coordinator backed by SQLite idempotency ledger and party-wide broadcasts.
+ *
+ * @deprecated Superseded by {@link L016SecretRoomEngine} via {@link L016ExpansionModule}.
+ */
+@Deprecated(forRemoval = true)
 public final class L016SecretRoomCoordinator implements PartyDungeonSync.DungeonEventListener {
   private static final Logger log = LoggerFactory.getLogger(L016SecretRoomCoordinator.class);
   public static final long DEFAULT_ROOM_TTL_NS = 30L * 60_000_000_000L;

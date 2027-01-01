@@ -10,7 +10,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Lock-free shared room state holding atomic door and chest slots for one dungeon run key. */
+/**
+ * Lock-free shared room state holding atomic door and chest slots for one dungeon run key.
+ *
+ * @deprecated Superseded by {@link L016SharedRunState} in {@link L016SecretRoomEngine}.
+ */
+@Deprecated(forRemoval = true)
 public final class L016SharedRoomState {
   public enum DoorState {
     LOCKED,

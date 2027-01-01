@@ -21,6 +21,12 @@ import org.jfzr.physics.Vec;
 
 /** Dual-source easter egg rule catalog supporting read-only SQLite tables and offline fixtures. */
 public final class L016StageEasterEggCatalog {
+  /** World-space coordinate unit declared for all L016 trigger areas and door blockers. */
+  public static final String WORLD_COORDINATE_UNIT = "WORLD_UNITS";
+
+  /** Unified player collision hull half-extent scale referenced by this rule catalog. */
+  public static final Vec PLAYER_HALF_EXTENT_SCALE = L016SecretRoomEngine.DEFAULT_PLAYER_HALF_EXTENT;
+
   public static final String FIXTURE_STAGE_ID = "St01_SecretRuins";
   public static final String FIXTURE_SECTOR_1 = "Sec01";
   public static final String FIXTURE_SECTOR_2 = "Sec02";
@@ -213,6 +219,21 @@ public final class L016StageEasterEggCatalog {
       }
     }
     return Collections.unmodifiableList(out);
+  }
+
+  public boolean hasPressurePlateEvent(String stageId, String sectorId, String eventId) {
+    if (eventId == null || eventId.isBlank()) {
+      return false;
+    }
+    for (PressurePlateRule rule : pressurePlates) {
+      boolean stageMatch = stageId == null || stageId.isBlank() || rule.stageId().equals(stageId);
+      boolean sectorMatch =
+          sectorId == null || sectorId.isBlank() || rule.sectorId().equals(sectorId);
+      if (rule.eventId().equals(eventId) && stageMatch && sectorMatch) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public List<StatueGateRule> statuesFor(String stageId, String sectorId) {

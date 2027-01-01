@@ -18,7 +18,13 @@ import org.jfzr.session.Session;
 import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 
-/** Cross-EventLoop broadcaster for L016 secret-door unlock and chest claim state notifications. */
+/**
+ * Cross-EventLoop broadcaster for L016 secret-door unlock and chest claim state notifications.
+ *
+ * @deprecated Uses non-native prototype opcodes {@code 0xF973}/{@code 0xF974} and UTF-8 framing.
+ *     Use {@link L016ExpansionModule} and {@link L016ProtocolCodec} instead.
+ */
+@Deprecated(forRemoval = true)
 public final class L016PartyRoomBroadcaster {
   public static final int OP_S2C_SECRET_DOOR_UNLOCKED = 0xF973;
   public static final int OP_S2C_SECRET_CHEST_STATE = 0xF974;
