@@ -152,9 +152,13 @@ class L109EconomyFixturesTest(unittest.TestCase):
         self.assertEqual(hits, [], f"Unexpected findings: {hits}")
 
     def test_scan_paths_all_15_fixtures_summary(self) -> None:
-        fixture_files = sorted(FIXTURES_DIR.glob("L109_*.java"))
+        fixture_files = sorted(
+            p
+            for p in FIXTURES_DIR.glob("L109_*.java")
+            if any(tag in p.name for tag in ("_ac001_", "_ac005_", "_ac006_"))
+        )
         self.assertEqual(len(fixture_files), 15)
-        findings = ENGINE.scan_paths([FIXTURES_DIR])
+        findings = ENGINE.scan_paths(fixture_files)
         hit_files = {Path(f["file_path"]).name for f in findings}
         pos_files = {p.name for p in fixture_files if "_pos_" in p.name}
         neg_files = {p.name for p in fixture_files if "_neg_" in p.name}

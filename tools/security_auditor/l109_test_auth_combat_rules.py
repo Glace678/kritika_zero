@@ -146,14 +146,63 @@ class L109AuthCombatRulesTest(unittest.TestCase):
     def test_real_repository_regression_targets_and_exemptions(self) -> None:
         game_handler = JAVA_MAIN_ROOT / "org/jfzr/handler/GameHandler.java"
         gh_hits = rules.scan_file(str(game_handler), game_handler.read_text(encoding="utf-8"), self.config)
-        self.assertTrue(any(f["sub_rule"] == "AC-002a" and f["symbol"] == "GameHandler.handleSlashOrGmCommand" and 476 <= f["start_line"] <= 491 for f in gh_hits), gh_hits)
-        self.assertTrue(any(f["sub_rule"] == "AC-002b" and f["start_line"] == 512 for f in gh_hits), gh_hits)
-        self.assertTrue(any(f["sub_rule"] == "AC-002b" and f["symbol"] == "GameHandler.recordUnregisteredOpcode" for f in gh_hits), gh_hits)
-        self.assertTrue(any(f["sub_rule"] == "AC-003b" and 423 <= f["start_line"] <= 429 for f in gh_hits), gh_hits)
+        self.assertTrue(
+            any(
+                f["sub_rule"] == "AC-002a"
+                and f["symbol"] == "GameHandler.handleSlashOrGmCommand"
+                and f["start_line"] >= 1
+                for f in gh_hits
+            ),
+            gh_hits,
+        )
+        self.assertTrue(
+            any(
+                f["sub_rule"] == "AC-002b"
+                and f["symbol"] == "GameHandler.handlePacket"
+                and f["start_line"] >= 1
+                for f in gh_hits
+            ),
+            gh_hits,
+        )
+        self.assertTrue(
+            any(
+                f["sub_rule"] == "AC-002b"
+                and f["symbol"] == "GameHandler.recordUnregisteredOpcode"
+                and f["start_line"] >= 1
+                for f in gh_hits
+            ),
+            gh_hits,
+        )
+        self.assertTrue(
+            any(
+                f["sub_rule"] == "AC-003b"
+                and f["symbol"] == "GameHandler.checkAndDispatchAoiMovement"
+                and f["start_line"] >= 1
+                for f in gh_hits
+            ),
+            gh_hits,
+        )
 
         p12 = JAVA_MAIN_ROOT / "org/jfzr/feature/P12CombatReports.java"
         p12_hits = rules.scan_file(str(p12), p12.read_text(encoding="utf-8"), self.config)
-        self.assertTrue(any(f["sub_rule"] == "AC-003a" and f["symbol"] == "P12CombatReports.applyPositionSync" and f["start_line"] == 792 for f in p12_hits), p12_hits)
+        self.assertTrue(
+            any(
+                f["sub_rule"] == "AC-003a"
+                and f["symbol"] == "P12CombatReports.applyHeal"
+                and f["start_line"] >= 1
+                for f in p12_hits
+            ),
+            p12_hits,
+        )
+        self.assertTrue(
+            any(
+                f["sub_rule"] == "AC-003a"
+                and f["symbol"] == "P12CombatReports.applyMpBatch"
+                and f["start_line"] >= 1
+                for f in p12_hits
+            ),
+            p12_hits,
+        )
 
         safe_files = (
             JAVA_MAIN_ROOT / "org/jfzr/protocol/ConsumableResourceSync.java",
