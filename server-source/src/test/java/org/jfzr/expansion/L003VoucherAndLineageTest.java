@@ -132,6 +132,7 @@ public final class L003VoucherAndLineageTest {
       testSdbClassChangeItemInfoPriority(workDir.resolve("sdb.db"));
       testAdversarialSideAndBaseAndLineage(workDir.resolve("adversarial-lineage.db"));
       testAdversarialVouchersAndOwnership(workDir.resolve("adversarial-voucher.db"));
+      testSoftDeletedCharacterRejected(workDir.resolve("soft-delete.db"));
       System.out.println("L003VoucherAndLineageTest: ALL PASSED");
     } finally {
       deleteTree(workDir);
@@ -397,6 +398,36 @@ public final class L003VoucherAndLineageTest {
       assertRejectedZeroMutation(
           db, new Request(501L, 2, 8, tamperedRow, "DOOMBLADE"),
           L003ErrorCode.ITEM_METADATA_MISMATCH, tamperedRow, 2, 501L, classTypeOf("GLADIBERSERKER"));
+    }
+  }
+
+  private static void testSoftDeletedCharacterRejected(Path dbPath) throws Exception {
+    try (Database db = openInitializedDb(dbPath)) {
+      exec(db, "ALTER TABLE game_character ADD COLUMN delete_at TEXT");
+
+      // Soft-deleted character (delete_at non-null) must be rejected with CHARACTER_NOT_FOUND and zero mutation.
+      insertCharacter(db, 601L, classTypeOf("GLADIBERSERKER"), 50);
+      exec(db, "UPDATE game_character SET delete_at = '2026-01-01 00:00:00' WHERE id = 601");
+      long deletedCharVoucher =
+          insertInventory(db, 601L, 2, 0, "CN_Ticket_ClassChange_Group_WA_01_Bind", 2, 0, null);
+      assertRejectedZeroMutation(
+          db,
+          new Request(601L, 2, 0, deletedCharVoucher, "DOOMBLADE"),
+          L003ErrorCode.CHARACTER_NOT_FOUND,
+          deletedCharVoucher,
+          2,
+          601L,
+          classTypeOf("GLADIBERSERKER"));
+
+      // Active character (delete_at IS NULL) in the same table succeeds normally.
+      insertCharacter(db, 602L, classTypeOf("GLADIBERSERKER"), 50);
+      long activeCharVoucher =
+          insertInventory(db, 602L, 2, 0, "CN_Ticket_ClassChange_Group_WA_01_Bind", 2, 0, null);
+      AuthorizationReceipt receipt =
+          L003ClassChangeAuthenticator.authenticateAndConsume(
+              db, new Request(602L, 2, 0, activeCharVoucher, "DOOMBLADE"));
+      check(receipt.lineage().nextClassId().equals("DOOMBLADE"), "Active character should succeed");
+      check(readStackCount(db, activeCharVoucher) == 1, "Active character voucher should decrement to 1");
     }
   }
 
