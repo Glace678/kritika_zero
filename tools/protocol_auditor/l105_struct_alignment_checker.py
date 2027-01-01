@@ -310,16 +310,31 @@ def parse_scalar_schema(tsv_path: pathlib.Path) -> tuple[list[dict[str, Any]], i
     return list(grouped.values()), row_count
 
 
-def parse_p12_catalog(tsv_path: pathlib.Path) -> dict[int, dict[str, Any]]:
-    """Parse p12_s2c_catalog.tsv keyed by s2c_op."""
+P12_CATALOG_COMPARE_COLUMNS: tuple[str, ...] = (
+    "wave",
+    "system",
+    "s2c_msg",
+    "trigger_kind",
+    "serialize_va",
+    "onpacket_va",
+    "field_spec",
+)
+
+
+def parse_p12_catalog(tsv_path: pathlib.Path) -> tuple[dict[int, dict[str, Any]], int, list[Finding]]:
+    """Parse p12_s2c_catalog.tsv keyed by s2c_op, counting data rows and flagging duplicate opcodes."""
     catalog: dict[int, dict[str, Any]] = {}
-    for raw_line in tsv_path.read_text(encoding="utf-8").splitlines():
+    first_seen_line: dict[int, int] = {}
+    row_count = 0
+    findings: list[Finding] = []
+    for line_no, raw_line in enumerate(tsv_path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
+        row_count += 1
         parts = line.split("\t")
         opcode = int(parts[0])
-        catalog[opcode] = {
+        record = {
             "opcode": opcode,
             "wave": parts[1] if len(parts) > 1 else "",
             "system": parts[2] if len(parts) > 2 else "",
@@ -329,7 +344,30 @@ def parse_p12_catalog(tsv_path: pathlib.Path) -> dict[int, dict[str, Any]]:
             "onpacket_va": parts[6] if len(parts) > 6 else "",
             "field_spec": parts[7] if len(parts) > 7 else "",
         }
-    return catalog
+        if opcode not in catalog:
+            catalog[opcode] = record
+            first_seen_line[opcode] = line_no
+            continue
+        prev = catalog[opcode]
+        prev_line = first_seen_line[opcode]
+        diffs = [f"{col}: {prev[col]} -> {record[col]}" for col in P12_CATALOG_COMPARE_COLUMNS if prev[col] != record[col]]
+        diff_summary = "; ".join(diffs) if diffs else "identical_row"
+        msg_label = f"{record['system'] or prev['system']}::{record['s2c_msg'] or prev['s2c_msg']}"
+        findings.append(
+            Finding(
+                rule_id="L105-CATALOG-DUP-001",
+                category="p12_catalog_duplicate_opcode",
+                severity="error",
+                location=f"{tsv_path.name}:{line_no}",
+                message=(
+                    f"Duplicate P12 S2C opcode {opcode} ({msg_label}): "
+                    f"first defined at line {prev_line}, redefined at line {line_no} ({diff_summary}); "
+                    f"runtime P12BinaryWireCodec.loadS2cCatalog() overwrites earlier entry"
+                ),
+                evidence=f"line {prev_line} vs line {line_no}: {diff_summary}",
+            )
+        )
+    return catalog, row_count, findings
 
 
 def inspect_p14_pad_catalog(md_path: pathlib.Path) -> dict[str, Any]:
@@ -740,7 +778,7 @@ def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
 
     structured_records, nested_object_records = parse_structured_schema(xml_path)
     scalar_records, scalar_row_count = parse_scalar_schema(scalar_path)
-    p12_catalog = parse_p12_catalog(p12_path)
+    p12_catalog, p12_row_count, p12_catalog_findings = parse_p12_catalog(p12_path)
     p14_pad_clarification = inspect_p14_pad_catalog(pad_doc_path)
 
     xml_cards = [
@@ -815,6 +853,7 @@ def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
             "scalar_protocol_count": len(scalar_cards),
             "scalar_field_row_count": scalar_row_count,
             "p12_s2c_catalog_count": len(p12_catalog),
+            "p12_s2c_catalog_row_count": p12_row_count,
             "xml_p12_overlap_count": len(xml_opcodes & p12_opcodes),
             "scalar_xml_overlap_count": len(scalar_opcodes & xml_opcodes),
             "scalar_p12_overlap_count": len(scalar_opcodes & p12_opcodes),
@@ -826,9 +865,11 @@ def run_repository_audit(repo_root: pathlib.Path) -> dict[str, Any]:
             "java_codecs_scanned": len(scanned_java_files),
             "schema_finding_count": len(schema_findings),
             "java_finding_count": len(java_findings),
-            "total_finding_count": len(schema_findings) + len(java_findings),
+            "p12_catalog_finding_count": len(p12_catalog_findings),
+            "total_finding_count": len(schema_findings) + len(java_findings) + len(p12_catalog_findings),
         },
         "p14_pad_catalog_clarification": p14_pad_clarification,
+        "p12_catalog_findings": [asdict(f) for f in p12_catalog_findings],
         "schema_cross_check_findings": [asdict(f) for f in schema_findings],
         "java_static_audit": {
             "protocol_dir": str(java_proto_dir),
@@ -852,7 +893,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fail-on-finding",
         action="store_true",
-        help="Exit non-zero if any schema or Java static audit finding is detected.",
+        help="Exit non-zero if any schema, catalog, or Java static audit finding is detected.",
     )
     args = parser.parse_args(argv)
 
