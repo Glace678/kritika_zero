@@ -17,7 +17,12 @@ import java.text.MessageFormat;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -41,6 +46,7 @@ public final class LocalControlHardeningRegression {
       verifyCloseSkipsOversizedStateFileWithoutOom(tempDir);
       verifyCloseSkipsSymlinkStateFileWithoutDeletingTarget(tempDir);
       verifyCloseSkipsFifoStateFileWithoutBlocking(tempDir);
+      verifyConcurrentCloseAndRestartPreservesSingleInstanceLock(tempDir);
       System.out.println("PASS LocalControlHardeningRegression");
     } finally {
       deleteRecursively(tempDir);
@@ -329,6 +335,97 @@ public final class LocalControlHardeningRegression {
     }
     if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
       throw new AssertionError("Lock file should be cleaned up after skipping FIFO state file");
+    }
+  }
+
+  private static void verifyConcurrentCloseAndRestartPreservesSingleInstanceLock(Path root)
+      throws Exception {
+    Path state = root.resolve("concurrent-lock-race").resolve("control.json");
+    Path lockPath = state.resolveSibling(state.getFileName() + ".lock");
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 0; round < 60; round++) {
+        AutoCloseable instanceA = newLocalControl(state, () -> {});
+        AtomicInteger liveOwners = new AtomicInteger(1);
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch go = new CountDownLatch(1);
+
+        Future<?> closeA =
+            pool.submit(
+                () -> {
+                  ready.countDown();
+                  go.await();
+                  liveOwners.decrementAndGet();
+                  instanceA.close();
+                  return null;
+                });
+
+        Future<AutoCloseable> startB =
+            pool.submit(
+                () -> {
+                  ready.countDown();
+                  go.await();
+                  long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                  while (System.nanoTime() < deadline) {
+                    try {
+                      AutoCloseable candidate = newLocalControl(state, () -> {});
+                      int active = liveOwners.incrementAndGet();
+                      if (active > 1) {
+                        candidate.close();
+                        throw new AssertionError("More than one live LocalControl owner: " + active);
+                      }
+                      return candidate;
+                    } catch (InvocationTargetException ex) {
+                      if (!(ex.getCause() instanceof IOException)) {
+                        throw new AssertionError(
+                            "Unexpected non-IOException while contending for control lock",
+                            ex.getCause());
+                      }
+                      Thread.onSpinWait();
+                    }
+                  }
+                  throw new AssertionError("Timed out waiting to start instance B after instance A close");
+                });
+
+        if (!ready.await(2, TimeUnit.SECONDS)) {
+          throw new AssertionError("Worker threads did not become ready in round " + round);
+        }
+        go.countDown();
+
+        closeA.get(5, TimeUnit.SECONDS);
+        AutoCloseable instanceB = startB.get(5, TimeUnit.SECONDS);
+        try {
+          if (liveOwners.get() != 1) {
+            throw new AssertionError(
+                "Expected exactly 1 live owner in round " + round + ", got " + liveOwners.get());
+          }
+          if (!Files.isRegularFile(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw new AssertionError(
+                "Instance B lock file was removed by closing instance A in round " + round);
+          }
+          assertConstructionFailsWithIOException(
+              state, "instance C while instance B is alive (round " + round + ")");
+
+          ControlEndpoint endpointB = readEndpoint(state);
+          String pingReply = send(endpointB.port(), "PING " + endpointB.token() + "\n");
+          if (!endpointB.expectedOk().equals(pingReply)) {
+            throw new AssertionError(
+                "Instance B PING failed in round " + round + ": expected "
+                    + endpointB.expectedOk() + ", got " + pingReply);
+          }
+        } finally {
+          liveOwners.decrementAndGet();
+          instanceB.close();
+        }
+      }
+      if (Files.exists(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError("Lock file remained after concurrent restart test: " + lockPath);
+      }
+      if (Files.exists(state, LinkOption.NOFOLLOW_LINKS)) {
+        throw new AssertionError("State file remained after concurrent restart test: " + state);
+      }
+    } finally {
+      pool.shutdownNow();
     }
   }
 

@@ -6,12 +6,12 @@ package org.jfzr;
 
 import java.io.*;
 import java.net.*;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
-import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
@@ -89,10 +89,14 @@ final class LocalControl implements AutoCloseable {
     this.stop = stop;
     this.alertSummaryIntervalNanos =
         TimeUnit.MILLISECONDS.toNanos(Math.max(1L, alertSummaryIntervalMs));
+    SecureRandom rng = new SecureRandom();
     byte[] random = new byte[32];
-    new SecureRandom().nextBytes(random);
+    rng.nextBytes(random);
     token = HexFormat.of().formatHex(random);
     tokenBytes = token.getBytes(StandardCharsets.US_ASCII);
+    byte[] lockRandom = new byte[16];
+    rng.nextBytes(lockRandom);
+    byte[] lockNonce = HexFormat.of().formatHex(lockRandom).getBytes(StandardCharsets.US_ASCII);
     state = Path.of(filename).toAbsolutePath().normalize();
     Path parent = state.getParent();
     Path fileName = state.getFileName();
@@ -109,11 +113,11 @@ final class LocalControl implements AutoCloseable {
     boolean lockAcquired = false;
     try {
       acquireOwnershipLock();
+      verifyOwnedLockPath(lockNonce);
       lockAcquired = true;
       validateNoSymlinkAncestors(state);
-      validateRegularOrMissing(lockPath);
       validateRegularOrMissing(state);
-      applyOwnerOnlyPermissions(lockPath, FILE_PERMISSIONS);
+      setPosixPermissionsIfSupported(lockPath, FILE_PERMISSIONS);
       opened = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
       server = opened;
       writeStateFile(parent);
@@ -137,24 +141,39 @@ final class LocalControl implements AutoCloseable {
     }
   }
 
-  private void publishStateFile(Path parent) throws IOException {
-    Path temporary = Files.createTempFile(parent, ".control-", ".tmp");
-    try {
-      applyOwnerOnlyPermissions(temporary, FILE_PERMISSIONS);
-      String json =
-          "{\"pid\":"
-              + ProcessHandle.current().pid()
-              + ",\"port\":"
-              + server.getLocalPort()
-              + ",\"token\":\""
-              + token
-              + "\"}";
-      Files.writeString(temporary, json, StandardCharsets.UTF_8);
-      rejectSymbolicLink(state);
-      moveStateFile(temporary, state);
-      applyOwnerOnlyPermissions(state, FILE_PERMISSIONS);
-    } finally {
-      Files.deleteIfExists(temporary);
+  private void verifyOwnedLockPath(byte[] lockNonce) throws IOException {
+    ownership.truncate(0L);
+    ownership.position(0L);
+    ByteBuffer buf = ByteBuffer.wrap(lockNonce);
+    while (buf.hasRemaining()) {
+      ownership.write(buf);
+    }
+    BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
+    if (attrs == null) {
+      throw new IOException("Another local server owns the control file");
+    }
+    if (attrs.isSymbolicLink() || !attrs.isRegularFile()) {
+      throw new IOException("Control target path is unsafe");
+    }
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    byte[] observed = new byte[lockNonce.length + 1];
+    int total = 0;
+    try (InputStream in = Files.newInputStream(lockPath, LinkOption.NOFOLLOW_LINKS)) {
+      while (total < observed.length) {
+        int read = in.read(observed, total, observed.length - total);
+        if (read < 0) {
+          break;
+        }
+        total += read;
+      }
+    } catch (NoSuchFileException unlinked) {
+      throw new IOException("Another local server owns the control file", unlinked);
+    }
+    if (total != lockNonce.length
+        || !Arrays.equals(observed, 0, total, lockNonce, 0, lockNonce.length)) {
+      throw new IOException("Another local server owns the control file");
     }
   }
 
@@ -163,24 +182,6 @@ final class LocalControl implements AutoCloseable {
       Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     } catch (AtomicMoveNotSupportedException fallback) {
       Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-    }
-  }
-
-  private static void rejectSymbolicLink(Path path) throws IOException {
-    if (path != null && Files.isSymbolicLink(path)) {
-      throw new IOException("Control path must not be a symbolic link");
-    }
-  }
-
-  private static void applyOwnerOnlyPermissions(
-      Path path, Set<PosixFilePermission> permissions) throws IOException {
-    if (path == null || Files.getFileAttributeView(path, PosixFileAttributeView.class) == null) {
-      return;
-    }
-    try {
-      Files.setPosixFilePermissions(path, permissions);
-    } catch (UnsupportedOperationException nonPosix) {
-      log.log(System.Logger.Level.DEBUG, "POSIX permissions not supported on control filesystem");
     }
   }
 
@@ -335,10 +336,7 @@ final class LocalControl implements AutoCloseable {
     }
     if (lockAcquired) {
       try {
-        BasicFileAttributes attrs = readAttributesNoFollow(lockPath);
-        if (attrs != null && !attrs.isSymbolicLink() && attrs.isRegularFile()) {
-          Files.deleteIfExists(lockPath);
-        }
+        deleteLockFileIfSafe();
       } catch (IOException cleanupFailure) {
         startupFailure.addSuppressed(cleanupFailure);
       }
@@ -347,16 +345,6 @@ final class LocalControl implements AutoCloseable {
       ownership.close();
     } catch (IOException cleanupFailure) {
       startupFailure.addSuppressed(cleanupFailure);
-    }
-
-    if (lockAcquired) {
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException cleanupFailure) {
-        startupFailure.addSuppressed(cleanupFailure);
-      }
     }
   }
 
@@ -718,13 +706,6 @@ final class LocalControl implements AutoCloseable {
         } catch (IOException failure) {
           warnCleanup("owner lock", failure);
         }
-      }
-      try {
-        if (!Files.isSymbolicLink(lockPath)) {
-          Files.deleteIfExists(lockPath);
-        }
-      } catch (IOException failure) {
-        warnCleanup("lock file", failure);
       }
     }
   }
