@@ -34,6 +34,7 @@ CP949_SUFFIXES = {".lua", ".xml", ".tsv", ".csv", ".txt", ".sql", ".properties",
 PRIMARY_KEY_REGISTRY: dict[str, tuple[str, ...]] = {
     "native_scalar_schema.tsv": ("opcode", "class_name", "ordinal"),
     "opcodes.csv": ("opcode", "name"),
+    "p12_s2c_catalog.tsv": ("s2c_op", "s2c_msg", "onpacket_va"),
 }
 COMMENT_HEADER_PREFIXES = ("# 字段:", "# fields:", "# columns:")
 
