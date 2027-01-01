@@ -30,22 +30,13 @@ FINITE_CHECK_RE = re.compile(
 TYPE_DECL_RE = re.compile(r"\b(class|interface|enum|record)\s+[A-Za-z_$][\w$]*")
 IDENT_BEFORE_PAREN_RE = re.compile(r"([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*$")
 THROWS_CLAUSE_RE = re.compile(r"^\s*(?:throws\s+[A-Za-z0-9_$,.\s]+)?\{")
+ASSIGN_LHS_RE = re.compile(
+    r"(?:^|[;{},)\s])(?:final\s+)?(?:(?:float|double|var)\s+)?"
+    r"([A-Za-z_$][\w$]*)\s*(?<![=!<>])=(?!=)\s*(?:\(\s*)*$"
+)
 
 CONTROL_KEYWORDS = frozenset(
-    {
-        "if",
-        "for",
-        "while",
-        "switch",
-        "catch",
-        "synchronized",
-        "try",
-        "return",
-        "throw",
-        "new",
-        "assert",
-        "record",
-    }
+    {"if", "for", "while", "switch", "catch", "synchronized", "try", "return", "throw", "new", "assert", "record"}
 )
 
 RISK_UNVALIDATED = "UNVALIDATED_FLOAT_BITS"
@@ -301,35 +292,97 @@ def _find_scope_for_offset(
     return None
 
 
-def _collect_scope_check_lines(
-    masked: str, scope: MethodScope, precision: str
-) -> list[int]:
+def _normalize_expr(expr: str) -> str | None:
+    text = expr.strip()
+    while text.startswith("(") and text.endswith(")"):
+        if _find_matching(text, 0, "(", ")") != len(text) - 1:
+            break
+        text = text[1:-1].strip()
+    return re.sub(r"\s+", "", text) or None
+
+
+def _extract_call_args(masked: str, open_paren: int) -> set[str]:
+    close_paren = _find_matching(masked, open_paren, "(", ")")
+    if close_paren == -1:
+        return set()
+    arg_text = masked[open_paren + 1 : close_paren]
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(arg_text):
+        if ch in "([{":
+            depth += 1
+            continue
+        if ch in ")]}":
+            depth = max(0, depth - 1)
+            continue
+        if ch == "," and depth == 0:
+            parts.append(arg_text[start:idx])
+            start = idx + 1
+    parts.append(arg_text[start:])
+    return {norm for part in parts if (norm := _normalize_expr(part))}
+
+
+def _extract_target_expr(
+    masked: str, scope: MethodScope | None, call_start: int, call_end: int, direction: str
+) -> str | None:
+    if direction == "write":
+        close_paren = _find_matching(masked, call_end - 1, "(", ")")
+        return _normalize_expr(masked[call_end:close_paren]) if close_paren != -1 else None
+    lower_bound = scope.body_start + 1 if scope else 0
+    stmt_start = lower_bound
+    depth = 0
+    for idx in range(call_start - 1, lower_bound - 1, -1):
+        ch = masked[idx]
+        if ch == ")":
+            depth += 1
+            continue
+        if ch == "(":
+            depth = max(0, depth - 1)
+            continue
+        if ch in ";{}" and depth == 0:
+            stmt_start = idx + 1
+            break
+    match = ASSIGN_LHS_RE.search(masked[stmt_start:call_start])
+    if not match or match.group(1) in CONTROL_KEYWORDS:
+        return None
+    return match.group(1)
+
+
+def _collect_scope_checks(
+    masked: str, scope: MethodScope, precision: str, wrappers: dict[str, set[str]]
+) -> list[tuple[int, set[str]]]:
     body = masked[scope.body_start : scope.body_end + 1]
-    lines: list[int] = []
-    for match in FINITE_CHECK_RE.finditer(body):
-        if precision in _check_precision_of(match.group(1)):
-            lines.append(_line_number_at(masked, scope.body_start + match.start()))
-    return lines
+    checks: list[tuple[int, set[str]]] = []
+    patterns = [FINITE_CHECK_RE]
+    wrapper_names = sorted(n for n, precs in wrappers.items() if precision in precs and n != scope.name)
+    if wrapper_names:
+        patterns.append(re.compile(r"\b(?:" + "|".join(re.escape(n) for n in wrapper_names) + r")\s*\("))
+    for pattern in patterns:
+        for match in pattern.finditer(body):
+            if pattern is FINITE_CHECK_RE and precision not in _check_precision_of(match.group(1)):
+                continue
+            line_no = _line_number_at(masked, scope.body_start + match.start())
+            checks.append((line_no, _extract_call_args(masked, scope.body_start + match.end() - 1)))
+    return checks
 
 
 def _classify_call(
     direction: str,
     call_line: int,
     protected_by_wrapper: bool,
-    check_lines: list[int],
+    target_expr: str | None,
+    scope_checks: list[tuple[int, set[str]]],
 ) -> tuple[str | None, int | None]:
     if protected_by_wrapper:
         return None, None
+    matched = [line for line, args in scope_checks if target_expr and target_expr in args]
     if direction == "read":
-        has_after_check = any(line >= call_line for line in check_lines)
-        return (None, None) if has_after_check else (RISK_UNVALIDATED, None)
-    has_prior_check = any(line <= call_line for line in check_lines)
-    if has_prior_check:
+        return (None, None) if any(line >= call_line for line in matched) else (RISK_UNVALIDATED, None)
+    if any(line <= call_line for line in matched):
         return None, None
-    later_checks = [line for line in check_lines if line > call_line]
-    if later_checks:
-        return RISK_WRITE_BEFORE_CHECK, min(later_checks)
-    return RISK_UNVALIDATED, None
+    later = [line for line in matched if line > call_line]
+    return (RISK_WRITE_BEFORE_CHECK, min(later)) if later else (RISK_UNVALIDATED, None)
 
 
 def _format_finding(
@@ -380,11 +433,14 @@ def audit_java_source(source: str, rel_file: str) -> dict[str, object]:
         scope = _find_scope_for_offset(scopes, match.start())
         enclosing_call = _find_enclosing_call(masked, match.start())
         wrapped = _is_protected_by_wrapper(enclosing_call, precision, wrappers)
-        check_lines = (
-            _collect_scope_check_lines(masked, scope, precision) if scope else []
+        target_expr = _extract_target_expr(
+            masked, scope, match.start(), match.end(), direction
+        )
+        scope_checks = (
+            _collect_scope_checks(masked, scope, precision, wrappers) if scope else []
         )
         risk_type, validation_line = _classify_call(
-            direction, call_line, wrapped, check_lines
+            direction, call_line, wrapped, target_expr, scope_checks
         )
         if risk_type is None:
             protected_count += 1

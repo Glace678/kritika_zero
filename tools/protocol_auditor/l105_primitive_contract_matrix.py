@@ -29,7 +29,13 @@ LENGTH_LIMIT_RE = re.compile(r"\.length\(\)\s*(<=|<|>|>=)\s*(\d+)\b")
 WIRE_U16_LIMIT_RE = re.compile(r"\b([A-Za-z_]\w*)\s*(<=|<)\s*(32767|65535)\b")
 LEN_PLUS_ONE_RE = re.compile(r"\b(?:int|long)\s+([A-Za-z_]\w*)\s*=\s*[A-Za-z_]\w*\.length\(\)\s*\+\s*1\b")
 STRICT_BOOL_RE = re.compile(
-    r"\b[A-Za-z_]\w*\s*(?:>\s*1\b|>=\s*2\b|<=\s*1\b|!=\s*0\s*&&\s*[A-Za-z_]\w*\s*!=\s*1\b)"
+    r"\b(?P<v>[A-Za-z_]\w*)\s*(?:"
+    r">\s*1[lL]?\b"
+    r"|>=\s*2[lL]?\b"
+    r"|<=\s*1[lL]?\b"
+    r"|!=\s*0[lL]?\b\s*&&\s*(?P=v)\s*!=\s*1[lL]?\b"
+    r"|!=\s*1[lL]?\b\s*&&\s*(?P=v)\s*!=\s*0[lL]?\b"
+    r")"
 )
 WIRE_BOOL_INTEGER_RE = re.compile(r"\binteger\s*\([^,]+,\s*1\s*,\s*false\s*\)")
 READ_U8_RE = re.compile(r"\.u8\s*\(\s*\)")
