@@ -134,9 +134,11 @@ final class EquipmentLoadoutSnapshot {
         TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_EquipCategory");
     boolean hasLimitLevelCol =
         TradeModels.columnExists(connection, "ItemInfo", "EquipInfo_LimitLevel");
+    boolean hasIdentifiedCol = EquipmentActionDao.hasIdentificationColumns(connection);
     CharacterClassInfo classInfo = readCharacterClassInfo(connection, snapshotId);
     String sql = buildSnapshotSql(
-        hasExpireTime, hasSlotMap, hasUnlockCheck, hasCategoryCol, hasLimitLevelCol);
+        hasExpireTime, hasSlotMap, hasUnlockCheck, hasCategoryCol, hasLimitLevelCol,
+        hasIdentifiedCol);
 
     long nextExpireEpochMs = Long.MAX_VALUE;
     Set<Long> seenInstanceIds = new HashSet<>();
@@ -168,6 +170,13 @@ final class EquipmentLoadoutSnapshot {
           snapshotId, slot, instanceId);
       return Long.MAX_VALUE;
     }
+    if (!EquipmentActionDao.isEquipmentIdentified(
+        localRows.getString("equip_identified"), localRows.getString("option_choice"))) {
+      EquipmentDao.log.warn(
+          "Skipping unidentified equipped item: character={} slot={} instance={}",
+          snapshotId, slot, instanceId);
+      return Long.MAX_VALUE;
+    }
     long itemSerial =
         localRows.getLong("item_serial_hi") << 32 | localRows.getLong("item_serial") & 4294967295L;
     if (!seenInstanceIds.add(instanceId)) {
@@ -190,7 +199,8 @@ final class EquipmentLoadoutSnapshot {
   }
 
   private static String buildSnapshotSql(boolean hasExpireTime, boolean hasSlotMap,
-      boolean hasUnlockCheck, boolean hasCategoryCol, boolean hasLimitLevelCol) {
+      boolean hasUnlockCheck, boolean hasCategoryCol, boolean hasLimitLevelCol,
+      boolean hasIdentifiedCol) {
     StringBuilder sql = new StringBuilder();
     sql.append("SELECT e.slot,e.equip_id,e.instance_id,d.item_def_id,d.item_level,d.grade AS ")
         .append("definition_grade,d.attack_power,w.panel_attack_power,")
@@ -203,6 +213,9 @@ final class EquipmentLoadoutSnapshot {
     sql.append(hasLimitLevelCol
         ? ",i.EquipInfo_LimitLevel AS limit_level"
         : ",NULL AS limit_level");
+    sql.append(hasIdentifiedCol
+        ? ",i.EquipInfo_Identified AS equip_identified,v.option_choice AS option_choice"
+        : ",NULL AS equip_identified,NULL AS option_choice");
     sql.append(hasExpireTime
         ? ",CASE WHEN coalesce(v.expire_time,'')='' THEN NULL ELSE CAST((julianday(v.expire_time)"
             + " - 2440587.5) * 86400000.0 AS INTEGER) END AS expire_epoch_ms"

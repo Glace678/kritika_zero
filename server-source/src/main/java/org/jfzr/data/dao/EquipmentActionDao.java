@@ -9,6 +9,7 @@ package org.jfzr.data.dao;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.List;
@@ -22,7 +23,24 @@ import org.jfzr.util.SlotKey;
 
 public final class EquipmentActionDao {
   private static final Pattern LEVEL = Pattern.compile("\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\)");
+  // Keep in sync with org.jfzr.economy.EquipmentIdentificationValues.SOURCE.
+  static final String IDENTIFIED_MARKER = "p3:SDB-identify";
+  static final String UNIDENTIFIED_EQUIP_ERROR = "Equipment must be identified before equipping";
   private final Database db;
+
+  static boolean isEquipmentIdentified(String equipInfoIdentified, String optionChoice) {
+    if (equipInfoIdentified == null || !"false".equalsIgnoreCase(equipInfoIdentified.trim())) {
+      return true;
+    }
+    return optionChoice != null && optionChoice.contains(IDENTIFIED_MARKER);
+  }
+
+  static boolean hasIdentificationColumns(Connection connection) throws SQLException {
+    return org.jfzr.economy.TradeModels.columnExists(
+            connection, "ItemInfo", "EquipInfo_Identified")
+        && org.jfzr.economy.TradeModels.columnExists(
+            connection, "character_inventory", "option_choice");
+  }
 
   public EquipmentActionDao(Database inputDb) {
     this.db = inputDb;
@@ -248,10 +266,15 @@ public final class EquipmentActionDao {
         org.jfzr.economy.TradeModels.columnExists(connection, "ItemInfo", "BindType")
             ? ",i.BindType"
             : ",''";
+    String identifyColumns =
+        hasIdentificationColumns(connection)
+            ? ",i.EquipInfo_Identified,v.option_choice"
+            : ",NULL,NULL";
     try (PreparedStatement findCharacterInventory =
         connection.prepareStatement(
             "SELECT i.EquipInfo_EquipPart,i.EquipInfo_EquipCategory,i.EquipInfo_LimitLevel,i.StatusCondition_key,ch.level,ci.EquipCategories"
                 + bindColumn
+                + identifyColumns
                 + " FROM character_inventory v JOIN ItemInfo i ON i.row_id=v.item_row_id AND i.Id=v.item_id JOIN game_character ch ON ch.id=v.character_id JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id WHERE v.id=? AND v.character_id=?"
                 + expireClause)) {
       findCharacterInventory.setLong(1, invRow.id());
@@ -282,6 +305,9 @@ public final class EquipmentActionDao {
     String condition = rows.getString(4);
     if (condition != null && !condition.isBlank()) {
       throw new IllegalArgumentException("Equipment has an unsupported nonempty status condition");
+    }
+    if (!isEquipmentIdentified(rows.getString(8), rows.getString(9))) {
+      throw new IllegalArgumentException(UNIDENTIFIED_EQUIP_ERROR);
     }
   }
 
