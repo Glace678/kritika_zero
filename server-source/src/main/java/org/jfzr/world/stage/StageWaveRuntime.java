@@ -102,6 +102,9 @@ public final class StageWaveRuntime {
     if (state == null || !state.binding().matches(session) || combat.playerSerial() != state.binding().player()) {
       return Passage.STALE_BINDING;
     }
+    if (combat.pendingAliveCount() > 0) {
+      return Passage.PENDING_ACTORS;
+    }
     if (session.clearedSectors().contains(stage + "/" + sector)) {
       // 已完成的扇区不因拾取、观察而再次超时；死亡限额和护送对象仍然有效。
       var graph = state.binding().definition();

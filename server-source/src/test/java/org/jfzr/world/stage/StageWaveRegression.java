@@ -62,6 +62,7 @@ final class StageWaveRegression {
     negativeDefinitions();
     failClosedClearGate();
     locationWaveClearGate();
+    pendingAliveClearAndPassageGate();
     System.out.println("WAVE_REGRESSION standalone fail-closed and location-wave checks passed");
   }
 
@@ -74,6 +75,7 @@ final class StageWaveRegression {
     negativeDefinitions();
     failClosedClearGate();
     locationWaveClearGate();
+    pendingAliveClearAndPassageGate();
     transfers(catalog, dao);
     StageTransferRegression.run(catalog);
     System.out.println("WAVE_REGRESSION conditions, timing, ownership, transfer and replay passed");
@@ -595,6 +597,135 @@ final class StageWaveRegression {
         db.close();
       }
       deleteRecursively(root);
+    }
+  }
+
+  private static void pendingAliveClearAndPassageGate() throws Exception {
+    Path root = Files.createTempDirectory("wave-pending-alive-gate-");
+    Path dbPath = root.resolve("pending-gate.db");
+    Database db = null;
+    try {
+      Path dbDir = root.resolve("Common/Database");
+      Files.createDirectories(dbDir.resolve("Stage"));
+      Files.createDirectories(dbDir.resolve("NpcList"));
+      Files.writeString(dbDir.resolve("Stage/PendingGateStage.xml"),
+          """
+          <allm><Stage><item type="Apple::Sdb::StageInfo">
+          <Id value="PendingGateStage"/><StageType value="Normal"/><StartingSectorId value="Sector01"/>
+          <StartingPosition value="(0,0)"/><Level value="1"/>
+          <Sectors>
+            <item type="Apple::Sdb::Sector">
+              <Id value="Sector01"/><SectorPath value="/Test/PendingS1"/><SectorCenterPosition value="(0,0,0)"/>
+            </item>
+          </Sectors></item></Stage></allm>
+          """);
+      Files.writeString(dbDir.resolve("StageList.xml"),
+          "<allm><StageList><item type=\"resource\" value=\"/Database/Stage/PendingGateStage.xml\"/></StageList></allm>");
+      Files.writeString(dbDir.resolve("NpcList/TestMob.xml"),
+          "<allm><Npc><item><Id value=\"TestMob\"/><RaceId value=\"MONSTER\"/><Rank value=\"NORMAL\"/></item></Npc></allm>");
+      db = new Database(dbPath.toString(), SoloBalance.VANILLA);
+      try (Connection c = db.open(); Statement s = c.createStatement()) {
+        s.execute("CREATE TABLE IF NOT EXISTS Npc(row_id INTEGER PRIMARY KEY, _parent_type TEXT, Id TEXT, RaceId TEXT, ClassType TEXT, Rank TEXT, Ignorable TEXT, DeltaLevel TEXT, Level TEXT, AiScript TEXT, HpGaugeLine TEXT, src_file TEXT, Unhitable TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS NamedNpc(Id TEXT, BaseNpcId TEXT, Rank TEXT)");
+        s.execute("CREATE TABLE IF NOT EXISTS RaceInfo(row_id INTEGER PRIMARY KEY, Id TEXT, src_file TEXT)");
+        s.execute("INSERT INTO Npc VALUES(1,'','TestMob','MONSTER','WARRIOR','NORMAL','false','0','1','AI_Mob','','','false')");
+      }
+      NpcClassifier.bindSources(root.toString(), db);
+      var catalog = UniversalStageCatalog.load(root);
+
+      verifyPendingAliveFlushAndReentry(catalog);
+      verifyPendingAliveAuthoritativeDeath(catalog);
+    } finally {
+      NpcClassifier.bindDatabase(null);
+      if (db != null) {
+        db.close();
+      }
+      deleteRecursively(root);
+    }
+  }
+
+  private static void verifyPendingAliveFlushAndReentry(UniversalStageCatalog catalog) {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = session(channel, "PendingGateStage", "Sector01");
+      var combat = session.stageRoom().combat();
+      var waves = session.stageRoom().waves();
+      waves.bind(session, catalog, System.nanoTime());
+
+      // 用例 1：混合存在已分类敌对怪与待分类怪时，击杀已分类怪不得提前判清或开门。
+      int hostileSerial = combat.baseSerial(0);
+      int pendingSerial = combat.baseSerial(1);
+      session.questNpc(hostileSerial, "TestMob");
+      combat.noteFrame(session, 0, 0xF704,
+          StageCombatState.buildCreatePopInfoNpc(0, hostileSerial, session.playerSerial(), 100, 100));
+      combat.noteFrame(session, 1, 0xF704,
+          StageCombatState.buildCreatePopInfoNpc(1, pendingSerial, session.playerSerial(), 100, 100));
+      require(combat.sectorAliveCount() == 1 && combat.pendingAliveCount() == 1,
+          "混合刷怪应登记 1 只敌对存活与 1 只待分类存活");
+
+      session.combatMonsterHp(hostileSerial, 0);
+      require(!combat.onMonsterDeath(session, hostileSerial), "存在待分类存活怪时击杀已分类怪不得判清");
+      require(session.clearedSectors().isEmpty() && !session.monsterDeathOpenedDoor(),
+          "拦截后不得写入 clearedSectors 或置位 monsterDeathOpenedDoor");
+      require(waves.passage(session, combat, "PendingGateStage", "Sector01")
+          == StageWaveRuntime.Passage.PENDING_ACTORS, "存在待分类怪时切区门禁必须返回 PENDING_ACTORS");
+
+      // 用例 2：即使 clearedSectors 已预置当前扇区，pendingAlive > 0 仍必须二次拦截；且实时 0x8C56 不得清除 pendingAlive。
+      session.clearedSectors().add("PendingGateStage/Sector01");
+      require(waves.passage(session, combat, "PendingGateStage", "Sector01")
+          == StageWaveRuntime.Passage.PENDING_ACTORS, "clearedSectors 缓存命中时仍须拦截 pendingAlive");
+      require(!combat.onActorDestroyed(session, pendingSerial) && combat.pendingAliveCount() == 1,
+          "实时房间 onActorDestroyed(0x8C56) 不得移除 pendingAlive 或触发判清");
+      session.clearedSectors().clear();
+
+      // 用例 3a：待分类怪补齐分类并击杀后恢复正常判清与切区放行。
+      session.questNpc(pendingSerial, "TestMob");
+      require(combat.flushPendingAlive(session) == 1 && combat.pendingAliveCount() == 0
+          && combat.sectorAliveCount() == 1, "flushPendingAlive 应回填待分类怪为敌对存活");
+      session.combatMonsterHp(pendingSerial, 0);
+      require(combat.onMonsterDeath(session, pendingSerial), "最后一只怪击杀后应正常判清");
+      require(combat.pendingAliveCount() == 0 && session.clearedSectors().contains("PendingGateStage/Sector01"),
+          "清场后应清空 pendingAlive 并记录 clearedSectors");
+      require(waves.passage(session, combat, "PendingGateStage", "Sector01")
+          == StageWaveRuntime.Passage.READY, "清场后切区门禁应恢复 READY");
+
+      // 用例 4：已清扇区且 pendingAliveCount == 0 时合法重入保持 READY。
+      require(combat.pendingAliveCount() == 0 && waves.passage(session, combat, "PendingGateStage", "Sector01")
+          == StageWaveRuntime.Passage.READY, "已清扇区且无待分类怪时合法重入必须返回 READY");
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
+  private static void verifyPendingAliveAuthoritativeDeath(UniversalStageCatalog catalog) {
+    var channel = new EmbeddedChannel();
+    try {
+      var session = session(channel, "PendingGateStage", "Sector01");
+      var combat = session.stageRoom().combat();
+      var waves = session.stageRoom().waves();
+      waves.bind(session, catalog, System.nanoTime());
+
+      // 用例 3b：未分类怪直接经权威 onMonsterDeath 归零后同步清理 pendingAlive 并恢复判清。
+      int hostileSerial = combat.baseSerial(0);
+      int pendingSerial = combat.baseSerial(1);
+      session.questNpc(hostileSerial, "TestMob");
+      combat.noteFrame(session, 0, 0xF704,
+          StageCombatState.buildCreatePopInfoNpc(0, hostileSerial, session.playerSerial(), 100, 100));
+      combat.noteFrame(session, 1, 0xF704,
+          StageCombatState.buildCreatePopInfoNpc(1, pendingSerial, session.playerSerial(), 100, 100));
+
+      session.combatMonsterHp(hostileSerial, 0);
+      require(!combat.onMonsterDeath(session, hostileSerial), "存在待分类存活怪时不得提前判清");
+      require(combat.pendingAliveCount() == 1, "未分类怪应仍在 pendingAlive 中");
+
+      session.combatMonsterHp(pendingSerial, 0);
+      require(combat.onMonsterDeath(session, pendingSerial), "权威击杀最后一只未分类怪后应同步清理并判清");
+      require(combat.pendingAliveCount() == 0 && session.clearedSectors().contains("PendingGateStage/Sector01"),
+          "权威死亡后 pendingAlive 必须归零并写入 clearedSectors");
+      require(waves.passage(session, combat, "PendingGateStage", "Sector01")
+          == StageWaveRuntime.Passage.READY, "权威击杀清空后切区门禁应恢复 READY");
+    } finally {
+      channel.finishAndReleaseAll();
     }
   }
 

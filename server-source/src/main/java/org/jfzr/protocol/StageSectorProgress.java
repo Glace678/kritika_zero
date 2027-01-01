@@ -161,6 +161,7 @@ final class StageSectorProgress {
     room.roster.noteSummonedDeath(inputNpcSerial);
 
     alive.remove(inputNpcSerial);
+    room.roster.pendingAlive.remove(inputNpcSerial);
     room.roster.destroyed.put(inputNpcSerial, Boolean.TRUE);
     noteBossDeath(inputNpcSerial);
     return room.sendSectorClearProbe(clientSession, "HP\u5f52\u96f6");
@@ -177,6 +178,7 @@ final class StageSectorProgress {
     room.roster.noteSummonedDeath(actorSerial);
 
     alive.remove(actorSerial);
+    room.roster.pendingAlive.remove(actorSerial);
     room.roster.destroyed.put(actorSerial, Boolean.TRUE);
     noteBossDeath(actorSerial);
     return room.sendSectorClearProbe(clientSession, "0x8C56");
@@ -253,6 +255,11 @@ final class StageSectorProgress {
       return false;
     }
     if (livingCount > clearThreshold) {
+      return false;
+    }
+    if (!room.roster.pendingAlive.isEmpty()) {
+      log.info("[combat] 清图进度[{}]：仍有 {} 只待分类存活怪 ⇒ 暂不判清",
+          reason, room.roster.pendingAlive.size());
       return false;
     }
     rememberClearedSector(session);
