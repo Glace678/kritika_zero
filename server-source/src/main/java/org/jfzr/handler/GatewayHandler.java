@@ -325,12 +325,8 @@ public final class GatewayHandler
 
   private Map<String, Object> findPostAuthBan(
       String canonicalAccount, long accountId, String remoteIp) {
-    Map<String, Object> activeBan =
-        FairPlayBanStore.activeBan(this.ctx.database(), canonicalAccount, 0L, remoteIp);
-    if (activeBan != null) {
-      return activeBan;
-    }
-    return FairPlayBanStore.activeBan(this.ctx.database(), Long.toString(accountId), 0L, "");
+    return FairPlayBanStore.activeBan(
+        this.ctx.database(), canonicalAccount, accountId, 0L, remoteIp);
   }
 
   private void finishOnEventLoop(Session clientSession, Runnable completion) {

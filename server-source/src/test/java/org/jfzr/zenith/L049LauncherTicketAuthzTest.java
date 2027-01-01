@@ -7,7 +7,9 @@ package org.jfzr.zenith;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.URI;
@@ -20,10 +22,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
@@ -34,7 +43,12 @@ import org.jfzr.data.Database;
 import org.jfzr.fairplay.FairPlayBanStore;
 import org.jfzr.game.GameContext;
 import org.jfzr.launcher.ExperiencePolicy;
+import org.jfzr.launcher.LauncherAccounts;
 import org.jfzr.launcher.LauncherApi;
+import org.jfzr.protocol.Packet;
+import org.jfzr.protocol.PacketReader;
+import org.jfzr.session.Session;
+import org.jfzr.session.Stage;
 import org.slf4j.LoggerFactory;
 
 public final class L049LauncherTicketAuthzTest {
@@ -94,6 +108,8 @@ public final class L049LauncherTicketAuthzTest {
         verifyCaseInsensitiveLoginAndTicket(client, baseUrl);
         verifyFairPlayBanBlocksTicketAndAccept(client, baseUrl, db);
         verifyAccountBannedColumnBlocksTicketAndAccept(client, baseUrl, db);
+        verifyNumericAccountIdBanAcrossLauncherAndSwitch(client, baseUrl, db, ctx);
+        verifyTicketLogoutRaceNeverLeavesUsableTicket(client, baseUrl, api);
         verifyExperienceAndShutdownPrivilegeIsolation(
             client, baseUrl, db, api.adminToken(), shutdownCalled, shutdownLatch, auditAppender);
       }
@@ -198,6 +214,199 @@ public final class L049LauncherTicketAuthzTest {
         "account.banned=1 /api/ticket must return 403, got " + blocked.statusCode());
     check(!LauncherApi.accept("BobPlayer", ticket),
         "account.banned=1 must cause accept() to return false");
+  }
+
+  private static void verifyNumericAccountIdBanAcrossLauncherAndSwitch(
+      HttpClient client, String baseUrl, Database db, GameContext ctx) throws Exception {
+    HttpResponse<String> reg =
+        post(
+            client,
+            baseUrl + "/api/register",
+            Map.of("account", "NumericBanUser", "password", "StrongPass3!"),
+            null);
+    check(reg.statusCode() == 200, "register NumericBanUser should return 200");
+
+    long accountId;
+    try (Connection conn = db.open();
+        PreparedStatement ps =
+            conn.prepareStatement("SELECT id FROM account WHERE LOWER(login)=LOWER(?)")) {
+      ps.setString(1, "NumericBanUser");
+      try (ResultSet rs = ps.executeQuery()) {
+        check(rs.next(), "NumericBanUser row must exist");
+        accountId = rs.getLong(1);
+      }
+    }
+    check(accountId > 0L, "NumericBanUser must have positive accountId");
+
+    HttpResponse<String> login =
+        post(
+            client,
+            baseUrl + "/api/login",
+            Map.of("account", "numericbanuser", "password", "StrongPass3!"),
+            null);
+    check(login.statusCode() == 200, "pre-ban login should return 200");
+    String session = extract(SESSION_PATTERN, login.body(), "session");
+
+    HttpResponse<String> ticketResp =
+        post(client, baseUrl + "/api/ticket", Map.of("session", session), null);
+    check(ticketResp.statusCode() == 200, "pre-ban ticket should return 200");
+    String preBanTicket = extract(TICKET_PATTERN, ticketResp.body(), "ticket");
+
+    try (Connection conn = db.open();
+        var stmt = conn.createStatement()) {
+      stmt.execute(
+          "CREATE TABLE IF NOT EXISTS login_protocol_config(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+      stmt.execute(
+          "INSERT OR REPLACE INTO login_protocol_config(key,value) VALUES('default.channel.id','CH01')");
+      stmt.execute(
+          "INSERT OR REPLACE INTO login_protocol_config(key,value) VALUES('gateway.channel.id','GW01')");
+    }
+
+    Session gatewaySession = new Session("gw-num-ban", new EmbeddedChannel(), Stage.GATEWAY);
+    gatewaySession.account("NumericBanUser");
+    gatewaySession.accountId(accountId);
+    Packet allowPacket = ctx.loginFrames().allowSwitchChannel(gatewaySession);
+    byte[] switchBody = extractSwitchClaimBody(allowPacket.body());
+
+    try (Connection conn = db.open()) {
+      long banId =
+          FairPlayBanStore.ban(
+              conn, "ACCOUNT", Long.toString(accountId), 3600L, "numeric_id_ban", "gm_test");
+      check(banId > 0L, "numeric accountId ban should return positive banId");
+    }
+
+    LauncherAccounts accounts = new LauncherAccounts(db);
+    LauncherAccounts.AuthOutcome wrongPass =
+        accounts.authenticateDetailed("NumericBanUser", "WrongPass3!");
+    check(
+        wrongPass.status() == LauncherAccounts.AuthStatus.INVALID_CREDENTIALS,
+        "wrong password on numeric-banned account must still return INVALID_CREDENTIALS");
+    LauncherAccounts.AuthOutcome rightPass =
+        accounts.authenticateDetailed("NumericBanUser", "StrongPass3!");
+    check(
+        rightPass.status() == LauncherAccounts.AuthStatus.ACCOUNT_BANNED,
+        "authenticateDetailed must return ACCOUNT_BANNED for numeric accountId ban, got "
+            + rightPass.status());
+
+    HttpResponse<String> postBanLogin =
+        post(
+            client,
+            baseUrl + "/api/login",
+            Map.of("account", "NumericBanUser", "password", "StrongPass3!"),
+            null);
+    check(
+        postBanLogin.statusCode() == 401
+            && postBanLogin.body().contains(LauncherAccounts.ACCOUNT_BANNED_MESSAGE),
+        "numeric accountId ban /api/login must return 401 Account is banned, got "
+            + postBanLogin.statusCode()
+            + " "
+            + postBanLogin.body());
+
+    HttpResponse<String> postBanTicket =
+        post(client, baseUrl + "/api/ticket", Map.of("session", session), null);
+    check(
+        postBanTicket.statusCode() == 403,
+        "numeric accountId ban /api/ticket must return 403, got " + postBanTicket.statusCode());
+    HttpResponse<String> revokedTicket =
+        post(client, baseUrl + "/api/ticket", Map.of("session", session), null);
+    check(
+        revokedTicket.statusCode() == 401,
+        "revoked session after numeric accountId ban must return 401, got "
+            + revokedTicket.statusCode());
+
+    check(
+        !LauncherApi.accept("NumericBanUser", preBanTicket),
+        "LauncherApi.accept must reject pre-ban ticket after numeric accountId ban");
+    check(
+        ctx.loginFrames().resolveActiveAccount(gatewaySession) == null,
+        "resolveActiveAccount must reject numeric accountId ban");
+
+    Session gameSession = new Session("game-num-ban", new EmbeddedChannel(), Stage.GAME);
+    check(
+        !ctx.loginFrames().claimSwitch(gameSession, switchBody),
+        "claimSwitch must reject numeric accountId ban");
+    check(gameSession.isRevoked(), "claimSwitch rejection must revoke game session");
+  }
+
+  private static byte[] extractSwitchClaimBody(byte[] allowBody) {
+    PacketReader reader = new PacketReader(allowBody);
+    reader.u32();
+    int start = 4;
+    for (int i = 0; i < 3; i++) {
+      int charCount = reader.u16();
+      reader.bytes(charCount * 2);
+    }
+    int end = allowBody.length - reader.remaining();
+    return Arrays.copyOfRange(allowBody, start, end);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void verifyTicketLogoutRaceNeverLeavesUsableTicket(
+      HttpClient client, String baseUrl, LauncherApi api) throws Exception {
+    HttpResponse<String> reg =
+        post(
+            client,
+            baseUrl + "/api/register",
+            Map.of("account", "RaceUser", "password", "StrongPass4!"),
+            null);
+    check(reg.statusCode() == 200, "register RaceUser should return 200");
+
+    Field ticketsField = LauncherApi.class.getDeclaredField("tickets");
+    ticketsField.setAccessible(true);
+    ConcurrentMap<String, ?> ticketsMap = (ConcurrentMap<String, ?>) ticketsField.get(api);
+
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int iter = 0; iter < 30; iter++) {
+        HttpResponse<String> login =
+            post(
+                client,
+                baseUrl + "/api/login",
+                Map.of("account", "RaceUser", "password", "StrongPass4!"),
+                null);
+        check(login.statusCode() == 200, "race login iter=" + iter + " should return 200");
+        String session = extract(SESSION_PATTERN, login.body(), "session");
+
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        Future<HttpResponse<String>> ticketFuture =
+            pool.submit(
+                () -> {
+                  barrier.await(5, TimeUnit.SECONDS);
+                  return post(client, baseUrl + "/api/ticket", Map.of("session", session), null);
+                });
+        Future<HttpResponse<String>> logoutFuture =
+            pool.submit(
+                () -> {
+                  barrier.await(5, TimeUnit.SECONDS);
+                  return post(client, baseUrl + "/api/logout", Map.of("session", session), null);
+                });
+
+        HttpResponse<String> ticketResp = ticketFuture.get(10, TimeUnit.SECONDS);
+        HttpResponse<String> logoutResp = logoutFuture.get(10, TimeUnit.SECONDS);
+        check(
+            logoutResp.statusCode() == 200,
+            "concurrent /api/logout must return 200, got " + logoutResp.statusCode());
+        check(
+            ticketResp.statusCode() == 200 || ticketResp.statusCode() == 401,
+            "concurrent /api/ticket must return 200 or 401, got " + ticketResp.statusCode());
+        if (ticketResp.statusCode() == 200) {
+          String issuedTicket = extract(TICKET_PATTERN, ticketResp.body(), "ticket");
+          check(
+              !ticketsMap.containsKey(issuedTicket),
+              "ticket issued during concurrent /api/logout must not remain in tickets map");
+          check(
+              !LauncherApi.accept("RaceUser", issuedTicket),
+              "ticket issued during concurrent /api/logout must not be accepted after logout 200");
+        }
+        HttpResponse<String> afterLogout =
+            post(client, baseUrl + "/api/ticket", Map.of("session", session), null);
+        check(
+            afterLogout.statusCode() == 401,
+            "subsequent /api/ticket after logout must return 401, got " + afterLogout.statusCode());
+      }
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   private static void verifyExperienceAndShutdownPrivilegeIsolation(
