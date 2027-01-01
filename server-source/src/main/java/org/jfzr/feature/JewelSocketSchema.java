@@ -192,14 +192,18 @@ final class JewelSocketSchema {
       Connection conn, int characterId, int tab, int slot,
       boolean requireUnequipped, boolean requirePermanent)
       throws SQLException {
+    if (slot < 0) {
+      throw new BusinessRejectionException("Invalid inventory slot");
+    }
     boolean hasTab = StockLedgerRows.hasColumn(conn, "character_inventory", "tab");
     boolean hasExpire = StockLedgerRows.hasColumn(conn, "character_inventory", "expire_time");
     String expireCol = hasExpire ? ", expire_time" : ", NULL";
     String tabFilter = hasTab ? "AND tab = ? " : "";
     String eqFilter = requireUnequipped ? "AND equipped = 0 " : "";
-    String sql = "SELECT id, item_id, stack_count" + expireCol
+    String limitClause = requireUnequipped ? "LIMIT 2" : "ORDER BY equipped ASC, id ASC LIMIT 4";
+    String sql = "SELECT id, item_id, stack_count, equipped" + expireCol
         + " FROM character_inventory WHERE character_id = ? " + tabFilter
-        + "AND slot_index = ? " + eqFilter + "LIMIT 2";
+        + "AND slot_index = ? " + eqFilter + limitClause;
     try (PreparedStatement query = conn.prepareStatement(sql)) {
       int idx = 1;
       query.setInt(idx++, characterId);
@@ -208,14 +212,10 @@ final class JewelSocketSchema {
       }
       query.setInt(idx, slot);
       try (ResultSet rows = query.executeQuery()) {
-        if (!rows.next()) {
-          throw new BusinessRejectionException("Item not found in inventory");
-        }
         int resolvedTab = hasTab ? tab : 0;
-        InventoryItemRow row = new InventoryItemRow(
-            rows.getLong(1), resolvedTab, slot, rows.getString(2), rows.getInt(3), rows.getString(4));
-        if (rows.next() || row.stackCount() < 1 || isExpired(row.expireTime())) {
-          throw new BusinessRejectionException("Ambiguous, empty, or expired inventory item");
+        InventoryItemRow row = resolveOwnedItemRow(rows, resolvedTab, slot);
+        if (row.stackCount() < 1 || isExpired(row.expireTime())) {
+          throw new BusinessRejectionException("Empty or expired inventory item");
         }
         if (requirePermanent && row.expireTime() != null && !row.expireTime().isBlank()) {
           throw new BusinessRejectionException("Time-limited inventory item is not permitted");
@@ -226,6 +226,32 @@ final class JewelSocketSchema {
         return row;
       }
     }
+  }
+
+  private static InventoryItemRow resolveOwnedItemRow(
+      ResultSet rows, int resolvedTab, int slot) throws SQLException {
+    InventoryItemRow unequipped = null;
+    InventoryItemRow equipped = null;
+    while (rows.next()) {
+      InventoryItemRow current = new InventoryItemRow(
+          rows.getLong(1), resolvedTab, slot, rows.getString(2), rows.getInt(3), rows.getString(5));
+      if (rows.getInt(4) == 0) {
+        if (unequipped != null) {
+          throw new BusinessRejectionException("Ambiguous unequipped inventory item");
+        }
+        unequipped = current;
+      } else {
+        if (equipped != null) {
+          throw new BusinessRejectionException("Ambiguous equipped inventory item");
+        }
+        equipped = current;
+      }
+    }
+    InventoryItemRow selected = unequipped != null ? unequipped : equipped;
+    if (selected == null) {
+      throw new BusinessRejectionException("Item not found in inventory");
+    }
+    return selected;
   }
 
   private static void verifyEquipmentCatalogIfPresent(Connection conn, String itemId)
@@ -255,8 +281,8 @@ final class JewelSocketSchema {
       throw new BusinessRejectionException("Insufficient item stack");
     }
     String sql = currentStack == count
-        ? "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count = ?"
-        : "UPDATE character_inventory SET stack_count = stack_count - ? WHERE id = ? AND character_id = ? AND equipped = 0 AND stack_count >= ?";
+        ? "DELETE FROM character_inventory WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 AND stack_count = ?"
+        : "UPDATE character_inventory SET stack_count = stack_count - ? WHERE id = ? AND character_id = ? AND equipped = 0 AND slot_index >= 0 AND stack_count >= ?";
     try (PreparedStatement stmt = conn.prepareStatement(sql)) {
       int idx = 1;
       if (currentStack != count) {

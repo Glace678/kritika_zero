@@ -112,7 +112,7 @@ public final class JewelSocketService {
   public static void makeJewelSocket(
       P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
-    if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
+    if (handleNonStockMode(stateDao, characterId, clientSession, packet, overrides, false)) {
       return;
     }
     JewelSocketSchema.ensureJewelSchema(stateDao);
@@ -128,7 +128,7 @@ public final class JewelSocketService {
   public static void upgradeJewelSocket(
       P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
-    if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
+    if (handleNonStockMode(stateDao, characterId, clientSession, packet, overrides, false)) {
       return;
     }
     JewelSocketSchema.ensureJewelSchema(stateDao);
@@ -144,7 +144,7 @@ public final class JewelSocketService {
   public static void insertJewelItem(
       P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
-    if (handleNonStockMode(stateDao, clientSession, packet, overrides, false)) {
+    if (handleNonStockMode(stateDao, characterId, clientSession, packet, overrides, false)) {
       return;
     }
     JewelSocketSchema.ensureJewelSchema(stateDao);
@@ -160,7 +160,7 @@ public final class JewelSocketService {
   public static void upgradeJewelItem(
       P12WaveStateDao stateDao, int characterId, Session clientSession,
       Packet packet, Map<String, Object> overrides) {
-    if (handleNonStockMode(stateDao, clientSession, packet, overrides, true)) {
+    if (handleNonStockMode(stateDao, characterId, clientSession, packet, overrides, true)) {
       return;
     }
     JewelSocketSchema.ensureJewelSchema(stateDao);
@@ -205,7 +205,7 @@ public final class JewelSocketService {
   }
 
   private static boolean handleNonStockMode(
-      P12WaveStateDao stateDao, Session clientSession, Packet packet,
+      P12WaveStateDao stateDao, int characterId, Session clientSession, Packet packet,
       Map<String, Object> overrides, boolean isCombine) {
     boolean offline = clientSession == null || clientSession.channel() == null;
     if (stateDao == null || stateDao.database() == null || !hasStockTables(stateDao)) {
@@ -217,7 +217,10 @@ public final class JewelSocketService {
       }
       return true;
     }
-    if (!P12StockSaveBridge.isEnabled() || clientSession == null || clientSession.characterId() <= 0) {
+    if (!P12StockSaveBridge.isEnabled()
+        || clientSession == null
+        || characterId <= 0
+        || clientSession.characterId() != characterId) {
       overrides.put("Result", 1);
       if (isCombine) {
         overrides.put("OutputJewelId", "");
@@ -371,7 +374,7 @@ public final class JewelSocketService {
       throw new BusinessRejectionException("Missing required material slot");
     }
     InventoryItemRow mat = JewelSocketSchema.loadOwnedItem(
-        conn, characterId, matTab, matSlot, true);
+        conn, characterId, matTab, matSlot, true, true);
     if (mat.id() == equipRowId || !expectedItemId.equals(mat.itemId())) {
       throw new BusinessRejectionException("Material item mismatch");
     }
