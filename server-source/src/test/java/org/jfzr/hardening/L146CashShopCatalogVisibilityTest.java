@@ -509,12 +509,252 @@ public final class L146CashShopCatalogVisibilityTest {
     }
   }
 
+  private static void verifyAuthenticatedCooldownAndOverflowPrice(Path dir) throws Exception {
+    try (Database db = new Database(dir.resolve("cooldown_overflow.db").toString())) {
+      try (Connection c = db.open();
+          Statement st = c.createStatement()) {
+        initCatalogSchema(c);
+        st.execute("ALTER TABLE cash_purchase_log ADD COLUMN at TEXT");
+        st.execute(
+            "CREATE TABLE p12_cashshop_coupon("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "character_id INTEGER NOT NULL,"
+                + "target_oid_product INTEGER NOT NULL DEFAULT 0,"
+                + "status TEXT NOT NULL,"
+                + "expires_at INTEGER NOT NULL DEFAULT 0)");
+        insertCatalogProduct(c, "cd_acct", 6001, 200, 0, 1, 1, 0, 10, 1, 1, 0, 0, 0, 0, 3, "");
+        st.execute(
+            "INSERT INTO cash_product(product_id,oid_product,price_point,discount_price,on_shelf,"
+                + "featured,is_new,category_id,sort,is_cash_usable,usable_class,is_buyable_vip,"
+                + "limit_product_count,sold_count,purchase_interval)"
+                + " VALUES('overflow_price',6002,4294967297,0,1,1,0,10,2,1,0,0,0,0,0),"
+                + "('overflow_disc',6003,500,4294967297,1,1,0,10,3,1,0,0,0,0,0)");
+        st.execute(
+            "INSERT INTO cash_purchase_log(account_id,character_id,product_id,result,at)"
+                + " VALUES(10,0,'cd_acct','OK','2026-06-01 10:00:00')");
+        st.execute(
+            "INSERT INTO p12_cashshop_coupon(character_id,target_oid_product,status,expires_at)"
+                + " VALUES(77,6001,'AVAILABLE',0)");
+      }
+
+      FeatureDb featureDb = new FeatureDb(db);
+      FeatureDb.Product cdProd = featureDb.product("cd_acct");
+      FeatureDb.Product overflowPrice = featureDb.product("overflow_price");
+      FeatureDb.Product overflowDisc = featureDb.product("overflow_disc");
+      require(
+          overflowPrice != null && overflowPrice.price() == 0 && overflowPrice.discountPrice() == 0,
+          "readProduct normalizes 64-bit overflow price_point to 0");
+      require(
+          overflowDisc != null && overflowDisc.price() == 0 && overflowDisc.discountPrice() == 0,
+          "readProduct normalizes 64-bit overflow discount_price to 0");
+
+      Method isVisible =
+          findMethod(
+              "org.jfzr.feature.CashShopCatalogPolicy",
+              "isCatalogProductVisible",
+              Connection.class,
+              FeatureDb.Product.class,
+              long.class,
+              int.class,
+              LocalDateTime.class);
+      Method loadOffer =
+          findMethod(
+              "org.jfzr.feature.CashShopCatalogPolicy",
+              "loadOffer",
+              FeatureDb.class,
+              Connection.class,
+              String.class);
+      Method offerEffectivePrice =
+          findMethod("org.jfzr.feature.CashShopCatalogPolicy$Offer", "effectivePrice");
+      Method offerPricePoint =
+          findMethod("org.jfzr.feature.CashShopCatalogPolicy$Offer", "pricePoint");
+      Method isOfferAvailable =
+          findMethod(
+              "org.jfzr.feature.CashShopCatalogPolicy",
+              "isOfferAvailable",
+              Connection.class,
+              Class.forName("org.jfzr.feature.CashShopCatalogPolicy$Offer"),
+              long.class,
+              int.class,
+              LocalDateTime.class);
+      Method queryCouponProducts =
+          findMethod(
+              "org.jfzr.feature.CashCatalogQueries",
+              "queryDiscountCouponProducts",
+              Connection.class,
+              long.class,
+              int.class,
+              int.class);
+
+      LocalDateTime duringCooldown = LocalDateTime.of(2026, 6, 3, 10, 0, 0);
+      LocalDateTime afterCooldown = LocalDateTime.of(2026, 6, 4, 10, 0, 0);
+      try (Connection c = db.open()) {
+        require(
+            !(Boolean) isVisible.invoke(null, c, cdProd, 0L, 0, afterCooldown),
+            "anonymous catalog hides purchase_interval > 0 item");
+        require(
+            !(Boolean) isVisible.invoke(null, c, cdProd, 10L, 0, duringCooldown),
+            "authenticated catalog hides cooldown item while in cooldown");
+        require(
+            (Boolean) isVisible.invoke(null, c, cdProd, 10L, 0, afterCooldown),
+            "authenticated catalog shows cooldown item after cooldown expires");
+        require(
+            (Boolean) isVisible.invoke(null, c, cdProd, 20L, 0, duringCooldown),
+            "other account is not poisoned by account 10 character_id=0 log");
+
+        require(
+            !(Boolean) isVisible.invoke(null, c, overflowPrice, 10L, 0, afterCooldown),
+            "64-bit overflow price_point is hidden in catalog");
+        require(
+            !(Boolean) isVisible.invoke(null, c, overflowDisc, 10L, 0, afterCooldown),
+            "64-bit overflow discount_price is hidden in catalog");
+
+        Object ovPriceOffer = loadOffer.invoke(null, featureDb, c, "overflow_price");
+        Object ovDiscOffer = loadOffer.invoke(null, featureDb, c, "overflow_disc");
+        require(
+            (Integer) offerPricePoint.invoke(ovPriceOffer) == 0
+                && (Integer) offerEffectivePrice.invoke(ovPriceOffer) == 0,
+            "loadOffer normalizes 64-bit overflow price_point to 0");
+        require(
+            (Integer) offerEffectivePrice.invoke(ovDiscOffer) == 0,
+            "loadOffer normalizes 64-bit overflow discount_price to 0");
+        require(
+            !(Boolean) isOfferAvailable.invoke(null, c, ovPriceOffer, 10L, 0, afterCooldown),
+            "isOfferAvailable rejects 64-bit overflow price_point");
+        require(
+            !(Boolean) isOfferAvailable.invoke(null, c, ovDiscOffer, 10L, 0, afterCooldown),
+            "isOfferAvailable rejects 64-bit overflow discount_price");
+
+        // Discount coupon catalog respects cooldown for the viewer account
+        try (PreparedStatement ps =
+            c.prepareStatement(
+                "UPDATE cash_purchase_log SET at=? WHERE account_id=10 AND product_id='cd_acct'")) {
+          ps.setString(
+              1,
+              LocalDateTime.now(ZoneId.of("Asia/Shanghai"))
+                  .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")));
+          ps.executeUpdate();
+        }
+        List<?> couponInCooldown = (List<?>) queryCouponProducts.invoke(null, c, 10L, 0, 77);
+        require(
+            couponInCooldown.isEmpty(),
+            "queryDiscountCouponProducts hides item during cooldown: " + couponInCooldown.size());
+        List<?> couponOtherAcct = (List<?>) queryCouponProducts.invoke(null, c, 20L, 0, 77);
+        require(
+            couponOtherAcct.size() == 1,
+            "queryDiscountCouponProducts shows item for un-cooled account: " + couponOtherAcct.size());
+      }
+    }
+  }
+
+  private static void verifyDeletedOwnerAndSoloMembershipGuard(Path dir) throws Exception {
+    java.util.Properties soloProps = new java.util.Properties();
+    soloProps.setProperty("singleplayer.rebalance.enabled", "true");
+    try (Database db =
+        new Database(
+            dir.resolve("solo_guards.db").toString(),
+            org.jfzr.balance.SoloBalance.from(soloProps))) {
+      db.applySchema();
+      try (Connection c = db.open()) {
+        try (Statement pre = c.createStatement()) {
+          pre.execute(
+              "CREATE TABLE IF NOT EXISTS character_inventory(id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                  + " character_id INTEGER NOT NULL, item_row_id INTEGER NOT NULL DEFAULT 0,"
+                  + " item_id TEXT NOT NULL, tab INTEGER NOT NULL DEFAULT 0,"
+                  + " slot_index INTEGER NOT NULL DEFAULT 0, stack_count INTEGER NOT NULL DEFAULT 1,"
+                  + " equipped INTEGER NOT NULL DEFAULT 0, enhance_level INTEGER NOT NULL DEFAULT 0)");
+          pre.execute(
+              "CREATE TABLE IF NOT EXISTS ItemInfo(row_id INTEGER PRIMARY KEY, Id TEXT,"
+                  + " InventoryTab TEXT, Name_cn TEXT, IconPath TEXT, IconPathByGrade_value TEXT,"
+                  + " EquipInfo_EquipPart TEXT)");
+        }
+        Class<?> layout = Class.forName("org.jfzr.feature.FeatureStorageLayout");
+        Method createTables = layout.getDeclaredMethod("createTables", Connection.class);
+        Method addColumns = layout.getDeclaredMethod("addColumns", Connection.class);
+        createTables.setAccessible(true);
+        addColumns.setAccessible(true);
+        createTables.invoke(null, c);
+        addColumns.invoke(null, c);
+        try (Statement st = c.createStatement()) {
+          st.execute(
+              "INSERT INTO account(id,login,password_hash,cash_point,bound_cash_point)"
+                  + " VALUES(1,'guard_tester','',5000,1000)");
+          st.execute(
+              "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level,delete_at)"
+                  + " VALUES(11,1,0,'ActiveChar',1,40,NULL),"
+                  + "(12,1,1,'DeletedChar',1,40,'2026-01-01 00:00:00')");
+          st.execute(
+              "INSERT INTO cash_product(product_id,item_row_id,item_id,category,sub_category,"
+                  + "price_point,discount_price,on_shelf,purchase_limit,oid_product,product_name,"
+                  + "item_count,usable_class,account_max_quantity,purchase_interval,"
+                  + "sale_period_start,sale_period_end,is_cash_usable,product_type,"
+                  + "limit_product_count,sold_count,limit_week,limit_time,is_buyable_vip,"
+                  + "is_refundable,memo,sort)"
+                  + " VALUES('vip_30d',0,'','MEMBERSHIP','',300,0,1,0,9001,'VIP30',"
+                  + "1,0,0,0,'','',1,0,0,0,'','',0,0,'30',0)");
+        }
+      }
+
+      Method loadOwner =
+          findMethod(
+              "org.jfzr.feature.CashShopStore",
+              "loadPurchaseOwner",
+              Connection.class,
+              long.class,
+              long.class);
+      Method performSolo =
+          findMethod(
+              "org.jfzr.feature.CashShopStore",
+              "performSoloPurchase",
+              FeatureDb.class,
+              Connection.class,
+              long.class,
+              long.class,
+              String.class);
+
+      FeatureDb featureDb = new FeatureDb(db);
+      try (Connection c = db.open()) {
+        require(loadOwner.invoke(null, c, 1L, 11L) != null, "active character loads purchase owner");
+        boolean deletedRejected = false;
+        try {
+          loadOwner.invoke(null, c, 1L, 12L);
+        } catch (java.lang.reflect.InvocationTargetException wrapped) {
+          deletedRejected =
+              wrapped.getCause() instanceof IllegalStateException
+                  && "No shop owner".equals(wrapped.getCause().getMessage());
+        }
+        require(deletedRejected, "soft-deleted character must be rejected by loadPurchaseOwner");
+
+        org.jfzr.feature.FeatureService.Result vipRes =
+            (org.jfzr.feature.FeatureService.Result)
+                performSolo.invoke(null, featureDb, c, 1L, 11L, "vip_30d");
+        require(
+            !vipRes.ok() && "UNAVAILABLE".equals(vipRes.code()),
+            "performSoloPurchase rejects MEMBERSHIP with UNAVAILABLE, got " + vipRes);
+        try (Statement st = c.createStatement()) {
+          try (var rs = st.executeQuery("SELECT cash_point, bound_cash_point FROM account WHERE id=1")) {
+            require(
+                rs.next() && rs.getInt(1) == 5000 && rs.getInt(2) == 1000,
+                "membership rejection must not deduct cash or bound cash");
+          }
+          try (var rs = st.executeQuery("SELECT COUNT(*) FROM character_cash_storage")) {
+            require(
+                rs.next() && rs.getInt(1) == 0,
+                "membership rejection must not insert placeholder into character_cash_storage");
+          }
+        }
+      }
+    }
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("l146-cashshop-visibility-");
     verifyCatalogFilteringAndPagination(tempDir);
     verifyOidEffectivePriceFailClosed(tempDir);
     verifyPolicyLimitsAndClassFailClosed(tempDir);
     verifyStorageStackGuardAndTimezone(tempDir);
+    verifyAuthenticatedCooldownAndOverflowPrice(tempDir);
+    verifyDeletedOwnerAndSoloMembershipGuard(tempDir);
     System.out.println("L146CashShopCatalogVisibilityTest PASSED");
   }
 }

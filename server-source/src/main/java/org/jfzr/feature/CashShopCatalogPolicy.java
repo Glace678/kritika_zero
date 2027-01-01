@@ -110,6 +110,9 @@ final class CashShopCatalogPolicy {
     if (purchaseIntervalDays == 0) {
       return new CooldownResult(true, 0L, false);
     }
+    if (characterId <= 0 && accountId <= 0L) {
+      return new CooldownResult(false, purchaseIntervalDays, false);
+    }
     if (!TradeModels.tableExists(connection, "cash_purchase_log")) {
       return new CooldownResult(false, 0L, true);
     }
@@ -119,13 +122,14 @@ final class CashShopCatalogPolicy {
     if (tsColumn == null) {
       return new CooldownResult(false, 0L, true);
     }
-    String rawLastAt = queryLatestPurchaseTimestamp(connection, tsColumn, accountId, characterId, productId);
-    if (rawLastAt == null) {
-      return new CooldownResult(true, 0L, false);
-    }
-    LocalDateTime lastAt = parsePurchaseTimestamp(rawLastAt);
-    if (lastAt == null) {
+    LatestPurchaseTime latest =
+        queryLatestPurchaseTime(connection, tsColumn, accountId, characterId, productId);
+    if (latest.malformed()) {
       return new CooldownResult(false, purchaseIntervalDays, false);
+    }
+    LocalDateTime lastAt = latest.latestAt();
+    if (lastAt == null) {
+      return new CooldownResult(true, 0L, false);
     }
     LocalDateTime unlockAt = lastAt.plusDays(purchaseIntervalDays);
     if (!now.isBefore(unlockAt)) {
@@ -149,21 +153,62 @@ final class CashShopCatalogPolicy {
     return null;
   }
 
-  private static String queryLatestPurchaseTimestamp(
+  private record LatestPurchaseTime(LocalDateTime latestAt, boolean malformed) {}
+
+  private static LatestPurchaseTime queryLatestPurchaseTime(
       Connection connection, String tsColumn, long accountId, int characterId, String productId)
       throws SQLException {
-    String sql =
-        "SELECT " + tsColumn + " FROM cash_purchase_log"
-            + " WHERE (character_id = ? OR account_id = ?) AND product_id = ? AND result = 'OK'"
-            + " ORDER BY " + tsColumn + " DESC, rowid DESC LIMIT 1";
+    String sql = buildLatestPurchaseSql(tsColumn, accountId, characterId);
     try (var statement = connection.prepareStatement(sql)) {
-      statement.setInt(1, characterId);
-      statement.setLong(2, accountId);
-      statement.setString(3, productId);
+      bindLatestPurchaseParams(statement, accountId, characterId, productId);
       try (var rows = statement.executeQuery()) {
-        return rows.next() ? rows.getString(1) : null;
+        return resolveLatestPurchaseTime(rows);
       }
     }
+  }
+
+  private static String buildLatestPurchaseSql(String tsColumn, long accountId, int characterId) {
+    String ownerPredicate;
+    if (characterId > 0 && accountId > 0L) {
+      ownerPredicate = "(character_id = ? OR account_id = ?)";
+    } else if (characterId > 0) {
+      ownerPredicate = "character_id = ?";
+    } else {
+      ownerPredicate = "account_id = ?";
+    }
+    return "SELECT "
+        + tsColumn
+        + " FROM cash_purchase_log WHERE "
+        + ownerPredicate
+        + " AND product_id = ? AND result = 'OK'";
+  }
+
+  private static void bindLatestPurchaseParams(
+      java.sql.PreparedStatement statement, long accountId, int characterId, String productId)
+      throws SQLException {
+    int idx = 1;
+    if (characterId > 0) {
+      statement.setInt(idx++, characterId);
+    }
+    if (accountId > 0L) {
+      statement.setLong(idx++, accountId);
+    }
+    statement.setString(idx, productId);
+  }
+
+  private static LatestPurchaseTime resolveLatestPurchaseTime(java.sql.ResultSet rows)
+      throws SQLException {
+    LocalDateTime latest = null;
+    while (rows.next()) {
+      LocalDateTime parsed = parsePurchaseTimestamp(rows.getString(1));
+      if (parsed == null) {
+        return new LatestPurchaseTime(null, true);
+      }
+      if (latest == null || parsed.isAfter(latest)) {
+        latest = parsed;
+      }
+    }
+    return new LatestPurchaseTime(latest, false);
   }
 
   private static LocalDateTime parsePurchaseTimestamp(String raw) {
@@ -211,6 +256,13 @@ final class CashShopCatalogPolicy {
     return true;
   }
 
+  static boolean isValidIntPriceRange(long pricePoint, long discountPrice) {
+    return pricePoint > 0L
+        && pricePoint <= Integer.MAX_VALUE
+        && discountPrice >= 0L
+        && discountPrice <= Integer.MAX_VALUE;
+  }
+
   static int effectivePrice(int pricePoint, int discountPrice) {
     return (int) resolveEffectivePrice(pricePoint, discountPrice);
   }
@@ -250,8 +302,12 @@ final class CashShopCatalogPolicy {
         if (!rows.next()) {
           return null;
         }
-        int pricePoint = rows.getInt("price_point");
-        int discountPrice = rows.getInt("discount_price");
+        long rawPrice = rows.getLong("price_point");
+        long rawDiscount = rows.getLong("discount_price");
+        boolean validPriceRange = isValidIntPriceRange(rawPrice, rawDiscount);
+        int pricePoint = validPriceRange ? (int) rawPrice : 0;
+        int discountPrice = validPriceRange ? (int) rawDiscount : 0;
+        int effective = validPriceRange ? effectivePrice(pricePoint, discountPrice) : 0;
         return new Offer(
             productId,
             rows.getLong("item_row_id"),
@@ -260,7 +316,7 @@ final class CashShopCatalogPolicy {
             rows.getInt("item_count"),
             pricePoint,
             discountPrice,
-            effectivePrice(pricePoint, discountPrice),
+            effective,
             rows.getInt("on_shelf"),
             rows.getInt("purchase_limit"),
             rows.getInt("account_max_quantity"),
@@ -354,6 +410,17 @@ final class CashShopCatalogPolicy {
     }
     if (product.purchaseInterval() < 0) {
       return false;
+    }
+    if (product.purchaseInterval() > 0) {
+      if (accountId <= 0L) {
+        return false;
+      }
+      CooldownResult cooldown =
+          evaluatePurchaseCooldown(
+              connection, accountId, 0, product.productId(), product.purchaseInterval(), now);
+      if (!cooldown.allowed()) {
+        return false;
+      }
     }
     if (product.limitProductCount() < 0) {
       return false;

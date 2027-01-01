@@ -37,6 +37,7 @@ public final class L146CashShopCooldownTimezoneTest {
       verifySoloPurchaseLogAndCooldown(tempDir.resolve("solo.db"));
       verifyLegacyLogFallbackWithoutAtColumn(tempDir.resolve("legacy.db"));
       verifyTimestampFormatsAndFailClosed(tempDir.resolve("formats.db"));
+      verifyCrossAccountIsolationAndMixedTimestampMax(tempDir.resolve("isolation_mixed.db"));
       System.out.println("L146CashShopCooldownTimezoneTest PASS");
     } finally {
       deleteRecursively(tempDir);
@@ -121,6 +122,53 @@ public final class L146CashShopCooldownTimezoneTest {
         assertMalformedFailClosed(conn, "fmt_bad_text", "not-a-timestamp");
         assertMalformedFailClosed(conn, "fmt_bad_iso", "2026-12-31T99:00:00Z");
         assertMalformedFailClosed(conn, "fmt_blank", "   ");
+      }
+    }
+  }
+
+  private static void verifyCrossAccountIsolationAndMixedTimestampMax(Path dbPath)
+      throws Exception {
+    try (Database db = new Database(dbPath.toString(), SoloBalance.VANILLA)) {
+      initSchemaAndSeed(db);
+      LocalDateTime dec31 = LocalDateTime.of(2026, 12, 31, 10, 0, 0);
+      Instant dec31Instant = dec31.atZone(SHANGHAI).toInstant();
+      String epochSec = Long.toString(dec31Instant.getEpochSecond());
+      String epochMilli = Long.toString(dec31Instant.toEpochMilli());
+
+      try (Connection conn = db.open()) {
+        // 1. Account B has character_id=0 purchase log; Account A querying with characterId=0 must NOT be poisoned
+        insertRawLog(conn, 2L, 0, "iso_prod", "2026-12-31 10:00:00");
+        assertCooldown(
+            conn, 1L, 0, "iso_prod", 7, dec31.plusHours(1), true, 0L, "account A not poisoned by B");
+        assertCooldown(
+            conn, 2L, 0, "iso_prod", 7, dec31.plusHours(1), false, 7L, "account B itself is in cooldown");
+        // Missing both accountId and characterId must fail closed
+        assertCooldown(
+            conn, 0L, 0, "iso_prod", 7, dec31.plusHours(1), false, 7L, "zero account & char fail-closed");
+
+        // 2. Mixed date text (older: 2026-01-01) and epoch seconds (newer: 2026-12-31)
+        // Lexicographically "2026-01-01 00:00:00" > "1798682400", so SQL ORDER BY DESC would pick the stale row
+        insertRawLog(conn, 1L, 7, "mixed_sec", "2026-01-01 00:00:00");
+        insertRawLog(conn, 1L, 7, "mixed_sec", epochSec);
+        assertCooldown(
+            conn, 1L, 7, "mixed_sec", 1, dec31.plusHours(12), false, 1L, "mixed_sec picks newer epoch sec");
+        assertCooldown(
+            conn, 1L, 7, "mixed_sec", 1, dec31.plusHours(24), true, 0L, "mixed_sec unlocks after 24h");
+
+        // 3. Mixed date text (older: 2026-01-01) and epoch millis (newer: 2026-12-31)
+        insertRawLog(conn, 1L, 7, "mixed_milli", "2026-01-01 00:00:00");
+        insertRawLog(conn, 1L, 7, "mixed_milli", epochMilli);
+        assertCooldown(
+            conn, 1L, 7, "mixed_milli", 1, dec31.plusHours(12), false, 1L, "mixed_milli picks newer epoch ms");
+        assertCooldown(
+            conn, 1L, 7, "mixed_milli", 1, dec31.plusHours(24), true, 0L, "mixed_milli unlocks after 24h");
+
+        // 4. Malformed record alongside valid expired record must still fail closed
+        insertRawLog(conn, 1L, 7, "mixed_malformed", "2026-01-01 00:00:00");
+        insertRawLog(conn, 1L, 7, "mixed_malformed", "corrupted-ts");
+        assertCooldown(
+            conn, 1L, 7, "mixed_malformed", 3, LocalDateTime.of(2027, 1, 10, 0, 0, 0), false, 3L,
+            "malformed alongside valid fails closed");
       }
     }
   }

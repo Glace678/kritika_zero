@@ -211,6 +211,11 @@ final class CashCatalogQueries {
   }
 
   static FeatureDb.Product readProduct(ResultSet rows) throws Exception {
+    long rawPrice = rows.getLong("price_point");
+    long rawDiscount = rows.getLong("discount_price");
+    boolean validPriceRange = CashShopCatalogPolicy.isValidIntPriceRange(rawPrice, rawDiscount);
+    int pricePoint = validPriceRange ? (int) rawPrice : 0;
+    int discountPrice = validPriceRange ? (int) rawDiscount : 0;
     return new FeatureDb.Product(
         rows.getLong("id"),
         rows.getString("product_id"),
@@ -218,7 +223,7 @@ final class CashCatalogQueries {
         rows.getString("item_id"),
         rows.getString("category"),
         rows.getString("sub_category"),
-        rows.getInt("price_point"),
+        pricePoint,
         rows.getInt("on_shelf"),
         rows.getInt("purchase_limit"),
         rows.getInt("featured"),
@@ -227,7 +232,7 @@ final class CashCatalogQueries {
         rows.getString("product_name"),
         rows.getInt("item_count"),
         rows.getInt("usable_class"),
-        rows.getInt("discount_price"),
+        discountPrice,
         rows.getInt("category_id"),
         rows.getInt("expire_product"),
         rows.getInt("kpoint_limit"),

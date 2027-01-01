@@ -239,10 +239,12 @@ final class CashShopStore {
   static PurchaseOwner loadPurchaseOwner(Connection connection, long account, long character)
       throws java.sql.SQLException {
     int cash, cls, bound, level;
-    try (var findAccount =
-        connection.prepareStatement(
-            "SELECT a.cash_point,ch.class_id,a.bound_cash_point,ch.level FROM account a JOIN"
-                + " game_character ch ON ch.account_id=a.id WHERE a.id=? AND ch.id=?")) {
+    boolean hasDeleteAt = loadTableColumns(connection, "game_character").contains("delete_at");
+    String sql =
+        "SELECT a.cash_point,ch.class_id,a.bound_cash_point,ch.level FROM account a JOIN"
+            + " game_character ch ON ch.account_id=a.id WHERE a.id=? AND ch.id=?"
+            + (hasDeleteAt ? " AND ch.delete_at IS NULL" : "");
+    try (var findAccount = connection.prepareStatement(sql)) {
       findAccount.setLong(1, account);
       findAccount.setLong(2, character);
       try (var rows = findAccount.executeQuery()) {
@@ -420,15 +422,17 @@ final class CashShopStore {
     var buyer = loadPurchaseOwner(connection, account, character);
     int cash = buyer.cash();
     var offer = CashShopCatalogPolicy.loadOffer(owner, connection, id);
-    if (!CashShopCatalogPolicy.isOfferAvailable(
-        connection,
-        offer,
-        account,
-        character,
-        buyer.roleClass(),
-        buyer.level(),
-        true,
-        DailyGrants.now())) {
+    if (offer == null
+        || offer.membership()
+        || !CashShopCatalogPolicy.isOfferAvailable(
+            connection,
+            offer,
+            account,
+            character,
+            buyer.roleClass(),
+            buyer.level(),
+            true,
+            DailyGrants.now())) {
       return new FeatureService.Result(false, "UNAVAILABLE", "此商品不适用于当前角色或活动。", cash);
     }
     int price = offer.effectivePrice();
