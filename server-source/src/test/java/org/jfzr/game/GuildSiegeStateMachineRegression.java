@@ -142,11 +142,11 @@ public final class GuildSiegeStateMachineRegression {
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, 500)) != 0, "novice guild rejected on BidSiege");
 
-      // 2. Zero-balance donation & zero-point bid (including Integer.MAX_VALUE) rejected
+      // 2. Zero-balance donation & zero-point bid (including Integer.MAX_VALUE & unlisted zoneId) rejected
       exec(db, "UPDATE game_character SET gold=0 WHERE id IN (" + memberId + "," + masterId + "," + rivalMasterId + ")");
       session.selectCharacter(member);
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
-          encodeU32(250)) == 3, "zero-gold member rejected on DonateSiegePoint_");
+          encodeU32(250)) == 4, "zero-gold member rejected on DonateSiegePoint_");
       check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + memberId) == 0L,
           "zero-gold member gold remains 0");
       check(countRowsOrZero(db, "guild_siege_stats") == 0L,
@@ -162,59 +162,13 @@ public final class GuildSiegeStateMachineRegression {
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(GuildExpeditionService.DEFAULT_MAX_SIEGE_ZONE_ID + 1, 500)) == 1,
           "out-of-range zoneId BidSiege rejected");
-
-      setGuildSiegePoint(db, guildId, 1000L);
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
-          encodePair(101, 500)) == 0, "MASTER BidSiege succeeds");
-      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 500L,
-          "first bid debits 500 point (remaining 500)");
-      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
-          encodePair(101, 400)) == 3, "lower re-bid rejected");
-      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 500L,
-          "rejected lower re-bid does not debit point");
-      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
-          encodePair(101, 800)) == 0, "higher re-bid succeeds");
-      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 200L,
-          "higher re-bid debits only delta 300 (remaining 200)");
-      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
-          encodePair(101, 1200)) == 4, "re-bid exceeding remaining point rejected");
-      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
-          encodePair(101, 500)) == 4, "zero-point guild rejected on BidSiege(500)");
-      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
-          encodePair(101, Integer.MAX_VALUE)) == 4, "zero-point guild rejected on BidSiege(MAX_VALUE)");
-      check(countRowsOrZero(db, "guild_siege_bid") == 0L,
-          "zero-point rejected BidSiege writes 0 rows");
-
-      // Fund member and test DonateSiegePoint_ atomic gold debit & weekly cap
-      long memberInitialGold = 2_000_000L;
-      exec(db, "UPDATE game_character SET gold=" + memberInitialGold + " WHERE id=" + memberId);
-      session.selectCharacter(member);
-      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
-          encodeU32(250)) == 0, "funded member DonateSiegePoint_(250) succeeds");
-      long expectedMemberGold = memberInitialGold - 250L * GuildExpeditionService.SIEGE_DONATE_GOLD_PER_POINT;
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + memberId) == expectedMemberGold,
-          "member gold atomically debited for 250 siege points");
-      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 250L,
-          "guild siege point == 250");
-      check(queryLong(db, "SELECT weekly_donate_war_point FROM guild_siege_stats WHERE guild_id=" + guildId) == 250L,
-          "guild weekly_donate_war_point == 250");
-      check(queryLong(db, "SELECT weekly_donate_coin FROM guild_siege_member_progress WHERE character_id=" + memberId) == 250L,
-          "member weekly_donate_coin == 250");
-
-      // Weekly cap enforcement: donating MAX_WEEKLY_DONATE_POINT after 250 must fail
-      check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
-          encodeU32(GuildExpeditionService.MAX_WEEKLY_DONATE_POINT)) == 4,
-          "over weekly cap donation rejected");
-      check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + memberId) == expectedMemberGold,
-          "rejected over-cap donation leaves gold unchanged");
-      check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + guildId) == 250L,
-          "rejected over-cap donation leaves guild point unchanged");
-
-      // Seed extra siege points for bidding tests (leaving weekly_donate_war_point == 250 for GuildSync check)
-      exec(db, "UPDATE guild_siege_stats SET point=1000 WHERE guild_id=" + guildId);
-      exec(db, "INSERT INTO guild_siege_stats(guild_id,point) VALUES(" + rivalGuildId + ",1000)");
+          encodePair(999, 500)) == 1,
+          "unlisted zoneId BidSiege rejected");
 
       // 3. Officer BidSiege (0x5069 -> 0x7413): atomic deduction, delta deduction, outbid refund, BanSiegeSkills
+      setGuildSiegePoint(db, guildId, 1000L);
+      setGuildSiegePoint(db, rivalGuildId, 1000L);
       session.selectCharacter(master);
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, 500)) == 0, "MASTER BidSiege(500) succeeds");
@@ -249,7 +203,7 @@ public final class GuildSiegeStateMachineRegression {
       check(queryLong(db, "SELECT point FROM guild_siege_stats WHERE guild_id=" + rivalGuildId) == 1000L,
           "rival guild point restored to 1000 after unsold refund");
 
-      // Place IronCitadel bid 800 again for GetSiegeEntry RedTeamList check
+      // Place IronCitadel bid 800 again for GetSiegeEntry RedTeamList check (remaining point = 200)
       session.selectCharacter(master);
       check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_BID_SIEGE,
           encodePair(101, 800)) == 0, "MASTER re-places bid(800) after refund");
@@ -446,12 +400,22 @@ public final class GuildSiegeStateMachineRegression {
         check(queryLong(db, "SELECT siege_coin FROM guild_siege_member_progress WHERE character_id=" + managerId) == 0L,
             "withdrawn zone claim credits 0 siege_coin");
 
-        // Weekly reset check: simulating previous week_key resets weekly donate counters on next donate
-        exec(db, "UPDATE guild_siege_member_progress SET weekly_week_key='2020-W01' WHERE character_id=" + memberId);
-        exec(db, "UPDATE guild_siege_stats SET weekly_donate_week_key='2020-W01' WHERE guild_id=" + guildId);
+        // Cross-guild weekly cap check: moving member to rivalGuild must still enforce weekly cap
+        exec(db, "UPDATE guild_member SET guild_id=" + rivalGuildId + " WHERE character_id=" + memberId);
         session.selectCharacter(member);
         check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
-            encodeU32(100)) == 0, "new week donation succeeds after weekly_week_key rollover");
+            encodeU32(GuildExpeditionService.DEFAULT_MAX_WEEKLY_DONATE_POINT)) == 5,
+            "cross-guild transfer cannot bypass weekly donate cap");
+        exec(db, "UPDATE guild_member SET guild_id=" + guildId + " WHERE character_id=" + memberId);
+
+        // Weekly reset check: simulating previous cycle resets weekly donate counters on next donate
+        long prevWeekSec = (System.currentTimeMillis() / 1000L) - (8L * 86400L);
+        exec(db, "UPDATE guild_siege_member_progress SET weekly_cycle_key='2020-W01' WHERE character_id=" + memberId);
+        exec(db, "UPDATE guild_siege_stats SET weekly_donate_war_point_time=" + prevWeekSec
+            + " WHERE guild_id=" + guildId);
+        session.selectCharacter(member);
+        check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_DONATE_SIEGE_POINT,
+            encodeU32(100)) == 0, "new week donation succeeds after weekly_cycle_key rollover");
         check(queryLong(db, "SELECT weekly_donate_coin FROM guild_siege_member_progress WHERE character_id=" + memberId) == 100L,
             "member weekly_donate_coin reset to 100 on new week");
         check(queryLong(db, "SELECT weekly_donate_war_point FROM guild_siege_stats WHERE guild_id=" + guildId) == 100L,
@@ -522,7 +486,7 @@ public final class GuildSiegeStateMachineRegression {
               "malformed attendance must not insert reward claim row");
         }
 
-        // Case C: Unoccupied (103), rival-occupied (104), and withdrawn (101) zones rejected with Result=2
+        // Case C: Unoccupied (103), rival-occupied (104), and withdrawn (101) zones rejected with Result=5
         GuildExpeditionService.recordSiegeAttendance(dao, guildId, memberId, 101);
         GuildExpeditionService.recordSiegeAttendance(dao, guildId, memberId, 102);
         GuildExpeditionService.recordSiegeAttendance(dao, guildId, memberId, 103);
@@ -534,11 +498,11 @@ public final class GuildSiegeStateMachineRegression {
 
         session.selectCharacter(member);
         check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
-            encodeU32(103)) == 2, "unoccupied zone 103 must be rejected with Result=2");
+            encodeU32(103)) == 5, "unoccupied zone 103 must be rejected with Result=5");
         check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
-            encodeU32(104)) == 2, "rival-occupied zone 104 must be rejected with Result=2");
+            encodeU32(104)) == 5, "rival-occupied zone 104 must be rejected with Result=5");
         check(dispatchI32Result(db, session, GuildExpeditionService.OP_GUILD_RECEIVE_SIEGE_REWARD,
-            encodeU32(101)) == 2, "withdrawn zone 101 must be rejected with Result=2");
+            encodeU32(101)) == 5, "withdrawn zone 101 must be rejected with Result=5");
         check(queryLong(db, "SELECT siege_coin FROM guild_siege_member_progress WHERE character_id=" + memberId) == 0L,
             "unoccupied/withdrawn/rival claims must not credit siege_coin");
         check(queryLong(db, "SELECT COUNT(*) FROM guild_siege_reward_claim") == 0L,

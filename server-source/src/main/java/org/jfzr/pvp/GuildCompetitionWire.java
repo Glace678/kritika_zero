@@ -133,11 +133,11 @@ public final class GuildCompetitionWire {
     PacketReader reader = new PacketReader(body);
     String firstStr = tryReadWideString(reader);
     if (firstStr != null && !firstStr.isBlank()) {
-      int roundNo = reader.remaining() >= 4 ? (int) Math.max(1L, reader.u32()) : 1;
+      int roundNo = reader.remaining() >= 4 ? (int) Math.min(Integer.MAX_VALUE, reader.u32()) : 1;
       return new StartStageRequest(roundNo, firstStr);
     }
     PacketReader alt = new PacketReader(body);
-    int roundNo = (int) Math.max(1L, alt.u32());
+    int roundNo = (int) Math.min(Integer.MAX_VALUE, alt.u32());
     String stageId = tryReadWideString(alt);
     if (stageId == null || stageId.isBlank()) {
       stageId = "GuildCompStage01";
