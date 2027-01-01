@@ -199,7 +199,11 @@ public final class P12PuzzleEventService {
   public static void handleActivePuzzleAttendance(
       P12WaveStateDao stateDao, int characterId, Packet packet, Map<String, Object> overrides) {
     handleActivePuzzleAttendance(
-        stateDao, characterId, packet, overrides, System.currentTimeMillis());
+        stateDao,
+        characterId,
+        packet,
+        overrides,
+        P12EventConfigStore.monotonicNowMillis(System.currentTimeMillis()));
   }
 
   static void handleActivePuzzleAttendance(
@@ -211,8 +215,9 @@ public final class P12PuzzleEventService {
     SocialBody.require(stateDao != null && stateDao.database() != null, "missing database");
     SocialBody.require(characterId > 0 && packet != null, "missing character");
     String eventId = parseInfoEventId(packet);
+    String configKey = eventConfigKey(eventId);
     SocialBody.require(
-        P12EventConfigStore.isEventActive(stateDao, eventId, nowMillis),
+        P12EventConfigStore.isEventActive(stateDao, configKey, nowMillis),
         "inactive puzzle attendance event: " + eventId);
     ensureSchema(stateDao);
     String businessDay = DailyGrants.businessDay(Instant.ofEpochMilli(nowMillis)).toString();
@@ -228,6 +233,9 @@ public final class P12PuzzleEventService {
   private static List<InventorySlotSync> claimPuzzleAttendanceInTx(
       Connection connection, int characterId, String eventId, String businessDay, long nowMillis)
       throws SQLException {
+    if (!P12EventConfigStore.isEventActiveInTx(connection, eventConfigKey(eventId), nowMillis)) {
+      throw new BusinessRejectionException("inactive puzzle attendance event: " + eventId);
+    }
     String sql =
         "INSERT OR IGNORE INTO p12_puzzle_attendance "
             + "(character_id, event_id, business_day, reward_item_id, reward_count, claimed_at) "
@@ -242,10 +250,7 @@ public final class P12PuzzleEventService {
         throw new BusinessRejectionException("puzzle attendance already claimed today");
       }
     }
-    if (TradeModels.tableExists(connection, "character_inventory")) {
-      return grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
-    }
-    return List.of();
+    return grantRewardInTx(connection, characterId, ATTENDANCE_REWARD_ITEM_ID, 1);
   }
 
   private static String parseInfoEventId(Packet packet) {
@@ -482,6 +487,9 @@ public final class P12PuzzleEventService {
 
   private static List<InventorySlotSync> grantRewardInTx(
       Connection connection, int characterId, String itemId, int quantity) throws SQLException {
+    if (!TradeModels.tableExists(connection, "character_inventory")) {
+      throw new BusinessRejectionException("Inventory table unavailable");
+    }
     if (hasItemDefinitionInTx(connection, itemId)) {
       try {
         return P12EventRewardBridge.toAcquiredSlots(

@@ -256,7 +256,7 @@ public final class P12C11EventRoutesRegression {
         !inactive.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
         "0xA5C7 inactive does not set STOCK_INVENTORY_SYNC_KEY");
 
-    P12EventConfigStore.configureWindow(dao, "PUZZLE_C11", true, 0L, 0L);
+    P12PuzzleEventService.configureEventWindow(dao, "PUZZLE_C11", true, 0L, 0L);
     int piecesBefore = readItemCount(database, CHAR_HERO, P12PuzzleEventService.ATTENDANCE_REWARD_ITEM_ID);
     Map<String, Object> first = P12WaveHandlers.applyBusinessLogic(
         dao, hero, P12BinaryWireCodec.route(P12EventSessionService.OP_EVENT_PUZZLE_ATTENDANCE),
