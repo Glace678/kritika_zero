@@ -47,7 +47,6 @@ public final class ServerListenerRun implements AutoCloseable {
   private final List<TcpService> listeners = new CopyOnWriteArrayList<>();
   private final CountDownLatch shutdownSignal = new CountDownLatch(1);
   private final AtomicBoolean closing = new AtomicBoolean();
-  private final AtomicBoolean shutdownHookRegistered = new AtomicBoolean();
   private final Object controlLifecycleLock = new Object();
   private volatile Consumer<String> closeStepListener;
   private volatile EventLoopGroup boss, worker;
@@ -67,6 +66,19 @@ public final class ServerListenerRun implements AutoCloseable {
   private interface ThrowingClose {
     void close() throws Exception;
   }
+
+  private record ShutdownSnapshot(
+      LocalControl control,
+      org.jfzr.admin.AdminControlPlane console,
+      LauncherApi launcher,
+      List<TcpService> listeners,
+      EventLoopGroup boss,
+      EventLoopGroup worker,
+      AuctionExpiryScheduler auctionExpiryScheduler,
+      MonsterAiScheduler aiScheduler,
+      BuffTickScheduler buffScheduler,
+      ScheduledExecutorService tradeExpiryScheduler,
+      SqliteWriteBatchEngine lane) {}
 
   ServerListenerRun(ServerConfig config, GameContext context, AutoCloseable guardian) {
     this(config, context, guardian, null);
@@ -129,63 +141,155 @@ public final class ServerListenerRun implements AutoCloseable {
       boolean auctionExpiry, long auctionExpiryIntervalSec) throws Exception {
     registerShutdownHookOnce();
     AdminControlPlane.ensureHttpTimeoutsConfigured();
-    context.preloadStages();
+    if (!preloadStagesIfOpen()) {
+      return;
+    }
     if (closing.get()) {
       return;
     }
-    boss = TcpService.createSharedBoss();
-    worker = TcpService.createSharedWorker();
-    listeners.add(new TcpService(config.bindAddress(), config.worldStatusPort(), Stage.WORLD_STATUS,
-        new WorldStatusHandler(context), context, boss, worker));
-    listeners.add(new TcpService(config.bindAddress(), config.gatewayPort(), Stage.GATEWAY,
-        new GatewayHandler(context), context, boss, worker));
-    if (endgame && context.database().solo().enabled()) {
-      lane = new SqliteWriteBatchEngine(context.database(), 5, 2);
+    EventLoopGroup createdBoss = TcpService.createSharedBoss();
+    if (!publishBoss(createdBoss)) {
+      return;
     }
-    listeners.add(new TcpService(config.bindAddress(), config.gamePort(), Stage.GAME,
-        new GameHandler(context, lane), context, boss, worker));
-    for (TcpService listener : listeners) {
-      if (closing.get()) {
+    EventLoopGroup createdWorker = TcpService.createSharedWorker();
+    if (!publishWorker(createdWorker)) {
+      return;
+    }
+    SqliteWriteBatchEngine createdLane = null;
+    if (endgame && context.database().solo().enabled()) {
+      createdLane = createAndPublishLane();
+      if (createdLane == null) {
         return;
       }
-      listener.start();
+    }
+    List<TcpService> plannedListeners = List.of(
+        new TcpService(config.bindAddress(), config.worldStatusPort(), Stage.WORLD_STATUS,
+            new WorldStatusHandler(context), context, createdBoss, createdWorker),
+        new TcpService(config.bindAddress(), config.gatewayPort(), Stage.GATEWAY,
+            new GatewayHandler(context), context, createdBoss, createdWorker),
+        new TcpService(config.bindAddress(), config.gamePort(), Stage.GAME,
+            new GameHandler(context, createdLane), context, createdBoss, createdWorker));
+    for (TcpService listener : plannedListeners) {
+      if (closing.get() || !startAndPublishListener(listener)) {
+        return;
+      }
     }
     if (closing.get()) {
       return;
     }
     org.jfzr.runtime.p18.RuntimeTelemetry.startIfRequested();
-    startSchedulers(buff, ai, auctionExpiry, auctionExpiryIntervalSec);
-    if (Boolean.getBoolean("jfzr.launcher.enabled")) {
-      launcher = new LauncherApi(context);
+    if (!startSchedulers(buff, ai, auctionExpiry, auctionExpiryIntervalSec)) {
+      return;
+    }
+    if (Boolean.getBoolean("jfzr.launcher.enabled") && !closing.get()) {
+      startAndPublishLauncher();
     }
   }
 
-  private void startSchedulers(
+  private boolean preloadStagesIfOpen() throws Exception {
+    if (closing.get()) {
+      return false;
+    }
+    try {
+      context.preloadStages();
+      return true;
+    } catch (Exception failure) {
+      if (closing.get()) {
+        return false;
+      }
+      throw failure;
+    }
+  }
+
+  private SqliteWriteBatchEngine createAndPublishLane() throws Exception {
+    if (closing.get()) {
+      return null;
+    }
+    SqliteWriteBatchEngine createdLane;
+    try {
+      createdLane = new SqliteWriteBatchEngine(context.database(), 5, 2);
+    } catch (Exception failure) {
+      if (closing.get()) {
+        return null;
+      }
+      throw failure;
+    }
+    return publishLane(createdLane) ? createdLane : null;
+  }
+
+  private boolean startAndPublishListener(TcpService listener) throws Exception {
+    try {
+      listener.start();
+    } catch (Exception failure) {
+      if (closing.get()) {
+        closeStep("tcp-listener-late", listener::close);
+        return false;
+      }
+      throw failure;
+    }
+    return publishListener(listener);
+  }
+
+  private void startAndPublishLauncher() throws Exception {
+    LauncherApi createdLauncher;
+    try {
+      createdLauncher = new LauncherApi(context);
+    } catch (Exception failure) {
+      if (closing.get()) {
+        return;
+      }
+      throw failure;
+    }
+    publishLauncher(createdLauncher);
+  }
+
+  private boolean startSchedulers(
       boolean buff, boolean ai, boolean auctionExpiry, long auctionExpiryIntervalSec) {
     if (buff) {
-      buffScheduler = new BuffTickScheduler(this::broadcast, null);
-      org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(buffScheduler);
-      buffScheduler.start();
+      if (closing.get()) {
+        return false;
+      }
+      BuffTickScheduler createdBuff = new BuffTickScheduler(this::broadcast, null);
+      createdBuff.start();
+      if (!publishBuffScheduler(createdBuff)) {
+        return false;
+      }
     }
     if (ai) {
-      aiScheduler = new MonsterAiScheduler(() -> MonsterAiScheduler.TargetSnapshot.NONE,
-          null, this::broadcast);
-      aiScheduler.start();
+      if (closing.get()) {
+        return false;
+      }
+      MonsterAiScheduler createdAi =
+          new MonsterAiScheduler(() -> MonsterAiScheduler.TargetSnapshot.NONE, null, this::broadcast);
+      createdAi.start();
+      if (!publishAiScheduler(createdAi)) {
+        return false;
+      }
     }
     if (auctionExpiry) {
-      auctionExpiryScheduler =
+      if (closing.get()) {
+        return false;
+      }
+      AuctionExpiryScheduler createdAuction =
           new AuctionExpiryScheduler(context.database(), auctionExpiryIntervalSec);
-      auctionExpiryScheduler.start();
+      createdAuction.start();
+      if (!publishAuctionExpiryScheduler(createdAuction)) {
+        return false;
+      }
+    }
+    if (closing.get()) {
+      return false;
     }
     long pendingTtl = TradeTransactionService.pendingTtlSec();
     long openTtl = TradeTransactionService.openTtlSec();
-    tradeExpiryScheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+    ScheduledExecutorService createdTrade = Executors.newSingleThreadScheduledExecutor(runnable -> {
       Thread thread = new Thread(runnable, "trade-expiry-sweep");
       thread.setDaemon(true);
       return thread;
     });
-    tradeExpiryScheduler.scheduleWithFixedDelay(
+    createdTrade.scheduleWithFixedDelay(
         () -> sweepStaleTrades(pendingTtl, openTtl), 30L, 30L, TimeUnit.SECONDS);
+    return publishTradeExpiryScheduler(createdTrade);
   }
 
   private void sweepStaleTrades(long pendingTtl, long openTtl) {
@@ -228,32 +332,80 @@ public final class ServerListenerRun implements AutoCloseable {
     }
   }
 
-  private boolean publishConsole(org.jfzr.admin.AdminControlPlane created) {
+  private boolean publishUnderLock(
+      Runnable assignAction, String lateStepName, ThrowingClose lateClose) {
     boolean accepted;
     synchronized (controlLifecycleLock) {
       accepted = !closing.get();
       if (accepted) {
-        console = created;
+        assignAction.run();
       }
     }
     if (!accepted) {
-      closeStep("admin-console-late", () -> closeIfPresent(created));
+      closeStep(lateStepName, lateClose);
     }
     return accepted;
   }
 
+  private boolean publishBoss(EventLoopGroup created) {
+    return publishUnderLock(
+        () -> boss = created, "netty-boss-late", () -> TcpService.shutdownGroup(created));
+  }
+
+  private boolean publishWorker(EventLoopGroup created) {
+    return publishUnderLock(
+        () -> worker = created, "netty-worker-late", () -> TcpService.shutdownGroup(created));
+  }
+
+  private boolean publishLane(SqliteWriteBatchEngine created) {
+    return publishUnderLock(
+        () -> lane = created, "sqlite-write-lane-late", () -> closeLane(created));
+  }
+
+  private boolean publishListener(TcpService created) {
+    return publishUnderLock(() -> listeners.add(created), "tcp-listener-late", created::close);
+  }
+
+  private boolean publishBuffScheduler(BuffTickScheduler created) {
+    return publishUnderLock(
+        () -> {
+          buffScheduler = created;
+          org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(created);
+        },
+        "buff-scheduler-late",
+        created::close);
+  }
+
+  private boolean publishAiScheduler(MonsterAiScheduler created) {
+    return publishUnderLock(
+        () -> aiScheduler = created, "monster-ai-scheduler-late", created::close);
+  }
+
+  private boolean publishAuctionExpiryScheduler(AuctionExpiryScheduler created) {
+    return publishUnderLock(
+        () -> auctionExpiryScheduler = created, "auction-expiry-scheduler-late", created::close);
+  }
+
+  private boolean publishTradeExpiryScheduler(ScheduledExecutorService created) {
+    return publishUnderLock(
+        () -> tradeExpiryScheduler = created,
+        "trade-expiry-scheduler-late",
+        () -> stopTradeExpiryScheduler(created));
+  }
+
+  private boolean publishLauncher(LauncherApi created) {
+    return publishUnderLock(
+        () -> launcher = created, "launcher-api-late", () -> closeIfPresent(created));
+  }
+
+  private boolean publishConsole(org.jfzr.admin.AdminControlPlane created) {
+    return publishUnderLock(
+        () -> console = created, "admin-console-late", () -> closeIfPresent(created));
+  }
+
   private boolean publishControl(LocalControl created) {
-    boolean accepted;
-    synchronized (controlLifecycleLock) {
-      accepted = !closing.get();
-      if (accepted) {
-        control = created;
-      }
-    }
-    if (!accepted) {
-      closeStep("local-control-late", () -> closeIfPresent(created));
-    }
-    return accepted;
+    return publishUnderLock(
+        () -> control = created, "local-control-late", () -> closeIfPresent(created));
   }
 
   void awaitShutdown() throws Exception {
@@ -292,35 +444,64 @@ public final class ServerListenerRun implements AutoCloseable {
     log.info("P9_HEAP {}", info);
   }
 
-  @Override
-  public void close() {
-    LocalControl activeControl;
-    org.jfzr.admin.AdminControlPlane activeConsole;
+  private ShutdownSnapshot claimShutdownSnapshot() {
     synchronized (controlLifecycleLock) {
       if (!closing.compareAndSet(false, true)) {
-        return;
+        return null;
       }
-      activeControl = control;
+      ShutdownSnapshot snapshot = new ShutdownSnapshot(
+          control,
+          console,
+          launcher,
+          List.copyOf(listeners),
+          boss,
+          worker,
+          auctionExpiryScheduler,
+          aiScheduler,
+          buffScheduler,
+          tradeExpiryScheduler,
+          lane);
       control = null;
-      activeConsole = console;
       console = null;
+      launcher = null;
+      listeners.clear();
+      boss = null;
+      worker = null;
+      auctionExpiryScheduler = null;
+      aiScheduler = null;
+      buffScheduler = null;
+      tradeExpiryScheduler = null;
+      lane = null;
+      return snapshot;
+    }
+  }
+
+  @Override
+  public void close() {
+    ShutdownSnapshot snapshot = claimShutdownSnapshot();
+    if (snapshot == null) {
+      return;
     }
     log.info("收到退出信号，正在关闭 ...");
     try {
       // 阶段 1（先停入流）：关闭本地控制、管理面、启动器 HTTP 与 TCP 监听及 Netty 事件循环。
-      closeStep("local-control", () -> closeIfPresent(activeControl));
-      closeStep("admin-console", () -> closeIfPresent(activeConsole));
-      closeStep("launcher-api", () -> closeIfPresent(launcher));
-      closeListenersAndGroups();
+      closeStep("local-control", () -> closeIfPresent(snapshot.control()));
+      closeStep("admin-console", () -> closeIfPresent(snapshot.console()));
+      closeStep("launcher-api", () -> closeIfPresent(snapshot.launcher()));
+      closeListenersAndGroups(snapshot.listeners(), snapshot.boss(), snapshot.worker());
       // 阶段 2（排空业务与停止调度器）：入流已停，安全卸载静态回调与后台调度器。
-      stopSchedulers();
+      stopSchedulers(
+          snapshot.auctionExpiryScheduler(),
+          snapshot.aiScheduler(),
+          snapshot.buffScheduler(),
+          snapshot.tradeExpiryScheduler());
       closeStep("returnee-observations", () -> {
         if (context != null) {
           context.stopReturneeExitObservations();
         }
       });
       // 阶段 3（落盘刷出与释放底层资源）：刷空批写队列、落盘守护快照、关闭数据库上下文。
-      closeStep("sqlite-write-lane", this::releaseLane);
+      closeStep("sqlite-write-lane", () -> closeLane(snapshot.lane()));
       closeStep("save-guardian", () -> closeIfPresent(guardian));
       closeStep("game-context", () -> closeIfPresent(context));
     } finally {
@@ -351,13 +532,14 @@ public final class ServerListenerRun implements AutoCloseable {
     }
   }
 
-  private void closeListenersAndGroups() {
-    for (int i = 0; i < listeners.size(); i++) {
-      TcpService listener = listeners.get(i);
+  private void closeListenersAndGroups(
+      List<TcpService> activeListeners, EventLoopGroup activeBoss, EventLoopGroup activeWorker) {
+    for (int i = 0; i < activeListeners.size(); i++) {
+      TcpService listener = activeListeners.get(i);
       closeStep("tcp-listener-" + i, listener::close);
     }
-    closeStep("netty-boss", () -> TcpService.shutdownGroup(boss));
-    closeStep("netty-worker", () -> TcpService.shutdownGroup(worker));
+    closeStep("netty-boss", () -> TcpService.shutdownGroup(activeBoss));
+    closeStep("netty-worker", () -> TcpService.shutdownGroup(activeWorker));
   }
 
   private void unregisterShutdownHook() {
@@ -372,25 +554,24 @@ public final class ServerListenerRun implements AutoCloseable {
     }
   }
 
-  private void stopSchedulers() {
+  private void stopSchedulers(
+      AuctionExpiryScheduler auction,
+      MonsterAiScheduler ai,
+      BuffTickScheduler buff,
+      ScheduledExecutorService trade) {
     closeStep("combat-report-listener", org.jfzr.handler.CombatActionRouter::clearCombatReportListener);
     closeStep("gm-notice-broadcaster", () -> org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null));
-    AuctionExpiryScheduler auction = auctionExpiryScheduler;
     if (auction != null) {
       closeStep("auction-expiry-scheduler", auction::close);
     }
-    MonsterAiScheduler ai = aiScheduler;
     if (ai != null) {
       closeStep("monster-ai-scheduler", ai::close);
     }
-    BuffTickScheduler buff = buffScheduler;
     if (buff != null) {
       closeStep("buff-scheduler", buff::close);
       closeStep("combat-reports-buff-unbind",
           () -> org.jfzr.feature.P12CombatReports.bindDefaultBuffScheduler(null));
     }
-    ScheduledExecutorService trade = tradeExpiryScheduler;
-    tradeExpiryScheduler = null;
     if (trade != null) {
       closeStep("trade-expiry-scheduler", () -> stopTradeExpiryScheduler(trade));
     }
@@ -406,8 +587,7 @@ public final class ServerListenerRun implements AutoCloseable {
     }
   }
 
-  private void releaseLane() {
-    SqliteWriteBatchEngine currentLane = lane;
+  private static void closeLane(SqliteWriteBatchEngine currentLane) {
     if (currentLane == null) {
       return;
     }
