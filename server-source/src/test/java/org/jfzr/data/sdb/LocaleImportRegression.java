@@ -238,9 +238,9 @@ public final class LocaleImportRegression {
     var names = List.of(first, first + "|" + next, first + "||" + next, first + "|" + unknown,
         "", unknown, first + "|" + next, first);
     try (var connection = database.open(); var sql = connection.createStatement()) {
-      sql.execute("CREATE TABLE locale_example (Name TEXT, Name_cn TEXT)");
+      sql.execute("CREATE TABLE locale_example (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT, Name_cn TEXT)");
       sql.execute("CREATE TABLE character_status_def (status_key TEXT, cn_name TEXT)");
-      try (var insert = connection.prepareStatement("INSERT INTO locale_example VALUES (?,?)")) {
+      try (var insert = connection.prepareStatement("INSERT INTO locale_example(Name, Name_cn) VALUES (?,?)")) {
         for (int index = 0; index < names.size(); index++) {
           insert.setString(1, names.get(index));
           insert.setString(2, index == 6 ? "user-custom" : null);

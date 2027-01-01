@@ -8,6 +8,8 @@ package org.jfzr.zenith;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import org.jfzr.data.Database;
 import org.jfzr.data.Locale;
@@ -30,6 +32,7 @@ public final class L048LocalizeSafetyTest {
     verifyCorruptedLocaleTextMissingKey(workspace.resolve("corrupted-missing-key.db"), resourceRoot);
     verifyValidEmptyLocaleTextPreserved(workspace.resolve("valid-empty-locale.db"), resourceRoot);
     verifyEnsurePresentInvalidArgs(workspace.resolve("invalid-args.db"), resourceRoot);
+    verifyRuntimeTablesNotPolluted(workspace.resolve("runtime-not-polluted.db"));
 
     System.out.println("PASS L048LocalizeSafetyTest");
   }
@@ -86,8 +89,8 @@ public final class L048LocalizeSafetyTest {
       try (Connection conn = db.open(); var stmt = conn.createStatement()) {
         stmt.execute("CREATE TABLE character_status_def (status_key TEXT)");
         stmt.execute("INSERT INTO character_status_def VALUES ('DIRECT_STAT')");
-        stmt.execute("CREATE TABLE item_demo (Name TEXT)");
-        stmt.execute("INSERT INTO item_demo VALUES ('Probe.ItemName')");
+        stmt.execute("CREATE TABLE item_demo (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT)");
+        stmt.execute("INSERT INTO item_demo VALUES (1, 'item_demo.xml', 'Probe.ItemName')");
       }
       var report = new LocalizeImporter(db).localizeAll();
       require(
@@ -104,8 +107,8 @@ public final class L048LocalizeSafetyTest {
       try (Connection conn = db.open(); var stmt = conn.createStatement()) {
         stmt.execute("CREATE TABLE character_status_def (cn_name TEXT)");
         stmt.execute("INSERT INTO character_status_def VALUES (NULL)");
-        stmt.execute("CREATE TABLE item_demo (Name TEXT)");
-        stmt.execute("INSERT INTO item_demo VALUES ('Probe.ItemName')");
+        stmt.execute("CREATE TABLE item_demo (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT)");
+        stmt.execute("INSERT INTO item_demo VALUES (1, 'item_demo.xml', 'Probe.ItemName')");
       }
       var report = new LocalizeImporter(db).localizeAll();
       require(
@@ -176,6 +179,91 @@ public final class L048LocalizeSafetyTest {
       caught = expected;
     }
     require(caught != null, "ensurePresent(" + label + ") 必须抛出 IllegalArgumentException");
+  }
+
+  private static void verifyRuntimeTablesNotPolluted(Path dbPath) throws Exception {
+    try (var db = new Database(dbPath.toString())) {
+      db.applySchema();
+      try (Connection conn = db.open(); var stmt = conn.createStatement()) {
+        stmt.execute("INSERT INTO account (login) VALUES ('probe_user')");
+        stmt.execute(
+            "INSERT INTO game_character (account_id, slot_index, name) "
+                + "VALUES (1, 0, 'Probe.ItemName')");
+        stmt.execute(
+            "INSERT INTO track2_mail (owner, milestone, title, message, sent_at, gold, item, quantity) "
+                + "VALUES (1, 1, 'Probe.ItemName', 'Probe.ItemName', 1000, 0, 'ITEM_01', 1)");
+        stmt.execute(
+            "CREATE TABLE item_detail ("
+                + "equip_id INTEGER PRIMARY KEY, item_def_id TEXT NOT NULL, "
+                + "name_key TEXT, name_cn TEXT, src_file TEXT)");
+        stmt.execute(
+            "INSERT INTO item_detail (equip_id, item_def_id, name_key, name_cn, src_file) "
+                + "VALUES (1, 'ITEM_01', 'Probe.ItemName', NULL, 'Item.xml')");
+        stmt.execute(
+            "INSERT INTO character_status_def (status_key, cn_name) VALUES ('DIRECT_STAT', NULL)");
+        stmt.execute(
+            "CREATE TABLE static_item_catalog (row_id INTEGER PRIMARY KEY, src_file TEXT, Name TEXT)");
+        stmt.execute(
+            "INSERT INTO static_item_catalog (row_id, src_file, Name) "
+                + "VALUES (1, 'Item.xml', 'Probe.ItemName')");
+      }
+
+      List<String> charColsBefore = columnsOf(db, "game_character");
+      List<String> mailColsBefore = columnsOf(db, "track2_mail");
+      List<String> itemDetailColsBefore = columnsOf(db, "item_detail");
+      List<String> statusDefColsBefore = columnsOf(db, "character_status_def");
+
+      var report = new LocalizeImporter(db).localizeAll();
+      require(
+          report.tables() == 1 && report.columns() == 1 && report.rowsFilled() == 2,
+          "应仅本地化 1 张静态目录表与 character_status_def，实际: " + report);
+      require(
+          charColsBefore.equals(columnsOf(db, "game_character")),
+          "运行时表 game_character 不应新增 *_cn 列");
+      require(
+          mailColsBefore.equals(columnsOf(db, "track2_mail")),
+          "运行时表 track2_mail 不应新增 *_cn 列");
+      require(
+          itemDetailColsBefore.equals(columnsOf(db, "item_detail")),
+          "仅含 src_file 的迁移表 item_detail 不应新增 *_cn 列");
+      require(
+          statusDefColsBefore.equals(columnsOf(db, "character_status_def")),
+          "character_status_def 不应新增 *_cn 列");
+      require(
+          "Probe.ItemName".equals(queryString(db, "SELECT name FROM game_character WHERE id = 1")),
+          "game_character.name 数据应保持不变");
+      require(
+          "Probe.ItemName".equals(queryString(db, "SELECT title FROM track2_mail WHERE id = 1"))
+              && "Probe.ItemName"
+                  .equals(queryString(db, "SELECT message FROM track2_mail WHERE id = 1")),
+          "track2_mail 文本数据应保持不变");
+      require(
+          "Probe.ItemName"
+                  .equals(queryString(db, "SELECT name_key FROM item_detail WHERE equip_id = 1"))
+              && queryString(db, "SELECT name_cn FROM item_detail WHERE equip_id = 1") == null,
+          "item_detail 数据应保持不变");
+      require(
+          "测试道具".equals(queryString(db, "SELECT Name_cn FROM static_item_catalog WHERE row_id = 1")),
+          "静态目录表应正常生成并填充 Name_cn");
+      require(
+          "直接属性"
+              .equals(
+                  queryString(
+                      db, "SELECT cn_name FROM character_status_def WHERE status_key = 'DIRECT_STAT'")),
+          "character_status_def.cn_name 应正常本地化");
+    }
+  }
+
+  private static List<String> columnsOf(Database db, String table) throws Exception {
+    var columns = new ArrayList<String>();
+    try (Connection conn = db.open();
+        var stmt = conn.createStatement();
+        var rows = stmt.executeQuery("PRAGMA table_info(\"" + table + "\")")) {
+      while (rows.next()) {
+        columns.add(rows.getString("name"));
+      }
+    }
+    return columns;
   }
 
   private static String queryString(Database db, String sql) throws Exception {
