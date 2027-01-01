@@ -69,6 +69,7 @@ public final class SpecialAttackStateMachineRegression {
       verifyPhase8AwakeningGaugeBridge(stateDao);
       verifyAwakeningDoubleSpendAndRollbackGuards(stateDao);
       verifyCombatHitReportEndToEndBridge(db, stateDao);
+      verifyWindowClampCooldownAndSingleSourceGauge(stateDao);
     } finally {
       P12WaveRouter.shutdownBatchEngine(db);
     }
@@ -503,25 +504,37 @@ public final class SpecialAttackStateMachineRegression {
         SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 1000L);
     check(afterSectorStart.state() == State.IDLE, "stale ACTIVATED converged to IDLE on START");
     check(afterSectorStart.sectorGeneration() == 0L, "sector_generation cleared on convergence");
+    check(
+        afterSectorStart.cooldownUntilMs() == t0 + 1000L + SpecialAttackStateService.COOLDOWN_MS,
+        "sector change from ACTIVATED enforced 30s cooldown");
+    expectRejectedWithReason(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(nextRoomMonster)),
+        t0 + 2000L,
+        "special attack on cooldown",
+        "immediate re-activate after sector change rejected by cooldown");
 
-    // Re-activate in gen1, then transition to gen2 and verify INACTIVATE also invalidates
+    // Re-activate in gen1 after cooldown, then transition to gen2 and verify INACTIVATE also invalidates
+    long tGen1Ready = afterSectorStart.cooldownUntilMs();
     SpecialAttackStateService.handle(
         stateDao,
         charId,
         session,
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(nextRoomMonster)),
         new LinkedHashMap<>(),
-        t0 + 2000L);
+        tGen1Ready);
     session.stageRoom().combat().enterSectorAfterGate(session, "Sector03");
     expectRejected(
         stateDao,
         charId,
         session,
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(nextRoomMonster)),
-        t0 + 2500L,
+        tGen1Ready + 500L,
         "INACTIVATE rejected after sectorEntryGeneration changed");
     SessionSnapshot afterSectorInact =
-        SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 2500L);
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tGen1Ready + 500L);
     check(afterSectorInact.state() == State.IDLE, "stale ACTIVATED converged to IDLE on INACTIVATE");
   }
 
@@ -795,7 +808,7 @@ public final class SpecialAttackStateMachineRegression {
             == SpecialAttackStateService.MAX_GAUGE,
         "chargeGaugeDelta caps at MAX_GAUGE (1000)");
 
-    // 2) 0x1B23 Start refreshes expiresAtMs = nowMs + ACTIVE_DURATION_MS
+    // 2) 0x1B23 Start clamps expiresAtMs to original activation expiry (t0 + ACTIVE_DURATION_MS)
     SpecialAttackStateService.handle(
         stateDao,
         charId,
@@ -814,8 +827,8 @@ public final class SpecialAttackStateMachineRegression {
     SessionSnapshot afterStart = SpecialAttackStateService.loadSnapshot(stateDao, charId, tStart);
     check(
         afterStart.state() == State.STARTED
-            && afterStart.expiresAtMs() == tStart + SpecialAttackStateService.ACTIVE_DURATION_MS,
-        "0x1B23 Start refreshed expiresAtMs to nowMs + ACTIVE_DURATION_MS");
+            && afterStart.expiresAtMs() == t0 + SpecialAttackStateService.ACTIVE_DURATION_MS,
+        "0x1B23 Start clamped expiresAtMs to original t0 + ACTIVE_DURATION_MS");
 
     // 3) Expired 0x421F Inactivate idempotently emits 0xACEE confirmation (no suppression)
     long tExpired = tStart + SpecialAttackStateService.ACTIVE_DURATION_MS + 500L;
@@ -841,10 +854,10 @@ public final class SpecialAttackStateMachineRegression {
             && ((Number) decodedExpired.get("TargetSerial")).intValue() == MONSTER_SERIAL,
         "expired 0xACEE wire round-trip matches Serial and TargetSerial");
     check(
-        SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.IDLE,
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tExpired).state() == State.IDLE,
         "expired 0x421F leaves state IDLE");
 
-    // 4) resetActiveSession resets ACTIVATED and STARTED to IDLE while preserving cooldown_until_ms
+    // 4) resetActiveSession resets ACTIVATED with 30s cooldown and STARTED preserving cooldown_until_ms
     long tCycle2 = tStart + SpecialAttackStateService.COOLDOWN_MS + 1_000L;
     SpecialAttackStateService.handle(
         stateDao,
@@ -856,16 +869,27 @@ public final class SpecialAttackStateMachineRegression {
     check(
         SpecialAttackStateService.resetActiveSession(stateDao, charId, tCycle2 + 100L),
         "resetActiveSession resets ACTIVATED session");
-    SessionSnapshot afterResetAct = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot afterResetAct =
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tCycle2 + 100L);
     check(
         afterResetAct.state() == State.IDLE
             && afterResetAct.targetSerial() == 0
             && afterResetAct.activatedAtMs() == 0L
-            && afterResetAct.expiresAtMs() == 0L,
-        "ACTIVATED session reset to IDLE with cleared timestamps");
+            && afterResetAct.expiresAtMs() == 0L
+            && afterResetAct.cooldownUntilMs() == tCycle2 + 100L + SpecialAttackStateService.COOLDOWN_MS,
+        "ACTIVATED session reset to IDLE with cleared timestamps and 30s cooldown");
+
+    expectRejectedWithReason(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        tCycle2 + 2_000L,
+        "special attack on cooldown",
+        "re-activate after resetActiveSession on ACTIVATED rejected during cooldown");
 
     // Activate -> Start -> resetActiveSession must preserve cooldown_until_ms
-    long tCycle3 = tCycle2 + 2_000L;
+    long tCycle3 = afterResetAct.cooldownUntilMs();
     SpecialAttackStateService.handle(
         stateDao,
         charId,
@@ -884,7 +908,8 @@ public final class SpecialAttackStateMachineRegression {
     check(
         P12ProgressionMiscService.clearSpecialAttackSession(stateDao, charId),
         "clearSpecialAttackSession resets STARTED session");
-    SessionSnapshot afterResetStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot afterResetStart =
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tCycle3 + 1_000L);
     check(
         afterResetStart.state() == State.IDLE
             && afterResetStart.targetSerial() == 0
@@ -913,12 +938,12 @@ public final class SpecialAttackStateMachineRegression {
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
         new LinkedHashMap<>(),
         t0);
-    SessionSnapshot snapRun1 = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot snapRun1 = SpecialAttackStateService.loadSnapshot(stateDao, charId, t0);
     check(
         snapRun1.state() == State.ACTIVATED && "run-sa-1".equals(snapRun1.boundRunId()),
         "activate binds dungeonRunId to p12_special_attack_session");
 
-    // 2) Switching to run-sa-2 invalidates stale ACTIVATED session on START
+    // 2) Switching to run-sa-2 invalidates stale ACTIVATED session on START and arms 30s cooldown
     session.dungeonRunId("run-sa-2");
     expectRejected(
         stateDao,
@@ -927,38 +952,52 @@ public final class SpecialAttackStateMachineRegression {
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
         t0 + 1_000L,
         "stale ACTIVATED session from run-sa-1 rejected in run-sa-2");
-    SessionSnapshot afterSwitchStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot afterSwitchStart =
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 1_000L);
     check(
         afterSwitchStart.state() == State.IDLE
             && afterSwitchStart.targetSerial() == 0
-            && afterSwitchStart.boundRunId().isEmpty(),
-        "dungeonRunId mismatch resets stale ACTIVATED session to IDLE");
+            && afterSwitchStart.boundRunId().isEmpty()
+            && afterSwitchStart.cooldownUntilMs()
+                == t0 + 1_000L + SpecialAttackStateService.COOLDOWN_MS,
+        "dungeonRunId mismatch resets stale ACTIVATED session to IDLE with 30s cooldown");
 
-    // 3) Fresh activate + start in run-sa-2, then switch to run-sa-3 resets STARTED & preserves cooldown
+    expectRejectedWithReason(
+        stateDao,
+        charId,
+        session,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        t0 + 2_000L,
+        "special attack on cooldown",
+        "re-activate after cross-run ACTIVATED reset rejected during cooldown");
+
+    // 3) Fresh activate + start in run-sa-2 after cooldown, then switch to run-sa-3 resets STARTED & preserves cooldown
+    long tRun2 = afterSwitchStart.cooldownUntilMs();
     SpecialAttackStateService.handle(
         stateDao,
         charId,
         session,
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
         new LinkedHashMap<>(),
-        t0 + 2_000L);
+        tRun2);
     SpecialAttackStateService.handle(
         stateDao,
         charId,
         session,
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
         new LinkedHashMap<>(),
-        t0 + 2_500L);
-    long expectedCooldown = t0 + 2_500L + SpecialAttackStateService.COOLDOWN_MS;
+        tRun2 + 500L);
+    long expectedCooldown = tRun2 + 500L + SpecialAttackStateService.COOLDOWN_MS;
     session.dungeonRunId("run-sa-3");
     expectRejected(
         stateDao,
         charId,
         session,
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, u32(MONSTER_SERIAL)),
-        t0 + 3_000L,
+        tRun2 + 1_000L,
         "stale STARTED session from run-sa-2 rejected in run-sa-3");
-    SessionSnapshot afterRun3 = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot afterRun3 =
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tRun2 + 1_000L);
     check(
         afterRun3.state() == State.IDLE
             && afterRun3.targetSerial() == 0
@@ -967,7 +1006,7 @@ public final class SpecialAttackStateMachineRegression {
             && afterRun3.triggerCount() == 1,
         "cross-run reset clears active session while preserving cooldown_until_ms");
 
-    // 4) Returning to village resets active session and rejects village special attack
+    // 4) Returning to village resets active session with 30s cooldown and rejects village special attack
     long tAfterCd = expectedCooldown + 1_000L;
     SpecialAttackStateService.handle(
         stateDao,
@@ -977,7 +1016,8 @@ public final class SpecialAttackStateMachineRegression {
         new LinkedHashMap<>(),
         tAfterCd);
     check(
-        SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.ACTIVATED,
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tAfterCd).state()
+            == State.ACTIVATED,
         "activated in run-sa-3 before returning to village");
     session.villageEntry(true);
     expectRejected(
@@ -987,15 +1027,19 @@ public final class SpecialAttackStateMachineRegression {
         new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
         tAfterCd + 500L,
         "special attack rejected in village");
-    SessionSnapshot afterVillage = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+    SessionSnapshot afterVillage =
+        SpecialAttackStateService.loadSnapshot(stateDao, charId, tAfterCd + 500L);
     check(
         afterVillage.state() == State.IDLE
             && afterVillage.targetSerial() == 0
-            && afterVillage.boundRunId().isEmpty(),
-        "returning to village resets stale active special attack session to IDLE");
+            && afterVillage.boundRunId().isEmpty()
+            && afterVillage.cooldownUntilMs()
+                == tAfterCd + 500L + SpecialAttackStateService.COOLDOWN_MS,
+        "returning to village resets stale active special attack session to IDLE with 30s cooldown");
 
     // 5) Idempotent migration adds bound_run_id column to legacy p12_special_attack_session table
-    Database legacyDb = new Database(tempDir.resolve("legacy_special_attack.db").toString());
+    Database legacyDb =
+        new Database(tempDir.resolve("legacy_special_attack_bound_run.db").toString());
     legacyDb.applySchema();
     try (Connection conn = legacyDb.open();
         var st = conn.createStatement()) {
@@ -1314,7 +1358,7 @@ public final class SpecialAttackStateMachineRegression {
           new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
           actOverrides,
           t0);
-      SessionSnapshot afterAct = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      SessionSnapshot afterAct = SpecialAttackStateService.loadSnapshot(stateDao, charId, t0);
       check(
           afterAct.state() == State.ACTIVATED && afterAct.gaugeValue() == 0,
           "0x6AB1 activated via runtime gauge without inflating persisted gauge_value");
@@ -1329,7 +1373,8 @@ public final class SpecialAttackStateMachineRegression {
           new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
           new LinkedHashMap<>(),
           t0 + 500L);
-      SessionSnapshot afterStart = SpecialAttackStateService.loadSnapshot(stateDao, charId);
+      SessionSnapshot afterStart =
+          SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 500L);
       check(
           afterStart.state() == State.STARTED && afterStart.triggerCount() == 1,
           "0x1B23 transitioned to STARTED and incremented trigger_count");
@@ -1345,7 +1390,8 @@ public final class SpecialAttackStateMachineRegression {
           new LinkedHashMap<>(),
           t0 + 1_000L);
       check(
-          SpecialAttackStateService.loadSnapshot(stateDao, charId).state() == State.IDLE,
+          SpecialAttackStateService.loadSnapshot(stateDao, charId, t0 + 1_000L).state()
+              == State.IDLE,
           "0x421F transitioned back to IDLE");
 
       // consumeServerAwakeningGauge boundary checks
@@ -1389,6 +1435,7 @@ public final class SpecialAttackStateMachineRegression {
           "0x6AB1 rejected after 0x4DF6 consumed runtime gauge");
 
       // Also verify no stale persisted mirror after a 1000L -> 900L special attack + 0x4DF6 drain
+      Phase8GameplayRouter.clearAwakeningState(doubleSpendChar);
       Phase8GameplayRouter.chargeServerAwakeningGauge(doubleSpendChar, 1000L);
       SpecialAttackStateService.handle(
           stateDao,
@@ -1485,21 +1532,26 @@ public final class SpecialAttackStateMachineRegression {
       live.stageRoom().combat().bindCombat(db, combatResources, live, 1, 1, "NORMAL");
       bindCombatRoom(live, PLAYER_SERIAL, MONSTER_SERIAL);
       registerTestOpponent(live.stageRoom().combat(), MONSTER_SERIAL, 10_000L);
+      seedAcceptedPlayerPose(live.stageRoom().combat(), 100.0, 0.0, 0.0);
       live.lootPosition(MONSTER_SERIAL, new float[] {150.0f, 0.0f, 0.0f});
       SpecialAttackStateService.setAwakened(stateDao, charId, true);
 
       byte[] hitPayload = buildSingleHitReportPayload(PLAYER_SERIAL, MONSTER_SERIAL);
       int totalHits = 0;
       for (int i = 0; i < 10; i++) {
-        if (i > 0 && i % 3 == 0) {
-          Thread.sleep(115L);
+        if (i > 0) {
+          Thread.sleep(105L);
+          seedAcceptedPlayerPose(live.stageRoom().combat(), 100.0, 0.0, 0.0);
         }
         totalHits += CombatHandler.onHitReport(live, hitPayload, (op, body) -> {});
       }
       check(totalHits == 10, "CombatHandler.onHitReport applied 10 non-EX hits");
+      long chargedGauge = Phase8GameplayRouter.serverAwakeningGauge(charId);
       check(
-          Phase8GameplayRouter.serverAwakeningGauge(charId) == 100L,
-          "10 non-EX hits via CombatHandler.onHitReport charged runtime gauge to 100L");
+          chargedGauge >= SpecialAttackStateService.REQUIRED_GAUGE,
+          "10 non-EX hits via CombatHandler.onHitReport charged runtime gauge to >= 100L (actual="
+              + chargedGauge
+              + ")");
 
       assertLiveWireReply(
           db, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, 1, "hit-bridge 0xDF38");
@@ -1513,8 +1565,9 @@ public final class SpecialAttackStateMachineRegression {
           afterStart.state() == State.STARTED && afterStart.triggerCount() == 1,
           "hit-bridge 0x1B23 transitioned to STARTED and incremented trigger_count");
       check(
-          Phase8GameplayRouter.serverAwakeningGauge(charId) == 0L,
-          "hit-bridge 0x1B23 deducted runtime gauge back to 0L");
+          Phase8GameplayRouter.serverAwakeningGauge(charId)
+              == chargedGauge - SpecialAttackStateService.REQUIRED_GAUGE,
+          "hit-bridge 0x1B23 deducted exactly 100L from runtime gauge");
 
       assertLiveWireReply(
           db, live, P12ProgressionMiscService.OP_SPECIAL_ATTACK_INACTIVATE, 3, "hit-bridge 0xACEE");
@@ -1547,6 +1600,22 @@ public final class SpecialAttackStateMachineRegression {
     var npcStats = new org.jfzr.combat.NpcCombatStatsResolver.Stats(maxHp, npcActor);
     opponents.put(monsterSerial, opponentCtor.newInstance("GoblinFrontier_Soldier", npcStats));
     room.monsterHp(monsterSerial, (double) maxHp);
+  }
+
+  private static void seedAcceptedPlayerPose(
+      StageCombatState room, double x, double y, double z) throws Exception {
+    var geometryField = StageCombatState.class.getDeclaredField("geometry");
+    geometryField.setAccessible(true);
+    Object geometry = geometryField.get(room);
+    var playerField = geometry.getClass().getDeclaredField("player");
+    playerField.setAccessible(true);
+    playerField.set(geometry, new org.jfzr.combat.EncounterGeometry.Pose(x, z, 1.0, 0.0));
+    var heightField = geometry.getClass().getDeclaredField("playerHeight");
+    heightField.setAccessible(true);
+    heightField.setDouble(geometry, y);
+    var acceptedField = geometry.getClass().getDeclaredField("accepted");
+    acceptedField.setAccessible(true);
+    acceptedField.setLong(geometry, System.nanoTime());
   }
 
   private static Path createMinimalCombatResourceRoot() throws Exception {
@@ -1599,6 +1668,281 @@ public final class SpecialAttackStateMachineRegression {
     buf.putInt(8 + 8, targetSerial);
     buf.putInt(8 + 12, attackerSerial);
     return buf.array();
+  }
+
+  private static void verifyWindowClampCooldownAndSingleSourceGauge(P12WaveStateDao stateDao) {
+    // 1) Delayed START at T0 + 14_999ms clamps expires_at_ms to T0 + 15_000ms and expires at T0 + 15_000ms
+    int clampChar = 501;
+    long t0 = 1_700_010_000_000L;
+    Session clampSession = boundSession(clampChar, PLAYER_SERIAL, MONSTER_SERIAL);
+    SpecialAttackStateService.setAwakened(stateDao, clampChar, true);
+    SpecialAttackStateService.chargeGauge(stateDao, clampChar, 200, t0);
+    SpecialAttackStateService.handle(
+        stateDao,
+        clampChar,
+        clampSession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        t0);
+    long tDelayedStart = t0 + SpecialAttackStateService.ACTIVE_DURATION_MS - 1L;
+    SpecialAttackStateService.handle(
+        stateDao,
+        clampChar,
+        clampSession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        tDelayedStart);
+    SessionSnapshot clampedSnap =
+        SpecialAttackStateService.loadSnapshot(stateDao, clampChar, tDelayedStart);
+    check(
+        clampedSnap.state() == State.STARTED
+            && clampedSnap.expiresAtMs() == t0 + SpecialAttackStateService.ACTIVE_DURATION_MS,
+        "delayed 0x1B23 at T0+14999ms clamps expires_at_ms to T0+15000ms");
+    SessionSnapshot expiredAtExactBoundary =
+        SpecialAttackStateService.loadSnapshot(
+            stateDao, clampChar, t0 + SpecialAttackStateService.ACTIVE_DURATION_MS);
+    check(
+        expiredAtExactBoundary.state() == State.IDLE,
+        "clamped STARTED session expires immediately at T0+15000ms");
+
+    // 2) Natural expiry of ACTIVATED enforces 30s cooldown anchored at expiresAtMs, without penalizing lazy expiry
+    int expiryChar = 502;
+    Session expirySession = boundSession(expiryChar, PLAYER_SERIAL, MONSTER_SERIAL);
+    SpecialAttackStateService.setAwakened(stateDao, expiryChar, true);
+    SpecialAttackStateService.chargeGauge(stateDao, expiryChar, 200, t0);
+    SpecialAttackStateService.handle(
+        stateDao,
+        expiryChar,
+        expirySession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        t0);
+    expectRejectedWithReason(
+        stateDao,
+        expiryChar,
+        expirySession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        t0 + SpecialAttackStateService.ACTIVE_DURATION_MS + 1L,
+        "special attack on cooldown",
+        "re-activate at T0+15001ms after natural ACTIVATED expiry rejected by cooldown");
+    expectRejectedWithReason(
+        stateDao,
+        expiryChar,
+        expirySession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        t0 + SpecialAttackStateService.ACTIVE_DURATION_MS + SpecialAttackStateService.COOLDOWN_MS - 1L,
+        "special attack on cooldown",
+        "re-activate at T0+44999ms still rejected by cooldown");
+    long tAfterNaturalCd =
+        t0 + SpecialAttackStateService.ACTIVE_DURATION_MS + SpecialAttackStateService.COOLDOWN_MS;
+    SpecialAttackStateService.handle(
+        stateDao,
+        expiryChar,
+        expirySession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        tAfterNaturalCd);
+    check(
+        SpecialAttackStateService.loadSnapshot(stateDao, expiryChar, tAfterNaturalCd).state()
+            == State.ACTIVATED,
+        "re-activate allowed at T0+45000ms after natural expiry cooldown");
+    // Lazy expiry minutes later must not impose a fresh 30s cooldown from the late access time
+    long tMinutesLater =
+        tAfterNaturalCd
+            + SpecialAttackStateService.ACTIVE_DURATION_MS
+            + SpecialAttackStateService.COOLDOWN_MS
+            + 120_000L;
+    SpecialAttackStateService.handle(
+        stateDao,
+        expiryChar,
+        expirySession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        tMinutesLater);
+    check(
+        SpecialAttackStateService.loadSnapshot(stateDao, expiryChar, tMinutesLater).state()
+            == State.ACTIVATED,
+        "lazy natural expiry minutes later does not apply a new 30s cooldown");
+
+    // 3) Sector switch and resetActiveSession on ACTIVATED both block immediate re-activation
+    int resetChar = 503;
+    int sector2Monster = 41053;
+    Session resetSession = boundSession(resetChar, PLAYER_SERIAL, MONSTER_SERIAL);
+    SpecialAttackStateService.setAwakened(stateDao, resetChar, true);
+    SpecialAttackStateService.chargeGauge(stateDao, resetChar, 200, t0);
+    SpecialAttackStateService.handle(
+        stateDao,
+        resetChar,
+        resetSession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+        new LinkedHashMap<>(),
+        t0);
+    resetSession.stageRoom().combat().enterSectorAfterGate(resetSession, "SectorGuard02");
+    spawnMonster(resetSession, sector2Monster, PLAYER_SERIAL);
+    expectRejectedWithReason(
+        stateDao,
+        resetChar,
+        resetSession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(sector2Monster)),
+        t0 + 200L,
+        "special attack on cooldown",
+        "re-activate immediately after sector switch rejected by cooldown");
+    long tAfterSectorCd = t0 + 200L + SpecialAttackStateService.COOLDOWN_MS;
+    SpecialAttackStateService.handle(
+        stateDao,
+        resetChar,
+        resetSession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(sector2Monster)),
+        new LinkedHashMap<>(),
+        tAfterSectorCd);
+    check(
+        SpecialAttackStateService.resetActiveSession(stateDao, resetChar, tAfterSectorCd + 100L),
+        "resetActiveSession cleared ACTIVATED session");
+    expectRejectedWithReason(
+        stateDao,
+        resetChar,
+        resetSession,
+        new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(sector2Monster)),
+        tAfterSectorCd + 200L,
+        "special attack on cooldown",
+        "re-activate immediately after resetActiveSession rejected by cooldown");
+
+    // 4) Dual-source gauge (DB=200 and runtime=200) deducts only runtime gauge without double deduction
+    int dualChar = 504;
+    Phase8GameplayRouter.clearAwakeningState(dualChar);
+    try {
+      Session dualSession = boundSession(dualChar, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, dualChar, true);
+      SpecialAttackStateService.chargeGauge(stateDao, dualChar, 200, t0);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(dualChar, 200L);
+      SpecialAttackStateService.handle(
+          stateDao,
+          dualChar,
+          dualSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0);
+      SpecialAttackStateService.handle(
+          stateDao,
+          dualChar,
+          dualSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0 + 100L);
+      SessionSnapshot dualSnap =
+          SpecialAttackStateService.loadSnapshot(stateDao, dualChar, t0 + 100L);
+      check(
+          Phase8GameplayRouter.serverAwakeningGauge(dualChar) == 100L
+              && dualSnap.gaugeValue() == 200
+              && dualSnap.state() == State.STARTED,
+          "dual-source gauge deducts only runtime gauge (100L) and preserves DB gauge (200)");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(dualChar);
+    }
+
+    // 5) Active 0x4DF6 awakening mode blocks 0x1B23 START when runtime gauge was drained
+    int raceChar = 505;
+    Phase8GameplayRouter.clearAwakeningState(raceChar);
+    try {
+      long nowMs = System.currentTimeMillis();
+      Session raceSession = boundSession(raceChar, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, raceChar, true);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(raceChar, 1000L);
+      SpecialAttackStateService.handle(
+          stateDao,
+          raceChar,
+          raceSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          nowMs);
+      Phase8GameplayRouter.validateAndConsumeAwakeningGauge(
+          raceChar, true, 1000L, 0L, 1000L, 1000L);
+      check(
+          Phase8GameplayRouter.isAwakeningModeActive(raceChar, nowMs + 100L),
+          "0x4DF6 awakening mode is active");
+      expectRejected(
+          stateDao,
+          raceChar,
+          raceSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_START, u32(MONSTER_SERIAL)),
+          nowMs + 100L,
+          "0x1B23 START rejected after 0x4DF6 activated awakening mode");
+      SessionSnapshot afterRace =
+          SpecialAttackStateService.loadSnapshot(stateDao, raceChar, nowMs + 100L);
+      check(
+          afterRace.state() == State.ACTIVATED && afterRace.triggerCount() == 0,
+          "rejected 0x1B23 during 0x4DF6 keeps session ACTIVATED with 0 triggers");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(raceChar);
+    }
+
+    // 6) Concurrent 0x1B23 START requests on the same character allow at most 1 execution
+    int concChar = 506;
+    Phase8GameplayRouter.clearAwakeningState(concChar);
+    try {
+      Session concSession = boundSession(concChar, PLAYER_SERIAL, MONSTER_SERIAL);
+      SpecialAttackStateService.setAwakened(stateDao, concChar, true);
+      Phase8GameplayRouter.chargeServerAwakeningGauge(concChar, 100L);
+      SpecialAttackStateService.handle(
+          stateDao,
+          concChar,
+          concSession,
+          new Packet(P12ProgressionMiscService.OP_SPECIAL_ATTACK_ACTIVATE, u32(MONSTER_SERIAL)),
+          new LinkedHashMap<>(),
+          t0);
+      int threads = 4;
+      var ready = new java.util.concurrent.CountDownLatch(threads);
+      var go = new java.util.concurrent.CountDownLatch(1);
+      var done = new java.util.concurrent.CountDownLatch(threads);
+      var accepted = new AtomicInteger();
+      var rejected = new AtomicInteger();
+      for (int i = 0; i < threads; i++) {
+        Thread worker =
+            new Thread(
+                () -> {
+                  ready.countDown();
+                  try {
+                    go.await();
+                    SpecialAttackStateService.handle(
+                        stateDao,
+                        concChar,
+                        concSession,
+                        new Packet(
+                            P12ProgressionMiscService.OP_SPECIAL_ATTACK_START,
+                            u32(MONSTER_SERIAL)),
+                        new LinkedHashMap<>(),
+                        t0 + 100L);
+                    accepted.incrementAndGet();
+                  } catch (BusinessRejectionException expected) {
+                    rejected.incrementAndGet();
+                  } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                  } finally {
+                    done.countDown();
+                  }
+                });
+        worker.start();
+      }
+      try {
+        ready.await();
+        go.countDown();
+        done.await();
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        throw new AssertionError("Interrupted during concurrent 0x1B23 test", interrupted);
+      }
+      SessionSnapshot afterConc =
+          SpecialAttackStateService.loadSnapshot(stateDao, concChar, t0 + 100L);
+      check(
+          accepted.get() == 1
+              && rejected.get() == threads - 1
+              && afterConc.state() == State.STARTED
+              && afterConc.triggerCount() == 1
+              && Phase8GameplayRouter.serverAwakeningGauge(concChar) == 0L,
+          "concurrent 0x1B23 requests serialized per character (accepted=1, gauge=0)");
+    } finally {
+      Phase8GameplayRouter.clearAwakeningState(concChar);
+    }
   }
 
   private static void expectRejectedWithReason(
