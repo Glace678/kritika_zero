@@ -421,56 +421,6 @@ public final class PartyRuntimeService implements AutoCloseable {
     };
   }
 
-  private static int resolveMaxUnlockedMazeStep(GameContext ctx, Session session) {
-    if (ctx == null || session == null || session.characterId() <= 0) {
-      return 0;
-    }
-    int persisted = readPersistedMazeUnlockedStep(ctx.database(), session.characterId());
-    if (persisted > 0) {
-      return persisted;
-    }
-    StageReferences.Maze maze = extractMaze(ctx);
-    if (maze == null || maze.steps().isEmpty()) {
-      return 0;
-    }
-    int baseStep = maze.rules().baseClearStep();
-    if (baseStep > 0 && maze.steps().contains(baseStep)) {
-      return baseStep;
-    }
-    return maze.steps().stream().mapToInt(Integer::intValue).min().orElse(0);
-  }
-
-  private static int readPersistedMazeUnlockedStep(Database db, long characterId) {
-    if (db == null || characterId <= 0) {
-      return 0;
-    }
-    String sql =
-        "SELECT state_key, level_value FROM p12_progression_state WHERE character_id=? "
-            + "AND state_key IN ('parallel_maze_unlocked_step','parallel_maze_max_step',"
-            + "'parallel_maze_max_clear_step')";
-    try (Connection conn = db.open()) {
-      if (!TradeModels.tableExists(conn, "p12_progression_state")) {
-        return 0;
-      }
-      int best = 0;
-      try (PreparedStatement ps = conn.prepareStatement(sql)) {
-        ps.setLong(1, characterId);
-        try (ResultSet rs = ps.executeQuery()) {
-          while (rs.next()) {
-            String key = rs.getString(1);
-            int val = Math.max(0, rs.getInt(2));
-            int unlocked = "parallel_maze_max_clear_step".equals(key) ? val + 1 : val;
-            best = Math.max(best, unlocked);
-          }
-        }
-      }
-      return best;
-    } catch (SQLException | RuntimeException ex) {
-      log.warn("[party-maze] unlocked step lookup failed char={}: {}", characterId, ex.getMessage());
-      return 0;
-    }
-  }
-
   private static MemberEntryValidator buildDefaultEntryValidator(GameContext ctx) {
     if (ctx == null) {
       return null;
@@ -2326,7 +2276,9 @@ public final class PartyRuntimeService implements AutoCloseable {
             p.title = title == null ? "" : title;
             p.region = region == null ? "" : region;
             p.stageHash = stageHash;
-            if (resolvedStageId != null) {
+            if (stageHash == 0) {
+              p.stageId = "";
+            } else if (resolvedStageId != null) {
               p.stageId = resolvedStageId;
             }
             p.difficulty = difficulty;
