@@ -22,6 +22,7 @@ public final class L128EquilibriumRedTeamTest_PR1465 {
         testInfeasibleFiniteTerminal();
         testUnboundedFiniteTerminal();
         testSmallScaleInfeasibleAndFeasible();
+        testExtremeAndMixedRowScaling();
         testBealeDegenerateCycling();
         testNonFiniteInputRejection();
         testNullInputRejection();
@@ -93,6 +94,78 @@ public final class L128EquilibriumRedTeamTest_PR1465 {
         assertAllFieldsFinite(tinyObjective, "小尺度目标终态");
         check(Math.abs(tinyObjective.primal()[0] - 1.0) <= 1e-12,
             "小尺度目标应推进至 x=1，实际=" + tinyObjective.primal()[0]);
+    }
+
+    private static void testExtremeAndMixedRowScaling() {
+        RevisedSimplex.Solution tinyCoeffFeasible = RevisedSimplex.maximize(
+            new double[][]{{1e-13}, {-1e-13}},
+            new double[]{2e-13, -1e-13},
+            new double[]{1.0});
+        check(tinyCoeffFeasible.status() == RevisedSimplex.Status.OPTIMAL,
+            "1e-13 极小系数可行 LP 应返回 OPTIMAL");
+        assertAllFieldsFinite(tinyCoeffFeasible, "1e-13 极小系数可行终态");
+        check(Math.abs(tinyCoeffFeasible.objective() - 2.0) <= 1e-10,
+            "1e-13 极小系数可行 LP 最优目标应为 2.0，实际=" + tinyCoeffFeasible.objective());
+        check(Math.abs(tinyCoeffFeasible.dual()[0] - 1e13) <= 1e3,
+            "1e-13 极小系数可行 LP 原始单位对偶应还原至 1e13，实际=" + tinyCoeffFeasible.dual()[0]);
+        check(tinyCoeffFeasible.kkt() < 1e-10,
+            "1e-13 极小系数可行 LP KKT 残差应 < 1e-10，实际=" + tinyCoeffFeasible.kkt());
+
+        RevisedSimplex.Solution hugeCoeffFeasible = RevisedSimplex.maximize(
+            new double[][]{{1e13}, {-1e13}},
+            new double[]{2e13, -1e13},
+            new double[]{1.0});
+        check(hugeCoeffFeasible.status() == RevisedSimplex.Status.OPTIMAL,
+            "1e13 极大系数可行 LP 应返回 OPTIMAL");
+        assertAllFieldsFinite(hugeCoeffFeasible, "1e13 极大系数可行终态");
+        check(Math.abs(hugeCoeffFeasible.objective() - 2.0) <= 1e-10,
+            "1e13 极大系数可行 LP 最优目标应为 2.0，实际=" + hugeCoeffFeasible.objective());
+        check(Math.abs(hugeCoeffFeasible.dual()[0] - 1e-13) <= 1e-22,
+            "1e13 极大系数可行 LP 原始单位对偶应还原至 1e-13，实际=" + hugeCoeffFeasible.dual()[0]);
+        check(hugeCoeffFeasible.kkt() < 1e-10,
+            "1e13 极大系数可行 LP KKT 残差应 < 1e-10，实际=" + hugeCoeffFeasible.kkt());
+
+        RevisedSimplex.Solution hugeCoeffInfeasible = RevisedSimplex.maximize(
+            new double[][]{{1e13}, {-1e13}},
+            new double[]{1e13, -2e13},
+            new double[]{1.0});
+        check(hugeCoeffInfeasible.status() == RevisedSimplex.Status.INFEASIBLE,
+            "1e13 极大系数冲突 LP 必须返回 INFEASIBLE");
+        assertAllFieldsFinite(hugeCoeffInfeasible, "1e13 极大系数不可行终态");
+
+        RevisedSimplex.Solution mixedFeasible = RevisedSimplex.maximize(
+            new double[][]{{1e6, 0.0}, {0.0, 1e-7}, {1e6, 1e6}},
+            new double[]{2e6, 3e-7, 4e6},
+            new double[]{1.0, 2.0});
+        check(mixedFeasible.status() == RevisedSimplex.Status.OPTIMAL,
+            "1e6 与 1e-7 混尺度可行 LP 应返回 OPTIMAL");
+        assertAllFieldsFinite(mixedFeasible, "1e6/1e-7 混尺度可行终态");
+        check(Math.abs(mixedFeasible.objective() - 7.0) <= 1e-10,
+            "1e6/1e-7 混尺度可行 LP 最优目标应为 7.0，实际=" + mixedFeasible.objective());
+        check(mixedFeasible.kkt() < 1e-10,
+            "1e6/1e-7 混尺度可行 LP KKT 残差应 < 1e-10，实际=" + mixedFeasible.kkt());
+
+        RevisedSimplex.Solution mixedInfeasible = RevisedSimplex.maximize(
+            new double[][]{{1e6}, {-1e-7}},
+            new double[]{1e6, -2e-7},
+            new double[]{1.0});
+        check(mixedInfeasible.status() == RevisedSimplex.Status.INFEASIBLE,
+            "1e6 与 1e-7 混尺度冲突 LP 必须返回 INFEASIBLE");
+        assertAllFieldsFinite(mixedInfeasible, "1e6/1e-7 混尺度不可行终态");
+
+        RevisedSimplex.Solution zeroRowInfeasible = RevisedSimplex.maximize(
+            new double[][]{{0.0}, {1.0}},
+            new double[]{-1.0, 2.0},
+            new double[]{1.0});
+        check(zeroRowInfeasible.status() == RevisedSimplex.Status.INFEASIBLE,
+            "全零行冲突 0 <= -1 必须返回 INFEASIBLE");
+        assertAllFieldsFinite(zeroRowInfeasible, "全零行不可行终态");
+
+        fails(ArithmeticException.class, () -> RevisedSimplex.maximize(
+            new double[][]{{1e-300}},
+            new double[]{1e300},
+            new double[]{1.0}),
+            "缩放后 RHS 溢出为 Infinity 时必须抛出 ArithmeticException");
     }
 
     private static void testBealeDegenerateCycling() {

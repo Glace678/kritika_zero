@@ -24,6 +24,7 @@ public final class EquilibriumNanGuardRegression {
     public static void main(String[] arguments) {
         testDenseLuNonFiniteGuards();
         testRevisedSimplexIllConditionedRejection();
+        testRevisedSimplexExtremeScaleNormalization();
         testEconomyPlanBandAndDecodeGates();
         testEconomyPlanCertificateAndTailGates();
         testEconomyWorkbenchFailClosedGates();
@@ -63,6 +64,77 @@ public final class EquilibriumNanGuardRegression {
         check(wellConditioned.status() == RevisedSimplex.Status.OPTIMAL, "良态 LP 应返回 OPTIMAL");
         check(Double.isFinite(wellConditioned.kkt()) && wellConditioned.kkt() < 1e-10,
             "良态 LP 证书必须有限且满足 KKT 阈值");
+    }
+
+    private static void testRevisedSimplexExtremeScaleNormalization() {
+        RevisedSimplex.Solution tinyFeasible = RevisedSimplex.maximize(
+            new double[][]{{1e-13}, {-1e-13}},
+            new double[]{2e-13, -1e-13},
+            new double[]{1.0});
+        check(tinyFeasible.status() == RevisedSimplex.Status.OPTIMAL, "1e-13 极小系数可行 LP 应返回 OPTIMAL");
+        check(Math.abs(tinyFeasible.objective() - 2.0) <= 1e-10,
+            "1e-13 极小系数可行 LP 最优目标应为 2.0，实际=" + tinyFeasible.objective());
+        check(Double.isFinite(tinyFeasible.kkt()) && tinyFeasible.kkt() < 1e-10,
+            "1e-13 极小系数可行 LP 原始单位 KKT 残差应有限且收敛，实际=" + tinyFeasible.kkt());
+
+        RevisedSimplex.Solution tinyInfeasible = RevisedSimplex.maximize(
+            new double[][]{{1e-13}, {-1e-13}},
+            new double[]{1e-13, -2e-13},
+            new double[]{1.0});
+        check(tinyInfeasible.status() == RevisedSimplex.Status.INFEASIBLE, "1e-13 极小系数冲突 LP 应返回 INFEASIBLE");
+
+        RevisedSimplex.Solution hugeFeasible = RevisedSimplex.maximize(
+            new double[][]{{1e13}, {-1e13}},
+            new double[]{2e13, -1e13},
+            new double[]{1.0});
+        check(hugeFeasible.status() == RevisedSimplex.Status.OPTIMAL, "1e13 极大系数可行 LP 应返回 OPTIMAL");
+        check(Math.abs(hugeFeasible.objective() - 2.0) <= 1e-10,
+            "1e13 极大系数可行 LP 最优目标应为 2.0，实际=" + hugeFeasible.objective());
+        check(Double.isFinite(hugeFeasible.kkt()) && hugeFeasible.kkt() < 1e-10,
+            "1e13 极大系数可行 LP 原始单位 KKT 残差应有限且收敛，实际=" + hugeFeasible.kkt());
+
+        RevisedSimplex.Solution hugeInfeasible = RevisedSimplex.maximize(
+            new double[][]{{1e13}, {-1e13}},
+            new double[]{1e13, -2e13},
+            new double[]{1.0});
+        check(hugeInfeasible.status() == RevisedSimplex.Status.INFEASIBLE, "1e13 极大系数冲突 LP 应返回 INFEASIBLE");
+
+        RevisedSimplex.Solution mixedFeasible = RevisedSimplex.maximize(
+            new double[][]{{1e6, 1e6}, {-1e-7, -1e-7}},
+            new double[]{2e6, -1e-7},
+            new double[]{1.0, 2.0});
+        check(mixedFeasible.status() == RevisedSimplex.Status.OPTIMAL, "1e6/1e-7 混尺度可行 LP 应返回 OPTIMAL");
+        check(Math.abs(mixedFeasible.objective() - 4.0) <= 1e-10,
+            "1e6/1e-7 混尺度可行 LP 最优目标应为 4.0，实际=" + mixedFeasible.objective());
+        check(Double.isFinite(mixedFeasible.kkt()) && mixedFeasible.kkt() < 1e-10,
+            "1e6/1e-7 混尺度可行 LP 原始单位 KKT 残差应有限且收敛，实际=" + mixedFeasible.kkt());
+
+        RevisedSimplex.Solution mixedInfeasible = RevisedSimplex.maximize(
+            new double[][]{{1e6}, {-1e-7}},
+            new double[]{1e6, -2e-7},
+            new double[]{1.0});
+        check(mixedInfeasible.status() == RevisedSimplex.Status.INFEASIBLE, "1e6/1e-7 混尺度冲突 LP 应返回 INFEASIBLE");
+
+        RevisedSimplex.Solution zeroRowFeasible = RevisedSimplex.maximize(
+            new double[][]{{0.0}, {1.0}},
+            new double[]{1.0, 2.0},
+            new double[]{1.0});
+        check(zeroRowFeasible.status() == RevisedSimplex.Status.OPTIMAL
+            && Math.abs(zeroRowFeasible.objective() - 2.0) <= 1e-10,
+            "全零约束行 0 <= 1 应保持可行并返回最优值 2.0");
+
+        RevisedSimplex.Solution zeroRowInfeasible = RevisedSimplex.maximize(
+            new double[][]{{0.0}, {1.0}},
+            new double[]{-1.0, 2.0},
+            new double[]{1.0});
+        check(zeroRowInfeasible.status() == RevisedSimplex.Status.INFEASIBLE,
+            "全零约束行 0 <= -1 必须稳定判定为 INFEASIBLE");
+
+        fails(ArithmeticException.class, () -> RevisedSimplex.maximize(
+            new double[][]{{1e-300}},
+            new double[]{1e300},
+            new double[]{1.0}),
+            "rhs / rowScale 溢出为 Infinity 时必须抛出 ArithmeticException");
     }
 
     private static void testEconomyPlanBandAndDecodeGates() {

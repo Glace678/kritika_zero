@@ -42,8 +42,8 @@ public final class RevisedSimplex {
         }
     }
 
-    private record StandardForm(double[][] matrix, double[] rhs, double[] signs, int[] basis,
-                                int ordinaryColumns) {
+    private record StandardForm(double[][] matrix, double[] rhs, double[] signs, double[] rowScales,
+                                int[] basis, int ordinaryColumns) {
     }
 
     private record BasisState(DenseLu factor, double[] values, double[] dual) {
@@ -98,6 +98,7 @@ public final class RevisedSimplex {
         }
         double[][] standardMatrix = new double[rows][ordinaryColumns + artificialCount];
         double[] signs = new double[rows];
+        double[] rowScales = new double[rows];
         double[] positiveRhs = new double[rows];
         int[] basis = new int[rows];
         int nextArtificialColumn = ordinaryColumns;
@@ -106,23 +107,43 @@ public final class RevisedSimplex {
                 throw new IllegalArgumentException("Wrong matrix row width");
             }
             requireFinite(matrix[row]);
-            signs[row] = 1.0;
-            if (rhs[row] < 0) {
-                signs[row] = -1.0;
-            }
-            positiveRhs[row] = signs[row] * rhs[row];
-            for (int column = 0; column < originalColumns; column++) {
-                standardMatrix[row][column] = signs[row] * matrix[row][column];
-            }
-            int slackColumn = originalColumns + row;
-            standardMatrix[row][slackColumn] = signs[row];
-            basis[row] = slackColumn;
+            signs[row] = rhs[row] < 0 ? -1.0 : 1.0;
+            rowScales[row] = rowInfinityNorm(matrix[row]);
+            populateScaledRow(standardMatrix[row], matrix[row], rhs[row], signs[row], rowScales[row],
+                positiveRhs, row, originalColumns);
+            basis[row] = originalColumns + row;
             if (rhs[row] < 0) {
                 standardMatrix[row][nextArtificialColumn] = 1.0;
                 basis[row] = nextArtificialColumn++;
             }
         }
-        return new StandardForm(standardMatrix, positiveRhs, signs, basis, ordinaryColumns);
+        return new StandardForm(standardMatrix, positiveRhs, signs, rowScales, basis, ordinaryColumns);
+    }
+
+    private static double rowInfinityNorm(double[] row) {
+        double max = 0.0;
+        for (double value : row) {
+            max = Math.max(max, Math.abs(value));
+        }
+        return max > 0.0 ? max : 1.0;
+    }
+
+    private static void populateScaledRow(double[] standardRow, double[] originalRow, double bound,
+                                          double sign, double rowScale, double[] positiveRhs,
+                                          int row, int originalColumns) {
+        double scaledRhs = (sign * bound) / rowScale;
+        if (!Double.isFinite(scaledRhs)) {
+            throw new ArithmeticException("Non-finite scaled RHS");
+        }
+        positiveRhs[row] = scaledRhs;
+        for (int column = 0; column < originalColumns; column++) {
+            double scaledEntry = (sign * originalRow[column]) / rowScale;
+            if (!Double.isFinite(scaledEntry)) {
+                throw new ArithmeticException("Non-finite scaled constraint coefficient");
+            }
+            standardRow[column] = scaledEntry;
+        }
+        standardRow[originalColumns + row] = sign;
     }
 
     private static void requireFinite(double[] values) {
@@ -182,6 +203,7 @@ public final class RevisedSimplex {
 
     private static int entering(StandardForm form, double[] cost, double[] dual, int enteringLimit) {
         boolean[] basic = membership(form, cost.length);
+        double dualScale = maxAbs(dual);
         for (int column = 0; column < enteringLimit; column++) {
             if (basic[column]) {
                 continue;
@@ -191,7 +213,8 @@ public final class RevisedSimplex {
             if (!Double.isFinite(reducedCost)) {
                 throw new ArithmeticException("Non-finite reduced cost");
             }
-            double reducedCostScale = Math.max(Math.abs(cost[column]), absDot(dual, columnValues));
+            double columnScale = Math.max(absDot(dual, columnValues), dualScale * maxAbs(columnValues));
+            double reducedCostScale = Math.max(Math.abs(cost[column]), columnScale);
             if (reducedCost > scaledTolerance(reducedCostScale)) {
                 return column;
             }
@@ -306,7 +329,7 @@ public final class RevisedSimplex {
             if (variable < primal.length) {
                 primal[variable] = result.state().values()[row];
             }
-            dual[row] *= form.signs()[row];
+            dual[row] = (form.signs()[row] * dual[row]) / form.rowScales()[row];
         }
         double primalResidual = 0;
         double dualResidual = 0;
