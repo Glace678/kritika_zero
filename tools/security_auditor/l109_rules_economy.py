@@ -51,12 +51,12 @@ def scan_java_file(
 ) -> list[dict[str, Any]]:
     file_path = Path(path)
     raw = source_bytes if source_bytes is not None else file_path.read_bytes()
-    parser = _utils.load_java_parser()
-    tree = parser.parse(raw)
+    require_ts = bool(config and config.get("require_tree_sitter"))
+    root_node = _utils.parse_java_root(raw, require_tree_sitter=require_ts)
     source_lines = raw.decode("utf-8", errors="replace").splitlines()
     enabled = _enabled_rules(config)
     display_path = str(file_path).replace("\\", "/")
-    contexts = _utils.build_method_contexts(tree.root_node, raw)
+    contexts = _utils.build_method_contexts(root_node, raw)
     findings: list[dict[str, Any]] = []
     if "AC-001" in enabled:
         findings.extend(_ac001.scan_ac001(contexts, raw, source_lines, display_path))
@@ -83,7 +83,8 @@ def scan_paths(
     paths: Iterable[str | Path],
     config: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    _utils.load_java_parser()
+    require_ts = bool(config and config.get("require_tree_sitter"))
+    _utils.load_java_parser(require_tree_sitter=require_ts)
     files = _collect_java_files(paths)
     findings: list[dict[str, Any]] = []
     for java_file in files:

@@ -63,13 +63,15 @@ def rules_by_id() -> dict[str, dict[str, Any]]:
 
 
 @functools.cache
-def load_java_parser():
+def load_java_parser(require_tree_sitter: bool = True):
     tools_str = str(TOOLS_DIR)
     if tools_str not in sys.path:
         sys.path.insert(0, tools_str)
     try:
         import readability_ast
     except ModuleNotFoundError as exc:
+        if not require_tree_sitter:
+            return None
         raise RuntimeError(
             "Missing tree-sitter dependency required by L109 AST auditor "
             f"({exc}). Install pinned dependencies first: "
@@ -78,11 +80,33 @@ def load_java_parser():
     try:
         return readability_ast.grammar("java")
     except ModuleNotFoundError as exc:
+        if not require_tree_sitter:
+            return None
         raise RuntimeError(
             "Missing tree-sitter-java grammar required by L109 AST auditor "
             f"({exc}). Install pinned dependencies first: "
             "pip install -r tools/readability-requirements.txt"
         ) from exc
+
+
+def _load_fallback_parser():
+    if "l109_ast_fallback" in sys.modules:
+        return sys.modules["l109_ast_fallback"]
+    path = AUDITOR_DIR / "l109_ast_fallback.py"
+    spec = importlib.util.spec_from_file_location("l109_ast_fallback", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load L109 fallback parser: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["l109_ast_fallback"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def parse_java_root(source_bytes: bytes, require_tree_sitter: bool = False):
+    parser = load_java_parser(require_tree_sitter=require_tree_sitter)
+    if parser is not None:
+        return parser.parse(source_bytes).root_node
+    return _load_fallback_parser().parse_java_fallback(source_bytes)
 
 
 def to_snake(name: str) -> str:

@@ -6,8 +6,10 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -33,12 +35,13 @@ class TestL109Ac004SqlRules(unittest.TestCase):
 
     def test_pos_value_concat_tier1_error(self) -> None:
         findings = self._scan_fixture("L109_ac004_pos_value_concat.java")
+        _, expected_backend = sql_rules.get_java_parser()
         self.assertEqual(len(findings), 2, f"Expected 2 Tier 1 findings, got: {findings}")
         for f in findings:
             self.assertEqual(f["rule_id"], "AC-004")
             self.assertEqual(f["tier"], "tier1")
             self.assertEqual(f["severity"], "error")
-            self.assertEqual(f["parser_backend"], "tree_sitter")
+            self.assertEqual(f["parser_backend"], expected_backend)
         lines = [(f["start_line"], f["end_line"]) for f in findings]
         self.assertIn((13, 18), lines)
         self.assertIn((26, 26), lines)
@@ -122,15 +125,23 @@ class TestL109Ac004SqlRules(unittest.TestCase):
         sup_cfg["pragma_policy"]["mode"] = "suppress"
         self.assertEqual(sql_rules.scan_java_file("PragmaDemo.java", sample, sup_cfg), [])
 
+    def _stage_ac004_fixtures(self, target_dir: Path) -> None:
+        for src in sorted(_FIXTURES_DIR.glob("L109_ac004_*.java")):
+            shutil.copy2(src, target_dir / src.name)
+
     def test_sarif_2_1_0_schema_structure(self) -> None:
-        findings = sql_rules.scan_directory(_FIXTURES_DIR, self.config)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            self._stage_ac004_fixtures(tmp_dir)
+            findings = sql_rules.scan_directory(tmp_dir, self.config)
         self.assertEqual(len(findings), 6)
-        sarif = sql_rules.to_sarif(findings, self.config, parser_backend="tree_sitter")
+        _, active_backend = sql_rules.get_java_parser()
+        sarif = sql_rules.to_sarif(findings, self.config, parser_backend=active_backend)
         self.assertEqual(sarif["version"], "2.1.0")
         self.assertIn("sarif-2.1.0", sarif["$schema"])
         self.assertEqual(len(sarif["runs"]), 1)
         run = sarif["runs"][0]
-        self.assertEqual(run["properties"]["parser_backend"], "tree_sitter")
+        self.assertEqual(run["properties"]["parser_backend"], active_backend)
         self.assertEqual(run["tool"]["driver"]["rules"][0]["id"], "AC-004")
         self.assertEqual(len(run["results"]), 6)
         for res in run["results"]:
@@ -147,34 +158,78 @@ class TestL109Ac004SqlRules(unittest.TestCase):
         for h in pos_hits:
             self.assertEqual(h["parser_backend"], "stdlib_fallback")
             self.assertEqual(h["severity"], "error")
+        dyn_hits = self._scan_fixture("L109_ac004_pos_dynamic_column.java", fb_cfg)
+        self.assertEqual(len(dyn_hits), 2)
+        self.assertEqual({h["start_line"] for h in dyn_hits}, {12, 23})
+        for h in dyn_hits:
+            self.assertEqual(h["parser_backend"], "stdlib_fallback")
+            self.assertEqual(h["tier"], "tier2")
+            self.assertEqual(h["severity"], "warning")
         neg_hits = self._scan_fixture("L109_ac004_neg_allowlist_and_executor.java", fb_cfg)
         self.assertEqual(neg_hits, [])
 
+    def test_stdlib_fallback_local_var_reassignment_and_shadowing(self) -> None:
+        fb_cfg = copy.deepcopy(self.config)
+        fb_cfg["_force_backend"] = "stdlib_fallback"
+        sample = b"""
+        import java.sql.*;
+        import java.util.Set;
+        class LocalSqlShadowDemo {
+          static void firstUnsafe(Connection conn, String col) throws Exception {
+            String sql = "SELECT " + col + " FROM t WHERE id=?";
+            conn.prepareStatement(sql);
+          }
+          static void secondSafeSameVarName(Connection conn) throws Exception {
+            String sql = "SELECT id FROM t WHERE id=?";
+            conn.prepareStatement(sql);
+          }
+          static void reassignedToSafe(Connection conn, String col) throws Exception {
+            String sql = "SELECT " + col + " FROM t";
+            sql = "SELECT id FROM t WHERE id=?";
+            conn.prepareStatement(sql);
+          }
+          static void allowlistedLocal(Connection conn, String field) throws Exception {
+            if (!Set.of("gold", "dia").contains(field)) {
+              throw new IllegalArgumentException("bad");
+            }
+            String sql = "SELECT " + field + " FROM wallet WHERE id=?";
+            conn.prepareStatement(sql);
+          }
+        }
+        """
+        hits = sql_rules.scan_java_file("LocalSqlShadowDemo.java", sample, fb_cfg)
+        self.assertEqual(len(hits), 1, f"Expected only firstUnsafe to trigger, got: {hits}")
+        self.assertEqual(hits[0]["start_line"], 7)
+        self.assertEqual(hits[0]["tier"], "tier2")
+
     def test_cli_json_and_sarif_output(self) -> None:
-        for fmt in ("json", "sarif"):
-            proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(_THIS_DIR / "l109_rules_sql.py"),
-                    "--root",
-                    str(_FIXTURES_DIR),
-                    "--config",
-                    str(_CONFIG_PATH),
-                    "--format",
-                    fmt,
-                ],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            payload = json.loads(proc.stdout)
-            if fmt == "json":
-                self.assertEqual(payload["rule_id"], "AC-004")
-                self.assertEqual(payload["total_findings"], 6)
-                self.assertEqual(payload["summary"], {"error": 4, "warning": 2, "note": 0})
-            else:
-                self.assertEqual(payload["version"], "2.1.0")
-                self.assertEqual(len(payload["runs"][0]["results"]), 6)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            self._stage_ac004_fixtures(tmp_dir)
+            for fmt in ("json", "sarif"):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(_THIS_DIR / "l109_rules_sql.py"),
+                        "--root",
+                        str(tmp_dir),
+                        "--config",
+                        str(_CONFIG_PATH),
+                        "--format",
+                        fmt,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                payload = json.loads(proc.stdout)
+                if fmt == "json":
+                    self.assertEqual(payload["rule_id"], "AC-004")
+                    self.assertEqual(payload["total_findings"], 6)
+                    self.assertEqual(payload["summary"], {"error": 4, "warning": 2, "note": 0})
+                else:
+                    self.assertEqual(payload["version"], "2.1.0")
+                    self.assertEqual(len(payload["runs"][0]["results"]), 6)
 
 
 if __name__ == "__main__":
