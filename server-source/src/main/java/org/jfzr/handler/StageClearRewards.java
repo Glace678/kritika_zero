@@ -83,6 +83,14 @@ final class StageClearRewards {
     var result = commitStageClear(game, character.id(), runId, stageId,
         resolveDifficultyName(game, session.dungeonDifficulty()), clearTimeSec, ackBody);
     if (result.committed()) {
+      long goldDelta = result.goldAfter() - result.goldBefore();
+      org.jfzr.economy.EconomyTransaction.recordPostCommitCurrencyChange(
+          game.ctx.database(),
+          character.id(),
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Source.LOOT,
+          result.goldBefore(),
+          goldDelta,
+          result.goldAfter());
       publishClearUpdates(game, session, character, stageId, runId, result);
       return ackBody;
     }

@@ -85,9 +85,11 @@ public final class EconomyAndProtocolValidator {
     return consistency(entries);
   }
 
+  private static final int CROSS_CONTAINER_OID_BATCH_SIZE = 200;
+
   /**
    * Read-only inventory collision check scoped to a single character and any cross-character rows
-   * sharing its non-zero item serials.
+   * sharing its non-zero item serials (including held MAIL/ESCROW container entries).
    */
   public static List<Collision> inventoryForCharacter(
       Connection connection, long characterId, Collection<Entry> other) throws SQLException {
@@ -95,11 +97,17 @@ public final class EconomyAndProtocolValidator {
       return List.of();
     }
     var entries = new ArrayList<Entry>(other == null ? List.of() : other);
+    Set<Long> seenBagRowIds = new HashSet<>();
+    String scope = "characterId=" + characterId;
     try (var statement = connection.prepareStatement(CHARACTER_INVENTORY_SCOPED_SQL)) {
       statement.setLong(1, characterId);
       try (var rows = statement.executeQuery()) {
-        collectInventoryRows(rows, entries, "characterId=" + characterId);
+        collectInventoryRows(rows, entries, seenBagRowIds, scope);
       }
+    }
+    List<Long> crossContainerOids = collectCharacterHeldOids(characterId, other);
+    if (!crossContainerOids.isEmpty()) {
+      queryCharacterInventoryByOids(connection, crossContainerOids, entries, seenBagRowIds, scope);
     }
     List<Collision> collisions = consistency(entries);
     if (collisions.isEmpty()) {
@@ -114,10 +122,74 @@ public final class EconomyAndProtocolValidator {
     return List.copyOf(matched);
   }
 
+  private static List<Long> collectCharacterHeldOids(long characterId, Collection<Entry> other) {
+    if (other == null || other.isEmpty()) {
+      return List.of();
+    }
+    Set<Long> seeds = new LinkedHashSet<>();
+    for (Entry entry : other) {
+      if (entry != null
+          && entry.oid() != 0L
+          && entry.held() != null
+          && entry.held().owner() == characterId) {
+        seeds.add(entry.oid());
+      }
+    }
+    return seeds.isEmpty() ? List.of() : new ArrayList<>(seeds);
+  }
+
+  private static void queryCharacterInventoryByOids(
+      Connection connection,
+      List<Long> oids,
+      List<Entry> entries,
+      Set<Long> seenBagRowIds,
+      String scope)
+      throws SQLException {
+    for (int start = 0; start < oids.size(); start += CROSS_CONTAINER_OID_BATCH_SIZE) {
+      int end = Math.min(oids.size(), start + CROSS_CONTAINER_OID_BATCH_SIZE);
+      String sql = buildCrossContainerOidSql(end - start);
+      try (var statement = connection.prepareStatement(sql)) {
+        int param = 1;
+        for (int i = start; i < end; i++) {
+          long oid = oids.get(i);
+          statement.setLong(param++, (int) oid);
+          statement.setLong(param++, oid & 0xFFFFFFFFL);
+          statement.setInt(param++, (int) (oid >>> 32));
+        }
+        try (var rows = statement.executeQuery()) {
+          collectInventoryRows(rows, entries, seenBagRowIds, scope);
+        }
+      }
+    }
+  }
+
+  private static String buildCrossContainerOidSql(int batchCount) {
+    StringBuilder sql =
+        new StringBuilder(
+            "SELECT id, character_id, item_serial, item_serial_hi FROM character_inventory WHERE ");
+    for (int i = 0; i < batchCount; i++) {
+      if (i > 0) {
+        sql.append(" OR ");
+      }
+      sql.append("((item_serial = ? OR item_serial = ?) AND COALESCE(item_serial_hi, 0) = ?)");
+    }
+    return sql.toString();
+  }
+
   private static void collectInventoryRows(ResultSet rows, List<Entry> entries, String scope)
+      throws SQLException {
+    collectInventoryRows(rows, entries, null, scope);
+  }
+
+  private static void collectInventoryRows(
+      ResultSet rows, List<Entry> entries, Set<Long> seenBagRowIds, String scope)
       throws SQLException {
     int skippedDirtyRows = 0;
     while (rows.next()) {
+      long rowId = rows.getLong(1);
+      if (seenBagRowIds != null && !seenBagRowIds.add(rowId)) {
+        continue;
+      }
       long owner = rows.getLong(2);
       if (owner <= 0) {
         skippedDirtyRows++;
@@ -125,7 +197,7 @@ public final class EconomyAndProtocolValidator {
       }
       long oid = Integer.toUnsignedLong(rows.getInt(3)) | ((long) rows.getInt(4) << 32);
       if (oid != 0) {
-        entries.add(new Entry(oid, new Position(owner, Container.BAG, rows.getLong(1))));
+        entries.add(new Entry(oid, new Position(owner, Container.BAG, rowId)));
       }
     }
     if (skippedDirtyRows > 0) {

@@ -387,6 +387,12 @@ public final class AuctionEscrow {
     long buyerBalance = scalar(connection, GOLD_DELTA_SQL, -cost, buyer);
     String posted = "SELECT gold FROM game_character WHERE id=?";
     require(scalar(connection, posted, buyer) == buyerBalance);
+    org.jfzr.economy.EconomyTransaction.recordCurrencyChange(
+        buyer,
+        org.jfzr.fairplay.EconomyAndProtocolValidator.Source.MARKET,
+        buyerBalance + cost,
+        -cost,
+        buyerBalance);
     long seller = lot.seller();
     String readGoldSql = TradeModels.columnExists(connection, "game_character", "delete_at")
         ? READ_GOLD_ACTIVE_SQL : READ_GOLD_SQL;
@@ -394,6 +400,12 @@ public final class AuctionEscrow {
     if (net <= (long) Integer.MAX_VALUE - sellerCurrent) {
       long sellerBalance = scalar(connection, GOLD_DELTA_SQL, net, seller);
       require(scalar(connection, posted, seller) == sellerBalance);
+      org.jfzr.economy.EconomyTransaction.recordCurrencyChange(
+          seller,
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Source.MARKET,
+          sellerCurrent,
+          net,
+          sellerBalance);
       ledger.transfer(player(buyer), player(seller), "GOLD", 0, net, buyerBalance + fee, sellerBalance);
     } else {
       String mailKey = "auction:escrow-proceeds:" + lot.oid() + ":" + lot.stock().qty();

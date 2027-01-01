@@ -55,7 +55,62 @@ public final class EconomyTransaction {
     return result;
   }
 
-  static void recordCurrencyChange(
+  @FunctionalInterface
+  public interface AuditWork<T> {
+    T run() throws Exception;
+  }
+
+  public static <T> T runWithAuditScope(Database db, AuditWork<T> work) throws Exception {
+    List<CurrencyAuditEvent> previous = PENDING_AUDITS.get();
+    List<CurrencyAuditEvent> staged = new ArrayList<>(4);
+    PENDING_AUDITS.set(staged);
+    T result;
+    boolean committed = false;
+    try {
+      result = work.run();
+      committed = true;
+    } finally {
+      if (previous == null) {
+        PENDING_AUDITS.remove();
+      } else {
+        PENDING_AUDITS.set(previous);
+      }
+    }
+    if (committed && !staged.isEmpty()) {
+      if (previous != null) {
+        previous.addAll(staged);
+      } else {
+        dispatchCurrencyAudits(db, staged);
+      }
+    }
+    return result;
+  }
+
+  public static <T> T captureAuditWork(
+      Database db, AuditWork<T> work, java.util.function.Consumer<Runnable> postCommitSink)
+      throws Exception {
+    List<CurrencyAuditEvent> previous = PENDING_AUDITS.get();
+    List<CurrencyAuditEvent> staged = new ArrayList<>(4);
+    PENDING_AUDITS.set(staged);
+    T result;
+    boolean ok = false;
+    try {
+      result = work.run();
+      ok = true;
+    } finally {
+      if (previous == null) {
+        PENDING_AUDITS.remove();
+      } else {
+        PENDING_AUDITS.set(previous);
+      }
+    }
+    if (ok && !staged.isEmpty() && postCommitSink != null) {
+      postCommitSink.accept(() -> dispatchCurrencyAudits(db, staged));
+    }
+    return result;
+  }
+
+  public static void recordCurrencyChange(
       long characterId,
       EconomyAndProtocolValidator.Source source,
       long before,
@@ -70,6 +125,23 @@ public final class EconomyTransaction {
             ? EconomyAndProtocolValidator.Source.SHOP
             : source;
     queue.add(new CurrencyAuditEvent(characterId, safeSource, before, delta, after));
+  }
+
+  public static void recordPostCommitCurrencyChange(
+      Database db,
+      long characterId,
+      EconomyAndProtocolValidator.Source source,
+      long before,
+      long delta,
+      long after) {
+    if (db == null || characterId <= 0L || delta == 0L) {
+      return;
+    }
+    EconomyAndProtocolValidator.Source safeSource =
+        source == null || source == EconomyAndProtocolValidator.Source.UNSPECIFIED
+            ? EconomyAndProtocolValidator.Source.SHOP
+            : source;
+    FairPlayReportBridge.auditCurrencyDelta(db, characterId, safeSource, before, delta, after);
   }
 
   private static void dispatchCurrencyAudits(Database db, List<CurrencyAuditEvent> events) {

@@ -110,6 +110,13 @@ public final class TownShopSync {
         sale.journal().record(connection, sale.ticket(), vendor, actor.gold(), wallet, actor.dia());
       }
       tx.execute("COMMIT");
+      org.jfzr.economy.EconomyTransaction.recordPostCommitCurrencyChange(
+          db,
+          id,
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Source.SHOP,
+          actor.gold(),
+          wallet - actor.gold(),
+          wallet);
       return new Result(wallet, add, a, b);
     } catch (Exception | Error failure) {
       rollbackShopTrade(tx, failure);

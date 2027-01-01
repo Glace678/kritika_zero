@@ -65,6 +65,10 @@ public final class FairPlayHooksAndBanRecheckRegression {
       testCurrencyHooksPostCommitAndRollback(db);
       testProtocolScenePhaseDetection(ctx, gameHandler);
       testCrossContainerInventoryOidCollision(dir);
+      testEnforceSwitchDuplicateOidAndCurrencyBanAndKick(dir);
+      testCrossContainerMailAndEscrowSeedAudit(dir);
+      testSkillPreCheckAndCaptchaGate(dir, ctx, gameHandler);
+      testProtocolEnforceBlockAndSequenceReplay(ctx, gameHandler);
 
       System.out.println("PASS FairPlayHooksAndBanRecheckRegression checks=" + checks);
     } finally {
@@ -208,6 +212,12 @@ public final class FairPlayHooksAndBanRecheckRegression {
       check(gameSession.isRevoked() && !gameCh.isOpen(), "banned game session revoked and closed");
 
       // Gateway fallback recheck via raw SQL insert (no banEpoch bump) + short liveBanRecheckMs
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR IGNORE INTO account(login,password_hash,publisher,banned) "
+                + "VALUES('live_recheck_gw','h','tencent',0)");
+      }
       Session gwSession = new Session("live-gw-1", gwCh, Stage.GATEWAY);
       gwSession.account("live_recheck_gw");
       ctx.sessions().add(gwSession);
@@ -436,12 +446,409 @@ public final class FairPlayHooksAndBanRecheckRegression {
     }
   }
 
+  private static void testEnforceSwitchDuplicateOidAndCurrencyBanAndKick(Path dir)
+      throws Exception {
+    Database enforceDb = new Database(dir.resolve("enforce-switch.db").toString(), SoloBalance.VANILLA);
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    EmbeddedChannel chOffDup = new EmbeddedChannel();
+    EmbeddedChannel chOffCurr = new EmbeddedChannel();
+    EmbeddedChannel chOnDup = new EmbeddedChannel();
+    EmbeddedChannel chOnCurr = new EmbeddedChannel();
+    Session sOffDup = new Session("enf-off-dup", chOffDup, Stage.GAME);
+    Session sOffCurr = new Session("enf-off-curr", chOffCurr, Stage.GAME);
+    Session sOnDup = new Session("enf-on-dup", chOnDup, Stage.GAME);
+    Session sOnCurr = new Session("enf-on-curr", chOnCurr, Stage.GAME);
+    try {
+      try (Connection conn = enforceDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "character_id INTEGER NOT NULL, "
+                + "item_serial INTEGER NOT NULL, "
+                + "item_serial_hi INTEGER NOT NULL)");
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) "
+                + "VALUES (8101, 888001, 0), (8102, 888001, 0)");
+      }
+      sOffDup.account("enforce_off_dup");
+      sOffDup.characterId(8101);
+      sOffCurr.account("enforce_off_curr");
+      sOffCurr.characterId(8103);
+      sOnDup.account("enforce_on_dup");
+      sOnDup.characterId(8101);
+      sOnCurr.account("enforce_on_curr");
+      sOnCurr.characterId(8104);
+
+      // 1) 关闭强执开关：不写封禁表且不踢线
+      System.setProperty("jfzr.p9.fairplayEnforce", "false");
+      List<EconomyAndProtocolValidator.Collision> offCollisions =
+          FairPlayReportBridge.auditInventorySnapshot(enforceDb, sOffDup);
+      check(offCollisions.size() == 1, "enforce=false still detects BAG vs BAG DUPLICATE_OID");
+      check(
+          FairPlayBanStore.activeBan(enforceDb, "enforce_off_dup", 8101L, "") == null,
+          "enforce=false does not persist DUPLICATE_OID ban");
+      check(chOffDup.isOpen(), "enforce=false keeps DUPLICATE_OID channel open");
+
+      FairPlayReportBridge.auditCurrencyDelta(
+          enforceDb, sOffCurr, EconomyAndProtocolValidator.Source.SHOP, 100L, 10L, 999L);
+      FairPlayReportBridge.auditCurrencyDelta(
+          enforceDb, sOffCurr, EconomyAndProtocolValidator.Source.SHOP, 100L, 10L, 999L);
+      check(
+          FairPlayBanStore.activeBan(enforceDb, "enforce_off_curr", 8103L, "") == null,
+          "enforce=false does not persist CURRENCY ban");
+      check(chOffCurr.isOpen(), "enforce=false keeps CURRENCY channel open");
+
+      // 2) 开启强执开关：DUPLICATE_OID 与超阈值 CURRENCY 均写封禁表并断开在线会话
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      List<EconomyAndProtocolValidator.Collision> onCollisions =
+          FairPlayReportBridge.auditInventorySnapshot(enforceDb, sOnDup);
+      check(onCollisions.size() == 1, "enforce=true detects BAG vs BAG DUPLICATE_OID");
+      check(
+          FairPlayBanStore.activeBan(enforceDb, "enforce_on_dup", 8101L, "") != null,
+          "enforce=true persists DUPLICATE_OID ban in p9_fairplay_bans");
+      check(!chOnDup.isOpen() && sOnDup.isRevoked(), "enforce=true kicks DUPLICATE_OID session");
+
+      FairPlayReportBridge.auditCurrencyDelta(
+          enforceDb, sOnCurr, EconomyAndProtocolValidator.Source.SHOP, 100L, 10L, 999L);
+      FairPlayReportBridge.auditCurrencyDelta(
+          enforceDb, sOnCurr, EconomyAndProtocolValidator.Source.SHOP, 100L, 10L, 999L);
+      check(
+          FairPlayBanStore.activeBan(enforceDb, "enforce_on_curr", 8104L, "") != null,
+          "enforce=true persists CURRENCY ban in p9_fairplay_bans");
+      check(!chOnCurr.isOpen() && sOnCurr.isRevoked(), "enforce=true kicks CURRENCY session");
+    } finally {
+      restoreProperty("jfzr.p9.fairplayEnforce", prevEnforce);
+      FairPlayReportBridge.clear(sOffDup);
+      FairPlayReportBridge.clear(sOffCurr);
+      FairPlayReportBridge.clear(sOnDup);
+      FairPlayReportBridge.clear(sOnCurr);
+      chOffDup.finishAndReleaseAll();
+      chOffCurr.finishAndReleaseAll();
+      chOnDup.finishAndReleaseAll();
+      chOnCurr.finishAndReleaseAll();
+      enforceDb.close();
+    }
+  }
+
+  private static void testCrossContainerMailAndEscrowSeedAudit(Path dir) throws Exception {
+    Database seedDb = new Database(dir.resolve("cross-seed.db").toString(), SoloBalance.VANILLA);
+    Session session301 = new Session("seed-char-301", null, Stage.GAME);
+    session301.account("seed_acct_301");
+    session301.characterId(301);
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    System.setProperty("jfzr.p9.fairplayEnforce", "false");
+    try {
+      try (Connection conn = seedDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE character_inventory ("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "character_id INTEGER NOT NULL, "
+                + "item_serial INTEGER NOT NULL, "
+                + "item_serial_hi INTEGER NOT NULL)");
+        st.execute(
+            "CREATE TABLE track2_mail (id INTEGER PRIMARY KEY AUTOINCREMENT, owner INTEGER NOT NULL)");
+        st.execute(
+            "CREATE TABLE mail_attachments ("
+                + "attach_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "mail_id INTEGER NOT NULL, "
+                + "item_uid INTEGER NOT NULL, "
+                + "state TEXT NOT NULL)");
+        st.execute(
+            "CREATE TABLE trade_escrow_items ("
+                + "escrow_id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                + "owner_id INTEGER NOT NULL, "
+                + "item_uid INTEGER NOT NULL, "
+                + "state TEXT NOT NULL)");
+        // 角色 301 无任何背包行，仅在 mail_attachments(HELD) 持有 999001；角色 302 在 BAG 持有同一 OID
+        st.execute("INSERT INTO track2_mail(id, owner) VALUES (1, 301)");
+        st.execute("INSERT INTO mail_attachments(mail_id, item_uid, state) VALUES (1, 999001, 'HELD')");
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) "
+                + "VALUES (302, 999001, 0)");
+      }
+      List<EconomyAndProtocolValidator.Collision> mailCollisions =
+          FairPlayReportBridge.auditInventorySnapshot(seedDb, session301);
+      check(
+          mailCollisions.size() == 1
+              && mailCollisions.get(0).signal().kind() == Signal.Kind.DUPLICATE_OID,
+          "cross-container MAIL(301) vs BAG(302) detects 1 DUPLICATE_OID (got "
+              + mailCollisions.size()
+              + ")");
+
+      // 切换为 trade_escrow_items(HELD) 种子复验
+      try (Connection conn = seedDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DELETE FROM mail_attachments");
+        st.execute("DELETE FROM character_inventory");
+        st.execute("INSERT INTO trade_escrow_items(owner_id, item_uid, state) VALUES (301, 999002, 'HELD')");
+        st.execute(
+            "INSERT INTO character_inventory(character_id, item_serial, item_serial_hi) "
+                + "VALUES (302, 999002, 0)");
+      }
+      List<EconomyAndProtocolValidator.Collision> escrowCollisions =
+          FairPlayReportBridge.auditInventorySnapshot(seedDb, session301);
+      check(
+          escrowCollisions.size() == 1
+              && escrowCollisions.get(0).signal().kind() == Signal.Kind.DUPLICATE_OID,
+          "cross-container ESCROW(301) vs BAG(302) detects 1 DUPLICATE_OID (got "
+              + escrowCollisions.size()
+              + ")");
+    } finally {
+      restoreProperty("jfzr.p9.fairplayEnforce", prevEnforce);
+      FairPlayReportBridge.clear(session301);
+      seedDb.close();
+    }
+  }
+
+  private static void testSkillPreCheckAndCaptchaGate(
+      Path dir, GameContext ctx, GameHandler gameHandler) throws Exception {
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    // 1) 技能前置校验：准备最小技能目录 XML，验证蓝量不足与冷却违规时均在 useSkill 前拦截
+    Path skillResRoot = dir.resolve("skill-res");
+    Path skillDir = skillResRoot.resolve("Common/Database/Skill");
+    Files.createDirectories(skillDir);
+    String skillId = "Test_FairPlay_Slash";
+    Files.writeString(
+        skillDir.resolve("TestSkill.xml"),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            + "<Root><Skills><item>"
+            + "<Id value=\"" + skillId + "\"/>"
+            + "<SkillType value=\"ACTIVE\"/>"
+            + "<SkillDetailInfo>"
+            + "<AttackNum value=\"1\"/>"
+            + "<MaxLevel value=\"10\"/>"
+            + "<AttackPowerRate value=\"1.0\"/>"
+            + "<AttackPowerRatePerLevel value=\"0.1\"/>"
+            + "<ConsumeMp value=\"50\"/>"
+            + "<Cooldown value=\"5.0\"/>"
+            + "</SkillDetailInfo>"
+            + "</item></Skills></Root>",
+        StandardCharsets.UTF_8);
+    Database skillDb = new Database(dir.resolve("skill-gate.db").toString(), SoloBalance.VANILLA);
+    GameContext skillCtx = null;
+    EmbeddedChannel skillCh = new EmbeddedChannel();
+    Session skillSession = new Session("skill-gate-1", skillCh, Stage.GAME);
+    EmbeddedChannel capCh = new EmbeddedChannel();
+    Session capSession = new Session("captcha-gate-1", capCh, Stage.GAME);
+    try {
+      skillDb.applySchema();
+      skillCtx = constructContext(buildConfig(dir.resolve("skill-gate.db"), skillResRoot.toString()), skillDb);
+      GameHandler skillHandler = new GameHandler(skillCtx);
+      skillSession.account("skill_gate_acct");
+      skillSession.characterId(6099);
+      skillSession.playerSerial(1001);
+      skillSession.villageEntry(false);
+      skillSession.actorStatusValues(java.util.Map.of("MaxMp", 100.0));
+      skillSession.combatPlayerMp(10.0);
+
+      int skillHash = org.jfzr.protocol.ItemHash.of(skillId);
+      Packet castPkt = buildNativeSkillPacket(skillHash, 1);
+
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      CombatActionRouter.applySkillAndPublishMana(skillHandler, skillSession, castPkt);
+      check(
+          FairPlayReportBridge.lastSignal(skillSession).kind() == Signal.Kind.RESOURCE,
+          "insufficient MP triggers RESOURCE signal before useSkill");
+      check(skillSession.combatPlayerMp() == 10.0, "rejected MP cast does not deduct MP");
+      check(!containsOpcode(skillCh, 8730), "rejected MP cast sends no status sync packet");
+
+      // 冷却违规：使用独立角色/会话，先消耗一次合法施法窗口，紧接着在 5s 冷却内再次施法
+      EmbeddedChannel skillCdCh = new EmbeddedChannel();
+      Session skillCdSession = new Session("skill-gate-cd", skillCdCh, Stage.GAME);
+      skillCdSession.account("skill_gate_acct_cd");
+      skillCdSession.characterId(6100);
+      skillCdSession.playerSerial(1002);
+      skillCdSession.villageEntry(false);
+      skillCdSession.actorStatusValues(java.util.Map.of("MaxMp", 100.0));
+      skillCdSession.combatPlayerMp(100.0);
+      try {
+        check(
+            FairPlayReportBridge.checkSkillCast(skillDb, skillCdSession, skillHash, 5000L, 50L)
+                .allowedEvent(),
+            "initial skill cast primes cooldown window");
+        CombatActionRouter.applySkillAndPublishMana(
+            skillHandler, skillCdSession, buildNativeSkillPacket(skillHash, 2));
+        check(
+            FairPlayReportBridge.lastSignal(skillCdSession).kind() == Signal.Kind.COOLDOWN,
+            "cooldown violation triggers COOLDOWN signal before useSkill");
+        check(
+            skillCdSession.combatPlayerMp() == 100.0,
+            "rejected cooldown cast does not deduct MP");
+        check(
+            !containsOpcode(skillCdCh, 8730),
+            "rejected cooldown cast sends no status sync packet");
+      } finally {
+        FairPlayReportBridge.clear(skillCdSession);
+        skillCdCh.close();
+      }
+
+      // 2) 验证码门控：待答期间阻断高危经济/副本路由，白名单放行验证码应答与心跳
+      System.setProperty("jfzr.p9.fairplayEnforce", "false");
+      capSession.account("captcha_gate_acct");
+      capSession.characterId(6101);
+      capSession.villageEntry(true);
+      ctx.sessions().add(capSession);
+      ctx.sessions().claimAccountOwnership(capSession);
+      org.jfzr.feature.P12EventSessionService.issueCaptchaChallenge(null, 6101, "ABCD");
+      check(
+          org.jfzr.feature.P12EventSessionService.hasPendingCaptcha(6101),
+          "pending captcha issued for char 6101");
+
+      AtomicInteger shopHits = new AtomicInteger();
+      AtomicInteger stageHits = new AtomicInteger();
+      AtomicInteger captchaHits = new AtomicInteger();
+      AtomicInteger clockHits = new AtomicInteger();
+      var shopTarget =
+          new Target<GameHandler>("economy.shop", Preparation.IMMEDIATE, (h, s, p) -> shopHits.incrementAndGet());
+      var stageTarget =
+          new Target<GameHandler>("stage.clear", Preparation.IMMEDIATE, (h, s, p) -> stageHits.incrementAndGet());
+      var captchaTarget =
+          new Target<GameHandler>("binary", Preparation.IMMEDIATE, (h, s, p) -> captchaHits.incrementAndGet());
+      var clockTarget =
+          new Target<GameHandler>("gateway.clock", Preparation.IMMEDIATE, (h, s, p) -> clockHits.incrementAndGet());
+
+      gameHandler.dispatchTarget(capSession, new Packet(OpcodeCatalog.OP_ECONOMY_SHOP_2878, new byte[4]), shopTarget, true);
+      gameHandler.dispatchTarget(capSession, new Packet(OpcodeCatalog.OP_STAGE_CLEAR, new byte[4]), stageTarget, true);
+      check(shopHits.get() == 0, "pending captcha blocks high-risk economy.shop route");
+      check(stageHits.get() == 0, "pending captcha blocks high-risk stage.clear route");
+
+      gameHandler.dispatchTarget(
+          capSession,
+          new Packet(org.jfzr.feature.P12EventSessionService.OP_VALIDATE_CAPTCHA, new byte[4]),
+          captchaTarget,
+          true);
+      gameHandler.dispatchTarget(
+          capSession,
+          new Packet(OpcodeCatalog.OP_REQUEST_SERVER_TIME, new byte[0]),
+          clockTarget,
+          true);
+      check(captchaHits.get() == 1, "pending captcha whitelists OP_VALIDATE_CAPTCHA route");
+      check(clockHits.get() == 1, "pending captcha whitelists heartbeat clock route");
+    } finally {
+      restoreProperty("jfzr.p9.fairplayEnforce", prevEnforce);
+      org.jfzr.feature.P12EventSessionService.clearCaptchaState(6101);
+      FairPlayReportBridge.clear(skillSession);
+      FairPlayReportBridge.clear(capSession);
+      gameHandler.onDisconnect(capSession);
+      ctx.sessions().remove(capSession);
+      skillCh.finishAndReleaseAll();
+      capCh.finishAndReleaseAll();
+      if (skillCtx != null) {
+        skillCtx.close();
+      } else {
+        skillDb.close();
+      }
+    }
+  }
+
+  private static void testProtocolEnforceBlockAndSequenceReplay(
+      GameContext ctx, GameHandler gameHandler) {
+    String prevEnforce = System.getProperty("jfzr.p9.fairplayEnforce");
+    EmbeddedChannel ch = new EmbeddedChannel();
+    Session session = new Session("proto-seq-1", ch, Stage.GAME);
+    try {
+      System.setProperty("jfzr.p9.fairplayEnforce", "true");
+      session.account("proto_seq_acct");
+      session.characterId(6201);
+      ctx.sessions().add(session);
+      ctx.sessions().claimAccountOwnership(session);
+
+      AtomicInteger shopHits = new AtomicInteger();
+      AtomicInteger orderHits = new AtomicInteger();
+      var shopTarget =
+          new Target<GameHandler>("economy.shop", Preparation.IMMEDIATE, (h, s, p) -> shopHits.incrementAndGet());
+      var orderTarget =
+          new Target<GameHandler>("economy.order", Preparation.IMMEDIATE, (h, s, p) -> orderHits.incrementAndGet());
+
+      // 1) 跨场景违规：STAGE 中发 economy.shop -> 检出 PHASE 且强执阻断
+      session.villageEntry(false);
+      gameHandler.dispatchTarget(session, new Packet(OpcodeCatalog.OP_ECONOMY_SHOP_2878, new byte[8]), shopTarget, true);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.PHASE,
+          "cross-scene economy.shop in STAGE produces PHASE signal");
+      check(shopHits.get() == 0, "enforce mode blocks cross-scene economy.shop execution");
+
+      // 2) 客户端序号重放：使用独立角色，在 TOWN 中发有效 NativeRequestEnvelope 报文，验证递增放行与重放触发 SEQUENCE 并阻断
+      session.characterId(6202);
+      session.villageEntry(true);
+      Packet seq7 = buildNativeEnvelopePacket(0x3356, new byte[] {1, 2, 3, 4}, 7);
+      gameHandler.dispatchTarget(session, seq7, orderTarget, true);
+      check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "first client seq=7 returns OK");
+      check(orderHits.get() == 1, "first client seq=7 executes route");
+
+      Packet seq8 = buildNativeEnvelopePacket(0x3356, new byte[] {1, 2, 3, 4}, 8);
+      gameHandler.dispatchTarget(session, seq8, orderTarget, true);
+      check(FairPlayReportBridge.lastSignal(session) == Signal.OK, "monotonic client seq=8 returns OK");
+      check(orderHits.get() == 2, "monotonic client seq=8 executes route");
+
+      gameHandler.dispatchTarget(session, seq8, orderTarget, true);
+      check(
+          FairPlayReportBridge.lastSignal(session).kind() == Signal.Kind.SEQUENCE,
+          "replayed client seq=8 triggers SEQUENCE signal");
+      check(orderHits.get() == 2, "enforce mode blocks replayed seq=8 route execution");
+    } finally {
+      restoreProperty("jfzr.p9.fairplayEnforce", prevEnforce);
+      FairPlayReportBridge.clear(session);
+      gameHandler.onDisconnect(session);
+      ctx.sessions().remove(session);
+      ch.finishAndReleaseAll();
+    }
+  }
+
+  private static Packet buildNativeSkillPacket(int skillHash, int seqByte) {
+    byte[] payload = new byte[18];
+    payload[0] = (byte) (skillHash & 0xFF);
+    payload[1] = (byte) ((skillHash >>> 8) & 0xFF);
+    payload[2] = (byte) ((skillHash >>> 16) & 0xFF);
+    payload[3] = (byte) ((skillHash >>> 24) & 0xFF);
+    return buildNativeEnvelopePacket(OpcodeCatalog.OP_USE_SKILL, payload, seqByte);
+  }
+
+  private static Packet buildNativeEnvelopePacket(int opcode, byte[] payload, int seqByte) {
+    byte[] body = new byte[payload.length + 3];
+    System.arraycopy(payload, 0, body, 0, payload.length);
+    body[payload.length] = (byte) (seqByte & 0xFF);
+    int total = org.jfzr.protocol.FrameCodec.HEADER_LEN + body.length;
+    int stream = org.jfzr.protocol.FrameCodec.HASH_NETSTREAM;
+    int crc = crcStep(0, total);
+    crc = crcStep(crc, total >>> 8);
+    crc = crcStep(crc, stream);
+    crc = crcStep(crc, stream >>> 8);
+    crc = crcStep(crc, opcode);
+    crc = crcStep(crc, opcode >>> 8);
+    for (int i = 0; i < body.length - 2; i++) {
+      crc = crcStep(crc, body[i]);
+    }
+    body[body.length - 2] = (byte) ((crc >>> 8) & 0xFF);
+    body[body.length - 1] = (byte) (crc & 0xFF);
+    return new Packet(opcode, body);
+  }
+
+  private static int crcStep(int crc, int input) {
+    int value = ((crc >>> 8) ^ (input & 0xFF)) << 8;
+    for (int bit = 0; bit < 8; bit++) {
+      value = ((value << 1) ^ ((value & 0x8000) != 0 ? 0x8005 : 0)) & 0xFFFF;
+    }
+    return ((crc << 8) & 0xFFFF) ^ value;
+  }
+
+  private static void restoreProperty(String key, String previous) {
+    if (previous == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, previous);
+    }
+  }
+
   private static HttpResponse<String> postForm(
       HttpClient http, int port, String controlKey, String path, String body) throws Exception {
     HttpRequest req =
         HttpRequest.newBuilder()
             .uri(URI.create("http://127.0.0.1:" + port + path))
             .header("X-JFZR-Control", controlKey)
+            .header("Content-Type", "application/x-www-form-urlencoded")
             .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
             .build();
     return http.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
@@ -494,6 +901,15 @@ public final class FairPlayHooksAndBanRecheckRegression {
         GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
     ctor.setAccessible(true);
     return ctor.newInstance(config, db);
+  }
+
+  private static boolean containsOpcode(EmbeddedChannel ch, int opcode) {
+    for (Object msg : ch.outboundMessages()) {
+      if (msg instanceof Packet pkt && pkt.opcode() == opcode) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private static void check(boolean pass, String label) {

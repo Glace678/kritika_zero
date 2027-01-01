@@ -118,6 +118,39 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private final ConcurrentHashMap<String, Session> activeGameSessions = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, AtomicInteger> consecutiveRouteFailures =
       new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, EnvelopeSequenceState> envelopeSequences =
+      new ConcurrentHashMap<>();
+
+  private static final class EnvelopeSequenceState {
+    boolean initialized;
+    int lastRawByte;
+    long unwrappedSerial;
+    long lastAtMs;
+
+    synchronized long[] nextTimestampAndSerial(int rawSeqByte) {
+      long nowMs = Math.max(0L, System.currentTimeMillis());
+      if (nowMs < lastAtMs) {
+        nowMs = lastAtMs;
+      }
+      lastAtMs = nowMs;
+      if (!initialized) {
+        initialized = true;
+        lastRawByte = rawSeqByte;
+        unwrappedSerial = rawSeqByte;
+        return new long[] {nowMs, unwrappedSerial};
+      }
+      int forwardDelta = (rawSeqByte - lastRawByte) & 0xFF;
+      if (forwardDelta == 0) {
+        return new long[] {nowMs, unwrappedSerial};
+      }
+      if (forwardDelta <= 128) {
+        unwrappedSerial += forwardDelta;
+        lastRawByte = rawSeqByte;
+        return new long[] {nowMs, unwrappedSerial};
+      }
+      return new long[] {nowMs, unwrappedSerial - (256 - forwardDelta)};
+    }
+  }
   private final ConcurrentHashMap<String, Session> pendingHandovers = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Set<Session>> drainingByAccount = new ConcurrentHashMap<>();
   private final Object[] accountLocks = createAccountLocks(64);
@@ -937,12 +970,34 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     if (blockDuringLoading(session, packet, target)) {
       return true;
     }
+    org.jfzr.fairplay.Signal protocolSignal =
+        checkRouteProtocolMessage(session, packet, target.name());
+    if (shouldBlockProtocolSignal(protocolSignal)) {
+      log.warn(
+          "[FairPlay] blocked protocol violation kind={} route={} op={} charId={} session={} account={}",
+          protocolSignal.kind(),
+          target.name(),
+          packet.opcodeHex(),
+          session.characterId(),
+          session.id(),
+          session.account());
+      return true;
+    }
     ScenePolicy scenePolicy = OpcodeCatalog.scenePolicyFor(op, target.name());
     if (!scenePolicy.allows(session.villageEntry())) {
       recordSceneBlocked(session, packet, target, scenePolicy);
       return true;
     }
-    checkRouteProtocolMessage(session, packet, target.name());
+    if (isBlockedByPendingCaptcha(session, op, target.name())) {
+      log.warn(
+          "[FairPlay] blocked packet while captcha pending route={} op={} charId={} session={} account={}",
+          target.name(),
+          packet.opcodeHex(),
+          session.characterId(),
+          session.id(),
+          session.account());
+      return true;
+    }
     try {
       if (target.preparation() != Preparation.IMMEDIATE
           && session.characterId() > 0
@@ -1020,6 +1075,7 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
   private void clearConsecutiveRouteFailures(Session session) {
     if (session != null && session.id() != null) {
       this.consecutiveRouteFailures.remove(session.id());
+      this.envelopeSequences.remove(session.id());
     }
   }
 
@@ -1084,24 +1140,122 @@ public final class GameHandler implements StageHandler.DisconnectObserver {
     }
   }
 
-  private void checkRouteProtocolMessage(Session session, Packet packet, String routeName) {
+  private static boolean isBlockedByPendingCaptcha(Session session, int opcode, String routeName) {
+    if (session == null || session.characterId() <= 0) {
+      return false;
+    }
+    if (!org.jfzr.feature.P12EventSessionService.hasPendingCaptcha(session.characterId())) {
+      return false;
+    }
+    return !isCaptchaWhitelistedRoute(opcode, routeName);
+  }
+
+  private static boolean isCaptchaWhitelistedRoute(int opcode, String routeName) {
+    if (opcode == org.jfzr.feature.P12EventSessionService.OP_VALIDATE_CAPTCHA
+        || opcode == org.jfzr.feature.P12EventSessionService.OP_ISSUE_CAPTCHA
+        || opcode == OP_REQUEST_SERVER_TIME
+        || opcode == OP_LOGOFF
+        || opcode == 0x0A45
+        || opcode == 0xE349) {
+      return true;
+    }
+    if (routeName == null) {
+      return false;
+    }
+    return switch (routeName) {
+      case "gateway.clock", "gateway.logoff", "gateway.list", "gateway.confirm" -> true;
+      default -> false;
+    };
+  }
+
+  private boolean shouldBlockProtocolSignal(org.jfzr.fairplay.Signal signal) {
+    if (signal == null || signal.allowedEvent()) {
+      return false;
+    }
+    return signal.hard()
+        || org.jfzr.fairplay.FairPlayReportBridge.isEnforceEnabled(this.ctx.database());
+  }
+
+  private org.jfzr.fairplay.Signal checkRouteProtocolMessage(
+      Session session, Packet packet, String routeName) {
     org.jfzr.fairplay.EconomyAndProtocolValidator.Scene required =
-        switch (routeName) {
-          case "economy.order", "character.bank" ->
-              org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
-          case "combat.statusBuffAction", "endgame.rift" ->
-              org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE;
-          default -> null;
-        };
+        requiredProtocolScene(packet.opcode(), routeName);
     if (required == null) {
-      return;
+      return org.jfzr.fairplay.Signal.OK;
     }
     org.jfzr.fairplay.EconomyAndProtocolValidator.Scene actual =
         (session.villageEntry() || session.stageRoom() == null)
             ? org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN
             : org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE;
-    org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
+    int rawSeqByte = org.jfzr.protocol.NativeRequestEnvelope.sequenceByteIfValid(packet);
+    if (rawSeqByte >= 0 && session.id() != null) {
+      EnvelopeSequenceState seqState =
+          this.envelopeSequences.computeIfAbsent(session.id(), ignored -> new EnvelopeSequenceState());
+      long[] tsAndSerial = seqState.nextTimestampAndSerial(rawSeqByte);
+      return org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
+          this.ctx.database(),
+          session,
+          tsAndSerial[0],
+          tsAndSerial[1],
+          actual,
+          required,
+          packet.bodyLength(),
+          4096L);
+    }
+    return org.jfzr.fairplay.FairPlayReportBridge.checkProtocolMessage(
         this.ctx.database(), session, actual, required, packet.bodyLength(), 4096L);
+  }
+
+  private static org.jfzr.fairplay.EconomyAndProtocolValidator.Scene requiredProtocolScene(
+      int opcode, String routeName) {
+    if (routeName == null) {
+      return null;
+    }
+    return switch (routeName) {
+      case "economy.order",
+          "character.bank",
+          "economy.shop",
+          "economy.enhance",
+          "economy.dye",
+          "economy.catalog",
+          "endgame.Market",
+          "endgame.Fishing",
+          "endgame.Plant",
+          "endgame.Collection",
+          "endgame.Force",
+          "town.travel" ->
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
+      case "combat.statusBuffAction",
+          "endgame.rift",
+          "combat.cast",
+          "combat.report",
+          "combat.contact",
+          "combat.revive",
+          "stage.reward",
+          "stage.clear",
+          "stage.wave",
+          "stage.sector",
+          "stage.destroy",
+          "stage.gate",
+          "stage.tower" ->
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE;
+      case "inventory.move",
+          "inventory.pickup",
+          "inventory.package",
+          "inventory.change",
+          "feature.request" ->
+          org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.ANY;
+      default -> {
+        ScenePolicy policy = OpcodeCatalog.scenePolicyFor(opcode, routeName);
+        if (policy == ScenePolicy.TOWN_ONLY) {
+          yield org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.TOWN;
+        }
+        if (policy == ScenePolicy.DUNGEON_ONLY) {
+          yield org.jfzr.fairplay.EconomyAndProtocolValidator.Scene.STAGE;
+        }
+        yield null;
+      }
+    };
   }
 
   private void logRouteFailure(

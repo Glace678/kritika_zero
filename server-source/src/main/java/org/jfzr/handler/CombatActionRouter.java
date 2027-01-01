@@ -90,15 +90,20 @@ public final class CombatActionRouter {
     if (ctx == null || clientSession == null) {
       return;
     }
+    int skillHash = StageCombatState.readU32Static(payload, 0);
+    long cooldownMs = resolveSkillCooldownMs(ctx, skillHash);
+    long mpCost = resolveSkillMpCost(ctx, clientSession, skillHash);
+    org.jfzr.fairplay.Signal skillSignal =
+        FairPlayReportBridge.checkSkillCast(
+            ctx.database(), clientSession, skillHash, cooldownMs, mpCost);
+    if (shouldRejectSkillCast(ctx, skillSignal)) {
+      return;
+    }
     double hpBefore = clientSession.combatPlayerHp();
     if (clientSession.stageRoom().combat().useSkill(
         clientSession, payload, ctx.nativeLaunches(), ctx.skillBlessings(),
         change -> ctx.sendPacket(clientSession, change))) {
-      int skillHash = StageCombatState.readU32Static(payload, 0);
-      long cooldownMs = resolveSkillCooldownMs(ctx, skillHash);
-      long mpCost = resolveSkillMpCost(ctx, clientSession, skillHash);
-      org.jfzr.fairplay.FairPlayReportBridge.checkSkillCast(
-          ctx.database(), clientSession, skillHash, cooldownMs, mpCost);
+      grantMobilityWindowIfApplicable(ctx, clientSession, skillHash);
       double mpAfter = clientSession.combatPlayerMp();
       double hpAfter = clientSession.combatPlayerHp();
       Map<String, Double> resourceSync;
@@ -120,29 +125,77 @@ public final class CombatActionRouter {
     }
   }
 
+  private static boolean shouldRejectSkillCast(
+      GameContext ctx, org.jfzr.fairplay.Signal skillSignal) {
+    if (skillSignal == null || skillSignal.allowedEvent()) {
+      return false;
+    }
+    return skillSignal.hard()
+        || FairPlayReportBridge.isEnforceEnabled(ctx.database())
+        || FairPlayReportBridge.enforceReportsEnabled();
+  }
+
+  private static void grantMobilityWindowIfApplicable(
+      GameContext ctx, Session clientSession, int skillHash) {
+    String skillId = resolveSkillId(ctx, skillHash);
+    if (skillId.isEmpty()) {
+      return;
+    }
+    String lower = skillId.toLowerCase(java.util.Locale.ROOT);
+    if (lower.contains("blink") || lower.contains("teleport") || lower.contains("warp")) {
+      FairPlayReportBridge.grantMobilityWindow(
+          clientSession, FairPlayReportBridge.MobilityKind.BLINK, 800L);
+    } else if (lower.contains("dash")
+        || lower.contains("evade")
+        || lower.contains("dodge")
+        || lower.contains("leap")
+        || lower.contains("step")
+        || lower.contains("flash")) {
+      FairPlayReportBridge.grantMobilityWindow(
+          clientSession, FairPlayReportBridge.MobilityKind.DASH, 800L);
+    }
+  }
+
   static long resolveSkillCooldownMs(GameContext ctx, int skillHash) {
-    if (ctx == null || ctx.config() == null) {
+    java.nio.file.Path root = skillCatalogRoot(ctx);
+    if (root == null) {
       return 0L;
     }
-    String root = ctx.config().effectiveResourceRoot();
-    if (root == null || root.isBlank()) {
-      return 0L;
-    }
-    return org.jfzr.combat.SkillCast.cooldownMillis(java.nio.file.Path.of(root), skillHash);
+    return org.jfzr.combat.SkillCast.cooldownMillis(root, skillHash);
   }
 
   static long resolveSkillMpCost(GameContext ctx, Session clientSession, int skillHash) {
-    if (ctx == null || ctx.config() == null) {
-      return 0L;
-    }
-    String root = ctx.config().effectiveResourceRoot();
-    if (root == null || root.isBlank()) {
+    java.nio.file.Path root = skillCatalogRoot(ctx);
+    if (root == null) {
       return 0L;
     }
     double maxMp = clientSession == null
         ? 0d
         : clientSession.actorStatusValues().getOrDefault("MaxMp", 0d);
-    return org.jfzr.combat.SkillCast.mpCost(java.nio.file.Path.of(root), skillHash, maxMp);
+    return org.jfzr.combat.SkillCast.mpCost(root, skillHash, maxMp);
+  }
+
+  private static String resolveSkillId(GameContext ctx, int skillHash) {
+    java.nio.file.Path root = skillCatalogRoot(ctx);
+    if (root == null) {
+      return "";
+    }
+    return org.jfzr.combat.SkillCast.skillId(root, skillHash);
+  }
+
+  private static java.nio.file.Path skillCatalogRoot(GameContext ctx) {
+    if (ctx == null || ctx.config() == null) {
+      return null;
+    }
+    String root = ctx.config().effectiveResourceRoot();
+    if (root == null || root.isBlank()) {
+      return null;
+    }
+    java.nio.file.Path path = java.nio.file.Path.of(root);
+    if (!java.nio.file.Files.isDirectory(path.resolve("Common/Database/Skill"))) {
+      return null;
+    }
+    return path;
   }
 
   private static boolean isBlockedByDeath(Session clientSession) {

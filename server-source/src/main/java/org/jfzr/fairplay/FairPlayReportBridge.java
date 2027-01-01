@@ -249,6 +249,12 @@ public final class FairPlayReportBridge {
     return Boolean.getBoolean(ENFORCE_REPORTS_PROP);
   }
 
+  public static boolean isEnforceEnabled(Database db) {
+    return db != null
+        && Boolean.getBoolean("jfzr.p9.fairplayEnforce")
+        && ServerTuning.factor(db, "enforce") >= 0.5;
+  }
+
   public static boolean telemetrySamplingEnabled() {
     return Boolean.getBoolean(TELEMETRY_SAMPLING_PROP)
         || Boolean.getBoolean(TELEMETRY_SAMPLING_ALIAS_PROP);
@@ -668,11 +674,14 @@ public final class FairPlayReportBridge {
         long nowMs = nextServerMs(state);
         long safeCooldown = Math.max(0L, cooldownMs);
         long safeCost = Math.max(0L, cost);
-        if (safeCost > state.combat.energy()) {
-          state.combat.replenishEnergy(INITIAL_CAST_ENERGY);
+        signal = evaluateSkillMpSufficiency(session, safeCost);
+        if (signal.allowedEvent()) {
+          if (safeCost > state.combat.energy()) {
+            state.combat.replenishEnergy(INITIAL_CAST_ENERGY);
+          }
+          long jitterMs = resolveCooldownJitterMs(safeCooldown);
+          signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost, jitterMs);
         }
-        long jitterMs = resolveCooldownJitterMs(safeCooldown);
-        signal = state.combat.cast(skillHash, nowMs, safeCooldown, safeCost, jitterMs);
         state.lastSignal = signal;
       }
       if (!signal.allowedEvent()) {
@@ -683,6 +692,22 @@ public final class FairPlayReportBridge {
       log.warn("[fairplay] skill cast check failed: {}", ex.getMessage());
       return signal != null ? signal : Signal.OK;
     }
+  }
+
+  private static Signal evaluateSkillMpSufficiency(Session session, long safeCost) {
+    if (safeCost <= 0L) {
+      return Signal.OK;
+    }
+    double maxMp = session.actorStatusValues().getOrDefault("MaxMp", 0.0);
+    if (!Double.isFinite(maxMp) || maxMp <= 0.0) {
+      return Signal.OK;
+    }
+    double curMp = session.combatPlayerMp();
+    if (!Double.isFinite(curMp) || curMp + 1e-6 < safeCost) {
+      double observedMp = Double.isFinite(curMp) ? Math.max(0.0, curMp) : 0.0;
+      return Signal.issue(Signal.Kind.RESOURCE, 65, safeCost, observedMp);
+    }
+    return Signal.OK;
   }
 
   private static long resolveCooldownJitterMs(long cooldownMs) {
@@ -1311,9 +1336,7 @@ public final class FairPlayReportBridge {
       var engine = FairPlayRiskRegistry.engineFor(db, session.account(), owner, policyFor(db));
       FairPlayEnforcementEngine.Decision decision = engine.assessMonotonic(owner, nowMs, signal);
       FairPlayRiskRegistry.persist(db, session.account(), owner, engine);
-      boolean enforceBan =
-          Boolean.getBoolean("jfzr.p9.fairplayEnforce")
-              && ServerTuning.factor(db, "enforce") >= 0.5;
+      boolean enforceBan = isEnforceEnabled(db);
       String remoteIp = extractRemoteIp(session);
       enforceOrFallback(db, session, owner, decision, remoteIp, enforceBan);
     } catch (Exception ex) {
@@ -1410,21 +1433,22 @@ public final class FairPlayReportBridge {
       String safeAccount = account == null ? "" : account;
       FairPlayEnforcementEngine.Decision decision;
       if (db != null) {
+        long nowMs;
+        if (state != null) {
+          synchronized (state) {
+            nowMs = nextDecisionMs(state);
+          }
+        } else {
+          nowMs = System.currentTimeMillis();
+        }
         var engine =
             FairPlayRiskRegistry.engineFor(db, safeAccount, safeOwner, policyFor(db));
-        decision = engine.assessMonotonic(safeOwner, System.currentTimeMillis(), signal);
+        decision = engine.assessMonotonic(safeOwner, nowMs, signal);
         FairPlayRiskRegistry.persist(db, safeAccount, safeOwner, engine);
-        try {
-          FairPlayBanStore.enforceDecision(db, null, decision, safeAccount, "", false);
-        } catch (Exception failure) {
-          long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
-          log.warn(
-              "[fairplay] read-only evidence fallback to observation (count={}): {}",
-              count,
-              failure.getMessage());
-          SessionObservations.add(db, decision);
-        }
-        maybeIssueCaptcha(db, session, decision);
+        boolean enforceBan = isEnforceEnabled(db);
+        String remoteIp = extractRemoteIp(session);
+        enforceReadOnlyOrFallback(
+            db, session, safeOwner, safeAccount, decision, remoteIp, enforceBan);
         return;
       }
       if (state != null) {
@@ -1441,6 +1465,48 @@ public final class FairPlayReportBridge {
       long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
       log.warn(
           "[fairplay] read-only signal recording error (count={}): {}", count, ex.getMessage());
+    }
+  }
+
+  private static void enforceReadOnlyOrFallback(
+      Database db,
+      Session session,
+      long owner,
+      String account,
+      FairPlayEnforcementEngine.Decision decision,
+      String remoteIp,
+      boolean enforceBan) {
+    try {
+      long banId =
+          FairPlayBanStore.enforceDecision(db, null, decision, account, remoteIp, enforceBan);
+      if (banId > 0) {
+        if (session != null) {
+          kickSession(session);
+        }
+      } else {
+        maybeIssueCaptcha(db, session, decision);
+      }
+    } catch (Exception failure) {
+      long count = SIGNAL_RECORD_FAILURES.incrementAndGet();
+      if (enforceBan && isKickGrade(decision.grade())) {
+        log.error(
+            "[fairplay] ban store write failed during {} read-only enforcement (account={}, owner={}, count={}); enforcing fail-closed disconnect: {}",
+            decision.grade(),
+            account,
+            owner,
+            count,
+            failure.getMessage(),
+            failure);
+        if (session != null) {
+          kickSession(session);
+        }
+      } else {
+        log.warn(
+            "[fairplay] read-only evidence fallback to observation (count={}): {}",
+            count,
+            failure.getMessage());
+      }
+      SessionObservations.add(db, decision);
     }
   }
 

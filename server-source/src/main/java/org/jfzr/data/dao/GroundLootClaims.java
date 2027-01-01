@@ -39,7 +39,21 @@ final class GroundLootClaims {
       return new MonsterLootDao.Claim(2, false, null, List.of(), 0L, 0L);
     }
     try (var connection = owner.db.open(); var tx = WriteTxn.withFiveSecondWait(connection)) {
-      return settleGroundClaim(connection, tx, character, run, sector, serial, playerPos);
+      MonsterLootDao.Claim claim =
+          settleGroundClaim(connection, tx, character, run, sector, serial, playerPos);
+      if (claim.result() == 0 && !claim.replay()) {
+        long goldDelta = claim.afterGold() - claim.beforeGold();
+        if (goldDelta != 0L) {
+          org.jfzr.economy.EconomyTransaction.recordPostCommitCurrencyChange(
+              owner.db,
+              character,
+              org.jfzr.fairplay.EconomyAndProtocolValidator.Source.LOOT,
+              claim.beforeGold(),
+              goldDelta,
+              claim.afterGold());
+        }
+      }
+      return claim;
     } catch (Exception failure) {
       throw new IllegalStateException("Claim monster ground loot failed", failure);
     }
