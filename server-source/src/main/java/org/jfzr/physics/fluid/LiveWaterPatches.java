@@ -107,16 +107,15 @@ public final class LiveWaterPatches {
         Iterator<Resident> iterator = residents.values().iterator();
         while (iterator.hasNext()) {
             Resident resident = iterator.next();
-            if (nowNanos - resident.lastContact > KEEP_ALIVE_NANOS) {
+            if (nowNanos - resident.lastContact > KEEP_ALIVE_NANOS
+                    || !advancePatch(resident, seconds)) {
                 iterator.remove();
                 evictions++;
-            } else {
-                advancePatch(resident, seconds);
             }
         }
     }
 
-    private void advancePatch(Resident resident, double elapsed) {
+    private boolean advancePatch(Resident resident, double elapsed) {
         ShallowWater water = resident.patch.water();
         double remaining = Math.min(elapsed, MAX_ELAPSED_SECONDS);
         discardedSeconds += elapsed - remaining;
@@ -126,13 +125,15 @@ public final class LiveWaterPatches {
                 dt = water.step(Math.min(remaining, 1.0 / 60.0));
             } catch (ArithmeticException ex) {
                 water.dissipate(1e6, 1.0);
-                break;
+                discardedSeconds += Math.max(0.0, remaining);
+                return false;
             }
             water.dissipate(resident.drag, dt);
             remaining -= dt;
             totalSubsteps++;
         }
         discardedSeconds += Math.max(0.0, remaining);
+        return true;
     }
 
     /** A single, opposite SI impulse is applied to the observed actor velocity, never to a packet. */

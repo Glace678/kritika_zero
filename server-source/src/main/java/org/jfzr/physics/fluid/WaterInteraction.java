@@ -12,6 +12,7 @@ package org.jfzr.physics.fluid;
  */
 public final class WaterInteraction {
     private static final double MAX_FLUID_REACTION_SPEED = 12.0;
+    private static final Normal UP_NORMAL = new Normal(0.0, 1.0, 0.0);
 
     private WaterInteraction() {
     }
@@ -54,8 +55,18 @@ public final class WaterInteraction {
     /** Negative free-surface slopes yield a renderer-friendly, up-facing unit normal. */
     public static Normal normal(ShallowWater patch, int cellX, int cellY) {
         ShallowWater.Gradient gradient = patch.gradient(cellX, cellY);
+        if (!Double.isFinite(gradient.x()) || !Double.isFinite(gradient.y())) {
+            return UP_NORMAL;
+        }
         double length = Math.hypot(1.0, Math.hypot(gradient.x(), gradient.y()));
-        return new Normal(-gradient.x() / length, 1.0 / length, -gradient.y() / length);
+        double nx = -gradient.x() / length;
+        double ny = 1.0 / length;
+        double nz = -gradient.y() / length;
+        if (!Double.isFinite(length) || length == 0.0
+                || !Double.isFinite(nx) || !Double.isFinite(ny) || !Double.isFinite(nz)) {
+            return UP_NORMAL;
+        }
+        return new Normal(nx, ny, nz);
     }
 
     public static Exchange contact(ShallowWater patch, int cellX, int cellY, Action action,

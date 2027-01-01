@@ -5,14 +5,17 @@
 
 package org.jfzr.zenith;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import org.jfzr.physics.Vec;
 import org.jfzr.physics.WaterZoneInteractionService.Zone;
 import org.jfzr.physics.fluid.LiveWaterPatches;
 import org.jfzr.physics.fluid.NavTerrain;
+import org.jfzr.physics.fluid.ShallowWater;
 import org.jfzr.physics.fluid.WaterInteraction;
 
 public final class L040LiveWaterPatchesLifecycleTest {
@@ -24,12 +27,13 @@ public final class L040LiveWaterPatchesLifecycleTest {
     private L040LiveWaterPatchesLifecycleTest() {
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         testReadOnlySampleDoesNotPerturbEvictionOrder();
         testContactRefreshUpdatesOldestByLastContact();
         testRolledBackTimestampDoesNotRewindOrPrematurelyEvict();
         testRolledBackTimestampDoesNotLockResidencyAfterAdvance();
         testExtremeVelocityHypotOverflowProducesBoundedNonZeroReaction();
+        testDamagedPatchEvictedImmediatelyAndReopenedCleanly();
         System.out.println("L040LiveWaterPatchesLifecycleTest PASS assertions=" + assertions);
     }
 
@@ -197,6 +201,55 @@ public final class L040LiveWaterPatchesLifecycleTest {
         double modSplashSpeed = Math.hypot(modResult.exchange().splash().vx(), modResult.exchange().splash().vy());
         check(Math.abs(modSplashSpeed - 0.5 * MAX_CONTACT_SPEED) < 1e-9,
                 "moderate diagonal (10, 10) with hypot > 12 is still clamped to MAX_CONTACT_SPEED");
+    }
+
+    private static void testDamagedPatchEvictedImmediatelyAndReopenedCleanly() throws Exception {
+        List<Zone> zones = makeWindowZones();
+        Zone z1 = zones.get(0);
+        LiveWaterPatches live = new LiveWaterPatches(NavTerrain.fromZones(zones), 2, 0L);
+        Vec vel = new Vec(5.0, 0.0, 1.0);
+        live.advance(START);
+        check(live.contact(z1, center(z1), vel, WaterInteraction.Action.SLIDE, START).isPresent(),
+                "z1 admitted before fault injection");
+
+        corruptResidentDepth(live, 0, Double.POSITIVE_INFINITY);
+        live.advance(START + 50_000_000L);
+        LiveWaterPatches.RuntimeStats afterEvict = live.stats();
+        check(afterEvict.residentPatches() == 0 && afterEvict.evictions() == 1,
+                "damaged patch is evicted immediately after ArithmeticException");
+        check(live.sample(z1, center(z1)).isEmpty(), "evicted damaged patch is no longer sampled");
+
+        long substepsAfterEvict = afterEvict.totalSubsteps();
+        double discardedAfterEvict = afterEvict.discardedPatchSeconds();
+        live.advance(START + 100_000_000L);
+        LiveWaterPatches.RuntimeStats afterIdle = live.stats();
+        check(afterIdle.residentPatches() == 0 && afterIdle.evictions() == 1
+                && afterIdle.totalSubsteps() == substepsAfterEvict
+                && afterIdle.discardedPatchSeconds() == discardedAfterEvict,
+                "subsequent frames do not retry or discard time for evicted patch");
+
+        check(live.contact(z1, center(z1), vel, WaterInteraction.Action.STEP, START + 120_000_000L).isPresent(),
+                "fresh contact reopens a healthy patch for the same window");
+        live.advance(START + 170_000_000L);
+        check(live.stats().residentPatches() == 1 && live.stats().evictions() == 1
+                && live.stats().totalSubsteps() > substepsAfterEvict,
+                "reopened patch advances normally without eviction");
+    }
+
+    private static void corruptResidentDepth(LiveWaterPatches live, int residentIndex, double depth) throws Exception {
+        Field residentsField = LiveWaterPatches.class.getDeclaredField("residents");
+        residentsField.setAccessible(true);
+        Map<?, ?> map = (Map<?, ?>) residentsField.get(live);
+        Object resident = new ArrayList<>(map.values()).get(residentIndex);
+        Field patchField = resident.getClass().getDeclaredField("patch");
+        patchField.setAccessible(true);
+        ShallowWater water = ((NavTerrain.Patch) patchField.get(resident)).water();
+        Field currentField = ShallowWater.class.getDeclaredField("current");
+        currentField.setAccessible(true);
+        Object state = currentField.get(water);
+        Field depthField = state.getClass().getDeclaredField("depth");
+        depthField.setAccessible(true);
+        ((double[]) depthField.get(state))[0] = depth;
     }
 
     private static void check(boolean condition, String message) {
