@@ -198,16 +198,18 @@ public final class VillagePullbackAndCodecHardeningTest {
   private static byte[] rawVillageActionWire(float x, float y, float z, float absTime) {
     PacketWriter w = new PacketWriter();
     w.u32(101).u32(202).u32(0x1234).u8(0);
-    w.f32(x).f32(y).f32(z);
+    w.u32(Float.floatToRawIntBits(x) & 0xFFFFFFFFL)
+        .u32(Float.floatToRawIntBits(y) & 0xFFFFFFFFL)
+        .u32(Float.floatToRawIntBits(z) & 0xFFFFFFFFL);
     w.u16(1).u16(0).u16(0).u16(1);
-    w.f32(absTime);
+    w.u32(Float.floatToRawIntBits(absTime) & 0xFFFFFFFFL);
     return w.toByteArray();
   }
 
   private static byte[] rawActionWire(float x, float y, float z, float absTime, float prevTime) {
     PacketWriter w = new PacketWriter();
     w.bytes(rawVillageActionWire(x, y, z, absTime));
-    w.u32(777).u32(201).f32(prevTime).u8(0);
+    w.u32(777).u32(201).u32(Float.floatToRawIntBits(prevTime) & 0xFFFFFFFFL).u8(0);
     return w.toByteArray();
   }
 

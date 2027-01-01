@@ -214,6 +214,107 @@ public final class PacketReaderBoundsRegression {
     if (!Arrays.equals(new byte[] {'A', 0, 'B', 0, 0, 0, 0, 0}, fixedWide)) {
       throw new AssertionError("fixedUtf16(\"AB\", 4) zero-padding mismatch");
     }
+
+    verifyWriterFloatFiniteness();
+    verifyWriterFixedUpperBoundsAndUtf16Safety();
+  }
+
+  private static void verifyWriterFloatFiniteness() {
+    PacketWriter guarded = new PacketWriter().u8(0x5A);
+    float[] badFloats = {Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY};
+    for (float bad : badFloats) {
+      expectIllegalArg("f32(" + bad + ")", () -> guarded.f32(bad));
+      assertEquals(1, guarded.size(), "writer size unchanged after rejected f32(" + bad + ")");
+    }
+
+    double[] badDoubles = {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY};
+    for (double bad : badDoubles) {
+      expectIllegalArg("f64(" + bad + ")", () -> guarded.f64(bad));
+      assertEquals(1, guarded.size(), "writer size unchanged after rejected f64(" + bad + ")");
+    }
+
+    byte[] finiteEncoded =
+        new PacketWriter()
+            .f32(-0.0F)
+            .f32(0.0F)
+            .f32(12.75F)
+            .f64(-0.0D)
+            .f64(0.0D)
+            .f64(-42.125D)
+            .toByteArray();
+    PacketReader reader = new PacketReader(finiteEncoded);
+    assertEquals(Float.floatToRawIntBits(-0.0F), (int) reader.u32(), "f32(-0.0F) preserves sign bit");
+    assertEquals(Float.floatToRawIntBits(0.0F), (int) reader.u32(), "f32(0.0F) raw bits");
+    assertEquals(Float.floatToRawIntBits(12.75F), (int) reader.u32(), "f32(12.75F) raw bits");
+    if (reader.u64() != Double.doubleToRawLongBits(-0.0D)) {
+      throw new AssertionError("f64(-0.0D) must preserve sign bit");
+    }
+    if (reader.u64() != Double.doubleToRawLongBits(0.0D)) {
+      throw new AssertionError("f64(0.0D) raw bits mismatch");
+    }
+    if (reader.u64() != Double.doubleToRawLongBits(-42.125D)) {
+      throw new AssertionError("f64(-42.125D) raw bits mismatch");
+    }
+    assertEquals(0, reader.remaining(), "finite float/double payload fully consumed");
+  }
+
+  private static void verifyWriterFixedUpperBoundsAndUtf16Safety() {
+    PacketWriter guarded = new PacketWriter().u8(0x5A);
+    int maxFixedBytes = PacketWriter.MAX_FIXED_BYTES;
+    int maxCodeUnits = maxFixedBytes / 2;
+
+    expectIllegalArg(
+        "fixedBytes(MAX_FIXED_BYTES + 1)",
+        () -> guarded.fixedBytes(new byte[4], maxFixedBytes + 1));
+    assertEquals(1, guarded.size(), "writer size unchanged after oversized fixedBytes");
+
+    expectIllegalArg(
+        "fixedBytes(Integer.MAX_VALUE)",
+        () -> guarded.fixedBytes(new byte[4], Integer.MAX_VALUE));
+    assertEquals(1, guarded.size(), "writer size unchanged after MAX_VALUE fixedBytes");
+
+    expectIllegalArg(
+        "fixedUtf16(maxCodeUnits + 1)", () -> guarded.fixedUtf16("abc", maxCodeUnits + 1));
+    assertEquals(1, guarded.size(), "writer size unchanged after oversized fixedUtf16");
+
+    expectIllegalArg("fixedUtf16 embedded NUL", () -> guarded.fixedUtf16("a\0b", 4));
+    assertEquals(1, guarded.size(), "writer size unchanged after fixedUtf16 embedded NUL");
+
+    expectIllegalArg("fixedUtf16 embedded NUL with codeUnits=0", () -> guarded.fixedUtf16("a\0b", 0));
+    assertEquals(1, guarded.size(), "writer size unchanged after zero-len fixedUtf16 NUL");
+
+    byte[] maxBytesOut = new PacketWriter().fixedBytes(new byte[] {0x7F}, maxFixedBytes).toByteArray();
+    assertEquals(maxFixedBytes, maxBytesOut.length, "fixedBytes accepts MAX_FIXED_BYTES");
+    assertEquals(0x7F, maxBytesOut[0] & 0xFF, "fixedBytes max first byte");
+    assertEquals(0, maxBytesOut[maxFixedBytes - 1] & 0xFF, "fixedBytes max trailing zero pad");
+
+    byte[] maxUtf16Out = new PacketWriter().fixedUtf16("Z", maxCodeUnits).toByteArray();
+    assertEquals(maxCodeUnits * 2, maxUtf16Out.length, "fixedUtf16 accepts MAX_FIXED_BYTES / 2");
+    assertEquals('Z', maxUtf16Out[0] & 0xFF, "fixedUtf16 max first byte");
+    assertEquals(0, maxUtf16Out[maxUtf16Out.length - 1] & 0xFF, "fixedUtf16 max trailing pad");
+
+    // 截断边界落在代理对高代理时不能写出孤立高代理码元 0xD83D
+    String emoji = "\uD83D\uDE00";
+    byte[] cutAtEmojiStart = new PacketWriter().fixedUtf16(emoji, 1).toByteArray();
+    if (!Arrays.equals(new byte[] {0, 0}, cutAtEmojiStart)) {
+      throw new AssertionError("fixedUtf16(emoji, 1) must not emit lone high surrogate");
+    }
+
+    byte[] cutAfterAsciiBeforeEmoji = new PacketWriter().fixedUtf16("A" + emoji, 2).toByteArray();
+    if (!Arrays.equals(new byte[] {'A', 0, 0, 0}, cutAfterAsciiBeforeEmoji)) {
+      throw new AssertionError("fixedUtf16(\"A\" + emoji, 2) must drop split high surrogate and zero-pad");
+    }
+
+    byte[] keepCompletePair = new PacketWriter().fixedUtf16("A" + emoji + "B", 3).toByteArray();
+    if (!Arrays.equals(
+        new byte[] {'A', 0, (byte) 0x3D, (byte) 0xD8, 0x00, (byte) 0xDE}, keepCompletePair)) {
+      throw new AssertionError("fixedUtf16(\"A\" + emoji + \"B\", 3) must preserve complete surrogate pair");
+    }
+
+    byte[] nullFixedUtf16 = new PacketWriter().fixedUtf16(null, 2).toByteArray();
+    if (!Arrays.equals(new byte[] {0, 0, 0, 0}, nullFixedUtf16)) {
+      throw new AssertionError("fixedUtf16(null, 2) must zero-fill");
+    }
   }
 
   private static void verifyValidReadsAndBoundaries() {

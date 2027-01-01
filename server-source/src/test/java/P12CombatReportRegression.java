@@ -2983,7 +2983,7 @@ public final class P12CombatReportRegression {
         .f32(dx).f32(dy).f32(dz) // Direction
         .f32(1.0F).f32(1.0F).f32(1.0F) // Scale
         .u8(0) // Following
-        .f32(duration) // Duration
+        .u32(Float.floatToRawIntBits(duration) & 0xFFFFFFFFL) // Duration
         .toByteArray();
   }
 

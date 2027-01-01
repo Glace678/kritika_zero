@@ -178,7 +178,12 @@ public final class L095_MoveDecodeAndCommitGuardTest {
 
     // 1. Wire-encoded NaN packet rejected during single-pass decode
     PacketWriter nanWriter = new PacketWriter();
-    nanWriter.u32(PLAYER_SERIAL).f32(Float.NaN).f32(0f).f32(50f).u32(100);
+    nanWriter
+        .u32(PLAYER_SERIAL)
+        .u32(Float.floatToRawIntBits(Float.NaN) & 0xFFFFFFFFL)
+        .f32(0f)
+        .f32(50f)
+        .u32(100);
     Packet nanWirePkt = new Packet(VillagePositionStream.OP_POSITION_SYNC, nanWriter.toByteArray());
     CommitResult wireRes = guard.validateAndCommit(
         nanWirePkt, PLAYER_SERIAL, BASE_NANOS + STEP_10HZ_NANOS,

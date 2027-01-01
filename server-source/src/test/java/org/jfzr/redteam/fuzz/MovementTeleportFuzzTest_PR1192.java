@@ -281,13 +281,23 @@ public final class MovementTeleportFuzzTest_PR1192 {
 
   private static Packet rawPositionSyncPacket(int serial, float x, float y, float z, int ts) {
     PacketWriter w = new PacketWriter();
-    w.u32(serial).f32(x).f32(y).f32(z).u32(ts);
+    w.u32(serial)
+        .u32(Float.floatToRawIntBits(x) & 0xFFFFFFFFL)
+        .u32(Float.floatToRawIntBits(y) & 0xFFFFFFFFL)
+        .u32(Float.floatToRawIntBits(z) & 0xFFFFFFFFL)
+        .u32(ts);
     return new Packet(VillagePositionStream.OP_POSITION_SYNC, w.toByteArray());
   }
 
   private static Packet encode0968(int serial, float x, float y, float z) {
     PacketWriter w = new PacketWriter();
-    w.u32(serial).f32(x).f32(y).f32(z).f32(0f).f32(0f).f32(1f);
+    w.u32(serial)
+        .u32(Float.floatToRawIntBits(x) & 0xFFFFFFFFL)
+        .u32(Float.floatToRawIntBits(y) & 0xFFFFFFFFL)
+        .u32(Float.floatToRawIntBits(z) & 0xFFFFFFFFL)
+        .f32(0f)
+        .f32(0f)
+        .f32(1f);
     return new Packet(OP_SIMPLE_0968, w.toByteArray());
   }
 
@@ -295,7 +305,9 @@ public final class MovementTeleportFuzzTest_PR1192 {
     PacketWriter w = new PacketWriter();
     w.u16(OpcodeHash.hash16("SyncList")).u16(52878).u32(1);
     w.u32(serial).u16(OpcodeHash.hash16("item_second_0")).u16(5073);
-    w.f32(x).f32(y).f32(z);
+    w.u32(Float.floatToRawIntBits(x) & 0xFFFFFFFFL)
+        .u32(Float.floatToRawIntBits(y) & 0xFFFFFFFFL)
+        .u32(Float.floatToRawIntBits(z) & 0xFFFFFFFFL);
     for (int i = 0; i < 5; i++) {
       w.f32(0f);
     }
