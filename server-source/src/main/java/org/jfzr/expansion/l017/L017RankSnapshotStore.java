@@ -6,6 +6,7 @@
 
 package org.jfzr.expansion.l017;
 
+import java.math.BigInteger;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -399,7 +400,7 @@ public final class L017RankSnapshotStore {
   private static long sumPlayerDamage(List<PlayerContribution> players) {
     long total = 0L;
     for (PlayerContribution p : players) {
-      total += p.totalDamage();
+      total = saturatingAdd(total, p.totalDamage());
     }
     return total;
   }
@@ -407,15 +408,32 @@ public final class L017RankSnapshotStore {
   private static long sumGuildDamage(List<GuildContribution> guilds) {
     long total = 0L;
     for (GuildContribution g : guilds) {
-      total += g.totalDamage();
+      total = saturatingAdd(total, g.totalDamage());
     }
     return total;
   }
 
-  private static int computeShareBps(long part, long total) {
+  private static long saturatingAdd(long current, long delta) {
+    if (delta <= 0L) {
+      return current;
+    }
+    return Long.MAX_VALUE - current < delta ? Long.MAX_VALUE : current + delta;
+  }
+
+  public static int computeShareBps(long part, long total) {
     if (part <= 0L || total <= 0L) {
       return 0;
     }
-    return (int) Math.min(10_000L, (part * 10_000L) / total);
+    if (part >= total) {
+      return 10_000;
+    }
+    if (part <= Long.MAX_VALUE / 10_000L) {
+      return (int) ((part * 10_000L) / total);
+    }
+    long bps = BigInteger.valueOf(part)
+        .multiply(BigInteger.valueOf(10_000L))
+        .divide(BigInteger.valueOf(total))
+        .longValueExact();
+    return (int) Math.min(10_000L, Math.max(0L, bps));
   }
 }

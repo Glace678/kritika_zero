@@ -51,7 +51,10 @@ public final class L017ConcurrencyAndIdempotencyTest {
     verifyCrossRestartReplayIdempotency();
     verifyInventoryFullRollbackAndRetryAfterFreeingSlot();
     verifyEmptyDbReadOnlyQueriesCreateZeroTables();
-    System.out.println("PASS L017ConcurrencyAndIdempotencyTest: all 6 cases passed");
+    verifyFinisherConflictRollsBackInstanceWithoutSplitBrain();
+    verifyTryClaimFinisherRejectsActiveAndExpiredInstances();
+    verifyThreeChannelGuardsAndLargeDamageShareBps();
+    System.out.println("PASS L017ConcurrencyAndIdempotencyTest: all 9 cases passed");
   }
 
   private static void verifyTenThreadFinisherRaceAtPointOnePercentHp() throws Exception {
@@ -390,6 +393,233 @@ public final class L017ConcurrencyAndIdempotencyTest {
         check(rs.next() && rs.getInt(1) == 0, "read-only queries on empty DB must create 0 L017 tables");
       }
       System.out.println("Case 6 (empty DB read-only queries create 0 tables): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyFinisherConflictRollsBackInstanceWithoutSplitBrain() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-finisher-split-brain-");
+    try (Database db = openDb(tmpDir)) {
+      Instant t0 = Instant.parse("2026-12-26T13:45:00Z");
+      WorldBossService.ensureSchema(db);
+      var inst = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", 10_000L, t0, t0.plusSeconds(300), t0);
+      // 预插脏尾刀记录 (instanceId, charA=7001)，模拟跨表尾刀主键冲突场景。
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("CREATE TABLE IF NOT EXISTS l017_wb_finisher_claims ("
+            + "instance_id INTEGER PRIMARY KEY,"
+            + "character_id INTEGER NOT NULL CHECK(character_id > 0),"
+            + "player_name TEXT NOT NULL DEFAULT '',"
+            + "guild_id INTEGER NOT NULL DEFAULT 0,"
+            + "class_type INTEGER NOT NULL DEFAULT 0,"
+            + "killed_at INTEGER NOT NULL)");
+        st.execute("INSERT INTO l017_wb_finisher_claims VALUES("
+            + inst.instanceId() + ", 7001, 'CharA', 10, 1, " + t0.plusSeconds(2).getEpochSecond() + ")");
+      }
+
+      AtomicInteger broadcastCount = new AtomicInteger();
+      L017AtomicFinisherArbiter arbiter =
+          new L017AtomicFinisherArbiter(claim -> broadcastCount.incrementAndGet());
+      CombatArbitrationResult res = arbiter.recordDamageAndArbitrate(
+          db, inst.instanceId(), 7002L, "CharB", 20L, 2, 10_000L, t0.plusSeconds(5));
+      check(!res.applied() && !res.killedNow() && !res.finisherWon()
+          && "already_claimed_db".equals(res.reason()),
+          "conflicting fatal hit must return already_claimed_db, got " + res);
+      check(broadcastCount.get() == 0, "conflicting fatal hit must not fire GloryBroadcastHook");
+      check(arbiter.cachedFinisherCharacterId(inst.instanceId()) == 7001L,
+          "CAS cache must sync to existing finisher charA before tx close");
+
+      try (Connection conn = db.open()) {
+        var after = WorldBossService.findById(conn, inst.instanceId()).orElseThrow();
+        check("ACTIVE".equals(after.status()),
+            "wb_instances.status must roll back to ACTIVE, got " + after.status());
+        check(after.finishCharacterId() != 7002L && after.finishCharacterId() == 0L,
+            "wb_instances.finish_character_id must not be charB, got " + after.finishCharacterId());
+        check(after.currentHp() == 10_000L,
+            "wb_instances.current_hp must roll back to 10000, got " + after.currentHp());
+      }
+      System.out.println("Case 7 (finisher PK conflict rolls back wb_instances without split-brain): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyTryClaimFinisherRejectsActiveAndExpiredInstances() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-try-claim-guard-");
+    try (Database db = openDb(tmpDir)) {
+      Instant t0 = Instant.parse("2026-12-26T13:45:00Z");
+      WorldBossService.ensureSchema(db);
+      var activeInst = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", 10_000L, t0, t0.plusSeconds(300), t0);
+      var expiredInst = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", 10_000L, t0.minusSeconds(600), t0.minusSeconds(300),
+          t0.minusSeconds(600));
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("UPDATE wb_instances SET status='EXPIRED' WHERE instance_id="
+            + expiredInst.instanceId());
+      }
+
+      AtomicInteger broadcastCount = new AtomicInteger();
+      L017AtomicFinisherArbiter arbiter =
+          new L017AtomicFinisherArbiter(claim -> broadcastCount.incrementAndGet());
+
+      var activeRes = arbiter.tryClaimFinisher(
+          db, activeInst.instanceId(), 8001L, "EarlyGrabber", 1L, 1, t0.plusSeconds(5));
+      check(!activeRes.won() && "not_killed".equals(activeRes.reason()),
+          "tryClaimFinisher on ACTIVE instance must be rejected, got " + activeRes);
+      check(arbiter.cachedFinisherCharacterId(activeInst.instanceId()) == 0L,
+          "rejected ACTIVE tryClaimFinisher must release CAS lock");
+
+      var expiredRes = arbiter.tryClaimFinisher(
+          db, expiredInst.instanceId(), 8002L, "ExpiredGrabber", 1L, 1, t0.plusSeconds(5));
+      check(!expiredRes.won() && "not_killed".equals(expiredRes.reason()),
+          "tryClaimFinisher on EXPIRED instance must be rejected, got " + expiredRes);
+      check(broadcastCount.get() == 0,
+          "GloryBroadcastHook must fire 0 times for ACTIVE/EXPIRED rejections");
+      check(L017AtomicFinisherArbiter.findFinisher(db, activeInst.instanceId()).isEmpty(),
+          "ACTIVE instance must have no finisher claim row");
+      check(L017AtomicFinisherArbiter.findFinisher(db, expiredInst.instanceId()).isEmpty(),
+          "EXPIRED instance must have no finisher claim row");
+
+      // 确认 CAS 锁未污染：ACTIVE 实例随后由合法玩家击杀仍可正常仲裁。
+      var legitKill = arbiter.recordDamageAndArbitrate(
+          db, activeInst.instanceId(), 8003L, "LegitFinisher", 1L, 1, 10_000L, t0.plusSeconds(10));
+      check(legitKill.finisherWon() && broadcastCount.get() == 1,
+          "legit kill after rejected tryClaimFinisher must succeed and broadcast once");
+      System.out.println("Case 8 (tryClaimFinisher rejects ACTIVE & EXPIRED with 0 broadcasts): PASS");
+    } finally {
+      deleteTree(tmpDir);
+    }
+  }
+
+  private static void verifyThreeChannelGuardsAndLargeDamageShareBps() throws Exception {
+    Path tmpDir = Files.createTempDirectory("l017-three-channel-guards-");
+    try (Database db = openDb(tmpDir)) {
+      WorldBossCatalog catalog = loadTestCatalog(tmpDir);
+      seedAuthoritativeInventorySchema(db, 32);
+      seedStandardItems(db);
+      seedCharacter(db, 9001L, "OldRoundHero");
+      seedCharacter(db, 9002L, "LowDamageHero");
+      seedCharacter(db, 9003L, "LegacyClaimHero");
+      seedCharacter(db, 9004L, "LeechFinisher");
+
+      Instant t0 = Instant.parse("2026-12-26T13:45:00Z");
+      WorldBossService.ensureSchema(db);
+      L017AtomicFinisherArbiter arbiter = new L017AtomicFinisherArbiter();
+
+      // 1) 过期被新轮次覆盖的旧实例拒领（expired_window）
+      var oldInst = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", 10_000L, t0, t0.plusSeconds(300), t0);
+      arbiter.recordDamageAndArbitrate(
+          db, oldInst.instanceId(), 9001L, "OldRoundHero", 1L, 1, 10_000L, t0.plusSeconds(5));
+      WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", 10_000L, t0.plusSeconds(600), t0.plusSeconds(900),
+          t0.plusSeconds(600));
+      ClaimResult supersededRes = L017IdempotentRewardLedger.claimReward(
+          db, oldInst.instanceId(), 9001L, RewardChannel.DAMAGE_TIER, catalog, t0.plusSeconds(610));
+      check(!supersededRes.claimed() && "expired_window".equals(supersededRes.reason()),
+          "superseded instance must return expired_window, got " + supersededRes);
+
+      // 2) 逃逸（EXPIRED）实例拒领尾刀彩蛋
+      var escapedInst = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", 10_000L, t0.plusSeconds(1200), t0.plusSeconds(1500),
+          t0.plusSeconds(1200));
+      arbiter.recordDamageAndArbitrate(
+          db, escapedInst.instanceId(), 9002L, "LowDamageHero", 1L, 1, 500L, t0.plusSeconds(1210));
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("UPDATE wb_instances SET status='EXPIRED' WHERE instance_id="
+            + escapedInst.instanceId());
+      }
+      ClaimResult escapedEgg = L017IdempotentRewardLedger.claimReward(
+          db, escapedInst.instanceId(), 9002L, RewardChannel.FINISHER_EASTER_EGG,
+          catalog, t0.plusSeconds(1510));
+      check(!escapedEgg.claimed() && "not_killed".equals(escapedEgg.reason()),
+          "EXPIRED instance must reject FINISHER_EASTER_EGG as not_killed, got " + escapedEgg);
+
+      // 3) 伤害低于最低档位（5% < 10% 门槛 -> 空奖励）返回 empty_reward 且不写入 l017_wb_reward_ledger
+      ClaimResult emptyDmg = L017IdempotentRewardLedger.claimReward(
+          db, escapedInst.instanceId(), 9002L, RewardChannel.DAMAGE_TIER,
+          catalog, t0.plusSeconds(1515));
+      check(!emptyDmg.claimed() && !emptyDmg.alreadyClaimed() && "empty_reward".equals(emptyDmg.reason()),
+          "sub-threshold damage must return empty_reward, got " + emptyDmg);
+      check(!L017IdempotentRewardLedger.hasClaimed(
+          db, escapedInst.instanceId(), 9002L, RewardChannel.DAMAGE_TIER),
+          "empty_reward must NOT write a receipt into l017_wb_reward_ledger");
+
+      // 4) 新轮次击杀：验证旧表 wb_reward_claims 互斥，以及未入有效贡献快照的尾刀者拒领彩蛋
+      var latestInst = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", 10_000L, t0.plusSeconds(1800), t0.plusSeconds(2100),
+          t0.plusSeconds(1800));
+      arbiter.recordDamageAndArbitrate(
+          db, latestInst.instanceId(), 9003L, "LegacyClaimHero", 10L, 1, 9_950L,
+          t0.plusSeconds(1810));
+      var leechKill = arbiter.recordDamageAndArbitrate(
+          db, latestInst.instanceId(), 9004L, "LeechFinisher", 20L, 1, 50L,
+          t0.plusSeconds(1815));
+      check(leechKill.finisherWon(), "LeechFinisher dealt last 50 HP");
+
+      // 反划水过滤门槛 minPlayerDamage=100 将 9004L（仅 50 伤害）排除出冻结快照
+      L017EffectiveContributionFilter_PR901 strictFilter =
+          L017EffectiveContributionFilter_PR901.withMinDamage(100L, 100L);
+      ClaimResult leechEgg = L017IdempotentRewardLedger.claimReward(
+          db, latestInst.instanceId(), 9004L, RewardChannel.FINISHER_EASTER_EGG,
+          catalog, strictFilter, t0.plusSeconds(1820));
+      check(!leechEgg.claimed() && "no_contribution".equals(leechEgg.reason()),
+          "finisher filtered out of effective snapshot must be rejected, got " + leechEgg);
+
+      // 模拟旧表 wb_reward_claims 已有 9003L 领取记录 -> 新账本 DAMAGE_TIER 与 RANK_SETTLEMENT 互斥拒领
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute("INSERT INTO wb_reward_claims VALUES("
+            + latestInst.instanceId() + ", 9003, 1, 0, 500, 'Item_WB_Damage:3', "
+            + t0.plusSeconds(1825).getEpochSecond() + ")");
+      }
+      ClaimResult legacyDmg = L017IdempotentRewardLedger.claimReward(
+          db, latestInst.instanceId(), 9003L, RewardChannel.DAMAGE_TIER,
+          catalog, strictFilter, t0.plusSeconds(1830));
+      check(!legacyDmg.claimed() && legacyDmg.alreadyClaimed()
+          && "already_claimed".equals(legacyDmg.reason()),
+          "DAMAGE_TIER must be blocked when wb_reward_claims already has record, got " + legacyDmg);
+      ClaimResult legacyRank = L017IdempotentRewardLedger.claimReward(
+          db, latestInst.instanceId(), 9003L, RewardChannel.RANK_SETTLEMENT,
+          catalog, strictFilter, t0.plusSeconds(1831));
+      check(!legacyRank.claimed() && legacyRank.alreadyClaimed()
+          && "already_claimed".equals(legacyRank.reason()),
+          "RANK_SETTLEMENT must be blocked when wb_reward_claims already has record, got " + legacyRank);
+
+      // 5) 大伤害 computeShareBps 与快照冻结无溢出验证
+      long halfMax = Long.MAX_VALUE / 2L;
+      int halfBps = L017RankSnapshotStore.computeShareBps(halfMax, Long.MAX_VALUE);
+      check(halfBps >= 0 && halfBps <= 10_000 && halfBps == 4_999,
+          "computeShareBps(Long.MAX_VALUE/2, Long.MAX_VALUE) must be 4999, got " + halfBps);
+      int exactHalfBps = L017RankSnapshotStore.computeShareBps(halfMax, halfMax * 2L);
+      check(exactHalfBps == 5_000, "exact half share_bps must be 5000, got " + exactHalfBps);
+      int fullBps = L017RankSnapshotStore.computeShareBps(Long.MAX_VALUE, Long.MAX_VALUE);
+      check(fullBps == 10_000, "full share_bps must be 10000, got " + fullBps);
+
+      var hugeInst = WorldBossService.spawnInstance(
+          db, 0, 1, "Stage_WB", "Npc_WB", Long.MAX_VALUE, t0.plusSeconds(2400),
+          t0.plusSeconds(2700), t0.plusSeconds(2400));
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.executeUpdate("UPDATE wb_instances SET status='KILLED', current_hp=0 WHERE instance_id="
+            + hugeInst.instanceId());
+        st.execute("INSERT INTO wb_damage_log VALUES(" + hugeInst.instanceId()
+            + ", 9001, 'HugeA', 1, 1, " + halfMax + ", 10, " + t0.plusSeconds(2405).toEpochMilli() + ")");
+        st.execute("INSERT INTO wb_damage_log VALUES(" + hugeInst.instanceId()
+            + ", 9002, 'HugeB', 2, 1, " + halfMax + ", 10, " + t0.plusSeconds(2406).toEpochMilli() + ")");
+      }
+      var hugeFreeze = L017RankSnapshotStore.freezeSnapshot(
+          db, hugeInst.instanceId(), L017EffectiveContributionFilter_PR901.defaultFilter(),
+          t0.plusSeconds(2410));
+      check(hugeFreeze.frozenNow(), "huge damage snapshot freeze must succeed");
+      List<SnapshotEntry> hugeBoard =
+          L017RankSnapshotStore.individualLeaderboard(db, hugeInst.instanceId(), 10);
+      check(hugeBoard.size() == 2, "huge damage leaderboard size must be 2");
+      for (SnapshotEntry entry : hugeBoard) {
+        check(entry.shareBps() == 5_000,
+            "huge damage snapshot share_bps must be 5000 without overflow, got " + entry.shareBps());
+      }
+      System.out.println("Case 9 (three-channel guards + legacy mutex + large-damage share_bps): PASS");
     } finally {
       deleteTree(tmpDir);
     }
