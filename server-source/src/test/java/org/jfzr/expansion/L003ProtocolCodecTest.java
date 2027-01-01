@@ -5,11 +5,17 @@
 
 package org.jfzr.expansion;
 
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.jfzr.config.ServerConfig;
+import org.jfzr.data.Database;
 import org.jfzr.expansion.l003.L003ClassChangeCodec;
 import org.jfzr.expansion.l003.L003ClassChangeCodec.DecodeResult;
 import org.jfzr.expansion.l003.L003ClassChangeCodec.DecodedRequest;
@@ -17,6 +23,10 @@ import org.jfzr.expansion.l003.L003ClassChangeCodec.WireSchemaVersion;
 import org.jfzr.expansion.l003.L003ClassChangeEndpoint;
 import org.jfzr.expansion.l003.L003ClassChangeService;
 import org.jfzr.expansion.l003.L003ClassChangeService.ExecutionResult;
+import org.jfzr.expansion.l003.L003ErrorCode;
+import org.jfzr.expansion.l003.L003RejectionException;
+import org.jfzr.expansion.l003.L003SkillMigrationEngine;
+import org.jfzr.game.GameContext;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketWriter;
@@ -27,12 +37,14 @@ import org.jfzr.session.Stage;
 public final class L003ProtocolCodecTest {
   private L003ProtocolCodecTest() {}
 
-  public static void main(String[] args) {
+  public static void main(String[] args) throws Exception {
     verifyDualOpcodeMapping();
     verifyS2cFourByteLittleEndianEncoding();
     verifyValidV1AndV2DecodingWithAndWithoutNativeTrailer();
     verifyMalformedAndFuzzRejection();
     verifyEndpointSuccessAndFailClosedPaths();
+    verifyFourSessionGates();
+    verifyBusinessRejectionExceptionMapping();
     System.out.println("l003_protocol_codec_test: all checks passed");
   }
 
@@ -267,6 +279,216 @@ public final class L003ProtocolCodecTest {
         L003ClassChangeCodec.ERR_SERVICE_UNAVAILABLE,
         L003ClassChangeCodec.decodeResult(waveReplies.get(0)),
         "WaveRouter takeover never returns fake Result=0");
+  }
+
+  private static void verifyFourSessionGates() throws Exception {
+    AtomicInteger serviceCalls = new AtomicInteger();
+    L003ClassChangeEndpoint endpoint =
+        L003ClassChangeEndpoint.withService(
+            (ctx, sess, req) -> {
+              serviceCalls.incrementAndGet();
+              return ExecutionResult.committedSuccess();
+            });
+    Packet req = L003ClassChangeCodec.encodeC2sV1(0x259A, 0, 1, "WARRIOR_DOOMBLADE");
+
+    // Gate 1: shutdownRequested must be rejected before invoking service.
+    Session shuttingDown = new Session("gate-shutdown", null, Stage.GAME);
+    shuttingDown.characterId(101);
+    shuttingDown.shutdownRequested(true);
+    assertEquals(
+        L003ClassChangeCodec.ERR_INVALID_SESSION,
+        L003ClassChangeCodec.decodeResult(endpoint.handlePacket(null, shuttingDown, req)),
+        "shutdownRequested session rejected");
+    assertEquals(0, serviceCalls.get(), "service NOT called on shutdownRequested");
+
+    // Gate 2: open LoadingGate must be rejected; closing it allows execution.
+    Session loading = new Session("gate-loading", null, Stage.GAME);
+    loading.characterId(102);
+    loading.gate().open("portal-loading");
+    assertEquals(
+        L003ClassChangeCodec.ERR_INVALID_SESSION,
+        L003ClassChangeCodec.decodeResult(endpoint.handlePacket(null, loading, req)),
+        "loading-gate-open session rejected");
+    assertEquals(0, serviceCalls.get(), "service NOT called while loading gate open");
+    loading.gate().discard("loading-finished");
+    assertEquals(
+        L003ClassChangeCodec.RESULT_OK,
+        L003ClassChangeCodec.decodeResult(endpoint.handlePacket(null, loading, req)),
+        "loading-gate-closed session allowed");
+    assertEquals(1, serviceCalls.get(), "service invoked once loading gate closed");
+
+    // Gate 3: secondPasswordRequired without authentication must be rejected; once authed allowed.
+    Session unauthed2p = new Session("gate-2p", null, Stage.GAME);
+    unauthed2p.characterId(103);
+    unauthed2p.secondPasswordRequired(true);
+    assertEquals(
+        L003ClassChangeCodec.ERR_INVALID_SESSION,
+        L003ClassChangeCodec.decodeResult(endpoint.handlePacket(null, unauthed2p, req)),
+        "unauthenticated second-password session rejected");
+    assertEquals(1, serviceCalls.get(), "service NOT called before second password auth");
+    unauthed2p.secondPasswordAuthenticated(true);
+    assertEquals(
+        L003ClassChangeCodec.RESULT_OK,
+        L003ClassChangeCodec.decodeResult(endpoint.handlePacket(null, unauthed2p, req)),
+        "authenticated second-password session allowed");
+    assertEquals(2, serviceCalls.get(), "service invoked after second password auth");
+
+    // Gate 4: active account ownership under real GameContext (takeover / displaced session).
+    verifyActiveAccountOwnerGate(endpoint, req, serviceCalls);
+  }
+
+  private static void verifyActiveAccountOwnerGate(
+      L003ClassChangeEndpoint endpoint, Packet req, AtomicInteger serviceCalls) throws Exception {
+    Path workDir = Files.createTempDirectory("l003-codec-owner-");
+    Path dbPath = workDir.resolve("owner.db");
+    Path resDir = workDir.resolve("res");
+    Files.createDirectories(resDir);
+    EmbeddedChannel chOld = new EmbeddedChannel();
+    EmbeddedChannel chNew = new EmbeddedChannel();
+    GameContext ctx = null;
+    try (Database db = new Database(dbPath.toString())) {
+      db.applySchema();
+      ctx = createGameContext(buildTestConfig(dbPath, resDir), db);
+
+      Session oldSess = new Session("gate-owner-old", chOld, Stage.GAME);
+      oldSess.account("l003_owner_acct");
+      oldSess.characterId(201);
+      // Not yet claimed in SessionManager -> rejected.
+      assertEquals(
+          L003ClassChangeCodec.ERR_INVALID_SESSION,
+          L003ClassChangeCodec.decodeResult(endpoint.handlePacket(ctx, oldSess, req)),
+          "unregistered session rejected by active-owner gate");
+      int callsBefore = serviceCalls.get();
+
+      ctx.sessions().claimAccountOwnership(oldSess);
+      assertEquals(
+          L003ClassChangeCodec.RESULT_OK,
+          L003ClassChangeCodec.decodeResult(endpoint.handlePacket(ctx, oldSess, req)),
+          "active owner session allowed");
+      assertEquals(callsBefore + 1, serviceCalls.get(), "service invoked for active owner");
+
+      // New login takes over account ownership -> oldSess is displaced and must be rejected.
+      Session newSess = new Session("gate-owner-new", chNew, Stage.GAME);
+      newSess.account("l003_owner_acct");
+      newSess.characterId(201);
+      ctx.sessions().claimAccountOwnership(newSess);
+
+      assertEquals(
+          L003ClassChangeCodec.ERR_INVALID_SESSION,
+          L003ClassChangeCodec.decodeResult(endpoint.handlePacket(ctx, oldSess, req)),
+          "displaced/non-owner session rejected");
+      assertEquals(callsBefore + 1, serviceCalls.get(), "service NOT called for displaced session");
+
+      assertEquals(
+          L003ClassChangeCodec.RESULT_OK,
+          L003ClassChangeCodec.decodeResult(endpoint.handlePacket(ctx, newSess, req)),
+          "new active owner session allowed");
+      assertEquals(callsBefore + 2, serviceCalls.get(), "service invoked for new active owner");
+    } finally {
+      if (ctx != null) {
+        ctx.close();
+      }
+      chOld.finishAndReleaseAll();
+      chNew.finishAndReleaseAll();
+      deleteTree(workDir);
+    }
+  }
+
+  private static void verifyBusinessRejectionExceptionMapping() {
+    Session validSession = new Session("biz-reject-sess", null, Stage.GAME);
+    validSession.characterId(301);
+    Packet req = L003ClassChangeCodec.encodeC2sV1(0x259A, 0, 2, "WARRIOR_DOOMBLADE");
+
+    // All 21 L003ErrorCode values thrown via L003RejectionException must map to ERR_BUSINESS_REJECTED(8).
+    L003ErrorCode[] allCodes = L003ErrorCode.values();
+    assertTrue(allCodes.length >= 21, "expected all L003ErrorCode variants");
+    for (L003ErrorCode code : allCodes) {
+      L003ClassChangeEndpoint ep =
+          L003ClassChangeEndpoint.withService(
+              (ctx, s, r) -> {
+                throw new L003RejectionException(code, "simulated rejection: " + code);
+              });
+      Packet reply = ep.handlePacket(null, validSession, req);
+      assertEquals(0x2724, reply.opcode(), "rejection reply opcode");
+      assertEquals(
+          L003ClassChangeCodec.ERR_BUSINESS_REJECTED,
+          L003ClassChangeCodec.decodeResult(reply),
+          "L003RejectionException(" + code + ") -> ERR_BUSINESS_REJECTED(8)");
+    }
+
+    // L003SkillMigrationEngine.Rejected must also map to ERR_BUSINESS_REJECTED(8).
+    for (L003SkillMigrationEngine.Reason reason : L003SkillMigrationEngine.Reason.values()) {
+      L003ClassChangeEndpoint ep =
+          L003ClassChangeEndpoint.withService(
+              (ctx, s, r) -> {
+                throw new L003SkillMigrationEngine.Rejected(reason, "simulated migration reject: " + reason);
+              });
+      Packet reply = ep.handlePacket(null, validSession, req);
+      assertEquals(
+          L003ClassChangeCodec.ERR_BUSINESS_REJECTED,
+          L003ClassChangeCodec.decodeResult(reply),
+          "L003SkillMigrationEngine.Rejected(" + reason + ") -> ERR_BUSINESS_REJECTED(8)");
+    }
+
+    // Unexpected internal exception must still map to ERR_INTERNAL_ERROR(9).
+    L003ClassChangeEndpoint internalErrEp =
+        L003ClassChangeEndpoint.withService(
+            (ctx, s, r) -> {
+              throw new RuntimeException("unexpected crash");
+            });
+    assertEquals(
+        L003ClassChangeCodec.ERR_INTERNAL_ERROR,
+        L003ClassChangeCodec.decodeResult(internalErrEp.handlePacket(null, validSession, req)),
+        "unknown RuntimeException -> ERR_INTERNAL_ERROR(9)");
+  }
+
+  private static ServerConfig buildTestConfig(Path dbPath, Path resDir) {
+    ServerConfig base = ServerConfig.load();
+    return new ServerConfig(
+        base.bindAddress(),
+        base.worldStatusPort(),
+        base.gatewayPort(),
+        base.gamePort(),
+        dbPath.toString(),
+        resDir.toAbsolutePath().toString(),
+        base.frameMode(),
+        base.frameDumpLimit(),
+        base.worldName(),
+        base.worldStatusText(),
+        base.advertiseHost(),
+        base.logLevel(),
+        base.worldStatusReplyEnabled(),
+        base.worldStatusReplyOp(),
+        base.handshakeReplyEnabled(),
+        base.loginBatchReplayEnabled(),
+        base.loginBatchReplyIndices(),
+        base.autoAdvanceEnabled(),
+        base.autoAdvanceSec(),
+        base.roleListFrom(),
+        base.roleListTo(),
+        base.keepAliveSec(),
+        base.keepAliveEnabled(),
+        base.worldStatusPushHex(),
+        base.soloBalance());
+  }
+
+  private static GameContext createGameContext(ServerConfig config, Database db) throws Exception {
+    Constructor<GameContext> ctor =
+        GameContext.class.getDeclaredConstructor(ServerConfig.class, Database.class);
+    ctor.setAccessible(true);
+    return ctor.newInstance(config, db);
+  }
+
+  private static void deleteTree(Path root) throws Exception {
+    if (root == null || !Files.exists(root)) {
+      return;
+    }
+    try (var walk = Files.walk(root)) {
+      var paths = walk.sorted((a, b) -> b.compareTo(a)).toList();
+      for (Path p : paths) {
+        Files.deleteIfExists(p);
+      }
+    }
   }
 
   private static byte[] withValidNativeTrailer(int opcode, byte[] payload) {

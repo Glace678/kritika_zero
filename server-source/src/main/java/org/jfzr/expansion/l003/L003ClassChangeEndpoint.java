@@ -102,7 +102,7 @@ public final class L003ClassChangeEndpoint {
       throw new IllegalArgumentException("Unsupported packet for L003ClassChangeEndpoint");
     }
     int requestOpcode = packet.opcode();
-    if (!isValidSession(session)) {
+    if (!isValidSession(context, session)) {
       return L003ClassChangeCodec.encodeResultForRequest(
           requestOpcode, L003ClassChangeCodec.ERR_INVALID_SESSION);
     }
@@ -121,8 +121,23 @@ public final class L003ClassChangeEndpoint {
     return L003ClassChangeCodec.encodeResultForRequest(requestOpcode, resultCode);
   }
 
-  private static boolean isValidSession(Session session) {
-    return session != null && !session.isRevoked() && session.characterId() > 0;
+  private static boolean isValidSession(GameContext context, Session session) {
+    if (session == null
+        || session.isRevoked()
+        || session.shutdownRequested()
+        || session.characterId() <= 0) {
+      return false;
+    }
+    if (session.gate() != null && session.gate().isOpen()) {
+      return false;
+    }
+    if (session.secondPasswordRequired() && !session.secondPasswordAuthenticated()) {
+      return false;
+    }
+    if (context != null && context.sessions() != null) {
+      return context.sessions().isActiveAccountOwner(session);
+    }
+    return true;
   }
 
   private int invokeServiceFailClosed(
@@ -138,6 +153,24 @@ public final class L003ClassChangeEndpoint {
       L003ClassChangeService.ExecutionResult outcome =
           this.service.execute(context, session, request);
       return resolveOutcomeCode(outcome, session, request);
+    } catch (L003RejectionException rejected) {
+      log.warn(
+          "[L003] class-change rejected op=0x{} charId={} targetClass={} errorCode={} reason={}",
+          Integer.toHexString(request.requestOpcode()).toUpperCase(),
+          session.characterId(),
+          request.targetClassId(),
+          rejected.errorCode(),
+          rejected.getMessage());
+      return L003ClassChangeCodec.ERR_BUSINESS_REJECTED;
+    } catch (L003SkillMigrationEngine.Rejected rejected) {
+      log.warn(
+          "[L003] class-change migration rejected op=0x{} charId={} targetClass={} reasonCode={} detail={}",
+          Integer.toHexString(request.requestOpcode()).toUpperCase(),
+          session.characterId(),
+          request.targetClassId(),
+          rejected.reason(),
+          rejected.getMessage());
+      return L003ClassChangeCodec.ERR_BUSINESS_REJECTED;
     } catch (Exception failure) {
       log.error(
           "[L003] class-change execution failed op=0x{} charId={} targetClass={}",

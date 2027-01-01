@@ -69,7 +69,11 @@ public final class L003ClassLineagePolicy {
 
   private static CharacterRow loadCharacter(Connection conn, long characterId)
       throws SQLException {
-    String sql = "SELECT id, class_id, level FROM game_character WHERE id = ? LIMIT 1";
+    boolean hasDeleteAt = TradeModels.columnExists(conn, "game_character", "delete_at");
+    String sql =
+        hasDeleteAt
+            ? "SELECT id, class_id, level FROM game_character WHERE id = ? AND delete_at IS NULL LIMIT 1"
+            : "SELECT id, class_id, level FROM game_character WHERE id = ? LIMIT 1";
     try (PreparedStatement ps = conn.prepareStatement(sql)) {
       ps.setLong(1, characterId);
       try (ResultSet rows = ps.executeQuery()) {
