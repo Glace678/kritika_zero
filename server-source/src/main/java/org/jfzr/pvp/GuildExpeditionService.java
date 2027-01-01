@@ -31,6 +31,7 @@ import org.jfzr.data.dao.GuildDao;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
 import org.jfzr.economy.zenith.UnifiedGameLedgerRepository;
+import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.SoloGuildProgress;
 import org.jfzr.game.GuildSync;
 import org.jfzr.protocol.LoginProtocolCodec;
@@ -42,6 +43,7 @@ import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
 import org.jfzr.protocol.PacketWriter;
 import org.jfzr.protocol.RoleListBuilder;
+import org.jfzr.redteam.guards.L072_TreasuryLedgerGuard;
 import org.jfzr.session.Session;
 
 public final class GuildExpeditionService {
@@ -840,7 +842,7 @@ public final class GuildExpeditionService {
         lock.setLong(6, now);
         lock.executeUpdate();
       }
-      creditExpeditionWallet(conn, share.characterId(), share.diamonds(), now);
+      creditExpeditionWallet(conn, runId, share.characterId(), share.diamonds(), now);
     }
   }
 
@@ -1006,43 +1008,72 @@ public final class GuildExpeditionService {
       String reqGuild = safeArgs.size() >= 2 ? safeArgs.get(0) : "";
       String newName = targetArg(safeArgs);
       long[] syncedGuildId = {0L};
-      var res = dao.runAtomic(true, conn -> {
-        var renameRes = GuildDao.renameGuild(conn, characterId, reqGuild, newName, nowMs);
-        if (renameRes.result() == 0) {
+      boolean[] goldDebited = {false};
+      GuildDao.RenameResult res;
+      try {
+        res = dao.runAtomic(true, conn -> {
+          long cost = GuildDao.renameGoldCost(conn);
+          var renameRes = GuildDao.renameGuild(conn, characterId, reqGuild, newName, nowMs);
+          if (renameRes.result() == 0) {
+            goldDebited[0] = cost > 0L;
+            var actor = GuildDao.loadActorGuild(conn, characterId);
+            if (actor != null) {
+              syncedGuildId[0] = actor.oid();
+            }
+          }
+          return renameRes;
+        });
+      } catch (BusinessRejectionException rejected) {
+        fillAdvancedFailure(op, account, overrides);
+        return;
+      }
+      overrides.put("GuildId", res.guildId());
+      overrides.put("BlockExpiration", SoloGuildProgress.toAppleMicros(res.blockExpirationMs()));
+      overrides.put("Result", res.result());
+      if (res.result() == 0) {
+        if (goldDebited[0]) {
+          overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+        }
+        if (syncedGuildId[0] > 0L) {
+          GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+        }
+      }
+      return;
+    }
+    long[] syncedGuildId = {0L};
+    boolean[] goldDebited = {false};
+    GuildDao.SkillLifecycleResult res;
+    try {
+      res = dao.runAtomic(true, conn -> {
+        var lifecycleRes = dispatchSkillLifecycle(conn, characterId, op, safeArgs, nowMs);
+        if (lifecycleRes.result() == 0) {
+          goldDebited[0] = (op == OP_EXTEND_GUILD_SKILL_EXPIRATION
+              && GuildDao.skillExtendGoldCost(conn) > 0L)
+              || (op == OP_RESET_GUILD_SKILL && GuildDao.skillResetGoldCost(conn) > 0L);
           var actor = GuildDao.loadActorGuild(conn, characterId);
           if (actor != null) {
             syncedGuildId[0] = actor.oid();
           }
         }
-        return renameRes;
+        return lifecycleRes;
       });
-      overrides.put("GuildId", res.guildId());
-      overrides.put("BlockExpiration", SoloGuildProgress.toAppleMicros(res.blockExpirationMs()));
-      overrides.put("Result", res.result());
-      if (res.result() == 0 && syncedGuildId[0] > 0L) {
-        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
-      }
+    } catch (BusinessRejectionException rejected) {
+      fillAdvancedFailure(op, account, overrides);
       return;
     }
-    long[] syncedGuildId = {0L};
-    var res = dao.runAtomic(true, conn -> {
-      var lifecycleRes = dispatchSkillLifecycle(conn, characterId, op, safeArgs, nowMs);
-      if (lifecycleRes.result() == 0) {
-        var actor = GuildDao.loadActorGuild(conn, characterId);
-        if (actor != null) {
-          syncedGuildId[0] = actor.oid();
-        }
-      }
-      return lifecycleRes;
-    });
     overrides.put("Result", res.result());
     if (op == OP_EXTEND_GUILD_SKILL_EXPIRATION) {
       overrides.put("GuildId", res.guildId());
       overrides.put("PlayerId", res.playerId().isBlank() ? account : res.playerId());
       overrides.put("ExpirationTime", SoloGuildProgress.toAppleMicros(res.expirationTimeMs()));
     }
-    if (res.result() == 0 && syncedGuildId[0] > 0L) {
-      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    if (res.result() == 0) {
+      if (goldDebited[0]) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     }
   }
 
@@ -1548,7 +1579,7 @@ public final class GuildExpeditionService {
   }
 
   private static void creditExpeditionWallet(
-      Connection conn, int characterId, long diamonds, long now) throws SQLException {
+      Connection conn, long runId, int characterId, long diamonds, long now) throws SQLException {
     if (diamonds <= 0L) {
       return;
     }
@@ -1562,6 +1593,19 @@ public final class GuildExpeditionService {
       ps.executeUpdate();
     }
     PvpMatchStore.creditWalletIfPresent(conn, characterId, 0L, diamonds);
+    if (UnifiedGameLedgerRepository.enabled() && PvpMatchService.hasTable(conn, "game_character")) {
+      long diaAfter = L072_TreasuryLedgerGuard.readCharacterDia(conn, characterId);
+      String requestKey = "guild:exp:dia:" + runId + ":" + characterId;
+      L072_TreasuryLedgerGuard.recordGuildRewardGrant(
+          conn,
+          OP_CLEAR_INFO,
+          requestKey,
+          characterId,
+          "guild_expedition_reward",
+          "DIA",
+          diamonds,
+          diaAfter);
+    }
   }
 
   private static long computeGuildExpeditionRank(Connection conn, long myPoints)
@@ -1628,7 +1672,11 @@ public final class GuildExpeditionService {
       ps.setLong(3, ts);
       ps.executeUpdate();
     }
-    return readTreasuryBalance(conn, guildId);
+    long balance = readTreasuryBalance(conn, guildId);
+    if (UnifiedGameLedgerRepository.enabled()) {
+      L072_TreasuryLedgerGuard.recordTreasuryDepositLedger(conn, guildId, amount, balance);
+    }
+    return balance;
   }
 
   public static long readGuildTreasuryDia(Database db, long guildId) {
@@ -1777,6 +1825,8 @@ public final class GuildExpeditionService {
       throw new BusinessRejectionException("DUPLICATE_REQUEST");
     }
     long now = System.currentTimeMillis();
+    L072_TreasuryLedgerGuard.enforceDistributeDiaQuota(conn, actor.guildId(), req.amount(), now);
+    L072_TreasuryLedgerGuard.assertWalletHeadroom(conn, req.targetCharacterId(), 0L, req.amount());
     deductTreasuryDia(conn, actor.guildId(), req.amount(), now);
     long treasuryAfter = readTreasuryBalance(conn, actor.guildId());
     long targetDiaAfter = creditCharacterDia(conn, req.targetCharacterId(), req.amount());
@@ -2499,6 +2549,7 @@ public final class GuildExpeditionService {
     String cycleKey = siegeCycleKey(now);
     try {
       long[] syncedGuildId = {0L};
+      boolean[] goldDebited = {false};
       dao.runAtomic(true, conn -> {
         GuildMemberContext ctx = requireSiegeMember(conn, characterId);
         ensureSchema(conn);
@@ -2517,6 +2568,22 @@ public final class GuildExpeditionService {
         if (!debitCharacterGold(conn, characterId, goldCost)) {
           throw new BusinessRejectionException("INSUFFICIENT_GOLD");
         }
+        if (goldCost > 0L) {
+          goldDebited[0] = true;
+          if (UnifiedGameLedgerRepository.enabled()) {
+            long goldAfter = L072_TreasuryLedgerGuard.readCharacterGold(conn, characterId);
+            String requestKey = "guild:siege:donate:" + ctx.guildId() + ":" + characterId + ":"
+                + now + ":" + UUID.randomUUID();
+            L072_TreasuryLedgerGuard.recordGuildGoldSink(
+                conn,
+                OP_GUILD_DONATE_SIEGE_POINT,
+                requestKey,
+                characterId,
+                "guild_siege_donate",
+                goldCost,
+                goldAfter);
+          }
+        }
         creditGuildSiegeDonate(conn, ctx.guildId(), amount, nowSec, cycleKey);
         creditMemberSiegeDonate(conn, ctx.guildId(), characterId, amount, cycleKey);
         GuildRankStore.addMemberWeeklyWarPointAtomic(
@@ -2525,6 +2592,9 @@ public final class GuildExpeditionService {
         return null;
       });
       overrides.put("Result", 0);
+      if (goldDebited[0]) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
       if (syncedGuildId[0] > 0L) {
         GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
       }
@@ -3318,41 +3388,60 @@ public final class GuildExpeditionService {
       P12WaveStateDao dao, int characterId, byte[] body, long nowMs, Map<String, Object> overrides) {
     int requestedStage = readOptionalU32(body);
     long[] syncedGuildId = {0L};
-    int result = dao.runAtomic(true, conn -> {
-      GuildActor actor = loadGuildActor(conn, characterId, "");
-      overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
-      if (actor == null) {
-        return 1;
-      }
-      if (actor.novice()) {
-        return 2;
-      }
-      if (!hasAuthority(conn, actor.guildId(), actor.grade(), AUTH_KEY_SIEGE)) {
-        return 5;
-      }
-      ensureGuildBossSchema(conn);
-      BossSpawnRow existing = loadBossSpawn(conn, actor.guildId());
-      if (existing != null && "ACTIVE".equals(existing.state()) && existing.remainingHp() > 0L) {
-        return 6;
-      }
-      int stageLevel = resolveSummonStage(requestedStage, existing, actor.guildLevel());
-      BossStageSpec spec = bossStageSpec(stageLevel);
-      if (spec == null) {
-        return 1;
-      }
-      if (actor.guildLevel() < spec.minGuildLevel()) {
-        return 3;
-      }
-      if (!debitCharacterGold(conn, characterId, spec.summonGoldCost())) {
-        return 4;
-      }
-      upsertActiveBossSpawn(conn, actor.guildId(), spec, nowMs);
-      syncedGuildId[0] = actor.guildId();
-      return 0;
-    });
+    boolean[] goldDebited = {false};
+    int result;
+    try {
+      result = dao.runAtomic(true, conn -> {
+        GuildActor actor = loadGuildActor(conn, characterId, "");
+        overrides.put("OidGuild", actor == null ? 0L : (long) actor.guildId());
+        if (actor == null) {
+          return 1;
+        }
+        if (actor.novice()) {
+          return 2;
+        }
+        if (!hasAuthority(conn, actor.guildId(), actor.grade(), AUTH_KEY_SIEGE)) {
+          return 5;
+        }
+        ensureGuildBossSchema(conn);
+        BossSpawnRow existing = loadBossSpawn(conn, actor.guildId());
+        if (existing != null && "ACTIVE".equals(existing.state()) && existing.remainingHp() > 0L) {
+          return 6;
+        }
+        int stageLevel = resolveSummonStage(requestedStage, existing, actor.guildLevel());
+        BossStageSpec spec = bossStageSpec(stageLevel);
+        if (spec == null) {
+          return 1;
+        }
+        if (actor.guildLevel() < spec.minGuildLevel()) {
+          return 3;
+        }
+        if (!debitCharacterGold(conn, characterId, spec.summonGoldCost())) {
+          return 4;
+        }
+        if (spec.summonGoldCost() > 0L) {
+          goldDebited[0] = true;
+          if (UnifiedGameLedgerRepository.enabled()) {
+            long goldAfter = L072_TreasuryLedgerGuard.readCharacterGold(conn, characterId);
+            L072_TreasuryLedgerGuard.recordBossSummonGoldSink(
+                conn, characterId, spec.summonGoldCost(), goldAfter);
+          }
+        }
+        upsertActiveBossSpawn(conn, actor.guildId(), spec, nowMs);
+        syncedGuildId[0] = actor.guildId();
+        return 0;
+      });
+    } catch (BusinessRejectionException rejected) {
+      result = 4;
+    }
     overrides.put("Result", result);
-    if (result == 0 && syncedGuildId[0] > 0L) {
-      GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+    if (result == 0) {
+      if (goldDebited[0]) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
+      if (syncedGuildId[0] > 0L) {
+        GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
+      }
     }
   }
 
@@ -3564,6 +3653,7 @@ public final class GuildExpeditionService {
       P12WaveStateDao dao, int characterId, byte[] body, long nowMs, Map<String, Object> overrides) {
     int requestedLevel = readOptionalU32(body);
     long[] syncedGuildId = {0L};
+    boolean[] goldCredited = {false};
     String weekKey = siegeCycleKey(nowMs);
     boolean claimed;
     try {
@@ -3598,6 +3688,24 @@ public final class GuildExpeditionService {
           throw new BusinessRejectionException("MEMBER_BOSS_REWARD_CONFLICT");
         }
         PvpMatchStore.creditWalletIfPresent(conn, characterId, spec.rewardGold(), 0L);
+        if (spec.rewardGold() > 0L) {
+          goldCredited[0] = true;
+          if (UnifiedGameLedgerRepository.enabled()
+              && PvpMatchService.hasTable(conn, "game_character")) {
+            long goldAfter = L072_TreasuryLedgerGuard.readCharacterGold(conn, characterId);
+            String rewardKey = "guild:boss:reward:" + actor.guildId() + ":" + characterId + ":"
+                + weekKey + ":" + nextLevel;
+            L072_TreasuryLedgerGuard.recordGuildRewardGrant(
+                conn,
+                OP_REWARD_GUILD_BOSS,
+                rewardKey,
+                characterId,
+                "guild_boss_reward",
+                "GOLD",
+                spec.rewardGold(),
+                goldAfter);
+          }
+        }
         overrides.put("RewardedLevel", (long) nextLevel);
         syncedGuildId[0] = actor.guildId();
         return true;
@@ -3607,6 +3715,9 @@ public final class GuildExpeditionService {
     }
     if (claimed) {
       overrides.put("Result", 0);
+      if (goldCredited[0]) {
+        overrides.put(P12StockSaveBridge.STOCK_GOLD_SYNC_KEY, Boolean.TRUE);
+      }
       if (syncedGuildId[0] > 0L) {
         GuildSync.refreshGuild(dao.database(), syncedGuildId[0]);
       }
