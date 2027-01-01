@@ -7,7 +7,9 @@ package org.jfzr.feature;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.DateTimeException;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
@@ -171,21 +173,56 @@ final class ContractStore {
         || !TradeModels.tableExists(conn, "account_vip")) {
       return;
     }
-    if (!P12EntitlementCatalogGuard.loadColumns(conn, "account_vip").contains("membership_expire")) {
+    Set<String> vipCols = P12EntitlementCatalogGuard.loadColumns(conn, "account_vip");
+    if (!vipCols.contains("membership_expire")) {
       return;
     }
     long accountId = queryAccountIdForCharacter(conn, characterId);
     if (accountId <= 0L) {
       return;
     }
-    long maxRemainingSec = queryMaxActiveNobleMembershipExpireSec(conn, accountId, nowEpoch);
-    String nextExpire = maxRemainingSec > 0L
-        ? Instant.ofEpochSecond(maxRemainingSec)
+    long maxContractSec = queryMaxActiveNobleMembershipExpireSec(conn, accountId, nowEpoch);
+    long directSec = vipCols.contains("direct_membership_expire")
+        ? queryActiveDirectMembershipExpireSec(conn, accountId, nowEpoch)
+        : 0L;
+    long effectiveSec = Math.max(maxContractSec, directSec);
+    String nextExpire = effectiveSec > 0L
+        ? Instant.ofEpochSecond(effectiveSec)
             .atZone(DailyGrants.ZONE)
             .toLocalDateTime()
             .format(VIP_EXPIRE_FMT)
         : "";
     exec(conn, "UPDATE account_vip SET membership_expire = ? WHERE account_id = ?", nextExpire, accountId);
+  }
+
+  private static long queryActiveDirectMembershipExpireSec(
+      Connection conn, long accountId, long nowEpoch) throws SQLException {
+    String sql = "SELECT direct_membership_expire FROM account_vip WHERE account_id = ? LIMIT 1";
+    try (var query = conn.prepareStatement(sql)) {
+      query.setLong(1, accountId);
+      try (var rows = query.executeQuery()) {
+        if (!rows.next()) {
+          return 0L;
+        }
+        return parseActiveExpireEpoch(rows.getString(1), nowEpoch);
+      }
+    }
+  }
+
+  private static long parseActiveExpireEpoch(String raw, long nowEpoch) {
+    if (raw == null || raw.isBlank()) {
+      return 0L;
+    }
+    try {
+      LocalDateTime parsed = FeaturePackets.parseExpire(raw);
+      if (parsed == null) {
+        return 0L;
+      }
+      long epoch = parsed.atZone(DailyGrants.ZONE).toEpochSecond();
+      return epoch > nowEpoch ? epoch : 0L;
+    } catch (DateTimeException invalidTimestamp) {
+      return 0L;
+    }
   }
 
   private static long queryAccountIdForCharacter(Connection conn, long characterId) throws SQLException {

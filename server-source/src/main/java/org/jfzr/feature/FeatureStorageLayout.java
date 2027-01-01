@@ -6,7 +6,14 @@ package org.jfzr.feature;
 
 import static org.jfzr.feature.FeatureSchema.log;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import org.jfzr.economy.TradeModels;
 
 final class FeatureStorageLayout {
   private FeatureStorageLayout() {}
@@ -70,7 +77,8 @@ final class FeatureStorageLayout {
     statement.executeUpdate(
         "CREATE TABLE IF NOT EXISTS account_vip(account_id INTEGER PRIMARY KEY,vip_point INTEGER"
             + " NOT NULL DEFAULT 0,vip_step INTEGER NOT NULL DEFAULT 1,last_daily_grant"
-            + " TEXT,membership_expire TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)");
+            + " TEXT,membership_expire TEXT,direct_membership_expire TEXT,updated_at TEXT DEFAULT"
+            + " CURRENT_TIMESTAMP)");
     statement.executeUpdate(
         "CREATE TABLE IF NOT EXISTS character_vip_reward(character_id INTEGER NOT NULL,step"
             + " INTEGER NOT NULL,granted_at TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY"
@@ -107,7 +115,9 @@ final class FeatureStorageLayout {
           "expire_time TEXT",
           "tab INTEGER NOT NULL DEFAULT 0");
       addMissing(ddl, "account_vip",
-          "noble_ticket_expire TEXT");
+          "noble_ticket_expire TEXT",
+          "direct_membership_expire TEXT");
+      backfillDirectMembershipExpire(connection);
       addMissing(ddl, "game_character",
           "daily_time TEXT",
           "revive_stone INTEGER NOT NULL DEFAULT 0",
@@ -172,6 +182,93 @@ final class FeatureStorageLayout {
         ddl.executeUpdate("ALTER TABLE " + table + " ADD COLUMN " + definition);
         log.info("[feature] {}.{} 已新增", table, column);
       }
+    }
+  }
+
+  private record LegacyVipRow(long accountId, String membershipExpire) {}
+
+  private static void backfillDirectMembershipExpire(Connection connection) throws SQLException {
+    if (!TradeModels.tableExists(connection, "account_vip")) {
+      return;
+    }
+    Set<String> vipCols = P12EntitlementCatalogGuard.loadColumns(connection, "account_vip");
+    if (!vipCols.contains("membership_expire") || !vipCols.contains("direct_membership_expire")) {
+      return;
+    }
+    if (!TradeModels.tableExists(connection, "e2_contracts")
+        || !TradeModels.tableExists(connection, "game_character")) {
+      try (Statement st = connection.createStatement()) {
+        st.executeUpdate(
+            "UPDATE account_vip SET direct_membership_expire = membership_expire"
+                + " WHERE direct_membership_expire IS NULL"
+                + " AND membership_expire IS NOT NULL"
+                + " AND TRIM(membership_expire) <> ''");
+      }
+      return;
+    }
+    List<LegacyVipRow> candidates = loadUnbackfilledVipRows(connection);
+    if (!candidates.isEmpty()) {
+      backfillUncoveredVipRows(connection, candidates);
+    }
+  }
+
+  private static void backfillUncoveredVipRows(
+      Connection connection, List<LegacyVipRow> candidates) throws SQLException {
+    boolean hasDeleteAt =
+        P12EntitlementCatalogGuard.loadColumns(connection, "game_character").contains("delete_at");
+    String contractSql =
+        "SELECT MAX(c.expires_at) FROM e2_contracts c"
+            + " JOIN game_character gc ON gc.id = c.character_id"
+            + " WHERE gc.account_id = ? AND c.contract_id = 'contract_noble_membership'"
+            + " AND c.status = 'ACTIVE'"
+            + (hasDeleteAt ? " AND gc.delete_at IS NULL" : "");
+    String updateSql =
+        "UPDATE account_vip SET direct_membership_expire = ?"
+            + " WHERE account_id = ? AND direct_membership_expire IS NULL";
+    try (var contractQuery = connection.prepareStatement(contractSql);
+        var update = connection.prepareStatement(updateSql)) {
+      for (LegacyVipRow row : candidates) {
+        long expireEpoch = parseVipExpireEpoch(row.membershipExpire());
+        if (expireEpoch > 0L && queryMaxActiveContractSec(contractQuery, row.accountId()) < expireEpoch) {
+          update.setString(1, row.membershipExpire());
+          update.setLong(2, row.accountId());
+          update.executeUpdate();
+        }
+      }
+    }
+  }
+
+  private static List<LegacyVipRow> loadUnbackfilledVipRows(Connection connection)
+      throws SQLException {
+    var rows = new ArrayList<LegacyVipRow>();
+    String sql =
+        "SELECT account_id, membership_expire FROM account_vip"
+            + " WHERE direct_membership_expire IS NULL"
+            + " AND membership_expire IS NOT NULL"
+            + " AND TRIM(membership_expire) <> ''";
+    try (var st = connection.prepareStatement(sql);
+        var rs = st.executeQuery()) {
+      while (rs.next()) {
+        rows.add(new LegacyVipRow(rs.getLong(1), rs.getString(2)));
+      }
+    }
+    return rows;
+  }
+
+  private static long queryMaxActiveContractSec(
+      java.sql.PreparedStatement contractQuery, long accountId) throws SQLException {
+    contractQuery.setLong(1, accountId);
+    try (var rs = contractQuery.executeQuery()) {
+      return rs.next() ? rs.getLong(1) : 0L;
+    }
+  }
+
+  private static long parseVipExpireEpoch(String raw) {
+    try {
+      LocalDateTime parsed = FeaturePackets.parseExpire(raw);
+      return parsed == null ? 0L : parsed.atZone(DailyGrants.ZONE).toEpochSecond();
+    } catch (DateTimeException invalidLegacyDate) {
+      return 0L;
     }
   }
 }
