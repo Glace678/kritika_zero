@@ -18,8 +18,10 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException;
+import org.jfzr.data.dao.SkillInstanceDao;
 import org.jfzr.economy.TradeModels;
 import org.jfzr.economy.zenith.EconomyEnvelope;
 import org.jfzr.feature.ReforgeDiceCatalog.DiceRule;
@@ -126,6 +128,43 @@ public final class ReforgeDiceService {
   public static Map<Long, Map<Integer, String>> loadCharacterDiceEventOptions(
       Connection connection, int characterId) throws SQLException {
     return ReforgeDiceSchema.loadCharacterDiceEventOptions(connection, characterId);
+  }
+
+  public static Map<Integer, String> loadDiceEventOptionsByRowId(
+      Connection connection, long itemRowId) throws SQLException {
+    return ReforgeDiceSchema.loadDiceEventOptionsByInstanceId(connection, itemRowId);
+  }
+
+  public static List<Map<String, Object>> toWireEventOptions(Map<Integer, String> optionsBySlot) {
+    if (optionsBySlot == null || optionsBySlot.isEmpty()) {
+      return List.of();
+    }
+    TreeMap<Integer, String> sorted = new TreeMap<>();
+    for (Map.Entry<Integer, String> entry : optionsBySlot.entrySet()) {
+      Integer slot = entry.getKey();
+      String optionId = entry.getValue();
+      if (slot != null && optionId != null && !optionId.isBlank()) {
+        sorted.put(slot, optionId.trim());
+      }
+    }
+    if (sorted.isEmpty()) {
+      return List.of();
+    }
+    List<Map<String, Object>> wireOptions = new ArrayList<>(sorted.size());
+    for (Map.Entry<Integer, String> entry : sorted.entrySet()) {
+      LinkedHashMap<String, Object> fields = new LinkedHashMap<>(16);
+      fields.put("Hash", Integer.toUnsignedLong(SkillInstanceDao.hash(entry.getValue())));
+      fields.put("SkillId", "");
+      fields.put("SkillLevel", 0L);
+      fields.put("Params", List.of());
+      fields.put("ParentType", "ITEM");
+      fields.put("Serial", Integer.toUnsignedLong(entry.getKey()));
+      fields.put("UseInPvp", 0L);
+      fields.put("AbilityEffect", "NONE");
+      fields.put("AbilityIncreaseValue", 0.0F);
+      wireOptions.add(Map.of("Value", Collections.unmodifiableMap(fields)));
+    }
+    return List.copyOf(wireOptions);
   }
 
   public static Map<Long, Map<Integer, String>> loadCharacterDiceEventOptions(
