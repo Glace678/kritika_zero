@@ -1084,6 +1084,111 @@ public final class PhaseDEconomyRegression {
       }
     }
     testLegacyEscrowSchemaMigration(dir);
+    testFallbackTradeExpandedCapacityAndFullRejection(dir);
+    testFallbackTradeMissingExpansionTablesFallback(dir);
+  }
+
+  private static void testFallbackTradeExpandedCapacityAndFullRejection(Path dir) throws Exception {
+    try (Database db = new Database(dir.resolve("fallback-expanded.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "ALTER TABLE inventory_tab_map ADD COLUMN scope TEXT");
+        exec(db, "UPDATE inventory_tab_map SET scope='ROLE'");
+        exec(db, "CREATE TABLE character_inventory_expansion (character_id INTEGER PRIMARY KEY, paid_expand_level INTEGER DEFAULT 0)");
+        exec(db, "CREATE TABLE InventoryExtendLevelInfo (src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+        exec(db, "INSERT INTO InventoryExtendLevelInfo VALUES ('GeneralInfo_CN.xml', 1, 32, 0),('GeneralInfo_CN.xml', 1, 40, 1)");
+        exec(db, "INSERT INTO character_inventory_expansion(character_id, paid_expand_level) VALUES (2, 1001)");
+        fillDummyEquipSlots(db, 2, 1, 38, 9100);
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        check(runFallbackOneWayItemTrade(db, alice, bob, 0, 100) == 0,
+            "完整扩容库允许落槽至超过基础格数的第 39 号槽位");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L
+            && scalar(db, "SELECT slot_index FROM character_inventory WHERE item_serial=1001") == 39L,
+            "扩容后物品 1001 落入槽位 39");
+        check(gold(db, 1L) == 4900L && gold(db, 2L) == 5100L, "扩容落槽后双边金币守恒");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) "
+            + "VALUES (1,1,0,1050,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0)");
+        check(runFallbackOneWayItemTrade(db, alice, bob, 0, 50) != 0,
+            "完整扩容库 40 格已满时拒绝提交");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1050") == 1L
+            && gold(db, 1L) == 4900L && gold(db, 2L) == 5100L,
+            "完整扩容库满格拒单后物品与金币守恒");
+        exec(db, "DELETE FROM character_inventory WHERE character_id=2 AND slot_index=39");
+        exec(db, "DELETE FROM InventoryExtendLevelInfo");
+        check(runFallbackOneWayItemTrade(db, alice, bob, 0, 50) != 0,
+            "完整表列但缺少 GeneralInfo_CN.xml 配置行时保持抛错契约不静默降级");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1050") == 1L
+            && gold(db, 1L) == 4900L && gold(db, 2L) == 5100L,
+            "配置缺失抛错回滚后物品与金币守恒");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void testFallbackTradeMissingExpansionTablesFallback(Path dir) throws Exception {
+    try (Database db = new Database(dir.resolve("fallback-missing-exp.db").toString(), SoloBalance.VANILLA)) {
+      try {
+        initSchema(db);
+        exec(db, "ALTER TABLE game_character ADD COLUMN updated_at TEXT");
+        exec(db, "ALTER TABLE inventory_tab_map ADD COLUMN scope TEXT");
+        exec(db, "UPDATE inventory_tab_map SET scope='ROLE'");
+        fillDummyEquipSlots(db, 2, 1, 30, 9200);
+        Session alice = fallbackSession(1, "Alice");
+        Session bob = fallbackSession(2, "Bob");
+        check(runFallbackOneWayItemTrade(db, alice, bob, 0, 100) == 0,
+            "缺少扩容表时安全回退至 SLOT_COUNT 并完成交割");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1001") == 2L
+            && scalar(db, "SELECT slot_index FROM character_inventory WHERE item_serial=1001") == 31L,
+            "回退 SLOT_COUNT 后物品 1001 落入第 31 号槽位");
+        check(gold(db, 1L) == 4900L && gold(db, 2L) == 5100L, "缺扩容表交割后双边金币守恒");
+        exec(db, "CREATE TABLE InventoryExtendLevelInfo (src_file TEXT, ExpandLevel INTEGER, SlotSize INTEGER, CashInventoryNumber INTEGER)");
+        exec(db, "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+            + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) "
+            + "VALUES (1,1,0,1051,0,'Equip_Blade_01',10,'RARE',100.0,1,0,0,0)");
+        check(runFallbackOneWayItemTrade(db, alice, bob, 0, 50) != 0,
+            "缺少 character_inventory_expansion 时仍按 SLOT_COUNT=32 满格拒单");
+        check(scalar(db, "SELECT character_id FROM character_inventory WHERE item_serial=1051") == 1L
+            && gold(db, 1L) == 4900L && gold(db, 2L) == 5100L,
+            "缺扩容表满格拒单后双边资产守恒");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    }
+  }
+
+  private static void fillDummyEquipSlots(
+      Database db, int characterId, int fromSlot, int toSlot, int serialBase) throws Exception {
+    try (Connection conn = db.open();
+        var ps = conn.prepareStatement(
+            "INSERT INTO character_inventory(character_id,slot_key,slot_index,item_serial,item_serial_hi,"
+                + "item_id,item_row_id,grade,durability,stack_count,equipped,tab,enhance_level) "
+                + "VALUES (?,?,?,?,0,'Bound_Sword_01',14,'RARE',100.0,1,0,0,0)")) {
+      for (int slot = fromSlot; slot <= toSlot; slot++) {
+        ps.setInt(1, characterId);
+        ps.setInt(2, 100 + slot);
+        ps.setInt(3, slot);
+        ps.setInt(4, serialBase + slot);
+        ps.executeUpdate();
+      }
+    }
+  }
+
+  private static int runFallbackOneWayItemTrade(
+      Database db, Session sender, Session receiver, int slotIndex, int goldAmount) throws Exception {
+    dispatchFallback(db, sender, P12SocialService.OP_TRADE_BEGIN, RoleListBuilder.wstr(receiver.account()));
+    dispatchFallback(db, receiver, P12SocialService.OP_TRADE_ANSWER, u32s(0));
+    dispatchFallback(db, sender, P12SocialService.OP_TRADE_PUT_ITEM, u32s(0, 0, slotIndex, 1));
+    dispatchFallback(db, sender, P12SocialService.OP_TRADE_PUT_GOLD, u32s(goldAmount, 0));
+    String tradeId = P12SocialService.currentTrade(sender.characterId()).tradeId();
+    int ver = fallbackOfferVersion(tradeId);
+    rewindFallbackOfferUpdatedMs(tradeId, 5000L);
+    dispatchFallback(db, sender, P12SocialService.OP_TRADE_FIRST_CONFIRM, u32s(ver));
+    int lockedVer = fallbackOfferVersion(tradeId);
+    return dispatchResult(db, receiver, P12SocialService.OP_TRADE_SECOND_CONFIRM, u32s(lockedVer));
   }
 
   private static void testFallbackAuthCooldownLockAndDisconnect() throws Exception {
