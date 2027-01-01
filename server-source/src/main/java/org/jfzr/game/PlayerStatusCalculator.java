@@ -154,15 +154,7 @@ public final class PlayerStatusCalculator {
       EquipmentSnapshot equipmentSnapshot,
       String sessionPublishedRevision,
       Map<String, Double> sessionValues) {
-    Result authoritative = calculate(classCode, level, equipmentSnapshot);
-    if (sessionPublishedRevision != null
-        && !sessionPublishedRevision.isBlank()
-        && sessionPublishedRevision.equals(authoritative.revision())
-        && sessionValues != null
-        && !sessionValues.isEmpty()) {
-      return new Result(sessionValues, sessionPublishedRevision);
-    }
-    return authoritative;
+    return calculate(classCode, level, equipmentSnapshot);
   }
 
   private Result assembleStatus(String calculateKey, int calculateIndex,
