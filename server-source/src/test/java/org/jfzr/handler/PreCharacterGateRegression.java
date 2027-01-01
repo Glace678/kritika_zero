@@ -141,6 +141,13 @@ public final class PreCharacterGateRegression {
           handler, session, new Packet(OP_P12_BINARY, new byte[0]));
       FeatureCommandRouter.onSyncProgress(handler, session, new Packet(OP_SYNC_PROGRESS, new byte[4]));
 
+      Session unauth = newPreCharacterSession(channel, "pre-unauth-kb", -1L);
+      byte[] secKb = wrapNative(OP_CREATE_SECURITY_KB, new byte[0]);
+      FeatureCommandRouter.binaryRequest(handler, unauth, new Packet(OP_CREATE_SECURITY_KB, secKb));
+      check(
+          !P12WaveRouter.tryHandle(ctx, unauth, new Packet(OP_CREATE_SECURITY_KB, secKb)),
+          "unauthenticated pre-character 0x841D must be rejected by P12WaveRouter.tryHandle");
+
       List<byte[]> outbound = drainOutbound(channel);
       check(outbound.isEmpty(), "direct FeatureCommandRouter guards must emit zero outbound frames");
       check(P12SocialService.currentPartyRoster(0) == null,
@@ -219,6 +226,15 @@ public final class PreCharacterGateRegression {
     check(
         OpcodeCatalog.isPreCharacterAllowed(OP_SORT_SELECT_SLOT),
         "0xE411 必须在选角前白名单中");
+    check(
+        OpcodeCatalog.isPreCharacterAllowed(OP_CREATE_SECURITY_KB),
+        "0x841D 必须在选角前白名单中");
+    check(
+        OpcodeCatalog.isAllowedBeforeSecondPassword(OP_CREATE_SECURITY_KB),
+        "0x841D 必须在二次密码前白名单中");
+    check(
+        OpcodeCatalog.isPreCharacterBinaryAllowed(OP_CREATE_SECURITY_KB),
+        "0x841D 必须在选角前二进制白名单中");
 
     var slotAcc = new AccountDao(db).findOrCreate("gate_slot_acc", "");
     CharacterDao charDao = new CharacterDao(db);
@@ -247,13 +263,25 @@ public final class PreCharacterGateRegression {
       check(charDao.findById(charA.id()).slot() == 0, "选角前 0xE411 应将角色 A 重排至槽位 0");
       check(charDao.findById(charB.id()).slot() == 1, "选角前 0xE411 应将角色 B 重排至槽位 1");
 
-      // 开启二次密码但未认证时：0x3E07 应被拒绝且槽位不变
+      // 开启二次密码但未认证时：0x841D 安全键盘必须放行，非白名单 P12 包必须被拦截，0x3E07 应被拒绝且槽位不变
       setSecondPasswordConfigured(db, slotAcc.id(), true);
+      byte[] secKb = wrapNative(OP_CREATE_SECURITY_KB, new byte[0]);
+      handler.onPacket(session, new Packet(OP_CREATE_SECURITY_KB, secKb));
+      check(!drainOutbound(channel).isEmpty(), "选角前 0x841D 安全键盘请求必须正常路由并回包");
+
+      handler.onPacket(session, new Packet(OP_P12_BINARY, new byte[0]));
+      check(drainOutbound(channel).isEmpty(), "选角前非白名单 P12 请求 0xA177 必须零回包拦截");
+
       byte[] swap01 = wrapNative(OP_SWAP_SELECT_SLOT, new PacketWriter().u32(0).u32(1).toByteArray());
       handler.onPacket(session, new Packet(OP_SWAP_SELECT_SLOT, swap01));
       drainOutbound(channel);
       check(charDao.findById(charA.id()).slot() == 0, "未通过二次密码认证时 0x3E07 不得修改槽位");
       check(charDao.findById(charB.id()).slot() == 1, "未通过二次密码认证时角色 B 槽位应保持不变");
+
+      P12WaveRouter.flushBatchEngine(db);
+      check(
+          countNonPositiveAuditRows(db) == 0,
+          "选角前 P12 请求不得向 p12_wave_audit_log 写入 character_id <= 0 记录");
 
       // 通过二次密码认证后：0x3E07 放行
       session.secondPasswordAuthenticated(true);
@@ -366,6 +394,21 @@ public final class PreCharacterGateRegression {
       }
       try (var rs = stmt.executeQuery(
           "SELECT count(*) FROM p12_party_roster WHERE character_id = 0")) {
+        return rs.next() ? rs.getLong(1) : 0L;
+      }
+    }
+  }
+
+  private static long countNonPositiveAuditRows(Database db) throws Exception {
+    try (var conn = db.open(); var stmt = conn.createStatement()) {
+      try (var rs = stmt.executeQuery(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name='p12_wave_audit_log'")) {
+        if (!rs.next()) {
+          return 0L;
+        }
+      }
+      try (var rs = stmt.executeQuery(
+          "SELECT count(*) FROM p12_wave_audit_log WHERE character_id <= 0")) {
         return rs.next() ? rs.getLong(1) : 0L;
       }
     }
