@@ -388,22 +388,43 @@ public final class P12InventoryTransformService {
           stateDao, characterId, clientSession, packet, overrides);
       return true;
     }
-    if (opcode == OP_INCREASE_BASE_STATUS) {
-      BaseStatusProgressionService.handleIncrease(
-          stateDao, characterId, clientSession, packet, overrides);
-      return true;
-    }
-    if (opcode == OP_OVERRIDE_BASE_STATUS) {
-      BaseStatusProgressionService.handleOverride(
-          stateDao, characterId, clientSession, packet, overrides);
-      return true;
-    }
-    if (opcode == OP_CHANGE_BASE_STATUS) {
-      BaseStatusProgressionService.handleChange(
-          stateDao, characterId, clientSession, packet, overrides);
+    return handleBaseStatusAndEquipSlotUnlock(
+        stateDao, characterId, clientSession, opcode, packet, overrides);
+  }
+
+  private static boolean handleBaseStatusAndEquipSlotUnlock(
+      P12WaveStateDao stateDao,
+      int characterId,
+      Session clientSession,
+      int opcode,
+      Packet packet,
+      Map<String, Object> overrides) {
+    if (opcode == OP_INCREASE_BASE_STATUS
+        || opcode == OP_OVERRIDE_BASE_STATUS
+        || opcode == OP_CHANGE_BASE_STATUS) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        return true;
+      }
+      if (opcode == OP_INCREASE_BASE_STATUS) {
+        BaseStatusProgressionService.handleIncrease(
+            stateDao, characterId, clientSession, packet, overrides);
+      } else if (opcode == OP_OVERRIDE_BASE_STATUS) {
+        BaseStatusProgressionService.handleOverride(
+            stateDao, characterId, clientSession, packet, overrides);
+      } else {
+        BaseStatusProgressionService.handleChange(
+            stateDao, characterId, clientSession, packet, overrides);
+      }
       return true;
     }
     if (opcode == OP_UNLOCK_EQUIP_SLOT) {
+      if (!isOnlineTownAlive(clientSession)) {
+        overrides.put("Result", 1);
+        overrides.put("TabIndex", 0);
+        overrides.put("SlotIndex", 0);
+        return true;
+      }
       EquipSlotUnlockService.handleUnlockEquipSlot(
           stateDao, characterId, clientSession, packet, overrides);
       return true;

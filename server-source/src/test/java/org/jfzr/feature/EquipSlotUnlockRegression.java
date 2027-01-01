@@ -72,6 +72,7 @@ public final class EquipSlotUnlockRegression {
       verifyStockUnlockLifecycle(dbPath, resourceDir, emptyResourceDir);
       verifyProductionResourceRootFallbacks(tempDir, emptyResourceDir);
       verifyLiveSessionEnvelopeEnforcement(tempDir, resourceDir);
+      verifyEntryGuardsTownAliveStockSwitchAndCrossChar(tempDir, resourceDir);
       verifyLiveSessionMissingTablesFailClosed(isolatedDbPath);
       verifyInventorySlotSyncAndWire60812(tempDir.resolve("sync-unlock.db"), resourceDir);
       System.out.println(
@@ -503,11 +504,16 @@ public final class EquipSlotUnlockRegression {
         Session online = new Session("unlock-online-" + CHAR_ID, channel, Stage.GAME);
         online.characterId(CHAR_ID);
         online.account("unlock_tester");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
+        ctx.sessions().claimAccountOwnership(online);
 
         // 1. BELT consumes 2 tickets across 2 stacks (slot 10 & slot 11, both depleted -> 2 empty 60812)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20))),
+            new Packet(
+                P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20), 1))),
             "online BELT unlock tryHandle succeeds");
         List<Packet> beltInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
         check(beltInv.size() == 2, "BELT cross-slot unlock emits 2 60812 empty frames");
@@ -517,7 +523,9 @@ public final class EquipSlotUnlockRegression {
         // 2. BELTACC consumes 1 of 2 tickets at slot 12 (partial deduction -> 1 60812 remaining=1)
         drainPackets(channel);
         check(P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21))),
+            new Packet(
+                P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21), 2))),
             "online BELTACC unlock tryHandle succeeds");
         List<Packet> accInv = drainPackets(channel).stream().filter(p -> p.opcode() == 60812).toList();
         check(accInv.size() == 1, "BELTACC partial unlock emits 1 60812 frame");
@@ -528,14 +536,18 @@ public final class EquipSlotUnlockRegression {
         Map<String, Object> failOverrides = new LinkedHashMap<>();
         EquipSlotUnlockService.handleUnlockEquipSlot(
             dao, CHAR_ID, online,
-            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21)),
+            new Packet(
+                P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21), 3)),
             failOverrides);
         check(Integer.valueOf(1).equals(failOverrides.get("Result")), "duplicate unlock fails");
         check(!failOverrides.containsKey(P12StockSaveBridge.STOCK_INVENTORY_SYNC_KEY),
             "failed unlock must omit STOCK_INVENTORY_SYNC_KEY");
         drainPackets(channel);
         P12WaveRouter.tryHandle(ctx, online,
-            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21)));
+            new Packet(
+                P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT,
+                wrapNativeEnvelope(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 21), 4)));
         check(drainPackets(channel).stream().noneMatch(p -> p.opcode() == 60812),
             "failed unlock must emit zero 60812 frames");
       } finally {
@@ -705,6 +717,82 @@ public final class EquipSlotUnlockRegression {
         "Malformed expire_time ticket must remain untouched");
   }
 
+  private static void verifyEntryGuardsTownAliveStockSwitchAndCrossChar(
+      Path tempDir, Path resourceDir) throws Exception {
+    clearResourceProperties();
+    System.setProperty(EquipSlotUnlockService.RESOURCE_ROOT_CAMEL_PROP, resourceDir.toString());
+    EmbeddedChannel channel = new EmbeddedChannel();
+    Path guardDbPath = tempDir.resolve("entry-guards.db");
+    try (Database db = new Database(guardDbPath.toString());
+        SqliteWriteBatchEngine engine = new SqliteWriteBatchEngine(db, 5, 1)) {
+      try {
+        seedStockDatabase(db);
+        execSql(db, "UPDATE game_character SET gold = 200000 WHERE id = " + CHAR_ID);
+        byte[] validEnvelope =
+            wrapNativeEnvelope(
+                P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, encodeUnlockBody(0, 20), 1);
+
+        // 1) 在线副本态 (villageEntry=false) 拒单，并同步回填 TabIndex=0, SlotIndex=0
+        Session dungeonSession = makeSession(CHAR_ID, channel);
+        dungeonSession.villageEntry(false);
+        dungeonSession.combatPlayerHp(100.0);
+        Map<String, Object> dungeonReply = sendRawUnlock(db, engine, dungeonSession, validEnvelope);
+        check(intField(dungeonReply, "Result") == 1, "Dungeon state 0x5722 must return Result=1");
+        check(intField(dungeonReply, "TabIndex") == 0 && intField(dungeonReply, "SlotIndex") == 0,
+            "Dungeon state 0x5722 must echo TabIndex=0 and SlotIndex=0");
+
+        // 2) 在线死亡态 (combatPlayerHp <= 0.0) 拒单
+        Session deadSession = makeSession(CHAR_ID, channel);
+        deadSession.villageEntry(true);
+        deadSession.combatPlayerHp(0.0);
+        Map<String, Object> deadZeroReply = sendRawUnlock(db, engine, deadSession, validEnvelope);
+        check(intField(deadZeroReply, "Result") == 1, "Dead state hp=0 0x5722 must return Result=1");
+        check(intField(deadZeroReply, "TabIndex") == 0 && intField(deadZeroReply, "SlotIndex") == 0,
+            "Dead state hp=0 0x5722 must echo TabIndex=0 and SlotIndex=0");
+
+        deadSession.combatPlayerHp(-1.0);
+        Map<String, Object> deadNegReply = sendRawUnlock(db, engine, deadSession, validEnvelope);
+        check(intField(deadNegReply, "Result") == 1, "Dead state hp=-1 0x5722 must return Result=1");
+
+        // 3) P12StockSaveBridge 关闭时拒单
+        Session townAlive = makeSession(CHAR_ID, channel);
+        String prevSync = System.getProperty(P12StockSaveBridge.STOCK_SYNC_FLAG);
+        System.setProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, "false");
+        try {
+          Map<String, Object> disabledReply = sendRawUnlock(db, engine, townAlive, validEnvelope);
+          check(intField(disabledReply, "Result") == 1, "StockSync disabled 0x5722 must return Result=1");
+        } finally {
+          restoreProperty(P12StockSaveBridge.STOCK_SYNC_FLAG, prevSync);
+        }
+
+        // 4) 跨 characterId 会话伪造拒单
+        Session spoofedSession = makeSession(VALIDATION_CHAR_ID, channel);
+        P12WaveStateDao dao = new P12WaveStateDao(db, engine);
+        Map<String, Object> spoofOverrides = new LinkedHashMap<>();
+        P12InventoryTransformService.handle(
+            dao,
+            CHAR_ID,
+            spoofedSession,
+            "InventorySystem",
+            new Packet(P12InventoryTransformService.OP_UNLOCK_EQUIP_SLOT, validEnvelope),
+            spoofOverrides);
+        check(Integer.valueOf(1).equals(spoofOverrides.get("Result")),
+            "Spoofed characterId 0x5722 must return Result=1");
+
+        check(queryLong(db, "SELECT gold FROM game_character WHERE id=" + CHAR_ID) == 200000L,
+            "Entry guard rejections must not deduct gold");
+        check(countTickets(db, CHAR_ID, BELT_TICKET) == 2,
+            "Entry guard rejections must not consume tickets");
+        check(countUnlocks(db, CHAR_ID, "BELT") == 0,
+            "Entry guard rejections must not insert unlock row");
+      } finally {
+        P12WaveRouter.shutdownBatchEngine(db);
+      }
+    } finally {
+      channel.finishAndReleaseAll();
+    }
+  }
+
   private static void verifyLiveSessionMissingTablesFailClosed(Path isolatedDbPath) throws Exception {
     EmbeddedChannel channel = new EmbeddedChannel();
     try (Database isolatedDb = new Database(isolatedDbPath.toString());
@@ -846,6 +934,10 @@ public final class EquipSlotUnlockRegression {
     Session session = new Session("unlock-test-" + characterId, channel, null);
     session.characterId(characterId);
     session.account("unlock_tester");
+    if (channel != null) {
+      session.villageEntry(true);
+      session.combatPlayerHp(100.0);
+    }
     return session;
   }
 
