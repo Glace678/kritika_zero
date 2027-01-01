@@ -510,6 +510,12 @@ public final class LiveGmOperator {
             connection ->
                 persistBanOrDeny(connection, user, targetType, targetValue, duration, finalReason));
     if (outcome.banId() < 0) {
+      recordEnforcementDenial(
+          user,
+          "ban_denied",
+          targetType + ":" + targetValue,
+          Map.of("active", 0),
+          Map.of("denied", true, "reason", "protected_super_admin_target"));
       throw new AdminAuth.Denied(403);
     }
     int kicked =
@@ -539,14 +545,6 @@ public final class LiveGmOperator {
     if (nonSuperAdmin
         && GmEnforcementGuards.isProtectedTarget(
             connection, sessions, adminAuth, targetType, targetValue)) {
-      appendAudit(
-          connection,
-          user,
-          "ban_denied",
-          targetType + ":" + targetValue,
-          Map.of("active", 0),
-          Map.of("denied", true, "reason", "protected_super_admin_target"),
-          null);
       return new BanOutcome(-1L, Set.of());
     }
     Set<String> protectedAccounts =
@@ -571,13 +569,22 @@ public final class LiveGmOperator {
       String target,
       Map<String, Object> before,
       Map<String, Object> after) {
+    recordEnforcementDenialWithId(user, action, target, before, after);
+  }
+
+  private long recordEnforcementDenialWithId(
+      AdminAuth.Login user,
+      String action,
+      String target,
+      Map<String, Object> before,
+      Map<String, Object> after) {
     String safeActor = GmDataOperations.sanitizeLabel(user == null ? "" : user.user(), 64);
     String safeAction = GmDataOperations.sanitizeLabel(action, 40);
     String safeTarget = GmDataOperations.sanitizeLabel(target, 120);
-    String throttleKey = safeActor + ":" + safeAction + ":" + safeTarget;
-    long suppressed = enforcementDeniedThrottle.acquire(throttleKey, System.nanoTime());
+    String throttleKey = safeActor + ":" + safeAction;
+    long suppressed = enforcementDeniedThrottle.acquire(safeActor, throttleKey, System.nanoTime());
     if (suppressed < 0L) {
-      return;
+      return 0L;
     }
     Map<String, Object> payload = new LinkedHashMap<>(after == null ? Map.of() : after);
     if (suppressed > 0L) {
@@ -585,7 +592,7 @@ public final class LiveGmOperator {
     }
     Map<String, Object> beforeMap = before == null ? Map.of() : before;
     try {
-      sql.write(
+      return sql.write(
           false,
           conn -> {
             ensureSchema(conn);
@@ -593,6 +600,7 @@ public final class LiveGmOperator {
           });
     } catch (Exception err) {
       log.warn("Failed to persist {} audit target={}", safeAction, safeTarget, err);
+      return 0L;
     }
   }
 
@@ -916,29 +924,24 @@ public final class LiveGmOperator {
     }
   }
 
-  private Map<String, Object> recordAuditCooldownDenial(AdminAuth.Login login, long remainingNs)
-      throws Exception {
+  private Map<String, Object> recordAuditCooldownDenial(AdminAuth.Login login, long remainingNs) {
     long retryAfterMs = Math.max(1L, (remainingNs + 999_999L) / 1_000_000L);
     long deniedAuditId =
-        sql.write(
-            true,
-            conn -> {
-              ensureSchema(conn);
-              return appendAudit(
-                  conn,
-                  login,
-                  "gm_audit_denied",
-                  "inventory_snapshot",
-                  Map.of(),
-                  Map.of("denied", true, "reason", "audit_cooldown", "retryAfterMs", retryAfterMs),
-                  null);
-            });
-    return Map.of(
-        "ok", false,
-        "action", "audit",
-        "error", "audit_cooldown",
-        "retryAfterMs", retryAfterMs,
-        "auditId", deniedAuditId);
+        recordEnforcementDenialWithId(
+            login,
+            "gm_audit_denied",
+            "inventory_snapshot",
+            Map.of(),
+            Map.of("denied", true, "reason", "audit_cooldown", "retryAfterMs", retryAfterMs));
+    Map<String, Object> out = new LinkedHashMap<>();
+    out.put("ok", false);
+    out.put("action", "audit");
+    out.put("error", "audit_cooldown");
+    out.put("retryAfterMs", retryAfterMs);
+    if (deniedAuditId > 0L) {
+      out.put("auditId", deniedAuditId);
+    }
+    return out;
   }
 
   private long recordAuditStart(AdminAuth.Login login) throws Exception {
