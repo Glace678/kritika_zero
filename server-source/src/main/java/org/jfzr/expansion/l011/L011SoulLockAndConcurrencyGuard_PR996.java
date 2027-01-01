@@ -1,6 +1,6 @@
 // 【模块职责】管理 L011 灵魂石独立锁定表、保底扩展表 DDL、角色级内存串行锁与数据库条件乐观锁守卫。
 // 【上下游】由 L011SoulForgeService_PR996 调用；读写 l011_soul_lock、l011_soul_pity、l011_soul_combine_pity、p9_souls 与 p9_soul_slot。
-// 【线程模型与不变量】按 characterId 持有公平 ReentrantLock 串行化全部灵魂石写操作；更新/删除强制校验 affectedRows==1 且未修改 p9_souls 表结构。
+// 【线程模型与不变量】按 characterId 映射固定 4096 分段公平 ReentrantLock 串行化全部灵魂石写操作；更新/删除强制校验 affectedRows==1 且未修改 p9_souls 表结构。
 // 【验证入口】编译后运行 org.jfzr.expansion.L011SoulForgeAndAntiDupeTest_PR996（含 16 并发压测）与 LoopG07CollectionSoulRegression。
 package org.jfzr.expansion.l011;
 
@@ -15,7 +15,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import org.jfzr.data.Database;
 import org.jfzr.feature.SoulInventorySlotSupport;
@@ -64,16 +63,29 @@ public final class L011SoulLockAndConcurrencyGuard_PR996 {
     T run() throws SQLException;
   }
 
-  private final ConcurrentHashMap<Long, ReentrantLock> characterLocks = new ConcurrentHashMap<>();
+  public static final int LOCK_STRIPES = 4096;
+
+  private final ReentrantLock[] lockStripes = initLockStripes();
   private final Set<Database> initializedDbs =
       Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+  private static ReentrantLock[] initLockStripes() {
+    ReentrantLock[] stripes = new ReentrantLock[LOCK_STRIPES];
+    for (int i = 0; i < LOCK_STRIPES; i++) {
+      stripes[i] = new ReentrantLock(true);
+    }
+    return stripes;
+  }
+
+  private ReentrantLock lockForOwner(long characterId) {
+    return lockStripes[Math.floorMod(Long.hashCode(characterId), LOCK_STRIPES)];
+  }
 
   public <T> T withCharacterLock(long characterId, SqlAction<T> action) throws SQLException {
     if (characterId <= 0 || action == null) {
       throw new IllegalArgumentException("Valid characterId and action are required");
     }
-    ReentrantLock lock =
-        characterLocks.computeIfAbsent(characterId, ignored -> new ReentrantLock(true));
+    ReentrantLock lock = lockForOwner(characterId);
     lock.lock();
     try {
       return action.run();

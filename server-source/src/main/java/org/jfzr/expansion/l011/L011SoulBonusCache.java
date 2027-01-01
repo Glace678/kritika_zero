@@ -1,6 +1,6 @@
 // 【模块职责】维护 L011 灵魂石被动属性的版本化缓存与精准失效，杜绝强化/穿脱/切页后的脏读。
 // 【上下游】由 L011SoulPassiveBonusEngine 读写，由 L011SoulEquipSetStore 及灵魂写路径在提交后触发失效。
-// 【线程模型与不变量】线程安全 ConcurrentHashMap；命中必须同时匹配库路径、角色、激活页、失效纪元与库内确定性版本指纹。
+// 【线程模型与不变量】同步有界 LRU 缓存 + 固定分桶/全局原子纪元；命中必须同时匹配库路径、角色、激活页、全局/桶纪元与库内确定性版本指纹。
 // 【安全修改指南】严禁跳过 soulRowVersionHash 直接命中缓存；修改后运行 L011SoulEquipResonanceAndCombatPowerTest。
 package org.jfzr.expansion.l011;
 
@@ -9,8 +9,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import org.jfzr.data.Database;
 import org.jfzr.feature.CollectionPassiveService;
@@ -18,6 +18,9 @@ import org.jfzr.feature.CollectionPassiveService;
 public final class L011SoulBonusCache {
   private static final long FNV_OFFSET_BASIS = 0xcbf29ce484222325L;
   private static final long FNV_PRIME = 0x100000001b3L;
+  public static final int MAX_CACHE_ENTRIES = 8192;
+  private static final int EPOCH_BUCKETS = 4096;
+  private static final int EPOCH_BUCKET_MASK = EPOCH_BUCKETS - 1;
 
   public record VersionKey(long owner, int activePage, long soulRowVersionHash) {}
 
@@ -31,19 +34,41 @@ public final class L011SoulBonusCache {
         throws SQLException;
   }
 
-  private static final Map<OwnerSlot, CachedEntry> CACHE = new ConcurrentHashMap<>();
-  private static final Map<Long, AtomicLong> OWNER_EPOCHS = new ConcurrentHashMap<>();
+  private static final Object CACHE_LOCK = new Object();
+  private static final LinkedHashMap<OwnerSlot, CachedEntry> CACHE =
+      new LinkedHashMap<>(256, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<OwnerSlot, CachedEntry> eldest) {
+          return size() > MAX_CACHE_ENTRIES;
+        }
+      };
+  private static final AtomicLong GLOBAL_EPOCH = new AtomicLong();
+  private static final AtomicLong[] OWNER_EPOCH_BUCKETS = initEpochBuckets();
   private static final AtomicLong HITS = new AtomicLong();
   private static final AtomicLong MISSES = new AtomicLong();
 
   private L011SoulBonusCache() {}
 
+  private static AtomicLong[] initEpochBuckets() {
+    AtomicLong[] buckets = new AtomicLong[EPOCH_BUCKETS];
+    for (int i = 0; i < EPOCH_BUCKETS; i++) {
+      buckets[i] = new AtomicLong();
+    }
+    return buckets;
+  }
+
+  private static int epochBucketIndex(long owner) {
+    return Long.hashCode(owner) & EPOCH_BUCKET_MASK;
+  }
+
   public static void invalidate(long owner) {
     if (owner <= 0) {
       return;
     }
-    OWNER_EPOCHS.computeIfAbsent(owner, ignored -> new AtomicLong()).incrementAndGet();
-    CACHE.keySet().removeIf(slot -> slot.owner() == owner);
+    OWNER_EPOCH_BUCKETS[epochBucketIndex(owner)].incrementAndGet();
+    synchronized (CACHE_LOCK) {
+      CACHE.keySet().removeIf(slot -> slot.owner() == owner);
+    }
   }
 
   public static void invalidateForCharacter(Database db, long owner) {
@@ -62,9 +87,9 @@ public final class L011SoulBonusCache {
   }
 
   public static void invalidateAll() {
-    CACHE.clear();
-    for (AtomicLong epoch : OWNER_EPOCHS.values()) {
-      epoch.incrementAndGet();
+    GLOBAL_EPOCH.incrementAndGet();
+    synchronized (CACHE_LOCK) {
+      CACHE.clear();
     }
   }
 
@@ -77,7 +102,9 @@ public final class L011SoulBonusCache {
   }
 
   public static int size() {
-    return CACHE.size();
+    synchronized (CACHE_LOCK) {
+      return CACHE.size();
+    }
   }
 
   public static Map<String, Double> getOrCompute(
@@ -95,14 +122,19 @@ public final class L011SoulBonusCache {
       long versionHash = computeSoulRowVersionHash(connection, owner, activePage);
       VersionKey versionKey = new VersionKey(owner, activePage, versionHash);
       OwnerSlot slot = new OwnerSlot(dbFile, owner);
-      CachedEntry existing = CACHE.get(slot);
+      CachedEntry existing;
+      synchronized (CACHE_LOCK) {
+        existing = CACHE.get(slot);
+      }
       if (existing != null && existing.key().equals(versionKey)) {
         HITS.incrementAndGet();
         return existing.bonuses();
       }
       MISSES.incrementAndGet();
       Map<String, Double> computed = Map.copyOf(supplier.compute(connection, owner, activePage));
-      CACHE.put(slot, new CachedEntry(versionKey, computed));
+      synchronized (CACHE_LOCK) {
+        CACHE.put(slot, new CachedEntry(versionKey, computed));
+      }
       return computed;
     } catch (SQLException ex) {
       throw new IllegalStateException("Resolve L011 soul bonuses failed for owner=" + owner, ex);
@@ -111,12 +143,13 @@ public final class L011SoulBonusCache {
 
   static long computeSoulRowVersionHash(Connection connection, long owner, int activePage)
       throws SQLException {
-    AtomicLong epochRef = OWNER_EPOCHS.get(owner);
-    long epoch = epochRef == null ? 0L : epochRef.get();
+    long globalEpoch = GLOBAL_EPOCH.get();
+    long bucketEpoch = OWNER_EPOCH_BUCKETS[epochBucketIndex(owner)].get();
     long hash = FNV_OFFSET_BASIS;
     hash = fnvMixLong(hash, owner);
     hash = fnvMixLong(hash, activePage);
-    hash = fnvMixLong(hash, epoch);
+    hash = fnvMixLong(hash, globalEpoch);
+    hash = fnvMixLong(hash, bucketEpoch);
     hash = mixActiveSlots(connection, owner, activePage, hash);
     hash = mixActiveOptions(connection, owner, activePage, hash);
     return hash;

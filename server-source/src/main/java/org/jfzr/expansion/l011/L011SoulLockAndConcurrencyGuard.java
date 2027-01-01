@@ -1,6 +1,6 @@
 // 【模块职责】管理 L011 独立灵魂石锁定表（l011_soul_lock）、槽位同步辅助与角色维度双层并发防双花守卫。
 // 【上下游】由 L011SoulForgeService 调用；读写扩展表 l011_soul_lock 与 p9_soul_slot，不修改 p9_souls DDL。
-// 【线程模型与不变量】应用层按 characterId 持有 ReentrantLock 串行化，数据库层全程 WriteTxn(BEGIN IMMEDIATE)。
+// 【线程模型与不变量】应用层按 characterId 映射固定 4096 分段 ReentrantLock 串行化，数据库层全程 WriteTxn(BEGIN IMMEDIATE)。
 // 【安全修改指南（供人类与轻量 AI 阅读）】禁止跳过锁或回滚逻辑；变更后运行 L011SoulForgeAndAntiDupeTest 并发压测。
 package org.jfzr.expansion.l011;
 
@@ -14,7 +14,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantLock;
 import org.jfzr.data.Database;
 import org.jfzr.feature.WriteTxn;
@@ -39,18 +38,32 @@ public final class L011SoulLockAndConcurrencyGuard {
           + "PRIMARY KEY(owner,slot_index),"
           + "UNIQUE(owner,oid))";
 
-  private final ConcurrentHashMap<Long, ReentrantLock> characterLocks = new ConcurrentHashMap<>();
+  public static final int LOCK_STRIPES = 4096;
+
+  private final ReentrantLock[] lockStripes = initLockStripes();
 
   @FunctionalInterface
   public interface SqlWork<T> {
     T run(Connection connection) throws SQLException;
   }
 
+  private static ReentrantLock[] initLockStripes() {
+    ReentrantLock[] stripes = new ReentrantLock[LOCK_STRIPES];
+    for (int i = 0; i < LOCK_STRIPES; i++) {
+      stripes[i] = new ReentrantLock();
+    }
+    return stripes;
+  }
+
+  private ReentrantLock lockForOwner(long owner) {
+    return lockStripes[Math.floorMod(Long.hashCode(owner), LOCK_STRIPES)];
+  }
+
   public <T> T inWriteTxn(Database db, long owner, SqlWork<T> work) throws SQLException {
     Objects.requireNonNull(db, "db");
     Objects.requireNonNull(work, "work");
     requirePositive(owner, "owner");
-    ReentrantLock lock = characterLocks.computeIfAbsent(owner, ignored -> new ReentrantLock());
+    ReentrantLock lock = lockForOwner(owner);
     lock.lock();
     try (Connection connection = db.open();
         WriteTxn tx = WriteTxn.withFiveSecondWait(connection)) {
