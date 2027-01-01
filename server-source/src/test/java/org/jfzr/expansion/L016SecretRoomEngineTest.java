@@ -5,15 +5,21 @@
 
 package org.jfzr.expansion;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.data.dao.MonsterLootDao;
 import org.jfzr.expansion.l016.L016ChestLootLedger;
+import org.jfzr.expansion.l016.L016ChestLootLedger.MemberLootTarget;
+import org.jfzr.expansion.l016.L016ChestLootLedger.PersistedDrop;
 import org.jfzr.expansion.l016.L016ExpansionModule;
 import org.jfzr.expansion.l016.L016ProtocolCodec;
 import org.jfzr.expansion.l016.L016SecretRoomEngine;
@@ -40,6 +46,9 @@ public final class L016SecretRoomEngineTest {
       testHiddenStatueAndSecretGate(db);
       testRareIntrusionBroadcastSpawnAndDrop(db);
       testSecretChestLedgerAndGroundLootBridgeClaim(db);
+      testCatalogRealDataTruthAndNoSilentFixture(tempDir);
+      testFourMemberIndependentChestAndIntrusionLoot(db);
+      testDbWriteFailureRollbacksPlateStatueAndIntrusion(db);
       System.out.println("PASS L016SecretRoomEngineTest assertions=" + assertions);
     } finally {
       deleteRecursive(tempDir);
@@ -302,6 +311,337 @@ public final class L016SecretRoomEngineTest {
             goldSerial);
     check(secondClaim.result() == 0 && secondClaim.replay(), "Second MonsterLootDao.claim is replay");
     check(secondClaim.afterGold() == secondClaim.beforeGold(), "Replay claim does not add gold");
+  }
+
+  private static void testCatalogRealDataTruthAndNoSilentFixture(Path tempDir) throws Exception {
+    Path catDbPath = tempDir.resolve("l016-catalog-truth.db");
+    try (Database catDb = new Database(catDbPath.toString())) {
+      try (Connection conn = catDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE EventIntrusion("
+                + "Id TEXT, StageId TEXT, SectorId TEXT, NpcId TEXT, DropItemId TEXT, DropCount INTEGER, DropGold INTEGER)");
+        st.execute(
+            "CREATE TABLE SectorSpecificEventInfo("
+                + "Id TEXT, StageId TEXT, SectorId TEXT, Position TEXT, Range TEXT)");
+      }
+      L016StageEasterEggCatalog emptyCat = L016StageEasterEggCatalog.load(catDb);
+      check(!emptyCat.isLoadedFromDatabase(), "Empty tables must report loadedFromDatabase=false");
+      check(
+          emptyCat.pressurePlatesFor(
+                  L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+                  L016StageEasterEggCatalog.FIXTURE_SECTOR_1)
+              .isEmpty(),
+          "Empty DB load must not inject St01_SecretRuins fixture plates");
+      check(
+          emptyCat.findChest(
+                  L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+                  L016StageEasterEggCatalog.FIXTURE_SECRET_SECTOR,
+                  L016StageEasterEggCatalog.FIXTURE_CHEST_ID)
+              == null,
+          "Empty DB load must not inject hardcoded fixture chest");
+
+      try (Connection conn = catDb.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IntrusionInfo("
+                + "Id TEXT, StageId TEXT, SectorId TEXT, NpcId TEXT, DropItemId TEXT, DropCount INTEGER, DropGold INTEGER)");
+        st.execute("CREATE TABLE ItemInfo(Id TEXT, EquipInfo_MaxDurability REAL)");
+        st.execute("INSERT INTO ItemInfo VALUES('Real_Relic_Sword', 85.0)");
+        try (PreparedStatement ps =
+            conn.prepareStatement(
+                "INSERT INTO IntrusionInfo VALUES(?, ?, ?, ?, ?, ?, ?)")) {
+          for (int i = 1; i <= 70; i++) {
+            ps.setString(1, "INTR_REAL_" + i);
+            ps.setString(2, "RealStage_01");
+            ps.setString(3, "RealSec_" + i);
+            ps.setString(4, "Npc_RealGoblin_" + i);
+            ps.setString(5, i == 1 ? "Real_Relic_Sword" : "");
+            ps.setInt(6, i == 1 ? 1 : 0);
+            ps.setLong(7, 0L);
+            ps.addBatch();
+          }
+          ps.executeBatch();
+        }
+        st.execute(
+            "INSERT INTO SectorSpecificEventInfo VALUES('EV_REAL_PLATE', 'RealStage_01', 'RealSec_1', '(50,60)', '(10,10)')");
+      }
+
+      Path xmlDir = tempDir.resolve("res-root/Common/Database/Stage");
+      Files.createDirectories(xmlDir);
+      String stageXml =
+          "<allm><Stage><item type=\"Apple::Sdb::StageInfo\"><Id value=\"XmlStage_01\"/>"
+              + "<Sectors><item type=\"Apple::Sdb::Sector\"><Id value=\"XmlSec_01\"/>"
+              + "<SectorSpecificEvents><item><Id value=\"EV_XML_PLATE\"/>"
+              + "<Condition><SpecificConditionType value=\"ENTER_LOCATION\"/>"
+              + "<LocationConditions><item><Position value=\"(20,30)\"/><Range value=\"(8,8)\"/><UserCount value=\"1\"/></item></LocationConditions>"
+              + "</Condition></item></SectorSpecificEvents></item></Sectors></item></Stage></allm>";
+      Files.writeString(xmlDir.resolve("XmlStage_01.xml"), stageXml, StandardCharsets.UTF_8);
+
+      L016StageEasterEggCatalog realCat =
+          L016StageEasterEggCatalog.load(catDb, tempDir.resolve("res-root"));
+      check(realCat.isLoadedFromDatabase(), "Populated DB must report loadedFromDatabase=true");
+      check(realCat.isLoadedFromXml(), "Stage XML must report loadedFromXml=true");
+      check(realCat.intrusions().size() == 70, "All 70 IntrusionInfo rows must load without LIMIT 64");
+      check(
+          "RealSec_70".equals(realCat.findIntrusion("RealStage_01", "INTR_REAL_70").sectorId()),
+          "Real sectorId must be preserved");
+      check(
+          realCat.findIntrusion("RealStage_01", "INTR_REAL_70").drops().isEmpty(),
+          "Unconfigured drop must not fabricate 2000 Gold");
+      var firstIntrusionDrops = realCat.findIntrusion("RealStage_01", "INTR_REAL_1").drops();
+      check(
+          firstIntrusionDrops.size() == 1
+              && "Real_Relic_Sword".equals(firstIntrusionDrops.get(0).itemId())
+              && firstIntrusionDrops.get(0).durability() == 85.0F,
+          "Real drop item must use real ItemInfo durability");
+      check(
+          !realCat.pressurePlatesFor("RealStage_01", "RealSec_1").isEmpty(),
+          "SectorSpecificEventInfo plate rule must load");
+      check(
+          !realCat.pressurePlatesFor("XmlStage_01", "XmlSec_01").isEmpty(),
+          "Stage XML plate rule must load");
+      check(
+          realCat.loadedCategories().contains("INTRUSIONS")
+              && realCat.loadedCategories().contains("PRESSURE_PLATES"),
+          "loadedCategories must report loaded rule categories");
+    }
+  }
+
+  private static void testFourMemberIndependentChestAndIntrusionLoot(Database db) throws Exception {
+    L016SecretRoomEngine engine = L016SecretRoomEngine.createOffline();
+    String partyRunKey = "party-4p-loot-run";
+    Session leader = newSession(1001, "run-member-1001");
+    List<MemberLootTarget> team =
+        List.of(
+            new MemberLootTarget(1001L, "run-member-1001"),
+            new MemberLootTarget(1002L, "run-member-1002"),
+            new MemberLootTarget(1003L, "run-member-1003"),
+            new MemberLootTarget(1004L, "run-member-1004"));
+
+    engine.spawnSectorStatues(
+        partyRunKey,
+        leader,
+        L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+        L016StageEasterEggCatalog.FIXTURE_SECTOR_2);
+    engine.onStatueDestroyed(
+        db,
+        leader,
+        partyRunKey,
+        L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+        L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
+        L016StageEasterEggCatalog.FIXTURE_STATUE_SERIAL);
+
+    EngineResult chestRes =
+        engine.onChestOpen(
+            db,
+            leader,
+            partyRunKey,
+            L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+            L016StageEasterEggCatalog.FIXTURE_SECRET_SECTOR,
+            L016StageEasterEggCatalog.FIXTURE_CHEST_ID,
+            320.0F,
+            0.0F,
+            150.0F,
+            team);
+    check(chestRes.accepted(), "4-member chest open must succeed");
+    check(chestRes.persistedDrops().size() == 8, "4 members x 2 chest items must produce 8 drops");
+
+    MonsterLootDao lootDao = new MonsterLootDao(db);
+    Set<Long> claimedChars = new HashSet<>();
+    for (MemberLootTarget member : team) {
+      List<PersistedDrop> memberDrops =
+          chestRes.persistedDrops().stream()
+              .filter(d -> d.ownerCharacterId() == member.characterId())
+              .toList();
+      check(memberDrops.size() == 2, "Each member must receive 2 independent drops");
+      MonsterLootDao.Claim claim =
+          lootDao.claim(
+              member.characterId(),
+              member.lootRunId(),
+              L016StageEasterEggCatalog.FIXTURE_SECRET_SECTOR,
+              memberDrops.get(0).groundSerial());
+      check(
+          claim.result() == 0 && !claim.replay(),
+          "Member " + member.characterId() + " must legally claim own chest gold");
+      claimedChars.add(member.characterId());
+    }
+    check(claimedChars.size() == 4, "All 4 party members must claim chest drops");
+
+    check(
+        countRows(
+                db,
+                "SELECT COUNT(*) FROM monster_ground_loot WHERE npc_serial IN (93001, 92001)"
+                    + " AND run_id LIKE 'run-member-%'")
+            == 0,
+        "npc_serial must be deterministically isolated and never hardcoded 93001/92001");
+
+    EngineResult intrSpawn =
+        engine.onIntrusionRequest(
+            db,
+            leader,
+            partyRunKey,
+            L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+            L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
+            L016StageEasterEggCatalog.FIXTURE_INTRUSION_ID);
+    check(intrSpawn.accepted(), "Intrusion spawn for 4-member party must succeed");
+    EngineResult intrKill =
+        engine.onIntrusionNpcKilled(
+            db,
+            leader,
+            partyRunKey,
+            L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+            L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
+            L016StageEasterEggCatalog.FIXTURE_INTRUSION_NPC_SERIAL,
+            180.0F,
+            0.0F,
+            140.0F,
+            team);
+    check(intrKill.accepted() && intrKill.persistedDrops().size() == 8, "Intrusion kill gives 4x2 drops");
+    for (MemberLootTarget member : team) {
+      PersistedDrop goldDrop =
+          intrKill.persistedDrops().stream()
+              .filter(d -> d.ownerCharacterId() == member.characterId())
+              .findFirst()
+              .orElseThrow();
+      MonsterLootDao.Claim claim =
+          lootDao.claim(
+              member.characterId(),
+              member.lootRunId(),
+              L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
+              goldDrop.groundSerial());
+      check(
+          claim.result() == 0 && !claim.replay(),
+          "Member " + member.characterId() + " must legally claim own intrusion drop");
+    }
+  }
+
+  private static void testDbWriteFailureRollbacksPlateStatueAndIntrusion(Database db)
+      throws Exception {
+    L016SecretRoomEngine engine = L016SecretRoomEngine.createOffline();
+    String runKey = "party-db-rollback-all";
+    Session session = newSession(1002, runKey);
+    engine.spawnSectorStatues(
+        runKey,
+        session,
+        L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+        L016StageEasterEggCatalog.FIXTURE_SECTOR_2);
+
+    try (Connection conn = db.open();
+        Statement st = conn.createStatement()) {
+      st.execute(
+          "CREATE TRIGGER l016_fail_claims BEFORE INSERT ON l016_secret_egg_claims"
+              + " WHEN NEW.shared_run_id='party-db-rollback-all'"
+              + " BEGIN SELECT RAISE(ABORT, 'injected_lock_timeout'); END");
+    }
+
+    try {
+      boolean plateThrew = false;
+      try {
+        engine.onVerifiedPosition(
+            db,
+            session,
+            runKey,
+            L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+            L016StageEasterEggCatalog.FIXTURE_SECTOR_1,
+            80.0F,
+            0.0F,
+            120.0F,
+            130.0F,
+            0.0F,
+            130.0F);
+      } catch (IllegalStateException expected) {
+        plateThrew = true;
+      }
+      check(plateThrew, "Plate DB write failure must throw");
+      check(
+          engine.runState().plateStatus(
+                  runKey,
+                  L016StageEasterEggCatalog.FIXTURE_SECTOR_1,
+                  L016StageEasterEggCatalog.FIXTURE_PLATE_EVENT_ID)
+              == L016SharedRunState.DoorStatus.LOCKED,
+          "Plate failure must roll back DoorStatus to LOCKED");
+
+      boolean statueThrew = false;
+      try {
+        engine.onStatueDestroyed(
+            db,
+            session,
+            runKey,
+            L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+            L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
+            L016StageEasterEggCatalog.FIXTURE_STATUE_SERIAL);
+      } catch (IllegalStateException expected) {
+        statueThrew = true;
+      }
+      check(statueThrew, "Statue DB write failure must throw");
+      check(
+          engine.runState().statueStatus(runKey, L016StageEasterEggCatalog.FIXTURE_STATUE_SERIAL)
+              == L016SharedRunState.StatueStatus.SPAWNED,
+          "Statue failure must roll back StatueStatus to SPAWNED");
+
+      boolean intrusionThrew = false;
+      try {
+        engine.onIntrusionRequest(
+            db,
+            session,
+            runKey,
+            L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+            L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
+            L016StageEasterEggCatalog.FIXTURE_INTRUSION_ID);
+      } catch (IllegalStateException expected) {
+        intrusionThrew = true;
+      }
+      check(intrusionThrew, "Intrusion trigger DB write failure must throw");
+      check(
+          engine.runState().intrusionStatus(runKey, L016StageEasterEggCatalog.FIXTURE_INTRUSION_ID)
+              == L016SharedRunState.IntrusionStatus.PENDING,
+          "Intrusion trigger failure must roll back IntrusionStatus to PENDING");
+    } finally {
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute("DROP TRIGGER IF EXISTS l016_fail_claims");
+      }
+    }
+
+    check(
+        engine
+            .onVerifiedPosition(
+                db,
+                session,
+                runKey,
+                L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+                L016StageEasterEggCatalog.FIXTURE_SECTOR_1,
+                80.0F,
+                0.0F,
+                120.0F,
+                130.0F,
+                0.0F,
+                130.0F)
+            .accepted(),
+        "Plate retry after DB recovery must succeed");
+    check(
+        engine
+            .onStatueDestroyed(
+                db,
+                session,
+                runKey,
+                L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+                L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
+                L016StageEasterEggCatalog.FIXTURE_STATUE_SERIAL)
+            .accepted(),
+        "Statue retry after DB recovery must succeed");
+    check(
+        engine
+            .onIntrusionRequest(
+                db,
+                session,
+                runKey,
+                L016StageEasterEggCatalog.FIXTURE_STAGE_ID,
+                L016StageEasterEggCatalog.FIXTURE_SECTOR_2,
+                L016StageEasterEggCatalog.FIXTURE_INTRUSION_ID)
+            .accepted(),
+        "Intrusion trigger retry after DB recovery must succeed");
   }
 
   private static Session newSession(int charId, String runId) {

@@ -33,7 +33,7 @@ public record WarpGateGuardConfig(
   public static final double DEFAULT_VERTICAL_TOLERANCE = 6.0;
   public static final double DEFAULT_GATE_RADIUS = 3.0;
   public static final boolean DEFAULT_REJECT_MISSING_RADIUS = false;
-  public static final boolean DEFAULT_REJECT_UNAVAILABLE_GEOMETRY = false;
+  public static final boolean DEFAULT_REJECT_UNAVAILABLE_GEOMETRY = true;
   public static final long DEFAULT_STEP_IN_THROTTLE_MS = 500L;
   public static final boolean DEFAULT_REQUIRE_STEP_IN = false;
   public static final long DEFAULT_STEP_IN_TTL_MS = 15_000L;

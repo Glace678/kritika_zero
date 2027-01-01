@@ -9,6 +9,8 @@ import io.netty.channel.embedded.EmbeddedChannel;
 import java.lang.reflect.Constructor;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -26,7 +28,12 @@ import java.util.function.BiConsumer;
 import java.util.function.LongSupplier;
 import java.util.function.Predicate;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.MonsterLootDao;
 import org.jfzr.expansion.l016.L016ChestLedgerStore;
+import org.jfzr.expansion.l016.L016ChestLootLedger;
+import org.jfzr.expansion.l016.L016ChestLootLedger.ClaimRequest;
+import org.jfzr.expansion.l016.L016ChestLootLedger.MemberLootTarget;
+import org.jfzr.expansion.l016.L016StageEasterEggCatalog.LootEntry;
 import org.jfzr.expansion.l016.L016PartyRoomBroadcaster;
 import org.jfzr.expansion.l016.L016SecretRoomCoordinator;
 import org.jfzr.expansion.l016.L016SecretRoomCoordinator.ChestOpenRequest;
@@ -409,6 +416,96 @@ public final class L016PartyConcurrentLootTest {
     testCrossRestartPersistenceIdempotency();
     testTransactionFailureRollbackAllowsRetry();
     testPreconditionDoorGateAndRunCompletionCleanup();
+    testFourMemberGroundLootBridgeIndependentClaims();
     System.out.println("PASS: L016PartyConcurrentLootTest");
+  }
+
+  private static void testFourMemberGroundLootBridgeIndependentClaims() throws Exception {
+    Path dbFile = Files.createTempFile("l016-party-ground-loot-", ".db");
+    try (Database db = new Database(dbFile.toString())) {
+      db.applySchema();
+      try (Connection conn = db.open();
+          Statement st = conn.createStatement()) {
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS monster_ground_loot("
+                + "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+                + "character_id INTEGER NOT NULL,"
+                + "run_id TEXT NOT NULL,"
+                + "sector_id TEXT NOT NULL,"
+                + "npc_serial INTEGER NOT NULL,"
+                + "ordinal INTEGER NOT NULL,"
+                + "run_serial INTEGER,"
+                + "item_id TEXT NOT NULL,"
+                + "quantity INTEGER NOT NULL,"
+                + "gold INTEGER NOT NULL,"
+                + "grade TEXT NOT NULL,"
+                + "status_xml TEXT NOT NULL,"
+                + "x REAL NOT NULL,"
+                + "y REAL NOT NULL,"
+                + "z REAL NOT NULL,"
+                + "npc_rank INTEGER NOT NULL,"
+                + "enhance_level INTEGER NOT NULL DEFAULT 0,"
+                + "state TEXT NOT NULL DEFAULT 'GROUND',"
+                + "inventory_id INTEGER,"
+                + "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,"
+                + "UNIQUE(character_id,run_id,sector_id,npc_serial,ordinal),"
+                + "UNIQUE(character_id,run_id,run_serial))");
+        st.execute(
+            "CREATE TABLE IF NOT EXISTS monster_ground_status("
+                + "loot_id INTEGER NOT NULL REFERENCES monster_ground_loot(id) ON DELETE CASCADE,"
+                + "status_key TEXT NOT NULL,"
+                + "value REAL NOT NULL,"
+                + "PRIMARY KEY(loot_id,status_key))");
+        st.execute("INSERT OR IGNORE INTO account(id, login, password_hash) VALUES(1, 'p4', 'x')");
+        for (int id = 601; id <= 604; id++) {
+          st.execute(
+              "INSERT OR IGNORE INTO game_character(id, account_id, slot_index, name, gold)"
+                  + " VALUES(" + id + ", 1, " + (id - 601) + ", 'PartyHero" + id + "', 500)");
+        }
+      }
+
+      List<MemberLootTarget> recipients =
+          List.of(
+              new MemberLootTarget(601L, "party-run-601"),
+              new MemberLootTarget(602L, "party-run-602"),
+              new MemberLootTarget(603L, "party-run-603"),
+              new MemberLootTarget(604L, "party-run-604"));
+      ClaimRequest req =
+          new ClaimRequest(
+              "party:77:run-shared",
+              "party-run-601",
+              "Sector_Secret_A",
+              "SECRET_CHEST",
+              "Chest_Party_4",
+              601L,
+              93001,
+              120.0F,
+              0.0F,
+              140.0F,
+              recipients);
+      L016ChestLootLedger lootLedger = new L016ChestLootLedger();
+      var outcome =
+          lootLedger.claimAndPersistDrops(
+              db, req, List.of(new LootEntry("Gold", 1, 3000L, "COMMON", 0, 4, 0.0F)));
+      check(outcome.claimed(), "4人全队掉落账本首次落库必须成功");
+      check(outcome.drops().size() == 4, "4人队伍必须产出4条独立归属掉落");
+
+      MonsterLootDao dao = new MonsterLootDao(db);
+      for (MemberLootTarget member : recipients) {
+        var memberDrops = outcome.dropsForCharacter(member.characterId());
+        check(memberDrops.size() == 1, "每名队员必须有1条独立掉落");
+        MonsterLootDao.Claim claim =
+            dao.claim(
+                member.characterId(),
+                member.lootRunId(),
+                "Sector_Secret_A",
+                memberDrops.get(0).groundSerial());
+        check(
+            claim.result() == 0 && !claim.replay() && claim.afterGold() == claim.beforeGold() + 3000L,
+            "队员 " + member.characterId() + " 必须成功拾取专属宝箱金币");
+      }
+    } finally {
+      Files.deleteIfExists(dbFile);
+    }
   }
 }

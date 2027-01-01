@@ -5,22 +5,24 @@
 
 package org.jfzr.expansion.l016;
 
+import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.jfzr.data.Database;
 import org.jfzr.physics.SweptColliderCCD;
 import org.jfzr.physics.Vec;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-/** Dual-source easter egg rule catalog supporting read-only SQLite tables and offline fixtures. */
+/** Dual-source easter egg rule catalog supporting read-only SQLite tables, Stage XML, and explicit offline fixtures. */
 public final class L016StageEasterEggCatalog {
+  private static final Logger log = LoggerFactory.getLogger(L016StageEasterEggCatalog.class);
   public static final String FIXTURE_STAGE_ID = "St01_SecretRuins";
   public static final String FIXTURE_SECTOR_1 = "Sec01";
   public static final String FIXTURE_SECTOR_2 = "Sec02";
@@ -96,22 +98,61 @@ public final class L016StageEasterEggCatalog {
   private final List<IntrusionRule> intrusions;
   private final List<ChestRule> chests;
   private final boolean loadedFromDatabase;
+  private final boolean loadedFromXml;
+  private final Set<String> loadedCategories;
 
   private L016StageEasterEggCatalog(
       List<PressurePlateRule> pressurePlates,
       List<StatueGateRule> statueGates,
       List<IntrusionRule> intrusions,
       List<ChestRule> chests,
-      boolean loadedFromDatabase) {
+      boolean loadedFromDatabase,
+      boolean loadedFromXml,
+      Set<String> loadedCategories) {
     this.pressurePlates = List.copyOf(pressurePlates);
     this.statueGates = List.copyOf(statueGates);
     this.intrusions = List.copyOf(intrusions);
     this.chests = List.copyOf(chests);
     this.loadedFromDatabase = loadedFromDatabase;
+    this.loadedFromXml = loadedFromXml;
+    this.loadedCategories = Set.copyOf(loadedCategories);
   }
 
   public boolean isLoadedFromDatabase() {
     return loadedFromDatabase;
+  }
+
+  public boolean isLoadedFromXml() {
+    return loadedFromXml;
+  }
+
+  public Set<String> loadedCategories() {
+    return loadedCategories;
+  }
+
+  public Map<String, Integer> categoryCounts() {
+    Map<String, Integer> counts = new LinkedHashMap<>();
+    counts.put("PRESSURE_PLATES", pressurePlates.size());
+    counts.put("STATUE_GATES", statueGates.size());
+    counts.put("INTRUSIONS", intrusions.size());
+    counts.put("CHESTS", chests.size());
+    return Map.copyOf(counts);
+  }
+
+  public List<PressurePlateRule> pressurePlates() {
+    return pressurePlates;
+  }
+
+  public List<StatueGateRule> statueGates() {
+    return statueGates;
+  }
+
+  public List<IntrusionRule> intrusions() {
+    return intrusions;
+  }
+
+  public List<ChestRule> chests() {
+    return chests;
   }
 
   public static L016StageEasterEggCatalog offlineFixture() {
@@ -174,35 +215,51 @@ public final class L016StageEasterEggCatalog {
             chestDrops);
 
     return new L016StageEasterEggCatalog(
-        List.of(plate), List.of(statue), List.of(intrusion), List.of(chest), false);
+        List.of(plate),
+        List.of(statue),
+        List.of(intrusion),
+        List.of(chest),
+        false,
+        false,
+        Set.of("OFFLINE_FIXTURE"));
   }
 
   public static L016StageEasterEggCatalog load(Database db) {
-    L016StageEasterEggCatalog fallback = offlineFixture();
+    return load(db, null);
+  }
+
+  public static L016StageEasterEggCatalog load(Database db, Path resourceRoot) {
+    if (db == null && resourceRoot == null) {
+      return emptyCatalog();
+    }
     if (db == null) {
-      return fallback;
+      return fromLoadedData(L016EasterEggDataLoader.loadAll(null, resourceRoot));
     }
     try (Connection conn = db.open()) {
-      boolean hasIntrusionTable = tableExists(conn, "IntrusionInfo");
-      boolean hasEventIntrusion = tableExists(conn, "EventIntrusion");
-      boolean hasSectorEvents = tableExists(conn, "SectorSpecificEventInfo");
-      if (!hasIntrusionTable && !hasEventIntrusion && !hasSectorEvents) {
-        return fallback;
-      }
-      Map<String, Float> durabilities = loadItemDurabilities(conn);
-      List<IntrusionRule> dbIntrusions =
-          hasIntrusionTable ? loadIntrusions(conn, durabilities) : List.of();
-      List<IntrusionRule> mergedIntrusions = new ArrayList<>(fallback.intrusions);
-      mergedIntrusions.addAll(dbIntrusions);
-      return new L016StageEasterEggCatalog(
-          fallback.pressurePlates,
-          fallback.statueGates,
-          mergedIntrusions,
-          fallback.chests,
-          true);
+      return fromLoadedData(L016EasterEggDataLoader.loadAll(conn, resourceRoot));
     } catch (SQLException ex) {
-      return fallback;
+      log.warn("[l016] Failed to open database for easter egg catalog: {}", ex.getMessage());
+      if (resourceRoot != null) {
+        return fromLoadedData(L016EasterEggDataLoader.loadAll(null, resourceRoot));
+      }
+      return emptyCatalog();
     }
+  }
+
+  private static L016StageEasterEggCatalog fromLoadedData(L016EasterEggDataLoader.LoadedData data) {
+    return new L016StageEasterEggCatalog(
+        data.pressurePlates(),
+        data.statueGates(),
+        data.intrusions(),
+        data.chests(),
+        data.loadedFromDatabase(),
+        data.loadedFromXml(),
+        data.loadedCategories());
+  }
+
+  private static L016StageEasterEggCatalog emptyCatalog() {
+    return new L016StageEasterEggCatalog(
+        List.of(), List.of(), List.of(), List.of(), false, false, Set.of());
   }
 
   public List<PressurePlateRule> pressurePlatesFor(String stageId, String sectorId) {
@@ -279,94 +336,5 @@ public final class L016StageEasterEggCatalog {
       }
     }
     return null;
-  }
-
-  private static boolean tableExists(Connection conn, String tableName) throws SQLException {
-    String sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?";
-    try (PreparedStatement ps = conn.prepareStatement(sql)) {
-      ps.setString(1, tableName);
-      try (ResultSet rs = ps.executeQuery()) {
-        return rs.next();
-      }
-    }
-  }
-
-  private static Map<String, Float> loadItemDurabilities(Connection conn) throws SQLException {
-    if (!tableExists(conn, "ItemInfo")) {
-      return Map.of();
-    }
-    Map<String, Float> result = new HashMap<>();
-    String sql = "SELECT Id, EquipInfo_MaxDurability FROM ItemInfo";
-    try (PreparedStatement ps = conn.prepareStatement(sql);
-        ResultSet rs = ps.executeQuery()) {
-      while (rs.next()) {
-        String id = rs.getString(1);
-        if (id != null && !id.isBlank()) {
-          result.putIfAbsent(id, rs.getFloat(2));
-        }
-      }
-    } catch (SQLException ignored) {
-      return Map.of();
-    }
-    return result;
-  }
-
-  private static List<IntrusionRule> loadIntrusions(
-      Connection conn, Map<String, Float> durabilities) {
-    List<IntrusionRule> loaded = new ArrayList<>();
-    Map<String, String> columns = readTableColumns(conn, "IntrusionInfo");
-    if (!columns.containsKey("id") || !columns.containsKey("npcid")) {
-      return loaded;
-    }
-    String stageCol = columns.getOrDefault("stageid", columns.get("stage_id"));
-    if (stageCol == null) {
-      return loaded;
-    }
-    String sql =
-        "SELECT " + columns.get("id") + ", " + stageCol + ", " + columns.get("npcid")
-            + " FROM IntrusionInfo LIMIT 64";
-    int serialCursor = 92100;
-    try (PreparedStatement ps = conn.prepareStatement(sql);
-        ResultSet rs = ps.executeQuery()) {
-      while (rs.next()) {
-        String id = rs.getString(1);
-        String stageId = rs.getString(2);
-        String npcId = rs.getString(3);
-        if (id != null && stageId != null && npcId != null && !npcId.isBlank()) {
-          float dur = durabilities.getOrDefault("L016_GoblinTreasureKey", 0.0F);
-          loaded.add(
-              new IntrusionRule(
-                  stageId,
-                  "",
-                  id,
-                  npcId,
-                  serialCursor++,
-                  160.0F,
-                  160.0F,
-                  10000L,
-                  35,
-                  List.of(new LootEntry("Gold", 1, 2000L, "COMMON", 0, 3, dur))));
-        }
-      }
-    } catch (SQLException ignored) {
-      return loaded;
-    }
-    return loaded;
-  }
-
-  private static Map<String, String> readTableColumns(Connection conn, String tableName) {
-    Map<String, String> cols = new LinkedHashMap<>();
-    try (PreparedStatement ps = conn.prepareStatement("PRAGMA table_info(" + tableName + ")");
-        ResultSet rs = ps.executeQuery()) {
-      while (rs.next()) {
-        String name = rs.getString("name");
-        if (name != null) {
-          cols.put(name.toLowerCase(), name);
-        }
-      }
-    } catch (SQLException ignored) {
-      return cols;
-    }
-    return cols;
   }
 }

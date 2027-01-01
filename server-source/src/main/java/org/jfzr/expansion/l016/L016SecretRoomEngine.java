@@ -11,6 +11,7 @@ import java.util.Objects;
 import org.jfzr.data.Database;
 import org.jfzr.expansion.l016.L016ChestLootLedger.ClaimOutcome;
 import org.jfzr.expansion.l016.L016ChestLootLedger.ClaimRequest;
+import org.jfzr.expansion.l016.L016ChestLootLedger.MemberLootTarget;
 import org.jfzr.expansion.l016.L016ChestLootLedger.PersistedDrop;
 import org.jfzr.expansion.l016.L016StageEasterEggCatalog.ChestRule;
 import org.jfzr.expansion.l016.L016StageEasterEggCatalog.IntrusionRule;
@@ -106,7 +107,9 @@ public final class L016SecretRoomEngine {
           runState.tryUnlockPlateDoor(
               runKey, sectorId, rule.eventId(), rule.warpGateId(), rule.doorBlocker().id());
       if (unlocked) {
-        recordEventIfDbPresent(db, runKey, sectorId, EVENT_PLATE, rule.eventId(), session);
+        if (!persistPlateUnlock(db, runKey, sectorId, rule, session)) {
+          continue;
+        }
         packets.add(L016ProtocolCodec.encodeLocationConditionResult(0, rule.eventId()));
         packets.add(L016ProtocolCodec.encodeEnableWarpGate(rule.warpGateId()));
       }
@@ -172,7 +175,16 @@ public final class L016SecretRoomEngine {
       FairPlayReportBridge.checkProtocolMessage(db, session, Scene.STAGE, Scene.STAGE, 1L, 0L);
       return EngineResult.rejected("STATUE_NOT_ACTIVE_OR_ALREADY_DESTROYED");
     }
-    recordEventIfDbPresent(db, runKey, sectorId, EVENT_STATUE, String.valueOf(statueSerial), session);
+    try {
+      if (db != null) {
+        ledger.recordEventClaim(
+            db, runKey, sectorId, EVENT_STATUE, String.valueOf(statueSerial), characterIdOf(session));
+      }
+    } catch (RuntimeException ex) {
+      runState.rollbackStatueDestroyed(
+          runKey, statueSerial, rule.hiddenWarpGateId(), rule.targetSecretSectorId());
+      throw ex;
+    }
     Packet enableGate = L016ProtocolCodec.encodeEnableWarpGate(rule.hiddenWarpGateId());
     return EngineResult.accepted("SECRET_GATE_UNLOCKED", List.of(enableGate));
   }
@@ -216,10 +228,16 @@ public final class L016SecretRoomEngine {
     if (!runState.tryTriggerIntrusion(runKey, rule.intrusionId())) {
       return EngineResult.rejected("INTRUSION_ALREADY_TRIGGERED");
     }
-    if (db != null
-        && !ledger.recordEventClaim(
-            db, runKey, sectorId, EVENT_INTRUSION, rule.intrusionId(), characterIdOf(session))) {
-      return EngineResult.rejected("INTRUSION_ALREADY_CLAIMED_IN_LEDGER");
+    try {
+      if (db != null
+          && !ledger.recordEventClaim(
+              db, runKey, sectorId, EVENT_INTRUSION, rule.intrusionId(), characterIdOf(session))) {
+        runState.rollbackIntrusionTriggered(runKey, rule.intrusionId());
+        return EngineResult.rejected("INTRUSION_ALREADY_CLAIMED_IN_LEDGER");
+      }
+    } catch (RuntimeException ex) {
+      runState.rollbackIntrusionTriggered(runKey, rule.intrusionId());
+      throw ex;
     }
     int hash = L016ProtocolCodec.hashIntrusionId(rule.intrusionId());
     Packet notify = L016ProtocolCodec.encodeNotifyIntrusion(hash);
@@ -236,15 +254,15 @@ public final class L016SecretRoomEngine {
   }
 
   public EngineResult onIntrusionNpcKilled(
-      Database db,
-      Session session,
-      String partySharedRunId,
-      String stageId,
-      String sectorId,
-      int npcSerial,
-      float x,
-      float y,
-      float z) {
+      Database db, Session session, String partySharedRunId, String stageId, String sectorId,
+      int npcSerial, float x, float y, float z) {
+    return onIntrusionNpcKilled(
+        db, session, partySharedRunId, stageId, sectorId, npcSerial, x, y, z, null);
+  }
+
+  public EngineResult onIntrusionNpcKilled(
+      Database db, Session session, String partySharedRunId, String stageId, String sectorId,
+      int npcSerial, float x, float y, float z, List<MemberLootTarget> recipients) {
     IntrusionRule rule = catalog.findIntrusionBySerial(stageId, npcSerial);
     if (rule == null) {
       return EngineResult.rejected("UNKNOWN_INTRUSION_NPC");
@@ -253,30 +271,31 @@ public final class L016SecretRoomEngine {
     if (!runState.tryRewardIntrusion(runKey, rule.intrusionId())) {
       return EngineResult.rejected("INTRUSION_NOT_TRIGGERED_OR_ALREADY_REWARDED");
     }
-    return settleLedgerLoot(
-        db,
-        session,
-        runKey,
-        sectorId,
-        EVENT_INTRUSION_DROP,
-        rule.intrusionId(),
-        npcSerial,
-        x,
-        y,
-        z,
-        rule.drops());
+    try {
+      EngineResult settled =
+          settleLedgerLoot(db, session, runKey, sectorId, EVENT_INTRUSION_DROP,
+              rule.intrusionId(), npcSerial, x, y, z, rule.drops(), recipients);
+      if (!settled.accepted()) {
+        runState.rollbackIntrusionRewarded(runKey, rule.intrusionId());
+      }
+      return settled;
+    } catch (RuntimeException ex) {
+      runState.rollbackIntrusionRewarded(runKey, rule.intrusionId());
+      throw ex;
+    }
   }
 
   public EngineResult onChestOpen(
-      Database db,
-      Session session,
-      String partySharedRunId,
-      String stageId,
-      String sectorId,
-      String chestId,
-      float playerX,
-      float playerY,
-      float playerZ) {
+      Database db, Session session, String partySharedRunId, String stageId, String sectorId,
+      String chestId, float playerX, float playerY, float playerZ) {
+    return onChestOpen(
+        db, session, partySharedRunId, stageId, sectorId, chestId, playerX, playerY, playerZ, null);
+  }
+
+  public EngineResult onChestOpen(
+      Database db, Session session, String partySharedRunId, String stageId, String sectorId,
+      String chestId, float playerX, float playerY, float playerZ,
+      List<MemberLootTarget> recipients) {
     ChestRule rule = catalog.findChest(stageId, sectorId, chestId);
     if (rule == null) {
       FairPlayReportBridge.checkProtocolMessage(db, session, Scene.STAGE, Scene.STAGE, 1L, 0L);
@@ -311,7 +330,8 @@ public final class L016SecretRoomEngine {
               playerX,
               playerY,
               playerZ,
-              rule.drops());
+              rule.drops(),
+              recipients);
       if (!settled.accepted()) {
         FairPlayReportBridge.checkProtocolMessage(db, session, Scene.STAGE, Scene.STAGE, 1L, 0L);
       }
@@ -323,41 +343,48 @@ public final class L016SecretRoomEngine {
   }
 
   private EngineResult settleLedgerLoot(
-      Database db,
-      Session session,
-      String runKey,
-      String sectorId,
-      String eventType,
-      String targetId,
-      int sourceSerial,
-      float x,
-      float y,
-      float z,
-      List<L016StageEasterEggCatalog.LootEntry> entries) {
+      Database db, Session session, String runKey, String sectorId, String eventType,
+      String targetId, int sourceSerial, float x, float y, float z,
+      List<L016StageEasterEggCatalog.LootEntry> entries, List<MemberLootTarget> recipients) {
+    long openerCharId = characterIdOf(session);
     String lootRunId = lootRunIdOf(runKey, session);
     ClaimRequest req =
-        new ClaimRequest(
-            runKey,
-            lootRunId,
-            sectorId,
-            eventType,
-            targetId,
-            characterIdOf(session),
-            sourceSerial,
-            x,
-            y,
-            z);
+        new ClaimRequest(runKey, lootRunId, sectorId, eventType, targetId, openerCharId,
+            sourceSerial, x, y, z, recipients);
     ClaimOutcome outcome = ledger.claimAndPersistDrops(db, req, entries);
     if (!outcome.claimed()) {
       return EngineResult.rejected("ALREADY_CLAIMED_IN_LEDGER");
     }
-    List<L016ProtocolCodec.GroundDropSpec> specs = new ArrayList<>(outcome.drops().size());
-    for (PersistedDrop drop : outcome.drops()) {
+    List<PersistedDrop> openerDrops = outcome.dropsForCharacter(openerCharId);
+    List<PersistedDrop> wireSource = openerDrops.isEmpty() ? outcome.drops() : openerDrops;
+    List<L016ProtocolCodec.GroundDropSpec> specs = new ArrayList<>(wireSource.size());
+    for (PersistedDrop drop : wireSource) {
       specs.add(drop.toWireSpec());
     }
     int ownerSerial = session == null ? 0 : session.playerSerial();
     Packet dropPacket = L016ProtocolCodec.encodeGroundDrops(ownerSerial, specs);
     return EngineResult.accepted("LOOT_SETTLED", List.of(dropPacket), outcome.drops());
+  }
+
+  private boolean persistPlateUnlock(
+      Database db, String runKey, String sectorId, PressurePlateRule rule, Session session) {
+    if (db == null) {
+      return true;
+    }
+    try {
+      boolean recorded =
+          ledger.recordEventClaim(
+              db, runKey, sectorId, EVENT_PLATE, rule.eventId(), characterIdOf(session));
+      if (!recorded) {
+        runState.rollbackPlateDoor(
+            runKey, sectorId, rule.eventId(), rule.warpGateId(), rule.doorBlocker().id());
+      }
+      return recorded;
+    } catch (RuntimeException ex) {
+      runState.rollbackPlateDoor(
+          runKey, sectorId, rule.eventId(), rule.warpGateId(), rule.doorBlocker().id());
+      throw ex;
+    }
   }
 
   private boolean hitsClosedSecretDoor(
@@ -381,18 +408,6 @@ public final class L016SecretRoomEngine {
     Vec origin = new Vec(fromX, fromY, fromZ);
     Vec delta = new Vec((double) toX - fromX, (double) toY - fromY, (double) toZ - fromZ);
     return SweptColliderCCD.first(origin, delta, PLAYER_HALF_EXTENT, activeBlockers) != null;
-  }
-
-  private void recordEventIfDbPresent(
-      Database db,
-      String runKey,
-      String sectorId,
-      String eventType,
-      String targetId,
-      Session session) {
-    if (db != null) {
-      ledger.recordEventClaim(db, runKey, sectorId, eventType, targetId, characterIdOf(session));
-    }
   }
 
   private static long characterIdOf(Session session) {

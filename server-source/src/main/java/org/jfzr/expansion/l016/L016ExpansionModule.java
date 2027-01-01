@@ -5,9 +5,12 @@
 
 package org.jfzr.expansion.l016;
 
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l016.L016ChestLootLedger.MemberLootTarget;
 import org.jfzr.expansion.l016.L016SecretRoomEngine.EngineResult;
 import org.jfzr.gateway.UnifiedOpcodeDispatcher;
 import org.jfzr.handler.GameHandler;
@@ -37,7 +40,11 @@ public final class L016ExpansionModule {
   }
 
   public static void bindDatabaseCatalog(Database db) {
-    L016StageEasterEggCatalog catalog = L016StageEasterEggCatalog.load(db);
+    bindDatabaseCatalog(db, null);
+  }
+
+  public static void bindDatabaseCatalog(Database db, Path resourceRoot) {
+    L016StageEasterEggCatalog catalog = L016StageEasterEggCatalog.load(db, resourceRoot);
     ENGINE = new L016SecretRoomEngine(catalog, new L016SharedRunState(), new L016ChestLootLedger());
   }
 
@@ -121,6 +128,21 @@ public final class L016ExpansionModule {
         db, session, partySharedRunId, stageId, sectorId, npcSerial, x, y, z);
   }
 
+  public static EngineResult onIntrusionNpcKilled(
+      Database db,
+      Session session,
+      String partySharedRunId,
+      String stageId,
+      String sectorId,
+      int npcSerial,
+      float x,
+      float y,
+      float z,
+      List<MemberLootTarget> recipients) {
+    return ENGINE.onIntrusionNpcKilled(
+        db, session, partySharedRunId, stageId, sectorId, npcSerial, x, y, z, recipients);
+  }
+
   public static EngineResult onChestOpen(
       Database db,
       Session session,
@@ -133,6 +155,30 @@ public final class L016ExpansionModule {
       float playerZ) {
     return ENGINE.onChestOpen(
         db, session, partySharedRunId, stageId, sectorId, chestId, playerX, playerY, playerZ);
+  }
+
+  public static EngineResult onChestOpen(
+      Database db,
+      Session session,
+      String partySharedRunId,
+      String stageId,
+      String sectorId,
+      String chestId,
+      float playerX,
+      float playerY,
+      float playerZ,
+      List<MemberLootTarget> recipients) {
+    return ENGINE.onChestOpen(
+        db,
+        session,
+        partySharedRunId,
+        stageId,
+        sectorId,
+        chestId,
+        playerX,
+        playerY,
+        playerZ,
+        recipients);
   }
 
   public static void onRunEnded(String sharedRunId) {

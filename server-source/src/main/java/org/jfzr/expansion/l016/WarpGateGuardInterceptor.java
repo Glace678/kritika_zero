@@ -86,11 +86,21 @@ public final class WarpGateGuardInterceptor {
       return;
     }
     WarpGateGuardConfig config = resolveConfig();
-    if (request.stepIn() && !verifyGateDistance(db, session, lookup, request.gateId(), config, "0x75AA")) {
-      return;
-    }
     String cacheStage = fallbackStage(session, lookup);
     String cacheSector = fallbackSector(session, lookup);
+    long nowMs = clockMs.getAsLong();
+    if (!request.stepIn()) {
+      boolean hasActive =
+          presenceCache.hasActiveStepIn(session, cacheStage, cacheSector, request.gateId());
+      if (!verifyGateDistance(db, session, lookup, request.gateId(), config, "0x75AA")) {
+        if (hasActive) {
+          presenceCache.revokeStepIn(session, cacheStage, cacheSector, request.gateId(), nowMs);
+        }
+        return;
+      }
+    } else if (!verifyGateDistance(db, session, lookup, request.gateId(), config, "0x75AA")) {
+      return;
+    }
     ThrottleDecision decision =
         presenceCache.evaluateStepInThrottle(
             session,
@@ -98,7 +108,7 @@ public final class WarpGateGuardInterceptor {
             cacheSector,
             request.gateId(),
             request.stepIn(),
-            clockMs.getAsLong(),
+            nowMs,
             config.stepInThrottleMs());
     if (decision == ThrottleDecision.THROTTLED) {
       return;

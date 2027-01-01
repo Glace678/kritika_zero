@@ -18,6 +18,10 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l016.L016LocationEventCodec;
+import org.jfzr.expansion.l016.L016LocationEventSpec;
+import org.jfzr.expansion.l016.L016LocationEventSpec.ZoneRule;
+import org.jfzr.expansion.l016.L016LocationFairPlayGuard;
 import org.jfzr.expansion.l016.L016SecretRoomEngine;
 import org.jfzr.expansion.l016.L016SecretRoomEngine.EngineResult;
 import org.jfzr.expansion.l016.L016StageEasterEggCatalog;
@@ -39,6 +43,7 @@ public final class L016RedTeamSecurityTest {
       testSmallStepWallClipIntoClosedSecretDoor(db);
       testFourThreadConcurrentChestOpen(db);
       testReconnectIdempotencyAndTxnRollback(db);
+      testMultiSessionLocationFloodDoesNotClearActiveClaim(db);
       System.out.println("PASS L016RedTeamSecurityTest assertions=" + assertions);
     } finally {
       deleteRecursive(tempDir);
@@ -293,6 +298,57 @@ public final class L016RedTeamSecurityTest {
             0.0F,
             150.0F);
     check(retry.accepted() && retry.outboundPackets().size() == 1, "Retry after rollback succeeds");
+  }
+
+  private static void testMultiSessionLocationFloodDoesNotClearActiveClaim(Database db) {
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+    Session legit = newSession(2050, "run-rt-legit");
+    legit.villageEntry(false);
+    legit.currentStage("StageRT");
+    legit.combatSector("SecRT");
+    legit.scenePosition(new float[] {10.0F, 0.0F, 10.0F});
+    FairPlayReportBridge.clear(legit);
+
+    L016LocationEventSpec legitSpec =
+        new L016LocationEventSpec(
+            "EvtRTClaimA",
+            "ENTER_LOCATION",
+            List.of(new ZoneRule(10.0, 10.0, 6.0, 6.0, 1)),
+            -1,
+            List.of(),
+            List.of());
+    var legitDecision = guard.evaluateAndClaim(null, legit, "EvtRTClaimA", legitSpec, null);
+    check(legitDecision.claimed(), "Legitimate claimA must succeed before flood");
+
+    int rateLimited = 0;
+    for (int s = 0; s < 200; s++) {
+      Session attacker = newSession(3000 + s, "run-rt-flood-" + s);
+      attacker.villageEntry(false);
+      attacker.currentStage("StageRT");
+      attacker.combatSector("SecRT");
+      attacker.scenePosition(new float[] {10.0F, 0.0F, 10.0F});
+      for (int e = 0; e < 100; e++) {
+        String evtId = "EvtFlood_" + s + "_" + e;
+        L016LocationEventSpec fakeSpec =
+            new L016LocationEventSpec(
+                evtId,
+                "ENTER_LOCATION",
+                List.of(new ZoneRule(10.0, 10.0, 6.0, 6.0, 1)),
+                -1,
+                List.of(),
+                List.of());
+        var res = guard.evaluateAndClaim(null, attacker, evtId, fakeSpec, null);
+        if (res.resultCode() == L016LocationEventCodec.RESULT_RATE_LIMITED) {
+          rateLimited++;
+        }
+      }
+      FairPlayReportBridge.clear(attacker);
+    }
+    check(
+        guard.isClaimed("run-rt-legit", "StageRT", "SecRT", "EvtRTClaimA"),
+        "20000 multi-session flood events must never evict active claimA");
+    check(rateLimited > 0, "Flood sessions exceeding shard/session limits must be RATE_LIMITED");
+    FairPlayReportBridge.clear(legit);
   }
 
   private static void unlockSecretRoom(

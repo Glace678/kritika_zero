@@ -69,7 +69,8 @@ public final class WarpPresenceMemoryCache {
     if (current.gateId().equals(gateId)) {
       return handleSameGate(current, stepIn, nowMs, throttleMs, result);
     }
-    return handleDifferentGate(current, session, stageId, sectorId, gateId, stepIn, nowMs, result);
+    return handleDifferentGate(
+        current, session, stageId, sectorId, gateId, stepIn, nowMs, throttleMs, result);
   }
 
   private CachedEntry handleSameGate(
@@ -80,12 +81,15 @@ public final class WarpPresenceMemoryCache {
       ThrottleDecision[] result) {
     if (current.stepIn() == stepIn) {
       result[0] = ThrottleDecision.THROTTLED;
+      if (!stepIn) {
+        return current;
+      }
       return new CachedEntry(
           current.owner(),
           current.stageId(),
           current.sectorId(),
           current.gateId(),
-          stepIn,
+          true,
           nowMs,
           current.lastPersistedAtMs());
     }
@@ -96,7 +100,7 @@ public final class WarpPresenceMemoryCache {
           current.stageId(),
           current.sectorId(),
           current.gateId(),
-          current.stepIn(),
+          stepIn,
           nowMs,
           current.lastPersistedAtMs());
     }
@@ -119,14 +123,63 @@ public final class WarpPresenceMemoryCache {
       String gateId,
       boolean stepIn,
       long nowMs,
+      long throttleMs,
       ThrottleDecision[] result) {
-    result[0] = ThrottleDecision.FORWARD;
+    boolean throttled = isWithinThrottleWindow(nowMs, current.lastPersistedAtMs(), throttleMs);
+    result[0] = throttled ? ThrottleDecision.THROTTLED : ThrottleDecision.FORWARD;
     if (!stepIn && current.stepIn()) {
       // Preserve StageWarpPresence invariant: a late leave on an old gate must not erase current.
       return current;
     }
+    long persistedAt = throttled ? current.lastPersistedAtMs() : nowMs;
     return new CachedEntry(
-        new WeakReference<>(session), stageId, sectorId, gateId, stepIn, nowMs, nowMs);
+        new WeakReference<>(session), stageId, sectorId, gateId, stepIn, nowMs, persistedAt);
+  }
+
+  public boolean hasActiveStepIn(
+      Session session, String stageId, String sectorId, String gateId) {
+    if (session == null
+        || session.characterId() <= 0
+        || stageId == null
+        || sectorId == null
+        || gateId == null) {
+      return false;
+    }
+    CachedEntry entry = entries.get((long) session.characterId());
+    if (entry == null || isStaleForSession(entry, session, stageId, sectorId)) {
+      return false;
+    }
+    return entry.stepIn() && entry.gateId().equals(gateId);
+  }
+
+  public void revokeStepIn(
+      Session session, String stageId, String sectorId, String gateId, long nowMs) {
+    if (session == null
+        || session.characterId() <= 0
+        || stageId == null
+        || sectorId == null
+        || gateId == null) {
+      return;
+    }
+    long charId = session.characterId();
+    entries.computeIfPresent(
+        charId,
+        (id, entry) -> {
+          if (isStaleForSession(entry, session, stageId, sectorId)) {
+            return null;
+          }
+          if (!entry.stepIn() || !entry.gateId().equals(gateId)) {
+            return entry;
+          }
+          return new CachedEntry(
+              entry.owner(),
+              entry.stageId(),
+              entry.sectorId(),
+              entry.gateId(),
+              false,
+              nowMs,
+              entry.lastPersistedAtMs());
+        });
   }
 
   public boolean hasFreshStepIn(
