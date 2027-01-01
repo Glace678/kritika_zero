@@ -18,7 +18,6 @@ import java.util.Set;
 import java.util.ArrayList;
 import java.sql.SQLException;
 import org.jfzr.data.dao.QuestRulesDao;
-import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
@@ -37,15 +36,7 @@ public final class MonsterLootCatalogMigration {
 
     try (Connection connection = inputDatabase.open();
         Statement statement = connection.createStatement()) {
-      connection.setAutoCommit(false);
-
-      try {
-        importLootCatalog(connection, statement, path);
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      MigrationTransaction.run(connection, () -> importLootCatalog(connection, statement, path));
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Import active CN loot catalogs failed", currentFailure);
     }

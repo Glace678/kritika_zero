@@ -20,7 +20,6 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.jfzr.data.dao.QuestRulesDao;
-import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
@@ -32,14 +31,8 @@ public final class MonsterLootMigration {
     Path root = applyKey != null && !applyKey.isBlank()
         ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource");
     try (Connection connection = database.open(); Statement statement = connection.createStatement()) {
-      connection.setAutoCommit(false);
-      try {
-        importIfNeeded(connection, statement, root.toAbsolutePath().normalize());
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      MigrationTransaction.run(connection,
+          () -> importIfNeeded(connection, statement, root.toAbsolutePath().normalize()));
     } catch (Exception failure) {
       throw new IllegalStateException("Migrate CN monster loot failed", failure);
     }

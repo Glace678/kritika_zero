@@ -43,17 +43,12 @@ public final class ProgressionMigration {
 
   private static void applyTransaction(Connection connection, Statement statement, InputStream input, Path path)
       throws Exception {
-    connection.setAutoCommit(false);
-    try {
+    MigrationTransaction.run(connection, () -> {
       for (String text : Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
         statement.execute(text);
       }
       importOrdinaryRules(connection, path);
-      connection.commit();
-    } catch (Exception failure) {
-      org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-      throw failure;
-    }
+    });
   }
 
   private static void importOrdinaryRules(Connection connection, Path path) throws Exception {

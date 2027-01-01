@@ -91,9 +91,7 @@ public final class ConsumableMigration {
         throw new IllegalStateException("Missing consumable schema");
       }
 
-      connection.setAutoCommit(false);
-
-      try {
+      MigrationTransaction.run(connection, () -> {
         for (String text :
             Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
           statement.execute(text);
@@ -112,12 +110,7 @@ public final class ConsumableMigration {
         }
 
         applyConfirmedTitleRepairs(inputDatabase, connection);
-
-        connection.commit();
-      } catch (Exception failure) {
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate consumable rules failed", currentFailure);
     }

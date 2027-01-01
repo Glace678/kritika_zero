@@ -17,7 +17,6 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import org.jfzr.data.dao.QuestRulesDao;
-import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 
 public final class ClassActorStatusMigration {
@@ -29,17 +28,12 @@ public final class ClassActorStatusMigration {
         .toAbsolutePath().normalize().resolve("Common/Database");
 
     try (var connection = database.open()) {
-      connection.setAutoCommit(false);
-      try {
+      MigrationTransaction.run(connection, () -> {
         ensureTables(connection);
         for (String source : sourcePaths(connection)) {
           importActorSource(connection, resource, source);
         }
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (Exception failure) {
       throw new IllegalStateException("Import class-specific actor defaults failed", failure);
     }

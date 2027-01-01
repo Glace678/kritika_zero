@@ -43,9 +43,7 @@ public final class QuestAuxiliaryMigration {
         throw new IllegalStateException("Missing quest auxiliary schema");
       }
 
-      connection.setAutoCommit(false);
-
-      try {
+      MigrationTransaction.run(connection, () -> {
         for (String text :
             Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
           statement.execute(text);
@@ -61,12 +59,7 @@ public final class QuestAuxiliaryMigration {
         if (!enabled) {
           importQuestTitleDefinitions(connection, statement, path);
         }
-
-        connection.commit();
-      } catch (Exception failure) {
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate quest auxiliary rewards failed", currentFailure);
     }

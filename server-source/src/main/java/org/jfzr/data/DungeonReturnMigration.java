@@ -12,7 +12,6 @@ import java.sql.Statement;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import org.jfzr.data.dao.TransactionRollback;
 
 public final class DungeonReturnMigration {
   private DungeonReturnMigration() {}
@@ -20,9 +19,7 @@ public final class DungeonReturnMigration {
   public static void apply(Database database) {
     try (Connection connection = database.open();
         Statement statement = connection.createStatement(); ) {
-      connection.setAutoCommit(false);
-
-      try {
+      MigrationTransaction.run(connection, () -> {
         Set<String> members = columns(statement);
 
         if (members.isEmpty()) {
@@ -31,12 +28,7 @@ public final class DungeonReturnMigration {
         }
 
         addMissingColumns(statement, members);
-
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate dungeon return coordinates failed", currentFailure);
     }

@@ -22,7 +22,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.stream.Stream;
 import org.jfzr.data.dao.QuestRulesDao;
-import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
@@ -38,9 +37,7 @@ public final class PromotionMigration {
         throw new IllegalStateException("Missing promotion schema");
       }
 
-      connection.setAutoCommit(false);
-
-      try {
+      MigrationTransaction.run(connection, () -> {
         for (String sql : Database.splitStatements(new String(input.readAllBytes(), StandardCharsets.UTF_8))) {
           statement.execute(sql);
         }
@@ -52,12 +49,7 @@ public final class PromotionMigration {
         if (!marked(connection, "promotion-default-slots-v1")) {
           importDefaultQuickSlots(database, applyKey, connection, statement);
         }
-
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate promotion rules failed", currentFailure);
     }

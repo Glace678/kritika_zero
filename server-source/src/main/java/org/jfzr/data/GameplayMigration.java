@@ -6,7 +6,6 @@
 
 package org.jfzr.data;
 
-import org.jfzr.data.dao.TransactionRollback;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -78,14 +77,7 @@ public final class GameplayMigration {
 
   private static void commitGameplayDefaults(Database database, String schemaSql) throws Exception {
     try (var connection = database.open(); var statement = connection.createStatement()) {
-      connection.setAutoCommit(false);
-      try {
-        applyStarterRows(connection, statement, schemaSql);
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      MigrationTransaction.run(connection, () -> applyStarterRows(connection, statement, schemaSql));
     }
   }
 

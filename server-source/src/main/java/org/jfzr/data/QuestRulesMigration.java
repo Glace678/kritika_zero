@@ -35,8 +35,7 @@ public final class QuestRulesMigration {
     Path source = root.toAbsolutePath().normalize().resolve("Common/Database");
     warmReference(source);
     try (Connection connection = database.open()) {
-      connection.setAutoCommit(false);
-      try {
+      MigrationTransaction.run(connection, () -> {
         installSchema(connection);
         boolean seeded = QuestCatalogMigration.stamp(connection, LEGACY_KEY) != null;
         // Earlier installed servers can run entirely from a preseeded database and resource-minimal.
@@ -52,11 +51,7 @@ public final class QuestRulesMigration {
         if (!seeded) {
           QuestCatalogMigration.mark(connection, LEGACY_KEY, "QuestList enabled canonical definitions");
         }
-        connection.commit();
-      } catch (Exception failure) {
-        org.jfzr.data.dao.TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (Exception failure) {
       throw new IllegalStateException("Import complete quest rules failed", failure);
     }

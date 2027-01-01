@@ -10,22 +10,16 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import org.jfzr.data.dao.TransactionRollback;
 
 public final class SkillActionsMigration {
   private SkillActionsMigration() {}
 
   public static void apply(Database database) {
     try (Connection connection = database.open()) {
-      connection.setAutoCommit(false);
-      try {
+      MigrationTransaction.run(connection, () -> {
         install(connection);
         fillMissingMarkers(connection);
-        connection.commit();
-      } catch (SQLException | RuntimeException failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (SQLException | RuntimeException failure) {
       throw new IllegalStateException("Migrate skill actions failed", failure);
     }

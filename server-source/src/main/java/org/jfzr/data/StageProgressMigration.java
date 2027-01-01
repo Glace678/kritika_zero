@@ -12,7 +12,6 @@ import java.sql.SQLException;
 import java.sql.PreparedStatement;
 import java.sql.Statement;
 import org.jfzr.data.dao.QuestRulesDao;
-import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -26,21 +25,14 @@ public final class StageProgressMigration {
   public static void apply(Database database, String applyKey) {
     try (Connection connection = database.open();
         Statement statement = connection.createStatement(); ) {
-      connection.setAutoCommit(false);
-
-      try {
+      MigrationTransaction.run(connection, () -> {
         statement.executeUpdate(
             "CREATE TABLE IF NOT EXISTS character_stage_clear(character_id INTEGER NOT NULL,run_id"
                 + " TEXT NOT NULL,stage_id TEXT NOT NULL,difficulty TEXT NOT NULL,next_difficulty"
                 + " TEXT,cleared_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY"
                 + " KEY(character_id,run_id))");
         seedQuickService(connection, quickServiceNpc(applyKey));
-
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Migrate stage progress failed", currentFailure);
     }

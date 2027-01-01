@@ -17,7 +17,6 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
-import org.jfzr.data.dao.TransactionRollback;
 
 public final class StageCombatPowerMigration {
   private StageCombatPowerMigration() {}
@@ -40,14 +39,7 @@ public final class StageCombatPowerMigration {
         ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource"))
         .toAbsolutePath().normalize();
     try (var connection = database.open(); var statement = connection.createStatement()) {
-      connection.setAutoCommit(false);
-      try {
-        restore(connection, statement, path);
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      MigrationTransaction.run(connection, () -> restore(connection, statement, path));
     } catch (Exception failure) {
       throw new IllegalStateException("Import native combat power curve failed", failure);
     }

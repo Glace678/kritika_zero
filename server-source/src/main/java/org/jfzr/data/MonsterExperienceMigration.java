@@ -6,7 +6,6 @@
 
 package org.jfzr.data;
 
-import org.jfzr.data.dao.TransactionRollback;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -52,14 +51,8 @@ public final class MonsterExperienceMigration {
     Path root = applyKey != null && !applyKey.isBlank()
         ? Path.of(applyKey) : database.file().getParent().resolve("../../Resource");
     try (var connection = database.open(); var statement = connection.createStatement()) {
-      connection.setAutoCommit(false);
-      try {
-        restoreTables(connection, statement, root.toAbsolutePath().normalize());
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      MigrationTransaction.run(connection,
+          () -> restoreTables(connection, statement, root.toAbsolutePath().normalize()));
     } catch (Exception failure) {
       throw new IllegalStateException("Import monster experience rules failed", failure);
     }

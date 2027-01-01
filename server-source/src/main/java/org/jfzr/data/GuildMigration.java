@@ -18,7 +18,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import org.jfzr.data.dao.QuestRulesDao;
-import org.jfzr.data.dao.TransactionRollback;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
@@ -39,17 +38,11 @@ public final class GuildMigration {
 
     try (Connection connection = database.open();
         Statement statement = connection.createStatement()) {
-      connection.setAutoCommit(false);
-
-      try {
+      MigrationTransaction.run(connection, () -> {
         createGuildTables(statement);
         loadGuildRules(connection, path);
         reconcileNoviceGuild(statement);
-        connection.commit();
-      } catch (Exception failure) {
-        TransactionRollback.connection(connection, failure);
-        throw failure;
-      }
+      });
     } catch (Exception currentFailure) {
       throw new IllegalStateException("Guild migration failed", currentFailure);
     }

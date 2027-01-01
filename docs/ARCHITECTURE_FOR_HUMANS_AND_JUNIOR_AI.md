@@ -55,3 +55,6 @@ TitleLifecycle 把到期秒数限制在可转有符号毫秒的范围，TitleSel
 PvpSchemaStore 管建表和旧赛季迁移；加入与排座在 PvpRoomJoinStore，倒计时、分队和开局在 PvpRoundStore，换频道与配对在 PvpMatchmakingStore。观战、房间设置和席位控制在 PvpRoomControlStore；评分与赛季在 PvpSeasonStore，锦标赛在 PvpTournamentStore，攻城在 PvpSiegeStore。PvpMatchStore 保留跨模块返回类型、每日领奖、钱包和结算归房。调用方沿用原事务，别在子模块再打开写事务。
 
 SQLite 测试夹具的 longOrZero、longOrMinusOne、intOrMinusOne、textOrNull、textOrEmpty 说的是“无记录”时的结果。返回的条目本身可能含 SQL NULL，不能将其当成无记录，也不能把真正的查询错误转换为零。
+
+### 启动迁移中的延迟事务
+迁移步骤已取得连接时，用 MigrationTransaction.run 把原有 SQL 放在一次 JDBC 延迟事务内。成功只提交一次；失败保留原异常后回滚，回滚失败作为附带原因。不要用它替换需要 BEGIN IMMEDIATE 的业务写事务，也不要包住会提前提交或返回的旧迁移。
