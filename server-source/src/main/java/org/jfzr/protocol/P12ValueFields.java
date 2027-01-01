@@ -51,7 +51,7 @@ final class P12ValueFields {
 
   static Map<String, Object> decodeFields(
       int s2cOpcode, List<FieldSpec> fields, byte[] body) {
-    PacketReader reader = new PacketReader(body);
+    PacketReader reader = requireReader(body);
     LinkedHashMap<String, Object> decoded = new LinkedHashMap<>(fields.size() * 2);
     for (int index = 0; index < fields.size(); index++) {
       FieldSpec fieldSpec = fields.get(index);
@@ -92,7 +92,9 @@ final class P12ValueFields {
 
   private static void writeArrayField(PacketWriter writer, FieldSpec fieldSpec, Object supplied) {
     writer.u16(fieldSpec.tag16()).u16(ARRAY_TYPE_TAG);
-    if (supplied instanceof ContainerPayload payload && !payload.arrayItems().isEmpty()) {
+    if (supplied instanceof ContainerPayload payload
+        && payload.arrayItems() != null
+        && !payload.arrayItems().isEmpty()) {
       List<byte[]> items = payload.arrayItems();
       if (items.size() > MAX_CONTAINER_ELEMENTS) {
         throw new IllegalArgumentException(
@@ -100,10 +102,15 @@ final class P12ValueFields {
       }
       writer.u32(items.size());
       for (int index = 0; index < items.size(); index++) {
+        byte[] item = items.get(index);
+        if (item == null) {
+          throw new IllegalArgumentException(
+              "Array container item must not be null at index " + index);
+        }
         if (payload.elemType16() > 0) {
           writer.u16(itemTag16(index)).u16(payload.elemType16());
         }
-        writer.bytes(items.get(index));
+        writer.bytes(item);
       }
       return;
     }
@@ -112,7 +119,9 @@ final class P12ValueFields {
 
   private static void writeMapField(PacketWriter writer, FieldSpec fieldSpec, Object supplied) {
     writer.u16(fieldSpec.tag16()).u16(MAP_TYPE_TAG);
-    if (supplied instanceof ContainerPayload payload && !payload.mapEntries().isEmpty()) {
+    if (supplied instanceof ContainerPayload payload
+        && payload.mapEntries() != null
+        && !payload.mapEntries().isEmpty()) {
       List<Map.Entry<byte[], byte[]>> entries = payload.mapEntries();
       if (entries.size() > MAX_CONTAINER_ELEMENTS) {
         throw new IllegalArgumentException(
@@ -121,6 +130,10 @@ final class P12ValueFields {
       writer.u32(entries.size());
       for (int index = 0; index < entries.size(); index++) {
         Map.Entry<byte[], byte[]> entry = entries.get(index);
+        if (entry == null || entry.getKey() == null || entry.getValue() == null) {
+          throw new IllegalArgumentException(
+              "Map container entry must not contain null at index " + index);
+        }
         if (payload.keyType16() > 0) {
           writer.u16(mapKeyTag16(index)).u16(payload.keyType16());
         }
@@ -349,7 +362,7 @@ final class P12ValueFields {
       throw new IllegalArgumentException("Array element size must be positive: " + minBytesPerItem);
     }
     FieldSpec field = schema.fields().get(0);
-    PacketReader reader = new PacketReader(body);
+    PacketReader reader = requireReader(body);
     if (reader.u16() != field.tag16() || reader.u16() != ARRAY_TYPE_TAG) {
       throw new IllegalArgumentException("Array container header mismatch");
     }
@@ -395,7 +408,7 @@ final class P12ValueFields {
       throw new IllegalArgumentException("Map entry size must be positive: " + minBytesPerItem);
     }
     FieldSpec field = schema.fields().get(0);
-    PacketReader reader = new PacketReader(body);
+    PacketReader reader = requireReader(body);
     if (reader.u16() != field.tag16() || reader.u16() != MAP_TYPE_TAG) {
       throw new IllegalArgumentException("Map container header mismatch");
     }
@@ -422,6 +435,13 @@ final class P12ValueFields {
       throw new IllegalArgumentException("Unread map bytes remaining=" + reader.remaining());
     }
     return List.copyOf(entries);
+  }
+
+  private static PacketReader requireReader(byte[] body) {
+    if (body == null) {
+      throw new IllegalArgumentException("P12 body must not be null");
+    }
+    return new PacketReader(body);
   }
 
   private static int validateElementCount(long count, int remainingBytes, long minBytesPerItem) {

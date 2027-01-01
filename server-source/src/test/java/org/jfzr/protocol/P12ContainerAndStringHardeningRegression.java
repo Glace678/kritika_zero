@@ -6,6 +6,7 @@
 package org.jfzr.protocol;
 
 import java.nio.charset.StandardCharsets;
+import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -16,6 +17,7 @@ public final class P12ContainerAndStringHardeningRegression {
   private static final int OP_SET_LICENSES = 0x53F6;
   private static final int OP_GENERAL_RESULT = 0xAD06;
   private static final int OP_CHANGE_STATUS = 0x09DA;
+  private static final int OP_SET_NPC_RENDER_INFO_END = 29539;
   private static final int MAX_WIRE_STRING_LENGTH = 65534;
   private static final int MAX_CONTAINER_ELEMENTS = 65535;
   private static int assertions;
@@ -225,12 +227,85 @@ public final class P12ContainerAndStringHardeningRegression {
     check(maxLen.equals(maxNarrowDecoded.get("Value")), "max-length 65534 narrow string round-trip");
   }
 
+  private static void verifyNullBodyDecodeRejection() {
+    expectIllegalArgument(
+        () -> P12ValueFields.decodeFields(0x1234, List.of(), null),
+        "reject null body on zero-field decodeFields");
+    Map<String, Object> emptyZeroField =
+        P12ValueFields.decodeFields(0x1234, List.of(), new byte[0]);
+    check(emptyZeroField.isEmpty(), "empty byte[] on zero-field decodeFields returns empty map");
+
+    expectIllegalArgument(
+        () -> P12BinaryWireCodec.decodeS2c(OP_SET_NPC_RENDER_INFO_END, null),
+        "reject null body on zero-field S2C opcode");
+    Map<String, Object> emptyS2c =
+        P12BinaryWireCodec.decodeS2c(OP_SET_NPC_RENDER_INFO_END, new byte[0]);
+    check(emptyS2c.isEmpty(), "empty byte[] on zero-field S2C opcode returns empty map");
+
+    expectIllegalArgument(
+        () -> P12BinaryWireCodec.decodeFixedArrayS2c(OP_VERIFY_EVENT_OPTION_RESULT, null, 8, true),
+        "reject null body on decodeFixedArrayS2c");
+    expectIllegalArgument(
+        () -> P12BinaryWireCodec.decodeFixedMapS2c(OP_SET_LICENSES, null, 4, 4),
+        "reject null body on decodeFixedMapS2c 4-arg");
+    expectIllegalArgument(
+        () -> P12BinaryWireCodec.decodeFixedMapS2c(OP_SET_LICENSES, null, 4, 4, false, false),
+        "reject null body on decodeFixedMapS2c 6-arg");
+  }
+
+  private static void verifyNullContainerEntryRejection() {
+    List<byte[]> arrayWithNull = Arrays.asList((byte[]) null);
+    expectIllegalArgument(
+        () -> P12BinaryWireCodec.encodeS2c(
+            OP_VERIFY_EVENT_OPTION_RESULT,
+            Map.of("Results", new P12BinaryWireCodec.ContainerPayload(arrayWithNull, List.of(), 0))),
+        "reject null item in writeArrayField");
+
+    byte[] validBytes = new PacketWriter().u32(1L).toByteArray();
+    List<Map.Entry<byte[], byte[]>> mapWithNullEntry =
+        Arrays.asList((Map.Entry<byte[], byte[]>) null);
+    expectIllegalArgument(
+        () -> P12BinaryWireCodec.encodeS2c(
+            OP_SET_LICENSES,
+            Map.of("Licenses", new P12BinaryWireCodec.ContainerPayload(List.of(), mapWithNullEntry, 0))),
+        "reject null entry in writeMapField");
+    expectIllegalArgument(
+        () -> P12BinaryWireCodec.encodeS2c(
+            OP_SET_LICENSES,
+            Map.of("Licenses", P12BinaryWireCodec.ContainerPayload.mapOf(
+                List.of(new AbstractMap.SimpleEntry<>(null, validBytes))))),
+        "reject null key in writeMapField");
+    expectIllegalArgument(
+        () -> P12BinaryWireCodec.encodeS2c(
+            OP_SET_LICENSES,
+            Map.of("Licenses", P12BinaryWireCodec.ContainerPayload.mapOf(
+                List.of(new AbstractMap.SimpleEntry<>(validBytes, null))))),
+        "reject null value in writeMapField");
+
+    Packet explicitEmptyArray = P12BinaryWireCodec.encodeS2c(
+        OP_VERIFY_EVENT_OPTION_RESULT,
+        Map.of("Results", P12BinaryWireCodec.ContainerPayload.arrayOf(List.of(), 0)));
+    check(
+        P12BinaryWireCodec.decodeFixedArrayS2c(
+            OP_VERIFY_EVENT_OPTION_RESULT, explicitEmptyArray.body(), 8, false).isEmpty(),
+        "explicit empty ContainerPayload array encodes u32(0L)");
+
+    Packet explicitEmptyMap = P12BinaryWireCodec.encodeS2c(
+        OP_SET_LICENSES,
+        Map.of("Licenses", P12BinaryWireCodec.ContainerPayload.mapOf(List.of())));
+    check(
+        P12BinaryWireCodec.decodeFixedMapS2c(OP_SET_LICENSES, explicitEmptyMap.body(), 4, 4).isEmpty(),
+        "explicit empty ContainerPayload map encodes u32(0L)");
+  }
+
   public static void main(String[] args) {
     verifyZeroWidthAndOverflowContainers();
     verifyContainerEncodeBounds();
     verifyEmbeddedNulStringDecodeRejection();
     verifyStringEncodeRejection();
     verifyValidContainersAndStringsRoundTrip();
+    verifyNullBodyDecodeRejection();
+    verifyNullContainerEntryRejection();
     System.out.println("P12ContainerAndStringHardeningRegression OK assertions=" + assertions);
   }
 }
