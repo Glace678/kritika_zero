@@ -51,10 +51,10 @@ public final class QuestNpcScope {
   public static String problem(Connection db, long owner, Rule rule) throws SQLException {
     for (Value goal : rule.complete().child("NpcConditions").children()) {
       String type = goal.value("Type");
-      if (type.isBlank() || type.equals("NONE")) {
+      if (type.isBlank() || type.equalsIgnoreCase("NONE")) {
         continue;
       }
-      if (type.equals("ID") && goal.child(STAGE).strings().isEmpty() && stages(rule, goal, "").isEmpty()) {
+      if (type.equals("ID") && hasInvalidIdStages(rule, goal)) {
         return STAGE;
       }
       if (isNpcAttributeType(type) && hasInvalidExplicitAttributeStages(goal)) {
@@ -63,11 +63,20 @@ public final class QuestNpcScope {
       if (type.equals("Id") && (!verifiedAlias(db, rule, goal) || storedAlias(db, owner, rule, goal))) {
         return TYPE;
       }
-      if (!type.equals("Id") && !QuestCompletionSupport.isSupportedNpcType(type)) {
+      if (!isNpcIdType(type) && !isNpcAttributeType(type)) {
         return TYPE;
       }
     }
     return "";
+  }
+
+  private static boolean hasInvalidIdStages(Rule rule, Value goal) {
+    Value approved = goal.child(STAGE);
+    if (approved.name().isEmpty()) {
+      return stages(rule, goal, "").isEmpty();
+    }
+    var children = approved.children();
+    return children.isEmpty() || children.stream().anyMatch(child -> !scalar(child.text()));
   }
 
   private static boolean hasInvalidExplicitAttributeStages(Value goal) {
@@ -84,8 +93,8 @@ public final class QuestNpcScope {
       String type = goal.value("Type");
       if (!type.isBlank()
           && !type.equalsIgnoreCase("NONE")
-          && !type.equals("Id")
-          && !QuestCompletionSupport.isSupportedNpcType(type)) {
+          && !isNpcIdType(type)
+          && !isNpcAttributeType(type)) {
         return true;
       }
     }
@@ -333,7 +342,11 @@ public final class QuestNpcScope {
   }
 
   private static int parsePositiveInt(String text) {
-    return text != null && text.matches("[1-9][0-9]*") ? Integer.parseInt(text) : 0;
+    if (text == null || !text.matches("[1-9][0-9]*") || text.length() > 10) {
+      return 0;
+    }
+    long parsed = Long.parseLong(text);
+    return parsed <= Integer.MAX_VALUE ? (int) parsed : 0;
   }
 
   public static boolean permits(Connection db, long owner, Rule rule, String stage, String key)
