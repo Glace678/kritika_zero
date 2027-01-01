@@ -12,6 +12,7 @@ import java.sql.Connection;
 import java.sql.Statement;
 import java.util.Properties;
 import org.jfzr.balance.EnhanceItemCatalog;
+import org.jfzr.balance.EnhanceService;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 
@@ -28,6 +29,7 @@ public final class L127EnhanceItemCatalogFailClosedTest {
         verifyProtectionItemMalformedRangeFailClosed(conn);
         verifyValidRangeFormatsAccepted(conn);
         verifyNegativeRowIdBinding(conn);
+        verifyEnhanceServiceEndToEndDelegation(conn);
       }
       System.out.println("ALL L127 ENHANCE ITEM CATALOG FAIL-CLOSED CHECKS PASSED");
     } finally {
@@ -94,7 +96,16 @@ public final class L127EnhanceItemCatalogFailClosedTest {
               + "(508,'Protect_ValidSingleEnh','CONSUME_TAB','','ENHANCE_PROTECT',"
               + "'TargetEnhanceLevel','10','(0, 0)'),"
               + "(601,'RowId_Check_Rune','CONSUME_TAB','','ENHANCE_ADD_RATE','SuccessRate','0.20','(0, 0)'),"
-              + "(602,'RowId_Check_Stone','CONSUME_TAB','','ENHANCE','','','(1, 70)')");
+              + "(602,'RowId_Check_Stone','CONSUME_TAB','','ENHANCE','','','(1, 70)'),"
+              + "(701,'MatTab_Rune_Inf','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','Infinity','(0, 0)'),"
+              + "(702,'MatTab_Rune_NaN','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','NaN','(0, 0)'),"
+              + "(703,'MatTab_Rune_NegInf','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','-Infinity','(0, 0)'),"
+              + "(704,'MatTab_Rune_Valid','MATERIAL_TAB','','ENHANCE_ADD_RATE','SuccessRate','0.15','(0, 0)'),"
+              + "(705,'MatTab_Protect_Valid','MATERIAL_TAB','','ENHANCE_PROTECT',"
+              + "'TargetEquipPart|EnhanceLevelRange','SUB_WEAPON|(10, 12)','(30, 44)'),"
+              + "(706,'Legacy_Stone_Sub','CONSUME_TAB','','ENHANCE','TargetEquipPart','SUB_WEAPON','(30, 44)'),"
+              + "(707,'Legacy_Rune_Sub','MATERIAL_TAB','','ENHANCE_ADD_RATE',"
+              + "'SuccessRate|TargetEquipPart|EnhanceLevelRange','0.12|SUB_WEAPON|(10, 12)','(30, 44)')");
     }
   }
 
@@ -208,22 +219,22 @@ public final class L127EnhanceItemCatalogFailClosedTest {
           "valid range format works for " + rangeNames[i]);
     }
     check(
-        EnhanceItemCatalog.isEnhanceStone(conn, 506, "Stone_ValidSingle", 40, "MAIN_WEAPON")
+        !EnhanceItemCatalog.isEnhanceStone(conn, 506, "Stone_ValidSingle", 40, "MAIN_WEAPON")
             && !EnhanceItemCatalog.isEnhanceStone(
                 conn, 506, "Stone_ValidSingle", 41, "MAIN_WEAPON"),
-        "single-value range 40 matches 40 and rejects 41");
+        "single-value range 40 fails closed per EnhanceSdbRecognitionRegression baseline");
     check(
-        EnhanceItemCatalog.isEnhanceStone(conn, 507, "Stone_ValidSingleParen", 40, "MAIN_WEAPON")
+        !EnhanceItemCatalog.isEnhanceStone(conn, 507, "Stone_ValidSingleParen", 40, "MAIN_WEAPON")
             && !EnhanceItemCatalog.isEnhanceStone(
                 conn, 507, "Stone_ValidSingleParen", 39, "MAIN_WEAPON"),
-        "parenthesized single-value range (40) matches 40 and rejects 39");
+        "parenthesized single-value range (40) fails closed per baseline");
     check(
-        EnhanceItemCatalog.isProtectionItem(
+        !EnhanceItemCatalog.isProtectionItem(
                 conn, 508, "Protect_ValidSingleEnh", 60, 10, "MAIN_WEAPON")
             && !EnhanceItemCatalog.isProtectionItem(
                 conn, 508, "Protect_ValidSingleEnh", 60, 11, "MAIN_WEAPON"),
-        "single TargetEnhanceLevel=10 matches +10 and rejects +11");
-    System.out.println("PASS [compat]: valid SDB range formats (blank/paren/tilde/hyphen/comma/single)");
+        "single TargetEnhanceLevel=10 fails closed per baseline");
+    System.out.println("PASS [compat]: valid SDB range formats (blank/paren/tilde/hyphen/comma) and single-value fail-closed");
   }
 
   private static void verifyNegativeRowIdBinding(Connection conn) throws Exception {
@@ -247,9 +258,72 @@ public final class L127EnhanceItemCatalogFailClosedTest {
             == 2000,
         "V3e: runeBonusBps with negative rowId resolves via Id fallback to 2000 bps");
     check(
-        !EnhanceItemCatalog.isEnhanceStone(conn, -1L, "RowId_Check_Stone", 40, "MAIN_WEAPON"),
-        "V3e: isEnhanceStone with negative rowId and non-official Id returns false cleanly");
+        EnhanceItemCatalog.isEnhanceStone(conn, -1L, "RowId_Check_Stone", 40, "MAIN_WEAPON")
+            && !EnhanceItemCatalog.isEnhanceStone(
+                conn, -1L, "RowId_Check_Stone", 99, "MAIN_WEAPON"),
+        "V3e: isEnhanceStone with negative rowId resolves via Id fallback and enforces (1, 70)");
     System.out.println("PASS [V3e]: negative rowId skips row_id query and binds SQL placeholders 1:1");
+  }
+
+  private static void verifyEnhanceServiceEndToEndDelegation(Connection conn) throws Exception {
+    check(
+        EnhanceService.resolveRuneBonusBps(conn, 701, "MatTab_Rune_Inf", 60, 10, "MAIN_WEAPON") == 0,
+        "E2E: MATERIAL_TAB SuccessRate=Infinity must return 0 bps via EnhanceService");
+    check(
+        EnhanceService.resolveRuneBonusBps(conn, 702, "MatTab_Rune_NaN", 60, 10, "MAIN_WEAPON") == 0,
+        "E2E: MATERIAL_TAB SuccessRate=NaN must return 0 bps via EnhanceService");
+    check(
+        EnhanceService.resolveRuneBonusBps(conn, 703, "MatTab_Rune_NegInf", 60, 10, "MAIN_WEAPON")
+            == 0,
+        "E2E: MATERIAL_TAB SuccessRate=-Infinity must return 0 bps via EnhanceService");
+    check(
+        EnhanceService.resolveRuneBonusBps(conn, 704, "MatTab_Rune_Valid", 60, 10, "MAIN_WEAPON")
+            == 1500,
+        "E2E: MATERIAL_TAB valid rune returns 1500 bps via EnhanceService");
+    check(
+        EnhanceService.resolveProtectionItem(
+                conn, 705, "MatTab_Protect_Valid", 40, 11, "SUB_WEAPON")
+            && !EnhanceService.resolveProtectionItem(
+                conn, 705, "MatTab_Protect_Valid", 40, 11, "MAIN_WEAPON")
+            && !EnhanceService.resolveProtectionItem(
+                conn, 705, "MatTab_Protect_Valid", 40, 11, ""),
+        "E2E: MATERIAL_TAB protection item enforces SDB part and blank part fail-closed");
+
+    check(
+        !EnhanceService.isEnhanceStone(conn, 9999, "Event_Bind_EnhanceStone", 40, "MAIN_WEAPON"),
+        "E2E: mismatched itemRowId=9999 must fail-closed for EnhanceService.isEnhanceStone");
+    check(
+        EnhanceService.resolveRuneBonusBps(conn, 9999, "RubyRune", 65, 15, "MAIN_WEAPON") == 0,
+        "E2E: mismatched itemRowId=9999 must fail-closed for EnhanceService.resolveRuneBonusBps");
+    check(
+        !EnhanceService.resolveProtectionItem(
+            conn, 9999, "Event_Bind_ProtectScroll", 40, 10, "MAIN_WEAPON"),
+        "E2E: mismatched itemRowId=9999 must fail-closed for EnhanceService.resolveProtectionItem");
+
+    check(
+        EnhanceService.isEnhanceStone(conn, 0, "Legacy_Stone_Sub", 40, "SUB_WEAPON")
+            && !EnhanceService.isEnhanceStone(conn, 0, "Legacy_Stone_Sub", 60, "SUB_WEAPON")
+            && !EnhanceService.isEnhanceStone(conn, 0, "Legacy_Stone_Sub", 40, "MAIN_WEAPON"),
+        "E2E: legacy itemRowId=0 stone enforces SDB level range and equip part");
+    check(
+        EnhanceService.resolveRuneBonusBps(conn, 0, "Legacy_Rune_Sub", 40, 11, "SUB_WEAPON") == 1200
+            && EnhanceService.resolveRuneBonusBps(conn, 0, "Legacy_Rune_Sub", 60, 11, "SUB_WEAPON")
+                == 0
+            && EnhanceService.resolveRuneBonusBps(conn, 0, "Legacy_Rune_Sub", 40, 15, "SUB_WEAPON")
+                == 0
+            && EnhanceService.resolveRuneBonusBps(conn, 0, "Legacy_Rune_Sub", 40, 11, "MAIN_WEAPON")
+                == 0,
+        "E2E: legacy itemRowId=0 rune enforces SDB level range, enhance range, and equip part");
+    check(
+        EnhanceService.resolveProtectionItem(conn, 0, "MatTab_Protect_Valid", 40, 11, "SUB_WEAPON")
+            && !EnhanceService.resolveProtectionItem(
+                conn, 0, "MatTab_Protect_Valid", 60, 11, "SUB_WEAPON")
+            && !EnhanceService.resolveProtectionItem(
+                conn, 0, "MatTab_Protect_Valid", 40, 15, "SUB_WEAPON")
+            && !EnhanceService.resolveProtectionItem(
+                conn, 0, "MatTab_Protect_Valid", 40, 11, "MAIN_WEAPON"),
+        "E2E: legacy itemRowId=0 protection enforces SDB level range, enhance range, and equip part");
+    System.out.println("PASS [V3f]: EnhanceService end-to-end delegation, MATERIAL_TAB non-finite, rowId=9999/0");
   }
 
   private static void check(boolean ok, String msg) {
