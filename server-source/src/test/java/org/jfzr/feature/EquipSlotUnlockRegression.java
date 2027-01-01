@@ -503,6 +503,8 @@ public final class EquipSlotUnlockRegression {
         Session online = new Session("unlock-online-" + CHAR_ID, channel, Stage.GAME);
         online.characterId(CHAR_ID);
         online.account("unlock_tester");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
 
         // 1. BELT consumes 2 tickets across 2 stacks (slot 10 & slot 11, both depleted -> 2 empty 60812)
         drainPackets(channel);
@@ -846,6 +848,10 @@ public final class EquipSlotUnlockRegression {
     Session session = new Session("unlock-test-" + characterId, channel, null);
     session.characterId(characterId);
     session.account("unlock_tester");
+    if (channel != null) {
+      session.villageEntry(true);
+      session.combatPlayerHp(100.0);
+    }
     return session;
   }
 

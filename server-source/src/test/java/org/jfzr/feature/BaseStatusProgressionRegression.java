@@ -715,6 +715,8 @@ public final class BaseStatusProgressionRegression {
       session.accountId(acctId);
       session.selectCharacter(role);
       session.playerSerial(syncCharId);
+      session.villageEntry(true);
+      session.combatPlayerHp(100.0);
       context.sessions().claimAccountOwnership(session);
 
       // 1) Direct overrides check for multi-stack deduction (2 slots: tab=1 slot=4 depleted + tab=1 slot=5 decremented)
@@ -1386,6 +1388,8 @@ public final class BaseStatusProgressionRegression {
     session.characterId(characterId);
     session.playerSerial(characterId);
     session.account(account);
+    session.villageEntry(true);
+    session.combatPlayerHp(100.0);
     return session;
   }
 
@@ -1534,6 +1538,8 @@ public final class BaseStatusProgressionRegression {
         online.characterId(CHAR_ID);
         online.playerSerial(CHAR_ID);
         online.account("tester");
+        online.villageEntry(true);
+        online.combatPlayerHp(100.0);
 
         // 1. 0x3028 increase: partial deduction at (tab=1, slot=0: 5 -> 4)
         drainPackets(channel);
