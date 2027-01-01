@@ -524,8 +524,12 @@ final class CharacterLifecycle {
       GameHandler game, Session clientSession, String currentAccount, String characterName) {
     CharacterDao.Character activeCharacter =
         game.ctx.characters().findByName(currentAccount, characterName);
-    if (activeCharacter == null) {
-      log.warn("[Game]   \u64a4\u9500\u5931\u8d25\uff1a\u89d2\u8272\u4e0d\u5b58\u5728");
+    if (activeCharacter == null
+        || !game.ctx.characters().isActiveOwned(currentAccount, activeCharacter.id())) {
+      log.warn(
+          "[Game]   撤销失败：角色不存在或非活跃归属 账号='{}' 角色名='{}'",
+          currentAccount,
+          characterName);
       replyRestore(game, clientSession, false, characterName);
       return;
     }
