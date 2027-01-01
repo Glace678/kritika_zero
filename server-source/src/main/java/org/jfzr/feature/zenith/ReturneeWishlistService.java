@@ -446,10 +446,11 @@ public final class ReturneeWishlistService {
       throws SQLException {
     return inWriteTxn(conn, () -> {
       ensureSchema(conn);
-      verifyWishlistClearPreconditions(conn, characterId, accountId, nowMs);
-      boolean boosted = legacyReturnee != null
-          ? (legacyReturnee && policy.enabled())
-          : isReturneeWindowActive(conn, accountId, nowMs);
+      Long boundAccountId = verifyWishlistClearPreconditions(conn, characterId, accountId, nowMs);
+      Long effectiveAccountId = accountId != null ? accountId : boundAccountId;
+      boolean boosted = effectiveAccountId != null
+          ? isReturneeWindowActive(conn, effectiveAccountId, nowMs)
+          : (Boolean.TRUE.equals(legacyReturnee) && policy.enabled());
       try (var ps = conn.prepareStatement(
           "UPDATE p14_returnee_wishlist SET clears = clears + ?, updated_at_ms = ?, "
               + "account_id = COALESCE(account_id, ?) WHERE character_id = ?")) {
@@ -463,7 +464,7 @@ public final class ReturneeWishlistService {
     });
   }
 
-  private static void verifyWishlistClearPreconditions(
+  private static Long verifyWishlistClearPreconditions(
       Connection conn, long characterId, Long expectedAccountId, long nowMs) throws SQLException {
     try (var ps = conn.prepareStatement(
         "SELECT updated_at_ms, account_id FROM p14_returnee_wishlist WHERE character_id = ?")) {
@@ -476,9 +477,11 @@ public final class ReturneeWishlistService {
           throw new IllegalArgumentException("Timestamp rollback: nowMs=" + nowMs + " < updatedAtMs=" + rs.getLong(1));
         }
         Object bound = rs.getObject(2);
-        if (expectedAccountId != null && bound != null && ((Number) bound).longValue() != expectedAccountId) {
+        Long boundAccountId = bound == null ? null : ((Number) bound).longValue();
+        if (expectedAccountId != null && boundAccountId != null && !boundAccountId.equals(expectedAccountId)) {
           throw new IllegalArgumentException("Character wishlist bound to another account: " + characterId);
         }
+        return boundAccountId;
       }
     }
   }
