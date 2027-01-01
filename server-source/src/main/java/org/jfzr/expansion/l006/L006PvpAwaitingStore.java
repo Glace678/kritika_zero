@@ -189,6 +189,50 @@ final class L006PvpAwaitingStore {
     }
   }
 
+  static int releaseSeasonAwaitingRows(Connection conn, int seasonId) throws SQLException {
+    if (seasonId <= 0 || !hasTable(conn, TABLE_AWAITING)) {
+      return 0;
+    }
+    String sql =
+        "UPDATE l006_pvp_awaiting_state SET awaiting=0, locked_at=0 "
+            + "WHERE season_id=? AND awaiting=1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, seasonId);
+      return ps.executeUpdate();
+    }
+  }
+
+  static boolean isInAutoBattleSeat(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0 || !hasTable(conn, "p14_auto_seat")) {
+      return false;
+    }
+    String sql = "SELECT 1 FROM p14_auto_seat WHERE character_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
+  static boolean isInActivePvpRoom(Connection conn, int characterId) throws SQLException {
+    if (characterId <= 0 || !hasTable(conn, "pvp_room_member")) {
+      return false;
+    }
+    String sql =
+        hasTable(conn, "pvp_room")
+            ? "SELECT 1 FROM pvp_room_member m "
+                + "JOIN pvp_room r ON r.room_serial = m.room_serial "
+                + "WHERE m.character_id=? AND r.state NOT IN ('SETTLED','DISBANDED') LIMIT 1"
+            : "SELECT 1 FROM pvp_room_member WHERE character_id=? LIMIT 1";
+    try (PreparedStatement ps = conn.prepareStatement(sql)) {
+      ps.setInt(1, characterId);
+      try (ResultSet rs = ps.executeQuery()) {
+        return rs.next();
+      }
+    }
+  }
+
   private static boolean hasColumn(Connection conn, String tableName, String columnName)
       throws SQLException {
     try (Statement stmt = conn.createStatement();
