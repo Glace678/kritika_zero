@@ -6,6 +6,7 @@ package org.jfzr.expansion.l019;
 
 import io.netty.channel.Channel;
 import io.netty.channel.EventLoop;
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
@@ -37,11 +38,18 @@ public final class ServerPushEventBroadcaster {
   }
 
   public static boolean isEligible(Session session) {
-    if (session == null || session.stage() != Stage.GAME || !session.handshakeDone()) {
+    return session != null
+        && session.stage() == Stage.GAME
+        && session.characterId() > 0
+        && isAuthenticatedActive(session);
+  }
+
+  public static boolean isAuthenticatedActive(Session session) {
+    if (session == null || !session.handshakeDone() || session.isRevoked()) {
       return false;
     }
     String account = session.account();
-    if (account == null || account.isEmpty() || session.characterId() <= 0 || session.isRevoked()) {
+    if (account == null || account.isEmpty()) {
       return false;
     }
     Channel channel = session.channel();
@@ -55,22 +63,48 @@ public final class ServerPushEventBroadcaster {
     return broadcastToAuthenticatedGame(packet.opcode(), packet.body());
   }
 
+  public int broadcastToAuthenticatedGameSessions(Packet packet) {
+    BroadcastReceipt receipt = broadcastToAuthenticatedGame(packet);
+    return receipt.written() + receipt.enqueued();
+  }
+
   public BroadcastReceipt broadcastToAuthenticatedGame(int opcode, byte[] body) {
+    return broadcastToSessions(sessionManager.byStage(Stage.GAME), opcode, body);
+  }
+
+  public BroadcastReceipt broadcastToSessions(Collection<Session> candidates, Packet packet) {
+    if (packet == null) {
+      return BroadcastReceipt.empty(Packet.UNKNOWN_OPCODE);
+    }
+    return broadcastToSessions(candidates, packet.opcode(), packet.body());
+  }
+
+  public BroadcastReceipt broadcastToSessions(
+      Collection<Session> candidates, int opcode, byte[] body) {
     byte[] templateFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, opcode, body);
-    List<Session> candidates = sessionManager.byStage(Stage.GAME);
     CallCounts counts = new CallCounts();
-    for (Session session : candidates) {
-      dispatchFrame(session, templateFrame, counts);
+    if (candidates != null) {
+      for (Session session : candidates) {
+        dispatchFrame(session, templateFrame, counts);
+      }
     }
     return counts.toReceipt(opcode, templateFrame.length);
   }
 
   public boolean deliverNotice(Session target, Packet packet) {
+    return deliverSingle(target, packet, true);
+  }
+
+  public boolean deliverAuthenticatedSession(Session target, Packet packet) {
+    return deliverSingle(target, packet, false);
+  }
+
+  private boolean deliverSingle(Session target, Packet packet, boolean requireGameStage) {
     if (packet == null) {
       return false;
     }
     attempted.increment();
-    if (!isEligible(target)) {
+    if (!matchesGate(target, requireGameStage)) {
       skippedIneligible.increment();
       return false;
     }
@@ -81,7 +115,7 @@ public final class ServerPushEventBroadcaster {
     }
     byte[] templateFrame =
         FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, packet.opcode(), packet.body());
-    return enqueueOrWrite(target, channel, templateFrame, null);
+    return enqueueOrWrite(target, channel, templateFrame, requireGameStage, null);
   }
 
   public BiConsumer<Session, Packet> asNoticeBroadcaster() {
@@ -113,11 +147,15 @@ public final class ServerPushEventBroadcaster {
       counts.droppedUnwritable++;
       return;
     }
-    enqueueOrWrite(session, channel, templateFrame, counts);
+    enqueueOrWrite(session, channel, templateFrame, true, counts);
   }
 
   private boolean enqueueOrWrite(
-      Session session, Channel channel, byte[] templateFrame, CallCounts counts) {
+      Session session,
+      Channel channel,
+      byte[] templateFrame,
+      boolean requireGameStage,
+      CallCounts counts) {
     EventLoop loop = channel.eventLoop();
     if (loop == null) {
       skippedIneligible.increment();
@@ -127,10 +165,11 @@ public final class ServerPushEventBroadcaster {
       return false;
     }
     if (loop.inEventLoop()) {
-      return writeOnEventLoop(session, channel, templateFrame, false, counts);
+      return writeOnEventLoop(session, channel, templateFrame, requireGameStage, false, counts);
     }
     try {
-      loop.execute(() -> writeOnEventLoop(session, channel, templateFrame, true, null));
+      loop.execute(
+          () -> writeOnEventLoop(session, channel, templateFrame, requireGameStage, true, null));
       enqueued.increment();
       if (counts != null) {
         counts.enqueued++;
@@ -150,9 +189,10 @@ public final class ServerPushEventBroadcaster {
       Session session,
       Channel channel,
       byte[] templateFrame,
+      boolean requireGameStage,
       boolean fromAsyncLoop,
       CallCounts counts) {
-    if (!isEligible(session)) {
+    if (!matchesGate(session, requireGameStage)) {
       recordIneligibleOnLoop(fromAsyncLoop, counts);
       return false;
     }
@@ -180,6 +220,10 @@ public final class ServerPushEventBroadcaster {
       counts.written++;
     }
     return true;
+  }
+
+  private static boolean matchesGate(Session session, boolean requireGameStage) {
+    return requireGameStage ? isEligible(session) : isAuthenticatedActive(session);
   }
 
   private void recordIneligibleOnLoop(boolean fromAsyncLoop, CallCounts counts) {

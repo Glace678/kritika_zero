@@ -6,6 +6,9 @@
 
 package org.jfzr.expansion;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -32,7 +35,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.jfzr.data.Database;
+import org.jfzr.expansion.l019.BroadcastMetricsSnapshot;
 import org.jfzr.expansion.l019.L019S2cFrameCodec_PR897;
+import org.jfzr.expansion.l019.ServerPushEventBroadcaster;
 import org.jfzr.expansion.l019.WorldBossAndEventPushDispatcher;
 import org.jfzr.protocol.EventConfigurationCodec;
 import org.jfzr.protocol.LoginProtocolCodec;
@@ -71,7 +76,8 @@ public final class L019BossRaidEventPushTest {
     test05ThreeAudienceIsolationAndPayloadCopy();
     test06PeriodicWarningAndDeduplicationWithClock();
     test07RaidEventListenerBridgeAndFaultIsolation();
-    System.out.println("PASS: L019BossRaidEventPushTest (all 7 deterministic test groups)");
+    test08BroadcasterUnifiedBackpressureAndAuthGate();
+    System.out.println("PASS: L019BossRaidEventPushTest (all 8 deterministic test groups)");
   }
 
   private static void test01WorldBoss0xD479ByteTable() {
@@ -516,6 +522,109 @@ public final class L019BossRaidEventPushTest {
     }
   }
 
+  private static void test08BroadcasterUnifiedBackpressureAndAuthGate() {
+    SessionManager sessions = new SessionManager();
+    EmbeddedChannel validCh = new EmbeddedChannel();
+    EmbeddedChannel slowCh = new EmbeddedChannel();
+    slowCh.config().setWriteBufferWaterMark(new WriteBufferWaterMark(1, 2));
+    slowCh.write(Unpooled.wrappedBuffer(new byte[16]));
+    EmbeddedChannel noHsCh = new EmbeddedChannel();
+    EmbeddedChannel noAccCh = new EmbeddedChannel();
+    EmbeddedChannel noCharCh = new EmbeddedChannel();
+
+    Session valid = new Session("b-valid", validCh, Stage.GAME);
+    valid.handshakeDone(true);
+    valid.account("acc_valid");
+    valid.characterId(101);
+
+    Session slow = new Session("b-slow", slowCh, Stage.GAME);
+    slow.handshakeDone(true);
+    slow.account("acc_slow");
+    slow.characterId(102);
+
+    Session noHs = new Session("b-nohs", noHsCh, Stage.GAME);
+    noHs.handshakeDone(false);
+    noHs.account("acc_nohs");
+    noHs.characterId(103);
+
+    Session noAcc = new Session("b-noacc", noAccCh, Stage.GAME);
+    noAcc.handshakeDone(true);
+    noAcc.account("");
+    noAcc.characterId(104);
+
+    Session noChar = new Session("b-nochar", noCharCh, Stage.GAME);
+    noChar.handshakeDone(true);
+    noChar.account("acc_nochar");
+
+    for (Session s : List.of(valid, slow, noHs, noAcc, noChar)) {
+      sessions.add(s);
+    }
+
+    ServerPushEventBroadcaster broadcaster = new ServerPushEventBroadcaster(sessions);
+    WorldBossAndEventPushDispatcher dispatcher =
+        new WorldBossAndEventPushDispatcher(
+            null,
+            sessions,
+            broadcaster,
+            Clock.systemUTC(),
+            SERVER_ZONE,
+            5_000L,
+            new long[] {300L, 60L},
+            gid -> gid == 10L ? Set.of(101, 102, 103, 104) : Set.of(),
+            rs -> rs == 77 ? Set.of(101, 102, 103, 104) : Set.of(),
+            now -> Optional.empty(),
+            List::of);
+
+    try {
+      check(!slowCh.isWritable(), "slow channel must be unwritable");
+
+      // 1) WorldBoss broadcast via ServerPushEventBroadcaster
+      checkEquals(1, dispatcher.broadcastWorldBossSnapshot(null), "WorldBoss delivered only to valid");
+      drainSingleFrame(validCh, "WorldBoss valid frame");
+
+      // 2) GuildBoss push via ServerPushEventBroadcaster
+      checkEquals(1, dispatcher.pushGuildBossSummoned(10L), "GuildBoss delivered only to valid");
+      drainSingleFrame(validCh, "GuildBoss valid frame");
+
+      // 3) Raid message push via ServerPushEventBroadcaster
+      checkEquals(
+          1,
+          dispatcher.pushRaidSystemMessage(77, 0, "Raid gate check", 0),
+          "Raid message delivered only to valid");
+      drainSingleFrame(validCh, "Raid valid frame");
+
+      // Ineligible sessions received 0 frames across all 3 pushes
+      checkEquals(null, noHsCh.readOutbound(), "noHandshake received 0 frames");
+      checkEquals(null, noAccCh.readOutbound(), "noAccount received 0 frames");
+      checkEquals(null, noCharCh.readOutbound(), "noChar received 0 frames");
+
+      // Slow session received 0 broadcast frames (only the initial 16-byte filler)
+      slowCh.flush();
+      ByteBuf filler = slowCh.readOutbound();
+      check(filler != null && filler.readableBytes() == 16, "slow filler drained");
+      filler.release();
+      checkEquals(0, filler.refCnt(), "slow filler refCnt == 0");
+      checkEquals(null, slowCh.readOutbound(), "slow session received 0 push frames");
+
+      BroadcastMetricsSnapshot snap = broadcaster.metricsSnapshot();
+      checkEquals(3L, snap.written(), "3 total frames written to valid");
+      checkEquals(3L, snap.droppedUnwritable(), "3 total frames dropped on slow session");
+      checkEquals(7L, snap.skippedIneligible(), "3 (WB) + 2 (Guild) + 2 (Raid) ineligible skips");
+    } finally {
+      for (EmbeddedChannel ch : List.of(validCh, slowCh, noHsCh, noAccCh, noCharCh)) {
+        ch.finishAndReleaseAll();
+      }
+    }
+  }
+
+  private static void drainSingleFrame(EmbeddedChannel ch, String label) {
+    ByteBuf buf = ch.readOutbound();
+    check(buf != null && buf.readableBytes() > 0, label + " present");
+    buf.release();
+    checkEquals(0, buf.refCnt(), label + " refCnt == 0 after release");
+    checkEquals(null, ch.readOutbound(), label + " no extra frames");
+  }
+
   private static Session newSession(
       String id, Stage stage, int characterId, boolean activeChannel, boolean revoked) {
     EmbeddedChannel channel = new EmbeddedChannel();
@@ -523,6 +632,8 @@ public final class L019BossRaidEventPushTest {
       channel.close();
     }
     Session session = new Session(id, channel, stage);
+    session.handshakeDone(true);
+    session.account("acc_" + id);
     if (characterId > 0) {
       session.characterId(characterId);
     }

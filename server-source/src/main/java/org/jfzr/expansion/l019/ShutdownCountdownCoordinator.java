@@ -278,6 +278,12 @@ public final class ShutdownCountdownCoordinator implements AutoCloseable {
     this.ownedExecutor = ownsExecutor ? executor : null;
   }
 
+  private record PendingOperation(OperationResult result, List<Packet> packetsToBroadcast) {
+    private static PendingOperation immediate(OperationResult result) {
+      return new PendingOperation(result, List.of());
+    }
+  }
+
   /** Schedules a shutdown countdown from {@link State#IDLE}. Rejects if already active. */
   public OperationResult scheduleShutdown(int durationSeconds, String reason, String operator) {
     return scheduleShutdown(durationSeconds, reason, operator, false);
@@ -294,6 +300,7 @@ public final class ShutdownCountdownCoordinator implements AutoCloseable {
           "durationSeconds must be >= 0, got: " + durationSeconds);
     }
 
+    PendingOperation pending;
     lock.lock();
     try {
       if (closed) {
@@ -306,53 +313,55 @@ public final class ShutdownCountdownCoordinator implements AutoCloseable {
       }
       if (state == State.COUNTING_DOWN) {
         if (allowReschedule) {
-          return extendShutdownLocked(durationSeconds, reason, operator);
+          pending = extendShutdownLocked(durationSeconds, reason, operator);
+        } else {
+          return rejectedResult(
+              "ALREADY_COUNTING_DOWN",
+              "Shutdown countdown is already active; use extendShutdown or cancelShutdown");
         }
-        return rejectedResult(
-            "ALREADY_COUNTING_DOWN",
-            "Shutdown countdown is already active; use extendShutdown or cancelShutdown");
+      } else {
+        WorldInfoSnapshot baseSnapshot = requireWorldInfoSnapshot();
+        savedWorldStatus = baseSnapshot.worldStatus();
+        savedPlayerCreateDisabled = baseSnapshot.playerCreateDisabled();
+        WorldInfoSnapshot maintenanceSnapshot =
+            baseSnapshot.withMaintenance(config.maintenanceWorldStatus());
+
+        long nowMillis = clock.millis();
+        generation++;
+        long currentGen = generation;
+        state = State.COUNTING_DOWN;
+        deadlineEpochMillis = nowMillis + durationSeconds * 1000L;
+        this.reason = normalizeText(reason);
+        this.operator = normalizeText(operator);
+        flushExecutedForGeneration = false;
+        lastFlushResult = null;
+        lastBroadcastWorldInfo = maintenanceSnapshot;
+
+        cancelActiveTasksLocked();
+        scheduleTimersLocked(currentGen, durationSeconds);
+
+        Packet shutdownPacket =
+            WorldStatusBroadcastEncoder.encodeSetShutdownInfo(
+                config.activeShutdownFlag(), durationSeconds);
+        Packet worldInfoPacket = WorldStatusBroadcastEncoder.encodeWorldInfo(maintenanceSnapshot);
+        OperationResult baseResult =
+            new OperationResult(
+                true,
+                false,
+                false,
+                false,
+                "SCHEDULED",
+                "Shutdown scheduled in " + durationSeconds + "s",
+                state,
+                currentGen,
+                durationSeconds,
+                0);
+        pending = new PendingOperation(baseResult, List.of(shutdownPacket, worldInfoPacket));
       }
-
-      WorldInfoSnapshot baseSnapshot = requireWorldInfoSnapshot();
-      savedWorldStatus = baseSnapshot.worldStatus();
-      savedPlayerCreateDisabled = baseSnapshot.playerCreateDisabled();
-      WorldInfoSnapshot maintenanceSnapshot =
-          baseSnapshot.withMaintenance(config.maintenanceWorldStatus());
-
-      long nowMillis = clock.millis();
-      generation++;
-      long currentGen = generation;
-      state = State.COUNTING_DOWN;
-      deadlineEpochMillis = nowMillis + durationSeconds * 1000L;
-      this.reason = normalizeText(reason);
-      this.operator = normalizeText(operator);
-      flushExecutedForGeneration = false;
-      lastFlushResult = null;
-      lastBroadcastWorldInfo = maintenanceSnapshot;
-
-      cancelActiveTasksLocked();
-      scheduleTimersLocked(currentGen, durationSeconds);
-
-      Packet shutdownPacket =
-          WorldStatusBroadcastEncoder.encodeSetShutdownInfo(
-              config.activeShutdownFlag(), durationSeconds);
-      Packet worldInfoPacket = WorldStatusBroadcastEncoder.encodeWorldInfo(maintenanceSnapshot);
-
-      int delivered = safeBroadcast(shutdownPacket) + safeBroadcast(worldInfoPacket);
-      return new OperationResult(
-          true,
-          false,
-          false,
-          false,
-          "SCHEDULED",
-          "Shutdown scheduled in " + durationSeconds + "s",
-          state,
-          currentGen,
-          durationSeconds,
-          delivered);
     } finally {
       lock.unlock();
     }
+    return completeOperation(pending);
   }
 
   /**
@@ -365,38 +374,42 @@ public final class ShutdownCountdownCoordinator implements AutoCloseable {
       throw new IllegalArgumentException(
           "newRemainingSeconds must be >= 0, got: " + newRemainingSeconds);
     }
+    PendingOperation pending;
     lock.lock();
     try {
-      return extendShutdownLocked(newRemainingSeconds, reason, operator);
+      pending = extendShutdownLocked(newRemainingSeconds, reason, operator);
     } finally {
       lock.unlock();
     }
+    return completeOperation(pending);
   }
 
-  private OperationResult extendShutdownLocked(
+  private PendingOperation extendShutdownLocked(
       int newRemainingSeconds, String reason, String operator) {
     if (closed) {
-      return rejectedResult("COORDINATOR_CLOSED", "Coordinator is already closed");
+      return PendingOperation.immediate(
+          rejectedResult("COORDINATOR_CLOSED", "Coordinator is already closed"));
     }
     if (state != State.COUNTING_DOWN) {
-      return rejectedResult(
-          "NOT_COUNTING_DOWN", "Cannot extend shutdown in state " + state);
+      return PendingOperation.immediate(
+          rejectedResult("NOT_COUNTING_DOWN", "Cannot extend shutdown in state " + state));
     }
 
     long nowMillis = clock.millis();
     long newDeadlineMillis = nowMillis + newRemainingSeconds * 1000L;
     if (Math.abs(newDeadlineMillis - deadlineEpochMillis) < 1000L) {
-      return new OperationResult(
-          true,
-          true,
-          false,
-          false,
-          "ALREADY_AT_TARGET_DEADLINE",
-          "Countdown already targets the requested deadline",
-          state,
-          generation,
-          computeRemainingSecondsLocked(nowMillis),
-          0);
+      return PendingOperation.immediate(
+          new OperationResult(
+              true,
+              true,
+              false,
+              false,
+              "ALREADY_AT_TARGET_DEADLINE",
+              "Countdown already targets the requested deadline",
+              state,
+              generation,
+              computeRemainingSecondsLocked(nowMillis),
+              0));
     }
 
     generation++;
@@ -412,19 +425,19 @@ public final class ShutdownCountdownCoordinator implements AutoCloseable {
     Packet shutdownPacket =
         WorldStatusBroadcastEncoder.encodeSetShutdownInfo(
             config.activeShutdownFlag(), newRemainingSeconds);
-    int delivered = safeBroadcast(shutdownPacket);
-
-    return new OperationResult(
-        true,
-        false,
-        false,
-        false,
-        "EXTENDED",
-        "Shutdown rescheduled to " + newRemainingSeconds + "s",
-        state,
-        currentGen,
-        newRemainingSeconds,
-        delivered);
+    OperationResult baseResult =
+        new OperationResult(
+            true,
+            false,
+            false,
+            false,
+            "EXTENDED",
+            "Shutdown rescheduled to " + newRemainingSeconds + "s",
+            state,
+            currentGen,
+            newRemainingSeconds,
+            0);
+    return new PendingOperation(baseResult, List.of(shutdownPacket));
   }
 
   /**
@@ -438,6 +451,7 @@ public final class ShutdownCountdownCoordinator implements AutoCloseable {
    * </ul>
    */
   public OperationResult cancelShutdown(String reason, String operator) {
+    PendingOperation pending;
     lock.lock();
     try {
       if (closed) {
@@ -476,22 +490,45 @@ public final class ShutdownCountdownCoordinator implements AutoCloseable {
 
       Packet cancelPacket = WorldStatusBroadcastEncoder.encodeShutdownCancel();
       Packet worldInfoPacket = WorldStatusBroadcastEncoder.encodeWorldInfo(restoredSnapshot);
-      int delivered = safeBroadcast(cancelPacket) + safeBroadcast(worldInfoPacket);
-
-      return new OperationResult(
-          true,
-          false,
-          false,
-          false,
-          "CANCELLED",
-          "Shutdown countdown cancelled and world status restored",
-          State.IDLE,
-          currentGen,
-          0,
-          delivered);
+      OperationResult baseResult =
+          new OperationResult(
+              true,
+              false,
+              false,
+              false,
+              "CANCELLED",
+              "Shutdown countdown cancelled and world status restored",
+              State.IDLE,
+              currentGen,
+              0,
+              0);
+      pending = new PendingOperation(baseResult, List.of(cancelPacket, worldInfoPacket));
     } finally {
       lock.unlock();
     }
+    return completeOperation(pending);
+  }
+
+  private OperationResult completeOperation(PendingOperation pending) {
+    if (pending.packetsToBroadcast().isEmpty()) {
+      return pending.result();
+    }
+    int delivered = 0;
+    for (Packet packet : pending.packetsToBroadcast()) {
+      delivered += safeBroadcast(packet);
+    }
+    OperationResult base = pending.result();
+    return new OperationResult(
+        base.accepted(),
+        base.idempotent(),
+        base.alreadyIdle(),
+        base.rejected(),
+        base.code(),
+        base.message(),
+        base.state(),
+        base.generation(),
+        base.remainingSeconds(),
+        delivered);
   }
 
   /**
@@ -612,10 +649,10 @@ public final class ShutdownCountdownCoordinator implements AutoCloseable {
       packetToSend =
           WorldStatusBroadcastEncoder.encodeSetShutdownInfo(
               config.activeShutdownFlag(), milestoneSeconds);
-      safeBroadcast(packetToSend);
     } finally {
       lock.unlock();
     }
+    safeBroadcast(packetToSend);
   }
 
   private void onFreezeWindowReached(long expectedGeneration) {

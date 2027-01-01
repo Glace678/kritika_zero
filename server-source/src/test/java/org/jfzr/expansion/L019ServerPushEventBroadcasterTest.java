@@ -42,6 +42,7 @@ public final class L019ServerPushEventBroadcasterTest {
 
   public static void main(String[] args) throws Exception {
     testDualFilteringMatrix();
+    testDirectCandidateFilteringIncludesRevokedAndClosed();
     testSlowConnectionSkipAndCipherSync();
     testTargetEventLoopSecondaryRecheck();
     testIndependentEncryptionAndZeroLeak();
@@ -93,9 +94,12 @@ public final class L019ServerPushEventBroadcasterTest {
 
     assertEquals(OP_WORLD_NOTICE, receipt.opcode(), "receipt opcode");
     assertEquals(expectedFrame.length, receipt.frameLength(), "receipt frameLength");
-    assertEquals(8, receipt.attempted(), "only Stage.GAME sessions attempted");
+    assertEquals(
+        6,
+        receipt.attempted(),
+        "SessionManager.byStage(GAME) evicts revoked/closed leaving 6 GAME candidates");
     assertEquals(2, receipt.written(), "only 2 valid sessions written");
-    assertEquals(6, receipt.skippedIneligible(), "6 ineligible GAME sessions skipped");
+    assertEquals(4, receipt.skippedIneligible(), "4 remaining ineligible GAME sessions skipped");
     assertEquals(0, receipt.droppedUnwritable(), "no unwritable drops");
 
     for (EmbeddedChannel ch : List.of(worldCh, gatewayCh, noHandshakeCh, emptyAccountCh, noCharCh, revokedCh, closedCh)) {
@@ -104,6 +108,62 @@ public final class L019ServerPushEventBroadcasterTest {
     assertBytesEquals(expectedFrame, readAndReleaseFrame(validCh1), "valid1 frame");
     assertBytesEquals(expectedFrame, readAndReleaseFrame(validCh2), "valid2 frame");
     assertEquals(expectedFrame.length, valid1.sentBytes(), "valid1 countTx");
+    finishChannels(worldCh, gatewayCh, noHandshakeCh, emptyAccountCh, noCharCh, revokedCh, closedCh, validCh1, validCh2);
+  }
+
+  private static void testDirectCandidateFilteringIncludesRevokedAndClosed() {
+    SessionManager manager = new SessionManager();
+    EmbeddedChannel worldCh = new EmbeddedChannel();
+    EmbeddedChannel gatewayCh = new EmbeddedChannel();
+    EmbeddedChannel noHandshakeCh = new EmbeddedChannel();
+    EmbeddedChannel emptyAccountCh = new EmbeddedChannel();
+    EmbeddedChannel noCharCh = new EmbeddedChannel();
+    EmbeddedChannel revokedCh = new EmbeddedChannel();
+    EmbeddedChannel closedCh = new EmbeddedChannel();
+    EmbeddedChannel validCh1 = new EmbeddedChannel();
+    EmbeddedChannel validCh2 = new EmbeddedChannel();
+
+    Session world = newValidSession("d-world", worldCh, Stage.WORLD_STATUS, "u_world", 1);
+    Session gateway = newValidSession("d-gw", gatewayCh, Stage.GATEWAY, "u_gw", 2);
+    Session noHandshake = newValidSession("d-nohs", noHandshakeCh, Stage.GAME, "u_nohs", 3);
+    noHandshake.handshakeDone(false);
+    Session emptyAccount = newValidSession("d-noacc", emptyAccountCh, Stage.GAME, "", 4);
+    Session noChar = newValidSession("d-nochar", noCharCh, Stage.GAME, "u_nochar", -1);
+    Session revoked = newValidSession("d-rev", revokedCh, Stage.GAME, "u_rev", 5);
+    revoked.revoke();
+    Session closed = newValidSession("d-closed", closedCh, Stage.GAME, "u_closed", 6);
+    closedCh.close();
+    Session nullCh = newValidSession("d-nullch", null, Stage.GAME, "u_nullch", 7);
+    Session valid1 = newValidSession("d-ok1", validCh1, Stage.GAME, "player1", 101);
+    Session valid2 = newValidSession("d-ok2", validCh2, Stage.GAME, "player2", 102);
+
+    assertFalse(ServerPushEventBroadcaster.isEligible(revoked), "revoked must be ineligible");
+    assertFalse(ServerPushEventBroadcaster.isEligible(closed), "closed must be ineligible");
+    assertFalse(ServerPushEventBroadcaster.isEligible(noHandshake), "noHandshake must be ineligible");
+    assertFalse(ServerPushEventBroadcaster.isEligible(emptyAccount), "emptyAccount must be ineligible");
+    assertFalse(ServerPushEventBroadcaster.isEligible(noChar), "noChar must be ineligible");
+    assertFalse(ServerPushEventBroadcaster.isEligible(nullCh), "nullCh must be ineligible");
+
+    List<Session> directCandidates =
+        List.of(world, gateway, noHandshake, emptyAccount, noChar, revoked, closed, nullCh, valid1, valid2);
+    byte[] payload = "direct-matrix-notice".getBytes(StandardCharsets.UTF_8);
+    byte[] expectedFrame = FrameCodec.packetBuffer(FrameCodec.HASH_NETSTREAM, OP_WORLD_NOTICE, payload);
+    ServerPushEventBroadcaster broadcaster = new ServerPushEventBroadcaster(manager);
+    BroadcastReceipt receipt =
+        broadcaster.broadcastToSessions(directCandidates, new Packet(OP_WORLD_NOTICE, payload));
+
+    assertEquals(OP_WORLD_NOTICE, receipt.opcode(), "direct receipt opcode");
+    assertEquals(expectedFrame.length, receipt.frameLength(), "direct receipt frameLength");
+    assertEquals(10, receipt.attempted(), "all 10 direct candidates attempted");
+    assertEquals(2, receipt.written(), "only 2 valid sessions written");
+    assertEquals(8, receipt.skippedIneligible(), "all 8 ineligible sessions including revoked/closed skipped");
+    assertEquals(0, receipt.droppedUnwritable(), "no unwritable drops in direct matrix");
+
+    for (EmbeddedChannel ch : List.of(worldCh, gatewayCh, noHandshakeCh, emptyAccountCh, noCharCh, revokedCh, closedCh)) {
+      assertNull(ch.readOutbound(), "direct ineligible channel must receive 0 frames");
+    }
+    assertBytesEquals(expectedFrame, readAndReleaseFrame(validCh1), "direct valid1 frame");
+    assertBytesEquals(expectedFrame, readAndReleaseFrame(validCh2), "direct valid2 frame");
     finishChannels(worldCh, gatewayCh, noHandshakeCh, emptyAccountCh, noCharCh, revokedCh, closedCh, validCh1, validCh2);
   }
 
