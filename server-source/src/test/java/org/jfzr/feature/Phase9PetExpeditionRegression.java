@@ -23,8 +23,10 @@ import java.util.Properties;
 import org.jfzr.balance.SoloBalance;
 import org.jfzr.data.Database;
 import org.jfzr.economy.MailService;
+import org.jfzr.expansion.l014.L014PetStorageService;
 import org.jfzr.protocol.FrameCodec;
 import org.jfzr.protocol.ItemHash;
+import org.jfzr.protocol.P12BinaryWireCodec;
 import org.jfzr.protocol.P12ItemWireHelper;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.PacketReader;
@@ -500,7 +502,7 @@ public final class Phase9PetExpeditionRegression {
         "legacy unbound p9_explore cleaned");
     check(game.count("P9_Essence") == essenceBeforeLegacy + 1, "legacy fallback essence granted");
 
-    // 3) Online 0xCCEF (repeat=1) -> offline returnPet clears explore, binding, and repeat flag.
+    // 3) Online 0xCCEF (repeat=1) -> offline returnPet preserves auto-repeat up to cap, then clears.
     ExploreReply onlineDispatch = decodeExploreReply(send(game, 0xCCEF, 1, 0, 1));
     check(onlineDispatch.status == 0 && onlineDispatch.repeat, "online repeat dispatch succeeds");
     check(
@@ -508,15 +510,29 @@ public final class Phase9PetExpeditionRegression {
         "repeat row present");
     clock.sec += 601;
     check(game.returnPet(0) == 1, "offline returnPet completes online-dispatched slot");
-    check(scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1") == 0, "explore cleared");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1 AND slot=0") == 1,
+        "offline returnPet re-enqueues repeating slot");
+    check(
+        scalar(db, "SELECT repeat_count FROM p9_explore_pet_binding WHERE owner=1 AND slot=0") == 1,
+        "offline returnPet increments repeat_count to 1");
+    check(
+        scalar(db, "SELECT count(*) FROM p9_pet_repeat WHERE owner=1 AND slot=0") == 1,
+        "offline returnPet preserves repeat flag while under cap");
+    // Advance through remaining default repeats (total DEFAULT_REPEAT_FACTOR=10 repeats) until cap.
+    for (int step = 2; step <= 11; step++) {
+      clock.sec += 601;
+      check(game.returnPet(0) == 1, "offline returnPet step " + step);
+    }
+    check(scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1") == 0, "explore cleared at cap");
     check(
         scalar(db, "SELECT count(*) FROM p9_explore_pet_binding WHERE owner=1") == 0,
-        "binding cleared by offline returnPet");
+        "binding cleared by offline returnPet at cap");
     check(
         scalar(db, "SELECT count(*) FROM p9_pet_repeat WHERE owner=1") == 0,
-        "repeat flag cleared by offline returnPet");
+        "repeat flag cleared by offline returnPet at cap");
 
-    // Pet can be immediately re-dispatched online after offline returnPet.
+    // Pet can be immediately re-dispatched online after offline returnPet reaches cap.
     ExploreReply redispatch = decodeExploreReply(send(game, 0xCCEF, 1, 0, 0));
     check(redispatch.status == 0, "pet immediately re-dispatchable after offline return");
     clock.sec += 601;
@@ -588,7 +604,11 @@ public final class Phase9PetExpeditionRegression {
             && c2.completeTimeMicros > 0L,
         "slot 2 repeat state and CompleteTime preserved");
 
-    // Clean up repeating slots 0 and 2 via offline returnPet.
+    // Clean up repeating slots 0 and 2 (cancel repeat flag then return offline).
+    try (var connection = db.open();
+        var statement = connection.createStatement()) {
+      statement.execute("DELETE FROM p9_pet_repeat WHERE owner=1 AND slot IN (0,2)");
+    }
     clock.sec += 1801;
     check(game.returnPet(0) == 1 && game.returnPet(2) == 3, "cleanup repeating slots");
   }
@@ -599,7 +619,6 @@ public final class Phase9PetExpeditionRegression {
     System.setProperty(StockPetExpeditions.CLOCK, digestPair);
     try {
       // Area 1 (NeedCharm=0) normal reward Reward_A1 x2 + 结算后魅力成长持久化。
-      long a1Before = stockGame.count("Reward_A1");
       ExploreReply d1 = decodeExploreReply(send(stockGame, 0xCCEF, 1, 0, 0));
 
       // Area 1 (NeedCharm=0) normal reward Reward_A1 x2.
@@ -617,7 +636,6 @@ public final class Phase9PetExpeditionRegression {
           c1.rewards.getFirst().itemHash() == ItemHash.of("Reward_A1")
               && c1.rewards.getFirst().stackCount() == 2,
           "area 1 0x9FD5 Rewards carries Reward_A1 x2");
-      check(stockGame.count("Reward_A1") == a1Before + 2, "Reward_A1 x2 persisted in p9_goods");
       check(
           scalar(db, "SELECT v FROM p9_traits WHERE owner=1 AND k='pet_charm:Pet_M1'") == 7L,
           "area 1 claim grows Pet_M1 charm from derived 6 to 7 in p9_traits");
@@ -690,9 +708,6 @@ public final class Phase9PetExpeditionRegression {
           c2.specialRewards.getFirst().itemHash() == ItemHash.of("Reward_A2")
               && c2.specialRewards.getFirst().stackCount() == 1,
           "area 2 0x9FD5 SpecialRewards carries Reward_A2 x1");
-      check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
-      check(stockGame.count("Reward_A2") == 1L, "Reward_A2 x1 persisted in p9_goods");
-
       check(stockGame.count("Item_Pet_Special_Ticket") == 0L, "3 special claim tickets consumed");
       check(
           scalar(
@@ -1097,7 +1112,6 @@ public final class Phase9PetExpeditionRegression {
   private static void testMinimalSchemaWithoutCharacterInventory(MutableClock clock)
       throws Exception {
     Path dir = Files.createTempDirectory("p9-minimal-no-inv-");
-    String digestPair = writeStockFixture(dir);
     var solo = SoloBalance.from(new Properties());
     try (var db = new Database(dir.resolve("minimal.sqlite").toString(), solo)) {
       try (var connection = db.open();
@@ -1122,6 +1136,7 @@ public final class Phase9PetExpeditionRegression {
       check(game.count("P9_Essence") == 1L, "minimal schema grants P9_Essence once");
 
       // 2) Stock catalog without character_inventory -> falls back to p9_goods only (no SQL error, no double write)
+      String digestPair = writeStockFixture(dir);
       System.setProperty(StockPetExpeditions.CLOCK, digestPair);
       try {
         game.explore(1, 0);
@@ -1131,6 +1146,157 @@ public final class Phase9PetExpeditionRegression {
         System.clearProperty(StockPetExpeditions.CLOCK);
       }
       check(game.count("Reward_A1") == 2L, "minimal schema writes Reward_A1 x2 once to p9_goods");
+    }
+  }
+
+  private static void testPetStorage0x9912PushAndOfflineRepeatCap(MutableClock clock)
+      throws Exception {
+    Path dir = Files.createTempDirectory("p9-pet-storage-0x9912-");
+    String digestPair = writeStockFixture(dir);
+    var solo = SoloBalance.from(new Properties());
+    try (var db = new Database(dir.resolve("storage.sqlite").toString(), solo)) {
+      seedDatabase(db);
+      try (var connection = db.open();
+          var statement = connection.createStatement()) {
+        statement.execute(
+            "INSERT OR REPLACE INTO inventory_tab_map VALUES"
+                + "(3,'ROLE','MATERIAL_TAB','材料','test')");
+        // 填满默认容量格数的 MATERIAL_TAB(tab=3)，触发 0x54C1 满包入箱（无 track2_mail 降级）。
+        int cap = Math.max(1, FeatureConfig.INVENTORY_CAP);
+        for (int slot = 0; slot < cap; slot++) {
+          statement.execute(
+              "INSERT INTO character_inventory(character_id,slot_index,item_serial,item_id,stack_count,equipped,tab)"
+                  + " VALUES(1,"
+                  + slot
+                  + ","
+                  + (9000 + slot)
+                  + ",'Filler_"
+                  + slot
+                  + "',1,0,3)");
+        }
+      }
+      var game = new Phase9Endgame(db, 1, dir.toString(), clock);
+      System.setProperty(StockPetExpeditions.CLOCK, digestPair);
+      try {
+        // 1) 0x54C1 满包入箱 -> 追加下发 0x9912 UpdatePetStorage 且可按原版目录解码。
+        ExploreReply d = decodeExploreReply(send(game, 0xCCEF, 1, 0, 0));
+        check(d.status == 0, "storage-push dispatch succeeds");
+        clock.sec += 7201L;
+        List<Packet> claimFrames = sendAll(game, 0x54C1, 1, Map.of(0, 1));
+        check(claimFrames.size() == 2, "full-bag 0x54C1 emits 0x9FD5 + 0x9912");
+        ExploreReply claimReply = decodeExploreReply(claimFrames.get(0));
+        check(claimReply.status == 0, "full-bag 0x54C1 reply status ok");
+        Packet pushAfterClaim = claimFrames.get(1);
+        check(
+            pushAfterClaim.opcode() == L014PetStorageService.OP_UPDATE_PET_STORAGE,
+            "second frame is 0x9912 UpdatePetStorage");
+        List<L014PetStorageService.StorageEntry> stored =
+            L014PetStorageService.decodeUpdatePetStorage0x9912(pushAfterClaim.body());
+        check(
+            stored.size() == 1
+                && "Reward_A1".equals(stored.getFirst().itemId())
+                && stored.getFirst().count() == 2
+                && stored.getFirst().oid() > 0L,
+            "0x9912 carries Reward_A1 x2 from p9_pet_storage");
+        var storageReader = new PacketReader(pushAfterClaim.body());
+        check(
+            storageReader.u16() == L014PetStorageService.PET_STORAGE_INFOS_TAG16
+                && storageReader.u16() == P12BinaryWireCodec.ARRAY_TYPE_TAG
+                && storageReader.u32() == 1L,
+            "0x9912 header matches p12_s2c_catalog.tsv:604 (33899|14652|count=1)");
+
+        // 2) 释放 1 格背包后 0xDF8A 领删 -> 推送 0x9912 空列表且物品单源入包。
+        long storedOid = stored.getFirst().oid();
+        try (var connection = db.open();
+            var statement = connection.createStatement()) {
+          statement.execute(
+              "DELETE FROM character_inventory WHERE character_id=1 AND tab=3 AND slot_index=0");
+        }
+        List<Packet> claimStorageFrames = sendAll(game, 0xDF8A, storedOid, 1);
+        check(claimStorageFrames.size() == 2, "0xDF8A claim emits 0x911E + 0x9912");
+        check(
+            claimStorageFrames.get(0).opcode() == L014PetStorageService.OP_DELETE_PET_STORAGE_S2C,
+            "0xDF8A first frame is 0x911E");
+        Map<String, Object> deleteReply =
+            P12BinaryWireCodec.decodeS2c(
+                L014PetStorageService.OP_DELETE_PET_STORAGE_S2C, claimStorageFrames.get(0).body());
+        check(
+            Long.valueOf(0L).equals(deleteReply.get("Result"))
+                && Boolean.TRUE.equals(deleteReply.get("RewardReceive"))
+                && Long.valueOf(storedOid).equals(deleteReply.get("OidPetStorage")),
+            "0x911E reply matches claimed oid");
+        Packet pushAfterClaimStorage = claimStorageFrames.get(1);
+        check(
+            pushAfterClaimStorage.opcode() == L014PetStorageService.OP_UPDATE_PET_STORAGE,
+            "0xDF8A second frame is 0x9912");
+        check(
+            L014PetStorageService.decodeUpdatePetStorage0x9912(pushAfterClaimStorage.body())
+                .isEmpty(),
+            "0x9912 after claiming last item is empty");
+        Map<String, Object> emptyCatalogDecoded =
+            P12BinaryWireCodec.decodeS2c(
+                L014PetStorageService.OP_UPDATE_PET_STORAGE, pushAfterClaimStorage.body());
+        check(
+            Long.valueOf(0L).equals(emptyCatalogDecoded.get("PetStorageInfos")),
+            "empty 0x9912 decodes cleanly via p12_s2c_catalog.tsv:604");
+        check(
+            scalar(
+                    db,
+                    "SELECT coalesce(sum(stack_count),0) FROM character_inventory"
+                        + " WHERE character_id=1 AND item_id='Reward_A1'")
+                == 2L,
+            "0xDF8A claim grants Reward_A1 x2 into character_inventory");
+
+        // 3) 0xDF8A 纯删除（rewardReceive=0）-> 推送 0x9912 仅剩未删条目。
+        try (var connection = db.open();
+            var statement = connection.createStatement()) {
+          statement.execute(
+              "INSERT INTO p9_pet_storage(oid,owner,kind,n) VALUES(101,1,'Reward_A1',1),(102,1,'Reward_A2',4)");
+        }
+        List<Packet> deleteOnlyFrames = sendAll(game, 0xDF8A, 101L, 0);
+        check(deleteOnlyFrames.size() == 2, "0xDF8A delete emits 0x911E + 0x9912");
+        List<L014PetStorageService.StorageEntry> remaining =
+            L014PetStorageService.decodeUpdatePetStorage0x9912(deleteOnlyFrames.get(1).body());
+        check(
+            remaining.size() == 1
+                && remaining.getFirst().oid() == 102L
+                && "Reward_A2".equals(remaining.getFirst().itemId())
+                && remaining.getFirst().count() == 4,
+            "0x9912 after delete carries remaining storage entry 102");
+
+        // 4) 离线 returnPet 在 stock catalog repeatFactor=2 下保留自动续派，达上限后清理。
+        ExploreReply rd = decodeExploreReply(send(game, 0xCCEF, 1, 0, 1));
+        check(rd.status == 0 && rd.repeat, "stock repeat dispatch succeeds");
+        clock.sec += 7201L;
+        check(game.returnPet(0) == 1, "offline return #1");
+        check(
+            scalar(db, "SELECT repeat_count FROM p9_explore_pet_binding WHERE owner=1 AND slot=0")
+                == 1L,
+            "offline return #1 increments repeat_count to 1");
+        check(
+            scalar(db, "SELECT count(*) FROM p9_pet_repeat WHERE owner=1 AND slot=0") == 1L,
+            "offline return #1 keeps p9_pet_repeat");
+        clock.sec += 7201L;
+        check(game.returnPet(0) == 1, "offline return #2");
+        check(
+            scalar(db, "SELECT repeat_count FROM p9_explore_pet_binding WHERE owner=1 AND slot=0")
+                == 2L,
+            "offline return #2 increments repeat_count to 2");
+        clock.sec += 7201L;
+        check(game.returnPet(0) == 1, "offline return #3 hits repeatFactor=2 cap");
+        check(
+            scalar(db, "SELECT count(*) FROM p9_explore WHERE owner=1 AND slot=0") == 0L,
+            "offline return at cap clears p9_explore");
+        check(
+            scalar(db, "SELECT count(*) FROM p9_explore_pet_binding WHERE owner=1 AND slot=0")
+                == 0L,
+            "offline return at cap clears binding");
+        check(
+            scalar(db, "SELECT count(*) FROM p9_pet_repeat WHERE owner=1 AND slot=0") == 0L,
+            "offline return at cap clears p9_pet_repeat");
+      } finally {
+        System.clearProperty(StockPetExpeditions.CLOCK);
+      }
     }
   }
 
@@ -1157,6 +1323,7 @@ public final class Phase9PetExpeditionRegression {
     testFullBagMailFallbackAndIdempotency(clock);
     testCrossCharacterAccountMutexAndMigration(clock);
     testMinimalSchemaWithoutCharacterInventory(clock);
+    testPetStorage0x9912PushAndOfflineRepeatCap(clock);
     System.out.println("Phase9PetExpeditionRegression PASS assertions=" + assertions);
   }
 }

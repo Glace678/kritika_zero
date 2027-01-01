@@ -8,7 +8,10 @@ package org.jfzr.feature;
 import static org.jfzr.feature.Phase9Payloads.*;
 import static org.jfzr.protocol.Phase9Wire.wide;
 
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.*;
+import org.jfzr.expansion.l014.L014PetStorageService;
 import org.jfzr.protocol.*;
 
 /** Binary branch descriptors cross-checked with the supplied offline client reference. */
@@ -236,5 +239,10 @@ final class Phase9Replies {
     state.put("HarvestedPlants", harvested);
     state.put("RewardedPlantCollectionIndices", rewarded);
     return new Packet(0xC911, NativeStructuredCodec.encode(0xC911, state));
+  }
+
+  static Packet petStorageUpdate(Connection connection, long owner) throws SQLException {
+    return L014PetStorageService.encodeUpdatePetStorage0x9912(
+        L014PetStorageService.listStorageEntries(connection, owner));
   }
 }

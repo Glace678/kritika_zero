@@ -346,6 +346,8 @@ public final class Phase9GameplayRouter {
       }
       return new DispatchOutcome(frames, accepted);
     }
+    int op = inputPacket.opcode();
+    long storageBefore = op == 0x54C1 ? petStorageStateToken(game) : -1L;
     int status = 0, value = 0;
     var handler = new Phase9Expansion(game);
     try {
@@ -361,18 +363,52 @@ public final class Phase9GameplayRouter {
         throw rejected;
       }
     }
-    Phase9Expansion.observe(game, inputPacket.opcode(), status == 0);
+    Phase9Expansion.observe(game, op, status == 0);
     List<Packet> frames =
         Phase9Replies.encodeAll(
             game, request, actor, status, value, status == 0 ? handler.data : new Phase9ResponseData());
-    int op = inputPacket.opcode();
-    if (status == 0 && (op == 0x4C03 || op == 0xFCA0) && !frames.isEmpty()) {
-      var combined = new ArrayList<Packet>(frames.size() + 1);
-      combined.addAll(frames);
-      combined.add(Phase9Replies.plantAccountSync(game));
-      frames = List.copyOf(combined);
+    if (status == 0 && !frames.isEmpty()) {
+      frames = appendFollowupSyncFrames(game, op, frames, storageBefore);
     }
     return new DispatchOutcome(frames, status == 0);
+  }
+
+  private static List<Packet> appendFollowupSyncFrames(
+      Phase9Endgame game, int op, List<Packet> frames, long storageBefore) throws Exception {
+    if (op == 0x4C03 || op == 0xFCA0) {
+      return appendFrame(frames, Phase9Replies.plantAccountSync(game));
+    }
+    if (op == 0xDF8A || (op == 0x54C1 && petStorageStateToken(game) != storageBefore)) {
+      Packet storagePush =
+          game.read(connection -> Phase9Replies.petStorageUpdate(connection, game.who));
+      return appendFrame(frames, storagePush);
+    }
+    return frames;
+  }
+
+  private static List<Packet> appendFrame(List<Packet> frames, Packet extra) {
+    var combined = new ArrayList<Packet>(frames.size() + 1);
+    combined.addAll(frames);
+    combined.add(extra);
+    return List.copyOf(combined);
+  }
+
+  private static long petStorageStateToken(Phase9Endgame game) throws Exception {
+    return game.read(
+        connection -> {
+          if (!Phase9PetExpeditionLedger.tableExists(connection, "p9_pet_storage")) {
+            return -1L;
+          }
+          long count =
+              Phase9Endgame.one(
+                  connection, "SELECT count(*) FROM p9_pet_storage WHERE owner=?", game.who);
+          long maxOid =
+              Phase9Endgame.one(
+                  connection,
+                  "SELECT coalesce(max(oid), 0) FROM p9_pet_storage WHERE owner=?",
+                  game.who);
+          return (count << 32) ^ (maxOid & 0xFFFFFFFFL);
+        });
   }
 
   private static Packet original(
