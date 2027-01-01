@@ -60,7 +60,9 @@ public final class QuestXmlCorpus {
   private final List<String> duplicates = new ArrayList<>();
   private final List<String> conflicts = new ArrayList<>();
 
-  private QuestXmlCorpus() {}
+  private final QuestRulesDao.XmlWriter writer = new QuestRulesDao.XmlWriter();
+
+  private QuestXmlCorpus() throws Exception {}
 
   public static Snapshot read(Path root) throws Exception {
     var catalog = new QuestXmlCorpus();
@@ -157,9 +159,9 @@ public final class QuestXmlCorpus {
     if (!entry.getTagName().equals("item")) {
       throw new IllegalArgumentException("Unexpected quest element in " + source);
     }
-    var value = QuestRulesDao.read(entry);
-    String id = value.value("Id");
-    if (TYPE.equals(value.type()) && !id.isBlank()) {
+    String type = entry.getAttribute("type");
+    String id = field(entry, "Id");
+    if (TYPE.equals(type) && !id.isBlank()) {
       rawIds.add(id);
     }
     if (!container.equals("Quests")) {
@@ -168,23 +170,36 @@ public final class QuestXmlCorpus {
       }
       return;
     }
-    String category = value.value("Category");
-    if (!TYPE.equals(value.type()) || id.isBlank() || category.isBlank()) {
+    String category = field(entry, "Category");
+    if (!TYPE.equals(type) || id.isBlank() || category.isBlank()) {
       throw new IllegalArgumentException("Malformed quest row in " + source);
     }
     questIds.add(id);
     if (!listed) {
       return;
     }
+    var value = QuestRulesDao.read(entry);
     int level = Math.toIntExact(value.number("Level", 1));
     var rule = new QuestRulesDao.Rule(id, category, level, value);
-    var previous = enabled.putIfAbsent(id, new Definition(source, rule, QuestRulesDao.xml(entry)));
-    if (previous != null) {
-      duplicates.add(id);
-      if (!previous.rule().equals(rule)) {
-        conflicts.add(id);
+    var previous = enabled.get(id);
+    if (previous == null) {
+      enabled.put(id, new Definition(source, rule, writer.write(entry)));
+      return;
+    }
+    duplicates.add(id);
+    if (!previous.rule().equals(rule)) {
+      conflicts.add(id);
+    }
+  }
+
+  // Only enabled rules keep their full value tree. Metadata uses the same first direct child.
+  private static String field(Element row, String name) {
+    for (Node child = row.getFirstChild(); child != null; child = child.getNextSibling()) {
+      if (child instanceof Element element && name.equals(element.getTagName())) {
+        return element.getAttribute("value");
       }
     }
+    return "";
   }
 
   public static String digest(Path file) throws Exception {

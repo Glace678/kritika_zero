@@ -149,16 +149,27 @@ public final class QuestRulesDao {
     return VALUE_READERS.get().parse(xml, "AcceptCondition");
   }
 
+  /** One writer per serial catalog import; each row still gets its own output buffer. */
+  public static final class XmlWriter {
+    private final Transformer transformer;
+
+    public XmlWriter() throws Exception {
+      var factory = TransformerFactory.newInstance();
+      factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");
+      factory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalStylesheet", "");
+      transformer = factory.newTransformer();
+      transformer.setOutputProperty("omit-xml-declaration", "yes");
+    }
+
+    public String write(Element element) throws Exception {
+      var output = new StringWriter();
+      transformer.transform(new DOMSource(element), new StreamResult(output));
+      return output.toString();
+    }
+  }
+
   public static String xml(Element element) throws Exception {
-    TransformerFactory transformerFactory = TransformerFactory.newInstance();
-    transformerFactory.setAttribute("http://javax.xml.XMLConstants/property/accessExternalDTD", "");
-    transformerFactory.setAttribute(
-        "http://javax.xml.XMLConstants/property/accessExternalStylesheet", "");
-    Transformer transformer = transformerFactory.newTransformer();
-    transformer.setOutputProperty("omit-xml-declaration", "yes");
-    StringWriter stringWriter = new StringWriter();
-    transformer.transform(new DOMSource(element), new StreamResult(stringWriter));
-    return stringWriter.toString();
+    return new XmlWriter().write(element);
   }
 
   private static DocumentBuilderFactory factory() throws Exception {
