@@ -159,7 +159,14 @@ public record ParallelMazeRules(
       int verifiedAffixLevel,
       boolean verifiedIntrusionItem) {}
 
-  /** Read-only server verification of parallel-maze step, DPS gate, and client entry parameters. */
+  /**
+   * 仅保留编译兼容与初始阶层兜底的 6 参旧重载，默认解锁上限收紧为 {@link #initialUnlockedStep(StageReferences.Maze)}。
+   * 线上角色解锁进度超过初始层时，调用方必须改用 8 参
+   * {@link #verifyEntry(StageReferences.Maze, String, boolean, int, int, int, boolean, long)}。
+   *
+   * @deprecated 仅保留编译兼容与初始层兜底，请改用显式传入 {@code mazeStageExpected} 与 {@code maxUnlockedStep} 的 8 参重载。
+   */
+  @Deprecated
   public static EntryCheck verifyEntry(
       StageReferences.Maze maze,
       String stageId,
@@ -171,7 +178,7 @@ public record ParallelMazeRules(
         maze,
         stageId,
         false,
-        Integer.MAX_VALUE,
+        initialUnlockedStep(maze),
         requestedStep,
         requestedAffixLevel,
         requestedIntrusionItem,

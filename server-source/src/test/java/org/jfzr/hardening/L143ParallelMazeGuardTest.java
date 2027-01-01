@@ -43,6 +43,7 @@ public final class L143ParallelMazeGuardTest {
   public static void main(String[] args) throws Exception {
     StageReferences.Maze syntheticMaze = buildSyntheticMaze();
     testUnlockStepEnforcement(syntheticMaze);
+    testLegacyOverloadUnlockLimit(syntheticMaze);
     testExplicitRejectionOfAffixAndIntrusion(syntheticMaze);
     testNullAndMismatchedMazeDefaultDeny(syntheticMaze);
     testDynamicBranchVerificationAndRoutePassthrough();
@@ -96,6 +97,28 @@ public final class L143ParallelMazeGuardTest {
         "已解锁且战力达标的合法迷宫层应放行");
     check(valid.verifiedAffixLevel() == 0 && !valid.verifiedIntrusionItem(),
         "合法入场返回的词缀与入侵标记应保持 0/false");
+  }
+
+  private static void testLegacyOverloadUnlockLimit(StageReferences.Maze maze) {
+    var skipStep2 = ParallelMazeRules.verifyEntry(maze, MAZE_STAGE, 2, 0, false, 10_000L);
+    check(!skipStep2.allowed() && skipStep2.reason().contains("exceeds unlocked limit"),
+        "6参旧重载请求高于初始解锁层的第2层必须默认拒绝，实际=" + skipStep2);
+
+    var skipStep5 = ParallelMazeRules.verifyEntry(maze, MAZE_STAGE, 5, 0, false, 10_000_000L);
+    check(!skipStep5.allowed() && skipStep5.reason().contains("exceeds unlocked limit"),
+        "6参旧重载高战力请求第5层必须按初始解锁上限拒绝，实际=" + skipStep5);
+
+    var allowedStep1 = ParallelMazeRules.verifyEntry(maze, MAZE_STAGE, 1, 0, false, 10_000L);
+    check(allowedStep1.allowed() && allowedStep1.verifiedStep() == 1 && allowedStep1.step() != null,
+        "6参旧重载请求初始合法第1层且战力达标时应放行");
+
+    var allowedNonMaze = ParallelMazeRules.verifyEntry(maze, NORMAL_STAGE, 0, 0, false, 0L);
+    check(allowedNonMaze.allowed() && allowedNonMaze.step() == null && allowedNonMaze.verifiedStep() == 0,
+        "6参旧重载非迷宫且参数全0时应放行");
+
+    var allowedNullMazeNonMaze = ParallelMazeRules.verifyEntry(null, NORMAL_STAGE, 0, 0, false, 0L);
+    check(allowedNullMazeNonMaze.allowed() && allowedNullMazeNonMaze.verifiedStep() == 0,
+        "6参旧重载迷宫配置为空且非迷宫全0参数时应放行");
   }
 
   private static void testExplicitRejectionOfAffixAndIntrusion(StageReferences.Maze maze) {
