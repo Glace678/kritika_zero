@@ -25,6 +25,7 @@ public final class CharacterWalletStoreRegression {
     checkMissingAccountTableBoundCashThrows(root.resolve("missing-account-table.sqlite"));
     checkClosedDatabaseBoundCashThrows(root.resolve("closed-bound-cash.sqlite"));
     checkCharacterDaoMaxSlotsAndNextFreeSlot(root.resolve("character-slots.sqlite"));
+    checkCharacterDaoLoginCaseInsensitivity(root.resolve("character-login-case.sqlite"));
     System.out.println("PASS CharacterWalletStore gold failure propagation and legacy boundCashPoint fallback");
   }
 
@@ -196,6 +197,64 @@ public final class CharacterWalletStoreRegression {
       require(
           dao.maxCharacterSlots("slot_tester") == 16,
           "maxCharacterSlots must be capped at 8 + 8 = 16");
+    }
+  }
+
+  private static void checkCharacterDaoLoginCaseInsensitivity(Path dbPath) throws Exception {
+    try (Database db = new Database(dbPath.toString())) {
+      db.applySchema();
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute("INSERT INTO account(id, login) VALUES(42, 'MixedCaseUser')");
+        sql.execute(
+            "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement("
+                + "character_id INTEGER NOT NULL, product_key TEXT NOT NULL, "
+                + "quantity INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, "
+                + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(character_id, product_key))");
+      }
+      CharacterDao dao = new CharacterDao(db);
+      CharacterDao.Character created = dao.create(42L, 0, "CaseHero", 1);
+      require(created != null, "character creation must succeed");
+      try (var connection = db.open(); var sql = connection.createStatement()) {
+        sql.execute(
+            "INSERT INTO p12_cashshop_entitlement(character_id, product_key, quantity) "
+                + "VALUES(" + created.id() + ", 'premium_player_slot', 3)");
+      }
+
+      for (String variant : new String[] {"mixedcaseuser", "MIXEDCASEUSER", "  mIxEdCaSeUsEr  "}) {
+        require(dao.isActiveOwned(variant, created.id()),
+            "isActiveOwned must match login case-insensitively: " + variant);
+        require(dao.maxCharacterSlots(variant) == 11,
+            "maxCharacterSlots must match login case-insensitively: " + variant);
+        require(dao.nameExists(variant, "CaseHero"),
+            "nameExists(login, name) must match active character: " + variant);
+      }
+
+      // Soft-delete with lowercase login, then verify pending-delete lookup, nameExists, and restore with uppercase login
+      require(dao.markDeleted("mixedcaseuser", "CaseHero"),
+          "markDeleted must match mixed-case account using lowercase login");
+      require(!dao.isActiveOwned("MIXEDCASEUSER", created.id()),
+          "soft-deleted character must not be active-owned");
+      CharacterDao.Character pendingLower =
+          dao.findPendingDeletedByLoginAndName("mixedcaseuser", "CaseHero");
+      CharacterDao.Character pendingUpper =
+          dao.findPendingDeletedByLoginAndName("MIXEDCASEUSER", "CaseHero");
+      require(pendingLower != null && pendingUpper != null && pendingLower.id() == created.id(),
+          "findPendingDeletedByLoginAndName must match case-insensitively");
+      require(dao.nameExists("MIXEDCASEUSER", "CaseHero"),
+          "nameExists(login, name) must still detect pending-deleted own character case-insensitively");
+      require(dao.restore("MIXEDCASEUSER", "CaseHero"),
+          "restore must match mixed-case account using uppercase login");
+      require(dao.isActiveOwned("mixedcaseuser", created.id()),
+          "restored character must be active-owned again");
+
+      // Null/blank safety checks
+      require(!dao.isActiveOwned(null, created.id()) && !dao.isActiveOwned("   ", created.id()),
+          "isActiveOwned must safely return false on null/blank login");
+      require(dao.findPendingDeletedByLoginAndName(null, "CaseHero") == null,
+          "findPendingDeletedByLoginAndName must safely return null on null login");
+      require(dao.maxCharacterSlots(null) == CharacterDao.MAX_ROLE_PER_ACCOUNT
+              && dao.maxCharacterSlots("  ") == CharacterDao.MAX_ROLE_PER_ACCOUNT,
+          "maxCharacterSlots must return MAX_ROLE_PER_ACCOUNT on null/blank login");
     }
   }
 

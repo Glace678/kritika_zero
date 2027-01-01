@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.jfzr.config.ServerConfig;
 import org.jfzr.data.Database;
+import org.jfzr.data.dao.CharacterDao;
 import org.jfzr.data.dao.StageLicenseDao;
 import org.jfzr.game.GameContext;
 import org.jfzr.handler.GameHandler;
@@ -193,7 +194,17 @@ public final class ActorMiscRoutesRegression {
       check("0".equals(scalar("SELECT slot_index FROM game_character WHERE id=102")), "Blaze moved to 0");
       check("2".equals(scalar("SELECT slot_index FROM game_character WHERE id=101")), "Zephyr moved to 2");
 
-      // Out-of-bounds slot rejected
+      // Out-of-bounds slot rejected (unexpanded Alice cannot swap into slot 8 or slot 9)
+      byte[] oobSwap8 = wrapNative(
+          P12ProgressionMiscService.OP_SWAP_SELECT_SLOT,
+          new PacketWriter().u32(0).u32(8).toByteArray());
+      List<Packet> oobReply8 = dispatch(preChar, P12ProgressionMiscService.OP_SWAP_SELECT_SLOT, oobSwap8);
+      Map<String, Object> oobDecoded8 = P12BinaryWireCodec.decodeReply(
+          P12BinaryWireCodec.route(P12ProgressionMiscService.OP_SWAP_SELECT_SLOT),
+          oobReply8.getFirst().body());
+      check(((Number) oobDecoded8.get("Result")).intValue() == 1,
+          "unexpanded account swap into slot 8 must return Result=1");
+
       byte[] oobSwap = wrapNative(
           P12ProgressionMiscService.OP_SWAP_SELECT_SLOT,
           new PacketWriter().u32(0).u32(9).toByteArray());
@@ -649,6 +660,102 @@ public final class ActorMiscRoutesRegression {
     }
   }
 
+  private void verifyExpandedSelectSlots() throws Exception {
+    long expandedAccountId = 9003L;
+    String expandedLogin = "ExpandedHero";
+    try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+      st.execute("INSERT INTO account(id,login) VALUES(9003,'ExpandedHero')");
+      for (int slot = 0; slot < 9; slot++) {
+        int id = 301 + slot;
+        int level = 10 + slot * 5;
+        st.execute(
+            "INSERT INTO game_character(id,account_id,slot_index,name,class_id,level) VALUES("
+                + id + ",9003," + slot + ",'ExpChar" + slot + "',1," + level + ")");
+      }
+      st.execute(
+          "CREATE TABLE IF NOT EXISTS p12_cashshop_entitlement("
+              + "character_id INTEGER NOT NULL, product_key TEXT NOT NULL, "
+              + "quantity INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, "
+              + "updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(character_id, product_key))");
+      // Grant +2 extra slots -> total 10 slots (0..9)
+      st.execute(
+          "INSERT INTO p12_cashshop_entitlement(character_id, product_key, quantity) "
+              + "VALUES(301, 'premium_player_slot', 2)");
+    }
+
+    var stateDao = new org.jfzr.data.dao.P12WaveStateDao(db, null);
+
+    // 1. Unexpanded Alice (max 8 slots) cannot swap into slot 8
+    Session alicePreChar = makeSession(0, ACCOUNT_A, "Alice", null);
+    boolean unexpandedRejected = false;
+    try {
+      ActorSelectSlotService.swap(
+          stateDao,
+          alicePreChar,
+          new Packet(P12ProgressionMiscService.OP_SWAP_SELECT_SLOT,
+              new PacketWriter().u32(0).u32(8).toByteArray()),
+          new java.util.LinkedHashMap<>());
+    } catch (org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException expected) {
+      unexpandedRejected = true;
+    }
+    check(unexpandedRejected, "unexpanded account swap into slot 8 must be rejected");
+
+    Session preChar = makeSession(0, expandedAccountId, expandedLogin, null);
+    // 2. Swapping into purchased expanded slot 9 succeeds (slot 8 <-> slot 9)
+    Map<String, Object> swapOverrides = new java.util.LinkedHashMap<>();
+    ActorSelectSlotService.swap(
+        stateDao,
+        preChar,
+        new Packet(P12ProgressionMiscService.OP_SWAP_SELECT_SLOT,
+            new PacketWriter().u32(8).u32(9).toByteArray()),
+        swapOverrides);
+    check(Integer.valueOf(0).equals(swapOverrides.get("Result")),
+        "expanded swap 8<->9 must succeed with Result=0");
+    check("9".equals(scalar("SELECT slot_index FROM game_character WHERE id=309")),
+        "DB must persist ExpChar8 at slot 9");
+
+    // 3. Swapping into unpurchased slot 10 or global OOB slot 16 is rejected
+    for (int forbiddenSlot : new int[] {10, CharacterDao.MAX_TOTAL_ROLE_SLOTS}) {
+      boolean rejected = false;
+      try {
+        ActorSelectSlotService.swap(
+            stateDao,
+            preChar,
+            new Packet(P12ProgressionMiscService.OP_SWAP_SELECT_SLOT,
+                new PacketWriter().u32(0).u32(forbiddenSlot).toByteArray()),
+            new java.util.LinkedHashMap<>());
+      } catch (org.jfzr.data.dao.P12WaveStateDao.BusinessRejectionException expected) {
+        rejected = true;
+      }
+      check(rejected, "swap into slot " + forbiddenSlot + " beyond entitlement must be rejected");
+    }
+
+    // 4. Sorting 9 active characters by level DESC succeeds and places lowest-level char at slot 8
+    Map<String, Object> sortOverrides = new java.util.LinkedHashMap<>();
+    ActorSelectSlotService.sort(
+        stateDao,
+        preChar,
+        new Packet(P12ProgressionMiscService.OP_SORT_SELECT_SLOT,
+            new PacketWriter().u32(ActorSelectSlotService.SORT_BY_LEVEL_DESC).toByteArray()),
+        sortOverrides);
+    check(Integer.valueOf(0).equals(sortOverrides.get("Result")),
+        "expanded sort must succeed with Result=0");
+    check("0".equals(scalar("SELECT slot_index FROM game_character WHERE id=309")),
+        "highest level char moved to slot 0");
+    check("8".equals(scalar("SELECT slot_index FROM game_character WHERE id=301")),
+        "lowest level char moved to expanded slot 8");
+
+    // 5. Selecting character in expanded slot 8 via Session.selectCharacter succeeds
+    CharacterDao charDao = new CharacterDao(db);
+    CharacterDao.Character slot8Char = charDao.findByLoginAndName(expandedLogin, "ExpChar0");
+    check(slot8Char != null && slot8Char.slot() == 8, "ExpChar0 must be loaded at slot 8");
+    Session selectSession = makeSession(0, expandedAccountId, expandedLogin, null);
+    selectSession.selectCharacter(slot8Char);
+    check(selectSession.characterId() == slot8Char.id(),
+        "Session.selectCharacter must bind expanded slot 8 character");
+    assertZeroFakeCounters("expanded select slots");
+  }
+
   public static void main(String[] args) throws Exception {
     Path tempDir = Files.createTempDirectory("jfzr-actor-misc-reg-");
     Path dbPath = tempDir.resolve("actor-misc.db");
@@ -661,6 +768,7 @@ public final class ActorMiscRoutesRegression {
       test.verifyDualTabOldSkillsIsolation();
       test.verifyPracticeAndCombatRoutes();
       test.verifyGatewayPreCharacterSelectSlots();
+      test.verifyExpandedSelectSlots();
       System.out.println("{\"actorMiscRoutesAssertions\":" + test.checks.get() + ",\"status\":\"PASS\"}");
     } finally {
       P12WaveRouter.shutdownBatchEngine(database);
