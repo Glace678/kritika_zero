@@ -27,9 +27,16 @@ public final class L120EvidenceBundleModels_WT6 {
     INFERRED_FROM_DB
   }
 
+  /** 策略快照来源标记，区分运行期精确固化与离线导出时的外部假设。 */
+  public enum PolicySource {
+    RECORDED,
+    ASSUMED_EXTERNAL
+  }
+
   /** 离线重放置信度等级。 */
   public enum ReplayConfidence {
     EXACT,
+    ASSUMED_POLICY,
     AMBIGUOUS_LEGACY_WEIGHT,
     INVALID_INTEGRITY
   }
@@ -77,7 +84,7 @@ public final class L120EvidenceBundleModels_WT6 {
     }
   }
 
-  /** 裁决时的完整策略快照，覆盖 FairPlayEnforcementEngine.Policy 全部 8 个参数与版本号。 */
+  /** 裁决时的完整策略快照，覆盖 FairPlayEnforcementEngine.Policy 全部 8 个参数、版本号与来源。 */
   public record PolicySnapshot(
       String policyVersion,
       double watch,
@@ -87,11 +94,13 @@ public final class L120EvidenceBundleModels_WT6 {
       double halfLifeMs,
       long windowMs,
       int quarantineViolationCap,
-      int suspendViolationCap) {
+      int suspendViolationCap,
+      PolicySource policySource) {
     public PolicySnapshot {
       if (policyVersion == null || policyVersion.isBlank()) {
         throw new IllegalArgumentException("policyVersion");
       }
+      policySource = policySource == null ? PolicySource.RECORDED : policySource;
       new Policy(
           watch,
           correct,
@@ -101,6 +110,44 @@ public final class L120EvidenceBundleModels_WT6 {
           windowMs,
           quarantineViolationCap,
           suspendViolationCap);
+    }
+
+    /** 兼容 9 参构造：缺省视为运行期精确固化（RECORDED）。 */
+    public PolicySnapshot(
+        String policyVersion,
+        double watch,
+        double correct,
+        double quarantine,
+        double suspend,
+        double halfLifeMs,
+        long windowMs,
+        int quarantineViolationCap,
+        int suspendViolationCap) {
+      this(
+          policyVersion,
+          watch,
+          correct,
+          quarantine,
+          suspend,
+          halfLifeMs,
+          windowMs,
+          quarantineViolationCap,
+          suspendViolationCap,
+          PolicySource.RECORDED);
+    }
+
+    public PolicySnapshot withSource(PolicySource source) {
+      return new PolicySnapshot(
+          policyVersion,
+          watch,
+          correct,
+          quarantine,
+          suspend,
+          halfLifeMs,
+          windowMs,
+          quarantineViolationCap,
+          suspendViolationCap,
+          Objects.requireNonNull(source, "source"));
     }
 
     public Policy toEnginePolicy() {
@@ -116,6 +163,11 @@ public final class L120EvidenceBundleModels_WT6 {
     }
 
     public static PolicySnapshot fromEnginePolicy(String policyVersion, Policy policy) {
+      return fromEnginePolicy(policyVersion, policy, PolicySource.RECORDED);
+    }
+
+    public static PolicySnapshot fromEnginePolicy(
+        String policyVersion, Policy policy, PolicySource policySource) {
       Objects.requireNonNull(policy, "policy");
       return new PolicySnapshot(
           policyVersion,
@@ -126,7 +178,8 @@ public final class L120EvidenceBundleModels_WT6 {
           policy.halfLifeMs(),
           policy.windowMs(),
           policy.quarantineViolationCap(),
-          policy.suspendViolationCap());
+          policy.suspendViolationCap(),
+          policySource);
     }
   }
 

@@ -23,6 +23,7 @@ import org.jfzr.fairplay.Signal;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.BundleHeader;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.CrossEvidenceItem;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.PolicySnapshot;
+import org.jfzr.forensics.L120EvidenceBundleModels_WT6.PolicySource;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.SignalEvidenceRecord;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.VerificationReport;
 import org.jfzr.forensics.L120EvidenceBundleModels_WT6.WeightRange;
@@ -93,10 +94,12 @@ public final class L120EvidenceBundleExporter_WT6 {
       byte[] hmacKey)
       throws SQLException {
     Objects.requireNonNull(connection, "connection");
+    Objects.requireNonNull(policySnapshot, "policySnapshot");
     List<SignalEvidenceRecord> records = readLegacyRecords(connection, owner);
     BundleHeader header =
         new BundleHeader(L120EvidenceBundleModels_WT6.SCHEMA_VERSION, caseId, owner, exportedAt);
-    return exportFromRecords(header, policySnapshot, records, crossEvidence, hmacKey);
+    PolicySnapshot assumedPolicy = policySnapshot.withSource(PolicySource.ASSUMED_EXTERNAL);
+    return exportFromRecords(header, assumedPolicy, records, crossEvidence, hmacKey);
   }
 
   /** 从结构化记录导出带逐节 SHA-256、总链哈希及可选 HMAC 的 Canonical JSON 证据包。 */
@@ -152,6 +155,9 @@ public final class L120EvidenceBundleExporter_WT6 {
 
   private static List<SignalEvidenceRecord> readLegacyRecords(Connection connection, long owner)
       throws SQLException {
+    if (!evidenceTableExists(connection)) {
+      return List.of();
+    }
     String sql =
         "SELECT at, owner, category, score, verdict, detail FROM p9_fairplay_evidence"
             + " WHERE owner = ? ORDER BY at ASC, id ASC";
@@ -167,6 +173,15 @@ public final class L120EvidenceBundleExporter_WT6 {
     return records;
   }
 
+  private static boolean evidenceTableExists(Connection connection) throws SQLException {
+    String sql =
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='p9_fairplay_evidence'";
+    try (PreparedStatement stmt = connection.prepareStatement(sql);
+        ResultSet rs = stmt.executeQuery()) {
+      return rs.next() && rs.getInt(1) > 0;
+    }
+  }
+
   private static SignalEvidenceRecord parseLegacyRow(ResultSet rs) throws SQLException {
     long at = rs.getLong("at");
     long owner = rs.getLong("owner");
@@ -174,24 +189,63 @@ public final class L120EvidenceBundleExporter_WT6 {
     double recordedScore = rs.getDouble("score");
     Grade recordedVerdict = Grade.valueOf(rs.getString("verdict"));
     Object parsedDetail = L120EvidenceBundleCanonicalJson.parse(rs.getString("detail"));
-    if (!(parsedDetail instanceof List<?> arr) || arr.size() < 3) {
-      throw new IllegalArgumentException("invalid legacy detail json");
+    if (parsedDetail instanceof List<?> arr && arr.size() >= 3) {
+      return parseV1DetailRow(at, owner, kind, recordedScore, recordedVerdict, arr);
     }
-    double observed = ((Number) arr.get(0)).doubleValue();
-    double allowed = ((Number) arr.get(1)).doubleValue();
-    boolean hard = (Boolean) arr.get(2);
+    if (parsedDetail instanceof Map<?, ?> rawObj) {
+      return parseV2DetailRow(at, owner, kind, recordedScore, recordedVerdict, rawObj);
+    }
+    throw new IllegalArgumentException("invalid legacy detail json");
+  }
+
+  private static SignalEvidenceRecord parseV1DetailRow(
+      long at, long owner, Signal.Kind kind, double score, Grade verdict, List<?> arr) {
+    if (!(arr.get(0) instanceof Number obsNum)
+        || !(arr.get(1) instanceof Number allowNum)
+        || !(arr.get(2) instanceof Boolean hard)) {
+      throw new IllegalArgumentException("invalid legacy v1 detail json");
+    }
+    double observed = obsNum.doubleValue();
+    double allowed = allowNum.doubleValue();
     WeightRange range = WeightRange.inferFromLegacy(kind, hard);
     return new SignalEvidenceRecord(
-        at,
-        owner,
-        kind,
-        range.minWeight(),
-        observed,
-        allowed,
-        hard,
-        recordedScore,
-        recordedVerdict,
+        at, owner, kind, range.minWeight(), observed, allowed, hard, score, verdict,
         WeightSource.INFERRED_FROM_DB);
+  }
+
+  private static SignalEvidenceRecord parseV2DetailRow(
+      long at, long owner, Signal.Kind kind, double score, Grade verdict, Map<?, ?> rawObj) {
+    Map<String, Object> obj = asStringObjectMap(rawObj);
+    double observed = getDouble(obj, "observed");
+    double allowed = getDouble(obj, "allowed");
+    boolean hard = getBoolean(obj, "hard");
+    Object weightVal = obj.get("weight");
+    int weight;
+    WeightSource weightSource;
+    if (weightVal != null) {
+      weight = parseExactWeight(weightVal);
+      weightSource = WeightSource.EXACT_SIGNAL;
+    } else {
+      weight = WeightRange.inferFromLegacy(kind, hard).minWeight();
+      weightSource = WeightSource.INFERRED_FROM_DB;
+    }
+    return new SignalEvidenceRecord(
+        at, owner, kind, weight, observed, allowed, hard, score, verdict, weightSource);
+  }
+
+  private static int parseExactWeight(Object value) {
+    long raw;
+    if (value instanceof Long l) {
+      raw = l;
+    } else if (value instanceof Integer i) {
+      raw = i;
+    } else {
+      throw new IllegalArgumentException("expected integer: weight");
+    }
+    if (raw < 0 || raw > Integer.MAX_VALUE) {
+      throw new IllegalArgumentException("invalid weight: " + raw);
+    }
+    return (int) raw;
   }
 
   private static Map<String, Object> buildIntegrityMap(
@@ -251,6 +305,7 @@ public final class L120EvidenceBundleExporter_WT6 {
     map.put("windowMs", policy.windowMs());
     map.put("quarantineViolationCap", policy.quarantineViolationCap());
     map.put("suspendViolationCap", policy.suspendViolationCap());
+    map.put("policySource", policy.policySource().name());
     return map;
   }
 
@@ -314,6 +369,14 @@ public final class L120EvidenceBundleExporter_WT6 {
   }
 
   private static PolicySnapshot parsePolicy(Map<String, Object> map) {
+    PolicySource source = PolicySource.RECORDED;
+    if (map.containsKey("policySource")) {
+      String rawSource = getString(map, "policySource");
+      if (rawSource == null) {
+        throw new IllegalArgumentException("expected string: policySource");
+      }
+      source = PolicySource.valueOf(rawSource);
+    }
     return new PolicySnapshot(
         getString(map, "policyVersion"),
         getDouble(map, "watch"),
@@ -323,7 +386,8 @@ public final class L120EvidenceBundleExporter_WT6 {
         getDouble(map, "halfLifeMs"),
         getLong(map, "windowMs"),
         (int) getLong(map, "quarantineViolationCap"),
-        (int) getLong(map, "suspendViolationCap"));
+        (int) getLong(map, "suspendViolationCap"),
+        source);
   }
 
   private static List<SignalEvidenceRecord> parseSignals(List<?> rawList) {
@@ -396,9 +460,17 @@ public final class L120EvidenceBundleExporter_WT6 {
 
   private static double getDouble(Map<String, Object> map, String key) {
     Object value = map.get(key);
-    if (value instanceof Number n) {
+    if (value instanceof Number n && Double.isFinite(n.doubleValue())) {
       return n.doubleValue();
     }
-    throw new IllegalArgumentException("expected number: " + key);
+    throw new IllegalArgumentException("expected finite number: " + key);
+  }
+
+  private static boolean getBoolean(Map<String, Object> map, String key) {
+    Object value = map.get(key);
+    if (value instanceof Boolean b) {
+      return b;
+    }
+    throw new IllegalArgumentException("expected boolean: " + key);
   }
 }

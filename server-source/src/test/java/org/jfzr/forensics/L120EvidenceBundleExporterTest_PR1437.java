@@ -8,6 +8,8 @@ package org.jfzr.forensics;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import org.jfzr.fairplay.FairPlayEnforcementEngine;
@@ -36,7 +38,10 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     testSingleEvidenceIsolationRiskAndMitigations();
     testLegacyDbMissingWeightExactAndAmbiguousDegradation();
     testSingleCaseExportAndReplayLatencyBudget();
-    System.out.println("L120EvidenceBundleExporterTest_PR1437: ALL 6 TEST SUITES PASSED");
+    testV2JournalExactWeightAndAssumedPolicyConfidence();
+    testMixedV1AndV2RowsAndMalformedDetailFailClosed();
+    testMissingEvidenceTableReturnsEmptyBundleSafely();
+    System.out.println("L120EvidenceBundleExporterTest_PR1437: ALL 9 TEST SUITES PASSED");
   }
 
   /** 用例 1：多步指数衰减 + 滑窗违规保底 + 硬信号组合案件 100% 离线复现（误差 <= 1e-9）。 */
@@ -230,9 +235,13 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
           L120EvidenceBundleExporter_WT6.exportFromLegacyDb(
               conn, "CASE-LEGACY-EXACT", ownerUnambiguous, 10_000L, snap, List.of());
       assertTrue(legacyExactBundle.contains("INFERRED_FROM_DB"), "历史库导出必须标注 INFERRED_FROM_DB");
+      assertTrue(legacyExactBundle.contains("ASSUMED_EXTERNAL"), "DB 导出必须标注策略来源为 ASSUMED_EXTERNAL");
       VerificationReport exactLegacyReport = L120EvidenceBundleExporter_WT6.verifyAndReplay(legacyExactBundle);
       assertTrue(exactLegacyReport.replayMatched(), "无权重歧义的历史记录应精确重放通过");
-      assertEquals(ReplayConfidence.EXACT, exactLegacyReport.replayConfidence(), "无歧义历史记录置信度为 EXACT");
+      assertEquals(
+          ReplayConfidence.ASSUMED_POLICY,
+          exactLegacyReport.replayConfidence(),
+          "DB 导出无权重歧义但缺历史策略快照时置信度应为 ASSUMED_POLICY");
       assertTrue(exactLegacyReport.maxScoreDelta() <= 1e-9, "无歧义历史记录误差应 <= 1e-9");
 
       // 5b: 历史库含 RESOURCE（现网存在 60/65 双权重，真实裁决以 65 写入）
@@ -295,6 +304,147 @@ public final class L120EvidenceBundleExporterTest_PR1437 {
     assertTrue(report.replayMatched(), "性能样本重放必须通过");
     assertTrue(elapsedMs <= 50L, "单案导出+重放耗时必须 <= 50ms，实际=" + elapsedMs + "ms");
     System.out.println("单案导出+离线重放实测耗时: " + elapsedMs + " ms (verify=" + (report.elapsedNanos() / 1_000_000.0) + " ms)");
+  }
+
+  /** 用例 7：现网 5 参 v2 journal 写入含 RESOURCE(weight=65) 的对象行，无损提取精确权重并降级策略置信度。 */
+  private static void testV2JournalExactWeightAndAssumedPolicyConfidence() throws Exception {
+    Policy policy = Policy.standard();
+    PolicySnapshot snap = PolicySnapshot.fromEnginePolicy("v2-prod-assumed", policy);
+    long owner = 400001L;
+
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite::memory:")) {
+      FairPlayEnforcementEngine.createJournal(conn);
+      FairPlayEnforcementEngine engine = new FairPlayEnforcementEngine(policy);
+      Decision d1 =
+          engine.assessMonotonic(owner, 1_000L, new Signal(Signal.Kind.RESOURCE, 65, 900.0, 300.0, false));
+      Decision d2 =
+          engine.assessMonotonic(owner, 4_000L, new Signal(Signal.Kind.SPEED, 34, 15.0, 10.0, false));
+      FairPlayEnforcementEngine.journal(conn, d1, "acc_player_1", "198.51.100.77", 42L);
+      FairPlayEnforcementEngine.journal(conn, d2, "acc_player_1", "198.51.100.77", 42L);
+
+      String bundleJson =
+          L120EvidenceBundleExporter_WT6.exportFromLegacyDb(
+              conn, "CASE-V2-PROD-001", owner, 10_000L, snap, List.of(), TEST_HMAC_KEY);
+      assertTrue(bundleJson.contains("\"weight\":65"), "v2 导出必须保留精确权重 65");
+      assertTrue(bundleJson.contains("\"weightSource\":\"EXACT_SIGNAL\""), "v2 导出必须标注 EXACT_SIGNAL");
+      assertFalse(bundleJson.contains("INFERRED_FROM_DB"), "含精确权重的 v2 行不应回退为 INFERRED_FROM_DB");
+      assertTrue(bundleJson.contains("\"policySource\":\"ASSUMED_EXTERNAL\""), "DB 导出必须标注外部假设策略");
+
+      VerificationReport report =
+          L120EvidenceBundleExporter_WT6.verifyAndReplay(bundleJson, TEST_HMAC_KEY, policy);
+      assertTrue(report.integrityValid(), "v2 证据包完整性必须通过");
+      assertTrue(report.hmacVerified(), "v2 证据包 HMAC 必须通过");
+      assertTrue(report.replayMatched(), "v2 精确权重重放必须匹配");
+      assertTrue(report.maxScoreDelta() <= 1e-6, "v2 重放误差必须 <= 1e-6，实际=" + report.maxScoreDelta());
+      assertEquals(ReplayConfidence.ASSUMED_POLICY, report.replayConfidence(), "v2 DB 导出置信度必须为 ASSUMED_POLICY");
+      assertTrue(report.legacyWeightBounds() == null, "v2 精确权重不应触发歧义权重区间降级");
+    }
+  }
+
+  /** 用例 8：v1+v2 混合行兼容导出、v2 缺 weight 回退以及畸形 detail fail-closed 校验。 */
+  private static void testMixedV1AndV2RowsAndMalformedDetailFailClosed() throws Exception {
+    Policy policy = Policy.standard();
+    PolicySnapshot snap = PolicySnapshot.fromEnginePolicy("mixed-std", policy);
+    long ownerMixed = 400002L;
+
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite::memory:")) {
+      FairPlayEnforcementEngine.createJournal(conn);
+      FairPlayEnforcementEngine engine = new FairPlayEnforcementEngine(policy);
+      Decision v1Dec =
+          engine.assessMonotonic(ownerMixed, 1_000L, new Signal(Signal.Kind.DAMAGE, 65, 700.0, 500.0, false));
+      Decision v2Dec =
+          engine.assessMonotonic(ownerMixed, 5_000L, new Signal(Signal.Kind.RESOURCE, 65, 900.0, 300.0, false));
+      FairPlayEnforcementEngine.journal(conn, v1Dec);
+      FairPlayEnforcementEngine.journal(conn, v2Dec, "acc_mixed", "198.51.100.88", 99L);
+
+      String mixedJson =
+          L120EvidenceBundleExporter_WT6.exportFromLegacyDb(
+              conn, "CASE-MIXED-001", ownerMixed, 10_000L, snap, List.of());
+      assertTrue(mixedJson.contains("\"weightSource\":\"INFERRED_FROM_DB\""), "混合导出应保留 v1 的 INFERRED_FROM_DB");
+      assertTrue(mixedJson.contains("\"weightSource\":\"EXACT_SIGNAL\""), "混合导出应保留 v2 的 EXACT_SIGNAL");
+      VerificationReport mixedReport = L120EvidenceBundleExporter_WT6.verifyAndReplay(mixedJson);
+      assertTrue(mixedReport.integrityValid(), "v1+v2 混合包完整性应通过");
+      assertTrue(mixedReport.replayMatched(), "无歧义 v1 + 精确 v2 混合重放应匹配");
+      assertTrue(mixedReport.maxScoreDelta() <= 1e-6, "混合重放误差应 <= 1e-6");
+      assertEquals(ReplayConfidence.ASSUMED_POLICY, mixedReport.replayConfidence(), "混合导出置信度应为 ASSUMED_POLICY");
+
+      // 8b: v2 对象缺 weight 时回退至 WeightRange.inferFromLegacy 并标注 INFERRED_FROM_DB
+      long ownerNoWeight = 400003L;
+      insertRawEvidence(
+          conn, 1_000L, ownerNoWeight, "RESOURCE", 65.0, "CORRECT",
+          "{\"v\":2,\"observed\":900.0,\"allowed\":300.0,\"hard\":false}", "d-noweight");
+      String fallbackJson =
+          L120EvidenceBundleExporter_WT6.exportFromLegacyDb(
+              conn, "CASE-V2-NOWEIGHT", ownerNoWeight, 10_000L, snap, List.of());
+      assertTrue(fallbackJson.contains("\"weightSource\":\"INFERRED_FROM_DB\""), "缺 weight 的 v2 行应回退 INFERRED_FROM_DB");
+      VerificationReport fallbackReport = L120EvidenceBundleExporter_WT6.verifyAndReplay(fallbackJson);
+      assertEquals(
+          ReplayConfidence.AMBIGUOUS_LEGACY_WEIGHT,
+          fallbackReport.replayConfidence(),
+          "缺 weight 的 RESOURCE v2 行应降级为 AMBIGUOUS_LEGACY_WEIGHT");
+
+      // 8c: 缺必填键的畸形 v2 对象必须 fail-closed 抛出 IllegalArgumentException
+      long ownerMalformed = 400004L;
+      insertRawEvidence(
+          conn, 1_000L, ownerMalformed, "SPEED", 34.0, "OBSERVE",
+          "{\"v\":2,\"observed\":15.0}", "d-malformed");
+      boolean threw = false;
+      try {
+        L120EvidenceBundleExporter_WT6.exportFromLegacyDb(
+            conn, "CASE-MALFORMED", ownerMalformed, 10_000L, snap, List.of());
+      } catch (IllegalArgumentException expected) {
+        threw = true;
+      }
+      assertTrue(threw, "缺少必填键的畸形 v2 JSON 必须抛出 IllegalArgumentException");
+    }
+  }
+
+  /** 用例 9：缺少 p9_fairplay_evidence 表的只读空库安全返回空信号证据包而不抛 SQLException。 */
+  private static void testMissingEvidenceTableReturnsEmptyBundleSafely() throws Exception {
+    Policy policy = Policy.standard();
+    PolicySnapshot snap = PolicySnapshot.fromEnginePolicy("empty-db-std", policy);
+    try (Connection conn = DriverManager.getConnection("jdbc:sqlite::memory:")) {
+      try (Statement stmt = conn.createStatement()) {
+        stmt.execute("PRAGMA query_only = ON");
+      }
+      String emptyJson =
+          L120EvidenceBundleExporter_WT6.exportFromLegacyDb(
+              conn, "CASE-EMPTY-DB", 500001L, 10_000L, snap, List.of());
+      assertTrue(emptyJson.contains("\"signals\":[]"), "缺表空库必须导出空信号列表");
+      assertTrue(emptyJson.contains("\"policySource\":\"ASSUMED_EXTERNAL\""), "缺表空库也应标注 ASSUMED_EXTERNAL");
+
+      VerificationReport report = L120EvidenceBundleExporter_WT6.verifyAndReplay(emptyJson);
+      assertTrue(report.integrityValid(), "空库证据包完整性必须通过");
+      assertTrue(report.replayMatched(), "空信号包重放应匹配");
+      assertEquals(ReplayConfidence.ASSUMED_POLICY, report.replayConfidence(), "空库导出置信度应为 ASSUMED_POLICY");
+      assertTrue(report.stepDiffs().isEmpty(), "空库导出不应有重放步明细");
+    }
+  }
+
+  private static void insertRawEvidence(
+      Connection conn,
+      long at,
+      long owner,
+      String category,
+      double score,
+      String verdict,
+      String detail,
+      String digest)
+      throws Exception {
+    String sql =
+        "INSERT INTO p9_fairplay_evidence(at,owner,category,score,verdict,detail,previous,digest)"
+            + " VALUES(?,?,?,?,?,?,?,?)";
+    try (PreparedStatement stmt = conn.prepareStatement(sql)) {
+      stmt.setLong(1, at);
+      stmt.setLong(2, owner);
+      stmt.setString(3, category);
+      stmt.setDouble(4, score);
+      stmt.setString(5, verdict);
+      stmt.setString(6, detail);
+      stmt.setString(7, "0".repeat(64));
+      stmt.setString(8, digest);
+      stmt.executeUpdate();
+    }
   }
 
   private static void assertTrue(boolean condition, String message) {
