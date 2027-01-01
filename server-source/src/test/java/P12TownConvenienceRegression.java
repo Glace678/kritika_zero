@@ -24,6 +24,7 @@ import org.jfzr.data.dao.P12WaveStateDao;
 import org.jfzr.feature.P12InventoryTransformService;
 import org.jfzr.feature.P12StockSaveBridge;
 import org.jfzr.feature.P12TownConvenienceService;
+import org.jfzr.feature.P12TownResourceResolver;
 import org.jfzr.feature.P12WaveHandlers;
 import org.jfzr.feature.P12WaveRouter;
 import org.jfzr.protocol.P12BinaryWireCodec;
@@ -792,6 +793,173 @@ public final class P12TownConvenienceRegression {
     }
   }
 
+  private static void verifyCase9ServerConfigResourceRootFallback() throws Exception {
+    String prevDir = System.getProperty(P12TownResourceResolver.RESOURCE_DIR_PROP);
+    String prevCamel = System.getProperty(P12TownResourceResolver.RESOURCE_ROOT_CAMEL_PROP);
+    String prevDot = System.getProperty(P12TownResourceResolver.RESOURCE_ROOT_DOT_PROP);
+    String prevServer = System.getProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP);
+    Path dir = Files.createTempDirectory("p12-town-case9-");
+    Path resDir = dir.resolve("res-full");
+    Path resDbDir = resDir.resolve("Common/Database");
+    Path emptyDir = dir.resolve("res-empty");
+    Files.createDirectories(resDbDir);
+    Files.createDirectories(emptyDir.resolve("Common/Database"));
+    Files.writeString(
+        resDbDir.resolve(P12TownConvenienceService.PARCEL_BOX_TABLE_FILE),
+        "item_id\tconsume_count\nITEM_PARCEL_BOX_01\t1\n", StandardCharsets.UTF_8);
+    Files.writeString(
+        resDbDir.resolve(P12TownConvenienceService.EXP_SUPPORT_TABLE_FILE),
+        "step_index\treward_item_id\treward_count\ttarget_tab\n1\tITEM_EXP_POTION_01\t4\t1\n",
+        StandardCharsets.UTF_8);
+    Files.writeString(
+        resDbDir.resolve(P12TownConvenienceService.SUMMON_NPC_TABLE_FILE),
+        "item_id\tnpc_id\tmax_challenge_count\trevive_limit_count\nITEM_SUMMON_BOSS_01\tNPC_BOSS_CFG\t3\t2\n",
+        StandardCharsets.UTF_8);
+
+    Database db = new Database(dir.resolve("stock.db").toString());
+    try {
+      seedStockSchema(db);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR REPLACE INTO game_character (id, account, name, level, gold, dia) "
+                + "VALUES (102, 'friend_acc', 'FriendBeta', 65, 10000, 0)");
+      }
+      insertInventory(db, 101, 1, 2, 9001L, "ITEM_PARCEL_BOX_01", 3);
+      insertInventory(db, 101, 1, 5, 9002L, "ITEM_SUMMON_BOSS_01", 3);
+      P12WaveStateDao dao = new P12WaveStateDao(db);
+      P12TownConvenienceService.ensureSchema(dao);
+      try (Connection conn = db.open(); Statement st = conn.createStatement()) {
+        st.execute(
+            "INSERT OR REPLACE INTO p12_exp_support_state "
+                + "(character_id, point, received_count, receivable_count, updated_at) "
+                + "VALUES (101, 500, 0, 2, 1000)");
+      }
+      Session session = makeSession(101, 909, "hero_acc");
+
+      // 9a) Only -Dresource.root set -> 0xC82A, 0xE1A6, 0x1926, 0x5018 all succeed.
+      clearAllResourceProps();
+      System.setProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP, resDir.toString());
+
+      Map<String, Object> parcelReply =
+          dispatchAndDecode(
+              db, session, P12InventoryTransformService.OP_SEND_PARCEL_BOX,
+              encodeParcelBody("FriendBeta", 1, 2));
+      check(((Number) parcelReply.get("Result")).intValue() == 0,
+          "case9a 0xC82A succeeds with only -Dresource.root");
+      check(queryStackCount(db, 101, 1, 2) == 2, "case9a parcel item 3 -> 2");
+
+      Map<String, Object> expReply =
+          dispatchAndDecode(db, session, P12InventoryTransformService.OP_EXP_SUPPORT_ITEM, new byte[0]);
+      check(((Number) expReply.get("Result")).intValue() == 0,
+          "case9a 0xE1A6 succeeds with only -Dresource.root");
+      check(queryItemTotalCount(db, 101, "ITEM_EXP_POTION_01") == 4, "case9a exp reward granted");
+
+      Map<String, Object> prepReply =
+          dispatchAndDecode(
+              db, session, P12InventoryTransformService.OP_SUMMON_NPC_PREPARE, encodeSlotBody(1, 5));
+      check(((Number) prepReply.get("Result")).intValue() == 0,
+          "case9a 0x1926 succeeds with only -Dresource.root");
+
+      Map<String, Object> summonOverrides =
+          P12WaveHandlers.applyBusinessLogic(
+              dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM),
+              new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody(1, 5)));
+      check(((Number) summonOverrides.get("Result")).intValue() == 0,
+          "case9a 0x5018 succeeds with only -Dresource.root");
+      check(queryStackCount(db, 101, 1, 5) == 2, "case9a summon item 3 -> 2");
+
+      // 9b) Only -Djfzr.resourceRoot set -> 0xC82A & 0x5018 succeed.
+      clearAllResourceProps();
+      System.setProperty(P12TownResourceResolver.RESOURCE_ROOT_CAMEL_PROP, resDir.toString());
+
+      Map<String, Object> parcelCamel =
+          dispatchAndDecode(
+              db, session, P12InventoryTransformService.OP_SEND_PARCEL_BOX,
+              encodeParcelBody("FriendBeta", 1, 2));
+      check(((Number) parcelCamel.get("Result")).intValue() == 0,
+          "case9b 0xC82A succeeds with only -Djfzr.resourceRoot");
+      check(queryStackCount(db, 101, 1, 2) == 1, "case9b parcel item 2 -> 1");
+
+      Map<String, Object> summonCamel =
+          P12WaveHandlers.applyBusinessLogic(
+              dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM),
+              new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody(1, 5)));
+      check(((Number) summonCamel.get("Result")).intValue() == 0,
+          "case9b 0x5018 succeeds with only -Djfzr.resourceRoot");
+      check(queryStackCount(db, 101, 1, 5) == 1, "case9b summon item 2 -> 1");
+
+      // 9c) Only -Dresource.root pointing to empty dir -> all 4 protocols fail-closed, audit lists 8 missing.
+      clearAllResourceProps();
+      System.setProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP, emptyDir.toString());
+      P12TownResourceResolver.StartupAuditReport emptyAudit =
+          P12TownConvenienceService.auditExternalTablesOnStartup();
+      check(emptyAudit.loadedPaths().isEmpty() && emptyAudit.missingPaths().size() == 8,
+          "case9c empty resource.root reports 0 loaded and 8 missing tables");
+
+      check(((Number) dispatchAndDecode(
+              db, session, P12InventoryTransformService.OP_SEND_PARCEL_BOX,
+              encodeParcelBody("FriendBeta", 1, 2)).get("Result")).intValue() != 0,
+          "case9c 0xC82A fail-closed when tables missing");
+      check(((Number) dispatchAndDecode(
+              db, session, P12InventoryTransformService.OP_EXP_SUPPORT_ITEM, new byte[0]).get("Result")).intValue() != 0,
+          "case9c 0xE1A6 fail-closed when tables missing");
+      check(((Number) dispatchAndDecode(
+              db, session, P12InventoryTransformService.OP_SUMMON_NPC_PREPARE,
+              encodeSlotBody(1, 5)).get("Result")).intValue() != 0,
+          "case9c 0x1926 fail-closed when tables missing");
+      Map<String, Object> summonMissing =
+          P12WaveHandlers.applyBusinessLogic(
+              dao, session, P12BinaryWireCodec.route(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM),
+              new Packet(P12InventoryTransformService.OP_SUMMON_NPC_BY_ITEM, encodeSlotBody(1, 5)));
+      check(((Number) summonMissing.get("Result")).intValue() != 0,
+          "case9c 0x5018 fail-closed when tables missing");
+      check(queryStackCount(db, 101, 1, 2) == 1 && queryStackCount(db, 101, 1, 5) == 1,
+          "case9c inventory untouched on fail-closed");
+
+      // 9d) Complete 8-table directory under -Dresource.root -> startup audit reports 8/8 OK.
+      for (String xmlName : List.of(
+          "MiniSlotGameInfo.xml",
+          "QuizInfo_CN.xml",
+          "QuizBoxRewardInfo.xml",
+          "QuizTableInfo.xml",
+          "QuizTableLevelInfo.xml")) {
+        Files.writeString(resDbDir.resolve(xmlName), "<allm/>\n", StandardCharsets.UTF_8);
+      }
+      clearAllResourceProps();
+      System.setProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP, resDir.toString());
+      P12TownResourceResolver.StartupAuditReport fullAudit =
+          P12TownConvenienceService.auditExternalTablesOnStartup();
+      check(fullAudit.loadedPaths().size() == 8 && fullAudit.missingPaths().isEmpty(),
+          "case9d complete 8-table resource.root reports 8/8 OK");
+
+      P12WaveRouter.flushBatchEngine(db);
+      SqliteWriteBatchEngine shared = P12WaveRouter.batchEngineFor(db);
+      check(shared == null || shared.errors() == 0L, "case9 WAL errors == 0");
+    } finally {
+      P12WaveRouter.shutdownBatchEngine(db);
+      db.close();
+      restoreProp(P12TownResourceResolver.RESOURCE_DIR_PROP, prevDir);
+      restoreProp(P12TownResourceResolver.RESOURCE_ROOT_CAMEL_PROP, prevCamel);
+      restoreProp(P12TownResourceResolver.RESOURCE_ROOT_DOT_PROP, prevDot);
+      restoreProp(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP, prevServer);
+    }
+  }
+
+  private static void clearAllResourceProps() {
+    System.clearProperty(P12TownResourceResolver.RESOURCE_DIR_PROP);
+    System.clearProperty(P12TownResourceResolver.RESOURCE_ROOT_CAMEL_PROP);
+    System.clearProperty(P12TownResourceResolver.RESOURCE_ROOT_DOT_PROP);
+    System.clearProperty(P12TownResourceResolver.SERVER_CONFIG_RESOURCE_ROOT_PROP);
+  }
+
+  private static void restoreProp(String key, String prevProp) {
+    if (prevProp == null) {
+      System.clearProperty(key);
+    } else {
+      System.setProperty(key, prevProp);
+    }
+  }
+
   private static void restoreProp(String prevProp) {
     if (prevProp == null) {
       System.clearProperty(P12TownConvenienceService.RESOURCE_DIR_PROP);
@@ -809,6 +977,7 @@ public final class P12TownConvenienceRegression {
     verifyCase6ParcelRecipientAndAtomicRollback();
     verifyCase7ExpSupportUpstreamRowIdAndVanillaExp();
     verifyCase8Summon8BytePayloadPerNpcDailyAndRollover();
+    verifyCase9ServerConfigResourceRootFallback();
     System.out.println("{\"p12TownConvenienceAssertions\":" + assertions + ",\"status\":\"PASS\"}");
   }
 }

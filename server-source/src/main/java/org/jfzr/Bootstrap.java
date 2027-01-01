@@ -342,6 +342,7 @@ public final class Bootstrap {
         }
         dispatchMode(serverConfig, mode, options, gameContext, guardianClose);
       } finally {
+        org.jfzr.feature.P12TownResourceResolver.clearDefaultResourceRoot();
         org.jfzr.admin.LiveGmOperator.setGlobalNoticeBroadcaster(null);
         org.jfzr.handler.CombatActionRouter.clearCombatReportListener();
       }
@@ -454,6 +455,9 @@ public final class Bootstrap {
     org.jfzr.economy.EnchantService.installDefaultDatabase(db);
     org.jfzr.economy.EnchantService.installDefaultResourceRoot(
         Path.of(gameContext.config().effectiveResourceRoot()));
+    org.jfzr.feature.P12TownResourceResolver.installDefaultResourceRoot(
+        Path.of(gameContext.config().effectiveResourceRoot()));
+    org.jfzr.feature.P12TownResourceResolver.auditExternalTablesOnStartup();
     org.jfzr.economy.TradeTransactionService.installSchema(db);
     var recovered = org.jfzr.economy.TradeTransactionService.recoverPendingEscrows(db);
     if (recovered.sessionsRolledBack() > 0) {

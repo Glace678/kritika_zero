@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -45,7 +44,6 @@ final class P12TownQuizSlotService {
   public static final String QUIZ_SESSION_TTL_PROP = "jfzr.quiz.sessionTtlMs";
   private static final long DEFAULT_QUIZ_SESSION_TTL_MS = 600_000L;
   private static final Logger log = LoggerFactory.getLogger(P12TownQuizSlotService.class);
-  private static final String SUB_PATH_PREFIX = "Common/Database";
   private static final long MAX_XML_BYTES = 4L * 1024L * 1024L;
   private static final String QUIZ_SESSION_DDL =
       "CREATE TABLE IF NOT EXISTS p12_quiz_session ("
@@ -57,7 +55,6 @@ final class P12TownQuizSlotService {
           + "updated_at INTEGER NOT NULL)";
 
   private static final Set<Database> ENSURED_DBS = Collections.newSetFromMap(new WeakHashMap<>());
-  private static final Set<String> WARNED_MISSING_XML = ConcurrentHashMap.newKeySet();
   private static final AtomicReference<CachedFile<Map<String, SlotGameRule>>> SLOT_CACHE = new AtomicReference<>();
   private static final AtomicReference<CachedFile<Map<String, String>>> QUIZ_INFO_CACHE = new AtomicReference<>();
   private static final AtomicReference<CachedFile<Map<String, RewardEntry>>> QUIZ_REWARD_CACHE = new AtomicReference<>();
@@ -673,33 +670,12 @@ final class P12TownQuizSlotService {
   }
 
   private static Path resolveXmlFile(String fileName) {
-    String dirProp = System.getProperty(RESOURCE_DIR_PROP, "").trim();
-    if (dirProp.isEmpty()) {
-      warnMissingXmlOnce(fileName, dirProp);
+    P12TownResourceResolver.Resolution resolution = P12TownResourceResolver.resolveFile(fileName);
+    if (resolution.file() == null) {
+      P12TownResourceResolver.warnMissingOnce(log, "[town-convenience]", resolution);
       return null;
     }
-    Path root = Path.of(dirProp).toAbsolutePath().normalize();
-    Path nested = root.resolve(SUB_PATH_PREFIX).resolve(fileName).normalize();
-    if (nested.startsWith(root) && !Files.isSymbolicLink(nested) && Files.isRegularFile(nested)) {
-      return nested;
-    }
-    Path direct = root.resolve(fileName).normalize();
-    if (direct.startsWith(root) && !Files.isSymbolicLink(direct) && Files.isRegularFile(direct)) {
-      return direct;
-    }
-    warnMissingXmlOnce(fileName, dirProp);
-    return null;
-  }
-
-  private static void warnMissingXmlOnce(String fileName, String dirProp) {
-    if (WARNED_MISSING_XML.add(fileName)) {
-      log.warn(
-          "[town-convenience] Missing external SDB XML '{}' ({}={}); mount authentic Resource/Common/Database/ via -D{}=<path> (fail-closed)",
-          fileName,
-          RESOURCE_DIR_PROP,
-          dirProp.isEmpty() ? "<unset>" : dirProp,
-          RESOURCE_DIR_PROP);
-    }
+    return resolution.file();
   }
 
   private static Element parseXml(Path file) throws Exception {

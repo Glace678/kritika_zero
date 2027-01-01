@@ -48,7 +48,6 @@ final class P12TownParcelSupportService {
   public static final String EXP_SUPPORT_SYNC_PUSH_KEY = "_p12ExpSupportSyncPush";
 
   private static final Logger log = LoggerFactory.getLogger(P12TownParcelSupportService.class);
-  private static final String SUB_PATH_PREFIX = "Common/Database";
   private static final WeakHashMap<Database, SchemaGuard> SCHEMA_GUARDS = new WeakHashMap<>();
 
   private static final String EXP_SUPPORT_STATE_DDL =
@@ -758,14 +757,10 @@ final class P12TownParcelSupportService {
 
   private static <K, V> CachedTable<K, V> loadCachedTable(
       String fileName, CachedTable<K, V> snapshot, Function<List<String>, Map<K, V>> parser) {
-    String dirProp = System.getProperty(RESOURCE_DIR_PROP, "").trim();
-    if (dirProp.isEmpty()) {
-      return null;
-    }
-    Path root = Path.of(dirProp);
-    Path direct = root.resolve(fileName);
-    Path path = Files.isRegularFile(direct) ? direct : root.resolve(SUB_PATH_PREFIX).resolve(fileName);
-    if (!Files.isRegularFile(path)) {
+    P12TownResourceResolver.Resolution resolution = P12TownResourceResolver.resolveFile(fileName);
+    Path path = resolution.file();
+    if (path == null) {
+      P12TownResourceResolver.warnMissingOnce(log, "[town-table]", resolution);
       return null;
     }
     try {
