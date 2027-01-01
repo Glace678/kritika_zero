@@ -298,12 +298,14 @@ final class MentorReadModel {
         return List.of();
       }
       String nameExpr = buildMentorNameExpr(conn);
+      String activeJoin = activeCharacterJoinSql(conn, "b.mentor_id", "ch", "a");
       String sql =
           "SELECT b.mentor_id, " + nameExpr + " AS mentor_name, "
               + "COALESCE(SUM(b.milestone_points), 0) AS total_points, "
               + "COALESCE(SUM(b.graduation_claimed), 0) AS graduated_cnt, "
               + "COALESCE(SUM(CASE WHEN b.status='ACTIVE' THEN 1 ELSE 0 END), 0) AS active_cnt "
               + "FROM p12_mentor_binding b "
+              + activeJoin
               + "WHERE b.status IN ('ACTIVE','GRADUATED') "
               + "GROUP BY b.mentor_id "
               + "ORDER BY total_points DESC, graduated_cnt DESC, b.mentor_id ASC LIMIT ?";
@@ -332,6 +334,7 @@ final class MentorReadModel {
         return null;
       }
       String nameExpr = buildMentorNameExpr(conn);
+      String activeJoin = activeCharacterJoinSql(conn, "b.mentor_id", "ch", "a");
       String sql =
           "SELECT rank_num, mentor_id, mentor_name, total_points, graduated_cnt, active_cnt FROM ("
               + "SELECT ROW_NUMBER() OVER (ORDER BY total_points DESC, graduated_cnt DESC, mentor_id ASC) AS rank_num, "
@@ -341,6 +344,7 @@ final class MentorReadModel {
               + "COALESCE(SUM(b.graduation_claimed), 0) AS graduated_cnt, "
               + "COALESCE(SUM(CASE WHEN b.status='ACTIVE' THEN 1 ELSE 0 END), 0) AS active_cnt "
               + "FROM p12_mentor_binding b "
+              + activeJoin
               + "WHERE b.status IN ('ACTIVE','GRADUATED') GROUP BY b.mentor_id)) "
               + "WHERE mentor_id = ?";
       try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -394,6 +398,39 @@ final class MentorReadModel {
       return "COALESCE(" + charSub + ", '')";
     }
     return "''";
+  }
+
+  private static String activeCharacterJoinSql(
+      Connection conn, String charIdExpr, String charAlias, String accountAlias)
+      throws SQLException {
+    if (!hasTable(conn, "game_character")) {
+      return "";
+    }
+    StringBuilder join = new StringBuilder();
+    join.append("INNER JOIN game_character ")
+        .append(charAlias)
+        .append(" ON ")
+        .append(charAlias)
+        .append(".id=")
+        .append(charIdExpr);
+    if (hasColumn(conn, "game_character", "delete_at")) {
+      join.append(" AND ").append(charAlias).append(".delete_at IS NULL");
+    }
+    if (hasColumn(conn, "game_character", "account_id")
+        && hasTable(conn, "account")
+        && hasColumn(conn, "account", "banned")) {
+      join.append(" INNER JOIN account ")
+          .append(accountAlias)
+          .append(" ON ")
+          .append(accountAlias)
+          .append(".id=")
+          .append(charAlias)
+          .append(".account_id AND ")
+          .append(accountAlias)
+          .append(".banned=0");
+    }
+    join.append(' ');
+    return join.toString();
   }
 
   private static boolean hasTable(Connection conn, String tableName) throws SQLException {
@@ -530,14 +567,18 @@ final class MentorReadModel {
     List<T> read(Connection conn, int pageSize, int offset) throws SQLException;
   }
 
+  @FunctionalInterface
+  private interface PageCounter {
+    int count(Connection conn) throws SQLException;
+  }
+
   static PageResult<MentorEnrollmentRow> listRegistrationsPage(
       P12WaveStateDao stateDao, int page, int pageSize) {
     return runPagedQuery(
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_registration WHERE active=1",
-        new Object[0],
+        MentorReadModel::countActiveRegistrations,
         MentorReadModel::readRegistrationsPage);
   }
 
@@ -550,8 +591,7 @@ final class MentorReadModel {
         stateDao,
         page,
         pageSize,
-        "SELECT COUNT(*) FROM p12_mentor_binding WHERE status='PENDING' AND (mentor_id=? OR apprentice_id=?)",
-        new Object[] {actorId, actorId},
+        conn -> countActiveApplies(conn, actorId),
         (conn, limit, offset) -> readAppliesPage(conn, actorId, limit, offset));
   }
 
@@ -566,12 +606,44 @@ final class MentorReadModel {
         MentorReadModel::readBoardPage);
   }
 
+  private static int countActiveRegistrations(Connection conn) throws SQLException {
+    String activeJoin = activeCharacterJoinSql(conn, "r.character_id", "ch", "a");
+    String sql =
+        "SELECT COUNT(*) FROM p12_mentor_registration r " + activeJoin + "WHERE r.active=1";
+    return (int) scalar(conn, sql);
+  }
+
+  private static int countActiveApplies(Connection conn, long actorId) throws SQLException {
+    String apprenticeJoin = activeCharacterJoinSql(conn, "b.apprentice_id", "ch", "a");
+    String mentorJoin = activeCharacterJoinSql(conn, "b.mentor_id", "mch", "ma");
+    String sql =
+        "SELECT COUNT(*) FROM p12_mentor_binding b "
+            + apprenticeJoin
+            + mentorJoin
+            + "WHERE b.status='PENDING' AND (b.mentor_id=? OR b.apprentice_id=?)";
+    return (int) scalar(conn, sql, actorId, actorId);
+  }
+
   private static <T> PageResult<T> runPagedQuery(
       P12WaveStateDao stateDao,
       int page,
       int pageSize,
       String countSql,
       Object[] countArgs,
+      PageReader<T> reader) {
+    return runPagedQuery(
+        stateDao,
+        page,
+        pageSize,
+        conn -> (int) scalar(conn, countSql, countArgs),
+        reader);
+  }
+
+  private static <T> PageResult<T> runPagedQuery(
+      P12WaveStateDao stateDao,
+      int page,
+      int pageSize,
+      PageCounter counter,
       PageReader<T> reader) {
     if (stateDao == null) {
       throw new BusinessRejectionException("invalid_mentor_query");
@@ -582,7 +654,7 @@ final class MentorReadModel {
         false,
         conn -> {
           ensureMentorSchema(conn);
-          int total = (int) scalar(conn, countSql, countArgs);
+          int total = counter.count(conn);
           int totalPages = Math.max(1, (total + safeSize - 1) / safeSize);
           if (safePage > totalPages || total == 0) {
             return new PageResult<>(List.of(), safePage, safeSize, total, totalPages);
@@ -694,37 +766,47 @@ final class MentorReadModel {
 
   private static List<MentorEnrollmentRow> readRegistrationsPage(
       Connection conn, int pageSize, int offset) throws SQLException {
-    boolean hasClassInfo = hasClassInfoTable(conn);
+    boolean hasChar = hasTable(conn, "game_character");
+    boolean hasClassInfo = hasChar && hasClassInfoTable(conn);
     String classCol = hasClassInfo ? "COALESCE(ci.Id,'')" : "''";
     String classJoin =
         hasClassInfo ? "LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id " : "";
     String groupBy = hasClassInfo ? "GROUP BY r.id " : "";
+    String nameCol = hasChar ? "COALESCE(ch.name,r.actor_name,'')" : "COALESCE(r.actor_name,'')";
+    String levelCol = hasChar ? "COALESCE(ch.level,1)" : "1";
+    String activeJoin = activeCharacterJoinSql(conn, "r.character_id", "ch", "a");
     String sql =
-        "SELECT r.id,r.character_id," + classCol + ",COALESCE(ch.name,r.actor_name,''),"
-            + "r.title,r.message,COALESCE(ch.level,1),r.time_type,r.updated_at "
+        "SELECT r.id,r.character_id," + classCol + "," + nameCol + ","
+            + "r.title,r.message," + levelCol + ",r.time_type,r.updated_at "
             + "FROM p12_mentor_registration r "
-            + "LEFT JOIN game_character ch ON ch.id=r.character_id AND ch.delete_at IS NULL "
+            + activeJoin
             + classJoin + "WHERE r.active=1 " + groupBy + "ORDER BY r.id DESC LIMIT ? OFFSET ?";
     return queryEnrollments(conn, sql, pageSize, offset);
   }
 
   private static List<MentorApplyRow> readAppliesPage(
       Connection conn, long actorId, int pageSize, int offset) throws SQLException {
-    boolean hasClassInfo = hasClassInfoTable(conn);
+    boolean hasChar = hasTable(conn, "game_character");
+    boolean hasClassInfo = hasChar && hasClassInfoTable(conn);
     String classCol = hasClassInfo ? "COALESCE(ci.Id,'')" : "''";
     String classJoin =
         hasClassInfo ? "LEFT JOIN ClassInfo ci ON CAST(ci.ClassType AS INTEGER)=ch.class_id " : "";
     String groupBy = hasClassInfo ? "GROUP BY b.id " : "";
+    String nameCol = hasChar ? "COALESCE(ch.name,'')" : "''";
+    String levelCol = hasChar ? "COALESCE(ch.level,1)" : "1";
+    String apprenticeJoin = activeCharacterJoinSql(conn, "b.apprentice_id", "ch", "a");
+    String mentorJoin = activeCharacterJoinSql(conn, "b.mentor_id", "mch", "ma");
     String sql =
-        "SELECT b.id,b.regist_id,b.apprentice_id," + classCol + ",COALESCE(ch.name,''),"
+        "SELECT b.id,b.regist_id,b.apprentice_id," + classCol + "," + nameCol + ","
             + "CASE WHEN b.title<>'' THEN b.title ELSE COALESCE(r.title,'') END,"
             + "CASE WHEN b.message<>'' THEN b.message ELSE COALESCE(r.message,'') END,"
-            + "COALESCE(ch.level,1),"
+            + levelCol + ","
             + "CASE WHEN b.time_type<>0 OR b.title<>'' OR b.message<>'' "
             + "THEN b.time_type ELSE COALESCE(r.time_type,0) END,b.updated_at "
             + "FROM p12_mentor_binding b "
             + "LEFT JOIN p12_mentor_registration r ON r.id=b.regist_id "
-            + "LEFT JOIN game_character ch ON ch.id=b.apprentice_id AND ch.delete_at IS NULL "
+            + apprenticeJoin
+            + mentorJoin
             + classJoin + "WHERE b.status='PENDING' AND (b.mentor_id=? OR b.apprentice_id=?) "
             + groupBy + "ORDER BY b.id DESC LIMIT ? OFFSET ?";
     List<MentorApplyRow> out = new ArrayList<>();
