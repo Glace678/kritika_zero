@@ -326,6 +326,37 @@ class L102PcapReconstructorTests(unittest.TestCase):
         self.assertEqual(records[3]["stream_hash"], "0xFCAA")
         self.assertEqual(bytes.fromhex(records[3]["payload_hex"]), b"EXTRA")
 
+    def test_0x73de_rejects_prefixed_malformed_container(self) -> None:
+        enc_key, dec_key = rec.DEFAULT_SBOX_KEY, rec.DEFAULT_SBOX_KEY
+        s2c_enc = rec.SboxStreamCipher(self.encode_table, dec_key)
+        way = fix.build_who_are_you_frame(gst=1, enc_key=enc_key, dec_key=dec_key)
+        valid_comp = fix.build_compressed_container_frame(23712, b"STRICT_INNER", outer_opcode=0x1111, cipher=s2c_enc)
+        prefixed_comp = fix.build_compressed_container_frame(
+            23712, b"LEGACY_PREFIXED", outer_opcode=0x2222, prefix=b"\x01\x02\x03\x04", cipher=s2c_enc
+        )
+
+        pkts = [
+            (100, fix.wrap_link_layer(fix.build_ipv4_packet("10.0.0.2", "10.0.0.1", fix.build_tcp_segment(rec.PORT_GATEWAY, 61100, 1, 0, rec.TCP_ACK, way + valid_comp + prefixed_comp)))),
+        ]
+        buf = io.BytesIO()
+        fix.write_pcap(buf, pkts)
+        records, _, _ = self._run_on_bytes(buf.getvalue())
+
+        self.assertEqual(len(records), 3)
+        self.assertEqual(records[1]["stream_hash"], "0x73DE")
+        self.assertEqual(records[1]["opcode_hex"], f"0x{23712:04X}")
+        self.assertEqual(bytes.fromhex(records[1]["payload_hex"]), b"STRICT_INNER")
+        # 带偏移 6 前缀的畸形 0x73DE 帧不得被线性扫描错误解包
+        self.assertEqual(records[2]["stream_hash"], "0x73DE")
+        self.assertEqual(records[2]["opcode_hex"], "0x2222")
+        self.assertTrue(bytes.fromhex(records[2]["payload_hex"]).startswith(b"\x01\x02\x03\x04"))
+        # 直接验证 _unwrap_compressed_container 拒绝长度不足 12 或未闭合内层帧
+        short_frame = fix.build_wire_frame(0x1111, b"\x01\x02\x03\x04", stream_hash=rec.HASH_COMPRESSED)
+        self.assertIsNone(rec._unwrap_compressed_container(short_frame, self.catalog))
+        unclosed_inner = fix.build_wire_frame(23712, b"ABC", stream_hash=rec.HASH_NETSTREAM) + b"\xFF"
+        unclosed_frame = fix.build_wire_frame(0x1111, unclosed_inner, stream_hash=rec.HASH_COMPRESSED)
+        self.assertIsNone(rec._unwrap_compressed_container(unclosed_frame, self.catalog))
+
     def test_nonstandard_port_whoareyou_autodetect(self) -> None:
         # Custom forwarded port 49999 (not 39035/39036/39038): direction & keys auto-detected from WhoAreYou
         enc_key, dec_key = 0x13572468, 0x24681357

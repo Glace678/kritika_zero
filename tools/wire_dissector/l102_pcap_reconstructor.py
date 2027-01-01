@@ -738,23 +738,19 @@ def _try_parse_who_are_you(frame: bytes | bytearray) -> tuple[int, int, int] | N
     return gst, enc_key, dec_key
 
 
-def _unwrap_compressed_container(frame: bytearray, catalog: ProtocolCatalog) -> tuple[int, bytes] | None:
-    """Exact port of FrameCodec.unwrapContainer(byte[]) for 0x73DE container frames."""
+def _unwrap_compressed_container(frame: bytearray | bytes, catalog: ProtocolCatalog) -> tuple[int, bytes] | None:
+    """Exact port of c76e293b7 FrameCodec.unwrapContainer(byte[]) for 0x73DE container frames."""
     if len(frame) < 12:
         return None
-    stream_hash = frame[2] | (frame[3] << 8)
-    opcode = frame[4] | (frame[5] << 8)
-    if stream_hash != HASH_COMPRESSED or opcode == OP_HEARTBEAT:
+    outer_len, stream_hash, opcode = struct.unpack_from("<HHH", frame, 0)
+    if outer_len != len(frame) or stream_hash != HASH_COMPRESSED or opcode == OP_HEARTBEAT:
         return None
-    limit = len(frame) - 4
-    for offset in range(6, limit + 1):
-        if frame[offset] == 0xE0 and frame[offset + 1] == 0x55:
-            if offset + 4 > len(frame):
-                return None
-            inner_op = frame[offset + 2] | (frame[offset + 3] << 8)
-            if inner_op in catalog.known_opcodes:
-                return inner_op, bytes(frame[offset + 4 :])
-    return None
+    inner_len, inner_hash, inner_op = struct.unpack_from("<HHH", frame, 6)
+    if inner_hash != HASH_NETSTREAM or inner_len < 6 or 6 + inner_len != len(frame):
+        return None
+    if inner_op not in catalog.known_opcodes:
+        return None
+    return inner_op, bytes(frame[12:])
 
 
 class TcpSession:

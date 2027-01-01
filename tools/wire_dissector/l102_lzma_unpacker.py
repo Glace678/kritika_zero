@@ -27,8 +27,9 @@ OP_HEARTBEAT = 0x0237
 
 DEFAULT_MAX_DECOMPRESS_BYTES = 4 * 1024 * 1024
 DEFAULT_MAX_EXPANSION_RATIO = 64
+MIN_RATIO_CHECK_BYTES = 4096
 MIN_LZMA_DICT_SIZE = 4096
-MAX_LZMA_DICT_SIZE = 64 * 1024 * 1024
+MAX_LZMA_DICT_SIZE = 4 * 1024 * 1024
 STREAM_CHUNK_BYTES = 8192
 
 EVENT_CONFIG_TYPE_TAG = 39913
@@ -214,22 +215,39 @@ def unwrap_0x73de_container(
     frame: bytes,
     catalog: OpcodeCatalog,
     direction: str | None = None,
-) -> tuple[int | None, bytes | None, int | None, bool]:
-    """对齐 FrameCodec.unwrapContainer 与 ConnectionHandler.dispatchDecoded 解包 0x73DE。"""
-    if len(frame) < MIN_CONTAINER_LEN:
-        return None, None, None, False
-    _, stream_hash, outer_opcode = struct.unpack_from("<HHH", frame, 0)
+    stream_offset: int = 0,
+) -> tuple[int | None, bytes | None, int | None, bool, FrameError | None]:
+    """严格对齐 c76e293b7 FrameCodec.unwrapContainer 解包固定偏移 6 的 0x73DE 容器。"""
+    if len(frame) < HEADER_LEN:
+        return None, None, None, False, FrameError(
+            ERR_TRUNCATED_FRAME, stream_offset, f"0x73DE 帧头截断，仅 {len(frame)} 字节", None, len(frame)
+        )
+    outer_len, stream_hash, outer_opcode = struct.unpack_from("<HHH", frame, 0)
     if stream_hash != HASH_COMPRESSED or outer_opcode == OP_HEARTBEAT:
-        return None, None, None, False
-    limit = len(frame) - 4
-    for offset in range(HEADER_LEN, limit + 1):
-        if frame[offset] != 0xE0 or frame[offset + 1] != 0x55:
-            continue
-        inner_opcode = struct.unpack_from("<H", frame, offset + 2)[0]
-        if not catalog.contains(inner_opcode, direction):
-            return None, None, offset, True
-        return inner_opcode, frame[offset + 4 :], offset, False
-    return None, None, None, False
+        return None, None, None, False, None
+    if outer_len != len(frame):
+        code = ERR_TRUNCATED_FRAME if len(frame) < outer_len else ERR_INVALID_FRAME_LEN
+        return None, None, None, False, FrameError(
+            code, stream_offset, f"0x73DE 外层长度不匹配: declared={outer_len}, actual={len(frame)}", outer_len, len(frame)
+        )
+    if len(frame) < MIN_CONTAINER_LEN:
+        return None, None, None, False, FrameError(
+            ERR_INVALID_FRAME_LEN, stream_offset, f"0x73DE 容器长度 {len(frame)} 小于最小长度 {MIN_CONTAINER_LEN}", outer_len, len(frame)
+        )
+    inner_len, inner_hash, inner_opcode = struct.unpack_from("<HHH", frame, HEADER_LEN)
+    inner_offset = stream_offset + HEADER_LEN
+    inner_available = len(frame) - HEADER_LEN
+    if inner_hash != HASH_NETSTREAM:
+        return None, None, HEADER_LEN, False, FrameError(
+            ERR_UNKNOWN_STREAM_HASH, inner_offset, f"0x73DE 偏移 6 内层流哈希非法: 0x{inner_hash:04X}", inner_len, inner_available
+        )
+    if inner_len < MIN_FRAME_LEN or HEADER_LEN + inner_len != len(frame):
+        return None, None, HEADER_LEN, False, FrameError(
+            ERR_INVALID_FRAME_LEN, inner_offset, f"0x73DE 偏移 6 内层帧长未闭合: inner_len={inner_len}, expected={inner_available}", inner_len, inner_available
+        )
+    if not catalog.contains(inner_opcode, direction):
+        return None, None, HEADER_LEN, True, None
+    return inner_opcode, frame[MIN_CONTAINER_LEN:], HEADER_LEN, False, None
 
 
 def _validate_lzma_limits(
@@ -239,6 +257,8 @@ def _validate_lzma_limits(
     max_decompress_bytes: int,
     max_expansion_ratio: int,
 ) -> None:
+    if max_expansion_ratio <= 0:
+        raise LzmaUnpackError(ERR_LZMA_BOMB_LIMIT, stream_offset, f"非法膨胀比上限 {max_expansion_ratio}")
     if declared_raw_len < 0:
         raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, f"非法原始长度 {declared_raw_len}")
     if declared_raw_len > max_decompress_bytes:
@@ -246,7 +266,7 @@ def _validate_lzma_limits(
     if comp_len <= 0:
         code = ERR_LZMA_BOMB_LIMIT if declared_raw_len > 0 else ERR_LZMA_CORRUPT
         raise LzmaUnpackError(code, stream_offset, f"非法压缩长度 {comp_len}")
-    if declared_raw_len > comp_len * max_expansion_ratio:
+    if declared_raw_len > MIN_RATIO_CHECK_BYTES and declared_raw_len > comp_len * max_expansion_ratio:
         raise LzmaUnpackError(
             ERR_LZMA_BOMB_LIMIT,
             stream_offset,
@@ -259,6 +279,7 @@ def _drain_decompressor(
     chunk: bytes,
     out: bytearray,
     declared_raw_len: int,
+    max_expanded_bytes: int,
     chunk_size: int,
     stream_offset: int,
 ) -> None:
@@ -274,6 +295,10 @@ def _drain_decompressor(
         out.extend(piece)
         if len(out) > declared_raw_len:
             raise LzmaUnpackError(ERR_LZMA_BOMB_LIMIT, stream_offset, f"实际解压输出超过声明上限 {declared_raw_len}")
+        if len(out) > MIN_RATIO_CHECK_BYTES and len(out) > max_expanded_bytes:
+            raise LzmaUnpackError(
+                ERR_LZMA_BOMB_LIMIT, stream_offset, f"流式解压膨胀比超限 out={len(out)}, max={max_expanded_bytes}"
+            )
         if decompressor.eof or decompressor.needs_input:
             return
 
@@ -288,13 +313,22 @@ def decompress_raw_lzma_stream(
     chunk_size: int = STREAM_CHUNK_BYTES,
 ) -> bytes:
     """使用 FORMAT_RAW 与 max_length 分块流式解压无头 Raw LZMA，防压缩炸弹。"""
+    if props.dict_size < MIN_LZMA_DICT_SIZE or props.dict_size > MAX_LZMA_DICT_SIZE:
+        raise LzmaUnpackError(ERR_LZMA_PROPS_INVALID, stream_offset, f"非法 LZMA 字典大小 dict_size={props.dict_size}")
     _validate_lzma_limits(len(compressed), declared_raw_len, stream_offset, max_decompress_bytes, max_expansion_ratio)
+    max_expanded_bytes = len(compressed) * max_expansion_ratio
     decompressor = lzma.LZMADecompressor(format=lzma.FORMAT_RAW, filters=[props.to_filter()])
     out = bytearray()
     for pos in range(0, len(compressed), chunk_size):
-        chunk = compressed[pos : pos + chunk_size]
-        _drain_decompressor(decompressor, chunk, out, declared_raw_len, chunk_size, stream_offset)
+        end_offset = min(pos + chunk_size, len(compressed))
+        chunk = compressed[pos:end_offset]
+        _drain_decompressor(
+            decompressor, chunk, out, declared_raw_len, max_expanded_bytes, chunk_size, stream_offset
+        )
         if decompressor.eof:
+            if decompressor.unused_data or end_offset != len(compressed):
+                trailing_len = len(decompressor.unused_data) + (len(compressed) - end_offset)
+                raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, f"LZMA 末尾存在未消费尾字节 ({trailing_len}B)")
             break
     if len(out) != declared_raw_len:
         raise LzmaUnpackError(ERR_LZMA_CORRUPT, stream_offset, f"解压实际长度 {len(out)} 与声明 {declared_raw_len} 不一致")
@@ -454,20 +488,25 @@ def _decode_single_frame(
     decode_lzma: bool,
     max_decompress_bytes: int,
     max_expansion_ratio: int,
-) -> UnpackedFrame:
+) -> tuple[UnpackedFrame, FrameError | None]:
     total_len, stream_hash, outer_opcode = header
-    inner_op, inner_body, inner_off, false_pos = unwrap_0x73de_container(frame_bytes, catalog, direction)
+    inner_op, inner_body, inner_off, false_pos, container_err = unwrap_0x73de_container(
+        frame_bytes, catalog, direction, stream_offset
+    )
     unwrapped = inner_op is not None and inner_body is not None
     eff_opcode = inner_op if unwrapped else outer_opcode
     eff_body = inner_body if unwrapped else frame_bytes[HEADER_LEN:]
     lzma_res = (
         decode_lzma_payload(eff_opcode, eff_body, stream_offset, max_decompress_bytes, max_expansion_ratio)
-        if decode_lzma
+        if decode_lzma and container_err is None
         else None
     )
-    return UnpackedFrame(
-        stream_offset, total_len, stream_hash, outer_opcode, eff_opcode,
-        eff_body, unwrapped, inner_off, false_pos, lzma_res,
+    return (
+        UnpackedFrame(
+            stream_offset, total_len, stream_hash, outer_opcode, eff_opcode,
+            eff_body, unwrapped, inner_off, false_pos, lzma_res,
+        ),
+        container_err,
     )
 
 
@@ -495,9 +534,11 @@ def unpack_stream(
         stream_offset = base_offset + pos
         frame_bytes = bytes(view[pos : pos + total_len])
         pos += total_len
-        unpacked = _decode_single_frame(
+        unpacked, container_err = _decode_single_frame(
             frame_bytes, stream_offset, header, active_catalog, direction, decode_lzma, max_decompress_bytes, max_expansion_ratio
         )
+        if container_err is not None:
+            result.errors.append(container_err)
         if unpacked.lzma_result is not None and not unpacked.lzma_result.ok and unpacked.lzma_result.error is not None:
             result.errors.append(unpacked.lzma_result.error)
         result.frames.append(unpacked)
