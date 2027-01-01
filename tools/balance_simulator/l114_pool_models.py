@@ -15,7 +15,10 @@ from l114_stats_engine import (
     pearson_chi2_test,
     prd_absorption_pmf,
     runs_and_autocorr_from_stats,
+    runs_and_autocorr_test,
 )
+
+MAX_PITY_RUNS_SEQ = 50_000
 
 
 def pick_split_index(probs: Sequence[float]) -> float:
@@ -228,10 +231,22 @@ def audit_gacha_board_pools(
     return [tier_audit, pity_audit]
 
 
+def _intervals_to_counts(intervals: Sequence[int], cap: int) -> Tuple[List[int], int]:
+    counts = [0] * cap
+    max_obs = 0
+    for iv in intervals:
+        if iv > max_obs:
+            max_obs = iv
+        bucket = min(cap, max(1, iv)) - 1
+        counts[bucket] += 1
+    return counts, max_obs
+
+
 def _simulate_prd_intervals(
     slope: float, cap: int, samples: int, rng: random.Random, leak_pity: bool
-) -> Tuple[List[int], int]:
+) -> Tuple[List[int], int, List[int]]:
     counts = [0] * cap
+    intervals: List[int] = []
     misses = 0
     attempts_since_hit = 0
     max_obs = 0
@@ -243,12 +258,14 @@ def _simulate_prd_intervals(
             counts[min(cap, attempts_since_hit) - 1] += 1
             if attempts_since_hit > max_obs:
                 max_obs = attempts_since_hit
+            if len(intervals) < MAX_PITY_RUNS_SEQ:
+                intervals.append(attempts_since_hit)
             attempts_since_hit = 0
             if not leak_pity:
                 misses = 0
         else:
             misses += 1
-    return counts, max_obs
+    return counts, max_obs, intervals
 
 
 def audit_enhancement_prd_pool(
@@ -259,15 +276,20 @@ def audit_enhancement_prd_pool(
     rng: random.Random,
     alpha: float = 0.001,
     leak_pity: bool = False,
+    custom_intervals: Optional[Sequence[int]] = None,
 ) -> Dict[str, Any]:
-    """Audit EnhancementPrd absorption distribution against exact PRD PMF via chi2 + KS."""
+    """Audit EnhancementPrd absorption distribution against exact PRD PMF via chi2 + KS + runs."""
     slope, pmf, exact_exp = prd_absorption_pmf(target, cap)
-    interval_counts, max_obs = _simulate_prd_intervals(slope, cap, samples, rng, leak_pity)
+    if custom_intervals is not None:
+        intervals = list(custom_intervals[:MAX_PITY_RUNS_SEQ])
+        interval_counts, max_obs = _intervals_to_counts(custom_intervals, cap)
+    else:
+        interval_counts, max_obs, intervals = _simulate_prd_intervals(
+            slope, cap, samples, rng, leak_pity
+        )
     chi2_res = pearson_chi2_test(interval_counts, pmf)
     ks_res = ks_test_discrete(interval_counts, pmf)
-    neutral_runs = {
-        "runs_z_score": 0.0, "runs_p_value": 1.0, "lag1_autocorr": 0.0, "lag1_p_value": 1.0
-    }
+    runs_res = runs_and_autocorr_test(intervals, pick_split_index(pmf) + 1.0)
     completed = max(1, sum(interval_counts))
     mean_obs = sum((idx + 1) * c for idx, c in enumerate(interval_counts)) / completed
     pity_check = {
@@ -280,7 +302,7 @@ def audit_enhancement_prd_pool(
     return build_pool_record(
         pool_id, "enhancement_prd", "prd_pity", samples,
         [f"attempt_{k + 1}" for k in range(cap)], pmf, interval_counts,
-        chi2_res, neutral_runs, alpha, ks_res=ks_res, pity_check=pity_check,
+        chi2_res, runs_res, alpha, ks_res=ks_res, pity_check=pity_check,
     )
 
 
@@ -301,8 +323,9 @@ def _solo_boss_pity_pmf(pity_limit: int, d: int, score: int) -> Tuple[List[float
 
 def _simulate_solo_boss_intervals(
     pity_limit: int, d: int, score: int, samples: int, rng: random.Random
-) -> Tuple[List[int], int]:
+) -> Tuple[List[int], int, List[int]]:
     counts = [0] * pity_limit
+    intervals: List[int] = []
     misses = 0
     max_obs = 0
     rng_randrange = rng.randrange
@@ -318,10 +341,12 @@ def _simulate_solo_boss_intervals(
             counts[min(pity_limit, interval) - 1] += 1
             if interval > max_obs:
                 max_obs = interval
+            if len(intervals) < MAX_PITY_RUNS_SEQ:
+                intervals.append(interval)
             misses = 0
         else:
             misses += 1
-    return counts, max_obs
+    return counts, max_obs, intervals
 
 
 def audit_solo_loot_pools(
@@ -329,6 +354,7 @@ def audit_solo_loot_pools(
     samples: int,
     rng: random.Random,
     alpha: float = 0.001,
+    custom_boss_intervals: Optional[Sequence[int]] = None,
 ) -> List[Dict[str, Any]]:
     """Audit SoloLootPolicy non-boss grade distribution and boss hard-pity interval."""
     d, score = 2, 2
@@ -345,9 +371,16 @@ def audit_solo_loot_pools(
         ["MYTH", "LEGENDARY", "RARE", "HIGH"], probs, samples, rng, alpha,
     )
     pmf, exact_exp = _solo_boss_pity_pmf(pity_limit, d, score)
-    counts, max_obs = _simulate_solo_boss_intervals(pity_limit, d, score, samples, rng)
+    if custom_boss_intervals is not None:
+        intervals = list(custom_boss_intervals[:MAX_PITY_RUNS_SEQ])
+        counts, max_obs = _intervals_to_counts(custom_boss_intervals, pity_limit)
+    else:
+        counts, max_obs, intervals = _simulate_solo_boss_intervals(
+            pity_limit, d, score, samples, rng
+        )
     chi2_res = pearson_chi2_test(counts, pmf)
     ks_res = ks_test_discrete(counts, pmf)
+    runs_res = runs_and_autocorr_test(intervals, pick_split_index(pmf) + 1.0)
     completed = max(1, sum(counts))
     mean_obs = sum((idx + 1) * c for idx, c in enumerate(counts)) / completed
     pity_check = {
@@ -357,13 +390,10 @@ def audit_solo_loot_pools(
         "mean_expected": round(exact_exp, 4),
         "mean_observed": round(mean_obs, 4),
     }
-    neutral_runs = {
-        "runs_z_score": 0.0, "runs_p_value": 1.0, "lag1_autocorr": 0.0, "lag1_p_value": 1.0
-    }
     boss_audit = build_pool_record(
         "solo_loot_boss_pity", "solo_loot_policy", "weighted_pity", samples,
         [f"boss_kill_{k + 1}" for k in range(pity_limit)], pmf, counts,
-        chi2_res, neutral_runs, alpha, ks_res=ks_res, pity_check=pity_check,
+        chi2_res, runs_res, alpha, ks_res=ks_res, pity_check=pity_check,
     )
     return [grade_audit, boss_audit]
 

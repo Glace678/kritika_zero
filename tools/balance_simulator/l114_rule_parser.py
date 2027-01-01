@@ -10,6 +10,12 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Tuple
 
+from l114_drop_rule_checks import (
+    parse_monster_drop_generation,
+    parse_monster_drop_rules,
+    parse_stage_reward_card_draws,
+    parse_stage_settlement_dao,
+)
 from l114_stats_engine import legacy_linear_enhance_expectation, prd_absorption_pmf
 
 INT32_MAX = 2_147_483_647
@@ -53,6 +59,21 @@ RULE_SOURCES: List[Tuple[str, str, str]] = [
     (
         "reforge_dice_service",
         "server-source/src/main/java/org/jfzr/feature/ReforgeDiceService.java",
+        "weighted_multinomial",
+    ),
+    (
+        "monster_drop_rules",
+        "server-source/src/main/java/org/jfzr/data/dao/MonsterDropRules.java",
+        "weighted_multinomial",
+    ),
+    (
+        "monster_drop_generation",
+        "server-source/src/main/java/org/jfzr/data/dao/MonsterDropGeneration.java",
+        "weighted_multinomial",
+    ),
+    (
+        "stage_reward_card_draws",
+        "server-source/src/main/java/org/jfzr/data/dao/StageRewardCardDraws.java",
         "weighted_multinomial",
     ),
 ]
@@ -143,33 +164,7 @@ def _parse_solo_loot_policy(text: str, repo_root: Path) -> Dict[str, Any]:
 
 
 def _parse_stage_settlement_dao(text: str) -> Dict[str, Any]:
-    uses_choose_weighted = "MonsterCategoryDrops.chooseWeighted" in text
-    post_filter_cond = "matchesDropCondition(" in text and "resolveCategoryPick(" in text
-    post_filter_missing = "!MonsterCategoryDrops.itemExists(" in text
-    warnings: List[Dict[str, str]] = []
-    if post_filter_cond or post_filter_missing:
-        warnings.append({
-            "code": "POST_FILTER_DILUTION",
-            "severity": "WARN",
-            "message": (
-                "StageSettlementDao.sampleSingleCategory performs weighted pick before "
-                "resolveCategoryPick condition/itemExists filtering, diluting effective drop rates."
-            ),
-        })
-    sample_weights = [20.0, 35.0, 25.0, 20.0]
-    inv = _check_weight_invariants(sample_weights)
-    inv["uses_choose_weighted"] = uses_choose_weighted
-    inv["has_post_filter_dilution"] = bool(warnings)
-    return {
-        "invariants": inv,
-        "warnings": warnings,
-        "extracted_config": {
-            "rng_type": "SecureRandom",
-            "drop_slots": ["nothing", "gold", "equipment", "specific_entries"],
-            "reference_weights": sample_weights,
-        },
-        "verdict": "WARN" if warnings else "PASS",
-    }
+    return parse_stage_settlement_dao(text, _check_weight_invariants)
 
 
 def _parse_stage_settlement_rules(text: str) -> Dict[str, Any]:
@@ -388,4 +383,10 @@ def _dispatch_parser(source_id: str, text: str, repo_root: Path, codec_cells: in
         return _parse_attendance_roulette(text)
     if source_id == "reforge_dice_service":
         return _parse_reforge_dice(text, repo_root)
+    if source_id == "monster_drop_rules":
+        return parse_monster_drop_rules(text, _check_weight_invariants)
+    if source_id == "monster_drop_generation":
+        return parse_monster_drop_generation(text, _check_weight_invariants)
+    if source_id == "stage_reward_card_draws":
+        return parse_stage_reward_card_draws(text, _check_weight_invariants)
     raise ValueError(f"Unknown source_id: {source_id}")
