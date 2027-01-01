@@ -4,6 +4,8 @@
 // 【安全修改指南（供人类与轻量 AI 阅读）】变更 L016 协议码、宽容解析或风控阈值后必须全量运行本测试并确保退出码为 0。
 package org.jfzr.expansion;
 
+import io.netty.channel.embedded.EmbeddedChannel;
+import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -14,16 +16,26 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+import java.util.function.LongSupplier;
+import java.util.function.Predicate;
 import org.jfzr.expansion.l016.L016LenientEventCatalog;
 import org.jfzr.expansion.l016.L016LocationEventCodec;
 import org.jfzr.expansion.l016.L016LocationEventDispatcher;
 import org.jfzr.expansion.l016.L016LocationEventDispatcher.DispatchOutcome;
 import org.jfzr.expansion.l016.L016LocationEventSpec;
+import org.jfzr.expansion.l016.L016LocationEventSpec.ZoneRule;
 import org.jfzr.expansion.l016.L016LocationFairPlayGuard;
+import org.jfzr.expansion.l016.L016SharedRunKeyResolver;
 import org.jfzr.fairplay.FairPlayReportBridge;
+import org.jfzr.feature.room.RoomInviteLobbyService;
+import org.jfzr.party.PartyDungeonSync;
+import org.jfzr.party.PartyModels;
+import org.jfzr.party.PartyRuntimeService;
 import org.jfzr.protocol.Packet;
 import org.jfzr.protocol.RoleListBuilder;
 import org.jfzr.session.Session;
+import org.jfzr.session.SessionManager;
 import org.jfzr.session.Stage;
 
 /** L016 位置事件引擎定向自动化验收测试。 */
@@ -93,7 +105,10 @@ public final class L016LocationEventEngineTest {
     testFourThreadMillisecondConcurrencyIdempotency();
     testMultiUserGatheringAndBuffEffect();
     testLoadingGateRejection();
-    System.out.println("L016LocationEventEngineTest ALL PASSED (7/7)");
+    testTwentyThousandFloodPreservesActiveClaimAndRateLimits();
+    testTwoUserLivePositionAndVerticalToleranceCheck();
+    testPartySharedRunKeyResolution();
+    System.out.println("L016LocationEventEngineTest ALL PASSED (10/10)");
   }
 
   /** 用例 1：0xD67A/0x7BCD 线格式往返、字节级比对与畸形包拒绝。 */
@@ -357,6 +372,187 @@ public final class L016LocationEventEngineTest {
         outcome.resultCode(),
         "加载窗口打开时必须拒绝触发");
     assertTrue(!outcome.triggered(), "加载窗口打开时不得触发");
+  }
+
+  /** 用例 8：20000 条假事件洪泛不得清空合法队伍 claimA，且攻击会话返回 RESULT_RATE_LIMITED。 */
+  private static void testTwentyThousandFloodPreservesActiveClaimAndRateLimits() {
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+    Session legit =
+        createDungeonSession("legit-1", 5001, "run-legit-A", "StageL016", "Sector01", 10f, 10f);
+    Session attacker =
+        createDungeonSession("flood-1", 5002, "run-flood-X", "StageL016", "Sector01", 10f, 10f);
+    FairPlayReportBridge.clear(legit);
+    FairPlayReportBridge.clear(attacker);
+
+    L016LocationEventSpec legitSpec =
+        new L016LocationEventSpec(
+            "EvtClaimA",
+            "ENTER_LOCATION",
+            List.of(new ZoneRule(10.0, 10.0, 6.0, 6.0, 1)),
+            -1,
+            List.of(),
+            List.of());
+    var legitRes = guard.evaluateAndClaim(null, legit, "EvtClaimA", legitSpec, null);
+    assertEquals(L016LocationEventCodec.RESULT_OK, legitRes.resultCode(), "合法队伍首次应成功");
+    assertTrue(
+        guard.isClaimed("run-legit-A", "StageL016", "Sector01", "EvtClaimA"),
+        "合法队伍 claimA 必须已落锁");
+
+    int rateLimitedCount = 0;
+    for (int i = 0; i < 20_000; i++) {
+      String fakeEvt = "EvtFakeFlood_" + i;
+      L016LocationEventSpec fakeSpec =
+          new L016LocationEventSpec(
+              fakeEvt,
+              "ENTER_LOCATION",
+              List.of(new ZoneRule(10.0, 10.0, 6.0, 6.0, 1)),
+              -1,
+              List.of(),
+              List.of());
+      var res = guard.evaluateAndClaim(null, attacker, fakeEvt, fakeSpec, null);
+      if (res.resultCode() == L016LocationEventCodec.RESULT_RATE_LIMITED) {
+        rateLimitedCount++;
+      }
+    }
+    assertTrue(
+        guard.isClaimed("run-legit-A", "StageL016", "Sector01", "EvtClaimA"),
+        "20000 条假事件洪泛后合法队伍 claimA 必须 100% 保留");
+    assertTrue(rateLimitedCount > 19_000, "超配额攻击会话必须稳定收到 RESULT_RATE_LIMITED");
+    FairPlayReportBridge.clear(legit);
+    FairPlayReportBridge.clear(attacker);
+  }
+
+  /** 用例 9：2 人集合事件中成员 1 移出矩形或 Y 轴超容差必须拒绝，同时在区且同层才放行。 */
+  private static void testTwoUserLivePositionAndVerticalToleranceCheck() {
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+    L016LocationEventSpec duoSpec =
+        new L016LocationEventSpec(
+            "EvtDuoGate",
+            "ENTER_LOCATION",
+            List.of(new ZoneRule(100.0, 200.0, 10.0, 10.0, 2)),
+            -1,
+            List.of(),
+            List.of());
+    Session m1 =
+        createDungeonSession("duo-1", 6001, "run-duo", "StageL016", "Sector04", 100f, 200f);
+    Session m2 =
+        createDungeonSession("duo-2", 6002, "run-duo", "StageL016", "Sector04", 100f, 200f);
+    FairPlayReportBridge.clear(m1);
+    FairPlayReportBridge.clear(m2);
+
+    var step1 = guard.evaluateAndClaim(null, m1, "EvtDuoGate", duoSpec, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_CONDITION_NOT_MET, step1.resultCode(), "仅 1 人到达应等待");
+
+    // 成员 1 离开触发矩形，成员 2 在 5 秒内进入
+    m1.scenePosition(new float[] {500f, 0f, 500f});
+    var step2Out = guard.evaluateAndClaim(null, m2, "EvtDuoGate", duoSpec, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_CONDITION_NOT_MET,
+        step2Out.resultCode(),
+        "成员 1 已离区时成员 2 进入必须返回 RESULT_CONDITION_NOT_MET");
+
+    // 成员 1 回到平面矩形但 Y 轴跨层（Y=50.0 > 默认容差 6.0）
+    m1.scenePosition(new float[] {100f, 50f, 200f});
+    guard.evaluateAndClaim(null, m1, "EvtDuoGate", duoSpec, null);
+    var step2HighY = guard.evaluateAndClaim(null, m2, "EvtDuoGate", duoSpec, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_CONDITION_NOT_MET,
+        step2HighY.resultCode(),
+        "成员 1 与成员 2 Y 轴超容差时必须返回 RESULT_CONDITION_NOT_MET");
+
+    // 两人同时位于矩形且 Y 轴差在容差内（此时成员 2 已在区内，成员 1 归位即满足 2 人同框同层）
+    m1.scenePosition(new float[] {101f, 2f, 199f});
+    m2.scenePosition(new float[] {99f, 0f, 201f});
+    var stepBothIn = guard.evaluateAndClaim(null, m1, "EvtDuoGate", duoSpec, null);
+    assertEquals(L016LocationEventCodec.RESULT_OK, stepBothIn.resultCode(), "两人同框同层应返回 RESULT_OK");
+    assertTrue(stepBothIn.claimed(), "两人同框同层应成功抢占");
+    var afterClaim = guard.evaluateAndClaim(null, m2, "EvtDuoGate", duoSpec, null);
+    assertEquals(
+        L016LocationEventCodec.RESULT_ALREADY_TRIGGERED,
+        afterClaim.resultCode(),
+        "已触发后队友再次上报应返回 RESULT_ALREADY_TRIGGERED");
+    FairPlayReportBridge.clear(m1);
+    FairPlayReportBridge.clear(m2);
+  }
+
+  /** 用例 10：接入 PartyRuntimeService 后两名队友使用统一 party:<serial>:<runId> 共享锁。 */
+  private static void testPartySharedRunKeyResolution() throws Exception {
+    SessionManager sessions = new SessionManager();
+    Constructor<PartyRuntimeService> ctor =
+        PartyRuntimeService.class.getDeclaredConstructor(
+            SessionManager.class,
+            RoomInviteLobbyService.class,
+            Predicate.class,
+            BiConsumer.class,
+            LongSupplier.class);
+    ctor.setAccessible(true);
+    PartyRuntimeService parties =
+        ctor.newInstance(
+            sessions,
+            new RoomInviteLobbyService(),
+            (Predicate<String>) st -> true,
+            (BiConsumer<Session, Packet>) (s, p) -> {},
+            (LongSupplier) System::nanoTime);
+
+    Session p1 = new Session("p-shared-1", new EmbeddedChannel(), Stage.GAME);
+    p1.account("acc_p-shared-1");
+    p1.accountId(17001L);
+    p1.characterId(7001);
+    p1.playerSerial(17001);
+    p1.villageEntry(false);
+    p1.dungeonRunId("solo-diff-1");
+    p1.currentStage("StageL016");
+    p1.combatSector("Sector01");
+    p1.scenePosition(new float[] {10f, 0.0f, 10f});
+    p1.identityFrameSent(true);
+    p1.villageASent(true);
+
+    Session p2 = new Session("p-shared-2", new EmbeddedChannel(), Stage.GAME);
+    p2.account("acc_p-shared-2");
+    p2.accountId(17002L);
+    p2.characterId(7002);
+    p2.playerSerial(17002);
+    p2.villageEntry(false);
+    p2.dungeonRunId("solo-diff-2");
+    p2.currentStage("StageL016");
+    p2.combatSector("Sector01");
+    p2.scenePosition(new float[] {10f, 0.0f, 10f});
+    p2.identityFrameSent(true);
+    p2.villageASent(true);
+    sessions.add(p1);
+    sessions.add(p2);
+    var created = parties.createParty(p1, "TeamKey", "TownA", 201, "StageL016", 1, 4, "", true);
+    assertTrue(created.status() == PartyModels.Status.OK, "创建测试队伍应成功: " + created.status());
+    var joined = parties.requestJoinParty(p2, p1.account(), "");
+    assertTrue(joined.status() == PartyModels.Status.OK, "队友加入测试队伍应成功: " + joined.status());
+    PartyModels.PartySnapshot snap = parties.getMyPartyInfo(p1.characterId());
+    assertTrue(snap != null && snap.members().size() == 2, "队伍成员应为 2 人");
+    PartyDungeonSync.RunSnapshot run =
+        parties.dungeonSync().beginRun(snap, "StageL016", "Sector01", 1, 0);
+    String expectedSharedKey = L016SharedRunKeyResolver.partyRunKey(snap.partySerial(), run.runId());
+
+    L016LocationFairPlayGuard guard = new L016LocationFairPlayGuard();
+    L016LocationEventSpec soloSpec =
+        new L016LocationEventSpec(
+            "EvtPartyOnce",
+            "ENTER_LOCATION",
+            List.of(new ZoneRule(10.0, 10.0, 6.0, 6.0, 1)),
+            -1,
+            List.of(),
+            List.of());
+    var r1 = guard.evaluateAndClaim(null, p1, "EvtPartyOnce", soloSpec, null, parties);
+    var r2 = guard.evaluateAndClaim(null, p2, "EvtPartyOnce", soloSpec, null, parties);
+    assertEquals(L016LocationEventCodec.RESULT_OK, r1.resultCode(), "队长首次触发应成功");
+    assertEquals(
+        L016LocationEventCodec.RESULT_ALREADY_TRIGGERED,
+        r2.resultCode(),
+        "队友即便 solo dungeonRunId 不同也应命中同一 party:<serial>:<runId> 幂等锁");
+    assertTrue(
+        guard.isClaimed(expectedSharedKey, "StageL016", "Sector01", "EvtPartyOnce"),
+        "幂等锁键必须为 party:<serial>:<runId>");
+    FairPlayReportBridge.clear(p1);
+    FairPlayReportBridge.clear(p2);
   }
 
   private static Session createDungeonSession(

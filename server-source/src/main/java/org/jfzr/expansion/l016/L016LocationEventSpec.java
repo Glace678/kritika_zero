@@ -39,6 +39,16 @@ public record L016LocationEventSpec(
     return -1;
   }
 
+  /** 返回角色三维坐标命中的首个区域规则下标（含 Y 轴容差），未命中返回 -1。 */
+  public int matchingZoneIndex(double x, double y, double z) {
+    for (int i = 0; i < zones.size(); i++) {
+      if (zones.get(i).contains(x, y, z)) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
   /** 关卡与扇区复合查询键。 */
   public record SectorKey(String stageId, String sectorId) {
     public SectorKey {
@@ -47,9 +57,17 @@ public record L016LocationEventSpec(
     }
   }
 
-  /** 单个位置触发矩形与所需人数规则。 */
+  /** 单个位置触发矩形、可选垂直容差与所需人数规则。 */
   public record ZoneRule(
-      double centerX, double centerZ, double rangeX, double rangeZ, int requiredUsers) {
+      double centerX,
+      double centerZ,
+      double rangeX,
+      double rangeZ,
+      int requiredUsers,
+      double centerY,
+      double rangeY) {
+    public static final double DEFAULT_VERTICAL_TOLERANCE = 6.0;
+
     public ZoneRule {
       if (!Double.isFinite(centerX)
           || !Double.isFinite(centerZ)
@@ -63,6 +81,21 @@ public record L016LocationEventSpec(
       if (requiredUsers < 1) {
         throw new IllegalArgumentException("位置区域人数要求至少为 1");
       }
+      if (!Double.isFinite(rangeY) || rangeY <= 0.0) {
+        rangeY = DEFAULT_VERTICAL_TOLERANCE;
+      }
+    }
+
+    public ZoneRule(
+        double centerX, double centerZ, double rangeX, double rangeZ, int requiredUsers) {
+      this(
+          centerX,
+          centerZ,
+          rangeX,
+          rangeZ,
+          requiredUsers,
+          Double.NaN,
+          DEFAULT_VERTICAL_TOLERANCE);
     }
 
     /** 与原版 StageGraph.LocationEffect 一致，采用半幅内矩形校验且不硬编码单人。 */
@@ -72,6 +105,22 @@ public record L016LocationEventSpec(
       }
       return Math.abs(x - centerX) <= rangeX / 2.0
           && Math.abs(z - centerZ) <= rangeZ / 2.0;
+    }
+
+    /** 校验三维坐标是否在触发矩形及可选 Y 轴高度容差内。 */
+    public boolean contains(double x, double y, double z) {
+      if (!contains(x, z) || !Double.isFinite(y)) {
+        return false;
+      }
+      if (Double.isFinite(centerY)) {
+        return Math.abs(y - centerY) <= rangeY;
+      }
+      return true;
+    }
+
+    /** 校验两名成员之间的垂直高度差是否在允许容差内。 */
+    public boolean withinVerticalTolerance(double y1, double y2) {
+      return Double.isFinite(y1) && Double.isFinite(y2) && Math.abs(y1 - y2) <= rangeY;
     }
   }
 

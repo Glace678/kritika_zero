@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -54,6 +55,20 @@ public final class L016ChestLootLedger {
           + "z REAL NOT NULL)";
 
   private static final int STANDALONE_SERIAL_OFFSET = 100_000;
+  private static final int DERIVED_SOURCE_SERIAL_PREFIX = 0x2000_0000;
+  private static final int DERIVED_SOURCE_SERIAL_MASK = 0x0FFF_FFFF;
+
+  public record MemberLootTarget(long characterId, String lootRunId) {
+    public MemberLootTarget {
+      if (characterId <= 0L) {
+        throw new IllegalArgumentException("characterId must be positive");
+      }
+      if (lootRunId == null || lootRunId.isBlank()) {
+        throw new IllegalArgumentException("lootRunId must not be blank");
+      }
+      lootRunId = lootRunId.strip();
+    }
+  }
 
   public record ClaimRequest(
       String sharedRunId,
@@ -65,35 +80,48 @@ public final class L016ChestLootLedger {
       int sourceSerial,
       float x,
       float y,
-      float z) {}
+      float z,
+      List<MemberLootTarget> recipients) {
+    public ClaimRequest {
+      recipients = normalizeRecipients(recipients, characterId, lootRunId);
+    }
+
+    public ClaimRequest(
+        String sharedRunId, String lootRunId, String sectorId, String eventType, String targetId,
+        long characterId, int sourceSerial, float x, float y, float z) {
+      this(sharedRunId, lootRunId, sectorId, eventType, targetId, characterId, sourceSerial,
+          x, y, z, List.of(new MemberLootTarget(Math.max(1L, characterId), lootRunId)));
+    }
+  }
 
   public record PersistedDrop(
-      int groundSerial,
-      boolean bridgedToGroundLoot,
-      LootEntry entry,
-      float x,
-      float y,
-      float z) {
+      int groundSerial, boolean bridgedToGroundLoot, LootEntry entry,
+      float x, float y, float z, long ownerCharacterId) {
+    public PersistedDrop(
+        int groundSerial, boolean bridgedToGroundLoot, LootEntry entry, float x, float y, float z) {
+      this(groundSerial, bridgedToGroundLoot, entry, x, y, z, 0L);
+    }
+
     public L016ProtocolCodec.GroundDropSpec toWireSpec() {
       return new L016ProtocolCodec.GroundDropSpec(
-          groundSerial,
-          entry.itemId(),
-          entry.count(),
-          entry.gold(),
-          entry.grade(),
-          entry.enhanceLevel(),
-          entry.rank(),
-          entry.durability(),
-          x,
-          y,
-          z,
-          Map.of());
+          groundSerial, entry.itemId(), entry.count(), entry.gold(), entry.grade(),
+          entry.enhanceLevel(), entry.rank(), entry.durability(), x, y, z, Map.of());
     }
   }
 
   public record ClaimOutcome(boolean claimed, List<PersistedDrop> drops) {
     public static ClaimOutcome alreadyClaimed() {
       return new ClaimOutcome(false, List.of());
+    }
+
+    public List<PersistedDrop> dropsForCharacter(long characterId) {
+      List<PersistedDrop> matched = new ArrayList<>();
+      for (PersistedDrop drop : drops) {
+        if (drop.ownerCharacterId() == characterId) {
+          matched.add(drop);
+        }
+      }
+      return List.copyOf(matched);
     }
   }
 
@@ -191,7 +219,39 @@ public final class L016ChestLootLedger {
       boolean bridgeEnabled,
       Set<String> groundCols)
       throws SQLException {
-    List<PersistedDrop> drops = new ArrayList<>(entries.size());
+    List<MemberLootTarget> recipients = req.recipients();
+    List<PersistedDrop> drops = new ArrayList<>(entries.size() * recipients.size());
+    int derivedSourceSerial = deriveSourceSerial(claimId, req.eventType(), req.targetId());
+    int memberIndex = 0;
+    for (MemberLootTarget member : recipients) {
+      persistDropsForMember(
+          conn,
+          claimId,
+          req,
+          member,
+          memberIndex,
+          derivedSourceSerial,
+          entries,
+          bridgeEnabled,
+          groundCols,
+          drops);
+      memberIndex++;
+    }
+    return drops;
+  }
+
+  private static void persistDropsForMember(
+      Connection conn,
+      long claimId,
+      ClaimRequest req,
+      MemberLootTarget member,
+      int memberIndex,
+      int derivedSourceSerial,
+      List<LootEntry> entries,
+      boolean bridgeEnabled,
+      Set<String> groundCols,
+      List<PersistedDrop> drops)
+      throws SQLException {
     int ordinal = 0;
     for (LootEntry entry : entries) {
       if (entry.count() <= 0 || ("Gold".equals(entry.itemId()) && entry.gold() <= 0L)) {
@@ -199,40 +259,75 @@ public final class L016ChestLootLedger {
       }
       int groundSerial =
           bridgeEnabled
-              ? insertGroundLootBridge(conn, req, entry, ordinal, groundCols)
-              : allocateStandaloneSerial(claimId, ordinal);
+              ? insertGroundLootBridge(
+                  conn, req, member, derivedSourceSerial, entry, ordinal, groundCols)
+              : allocateStandaloneSerial(claimId, memberIndex, ordinal);
       insertLedgerItem(conn, claimId, req, entry, ordinal, groundSerial);
-      drops.add(new PersistedDrop(groundSerial, bridgeEnabled, entry, req.x(), req.y(), req.z()));
+      drops.add(
+          new PersistedDrop(
+              groundSerial,
+              bridgeEnabled,
+              entry,
+              req.x(),
+              req.y(),
+              req.z(),
+              member.characterId()));
       ordinal++;
     }
-    return drops;
   }
 
-  private static int allocateStandaloneSerial(long claimId, int ordinal) {
-    long offset = STANDALONE_SERIAL_OFFSET + claimId * 16L + ordinal;
+  private static int allocateStandaloneSerial(long claimId, int memberIndex, int ordinal) {
+    long offset = STANDALONE_SERIAL_OFFSET + claimId * 64L + memberIndex * 16L + ordinal;
     if (offset < 1L || offset > MonsterLootDao.MAX_RUN_SERIAL) {
       throw new IllegalStateException("L016 standalone ground-loot serial space exhausted");
     }
     return MonsterLootDao.SERIAL_BASE + (int) offset;
   }
 
+  private static int deriveSourceSerial(long claimId, String eventType, String targetId) {
+    int typeHash = eventType == null ? 0 : eventType.hashCode();
+    int targetHash = targetId == null ? 0 : targetId.hashCode();
+    long mixed = (claimId * 2_654_435_761L) ^ (typeHash * 31L) ^ targetHash;
+    return DERIVED_SOURCE_SERIAL_PREFIX | ((int) mixed & DERIVED_SOURCE_SERIAL_MASK);
+  }
+
+  private static List<MemberLootTarget> normalizeRecipients(
+      List<MemberLootTarget> recipients, long fallbackCharId, String fallbackRunId) {
+    if (recipients == null || recipients.isEmpty()) {
+      return List.of(new MemberLootTarget(Math.max(1L, fallbackCharId), fallbackRunId));
+    }
+    Map<Long, MemberLootTarget> dedup = new LinkedHashMap<>();
+    for (MemberLootTarget target : recipients) {
+      if (target != null) {
+        dedup.putIfAbsent(target.characterId(), target);
+      }
+    }
+    if (dedup.isEmpty()) {
+      return List.of(new MemberLootTarget(Math.max(1L, fallbackCharId), fallbackRunId));
+    }
+    return List.copyOf(dedup.values());
+  }
+
   private static int insertGroundLootBridge(
       Connection conn,
       ClaimRequest req,
+      MemberLootTarget member,
+      int derivedSourceSerial,
       LootEntry entry,
       int ordinal,
       Set<String> groundCols)
       throws SQLException {
     boolean hasRunSerial = groundCols.contains("run_serial");
     boolean hasEnhance = groundCols.contains("enhance_level");
-    int runSerial = hasRunSerial ? nextRunSerial(conn, req.characterId(), req.lootRunId()) : 0;
+    int runSerial =
+        hasRunSerial ? nextRunSerial(conn, member.characterId(), member.lootRunId()) : 0;
     String sql = buildBridgeInsertSql(hasRunSerial, hasEnhance);
     try (PreparedStatement ps = conn.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
       int idx = 1;
-      ps.setLong(idx++, req.characterId());
-      ps.setString(idx++, req.lootRunId());
+      ps.setLong(idx++, member.characterId());
+      ps.setString(idx++, member.lootRunId());
       ps.setString(idx++, req.sectorId());
-      ps.setInt(idx++, req.sourceSerial());
+      ps.setInt(idx++, derivedSourceSerial);
       ps.setInt(idx++, ordinal);
       ps.setString(idx++, entry.itemId());
       ps.setInt(idx++, entry.count());
@@ -299,13 +394,8 @@ public final class L016ChestLootLedger {
   }
 
   private static void insertLedgerItem(
-      Connection conn,
-      long claimId,
-      ClaimRequest req,
-      LootEntry entry,
-      int ordinal,
-      int groundSerial)
-      throws SQLException {
+      Connection conn, long claimId, ClaimRequest req, LootEntry entry, int ordinal,
+      int groundSerial) throws SQLException {
     String sql =
         "INSERT INTO l016_chest_drop_items("
             + "claim_id,shared_run_id,sector_id,target_id,ordinal,ground_serial,"

@@ -96,6 +96,25 @@ public final class L016SharedRunState {
     return run.plates.getOrDefault(sectorId + ":" + eventId, DoorStatus.LOCKED);
   }
 
+  public void rollbackPlateDoor(
+      String sharedRunId, String sectorId, String eventId, int warpGateId, int blockerBoxId) {
+    RunInstance run = runs.get(sharedRunId);
+    if (run == null) {
+      return;
+    }
+    String key = sectorId + ":" + eventId;
+    run.plates.compute(
+        key,
+        (k, prev) -> {
+          if (prev != DoorStatus.UNLOCKED) {
+            return prev;
+          }
+          run.unlockedGates.remove(warpGateId);
+          run.removedDoorBlockers.remove(blockerBoxId);
+          return null;
+        });
+  }
+
   public boolean isDoorBlockerRemoved(String sharedRunId, int blockerBoxId) {
     RunInstance run = runs.get(sharedRunId);
     return run != null && run.removedDoorBlockers.contains(blockerBoxId);
@@ -141,6 +160,34 @@ public final class L016SharedRunState {
     return run != null && run.unlockedGates.contains(warpGateId);
   }
 
+  public void rollbackStatueDestroyed(
+      String sharedRunId, int statueSerial, int hiddenWarpGateId, String targetSecretSectorId) {
+    RunInstance run = runs.get(sharedRunId);
+    if (run == null) {
+      return;
+    }
+    run.statues.compute(
+        statueSerial,
+        (k, prev) -> {
+          if (prev != StatueStatus.DESTROYED) {
+            return prev;
+          }
+          run.unlockedGates.remove(hiddenWarpGateId);
+          if (targetSecretSectorId != null && !targetSecretSectorId.isBlank()) {
+            run.unlockedSecretSectors.remove(targetSecretSectorId);
+          }
+          return StatueStatus.SPAWNED;
+        });
+  }
+
+  public StatueStatus statueStatus(String sharedRunId, int statueSerial) {
+    RunInstance run = runs.get(sharedRunId);
+    if (run == null) {
+      return StatueStatus.PENDING;
+    }
+    return run.statues.getOrDefault(statueSerial, StatueStatus.PENDING);
+  }
+
   public boolean isSecretSectorUnlocked(String sharedRunId, String secretSectorId) {
     RunInstance run = runs.get(sharedRunId);
     return run != null && run.unlockedSecretSectors.contains(secretSectorId);
@@ -182,6 +229,25 @@ public final class L016SharedRunState {
       return IntrusionStatus.PENDING;
     }
     return run.intrusions.getOrDefault(intrusionId, IntrusionStatus.PENDING);
+  }
+
+  public void rollbackIntrusionTriggered(String sharedRunId, String intrusionId) {
+    RunInstance run = runs.get(sharedRunId);
+    if (run == null) {
+      return;
+    }
+    run.intrusions.compute(
+        intrusionId, (k, prev) -> prev == IntrusionStatus.TRIGGERED ? null : prev);
+  }
+
+  public void rollbackIntrusionRewarded(String sharedRunId, String intrusionId) {
+    RunInstance run = runs.get(sharedRunId);
+    if (run == null) {
+      return;
+    }
+    run.intrusions.compute(
+        intrusionId,
+        (k, prev) -> prev == IntrusionStatus.REWARDED ? IntrusionStatus.TRIGGERED : prev);
   }
 
   public boolean tryClaimChest(String sharedRunId, String sectorId, String chestId) {

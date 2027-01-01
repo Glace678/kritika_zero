@@ -155,8 +155,8 @@ index.game("stage.sector", StageSectorRouter::onChangeSector, OP_STAGE_SECTOR);
 | `jfzr.l016.verticalTolerance` | `6.0` | 垂直高度容差，校验 `\|scenePosition.y - sectorInfo.centerY\|` |
 | `jfzr.l016.defaultGateRadius` | `3.0` | 当 `WarpGateTable.SectorInfo.radius` 未声明该门半径时的兜底半径 |
 | `jfzr.l016.rejectMissingRadius` | `false` | 设为 `true` 时，对未声明半径的门严格拒绝而非使用兜底半径 |
-| `jfzr.l016.rejectUnavailableGeometry` | `false` | 设为 `true` 时，对静态门表缺失几何信息的门严格拒绝；默认 `false` 保守透传给下游原有校验 |
-| `jfzr.l016.stepInThrottleMs` | `500` | 同一角色同扇区同门重复 `0x75AA` 写库节流窗口（毫秒） |
+| `jfzr.l016.rejectUnavailableGeometry` | `true` | 默认 fail-closed：对静态门表缺失几何信息的门严格拒绝并上报风控；紧急排障可显式设置 `-Djfzr.l016.rejectUnavailableGeometry=false` 临时降级透传 |
+| `jfzr.l016.stepInThrottleMs` | `500` | 同一角色全局 `0x75AA` 写库冷却节流窗口（毫秒），覆盖同门重复与交替不同 `gateId`；窗内 `stepIn=false` 立即撤销内存踏门态且不续期 |
 | `jfzr.l016.requireStepIn` | `false` | 设为 `true` 时，要求 `0xD753` 必须先在内存缓存中存在有效 `stepIn=true` 踏门记录 |
 | `jfzr.l016.stepInTtlMs` | `15000` | 严格踏门模式（`requireStepIn=true`）下踏门记录的有效期（毫秒） |
 
@@ -291,8 +291,11 @@ import org.jfzr.expansion.l016.L016LocationEventDispatcher;
     // server-source/src/main/java/org/jfzr/handler/GameHandler.java:L290-L299
     bindPhaseCEAndCombatRoutes(index);
     org.jfzr.expansion.l016.L016ExpansionModule.register(index);
-    // 可选：在 GameHandler 构造拿到 ctx.database() 后调用一次只读规则表绑定：
-    // org.jfzr.expansion.l016.L016ExpansionModule.bindDatabaseCatalog(ctx.database());
+    // 推荐：在 GameHandler 构造拿到 ctx.database() 与资源根目录后预加载只读规则表 + Stage XML（不混入离线夹具）：
+    // org.jfzr.expansion.l016.L016ExpansionModule.bindDatabaseCatalog(ctx.database(), Path.of(config.effectiveResourceRoot()));
+    // 或直接加载目录并做启动自检：
+    // var catalog = org.jfzr.expansion.l016.L016StageEasterEggCatalog.load(ctx.database(), Path.of(config.effectiveResourceRoot()));
+    // log.info("[l016] catalog db={} xml={} categories={} counts={}", catalog.isLoadedFromDatabase(), catalog.isLoadedFromXml(), catalog.loadedCategories(), catalog.categoryCounts());
 ```
 
 说明：
@@ -307,8 +310,8 @@ import org.jfzr.expansion.l016.L016LocationEventDispatcher;
 | --- | --- | --- | --- |
 | 1. 踩点开暗门 & 穿墙拦截 | 房间位置核实点（`StageWaveRuntime` / 移动同步已核实坐标后）与 `FeatureCommandRouter.onLocationConditionAchieve`（`0xD67A`） | 核实坐标调用 `L016ExpansionModule.onVerifiedPosition(db, session, partyRunId, stageId, sectorId, fromX, fromY, fromZ, toX, toY, toZ)`；裸 `0xD67A` 仅调用 `L016ExpansionModule.onLocationConditionHint(...)` 记风控不触发开门 | `0x7BCD`（`LocationConditionAchieveResult`）+ `0x43D1`（`EnableWarpGate`） |
 | 2. 隐藏雕像刷出、击破与密室切区 | 进扇区刷怪后调用 `spawnSectorStatues`；雕像死亡时在 `CombatHandler.onActorDestroyed` 后调用 `onStatueDestroyed`；切区时在 `StageSectorRouter.onChangeSector` 前调用 `onSectorChangeAttempt` | `L016ExpansionModule.spawnSectorStatues(...)`、`L016ExpansionModule.onStatueDestroyed(...)`、`L016ExpansionModule.onSectorChangeAttempt(...)` | 刷雕像 `0x6D54`（`IsStageObject=true`）；击破雕像 `0x43D1` |
-| 3. 隐藏哥布林 / 稀有乱入 | `StageVisitRequests.handleIntrusionNpcPop`（`0x2997`）与乱入怪击杀回调 | 触发时调用 `L016ExpansionModule.onIntrusionRequest(db, session, partyRunId, stageId, sectorId, requestedId)`；击杀时调用 `L016ExpansionModule.onIntrusionNpcKilled(...)` | 顺序下发 `0x1DFB`（`NotifyIntrusion`）+ `0x6D54`（`intrusionNpcDropItem=true`）；击杀下发 `0x75A0` |
-| 4. 密室宝箱开启结算 | 密室宝箱交互/击破入口（绕开 `MonsterDropGeneration.java:L30` 的 `HOSTILE` 过滤） | `L016ExpansionModule.onChestOpen(db, session, partyRunId, stageId, sectorId, chestId, x, y, z)`；副本结束时调用 `L016ExpansionModule.onRunEnded(partyRunId)` | `0x75A0`（`GroundLootCodec.drops`），并原子桥接 `monster_ground_loot` 供既有 `0x825B`（`MonsterLootDao.claim`）直接拾取 |
+| 3. 隐藏哥布林 / 稀有乱入 | `StageVisitRequests.handleIntrusionNpcPop`（`0x2997`）与乱入怪击杀回调 | 触发时调用 `L016ExpansionModule.onIntrusionRequest(db, session, partyRunId, stageId, sectorId, requestedId)`；击杀时调用 `L016ExpansionModule.onIntrusionNpcKilled(..., recipients)`（传入全队 `List<L016ChestLootLedger.MemberLootTarget>`） | 顺序下发 `0x1DFB`（`NotifyIntrusion`）+ `0x6D54`（`intrusionNpcDropItem=true`）；击杀按全队成员独立写入 `monster_ground_loot` 并下发 `0x75A0` |
+| 4. 密室宝箱开启结算 | 密室宝箱交互/击破入口（绕开 `MonsterDropGeneration.java:L30` 的 `HOSTILE` 过滤） | `L016ExpansionModule.onChestOpen(db, session, partyRunId, stageId, sectorId, chestId, x, y, z, recipients)`（全队每人传入各自 `(characterId, lootRunId)` 列表，单人可省略）；副本结束时调用 `L016ExpansionModule.onRunEnded(partyRunId)` | `0x75A0`（`GroundLootCodec.drops`），并在单次 `WriteTxn` 内为全部合格队员分别原子桥接归属各自的 `monster_ground_loot` 独立序号行，供既有 `0x825B`（`MonsterLootDao.claim`）全队公平拾取 |
 
 ## 3. 一键零残留回滚步骤
 

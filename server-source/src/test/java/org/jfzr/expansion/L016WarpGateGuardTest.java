@@ -44,7 +44,10 @@ public final class L016WarpGateGuardTest {
     testValidChangeSectorClearsCacheAndSyncsFairPlayWarp();
     testStrictRequireStepInAndTtl();
     testChaosTowerSourceLookupContext();
-    System.out.println("L016WarpGateGuardTest: ALL 7 SCENARIOS PASSED");
+    testDefaultRejectUnavailableGeometryFailClosed();
+    testStepOutRemoteRenewalBlockedAndImmediateRevocation();
+    testAlternatingGateDoSThrottled();
+    System.out.println("L016WarpGateGuardTest: ALL 10 SCENARIOS PASSED");
   }
 
   private static void testValidStepInAndThrottle() {
@@ -88,11 +91,13 @@ public final class L016WarpGateGuardTest {
 
       AtomicInteger calls = new AtomicInteger();
       interceptor.onStepIn(null, session, buildStepInPacket("HeroB", true, "WarpGate01"), calls::incrementAndGet);
+      clock.addAndGet(600L);
       session.scenePosition(new float[] {30.0f, 0.0f, 40.0f});
       interceptor.onStepIn(null, session, buildStepInPacket("HeroB", true, "WarpGate02"), calls::incrementAndGet);
+      clock.addAndGet(600L);
       interceptor.onStepIn(null, session, buildStepInPacket("HeroB", false, "WarpGate01"), calls::incrementAndGet);
 
-      check(calls.get() == 3, "distinct gate transitions must forward");
+      check(calls.get() == 2, "out-of-range late exit on WarpGate01 must not forward");
       check(
           cache.hasFreshStepIn(session, "Ep01Stage01", "Sector01", "WarpGate02", clock.get(), 15_000L),
           "late exit on WarpGate01 must not erase active WarpGate02");
@@ -296,6 +301,109 @@ public final class L016WarpGateGuardTest {
       check("TowerTemplateStage".equals(queriedStage.get()), "lookup must query tower source stage");
       check("TowerTemplateSector".equals(queriedSector.get()), "lookup must query tower source sector");
       System.out.println("[PASS] testChaosTowerSourceLookupContext");
+    } finally {
+      cleanup(session);
+    }
+  }
+
+  private static void testDefaultRejectUnavailableGeometryFailClosed() {
+    check(
+        WarpGateGuardConfig.defaults().rejectUnavailableGeometry(),
+        "DEFAULT_REJECT_UNAVAILABLE_GEOMETRY must be true (fail-closed)");
+    Session session = newSession("s-nogeo", 110, "UnknownStage", "UnknownSector", 10.0f, 0.0f, 20.0f);
+    try {
+      AtomicLong clock = new AtomicLong(60_000L);
+      WarpGateGuardInterceptor interceptor =
+          new WarpGateGuardInterceptor(
+              defaultStubLookup(), clock::get, new WarpPresenceMemoryCache(), WarpGateGuardConfig::defaults);
+      AtomicInteger calls = new AtomicInteger();
+      interceptor.onChangeSector(
+          null, session, buildChangeSectorPacket("WarpGate01"), calls::incrementAndGet);
+      check(calls.get() == 0, "Missing geometry must be rejected by default");
+      check(
+          !FairPlayReportBridge.lastSignal(session).allowedEvent(),
+          "Missing geometry rejection must emit FairPlay signal");
+      System.out.println("[PASS] testDefaultRejectUnavailableGeometryFailClosed");
+    } finally {
+      cleanup(session);
+    }
+  }
+
+  private static void testStepOutRemoteRenewalBlockedAndImmediateRevocation() {
+    Session session = newSession("s-stepout", 111, "Ep01Stage01", "Sector01", 10.0f, 0.0f, 20.0f);
+    try {
+      AtomicLong clock = new AtomicLong(70_000L);
+      WarpPresenceMemoryCache cache = new WarpPresenceMemoryCache();
+      WarpGateGuardConfig strictConfig =
+          new WarpGateGuardConfig(4.5, 6.0, 3.0, false, true, 500L, true, 5_000L);
+      WarpGateGuardInterceptor interceptor =
+          new WarpGateGuardInterceptor(defaultStubLookup(), clock::get, cache, () -> strictConfig);
+      AtomicInteger calls = new AtomicInteger();
+
+      interceptor.onStepIn(
+          null, session, buildStepInPacket("HeroOut", true, "WarpGate01"), calls::incrementAndGet);
+      check(calls.get() == 1, "Initial legal step-in must forward");
+      check(
+          cache.hasFreshStepIn(session, "Ep01Stage01", "Sector01", "WarpGate01", clock.get(), 5_000L),
+          "Step-in must be fresh at t=0");
+
+      // Move far away at t=200ms and send stepIn=false every 300ms
+      clock.addAndGet(200L);
+      session.scenePosition(new float[] {500.0f, 0.0f, 500.0f});
+      for (int i = 0; i < 4; i++) {
+        interceptor.onStepIn(
+            null, session, buildStepInPacket("HeroOut", false, "WarpGate01"), calls::incrementAndGet);
+        check(
+            !cache.hasFreshStepIn(
+                session, "Ep01Stage01", "Sector01", "WarpGate01", clock.get(), 5_000L),
+            "stepIn=false must immediately revoke hasFreshStepIn without extending TTL");
+        clock.addAndGet(300L);
+      }
+
+      // Move back to gate without new stepIn=true: strict 0xD753 must be rejected
+      session.scenePosition(new float[] {10.0f, 0.0f, 20.0f});
+      int beforeChange = calls.get();
+      interceptor.onChangeSector(
+          null, session, buildChangeSectorPacket("WarpGate01"), calls::incrementAndGet);
+      check(calls.get() == beforeChange, "Strict 0xD753 after stepIn=false must be rejected");
+
+      // Also verify in-range stepIn=false within 500ms throttle window immediately revokes hasFreshStepIn
+      clock.addAndGet(600L);
+      interceptor.onStepIn(
+          null, session, buildStepInPacket("HeroOut", true, "WarpGate01"), calls::incrementAndGet);
+      clock.addAndGet(150L);
+      interceptor.onStepIn(
+          null, session, buildStepInPacket("HeroOut", false, "WarpGate01"), calls::incrementAndGet);
+      check(
+          !cache.hasFreshStepIn(session, "Ep01Stage01", "Sector01", "WarpGate01", clock.get(), 5_000L),
+          "In-range stepIn=false within throttle window must immediately clear hasFreshStepIn");
+      System.out.println("[PASS] testStepOutRemoteRenewalBlockedAndImmediateRevocation");
+    } finally {
+      cleanup(session);
+    }
+  }
+
+  private static void testAlternatingGateDoSThrottled() {
+    Session session = newSession("s-altgate", 112, "Ep01Stage01", "Sector01", 10.0f, 0.0f, 20.0f);
+    try {
+      WarpPresenceMemoryCache cache = new WarpPresenceMemoryCache();
+      long baseMs = 80_000L;
+      int forwardCount = 0;
+      int throttledCount = 0;
+      for (int i = 0; i < 20; i++) {
+        String gateId = (i % 2 == 0) ? "WarpGate01" : "WarpGate02";
+        var decision =
+            cache.evaluateStepInThrottle(
+                session, "Ep01Stage01", "Sector01", gateId, true, baseMs + i * 20L, 500L);
+        if (decision == WarpPresenceMemoryCache.ThrottleDecision.FORWARD) {
+          forwardCount++;
+        } else {
+          throttledCount++;
+        }
+      }
+      check(forwardCount == 1, "Alternating gateA/gateB 20 times in 500ms must FORWARD strictly 1 time, got " + forwardCount);
+      check(throttledCount == 19, "Remaining 19 alternating requests must be THROTTLED, got " + throttledCount);
+      System.out.println("[PASS] testAlternatingGateDoSThrottled");
     } finally {
       cleanup(session);
     }
