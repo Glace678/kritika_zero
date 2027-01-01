@@ -47,6 +47,22 @@ public final class SingleplayerBalanceProfile {
       }
     }
 
+    /**
+     * Scales {@code nativeFee} by {@code bps} basis points (10,000 bps = 100%).
+     *
+     * <p>Contract:
+     * <ul>
+     *   <li>Invalid {@code bps} ({@code < 0} or {@code > 50_000}) always throws {@link
+     *       IllegalArgumentException}, even when {@code nativeFee <= 0}.
+     *   <li>{@code nativeFee <= 0} or {@code bps == 0} returns {@code 0L}; positive scaled fees
+     *       floor at {@code 1L}.
+     *   <li>Intermediate multiplication splits {@code nativeFee} into quotient and remainder by
+     *       {@code 10_000L} to prevent false overflow on large fees.
+     *   <li>When the true scaled result exceeds {@link Long#MAX_VALUE}, this method
+     *       deterministically saturates and returns {@link Long#MAX_VALUE} instead of throwing
+     *       {@link ArithmeticException}.
+     * </ul>
+     */
     public long scaleFee(long nativeFee, int bps) {
       if (bps < 0 || bps > 50_000) {
         throw new IllegalArgumentException("Fee BPS out of bounds: " + bps);

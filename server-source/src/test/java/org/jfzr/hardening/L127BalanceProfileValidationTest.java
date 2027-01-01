@@ -243,15 +243,21 @@ public final class L127BalanceProfileValidationTest {
 
     require(fees.scaleFee(1_000L, 0) == 0L, "bps=0 应返回 0");
     require(fees.scaleFee(0L, 10_000) == 0L, "nativeFee=0 应返回 0");
+    require(fees.scaleFee(-1_000L, 10_000) == 0L, "nativeFee<0 应返回 0");
     require(fees.scaleFee(1_234L, 10_000) == 1_234L, "bps=10000 应原样返回");
     require(fees.scaleFee(1L, 1) == 1L, "正费用最小保底 1");
     require(
         fees.scaleFee(1_000_000_000_000_000L, 20_000) == 2_000_000_000_000_000L,
         "大额费用不因中间乘法误溢出");
-    requireThrows(
-        ArithmeticException.class,
-        () -> fees.scaleFee(Long.MAX_VALUE, 50_000),
-        "真实超出 Long.MAX_VALUE 应抛 ArithmeticException");
+    require(
+        fees.scaleFee(Long.MAX_VALUE / 2, 20_000) == 9_223_372_036_854_775_806L,
+        "Long.MAX_VALUE / 2 乘 20000 bps 不溢出应精确计算");
+    require(
+        fees.scaleFee(Long.MAX_VALUE / 2 + 1, 20_000) == Long.MAX_VALUE,
+        "Long.MAX_VALUE / 2 + 1 乘 20000 bps 真实溢出应饱和返回 Long.MAX_VALUE");
+    require(
+        fees.scaleFee(Long.MAX_VALUE, 50_000) == Long.MAX_VALUE,
+        "真实超出 Long.MAX_VALUE 应确定性饱和返回 Long.MAX_VALUE");
   }
 
   private static void verifyStrictColdStartLoading(Path tempDir) throws Exception {
