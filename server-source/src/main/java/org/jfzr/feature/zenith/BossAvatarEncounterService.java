@@ -170,6 +170,7 @@ public final class BossAvatarEncounterService {
   private final Map<String, Integer> attemptCounts = new ConcurrentHashMap<>();
   private final Map<String, Set<Long>> sessionRewardClaims = new ConcurrentHashMap<>();
   private final Map<String, AuthoritativeSession> authoritativeSessions = new ConcurrentHashMap<>();
+  private final Set<String> pendingSessionIds = ConcurrentHashMap.newKeySet();
   private final Set<String> allowedSceneIds;
   private final Map<String, Double> avatarCharges = new ConcurrentHashMap<>();
   private final Map<String, AvatarSession> activeSessions = new ConcurrentHashMap<>();
@@ -348,10 +349,7 @@ public final class BossAvatarEncounterService {
       String sessionId, String encounterId, long avatarPlayerId, int challengerCount, double baseBossHp) {
     AvatarSession session =
         createInitialSession(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
-    consumeAttemptInMemory(quotaKey(avatarPlayerId, encounterId, DEFAULT_UNTRACKED_CYCLE));
-    registerAuthoritativeSession(session);
-    activeSessions.put(sessionId, session);
-    return session;
+    return startSessionWithQuota(null, session, DEFAULT_UNTRACKED_CYCLE);
   }
 
   public boolean registerChallenger(String sessionId, long playerId) {
@@ -391,19 +389,27 @@ public final class BossAvatarEncounterService {
     }
     AvatarSession session =
         createInitialSession(sessionId, encounterId, avatarPlayerId, challengerCount, baseBossHp);
-    if (authoritativeSessions.containsKey(sessionId)) {
-      throw new IllegalStateException("Duplicate boss avatar sessionId: " + sessionId);
+    return startSessionWithQuota(db, session, cycleKey);
+  }
+
+  private AvatarSession startSessionWithQuota(Database db, AvatarSession session, String cycleKey) {
+    String sessionId = session.sessionId();
+    synchronized (stripeLock(session.avatarPlayerId())) {
+      if (authoritativeSessions.containsKey(sessionId) || !pendingSessionIds.add(sessionId)) {
+        throw new IllegalStateException("Duplicate boss avatar sessionId: " + sessionId);
+      }
+      try {
+        if (authoritativeSessions.containsKey(sessionId)) {
+          throw new IllegalStateException("Duplicate boss avatar sessionId: " + sessionId);
+        }
+        consumeQuota(db, session.avatarPlayerId(), session.encounterId(), cycleKey);
+        registerAuthoritativeSession(session);
+        activeSessions.put(sessionId, session);
+        return session;
+      } finally {
+        pendingSessionIds.remove(sessionId);
+      }
     }
-    String quotaKey = quotaKey(avatarPlayerId, encounterId, cycleKey);
-    if (db != null) {
-      int used = consumeAttemptDb(db, avatarPlayerId, encounterId, cycleKey);
-      attemptCounts.put(quotaKey, used);
-    } else {
-      consumeAttemptInMemory(quotaKey);
-    }
-    registerAuthoritativeSession(session);
-    activeSessions.put(sessionId, session);
-    return session;
   }
 
   public AvatarSession startAuthorizedEncounter(
