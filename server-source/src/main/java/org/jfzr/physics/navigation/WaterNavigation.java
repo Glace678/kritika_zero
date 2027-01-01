@@ -285,10 +285,20 @@ public final class WaterNavigation {
         private void visitNeighbors(Label current) {
             List<Portal> portals = portalCache.computeIfAbsent(current.state.triangle, this::buildPortals);
             for (Portal portal : portals) {
-                if (PathSafety.clearsWalls(mesh, current.state.position, portal.sample, policy.radius)) {
+                if (!hasVisitedTriangle(current, portal.neighbor)
+                    && PathSafety.clearsWalls(mesh, current.state.position, portal.sample, policy.radius)) {
                     offer(transition(current, portal.neighbor, portal.sample));
                 }
             }
+        }
+
+        private static boolean hasVisitedTriangle(Label current, Triangle triangle) {
+            for (Label cursor = current; cursor != null; cursor = cursor.parent) {
+                if (cursor.state.triangle.equals(triangle)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private List<Portal> buildPortals(Triangle triangle) {
