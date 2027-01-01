@@ -356,6 +356,7 @@ public final class L149SkillResetAndQuickSlotTest {
     Session role = new Session("l149-reset", channel, Stage.GAME);
     role.characterId(71);
     role.combatPlayerHp(100);
+    role.villageEntry(true);
     return role;
   }
 
