@@ -211,8 +211,13 @@ public final class VillagePositionStreamTest {
       Method refreshMethod = VillagePositionStream.class.getDeclaredMethod("refresh", actorSeat.getClass());
       refreshMethod.setAccessible(true);
 
-      // 场景 A: y = 1e9f 超出 maxWorldCoord
-      actor.scenePosition(new float[] {10f, 1e9f, 0f});
+      // 场景 A: y = 1e9f 超出 maxWorldCoord（通过反射注入 SessionVillagePose 模拟底层异常状态）
+      Field villageField = Session.class.getDeclaredField("village");
+      villageField.setAccessible(true);
+      Object villagePose = villageField.get(actor);
+      Field posField = villagePose.getClass().getDeclaredField("scenePosition");
+      posField.setAccessible(true);
+      posField.set(villagePose, new float[] {10f, 1e9f, 0f});
       boolean refreshedOverY = (boolean) refreshMethod.invoke(stream, actorSeat);
       check(!refreshedOverY, "refresh() 对 y=1e9f 必须返回 false");
       check(frameField.get(actorSeat) == initialFrame, "y=1e9f 时不得更新 seat.frame");
@@ -220,11 +225,6 @@ public final class VillagePositionStreamTest {
       check(frameField.get(actorSeat) == initialFrame, "changed() 在 y=1e9f 时不得更新 seat.frame");
 
       // 场景 B: NaN 坐标（通过反射注入 SessionVillagePose 模拟底层异常状态）
-      Field villageField = Session.class.getDeclaredField("village");
-      villageField.setAccessible(true);
-      Object villagePose = villageField.get(actor);
-      Field posField = villagePose.getClass().getDeclaredField("scenePosition");
-      posField.setAccessible(true);
       posField.set(villagePose, new float[] {Float.NaN, 0f, 0f});
 
       boolean refreshedNan = (boolean) refreshMethod.invoke(stream, actorSeat);
